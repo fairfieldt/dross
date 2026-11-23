@@ -127,9 +127,27 @@ impl<B: Bank> Ngd<B> {
         &mut self.bank
     }
 
-    /// A value change: one register, one byte, through the interface device.
-    pub fn write_value(&mut self, message: &Message) -> Result<Ack> {
-        self.send(message)
+    /// A value change: one register, one byte, through the interface device. It completes when the
+    /// message has been **sent** — a core `CHANGE_VALUE` gets no answer of its own, so nothing is
+    /// read from the receive register and no acknowledgement is consumed for it.
+    pub fn write_value(&mut self, message: &Message) -> Result<()> {
+        let base = self.base();
+        let words = words(message);
+        for (i, word) in words.iter().enumerate() {
+            self.bank.write32(base + reg::TX_MSG + (i as u32) * 4, *word);
+        }
+        for _ in 0..POLLS {
+            let status = self.bank.read32(base + reg::INT_STAT);
+            if status & INT_TX_NACKED_2 != 0 {
+                self.bank.write32(base + reg::INT_CLR, INT_TX_NACKED_2);
+                return Err(Error::Dsp(status));
+            }
+            if status & INT_TX_MSG_SENT != 0 {
+                self.bank.write32(base + reg::INT_CLR, INT_TX_MSG_SENT);
+                return Ok(());
+            }
+        }
+        Err(Error::Timeout)
     }
 
     pub fn next_tid(&mut self) -> u8 {

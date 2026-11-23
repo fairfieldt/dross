@@ -38,6 +38,7 @@ pub struct Started {
     pub defined: bool,
     pub chip: bool,
     pub connected: bool,
+    pub activated: bool,
 }
 
 /// The one owner of the SCO TX channel, its chip port and the bus channel underneath them.
@@ -99,20 +100,27 @@ impl<B: Bank> Channel<B> {
         if self.started.defined || self.uncertain {
             return Err(Error::Busy);
         }
+        // 1. The define is a software step: the properties are this side's, nothing is sent.
         self.started.defined = true;
+        // 2. The chip's port: one-byte writes, each completed on the message being sent.
+        self.started.chip = true;
+        for write in btfm::SCO_TX_ENABLE {
+            let message = slimbus::write_register(self.ngd.next_tid(), self.device_la, write.offset, write.value);
+            if let Err(e) = self.ngd.write_value(&message) {
+                return Err(self.unwind(e));
+            }
+        }
+        // 3. The connect, answered by the manager.
+        self.started.connected = true;
+        let connect = slimbus::connect_source(self.ngd.next_tid(), self.device_la, self.port, self.number);
+        self.send(&connect)?;
+        // 4. And the activation, after the chip's port and the connect.
+        self.started.activated = true;
         let define = DefineActivate::hands_free(self.device_la, self.props, self.rootexp, self.prrate);
         let tid = self.ngd.next_tid();
         for message in slimbus::define_activate(tid, define, self.number) {
             self.send(&message)?;
         }
-        self.started.chip = true;
-        for write in btfm::SCO_TX_ENABLE {
-            let message = slimbus::write_register(self.ngd.next_tid(), self.device_la, write.offset, write.value);
-            self.ngd.write_value(&message)?;
-        }
-        self.started.connected = true;
-        let connect = slimbus::connect_source(self.ngd.next_tid(), self.device_la, self.port, self.number);
-        self.send(&connect)?;
         Ok(())
     }
 
@@ -120,7 +128,8 @@ impl<B: Bank> Channel<B> {
     pub fn close(&mut self) -> bool {
         let started = core::mem::take(&mut self.started);
         let mut clean = true;
-        if started.defined {
+        // The activation is undone first, then the connect, then the chip's port, then the define.
+        if started.activated {
             let tid = self.ngd.next_tid();
             for message in slimbus::channel_remove(tid, self.device_la, self.number) {
                 clean &= self.send(&message).is_ok();
@@ -160,6 +169,12 @@ impl<B: Bank> Channel<B> {
     fn unwind(&mut self, error: Error) -> Error {
         let started = core::mem::take(&mut self.started);
         let mut clean = true;
+        if started.activated {
+            let tid = self.ngd.next_tid();
+            for message in slimbus::channel_remove(tid, self.device_la, self.number) {
+                clean &= self.ngd.send(&message).is_ok();
+            }
+        }
         if started.connected {
             let disconnect = slimbus::disconnect_port(self.ngd.next_tid(), self.device_la, self.port);
             clean &= self.ngd.send(&disconnect).is_ok();
@@ -168,12 +183,6 @@ impl<B: Bank> Channel<B> {
             for write in btfm::disable_writes() {
                 let message = slimbus::write_register(self.ngd.next_tid(), self.device_la, write.offset, write.value);
                 clean &= self.ngd.write_value(&message).is_ok();
-            }
-        }
-        if started.defined {
-            let tid = self.ngd.next_tid();
-            for message in slimbus::channel_remove(tid, self.device_la, self.number) {
-                clean &= self.ngd.send(&message).is_ok();
             }
         }
         if !clean {
@@ -207,6 +216,8 @@ mod tests {
         pending: Option<u8>,
         /// Set when a message must be refused.
         refuse: bool,
+        /// Set when the transmit interrupt is never raised.
+        no_tx: bool,
         /// How many messages have been answered.
         answered: u32,
         /// The interrupts already handed out.
@@ -220,8 +231,8 @@ mod tests {
     impl Bank for FakeBank {
         fn read32(&mut self, offset: u32) -> u32 {
             if offset == BASE + ngd::reg::INT_STAT {
-                // The transport looks at the interrupt register, then reads the answer; hand it out
-                // once per message.
+                // The transport looks at the interrupt register once per message: a value write is
+                // told the message was sent, a manager message that an answer is there.
                 if let Some(status) = self.interrupt.borrow_mut().take() {
                     return status;
                 }
@@ -252,9 +263,17 @@ mod tests {
             if self.current.len() >= length {
                 self.current.truncate(length);
                 self.frames.push(self.current.clone());
-                self.pending = Some(tid_of(&self.current));
-                self.answered += 1;
-                *self.interrupt.borrow_mut() = Some(ngd::INT_RX_MSG_RCVD);
+                if self.current[1] == slimbus::MC_CHANGE_VALUE {
+                    // A core value change completes on the message being sent: no answer at all.
+                    self.pending = None;
+                    if !self.no_tx {
+                        *self.interrupt.borrow_mut() = Some(ngd::INT_TX_MSG_SENT);
+                    }
+                } else {
+                    self.pending = Some(tid_of(&self.current));
+                    self.answered += 1;
+                    *self.interrupt.borrow_mut() = Some(ngd::INT_RX_MSG_RCVD);
+                }
                 self.current.clear();
             }
         }
@@ -289,37 +308,37 @@ mod tests {
     fn the_whole_route_is_frames_on_the_bank() {
         let mut channel = channel();
         channel.open().expect("opened");
-        // The frames of an open: the six-byte define, its commit, three register writes, the connect.
+        // The frames of an open: the three chip writes, the connect, then the activation — the
+        // define is a software step and sends nothing.
         let frames = channel.bank().frames.clone();
-        assert_eq!(frames.len(), 6, "define, commit, three writes, connect");
-        // 1. DEF_ACT_CHAN: 9 bytes, six of payload, in the stock order.
-        // Byte 0 is the length (9) with the message type (0x2) above it, so 0x49.
-        assert_eq!(frames[0][..3], [9 | (0x2 << 5), 0x21, 0xff], "the header and the manager's address");
-        assert_eq!(frames[0][3], (1 << 5) | 0x0b, "LPCM and the device's address");
-        assert_eq!(frames[0][4], 16 >> 2, "16-bit samples");
-        assert_eq!(frames[0][5], (4 << 4) | 1, "the root exponent, auto-isochronous");
-        assert_eq!(frames[0][6], 6, "the prescaler rate");
-        assert_eq!(frames[0][8], 161, "the channel");
-        // 2. RECONFIG_NOW: [tid, la].
-        assert_eq!((frames[1][0], frames[1][1], frames[1][2]), (5 | (0x2 << 5), 0x24, 0xff), "the commit");
-        assert_eq!(frames[1][4], 0x0b, "then the device's address");
-        // 3. The three chip writes: 6 bytes each, CHANGE_VALUE to the interface device.
+        assert_eq!(frames.len(), 6, "three writes, connect, define, commit");
+        // 1. The chip's port: 6 bytes each, CHANGE_VALUE to the interface device, completing on the
+        // message being sent.
         for (i, (register, value)) in [(0x0900u16, 0x01u8), (0x09f0, 0x03), (0x0850, 0x03)].into_iter().enumerate() {
-            let frame = &frames[2 + i];
+            let frame = &frames[i];
             assert_eq!(frame.len(), 6, "one byte of value");
             assert_eq!((frame[1], frame[2]), (0x68, 0x0b), "CHANGE_VALUE to the device");
             let ec = u16::from_le_bytes([frame[3], frame[4]]);
             assert_eq!(ec, slimbus::element_control(register, 1), "the element-control word");
             assert_eq!(frame[5], value);
         }
-        // 4. The connect: [device_la, port, channel, tid].
-        let connect = &frames[5];
+        // 2. The connect: [device_la, port, channel, tid].
+        let connect = &frames[3];
         assert_eq!((connect[1], connect[2]), (0x2c, 0xff));
         assert_eq!(&connect[3..7], &[0x0b, 0, 161, connect[6]]);
-        assert_eq!(channel.started(), Started { defined: true, chip: true, connected: true });
-        assert_eq!(channel.bank().answered, 6, "every message was answered");
+        // 3. The activation, after the chip's port and the connect: 9 bytes, six of payload.
+        assert_eq!(frames[4][..3], [9 | (0x2 << 5), 0x21, 0xff], "the header and the manager's address");
+        assert_eq!(frames[4][3], (1 << 5) | 0x0b, "LPCM and the device's address");
+        assert_eq!(frames[4][4], 16 >> 2, "16-bit samples");
+        assert_eq!(frames[4][5], (4 << 4) | 1, "the root exponent, auto-isochronous");
+        assert_eq!(frames[4][6], 6, "the prescaler rate");
+        assert_eq!(frames[4][8], 161, "the channel");
+        assert_eq!((frames[5][0], frames[5][1], frames[5][2]), (5 | (0x2 << 5), 0x24, 0xff), "the commit");
+        assert_eq!(frames[5][4], 0x0b, "then the device's address");
+        assert_eq!(channel.started(), Started { defined: true, chip: true, connected: true, activated: true });
+        assert_eq!(channel.bank().answered, 3, "only the manager's messages are answered");
 
-        // And out: remove and its commit, the disconnect, the one-byte disable.
+        // And out, in the reverse order: the remove and its commit, the disconnect, the disable.
         let before = frames.len();
         assert!(channel.close());
         let frames = channel.bank().frames.clone();
@@ -347,23 +366,37 @@ mod tests {
         );
         channel.open().expect("opened");
         let frames = channel.bank().frames.clone();
-        // The define's first byte carries the data format and the address, not the rate; the rate
-        // lives in the AFE port's configuration. So the frames are byte for byte the same.
-        assert_eq!(frames[0][..3], [9 | (0x2 << 5), 0x21, 0xff]);
-        assert_eq!(frames[5][1], 0x2c);
+        // The rate is not in these frames: it is the AFE port's configuration. So 8 kHz and 16 kHz
+        // pack the same six frames.
+        assert_eq!(frames.len(), 6);
+        assert_eq!(frames[0][1], 0x68, "the first chip write");
+        assert_eq!(frames[3][1], 0x2c, "the connect");
+        assert_eq!(frames[4][1], 0x21, "the activation");
         assert_eq!(ngd::base(CONTROLLER, VERSION), BASE, "the second controller, version 2");
+        assert!(channel.close());
+    }
+
+    #[test]
+    fn a_teardown_that_cannot_be_confirmed_leaves_it_uncertain() {
+        let mut channel = channel();
+        channel.open().expect("opened");
+        // The remove's answer never comes: the teardown is partial and the channel stays uncertain.
+        {
+            let bank = channel.bank();
+            bank.refuse = true;
+        }
+        assert!(!channel.close(), "an unconfirmed remove is not a quiet end");
+        assert!(channel.uncertain());
+        assert_eq!(channel.open(), Err(Error::Busy), "nothing reopens");
+        channel.recover();
+        assert!(!channel.uncertain());
     }
 
     #[test]
     fn a_refused_message_unwinds_and_a_failed_unwind_leaves_it_uncertain() {
         let mut channel = channel();
-        // Refuse the connect: everything before it is undone.
-        let answered = {
-            let bank = channel.bank();
-            bank.refuse = true;
-            bank.answered
-        };
-        let _ = answered;
+        // The connect is refused: everything before it is undone.
+        channel.bank().refuse = true;
         assert!(channel.open().is_err());
         assert!(channel.uncertain(), "a refused answer part-way is not quiet");
         // And it refuses to reopen until the caller says so.
