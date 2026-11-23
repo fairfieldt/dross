@@ -52,6 +52,7 @@ pub mod file_ops {
     pub const TRUNCATE: u32 = 4;
     pub const SYNC: u32 = 5;
     pub const SET_PERMISSIONS: u32 = 6;
+    pub const APPEND: u32 = super::super::schema::FILE_APPEND;
     pub const SET_LOCKS: u32 = super::super::schema::FILE_SET_LOCKS;
     pub const HAS_CONFLICT: u32 = super::super::schema::FILE_HAS_CONFLICT;
     pub const SHARED_REGION: u32 = super::super::schema::FILE_SHARED_REGION;
@@ -571,6 +572,17 @@ impl File {
         let written =
             u64::from_le_bytes(reply.get(..8).ok_or(FileError::Failed)?.try_into().unwrap());
         Ok(written as usize)
+    }
+
+    /// Append in one service operation and return the count and resulting cursor.
+    pub fn append(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(usize, u64), FileError> {
+        let piece = &bytes[..bytes.len().min(MAX_TRANSFER)];
+        let reply = self.call(file_ops::APPEND, &[piece], deadline)?;
+        if reply.len() != 16 { return Err(FileError::Failed); }
+        let end = u64::from_le_bytes(reply[..8].try_into().unwrap());
+        let n = u64::from_le_bytes(reply[8..].try_into().unwrap());
+        if n > piece.len() as u64 || end < n { return Err(FileError::Failed); }
+        Ok((n as usize, end))
     }
 
     pub fn write_all(

@@ -142,7 +142,9 @@ pub(crate) fn executable(path: &str) -> Result<dross_rt::owned::Memory, dross_rt
 unsafe fn text<'a>(bytes: *const u8, len: usize) -> Result<&'a str, i32> {
     core::str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }).map_err(|_| 8)
 }
+const APPEND: u32 = 1 << 6; // Private std-to-host open flag.
 struct Description {
+    append: bool,
     file: Source,
     offset: u64,
     readable: bool,
@@ -210,12 +212,13 @@ unsafe extern "C" fn dross_host_file_open(
                 }
                 Source::Picked(file)
             }
-            None => Source::Own(root(|root| root.open(path, flags, deadline()))?),
+            None => Source::Own(root(|root| root.open(path, flags & !APPEND, deadline()))?),
         };
         unsafe {
             *out = Box::into_raw(Box::new(Mutex::new(Description {
                 file,
                 offset: 0,
+                append: flags & APPEND != 0,
                 readable: flags & fs::open_flags::READ != 0,
                 writable: flags & fs::open_flags::WRITE != 0,
             }))) as usize
@@ -284,6 +287,13 @@ unsafe extern "C" fn dross_host_file_write(id: usize, bytes: *const u8, len: usi
         return -12;
     }
     let offset = file.offset;
+    if file.append {
+        return match file.file.with(|f| f.append(bytes, deadline())) {
+            Ok((n, end)) => { file.offset = end; n as isize }
+            Err(e) => -error(e) as isize,
+        };
+    }
+    if offset.checked_add(len.min(fs::MAX_TRANSFER) as u64).is_none() { return -8; }
     match file.file.write(offset, bytes, deadline()) {
         Ok(n) if n <= len => {
             file.offset += n as u64;

@@ -210,20 +210,20 @@ impl Drop for Inner {
 pub struct File(Arc<Inner>);
 impl File {
     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<Self> {
-        if opts.append {
-            return unsupported();
-        }
-        if !opts.read && !opts.write
-            || !opts.write && (opts.create || opts.create_new || opts.truncate)
+        let writing = opts.write || opts.append;
+        if !opts.read && !writing
+            || !writing && (opts.create || opts.create_new || opts.truncate)
+            || opts.append && opts.truncate && !opts.create_new
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let path = native_path(path)?;
         let flags = u32::from(opts.read)
-            | u32::from(opts.write) << 1
+            | u32::from(writing) << 1
             | u32::from(opts.create || opts.create_new) << 2
             | u32::from(opts.truncate && !opts.create_new) << 3
-            | u32::from(opts.create_new) << 4;
+            | u32::from(opts.create_new) << 4
+            | u32::from(opts.append) << 6;
         let mut file = 0;
         result(unsafe { dross_host_file_open(path.as_ptr(), path.len(), flags, &mut file) })?;
         Ok(Self(Arc::new(Inner(file))))

@@ -1059,7 +1059,7 @@ impl Objects {
                                 &mut self.read_message,
                             );
                         }
-                        let mut result = if ordinal >= file_ops::SET_LOCKS {
+                        let mut result = if (file_ops::SET_LOCKS..=file_ops::RELEASE_SHARED).contains(&ordinal) {
                             let deadline = Deadline::at_monotonic_ns(
                                 u64_at(&buffer[schema::MAX_HEADER_BYTES..length], 0).unwrap_or(0),
                             );
@@ -1075,7 +1075,7 @@ impl Objects {
                         if ordinal == file_ops::SYNC && self.close_error != 0 {
                             result = Err(wire_code(self.close_error));
                         }
-                        if matches!(ordinal, file_ops::WRITE | file_ops::TRUNCATE) {
+                        if matches!(ordinal, file_ops::WRITE | file_ops::APPEND | file_ops::TRUNCATE) {
                             changed();
                         }
                         reply(channel, schema::PROTOCOL_FILE, ordinal, id, result)
@@ -1134,6 +1134,13 @@ fn file_request(
 ) -> Result<Vec<u8>, i32> {
     let require_writable = || if writable { Ok(()) } else { Err(code::DENIED) };
     match ordinal {
+        file_ops::APPEND => {
+            require_writable()?;
+            let mut write = 2u32.to_le_bytes().to_vec();
+            write.extend_from_slice(&u64::MAX.to_le_bytes());
+            write.extend_from_slice(request);
+            file_op(&write, fd, mapped)
+        }
         file_ops::WRITE => {
             require_writable()?;
             let mut write = 2u32.to_le_bytes().to_vec();

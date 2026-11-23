@@ -34,6 +34,18 @@ fn files() {
     );
     assert!(!fs::exists("seeded/from/child").unwrap());
     fs::create_dir("made").unwrap();
+    {
+        let mut a = fs::OpenOptions::new().create_new(true).append(true).open("made/log").unwrap();
+        let mut b = fs::OpenOptions::new().append(true).open("made/log").unwrap();
+        a.write_all(b"one").unwrap();
+        b.write_all(b"two").unwrap();
+        a.rewind().unwrap();
+        a.write_all(b"three").unwrap();
+        assert_eq!(a.stream_position().unwrap(), 11);
+        assert_eq!(b.stream_position().unwrap(), 6);
+        assert_eq!(fs::read("made/log").unwrap(), b"onetwothree");
+    }
+    fs::remove_file("made/log").unwrap();
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
