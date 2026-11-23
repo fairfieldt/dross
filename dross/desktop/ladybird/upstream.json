@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/LadybirdBrowser/ladybird",
+  "revision": "9b0603ab09b999895e0b9309391dfa7387e8d62d",
+  "archive_url": "https://codeload.github.com/LadybirdBrowser/ladybird/tar.gz/9b0603ab09b999895e0b9309391dfa7387e8d62d",
+  "archive_sha256": "5518a6ef8ad444caf79f78e77788de6a600c4adae0804ee9af38f0d54ee4087b",
+  "rust_version": "1.99.1",
+  "zig_version": "0.14.1"
+}
