@@ -92,8 +92,11 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
 
 - **MMIO** (`Resource` Physical → `mem_physical`): mappings vanish with the address space; the next run maps
   again. Nothing to do.
-- **Interrupts** (`Interrupt` from `IRQ_BIND`/MSI): the kernel masks the source and frees the binding when the
-  last handle closes (AIC, GIC, PLIC, x86 remap). The next run binds again. Nothing to do.
+- **Interrupts.** On AIC, GIC and PLIC, closing the last interrupt handle masks the source and frees
+  the binding. On x86, pcid keeps its MSI or MSI-X handle until it confirms the device has stopped
+  using that route. Closing the last handle starts vector retirement on the target CPU. A wired line
+  stays busy until both its I/O APIC route and the old CPU have drained. A successor can retry
+  `IRQ_BIND` after `Busy`.
 - **DMA through an IOMMU.** Today aarch64 DART and SMMU groups stay `busy` after their owner dies, with their
   tables quarantined until reboot (`dart.rs` Drop, `smmu.rs` Drop); the phone and M2 PCIe DMA view is one use
   per boot. The contract:
