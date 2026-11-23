@@ -44,7 +44,7 @@ def updates(work, accel, mixed):
     disk = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(disk), '64', str(tree)],
                    check=True, stdout=subprocess.DEVNULL)
-    storage = 'mount root /disk\n' if mixed else 'fs-shutdown fs-end\n'
+    storage = 'unix-instance-only\nmount root /disk\n' if mixed else 'fs-shutdown fs-end\n'
     fs_grant = '@root=service' if mixed else '@fs-end=shutdown'
     conf = storage + (
         'channel disk\nchannel fsadmin\nchannel fsready\nchannel init-programs\n'

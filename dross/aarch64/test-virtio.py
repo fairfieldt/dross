@@ -510,7 +510,7 @@ def provider_boundaries(work, accel, mixed):
                 f'nc 10.0.2.2 {port} < /disk/home/marker > /tmp/echo\n'
                 'cmp /disk/home/marker /tmp/echo\n/usr/bin/initctl restart fsd\n')
         subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(root)], check=True)
-        routes = 'mount root /disk\nnetservice netservice\n' if mixed else 'fs-shutdown fs-end\nchannel ctl\ninitctl ctl\n'
+        routes = 'unix-instance-only\nmount root /disk\nnetservice netservice\n' if mixed else 'fs-shutdown fs-end\nchannel ctl\ninitctl ctl\n'
         fs_grant = '@root=service' if mixed else '@fs-end=shutdown'
         net_grant = '@netservice=service' if mixed else ''
         restart = ('check /bin/busybox 0 sh /disk/restart.sh\n' if mixed else
