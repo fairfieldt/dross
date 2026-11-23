@@ -198,6 +198,30 @@ class GraphTests(unittest.TestCase):
                 self.assertFalse((out/'READY.json').exists())
                 self.assertEqual(result['status'], 'fail')
 
+    def test_a_users_restart_boots_the_image_again_and_stop_ends_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp); clock = Clock(); fake = Fake(out, clock, 'none'); boots = []
+            manifest = {'target': 'five', 'profile': 'five-desktop', 'source_commit_claimed': SOURCE,
+                        'duration_seconds': 70000, 'artifacts': [{'size': 1, 'sha256': 'a'*64}]*2}
+            original = fake.run
+            def run(session):
+                boots.append(len(boots)+1)
+                original(session)
+            fake.run = run
+            def drain(seconds, fake=fake, boots=boots):
+                clock.value += 31
+                if (out/'READY.json').exists() and 'Restart requested' not in (out/'uart.log').read_text():
+                    with (out/'uart.log').open('a') as stream:
+                        if len(boots) == 1: stream.write(ENDED)  # the user's reboot
+                        else: (out/'STOP').touch()
+            fake.drain = drain
+            with patch.object(desktop, 'request_end', fake.end):
+                result = desktop.execute(manifest, out, fake, lambda: (out/'STOP').exists(), lambda out: False, clock)
+            self.assertEqual(boots, [1, 2])
+            self.assertEqual(fake.calls, ['baseline', 'run', 'recover', 'run', 'recover'])
+            self.assertEqual(result['stop_reason'], 'explicit-stop'); self.assertEqual(result['status'], 'pass')
+            self.assertTrue((out/'boot-1-uart.log').exists()); self.assertTrue((out/'READY-boot-2.json').exists())
+
     def test_a_users_restart_ends_the_session_without_a_request(self):
         log = 'powerd: powerd: Restart requested\n'+'\n'.join(desktop.CLEANUP_REQUIRED)
         self.assertEqual(desktop.cleanup_problems(log), [])

@@ -33,6 +33,8 @@ FAILURES = ['panic', 'kernel fault', 'rv64: user fault', 'checks FAILED', 'boot 
 FULL_MODULES = {'unixd', 'unix-netd', 'pcid', 'nvmed', 'usbd', 'rv-net', 'audiod', 'fsd', 'serviced', 'powerd', 'gpud',
                 'oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-settingsd', 'oscar-resourced',
                 'init.conf', 'apps.conf', 'rootfs.tar', 'launcher-programs.pack'}
+# Restarts one session follows before it stops, so a machine that keeps restarting doesn't hold the lease forever.
+MAX_BOOTS = 20
 ADDRESS = re.compile(r'netd: DHCP bound (\d+\.\d+\.\d+\.\d+)/')
 
 
@@ -132,14 +134,18 @@ def session(console, manifest, out, state, update, interrupted, check_lease, clo
             console.drain(1)
         if check_lease(out): raise InterruptedError('yield requested before readiness')
         update(phase='ready', status='running', ready_unix=time.time(), heartbeat_unix=time.time())
-        # Immutable startup receipt; result.json continues to track custody and completion.
-        save(out/'READY.json', {**state, 'receipt': 'READY', 'final_acceptance': False, 'loaded_ram': loaded})
+        # Immutable startup receipt for the session's first boot (a restart's boot gets its own); result.json continues
+        # to track custody and completion.
+        receipt = out/('READY.json' if not (out/'READY.json').exists() else f'READY-boot-{state.get("boot", 1)}.json')
+        save(receipt, {**state, 'receipt': 'READY', 'final_acceptance': False, 'loaded_ram': loaded})
         next_check = clock()+30
         while True:
             text = uart_text(out)
             failures = [m for m in FAILURES if m in text]
             if failures: raise RuntimeError('desktop: '+'; '.join(failures))
-            if END_REQUESTED.search(text): update(stop_reason='native-stop'); break
+            ended = END_REQUESTED.search(text)
+            if ended:
+                update(stop_reason='native-restart' if ended.group(1).lower() == 'restart' else 'native-stop'); break
             if interrupted(): update(stop_reason='explicit-stop'); break
             if clock() >= state['deadline_monotonic']: update(stop_reason='lifetime'); break
             if clock() >= next_check:
@@ -156,7 +162,9 @@ def session(console, manifest, out, state, update, interrupted, check_lease, clo
         try:
             if not END_REQUESTED.search(uart_text(out)):
                 request_end(out)
-            console.until(END_DONE.encode(), 120)
+            # The end may already be in the log (a user's Restart ends quickly): wait only for what isn't.
+            if 'missing: '+END_DONE in cleanup_problems(uart_text(out)):
+                console.until(END_DONE.encode(), 120)
             console.drain(2)
             problems = cleanup_problems(uart_text(out))
             update(teardown_problems=problems, normal_teardown_verified=not problems)
@@ -188,8 +196,23 @@ def execute(manifest, out, backend, interrupted=lambda: False, check_lease=lease
             raise RuntimeError('initial board identity not verified')
         if interrupted(): raise InterruptedError('stopped before boot')
         if check_lease(out): raise InterruptedError('yield requested before boot')
-        update(phase='booting'); boot_attempted = True
-        backend.run(lambda console: session(console, manifest, out, state, update, interrupted, check_lease, clock))
+        boot_attempted = True
+        for boot in range(1, MAX_BOOTS+1):
+            update(phase='booting', boot=boot, stop_reason=None, normal_teardown_verified=False)
+            backend.run(lambda console: session(console, manifest, out, state, update, interrupted, check_lease, clock))
+            # A user's Restart (a shell's reboot, the launcher's Restart) restarts the machine: it comes back to the
+            # firmware and boots the same image again, as a machine with a disk would. Anything else ends the session.
+            if state.get('stop_reason') != 'native-restart' or interrupted() or clock() >= state['deadline_monotonic']:
+                break
+            update(phase='restarting')
+            recovery = backend.recover(); save(out/f'restart-{boot}.json', recovery)
+            if not all(recovery.get(k) for k in ('warm_reset', 'board_identity_verified', 'stock_uboot_prompt')):
+                raise RuntimeError('stock U-Boot not verified after the restart')
+            # Each boot's console, JTAG and server logs are created afresh: keep this boot's under its number.
+            for log in [*out.glob('uart*'), *out.glob('recovery-*')]:
+                log.rename(out/f'boot-{boot}-{log.name}')
+        else:
+            raise RuntimeError(f'{MAX_BOOTS} restarts in one session: stopping')
     except BaseException as error:
         problem = error; update(error=repr(error))
     finally:
