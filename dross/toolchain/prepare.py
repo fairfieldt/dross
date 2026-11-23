@@ -105,7 +105,7 @@ def patch_library(source, library):
         'net/connection': 'mod dross; pub use dross::*;',
         'pal': 'mod dross; pub use dross::*;',
         'alloc': 'mod dross; use dross as imp;',
-        'fs': 'mod dross; use dross as imp;',
+        'fs': 'mod dross; use dross as imp; pub(crate) use dross::error;',
         'args': 'mod dross; pub use dross::*;',
         'env': 'mod dross; pub use dross::*;',
         'stdio': 'mod dross; pub use dross::*;',

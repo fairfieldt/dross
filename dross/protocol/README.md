@@ -163,6 +163,20 @@ takes a little-endian u32 field mask (access time bit 0, modification time bit
 1) and both u64 timestamps in nanoseconds since the Unix epoch. Unselected
 fields retain their values. Both operations require a writable file endpoint.
 
+File stream operations use the FILE protocol. `OPEN_STREAM` (13) on a file
+takes an access mask (READ=1, WRITE=2), an append boolean (both u32) and an
+initial offset (u64), all little endian. Its reply carries a new stream endpoint
+on the same pinned file and lock owner. `CLONE_STREAM` (14) takes a nonzero u32
+subset of the stream's access and returns a separate endpoint sharing its cursor.
+Stream endpoints accept only clone, read, write and seek. `READ_STREAM` (15)
+takes a u32 byte count and returns bytes. `WRITE_STREAM` (16) takes bytes and
+returns a u64 count. Each transfers at most MAX_TRANSFER bytes and advances
+the shared cursor by completed I/O. Append chooses EOF in the write operation.
+`SEEK_STREAM` (17) takes a u32 origin (0=start, 1=current, 2=end) and a
+64-bit displacement (unsigned for start, signed otherwise), and returns the new
+u64 offset. Each stream is a separate RPC reader. The final endpoint on the
+open owner releases its inode and locks.
+
 ## Native networking
 
 NETWORK, TCP_STREAM, TCP_LISTENER and NETWORK_OBSERVER use major version 1.

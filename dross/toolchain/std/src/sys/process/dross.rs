@@ -5,7 +5,6 @@ use crate::num::NonZero;
 use crate::path::Path;
 use crate::process::StdioPipes;
 use crate::sys::fs::File;
-use crate::sys::unsupported;
 use crate::{fmt, io};
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -30,7 +29,6 @@ pub enum Stdio {
     MakePipe,
     ParentStdout,
     ParentStderr,
-    // File description delegation needs a shared cross-process cursor.
     InheritFile(File),
     Pipe(ChildPipe),
 }
@@ -194,7 +192,7 @@ impl Command {
                 }
                 Stdio::ParentStdout => (3, 1),
                 Stdio::ParentStderr => (3, 2),
-                Stdio::InheritFile(_) => return unsupported(),
+                Stdio::InheritFile(file) => (4, file.description_id()),
             };
             io[i * 2] = kind;
             io[i * 2 + 1] = id;

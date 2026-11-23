@@ -443,6 +443,92 @@ impl File {
             rpc: Rpc::new(endpoint, PROTOCOL_FILE)?,
         })
     }
+    fn stream_endpoint(
+        &mut self,
+        ordinal: u32,
+        parts: &[&[u8]],
+        deadline: Deadline,
+    ) -> Result<OwnedHandle, FileError> {
+        let (body, handle) = result(self.rpc.call(ordinal, parts, None, deadline)?)?;
+        if !body.is_empty() {
+            return Err(FileError::Failed);
+        }
+        handle.ok_or(FileError::Failed)
+    }
+
+    /// A fresh sequential cursor on this pinned file. Only the requested access is delegated.
+    pub fn open_stream(
+        &mut self,
+        access: u32,
+        offset: u64,
+        append: bool,
+        deadline: Deadline,
+    ) -> Result<File, FileError> {
+        let endpoint = self.stream_endpoint(
+            super::schema::FILE_OPEN_STREAM,
+            &[
+                &access.to_le_bytes(),
+                &u32::from(append).to_le_bytes(),
+                &offset.to_le_bytes(),
+            ],
+            deadline,
+        )?;
+        Self::new(endpoint)
+    }
+
+    /// An independent request/reply channel for the same cursor. Rights may only decrease.
+    pub fn clone_stream(
+        &mut self,
+        access: u32,
+        deadline: Deadline,
+    ) -> Result<OwnedHandle, FileError> {
+        self.stream_endpoint(
+            super::schema::FILE_CLONE_STREAM,
+            &[&access.to_le_bytes()],
+            deadline,
+        )
+    }
+
+    pub fn read_stream(&mut self, length: usize, deadline: Deadline) -> Result<Vec<u8>, FileError> {
+        let count = length.min(MAX_TRANSFER) as u32;
+        let data = self.call(
+            super::schema::FILE_READ_STREAM,
+            &[&count.to_le_bytes()],
+            deadline,
+        )?;
+        if data.len() > count as usize {
+            return Err(FileError::Failed);
+        }
+        Ok(data)
+    }
+
+    pub fn write_stream(&mut self, bytes: &[u8], deadline: Deadline) -> Result<usize, FileError> {
+        let piece = &bytes[..bytes.len().min(MAX_TRANSFER)];
+        let reply = self.call(super::schema::FILE_WRITE_STREAM, &[piece], deadline)?;
+        let written =
+            u64::from_le_bytes(reply.as_slice().try_into().map_err(|_| FileError::Failed)?);
+        if written > piece.len() as u64 {
+            return Err(FileError::Failed);
+        }
+        Ok(written as usize)
+    }
+
+    pub fn seek_stream(
+        &mut self,
+        kind: u32,
+        offset: i64,
+        deadline: Deadline,
+    ) -> Result<u64, FileError> {
+        let reply = self.call(
+            super::schema::FILE_SEEK_STREAM,
+            &[&kind.to_le_bytes(), &offset.to_le_bytes()],
+            deadline,
+        )?;
+        Ok(u64::from_le_bytes(
+            reply.as_slice().try_into().map_err(|_| FileError::Failed)?,
+        ))
+    }
+
     /// Duplicate the same open-owner endpoint for delegation or lease retention.
     /// This does not create a second independent RPC reader or lock owner.
     pub fn duplicate_endpoint(&self) -> Result<OwnedHandle, FileError> {

@@ -37,7 +37,7 @@ unsafe extern "C" {
         emit: extern "C" fn(*mut (), *const u8, usize, u32, u64),
     ) -> i32;
 }
-fn error(code: i32) -> io::Error {
+pub(crate) fn error(code: i32) -> io::Error {
     use io::ErrorKind::*;
     match code {
         1 => NotFound,
@@ -220,6 +220,10 @@ impl Drop for Inner {
 #[derive(Debug)]
 pub struct File(Arc<Inner>);
 impl File {
+    pub(crate) fn description_id(&self) -> usize {
+        self.0.0
+    }
+
     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<Self> {
         let writing = opts.write || opts.append;
         if !opts.read && !writing

@@ -19,7 +19,9 @@ use dross_rt::{
 };
 mod cleanup;
 mod coordination;
+mod stream;
 use coordination::Coordination;
+use stream::FileConnection;
 
 const MAX_OBJECTS: usize = 1000;
 const S_IFDIR: u32 = 0o040000;
@@ -52,7 +54,7 @@ impl Drop for Directory {
 
 pub struct Objects {
     directories: Vec<Directory>,
-    files: Vec<(Client, bool, u64, u64)>,
+    files: Vec<(Client, FileConnection, u64, u64)>,
     notify: Handle,
     /// The broker's control channels for each service, with what its clients reach and whether they may write.
     providers: Vec<(OwnedHandle, String, bool)>,
@@ -541,7 +543,7 @@ impl Objects {
                     bit: 1,
                     flags: if write { 2 } else { 0 },
                 },
-                write,
+                FileConnection::File { writable: write },
                 watch,
                 close_key,
             ));
@@ -985,6 +987,15 @@ impl Objects {
     fn drop_file(&mut self, at: usize, mapped: &mut [Mapped]) {
         let (client, _, watch, _) = self.files.swap_remove(at);
         let _ = self.closures.forget(watch);
+        // Stream clones have their own channel but pin this same open owner.
+        if self
+            .files
+            .iter()
+            .any(|(other, _, _, _)| other.fd == client.fd)
+        {
+            let _ = sys::close(client.ch);
+            return;
+        }
         self.coordination.close(client.fd);
         let error = close_client(client, mapped);
         if self.close_error == 0 {
@@ -1092,7 +1103,7 @@ impl Objects {
         }
         let mut i = 0;
         while i < self.files.len() {
-            let (channel, fd, writable) = (self.files[i].0.ch, self.files[i].0.fd, self.files[i].1);
+            let (channel, fd) = (self.files[i].0.ch, self.files[i].0.fd);
             let mut handles = [Handle(0); 1];
             match sys::channel_read(channel, buffer, &mut handles, 0) {
                 Ok((length, attached)) => {
@@ -1104,13 +1115,35 @@ impl Objects {
                     let parsed = parse(&buffer[..length], attached, schema::PROTOCOL_FILE);
                     let answered = parsed.is_some_and(|(ordinal, id, request)| {
                         self.reap_closed(mapped);
-                        if !self
+                        let Some((_, connection, _, _)) = self
                             .files
                             .iter()
-                            .any(|(client, _, _, _)| client.ch == channel)
-                        {
+                            .find(|(client, _, _, _)| client.ch == channel)
+                        else {
                             return false;
-                        }
+                        };
+                        let writable = match connection.clone() {
+                            FileConnection::File { writable }
+                                if ordinal != schema::FILE_OPEN_STREAM =>
+                            {
+                                writable
+                            }
+                            connection => {
+                                let deadline = Deadline::at_monotonic_ns(
+                                    u64_at(&buffer[schema::MAX_HEADER_BYTES..length], 0)
+                                        .unwrap_or(0),
+                                );
+                                let result = if deadline.has_elapsed() {
+                                    Err(code::TIMED_OUT)
+                                } else {
+                                    self.stream_request(connection, fd, ordinal, request, mapped)
+                                };
+                                if ordinal == schema::FILE_WRITE_STREAM && result.is_ok() {
+                                    changed();
+                                }
+                                return reply(channel, schema::PROTOCOL_FILE, ordinal, id, result);
+                            }
+                        };
                         if ordinal == file_ops::READ {
                             if !self.coordination.readable(fd) {
                                 return reply(

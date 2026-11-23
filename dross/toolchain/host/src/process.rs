@@ -11,6 +11,8 @@ use dross_rt::{
     launch,
     owned::{Channel, Memory, Message, OwnedHandle},
     sys,
+    protocol::filesystem::{File, open_flags},
+    sync::Mutex,
 };
 
 // Versioned length-prefixed bytes, rather than newline-delimited bootstrap
@@ -24,7 +26,9 @@ struct Startup {
     env: Vec<(Vec<u8>, Vec<u8>)>,
 }
 static STARTUP: Lock<Option<Startup>> = Lock::new(None);
-// 0: inherited legacy log/console (stdin EOF), 1: null, otherwise owned Pipe.
+// Pipe IDs are aligned heap pointers. These small values describe non-pipe modes.
+const FILE_STREAM: usize = 2;
+static FILES: [Mutex<Option<File>>; 3] = [const { Mutex::new(None) }; 3];
 static STDIO: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
 fn field<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], Error> {
@@ -65,7 +69,7 @@ fn decode(bytes: &[u8]) -> Result<(Startup, [u8; 3]), Error> {
         .ok_or(Error::InvalidArgs)?
         .try_into()
         .unwrap();
-    if a == 0 || a + e * 2 > 16384 || modes.iter().any(|&m| m > 2) || bytes.get(19) != Some(&0) {
+    if a == 0 || a + e * 2 > 16384 || modes.iter().any(|&m| m > 3) || bytes.get(19) != Some(&0) {
         return Err(Error::InvalidArgs);
     }
     let mut tail = &bytes[20..];
@@ -142,6 +146,13 @@ pub(crate) fn initialize(boot: &mut Bootstrap) -> Result<bool, Error> {
                 let channel = unsafe { Channel::from_raw(raw) };
                 super::pipes::adopt(channel, index == 0)
             }
+            3 => {
+                let raw = take(boot, &format!("stdio/{index}")).ok_or(Error::InvalidArgs)?;
+                let endpoint = unsafe { OwnedHandle::from_raw(raw) };
+                *FILES[index].lock() =
+                    Some(File::new(endpoint).map_err(super::files::service_error)?);
+                FILE_STREAM
+            }
             _ => return Err(Error::InvalidArgs),
         };
         STDIO[index].store(value, Ordering::Release);
@@ -200,6 +211,26 @@ unsafe extern "C" fn dross_host_stdio(fd: usize, bytes: *mut u8, length: usize) 
                 length as isize
             }
         }
+        FILE_STREAM => {
+            let mut file = FILES[fd].lock();
+            let file = file.as_mut().unwrap();
+            let result = if fd == 0 {
+                file.read_stream(length, super::files::deadline())
+                    .map(|data| {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(data.as_ptr(), bytes, data.len());
+                        }
+                        data.len()
+                    })
+            } else {
+                file.write_stream(
+                    unsafe { slice::from_raw_parts(bytes, length) },
+                    super::files::deadline(),
+                )
+            };
+            // Keep filesystem statuses distinct from pipe/kernel errors on this ABI.
+            result.map_or_else(|e| -256 - super::files::error(e) as isize, |n| n as isize)
+        }
         id if fd == 0 => unsafe { super::pipes::dross_host_pipe_read(id, bytes, length) },
         id => unsafe { super::pipes::dross_host_pipe_write(id, bytes, length) },
     }
@@ -234,6 +265,11 @@ unsafe extern "C" fn dross_host_spawn(
         let mut console = None;
         for index in 0..3 {
             let (kind, id) = (io[index * 2], io[index * 2 + 1]);
+            let access = if index == 0 {
+                open_flags::READ
+            } else {
+                open_flags::WRITE
+            };
             let (mode, endpoint) = match kind {
                 0 => (1, None), // null
                 1 | 3 => {
@@ -255,16 +291,35 @@ unsafe extern "C" fn dross_host_spawn(
                             (0, None)
                         }
                         1 => (1, None),
-                        p => (2, Some(unsafe { super::pipes::duplicate(p, index == 0) }?)),
+                        FILE_STREAM => {
+                            let endpoint = FILES[source]
+                                .lock()
+                                .as_mut()
+                                .unwrap()
+                                .clone_stream(access, super::files::deadline())
+                                .map_err(super::files::service_error)?;
+                            (3, Some(endpoint))
+                        }
+                        p => (
+                            2,
+                            Some(unsafe { super::pipes::duplicate(p, index == 0) }?.into_untyped()),
+                        ),
                     }
                 }
-                2 => (2, Some(unsafe { super::pipes::duplicate(id, index == 0) }?)),
+                2 => (
+                    2,
+                    Some(unsafe { super::pipes::duplicate(id, index == 0) }?.into_untyped()),
+                ),
+                4 => (
+                    3,
+                    Some(unsafe { super::files::delegate_stdio(id, access) }?),
+                ),
                 _ => return Err(Error::InvalidArgs),
             };
             encoded[16 + index] = mode;
             if let Some(endpoint) = endpoint {
                 message.try_extend_bytes(format!("@stdio/{index}\n").as_bytes())?;
-                channels.push(endpoint.into_untyped());
+                channels.push(endpoint);
             }
         }
         let total = (encoded.len() + 4 + 4095) & !4095;

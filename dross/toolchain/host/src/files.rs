@@ -24,10 +24,10 @@ pub fn available() -> bool {
 }
 /// A file call waits as long as the file service is there: a disk can take seconds to answer (a QEMU flush on a busy
 /// host took 4.95 s, results/sqlite-lock-x86vm), and a service that has gone closes the channel, which ends the call.
-fn deadline() -> Deadline {
+pub(crate) fn deadline() -> Deadline {
     Deadline::FOREVER
 }
-fn error(error: FileError) -> i32 {
+pub(crate) fn error(error: FileError) -> i32 {
     match error {
         FileError::NotFound => 1,
         FileError::Exists => 2,
@@ -146,6 +146,7 @@ unsafe fn text<'a>(bytes: *const u8, len: usize) -> Result<&'a str, i32> {
 }
 const APPEND: u32 = 1 << 6; // Private std-to-host open flag.
 struct Description {
+    stream: Option<fs::File>,
     append: bool,
     file: Source,
     offset: u64,
@@ -199,6 +200,39 @@ unsafe fn info(out: *mut u64, value: fs::Info, with_accessed: bool) {
         u64::from(value.mode),
     ]);
 }
+/// Promote once under the open-description lock. Existing File clones immediately
+/// switch to the service-owned cursor, even if a later spawn operation fails.
+pub(crate) unsafe fn delegate_stdio(
+    id: usize,
+    access: u32,
+) -> Result<OwnedHandle, dross_rt::Error> {
+    let mut description = unsafe { file(id) }.lock();
+    let rights = u32::from(description.readable) * fs::open_flags::READ
+        | u32::from(description.writable) * fs::open_flags::WRITE;
+    if access & !rights != 0 {
+        return Err(dross_rt::Error::AccessDenied);
+    }
+    if description.stream.is_none() {
+        let offset = description.offset;
+        let append = description.append;
+        let stream = description
+            .file
+            .with(|f| f.open_stream(rights, offset, append, deadline()))
+            .map_err(service_error)?;
+        description.stream = Some(stream);
+    }
+    description
+        .stream
+        .as_mut()
+        .unwrap()
+        .clone_stream(access, deadline())
+        .map_err(service_error)
+}
+
+pub(crate) fn service_error(err: FileError) -> dross_rt::Error {
+    native_error(error(err))
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn dross_host_file_open(
     path: *const u8,
@@ -223,6 +257,7 @@ unsafe extern "C" fn dross_host_file_open(
         };
         unsafe {
             *out = Box::into_raw(Box::new(Mutex::new(Description {
+                stream: None,
                 file,
                 offset: 0,
                 append: flags & APPEND != 0,
@@ -245,13 +280,19 @@ unsafe extern "C" fn dross_host_file_read(id: usize, bytes: *mut u8, len: usize)
         return -12; // Private host ABI status: wrong open-description access mode.
     }
     let offset = file.offset;
-    match file.file.read(offset, len, deadline()) {
+    let result = match file.stream.as_mut() {
+        Some(stream) => stream.read_stream(len, deadline()),
+        None => file.file.read(offset, len, deadline()),
+    };
+    match result {
         Ok(data) => {
             if data.len() > len {
                 return -10;
             }
             unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), bytes, data.len()) };
-            file.offset += data.len() as u64;
+            if file.stream.is_none() {
+                file.offset += data.len() as u64;
+            }
             data.len() as isize
         }
         Err(e) => -error(e) as isize,
@@ -294,6 +335,12 @@ unsafe extern "C" fn dross_host_file_write(id: usize, bytes: *const u8, len: usi
         return -12;
     }
     let offset = file.offset;
+    if let Some(stream) = file.stream.as_mut() {
+        return match stream.write_stream(bytes, deadline()) {
+            Ok(n) => n as isize,
+            Err(e) => -error(e) as isize,
+        };
+    }
     if file.append {
         return match file.file.with(|f| f.append(bytes, deadline())) {
             Ok((n, end)) => {
@@ -322,6 +369,15 @@ unsafe extern "C" fn dross_host_file_write(id: usize, bytes: *const u8, len: usi
 unsafe extern "C" fn dross_host_file_seek(id: usize, kind: u32, offset: i64, out: *mut u64) -> i32 {
     let mut file = unsafe { file(id) }.lock();
     let result = (|| {
+        if let Some(stream) = file.stream.as_mut() {
+            let position = stream
+                .seek_stream(kind, offset, deadline())
+                .map_err(error)?;
+            unsafe {
+                *out = position;
+            }
+            return Ok(());
+        }
         let position = match kind {
             0 => offset as u64,
             1 => file.offset.checked_add_signed(offset).ok_or(8)?,
