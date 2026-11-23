@@ -9,6 +9,8 @@ MSI off and read back, the IOMMU domain freed) before the next run takes the dev
 
 - release: synthetic pcid tests a complete release, handoff, partial quarantine, refused release, stale reply
            with no receipt, and a closed receipt channel. No PCI devices or writable disks are passed through.
+- irq:   i8042 edges, level SCI acknowledgement, and cross-CPU turnover with the SCI asserted.
+- pci-irq: e1000e link events across MSI replacement and direct disable through the pcid client.
 - nic:   unix-nic (e1000) under netd. One HTTP download runs across both restarts and must arrive intact; a new
          connection works after them.
 - nvme:  nvmed serving fsd's root disk, under a writer appending and syncing (the kill only with --crash-disks,
@@ -27,7 +29,8 @@ MSI off and read back, the IOMMU domain freed) before the next run takes the dev
       --bin fsd --bin nvmed --bin audiod --bin audio-restart-client --bin acpid
   DROSS_BUILD_SHA=service-check cargo build --release --manifest-path user/sdhcid/Cargo.toml --features native \\
       --target x86_64-unknown-none --bin sdhci-qemu-server
-  cargo build --release --target x86_64-unknown-none -p service-check --bin pci-restart-fixture --bin irq-check
+  cargo build --release --target x86_64-unknown-none -p service-check \\
+      --bin pci-restart-fixture --bin irq-check --bin pci-irq-check
 The kernel, init, pcid, usbd and unixd are built by stage-image.py. Logs go to --work.
 """
 import argparse
@@ -494,7 +497,21 @@ def wired(work, iommu):
     print(f'ok irq ({iommu}): keyboard and level SCI; asserted SCI handed from CPU 0 to CPU 1', flush=True)
 
 
-CASES = {'release': release, 'nic': nic, 'irq': wired, 'nvme': lambda w, i: disk(w, i, 'nvme'), 'usb': lambda w, i: disk(w, i, 'usb'),
+def pci_irq(work, iommu):
+    conf = 'native-check pci-irq-check 0\nsleep 2000\nreboot\n'
+    machine = Machine(work, conf, ['-nic', 'none', '-device', 'e1000e'], iommu,
+                      {'pci-irq-check': NATIVE / 'pci-irq-check'})
+    try:
+        machine.finish(60)
+    finally:
+        machine.close()
+    need(machine.text(), ['replaced enabled MSI; next link event reached the new route',
+                          'direct disable read back off; both notifications quiet'], machine.log)
+    print(f'ok pci-irq ({iommu}): plain MSI replacement and direct disable through pcid', flush=True)
+
+
+CASES = {'release': release, 'nic': nic, 'irq': wired, 'pci-irq': pci_irq,
+         'nvme': lambda w, i: disk(w, i, 'nvme'), 'usb': lambda w, i: disk(w, i, 'usb'),
          'sd': lambda w, i: disk(w, i, 'sd'), 'audio': audio, 'acpi': acpi}
 
 

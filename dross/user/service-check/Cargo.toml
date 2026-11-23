@@ -70,6 +70,11 @@ path = "src/bin/irq-check.rs"
 test = false
 
 [[bin]]
+name = "pci-irq-check"
+path = "src/bin/pci-irq-check.rs"
+test = false
+
+[[bin]]
 name = "pci-restart-fixture"
 path = "src/bin/pci-restart-fixture.rs"
 test = false
