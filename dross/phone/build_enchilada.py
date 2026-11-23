@@ -22,6 +22,7 @@ def main():
     p.add_argument('--mainline-dtb', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--config', type=Path, help='Finite native init configuration')
+    p.add_argument('--boot-display', type=Path, help='Versioned boot display property from the desktop profile')
     p.add_argument('--module', action='append', default=[], metavar='NAME=PATH',
                    help='Add an already prepared boot module; repeat for multiple modules')
     p.add_argument('--probe-watchdog', action='store_true',
@@ -163,6 +164,10 @@ def main():
     chosen = tree.find('/chosen')
     if chosen is None:
         p.error('adapted board tree has no /chosen node')
+    try:
+        enchilada_dtb.set_boot_display(chosen, a.boot_display.read_bytes() if a.boot_display else None)
+    except (OSError, ValueError) as error:
+        p.error(str(error))
     # Only the complete resolved driver route can introduce this handoff.
     chosen.props.pop(spmi.PROPERTY, None)
     if request is not None:

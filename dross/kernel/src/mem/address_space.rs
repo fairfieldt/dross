@@ -305,7 +305,8 @@ impl AddressSpace {
         shares.extend(snapshot.iter().map(|(_, mapping)| {
             !shared
                 && mapping.flags & (FORK_SHARED | vm::WRITE) == vm::WRITE
-                && mapping.mem.as_ref().is_some_and(|memory| Arc::strong_count(memory) <= 2)
+                && mapping.mem.as_ref().is_some_and(|memory|
+                    !memory.claims_display() && Arc::strong_count(memory) <= 2)
         }));
         let result = (|| {
             for (index, (addr, original)) in snapshot.iter().enumerate() {
@@ -325,6 +326,7 @@ impl AddressSpace {
                             shares[index],
                         )?));
                         mapping.offset = 0;
+                        mapping._display = None;
                     }
                 }
                 // The image is exclusively owned here, never loaded or exposed
@@ -1057,11 +1059,8 @@ impl AddressSpace {
         if mem.as_ref().is_some_and(|m|m.claims_display() && !m.is_wake_canvas()){return Err(Error::AccessDenied)}
         #[cfg(all(feature="enchilada-indicator-check",not(feature="enchilada-wake-peer")))]
         if mem.as_ref().is_some_and(|m|m.claims_display()){return Err(Error::AccessDenied)}
-        let _display = mem
-            .as_ref()
-            .filter(|m| m.claims_display())
-            .map(|_| crate::fbcon::Claim::new());
-        let mapping = Mapping {
+        let claims_display = mem.as_ref().is_some_and(|m| m.claims_display());
+        let mut mapping = Mapping {
             len,
             mem,
             offset,
@@ -1069,7 +1068,7 @@ impl AddressSpace {
             max_flags,
             rights,
             native_reservation,
-            _display,
+            _display: None,
         };
         if !replace {
             if let Some((&start, old)) = inner.mappings.range(..end).next_back() {
@@ -1078,19 +1077,23 @@ impl AddressSpace {
                 }
             }
             inner.charge(1)?;
-            let result = self.install(addr, &mapping);
-            if result.is_ok() {
-                if automatic {
-                    inner.next = end.saturating_add(PAGE).min(USER_TOP);
-                }
-                inner.mappings.insert(addr, mapping);
-            }
-            inner.settle();
-            drop(inner);
-            if result.is_err() {
+            let reservation = claims_display.then(crate::fbcon::Claim::reserve);
+            if let Err(error) = self.install(addr, &mapping) {
+                inner.settle();
+                drop(inner);
                 self.finish(addr, len, Vec::new());
+                // The failed installation's translations are gone before
+                // another splash scanline can reach this surface.
+                drop(reservation);
+                return Err(error);
             }
-            return result.map(|_| addr);
+            if automatic {
+                inner.next = end.saturating_add(PAGE).min(USER_TOP);
+            }
+            mapping._display = reservation.map(|reservation| reservation.commit());
+            inner.mappings.insert(addr, mapping);
+            inner.settle();
+            return Ok(addr);
         }
 
         // Prepare both edge survivors before mutating any existing Mapping.
@@ -1147,6 +1150,7 @@ impl AddressSpace {
         }
         // All backing and table allocations have succeeded. Keep the original
         // mappings in the tree until the replacement's leaf entries commit.
+        let reservation = claims_display.then(crate::fbcon::Claim::reserve);
         self.uninstall(addr, len);
         remap_barrier(self.cached_on());
         if let Err(error) = self.install(addr, &mapping) {
@@ -1161,6 +1165,7 @@ impl AddressSpace {
             inner.settle();
             drop(inner);
             self.finish(addr, len, Vec::new());
+            drop(reservation);
             return Err(error);
         }
         for (start, _) in &previous {
@@ -1169,6 +1174,7 @@ impl AddressSpace {
         for (start, survivor) in survivors {
             inner.mappings.insert(start, survivor);
         }
+        mapping._display = reservation.map(|reservation| reservation.commit());
         inner.mappings.insert(addr, mapping);
         if automatic {
             inner.next = end.saturating_add(PAGE).min(USER_TOP);
@@ -2634,19 +2640,64 @@ pub fn audit_ram_scanout() {
     let space = AddressSpace::new_in(account.clone()).unwrap();
     let at = 0x10_0000;
     assert!(!crate::fbcon::claimed());
+    let display_bytes = (160u64 * 120 * 4).next_multiple_of(PAGE);
+    let mut fake = Memory::anonymous_in(display_bytes, true, false, account.clone()).unwrap();
+    fake.mark_scanout_ram();
+    let fb = bootinfo::Framebuffer {
+        base: fake.page_phys(0), size: display_bytes, width: 160, height: 120,
+        stride: 160, format: bootinfo::PixelFormat::Bgr,
+    };
+    let fake = Arc::new(fake);
+    let backing = Arc::downgrade(&fake);
+    let console = crate::fbcon::Console::in_ram(&fb, fake, bootinfo::splash::Rotation::Normal).unwrap();
+    crate::log::init_framebuffer(console);
+    assert!(crate::fbcon::audit_splash_active());
+    crate::log::audit_emergency_fallback(&fb);
+    assert!(crate::fbcon::audit_splash_active());
+
+    let ordinary = Arc::new(Memory::anonymous_in(PAGE, true, false, account.clone()).unwrap());
+    space.map(ordinary, 0, PAGE, at, flags).unwrap();
+    assert!(matches!(space.map(ram.clone(), 0, PAGE, at, flags), Err(Error::Busy)));
+    space.unmap(at, PAGE).unwrap();
+    assert!(!crate::fbcon::claimed());
+    assert!(crate::fbcon::audit_splash_active() && backing.upgrade().is_some());
+    mem::fail_after(0);
+    let failed = space.map(ram.clone(), 0, PAGE, 0x4000_0000, flags);
+    mem::fail_after(-1);
+    assert!(matches!(failed, Err(Error::NoMemory)));
+    assert!(!crate::fbcon::claimed());
+    assert!(crate::fbcon::audit_splash_active() && backing.upgrade().is_some());
+
     space.map(ram, 0, 2 * PAGE, at, flags).unwrap();
     assert!(crate::fbcon::claimed());
+    assert!(!crate::fbcon::audit_splash_active() && backing.upgrade().is_none());
     space.unmap_range(at, PAGE).unwrap();
     assert!(crate::fbcon::claimed());
+    let private = AddressSpace::new_in(account.clone()).unwrap();
+    space.copy_into(&private, account.clone(), false).unwrap();
+    {
+        let inner = private.inner.lock();
+        let copied = &inner.mappings[&(at + PAGE)];
+        let memory = copied.mem.as_ref().unwrap();
+        assert!(!memory.claims_display() && copied._display.is_none());
+        assert_ne!(memory.page_phys(0), physical + PAGE);
+    }
+    let shared = AddressSpace::new_in(account.clone()).unwrap();
+    space.copy_into(&shared, account.clone(), true).unwrap();
+    assert!(shared.inner.lock().mappings[&(at + PAGE)]._display.is_some());
     space.unmap(at + PAGE, PAGE).unwrap();
+    assert!(crate::fbcon::claimed());
+    shared.unmap(at + PAGE, PAGE).unwrap();
+    drop(shared);
     assert!(!crate::fbcon::claimed());
+    drop(private);
     let alias = space.map(window, 0, PAGE, at, flags).unwrap();
     assert!(crate::fbcon::claimed());
     space.unmap(alias, PAGE).unwrap();
     assert!(!crate::fbcon::claimed());
     drop(space);
     assert_eq!(account.stats()[0], 0);
-    crate::println!("paging: RAM scanout cache attributes, composition and claim retirement passed");
+    crate::println!("paging: RAM scanout cache attributes, composition, mapping rollback, fork and claim retirement passed");
 }
 
 /// Empties a process root's user entries, leaving the kernel's (KERNEL_ROOT_ENTRY) in place.

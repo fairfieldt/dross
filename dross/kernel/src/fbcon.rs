@@ -4,15 +4,16 @@
 
 use bootinfo::{Framebuffer, PixelFormat, splash::{self, Layout, Log, Rotation}};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-/// Mappings of the framebuffer by programs (a display server). While there are any, the log stays off the
-/// screen, except for a panic or a reset.
+/// Mappings and in-flight reservations. While there are any, normal
+/// framebuffer log writes stop.
 static CLAIMS: AtomicUsize = AtomicUsize::new(0);
-// Serialize the last release/clear with a new display owner. Logging only reads
-// CLAIMS, so it never takes this lock while holding the serial console lock.
-static OWNERSHIP: spin::Mutex<()> = spin::Mutex::new(());
+// True after a successful handoff, until the last claim/reservation is gone.
+// Serialize the last release/clear with a new owner or reservation.
+static OWNERSHIP: spin::Mutex<bool> = spin::Mutex::new(false);
 static SPLASH_DUE: AtomicU64 = AtomicU64::new(u64::MAX);
+static SPLASH_ABORTED: AtomicBool = AtomicBool::new(false);
 // A prepared frame holds this only for a single row of stores. A display
 // handoff takes it once to invalidate any outstanding frame snapshot.
 static SPLASH_WRITER: spin::Mutex<Option<usize>> = spin::Mutex::new(None);
@@ -26,15 +27,30 @@ static SPLASH_WRITER: spin::Mutex<Option<usize>> = spin::Mutex::new(None);
 #[cfg(feature="enchilada-wake-peer")] const TOP:usize=2200;
 #[cfg(all(feature="enchilada-indicator-check",not(feature="enchilada-wake-peer")))] const TOP:usize=64;
 pub struct Claim(());
+pub struct Reservation(Claim);
 
 impl Claim {
-    pub fn new() -> Claim {
+    pub fn reserve() -> Reservation {
         let _ownership = OWNERSHIP.lock();
         if CLAIMS.fetch_add(1, Ordering::AcqRel) == 0 {
+            // Drain an already-started console character or splash scanline.
+            // The count prevents any new normal write before PTE installation.
+            crate::log::pause_framebuffer();
+            drop(SPLASH_WRITER.lock());
+        }
+        Reservation(Claim(()))
+    }
+}
+
+impl Reservation {
+    pub fn commit(self) -> Claim {
+        let mut handed_off = OWNERSHIP.lock();
+        if !*handed_off {
+            *handed_off = true;
             crate::log::end_splash();
             crate::println!("display: taken by a program; the log continues off screen");
         }
-        Claim(())
+        self.0
     }
 }
 
@@ -48,9 +64,10 @@ impl Clone for Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let _ownership = OWNERSHIP.lock();
-        if CLAIMS.load(Ordering::Acquire) == 1 {
+        let mut handed_off = OWNERSHIP.lock();
+        if CLAIMS.load(Ordering::Acquire) == 1 && *handed_off {
             crate::log::resume_framebuffer();
+            *handed_off = false;
         }
         CLAIMS.fetch_sub(1, Ordering::AcqRel);
     }
@@ -60,10 +77,33 @@ pub fn claimed() -> bool {
     CLAIMS.load(Ordering::Acquire) != 0
 }
 
+/// Fatal reporting must be able to stop future rows without acquiring any
+/// lock, even when another CPU stopped partway through a framebuffer store.
+pub fn abort_splash() {
+    SPLASH_ABORTED.store(true, Ordering::Release);
+    SPLASH_DUE.store(u64::MAX, Ordering::Release);
+}
+
+#[cfg(all(target_arch = "aarch64", feature = "audit-test"))]
+pub fn audit_splash_active() -> bool {
+    SPLASH_WRITER.lock().is_some()
+}
+
+#[cfg(all(target_arch = "aarch64", feature = "audit-test"))]
+pub fn audit_with_splash_writer_held(f: impl FnOnce()) {
+    let _writer = SPLASH_WRITER.lock();
+    f();
+}
+
+#[cfg(all(target_arch = "aarch64", feature = "audit-test"))]
+pub fn audit_reset_abort() {
+    assert!(SPLASH_ABORTED.swap(false, Ordering::AcqRel));
+}
+
 /// Paint on an idle CPU, never from a log producer or a timer interrupt.
 /// CPU 0 alone arms the deadline, and stops waking once the log catches up.
 pub fn splash_idle() -> Option<u64> {
-    if crate::cpu::index() != 0 {
+    if crate::cpu::index() != 0 || SPLASH_ABORTED.load(Ordering::Acquire) {
         return None;
     }
     let due = SPLASH_DUE.load(Ordering::Acquire);
@@ -93,9 +133,12 @@ pub struct SplashFrame {
 impl SplashFrame {
     fn paint(self) {
         self.layout.log_rows(&self.log, |offset, step, row| {
+            if SPLASH_ABORTED.load(Ordering::Acquire) {
+                return false;
+            }
             {
                 let writer = SPLASH_WRITER.lock();
-                if *writer != Some(self.base) || claimed() {
+                if *writer != Some(self.base) || claimed() || SPLASH_ABORTED.load(Ordering::Acquire) {
                     return false;
                 }
                 let base = self.base as *mut u32;
@@ -146,6 +189,10 @@ unsafe impl Send for Console {}
 impl Console {
     pub fn clear(&mut self) {
         self.end_splash();
+        self.clear_pixels();
+    }
+
+    fn clear_pixels(&mut self) {
         self.col = 0;
         self.row = 0;
         // SAFETY: see Text.
@@ -215,7 +262,7 @@ impl Console {
     }
 
     pub fn start_splash(&mut self, rotation: Rotation) -> bool {
-        if cfg!(feature = "enchilada-indicator-check") {
+        if cfg!(feature = "enchilada-indicator-check") || SPLASH_ABORTED.load(Ordering::Acquire) {
             return false;
         }
         let Some(layout) = Layout::new(self.width, self.height, self.stride, self.bytes, self.format, rotation) else {
@@ -236,6 +283,21 @@ impl Console {
         }
         *SPLASH_WRITER.lock() = None;
         SPLASH_DUE.store(u64::MAX, Ordering::Release);
+        true
+    }
+
+    /// Called under the console's try-lock after abort_splash. A missed
+    /// writer lock means serial only. Retained reporting never clears pixels.
+    pub fn emergency_output(&mut self, clear: bool, first: bool) -> bool {
+        let was_splash = self.splash.is_some();
+        if was_splash {
+            let Some(mut writer) = SPLASH_WRITER.try_lock() else { return false };
+            *writer = None;
+            self.splash = None;
+        }
+        if clear && (was_splash || (first && claimed())) {
+            self.clear_pixels();
+        }
         true
     }
 
@@ -354,6 +416,7 @@ impl Console {
         if let Some((_, log)) = self.splash.as_mut() {
             let byte = u8::try_from(c).unwrap_or(b'?');
             if log.put(byte)
+                && !SPLASH_ABORTED.load(Ordering::Acquire)
                 && SPLASH_DUE.compare_exchange(u64::MAX, crate::time::now_ns(), Ordering::AcqRel, Ordering::Relaxed).is_ok()
                 && crate::smp::online() > 1
                 && crate::cpu::index() != 0

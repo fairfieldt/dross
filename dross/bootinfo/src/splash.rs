@@ -45,6 +45,7 @@ pub enum Rotation {
 /// A kernel-only display property from the resolved desktop image profile.
 /// Older images and unknown encodings leave the ordinary diagnostic console.
 pub const MODULE: &str = "boot-display";
+pub const FDT_PROPERTY: &str = "dross,boot-display";
 
 impl Rotation {
     pub fn decode(property: &[u8]) -> Option<Self> {

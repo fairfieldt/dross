@@ -75,8 +75,12 @@ pub fn init(fb: &bootinfo::Framebuffer, rotation: Option<bootinfo::splash::Rotat
 
 fn line(w: &mut Serial, args: fmt::Arguments) {
     let us = crate::time::now_ns() / 1000;
-    let _ = write!(w, "[{:5}.{:06}] {}\n", us / 1_000_000, us % 1_000_000, args);
+    write_line(w, us, args);
     crate::log_ring::add(us, args);
+}
+
+fn write_line(w: &mut Serial, us: u64, args: fmt::Arguments) {
+    let _ = write!(w, "[{:5}.{:06}] {}\n", us / 1_000_000, us % 1_000_000, args);
 }
 
 /// Queued program lines, which `f` writes in pieces through the writer it is given, all under one hold of the
@@ -135,6 +139,10 @@ pub fn end_splash() {
     });
 }
 
+pub fn pause_framebuffer() {
+    x86_64::instructions::interrupts::without_interrupts(|| drop(SERIAL.lock()));
+}
+
 pub fn splash_frame(now: u64) -> Option<crate::fbcon::SplashFrame> {
     x86_64::instructions::interrupts::without_interrupts(|| {
         SERIAL.try_lock()?.fb.as_mut()?.splash_frame(now)
@@ -147,18 +155,18 @@ static EMERGENCY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 
 pub fn emergency(args: fmt::Arguments) {
     let first = !EMERGENCY.swap(true, core::sync::atomic::Ordering::Relaxed);
-    match SERIAL.try_lock() {
-        Some(mut s) => {
-            // A program's pixels aren't in the console's copy of the text, so it wouldn't erase them.
-            if first && let Some(fb) = &mut s.fb {
-                if fb.end_splash() || crate::fbcon::claimed() { fb.clear(); }
-            }
-            // What programs said before this, unless another CPU is in the middle of it.
-            crate::log_ring::before_kernel_line(&mut |us, text, start, end| piece(&mut s, us, text, start, end));
-            line(&mut s, args)
-        }
-        None => line(&mut Serial { fb: None }, args),
+    crate::fbcon::abort_splash();
+    let us = crate::time::now_ns() / 1000;
+    if let Some(mut s) = SERIAL.try_lock()
+        && s.fb.as_mut().is_none_or(|fb| fb.emergency_output(true, first))
+    {
+        // What programs said before this, unless another CPU is in the middle of it.
+        crate::log_ring::before_kernel_line(&mut |us, text, start, end| piece(&mut s, us, text, start, end));
+        write_line(&mut s, us, args);
+    } else {
+        write_line(&mut Serial { fb: None }, us, args);
     }
+    crate::log_ring::try_add_emergency(us, args);
 }
 
 #[macro_export]
