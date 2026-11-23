@@ -477,6 +477,17 @@ impl File {
         handle.ok_or(FileError::Failed)
     }
 
+    /// Register a local rendezvous on this pinned file. Keep the file open
+    /// while accepting. Each empty listener message carries one client channel.
+    pub fn listen_local(&mut self, deadline: Deadline) -> Result<OwnedHandle, FileError> {
+        self.stream_endpoint(super::schema::FILE_LISTEN_LOCAL, &[], deadline)
+    }
+
+    /// Open a fresh duplex channel to the listener on this writable file.
+    pub fn connect_local(&mut self, deadline: Deadline) -> Result<OwnedHandle, FileError> {
+        self.stream_endpoint(super::schema::FILE_CONNECT_LOCAL, &[], deadline)
+    }
+
     /// A fresh sequential cursor on this pinned file. Only the requested access is delegated.
     pub fn open_stream(
         &mut self,

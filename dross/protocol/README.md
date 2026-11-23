@@ -182,6 +182,13 @@ the shared cursor by completed I/O. Append chooses EOF in the write operation.
 u64 offset. Each stream is a separate RPC reader. The final endpoint on the
 open owner releases its inode and locks.
 
+FILE ordinals 18 and 19, `LISTEN_LOCAL` and `CONNECT_LOCAL`, take no body
+and require a writable file connection. Each returns one channel. The first
+registers a listener on the pinned inode until that file connection closes.
+A second listener receives EXISTS. CONNECT_LOCAL creates a duplex pair and
+delivers the server end in an empty message on the listener. A full listener
+queue returns BUSY. No payload bytes or endpoint addresses are stored on disk.
+
 ## Native networking
 
 NETWORK, TCP_STREAM, TCP_LISTENER and NETWORK_OBSERVER use major version 1.

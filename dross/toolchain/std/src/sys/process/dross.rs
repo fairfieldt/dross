@@ -409,6 +409,9 @@ impl Drop for Process {
     }
 }
 impl Process {
+    pub(crate) fn raw_handle(&self) -> u32 {
+        self.handle
+    }
     pub fn id(&self) -> u32 {
         self.pid
     }

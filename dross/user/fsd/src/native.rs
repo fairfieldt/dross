@@ -55,6 +55,7 @@ impl Drop for Directory {
 pub struct Objects {
     directories: Vec<Directory>,
     files: Vec<(Client, FileConnection, u64, u64)>,
+    listeners: Vec<(u64, Handle, Channel)>,
     notify: Handle,
     /// The broker's control channels for each service, with what its clients reach and whether they may write.
     providers: Vec<(OwnedHandle, String, bool)>,
@@ -421,6 +422,7 @@ impl Objects {
         Ok(Self {
             directories,
             files: Vec::new(),
+            listeners: Vec::new(),
             notify,
             providers: Vec::new(),
             read_message: alloc::vec![0; schema::MAX_MESSAGE_BYTES],
@@ -1000,8 +1002,42 @@ impl Objects {
             self.close_error = error;
         }
     }
+    /// The inode gives the rendezvous its name even after a rename. The
+    /// registering file connection pins it and owns its entire lifetime.
+    fn local_connection(
+        &mut self,
+        fd: i32,
+        owner: Handle,
+        ordinal: u32,
+    ) -> Result<(Vec<u8>, Option<Handle>), i32> {
+        let inode = super::file_info(fd).map_err(wire_code)?.inode;
+        let at = self.listeners.iter().position(|(i, _, _)| *i == inode);
+        if ordinal == schema::FILE_LISTEN_LOCAL {
+            if at.is_some() {
+                return Err(code::EXISTS);
+            }
+            self.listeners.try_reserve(1).map_err(|_| code::LIMIT)?;
+            let (send, receive) = Channel::pair().map_err(|_| code::LIMIT)?;
+            self.listeners.push((inode, owner, send));
+            return Ok((Vec::new(), Some(receive.into_raw())));
+        }
+        let at = at.ok_or(code::NOT_FOUND)?;
+        let (client, server) = Channel::pair().map_err(|_| code::LIMIT)?;
+        let mut message = owned::Message::new();
+        message
+            .try_push_handle(server.into_untyped())
+            .map_err(|_| code::LIMIT)?;
+        self.listeners[at].2.try_send(message).map_err(|e| match e.error {
+            Error::ShouldWait => code::BUSY,
+            Error::PeerClosed => code::NOT_FOUND,
+            _ => code::FAILED,
+        })?;
+        Ok((Vec::new(), Some(client.into_raw())))
+    }
+
     fn drop_file(&mut self, at: usize, mapped: &mut [Mapped]) {
         let (client, _, watch, _) = self.files.swap_remove(at);
+        self.listeners.retain(|(_, owner, _)| *owner != client.ch);
         let _ = self.closures.forget(watch);
         // Stream clones have their own channel but pin this same open owner.
         if self
@@ -1160,6 +1196,21 @@ impl Objects {
                                 return reply(channel, schema::PROTOCOL_FILE, ordinal, id, result);
                             }
                         };
+                        if matches!(ordinal, schema::FILE_LISTEN_LOCAL | schema::FILE_CONNECT_LOCAL) {
+                            let deadline = Deadline::at_monotonic_ns(
+                                u64_at(&buffer[schema::MAX_HEADER_BYTES..length], 0).unwrap_or(0),
+                            );
+                            let result = if !writable {
+                                Err(code::DENIED)
+                            } else if !request.is_empty() {
+                                Err(code::INVALID)
+                            } else if deadline.has_elapsed() {
+                                Err(code::TIMED_OUT)
+                            } else {
+                                self.local_connection(fd, channel, ordinal)
+                            };
+                            return reply(channel, schema::PROTOCOL_FILE, ordinal, id, result);
+                        }
                         if ordinal == file_ops::READ {
                             if !self.coordination.readable(fd) {
                                 return reply(
