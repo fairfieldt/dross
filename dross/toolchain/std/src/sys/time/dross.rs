@@ -7,7 +7,9 @@ pub struct Instant(Duration);
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub struct SystemTime(Duration);
 
-pub const UNIX_EPOCH: SystemTime = SystemTime(Duration::from_secs(0));
+// Store durations from the start of the signed 64-bit Unix seconds range.
+// This keeps ordering and subtraction exact across the Unix epoch.
+pub const UNIX_EPOCH: SystemTime = SystemTime(Duration::from_secs(1 << 63));
 
 impl Instant {
     pub fn now() -> Instant {
@@ -43,7 +45,8 @@ impl SystemTime {
             unsafe { dross_host_walltime(&mut seconds, &mut nanos) },
             "no boot wall clock provided"
         );
-        SystemTime(Duration::new(seconds, nanos))
+        UNIX_EPOCH.checked_add_duration(&Duration::new(seconds, nanos))
+            .expect("wall clock exceeds SystemTime range")
     }
 
     pub fn sub_time(&self, other: &SystemTime) -> Result<Duration, Duration> {
