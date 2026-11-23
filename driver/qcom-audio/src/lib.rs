@@ -50,3 +50,7 @@ pub mod enchilada_slim;
 
 #[cfg(feature = "capture-wire")]
 pub mod capture_stream;
+
+/// The headset's source-specific capture: `SLIMBUS_7_TX` and the handoff from HFP.
+#[cfg(feature = "headset-capture")]
+pub mod hfp_route;

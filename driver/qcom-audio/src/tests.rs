@@ -1,5 +1,5 @@
 use crate::{
-    afe::{self, I2sConfig},
+    afe::{self, I2sConfig, SlimbusConfig},
     apr::{self, Transport},
     max98927::{self, Amplifier},
     *,
@@ -322,4 +322,76 @@ fn native_adapter_retains_owner_on_geni_admission_failure_without_writes() {
     assert!(matches!(result, Err(Error::Transport(qcom_geni::Error::Unsupported))));
     assert!(!gone.get());
     assert_eq!(writes.get(), 0);
+}
+
+/// The headset's port: a SLIMbus TX port on channel 7, mono s16, in-band only.
+#[test]
+fn slimbus_capture_port_is_exact_and_inband() {
+    let b = SlimbusConfig::hands_free(16_000).encode(afe::SLIMBUS_7_TX).unwrap();
+    // The v2 envelope: port, payload size 36, and no addresses or memory-map handle.
+    assert_eq!(&b[..4], &[0x0F, 0x40, 36, 0]);
+    assert_eq!(&b[4..16], &[0; 12]);
+    // The parameter header, then `afe_param_id_slimbus_cfg` (q6afe.c:420-466).
+    assert_eq!(&b[16..20], &0x0001_020cu32.to_le_bytes());
+    assert_eq!(&b[20..24], &0x0001_0212u32.to_le_bytes());
+    assert_eq!(&b[24..26], &24u16.to_le_bytes());
+    assert_eq!(&b[26..28], &[0, 0]);
+    assert_eq!(&b[28..32], &1u32.to_le_bytes(), "AFE_API_VERSION_SLIMBUS_CONFIG");
+    assert_eq!(&b[32..34], &2u16.to_le_bytes(), "the second SLIMbus block");
+    assert_eq!(&b[34..36], &16u16.to_le_bytes(), "16-bit samples");
+    assert_eq!(&b[36..38], &[0, 0], "the hardware converts nothing");
+    assert_eq!(&b[38..40], &1u16.to_le_bytes(), "mono");
+    assert_eq!(&b[40..48], &[0; 8], "no shared channels");
+    assert_eq!(&b[48..52], &16_000u32.to_le_bytes());
+    // CVSD's back end is the narrowband rate, and nothing else is accepted here.
+    let narrow = SlimbusConfig::hands_free(8_000).encode(afe::SLIMBUS_7_TX).unwrap();
+    assert_eq!(&narrow[48..52], &8_000u32.to_le_bytes());
+    for rate in [11_025, 44_100, 48_000, 0] {
+        assert_eq!(SlimbusConfig::hands_free(rate).encode(afe::SLIMBUS_7_TX), Err(Error::Unsupported));
+    }
+    assert_eq!(SlimbusConfig::hands_free(16_000).encode(0x1006), Err(Error::Unsupported));
+}
+
+/// Configure, start, poll to running, stop: the port's whole life, on the wire.
+#[test]
+fn slimbus_capture_port_configures_starts_and_stops() {
+    let w = Rc::new(Wire::default());
+    let mut p = afe::Port::new(endpoint(w.clone()), afe::SLIMBUS_7_TX).unwrap();
+    // The I2S configuration is not this port's, and a start needs a configuration.
+    assert_eq!(p.configure(config()), Err(Error::Unsupported));
+    assert_eq!(p.start_capture(), Err(Error::Busy));
+    p.configure_slimbus(SlimbusConfig::hands_free(16_000)).unwrap();
+    assert_eq!(p.state(), afe::State::Configuring);
+    assert_eq!(&w.sent.borrow()[0][20..24], &[0x0F, 0x40, 36, 0]);
+    w.rx.borrow_mut().push_back(reply(1, afe::SET_PARAM_V2, 0));
+    assert!(p.poll().unwrap());
+    assert_eq!(p.state(), afe::State::Configured);
+
+    p.start_capture().unwrap();
+    assert_eq!(p.state(), afe::State::Starting);
+    assert_eq!(&w.sent.borrow()[1][20..], &[0x0F, 0x40, 0, 0], "the port, and nothing else");
+    assert!(!p.poll().unwrap());
+    w.rx.borrow_mut().push_back(reply(2, afe::DEVICE_START, 0));
+    assert!(p.poll().unwrap());
+    assert_eq!(p.state(), afe::State::Running);
+
+    p.stop().unwrap();
+    assert_eq!(p.state(), afe::State::Stopping);
+    w.rx.borrow_mut().push_back(reply(3, afe::DEVICE_STOP, 0));
+    assert!(p.poll().unwrap());
+    assert_eq!(p.state(), afe::State::Stopped);
+}
+
+/// A start the DSP refuses leaves the port uncertain, never running.
+#[test]
+fn a_refused_slimbus_start_is_not_running() {
+    let w = Rc::new(Wire::default());
+    let mut p = afe::Port::new(endpoint(w.clone()), afe::SLIMBUS_7_TX).unwrap();
+    p.configure_slimbus(SlimbusConfig::hands_free(8_000)).unwrap();
+    w.rx.borrow_mut().push_back(reply(1, afe::SET_PARAM_V2, 0));
+    assert!(p.poll().unwrap());
+    p.start_capture().unwrap();
+    w.rx.borrow_mut().push_back(reply(2, afe::DEVICE_START, 5));
+    assert_eq!(p.poll(), Err(Error::Dsp(5)));
+    assert_eq!(p.state(), afe::State::Uncertain);
 }

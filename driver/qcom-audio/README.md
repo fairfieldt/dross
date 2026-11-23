@@ -175,3 +175,28 @@ Console lines after the APR stage, last on screen:
   refusal into AccessDenied, and the console could not tell them apart.
   Causes: `timed out`, `ADSP watchdog IRQ`, `ADSP restarted`, `ADSP fatal or item lost`, `custody`, `APR send`,
   `APR receive`, `APR reply`, `SMEM`, `SMP2P acknowledge`, `LPASS IRQ state`.
+
+## Headset capture route (feature `headset-capture`)
+
+`src/hfp_route.rs` is the Bluetooth headset's own capture source: the AFE port `SLIMBUS_7_TX`
+(`0x400F`, `afe.rs`), configured mono s16 at the codec's back-end rate (8 kHz for CVSD, 16 kHz for
+mSBC) and started before the read stream opens, stopped before it closes. `src/afe.rs` carries the
+SLIMbus configuration payload (`afe_param_id_slimbus_cfg`: minor version, SLIMbus device, bit width,
+data format, channels, shared-channel mapping, sample rate) and the device start and stop, all
+in-band. Pinned references: Linux v6.12 commit `adc218676eef25575469234709c2d87185ca223a`,
+`sound/soc/qcom/qdsp6/q6afe.c` lines 28-30 (`AFE_PORT_CMD_DEVICE_START`/`STOP`,
+`AFE_PORT_CMD_SET_PARAM_V2`), 42 (`AFE_PARAM_ID_SLIMBUS_CONFIG`), 81 (API version), 89-115
+(`AFE_PORT_ID_SLIMBUS_MULTI_CHAN_n_TX`, channel 0 = `0x4001`, two per channel), 420-466 (the
+configuration struct); the port's number is the mixer path's `SLIM_7_TX` (plan
+`bluetooth-headset-mic.md` §4), and its SLIMbus device is the second block, the Bluetooth chip's
+`slim@17240000` (Stage A check against the OnePlus techpack).
+
+The stream and the mixer are **not** this module's: `hfp_route::Stream` (open at a rate with one
+period's size, read a period, close and confirm) and `hfp_route::Mixer` (`MultiMedia1 Mixer
+SLIM_7_TX` connect and disconnect) are the shared capture work's, so one owner holds the ASM read
+session, the mapped periods and the lease for both sources. Only the headset's plan opens: another
+AFE port, SLIMbus port or rate is refused, with no fallback to the built-in microphone.
+
+Checks: `cargo test --offline -p qcom-audio --features headset-capture` (the SLIMbus payload byte by
+byte, the configure-start-poll-stop life on the wire, a refused start, and the route's own
+open/read/close, narrowband doubling, refusals and failed steps).
