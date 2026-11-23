@@ -19,7 +19,7 @@ struct Hardware<'a, S, F> {
     #[cfg(feature = "enchilada-bottom-meter")]
     live_pin: Option<&'a crate::board::qcom_codec_deadline::Lease>,
     #[cfg(feature = "enchilada-bottom-meter")]
-    measured: (u8, i8, i8),
+    measured: (u8, i8, i8, i8),
 }
 impl<S: Shared, F: Fn() -> Result<(), Error>> Transport for Hardware<'_, S, F> {
     fn now_us(&self) -> u64 {
@@ -128,6 +128,7 @@ impl<S: Shared, F: Fn() -> Result<(), Error>> cs::Endpoint for Hardware<'_, S, F
             self.measured.0 = self.measured.0.checked_add(1).ok_or(E::Invalid)?;
             self.measured.1 = self.measured.1.max(level.peak_dbfs);
             self.measured.2 = self.measured.2.max(level.rms_dbfs);
+            self.measured.3 = self.measured.3.max(level.ac_rms_dbfs);
             Ok(())
         }
         #[cfg(not(feature = "enchilada-bottom-meter"))]
@@ -174,7 +175,7 @@ pub(super) fn qualify<S: Shared>(
         #[cfg(feature = "enchilada-bottom-meter")]
         live_pin: None,
         #[cfg(feature = "enchilada-bottom-meter")]
-        measured: (0, -96, -96),
+        measured: (0, -96, -96, -96),
     };
     let until = (end / 1000).min(io.now_us() + 500_000);
     let mut session = cs::Session::new(&mut io, cs::Input::Bottom, until).map_err(audio_error)?;
@@ -264,7 +265,7 @@ pub(super) fn level<S: Shared>(
         peer: Some(peer),
         bank: &bank,
         live_pin: Some(lease),
-        measured: (0, -96, -96),
+        measured: (0, -96, -96, -96),
     };
     let until = (end / 1000).min(
         io.now_us()
@@ -302,13 +303,13 @@ pub(super) fn level<S: Shared>(
         })?;
     drop(graph);
     bank.seal_capture_page(&io.page)?;
-    let (count, peak, rms) = io.measured;
+    let (count, peak, rms, ac) = io.measured;
     drop(io);
     if super::capture_basic(probe, window, &stop, end, &check)? != 0 {
         return Err(Error::Busy);
     }
     crate::println!(
-        "qcom-capture: {count} bottom periods (20ms x 48k), max peak={peak} rms={rms} dBFS; erased, graph closed, AFE stopped"
+        "qcom-capture: {count} bottom periods (20ms x 48k), max peak={peak} rms={rms} AC-rms={ac} dBFS; erased, graph closed, AFE stopped"
     );
     Ok(())
 }

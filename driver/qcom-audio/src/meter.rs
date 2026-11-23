@@ -6,6 +6,8 @@ use crate::{Error, Result};
 pub struct Level {
     pub peak_dbfs: i8,
     pub rms_dbfs: i8,
+    /// RMS after removing the block mean. A low, nearly constant ADC code is not speech.
+    pub ac_rms_dbfs: i8,
     pub tone_1khz: bool,
 }
 // sin(2*pi*n/48), n=0..12, rounded to Q15. 20 whole cycles per period.
@@ -42,8 +44,10 @@ pub fn block(bytes: &mut [u8]) -> Result<Level> {
         return Err(Error::Invalid);
     }
     let (mut e, mut peak, mut i, mut q) = (0u64, 0u32, 0i64, 0i64);
+    let mut sum = 0i64;
     for (t, b) in bytes.chunks_exact(2).enumerate() {
         let x = i64::from(i16::from_le_bytes([b[0], b[1]]));
+        sum += x;
         e += (x * x) as u64;
         peak = peak.max(x.unsigned_abs() as u32);
         i += x * sin(t);
@@ -56,6 +60,7 @@ pub fn block(bytes: &mut [u8]) -> Result<Level> {
     Ok(Level {
         peak_dbfs: db(u64::from(peak).pow(2), 1 << 30),
         rms_dbfs: db(e, 960 << 30),
+        ac_rms_dbfs: db(960 * e - (sum * sum) as u64, 960u64.pow(2) << 30),
         tone_1khz: e >= (960u64 << 30) / 1_000_000 && 4 * bin >= i128::from(e) * 960 * 32767 * 32767,
     })
 }
@@ -67,7 +72,7 @@ mod tests {
     fn level_and_1khz_selectivity() {
         for (freq, found) in [(1, true), (2, false), (3, false)] {
             let mut b: Vec<_> = (0..960).flat_map(|t| ((sin(t * freq) / 4) as i16).to_le_bytes()).collect();
-            assert_eq!(block(&mut b), Ok(Level { peak_dbfs: -12, rms_dbfs: -15, tone_1khz: found }));
+            assert_eq!(block(&mut b), Ok(Level { peak_dbfs: -12, rms_dbfs: -15, ac_rms_dbfs: -15, tone_1khz: found }));
             assert!(b.iter().all(|x| *x == 0));
         }
     }
@@ -78,7 +83,7 @@ mod tests {
         for x in b.chunks_exact_mut(2) {
             x.copy_from_slice(&i16::MIN.to_le_bytes())
         }
-        assert_eq!(block(&mut b), Ok(Level { peak_dbfs: 0, rms_dbfs: 0, tone_1khz: false }));
+        assert_eq!(block(&mut b), Ok(Level { peak_dbfs: 0, rms_dbfs: 0, ac_rms_dbfs: -96, tone_1khz: false }));
         let mut b = [0xff; 17];
         assert_eq!(block(&mut b), Err(Error::Invalid));
         assert_eq!(b, [0; 17]);
