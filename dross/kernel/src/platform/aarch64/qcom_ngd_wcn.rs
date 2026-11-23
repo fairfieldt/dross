@@ -122,13 +122,131 @@ impl Proof {
     }
 }
 
-/// The register window and the two queries, as the owner provides them: the census reads the
-/// controller's status and asks for one device's logical address by element address. Implemented by
-/// the owner's NGD port; this module decides what is asked and what counts as an answer.
+/// The NGD's register window as its owner maps it: 32-bit reads and writes at offsets from the
+/// window's base, a barrier between the message and the poll, and the caller's clock. The census
+/// takes this, never a physical address: the kernel owns the mapping (`kernel_mmio_owned`) and the
+/// CPU reaches the WCN only through it.
+pub(super) trait Window {
+    fn read32(&mut self, offset: u64) -> u32;
+    fn write32(&mut self, offset: u64, value: u32);
+    /// The write barrier the stock send path takes before it polls (`msm_send_msg_buf`'s `mb()`).
+    fn fence(&mut self);
+    fn now_ns(&self) -> u64;
+}
+
+/// The register offsets of `slim-msm-ngd.c:44-55`, from the window's base.
+pub(super) mod reg {
+    pub const INT_STAT: u64 = 0x14;
+    pub const INT_CLR: u64 = 0x18;
+    pub const TX_MSG: u64 = 0x30;
+    pub const RX_MSG: u64 = 0x70;
+}
+/// `NGD_INT_TX_MSG_SENT`, `NGD_INT_RX_MSG_RCVD`, and the four error bits.
+pub(super) const SENT: u32 = 1 << 31;
+pub(super) const RX: u32 = 1 << 30;
+pub(super) const ERRORS: u32 = 0x2e00_0000;
+
+/// The two queries over a caller's mapped window, with the stock protocol: the message written word
+/// by word, a barrier, then the sent and received interrupts waited for and cleared, the answer's
+/// length read from its own header and verified, and every wait bounded.
+/// The shape the census asks through: the controller's registers and one address query. `Port`
+/// implements it over a mapped window; the tests implement it over a mocked bus.
 pub(super) trait Queries {
     fn read(&mut self, offset: u64) -> Result<u32, Error>;
     fn address_of(&mut self, tid: u8, ea: [u8; 6]) -> Result<Option<u8>, Error>;
     fn now_ns(&self) -> u64;
+}
+
+pub(super) struct Port<W: Window> {
+    window: W,
+    until: u64,
+}
+
+impl<W: Window> Port<W> {
+    pub(super) fn new(window: W, end_ns: u64) -> Self {
+        let until = end_ns.min(window.now_ns().saturating_add(1_000_000_000));
+        Port { window, until }
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        if self.window.now_ns() >= self.until {
+            return Err(Error::TimedOut);
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self, bit: u32) -> Result<(), Error> {
+        for _ in 0..50_000 {
+            self.check()?;
+            let status = self.window.read32(reg::INT_STAT);
+            if status & ERRORS != 0 {
+                return Err(Error::AccessDenied);
+            }
+            if status & bit != 0 {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err(Error::TimedOut)
+    }
+}
+
+impl<W: Window> Queries for Port<W> {
+    fn read(&mut self, offset: u64) -> Result<u32, Error> {
+        self.check()?;
+        Ok(self.window.read32(offset))
+    }
+
+    /// The address query of `ngd_get_laddr`: the message written in order, a barrier, the sent
+    /// interrupt cleared, the answer's length verified from its own header, and the reply matched
+    /// on class, code, tid and the echoed element address.
+    fn address_of(&mut self, tid: u8, ea: [u8; 6]) -> Result<Option<u8>, Error> {
+        self.check()?;
+        if self.window.read32(reg::INT_STAT) & (SENT | RX | ERRORS) != 0 {
+            return Err(Error::Busy);
+        }
+        let mut query = [0x4a, 0x0d, 0xff, 0, 0, 0, 0, 0, 0, 0];
+        query[3] = tid;
+        query[4..].copy_from_slice(&ea);
+        for (i, word) in query.chunks(4).enumerate() {
+            let mut w = [0u8; 4];
+            w[..word.len()].copy_from_slice(word);
+            self.window.write32(reg::TX_MSG + i as u64 * 4, u32::from_le_bytes(w));
+        }
+        // The stock send path's barrier: the words are out before the interrupt is polled.
+        self.window.fence();
+        self.wait(SENT)?;
+        self.window.write32(reg::INT_CLR, SENT);
+        self.wait(RX)?;
+        // The answer's own header says how long it is; a length that is not the address reply's, or
+        // that runs past the window, is not an answer.
+        let header = self.window.read32(reg::RX_MSG).to_le_bytes();
+        let length = usize::from(header[0] & 0x1f);
+        if length < 3 || length > 32 {
+            return Err(Error::InvalidArgs);
+        }
+        let mut frame = [0u8; 32];
+        frame[..4].copy_from_slice(&header);
+        for i in 1..length.div_ceil(4) {
+            frame[i * 4..i * 4 + 4].copy_from_slice(&self.window.read32(reg::RX_MSG + i as u64 * 4).to_le_bytes());
+        }
+        self.window.write32(reg::INT_CLR, RX);
+        let frame = &frame[..length];
+        if length != 11 || frame[0] >> 5 != 6 || frame[1] != 0x0e || frame[3] != tid {
+            return Err(Error::InvalidArgs);
+        }
+        if frame[4..10] == [0; 6] {
+            return Ok(None);
+        }
+        if frame[4..10] != ea || frame[10] == 0xff {
+            return Err(Error::InvalidArgs);
+        }
+        Ok(Some(frame[10]))
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.window.now_ns()
+    }
 }
 
 /// Looks up the WCN's two devices in the epoch the witness names, on the descriptor's bank only.
@@ -301,5 +419,124 @@ mod tests {
         let power = Power { on: true, epoch: 1 };
         let witness = Witness::of(&power).expect("live power");
         assert_eq!(lookup(&witness, &WCN, 0x200, &mut port), Err(Error::NotSupported));
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    /// A mocked NGD bus: the register file, the operations in order, and the interrupts the test
+    /// scripts.
+    struct Mock {
+        regs: Vec<(u64, u32)>,
+        ops: Vec<&'static str>,
+        /// The interrupts the bus raises, one look at a time.
+        status: Vec<u32>,
+        /// The answer's words, as the receive register returns them.
+        answer: Vec<u32>,
+        now: u64,
+    }
+    impl Mock {
+        fn new() -> Self {
+            Mock { regs: Vec::new(), ops: Vec::new(), status: Vec::new(), answer: Vec::new(), now: 0 }
+        }
+        fn with_answer(length: u8, tid: u8, ea: [u8; 6], address: u8) -> Self {
+            let mut frame = [0u8; 12];
+            // The header's first byte: the length in its low five bits, the class above.
+            frame[0] = (length & 0x1f) | (6 << 5);
+            frame[1] = 0x0e;
+            frame[3] = tid;
+            frame[4..10].copy_from_slice(&ea);
+            frame[10] = address;
+            let answer = frame.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+            // The pre-check sees a quiet bus, then the message is sent and answered.
+            Mock { status: alloc::vec![0, SENT, RX], answer, ..Mock::new() }
+        }
+    }
+    impl Window for Mock {
+        fn read32(&mut self, offset: u64) -> u32 {
+            if offset == reg::INT_STAT {
+                self.ops.push("stat");
+                if !self.status.is_empty() {
+                    return self.status.remove(0);
+                }
+                return 0;
+            }
+            if offset >= reg::RX_MSG {
+                let index = ((offset - reg::RX_MSG) / 4) as usize;
+                return self.answer.get(index).copied().unwrap_or(0);
+            }
+            self.ops.push("read");
+            self.regs.iter().rev().find(|(o, _)| *o == offset).map(|(_, v)| *v).unwrap_or(0)
+        }
+        fn write32(&mut self, offset: u64, value: u32) {
+            self.ops.push("write");
+            self.regs.push((offset, value));
+        }
+        fn fence(&mut self) {
+            self.ops.push("fence");
+        }
+        fn now_ns(&self) -> u64 {
+            self.now
+        }
+    }
+
+    #[test]
+    fn the_query_is_written_in_order_then_fenced_then_polled() {
+        let ea = [0x00, 0x01, 0x20, 0x02, 0x17, 0x02];
+        let mut port = Port::new(Mock::with_answer(11, 3, ea, 0x0a), u64::MAX);
+        assert_eq!(port.address_of(3, ea), Ok(Some(0x0a)));
+        let ops = &port.window.ops;
+        // The three message words, then the barrier, then the interrupt looks.
+        let fence = ops.iter().position(|op| *op == "fence").expect("a barrier");
+        // The pre-check reads the interrupt register, then the three words, then the barrier.
+        assert_eq!(&ops[..fence], ["stat", "write", "write", "write"], "the words first, in order");
+        // Then the sent interrupt is polled and cleared, and the received one polled and cleared.
+        assert_eq!(&ops[fence + 1..], ["stat", "write", "stat", "write"], "sent, clear, received, clear");
+        // The words are the stock query: class 0x4a, code 0x0d, the manager, the tid, the address.
+        let words: Vec<u32> = port.window.regs.iter().filter(|(o, _)| *o >= reg::TX_MSG).map(|(_, v)| *v).collect();
+        assert_eq!(words.len(), 3);
+        assert_eq!(words[0].to_le_bytes()[..4], [0x4a, 0x0d, 0xff, 3]);
+        // Both interrupts are cleared, sent then received.
+        let clears: Vec<u32> = port.window.regs.iter().filter(|(o, _)| *o == reg::INT_CLR).map(|(_, v)| *v).collect();
+        assert_eq!(clears, [SENT, RX]);
+    }
+
+    #[test]
+    fn the_answer_length_is_verified_from_its_own_header() {
+        let ea = [0x00, 0x00, 0x20, 0x02, 0x17, 0x02];
+        // The address reply is eleven bytes.
+        let mut port = Port::new(Mock::with_answer(11, 2, ea, 0x0b), u64::MAX);
+        assert_eq!(port.address_of(2, ea), Ok(Some(0x0b)));
+        // A header that claims fewer bytes than the reply needs, or more than any reply has, is not
+        // an answer.
+        for length in [3u8, 5, 12, 20] {
+            let mut port = Port::new(Mock::with_answer(length, 2, ea, 0x0b), u64::MAX);
+            assert_eq!(port.address_of(2, ea), Err(Error::InvalidArgs), "length {length}");
+        }
+        // An answer for another transaction, or one that does not echo the address, is refused.
+        let mut port = Port::new(Mock::with_answer(11, 9, ea, 0x0b), u64::MAX);
+        assert_eq!(port.address_of(2, ea), Err(Error::InvalidArgs));
+        let mut port = Port::new(Mock::with_answer(11, 2, [1, 1, 1, 1, 1, 1], 0x0b), u64::MAX);
+        assert_eq!(port.address_of(2, ea), Err(Error::InvalidArgs));
+    }
+
+    #[test]
+    fn a_bus_that_never_answers_times_out() {
+        let ea = [0x00, 0x01, 0x20, 0x02, 0x17, 0x02];
+        let mut port = Port::new(Mock::new(), u64::MAX);
+        assert_eq!(port.address_of(1, ea), Err(Error::TimedOut));
+    }
+
+    #[test]
+    fn an_error_bit_fails_the_wait() {
+        let ea = [0x00, 0x01, 0x20, 0x02, 0x17, 0x02];
+        let mut bus = Mock::new();
+        bus.status.push(0);
+        bus.status.push(ERRORS);
+        let mut port = Port::new(bus, u64::MAX);
+        assert_eq!(port.address_of(1, ea), Err(Error::AccessDenied));
     }
 }

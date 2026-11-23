@@ -55,80 +55,34 @@ impl ChipPower for Custody {
     }
 }
 
-/// The NGD's register window and its two queries, over the WCN's own bank: the transmit and receive
-/// registers of `slim-msm-ngd.c`, with a bound on every wait.
-pub(super) struct Port {
-    bank: u64,
-    until: u64,
+/// The kernel's mapping of the WCN's NGD window: the caller's own `map_mmio` result, never a bare
+/// physical address. The census takes this window; nothing here reads a physical address.
+pub(super) struct KernelWindow {
+    mapped: u64,
 }
 
-impl Port {
-    pub(super) fn new(descriptor: &Descriptor, end: u64) -> Self {
-        Port { bank: descriptor.bank, until: end.min(crate::time::now_ns().saturating_add(1_000_000_000)) }
-    }
-
-    fn check(&self) -> Result<(), Error> {
-        if crate::time::now_ns() >= self.until {
-            return Err(Error::TimedOut);
+impl KernelWindow {
+    /// `mapped` is a kernel virtual address from `crate::mem::map_mmio` for the descriptor's bank,
+    /// admitted by `kernel_mmio_owned`; a physical address is not one and is refused here.
+    pub(super) fn new(mapped: u64, descriptor: &Descriptor) -> Result<Self, Error> {
+        if !crate::board::qcom_power::kernel_mmio_owned(descriptor.bank, 0x1000) {
+            return Err(Error::AccessDenied);
         }
-        Ok(())
-    }
-
-    fn wait(&self, bit: u32) -> Result<(), Error> {
-        for _ in 0..50_000 {
-            self.check()?;
-            let status = dross_abi::io::read32(self.bank + 0x14);
-            if status & 0x2e00_0000 != 0 {
-                return Err(Error::AccessDenied);
-            }
-            if status & bit != 0 {
-                return Ok(());
-            }
-            core::hint::spin_loop();
-        }
-        Err(Error::TimedOut)
+        Ok(KernelWindow { mapped })
     }
 }
 
-impl Queries for Port {
-    fn read(&mut self, offset: u64) -> Result<u32, Error> {
-        self.check()?;
-        Ok(dross_abi::io::read32(self.bank + offset))
+impl super::ngd_wcn::Window for KernelWindow {
+    fn read32(&mut self, offset: u64) -> u32 {
+        dross_abi::io::read32(self.mapped + offset)
     }
 
-    /// The logical address of the device at `ea`, by the address query (`slim-msm-ngd.c`'s
-    /// `ngd_get_laddr`): one request, one reply, matched on class, code and tid.
-    fn address_of(&mut self, tid: u8, ea: [u8; 6]) -> Result<Option<u8>, Error> {
-        self.check()?;
-        if dross_abi::io::read32(self.bank + 0x14) & (0x8000_0000 | 0x4000_0000 | 0x2e00_0000) != 0 {
-            return Err(Error::Busy);
-        }
-        let mut query = [0x4a, 0x0d, 0xff, 0, 0, 0, 0, 0, 0, 0];
-        query[3] = tid;
-        query[4..].copy_from_slice(&ea);
-        for (i, word) in query.chunks(4).enumerate() {
-            let mut w = [0u8; 4];
-            w[..word.len()].copy_from_slice(word);
-            dross_abi::io::write32(self.bank + 0x30 + i as u64 * 4, u32::from_le_bytes(w));
-        }
-        self.wait(0x8000_0000)?;
-        dross_abi::io::write32(self.bank + 0x18, 0x8000_0000);
-        self.wait(0x4000_0000)?;
-        let mut frame = [0u8; 12];
-        for (i, word) in frame.chunks_exact_mut(4).enumerate() {
-            word.copy_from_slice(&dross_abi::io::read32(self.bank + 0x70 + i as u64 * 4).to_le_bytes());
-        }
-        dross_abi::io::write32(self.bank + 0x18, 0x4000_0000);
-        if frame[0] >> 5 != 6 || frame[1] != 0x0e || frame[3] != tid {
-            return Err(Error::InvalidArgs);
-        }
-        if frame[4..10] == [0; 6] {
-            return Ok(None);
-        }
-        if frame[4..10] != ea || frame[10] == 0xff {
-            return Err(Error::InvalidArgs);
-        }
-        Ok(Some(frame[10]))
+    fn write32(&mut self, offset: u64, value: u32) {
+        dross_abi::io::write32(self.mapped + offset, value);
+    }
+
+    fn fence(&mut self) {
+        dross_abi::io::device_fence();
     }
 
     fn now_ns(&self) -> u64 {
@@ -138,14 +92,15 @@ impl Queries for Port {
 
 /// The whole WCN census, from the lease to the proof: nothing happens without the lease, and the
 /// proof borrows the custody and the vote that produced it.
-pub(super) fn census(
+pub(super) fn census<W: super::ngd_wcn::Window>(
     process: &Arc<Process>,
     handle: &LeaseHandle,
+    window: W,
     version: u32,
-    end: u64,
+    end_ns: u64,
 ) -> Result<Proof, Error> {
     let custody = Custody::adopt(process, handle)?;
     let witness = Witness::of(&custody)?;
-    let mut port = Port::new(&WCN, end);
+    let mut port = super::ngd_wcn::Port::new(window, end_ns);
     super::ngd_wcn::lookup(&witness, &WCN, version, &mut port)
 }
