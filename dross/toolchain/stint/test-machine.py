@@ -116,13 +116,14 @@ def exercise(args, root, model, port):
     workspace.mkdir()
     (workspace / "seed.txt").write_text(model.seed + "\n")
     machine = root / "machine.json"
-    machine.write_text(json.dumps({"name": name, "server": f"https://10.0.2.2:{port}", "ca_file": "ca.pem"}))
+    machine.write_text(json.dumps({"name": name, "server": f"https://controller.test:{port}", "ca_file": "ca.pem"}))
     models = root / "models.json"
     models.write_text(json.dumps({"default": "local/test", "models": {"local/test": {
-        "id": "test", "api": "chat", "baseUrl": f"http://10.0.2.2:{model.server_port}/v1",
+        "id": "test", "api": "chat", "baseUrl": f"http://model.test:{model.server_port}/v1",
         "properties": {"window": 32768}}}}))
     vm = [sys.executable, HERE / "run-machine.py", "--state", root / "state", "--machine", machine,
-          "--models", models, "--ca", ca, "--workspace", workspace, "--stint-source", args.stint_source]
+          "--models", models, "--ca", ca, "--workspace", workspace, "--stint-source", args.stint_source,
+          "--map-host", "controller.test=127.0.0.1", "--map-host", "model.test=127.0.0.1"]
 
     with contextlib.ExitStack() as stack:
         stop_server = contextlib.ExitStack()
