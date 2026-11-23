@@ -69,6 +69,8 @@ fn main(bootstrap: Handle) -> i32 {
             Ok(content) => app.opened(&mut ui, path, &content),
             Err(failure) => app.open_failed(&mut ui, path, &failure),
         }
+        let title = ui.intl().format(&app.title());
+        let _ = ui.set_title(&title);
     }
     loop {
         if app.closed {
