@@ -194,7 +194,9 @@ Verified values, with their sources (nothing here is a guess):
 | `CHRK_SB_PGD_PORT_TX_SCO` = 0, "SCO_Tx" | the chip's SCO TX port | OnePlus `android_kernel_oneplus_sdm845` commit `1f584f0fefc7a67853f95b00880847a0d4302d1c`, `drivers/bluetooth/btfm_slim_wcn3990.c:31-32`, `.h:78` |
 | `0x100 = 0x01`, `0x1F0 = 0x03`, `0x050 = 0x03` | its enable sequence (multichannel, over/underrun recovery, enable + WM L1) | same file, `:158-215`; `0x050 = 0x00` disables |
 | `AFE_SLIMBUS_DEVICE_2` = `0x1` | the SLIMbus block the Bluetooth ports are on | R11 techpack commit `2c2c0f109ba2a45d60f95155bea1c3ab9524188c`, `include/dsp/apr_audio-v2.h:2458-2461`; `asoc/msm-dai-q6-v2.c:1723-1733` maps `SLIMBUS_7_TX` to it |
-| no shared channels | the port's channel is the AFE port's own (7); `shared_ch_mapping` stays zero | `asoc/msm-dai-q6-v2.c:2053-2088` fills it only from the `SLIM_n_TX Channels` control; the stock mixer sets one only for `SLIM_0_TX` (`mixer_paths_tavil.xml:187`), and `audio-record bt-sco` sets nothing but `MultiMedia1 Mixer SLIM_7_TX` (`:1510-1512`) |
+| shared channel **161**, one channel | the SCO TX port's channel: `msm_wcn_init` sets `tx_ch[] = {159, 160, 161}`, the codec assigns them to its port table in order so `SCO_Tx` (third) takes 161, and `msm_wcn_hw_params` hands the codec's map to this AFE port; `get_channel_map` returns one slot for `BTFM_BT_SCO_SLIM_TX` | `asoc/sdm845.c:4223,4421`, `btfm_slim_codec.c:222-260,284` |
+| channel owner: query → connect_src → activate; remove → disconnect | the bus manager's side, one owner | `btfm_slim.c:180-265`, `btfm_slim_codec.c:222-260`; `src/bus.rs` |
+| IFD access, `SLIM_SLAVE_REG_OFFSET` = 0x800 | the register writes go through the interface device with the base offset added, so the "PGD" register names are the block, not the access path | `btfm_slim.c:30-58`, `btfm_slim_wcn3990.h:137-141` |
 | back end 8 kHz (CVSD), 16 kHz (mSBC) | the port's rate | `asoc/sdm845.c:416` (`slim_tx_cfg[SLIM_TX_7]` = 8 kHz, s16, mono); the wideband path sets `BT SampleRate KHZ_16` |
 | `0x400F`, `SET_PARAM_V2`, `DEVICE_START/STOP`, `0x00010212`, API version 1 | the AFE port, commands, parameter and version | Linux v6.12 `adc218676eef25575469234709c2d87185ca223a`, `q6afe.c:28-30,42,81,89-115,420-466` |
 
@@ -212,8 +214,11 @@ is `Uncertain`, refuses to reopen, and waits for the caller's `recover()` once t
 are known quiet. A short, odd or over-long read is a fault, not a truncation. The period scratch is
 zeroed on every way out — a read, a fault, a close, and the drop — and no sample is ever logged.
 
-Checks: `cargo test --offline -p qcom-audio --features headset-capture` (123 tests; the chip's
-register sequence against the stock oracle and its failures, the SLIMbus payload byte by byte with
-the verified device and empty mapping, the configure/start/poll/stop life on the wire, a refused
-start, a frozen clock, and the route's open, 16 kHz reads, refusals, unwinding, uncertain teardown,
-failed reads and erased scratch).
+Checks: `cargo test --offline -p qcom-audio --features headset-capture` (133 tests). The values
+themselves are checked by `tests/oracle.rs`, which **parses the pinned sources** under `reference/`
+(the exact files and line-numbered excerpts, with their URLs, commits and hashes in
+`reference/PROVENANCE.json`): the TX port table's order, `tx_ch[]`, which channel the SCO port takes,
+the AFE device id and DAI mapping, the register macros and the base offset, the IFD access path, and
+the channel sequence. The unit tests cover the rest: the configure/start/poll/stop life on the wire,
+a refused start, a frozen clock, the bus owner's order and failures, and the route's open, 16 kHz
+reads, refusals, unwinding, uncertain teardown, failed reads and erased scratch.

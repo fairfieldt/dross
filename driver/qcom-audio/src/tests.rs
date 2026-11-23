@@ -349,7 +349,7 @@ fn slimbus_capture_port_is_exact_and_inband() {
     assert_eq!(&b[34..36], &16u16.to_le_bytes(), "16-bit samples");
     assert_eq!(&b[36..38], &[0, 0], "the hardware converts nothing");
     assert_eq!(&b[38..40], &1u16.to_le_bytes(), "mono");
-    assert_eq!(&b[40..48], &[0; 8], "no shared channels");
+    assert_eq!(&b[40..48], &[161, 0, 0, 0, 0, 0, 0, 0], "the SCO port's shared channel");
     assert_eq!(&b[48..52], &16_000u32.to_le_bytes());
     // CVSD's back end is the narrowband rate, and nothing else is accepted here.
     let narrow = SlimbusConfig::hands_free(8_000).encode(afe::SLIMBUS_7_TX).unwrap();

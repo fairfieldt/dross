@@ -26,6 +26,13 @@
 //! enabled before the AFE port starts and disabled after it stops, so no PCM is produced into a port
 //! nobody reads and none is left enabled after the window ends.
 //!
+//! The "PGD" in those register names is the hardware block, not the access path. `btfm_slim.c:30-58`
+//! writes through `slim_change_val_element(pgd ? btfmslim->slim_pgd : &btfmslim->slim_ifd, ...)`
+//! with `msg.start_offset = SLIM_SLAVE_REG_OFFSET + reg`, and the WCN3990's port driver passes
+//! `IFD` — the interface device — so these are PGD register offsets written in the interface
+//! device's window, with `WCN3990_SLIM_REG_OFFSET` = `0x800` added (`btfm_slim_wcn3990.h:137-141`).
+//! [`Write`] therefore names the device and the final offset the bus carries.
+//!
 //! The bus itself is not here. [`Port`] is the one write the SLIMbus driver provides; this module
 //! only says what to write, in which order, and refuses to continue after a failed write.
 
@@ -52,32 +59,51 @@ pub const ENABLE_SCO_TX: u8 = (1 << 0) | (1 << 1);
 /// `CHRK_SB_PGD_PORT_DISABLE` (`:67`).
 pub const DISABLE: u8 = 0;
 
-/// One register write: one byte to one 16-bit register.
+/// `WCN3990_SLIM_REG_OFFSET` (`btfm_slim_wcn3990.h:137`): added to every register offset by the
+/// writer, because the interface device's window starts there.
+pub const SLIM_SLAVE_REG_OFFSET: u16 = 0x0800;
+
+/// Which SLIMbus device a register write goes to (`btfm_slim.h:34-35`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Device {
+    /// `IFD` = 0: the interface device, whose window reaches the ported blocks.
+    Interface,
+    /// `PGD` = 1: the ported generic device itself.
+    Page,
+}
+
+/// One register write: one byte, to one register of one device, with the base offset applied.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Write {
-    pub register: u16,
+    pub device: Device,
+    pub offset: u16,
     pub value: u8,
+}
+
+const fn interface(register: u16, value: u8) -> Write {
+    Write { device: Device::Interface, offset: SLIM_SLAVE_REG_OFFSET + register, value }
 }
 
 /// The WCN3990's SCO TX port, in the order the stock driver writes it.
 pub const SCO_TX_ENABLE: [Write; 3] = [
-    Write { register: multi_channel(PORT_TX_SCO), value: 1 << PORT_TX_SCO },
-    Write { register: over_under_run(PORT_TX_SCO), value: AUTO_RECOVERY },
-    Write { register: port_config(PORT_TX_SCO), value: ENABLE_SCO_TX },
+    interface(multi_channel(PORT_TX_SCO), 1 << PORT_TX_SCO),
+    interface(over_under_run(PORT_TX_SCO), AUTO_RECOVERY),
+    interface(port_config(PORT_TX_SCO), ENABLE_SCO_TX),
 ];
 /// Turning it off is the one write the stock driver makes when disabling.
-pub const SCO_TX_DISABLE: [Write; 1] = [Write { register: port_config(PORT_TX_SCO), value: DISABLE }];
+pub const SCO_TX_DISABLE: [Write; 1] = [interface(port_config(PORT_TX_SCO), DISABLE)];
 
-/// The SLIMbus write the driver provides: one register, one byte, acknowledged before the next.
+/// The SLIMbus write the driver provides: one register of one device, one byte, acknowledged before
+/// the next.
 pub trait Port {
-    fn write(&mut self, register: u16, value: u8) -> Result<()>;
+    fn write(&mut self, device: Device, offset: u16, value: u8) -> Result<()>;
 }
 
 /// Writes `writes` in order and stops at the first failure: a half-programmed port is reported, not
 /// carried on with.
 fn program<P: Port>(port: &mut P, writes: &[Write]) -> Result<()> {
     for write in writes {
-        port.write(write.register, write.value)?;
+        port.write(write.device, write.offset, write.value)?;
     }
     Ok(())
 }
@@ -92,40 +118,43 @@ pub fn disable<P: Port>(port: &mut P) -> Result<()> {
     program(port, &SCO_TX_DISABLE)
 }
 
+/// The disable write, for a caller that has to name it.
+pub fn disable_writes() -> &'static [Write] {
+    &SCO_TX_DISABLE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Error;
     use alloc::vec::Vec;
 
-    /// The oracle: the writes the stock driver makes, read off `btfm_slim_wcn3990.c:158-215`.
-    const ORACLE_ENABLE: [(u16, u8); 3] = [(0x0100, 0x01), (0x01f0, 0x03), (0x0050, 0x03)];
-    const ORACLE_DISABLE: [(u16, u8); 1] = [(0x0050, 0x00)];
-
     #[derive(Default)]
     struct Bus {
-        written: Vec<(u16, u8)>,
+        written: Vec<(Device, u16, u8)>,
         fail_at: Option<usize>,
     }
     impl Port for Bus {
-        fn write(&mut self, register: u16, value: u8) -> Result<()> {
+        fn write(&mut self, device: Device, offset: u16, value: u8) -> Result<()> {
             if self.fail_at == Some(self.written.len()) {
                 return Err(Error::Timeout);
             }
-            self.written.push((register, value));
+            self.written.push((device, offset, value));
             Ok(())
         }
     }
 
     #[test]
-    fn the_chip_port_program_is_the_stock_sequence() {
+    fn the_program_goes_through_the_interface_device_with_the_base_offset() {
+        // The values themselves are checked against the stock sources in `tests/oracle.rs`.
         let mut bus = Bus::default();
         enable(&mut bus).expect("enabled");
-        assert_eq!(bus.written, ORACLE_ENABLE);
         assert_eq!(bus.written.len(), 3, "three one-byte writes, in the stock order");
+        assert!(bus.written.iter().all(|(device, _, _)| *device == Device::Interface));
+        assert!(bus.written.iter().all(|(_, offset, _)| *offset >= SLIM_SLAVE_REG_OFFSET));
         let mut bus = Bus::default();
         disable(&mut bus).expect("disabled");
-        assert_eq!(bus.written, ORACLE_DISABLE);
+        assert_eq!(bus.written.len(), 1);
     }
 
     #[test]

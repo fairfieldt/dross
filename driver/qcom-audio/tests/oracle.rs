@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! The headset route against the stock sources themselves.
+//!
+//! These tests read `reference/` — the exact pinned C files and line-numbered excerpts listed in
+//! `reference/PROVENANCE.json` — and check the route's values against what is written there. They do
+//! not restate the constants: if the stock source and `src/btfm.rs` or `src/afe.rs` disagree, the
+//! test fails on the parse, not on a copied literal.
+//!
+//! Run with `cargo test --offline -p qcom-audio --features headset-capture --test oracle`.
+
+#![cfg(feature = "headset-capture")]
+
+use std::path::{Path, PathBuf};
+
+fn reference(name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("reference").join(name);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The body of the first `{ ... }` after `marker`, as text.
+fn block_after<'a>(text: &'a str, marker: &str) -> &'a str {
+    let start = text.find(marker).unwrap_or_else(|| panic!("no {marker}"));
+    let open = text[start..].find('{').map(|i| start + i).expect("a block");
+    let mut depth = 0;
+    for (i, c) in text[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[open..=open + i];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unclosed block after {marker}");
+}
+
+/// The integer values of a C array initialiser like `{159, 160, 161}`, in order.
+fn ints(text: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut digits = String::new();
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else if !digits.is_empty() {
+            out.push(digits.parse().expect("a number"));
+            digits.clear();
+        }
+    }
+    if !digits.is_empty() {
+        out.push(digits.parse().expect("a number"));
+    }
+    out
+}
+
+/// A `#define NAME expression` from a header, evaluated: a hex or decimal literal, or a literal
+/// shifted by `<< n`, which is the shape the register macros use.
+fn define(header: &str, name: &str) -> i64 {
+    for line in header.lines() {
+        // The line-number suffix the excerpts carry is not C.
+        let line = match line.find(" /* ") {
+            Some(at) => &line[..at],
+            None => line,
+        };
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("#define ") {
+            let mut parts = rest.split_whitespace();
+            if parts.next() == Some(name) {
+                let expression: String = parts.collect::<Vec<_>>().join(" ");
+                let expression = expression.trim_matches(|c| c == '(' || c == ')');
+                let (value, shift) = match expression.split_once("<<") {
+                    Some((value, shift)) => (value.trim(), shift.trim().trim_end_matches(')')),
+                    None => (expression, "0"),
+                };
+                let value = value.trim().trim_matches(|c| c == '(' || c == ')');
+                let base = match value.strip_prefix("0x") {
+                    Some(hex) => i64::from_str_radix(hex, 16),
+                    None => value.parse(),
+                }
+                .unwrap_or_else(|_| panic!("{name}: {value:?} is not a number"));
+                let shift: u32 = shift.parse().unwrap_or_else(|_| panic!("{name}: shift {shift:?}"));
+                return base << shift;
+            }
+        }
+    }
+    panic!("no #define {name}")
+}
+
+/// `msm_wcn_init` sets the codec's channel map: TX {159, 160, 161}, RX {157, 158}.
+fn machine_tx_channels() -> Vec<i64> {
+    let text = reference("sdm845-wcn.c");
+    let init = block_after(&text, "static int msm_wcn_init");
+    let tx = init
+        .split(';')
+        .find(|s| s.contains("tx_ch[WCN_CDC_SLIM_TX_CH_MAX]"))
+        .expect("the tx_ch declaration");
+    let array = &tx[tx.find('=').expect("an initialiser")..];
+    ints(array)
+}
+
+/// The WCN3990 TX port table's ids, in order: FM_Tx1, FM_Tx2, SCO_Tx.
+fn chip_tx_port_ids() -> Vec<String> {
+    let text = reference("btfm_slim_wcn3990.c");
+    let table = block_after(&text, "struct btfmslim_ch wcn3990_txport[]");
+    let mut ids = Vec::new();
+    for entry in table.split(".id = ").skip(1) {
+        let id = entry.split(',').next().expect("an id").trim().to_string();
+        if id == "BTFM_SLIM_NUM_CODEC_DAIS" {
+            break;
+        }
+        ids.push(id);
+    }
+    ids
+}
+
+/// `btfm_slim_dai_set_channel_map` assigns the machine driver's slots to the table in order.
+fn chip_channel_for(port_index: usize) -> i64 {
+    machine_tx_channels()[port_index]
+}
+
+#[test]
+fn the_sco_port_is_the_third_tx_entry_and_its_shared_channel_is_161() {
+    // The port table's order, from the chip driver itself.
+    assert_eq!(chip_tx_port_ids(), ["BTFM_FM_SLIM_TX", "BTFM_FM_SLIM_TX", "BTFM_BT_SCO_SLIM_TX"]);
+    // `btfm_slim_dai_set_channel_map` walks the table assigning `tx_slot[i]` in order, so the SCO
+    // port, third, takes the machine driver's third slot.
+    let sco = chip_channel_for(2);
+    assert_eq!(machine_tx_channels(), [159, 160, 161]);
+    assert_eq!(sco, 161, "the SCO TX port's shared channel");
+    // And the AFE port config is what the route sends: one channel, that number.
+    assert_eq!(qcom_audio::afe::SlimbusConfig::hands_free(8_000).shared, [161, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(qcom_audio::afe::SlimbusConfig::hands_free(8_000).channels, 1);
+}
+
+#[test]
+fn the_capture_link_sends_one_channel_and_the_fm_link_two() {
+    // `btfm_slim_dai_get_channel_map`: `num` starts at 1; the FM case sets 2 and falls through, so
+    // the SCO TX link (the 7_TX one, msm_wcn_ops) gets exactly one slot — the SCO port's own.
+    let text = reference("btfm_slim_codec.c");
+    let get = block_after(&text, "static int btfm_slim_dai_get_channel_map");
+    assert!(get.contains("num = 1"), "the default is one channel");
+    assert!(get.contains("num = 2"), "the FM link asks for two");
+    let sco = get.find("case BTFM_BT_SCO_SLIM_TX:").expect("the SCO case");
+    let fm = get.find("case BTFM_FM_SLIM_TX:").expect("the FM case");
+    assert!(fm < sco, "the FM case falls through into the SCO case");
+    // One channel at the SCO port's index: 161, which is what the route sends.
+    assert_eq!(qcom_audio::afe::SlimbusConfig::hands_free(16_000).shared[0], 161);
+    assert_eq!(qcom_audio::afe::SlimbusConfig::hands_free(16_000).shared[1], 0);
+}
+
+#[test]
+fn the_afe_slimbus_device_is_the_second_block_and_the_route_sends_its_number() {
+    let header = reference("apr_audio-v2-slimbus.h");
+    assert_eq!(define(&header, "AFE_SLIMBUS_DEVICE_1"), 0x0);
+    assert_eq!(define(&header, "AFE_SLIMBUS_DEVICE_2"), 0x1);
+    // The DAI gives the Bluetooth ports that block.
+    let dai = reference("msm-dai-q6-v2-slim.c");
+    let block = block_after(&dai, "switch (dai->id)");
+    let case = block.split("case SLIMBUS_7_TX:").nth(1).expect("SLIMBUS_7_TX's case");
+    let case = &case[..case.find("break;").expect("a break")];
+    assert!(case.contains("AFE_SLIMBUS_DEVICE_2"), "the Bluetooth port is on device 2");
+    assert_eq!(qcom_audio::afe::SlimbusConfig::hands_free(8_000).device, 1);
+    assert_eq!(qcom_audio::afe::AFE_SLIMBUS_DEVICE_2, 1);
+}
+
+#[test]
+fn the_chip_port_program_is_the_stock_one_through_the_interface_device() {
+    let header = reference("btfm_slim_wcn3990.h");
+    let source = reference("btfm_slim_wcn3990.c");
+    let base = define(&header, "WCN3990_SLIM_REG_OFFSET");
+    assert_eq!(base, 0x800);
+    assert_eq!(define(&header, "CHRK_SB_PGD_PORT_TX_SCO"), 0);
+    // The macro bodies, as the header writes them for a port argument.
+    assert!(header.contains("(0x00000100 + 0x4*n)"), "the multichannel register");
+    assert!(header.contains("(0x000001F0 + n)"), "the over/underrun register");
+    assert!(header.contains("(0x00000050 + n)"), "the port config register");
+    // A function-like macro has no single value; its body is checked above.
+    let enable = define(&header, "CHRK_SB_PGD_PORT_ENABLE");
+    let watermark = define(&header, "CHRK_SB_PGD_PORT_WM_L1");
+    let overrun = define(&header, "CHRK_ENABLE_OVERRUN_AUTO_RECOVERY");
+    let underrun = define(&header, "CHRK_ENABLE_UNDERRUN_AUTO_RECOVERY");
+    // The route's program: three writes, in the stock order, with the base offset added.
+    let program = qcom_audio::btfm::SCO_TX_ENABLE;
+    assert_eq!(program.len(), 3);
+    assert_eq!(program[0].offset, (base + 0x100) as u16);
+    assert_eq!(program[0].value, 1);
+    assert_eq!(program[1].offset, (base + 0x1f0) as u16);
+    assert_eq!(program[1].value, (overrun | underrun) as u8);
+    assert_eq!(program[2].offset, (base + 0x50) as u16);
+    assert_eq!(program[2].value, (enable | watermark) as u8);
+    // And the access path: the register goes to the *interface* device with the offset added, which
+    // is why the register macros' "PGD" names do not mean a PGD access.
+    let bus = reference("btfm_slim.c");
+    let access = block_after(&bus, "int btfm_slim_write");
+    assert!(access.contains("SLIM_SLAVE_REG_OFFSET + reg"), "the base offset is added by the writer");
+    // The expression spans two lines in the source, so check both halves.
+    assert!(access.contains("pgd ? btfmslim->slim_pgd :"), "the PGD device");
+    assert!(access.contains("&btfmslim->slim_ifd"), "the IFD device");
+    let header = reference("btfm_slim.h");
+    assert_eq!(define(&header, "IFD"), 0);
+    assert_eq!(define(&header, "PGD"), 1);
+    assert_eq!(program[0].device, qcom_audio::btfm::Device::Interface, "the chip writes are IFD");
+    let disable = qcom_audio::btfm::disable_writes();
+    assert_eq!(disable[0].offset, (base + 0x50) as u16);
+    assert_eq!(disable[0].value, 0);
+}
+
+#[test]
+fn the_channel_sequence_is_the_stock_one() {
+    // `btfm_slim_enable_ch`: query (in set_channel_map), connect the source port to the channel,
+    // activate the channel, and remove it again if activation fails.
+    let source = reference("btfm_slim.c");
+    let enable = block_after(&source, "int btfm_slim_enable_ch");
+    let connect = enable.find("slim_connect_src").expect("the connect");
+    let activate = enable.find("SLIM_CH_ACTIVATE").expect("the activate");
+    let remove = enable.find("SLIM_CH_REMOVE").expect("the remove on failure");
+    assert!(connect < activate && activate < remove, "connect, activate, and remove on failure");
+    let disable = block_after(&source, "int btfm_slim_disable_ch");
+    assert!(disable.find("SLIM_CH_REMOVE").is_some(), "a stop removes the channel");
+    // The codec asks the bus for the channel's handle once, at set-up.
+    let codec = reference("btfm_slim_codec.c");
+    assert!(codec.contains("slim_query_ch(btfmslim->slim_pgd, tx_chs->ch"), "the channel is queried");
+    // The route's owner keeps that order.
+    assert_eq!(
+        qcom_audio::bus::SEQUENCE_OPEN,
+        [
+            qcom_audio::bus::Step::Query,
+            qcom_audio::bus::Step::Connect,
+            qcom_audio::bus::Step::Activate
+        ]
+    );
+    assert_eq!(qcom_audio::bus::SEQUENCE_CLOSE, [qcom_audio::bus::Step::Remove]);
+}

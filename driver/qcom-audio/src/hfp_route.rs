@@ -33,7 +33,7 @@ use crate::{
     afe::{self, Port, SlimbusConfig},
     apr::Transport,
 };
-use crate::btfm;
+use crate::{btfm, bus};
 use hfp::headset::Backend;
 use hfp::route::Capture as Plan;
 
@@ -76,12 +76,15 @@ pub enum Route {
 /// The SLIMbus device and the shared-channel mapping are the caller's, from the board's evidence
 /// ([`SlimbusConfig`]); without them the route refuses to open rather than send a configuration
 /// nobody has verified.
-pub struct HandsFree<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port> {
+pub struct HandsFree<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port, B: bus::Bus> {
     port: Port<T, P>,
     stream: S,
     mixer: M,
     /// The chip's SCO TX port, programmed before the AFE port starts and disabled after it stops.
     chip: C,
+    /// The one owner of the SCO TX channel: defined and activated before the chip's port, removed
+    /// after the AFE port stops.
+    bus: bus::Owner<B>,
     route: Route,
     plan: Option<Plan>,
     /// One period of the stream's bytes and the samples decoded from it. Erased on every way out:
@@ -90,15 +93,16 @@ pub struct HandsFree<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port> {
     samples: Vec<i16>,
 }
 
-impl<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port> HandsFree<T, P, S, M, C> {
+impl<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port, B: bus::Bus> HandsFree<T, P, S, M, C, B> {
     /// A route over the caller's AFE port, read stream, mixer and the chip's SLIMbus port. Nothing
     /// is opened or sent here.
-    pub fn new(port: Port<T, P>, stream: S, mixer: M, chip: C) -> Self {
+    pub fn new(port: Port<T, P>, stream: S, mixer: M, chip: C, bus: bus::Owner<B>) -> Self {
         Self {
             port,
             stream,
             mixer,
             chip,
+            bus,
             route: Route::Idle,
             plan: None,
             bytes: Vec::new(),
@@ -161,12 +165,15 @@ impl<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port> HandsFree<T, P, S, M, 
         let config = SlimbusConfig::hands_free(plan.backend.rate);
         enum Step {
             Mixer,
+            Bus,
             Chip,
             Port,
             Stream,
         }
         let failed = if self.mixer.connect().is_err() {
             Some(Step::Mixer)
+        } else if self.bus.open().is_err() {
+            Some(Step::Bus)
         } else if btfm::enable(&mut self.chip).is_err() {
             Some(Step::Chip)
         } else if self.port.configure_slimbus_and_start(config).is_err() {
@@ -186,10 +193,13 @@ impl<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port> HandsFree<T, P, S, M, 
             if matches!(step, Step::Stream) {
                 clean &= self.stream.close();
             }
-            // The chip's port is disabled after the AFE port stops, before the mixer is unmapped:
-            // the reverse of the order it was opened in.
+            // The chip's port is disabled after the AFE port stops, and the channel removed after
+            // that, before the mixer is unmapped: the reverse of the order it was opened in.
             if matches!(step, Step::Chip | Step::Port | Step::Stream) {
                 clean &= btfm::disable(&mut self.chip).is_ok();
+            }
+            if matches!(step, Step::Bus | Step::Chip | Step::Port | Step::Stream) {
+                clean &= self.bus.close();
             }
             // The mixer is unmapped even when its connect failed: a half-mapped route is exactly
             // the state that must not be left behind.
@@ -246,10 +256,11 @@ impl<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port> HandsFree<T, P, S, M, 
         let port = self.port.stop_and_wait().is_ok();
         let stream = self.stream.close();
         let chip = btfm::disable(&mut self.chip).is_ok();
+        let channel = self.bus.close();
         let mixer = self.mixer.disconnect();
         self.erase();
         self.plan = None;
-        let clean = port && stream && chip && mixer;
+        let clean = port && stream && chip && channel && mixer;
         self.route = if clean { Route::Idle } else { Route::Uncertain };
         clean
     }
@@ -261,7 +272,7 @@ impl<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port> HandsFree<T, P, S, M, 
     }
 }
 
-impl<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port> Backend for HandsFree<T, P, S, M, C> {
+impl<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port, B: bus::Bus> Backend for HandsFree<T, P, S, M, C, B> {
     fn open(&mut self, plan: Plan) -> bool {
         self.open_plan(plan)
     }
@@ -275,7 +286,7 @@ impl<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port> Backend for HandsFree<
     }
 }
 
-impl<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port> Drop for HandsFree<T, P, S, M, C> {
+impl<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port, B: bus::Bus> Drop for HandsFree<T, P, S, M, C, B> {
     /// No I/O here: the port, stream and mixer are the caller's to stop, and a drop cannot confirm
     /// anything. What a drop can do is leave no samples behind.
     fn drop(&mut self) {
@@ -423,11 +434,43 @@ mod tests {
         fail_disable: bool,
     }
     impl btfm::Port for FakeChip {
-        fn write(&mut self, register: u16, value: u8) -> Result<()> {
+        fn write(&mut self, device: btfm::Device, offset: u16, value: u8) -> Result<()> {
             if (self.fail_enable && value != 0) || (self.fail_disable && value == 0) {
                 return Err(Error::Timeout);
             }
-            self.written.push((register, value));
+            assert_eq!(device, btfm::Device::Interface, "the chip's writes are IFD");
+            self.written.push((offset, value));
+            Ok(())
+        }
+    }
+
+    /// The bus manager, recording the channel's life.
+    #[derive(Default)]
+    struct FakeBus {
+        calls: Vec<bus::Step>,
+        fail: Vec<bus::Step>,
+    }
+    impl bus::Bus for FakeBus {
+        fn query_channel(&mut self, _channel: u8) -> Result<u32> {
+            self.calls.push(bus::Step::Query);
+            Ok(0x40)
+        }
+        fn connect_src(&mut self, _port: u32, _channel: u32) -> Result<()> {
+            if self.fail.contains(&bus::Step::Connect) {
+                return Err(Error::Timeout);
+            }
+            self.calls.push(bus::Step::Connect);
+            Ok(())
+        }
+        fn control(&mut self, _channel: u32, step: bus::Step) -> Result<()> {
+            if self.fail.contains(&step) {
+                return Err(Error::Timeout);
+            }
+            self.calls.push(step);
+            Ok(())
+        }
+        fn disconnect_ports(&mut self, _port: u32) -> Result<()> {
+            self.calls.push(bus::Step::Disconnect);
             Ok(())
         }
     }
@@ -436,8 +479,14 @@ mod tests {
         w: Rc<Wire>,
         stream: FakeStream,
         mixer: FakeMixer,
-    ) -> HandsFree<Link, (), FakeStream, FakeMixer, FakeChip> {
-        HandsFree::new(Port::new(endpoint(w), afe::SLIMBUS_7_TX).unwrap(), stream, mixer, FakeChip::default())
+    ) -> HandsFree<Link, (), FakeStream, FakeMixer, FakeChip, FakeBus> {
+        HandsFree::new(
+            Port::new(endpoint(w), afe::SLIMBUS_7_TX).unwrap(),
+            stream,
+            mixer,
+            FakeChip::default(),
+            bus::Owner::new(FakeBus::default(), 7),
+        )
     }
 
     fn period(rate: u32) -> Vec<u8> {
@@ -515,7 +564,7 @@ mod tests {
         let sent = w.sent.borrow();
         assert_eq!(&sent[0][20..24], &[0x0F, 0x40, 36, 0], "SLIMBUS_7_TX");
         assert_eq!(&sent[0][20 + 32..20 + 34], &1u16.to_le_bytes(), "AFE_SLIMBUS_DEVICE_2");
-        assert_eq!(&sent[0][20 + 40..20 + 48], &[0u8; 8], "no shared channels");
+        assert_eq!(&sent[0][20 + 40..20 + 48], &[161, 0, 0, 0, 0, 0, 0, 0], "the SCO port's channel");
         assert_eq!(&sent[0][20 + 48..20 + 52], &16_000u32.to_le_bytes());
     }
 
@@ -590,14 +639,26 @@ mod tests {
         // The three stock writes, in order, and the AFE port's two commands.
         assert_eq!(
             route.chip.written,
-            [(0x0100, 0x01), (0x01f0, 0x03), (0x0050, 0x03)],
+            [(0x0900, 0x01), (0x09f0, 0x03), (0x0850, 0x03)],
             "the chip's SCO TX port, as btfm_slim_wcn3990.c programs it"
         );
         assert_eq!(w.sent.borrow().len(), 2, "the AFE configuration and the start");
+        // The channel is defined, connected and activated before the chip's port.
+        assert_eq!(
+            route.bus.bus().calls,
+            [bus::Step::Query, bus::Step::Connect, bus::Step::Activate],
+            "the bus first, in the stock order"
+        );
         // Ending it disables the chip's port too, last in the write order and reported.
         answer(&w, 3, afe::DEVICE_STOP);
         assert!(route.close_plan());
-        assert_eq!(route.chip.written.last(), Some(&(0x0050, 0x00)), "the port disabled");
+        assert_eq!(route.chip.written.last(), Some(&(0x0850, 0x00)), "the port disabled");
+        // The channel is removed and the port let go, after the chip's port and before the mixer.
+        assert_eq!(
+            &route.bus.bus().calls[3..],
+            [bus::Step::Remove, bus::Step::Disconnect],
+            "the channel removed, then the port disconnected"
+        );
         assert_eq!(route.route(), Route::Idle);
     }
 
@@ -610,7 +671,7 @@ mod tests {
         assert!(w.sent.borrow().is_empty(), "the AFE port is never configured");
         // The chip is asked to disable what it may have half-enabled; that succeeded, so the route
         // is retryable rather than stuck.
-        assert_eq!(route.chip.written, [(0x0050, 0x00)], "the disable is the only write");
+        assert_eq!(route.chip.written, [(0x0850, 0x00)], "the disable is the only write");
         assert_eq!(route.route(), Route::Idle);
     }
 

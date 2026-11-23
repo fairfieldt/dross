@@ -37,6 +37,11 @@ const SLIMBUS_API_VERSION: u32 = 1;
 /// (`slim@17240000`), which is why its ports are on device 2.
 #[cfg(feature = "headset-capture")]
 pub const AFE_SLIMBUS_DEVICE_2: u16 = 1;
+/// The SCO TX port's shared channel: `msm_wcn_init`'s third TX slot, 161 (`asoc/sdm845.c:4223`,
+/// `btfm_slim_codec.c:222-260`), which is what `btfm_slim_dai_get_channel_map` returns for the
+/// `btfm_bt_sco_slim_tx` DAI.
+#[cfg(feature = "headset-capture")]
+pub const SCO_TX_SHARED_CHANNEL: u8 = 161;
 /// How many polls a command's answer may take before it is a timeout even with a clock that does
 /// not move. A transport that never advances its clock must not hang the caller.
 #[cfg(feature = "headset-capture")]
@@ -98,11 +103,13 @@ impl I2sConfig {
 /// `adc218676eef25575469234709c2d87185ca223a`, `q6afe.c:420-466`), mono s16 at a hands-free rate.
 ///
 /// The device and the channel mapping are the stock tree's, not a caller's: `SLIMBUS_7_TX` is on
-/// `AFE_SLIMBUS_DEVICE_2` (the second SLIMbus controller, `asoc/msm-dai-q6-v2.c:1723-1733`), and the
-/// port has **no shared channels** — the DAI fills `shared_ch_mapping` only from the
-/// `SLIM_n_TX Channels` mixer control, and the stock mixer sets one only for `SLIM_0_TX`
-/// (`mixer_paths_tavil.xml:187`); the `audio-record bt-sco` path sets nothing but
-/// `MultiMedia1 Mixer SLIM_7_TX` (`:1510-1512`).
+/// `AFE_SLIMBUS_DEVICE_2` (the second SLIMbus controller, `asoc/msm-dai-q6-v2.c:1716-1736`), and its
+/// one shared channel is **161** — `msm_wcn_init` (`asoc/sdm845.c:4223`) sets `tx_ch[] = {159, 160,
+/// 161}`, the codec driver assigns those to its port table in order so `SCO_Tx` (third) takes 161
+/// (`btfm_slim_codec.c:222-260`), and `msm_wcn_hw_params` (`sdm845.c:4421`) hands the codec's map to
+/// this port; `get_channel_map` returns one slot for `BTFM_BT_SCO_SLIM_TX` (`btfm_slim_codec.c:284`),
+/// so the AFE port is configured with one channel, 161. `tests/oracle.rs` reads all of that out of the
+/// vendored sources.
 #[cfg(feature = "headset-capture")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlimbusConfig {
@@ -120,9 +127,16 @@ pub struct SlimbusConfig {
 #[cfg(feature = "headset-capture")]
 impl SlimbusConfig {
     /// The hands-free capture port for `rate`: mono s16 on `AFE_SLIMBUS_DEVICE_2`, nothing
-    /// converted, no shared channels — the stock route for `SLIMBUS_7_TX`.
+    /// converted, one shared channel — 161, the SCO TX port's — the stock route for `SLIMBUS_7_TX`.
     pub fn hands_free(rate: u32) -> Self {
-        Self { rate, bits: 16, channels: 1, device: AFE_SLIMBUS_DEVICE_2, data_format: 0, shared: [0; 8] }
+        Self {
+            rate,
+            bits: 16,
+            channels: 1,
+            device: AFE_SLIMBUS_DEVICE_2,
+            data_format: 0,
+            shared: [SCO_TX_SHARED_CHANNEL, 0, 0, 0, 0, 0, 0, 0],
+        }
     }
     /// The set-param payload: the v2 envelope, the parameter header, then the configuration.
     pub fn encode(&self, port: u16) -> Result<[u8; 52]> {
