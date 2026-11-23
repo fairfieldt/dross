@@ -568,6 +568,18 @@ pub fn system_prepare_exit(system: Handle) -> Result<()> {
     syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 1, 0, 0, 0]).map(|_| ())
 }
 
+/// Wait for the legacy Unix filesystem drain, with the expected participant and deadline supplied by init.
+pub fn system_prepare_exit_until(
+    system: Handle,
+    expect_unix: bool,
+    deadline: u64,
+) -> core::result::Result<(), dross_abi::personality::UnmountError> {
+    let mut filesystem_status = 0i64;
+    syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 1, deadline, expect_unix.into(), &mut filesystem_status as *mut i64 as u64])
+        .map(|_| ())
+        .map_err(|error| dross_abi::personality::UnmountError::from_status(error, filesystem_status))
+}
+
 /// Restarts the machine; `reason` (`dross_abi::restart`) says what the firmware does next. Returns only if the
 /// kernel refused, as for a reason this machine can't carry.
 pub fn system_reset(system: Handle, reason: u64) -> Result<()> {
@@ -579,6 +591,12 @@ pub fn system_exit(system: Handle, code: u64) -> ! {
     exit(code as i64)
 }
 
+/// End the run immediately after a drain attempt, or at the emergency deadline.
+pub fn system_exit_now(system: Handle, code: u64) -> ! {
+    let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, code, 0, 1, 0, 0]);
+    exit(code as i64)
+}
+
 /// Powers the machine off, once the disks are finished: ACPI S5 on a PC; where the platform has no power-off of its
 /// own (or under the restart qualification build), the same end as `system_exit` with code 0.
 pub fn system_power_off(system: Handle) -> ! {
@@ -586,6 +604,10 @@ pub fn system_power_off(system: Handle) -> ! {
     system_exit(system, 0)
 }
 
+pub fn system_power_off_now(system: Handle) -> ! {
+    let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 2, 1, 0, 0]);
+    system_exit_now(system, 0)
+}
 /// Deadline `ms` milliseconds from now.
 pub fn after_ms(ms: u64) -> u64 {
     clock().saturating_add(ms.saturating_mul(1_000_000))

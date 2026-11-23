@@ -594,6 +594,7 @@ impl Disk {
         }
         self.stale |= status == ESTALE;
         if status < 0 {
+            println!("fsd: block flush failed ({status})");
             unsafe { lwext4::oscar_flush_failed(-status as i32) };
             return Err(-status);
         }
@@ -2650,7 +2651,7 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
                     .get(..4)
                     .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
                 // The machine is going down: finish, and answer when the disk is clean.
-                if op == Some(19) {
+                if op == Some(19) && n == 4 && nh == 0 {
                     unmounting = true;
                     break;
                 }
@@ -2936,7 +2937,12 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
     // Attempt the real checkpoint/unmount even after an earlier drain failure,
     // but never acknowledge that failure as a clean shutdown.
     let unmounted = if readonly { 0 } else { check(unsafe { lwext4::oscar_unmount() }).err().unwrap_or(0) };
-    let result = if drain_error != 0 { drain_error } else { unmounted };
+    // SAFETY: as in fsd_blocks; the filesystem loop has ended.
+    let settled = unsafe { &mut *disk }.settle().err().map_or(0, |e| -e.abs());
+    if drain_error != 0 || unmounted != 0 || settled != 0 {
+        println!("fsd: shutdown incomplete (writeback {drain_error}, unmount {unmounted}, flush {settled})");
+    }
+    let result = [drain_error, unmounted, settled].into_iter().find(|&status| status != 0).unwrap_or(0);
     if let (true, Some(service)) = (unmounting, service) {
         let _ = sys::channel_write(service, &result.to_le_bytes(), &[]);
     }

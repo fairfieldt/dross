@@ -298,9 +298,9 @@ fn reset(system: Handle, power_off: bool) -> ! {
     use powerd::restart::{Reply, Request, Status, REPLY_BYTES};
     let what = if power_off { "power-off" } else { "restart" };
     println!("initctl: forced {what}; not waiting for the session's end");
-    match sys::system_prepare_exit(system) {
-        Ok(()) => println!("initctl: disks finished"),
-        Err(error) => println!("initctl: disks did not finish ({error:?}); going on"),
+    let finished = crate::finish_disks("before the forced power action");
+    if !finished {
+        println!("initctl: forcing {what} with incomplete storage drain");
     }
     let channel = Handle(POWER.load(Ordering::Relaxed));
     if channel.0 == 0 {
@@ -325,8 +325,8 @@ fn reset(system: Handle, power_off: bool) -> ! {
     if !power_off {
         let _ = sys::raw(dross_abi::sys::SYSTEM_RESET, [system.0 as u64, 0, 0, 0, 0, 0]);
         println!("initctl: the kernel did not reset; its exit follows");
-        sys::system_exit(system, 0)
+        sys::system_exit_now(system, u64::from(!finished))
     }
-    sys::system_power_off(system)
+    sys::system_power_off_now(system)
 }
 

@@ -122,7 +122,7 @@ panic = "abort"
                       'system: exit requested by production-init']
             if case == 'stuck-end':
                 # init never asks: powerd acts after its bound, and the model SMC doesn't stop the guest.
-                wanted = [f'session-power CPU: {case} participant ', 'powerd: the session end did not finish in 60 s; Restart without it',
+                wanted = [f'session-power CPU: {case} participant ', 'powerd: session deadline expired; forcing Restart with incomplete drain',
                           f'powerd: {action} status=CommandAcknowledged']
             if disk:
                 # The platform restart cut the power; init's own exit never comes. What matters is the disk.
