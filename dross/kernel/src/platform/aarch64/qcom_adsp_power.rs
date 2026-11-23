@@ -52,6 +52,8 @@ pub(super) fn codec_supply(db:&Database<'_>)->common::Result<[common::rpmh::Comm
     if addr&15!=0{return Err(common::Error::MalformedDb)}
     Ok([common::rpmh::Command{address:addr,data:1800},common::rpmh::Command{address:addr+4,data:1}])
 }
+#[cfg(feature="enchilada-codec-clockcheck")]
+pub(super) fn codec_clock(db:&Database<'_>)->common::Result<common::rpmh::Command>{let a=db.find("lnbclka2")?.require(common::cmd_db::VRM)?.address;if a&3!=0{return Err(common::Error::MalformedDb)}Ok(common::rpmh::Command{address:a+4,data:1})}
 fn verify_guard(guard:&dyn OperationGuard)->Result<(),Error> {
     guard.verify_deadline(crate::time::now_ns(),guard.deadline())
 }
@@ -97,6 +99,8 @@ pub(super) fn acquire<R:Registers>(io:&mut R,rsc:&mut Rsc,db:&Database<'_>,guard
         #[cfg(feature="enchilada-codec-census")]
         {let rail=codec_supply(db).map_err(common_error)?;for command in rail{rsc.send(&mut checked,&[command]).map_err(|e|checked.guard_error().unwrap_or_else(||common_error(e)))?;}
             if rsc.completed()!=expected+2{return Err(Error::Busy)}crate::println!("qcom-codec-census: S4A 1800mV enable acknowledged (fixed board rail)");}
+        #[cfg(feature="enchilada-codec-clockcheck")]
+        {let c=codec_clock(db).map_err(common_error)?;rsc.send(&mut checked,&[c]).map_err(|e|checked.guard_error().unwrap_or_else(||common_error(e)))?;crate::println!("qcom-wcd: lnbclka2 active vote acknowledged; retained until reboot");}
         qcom_aop::verify_guarded(&aop,guard)?;
         crate::println!("qcom-adsp-power: ADSP generation{} CX/XO and sixBCM votes acknowledged",aop.generation());
         Ok(AdspHeld{aop,rail_ack,bandwidth_ack})

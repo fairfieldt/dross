@@ -40,7 +40,10 @@ def main():
     p.add_argument('--enchilada-hold-reset', action='store_true', help='fixed A6003 diagnostic: actively hold GPIO64 in reset; no high level or codec access')
     p.add_argument('--enchilada-codec-census', action='store_true', help='fixed S4A supply vote and bounded reset release for the two codec address queries; no microphone or codec register access')
     p.add_argument('--enchilada-codec-offcheck', action='store_true', help='under codec census only: read unbanked selector and chip identity, then page-select/read only the twenty fixed off-check fields; no audio data')
+    p.add_argument('--enchilada-codec-clockcheck', action='store_true', help='finite silent codec MFD/master clock qualification with off reads before and after; no input path')
     a = p.parse_args()
+    if a.enchilada_codec_clockcheck and not a.enchilada_codec_offcheck:
+        p.error('clock check requires both off checks')
     if a.enchilada_codec_offcheck and not a.enchilada_codec_census:
         p.error('off-check requires the fixed codec census')
     if a.enchilada_codec_census and not a.enchilada_ngd_enumerate:
@@ -60,7 +63,7 @@ def main():
                 '4cc75600cdf8c543c8d1eae0ced02f8a262164dba72834650cdd31ca9b941109')
         if tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (a.stock_dtb, a.mainline_dtb)) != pins:
             p.error('reset snapshot requires the pinned A6003 stock and mainline board descriptors')
-        features = ['--features', 'enchilada-codec-offcheck' if a.enchilada_codec_offcheck else 'enchilada-codec-census' if a.enchilada_codec_census else 'enchilada-ngd-enumerate' if a.enchilada_ngd_enumerate else 'enchilada-slim-power' if a.enchilada_slim_power else 'enchilada-slim-census' if census else 'enchilada-hold-reset' if a.enchilada_hold_reset else 'enchilada-reset-snapshot']
+        features = ['--features', 'enchilada-codec-clockcheck' if a.enchilada_codec_clockcheck else 'enchilada-codec-offcheck' if a.enchilada_codec_offcheck else 'enchilada-codec-census' if a.enchilada_codec_census else 'enchilada-ngd-enumerate' if a.enchilada_ngd_enumerate else 'enchilada-slim-power' if a.enchilada_slim_power else 'enchilada-slim-census' if census else 'enchilada-hold-reset' if a.enchilada_hold_reset else 'enchilada-reset-snapshot']
     if a.usb_session_ms is not None and (not a.probe_watchdog or not 0 < a.usb_session_ms <= 600_000):
         p.error('--usb-session-ms needs --probe-watchdog and 1..600000 ms')
     if a.normal_use and (a.probe_watchdog or a.usb_session_ms is not None):

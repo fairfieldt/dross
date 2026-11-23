@@ -269,5 +269,98 @@ fn offcheck<F: Fn() -> Result<(), Error>>(port: &Port<F>, pgd: u8, ifd: u8) -> R
     crate::println!(
         "qcom-wcd: PASS all 20 bias/ADC/decimator/DMIC enable fields off; no sample access"
     );
+    #[cfg(feature = "enchilada-codec-clockcheck")]
+    {
+        if (major, minor) != (0x108, 1) {
+            return Err(Error::NotSupported);
+        }
+        quiet_clock(port, pgd, &mut b.tid)?;
+        ngd::check(&mut b, pgd, crate::time::now_ns() / 1000 + 80_000)
+            .map_err(|_| Error::AccessDenied)?;
+        crate::println!("qcom-wcd: PASS clock bring-up; all 20 capture enables remain off");
+    }
+    Ok(())
+}
+
+/// No microphone powers or ports. The *master* analog bias below is not
+/// MICBIAS1-4. Linux v6.12 wcd934x_bring_up and
+/// wcd934x_enable_ana_bias_and_sysclk, pinned adc218676e. Masked readbacks
+/// after each write; only the selector or the current fixed field is touched.
+#[cfg(feature = "enchilada-codec-clockcheck")]
+fn quiet_clock<F: Fn() -> Result<(), Error>>(
+    port: &Port<F>,
+    pgd: u8,
+    tid: &mut u8,
+) -> Result<(), Error> {
+    let read = |lo: u8, tid: &mut u8| -> Result<u8, Error> {
+        *tid = tid.checked_add(1).ok_or(Error::Busy)?;
+        let e = (((0x800 | u16::from(lo)) << 4) | 8).to_le_bytes();
+        port.send(&[6, 0x60, pgd, *tid, e[0], e[1]])?;
+        let (r, n) = port.receive()?;
+        if n != 5 || r[..4] != [5, 0x64, pgd, *tid] {
+            return Err(Error::InvalidArgs);
+        }
+        Ok(r[4])
+    };
+    let write = |lo: u8, val: u8| {
+        let e = (((0x800 | u16::from(lo)) << 4) | 8).to_le_bytes();
+        port.send(&[6, 0x68, pgd, e[0], e[1], val])
+    };
+    let mut page = None;
+    let mut steps = 0;
+    for &(reg, mask, value, delay_us) in &[
+        (0x0009u16, 0xff, 1, 0),
+        (0x071b, 0xff, 0x19, 0),
+        (0x071c, 0xff, 0x15, 1100),
+        (0x0011, 0xff, 5, 0),
+        (0x0011, 0xff, 7, 0),
+        (0x0009, 0xff, 3, 0),
+        (0x0009, 0xff, 7, 0),
+        (0x0011, 0xff, 3, 0),
+        (0x0601, 0x80, 0x80, 0),
+        (0x0601, 0x40, 0x40, 1100),
+        (0x0601, 0x40, 0, 0),
+        (0x0601, 0x20, 0, 0),
+        (0x0711, 0x80, 0x80, 0),
+        (0x0711, 0x30, 0x10, 0),
+        (0x0711, 2, 0, 0),
+        (0x0711, 1, 1, 0),
+        (0x0d42, 1, 1, 0),
+        (0x0d41, 1, 1, 0),
+        (0x0002, 3, 0, 15),
+        (0x0603, 0x80, 0x80, 110),
+    ] {
+        let high = (reg >> 8) as u8;
+        if page != Some(high) {
+            write(0, high)?;
+            if read(0, tid)? != high {
+                return Err(Error::AccessDenied);
+            }
+            page = Some(high);
+        }
+        let lo = reg as u8;
+        let next = if mask == 0xff {
+            value
+        } else {
+            (read(lo, tid)? & !mask) | value
+        };
+        write(lo, next)?;
+        let got = read(lo, tid)?;
+        if got & mask != value {
+            crate::println!(
+                "qcom-wcd: clock field readback mismatch at {reg:#x}: {got:#x} vs {value:#x} mask {mask:#x}"
+            );
+            return Err(Error::AccessDenied);
+        }
+        steps += 1;
+        if delay_us != 0 {
+            let until = crate::time::now_ns() + 1000 * delay_us;
+            while crate::time::now_ns() < until {
+                port.check()?;
+                core::hint::spin_loop()
+            }
+        }
+    }
+    crate::println!("qcom-wcd: {steps} fixed MFD/SYSCLK field writes verified");
     Ok(())
 }

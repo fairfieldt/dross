@@ -530,6 +530,8 @@ fn prepare_policy(
         .and_then(|plan|ledger.register_profile(|candidate|plan.register_boot_policy(db,candidate))).is_ok();
     #[cfg(feature="enchilada-codec-census")]
     let adsp_requested=adsp_requested && super::qcom_adsp_power::codec_supply(db).and_then(|cs|ledger.register_profile(|l|{for c in cs{l.register_fixed(c)?}Ok(())})).is_ok();
+    #[cfg(feature="enchilada-codec-clockcheck")]
+    let adsp_requested=adsp_requested && super::qcom_adsp_power::codec_clock(db).and_then(|c|ledger.register_fixed(c)).is_ok();
     let adsp=adsp_requested && qcom_audio::power::Plan::prepare(db)
         .and_then(|plan|plan.register_boot_policy(db,&mut ledger)).is_ok();
     // WCN3990 rails/clock join last, with MSS, as a separate transactional
