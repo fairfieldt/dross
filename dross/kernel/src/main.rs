@@ -226,8 +226,8 @@ extern "C" fn kernel_main(info: u64) -> ! {
         time::tick_hz() / 1_000 % 1_000,
         time::ms_since(info.tsc_at_entry)
     );
-    for t in [&Some(acpi.madt), &acpi.hpet, &acpi.mcfg, &acpi.dmar, &acpi.ivrs, &acpi.fadt, &acpi.dsdt, &acpi.vfct].into_iter().flatten() {
-        supervisor::remember_table(core::str::from_utf8(&t.header.signature).unwrap_or("?"), t.bytes);
+    for t in acpi.boot_tables() {
+        supervisor::remember_legacy_table(t.header.signature, t.bytes);
     }
     start_init(info, &acpi);
     sched::idle()
@@ -292,6 +292,11 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     for (i,&(phys,len,writable)) in acpi.regions.iter().enumerate() {
         let map=firmware_maps.iter().position(|m|m.contains(phys,len,writable)).expect("unmapped ACPI table");
         text.push_str(&alloc::format!("acpi-region/{i} {map} {phys:#x} {len:#x}\n"));
+    }
+    for table in acpi.boot_tables().filter(|table| table.checksum_ok) {
+        let signature = core::str::from_utf8(&table.header.signature).unwrap();
+        let physical = table.bytes.as_ptr() as u64 - bootinfo::DIRECT_MAP;
+        text.push_str(&alloc::format!("acpi-table/{signature} {physical:#x} {}\n", table.bytes.len()));
     }
     println!("firmware: {} exact ACPI regions in {} memory handles",acpi.regions.len(),firmware_maps.len());
     // The firmware's framebuffer, for a display server: `display` and its geometry.

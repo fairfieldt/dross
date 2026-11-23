@@ -154,6 +154,7 @@ fn main(boot: Handle) -> i32 {
         }
         let process = bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start unixd");
         terminal_observed::record("unixd", process);
+        publish_acpi(&b, admin);
         unix_admin::register_compatibility(system, client, admin).expect("register unixd");
         UNIX_ADMIN.store(admin.0, core::sync::atomic::Ordering::Release);
         unix_power::start(power_listener, system);
@@ -964,20 +965,51 @@ fn include(b: &mut Bootstrap, channels: &mut Channels, path: &str) -> bool {
     ok
 }
 
+/// The boot grants identify byte ranges in existing ACPI mappings. Copy only
+/// the selected tables into the Unix instance, using its own admin endpoint.
+fn publish_acpi(b: &Bootstrap, admin: Handle) {
+    for (key, value) in &b.values {
+        let Some(signature) = key.strip_prefix("acpi-table/") else { continue; };
+        let Some((physical, length)) = acpi_location(value) else {
+            println!("unixd: invalid ACPI table location {signature}");
+            continue;
+        };
+        let Some((table, length)) = copy_acpi_table(b, physical, length) else {
+            println!("unixd: no ACPI table grant for {signature}");
+            continue;
+        };
+        if let Err(error) = unix_admin::publish_acpi(admin, table, length, signature) {
+            println!("unixd: ACPI table {signature}: {error:?}");
+        }
+        let _ = sys::close(table);
+    }
+}
+
+fn acpi_number(s: &str) -> Option<u64> {
+    s.strip_prefix("0x").map_or_else(|| s.parse().ok(), |hex| u64::from_str_radix(hex, 16).ok())
+}
+
+fn acpi_location(value: &str) -> Option<(u64, u64)> {
+    let mut fields = value.split_whitespace();
+    let physical = acpi_number(fields.next()?)?;
+    let length = fields.next()?.parse().ok()?;
+    fields.next().is_none().then_some((physical, length))
+}
+
 /// Copy the live platform's VFCT table from the already scoped ACPI maps.
 /// The driver receives only the table bytes, with no writable or physical grant.
 fn acpi_vfct(b: &Bootstrap) -> Option<(Handle, u64)> {
-    let number = |s: &str| s.strip_prefix("0x").map_or_else(|| s.parse::<u64>().ok(), |s| u64::from_str_radix(s, 16).ok());
-    let mut table = b.value("vfct")?.split_whitespace();
-    let physical = number(table.next()?)?;
-    let length = number(table.next()?)?;
+    let (physical, length) = acpi_location(b.value("vfct")?)?;
+    copy_acpi_table(b, physical, length)
+}
+
+fn copy_acpi_table(b: &Bootstrap, physical: u64, length: u64) -> Option<(Handle, u64)> {
     let (length, backing) = vfct::layout(length)?;
-    if table.next().is_some() { return None; }
     for (name, value) in &b.values {
         let Some(index) = name.strip_prefix("acpi-map/") else { continue };
         let mut map = value.split_whitespace();
-        let base = number(map.next()?)?;
-        let size = number(map.next()?)?;
+        let base = acpi_number(map.next()?)?;
+        let size = acpi_number(map.next()?)?;
         if physical < base || physical.checked_add(length)? > base.checked_add(size)? { continue; }
         let source = b.handle(&alloc::format!("acpi/{index}"))?;
         let at = sys::vm_map(source, 0, size, 0, dross_abi::vm::READ).ok()?;
