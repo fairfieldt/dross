@@ -626,13 +626,13 @@ fn serve_present(device: Arc<Device>, channel: Handle, staging_gpu: u64, staging
 /// surface on the DMA ring and answers when the copy is done, RELEASE ends the lease.
 #[allow(clippy::too_many_arguments)]
 fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_gpu: u64, staging_bytes: u64, scanout_gpu: u64,
-                 width: u32, height: u32, pitch: u32, mut splash: Option<BootSplash>, ending: Arc<AtomicBool>) {
+                 width: u32, height: u32, pitch: u32, mut splash: Option<BootSplash>, ending: Arc<EndScreen>) {
     use oscar_scanout::{self as scanout, Info, Session, Step};
     let mut session = Session::default();
     let mut bytes = [0u8; 8];
     let mut return_to_primary = false;
     loop {
-        if ending.load(Ordering::Acquire) {
+        if ending.shown() {
             splash = None;
         }
         if let Some(splash) = &mut splash {
@@ -661,7 +661,7 @@ fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_
                 Err(_) => sys::channel_write(channel, &scanout::status_reply(scanout::EIO), &[]),
             },
             // The session is ending and its screen is up (serve_session_end): the desktop's last frames aren't shown.
-            Step::Present if ending.load(Ordering::Acquire) => {
+            Step::Present if ending.shown() => {
                 let result = session.presented(true);
                 sys::channel_write(channel, &scanout::present_reply(result.err().unwrap_or(0), session.frame()), &[])
             }
@@ -726,7 +726,7 @@ fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_
 /// flipped to once: powerd sends `restart` or `off` as the session starts to end.
 #[allow(clippy::too_many_arguments)]
 fn serve_session_end(device: Arc<Device>, channel: Handle, surface: u64, width: u32, height: u32, pitch: u32,
-                     bytes: u64, ending: Arc<AtomicBool>) {
+                     bytes: u64, ending: Arc<EndScreen>, hide_cursor: Handle) {
     use bootinfo::{PixelFormat, splash::{Ending, Layout, Rotation}};
     let Some(layout) = Layout::new(width as usize, height as usize, pitch as usize, bytes, PixelFormat::Bgr, Rotation::Normal)
     else { return };
@@ -734,7 +734,8 @@ fn serve_session_end(device: Arc<Device>, channel: Handle, surface: u64, width: 
     while let Ok((n, _)) = sys::channel_read(channel, &mut message, &mut [], dross_rt::FOREVER) {
         let Some(end) = Ending::decode(&message[..n]) else { continue };
         // From here PRESENT stops copying (serve_scanout), so nothing else writes this surface or flips.
-        ending.store(true, Ordering::Release);
+        ending.shown_at.store(sys::clock(), Ordering::Release);
+        let _ = sys::channel_write(hide_cursor, b"end", &[]);
         let base = surface as *mut u32;
         // SAFETY: `surface` maps the second scanout surface, `bytes` long, which Layout::new checked.
         layout.draw_ending(end, |i, color| unsafe { base.add(i).write_volatile(color) });
@@ -744,6 +745,21 @@ fn serve_session_end(device: Arc<Device>, channel: Handle, surface: u64, width: 
         return;
     }
 }
+
+/// When the session's end screen went up (sys::clock), 0 until it does.
+#[derive(Default)]
+struct EndScreen {
+    shown_at: std::sync::atomic::AtomicU64,
+}
+
+impl EndScreen {
+    fn shown(&self) -> bool {
+        self.shown_at.load(Ordering::Acquire) != 0
+    }
+}
+
+/// The least time the end screen is up before gpud stops (within its 5 s %stop-ms), so it can be read.
+const END_SCREEN_NS: u64 = 1_500_000_000;
 
 /// How long the boot screen stays up after Cedar's link comes up, before the desktop's first frame replaces it.
 const BOOT_SCREEN_NS: u64 = 5_000_000_000;
@@ -966,13 +982,23 @@ pub fn run() -> Result<()> {
             oscar_desktop::server::CURSOR_SHAPES,
         )
     };
+    // The session's end screen hides the pointer: serve_session_end writes to `hide_cursor`.
+    let (hide_cursor, cursor_hidden) = sys::channel_create().map_err(|e| anyhow!("cursor end channel: {e:?}"))?;
     // Without a cursor channel the window server draws the pointer itself.
     if let Some(cursor_channel) = boot.handle("cursor") { std::thread::spawn(move || {
         let mut bytes = [0; oscar_desktop_native::present::CURSOR_MESSAGE];
         let mut latest = None;
+        let wake = sys::notify_create().expect("cursor wake");
+        sys::channel_bind(cursor_channel, wake, 1).expect("cursor wake");
+        sys::channel_bind(cursor_hidden, wake, 2).expect("cursor end wake");
         loop {
             let deadline = if latest.is_some() { 0 } else { dross_rt::FOREVER };
-            match sys::channel_read(cursor_channel, &mut bytes, &mut [], deadline) {
+            let bits = sys::notify_wait(wake, deadline).unwrap_or(0);
+            if bits & 2 != 0 {
+                cursor.stop();
+                return;
+            }
+            match sys::channel_read(cursor_channel, &mut bytes, &mut [], 0) {
                 Ok((n, 0)) => {
                     if let Some(position) = oscar_desktop_native::present::decode_cursor(&bytes[..n]) {
                         latest = Some(position);
@@ -1071,7 +1097,7 @@ pub fn run() -> Result<()> {
     let staging_gpu = gtt_gpu + ((staging_page as u64) << 12);
     let (width, height) = (grant.width, grant.height);
     // Set once the session's end screen is up: the desktop's frames stop reaching the display.
-    let ending = Arc::new(AtomicBool::new(false));
+    let ending = Arc::new(EndScreen::default());
     if let Some(present) = boot.handle("present") {
         let device = device.clone();
         std::thread::spawn(move || serve_present(device, present, staging_gpu, staging_bytes, scanout_gpu, width, height));
@@ -1095,7 +1121,7 @@ pub fn run() -> Result<()> {
     if let Some(channel) = boot.handle("session-end") {
         let surface = window(device.scanout_offsets[1], scanout_bytes)?;
         let (device, ending, pitch) = (device.clone(), ending.clone(), grant.pitch);
-        std::thread::spawn(move || serve_session_end(device, channel, surface, width, height, pitch, scanout_bytes, ending));
+        std::thread::spawn(move || serve_session_end(device, channel, surface, width, height, pitch, scanout_bytes, ending, hide_cursor));
     }
     // HDMI audio's display side for audiod (audiod::afmt): the encoder's audio packets for the attached sink.
     if let Some(channel) = boot.handle("hdmi") {
@@ -1111,8 +1137,15 @@ pub fn run() -> Result<()> {
             let mut bytes = [0u8; 8];
             if let Ok((4, 0)) = sys::channel_read(stop, &mut bytes, &mut [], dross_rt::FOREVER) {
                 let mut engine = device.engine.lock().unwrap();
-                // A next run starts from the primary surface; at the session's end the end screen stays.
-                let surface = if ending.load(Ordering::Acquire) { 1 } else { 0 };
+                // A next run starts from the primary surface; at the session's end the end screen stays, and stays
+                // up at least END_SCREEN_NS: Five's drain takes a few hundred ms, too short to read.
+                let surface = if ending.shown() { 1 } else { 0 };
+                if surface == 1 {
+                    drop(engine);
+                    let until = ending.shown_at.load(Ordering::Acquire) + END_SCREEN_NS;
+                    std::thread::sleep(std::time::Duration::from_nanos(until.saturating_sub(sys::clock())));
+                    engine = device.engine.lock().unwrap();
+                }
                 engine.flip_start(device.vram_gpu + device.scanout_offsets[surface]);
                 let stopped = engine.stop();
                 eprintln!("[cedar] stop requested; stopped: {stopped:?}");
