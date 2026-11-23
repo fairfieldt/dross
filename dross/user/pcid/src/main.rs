@@ -17,7 +17,7 @@ use dross_rt::bootstrap::Bootstrap;
 use dross_rt::owned::OwnedHandle;
 use dross_rt::pci::{self, op, Bar, Info, Request};
 use dross_rt::{println, sys, Handle, FOREVER};
-use pcid::interrupts::{self, Caps, Config, Lease};
+use pcid::interrupts::{Caps, Config, Lease, Mode, MsixTable};
 
 dross_rt::main!(main);
 mod board;
@@ -54,6 +54,22 @@ impl Config for ConfigPage {
     }
 }
 
+struct TablePage(u64);
+
+impl MsixTable for TablePage {
+    fn read(&self, entry: u16, word: usize) -> u32 {
+        let at = self.0 + u64::from(entry) * 16 + word as u64 * 4;
+        // SAFETY: map_msix_table validated the full table and pcid selects in-range entries.
+        unsafe { (at as *const u32).read_volatile() }
+    }
+
+    fn write(&self, entry: u16, word: usize, value: u32) {
+        let at = self.0 + u64::from(entry) * 16 + word as u64 * 4;
+        // SAFETY: as in read.
+        unsafe { (at as *mut u32).write_volatile(value); }
+    }
+}
+
 struct Pcid {
     /// Mapped runs of the ECAM window: (offset from its base, length, address), in order.
     ecam: Vec<(u64, u64, u64)>,
@@ -86,7 +102,7 @@ impl Pcid {
         let context = Context {
             client, owner: leaf.and_then(|f| f.lease.owner),
             domain: leaf.and_then(|f| f.lease.domain.as_ref().map(|h| h.as_handle().as_raw().0)),
-            irq_count: leaf.map_or(0, |f| f.lease.irqs.len()),
+            irq_count: leaf.map_or(0, |f| f.lease.routes().count()),
             running: self.power.running(), power_epoch: self.power.epoch(), saved_count: self.power.count(),
             first_bus: self.first_bus, last_bus: self.last_bus,
             leaf: leaf.map(|f| Leaf {
@@ -335,7 +351,7 @@ impl Pcid {
                 out.push(f.lease.domain.as_ref().unwrap().try_duplicate(rights::ALL)?.into_raw());
                 Ok((0, Vec::new()))
             }
-            op::MSI => {
+            op::MSI | op::MSI_VECTOR => {
                 let result = if let [notification] = *sent {
                     self.program_irq(client, r, notification)
                 } else {
@@ -382,59 +398,24 @@ impl Pcid {
         let bdf = self.functions[i].info.bdf;
         let caps = self.functions[i].caps;
         let cfg = self.config(bdf);
-        let msix = if caps.msi.is_some() {
-            None
-        } else {
-            let cap = caps.msix.ok_or(Error::NotFound)?;
-            let ctl = cfg.read(cap + 2, 2);
-            if ctl == u16::MAX as u32 {
-                return Err(Error::Busy);
-            }
-            if r.c > u64::from(ctl & 0x7ff) {
-                return Err(Error::OutOfRange);
-            }
+        let mode = caps.select(r.c, r.op == op::MSI_VECTOR)?;
+        if let Mode::Msix(index) = mode {
+            caps.msix_control(&cfg, index)?;
             self.map_msix_table(i)?;
-            Some((cap, ctl, self.functions[i].msix_table.unwrap()))
-        };
+        }
 
         // Allocate the proposed route and reply handle before disturbing the old route.
         let (irq, address, data) = sys::irq_msi(self.irq, notification, r.a, r.b, Some(bdf))?;
         // SAFETY: a fresh handle returned by IRQ_MSI.
         let irq = unsafe { OwnedHandle::from_raw(irq) };
         let reply = irq.try_duplicate(rights::ALL)?;
-        let lease = &mut self.functions[i].lease;
-        if let Some((cap, ctl, table)) = msix {
-            use interrupts::{MSIX_ENABLE, MSIX_MASK};
-
-            cfg.write(cap + 2, 2, ctl | MSIX_ENABLE | MSIX_MASK);
-            if !interrupts::control_is(&cfg, cap + 2, MSIX_MASK, MSIX_MASK) {
-                return Err(Error::Busy);
+        let f = &mut self.functions[i];
+        match mode {
+            Mode::Msi => f.lease.replace_msi(&cfg, caps, irq, address, data)?,
+            Mode::Msix(index) => {
+                let table = TablePage(f.msix_table.unwrap());
+                f.lease.replace_msix(&cfg, caps, &table, index, irq, address, data)?;
             }
-            let entry = (table + r.c * 16) as *mut u32;
-            // SAFETY: entry r.c of the table pcid mapped above.
-            unsafe {
-                entry.add(3).write_volatile(1);
-                entry.write_volatile(address as u32);
-                entry.add(1).write_volatile((address >> 32) as u32);
-                entry.add(2).write_volatile(data);
-                let matches = entry.read_volatile() == address as u32
-                    && entry.add(1).read_volatile() == (address >> 32) as u32
-                    && entry.add(2).read_volatile() == data;
-                if !matches {
-                    return Err(Error::Busy);
-                }
-                lease.irqs.push(irq);
-                entry.add(3).write_volatile(0);
-                if entry.add(3).read_volatile() & 1 != 0 {
-                    return Err(Error::Busy);
-                }
-            }
-            cfg.write(cap + 2, 2, (ctl | MSIX_ENABLE) & !MSIX_MASK);
-            if !interrupts::control_is(&cfg, cap + 2, MSIX_ENABLE | MSIX_MASK, MSIX_ENABLE) {
-                return Err(Error::Busy);
-            }
-        } else {
-            lease.replace_msi(&cfg, caps, irq, address, data)?;
         }
         let cmd = cfg.read(4, 2);
         cfg.write(4, 2, cmd | 1 << 10);
@@ -498,7 +479,7 @@ impl Pcid {
         }
         let inventory=self.functions.iter().map(|f|pcid::power::Function {
             bdf:f.info.bdf,kernel_owned:self.kernel_owned.contains(&f.info.bdf),
-            retention:pcid::power::Retention {owner:f.lease.owner,domain:f.lease.domain.as_ref().map(|h|h.as_handle().as_raw().0),irqs:f.lease.irqs.iter().map(|h|h.as_handle().as_raw().0).collect()},
+            retention:pcid::power::Retention {owner:f.lease.owner,domain:f.lease.domain.as_ref().map(|h|h.as_handle().as_raw().0),irqs:f.lease.routes().map(|h|h.as_handle().as_raw().0).collect()},
         }).collect::<Vec<_>>();
         let mut session=core::mem::take(&mut self.power);
         let result=session.command(&mut PowerHost(self),&inventory,request);

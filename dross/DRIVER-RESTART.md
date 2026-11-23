@@ -143,7 +143,8 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     release unknown. A function that fails readback keeps its owner, DMA backing and IRQ routes. Direct IRQ
     disable returns `Busy` and keeps the routes when pcid cannot verify MSI and MSI-X are off. Plain MSI
     replacement verifies disable before retiring the old route and retains the new route if enable readback
-    fails after programming. Even if some functions were
+    fails after programming. Indexed MSI-X requests retain routes per entry. Before it lifts the function
+    mask, pcid masks and verifies every table entry with no active route. Even if some functions were
     released, init blocks the entire service until reset when any is quarantined or release is unknown.
     Independently owned connections may still use released functions. Use matched init and pcid binaries.
   - *No IOMMU* (Unmatched, rv64; aarch64 QEMU virt): DMA is trusted physical memory. The driver's own stop must

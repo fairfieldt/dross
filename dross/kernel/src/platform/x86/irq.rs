@@ -35,7 +35,7 @@ enum Slot {
     /// The source is masked, but may still own its route or remapping entry.
     Reserved,
     /// Only a delivery already pending on the target local APIC can arrive.
-    Retiring(u32),
+    Retiring(Option<u32>),
 }
 static TABLES: [Mutex<[Slot; 256]>; MAX_CPUS] = [const { Mutex::new([const { Slot::Free }; 256]) }; MAX_CPUS];
 
@@ -152,38 +152,44 @@ impl Drop for Interrupt {
 impl Interrupt {
     fn release(&self) {
         let table = &TABLES[self.cpu as usize];
-        if let Some((gsi, _)) = self.wired {
+        let gsi = self.wired.map(|(gsi, _)| gsi);
+        let (old, stopped) = {
+            let mut slots = table.lock();
             // Dispatch takes this lock through the level mask and EOI. It
             // cannot act on the pin after a different binding takes ownership.
-            let (old, stopped) = {
-                let mut slots = table.lock();
-                let stopped = crate::ioapic::release(gsi);
-                (core::mem::replace(&mut slots[self.vector as usize], Slot::Reserved), stopped)
-            };
-            drop(old);
-            if !stopped {
-                crate::println!("irq: GSI {gsi} masked; delivery did not drain, route retained");
-                return;
-            }
+            let stopped = gsi.is_none_or(crate::ioapic::release);
+            (core::mem::replace(&mut slots[self.vector as usize], Slot::Reserved), stopped)
+        };
+        drop(old);
+        if !stopped {
+            let gsi = gsi.unwrap();
+            crate::println!("irq: GSI {gsi} masked, delivery did not drain, route retained");
+            return;
         }
         if let Some((bdf, index)) = self.remap {
             crate::iommu::unmap_msi(bdf, index);
         }
-        if let Some((gsi, _)) = self.wired {
-            table.lock()[self.vector as usize] = Slot::Retiring(gsi);
-            let target = cpu::get(self.cpu as usize).unwrap();
-            crate::apic::send_ipi(target.hw_id, u64::from(crate::interrupts::IRQ_DRAIN));
-        } else {
-            let old = core::mem::replace(&mut table.lock()[self.vector as usize], Slot::Free);
-            drop(old);
-        }
+        // Even with the source stopped or its mapping gone, a message can
+        // already be queued on the target APIC. Keep its vector unavailable.
+        table.lock()[self.vector as usize] = Slot::Retiring(gsi);
+        let target = cpu::get(self.cpu as usize).unwrap();
+        crate::apic::send_ipi(target.hw_id, u64::from(crate::interrupts::IRQ_DRAIN));
+    }
+}
+
+/// Restoring a local APIC can lose the drain IPI that was pending at park.
+/// Reissue it on this CPU. Reserved routes still require hardware proof.
+pub fn resume_retirements() {
+    let here = cpu::this();
+    if TABLES[here.index as usize].lock().iter().any(|slot| matches!(slot, Slot::Retiring(_))) {
+        crate::apic::send_ipi(here.hw_id, u64::from(crate::interrupts::IRQ_DRAIN));
     }
 }
 
 /// The low-priority IPI runs on the vector's CPU after pending device vectors.
 /// An earlier drain may already have entered when a new retirement is queued;
 /// inspect IRR under the lock and let those pending vectors run before reuse.
-pub fn drain_wired() {
+pub fn drain_retirements() {
     let here = cpu::this();
     let mut slots = TABLES[here.index as usize].lock();
     let mut again = false;
@@ -196,7 +202,9 @@ pub fn drain_wired() {
                 *slot = Slot::Free;
                 // The old CPU has also finished its local EOI. A late EOI
                 // must not reach the pin after a successor has routed it.
-                BOUND.lock().retain(|&g| g != gsi);
+                if let Some(gsi) = gsi {
+                    BOUND.lock().retain(|&g| g != gsi);
+                }
             }
         }
     }

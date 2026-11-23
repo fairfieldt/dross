@@ -17,26 +17,57 @@ const IMS: usize = 0xd0;
 const IMC: usize = 0xd8;
 const LSC: u32 = 1 << 2;
 
-fn msi_control(dev: &Device) -> Result<u16, Error> {
+fn capability(dev: &Device, id: u32) -> Result<u16, Error> {
     let mut next = dev.config_read(0x34, 1)? as u16;
     for _ in 0..48 {
         let cap = next & !3;
         if cap < 0x40 {
             break;
         }
-        if dev.config_read(cap, 1)? == 0x05 {
-            return Ok(cap + 2);
+        if dev.config_read(cap, 1)? == id {
+            return Ok(cap);
         }
         next = dev.config_read(cap + 1, 1)? as u16;
     }
     Err(Error::NotFound)
 }
 
+fn indexed_routes(dev: &Device, msi: u16, first: Handle, second: Handle) -> Result<(), Error> {
+    let cap = capability(dev, 0x11)?;
+    let at = dev.config_read(cap + 4, 4)?;
+    let table = dev.map_bar((at & 7) as usize)?;
+    let masked = |index: usize| table.read32((at & !7) as usize + index * 16 + 12) & 1;
+    let last = dev.config_read(cap + 2, 2)? & 0x7ff;
+    assert!(last >= 2);
+    assert_eq!(
+        dev.enable_vector(first, 1, last + 1).err(),
+        Some(Error::OutOfRange)
+    );
+
+    let irq = dev.enable_vector(first, 1, 0)?;
+    sys::close(irq.irq)?;
+    assert_eq!(dev.config_read(msi + 2, 2)? & 1, 0);
+    assert_eq!(dev.config_read(cap + 2, 2)? >> 14, 2);
+    assert_eq!([masked(0), masked(1), masked(2)], [0, 1, 1]);
+    let irq = dev.enable_vector(second, 2, 1)?;
+    sys::close(irq.irq)?;
+    assert_eq!([masked(0), masked(1), masked(2)], [0, 0, 1]);
+
+    dev.disable_irqs()?;
+    let irq = dev.enable_vector(second, 2, 1)?;
+    sys::close(irq.irq)?;
+    assert_eq!([masked(0), masked(1), masked(2)], [1, 0, 1]);
+    println!(
+        "pci-irq-check: indexed MSI-X preserved live siblings and kept previous lease entries masked"
+    );
+    dev.disable_irqs()
+}
+
 fn run(boot: Handle) -> Result<(), Error> {
     let b = Bootstrap::read(boot)?;
     let pci = Pci::with_timeout(b.handle("pci").ok_or(Error::BadHandle)?, 2000);
     let dev = pci.open(pci.find(0x8086, 0x10d3, 0)?)?;
-    let control = msi_control(&dev)?;
+    let msi = capability(&dev, 0x05)?;
     dev.config_write(4, 2, dev.config_read(4, 2)? | 2)?;
     let bar = dev.map_bar(0)?;
     bar.write32(IMC, u32::MAX);
@@ -61,7 +92,7 @@ fn run(boot: Handle) -> Result<(), Error> {
     println!("pci-irq-check: replaced enabled MSI; next link event reached the new route");
 
     dev.disable_irqs()?;
-    assert_eq!(dev.config_read(control, 2)? & 1, 0);
+    assert_eq!(dev.config_read(msi + 2, 2)? & 1, 0);
     bar.write32(ICS, LSC);
     assert_eq!(
         sys::notify_wait(second, sys::after_ms(500)),
@@ -71,7 +102,7 @@ fn run(boot: Handle) -> Result<(), Error> {
     bar.write32(IMC, u32::MAX);
     bar.read32(ICR);
     println!("pci-irq-check: direct disable read back off; both notifications quiet");
-    Ok(())
+    indexed_routes(&dev, msi, first, second)
 }
 
 fn main(boot: Handle) -> i32 {

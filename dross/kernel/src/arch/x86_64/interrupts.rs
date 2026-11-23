@@ -257,7 +257,7 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
             sched::timer_interrupt();
         }
         IRQ_DRAIN => {
-            crate::irq::drain_wired();
+            crate::irq::drain_retirements();
             apic::eoi();
         }
         RESCHED => {
