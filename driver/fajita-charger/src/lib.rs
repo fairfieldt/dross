@@ -6,6 +6,7 @@ pub mod cutoff;
 pub mod hold;
 pub mod pulse;
 pub mod refresh;
+pub mod unwind;
 use pmi8998_battery::{
     Reader, Sample,
     decode::Summary,

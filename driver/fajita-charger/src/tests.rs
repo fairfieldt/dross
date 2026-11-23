@@ -418,3 +418,66 @@ fn input_regulation_can_hold_50ma_only_with_supply_and_paired_current_intact() {
         }
     }
 }
+
+fn inherited_window() -> Bus {
+    let mut a = registers();
+    // An earlier owner run's window: 50 mA, watchdog armed, the charger reporting current.
+    for (r, v) in [(0x1061, 2), (0x1651, 1), (0x1653, 0x83), (regs::BATTERY_CHARGER_STATUS_4, 1)] {
+        a.set(r, v);
+    }
+    a
+}
+fn quiet_pack() -> External {
+    External { mv: 3650, decic: 300, ma: 0, percent: 4 }
+}
+#[test]
+fn an_inherited_window_is_zeroed_first_and_the_watchdog_restored_only_after_quiet() {
+    let mut a = inherited_window();
+    let mut u = unwind::Unwind::new();
+    assert_eq!(u.step(&mut a, quiet_pack(), 0, 10), Ok(false));
+    assert_eq!(a.writes.as_slice(), [(0x1061, 0)]);
+    // The charger still reports post-JEITA current: no restore yet, however long.
+    for t in [500, 3000, 6000] {
+        assert_eq!(u.step(&mut a, quiet_pack(), t, t + 10), Ok(false));
+    }
+    a.set(regs::BATTERY_CHARGER_STATUS_4, 0);
+    // A gauge reporting inflow restarts the quiet interval.
+    assert_eq!(u.step(&mut a, quiet_pack(), 7000, 7010), Ok(false));
+    assert_eq!(u.step(&mut a, External { ma: 40, ..quiet_pack() }, 8000, 8010), Ok(false));
+    assert_eq!(u.step(&mut a, quiet_pack(), 9000, 9010), Ok(false));
+    assert_eq!(u.step(&mut a, quiet_pack(), 11000, 11010), Ok(false));
+    assert_eq!(a.writes.len(), 1);
+    assert_eq!(u.step(&mut a, quiet_pack(), 11600, 11610), Ok(true));
+    assert_eq!(a.writes.as_slice(), [(0x1061, 0), (0x1651, 0), (0x1653, 0x0f)]);
+    assert!(unwind::clean(&Summary::decode(&Sample::take(&mut Raw(&mut a)).unwrap())));
+    assert_eq!(u.step(&mut a, quiet_pack(), 12000, 12010), Ok(true));
+    assert_eq!(a.writes.len(), 3);
+}
+#[test]
+fn a_stale_pack_sample_never_counts_as_quiet() {
+    let mut a = inherited_window();
+    a.set(0x1061, 0);
+    a.set(regs::BATTERY_CHARGER_STATUS_4, 0);
+    let mut u = unwind::Unwind::new();
+    for t in (0..10_000).step_by(500) {
+        assert_eq!(u.step(&mut a, quiet_pack(), t, t + 1500), Ok(false));
+    }
+    assert!(a.writes.is_empty());
+}
+#[test]
+fn a_clean_charger_needs_no_write_and_a_foreign_watchdog_is_left_alone() {
+    let mut a = registers();
+    a.set(0x1653, 0x0f);
+    assert_eq!(unwind::Unwind::new().step(&mut a, quiet_pack(), 0, 1), Ok(true));
+    assert!(a.writes.is_empty());
+    let mut a = inherited_window();
+    a.set(0x1653, 0x8b);
+    assert_eq!(unwind::Unwind::new().step(&mut a, quiet_pack(), 0, 1), Err(Refusal::UncertainStop));
+    assert!(a.writes.is_empty());
+}
+#[test]
+fn an_ignored_zero_is_an_uncertain_stop() {
+    let mut a = inherited_window();
+    a.ignore.push(0x1061);
+    assert_eq!(unwind::Unwind::new().step(&mut a, quiet_pack(), 0, 1), Err(Refusal::UncertainStop));
+}
