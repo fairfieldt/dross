@@ -53,10 +53,10 @@ def bundle(place, helper, with_disk):
     marker = place / 'seat-test'
     marker.write_text('The serial console is a seat.\n')
     grants = place / 'launcher-grants'
-    grants.write_text('unix-instance-only\n')
     modules = {'launcher-grants': grants, 'init': ROOT / 'target/rv64-modules/rv-desktop.elf', 'unixd': stage / 'unixd', 'unix-netd': stage / 'unix-netd', 'serviced': stage / 'serviced',
                'dns-server': dns, 'unix-terminal-bridge': stage / 'unix-terminal-bridge', 'rootfs.tar': stage / 'rootfs.tar',
                'oscar-terminal': NATIVE / 'oscar-terminal', 'oscar-launcher': NATIVE / 'oscar-launcher', 'oscar-six': NATIVE / 'oscar-six', 'seat-test': marker, **fonts}
+    grants.write_bytes(b'unix-instance-only\n' + cohort.app_font_grants('oscar-six', modules))
     if helper:
         modules['six-run'] = LINUX / 'six-run'
     if with_disk:
