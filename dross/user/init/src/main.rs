@@ -12,6 +12,7 @@ mod terminal;
 mod terminal_retained;
 mod terminal_observed;
 mod routing;
+mod unix_power;
 
 use dross_abi::rights;
 use dross_rt::bootstrap::{self, Bootstrap, Builder};
@@ -25,8 +26,6 @@ pub(crate) fn unix_admin_endpoint() -> Option<Handle> {
     (handle != 0).then_some(Handle(handle))
 }
 static NATIVE_GRAPHICS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// init's end of unixd's native-shutdown channel (0: none), so a `sleep` can answer a reboot.
-static SHUTDOWN_LISTENER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// init's end of each broker's `events` channel: refused provider registrations arrive here.
 static BROKER_EVENTS: dross_rt::Lock<alloc::vec::Vec<Handle>> = dross_rt::Lock::new(alloc::vec::Vec::new());
 
@@ -98,10 +97,6 @@ fn main(boot: Handle) -> i32 {
         (line.get(1) == Some(&"oscar-session") || (line.get(1) == Some(&"gpud") && line.iter().any(|arg| *arg == "serve" || *arg == "%arg=serve"))))
         || lines.iter().any(|line| graphics::configured_agx_serve(line, |key| b.value(key)));
     NATIVE_GRAPHICS.store(native_graphics, core::sync::atomic::Ordering::Relaxed);
-    let shutdown = native_graphics.then(|| sys::channel_create().expect("native shutdown control"));
-    if let Some((listener, _)) = shutdown {
-        SHUTDOWN_LISTENER.store(listener.0, core::sync::atomic::Ordering::Relaxed);
-    }
     // `reboot` and `poweroff` from a Linux program reach powerd's session end through `unix-power`, when init.conf
     // gives powerd that channel (`@unix-power=power-menu/unix`): unixd holds the other end as `power-request`.
     let unix_power = (b.handle("module/unixd").is_some() && conf.contains("@unix-power="))
@@ -128,15 +123,18 @@ fn main(boot: Handle) -> i32 {
         let (client, server) = sys::channel_create().expect("personality channel");
         let (admin, unixd_admin) = sys::channel_create().expect("Unix administration channel");
         terminal_observed::before_special("unixd");
-        let system_grant = sys::dup(system, rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE).expect("system");
+        let diagnostics = sys::dup(system, rights::READ | rights::TRANSFER).expect("Unix diagnostics");
+        let (power_listener, power_request) = sys::channel_create().expect("init power request channel");
         terminal_observed::note_special_grant("unixd", "service", server);
         terminal_observed::note_special_grant("unixd", "admin", unixd_admin);
-        terminal_observed::note_special_grant("unixd", "resource/system", system_grant);
-        let mut seed = Builder::default().handle("service", server).handle("admin", unixd_admin).handle("resource/system", system_grant).value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
-        if let Some((_, client)) = shutdown {
-            terminal_observed::note_special_grant("unixd", "native-shutdown", client);
-            seed = seed.handle("native-shutdown", client);
-        }
+        terminal_observed::note_special_grant("unixd", "diagnostics", diagnostics);
+        terminal_observed::note_special_grant("unixd", "init-power-request", power_request);
+        let mut seed = Builder::default()
+            .handle("service", server)
+            .handle("admin", unixd_admin)
+            .handle("diagnostics", diagnostics)
+            .handle("init-power-request", power_request)
+            .value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
         if let Some((_, theirs)) = unix_power {
             seed = seed.handle("power-request", theirs);
         }
@@ -158,6 +156,7 @@ fn main(boot: Handle) -> i32 {
         terminal_observed::record("unixd", process);
         unix_admin::register_compatibility(system, client, admin).expect("register unixd");
         UNIX_ADMIN.store(admin.0, core::sync::atomic::Ordering::Release);
+        unix_power::start(power_listener, system);
         b.handles.push(("personality".into(), client));
         if let Some((ours, _)) = initctl {
             control::start(ours, sys::dup(system, rights::ALL).expect("initctl system"));
@@ -545,22 +544,15 @@ fn main(boot: Handle) -> i32 {
                     dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5));
                 }
             }
-            if let Some((listener, _)) = shutdown {
+            if terminal_retained::active() || terminal_observed::active() {
                 loop {
                     terminal_retained::drive(&b);
                     terminal_observed::drive(&mut b);
-                    let mut request = [0u8; 4];
-                    let deadline=if terminal_retained::active()||terminal_observed::active(){sys::after_ms(5)}else{dross_rt::FOREVER};
-                    let result = sys::channel_read(listener, &mut request, &mut [], deadline);
-                    if result != Ok((4, 0)) || &request != b"stop" { continue; }
-                    let status = if drain_graphics() { 0i64 } else { -16i64 };
-                    let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
+                    dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5));
                 }
-            } else {
-                if terminal_retained::active()||terminal_observed::active(){loop {terminal_retained::drive(&b);terminal_observed::drive(&mut b);dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5));}}
-                let n = sys::notify_create().unwrap();
-                let _ = sys::notify_wait(n, dross_rt::FOREVER);
             }
+            let n = sys::notify_create().unwrap();
+            let _ = sys::notify_wait(n, dross_rt::FOREVER);
         }
     }
     ok &= broker_registrations_ok();
@@ -748,6 +740,7 @@ fn ensure_graphics_drained() {
 }
 fn checked_exit(system: Handle, status: u64) -> ! {
     if terminal::enabled() {terminal::retain();}
+    let _transition = unix_power::TRANSITION.lock();
     ensure_graphics_drained();
     let reason = RESTART_REASON.load(core::sync::atomic::Ordering::Relaxed);
     if reason != dross_rt::abi::restart::NORMAL {
@@ -916,7 +909,7 @@ fn wait(channels: &mut Channels, words: &[&str]) -> bool {
         return false;
     };
     let mut buf = [0u8; 64];
-    let got = read_serving_stop(end, &mut buf, sys::after_ms(ms));
+    let got = sys::channel_read(end, &mut buf, &mut [], sys::after_ms(ms));
     println!("{}: {:?}", words.join(" "), got.map(|(n, _)| core::str::from_utf8(&buf[..n]).unwrap_or("?")));
     if got.is_ok_and(|(n, _)| &buf[..n] == b"bootloader") {
         RESTART_REASON.store(dross_rt::abi::restart::BOOTLOADER, core::sync::atomic::Ordering::Relaxed);
@@ -924,55 +917,9 @@ fn wait(channels: &mut Channels, words: &[&str]) -> bool {
     got.is_ok()
 }
 
-/// Reads one message from `end` by `deadline`, answering unixd's `stop` meanwhile as `sleep` does: a phone in
-/// normal use spends its whole life in `wait usbdone`, and a `reboot` from its shell waits for that answer.
-fn read_serving_stop(end: Handle, buf: &mut [u8], deadline: u64) -> sys::Result<(usize, usize)> {
-    let listener = Handle(SHUTDOWN_LISTENER.load(core::sync::atomic::Ordering::Relaxed));
-    if listener.0 == 0 {
-        return sys::channel_read(end, buf, &mut [], deadline);
-    }
-    let wake = sys::notify_create()?;
-    let _ = sys::channel_bind(end, wake, 1);
-    let _ = sys::channel_bind(listener, wake, 2);
-    let got = loop {
-        match sys::channel_read(end, buf, &mut [], 0) {
-            Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => {}
-            other => break other,
-        }
-        let _ = serve_stop(listener, 0);
-        if sys::clock() >= deadline {
-            break Err(dross_rt::Error::TimedOut);
-        }
-        let _ = sys::notify_wait(wake, deadline);
-    };
-    let _ = sys::close(wake);
-    got
-}
-
-/// Answers one `stop` from unixd's reset if it comes by `deadline`; false if nothing more will (deadline or closed).
-fn serve_stop(listener: Handle, deadline: u64) -> bool {
-    let mut request = [0u8; 4];
-    match sys::channel_read(listener, &mut request, &mut [], deadline) {
-        Ok((4, 0)) if &request == b"stop" => {
-            let status = if drain_graphics() { 0i64 } else { -16i64 };
-            let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
-            true
-        }
-        Ok(_) => true,
-        Err(_) => false,
-    }
-}
-
 fn sleep(words: &[&str]) {
     let ms = words.get(1).and_then(|v| v.parse().ok()).unwrap_or(1000);
-    let end = sys::after_ms(ms);
-    // A reboot (unixd's reset) asks init to drain native graphics and waits for the
-    // answer, so a configured sleep must serve that request rather than outlast it.
-    let listener = Handle(SHUTDOWN_LISTENER.load(core::sync::atomic::Ordering::Relaxed));
-    while listener.0 != 0 && sys::clock() < end && serve_stop(listener, end) {}
-    if sys::clock() < end {
-        let _ = sys::notify_wait(sys::notify_create().unwrap(), end);
-    }
+    dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(ms));
 }
 
 /// A file on the root as memory, for a program's image or for a program to read. Unix kernels only.

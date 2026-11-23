@@ -26,6 +26,7 @@ pub mod shell_grant;
 pub mod sync;
 pub mod sys;
 pub mod unix_admin;
+pub mod unix_power;
 pub mod thread;
 
 pub use dross_abi::{Error, FOREVER};
