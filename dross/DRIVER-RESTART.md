@@ -31,6 +31,13 @@ A driver or service that must be replaceable runs from an init `service` line (u
   which `ship.py --restart` runs after writing the file: init asks the program to stop and starts the file. Init
   looks at the shipped path only when it starts a run, so an idle machine has no timer for it; it tells builds
   apart by exact length and SHA-256.
+
+For native files on disk, `files-directory CHANNEL SERVICE PATH...` gives init a broker view for a filesystem
+directory. Each absolute path is an alias for that directory. The desktop gives init only the read-only
+`programs` service at `/oscar` and `/disk/oscar`. Init uses it for native service images, their `.source` records,
+`include` files, native executable paths and file attachments under those aliases. If the directory is
+unavailable, services with a bundled image use it. Paths outside the configured directories keep their Unix lookup
+on mixed images, including `/tmp/services`.
 - At boot, a valid build already at the shipped path runs from the first start: the built-in never runs first
   only to be replaced. So a line whose `%shipped` path is on a disk goes after the `require`/`wait` that the disk's
   server signals; otherwise the path is missing when the line runs. user/init/tools/init_conf_check.py enforces
@@ -242,7 +249,9 @@ Every image's init serves a control channel on a thread of its own (user/init/sr
   uses). Each step is in the kernel log as `initctl: ...`. It works while init's main thread is stuck in a
   session end, as on hallow when a graphics drain failed and the session end never asked for the restart.
 
-Wiring: init gives unixd the channel whenever the image has unixd; nothing in init.conf. powerd's route is
+Wiring: init gives unixd the channel whenever the image has unixd. A native operator can receive a named channel
+from a boot graph with `initctl CHANNEL`. This client can perform the same operations as the Unix root shell.
+powerd's route is
 `@initctl-power=system/initctl` on powerd's line, beside its `smc-system` (init makes the channel; hallow's
 graph has it). powerd takes one platform request per boot: a forced request runs the action it names, whatever the
 session chose, and after the session end's request it is refused and the kernel resets. Without powerd the

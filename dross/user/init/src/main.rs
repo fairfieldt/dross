@@ -277,6 +277,21 @@ fn main(boot: Handle) -> i32 {
             ok = false;
         }
     }
+    // An explicit root-equivalent initctl client can operate without unixd.
+    for w in all.iter().filter(|w| w[0] == "initctl") {
+        match w.as_slice() {
+            [_, channel] => {
+                if let Some(end) = channels.iter_mut().find(|(name, _)| name == channel)
+                    .and_then(|(_, ends)| ends.pop()) {
+                    control::start(end, system);
+                } else {
+                    println!("init.conf: initctl: no free end of channel {channel}");
+                    ok = false;
+                }
+            }
+            _ => { println!("init.conf: initctl requires one channel"); ok = false; }
+        }
+    }
 
     // pcid gets the ECAM, physical memory for BARs, interrupts and the IOMMU; each driver a channel to it.
     let test = b.value("hypervisor") == Some("1");
@@ -537,7 +552,8 @@ fn main(boot: Handle) -> i32 {
             // `include PATH`: more lines from a file on the root, run here. They can be `channel`, `start`, `native`,
             // `sleep` and `wait`, and what they start has no PCI, as pcid has its connections by then.
             "include" if words.len() == 2 => ok &= include(&mut b, &mut channels, words[1]),
-            "channel" | "netservice" | "mount" | "physical" | "ioport" | "gsi" | "root" | "broker" | "files-directory" => {}
+            "channel" | "netservice" | "mount" | "physical" | "ioport" | "gsi" | "root" | "broker" | "files-directory"
+            | "initctl" => {}
             "start" | "native" | "service" => li += 1,
             "check" | "native-check" => {
                 let end = ends[li].take();
@@ -908,7 +924,13 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
         }
         args.values.push(("args".into(), args.argv[1..].join(" ")));
     }
-    let built_in = if name.starts_with('/') { from_file(b, &name) } else { b.handle(&alloc::format!("module/{name}")) };
+    let built_in = if !name.starts_with('/') {
+        b.handle(&alloc::format!("module/{name}"))
+    } else if unix.is_some() {
+        from_file(b, &name)
+    } else {
+        native_file(b, &name).map(|image| image.memory.into_raw())
+    };
     let program: alloc::string::String = name.rsplit('/').next().unwrap_or(&name).into();
     // `%service=NAME` (not passed on) names the service, where one program runs on several lines; it defaults to
     // the program's. The shipped build is the program's, so one ship.py --restart PROGRAM replaces every line's.
@@ -916,7 +938,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
         .unwrap_or_else(|| program.clone());
     // Every service can be replaced by shipping a build: ship.py --restart PROGRAM writes this path.
     let shipped = shipped.or_else(|| Some(alloc::format!("{}/{program}", service::SHIPPED_DIR)));
-    let system = b.handle("resource/system").and_then(|system| sys::dup(system, rights::ALL).ok());
+    let system = legacy_files_system(b).and_then(|system| sys::dup(system, rights::ALL).ok());
     args.values.push(("boot-epoch".into(), b.value("boot-epoch").unwrap_or("0").into()));
     // Hardware capsules are read once here and given to each start afresh (service.rs).
     let capsule_names: alloc::vec::Vec<&str> = words[1..].iter()
@@ -962,7 +984,7 @@ fn sleep(words: &[&str]) {
     dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(ms));
 }
 
-/// A file on the root as memory, for a program's image or for a program to read. Unix kernels only.
+/// A file in the Unix namespace, for a hosted executable.
 fn from_file(b: &Bootstrap, path: &str) -> Option<Handle> {
     match b.handle("resource/system").map(|system| sys::unix_image(system, path)) {
         Some(Ok(memory)) => Some(memory),
@@ -973,14 +995,31 @@ fn from_file(b: &Bootstrap, path: &str) -> Option<Handle> {
     }
 }
 
+fn native_file(b: &Bootstrap, path: &str) -> Option<files::Image> {
+    files::Source::open(legacy_files_system(b), path)
+        .and_then(|mut source| source.image())
+        .or_else(|| {
+            println!("init.conf: no file {path}");
+            None
+        })
+}
+
+fn legacy_files_system(b: &Bootstrap) -> Option<Handle> {
+    b.handle("personality")?;
+    b.handle("resource/system")
+}
+
 /// Runs the lines of a file on the root. False if it's missing or any of them failed, and the rest still run.
 fn include(b: &mut Bootstrap, channels: &mut Channels, path: &str) -> bool {
-    let Some(memory) = from_file(b, path) else {
+    let Some(image) = native_file(b, path) else {
+        return false;
+    };
+    let Some(text) = image.len().and_then(|len| image.with_bytes(len, module_text)) else {
         return false;
     };
     // They name channels for as long as there's a machine.
-    let text: &'static str = alloc::string::String::leak(read_module(memory));
-    let _ = sys::close(memory);
+    let text: &'static str = alloc::string::String::leak(text);
+    drop(image);
     let mut ok = true;
     for line in text.lines() {
         let words: alloc::vec::Vec<&str> = line.split_whitespace().collect();
@@ -1096,7 +1135,7 @@ fn take_ends(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> Args
             // endpoint; init keeps its reference across the client's lifetime.
             let (chan,retain)=chan.strip_prefix('+').map_or((chan,false),|n|(n,true));
             let end = if chan.starts_with('/') {
-                from_file(b, chan)
+                native_file(b, chan).map(|image| image.memory.into_raw())
             } else {
                 let end = channels.iter_mut().find(|(n, _)| *n == chan).and_then(|(_, ends)| {
                     if retain { ends.last().and_then(|h| sys::dup(*h, rights::ALL).ok()) } else { ends.pop() }
@@ -1203,6 +1242,10 @@ fn read_module(h: Handle) -> alloc::string::String {
     };
     // SAFETY: a read-only mapping of `size` bytes that stays.
     let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) };
+    module_text(bytes)
+}
+
+fn module_text(bytes: &[u8]) -> alloc::string::String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     alloc::string::String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
@@ -1271,7 +1314,12 @@ fn image(b: &Bootstrap, program: &str) -> Option<Handle> {
 /// Starts a native program with explicit handles/values and an optional pcid connection.
 fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     if !terminal::before_launch(args,pci) {return None;}
-    let img = image(b, &args.argv[0])?;
+    let program = &args.argv[0];
+    let file = if program.starts_with('/') { Some(native_file(b, program)?) } else { None };
+    let img = match &file {
+        Some(image) => image.memory.as_handle().as_raw(),
+        None => image(b, program)?,
+    };
     let gpu_serve = args.argv[0] == "gpud" && (args.argv.iter().skip(1).any(|arg| arg == "serve") || args.values.iter().any(|(name, value)| name == "arg" && value == "serve"));
     if gpu_serve && !args.handles.iter().any(|(name, _)| name == "vfct") {
         println!("native gpud requires the live platform VFCT grant");
