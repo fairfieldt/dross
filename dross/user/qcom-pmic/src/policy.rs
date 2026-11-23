@@ -153,6 +153,10 @@ pub fn battery_value_allowed(address: u16, value: u8) -> bool {
     }
 }
 
+/// The charger peripherals those four registers sit in (CHGR 0x1000, MISC 0x1600 on SID 2):
+/// spmid maps their channel pages writable, beside the key and haptics peripherals.
+pub const BATTERY_WRITE_PPIDS: [u16; 2] = [0x210, 0x216];
+
 /// Whether the owner compares a battery write with what the register then reads.
 pub fn battery_write_reads_back(address: u16) -> bool {
     address != 0x1643
@@ -281,6 +285,10 @@ mod tests {
             assert_eq!(ask(client, pmic::WRITE, (1 << 32) | 0x2_1061, 0), Err(Error::AccessDenied));
         }
         assert!(battery_write_reads_back(0x1061) && !battery_write_reads_back(0x1643));
+        // Every admitted write lands in a peripheral whose channel spmid maps writable.
+        for address in [0x1061u16, 0x1643, 0x1651, 0x1653] {
+            assert!(BATTERY_WRITE_PPIDS.contains(&qcom_spmi::ppid(2, address)), "{address:#x}");
+        }
     }
 
     #[test]
