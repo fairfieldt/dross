@@ -1,0 +1,144 @@
+--- a/include/private/base/SkFeatures.h
++++ b/include/private/base/SkFeatures.h
+@@ -9,13 +9,15 @@
+ #define SkFeatures_DEFINED
+ 
+ #if !defined(SK_BUILD_FOR_ANDROID) && !defined(SK_BUILD_FOR_IOS) && !defined(SK_BUILD_FOR_WIN) && \
+-    !defined(SK_BUILD_FOR_UNIX) && !defined(SK_BUILD_FOR_MAC)
++    !defined(SK_BUILD_FOR_UNIX) && !defined(SK_BUILD_FOR_MAC) && !defined(SK_BUILD_FOR_DROSS)
+ 
+     #ifdef __APPLE__
+         #include <TargetConditionals.h>
+     #endif
+ 
+-    #if defined(_WIN32) || defined(__SYMBIAN32__)
++    #if defined(__dross__)
++        #define SK_BUILD_FOR_DROSS
++    #elif defined(_WIN32) || defined(__SYMBIAN32__)
+         #define SK_BUILD_FOR_WIN
+     #elif defined(ANDROID) || defined(__ANDROID__)
+         #define SK_BUILD_FOR_ANDROID
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -2022,7 +2022,7 @@
+     ]
+   }
+ 
+-  if (is_linux || is_wasm) {
++  if (is_linux || is_wasm || current_os == "dross") {
+     sources += [ "src/ports/SkLog_stdio.cpp" ]
+     if (skia_use_egl) {
+       libs += [ "GLESv2" ]
+--- a/src/base/SkSemaphore.cpp
++++ b/src/base/SkSemaphore.cpp
+@@ -9,7 +9,24 @@
+ 
+ #include "include/private/base/SkFeatures.h" // IWYU pragma: keep
+ 
+-#if defined(SK_BUILD_FOR_MAC) || defined(SK_BUILD_FOR_IOS)
++#if defined(SK_BUILD_FOR_DROSS)
++    #include <condition_variable>
++    #include <mutex>
++    struct SkSemaphore::OSSemaphore {
++        std::mutex lock;
++        std::condition_variable changed;
++        unsigned count = 0;
++        void signal(int n) {
++            { std::lock_guard<std::mutex> guard(lock); count += n; }
++            changed.notify_all();
++        }
++        void wait() {
++            std::unique_lock<std::mutex> guard(lock);
++            changed.wait(guard, [this] { return count != 0; });
++            --count;
++        }
++    };
++#elif defined(SK_BUILD_FOR_MAC) || defined(SK_BUILD_FOR_IOS)
+     #include <dispatch/dispatch.h>
+ 
+     struct SkSemaphore::OSSemaphore {
+--- a/src/ports/SkOSFile_posix.cpp
++++ b/src/ports/SkOSFile_posix.cpp
+@@ -11,6 +11,10 @@
+ #include "include/private/base/SkTemplates.h"
+ #include "src/core/SkOSFile.h"
+ 
++#if defined(__dross__)
++#include <dross/native_file.h>
++#include <dross/native_vm.h>
++#endif
+ #include <dirent.h>
+ #include <new>
+ #include <stdio.h>
+@@ -78,7 +82,11 @@
+ }
+ 
+ void sk_fmunmap(const void* addr, size_t length) {
++#if defined(__dross__)
++    if (addr) SkASSERT_RELEASE(dross_vm_release(const_cast<void*>(addr), (length + 4095) & ~size_t(4095)) == 0);
++#else
+     munmap(const_cast<void*>(addr), length);
++#endif
+ }
+ 
+ void* sk_fdmmap(int fd, size_t* size) {
+@@ -108,15 +116,36 @@
+ }
+ 
+ void* sk_fmmap(FILE* f, size_t* size) {
++#if defined(__dross__)
++    dross_file_info info;
++    if (dross_file_get_info(f, &info) != 0 || !(info.flags & DROSS_FILE_SEEKABLE)
++        || info.size == 0 || info.size > SIZE_MAX - 4095) return nullptr;
++    size_t span = (info.size + 4095) & ~size_t(4095);
++    void* data = dross_vm_reserve(nullptr, span);
++    if (!data) return nullptr;
++    if (dross_vm_commit(data, span, DROSS_VM_READ | DROSS_VM_WRITE) != 0
++        || dross_file_read_exact_at(f, data, info.size, 0) != 0
++        || dross_vm_protect(data, span, DROSS_VM_READ) != 0) {
++        SkASSERT_RELEASE(dross_vm_release(data, span) == 0);
++        return nullptr;
++    }
++    *size = info.size;
++    return data;
++#else
+     int fd = sk_fileno(f);
+-    if (fd < 0) {
+-        return nullptr;
+-    }
+-
++    if (fd < 0) return nullptr;
+     return sk_fdmmap(fd, size);
++#endif
+ }
+ 
+ size_t sk_qread(FILE* file, void* buffer, size_t count, size_t offset) {
++#if defined(__dross__)
++    dross_file_info info;
++    if (dross_file_get_info(file, &info) != 0 || !(info.flags & DROSS_FILE_SEEKABLE)) return SIZE_MAX;
++    if (offset >= info.size) return 0;
++    const size_t length = std::min(count, size_t(info.size - offset));
++    return dross_file_read_exact_at(file, buffer, length, offset) == 0 ? length : SIZE_MAX;
++#else
+     int fd = sk_fileno(file);
+     if (fd < 0) {
+         return SIZE_MAX;
+@@ -126,6 +155,7 @@
+         return SIZE_MAX;
+     }
+     return bytesRead;
++#endif
+ }
+ 
+ ////////////////////////////////////////////////////////////////////////////
+--- a/third_party/zlib/BUILD.gn
++++ b/third_party/zlib/BUILD.gn
+@@ -30,7 +30,7 @@
+   }
+ 
+   use_arm_neon_optimizations =
+-      (current_cpu == "arm" || current_cpu == "arm64") && (is_clang || !is_win)
++      (current_cpu == "arm" || current_cpu == "arm64") && (is_clang || !is_win) && current_os != "dross"
+   use_x86_x64_optimizations =
+       (current_cpu == "x86" || current_cpu == "x64") && !is_ios
+ 

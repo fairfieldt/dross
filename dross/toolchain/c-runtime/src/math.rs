@@ -2,7 +2,7 @@ macro_rules! unary{($($name:ident),*)=>{$(#[unsafe(no_mangle)]pub extern "C" fn 
 macro_rules! binary{($($name:ident),*)=>{$(#[unsafe(no_mangle)]pub extern "C" fn $name(x:f64,y:f64)->f64{libm::$name(x,y)})*};}
 unary!(
     sqrt, sin, cos, tan, asin, acos, atan, sinh, cosh, tanh, exp, exp2, log, log2, log10, floor,
-    ceil, trunc, fabs, cbrt, erf, erfc, expm1, log1p
+    ceil, trunc, fabs, cbrt, erf, erfc, expm1, log1p, atanh
 );
 binary!(
     pow, atan2, fmod, remainder, hypot, copysign, fmin, fmax, nextafter
@@ -48,3 +48,6 @@ pub unsafe extern "C" fn frexpf(x: f32, exponent: *mut i32) -> f32 {
     }
     value
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nextafterf(x: f32, y: f32) -> f32 { libm::nextafterf(x, y) }
