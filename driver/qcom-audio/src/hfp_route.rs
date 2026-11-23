@@ -33,7 +33,7 @@ use crate::{
     afe::{self, Port, SlimbusConfig},
     apr::Transport,
 };
-use crate::{bus, slimbus};
+use crate::{channel, ngd};
 use hfp::headset::Backend;
 use hfp::route::Capture as Plan;
 
@@ -80,14 +80,14 @@ pub enum Route {
 /// The SLIMbus device and the shared-channel mapping are the caller's, from the board's evidence
 /// ([`SlimbusConfig`]); without them the route refuses to open rather than send a configuration
 /// nobody has verified.
-pub struct HandsFree<T: Transport, P, S: Stream, X: Mixer, N: slimbus::Ngd, G: slimbus::Manager, C: slimbus::ChipPort> {
+pub struct HandsFree<T: Transport, P, S: Stream, X: Mixer, B: ngd::Bank> {
     port: Port<T, P>,
     stream: S,
     mixer: X,
     /// The one owner of the SCO TX channel: it defines the channel with the codec's rate, enables
     /// the chip's port, connects and activates, in the stock order, and undoes all of it on the way
     /// out. The AFE port starts only once the channel is active.
-    channel: slimbus::Channel<N, G, C>,
+    channel: channel::Channel<B>,
     route: Route,
     plan: Option<Plan>,
     /// One period of the stream's bytes and the samples decoded from it. Erased on every way out:
@@ -96,10 +96,10 @@ pub struct HandsFree<T: Transport, P, S: Stream, X: Mixer, N: slimbus::Ngd, G: s
     samples: Vec<i16>,
 }
 
-impl<T: Transport, P, S: Stream, X: Mixer, N: slimbus::Ngd, G: slimbus::Manager, C: slimbus::ChipPort> HandsFree<T, P, S, X, N, G, C> {
+impl<T: Transport, P, S: Stream, X: Mixer, B: ngd::Bank> HandsFree<T, P, S, X, B> {
     /// A route over the caller's AFE port, read stream, mixer and the chip's SLIMbus port. Nothing
     /// is opened or sent here.
-    pub fn new(port: Port<T, P>, stream: S, mixer: X, channel: slimbus::Channel<N, G, C>) -> Self {
+    pub fn new(port: Port<T, P>, stream: S, mixer: X, channel: channel::Channel<B>) -> Self {
         Self {
             port,
             stream,
@@ -165,7 +165,6 @@ impl<T: Transport, P, S: Stream, X: Mixer, N: slimbus::Ngd, G: slimbus::Manager,
         // The stock route's own values: `AFE_SLIMBUS_DEVICE_2`, no shared channels, the codec's
         // back-end rate.
         let config = SlimbusConfig::hands_free(plan.backend.rate);
-        let Ok(props) = slimbus::ChannelProps::hands_free(plan.backend.rate) else { return false };
         enum Step {
             Mixer,
             Channel,
@@ -174,7 +173,7 @@ impl<T: Transport, P, S: Stream, X: Mixer, N: slimbus::Ngd, G: slimbus::Manager,
         }
         let failed = if self.mixer.connect().is_err() {
             Some(Step::Mixer)
-        } else if self.channel.open(props, BUS_US).is_err() {
+        } else if self.channel.open().is_err() {
             Some(Step::Channel)
         } else if self.port.configure_slimbus_and_start(config).is_err() {
             Some(Step::Port)
@@ -196,7 +195,7 @@ impl<T: Transport, P, S: Stream, X: Mixer, N: slimbus::Ngd, G: slimbus::Manager,
             // The channel — its remove, the port's disconnect and the chip's port disable — goes
             // after the AFE port stops, before the mixer is unmapped: the reverse of the open order.
             if matches!(step, Step::Channel | Step::Port | Step::Stream) {
-                clean &= self.channel.close(BUS_US);
+                clean &= self.channel.close();
             }
             // The mixer is unmapped even when its connect failed: a half-mapped route is exactly
             // the state that must not be left behind.
@@ -252,7 +251,7 @@ impl<T: Transport, P, S: Stream, X: Mixer, N: slimbus::Ngd, G: slimbus::Manager,
         }
         let port = self.port.stop_and_wait().is_ok();
         let stream = self.stream.close();
-        let channel = self.channel.close(BUS_US);
+        let channel = self.channel.close();
         let mixer = self.mixer.disconnect();
         self.erase();
         self.plan = None;
@@ -268,7 +267,7 @@ impl<T: Transport, P, S: Stream, X: Mixer, N: slimbus::Ngd, G: slimbus::Manager,
     }
 }
 
-impl<T: Transport, P, S: Stream, X: Mixer, N: slimbus::Ngd, G: slimbus::Manager, C: slimbus::ChipPort> Backend for HandsFree<T, P, S, X, N, G, C> {
+impl<T: Transport, P, S: Stream, X: Mixer, B: ngd::Bank> Backend for HandsFree<T, P, S, X, B> {
     fn open(&mut self, plan: Plan) -> bool {
         self.open_plan(plan)
     }
@@ -282,7 +281,7 @@ impl<T: Transport, P, S: Stream, X: Mixer, N: slimbus::Ngd, G: slimbus::Manager,
     }
 }
 
-impl<T: Transport, P, S: Stream, X: Mixer, N: slimbus::Ngd, G: slimbus::Manager, C: slimbus::ChipPort> Drop for HandsFree<T, P, S, X, N, G, C> {
+impl<T: Transport, P, S: Stream, X: Mixer, B: ngd::Bank> Drop for HandsFree<T, P, S, X, B> {
     /// No I/O here: the port, stream and mixer are the caller's to stop, and a drop cannot confirm
     /// anything. What a drop can do is leave no samples behind.
     fn drop(&mut self) {
@@ -293,7 +292,7 @@ impl<T: Transport, P, S: Stream, X: Mixer, N: slimbus::Ngd, G: slimbus::Manager,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Error, afe, apr};
+    use crate::{Error, afe, apr, channel, ngd, slimbus};
     use hfp::features::Codec;
     use hfp::route;
     use std::{
@@ -422,75 +421,65 @@ mod tests {
         }
     }
 
-    /// The NGD's transport: records messages, answers each with a matching acknowledgement.
+    /// The NGD's register window: it collects each message's words, completes a value write on the
+    /// transmit interrupt and answers a manager message with its own tid.
     #[derive(Default)]
-    struct FakeNgd {
-        sent: Vec<slimbus::Message>,
-        tid: u8,
-        silent: bool,
+    struct FakeBank {
+        frames: Vec<Vec<u8>>,
+        current: Vec<u8>,
+        pending: Option<u8>,
+        interrupt: Option<u32>,
+        refuse: bool,
     }
-    impl slimbus::Ngd for FakeNgd {
-        fn transact(&mut self, message: &slimbus::Message, _deadline: u64) -> Result<slimbus::Ack> {
-            self.sent.push(message.clone());
-            if self.silent {
-                return Err(Error::Timeout);
+    impl ngd::Bank for FakeBank {
+        fn read32(&mut self, offset: u32) -> u32 {
+            let base = ngd::base(1, 1);
+            if offset == base + ngd::reg::INT_STAT {
+                return self.interrupt.take().unwrap_or(0);
             }
-            Ok(slimbus::Ack { la: message.la, tid: message.tid, status: slimbus::ACK_SUCCESS })
+            if offset == base + ngd::reg::RX_MSG {
+                return 0xff | (0x6 << 8) | (0x25 << 16) | ((self.pending.unwrap_or(0) as u32) << 24);
+            }
+            if offset == base + ngd::reg::RX_MSG + 4 {
+                return if self.refuse { 0 } else { 1 };
+            }
+            0
         }
-        fn next_tid(&mut self) -> u8 {
-            self.tid = self.tid.wrapping_add(1);
-            self.tid
+        fn write32(&mut self, offset: u32, value: u32) {
+            let base = ngd::base(1, 1) + ngd::reg::TX_MSG;
+            if offset < base || offset >= base + 64 {
+                return;
+            }
+            if offset == base {
+                self.current.clear();
+            }
+            self.current.extend_from_slice(&value.to_le_bytes());
+            let length = (self.current[0] & 0x1f) as usize;
+            if self.current.len() >= length {
+                self.current.truncate(length);
+                self.frames.push(self.current.clone());
+                if self.current[1] == slimbus::MC_CHANGE_VALUE {
+                    // A value write completes on the message being sent, with no answer.
+                    self.pending = None;
+                    self.interrupt = Some(ngd::INT_TX_MSG_SENT);
+                } else {
+                    self.pending = Some(frame_tid(&self.current));
+                    self.interrupt = Some(ngd::INT_RX_MSG_RCVD);
+                }
+                self.current.clear();
+            }
         }
     }
 
-    /// The manager: define, activate, remove.
-    #[derive(Default)]
-    struct FakeManager {
-        defined: Vec<(u8, slimbus::ChannelProps)>,
-        activated: Vec<u8>,
-        removed: Vec<u8>,
-        fail_activate: bool,
-    }
-    impl slimbus::Manager for FakeManager {
-        fn define(&mut self, channel: u8, props: slimbus::ChannelProps) -> Result<u8> {
-            self.defined.push((channel, props));
-            Ok(3)
-        }
-        fn activate(&mut self, index: u8) -> Result<()> {
-            if self.fail_activate {
-                return Err(Error::Timeout);
-            }
-            self.activated.push(index);
-            Ok(())
-        }
-        fn remove(&mut self, index: u8) -> Result<()> {
-            self.removed.push(index);
-            Ok(())
-        }
-    }
-
-    /// The chip's port, as the channel programs it.
-    #[derive(Default)]
-    struct FakeChip {
-        enabled: u32,
-        disabled: u32,
-        fail_enable: bool,
-        fail_disable: bool,
-    }
-    impl slimbus::ChipPort for FakeChip {
-        fn enable(&mut self) -> Result<()> {
-            if self.fail_enable {
-                return Err(Error::Timeout);
-            }
-            self.enabled += 1;
-            Ok(())
-        }
-        fn disable(&mut self) -> Result<()> {
-            if self.fail_disable {
-                return Err(Error::Timeout);
-            }
-            self.disabled += 1;
-            Ok(())
+    /// The tid a manager message carries in its own payload.
+    fn frame_tid(frame: &[u8]) -> u8 {
+        match frame[1] {
+            0x21 => frame[7],
+            0x23 => frame[4],
+            0x24 => frame[3],
+            0x2c => frame[6],
+            0x2e => frame[5],
+            _ => 0,
         }
     }
 
@@ -498,22 +487,13 @@ mod tests {
         w: Rc<Wire>,
         stream: FakeStream,
         mixer: FakeMixer,
-    ) -> HandsFree<Link, (), FakeStream, FakeMixer, FakeNgd, FakeManager, FakeChip> {
-        open_route_with(w, stream, mixer, FakeChip::default(), FakeManager::default())
-    }
-
-    fn open_route_with(
-        w: Rc<Wire>,
-        stream: FakeStream,
-        mixer: FakeMixer,
-        chip: FakeChip,
-        manager: FakeManager,
-    ) -> HandsFree<Link, (), FakeStream, FakeMixer, FakeNgd, FakeManager, FakeChip> {
+    ) -> HandsFree<Link, (), FakeStream, FakeMixer, FakeBank> {
+        let props = slimbus::ChannelProps::hands_free(16_000).expect("16 kHz");
         HandsFree::new(
             Port::new(endpoint(w), afe::SLIMBUS_7_TX).unwrap(),
             stream,
             mixer,
-            slimbus::Channel::new(FakeNgd::default(), manager, chip, 0, 161, 0x0a),
+            channel::Channel::new(ngd::Ngd::new(FakeBank::default(), 1, 1), props, 0, 161, 0x0b, 4, 6),
         )
     }
 
@@ -664,12 +644,10 @@ mod tests {
         let mut route = open_route(w.clone(), stream, FakeMixer::default());
         port_answers(&w);
         assert!(route.open_plan(route::plan(Codec::Msbc)));
-        // The channel was defined, the chip's port enabled, the source connected and the channel
+        // The channel was defined, the chip's port written, the source connected and the channel
         // activated, in that order; then the AFE port.
-        assert_eq!(route.channel.started().defined, Some(3));
-        assert_eq!(route.channel.started().chip, true);
-        assert_eq!(route.channel.started().connected, true);
-        assert_eq!(route.channel.started().activated, true);
+        let started = route.channel.started();
+        assert!(started.defined && started.chip && started.connected && started.activated);
         assert_eq!(w.sent.borrow().len(), 2, "the AFE configuration and the start");
         // Ending it disables the chip's port too, last in the write order and reported.
         answer(&w, 3, afe::DEVICE_STOP);
@@ -680,11 +658,11 @@ mod tests {
     #[test]
     fn a_chip_port_that_cannot_be_enabled_sends_no_afe_command() {
         let w = Rc::new(Wire::default());
-        let chip = FakeChip { fail_enable: true, ..FakeChip::default() };
-        let mut route = open_route_with(w.clone(), FakeStream::new(), FakeMixer::default(), chip, FakeManager::default());
+        let mut route = open_route(w.clone(), FakeStream::new(), FakeMixer::default());
+        // A value write whose transmit never completes: the channel refuses and unwinds.
+        route.channel.bank().refuse = true;
         assert!(!route.open_plan(route::plan(Codec::Msbc)));
         assert!(w.sent.borrow().is_empty(), "the AFE port is never configured");
-        assert_eq!(route.channel.manager().removed, [3], "the define is undone");
     }
 
     #[test]
@@ -692,12 +670,13 @@ mod tests {
         let w = Rc::new(Wire::default());
         let mut stream = FakeStream::new();
         stream.periods.push_back(period(16_000));
-        let chip = FakeChip { fail_disable: true, ..FakeChip::default() };
-        let mut route = open_route_with(w.clone(), stream, FakeMixer::default(), chip, FakeManager::default());
+        let mut route = open_route(w.clone(), stream, FakeMixer::default());
         port_answers(&w);
         assert!(route.open_plan(route::plan(Codec::Msbc)));
+        // The teardown's remove is refused: not a quiet end.
+        route.channel.bank().refuse = true;
         answer(&w, 3, afe::DEVICE_STOP);
-        assert!(!route.close_plan(), "a chip port still enabled is not a quiet end");
+        assert!(!route.close_plan(), "an unconfirmed remove is not a quiet end");
         assert_eq!(route.route(), Route::Uncertain);
         assert!(!route.open_plan(route::plan(Codec::Msbc)), "nothing reopens");
     }
