@@ -24,6 +24,10 @@ oscar-settingsd = { path = "../settingsd", optional = true }
 oscar-resources = { path = "../resources", optional = true }
 oscar-file-chooser = { path = "../file-chooser", optional = true }
 
+[dev-dependencies]
+# The power dialog's picture, for a look at it (tests/power.rs).
+png = "0.17"
+
 [build-dependencies]
 oscar-msgc = { path = "../msgc" }
 
