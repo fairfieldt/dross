@@ -13,7 +13,7 @@ launcher = "%max-width={max_width} %max-height={max_height}"
 
 [base]
 channels = ["channel seat", "channel locadmin", "channel disk", "channel btadmin", "channel ethernet", "channel wifiadmin",
-            "channel wifistore", "channel poweradmin"]
+            "channel wifistore", "channel poweradmin", "channel powermenu", "channel powersystem", "channel sessiondone", "channel powerready"]
 # Wi-Fi as on the phones (phone.toml's [features.wifi]), with the fake radio: the same broker words, store and rules.
 broker = "@locadmin=admin/location @btadmin=admin/bluetooth @wifiadmin=admin/wifi @wifistore=view/wifi %rules/wifi=wifi:files @poweradmin=admin/power"
 rules = "location/control:location bluetooth/control:bluetooth wifi/control:wifi power:power"
@@ -21,6 +21,8 @@ settingsd-rules = "wifi/control:wifi"
 # The status tray's battery and Wi-Fi, as on the phones: here powerd's `power` service with a fixed reading.
 tray-rules = "power:power wifi/control:wifi"
 drivers = [
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready",
+    "require powerready 5000 7265616479",
     "service tray-power-fake @poweradmin=services %percent=80 %charging=0",
     # As on the phones, an init service; the check restarts it before GPS is used.
     "service modemd @locadmin=services %backend=fake",
@@ -34,7 +36,8 @@ drivers = [
 ]
 fsd = "%format=1 %uuid={disk_uuid} %wifi-root=/wifi"
 session = "%scale={scale}"
-end = ["sleep 86400000", "reboot"]
+launcher = "@powermenu=power-menu"
+end = ["require sessiondone 315360000000 646f6e65", "reboot powersystem"]
 
 # aarch64/phone.py --check: a window that reports input, and a program shipped to the disk once the session is up.
 [features.check]

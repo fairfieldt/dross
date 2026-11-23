@@ -58,7 +58,7 @@ def build():
                     '--features', 'virtiod/native', '--bins'], cwd=ROOT, check=True)
     # The service broker, and the location service with its scripted receiver: this machine has no modem.
     subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'dross-serviced'], cwd=ROOT, check=True)
-    subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'ramdiskd', '--features', 'native'],
+    subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'ramdiskd', '-p', 'powerd', '--features', 'native'],
                    cwd=ROOT, check=True)
     # Bluetooth with fixed nearby devices: this machine has no radio.
     subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'oscar-bluetooth-control',
@@ -661,7 +661,7 @@ def main():
             parser.error('the Unix side is not built in this checkout: run python3 dross/unix/build.py --arch aarch64')
         pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'), ('serviced', NATIVE / 'serviced'),
                       ('modemd', NATIVE / 'modemd'), ('unixd', NATIVE / 'unixd'), ('fsd', NATIVE / 'fsd'),
-                      ('ramdiskd', NATIVE / 'ramdiskd'), ('bluetooth-fake', NATIVE / 'bluetooth-fake'), ('wifi-fake', NATIVE / 'wifi-fake'),
+                      ('ramdiskd', NATIVE / 'ramdiskd'), ('powerd', NATIVE / 'powerd'), ('bluetooth-fake', NATIVE / 'bluetooth-fake'), ('wifi-fake', NATIVE / 'wifi-fake'),
                       ('tray-power-fake', DESKTOP / 'tray-power-fake'), ('rootfs.tar', root_archive(work, args.check, args.browser)),
                       # The graph's network, which waits for a cable this machine doesn't have.
                       ('unix-netd', UNIX / 'esp/modules/unix-netd'),
