@@ -175,3 +175,50 @@ Console lines after the APR stage, last on screen:
   refusal into AccessDenied, and the console could not tell them apart.
   Causes: `timed out`, `ADSP watchdog IRQ`, `ADSP restarted`, `ADSP fatal or item lost`, `custody`, `APR send`,
   `APR receive`, `APR reply`, `SMEM`, `SMP2P acknowledge`, `LPASS IRQ state`.
+
+## Headset capture route (feature `headset-capture`)
+
+`src/hfp_route.rs` is the Bluetooth headset's own capture source, and it exists only with this
+feature: without it there is no SLIMbus capture port and no `start_capture` in `afe.rs` at all, so a
+default build cannot start one.
+
+The route is the plan's §4 source-specific half. It programs the Bluetooth chip's side first
+(`src/btfm.rs`), then the AFE port `SLIMBUS_7_TX` (`0x400F`), then opens the read stream; it closes
+them in reverse. The stream is the ASM `HandsFree` session, fixed at **16 kHz for both codecs**
+(`capture_stream::Source::HandsFree`), so the DSP converts and this route never resamples.
+
+Verified values, with their sources (nothing here is a guess):
+
+| Value | What it is | Source |
+|---|---|---|
+| `CHRK_SB_PGD_PORT_TX_SCO` = 0, "SCO_Tx" | the chip's SCO TX port | OnePlus `android_kernel_oneplus_sdm845` commit `1f584f0fefc7a67853f95b00880847a0d4302d1c`, `drivers/bluetooth/btfm_slim_wcn3990.c:31-32`, `.h:78` |
+| `0x100 = 0x01`, `0x1F0 = 0x03`, `0x050 = 0x03` | its enable sequence (multichannel, over/underrun recovery, enable + WM L1) | same file, `:158-215`; `0x050 = 0x00` disables |
+| `AFE_SLIMBUS_DEVICE_2` = `0x1` | the SLIMbus block the Bluetooth ports are on | R11 techpack commit `2c2c0f109ba2a45d60f95155bea1c3ab9524188c`, `include/dsp/apr_audio-v2.h:2458-2461`; `asoc/msm-dai-q6-v2.c:1723-1733` maps `SLIMBUS_7_TX` to it |
+| shared channel **161**, one channel | the SCO TX port's channel: `msm_wcn_init` sets `tx_ch[] = {159, 160, 161}`, the codec assigns them to its port table in order so `SCO_Tx` (third) takes 161, and `msm_wcn_hw_params` hands the codec's map to this AFE port; `get_channel_map` returns one slot for `BTFM_BT_SCO_SLIM_TX` | `asoc/sdm845.c:4223,4421`, `btfm_slim_codec.c:222-260,284` |
+| channel owner: query → connect_src → activate; remove → disconnect | the bus manager's side, one owner | `btfm_slim.c:180-265`, `btfm_slim_codec.c:222-260`; `src/bus.rs` |
+| IFD access, `SLIM_SLAVE_REG_OFFSET` = 0x800 | the register writes go through the interface device with the base offset added, so the "PGD" register names are the block, not the access path | `btfm_slim.c:30-58`, `btfm_slim_wcn3990.h:137-141` |
+| back end 8 kHz (CVSD), 16 kHz (mSBC) | the port's rate | `asoc/sdm845.c:416` (`slim_tx_cfg[SLIM_TX_7]` = 8 kHz, s16, mono); the wideband path sets `BT SampleRate KHZ_16` |
+| `0x400F`, `SET_PARAM_V2`, `DEVICE_START/STOP`, `0x00010212`, API version 1 | the AFE port, commands, parameter and version | Linux v6.12 `adc218676eef25575469234709c2d87185ca223a`, `q6afe.c:28-30,42,81,89-115,420-466` |
+
+The stream and the mixer are the shared capture work's: `hfp_route::Stream` (open at a rate with one
+20 ms period's size, read a period, close and confirm) and `hfp_route::Mixer` (`MultiMedia1 Mixer
+SLIM_7_TX` connect and disconnect), so one owner holds the ASM read session, the mapped periods and
+the lease for both sources. The chip's bus is `btfm::Port` (one one-byte register write), which the
+SLIMbus driver provides. The cutoff reaches the capture through the HFP window
+(`hfp::headset::Config::cutoff`): without it the window refuses and releases the eSCO link, and this
+route is never asked to open.
+
+A failed step unwinds what may be open — AFE stop, stream close, chip disable, mixer unmap, every
+error kept — and the route is then `Idle` (retryable) only if the unwind was confirmed; otherwise it
+is `Uncertain`, refuses to reopen, and waits for the caller's `recover()` once the DSP and the chip
+are known quiet. A short, odd or over-long read is a fault, not a truncation. The period scratch is
+zeroed on every way out — a read, a fault, a close, and the drop — and no sample is ever logged.
+
+Checks: `cargo test --offline -p qcom-audio --features headset-capture` (133 tests). The values
+themselves are checked by `tests/oracle.rs`, which **parses the pinned sources** under `reference/`
+(the exact files and line-numbered excerpts, with their URLs, commits and hashes in
+`reference/PROVENANCE.json`): the TX port table's order, `tx_ch[]`, which channel the SCO port takes,
+the AFE device id and DAI mapping, the register macros and the base offset, the IFD access path, and
+the channel sequence. The unit tests cover the rest: the configure/start/poll/stop life on the wire,
+a refused start, a frozen clock, the bus owner's order and failures, and the route's open, 16 kHz
+reads, refusals, unwinding, uncertain teardown, failed reads and erased scratch.

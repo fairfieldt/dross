@@ -1,0 +1,62 @@
+{
+  "purpose": "The exact stock sources the headset capture route is built from. `src/btfm.rs`'s and `src/afe.rs`'s values are checked against these files by tests/oracle.rs, which parses them: the test fails if a value here and a value in the code disagree.",
+  "license": "GPL-2.0-only, as this crate",
+  "files": [
+    {
+      "path": "btfm_slim.c",
+      "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845@1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/bluetooth/btfm_slim.c",
+      "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+      "sha256": "25732c55c18482ed451b634f5a2203bc553469b00c580bc8df81fe20106dfd0d",
+      "used_for": "the register access path (IFD device, SLIM_SLAVE_REG_OFFSET) and the channel sequence (query, connect_src, SLIM_CH_ACTIVATE/REMOVE, disconnect_ports)"
+    },
+    {
+      "path": "btfm_slim.h",
+      "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845@1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/bluetooth/btfm_slim.h",
+      "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+      "sha256": "ef6459366fb75961135f572497e8c2c97f0f6b3633dcfdef319006d6f240d0b3",
+      "used_for": "PGD = 1 and IFD = 0, the DAI ids, the port table's sentinel"
+    },
+    {
+      "path": "btfm_slim_codec.c",
+      "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845@1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/bluetooth/btfm_slim_codec.c",
+      "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+      "sha256": "41bb92e2ac272b3356bc5145de42a4d1eae702b0906fa914e512bfd19b9698b0",
+      "used_for": "which shared channel reaches the SCO TX port: set_channel_map assigns the machine driver's slots in port-table order, and get_channel_map returns one slot for BTFM_BT_SCO_SLIM_TX"
+    },
+    {
+      "path": "btfm_slim_wcn3990.c",
+      "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845@1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/bluetooth/btfm_slim_wcn3990.c",
+      "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+      "sha256": "9dcc91387430df5a9f6a38fe13e2cff4eb063b5a0a137d8826169ead318efdc9",
+      "used_for": "the TX port table order (FM_Tx1, FM_Tx2, SCO_Tx) and the SCO TX register program"
+    },
+    {
+      "path": "btfm_slim_wcn3990.h",
+      "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845@1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/bluetooth/btfm_slim_wcn3990.h",
+      "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+      "sha256": "624bb39f29f469aa926443c6721924ab06c4bf4c02e800df8f16b7c76a288369",
+      "used_for": "the port number, the register macros, the enable/disable/watermark/recovery values, and WCN3990_SLIM_REG_OFFSET = 0x800"
+    },
+    {
+      "path": "sdm845-wcn.c",
+      "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio@2c2c0f109ba2a45d60f95155bea1c3ab9524188c/asoc/sdm845.c",
+      "commit": "2c2c0f109ba2a45d60f95155bea1c3ab9524188c",
+      "sha256": "full file, not vendored: the excerpt is lines 4215-4240, 4415-4460 and 6240-6290, each prefixed with its line number",
+      "used_for": "msm_wcn_init's tx_ch[] = {159, 160, 161}, msm_wcn_hw_params passing the codec's channel map to the CPU DAI, and SLIMBUS_7_TX's msm_wcn_ops"
+    },
+    {
+      "path": "apr_audio-v2-slimbus.h",
+      "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio@2c2c0f109ba2a45d60f95155bea1c3ab9524188c/include/dsp/apr_audio-v2.h",
+      "commit": "2c2c0f109ba2a45d60f95155bea1c3ab9524188c",
+      "sha256": "full file, not vendored: the excerpt is lines 2452-2470, each prefixed with its line number",
+      "used_for": "AFE_SLIMBUS_DEVICE_1 = 0x0 and AFE_SLIMBUS_DEVICE_2 = 0x1"
+    },
+    {
+      "path": "msm-dai-q6-v2-slim.c",
+      "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio@2c2c0f109ba2a45d60f95155bea1c3ab9524188c/asoc/msm-dai-q6-v2.c",
+      "commit": "2c2c0f109ba2a45d60f95155bea1c3ab9524188c",
+      "sha256": "full file, not vendored: the excerpt is lines 1716-1736, each prefixed with its line number",
+      "used_for": "SLIMBUS_7_RX/TX use AFE_SLIMBUS_DEVICE_2, every other SLIMbus port AFE_SLIMBUS_DEVICE_1"
+    }
+  ]
+}

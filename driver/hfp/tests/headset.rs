@@ -68,8 +68,14 @@ impl Backend for Fake {
 }
 
 fn headset_with(backend: Fake, audio: bool) -> Headset<Fake> {
+    headset_full(backend, audio, audio)
+}
+
+/// A headset with the platform's audio path and the caller's cutoff set independently.
+fn headset_full(backend: Fake, audio: bool, cutoff: bool) -> Headset<Fake> {
     let mut config = Config::new(LinkConfig::new(PEER, bt_host::classic::Admission::Bond(KEY), FEATURES), ag::Config::new());
     config.audio = audio;
+    config.cutoff = cutoff;
     Headset::new(config, backend).expect("a headset")
 }
 
@@ -217,7 +223,12 @@ fn ready(backend: Fake) -> Headset<Fake> {
 
 /// The same, with or without an audio path on this platform.
 fn ready_with(backend: Fake, audio: bool) -> Headset<Fake> {
-    let mut headset = headset_with(backend, audio);
+    ready_full(backend, audio, audio)
+}
+
+/// The same, with the audio path and the cutoff set independently.
+fn ready_full(backend: Fake, audio: bool, cutoff: bool) -> Headset<Fake> {
+    let mut headset = headset_full(backend, audio, cutoff);
     headset.connect(1_000).expect("a page");
     let taken = take(&mut headset);
     assert_eq!(taken.commands[0].0, hci::op::CREATE_CONNECTION);
@@ -481,4 +492,26 @@ fn an_unsolicited_synchronous_link_on_an_audio_path_is_released_too() {
     let taken = take(&mut headset);
     assert!(taken.has(&Event::Refused(ag::Refusal::AudioDisabled)), "{:?}", taken.events);
     assert_eq!(headset.state(), State::Listening, "the live link is untouched");
+}
+
+#[test]
+fn a_capture_without_the_cutoff_is_refused_before_anything_opens() {
+    // The platform has an audio path but the caller does not hold the cutoff: the window refuses,
+    // releases the eSCO link, and the backend is never asked to open.
+    let mut headset = ready_full(Fake::new(), true, false);
+    assert_eq!(headset.listen(1_400), Asked::Accepted(Codec::Msbc));
+    take(&mut headset);
+    feed_acl(&mut headset, &at(&rfcomm::encode(DLCI, true, false, rfcomm::frame::UIH, b"AT+BCS=2\r")), 1_410);
+    take(&mut headset);
+    feed_event(&mut headset, &sync_complete(Codec::Msbc, 0, AirMode::Transparent), 1_420);
+    let taken = take(&mut headset);
+    assert!(taken.has(&Event::CaptureRefused), "{:?}", taken.events);
+    assert!(!taken.events.iter().any(|e| matches!(e, Event::Listening { .. })));
+    assert!(
+        taken.commands.iter().any(|(op, p)| *op == hci::op::DISCONNECT && u16::from_le_bytes([p[0], p[1]]) == SCO_HANDLE),
+        "the eSCO link is released: {:?}",
+        taken.commands
+    );
+    assert_eq!(headset.state(), State::Ready);
+    assert_eq!(headset.selection(), None);
 }

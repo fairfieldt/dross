@@ -312,9 +312,19 @@ A link key is the whole secret of a bond, so it is kept in one place and handled
 | 2 | ~~Pairing and a bond file~~ | Built: secure simple pairing with the user's Pair from `bluetooth/control`, `links` in fsd's private Bluetooth store, Forget drops it | done |
 | 3 | ~~The image's lines~~ | Built: `phone.toml`'s `[features.bluetooth]` adds fsd's `%bluetooth-root`, the owner's one view of it, and `@btstore` on the owner's line — no address, no key | done |
 | 4 | SLIMbus driver | Controller 2's windows, the `btfmslim_slave` codec's channels, the ADSP's `bt_sco_rx`; the earpiece plan owns the same bus for the WCD934x | Large; shared |
+| 4a | ~~AFE `SLIMBUS_7_TX` port and the capture handoff~~ | Built in `driver/qcom-audio` (`afe.rs`, `hfp_route.rs`, feature `headset-capture`): the SLIMbus configuration payload, device start/stop, bounded waits, the route from `hfp::headset::Backend` to the shared 16 kHz read stream, and an uncertain-teardown state that blocks reopen | done, host-tested |
+| 4b | ~~The SLIMbus block, the shared channel and the chip's port~~ | Verified and built: `AFE_SLIMBUS_DEVICE_2` = 1 (R11 `apr_audio-v2.h:2458-2461`, `msm-dai-q6-v2.c:1716-1736`); the SCO TX port's shared channel **161** (`sdm845.c:4223,4421` — `tx_ch[] = {159,160,161}`, assigned in port-table order so `SCO_Tx` takes 161 — and `btfm_slim_codec.c:222-260,284`); the WCN3990's SCO TX register program through the interface device with `SLIM_SLAVE_REG_OFFSET` 0x800 (`btfm_slim_wcn3990.c:31-32,158-215`, `.h:137-141`, `btfm_slim.c:30-58`); and the bus manager's channel owner (`bus.rs`). All checked by `tests/oracle.rs`, which parses the pinned sources vendored in `qcom-audio/reference/` | done |
 | 5 | AFE SLIMbus port | `SLIMBUS_7_TX` configure at 8 or 16 kHz, start and stop, with the parameter layouts from the techpack's `q6afe.h` | Moderate |
 | 6 | ASM/ADM capture | The read stream and the live-record matrix, the same work `microphones.md` needs for the handset microphone | Large; shared |
 | 7 | The input service | The capture lease and `Microphone on` indicator, with the headset as one named input | Small, once the parent task's handset capture exists |
+
+Step 4a and 4b are this work's, in `driver/qcom-audio` (`hfp_route.rs`, `btfm.rs`, `afe.rs`); the
+interface it needs from the shared capture is
+`hfp_route::Stream` (open at a rate with one period's size, read a period, close and confirm) and
+`hfp_route::Mixer` (`MultiMedia1 Mixer SLIM_7_TX` connect and disconnect), so one owner holds the ASM
+read session and the lease for both sources. The stream is the ASM `HandsFree` one, fixed at 16 kHz
+for both codecs; the cutoff reaches the capture through `hfp::headset::Config::cutoff`, and a route
+whose teardown was not confirmed stays `Uncertain` until the caller's `recover()`.
 
 Steps 1-3 are this work's; 4-7 are the microphones plan's. Nothing in the host code changes for
 them: the `Backend` trait is where the DSP capture plugs in, and `route::plan` names the port.
