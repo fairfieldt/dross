@@ -80,6 +80,10 @@ mod ngd_enum;
 #[path="qcom_ngd_wcn.rs"]
 #[allow(dead_code)]
 mod ngd_wcn;
+#[cfg(feature="enchilada-wcn-census")]
+#[path="qcom_ngd_wcn_custody.rs"]
+#[allow(dead_code)]
+mod ngd_wcn_custody;
 struct Inner{
     custody:ManuallyDrop<StartCustody>,firmware:Arc<Firmware>,_input:Arc<Memory>,
     image:Option<crate::paging::adsp::Image>,smem:Option<crate::paging::adsp::Smem>,

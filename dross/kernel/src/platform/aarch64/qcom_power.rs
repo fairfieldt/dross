@@ -418,6 +418,17 @@ impl Lease {
         with_existing_owner(|owner|owner.verify(self))
     }
     /// The process holding it now, if one does and has threads left.
+    /// The profile this lease is for: a handle can be presented for any profile, so a holder that
+    /// needs one specific profile must check this.
+    pub fn profile(&self) -> u64 {
+        self.profile
+    }
+
+    /// The hardware-ready epoch this lease was granted in.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub fn holder(&self) -> Option<Arc<Process>> {
         self.holder.lock().upgrade().filter(|process| !process.is_dying())
     }

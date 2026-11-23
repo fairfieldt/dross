@@ -94,7 +94,7 @@ impl<'a, P: ChipPower> Witness<'a, P> {
 /// The proof that the WCN's two devices were found in this epoch. Opaque: the addresses are not
 /// reachable from outside the owner, and the proof stops being valid the moment the vote leaves
 /// `Active`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Proof {
     pub(super) pgd: u8,
     pub(super) ifd: u8,
@@ -135,7 +135,7 @@ pub(super) trait Queries {
 /// Refuses without a witness, refuses another version, and refuses an answer that is missing, equal
 /// to the other device's, or the manager's.
 pub(super) fn lookup<Q: Queries, P: ChipPower>(
-    witness: Witness<'_, P>,
+    witness: &Witness<'_, P>,
     descriptor: &Descriptor,
     version: u32,
     port: &mut Q,
@@ -232,11 +232,12 @@ mod tests {
 
     #[test]
     fn the_two_selectors_are_the_two_controllers() {
-        assert_eq!(select_instance(0), Ok(0), "the built-in controller");
+        // The stock tree's cell-indices: the built-in controller is 1, the WCN is 3.
+        assert_eq!(select_instance(1), Ok(0), "the built-in controller");
         assert_eq!(select_instance(3), Ok(1), "the WCN");
-        assert_eq!(select_instance(1), Err(Error::NotSupported));
-        assert_eq!(select_instance(2), Err(Error::NotSupported));
-        assert_eq!(select_instance(4), Err(Error::NotSupported));
+        for index in [0u8, 2, 4, 0xff] {
+            assert_eq!(select_instance(index), Err(Error::NotSupported), "cell-index {index}");
+        }
     }
 
     #[test]
@@ -244,7 +245,7 @@ mod tests {
         let power = Power { on: true, epoch: 7 };
         let witness = Witness::of(&power).expect("live power");
         let mut port = up();
-        let mut proof = lookup(witness, &WCN, WCN.version, &mut port).expect("proved");
+        let mut proof = lookup(&witness, &WCN, WCN.version, &mut port).expect("proved");
         assert_eq!(proof.addresses(), Some((0x0a, 0x0b)));
         assert_eq!(port.asked[0], Some(WCN.pgd), "the ported device's own address");
         assert_eq!(port.asked[1], Some(WCN.ifd), "the interface device's own address");
@@ -269,7 +270,7 @@ mod tests {
         let off = Power { on: false, epoch: 7 };
         let stale = Witness::of(&off);
         assert!(stale.is_err());
-        assert!(lookup(witness, &WCN, WCN.version, &mut port).is_ok());
+        assert!(lookup(&witness, &WCN, WCN.version, &mut port).is_ok());
     }
 
     #[test]
@@ -278,20 +279,20 @@ mod tests {
         let witness = Witness::of(&power).expect("live power");
         // Not enabled.
         let mut port = Fake { cfg: 0, ..up() };
-        assert_eq!(lookup(witness, &WCN, WCN.version, &mut port), Err(Error::NotSupported));
+        assert_eq!(lookup(&witness, &WCN, WCN.version, &mut port), Err(Error::NotSupported));
         // No address.
         let mut port = Fake { status: 0, ..up() };
-        assert_eq!(lookup(witness, &WCN, WCN.version, &mut port), Err(Error::NotFound));
+        assert_eq!(lookup(&witness, &WCN, WCN.version, &mut port), Err(Error::NotFound));
         // An interrupt pending: someone else's traffic.
         let mut port = Fake { irq: 1 << 30, ..up() };
-        assert_eq!(lookup(witness, &WCN, WCN.version, &mut port), Err(Error::Busy));
+        assert_eq!(lookup(&witness, &WCN, WCN.version, &mut port), Err(Error::Busy));
         // One device missing, both the same, or the manager's address: no proof.
         let mut port = Fake { answers: [Some(0x0a), None], ..up() };
-        assert_eq!(lookup(witness, &WCN, WCN.version, &mut port), Err(Error::NotFound));
+        assert_eq!(lookup(&witness, &WCN, WCN.version, &mut port), Err(Error::NotFound));
         let mut port = Fake { answers: [Some(0x0a), Some(0x0a)], ..up() };
-        assert_eq!(lookup(witness, &WCN, WCN.version, &mut port), Err(Error::InvalidArgs));
+        assert_eq!(lookup(&witness, &WCN, WCN.version, &mut port), Err(Error::InvalidArgs));
         let mut port = Fake { answers: [Some(0xff), Some(0x0b)], ..up() };
-        assert_eq!(lookup(witness, &WCN, WCN.version, &mut port), Err(Error::InvalidArgs));
+        assert_eq!(lookup(&witness, &WCN, WCN.version, &mut port), Err(Error::InvalidArgs));
     }
 
     #[test]
@@ -299,6 +300,6 @@ mod tests {
         let mut port = up();
         let power = Power { on: true, epoch: 1 };
         let witness = Witness::of(&power).expect("live power");
-        assert_eq!(lookup(witness, &WCN, 0x200, &mut port), Err(Error::NotSupported));
+        assert_eq!(lookup(&witness, &WCN, 0x200, &mut port), Err(Error::NotSupported));
     }
 }

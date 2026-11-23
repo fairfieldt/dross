@@ -1,0 +1,13 @@
+[package]
+name = "kernel-ngd-wcn-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The kernel's own test harness runs no host tests, so the WCN module's tests are compiled and run
+# here instead: the file is included as-is, with the same `dross-abi` error type it uses in the
+# kernel.
+[dependencies]
+dross-abi = { path = "../abi" }
+
+[workspace]
