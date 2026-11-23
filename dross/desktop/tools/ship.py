@@ -139,7 +139,7 @@ SERVICES = {
     'phone-modemd': (dross / 'Cargo.toml', ('--features', 'native')),
     'ufsd': (dross / 'Cargo.toml', ('--features', 'native')),
     'boot-slots': (dross / 'Cargo.toml', ('--features', 'native')),
-    'spmid': (dross / 'user/qcom-pmic/Cargo.toml', ('--features', 'native')),
+    'spmid': (dross / 'Cargo.toml', ('--features', 'native'), 'qcom-pmic', 'spmid'),
     'phone-vibrad': (dross / 'user/phone-vibrad/Cargo.toml', ('--features', 'native')),
     # The phones' USB console and network: restarting it drops the session that asked, and it comes back.
     'dwc3d': (dross / 'Cargo.toml', ('--features', 'native')),

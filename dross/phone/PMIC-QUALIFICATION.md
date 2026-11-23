@@ -47,12 +47,14 @@ boots. The init console on the display shows the checker verdict.
    with that model's existing client key. Run `initctl restart spmid` and check the clean-handoff/reacquire
    log and resumed button and battery traffic. Run `initctl kill spmid` while idle and verify the
    replacement reports verified cleanup before resuming. With an active bounded vibration request, repeat
-   orderly restart and check the motor switches off. Run any forced crash during a pulse first in the
-   finite watchdog image with a tested recovery route. If a command remains unconfirmed, expect
+   orderly restart and check the motor switches off. Run any forced crash during a pulse first in a finite shell image
+   built with the same command and `--probe 180000`, with USB attached and a tested recovery route. If a command remains unconfirmed, expect
    `SPMI state retained until machine reset` and no subsequent successful peripheral requests.
 5. Restart each client separately with `initctl restart phone-buttonsd`, `initctl restart powerd`, and
    `initctl restart phone-vibrad`. Check released keys on the old seat epoch, fresh battery queries, and
-   haptics off between calls. The owner should keep its run number. An old shipped client must be replaced
+   haptics off between calls. The owner should keep its run number. To test replacement, run
+   `python3 desktop/tools/ship.py --host "$HOST" --key "$KEY" --restart spmid --file "$EVIDENCE/$BOARD-shell/spmid.elf"`
+   from the build host. Expect the same clean handoff. An old shipped client must be replaced
    with the matching program from the new image. Roll back by booting the old matched kernel and bundle.
 
 ## Bootloader restart without discretionary services
