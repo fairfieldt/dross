@@ -1830,6 +1830,7 @@ fn run_common(
                 Err(_)=>connection.notifications=None,
             }
         }
+        queue(&mut connections, server.poll_edit_gesture(sys::clock()));
         server.home_hold_tick(sys::clock());
         queue(&mut connections,server.tick_activities(sys::clock()));
         server.poll_status(&mut status);

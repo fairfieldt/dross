@@ -1,5 +1,7 @@
 //! Single-owner compositor and window manager. A connection ID is assigned by the
 //! transport, never accepted from a client packet. Surfaces belong to that ID.
+#[path = "edit_gestures.rs"]
+mod edit_gestures;
 #[path = "home_order.rs"]
 mod home_order;
 pub use home_order::HOME_ORDER_BYTES;
@@ -1698,7 +1700,10 @@ impl Server {
     /// Only the trusted seat backend calls this, never an application connection.
     pub fn input(&mut self, input: Input) -> Vec<Delivery> {
         let mut out = Vec::new();
-        if self.phone_lock_input(input, &mut out) || self.touch_frame(input, &mut out) {
+        if self.phone_lock_input(input, &mut out)
+            || self.edit_gesture(input, &mut out)
+            || self.touch_frame(input, &mut out)
+        {
             return out;
         }
         if matches!(input, Input::Pointer { .. }) && self.text_seat.pointer_hidden != self.text_seat.in_touch {

@@ -17,8 +17,8 @@ def build():
     root = phone.ROOT
     subprocess.run([root / 'aarch64/build.sh'], cwd=root, check=True)
     cargo = ['cargo', 'build', '--release', '--no-default-features', '--target', 'aarch64-unknown-none']
-    subprocess.run([*cargo, '-p', 'init', '-p', 'virtiod', '-p', 'fsd', '-p', 'dross-serviced',
-                    '--features', 'virtiod/native', '--bins'], cwd=root, check=True)
+    subprocess.run([*cargo, '-p', 'init', '-p', 'virtiod', '-p', 'fsd', '-p', 'dross-serviced', '-p', 'service-check',
+                    '--features', 'virtiod/native', '--bin','init','--bin','virtiod','--bin','fsd','--bin','serviced','--bin','audio-fake'], cwd=root, check=True)
     subprocess.run([*cargo, '-p', 'oscar-desktop-native', '-p', 'oscar-ui-native', '-p', 'oscar-keyboard', '-p', 'oscar-settingsd', '-p', 'oscar-launcher', '-p', 'oscar-notepad', '-p', 'oscar-chat',
                     '--features', 'oscar-desktop-native/native,oscar-ui-native/native,oscar-keyboard/native,oscar-settingsd/native,oscar-launcher/native,oscar-notepad/app,oscar-chat/gui',
                     '--bin', 'oscar-session', '--bin', 'oscar-windowd', '--bin', 'oscar-inputcheck', '--bin', 'oscar-keyboard',
@@ -30,6 +30,7 @@ def configuration(w, h, scale, lock):
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in phone.FONTS)
     return f"""channel seat
 channel launch
+channel audioadmin
 channel launchview
 channel fsadmin
 channel disk
@@ -39,10 +40,11 @@ channel settingsadmin
 channel settingsview
 channel keyboard
 channel inputcheck
-broker @launchview=view/launcher %rules/launcher=files:files @fsadmin=admin/files @settingsadmin=admin/settings @settingsview=view/settingsd %rules/settingsd=settings:files,files:files
+broker @audioadmin=admin/audio @launchview=view/launcher %rules/launcher=audio:audio,files:files @fsadmin=admin/files @settingsadmin=admin/settings @settingsview=view/settingsd %rules/settingsd=settings:files,files:files
 native virtiod @disk=disk @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
 service fsd @disk=block @fsadmin=services @fsready=ready %files-root=/home %settings-root=/settings %format=1 %uuid={phone.DISK_UUID} %writable=1
 require fsready 60000 7265616479
+service audio-fake @audioadmin=services
 service oscar-settingsd @settings=window @settingsadmin=admin @settingsview=services
 native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @settings=settings @keyboard=client/keyboard @inputcheck=client/inputcheck %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %scale={scale} %mobile=1 %phone-lock={int(lock)} %boot-epoch=1795460000
 native oscar-launcher @launch=windowd @launchview=services @module/oscar-notepad=module/oscar-notepad @module/oscar-chat-gui=module/oscar-chat-gui %touch=1 %screen-width={w} %screen-height={h} {fonts}
@@ -94,7 +96,39 @@ def check(qmp, child, out, dims, scale, layout, lock):
     tap(40,102 if not (w>h and w<1000) else 66)
     time.sleep(.3)
     screen('keyboard')
-    for c in 'hello': tap(*key(c))
+    for c in 'hel': tap(*key(c))
+    def three(start,end):
+        def frame(phase,positions):
+            events=[]
+            for slot,x in enumerate(positions):
+                track=-1 if phase=='end' else slot+1
+                events.append({'type':'mtt','data':{'type':phase,'slot':slot,'tracking-id':track,'axis':'x','value':0}})
+                if phase!='end':
+                    for axis,value in [('x',round(x*scale*32767/(width-1))),('y',round(edit_y*scale*32767/(height-1)))]:
+                        events.append({'type':'mtt','data':{'type':'data','slot':slot,'tracking-id':track,'axis':axis,'value':value}})
+            qmp.command('input-send-event',events=events)
+            time.sleep(.12)
+        frame('begin',start); frame('begin',end); frame('end',end)
+    edit_y=66 if w>h and w<1000 else 102
+    close=(116,150,184)
+    spread=(65,150,235)
+    qmp.key('ctrl-a')
+    three(spread,close)                 # Copy the existing selection without moving the caret.
+    qmp.key('backspace')
+    def ink(name):
+        pixels=screen(name)
+        crop=b''.join(pixels[(y*width+14*scale)*3:(y*width+56*scale)*3:3] for y in range((edit_y-12)*scale,(edit_y+10)*scale))
+        return sum(value<96 for value in crop)
+    empty=ink('edit-empty')
+    three(close,spread)                 # Paste
+    filled=ink('edit-pasted')
+    if filled<=empty+12: raise RuntimeError('three-finger paste did not restore copied text')
+    three(close,tuple(x-55 for x in close))    # Undo paste
+    undone=ink('edit-undone')
+    if undone>=filled-12: raise RuntimeError('three-finger swipe did not undo')
+    three(close,tuple(x+55 for x in close))    # Redo paste
+    if ink('edit-redone')<=undone+12: raise RuntimeError('three-finger swipe did not redo')
+    for c in 'lo': tap(*key(c))
     phone.wait_for(child,out/'qemu.log','inputcheck: case 0 passed',8)
     tap(*key('Hide'))
     time.sleep(.2)
@@ -129,6 +163,7 @@ def check(qmp, child, out, dims, scale, layout, lock):
         asleep=screen('sleeping-timer')
         if any(asleep): raise RuntimeError('power did not lock the phone')
     time.sleep(3.2)
+    phone.wait_for(child,out/'qemu.log','16800 frames in 1 writes',8)
     if lock:
         alert=screen('lock-timer-finished')
         by=min(h//2+16,h-178)+22
@@ -208,7 +243,7 @@ def main():
     layout=json.loads(subprocess.check_output([phone.ROOT/'desktop/target/release/examples/layout',str(width//scale),str(height//scale)],text=True))
     with tempfile.TemporaryDirectory(prefix='touch-',dir=phone.ROOT/'target') as tmp, tempfile.TemporaryDirectory(prefix='touch-qmp-') as sock:
         bundle=Path(tmp)/'modules'
-        phone.pack(bundle,[(name,phone.NATIVE/name) for name in ['init','virtiod','fsd','serviced']]
+        phone.pack(bundle,[(name,phone.NATIVE/name) for name in ['init','virtiod','fsd','serviced','audio-fake']]
             +[(name,phone.DESKTOP/name) for name in ['oscar-session','oscar-windowd','oscar-inputcheck','oscar-keyboard','oscar-settingsd','oscar-launcher','oscar-notepad','oscar-chat-gui']]
             +[(name,phone.ROOT/'desktop/fonts'/name) for name in phone.FONTS]+[('init.conf',out/'init.conf')])
         disk=Path(tmp)/'userdata.img'

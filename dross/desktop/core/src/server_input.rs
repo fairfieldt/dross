@@ -30,6 +30,7 @@ pub(super) struct TextSeat {
     pub contacts: Vec<(u32, u32)>,
     pub primary: Option<(u32, u32)>,
     pinch: Option<Pinch>,
+    pub editing: super::edit_gestures::Editing,
     pub home_down: Option<(i32, i32)>,
     pub hidden: Vec<(u32, u64)>,
     pub apps: Vec<(Client, String)>,
@@ -38,6 +39,11 @@ pub(super) struct TextSeat {
     pub in_touch: bool,
     /// The pointer was last moved by a finger, so there is nothing to draw one at.
     pub pointer_hidden: bool,
+}
+impl TextSeat {
+    pub(super) fn pinch_active(&self) -> bool {
+        self.pinch.is_some()
+    }
 }
 struct Pinch {
     device: u32,
@@ -61,7 +67,7 @@ impl Server {
     fn keyboard_class(&self) -> KeyboardClass {
         KeyboardClass::for_screen(self.screen.width(), self.screen.height())
     }
-    fn bottom_strip(&self) -> u32 {
+    pub(super) fn bottom_strip(&self) -> u32 {
         if self.text_seat.mobile { self.keyboard_class().strip(self.text_seat.visible) } else { desktop::TASKBAR_H }
     }
     pub fn work_size(&self) -> (u32, u32) {
@@ -75,7 +81,7 @@ impl Server {
                 .max(80),
         )
     }
-    fn panel_rect(&self) -> Rect {
+    pub(super) fn panel_rect(&self) -> Rect {
         let h = self.text_seat.active_height;
         Rect::new(
             0,

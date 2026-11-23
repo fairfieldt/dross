@@ -180,6 +180,8 @@ impl Server {
             self.text_seat.home_down = None;
             self.text_seat.shell.bar_start = None;
             self.text_seat.primary = None;
+            self.text_seat.editing = Default::default();
+            self.text_seat.frames.clear();
             if let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.focus) {
                 out.push(Self::delivery(w, 0, Message::Focus(false)));
             }
