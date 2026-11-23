@@ -1,0 +1,15 @@
+[package]
+name = "fajita-charger"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Fixed, bounded PMI8998 charge-current recovery transaction for Fajita"
+
+[workspace]
+
+[dependencies]
+pmi8998-battery = { path = "../pmi8998-battery" }
+qcom-spmi = { path = "../qcom-spmi" }
+
+[dev-dependencies]
+qcom-spmi = { path = "../qcom-spmi", features = ["fake"] }
