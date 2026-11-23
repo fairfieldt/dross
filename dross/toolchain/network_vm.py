@@ -15,7 +15,7 @@ TARGET = 'x86_64-unknown-none'
 GUEST_IP = '10.0.2.15'
 
 
-def stage(directory, init_conf, modules, *, keep_usbd=False):
+def stage(directory, init_conf, modules, *, keep_usbd=False, keep_serviced=False):
     """Build an x86 guest with pcid, unix-nic, unix-netd, and the supplied native modules."""
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -30,7 +30,12 @@ def stage(directory, init_conf, modules, *, keep_usbd=False):
         pass
     command = [sys.executable, DROSS / 'stage-image.py', '--out', directory, '--native-only',
                '--features', '', '--init-conf', Path(init_conf).resolve(), '--rootfs', rootfs]
-    for name in ['selftest', 'serviced', 'c-api-test', *([] if keep_usbd else ['usbd'])]:
+    omit = ['selftest', 'c-api-test']
+    if not keep_usbd:
+        omit.append('usbd')
+    if not keep_serviced:
+        omit.append('serviced')
+    for name in omit:
         command.extend(['--omit-module', name])
     for name, path in images.items():
         command.extend(['--module', f'{name}={Path(path).resolve()}'])
@@ -39,24 +44,13 @@ def stage(directory, init_conf, modules, *, keep_usbd=False):
 
 
 @contextmanager
-def boot(image, log, host_port, guest_port, *, devices=(), unix_socket=None):
+def boot(image, log, host_port=None, guest_port=None, *, devices=()):
     """Yield the live QEMU process; a private ESP and OVMF variables live until it exits."""
-    if not 1 <= guest_port <= 65535:
-        raise ValueError('Guest port must be in 1..65535')
-    if unix_socket is None:
-        if host_port is None or not 1 <= host_port <= 65535:
-            raise ValueError('Host port must be in 1..65535')
-        forward = f'tcp:127.0.0.1:{host_port}'
-    else:
-        if host_port is not None:
-            raise ValueError('Specify one host endpoint')
-        unix_socket = Path(unix_socket).absolute()
-        parent = unix_socket.parent.stat()
-        if parent.st_uid != os.getuid() or parent.st_mode & 0o077:
-            raise ValueError('The control socket needs an owner-only directory')
-        if os.path.lexists(unix_socket) or ',' in str(unix_socket):
-            raise ValueError('Control socket path exists or contains a comma')
-        forward = f'unix:{unix_socket}'
+    network = 'user,id=wired'
+    if host_port is not None or guest_port is not None:
+        if not all(isinstance(p, int) and 1 <= p <= 65535 for p in [host_port, guest_port]):
+            raise ValueError('Expected a host and guest TCP port in 1..65535')
+        network += f',hostfwd=tcp:127.0.0.1:{host_port}-{GUEST_IP}:{guest_port}'
     firmware = runpy.run_path(str(DROSS / 'netstack3/two-link-vm.py'))['firmware']
     code, variables = firmware()
     image = Path(image).resolve()
@@ -74,7 +68,7 @@ def boot(image, log, host_port, guest_port, *, devices=(), unix_socket=None):
                    '-drive', f'if=pflash,format=raw,file={run}/vars.fd',
                    '-drive', f'format=raw,file=fat:rw:{esp}',
                    '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
-                   '-netdev', f'user,id=wired,hostfwd={forward}-{GUEST_IP}:{guest_port}',
+                   '-netdev', network,
                    '-device', 'e1000,netdev=wired', '-serial', 'stdio', '-monitor', 'none',
                    '-display', 'none', '-no-reboot', *devices]
         log = Path(log)

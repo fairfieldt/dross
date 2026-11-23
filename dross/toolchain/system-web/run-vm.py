@@ -52,7 +52,12 @@ def main():
     subprocess.run([sys.executable, HERE / 'build.py'], check=True)
     web = toolchain / 'target/build/x86_64-unknown-dross/release/oscar-system-web'
     image = network_vm.stage(out, HERE / 'init.conf', {'oscar-system-web': web})
-    log = args.log or out / f'console-{time.time_ns()}.log'
+    if args.log:
+        log = args.log
+    else:
+        trees = subprocess.check_output(['git', 'worktree', 'list', '--porcelain', '-z'], cwd=HERE)
+        primary = Path(trees.split(b'\0', 1)[0].removeprefix(b'worktree ').decode())
+        log = primary / 'results/system-web' / f'console-{time.time_ns()}.log'
     url = f'http://127.0.0.1:{args.port}'
     print(f'Guest console: {log}', flush=True)
     with network_vm.boot(image, log, args.port, 8080) as guest:
