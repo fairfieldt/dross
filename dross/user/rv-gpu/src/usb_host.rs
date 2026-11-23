@@ -117,7 +117,7 @@ impl UsbHost {
     pub fn storage_write(&mut self,lba:u64,data:&[u8])->Result<(),StorageError>{self.native.as_mut().unwrap().storage_write(lba,data)}
     pub fn storage_flush(&mut self)->Result<(),StorageError>{self.native.as_mut().unwrap().storage_flush()}
     pub fn storage_bind(&self,ch:Handle)->Result<(),dross_rt::Error>{self.native.as_ref().unwrap().storage_bind(ch)}
-    pub fn storage_serve(&mut self,ch:Handle,shared:&mut bool,view:Option<(u64,u64)>)->Result<(),dross_rt::Error>{self.native.as_mut().unwrap().storage_serve(ch,shared,view)}
+    pub fn storage_serve(&mut self,ch:Handle,view:Option<(u64,u64)>)->Result<(),dross_rt::Error>{self.native.as_mut().unwrap().storage_serve(ch,view)}
     pub fn poll(&mut self){self.native.as_mut().unwrap().poll();}
     pub fn wait(&self,deadline:u64){self.native.as_ref().unwrap().wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool){self.native.as_ref().unwrap().seen()}
