@@ -4,10 +4,12 @@ on, all pinned by packages.lock, for linux/mkroot.py: target/selfhost/rust.tar, 
 is run on this machine: cargo only copies the crates' sources, and runs from elsewhere so that it reads none of their configuration.
 
   usage: linux/selfhost/fetch.py [--relock]      --relock resolves the packages again and rewrites the lock"""
-import argparse, hashlib, json, re, shutil, subprocess, tarfile, urllib.request
+import argparse, hashlib, json, re, shutil, subprocess, sys, tarfile, urllib.request
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
+sys.path.insert(0, str(here.parent.parent / 'tools'))
+import pinned  # noqa: E402
 out = here.parent.parent / 'target/selfhost'
 lock_file = here / 'packages.lock'
 RUST = '1.99.1'
@@ -26,6 +28,11 @@ ALREADY = {'musl'}
 
 
 def fetch(url, file, lock, new_lock):
+    if file.name in lock:
+        # A pinned file comes from the input store first (tools/pinned.py): Alpine's mirrors drop old versions.
+        pinned.fetch(url, lock[file.name], file)
+        new_lock[file.name] = lock[file.name]
+        return file
     if not file.exists():
         with urllib.request.urlopen(url, timeout=600) as response:
             data = response.read()
