@@ -1,0 +1,239 @@
+//! Native driver for the Unix authority VM fixture.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use dross_rt::{
+    Error, Handle,
+    abi::{MSG_HANDLES, rights},
+    bootstrap::{self, Bootstrap, Builder},
+    println, sys, unix_admin,
+};
+
+dross_rt::main!(main);
+
+fn main(boot: Handle) -> i32 {
+    let b = Bootstrap::read(boot).unwrap();
+    match b.value("mode") {
+        Some("providers") => {
+            mount_service(b.handle("files").unwrap());
+            network_service(b.handle("net").unwrap(), 1);
+            if let Some(ready) = b.handle("ready") {
+                sys::channel_write(ready, b"ready", &[]).unwrap();
+            }
+            // Init's check and shutdown use these providers after this thread parks.
+            let wait = sys::notify_create().unwrap();
+            let _ = sys::notify_wait(wait, dross_rt::FOREVER);
+        }
+        Some("instances") => instances(&b),
+        Some("native-only") => {
+            assert!(b.handle("server").is_none() && b.handle("system").is_none());
+            let (a, b) = sys::channel_create().unwrap();
+            sys::channel_write(a, b"native", &[]).unwrap();
+            let mut data = [0; 6];
+            assert_eq!(
+                sys::channel_read(b, &mut data, &mut [], sys::after_ms(1_000)),
+                Ok((6, 0))
+            );
+            assert_eq!(&data, b"native");
+            println!("unix authority: native boot without Unix instance");
+        }
+        _ => panic!("fixture mode"),
+    }
+    0
+}
+
+struct Instance {
+    process: Handle,
+    launch: Handle,
+    admin: Handle,
+}
+
+impl Instance {
+    fn start(server: Handle, diagnostics: Handle) -> Self {
+        let (launch, service) = sys::channel_create().unwrap();
+        let (admin, control) = sys::channel_create().unwrap();
+        let diagnostic_grant = sys::dup(diagnostics, rights::READ | rights::TRANSFER).unwrap();
+        let process = bootstrap::spawn(
+            server,
+            "unixd",
+            Builder::default()
+                .handle("service", service)
+                .handle("admin", control)
+                .handle("diagnostics", diagnostic_grant),
+            u64::MAX,
+        )
+        .unwrap();
+        Self {
+            process,
+            launch,
+            admin,
+        }
+    }
+
+    fn provide(&self, mount: &str, address: u8) {
+        let (client, provider) = sys::channel_create().unwrap();
+        mount_service(provider);
+        assert_eq!(
+            unix_admin::mount(self.launch, client, "/denied"),
+            Err(Error::AccessDenied)
+        );
+        assert_eq!(
+            unix_admin::mount(self.admin, client, ""),
+            Err(Error::InvalidArgs)
+        );
+        unix_admin::mount(self.admin, client, mount).unwrap();
+        sys::close(client).unwrap();
+
+        let (client, provider) = sys::channel_create().unwrap();
+        network_service(provider, address);
+        unix_admin::register_net(self.admin, client).unwrap();
+        assert_eq!(
+            unix_admin::register_net(self.admin, client),
+            Err(Error::Busy)
+        );
+        sys::close(client).unwrap();
+    }
+
+    fn check(&self, probe: Handle, mode: &str) {
+        let process = sys::spawn_linux_served(
+            self.launch,
+            probe,
+            &["authority-probe", mode],
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sys::process_wait(process, sys::after_ms(15_000)), Ok(0));
+        sys::close(process).unwrap();
+    }
+}
+
+fn instances(b: &Bootstrap) {
+    let probe = b.handle("probe").unwrap();
+    let server = b.handle("server").unwrap();
+    let system = b.handle("system").unwrap();
+    assert_eq!(
+        sys::spawn_linux(probe, &["authority-probe"], &[], None),
+        Err(Error::NotFound)
+    );
+    let diagnostics =
+        sys::dup(system, rights::READ | rights::TRANSFER | rights::DUPLICATE).unwrap();
+    sys::system_memory_info(diagnostics).unwrap();
+    assert_eq!(sys::system_reset(diagnostics, 0), Err(Error::AccessDenied));
+    assert_eq!(
+        sys::system_prepare_exit(diagnostics),
+        Err(Error::AccessDenied)
+    );
+
+    let a = Instance::start(server, diagnostics);
+    let b = Instance::start(server, diagnostics);
+    a.provide("/authority-a", 1);
+    b.provide("/authority-b", 2);
+    assert_eq!(
+        sys::spawn_linux_served(a.admin, probe, &["authority-probe", "a"], &[], None, None),
+        Err(Error::InvalidArgs)
+    );
+    a.check(probe, "a");
+    b.check(probe, "b");
+    a.check(probe, "denied");
+    println!("unix authority: independent mounts, networks and denied reset");
+
+    // Keep a root registration unanswered while its Unix server dies. The
+    // private reply must close instead of waiting on the other instance.
+    let (client, fs) = sys::channel_create().unwrap();
+    let admin = a.admin;
+    let pending = dross_rt::thread::spawn(u64::MAX, move || {
+        assert_eq!(
+            unix_admin::mount(admin, client, "/"),
+            Err(Error::PeerClosed)
+        );
+        sys::close(client).unwrap();
+    })
+    .unwrap();
+    let mut opcode = [0; 4];
+    assert_eq!(
+        sys::channel_read(fs, &mut opcode, &mut [], sys::after_ms(5_000)),
+        Ok((4, 0))
+    );
+    assert_eq!(u32::from_le_bytes(opcode), 11);
+    sys::process_terminate(a.process, 19).unwrap();
+    assert_eq!(sys::process_wait(a.process, sys::after_ms(5_000)), Ok(19));
+    assert_eq!(sys::thread_wait(pending, sys::after_ms(5_000)), Ok(()));
+    sys::close(pending).unwrap();
+    sys::close(fs).unwrap();
+    let (client, provider) = sys::channel_create().unwrap();
+    assert_eq!(
+        unix_admin::register_net(a.admin, client),
+        Err(Error::PeerClosed)
+    );
+    assert_eq!(
+        sys::spawn_linux_served(a.launch, probe, &["authority-probe", "a"], &[], None, None),
+        Err(Error::PeerClosed)
+    );
+    for handle in [client, provider, a.admin, a.launch, a.process] {
+        sys::close(handle).unwrap();
+    }
+    sys::close(b.admin).unwrap();
+    b.check(probe, "b");
+    sys::close(b.launch).unwrap();
+    assert_eq!(sys::process_wait(b.process, sys::after_ms(5_000)), Ok(0));
+    sys::close(b.process).unwrap();
+    println!("unix authority: peer death contained and launch survives admin close");
+}
+
+fn spawn_provider(serve: impl FnOnce() + Send + 'static) {
+    let thread = dross_rt::thread::spawn(u64::MAX, serve).unwrap();
+    sys::close(thread).unwrap();
+}
+
+fn mount_service(endpoint: Handle) {
+    spawn_provider(move || {
+        let mut request = [0; 4];
+        while let Ok((4, 0)) = sys::channel_read(endpoint, &mut request, &mut [], dross_rt::FOREVER)
+        {
+            match u32::from_le_bytes(request) {
+                11 => sys::channel_write(endpoint, &[0; 9], &[]).unwrap(),
+                19 => {
+                    let _ = sys::channel_write(endpoint, &0i64.to_le_bytes(), &[]);
+                    break;
+                }
+                _ => panic!("unexpected mount request"),
+            }
+        }
+        sys::close(endpoint).unwrap();
+    });
+}
+
+fn network_service(endpoint: Handle, host: u8) {
+    spawn_provider(move || {
+        let mut request = [0; 8];
+        let mut handle = [Handle(0); MSG_HANDLES];
+        while let Ok((8, 1)) =
+            sys::channel_read(endpoint, &mut request, &mut handle, dross_rt::FOREVER)
+        {
+            assert_eq!(&request, b"ONET\x02\0\0\0");
+            let socket = handle[0];
+            let mut op = [0; 4];
+            assert_eq!(
+                sys::channel_read(socket, &mut op, &mut [], sys::after_ms(2_000)),
+                Ok((4, 0))
+            );
+            assert_eq!(u32::from_le_bytes(op), 0);
+            sys::channel_write(socket, &[0; 8], &[]).unwrap();
+            assert_eq!(
+                sys::channel_read(socket, &mut op, &mut [], sys::after_ms(2_000)),
+                Ok((4, 0))
+            );
+            assert_eq!(u32::from_le_bytes(op), 9);
+            let mut address = [0; 24];
+            address[8] = 2; // AF_INET
+            address[12..16].copy_from_slice(&[127, 0, 0, host]);
+            sys::channel_write(socket, &address, &[]).unwrap();
+            sys::close(socket).unwrap();
+        }
+        sys::close(endpoint).unwrap();
+    });
+}
