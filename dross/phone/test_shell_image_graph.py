@@ -36,18 +36,22 @@ def fields(line):
 
 class BundleCapacity(unittest.TestCase):
     def test_normal_bluetooth_and_wifi_read_fit_with_typed_display(self):
+        """The bundle holds 48 members (rv64/pack.py). The 6T's pack gauge service is the 45th optional module, so a
+        6T image fits Bluetooth or a Wi-Fi check, and refuses both at once rather than dropping one."""
         out = Path('/unused')
         options = SimpleNamespace(bluetooth=True, hardware_check=False)
         module = lambda path, name: f'{name}={path}'
-        optional = shell_image.shell_modules(options, out, out, out,
-                                              {'unixd': out / 'unixd', 'unix-netd': out / 'unix-netd'},
-                                              ['wifi-control-check=/unused/wifi-check'], module)
-        names = [value.split('=', 1)[0] for value in optional]
-        self.assertEqual(len(names), 44)
-        self.assertIn('btd', names)
-        self.assertIn('wifi-control-check', names)
-        for board in ('enchilada', 'fajita'):
-            config = shell_image.configuration(board, None, bluetooth=True, wifi_check='read')
+        for board, check in (('enchilada', 'read'), ('fajita', None)):
+            checks = ['wifi-control-check=/unused/wifi-check'] if check else []
+            optional = shell_image.shell_modules(options, out, out, out,
+                                                  {'unixd': out / 'unixd', 'unix-netd': out / 'unix-netd'},
+                                                  checks, module, board)
+            names = [value.split('=', 1)[0] for value in optional]
+            self.assertEqual(len(names), 44)
+            self.assertEqual('qcom-gauged' in names, board == 'fajita')
+            self.assertIn('btd', names)
+            self.assertEqual('wifi-control-check' in names, bool(check))
+            config = shell_image.configuration(board, None, bluetooth=True, wifi_check=check)
             mandatory = [('init', b'init'), ('init.conf', config.encode()),
                          ('entropy.seed', bytes(32)), ('boot-epoch', b'1')]
             bundle = deflate(encode(mandatory + [(name, b'fixture') for name in names]))
@@ -59,6 +63,11 @@ class BundleCapacity(unittest.TestCase):
             self.assertEqual(set(unpack(loaded.ramdisk)), set(names) | {name for name, _ in mandatory})
             self.assertEqual(len(unpack(loaded.ramdisk)), 48)
             self.assertEqual(fdt.parse(loaded.dtb).find('/chosen').props['dross,boot-display'], value)
+        both = shell_image.shell_modules(options, out, out, out, {'unixd': out / 'unixd', 'unix-netd': out / 'unix-netd'},
+                                         ['wifi-control-check=/unused/wifi-check'], module, 'fajita')
+        with self.assertRaises(ValueError):
+            encode([('init', b'init'), ('init.conf', b''), ('entropy.seed', bytes(32)), ('boot-epoch', b'1')]
+                   + [(value.split('=', 1)[0], b'fixture') for value in both], check_capacity=False)
 
 
 class PrivateStore(unittest.TestCase):
