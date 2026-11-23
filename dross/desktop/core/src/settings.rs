@@ -11,6 +11,7 @@ pub enum Setting<'a> {
     TimeZone(&'a str),
     /// `clock 12`, as opposed to `clock 24`.
     TwelveHour(bool),
+    Background(Option<u32>),
     /// Layout names, in order, separated by commas: `Server::set_layouts` takes it.
     Layouts(&'a str),
     RepeatDelayMs(u32),
@@ -69,6 +70,13 @@ pub fn parse(bytes: &[u8]) -> Result<Setting<'_>, Refused<'_>> {
     };
     let setting = match key {
         "timezone" => crate::timezone::zone(value).is_some().then_some(Setting::TimeZone(value)),
+        "background" => match value {
+            "default" => Some(Setting::Background(None)),
+            "slate" => Some(Setting::Background(Some(0x5b6469))),
+            "blue" => Some(Setting::Background(Some(0x334e74))),
+            "green" => Some(Setting::Background(Some(0x415849))),
+            _ => None,
+        },
         "clock" => flag("24", "12").map(Setting::TwelveHour),
         "layout" => value.split(',').all(|name| crate::layouts::find(name).is_some()).then_some(Setting::Layouts(value)),
         "key-repeat-delay" => number(200..=1000).map(Setting::RepeatDelayMs),

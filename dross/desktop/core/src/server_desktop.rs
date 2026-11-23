@@ -31,6 +31,8 @@ impl AppIcon {
 pub(super) struct Desktop {
     pub activities: super::activities::Activities,
     pub files: desktop_files::Icons,
+    pub background: Option<u32>,
+    pub wallpaper: Option<Canvas>,
     pub switcher: Vec<u32>,
     pub selected: usize,
     pub modifier: u8,
@@ -261,6 +263,51 @@ impl Server {
             .saturating_sub(if self.text_seat.mobile { 0 } else { TASKBAR_H })
     }
 
+    pub fn set_background(&mut self, color: Option<u32>) {
+        self.desktop.background = color;
+        self.desktop.wallpaper = None;
+        self.add_damage(self.screen.bounds());
+    }
+
+    /// Scale once on selection. Compositing thereafter uses the normal cached canvas path.
+    pub fn set_wallpaper(&mut self, width: u32, height: u32, pixels: &[u32], fill: bool) -> bool {
+        if width == 0 || height == 0 || u64::from(width) * u64::from(height) != pixels.len() as u64
+        {
+            return false;
+        }
+        let sw = u64::from(self.screen.width());
+        let sh = u64::from(self.screen.height());
+        let w = u64::from(width);
+        let h = u64::from(height);
+        let width_limited = (sw * h <= sh * w) != fill;
+        let (draw_w, draw_h) = if width_limited {
+            (sw, (sw * h / w).max(1))
+        } else {
+            ((sh * w / h).max(1), sh)
+        };
+        let Ok(mut canvas) = Canvas::new(sw as u32, sh as u32) else {
+            return false;
+        };
+        let dx = (sw as i64 - draw_w as i64) / 2;
+        let dy = (sh as i64 - draw_h as i64) / 2;
+        let target = canvas.pixels_mut();
+        for y in 0..sh {
+            let v = y as i64 - dy;
+            if v < 0 || v as u64 >= draw_h {
+                continue;
+            }
+            let row = (v as u64 * h / draw_h * w) as usize;
+            for x in 0..sw {
+                let u = x as i64 - dx;
+                if u >= 0 && (u as u64) < draw_w {
+                    target[(y * sw + x) as usize] = pixels[row + (u as u64 * w / draw_w) as usize];
+                }
+            }
+        }
+        self.desktop.wallpaper = Some(canvas);
+        self.add_damage(self.screen.bounds());
+        true
+    }
     /// The time zone the taskbar's clock shows, by its IANA name, summer time included. False, changing nothing, for
     /// a name that isn't one. Until this is called the clock shows UTC.
     pub fn set_time_zone(&mut self, name: &str) -> bool {

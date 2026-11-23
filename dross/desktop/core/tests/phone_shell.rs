@@ -473,3 +473,23 @@ fn a_phone_on_its_side_gives_the_bar_to_the_app_while_the_keyboard_is_up() {
     s.request(1, Packet::new(1, w, Message::EditorState(Some(state))));
     assert_eq!(s.status_height(), BAR_H);
 }
+
+#[test]
+fn a_map_can_pinch_without_clicking_the_content_on_release() {
+    let mut s=phone(PHONES[0]);
+    let frame=|points:&[(u32,i32,i32)]| {
+        let mut contacts=[TouchPoint::default();16];
+        for (slot,&(id,x,y)) in contacts.iter_mut().zip(points) {*slot=TouchPoint{id,x,y};}
+        Input::TouchFrame{device:15,time:0,count:points.len() as u8,contacts,cancel:false}
+    };
+    s.request(4,Packet::new(1,0,Message::Understands{features:UNDERSTANDS_PINCH_ZOOM}));
+    let w=window(&mut s,4,"Map");
+    s.input(frame(&[(1,120,240)]));
+    let start=s.input(frame(&[(1,120,240),(2,170,240)]));
+    assert!(start.iter().any(|d|d.packet.window==w && matches!(d.packet.message,Message::Input(Input::Touch{phase:TouchPhase::Cancel,..}))));
+    let spread=s.input(frame(&[(1,80,240),(2,210,240)]));
+    assert!(spread.iter().any(|d|d.packet.window==w && matches!(d.packet.message,Message::Input(Input::Wheel{delta:1,..}))));
+    assert!(s.input(frame(&[(2,210,240)])).is_empty());
+    assert!(s.input(frame(&[])).is_empty());
+    assert!(s.input(frame(&[(2,140,240)])).iter().any(|d|matches!(d.packet.message,Message::Input(Input::Pointer{down:true,..}))));
+}

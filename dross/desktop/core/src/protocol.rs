@@ -39,6 +39,8 @@ pub enum Fault {
 
 /// `Understands` bit: the client reads `Adjusted`.
 pub const UNDERSTANDS_ADJUSTED: u32 = 1;
+/// A two-finger pinch over this client's window may generate wheel zoom at its midpoint.
+pub const UNDERSTANDS_PINCH_ZOOM: u32 = 2;
 
 /// What the server changed in a client's request to fit the screen (`Message::Adjusted`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

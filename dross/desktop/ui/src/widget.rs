@@ -315,6 +315,7 @@ pub(crate) struct Shared {
     pub focus: Option<u32>,
     pub capture: Option<u32>,
     pub window_focused: bool,
+    pub(crate) wheel_at: Option<(i32,i32)>,
     pub now: u64,
     pub language: String,
     pub clipboard: String,
@@ -382,6 +383,12 @@ pub struct Cx<'a> {
     pub(crate) node: u32,
 }
 impl Cx<'_> {
+    /// Wheel or pinch midpoint inside this widget while dispatching a wheel event.
+    pub fn wheel_position(&self)->Option<(i32,i32)> {
+        let (x,y)=self.shared.wheel_at?;
+        let (left,top)=self.tree.origin(self.node);
+        Some((x-left,y-top))
+    }
     pub fn theme(&self) -> &Theme {
         &self.shared.theme
     }

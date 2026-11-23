@@ -513,6 +513,7 @@ pub struct Server {
     centered: Vec<Client>,
     /// Clients that read `Adjusted` (`Understands`).
     adjustable: Vec<Client>,
+    pinch_clients: Vec<Client>,
     /// Clients whose windows open over this window of the client that connected them.
     over: Vec<(Client, u32)>,
     /// Clients whose windows are children of a window of the client that connected them.
@@ -563,6 +564,7 @@ impl Server {
             closing_apps: false,
             centered: Vec::new(),
             adjustable: Vec::new(),
+            pinch_clients: Vec::new(),
             over: Vec::new(),
             children: Vec::new(),
             refused_press: false,
@@ -968,6 +970,9 @@ impl Server {
         if let Message::Understands { features } = p.message {
             if p.window != 0 {
                 return Err(Fault::Malformed);
+            }
+            if features & protocol::UNDERSTANDS_PINCH_ZOOM != 0 && !self.pinch_clients.contains(&client) {
+                self.pinch_clients.push(client);
             }
             if features & protocol::UNDERSTANDS_ADJUSTED != 0 && !self.adjustable.contains(&client) {
                 self.adjustable.push(client);
@@ -1561,6 +1566,7 @@ impl Server {
         self.desktop.icons.retain(|(c, _)| *c != client);
         self.desktop.tray_clients.retain(|c| *c != client);
         self.over.retain(|(c, _)| *c != client);
+        self.pinch_clients.retain(|c| *c != client);
         self.adjustable.retain(|c| *c != client);
         self.children.retain(|c| c.client != client);
         let mut out = input_out;
@@ -2101,7 +2107,13 @@ impl Server {
         c: &mut impl Painter,
     ) {
         if seat.lock.showing() { phone_lock::paint(&seat.lock,desktop,c); return; }
-        c.desktop(Theme::DESKTOP);
+        if let Some(image) = &desktop.wallpaper {
+            c.blit(image, 0, 0);
+        } else if let Some(color) = desktop.background {
+            c.fill(c.bounds(), color);
+        } else {
+            c.desktop(Theme::DESKTOP);
+        }
         if !seat.mobile { desktop.files.paint(c); }
         Self::paint_windows(windows, focus, pointer, cursor, seat, desktop, c);
     }

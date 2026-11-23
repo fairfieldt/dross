@@ -81,6 +81,13 @@ impl WindowBackend {
         Self::open_shared(self.window.connection(over)?, width, height, title, self.notify)
     }
 
+    pub fn enable_pinch_zoom(&self) -> Result<(),Error> { self.window.enable_pinch_zoom() }
+
+    /// Give the system file picker a connection for a modal window over this one.
+    pub fn picker_window(&self) -> Result<Handle, Error> {
+        self.window.child_connection(true, true)
+    }
+
     pub fn window_id(&self) -> u32 { self.window.id() }
 
     pub fn waker(&self) -> Waker {

@@ -539,6 +539,7 @@ fn apply(setting: Setting, server: &mut Server, repeat: &mut KeyRepeat, pointer:
         Setting::TimeZone(name) => {
             server.set_time_zone(name);
         }
+        Setting::Background(color) => server.set_background(color),
         Setting::TwelveHour(on) => server.set_twelve_hour(on),
         Setting::Layouts(names) => server.set_layouts(names),
         Setting::RepeatDelayMs(ms) => repeat.set_delay_ms(ms),
@@ -1282,6 +1283,10 @@ fn run_common(
     let mut capture = capture::Capture::default();
     // settingsd's channel. Init holds it open across settingsd's runs; without it the defaults stay.
     let mut settings = b.handle("settings").filter(|channel| sys::channel_bind(*channel, notify, 1 << LAUNCHER_BIT).is_ok());
+    let mut lock = (b.value("phone-lock") == Some("1")).then(|| {
+        server.enable_phone_lock();
+        phone_credential::Credential::default()
+    });
     let mut setting_refused = false;
     let mut next_connection = connections.len() as u32 + 1;
     let mut presented = false;
@@ -1824,8 +1829,36 @@ fn run_common(
             let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
             match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
                 Ok((n, count)) => {
+                    if count == 1 && n == 13 && &bytes[..4] == b"WALL" {
+                        let w = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                        let h = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+                        let size = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
+                        let memory = handles[0];
+                        if (1..=1920).contains(&w)
+                            && (1..=1200).contains(&h)
+                            && sys::mem_size(memory).is_ok_and(|n| n >= size)
+                            && let Ok(at) = sys::vm_map(
+                                memory,
+                                0,
+                                size.next_multiple_of(4096),
+                                0,
+                                dross_abi::vm::READ,
+                            )
+                        {
+                            // SAFETY: settingsd unmapped the image before transferring its only handle.
+                            let pixels =
+                                unsafe { core::slice::from_raw_parts(at as *const u32, (size / 4) as usize) };
+                            server.set_wallpaper(w, h, pixels, bytes[12] != 0);
+                            let _ = sys::vm_unmap(at, size.next_multiple_of(4096));
+                        }
+                        let _ = sys::close(memory);
+                        continue;
+                    }
                     for handle in &handles[..count] {
                         let _ = sys::close(*handle);
+                    }
+                    if count == 0 && lock.as_mut().is_some_and(|gate| gate.reply(&mut server,&bytes[..n])) {
+                        continue;
                     }
                     let setting = if count == 0 { settings::parse(&bytes[..n]) } else { Err(Refused::Malformed) };
                     match (setting, &seat_thread) {
@@ -1842,6 +1875,10 @@ fn run_common(
                 Err(e) if idle(e) => break,
                 Err(_) => settings = None,
             }
+        }
+        if let Some(gate) = &mut lock {
+            gate.poll(&mut server, settings);
+            queue(&mut connections,server.phone_idle(sys::clock()));
         }
         for (channel, sent) in [(launcher, &mut launcher_appearance), (tray, &mut tray_appearance)] {
             if let Some(channel) = channel && *sent != Some(appearance)

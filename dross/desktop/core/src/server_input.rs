@@ -29,6 +29,7 @@ pub(super) struct TextSeat {
     pub frames: Vec<(u32, Vec<TouchPoint>)>,
     pub contacts: Vec<(u32, u32)>,
     pub primary: Option<(u32, u32)>,
+    pinch: Option<Pinch>,
     pub home_down: Option<(i32, i32)>,
     pub hidden: Vec<(u32, u64)>,
     pub apps: Vec<(Client, String)>,
@@ -37,6 +38,12 @@ pub(super) struct TextSeat {
     pub in_touch: bool,
     /// The pointer was last moved by a finger, so there is nothing to draw one at.
     pub pointer_hidden: bool,
+}
+struct Pinch {
+    device: u32,
+    window: Option<u32>,
+    contacts: [u32; 2],
+    span: i64,
 }
 impl Server {
     /// Trusted bootstrap only; ordinary window connections cannot select an input service.
@@ -479,6 +486,9 @@ impl Server {
         if !cancel && !next.is_empty() {
             self.text_seat.frames.push((device, next.to_vec()))
         }
+        if self.pinch_frame(device,time,next,cancel,out) {
+            return true;
+        }
         for c in &old {
             if cancel || !next.iter().any(|n| n.id == c.id) {
                 out.extend(self.input(Input::Touch {
@@ -514,6 +524,128 @@ impl Server {
                 }));
             }
         }
+        true
+    }
+    fn pinch_frame(
+        &mut self,
+        device: u32,
+        time: u64,
+        points: &[TouchPoint],
+        cancel: bool,
+        out: &mut Vec<Delivery>,
+    ) -> bool {
+        if self
+            .text_seat
+            .pinch
+            .as_ref()
+            .is_some_and(|p| p.device != device)
+        {
+            return false;
+        }
+        let active = self.text_seat.pinch.is_some();
+        if points.is_empty() || cancel {
+            self.text_seat.pinch = None;
+            return active;
+        }
+        // Once recognised, neither the trailing finger nor later contacts can click through.
+        let [a, b] = points else {
+            if let Some(p) = &mut self.text_seat.pinch {
+                p.window = None;
+            }
+            return active;
+        };
+        let mut ids = [a.id, b.id];
+        ids.sort_unstable();
+        let blocked = !self.text_seat.mobile
+            || self.phone_locked()
+            || self.text_seat.home
+            || self.text_seat.visible
+            || self.desktop.activities.draws()
+            || self.popup_index().is_some()
+            || !self.desktop.switcher.is_empty()
+            || self.text_seat.nav_down.is_some()
+            || self.text_seat.edge_down.is_some()
+            || self.drag.is_some()
+            || self.resize.is_some();
+        let window = self
+            .windows
+            .iter()
+            .rfind(|w| Some(w.id) == self.focus)
+            .filter(|w| {
+                !blocked
+                    && self.pinch_clients.contains(&w.owner)
+                    && self.input_window(w.id) == w.id
+                    && points.iter().all(|p| w.content().contains(p.x, p.y))
+            });
+        let Some(w) = window else {
+            if let Some(p) = &mut self.text_seat.pinch {
+                p.window = None;
+            }
+            return active;
+        };
+        let content = w.content();
+        let dx = i64::from(a.x) - i64::from(b.x);
+        let dy = i64::from(a.y) - i64::from(b.y);
+        let span = dx * dx + dy * dy;
+        if let Some(p) = &mut self.text_seat.pinch {
+            if p.window != Some(w.id) || p.contacts != ids {
+                p.window = None;
+                return true;
+            }
+            let delta = if span * 4 >= p.span * 9 {
+                1
+            } else if span * 9 <= p.span * 4 {
+                -1
+            } else {
+                return true;
+            };
+            if p.span == span {
+                return true;
+            }
+            p.span = span.max(16 * 16);
+            out.push(Self::delivery(
+                w,
+                0,
+                Message::Input(Input::Wheel {
+                    x: (a.x + b.x) / 2 - content.x,
+                    y: (a.y + b.y) / 2 - content.y,
+                    delta,
+                }),
+            ));
+            return true;
+        }
+        if span < 16 * 16
+            || self.capture.is_some_and(|id| id != w.id)
+            || self
+                .text_seat
+                .primary
+                .is_some_and(|(dev, id)| dev != device || !ids.contains(&id))
+        {
+            return false;
+        }
+        if let Some((_, id)) = self.text_seat.primary {
+            out.push(Self::delivery(
+                w,
+                0,
+                Message::Input(Input::Touch {
+                    device,
+                    id,
+                    x: 0,
+                    y: 0,
+                    phase: TouchPhase::Cancel,
+                    time,
+                }),
+            ));
+        }
+        self.text_seat.pinch = Some(Pinch {
+            device,
+            window: Some(w.id),
+            contacts: ids,
+            span,
+        });
+        self.text_seat.primary = None;
+        self.capture = None;
+        self.down = false;
         true
     }
     pub(super) fn touch_pointer(&mut self, input: Input) -> Option<Vec<Delivery>> {
