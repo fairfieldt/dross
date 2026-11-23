@@ -62,6 +62,7 @@ pub enum Request {
     Reset(String),
     ResetAll,
     /// settingsd: takes back a permission line, `shell microphone allow`.
+    SetAppAccess { deny_line: String, allow: bool },
     Revoke(String),
 }
 
@@ -338,6 +339,7 @@ impl Settings {
         self.apps.show(ui, &self.known);
         self.show_list(ui);
     }
+    pub fn allow_app_permissions(&mut self) { self.apps.managed = true; }
 
     /// The pages listed, in order.
     pub fn listed(&self) -> Vec<Page> {
@@ -560,6 +562,7 @@ impl Settings {
     pub fn show_grants<B: Backend>(&mut self, ui: &mut Ui<B>, lines: Option<&[String]>) {
         if let Some(lines) = lines {
             self.permissions.show(ui, lines);
+            self.apps.permissions(ui, lines);
         }
     }
 

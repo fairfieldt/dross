@@ -11,7 +11,7 @@ use oscar_settingsd::{
 };
 use oscar_ui::{
     AnyId, Backend, Event, Id, Ui,
-    widgets::{Column, Grid, Label, Select, Stack},
+    widgets::{Checkbox, Column, Grid, Label, Select, Stack},
 };
 
 pub struct Entry {
@@ -77,6 +77,10 @@ pub struct Apps {
     program: Id<Select>,
     details: Id<Column>,
     rows: Vec<AnyId>,
+    pub(crate) managed: bool,
+    selected: usize,
+    restrictions: Option<Vec<String>>,
+    switches: Vec<(Id<Checkbox>, String)>,
 }
 impl Apps {
     pub fn build<B: Backend>(ui: &mut Ui<B>, stack: Id<Stack>) -> Self {
@@ -104,6 +108,10 @@ impl Apps {
             program,
             details,
             rows: Vec::new(),
+            managed: false,
+            selected: 0,
+            restrictions: None,
+            switches: Vec::new(),
         }
     }
     pub fn present(&self) -> bool {
@@ -137,15 +145,33 @@ impl Apps {
         self.apps = apps;
         self.details(ui, 0);
     }
+    pub fn permissions<B: Backend>(&mut self, ui: &mut Ui<B>, lines: &[String]) {
+        self.restrictions = Some(lines.iter().filter(|s| s.starts_with("app ")).cloned().collect());
+        self.details(ui, self.selected);
+    }
     fn details<B: Backend>(&mut self, ui: &mut Ui<B>, index: usize) {
+        self.switches.clear();
+        self.selected = index;
         for id in self.rows.drain(..) {
             ui.remove(id);
         }
         let Some(app) = self.apps.get(index) else {
             return;
         };
-        for name in app.access.iter().filter_map(|s| access_name(s)) {
-            self.rows.push(ui.add(self.details, Label::new(name)).into());
+        for resource in &app.access {
+            let Some(name) = access_name(resource) else { continue };
+            if self.managed && let Some(line) = oscar_settingsd::store::deny_line(&app.program, resource) {
+                let on = self.restrictions.as_ref().is_some_and(|lines| !lines.contains(&line));
+                let check = ui.add(self.details, Checkbox::new(name).checked(on));
+                ui.set_enabled(check, self.restrictions.is_some());
+                self.switches.push((check, line));
+                self.rows.push(check.into());
+            } else {
+                self.rows.push(ui.add(self.details, Label::new(name)).into());
+            }
+        }
+        if !self.switches.is_empty() {
+            self.rows.push(ui.add(self.details, Label::new(m::permission_reopen())).into());
         }
         if self.rows.is_empty() {
             self.rows
@@ -170,6 +196,13 @@ impl Apps {
             .collect()
     }
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) -> Option<Request> {
+        if let Event::Changed(id) = event
+            && let Some((check, line)) = self.switches.iter().find(|(check, _)| id == *check) {
+            let allow = ui.get(*check)?.is_checked();
+            // Restore the confirmed state until settingsd has persisted the change.
+            ui.update(*check, |c, _| c.set_checked(!allow));
+            return Some(Request::SetAppAccess { deny_line: line.clone(), allow });
+        }
         if let Event::RowChosen(id, choice) = event {
             if id == self.program {
                 self.details(ui, choice);

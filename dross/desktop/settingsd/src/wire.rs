@@ -17,6 +17,7 @@ pub mod op {
     pub const WATCH: u32 = 5;
     pub const GRANTS: u32 = 6;
     pub const GRANT: u32 = 7;
+    pub const APP_ACCESS: u32 = 10;
     pub const REVOKE: u32 = 8;
 }
 

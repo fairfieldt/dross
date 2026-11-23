@@ -99,6 +99,9 @@ impl Client {
     pub fn grants(&mut self, deadline: Deadline) -> Result<Vec<String>, Error> {
         self.done(op::GRANTS, "", deadline).map(|body| body.lines().map(String::from).collect())
     }
+    pub fn app_access(&mut self, program: &str, deadline: Deadline) -> Result<String, Error> {
+        self.done(op::APP_ACCESS, program, deadline)
+    }
     pub fn grant(&mut self, line: &str, deadline: Deadline) -> Result<(), Error> {
         self.done(op::GRANT, line, deadline).map(|_| ())
     }

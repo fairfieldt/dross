@@ -244,6 +244,7 @@ fn main(bootstrap: Handle) -> i32 {
     let given = Given { wifi: wifi_operations, bluetooth: given_bluetooth, settings: view.is_some(), machine: machine(&b) };
     let mut app = Settings::build(&mut ui, given, width);
     let catalog = b.values.iter().filter(|(k, _)| k == "catalog-app").filter_map(|(_, row)| oscar_settings::pages::apps::Entry::parse(row)).collect();
+    if b.value("app-permissions") == Some("1") { app.allow_app_permissions(); }
     app.set_catalog(&mut ui, catalog);
 
     // settingsd's changes wake the loop, where the window server lets its channel be watched.
@@ -384,6 +385,16 @@ fn main(bootstrap: Handle) -> i32 {
                     if described.is_some() {
                         app.show_settings(&mut ui, described.as_deref());
                     }
+                }
+            }
+            Some(Request::SetAppAccess { deny_line, allow }) => {
+                let changed = settings.as_mut().is_some_and(|client| {
+                    if allow { client.revoke(&deny_line, soon()).is_ok() } else { client.grant(&deny_line, soon()).is_ok() }
+                });
+                let lines = settings.as_mut().and_then(|client| client.grants(soon()).ok());
+                app.show_grants(&mut ui, lines.as_deref());
+                if !changed {
+                    let _ = oscar_ui::Alert::new(m::page_apps(), m::permission_failed()).open(&mut ui);
                 }
             }
             Some(Request::Revoke(line)) => {

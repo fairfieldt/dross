@@ -354,6 +354,19 @@ impl Settingsd {
                             let _ = sys::close(*handle);
                         }
                         let reply = match Message::decode(&bytes[..n], nh).filter(|m| m.magic == *wire::REQUEST) {
+                            Some(request) if request.word as u32 == wire::op::APP_ACCESS && !self.loaded => {
+                                Message::reply(wire::status::FAILED, request.id, "")
+                            }
+                            Some(request) if matches!(request.word as u32, wire::op::GRANT | wire::op::REVOKE) && request.body.starts_with("app ") => {
+                                // A restriction must survive a settingsd restart once its switch reports success.
+                                let old = self.service.keeper.permissions.clone();
+                                let changed = self.service.handle(Authority::Change, &request);
+                                self.save();
+                                if changed.word == wire::status::DONE && self.service.keeper.permissions_unsaved {
+                                    self.service.keeper.permissions = old;
+                                    Message::reply(wire::status::FAILED, request.id, "")
+                                } else { changed }
+                            }
                             Some(request) => {
                                 if request.word as u32 == wire::op::WATCH {
                                     self.clients[i].watching = true;

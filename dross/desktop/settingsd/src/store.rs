@@ -91,7 +91,9 @@ impl Permissions {
     pub fn parse(text: &str) -> Self {
         let mut permissions = Self::default();
         for line in text.lines() {
-            permissions.add(line);
+            // Preserve pre-existing entries, including stores larger than one protocol reply.
+            let normalized = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            if valid(&normalized) && !permissions.lines.contains(&normalized) { permissions.lines.push(normalized); }
         }
         permissions
     }
@@ -113,6 +115,10 @@ impl Permissions {
             return false;
         }
         if !self.lines.contains(&line) {
+            // Both the persisted file and the Settings list must always include every restriction.
+            if self.lines.iter().map(|s| s.len() + 1).sum::<usize>() + line.len() + 1 > crate::wire::MAX_BODY {
+                return false;
+            }
             self.lines.push(line);
         }
         true
@@ -131,9 +137,25 @@ impl Permissions {
     }
 }
 
-/// A permission line: `shell REACH allow`, the reach a lower-case word.
+/// The privacy-sensitive resources this launcher can withhold on a per-program basis.
+pub const PRIVATE_INPUTS: [&str; 3] = ["camera", "microphone", "location"];
+
+pub fn deny_line(program: &str, input: &str) -> Option<String> {
+    let id_ok = !program.is_empty() && program.len() <= 128 && program.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    (id_ok && PRIVATE_INPUTS.contains(&input)).then(|| alloc::format!("app {program} {input} deny"))
+}
+
+/// Tests only direct and reconnect handles for a denied resource.
+pub fn blocked_handle(denied: &str, name: &str) -> bool {
+    let resource = name.strip_suffix("-view").unwrap_or(name);
+    denied.split_ascii_whitespace().any(|word| word == resource)
+}
+
+/// A standing shell grant or an explicit restriction on an installed program.
 fn valid(line: &str) -> bool {
     let words: Vec<&str> = line.split(' ').collect();
+    if let ["app", program, resource, "deny"] = words.as_slice() { return deny_line(program, resource).is_some(); }
     matches!(words.as_slice(), ["shell", reach, "allow"]
         if !reach.is_empty() && reach.len() <= 32 && reach.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
 }

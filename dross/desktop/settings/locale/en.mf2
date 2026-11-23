@@ -115,3 +115,6 @@ run-programs = {{Run programs}}
 folder-access = {{Folder · {$name :string}}}
 no-permissions = {{No app permissions}}
 automatic = {{Automatic}}
+
+permission-reopen = {{Reopen this app to apply permission changes.}}
+permission-failed = {{Couldn’t save this permission.}}

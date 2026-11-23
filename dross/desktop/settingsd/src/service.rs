@@ -182,7 +182,17 @@ impl<O: Owners> Service<O> {
                 reply(if done { status::DONE } else { status::FAILED }, &self.keeper.value(key))
             }
             op::WATCH => reply(status::DONE, ""),
-            op::GRANTS => reply(status::DONE, self.keeper.permissions.text().trim_end()),
+            op::GRANTS => {
+                let all = self.keeper.permissions.text();
+                if all.trim_end().len() > crate::wire::MAX_BODY { reply(status::FAILED, "") }
+                else { reply(status::DONE, all.trim_end()) }
+            },
+            op::APP_ACCESS => {
+                let denied: Vec<_> = crate::store::PRIVATE_INPUTS.into_iter().filter(|input| {
+                    crate::store::deny_line(body, input).is_some_and(|line| self.keeper.permissions.lines().contains(&line))
+                }).collect();
+                reply(status::DONE, &denied.join(" "))
+            }
             op::GRANT => {
                 if !self.keeper.permissions.add(body) {
                     return reply(status::INVALID, "");

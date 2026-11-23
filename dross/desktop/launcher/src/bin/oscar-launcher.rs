@@ -24,6 +24,8 @@ extern crate alloc;
 mod capture;
 #[path = "../../../native/src/session_spawn_native.rs"]
 mod spawn;
+#[path = "../home_order.rs"]
+mod home_order;
 #[path = "../desktop_files.rs"]
 mod desktop_files;
 use alloc::{format, string::String, vec::Vec};
@@ -396,6 +398,8 @@ const TERMINAL: &str = "module/oscar-terminal";
 struct Desktop<'a> {
     desktop_directory: Option<Directory>,
     desktop_listing: Vec<u8>,
+    home_order_loaded: bool,
+    home_order_pending: Option<String>,
     desktop_opens: Vec<String>,
     documents: Vec<OwnedHandle>,
     recent_files: Vec<String>,
@@ -1080,7 +1084,7 @@ impl Desktop<'_> {
             request.extend_from_slice(entry.program.as_bytes());
             sys::channel_write(self.windowd, &request, &[])?;
             let until = sys::after_ms(2000);
-            let mut reply = [0; 512];
+            let mut reply = [0; oscar_desktop::server::HOME_ORDER_BYTES+4];
             loop {
                 let (n, nh) = sys::channel_read(self.windowd, &mut reply, &mut [], until)?;
                 if nh != 0 {
@@ -1100,6 +1104,20 @@ impl Desktop<'_> {
                 break;
             }
         }
+        let grant_prefix = format!("grant/{}/", entry.program);
+        let managed = self.b.value("app-permissions") == Some("1");
+        let private = &oscar_settingsd::store::PRIVATE_INPUTS;
+        let needs_policy = entry.services.iter().any(|(name, _, _)| private.contains(name))
+            || self.grants.iter().filter_map(|(name, _)| name.strip_prefix(&grant_prefix))
+                .any(|name| private.contains(&name.strip_suffix("-view").unwrap_or(name)));
+        let denied = if managed && needs_policy {
+            let until = Deadline::from_now(Duration::from_secs(2));
+            self.settings().and_then(|mut client| client.app_access(&entry.program, until).ok())
+                .unwrap_or_else(|| private.join(" "))
+        } else { String::new() };
+        let mut authorized = entry.clone();
+        authorized.services.retain(|(name, _, _)| !oscar_settingsd::store::blocked_handle(&denied, name));
+        let entry = &authorized;
         let provider = self.graphics_provider(&entry.program)?;
         if entry.program == "oscar-browser-window" {
             return self.start_browser(entry.picker, provider);
@@ -1219,6 +1237,7 @@ impl Desktop<'_> {
         }
         if entry.program == "oscar-settings" {
             boot = self.app_inventory(boot);
+            if managed { boot = boot.value("app-permissions", "1"); }
         }
         if let Some(page) = &entry.settings_page { boot = boot.value("settings-page", page); }
         if native && entry.program == "oscar-files" && entry.services.contains(&FILES) {
@@ -1232,10 +1251,11 @@ impl Desktop<'_> {
         if entry.picker {
             boot = self.picker_channel(boot)?;
         }
-        let granted = format!("grant/{}/", entry.program);
+        let granted = grant_prefix;
         let mut used = Vec::new();
         for (at, (name, handle)) in self.grants.iter().enumerate() {
             if let Some(name) = name.strip_prefix(&granted) {
+                if oscar_settingsd::store::blocked_handle(&denied, name) { continue; }
                 if sys::mem_size(*handle).is_ok() {
                     boot = boot.handle(
                         name,
@@ -1725,7 +1745,7 @@ impl Desktop<'_> {
         let mut windows = false;
         if sys::channel_write(self.windowd, &asked, &[]).is_ok() {
             let until = sys::after_ms(2000);
-            let mut reply = [0; 512];
+            let mut reply = [0; oscar_desktop::server::HOME_ORDER_BYTES+4];
             while let Ok((n, 0)) = sys::channel_read(self.windowd, &mut reply, &mut [], until) {
                 if self.heard(&reply[..n]) {
                     continue;
@@ -2211,6 +2231,11 @@ impl Desktop<'_> {
     fn heard(&mut self, message: &[u8]) -> bool {
         if let Some(style) = oscar_desktop::settings::Appearance::from_message(message) {
             oscar_ui_native::set_appearance(style);
+        } else if let Some(layout)=message.strip_prefix(b"HOSV") {
+            if layout.len()<=oscar_desktop::server::HOME_ORDER_BYTES && let Ok(text)=core::str::from_utf8(layout) {
+                self.home_order_pending=Some(String::from(text));
+                self.sync_home_order();
+            }
         } else if message == b"TMBL" {
             if let Some(output)=self.services.as_mut().and_then(|broker|view(broker,AUDIO.1,AUDIO.2,Deadline::from_now(Duration::from_millis(120)))) {
                 let channel=output.into_raw();
@@ -2259,7 +2284,7 @@ impl Desktop<'_> {
         let _ = sys::channel_write(self.windowd, &note, &[]);
     }
     fn hot_key_pressed(&mut self) -> bool {
-        let mut bytes = [0u8; 512];
+        let mut bytes = [0u8; oscar_desktop::server::HOME_ORDER_BYTES+4];
         while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
             self.heard(&bytes[..n]);
         }
@@ -2269,6 +2294,7 @@ impl Desktop<'_> {
 
     /// Tells the window server what Home can show: this list, which is also what the window searches.
     fn publish(&mut self) {
+        self.sync_home_order();
         self.publish_desktop();
         let mut message = LAUNCHER_APPS.to_vec();
         for app in self.available.iter().filter(|app| !app.test) {
@@ -2444,6 +2470,8 @@ fn main(bootstrap: Handle) -> i32 {
         read_recent_files: false,
         pending_hot_key: false,
         pending_screenshot: false,
+        home_order_loaded: false,
+        home_order_pending: None,
         pending_open: Vec::new(),
         published: Vec::new(),
         window_surfaces: None,

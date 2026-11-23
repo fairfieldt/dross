@@ -217,3 +217,20 @@ fn messages_round_trip_and_malformed_ones_are_refused() {
     assert_eq!(change(&mut s, 99, "").0, status::INVALID);
     assert_eq!(change(&mut s, op::SET, "clock").0, status::INVALID);
 }
+
+#[test]
+fn app_sensor_restrictions_are_scoped_and_withhold_reconnect_handles() {
+    use oscar_settingsd::store::{blocked_handle, deny_line};
+    let mut s = service("", &[], &[]);
+    assert_eq!(deny_line("two words", "camera"), None);
+    assert_eq!(deny_line("maps", "network"), None);
+    let line = deny_line("maps", "location").unwrap();
+    assert_eq!(change(&mut s, op::GRANT, &line).0, status::DONE);
+    let (_, denied) = ask(&mut s, Authority::Read, op::APP_ACCESS, "maps");
+    assert!(blocked_handle(&denied, "location") && blocked_handle(&denied, "location-view"));
+    assert!(!blocked_handle(&denied, "camera"));
+    assert_eq!(change(&mut s, op::APP_ACCESS, "gps"), (status::DONE, "".into()));
+    assert_eq!(Permissions::parse(&s.keeper.permissions.text()), s.keeper.permissions);
+    assert_eq!(change(&mut s, op::REVOKE, &line).0, status::DONE);
+    assert_eq!(change(&mut s, op::APP_ACCESS, "maps"), (status::DONE, "".into()));
+}
