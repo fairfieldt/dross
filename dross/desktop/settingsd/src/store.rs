@@ -132,7 +132,9 @@ impl Permissions {
     }
     pub fn import(&mut self, old: &Permissions) {
         for line in &old.lines {
-            self.add(line);
+            if !self.lines.contains(line) {
+                self.lines.push(line.clone());
+            }
         }
     }
 }

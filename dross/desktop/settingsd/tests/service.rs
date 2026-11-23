@@ -234,3 +234,16 @@ fn app_sensor_restrictions_are_scoped_and_withhold_reconnect_handles() {
     assert_eq!(change(&mut s, op::REVOKE, &line).0, status::DONE);
     assert_eq!(change(&mut s, op::APP_ACCESS, "maps"), (status::DONE, "".into()));
 }
+
+
+#[test]
+fn a_stored_restriction_after_the_list_reply_limit_survives_reload() {
+    let mut text = String::new();
+    for n in 0..400 {
+        text.push_str(&format!("app program-{n} camera deny\n"));
+    }
+    assert!(text.len() > oscar_settingsd::wire::MAX_BODY);
+    let mut loaded = Permissions::default();
+    loaded.import(&Permissions::parse(&text));
+    assert_eq!(loaded.text(), text);
+}
