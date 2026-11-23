@@ -396,7 +396,7 @@ impl DirEntry {
         self.path.file_name().unwrap().to_os_string()
     }
     pub fn metadata(&self) -> io::Result<FileAttr> {
-        stat(&self.path)
+        lstat(&self.path)
     }
     pub fn file_type(&self) -> io::Result<FileType> {
         Ok(FileType(self.mode & 0o170000))
