@@ -153,12 +153,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "pmi8998-battery"
+version = "0.1.0"
+
+[[package]]
 name = "powerd"
 version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "pmi8998-battery",
+ "qcom-pmic",
 ]
+
+[[package]]
+name = "qcom-pmic"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "qcom-spmi",
+]
+
+[[package]]
+name = "qcom-spmi"
+version = "0.1.0"
 
 [[package]]
 name = "scopeguard"
