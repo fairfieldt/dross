@@ -52,7 +52,16 @@ def main():
     # Resolve/read caller inputs before changing cwd or replacing output files.
     config = a.config.read_bytes() if a.config else b'sleep 15000\nreboot\n'
     if a.enchilada_reset_snapshot:
-        config = b'sleep 7000\nreboot\n'
+        # No general module/config input in snapshot mode. The USB UART sends
+        # only boot logs; no disk device, radio, shell, network or camera.
+        config = (b'native phone-console-domain @resource/qcom-ufs-power=resource/qcom-ufs-power '
+                  b'@resource/qcom-ufs-dma=resource/qcom-ufs-dma %qcom-ufs-dma-group=$qcom-ufs-dma-group\n'
+                  b'check-timeout 13500\nnative-check dwc3d 0 %ufs-domain=phone-console-domain '
+                  b'@resource/qcom-usb-power=resource/qcom-usb-power @resource/qcom-usb-dma=resource/qcom-usb-dma '
+                  b'%qcom-usb-dma-group=$qcom-usb-dma-group @resource/qcom-usb-core=resource/qcom-usb-core '
+                  b'@resource/qcom-usb-qscratch=resource/qcom-usb-qscratch @resource/qcom-usb-phy=resource/qcom-usb-phy '
+                  b'%qcom-usb-phy-seq=$qcom-usb-phy-seq @resource/system=resource/system '
+                  b'%usb-serial=$qcom-serial %usb-until-ms=12000\nsleep 500\nreboot\n')
     modules = []
     names = {'init', 'init.conf', 'entropy.seed', 'boot-epoch'}
     for value in a.module:
@@ -95,6 +104,12 @@ def main():
         'aarch64-unknown-none', '-p', 'init', env=env)
     run(sys.executable, 'rv64/module.py',
         out / 'cargo/aarch64-unknown-none/release/init', out / 'init.elf')
+    if a.enchilada_reset_snapshot:
+        for name, args in [('dwc3d', ['-p', 'dwc3d', '--features', 'native']),
+                           ('phone-console-domain', ['--manifest-path', 'phone/console-domain/Cargo.toml'])]:
+            run('cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', *args, env=env)
+            run(sys.executable, 'rv64/module.py', out / 'cargo/aarch64-unknown-none/release' / name, out / (name + '.elf'))
+            modules.append(f'{name}={out / (name + ".elf")}')
     env['DROSS_A64_INIT'] = str(out / 'init.elf')
     run('cargo', 'build', '--locked', '--release', '--target',
         'aarch64-unknown-none-softfloat', '-p', 'dross', *features, env=env)

@@ -1,0 +1,15 @@
+[package]
+name = "phone-console-domain"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[workspace]
+
+[dependencies]
+dross-rt = { path = "../../user/rt" }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
