@@ -502,6 +502,7 @@ pub struct Server {
     hardware_cursor: bool,
     capture: Option<u32>,
     launcher_wanted: bool,
+    screenshot_wanted: bool,
     /// The launcher is shutting down. New app windows must hear the close request too.
     closing_apps: bool,
     /// Clients whose windows open in the middle of the screen.
@@ -554,6 +555,7 @@ impl Server {
             hardware_cursor: false,
             capture: None,
             launcher_wanted: false,
+            screenshot_wanted: false,
             closing_apps: false,
             centered: Vec::new(),
             adjustable: Vec::new(),
@@ -592,6 +594,9 @@ impl Server {
         self.damage_desktop();
     }
     /// Whether the launcher's hot key was pressed since last asked.
+    pub fn take_screenshot_request(&mut self) -> bool {
+        core::mem::take(&mut self.screenshot_wanted)
+    }
     pub fn take_launcher_request(&mut self) -> bool {
         core::mem::take(&mut self.launcher_wanted)
     }
@@ -1564,6 +1569,9 @@ impl Server {
     /// Keys the window server keeps for itself: true if this was one.
     fn window_key(&mut self, key: Key, state: KeyState, mods: Mods, out: &mut Vec<Delivery>) -> bool {
         match key {
+            Key::PrintScreen if self.desktop.launcher => {
+                self.screenshot_wanted |= state == KeyState::Press;
+            }
             Key::Tab if mods.has(Mods::SUPER) => {
                 self.cycle_apps(mods.has(Mods::SHIFT), Mods::SUPER, out);
             }

@@ -11,7 +11,7 @@ use oscar_camera_view::{HEIGHT, PREVIEW, WIDTH, m, preview};
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{BackendError, Event, Ui, UiOptions, widgets::{Checkbox, Image, Label, Picture, Row, Select}};
+use oscar_ui::{BackendError, Event, Ui, UiOptions, widgets::{Button, Checkbox, Image, Label, Picture, Row, Select}};
 use oscar_ui_native::{WindowBackend, preferences};
 
 fn soon() -> Deadline {
@@ -51,6 +51,10 @@ fn run(b: &Bootstrap) -> Result<(), BackendError> {
     let root = ui.root();
     let image = ui.add(root, Image::new(m::preview()).fixed_size(PREVIEW.0, PREVIEW.1));
     let bar = ui.add(root, Row::new().gap(12).padding(4));
+    let mut photos = dross_rt::protocol::filesystem::Directory::from_bootstrap(b, "files");
+    let shutter = ui.add(bar, Button::new(m::take_photo()));
+    ui.set_visible(shutter, photos.is_some());
+    ui.set_enabled(shutter, false);
     let status = ui.add(bar, Label::new(m::starting()));
     ui.frame()?;
     // SAFETY: the launcher gave this one handle to this program.
@@ -76,6 +80,7 @@ fn run(b: &Bootstrap) -> Result<(), BackendError> {
     ui.frame()?;
     let end = b.value_u64("hold-ms").map(sys::after_ms);
     let (mut shown, started) = (0u64, sys::clock());
+    let mut capture = false;
     let closed = loop {
         if end.is_some_and(|end| sys::clock() >= end) { break false; }
         // With a stream, the camera's frames pace the loop; without, the window only waits to be closed.
@@ -83,6 +88,15 @@ fn run(b: &Bootstrap) -> Result<(), BackendError> {
             match camera.frame(200, soon()) {
                 Ok(frame) => {
                     let mode = live.mode;
+                    if core::mem::take(&mut capture) && let Some(photos) = &mut photos {
+                        let saved = live.pixels(&frame)
+                            .and_then(|bytes| preview(bytes, mode.width, mode.height, mode.stride, mode.width, mode.height))
+                            .and_then(|pixels| oscar_image::save::picture(photos, "Photo", mode.width, mode.height, &pixels).ok());
+                        let message = saved.map_or_else(m::save_failed, |name| m::saved(&name));
+                        ui.update(status, |label, _| label.set_message(message));
+                        ui.set_visible(status, true);
+                        ui.set_enabled(shutter, true);
+                    }
                     // The frame's shape, as large as fits the preview.
                     let (width, height) = if mode.width * PREVIEW.1 > mode.height * PREVIEW.0 {
                         (PREVIEW.0, (PREVIEW.0 * mode.height / mode.width).max(1))
@@ -93,6 +107,7 @@ fn run(b: &Bootstrap) -> Result<(), BackendError> {
                     if let Some(picture) = pixels.and_then(|pixels| Picture::new(width, height, pixels)) {
                         ui.update(image, |image, _| image.set_picture(Some(Arc::new(picture))));
                         if shown == 0 {
+                            ui.set_enabled(shutter, true);
                             ui.set_visible(status, false);
                             println!("camera: first frame shown after {} ms", (sys::clock() - started) / 1_000_000);
                         }
@@ -103,6 +118,7 @@ fn run(b: &Bootstrap) -> Result<(), BackendError> {
                 Err(Error::TimedOut) => (),
                 Err(_) => {
                     stream = None;
+                    ui.set_enabled(shutter, false);
                     ui.update(image, |image, _| image.set_picture(None));
                     ui.update(status, |label, _| label.set_message(m::stopped()));
                     ui.set_visible(status, true);
@@ -115,6 +131,7 @@ fn run(b: &Bootstrap) -> Result<(), BackendError> {
             match ui.wait(wait)? {
                 Event::Timeout => break,
                 Event::CloseRequested => { closing = true; break; }
+                Event::Activated(id) if id == shutter => { capture = true; ui.set_enabled(shutter, false); }
                 Event::Changed(id) if settings.is_some_and(|(low, _)| id == low) => {
                     let checked = settings.and_then(|(low, _)| ui.get(low)).is_some_and(|check| check.is_checked());
                     let wanted = controls.map(|now| Controls { low_light: checked, ..now });

@@ -111,3 +111,31 @@ pub fn decode(bytes: &[u8], max_width: u32, max_height: u32) -> Option<Picture> 
         None
     }
 }
+
+/// Makes an 8-bit RGB PNG from the compositor or camera's 0xRRGGBB pixels.
+pub fn encode_png(width: u32, height: u32, pixels: &[u32]) -> Option<Vec<u8>> {
+    let count = (width as usize).checked_mul(height as usize)?;
+    if count == 0 || count != pixels.len() || count > MAX_FILE / 4 { return None; }
+    let mut rgb = Vec::with_capacity(count * 3);
+    for &pixel in pixels { rgb.extend_from_slice(&pixel.to_be_bytes()[1..]); }
+    let options = zune_core::options::EncoderOptions::new(width as usize, height as usize, ColorSpace::RGB, BitDepth::Eight);
+    let mut bytes = Vec::new();
+    zune_png::PngEncoder::new(&rgb, options).encode(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+#[cfg(feature = "save")]
+pub mod save;
+
+#[cfg(test)]
+mod encode_tests {
+    #[test]
+    fn png_keeps_colors_and_checks_the_frame_shape() {
+        let pixels = [0x0000ff, 0xff0000, 0x00ff00, 0x152636];
+        let bytes = super::encode_png(2, 2, &pixels).unwrap();
+        let picture = super::decode(&bytes, 2, 2).unwrap();
+        assert_eq!(picture.pixels(), pixels);
+        assert!(super::encode_png(3, 2, &pixels).is_none());
+        assert!(super::encode_png(0, 1, &[]).is_none());
+    }
+}

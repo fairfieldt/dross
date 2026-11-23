@@ -182,9 +182,10 @@ def validate(catalog):
                 problems.append(f'{app}: value {key} needs a plain name and a value without spaces')
         data = spec.get('data')
         if data is not None:
-            if (set(data) != {'folder', 'from', 'into'} or not re.fullmatch(r'[A-Z][A-Za-z0-9 ]*', data['folder'])
-                    or data['into'].startswith('/') or '..' in data['into'].split('/')
-                    or not (data['from'] in DATA_INPUTS or (DROSS / data['from']).exists() or data['from'].startswith('desktop/target/'))):
+            valid_folder = re.fullmatch(r'[A-Z][A-Za-z0-9 ]*', data.get('folder', ''))
+            if (not valid_folder or (set(data) != {'folder'} and
+                    (set(data) != {'folder', 'from', 'into'} or data['into'].startswith('/') or '..' in data['into'].split('/')
+                     or not (data['from'] in DATA_INPUTS or (DROSS / data['from']).exists() or data['from'].startswith('desktop/target/'))))):
                 problems.append(f'{app}: data is {{ folder = Name, from = a repository path or {", ".join(DATA_INPUTS)}, into = a relative path }}')
         for reach in [spec.get('reach', []), *[o.get('reach', []) for o in spec.get('on', {}).values()]]:
             if 'folder' in reach and ('files' in reach or not data):
@@ -283,7 +284,7 @@ def tree_data(name, catalog=None):
     found = {}
     for entry in platform(name, catalog=catalog).entries:
         data = catalog['apps'][entry.id].get('data')
-        if not data or data['from'] in DATA_INPUTS:
+        if not data or 'from' not in data or data['from'] in DATA_INPUTS:
             continue
         source = DROSS / data['from']
         target = Path(data['folder']) / data['into']
@@ -304,7 +305,7 @@ def install_data(name, files, inputs, catalog=None):
     done = set()
     for entry in platform(name, catalog=catalog).entries:
         data = catalog['apps'][entry.id].get('data')
-        if not data or (data['folder'], data['into']) in done:
+        if not data or 'from' not in data or (data['folder'], data['into']) in done:
             continue
         done.add((data['folder'], data['into']))
         source = inputs.get(data['from']) if data['from'] in DATA_INPUTS else DROSS / data['from']

@@ -7,9 +7,10 @@ description = "Shows what the camera sees, on the toolkit"
 
 [features]
 # The program itself: native on dross, with the camera connection the launcher gives it.
-app = ["dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native", "dep:oscar-camera"]
+app = ["dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native", "dep:oscar-camera", "dep:oscar-image"]
 
 [dependencies]
+oscar-image = { path = "../image", features = ["save"], optional = true }
 oscar-ui = { path = "../ui" }
 oscar-intl = { path = "../intl" }
 oscar-text = { path = "../text" }

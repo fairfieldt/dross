@@ -262,6 +262,7 @@ impl Window {
             .map_err(|_| Error::InvalidArgs)?;
         sys::channel_write(self.channel, &packet, &[])
     }
+    pub fn id(&self) -> u32 { self.id }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }

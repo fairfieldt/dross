@@ -1,4 +1,5 @@
 use crate::{idle, read};
+mod capture;
 mod phone_credential;
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
@@ -1267,6 +1268,7 @@ fn run_common(
     let tray = b.handle("tray").filter(|channel| sys::channel_bind(*channel, notify, 1 << LAUNCHER_BIT).is_ok());
     server.set_clock_pressable(tray.is_some());
     let mut tray_gone = false;
+    let mut capture = capture::Capture::default();
     // settingsd's channel. Init holds it open across settingsd's runs; without it the defaults stay.
     let mut settings = b.handle("settings").filter(|channel| sys::channel_bind(*channel, notify, 1 << LAUNCHER_BIT).is_ok());
     let mut setting_refused = false;
@@ -1338,6 +1340,7 @@ fn run_common(
             thread.set_shape(server.cursor_state().0);
         }
         if let Some(channel) = launcher {
+            if server.take_screenshot_request() { capture.key(&server, channel); }
             if server.take_launcher_request() {
                 // A launcher that's behind misses a press rather than holding up the desktop.
                 let _ = sys::channel_write(channel, LAUNCHER_HOT_KEY, &[]);
@@ -1350,6 +1353,11 @@ fn run_common(
             for _ in 0..8 {
                 let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
                 match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                    Ok((8, 1)) if bytes[..4] == *b"SNAP" => {
+                        // SAFETY: the private launcher sent a fresh, uniquely owned reply endpoint.
+                        let reply = unsafe { dross_rt::owned::OwnedHandle::from_raw(handles[0]) };
+                        capture.request(&server, reply, u32::from_le_bytes(bytes[4..8].try_into().unwrap()));
+                    }
                     Ok((4, 0)) if bytes[..4] == *LAUNCHER_CLOSE_APPS => {
                         queue(&mut connections, server.request_close_apps());
                     }
@@ -1433,22 +1441,7 @@ fn run_common(
         if let Some((channel, 4)) = asked
             && bytes[..4] == *SCREENSHOT
         {
-            let (width, height) = server.dimensions();
-            if let Ok(mut scene) = Canvas::new(width, height) {
-                server.paint_reference(&mut scene);
-                let pixels = scene.pixels();
-                // SAFETY: a u32 slice read as the same memory's bytes.
-                let raw = unsafe { core::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) };
-                if let Some(memory) = memory_with(raw) {
-                    let mut answer = [0; 12];
-                    answer[..4].copy_from_slice(SCREENSHOT);
-                    answer[4..8].copy_from_slice(&width.to_le_bytes());
-                    answer[8..].copy_from_slice(&height.to_le_bytes());
-                    if sys::channel_write(channel, &answer, &[memory]).is_err() {
-                        let _ = sys::close(memory);
-                    }
-                }
-            }
+            if let Some(snapshot) = capture::Snapshot::take(&server) { snapshot.send(channel); }
         }
         if let Some(channel) = tray.filter(|_| !tray_gone) {
             let mut gone = false;
@@ -1794,6 +1787,7 @@ fn run_common(
                 Err(_) => settings = None,
             }
         }
+        capture.poll(&server);
         let first = server.is_dirty() && !presented;
         if render(&mut server, &mut display).is_err() {
             dross_rt::println!("windowd: a frame failed; ending");

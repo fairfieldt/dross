@@ -5,7 +5,11 @@ edition = "2024"
 license = "MIT"
 description = "PNG and JPEG files as pictures for the toolkit, decoded under limits"
 
+[features]
+save = ["dep:dross-rt"]
+
 [dependencies]
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
 oscar-ui = { path = "../ui" }
 # Nearly all pictures are PNG or JPEG.
 zune-core = { version = "0.5", default-features = false }

@@ -68,6 +68,8 @@ impl WindowBackend {
         Self::open_shared(self.window.connection(over)?, width, height, title, self.notify)
     }
 
+    pub fn window_id(&self) -> u32 { self.window.id() }
+
     pub fn waker(&self) -> Waker {
         Waker(self.notify)
     }

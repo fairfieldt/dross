@@ -6,3 +6,6 @@ busy = {{Another program is using the camera}}
 stopped = {{The camera stopped}}
 low_light = {{Low light}}
 flicker = {{Lights}}
+take_photo = {{Take Photo}}
+saved = {{Saved {$name} in Pictures}}
+save_failed = {{Couldn’t save photo}}

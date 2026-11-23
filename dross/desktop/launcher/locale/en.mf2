@@ -37,3 +37,4 @@ always-until-removed = {{Always Allow lasts until you remove it in Settings, Per
 allow-once = {{Allow Once}}
 allow-always = {{Always Allow}}
 dont-allow = {{Don't Allow}}
+take-screenshot = {{Save Screenshot to Pictures}}

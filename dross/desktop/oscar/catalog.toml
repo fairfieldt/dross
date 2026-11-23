@@ -158,8 +158,9 @@ name = "Camera"
 program = "oscar-camera-view"
 runs = "native"
 size = "640x400"
-reach = ["camera", "resources"]
-uses = { camera = "says there is no camera" }
+reach = ["folder", "camera", "resources"]
+data = { folder = "Pictures" }
+uses = { camera = "says there is no camera", files = "previews without saving photos" }
 
 [apps.doom]
 name = "Doom"

@@ -1453,6 +1453,7 @@ version = "0.1.0"
 dependencies = [
  "dross-rt",
  "oscar-camera",
+ "oscar-image",
  "oscar-intl",
  "oscar-msgc",
  "oscar-text",
@@ -1591,6 +1592,7 @@ dependencies = [
 name = "oscar-image"
 version = "0.1.0"
 dependencies = [
+ "dross-rt",
  "oscar-ui",
  "zune-core",
  "zune-jpeg",
@@ -1633,6 +1635,7 @@ dependencies = [
  "oscar-desktop",
  "oscar-desktop-native",
  "oscar-file-chooser",
+ "oscar-image",
  "oscar-intl",
  "oscar-msgc",
  "oscar-resources",

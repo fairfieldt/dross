@@ -20,6 +20,8 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+#[path = "oscar-launcher/capture.rs"]
+mod capture;
 #[path = "../../../native/src/session_spawn_native.rs"]
 mod spawn;
 use alloc::{format, string::String, vec::Vec};
@@ -311,7 +313,7 @@ const ENTRIES: &[Entry] = &[
         services: &[CAMERA, RESOURCES],
         helper: None,
         audio: false,
-        folder: None,
+        folder: Some("Pictures"),
     },
 ];
 /// The status a supervised app's supervisor ends with when the app lost its GPU or died of a fault
@@ -385,6 +387,7 @@ const TERMINAL: &str = "module/oscar-terminal";
 
 struct Desktop<'a> {
     pending_hot_key: bool,
+    pending_screenshot: bool,
     /// Commands tapped on Home, not yet started.
     pending_open: Vec<String>,
     /// The list Home was last told, so that it hears only of a change.
@@ -2060,11 +2063,13 @@ impl Desktop<'_> {
         let power = self.b.handle("power-menu");
         let actions = menu_actions(self.available.iter().filter(|app| !app.test).cloned(), power.is_some());
         let intl = Intl::new(&tags);
-        let programs: Vec<_> = actions.iter().map(|action| match action {
+        let mut programs: Vec<_> = actions.iter().map(|action| match action {
             MenuAction::App(app) => Program { command: app.command.clone(), name: app.name.clone() },
             MenuAction::Restart => Program { command: "restart".into(), name: intl.format(&m::restart()) },
             MenuAction::ShutDown => Program { command: "shut down".into(), name: intl.format(&m::shut_down()) },
         }).collect();
+        let screenshot = programs.len();
+        programs.push(Program { command: "screenshot".into(), name: intl.format(&m::take_screenshot()) });
         let power_indices = power.map(|_| [actions.len() - 2, actions.len() - 1]);
         let mut launcher = Launcher::build_menu(&mut ui, &programs, power_indices);
         if self.b.value("touch") == Some("1") {
@@ -2080,6 +2085,12 @@ impl Desktop<'_> {
                 event => match launcher.handle(&mut ui, event) {
                     Outcome::Stay => {}
                     Outcome::Dismiss => return Ok(None),
+                    Outcome::Launch(index) if index == screenshot => {
+                        let window = ui.backend().window_id();
+                        drop(ui);
+                        self.save_screenshot(window);
+                        return Ok(None);
+                    }
                     Outcome::Launch(index) => {
                         let (choice, question, request) = match &actions[index] {
                             MenuAction::App(app) => return Ok(Some(app.clone())),
@@ -2111,7 +2122,9 @@ impl Desktop<'_> {
 
     /// Takes in what the window server says unasked: the hot key, or a program tapped on Home.
     fn heard(&mut self, message: &[u8]) -> bool {
-        if message == LAUNCHER_HOT_KEY {
+        if message == b"SSKY" {
+            self.pending_screenshot = true;
+        } else if message == LAUNCHER_HOT_KEY {
             self.pending_hot_key = true;
         } else if let Some(count) = message.strip_prefix(LAUNCHER_SURFACES)
             && let Ok(count) = <[u8; 4]>::try_from(count)
@@ -2132,11 +2145,18 @@ impl Desktop<'_> {
         true
     }
 
+    fn save_screenshot(&mut self, hidden: u32) {
+        match self.screenshot(hidden) {
+            Ok(name) => println!("launcher: saved Pictures/{name}"),
+            Err(error) => println!("launcher: screenshot could not be saved: {error:?}"),
+        }
+    }
     fn hot_key_pressed(&mut self) -> bool {
         let mut bytes = [0u8; 256];
         while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
             self.heard(&bytes[..n]);
         }
+        if core::mem::take(&mut self.pending_screenshot) { self.save_screenshot(0); }
         core::mem::take(&mut self.pending_hot_key)
     }
 
@@ -2284,6 +2304,7 @@ fn main(bootstrap: Handle) -> i32 {
         .collect();
     let mut desktop = Desktop {
         pending_hot_key: false,
+        pending_screenshot: false,
         pending_open: Vec::new(),
         published: Vec::new(),
         window_surfaces: None,
