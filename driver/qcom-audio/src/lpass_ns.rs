@@ -383,3 +383,233 @@ mod tests {
         }
     }
 }
+
+/// Two IPCRTR clients on the one LPASS GLINK endpoint: the built-in controller's (instance 0) and
+/// the WCN's (instance 1). One `Endpoint`, one set of FIFO indices, one VERSION negotiation — the
+/// multiplexing is the local QRTR port each client sends from and receives on.
+///
+/// The ports are distinct (`0x1000 + instance`), and so are the QMI transaction ids: instance 0
+/// uses 1..=0x7f and instance 1 uses 0x80..=0xff, so a reply can never be taken for the other
+/// client's. A received packet is accepted only by the client whose port it is addressed to, and
+/// only when its source is that client's server, its transaction id is the one outstanding for the
+/// phase, its message id is that phase's, and its status is a success. Anything else — the other
+/// client's reply, a reply whose request has already been answered (expired), a foreign source — is
+/// refused and changes nothing.
+pub struct Mux {
+    ep: Endpoint,
+    frames: VecDeque<Vec<u8>>,
+    pending: VecDeque<Vec<u8>>,
+    requested: bool,
+    clients: [Client; 2],
+}
+
+/// One client of [`Mux`]: its instance, its local port, its own transaction ids, and the vote it is
+/// driving.
+#[derive(Clone, Copy, Debug)]
+pub struct Client {
+    pub instance: u8,
+    /// The local QRTR port this client sends from and is answered on.
+    pub port: u32,
+    pub server: Option<Address>,
+    pub packets: u32,
+    phase: Vote,
+    /// The request in flight: transaction id, message id, and the phase its answer moves to.
+    outstanding: Option<(u16, u16, Vote)>,
+    expires: u64,
+}
+
+impl Client {
+    const fn new(instance: u8) -> Self {
+        Client {
+            instance,
+            port: 0x1000 + instance as u32,
+            server: None,
+            packets: 0,
+            phase: Vote::Idle,
+            outstanding: None,
+            expires: 0,
+        }
+    }
+
+    /// The transaction ids this client may use: 1..=0x7f for instance 0, 0x80..=0xff for instance 1.
+    /// The two ranges do not overlap, so no answer can be taken for the other client's.
+    pub const fn tids(instance: u8) -> core::ops::RangeInclusive<u16> {
+        let (start, end) = if instance == 0 { (1u16, 0x7fu16) } else { (0x80, 0xff) };
+        start..=end
+    }
+
+    pub fn vote(&self) -> Vote {
+        self.phase
+    }
+
+    /// The request in flight, if any: its transaction id and message id.
+    pub fn outstanding(&self) -> Option<(u16, u16)> {
+        self.outstanding.map(|(tid, id, _)| (tid, id))
+    }
+}
+
+impl Mux {
+    pub fn new() -> Result<Self> {
+        let mut ep = Endpoint::new(LOCAL).map_err(|_| Error::Invalid)?;
+        let _ = ep.begin().map_err(|_| Error::Invalid)?;
+        Ok(Self {
+            ep,
+            frames: VecDeque::new(),
+            pending: VecDeque::new(),
+            requested: false,
+            clients: [Client::new(0), Client::new(1)],
+        })
+    }
+
+    pub fn client(&self, instance: u8) -> Option<&Client> {
+        self.clients.get(instance as usize)
+    }
+
+    /// The client's server, once the control-port discovery named it.
+    pub fn set_server(&mut self, instance: u8, server: Address) -> Result<()> {
+        self.clients.get_mut(instance as usize).ok_or(Error::Invalid)?.server = Some(server);
+        Ok(())
+    }
+
+    pub fn front(&self) -> Option<&[u8]> {
+        self.frames.front().map(Vec::as_slice)
+    }
+
+    pub fn published(&mut self) {
+        self.frames.pop_front();
+    }
+
+    pub fn remote(&self) -> Option<u16> {
+        self.ep.remote_id()
+    }
+
+    fn push(&mut self, b: Vec<u8>) -> Result<()> {
+        if self.frames.len() >= 64 || b.len() > 1040 {
+            return Err(Error::Busy);
+        }
+        self.frames.push_back(b);
+        Ok(())
+    }
+
+    fn pump(&mut self) -> Result<()> {
+        while let Some(b) = self.pending.front() {
+            match self.ep.send(b) {
+                Ok(frames) => {
+                    self.pending.pop_front();
+                    for f in frames {
+                        self.push(f)?
+                    }
+                }
+                Err(wcn3990::Error::Busy) => {
+                    if !self.requested {
+                        let f = self.ep.request_intent(b.len()).map_err(|_| Error::Busy)?;
+                        self.requested = true;
+                        self.push(f)?;
+                    }
+                    break;
+                }
+                Err(_) => return Err(Error::Malformed),
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends one client's next request: SELECT, then ACTIVE, then INACTIVE, with that client's own
+    /// transaction id and its own instance.
+    pub fn advance(&mut self, instance: u8, now: u64) -> Result<()> {
+        use Vote::*;
+        let client = self.clients.get_mut(instance as usize).ok_or(Error::Invalid)?;
+        let (phase, id, value) = match client.phase {
+            Idle => (Selecting, 0x20u16, u32::from(client.instance)),
+            Selected => (Enabling, 0x21u16, 2),
+            Active => (Disabling, 0x21u16, 1),
+            _ => return Err(Error::Busy),
+        };
+        if client.outstanding.is_some() {
+            return Err(Error::Busy);
+        }
+        let peer = client.server.ok_or(Error::Busy)?;
+        let tid = match client.outstanding {
+            Some(_) => return Err(Error::Busy),
+            None => Client::tids(client.instance).start() + client.packets as u16 % 0x7f,
+        };
+        let body = if id == 0x20 {
+            Channel::select_frame(client.instance, tid)?
+        } else {
+            let mut b = wcn3990::qmi::Builder::new(wcn3990::qmi::Kind::Request, tid, id);
+            b.field(1, &value.to_le_bytes()).map_err(|_| Error::Invalid)?;
+            b.finish()
+        };
+        let port = client.port;
+        let packet = Packet {
+            kind: 1,
+            source: Address { node: HOST, port },
+            destination: peer,
+            confirm_rx: false,
+            body: &body,
+        }
+        .encode()
+        .map_err(|_| Error::Malformed)?;
+        client.outstanding = Some((tid, id, phase_of(phase)));
+        client.phase = phase;
+        client.expires = now.checked_add(1_000_000).ok_or(Error::Timeout)?;
+        if self.pending.len() >= 8 {
+            return Err(Error::Busy);
+        }
+        self.pending.push_back(packet);
+        // The frame stays queued when the link is not up yet; the state is the client's either way.
+        let _ = self.pump();
+        Ok(())
+    }
+
+    pub fn time(&self, instance: u8, now: u64) -> Result<()> {
+        let client = self.clients.get(instance as usize).ok_or(Error::Invalid)?;
+        if matches!(client.phase, Vote::Selecting | Vote::Enabling | Vote::Disabling) && now >= client.expires {
+            Err(Error::Timeout)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Routes one received packet. Returns the instance whose client accepted it, or `None` when no
+    /// client did (a foreign port, the other client's reply, an expired or mismatched answer): such a
+    /// packet changes nothing.
+    pub fn route(&mut self, bytes: &[u8]) -> Result<Option<u8>> {
+        let p = Packet::parse(bytes).map_err(|_| Error::Malformed)?;
+        if p.kind != 1 {
+            return Ok(None);
+        }
+        let Some(index) = self.clients.iter().position(|c| c.port == p.destination.port) else {
+            return Ok(None);
+        };
+        let client = &mut self.clients[index];
+        client.packets = client.packets.saturating_add(1);
+        // The source must be this client's server, and the request it answers must still be the one
+        // outstanding.
+        if Some(p.source) != client.server {
+            return Err(Error::Malformed);
+        }
+        let Some((tid, id, next)) = client.outstanding else {
+            // Nothing is outstanding: an expired or repeated reply.
+            return Ok(None);
+        };
+        let m = wcn3990::qmi::Message::parse(p.body).map_err(|_| Error::Malformed)?;
+        if m.kind != wcn3990::qmi::Kind::Response || m.transaction != tid || m.id != id {
+            return Ok(None);
+        }
+        m.status().map_err(|_| Error::Readback)?;
+        client.outstanding = None;
+        client.phase = next;
+        Ok(Some(client.instance))
+    }
+}
+
+/// The phase a request's answer moves to.
+const fn phase_of(request: Vote) -> Vote {
+    match request {
+        Vote::Selecting => Vote::Selected,
+        Vote::Enabling => Vote::Active,
+        Vote::Disabling => Vote::Released,
+        other => other,
+    }
+}
