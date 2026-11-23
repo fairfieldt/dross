@@ -118,7 +118,7 @@ TAIL_MS = 11_000
 
 
 def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha=None, browser='', wifi_check=None,
-                  soak_minutes=30):
+                  soak_minutes=30, hardware_check=False):
     """init.conf for normal use, or with `probe_ms` for a test session that long under the probe watchdog: the one
     desktop graph (desktop/tools/desktop_graph.py) with the phone's devices (desktop/oscar/platforms/phone.toml).
     `browser` is the launcher's words for the browser's assets (browser_input.launcher_words)."""
@@ -142,14 +142,32 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
               'max_width': width // SCALE - 12, 'max_height': height // SCALE - 28,
               'bt_patch_bytes': BT_FIRMWARE['crbtfw21'][1], 'bt_nvm_bytes': BT_FIRMWARE['crnv21'][1],
               'wifi_check': wifi_check or '', 'soak_minutes': f' %minutes={soak_minutes}' if wifi_check == 'soak' else ''}
-    checks = {*(['wifi-check'] if wifi_check else []), *(['soak'] if wifi_check == 'soak' else [])}
+    checks = {*(['wifi-check'] if wifi_check else []), *(['soak'] if wifi_check == 'soak' else []),
+              *(['hardware-check'] if hardware_check else [])}
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     # Nothing is routed beyond the cable, so no Tailscale; Home opens on its own, so no %start.
     # Wi-Fi on every phone image (phone.toml's [features.wifi]): qcom-wland and the modem started at boot.
-    return desktop_graph.init_conf('phone', source_sha=source_sha or '0' * 40, fonts=fonts,
+    conf = desktop_graph.init_conf('phone', source_sha=source_sha or '0' * 40, fonts=fonts,
                                    resources=f'@module/{RESOURCES}=pack',
                                    features={'browser', 'wifi', *checks, *(['bluetooth'] if bluetooth else [])}, values=values,
-                                   start='', tailscale=False, launcher_extra=browser)
+                                   start='', tailscale=False, launcher_extra=browser, read_only=hardware_check)
+    if hardware_check:
+        # RAM qualification may read existing userdata. The graph neither
+        # formats it nor publishes a successful boot to the slot service.
+        lines = []
+        for line in conf.splitlines():
+            if line.startswith(('service boot-slots ', 'send bootgood ')):
+                continue
+            if line.startswith('service fsd '):
+                line = ' '.join(word for word in line.split() if not word.startswith('%format='))
+            if line.startswith('service '):
+                line = ' '.join(word for word in line.split() if not word.startswith('%shipped='))
+            if line.startswith('broker '):
+                line = ' '.join(word for word in line.split()
+                                if not word.startswith(('@bootslotview=', '%rules/boot-slots=')))
+            lines.append(line)
+        conf = '\n'.join(lines) + '\n'
+    return conf
 
 
 def sha(path):
@@ -194,6 +212,8 @@ def main():
     p.add_argument('--soak-minutes', type=int, default=30)
     p.add_argument('--probe', type=int, metavar='SESSION_MS',
                    help='a test image: the probe watchdog, a USB session this long (10000..600000), then a reboot')
+    p.add_argument('--hardware-check', action='store_true',
+                   help='RAM trial with a touch-driven button, slider and vibration check on read-only userdata')
     browser_input.add_arguments(p, 'aarch64')
     a = p.parse_args()
     browser_input.resolve(p, a, 'aarch64', program=False)
@@ -207,6 +227,8 @@ def main():
               if not any(grant[1].startswith(f'grant/{left}/') for left in a.without)}
     if a.probe is not None and not 10_000 <= a.probe <= 600_000:
         p.error('--probe must be 10000..600000: the kernel refuses a longer USB session')
+    if a.hardware_check and (a.probe is not None or a.fresh_disk):
+        p.error('--hardware-check uses normal deadlines and preserves the existing disk')
     out, record = a.out.resolve(), a.record.resolve()
     if out.exists() or record.exists():
         p.error('fresh --out and --record required; never replace an artifact that was booted')
@@ -242,7 +264,7 @@ def main():
             if (out / name).stat().st_size != length or sha(out / name) != digest:
                 p.error(f'{path} in {a.bluetooth} is not the pinned file')
     (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth), a.fresh_disk, a.source_sha if hasattr(a, 'source_sha') else None,
-                                                  browser_input.launcher_words(), a.wifi_check, a.soak_minutes))
+                                                  browser_input.launcher_words(), a.wifi_check, a.soak_minutes, a.hardware_check))
     commands = []
     env = dict(os.environ, CARGO_NET_OFFLINE='true')
     began = time.time_ns()
@@ -266,7 +288,8 @@ def main():
         import stage_unix
         stage_unix.stage(unix, out, inputs['authorized-key'])
         run([*cargo, '-p', 'ufsd', '--features', 'native', '--bin', 'ufsd', '--target-dir', str(user)])
-        run([*cargo, '-p', 'boot-slots', '--features', 'native', '--bin', 'boot-slots', '--target-dir', str(user)])
+        if not a.hardware_check:
+            run([*cargo, '-p', 'boot-slots', '--features', 'native', '--bin', 'boot-slots', '--target-dir', str(user)])
         run([*cargo, '-p', 'phone-modemd', '--features', 'native', '--bin', 'phone-modemd', '--target-dir', str(user)])
         run([*cargo, '-p', 'modemd', '--features', 'native', '--bin', 'modemd', '--target-dir', str(user)])
         run([*cargo, '-p', 'qcom-wland', '--features', 'native', '--bin', 'qcom-wland', '--target-dir', str(user)])
@@ -297,6 +320,10 @@ def main():
         for name in CARGO_APPS:
             run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', 'desktop/Cargo.toml',
                  '--target-dir', str(desktop), *RECIPES[name][0]], **BUILD_ENV)
+        if a.hardware_check:
+            run([*cargo, '--manifest-path', 'desktop/Cargo.toml', '--target-dir', str(desktop),
+                 '-p', 'oscar-ui-native', '--features', 'phone-check', '--bin', 'oscar-phone-check'])
+            checks.append(module(desktop / 'aarch64-unknown-none/release/oscar-phone-check', 'oscar-phone-check'))
         run([*cargo, '--manifest-path', 'user/qcom-pmic/Cargo.toml', '--features', 'native', '--bin', 'spmid',
              '--target-dir', str(out / 'cargo-spmid')])
         run([*cargo, '--manifest-path', 'user/phone-buttonsd/Cargo.toml', '--target-dir', str(out / 'cargo-buttonsd')])
@@ -319,7 +346,7 @@ def main():
                    *([module(out / 'cargo-btd/aarch64-unknown-none/release/phone-btd', 'btd'),
                       *[f'{name}={out / name}' for name in BT_FIRMWARE]] if a.bluetooth else []),
                    module(user / 'aarch64-unknown-none/release/ufsd', 'ufsd'),
-                   module(user / 'aarch64-unknown-none/release/boot-slots', 'boot-slots'),
+                   *([module(user / 'aarch64-unknown-none/release/boot-slots', 'boot-slots')] if not a.hardware_check else []),
                    module(user / 'aarch64-unknown-none/release/phone-modemd', 'phone-modemd'),
                    module(user / 'aarch64-unknown-none/release/modemd', 'modemd'),
                    module(user / 'aarch64-unknown-none/release/qcom-wland', 'qcom-wland'), *checks,
@@ -335,7 +362,8 @@ def main():
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
-             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'ufsd.elf', 'boot-slots.elf', 'phone-modemd.elf', 'modemd.elf',
+             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'ufsd.elf', 'phone-modemd.elf', 'modemd.elf',
+             *(['oscar-phone-check.elf'] if a.hardware_check else ['boot-slots.elf']),
              'qcom-wland.elf', 'bdwlan.bundle', 'spmid.elf', 'phone-buttonsd.elf', 'phone-vibrad.elf',
              'tcp6-relay.elf', 'fsd.elf', 'powerd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
              *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else [])]
@@ -344,7 +372,8 @@ def main():
         and git('status', '--porcelain') == '',
         'time_started_ns': began, 'time_finished_ns': time.time_ns(),
         'mode': ('normal use: no session and no end' if a.probe is None else f'probe: USB session of {a.probe} ms')
-                + ('; fresh disk: userdata cleared and formatted at every boot' if a.fresh_disk else ''),
+                + ('; fresh disk: userdata cleared and formatted at every boot' if a.fresh_disk else '')
+                + ('; hardware check: read-only userdata' if a.hardware_check else ''),
         'panel': PANEL[board], 'scale': SCALE, 'config': (out / 'input.conf').read_text(),
         'inputs': {k: {'path': str(f), 'bytes': f.stat().st_size, 'sha256': sha(f)} for k, f in inputs.items()},
         'fonts': {name: sha(ROOT / 'desktop/fonts' / name) for name in FONTS},
@@ -370,11 +399,15 @@ def main():
                     'A USB session feeds the probe watchdog while a host drives the bus; reboot at the end. ')
                  + ('btd with power profile 8, serving bluetooth/control with Bluetooth off until Settings asks. '
                     if a.bluetooth else '')
-                 + 'The phone\'s userdata partition (LUN 0, the last partition, whole) as the disk for people\'s files '
-                 'and shipped programs, served by ufsd: READ(10), WRITE(10) and SYNCHRONIZE CACHE inside its GPT '
-                 'extent only. The first time, Android\'s f2fs or ext4 there has its first 16 blocks zeroed, and fsd '
-                 "formats it. Elsewhere UFS is read only but for boot_<slot>'s successful bit on LUN 4: the GPT, the "
-                 'modem partition and the NV snapshot. No GPU.',
+                 + ('Phone hardware check observes the input worker and uses the scoped vibration service. '
+                    'Userdata is read-only and the graph does not mark the slot successful. '
+                    if a.hardware_check else
+                    'The phone\'s userdata partition (LUN 0, the last partition, whole) as the disk for people\'s files '
+                    'and shipped programs, served by ufsd: READ(10), WRITE(10) and SYNCHRONIZE CACHE inside its GPT '
+                    'extent only. The first time, Android\'s f2fs or ext4 there has its first 16 blocks zeroed, and fsd '
+                    "formats it. Elsewhere UFS is read only but for boot_<slot>'s successful bit on LUN 4: the GPT, the "
+                    'modem partition and the NV snapshot. ')
+                 + 'No GPU.',
         'without': a.without,
         'unverified': ['the cutout estimate']
         + (['the deadline guard on the phone: touch, keys and battery reads for minutes with the cable out',

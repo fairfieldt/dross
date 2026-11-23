@@ -31,6 +31,24 @@ boots. The init console on the display shows the checker verdict.
 
 ## Vibration, buttons and battery
 
+For attended checks on a phone with installed Dross, build the Oscar window
+from `dross/` with the same stock tree, mainline tree and board data:
+
+```sh
+python3 phone/shell_image.py --stock "$STOCK" --mainline "$MAINLINE" \
+  --board-dir "$INPUTS/$BOARD-board" --hardware-check \
+  --out "$EVIDENCE/$BOARD-hardware-check" --record "$EVIDENCE/$BOARD-hardware-check.json"
+```
+
+RAM-boot it with the same serial-specific runner. The image mounts the
+existing filesystem read-only and starts the **Phone hardware check** window.
+Tap **Start button check** and press and release each key. Tap **Start slider
+check** and move through all three positions. Tap **Vibrate** and confirm
+whether you felt the pulse. The owner sends the same input records to the
+seat and to this window. Each pulse reports the actuator's stop readback
+over the USB log. Use the finite fixtures below for register and interrupt
+counts. Restore the installed image with a normal restart.
+
 1. In `inventory`, check the EE 0 arbiter version and APIDs for PON, GPIO5/6 and haptics. Record the PON
    reset registers. In `vibra`, feel three distinct pulses and record `DONE PASS`, with the module enable
    and play registers zero and no busy or short-circuit bits after each pulse.
