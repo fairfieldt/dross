@@ -1177,8 +1177,10 @@ fn take_ends(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> Args
             }
         } else if let Some((chan, name)) = a.strip_prefix('@').and_then(|r| r.split_once('=')) {
             if chan == "boot-log" {
+                // Service templates retain a duplicable copy across launches.
+                // Duplication never grants write access to the System object.
                 if let Some(log) = b.handle("resource/system")
-                    .and_then(|h| sys::dup(h, rights::READ | rights::TRANSFER).ok())
+                    .and_then(|h| sys::dup(h, rights::READ | rights::DUPLICATE | rights::TRANSFER).ok())
                 {
                     args.handles.push((name.into(), log));
                 }
