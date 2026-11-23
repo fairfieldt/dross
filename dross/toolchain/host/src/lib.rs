@@ -194,6 +194,14 @@ extern "C" fn dross_host_thread_start(
     arg: usize,
     stack: usize,
 ) -> u32 {
+    u32::try_from(dross_host_thread_try_start(entry, arg, stack)).unwrap_or(0)
+}
+#[unsafe(no_mangle)]
+extern "C" fn dross_host_thread_try_start(
+    entry: extern "C" fn(usize),
+    arg: usize,
+    stack: usize,
+) -> i64 {
     dross_rt::thread::spawn_with(
         dross_rt::thread::Options {
             cpu: dross_rt::thread::ANY_CPU,
@@ -204,7 +212,7 @@ extern "C" fn dross_host_thread_start(
             dross_host_tls_cleanup();
         },
     )
-    .map_or(0, |thread| thread.detach().0)
+    .map_or_else(|error| error as i64, |thread| i64::from(thread.detach().0))
 }
 #[unsafe(no_mangle)]
 extern "C" fn dross_host_thread_join(handle: u32) {

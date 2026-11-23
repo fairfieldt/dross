@@ -12,13 +12,16 @@ impl Thread {
             let init = unsafe { Box::from_raw(arg as *mut ThreadInit) };
             init.init()();
         }
+        // The kernel takes whole 4 KiB stack pages. Builder accepts a byte count.
+        let stack = stack.max(4096).checked_next_multiple_of(4096)
+            .ok_or(io::ErrorKind::InvalidInput)?;
         let arg = Box::into_raw(init);
-        let handle = unsafe { pal::dross_host_thread_start(run, arg as usize, stack) };
-        if handle == 0 {
+        let handle = unsafe { pal::dross_host_thread_try_start(run, arg as usize, stack) };
+        if handle < 0 {
             drop(unsafe { Box::from_raw(arg) });
-            Err(io::ErrorKind::OutOfMemory.into())
+            Err(crate::sys::pipe::error(handle as i32))
         } else {
-            Ok(Self(handle))
+            Ok(Self(handle as u32))
         }
     }
     pub fn join(self) {

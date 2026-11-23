@@ -293,6 +293,12 @@ fn main() {
     let before_epoch = std::time::UNIX_EPOCH - tick;
     assert_eq!(before_epoch + tick, std::time::UNIX_EPOCH);
     assert_eq!(before_epoch.duration_since(std::time::UNIX_EPOCH).unwrap_err().duration(), tick);
+    thread::Builder::new().stack_size(128 * 1024 + 1)
+        .spawn(|| ()).unwrap().join().unwrap();
+    assert_eq!(
+        thread::Builder::new().stack_size(17 << 20).spawn(|| ()).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
     pipes::check();
     udp();
     if dross_host::has_wall_clock() {
