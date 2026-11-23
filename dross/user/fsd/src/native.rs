@@ -682,8 +682,22 @@ impl Objects {
                 list.extend_from_slice(path.as_bytes());
                 done(mount_op(&list, readonly, mapped)?)
             }
-            directory_ops::INFO => {
-                let (path, mode) = self.directories[at].resolve(request)?;
+            schema::FILES_READ_LINK => {
+                let (path, mode) = self.directories[at].resolve_leaf(request, true)?;
+                if mode.ok_or(code::NOT_FOUND)? & S_IFMT != S_IFLNK {
+                    return Err(code::INVALID);
+                }
+                let mut target = alloc::vec![0; 4097];
+                let mut size = 0;
+                super::check(unsafe {
+                    lwext4::oscar_readlink(path.as_ptr(), target.as_mut_ptr().cast(), target.len(), &mut size)
+                }).map_err(wire_code)?;
+                if size >= target.len() { return Err(code::LIMIT); }
+                target.truncate(size);
+                done(target)
+            }
+            directory_ops::INFO | schema::FILES_LINK_INFO => {
+                let (path, mode) = self.directories[at].resolve_leaf(request, ordinal == schema::FILES_LINK_INFO)?;
                 mode.ok_or(code::NOT_FOUND)?;
                 let mut info = 15u32.to_le_bytes().to_vec();
                 info.extend_from_slice(path.as_bytes());
@@ -1000,6 +1014,7 @@ impl Objects {
                         if !matches!(
                             ordinal,
                             directory_ops::LIST | directory_ops::INFO | directory_ops::SYNC
+                                | schema::FILES_LINK_INFO | schema::FILES_READ_LINK
                         ) {
                             changed();
                         }
@@ -1084,7 +1099,8 @@ impl Objects {
                         if ordinal == file_ops::SYNC && self.close_error != 0 {
                             result = Err(wire_code(self.close_error));
                         }
-                        if matches!(ordinal, file_ops::WRITE | file_ops::APPEND | file_ops::TRUNCATE) {
+                        if matches!(ordinal, file_ops::WRITE | file_ops::APPEND | file_ops::TRUNCATE
+                            | file_ops::SET_PERMISSIONS | schema::FILE_SET_TIMES) {
                             changed();
                         }
                         reply(channel, schema::PROTOCOL_FILE, ordinal, id, result)

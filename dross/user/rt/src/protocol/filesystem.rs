@@ -336,6 +336,14 @@ impl Directory {
         )
     }
 
+    pub fn read_link(&mut self, path: &str, deadline: Deadline) -> Result<Vec<u8>, FileError> {
+        self.call(super::schema::FILES_READ_LINK, &[path.as_bytes()], deadline).map(|(target, _)| target)
+    }
+
+    pub fn link_info(&mut self, path: &str, deadline: Deadline) -> Result<Info, FileError> {
+        Info::decode(&self.call(super::schema::FILES_LINK_INFO, &[path.as_bytes()], deadline)?.0)
+    }
+
     pub fn create_directory(&mut self, path: &str, deadline: Deadline) -> Result<(), FileError> {
         self.call(
             directory_ops::CREATE_DIRECTORY,

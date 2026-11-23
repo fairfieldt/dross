@@ -29,6 +29,7 @@ unsafe extern "C" {
         to_len: usize,
         out: *mut u64,
     ) -> i32;
+    fn dross_host_readlink(path: *const u8, len: usize, out: *mut u8, capacity: usize) -> isize;
     fn dross_host_readdir(
         path: *const u8,
         len: usize,
@@ -424,7 +425,7 @@ pub fn stat(path: &Path) -> io::Result<FileAttr> {
     Ok(FileAttr(path_op(5, path, Path::new(""))?))
 }
 pub fn lstat(path: &Path) -> io::Result<FileAttr> {
-    stat(path)
+    Ok(FileAttr(path_op(7, path, Path::new(""))?))
 }
 pub fn unlink(path: &Path) -> io::Result<()> {
     if stat(path)?.file_type().is_dir() {
@@ -464,8 +465,14 @@ pub fn set_times(path: &Path, times: FileTimes) -> io::Result<()> {
 pub fn set_times_nofollow(path: &Path, times: FileTimes) -> io::Result<()> {
     set_times(path, times)
 }
-pub fn readlink(_: &Path) -> io::Result<PathBuf> {
-    unsupported()
+pub fn readlink(path: &Path) -> io::Result<PathBuf> {
+    let path = native_path(path)?;
+    let mut bytes = vec![0; 4096];
+    let size = count(unsafe {
+        dross_host_readlink(path.as_ptr(), path.len(), bytes.as_mut_ptr(), bytes.len())
+    })?;
+    bytes.truncate(size);
+    Ok(PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(bytes) }))
 }
 pub fn symlink(_: &Path, _: &Path) -> io::Result<()> {
     unsupported()

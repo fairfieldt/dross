@@ -377,7 +377,7 @@ unsafe extern "C" fn dross_host_path_op(
         if let Some(found) = picked(path) {
             let (file, _) = found?;
             return match op {
-                0 | 5 => file.lock().info(deadline()).map(|value| unsafe { info(out, value, op == 5) }).map_err(error),
+                0 | 5 | 7 => file.lock().info(deadline()).map(|value| unsafe { info(out, value, op != 0) }).map_err(error),
                 _ => Err(3),
             };
         }
@@ -393,10 +393,26 @@ unsafe extern "C" fn dross_host_path_op(
             3 => root.rename(path, to, deadline()),
             4 => root.remove_tree(path, deadline()),
             6 => root.hard_link(path, to, deadline()),
+            7 => root.link_info(path, deadline()).map(|value| unsafe { info(out, value, true) }),
             _ => Err(FileError::Invalid),
         })
     })();
     result.err().unwrap_or(0)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_readlink(path: *const u8, len: usize, out: *mut u8, capacity: usize) -> isize {
+    let result = (|| {
+        let path = unsafe { text(path, len) }?;
+        if let Some(found) = picked(path) {
+            found?;
+            return Err(8); // A picked endpoint is an opened file.
+        }
+        let target = root(|root| root.read_link(path, deadline()))?;
+        if target.len() > capacity { return Err(8); }
+        unsafe { core::ptr::copy_nonoverlapping(target.as_ptr(), out, target.len()) };
+        Ok(target.len() as isize)
+    })();
+    result.unwrap_or_else(|code| -(code as isize))
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn dross_host_readdir(
