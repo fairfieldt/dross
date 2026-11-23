@@ -146,11 +146,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pmi8998-battery"
+version = "0.1.0"
+
+[[package]]
 name = "powerd"
 version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "pmi8998-battery",
 ]
 
 [[package]]
