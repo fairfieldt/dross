@@ -529,7 +529,7 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
 /// handle is already gone even if hardware failed; never restore uncertainty.
 pub(crate) fn close_handle(p:&Arc<Process>,h:u32)->R{
     let e={let mut table=p.handles.lock();table.remove(h)?};
-    let cutoff=crate::platform::audio_cutoff_handle_closed(p,h,&e);
+    let cutoff=crate::platform::owner::handle_closed(p,h,&e);
     crate::platform::sio_admac_deny_handle_closed(p,h,&e);
     crate::platform::pmgr_handle_closed(p,h,&e);
     crate::platform::pcie_cold_deny_handle_closed(p,h,&e);
@@ -580,7 +580,10 @@ fn audio_cutoff(p:&Arc<Process>,a:[u64;6])->R{
     }else{
         if a[3]!=0||a[4]!=0{return Err(Error::InvalidArgs)}None
     };
-    if !matches!(a[1],op::CLAIM|op::BEGIN_MUTED_INIT|op::RENEW|op::REVOKE|op::LOW_CHECK|op::FIXTURE_RUN|op::FIXTURE_ARM_HIGH_CLOSE|op::FIXTURE_REPORT_HIGH_CLOSE){return Err(Error::InvalidArgs)}
+    let supported = matches!(a[1], op::CLAIM | op::BEGIN_MUTED_INIT | op::RENEW | op::REVOKE | op::LOW_CHECK
+        | op::FIXTURE_RUN | op::FIXTURE_ARM_HIGH_CLOSE | op::FIXTURE_REPORT_HIGH_CLOSE);
+    let fixture_exit = cfg!(feature = "audio-cutoff-fixture") && a[1] == op::FIXTURE_REPORT_EXIT;
+    if !supported && !fixture_exit { return Err(Error::InvalidArgs); }
     crate::platform::audio_cutoff_request(p,h,a[1],a[2],feedback)
 }
 // Two calls given one number would otherwise only be a warning, and one of them would quietly stop working.
@@ -1442,9 +1445,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 let boot = t
                     .get(u32::try_from(a[4]).map_err(|_| Error::BadHandle)?)?
                     .clone();
-                if boot.rights & rights::TRANSFER == 0 {
-                    return Err(Error::AccessDenied);
-                }
+                boot.check_transfer()?;
                 child.handles.lock().insert(boot)?;
                 t.remove(a[4] as u32)?;
             }
@@ -1655,10 +1656,6 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     Some(get_obj!(t, endpoint_handle as u32, Channel, rights::READ | rights::WRITE)?)
                 };
                 let boot = if boot_handle != 0 {
-                    let e = t.get(boot_handle as u32)?;
-                    if e.rights & rights::TRANSFER == 0 {
-                        return Err(Error::AccessDenied);
-                    }
                     Some(t.reserve_transfer(boot_handle as u32)?)
                 } else {
                     None
@@ -1759,8 +1756,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let mut t = p.handles.lock();
             let handles = {
                 for (i, &h) in hs.iter().enumerate() {
-                    let e = t.get(h)?;
-                    if e.rights & rights::TRANSFER == 0 || hs[..i].contains(&h) {
+                    t.get(h)?.check_transfer()?;
+                    if hs[..i].contains(&h) {
                         return Err(Error::AccessDenied);
                     }
                 }
@@ -2283,9 +2280,6 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     }
                 )?;
                 let boot = if a[5] != 0 {
-                    if t.get(a[5] as u32)?.rights & rights::TRANSFER == 0 {
-                        return Err(Error::AccessDenied);
-                    }
                     Some(t.reserve_transfer(a[5] as u32)?)
                 } else {
                     None

@@ -84,10 +84,10 @@ fn main(boot: Handle) -> i32 {
     );
     let low = d.handle("cutoff-low").unwrap();
     if fixture {
-        assert_eq!(d.handles.len(), 4);
+        assert_eq!(d.handles.len(), 5);
         // The shared RAM fixture also contains unused test capabilities. This
         // program closes them before CLAIM; it never claims/calls their APIs.
-        for name in ["cutoff-owner", "cutoff-close-owner", "fixture-progress"] {
+        for name in ["cutoff-owner", "cutoff-close-owner", "cutoff-exit-owner", "fixture-progress"] {
             let extra = d.handle(name).expect("exact RAM fixture capsule");
             assert_ne!(extra, low);
             sys::close(extra).unwrap();

@@ -67,7 +67,7 @@ def main():
         image = work / 'kernel.Image'
         run('kernel-image', [sys.executable, ROOT / 'dross/aarch64/image.py', work / 'cargo/aarch64-unknown-none-softfloat/release/dross', image])
         conf = work / 'init.conf'
-        conf.write_text('native-check audio-cutoff-cpucheck 0 @hardware/audio-cutoff-fixture=descriptor %cpu=0\nreboot\n')
+        conf.write_text('native-check audio-cutoff-cpucheck 0 @hardware/audio-cutoff-fixture=descriptor @module/audio-cutoff-cpucheck=image %cpu=0\nreboot\n')
         bundle = work / 'modules.bundle'
         run('pack', [sys.executable, ROOT / 'dross/rv64/pack.py', bundle,
                      'init=' + str(init), 'audio-cutoff-cpucheck=' + str(client), 'init.conf=' + str(conf)])
@@ -76,6 +76,7 @@ def main():
         checks = {
             'actual_wrappers': 'actual capability/close/death wrappers 12 cases PASS; RAM only' in text,
             'actual_remote_close_during_high': 'remote actual HANDLE_CLOSE during RAM high repaired low and discarded receipt PASS' in text,
+            'actual_transfer_and_thread_exit': 'preclaim transfer, peer-close rollback, bound transfer refusal and final thread cutoff PASS' in text,
             'actual_syscall_and_timer': 'actual SVC117 + resource/close/death admission + remote high-close race + CPU0 generic-timer expiry PASS; RAM only' in text,
             'low_receipts': all(('AUDIO CUTOFF LOW: ' + tag) in text for tag in ('idle', 'vm16MiB', 'handles512')),
             'normal_exit': 'audio-cutoff-cpucheck exited with Ok(0)' in text,

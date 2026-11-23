@@ -216,7 +216,7 @@ impl<A: LowActuator> Controller<A> {
             let claim = self.admission.begin_claim(key).map_err(map_error)?;
             // Authority can move to its owner; claim makes this exact slot
             // nontransferable and unduplicable. No MAP/DMA/IRQ rights exist.
-            e.rights &= !(rights::TRANSFER | rights::DUPLICATE);
+            e.bind_owner();
             let mut bound = self.binding.lock();
             debug_assert!(bound.is_none());
             *bound = Some(Binding {

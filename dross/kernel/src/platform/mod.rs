@@ -1,5 +1,6 @@
 //! Execution mechanisms supplied by the selected board/firmware backend.
 pub(crate) mod device_timestamp;
+pub(crate) mod owner;
 
 /// Cache maintenance is privileged on AArch64. The caller first validates an
 /// owned RAM object/range; no user VA or physical-address operand reaches here.
@@ -156,15 +157,6 @@ pub(crate) fn audio_cutoff_query(p:&alloc::sync::Arc<crate::process::Process>,h:
     #[cfg(target_arch="aarch64")] return crate::board::audio_cutoff::query(p,h,epoch);
     #[cfg(not(target_arch="aarch64"))] {let _=(p,h,epoch);Err(dross_abi::Error::NotSupported)}
 }
-pub(crate) fn audio_cutoff_handle_closed(p:&crate::process::Process,h:u32,e:&crate::object::Entry)->Result<(),dross_abi::Error>{
-    #[cfg(target_arch="aarch64")] return crate::board::audio_cutoff::handle_closed(p,h,e);
-    #[cfg(not(target_arch="aarch64"))] {let _=(p,h,e);Ok(())}
-}
-pub(crate) fn audio_cutoff_process_dying(p:&crate::process::Process){
-    #[cfg(target_arch="aarch64")] crate::board::audio_cutoff::process_dying(p);
-    #[cfg(not(target_arch="aarch64"))] let _=p;
-}
-
 /// A process with no threads left: platform authority it held is released after a proof (DRIVER-RESTART.md section 3).
 pub(crate) fn process_gone(p:&crate::process::Process){
     #[cfg(target_arch="aarch64")] crate::iommu::process_gone(p);
