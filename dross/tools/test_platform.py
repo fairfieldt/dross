@@ -320,6 +320,31 @@ class InstalledTargets(unittest.TestCase):
         self.assertFalse(json.loads((out/'result.json').read_text())['safe_to_release'])
         self.assertEqual(installer.install.call_args.kwargs['loader_root'], '/storage/dross-build/loaders')
 
+    def test_dry_run_checks_the_deck_without_the_deck(self):
+        sys.path.insert(0, str(HERE.parent/'stability'))
+        from test_deck_install import boot_target
+        boot = boot_target()
+        info = {'path': 'voyage.tdf.sh:/b/x/DROSS.EFI', 'size': 1 << 26, 'sha256': '2'*64}
+        said = []
+        import run_manifest
+        with mock.patch.object(run_manifest, 'artifact_info', return_value=info), \
+                mock.patch.object(platform, 'controller_input', return_value=boot), \
+                mock.patch.dict(platform.CONFIG['inputs']['deck-boot-target']['files'], {'boot.return': boot['policy_sha256']}), \
+                mock.patch.object(platform, 'say', side_effect=said.append), \
+                mock.patch.object(platform, 'gpuq', side_effect=AssertionError('no lease in a dry run')), \
+                mock.patch.object(platform.subprocess, 'Popen', side_effect=AssertionError('nothing starts')):
+            platform.dry_run('deck', 'install')
+            platform.dry_run('deck', 'run', 600)
+            self.assertTrue(any('EFI/DROSS/SD-PRODUCTION.EFI' in line for line in said))
+            self.assertTrue(any('deck_boot_target.py' in line and '--hold-seconds 600' in line for line in said))
+            # A build whose image changed on the builder, or a boot target for another boot.return, stops it.
+            with mock.patch.object(run_manifest, 'artifact_info', return_value={**info, 'sha256': '3'*64}), \
+                    self.assertRaises(SystemExit):
+                platform.dry_run('deck', 'install')
+            with mock.patch.dict(platform.CONFIG['inputs']['deck-boot-target']['files'], {'boot.return': '4'*64}), \
+                    self.assertRaises(SystemExit):
+                platform.dry_run('deck', 'install')
+
     def test_controller_input_comes_from_the_builder_store_by_hash(self):
         data = b'{"format": "dross-boot-target-v1"}'
         digest = hashlib.sha256(data).hexdigest()

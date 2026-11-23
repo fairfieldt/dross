@@ -300,6 +300,47 @@ def hallow_tools(chainloading=False):
     return tools
 
 
+def dry_run(name, command, seconds=43200):
+    """`install|run TARGET --dry-run` for the installed x86 targets: every check that needs neither the machine nor
+    its lease. The build is on its builder with the hash recorded; the Deck's boot target reproduces the boot.return its
+    image carries, names the card's ESP and makes a session config deck_boot_target.py accepts; the programs install
+    would send to SteamOS compile. Prints what the command would then run."""
+    t = target_config(name)
+    if t['install'] not in ('indite-grub', 'deck-sd'):
+        raise SystemExit(f'{name}: --dry-run is for the targets that install an image (indite, deck)')
+    sys.path.insert(0, str(STABILITY))
+    import run_manifest
+    built = last_build(name)
+    image = built['image']['artifacts']['DROSS.EFI']
+    found = run_manifest.artifact_info(built['directory']+'/DROSS.EFI')
+    if found['sha256'] != image['sha256'] or found['size'] != image['bytes']:
+        raise SystemExit(f'{name}: {found["path"]} is not the image the build recorded')
+    say(f'{name}: build {built["source"][:12]}: {found["path"]} ({found["size"]} bytes, SHA-256 {found["sha256"][:16]}…)')
+    if name == 'deck':
+        import deck_boot_target, deck_install
+        boot = controller_input(name, 'deck-boot-target', 'boot-target.json')
+        if boot['policy_sha256'] != CONFIG['inputs']['deck-boot-target']['files']['boot.return']:
+            raise SystemExit('deck: boot-target.json is not the boot target of the boot.return the image carries')
+        config = dict(boot, native_source_commit=built['source'], installed_efi_sha256=image['sha256'])
+        deck_boot_target.validate_config(config)
+        for body, writable in ((deck_install.BACKUP, False), (deck_install.REPLACE, True)):
+            compile('NEW_SIZE=0\nNEW_SHA=""\nOLD_SHA=None\n'+deck_install.program(boot, body, writable), 'remote', 'exec')
+        say(f'deck: boot target {boot["token"]}: Dross entry {boot["dross_entry"]} (made only for a session), return to '
+            f'{boot["steamos_entry"]}; the image goes to the card\'s ESP at {deck_boot_target.media_target(boot)}')
+    if command == 'install':
+        say(f'{name}: would take gpuq --on {name}, then run inside it: {sys.executable} {Path(__file__).resolve()} '
+            f'_install {name} {STATE/name/"installs"/"STAMP"}')
+    else:
+        installed = installed_record(name) or {}
+        if installed.get('source') != built['source']:
+            say(f'{name}: the last build is not installed yet; run would refuse until: cargo xtask install {name}')
+            installed = {'receipt': str(STATE/name/'installs/STAMP/receipt.json'),
+                         'config': str(STATE/name/'installs/STAMP/boot-config.json')}
+        out = session_dir(name)/'STAMP'
+        say(f'{name}: would run, detached: {shlex.join(map(str, run_command(name, t, installed, seconds, out)))}')
+        say(f'{name}: and wait for {out/SESSION_FILES[t["run"]][0]}; stop touches {out}/STOP')
+
+
 def install(name):
     t = target_config(name)
     built = last_build(name)
@@ -586,8 +627,10 @@ def main(argv):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
     p = commands.add_parser('build'); p.add_argument('target'); p.add_argument('--source', default='HEAD')
-    commands.add_parser('install').add_argument('target')
+    p = commands.add_parser('install'); p.add_argument('target')
+    p.add_argument('--dry-run', action='store_true', help='indite, deck: check all that needs no machine; change nothing')
     p = commands.add_parser('run'); p.add_argument('target'); p.add_argument('--seconds', type=int, default=43200)
+    p.add_argument('--dry-run', action='store_true', help='indite, deck: check all that needs no machine; start nothing')
     commands.add_parser('stop').add_argument('target')
     commands.add_parser('status').add_argument('target', nargs='?')
     for hidden in ('_checkout', '_build'):
@@ -595,6 +638,7 @@ def main(argv):
     p = commands.add_parser('_install'); p.add_argument('target'); p.add_argument('out')
     args = parser.parse_args(argv)
     if args.command == 'build': build(args.target, args.source)
+    elif args.command in ('install', 'run') and args.dry_run: dry_run(args.target, args.command, getattr(args, 'seconds', 43200))
     elif args.command == 'install': install(args.target)
     elif args.command == 'run': run_target(args.target, args.seconds)
     elif args.command == 'stop': stop(args.target)

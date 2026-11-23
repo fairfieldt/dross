@@ -412,6 +412,14 @@ def worker(cfg,target,out,hold_seconds,receipt_path=None):
         for signum,handler in handlers.items():signal.signal(signum,handler)
 
 
+def validate_config(cfg):
+    """A session's config: the frozen boot target, the commit and the hash of the image installed on the card."""
+    if cfg.get('format')!='dross-boot-target-v1' or not re.fullmatch('[0-9a-f]{40}',cfg.get('native_source_commit','')):raise ValueError('invalid prepared config')
+    _,expected=freeze({'raw_base64':cfg['raw_base64'],'boot_id':cfg['snapshot_boot_id']},cfg['dross_entry'],cfg['steamos_entry'],cfg['token'])
+    if any(cfg[k]!=expected[k] for k in ('policy_sha256','status_marker')):raise ValueError('policy/config identity differs')
+    if not re.fullmatch('[0-9a-f]{64}',cfg.get('installed_efi_sha256','')):raise ValueError('prepared image provenance missing')
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('config',type=Path);p.add_argument('target',choices=['steamos','dross']);p.add_argument('out',type=Path)
@@ -426,10 +434,7 @@ def main():
         if controller_identity.inspect('deck')!=custody['identity']:raise ValueError('session belongs to another controller')
         os.kill(custody['lock_owner_pid'],0)
         (out/'RETURN').touch();return 0
-    if cfg.get('format')!='dross-boot-target-v1' or not re.fullmatch('[0-9a-f]{40}',cfg.get('native_source_commit','')):raise ValueError('invalid prepared config')
-    _,expected=freeze({'raw_base64':cfg['raw_base64'],'boot_id':cfg['snapshot_boot_id']},cfg['dross_entry'],cfg['steamos_entry'],cfg['token'])
-    if any(cfg[k]!=expected[k] for k in ('policy_sha256','status_marker')):raise ValueError('policy/config identity differs')
-    if not re.fullmatch('[0-9a-f]{64}',cfg.get('installed_efi_sha256','')):raise ValueError('prepared image provenance missing')
+    validate_config(cfg)
     if not 1<=a.hold_seconds<=72000:raise ValueError('Dross custody must be bounded to 1..72000 seconds')
     if 'target' in out.parts:raise ValueError('retain evidence outside target')
     if a.worker:
