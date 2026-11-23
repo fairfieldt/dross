@@ -265,21 +265,27 @@ fn run(handle: Handle) -> i32 {
         }
     }
     let mut slider_pins = SLIDER.map(|index| Pin(pages[index]));
-    match qcom_tlmm::prepare_slider_inputs(&mut slider_pins) {
+    let slider_available = match qcom_tlmm::prepare_slider_inputs(&mut slider_pins) {
         Ok(previous) => {
             for (i, &ctl) in previous.iter().enumerate() {
                 out!("buttonsd: slider GPIO{} CTL {ctl:#x} -> {:#x}", PINS[SLIDER[i]], ctl & !3);
             }
+            true
         }
         Err(e) => {
             out!("buttonsd: slider input configuration refused: {e:?}");
-            return 1;
+            if selftest {
+                out!("buttonsd: DONE FAIL: slider unavailable");
+                sys::log_written();
+                return 1;
+            }
+            false
         }
-    }
+    };
     let mut hw = Hw { pmic: Control(pmic), pages };
-    let mut irq = irq_setup(&boot, &pages);
+    let mut irq = if slider_available { irq_setup(&boot, &pages) } else { None };
     out!("buttonsd: {} session {session_ms} ms, slider interrupts {}, run {}", if selftest { "selftest" } else { "worker" },
-        if irq.is_some() { "armed" } else { "off (polling)" }, service.start());
+        if !slider_available { "unavailable" } else if irq.is_some() { "armed" } else { "off (polling)" }, service.start());
     let start = sys::clock();
     let now_ms = |c: u64| (c.saturating_sub(start) / 1_000_000) as u32;
     let epoch = start | 1;
@@ -293,7 +299,8 @@ fn run(handle: Handle) -> i32 {
             return 1;
         }
     };
-    let (mut worker, seed) = Worker::new(epoch, raw, hw.pins(), 0, start.max(1));
+    let initial_pins = slider_available.then(|| hw.pins());
+    let (mut worker, seed) = Worker::new(epoch, raw, initial_pins, 0, start.max(1));
     let mut rx = Receiver::default();
     let mut seen = Seen::default();
     let mut failed = send(sink, observer, &mut rx, &mut seen, seed).is_err();
@@ -326,11 +333,10 @@ fn run(handle: Handle) -> i32 {
                 break;
             }
         };
-        let pins = hw.pins();
+        let pins = slider_available.then(|| hw.pins());
         let n = worker.poll(raw, pins, now_ms(now), now.max(1), &mut records);
         for r in records.into_iter().take(n).flatten() {
-            if let Payload::Slider(state) = r.payload {
-                let (p126, p52, p24) = pins;
+            if let (Payload::Slider(state), Some((p126, p52, p24))) = (r.payload, pins) {
                 out!("buttonsd: slider {} pins 126={} 52={} 24={}", slider_name(state), p126 as u8, p52 as u8, p24 as u8);
             }
             if send(sink, observer, &mut rx, &mut seen, r).is_err() {
