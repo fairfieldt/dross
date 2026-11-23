@@ -173,6 +173,9 @@ pub enum Failure {
     /// The link was declared authenticated without a key this side supplied and without a pairing it
     /// asked for: nothing here can say whose key proved it, so the link is dropped.
     Unproved,
+    /// The peer asked for a kind of pairing this side cannot do — a passkey to be typed, an
+    /// out-of-band exchange — so the pairing is refused rather than approximated.
+    UnsupportedPairing,
     /// A step took longer than its bound.
     Timeout(&'static str),
     /// The link went down, or the peer disconnected.
@@ -452,10 +455,20 @@ impl Link {
                     _ => self.send_command(Command::LinkKeyRequestNegativeReply { peer }),
                 }
             }
+            hci::Event::UserPasskeyRequest { peer } => {
+                // A peer that wants a passkey typed in is not supported here: this side has no
+                // keyboard, and the pairing the user asked for is Just Works. Refused, and the
+                // pairing then fails closed on the controller's side.
+                self.send_command(Command::UserPasskeyRequestNegativeReply { peer });
+                if peer == self.config.peer {
+                    self.fail(Failure::UnsupportedPairing, true);
+                }
+            }
             hci::Event::IoCapabilityRequest { peer } => {
                 if peer != self.config.peer || self.admission != Admission::Pair {
-                    // Pairing was not asked for with this device: refuse to take part.
-                    self.send_command(Command::UserConfirmationRequestNegativeReply { peer });
+                    // Pairing was not asked for with this device: refuse to take part, with this
+                    // event's own refusal (0x05: pairing not allowed).
+                    self.send_command(Command::IoCapabilityRequestNegativeReply { peer, reason: 0x05 });
                     return;
                 }
                 self.send_command(Command::IoCapabilityRequestReply {
@@ -1027,8 +1040,12 @@ pub fn handles(event: &hci::Event<'_>) -> bool {
         hci::Event::ConnectionComplete { .. }
             | hci::Event::ConnectionRequest { .. }
             | hci::Event::LinkKeyRequest { .. }
+            | hci::Event::LinkKeyNotification { .. }
+            | hci::Event::IoCapabilityRequest { .. }
+            | hci::Event::UserConfirmationRequest { .. }
+            | hci::Event::UserPasskeyRequest { .. }
+            | hci::Event::SimplePairingComplete { .. }
             | hci::Event::AuthenticationComplete { .. }
             | hci::Event::DisconnectionComplete { .. }
-            | hci::Event::UserConfirmationRequest { .. }
     )
 }

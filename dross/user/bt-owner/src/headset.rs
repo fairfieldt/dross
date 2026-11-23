@@ -326,6 +326,7 @@ pub fn failure_name(failure: Failure) -> &'static str {
         Failure::NotBonded => "no link key",
         Failure::Pairing(_) => "pairing",
         Failure::Unproved => "no proof the link is the peer's",
+        Failure::UnsupportedPairing => "unsupported pairing",
         Failure::Timeout(step) => step,
         Failure::PeerGone => "peer gone",
         Failure::Malformed => "malformed packet",

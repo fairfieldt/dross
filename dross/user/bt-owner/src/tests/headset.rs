@@ -96,6 +96,8 @@ fn only_a_discovered_device_may_be_paired() {
     // pairing on and a page to that address.
     assert_eq!(phone.pair(headset_id(), 0), Ok(()));
     assert_eq!(phone.pairing().state, PairingState::InProgress);
+    // No permanent discoverability: the owner never turns page scan or inquiry scan on.
+    assert!(!heard(phone.link().port()).iter().any(|o| *o == op::WRITE_SCAN_ENABLE), "the owner stays undiscoverable");
     // The commands reach the controller as the owner is polled.
     for _ in 0..10 {
         let t = phone.link().port().now_us();
@@ -196,4 +198,85 @@ fn forgetting_drops_the_bond_and_the_owner_stops_paging() {
     assert_eq!(phone.devices(), Vec::new(), "forgotten: not a paired device");
     // And a connection is no longer offered.
     assert_eq!(phone.connect(headset_id(), 0), Err(Error::Denied));
+}
+
+/// Injects one HCI packet into the controller's receive path and drives the owner until it is
+/// quiet, returning what happened: the pairing state, the session's lines, and the bytes the owner
+/// sent (the classic commands it issued in response).
+fn step(
+    phone: &mut Phone<PhoneLink<&mut Link<FakePort>, fn(&mut [u8]) -> bool>>,
+    packet: &[u8],
+) -> (PairingState, Vec<String>, Vec<u8>) {
+    let before = phone.link().port().sent.len();
+    phone.link().port().inject(packet);
+    for _ in 0..50 {
+        let t = phone.link().port().now_us();
+        poll(phone);
+        phone.link().port().advance_to_us(t + 1000);
+    }
+    let sent = phone.link().port().sent[before..].iter().map(|&(_, _, b)| b).collect();
+    (phone.pairing().state, phone.classic_lines(), sent)
+}
+
+fn hci_event(code: u8, params: &[u8]) -> Vec<u8> {
+    let mut packet = alloc::vec![0x04, code, params.len() as u8];
+    packet.extend_from_slice(params);
+    packet
+}
+
+#[test]
+fn the_pairing_events_reach_the_session_in_order() {
+    let (mut link, _) = started(room);
+    let mut phone = open_phone(&mut link);
+    discover(&mut phone);
+    assert_eq!(phone.pair(headset_id(), 0), Ok(()));
+    let handle: u16 = 0x000b;
+
+    // 1. The link comes up: the owner asks the controller to prove its key.
+    let mut connection = vec![0x00];
+    connection.extend_from_slice(&handle.to_le_bytes());
+    connection.extend_from_slice(&HEADSET);
+    connection.push(0x01);
+    connection.push(0x00);
+    let (state, _, sent) = step(&mut phone, &hci_event(0x03, &connection));
+    assert_eq!(state, PairingState::InProgress);
+    assert_eq!(sent, [0x01, 0x11, 0x04, 0x02, 0x0b, 0x00], "Authentication_Requested");
+
+    // 2. No bond yet: the key request is refused, which starts simple pairing.
+    let (state, _, sent) = step(&mut phone, &hci_event(0x17, &HEADSET));
+    assert_eq!(state, PairingState::InProgress);
+    assert_eq!(sent[..3], [0x01, 0x0c, 0x04], "Link_Key_Request_Negative_Reply");
+    assert_eq!(&sent[4..], &HEADSET, "for the selected device");
+
+    // 3. This side's capability: no display, no keyboard, dedicated bonding, no OOB data.
+    let (state, _, sent) = step(&mut phone, &hci_event(0x31, &HEADSET));
+    assert_eq!(state, PairingState::InProgress);
+    assert_eq!(sent, [0x01, 0x2b, 0x04, 0x09, HEADSET[0], HEADSET[1], HEADSET[2], HEADSET[3], HEADSET[4], HEADSET[5], 0x03, 0x00, 0x02], "Io_Capability_Request_Reply");
+
+    // 4. The pairing completes and the controller makes the key: nothing is sent for either, and
+    // the key is not a bond until the link is authenticated.
+    let mut complete = vec![0x00];
+    complete.extend_from_slice(&HEADSET);
+    let (_, _, sent) = step(&mut phone, &hci_event(0x36, &complete));
+    assert!(sent.is_empty(), "no reply to a pairing completion");
+    let mut notification = HEADSET.to_vec();
+    notification.extend_from_slice(&[0x5a; 16]);
+    notification.push(0x05);
+    let (_, _, sent) = step(&mut phone, &hci_event(0x18, &notification));
+    assert!(sent.is_empty(), "no reply to a key notification");
+    assert!(phone.take_new_bond().is_none(), "not a bond before the link is authenticated");
+
+    // 5. The authentication proves it: the bond is handed out once, and the AT channel is up.
+    let mut auth = vec![0x00];
+    auth.extend_from_slice(&handle.to_le_bytes());
+    let (state, lines, sent) = step(&mut phone, &hci_event(0x06, &auth));
+    assert_eq!(state, PairingState::Paired, "{lines:?}");
+    assert!(sent.is_empty(), "nothing to answer");
+    assert_eq!(phone.take_new_bond(), Some((HEADSET, [0x5a; 16], 0x05)), "the key, once");
+    assert!(lines.iter().any(|l| l.contains("link key")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("authenticated")), "{lines:?}");
+    // The owner is told the store took it, and only then is the device paired.
+    phone.bond_stored(true);
+    assert_eq!(phone.pairing().state, PairingState::Paired);
+    assert_eq!(phone.devices()[0].flags & flag::PAIRED, flag::PAIRED);
 }

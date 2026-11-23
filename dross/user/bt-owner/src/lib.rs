@@ -399,8 +399,10 @@ pub struct Phone<L: host::Link + Classic> {
     lines: Vec<String>,
     /// A key the controller made, for the owner to store, and whether it has been stored yet.
     new_bond: Option<([u8; 6], [u8; 16], u8)>,
-    /// The key is waiting for the owner's answer about the store.
+    /// The key is waiting for the owner's answer about the store, and is the bond only once that
+    /// answer says it was stored.
     bond_unconfirmed: bool,
+    pending_bond: Option<[u8; 16]>,
     /// The owner should drop the stored bond.
     forget_bond: bool,
     /// A session was started and failed; it is not restarted until the owner asks again.
@@ -425,6 +427,7 @@ impl<L: host::Link + Classic> Phone<L> {
             lines: Vec::new(),
             new_bond: None,
             bond_unconfirmed: false,
+            pending_bond: None,
             forget_bond: false,
             failed: false,
         }
@@ -476,8 +479,11 @@ impl<L: host::Link + Classic> Phone<L> {
         }
         self.bond_unconfirmed = false;
         if stored {
+            // The store has it: now, and only now, is the device paired.
+            self.headset_bond = self.pending_bond.take();
             self.lines.push(String::from("headset: the link key is stored"));
         } else {
+            self.pending_bond = None;
             // Nothing was kept, so nothing is paired: the next attempt pairs again, and the stored
             // key this session used is not replaced by one that would be lost.
             self.headset_bond = None;
@@ -539,6 +545,7 @@ impl<L: host::Link + Classic> Phone<L> {
             // Held as a candidate only: `headset_bond` is set once the owner says the key reached
             // the store.
             self.new_bond = Some((peer, key, key_type));
+            self.pending_bond = Some(key);
             self.bond_unconfirmed = true;
         }
         if session.ended() {

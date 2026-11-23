@@ -1114,6 +1114,7 @@ impl Host {
             Event::ConnectionComplete { .. }
             | Event::ConnectionRequest { .. }
             | Event::IoCapabilityRequest { .. }
+            | Event::UserPasskeyRequest { .. }
             | Event::AuthenticationComplete { .. }
             | Event::LinkKeyRequest { .. }
             | Event::LinkKeyNotification { .. }
