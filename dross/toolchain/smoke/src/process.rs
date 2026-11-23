@@ -153,6 +153,14 @@ pub fn check() {
     assert!(inherited.status.success());
     assert_eq!(inherited.stdout, b"grandchild\0\xff");
     assert!(inherited.stderr.is_empty());
+    assert!(Command::new("./std-child")
+        .current_dir("/bin")
+        .arg("--native-echo")
+        .output()
+        .unwrap()
+        .status.success());
+    // An earlier PATH entry can contain a directory with the executable's name.
+    fs::create_dir("/work/std-child").unwrap();
     // The pipe conversion supports an explicitly shared native pipeline.
     for _ in 0..24 {
         STAGE.store(9, Ordering::Relaxed);
@@ -165,7 +173,8 @@ pub fn check() {
         let (mut receive, output) = io::pipe().unwrap();
         let mut child = Command::new("std-child")
             .env_clear()
-            .env("PATH", "/absent:/bin")
+            .current_dir("/bin")
+            .env("PATH", "/work:.")
             .arg("--native-echo")
             .stdin(Stdio::from(input))
             .stdout(Stdio::from(output))
@@ -202,6 +211,7 @@ pub fn check() {
             .is_err()
     );
     STAGE.store(11, Ordering::Relaxed);
+    fs::remove_dir("/work/std-child").unwrap();
     fs::remove_file("work/child.txt").unwrap();
     fs::remove_dir("work").unwrap();
     done.send(()).unwrap(); watchdog.join().unwrap();

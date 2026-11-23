@@ -116,28 +116,32 @@ impl Command {
         bytes.extend_from_slice(&(env.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&[0; 4]);
         let direct = self.program.as_encoded_bytes().contains(&b'/');
-        let candidates: Vec<_> = if direct {
-            vec![crate::sys::paths::resolve(Path::new(&self.program))?]
-        } else if let Some(path) = env.get(OsStr::new("PATH")) {
-            crate::env::split_paths(path)
-                .map(|p| crate::sys::paths::resolve(&p.join(&self.program)))
-                .collect::<io::Result<_>>()?
-        } else {
-            vec![crate::sys::paths::resolve(Path::new(&self.program))?]
-        };
+        if self.program.is_empty() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let search = env.get(OsStr::new("PATH")).filter(|_| !direct);
+        let dirs = search.map(|path| crate::env::split_paths(path));
+        let candidates = dirs.into_iter().flatten().map(|dir| dir.join(&self.program))
+            .chain(search.is_none().then(|| Path::new(&self.program).to_owned()));
         let mut chosen = None;
-        for path in candidates {
+        let mut missing = io::ErrorKind::NotFound;
+        for candidate in candidates {
+            let path = crate::sys::paths::resolve(&cwd.join(candidate))?;
             match crate::fs::metadata(&path) {
                 Ok(info) if info.is_file() => {
                     chosen = Some(path);
                     break;
                 }
-                Ok(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+                Ok(_) => missing = io::ErrorKind::PermissionDenied,
+                Err(e) if search.is_some() && e.kind() == io::ErrorKind::PermissionDenied => {
+                    missing = io::ErrorKind::PermissionDenied;
+                }
+                Err(e) if search.is_some() && e.kind() == io::ErrorKind::NotADirectory => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
         }
-        let exe = chosen.ok_or(io::ErrorKind::NotFound)?;
+        let exe = chosen.ok_or(missing)?;
         fn field(out: &mut Vec<u8>, s: &OsStr) -> io::Result<()> {
             let s = s.as_encoded_bytes();
             if s.contains(&0) || out.len().saturating_add(s.len()).saturating_add(4) > (1 << 20) - 4
