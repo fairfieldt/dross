@@ -55,6 +55,11 @@ fn files() {
     let data: Vec<u8> = (0..200_000).map(|n| (n ^ (n >> 8)) as u8).collect();
     file.write_all(&data).unwrap();
     file.sync_all().unwrap();
+    let accessed = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_123);
+    let modified = accessed + Duration::from_secs(42);
+    file.set_times(fs::FileTimes::new().set_accessed(accessed).set_modified(modified)).unwrap();
+    assert_eq!(file.metadata().unwrap().accessed().unwrap(), accessed);
+    assert_eq!(fs::metadata("made/first").unwrap().modified().unwrap(), modified);
     assert_eq!(file.metadata().unwrap().len(), data.len() as u64);
     file.seek(SeekFrom::Start(60000)).unwrap();
     let mut copy = file.try_clone().unwrap();
@@ -96,7 +101,9 @@ fn files() {
     drop(copy);
     drop(file);
     fs::remove_file("made/first").unwrap();
-    fs::remove_dir("made").unwrap();
+    fs::create_dir_all("made/nested/leaf").unwrap();
+    fs::remove_dir_all("made").unwrap();
+    assert!(!fs::exists("made").unwrap());
     println!(
         "std-smoke: filesystem read, write, seek, shared cursor, truncate, copy, rename, list, confinement passed"
     );

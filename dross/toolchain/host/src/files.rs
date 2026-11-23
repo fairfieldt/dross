@@ -184,7 +184,8 @@ impl Source {
 unsafe fn file<'a>(id: usize) -> &'a Mutex<Description> {
     unsafe { &*(id as *const Mutex<Description>) }
 }
-unsafe fn info(out: *mut u64, value: fs::Info) {
+unsafe fn info(out: *mut u64, value: fs::Info, with_accessed: bool) {
+    if with_accessed { unsafe { *out.add(4) = value.accessed; } }
     unsafe { slice::from_raw_parts_mut(out, 4) }.copy_from_slice(&[
         value.inode,
         value.size,
@@ -329,13 +330,18 @@ unsafe extern "C" fn dross_host_file_seek(id: usize, kind: u32, offset: i64, out
 unsafe extern "C" fn dross_host_file_op(id: usize, op: u32, arg: u64, out: *mut u64) -> i32 {
     let mut file = unsafe { file(id) }.lock();
     let result = match op {
-        0 => file
+        0 | 4 => file
             .file
             .info(deadline())
-            .map(|value| unsafe { info(out, value) }),
+            .map(|value| unsafe { info(out, value, op == 4) }),
         1 => file.file.sync(deadline()),
         2 => file.file.truncate(arg, deadline()),
         3 => file.file.set_permissions(arg as u32, deadline()),
+        5 if !file.writable => return 3,
+        5 => {
+            let times = unsafe { slice::from_raw_parts(out, 2) };
+            file.file.with(|f| f.set_times(arg as u32, times[0], times[1], deadline()))
+        }
         _ => return 8,
     };
     result.err().map(error).unwrap_or(0)
@@ -355,7 +361,7 @@ unsafe extern "C" fn dross_host_path_op(
         if let Some(found) = picked(path) {
             let (file, _) = found?;
             return match op {
-                0 => file.lock().info(deadline()).map(|value| unsafe { info(out, value) }).map_err(error),
+                0 | 5 => file.lock().info(deadline()).map(|value| unsafe { info(out, value, op == 5) }).map_err(error),
                 _ => Err(3),
             };
         }
@@ -363,12 +369,13 @@ unsafe extern "C" fn dross_host_path_op(
             return Err(3);
         }
         root(|root| match op {
-            0 => root
+            0 | 5 => root
                 .info(path, deadline())
-                .map(|value| unsafe { info(out, value) }),
+                .map(|value| unsafe { info(out, value, op == 5) }),
             1 => root.create_directory(path, deadline()),
             2 => root.remove(path, deadline()),
             3 => root.rename(path, to, deadline()),
+            4 => root.remove_tree(path, deadline()),
             _ => Err(FileError::Invalid),
         })
     })();

@@ -1134,6 +1134,13 @@ fn file_request(
 ) -> Result<Vec<u8>, i32> {
     let require_writable = || if writable { Ok(()) } else { Err(code::DENIED) };
     match ordinal {
+        schema::FILE_SET_TIMES => {
+            require_writable()?;
+            if request.len() != 20 || u32_at(request, 0)? & !3 != 0 { return Err(code::INVALID); }
+            let mut set = 6u32.to_le_bytes().to_vec();
+            set.extend_from_slice(request);
+            file_op(&set, fd, mapped)
+        }
         file_ops::APPEND => {
             require_writable()?;
             let mut write = 2u32.to_le_bytes().to_vec();

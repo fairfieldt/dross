@@ -187,6 +187,7 @@ ORDINAL FILE HAS_CONFLICT 8
 ORDINAL FILE SHARED_REGION 9
 ORDINAL FILE RELEASE_SHARED 10
 ORDINAL FILE APPEND 11
+ORDINAL FILE SET_TIMES 12
 # Remove a directory and everything below it in one request.
 ORDINAL FILES REMOVE_TREE 9
 # The desktop's settings (desktop/settingsd/PROTOCOL.md): its own framing, so no ordinals here.

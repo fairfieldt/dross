@@ -130,6 +130,7 @@ pub struct Info {
     pub inode: u64,
     pub size: u64,
     pub modified: u64,
+    pub accessed: u64,
     pub mode: u32,
 }
 impl Info {
@@ -143,6 +144,7 @@ impl Info {
             inode: long(0),
             size: long(8),
             modified: long(24),
+            accessed: long(16),
             mode: u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
         })
     }
@@ -347,6 +349,10 @@ impl Directory {
     pub fn remove(&mut self, path: &str, deadline: Deadline) -> Result<(), FileError> {
         self.call(directory_ops::REMOVE, &[path.as_bytes()], deadline)
             .map(|_| ())
+    }
+
+    pub fn remove_tree(&mut self, path: &str, deadline: Deadline) -> Result<(), FileError> {
+        self.call(directory_ops::REMOVE_TREE, &[path.as_bytes()], deadline).map(|_| ())
     }
 
     /// Moves within this directory, replacing what `to` names.
@@ -614,6 +620,10 @@ impl File {
     /// Everything written so far is on the disk when this returns.
     pub fn sync(&mut self, deadline: Deadline) -> Result<(), FileError> {
         self.call(file_ops::SYNC, &[], deadline).map(|_| ())
+    }
+
+    pub fn set_times(&mut self, flags: u32, accessed: u64, modified: u64, deadline: Deadline) -> Result<(), FileError> {
+        self.call(super::schema::FILE_SET_TIMES, &[&flags.to_le_bytes(), &accessed.to_le_bytes(), &modified.to_le_bytes()], deadline).map(|_| ())
     }
 
     /// Sets the read, write and execute bits for owner, group and others, as `Info::mode`'s low bits. For a new file that takes
