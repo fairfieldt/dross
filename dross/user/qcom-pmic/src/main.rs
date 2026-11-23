@@ -441,7 +441,7 @@ impl Owner {
                 match (wrote, read) {
                     (Ok(()), Ok(())) if readback[0] == value => Ok(u64::from(value)),
                     (Err(e), _) | (_, Err(e)) => Err(self.error(e.into())),
-                    _ => Err(self.error(Spmi::Readback)),
+                    _ => Err(self.error(CtlError::Readback(2, address, value, readback[0]))),
                 }
             }
             Operation::KeyControl(request) => {
