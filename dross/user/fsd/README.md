@@ -304,8 +304,22 @@ native fsd @disk=block @files=files @data-drain=shutdown %writable=1
 ```
 
 Init keeps the control end and sends a monotonic deadline plus a private reply channel. Fsd reports writeback,
-unmount and flush status on that reply channel. The same grant works on a supervised `service fsd` line. A filesystem
-registered with Unix through `@NAME=service` uses the legacy mount as its shutdown route.
+unmount and flush status on that reply channel. The same grant works on a supervised `service fsd` line. Init drains
+a filesystem that serves a Unix mount through that instance's private admin endpoint.
+
+### Shutdown compatibility
+
+- The mount channel's fsd operation `UNMOUNT` (19) and signed status remain available. This keeps existing
+  mixed-image mount grants and shipped fsd builds usable.
+- The legacy personality registration passes zero as its third argument to `PERSONALITY_REGISTER`. Its launch
+  endpoint still carries the System proof for the kernel's `SYSTEM_EXIT` prepare adapter. OS images with a
+  separate Unix admin endpoint drain from userspace. Their kernel prepare call returns `NotSupported`.
+- The Unix administration operation `personality::UNMOUNT` keeps its numeric slot. The zero-deadline form
+  preserves the eight-byte reply for old callers, including the original rv-desktop fixture. The extended form
+  carries an absolute deadline and returns both the adapter status and any filesystem status. Current prepare
+  callers reject the old eight-byte reply because older unixd builds could acknowledge a failed drain.
+- The storage format is unchanged. Use matched init and unixd binaries for a bound image. Older images can
+  still read and recover the same supported ext4 layout.
 
 ## Restarting
 

@@ -55,8 +55,6 @@ static RESTART_REASON: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomi
 static PLATFORM_POWER: dross_rt::Lock<Option<(powerd::system::Action, Handle)>> = dross_rt::Lock::new(None);
 /// `poweroff` with no powerd channel: the kernel powers the machine off at the end (ACPI S5 on a PC).
 static KERNEL_POWER_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// The system resource, for finishing the disks partway through a session end (finish_disks).
-static SYSTEM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static EXPECT_UNIX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static MISSING_MOUNT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 enum DiskFinish {
@@ -83,7 +81,6 @@ fn main(boot: Handle) -> i32 {
         println!("{text}");
     }
     let system = b.handle("resource/system").expect("system resource");
-    SYSTEM.store(system.0, core::sync::atomic::Ordering::Relaxed);
     let ioport = b.handle("resource/ioport");
 
     let mut ok = true;
@@ -643,7 +640,9 @@ fn finish_disks(why: &str) -> bool {
     let expect_unix = EXPECT_UNIX.load(Ordering::Relaxed);
     let native_drained = storage::finish(deadline, expect_unix);
     let result = if expect_unix {
-        sys::system_prepare_exit_until(Handle(SYSTEM.load(Ordering::Relaxed)), true, deadline)
+        unix_admin_endpoint()
+            .ok_or(dross_abi::personality::UnmountError::Transport(dross_rt::Error::NotFound))
+            .and_then(|admin| unix_admin::unmount(admin, deadline))
     } else {
         Ok(())
     };
