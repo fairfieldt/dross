@@ -8,7 +8,7 @@ use crate::{
     trap::UserFrame,
 };
 use alloc::{sync::Arc, vec::Vec};
-use dross_abi::personality as wire;
+use dross_abi::{personality as wire, rights};
 
 /// Dispatch an untagged call if the process is enrolled.
 pub fn syscall(frame: &mut Frame) -> Option<u64> {
@@ -405,8 +405,19 @@ pub fn user_return(frame: &mut Frame) {
     }
 }
 
-static SERVICE: spin::Mutex<Option<Arc<ChannelEnd>>> = spin::Mutex::new(None);
-static SYSTEM: spin::Mutex<Option<Arc<crate::resource::Resource>>> = spin::Mutex::new(None);
+/// Default route for old Linux launches and the still-live machine adapters.
+struct Registration {
+    launch: Arc<ChannelEnd>,
+    control: Control,
+    ready: bool,
+}
+#[derive(Clone)]
+pub struct Control {
+    endpoint: Arc<ChannelEnd>,
+    /// Only bootstrap ABI v0 used a writable machine proof on the launch channel.
+    legacy_system: Option<Arc<crate::resource::Resource>>,
+}
+static SERVICE: spin::Mutex<Option<Registration>> = spin::Mutex::new(None);
 static TABLES: spin::Mutex<Vec<(alloc::string::String, Arc<crate::memory::Memory>, u64)>> =
     spin::Mutex::new(Vec::new());
 pub fn remember_table(signature: &str, bytes: &[u8]) {
@@ -425,7 +436,27 @@ pub fn remember_table(signature: &str, bytes: &[u8]) {
     }
 }
 pub fn service() -> Option<Arc<ChannelEnd>> {
-    SERVICE.lock().clone()
+    SERVICE.lock().as_ref().filter(|s| s.ready).map(|s| s.launch.clone())
+}
+pub fn control() -> Option<Control> {
+    SERVICE.lock().as_ref().filter(|s| s.ready).map(|s| s.control.clone())
+}
+impl Control {
+    pub fn call(
+        &self,
+        number: u64,
+        args: [u64; 6],
+        body: &[u8],
+        mut handles: Vec<Entry>,
+    ) -> Result<Message, dross_abi::Error> {
+        if let Some(system) = &self.legacy_system {
+            handles.push(Entry::with_rights(
+                Object::Resource(system.clone()),
+                rights::WRITE | rights::TRANSFER,
+            ));
+        }
+        adapter(&self.endpoint, number, args, body, handles)
+    }
 }
 pub fn adapter(
     endpoint: &ChannelEnd,
@@ -452,16 +483,6 @@ pub fn adapter(
     bytes.extend_from_slice(body);
     if bytes.len() > dross_abi::MSG_BYTES {
         return Err(Error::InvalidArgs);
-    }
-    if matches!(
-        number,
-        wire::NET_REGISTER | wire::MOUNT | wire::IMAGE | wire::PUBLISH | wire::UNMOUNT
-    ) {
-        let system = SYSTEM.lock().clone().ok_or(Error::AccessDenied)?;
-        handles.push(Entry::with_rights(
-            Object::Resource(system),
-            dross_abi::rights::WRITE | dross_abi::rights::TRANSFER,
-        ));
     }
     handles.insert(0, Entry::new(Object::Channel(theirs)));
     endpoint
@@ -495,7 +516,7 @@ pub fn adapter_status(reply: &Message) -> Result<i64, dross_abi::Error> {
 pub fn unmount(required: bool, deadline: u64) -> Result<(), wire::UnmountError> {
     use dross_abi::Error;
     use wire::UnmountError::Transport;
-    let Some(endpoint) = service() else {
+    let Some(control) = control() else {
         return if required { Err(Transport(Error::NotFound)) } else { Ok(()) };
     };
     let now = crate::time::now_ns();
@@ -507,7 +528,7 @@ pub fn unmount(required: bool, deadline: u64) -> Result<(), wire::UnmountError> 
     if deadline <= now {
         return Err(Transport(Error::TimedOut));
     }
-    let reply = adapter(&endpoint, wire::UNMOUNT, [0, deadline, 0, 0, 0, 0], &[], Vec::new())
+    let reply = control.call(wire::UNMOUNT, [0, deadline, 0, 0, 0, 0], &[], Vec::new())
         .map_err(Transport)?;
     // An old unixd's unconditional eight-byte success cannot prove a drain.
     if reply.bytes.len() != 16 || !reply.handles.is_empty() {
@@ -525,38 +546,58 @@ pub fn unmount(required: bool, deadline: u64) -> Result<(), wire::UnmountError> 
     }
 }
 pub fn register(
-    endpoint: Arc<ChannelEnd>,
+    launch: Arc<ChannelEnd>,
+    admin: Option<Arc<ChannelEnd>>,
     system: Arc<crate::resource::Resource>,
 ) -> Result<(), dross_abi::Error> {
+    use dross_abi::Error;
+    let control = match admin {
+        Some(endpoint) if Arc::ptr_eq(&launch, &endpoint) => return Err(Error::InvalidArgs),
+        Some(endpoint) => Control { endpoint, legacy_system: None },
+        None => Control { endpoint: launch.clone(), legacy_system: Some(system) },
+    };
     {
         let mut service = SERVICE.lock();
-        if service.as_ref().is_some_and(|s| !s.peer_closed()) {
-            return Err(dross_abi::Error::Busy);
+        if service.as_ref().is_some_and(|s| !s.ready || !s.launch.peer_closed()) {
+            return Err(Error::Busy);
         }
-        // Only the registration that succeeds replaces the system resource.
-        *SYSTEM.lock() = Some(system);
-        *service = Some(endpoint.clone());
+        // Reserve the route while table publication runs, without publishing a
+        // usable default or holding a lock over IPC.
+        *service = Some(Registration { launch, control: control.clone(), ready: false });
     }
+    let result = publish_tables(&control);
+    let mut service = SERVICE.lock();
+    let registered = service.as_mut().unwrap();
+    let result = result.and_then(|()| {
+        if registered.launch.peer_closed() || control.endpoint.peer_closed() {
+            Err(Error::PeerClosed)
+        } else {
+            Ok(())
+        }
+    });
+    if result.is_ok() {
+        registered.ready = true;
+    } else {
+        *service = None;
+    }
+    result
+}
+
+fn publish_tables(control: &Control) -> Result<(), dross_abi::Error> {
     let tables = TABLES.lock().clone();
     for (path, memory, length) in tables {
-        let reply = adapter(
-            &endpoint,
+        let reply = control.call(
             wire::PUBLISH,
             [path.len() as u64, length, 0, 0, 0, 0],
             path.as_bytes(),
             alloc::vec![Entry::with_rights(
                 Object::Memory(memory),
-                dross_abi::rights::READ
-                    | dross_abi::rights::MAP
-                    | dross_abi::rights::TRANSFER
-                    | dross_abi::rights::DUPLICATE
+                rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
             )],
         )?;
         let status = adapter_status(&reply)?;
         if status != 0 {
-            return Err(
-                dross_abi::Error::from_status(status).unwrap_or(dross_abi::Error::InvalidArgs)
-            );
+            return Err(dross_abi::Error::from_status(status).unwrap_or(dross_abi::Error::InvalidArgs));
         }
     }
     Ok(())

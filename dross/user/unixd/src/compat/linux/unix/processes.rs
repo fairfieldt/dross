@@ -590,10 +590,10 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
                         return Err(1);
                     }
                     if sig == 15 {
-                        crate::qemu::reset(&alloc::format!("reboot by {}", p.name), dross_rt::abi::restart::NORMAL);
+                        return crate::qemu::end_session(&alloc::format!("reboot by {}", p.name), dross_rt::unix_power::Action::Restart);
                     }
                     if sig == 12 {
-                        crate::qemu::power_off(&alloc::format!("poweroff by {}", p.name));
+                        return crate::qemu::end_session(&alloc::format!("poweroff by {}", p.name), dross_rt::unix_power::Action::PowerOff);
                     }
                     return Ok(0);
                 }

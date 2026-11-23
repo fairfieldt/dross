@@ -33,6 +33,7 @@ struct Pool {
     service: Owned,
     idle: Vec<Idle>,
     stopped: Owned,
+    legacy_control: bool,
     _environment: Arc<Environment>,
 }
 impl Pool {
@@ -119,7 +120,14 @@ impl Pool {
             match request.number {
                 wire::SPAWN => self.spawn_process(&mut envelope).map(|_| None),
                 wire::NET_REGISTER | wire::MOUNT | wire::IMAGE | wire::PUBLISH | wire::UNMOUNT => {
-                    self.control(&mut envelope).map(|_| None)
+                    if self.legacy_control {
+                        Self::control(&mut envelope, true).map(|_| None)
+                    } else {
+                        if let Some(reply) = envelope.handles.first() {
+                            let _ = sys::channel_write(reply.handle(), &(Error::AccessDenied as i64).to_le_bytes(), &[]);
+                        }
+                        Err(Error::AccessDenied)
+                    }
                 }
                 wire::HANDLE_FD => self.import(&mut envelope).map(|_| None),
                 _ if envelope.handles.len() == 1 && envelope.bytes.len() == wire::REQUEST_BYTES => {
@@ -229,7 +237,7 @@ impl Pool {
         }
         result
     }
-    fn control(&self, envelope: &mut Envelope) -> Result<(), Error> {
+    fn control(envelope: &mut Envelope, legacy: bool) -> Result<(), Error> {
         if envelope.handles.is_empty() {
             return Err(Error::InvalidArgs);
         }
@@ -240,18 +248,22 @@ impl Pool {
         let mut filesystem_status = 0i64;
         let result = (|| -> Result<Option<Handle>, Error> {
             let request = envelope.request;
-            let proof = envelope.handles.pop().ok_or(Error::AccessDenied)?;
-            let info = crate::object::Cap::query(proof.handle())?;
-            if info.kind != 8
-                || info.flags != 1
-                || info.rights & rights::WRITE == 0
-                || info.aux1 != 0
-                || info.size < 1
-            {
-                return Err(Error::AccessDenied);
+            if legacy {
+                let proof = envelope.handles.pop().ok_or(Error::AccessDenied)?;
+                let info = crate::object::Cap::query(proof.handle())?;
+                if info.kind != 8
+                    || info.flags != 1
+                    || info.rights & rights::WRITE == 0
+                    || info.aux1 != 0
+                    || info.size < 1
+                {
+                    return Err(Error::AccessDenied);
+                }
+            } else if request.pid != 0 || request.tid != 0 || request.args[2..] != [0; 4] {
+                return Err(Error::InvalidArgs);
             }
             let body = &envelope.bytes[wire::REQUEST_BYTES..];
-            if request.number != wire::NET_REGISTER && request.args[0] != body.len() as u64 {
+            if (!legacy || request.number != wire::NET_REGISTER) && request.args[0] != body.len() as u64 {
                 return Err(Error::InvalidArgs);
             }
             let path = core::str::from_utf8(body).map_err(|_| Error::InvalidArgs)?;
@@ -269,8 +281,15 @@ impl Pool {
                     Ok(None)
                 }
                 wire::NET_REGISTER | wire::MOUNT => {
-                    if envelope.handles.len() != 1 {
+                    if envelope.handles.len() != 1
+                        || (!legacy && (request.args[1] != 0
+                            || (request.number == wire::NET_REGISTER && !body.is_empty())))
+                    {
                         return Err(Error::InvalidArgs);
+                    }
+                    let info = crate::object::Cap::query(envelope.handles[0].handle())?;
+                    if info.rights & (rights::READ | rights::WRITE) != rights::READ | rights::WRITE {
+                        return Err(Error::AccessDenied);
                     }
                     let object = Object::adopt(envelope.handles.remove(0).take())?;
                     let Object::Channel(channel) = object else {
@@ -571,8 +590,33 @@ impl Pool {
     }
 }
 
-pub fn run(service: Handle, environment: Environment) -> Result<(), Error> {
+/// Control traffic has its own receiver and never enters the syscall/spawn
+/// dispatcher. Closing this endpoint leaves the launch service usable.
+fn serve_admin(admin: Owned) {
+    let mut bytes = alloc::vec![0; dross_abi::MSG_BYTES];
+    let mut handles = [Handle(0); MAX_HANDLES];
+    loop {
+        match sys::personality_next(admin.handle(), None, &mut bytes, &mut handles) {
+            Ok((n, nh, forwarded)) => {
+                let handles = handles[..nh].iter().copied().map(Owned::new).collect::<Vec<_>>();
+                let bytes = &bytes[..n];
+                let request = bytes.get(..wire::REQUEST_BYTES).and_then(wire::Request::decode);
+                if let Some(request) = request.filter(|_| !forwarded) {
+                    let mut envelope = Envelope { bytes, handles, request };
+                    // The controller can change this instance. It cannot
+                    // impersonate a stopped caller or launch a process here.
+                    let _ = Pool::control(&mut envelope, false);
+                }
+            }
+            Err(Error::PeerClosed) => return,
+            Err(_) => sys::yield_now(),
+        }
+    }
+}
+
+pub fn run(service: Handle, admin: Option<Handle>, environment: Environment) -> Result<(), Error> {
     let service = Owned::new(service);
+    let admin = admin.map(Owned::new);
     linux::set_hostname(&environment.hostname);
     let idle = (0..sys::cpu_count())
         .map(|_| Idle(AtomicUsize::new(0)))
@@ -581,10 +625,15 @@ pub fn run(service: Handle, environment: Environment) -> Result<(), Error> {
         service,
         idle,
         stopped: Owned::new(sys::notify_create()?),
+        legacy_control: admin.is_none(),
         _environment: Arc::new(environment),
     });
     for cpu in 0..pool.idle.len() {
         pool.spawn(cpu)?;
+    }
+    if let Some(admin) = admin {
+        let worker = dross_rt::thread::spawn(u64::MAX, move || serve_admin(admin))?;
+        let _ = sys::close(worker);
     }
     sys::notify_wait(pool.stopped.handle(), u64::MAX)?;
     Err(Error::PeerClosed)

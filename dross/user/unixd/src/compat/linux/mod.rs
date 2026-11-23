@@ -712,17 +712,16 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             }
             match a[2] as u32 {
                 0x0123_4567 => {
-                    crate::qemu::reset(&alloc::format!("reboot by {}", p.name), dross_rt::abi::restart::NORMAL)
+                    crate::qemu::end_session(&alloc::format!("reboot by {}", p.name), dross_rt::unix_power::Action::Restart)
                 }
                 0xa1b2_c3d4 => {
-                    let restart = match read_cstr(p, a[3], 64)?.as_str() {
-                        "bootloader" => dross_rt::abi::restart::BOOTLOADER,
-                        _ => return Err(EINVAL),
-                    };
-                    crate::qemu::reset(&alloc::format!("reboot bootloader by {}", p.name), restart)
+                    if read_cstr(p, a[3], 64)? != "bootloader" {
+                        return Err(EINVAL);
+                    }
+                    crate::qemu::end_session(&alloc::format!("reboot bootloader by {}", p.name), dross_rt::unix_power::Action::Bootloader)
                 }
                 // LINUX_REBOOT_CMD_POWER_OFF
-                0x4321_fedc => crate::qemu::power_off(&alloc::format!("poweroff by {}", p.name)),
+                0x4321_fedc => crate::qemu::end_session(&alloc::format!("poweroff by {}", p.name), dross_rt::unix_power::Action::PowerOff),
                 0x89ab_cdef | 0 => Ok(0),
                 _ => Err(EINVAL),
             }

@@ -1,5 +1,10 @@
 use core::sync::atomic::{AtomicU32, Ordering};
-static NATIVE_SHUTDOWN: AtomicU32 = AtomicU32::new(0);
+use dross_rt::{Error, Handle, sync::Mutex, sys, unix_power::Action};
+
+static INIT_POWER: AtomicU32 = AtomicU32::new(0);
+pub fn initialize_init_power(channel: Handle) {
+    assert_eq!(INIT_POWER.swap(channel.0, Ordering::AcqRel), 0);
+}
 /// powerd's session-end route (`power-request`), when init.conf gives powerd the other end.
 static POWER_REQUEST: AtomicU32 = AtomicU32::new(0);
 pub fn initialize_power(channel: dross_rt::Handle) {
@@ -26,29 +31,55 @@ pub fn remote_traffic() {
         let _ = dross_rt::sys::channel_write(dross_rt::Handle(channel), b"here", &[]);
     }
 }
-/// Asks powerd to end the session with a restart or power-off, as the launcher's menu does. On `ok`, init stops
-/// the applications, unmounts through this service (on another worker) and the platform resets; this call never
-/// returns. Without an answer within 2 s, the caller falls back to ending the run here.
-fn end_session(reason: &str, power_off: bool) {
-    let channel = POWER_REQUEST.load(Ordering::Acquire);
-    if channel == 0 {
-        return;
+fn ask_powerd(endpoint: Handle, action: Action) -> Result<(), Error> {
+    sys::channel_write(endpoint, &action.encode(), &[])?;
+    let mut reply = [0; 2];
+    if sys::channel_read(endpoint, &mut reply, &mut [], sys::after_ms(2000))? != (2, 0)
+        || &reply != b"ok"
+    {
+        return Err(Error::InvalidArgs);
     }
-    let channel = dross_rt::Handle(channel);
-    let mut reply = [0u8; 2];
-    let accepted = dross_rt::sys::channel_write(channel, if power_off { b"poff" } else { b"rest" }, &[]).is_ok()
-        && dross_rt::sys::channel_read(channel, &mut reply, &mut [], dross_rt::sys::after_ms(2000)) == Ok((2, 0))
-        && &reply == b"ok";
-    if !accepted {
-        crate::println!("powerd did not take the session end for {reason}; ending the run here");
-        return;
+    Ok(())
+}
+
+/// Ask the session's powerd or init. A request accepted by powerd ends the
+/// session on that route. After an ambiguous reply, leave it with that owner.
+pub fn end_session(reason: &str, action: Action) -> Result<u64, crate::linux::Errno> {
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.try_lock().ok_or(crate::linux::EBUSY)?;
+    let powerd = Handle(POWER_REQUEST.load(Ordering::Acquire));
+    let init = Handle(INIT_POWER.load(Ordering::Acquire));
+    let result = if action == Action::Bootloader || powerd.0 == 0 {
+        ask_init(init, action)
+    } else {
+        match ask_powerd(powerd, action) {
+            Err(Error::PeerClosed) => ask_init(init, action),
+            result => result,
+        }
+    };
+    if let Err(error) = result {
+        crate::println!("{reason}: power request failed ({error:?})");
+        return Err(match error {
+            Error::Busy => crate::linux::EBUSY,
+            Error::AccessDenied | Error::NotSupported => crate::linux::EPERM,
+            Error::TimedOut => crate::linux::ETIMEDOUT,
+            _ => crate::linux::EIO,
+        });
     }
-    crate::println!("{reason}: session ending through powerd");
+    crate::println!("{reason}: session ending");
     let word = AtomicU32::new(0);
     loop {
-        let _ = dross_rt::sys::park(&word, 0, dross_rt::FOREVER);
+        let _ = sys::park(&word, 0, dross_rt::FOREVER);
     }
 }
+
+fn ask_init(endpoint: Handle, action: Action) -> Result<(), Error> {
+    if endpoint.0 == 0 {
+        return Err(Error::AccessDenied);
+    }
+    action.request(endpoint)
+}
+
 /// init's control channel (`initctl`), served to root as /dev/initctl (dross_rt::initctl).
 static INITCTL: AtomicU32 = AtomicU32::new(0);
 pub fn initialize_initctl(channel: dross_rt::Handle) {
@@ -178,44 +209,4 @@ pub fn request_grant(reach: &str, command: &str, pid: u32, origin: &str) -> Opti
             }
         }
     }
-}
-/// Power off: through powerd's session end; otherwise as a reset.
-pub fn power_off(reason: &str) -> ! {
-    end_session(reason, true);
-    reset(reason, dross_rt::abi::restart::NORMAL)
-}
-/// The private init owner closes applications, restores scanout and checks DMA
-/// before a Unix reboot may release this native graphics epoch.
-pub fn initialize_shutdown(channel: dross_rt::Handle) {
-    assert_eq!(NATIVE_SHUTDOWN.swap(channel.0, Ordering::AcqRel), 0);
-}
-/// Restarts the machine; `restart` (`dross_abi::restart`) says what the firmware does next. Through powerd's session
-/// end first, where there is one.
-pub fn reset(reason: &str, restart: u64) -> ! {
-    end_session(reason, false);
-    let channel = NATIVE_SHUTDOWN.load(Ordering::Acquire);
-    if channel != 0 {
-        let channel = dross_rt::Handle(channel);
-        let mut reply = [0u8; 8];
-        let drained = dross_rt::sys::channel_write(channel, b"stop", &[]).is_ok()
-            && dross_rt::sys::channel_read(channel, &mut reply, &mut [], dross_rt::sys::after_ms(180_000)) == Ok((8, 0))
-            && i64::from_le_bytes(reply) == 0;
-        if !drained {
-            crate::println!("native graphics did not drain for {reason}; custody retained");
-            let word = core::sync::atomic::AtomicU32::new(0);
-            loop { let _ = dross_rt::sys::park(&word, 0, dross_rt::FOREVER); }
-        }
-    }
-    let deadline = dross_rt::sys::clock().saturating_add(dross_abi::personality::UNMOUNT_NS);
-    if let Err(error) = crate::linux::unix::vfs::unmount_all(deadline) {
-        crate::println!("{reason}: storage drain incomplete ({error:?}); forcing restart");
-    }
-    if let Some(h) = crate::mem::system_handle() {
-        // As Linux, a reason the machine can't carry still restarts it, as usual.
-        if let Err(error) = dross_rt::sys::system_reset(h, restart) {
-            crate::println!("{reason}: restart reason {restart} refused ({error:?}); restarting as usual");
-            let _ = dross_rt::sys::system_reset(h, dross_rt::abi::restart::NORMAL);
-        }
-    }
-    dross_rt::sys::exit(-1)
 }
