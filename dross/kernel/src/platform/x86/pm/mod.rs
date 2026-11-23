@@ -18,7 +18,9 @@ mod platform;
 pub mod qemu_test;
 #[cfg(feature = "pm-platform-test")]
 pub use platform::audit_no_sleep;
-pub use platform::{configure as configure_platform, system_suspend};
+#[cfg(feature = "pm-platform-test")]
+use platform::system_suspend;
+pub use platform::{configure as configure_platform, system_suspend_wire};
 pub use fch::{configuration_mmio_owned, controller_io_owned, owned_bdf as platform_owned_bdf};
 
 const RUNNING: u32 = 0;
