@@ -557,20 +557,27 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         current: None,
     };
     dns.current = dns.configured[0];
-    let resolver = if resolver_endpoint.is_some() || !providers.is_empty() {
+    let mut resolver = if resolver_endpoint.is_some() || !providers.is_empty() {
         Some(match dns.configured[0] {
             Some(server) => oscar_resolver::Resolver::new(server).map_err(|_| Error::InvalidArgs)?,
             // Lookups wait for a link with a server, from its configuration or its lease.
             None if dhcp || seed.value("dhcp2") == Some("1") || dns.configured[1].is_some() => {
                 oscar_resolver::Resolver::without_server().map_err(|_| Error::NoMemory)?
             }
-            None if resolver_endpoint.is_some() => return Err(Error::InvalidArgs),
+            None if resolver_endpoint.is_some() && seed.value("dns-hosts").is_none() => return Err(Error::InvalidArgs),
             // net/resolve alone: lookups wait for a server, as with a lease.
             None => oscar_resolver::Resolver::without_server().map_err(|_| Error::NoMemory)?,
         })
     } else {
         None
     };
+    if let Some(entries) = seed.value("dns-hosts") {
+        let resolver = resolver.as_mut().ok_or(Error::InvalidArgs)?;
+        for entry in entries.split(',') {
+            let (name, address) = entry.split_once('=').ok_or(Error::InvalidArgs)?;
+            resolver.add_host(name, ipv4(address)?).map_err(|_| Error::InvalidArgs)?;
+        }
+    }
     let mut resolvers = Vec::new();
     resolvers.try_reserve_exact(MAX_RESOLVERS).map_err(|_| Error::NoMemory)?;
     let resolver_factory = resolver_endpoint

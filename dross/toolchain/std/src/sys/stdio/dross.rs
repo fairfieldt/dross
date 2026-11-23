@@ -23,6 +23,8 @@ impl Stderr {
 fn result(n: isize) -> io::Result<usize> {
     if n >= 0 {
         Ok(n as usize)
+    } else if n < -256 {
+        Err(crate::sys::fs::error((-256 - n) as i32))
     } else {
         Err(crate::sys::pipe::error(n as i32))
     }

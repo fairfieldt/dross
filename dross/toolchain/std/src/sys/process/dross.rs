@@ -5,7 +5,6 @@ use crate::num::NonZero;
 use crate::path::Path;
 use crate::process::StdioPipes;
 use crate::sys::fs::File;
-use crate::sys::unsupported;
 use crate::{fmt, io};
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -13,6 +12,7 @@ use crate::{fmt, io};
 ////////////////////////////////////////////////////////////////////////////////
 
 pub struct Command {
+    network: NetworkGrants,
     program: OsString,
     args: Vec<OsString>,
     env: CommandEnv,
@@ -30,14 +30,29 @@ pub enum Stdio {
     MakePipe,
     ParentStdout,
     ParentStderr,
-    // File description delegation needs a shared cross-process cursor.
     InheritFile(File),
     Pipe(ChildPipe),
 }
 
+struct NetworkGrants([u32; 3]);
+impl Drop for NetworkGrants {
+    fn drop(&mut self) {
+        for handle in self.0 {
+            if handle != 0 {
+                unsafe { dross_host_process_close(handle) };
+            }
+        }
+    }
+}
+
 impl Command {
+    pub(crate) fn set_network(&mut self, handles: [u32; 3]) {
+        self.network = NetworkGrants(handles);
+    }
+
     pub fn new(program: &OsStr) -> Command {
         Command {
+            network: NetworkGrants([0; 3]),
             program: program.to_owned(),
             args: vec![program.to_owned()],
             env: Default::default(),
@@ -103,6 +118,7 @@ impl Command {
         default: Stdio,
         needs_stdin: bool,
     ) -> io::Result<(Process, StdioPipes)> {
+        let mut grants = crate::mem::replace(&mut self.network, NetworkGrants([0; 3]));
         let env = self.env.capture();
         let cwd = match &self.cwd {
             Some(p) => crate::sys::paths::resolve(Path::new(p))?,
@@ -116,28 +132,40 @@ impl Command {
         bytes.extend_from_slice(&(env.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&[0; 4]);
         let direct = self.program.as_encoded_bytes().contains(&b'/');
-        let candidates: Vec<_> = if direct {
-            vec![crate::sys::paths::resolve(Path::new(&self.program))?]
-        } else if let Some(path) = env.get(OsStr::new("PATH")) {
-            crate::env::split_paths(path)
-                .map(|p| crate::sys::paths::resolve(&p.join(&self.program)))
-                .collect::<io::Result<_>>()?
-        } else {
-            vec![crate::sys::paths::resolve(Path::new(&self.program))?]
-        };
+        if self.program.is_empty() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let search = env.get(OsStr::new("PATH")).filter(|_| !direct);
+        let dirs = search.map(|path| crate::env::split_paths(path));
+        let candidates = dirs
+            .into_iter()
+            .flatten()
+            .map(|dir| dir.join(&self.program))
+            .chain(
+                search
+                    .is_none()
+                    .then(|| Path::new(&self.program).to_owned()),
+            );
         let mut chosen = None;
-        for path in candidates {
-            match crate::fs::metadata(&path) {
-                Ok(info) if info.is_file() => {
+        let mut missing = io::ErrorKind::NotFound;
+        for candidate in candidates {
+            let candidate = crate::sys::paths::resolve(&cwd.join(candidate))
+                .and_then(|path| crate::fs::metadata(&path).map(|info| (path, info)));
+            match candidate {
+                Ok((path, info)) if info.is_file() => {
                     chosen = Some(path);
                     break;
                 }
-                Ok(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+                Ok(_) => missing = io::ErrorKind::PermissionDenied,
+                Err(e) if search.is_some() && e.kind() == io::ErrorKind::PermissionDenied => {
+                    missing = io::ErrorKind::PermissionDenied;
+                }
+                Err(e) if search.is_some() && e.kind() == io::ErrorKind::NotADirectory => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
         }
-        let exe = chosen.ok_or(io::ErrorKind::NotFound)?;
+        let exe = chosen.ok_or(missing)?;
         fn field(out: &mut Vec<u8>, s: &OsStr) -> io::Result<()> {
             let s = s.as_encoded_bytes();
             if s.contains(&0) || out.len().saturating_add(s.len()).saturating_add(4) > (1 << 20) - 4
@@ -188,14 +216,18 @@ impl Command {
                 }
                 Stdio::ParentStdout => (3, 1),
                 Stdio::ParentStderr => (3, 2),
-                Stdio::InheritFile(_) => return unsupported(),
+                Stdio::InheritFile(file) => (4, file.description_id()),
             };
             io[i * 2] = kind;
             io[i * 2 + 1] = id;
         }
         let (mut handle, mut pid) = (0, 0);
         let status = unsafe {
-            dross_host_spawn(
+            let [connect, resolver, services] = crate::mem::take(&mut grants.0);
+            dross_host_spawn_network(
+                connect,
+                resolver,
+                services,
                 bytes.as_ptr(),
                 bytes.len(),
                 io.as_ptr(),
@@ -221,7 +253,10 @@ impl Command {
     }
 }
 unsafe extern "C" {
-    fn dross_host_spawn(
+    fn dross_host_spawn_network(
+        connect: u32,
+        resolver: u32,
+        services: u32,
         bytes: *const u8,
         length: usize,
         io: *const usize,
@@ -405,6 +440,9 @@ impl Drop for Process {
     }
 }
 impl Process {
+    pub(crate) fn raw_handle(&self) -> u32 {
+        self.handle
+    }
     pub fn id(&self) -> u32 {
         self.pid
     }

@@ -14,6 +14,10 @@
       return (void *)(uintptr_t)__LINE__;                                      \
     }                                                                          \
   } while (0)
+void c_set_errno(void) {
+  errno = EACCES;
+}
+
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
 static pthread_once_t once = PTHREAD_ONCE_INIT;

@@ -79,6 +79,7 @@ static inline int oscar_network_request_decode(const uint8_t*p,size_t n,size_t h
  }else if(h->protocol==OSCAR_PROTOCOL_TCP_LISTENER&&h->ordinal==OSCAR_TCP_LISTENER_ACCEPT){if(size!=8||oscar_get32(b+4))return -1;out->rights=oscar_get32(b);if(out->rights&~OSCAR_STREAM_ALL_RIGHTS)return -1;}
  else if(h->protocol==OSCAR_PROTOCOL_TCP_STREAM&&(h->ordinal==OSCAR_TCP_STREAM_READ||h->ordinal==OSCAR_TCP_STREAM_PEEK)){if(size!=8||oscar_get32(b+4))return -1;out->maximum=oscar_get32(b);if(!out->maximum||out->maximum>OSCAR_MAX_NETWORK_BYTES)return -1;}
  else if(h->protocol==OSCAR_PROTOCOL_TCP_STREAM&&h->ordinal==OSCAR_TCP_STREAM_WRITE){if(size<8||oscar_get32(b+4))return -1;out->data_bytes=oscar_get32(b);if(out->data_bytes>OSCAR_MAX_NETWORK_BYTES||size!=8+out->data_bytes)return -1;out->data=b+8;}
+ else if(h->protocol==OSCAR_PROTOCOL_TCP_LISTENER&&h->ordinal==OSCAR_TCP_LISTENER_TAKE_ERROR){if(size)return -1;}
  else if(h->ordinal==4){if(size)return -1;}
  else if(h->ordinal==5){if(size!=16||oscar_get32(b+4))return -1;out->mask=oscar_get32(b);out->key=oscar_get64(b+8);if(!out->mask||(out->mask&~oscar_network_signal_mask(h->protocol)))return -1;want_handles=1;}
  else if(h->ordinal==6){if(size!=16)return -1;out->subscription=oscar_get64(b);out->revision=oscar_get64(b+8);if(!out->subscription||!out->revision)return -1;}

@@ -141,6 +141,67 @@ unsafe extern "C" fn dross_host_udp_subscribe(
     }
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_udp_option(
+    id: usize,
+    option: u32,
+    set: bool,
+    value: *mut u32,
+) -> i32 {
+    let Ok(option) = datagram::Ipv4Option::from_wire(option) else {
+        return 4;
+    };
+    let requested = set.then(|| unsafe { *value });
+    if requested.is_some_and(|v| !option.accepts(v)) {
+        return 14;
+    }
+    match unsafe { socket(id) }
+        .rpc
+        .lock()
+        .ipv4_option(option, requested, deadline())
+    {
+        Ok(actual) => {
+            unsafe { *value = actual };
+            0
+        }
+        Err(failure) => error(failure),
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_udp_ttl(id: usize, set: bool, value: *mut u32) -> i32 {
+    let requested = if set {
+        let Some(limit) = u8::try_from(unsafe { *value })
+            .ok()
+            .and_then(core::num::NonZeroU8::new)
+        else {
+            return 14;
+        };
+        Some(limit)
+    } else {
+        None
+    };
+    match unsafe { socket(id) }
+        .rpc
+        .lock()
+        .hop_limit(requested, deadline())
+    {
+        Ok(limit) => {
+            unsafe { *value = u32::from(limit.get()) };
+            0
+        }
+        Err(failure) => error(failure),
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_udp_take_error(id: usize, out: *mut i32) -> i32 {
+    match unsafe { socket(id) }.rpc.lock().take_error(deadline()) {
+        Ok(pending) => {
+            unsafe { *out = pending.map(error).unwrap_or(0) };
+            0
+        }
+        Err(failure) => error(failure),
+    }
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn dross_host_udp_error(id: usize, out: *mut i32) -> i32 {
     match unsafe { socket(id) }.rpc.lock().info(deadline()) {
         Ok(info) => {

@@ -18,63 +18,21 @@ pub trait Environment {
     fn read(&mut self, path: &str) -> Result<String, String>;
 }
 
-/// Quotes and backslash escaping, with empty quoted arguments preserved. Unsupported
-/// operators fail explicitly instead of accidentally invoking a different command.
+mod words;
+pub use words::{Token, Word, tokenize};
+
+/// The interactive command line accepts one command with literal, quoted arguments.
 pub fn parse(line: &str) -> Result<Vec<String>, &'static str> {
     if line.len() > MAX_TEXT {
         return Err("command too long");
     }
     let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    let mut escape = false;
-    let mut started = false;
-    for c in line.chars() {
-        if escape {
-            word.push(c);
-            escape = false;
-            started = true;
-            continue;
-        }
-        if c == '\\' && quote != Some('\'') {
-            escape = true;
-            started = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            } else {
-                word.push(c);
-            }
-            continue;
-        }
-        match c {
-            '\'' | '"' => {
-                quote = Some(c);
-                started = true;
-            }
-            '|' | '&' | ';' | '<' | '>' => return Err("operators are not supported"),
-            c if c.is_whitespace() => {
-                if started {
-                    words.push(core::mem::take(&mut word));
-                    started = false;
-                }
-            }
-            c => {
-                word.push(c);
-                started = true;
-            }
-        }
-        if words.len() > 64 {
+    for token in tokenize(line, false)? {
+        let Token::Word(word) = token else { return Err("operators are not supported"); };
+        if words.len() >= 65 {
             return Err("too many arguments");
         }
-    }
-    if escape || quote.is_some() {
-        return Err("unfinished quote or escape");
-    }
-    if started {
-        words.push(word);
+        words.push(word.expand(|_| String::new()));
     }
     Ok(words)
 }

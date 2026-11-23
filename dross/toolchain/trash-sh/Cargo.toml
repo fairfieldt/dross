@@ -1,0 +1,19 @@
+[package]
+name = "oscar-sh"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+oscar-desktop = { path = "../../desktop/core" }
+
+[target.'cfg(target_os = "dross")'.dependencies]
+dross-host = { path = "../host" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }
+
+[profile.release]
+panic = "abort"

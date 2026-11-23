@@ -20,6 +20,10 @@ impl Pipe {
 unsafe fn pipe<'a>(id: usize) -> &'a Pipe {
     unsafe { &*(id as *const Pipe) }
 }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_pipe_handle(id: usize) -> u32 {
+    unsafe { pipe(id) }.endpoint.as_handle().as_raw().0
+}
 pub(crate) fn adopt(endpoint: Channel, reading: bool) -> usize {
     Box::into_raw(Box::new(Pipe { endpoint, reading })) as usize
 }

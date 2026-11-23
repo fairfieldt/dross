@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 static STAGE: AtomicU32 = AtomicU32::new(0);
 use std::{
     env, fs,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     process::{self, Command, Stdio},
     thread,
     time::Duration,
@@ -56,6 +56,111 @@ pub fn child() {
         _ => {}
     }
 }
+fn check_stream_rights() {
+    use dross_rt::deadline::{Deadline, Duration};
+    use dross_rt::protocol::filesystem::{File, FileError, open_flags::{READ, WRITE}};
+    let deadline = Deadline::from_now(Duration::from_secs(5));
+    let mut root = dross_host::files(deadline).unwrap();
+    let mut file = root.open("work/source", READ, deadline).unwrap();
+    assert!(matches!(file.open_stream(WRITE, 0, false, deadline), Err(FileError::Denied)));
+    let mut first = file.open_stream(READ, 0, false, deadline).unwrap();
+    let mut second = file.open_stream(READ, 0, false, deadline).unwrap();
+    let mut clone = File::new(first.clone_stream(READ, deadline).unwrap()).unwrap();
+    assert!(matches!(clone.clone_stream(WRITE, deadline), Err(FileError::Denied)));
+    assert!(matches!(clone.write_stream(b"x", deadline), Err(FileError::Denied)));
+    assert!(clone.truncate(0, deadline).is_err());
+    assert_eq!(first.read_stream(1, deadline).unwrap(), b"_");
+    assert_eq!(clone.read_stream(1, deadline).unwrap(), b"n");
+    assert_eq!(second.read_stream(1, deadline).unwrap(), b"_");
+}
+
+fn redirected_files() {
+    use std::os::dross::fs::FileExt;
+    let open = |path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap()
+    };
+    let mut source = open("work/source");
+    source.write_all(b"_native streams").unwrap();
+    source.seek(SeekFrom::Start(1)).unwrap();
+    let mut destination = open("work/destination");
+    destination.write_all(b"prefix: ").unwrap();
+    // The inode lives entirely through the retained open description.
+    fs::remove_file("work/destination").unwrap();
+    let status = Command::new("/bin/std-child")
+        .arg("--native-inherit")
+        .stdin(source.try_clone().unwrap())
+        .stdout(destination.try_clone().unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut start = [0; 1];
+    source.read_exact_at(&mut start, 0).unwrap();
+    assert_eq!(start, *b"_");
+    assert_eq!(source.stream_position().unwrap(), 15);
+    assert_eq!(destination.stream_position().unwrap(), 22);
+    destination.rewind().unwrap();
+    let mut bytes = Vec::new();
+    destination.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"prefix: native streams");
+    assert_eq!(
+        Command::new("/bin/std-child")
+            .stdout(fs::File::open("work/source").unwrap())
+            .spawn()
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let mut append = fs::OpenOptions::new()
+        .append(true)
+        .open("work/source")
+        .unwrap();
+    append.rewind().unwrap();
+    let mut echo = Command::new("/bin/std-child")
+        .arg("--native-echo")
+        .stdin(Stdio::piped())
+        .stdout(append.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    echo.stdin.take().unwrap().write_all(b"!").unwrap();
+    assert!(echo.wait().unwrap().success());
+    assert_eq!(append.stream_position().unwrap(), 16);
+    assert_eq!(fs::read("work/source").unwrap(), b"_native streams!");
+    check_stream_rights();
+    fs::remove_file("work/source").unwrap();
+
+    let owner = open("work/locked");
+    owner.lock().unwrap();
+    let competitor = fs::OpenOptions::new()
+        .write(true)
+        .open("work/locked")
+        .unwrap();
+    let mut child = Command::new("/bin/std-child")
+        .arg("--native-sleep")
+        .stdin(owner)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut [0; 5])
+        .unwrap();
+    assert!(matches!(
+        competitor.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    competitor.try_lock().unwrap();
+    fs::remove_file("work/locked").unwrap();
+}
+
 pub fn check() {
     let (done, finished) = std::sync::mpsc::channel();
     let watchdog = thread::spawn(move || {
@@ -67,10 +172,9 @@ pub fn check() {
     unsafe {
         env::set_var("REMOVE_ME", "inherited");
     }
-    let raw = unsafe {
-        std::ffi::OsString::from_encoded_bytes_unchecked(b"space newline\n@files\n\xff".to_vec())
-    };
-    let binary = unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(b"\xff\xfe".to_vec()) };
+    use std::os::dross::ffi::OsStringExt;
+    let raw = std::ffi::OsString::from_vec(b"space newline\n@files\n\xff".to_vec());
+    let binary = std::ffi::OsString::from_vec(b"\xff\xfe".to_vec());
     STAGE.store(1, Ordering::Relaxed);
     let mut child = Command::new("/bin/std-child")
         .arg("--native-child")
@@ -153,6 +257,14 @@ pub fn check() {
     assert!(inherited.status.success());
     assert_eq!(inherited.stdout, b"grandchild\0\xff");
     assert!(inherited.stderr.is_empty());
+    assert!(Command::new("./std-child")
+        .current_dir("/bin")
+        .arg("--native-echo")
+        .output()
+        .unwrap()
+        .status.success());
+    // An earlier PATH entry can contain a directory with the executable's name.
+    fs::create_dir("/work/std-child").unwrap();
     // The pipe conversion supports an explicitly shared native pipeline.
     for _ in 0..24 {
         STAGE.store(9, Ordering::Relaxed);
@@ -165,7 +277,8 @@ pub fn check() {
         let (mut receive, output) = io::pipe().unwrap();
         let mut child = Command::new("std-child")
             .env_clear()
-            .env("PATH", "/absent:/bin")
+            .current_dir("/bin")
+            .env("PATH", "../blocked:/work:.")
             .arg("--native-echo")
             .stdin(Stdio::from(input))
             .stdout(Stdio::from(output))
@@ -202,10 +315,12 @@ pub fn check() {
             .is_err()
     );
     STAGE.store(11, Ordering::Relaxed);
+    redirected_files();
+    fs::remove_dir("/work/std-child").unwrap();
     fs::remove_file("work/child.txt").unwrap();
     fs::remove_dir("work").unwrap();
     done.send(()).unwrap(); watchdog.join().unwrap();
     println!(
-        "std-smoke: native subprocess binary args/env, cwd, stdin, concurrent output, PATH, explicit pipeline, exit/wait/kill passed"
+        "std-smoke: native subprocess binary args/env, cwd, stdin, concurrent output, PATH, explicit pipeline, shared file stdio, exit/wait/kill passed"
     );
 }

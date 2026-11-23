@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Oscar system information</title>
+<style>
+:root {{ color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }}
+main {{ max-width: 38rem; margin: 10vh auto; padding: 0 1.25rem; }}
+h1 {{ line-height: 1.2; }}
+dl {{ display: grid; grid-template-columns: auto 1fr; }}
+dt, dd {{ margin: 0; padding: .65rem 0; border-bottom: 1px solid GrayText; }}
+dd {{ text-align: right; font-variant-numeric: tabular-nums; }}
+</style>
+<main>
+<h1>Oscar system information</h1>
+<dl>
+<dt>Architecture</dt><dd>{arch}</dd>
+<dt>CPUs</dt><dd>{cpus}</dd>
+<dt>Physical memory</dt><dd>{memory} MiB</dd>
+<dt>Uptime</dt><dd>{hours}h {minutes}m {seconds}s</dd>
+</dl>
+<a href="/api/system">View JSON</a>
+</main>
+</html>

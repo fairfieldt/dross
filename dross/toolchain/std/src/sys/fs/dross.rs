@@ -29,6 +29,7 @@ unsafe extern "C" {
         to_len: usize,
         out: *mut u64,
     ) -> i32;
+    fn dross_host_readlink(path: *const u8, len: usize, out: *mut u8, capacity: usize) -> isize;
     fn dross_host_readdir(
         path: *const u8,
         len: usize,
@@ -36,7 +37,7 @@ unsafe extern "C" {
         emit: extern "C" fn(*mut (), *const u8, usize, u32, u64),
     ) -> i32;
 }
-fn error(code: i32) -> io::Error {
+pub(crate) fn error(code: i32) -> io::Error {
     use io::ErrorKind::*;
     match code {
         1 => NotFound,
@@ -88,9 +89,10 @@ fn native_path(path: &Path) -> io::Result<String> {
     }
     Ok(path)
 }
-fn path_op(op: u32, path: &Path, to: &Path) -> io::Result<[u64; 4]> {
-    let (path, to) = (native_path(path)?, native_path(to)?);
-    let mut out = [0; 4];
+fn path_op(op: u32, path: &Path, to: Option<&Path>) -> io::Result<[u64; 5]> {
+    let path = native_path(path)?;
+    let to = to.map(native_path).transpose()?.unwrap_or_default();
+    let mut out = [0; 5];
     result(unsafe {
         dross_host_path_op(
             op,
@@ -104,16 +106,37 @@ fn path_op(op: u32, path: &Path, to: &Path) -> io::Result<[u64; 4]> {
     Ok(out)
 }
 #[derive(Clone, Debug)]
-pub struct FileAttr([u64; 4]);
+pub struct FileAttr([u64; 5]);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilePermissions(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileType(u32);
 #[derive(Clone, Copy, Debug, Default)]
-pub struct FileTimes;
+pub struct FileTimes {
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+}
 impl FileTimes {
-    pub fn set_accessed(&mut self, _: SystemTime) {}
-    pub fn set_modified(&mut self, _: SystemTime) {}
+    fn arguments(self) -> io::Result<[u64; 3]> {
+        let mut args = [0; 3];
+        for (index, time) in [self.accessed, self.modified].into_iter().enumerate() {
+            if let Some(time) = time {
+                args[index] = time
+                    .sub_time(&UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| d.as_nanos().try_into().ok())
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                args[2] |= 1 << index;
+            }
+        }
+        Ok(args)
+    }
+    pub fn set_accessed(&mut self, value: SystemTime) {
+        self.accessed = Some(value);
+    }
+    pub fn set_modified(&mut self, value: SystemTime) {
+        self.modified = Some(value);
+    }
 }
 impl FileAttr {
     pub fn size(&self) -> u64 {
@@ -127,11 +150,13 @@ impl FileAttr {
     }
     pub fn modified(&self) -> io::Result<SystemTime> {
         UNIX_EPOCH
-            .checked_add_duration(&crate::time::Duration::from_secs(self.0[2]))
+            .checked_add_duration(&crate::time::Duration::from_nanos(self.0[2]))
             .ok_or(io::ErrorKind::InvalidData.into())
     }
     pub fn accessed(&self) -> io::Result<SystemTime> {
-        unsupported()
+        UNIX_EPOCH
+            .checked_add_duration(&crate::time::Duration::from_nanos(self.0[4]))
+            .ok_or(io::ErrorKind::InvalidData.into())
     }
     pub fn created(&self) -> io::Result<SystemTime> {
         unsupported()
@@ -209,32 +234,36 @@ impl Drop for Inner {
 #[derive(Debug)]
 pub struct File(Arc<Inner>);
 impl File {
+    pub(crate) fn description_id(&self) -> usize {
+        self.0.0
+    }
+
     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<Self> {
-        if opts.append {
-            return unsupported();
-        }
-        if !opts.read && !opts.write
-            || !opts.write && (opts.create || opts.create_new || opts.truncate)
+        let writing = opts.write || opts.append;
+        if !opts.read && !writing
+            || !writing && (opts.create || opts.create_new || opts.truncate)
+            || opts.append && opts.truncate && !opts.create_new
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let path = native_path(path)?;
         let flags = u32::from(opts.read)
-            | u32::from(opts.write) << 1
+            | u32::from(writing) << 1
             | u32::from(opts.create || opts.create_new) << 2
             | u32::from(opts.truncate && !opts.create_new) << 3
-            | u32::from(opts.create_new) << 4;
+            | u32::from(opts.create_new) << 4
+            | u32::from(opts.append) << 6;
         let mut file = 0;
         result(unsafe { dross_host_file_open(path.as_ptr(), path.len(), flags, &mut file) })?;
         Ok(Self(Arc::new(Inner(file))))
     }
-    fn op(&self, op: u32, arg: u64) -> io::Result<[u64; 4]> {
-        let mut out = [0; 4];
+    fn op(&self, op: u32, arg: u64) -> io::Result<[u64; 5]> {
+        let mut out = [0; 5];
         result(unsafe { dross_host_file_op(self.0.0, op, arg, out.as_mut_ptr()) })?;
         Ok(out)
     }
     pub fn file_attr(&self) -> io::Result<FileAttr> {
-        Ok(FileAttr(self.op(0, 0)?))
+        Ok(FileAttr(self.op(4, 0)?))
     }
     pub fn fsync(&self) -> io::Result<()> {
         self.op(1, 0).map(|_| ())
@@ -300,23 +329,49 @@ impl File {
     pub fn set_permissions(&self, perm: FilePermissions) -> io::Result<()> {
         self.op(3, perm.0 as u64).map(|_| ())
     }
-    pub fn set_times(&self, _: FileTimes) -> io::Result<()> {
-        unsupported()
+    pub fn set_times(&self, times: FileTimes) -> io::Result<()> {
+        let mut args = times.arguments()?;
+        let flags = args[2];
+        if flags == 0 {
+            return Ok(());
+        }
+        result(unsafe { dross_host_file_op(self.0.0, 5, flags, args.as_mut_ptr()) })
+    }
+    fn acquire(&self, mode: u64) -> io::Result<()> {
+        let mut delay = crate::time::Duration::from_millis(1);
+        loop {
+            match self.op(6, mode) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    crate::thread::sleep(delay);
+                    delay = (delay * 2).min(crate::time::Duration::from_millis(32));
+                }
+                result => return result.map(|_| ()),
+            }
+        }
     }
     pub fn lock(&self) -> io::Result<()> {
-        unsupported()
+        self.acquire(2)
     }
     pub fn lock_shared(&self) -> io::Result<()> {
-        unsupported()
+        self.acquire(1)
     }
     pub fn unlock(&self) -> io::Result<()> {
-        unsupported()
+        self.op(6, 0).map(|_| ())
+    }
+    fn try_acquire(&self, mode: u64) -> Result<(), TryLockError> {
+        self.op(6, mode).map(|_| ()).map_err(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                TryLockError::WouldBlock
+            } else {
+                TryLockError::Error(e)
+            }
+        })
     }
     pub fn try_lock(&self) -> Result<(), TryLockError> {
-        Err(TryLockError::Error(crate::sys::pal::unsupported_err()))
+        self.try_acquire(2)
     }
     pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
-        self.try_lock()
+        self.try_acquire(1)
     }
 }
 #[derive(Debug)]
@@ -326,7 +381,7 @@ impl DirBuilder {
         Self
     }
     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
-        path_op(1, p, Path::new("")).map(|_| ())
+        path_op(1, p, None).map(|_| ())
     }
 }
 #[derive(Debug)]
@@ -350,7 +405,7 @@ impl DirEntry {
         self.path.file_name().unwrap().to_os_string()
     }
     pub fn metadata(&self) -> io::Result<FileAttr> {
-        stat(&self.path)
+        lstat(&self.path)
     }
     pub fn file_type(&self) -> io::Result<FileType> {
         Ok(FileType(self.mode & 0o170000))
@@ -388,25 +443,19 @@ pub fn readdir(path: &Path) -> io::Result<ReadDir> {
     Ok(ReadDir(listing.entries.into_iter()))
 }
 pub fn stat(path: &Path) -> io::Result<FileAttr> {
-    Ok(FileAttr(path_op(0, path, Path::new(""))?))
+    Ok(FileAttr(path_op(5, path, None)?))
 }
 pub fn lstat(path: &Path) -> io::Result<FileAttr> {
-    stat(path)
+    Ok(FileAttr(path_op(7, path, None)?))
 }
 pub fn unlink(path: &Path) -> io::Result<()> {
-    if stat(path)?.file_type().is_dir() {
-        return Err(io::ErrorKind::IsADirectory.into());
-    }
-    path_op(2, path, Path::new("")).map(|_| ())
+    path_op(9, path, None).map(|_| ())
 }
 pub fn rmdir(path: &Path) -> io::Result<()> {
-    if !stat(path)?.file_type().is_dir() {
-        return Err(io::ErrorKind::NotADirectory.into());
-    }
-    path_op(2, path, Path::new("")).map(|_| ())
+    path_op(10, path, None).map(|_| ())
 }
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
-    path_op(3, from, to).map(|_| ())
+    path_op(3, from, Some(to)).map(|_| ())
 }
 pub fn exists(path: &Path) -> io::Result<bool> {
     match stat(path) {
@@ -423,20 +472,47 @@ pub fn set_perm(path: &Path, perm: FilePermissions) -> io::Result<()> {
 pub fn set_perm_nofollow(path: &Path, perm: FilePermissions) -> io::Result<()> {
     set_perm(path, perm)
 }
-pub fn set_times(_: &Path, _: FileTimes) -> io::Result<()> {
-    unsupported()
+pub fn set_times(path: &Path, times: FileTimes) -> io::Result<()> {
+    set_path_times(11, path, times)
 }
-pub fn set_times_nofollow(_: &Path, _: FileTimes) -> io::Result<()> {
-    unsupported()
+pub fn set_times_nofollow(path: &Path, times: FileTimes) -> io::Result<()> {
+    set_path_times(12, path, times)
 }
-pub fn readlink(_: &Path) -> io::Result<PathBuf> {
-    unsupported()
+fn set_path_times(op: u32, path: &Path, times: FileTimes) -> io::Result<()> {
+    let path = native_path(path)?;
+    let mut args = times.arguments()?;
+    result(unsafe {
+        dross_host_path_op(op, path.as_ptr(), path.len(), b"".as_ptr(), 0, args.as_mut_ptr())
+    })
 }
-pub fn symlink(_: &Path, _: &Path) -> io::Result<()> {
-    unsupported()
+pub fn readlink(path: &Path) -> io::Result<PathBuf> {
+    let path = native_path(path)?;
+    let mut bytes = vec![0; 4096];
+    let size = count(unsafe {
+        dross_host_readlink(path.as_ptr(), path.len(), bytes.as_mut_ptr(), bytes.len())
+    })?;
+    bytes.truncate(size);
+    Ok(PathBuf::from(unsafe {
+        OsString::from_encoded_bytes_unchecked(bytes)
+    }))
 }
-pub fn link(_: &Path, _: &Path) -> io::Result<()> {
-    unsupported()
+pub fn symlink(target: &Path, name: &Path) -> io::Result<()> {
+    let name = native_path(name)?;
+    let target = target.as_os_str().as_encoded_bytes();
+    let mut out = [0; 5];
+    result(unsafe {
+        dross_host_path_op(
+            8,
+            name.as_ptr(),
+            name.len(),
+            target.as_ptr(),
+            target.len(),
+            out.as_mut_ptr(),
+        )
+    })
+}
+pub fn link(from: &Path, to: &Path) -> io::Result<()> {
+    path_op(6, from, Some(to)).map(|_| ())
 }
 pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     stat(path)?;
@@ -480,5 +556,5 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
     Ok(copied)
 }
 pub fn remove_dir_all(path: &Path) -> io::Result<()> {
-    path_op(4, path, Path::new("")).map(|_| ())
+    path_op(4, path, None).map(|_| ())
 }

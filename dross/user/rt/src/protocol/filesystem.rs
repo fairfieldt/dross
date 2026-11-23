@@ -52,6 +52,7 @@ pub mod file_ops {
     pub const TRUNCATE: u32 = 4;
     pub const SYNC: u32 = 5;
     pub const SET_PERMISSIONS: u32 = 6;
+    pub const APPEND: u32 = super::super::schema::FILE_APPEND;
     pub const SET_LOCKS: u32 = super::super::schema::FILE_SET_LOCKS;
     pub const HAS_CONFLICT: u32 = super::super::schema::FILE_HAS_CONFLICT;
     pub const SHARED_REGION: u32 = super::super::schema::FILE_SHARED_REGION;
@@ -129,6 +130,7 @@ pub struct Info {
     pub inode: u64,
     pub size: u64,
     pub modified: u64,
+    pub accessed: u64,
     pub mode: u32,
 }
 impl Info {
@@ -142,6 +144,7 @@ impl Info {
             inode: long(0),
             size: long(8),
             modified: long(24),
+            accessed: long(16),
             mode: u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
         })
     }
@@ -333,6 +336,19 @@ impl Directory {
         )
     }
 
+    pub fn read_link(&mut self, path: &str, deadline: Deadline) -> Result<Vec<u8>, FileError> {
+        self.call(super::schema::FILES_READ_LINK, &[path.as_bytes()], deadline)
+            .map(|(target, _)| target)
+    }
+
+    pub fn link_info(&mut self, path: &str, deadline: Deadline) -> Result<Info, FileError> {
+        Info::decode(
+            &self
+                .call(super::schema::FILES_LINK_INFO, &[path.as_bytes()], deadline)?
+                .0,
+        )
+    }
+
     pub fn create_directory(&mut self, path: &str, deadline: Deadline) -> Result<(), FileError> {
         self.call(
             directory_ops::CREATE_DIRECTORY,
@@ -348,11 +364,80 @@ impl Directory {
             .map(|_| ())
     }
 
+    pub fn unlink(
+        &mut self,
+        path: &str,
+        directory: bool,
+        deadline: Deadline,
+    ) -> Result<(), FileError> {
+        let ordinal = if directory {
+            super::schema::FILES_REMOVE_DIRECTORY
+        } else {
+            super::schema::FILES_UNLINK_FILE
+        };
+        self.call(ordinal, &[path.as_bytes()], deadline).map(|_| ())
+    }
+
+    pub fn symlink(
+        &mut self,
+        name: &str,
+        target: &[u8],
+        deadline: Deadline,
+    ) -> Result<(), FileError> {
+        let name_len = (name.len() as u32).to_le_bytes();
+        self.call(
+            super::schema::FILES_SYMLINK,
+            &[&name_len, name.as_bytes(), target],
+            deadline,
+        )
+        .map(|_| ())
+    }
+
+    pub fn set_times(
+        &mut self,
+        path: &str,
+        flags: u32,
+        accessed: u64,
+        modified: u64,
+        deadline: Deadline,
+    ) -> Result<(), FileError> {
+        self.call(
+            super::schema::FILES_SET_TIMES,
+            &[
+                &flags.to_le_bytes(),
+                &accessed.to_le_bytes(),
+                &modified.to_le_bytes(),
+                path.as_bytes(),
+            ],
+            deadline,
+        )
+        .map(|_| ())
+    }
+
+    pub fn remove_tree(&mut self, path: &str, deadline: Deadline) -> Result<(), FileError> {
+        self.call(directory_ops::REMOVE_TREE, &[path.as_bytes()], deadline)
+            .map(|_| ())
+    }
+
     /// Moves within this directory, replacing what `to` names.
     pub fn rename(&mut self, from: &str, to: &str, deadline: Deadline) -> Result<(), FileError> {
+        self.two_paths(directory_ops::RENAME, from, to, deadline)
+    }
+
+    pub fn hard_link(&mut self, from: &str, to: &str, deadline: Deadline) -> Result<(), FileError> {
+        self.two_paths(super::schema::FILES_HARD_LINK, from, to, deadline)
+    }
+
+    fn two_paths(
+        &mut self,
+        ordinal: u32,
+        from: &str,
+        to: &str,
+        deadline: Deadline,
+    ) -> Result<(), FileError> {
         let length = (from.len() as u32).to_le_bytes();
         self.call(
-            directory_ops::RENAME,
+            ordinal,
             &[&length, from.as_bytes(), to.as_bytes()],
             deadline,
         )
@@ -379,6 +464,103 @@ impl File {
             rpc: Rpc::new(endpoint, PROTOCOL_FILE)?,
         })
     }
+    fn stream_endpoint(
+        &mut self,
+        ordinal: u32,
+        parts: &[&[u8]],
+        deadline: Deadline,
+    ) -> Result<OwnedHandle, FileError> {
+        let (body, handle) = result(self.rpc.call(ordinal, parts, None, deadline)?)?;
+        if !body.is_empty() {
+            return Err(FileError::Failed);
+        }
+        handle.ok_or(FileError::Failed)
+    }
+
+    /// Register a local rendezvous on this pinned file. Keep the file open
+    /// while accepting. Each empty listener message carries one client channel.
+    pub fn listen_local(&mut self, deadline: Deadline) -> Result<OwnedHandle, FileError> {
+        self.stream_endpoint(super::schema::FILE_LISTEN_LOCAL, &[], deadline)
+    }
+
+    /// Open a fresh duplex channel to the listener on this writable file.
+    pub fn connect_local(&mut self, deadline: Deadline) -> Result<OwnedHandle, FileError> {
+        self.stream_endpoint(super::schema::FILE_CONNECT_LOCAL, &[], deadline)
+    }
+
+    /// A fresh sequential cursor on this pinned file. Only the requested access is delegated.
+    pub fn open_stream(
+        &mut self,
+        access: u32,
+        offset: u64,
+        append: bool,
+        deadline: Deadline,
+    ) -> Result<File, FileError> {
+        let endpoint = self.stream_endpoint(
+            super::schema::FILE_OPEN_STREAM,
+            &[
+                &access.to_le_bytes(),
+                &u32::from(append).to_le_bytes(),
+                &offset.to_le_bytes(),
+            ],
+            deadline,
+        )?;
+        Self::new(endpoint)
+    }
+
+    /// An independent request/reply channel for the same cursor. Rights may only decrease.
+    pub fn clone_stream(
+        &mut self,
+        access: u32,
+        deadline: Deadline,
+    ) -> Result<OwnedHandle, FileError> {
+        self.stream_endpoint(
+            super::schema::FILE_CLONE_STREAM,
+            &[&access.to_le_bytes()],
+            deadline,
+        )
+    }
+
+    pub fn read_stream(&mut self, length: usize, deadline: Deadline) -> Result<Vec<u8>, FileError> {
+        let count = length.min(MAX_TRANSFER) as u32;
+        let data = self.call(
+            super::schema::FILE_READ_STREAM,
+            &[&count.to_le_bytes()],
+            deadline,
+        )?;
+        if data.len() > count as usize {
+            return Err(FileError::Failed);
+        }
+        Ok(data)
+    }
+
+    pub fn write_stream(&mut self, bytes: &[u8], deadline: Deadline) -> Result<usize, FileError> {
+        let piece = &bytes[..bytes.len().min(MAX_TRANSFER)];
+        let reply = self.call(super::schema::FILE_WRITE_STREAM, &[piece], deadline)?;
+        let written =
+            u64::from_le_bytes(reply.as_slice().try_into().map_err(|_| FileError::Failed)?);
+        if written > piece.len() as u64 {
+            return Err(FileError::Failed);
+        }
+        Ok(written as usize)
+    }
+
+    pub fn seek_stream(
+        &mut self,
+        kind: u32,
+        offset: i64,
+        deadline: Deadline,
+    ) -> Result<u64, FileError> {
+        let reply = self.call(
+            super::schema::FILE_SEEK_STREAM,
+            &[&kind.to_le_bytes(), &offset.to_le_bytes()],
+            deadline,
+        )?;
+        Ok(u64::from_le_bytes(
+            reply.as_slice().try_into().map_err(|_| FileError::Failed)?,
+        ))
+    }
+
     /// Duplicate the same open-owner endpoint for delegation or lease retention.
     /// This does not create a second independent RPC reader or lock owner.
     pub fn duplicate_endpoint(&self) -> Result<OwnedHandle, FileError> {
@@ -594,6 +776,21 @@ impl File {
         Ok(written as usize)
     }
 
+    /// Append in one service operation and return the count and resulting cursor.
+    pub fn append(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(usize, u64), FileError> {
+        let piece = &bytes[..bytes.len().min(MAX_TRANSFER)];
+        let reply = self.call(file_ops::APPEND, &[piece], deadline)?;
+        if reply.len() != 16 {
+            return Err(FileError::Failed);
+        }
+        let end = u64::from_le_bytes(reply[..8].try_into().unwrap());
+        let n = u64::from_le_bytes(reply[8..].try_into().unwrap());
+        if n > piece.len() as u64 || end < n {
+            return Err(FileError::Failed);
+        }
+        Ok((n as usize, end))
+    }
+
     pub fn write_all(
         &mut self,
         mut offset: u64,
@@ -623,6 +820,25 @@ impl File {
     /// Everything written so far is on the disk when this returns.
     pub fn sync(&mut self, deadline: Deadline) -> Result<(), FileError> {
         self.call(file_ops::SYNC, &[], deadline).map(|_| ())
+    }
+
+    pub fn set_times(
+        &mut self,
+        flags: u32,
+        accessed: u64,
+        modified: u64,
+        deadline: Deadline,
+    ) -> Result<(), FileError> {
+        self.call(
+            super::schema::FILE_SET_TIMES,
+            &[
+                &flags.to_le_bytes(),
+                &accessed.to_le_bytes(),
+                &modified.to_le_bytes(),
+            ],
+            deadline,
+        )
+        .map(|_| ())
     }
 
     /// Sets the read, write and execute bits for owner, group and others, as `Info::mode`'s low bits. For a new file that takes

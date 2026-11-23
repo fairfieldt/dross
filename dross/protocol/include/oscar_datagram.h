@@ -7,6 +7,9 @@
 #define OSCAR_DATAGRAM_INFO_RIGHT 8u
 #define OSCAR_DATAGRAM_ALL_RIGHTS 15u
 #define OSCAR_DATAGRAM_TRUNCATED 1u
+#define OSCAR_DATAGRAM_OPTION_BROADCAST 0u
+#define OSCAR_DATAGRAM_OPTION_MULTICAST_LOOP_V4 1u
+#define OSCAR_DATAGRAM_OPTION_MULTICAST_TTL_V4 2u
 /* Shared INFO/observer requests. Caller retains ownership of all attachments. */
 static inline int oscar_network_observer_request_decode(const uint8_t*p,size_t n,size_t handles,uint32_t protocol,oscar_network_request*out){
  if(!p||!out)return -1;
@@ -40,6 +43,18 @@ static inline int oscar_datagram_request_decode(const uint8_t*p,size_t n,size_t 
  if(h->protocol==OSCAR_PROTOCOL_NETWORK&&h->ordinal==OSCAR_NETWORK_OPEN_DATAGRAM){if(size!=40||handles)return -1;if(oscar_get32(b+36))return 1;if(oscar_network_endpoint_decode(b+8,24,&out->endpoint))return -1;out->rights=oscar_get32(b+32);return(out->rights&~15u)?-1:0;}
  if(h->protocol!=OSCAR_PROTOCOL_DATAGRAM_SOCKET)return 1;
  switch(h->ordinal){
+ case OSCAR_DATAGRAM_SOCKET_GET_OPTION:
+ case OSCAR_DATAGRAM_SOCKET_SET_OPTION:{
+  int set=h->ordinal==OSCAR_DATAGRAM_SOCKET_SET_OPTION;
+  if(size!=(set?16u:12u)||handles)return -1;
+  out->option=oscar_get32(b+8);
+  if(out->option>OSCAR_DATAGRAM_OPTION_MULTICAST_TTL_V4)return 1;
+  if(set){out->value=oscar_get32(b+12);if(out->option==OSCAR_DATAGRAM_OPTION_MULTICAST_TTL_V4?(!out->value||out->value>255):out->value>1)return -1;}
+  return 0;
+ }
+ case OSCAR_DATAGRAM_SOCKET_SET_TTL:return size==12&&!handles&&oscar_get32(b+8)>0&&oscar_get32(b+8)<=255?0:-1;
+ case OSCAR_DATAGRAM_SOCKET_GET_TTL:
+ case OSCAR_DATAGRAM_SOCKET_TAKE_ERROR:return size==8&&!handles?0:-1;
  case OSCAR_DATAGRAM_SOCKET_SEND_TO:if(size<40||handles||oscar_get32(b+36)||oscar_network_endpoint_decode(b+8,24,&out->endpoint)||!out->endpoint.port)return -1;out->data_bytes=oscar_get32(b+32);if(out->data_bytes>OSCAR_MAX_NETWORK_BYTES||size!=40+out->data_bytes)return -1;out->data=b+40;return 0;
  case OSCAR_DATAGRAM_SOCKET_RECEIVE:case OSCAR_DATAGRAM_SOCKET_PEEK:if(size!=16||handles||oscar_get32(b+12))return -1;out->maximum=oscar_get32(b+8);return out->maximum<=OSCAR_MAX_NETWORK_BYTES?0:-1;
  case 4:case 5:case 6:case 7:return oscar_network_observer_request_decode(p,n,handles,OSCAR_PROTOCOL_DATAGRAM_SOCKET,out);
