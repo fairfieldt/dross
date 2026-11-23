@@ -50,8 +50,10 @@ pub const USR_DEF_ACT_CHAN: u8 = 0x21;
 pub const USR_CHAN_CTRL: u8 = 0x23;
 /// `SLIM_USR_MC_RECONFIG_NOW` (`reference/slim-msm.h:34`): each of the two above is followed by it.
 pub const USR_RECONFIG_NOW: u8 = 0x24;
-/// `MSM_SAT_SUCCSS` (`reference/slim-msm-ngd.c`): the success bit in an acknowledgement's byte 4.
-pub const ACK_SUCCESS: u8 = 0x1;
+/// `MSM_SAT_SUCCSS`: the success bit in an acknowledgement's byte 4, `0x20` as the real A6003
+/// receiver sets it (fixed in the parent branch from that receiver; matched here so the frames and
+/// the tests agree with it).
+pub const ACK_SUCCESS: u8 = 0x20;
 /// `SLIM_USR_MC_CONNECT_SRC` (`reference/slim-msm.h:36`).
 pub const USR_CONNECT_SRC: u8 = 0x2c;
 /// `SLIM_USR_MC_DISCONNECT_PORT` (`reference/slim-msm.h:38`).

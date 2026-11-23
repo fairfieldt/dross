@@ -1040,8 +1040,12 @@ pub fn handles(event: &hci::Event<'_>) -> bool {
         hci::Event::ConnectionComplete { .. }
             | hci::Event::ConnectionRequest { .. }
             | hci::Event::LinkKeyRequest { .. }
+            | hci::Event::LinkKeyNotification { .. }
+            | hci::Event::IoCapabilityRequest { .. }
+            | hci::Event::UserConfirmationRequest { .. }
+            | hci::Event::UserPasskeyRequest { .. }
+            | hci::Event::SimplePairingComplete { .. }
             | hci::Event::AuthenticationComplete { .. }
             | hci::Event::DisconnectionComplete { .. }
-            | hci::Event::UserConfirmationRequest { .. }
     )
 }
