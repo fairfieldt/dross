@@ -38,7 +38,22 @@ fn change_namespace(admin: Handle, number: u64, service: Handle, body: &[u8]) ->
     request(admin, number, body, provider)
 }
 
+/// Publish the exact bytes of one ACPI table inside this instance.
+pub fn publish_acpi(admin: Handle, table: Handle, length: u64, signature: &str) -> Result<(), Error> {
+    if signature.len() != 4 || !signature.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+        return Err(Error::InvalidArgs);
+    }
+    let path = alloc::format!("/sys/firmware/acpi/tables/{signature}");
+    // SAFETY: duplication yields a new slot with no write access.
+    let table = unsafe { OwnedHandle::from_raw(sys::dup(table, rights::READ | rights::MAP | rights::TRANSFER)?) };
+    exchange(admin, wire::PUBLISH, path.as_bytes(), length, table)
+}
+
 fn request(admin: Handle, number: u64, body: &[u8], attachment: OwnedHandle) -> Result<(), Error> {
+    exchange(admin, number, body, 0, attachment)
+}
+
+fn exchange(admin: Handle, number: u64, body: &[u8], arg: u64, attachment: OwnedHandle) -> Result<(), Error> {
     if body.len() > MSG_BYTES - wire::REQUEST_BYTES {
         return Err(Error::InvalidArgs);
     }
@@ -48,7 +63,7 @@ fn request(admin: Handle, number: u64, body: &[u8], attachment: OwnedHandle) -> 
         number,
         pid: 0,
         tid: 0,
-        args: [body.len() as u64, 0, 0, 0, 0, 0],
+        args: [body.len() as u64, arg, 0, 0, 0, 0],
     }.encode());
     bytes.extend_from_slice(body);
 
