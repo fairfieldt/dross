@@ -476,7 +476,12 @@ impl<A: Access, E: Env> Owner<A, E> {
                 }
             }
             Err(e) => {
-                self.env.log(format_args!("powerd: native charge guard ended the window: {e:?}"));
+                // This poll's readings: the step read its own, a moment later, but these name the field.
+                self.env.log(format_args!(
+                    "powerd: native charge guard ended the window: {e:?} (poll: FCC/post={}/{} WD={:02x}/{:02x}/{:02x} TI/PMIC={}/{} mA {}/{} mV)",
+                    c.fcc_raw, c.status[4], c.wd_cfg, c.wd_timeouts, c.wdog_status, p.ma, ma, p.mv,
+                    s.gauge.microvolts() / 1000
+                ));
                 let lock = self.closes(e);
                 self.stop(now, lock);
             }
@@ -536,6 +541,8 @@ impl Env for System {
 #[cfg(feature = "native")]
 pub fn from_boot(b: &dross_rt::bootstrap::Bootstrap) -> Option<Owner<Battery, System>> {
     let battery = Battery(qcom_pmic::Control(b.handle("spmi-battery")?));
+    // Which protection field refused a window (fajita_charger::diag!), in the log.
+    fajita_charger::diag_sink::SINK.set(|line| dross_rt::println!("powerd: {line}"));
     let gauge = System(qcom_pmic::Control(b.handle("pack-gauge")?));
     Some(Owner::new(battery, gauge))
 }
