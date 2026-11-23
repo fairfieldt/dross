@@ -399,7 +399,7 @@ impl<B: Backend> Ui<B> {
         let text = self.shared.text.another(CHILD_GLYPHS);
         let intl = self.shared.intl.another();
         let scale = self.shared.scale;
-        Ui::open(
+        let mut draft = Ui::open(
             Headless::default(),
             UiOptions {
                 width: width * scale,
@@ -408,7 +408,9 @@ impl<B: Backend> Ui<B> {
                 text,
                 intl,
             },
-        )
+        )?;
+        draft.shared.theme = self.shared.theme;
+        Ok(draft)
     }
 
     /// The width this window's content wants, with its text all on one line.
