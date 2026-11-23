@@ -44,9 +44,9 @@ def stage(directory, init_conf, modules, *, keep_usbd=False, keep_serviced=False
 
 
 @contextmanager
-def boot(image, log, host_port=None, guest_port=None, *, devices=()):
+def boot(image, log, host_port=None, guest_port=None, *, devices=(), user_options=()):
     """Yield the live QEMU process; a private ESP and OVMF variables live until it exits."""
-    network = 'user,id=wired'
+    network = ','.join(('user', 'id=wired', *user_options))
     if host_port is not None or guest_port is not None:
         if not all(isinstance(p, int) and 1 <= p <= 65535 for p in [host_port, guest_port]):
             raise ValueError('Expected a host and guest TCP port in 1..65535')
