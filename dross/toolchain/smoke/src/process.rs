@@ -173,7 +173,7 @@ pub fn check() {
         let mut child = Command::new("std-child")
             .env_clear()
             .current_dir("/bin")
-            .env("PATH", "/work:.")
+            .env("PATH", "../blocked:/work:.")
             .arg("--native-echo")
             .stdin(Stdio::from(input))
             .stdout(Stdio::from(output))

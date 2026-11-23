@@ -126,9 +126,11 @@ impl Command {
         let mut chosen = None;
         let mut missing = io::ErrorKind::NotFound;
         for candidate in candidates {
-            let path = crate::sys::paths::resolve(&cwd.join(candidate))?;
-            match crate::fs::metadata(&path) {
-                Ok(info) if info.is_file() => {
+            let candidate = crate::sys::paths::resolve(&cwd.join(candidate)).and_then(|path| {
+                crate::fs::metadata(&path).map(|info| (path, info))
+            });
+            match candidate {
+                Ok((path, info)) if info.is_file() => {
                     chosen = Some(path);
                     break;
                 }
