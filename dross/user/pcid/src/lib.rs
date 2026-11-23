@@ -3,6 +3,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 pub mod acp_parent;
+pub mod chipset;
 pub mod apple;
 pub mod ecam;
 pub mod designware;

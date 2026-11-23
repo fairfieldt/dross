@@ -589,6 +589,24 @@ fn main(boot: Handle) -> i32 {
         power:pcid::power::Session::default(),
         acp_parent:pcid::acp_parent::Observer::default(),
     };
+    // Apply the LPC platform default before serving any PCI clients.
+    if first == 0 {
+        use pcid::chipset::{C600_LPC, GEN_PMCON_3, restore_on_ac_return};
+        if let Some((before, after)) = restore_on_ac_return(
+            p.r32(C600_LPC, 0),
+            || {
+                // SAFETY: the bridge ID was read from this mapped ECAM page.
+                unsafe { (p.cfg(C600_LPC, GEN_PMCON_3).unwrap() as *const u8).read_volatile() }
+            },
+            |value| p.write(C600_LPC, GEN_PMCON_3, 1, u32::from(value)),
+        ) {
+            if after & 1 == 0 {
+                println!("chipset: power on after power loss (GEN_PMCON_3 {before:#x} -> {after:#x})");
+            } else {
+                println!("chipset: power-on after AC loss readback failed (GEN_PMCON_3 {before:#x} -> {after:#x})");
+            }
+        }
+    }
     let t0 = sys::clock();
     p.enumerate(last);
     if b.handle("power").is_some() {
