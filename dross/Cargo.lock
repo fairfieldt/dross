@@ -1220,8 +1220,8 @@ name = "system-pmcheck"
 version = "0.1.0"
 dependencies = [
  "deck-hdacheck",
- "dross-abi",
  "dross-rt",
+ "powerd",
 ]
 
 [[package]]

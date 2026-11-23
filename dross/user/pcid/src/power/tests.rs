@@ -408,6 +408,28 @@ fn wire_request_is_strict_and_query_does_not_mutate() {
     assert_eq!(s.state(), State::Running);
 }
 #[test]
+fn cancels_only_the_frozen_epoch_and_keeps_bus_mastering_off_until_thaw() {
+    let (mut host, functions, mut session) = fixture();
+    session.command(&mut host, &functions, request(1, 1)).unwrap();
+    host.writes.clear();
+    for invalid in [
+        request(CANCEL_RESTORE, 2),
+        Request { iommu_ready: true, ..request(CANCEL_RESTORE, 1) },
+        request(3, 1),
+    ] {
+        assert!(session.command(&mut host, &functions, invalid).is_err());
+        assert_eq!(session.state(), State::Frozen);
+        assert!(host.writes.is_empty());
+    }
+    session.command(&mut host, &functions, request(CANCEL_RESTORE, 1)).unwrap();
+    assert_eq!(session.state(), State::Restored);
+    assert_eq!(host.get(CHILD, 4, 2) & 4, 0);
+    session.command(&mut host, &functions, request(3, 1)).unwrap();
+    assert_eq!(session.state(), State::Running);
+    assert_eq!(host.get(CHILD, 4, 2) & 4, 4);
+}
+
+#[test]
 fn l1_substate_timing_precedes_parent_then_child_enable_and_aspm() {
     let (mut h, f, mut s) = fixture();
     for bdf in [BRIDGE, CHILD] {

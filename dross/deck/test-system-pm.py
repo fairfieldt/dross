@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -40,8 +41,9 @@ for prefix in [*([str(Path(qemu).resolve().parents[1] / 'share/qemu')] if qemu e
 else:
     raise SystemExit('OVMF firmware not found')
 shutil.copy2(firmware / 'edk2-i386-vars.fd', out / 'vars.fd')
-qmp_path = out / 'qmp.sock'
-qmp_path.unlink(missing_ok=True)
+# AF_UNIX addresses must fit even in a deeply nested harness checkout.
+qmp_dir = tempfile.TemporaryDirectory(prefix='dross-pm-', dir='/tmp')
+qmp_path = Path(qmp_dir.name) / 'qmp.sock'
 log = out / 'serial.log'
 log.unlink(missing_ok=True)
 cpu = ('EPYC,-x2apic,-fxsr-opt,-misalignsse,-osvw,-topoext,-nrip-save,-xsavec'
@@ -93,7 +95,8 @@ with (out / 'qemu.log').open('w') as output:
         passed = (child.poll() == 33 and wakes == 1 and
                   f'exact private S3 boundary passed with {args.smp} retained CPUs and AMDVI' in text and
                   'original live domain/mapped frame survived S3, teardown revoked DMA' in text and
-                  'exact-boundary live TLS/x87/MXCSR/vector state retained' in text)
+                  'exact-boundary live TLS/x87/MXCSR/vector state retained' in text and
+                  'opt-in refusal proved before entry' in text)
         (out / 'result.json').write_text(json.dumps({'passed': passed, 'exit': child.poll(), 'qmp_wakes': wakes}, indent=2))
     finally:
         if child.poll() is None:
@@ -104,6 +107,7 @@ with (out / 'qemu.log').open('w') as output:
         if connection is not None:
             connection.close()
         (out / 'qmp-events.json').write_text(json.dumps(events, indent=2) + '\n')
+qmp_dir.cleanup()
 print('\n'.join(text.splitlines()[-30:]))
 print(f'Exact platform PM acceptance: {passed}; {out}')
 raise SystemExit(0 if passed else 1)

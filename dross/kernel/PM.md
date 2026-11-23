@@ -1,14 +1,15 @@
 # Private platform S3 boundary
 
 `SYSTEM_SUSPEND` (59) is a privileged development boundary. It requires a
-System resource with WRITE, a pointer to `dross_abi::pm::Request`, and the exact
+System resource with WRITE, a pointer to `dross_abi::pm::x86::Request`, and the exact
 64-byte size; the three other syscall arguments must be zero. The caller must
 run on CPU 0. It does not quiesce applications or drivers, prepare AML, arm RTC,
 own the watchdog, or restore peripheral PCI configuration. The private userspace
 coordinator retains those responsibilities and their capabilities.
 
 The fixed little-endian request is u32 version=1, u32 operation (0 PREFLIGHT,
-1 ENTER), u64 flags=0, u64 earliest recovery fire time in monotonic ns, u64 final
+1 ENTER), u64 flags (0 or REPORT_PRE_ENTRY_REFUSAL=2), u64 earliest recovery
+fire time in monotonic ns, u64 final
 PM1a value, u64 final PM1b value, and three zero u64 reserved fields. There are
 no caller-provided addresses, ports, callbacks, or arbitrary register writes.
 The kernel derives FACS, PM1, ECAM, IOAPIC, HPET and AMDVI from checked firmware.
@@ -16,10 +17,17 @@ The kernel derives FACS, PM1, ECAM, IOAPIC, HPET and AMDVI from checked firmware
 Result flag KERNEL_READY=1 means validation only for PREFLIGHT. Only a successful
 ENTER return with KERNEL_READY permits PPM1 Restore. RESUMED=2 is present only
 when firmware returned through the reserved FACS vector and retained CPU
-checkpoint. A final entry callback that returns without S3 restores kernel
-owners and returns KERNEL_READY alone. The coordinator must abort firmware
-preparation and unwind, without claiming suspend. Rejected preflight/arguments
-return native Error values before stopping AMDVI or changing CPU state.
+checkpoint. When the final callback skips the sleep write, the kernel restores
+its owners and returns KERNEL_READY alone. The coordinator then aborts firmware
+preparation and unwinds. If execution continues past the SLP_EN stores without
+a firmware checkpoint return, the kernel fail-stops after a bounded wait.
+
+With flags=0, pre-entry failures return the original native errors. With
+REPORT_PRE_ENTRY_REFUSAL, a checked refusal before stopping AMDVI returns
+PRE_ENTRY_REFUSED=4 after any AP park has been undone. The coordinator can cancel
+the matching PCI freeze through PPM1 CancelRestore with BME kept off, run ACPI
+Abort, then thaw. A malformed request, held entry lock or replayed RTC token
+does not grant cancellation authority.
 
 Preflight requires a strict initialized AML owner which has written S3 SLP_TYP
 with SLP_EN clear, prepared the exact FACS vector, and armed its checked +20s
@@ -82,8 +90,8 @@ alarm/time/date register is written by this resynchronization. Generic absolute
 wall-clock timer accounting and a general session freezer remain production
 power-management work, not claims of this development boundary.
 
-If preflight after parking fails, AP parking is undone before returning its
-error. After AMDVI stop begins, uncertain IOMMU, PCI, IOAPIC, timer or CPU
+If preflight after parking fails, AP parking is undone before reporting
+refusal. Failure to prove that the APs are running again fail-stops. After AMDVI stop begins, uncertain IOMMU, PCI, IOAPIC, timer or CPU
 restoration must fail-stop with APs and all DMA backing retained. Returning an
 ordinary error could let userspace release a driver gate or free a domain while
 hardware still reaches that memory. The watchdog/recovery owner handles that
@@ -91,8 +99,8 @@ state; the kernel does not attempt to free, reassign, or hide uncertain backing.
 
 QEMU acceptance (`deck/test-system-pm.py`) invokes this exact internal boundary,
 not the older CPU-only sleep routine. It checks invalid arguments/deadlines,
-active-BME rejection, a no-sleep callback which restores kernel owners without
-RESUMED, and genuine S3 evidenced by QMP suspended/system_wakeup. A live attached
+active-BME rejection and its opt-in refusal receipt, a no-sleep callback which
+restores kernel owners without RESUMED, and genuine S3 evidenced by QMP suspended/system_wakeup. A live attached
 EDU domain and mapped frame survive both paths, execute fresh DMA after wake,
 and deny that same DMA after domain teardown. The BSP also carries recognizable
 live TLS, x87, MXCSR and vector state; APs return to their retained contexts and
@@ -377,7 +385,6 @@ Stopped after the design: the kernel would keep the mailbox transaction (bounded
 quarantine), which is the riskiest part of `platform/x86/pm/espi.rs`, plus park, snapshot and a comparator, so roughly
 600-700 of the 1.7k lines would move while a registration ABI and a mask comparator whose correctness depends on
 userspace's masks are added. Every S3 fail-stop path changes, and the WAIT_TIMEOUT path occurs in about 1 boot of
-16, so acceptance needs dozens of Deck S3 boots to compare with the recorded pass rates. Today the only S3
-coordinator is the `system-pmcheck` development fixture; this move makes sense together with a production S3
-owner in acpid, not before.
+16, so acceptance needs dozens of Deck S3 boots to compare with the recorded pass rates. The S3 coordinators still use this checked owner in the opt-in Deck images.
+Changing that custody needs its own hardware evidence.
 

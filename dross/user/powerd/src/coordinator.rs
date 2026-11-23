@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Portable sequencing foundation, derived from system-pmcheck's checked phase
-//! boundaries. ACPI values/Apple entry details stay in the backend. The existing
-//! Deck fixture is unchanged; it remains the qualified native entry path.
+//! boundaries. Firmware and privileged entry values stay in the backend.
 use core::mem::ManuallyDrop;
 
 pub const MAX_PARTICIPANTS: usize = 16;
@@ -133,31 +132,44 @@ pub struct Proof {
     pub epoch: u64,
     pub state: ParticipantState,
 }
-/// Required real platform/participant operations; there are no default methods.
-/// Implementations retain prepared state, capabilities and recovery snapshots on
-/// error. Missing/late/wrong-epoch replies are errors, not cancellation proof.
+/// A suspend request created by the supervisor. Times are monotonic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Intent {
+    pub epoch: u64,
+    pub deadline: u64,
+}
+
+/// Refused means the owner did not transition, or explicitly permits a
+/// checked pre-entry cancel. A lost, late or invalid reply is uncertain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepError<E> {
+    Refused(E),
+    Uncertain(E),
+    Cancelled,
+}
+
+/// An owner may clamp the supplied deadline to its own limit. It must return
+/// Uncertain if a submitted request can still execute or has no checked reply.
 pub trait Backend: Admission {
     type Error;
     fn now(&self) -> u64;
-    fn quiesce(&mut self, id: u8, epoch: u64, deadline: u64) -> Result<Proof, Self::Error>;
-    fn prepare(&mut self, epoch: u64, deadline: u64) -> Result<(), Self::Error>;
-    /// Only an actual checked kernel entry return grants restore authority.
-    fn enter(&mut self, epoch: u64, deadline: u64) -> Result<EnterOutcome, Self::Error>;
-    /// Restore kernel/platform isolation and abort-or-wake firmware before any
-    /// driver DMA resumes. NoSleep is a separate checked recovery, not sleep.
-    fn restore(
-        &mut self,
-        epoch: u64,
-        outcome: EnterOutcome,
-        deadline: u64,
-    ) -> Result<(), Self::Error>;
-    fn resume(&mut self, id: u8, epoch: u64, deadline: u64) -> Result<Proof, Self::Error>;
+    fn cancel_requested(&mut self, epoch: u64) -> bool;
+    fn quiesce(&mut self, id: u8, intent: Intent) -> Result<Proof, StepError<Self::Error>>;
+    fn prepare(&mut self, intent: Intent) -> Result<(), StepError<Self::Error>>;
+    /// Only an actual checked kernel return grants restore authority. Refused
+    /// means entry did not happen and the privileged boundary is safe to cancel.
+    fn enter(&mut self, intent: Intent) -> Result<EnterOutcome, StepError<Self::Error>>;
+    fn cancel_prepare(&mut self, intent: Intent) -> Result<(), Self::Error>;
+    /// Restore platform isolation and firmware before any driver DMA resumes.
+    fn restore(&mut self, intent: Intent, outcome: EnterOutcome) -> Result<(), Self::Error>;
+    fn resume(&mut self, id: u8, intent: Intent) -> Result<Proof, Self::Error>;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Quiesce(u8),
     Prepare,
     Enter,
+    Cancel,
     Restore,
     Resume(u8),
 }
@@ -174,8 +186,15 @@ pub enum Error<E> {
     Busy,
     Deadline,
     Proof,
+    Cancelled,
+    Refused(E),
     Backend(E),
 }
+enum EntryFailure<E> {
+    Cancel(Error<E>),
+    Retain(Error<E>),
+}
+
 /// Owns the backend and its capabilities. Drop never releases an uncertain
 /// owner. `into_backend` succeeds only in Running; reset/recovery of retained
 /// state needs a separately proved platform mechanism, absent from this cohort.
@@ -216,88 +235,151 @@ impl<B: Backend> Coordinator<B> {
         // SAFETY: sole extraction, recorded so Drop cannot access it again.
         Ok(unsafe { ManuallyDrop::take(&mut self.backend) })
     }
-    fn before(&mut self, epoch: u64, stage: Stage, deadline: u64) -> Result<(), Error<B::Error>> {
-        self.state = State::Retained { epoch, stage };
-        if self.backend.now() >= deadline {
+    fn mark(&mut self, intent: Intent, stage: Stage) {
+        self.state = State::Retained {
+            epoch: intent.epoch,
+            stage,
+        };
+    }
+
+    fn live(&self, intent: Intent) -> Result<(), Error<B::Error>> {
+        if self.backend.now() >= intent.deadline || intent.deadline == u64::MAX {
             Err(Error::Deadline)
         } else {
             Ok(())
         }
     }
-    fn proof(
-        &self,
-        p: Proof,
-        id: u8,
-        epoch: u64,
-        expected: ParticipantState,
-        deadline: u64,
-    ) -> Result<(), Error<B::Error>> {
-        if self.backend.now() >= deadline {
-            return Err(Error::Deadline);
-        }
-        if p != (Proof {
-            id,
-            epoch,
-            state: expected,
-        }) {
-            return Err(Error::Proof);
+
+    fn may_enter(&mut self, intent: Intent) -> Result<(), Error<B::Error>> {
+        self.live(intent)?;
+        if self.backend.cancel_requested(intent.epoch) {
+            return Err(Error::Cancelled);
         }
         Ok(())
     }
+
+    fn step<T>(result: Result<T, StepError<B::Error>>) -> Result<T, EntryFailure<B::Error>> {
+        result.map_err(|error| match error {
+            StepError::Refused(error) => EntryFailure::Cancel(Error::Refused(error)),
+            StepError::Uncertain(error) => EntryFailure::Retain(Error::Backend(error)),
+            StepError::Cancelled => EntryFailure::Cancel(Error::Cancelled),
+        })
+    }
+
+    fn check_proof(
+        &self,
+        proof: Proof,
+        id: u8,
+        intent: Intent,
+        state: ParticipantState,
+    ) -> Result<(), Error<B::Error>> {
+        if proof
+            != (Proof {
+                id,
+                epoch: intent.epoch,
+                state,
+            })
+        {
+            return Err(Error::Proof);
+        }
+        self.live(intent)
+    }
+
+    fn resume(
+        &mut self,
+        plan: &Plan,
+        intent: Intent,
+        completed: u16,
+    ) -> Result<(), Error<B::Error>> {
+        for &id in plan.resume_order() {
+            if completed & (1 << id) == 0 {
+                continue;
+            }
+            self.mark(intent, Stage::Resume(id));
+            self.live(intent)?;
+            let proof = self.backend.resume(id, intent).map_err(Error::Backend)?;
+            self.check_proof(proof, id, intent, ParticipantState::Running)?;
+        }
+        self.live(intent)?;
+        self.state = State::Running;
+        Ok(())
+    }
+
     pub fn suspend(
         &mut self,
         plan: &Plan,
-        epoch: u64,
-        deadline: u64,
+        intent: Intent,
+        recovery_budget_ns: u64,
     ) -> Result<Outcome, Error<B::Error>> {
         if self.state != State::Running {
             return Err(Error::Busy);
         }
-        if epoch == 0 || epoch <= self.last_epoch {
+        if intent.epoch == 0 || intent.epoch <= self.last_epoch {
             return Err(Error::Stale);
         }
-        if self.backend.now() >= deadline || deadline == u64::MAX {
-            return Err(Error::Deadline);
-        }
+        self.live(intent)?;
         if let Some(id) = plan.unsupported() {
             return Err(Error::UnsupportedOwner(id));
         }
         self.backend.admit().map_err(Error::Unsupported)?;
-        self.last_epoch = epoch;
-        for &id in plan.quiesce_order() {
-            self.before(epoch, Stage::Quiesce(id), deadline)?;
-            let proof = self
-                .backend
-                .quiesce(id, epoch, deadline)
-                .map_err(Error::Backend)?;
-            self.proof(proof, id, epoch, ParticipantState::Quiescent, deadline)?;
-        }
-        self.before(epoch, Stage::Prepare, deadline)?;
+        self.last_epoch = intent.epoch;
+
+        let mut completed = 0;
+        let mut preparing = false;
+        let entry = (|| {
+            for &id in plan.quiesce_order() {
+                self.may_enter(intent).map_err(EntryFailure::Cancel)?;
+                self.mark(intent, Stage::Quiesce(id));
+                let proof = Self::step(self.backend.quiesce(id, intent))?;
+                // A late proof is uncertain, just like an expired read.
+                self.check_proof(proof, id, intent, ParticipantState::Quiescent)
+                    .map_err(EntryFailure::Retain)?;
+                completed |= 1 << id;
+            }
+            self.may_enter(intent).map_err(EntryFailure::Cancel)?;
+            self.mark(intent, Stage::Prepare);
+            preparing = true;
+            Self::step(self.backend.prepare(intent))?;
+            self.may_enter(intent).map_err(EntryFailure::Cancel)?;
+            self.mark(intent, Stage::Enter);
+            Self::step(self.backend.enter(intent))
+        })();
+
+        let outcome = match entry {
+            Ok(outcome) => outcome,
+            Err(EntryFailure::Cancel(error)) => {
+                if preparing || completed != 0 {
+                    let recovery = Intent {
+                        deadline: self.backend.now().saturating_add(recovery_budget_ns),
+                        ..intent
+                    };
+                    if preparing {
+                        self.mark(recovery, Stage::Cancel);
+                        self.live(recovery)?;
+                        self.backend
+                            .cancel_prepare(recovery)
+                            .map_err(Error::Backend)?;
+                    }
+                    self.resume(plan, recovery, completed)?;
+                } else {
+                    self.state = State::Running;
+                }
+                return Err(error);
+            }
+            Err(EntryFailure::Retain(error)) => return Err(error),
+        };
+
+        self.mark(intent, Stage::Restore);
+        self.live(intent)?;
+        let recovery = Intent {
+            deadline: self.backend.now().saturating_add(recovery_budget_ns),
+            ..intent
+        };
+        self.live(recovery)?;
         self.backend
-            .prepare(epoch, deadline)
+            .restore(recovery, outcome)
             .map_err(Error::Backend)?;
-        self.before(epoch, Stage::Enter, deadline)?;
-        let outcome = self
-            .backend
-            .enter(epoch, deadline)
-            .map_err(Error::Backend)?;
-        self.before(epoch, Stage::Restore, deadline)?;
-        self.backend
-            .restore(epoch, outcome, deadline)
-            .map_err(Error::Backend)?;
-        for &id in plan.resume_order() {
-            self.before(epoch, Stage::Resume(id), deadline)?;
-            let proof = self
-                .backend
-                .resume(id, epoch, deadline)
-                .map_err(Error::Backend)?;
-            self.proof(proof, id, epoch, ParticipantState::Running, deadline)?;
-        }
-        // This also checks Restore's completion when the plan has no drivers.
-        if self.backend.now() >= deadline {
-            return Err(Error::Deadline);
-        }
-        self.state = State::Running;
+        self.resume(plan, recovery, completed)?;
         Ok(match outcome {
             EnterOutcome::Resumed => Outcome::Resumed,
             EnterOutcome::NoSleep => Outcome::NoSleepRestored,
@@ -318,6 +400,8 @@ mod tests {
         drop_count: Rc<Cell<usize>>,
         admitted: bool,
         expire_after: Option<usize>,
+        refuse: Option<Stage>,
+        cancel_at: Option<usize>,
     }
     impl Drop for TestBackend {
         fn drop(&mut self) {
@@ -342,6 +426,13 @@ mod tests {
                 Ok(())
             }
         }
+        fn forward(&mut self, stage: Stage) -> Result<(), StepError<()>> {
+            self.step(stage).map_err(StepError::Uncertain)?;
+            if self.refuse == Some(stage) {
+                return Err(StepError::Refused(()));
+            }
+            Ok(())
+        }
         fn new() -> Self {
             Self {
                 seen: Vec::new(),
@@ -351,6 +442,8 @@ mod tests {
                 drop_count: Rc::new(Cell::new(0)),
                 admitted: true,
                 expire_after: None,
+                refuse: None,
+                cancel_at: None,
             }
         }
     }
@@ -363,33 +456,44 @@ mod tests {
                 1
             }
         }
-        fn quiesce(&mut self, id: u8, epoch: u64, _: u64) -> Result<Proof, ()> {
-            self.step(Stage::Quiesce(id))?;
+        fn cancel_requested(&mut self, _: u64) -> bool {
+            self.cancel_at == Some(self.seen.len())
+        }
+        fn quiesce(&mut self, id: u8, intent: Intent) -> Result<Proof, StepError<()>> {
+            self.forward(Stage::Quiesce(id))?;
             Ok(Proof {
                 id,
-                epoch: epoch + u64::from(self.wrong),
+                epoch: intent.epoch + u64::from(self.wrong),
                 state: ParticipantState::Quiescent,
             })
         }
-        fn prepare(&mut self, _: u64, _: u64) -> Result<(), ()> {
-            self.step(Stage::Prepare)
+        fn prepare(&mut self, _: Intent) -> Result<(), StepError<()>> {
+            self.forward(Stage::Prepare)
         }
-        fn enter(&mut self, _: u64, _: u64) -> Result<EnterOutcome, ()> {
-            self.step(Stage::Enter)?;
+        fn enter(&mut self, _: Intent) -> Result<EnterOutcome, StepError<()>> {
+            self.forward(Stage::Enter)?;
             Ok(self.outcome)
         }
-        fn restore(&mut self, _: u64, _: EnterOutcome, _: u64) -> Result<(), ()> {
+        fn cancel_prepare(&mut self, _: Intent) -> Result<(), ()> {
+            self.step(Stage::Cancel)
+        }
+        fn restore(&mut self, _: Intent, _: EnterOutcome) -> Result<(), ()> {
             self.step(Stage::Restore)
         }
-        fn resume(&mut self, id: u8, epoch: u64, _: u64) -> Result<Proof, ()> {
+        fn resume(&mut self, id: u8, intent: Intent) -> Result<Proof, ()> {
             self.step(Stage::Resume(id))?;
             Ok(Proof {
                 id,
-                epoch,
+                epoch: intent.epoch,
                 state: ParticipantState::Running,
             })
         }
     }
+    const INTENT: Intent = Intent {
+        epoch: 1,
+        deadline: 20,
+    };
+
     fn plan() -> Plan {
         Plan::new(&[
             Participant {
@@ -410,7 +514,7 @@ mod tests {
     #[test]
     fn drivers_stop_before_prepare_and_restore_finishes_before_any_dma_or_clients() {
         let mut c = Coordinator::new(TestBackend::new());
-        assert_eq!(c.suspend(&plan(), 1, 20), Ok(Outcome::Resumed));
+        assert_eq!(c.suspend(&plan(), INTENT, 19), Ok(Outcome::Resumed));
         assert_eq!(
             c.backend.seen,
             [
@@ -423,22 +527,25 @@ mod tests {
                 Stage::Resume(0)
             ]
         );
-        assert_eq!(c.suspend(&plan(), 1, 20), Err(Error::Stale));
+        assert_eq!(c.suspend(&plan(), INTENT, 19), Err(Error::Stale));
         drop(c.into_backend().ok().unwrap());
     }
     #[test]
     fn every_failed_phase_retains_backend_and_forbids_later_actions_or_retry() {
         let mut good = Coordinator::new(TestBackend::new());
-        good.suspend(&plan(), 1, 20).unwrap();
+        good.suspend(&plan(), INTENT, 19).unwrap();
         let expected = good.backend.seen.clone();
         for failed in 0..expected.len() {
             let mut b = TestBackend::new();
             b.fail = Some(failed);
             let dropped = b.drop_count.clone();
             let mut c = Coordinator::new(b);
-            assert_eq!(c.suspend(&plan(), 1, 20), Err(Error::Backend(())));
+            assert_eq!(c.suspend(&plan(), INTENT, 19), Err(Error::Backend(())));
             assert_eq!(c.backend.seen, expected[..=failed]);
-            assert_eq!(c.suspend(&plan(), 2, 20), Err(Error::Busy));
+            assert_eq!(
+                c.suspend(&plan(), Intent { epoch: 2, ..INTENT }, 19),
+                Err(Error::Busy)
+            );
             assert!(c.into_backend().is_err());
             assert_eq!(dropped.get(), 0);
         }
@@ -450,7 +557,7 @@ mod tests {
         b.admitted = false;
         let mut c = Coordinator::new(b);
         assert_eq!(
-            c.suspend(&plan(), 1, 20),
+            c.suspend(&plan(), INTENT, 19),
             Err(Error::Unsupported(Blocker::PlatformEntryWake))
         );
         let p = Plan::new(&[Participant {
@@ -460,7 +567,7 @@ mod tests {
             resume_after: 0,
         }])
         .unwrap();
-        assert_eq!(c.suspend(&p, 1, 20), Err(Error::UnsupportedOwner(5)));
+        assert_eq!(c.suspend(&p, INTENT, 19), Err(Error::UnsupportedOwner(5)));
         assert!(c.backend.seen.is_empty());
         assert_eq!(c.state(), State::Running);
         drop(c.into_backend().ok().unwrap());
@@ -470,14 +577,115 @@ mod tests {
         let mut b = TestBackend::new();
         b.wrong = true;
         let mut c = Coordinator::new(b);
-        assert_eq!(c.suspend(&plan(), 1, 20), Err(Error::Proof));
+        assert_eq!(c.suspend(&plan(), INTENT, 19), Err(Error::Proof));
         assert_eq!(c.backend.seen.len(), 1);
         let mut b = TestBackend::new();
         b.outcome = EnterOutcome::NoSleep;
         let mut c = Coordinator::new(b);
-        assert_eq!(c.suspend(&plan(), 1, 20), Ok(Outcome::NoSleepRestored));
+        assert_eq!(c.suspend(&plan(), INTENT, 19), Ok(Outcome::NoSleepRestored));
         drop(c.into_backend().ok().unwrap());
     }
+    #[test]
+    fn refusal_reverses_only_completed_owners_in_resume_order() {
+        use Stage::*;
+        let cases: &[(Stage, &[Stage])] = &[
+            (Quiesce(0), &[Quiesce(0)]),
+            (Quiesce(1), &[Quiesce(0), Quiesce(1), Resume(0)]),
+            (
+                Prepare,
+                &[
+                    Quiesce(0),
+                    Quiesce(1),
+                    Prepare,
+                    Cancel,
+                    Resume(1),
+                    Resume(0),
+                ],
+            ),
+            (
+                Enter,
+                &[
+                    Quiesce(0),
+                    Quiesce(1),
+                    Prepare,
+                    Enter,
+                    Cancel,
+                    Resume(1),
+                    Resume(0),
+                ],
+            ),
+        ];
+        for &(refused, expected) in cases {
+            let mut backend = TestBackend::new();
+            backend.refuse = Some(refused);
+            let mut coordinator = Coordinator::new(backend);
+            assert_eq!(
+                coordinator.suspend(&plan(), INTENT, 19),
+                Err(Error::Refused(()))
+            );
+            assert_eq!(coordinator.backend.seen, expected);
+            assert_eq!(coordinator.state(), State::Running);
+        }
+    }
+
+    #[test]
+    fn cancelled_intent_stops_at_a_checkpoint_and_deadline_allows_fresh_recovery() {
+        use Stage::*;
+        let mut backend = TestBackend::new();
+        backend.cancel_at = Some(1);
+        let mut coordinator = Coordinator::new(backend);
+        assert_eq!(
+            coordinator.suspend(&plan(), INTENT, 19),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(coordinator.backend.seen, [Quiesce(0), Resume(0)]);
+        assert_eq!(coordinator.state(), State::Running);
+
+        let mut backend = TestBackend::new();
+        backend.expire_after = Some(3);
+        let mut coordinator = Coordinator::new(backend);
+        assert_eq!(
+            coordinator.suspend(&plan(), INTENT, 19),
+            Err(Error::Deadline)
+        );
+        assert_eq!(
+            coordinator.backend.seen,
+            [
+                Quiesce(0),
+                Quiesce(1),
+                Prepare,
+                Cancel,
+                Resume(1),
+                Resume(0)
+            ]
+        );
+        assert_eq!(coordinator.state(), State::Running);
+    }
+
+    #[test]
+    fn uncertain_rollback_keeps_all_remaining_owners_quiesced() {
+        use Stage::*;
+        let mut backend = TestBackend::new();
+        backend.refuse = Some(Enter);
+        backend.fail = Some(4);
+        let mut coordinator = Coordinator::new(backend);
+        assert_eq!(
+            coordinator.suspend(&plan(), INTENT, 19),
+            Err(Error::Backend(()))
+        );
+        assert_eq!(
+            coordinator.backend.seen,
+            [Quiesce(0), Quiesce(1), Prepare, Enter, Cancel]
+        );
+        assert_eq!(
+            coordinator.state(),
+            State::Retained {
+                epoch: INTENT.epoch,
+                stage: Cancel
+            }
+        );
+    }
+
     #[test]
     fn malformed_inventory_cannot_skip_missing_dependencies_or_cycle() {
         let p = Participant {
@@ -502,11 +710,11 @@ mod tests {
     }
     #[test]
     fn late_checked_reply_or_entry_does_not_grant_later_mutation_authority() {
-        for count in 1..=7 {
+        for count in [1, 2, 4] {
             let mut b = TestBackend::new();
             b.expire_after = Some(count);
             let mut c = Coordinator::new(b);
-            assert_eq!(c.suspend(&plan(), 1, 20), Err(Error::Deadline));
+            assert_eq!(c.suspend(&plan(), INTENT, 19), Err(Error::Deadline));
             assert_eq!(c.backend.seen.len(), count);
             assert!(matches!(c.state(), State::Retained { .. }));
         }
