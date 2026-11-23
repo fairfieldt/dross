@@ -495,9 +495,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                             destination: &mut crate::object::HandleTable|
              -> R {
                 let entry = source.get(source_id)?.clone();
-                if entry.rights & rights::TRANSFER == 0 {
-                    return Err(Error::AccessDenied);
-                }
+                entry.check_transfer()?;
                 let id = destination.insert(entry)?;
                 // Both tables stay locked through publication, so failure leaves
                 // the source intact and success moves exactly this capability.

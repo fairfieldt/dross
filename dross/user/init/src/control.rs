@@ -157,7 +157,7 @@ fn service_state(state: service::State) -> u8 {
         service::State::Waiting => STATE_WAITING,
         service::State::Running => STATE_RUNNING,
         service::State::Stopping => STATE_STOPPING,
-        service::State::Stopped => STATE_STOPPED,
+        service::State::Stopped | service::State::PciBlocked => STATE_STOPPED,
         service::State::Halted => STATE_HALTED,
     }
 }
@@ -266,8 +266,10 @@ fn act(number: usize, op: Op) -> i32 {
                 Op::Kill => service::Order::Kill,
                 _ => service::Order::None,
             };
-            if let Err(service::State::Halted) = service::order(id, order) {
-                return STATUS_HALTED;
+            match service::order(id, order) {
+                Err(service::State::Halted) => return STATUS_HALTED,
+                Err(service::State::PciBlocked) => return STATUS_FAILED,
+                _ => {}
             }
             let deadline = sys::after_ms(before.stop_ms + SERVICE_MARGIN_MS);
             let wait = sys::notify_create().expect("initctl wait");
@@ -279,7 +281,11 @@ fn act(number: usize, op: Op) -> i32 {
                     _ => s.state == service::State::Running,
                 });
                 if done { break 0; }
-                if now.as_ref().is_some_and(|s| s.state == service::State::Halted) { break STATUS_HALTED; }
+                match now.map(|s| s.state) {
+                    Some(service::State::Halted) => break STATUS_HALTED,
+                    Some(service::State::PciBlocked) => break STATUS_FAILED,
+                    _ => {}
+                }
                 if sys::clock() >= deadline { break STATUS_TIMED_OUT; }
                 let _ = sys::notify_wait(wait, sys::after_ms(50));
             };

@@ -7,7 +7,7 @@ extern crate alloc;
 use dross_rt::{
     Error, Handle,
     abi::{self, audio_cutoff as op, rights, vm},
-    bootstrap::Bootstrap,
+    bootstrap::{self, Bootstrap, Builder},
     deadline::Deadline,
     println, sys, thread,
 };
@@ -55,6 +55,19 @@ fn observe(h: Handle, e: u64, deadline: u64, tag: &str) -> op::Snapshot {
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).unwrap();
     sys::close(boot).unwrap();
+    if let Some(owner) = b.handle("exit-owner") {
+        let epoch = sys::audio_cutoff_claim(owner).unwrap();
+        assert_eq!(sys::dup(owner, rights::ALL), Err(Error::AccessDenied));
+        let (tx, rx) = sys::channel_create().unwrap();
+        assert_eq!(sys::channel_write(tx, b"", &[owner]), Err(Error::AccessDenied));
+        sys::close(tx).unwrap();
+        sys::close(rx).unwrap();
+        let deadline = sys::audio_cutoff_begin(owner, epoch).unwrap();
+        assert!(deadline > sys::clock());
+        // No explicit close, revoke or process termination. The last thread
+        // leaves through the scheduler's normal exit path.
+        sys::thread_exit();
+    }
     let descriptor = b.handle("descriptor").expect("cutoff descriptor");
     let d = Bootstrap::read(descriptor).unwrap();
     sys::close(descriptor).unwrap();
@@ -71,7 +84,7 @@ fn main(boot: Handle) -> i32 {
     );
     assert_eq!(sys::mem_physical(low, 0, 4096), Err(Error::WrongType));
     if fixture {
-        assert_eq!(d.handles.len(), 4);
+        assert_eq!(d.handles.len(), 5);
         assert_eq!(
             sys::raw(
                 abi::sys::AUDIO_CUTOFF,
@@ -220,6 +233,32 @@ fn main(boot: Handle) -> i32 {
         );
         sys::vm_unmap(at, 4096).unwrap();
         sys::close(progress).unwrap();
+        let exit_owner = d.handle("cutoff-exit-owner").unwrap();
+        let dormant = sys::process_create(None, None, "cutoff-map-target", None).unwrap();
+        assert_eq!(
+            sys::process_map(dormant, exit_owner, abi::task::Map {
+                offset: 0, length: 4096, address: 0, flags: vm::READ | vm::WRITE,
+            }),
+            Err(Error::WrongType)
+        );
+        sys::close(dormant).unwrap();
+        let (tx, rx) = sys::channel_create().unwrap();
+        sys::close(rx).unwrap();
+        assert_eq!(sys::channel_write(tx, b"", &[exit_owner]), Err(Error::PeerClosed));
+        sys::close(tx).unwrap();
+        let child = bootstrap::spawn(
+            b.handle("image").unwrap(),
+            "cutoff-owner-exit",
+            Builder::default().handle("exit-owner", exit_owner),
+            0,
+        ).unwrap();
+        assert_eq!(sys::process_wait(child, sys::after_ms(2000)), Ok(0));
+        assert_eq!(
+            sys::raw(abi::sys::AUDIO_CUTOFF, [low.0 as u64, op::FIXTURE_REPORT_EXIT, 0, 0, 0, 0]),
+            Ok(1)
+        );
+        sys::close(child).unwrap();
+        println!("AUDIO CUTOFF CPU: preclaim transfer, peer-close rollback, bound transfer refusal and final thread cutoff PASS");
         println!(
             "AUDIO CUTOFF CPU: actual SVC117 + resource/close/death admission + remote high-close race + CPU0 generic-timer expiry PASS; RAM only"
         );
