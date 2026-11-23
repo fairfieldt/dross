@@ -524,7 +524,9 @@ fn enrollment_cases() {
             .lock()
             .insert(Entry::new(Object::Channel(c.route.clone())))
             .unwrap();
-    let root = Registry::fixture_new();
+    // This case runs only in the opted-in QEMU audit, so the production
+    // registry can exercise the actual Channel close callback.
+    let root = &super::empty::ROOT;
     let mut r = g::Request {
         op: g::ENROLL,
         deny: c.h,
@@ -556,6 +558,16 @@ fn enrollment_cases() {
     let mut wrong = r;
     wrong.pmgr = fake;
     assert!(c.c.fixture_guard(root, ledger, &c.p, wrong).is_err());
+    let writer = ledger.authenticate(&c.p, pmgr).unwrap();
+    let held = c.c.empty_held(&c.p, c.h, c.epoch).unwrap();
+    let session = root.session(&held, writer, &c.route).unwrap();
+    let alias = c.p.handles.lock().insert(Entry::new(Object::Channel(c.route.clone()))).unwrap();
+    crate::syscall::close_handle(&c.p, alias).unwrap();
+    assert_eq!(session.live(), Ok(()));
+    crate::syscall::close_handle(&c.p, route).unwrap();
+    assert_eq!(session.live(), Err(Fault::Closed));
+    assert_eq!(root.fixture_state().3, physical);
+    crate::println!("sio-enroll: owner event closed the exact guard route and retained custody");
     let wrong_slot = c.p.handles.lock().insert(Entry::with_rights(
         Object::Resource(issued.clone()), rights::READ,
     )).unwrap();
