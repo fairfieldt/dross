@@ -858,8 +858,10 @@ dependencies = [
 name = "qcom-audiod"
 version = "0.1.0"
 dependencies = [
+ "audiod",
  "dross-rt",
  "qcom-audio",
+ "qcom-geni",
 ]
 
 [[package]]

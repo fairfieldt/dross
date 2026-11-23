@@ -13,12 +13,32 @@ use dross_rt::{
     bootstrap::Bootstrap,
     println, sys,
 };
-use qcom_audio::{adsp_apr::Fifo, playback::Playback, tone};
+use qcom_audio::{adsp_apr::Fifo, playback::Playback};
+
+mod broker;
+#[cfg(feature = "vm-fixture")]
+#[path = "../../../../driver/qcom-audio/tests/support/adsp_peer.rs"]
+mod peer;
+#[cfg(feature = "vm-fixture")]
+mod vm;
 
 dross_rt::main!(run);
 
 fn run(handle: Handle) -> i32 {
-    let result = Bootstrap::read(handle).and_then(|boot| {
+    let boot = Bootstrap::read(handle);
+    #[cfg(feature = "vm-fixture")]
+    if let Ok(boot) = &boot {
+        if boot.value_u64("vm") == Some(1) {
+            return match vm::run(boot) {
+                Ok(()) => 0,
+                Err(error) => {
+                    println!("qcom-audiod: simulated owner stopped ({error:?})");
+                    1
+                }
+            };
+        }
+    }
+    let result = boot.and_then(|boot| {
         let start = boot
             .handle("resource/qcom-adsp-start")
             .ok_or(Error::BadHandle)?;
@@ -47,41 +67,25 @@ fn play(boot: &Bootstrap, start: Handle) -> sys::Result<()> {
     let prepare = get("resource/qcom-adsp-prepare")?;
     let metadata = get("mdt")?;
     let loads = get("loads")?;
-    let clip = get("clip")?;
     let ufs_power = get("resource/qcom-ufs-power")?;
     let ufs_dma = get("resource/qcom-ufs-dma")?;
     let group = boot
         .value_u64("qcom-ufs-dma-group")
         .ok_or(Error::InvalidArgs)?;
-    let mut message = [0u8; 1];
-    let mut handles = [Handle(0); 1];
-    let (bytes, count) = sys::channel_read(clip, &mut message, &mut handles, sys::after_ms(1000))?;
-    if (bytes, count, message[0]) != (1, 1, 1) {
-        for &handle in &handles[..count] {
-            let _ = sys::close(handle);
-        }
-        return Err(Error::InvalidArgs);
-    }
-    let source = handles[0];
-    let result = (|| {
-        if sys::mem_size(source)? != tone::MAPPING_BYTES as u64 {
-            return Err(Error::InvalidArgs);
-        }
-        start_playback(
-            ufs_power,
-            ufs_dma,
-            group,
-            power,
-            prepare,
-            start,
-            metadata,
-            loads,
-            source,
-            boot.value_u64("owner-loss") == Some(1),
-        )
-    })();
-    let closed = sys::close(source);
-    result.and(closed)
+    let admin = get("audio-admin")?;
+    let (_provider, pcm) = broker::collect(admin, false)?;
+    start_playback(
+        ufs_power,
+        ufs_dma,
+        group,
+        power,
+        prepare,
+        start,
+        metadata,
+        loads,
+        &pcm,
+        boot.value_u64("owner-loss") == Some(1),
+    )
 }
 
 fn start_playback(
@@ -93,7 +97,7 @@ fn start_playback(
     start: Handle,
     metadata: Handle,
     loads: Handle,
-    source: Handle,
+    pcm: &[u8],
     owner_loss: bool,
 ) -> sys::Result<()> {
     // The same cold-boot qualification dependency as the historical tone
@@ -121,32 +125,19 @@ fn start_playback(
     }
     println!("qcom-audiod: read-only and transferable Running capabilities refused");
     let deadline = call(running, op::BEGIN, 0, 0, 0)?;
-    let result = render(running, deadline, source, owner_loss);
+    let result = render(running, deadline, pcm, owner_loss);
     let finish = call(running, op::FINISH, 0, 0, 0);
     result.and(finish.map(|_| ()))
 }
 
-fn render(running: Handle, deadline: u64, source: Handle, owner_loss: bool) -> sys::Result<()> {
-    let mut pcm = [0u8; op::PCM_CHUNK_MAX as usize];
-    for offset in (0..tone::PCM_BYTES).step_by(pcm.len()) {
-        let count = pcm.len().min(tone::PCM_BYTES - offset);
-        sys::raw(
-            dross_rt::abi::sys::MEM_READ,
-            [
-                source.0 as u64,
-                offset as u64,
-                pcm.as_mut_ptr() as u64,
-                count as u64,
-                0,
-                0,
-            ],
-        )?;
+fn render(running: Handle, deadline: u64, pcm: &[u8], owner_loss: bool) -> sys::Result<()> {
+    for (index, piece) in pcm.chunks(op::PCM_CHUNK_MAX as usize).enumerate() {
         call(
             running,
             op::PCM,
-            pcm.as_ptr() as u64,
-            count as u64,
-            offset as u64,
+            piece.as_ptr() as u64,
+            piece.len() as u64,
+            index as u64 * op::PCM_CHUNK_MAX,
         )?;
     }
     let fifo = Lpass {

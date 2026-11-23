@@ -40,7 +40,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     read_start = '@resource/qcom-adsp-start=resource/qcom-adsp-start'
     owner = ' '.join([
-        read_start, '@clip=clip', '@resource/qcom-adsp-power=resource/qcom-adsp-power',
+        read_start, '@audioadmin=audio-admin', '@resource/qcom-adsp-power=resource/qcom-adsp-power',
         '@resource/qcom-adsp-prepare=resource/qcom-adsp-prepare',
         '@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-dma=resource/qcom-ufs-dma',
         '%qcom-ufs-dma-group=$qcom-ufs-dma-group', '@module/adsp-mdt=mdt', '@module/adsp-loads=loads',
@@ -56,9 +56,10 @@ def main():
         '@resource/qcom-usb-qscratch=resource/qcom-usb-qscratch', '@resource/qcom-usb-phy=resource/qcom-usb-phy',
         '%qcom-usb-phy-seq=$qcom-usb-phy-seq', '%usb-serial=$qcom-serial', '%usb-until-ms=12500',
     ])
-    config.write_text('check-timeout 14000\nchannel clip\nchannel console-done\n' + console
-                      + '\nnative qcom-audio-check @clip=clip\nsleep 400\n'
-                      + checks + 'wait console-done 13500\nreboot\n')
+    config.write_text('check-timeout 14000\nchannel audioadmin\nchannel audioview\nchannel console-done\nchannel episode1\n'
+                      'broker @audioadmin=admin/audio @audioview=view/check %rules/check=audio:audio\n'
+                      + console + '\nnative qcom-audio-check @audioview=audio-view @episode1=episode1\nsleep 400\n'
+                      + checks + 'send episode1 complete\nwait console-done 13500\nreboot\n')
 
     with (out / 'build.log').open('wb') as log:
         def run(command, cwd=ROOT, **env):
@@ -70,12 +71,12 @@ def main():
         (out / 'rust-staged.bin').unlink()
         target = out / 'cargo'
         run(['cargo', 'build', '--offline', '--locked', '--release', '--target', 'aarch64-unknown-none',
-             '-p', 'qcom-audiod', '--bins'], CARGO_TARGET_DIR=str(target))
+             '-p', 'qcom-audiod', '-p', 'dross-serviced', '--bins'], CARGO_TARGET_DIR=str(target))
         run(['cargo', 'build', '--offline', '--locked', '--release', '--target', 'aarch64-unknown-none',
              '-p', 'dwc3d', '--features', 'native', '--bin', 'dwc3d'], CARGO_TARGET_DIR=str(target))
         native = target / 'aarch64-unknown-none/release'
         modules = []
-        for program in ('qcom-audiod', 'qcom-audio-check', 'dwc3d'):
+        for program in ('qcom-audiod', 'qcom-audio-check', 'serviced', 'dwc3d'):
             converted = out / f'{program}.elf'
             run([sys.executable, 'rv64/module.py', str(native / program), str(converted)])
             modules.extend(('--module', f'{program}={converted}'))
@@ -92,7 +93,7 @@ def main():
         'owner_loss': args.owner_loss,
         'inputs': {str(path): sha(path) for path in (metadata, args.stock_dtb, args.mainline_dtb)},
         'outputs': {name: sha(out / name) for name in (image.name, 'qcom-audiod.elf', 'qcom-audio-check.elf',
-                                                     'dwc3d.elf', 'adsp-loads.bin', config.name)},
+                                                     'dwc3d.elf', 'serviced.elf', 'adsp-loads.bin', config.name)},
     }
     (out / 'build.json').write_text(json.dumps(receipt, indent=2) + '\n')
     print(f'{image} {receipt["outputs"][image.name]}')

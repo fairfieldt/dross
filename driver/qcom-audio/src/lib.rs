@@ -11,6 +11,7 @@ pub mod adsp_smp2p;
 pub mod afe;
 pub mod apr;
 pub mod apr_transport;
+pub mod codec;
 pub mod inventory;
 pub mod max98927;
 pub mod native;

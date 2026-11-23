@@ -1,11 +1,18 @@
 # SDM845 muted playback qualification
 
 `qcom-audiod` owns the GLINK channel, APR GET_STATE, AFE/ASM/ADM command
-ordering and PCM upload. `qcom-audio-check` generates a test clip and sends
-one read-only Memory over a private channel. The client has no ADSP grants.
-The shared Oscar `audio` client still uses the existing broker protocol.
-The muted owner runs only in this qualification image. It runs one clip
-per boot and does not register as a production playback provider.
+ordering and PCM upload. In the finite qualification image it registers
+`audio` using the shared version 2 provider and mixer. The separate
+`qcom-audio-check` sends a test clip through the same `audio-view` client
+used by Oscar applications. Its view has no capture or device grants.
+The owner collects one five-second clip per boot and runs it with the
+physical amplifier in reset. Normal phone images have no new provider.
+
+The [owner codec sequencing](../../../driver/qcom-audio/src/codec.rs)
+uses the MAX98927 muted setup and 10 ms power-up settle, or the TFA9894
+rev 0x1a94 bypass setup and clock check. APR RUN acknowledgment precedes
+enable. Rendered EOS or a playback error invokes codec shutdown and the
+independent reset. The VM uses a modeled I2C bus and independent expiry.
 
 ## Kernel custody
 
@@ -43,10 +50,16 @@ cargo test --locked --manifest-path dross/Cargo.toml -p dross-abi --target-dir t
 python3 dross/user/qcom-audiod/test-vm.py --work target/g3-vm
 ```
 
-The VM runs the owner reducer with a simulated LPASS peer, including
-foreign channels, ACK order, timeout teardown, a core that refuses
-readiness, and the real AArch64 syscall dispatcher with invalid grants.
-The QEMU virt board has no PAS, real LPASS, SMMU or GPIO69.
+The VM uses two real provider processes, the real broker, and one
+unchanged playback client across their runs. The first provider exits and
+the client reconnects through its original view, then queues a distinct
+clip. Each provider checks the frame count and sample peak it received.
+The simulated ADSP checks foreign channels, acknowledgment order, PCM
+addresses, timeout teardown and a core that refuses readiness. Both codec
+models cover RUN-before-enable, NACK, and reset expiry with enable still
+latched and no owner call. The guest also runs denial cases on the real
+AArch64 syscall dispatcher. QEMU virt has no physical PAS, LPASS, SMMU
+or GPIO69.
 
 ## Deferred phone runs
 
@@ -82,7 +95,7 @@ Both images RAM-boot. Confirm ADB returns authorized on the same serial
 and retain the boot and console receipts. Check these results on both
 models:
 
-1. **Normal.** See the read-only/transfer authority refusals, the admitted
+1. **Normal.** See 240,000 broker-supplied PCM frames, the read-only/transfer authority refusals, the admitted
    amplifier and GPIO69 reset readback, the 50 PCM writes, rendered EOS,
    and successful APR teardown. Require the SID 0x1821 local FSR to show
    no fault when the owner ends. Observe GPIO69 at the amplifier on a
@@ -99,8 +112,10 @@ models:
    documented in [the wake bring-up](../../phone/plans/wake-word-bringup.md).
 
 The existing audible diagnostic remains the compatibility reference.
-Normal-image adoption requires a qualified userland amplifier codec path
-and a bounded independent cutoff while an amplifier is enabled, plus a
-production playback provider that can reconnect and either retire DMA or
-retain it safely. The fixture proves neither hardware qualification nor
-production adoption.
+Physical codec sequencing needs an SE4 adapter with the same register
+fence, an independently timed GPIO69 release/reset handoff, and a
+measured worst-case shutdown on both devices. The simulated cutoff
+deadline is not a physical limit or a proposed production timeout.
+Continuous normal-image playback also needs safe DMA retirement or
+retention across client writes and owner replacement. The normal phone
+graph stays on its existing configuration until those gates are met.

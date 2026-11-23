@@ -20,12 +20,24 @@ def main():
     work.mkdir(parents=True)
     subprocess.run(['sh', 'aarch64/build.sh', 'rv-smoke'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
-                    '-p', 'init', '-p', 'qcom-audiod', '--bin', 'init', '--bin', 'qcom-audio-check'], cwd=ROOT, check=True)
+                    '-p', 'init', '-p', 'qcom-audiod', '-p', 'dross-serviced', '--features', 'qcom-audiod/vm-fixture',
+                    '--bin', 'init', '--bin', 'serviced', '--bin', 'qcom-audiod', '--bin', 'qcom-audio-check'],
+                   cwd=ROOT, check=True)
     output = ROOT / 'target/aarch64-unknown-none/release'
     config = work / 'init.conf'
-    config.write_text('check-timeout 15000\nnative-check qcom-audio-check 0 %vm=1\npoweroff\n')
+    config.write_text(
+        'check-timeout 12000\nchannel audioadmin\nchannel audioview\nchannel episode1\nchannel episode2\nchannel done\n'
+        'broker @audioadmin=admin/audio @audioview=view/check %rules/check=audio:audio\n'
+        'native-check qcom-audio-check 0 %denials=1\n'
+        'native qcom-audio-check @audioview=audio-view @episode1=episode1 @episode2=episode2 @done=done %trials=2\n'
+        'native-check qcom-audiod 23 @+audioadmin=audio-admin %vm=1 %owner-loss=1\n'
+        'send episode1 crashed\n'
+        'native-check qcom-audiod 0 @audioadmin=audio-admin %vm=1 %resumed=1\n'
+        'send episode2 recovered\n'
+        'wait done 3000\npoweroff\n')
     bundle = work / 'modules'
-    pack(bundle, [('init', output / 'init'), ('qcom-audio-check', output / 'qcom-audio-check'), ('init.conf', config)])
+    programs = ('init', 'serviced', 'qcom-audio-check', 'qcom-audiod')
+    pack(bundle, [(name, output / name) for name in programs] + [('init.conf', config)])
     log = work / 'qemu.log'
     with log.open('wb') as console:
         subprocess.run(['qemu-system-aarch64', '-machine', 'virt,gic-version=3', '-accel', args.accel,
@@ -35,7 +47,9 @@ def main():
                        stdin=subprocess.DEVNULL, stdout=console, stderr=subprocess.STDOUT, timeout=40, check=True)
     lines = log.read_text(errors='replace')
     for marker in ('PASS denied ADSP grants and retired syscall',
-                   'PASS muted APR order, teardown after timeout and not-ready refusal',
+                   'PASS Max98927 APR/codec order, timeout, NACK and modeled independent cutoff',
+                   'PASS Tfa9894 APR/codec order, timeout, NACK and modeled independent cutoff',
+                   'PASS playback client reconnected after owner loss',
                    'aarch64: shutdown (success)'):
         if marker not in lines:
             raise SystemExit(f'Missing {marker!r}, see {log}')

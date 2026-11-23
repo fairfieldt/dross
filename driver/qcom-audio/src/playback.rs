@@ -15,13 +15,17 @@ pub struct Playback<F> {
 
 impl<F> Playback<F> {
     pub fn new(fifo: F, now_us: u64, deadline_us: u64) -> Result<Self> {
+        Self::with_sequence(fifo, now_us, deadline_us, Tone::muted(0x100)?)
+    }
+
+    /// Active amplifier actions for an adapter with an independent cutoff.
+    pub fn with_amp(fifo: F, now_us: u64, deadline_us: u64) -> Result<Self> {
+        Self::with_sequence(fifo, now_us, deadline_us, Tone::new(0x100)?)
+    }
+
+    fn with_sequence(fifo: F, now_us: u64, deadline_us: u64, playback: Tone) -> Result<Self> {
         let query_deadline = now_us.saturating_add(6_000_000).min(deadline_us);
-        Ok(Self {
-            apr: Probe::over_fifo(fifo, now_us, query_deadline)?,
-            playback: Tone::muted(0x100)?,
-            core_ready: false,
-            deadline_us,
-        })
+        Ok(Self { apr: Probe::over_fifo(fifo, now_us, query_deadline)?, playback, core_ready: false, deadline_us })
     }
 
     pub fn fifo_mut(&mut self) -> &mut F {
@@ -38,6 +42,20 @@ impl<F> Playback<F> {
     where
         F: Fifo<I>,
     {
+        self.step_with_amp(io, now_us, |_| Err(Error::Unsupported))
+    }
+
+    /// Deliver amplifier actions after RUN and before APR teardown. The
+    /// adapter retains responsibility for safe-off if the transport fails.
+    pub fn step_with_amp<I>(
+        &mut self,
+        io: &mut I,
+        now_us: u64,
+        mut amplifier: impl FnMut(bool) -> Result<()>,
+    ) -> Result<bool>
+    where
+        F: Fifo<I>,
+    {
         if now_us >= self.deadline_us {
             return Err(Error::Timeout);
         }
@@ -51,13 +69,14 @@ impl<F> Playback<F> {
             }
             return Ok(false);
         }
-        if self.apr.can_send() {
+        if self.apr.can_send() || matches!(self.playback.stage(), tone::Stage::AmpOn | tone::Stage::AmpOff) {
             match self.playback.next(now_us)? {
                 Some(Action::Send(packet)) => {
                     self.apr.send(io, packet.bytes(), now_us)?;
                     self.playback.sent(now_us)?;
                 }
-                Some(_) => return Err(Error::Invalid),
+                Some(Action::AmpOn) => self.playback.amplifier(amplifier(true)),
+                Some(Action::AmpOff) => self.playback.amplifier(amplifier(false)),
                 None => {}
             }
         }
