@@ -83,7 +83,7 @@ pub(crate) fn input_handles(args:[u64;6])->Result<(u32,u32,u32),Error>{super::qc
 #[cfg(not(test))]
 #[path="qcom_adsp_tone.rs"]
 mod tone;
-#[cfg(feature="enchilada-ngd-enumerate")]
+#[cfg(any(feature="enchilada-ngd-enumerate",feature="enchilada-wcn-census"))]
 #[path="qcom_ngd_enum.rs"]
 mod ngd_enum;
 struct Inner{
@@ -331,14 +331,15 @@ impl RunningSession{
                                 Vote::Idle|Vote::Selected=>probe.advance_wcn_vote(now/1000).map_err(audio_error)?,
                                 Vote::Active=>{
                                     // Exactly the fixed, tree-admitted V2 controller and odd bank.
-                                    // First step only reads the three public NGD control words. No
-                                    // digital port, HCI data, SCO, pairing, AFE, or codec operations.
+                                    // results/wake-word-2235/wcn-address-132: two distinct devices on
+                                    // this bank with HCI ready. No audio channel, SCO, pairing or AFE.
                                     let control=crate::mem::map_mmio(0x17240000,4096);
                                     let bank=crate::mem::map_mmio(0x17241000,4096);
                                     verify()?;let version=dross_abi::io::read32(control)>>16;
                                     if version!=0x201{return Err(Error::NotSupported)}
                                     verify()?;let cfg=dross_abi::io::read32(bank);verify()?;let status=dross_abi::io::read32(bank+4);
                                     crate::println!("qcom-wcn: instance 1 active version={version:#x} cfg={cfg:#x} status={status:#x}; no audio");
+                                    ngd_enum::wcn(end,&verify)?;
                                     probe.advance_wcn_vote(crate::time::now_ns()/1000).map_err(audio_error)?;
                                 }
                                 Vote::Released=>{crate::println!("qcom-wcn: PASS private instance 1 SELECT/ACTIVE/INACTIVE; built-in untouched");return Ok((state,window,probe))}

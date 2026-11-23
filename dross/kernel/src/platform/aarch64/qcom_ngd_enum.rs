@@ -45,10 +45,13 @@ impl<F: Fn() -> Result<(), Error>> Port<F> {
         Err(Error::TimedOut)
     }
     fn receive(&self) -> Result<([u8; 32], usize), Error> {
+        self.receive_len(None)
+    }
+    fn receive_len(&self, expected: Option<usize>) -> Result<([u8; 32], usize), Error> {
         self.wait(RX)?;
         let hdr = self.read(0x70)?.to_le_bytes();
         let n = usize::from(hdr[0] & 31);
-        if n < 3 {
+        if n < 3 || expected.is_some_and(|v| v != n) {
             return Err(Error::InvalidArgs);
         }
         let mut b = [0; 32];
@@ -76,7 +79,7 @@ impl<F: Fn() -> Result<(), Error>> Port<F> {
         query[3] = tid;
         query[4..].copy_from_slice(&ea);
         self.send(&query)?;
-        let (r, n) = self.receive()?;
+        let (r, n) = self.receive_len(Some(11))?;
         if n != 11 || r[0] >> 5 != 6 || r[1] != 0x0e || r[3] != tid {
             return Err(Error::InvalidArgs);
         }
@@ -89,27 +92,7 @@ impl<F: Fn() -> Result<(), Error>> Port<F> {
         Ok(Some(r[10]))
     }
 }
-pub(super) fn census(
-    base: u64,
-    end: u64,
-    guard: impl Fn() -> Result<(), Error>,
-    #[cfg(feature = "enchilada-bottom-meter")] capture: impl FnOnce(
-        &crate::board::qcom_codec_deadline::Lease,
-    ) -> Result<(), Error>,
-) -> Result<(), Error> {
-    let port = Port {
-        base,
-        guard,
-        until: end.min(crate::time::now_ns().saturating_add(
-            if cfg!(feature = "enchilada-wake-browser") {
-                4_300_000_000
-            } else if cfg!(feature = "enchilada-bottom-meter") {
-                2_100_000_000
-            } else {
-                1_000_000_000
-            },
-        )),
-    };
+fn enable<F: Fn() -> Result<(), Error>>(port: &Port<F>) -> Result<(u32, u32), Error> {
     if port.read(0)? != 0 || port.read(4)? != 0x40c || port.read(0x14)? != 0 {
         return Err(Error::Busy);
     }
@@ -132,6 +115,68 @@ pub(super) fn census(
     if port.read(4)? & 2 == 0 {
         return Err(Error::NotFound);
     }
+    Ok((en, rx))
+}
+fn disable<F: Fn() -> Result<(), Error>>(port: &Port<F>, en: u32, rx: u32) -> Result<(), Error> {
+    port.write(0, 0)?;
+    port.write(0x10, en)?;
+    port.write(8, rx)?;
+    if port.read(0)? != 0 || port.read(0x10)? != en || port.read(8)? != rx {
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
+/// No physical or virtual address argument, no raw logical address return. The common Port's
+/// guard verifies LPASS watchdog, BT ownership and lifecycle on *every* register access.
+/// Only the two devices admitted from the pinned A6003 DT are queried. No channel is created.
+#[cfg(feature = "enchilada-wcn-census")]
+pub(super) fn wcn(end: u64, guard: impl Fn() -> Result<(), Error>) -> Result<(), Error> {
+    guard()?;
+    let port = Port {
+        base: crate::mem::map_mmio(0x17241000, 4096),
+        guard,
+        until: end.min(crate::time::now_ns() + 300_000_000),
+    };
+    let (en, rx) = enable(&port)?;
+    let result = (|| {
+        let pgd = port.peer(1, [0, 1, 0x20, 2, 0x17, 2])?;
+        let ifd = port.peer(2, [0, 0, 0x20, 2, 0x17, 2])?;
+        crate::println!(
+            "qcom-wcn: devices present PGD={} IFD={}",
+            pgd.is_some(),
+            ifd.is_some()
+        );
+        if pgd.is_none() || ifd.is_none() || pgd == ifd {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    })();
+    disable(&port, en, rx)?;
+    result
+}
+#[cfg(feature = "enchilada-ngd-enumerate")]
+pub(super) fn census(
+    base: u64,
+    end: u64,
+    guard: impl Fn() -> Result<(), Error>,
+    #[cfg(feature = "enchilada-bottom-meter")] capture: impl FnOnce(
+        &crate::board::qcom_codec_deadline::Lease,
+    ) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let port = Port {
+        base,
+        guard,
+        until: end.min(crate::time::now_ns().saturating_add(
+            if cfg!(feature = "enchilada-wake-browser") {
+                4_300_000_000
+            } else if cfg!(feature = "enchilada-bottom-meter") {
+                2_100_000_000
+            } else {
+                1_000_000_000
+            },
+        )),
+    };
+    let (en, rx) = enable(&port)?;
     // Default census never touches GPIO. The powered variant admits the fixed
     // rail, clamps reset before any power operation, and restores the low
     // latch on every return path, even if this transport loses its owner.
@@ -189,12 +234,7 @@ pub(super) fn census(
     }
     #[cfg(feature = "enchilada-codec-offcheck")]
     off?;
-    port.write(0, 0)?;
-    port.write(0x10, en)?;
-    port.write(8, rx)?;
-    if port.read(0)? != 0 || port.read(0x10)? != en || port.read(8)? != rx {
-        return Err(Error::Busy);
-    }
+    disable(&port, en, rx)?;
     Ok(())
 }
 

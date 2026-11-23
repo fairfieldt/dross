@@ -1,5 +1,6 @@
 //! Bluetooth phone checker (phone/plans/bluetooth.md): one finite stage per
-//! boot, chosen in init.conf with `%btcheck-stage=N`. Stages 3 and 4 are built:
+//! boot, chosen in init.conf with `%btcheck-stage=N`. The optional fixed stage 6 checks
+//! the private WCN SLIMbus with the same live HCI owner, without pairing or audio: results/wake-word-2235/wcn-address-132.
 //!
 //! Stage 3: acquire the Bluetooth power profile 8 (clock votes, the L7A, L17A
 //! and L25A rails, rfclka2) from `resource/qcom-bt-power`; UART_ATTACH; the
