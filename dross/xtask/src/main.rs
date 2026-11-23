@@ -511,12 +511,22 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
         let dest = mesa.display().to_string();
         b.run("sh", &["desktop/gpu/build-mesa-rv64.sh", &dest], &[("DROSS_LINUX_ARCH", "aarch64")])?;
     }
-    if !b.root.join("target/apple-m2-firmware/tpmtfw-j413.bin").exists() {
+    // The trackpad firmware: given (`-- --firmware FILE`, as `cargo xtask build hallow` does from the input store), or
+    // extracted from Apple's restore image, which needs macOS (aarch64/apple/firmware.py).
+    let firmware_given = b.o.rest.iter().any(|a| a == "--firmware");
+    if !firmware_given && !b.root.join("target/apple-m2-firmware/tpmtfw-j413.bin").exists() {
         b.run("python3", &["aarch64/apple/firmware.py"], &[])?;
     }
     // The wired SSH test keys hallow's runners trust (capture-network.py), not a new pair per tree: unix/build.py
-    // keeps keys already in its output.
-    let keys = PathBuf::from(std::env::var("HOME").map_err(|e| e.to_string())?).join(".config/dross/apple-m2-20261110/aarch64");
+    // keeps keys already in its output. DROSS_TEST_KEYS names their directory (`cargo xtask build hallow` assembles it
+    // from the input store); otherwise the controller's own copy.
+    let (keys, required) = match std::env::var("DROSS_TEST_KEYS") {
+        Ok(dir) if !dir.is_empty() => (PathBuf::from(dir), true),
+        _ => (PathBuf::from(std::env::var("HOME").map_err(|e| e.to_string())?).join(".config/dross/apple-m2-20261110/aarch64"), false),
+    };
+    if required && !keys.join("test-hostkey").exists() {
+        return Err(format!("DROSS_TEST_KEYS={} holds no test-hostkey", keys.display()));
+    }
     if keys.join("test-hostkey").exists() {
         let unix = b.root.join("unix/target/aarch64");
         fs::create_dir_all(&unix).map_err(|e| e.to_string())?;
@@ -537,8 +547,10 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let desktop_args: Vec<&str> = desktop_args.iter().map(String::as_str).collect();
     b.run("python3", &desktop_args, &env)?;
     let mut args = vec!["aarch64/apple/desktop.py".to_string(), "--inputs".into(), base, "--out".into(), desktop,
-                        "--firmware".into(), "target/apple-m2-firmware/tpmtfw-j413.bin".into(),
                         "--speaker-model".into(), speaker_model.display().to_string()];
+    if !firmware_given {
+        args.extend(["--firmware".into(), "target/apple-m2-firmware/tpmtfw-j413.bin".into()]);
+    }
     // Honeykrisp's driver module, the compositor, its check and the native Quake, built in this checkout: every
     // hallow image runs the GPU, with no option to leave it out, so a test runs on the real configuration.
     b.run("python3", &["desktop/gpu/build-m2.py", "--quake"], &[])?;

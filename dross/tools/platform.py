@@ -174,6 +174,8 @@ def declared_input(kind):
     """An input no step builds, assembled from the input store by the hashes platforms.toml pins."""
     sys.path.insert(0, str(DROSS/'tools'))
     import pinned
+    if kind not in CONFIG['inputs']:
+        raise SystemExit(f'no declared input {kind!r} in platforms.toml; inputs: {", ".join(CONFIG["inputs"])}')
     files = CONFIG['inputs'][kind]['files']
     import hashlib
     key = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:20]
@@ -184,8 +186,16 @@ def declared_input(kind):
                 raise SystemExit(f'input {kind}: {path} (SHA-256 {sha256}) is not in the input store '
                                  f'{pinned.store()}; add it with python3 tools/pinned.py add FILE')
             pinned.fetch(None, sha256, out/path)
+            # A key the store keeps private stays private.
+            (out/path).chmod(pinned.stored(sha256).stat().st_mode & 0o777)
 
     return cached(kind, key, make)
+
+
+def expand(text):
+    """text with each {inputs.KIND} replaced by the directory holding that declared input (platforms.toml)."""
+    import re
+    return re.sub(r'\{inputs\.([A-Za-z0-9_-]+)\}', lambda m: str(declared_input(m.group(1))), text)
 
 
 def build_here(name, sha):
@@ -199,14 +209,15 @@ def build_here(name, sha):
     os.environ['DROSS_INPUT_STORE'] = b['input_store']
     env = {k: v for k, v in os.environ.items() if k not in ('CARGO_TARGET_DIR', 'RUSTUP_TOOLCHAIN')}
     env.update(CARGO_BUILD_JOBS=jobs, CMAKE_BUILD_PARALLEL_LEVEL=jobs, GOMAXPROCS=jobs, MAKEFLAGS='-j'+jobs,
-               DROSS_SOURCE_SHA=sha, DROSS_BUILD_SHA=sha, DROSS_INPUT_STORE=b['input_store'], **t.get('env', {}))
+               DROSS_SOURCE_SHA=sha, DROSS_BUILD_SHA=sha, DROSS_INPUT_STORE=b['input_store'],
+               **{k: expand(v) for k, v in t.get('env', {}).items()})
     log = out.parent/f'{out.name}.inputs.log'
     command = ['cargo', 'xtask', 'image', t['image'], '--source', sha, '--out', out]
     if t.get('browser'):
         command += ['--browser', browser(t['browser'], sha, log, env)]
     if t.get('quake'):
         command += ['--quake-data', declared_input('quake')/'id1']
-    rest = list(t.get('args', []))
+    rest = [expand(a) for a in t.get('args', [])]
     if rest:
         command += ['--', *rest]
     step(log, command, env)
