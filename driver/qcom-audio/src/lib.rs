@@ -56,3 +56,9 @@ pub mod enchilada_ngd;
 
 #[cfg(feature = "capture-wire")]
 pub mod capture_session;
+
+#[cfg(feature = "capture-wire")]
+pub mod meter;
+
+#[cfg(feature = "capture-wire")]
+pub mod bottom_tx;
