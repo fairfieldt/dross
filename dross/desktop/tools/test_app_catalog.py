@@ -360,6 +360,19 @@ class Grants(unittest.TestCase):
                           app_catalog.platform('deck').launcher_grants('@/usr/share/dross/apps/'))
             self.assertIn(b'grant webb3-ca grant/oscar-webb3/ca\n', app_catalog.platform('five').launcher_conf())
 
+    def test_standalone_rv_launcher_matches_current_and_archived_bundles(self):
+        modules = image('five')
+        modules.update({'oscar-six': b'six', 'NotoSans-Regular.ttf': b'font'})
+        catalog = app_catalog.platform('five').launcher_conf()
+        header = app_catalog.rv_launcher_header(modules)
+        font = b'grant NotoSans-Regular.ttf grant/oscar-six/file/NotoSans-Regular.ttf\n'
+        self.assertEqual(header, b'unix-instance-only\n' + font)
+        problem = "launcher-grants differs from the catalog's"
+        for grants in (header + catalog, catalog):
+            self.assertNotIn(problem, app_catalog.check('five', modules | {'launcher-grants': grants}))
+        for grants in (b'unix-instance-only\n' + catalog, header + catalog + font.replace(b'oscar-six', b'oscar-chat')):
+            self.assertIn(problem, app_catalog.check('five', modules | {'launcher-grants': grants}))
+
     def test_missing_grant_file(self):
         with granting():
             modules = image('aarch64')

@@ -163,14 +163,6 @@ def files_modules():
     return {'nvmed': native / 'nvmed', 'fsd': native / 'fsd'}
 
 
-def app_font_grants(program, modules):
-    """Grant bundled fonts to one app in the standalone desktop, which has no resource service."""
-    if program not in modules:
-        return b''
-    return ''.join(f'grant {name} grant/{program}/file/{name}\n'
-                   for name in modules if name.endswith('.ttf')).encode()
-
-
 def desktop():
     # The real desktop: rv-desktop, the Unix server, a shell in the terminal, and the launcher's Linux programs.
     linux = ROOT / 'desktop/target/rv64-linux/riscv64gc-unknown-linux-musl/release'

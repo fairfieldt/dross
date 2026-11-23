@@ -686,6 +686,16 @@ BROWSER_GRANT_VALUES = ('asset-bytes/', 'asset-sha256/', 'font-bytes/', 'font-sh
                         'browser-url')
 
 
+def rv_launcher_header(modules):
+    """Instance routing and direct fonts for the standalone RV desktop without a resource service."""
+    header = 'unix-instance-only\n'
+    if 'oscar-six' in modules:
+        for name in ('NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf'):
+            if name in modules:
+                header += f'grant {name} grant/oscar-six/file/{name}\n'
+    return header.encode()
+
+
 def browser_grants_extend(found, expected):
     """Whether `found` is the catalog's launcher grants, `expected`, and only the browser's lines after them."""
     if not found.startswith(expected):
@@ -748,9 +758,13 @@ def check(name, modules):
             member = members.get(place)
             if member is None or (target is None and not member.isfile()) or (target and member.linkname != target):
                 problems.append(f'the root lacks the tool /{place}' + (f' (a link to {target})' if target else ''))
-    if 'launcher-grants' in modules and not browser_grants_extend(modules['launcher-grants'].rstrip(b'\0'),
-                                                                   shipped.launcher_conf()):
-        problems.append('launcher-grants differs from the catalog\'s')
+    if 'launcher-grants' in modules:
+        found = modules['launcher-grants'].rstrip(b'\0')
+        expected = shipped.launcher_conf()
+        if name == 'five' and found.startswith(b'unix-instance-only\n'):
+            expected = rv_launcher_header(modules) + expected
+        if not browser_grants_extend(found, expected):
+            problems.append("launcher-grants differs from the catalog's")
     # Programs of apps the catalog leaves out here mustn't ride along.
     catalog_programs = {spec['program'] for spec in load()['apps'].values()}
     for program in sorted(catalog_programs - shipped.programs):

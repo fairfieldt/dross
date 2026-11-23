@@ -12,6 +12,9 @@ import cohort
 from pack import pack
 
 ROOT = cohort.ROOT
+sys.path.insert(0, str(ROOT / 'desktop/tools'))
+import app_catalog
+
 OUTPUT = ROOT / 'target/rv64-six'
 QEMU = os.environ.get('QEMU_RV64', 'qemu-system-riscv64')
 NATIVE = ROOT / 'desktop/target/riscv64gc-unknown-none-elf/release'
@@ -56,7 +59,7 @@ def bundle(place, helper, with_disk):
     modules = {'launcher-grants': grants, 'init': ROOT / 'target/rv64-modules/rv-desktop.elf', 'unixd': stage / 'unixd', 'unix-netd': stage / 'unix-netd', 'serviced': stage / 'serviced',
                'dns-server': dns, 'unix-terminal-bridge': stage / 'unix-terminal-bridge', 'rootfs.tar': stage / 'rootfs.tar',
                'oscar-terminal': NATIVE / 'oscar-terminal', 'oscar-launcher': NATIVE / 'oscar-launcher', 'oscar-six': NATIVE / 'oscar-six', 'seat-test': marker, **fonts}
-    grants.write_bytes(b'unix-instance-only\n' + cohort.app_font_grants('oscar-six', modules))
+    grants.write_bytes(app_catalog.rv_launcher_header(modules))
     if helper:
         modules['six-run'] = LINUX / 'six-run'
     if with_disk:
