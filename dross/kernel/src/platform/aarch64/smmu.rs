@@ -108,6 +108,38 @@ static GROUPS: Mutex<Vec<Arc<Group>>> = Mutex::new(Vec::new());
 static CONFIG: Mutex<()> = Mutex::new(());
 // Domains cannot release live DMA or translation tables when their driver dies.
 static QUARANTINE: Mutex<Vec<State>> = Mutex::new(Vec::new());
+
+// Stock wrapper 0's SE DMA and GPI DMA, respectively. Neither has a domain.
+pub(crate) const BT_SE_DMA_SID: u32 = 0x003;
+pub(crate) const BT_GPI_DMA_SID: u32 = 0x016;
+
+/// The delegated SE6 page contains both FIFO and DMA words. On the admitted
+/// Apps SMMU a stream without a match must fault, and no active SMR may
+/// match either wrapper 0 DMA path. Do not change the shared DMA policy.
+pub(crate) fn verify_bt_dma_blocked() -> Result<(), Error> {
+    let ufs = GROUPS.lock().iter().find(|group| group.master == Master::Ufs).cloned().ok_or(Error::NotSupported)?;
+    let _config = CONFIG.lock();
+    if ufs.active.lock().is_none() || ufs.failed.load(Ordering::Acquire) {
+        return Err(Error::ShouldWait);
+    }
+    power_ready(&ufs)?;
+    let base = mem::map_mmio(ufs.scope.smmu, ufs.scope.smmu_size);
+    if [0x20, 0x24, 0x28].map(|offset| io::read32(base + offset)) != [0x4c017e4c, 0x5000002d, 0x5555] {
+        return Err(Error::NotSupported);
+    }
+    let blocked = || {
+        model::unmatched_streams_fault(
+            io::read32(base),
+            (0..inventory::STREAMS).map(|index| io::read32(base + 0x800 + index as u64 * 4)),
+            [BT_SE_DMA_SID, BT_GPI_DMA_SID],
+        )
+    };
+    if !blocked() || !blocked() {
+        crate::println!("bt-uart: Apps SMMU did not prove SE and GPI DMA faulting");
+        return Err(Error::AccessDenied);
+    }
+    Ok(())
+}
 /// Registration is metadata-only. Exact scopes must be derived and checked by
 /// the kernel FDT owner, never from a driver's boolean "powered" assertion.
 pub fn register_ufs(scope: UfsScope) -> Result<u64, Error> {

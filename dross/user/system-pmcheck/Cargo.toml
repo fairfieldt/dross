@@ -10,6 +10,9 @@ test = false
 bench = false
 
 [dependencies]
-dross-rt = { path = "../rt" }
-dross-abi = { path = "../../abi" }
 deck-hdacheck = { path = "../deck-hdacheck" }
+powerd = { path = "../powerd", default-features = false }
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "none"))'.dependencies]
+dross-rt = { path = "../rt" }
+powerd = { path = "../powerd", features = ["native"] }

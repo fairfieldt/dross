@@ -121,7 +121,19 @@ pub(crate) fn request(p:&Arc<Process>,h:u32,op:u64,epoch:u64,arg:u64,index:u64,f
   if op==0x100{let _handles=p.handles.lock();stall(3);return Ok(1)}
   if op==0x101{return crate::log_ring::cold_progress_fixture_held(||{stall(4);Ok(1)})}
   assert!(TLS_IN.load(Ordering::Acquire)>0&&SVC.load(Ordering::Acquire)>0&&COMPLETE.load(Ordering::Acquire)>0&&TLS_OUT.load(Ordering::Acquire)>0);
-  let mut cursor=0;let mut retained=0;while let Some(record)=crate::log_ring::read_record(&mut cursor){if record.windows(b"apple-pcie-cold-progress: user=0x".len()).any(|w|w==b"apple-pcie-cold-progress: user=0x")&&record.windows(b" kernel=0x".len()).any(|w|w==b" kernel=0x"){retained+=1;}}
+  let mut cursor = 0;
+  let mut retained = 0;
+  while let Ok(bytes) = crate::log_ring::read_record(
+      &mut cursor, crate::log_ring::Format::Native, dross_abi::log_record::MAX_RECORD_BYTES,
+  ) {
+      let Some(record) = dross_abi::log_record::Record::decode(&bytes) else { break };
+      let text = record.text;
+      if text.windows(b"apple-pcie-cold-progress: user=0x".len()).any(|w| w == b"apple-pcie-cold-progress: user=0x")
+          && text.windows(b" kernel=0x".len()).any(|w| w == b" kernel=0x")
+      {
+          retained += 1;
+      }
+  }
   assert!(retained>=5);report();
   crate::println!("COLD FULL SVC: native kmsg pair readback={} PASS",retained);
   crate::println!("COLD FULL SVC: TLS-in={} dispatch={} completion={} TLS-out={} queries={} ring={} PASS",TLS_IN.load(Ordering::Acquire),SVC.load(Ordering::Acquire),COMPLETE.load(Ordering::Acquire),TLS_OUT.load(Ordering::Acquire),QUERIES.load(Ordering::Acquire),LOGS.load(Ordering::Acquire));return Ok(1)

@@ -11,6 +11,8 @@
 #![no_std]
 extern crate alloc;
 
+pub mod boot_profiles;
+
 use core::fmt;
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};

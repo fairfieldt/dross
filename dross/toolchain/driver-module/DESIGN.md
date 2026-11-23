@@ -60,6 +60,18 @@ where it grants the GPU connection. A program that starts GPU programs passes bo
 program's `gpu` handles, and from then on `entry()` and the C symbol `dross_native_vkGetInstanceProcAddr` and `dross_native_vkGetDeviceProcAddr` reach
 the driver. Programs keep the calls they make today.
 
+Oscar's desktop graph gives the launcher `graphics-provider` alongside those grants. `native-vulkan`
+uses one renderer source and requires a module for native GPU apps. `gpud-vulkan` can mint one renderer
+per source, in grant order, and requires the module for native GPU apps. Linux clients use their own Vulkan
+loader. `gpud-gles` uses a gpud source for Mesa r600 without a Vulkan grant. `software` needs no hardware
+handles. The browser uses a single Vulkan renderer or its software renderer. A hardware app with `gpu` reach must close and exit normally before
+the launcher reports a clean shutdown. Linux entries with that reach receive the graph's loader environment. The browser supervisor proves
+retirement for both rendering modes.
+
+The launcher can still be shipped to older images. It recognizes the earlier Honeykrisp module name,
+and otherwise accepts the older bootstrap with its existing renderer sources and optional driver grant.
+The graph retains the old renderer settings for older launchers.
+
 ## Authority
 
 The module runs with the program's authority, as statically linked Mesa did: it can use any handle the program

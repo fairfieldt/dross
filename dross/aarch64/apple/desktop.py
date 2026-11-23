@@ -21,6 +21,7 @@ from module import compact
 from pack import pack, unpack
 from root_modules import PREFIX, relocate, manifest as root_manifest, APPLE_SERVICES, WIFI_SERVICES, AOP_SERVICES, CAMERA_SERVICES, BOOT_UPDATE_SERVICES
 from firmware import FIRMWARE_SHA256
+import boot_profiles
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
 import desktop_graph
@@ -244,7 +245,7 @@ def main():
     directory = out / 'modules'
     directory.mkdir(exist_ok=True)
     for name, payload in entries.items():
-        if name in ['init.conf', 'entropy.seed', 'boot-epoch', 'virtiod']:
+        if name in ['init.conf', 'entropy.seed', 'boot-epoch', 'virtiod', boot_profiles.MEMBER]:
             continue
         if payload[:4] == b'\x7fELF':
             if payload[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', payload, 18)[0] != 183:
@@ -475,8 +476,13 @@ def main():
         if name not in relocated:
             del modules[name]
     modules['rootfs.tar'].write_bytes(relocated['rootfs.tar'])
+    image = ROOT / 'target/dross-aarch64.Image'
+    boot_profiles.require_kernel(image.read_bytes())
+    profiles = out / boot_profiles.MEMBER
+    profiles.write_bytes(boot_profiles.from_graph(rendered.splitlines()))
+    modules[boot_profiles.MEMBER] = profiles
     pack(out / 'desktop.bundle', sorted(modules.items()), include_entropy=False)
-    shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')
+    shutil.copyfile(image, out / 'kernel.Image')
     provenance = {
         'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
         'dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True)),

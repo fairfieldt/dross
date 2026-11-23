@@ -41,34 +41,34 @@ fn serve(listener: OwnedHandle, system: Handle) {
         if sys::channel_progress(reply.as_handle().as_raw()).is_err() {
             continue;
         }
-        let status = prepare();
-        if let Err(error) = status {
+        if let Err(error) = prepare_writers() {
             let _ = send(error as i64);
             continue;
+        }
+        let finished = crate::finish_disks("before a Unix power request");
+        if !finished {
+            println!("power: forcing Unix {action:?} with incomplete storage drain");
         }
         let _ = send(0);
         println!("power: Unix instance requested {action:?}");
         match action {
-            Action::PowerOff => sys::system_power_off(system),
-            Action::Bootloader => {
+            Action::PowerOff => sys::system_power_off_now(system),
+            Action::Bootloader if finished => {
                 let result = sys::system_reset(system, dross_abi::restart::BOOTLOADER);
                 println!("power: bootloader restart returned {result:?}; restarting normally");
             }
-            Action::Restart => {}
+            Action::Bootloader | Action::Restart => {}
         }
         let _ = sys::system_reset(system, dross_abi::restart::NORMAL);
-        sys::system_exit(system, 0)
+        sys::system_exit_now(system, u64::from(!finished))
     }
 }
 
-fn prepare() -> Result<(), Error> {
+fn prepare_writers() -> Result<(), Error> {
     if crate::terminal::enabled() || crate::terminal_observed::active() || crate::terminal_retained::active() {
         return Err(Error::AccessDenied);
     }
     if !crate::drain_graphics() {
-        return Err(Error::Busy);
-    }
-    if !crate::finish_disks("before a Unix power request") {
         return Err(Error::Busy);
     }
     Ok(())

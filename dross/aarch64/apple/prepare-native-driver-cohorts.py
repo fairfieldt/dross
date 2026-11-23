@@ -14,6 +14,9 @@ import struct
 import subprocess
 import sys
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boot_profiles
+
 ROOT = Path(__file__).resolve().parents[3]
 LOW = 'native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0'
 UUID = '5427c868-97ce-40d8-8ada-0cab94b35735'
@@ -198,6 +201,11 @@ def main():
         probe=PROBES[mode]
         conf=configuration(mode,(a.cache/'low-reference.conf').read_text());confpath=a.modules/(mode+'.conf');confpath.write_text(conf)
         selected={name:a.modules/name for name in (*COMMON,probe)};selected.update({name:a.cache/name for name in BASE_DATA});selected['init.conf']=confpath
+        if mode in ('admac-muted', 'admac-guard'):
+            boot_profiles.require_kernel(image)
+            profile = a.out / (mode + '.boot-profiles')
+            profile.write_bytes(boot_profiles.qualification(conf, (boot_profiles.Profile.SID2_DENY,)))
+            selected[boot_profiles.MEMBER] = profile
         bundle=a.out/(mode+'.bundle');packer.pack(bundle,sorted(selected.items()),include_entropy=False);members=readback(bundle,selected)
         manifest['cohorts'][mode]={'bundle':record(bundle),'members':members,'config':conf,'config_sha256':hashlib.sha256(conf.encode()).hexdigest(),'normal_Image':manifest['Image']['sha256'],'separate_boot':True,'retained_park':True,
             **diagnostic_contract(mode)}

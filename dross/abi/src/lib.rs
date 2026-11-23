@@ -5,6 +5,7 @@
 //! integers private to a process, each carrying rights. Handle 0 is never valid.
 #![no_std]
 pub mod personality;
+pub mod storage_shutdown;
 pub mod pm;
 pub mod task;
 pub mod io;
@@ -18,6 +19,8 @@ pub mod secure_firmware;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
+
+pub mod adsp_playback;
 
 pub mod sys {
     pub const SIO_ADMAC_GUARD:u64=123;
@@ -113,6 +116,9 @@ pub mod sys {
     /// counters instead: bits 15:0 overrun, 31:16 framing, 47:32 break, 55:48
     /// parity, 62:56 cancelled transmits (saturating), bit 63 port poisoned.
     pub const UART_RECV: u64 = 140;
+    /// (exact Bluetooth UART resource WRITE, profile 8 lease WRITE, operation, 0, 0, 0) -> result.
+    /// See `bt_uart` for the fixed maps and clock selectors.
+    pub const BT_UART_CONTROL: u64 = 166;
     // 141-143 are held for the Wi-Fi path's own calls (scan, association).
     /// (AdspRunning READ,0,0,0,0,0) -> 0. Once per Running, after ADSP_CORE_STATE:
     /// one fixed 5 s, 1 kHz speaker test tone over the open APR channel
@@ -121,10 +127,7 @@ pub mod sys {
     /// amplifier off. Needs this process's Apps/UFS DMA domain
     /// for the ADSP's SMMU bank. No sample, gain, route or timing operand.
     pub const ADSP_SPEAKER_TONE: u64 = 144;
-    /// (AdspRunning READ,0,0,0,0,0) -> REVISIONNUMBER. Once per Running, after ADSP_CORE_STATE, on the OnePlus 6T:
-    /// the TFA9894's reset pulse and one read of its revision register over the speaker bus, then the amplifier held
-    /// in reset. Nothing is written to the amplifier. NotSupported on a board without an admitted TFA9894.
-    pub const ADSP_SPEAKER_PROBE: u64 = 155;
+    // 155 was ADSP_SPEAKER_PROBE, the unused TFA9894-only qualification syscall. Reserved.
     /// (process SIGNAL): the account the process is charged to, as a handle. A process started without one is charged
     /// to a child of its creator's, so the account's subtree is the process and everything it started in turn: a job.
     /// Refused (AccessDenied) unless that account is strictly below the caller's own. Account handles carry SIGNAL
@@ -146,19 +149,18 @@ pub mod sys {
     /// NotSupported without a session, and in normal images, which have none. No operand: nothing a caller says can
     /// count as progress.
     pub const USB_SESSION_STEP: u64 = 147;
-    /// (exact PmicRead resource READ, operation, a, b, 0, 0) -> value; operations in `pmic`.
-    /// Read-only SPMI PMIC access through the kernel-held arbiter, only inside the resource's flat
-    /// address range and the kernel's fixed read table.
-    pub const PMIC: u64 = 145;
-    /// (exact PmicControl resource WRITE, operation, a, b, 0, 0) -> value; operations in `pmic::control`.
-    /// Named PMIC and pin control (key interrupts, vibration); no register address or value operand.
-    pub const PMIC_CONTROL: u64 = 146;
+    // 145 and 146 (PMIC, PMIC_CONTROL) are retired.
+    /// (QcomKeyWait resource WRITE, all other operands zero) -> 0.
+    /// One bounded KeyWait watchdog step in the finite Qualcomm qualification image.
+    pub const QCOM_KEY_WAIT: u64 = 167;
     /// (SecureFirmware resource or session, operation, a, b, c, d) -> value; operations in `secure_firmware`.
     /// A remote processor's TrustZone assignments, clocks and reset, for the service that boots and serves it.
     pub const SECURE_FIRMWARE: u64 = 162;
     /// (QcomIpc resource WRITE, operation, a, 0, 0, 0) -> value; operations in `secure_firmware::ipc`.
     /// The SoC-global parts of Qualcomm IPC: ring the shared doorbell, allocate an SMEM item under the hardware lock.
     pub const QCOM_IPC: u64 = 163;
+    /// Fixed process-bound SDM845 muted playback FIFO and PCM aperture. See `adsp_playback`.
+    pub const ADSP_PLAYBACK: u64 = 164;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.
@@ -212,7 +214,12 @@ pub mod sys {
     pub const THREAD_INFO: u64 = 87;
     pub const PROCESS_PARK: u64 = 88;
     pub const PROCESS_WAKE: u64 = 89;
+    /// Legacy log presentation. Same System READ authority and cursor as LOG_READ_RECORD.
     pub const LOG_READ: u64 = 90;
+    /// (System READ, &mut cursor, output, capacity, 0, 0) -> bytes of a log_record::Record.
+    /// Cursor 0 starts at the oldest retained record. Reuse only a returned cursor from this boot.
+    /// ShouldWait means no record yet. OutOfRange means the buffer is too short. Both leave the cursor unchanged.
+    pub const LOG_READ_RECORD: u64 = 165;
     pub const SYSTEM_INFO: u64 = 91;
     /// (thread, selector, value): 0 TLS, 1 clear-tid, 3 set CPU mask (WRITE), 4 get CPU mask (READ).
     /// A mask is intersected with online CPUs and must remain nonempty. Changes migrate a running thread at its next scheduling boundary.
@@ -389,6 +396,21 @@ pub mod sys {
 /// Set in the syscall-number register for a native dross call from a Linux process (whose plain numbers are Linux's).
 pub const NATIVE: u64 = 0x4000_0000;
 
+/// SDM845 Bluetooth's fixed SE6 operations. The maps return addresses in the caller only.
+pub mod bt_uart {
+    pub const BEGIN: u64 = 0;
+    pub const MAP_ENGINE: u64 = 1;
+    pub const MAP_PINS: u64 = 2;
+    pub const MAP_WRAPPER: u64 = 3;
+    pub const CLOCK_INIT: u64 = 4;
+    pub const CLOCK_RUN: u64 = 5;
+    pub const QUIESCED: u64 = 6;
+    pub const IRQ: u32 = 607 + 32;
+    pub const ENGINE_BYTES: u64 = 4096;
+    pub const PINS_BYTES: u64 = 4 * 4096;
+    pub const WRAPPER_BYTES: u64 = 4096;
+}
+
 /// Negative status codes.
 #[repr(i64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -447,6 +469,8 @@ pub mod restart {
     /// Stop in the bootloader (on a phone, its fastboot screen), as Linux's `reboot bootloader`.
     pub const BOOTLOADER: u64 = 1;
 }
+
+pub mod log_record;
 
 /// `LOG` flags.
 pub mod log {

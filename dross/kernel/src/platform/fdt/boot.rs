@@ -470,7 +470,7 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
     let mut handles = Vec::new();
     for &(name, offset, size) in modules
         .iter()
-        .filter(|m| !matches!(m.0, "init" | "entropy.seed" | "boot-epoch"))
+        .filter(|m| !matches!(m.0, "init" | "entropy.seed" | "boot-epoch" | boot_bundle::boot_profiles::MODULE))
     {
         text.push_str(&alloc::format!("@module/{name}\n"));
         handles.push(Entry::new(Object::Memory(Arc::new(Memory::module(
@@ -483,10 +483,10 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
         Kind::System,
         1,
     )))));
-    if let Some(&(_, offset, size)) = modules.iter().find(|m| m.0 == "init.conf") {
-        INIT_CONFIG.call_once(|| &bytes[offset..offset + size]);
-    }
-    crate::board::boot_resources(fdt, &mut text, &mut handles);
+    let profiles = modules.iter()
+        .find(|m| m.0 == boot_bundle::boot_profiles::MODULE)
+        .map(|&(_, offset, size)| &bytes[offset..offset + size]);
+    crate::board::boot_resources(fdt, profiles, &mut text, &mut handles);
     let (mine, theirs) = ChannelEnd::pair();
     mine.write(Message::new(text.into_bytes(), handles))
         .unwrap_or_else(|_| panic!("module bootstrap"));
@@ -495,8 +495,3 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
         .expect("start init");
     true
 }
-
-/// The boot bundle's init.conf, for board capsules issued only when a boot asks
-/// for them by name. The bundle stays reserved for the kernel's lifetime.
-#[allow(dead_code)]
-pub(crate) static INIT_CONFIG: spin::Once<&'static [u8]> = spin::Once::new();

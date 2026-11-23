@@ -250,8 +250,8 @@ line, before the last window: prepare its manifest with `--options` holding
 check image also runs Quake's timedemo (`--quake-data DIR`); add `"quake check: PASS"` to its required lines
 (deck/README.md, `--check`).
 A Deck S3 image adds `--display-core --s3-cycles N` (and `--pm-probe` for the CMOS stage marks,
-`deck/pm-marks.py`): after the checks, `system-pmcheck` takes the machine through N real S3 cycles before the
-verdict. Require `cycle N of N resumed` as well; USB after each wake shows as `xhci power:` lines.
+`deck/pm-marks.py`): after the checks, `powerd` takes the machine through N real S3 cycles before the
+verdict. Require `Deck S3 cycle N of N resumed` as well. USB recovery appears as `xhci power:` lines.
 
 Prepare an image that emits `/etc/dross-build.json` with `source_sha`, serves
 `/usr/bin/logdump` through the configured test SSH identity, and returns to Linux

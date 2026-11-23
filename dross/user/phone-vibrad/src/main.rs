@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! `phone-vibrad`: the phone's vibration service. It holds the vibration grant (`resource/qcom-vibra-control`,
-//! `PmicControl` profile 2: the PMI8998 haptics' buffer-mode registers, never its voltage) and serves
-//! `vibration/control` through the broker: one pulse per request (`phone_vibrad::Request`), started, timed and
-//! stopped here with `qcom_spmi::controls::vibra_pulse`, at least `GAP_NS` apart. It never vibrates on its own.
-//!
-//! It runs as an init `service`: at start it switches the module off, in case an earlier run stopped mid-pulse, and on
-//! init's stop request it exits; the module is off between pulses, so there is nothing to hand over.
-//!
-//! Bootstrap: `services` (a broker admin connection), `resource/qcom-vibra-control`.
+//! The phone's vibration service. It paces vibration/control requests and sends bounded pulses
+//! through its private spmid endpoint. The SPMI owner switches the motor off even if this service exits.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -24,7 +17,6 @@ use dross_rt::{
 };
 use phone_vibrad::{Pacing, Request, SERVICE, Status, reply};
 use qcom_pmic::Control;
-use qcom_spmi::controls;
 dross_rt::main!(run);
 
 const MAX_CLIENTS: usize = 8;
@@ -32,8 +24,6 @@ const MAX_CLIENTS: usize = 8;
 struct Motor {
     control: Control,
     pacing: Pacing,
-    /// Never signalled: a bounded sleep for the pulse's length.
-    timer: Handle,
 }
 
 impl Motor {
@@ -45,10 +35,7 @@ impl Motor {
         if !self.pacing.admits(sys::clock()) {
             return reply(Status::TooSoon, [0; 3]);
         }
-        let timer = self.timer;
-        let result = controls::vibra_pulse(&mut self.control, request.sample(), request.ms as u32, |ms| {
-            let _ = sys::notify_wait(timer, sys::after_ms(ms as u64));
-        });
+        let result = self.control.pulse(request.sample(), request.ms as u32);
         self.pacing.ended(sys::clock());
         match result {
             Ok((_, after)) => reply(Status::Done, [after.status, after.enable, after.play]),
@@ -82,17 +69,17 @@ fn run(handle: Handle) -> i32 {
         }
     };
     let service = Service::from(&boot);
-    let (Some(services), Some(grant)) = (boot.handle("services"), boot.handle("resource/qcom-vibra-control")) else {
-        println!("phone-vibrad: needs services and resource/qcom-vibra-control");
+    let (Some(services), Some(grant)) = (boot.handle("services"), boot.handle("spmi-vibra")) else {
+        println!("phone-vibrad: needs services and spmi-vibra");
         return 1;
     };
-    let (Ok(timer), Ok(wake)) = (sys::notify_create(), sys::notify_create()) else {
+    let Ok(wake) = sys::notify_create() else {
         println!("phone-vibrad: no notification");
         return 1;
     };
-    let mut motor = Motor { control: Control(grant), pacing: Pacing::default(), timer };
+    let mut motor = Motor { control: Control(grant), pacing: Pacing::default() };
     // An earlier run may have stopped mid-pulse.
-    if let Err(e) = controls::vibra_stop(&mut motor.control) {
+    if let Err(e) = motor.control.motor_off() {
         println!("phone-vibrad: the motor did not switch off: {e:?}");
         return 1;
     }

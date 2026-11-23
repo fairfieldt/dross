@@ -17,12 +17,11 @@
 //! session at once the same way, without `done`, and exits; init starts it again, or the build
 //! `ship.py --restart btd` shipped. A later run registers `bluetooth/control` again on the same
 //! admin connection (the broker replaces the old registration; its clients connect again) and
-//! takes over power profile 8 and the attached UART when Bluetooth is next turned on: the kernel
-//! passes both to it once the old run has gone. Each power-on starts with the power-off byte, so
-//! a controller a crashed run left on is reset.
+//! acquires profile 8 and the quiesced SE6 when Bluetooth is next turned on. A crash after
+//! claiming SE6 leaves it retained until reboot.
 //!
 //! Bootstrap: `services`, a broker admin connection on which it registers `bluetooth/control`;
-//! `resource/qcom-bt-power`; `firmware/crbtfw21` and `firmware/crnv21` with their lengths
+//! `resource/qcom-bt-power`, `resource/qcom-bt-uart`; `firmware/crbtfw21` and `firmware/crnv21` with their lengths
 //! `%bt-patch-bytes` and `%bt-nvm-bytes`; `%session-ms` (default 12000, inside a boot without a
 //! USB session; at most 600000; 0 for a phone in normal use, which has no end); `done`, optional.
 //!
@@ -34,7 +33,7 @@
 //! channel btdone
 //! channel btui
 //! broker @btadmin=admin/bluetooth @btui=view/bluetooth %rules/bluetooth=bluetooth/control:bluetooth
-//! native btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes=217676 %bt-nvm-bytes=4619 %session-ms=SESSION_MS
+//! native btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @resource/qcom-bt-uart=resource/qcom-bt-uart @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes=217676 %bt-nvm-bytes=4619 %session-ms=SESSION_MS
 //! ...
 //! wait btdone 5000
 //! ```
@@ -65,7 +64,7 @@ use oscar_bluetooth_control::{
     server::Server,
     service::{Backend, Controller},
 };
-use phone::{ATTACHED_PORT, HANDOFF_OK, PASS, Uart, added, counters, entropy, module, now_ms};
+use phone::{Uart, added, counters, entropy, module, now_ms};
 dross_rt::main!(main);
 
 /// Without `%session-ms`: inside a boot's 15 s probe watchdog.
@@ -140,7 +139,12 @@ fn run(boot: &Bootstrap, started: u64, session_ms: u64) -> (i32, bool) {
             return code(1);
         }
     };
-    let mut platform = Phone { authority, lease: None, server, at_ready: None };
+    let mut platform = Phone {
+        authority,
+        uart: boot.handle("resource/qcom-bt-uart"),
+        server,
+        at_ready: None,
+    };
     if session_ms > SESSION_MAX_MS {
         println!("serving bluetooth/control; Bluetooth off");
     } else {
@@ -164,25 +168,33 @@ fn run(boot: &Bootstrap, started: u64, session_ms: u64) -> (i32, bool) {
         println!("HCI ready at most {ms} ms after the first UART byte, {} power-ons", stats.ready);
     }
     // No counters when Bluetooth was never on: the UART was not taken.
-    let counts = platform.lease.and_then(|lease| sys::uart_counters(lease).ok()).map(counters);
-    let verdict = service.radio().verdict(counts.map(|c| c[0]), counts.map(|c| c[1]));
+    let radio = service.radio();
+    let counts = radio.port().and_then(|port| port.counters().ok()).map(counters);
+    let verdict = radio.verdict(counts.map(|c| c[0]), counts.map(|c| c[1]));
+    let mut quiesced = true;
+    if radio.is_off() && stats.power_ons == stats.power_offs
+        && let Some(port) = radio.port()
+        && let Err(e) = port.finish()
+    {
+        println!("bt-uart: SE6 retained; quiescence refused {e:?}");
+        quiesced = false;
+    }
     println!("{}", verdict.line());
-    (if verdict.passed() { 0 } else { 1 }, stopped)
+    (if verdict.passed() && quiesced { 0 } else { 1 }, stopped)
 }
 
 /// The owner's platform on the phone: the hardware, the console, the UART's counters, the
 /// broker's clients.
 struct Phone {
     authority: Handle,
-    /// Power profile 8, once taken.
-    lease: Option<Handle>,
+    uart: Option<Handle>,
     server: Server,
     /// The UART's counters at HCI ready.
     at_ready: Option<u64>,
 }
 
 impl Platform<Uart> for Phone {
-    /// Power profile 8, asked again while another holder's turn is in flight, then UART_ATTACH.
+    /// Wait for the power turn, then attach the UART for this run.
     fn acquire(&mut self) -> Option<Uart> {
         let give_up = now_ms() + ACQUIRE_MS;
         let lease = loop {
@@ -197,20 +209,10 @@ impl Platform<Uart> for Phone {
                 }
             }
         };
-        self.lease = Some(lease);
-        // The kernel prints the attach line, or the inventory and why it refused.
-        match sys::uart_attach(lease) {
-            Ok(word) if word & ATTACHED_PORT != 0 => Some(Uart::new(lease)),
-            Ok(word) => {
-                println!(
-                    "UART_ATTACH refused: word {word:x} (inventory {}, engine {})",
-                    if word & PASS != 0 { "ok" } else { "failed" },
-                    if word & HANDOFF_OK != 0 { "idle" } else { "refused" }
-                );
-                None
-            }
+        match Uart::attach(lease, self.uart) {
+            Ok(port) => Some(port),
             Err(e) => {
-                println!("UART_ATTACH refused: {e:?}");
+                println!("bt-uart: attach refused {e:?}");
                 None
             }
         }
@@ -222,6 +224,7 @@ impl Platform<Uart> for Phone {
         println!("{text}");
     }
     fn starting(&mut self, port: &mut Uart) {
+        self.at_ready = None;
         port.fresh();
     }
     fn failed(&mut self, port: &mut Uart) {
@@ -231,19 +234,22 @@ impl Platform<Uart> for Phone {
     /// Receive errors from HCI ready to the shutdown fail the session; those at the power bytes
     /// and the baud switch do not (as btcheck).
     fn on_period(&mut self, port: &mut Uart, ending: bool) -> bool {
-        let now = sys::uart_counters(port.lease).ok();
+        let now = port.counters().ok();
         if !ending {
             self.at_ready = now;
             return true;
         }
-        let same = now.is_some() && now.map(counters) == self.at_ready.map(counters);
+        let before = self.at_ready.take();
+        let same = now.is_some() && now.map(counters) == before.map(counters);
         if !same {
-            println!("uart errors since HCI ready: {}", added(self.at_ready, now));
+            println!("uart errors since HCI ready: {}", added(before, now));
         }
         same
     }
     fn off(&mut self, port: &mut Uart) {
-        match sys::uart_counters(port.lease) {
+        self.at_ready = None;
+        port.print_irq_wakes();
+        match port.counters() {
             Ok(word) => {
                 let [overrun, framing, brk, parity] = counters(word);
                 println!("uart overrun {overrun} framing {framing} break {brk} parity {parity}");
@@ -255,7 +261,15 @@ impl Platform<Uart> for Phone {
         self.server.poll(controller);
         self.server.clients()
     }
-    fn idle(&mut self, _: Option<&mut Uart>, busy: bool) {
+    fn idle(&mut self, port: Option<&mut Uart>, busy: bool) {
+        if self.at_ready.is_some() && let Some(port) = port {
+            // During discovery also run link timers and drain even if delivery
+            // is delayed. At 3.2 Mbaud a 128-byte FIFO fills in 400 us.
+            let wait_ns = if busy { 125_000 } else { IDLE_MS * 1_000_000 };
+            if port.wait_rx(sys::clock() + wait_ns) {
+                return;
+            }
+        }
         if busy {
             sys::yield_now();
         } else {

@@ -418,22 +418,12 @@ pub struct Control {
     legacy_system: Option<Arc<crate::resource::Resource>>,
 }
 static SERVICE: spin::Mutex<Option<Registration>> = spin::Mutex::new(None);
-static TABLES: spin::Mutex<Vec<(alloc::string::String, Arc<crate::memory::Memory>, u64)>> =
-    spin::Mutex::new(Vec::new());
-pub fn remember_table(signature: &str, bytes: &[u8]) {
-    if let Ok(memory) = crate::memory::Memory::anonymous(
-        (bytes.len() as u64).next_multiple_of(4096).max(4096),
-        false,
-        false,
-    ) {
-        if memory.write(0, bytes).is_ok() {
-            TABLES.lock().push((
-                alloc::format!("/sys/firmware/acpi/tables/{signature}"),
-                Arc::new(memory),
-                bytes.len() as u64,
-            ));
-        }
-    }
+type LegacyTable = ([u8; 4], &'static [u8]);
+static LEGACY_TABLES: spin::Mutex<Vec<LegacyTable>> = spin::Mutex::new(Vec::new());
+
+#[cfg(target_arch = "x86_64")]
+pub fn remember_legacy_table(signature: [u8; 4], bytes: &'static [u8]) {
+    LEGACY_TABLES.lock().push((signature, bytes));
 }
 pub fn service() -> Option<Arc<ChannelEnd>> {
     SERVICE.lock().as_ref().filter(|s| s.ready).map(|s| s.launch.clone())
@@ -491,7 +481,7 @@ pub fn adapter(
     let deadline = crate::time::ticks_at_ns(crate::time::now_ns().saturating_add(30_000_000_000));
     // The status, and for IMAGE the file's length after it.
     let deadline = if number == wire::UNMOUNT {
-        crate::time::ticks_at_ns(args[1].saturating_add(100_000_000))
+        crate::time::ticks_at_ns(args[1].saturating_add(wire::UNMOUNT_REPLY_GRACE_NS))
     } else {
         deadline
     };
@@ -511,14 +501,17 @@ pub fn adapter_status(reply: &Message) -> Result<i64, dross_abi::Error> {
             .ok_or(dross_abi::Error::InvalidArgs)?,
     ))
 }
-/// Ask the registered Unix instance for proof of drain. An image with no Unix
-/// participant may have no endpoint at all.
+/// The old registration has no userspace admin endpoint. Bound instances are
+/// drained by their admin owner in userspace.
 pub fn unmount(required: bool, deadline: u64) -> Result<(), wire::UnmountError> {
     use dross_abi::Error;
     use wire::UnmountError::Transport;
     let Some(control) = control() else {
         return if required { Err(Transport(Error::NotFound)) } else { Ok(()) };
     };
+    if control.legacy_system.is_none() {
+        return Err(Transport(Error::NotSupported));
+    }
     let now = crate::time::now_ns();
     let deadline = if deadline == 0 {
         now.saturating_add(wire::UNMOUNT_NS)
@@ -530,20 +523,7 @@ pub fn unmount(required: bool, deadline: u64) -> Result<(), wire::UnmountError> 
     }
     let reply = control.call(wire::UNMOUNT, [0, deadline, 0, 0, 0, 0], &[], Vec::new())
         .map_err(Transport)?;
-    // An old unixd's unconditional eight-byte success cannot prove a drain.
-    if reply.bytes.len() != 16 || !reply.handles.is_empty() {
-        return Err(Transport(Error::InvalidArgs));
-    }
-    let status = adapter_status(&reply).map_err(Transport)?;
-    let filesystem_status = i64::from_le_bytes(reply.bytes[8..].try_into().unwrap());
-    match (status, filesystem_status) {
-        (0, 0) => Ok(()),
-        (status, filesystem_status) if status == Error::Io as i64 && filesystem_status < 0 => {
-            Err(wire::UnmountError::Filesystem(filesystem_status))
-        }
-        (status, 0) => Err(Transport(Error::from_status(status).unwrap_or(Error::InvalidArgs))),
-        _ => Err(Transport(Error::InvalidArgs)),
-    }
+    wire::decode_unmount_reply(&reply.bytes, reply.handles.len())
 }
 pub fn register(
     launch: Arc<ChannelEnd>,
@@ -565,7 +545,7 @@ pub fn register(
         // usable default or holding a lock over IPC.
         *service = Some(Registration { launch, control: control.clone(), ready: false });
     }
-    let result = publish_tables(&control);
+    let result = if control.legacy_system.is_some() { publish_legacy_tables(&control) } else { Ok(()) };
     let mut service = SERVICE.lock();
     let registered = service.as_mut().unwrap();
     let result = result.and_then(|()| {
@@ -583,15 +563,20 @@ pub fn register(
     result
 }
 
-fn publish_tables(control: &Control) -> Result<(), dross_abi::Error> {
-    let tables = TABLES.lock().clone();
-    for (path, memory, length) in tables {
+fn publish_legacy_tables(control: &Control) -> Result<(), dross_abi::Error> {
+    let tables = LEGACY_TABLES.lock().clone();
+    for (signature, bytes) in tables {
+        let signature = core::str::from_utf8(&signature).unwrap_or("?");
+        let path = alloc::format!("/sys/firmware/acpi/tables/{signature}");
+        let length = bytes.len() as u64;
+        let memory = crate::memory::Memory::anonymous(length.next_multiple_of(4096).max(4096), false, false)?;
+        memory.write(0, bytes)?;
         let reply = control.call(
             wire::PUBLISH,
             [path.len() as u64, length, 0, 0, 0, 0],
             path.as_bytes(),
             alloc::vec![Entry::with_rights(
-                Object::Memory(memory),
+                Object::Memory(Arc::new(memory)),
                 rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
             )],
         )?;

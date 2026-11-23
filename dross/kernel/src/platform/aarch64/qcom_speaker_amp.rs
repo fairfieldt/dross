@@ -26,10 +26,9 @@
 //! the same QUAT MI2S RX (stock sdm845.c's tfa98xx dailink on
 //! msm-dai-q6-mi2s.3; DTBO 21 gives dai_mi2s3 the same lines and pins as the
 //! 6). Reset pulse as stock tfa98xx_ext_reset (GPIO69 high 1 ms, then low
-//! 1 ms; RST is active high), the same GENI set-up, then either the identity
-//! read alone (ADSP_SPEAKER_PROBE) or qcom_audio::tfa9894's DSP-bypass
-//! start-up with the amplifier powered down, disabled and its boost off
-//! (the tone); either way through qcom_audio::speaker_bus's TFA fence. Off is
+//! 1 ms; RST is active high), the same GENI set-up, then the identity read
+//! and qcom_audio::tfa9894's DSP-bypass start-up, powered down, disabled and
+//! with boost off. The transactions use qcom_audio::speaker_bus's TFA fence. Off is
 //! the amplifier disabled and powered down over I2C (if written) and GPIO69
 //! high, in reset until the reboot.
 use alloc::sync::Arc;
@@ -411,13 +410,12 @@ impl I2c for Dyn<'_> {
 }
 
 /// Speaker power, pads, reset pulse, GENI controller, then the muted R11
-/// setup (MAX98927), or for the TFA9894 the identity read and, with `tone`,
+/// setup (MAX98927), or for the TFA9894 the identity read and
 /// the DSP-bypass start-up powered down and disabled. Once per boot, under
 /// the process's ADSP lease and the caller's guard. The refusal names the step.
 pub(super) fn prepare(
     process: &Arc<crate::process::Process>,
     check: &dyn Fn() -> Result<(), Error>,
-    tone: bool,
 ) -> Result<Prepared, Refusal> {
     let Some(amp) = amp() else {
         return Err(Error::NotSupported).at("FDT admission");
@@ -531,15 +529,13 @@ pub(super) fn prepare(
             if !tfa9894::is_tfa9894(revision) {
                 return Err(Error::NotSupported).at("TFA9894 identity (low byte 0x94)");
             }
-            if tone {
-                if revision != tfa9894::REVISION_1A94 {
-                    return Err(Error::NotSupported).at("TFA9894 init table (rev 0x1a94 only)");
-                }
-                h.written = true;
-                with_bus(&mut h, check, |bus| tfa9894::prepare_bypass(&mut Dyn(bus)))
-                    .map_err(|f| f.kernel())
-                    .at("TFA9894 bypass start-up")?;
+            if revision != tfa9894::REVISION_1A94 {
+                return Err(Error::NotSupported).at("TFA9894 init table (rev 0x1a94 only)");
             }
+            h.written = true;
+            with_bus(&mut h, check, |bus| tfa9894::prepare_bypass(&mut Dyn(bus)))
+                .map_err(|f| f.kernel())
+                .at("TFA9894 bypass start-up")?;
             revision
         }
     };
@@ -665,6 +661,29 @@ fn reset_level(amp: Amp) -> u32 {
         Amp::Tfa9894 => 2,
     }
 }
+/// Muted playback never takes the I2C bus or releases either amplifier's
+/// reset. No interrupt configuration is modified.
+pub(super) fn hold_muted_reset() -> Result<(), Error> {
+    let amp = amp().ok_or(Error::NotSupported)?;
+    if HELD.lock().is_some() || io::read32(pad(GPIO69, 8)) & 0x101 != 0 {
+        return Err(Error::Busy);
+    }
+    io::write32(pad(GPIO69, 4), reset_level(amp));
+    io::write32(pad(GPIO69, 0), CTL_RESET);
+    verify_muted_reset()
+}
+
+pub(super) fn verify_muted_reset() -> Result<(), Error> {
+    let amp = amp().ok_or(Error::NotSupported)?;
+    io::device_fence();
+    let reset = Some((io::read32(pad(GPIO69, 0)), io::read32(pad(GPIO69, 4))));
+    if !(Off { bus: Bus::NeverWritten, reset, amp }).in_reset() {
+        return Err(Error::Busy);
+    }
+    crate::println!("qcom-audio: muted {:?}, GPIO69 ctl/io={:x?}", amp, reset);
+    Ok(())
+}
+
 impl Off {
     fn in_reset(&self) -> bool {
         self.reset.is_some_and(|(ctl, io)| ctl & (0x3c | 0x200) == 0x200 && io & 2 == reset_level(self.amp))

@@ -19,7 +19,8 @@ launcher = "%max-width={max_width} %max-height={max_height}"
 [base]
 channels = ["channel usbdone", "channel keys", "channel seat", "channel locadmin",
             "channel ethernet", "channel tcp6", "channel diskadmin", "channel diskview", "channel modemstorage",
-            "channel bootslotview", "channel bootgood", "channel vibadmin", "channel modemfiles", "channel poweradmin"]
+            "channel bootslotview", "channel bootgood", "channel vibadmin", "channel modemfiles", "channel poweradmin",
+            "channel spmi-keys", "channel spmi-vibra", "channel spmi-battery"]
 # GPS finds location/control, which modemd registers and serves. ufsd registers the storage services: fsd's view
 # reaches the disk, phone-modemd's the modem partition (read-only) and the NV snapshot, and a root shell's the GPT survey
 # (`ufs-survey`, through unixd's /dev/storage-survey). phone-vibrad serves vibration/control.
@@ -28,6 +29,7 @@ broker = "@poweradmin=admin/power @locadmin=admin/location @diskadmin=admin/stor
 rules = "location/control:location vibration/control:vibration power:power"
 tray-rules = "power:power"
 drivers = [
+    "{spmi_owner}",
     # The one owner of UFS (user/ufsd/src/phone.rs), before the console: it installs the Apps/UFS domain first thing,
     # and the USB bank goes beside it. It serves the disk, the modem partition and the GPT survey, and marks the
     # bootloader's slot (and no other) successful when boot-slots asks. An init service: a stop, a crash or a
@@ -55,7 +57,7 @@ session = "%offset=$display-offset %scale=3"
 # SSH over the cable's IPv6 link-local address.
 late = ["native tcp6-relay @tcp6=network %port=22"]
 after-session = [
-    "service powerd {battery} @poweradmin=services/broker-admin",
+    "service powerd @spmi-battery=spmi-battery @poweradmin=services/broker-admin",
     # The touchscreen's driver writes its frames to the seat itself (as hallow's apple-mtp does), after the screen is up.
     # An init service: ship.py --restart qcom-touchd replaces it on the running phone, and init starts it again if it
     # exits; each run takes the same power lease, registers, interrupt and pins and starts the sensor from reset. It
@@ -65,10 +67,10 @@ after-session = [
     # The kernel, or a probe's USB session, keeps the boot alive: the key worker takes no watchdog steps. It is an
     # init service (DRIVER-RESTART.md): ship.py --restart phone-buttonsd replaces it on the running phone, and init
     # starts it again if it exits.
-    "service phone-buttonsd @keys=keys {keys} %session-ms={session_ms} %guard-steps=0",
+    "service phone-buttonsd @keys=keys @spmi-keys=spmi-keys {keys} %session-ms={session_ms} %guard-steps=0",
     "native oscar-touch-seat @keys=keys @seat=seat",
     # The vibration motor, for whoever asks; it never vibrates on its own.
-    "service phone-vibrad @vibadmin=services @resource/qcom-vibra-control=resource/qcom-vibra-control",
+    "service phone-vibrad @vibadmin=services @spmi-vibra=spmi-vibra",
     # The boot is good: the shell is up and the disk has been waited for (not SSH or the network, which may never
     # come). boot-slots then has ufsd mark the slot successful.
     "send bootgood good",
@@ -80,7 +82,7 @@ end = ["{end}"]
 channels = ["channel btadmin", "channel btdone"]
 broker = "@btadmin=admin/bluetooth"
 rules = "bluetooth/control:bluetooth"
-drivers = ["service btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes={bt_patch_bytes} %bt-nvm-bytes={bt_nvm_bytes} %session-ms={session_ms}"]
+drivers = ["service btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @resource/qcom-bt-uart=resource/qcom-bt-uart @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes={bt_patch_bytes} %bt-nvm-bytes={bt_nvm_bytes} %session-ms={session_ms}"]
 
 # Wi-Fi: qcom-wland brings WLAN to mission mode over WLFW, a client of modemd's QRTR endpoint (`wlanqrtr`; modemd now
 # starts the modem at boot), with WLAN's rails and MSA assignment on its kernel resource and the image's board data;

@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Request admission before touching the arbiter. The bind-time client identity is never read from a packet.
+use dross_rt::{Error, abi::pmic};
+use qcom_spmi::{
+    Arbiter, Regs,
+    controls::{self, Profile, Request},
+    inventory,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Client {
+    Reset,
+    Keys,
+    KeyIrq,
+    Vibra,
+    Battery,
+    Inventory,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operation {
+    Version,
+    Peripheral(u16, usize),
+    Read(u8, u16, usize),
+    LastFailure,
+    KeyControl(Request),
+    IrqEvent,
+    IrqRearm,
+    Pulse(u8, u32),
+    MotorOff,
+    Bootloader,
+}
+
+impl Client {
+    fn read_allowed(self, address: u64, len: u64) -> bool {
+        let rows = &inventory::READ_GRANTS;
+        let ranges = match self {
+            Self::Keys | Self::KeyIrq => &rows[..2],
+            Self::Vibra => &rows[2..3],
+            Self::Battery => &rows[5..],
+            Self::Inventory => &rows[..5],
+            Self::Reset => return false,
+        };
+        ranges.iter().any(|&(_, slave, first, count)| {
+            let base = inventory::flat(slave, first);
+            address >= base && address + len <= base + u64::from(count)
+        })
+    }
+
+    pub fn decode(self, request: pmic::Request, now: u64) -> Result<Operation, Error> {
+        use Operation::*;
+        let pmic::Request { deadline, op, a, b } = request;
+        if now >= deadline {
+            return Err(Error::TimedOut);
+        }
+        Ok(match op {
+            pmic::READ if a < 1 << 20 && (1..=8).contains(&b) => {
+                if !self.read_allowed(a, b) {
+                    return Err(Error::AccessDenied);
+                }
+                Read((a >> 16) as u8, a as u16, b as usize)
+            }
+            pmic::READ => return Err(Error::InvalidArgs),
+            pmic::VERSION if self == Self::Inventory && a == 0 && b == 0 => Version,
+            pmic::LAST_FAILURE_OP if self == Self::Inventory && a == 0 && b == 0 => LastFailure,
+            pmic::PERIPHERAL if self == Self::Inventory && a <= 0xfff && b <= 0xff => {
+                let ppid = a as u16;
+                if !self.read_allowed(inventory::page_of_ppid(ppid), 0x100) {
+                    return Err(Error::AccessDenied);
+                }
+                Peripheral(ppid, b as usize)
+            }
+            pmic::WRITE if self == Self::KeyIrq => {
+                let len = (a >> 32) as usize;
+                if !(1..=8).contains(&len)
+                    || a & 0xfff0_0000 != 0
+                    || (len < 8 && b >> (8 * len) != 0)
+                {
+                    return Err(Error::InvalidArgs);
+                }
+                let (slave, address) = (((a >> 16) & 0xf) as u8, a as u16);
+                if !(0..len).all(|i| {
+                    address
+                        .checked_add(i as u16)
+                        .is_some_and(|off| controls::write_allowed(Profile::Irq, slave, off))
+                }) {
+                    return Err(Error::AccessDenied);
+                }
+                KeyControl(Request::Write {
+                    slave,
+                    address,
+                    data: b.to_le_bytes(),
+                    len,
+                })
+            }
+            pmic::IRQ_ENABLE if self == Self::KeyIrq && a <= 0xfff && b <= 1 => {
+                KeyControl(Request::IrqEnable {
+                    ppid: key_ppid(a)?,
+                    on: b == 1,
+                })
+            }
+            pmic::IRQ_STATUS if self == Self::KeyIrq && a <= 0xfff && b == 0 => {
+                KeyControl(Request::IrqStatus { ppid: key_ppid(a)? })
+            }
+            pmic::IRQ_CLEAR if self == Self::KeyIrq && a <= 0xfff && b <= 0xff => {
+                KeyControl(Request::IrqClear {
+                    ppid: key_ppid(a)?,
+                    bits: b as u8,
+                })
+            }
+            pmic::IRQ_FOREIGN if self == Self::KeyIrq && a == 0 && b == 0 => {
+                KeyControl(Request::Foreign)
+            }
+            pmic::IRQ_EVENT if self == Self::KeyIrq && a == 0 && b == 0 => IrqEvent,
+            pmic::IRQ_REARM if self == Self::KeyIrq && a == 0 && b == 0 => IrqRearm,
+            pmic::VIBRA_PULSE
+                if self == Self::Vibra && a <= u8::MAX.into() && b <= u32::MAX.into() =>
+            {
+                Pulse(a as u8, b as u32)
+            }
+            pmic::VIBRA_OFF if self == Self::Vibra && a == 0 && b == 0 => MotorOff,
+            pmic::BOOTLOADER if self == Self::Reset && a == 0 && b == 0 => Bootloader,
+            _ => return Err(Error::AccessDenied),
+        })
+    }
+}
+
+fn key_ppid(a: u64) -> Result<u16, Error> {
+    let ppid = a as u16;
+    controls::irq_ppids(Profile::Irq)
+        .contains(&ppid)
+        .then_some(ppid)
+        .ok_or(Error::AccessDenied)
+}
+
+pub fn peripheral<R: Regs>(bus: &Arbiter<R>, ppid: u16, n: usize) -> Result<u64, Error> {
+    let apid = bus.nth_apid(ppid, n).ok_or(Error::NotFound)?;
+    let entry = bus.entry(apid).ok_or(Error::NotFound)?;
+    Ok(inventory::pack_peripheral(
+        apid,
+        entry,
+        bus.apid_for(ppid) == Some(apid),
+        bus.count(ppid),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ask(client: Client, op: u64, a: u64, b: u64) -> Result<Operation, Error> {
+        let request = pmic::Request {
+            op,
+            a,
+            b,
+            deadline: 2,
+        };
+        client.decode(pmic::Request::decode(&request.encode()).unwrap(), 1)
+    }
+
+    #[test]
+    fn production_clients_have_disjoint_read_ranges_and_no_raw_writes() {
+        let clients = [Client::Keys, Client::Vibra, Client::Battery];
+        let samples = [0x00810, 0x3c046, 0x24150];
+        for (i, client) in clients.into_iter().enumerate() {
+            for (j, addr) in samples.into_iter().enumerate() {
+                assert_eq!(ask(client, pmic::READ, addr, 1).is_ok(), i == j);
+                assert_eq!(
+                    ask(client, pmic::WRITE, (1 << 32) | addr, 0),
+                    Err(Error::AccessDenied)
+                );
+            }
+            assert_eq!(
+                ask(client, pmic::WRITE, (1 << 32) | 0x088f, 4),
+                Err(Error::AccessDenied)
+            );
+            assert_eq!(
+                ask(client, pmic::IRQ_ENABLE, 0x008, 1),
+                Err(Error::AccessDenied)
+            );
+        }
+    }
+
+    #[test]
+    fn only_reset_can_request_the_fixed_reason_and_only_vibra_can_pulse() {
+        for client in [
+            Client::Reset,
+            Client::Keys,
+            Client::KeyIrq,
+            Client::Vibra,
+            Client::Battery,
+            Client::Inventory,
+        ] {
+            assert_eq!(
+                ask(client, pmic::BOOTLOADER, 0, 0).is_ok(),
+                client == Client::Reset
+            );
+            assert_eq!(
+                ask(client, pmic::BOOTLOADER, 2, 0),
+                Err(Error::AccessDenied)
+            );
+            assert_eq!(
+                ask(client, pmic::VIBRA_PULSE, 0x28, 100).is_ok(),
+                client == Client::Vibra
+            );
+        }
+        assert_eq!(
+            ask(Client::Reset, pmic::READ, 0x088f, 1),
+            Err(Error::AccessDenied)
+        );
+    }
+
+    #[test]
+    fn qualification_key_writes_cannot_change_reset_haptics_or_battery() {
+        for address in [0x088f, 0x3c046, 0x21042, 0x08d0, 0x0842] {
+            assert_eq!(
+                ask(Client::KeyIrq, pmic::WRITE, (1 << 32) | address, 0),
+                Err(Error::AccessDenied)
+            );
+        }
+        assert_eq!(
+            ask(Client::KeyIrq, pmic::WRITE, (2 << 32) | 0x0816, 0),
+            Err(Error::AccessDenied)
+        );
+        assert_eq!(
+            ask(Client::KeyIrq, pmic::IRQ_CLEAR, 0x3c0, 1),
+            Err(Error::AccessDenied)
+        );
+        assert!(ask(Client::KeyIrq, pmic::WRITE, (1 << 32) | 0x0816, 1).is_ok());
+        assert!(ask(Client::KeyIrq, pmic::IRQ_CLEAR, 0x008, 1).is_ok());
+    }
+
+    #[test]
+    fn inventory_is_read_only_and_has_no_battery_page() {
+        assert_eq!(
+            ask(Client::Inventory, pmic::PERIPHERAL, 0x3d0, 0),
+            Ok(Operation::Peripheral(0x3d0, 0))
+        );
+        assert_eq!(
+            ask(Client::Inventory, pmic::PERIPHERAL, 0x241, 0),
+            Err(Error::AccessDenied)
+        );
+        assert_eq!(
+            ask(Client::Inventory, pmic::WRITE, (1 << 32) | 0x3d046, 0),
+            Err(Error::AccessDenied)
+        );
+    }
+
+    #[test]
+    fn expired_or_malformed_commands_cannot_reach_the_bus() {
+        let late = pmic::Request {
+            deadline: 2,
+            op: pmic::BOOTLOADER,
+            a: 0,
+            b: 0,
+        };
+        assert_eq!(Client::Reset.decode(late, 2), Err(Error::TimedOut));
+        assert_eq!(
+            pmic::Request::decode(&[0; pmic::REQUEST_BYTES]).err(),
+            Some(Error::InvalidArgs)
+        );
+        assert_eq!(
+            pmic::Request::decode(&late.encode()[..31]).err(),
+            Some(Error::InvalidArgs)
+        );
+        assert_eq!(
+            ask(Client::KeyIrq, pmic::WRITE, (9 << 32) | 0x0816, 0),
+            Err(Error::InvalidArgs)
+        );
+        assert_eq!(
+            ask(Client::Keys, pmic::READ, 0x08ff, 2),
+            Err(Error::AccessDenied)
+        );
+        assert_eq!(
+            ask(Client::Battery, pmic::READ, u64::MAX, 8),
+            Err(Error::InvalidArgs)
+        );
+    }
+}

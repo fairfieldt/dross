@@ -11,6 +11,7 @@ network-optional = true
 # The GPU (the graph's gpu feature): apple-agxd owns the AGX, a service, so a new build replaces it on the running
 # machine (user/apple-agxd/RESTART.md); every client connects through its factory.
 [gpu]
+profile = "native-vulkan"
 channels = ["channel agx"]
 driver-slot = "late"
 driver = ["service apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve"]

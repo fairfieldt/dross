@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Read-only PMIC and pin inventory for the buttons, slider, motor and LED. It makes only `PMIC` reads on the
-//! kernel's `PmicRead` grants and reads four TLMM pin pages through read-only mappings. It writes nothing,
+//! SPMI owner's inventory endpoint and reads four TLMM pin pages through read-only mappings. It writes nothing,
 //! always exits 0 so the image reboots to Android, and prints short lines with the verdict last.
 //! Registers and meanings: dross/phone/plans/buttons-vibration-led.md sections 4 and 11.
 #![no_std]
@@ -33,20 +33,16 @@ struct Tally {
     err: u32,
 }
 
-fn grant(boot: &Bootstrap, name: &str) -> Option<Handle> {
-    boot.handle(name)
-}
-
-/// One read of `n` bytes; a failure is counted and its kernel-recorded cause printed once.
+/// One read of `n` bytes; a failure is counted and its owner-recorded cause printed once.
 fn read(h: Handle, t: &mut Tally, slave: u64, address: u64, n: u64, what: &str) -> Option<[u8; 8]> {
-    match sys::pmic(h, pmic::READ, slave << 16 | address, n) {
+    match qcom_pmic::Control(h).call(pmic::READ, slave << 16 | address, n) {
         Ok(v) => {
             t.ok += 1;
             Some(v.to_le_bytes())
         }
         Err(e) => {
             t.err += 1;
-            let last = sys::pmic(h, pmic::LAST_FAILURE_OP, 0, 0).unwrap_or(0);
+            let last = qcom_pmic::Control(h).call(pmic::LAST_FAILURE_OP, 0, 0).unwrap_or(0);
             out!("ERR {what} {slave:x}:{address:04x}x{n} {e:?} k{} s{:x}", last >> 32, last as u32);
             None
         }
@@ -76,7 +72,7 @@ impl core::fmt::Display for Hex {
 fn peripheral(h: Handle, ppid: u64, t: &mut Tally) {
     let mut n = 0;
     loop {
-        match sys::pmic(h, pmic::PERIPHERAL, ppid, n) {
+        match qcom_pmic::Control(h).call(pmic::PERIPHERAL, ppid, n) {
             Ok(v) => {
                 t.ok += 1;
                 out!("p{ppid:03x} apid {:3} wr {} irq {} use {} of {}", v & 0x3ff, (v >> 10) & 7, (v >> 13) & 1, (v >> 14) & 1, (v >> 16) & 0x3ff);
@@ -176,21 +172,15 @@ fn run(handle: Handle) -> i32 {
         }
     };
     let mut t = Tally { ok: 0, err: 0 };
-    let (pon, keys, hap, lpg, tri) = (
-        grant(&boot, "resource/qcom-pmic-pon-read"),
-        grant(&boot, "resource/qcom-pmic-keys-read"),
-        grant(&boot, "resource/qcom-pmic-haptics-read"),
-        grant(&boot, "resource/qcom-pmic-lpg-read"),
-        grant(&boot, "resource/qcom-pmic-triled-read"),
-    );
-    let (Some(pon), Some(keys), Some(hap), Some(lpg), Some(tri)) = (pon, keys, hap, lpg, tri) else {
-        out!("pmic-inv: no PMIC grants (node or probe boot missing)");
+    let Some(pmic) = boot.handle("spmi-inventory") else {
+        out!("pmic-inv: no inventory endpoint");
         pins(&boot, &mut t);
         out!("pmic-inv: DONE ok {} err {} (no PMIC)", t.ok, t.err);
         sys::log_written();
         return 0;
     };
-    match sys::pmic(pon, pmic::VERSION, 0, 0) {
+    let (pon, keys, hap, lpg, tri) = (pmic, pmic, pmic, pmic, pmic);
+    match qcom_pmic::Control(pmic).call(pmic::VERSION, 0, 0) {
         Ok(v) => out!("pmic-inv: arbiter {v:08x} {}", if v >= 0x5000_0000 { "v5" } else { "NOT v5" }),
         Err(e) => {
             out!("pmic-inv: arbiter version {e:?}");

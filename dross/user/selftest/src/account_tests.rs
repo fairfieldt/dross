@@ -46,9 +46,9 @@ const OOM_TOUCHED: u64 = 128 << 20;
 fn log_since(system: Handle, cursor: &mut u64) -> alloc::string::String {
     let mut text = alloc::string::String::new();
     let mut record = [0u8; 4096];
-    while let Ok(n) = sys::raw(dross_abi::sys::LOG_READ,
-        [system.0 as u64, cursor as *mut u64 as u64, record.as_mut_ptr() as u64, record.len() as u64, 0, 0]) {
-        text.push_str(&alloc::string::String::from_utf8_lossy(&record[..n as usize]));
+    while let Ok(entry) = sys::log_read_record(system, cursor, &mut record) {
+        text.push_str(&alloc::string::String::from_utf8_lossy(entry.text));
+        text.push('\n');
     }
     text
 }

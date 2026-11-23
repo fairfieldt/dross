@@ -66,7 +66,23 @@ fn model_catalog() -> io::Result<Value> {
     }
     Ok(models)
 }
+fn picker() -> io::Result<Value> {
+    if let Some(catalog) = config::provider_request(json!({"op":"catalog"}))? {
+        return Ok(catalog);
+    }
+    let catalog = model_catalog()?;
+    let models = catalog["models"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, g)| json!({"id":name,"resolved":g["id"],"efforts":[],"name":name}))
+        .collect::<Vec<_>>();
+    Ok(json!({"models":models,"defaultModel":catalog["default"]}))
+}
 fn grant(key: &str, effort: Option<&str>) -> io::Result<Value> {
+    if let Some(g) = config::provider_request(json!({"op":"grant","model":key,"effort":effort}))? {
+        return Ok(g);
+    }
     let mut g = model_catalog()?["models"][key].clone();
     if !g.is_object() {
         return Err(invalid("unknown Stint model"));
@@ -116,6 +132,7 @@ pub struct Tasks {
     queue: Vec<Frame>,
     mirror: transcripts::Mirror,
     announce: bool,
+    last_catalog: Option<Instant>,
     last_presence: Option<Instant>,
     last_scan: Option<Instant>,
 }
@@ -129,6 +146,7 @@ pub fn new() -> io::Result<Tasks> {
         queue: vec![],
         mirror: Default::default(),
         announce: false,
+        last_catalog: None,
         last_presence: None,
         last_scan: None,
     })
@@ -288,10 +306,10 @@ impl Tasks {
                 if !self.live.contains_key(&sid) {
                     let settings = if kind == "send" { &p["resume"] } else { p };
                     let cwd = workspace(string(settings, "cwd")?)?;
-                    let catalog = model_catalog()?;
+                    let catalog = picker()?;
                     let model = settings["model"]
                         .as_str()
-                        .or(catalog["default"].as_str())
+                        .or(catalog["defaultModel"].as_str())
                         .ok_or_else(|| invalid("no default model"))?;
                     self.open(
                         &sid,
@@ -340,19 +358,15 @@ impl Tasks {
         Ok(())
     }
     pub fn outgoing(&mut self) -> io::Result<Vec<Frame>> {
-        if self.announce {
-            let catalog = model_catalog()?;
-            let models = catalog["models"]
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(name, g)| {
-                    json!({
-                        "id":name,"resolved":g["id"],"efforts":[],"name":name
-                    })
-                })
-                .collect::<Vec<_>>();
-            self.queue.push(Frame::Text(json!({"t":"models","harnesses":{"stint":{"models":models,"defaultModel":catalog["default"]}}})));
+        if self.announce
+            || self
+                .last_catalog
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1800))
+        {
+            self.queue.push(Frame::Text(
+                json!({"t":"models","harnesses":{"stint":picker()?}}),
+            ));
+            self.last_catalog = Some(Instant::now());
             self.announce = false;
         }
         for _ in 0..128 {

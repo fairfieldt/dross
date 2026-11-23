@@ -798,14 +798,20 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let notification=get_obj!(t,a[2] as u32,Notification,rights::SIGNAL)?;
             drop(t);
             if !crate::irq::WIRED { return Err(Error::NotSupported); }
-            resource.check(crate::irq::WIRED_KIND,a[1],1)?;
+            #[cfg(target_arch="aarch64")]
+            let bluetooth=crate::board::qcom_bt_user_uart::authorize_irq(&p,&resource,a[1])?;
+            #[cfg(not(target_arch="aarch64"))]
+            let bluetooth=false;
+            if !bluetooth { resource.check(crate::irq::WIRED_KIND,a[1],1)?; }
             let (source,cpu)=(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?);
             // x86: a[5] says how the line signals (irq.rs FLAG_*); elsewhere it must be zero.
             #[cfg(target_arch="x86_64")]
             let irq=Interrupt::bind(source,cpu,notification,a[3],a[5])?;
             #[cfg(not(target_arch="x86_64"))]
             let irq={ if a[5]!=0 { return Err(Error::InvalidArgs); } Interrupt::bind(source,cpu,notification,a[3])? };
-            insert(&mut incoming,Object::Interrupt(Arc::new(irq)))
+            let object=Object::Interrupt(Arc::new(irq));
+            if bluetooth { incoming.one(Entry::with_rights(object,rights::WRITE)) }
+            else { insert(&mut incoming,object) }
         }
         sys::IRQ_ACK => {
             let irq=get_obj!(p.handles.lock(),a[0] as u32,Interrupt,rights::WRITE)?;
@@ -1923,6 +1929,39 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
+        sys::ADSP_PLAYBACK => {
+            use dross_abi::adsp_playback as op;
+            if !op::valid_args(a) { return Err(Error::InvalidArgs); }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let handle = u32::try_from(a[0]).map_err(|_| Error::BadHandle)?;
+                if a[1] == op::RETAINED {
+                    let authority = get_obj!(p.handles.lock(), handle, Resource, rights::READ)?;
+                    if authority.kind != Kind::AdspStart { return Err(Error::WrongType); }
+                    if authority.base != 1 || authority.size != 1 { return Err(Error::AccessDenied); }
+                    return crate::board::qcom_adsp_start::playback_retained().map(u64::from);
+                }
+                let running = get_obj!(p.handles.lock(), handle, AdspRunning, rights::WRITE)?;
+                let input = if matches!(a[1], op::TX | op::PCM) {
+                    copy_in(&p, a[2], a[3])?
+                } else {
+                    Vec::new()
+                };
+                let arg = match a[1] {
+                    op::RX_PEEK => a[3],
+                    op::RX_CONSUME => a[2],
+                    op::PCM => a[4],
+                    _ => 0,
+                };
+                let (value, bytes) = running.playback(&p, a[1], arg as usize, &input)?;
+                if a[1] == op::RX_PEEK {
+                    copy_out(&p, a[2], &bytes)?;
+                }
+                Ok(value)
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            { Err(Error::NotSupported) }
+        },
         sys::ADSP_CORE_STATE=>{
             if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
@@ -1938,21 +1977,14 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch = "aarch64"))]
             { Err(Error::NotSupported) }
         },
-        sys::PMIC=>{
-            if a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
-            #[cfg(target_arch="aarch64")]{
-                let authority=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::READ)?;
-                crate::board::qcom_pmic::call(&authority,a[1],a[2],a[3])
-            }
-            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
-        },
-        sys::PMIC_CONTROL=>{
-            if a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
-            #[cfg(target_arch="aarch64")]{
-                let authority=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::WRITE)?;
-                crate::board::qcom_pmic::control(&authority,a[1],a[2],a[3])
-            }
-            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        sys::QCOM_KEY_WAIT => {
+            if a[1..].iter().any(|&v| v != 0) { return Err(Error::InvalidArgs); }
+            let authority = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_|Error::BadHandle)?, Resource, rights::WRITE)?;
+            authority.check(Kind::QcomKeyWait, 0, 1)?;
+            #[cfg(target_arch = "aarch64")]
+            { crate::board::qcom_pmic::probe_step() }
+            #[cfg(not(target_arch = "aarch64"))]
+            { Err(Error::NotSupported) }
         },
         sys::ADSP_SPEAKER_TONE=>{
             if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
@@ -1962,14 +1994,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
-        sys::ADSP_SPEAKER_PROBE=>{
-            if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
-            #[cfg(target_arch="aarch64")]{
-                let running=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,AdspRunning,rights::READ)?;
-                running.speaker_probe(&p)
-            }
-            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
-        },
+        155 => Err(Error::NotSupported), // retired ADSP_SPEAKER_PROBE
         sys::ADSP_PREPARE=>{
             #[cfg(target_arch="aarch64")]{
                 let (authority_handle,power_handle,metadata_handle)=crate::board::qcom_adsp_prepare::input_handles(a)?;
@@ -1984,6 +2009,19 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 };
                 let mut pending=crate::board::qcom_adsp_prepare::prepare(&p,&authority,power,metadata)?;
                 incoming.one_guarded(Entry::new(Object::AdspInitialized(pending.session())),||pending.complete_after_install())
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::BT_UART_CONTROL=>{
+            if a[3..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let (resource,lease)={
+                    let table=p.handles.lock();
+                    let resource=get_obj!(table,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::WRITE)?;
+                    let lease=get_obj!(table,u32::try_from(a[1]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                    (resource,lease)
+                };
+                crate::board::qcom_bt_user_uart::control(&p,&resource,&lease.present(&p)?,a[2])
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
@@ -2290,11 +2328,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::SYSTEM_SUSPEND => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::System, 0, 1)?;
-            if a[2] != dross_abi::pm::Request::BYTES as u64 || a[3..].iter().any(|&v| v != 0) {
+            if a[2] != dross_abi::pm::REQUEST_BYTES as u64 || a[3..].iter().any(|&v| v != 0) {
                 return Err(Error::InvalidArgs);
             }
-            let request = dross_abi::pm::Request::decode(&copy_in(&p, a[1], a[2])?)?;
-            crate::pm::system_suspend(request)
+            crate::pm::system_suspend_wire(&copy_in(&p, a[1], a[2])?)
         }
         sys::SYSTEM_EXIT => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;

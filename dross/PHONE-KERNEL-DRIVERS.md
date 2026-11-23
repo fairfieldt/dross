@@ -5,25 +5,19 @@ Phase 5). This file keeps only the per-step details for the steps #2020 gave thi
 Every step deletes its kernel code and system calls (`cargo test -p dross-abi`, the x86 SMP4 soak), RAM-boots first
 and writes no partition.
 
-## 5.6 PMIC (started; stages a and b done, not yet run on a phone)
+## 5.6 PMIC (G2)
 
-Target: an SPMI bus service owns the arbiter and gives peripheral ranges to phone-buttonsd, phone-vibrad, powerd's
-PMI8998 adapter and the RTC; `PMIC*` is deleted.
-
-- **a. Slider pins (done, 3105a4b4a).** The four TLMM pin pages are granted writable to their one holder;
-  `qcom_tlmm::{arm, service, disarm}` run in buttonsd and buttonscheck. A restarted holder takes back pins armed
-  exactly as `arm` leaves them. The kernel maps no pin page.
-- **b. Sequences out of the kernel (done, 6d33a07f6).** `qcom_spmi::controls` runs over a `Bus` trait;
-  `controls::serve` checks a request against a profile's registers (`read_allowed`, `write_allowed`, `irq_ppids`).
-  The kernel's `PMIC_CONTROL` is now only those checked reads, writes and interrupt-channel operations.
-  `user/phone-vibrad` serves `vibration/control` as an init `service`.
-- **c. The bus service (next).** The kernel grants the arbiter's blocks (core, chnls, obsrvr, intr, cnfg) and GIC 513
-  to one `spmid` service, which runs `qcom_spmi::Arbiter` and `controls::serve` per client range and demultiplexes the
-  arbiter interrupt by channel. `user/qcom-pmic`'s `Bus` speaks to spmid instead of `PMIC_CONTROL`. `PMIC` and
-  `PMIC_CONTROL` go. The restart reason (PON `SOFT_RB_SPARE`) is written through spmid by whoever asks for a
-  bootloader restart, before `SYSTEM_RESET`; the kernel's `restart_reason` goes.
-- **d. Clients.** buttonsd, vibrad and the battery reading (moved from oscar-phone-status into powerd's PMI8998
-  adapter) on spmid; the RTC. Proof: buttons and the battery in the tray.
+- The slider pin pages still belong to the button worker. The PMIC arbiter, the EE 0 observer and interrupt
+  windows and GIC INTID 513 go to spmid. Generic physical mappings of the arbiter are refused.
+- Init gives each PMIC client a private endpoint. Vibration runs a bounded pulse in the owner. The production
+  buttons endpoint reads PON and GPIO5/6. The qualification-only IRQ endpoint controls those key peripherals.
+  Powerd reads gauge, revision and charger state. The inventory checker is read-only.
+- `SYSTEM_RESET(BOOTLOADER)` calls spmid on a private boot endpoint. Ownerless diagnostic bundles retain a
+  bounded PON-only kernel fallback with no SPMI MMIO grant. Numbers 145 and 146 are retired. The finite key
+  probe keeps its watchdog step under a dedicated grant.
+- The owner journals incomplete hardware commands and actuator changes across runs. A successor takes the
+  exclusive IRQ binding and verifies completion and cleanup before resuming. It reports retained state if
+  verification fails. [OnePlus 6 and 6T qualification](phone/PMIC-QUALIFICATION.md).
 
 ## 5.3 IPC and modem (stages a to c done, d in part; not yet run on a phone)
 
@@ -79,17 +73,22 @@ Wi-Fi memory assignment and rails.
 
 ## 5.2 Bluetooth
 
-- **Now:** `qcom_bt_uart.rs` (842 lines), `UART_ATTACH/LINE/SEND/RECV` (137 to 140), polled.
-- **Grants:** GENI SE6 (`0x898000`, 16 KiB), pin pages 45 to 48 (writable), the QUP wrapper 0 page (read only), power
-  profile 8, GIC 607. The SE6 clock (RCG at GCC `0x117754`, a page shared with the other wrapper 0 engines) is set
-  through a fixed-rate operation on the profile 8 lease: 7.3728 or 102.4 MHz.
-- **Userland:** a GENI UART HCI transport on `qcom_geni::uart` with its IRQ, under the shared btd (#2051 owns btd and
-  bt-host). Homes done (6358cdcc0): `user/phone-btd`, `user/bt-owner`.
-- **Proof:** `bluetooth-control-check`.
+- **Owner:** `user/phone-btd` drives the pin mux, UART FIFO and line state through `qcom_geni::uart`. It drains the
+  receive status before acknowledging GIC INTID 639 (SPI 607).
+- **Grants:** `resource/qcom-bt-uart` with the profile 8 lease provides the first SE6 page at `0x898000`, GPIO45–48
+  pages and the first wrapper 0 page read-only. It also scopes the IRQ. The shared GCC page stays private. Syscall
+  166 selects 7.3728 or 102.4 MHz with both commands stopped. The Apps SMMU must fault both QUP DMA streams.
+- **Restart:** A clean owner stops the FIFO and IRQ before exit. A new owner verifies quiescence before acquiring
+  SE6. Unclean exits retain device custody until reboot.
+- **Qualification:** See [the SE6 migration checks](phone/plans/bluetooth.md#se6-user-owner-qualification). Legacy
+  calls 137–140 remain available to compatible images until both physical profiles pass.
 
 ## 5.5 Audio (after 5.3)
 
-- **Now:** `ADSP_INVENTORY/PREPARE/START/CORE_STATE` and `ADSP_SPEAKER_TONE/PROBE`, about 4,000 lines.
+- **Muted G3 qualification:** [qcom-audiod](user/qcom-audiod/README.md) runs the APR and PCM path in the owner
+  process with an independent GPIO69 reset hold. The private FIFO/PCM calls preserve PAS, memory, IRQ and SMMU
+  custody. `ADSP_SPEAKER_PROBE` (155) is reserved. `ADSP_CORE_STATE` and `ADSP_SPEAKER_TONE` still serve the
+  historical diagnostic images.
 - **Kernel keeps:** PAS 1 (`0x42000201` init-image, `0x42000202` mem-setup, `0x42000205` auth-reset, shutdown) through
   SecureFirmware; profile 6 and the SE4 power hold; the ADSP SMMU bank (stream `0x1821`).
 - **Grants:** the image region `0x8c500000` (26 MiB); SMEM items 429, 443, 478 to 480; doorbell bits 8 and 10;

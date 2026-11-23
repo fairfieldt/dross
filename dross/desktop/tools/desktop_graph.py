@@ -61,8 +61,8 @@ TAILSCALE_STATE = '/disk/.tailscale'
 GRAPH_FEATURES = {'gpu', 'gpu-session', 'vulkan-driver', 'touch'}
 # A platform's [gpu]: `driver` lines (in `driver-slot`, drivers by default; {serve} is every client's `serve` words),
 # `channels`, a client's words (`client`, `channel`, `serve`; {client} is session or launcher), the Vulkan driver
-# module's name, and words for a GPU `session` and `launcher`.
-GPU_KEYS = {'driver', 'driver-slot', 'channels', 'client', 'channel', 'serve', 'vulkan-driver', 'session', 'launcher'}
+# module's name, launcher provider profile, and words for a GPU `session` and `launcher`.
+GPU_KEYS = {'driver', 'driver-slot', 'channels', 'client', 'channel', 'serve', 'vulkan-driver', 'profile', 'session', 'launcher'}
 
 
 # Doom's IWAD, in its folder of the user's files, as the catalog installs it.
@@ -242,14 +242,15 @@ def gpu_group(data, features, values):
     if not gpu or 'gpu' not in features:
         if features & (GRAPH_FEATURES - {'touch'}):
             raise ValueError(f'{sorted(features & GRAPH_FEATURES)} need the platform\'s [gpu]')
-        return {}
+        return {'launcher': '%graphics-provider=software'}
     clients = ['launcher', *(['session'] if 'gpu-session' in features else [])]
     module = gpu.get('vulkan-driver') if 'vulkan-driver' in features else None
     serve = ' '.join(gpu['serve'].format(client=c) for c in clients) if gpu.get('serve') else ''
     driver = [line.format(serve=serve, **values) for line in gpu.get('driver', [])]
     group = {'channels': [*gpu.get('channels', []), *([gpu['channel'].format(client=c) for c in clients] if gpu.get('channel') else [])],
              gpu.get('driver-slot', 'drivers'): driver,
-             'launcher': joined(gpu['client'].format(client='launcher'), gpu.get('launcher', ''),
+             'launcher': joined(f"%graphics-provider={gpu['profile']}", gpu['client'].format(client='launcher'),
+                                gpu.get('launcher', ''),
                                 f'@module/{module}=vulkan-driver %vulkan-driver={module}' if module else '')}
     if 'gpu-session' in features:
         group['session'] = joined('@module/oscar-windowd-gpu=module/oscar-windowd-gpu', gpu['client'].format(client='session'),

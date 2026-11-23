@@ -1,0 +1,9 @@
+[package]
+name = "qcom-audiod"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[dependencies]
+qcom-audio = { path = "../../../driver/qcom-audio" }
+dross-rt = { path = "../rt" }

@@ -337,7 +337,10 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 Err(error)=>crate::println!("qcom-usb: metadata/policy refused {error:?}"),
             }
             match super::qcom_power::register_optional_bt(fdt) {
-                Ok(())=>power_authority(&mut description,&mut grants,"qcom-bt-power",super::qcom_power::BT),
+                Ok(())=>{
+                    power_authority(&mut description,&mut grants,"qcom-bt-power",super::qcom_power::BT);
+                    super::qcom_bt_user_uart::publish(fdt,&mut description,&mut grants);
+                },
                 Err(error)=>crate::println!("qcom-bt-uart: optional metadata/policy refused {error:?}"),
             }
         }
@@ -373,10 +376,9 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             panic!("validated SMEM firmware view unavailable");
         }
     }
-    // PMIC reads, controls, their two interrupt lines and the slider and hall pin pages, only in a finite probe boot.
-    // One table (driver/qcom-spmi/src/grants.rs) names every one of them and the rights it carries; the image builders
-    // and host tests read the same table, and every row must be duplicable because init forwards handles with `dup`.
-    if super::qcom_pmic::register(fdt).is_ok() {
+    // The boot bundle's module index selects either user ownership or the ownerless reset path.
+    let spmid = text.lines().any(|line| line == "@module/spmid");
+    if let Ok(reset) = super::qcom_pmic::register(fdt, spmid) {
         use qcom_spmi::grants::{self, Kind as G};
         let pinctrl = fdt.find_node("/soc/pinctrl@03400000").is_some_and(|n| compatible(&n,&["qcom,sdm845-pinctrl-v2"]));
         let bits = |r: u8| {
@@ -384,11 +386,29 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 | (if r & grants::TRANSFER != 0 { rights::TRANSFER } else { 0 }) | (if r & grants::DUPLICATE != 0 { rights::DUPLICATE } else { 0 })
                 | (if r & grants::MAP != 0 { rights::MAP } else { 0 })
         };
-        for row in grants::GRANTS {
+        let delegated = reset.is_some();
+        if let Some(entry) = reset {
+            description.push_str("@resource/qcom-spmi-reset\n");
+            grants.push(entry);
+            crate::irq::configure(grants::SPMI_INTID as u32, false);
+            let journal = Memory::anonymous(4096, false, false).expect("SPMI owner journal");
+            description.push_str("@resource/qcom-spmi-journal\n");
+            grants.push(Entry::with_rights(Object::Memory(Arc::new(journal)),
+                rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER | rights::DUPLICATE));
+            if fdt.find_node("/chosen").is_some_and(|n| n.property("dross,native-probe-watchdog").is_some()) {
+                description.push_str("@resource/qcom-key-wait\n");
+                grants.push(Entry::with_rights(Object::Resource(Arc::new(Resource {
+                    kind: Kind::QcomKeyWait, base: 0, size: 1,
+                })), rights::WRITE | rights::TRANSFER | rights::DUPLICATE));
+            }
+        }
+        for row in grants::GRANTS.iter().chain(grants::OWNER.iter().filter(|_| delegated)) {
             let resource = |kind, base, size| Object::Resource(Arc::new(Resource { kind, base, size }));
             let object = match row.kind {
-                G::PmicRead { slave, first, len } => resource(Kind::PmicRead, (slave as u64) << 16 | first as u64, len as u64),
-                G::Control { profile } => resource(Kind::PmicControl, profile, 1),
+                G::Mmio { base, len } => {
+                    super::devices::delegate_mmio_window(base, len);
+                    Object::Memory(Arc::new(Memory::device(base, len)))
+                }
                 G::Irq { intid } => resource(Kind::Irq, intid, 1),
                 G::PinPage { page, .. } => {
                     if !pinctrl { continue; }

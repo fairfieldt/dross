@@ -47,6 +47,11 @@ fn take(b: &mut Bootstrap, name: &str) -> Option<OwnedHandle> {
 }
 fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("power bootstrap");
+    #[cfg(target_arch = "x86_64")]
+    if b.value("deck-s3-cycles").is_some() {
+        let _ = sys::close(boot);
+        return powerd::deck::qualify(&b);
+    }
     // Under an init `service` line, a stop request ends this run and init starts the next with the same grants.
     let supervision = dross_rt::service::Service::from(&b);
     let (mut source, source_name): (alloc::boxed::Box<dyn Source>, &str) = if let Some(channel) = b.handle("smc") {

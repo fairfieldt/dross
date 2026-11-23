@@ -245,3 +245,49 @@ fn write_bounds() {
     assert_eq!(a.write(0, 0xc4fe, &[0; 4]), Err(Error::Invalid));
     assert_eq!(a.write(0, 0x7000, &[0]), Err(Error::NoPeripheral));
 }
+
+#[test]
+fn interrupted_transaction_stays_pending_and_blocks_the_next_command() {
+    struct Guarded {
+        fake: FakeArbiter,
+        pending: Option<u64>,
+    }
+
+    impl Regs for Guarded {
+        fn read32(&mut self, address: u64) -> u32 {
+            self.fake.read32(address)
+        }
+
+        fn write32(&mut self, address: u64, value: u32) {
+            self.fake.write32(address, value);
+        }
+
+        fn pause(&mut self) {
+            self.fake.pause();
+        }
+
+        fn begin(&mut self, status: u64) -> Result<(), Error> {
+            if self.pending.is_some() {
+                return Err(Error::Timeout(0));
+            }
+            self.pending = Some(status);
+            Ok(())
+        }
+
+        fn complete(&mut self) {
+            self.pending = None;
+        }
+    }
+
+    let regs = Guarded { fake: board(), pending: None };
+    let mut arb = Arbiter::probe(regs, SDM845, 0).map_err(|(_, err)| err).unwrap();
+    assert_eq!(arb.read(0, 0x0810, &mut [0]), Ok(()));
+    assert_eq!(arb.regs().pending, None);
+    arb.regs().fake.never_done = true;
+    assert_eq!(arb.write(0, 0x088f, &[4]), Err(Error::Timeout(0)));
+    assert_eq!(arb.regs().pending, Some(SDM845.chnls + 7 * CHNL_APID_STRIDE + REG_STATUS));
+    let before = arb.regs().fake.channel_log.len();
+    assert_eq!(arb.write(0, 0x088f, &[4]), Err(Error::Timeout(0)));
+    assert_eq!(arb.read(0, 0x0810, &mut [0]), Err(Error::Timeout(0)));
+    assert_eq!(arb.regs().fake.channel_log.len(), before);
+}

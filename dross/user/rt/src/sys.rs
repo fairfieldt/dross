@@ -37,6 +37,40 @@ pub fn log(s: &str) {
     let _ = syscall(n::LOG, [s.as_ptr() as u64, s.len() as u64, 0, 0, 0, 0]);
 }
 
+/// Read one native diagnostic record through a read-only System capability.
+pub fn log_read_record<'a>(
+    system: Handle,
+    cursor: &mut u64,
+    buffer: &'a mut [u8],
+) -> Result<dross_abi::log_record::Record<'a>> {
+    let mut next = *cursor;
+    let bytes = read_log(n::LOG_READ_RECORD, system, &mut next, buffer)?;
+    let record = dross_abi::log_record::Record::decode(bytes).ok_or(Error::InvalidArgs)?;
+    *cursor = next;
+    Ok(record)
+}
+
+/// Legacy presentation for readers supporting kernels built before LOG_READ_RECORD.
+pub fn log_read_kmsg<'a>(
+    system: Handle,
+    cursor: &mut u64,
+    buffer: &'a mut [u8],
+) -> Result<&'a [u8]> {
+    read_log(n::LOG_READ, system, cursor, buffer)
+}
+
+fn read_log<'a>(number: u64, system: Handle, cursor: &mut u64, buffer: &'a mut [u8]) -> Result<&'a [u8]> {
+    let length = syscall(number, [
+        system.0 as u64,
+        cursor as *mut u64 as u64,
+        buffer.as_mut_ptr() as u64,
+        buffer.len() as u64,
+        0,
+        0,
+    ])?;
+    buffer.get(..length as usize).ok_or(Error::OutOfRange)
+}
+
 /// Waits until this program's unfinished stream line (`log_stream`) and the lines logged so far, by anyone, are on
 /// the console.
 pub fn log_written() {
@@ -455,11 +489,10 @@ pub fn mem_seal_firmware(authority: Handle, source: Handle, length: u64) -> Resu
 pub fn adsp_inventory(authority: Handle) -> Result<Handle> {
     syscall(n::ADSP_INVENTORY, [authority.0 as u64,0,0,0,0,0]).map(|h| Handle(h as u32))
 }
-/// One read-only SPMI PMIC operation (`dross_abi::pmic`) on a `PmicRead` resource.
-pub fn pmic(authority: Handle, op: u64, a: u64, b: u64) -> Result<u64> {
-    syscall(n::PMIC, [authority.0 as u64, op, a, b, 0, 0])
+/// One bounded step of the finite Qualcomm key qualification guard.
+pub fn qcom_key_wait(authority: Handle) -> Result<()> {
+    syscall(n::QCOM_KEY_WAIT, [authority.0 as u64, 0, 0, 0, 0, 0]).map(|_| ())
 }
-/// One named PMIC or pin control operation (`dross_abi::pmic::control`) on a `PmicControl` resource.
 /// One `SECURE_FIRMWARE` operation (`dross_abi::secure_firmware`) on a SecureFirmware resource (OPEN) or a session.
 /// Operations that hand out a handle return it as the value.
 pub fn secure_firmware(handle: Handle, op: u64, a: u64, b: u64, c: u64, d: u64) -> Result<u64> {
@@ -468,9 +501,6 @@ pub fn secure_firmware(handle: Handle, op: u64, a: u64, b: u64, c: u64, d: u64) 
 /// One `QCOM_IPC` operation (`dross_abi::secure_firmware::ipc`) on a QcomIpc resource.
 pub fn qcom_ipc(authority: Handle, op: u64, a: u64) -> Result<u64> {
     syscall(n::QCOM_IPC, [authority.0 as u64, op, a, 0, 0, 0])
-}
-pub fn pmic_control(authority: Handle, op: u64, a: u64, b: u64) -> Result<u64> {
-    syscall(n::PMIC_CONTROL, [authority.0 as u64, op, a, b, 0, 0])
 }
 /// Fixed cold PAS1 InitImage/MemSetup under the actual profile6 owner.
 /// Exact immutable OEM MDT only; initialized state grants no DSP mapping/start.
@@ -487,13 +517,14 @@ pub fn adsp_start(authority:Handle,initialized:Handle,bundle:Handle)->Result<Han
 pub fn adsp_core_state(running:Handle)->Result<u32>{
     syscall(n::ADSP_CORE_STATE,[running.0 as u64,0,0,0,0,0]).map(|v|v as u32)
 }
+/// A scoped SDM845 ADSP FIFO/PCM operation (see `dross_abi::adsp_playback`).
+pub fn adsp_playback(handle: Handle, op: u64, a: u64, b: u64, c: u64) -> Result<u64> {
+    syscall(n::ADSP_PLAYBACK, [handle.0 as u64, op, a, b, c, 0])
+}
+
 /// The fixed speaker test tone on a Running ADSP after adsp_core_state.
 pub fn adsp_speaker_tone(running:Handle)->Result<u64>{
     syscall(n::ADSP_SPEAKER_TONE,[running.0 as u64,0,0,0,0,0])
-}
-/// The 6T's TFA9894 identity on a Running ADSP after adsp_core_state: REVISIONNUMBER.
-pub fn adsp_speaker_probe(running:Handle)->Result<u16>{
-    syscall(n::ADSP_SPEAKER_PROBE,[running.0 as u64,0,0,0,0,0]).map(|v|v as u16)
 }
 
 /// Bluetooth UART (GENI engine 6) under this process's held Bluetooth lease
@@ -501,6 +532,9 @@ pub fn adsp_speaker_probe(running:Handle)->Result<u16>{
 /// engine attach, once. Returns the result word (dross_abi UART_ATTACH).
 pub fn uart_attach(lease: Handle) -> Result<u64> {
     syscall(n::UART_ATTACH, [lease.0 as u64, 0, 0, 0, 0, 0])
+}
+pub fn bt_uart_control(resource: Handle, lease: Handle, operation: u64) -> Result<u64> {
+    syscall(n::BT_UART_CONTROL, [resource.0 as u64, lease.0 as u64, operation, 0, 0, 0])
 }
 /// One fixed line state (0-3); returns the divider.
 pub fn uart_line(lease: Handle, state: u64) -> Result<u64> {
@@ -563,12 +597,12 @@ pub fn handle_fd(h: Handle) -> Result<i32> {
     syscall(n::HANDLE_FD, [h.0 as u64, 0, 0, 0, 0, 0]).map(|fd| fd as i32)
 }
 
-/// Finishes the disks (sync and unmount) without ending the run, before a platform service restarts or powers off.
+/// Legacy Unix disk prepare. Bound instances use their userspace admin endpoint.
 pub fn system_prepare_exit(system: Handle) -> Result<()> {
     syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 1, 0, 0, 0]).map(|_| ())
 }
 
-/// Wait for the legacy Unix filesystem drain, with the expected participant and deadline supplied by init.
+/// Legacy prepare with an expected participant, an absolute deadline, and the filesystem status on failure.
 pub fn system_prepare_exit_until(
     system: Handle,
     expect_unix: bool,

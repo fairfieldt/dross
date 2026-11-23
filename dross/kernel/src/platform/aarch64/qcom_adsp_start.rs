@@ -55,12 +55,18 @@ pub(crate) fn kernel_mmio_owned(base:u64,bytes:u64)->bool{
     [(0x8c500000u64,0x1a00000u64),(0x86000000,0x200000),(0x17990000,4096),(0x1f43000,4096)].iter().any(|&(p,n)|base<p+n&&p<end)
 }
 pub(crate) fn input_handles(args:[u64;6])->Result<(u32,u32,u32),Error>{super::qcom_adsp_prepare::input_handles(args)}
-#[derive(Clone,Copy,PartialEq,Eq,Debug)]enum Phase{Pinned,Mapped,Loaded,HostPublished,Authenticated,Ready,Published,Apr,Queried,Tone,Played,Quarantined}
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]enum Phase{Pinned,Mapped,Loaded,HostPublished,Authenticated,Ready,Published,Apr,Queried,Tone,Played,#[cfg(not(test))] Playback,#[cfg(not(test))] PlaybackRetained,Quarantined}
 // The tone needs the real SMMU, amplifier and NC memory owners; the CPU
 // models of this file (tools/check-adsp-start.py, cfg(test)) leave it out.
 #[cfg(not(test))]
 #[path="qcom_adsp_tone.rs"]
 mod tone;
+#[cfg(not(test))]
+#[path="qcom_adsp_playback.rs"]
+mod playback;
+#[cfg(not(test))]
+pub(crate) use playback::retained as playback_retained;
+
 struct Inner{
     custody:ManuallyDrop<StartCustody>,firmware:Arc<Firmware>,_input:Arc<Memory>,
     image:Option<crate::paging::adsp::Image>,smem:Option<crate::paging::adsp::Smem>,
@@ -68,6 +74,8 @@ struct Inner{
     receiver:Option<Receiver>,auth:Option<Authenticated>,phase:Phase,
     /// The open apr_audio_svc channel after GET_STATE, kept for the tone.
     apr:Option<(qcom_mss_smem::adsp::Glink,Probe)>,
+    #[cfg(not(test))]
+    playback:Option<playback::Playback>,
 }
 pub(crate) struct RunningSession{process:Arc<Process>,inner:UnsafeCell<Inner>,executing:AtomicBool,quarantined:AtomicBool,_charge:Charge}
 // All mutable/non-Sync custody is serialized by one nonspinning CAS. At SMC
@@ -391,7 +399,7 @@ pub(crate) fn start(process:&Arc<Process>,authority:&Resource,initialized:Arc<In
     if firmware.variant()!=parsed.variant(){return Err(Error::InvalidArgs)}
     custody.verify()?;
     crate::println!("qcom-adsp-start: bundle checked in {} ms; lifecycle left {} ms",ms(crate::time::now_ns().saturating_sub(preflight)),ms(custody.deadline()?.saturating_sub(crate::time::now_ns())));
-    let session=Arc::new(RunningSession{process:process.clone(),inner:UnsafeCell::new(Inner{custody:ManuallyDrop::new(custody),firmware,_input:bundle,image:None,smem:None,irqs:None,edge:None,receiver:None,auth:None,phase:Phase::Pinned,apr:None}),executing:AtomicBool::new(false),quarantined:AtomicBool::new(false),_charge:charge});
+    let session=Arc::new(RunningSession{process:process.clone(),inner:UnsafeCell::new(Inner{custody:ManuallyDrop::new(custody),firmware,_input:bundle,image:None,smem:None,irqs:None,edge:None,receiver:None,auth:None,phase:Phase::Pinned,apr:None,#[cfg(not(test))] playback:None}),executing:AtomicBool::new(false),quarantined:AtomicBool::new(false),_charge:charge});
     *RETAINED.lock()=Some(session.clone());
     session.execute()?;Ok(PendingRunning{session,complete:false})
 }

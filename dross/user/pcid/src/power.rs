@@ -4,6 +4,9 @@ use alloc::vec::Vec;
 
 pub const REQUEST_LEN: usize = 16;
 pub const REPLY_LEN: usize = 32;
+/// On the private coordinator channel, attest that the kernel did not enter
+/// the DMA/CPU boundary. Restore configuration with BME off; Thaw is separate.
+pub const CANCEL_RESTORE: u8 = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum State {
@@ -61,7 +64,8 @@ impl Request {
             || &bytes[..4] != b"PPM1"
             || bytes[5] & !1 != 0
             || bytes[6..8] != [0, 0]
-            || !(1..=4).contains(&bytes[4])
+            || !(1..=CANCEL_RESTORE).contains(&bytes[4])
+            || (bytes[4] == CANCEL_RESTORE && bytes[5] != 0)
         {
             return None;
         }
@@ -796,6 +800,11 @@ impl Session {
         let result = match r.opcode {
             1 if self.running() && r.epoch > self.epoch => self.freeze(host, functions, r.epoch),
             2 if self.state == State::Frozen && r.epoch == self.epoch && r.iommu_ready => {
+                self.restore(host, functions)
+            }
+            CANCEL_RESTORE
+                if self.state == State::Frozen && r.epoch == self.epoch && !r.iommu_ready =>
+            {
                 self.restore(host, functions)
             }
             3 if self.state == State::Restored && r.epoch == self.epoch => {

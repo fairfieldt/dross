@@ -1,40 +1,37 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The PMI8998's fuel gauge and charger (OnePlus 6 and 6T) as powerd's battery source, read through the kernel's three
-//! read-only PMIC battery grants (`resource/qcom-pmic-{revid,charger,fg}-read`). Reads only: no charger control.
-//!
-//! Every PMIC register read is in `Pmic::read` (pmi8998_battery::Reader). When the SPMI bus service serves powerd a
-//! range of the PMIC instead of the raw grants (ARCHITECTURE.md Phase 5.6), only that changes.
-extern crate alloc;
+//! The PMI8998 fuel gauge and charger (OnePlus 6 and 6T) as powerd's battery source.
 use crate::battery::{self, Snapshot};
 use crate::source::Source;
-use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
+use dross_rt::{Error, bootstrap::Bootstrap, sys};
 use pmi8998_battery::decode::{State, Summary};
+use qcom_pmic::Control;
 
 /// A new sample at most this often; between them the last answers. Inside battery::MAX_AGE_NS, so a reading is fresh
 /// until the next. The gauge's percent moves by one in minutes at a phone's currents.
 const SAMPLE_NS: u64 = 10_000_000_000;
 
-/// PMIC reads through the three battery grants, in the order of `pmi8998_battery::GRANTS`.
-pub struct Pmic([Handle; 3]);
+/// The owner's read-only battery endpoint. Every read in a sample shares one deadline.
+pub struct Pmic {
+    control: Control,
+    deadline: u64,
+}
 impl pmi8998_battery::Reader for Pmic {
     type Error = Error;
     fn read(&mut self, address: u16, out: &mut [u8]) -> Result<(), Error> {
+        if !(1..=8).contains(&out.len()) {
+            return Err(Error::InvalidArgs);
+        }
         let read = pmi8998_battery::Read { address, bytes: out.len() as u8 };
-        let grant = pmi8998_battery::grant_for(read).ok_or(Error::InvalidArgs)?;
+        pmi8998_battery::grant_for(read).ok_or(Error::InvalidArgs)?;
         let flat = (pmi8998_battery::SLAVE as u64) << 16 | address as u64;
-        let value = sys::pmic(self.0[grant], dross_rt::abi::pmic::READ, flat, out.len() as u64)?;
+        let value = self.control.call_until(dross_rt::abi::pmic::READ, flat, out.len() as u64, self.deadline)?;
         out.copy_from_slice(&value.to_le_bytes()[..out.len()]);
         Ok(())
     }
 }
 impl Pmic {
-    /// The grants from powerd's bootstrap, if it has all three.
     pub fn from_bootstrap(b: &Bootstrap) -> Option<Self> {
-        let mut grants = [Handle(0); 3];
-        for (slot, (name, _, _)) in grants.iter_mut().zip(pmi8998_battery::GRANTS) {
-            *slot = b.handle(&alloc::format!("resource/{name}"))?;
-        }
-        Some(Self(grants))
+        Some(Self { control: Control(b.handle("spmi-battery")?), deadline: 0 })
     }
 }
 
@@ -88,12 +85,13 @@ impl Source for PmicSource {
         self.last = None;
         self.answer = None;
     }
-    fn begin(&mut self, now: u64, _deadline: u64) -> Result<(), Error> {
+    fn begin(&mut self, now: u64, deadline: u64) -> Result<(), Error> {
         let pmic = self.pmic.as_mut().ok_or(Error::PeerClosed)?;
         let reading = match self.last {
             Some(last) if now.saturating_sub(last.started_ns) < SAMPLE_NS => last,
             _ => {
                 let started = sys::clock();
+                pmic.deadline = deadline.min(started.saturating_add(500_000_000));
                 let sample = pmi8998_battery::Sample::take(pmic).map_err(|_| Error::NoResources)?;
                 self.generation += 1;
                 let reading = snapshot(&Summary::decode(&sample), started, sys::clock(), self.generation);

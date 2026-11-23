@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import secrets
 import signal
 import subprocess
 import sys
@@ -22,6 +23,7 @@ SDK = HERE.parent
 DROSS = SDK.parent
 sys.path.insert(0, str(SDK))
 import network_vm
+import providers
 
 BUILD = SDK / 'target/build/x86_64-unknown-dross/release'
 OUT = HERE / 'target/machine-vm'
@@ -44,6 +46,10 @@ def endpoint(url):
     if not 1 <= port <= 65535:
         raise ValueError('Endpoint ports must be in 1..65535')
     return host, port
+
+
+def seed_models(path):
+    return json.loads(path.read_text()) if path else {'models': {}}
 
 
 def routes(machine, models):
@@ -95,6 +101,32 @@ def network(endpoints, overrides):
     return options, config
 
 
+def machine_network(state, endpoints, overrides, stint_home, system_web):
+    if stint_home:
+        home = stint_home.resolve()
+        _, entries = providers.load(home)
+        endpoints = sorted({tuple(pair) for pair in endpoints} |
+                           {endpoint(grant['baseUrl']) for _, grant, _ in entries.values()})
+    options, config = network(endpoints, overrides)
+    if stint_home:
+        key_file = state / 'provider-channel.key'
+        if not key_file.exists():
+            with key_file.open('x') as f:
+                f.write(secrets.token_hex(32))
+        key = key_file.read_text().strip()
+        if not re.fullmatch(r'[0-9a-f]{64}', key):
+            raise ValueError('Invalid private provider channel key')
+        command = shlex.join([sys.executable, str(HERE / 'providers.py'), str(home), str(key_file)])
+        options.append(f'guestfwd=tcp:10.0.2.253:8042-cmd:{command.replace(",", ",,")}')
+        config = config.replace('native oscar-webb3-machine ', f'native oscar-webb3-machine %provider-key={key} ')
+
+    if system_web:
+        config = config.replace('channel ethernet', 'channel listener\nchannel ethernet')
+        config = config.replace('@connect=native/connect', '@listener=native/listen @connect=native/connect')
+        config = config.replace('native oscar-webb3-machine', 'native oscar-system-web @listener=network-tcp\nnative oscar-webb3-machine')
+    return options, config
+
+
 def validate_workspace(root):
     if not root.is_dir():
         raise ValueError('The workspace must be a directory')
@@ -113,7 +145,8 @@ def create_disk(disk, args, ca_name):
         private = tree / 'machine'
         private.mkdir(parents=True, mode=0o700)
         private_copy(args.machine, private / 'machine.json')
-        private_copy(args.models, private / 'models.json')
+        if args.models:
+            private_copy(args.models, private / 'models.json')
         if ca_name:
             private_copy(args.ca, private / ca_name)
         guest = tree / 'guest'
@@ -185,6 +218,7 @@ def main():
     parser.add_argument('--state', type=Path, required=True, help='Private persistent machine directory')
     parser.add_argument('--map-host', action='append', default=[], metavar='NAME=IPv4',
                         help='Forward a configured hostname to this host-side IP while preserving its TLS name')
+    parser.add_argument('--stint-home', type=Path, help='Use the provider catalog and credentials configured in this Stint home')
     parser.add_argument('--disk-mib', type=int, default=256, help='New data image size in MiB')
     parser.add_argument('--machine', type=Path, help='Initial private machine.json')
     parser.add_argument('--models', type=Path, help='Initial private models.json')
@@ -212,10 +246,10 @@ def main():
         settings = state / 'routing.json'
         first = not disk.exists()
         if first:
-            if not args.machine or not args.models or args.disk_mib < 32:
-                parser.error('A new disk needs --machine, --models, and at least 32 MiB')
+            if not args.machine or not (args.models or args.stint_home) or args.disk_mib < 32:
+                parser.error('A new disk needs --machine, either --models or --stint-home, and at least 32 MiB')
             machine = json.loads(args.machine.read_text())
-            models = json.loads(args.models.read_text())
+            models = seed_models(args.models)
             endpoints = routes(machine, models)
             ca_name = machine.get('ca_file')
             if bool(ca_name) != bool(args.ca) or (ca_name and (ca_name != 'ca.pem')):
@@ -225,17 +259,17 @@ def main():
                 parser.error('Existing disk requires its original state directory and routing.json')
             saved = json.loads(settings.read_text())
             endpoints = saved['endpoints']
+            if args.stint_home is None and saved.get('stint_home'):
+                args.stint_home = Path(saved['stint_home'])
             if not args.map_host:
                 args.map_host = saved['host_overrides']
-            if bool(args.machine) != bool(args.models):
+            if not args.stint_home and bool(args.machine) != bool(args.models):
                 parser.error('Pass both configuration files, or omit them to reuse the state')
-            if args.machine and routes(json.loads(args.machine.read_text()), json.loads(args.models.read_text())) != [tuple(pair) for pair in endpoints]:
-                parser.error('Supplied endpoints differ from this disk; use its original configuration')
-        options, config = network(endpoints, args.map_host)
-        if args.web_address:
-            config = config.replace('channel ethernet', 'channel listener\nchannel ethernet')
-            config = config.replace('@connect=native/connect', '@listener=native/listen @connect=native/connect')
-            config = config.replace('native oscar-webb3-machine', 'native oscar-system-web @listener=network-tcp\nnative oscar-webb3-machine')
+            if args.machine:
+                supplied = routes(json.loads(args.machine.read_text()), seed_models(args.models))
+                if supplied != [tuple(pair) for pair in endpoints]:
+                    parser.error('Supplied endpoints differ from this disk; use its original configuration')
+        options, config = machine_network(state, endpoints, args.map_host, args.stint_home, args.web_address)
         OUT.mkdir(parents=True, exist_ok=True)
         with (OUT / '.build-lock').open('a') as build_lock:
             # Builds for distinct machines also use a shared staged Stint source.
@@ -247,9 +281,16 @@ def main():
                 subprocess.run([sys.executable, SDK / 'build.py', SDK / 'trash-sh/Cargo.toml'], check=True)
                 subprocess.run([sys.executable, HERE / 'machine/build.py'], check=True)
             image = stage(config, args.no_build, bool(args.web_address))
+            if args.stint_home and args.models:
+                providers.save_legacy_models(state, args.models)
+            if first or args.stint_home:
+                routing = {'endpoints': endpoints, 'host_overrides': args.map_host}
+                if args.stint_home:
+                    routing['stint_home'] = str(args.stint_home.resolve())
+                pending = settings.with_suffix('.tmp')
+                pending.write_text(json.dumps(routing) + '\n')
+                pending.replace(settings)
             if first:
-                # Writing the nonsecret routing sidecar first allows a safe retry after interruption.
-                settings.write_text(json.dumps({'endpoints': endpoints, 'host_overrides': args.map_host}) + '\n')
                 create_disk(disk, args, ca_name)
         log = args.log or state / f'console-{time.time_ns()}.log'
         devices = ['-device', 'qemu-xhci,id=xhci', '-drive',

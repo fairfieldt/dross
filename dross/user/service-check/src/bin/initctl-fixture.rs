@@ -28,13 +28,14 @@ fn main(boot: Handle) -> i32 {
             sys::channel_write(b.handle("arm").unwrap(), b"fail", &[]).unwrap();
             0
         }
-        Some("prepare") => {
+        Some("bound-prepare") => {
             use dross_abi::{Error, personality::UnmountError};
             let system = b.handle("system").unwrap();
             let result = sys::system_prepare_exit_until(system, true, sys::after_ms(1500));
-            println!("shutdown fixture: first prepare returned {result:?}");
-            i32::from(result != Err(UnmountError::Transport(Error::TimedOut)))
+            println!("shutdown fixture: bound kernel prepare returned {result:?}");
+            i32::from(result != Err(UnmountError::Transport(Error::NotSupported)))
         }
+        Some("legacy-prepare") => legacy_prepare(&b),
         Some("restart") => restart(&b),
         Some("attachment") => attachment(&b),
         _ => {
@@ -45,6 +46,26 @@ fn main(boot: Handle) -> i32 {
             }
         }
     }
+}
+
+fn legacy_prepare(b: &Bootstrap) -> i32 {
+    use dross_abi::{Error, personality::UnmountError, rights, sys::PERSONALITY_REGISTER};
+    use dross_rt::bootstrap::{self, Builder};
+
+    let system = b.handle("system").unwrap();
+    let (launch, service) = sys::channel_create().unwrap();
+    let grant = sys::dup(system, rights::ALL).unwrap();
+    let seed = Builder::default().handle("service", service).handle("resource/system", grant);
+    let child = bootstrap::spawn(b.handle("unixd").unwrap(), "legacy-unixd", seed, u64::MAX).unwrap();
+    sys::raw(PERSONALITY_REGISTER, [system.0 as u64, launch.0 as u64, 0, 0, 0, 0]).unwrap();
+    sys::unix_mount(system, b.handle("fast").unwrap(), "/fast").unwrap();
+    sys::unix_mount(system, b.handle("slow").unwrap(), "/slow").unwrap();
+    let first = sys::system_prepare_exit_until(system, true, sys::after_ms(1500));
+    println!("shutdown fixture: legacy prepare returned {first:?}");
+    let second = sys::system_prepare_exit_until(system, true, sys::after_ms(5000));
+    println!("shutdown fixture: legacy retry returned {second:?}");
+    sys::process_terminate(child, 0).unwrap();
+    i32::from(first != Err(UnmountError::Transport(Error::TimedOut)) || second != Ok(()))
 }
 
 fn restart(b: &Bootstrap) -> i32 {
@@ -81,6 +102,8 @@ fn restart(b: &Bootstrap) -> i32 {
 fn attachment(b: &Bootstrap) -> i32 {
     let input = b.handle("input").expect("disk file attachment");
     let size = sys::mem_size(input).expect("disk file memory");
+    assert_eq!(sys::vm_map(input, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE),
+        Err(dross_rt::Error::AccessDenied), "disk file attachment is read-only");
     let at = sys::vm_map(input, 0, size, 0, dross_abi::vm::READ).expect("disk file mapping");
     let marker = b"native file attachment\n\0";
     assert!(size >= marker.len() as u64);

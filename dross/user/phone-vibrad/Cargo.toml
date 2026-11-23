@@ -19,12 +19,11 @@ test = false
 bench = false
 
 [features]
-native = ["dep:dross-rt", "dep:qcom-pmic", "dep:qcom-spmi"]
+native = ["dep:dross-rt", "dep:qcom-pmic"]
 
 [dependencies]
 dross-rt = { path = "../rt", optional = true }
 qcom-pmic = { path = "../qcom-pmic", optional = true }
-qcom-spmi = { path = "../../../driver/qcom-spmi", optional = true }
 
 [profile.release]
 panic = "abort"

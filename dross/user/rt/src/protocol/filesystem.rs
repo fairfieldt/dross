@@ -1,7 +1,7 @@
 //! Directory and file capabilities from a filesystem service. A directory reaches only what is below it: paths are
 //! relative, with no `..`, and none passes through or ends at a symbolic link. A narrowed directory or file can be
 //! handed to another program. Each object has one request/reply reader.
-use super::network::{NetworkError, Rpc};
+use super::rpc::{Rpc, RpcError};
 use super::schema::{PROTOCOL_FILE, PROTOCOL_FILES};
 use crate::deadline::Deadline;
 use crate::owned::{Memory, Message, OwnedHandle};
@@ -117,10 +117,10 @@ pub enum FileError {
     /// More than the caller's limit, or too little memory for it.
     TooLarge,
     /// The service couldn't be asked, or its answer made no sense.
-    Service(NetworkError),
+    Service(RpcError),
 }
-impl From<NetworkError> for FileError {
-    fn from(error: NetworkError) -> Self {
+impl From<RpcError> for FileError {
+    fn from(error: RpcError) -> Self {
         Self::Service(error)
     }
 }
@@ -198,10 +198,10 @@ impl core::fmt::Debug for Again {
 }
 
 /// Whether a call failed because the service's run has gone, so the directory can connect again.
-fn lost(error: &NetworkError) -> bool {
+fn lost(error: &RpcError) -> bool {
     match error {
-        NetworkError::NotSent(e) | NetworkError::OutcomeUnknown(e) => crate::reconnect::lost(*e),
-        NetworkError::Retired => true,
+        RpcError::NotSent(e) | RpcError::OutcomeUnknown(e) => crate::reconnect::lost(*e),
+        RpcError::Retired => true,
         _ => false,
     }
 }
@@ -248,7 +248,7 @@ impl Directory {
     ) -> Result<(Vec<u8>, Option<OwnedHandle>), FileError> {
         match self.rpc.call(ordinal, parts, None, deadline) {
             Err(error) if self.again.is_some() && lost(&error) => {
-                let unsent = matches!(error, NetworkError::NotSent(_) | NetworkError::Retired);
+                let unsent = matches!(error, RpcError::NotSent(_) | RpcError::Retired);
                 let reached = self.again.as_mut().unwrap().0.connect().map_err(|_| FileError::Service(error))?;
                 crate::sys::log("files: connected again to a new run of the service");
                 self.rpc = Rpc::new(reached.endpoint, PROTOCOL_FILES)?;

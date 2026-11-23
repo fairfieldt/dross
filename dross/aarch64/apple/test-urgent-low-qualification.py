@@ -2,17 +2,20 @@
 """CPU-only admission fixtures/CLI refusals; no device imports or hardware."""
 import copy
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 sys.dont_write_bytecode=True
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
 import urgent_low_qualification as q
+from power_checklist import BUNDLE_PROGRAMS, check_bundle
 spec=importlib.util.spec_from_file_location('pair_pack',HERE.parents[1]/'rv64/pack.py')
 packing=importlib.util.module_from_spec(spec);spec.loader.exec_module(packing)
 def elf(payload,base):
@@ -31,14 +34,20 @@ def main():
     with tempfile.TemporaryDirectory(prefix='urgent-loader-',dir=work)as directory:
         out=Path(directory);image=out/'kernel.Image';raw=out/'kernel.elf';bundle=out/'desktop.bundle';receipt=out/'qualification.json'
         # Synthetic assets only: real packet tests use unmodified pinned hashes.
-        root=b'CPU-only recovery fixture';fw=b'CPU-only firmware fixture'
+        root_data=io.BytesIO()
+        with tarfile.open(fileobj=root_data, mode='w'):
+            pass
+        root=root_data.getvalue();fw=b'CPU-only firmware fixture'
         q.ROOTFS_SHA=q.digest(root);q.FIRMWARE_SHA=q.digest(fw)
         actor=elf(b'\xc0\x03\x5f\xd6',0x1000)
         parts={n:actor for n in q.ACTORS};parts.update({'init.conf':(q.REPO/q.CONFIG).read_bytes(),'rootfs.tar':root,'tpmtfw-j413.bin':fw,'boot-epoch':b'123'})
+        for _, name, marker in BUNDLE_PROGRAMS:
+            parts[name]=elf(marker,0x1000)
+        parts[q.boot_profiles.MEMBER]=q.profiles(parts['init.conf'])
         bundle.write_bytes(packing.encode(parts.items()))
         def kernel(private):
             header=bytearray(64);header[56:60]=b'ARM\x64';struct.pack_into('<Q',header,24,10)
-            return elf(bytes(header)+q.NORMAL+(q.MARKER if private else b'')+actor,0xffffffff80200000)
+            return elf(bytes(header)+q.NORMAL+q.boot_profiles.KERNEL_MARKER+(q.MARKER if private else b'')+actor,0xffffffff80200000)
         commit=subprocess.check_output(['git','rev-parse','HEAD'],cwd=q.REPO,text=True).strip()
         value=dict(purpose=q.PURPOSE,cohort='urgent-window',features=q.FEATURES['urgent-window'],cpu_fixture=False,runtime_seconds=0,external_watchdog_seconds=60,native_high=False,source_projection_verified=True,source_commit=commit,source_hashes=q.source_hashes(commit),kernel_fingerprint={'features':json.dumps(q.FEATURES['urgent-window'])},configuration_sha256=q.CONFIG_SHA,embedded_init_sha256=q.digest(actor),modules={n:q.digest(b)for n,b in parts.items()})
         def reset(private=True):
@@ -47,10 +56,15 @@ def main():
         def check(v=None,runtime=0):
             receipt.write_text(json.dumps(value if v is None else v));return q.admit(image,bundle,receipt,raw,runtime)
         reset();good('exact private fixture',check);bad('private without optin',lambda:q.admit(image,bundle));bad('runtime feeding',lambda:check(runtime=1))
+        assert check_bundle(bundle)
         bad('missing ELF',lambda:q.admit(image,bundle,receipt,None));bad('missing bundle',lambda:q.admit(image,None,receipt,raw))
         for key,val in [('purpose','other'),('cohort','other'),('features',[]),('features',['apple-urgent-low-qualification','audit-test']),('cpu_fixture',True),('native_high',True),('external_watchdog_seconds',30),('runtime_seconds',60),('source_commit','bad'),('source_hashes',{}),('source_projection_verified',False),('configuration_sha256','0'*64),('elf_sha256','0'*64),('image_sha256','0'*64),('bundle_sha256','0'*64),('modules',{}),('embedded_init_sha256','0'*64),('kernel_fingerprint',{'features':'["audit-test"]'})]:
             v=copy.deepcopy(value);v[key]=val;bad(key+str(val),lambda v=v:check(v))
-        saved=copy.deepcopy(parts)
+        for profile in (q.boot_profiles.encode(()), q.boot_profiles.encode((q.boot_profiles.Profile.PLAYBACK,))):
+            changed={**parts,q.boot_profiles.MEMBER:profile}
+            bad('wrong SID2 profile',lambda:q.modules(packing.encode(changed.items())))
+        bad('missing SID2 profile',lambda:q.modules(packing.encode(
+            (name,data) for name,data in parts.items() if name!=q.boot_profiles.MEMBER)))
         for name,change in [('extra grants',lambda p:p.update({'init.conf':p['init.conf']+b'native extra @pci=pci\n'})),('extra actor',lambda p:p.update({'extra':actor})),('missing actor',lambda p:p.pop('apple-usbd')),('wrong firmware',lambda p:p.update({'tpmtfw-j413.bin':b'changed'})),('wrong root',lambda p:p.update({'rootfs.tar':b'changed'})),('not native',lambda p:p.update({'apple-smc':b'bad'}))]:
             changed=copy.deepcopy(parts);change(changed);bundle.write_bytes(packing.encode(changed.items()));v=copy.deepcopy(value);v['bundle_sha256']=q.sha(bundle);v['modules']={n:q.digest(b)for n,b in changed.items()};bad(name,lambda v=v:check(v))
         reset(False);bad('ordinary image under private manifest',check)

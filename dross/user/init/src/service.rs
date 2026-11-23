@@ -24,7 +24,7 @@
 //!
 //! With `%unix=1` (not passed on) the program is a Unix one, started like a `start` line: its arguments are its
 //! argv, and the line's handles and values its bootstrap. Everything above holds, except that a Unix program
-//! cannot read `service/stop` or hand anything on: a stop sends it SIGTERM (BusyBox's `kill`, through unixd) and ends
+//! cannot read `service/stop` or hand anything on: a stop sends it SIGTERM through its Unix instance and ends
 //! it if it has not gone once `%stop-ms` has passed.
 //!
 //! A root shell's `initctl stop NAME` stops a service the same way and keeps it stopped until `initctl start` or
@@ -101,15 +101,18 @@ pub fn stop_for_end() -> bool {
         // The supervisor ends the run after stop_ms; a little more for it to say so.
         let end = started + (stop_ms + 1_000) * 1_000_000;
         loop {
-            let state = TABLE.with(|table| table.get(id).map(|s| (s.state, s.last)));
+            let state = TABLE.with(|table| table.get(id).map(|s| (s.state, s.last, s.last_stop)));
             match state {
-                Some((State::PciBlocked, _)) => {
+                Some((State::PciBlocked, _, _)) => {
                     all = false;
                     break;
                 }
-                Some((State::Stopped | State::Halted, last)) => {
-                    if last == Some(0) {
+                Some((State::Stopped | State::Halted, last, stopped)) => {
+                    if stopped && last == Some(0) {
                         println!("power: {name} stopped for the session's end ({} ms, exit 0)", (sys::clock() - started) / 1_000_000);
+                    } else if !stopped {
+                        println!("power: {name} controller unavailable for shutdown (exit {last:?})");
+                        all = false;
                     } else {
                         println!("power: {name} controller stop incomplete (exit {last:?})");
                         all = false;
@@ -176,6 +179,8 @@ pub struct Status {
     pub pid: u64,
     /// The last run's exit code.
     pub last: Option<i64>,
+    /// Whether the last run was asked to stop through its service protocol.
+    last_stop: bool,
     /// Kept stopped by initctl.
     pub held: bool,
     pub stop_ms: u64,
@@ -323,7 +328,6 @@ pub struct Service {
     /// The program in the boot image, if there is one.
     pub built_in: Option<Handle>,
     pub shipped: Option<String>,
-    pub system: Option<Handle>,
     pub handles: Vec<(String, Handle)>,
     pub capsules: Vec<Capsule>,
     /// pcid's connection, given to every run as `pci`.
@@ -349,6 +353,7 @@ unsafe impl Send for Service {}
 pub struct Unix {
     pub argv: Vec<String>,
     pub personality: Option<Handle>,
+    pub admin: Option<Handle>,
 }
 impl Unix {
     fn spawn(&self, image: Handle, boot: Handle) -> sys::Result<Handle> {
@@ -361,26 +366,11 @@ impl Unix {
             None => sys::spawn_linux(image, argv, &crate::LINUX_ENV, boot),
         }
     }
-    /// Asks the run `process` to stop as a Unix program is asked: SIGTERM, which unixd delivers when the root's BusyBox
-    /// `kill` sends it (the Unix process's pid is its dross one). False if it couldn't be sent.
-    fn terminate(&self, system: Option<Handle>, process: Handle) -> bool {
-        let Ok(pid) = sys::process_info(process).map(|info| info.pid) else { return false };
-        let Some(image) = system.and_then(|system| sys::unix_image(system, "/bin/busybox").ok()) else { return false };
-        let pid = alloc::format!("{pid}");
-        let sent = self.run(image, &["kill", "-TERM", &pid], None).map(|kill| {
-            let code = sys::process_wait(kill, sys::after_ms(KILL_MS));
-            if code.is_err() {
-                let _ = sys::process_terminate(kill, -9);
-            }
-            let _ = sys::close(kill);
-            code == Ok(0)
-        });
-        let _ = sys::close(image);
-        sent.unwrap_or(false)
+    /// Ask this Unix instance to deliver SIGTERM to the current run.
+    fn terminate(&self, process: Handle) -> bool {
+        self.admin.is_some_and(|admin| dross_rt::unix_admin::terminate(admin, process).is_ok())
     }
 }
-/// How long BusyBox's `kill` has to send a Unix service its SIGTERM.
-const KILL_MS: u64 = 2_000;
 
 /// This machine's ELF e_machine.
 #[cfg(target_arch = "aarch64")]
@@ -399,12 +389,13 @@ impl Service {
         use sha2::Digest;
         let path = self.shipped.as_deref()?;
         let mut source = if self.unix.is_some() {
-            crate::files::Source::Legacy(self.system, path)
+            crate::files::Source::Unix(path)
         } else {
-            crate::files::Source::open(self.system, path)?
+            crate::files::Source::open(path)?
         };
         let image = source.image()?;
-        let size = image.len().filter(|&size| size != 0)?;
+        let size = image.len();
+        if size == 0 { return None; }
         let (sum, valid) = image.with_bytes(size, |bytes| {
             let sum: [u8; 32] = sha2::Sha256::digest(bytes).into();
             let valid = bytes.len() >= 20 && bytes[..6] == *b"\x7fELF\x02\x01"
@@ -518,7 +509,7 @@ impl Service {
         let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
         // A Unix program reads no `service/stop`: it gets SIGTERM, as Unix asks a service to stop.
         if let Some(unix) = &self.unix
-            && !unix.terminate(self.system, process)
+            && !unix.terminate(process)
         {
             println!("service {}: SIGTERM could not be sent", self.name);
         }
@@ -637,7 +628,7 @@ impl Service {
                     let _ = sys::close(old_stop);
                 }
             });
-            update(id, |s| (s.pid, s.last) = (0, Some(code)));
+            update(id, |s| (s.pid, s.last, s.last_stop) = (0, Some(code), ordered));
             let soon = !ordered && sys::clock() - started < SETTLE_MS * 1_000_000;
             if !soon && quiet {
                 println!("service {}: start {starts} lasted, after {} that didn't", self.name, quick - LOUD_QUICK_EXITS);
@@ -750,7 +741,7 @@ pub fn start(service: Service) -> Option<usize> {
     let pause = sys::notify_create().expect("service pause");
     let queue = sys::event_queue_create(4).ok();
     let id = TABLE.with(|table| {
-        table.push(Status { name: name.clone(), program: service.program.clone(), state: State::Waiting, starts: 0, shipped: false, pid: 0, last: None, held: false,
+        table.push(Status { name: name.clone(), program: service.program.clone(), state: State::Waiting, starts: 0, shipped: false, pid: 0, last: None, last_stop: false, held: false,
             stop_ms: service.stop_ms, end_stop: service.end_stop, order: Order::None, pause, queue });
         table.len() - 1
     });

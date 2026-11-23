@@ -2,8 +2,7 @@
 //! J413 always-on processor capsule: the AOP's ASC, mailbox and bootargs SRAM,
 //! the AOP-side ADMAC the internal microphones stream through, and one
 //! translated DMA group on the AOP DART (stream 0 the coprocessor, stream 10
-//! its ADMAC, sharing a table). Issued only when the boot's init.conf names
-//! `@hardware/apple-aop`: the microphones stay unreachable in every other boot.
+//! its ADMAC, sharing a table). Issued for the J413 AOP boot profile.
 //! Addresses: Asahi Linux t8112.dtsi (aop, aop_mbox, aop_dart, aop_admac).
 //! None of this is shared with the SIO audio path (speakers, jack).
 use crate::{
@@ -13,8 +12,6 @@ use crate::{
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use dross_abi::rights;
 
-/// Matched with or without the move marker (`@!`) init.conf uses for sole owners.
-pub const NAME: &[u8] = b"hardware/apple-aop=";
 const WINDOWS: [(&str, u64, u64); 4] = [
     ("asc", 0x2_4a40_0000, 0x4000),
     ("mailbox", 0x2_4a40_8000, 0x4000),
@@ -26,26 +23,34 @@ const DART: u64 = 0x2_4a80_8000;
 const DART_IRQ: u32 = 338;
 const STREAMS: [u32; 2] = [0, 10];
 
-fn requested() -> bool {
-    super::boot::INIT_CONFIG
-        .get()
-        .is_some_and(|c| c.windows(NAME.len()).any(|w| w == NAME))
+fn inspect(tree: &fdt::Fdt<'_>) -> Result<(), &'static str> {
+    let soc = tree.find_node("/soc").ok_or("missing soc")?;
+    if soc.property("ranges").is_none_or(|p| !p.value.is_empty())
+        || soc.property("#address-cells").map(|p| p.value) != Some(&[0, 0, 0, 2])
+        || soc.property("#size-cells").map(|p| p.value) != Some(&[0, 0, 0, 2])
+        || soc.property("status").is_some_and(|p| !matches!(p.as_str(), Some("ok" | "okay")))
+    {
+        return Err("unexpected SoC mapping");
+    }
+    // The supported hallow DT omits AOP devices. On J413 the profile supplies
+    // that fixed inventory; reject a tree that describes another use of it.
+    for (_, base, size) in WINDOWS.into_iter().chain([("dart", DART, 0x4000)]) {
+        if crate::mem::overlaps_ram(base, size) {
+            return Err("AOP registers overlap RAM");
+        }
+        if soc.children().filter_map(|n| n.reg()).flatten().any(|r| {
+            let start = r.starting_address as u64;
+            start < base + size && start.saturating_add(r.size.unwrap_or(1) as u64) > base
+        }) {
+            return Err("AOP registers overlap the SoC inventory");
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
-    if !requested() {
-        return;
-    }
-    if !tree.find_node("/").is_some_and(|n| {
-        n.compatible()
-            .is_some_and(|c| c.all().any(|s| s == "apple,j413"))
-    }) {
-        return;
-    }
-    if WINDOWS
-        .iter()
-        .any(|&(_, base, size)| crate::mem::overlaps_ram(base, size))
-    {
+    if let Err(reason) = inspect(tree) {
+        crate::println!("aop: unavailable: {reason}");
         return;
     }
     // What iBoot left: the owner refuses a running AOP, and the domain a DART with other streams enabled.
@@ -91,4 +96,5 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
         // DUPLICATE: init reads the capsule once and gives each run of the owner, a restartable service, its grants.
         rights::READ | rights::WAIT | rights::TRANSFER | rights::DUPLICATE,
     ));
+    crate::println!("aop: J413 AOP capsule issued");
 }

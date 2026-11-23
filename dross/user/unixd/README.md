@@ -92,6 +92,14 @@ A new unixd can boot on a kernel that ignored the sixth argument. An older
 unixd on a new kernel uses generic enrollment and answers clocks via forwarding.
 Ship the updated kernel and unixd together to retain accelerated clocks.
 
+Keep the clock fast path for explicitly Linux-enrolled processes. On x86 KVM,
+Go 1.27.3 resolved a prototype `__vdso_clock_gettime` via `AT_SYSINFO_EHDR`
+and ran `time.Now` in about 460 ns using the native clock. Binaries issuing
+`clock_gettime` directly still went through unixd, at a median of 3.65 us per
+call versus 0.20 us with scoped acceleration. A replacement has to cover both
+entry paths and hold up in the tailnet receive workload. Sources, commands and
+measurements are in `results/supervisor-enrollment-2268/`.
+
 A forwarded call costs a kernel entry, a switch to a worker, the work, and a switch back. Measured on the LCD Steam Deck
 with `results/deck-20261105-power/ub.c`, p50, where each sample also includes the benchmark's own clock reads:
 

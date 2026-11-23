@@ -1,5 +1,4 @@
 //! The log on the board's serial port, and on a framebuffer firmware left running if the board has one.
-pub use crate::log_ring::read_record;
 use crate::fbcon::Console;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};

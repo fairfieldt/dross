@@ -802,6 +802,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "pmi8998-battery",
+ "qcom-pmic",
 ]
 
 [[package]]
@@ -854,6 +855,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "qcom-audiod"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "qcom-audio",
+]
+
+[[package]]
 name = "qcom-geni"
 version = "0.1.0"
 dependencies = [
@@ -890,6 +899,14 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+]
+
+[[package]]
+name = "qcom-pmic"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "qcom-spmi",
 ]
 
 [[package]]
@@ -1212,8 +1229,8 @@ name = "system-pmcheck"
 version = "0.1.0"
 dependencies = [
  "deck-hdacheck",
- "dross-abi",
  "dross-rt",
+ "powerd",
 ]
 
 [[package]]

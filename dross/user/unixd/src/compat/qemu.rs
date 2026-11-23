@@ -31,8 +31,7 @@ pub fn remote_traffic() {
         let _ = dross_rt::sys::channel_write(dross_rt::Handle(channel), b"here", &[]);
     }
 }
-fn ask_powerd(endpoint: Handle, action: Action) -> Result<(), Error> {
-    sys::channel_write(endpoint, &action.encode(), &[])?;
+fn powerd_reply(endpoint: Handle) -> Result<(), Error> {
     let mut reply = [0; 2];
     if sys::channel_read(endpoint, &mut reply, &mut [], sys::after_ms(2000))? != (2, 0)
         || &reply != b"ok"
@@ -52,9 +51,10 @@ pub fn end_session(reason: &str, action: Action) -> Result<u64, crate::linux::Er
     let result = if action == Action::Bootloader || powerd.0 == 0 {
         ask_init(init, action)
     } else {
-        match ask_powerd(powerd, action) {
+        match sys::channel_write(powerd, &action.encode(), &[]) {
+            Ok(()) => powerd_reply(powerd),
             Err(Error::PeerClosed) => ask_init(init, action),
-            result => result,
+            Err(error) => Err(error),
         }
     };
     if let Err(error) = result {
