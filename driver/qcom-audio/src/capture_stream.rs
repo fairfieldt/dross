@@ -21,6 +21,8 @@ pub fn bottom_afe_config(token:u32)->Result<[u8;72]>{
  for (o,v) in [(16,0x1020cu32),(20,0x10212),(28,1),(48,48_000)]{b[o..o+4].copy_from_slice(&v.to_le_bytes())}
  b[24]=24;b[34]=16;b[38]=1;b[40]=128;Ok(p)
 }
+/// No generic port/opcode: start or stop only the qualified bottom TX interface.
+pub fn bottom_afe_run(token:u32,start:bool)->Result<[u8;24]>{let mut p=[0;24];Header::encode_command(if start{0x100e5}else{0x100e6},token,24,&mut p)?;p[20..22].copy_from_slice(&0x4001u16.to_le_bytes());Ok(p)}
 const ASM: u8 = 7;
 // Enchilada q6asmdai apps_smmu SID 0x1821. q6asm-dai.c puts its low
 // nibble above the 32-bit IOVA for *both* playback and capture buffers.

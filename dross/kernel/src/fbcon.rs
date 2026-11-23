@@ -129,7 +129,8 @@ impl Console {
     #[cfg(feature="enchilada-indicator-check")]
     pub fn mic_banner(&self, show:bool, verify:bool)->bool{
         if self.width!=1080 || self.height!=2280 || self.stride!=1080 || self.format!=PixelFormat::Bgr || claimed(){return false}
-        const TEXT:&[u8]=b"MICROPHONE GUARD TEST";
+        #[cfg(feature="enchilada-bottom-meter")]const TEXT:&[u8]=b"MICROPHONE ACTIVE";
+        #[cfg(not(feature="enchilada-bottom-meter"))]const TEXT:&[u8]=b"MICROPHONE GUARD TEST";
         let start=(1080-TEXT.len()*self.char_w)/2;
         for y in 64..128 {for x in 0..1080 {
             let glyph=if x>=start && y>=80 && y<80+self.char_h {

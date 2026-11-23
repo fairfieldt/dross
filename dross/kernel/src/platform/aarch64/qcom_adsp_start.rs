@@ -319,7 +319,7 @@ impl RunningSession{
                                     // No bus traffic, config writes or codec/IFD accesses. Only on our
                                     // exact controller, after its session's ACTIVE ack and fresh custody.
                                     custody.verify()?;irqs.watchdog_quiet()?;
-                                    #[cfg(feature="enchilada-page-check")]
+                                    #[cfg(all(feature="enchilada-page-check",not(feature="enchilada-bottom-meter")))]
                                     capture_page::qualify(&mut probe,&mut window,end,||{custody.verify_mapping_window()?;irqs.watchdog_quiet()})?;
                                     let base=crate::mem::map_mmio(0x171c0000,4096);
                                     let bank=crate::mem::map_mmio(0x171c1000,4096);
@@ -327,8 +327,8 @@ impl RunningSession{
                                     let cfg=dross_abi::io::read32(bank);let status=dross_abi::io::read32(bank+4);
                                     crate::println!("qcom-slim-power: active node={node} port={port} version={version:#x} cfg={cfg:#x} status={status:#x}");
                                     #[cfg(feature="enchilada-ngd-enumerate")]
-                                    {if version!=0x201{return Err(Error::NotSupported)}ngd_enum::census(bank,end,||{custody.verify_mapping_window()?;irqs.watchdog_quiet()})?;}
-                                    #[cfg(feature="enchilada-afe-configcheck")]
+                                    {if version!=0x201{return Err(Error::NotSupported)}let guard=||{custody.verify_mapping_window()?;irqs.watchdog_quiet()};ngd_enum::census(bank,end,&guard,#[cfg(feature="enchilada-bottom-meter")] |lease|capture_page::level(&mut probe,&mut window,end,lease,&guard))?;}
+                                    #[cfg(all(feature="enchilada-afe-configcheck",not(feature="enchilada-bottom-meter")))]
                                     {let guard=||{custody.verify_mapping_window()?;irqs.watchdog_quiet()};
                                      let token=0x21001;let pkt=qcom_audio::capture_stream::bottom_afe_config(token).map_err(audio_error)?;
                                      let status=capture_basic(&mut probe,&mut window,&pkt,end,&guard)?;

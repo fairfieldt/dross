@@ -12,6 +12,12 @@ struct Hardware<'a, S, F> {
     page: Arc<Memory>,
     guard: F,
     next: u32,
+    #[cfg(feature = "enchilada-bottom-meter")]
+    bank: &'a crate::iommu::SmmuDomain,
+    #[cfg(feature = "enchilada-bottom-meter")]
+    live_pin: Option<&'a crate::board::qcom_codec_deadline::Lease>,
+    #[cfg(feature = "enchilada-bottom-meter")]
+    measured: (u8, i8, i8),
 }
 impl<S: Shared, F: Fn() -> Result<(), Error>> Transport for Hardware<'_, S, F> {
     fn now_us(&self) -> u64 {
@@ -56,6 +62,10 @@ impl<S: Shared, F: Fn() -> Result<(), Error>> Transport for Hardware<'_, S, F> {
 }
 impl<S: Shared, F: Fn() -> Result<(), Error>> cs::Endpoint for Hardware<'_, S, F> {
     fn live(&self) -> R<()> {
+        #[cfg(feature = "enchilada-bottom-meter")]
+        if let Some(l) = self.live_pin {
+            l.check().map_err(|_| E::Poisoned)?
+        }
         (self.guard)().map_err(|_| E::Poisoned)
     }
     fn token(&mut self) -> R<u32> {
@@ -68,13 +78,46 @@ impl<S: Shared, F: Fn() -> Result<(), Error>> cs::Endpoint for Hardware<'_, S, F
         crate::dma_noncached::barrier();
         Ok(())
     }
-    fn fault(&mut self) {} // input is clamped; page never recycled even on uncertainty
+    fn fault(&mut self) {
+        #[cfg(feature = "enchilada-bottom-meter")]
+        if let Some(l) = self.live_pin {
+            l.cutoff();
+            let sealed = self.bank.seal_capture_page(&self.page).is_ok();
+            crate::println!(
+                "qcom-capture: fault cutoff, page revoked/erased={sealed}; quarantined until reboot"
+            );
+        }
+    } // input is clamped; page never recycled even on uncertainty
     fn consume(
         &mut self,
-        _: qcom_audio::capture_stream::Source,
-        _: core::ops::Range<usize>,
+        src: qcom_audio::capture_stream::Source,
+        range: core::ops::Range<usize>,
     ) -> R<()> {
-        Err(E::Unsupported)
+        #[cfg(feature = "enchilada-bottom-meter")]
+        {
+            self.live()?;
+            if self.live_pin.is_none()
+                || !matches!(src, qcom_audio::capture_stream::Source::BuiltIn)
+                || range.len() != 1920
+                || range.end > 4096
+            {
+                return Err(E::Invalid);
+            }
+            let mut period = [0; 1920];
+            let rd = self.page.read(range.start as u64, &mut period);
+            let level = qcom_audio::meter::block(&mut period)?;
+            rd.map_err(|_| E::Readback)?;
+            self.live()?;
+            self.measured.0 = self.measured.0.checked_add(1).ok_or(E::Invalid)?;
+            self.measured.1 = self.measured.1.max(level.peak_dbfs);
+            self.measured.2 = self.measured.2.max(level.rms_dbfs);
+            Ok(())
+        }
+        #[cfg(not(feature = "enchilada-bottom-meter"))]
+        {
+            let _ = (src, range);
+            Err(E::Unsupported)
+        }
     }
 }
 pub(super) fn qualify<S: Shared>(
@@ -107,6 +150,12 @@ pub(super) fn qualify<S: Shared>(
         page,
         guard,
         next: 0x22000,
+        #[cfg(feature = "enchilada-bottom-meter")]
+        bank: &bank,
+        #[cfg(feature = "enchilada-bottom-meter")]
+        live_pin: None,
+        #[cfg(feature = "enchilada-bottom-meter")]
+        measured: (0, -96, -96),
     };
     let until = (end / 1000).min(io.now_us() + 500_000);
     let mut session = cs::Session::new(&mut io, cs::Input::Bottom, until).map_err(audio_error)?;
@@ -143,5 +192,81 @@ pub(super) fn qualify<S: Shared>(
             "qcom-capture: PASS silent ASM/ADM graph opened/routed/ran/closed, WCD held in reset throughout; no READ"
         );
     }
+    Ok(())
+}
+
+#[cfg(feature = "enchilada-bottom-meter")]
+pub(super) fn level<S: Shared>(
+    probe: &mut Probe,
+    window: &mut S,
+    end: u64,
+    lease: &crate::board::qcom_codec_deadline::Lease,
+    guard: impl Fn() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let check = || {
+        lease.check()?;
+        guard()
+    };
+    check()?;
+    match crate::iommu::register_adsp_audio() {
+        Ok(_) | Err(Error::Busy) => {}
+        Err(e) => return Err(e),
+    }
+    let bank = ManuallyDrop::new(crate::iommu::SmmuDomain::new_adsp_audio()?);
+    let page = Arc::new(Memory::dma_noncached(4096)?);
+    let _pin = ManuallyDrop::new(page.clone());
+    page.write(0, &[0; 4096])?;
+    crate::dma_noncached::barrier();
+    bank.map(
+        page.clone(),
+        0,
+        4096,
+        cs::IOVA.into(),
+        dross_abi::dma::READ | dross_abi::dma::WRITE,
+    )?;
+    let config = qcom_audio::capture_stream::bottom_afe_config(0x23000).map_err(audio_error)?;
+    let start = qcom_audio::capture_stream::bottom_afe_run(0x23001, true).map_err(audio_error)?;
+    let stop = qcom_audio::capture_stream::bottom_afe_run(0x23002, false).map_err(audio_error)?;
+    for p in [config.as_slice(), start.as_slice()] {
+        let status = super::capture_basic(probe, window, p, end, &check)?;
+        if status != 0 {
+            crate::println!("qcom-capture: bottom AFE refused status={status}");
+            return Err(Error::NotSupported);
+        }
+    }
+    let mut io = Hardware {
+        probe,
+        window,
+        page,
+        guard: &check,
+        next: 0x24000,
+        bank: &bank,
+        live_pin: Some(lease),
+        measured: (0, -96, -96),
+    };
+    let until = (end / 1000).min(io.now_us() + 900_000);
+    let mut graph = cs::Session::new(&mut io, cs::Input::Bottom, until).map_err(audio_error)?;
+    graph
+        .open()
+        .and_then(|()| {
+            for _ in 0..12 {
+                graph.period()?
+            }
+            graph.close()
+        })
+        .map_err(|e| {
+            crate::println!("qcom-capture: meter graph refused {e:?}");
+            audio_error(e)
+        })?;
+    drop(graph);
+    bank.seal_capture_page(&io.page)?;
+    let (count, peak, rms) = io.measured;
+    drop(io);
+    if super::capture_basic(probe, window, &stop, end, &check)? != 0 {
+        return Err(Error::Busy);
+    }
+    crate::println!(
+        "qcom-capture: {count} bottom periods (20ms x 48k), max peak={peak} rms={rms} dBFS; erased, graph closed, AFE stopped"
+    );
     Ok(())
 }

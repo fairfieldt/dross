@@ -76,3 +76,65 @@ pub(super) fn test(pin: u64) -> Result<(), Error> {
     );
     Ok(())
 }
+
+/// One acquisition per finite boot. No producer can renew or release the
+/// comparator. A remote CPU must have read back its comparator before this
+/// returns, and reset is independently asserted even if the owner stalls.
+#[cfg(feature = "enchilada-bottom-meter")]
+pub(crate) struct Lease {
+    pin: u64,
+    due: u64,
+}
+#[cfg(feature = "enchilada-bottom-meter")]
+impl Lease {
+    pub(crate) fn arm(pin: u64) -> Result<Self, Error> {
+        if !crate::log::banner_on()
+            || io::read32(pin) != 0x201
+            || io::read32(pin + 4) & 3 != 3
+            || PAGE.compare_exchange(0, pin, AcqRel, Acquire).is_err()
+        {
+            return Err(Error::Busy);
+        }
+        let now = crate::platform::ticks();
+        let due = now + crate::time::ns_to_ticks(1_800_000_000);
+        let lease = Self { pin, due };
+        DUE.store(due, Release);
+        let me = crate::cpu::index();
+        for cpu in 0..crate::smp::online() {
+            if cpu != me {
+                crate::platform::ipi::reschedule(cpu)
+            }
+        }
+        crate::generic_timer::arm_by(due);
+        let stop = now + crate::time::ns_to_ticks(5_000_000);
+        while ARMED.load(Acquire) & !(1 << me) == 0 {
+            if crate::platform::ticks() >= stop {
+                return Err(Error::TimedOut);
+            }
+            core::hint::spin_loop()
+        }
+        lease.check()?;
+        Ok(lease)
+    }
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if !crate::log::banner_on()
+            || DUE.load(Acquire) != self.due
+            || crate::platform::ticks() >= self.due
+            || io::read32(self.pin) != 0x201
+            || io::read32(self.pin + 4) & 3 != 3
+        {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
+    }
+    pub(crate) fn cutoff(&self) {
+        io::write32(self.pin + 4, 0);
+        io::device_fence()
+    }
+}
+#[cfg(feature = "enchilada-bottom-meter")]
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.cutoff()
+    }
+}

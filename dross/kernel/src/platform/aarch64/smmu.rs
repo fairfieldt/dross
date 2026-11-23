@@ -1016,6 +1016,20 @@ impl Domain {
         }
         Ok(())
     }
+    /// Terminal revocation, *not* an unmap for reuse. Keep the bank, page,
+    /// mapping record and tables pinned. Clear only this owner's single fixed
+    /// leaf, clean it to PoC and synchronously invalidate this context's ASID
+    /// before CPU erasure. A failed sync never grants ownership to a caller.
+    #[cfg(feature="enchilada-bottom-meter")]
+    pub(crate) fn seal_capture_page(&self,page:&Arc<Memory>)->Result<(),Error>{
+        const A:u64=qcom_audio::capture_session::IOVA as u64;
+        if self.group.master!=Master::AdspAudio||self.group.scope.stream!=0x1821||self.group.scope.mask!=0{return Err(Error::AccessDenied)}
+        self.healthy()?;let state=self.state.lock();let [m]=state.mappings.as_slice()else{return Err(Error::AccessDenied)};
+        if m.iova!=A||m.len!=4096||!Arc::ptr_eq(&m._memory,page){return Err(Error::AccessDenied)}
+        let table=state.table(3,A>>21).ok_or(Error::NotFound)?;let leaf=table.entry(((A>>12)&511) as usize);
+        unsafe{leaf.write_volatile(0)};state.clean()?;self.flush_owned()?;if unsafe{leaf.read_volatile()}!=0{return Err(Error::AccessDenied)}
+        page.write(0,&[0;4096])?;crate::dma_noncached::barrier();Ok(())
+    }
     pub fn unmap(&self, iova: u64, len: u64) -> Result<(), Error> {
         if private(self.group.master) {
             // Copy engines or the ADSP may still own any mapped buffer; nothing is unmapped.

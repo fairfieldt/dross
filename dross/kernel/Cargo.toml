@@ -53,6 +53,7 @@ enchilada-afe-configcheck = ["enchilada-indicator-check"]
 enchilada-silent-channel = ["enchilada-afe-configcheck"]
 enchilada-page-check = ["enchilada-silent-channel"]
 enchilada-graph-check = ["enchilada-page-check"]
+enchilada-bottom-meter = ["enchilada-graph-check"]
 # CPU qualification only; inherits Apple-board refusal and RAM cutoff.
 memory-retirement-fixture = ["audio-cutoff-fixture"]
 pm-probe = []

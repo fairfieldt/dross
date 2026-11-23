@@ -93,11 +93,20 @@ pub(super) fn census(
     base: u64,
     end: u64,
     guard: impl Fn() -> Result<(), Error>,
+    #[cfg(feature = "enchilada-bottom-meter")] capture: impl FnOnce(
+        &crate::board::qcom_codec_deadline::Lease,
+    ) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let port = Port {
         base,
         guard,
-        until: end.min(crate::time::now_ns().saturating_add(1_000_000_000)),
+        until: end.min(crate::time::now_ns().saturating_add(
+            if cfg!(feature = "enchilada-bottom-meter") {
+                2_100_000_000
+            } else {
+                1_000_000_000
+            },
+        )),
     };
     if port.read(0)? != 0 || port.read(4)? != 0x40c || port.read(0x14)? != 0 {
         return Err(Error::Busy);
@@ -148,16 +157,26 @@ pub(super) fn census(
         &port,
         pgd.ok_or(Error::NotFound)?,
         ifd.ok_or(Error::NotFound)?,
+        #[cfg(feature = "enchilada-bottom-meter")]
+        (clamp.0, capture),
     );
     #[cfg(feature = "enchilada-codec-census")]
     {
-        #[cfg(feature = "enchilada-codec-cutoffcheck")]
+        #[cfg(all(
+            feature = "enchilada-codec-cutoffcheck",
+            not(feature = "enchilada-bottom-meter")
+        ))]
         if off.is_ok() {
             crate::board::qcom_codec_deadline::test(clamp.0)?;
         }
         clamp.assert_low()?;
         #[cfg(feature = "enchilada-indicator-check")]
         {
+            // Never hide on an ambiguous graph/port/DMA shutdown.
+            #[cfg(feature = "enchilada-bottom-meter")]
+            if off.is_err() {
+                return off;
+            }
             if !crate::log::mic_banner(false) {
                 return Err(Error::Busy);
             }
@@ -232,7 +251,15 @@ impl Drop for CodecReset {
 }
 
 #[cfg(feature = "enchilada-codec-offcheck")]
-fn offcheck<F: Fn() -> Result<(), Error>>(port: &Port<F>, pgd: u8, ifd: u8) -> Result<(), Error> {
+fn offcheck<F: Fn() -> Result<(), Error>>(
+    port: &Port<F>,
+    pgd: u8,
+    ifd: u8,
+    #[cfg(feature = "enchilada-bottom-meter")] live: (
+        u64,
+        impl FnOnce(&crate::board::qcom_codec_deadline::Lease) -> Result<(), Error>,
+    ),
+) -> Result<(), Error> {
     // Entry is immediately after a real reset and positively matched PGD and
     // IFD address replies in this boot. No other RX/TX producer, DMA or IRQ.
     // The A6003 returns its PGD address in REPLY_VALUE (verified when an
@@ -306,7 +333,16 @@ fn offcheck<F: Fn() -> Result<(), Error>>(port: &Port<F>, pgd: u8, ifd: u8) -> R
         crate::println!("qcom-wcd: PASS clock bring-up; all 20 capture enables remain off");
         #[cfg(feature = "enchilada-silent-channel")]
         {
-            quiet_channel(port, pgd)?;
+            #[cfg(not(feature = "enchilada-bottom-meter"))]
+            quiet_channel(port, pgd, || Ok(()))?;
+            #[cfg(feature = "enchilada-bottom-meter")]
+            {
+                let (pin, stream) = live;
+                let lease = crate::board::qcom_codec_deadline::Lease::arm(pin)?;
+                bottom::run(port, pgd, ifd, &mut b.tid, &lease, || stream(&lease))?;
+                // The lease's Drop forces reset. Stop and off-check ran inside it.
+                return Ok(());
+            }
             crate::println!(
                 "qcom-slim-channel: post-remove cfg={:#x} status={:#x} irq={:#x} next_tid={}",
                 port.read(0)?,
@@ -410,7 +446,11 @@ fn quiet_clock<F: Fn() -> Result<(), Error>>(
 /// qcom-ngd-ctrl.c root=24576000/8, superfreq=4000, 48k/4k=3*2^2.
 /// No interface port/ADC/decimator is enabled and no AFE or ASM is started.
 #[cfg(feature = "enchilada-silent-channel")]
-fn quiet_channel<F: Fn() -> Result<(), Error>>(port: &Port<F>, pgd: u8) -> Result<(), Error> {
+fn quiet_channel<F: Fn() -> Result<(), Error>>(
+    port: &Port<F>,
+    pgd: u8,
+    run: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
     let xfer = |frame: &[u8], tid: u8| -> Result<(), Error> {
         port.send(frame)?;
         let (r, n) = port.receive()?;
@@ -438,6 +478,7 @@ fn quiet_channel<F: Fn() -> Result<(), Error>>(port: &Port<F>, pgd: u8) -> Resul
     xfer(&[0x47, 0x2c, 0xff, pgd, 0, 128, 240], 240)?;
     xfer(&[0x49, 0x21, 0xff, pgd, 0x24, 0x20, 0x83, 241, 128], 241)?;
     xfer(&[0x45, 0x24, 0xff, 242, pgd], 242)?;
+    run()?;
     xfer(&[0x46, 0x23, 0xff, 0x80 | (pgd & 31), 243, 128], 243)?;
     xfer(&[0x45, 0x24, 0xff, 244, pgd], 244)?;
     xfer(&[0x46, 0x2e, 0xff, pgd, 0, 245], 245)?;
@@ -446,3 +487,7 @@ fn quiet_channel<F: Fn() -> Result<(), Error>>(port: &Port<F>, pgd: u8) -> Resul
     );
     Ok(())
 }
+
+#[cfg(feature = "enchilada-bottom-meter")]
+#[path = "qcom_bottom_live.rs"]
+mod bottom;
