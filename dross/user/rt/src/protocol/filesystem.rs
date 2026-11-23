@@ -720,6 +720,27 @@ impl File {
         )
     }
 
+    /// Fills `out` from `offset`, using one deadline across the whole read.
+    /// EOF before the requested count or a reply larger than requested is an error.
+    pub fn read_exact_at(
+        &mut self,
+        mut offset: u64,
+        mut out: &mut [u8],
+        deadline: Deadline,
+    ) -> Result<(), FileError> {
+        while !out.is_empty() {
+            let count = out.len().min(MAX_TRANSFER);
+            let piece = self.read(offset, count, deadline)?;
+            if piece.is_empty() || piece.len() > count {
+                return Err(FileError::Failed);
+            }
+            out[..piece.len()].copy_from_slice(&piece);
+            offset = offset.checked_add(piece.len() as u64).ok_or(FileError::Invalid)?;
+            out = &mut out[piece.len()..];
+        }
+        Ok(())
+    }
+
     /// The whole file, which must be no more than `maximum` bytes.
     pub fn read_to_end(
         &mut self,
