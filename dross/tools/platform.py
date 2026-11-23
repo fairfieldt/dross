@@ -206,6 +206,7 @@ def build_here(name, sha):
     lock = (out.parent/'.lock').open('w')
     fcntl.flock(lock, fcntl.LOCK_EX)
     jobs = str(b['jobs'])
+    os.environ['DROSS_INPUT_STORE'] = b['input_store']
     env = {k: v for k, v in os.environ.items() if k not in ('CARGO_TARGET_DIR', 'RUSTUP_TOOLCHAIN')}
     env.update(CARGO_BUILD_JOBS=jobs, CMAKE_BUILD_PARALLEL_LEVEL=jobs, GOMAXPROCS=jobs, MAKEFLAGS='-j'+jobs,
                DROSS_SOURCE_SHA=sha, DROSS_BUILD_SHA=sha, DROSS_INPUT_STORE=b['input_store'], **t.get('env', {}))
