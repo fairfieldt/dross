@@ -101,11 +101,14 @@ pub fn stop_for_end() -> bool {
         // The supervisor ends the run after stop_ms; a little more for it to say so.
         let end = started + (stop_ms + 1_000) * 1_000_000;
         loop {
-            let state = TABLE.with(|table| table.get(id).map(|s| (s.state, s.last)));
+            let state = TABLE.with(|table| table.get(id).map(|s| (s.state, s.last, s.last_stop)));
             match state {
-                Some((State::Stopped | State::Halted, last)) => {
-                    if last == Some(0) {
+                Some((State::Stopped | State::Halted, last, stopped)) => {
+                    if stopped && last == Some(0) {
                         println!("power: {name} stopped for the session's end ({} ms, exit 0)", (sys::clock() - started) / 1_000_000);
+                    } else if !stopped {
+                        println!("power: {name} controller unavailable for shutdown (exit {last:?})");
+                        all = false;
                     } else {
                         println!("power: {name} controller stop incomplete (exit {last:?})");
                         all = false;
@@ -170,6 +173,8 @@ pub struct Status {
     pub pid: u64,
     /// The last run's exit code.
     pub last: Option<i64>,
+    /// Whether the last run was asked to stop through its service protocol.
+    last_stop: bool,
     /// Kept stopped by initctl.
     pub held: bool,
     pub stop_ms: u64,
@@ -637,7 +642,7 @@ impl Service {
                     let _ = sys::close(old_stop);
                 }
             });
-            update(id, |s| (s.pid, s.last) = (0, Some(code)));
+            update(id, |s| (s.pid, s.last, s.last_stop) = (0, Some(code), ordered));
             let soon = !ordered && sys::clock() - started < SETTLE_MS * 1_000_000;
             if !soon && quiet {
                 println!("service {}: start {starts} lasted, after {} that didn't", self.name, quick - LOUD_QUICK_EXITS);
@@ -720,7 +725,7 @@ pub fn start(service: Service) -> Option<usize> {
     let pause = sys::notify_create().expect("service pause");
     let queue = sys::event_queue_create(4).ok();
     let id = TABLE.with(|table| {
-        table.push(Status { name: name.clone(), program: service.program.clone(), state: State::Waiting, starts: 0, shipped: false, pid: 0, last: None, held: false,
+        table.push(Status { name: name.clone(), program: service.program.clone(), state: State::Waiting, starts: 0, shipped: false, pid: 0, last: None, last_stop: false, held: false,
             stop_ms: service.stop_ms, end_stop: service.end_stop, order: Order::None, pause, queue });
         table.len() - 1
     });

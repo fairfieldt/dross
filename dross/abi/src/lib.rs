@@ -5,6 +5,7 @@
 //! integers private to a process, each carrying rights. Handle 0 is never valid.
 #![no_std]
 pub mod personality;
+pub mod storage_shutdown;
 pub mod pm;
 pub mod task;
 pub mod io;

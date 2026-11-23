@@ -210,9 +210,8 @@ event, wake/sleep policy, automatic close action or public UI. See
 
 `reboot CHANNEL` or `poweroff CHANNEL` in init.conf names the channel whose other
 end powerd holds as `system`. When the session ends, init drains graphics (an
-AGX owner stays running until reset), finishes the disks with
-`sys::system_prepare_exit_until` (SYSTEM_EXIT with prepare 1: Unix
-unmount and log flush), waits for the configured storage controllers, and
+AGX owner stays running until reset), drains the configured native filesystem
+participants and any Unix mounts, waits for the configured storage controllers, and
 sends one 32-byte `PSRQ` (restart) or `PSOQ`
 (power-off) request. powerd sends `SRQ1` or `SOQ1` on its `smc-system` route to
 the SMC owner's `restart` endpoint, which runs Linux macsmc-reboot's sequence:

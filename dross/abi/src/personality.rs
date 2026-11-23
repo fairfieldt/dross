@@ -151,7 +151,7 @@ pub const PUBLISH: u64 = u64::MAX - 7;
 /// status reply is used for the legacy request (deadline zero). Otherwise the
 /// reply is status followed by the signed fsd error, zero for other failures.
 pub const UNMOUNT: u64 = u64::MAX - 8;
-pub const UNMOUNT_NS: u64 = 20_000_000_000;
+pub use crate::storage_shutdown::DRAIN_NS as UNMOUNT_NS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnmountError {
