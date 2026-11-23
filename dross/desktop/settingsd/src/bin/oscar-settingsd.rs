@@ -180,6 +180,7 @@ impl Native {
 impl Owners for Native {
     fn present(&self, key: &Key) -> bool {
         match key.owner {
+            Owner::Launcher => true,
             Owner::Window => self.window.is_some(),
             Owner::Audio => self.volume.is_some(),
             Owner::Wifi => self.wifi.is_some(),
@@ -189,6 +190,7 @@ impl Owners for Native {
     }
     fn apply(&mut self, key: &'static Key, values: &Keeper) -> bool {
         let done = match key.owner {
+            Owner::Launcher => true,
             Owner::Window => self.window(key.name, &values.value(key)),
             Owner::Audio => self.volume(values),
             Owner::Wifi => {

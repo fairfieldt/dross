@@ -5,6 +5,7 @@
 extern crate alloc;
 
 pub mod keys;
+pub mod documents;
 pub mod service;
 pub mod store;
 pub mod wire;

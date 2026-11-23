@@ -729,3 +729,39 @@ fn the_phone_check_finds_bluetooth_where_it_taps() {
     assert_eq!(middle(find(&mut ui, Role::Button, "Turn Off").rect), 154);
     assert_eq!(middle(find(&mut ui, Role::Button, "Search for Devices").rect), 206);
 }
+
+#[test]
+fn apps_uses_the_installed_catalog_and_remembers_a_default_editor() {
+    let (mut ui, mut settings,mut store)=everything(720,600);
+    let entries = ["oscar-notepad\tNotepad\tfiles", "oscar-scrawl\tScrawl\tfiles",
+        "oscar-gps\tGPS\tlocation", "oscar-camera-view\tCamera\tcamera\tfolder:Pictures"]
+        .into_iter().filter_map(oscar_settings::pages::apps::Entry::parse).collect();
+    settings.set_catalog(&mut ui,entries);
+    choose(&mut ui,&mut settings,"Apps");
+    assert_eq!(find(&mut ui,Role::Select,"Text files").value,"Notepad");
+    assert!(!shown(&mut ui).iter().any(|i|i.role==Role::Select && i.name=="Pictures"));
+    let asked = act(&mut ui,&mut settings,Role::Select,"Text files",Action::Choose(1));
+    assert_eq!(asked,[Request::Set("open-text".into(),"oscar-scrawl".into())]);
+    carry(&mut ui,&mut settings,&mut store,&asked[0]);
+    assert_eq!(find(&mut ui,Role::Select,"Text files").value,"Scrawl");
+    assert_eq!(store.handle(Authority::Change,&Message::request(op::GET,2,"open-text")).body,"oscar-scrawl");
+    assert!(words(&mut ui).iter().any(|word|word=="Camera"));
+}
+
+#[test]
+fn an_app_permission_switch_waits_for_the_persisted_decision() {
+    let (mut ui, mut settings, _) = everything(720, 480);
+    let app = oscar_settings::pages::apps::Entry::parse("maps\tMaps\tlocation").unwrap();
+    settings.allow_app_permissions();
+    settings.set_catalog(&mut ui, vec![app]);
+    settings.show_grants(&mut ui, Some(&[]));
+    settings.open(&mut ui, Page::Apps);
+    assert!(find(&mut ui, Role::Checkbox, "Location").state.checked);
+    let line = String::from("app maps location deny");
+    let toggle = |ui: &mut Ui<Headless>, settings: &mut Settings| act(ui, settings, Role::Checkbox, "Location", Action::Activate);
+    assert_eq!(toggle(&mut ui, &mut settings), [Request::SetAppAccess { deny_line: line.clone(), allow: false }]);
+    assert!(find(&mut ui, Role::Checkbox, "Location").state.checked);
+    settings.show_grants(&mut ui, Some(core::slice::from_ref(&line)));
+    assert!(!find(&mut ui, Role::Checkbox, "Location").state.checked);
+    assert_eq!(toggle(&mut ui, &mut settings), [Request::SetAppAccess { deny_line: line, allow: true }]);
+}

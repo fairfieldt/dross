@@ -76,11 +76,12 @@ pub enum Page {
     Pointer,
     DateTime,
     Accessibility,
+    Apps,
     Permissions,
     About,
     All,
 }
-pub const PAGES: [Page; 11] = [
+pub const PAGES: [Page; 12] = [
     Page::Wifi,
     Page::Bluetooth,
     Page::Sound,
@@ -89,6 +90,7 @@ pub const PAGES: [Page; 11] = [
     Page::Pointer,
     Page::DateTime,
     Page::Accessibility,
+    Page::Apps,
     Page::Permissions,
     Page::About,
     Page::All,
@@ -105,6 +107,7 @@ impl Page {
             Page::Pointer => "pointer",
             Page::DateTime => "date-time",
             Page::Accessibility => "accessibility",
+            Page::Apps => "apps",
             Page::Permissions => "permissions",
             Page::About => "about",
             Page::All => "all",
@@ -120,6 +123,7 @@ impl Page {
             Page::Pointer => m::page_pointer(),
             Page::DateTime => m::page_date_time(),
             Page::Accessibility => m::page_accessibility(),
+            Page::Apps => m::page_apps(),
             Page::Permissions => m::page_permissions(),
             Page::About => m::page_about(),
             Page::All => m::page_all(),
@@ -134,6 +138,7 @@ impl Page {
             "pointer-speed" | "natural-scroll" => Page::Pointer,
             "text-size" | "strong-focus" => Page::Accessibility,
             "timezone" | "clock" => Page::DateTime,
+            "open-text" | "open-markdown" | "open-images" | "open-audio" | "open-video" => Page::Apps,
             "wifi" => Page::Wifi,
             _ => Page::All,
         }
@@ -154,6 +159,7 @@ impl Page {
 
 /// What a key's control is called on its page, for `Couldn't change {name}.`
 pub fn label_of(key: &str) -> Option<Msg> {
+    if let Some(label) = pages::apps::label(key) { return Some(label); }
     Some(match key {
         "volume" => oscar_panels::m::volume_level(),
         "mute" => oscar_panels::m::volume_mute(),
@@ -210,6 +216,7 @@ pub struct Settings {
     pointer: Pointer,
     date_time: DateTime,
     accessibility: Accessibility,
+    apps: pages::apps::Apps,
     permissions: Permissions,
     about: About,
     all: AllSettings,
@@ -272,6 +279,8 @@ impl Settings {
         let date_time = DateTime::build(ui, stack);
         built(Page::Accessibility);
         let accessibility = Accessibility::build(ui, stack);
+        built(Page::Apps);
+        let apps=pages::apps::Apps::build(ui,stack);
         built(Page::Permissions);
         let permissions = Permissions::build(ui, stack);
         built(Page::About);
@@ -301,6 +310,7 @@ impl Settings {
             pointer,
             date_time,
             accessibility,
+            apps,
             permissions,
             about,
             all,
@@ -323,6 +333,12 @@ impl Settings {
         settings
     }
 
+    pub fn set_catalog<B: Backend>(&mut self, ui: &mut Ui<B>, entries: Vec<pages::apps::Entry>) {
+        self.apps.catalog(ui, entries);
+        self.apps.show(ui, &self.known);
+        self.show_list(ui);
+    }
+
     /// The pages listed, in order.
     pub fn listed(&self) -> Vec<Page> {
         PAGES.into_iter().filter(|page| self.is_listed(*page)).collect()
@@ -335,6 +351,7 @@ impl Settings {
             Page::Sound | Page::Display | Page::Accessibility => self.settings && has(page),
             // Until settingsd has answered, the window server's pages are assumed: it is always there.
             Page::Keyboard | Page::Pointer | Page::DateTime => self.settings && (!self.answered || has(page)),
+            Page::Apps => self.apps.present(),
             Page::Permissions | Page::All => self.settings,
             Page::About => true,
         }
@@ -380,7 +397,7 @@ impl Settings {
         // Narrow, a form's labels go above their controls.
         let columns = if narrow { 1 } else { 2 };
         let [brightness, times] = self.display.forms();
-        for form in [brightness, times, self.keyboard.form, self.pointer.form, self.accessibility.form, self.about.form] {
+        for form in [brightness, times, self.keyboard.form, self.pointer.form, self.accessibility.form, self.apps.grid, self.about.form] {
             ui.update(form, |grid, cx| grid.set_columns(cx, columns));
         }
         ui.set_visible(self.nav, !narrow || !self.open);
@@ -438,6 +455,7 @@ impl Settings {
             Page::Pointer => self.pointer.targets(),
             Page::DateTime => self.date_time.targets(),
             Page::Accessibility => self.accessibility.targets(),
+            Page::Apps => self.apps.targets(),
             Page::About => self.about.targets(),
             _ => Vec::new(),
         }
@@ -453,6 +471,7 @@ impl Settings {
             Page::Pointer => &self.pointer.frame,
             Page::DateTime => &self.date_time.frame,
             Page::Accessibility => &self.accessibility.frame,
+            Page::Apps => &self.apps.frame,
             Page::Permissions => &self.permissions.frame,
             Page::About => &self.about.frame,
             Page::All => &self.all.frame,
@@ -466,6 +485,7 @@ impl Settings {
             self.sound.show(ui, known);
             self.display.show(ui, known);
             self.keyboard.show(ui, known);
+            self.apps.show(ui,known);
             self.accessibility.show(ui, known);
             self.pointer.show(ui, known);
             self.date_time.show(ui, known);
@@ -652,6 +672,7 @@ impl Settings {
             (Page::Pointer, self.pointer.handle(ui, event)),
             (Page::DateTime, self.date_time.handle(ui, event)),
             (Page::Accessibility, self.accessibility.handle(ui, event)),
+            (Page::Apps, self.apps.handle(ui,event)),
             (Page::Permissions, self.permissions.handle(ui, event)),
             (Page::All, self.all.handle(ui, event)),
         ]

@@ -1,6 +1,7 @@
 //! The pages, one file each. Every page is a `Frame`: its name, a line for what went wrong, and its body.
 pub mod accessibility;
 pub mod about;
+pub mod apps;
 pub mod all_settings;
 pub mod bluetooth;
 pub mod date_time;

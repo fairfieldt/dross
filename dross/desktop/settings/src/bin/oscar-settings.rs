@@ -243,6 +243,8 @@ fn main(bootstrap: Handle) -> i32 {
     let _ = ui.set_resizable(LEAST_WIDTH, LEAST_HEIGHT);
     let given = Given { wifi: wifi_operations, bluetooth: given_bluetooth, settings: view.is_some(), machine: machine(&b) };
     let mut app = Settings::build(&mut ui, given, width);
+    let catalog = b.values.iter().filter(|(k, _)| k == "catalog-app").filter_map(|(_, row)| oscar_settings::pages::apps::Entry::parse(row)).collect();
+    app.set_catalog(&mut ui, catalog);
 
     // settingsd's changes wake the loop, where the window server lets its channel be watched.
     let mut watched = None;

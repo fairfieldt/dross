@@ -1217,6 +1217,9 @@ impl Desktop<'_> {
                 boot = boot.value("open-path", path);
             }
         }
+        if entry.program == "oscar-settings" {
+            boot = self.app_inventory(boot);
+        }
         if let Some(page) = &entry.settings_page { boot = boot.value("settings-page", page); }
         if native && entry.program == "oscar-files" && entry.services.contains(&FILES) {
             let (ours, theirs) = dross_rt::owned::Channel::pair()?;

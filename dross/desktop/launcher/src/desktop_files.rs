@@ -7,6 +7,45 @@ const EXT: &str = ".oscar-link";
 const MAX_ENTRIES: usize = 128;
 
 impl Desktop<'_> {
+    pub(super) fn app_inventory(
+        &self,
+        mut boot: dross_rt::bootstrap::Builder,
+    ) -> dross_rt::bootstrap::Builder {
+        for app in self.available.iter().filter(|app| !app.test) {
+            let mut items = alloc::vec![app.program.as_str(), app.name.as_str()];
+            for service in &app.services {
+                items.push(if *service == SOURCE {
+                    "source"
+                } else {
+                    service.0
+                });
+            }
+            if app.gpu {
+                items.push("gpu");
+            }
+            if app.audio {
+                items.push("audio");
+            }
+            if app.picker {
+                items.push("picker");
+            }
+            if app.helper.is_some() {
+                items.push("linux");
+            }
+            if app.program == "oscar-browser-window" {
+                items.push("network");
+            }
+            let folder;
+            if let Some(name) = &app.folder {
+                folder = format!("folder:{name}");
+                items.push(&folder);
+            }
+            if items.iter().all(|item| !item.chars().any(char::is_control)) {
+                boot = boot.value("catalog-app", &items.join("\t"));
+            }
+        }
+        boot
+    }
     fn home_directory(&mut self, until: Deadline) -> Option<Directory> {
         let connection = self
             .services
@@ -148,18 +187,40 @@ impl Desktop<'_> {
                 _ => Err(Error::InvalidArgs),
             };
         }
-        let ext = leaf(path)
-            .rsplit_once('.')
-            .map_or(String::new(), |(_, ext)| ext.to_ascii_lowercase());
+        let preferred;
         let program = if info.is_directory() {
             "oscar-files"
         } else {
-            match ext.as_str() {
-                "png" | "jpg" | "jpeg" | "wav" | "avi" => "oscar-media",
-                "md" => "oscar-scrawl",
-                "" | "txt" | "log" | "csv" | "json" | "toml" | "rs" | "py" | "sh" | "html"
-                | "css" | "xml" | "yaml" | "yml" | "ini" | "conf" => "oscar-notepad",
-                _ => return Err(Error::NotSupported),
+            let key = oscar_settingsd::documents::for_path(path).ok_or(Error::NotSupported)?;
+            let until = Deadline::from_now(Duration::from_millis(500));
+            preferred = self
+                .services
+                .as_mut()
+                .and_then(|s| {
+                    s.connect(SETTINGS.1, SETTINGS.2, ENDPOINT_RIGHTS, until)
+                        .ok()
+                })
+                .and_then(|c| {
+                    oscar_settingsd::client::Client::new(c.endpoint)
+                        .get(key.name, until)
+                        .ok()
+                });
+            let selected = preferred.as_deref().unwrap_or(key.default);
+            let oscar_settingsd::keys::Kind::Choice(allowed) = key.kind else {
+                return Err(Error::InvalidArgs);
+            };
+            let candidate = |name: &str| {
+                allowed.contains(&name)
+                    && self.available.iter().any(|a| !a.test && a.program == name)
+            };
+            if candidate(selected) {
+                selected
+            } else {
+                allowed
+                    .iter()
+                    .copied()
+                    .find(|name| candidate(name))
+                    .ok_or(Error::NotFound)?
             }
         };
         let mut app = self
