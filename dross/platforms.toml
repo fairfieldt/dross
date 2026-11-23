@@ -25,7 +25,9 @@ description = "HiFive Unmatched (Five): Radeon Cedar desktop, booted into RAM ov
 image = "five"
 browser = "riscv64"
 quake = true
-six_tools = true
+# The RV64 developer tools (rv64/TOOLS.md) no longer fit: with them the bundle passes the 1 GiB RAM loader limit
+# (1.16 GB at 7e1bb3d76). Five builds the default editor-only desktop until they move to the NVMe or the limit rises.
+six_tools = false
 env = { DROSS_LINUX_ARCH = "riscv64", CC_riscv64gc_unknown_none_elf = "/usr/bin/clang", AR_riscv64gc_unknown_none_elf = "/usr/bin/llvm-ar" }
 install = "none"        # boots from RAM each time: nothing to write to the board
 run = "five-desktop"    # stability/five_desktop.py: gpuq lease, boot, READY, held until stop
