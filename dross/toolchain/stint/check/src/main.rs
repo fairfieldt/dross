@@ -180,7 +180,35 @@ fn main() {
     }
     let log = fs::read_to_string("/session/jobs/1.log").unwrap();
     assert!(log.contains("stint 0.1.2"), "{log}");
+    let shell = r#"printf '%s\n' Oscar shell | tail -1 >/shell-result && cat /shell-result && /bin/stint --version; exit 7"#;
+    client.request(job(4, &["/bin/sh", "-c", shell]));
+    let end = Instant::now() + Duration::from_secs(6);
+    loop {
+        let reply = client.request(json!({"id":43,"req":"status"}));
+        let status = reply["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["job"] == 4)
+            .unwrap();
+        if status["state"] == "exited" {
+            let log = fs::read_to_string("/session/jobs/4.log").unwrap();
+            assert_eq!(status["exit"], 7, "{log}");
+            assert!(
+                log.contains("shell") && log.contains("stint 0.1.2"),
+                "{log}"
+            );
+            assert_eq!(fs::read("/shell-result").unwrap(), b"shell\n");
+            break;
+        }
+        assert!(Instant::now() < end, "shell job timed out: {status}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    println!(
+        "stint-check: native shell pipeline, redirection, external command and exit status passed"
+    );
     client.request(job(2, &["/bin/stint-check", "parent"]));
+    let end = Instant::now() + Duration::from_secs(5);
     while !fs::exists("/started").unwrap() {
         assert!(Instant::now() < end);
         std::thread::sleep(Duration::from_millis(10));
