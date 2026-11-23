@@ -1,0 +1,10 @@
+title = {{Maps}}
+zoom_in = {{Zoom in}}
+zoom_out = {{Zoom out}}
+retry = {{Retry}}
+loading = {{Loading map…}}
+unavailable = {{Couldn’t load map tiles.}}
+no_storage = {{Maps needs storage to cache tiles.}}
+no_network = {{Map unavailable offline.}}
+credit = {{© OpenStreetMap contributors}}
+licence = {{openstreetmap.org/copyright}}

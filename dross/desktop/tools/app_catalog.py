@@ -411,6 +411,7 @@ NATIVE_CARGO = {
     'oscar-resourced': ['-p', 'oscar-resources', '--features', 'native', '--bin', 'oscar-resourced'],
     'oscar-file-chooser': ['-p', 'oscar-file-chooser', '--features', 'native', '--bin', 'oscar-file-chooser'],
     'oscar-native-supervisor': ['-p', 'oscar-native-supervisor', '--features', 'native', '--bin', 'oscar-native-supervisor'],
+    'oscar-maps': ['-p', 'oscar-maps', '--features', 'app', '--bin', 'oscar-maps'],
     'oscar-gps': ['-p', 'oscar-gps', '--features', 'app', '--bin', 'oscar-gps'],
     'oscar-camera-view': ['-p', 'oscar-camera-view', '--features', 'app', '--bin', 'oscar-camera-view'],
     'oscar-settings': ['-p', 'oscar-settings', '--features', 'app', '--bins'],

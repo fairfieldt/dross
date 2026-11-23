@@ -174,6 +174,9 @@ enum Framing {
 pub struct Response<T> {
     status: u16,
     status_line: String,
+    etag: Option<String>,
+    max_age: Option<u64>,
+    no_store: bool,
     stream: T,
     timeout: Duration,
     /// Received bytes not yet used, at `raw[raw_at..]`.
@@ -209,6 +212,9 @@ impl<T: Transport> Response<T> {
         Self {
             status: 0,
             status_line: String::new(),
+            etag: None,
+            max_age: None,
+            no_store: false,
             stream,
             timeout,
             raw: Vec::new(),
@@ -290,6 +296,23 @@ impl<T: Transport> Response<T> {
                 self.close |= value.eq_ignore_ascii_case("close");
                 self.keep |= value.eq_ignore_ascii_case("keep-alive");
             }
+            if name.eq_ignore_ascii_case("etag") && value.len() <= 256 && value.bytes().all(|b| (32..127).contains(&b)) {
+                self.etag = Some(value.into());
+            }
+            if name.eq_ignore_ascii_case("cache-control") {
+                for directive in value.split(',').map(str::trim) {
+                    if directive.eq_ignore_ascii_case("no-store") {
+                        self.no_store = true;
+                    } else if directive.eq_ignore_ascii_case("no-cache") {
+                        self.max_age = Some(0);
+                    } else if let Some((key, seconds)) = directive.split_once('=')
+                        && key.eq_ignore_ascii_case("max-age")
+                        && let Ok(age) = seconds.trim_matches('"').parse::<u64>()
+                    {
+                        self.max_age = Some(self.max_age.unwrap_or(age).min(age));
+                    }
+                }
+            }
             self.chunked |= name.eq_ignore_ascii_case("transfer-encoding")
                 && value.eq_ignore_ascii_case("chunked");
             if name.eq_ignore_ascii_case("content-length") {
@@ -335,6 +358,11 @@ impl<T: Transport> Response<T> {
     /// The connection, to see what it is waiting on.
     pub fn stream(&self) -> &T {
         &self.stream
+    }
+
+    /// A bounded validator and freshness lifetime for a private response cache.
+    pub fn cache_policy(&self) -> (Option<&str>, Option<u64>, bool) {
+        (self.etag.as_deref(), self.max_age, self.no_store)
     }
 
     pub fn status(&self) -> u16 {

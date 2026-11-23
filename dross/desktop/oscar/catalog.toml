@@ -129,6 +129,15 @@ runs = "native"
 size = "640x520"
 reach = ["resources"]
 
+[apps.maps]
+name = "Maps"
+program = "oscar-maps"
+runs = "native"
+size = "640x480"
+reach = ["network", "folder", "resources"]
+uses = { network = "displays previously viewed tiles", files = "cannot cache tiles" }
+data = { folder = "Maps", from = "desktop/maps/NOTICE.txt", into = "NOTICE.txt" }
+
 [apps.gps]
 name = "GPS"
 program = "oscar-gps"
@@ -295,7 +304,7 @@ provides = ["location", "files", "touch", "linux"]
 # install after the first boot from flash, puts them on the disk. What the image keeps is what reaches the shell, the
 # disk and the USB console, and the small apps. `linux-root`: the Linux root, at /disk/linux, and with it the Linux
 # programs (Terminal, Doom, Six's six-run). The network apps and Six are the largest native programs (7-10 MB each).
-disk = ["browser", "python", "linux-root", "webb3", "lichess", "rag", "six"]
+disk = ["maps", "browser", "python", "linux-root", "webb3", "lichess", "rag", "six"]
 
 
 # Quake: one engine, oscar-quake (vkQuake), on each platform's Vulkan driver module.

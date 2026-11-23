@@ -161,7 +161,7 @@ class Catalog(unittest.TestCase):
         phone = app_catalog.platform('phone')
         # The browser and the helper only it uses, Python and its terminal, the large network apps and Six, and with
         # the Linux root on the disk every Linux program; its image lists the apps but carries none of them.
-        self.assertEqual(phone.disk_programs, {'oscar-browser-window', 'oscar-native-supervisor', 'oscar-python',
+        self.assertEqual(phone.disk_programs, {'oscar-maps', 'oscar-browser-window', 'oscar-native-supervisor', 'oscar-python',
                                                'oscar-terminal', 'oscar-term', 'oscar-doom', 'six-run',
                                                'oscar-webb3', 'oscar-lichess', 'oscar-rag', 'oscar-six'})
         self.assertTrue(phone.linux_on_disk)

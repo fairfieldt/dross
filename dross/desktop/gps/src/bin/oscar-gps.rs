@@ -44,6 +44,7 @@ fn main(bootstrap: Handle) -> i32 {
     // the launcher's first connection then goes unused. Without one, a service that fails once is gone for this
     // window.
     // SAFETY: the launcher gave these handles to this program alone.
+    let reconnects = b.handle("location-view").is_some();
     let mut service = match (b.handle("location-view"), b.handle("location")) {
         (Some(view), connection) => {
             if let Some(connection) = connection {
@@ -87,29 +88,48 @@ fn main(bootstrap: Handle) -> i32 {
     let first = ask(&mut service, None);
     app.show(&mut ui, first);
     println!("gps: window open, receiver {}", if service.is_some() { "present" } else { "absent" });
+    let mut unavailable = first.is_none();
+    let mut started_here = false;
+    let mut poll_at = sys::after_ms(ASK_MS);
     loop {
         if app.closed {
-            if app.running() {
+            if started_here {
                 let _ = ask(&mut service, Some(Request::Stop));
             }
             return 0;
         }
-        let wait = if app.running() { sys::after_ms(ASK_MS) } else { u64::MAX };
-        match ui.wait(wait) {
-            Ok(Event::Timeout) => {
-                let status = ask(&mut service, None);
-                app.show(&mut ui, status);
+        // A temporarily unavailable service can come back while the button is disabled.
+        // Keep a fixed poll deadline even while input is arriving.
+        let wait = if app.running() || (reconnects && unavailable) { poll_at } else { u64::MAX };
+        if wait <= sys::clock() {
+            let status = ask(&mut service, None);
+            unavailable = status.is_none();
+            if status.is_some_and(|s| s.state == oscar_location_control::State::Off) {
+                started_here = false;
             }
+            app.show(&mut ui, status);
+            poll_at = sys::after_ms(ASK_MS);
+            continue;
+        }
+        match ui.wait(wait) {
+            Ok(Event::Timeout) => {}
             Ok(event) => {
                 if let Some(request) = app.handle(&mut ui, event) {
                     // No satellite, signal or position is logged: only that the button was used.
                     println!("gps: {}", if request == Request::Start { "start" } else { "stop" });
                     let status = ask(&mut service, Some(request));
+                    unavailable = status.is_none();
+                    if status.is_some() {
+                        started_here = request == Request::Start;
+                    }
                     app.show(&mut ui, status);
                 }
             }
             Err(e) => {
                 println!("lost the window server: {e:?}");
+                if started_here {
+                    let _ = ask(&mut service, Some(Request::Stop));
+                }
                 return 1;
             }
         }

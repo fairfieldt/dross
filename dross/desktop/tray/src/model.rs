@@ -87,3 +87,46 @@ pub fn wired(links: &Links) -> Option<Wired> {
 pub fn dotted(address: [u8; 4]) -> String {
     alloc::format!("{}.{}.{}.{}", address[0], address[1], address[2], address[3])
 }
+
+/// Compact read-only modem report. Unknown registration and readings older than two
+/// reporting intervals have no icon. A strong nearby tower alone is never service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cellular {
+    NoService,
+    Searching,
+    Registered(Option<u8>),
+}
+pub const CELLULAR_ICON: u32 = 19;
+
+pub fn cellular(bytes: &[u8], now: u64) -> Option<Cellular> {
+    if bytes.len() != 14 || &bytes[..4] != b"NAS1" { return None }
+    let at = u64::from_le_bytes(bytes[4..12].try_into().ok()?);
+    if now.checked_sub(at)? > 25_000_000_000 { return None }
+    let bars = match bytes[13] as i8 {
+        -125..=-100 => Some(1), -99..=-85 => Some(2), -84..=-70 => Some(3), -69..=-20 => Some(4),
+        _ => None,
+    };
+    match bytes[12] {
+        0 | 3 => Some(Cellular::NoService),
+        1 => Some(Cellular::Registered(bars)),
+        2 => Some(Cellular::Searching),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod cellular_tests {
+    use super::*;
+    #[test]
+    fn a_strong_tower_without_registration_is_no_service_and_stale_status_disappears() {
+        let mut report = [0; 14];
+        report[..4].copy_from_slice(b"NAS1");
+        report[4..12].copy_from_slice(&9_u64.to_le_bytes());
+        report[13] = (-60_i8) as u8;
+        assert_eq!(cellular(&report, 12), Some(Cellular::NoService));
+        report[12] = 1;
+        assert_eq!(cellular(&report, 12), Some(Cellular::Registered(Some(4))));
+        assert_eq!(cellular(&report, 26_000_000_000), None);
+        assert_eq!(cellular(&report, 8), None);
+    }
+}

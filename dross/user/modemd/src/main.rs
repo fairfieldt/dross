@@ -81,6 +81,8 @@ fn main(handle: Handle) -> i32 {
     // The QRTR endpoint's one client channel, if init gave one. Its first message is HELLO with this run's
     // generation, so a client that held ports knows they are gone.
     let qrtr = boot.handle("qrtr");
+    let mut cellular = modemd::cellular::Monitor::default();
+    let observer = boot.handle("cellular-status");
     let mut endpoint = Endpoint::new();
     let generation = service.generation(1);
     if let Some(channel) = qrtr {
@@ -92,6 +94,11 @@ fn main(handle: Handle) -> i32 {
     loop {
         server.poll(&mut controller);
         let busy = controller.backend().pump(sys::clock());
+        if let (Some(observer), Some(up)) = (observer, controller.backend().up())
+            && let Some(report) = cellular.poll(&mut up.link.protocol, sys::clock())
+        {
+            let _ = sys::channel_write(observer, &report, &[]);
+        }
         if let (Some(channel), Some(up)) = (qrtr, controller.backend().up()) {
             let ports = &mut up.link.protocol;
             while let Ok((n, _)) = sys::channel_read(channel, &mut message, &mut [], 0) {

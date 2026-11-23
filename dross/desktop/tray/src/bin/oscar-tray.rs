@@ -383,6 +383,8 @@ struct Open {
 }
 
 struct Tray {
+    cellular_status: Option<Handle>,
+    cellular_report: [u8; 14],
     tray: Handle,
     notify: Handle,
     fonts: Vec<&'static [u8]>,
@@ -503,6 +505,13 @@ impl Tray {
                 println!("tray: wired {:?}", self.wired);
             }
             self.said = said;
+        }
+        if let Some(channel) = self.cellular_status {
+            let mut report = [0; 14];
+            while let Ok((n, _)) = sys::channel_read(channel, &mut report, &mut [], 0) {
+                if n == report.len() { self.cellular_report = report; }
+            }
+            self.shown.set(self.tray, model::CELLULAR_ICON, model::cellular(&self.cellular_report, now).map(icons::cellular));
         }
         self.shown.set(self.tray, WIFI_ICON, self.wifi.as_ref().map(|status| icons::wifi(model::wifi_glyph(status))));
         self.shown.set(self.tray, BATTERY_ICON, self.battery.map(icons::battery));
@@ -681,6 +690,8 @@ fn main(bootstrap: Handle) -> i32 {
     let mut fonts: Vec<&'static [u8]> = packed_fonts(&b).into_iter().map(|(_, font)| font).collect();
     fonts.extend(b.handles.iter().filter(|(name, _)| name.starts_with("file/")).filter_map(|(_, handle)| map_font(*handle).ok()));
     let mut tray = Tray {
+        cellular_status: b.handle("cellular-status"),
+        cellular_report: [0; 14],
         tray,
         notify,
         fonts,

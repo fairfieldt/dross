@@ -199,3 +199,36 @@ pub fn microphone() -> Pixels {
     layer(&mut pixels, &live, LOW);
     pixels
 }
+
+/// Antenna and signal bars. A cross means no service; dots mean a network search.
+pub fn cellular(state: crate::model::Cellular) -> Pixels {
+    use crate::model::Cellular::*;
+    let mut pixels = [FACE; 256];
+    let mut tower = [0u16; 16];
+    rect(&mut tower, 3, 4, 1, 10);
+    rect(&mut tower, 2, 3, 3, 2);
+    rect(&mut tower, 1, 2, 1, 1);
+    rect(&mut tower, 5, 2, 1, 1);
+    layer(&mut pixels, &tower, INK);
+    match state {
+        Registered(bars) => {
+            for i in 0..4 {
+                let mut bar = [0; 16];
+                rect(&mut bar, 7 + i * 2, 11 - i * 2, 2, 3 + i * 2);
+                layer(&mut pixels, &bar, if i < bars.unwrap_or(0) as usize { INK } else { DIM });
+            }
+        }
+        NoService => {
+            let mut cross = [0; 16];
+            for i in 0..6 {
+                rect(&mut cross, 8+i, 7+i, 1, 1);
+                rect(&mut cross, 13-i, 7+i, 1, 1);
+            }
+            layer(&mut pixels, &cross, INK);
+        }
+        Searching => {
+            for x in [7,10,13] { pixels[12*16 + x] = INK; }
+        }
+    }
+    pixels
+}

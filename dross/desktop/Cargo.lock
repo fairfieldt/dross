@@ -1669,6 +1669,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-maps"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-desktop",
+ "oscar-http",
+ "oscar-image",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-resources",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-tls",
+ "oscar-ui",
+ "oscar-ui-native",
+]
+
+[[package]]
 name = "oscar-markdown"
 version = "0.1.0"
 dependencies = [

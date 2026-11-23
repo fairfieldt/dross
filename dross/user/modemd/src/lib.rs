@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod cellular;
 pub mod files;
 pub mod handoff;
 pub mod opmode;

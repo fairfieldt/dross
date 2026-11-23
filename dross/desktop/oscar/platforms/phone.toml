@@ -12,14 +12,16 @@ network-optional = true
 
 # The panel is tall and scaled 3x: the keyboard and the launcher's windows fit what is left beside the cutout.
 [touch]
-session = "%cutout={cutout}"
+session = "%cutout={cutout} %phone-lock=1"
 keyboard = "%width={keyboard_width} %screen-height={keyboard_height}"
 launcher = "%max-width={max_width} %max-height={max_height}"
 
 [base]
-channels = ["channel usbdone", "channel keys", "channel seat", "channel locadmin",
+tray = "@cellstatus=cellular-status"
+channels = ["channel cellstatus", "channel usbdone", "channel keys", "channel seat", "channel locadmin",
             "channel ethernet", "channel tcp6", "channel diskadmin", "channel diskview", "channel modemstorage",
             "channel bootslotview", "channel bootgood", "channel vibadmin", "channel modemfiles", "channel poweradmin",
+            "channel powermenu", "channel powersystem",
             "channel spmi-keys", "channel spmi-vibra", "channel spmi-battery"]
 # GPS finds location/control, which modemd registers and serves. ufsd registers the storage services: fsd's view
 # reaches the disk, phone-modemd's the modem partition (read-only) and the NV snapshot, and a root shell's the GPT survey
@@ -44,20 +46,22 @@ drivers = [
     "service phone-modemd {modem_files} @modemstorage=modem-storage @modemfiles=modem-files",
     # The modem: booted on the first location request, served from then on; a stop hands the running modem to
     # the next run (user/modemd/src/handoff.rs), after letting a start-up finish (up to 45 s) and the link settle.
-    "service modemd @locadmin=services @modemfiles=files {modem} %stop-ms=60000",
+    "service modemd @cellstatus=cellular-status @locadmin=services @modemfiles=files {modem} %stop-ms=60000",
     # The USB console and network. In normal use an init service: a stop, a crash or a shipped build restarts it on
     # the running phone, and the kernel passes its SMMU bank to the next run (DRIVER-RESTART.md). A test image's
     # console ends the boot, so there it runs once.
-    "{usb_line} dwc3d @usbdone=done @ethernet=ethernet {usb}",
+    "{usb_line} dwc3d @+usbdone=done @ethernet=ethernet {usb}",
 ]
 fsd = "%format=1 %uuid=0f5ca7d1-5c00-4d15-8000-70686f6e6521"
 # The phone's fixed link-local address on the cable; nothing is routed beyond it.
 netd = "%ip=169.254.64.2 %prefix=16 @tcp6=native/network"
 session = "%offset=$display-offset %scale=3"
+launcher = "@powermenu=power-menu"
 # SSH over the cable's IPv6 link-local address.
 late = ["native tcp6-relay @tcp6=network %port=22"]
 after-session = [
-    "service powerd @spmi-battery=spmi-battery @poweradmin=services/broker-admin",
+    # The menu and the USB console share the sending end that wakes init for its normal disk drain.
+    "service powerd @spmi-battery=spmi-battery @poweradmin=services/broker-admin @resource/system=system-reset @powersystem=system @usbdone=session @powermenu=power-menu",
     # The touchscreen's driver writes its frames to the seat itself (as hallow's apple-mtp does), after the screen is up.
     # An init service: ship.py --restart qcom-touchd replaces it on the running phone, and init starts it again if it
     # exits; each run takes the same power lease, registers, interrupt and pins and starts the sensor from reset. It

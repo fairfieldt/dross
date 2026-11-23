@@ -116,6 +116,7 @@ root and Linux programs, the browser and Python are on its disk (the catalog's `
 | Rag (`oscar-rag`) | native | native | native | native | native | native | native |
 | Python (`oscar-python`) | native | native | native | native | native | native | native |
 | Every Control (`oscar-controls`) | native | native | native | native | native | native | native |
+| Maps (`oscar-maps`) | native | native | native | native | native | native | native |
 | GPS (`oscar-gps`) | native | native | native | native | native | native | native |
 | Settings (`oscar-settings`) | native | native | native | native | native | native | native |
 | Camera (`oscar-camera-view`) | native | native | native | native | native | native | native |

@@ -1,0 +1,31 @@
+[package]
+name = "oscar-maps"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+
+[features]
+app = ["dep:dross-rt", "oscar-ui-native/native", "dep:oscar-text-native", "oscar-http/native", "oscar-tls/native", "dep:oscar-resources", "dep:oscar-image"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+oscar-desktop = { path = "../core" }
+oscar-ui-native = { path = "../ui-native", optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+dross-rt = { path = "../../user/rt", optional = true, default-features = false }
+oscar-http = { path = "../http", optional = true, default-features = false }
+oscar-tls = { path = "../tls", optional = true }
+oscar-resources = { path = "../resources", optional = true, features = ["client"] }
+oscar-image = { path = "../image", optional = true }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "oscar-maps"
+path = "src/bin/oscar-maps.rs"
+required-features = ["app"]
+test = false
+bench = false
