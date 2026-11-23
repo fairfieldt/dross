@@ -601,12 +601,12 @@ pub fn handle_fd(h: Handle) -> Result<i32> {
     syscall(n::HANDLE_FD, [h.0 as u64, 0, 0, 0, 0, 0]).map(|fd| fd as i32)
 }
 
-/// Finishes the disks (sync and unmount) without ending the run, before a platform service restarts or powers off.
+/// Legacy Unix disk prepare. Bound instances use their userspace admin endpoint.
 pub fn system_prepare_exit(system: Handle) -> Result<()> {
     syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 1, 0, 0, 0]).map(|_| ())
 }
 
-/// Wait for the legacy Unix filesystem drain, with the expected participant and deadline supplied by init.
+/// Legacy prepare with an expected participant, an absolute deadline, and the filesystem status on failure.
 pub fn system_prepare_exit_until(
     system: Handle,
     expect_unix: bool,

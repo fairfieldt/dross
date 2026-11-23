@@ -481,7 +481,7 @@ pub fn adapter(
     let deadline = crate::time::ticks_at_ns(crate::time::now_ns().saturating_add(30_000_000_000));
     // The status, and for IMAGE the file's length after it.
     let deadline = if number == wire::UNMOUNT {
-        crate::time::ticks_at_ns(args[1].saturating_add(100_000_000))
+        crate::time::ticks_at_ns(args[1].saturating_add(wire::UNMOUNT_REPLY_GRACE_NS))
     } else {
         deadline
     };
@@ -501,14 +501,17 @@ pub fn adapter_status(reply: &Message) -> Result<i64, dross_abi::Error> {
             .ok_or(dross_abi::Error::InvalidArgs)?,
     ))
 }
-/// Ask the registered Unix instance for proof of drain. An image with no Unix
-/// participant may have no endpoint at all.
+/// The old registration has no userspace admin endpoint. Bound instances are
+/// drained by their admin owner in userspace.
 pub fn unmount(required: bool, deadline: u64) -> Result<(), wire::UnmountError> {
     use dross_abi::Error;
     use wire::UnmountError::Transport;
     let Some(control) = control() else {
         return if required { Err(Transport(Error::NotFound)) } else { Ok(()) };
     };
+    if control.legacy_system.is_none() {
+        return Err(Transport(Error::NotSupported));
+    }
     let now = crate::time::now_ns();
     let deadline = if deadline == 0 {
         now.saturating_add(wire::UNMOUNT_NS)
@@ -520,20 +523,7 @@ pub fn unmount(required: bool, deadline: u64) -> Result<(), wire::UnmountError> 
     }
     let reply = control.call(wire::UNMOUNT, [0, deadline, 0, 0, 0, 0], &[], Vec::new())
         .map_err(Transport)?;
-    // An old unixd's unconditional eight-byte success cannot prove a drain.
-    if reply.bytes.len() != 16 || !reply.handles.is_empty() {
-        return Err(Transport(Error::InvalidArgs));
-    }
-    let status = adapter_status(&reply).map_err(Transport)?;
-    let filesystem_status = i64::from_le_bytes(reply.bytes[8..].try_into().unwrap());
-    match (status, filesystem_status) {
-        (0, 0) => Ok(()),
-        (status, filesystem_status) if status == Error::Io as i64 && filesystem_status < 0 => {
-            Err(wire::UnmountError::Filesystem(filesystem_status))
-        }
-        (status, 0) => Err(Transport(Error::from_status(status).unwrap_or(Error::InvalidArgs))),
-        _ => Err(Transport(Error::InvalidArgs)),
-    }
+    wire::decode_unmount_reply(&reply.bytes, reply.handles.len())
 }
 pub fn register(
     launch: Arc<ChannelEnd>,

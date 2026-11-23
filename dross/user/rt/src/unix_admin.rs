@@ -26,6 +26,24 @@ pub fn register_net(admin: Handle, service: Handle) -> Result<(), Error> {
     change_namespace(admin, wire::NET_REGISTER, service, &[])
 }
 
+/// Drain the Unix mounts belonging to this admin endpoint.
+pub fn unmount(admin: Handle, deadline: u64) -> Result<(), wire::UnmountError> {
+    use wire::UnmountError::Transport;
+    let now = sys::clock();
+    let deadline = deadline.min(now.saturating_add(wire::UNMOUNT_NS));
+    if deadline <= now {
+        return Err(Transport(Error::TimedOut));
+    }
+    let request = wire::Request { number: wire::UNMOUNT, pid: 0, tid: 0, args: [0, deadline, 0, 0, 0, 0] };
+    let (reply, receiver) = Channel::pair().map_err(Transport)?;
+    sys::channel_write(admin, &request.encode(), &[receiver.as_handle().as_raw()]).map_err(Transport)?;
+    let _ = receiver.into_raw();
+    let mut bytes = [0; 16];
+    let until = deadline.saturating_add(wire::UNMOUNT_REPLY_GRACE_NS);
+    let (n, h) = sys::channel_read(reply.as_handle().as_raw(), &mut bytes, &mut [], until).map_err(Transport)?;
+    wire::decode_unmount_reply(&bytes[..n], h)
+}
+
 /// The provider handle stays with its owner on every outcome. A deadline or
 /// lost reply after the send leaves the operation's outcome uncertain.
 fn change_namespace(admin: Handle, number: u64, service: Handle, body: &[u8]) -> Result<(), Error> {
