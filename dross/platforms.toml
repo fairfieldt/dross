@@ -18,16 +18,15 @@ jobs = 8
 files = { "id1/pak0.pak" = "35a9c55e5e5a284a159ad2a62e0e8def23d829561fe2f54eb402dbc0a9a946af" }
 
 # One table per target. image: `cargo xtask image` platform; browser: the browser's architecture; quake: pass
-# --quake-data; six_tools: fetch the pinned RV64 tools (rv64/fetch_tools.py) and pass them; args: the rest of the
+# --quake-data; ssh_key: the build's client key the image authorizes, kept beside the image; args: the rest of the
 # image command; env: the build's environment; install and run: how the image reaches the machine and starts.
 [targets.five]
-description = "HiFive Unmatched (Five): Radeon Cedar desktop, booted into RAM over the network"
+description = "HiFive Unmatched (Five): the desktop graph on the Radeon Cedar, booted into RAM over the network"
 image = "five"
 browser = "riscv64"
 quake = true
-# The RV64 developer tools (rv64/TOOLS.md) no longer fit: with them the bundle passes the 1 GiB RAM loader limit
-# (1.16 GB at 7e1bb3d76). Five builds the default editor-only desktop until they move to the NVMe or the limit rises.
-six_tools = false
+# The image authorizes this client key for root (unix/stage.py); `stop` uses it to reboot as a shell would.
+ssh_key = "unix/target/riscv64/test-client"
 env = { DROSS_LINUX_ARCH = "riscv64", CC_riscv64gc_unknown_none_elf = "/usr/bin/clang", AR_riscv64gc_unknown_none_elf = "/usr/bin/llvm-ar" }
 install = "none"        # boots from RAM each time: nothing to write to the board
 run = "five-desktop"    # stability/five_desktop.py: gpuq lease, boot, READY, held until stop

@@ -20,8 +20,8 @@ const USAGE: &str = "usage: cargo xtask build|install|run|stop|status TARGET   (
   deck     Steam Deck desktop, DIR/DROSS.EFI: deck/build-desktop.py with ARGS (--check --quake-data DIR: the GPU
            checks and Quake's timedemo)
            full named SD: -- --sd-data --boot-return-policy FILE (plus desktop inputs)
-  five     HiFive Unmatched desktop: kernel.Image and desktop.bundle. --test for the
-           bundle with a seat on the serial console; ARGS go to rv64/build-desktop.py (--six-tools DIR)
+  five     HiFive Unmatched desktop, the one desktop graph: kernel.Image and desktop.bundle from
+           rv64/build-graph.py --platform five. --quake-data DIR (pak0.pak); ARGS go to rv64/build-graph.py
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS
   phone    OnePlus 6 or 6T touch shell, DIR/image/dross-BOARD.img: phone/shell_image.py with ARGS (--stock DTB
            --mainline DTB --board-dir DIR; --probe MS for a test image, --bluetooth IMAGE)
@@ -368,27 +368,40 @@ fn x86_pi_data(b: &Build, directory: &str) -> Result<()> {
 }
 
 fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
+    // Five's desktop is the one desktop graph (rv64/build-graph.py --platform five), as every platform's.
+    if b.o.test {
+        return Err("--test is gone: Five has one desktop, the graph's; check it with stability/five_run.py options".into());
+    }
     // Mesa r600 for RISC-V, built once per tree from pinned sources (desktop/gpu/build-mesa-rv64.sh).
     let mesa = b.root.join("target/mesa-riscv64-install");
     if !mesa.join("usr/lib/libgallium-25.1.9.so").exists() {
         let dest = mesa.display().to_string();
         b.run("sh", &["desktop/gpu/build-mesa-rv64.sh", &dest], &[("DROSS_LINUX_ARCH", "riscv64")])?;
     }
+    let quake = b.o.quake_data.clone().ok_or("five needs --quake-data DIR (the folder holding pak0.pak)")?;
     b.run("python3", &["unix/build.py", "--arch", "riscv64"], &[])?;
     b.run("python3", &["linux/python/fetch-alpine.py", "--arch", "riscv64"], &[])?;
-    let (mesa, source) = (mesa.display().to_string(), b.o.source.clone());
-    let env = [("MESA", mesa.as_str()), ("DROSS_SOURCE_SHA", source.as_str()), ("DROSS_BUILD_SHA", source.as_str())];
-    let mut args = vec!["rv64/build-desktop.py".to_string()];
+    let graph = b.o.out.join("graph");
+    let (mesa, quake, source, graph_dir) =
+        (mesa.display().to_string(), quake.display().to_string(), b.o.source.clone(), graph.display().to_string());
+    let env = [("MESA", mesa.as_str()), ("QUAKE_DATA", quake.as_str()), ("DROSS_SOURCE_SHA", source.as_str()),
+               ("DROSS_BUILD_SHA", source.as_str())];
+    let mut args = vec!["rv64/build-graph.py".to_string(), "--platform".into(), "five".into(), "--out".into(),
+                        graph_dir, "--source-sha".into(), source.clone(), "--unix-ready".into()];
     args.extend(browser_args(b, "riscv64")?);
-    if b.o.test {
-        args.push("--test".into());
-    }
     args.extend(b.o.rest.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     b.run("python3", &args, &env)?;
-    let image = b.copy("target/dross-rv64-rv-desktop.Image", "kernel.Image")?;
-    let bundle = b.copy(if b.o.test { "target/rv64-gl/desktop-board-test-bundle" } else { "target/rv64-gl/desktop-bundle" }, "desktop.bundle")?;
-    Ok((json!("five-boot"), vec![image, bundle]))
+    let mut artifacts = Vec::new();
+    for name in ["kernel.Image", "desktop.bundle"] {
+        let dest = b.o.out.join(name);
+        fs::copy(graph.join(name), &dest).map_err(|e| format!("{name}: {e}"))?;
+        artifacts.push(dest);
+    }
+    for name in ["init.conf", "manifest.json"] {
+        fs::copy(graph.join(name), b.o.out.join(name)).map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok((json!("five-boot"), artifacts))
 }
 
 /// Every image carries the browser (desktop/tools/browser_input.py): --browser ELF, by default where

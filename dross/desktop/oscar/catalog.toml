@@ -242,7 +242,6 @@ reach = ["network", "resources"]
 
 # What still reads data outside the file service, and why. Each goes when its app reads its folder instead.
 [transitional]
-doom = "On five, which doesn't run the desktop graph yet, rv-desktop gives Linux Doom /freedoom1.wad in the Linux root (%iwad), not Doom/ in the user's files."
 
 # Command-line programs in the Linux root of every image whose platform provides `linux`, which tools/ship.py
 # --net-tools also sends. `builder` runs with --arch ARCH and writes under `out`; `files` maps what it writes ({arch}:
@@ -264,9 +263,8 @@ builder = "desktop/tools/build-mac-desktop.py"
 provides = ["gpu", "vulkan", "network", "files", "linux"]
 
 [platforms.five]
-ship-exception = "rv-desktop builds its graph in code and starts the launcher itself; it moves to the one desktop graph (desktop/tools/desktop_graph.py)."
 arch = "riscv64"
-builder = "rv64/build-desktop.py"
+builder = "rv64/build-graph.py"
 provides = ["gpu", "gl", "network", "files", "linux", "audio"]
 
 [platforms.aarch64]
@@ -312,9 +310,6 @@ reason = "Needs a Vulkan driver: QEMU gives programs no GPU, and the x86 image c
 
 [platforms.phone.exceptions.quake]
 reason = "Needs a Vulkan driver module, and the phone's Turnip is still linked into programs rather than a module."
-
-[platforms.five.exceptions.settingsd]
-reason = "rv-desktop builds its graph in code (user/rv-desktop), not the one desktop graph that runs settingsd."
 
 [platforms.five.exceptions.tray]
 reason = "Not yet built or run for RISC-V: its libraries (dross-rt, oscar-wifi-control, powerd and audiod, no_std) have not been compiled for riscv64."

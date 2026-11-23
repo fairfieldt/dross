@@ -18,7 +18,7 @@ import app_catalog
 
 DROSS = app_catalog.DROSS
 # Every builder that makes a desktop image, and the shared tools they use.
-BUILDERS = ['deck/build-desktop.py', 'desktop/tools/build-mac-desktop.py', 'rv64/build-desktop.py', 'aarch64/build-desktop.py',
+BUILDERS = ['deck/build-desktop.py', 'desktop/tools/build-mac-desktop.py', 'rv64/build-graph.py', 'aarch64/build-desktop.py',
             'aarch64/apple/desktop.py', 'desktop/tools/package_apps.py', 'desktop/tools/ship.py']
 
 

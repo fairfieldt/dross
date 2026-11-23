@@ -188,16 +188,6 @@ def declared_input(kind):
     return cached(kind, key, make)
 
 
-def six_tools(sha, log, env):
-    key = tree_key(sha, 'rv64/tools-riscv64.lock', 'rv64/fetch_tools.py')
-    downloads = Path(CONFIG['builder']['root'])/'cache/six-tools-downloads'
-
-    def make(out):
-        step(log, ['python3', 'rv64/fetch_tools.py', '--out', out/'tools', '--cache', downloads], env)
-
-    return cached('six-tools', key, make)/'tools'
-
-
 def build_here(name, sha):
     t = target_config(name)
     b = CONFIG['builder']
@@ -217,11 +207,13 @@ def build_here(name, sha):
     if t.get('quake'):
         command += ['--quake-data', declared_input('quake')/'id1']
     rest = list(t.get('args', []))
-    if t.get('six_tools'):
-        rest += ['--six-tools', six_tools(sha, log, env)]
     if rest:
         command += ['--', *rest]
     step(log, command, env)
+    if t.get('ssh_key'):
+        key = out/'ssh-client'
+        shutil.copyfile(DROSS/t['ssh_key'], key)
+        key.chmod(0o600)
     latest = out.parent/'latest'
     latest.unlink(missing_ok=True)
     latest.symlink_to(out.name)
@@ -281,6 +273,12 @@ def run_target(name, seconds):
     command = [sys.executable, DROSS/'stability/five_desktop.py', 'start', '--source', built['source'],
                '--kernel', directory+'/kernel.Image', '--bundle', directory+'/desktop.bundle',
                '--seconds', str(seconds), '--out', out]
+    if t.get('ssh_key'):
+        host, path = directory.split(':', 1)
+        key = out.parent/f'{out.name}.ssh-client'
+        key.write_bytes(subprocess.check_output(['ssh', host, f'cat {shlex.quote(path)}/ssh-client']))
+        key.chmod(0o600)
+        command += ['--ssh-key', key]
     run(command, cwd=DROSS/'stability')
     save(STATE/name/'session.json', {'out': str(out), 'source': built['source'], 'started_utc': stamp(),
                                       'seconds': seconds})

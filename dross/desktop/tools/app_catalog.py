@@ -680,7 +680,7 @@ def ship_problems(modules):
     return [f'ship.py: {problem}' for problem in problems]
 
 
-# What an image without a resource service adds to the launcher's grants for the browser (rv64/build-desktop.py): its
+# What an image without a resource service adds to the launcher's grants for the browser: its
 # assets, their lengths and hashes, CPU rendering, and the apps and page it opens at start.
 BROWSER_GRANT_VALUES = ('asset-bytes/', 'asset-sha256/', 'font-bytes/', 'font-sha256/', 'gpu-software', 'start',
                         'browser-url')

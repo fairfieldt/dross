@@ -33,6 +33,36 @@ for a new target rather than adding a parallel one; per-device code belongs in d
 An app may adapt its functionality and UI to the platform (screen size, touch, available services), but inside
 the same app and code base: no forks, no phone-only or desktop-only copies that drift apart.
 
+# Build, install and run: one command each, for every target
+
+Every target in `dross/platforms.toml` builds, installs and runs from any checkout with exactly these, and nothing else
+(dross/README.md, "Build, install and run"):
+
+```sh
+cargo xtask build TARGET     # the whole image, every input included, from this checkout's HEAD
+cargo xtask install TARGET   # onto the machine, where it keeps one
+cargo xtask run TARGET       # boot it under the machine's gpuq lease; returns when it is ready, and it stays up
+cargo xtask stop TARGET
+```
+
+These are not optional conveniences. They have broken silently before, four times, and each time an agent spent a
+session rediscovering how to boot a machine. The rules that keep them working:
+
+- **If one of them fails or can't do what you need, fixing it is your task.** Fix `dross/tools/platform.py`,
+  `platforms.toml` or the builder it calls, with a test, in the same branch. Never work around it with a script of your
+  own, a copy from `results/` or another agent's tree, an installed copy, or a path you found by searching.
+- **One builder per target: the current architecture's.** When a target moves to a new architecture (the one desktop
+  graph, a new boot path), the move ends with the old builder deleted and `cargo xtask build` on the new one. Two
+  builders for one target means the commands build the wrong one. Five shipped the standalone RV desktop for a week
+  after it moved to the graph: no fonts for the terminal, no powerd, no reboot.
+- **Every input comes from this tree.** Programs build from this tree (the browser and its GL provider included).
+  Downloads are pinned by SHA-256 and fetched through the input store (`dross/tools/pinned.py`), because mirrors drop
+  old versions. A file nothing can build is pinned by hash in `platforms.toml`. A build must not read another commit
+  (`git show OLDSHA:…`), another checkout or a Mac-only path.
+- **`run` checks the apps, not just a frame.** A target's ready check includes its launcher's apps starting without
+  errors. "The desktop drew" is not "it works".
+- **A new target or a new kind of image is added to `platforms.toml` and these commands in the same change.**
+
 # GPU job length
 
 amdgpu resets the GPU when one job runs or waits longer than 2 s (the `lockup_timeout` default on 7.3), so

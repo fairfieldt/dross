@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage a normal Five desktop and keep its existing controller custody until STOP."""
+"""Boot Five's desktop (the one desktop graph) and keep it, under the gpuq lease, until STOP or a normal end."""
 import argparse
 import hashlib
 import json
@@ -15,25 +15,25 @@ import controller_identity
 import run_manifest
 
 MAX_SECONDS = 20 * 60 * 60  # Leave four hours below the legacy 24-hour guard.
-READY_MARKER = 'rv-desktop: native terminal ready; serial input enabled, Ctrl-D stops'
-HALT = 'rv64: shutdown unavailable; halted (success)'
-READY_REQUIRED = [READY_MARKER, 'rv-desktop: gpud serves Cedar PASS',
-                  'rv-desktop: native terminal first frame acknowledged PASS', 'compositing through OpenGL']
-CLEANUP_REQUIRED = ['gpud stopped its rings PASS', 'GEM driver ended Ok(0)',
-    'rv-net: native controller and DMA reclamation PASS',
-    'rv-usb: HID controller halted and all DMA reclaimed PASS',
-    'files stopped, fsd Ok(0), nvmed Ok(0)', 'NVMe PCI stop Ok(())',
-    'desktop account charge 0', 'launcher: owned session children reaped PASS',
-    'rv-audio: HDA stopped, all DMA reclaimed PASS',
-    'nvmed: stopped clean=1 quiescent=1 reclaimed=1', 'Unix server stopped',
-    'compositor, terminal and surface reclamation PASS', HALT]
-FAILURES = ['panic', 'kernel fault', 'rv64: user fault', 'checks FAILED', 'halted (failure)', 'recovery hold:',
-            'u-prof build=', 'qstage build=']
-FULL_MODULES = {'init', 'gpud', 'unixd', 'unix-netd', 'serviced', 'rv-net', 'nvmed', 'fsd',
-    'rootfs.tar', 'apps.conf', 'oscar-windowd-gl', 'oscar-terminal', 'oscar-launcher',
-    'oscar-term', 'unix-terminal-bridge', 'oscar-doom',
-    'oscar-scrawl', 'oscar-notepad', 'oscar-webb3', 'oscar-chat-gui', 'oscar-controls',
-    'oscar-six', 'six-run', 'oscar-python'}
+# Five's desktop is the one desktop graph (rv64/build-graph.py --platform five). It is up when init's build line, the
+# first frame, the launcher's list and its first app (the terminal) and the data disk are all in the log, and nothing
+# failed on the way: a program without its fonts or a refused power request fails the run.
+READY_MARKER = 'launcher: lists '
+READY_REQUIRED = ['windowd: first frame on the display', READY_MARKER, 'launcher: started oscar-term', 'fsd: ext4 ready',
+                  'powerd: powerd:']
+READY_SECONDS = 120
+# A session ends through powerd, from the launcher's Restart or Shut Down or a shell's reboot (`stop` sends one over
+# SSH): init drains the graphics, finishes the disks and stops its services, then the board resets.
+END_REQUESTED = re.compile(r'powerd: (Restart|Shut ?Down|Power ?off) requested', re.I)
+END_DONE = 'init: all checks passed'
+CLEANUP_REQUIRED = ['graphics shutdown: native applications, display and GPU drained',
+                    'nvmed: stopped clean=1 quiescent=1 reclaimed=1', 'power: disks finished in ', END_DONE]
+FAILURES = ['panic', 'kernel fault', 'rv64: user fault', 'checks FAILED', 'boot failure:', 'storage drain incomplete',
+            'no fonts:', 'power request failed']
+FULL_MODULES = {'unixd', 'unix-netd', 'pcid', 'nvmed', 'usbd', 'rv-net', 'audiod', 'fsd', 'serviced', 'powerd', 'gpud',
+                'oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-settingsd', 'oscar-resourced',
+                'init.conf', 'apps.conf', 'rootfs.tar', 'launcher-programs.pack'}
+ADDRESS = re.compile(r'netd: DHCP bound (\d+\.\d+\.\d+\.\d+)/')
 
 
 def save(path, value):
@@ -61,8 +61,8 @@ def normal_bundle(bundle):
                          'sha256': hashlib.sha256(bundle[offset:offset+size]).hexdigest()}
     if not FULL_MODULES.issubset(modules):
         raise ValueError('normal full desktop modules missing: '+', '.join(sorted(FULL_MODULES-modules.keys())))
-    if any('test' in name or 'probe' in name or name == 'entropy.seed' for name in modules):
-        raise ValueError('normal desktop must be seedless and contain no test/seat/probe module')
+    if any('test' in name or 'probe' in name or 'menu-input' in name or name == 'entropy.seed' for name in modules):
+        raise ValueError('normal desktop must be seedless and contain no test, probe or input-injection module')
     return modules
 
 
@@ -86,10 +86,25 @@ def uart_text(out):
 
 
 def cleanup_problems(text):
-    problems = ['missing: '+m for m in CLEANUP_REQUIRED if m not in text]
-    if not re.search(r'launcher owned-child stop send (?:Ok\(\(\)\)|Err\(PeerClosed\)), ack Ok\(\(8, 0\)\), exit Ok\(0\)', text):
-        problems.append('missing: launcher owned-child acknowledgement and exit')
-    return problems
+    """What the log lacks of a normal end, after powerd's last end request."""
+    requests = list(END_REQUESTED.finditer(text))
+    if not requests:
+        return ['missing: powerd end request']
+    ended = text[requests[-1].start():]
+    return ['missing: '+m for m in CLEANUP_REQUIRED if m not in ended]
+
+
+def request_end(out):
+    """A shell's reboot over SSH, as a user would: powerd ends the session. The build's own client key (the image's
+    root authorized_keys) is in the session's directory as ssh-client."""
+    found = ADDRESS.findall(uart_text(out))
+    key = out.parent/'ssh-client'
+    if not found or not key.exists():
+        raise RuntimeError('cannot request a normal end: '+('no DHCP address in the log' if not found else 'no ssh-client key'))
+    command = ['ssh', '-i', str(key), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=no',
+               '-o', 'UserKnownHostsFile='+str(out.parent/'known_hosts'), 'root@'+found[-1], 'reboot']
+    result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    (out/'end-request.log').write_text(' '.join(command)+'\n'+result.stdout+result.stderr+f'exit {result.returncode}\n')
 
 
 def verify_loaded(manifest, out):
@@ -104,11 +119,17 @@ def session(console, manifest, out, state, update, interrupted, check_lease, clo
     problem = None
     try:
         loaded = verify_loaded(manifest, out)
-        text = uart_text(out)
-        required = ['rv-desktop: build '+manifest['source_commit_claimed'], *READY_REQUIRED]
-        problems = ['missing: '+m for m in required if m not in text] + [m for m in FAILURES if m in text]
-        if problems: raise RuntimeError('desktop readiness: '+'; '.join(problems))
-        if interrupted(): raise InterruptedError('stopped before readiness')
+        required = ['DROSS_SOURCE_SHA='+manifest['source_commit_claimed'], *READY_REQUIRED]
+        deadline = clock()+READY_SECONDS
+        while True:
+            text = uart_text(out)
+            failures = [m for m in FAILURES if m in text]
+            if failures: raise RuntimeError('desktop: '+'; '.join(failures))
+            missing = [m for m in required if m not in text]
+            if not missing: break
+            if clock() >= deadline: raise RuntimeError('desktop readiness: '+'; '.join('missing: '+m for m in missing))
+            if interrupted(): raise InterruptedError('stopped before readiness')
+            console.drain(1)
         if check_lease(out): raise InterruptedError('yield requested before readiness')
         update(phase='ready', status='running', ready_unix=time.time(), heartbeat_unix=time.time())
         # Immutable startup receipt; result.json continues to track custody and completion.
@@ -117,8 +138,8 @@ def session(console, manifest, out, state, update, interrupted, check_lease, clo
         while True:
             text = uart_text(out)
             failures = [m for m in FAILURES if m in text]
-            if failures: raise RuntimeError('desktop UART: '+'; '.join(failures))
-            if HALT in text: update(stop_reason='native-stop'); break
+            if failures: raise RuntimeError('desktop: '+'; '.join(failures))
+            if END_REQUESTED.search(text): update(stop_reason='native-stop'); break
             if interrupted(): update(stop_reason='explicit-stop'); break
             if clock() >= state['deadline_monotonic']: update(stop_reason='lifetime'); break
             if clock() >= next_check:
@@ -133,10 +154,10 @@ def session(console, manifest, out, state, update, interrupted, check_lease, clo
     finally:
         update(phase='normal-stop', status='stopping')
         try:
-            if HALT not in uart_text(out):
-                console.write(b'\x04')
-                console.until(HALT.encode(), 60)
-            console.drain(1)
+            if not END_REQUESTED.search(uart_text(out)):
+                request_end(out)
+            console.until(END_DONE.encode(), 120)
+            console.drain(2)
             problems = cleanup_problems(uart_text(out))
             update(teardown_problems=problems, normal_teardown_verified=not problems)
             if problems: raise RuntimeError('normal desktop teardown: '+'; '.join(problems))
@@ -195,6 +216,10 @@ def start(args):
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     save(out/'prepared.json', manifest)
     save(out/'controller.json', identity)
+    if args.ssh_key:
+        key = out/'ssh-client'
+        key.write_bytes(args.ssh_key.read_bytes())
+        key.chmod(0o600)
     command = [sys.executable, str(Path(__file__).with_name('run_prepared.py')),
                '--manifest', str(out/'prepared.json'), '--out', str(out/'run')]
     if sys.platform == 'darwin': command = ['caffeinate', '-is', *command]
@@ -227,6 +252,7 @@ def main():
     launch.add_argument('--kernel', required=True); launch.add_argument('--bundle', required=True)
     launch.add_argument('--source', required=True); launch.add_argument('--seconds', type=int, default=43200)
     launch.add_argument('--out', type=Path, required=True)
+    launch.add_argument('--ssh-key', type=Path, help="the build's SSH client key, for stop's reboot (the image's root key)")
     halt = commands.add_parser('stop'); halt.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     try:
