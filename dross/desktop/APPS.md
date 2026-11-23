@@ -134,7 +134,11 @@ root and Linux programs, Files, Media Player, Maps, the browser and Python are o
 
 Files opens folders, creates and renames items, and moves them between folders. Trash keeps each item’s original location for Restore. Files and folders placed in Desktop appear on the desktop. Select Add to Desktop to create a shortcut to a file or folder. The launcher offers the same action for programs.
 
-Files previews PNG and JPEG photos, 16-bit PCM WAV recordings and Motion JPEG AVI movies with optional PCM sound. Media Player opens these formats from the system file picker. Settings → Apps controls the preferred viewer for each document type. In Settings → Display, choose a picture and select Fit to see the whole image or Fill to cover the desktop.
+Files previews PNG and JPEG photos, 16-bit PCM WAV recordings and Motion JPEG AVI movies with optional PCM sound. Media Player opens these formats from the system file picker. In Recorder, Play opens the last saved WAV. Settings → Apps controls the preferred viewer for each document type. In Settings → Display, choose a picture and select Fit to see the whole image or Fill to cover the desktop.
+
+## Maps and GPS
+
+Maps requests the visible OpenStreetMap tiles over HTTPS and keeps them in its own folder for repeat visits. Drag to pan. Use the zoom buttons, double tap, or pinch to zoom around a point. The GPS app starts and stops the receiver and shows satellite counts, signal quality, fix status and time to first fix. The location service currently provides receiver diagnostics only. Maps does not receive device coordinates.
 
 ## Before the catalog
 

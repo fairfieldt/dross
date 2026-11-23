@@ -47,7 +47,7 @@ The launcher is the one registry. It sends its list over the private launcher ch
 
 The launcher identifies a running app by its provisioned program identity, not its changing window title. Selecting that program activates its existing window. If none exists, it creates a connection and starts the program. The private launcher channel adds `ACTV` plus UTF-8 program name (reply `ACTV` plus one boolean byte) and `APPC` plus program name with the new channel capability. Existing generic/centered connections still work. Rebuild launcher and server together.
 
-Home preserves processes; it is not a suspension or process-eviction policy. The Running list scrolls vertically and its × requests the app’s normal close action. Home lists apps in launcher order. Games can use Home/Search; immersive navigation reveal, app-owned dialogs, dock/undock transitions and a universal Back contract need separate design and testing. Apple documents the familiar [pull-down search interaction](https://support.apple.com/en-us/118232); Oscar confines it to Home so it cannot consume app scrolling.
+Home preserves processes; it is not a suspension or process-eviction policy. The Running list scrolls vertically and its × requests the app’s normal close action. Games can use Home/Search; immersive navigation reveal, app-owned dialogs, dock/undock transitions and a universal Back contract need separate design and testing. Apple documents the familiar [pull-down search interaction](https://support.apple.com/en-us/118232); Oscar confines it to Home so it cannot consume app scrolling.
 
 ## Phone Lock Screen and gestures
 
