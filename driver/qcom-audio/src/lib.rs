@@ -50,3 +50,6 @@ pub mod enchilada_slim;
 
 #[cfg(feature = "capture-wire")]
 pub mod capture_stream;
+
+#[cfg(feature = "capture-wire")]
+pub mod enchilada_ngd;
