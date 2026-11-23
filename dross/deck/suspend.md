@@ -11,7 +11,9 @@ EC status and the firmware's XEC3 telemetry region without changing fan,
 charger or sleep policy. `results/deck-20261104/boot50/native-log.txt` records
 successful native initialization: AC present, battery 5009/5204 mAh at 8750 mV,
 CPU 66 C and fan 4578 RPM. Boot83 later recorded both physical volume keys
-and the ACPI Power event. Their desktop actions are not connected yet.
+and the ACPI Power event. The desktop graph sends acpid's power button to powerd
+(`acpievents`), which asks the launcher's power dialog (user/powerd/POWER.md);
+the volume keys' desktop actions are not connected yet.
 
 `acpi-runtime` vendors uACPI at the revision recorded in its `UPSTREAM.md`.
 Its Rust host callbacks preserve IO widths, use an explicit physical-map
