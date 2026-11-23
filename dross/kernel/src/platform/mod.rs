@@ -165,12 +165,6 @@ pub(crate) fn process_gone(p:&crate::process::Process){
     #[cfg(not(target_arch="aarch64"))] let _=p;
 }
 
-/// PCIe has no runtime stop receipt. Death seals the exact epoch and retains.
-pub(crate) fn pcie_dma_process_dying(p:&crate::process::Process){
-    #[cfg(target_arch="aarch64")] crate::iommu::pcie_process_dying(p);
-    #[cfg(not(target_arch="aarch64"))] let _=p;
-}
-
 pub(crate) fn sio_admac_deny_home()->Result<(),dross_abi::Error>{
     #[cfg(target_arch="aarch64")] return crate::board::sio_admac_deny::home();
     #[cfg(not(target_arch="aarch64"))] Err(dross_abi::Error::NotSupported)
@@ -195,11 +189,6 @@ pub(crate) fn pcie_cold_deny_progress(p:&alloc::sync::Arc<crate::process::Proces
     #[cfg(target_arch="aarch64")] crate::board::pcie_dma::cold_progress(p,h,op,epoch,index,stage,outcome);
     #[cfg(not(target_arch="aarch64"))] let _=(p,h,op,epoch,index,stage,outcome);
 }
-pub(crate) fn pcie_cold_deny_handle_closed(p:&crate::process::Process,h:u32,e:&crate::object::Entry){
-    #[cfg(target_arch="aarch64")] crate::board::pcie_dma::cold_handle_closed(p,h,e);
-    #[cfg(not(target_arch="aarch64"))] let _=(p,h,e);
-}
-
 pub(crate) fn sio_guard(p:&alloc::sync::Arc<crate::process::Process>,r:dross_abi::sio_admac_guard::Request)->Result<dross_abi::sio_admac_guard::Reply,dross_abi::Error>{
     #[cfg(target_arch="aarch64")] return crate::board::sio_admac_deny::guard(p,r);
     #[cfg(not(target_arch="aarch64"))] {let _=(p,r);Err(dross_abi::Error::NotSupported)}

@@ -208,10 +208,8 @@ pub mod platform {
             }
         }
     }
-    pub fn pcie_dma_process_dying(_: &Process) {}
     // A kept SMMU domain's holder leaving (platform/aarch64/iommu.rs): nothing here holds one.
     pub(crate) fn process_gone(_: &Process) {}
-    pub fn pcie_cold_deny_handle_closed(_: &Process, _: u32, _: &Entry) {}
     pub fn sio_admac_deny_home() -> Result<(), Error> {
         crate::sio::control::Controller::<crate::tests::Bus>::home()
     }
@@ -233,7 +231,7 @@ pub mod platform {
 
 }
 mod syscall {
-    use crate::{object::Object, process::Process};
+    use crate::process::Process;
     use alloc::sync::Arc;
     use dross_abi::Error;
     type R = Result<u64, dross_abi::Error>;

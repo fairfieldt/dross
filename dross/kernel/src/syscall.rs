@@ -530,9 +530,6 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
 pub(crate) fn close_handle(p:&Arc<Process>,h:u32)->R{
     let e={let mut table=p.handles.lock();table.remove(h)?};
     let cutoff=crate::platform::owner::handle_closed(p,h,&e);
-    crate::platform::pcie_cold_deny_handle_closed(p,h,&e);
-    #[cfg(target_arch="aarch64")]
-    if let Object::Domain(d)=&e.object { d.close_for(p); }
     // Optional sparse-table allocation/copy cannot precede the fixed low hook.
     p.handles.lock().compact();
     crate::ipc::closing(&e);let collected=crate::ipc::collected(&e);drop(e);crate::ipc::closed(collected);
@@ -2154,12 +2151,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     Some(crate::iommu::PlatformPowerProfile::Wlan)=>crate::board::qcom_wlan::wlan_ready()?,
                     None=>{},
                 }
-                let domain=Domain::platform_for(&p,a[1])?;
-                let restricted=domain.retained_pcie();
-                let object=Object::Domain(domain);
-                // TRANSFER lets a driver hand the view to its next run (owner.rs `adopt`); one handle, never duplicated.
-                return if restricted {incoming.one(Entry::with_rights(object,rights::READ|rights::WRITE|rights::MAP|rights::TRANSFER))}
-                    else {insert(&mut incoming,object)};
+                let domain = Domain::platform_for(&p, a[1])?;
+                return incoming.one(crate::platform::owner::platform_domain_entry(domain));
             }
             r.check(Kind::Iommu, 0, 1)?;
             if !crate::iommu::present() {
@@ -2205,22 +2198,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             let m = m.clone();
             drop(t);
-            // A device can't wait for a page: everything it may touch comes first. It writes frames themselves, so
-            // they must be the memory's own, not shared copy-on-write.
-            #[cfg(target_arch="aarch64")]
-            if d.retained_pcie() {
-                // This path accepts only already-owned contiguous backing;
-                // it must not fault a pager or create COW/private pages first.
-                return d.map_for(&p,m,a[2],a[3],a[4],a[5]).map(|_|0);
-            }
-            m.fault_in(a[2], a[3])?;
-            if a[5] & dma::WRITE != 0 {
-                m.ensure_private(a[2], a[3])?;
-            }
-            #[cfg(target_arch="aarch64")]
-            return d.map_for(&p,m,a[2],a[3],a[4],a[5]).map(|_|0);
-            #[cfg(not(target_arch="aarch64"))]
-            d.map(m, a[2], a[3], a[4], a[5]).map(|_| 0)
+            crate::platform::owner::map_dma(&p, &d, m, a[2], a[3], a[4], a[5]).map(|_| 0)
         }
         sys::DMA_UNMAP => {
             let d = get_obj!(p.handles.lock(), a[0] as u32, Domain, rights::MAP)?;

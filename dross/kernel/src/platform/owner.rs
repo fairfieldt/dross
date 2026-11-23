@@ -1,7 +1,7 @@
 //! Explicit events for platform owners. The backend validates the exact
 //! binding and performs its fixed transition.
 use alloc::sync::Arc;
-use crate::{memory::Memory, object::Entry, process::Process};
+use crate::{iommu::Domain, memory::Memory, object::Entry, process::Process};
 use dross_abi::Error;
 
 #[derive(Clone, Copy)]
@@ -13,7 +13,7 @@ pub(crate) enum ProcessEvent {
 #[cfg(target_arch = "aarch64")]
 mod arm {
     use super::*;
-    use crate::{board::{audio_cutoff, pmgr_owner, sio_admac_deny}, object::Object, resource::Kind};
+    use crate::{board::{audio_cutoff, pcie_dma, pmgr_owner, sio_admac_deny}, object::Object, resource::Kind};
 
     type Close = fn(&Process, u32, &Entry) -> Result<(), Error>;
 
@@ -39,6 +39,12 @@ mod arm {
             watches: |o| matches!(o, Object::Resource(r) if r.kind == Kind::Physical),
             close: pmgr_owner::closed,
             process: None,
+        },
+        Owner {
+            watches: |o| matches!(o, Object::Domain(d) if d.retained_pcie())
+                || matches!(o, Object::Resource(r) if r.kind == Kind::PcieColdDeny),
+            close: pcie_dma::handle_closed,
+            process: Some(pcie_dma::process_event),
         },
     ];
 
@@ -99,4 +105,41 @@ pub(crate) fn authorize_mapping(
     return crate::board::pmgr_owner::permit_mapping(target, memory, held);
     #[cfg(not(target_arch = "aarch64"))]
     { let _ = (target, memory, held); Ok(()) }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn platform_domain_entry(domain: Arc<Domain>) -> Entry {
+    use crate::object::Object;
+    use dross_abi::rights;
+
+    if domain.retained_pcie() {
+        // The single view can move to the next run. Adoption still requires
+        // a detached or dead owner and is checked by the view itself.
+        Entry::with_rights(Object::Domain(domain), rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER)
+    } else {
+        Entry::new(Object::Domain(domain))
+    }
+}
+
+/// Map after handle and range authority checks. A retained PCIe view requires
+/// existing contiguous backing and authenticates its process in the backend;
+/// it must reach that check without faulting pages or making private copies.
+pub(crate) fn map_dma(
+    p: &Arc<Process>, domain: &Domain, memory: Arc<Memory>,
+    offset: u64, bytes: u64, iova: u64, flags: u64,
+) -> Result<(), Error> {
+    #[cfg(target_arch = "aarch64")]
+    let prepare = !domain.retained_pcie();
+    #[cfg(not(target_arch = "aarch64"))]
+    let prepare = true;
+    if prepare {
+        memory.fault_in(offset, bytes)?;
+        if flags & dross_abi::dma::WRITE != 0 {
+            memory.ensure_private(offset, bytes)?;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    return domain.map_for(p, memory, offset, bytes, iova, flags);
+    #[cfg(not(target_arch = "aarch64"))]
+    { let _ = p; domain.map(memory, offset, bytes, iova, flags) }
 }
