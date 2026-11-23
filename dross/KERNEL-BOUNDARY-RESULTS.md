@@ -1,6 +1,8 @@
 # Dross and Oscar boundary verification
 
-The [review](KERNEL-BOUNDARY-REVIEW.md) records what was present at `b3de6ef1b`. The [work plan](KERNEL-BOUNDARY-WORK.md) defines the acceptance criteria. This record distinguishes results obtained in the combined tree from hardware checks that require the real device.
+Dross can boot, update services, run a native file and TCP client, and shut down cleanly with no Unix server installed. In a mixed image, the same client and a BusyBox shell share the providers. The desktop session, launcher and Six receive an explicit Unix launch endpoint. Unixd runs with read-only machine diagnostics and requests orderly power transitions from init.
+
+The [architecture review](KERNEL-BOUNDARY-REVIEW.md) describes the baseline at `b3de6ef1b`. The [parallel work plan](KERNEL-BOUNDARY-WORK.md) lists assignments A through J and their dependencies. The device runs below are still open.
 
 ## Storage and native userland
 
@@ -10,7 +12,7 @@ The Arm integration test boots one kernel and the same native client in two conf
 2. On the recovered disk, the client opens the file, sends its contents over TCP to a host echo server and checks the bytes returned. It keeps its directory and network handles while a separate operator restarts `fsd`. The same client opens and sends the file again.
 3. Init requests an orderly shutdown. The host checks the filesystem state and journal recovery flag after QEMU exits.
 
-Before the native shutdown participant was integrated, the native app passed both file and TCP checks and init exited with status 0. The host still found an unclean filesystem requiring journal replay. At `e5f1a3d76`, both guests passed all three steps. Native shutdown logged a successful drain from `fs-end`. The mixed guest drained its registered Unix mount.
+Before the native shutdown participant was integrated, the native app passed both file and TCP checks and init exited with status 0. The host still found an unclean filesystem requiring journal replay. At `e5f1a3d76`, both guests passed all three steps. Native shutdown logged a successful drain from `fs-end`. The mixed guest drained its registered Unix mount. The current mixed fixture also sets `unix-instance-only` to exercise this path without a default Unix route.
 
 Run from `dross/` on an Arm QEMU host with the build prerequisites installed.
 
@@ -38,6 +40,16 @@ The native-only and mixed update fixtures exercised the bundled executable, live
 | Graphics | The launcher selected software, GLES or native Vulkan from the provider. Missing grants produced a launch failure before window registration. An Arm VM obtained fresh renderer endpoints after loss and checked close for direct and supervised clients. [Routing tests](desktop/launcher/tests/routing.rs) |
 | Diagnostics and RPC | Native fsd and TCP ran without unixd. The x86 tests compared structured records with the existing kmsg bytes and cursor through all four old/new kernel and unixd combinations. Arm exercised log wrap and rotation. [Protocol and verification tools](protocol/tests) |
 
+The combined host runner passed 678 Rust tests plus its Python checks. The four-vCPU x86 soak ran the POSIX suite and a live log reader with the default route disabled. The x86 Unix VM also passed the full SSH suite, including PTY resize, foreground interrupt, transferred-file hashes and reconnect. The Arm graphics fixture ran seven launcher instances and observed fresh renderer endpoints and checked retirement. The Arm, RV64 and x86 instance fixtures exercised scoped launch, first-operation descriptor import, rights checks and peer death. A first-import race reproduced on Arm before the enrollment fix. Eight further mixed Arm boots passed after it. [Host runner](../scripts/host-tests.sh) · [Unix VM](unix/test.py) · [Launcher fixture](toolchain/servo-runtime/test-launcher-authority.py) · [Three-ISA instance fixture](user/personality-test/qemu-unix-authority.py)
+
+## Unix compatibility and rollback
+
+The generic trap path deals in saved registers, faults and replies. It dispatches the clock shortcut only for a process enrolled as Linux. Explicit Unix launch, the old default route, the old pathname and descriptor adapters, and v0 ACPI publication now live in the Unix-specific kernel modules. Init publishes ACPI tables through its chosen instance on current images. [Supervisor implementation](kernel/src/supervisor.rs) · [Unix adapter](kernel/src/supervisor/unix.rs) · [Unix syscall decoding](kernel/src/syscall/unix.rs)
+
+The hosted DRM, Ethernet, PTY and Six clients import descriptors with `SUPERVISOR_BORROW` (168). The caller keeps the source handle. Its supervisor receives a private reply channel and the object with its original rights. The kernel identifies the sending process and thread. Unixd owns the mapping to a file descriptor. A supervisor that declines an operation cannot trigger a second import through the old ABI. [Wire contract](abi/src/personality.rs) · [Unix implementation](user/unixd/src/service.rs)
+
+Older packaged controllers and diagnostic programs can still use default launch, `HANDLE_FD` and the old namespace and shutdown adapters. The v0 registration is the only one that retains the writable System proof and publishes compatibility table paths from the kernel. Remove these entry points once the affected image sets are retired. [Compatibility consumers and update rules](API.md)
+
 ## Driver and boot interfaces
 
 - **M2.** The resolved graph supplies a versioned request for AOP, jack and SID2. Invalid records supply none of those optional grants. Playback and denial are mutually exclusive. The old init-text selector is gone. The host tested malformed inventory and profiles, and Arm QEMU exercised cutoff owner loss. [Boot profile contract](aarch64/apple/BOOT-PROFILES.md)
@@ -45,7 +57,7 @@ The native-only and mixed update fixtures exercised the bundled executable, live
 - **Phone PMIC.** Vibration, buttons, battery and bootloader restart use scoped SPMI endpoints. The image builder selects ownership from the persistent driver route. Packing the executable alone leaves the ownerless path in effect. Malformed requests permit neither raw delegation nor the direct reset path. Old PMIC slots 145 and 146 stay reserved. Call 167 is the bounded qualification watchdog step. [PMIC qualification](phone/PMIC-QUALIFICATION.md)
 - **Phone audio.** The user-mode owner runs APR and PCM on a fixed transport. The muted graph uses Oscar's audio broker and mixer. QEMU exercised endpoint loss and reconnection through the original view, and both amplifier models passed sequencing and simulated cutoff cases. The kernel retains PAS, DMA fences and independent physical mute. Playback call 164 uses the existing ADSP session object. The shipping audible diagnostic stays available pending physical proof. [Muted playback contract](user/qcom-audiod/README.md)
 
-The host ABI check pins these numbers, native diagnostic record call 165 and legacy log call 90. Legacy kernel and bundle pairs provide rollback for the hardware cohorts. [ABI checks](abi/tests/syscall_numbers.rs)
+The host ABI check pins calls 164 through 168, including native diagnostic record call 165. It also checks legacy log call 90 and prevents reassignment of retired slots 145, 146 and 155. Legacy kernel and bundle pairs provide rollback for the hardware cohorts. [ABI checks](abi/tests/syscall_numbers.rs)
 
 ## Physical runs
 
@@ -57,7 +69,7 @@ Use the combined source revision for the kernel, boot bundle and qualification c
 | OnePlus 6 and 6T Bluetooth | RAM-boot each board's SE6 profile. Verify attach, receive, power-off, clean reacquisition and retention on unclean exit. The old UART calls remain available while both models are being qualified. [Exact commands and firmware inputs](phone/plans/bluetooth.md#se6-user-owner-qualification) |
 | OnePlus 6 and 6T PMIC | Exercise vibration, buttons, read-only battery and inventory clients. Test reset to bootloader with the owner running and with the ownerless image. Check restart and the absence of unrelated register access. [PMIC qualification](phone/PMIC-QUALIFICATION.md) |
 | OnePlus 6 and 6T audio | RAM-boot both the normal muted and owner-loss profiles in the [SDM845 procedure](user/qcom-audiod/README.md). Record all 50 writes, rendered end-of-stream, the retained-state result on relaunch and physical GPIO69 reset throughout. Check the model-specific polarity. Capture stays off. |
-| Mac Pro 6,1 | Confirm that the C600 owner's write preserves unrelated bits and that its readback selects recovery after AC loss. An attended AC-loss trial establishes whether the machine actually returns. Repeat a supported app launch on both D700 routes and check close. |
+| Mac Pro 6,1 | Confirm that the C600 owner's write preserves unrelated bits and that its readback selects recovery after AC loss. An attended AC-loss trial establishes whether the machine actually returns. Repeat a supported app launch on both D700 routes and check close. [Mac Pro power procedure](user/powerd/POWER.md#physical-qualification) |
 | Steam Deck | Use the opt-in S3 graph and record each participant's prepare, cancel or resume. Run three sleep/wake cycles on the docked LCD Deck and check display, input and Ethernet. On uncertain wake, check the retained device and DMA backing. [Physical power procedure](user/powerd/POWER.md#physical-qualification) |
 | Five / Cedar | Run the native GLES client on the supported Five graph, check its pixel results and frame acknowledgements, then close it and check storage and engine shutdown. Repeat cold boots to cover the intermittent startup stall. |
 

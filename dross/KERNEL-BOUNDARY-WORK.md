@@ -1,6 +1,6 @@
 # Parallel work on Dross and Oscar boundaries
 
-[Review, call paths and platform evidence](KERNEL-BOUNDARY-REVIEW.md). Baseline `b3de6ef1b04b2de09688bc2d7e291db24e85c569`, November 22, 2026. Each assignment has a first change that can land independently. Test descriptions below are acceptance criteria for future changes.
+[Review, call paths and platform evidence](KERNEL-BOUNDARY-REVIEW.md). Baseline `b3de6ef1b04b2de09688bc2d7e291db24e85c569`, November 22, 2026. Each assignment has a first change that can land independently. The test descriptions below are the acceptance criteria. The [implementation results and physical runbook](KERNEL-BOUNDARY-RESULTS.md) record what passed and what remains.
 
 ## Start here
 
