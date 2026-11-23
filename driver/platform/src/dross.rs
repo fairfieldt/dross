@@ -20,6 +20,7 @@ use crate::irq::{IrqEvent, IrqWait};
 use crate::{Error, Mmio, PciAddress, PciDevice, Region, RegionInfo, ResetCapability, Result};
 
 /// Set once a Linux program on dross opened a device: native objects then also get Linux fds.
+#[cfg(all(feature = "std", target_os = "linux"))]
 static LINUX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// dross starts Linux programs with `DROSS_BOOTSTRAP` naming their bootstrap channel (handle 1).
@@ -67,7 +68,8 @@ pub fn open_from_env(address: PciAddress) -> Result<(DrossDevice, DrossDma)> {
     static PCI: std::sync::OnceLock<Option<Pci>> = std::sync::OnceLock::new();
     let pci = PCI.get_or_init(|| bootstrap_handle("pci").map(Pci::new));
     let pci = pci.as_ref().ok_or_else(|| Error::NotFound(String::from("no pcid connection in the bootstrap message")))?;
-    LINUX.store(cfg!(target_os="linux"), core::sync::atomic::Ordering::Relaxed);
+    #[cfg(target_os = "linux")]
+    LINUX.store(true, core::sync::atomic::Ordering::Relaxed);
     open(pci, address)
 }
 
@@ -124,10 +126,22 @@ impl DrossDevice {
         Ok(m)
     }
 
-    fn vector(&self, index: u32) -> Result<IrqEvent> {
+    fn interrupt(&self, msix_index: Option<u32>) -> Result<IrqEvent> {
         let n = sys::notify_create().map_err(os("notification"))?;
-        let ev = self.dev.enable_vector(n, 1, index).map_err(os("pcid MSI"))?;
-        Ok(IrqEvent::new(Box::new(Notification { n: ev.notification, _irq: ev.irq, fd: core::sync::atomic::AtomicI32::new(-1) })))
+        let request = match msix_index {
+            Some(index) => self.dev.enable_vector(n, 1, index),
+            None => self.dev.enable_msi(n, 1),
+        };
+        let event = request.map_err(|error| {
+            let _ = sys::close(n);
+            os("pcid interrupt")(error)
+        })?;
+        Ok(IrqEvent::new(Box::new(Notification {
+            n: event.notification,
+            irq: event.irq,
+            #[cfg(all(feature = "std", target_os = "linux"))]
+            fd: std::sync::OnceLock::new(),
+        })))
     }
 }
 
@@ -214,11 +228,23 @@ impl PciDevice for DrossDevice {
     }
 
     fn enable_msi(&self) -> Result<IrqEvent> {
-        self.vector(0)
+        self.interrupt(None)
     }
 
     fn enable_msix(&self, count: u32) -> Result<Vec<IrqEvent>> {
-        (0..count).map(|i| self.vector(i)).collect()
+        let mut events = Vec::new();
+        for index in 0..count {
+            match self.interrupt(Some(index)) {
+                Ok(event) => events.push(event),
+                Err(error) => {
+                    if !events.is_empty() {
+                        self.disable_irqs()?;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(events)
     }
 
     fn disable_irqs(&self) -> Result<()> {
@@ -246,9 +272,17 @@ impl PciDevice for DrossDevice {
 /// An interrupt as a notification. Notifications don't count: a wait reports 1 however often it fired.
 struct Notification {
     n: Handle,
-    _irq: Handle,
+    irq: Handle,
     /// The Linux fd for poll, made on first use (Linux programs only).
-    fd: core::sync::atomic::AtomicI32,
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    fd: std::sync::OnceLock<std::os::fd::OwnedFd>,
+}
+
+impl Drop for Notification {
+    fn drop(&mut self) {
+        let _ = sys::close(self.irq);
+        let _ = sys::close(self.n);
+    }
 }
 
 impl IrqWait for Notification {
@@ -273,18 +307,18 @@ impl IrqWait for Notification {
         sys::channel_bind(Handle(channel), self.n, 1).map_err(os("channel bind"))
     }
 
+    #[cfg(all(feature = "std", target_os = "linux"))]
     fn raw_fd(&self) -> Option<i32> {
-        use core::sync::atomic::Ordering;
-        if !LINUX.load(Ordering::Relaxed) {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        if !LINUX.load(core::sync::atomic::Ordering::Relaxed) {
             return None;
         }
-        let fd = self.fd.load(Ordering::Relaxed);
-        if fd >= 0 {
-            return Some(fd);
+        if self.fd.get().is_none() && let Ok(raw) = sys::import_unix_fd(self.n) {
+            // SAFETY: a successful import returns a new descriptor owned by this client.
+            // A racing import that loses set() drops its descriptor here.
+            let _ = self.fd.set(unsafe { OwnedFd::from_raw_fd(raw) });
         }
-        let fd = sys::import_unix_fd(self.n).ok()?;
-        self.fd.store(fd, Ordering::Relaxed);
-        Some(fd)
+        self.fd.get().map(AsRawFd::as_raw_fd)
     }
 }
 

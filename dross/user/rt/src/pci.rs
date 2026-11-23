@@ -199,12 +199,17 @@ impl Pci {
         Pci { ch: Arc::new(crate::Lock::new(Some(ch))), timeout_ms: Some(timeout_ms) }
     }
 
+    /// Takes ownership of the outgoing attachments, including when the write fails.
     fn call(&self, r: Request, send: &[Handle]) -> sys::Result<(Vec<u8>, Vec<Handle>)> {
         let mut buf = alloc::vec![0u8; 64 * 1024];
         let mut hs = [Handle(0); 4];
         let (n, nh) = self.ch.with(|slot| {
-            let ch = (*slot).ok_or(Error::PeerClosed)?;
-            sys::channel_write(ch, &r.encode(), send)?;
+            let ch = (*slot).ok_or(Error::PeerClosed).and_then(|ch| {
+                sys::channel_write(ch, &r.encode(), send)?;
+                Ok(ch)
+            }).inspect_err(|_| {
+                for &handle in send { let _ = sys::close(handle); }
+            })?;
             let deadline = self.timeout_ms.map_or(crate::FOREVER, sys::after_ms);
             let result = sys::channel_read(ch, &mut buf, &mut hs, deadline);
             if result == Err(Error::TimedOut) {
@@ -213,11 +218,9 @@ impl Pci {
             }
             result
         })?;
-        if n < 16 {
-            return Err(Error::InvalidArgs);
-        }
-        let status = i64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let status = if n < 16 { Error::InvalidArgs as i64 } else { i64::from_le_bytes(buf[0..8].try_into().unwrap()) };
         if status != 0 {
+            for &handle in &hs[..nh] { let _ = sys::close(handle); }
             return Err(Error::from_status(status).unwrap_or(Error::BadSyscall));
         }
         buf.truncate(n);
@@ -348,7 +351,11 @@ impl Device {
     fn request_irq(&self, op: u32, notification: Handle, bits: u64, index: u32) -> sys::Result<IrqEvent> {
         let n = sys::dup(notification, dross_abi::rights::ALL)?;
         let (_, hs) = self.pci.call(Request { op, bdf: self.info.bdf as u32, a: bits, b: u64::MAX, c: index as u64 }, &[n])?;
-        Ok(IrqEvent { notification, bits, irq: *hs.first().ok_or(Error::InvalidArgs)?, wired: false })
+        let [irq] = hs.as_slice() else {
+            for handle in hs { let _ = sys::close(handle); }
+            return Err(Error::InvalidArgs);
+        };
+        Ok(IrqEvent { notification, bits, irq: *irq, wired: false })
     }
 
     /// Turns MSI and MSI-X off. pcid keeps its routes and returns Busy if it cannot confirm disable.
