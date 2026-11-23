@@ -62,3 +62,8 @@ pub mod btfm;
 /// The SLIMbus manager's side: the one owner of the SCO TX channel.
 #[cfg(feature = "headset-capture")]
 pub mod bus;
+
+/// The WCN3990 TX channel's wire backend: the manager messages, the IFD register write, and the
+/// stock order.
+#[cfg(feature = "headset-capture")]
+pub mod slimbus;

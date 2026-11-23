@@ -233,3 +233,74 @@ fn the_channel_sequence_is_the_stock_one() {
     );
     assert_eq!(qcom_audio::bus::SEQUENCE_CLOSE, [qcom_audio::bus::Step::Remove]);
 }
+
+#[test]
+fn the_wire_messages_are_the_ngd_and_spec_ones() {
+    // The codes, from the pinned headers.
+    let spec = reference("slimbus.h");
+    let vendor = reference("slim-msm.h");
+    assert_eq!(define(&spec, "SLIM_MSG_MC_CONNECT_SOURCE"), 0x10);
+    assert_eq!(define(&spec, "SLIM_MSG_MC_DISCONNECT_PORT"), 0x14);
+    assert_eq!(define(&spec, "SLIM_MSG_MC_CHANGE_VALUE"), 0x68);
+    assert_eq!(define(&spec, "SLIM_MSG_MT_CORE"), 0x0);
+    assert_eq!(define(&spec, "SLIM_MSG_MT_DEST_REFERRED_USER"), 0x2);
+    assert_eq!(define(&vendor, "SLIM_USR_MC_CONNECT_SRC"), 0x2c);
+    assert_eq!(define(&vendor, "SLIM_USR_MC_DISCONNECT_PORT"), 0x2e);
+    assert_eq!(qcom_audio::slimbus::USR_CONNECT_SRC, 0x2c);
+    assert_eq!(qcom_audio::slimbus::USR_DISCONNECT_PORT, 0x2e);
+    assert_eq!(qcom_audio::slimbus::MC_CHANGE_VALUE, 0x68);
+    assert_eq!(qcom_audio::slimbus::MT_CORE, 0x0);
+    assert_eq!(qcom_audio::slimbus::MT_DEST_REFERRED_USER, 0x2);
+    assert_eq!(qcom_audio::slimbus::LA_MANAGER, 0);
+
+    // The NGD's translation and payload order: `[source_la, port, channel, tid]`, to the manager.
+    let ngd = reference("slim-msm-ngd-xfer.c");
+    assert!(ngd.contains("txn->mc = SLIM_USR_MC_CONNECT_SRC;"), "the connect is a user message");
+    assert!(ngd.contains("txn->mt = SLIM_MSG_MT_DEST_REFERRED_USER;"), "and destination-referred");
+    assert!(ngd.contains("wbuf[i++] = txn->la;"), "the source address first");
+    assert!(ngd.contains("wbuf[i++] = txn->wbuf[0];"), "then the port");
+    assert!(ngd.contains("wbuf[i++] = txn->wbuf[1];"), "then the channel");
+    let connect = qcom_audio::slimbus::connect_source(3, 0x0b, 0, 161);
+    assert_eq!(connect.payload, [0x0b, 0, 161, 3], "source la, port, channel, tid");
+    let disconnect = qcom_audio::slimbus::disconnect_port(4, 0);
+    assert_eq!(disconnect.payload, [0, 4], "port, tid");
+
+    // The element write: `ec = slice | (1 << 3) | ((offset & 0xFFF) << 4)`, then the bytes.
+    let element = reference("slimbus-element.c");
+    assert!(element.contains("txn->ec = ((sl | (1 << 3)) | ((msg->start_offset & 0xFFF) << 4));"));
+    assert_eq!(qcom_audio::slimbus::element_control(0x850, 1), 0x8508);
+    let write = qcom_audio::slimbus::write_register(9, 0x0a, 0x850, 0x03);
+    assert_eq!((write.la, write.mc), (0x0a, 0x68), "the interface device's address, CHANGE_VALUE");
+    assert_eq!(write.payload, [0x08, 0x85, 0x03], "ec little-endian, then the byte");
+}
+
+#[test]
+fn the_define_parameters_are_the_negotiated_rate_ones() {
+    // `btfm_slim.c:128-155`: auto-isochronous, a 4 kHz base, LPCM, `rate/4000` samples a frame,
+    // 16-bit samples.
+    let source = reference("btfm_slim.c");
+    let enable = block_after(&source, "int btfm_slim_enable_ch");
+    assert!(enable.contains("SLIM_RATE_4000HZ"), "the 4 kHz base rate");
+    assert!(enable.contains("SLIM_CH_DATAF_LPCM_AUDIO"), "LPCM");
+    assert!(enable.contains("rates/4000"), "the frame multiplier");
+    assert!(enable.contains("sampleszbits = 16"), "16-bit samples");
+    let props = qcom_audio::slimbus::ChannelProps::hands_free(8_000).expect("8 kHz");
+    assert_eq!((props.ratem, props.sampleszbits, props.lpcm, props.push), (2, 16, true, false));
+    let props = qcom_audio::slimbus::ChannelProps::hands_free(16_000).expect("16 kHz");
+    assert_eq!(props.ratem, 4);
+}
+
+#[test]
+fn the_order_is_define_chip_connect_activate_and_the_reverse_on_the_way_out() {
+    // `btfm_slim_enable_ch` defines, then enables the chip's port (`vendor_port_en`), then connects
+    // the source, then activates; `btfm_slim_disable_ch` removes the channel and disconnects.
+    let source = reference("btfm_slim.c");
+    let enable = block_after(&source, "int btfm_slim_enable_ch");
+    let define = enable.find("slim_define_ch").expect("the define");
+    let chip = enable.find("vendor_port_en").expect("the chip's port");
+    let connect = enable.find("slim_connect_src").expect("the connect");
+    let activate = enable.find("SLIM_CH_ACTIVATE").expect("the activate");
+    assert!(define < chip && chip < connect && connect < activate, "define, chip, connect, activate");
+    let disable = block_after(&source, "int btfm_slim_disable_ch");
+    assert!(disable.find("SLIM_CH_REMOVE").is_some(), "the remove");
+}
