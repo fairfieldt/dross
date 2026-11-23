@@ -226,7 +226,8 @@ impl Hold {
             }
             Err(e) => return Err(e),
         };
-        if !(-40..=95).contains(&p.ma) || !(-40..=95).contains(&ma) {
+        let low = super::refresh::lowest_ma(self.managed);
+        if !(low..=95).contains(&p.ma) || !(i32::from(low)..=95).contains(&ma) {
             return Err(Refusal::Protection);
         }
         match self.state {

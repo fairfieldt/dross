@@ -85,8 +85,8 @@ impl Gate {
         let c = s.charger;
         let ma = -(s.gauge.microamps() / 1000);
         if (c.wd_cfg, c.wd_timeouts, c.fcc_raw) != (1, 0x83, if self.reduced { 2 } else { 3 })
-            || !(-40..=95).contains(&ma)
-            || !(-40..=95).contains(&p.ma)
+            || !(i32::from(lowest_ma(self.managed))..=95).contains(&ma)
+            || !(lowest_ma(self.managed)..=95).contains(&p.ma)
         {
             return Err(Refusal::Protection);
         }
@@ -186,6 +186,16 @@ pub(super) fn apply<A: super::Access>(a: &mut A, action: Action) -> Result<u64, 
             Ok(1)
         }
     }
+}
+
+/// The most negative battery current (out of the pack) a window sample may show. The upper bound
+/// (95 mA with at most 75 mA requested) is the protection; a discharge is not. On the 6T's 500 mA
+/// port a load burst (a Wi-Fi join) took more than the port gives and the PMIC's instantaneous
+/// reading showed -104 mA against the TI average's +26 mA, which ended every native window
+/// (results/charge-2300/ram-4-diag). Native windows accept such a sample as no inflow at that
+/// instant; the bounded recovery trials keep their narrow -40 mA bound.
+pub const fn lowest_ma(managed: bool) -> i16 {
+    if managed { -2000 } else { -40 }
 }
 
 /// SLUUAS7B tables 4-2/4-3, section 4.4: initialized, sealed, cell detected, no gauge

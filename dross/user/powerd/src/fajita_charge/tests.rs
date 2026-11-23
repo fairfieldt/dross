@@ -15,6 +15,8 @@ struct Pmic {
     armed_at: Option<u64>,
     bitten: bool,
     plugged: bool,
+    /// Reads left that show a load burst: the battery helping a saturated 500 mA port.
+    burst: u32,
 }
 impl Pmic {
     fn new(clock: Rc<Cell<u64>>) -> Self {
@@ -29,7 +31,7 @@ impl Pmic {
         ] {
             map.insert(a, v);
         }
-        Self { map, writes: Vec::new(), clock, armed_at: None, bitten: false, plugged: true }
+        Self { map, writes: Vec::new(), clock, armed_at: None, bitten: false, plugged: true, burst: 0 }
     }
     fn get(&self, a: u16) -> u8 {
         self.map.get(&a).copied().unwrap_or(0)
@@ -52,7 +54,9 @@ impl Pmic {
         let fcc = self.get(0x1061);
         self.map.insert(regs::WDOG_STATUS, status);
         self.map.insert(regs::BATTERY_CHARGER_STATUS_4, if on { fcc } else { 0 });
-        let [lo, hi] = (if on { -84i16 } else { 0 }).to_le_bytes();
+        // +40 mA into the pack while charging; about -104 mA out of it during a load burst.
+        let raw: i16 = if self.burst > 0 { 218 } else if on { -84 } else { 0 };
+        let [lo, hi] = raw.to_le_bytes();
         self.map.insert(regs::BATT_INFO_IBATT_LSB, lo);
         self.map.insert(regs::BATT_INFO_IBATT_MSB, hi);
         // Charging disabled by a bite: path enable clear, phase "disabled".
@@ -78,6 +82,9 @@ impl Pmic {
 }
 impl Access for Pmic {
     fn read(&mut self, address: u16, out: &mut [u8]) -> Result<(), ()> {
+        if address == regs::BATT_INFO_IBATT_MSB && self.burst > 0 {
+            self.burst -= 1;
+        }
         self.settle();
         for (i, b) in out.iter_mut().enumerate() {
             *b = self.get(address + i as u16);
@@ -280,4 +287,17 @@ fn quiesce_takes_a_running_window_to_zero_and_leaves_the_watchdog_armed() {
     o.quiesce();
     assert_eq!(o.pmic.get(0x1061), 0);
     assert_eq!((o.pmic.get(0x1651), o.pmic.get(0x1653)), (1, 0x83));
+}
+
+#[test]
+fn a_load_burst_discharge_does_not_end_a_window() {
+    let mut o = owner();
+    run(&mut o, 30_000);
+    assert_eq!(o.phase(), Phase::Active);
+    // The PMIC's instantaneous reading out of the pack for a few reads (ram-4-diag: -104 mA).
+    o.pmic.burst = 6;
+    run(&mut o, 3_000);
+    assert_eq!(o.phase(), Phase::Active, "{:#?}", o.env.log);
+    run(&mut o, 30_000);
+    assert_eq!(logged(&o, "guard ended"), 0, "{:#?}", o.env.log);
 }

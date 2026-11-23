@@ -481,3 +481,23 @@ fn an_ignored_zero_is_an_uncertain_stop() {
     a.ignore.push(0x1061);
     assert_eq!(unwind::Unwind::new().step(&mut a, quiet_pack(), 0, 1), Err(Refusal::UncertainStop));
 }
+
+#[test]
+fn a_native_window_takes_a_load_burst_discharge_but_not_an_excess_inflow() {
+    for (pmic_ma, managed, ok) in [(-104, true, true), (-104, false, false), (-1900, true, true), (-2100, true, false), (96, true, false)] {
+        let (mut s, p) = refresh_sample();
+        let mut g = if managed { refresh::Gate::managed(0) } else { refresh::Gate::recovery(0) };
+        s.charger.typec_4 = 0x71;
+        assert_eq!(g.sample(&s, p, 499, 500), Ok(refresh::Action::ReduceOnce));
+        s.charger.fcc_raw = 2;
+        s.charger.status[4] = 2;
+        // PMIC raw current for the wanted mA (positive into the pack): microamps = raw * NUMR / DENR, negated.
+        let raw = (0..=u16::MAX).map(|r| r as i16).min_by_key(|&r| {
+            s.gauge.ibatt_raw = r as u16;
+            (-(s.gauge.microamps() / 1000) - pmic_ma).abs()
+        }).unwrap();
+        s.gauge.ibatt_raw = raw as u16;
+        let r = g.sample(&s, p, 999, 1000);
+        assert_eq!(r.is_ok(), ok, "{pmic_ma} mA managed={managed}: {r:?}");
+    }
+}
