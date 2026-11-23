@@ -11,7 +11,6 @@ use dross_rt::{
     Handle,
     bootstrap::Bootstrap,
     deadline::Deadline,
-    owned::OwnedHandle,
     protocol::filesystem::{Directory, open_flags},
     sync, sys, thread,
 };
@@ -200,6 +199,7 @@ fn main(bootstrap: Handle) -> i32 {
     let Ok(backend) = WindowBackend::open(window, width, height, &intl.format(&m::title())) else {
         return 1;
     };
+    let _ = backend.enable_pinch_zoom();
     let waker = backend.waker();
     let Ok(mut ui) = Ui::open(
         backend,
@@ -230,7 +230,7 @@ fn main(bootstrap: Handle) -> i32 {
     ui.add(body, Label::new(m::credit()));
     ui.add(body, Label::new(m::licence()));
     ui.focus(map);
-    EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
+    EPOCH.store(b.value_u64("boot-epoch").or_else(|| b.value_u64("epoch")).unwrap_or(0), Ordering::Relaxed);
     let network = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
     let mut connector = oscar_resources::client::ca_roots(&b)
         .and_then(|bytes| oscar_tls::config(bytes, now).ok())
@@ -242,10 +242,7 @@ fn main(bootstrap: Handle) -> i32 {
             config,
             peer: None,
         });
-    let dir = b.handle("files").and_then(|h| {
-        // The launcher's Maps folder belongs to this program.
-        Directory::new(unsafe { OwnedHandle::from_raw(h) }).ok()
-    });
+    let dir = Directory::from_bootstrap(&b, "files");
     let (send, recv) = sync::channel::<Tile>();
     let (done, answers) = sync::channel();
     if thread::spawn_with(
