@@ -430,6 +430,16 @@ impl Owner {
                     .map_err(|e| self.error(e.into()))?;
                 Ok(u64::from_le_bytes(bytes))
             }
+            Operation::BatteryWrite(address, value) => {
+                let wrote = self.bus.write(2, address, &[value]);
+                let mut readback = [0u8; 1];
+                let read = self.bus.read(2, address, &mut readback);
+                match (wrote, read) {
+                    (Ok(()), Ok(())) if readback[0] == value => Ok(u64::from(value)),
+                    (Err(e), _) | (_, Err(e)) => Err(self.error(e.into())),
+                    _ => Err(self.error(Spmi::Readback)),
+                }
+            }
             Operation::KeyControl(request) => {
                 let touched = match request {
                     controls::Request::Write { slave, address, .. } => {

@@ -24,6 +24,8 @@ pub enum Operation {
     Read(u8, u16, usize),
     LastFailure,
     KeyControl(Request),
+    /// One byte written to a charger register in the battery's own fixed set.
+    BatteryWrite(u16, u8),
     IrqEvent,
     IrqRearm,
     Pulse(u8, u32),
@@ -69,6 +71,16 @@ impl Client {
                     return Err(Error::AccessDenied);
                 }
                 Peripheral(ppid, b as usize)
+            }
+            // The battery client may set the charge-current limit, the charge watchdog and its
+            // check-in, and nothing else on the charger. The policy that decides when is
+            // powerd's, over this narrow window; no other register is writable.
+            pmic::WRITE if self == Self::Battery && b <= u8::MAX.into() && (a >> 32) == 1 => {
+                let address = a as u16;
+                if !matches!(address, 0x1061 | 0x1643 | 0x1651 | 0x1653) || (a >> 16) & 0xf != 2 {
+                    return Err(Error::AccessDenied);
+                }
+                BatteryWrite(address, b as u8)
             }
             pmic::WRITE if self == Self::KeyIrq => {
                 let len = (a >> 32) as usize;
