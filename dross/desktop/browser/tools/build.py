@@ -32,7 +32,11 @@ def bindgen_flags(arch, ziglib, clang_lib):
     # libclang's: Zig 0.14's x86 intrinsic headers are LLVM 19's and call MMX builtins LLVM 20 removed.
     builtin = ziglib / 'include'
     if arch != 'aarch64':
-        builtin, = (clang_lib / 'clang').glob('*/include')
+        found = list((clang_lib / 'clang').glob('*/include'))
+        if not found:
+            # Debian's libclang lives in the multiarch library directory; its headers are in clang's resource dir.
+            found = [Path(subprocess.check_output(['clang', '-print-resource-dir'], text=True).strip()) / 'include']
+        builtin, = found
     flags = [f'--target={arch}-unknown-none-elf', '-nostdinc', '-nostdinc++',
              '-isystem', str(ziglib / 'libcxx/include'),
              '-isystem', str(ziglib / 'libcxxabi/include'),
