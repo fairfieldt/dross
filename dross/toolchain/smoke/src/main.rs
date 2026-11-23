@@ -114,6 +114,7 @@ fn udp() {
         return;
     }
     let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert!(a.try_clone().unwrap().take_error().unwrap().is_none());
     let b = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let a_addr = a.local_addr().unwrap();
     let b_addr = b.local_addr().unwrap();
