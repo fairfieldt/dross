@@ -56,6 +56,8 @@ enchilada-graph-check = ["enchilada-page-check"]
 enchilada-bottom-meter = ["enchilada-graph-check"]
 # One-shot private decoder peer; never creates a public PCM endpoint.
 enchilada-wake-peer = ["enchilada-bottom-meter"]
+# Attended real-voice trial only. Same once-only IRQ reset, separately bounded 4s command lease.
+enchilada-wake-browser = ["enchilada-wake-peer"]
 # CPU qualification only; inherits Apple-board refusal and RAM cutoff.
 memory-retirement-fixture = ["audio-cutoff-fixture"]
 pm-probe = []

@@ -101,7 +101,9 @@ pub(super) fn census(
         base,
         guard,
         until: end.min(crate::time::now_ns().saturating_add(
-            if cfg!(feature = "enchilada-bottom-meter") {
+            if cfg!(feature = "enchilada-wake-browser") {
+                4_300_000_000
+            } else if cfg!(feature = "enchilada-bottom-meter") {
                 2_100_000_000
             } else {
                 1_000_000_000

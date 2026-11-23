@@ -142,10 +142,12 @@ impl Console {
         #[cfg(feature="enchilada-bottom-meter")]const TEXT:&[u8]=b"MICROPHONE ACTIVE";
         #[cfg(not(feature="enchilada-bottom-meter"))]const TEXT:&[u8]=b"MICROPHONE GUARD TEST";
         #[cfg(feature="enchilada-wake-peer")]if !self.board_panel{return false}
-        let start=(1080-TEXT.len()*self.char_w)/2;
+        #[cfg(feature="enchilada-wake-browser")]let text=if crate::log::speak_now(){b"MIC ON - SAY: HEY OSCAR, OPEN BROWSER".as_slice()}else{TEXT};
+        #[cfg(not(feature="enchilada-wake-browser"))]let text=TEXT;
+        let start=(1080-text.len()*self.char_w)/2;
         for y in TOP..TOP+64 {for x in 0..1080 {
             let glyph=if x>=start && y>=TOP+16 && y<TOP+16+self.char_h {
-                TEXT.get((x-start)/self.char_w).and_then(|&b|get_raster(b as char,FontWeight::Regular,self.size)).map_or(0,|r|r.rows().nth(y-TOP-16).and_then(|row|row.get((x-start)%self.char_w)).copied().unwrap_or(0))
+                text.get((x-start)/self.char_w).and_then(|&b|get_raster(b as char,FontWeight::Regular,self.size)).map_or(0,|r|r.rows().nth(y-TOP-16).and_then(|row|row.get((x-start)%self.char_w)).copied().unwrap_or(0))
             }else{0};
             let color=if !show{0}else if glyph>64{0xffffff}else{0xa03000};
             let addr=unsafe{self.base.add(y*self.stride+x)};

@@ -9,7 +9,11 @@ use crate::{
     object::{Entry, Object},
 };
 use dross_abi::rights;
-pub(super) const PERIODS: u32 = 60;
+pub(super) const PERIODS: u32 = if cfg!(feature = "enchilada-wake-browser") {
+    165
+} else {
+    60
+};
 pub(super) struct Peer {
     ch: Arc<ChannelEnd>,
     page: Arc<Memory>,

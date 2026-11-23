@@ -49,7 +49,9 @@ def main():
     p.add_argument('--enchilada-graph-check',action='store_true',help='silent ASM/ADM graph start/close while GPIO64 is clamped and no AFE is started; no READ operation')
     p.add_argument('--enchilada-bottom-meter',action='store_true', help='real A6003 bottom mic only, 12 x 20ms PCM reduced and erased, exclusive capture indicator and independent hardware reset, no recording or input endpoint')
     p.add_argument('--enchilada-wake-peer', action='store_true', help='finite private 48 kHz decoder handoff with no public PCM endpoint')
+    p.add_argument('--wake-browser',type=Path,help='physical A6003 wake desktop: pinned ARM64 Servo input, RAM only')
     a = p.parse_args()
+    if a.wake_browser and not a.enchilada_wake_peer:p.error('--wake-browser needs the fixed wake peer profile')
     if a.enchilada_wake_peer and not a.enchilada_bottom_meter:p.error('wake peer requires the guarded meter path')
     if a.enchilada_bottom_meter and not a.enchilada_graph_check:p.error('bottom-meter requires all qualified capture prerequisites')
     if a.enchilada_graph_check and not a.enchilada_page_check:p.error('graph check requires the validated private page and shared domain process')
@@ -88,7 +90,7 @@ def main():
                   'codec_clockcheck','codec_offcheck','codec_census','ngd_enumerate','slim_power',
                   'slim_census','hold_reset','reset_snapshot')
         stage = next(name for name in stages if getattr(a, 'enchilada_' + name))
-        features = ['--features', 'enchilada-' + stage.replace('_', '-')]
+        features = ['--features', 'enchilada-wake-browser' if a.wake_browser else 'enchilada-' + stage.replace('_', '-')]
     if a.usb_session_ms is not None and (not a.probe_watchdog or not 0 < a.usb_session_ms <= 600_000):
         p.error('--usb-session-ms needs --probe-watchdog and 1..600000 ms')
     if a.normal_use and (a.probe_watchdog or a.usb_session_ms is not None):
@@ -126,6 +128,7 @@ def main():
     if a.enchilada_wake_peer:
         config = b'channel canvasready\nnative phone-console-domain @display=canvas @canvasready=canvas-ready\nrequire canvasready 2000 7265616479\nchannel wakepeer\nstart oscar-wake-peer @wakepeer=bottom-source\n' + config.replace(b'native phone-adsp-startcheck ',b'native phone-adsp-startcheck @wakepeer=wake-decoder ')
     modules = []
+    wake_browser=a.wake_browser.resolve() if a.wake_browser else None
     names = {'init', 'init.conf', 'entropy.seed', 'boot-epoch'}
     for value in a.module:
         name, separator, filename = value.partition('=')
@@ -207,6 +210,14 @@ def main():
             for name in ('LICENSE.pocketsphinx','oscar.dict','browser.kws',*('en-us/'+n for n in ('README','feat.params','mdef','means','noisedict','sendump','transition_matrices','variances'))):
                 tar.add(model/name,arcname='voice-model/'+name,recursive=False)
         modules.extend([f'unixd={out/"unixd.elf"}',f'rootfs.tar={out/"rootfs.tar"}',f'oscar-wake-peer={model/"oscar-wake-peer"}'])
+    if wake_browser:
+        sys.path.insert(0,str(ROOT/'phone/wake-replay'))
+        import desktop
+        assets,ui=desktop.build(ROOT,out,wake_browser);modules.extend(assets)
+        marker=b'channel wakepeer\n';where=config.index(marker)
+        # The compositor (not the stress client) is now the sole holder of the cropped display.
+        assert config[:where].startswith(b'channel canvasready\n')
+        config=ui+config[where:].replace(b'@wakepeer=bottom-source',b'@wakepeer=bottom-source %profile=command').replace(b'%usb-until-ms=12000',b'%usb-until-ms=15500').replace(b'wait censusdone 13000',b'wait censusdone 16500')
     env['DROSS_A64_INIT'] = str(out / 'init.elf')
     run('cargo', 'build', '--locked', '--release', '--target',
         'aarch64-unknown-none-softfloat', '-p', 'dross', *features, env=env)

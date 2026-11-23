@@ -70,9 +70,14 @@ mod phone {
         let d = Decoder(NonNull::new(unsafe { oscar_begin(1) }).ok_or("model initialization")?);
         let send = |b: &[u8]| sys::channel_write(ch, b, &[]).map_err(|_| "owner send");
         send(b"MODEL_OK")?;
-        const N: u32 = 60;
+        // Immutable bootstrap selects the attended whole command, never stdin or another input.
+        let n = match boot.value("profile") {
+            None => 60,
+            Some("command") => 165,
+            _ => return Err("unknown capture profile"),
+        };
         let mut hs = [Handle(0)];
-        expect(ch, b"W48K", N, sys::after_ms(6000), &mut hs)?;
+        expect(ch, b"W48K", n, sys::after_ms(6000), &mut hs)?;
         let mut info = [0u64; 6];
         sys::raw(
             abi::sys::OBJECT_INFO,
@@ -88,9 +93,9 @@ mod phone {
         let map = Map(sys::vm_map(hs[0], 0, 4096, 0, abi::vm::READ).map_err(|_| "shadow mapping")?);
         sys::close(hs[0]).map_err(|_| "mapping handle")?;
         let mut conv = Converter::new(Route::BuiltIn48k);
-        send(&rec(b"RDY!", N))?;
-        let end = sys::after_ms(4000);
-        for seq in 1..=N {
+        send(&rec(b"RDY!", n))?;
+        let end = sys::after_ms(if n == 165 { 6500 } else { 4000 });
+        for seq in 1..=n {
             expect(ch, b"DATA", seq, end, &mut [])?;
             fence(Ordering::Acquire);
             let mut block = Block([0; 1920], [0; 320]);
@@ -109,7 +114,7 @@ mod phone {
             drop(block);
             send(&rec(b"USED", seq))?
         }
-        expect(ch, b"OFF!", N, end, &mut [])?;
+        expect(ch, b"OFF!", n, end, &mut [])?;
         fence(Ordering::Acquire);
         if (0..4096).any(|i| unsafe { (map.0 as *const u8).add(i).read_volatile() } != 0) {
             return Err("owner did not erase the shadow page");

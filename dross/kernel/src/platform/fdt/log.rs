@@ -116,3 +116,11 @@ pub(crate) fn mic_banner(show:bool)->bool{
  if !s.mic_banner(show,false)||!s.mic_banner(show,true){return false}
  if !show{BANNER.store(false,Ordering::Release)}true
 }
+
+#[cfg(feature="enchilada-wake-browser")]static SPEAK:AtomicBool=AtomicBool::new(false);
+#[cfg(feature="enchilada-wake-browser")]pub(crate) fn speak_now()->bool{SPEAK.load(Ordering::Acquire)}
+#[cfg(feature="enchilada-wake-browser")]pub(crate) fn command_prompt()->bool{
+ let mut screen=SCREEN.lock();let Some(s)=screen.as_mut()else{return false};
+ if !banner_on()||speak_now()||!s.mic_banner(true,true){return false}
+ SPEAK.store(true,Ordering::Release);s.mic_banner(true,false)&&s.mic_banner(true,true)
+}

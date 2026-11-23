@@ -83,8 +83,17 @@ impl<'a, T: Endpoint> Session<'a, T> {
     /// Caller owns the indicated source, already prepared fixed AFE backend and
     /// mapped one-page SMMU window for the whole session. No backend substitution.
     pub fn new(io: &'a mut T, input: Input, until: u64) -> Result<Self> {
+        Self::bounded(io,input,until,2_000_000)
+    }
+    /// Attended complete-command path only; no renewal or caller-selectable format/limit.
+    /// The meter and headset commissioning limits remain unchanged. Whole-command fixture
+    /// timing is in results/wake-word-2235/window-duration-controls.log.
+    pub fn bottom_command(io: &'a mut T, until:u64)->Result<Self> {
+        Self::bounded(io,Input::Bottom,until,3_650_000)
+    }
+    fn bounded(io:&'a mut T,input:Input,until:u64,cap:u64)->Result<Self>{
         let last = io.now_us();
-        if until <= last || until - last > 2_000_000 {
+        if until <= last || until - last > cap {
             return Err(Error::Invalid);
         }
         io.live()?;

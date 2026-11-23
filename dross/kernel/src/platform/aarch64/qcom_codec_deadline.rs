@@ -96,7 +96,12 @@ impl Lease {
             return Err(Error::Busy);
         }
         let now = crate::platform::ticks();
-        let due = now + crate::time::ns_to_ticks(1_800_000_000);
+        let due = now
+            + crate::time::ns_to_ticks(if cfg!(feature = "enchilada-wake-browser") {
+                4_000_000_000
+            } else {
+                1_800_000_000
+            });
         let lease = Self { pin, due };
         DUE.store(due, Release);
         let me = crate::cpu::index();

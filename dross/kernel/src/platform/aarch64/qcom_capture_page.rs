@@ -35,13 +35,15 @@ impl<S: Shared, F: Fn() -> Result<(), Error>> Transport for Hardware<'_, S, F> {
         #[cfg(feature = "enchilada-graph-check")]
         {
             let h = qcom_audio::apr::Header::parse(packet)?;
-            crate::println!(
-                "qcom-capture: APR op={:#x} src={:#x} dst={:#x} tok={:#x}",
-                h.opcode,
-                h.source_port,
-                h.destination_port,
-                h.token
-            );
+            if h.opcode != qcom_audio::capture_stream::READ {
+                crate::println!(
+                    "qcom-capture: APR op={:#x} src={:#x} dst={:#x} tok={:#x}",
+                    h.opcode,
+                    h.source_port,
+                    h.destination_port,
+                    h.token
+                );
+            }
         }
         self.probe.send(self.window, packet, now)
     }
@@ -266,18 +268,29 @@ pub(super) fn level<S: Shared>(
     };
     let until = (end / 1000).min(
         io.now_us()
-            + if cfg!(feature = "enchilada-wake-peer") {
+            + if cfg!(feature = "enchilada-wake-browser") {
+                3_600_000
+            } else if cfg!(feature = "enchilada-wake-peer") {
                 1_450_000
             } else {
                 900_000
             },
     );
+    #[cfg(feature = "enchilada-wake-browser")]
+    let mut graph = cs::Session::bottom_command(&mut io, until).map_err(audio_error)?;
+    #[cfg(not(feature = "enchilada-wake-browser"))]
     let mut graph = cs::Session::new(&mut io, cs::Input::Bottom, until).map_err(audio_error)?;
     graph
         .open()
         .and_then(|()| {
-            #[cfg(feature="enchilada-wake-peer")] let periods=super::wake_peer::PERIODS;
-            #[cfg(not(feature="enchilada-wake-peer"))] let periods=12;
+            #[cfg(feature = "enchilada-wake-peer")]
+            let periods = super::wake_peer::PERIODS;
+            #[cfg(not(feature = "enchilada-wake-peer"))]
+            let periods = 12;
+            #[cfg(feature = "enchilada-wake-browser")]
+            if !crate::log::command_prompt() {
+                return Err(E::Poisoned);
+            }
             for _ in 0..periods {
                 graph.period()?
             }
