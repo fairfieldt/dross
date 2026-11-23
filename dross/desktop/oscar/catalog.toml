@@ -321,7 +321,7 @@ provides = ["location", "files", "touch", "linux"]
 # install after the first boot from flash, puts them on the disk. What the image keeps is what reaches the shell, the
 # disk and the USB console, and the small apps. `linux-root`: the Linux root, at /disk/linux, and with it the Linux
 # programs (Terminal, Doom, Six's six-run). The network apps and Six are the largest native programs (7-10 MB each).
-disk = ["maps", "browser", "python", "linux-root", "webb3", "lichess", "rag", "six"]
+disk = ["files", "media", "maps", "browser", "python", "linux-root", "webb3", "lichess", "rag", "six"]
 
 
 # Quake: one engine, oscar-quake (vkQuake), on each platform's Vulkan driver module.

@@ -100,7 +100,7 @@ From `tools/app_catalog.py table`. The platforms are `cargo xtask image`'s: `dec
 6,1), `five` (HiFive Unmatched), `aarch64` (QEMU virt and the OnePlus 6T), `x86-vm`
 (x86 QEMU, with no GPU for programs), `hallow` (M2 MacBook Air); and `phone`, the
 OnePlus touch shell (`phone/shell_image.py`, `aarch64/phone.py`), whose image carries native programs only: its Linux
-root and Linux programs, the browser and Python are on its disk (the catalog's `disk`, put there by `tools/ship.py
+root and Linux programs, Files, Media Player, Maps, the browser and Python are on its disk (the catalog's `disk`, put there by `tools/ship.py
 --missing`). A cell says how the app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 
 | App | deck | indite | five | aarch64 | x86-vm | hallow | phone |
