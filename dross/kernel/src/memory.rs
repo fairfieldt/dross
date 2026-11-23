@@ -43,7 +43,7 @@ enum Kind {
     /// and a page goes when no view covers it, so unmapping part of a range frees that part.
     SharedPages(PageRange),
     /// Owned contiguous frames.
-    Contiguous(u64),
+    Contiguous(u64, bool), // physical base, kernel boot display
     /// Private pool frames with a single Normal-NC kernel alias, never ordinary allocator frames.
     DmaNoncached(u64),
     /// Root-validated reserved no-map firmware; read-only user Normal-NC, no kernel copying or DMA authority.
@@ -910,7 +910,7 @@ impl Memory {
                     crate::sched::preemption_window();
                 }
             }
-            Kind::Contiguous(p)
+            Kind::Contiguous(p, false)
         } else {
             let mut v = Vec::new();
             if v.try_reserve_exact(pages).is_err() {
@@ -1739,8 +1739,18 @@ impl Memory {
 
     #[cfg(feature="enchilada-wake-peer")]
     pub(crate) fn is_wake_canvas(&self)->bool {matches!(self.kind,Kind::Display(p) if p>=crate::fbcon::PANEL_BASE && p.checked_add(self.size).is_some_and(|end|end<=crate::fbcon::PANEL_BASE+crate::fbcon::APP_BYTES))}
+    #[cfg(target_arch = "aarch64")]
+    pub fn mark_scanout_ram(&mut self) {
+        let Kind::Contiguous(_, display) = &mut self.kind else { unreachable!("scanout RAM is contiguous") };
+        *display = true;
+    }
+
     pub fn is_display(&self) -> bool {
-        matches!(self.kind, Kind::Display(_))
+        match &self.kind {
+            Kind::Display(_) | Kind::Contiguous(_, true) => true,
+            Kind::Slice(source, _) => source.is_display(),
+            _ => false,
+        }
     }
 
     /// RAM the kernel can copy (not device registers or the framebuffer).
@@ -1750,7 +1760,7 @@ impl Memory {
     pub(crate) fn owned_contiguous_dma_range(&self, offset:u64, length:u64)->Option<u64>{
         if self._charge.is_none() || self._lease.is_some() || length==0
             || offset.checked_add(length)? > self.size { return None; }
-        match self.kind { Kind::Contiguous(pa)=>pa.checked_add(offset), _=>None }
+        match self.kind { Kind::Contiguous(pa, _) =>pa.checked_add(offset), _=>None }
     }
 
     pub fn is_ram(&self) -> bool {
@@ -1770,7 +1780,7 @@ impl Memory {
     /// Ordinary permanently owned private output backing, never a device,
     /// firmware/NC pool, shared/COW/pager array, slice or composed view.
     pub fn is_private_output(&self, bytes: u64) -> bool {
-        self.writable && self.size == bytes && matches!(self.kind, Kind::Pages(_) | Kind::Contiguous(_))
+        self.writable && self.size == bytes && matches!(self.kind, Kind::Pages(_) | Kind::Contiguous(..))
     }
 
     pub fn writable(&self) -> bool {
@@ -1781,7 +1791,7 @@ impl Memory {
     /// Views, COW/pager memory and borrowed firmware never acquire this ability.
     pub fn dma_cache_sync(&self, offset: u64, len: u64, operation: u64) -> Result<(), Error> {
         use dross_abi::dma::sync;
-        if !self.writable || !matches!(self.kind, Kind::Pages(_) | Kind::Contiguous(_)) {
+        if !self.writable || !matches!(self.kind, Kind::Pages(_) | Kind::Contiguous(..)) {
             return Err(Error::AccessDenied);
         }
         if !matches!(operation, sync::CLEAN | sync::INVALIDATE | sync::CLEAN_INVALIDATE)
@@ -1810,7 +1820,7 @@ impl Memory {
             Kind::Slice(source, offset) => source.page_phys(i + (*offset / PAGE) as usize),
             Kind::Pages(v) | Kind::Sealed(v) => v[i],
             Kind::SharedPages(v) => v.phys(i),
-            Kind::Contiguous(p)
+            Kind::Contiguous(p, _)
             | Kind::DmaNoncached(p)
             | Kind::FirmwareNoncached(p)
             | Kind::Module(p)
@@ -1949,7 +1959,7 @@ impl Memory {
     pub fn copy_from(&self, off: u64, src: &Memory, src_off: u64, len: u64) -> Result<(), Error> {
         if !matches!(
             self.kind,
-            Kind::Pages(_) | Kind::SharedPages(_) | Kind::Contiguous(_)
+            Kind::Pages(_) | Kind::SharedPages(_) | Kind::Contiguous(..)
         ) || !src.is_ram()
         {
             return Err(Error::WrongType);
@@ -1983,7 +1993,7 @@ impl Memory {
     pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
         if !matches!(
             self.kind,
-            Kind::Pages(_) | Kind::SharedPages(_) | Kind::Contiguous(_) | Kind::DmaNoncached(_)
+            Kind::Pages(_) | Kind::SharedPages(_) | Kind::Contiguous(..) | Kind::DmaNoncached(_)
         ) {
             return Err(Error::WrongType);
         }
@@ -2029,7 +2039,7 @@ impl Drop for Memory {
             return;
         }
         match &self.kind {
-            Kind::Contiguous(p) => mem::free_phys(*p, (self.size / PAGE) as usize),
+            Kind::Contiguous(p, _) => mem::free_phys(*p, (self.size / PAGE) as usize),
             Kind::DmaNoncached(p) => crate::dma_noncached::release(*p,self.size),
             Kind::FirmwareNoncached(_) => {},
             Kind::Paged(paged) => {

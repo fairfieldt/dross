@@ -60,8 +60,8 @@ pub fn emergency(a: fmt::Arguments) {
     match SCREEN.try_lock() {
         Some(mut screen) => {
             // A program's pixels aren't in the console's copy of the text, so it wouldn't erase them.
-            if first && crate::fbcon::claimed() {
-                if let Some(screen) = screen.as_mut() { screen.clear(); }
+            if first && let Some(screen) = screen.as_mut() {
+                if screen.end_splash() || crate::fbcon::claimed() { screen.clear(); }
             }
             // What programs said before this, unless another CPU is in the middle of it.
             crate::log_ring::before_kernel_line(&mut |_, text, _, end| piece(screen.as_mut(), text, end));
@@ -90,6 +90,11 @@ pub fn retained_emergency(a: fmt::Arguments) {
     let _ = text.write_fmt(a);
     let text = core::str::from_utf8(&text.bytes[..text.used]).unwrap_or("qualification retained");
     if let Some(mut screen) = SCREEN.try_lock() {
+        if let Some(screen) = screen.as_mut()
+            && screen.end_splash()
+        {
+            screen.clear();
+        }
         let _ = writeln!(Serial { screen: screen.as_mut() }, "{text}");
     }
 }
@@ -99,6 +104,23 @@ pub fn init_framebuffer(console: Console) {
 }
 pub fn resume_framebuffer() {
     if let Some(screen) = SCREEN.lock().as_mut() { screen.clear(); }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn start_splash(rotation: bootinfo::splash::Rotation) {
+    if let Some(screen) = SCREEN.lock().as_mut() { screen.start_splash(rotation); }
+}
+
+pub fn end_splash() {
+    if let Some(screen) = SCREEN.lock().as_mut() { screen.end_splash(); }
+}
+
+pub fn splash_frame(now: u64) {
+    if let Some(mut screen) = SCREEN.try_lock()
+        && let Some(screen) = screen.as_mut()
+    {
+        screen.splash_frame(now);
+    }
 }
 
 // Finite silent qualification only. Never count a banner request, text sent

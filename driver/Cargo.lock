@@ -270,6 +270,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "audiod",
+ "bootinfo",
  "cc",
  "cedar-engine",
  "clap",
@@ -411,6 +412,7 @@ version = "0.1.0"
 name = "oscar-scanout"
 version = "0.1.0"
 dependencies = [
+ "bootinfo",
  "dross-rt",
 ]
 

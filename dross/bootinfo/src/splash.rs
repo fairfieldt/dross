@@ -1,0 +1,330 @@
+//! The boot display shared by firmware framebuffers and scanout drivers.
+//! Coordinates are logical display pixels; the caller owns the scanout memory.
+
+use crate::PixelFormat;
+
+#[path = "splash_font.rs"]
+mod font;
+
+const BACKGROUND: [u8; 3] = [0x15, 0x12, 0x0e];
+const AMBER: [u8; 3] = [0xea, 0xa3, 0x44];
+const ARCH: [u8; 3] = [0xb3, 0x8b, 0x55];
+const CONSOLE: [u8; 3] = [0x9b, 0x84, 0x64];
+const WORD: [&[u8; 43]; 7] = [
+    b"......#....................................",
+    b"......#....................................",
+    b".######..##.###....#####....######...######",
+    b"#.....#..###...#..#.....#..#........#......",
+    b"#.....#..#........#.....#...#####....#####.",
+    b"#.....#..#........#.....#........#........#",
+    b".######..#.........#####...######...######.",
+];
+const COLS: usize = 48;
+const VISIBLE: usize = 4;
+const QUEUED: usize = 24;
+pub const FRAME_NS: u64 = 16_666_667;
+const ROW_NS: u64 = 100_000_000;
+
+#[cfg(target_arch = "x86_64")]
+const ISA: &[u8] = b"x86-64";
+#[cfg(target_arch = "aarch64")]
+const ISA: &[u8] = b"AArch64";
+#[cfg(target_arch = "riscv64")]
+const ISA: &[u8] = b"RISC-V";
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+const ISA: &[u8] = b"";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rotation {
+    Normal,
+    Clockwise,
+}
+
+/// The ordinary Oscar graph owns the splash. Keep the diagnostic console on
+/// images whose init configuration has no desktop session.
+pub fn desktop_rotation(config: &[u8]) -> Option<Rotation> {
+    let config = core::str::from_utf8(config).ok()?;
+    config.lines().find_map(|line| {
+        let mut words = line.split_ascii_whitespace();
+        if words.next() != Some("native") || words.next() != Some("oscar-session") {
+            return None;
+        }
+        Some(if words.any(|word| word == "%rotation=90") {
+            Rotation::Clockwise
+        } else {
+            Rotation::Normal
+        })
+    })
+}
+
+/// Geometry is checked once so all rendering stays within the visible surface
+/// and leaves scanline padding alone.
+#[derive(Clone, Copy)]
+pub struct Layout {
+    width: usize,
+    height: usize,
+    stride: usize,
+    rotation: Rotation,
+    format: PixelFormat,
+}
+
+impl Layout {
+    pub fn new(width: usize, height: usize, stride: usize, bytes: u64, format: PixelFormat, rotation: Rotation) -> Option<Self> {
+        if !(160..=8192).contains(&width) || !(120..=8192).contains(&height) || stride < width
+            || (height - 1).checked_mul(stride)?.checked_add(width)?.checked_mul(4)? as u64 > bytes
+        {
+            return None;
+        }
+        let (width, height) = match rotation {
+            Rotation::Normal => (width, height),
+            Rotation::Clockwise => (height, width),
+        };
+        Some(Self { width, height, stride, rotation, format })
+    }
+
+    fn color(self, [r, g, b]: [u8; 3]) -> u32 {
+        self.format.pixel(r, g, b)
+    }
+
+    // A logical horizontal run is strided on a rotated panel.
+    fn run(self, x: usize, y: usize, width: usize, color: u32, write: &mut impl FnMut(usize, u32)) {
+        let (mut i, step) = match self.rotation {
+            Rotation::Normal => (y * self.stride + x, 1),
+            Rotation::Clockwise => (x * self.stride + (self.height - 1 - y), self.stride),
+        };
+        for _ in 0..width {
+            write(i, color);
+            i = i.wrapping_add(step);
+        }
+    }
+
+    pub fn background(self) -> u32 {
+        self.color(BACKGROUND)
+    }
+
+    pub fn draw(self, mut write: impl FnMut(usize, u32)) {
+        // Clear in physical scanline order, also on rotated panels.
+        let (width, height) = match self.rotation {
+            Rotation::Normal => (self.width, self.height),
+            Rotation::Clockwise => (self.height, self.width),
+        };
+        let background = self.background();
+        for y in 0..height {
+            for x in 0..width {
+                write(y * self.stride + x, background);
+            }
+        }
+        self.draw_signature(write);
+    }
+
+    pub fn draw_signature(self, mut write: impl FnMut(usize, u32)) {
+        let unit = (self.width / 240).clamp(1, 16);
+        let arch_unit = (self.height / 450).clamp(1, 4);
+        let gap = 3 * unit;
+        let word_x = (self.width - WORD[0].len() * unit) / 2;
+        let top = self.height * 47 / 100 - (WORD.len() * unit + gap + 8 * arch_unit) / 2;
+        let word_color = self.color(AMBER);
+        for (row, bits) in WORD.iter().enumerate() {
+            for (col, &bit) in bits.iter().enumerate() {
+                if bit == b'#' {
+                    for y in top + row * unit..top + (row + 1) * unit {
+                        self.run(word_x + col * unit, y, unit, word_color, &mut write);
+                    }
+                }
+            }
+        }
+        let arch_x = (self.width - (ISA.len() * 7).saturating_sub(2) * arch_unit) / 2;
+        let arch_y = top + WORD.len() * unit + gap;
+        let arch_color = self.color(ARCH);
+        for (col, &b) in ISA.iter().enumerate() {
+            for row in 0..8 {
+                let bits = font::row(b, row);
+                for bit in 0..5 {
+                    if bits & (16 >> bit) != 0 {
+                        for y in arch_y + row * arch_unit..arch_y + (row + 1) * arch_unit {
+                            self.run(arch_x + (col * 7 + bit) * arch_unit, y, arch_unit, arch_color, &mut write);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draw only the clipped console viewport. The first two rows fade in
+    /// downwards; the last two use the full muted foreground.
+    pub fn draw_log(self, log: &Log, mut write: impl FnMut(usize, u32)) {
+        let unit = (self.width.min(self.height) / 500).clamp(1, 2);
+        let column = 6 * unit;
+        let row = 10 * unit;
+        let x = self.width / 20;
+        let y = self.height - self.height / 20 - VISIBLE * row;
+        let cols = (self.width * 9 / 10 / column).min(COLS);
+        let background = self.background();
+        let skip = (log.offset * row as u64 / ROW_NS) as usize;
+        for dy in 0..VISIBLE * row {
+            let source_y = dy + skip;
+            let strength = (dy * 256 / (2 * row)).min(256);
+            let color = self.color(core::array::from_fn(|i| {
+                (BACKGROUND[i] as usize + (CONSOLE[i] - BACKGROUND[i]) as usize * strength / 256) as u8
+            }));
+            let line = log.line(source_y / row);
+            let glyph_y = (source_y % row) / unit;
+            for col in 0..cols {
+                let bits = if glyph_y < 8 {
+                    line.map_or(0, |bytes| font::row(bytes[col], glyph_y))
+                } else {
+                    0
+                };
+                let left = x + col * column;
+                if bits == 0 {
+                    self.run(left, y + dy, column, background, &mut write);
+                } else {
+                    for bit in 0..6 {
+                        let color = if bits & (16 >> bit) != 0 { color } else { background };
+                        self.run(left + bit * unit, y + dy, unit, color, &mut write);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Completed diagnostic lines and a time-based scroll position. If the log
+/// outruns the display, coalesce the last queued line, never a visible line.
+pub struct Log {
+    lines: [[u8; COLS]; QUEUED],
+    current: [u8; COLS],
+    col: usize,
+    first: usize,
+    len: usize,
+    offset: u64,
+    previous_frame: Option<u64>,
+    dirty: bool,
+}
+
+impl Log {
+    pub const fn new() -> Self {
+        Self { lines: [[b' '; COLS]; QUEUED], current: [b' '; COLS], col: 0, first: 0, len: 0,
+            offset: 0, previous_frame: None, dirty: false }
+    }
+
+    /// Returns true when a complete line is ready.
+    pub fn put(&mut self, byte: u8) -> bool {
+        match byte {
+            b'\n' => {
+                let at = self.len.min(QUEUED - 1);
+                self.lines[(self.first + at) % QUEUED] = self.current;
+                self.len = (self.len + 1).min(QUEUED);
+                self.current.fill(b' ');
+                self.col = 0;
+                self.dirty = true;
+                true
+            }
+            b'\r' => false,
+            _ => {
+                if let Some(col) = self.current.get_mut(self.col) {
+                    *col = if byte.is_ascii_graphic() || byte == b' ' { byte } else { b'?' };
+                    self.col += 1;
+                }
+                false
+            }
+        }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        for &byte in bytes.split(|&byte| byte == b'\n').next().unwrap_or_default().iter().take(COLS) {
+            self.put(byte);
+        }
+        self.put(b'\n');
+    }
+
+    fn line(&self, row: usize) -> Option<&[u8; COLS]> {
+        (row < self.len).then(|| &self.lines[(self.first + row) % QUEUED])
+    }
+
+    pub fn pending(&self) -> bool {
+        self.dirty || self.len > VISIBLE
+    }
+
+    pub fn advance(&mut self, now: u64) -> bool {
+        let dirty = core::mem::take(&mut self.dirty);
+        if self.len <= VISIBLE {
+            self.previous_frame = None;
+            return dirty;
+        }
+        let Some(previous) = self.previous_frame.replace(now) else { return true; };
+        // A missed refresh can cover two frames, never an entire text row.
+        let elapsed = now.saturating_sub(previous).min(FRAME_NS * 2);
+        self.offset += elapsed;
+        if self.offset >= ROW_NS {
+            self.first = (self.first + 1) % QUEUED;
+            self.len -= 1;
+            self.offset = if self.len > VISIBLE { self.offset - ROW_NS } else { 0 };
+            if self.len == VISIBLE {
+                self.previous_frame = None;
+            }
+        }
+        dirty || elapsed != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_config_selects_only_a_real_session() {
+        assert_eq!(desktop_rotation(b"# native oscar-session %rotation=90\nnative oscar-session-check"), None);
+        assert_eq!(desktop_rotation(b"native oscar-session @display=display"), Some(Rotation::Normal));
+        assert_eq!(desktop_rotation(b"  native oscar-session %rotation=90"), Some(Rotation::Clockwise));
+    }
+
+    #[test]
+    fn rotation_and_stride_preserve_every_visible_pixel() {
+        extern crate std;
+        let width = 400;
+        let height = 240;
+        let normal = Layout::new(width, height, width, (width * height * 4) as u64, PixelFormat::Bgr10, Rotation::Normal).unwrap();
+        let pitch = height + 16;
+        let rotated = Layout::new(height, width, pitch, (pitch * width * 4) as u64, PixelFormat::Bgr10, Rotation::Clockwise).unwrap();
+        let mut expected = std::vec![0; width * height];
+        let mut observed = std::vec![u32::MAX; pitch * width];
+        let mut log = Log::new();
+        log.push(b"init: started");
+        normal.draw(|i, color| expected[i] = color);
+        normal.draw_log(&log, |i, color| expected[i] = color);
+        rotated.draw(|i, color| observed[i] = color);
+        rotated.draw_log(&log, |i, color| observed[i] = color);
+        assert!(expected.contains(&normal.color(AMBER)));
+        for x in 0..width {
+            for y in 0..height {
+                assert_eq!(observed[x * pitch + height - 1 - y], expected[y * width + x]);
+            }
+            assert!(observed[x * pitch + height..(x + 1) * pitch].iter().all(|&p| p == u32::MAX));
+        }
+        assert!(Layout::new(400, 240, 400, 100_000, PixelFormat::Rgb, Rotation::Normal).is_none());
+    }
+
+    #[test]
+    fn burst_scrolls_without_replacing_visible_lines_and_then_stops() {
+        let mut log = Log::new();
+        for _ in 0..QUEUED {
+            log.push(b"old");
+        }
+        log.push(b"latest");
+        assert_eq!(&log.line(0).unwrap()[..3], b"old");
+        assert!(log.advance(0));
+        assert!(log.advance(FRAME_NS));
+        assert!(log.offset > 0 && log.offset < ROW_NS);
+        assert_eq!(log.first, 0);
+        assert!(log.advance(10 * FRAME_NS));
+        assert!(log.offset < ROW_NS);
+        for frame in 11..250 {
+            log.advance(frame * FRAME_NS);
+        }
+        assert!(!log.pending());
+        assert_eq!(log.len, VISIBLE);
+        assert_eq!(&log.line(VISIBLE - 1).unwrap()[..6], b"latest");
+        assert_eq!(log.offset, 0);
+    }
+}

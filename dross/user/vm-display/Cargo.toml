@@ -10,6 +10,7 @@ test = false
 bench = false
 
 [dependencies]
+bootinfo = { path = "../../bootinfo" }
 dross-rt = { path = "../rt", features = ["runtime"] }
 dross-abi = { path = "../../abi" }
 oscar-scanout = { path = "../scanout" }

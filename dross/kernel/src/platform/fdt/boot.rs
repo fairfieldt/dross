@@ -486,7 +486,13 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
     let profiles = modules.iter()
         .find(|m| m.0 == boot_bundle::boot_profiles::MODULE)
         .map(|&(_, offset, size)| &bytes[offset..offset + size]);
-    crate::board::boot_resources(fdt, profiles, &mut text, &mut handles);
+    let rotation = modules.iter().find(|m| m.0 == "init.conf")
+        .and_then(|&(_, offset, size)| bootinfo::splash::desktop_rotation(&bytes[offset..offset + size]));
+    #[cfg(target_arch = "aarch64")]
+    if let Some(rotation) = rotation {
+        crate::log::start_splash(rotation);
+    }
+    crate::board::boot_resources(fdt, profiles, rotation, &mut text, &mut handles);
     let (mine, theirs) = ChannelEnd::pair();
     mine.write(Message::new(text.into_bytes(), handles))
         .unwrap_or_else(|_| panic!("module bootstrap"));

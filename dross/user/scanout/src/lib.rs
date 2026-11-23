@@ -6,6 +6,8 @@
 //! firmware's surface back. Requests are 8 bytes: an op and an argument.
 //! Replies start with an i64 status (zero, or a negative errno).
 #![no_std]
+
+pub mod boot;
 use dross_rt::protocol::schema;
 
 pub const ACQUIRE: u32 = schema::SCANOUT_ACQUIRE;

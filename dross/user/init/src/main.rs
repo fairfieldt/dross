@@ -1176,6 +1176,14 @@ fn take_ends(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> Args
                 None => println!("init.conf: no unambiguous bootstrap handle {source} to transfer"),
             }
         } else if let Some((chan, name)) = a.strip_prefix('@').and_then(|r| r.split_once('=')) {
+            if chan == "boot-log" {
+                if let Some(log) = b.handle("resource/system")
+                    .and_then(|h| sys::dup(h, rights::READ | rights::TRANSFER).ok())
+                {
+                    args.handles.push((name.into(), log));
+                }
+                continue;
+            }
             if (chan, name) == ("acpi-vfct", "vfct") {
                 match acpi_vfct(b) {
                     Some((memory, length)) => {

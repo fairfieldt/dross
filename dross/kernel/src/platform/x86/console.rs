@@ -50,8 +50,8 @@ impl Write for Serial {
 
 static SERIAL: Mutex<Serial> = Mutex::new(Serial { fb: None });
 
-pub fn init(fb: &bootinfo::Framebuffer) {
-    SERIAL.lock().fb = crate::fbcon::Console::new(fb);
+pub fn init(fb: &bootinfo::Framebuffer, rotation: Option<bootinfo::splash::Rotation>) {
+    SERIAL.lock().fb = crate::fbcon::Console::new(fb, rotation);
     // SAFETY: programming COM1: no interrupts, divisor 1 (115200), 8N1, FIFOs on.
     unsafe {
         for (reg, v) in [(1, 0x00u8), (3, 0x80), (0, 0x01), (1, 0x00), (3, 0x03), (2, 0xc7), (4, 0x03)] {
@@ -129,6 +129,22 @@ pub fn resume_framebuffer() {
     });
 }
 
+pub fn end_splash() {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        if let Some(fb) = &mut SERIAL.lock().fb { fb.end_splash(); }
+    });
+}
+
+pub fn splash_frame(now: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        if let Some(mut serial) = SERIAL.try_lock()
+            && let Some(fb) = &mut serial.fb
+        {
+            fb.splash_frame(now);
+        }
+    });
+}
+
 /// For panics and fatal exceptions: does not wait for a lock another CPU may hold forever.
 /// Set by a panic, a fatal fault or a reset: the log goes back on the screen even if a program has it.
 static EMERGENCY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -138,8 +154,8 @@ pub fn emergency(args: fmt::Arguments) {
     match SERIAL.try_lock() {
         Some(mut s) => {
             // A program's pixels aren't in the console's copy of the text, so it wouldn't erase them.
-            if first && crate::fbcon::claimed() {
-                if let Some(fb) = &mut s.fb { fb.clear(); }
+            if first && let Some(fb) = &mut s.fb {
+                if fb.end_splash() || crate::fbcon::claimed() { fb.clear(); }
             }
             // What programs said before this, unless another CPU is in the middle of it.
             crate::log_ring::before_kernel_line(&mut |us, text, start, end| piece(&mut s, us, text, start, end));

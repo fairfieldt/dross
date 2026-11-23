@@ -11,7 +11,7 @@ pub mod pm;
 pub use devices::{physical_dma_below_4g, physical_dma_supported};
 /// Module-bundle boots run without board resources here; the embedded programs get them in a message of their own.
 /// What a bundle's init gets beyond its modules: the console UART, as `uart-*`, and the board's devices.
-pub fn boot_resources(fdt: &fdt::Fdt<'_>, _profiles: Option<&[u8]>, text: &mut alloc::string::String, handles: &mut Vec<Entry>) {
+pub fn boot_resources(fdt: &fdt::Fdt<'_>, _profiles: Option<&[u8]>, _rotation: Option<bootinfo::splash::Rotation>, text: &mut alloc::string::String, handles: &mut Vec<Entry>) {
     let uart = fdt.chosen().stdout().or_else(|| fdt.find_compatible(&["sifive,uart0", "ns16550a"])).expect("console UART");
     let base = uart.reg().unwrap().next().unwrap().starting_address as u64;
     let source = uart.interrupts().unwrap().next().unwrap() as u64;

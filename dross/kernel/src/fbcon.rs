@@ -2,9 +2,9 @@
 //! text moves to the top, redrawn from a copy here. The framebuffer is never read, and writes are slow too (80 ns a
 //! pixel on the Mac Pro, with interrupts off), so only cells whose character changes are written.
 
-use bootinfo::{Framebuffer, PixelFormat};
+use bootinfo::{Framebuffer, PixelFormat, splash::{self, Layout, Log, Rotation}};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Mappings of the framebuffer by programs (a display server). While there are any, the log stays off the
 /// screen, except for a panic or a reset.
@@ -12,6 +12,7 @@ static CLAIMS: AtomicUsize = AtomicUsize::new(0);
 // Serialize the last release/clear with a new display owner. Logging only reads
 // CLAIMS, so it never takes this lock while holding the serial console lock.
 static OWNERSHIP: spin::Mutex<()> = spin::Mutex::new(());
+static SPLASH_DUE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 // 120 physical rows below the 3:1-scaled application canvas stay in kernel custody.
 // The writable prefix rounds *up* to a whole page; the banner starts well after it.
@@ -27,6 +28,7 @@ impl Claim {
     pub fn new() -> Claim {
         let _ownership = OWNERSHIP.lock();
         if CLAIMS.fetch_add(1, Ordering::AcqRel) == 0 {
+            crate::log::end_splash();
             crate::println!("display: taken by a program; the log continues off screen");
         }
         Claim(())
@@ -54,6 +56,23 @@ impl Drop for Claim {
 pub fn claimed() -> bool {
     CLAIMS.load(Ordering::Acquire) != 0
 }
+
+/// Paint on an idle CPU, never from a log producer or a timer interrupt.
+/// A single shared deadline picks the CPU and stops waking it once caught up.
+pub fn splash_idle() -> Option<u64> {
+    let due = SPLASH_DUE.load(Ordering::Acquire);
+    if due == u64::MAX {
+        return None;
+    }
+    let now = crate::time::now_ns();
+    if now >= due && SPLASH_DUE.compare_exchange(due, now + splash::FRAME_NS, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        crate::log::splash_frame(now);
+    }
+    match SPLASH_DUE.load(Ordering::Acquire) {
+        u64::MAX => None,
+        due => Some(due),
+    }
+}
 use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
 
 // Larger displays use only this much of the screen for the log.
@@ -78,6 +97,10 @@ pub struct Console {
     char_h: usize,
     col: usize,
     row: usize,
+    bytes: u64,
+    splash: Option<(Layout, Log)>,
+    #[cfg(target_arch = "aarch64")]
+    _ram_backing: Option<alloc::sync::Arc<crate::memory::Memory>>,
 }
 
 // SAFETY: the framebuffer is only touched under the log's lock.
@@ -85,6 +108,7 @@ unsafe impl Send for Console {}
 
 impl Console {
     pub fn clear(&mut self) {
+        self.end_splash();
         self.col = 0;
         self.row = 0;
         // SAFETY: see Text.
@@ -96,17 +120,25 @@ impl Console {
             }
         }
     }
-    pub fn new(fb: &Framebuffer) -> Option<Self> {
-        Self::at(fb, crate::mem::virt(fb.base))
+    #[cfg(target_arch = "x86_64")]
+    pub fn new(fb: &Framebuffer, rotation: Option<Rotation>) -> Option<Self> {
+        Self::create(fb, crate::mem::virt(fb.base), rotation)
     }
     /// With the framebuffer already mapped at `address`.
     pub fn at(fb: &Framebuffer, address: u64) -> Option<Self> {
-        if fb.base == 0 || fb.width == 0 {
+        Self::create(fb, address, None)
+    }
+
+    fn create(fb: &Framebuffer, address: u64, rotation: Option<Rotation>) -> Option<Self> {
+        let (width, height, stride) = (fb.width as usize, fb.height as usize, fb.stride as usize);
+        if fb.base == 0 || width == 0 || height == 0 || stride < width
+            || (height - 1).checked_mul(stride)?.checked_add(width)?.checked_mul(4)? as u64 > fb.size
+        {
             return None;
         }
         // A phone's pixels are small too, however few of them there are across it.
         let size = if fb.width >= 2560 || fb.height >= 2000 { RasterHeight::Size32 } else { RasterHeight::Size16 };
-        let c = Console {
+        let mut c = Console {
             base: address as *mut u32,
             #[cfg(feature="enchilada-wake-peer")] board_panel:panel(fb),
             width: fb.width as usize,
@@ -118,14 +150,54 @@ impl Console {
             char_h: size.val(),
             col: 0,
             row: 0,
+            bytes: fb.size,
+            splash: None,
+            #[cfg(target_arch = "aarch64")]
+            _ram_backing: None,
         };
-        // The cells past the kept rows and columns are never written otherwise.
-        for y in 0..c.height {
-            for x in 0..c.width {
-                c.pixel(x, y, 0);
-            }
+        if !rotation.is_some_and(|rotation| c.start_splash(rotation)) {
+            c.clear();
         }
         Some(c)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn in_ram(fb: &Framebuffer, memory: alloc::sync::Arc<crate::memory::Memory>, rotation: Rotation) -> Option<Self> {
+        let mut console = Self::create(fb, crate::mem::virt(fb.base), Some(rotation))?;
+        console._ram_backing = Some(memory);
+        Some(console)
+    }
+
+    pub fn start_splash(&mut self, rotation: Rotation) -> bool {
+        if cfg!(feature = "enchilada-indicator-check") {
+            return false;
+        }
+        let Some(layout) = Layout::new(self.width, self.height, self.stride, self.bytes, self.format, rotation) else {
+            return false;
+        };
+        self.col = 0;
+        self.row = 0;
+        // The console lock (or boot-time construction) gives this writer exclusive access.
+        layout.draw(|i, color| unsafe { self.base.add(i).write_volatile(color) });
+        self.splash = Some((layout, Log::new()));
+        true
+    }
+
+    pub fn end_splash(&mut self) -> bool {
+        SPLASH_DUE.store(u64::MAX, Ordering::Release);
+        self.splash.take().is_some()
+    }
+
+    pub fn splash_frame(&mut self, now: u64) {
+        let Some((layout, log)) = self.splash.as_mut() else { return };
+        if !claimed() && log.advance(now) {
+            let base = self.base;
+            // The log lock serializes this with the first program's display claim.
+            layout.draw_log(log, |i, color| unsafe { base.add(i).write_volatile(color) });
+        }
+        if !log.pending() {
+            SPLASH_DUE.store(u64::MAX, Ordering::Release);
+        }
     }
 
     fn rows(&self) -> usize {
@@ -225,6 +297,13 @@ impl Console {
     }
 
     pub fn put(&mut self, c: char) {
+        if let Some((_, log)) = self.splash.as_mut() {
+            let byte = u8::try_from(c).unwrap_or(b'?');
+            if log.put(byte) {
+                let _ = SPLASH_DUE.compare_exchange(u64::MAX, crate::time::now_ns(), Ordering::AcqRel, Ordering::Relaxed);
+            }
+            return;
+        }
         match c {
             '\n' => return self.newline(),
             '\r' => return,
