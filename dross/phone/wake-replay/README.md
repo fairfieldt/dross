@@ -41,3 +41,16 @@ The recognizer takes 16 kHz S16LE by default. `--check-browser --pcm-48k` and `-
 exercise the built-in input's format: low-pass filter before 3:1 decimation, maintaining phase across 20 ms
 or shorter blocks. The HFP ASM format is already 16 kHz and passes through unchanged. A stream owner must
 bind the format to the authorized source; the converter never opens an input or retries on the other route.
+
+On the physical 6, the installed build returned ENOENT even with both Browser binaries present.
+The matching saved image (`f519d592b`, bundle epoch `1794770246`) predates the `/dev/open/`
+Unix route. Adding only another app file or a catalog entry cannot supply that route.
+
+For the **uninstalled** finite image, `prepare_browser_check.py --image BASE.img --record phone.json
+--fixtures PHONE_BUNDLE --out NEW_DIR` embeds the recognizer, two synthetic utterances and a once-only
+check in the RAM root. It removes the SSH server and relay, requires the existing filesystem to report
+ready and leaves the finite return and read-only disk policy in place. Nothing has to be staged or
+triggered over SSH. Qualify this check in `verify-window-vm.py` without `--fixtures` so it exercises
+what the image actually carries. For a saved, non-rejoined physical console, `../browser-probe.py`
+checks the epoch and finite guard, the image's check ID, the negative, the launcher's single fresh
+open, the positive acknowledgement and a fresh Browser frame. Neither tool operates the phone.

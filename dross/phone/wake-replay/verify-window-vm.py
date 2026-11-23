@@ -17,16 +17,36 @@ sys.path[:0] = [str(ROOT/'rv64'), str(ROOT/'phone'), str(ROOT/'desktop/tools')]
 import pack, module, abl_sim, desktop_graph
 
 
+def install_fixtures(fixture, home, rate):
+    for name in ('wake-replay','browser.kws','oscar.dict','negated.pcm','browser-samantha.pcm','en-us'):
+        if name == 'en-us': shutil.copytree(fixture/name, home/name)
+        else: shutil.copy(fixture/name, home/name)
+    fmt = ' --pcm-48k' if rate == 48000 else ''
+    for name in ('negated.pcm', 'browser-samantha.pcm'):
+        if rate == 48000:
+            subprocess.run(['ffmpeg', '-nostdin', '-loglevel', 'error', '-y', '-f', 's16le',
+                            '-ar', '16000', '-ac', '1', '-i', fixture/name, '-ar', '48000',
+                            '-f', 's16le', home/name], check=True)
+    (home/'check.sh').write_text(f'''set -e
+cd /disk/home
+s=0; ./wake-replay --open-browser{fmt} <negated.pcm || s=$?
+test "$s" = 3
+echo VOICE_NEGATIVE_REJECTED
+echo VOICE_POSITIVE_BEGIN
+./wake-replay --open-browser{fmt} <browser-samantha.pcm
+echo VOICE_ACK_RETURNED
+''')
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ('image', 'fixtures', 'browser', 'out'):
+    p.add_argument('--fixtures', type=Path, help='synthetic bundle, omit if the image carries its own check')
+    for name in ('image', 'browser', 'out'):
         p.add_argument('--'+name, type=Path, required=True)
     p.add_argument('--rate', type=int, choices=(16000, 48000), required=True,
                    help='ASM mono rate to exercise with file-only synthetic speech')
     a = p.parse_args()
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    fixture = a.fixtures.resolve()
     work = ROOT.parent / 'target/voice-vm'
     native = work/'aarch64-unknown-none/release'
     for crate, manifest in [('virtiod', ROOT/'Cargo.toml'), ('oscar-native-supervisor', ROOT/'desktop/Cargo.toml')]:
@@ -37,6 +57,10 @@ def main():
     (out/'kernel.Image').write_bytes(phone.image)
     mods = pack.unpack(phone.ramdisk)
     lines = mods['init.conf'].decode().splitlines()
+    embedded = 'check /bin/busybox 0 sh /voice-check/check.sh' in lines
+    if embedded and (a.fixtures or a.rate != 16000) or not embedded and not a.fixtures:
+        p.error('use the embedded 16 kHz check as-is, or supply fixtures for a plain image')
+    check = 'check /bin/busybox 0 sh ' + ('/voice-check/check.sh' if embedded else '/disk/home/check.sh')
     def line(prefix):
         found = [s for s in lines if s.startswith(prefix)]
         if len(found) != 1: raise ValueError(f'expected one {prefix}')
@@ -50,7 +74,7 @@ def main():
              virt('native unix-netd '), 'require fsready 60000 7265616479', line('service oscar-resourced '),
              line('service oscar-settingsd '), virt('native oscar-session '), line('service oscar-launcher '),
              line('service oscar-tray '), 'sleep 1000', 'check-timeout 60000',
-             'check /bin/busybox 0 sh /disk/home/check.sh','sleep 7000','reboot']
+             check,'sleep 7000','reboot']
     mods['init.conf'] = ('\n'.join(conf)+'\n').encode()
     mods['virtiod'] = module.compact((native/'virtiod').read_bytes())
     mods['entropy.seed'] = os.urandom(32)
@@ -60,24 +84,8 @@ def main():
     shutil.copyfile(a.browser, app/'oscar-browser-window')
     shutil.copyfile(native/'oscar-native-supervisor', app/'oscar-native-supervisor')
     home = tree/'home'; home.mkdir()
-    for name in ('wake-replay','browser.kws','oscar.dict','negated.pcm','browser-samantha.pcm','en-us'):
-        if name == 'en-us': shutil.copytree(fixture/name, home/name)
-        else: shutil.copy(fixture/name, home/name)
-    fmt = ' --pcm-48k' if a.rate == 48000 else ''
-    for name in ('negated.pcm', 'browser-samantha.pcm'):
-        if a.rate == 48000:
-            subprocess.run(['ffmpeg', '-nostdin', '-loglevel', 'error', '-y', '-f', 's16le',
-                            '-ar', '16000', '-ac', '1', '-i', fixture/name, '-ar', '48000',
-                            '-f', 's16le', home/name], check=True)
-    (home/'check.sh').write_text(f'''set -e
-cd /disk/home
-s=0; ./wake-replay --open-browser{fmt} <negated.pcm || s=$?
-test "$s" = 3
-echo VOICE_NEGATIVE_REJECTED
-echo VOICE_POSITIVE_BEGIN
-./wake-replay --open-browser{fmt} <browser-samantha.pcm
-echo VOICE_ACK_RETURNED
-''')
+    if not embedded:
+        install_fixtures(a.fixtures.resolve(), home, a.rate)
     subprocess.run([sys.executable, ROOT/'linux/mkroot.py',out/'data.img','256',tree],check=True)
     cmd = ['qemu-system-aarch64','-nodefaults','-no-reboot','-machine','virt,gic-version=3',
            '-accel','hvf' if sys.platform == 'darwin' else 'kvm','-cpu','host','-m','4G','-smp','4',

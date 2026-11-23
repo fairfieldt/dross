@@ -84,6 +84,23 @@ def check_console(text, epoch):
             or records.count(guard) != 1 or records.count(allowed) != 1
             or not records.index(epochs[0]) < records.index(guard) < records.index(allowed)):
         raise Failed('no single matching armed finite session')
+    return records
+
+
+def check_presentation(records, tag):
+    if not re.fullmatch(r'[a-f0-9]{16}', tag):
+        raise Failed('invalid embedded check ID')
+    markers = ['unixd: busybox: OSCAR_FILE_CHECK_' + tag, 'unixd: busybox: VOICE_NEGATIVE_REJECTED',
+               'unixd: busybox: VOICE_POSITIVE_BEGIN', 'unixd: busybox: browser launch acknowledged',
+               'unixd: busybox: VOICE_ACK_RETURNED']
+    if any(records.count(m) != 1 for m in markers):
+        raise Failed('incomplete or duplicated file check')
+    indices = [records.index(m) for m in markers]
+    requests = [i for i, r in enumerate(records) if re.fullmatch(r'oscar-launcher: launcher: open browser from a shell \(pid [0-9]+\)', r)]
+    frames = [i for i, r in enumerate(records) if re.fullmatch(r'oscar-browser-window: browser: presented frames=[1-9][0-9]*', r)]
+    if (indices != sorted(indices) or len(requests) != 1 or not indices[2] < requests[0] < indices[3]
+            or not frames or min(frames) <= requests[0]):
+        raise Failed('no fresh Browser presentation attributable to the command')
 
 
 def main():
@@ -92,11 +109,15 @@ def main():
     p.add_argument('--record', required=True, type=Path)
     p.add_argument('--console', type=Path, help='one saved console file, never rejoined')
     a = p.parse_args()
-    epoch = inspect(a.image, json.loads(a.record.read_bytes()))
+    record = json.loads(a.record.read_bytes())
+    epoch = inspect(a.image, record)
     print(f'Embedded browser probe epoch {epoch}; static inspection only.')
     if a.console is not None:
-        check_console(a.console.read_text(errors='replace'), epoch)
+        records = check_console(a.console.read_text(errors='replace'), epoch)
         print('Console has the expected boot epoch and finite guard/session sequence.')
+        if 'file_check' in record:
+            check_presentation(records, record['file_check'])
+            print('Embedded utterance acknowledged; Browser presented a fresh frame.')
 
 
 if __name__ == '__main__':

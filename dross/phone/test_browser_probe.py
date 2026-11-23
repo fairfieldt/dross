@@ -25,3 +25,15 @@ class Console(unittest.TestCase):
                     good.replace('qcom-probe-guard: armed', 'echo: qcom-probe-guard: armed')):
             with self.subTest(log=log), self.assertRaises(probe.Failed):
                 probe.check_console(log, self.epoch)
+
+    def test_unique_source_and_fresh_frame(self):
+        tag = '0123456789abcdef'
+        def busy(s): return 'unixd: busybox: ' + s
+        frame = 'oscar-browser-window: browser: presented frames=1'
+        run = [busy('OSCAR_FILE_CHECK_' + tag), busy('VOICE_NEGATIVE_REJECTED'), busy('VOICE_POSITIVE_BEGIN'),
+               'oscar-launcher: launcher: open browser from a shell (pid 123)', busy('browser launch acknowledged'),
+               busy('VOICE_ACK_RETURNED'), frame]
+        probe.check_presentation(run, tag)
+        for bad in [run[:-1], [frame, *run], run + [run[3]], run[:-1] + [frame[:-1] + '0'], run[1:]]:
+            with self.assertRaises(probe.Failed):
+                probe.check_presentation(bad, tag)
