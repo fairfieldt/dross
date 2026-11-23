@@ -10,7 +10,7 @@ mod seat_key;
 mod test_disk;
 
 use alloc::{format, string::String, vec};
-use dross_abi::{personality, rights, vm};
+use dross_abi::{rights, storage_shutdown, vm};
 use dross_rt::{
     Error, Handle,
     bootstrap::{self, Builder},
@@ -27,7 +27,7 @@ const TRASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_TRASH"))
 const SANS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_FONT_SANS"));
 const MONO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_FONT_MONO"));
 fn main(boot: Handle) -> i32 {
-    rv_gpu::run(boot, desktop)
+    rv_gpu::run_with_owned_shutdown(boot, desktop)
 }
 /// A font for a client, which gets the only handle, and that one read-only.
 fn font(bytes: &[u8]) -> Handle {
@@ -415,7 +415,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         .and_then(|unix| prepare_rust_sources(resources.system, unix))
     {
         println!("rv-desktop: pinned Rust source setup failed {error:?}");
-        if let Some(unix) = unix { unix.stop(); }
+        if let Some(unix) = unix { unix.stop(resources.system); }
         if let Some(services) = services { services.stop(); }
         if let Some(files) = files { files.stop(); }
         return 1;
@@ -774,7 +774,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         core::mem::forget(display);
         return 1;
     }
-    if let Some(unix) = unix { unix.stop(); }
+    if let Some(unix) = unix { unix.stop(resources.system); }
     if let Some(services) = services { services.stop(); }
     let files_clean = files.is_none_or(|files| files.stop());
     let end = sys::after_ms(5_000);
@@ -792,9 +792,8 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     println!("rv-desktop: compositor, terminal and surface reclamation PASS");
     if session_failed { 1 } else { 0 }
 }
-/// SYSTEM_EXIT also requests the Unix server's unmount. An unproved client or
-/// device stop must instead leave this owner and its services alive for the
-/// controller's bounded powered-reset recovery; never report a successful halt.
+/// Keep this owner and its services alive when shutdown is unproved so the
+/// test controller can perform its bounded powered-reset recovery.
 fn recovery_hold(system: Handle, reason: &str) -> ! {
     println!("rv-desktop: recovery hold: {reason} FAIL; controlled reset required");
     if let Ok(tasks) = live_tasks(system) { log_tasks("recovery hold", &tasks); }
@@ -1250,16 +1249,13 @@ struct Unix {
     mount_at: Option<&'static str>,
 }
 impl Unix {
-    fn stop(self) {
+    fn stop(self, system: Handle) {
         if let Some(path) = self.mount_at {
-            let (reply, sent) = sys::channel_create().expect("unmount reply");
-            let request = personality::Request { number: personality::UNMOUNT, pid: 0, tid: 0, args: [0; 6] };
-            sys::channel_write(self.admin, &request.encode(), &[sent]).expect("unmount request");
-            let mut status = [0u8; 8];
-            let got = sys::channel_read(reply, &mut status, &mut [], sys::after_ms(30_000));
-            sys::close(reply).unwrap();
-            assert_eq!(got, Ok((8, 0)), "Unix root unmount reply");
-            assert_eq!(i64::from_le_bytes(status), 0, "Unix root unmount status");
+            let deadline = sys::clock().saturating_add(storage_shutdown::DRAIN_NS);
+            if let Err(error) = unix_admin::unmount(self.admin, deadline) {
+                println!("rv-desktop: Unix filesystem drain incomplete at {path} ({error:?})");
+                recovery_hold(system, "Unix filesystem drain unproved");
+            }
             println!("rv-desktop: Unix {} unmounted", if path == "/" { "NVMe root" } else { "NVMe files at /disk" });
         }
         sys::process_terminate(self.process, 0).unwrap();
@@ -1289,7 +1285,7 @@ fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>, m
     let mut unix = Unix { process, personality, admin, mount_at: None };
     if let Some(files) = files {
         if let Err(error) = unix_admin::mount(admin, files.control, mount_at) {
-            unix.stop();
+            unix.stop(system);
             return Err(error);
         }
         unix.mount_at = Some(mount_at);
@@ -1299,7 +1295,7 @@ fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>, m
                 Ok((image, _)) => sys::close(image).unwrap(),
                 Err(error) => {
                     println!("rv-desktop: required NVMe program {path}: {error:?}");
-                    unix.stop();
+                    unix.stop(system);
                     return Err(error);
                 }
             }

@@ -561,22 +561,28 @@ pub struct BootResources<'a> {
 }
 /// Kernel bootstrap and hardware bring-up shared by the probe and desktop image.
 pub fn run(channel: Handle, after: impl FnOnce(Option<Framebuffer>, BootResources) -> i32) -> i32 {
-    run_inner(channel, after, Probe::Graphics)
+    run_inner(channel, after, Probe::Graphics, sys::system_exit)
+}
+/// The desktop owns its filesystem shutdown and returns from `after` when its
+/// local participants have finished.
+pub fn run_with_owned_shutdown(channel: Handle, after: impl FnOnce(Option<Framebuffer>, BootResources) -> i32) -> i32 {
+    run_inner(channel, after, Probe::Graphics, sys::system_exit_now)
 }
 /// Dedicated controller acceptance image; does not change the desktop's startup.
 pub fn run_usb_hotplug(channel: Handle) -> i32 {
-    run_inner(channel, |_, _| 0, Probe::Hotplug)
+    run_inner(channel, |_, _| 0, Probe::Hotplug, sys::system_exit)
 }
 pub fn run_usb(channel: Handle) -> i32 {
-    run_inner(channel, |_, _| 0, Probe::Usb)
+    run_inner(channel, |_, _| 0, Probe::Usb, sys::system_exit)
 }
-pub fn run_storage(channel: Handle) -> i32 {run_inner(channel,|_,_|0,Probe::Storage)}
+pub fn run_storage(channel: Handle) -> i32 {run_inner(channel,|_,_|0,Probe::Storage, sys::system_exit)}
 #[derive(Clone,Copy,PartialEq)]
 enum Probe { Graphics, Usb, Storage, Hotplug }
 fn run_inner(
     channel: Handle,
     after: impl FnOnce(Option<Framebuffer>, BootResources) -> i32,
     mode: Probe,
+    finish: fn(Handle, u64) -> !,
 ) -> i32 {
     let mut first = alloc::vec![0u8; dross_abi::MSG_BYTES];
     let mut handles = alloc::vec![Handle(0); dross_abi::MSG_HANDLES];
@@ -642,5 +648,5 @@ fn run_inner(
     }
     sys::close(resource).unwrap();
     sys::close(irq_resource).unwrap();
-    sys::system_exit(system, code as u64)
+    finish(system, code as u64)
 }

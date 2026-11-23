@@ -34,10 +34,7 @@ pub fn unmount(admin: Handle, deadline: u64) -> Result<(), wire::UnmountError> {
     if deadline <= now {
         return Err(Transport(Error::TimedOut));
     }
-    let request = wire::Request { number: wire::UNMOUNT, pid: 0, tid: 0, args: [0, deadline, 0, 0, 0, 0] };
-    let (reply, receiver) = Channel::pair().map_err(Transport)?;
-    sys::channel_write(admin, &request.encode(), &[receiver.as_handle().as_raw()]).map_err(Transport)?;
-    let _ = receiver.into_raw();
+    let reply = send(admin, wire::UNMOUNT, &[], deadline, None).map_err(Transport)?;
     let mut bytes = [0; 16];
     let until = deadline.saturating_add(wire::UNMOUNT_REPLY_GRACE_NS);
     let (n, h) = sys::channel_read(reply.as_handle().as_raw(), &mut bytes, &mut [], until).map_err(Transport)?;
