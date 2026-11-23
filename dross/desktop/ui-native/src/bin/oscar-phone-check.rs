@@ -254,7 +254,8 @@ fn run(boot: &Bootstrap) -> Result<(), BackendError> {
     println!("phone-check: window open");
     loop {
         read_buttons(events, &mut receiver, &mut check, &mut ready);
-        let view = (check, receiver.slider(), ready, confirm_motor);
+        let slider_position = receiver.slider();
+        let view = (check, slider_position, ready, confirm_motor);
         if displayed != Some(view) {
             displayed = Some(view);
             ui.set_enabled(keys, ready);
@@ -272,7 +273,7 @@ fn run(boot: &Bootstrap) -> Result<(), BackendError> {
                 refresh(&mut ui, label, value);
             }
             for (index, label) in slider_rows.into_iter().enumerate() {
-                let current = view.1 == Some(SliderState::Position(SLIDER[index].0));
+                let current = slider_position == Some(SliderState::Position(SLIDER[index].0));
                 let value = if current {
                     "Here"
                 } else if check.slider[index] {
@@ -294,10 +295,10 @@ fn run(boot: &Bootstrap) -> Result<(), BackendError> {
             refresh(
                 &mut ui,
                 slider_note,
-                if !ready {
-                    "Waiting for input service."
-                } else {
-                    "Move the slider to all three positions."
+                match (ready, slider_position) {
+                    (false, _) => "Waiting for input service.",
+                    (true, Some(SliderState::Unknown)) => "No slider position detected.",
+                    (true, _) => "Move the slider to all three positions.",
                 },
             );
         }
