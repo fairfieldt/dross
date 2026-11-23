@@ -206,3 +206,24 @@ fn unknown_needs_a_long_hold_and_a_position_a_short_one() {
     r.hold(IDLE, SILENT, SLIDER_POSITION_MS + 10);
     assert_eq!(r.rx.slider(), Some(SliderState::Position(Position::Silent)));
 }
+
+#[test]
+fn refused_slider_seeds_unknown_while_all_pmic_keys_press_and_release() {
+    let (mut worker, seed) = Worker::new(1, IDLE, None, 0, 1);
+    assert_eq!(seed.payload, Payload::Slider(SliderState::Unknown));
+    let pressed = Raw { pon_status: 1, gpio_vol_down: 0, gpio_vol_up: 0 };
+    let mut events = std::vec::Vec::new();
+    for (ms, raw) in [(10, pressed), (70, pressed), (100, IDLE), (160, IDLE)] {
+        let mut out = [None; MAX_PER_POLL];
+        let n = worker.poll(raw, None, ms, u64::from(ms) * 1_000_000, &mut out);
+        for record in out.into_iter().take(n).flatten() {
+            let Payload::Key(event) = record.payload else { panic!("unexpected slider event"); };
+            events.push((event.key, event.edge));
+        }
+    }
+    assert_eq!(events.len(), 6);
+    for key in Key::ALL {
+        assert!(events.contains(&(key, Edge::Press)));
+        assert!(events.contains(&(key, Edge::Release)));
+    }
+}

@@ -14,3 +14,10 @@ Pin pages, register offsets and field positions follow the OnePlus kernel "R11",
 Rows come from the stock `tri_state_key` and `gpio_keys/hallsensor_key` nodes (plan buttons-vibration-led.md 4.4).
 GPIO 0-3 and 81-84 are secure-world pins (Linux master `sdm845-oneplus-common.dtsi` `gpio-reserved-ranges`) and
 are never rows. GPIO 49, 50, 88, 99, 125 belong to `qcom_touch.rs`.
+
+
+The active and suspend states of the three alert-slider pins select GPIO inputs with drive code zero
+(2 mA) and bias code zero. The Enchilada project 17819 / hardware 22 overlay digest is
+`0905d5482a86ccaf32e5dbf84edcc7522e3e5b8665b1da671f6ca2b4d0999dd5`.
+The Dross physical inventory found all three CTL words at `0x1` on entry.
+See `results/kernel-boundary-hardware-20261123/oneplus6/pmic-usb2-inventory/physical-1/trial.console.log`.

@@ -313,6 +313,14 @@ fn run(handle: Handle) -> i32 {
     let before = hw.pon_config();
     let irq_mode = mode.starts_with("irq-");
     let mode = if irq_mode { &mode[4..] } else { mode };
+    if mode == "slider" {
+        let mut slider_pins = [Pin(pages[0]), Pin(pages[1]), Pin(pages[3])];
+        if let Err(e) = qcom_tlmm::prepare_slider_inputs(&mut slider_pins) {
+            out!("buttons: slider input configuration refused: {e:?}");
+            sys::log_written();
+            return 1;
+        }
+    }
     if irq_mode {
         hw.irq = irq_setup(&boot, &pages);
         if hw.irq.is_none() {
