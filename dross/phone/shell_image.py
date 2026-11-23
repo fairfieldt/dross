@@ -132,13 +132,13 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
     cutout = PANEL[board]['cutout']
     if probe_ms is None:
         # 0 is no end, to both workers. init has nothing more to do but wait (ten years) for the console to say
-        # the host asked for a restart, which is the only thing dwc3d says in normal use.
+        # the host asked for a restart, or for the launcher to request restart or power-off.
         usb, session_ms, usb_line = '%usb-stay=1', 0, 'service'
-        end = ['wait usbdone 315360000000', 'sleep 300', 'reboot']
+        end = ['wait usbdone 315360000000', 'sleep 300', 'reboot powersystem']
     else:
         until = probe_ms + TAIL_MS
         usb, session_ms, usb_line = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms, 'native'
-        end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot']
+        end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot powersystem']
     values = {'ufs': ' '.join(UFS), 'modem_files': ' '.join(MODEM_FILES), 'modem': ' '.join(MODEM),
               'disk_fresh': ' %disk-fresh=1' if fresh_disk else ' %disk-preserve=1' if read_only else '', 'usb': ' '.join(USB) + ' ' + usb, 'usb_line': usb_line,
               'session_ms': session_ms, 'touch': ' '.join(TOUCH), 'keys': ' '.join(f'@{name}={name}' for name in KEYS),

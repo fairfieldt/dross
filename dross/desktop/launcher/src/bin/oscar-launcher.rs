@@ -49,7 +49,7 @@ use oscar_launcher::{Decision, HEIGHT, Launcher, MenuAction, Outcome, PERMISSION
 use oscar_launcher::routing::{CheckedExits, Connections, Driver, Graphics, Provider, reap_children};
 use oscar_text::TextSystem;
 use oscar_text_native::{map_font, packed_fonts};
-use oscar_ui::{BackendError, Event, Ui, UiOptions};
+use oscar_ui::{Alert, Answer, BackendError, Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
 /// How often the list of programs is read again while nothing asks for it.
@@ -2065,7 +2065,8 @@ impl Desktop<'_> {
             MenuAction::Restart => Program { command: "restart".into(), name: intl.format(&m::restart()) },
             MenuAction::ShutDown => Program { command: "shut down".into(), name: intl.format(&m::shut_down()) },
         }).collect();
-        let mut launcher = Launcher::build(&mut ui, &programs);
+        let power_indices = power.map(|_| [actions.len() - 2, actions.len() - 1]);
+        let mut launcher = Launcher::build_menu(&mut ui, &programs, power_indices);
         if self.b.value("touch") == Some("1") {
             launcher.finger_sized(&mut ui);
         }
@@ -2080,15 +2081,25 @@ impl Desktop<'_> {
                     Outcome::Stay => {}
                     Outcome::Dismiss => return Ok(None),
                     Outcome::Launch(index) => {
-                        let request: &[u8] = match &actions[index] {
+                        let (choice, question, request) = match &actions[index] {
                             MenuAction::App(app) => return Ok(Some(app.clone())),
-                            MenuAction::Restart => b"rest",
-                            MenuAction::ShutDown => b"poff",
+                            MenuAction::Restart => (m::restart(), m::restart_question(), b"rest"),
+                            MenuAction::ShutDown => (m::shut_down(), m::shut_down_question(), b"poff"),
                         };
-                        if let Some(channel) = power {
-                            let _ = sys::channel_write(channel, request, &[]);
+                        let alert = Alert::new(choice.clone(), question).destructive(choice);
+                        let dialog = alert.open(&mut ui)?;
+                        loop {
+                            if self.stop_requested() || self.hot_key_pressed() { return Ok(None); }
+                            let event = ui.wait(sys::after_ms(100))?;
+                            if event == Event::CloseRequested { return Ok(None); }
+                            if let Some(answer) = dialog.handle(&event) {
+                                if answer == Answer::Confirm && let Some(channel) = power {
+                                    sys::channel_write(channel, request, &[]).map_err(|_| BackendError::Disconnected)?;
+                                    return Ok(None);
+                                }
+                                break;
+                            }
                         }
-                        return Ok(None);
                     }
                 },
             }

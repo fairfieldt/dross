@@ -499,3 +499,42 @@ fn a_press_on_the_clock_is_reported_only_when_asked_and_its_panel_opens_under_it
     assert_eq!(s.take_tray_press(), None);
     consistent(&mut s);
 }
+
+#[test]
+fn the_shell_closes_a_busy_tray_panel_without_waiting_for_its_client() {
+    let mut s = Server::new(640, 480).unwrap();
+    let app = create(&mut s, 1, "One");
+    s.set_launcher();
+    press(&mut s, 545, 464);
+    assert!(s.take_launcher_request());
+    s.enable_tray_panels();
+    s.set_tray_icon(1, Some(tray_icon(0xff0000))).unwrap();
+    for (client, dismissal) in [(2, "escape"), (3, "same icon"), (4, "outside")] {
+        press(&mut s, 14, 464);
+        assert_eq!(s.take_tray_press(), Some(1));
+        s.connect_tray_panel(client, 1);
+        let panel = create(&mut s, client, "Wi-Fi");
+        let rect = s.window_rect(panel).unwrap();
+        let (x, y) = (rect.0 + 10, rect.1 + 8);
+        for (x, down) in [(x, true), (x + 40, true), (x + 40, false)] {
+            s.input(Input::Pointer { x, y, down });
+        }
+        assert_eq!(s.window_rect(panel), Some(rect), "the top of a panel cannot drag it");
+        match dismissal {
+            "escape" => key(&mut s, Key::Escape, 0),
+            "same icon" => press(&mut s, 14, 464),
+            _ => { let (x, y, _, _) = s.window_rect(app).unwrap(); press(&mut s, x + 25, y + 40); }
+        }
+        assert_eq!(s.window_rect(panel), None);
+        assert_eq!(s.focused(), Some(app));
+        assert_eq!(s.take_tray_press(), None);
+        consistent(&mut s);
+    }
+    // The radio was busy before it even created its window: don't open it after a second click.
+    press(&mut s, 14, 464);
+    assert_eq!(s.take_tray_press(), Some(1));
+    press(&mut s, 14, 464);
+    s.connect_tray_panel(5, 1);
+    let out = s.request(5, Packet::new(1, 0, Message::Create { width: 160, height: 100, title: "Wi-Fi".into() }));
+    assert!(!out.iter().any(|d| matches!(d.packet.message, Message::Created { .. })));
+}

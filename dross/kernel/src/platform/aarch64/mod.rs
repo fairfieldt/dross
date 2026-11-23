@@ -116,6 +116,8 @@ const PSCI_HVC: u8 = 1;
 const PSCI_SMC: u8 = 2;
 static PSCI: AtomicU8 = AtomicU8::new(PSCI_NONE);
 static CAN_POWER_OFF: AtomicBool = AtomicBool::new(false);
+/// On a phone, only an explicit request may turn it off. Exiting a test or a panic still restarts.
+static PHONE_POWER_OFF: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
 struct SpinStart { mpidr: u64, start: u64 }
@@ -528,8 +530,17 @@ pub mod power {
     pub fn reset() -> ! { retained("System.reset") }
     #[cfg(feature = "apple-restart-qualification")]
     pub fn off(_ok: bool) -> ! { retained("power.off") }
-    /// A power-off request: here, the end of a passed run (a platform's own power-off goes through its owner).
-    pub fn soft_off() -> ! { off(true) }
+    /// A user's power-off request. The generic test and panic exit paths still use `off`.
+    pub fn soft_off() -> ! {
+        #[cfg(not(feature = "apple-restart-qualification"))]
+        if PHONE_POWER_OFF.load(Ordering::Relaxed) {
+            crate::log_ring::finish();
+            let status = psci(SYSTEM_OFF, 0, 0, 0);
+            crate::println!("aarch64: firmware returned {status} from power off; restarting");
+            psci_reset()
+        }
+        off(true)
+    }
     // No diagnostics here: recursive early faults must not fault while logging.
     #[cfg(feature = "apple-restart-qualification")]
     pub(super) fn psci_reset() -> ! { cpu::halt_forever() }
@@ -595,6 +606,8 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
         Ordering::Relaxed,
     );
     CAN_POWER_OFF.store(board.can_power_off, Ordering::Relaxed);
+    PHONE_POWER_OFF.store(matches!(board.psci, board::Psci::Smc)
+        && fdt.root().compatible().all().any(|name| name == "qcom,sdm845"), Ordering::Relaxed);
     match board.uart {
         board::Uart::Pl011(base) => UART.store(mem::map_mmio(base, 4096), Ordering::Relaxed),
         board::Uart::Geni(base) => {

@@ -408,9 +408,14 @@ impl Tray {
         println!("tray: time zone {name}{}", if matches!(set, Some(Ok(()))) { "" } else { " refused" });
     }
 
-    fn window(&self, (width, height): (u32, u32), title: oscar_intl::Msg) -> Result<Ui<WindowBackend>, BackendError> {
+    fn window(&self, anchor: Option<u32>, (width, height): (u32, u32), title: oscar_intl::Msg) -> Result<Ui<WindowBackend>, BackendError> {
         let (ours, theirs) = sys::channel_create().map_err(|_| BackendError::Disconnected)?;
-        if sys::channel_write(self.tray, b"CONN", &[theirs]).is_err() {
+        let mut anchored = *b"PANE0000";
+        let request: &[u8] = match anchor {
+            Some(id) => { anchored[4..].copy_from_slice(&id.to_le_bytes()); &anchored }
+            None => b"CONN",
+        };
+        if sys::channel_write(self.tray, request, &[theirs]).is_err() {
             let _ = sys::close(ours);
             let _ = sys::close(theirs);
             return Err(BackendError::Disconnected);
@@ -427,28 +432,29 @@ impl Tray {
     }
 
     /// A press on an icon opens its panel, closes it if it's the one open, and otherwise changes panels.
-    fn pressed(&mut self, icon: u32) {
+    fn pressed(&mut self, icon: u32, explicit: bool) {
         println!("tray: press {icon}");
         let was = self.open.take().map(|open| open.icon);
-        if was == Some(icon) {
+        if !explicit && was == Some(icon) {
             return;
         }
+        let anchor = explicit.then_some(icon);
         let opened = match icon {
             WIFI_ICON => self.services.wifi.as_ref().map(|wifi| wifi.operations).and_then(|operations| {
-                let mut ui = self.window(WIFI_SIZE, oscar_panels::m::wifi_title()).ok()?;
+                let mut ui = self.window(anchor, WIFI_SIZE, oscar_panels::m::wifi_title()).ok()?;
                 let root = ui.root();
 
                 let panel = WifiPanel::build(&mut ui, root, operations);
                 Some(Open { icon, ui, panel: Panel::Wifi(panel) })
             }),
             BATTERY_ICON => self.battery.and_then(|_| {
-                let mut ui = self.window(BATTERY_SIZE, m::battery_title()).ok()?;
+                let mut ui = self.window(anchor, BATTERY_SIZE, m::battery_title()).ok()?;
                 let panel = BatteryPanel::build(&mut ui);
                 Some(Open { icon, ui, panel: Panel::Battery(panel) })
             }),
             CLOCK_PRESS => {
                 let current = self.services.zone();
-                self.window(ZONE_SIZE, oscar_panels::m::zone_title()).ok().map(|mut ui| {
+                self.window(anchor, ZONE_SIZE, oscar_panels::m::zone_title()).ok().map(|mut ui| {
                     let root = ui.root();
 
                     let panel = ZonePanel::build(&mut ui, root, &current);
@@ -456,14 +462,14 @@ impl Tray {
                 })
             }
             VOLUME_ICON => self.volume.and_then(|volume| {
-                let mut ui = self.window(VOLUME_SIZE, oscar_panels::m::volume_title()).ok()?;
+                let mut ui = self.window(anchor, VOLUME_SIZE, oscar_panels::m::volume_title()).ok()?;
                 let root = ui.root();
 
                 let panel = VolumePanel::build(&mut ui, root, volume);
                 Some(Open { icon, ui, panel: Panel::Volume(panel) })
             }),
             WIRED_ICON => self.wired.and_then(|_| {
-                let mut ui = self.window(NETWORK_SIZE, m::network_title()).ok()?;
+                let mut ui = self.window(anchor, NETWORK_SIZE, m::network_title()).ok()?;
                 let panel = NetworkPanel::build(&mut ui);
                 Some(Open { icon, ui, panel: Panel::Network(panel) })
             }),
@@ -581,7 +587,9 @@ impl Tray {
         let mut bytes = [0u8; 16];
         loop {
             match sys::channel_read(self.tray, &mut bytes, &mut [], 0) {
-                Ok((8, 0)) if &bytes[..4] == b"PRES" => self.pressed(u32::from_le_bytes(bytes[4..8].try_into().unwrap())),
+                Ok((8, 0)) if matches!(&bytes[..4], b"OPEN" | b"PRES") => {
+                    self.pressed(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), &bytes[..4] == b"OPEN");
+                }
                 Ok(_) => {}
                 Err(Error::ShouldWait | Error::TimedOut) => return true,
                 Err(_) => return false,
@@ -729,6 +737,7 @@ fn main(bootstrap: Handle) -> i32 {
     };
     // Whatever an earlier run drew is no longer kept up to date.
     let _ = sys::channel_write(tray.tray, b"CLER", &[]);
+    let _ = sys::channel_write(tray.tray, b"PNLS", &[]);
     if let Some(stop) = tray.service.stop_channel() {
         let _ = sys::channel_bind(stop, notify, 1 << STOP_BIT);
     }

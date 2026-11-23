@@ -411,9 +411,14 @@ pub struct Launcher {
     results: Id<Results>,
     names: Vec<String>,
     commands: Vec<String>,
+    power: Option<(Id<oscar_ui::widgets::Row>, [(Id<oscar_ui::widgets::Button>, usize); 2])>,
 }
 impl Launcher {
     pub fn build<B: Backend>(ui: &mut Ui<B>, programs: &[Program]) -> Self {
+        Self::build_menu(ui, programs, None)
+    }
+    /// Power choices stay visible on opening the launcher and remain available by name in search.
+    pub fn build_menu<B: Backend>(ui: &mut Ui<B>, programs: &[Program], power_indices: Option<[usize; 2]>) -> Self {
         let names: Vec<String> = programs.iter().map(|p| p.name.clone()).collect();
         let commands = programs.iter().map(|p| p.command.clone()).collect();
         let root = ui.root();
@@ -431,6 +436,12 @@ impl Launcher {
                 .submit_on_enter()
                 .max_bytes(128),
         );
+        let power = power_indices.map(|[restart, off]| {
+            use oscar_ui::widgets::{Button, Row};
+            let row = ui.add(body, Row::new().gap(8));
+            let buttons = [(ui.add(row, Button::new(m::restart())), restart), (ui.add(row, Button::new(m::shut_down())), off)];
+            (row, buttons)
+        });
         let results = ui.add(body, Results::new());
         ui.focus(field);
         let launcher = Self {
@@ -438,6 +449,7 @@ impl Launcher {
             results,
             names,
             commands,
+            power,
         };
         launcher.refresh(ui);
         launcher
@@ -451,7 +463,12 @@ impl Launcher {
             .cloned()
             .zip(self.commands.iter().map(String::as_str))
             .collect();
-        let matching = matches(ui.intl(), &pairs, &query);
+        let mut matching = matches(ui.intl(), &pairs, &query);
+        if let Some((row, buttons)) = &self.power {
+            let browsing = query.trim().is_empty();
+            ui.set_visible(*row, browsing);
+            if browsing { matching.retain(|index| !buttons.iter().any(|(_, i)| i == index)); }
+        }
         let names = &self.names;
         ui.update(self.results, |results, cx| {
             results.show(cx, names, &matching)
@@ -468,6 +485,9 @@ impl Launcher {
     /// Makes the field and each row tall enough for a finger. For a session with no pointer but touch.
     pub fn finger_sized<B: Backend>(&self, ui: &mut Ui<B>) {
         ui.set_min_size(self.field, 0, TOUCH_ROW);
+        if let Some((_, buttons)) = &self.power {
+            for (button, _) in buttons { ui.set_min_size(*button, 0, TOUCH_ROW); }
+        }
         ui.update(self.results, |results, _| results.min_row = TOUCH_ROW);
         self.refresh(ui);
     }
@@ -481,6 +501,9 @@ impl Launcher {
             }
             Event::Submitted(id) if id == self.field => self.chosen(ui),
             Event::Activated(id) if id == self.results => self.chosen(ui),
+            Event::Activated(id) => self.power.as_ref()
+                .and_then(|(_, buttons)| buttons.iter().find(|(button, _)| id == *button))
+                .map_or(Outcome::Stay, |(_, index)| Outcome::Launch(*index)),
             Event::UnhandledKey { key: Key::Down, .. } => {
                 ui.update(self.results, |r, _| r.step(true));
                 Outcome::Stay

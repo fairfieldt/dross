@@ -22,6 +22,8 @@ settings = {{Settings}}
 
 restart = {{Restart}}
 shut-down = {{Shut Down}}
+restart-question = {{Close apps and restart?}}
+shut-down-question = {{Close apps and shut down?}}
 
 permission-title = {{Permission}}
 permission-microphone = {{{$command} wants to listen to the microphone.}}

@@ -73,6 +73,19 @@ class NoProvisionedPeer(unittest.TestCase):
                 )
 
 
+class SessionPower(unittest.TestCase):
+    def test_the_launcher_and_console_end_the_same_session(self):
+        for board in ('enchilada', 'fajita'):
+            for duration in (None, 20000):
+                text = shell_image.configuration(board, duration)
+                [power] = lines(text, 'service powerd ')
+                self.assertIn('@usbdone=session', fields(power))
+                self.assertIn('@powermenu=power-menu', fields(power))
+                self.assertIn('@+usbdone=done', text)
+                self.assertIn('@powermenu=power-menu', next(line for line in text.splitlines() if ' oscar-launcher ' in line))
+                self.assertIn('reboot powersystem', text.splitlines())
+
+
 class HardwareCheck(unittest.TestCase):
     def test_each_phone_uses_existing_userdata_and_a_ram_host_key(self):
         for board in ('enchilada', 'fajita'):

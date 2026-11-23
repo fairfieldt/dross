@@ -1,4 +1,6 @@
 use crate::{idle, read};
+mod phone_credential;
+
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sync::Mutex, sys};
@@ -497,12 +499,15 @@ pub const SCREENSHOT_OPEN: &[u8] = b"STRT";
 enum TrayRequest {
     Clear,
     Icon(u32, Option<Canvas>),
-    Connect,
+    Connect(Option<u32>),
+    Panels,
 }
 /// Anything else is not what the tray's program sends, and ends its channel.
 fn tray_request(bytes: &[u8], handles: usize) -> Option<TrayRequest> {
     match (bytes.len(), handles) {
-        (4, 1) if bytes == TRAY_CONNECT => Some(TrayRequest::Connect),
+        (4, 1) if bytes == TRAY_CONNECT => Some(TrayRequest::Connect(None)),
+        (4, 0) if bytes == b"PNLS" => Some(TrayRequest::Panels),
+        (8, 1) if bytes[..4] == *b"PANE" => Some(TrayRequest::Connect(Some(u32::from_le_bytes(bytes[4..8].try_into().unwrap())))),
         (4, 0) if bytes == TRAY_CLEAR => Some(TrayRequest::Clear),
         (8 | TRAY_ICON_BYTES, 0) if bytes[..4] == *TRAY_ICON => {
             let id = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
@@ -1449,7 +1454,7 @@ fn run_common(
             let mut gone = false;
             while let Some(id) = server.take_tray_press() {
                 let mut pressed = [0; 8];
-                pressed[..4].copy_from_slice(TRAY_PRESSED);
+                pressed[..4].copy_from_slice(if server.explicit_tray_panels() { b"OPEN" } else { TRAY_PRESSED });
                 pressed[4..].copy_from_slice(&id.to_le_bytes());
                 // A program that's behind misses a press rather than holding up the desktop.
                 let _ = sys::channel_write(channel, &pressed, &[]);
@@ -1462,10 +1467,12 @@ fn run_common(
                         Some(TrayRequest::Icon(id, icon)) => {
                             let _ = server.set_tray_icon(id, icon);
                         }
-                        Some(TrayRequest::Connect) => {
+                        Some(TrayRequest::Panels) => server.enable_tray_panels(),
+                        Some(TrayRequest::Connect(icon)) => {
                             let id = next_connection;
                             if connect(&mut connections, &mut next_connection, notify, handles[0]) {
-                                server.set_tray_client(id);
+                                if let Some(icon) = icon { server.connect_tray_panel(id, icon); }
+                                else { server.set_tray_client(id); }
                             }
                         }
                         None => {
@@ -1914,7 +1921,7 @@ mod seat_tests {
         assert_eq!(image.pixels()[255], 255, "only the color is kept");
         assert!(tray_request(&icon[..icon.len() - 1], 0).is_none());
         assert!(tray_request(&icon, 1).is_none());
-        assert!(matches!(tray_request(TRAY_CONNECT, 1), Some(TrayRequest::Connect)));
+        assert!(matches!(tray_request(TRAY_CONNECT, 1), Some(TrayRequest::Connect(None))));
         assert!(tray_request(TRAY_CONNECT, 0).is_none());
         assert!(tray_request(b"", 0).is_none());
         assert!(tray_request(TRAY_PRESSED, 0).is_none());

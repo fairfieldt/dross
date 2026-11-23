@@ -215,6 +215,7 @@ fn a_tray_panel_drops_down_over_the_app_or_home_and_closes_with_a_tap_elsewhere(
         let (x, y, w, h) = s.window_rect(panel).unwrap();
         assert_eq!(y, s.status_height() as i32);
         consistent(&mut s);
+        s.present_shared(2, panel, 2, |pixels| pixels.fill(0x123456)).unwrap();
         // The panel itself is drawn over Home: most of its area differs from Home's.
         let now = s.render().pixels().to_vec();
         let area: Vec<usize> = (y..y + h as i32)

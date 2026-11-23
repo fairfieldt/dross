@@ -135,6 +135,7 @@ impl Window {
     }
     /// The edges a press here would resize.
     fn edges_at(&self, x: i32, y: i32) -> Option<Edges> {
+        if self.tray { return None; }
         self.min_size?;
         let frame = self.frame();
         let (right, bottom) = (frame.x + frame.w as i32, frame.y + frame.h as i32);
@@ -184,14 +185,14 @@ impl Window {
             self.x,
             self.y,
             self.front.width() + BORDER * 2,
-            self.front.height() + TITLE_H + BORDER,
+            self.front.height() + if self.tray { BORDER * 2 } else { TITLE_H + BORDER },
         )
     }
     fn content(&self) -> Rect {
         let (x, y) = if self.popup {
             (self.x, self.y)
         } else {
-            (self.x + BORDER as i32, self.y + TITLE_H as i32)
+            (self.x + BORDER as i32, self.y + if self.tray { BORDER } else { TITLE_H } as i32)
         };
         Rect::new(x, y, self.front.width(), self.front.height())
     }
@@ -204,7 +205,7 @@ impl Window {
         }
     }
     fn close(&self) -> Rect {
-        if self.popup {
+        if self.popup || self.tray {
             return Rect::new(self.x, self.y, 0, 0);
         }
         let inset = if self.rtl { 5 } else { self.frame().w as i32 - 21 };
@@ -498,8 +499,6 @@ pub struct Server {
     cursor: Cursor,
     hardware_cursor: bool,
     capture: Option<u32>,
-    /// A launcher listens for its hot key.
-    launcher: bool,
     launcher_wanted: bool,
     /// The launcher is shutting down. New app windows must hear the close request too.
     closing_apps: bool,
@@ -552,7 +551,6 @@ impl Server {
             cursor: Cursor::Arrow,
             hardware_cursor: false,
             capture: None,
-            launcher: false,
             launcher_wanted: false,
             closing_apps: false,
             centered: Vec::new(),
@@ -588,7 +586,8 @@ impl Server {
     }
     /// Says a launcher is listening, so that its hot key is taken rather than passed to a window.
     pub fn set_launcher(&mut self) {
-        self.launcher = true;
+        self.desktop.launcher = true;
+        self.damage_desktop();
     }
     /// Whether the launcher's hot key was pressed since last asked.
     pub fn take_launcher_request(&mut self) -> bool {
@@ -896,9 +895,17 @@ impl Server {
             }
             out.push(Self::delivery(w, 0, Message::Focus(false)));
         }
+        // Keep the panel open while a dialog above it takes the keyboard.
+        let leaving_tray = self.windows.iter().position(|w| w.tray
+            && self.focus.is_some_and(|old| self.descends_from(old, w.id))
+            && !id.is_some_and(|next| self.descends_from(next, w.id)));
         self.damage_window(self.focus);
         self.damage_window(id);
         self.focus = id;
+        if let Some(index) = leaving_tray {
+            out.push(Self::delivery(&self.windows[index], 0, Message::Closed));
+            self.remove(index, out);
+        }
         self.damage_desktop();
         // A tray panel opened on Home drops down over it: Home stays.
         let tray = self.windows.iter().any(|w| Some(w.id) == id && w.tray);
@@ -976,7 +983,11 @@ impl Server {
             let child = self.children.iter().find(|c| c.client == client).copied();
             // In the touch shell a tray panel keeps its size and drops down from the status bar, over the app it was
             // opened on, in that app's family so that both are shown.
-            let tray_panel = self.text_seat.mobile && child.is_none() && self.tray_client(client);
+            let tray_panel = child.is_none() && self.tray_client(client);
+            if self.desktop.panel_requests.iter().any(|&(owner, icon)| owner == client && self.desktop.panel_wanted != Some(icon))
+            {
+                return Err(Fault::Ownership);
+            }
             let (width, height) = if tray_panel {
                 let size = self.work_size();
                 (width.min(size.0), height.min(size.1))
@@ -1028,7 +1039,7 @@ impl Server {
             }
             let mut front = Canvas::new(width, height)?;
             // A dialog opens over something the user is looking at: no black, before its first frame comes.
-            if child.is_some() {
+            if child.is_some() || tray_panel {
                 front.pixels_mut().fill(Theme::FACE);
             }
             let pending = if shared {
@@ -1045,7 +1056,7 @@ impl Server {
                 .map(|w| w.x + (w.front.width() + BORDER * 2) as i32)
                 .max();
             let frame_w = width + BORDER * 2;
-            let frame_h = height + TITLE_H + BORDER;
+            let frame_h = height + if tray_panel { BORDER * 2 } else { TITLE_H + BORDER };
             let centered = self.centered.contains(&client).then(|| {
                 (
                     (self.screen.width().saturating_sub(frame_w) / 2) as i32,
@@ -1094,7 +1105,7 @@ impl Server {
                     }
                 });
             // The app shown now, which the panel opens over; none over Home.
-            let tray_parent = self.focus.filter(|_| tray_panel && !self.text_seat.home).map(|mut root| {
+            let tray_parent = self.focus.filter(|_| tray_panel && self.text_seat.mobile && !self.text_seat.home).map(|mut root| {
                 while let Some(parent) = self.windows.iter().find(|w| w.id == root).and_then(|w| w.parent) {
                     root = parent;
                 }
@@ -1453,6 +1464,9 @@ impl Server {
     }
     fn remove(&mut self, index: usize, out: &mut Vec<Delivery>) {
         let w = self.windows.remove(index);
+        if w.tray && self.desktop.panel_requests.iter().any(|&(owner, icon)| owner == w.owner && self.desktop.panel_wanted == Some(icon)) {
+            self.desktop.panel_wanted = None;
+        }
         let selected = self.desktop.switcher.get(self.desktop.selected).copied();
         if let Some(replacement) = self.windows.iter()
             .find(|other| other.owner == w.owner && other.parent.is_none() && !other.popup)
@@ -1540,6 +1554,7 @@ impl Server {
         while let Some(i) = self.windows.iter().position(|w| w.owner == client) {
             self.remove(i, &mut out);
         }
+        self.desktop.panel_requests.retain(|&(owner, _)| owner != client);
         out
     }
     /// Keys the window server keeps for itself: true if this was one.
@@ -1558,6 +1573,9 @@ impl Server {
                     self.set_focus(Some(id), out);
                 }
             }
+            Key::Escape if self.popup_index().is_none() && self.windows.iter().any(|w| w.tray && Some(w.id) == self.focus) => {
+                self.dismiss_tray(out);
+            }
             Key::Escape if !self.desktop.switcher.is_empty() => {
                 self.finish_switch(false, out);
             }
@@ -1573,7 +1591,7 @@ impl Server {
                 }
             }
             // Super-Space opens the launcher, when a launcher is listening.
-            Key::Character(' ') if mods.has(Mods::SUPER) && self.launcher => {
+            Key::Character(' ') if mods.has(Mods::SUPER) && self.desktop.launcher => {
                 self.launcher_wanted |= state == KeyState::Press;
             }
             _ => return false,
@@ -1677,7 +1695,7 @@ impl Server {
                 Some(Input::Gamepad { buttons, .. }) => buttons,
                 _ => 0,
             };
-            if self.launcher && buttons & GAMEPAD_STEAM != 0 && before & GAMEPAD_STEAM == 0 {
+            if self.desktop.launcher && buttons & GAMEPAD_STEAM != 0 && before & GAMEPAD_STEAM == 0 {
                 self.launcher_wanted = true;
             }
             self.gamepad = Some(input);
@@ -1782,7 +1800,12 @@ impl Server {
                 self.pointer = (x, y);
                 if self.desktop_pointer(x, y, down, &mut out) { self.update_cursor(); return out; }
                 let mut pressed = down && !self.down;
-                if pressed { self.finish_switch(false, &mut out); }
+                if pressed {
+                    self.finish_switch(false, &mut out);
+                    if self.popup_index().is_none() && !self.windows.iter().any(|w| w.tray && w.frame().contains(x, y)) {
+                        self.desktop.panel_wanted = None;
+                    }
+                }
                 if pressed && let Some(index) = self.popup_index() {
                     let popup = &self.windows[index];
                     if popup.frame().contains(x, y) {
@@ -1833,7 +1856,7 @@ impl Server {
                                         pointer: (x, y),
                                         size: (w.front.width(), w.front.height()),
                                     });
-                                } else if y < w.content().y && !self.text_seat.mobile {
+                                } else if !w.tray && y < w.content().y && !self.text_seat.mobile {
                                     w.right_edge = None;
                                     self.drag = Some((id, x - w.x, y - w.y));
                                 } else if w.content().contains(x, y) {
@@ -2080,6 +2103,10 @@ impl Server {
             0x24282a,
         );
         bevel(c, w.frame(), Theme::FACE, false);
+        if w.tray {
+            c.blit(&w.front, w.content().x, w.content().y);
+            return;
+        }
         let active = Some(w.id) == focus;
         let title = Rect::new(w.x + 3, w.y + 3, w.frame().w - 6, TITLE_H - 5);
         c.fill(title, if active { Theme::TITLE } else { 0x686a6b });

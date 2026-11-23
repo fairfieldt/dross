@@ -48,6 +48,11 @@ pub(super) struct Desktop {
     pub clock_pressable: bool,
     /// Where along the taskbar the last reported press was, so that its panel opens above it.
     pub tray_anchor: i32,
+    pub launcher: bool,
+    /// The tray accepts explicit open requests, so the shell can cancel even while Wi-Fi is busy.
+    pub panel_protocol: bool,
+    pub panel_wanted: Option<u32>,
+    pub panel_requests: Vec<(Client, u32)>,
 }
 fn tray_width(icons: usize) -> u32 {
     TRAY_W.max(6 + TRAY_STEP * icons as u32 + 2)
@@ -111,6 +116,10 @@ fn switch_layout(bounds: Rect, count: usize) -> SwitchLayout {
 /// The taskbar clock's width, which a 12-hour clock's longer text needs more of.
 fn clock_width(twelve_hour: bool) -> u32 {
     CLOCK_W.max(crate::status::clock_chars(twelve_hour) * crate::canvas::char_w() as u32 + 14)
+}
+const LAUNCHER_W: u32 = 54;
+fn launcher_rect(bounds: Rect, clock: u32) -> Rect {
+    Rect::new(bounds.w as i32 - (clock + LAUNCHER_W + 5) as i32, bounds.h as i32 - 27, LAUNCHER_W - 3, 24)
 }
 fn task_rect(bounds: Rect, tray: u32, clock: u32, index: usize, count: usize) -> Rect {
     let available = bounds.w.saturating_sub(tray + clock + 12);
@@ -186,6 +195,8 @@ impl Server {
     }
     /// Takes every status icon away, as when the program that draws them ends.
     pub fn clear_tray(&mut self) {
+        self.desktop.panel_protocol = false;
+        self.desktop.panel_wanted = None;
         self.desktop.tray.clear();
         self.desktop.tray_pressed.clear();
         self.tray_changed();
@@ -197,6 +208,35 @@ impl Server {
     /// Whether a press on the clock is reported, as `CLOCK_PRESS` from `take_tray_press`.
     pub fn set_clock_pressable(&mut self, pressable: bool) {
         self.desktop.clock_pressable = pressable;
+    }
+    pub fn enable_tray_panels(&mut self) {
+        self.desktop.panel_protocol = true;
+    }
+    pub fn explicit_tray_panels(&self) -> bool {
+        self.desktop.panel_protocol && !self.text_seat.mobile
+    }
+    pub fn connect_tray_panel(&mut self, client: Client, icon: u32) {
+        self.set_tray_client(client);
+        if self.tray_client(client) { self.desktop.panel_requests.push((client, icon)); }
+    }
+    pub(super) fn dismiss_tray(&mut self, out: &mut Vec<Delivery>) {
+        if let Some(i) = self.windows.iter().position(|w| w.tray) {
+            out.push(Self::delivery(&self.windows[i], 0, Message::Closed));
+            self.remove(i, out);
+        }
+    }
+    fn press_tray(&mut self, id: Option<u32>, x: i32, out: &mut Vec<Delivery>) {
+        if self.explicit_tray_panels() {
+            let previous = self.desktop.panel_wanted;
+            self.dismiss_tray(out);
+            self.desktop.panel_wanted = id.filter(|icon| Some(*icon) != previous);
+            self.desktop.tray_pressed.clear();
+            if self.desktop.panel_wanted.is_none() { return; }
+        }
+        if let Some(id) = id && self.desktop.tray_pressed.len() < MAX_TRAY_ICONS {
+            self.desktop.tray_pressed.push(id);
+            self.desktop.tray_anchor = x;
+        }
     }
     /// Where a tray panel this wide opens: above the last press, inside the screen.
     pub(super) fn tray_panel_x(&self, frame_w: u32) -> i32 {
@@ -359,20 +399,19 @@ impl Server {
                 let r = tray_rect(bounds, *i);
                 Rect::new(r.x - 3, r.y - 3, r.w + 6, r.h + 6).contains(x, y)
             }) {
-                // A program that's behind misses presses rather than acting on a pile of old ones.
-                if self.desktop.tray_pressed.len() < MAX_TRAY_ICONS {
-                    self.desktop.tray_pressed.push(self.desktop.tray[index].0);
-                    self.desktop.tray_anchor = x;
-                }
+                self.press_tray(Some(self.desktop.tray[index].0), x, out);
                 self.down = down;
                 return true;
             }
             let clock = clock_width(self.desktop.twelve_hour);
             if self.desktop.clock_pressable && x >= bounds.w as i32 - clock as i32 - 4 {
-                if self.desktop.tray_pressed.len() < MAX_TRAY_ICONS {
-                    self.desktop.tray_pressed.push(CLOCK_PRESS);
-                    self.desktop.tray_anchor = x;
-                }
+                self.press_tray(Some(CLOCK_PRESS), x, out);
+                self.down = down;
+                return true;
+            }
+            self.press_tray(None, x, out);
+            if self.desktop.launcher && launcher_rect(bounds, clock).contains(x, y) {
+                self.launcher_wanted = true;
                 self.down = down;
                 return true;
             }
@@ -381,7 +420,7 @@ impl Server {
             let id = entries
                 .iter()
                 .enumerate()
-                .find(|(i, _)| task_rect(bounds, tray, clock, *i, entries.len()).contains(x, y))
+                .find(|(i, _)| task_rect(bounds, tray, clock + if self.desktop.launcher { LAUNCHER_W } else { 0 }, *i, entries.len()).contains(x, y))
                 .map(|(_, w)| w.id);
             if let Some(id) = id {
                 self.activate_window(id, out);
@@ -417,7 +456,7 @@ pub(super) fn paint(
         }
         let active_owner = active.map(|w| w.owner);
         for (i, w) in entries.iter().enumerate() {
-            let r = task_rect(bounds, tray, clock_width(desktop.twelve_hour), i, entries.len());
+            let r = task_rect(bounds, tray, clock_width(desktop.twelve_hour) + if desktop.launcher { LAUNCHER_W } else { 0 }, i, entries.len());
             let active = Some(w.owner) == active_owner;
             bevel(
                 c,
@@ -439,6 +478,11 @@ pub(super) fn paint(
             }
         }
         let width = clock_width(desktop.twelve_hour);
+        if desktop.launcher {
+            let r = launcher_rect(bounds, width);
+            bevel(c, r, Theme::FACE, false);
+            c.text(r.x + 8, r.y + 4, "Open", Theme::INK, r);
+        }
         let clock = Rect::new(bounds.w as i32 - width as i32 - 4, bar.y + 5, width, 24);
         bevel(c, clock, Theme::FACE, true);
         let time = crate::status::clock_text(desktop.minute, desktop.twelve_hour);
