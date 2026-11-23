@@ -51,4 +51,4 @@ python3 dross/toolchain/stint/test-machine.py \
   --server-binary /path/to/webb3-server --stint-source /path/to/stint-checkout
 ```
 
-The test creates an isolated webb3 database, device owner, certificate authority, scripted model and workspace. It requests machine enrollment through the guest, approves it through webb3, sends a task and checks the shell result in the server's projected transcript. It then restarts the server and checks a follow-up on the same session.
+The test creates an isolated webb3 database, device owner, certificate authority, scripted model and workspace. It requests machine enrollment through the guest, approves it through webb3, sends a task and checks the shell result in the server's projected transcript. It then restarts the server, sends a follow-up, powers off the guest and boots from the same disk. A third turn checks that the guest can resume the session and read the file written on the first turn.
