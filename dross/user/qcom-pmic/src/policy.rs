@@ -73,11 +73,12 @@ impl Client {
                 Peripheral(ppid, b as usize)
             }
             // The battery client may set the charge-current limit, the charge watchdog and its
-            // check-in, and nothing else on the charger. The policy that decides when is
-            // powerd's, over this narrow window; no other register is writable.
+            // check-in, and nothing else on the charger, and each only to the values the Fajita
+            // charge owner uses (driver/fajita-charger). The policy that decides when is powerd's,
+            // over this narrow window; no other register or value is writable.
             pmic::WRITE if self == Self::Battery && b <= u8::MAX.into() && (a >> 32) == 1 => {
                 let address = a as u16;
-                if !matches!(address, 0x1061 | 0x1643 | 0x1651 | 0x1653) || (a >> 16) & 0xf != 2 {
+                if (a >> 16) & 0xffff != 2 || !battery_value_allowed(address, b as u8) {
                     return Err(Error::AccessDenied);
                 }
                 BatteryWrite(address, b as u8)
@@ -135,6 +136,26 @@ impl Client {
             _ => return Err(Error::AccessDenied),
         })
     }
+}
+
+/// PMI8998 SID 2, R11 smb-reg.h. FAST_CHARGE_CURRENT_CFG (0x1061) in 25 mA steps: 0, or at most
+/// 3 (75 mA, the native window's opening request; it then holds 2, 50 mA). WD_CFG (0x1651): off or
+/// the timer on. SNARL_BARK_BITE_WD_CFG (0x1653): the inherited 0x0f or the owner's 0x83 (bite
+/// disables charging, 8 s bite). BARK_BITE_WDOG_PET (0x1643): the pet bit only; the register is a
+/// command and reads back as nothing, so it is the one write without a readback comparison.
+pub fn battery_value_allowed(address: u16, value: u8) -> bool {
+    match address {
+        0x1061 => value <= 3,
+        0x1651 => value <= 1,
+        0x1653 => matches!(value, 0x0f | 0x83),
+        0x1643 => value == 1,
+        _ => false,
+    }
+}
+
+/// Whether the owner compares a battery write with what the register then reads.
+pub fn battery_write_reads_back(address: u16) -> bool {
+    address != 0x1643
 }
 
 fn key_ppid(a: u64) -> Result<u16, Error> {
@@ -240,6 +261,26 @@ mod tests {
         );
         assert!(ask(Client::KeyIrq, pmic::WRITE, (1 << 32) | 0x0816, 1).is_ok());
         assert!(ask(Client::KeyIrq, pmic::IRQ_CLEAR, 0x008, 1).is_ok());
+    }
+
+    #[test]
+    fn battery_writes_are_four_registers_and_their_owner_values_only() {
+        let w = |address: u64, value: u64| ask(Client::Battery, pmic::WRITE, (1 << 32) | 0x2_0000 | address, value);
+        for (address, value) in [(0x1061, 0), (0x1061, 2), (0x1061, 3), (0x1651, 0), (0x1651, 1), (0x1653, 0x0f), (0x1653, 0x83), (0x1643, 1)] {
+            assert_eq!(w(address, value), Ok(Operation::BatteryWrite(address as u16, value as u8)));
+        }
+        for (address, value) in [(0x1061, 4), (0x1061, 0x14), (0x1651, 2), (0x1653, 0), (0x1653, 0x80), (0x1643, 0), (0x1060, 0), (0x1070, 0), (0x1370, 0)] {
+            assert_eq!(w(address, value), Err(Error::AccessDenied), "{address:#x}={value:#x}");
+        }
+        // Another slave, stray high address bits or a multi-byte write.
+        assert_eq!(ask(Client::Battery, pmic::WRITE, (1 << 32) | 0x3_1061, 0), Err(Error::AccessDenied));
+        assert_eq!(ask(Client::Battery, pmic::WRITE, (1 << 32) | 0x102_1061, 0), Err(Error::AccessDenied));
+        assert_eq!(ask(Client::Battery, pmic::WRITE, (2 << 32) | 0x2_1061, 0), Err(Error::AccessDenied));
+        // Only the battery client.
+        for client in [Client::Keys, Client::Vibra, Client::Inventory, Client::Reset] {
+            assert_eq!(ask(client, pmic::WRITE, (1 << 32) | 0x2_1061, 0), Err(Error::AccessDenied));
+        }
+        assert!(battery_write_reads_back(0x1061) && !battery_write_reads_back(0x1643));
     }
 
     #[test]

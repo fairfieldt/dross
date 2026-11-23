@@ -430,6 +430,10 @@ impl Owner {
                     .map_err(|e| self.error(e.into()))?;
                 Ok(u64::from_le_bytes(bytes))
             }
+            Operation::BatteryWrite(address, value) if !policy::battery_write_reads_back(address) => {
+                self.bus.write(2, address, &[value]).map_err(|e| self.error(e.into()))?;
+                Ok(u64::from(value))
+            }
             Operation::BatteryWrite(address, value) => {
                 let wrote = self.bus.write(2, address, &[value]);
                 let mut readback = [0u8; 1];
