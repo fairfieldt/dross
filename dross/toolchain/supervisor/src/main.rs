@@ -49,9 +49,13 @@ fn main(bootstrap: Handle) -> i32 {
             other => panic!("console result {other:?}"),
         }
     }
-    assert!(output.starts_with(b"BIN\xff\0END"));
-    sys::log(core::str::from_utf8(&output[8..]).expect("diagnostic output"));
-    dross_rt::println!("std-supervisor: binary console passed");
+    if option_env!("DROSS_STD_CUSTOM_PROGRAM") == Some("1") {
+        sys::log(core::str::from_utf8(&output).expect("custom program diagnostic output"));
+    } else {
+        assert!(output.starts_with(b"BIN\xff\0END"));
+        sys::log(core::str::from_utf8(&output[8..]).expect("diagnostic output"));
+        dross_rt::println!("std-supervisor: binary console passed");
+    }
     dross_rt::println!("std-supervisor: exit={code}");
     sys::system_exit(system, if code == 0 { 0 } else { 1 })
 }

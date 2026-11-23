@@ -18,6 +18,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--out', type=Path, required=True, help='Evidence directory outside target/')
 parser.add_argument('--smp', type=int, default=4)
 parser.add_argument('--seconds', type=int, default=120)
+parser.add_argument('--source-manifest-only', action='store_true', help='Record source hashes without a rebuildable source archive')
 parser.add_argument('--audit', action='store_true', help='Run kernel allocation, IPC, wait and capability audit checks at boot')
 parser.add_argument('--program', type=Path, help='Run this native executable instead of the standard fixture')
 parser.add_argument('--marker', help='Required success text for --program')
@@ -143,10 +144,12 @@ command = ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel',
            '-device', 'isa-debug-exit,iobase=0xf4,iosize=4', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none', *extra_devices]
 if args.program:
     record = snapshot(DROSS.parent, args.out, image, command,
-                      paths=['dross/toolchain', 'dross/abi', 'dross/kernel', 'dross/user/rt', 'dross/stage-image.py', 'driver'])
+                      paths=['dross/toolchain', 'dross/abi', 'dross/kernel', 'dross/user/rt', 'dross/stage-image.py', 'driver'],
+                      archive_source=not args.source_manifest_only)
 else:
     record = snapshot(DROSS, args.out, image, command,
-                      paths=['toolchain', 'abi', 'kernel', 'user/rt', 'stage-image.py'])
+                      paths=['toolchain', 'abi', 'kernel', 'user/rt', 'stage-image.py'],
+                      archive_source=not args.source_manifest_only)
 record['elf'] = check(image, 'x86_64')
 start = time.monotonic()
 with (args.out / 'serial.log').open('w') as log:
