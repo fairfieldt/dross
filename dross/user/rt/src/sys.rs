@@ -487,13 +487,14 @@ pub fn adsp_start(authority:Handle,initialized:Handle,bundle:Handle)->Result<Han
 pub fn adsp_core_state(running:Handle)->Result<u32>{
     syscall(n::ADSP_CORE_STATE,[running.0 as u64,0,0,0,0,0]).map(|v|v as u32)
 }
+/// A scoped SDM845 ADSP FIFO/PCM operation (see `dross_abi::adsp_playback`).
+pub fn adsp_playback(handle: Handle, op: u64, a: u64, b: u64, c: u64) -> Result<u64> {
+    syscall(n::ADSP_PLAYBACK, [handle.0 as u64, op, a, b, c, 0])
+}
+
 /// The fixed speaker test tone on a Running ADSP after adsp_core_state.
 pub fn adsp_speaker_tone(running:Handle)->Result<u64>{
     syscall(n::ADSP_SPEAKER_TONE,[running.0 as u64,0,0,0,0,0])
-}
-/// The 6T's TFA9894 identity on a Running ADSP after adsp_core_state: REVISIONNUMBER.
-pub fn adsp_speaker_probe(running:Handle)->Result<u16>{
-    syscall(n::ADSP_SPEAKER_PROBE,[running.0 as u64,0,0,0,0,0]).map(|v|v as u16)
 }
 
 /// Bluetooth UART (GENI engine 6) under this process's held Bluetooth lease

@@ -16,6 +16,8 @@ pub mod max98927;
 pub mod native;
 pub mod pas_prepare;
 pub mod power;
+pub mod playback;
+pub mod playback_fence;
 pub mod q6core;
 pub mod speaker_bus;
 pub mod speaker_power;

@@ -1,6 +1,8 @@
 //! Simulated ADSP GLINK peer on fake SMEM, shared by tests/adsp_apr.rs and
 //! tools/check-adsp-start.py (which runs it behind the kernel's APR stage).
 #![allow(dead_code)]
+extern crate alloc;
+use self::alloc::{vec, vec::Vec};
 use qcom_audio::{adsp_glink::{Shared, TX_BYTES}, q6core};
 
 pub const DESC: usize = 0x100;
@@ -125,7 +127,7 @@ impl AudioDsp {
         if self.silent.contains(&op) {
             return;
         }
-        let mut basic = |status: u32| {
+        let basic = |status: u32| {
             let mut p = op.to_le_bytes().to_vec();
             p.extend_from_slice(&status.to_le_bytes());
             (0x0001_10e8, p, 0)

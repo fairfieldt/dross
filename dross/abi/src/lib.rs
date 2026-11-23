@@ -19,6 +19,8 @@ pub mod secure_firmware;
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
+pub mod adsp_playback;
+
 pub mod sys {
     pub const SIO_ADMAC_GUARD:u64=123;
     /// Fixed typed initial-boot SIO SID2 deny transaction; see sio_admac_deny.
@@ -121,10 +123,7 @@ pub mod sys {
     /// amplifier off. Needs this process's Apps/UFS DMA domain
     /// for the ADSP's SMMU bank. No sample, gain, route or timing operand.
     pub const ADSP_SPEAKER_TONE: u64 = 144;
-    /// (AdspRunning READ,0,0,0,0,0) -> REVISIONNUMBER. Once per Running, after ADSP_CORE_STATE, on the OnePlus 6T:
-    /// the TFA9894's reset pulse and one read of its revision register over the speaker bus, then the amplifier held
-    /// in reset. Nothing is written to the amplifier. NotSupported on a board without an admitted TFA9894.
-    pub const ADSP_SPEAKER_PROBE: u64 = 155;
+    // 155 was ADSP_SPEAKER_PROBE, the unused TFA9894-only qualification syscall. Reserved.
     /// (process SIGNAL): the account the process is charged to, as a handle. A process started without one is charged
     /// to a child of its creator's, so the account's subtree is the process and everything it started in turn: a job.
     /// Refused (AccessDenied) unless that account is strictly below the caller's own. Account handles carry SIGNAL
@@ -159,6 +158,8 @@ pub mod sys {
     /// (QcomIpc resource WRITE, operation, a, 0, 0, 0) -> value; operations in `secure_firmware::ipc`.
     /// The SoC-global parts of Qualcomm IPC: ring the shared doorbell, allocate an SMEM item under the hardware lock.
     pub const QCOM_IPC: u64 = 163;
+    /// Fixed process-bound SDM845 muted playback FIFO and PCM aperture. See `adsp_playback`.
+    pub const ADSP_PLAYBACK: u64 = 164;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

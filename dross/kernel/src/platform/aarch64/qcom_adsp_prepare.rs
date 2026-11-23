@@ -27,6 +27,9 @@ use spin::Mutex;
 static ADMITTED: AtomicBool = AtomicBool::new(false);
 static USED: AtomicBool = AtomicBool::new(false);
 static RETAINED: Mutex<Option<Arc<InitializedSession>>> = Mutex::new(None);
+#[cfg(not(test))]
+pub(super) fn retained() -> bool { RETAINED.lock().is_some() }
+
 /// Fixed three-handle boundary. No address, PAS selector, size, timer or optional
 /// operands exist. Object kind/rights checks follow under the handle-table lock.
 pub(crate) fn input_handles(args: [u64; 6]) -> Result<(u32, u32, u32), Error> {

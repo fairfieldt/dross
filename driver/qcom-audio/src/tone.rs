@@ -178,6 +178,7 @@ pub struct Tone {
     pending: Option<Pending>,
     /// Amplifier action handed out and not yet reported.
     amp_pending: bool,
+    muted: bool,
     clock_on: bool,
     port_started: bool,
     map: Option<u32>,
@@ -224,6 +225,7 @@ impl Tone {
             next_token: first_token,
             pending: None,
             amp_pending: false,
+            muted: false,
             clock_on: false,
             port_started: false,
             map: None,
@@ -240,6 +242,13 @@ impl Tone {
             last_now: 0,
         })
     }
+    /// Use the same playback and teardown order with no actuator actions.
+    pub fn muted(first_token: u32) -> Result<Self> {
+        let mut playback = Self::new(first_token)?;
+        playback.muted = true;
+        Ok(playback)
+    }
+
     pub fn stage(&self) -> Stage {
         self.stage
     }
@@ -286,6 +295,7 @@ impl Tone {
             CoppOpen => Route,
             Route => Format,
             Format => Run,
+            Run if self.muted => Write,
             Run => AmpOn,
             AmpOn => Write,
             Write if (self.writes as usize) < PERIODS => Write,
@@ -694,6 +704,52 @@ impl Tone {
         }
         Ok(Packet { bytes: b, len })
     }
+}
+
+/// Check the exact playback command shape, including the only allowed port,
+/// stream, DMA aperture and PCM period. Tokens, DSP map handles and COPP IDs
+/// are correlated by the owner.
+pub(crate) fn allows_playback(bytes: &[u8]) -> bool {
+    let Ok(h) = Header::parse(bytes) else { return false };
+    if h.token < 2 || bytes.len() < 20 {
+        return false;
+    }
+    use Stage::*;
+    let stage = match (h.opcode, bytes.len()) {
+        (AFE_SVC_CMD_SET_PARAM, 68) => if get32(bytes, 64) == 0 { ClockOff } else { ClockOn },
+        (AFE_PORT_CMD_SET_PARAM_V2, 68) => PortConfig,
+        (AFE_PORT_CMD_DEVICE_START, 24) => PortStart,
+        (AFE_PORT_CMD_DEVICE_STOP, 24) => PortStop,
+        (ASM_CMD_SHARED_MEM_MAP_REGIONS, 40) => Map,
+        (ASM_CMD_SHARED_MEM_UNMAP_REGIONS, 24) => Unmap,
+        (ASM_STREAM_CMD_OPEN_WRITE_V3, 36) => Open,
+        (ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2, 44) => Format,
+        (ASM_SESSION_CMD_RUN_V2, 32) => Run,
+        (ASM_DATA_CMD_WRITE_V2, 52) => Write,
+        (ASM_DATA_CMD_EOS, 20) => Eos,
+        (ASM_STREAM_CMD_CLOSE, 20) => Close,
+        (ADM_CMD_DEVICE_OPEN_V5, 48) => CoppOpen,
+        (ADM_CMD_MATRIX_MAP_ROUTINGS_V5, 36) => Route,
+        (ADM_CMD_DEVICE_CLOSE_V5, 20) => CoppClose,
+        _ => return false,
+    };
+    let mut playback = Tone::new(2).unwrap();
+    playback.stage = stage;
+    match stage {
+        Write => {
+            let period = get32(bytes, 36);
+            if period as usize >= PERIODS {
+                return false;
+            }
+            playback.writes = period as u8;
+            playback.map = Some(get32(bytes, 28));
+        }
+        Unmap => playback.map = Some(get32(bytes, 20)),
+        Route => playback.copp = Some(get16(bytes, 32)),
+        CoppClose => playback.copp = Some(h.destination_port),
+        _ => {}
+    }
+    playback.packet(h.token).is_ok_and(|canonical| canonical.bytes() == bytes)
 }
 
 /// One period of the sine, 1 kHz at 48 kHz, peak PEAK (-12 dBFS):
