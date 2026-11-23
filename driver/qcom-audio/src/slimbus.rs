@@ -95,45 +95,106 @@ pub fn disconnect_port(tid: u8, device_la: u8, port: u8) -> Message {
     }
 }
 
+/// `SLIM_CH_DATAF_LPCM_AUDIO` (`reference/slimbus.h:367`).
+pub const DATAF_LPCM_AUDIO: u8 = 1;
+/// `SLIM_AUTO_ISO` (`reference/slimbus.h:318`).
+pub const PROT_AUTO_ISO: u8 = 1;
+/// `SLIM_CH_AUXF_NOT_APPLICABLE` (`reference/slimbus.h:374`).
+pub const AUXF_NONE: u8 = 0;
+/// `SLIM_CH_REMOVE` (`reference/slimbus.h:361`).
+pub const CH_REMOVE: u8 = 2;
+
+/// The six bytes `ngd_allocbw` puts in a `SLIM_USR_MC_DEF_ACT_CHAN` for one channel
+/// (`slim-msm-ngd.c:1078-1105`):
+///
+/// ```text
+/// [0] dataf << 5 | la & 0x1f
+/// [1] sampleszbits >> 2 | coeff3 << 5 | auxf << 6
+/// [2] rootexp << 4 | prot
+/// [3] prrate
+/// [4] tid
+/// [5] channel
+/// ```
+///
+/// `rootexp` and `prrate` are the framer's, which is the manager's state, so the caller supplies
+/// them; everything else follows from the channel's properties.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DefineActivate {
+    pub dataf: u8,
+    pub la: u8,
+    pub sampleszbits: u8,
+    pub coeff3: bool,
+    pub auxf: u8,
+    pub rootexp: u8,
+    pub prot: u8,
+    pub prrate: u8,
+}
+impl DefineActivate {
+    /// The hands-free channel's define, on `la`, with the framer's root exponent and prescaler.
+    pub fn hands_free(la: u8, props: ChannelProps, rootexp: u8, prrate: u8) -> Self {
+        Self {
+            dataf: if props.lpcm { DATAF_LPCM_AUDIO } else { 0 },
+            la,
+            sampleszbits: props.sampleszbits,
+            coeff3: false,
+            auxf: AUXF_NONE,
+            rootexp,
+            prot: if props.push { 2 } else { PROT_AUTO_ISO },
+            prrate,
+        }
+    }
+
+    /// The six payload bytes, in the stock order.
+    pub fn payload(&self, tid: u8, channel: u8) -> Vec<u8> {
+        alloc::vec![
+            (self.dataf << 5) | (self.la & 0x1f),
+            (self.sampleszbits >> 2) | ((self.coeff3 as u8) << 5) | (self.auxf << 6),
+            (self.rootexp << 4) | self.prot,
+            self.prrate,
+            tid,
+            channel,
+        ]
+    }
+}
+
 /// `SLIM_USR_MC_DEF_ACT_CHAN` followed by `SLIM_USR_MC_RECONFIG_NOW`, the pair `ngd_allocbw` sends
-/// for a define-and-activate (`slim-msm-ngd.c:1022-1165`): the channel's define goes first, then the
-/// reconfiguration is committed. The define's own parameter block is the manager's.
-pub fn define_activate(tid: u8, channel: u8) -> [Message; 2] {
+/// (`slim-msm-ngd.c:1102-1118`): the six-byte define first, then the commit with `[tid, la]`.
+pub fn define_activate(tid: u8, define: DefineActivate, channel: u8) -> [Message; 2] {
     [
         Message {
             la: LA_MANAGER,
             mt: MT_DEST_REFERRED_USER,
             mc: USR_DEF_ACT_CHAN,
             tid,
-            payload: alloc::vec![channel],
+            payload: define.payload(tid, channel),
         },
         Message {
             la: LA_MANAGER,
             mt: MT_DEST_REFERRED_USER,
             mc: USR_RECONFIG_NOW,
             tid: tid.wrapping_add(1),
-            payload: alloc::vec![channel],
+            payload: alloc::vec![tid.wrapping_add(1), define.la],
         },
     ]
 }
 
-/// `SLIM_USR_MC_CHAN_CTRL` followed by `SLIM_USR_MC_RECONFIG_NOW`: how a channel is activated or
-/// removed (`slim-msm-ngd.c:1022-1165`).
-pub fn channel_control(tid: u8, channel: u8, control: u8) -> [Message; 2] {
+/// `SLIM_USR_MC_CHAN_CTRL` followed by `SLIM_USR_MC_RECONFIG_NOW`: how a channel is removed
+/// (`slim-msm-ngd.c:1129-1160`): `[(SLIM_CH_REMOVE << 6) | la, tid, channel]`, then `[tid, la]`.
+pub fn channel_remove(tid: u8, la: u8, channel: u8) -> [Message; 2] {
     [
         Message {
             la: LA_MANAGER,
             mt: MT_DEST_REFERRED_USER,
             mc: USR_CHAN_CTRL,
             tid,
-            payload: alloc::vec![channel, control],
+            payload: alloc::vec![(CH_REMOVE << 6) | (la & 0x1f), tid, channel],
         },
         Message {
             la: LA_MANAGER,
             mt: MT_DEST_REFERRED_USER,
             mc: USR_RECONFIG_NOW,
             tid: tid.wrapping_add(1),
-            payload: alloc::vec![channel],
+            payload: alloc::vec![tid.wrapping_add(1), la],
         },
     ]
 }

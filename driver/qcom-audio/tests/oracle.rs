@@ -356,12 +356,15 @@ fn the_define_and_the_channel_control_are_the_allocbw_pairs() {
     assert!(ngd.contains("txn.mc = SLIM_USR_MC_DEF_ACT_CHAN;"), "the define-and-activate message");
     assert!(ngd.contains("txn.mc = SLIM_USR_MC_CHAN_CTRL;"), "and the channel control");
     // The pairs the route builds, for 8 kHz and 16 kHz alike.
-    let [define, commit] = qcom_audio::slimbus::define_activate(4, 161);
-    assert_eq!((define.mc, define.payload.as_slice()), (0x21, &[161][..]));
-    assert_eq!((commit.mc, commit.payload.as_slice()), (0x24, &[161][..]));
+    let props = qcom_audio::slimbus::ChannelProps::hands_free(8_000).expect("8 kHz");
+    let define = qcom_audio::slimbus::DefineActivate::hands_free(0x0b, props, 4, 6);
+    let [defined, commit] = qcom_audio::slimbus::define_activate(4, define, 161);
+    assert_eq!(defined.mc, 0x21);
+    assert_eq!(defined.payload.len(), 6, "a define has six bytes, not one");
+    assert_eq!((commit.mc, commit.payload.as_slice()), (0x24, &[5, 0x0b][..]));
     assert_eq!(commit.tid, 5, "the next transaction id");
-    let [control, commit] = qcom_audio::slimbus::channel_control(6, 161, 1);
-    assert_eq!((control.mc, control.payload.as_slice()), (0x23, &[161, 1][..]));
+    let [control, commit] = qcom_audio::slimbus::channel_remove(6, 0x0b, 161);
+    assert_eq!((control.mc, control.payload.as_slice()), (0x23, &[(2 << 6) | 0x0b, 6, 161][..]));
     assert_eq!(commit.mc, 0x24);
 }
 
@@ -370,7 +373,11 @@ fn the_header_word_the_base_and_the_word_writes_are_the_stock_ones() {
     // `SLIM_MSG_ASM_FIRST_WORD(l, mt, mc, dt, ad) = l | mt<<5 | mc<<8 | dt<<15 | ad<<16`.
     let header = reference("slim-msm.h");
     assert!(header.contains("((l) | ((mt) << 5) | ((mc) << 8) | ((dt) << 15) | ((ad) << 16))"));
-    assert_eq!(qcom_audio::ngd::header(6, 0x2, 0x2c, 0xff), 0x00ff_2c46);
+    // The length byte is the whole byte count: a 7-byte connect packs 0x47, and the parent's
+    // hardware accepted a 10-byte query as 0x4a and a 7-byte report as 0xc7.
+    assert_eq!(qcom_audio::ngd::header(7, 0x2, 0x2c, 0xff), 0x00ff_2c47);
+    assert_eq!(qcom_audio::ngd::header(10, 0x2, 0x2c, 0xff) & 0xff, 0x4a);
+    assert_eq!(qcom_audio::ngd::header(7, 0x6, 0x25, 0xff) & 0xff, 0xc7);
     // The NGD decrements `rl` before packing, and puts the payload at byte 3.
     let ngd = reference("slim-msm-ngd.c");
     let pack = block_after(&ngd, "static int ngd_xfer_msg");
@@ -405,18 +412,22 @@ fn the_full_frames_are_the_stock_ones_at_both_rates() {
         let connect = qcom_audio::slimbus::connect_source(3, 0x0b, 0, 161);
         let packed = qcom_audio::ngd::words(&connect);
         let bytes: Vec<u8> = packed.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(&bytes[..7], &[0x46, 0x2c, 0xff, 0x0b, 0, 161, 3], "rate {rate}");
-        let [define, commit] = qcom_audio::slimbus::define_activate(4, 161);
-        assert_eq!(define.mc, 0x21);
+        assert_eq!(&bytes[..7], &[0x47, 0x2c, 0xff, 0x0b, 0, 161, 3], "rate {rate}");
+        let props = qcom_audio::slimbus::ChannelProps::hands_free(rate).expect("a hands-free rate");
+        let define = qcom_audio::slimbus::DefineActivate::hands_free(0x0b, props, 4, 6);
+        let [defined, commit] = qcom_audio::slimbus::define_activate(4, define, 161);
+        assert_eq!(defined.mc, 0x21);
         assert_eq!(commit.mc, 0x24);
-        let packed = qcom_audio::ngd::words(&define);
-        // 4 bytes: header (l = 3), then the channel; the type is above the length in byte 0.
-        assert_eq!(packed[0].to_le_bytes()[..4], [3 | (0x2 << 5), 0x21, 0xff, 161], "the define frame");
+        assert_eq!(defined.payload.len(), 6, "the define's six bytes");
+        let packed = qcom_audio::ngd::words(&defined);
+        // 9 bytes: header (l = 9), then the six; the type is above the length in byte 0.
+        assert_eq!(packed[0].to_le_bytes()[0], 9 | (0x2 << 5), "the define frame's length and type");
+        assert_eq!(packed[0].to_le_bytes()[1..3], [0x21, 0xff], "the code and the manager's address");
         // The register writes are the same at both rates; only the port's rate byte differs, and
         // that is in the AFE configuration, not here.
         let write = qcom_audio::slimbus::write_register(9, 0x0a, 0x850, 0x03);
         let packed = qcom_audio::ngd::words(&write);
         let bytes: Vec<u8> = packed.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(&bytes[..6], &[5, 0x68, 0x0a, 0x08, 0x85, 0x03], "rate {rate}");
+        assert_eq!(&bytes[..6], &[6, 0x68, 0x0a, 0x08, 0x85, 0x03], "rate {rate}");
     }
 }

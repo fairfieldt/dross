@@ -69,8 +69,11 @@ pub fn words(message: &Message) -> Vec<u32> {
     // `l` is the message's length less one: the NGD decrements `rl` before packing the header. A
     // value change's element-control word is part of the payload, before its value
     // (`slimbus::write_register`).
+    // `txn->rl` is `payload + 4`, and the NGD decrements it once before packing the header, so the
+    // length byte is the message's whole byte count: header 3 plus payload. A 7-byte connect packs
+    // `0x47`; a 6-byte register write packs `6`.
     let total = 3 + message.payload.len();
-    let first = header((total - 1) as u8, message.mt, message.mc, message.la);
+    let first = header(total as u8, message.mt, message.mc, message.la);
     bytes.extend_from_slice(&first.to_le_bytes()[..3]);
     bytes.extend_from_slice(&message.payload);
     while bytes.len() % 4 != 0 {
@@ -220,12 +223,12 @@ mod tests {
     fn the_header_word_and_the_payload_at_byte_three_are_the_stock_ones() {
         // `SLIM_MSG_ASM_FIRST_WORD(6, 0x2, 0x2c, 0, 0xff)` for a 7-byte connect message.
         let connect = slimbus::connect_source(3, 0x0b, 0, 161);
-        assert_eq!(header(6, 0x2, 0x2c, 0xff), 0x00ff_2c46, "l | mt<<5 | mc<<8 | la<<16");
+        assert_eq!(header(7, 0x2, 0x2c, 0xff), 0x00ff_2c47, "l | mt<<5 | mc<<8 | la<<16");
         let packed = words(&connect);
         assert_eq!(packed.len(), 2, "7 bytes is two words");
         // byte0 = length-1 | mt<<5, byte1 = mc, byte2 = la, then the payload from byte 3.
         let first = packed[0].to_le_bytes();
-        assert_eq!(first[0], 6 | (0x2 << 5), "length - 1, and the message type above it");
+        assert_eq!(first[0], 0x47, "7 bytes, and the message type above it");
         assert_eq!(first[1], 0x2c, "the message code");
         assert_eq!(first[2], 0xff, "the manager's logical address");
         assert_eq!(first[3], 0x0b, "the payload's first byte, the device's address");
@@ -236,7 +239,7 @@ mod tests {
         let packed = words(&write);
         let bytes: Vec<u8> = packed.iter().flat_map(|w| w.to_le_bytes()).collect();
         // 6 bytes: the header, the element-control word, the value — so `l` is 5.
-        assert_eq!(&bytes[..6], &[5, 0x68, 0x0a, 0x08, 0x85, 0x03], "header, ec, value");
+        assert_eq!(&bytes[..6], &[6, 0x68, 0x0a, 0x08, 0x85, 0x03], "6 bytes: header, ec, value");
     }
 
     #[test]
