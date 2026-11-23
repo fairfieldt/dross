@@ -97,9 +97,10 @@ impl RunningSession {
             super::super::qcom_speaker_amp::hold_muted_reset()?;
             let peer = inner.edge.as_mut().ok_or(Error::Busy)?;
             let mut io = peer.glink_attach(&inner.custody)?;
-            if io.existing {
-                return Err(Error::Busy);
-            }
+            // Both stock images allocate items 478/479 before the host
+            // attaches (results/oneplus-6/port-20261111/audio/tone-usb-2-console.log
+            // and results/oneplus-6t/port-20261112/console-tone-2.log).
+            // Published is the first host attach in this retained session.
             let mut edge = Edge::new(io.descriptor.offset, io.tx.offset).map_err(audio_error)?;
             edge.activate(&mut io).map_err(audio_error)?;
 
