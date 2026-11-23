@@ -12,6 +12,15 @@ pub const OPEN_READ: u32 = 0x10db4;
 pub const SET_ENCODER: u32 = 0x10c10;
 pub const READ: u32 = 0x10dac;
 pub const READ_DONE: u32 = 0x10d9a;
+/// R11 afe_param_id_slimbus_cfg in an in-band AFE_PORT_CMD_SET_PARAM_V2.
+/// AFE device 1 = enum 0, shared WCD TX0 channel 128. Config only: a
+/// separate start and active bus channel are required to deliver any data.
+pub fn bottom_afe_config(token:u32)->Result<[u8;72]>{
+ let mut p=[0;72];Header::encode_command(crate::afe::SET_PARAM_V2,token,72,&mut p)?;
+ let b=&mut p[20..];b[..2].copy_from_slice(&0x4001u16.to_le_bytes());b[2..4].copy_from_slice(&36u16.to_le_bytes());
+ for (o,v) in [(16,0x1020cu32),(20,0x10212),(28,1),(48,48_000)]{b[o..o+4].copy_from_slice(&v.to_le_bytes())}
+ b[24]=24;b[34]=16;b[38]=1;b[40]=128;Ok(p)
+}
 const ASM: u8 = 7;
 // Enchilada q6asmdai apps_smmu SID 0x1821. q6asm-dai.c puts its low
 // nibble above the 32-bit IOVA for *both* playback and capture buffers.

@@ -326,6 +326,11 @@ impl RunningSession{
                                     crate::println!("qcom-slim-power: active node={node} port={port} version={version:#x} cfg={cfg:#x} status={status:#x}");
                                     #[cfg(feature="enchilada-ngd-enumerate")]
                                     {if version!=0x201{return Err(Error::NotSupported)}ngd_enum::census(bank,end,||{custody.verify_mapping_window()?;irqs.watchdog_quiet()})?;}
+                                    #[cfg(feature="enchilada-afe-configcheck")]
+                                    {let guard=||{custody.verify_mapping_window()?;irqs.watchdog_quiet()};
+                                     let token=0x21001;let pkt=qcom_audio::capture_stream::bottom_afe_config(token).map_err(audio_error)?;
+                                     let status=capture_basic(&mut probe,&mut window,&pkt,end,&guard)?;
+                                     crate::println!("qcom-wcd: AFE SLIMBUS_0_TX config status={status}, mono 48k/16 ch128, not started");if status!=0{return Err(Error::NotSupported)}}
                                     probe.advance_slim_vote(now/1000).map_err(audio_error)?;
                                 }
                                 Vote::Released=>{crate::println!("qcom-slim-power: PASS SELECT/ACTIVE/INACTIVE acknowledged");return Ok((state,window,probe))}
@@ -447,3 +452,13 @@ pub(crate) fn start(process:&Arc<Process>,authority:&Resource,initialized:Arc<In
 #[cfg(test)]
 #[path="qcom_adsp_start_tests.rs"]
 mod tests;
+
+#[cfg(feature="enchilada-afe-configcheck")]
+fn capture_basic(probe:&mut qcom_audio::adsp_apr::Probe,window:&mut impl qcom_audio::adsp_glink::Shared,packet:&[u8],end:u64,guard:&impl Fn()->Result<(),Error>)->Result<u32,Error>{
+ use qcom_audio::apr::{Header,BASIC_RESULT};let want=Header::parse(packet).map_err(audio_error)?;let now=crate::time::now_ns();let until=end.min(now.saturating_add(100_000_000));guard()?;if now>=until{return Err(Error::TimedOut)}
+ probe.send(window,packet,now/1000).map_err(audio_error)?;
+ for _ in 0..100_000 {let now=crate::time::now_ns();if now>=until{return Err(Error::TimedOut)}guard()?;if let Some(p)=probe.poll(window,now/1000).map_err(audio_error)?{let h=Header::parse(&p).map_err(audio_error)?;let b=h.payload(&p);
+ if h.token!=want.token||h.message_type!=1||h.source_domain!=want.destination_domain||h.destination_domain!=want.source_domain||h.source_service!=want.destination_service||h.destination_service!=want.source_service||h.source_port!=want.destination_port||h.destination_port!=want.source_port||b.get(..4)!=Some(want.opcode.to_le_bytes().as_slice()){return Err(Error::InvalidArgs)}
+ match(h.opcode,b.len()){(0x100be,4)=>continue,(BASIC_RESULT,8)=>return Ok(u32::from_le_bytes(b[4..8].try_into().unwrap())),_=>return Err(Error::InvalidArgs)}
+ }core::hint::spin_loop()}Err(Error::TimedOut)
+}
