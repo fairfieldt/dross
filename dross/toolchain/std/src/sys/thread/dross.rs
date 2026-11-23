@@ -13,7 +13,9 @@ impl Thread {
             init.init()();
         }
         // The kernel takes whole 4 KiB stack pages. Builder accepts a byte count.
-        let stack = stack.max(4096).checked_next_multiple_of(4096)
+        let stack = stack
+            .max(4096)
+            .checked_next_multiple_of(4096)
             .ok_or(io::ErrorKind::InvalidInput)?;
         let arg = Box::into_raw(init);
         let handle = unsafe { pal::dross_host_thread_try_start(run, arg as usize, stack) };

@@ -45,7 +45,8 @@ impl SystemTime {
             unsafe { dross_host_walltime(&mut seconds, &mut nanos) },
             "no boot wall clock provided"
         );
-        UNIX_EPOCH.checked_add_duration(&Duration::new(seconds, nanos))
+        UNIX_EPOCH
+            .checked_add_duration(&Duration::new(seconds, nanos))
             .expect("wall clock exceeds SystemTime range")
     }
 
