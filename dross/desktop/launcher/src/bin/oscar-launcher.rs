@@ -2206,6 +2206,7 @@ impl Desktop<'_> {
             }
             if self.power_asked() {
                 self.pending_power = false;
+                println!("launcher: power dialog kept open for another press");
                 let _ = sys::channel_write(power, POWER_SHOWN, &[]);
             }
         }

@@ -329,6 +329,53 @@ def apps():
     check_past_edge('small-notepad', 'small-menu', 'small-after', (NOTEPAD[0] + 60, NOTEPAD[1] + 160, NOTEPAD[0] + 120, NOTEPAD[1] + 200))
 
 
+def power():
+    """The power key's dialog (oscar_launcher::PowerDialog in a system window), with powerd: the key opens it, a second
+    press keeps it, arrows move, Escape cancels and nothing ends; the key again and Enter shuts down through powerd."""
+    destination = desktop / 'target/ui-power'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '-p', 'powerd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'usbd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-launcher']]
+    modules += [(n, dross / 'target/x86_64-unknown-none/release' / n) for n in ['powerd', 'usbd']]
+    modules += [(n, desktop / 'fonts' / n) for n in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']]
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-power-init.conf', '--rootfs', rootfs,
+        '--features', '', '--native-only', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    keys = ['pause', 'shot-desktop', 'power', 'pause', 'pause', 'shot-dialog', 'power', 'pause', 'shot-second-press',
+            'right', 'pause', 'shot-restart-focused', 'esc', 'pause', 'pause', 'pause', 'pause', 'pause', 'shot-cancelled',
+            'power', 'pause', 'pause', 'shot-dialog-again', 'ret']
+    log, status = boot_and_type(destination, None, keys, ready='input ready')
+    for name in ['desktop', 'dialog', 'second-press', 'restart-focused', 'cancelled', 'dialog-again']:
+        if (destination / f'{name}.ppm').exists():
+            to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'launcher:' in line or 'powerd:' in line or 'panic' in line or 'power:' in line:
+            print(line[:170])
+    print('status', status)
+    wanted = ['launcher: power dialog shown', 'launcher: power dialog kept open', 'launcher: power dialog: Cancel', 'powerd: the power dialog is cancelled',
+              'launcher: power dialog: ShutDown', 'powerd: PowerOff requested']
+    at, missing = 0, []
+    for marker in wanted:
+        found = text.find(marker, at)
+        if found < 0:
+            missing.append(marker)
+        else:
+            at = found
+    if text.count('launcher: power dialog shown') != 2:
+        missing.append('the dialog shown twice: once, kept for the second press, then again after Cancel')
+    if missing or 'panic' in text:
+        raise SystemExit(f'power dialog failed: QEMU status {status}, missing {missing}; see {log} and {destination}')
+    print('power: ok')
+
+
 def boot_and_type(destination, disk, keys, ready='input ready'):
     """Runs the staged image with this disk, types the keys once the log says `ready`, and returns the log and QEMU's status."""
     esp = destination / 'esp'
@@ -2341,6 +2388,8 @@ def main():
         return play()
     if '--apps' in sys.argv:
         return apps()
+    if '--power' in sys.argv:
+        return power()
     if '--scrawl' in sys.argv:
         return scrawl()
     if '--webb3-files' in sys.argv:
