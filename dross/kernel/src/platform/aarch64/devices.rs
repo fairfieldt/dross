@@ -152,6 +152,7 @@ fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Ent
     super::pmgr_survey::init(fdt);
     super::gpu::resources(fdt, text, handles);
     let firmware_display = if let Some(fb) = super::board::framebuffer(fdt) {
+        #[cfg(feature="enchilada-wake-peer")]let fb=if crate::fbcon::panel(&fb){bootinfo::Framebuffer{height:2160,size:crate::fbcon::APP_BYTES,..fb}}else{fb};
         let page = fb.base & !4095;
         let offset = fb.base - page;
         let size = (offset + fb.size).next_multiple_of(4096);

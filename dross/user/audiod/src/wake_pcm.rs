@@ -22,6 +22,9 @@ pub struct Converter {
     write: usize,
     phase: u8,
 }
+impl Drop for Converter {
+    fn drop(&mut self) { for sample in &mut self.delay { unsafe { core::ptr::write_volatile(sample,0); } } }
+}
 impl Converter {
     pub fn new(route: Route) -> Self {
         Self {

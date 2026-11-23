@@ -124,7 +124,7 @@ def main():
         combined=start.rstrip()+b' @censusopen=console-open '+ufs.split(b' ',2)[2]
         config=b''.join(combined if x==ufs else x for x in lines if not x.startswith(b'require censusopen ') and x!=start)
     if a.enchilada_wake_peer:
-        config = b'channel wakepeer\nstart oscar-wake-peer @wakepeer=bottom-source\n' + config.replace(b'native phone-adsp-startcheck ',b'native phone-adsp-startcheck @wakepeer=wake-decoder ')
+        config = b'channel canvasready\nnative phone-console-domain @display=canvas @canvasready=canvas-ready\nrequire canvasready 2000 7265616479\nchannel wakepeer\nstart oscar-wake-peer @wakepeer=bottom-source\n' + config.replace(b'native phone-adsp-startcheck ',b'native phone-adsp-startcheck @wakepeer=wake-decoder ')
     modules = []
     names = {'init', 'init.conf', 'entropy.seed', 'boot-epoch'}
     for value in a.module:

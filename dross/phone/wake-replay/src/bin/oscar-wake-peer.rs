@@ -79,7 +79,8 @@ mod phone {
             [hs[0].0.into(), info.as_mut_ptr() as u64, 0, 0, 0, 0],
         )
         .map_err(|_| "shadow page rights")?;
-        if info[1] != u64::from(abi::rights::READ | abi::rights::MAP)
+        if info[0] != 1
+            || info[1] != u64::from(abi::rights::READ | abi::rights::MAP)
             || sys::mem_size(hs[0]) != Ok(4096)
         {
             return Err("not a read-only period page");
@@ -109,7 +110,12 @@ mod phone {
             send(&rec(b"USED", seq))?
         }
         expect(ch, b"OFF!", N, end, &mut [])?;
-        drop(map);
+        fence(Ordering::Acquire);
+        if (0..4096).any(|i| unsafe { (map.0 as *const u8).add(i).read_volatile() } != 0) {
+            return Err("owner did not erase the shadow page");
+        }
+        sys::vm_unmap(map.0, 4096).map_err(|_| "shadow unmap")?;
+        std::mem::forget(map);
         drop(conv);
         let matched = unsafe { oscar_end(d.0.as_ptr()) };
         drop(d);

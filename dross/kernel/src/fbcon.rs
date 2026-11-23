@@ -13,6 +13,14 @@ static CLAIMS: AtomicUsize = AtomicUsize::new(0);
 // CLAIMS, so it never takes this lock while holding the serial console lock.
 static OWNERSHIP: spin::Mutex<()> = spin::Mutex::new(());
 
+// 120 physical rows below the 3:1-scaled application canvas stay in kernel custody.
+// The writable prefix rounds *up* to a whole page; the banner starts well after it.
+#[cfg(feature="enchilada-wake-peer")] pub(crate) const APP_BYTES:u64=(1080u64*2160*4).next_multiple_of(4096);
+#[cfg(feature="enchilada-wake-peer")] pub(crate) const PANEL_BASE:u64=0x9d400000;
+#[cfg(feature="enchilada-wake-peer")] const _:()=assert!(APP_BYTES<=2200*1080*4);
+#[cfg(feature="enchilada-wake-peer")] pub(crate) fn panel(f:&Framebuffer)->bool{f.base==PANEL_BASE && f.width==1080 && f.stride==1080 && f.height==2280 && f.size==1080*2280*4 && f.format==PixelFormat::Bgr}
+#[cfg(feature="enchilada-wake-peer")] const TOP:usize=2200;
+#[cfg(all(feature="enchilada-indicator-check",not(feature="enchilada-wake-peer")))] const TOP:usize=64;
 pub struct Claim(());
 
 impl Claim {
@@ -60,6 +68,7 @@ static TEXT: Text = Text(UnsafeCell::new([[0; MAX_COLS]; MAX_ROWS]));
 
 pub struct Console {
     base: *mut u32,
+    #[cfg(feature="enchilada-wake-peer")] board_panel:bool,
     width: usize,
     height: usize,
     stride: usize,
@@ -99,6 +108,7 @@ impl Console {
         let size = if fb.width >= 2560 || fb.height >= 2000 { RasterHeight::Size32 } else { RasterHeight::Size16 };
         let c = Console {
             base: address as *mut u32,
+            #[cfg(feature="enchilada-wake-peer")] board_panel:panel(fb),
             width: fb.width as usize,
             height: fb.height as usize,
             stride: fb.stride as usize,
@@ -128,13 +138,14 @@ impl Console {
 
     #[cfg(feature="enchilada-indicator-check")]
     pub fn mic_banner(&self, show:bool, verify:bool)->bool{
-        if self.width!=1080 || self.height!=2280 || self.stride!=1080 || self.format!=PixelFormat::Bgr || claimed(){return false}
+        if self.width!=1080 || self.height!=2280 || self.stride!=1080 || self.format!=PixelFormat::Bgr || (!cfg!(feature="enchilada-wake-peer") && claimed()){return false}
         #[cfg(feature="enchilada-bottom-meter")]const TEXT:&[u8]=b"MICROPHONE ACTIVE";
         #[cfg(not(feature="enchilada-bottom-meter"))]const TEXT:&[u8]=b"MICROPHONE GUARD TEST";
+        #[cfg(feature="enchilada-wake-peer")]if !self.board_panel{return false}
         let start=(1080-TEXT.len()*self.char_w)/2;
-        for y in 64..128 {for x in 0..1080 {
-            let glyph=if x>=start && y>=80 && y<80+self.char_h {
-                TEXT.get((x-start)/self.char_w).and_then(|&b|get_raster(b as char,FontWeight::Regular,self.size)).map_or(0,|r|r.rows().nth(y-80).and_then(|row|row.get((x-start)%self.char_w)).copied().unwrap_or(0))
+        for y in TOP..TOP+64 {for x in 0..1080 {
+            let glyph=if x>=start && y>=TOP+16 && y<TOP+16+self.char_h {
+                TEXT.get((x-start)/self.char_w).and_then(|&b|get_raster(b as char,FontWeight::Regular,self.size)).map_or(0,|r|r.rows().nth(y-TOP-16).and_then(|row|row.get((x-start)%self.char_w)).copied().unwrap_or(0))
             }else{0};
             let color=if !show{0}else if glyph>64{0xffffff}else{0xa03000};
             let addr=unsafe{self.base.add(y*self.stride+x)};
@@ -143,7 +154,7 @@ impl Console {
     }
     fn pixel(&self, x: usize, y: usize, level: u8) {
         #[cfg(feature="enchilada-indicator-check")]
-        if (64..128).contains(&y)&&crate::log::banner_on(){return}
+        if (TOP..TOP+64).contains(&y)&&crate::log::banner_on(){return}
         let l = level as u32;
         // A light grey on black.
         let (r, g, b) = (l * 0xd0 / 255, l * 0xd0 / 255, l * 0xd0 / 255);
