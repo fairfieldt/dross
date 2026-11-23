@@ -29,10 +29,13 @@
 //!
 //! ```text
 //! check-timeout 10000
-//! native-check btcheck 0 @resource/qcom-bt-power=resource/qcom-bt-power @resource/qcom-bt-uart=resource/qcom-bt-uart @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %btcheck-stage=3 %bt-patch-bytes=217676 %bt-nvm-bytes=4619
+//! native-check btcheck 0 @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %btcheck-stage=3 %bt-patch-bytes=217676 %bt-nvm-bytes=4619
 //! sleep 5000
 //! reboot
 //! ```
+//! This minimal probe uses the legacy transport. To test the user owner,
+//! start ufsd with its Apps/UFS domain as in the shell image and add
+//! `@resource/qcom-bt-uart=resource/qcom-bt-uart` to btcheck's line.
 //!
 //! Stage 4 is the Bluetooth owner (user/bt-owner), plan stage 6: the same
 //! power, attach and qca-bt start-up as stage 3; then, instead of bt-host's

@@ -1071,10 +1071,10 @@ type, `0x0a`/`0x0b` read; default MTU 23.
 ## SE6 user owner qualification
 
 The phone image's Bluetooth feature gives btd `resource/qcom-bt-uart` and
-`resource/qcom-bt-power`. The same transport is available to a standalone
-btcheck image given these grants. The older image configuration selects the
-legacy transport by omitting the UART grant. The first attach selects one path
-for the boot. Calls 137–140 remain assigned to the legacy path until both
+`resource/qcom-bt-power`. A btcheck image can use the same transport with
+these grants after ufsd installs the Apps/UFS domain. The older image
+configuration selects the legacy transport by omitting the UART grant. The
+first attach selects one path for the boot. Calls 137–140 remain assigned to the legacy path until both
 physical profiles pass. When the handlers and clients are removed, reserve
 those numbers permanently.
 
