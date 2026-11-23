@@ -123,7 +123,8 @@ def exercise(args, root, model, port):
         "properties": {"window": 32768}}}}))
     vm = [sys.executable, HERE / "run-machine.py", "--state", root / "state", "--machine", machine,
           "--models", models, "--ca", ca, "--workspace", workspace, "--stint-source", args.stint_source,
-          "--map-host", "controller.test=127.0.0.1", "--map-host", "model.test=127.0.0.1"]
+          "--map-host", "controller.test=127.0.0.1", "--map-host", "model.test=127.0.0.1",
+          "--log", root / "console.log"]
 
     with contextlib.ExitStack() as stack:
         stop_server = contextlib.ExitStack()
@@ -214,7 +215,7 @@ def main():
             except Exception:
                 # The temporary state contains a device database and private keys. Only
                 # retain the diagnostic lines, with enrollment URLs and tokens removed.
-                for log in (Path(tmp) / "guest.log", Path(tmp) / "server.log"):
+                for log in (Path(tmp) / "guest.log", Path(tmp) / "console.log", Path(tmp) / "server.log"):
                     if log.exists():
                         lines = log.read_text(errors="replace").splitlines()
                         print(f"Last lines of {log.name}", file=sys.stderr)
