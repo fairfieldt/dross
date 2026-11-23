@@ -312,7 +312,8 @@ A link key is the whole secret of a bond, so it is kept in one place and handled
 | 2 | ~~Pairing and a bond file~~ | Built: secure simple pairing with the user's Pair from `bluetooth/control`, `links` in fsd's private Bluetooth store, Forget drops it | done |
 | 3 | ~~The image's lines~~ | Built: `phone.toml`'s `[features.bluetooth]` adds fsd's `%bluetooth-root`, the owner's one view of it, and `@btstore` on the owner's line — no address, no key | done |
 | 4 | SLIMbus driver | Controller 2's windows, the `btfmslim_slave` codec's channels, the ADSP's `bt_sco_rx`; the earpiece plan owns the same bus for the WCD934x | Large; shared |
-| 4a | ~~AFE `SLIMBUS_7_TX` port and the capture handoff~~ | Built in `driver/qcom-audio` (`afe.rs`, `hfp_route.rs`, feature `headset-capture`): the SLIMbus configuration payload, device start/stop, and the route from `hfp::headset::Backend` to the shared read stream, with the narrowband doubling here | done, host-tested |
+| 4a | ~~AFE `SLIMBUS_7_TX` port and the capture handoff~~ | Built in `driver/qcom-audio` (`afe.rs`, `hfp_route.rs`, feature `headset-capture`): the SLIMbus configuration payload, device start/stop, bounded waits, the route from `hfp::headset::Backend` to the shared 16 kHz read stream, and an uncertain-teardown state that blocks reopen | done, host-tested |
+| 4b | The SLIMbus block and the per-port shared mapping | `slimbus_dev_id` and the shared-channel ids, read from the kernel that carries `btfmslim_slave` (not the techpack commit pinned above). Until then the route refuses to open rather than send a guess | Small; one pinned read |
 | 5 | AFE SLIMbus port | `SLIMBUS_7_TX` configure at 8 or 16 kHz, start and stop, with the parameter layouts from the techpack's `q6afe.h` | Moderate |
 | 6 | ASM/ADM capture | The read stream and the live-record matrix, the same work `microphones.md` needs for the handset microphone | Large; shared |
 | 7 | The input service | The capture lease and `Microphone on` indicator, with the headset as one named input | Small, once the parent task's handset capture exists |
@@ -320,7 +321,9 @@ A link key is the whole secret of a bond, so it is kept in one place and handled
 Step 4a is this work's, in `driver/qcom-audio`; the interface it needs from the shared capture is
 `hfp_route::Stream` (open at a rate with one period's size, read a period, close and confirm) and
 `hfp_route::Mixer` (`MultiMedia1 Mixer SLIM_7_TX` connect and disconnect), so one owner holds the ASM
-read session and the lease for both sources.
+read session and the lease for both sources. The stream is the ASM `HandsFree` one, fixed at 16 kHz
+for both codecs; the cutoff reaches the capture through `hfp::headset::Config::cutoff`, and a route
+whose teardown was not confirmed stays `Uncertain` until the caller's `recover()`.
 
 Steps 1-3 are this work's; 4-7 are the microphones plan's. Nothing in the host code changes for
 them: the `Backend` trait is where the DSP capture plugs in, and `route::plan` names the port.

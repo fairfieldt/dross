@@ -6,26 +6,33 @@ use crate::{
 };
 pub const QUATERNARY_MI2S_RX: u16 = 0x1006;
 pub const QUATERNARY_MI2S_TX: u16 = 0x1007;
-/// `SLIMBUS_7_TX`: the port the Bluetooth chip's `bt_sco_tx` feeds (plan `bluetooth-headset-mic.md`,
-/// section 4). Upstream numbers the SLIMbus ports by channel, TX first:
-/// `AFE_PORT_ID_SLIMBUS_MULTI_CHAN_0_TX` = `0x4001` and every channel adds two, so channel 7 is
-/// `0x400F` (Linux v6.12 `adc218676eef25575469234709c2d87185ca223a`,
-/// `sound/soc/qcom/qdsp6/q6afe.c:89-115`; the stock mixer path names `SLIM_7_TX`).
-pub const SLIMBUS_7_TX: u16 = 0x400F;
 pub const SET_PARAM_V2: u32 = 0x0001_00ef;
-pub const DEVICE_START: u32 = 0x0001_00e5;
 pub const DEVICE_STOP: u32 = 0x0001_00e6;
-/// `AFE_MODULE_AUDIO_DEV_INTERFACE` and `AFE_PARAM_ID_SLIMBUS_CONFIG` (same file, `q6afe.c:34,42`).
+
+/// The headset's capture port, only where the headset route is built. `SLIMBUS_7_TX` is the port
+/// the Bluetooth chip's `bt_sco_tx` feeds (plan `bluetooth-headset-mic.md`, section 4). The stock
+/// R11 techpack (commit `2c2c0f109ba2a45d60f95155bea1c3ab9524188c`) carries it as an AFE port of
+/// its own (`include/dsp/q6afe-v2.h`'s `IDX_SLIMBUS_7_TX`, and `dsp/q6afe.c:3743,4300-4312` maps
+/// it to `AFE_PARAM_ID_SLIMBUS_CONFIG`); upstream numbers the SLIMbus ports by channel, TX first,
+/// `AFE_PORT_ID_SLIMBUS_MULTI_CHAN_0_TX` = `0x4001` and two per channel (Linux v6.12
+/// `adc218676eef25575469234709c2d87185ca223a`, `q6afe.c:89-115`), so channel 7 is `0x400F`, which is
+/// the port the stock mixer path's `SLIM_7_TX` names.
+#[cfg(feature = "headset-capture")]
+pub const SLIMBUS_7_TX: u16 = 0x400F;
+#[cfg(feature = "headset-capture")]
+pub const DEVICE_START: u32 = 0x0001_00e5;
+/// `AFE_MODULE_AUDIO_DEV_INTERFACE` and `AFE_PARAM_ID_SLIMBUS_CONFIG` (`q6afe.c:34,42`).
+#[cfg(feature = "headset-capture")]
 const AUDIO_DEV_INTERFACE: u32 = 0x0001_020c;
+#[cfg(feature = "headset-capture")]
 const SLIMBUS_CONFIG: u32 = 0x0001_0212;
 /// `AFE_API_VERSION_SLIMBUS_CONFIG` (`q6afe.c:81`).
+#[cfg(feature = "headset-capture")]
 const SLIMBUS_API_VERSION: u32 = 1;
-/// `AFE_SLIMBUS_DEVICE_1` and `_2` (`q6afe.c:420-436`): which SLIMbus hardware block the port is
-/// on. The Bluetooth chip is a slave of the *second* controller, `slim@17240000`
-/// (`results/oneplus-6/port-20261111/wifi/rfsa-inputs/stock-input.dtb`: the `wcn3990` child of
-/// `/soc/slim@17240000`), so this route names the second device. The exact number is a Stage A check
-/// against the OnePlus techpack headers (plan `microphones.md`, section 11.4).
-pub const SLIMBUS_DEVICE_SECOND: u16 = 2;
+/// How many polls a command's answer may take before it is a timeout even with a clock that does
+/// not move. A transport that never advances its clock must not hang the caller.
+#[cfg(feature = "headset-capture")]
+const WAIT_POLLS: u32 = 100_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Idle,
@@ -81,6 +88,14 @@ impl I2sConfig {
 }
 /// A SLIMbus port's configuration: `afe_param_id_slimbus_cfg` (Linux v6.12
 /// `adc218676eef25575469234709c2d87185ca223a`, `q6afe.c:420-466`), mono s16 at a hands-free rate.
+///
+/// `device` and `shared` are **the caller's**, from the board's own evidence: which SLIMbus hardware
+/// block the port is on, and the shared channel ids this port's channels are mapped to. Neither is
+/// guessed here. The R11 techpack commit pinned above carries the port and its parameter id but not
+/// the Bluetooth slave driver (`btfmslim_slave`), so those two values are still to be read from the
+/// kernel that carries it; until they are, the route refuses to open rather than publish a
+/// configuration nobody has verified.
+#[cfg(feature = "headset-capture")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlimbusConfig {
     /// 8 000 for CVSD's back end, 16 000 for mSBC's.
@@ -91,13 +106,15 @@ pub struct SlimbusConfig {
     pub device: u16,
     /// 0: the hardware converts nothing (`AFE_SB_DATA_FORMAT_NOT_INDICATED`).
     pub data_format: u16,
-    /// Shared channel ids 128-255 this port is connected to; none for a single port.
+    /// Shared channel ids 128-255 this port is connected to, per channel.
     pub shared: [u8; 8],
 }
+#[cfg(feature = "headset-capture")]
 impl SlimbusConfig {
-    /// A hands-free capture port: mono, 16-bit, nothing converted, no shared channels.
-    pub const fn hands_free(rate: u32) -> Self {
-        Self { rate, bits: 16, channels: 1, device: SLIMBUS_DEVICE_SECOND, data_format: 0, shared: [0; 8] }
+    /// A hands-free capture port for `rate`, on the caller's SLIMbus block, with the caller's
+    /// channel mapping.
+    pub fn hands_free(rate: u32, device: u16, shared: [u8; 8]) -> Self {
+        Self { rate, bits: 16, channels: 1, device, data_format: 0, shared }
     }
     /// The set-param payload: the v2 envelope, the parameter header, then the configuration.
     pub fn encode(&self, port: u16) -> Result<[u8; 52]> {
@@ -107,6 +124,8 @@ impl SlimbusConfig {
             || !(1..=8).contains(&self.channels)
             || !(1..=2).contains(&self.device)
             || self.data_format > 1
+            // A shared channel id is 128-255; 0 is "not mapped". Anything else is not a channel.
+            || self.shared[..self.channels as usize].iter().any(|&c| c != 0 && c < 128)
         {
             return Err(Error::Unsupported);
         }
@@ -136,7 +155,11 @@ pub struct Port<T: Transport, P> {
 }
 impl<T: Transport, P> Port<T, P> {
     pub fn new(endpoint: Endpoint<T, P>, port: u16) -> Result<Self> {
-        if ![QUATERNARY_MI2S_RX, QUATERNARY_MI2S_TX, SLIMBUS_7_TX].contains(&port) {
+        if ![QUATERNARY_MI2S_RX, QUATERNARY_MI2S_TX].contains(&port) {
+            #[cfg(feature = "headset-capture")]
+            if port == SLIMBUS_7_TX {
+                return Ok(Self { endpoint, port, state: State::Idle, token: None });
+            }
             return Err(Error::Unsupported);
         }
         Ok(Self { endpoint, port, state: State::Idle, token: None })
@@ -157,6 +180,7 @@ impl<T: Transport, P> Port<T, P> {
     }
     /// Configures the SLIMbus capture port. Only `SLIMBUS_7_TX` takes one: the route's other end is
     /// the Bluetooth chip's `bt_sco_tx`.
+    #[cfg(feature = "headset-capture")]
     pub fn configure_slimbus(&mut self, config: SlimbusConfig) -> Result<()> {
         if self.port != SLIMBUS_7_TX {
             return Err(Error::Unsupported);
@@ -174,6 +198,7 @@ impl<T: Transport, P> Port<T, P> {
 
     /// Starts the configured capture port (`AFE_PORT_CMD_DEVICE_START`): the DSP begins moving the
     /// Bluetooth chip's PCM into the read stream. Only a configured TX port starts.
+    #[cfg(feature = "headset-capture")]
     pub fn start_capture(&mut self) -> Result<()> {
         if self.state != State::Configured || self.port != SLIMBUS_7_TX {
             return Err(Error::Busy);
@@ -187,21 +212,27 @@ impl<T: Transport, P> Port<T, P> {
         Ok(())
     }
 
-    /// Submits and waits for this command's own answer. The wait is the command's deadline, kept by
-    /// the endpoint: a DSP that never answers is a timeout, not a busy loop.
+    /// Submits and waits for this command's own answer, bounded twice: by the command's deadline,
+    /// which the endpoint keeps against its transport's clock, and by a count of polls, so a
+    /// transport whose clock never moves still ends in a timeout rather than a hang. A wait that
+    /// runs out leaves the port `Uncertain`: its command may or may not have taken effect.
+    #[cfg(feature = "headset-capture")]
     fn wait(&mut self) -> Result<()> {
-        loop {
+        for _ in 0..WAIT_POLLS {
             match self.poll() {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 Err(e) => return Err(e),
             }
         }
+        self.state = State::Uncertain;
+        Err(Error::Timeout)
     }
 
     /// Configures the port and starts it, one command at a time: the AFE endpoint carries one
     /// outstanding command, so the configuration's answer comes before the start is sent. Ok means
     /// the DSP answered both and the port is running.
+    #[cfg(feature = "headset-capture")]
     pub fn configure_slimbus_and_start(&mut self, config: SlimbusConfig) -> Result<()> {
         self.configure_slimbus(config)?;
         self.wait()?;
@@ -210,6 +241,7 @@ impl<T: Transport, P> Port<T, P> {
     }
 
     /// Stops the port and waits for the answer: the caller's stream closes only after this.
+    #[cfg(feature = "headset-capture")]
     pub fn stop_and_wait(&mut self) -> Result<()> {
         self.stop()?;
         self.wait()

@@ -1,9 +1,11 @@
 use crate::{
-    afe::{self, I2sConfig, SlimbusConfig},
+    afe::{self, I2sConfig},
     apr::{self, Transport},
     max98927::{self, Amplifier},
     *,
 };
+#[cfg(feature = "headset-capture")]
+use crate::afe::SlimbusConfig;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
@@ -324,10 +326,14 @@ fn native_adapter_retains_owner_on_geni_admission_failure_without_writes() {
     assert_eq!(writes.get(), 0);
 }
 
-/// The headset's port: a SLIMbus TX port on channel 7, mono s16, in-band only.
+/// The headset's port: a SLIMbus TX port on channel 7, mono s16, in-band only. The SLIMbus device
+/// and the shared-channel mapping are the caller's (the board's evidence); these are test values.
+#[cfg(feature = "headset-capture")]
 #[test]
 fn slimbus_capture_port_is_exact_and_inband() {
-    let b = SlimbusConfig::hands_free(16_000).encode(afe::SLIMBUS_7_TX).unwrap();
+    let device = 2;
+    let shared = [0u8; 8];
+    let b = SlimbusConfig::hands_free(16_000, device, shared).encode(afe::SLIMBUS_7_TX).unwrap();
     // The v2 envelope: port, payload size 36, and no addresses or memory-map handle.
     assert_eq!(&b[..4], &[0x0F, 0x40, 36, 0]);
     assert_eq!(&b[4..16], &[0; 12]);
@@ -337,22 +343,28 @@ fn slimbus_capture_port_is_exact_and_inband() {
     assert_eq!(&b[24..26], &24u16.to_le_bytes());
     assert_eq!(&b[26..28], &[0, 0]);
     assert_eq!(&b[28..32], &1u32.to_le_bytes(), "AFE_API_VERSION_SLIMBUS_CONFIG");
-    assert_eq!(&b[32..34], &2u16.to_le_bytes(), "the second SLIMbus block");
+    assert_eq!(&b[32..34], &device.to_le_bytes(), "the caller's SLIMbus block");
     assert_eq!(&b[34..36], &16u16.to_le_bytes(), "16-bit samples");
     assert_eq!(&b[36..38], &[0, 0], "the hardware converts nothing");
     assert_eq!(&b[38..40], &1u16.to_le_bytes(), "mono");
     assert_eq!(&b[40..48], &[0; 8], "no shared channels");
     assert_eq!(&b[48..52], &16_000u32.to_le_bytes());
     // CVSD's back end is the narrowband rate, and nothing else is accepted here.
-    let narrow = SlimbusConfig::hands_free(8_000).encode(afe::SLIMBUS_7_TX).unwrap();
+    let narrow = SlimbusConfig::hands_free(8_000, device, shared).encode(afe::SLIMBUS_7_TX).unwrap();
     assert_eq!(&narrow[48..52], &8_000u32.to_le_bytes());
     for rate in [11_025, 44_100, 48_000, 0] {
-        assert_eq!(SlimbusConfig::hands_free(rate).encode(afe::SLIMBUS_7_TX), Err(Error::Unsupported));
+        assert_eq!(SlimbusConfig::hands_free(rate, device, shared).encode(afe::SLIMBUS_7_TX), Err(Error::Unsupported));
     }
-    assert_eq!(SlimbusConfig::hands_free(16_000).encode(0x1006), Err(Error::Unsupported));
+    assert_eq!(SlimbusConfig::hands_free(16_000, device, shared).encode(0x1006), Err(Error::Unsupported));
+    // A mapping that is not a shared channel id (128-255) is refused, not truncated.
+    assert_eq!(
+        SlimbusConfig::hands_free(16_000, device, [1, 0, 0, 0, 0, 0, 0, 0]).encode(afe::SLIMBUS_7_TX),
+        Err(Error::Unsupported)
+    );
 }
 
 /// Configure, start, poll to running, stop: the port's whole life, on the wire.
+#[cfg(feature = "headset-capture")]
 #[test]
 fn slimbus_capture_port_configures_starts_and_stops() {
     let w = Rc::new(Wire::default());
@@ -360,7 +372,7 @@ fn slimbus_capture_port_configures_starts_and_stops() {
     // The I2S configuration is not this port's, and a start needs a configuration.
     assert_eq!(p.configure(config()), Err(Error::Unsupported));
     assert_eq!(p.start_capture(), Err(Error::Busy));
-    p.configure_slimbus(SlimbusConfig::hands_free(16_000)).unwrap();
+    p.configure_slimbus(SlimbusConfig::hands_free(16_000, 2, [0; 8])).unwrap();
     assert_eq!(p.state(), afe::State::Configuring);
     assert_eq!(&w.sent.borrow()[0][20..24], &[0x0F, 0x40, 36, 0]);
     w.rx.borrow_mut().push_back(reply(1, afe::SET_PARAM_V2, 0));
@@ -382,12 +394,24 @@ fn slimbus_capture_port_configures_starts_and_stops() {
     assert_eq!(p.state(), afe::State::Stopped);
 }
 
+/// A clock that never moves must not hang the wait: the poll count ends it as a timeout.
+#[cfg(feature = "headset-capture")]
+#[test]
+fn a_frozen_clock_still_bounds_the_wait() {
+    let w = Rc::new(Wire::default());
+    let mut p = afe::Port::new(endpoint(w.clone()), afe::SLIMBUS_7_TX).unwrap();
+    // No answer, and the transport's clock stays where it is.
+    assert_eq!(p.configure_slimbus_and_start(SlimbusConfig::hands_free(16_000, 2, [0; 8])), Err(Error::Timeout));
+    assert_eq!(p.state(), afe::State::Uncertain);
+}
+
 /// A start the DSP refuses leaves the port uncertain, never running.
+#[cfg(feature = "headset-capture")]
 #[test]
 fn a_refused_slimbus_start_is_not_running() {
     let w = Rc::new(Wire::default());
     let mut p = afe::Port::new(endpoint(w.clone()), afe::SLIMBUS_7_TX).unwrap();
-    p.configure_slimbus(SlimbusConfig::hands_free(8_000)).unwrap();
+    p.configure_slimbus(SlimbusConfig::hands_free(8_000, 2, [0; 8])).unwrap();
     w.rx.borrow_mut().push_back(reply(1, afe::SET_PARAM_V2, 0));
     assert!(p.poll().unwrap());
     p.start_capture().unwrap();

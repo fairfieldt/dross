@@ -178,25 +178,48 @@ Console lines after the APR stage, last on screen:
 
 ## Headset capture route (feature `headset-capture`)
 
-`src/hfp_route.rs` is the Bluetooth headset's own capture source: the AFE port `SLIMBUS_7_TX`
-(`0x400F`, `afe.rs`), configured mono s16 at the codec's back-end rate (8 kHz for CVSD, 16 kHz for
-mSBC) and started before the read stream opens, stopped before it closes. `src/afe.rs` carries the
-SLIMbus configuration payload (`afe_param_id_slimbus_cfg`: minor version, SLIMbus device, bit width,
-data format, channels, shared-channel mapping, sample rate) and the device start and stop, all
-in-band. Pinned references: Linux v6.12 commit `adc218676eef25575469234709c2d87185ca223a`,
+`src/hfp_route.rs` is the Bluetooth headset's own capture source, and it exists only with this
+feature: without it there is no SLIMbus capture port and no `start_capture` in `afe.rs` at all, so a
+default build cannot start one.
+
+The route is the plan's §4 source-specific half: the AFE port `SLIMBUS_7_TX` (`0x400F`), configured
+mono s16 at the codec's back-end rate (8 kHz CVSD, 16 kHz mSBC) and started before the read stream
+opens, stopped before it closes. The read stream is the ASM `HandsFree` session, fixed at **16 kHz
+for both codecs** (`capture_stream::Source::HandsFree`), so the DSP does the conversion and this
+route never resamples. `src/afe.rs` carries the `afe_param_id_slimbus_cfg` payload, the device start
+and stop, and a configure-then-start that waits for each answer (bounded by the command's deadline
+*and* by a poll count, so a transport whose clock never moves still times out instead of hanging).
+
+Evidence, pinned: Linux v6.12 commit `adc218676eef25575469234709c2d87185ca223a`,
 `sound/soc/qcom/qdsp6/q6afe.c` lines 28-30 (`AFE_PORT_CMD_DEVICE_START`/`STOP`,
 `AFE_PORT_CMD_SET_PARAM_V2`), 42 (`AFE_PARAM_ID_SLIMBUS_CONFIG`), 81 (API version), 89-115
-(`AFE_PORT_ID_SLIMBUS_MULTI_CHAN_n_TX`, channel 0 = `0x4001`, two per channel), 420-466 (the
-configuration struct); the port's number is the mixer path's `SLIM_7_TX` (plan
-`bluetooth-headset-mic.md` §4), and its SLIMbus device is the second block, the Bluetooth chip's
-`slim@17240000` (Stage A check against the OnePlus techpack).
+(`AFE_PORT_ID_SLIMBUS_MULTI_CHAN_n_TX`: channel 0 = `0x4001`, two per channel), 420-466 (the
+configuration struct); OnePlus R11 techpack commit `2c2c0f109ba2a45d60f95155bea1c3ab9524188c`,
+`include/dsp/q6afe-v2.h` (`IDX_SLIMBUS_7_TX`) and `dsp/q6afe.c:3743,4300-4312` (the port takes
+`AFE_PARAM_ID_SLIMBUS_CONFIG`), which is the stock AFE the mixer path's `SLIM_7_TX` names.
 
-The stream and the mixer are **not** this module's: `hfp_route::Stream` (open at a rate with one
-period's size, read a period, close and confirm) and `hfp_route::Mixer` (`MultiMedia1 Mixer
-SLIM_7_TX` connect and disconnect) are the shared capture work's, so one owner holds the ASM read
-session, the mapped periods and the lease for both sources. Only the headset's plan opens: another
-AFE port, SLIMbus port or rate is refused, with no fallback to the built-in microphone.
+Two values are **the caller's, not this code's**: the SLIMbus hardware block (`slimbus_dev_id`) and
+the per-port shared-channel mapping. They are not guessed here — `SlimbusConfig::hands_free` takes
+them, `encode` refuses a mapping that is not a shared channel id (128-255, or 0 for unmapped), and
+the route refuses to open at all without them (`HandsFree::new(.., None)`). They are still to be
+read from the kernel that carries the Bluetooth slave driver (`btfmslim_slave` is not in the techpack
+commit above), so nothing here publishes a hardware-facing configuration that has not been verified.
 
-Checks: `cargo test --offline -p qcom-audio --features headset-capture` (the SLIMbus payload byte by
-byte, the configure-start-poll-stop life on the wire, a refused start, and the route's own
-open/read/close, narrowband doubling, refusals and failed steps).
+The stream and the mixer are the shared capture work's: `hfp_route::Stream` (open at a rate with one
+20 ms period's size, read a period, close and confirm) and `hfp_route::Mixer` (`MultiMedia1 Mixer
+SLIM_7_TX` connect and disconnect), so one owner holds the ASM read session, the mapped periods and
+the lease for both sources. The cutoff reaches the capture through the HFP window
+(`hfp::headset::Config::cutoff`): without it the window refuses and releases the eSCO link, and this
+route is never asked to open.
+
+A failed step unwinds what may be open — port stop, stream close, mixer unmap, every error kept —
+and the route is then `Idle` (retryable) only if the unwind was confirmed; otherwise it is
+`Uncertain`, refuses to reopen, and waits for the caller's `recover()` once the DSP is quiesced. A
+short, odd or over-long read is a fault, not a truncation: nothing is handed out and the route
+becomes `Uncertain`. The period scratch is zeroed on every way out — a read, a fault, a close, and
+the drop — and no sample is ever logged.
+
+Checks: `cargo test --offline -p qcom-audio --features headset-capture` (117 tests; the SLIMbus
+payload byte by byte, the configure/start/poll/stop life on the wire, a refused start, a frozen
+clock, and the route's open, 16 kHz reads, refusals, unwinding, uncertain teardown, failed reads and
+erased scratch).

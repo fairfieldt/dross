@@ -48,11 +48,15 @@ pub struct Config {
     /// Whether this platform carries voice at all. A control-only run sets it false: the link may
     /// not ask the controller for a synchronous connection, and one offered anyway is refused.
     pub audio: bool,
+    /// Whether the caller holds the independent cutoff and the visible-input lease the microphones
+    /// plan requires. The window refuses to open a capture without it, whatever the backend would
+    /// do: the requirement reaches the capture through this window, not around it.
+    pub cutoff: bool,
 }
 
 impl Config {
     pub fn new(link: LinkConfig, gateway: ag::Config) -> Self {
-        Config { link, gateway, capture_ms: gateway.audio_max_ms, ring_samples: 8_000, audio: true }
+        Config { link, gateway, capture_ms: gateway.audio_max_ms, ring_samples: 8_000, audio: true, cutoff: false }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -352,8 +356,14 @@ impl<B: Backend> Headset<B> {
         }
     }
 
-    /// Opens the capture window: the gateway asked for the link and the codec is agreed.
+    /// Opens the capture window: the gateway asked for the link, the codec is agreed, and the caller
+    /// holds the cutoff. Without the cutoff nothing opens, and the eSCO link is released.
     fn start_capture(&mut self, codec: Codec) {
+        if !self.config.cutoff {
+            self.ag.end_audio();
+            self.out.push(Action::Event(Event::CaptureRefused));
+            return;
+        }
         let plan = route::plan(codec);
         if plan.validate().is_err() || !self.backend.open(plan) {
             // Nothing was captured: release the link and say so. Never "listening" with no audio.
