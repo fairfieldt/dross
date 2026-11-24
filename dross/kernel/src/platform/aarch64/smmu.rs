@@ -659,6 +659,13 @@ impl Domain {
         let peer = group.peer.clone().ok_or(Error::NotSupported)?;
         let storage = peer.holder.try_lock().ok_or(Error::Busy)?;
         let holder = storage.as_ref().and_then(Weak::upgrade).ok_or(Error::AccessDenied)?;
+        session.verify()?;
+        let caller = crate::sched::try_current_process().ok_or(Error::AccessDenied)?;
+        if Arc::ptr_eq(&holder, &caller) {
+            // Older muted bundles already own storage. Their original path
+            // verifies the caller's own UFS power lease in prepare_wlan.
+            return Self::create(group, None);
+        }
         let power = crate::board::qcom_power::borrow_parked_ufs(holder)?;
         Self::create(group, Some(&MutedAdmission { session, power }))
     }

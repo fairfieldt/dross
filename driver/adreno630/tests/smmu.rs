@@ -963,6 +963,20 @@ fn muted_playback_uses_its_running_session_and_the_independently_held_ufs_bank()
 }
 
 #[test]
+fn legacy_muted_bundle_still_uses_its_own_ufs_lease() {
+    let _guard = setup();
+    let ufs = open().unwrap();
+    let audio = sched::try_current_process().unwrap();
+    ufs.hold(&audio);
+    hooks().lock().unwrap().ufs_owner = Some(std::sync::Arc::downgrade(&audio));
+    hooks().lock().unwrap().hci_exposed = true;
+    smmu::register_adsp_audio().unwrap();
+    let session = board::qcom_adsp_start::MutedPlaybackBank { owner: &audio, healthy: true };
+    drop(smmu::Domain::new_muted_adsp_audio(&session).unwrap());
+    drop(ufs);
+}
+
+#[test]
 fn muted_playback_never_publishes_a_stream_after_namespace_drift() {
     for drift in [
         (0x15044000, 0x15000808, 0), // Foreign SMR changed while configuring our CB.
