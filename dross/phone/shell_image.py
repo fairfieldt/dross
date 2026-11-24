@@ -19,7 +19,7 @@ for another), and the phone makes its own host key on its first connection and k
     python3 dross/phone/usb_host.py --key ~/.config/dross/oneplus-6t/phone-client --out NEW.json --shell
     python3 dross/desktop/tools/ship.py --host 'fe80::64:72ff:fe6f:7373%enN' --key ~/.config/dross/oneplus-6t/phone-client PROGRAM
 
-To restart it into Android from the Mac: python3 dross/phone/usb_console.py --restart, or `reboot` over SSH. To
+To restart the installed OS from the Mac: python3 dross/phone/usb_console.py --restart, or `reboot` over SSH. To
 restart it into its fastboot screen: usb_console.py --fastboot, or `reboot bootloader` over SSH. Holding power for
 about 12 s resets it when it answers none of them.
 
@@ -32,14 +32,10 @@ is shipped or saved survives restarts.
 --probe SESSION_MS builds the test image instead: the strict probe watchdog, fed only while a host drives the
 bus, and a reboot at the end of the session.
 
-Home lists the catalog's apps, the same as any other machine's. The image carries the native programs; those that want
-a disk or a network start without one. What the catalog's `disk` names goes on the disk with ship.py --missing instead,
-and Home lists it from then on: the browser and Python, too big for the boot partition with the rest, and the Linux
-root (at /disk/linux, linked into the image's root at each boot) with the Linux programs, Terminal and Doom. The image
-carries the browser's assets. The clock
-is the image's build time plus the time since boot, in UTC. Wi-Fi (qcom-wland) joins networks saved in Settings or
-with the `wifi` command; the status bar doesn't show it yet. The battery is left out whenever a sample fails a read
-or a check.
+Home lists the catalog apps available in the image and on disk. Install the disk programs with ship.py --missing.
+They include Files, Maps, Media Player, the browser, Python and the Linux programs under /disk/linux.
+The image carries the browser assets. The clock starts at the image's build time and uses the time zone from Settings.
+The tray shows Wi-Fi from qcom-wland, cellular registration and signal from modemd, and battery status from powerd.
 """
 import argparse
 import hashlib
