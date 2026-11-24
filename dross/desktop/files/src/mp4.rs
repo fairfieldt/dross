@@ -1,5 +1,6 @@
 //! Non-fragmented ISO BMFF video. Decode one access unit per event-loop turn.
 mod audio;
+mod color;
 mod table;
 use crate::riff::ReadAt;
 use alloc::{boxed::Box, vec::Vec};
@@ -40,6 +41,7 @@ impl Avc {
         let length_bytes = usize::from(config.get(4)? & 3) + 1;
         let mut rest = config.get(5..)?;
         let mut prefix = Vec::new();
+        let mut signal = None;
         for kind in [7, 8] {
             let count = *rest.first()? & if kind == 7 { 31 } else { 255 };
             if count == 0 || count > 16 {
@@ -54,7 +56,8 @@ impl Avc {
                 }
                 append_nal(&mut prefix, nal)?;
                 if kind == 7 {
-                    let sps = Sps::parse(&emulation_unprevent(&nal[1..])).ok()?;
+                    let rbsp = emulation_unprevent(&nal[1..]);
+                    let sps = Sps::parse(&rbsp).ok()?;
                     // Limit the coded geometry, all reference planes and parameter-set IDs before decoding.
                     if !sps.frame_mbs_only
                         || sps.chroma_format_idc != 1
@@ -70,6 +73,9 @@ impl Avc {
                     {
                         return None;
                     }
+                    if signal.is_none() {
+                        signal = color::signal(&rbsp);
+                    }
                 }
                 rest = rest.get(2 + len..)?;
             }
@@ -77,10 +83,10 @@ impl Avc {
         let color = child(props, b"colr").filter(|c| matches!(c.get(..4), Some(b"nclx" | b"nclc")));
         let bt709 = color
             .and_then(|c| c.get(8..10))
-            .is_some_and(|matrix| matrix == [0, 1]);
+            .map_or(signal.is_some_and(|s| s.0), |matrix| matrix == [0, 1]);
         let full_range = color
             .and_then(|c| c.get(10))
-            .is_some_and(|flags| flags & 128 != 0);
+            .map_or(signal.is_some_and(|s| s.1), |flags| flags & 128 != 0);
         Some(Self {
             prefix,
             length_bytes,
