@@ -35,11 +35,14 @@ python3 dross/phone/ssh6.py --wait 5 26f89353 \
 ```
 
 The USB SSH session can end as init stops services. Confirm the serial and active slot
-in fastboot before loading the RAM image. The physical Unix restart exercised the
-storage drain and powerd stop. A watchdog bite persisted across reboot on installed
-build `994aac7de`. A revised charge owner cleared it during a RAM trial on the same
-USB connection. After returning to installed Dross, check the charge owner's log and
-verify positive current on both the pack gauge and the PMIC.
+in fastboot before loading the RAM image. On the 6T, `reboot bootloader` stopped
+`powerd` and restored the watchdog while the phone was charging at about 1.2 A.
+After returning to installed Dross, check the charge owner’s log and both current
+readings. If a finite test tripped the charger watchdog, the revised owner tries
+a watchdog reset, then suspends and resumes charger input once per USB attachment
+if the latch persists. The latter recovered the phone on the original connection.
+Check for the owner’s reconnect request before asking anyone to move the cable.
+[Charger recovery](plans/battery-charging.md)
 
 Run
 `python3 phone/run.py -s "$SERIAL" boot "$EVIDENCE/$BOARD-$MODE/dross-$BOARD.img"` for each RAM
