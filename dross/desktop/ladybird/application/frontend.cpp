@@ -961,7 +961,8 @@ private:
             }
             view.enqueue_input_event(Web::KeyEvent { .type = event.flags == 2 ? Web::KeyEvent::Type::KeyUp : Web::KeyEvent::Type::KeyDown,
                 .key = key_code(event.code), .modifiers = modifiers(event.modifiers), .code_point = event.code < 0x110000 ? event.code : 0,
-                .repeat = event.flags == 1, .should_insert_text = false });
+                .repeat = event.flags == 1, .should_insert_text = event.count == 1 && event.text.len > 0,
+                .committed_text = event.count == 1 ? Optional<Utf16String>(Utf16String::from_utf8(text(event.text))) : OptionalNone {} });
             break;
         case OSCAR_LADYBIRD_TEXT: view.commit_text_from_input_method(Utf16String::from_utf8(text(event.text))); break;
         case OSCAR_LADYBIRD_PREEDIT: view.set_marked_text_from_input_method(Utf16String::from_utf8(text(event.text))); break;

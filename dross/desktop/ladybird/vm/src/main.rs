@@ -7,6 +7,7 @@ mod launcher;
 mod interactions;
 mod find;
 mod clipboard;
+mod typing;
 use dross_rt::{
     abi::rights,
     bootstrap::Bootstrap,
@@ -146,8 +147,9 @@ fn main() {
     let (launcher_window, launcher_server) = Channel::pair().unwrap();
     let (window_interactions, client_interactions) = Channel::pair().unwrap();
     let (window_find, client_find) = Channel::pair().unwrap();
+    let (window_typing, client_typing) = Channel::pair().unwrap();
     let mut session_boot = Message::try_from_bytes(format!(
-        "program ladybird-vm-session\napp none\nwidth {WIDTH}\nheight {HEIGHT}\nstride {STRIDE}\noffset {OFFSET}\nformat bgr\nboot-epoch {epoch}\n").as_bytes()).unwrap();
+        "program ladybird-vm-session\napp none\nwidth {WIDTH}\nheight {HEIGHT}\nstride {STRIDE}\noffset {OFFSET}\nformat bgr\nboot-epoch {epoch}\nlayout us,us-intl,ar,test-composer\n").as_bytes()).unwrap();
     grant(&mut session_boot, "display", display.try_duplicate(rights::ALL).unwrap().into_untyped());
     grant(&mut session_boot, "input", input_channel.into_untyped());
     grant(&mut session_boot, "shutdown", lifetime.into_untyped());
@@ -158,6 +160,7 @@ fn main() {
     grant(&mut session_boot, "launcher", launcher_server.into_untyped());
     grant(&mut session_boot, "client/ladybird-interactions", client_interactions.into_untyped());
     grant(&mut session_boot, "client/ladybird-find", client_find.into_untyped());
+    grant(&mut session_boot, "client/ladybird-typing", client_typing.into_untyped());
     grant(&mut session_boot, "module/oscar-windowd", windowd_image.into_untyped());
     let session = launch::spawn(session_image.as_handle(), "ladybird-vm-session", session_boot, Default::default()).unwrap();
     for (iteration, window) in [window, window_again].into_iter().enumerate() {
@@ -257,6 +260,8 @@ fn main() {
     interactions::run(window_interactions, &browser_image, &grants, &font_image, font.len(),
         &epoch, roots_size, &mut network, &seat, at);
     find::run(window_find, &browser_image, &grants, &font_image, font.len(),
+        &epoch, roots_size, &mut network, &seat, at);
+    typing::run(window_typing, &browser_image, &grants, &font_image, font.len(),
         &epoch, roots_size, &mut network, &seat, at);
     network.finish();
     sys::channel_write(control.as_handle().as_raw(), b"stop", &[]).unwrap();

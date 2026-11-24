@@ -18,7 +18,8 @@
     #clipboard-paste { top: 360px; background: #8bb7d3; display: none }
 </style>
 <button onclick="paint('#22aa55')">Change color</button>
-<input aria-label="Text" oninput="if (this.value === 'a') paint('#2255aa')">
+<input aria-label="Text" oninput="paint('#9a3344')"
+       onkeyup="paint(this.value === 'a' ? '#2255aa' : '#9a3344')">
 <a href="about:blank">Next page</a>
 <button id="clipboard" onclick="checkClipboard()">Check clipboard</button>
 <input id="clipboard-paste" aria-label="Clipboard text"

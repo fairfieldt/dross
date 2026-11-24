@@ -138,11 +138,7 @@ impl Bridge {
         if let Event::Input(Input::Pointer { x, y, .. }) = &event {
             self.page_pointer = self.shell.chrome.viewport().contains(*x, *y);
         }
-        let effects = self
-            .shell
-            .chrome
-            .event(event, sys::clock())
-            .map_err(|_| PLATFORM)?;
+        let effects = self.shell.input(event, sys::clock())?;
         self.apply(effects)
     }
     fn flush(&mut self) -> Result<(), i32> {
@@ -250,6 +246,7 @@ impl Bridge {
                     if focused { if let Some(answer) = self.menu_answer.take() { self.shell.enqueue(answer)?; } }
                 }
                 Ok(Some(WindowEvent::Input(input @ Input::Key { logical, state, mods, .. }))) => {
+                    self.shell.flush_text_key()?;
                     if let Some((kind, code, flags)) = browser_command(logical, mods) {
                         // Consume both edges; only zoom repeats while held.
                         if state == KeyState::Press || (kind == 38 && state == KeyState::Repeat) {

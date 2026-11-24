@@ -116,6 +116,7 @@ struct Shell {
     page: Option<Vec<u8>>,
     pixels: Vec<u32>,
     events: VecDeque<OwnedEvent>,
+    pending_text_key: Option<OwnedEvent>,
     redraw: bool,
     width: u32,
     height: u32,
@@ -133,6 +134,7 @@ impl Shell {
             page: None,
             pixels: Vec::new(),
             events: VecDeque::new(),
+            pending_text_key: None,
             redraw: true,
             width: 0,
             height: 0,
@@ -140,12 +142,49 @@ impl Shell {
         let effects = shell.resize(width, height)?;
         Ok((shell, effects))
     }
-    fn enqueue(&mut self, value: OwnedEvent) -> Result<(), i32> {
-        if self.events.len() == MAX_EVENTS {
+    fn flush_text_key(&mut self) -> Result<(), i32> {
+        if let Some(key) = self.pending_text_key.take() {
+            if self.events.len() == MAX_EVENTS { return Err(OVERFLOW); }
+            self.events.push_back(key);
+        }
+        Ok(())
+    }
+    fn enqueue(&mut self, mut value: OwnedEvent) -> Result<(), i32> {
+        // Oscar sends logical KEY then its committed TEXT in channel order.
+        // Retain one key across polls, never a time window or a matching-string
+        // heuristic: dead keys may commit a different or multi-scalar string.
+        if value.event.kind == 23 && self.pending_text_key.as_ref().is_some_and(|key| key.event.tab == value.event.tab) {
+            let mut key = self.pending_text_key.take().unwrap();
+            key.text = value.text;
+            self.events.push_back(key);
+            return Ok(());
+        }
+        // Presentation bookkeeping can arrive between the two native messages.
+        // Input, focus, preedit and browser actions end the old key sequence.
+        if !matches!(value.event.kind, 1 | 3) { self.flush_text_key()?; }
+        if self.events.len() + usize::from(self.pending_text_key.is_some()) == MAX_EVENTS {
             return Err(OVERFLOW);
+        }
+        if value.event.kind == 22 {
+            value.event.count = 1; // Explicit text, including empty: no character fallback.
+            let mods = oscar_desktop::protocol::Mods(value.event.modifiers as u8);
+            let printable = char::from_u32(value.event.code).is_some_and(|ch| !ch.is_control());
+            if value.event.flags <= 1 && (printable || value.event.code == logical_key(Key::Dead))
+                && !mods.shortcut() && !mods.has(oscar_desktop::protocol::Mods::ALT)
+            {
+                self.pending_text_key = Some(value);
+                return Ok(());
+            }
         }
         self.events.push_back(value);
         Ok(())
+    }
+    #[cfg(any(target_os = "dross", test))]
+    fn input(&mut self, event: Event, now: u64) -> Result<Effects, i32> {
+        // Flush even input consumed by chrome (for example a tab shortcut).
+        // A pending page key must never follow focus into a different view.
+        if !matches!(event, Event::Text(_)) { self.flush_text_key()?; }
+        self.chrome.event(event, now).map_err(|_| PLATFORM)
     }
     fn resize(&mut self, width: u32, height: u32) -> Result<Effects, i32> {
         if !(120..=8192).contains(&width) || !(180..=8192).contains(&height) {

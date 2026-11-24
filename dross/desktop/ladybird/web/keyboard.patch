@@ -1,0 +1,121 @@
+--- a/LibWebCommon/Page/InputEvent.h
++++ b/LibWebCommon/Page/InputEvent.h
+@@ -10,6 +10,7 @@
+ #include <AK/Math.h>
+ #include <AK/OwnPtr.h>
+ #include <AK/Vector.h>
++#include <AK/Utf16String.h>
+ #include <LibGfx/Point.h>
+ #include <LibWebCommon/Export.h>
+ #include <LibWebCommon/Page/AsyncScrollNodeStableID.h>
+@@ -50,6 +51,9 @@
+     u64 id { 0 };
+     Vector<TextEditingCommand> editing_commands {};
+     bool native_editing_binding_resolved { false };
++    // Native platforms may provide committed text separately from the logical key.
++    // Empty text suppresses character fallback; absent text preserves it.
++    Optional<Utf16String> committed_text {};
+ };
+ 
+ inline bool is_keyboard_scroll_key(Web::UIEvents::KeyCode key, u32 modifiers)
+--- a/LibWebCommon/Page/InputEvent.cpp
++++ b/LibWebCommon/Page/InputEvent.cpp
+@@ -28,7 +28,7 @@
+ 
+ KeyEvent KeyEvent::clone_without_browser_data() const
+ {
+-    return { type, key, modifiers, code_point, repeat, should_insert_text, nullptr, async_scroll_performed_default_action, user_input_scroll_count_with_nothing_to_scroll, id, editing_commands, native_editing_binding_resolved };
++    return { type, key, modifiers, code_point, repeat, should_insert_text, nullptr, async_scroll_performed_default_action, user_input_scroll_count_with_nothing_to_scroll, id, editing_commands, native_editing_binding_resolved, committed_text };
+ }
+ 
+ MouseEvent MouseEvent::clone_without_browser_data() const
+--- a/LibWebCommon/Page/InputEvent.ipc
++++ b/LibWebCommon/Page/InputEvent.ipc
+@@ -55,6 +55,7 @@
+     u64 id;
+     Vector<Web::TextEditingCommand> editing_commands;
+     bool native_editing_binding_resolved;
++    Optional<Utf16String> committed_text;
+ }
+ 
+ [ExistingCpp]
+--- a/LibWeb/Page/Page.h
++++ b/LibWeb/Page/Page.h
+@@ -242,7 +242,7 @@
+     EventResult handle_drag_and_drop_event(DragEvent::Type, DevicePixelPoint, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, Vector<HTML::SelectedFile> files);
+     EventResult handle_pinch_event(DevicePixelPoint point, unsigned modifiers, double scale);
+ 
+-    EventResult handle_keydown(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action = false, ReadonlySpan<TextEditingCommand> editing_commands = {}, bool native_editing_binding_resolved = false, Optional<u64> user_input_scroll_count_with_nothing_to_scroll = {});
++    EventResult handle_keydown(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action = false, ReadonlySpan<TextEditingCommand> editing_commands = {}, bool native_editing_binding_resolved = false, Optional<u64> user_input_scroll_count_with_nothing_to_scroll = {}, Optional<Utf16String> const& committed_text = {});
+     EventResult handle_keyup(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat);
+ 
+     void handle_gamepad_connected(Gamepad::GamepadDescription const&);
+--- a/LibWeb/Page/Page.cpp
++++ b/LibWeb/Page/Page.cpp
+@@ -661,7 +661,7 @@
+     return handle_pinch_event(local_traversable(), event, nullptr);
+ }
+ 
+-EventResult Page::handle_keydown(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action, ReadonlySpan<TextEditingCommand> editing_commands, bool native_editing_binding_resolved, Optional<u64> user_input_scroll_count_with_nothing_to_scroll)
++EventResult Page::handle_keydown(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action, ReadonlySpan<TextEditingCommand> editing_commands, bool native_editing_binding_resolved, Optional<u64> user_input_scroll_count_with_nothing_to_scroll, Optional<Utf16String> const& committed_text)
+ {
+     // The compositor forwards these updates ahead of keyboard events. Both DOM listeners and a main-thread
+     // fallback default action must observe the offsets that have already been presented.
+@@ -675,7 +675,7 @@
+     if (user_input_scroll_count_with_nothing_to_scroll.has_value()
+         && navigable->local_root()->compositor_user_input_scroll_count() > *user_input_scroll_count_with_nothing_to_scroll)
+         async_scroll_performed_default_action = true;
+-    return navigable->event_handler().handle_keydown(key, modifiers, code_point, repeat, should_insert_text, async_scroll_performed_default_action, editing_commands, native_editing_binding_resolved);
++    return navigable->event_handler().handle_keydown(key, modifiers, code_point, repeat, should_insert_text, async_scroll_performed_default_action, editing_commands, native_editing_binding_resolved, committed_text);
+ }
+ 
+ EventResult Page::handle_keyup(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat)
+--- a/LibWeb/Page/EventHandler.h
++++ b/LibWeb/Page/EventHandler.h
+@@ -111,7 +111,7 @@
+     void note_animated_content_moved_under_pointer(i64 frame_time_nanoseconds);
+     GC::Ptr<DOM::Node> target_node_for_mouse_position(CSSPixelPoint);
+ 
+-    EventResult handle_keydown(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action = false, ReadonlySpan<TextEditingCommand> editing_commands = {}, bool native_editing_binding_resolved = false);
++    EventResult handle_keydown(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action = false, ReadonlySpan<TextEditingCommand> editing_commands = {}, bool native_editing_binding_resolved = false, Optional<Utf16String> const& committed_text = {});
+     // Whether a key the user pressed or a paste is being handled, along with what the page does in response to it.
+     static bool is_handling_user_key_press_or_paste();
+     EventResult handle_text_editing_command(TextEditingCommand const&);
+--- a/LibWeb/Page/EventHandler.cpp
++++ b/LibWeb/Page/EventHandler.cpp
+@@ -1966,7 +1966,7 @@
+     return s_is_handling_user_key_press_or_paste;
+ }
+ 
+-EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action, ReadonlySpan<TextEditingCommand> editing_commands, bool native_editing_binding_resolved)
++EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action, ReadonlySpan<TextEditingCommand> editing_commands, bool native_editing_binding_resolved, Optional<Utf16String> const& committed_text)
+ {
+     TemporaryChange handling_user_key_press { s_is_handling_user_key_press_or_paste, true };
+     if (!m_navigable->active_document())
+@@ -2322,10 +2322,11 @@
+         }
+ 
+         // FIXME: Text editing shortcut keys (copy/paste etc.) should be handled here.
+-        if (!should_ignore_keydown_event(code_point, modifiers, should_insert_text)) {
+-            FIRE(input_event(UIEvents::EventNames::beforeinput, UIEvents::InputTypes::insertText, m_navigable, code_point));
+-            FIRE(fire_text_input_event(m_navigable, Utf16String::from_code_point(code_point)));
+-            target->handle_insert(UIEvents::InputTypes::insertText, Utf16String::from_code_point(code_point));
++        if (committed_text.has_value() ? !committed_text->is_empty() : !should_ignore_keydown_event(code_point, modifiers, should_insert_text)) {
++            auto text = committed_text.has_value() ? *committed_text : Utf16String::from_code_point(code_point);
++            FIRE(input_event(UIEvents::EventNames::beforeinput, UIEvents::InputTypes::insertText, m_navigable, text));
++            FIRE(fire_text_input_event(m_navigable, text));
++            target->handle_insert(UIEvents::InputTypes::insertText, text);
+             return EventResult::Handled;
+         }
+     } else if (auto selection = document->get_selection(); selection && !selection->is_collapsed()) {
+--- a/LibWeb/HTML/EventLoop/EventLoop.cpp
++++ b/LibWeb/HTML/EventLoop/EventLoop.cpp
+@@ -589,7 +589,7 @@
+                 [&](Web::KeyEvent const& key_event) {
+                     switch (key_event.type) {
+                     case Web::KeyEvent::Type::KeyDown:
+-                        return page.handle_keydown(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.should_insert_text, key_event.async_scroll_performed_default_action, key_event.editing_commands, key_event.native_editing_binding_resolved, key_event.user_input_scroll_count_with_nothing_to_scroll);
++                        return page.handle_keydown(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.should_insert_text, key_event.async_scroll_performed_default_action, key_event.editing_commands, key_event.native_editing_binding_resolved, key_event.user_input_scroll_count_with_nothing_to_scroll, key_event.committed_text);
+                     case Web::KeyEvent::Type::KeyUp:
+                         return page.handle_keyup(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat);
+                     }

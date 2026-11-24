@@ -111,7 +111,9 @@ and native seat input. It checks HTML/CSS pixels and JavaScript interaction,
 navigation/history, tabs, resize, shutdown/restart, selected-file confinement
 and reload, dialogs, uploads, exact saved download bytes, native context menus,
 script-created windows, chooser cancellation, find/zoom and clipboard capability
-API behavior. Its launcher phase uses the
+API behavior. Text input checks final values and DOM event counts after key
+release, cancellation by page event handlers, editing keys, AltGr, dead keys,
+multi-character layout output and IME composition. Its launcher phase uses the
 production catalog, program/resource packs and file chooser, including missing
 optional audio/microphone services and failed-launch cleanup. The fixture stages stripped executables and records load-segment equivalence,
 matching production packaging's stripping policy; debug symbol size is not the
@@ -132,8 +134,9 @@ architecture's run contains `result.json`, the tested input hashes and VM logs.
 Retain final acceptance in `results/ladybird/full-native/acceptance.json`, linking
 the complete builds, full browser fixtures and ordinary desktop runs to their
 source and output hashes. The earlier `browser-ui-vm-ARCH-image-final/` matrix
-predates find/zoom and explicit clipboard capability rejection; those records
-do not validate the later additions. Build records and link checks are separate
+predates find/zoom, explicit clipboard capability rejection and the exact text
+input checks. Its early keyboard check could miss duplicate insertion, so those
+records do not validate final text input. Build records and link checks are separate
 from ordinary platform readiness. Input-store tests are in
 `results/ladybird/full-native/pinned-input-store/`.
 

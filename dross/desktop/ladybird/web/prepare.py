@@ -7,6 +7,15 @@ HERE=Path(__file__).resolve().parent
 
 def install(source):
     source=Path(source)
+    # LibCompositing's Rust build generates the original KeyEvent codecs from
+    # this schema. Keep it identical to the C++ copy patched by keyboard.patch.
+    key_schema=source/'Libraries/LibWebCommon/Page/InputEvent.ipc'
+    before='    bool native_editing_binding_resolved;\n'
+    after=before+'    Optional<Utf16String> committed_text;\n'
+    text=key_schema.read_text()
+    if after not in text:
+        if text.count(before)!=1:raise ValueError('native key text schema drifted')
+        key_schema.write_text(text.replace(before,after))
     spec=importlib.util.spec_from_file_location('native_clipboard',HERE/'clipboard.py')
     clipboard=importlib.util.module_from_spec(spec);spec.loader.exec_module(clipboard)
     clipboard.install(source)

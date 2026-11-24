@@ -65,7 +65,7 @@ fn shell() -> Shell {
     value
 }
 fn event(shell: &mut Shell, event: Event) {
-    let mut effects = shell.chrome.event(event, 1).unwrap();
+    let mut effects = shell.input(event, 1).unwrap();
     shell.effects(&mut effects).unwrap();
 }
 #[test]
@@ -149,4 +149,121 @@ fn queue_is_bounded_and_logical_keys_preserve_unicode() {
     assert_eq!(logical_key(Key::Character('é')), 0xe9);
     assert_eq!(logical_key(Key::Enter), 0x110000);
     assert_eq!(logical_key(Key::Function(24)), 0x110118);
+}
+
+fn key(tab: u64, logical: Key, state: u32, mods: u8) -> OwnedEvent {
+    let mut event = OwnedEvent::new(22, tab);
+    event.event.code = logical_key(logical);
+    event.event.device = 4;
+    event.event.flags = state;
+    event.event.modifiers = u32::from(mods);
+    event
+}
+fn text(tab: u64, value: &str) -> OwnedEvent {
+    let mut event = OwnedEvent::new(23, tab);
+    event.text = value.into();
+    event
+}
+
+#[test]
+fn committed_text_pairs_across_polls_without_changing_logical_key() {
+    for (logical, committed) in [('a', "a"), ('é', "é"), ('x', "'x"), ('ل', "لا")] {
+        let mut shell = shell();
+        shell.enqueue(key(1, Key::Character(logical), 1, Mods::SHIFT)).unwrap();
+        // A quiet poll and an unrelated frame acknowledgement are not text boundaries.
+        assert!(shell.events.pop_front().is_none());
+        shell.enqueue(OwnedEvent::new(3, 0)).unwrap();
+        assert_eq!(shell.events.pop_front().unwrap().event.kind, 3);
+        assert!(shell.events.pop_front().is_none());
+        shell.enqueue(text(1, committed)).unwrap();
+        let event = shell.events.pop_front().unwrap();
+        assert_eq!((event.event.kind, event.event.tab, event.event.count), (22, 1, 1));
+        assert_eq!(event.text, committed);
+        assert_eq!(event.event.code, logical as u32);
+        assert_eq!((event.event.flags, event.event.device, event.event.modifiers), (1, 4, u32::from(Mods::SHIFT)));
+        assert!(shell.events.is_empty());
+        assert!(shell.pending_text_key.is_none());
+    }
+}
+
+#[test]
+fn key_release_focus_actions_and_other_tabs_end_pending_text() {
+    for boundary in [key(1, Key::Character('a'), 2, 0), OwnedEvent::new(25, 1), OwnedEvent::new(15, 2), text(2, "other")] {
+        let mut shell = shell();
+        shell.enqueue(key(1, Key::Character('a'), 0, 0)).unwrap();
+        let kind = boundary.event.kind;
+        shell.enqueue(boundary).unwrap();
+        let first = shell.events.pop_front().unwrap();
+        assert_eq!((first.event.kind, first.event.tab, first.event.count), (22, 1, 1));
+        assert!(first.text.is_empty());
+        assert_eq!(shell.events.pop_front().unwrap().event.kind, kind);
+        assert!(shell.pending_text_key.is_none());
+    }
+    let mut shell = shell();
+    shell.enqueue(key(1, Key::Character('a'), 0, 0)).unwrap();
+    shell.enqueue(key(1, Key::Character('b'), 0, 0)).unwrap();
+    assert!(shell.events.pop_front().unwrap().text.is_empty());
+    shell.enqueue(text(1, "b")).unwrap();
+    assert_eq!(shell.events.pop_front().unwrap().text, "b");
+}
+
+#[test]
+fn dead_keys_and_standalone_ime_commits_preserve_order() {
+    let mut shell = shell();
+    shell.enqueue(key(1, Key::Dead, 0, 0)).unwrap();
+    shell.enqueue(key(1, Key::Dead, 2, 0)).unwrap();
+    for _ in 0..2 {
+        let event = shell.events.pop_front().unwrap();
+        assert_eq!(event.event.count, 1);
+        assert!(event.text.is_empty());
+    }
+    shell.enqueue(key(1, Key::Character('e'), 0, 0)).unwrap();
+    let preedit = OwnedEvent::new(24, 1);
+    shell.enqueue(preedit).unwrap();
+    shell.enqueue(text(1, "かな")).unwrap();
+    shell.enqueue(key(1, Key::Character('1'), 0, 0)).unwrap();
+    shell.enqueue(text(1, "1")).unwrap();
+    let events: Vec<_> = shell.events.into_iter().map(|event| (event.event.kind, event.text)).collect();
+    assert_eq!(events, [(22, "".into()), (24, "".into()), (23, "かな".into()), (22, "1".into())]);
+}
+
+#[test]
+fn shortcut_keys_do_not_capture_independent_text() {
+    for modifier in [Mods::CTRL, Mods::SUPER, Mods::ALT] {
+        let mut shell = shell();
+        shell.enqueue(key(1, Key::Character('a'), 0, modifier)).unwrap();
+        shell.enqueue(text(1, "commit")).unwrap();
+        let key = shell.events.pop_front().unwrap();
+        assert_eq!(key.event.count, 1);
+        assert!(key.text.is_empty());
+        assert_eq!(shell.events.pop_front().unwrap().event.kind, 23);
+    }
+}
+
+#[test]
+fn pending_key_counts_towards_the_queue_bound() {
+    let mut shell = shell();
+    for _ in 0..MAX_EVENTS - 1 { shell.enqueue(OwnedEvent::new(3, 0)).unwrap(); }
+    shell.enqueue(key(1, Key::Character('a'), 0, 0)).unwrap();
+    assert_eq!(shell.enqueue(OwnedEvent::new(3, 0)), Err(OVERFLOW));
+    // Pairing replaces the pending key, so it requires no extra queue slot.
+    shell.enqueue(text(1, "a")).unwrap();
+    assert_eq!(shell.events.len(), MAX_EVENTS);
+    assert_eq!(shell.events.back().unwrap().text, "a");
+}
+
+#[test]
+fn chrome_consumed_shortcut_flushes_page_key_before_navigation() {
+    let mut shell = shell();
+    event(&mut shell, Event::Input(Input::Pointer { x: 20, y: 110, down: true }));
+    event(&mut shell, Event::Input(Input::Pointer { x: 20, y: 110, down: false }));
+    shell.events.clear();
+    event(&mut shell, Event::Input(Input::press(Key::Character('a'), Mods(0))));
+    assert!(shell.pending_text_key.is_some());
+    event(&mut shell, Event::Input(Input::press(Key::Character('t'), Mods(Mods::CTRL))));
+    let first = shell.events.pop_front().unwrap();
+    assert_eq!((first.event.kind, first.event.tab, first.event.count), (22, 1, 1));
+    assert!(first.text.is_empty());
+    assert!(shell.events.iter().any(|event| event.event.kind == 14));
+    assert!(shell.pending_text_key.is_none());
 }

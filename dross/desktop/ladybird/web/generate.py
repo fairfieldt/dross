@@ -20,6 +20,8 @@ def generate(source, out):
         if name=='LibWeb':continue
         wrapper=wrappers/name;wrapper.mkdir(parents=True,exist_ok=True)
         ipc='\n'.join(re.findall(r'^\s*compile_ipc\(.*$',cmake,re.M))
+        if name=='LibWebCommon':
+            ipc=ipc.replace('compile_ipc(Page/InputEvent.ipc', 'compile_ipc("${GENERATED_LIBRARIES}/LibWebCommon/Page/InputEvent.ipc"')
         extra='\n'.join(re.findall(r'^invoke_py_\w+\(.*?^\)',cmake,re.M|re.S)) if name in ['LibWebCommon','LibGfx','LibCompositing','LibMedia'] else ''
         (wrapper/'CMakeLists.txt').write_text(f'''set(CMAKE_CURRENT_SOURCE_DIR "${{LADYBIRD_SOURCE_DIR}}/Libraries/{name}")
 add_library({name} OBJECT EXCLUDE_FROM_ALL "${{DROSS_WEB_CODEGEN}}/dummy.cpp")
@@ -27,7 +29,8 @@ set_target_properties({name} PROPERTIES LADYBIRD_EXPORT_MACRO {macro})
 {extra}
 {ipc}
 ''')
-    subprocess.run(['patch','--batch','--fuzz=0','-p1','-d',str(libraries),'-i',str(HERE/'native.patch')],check=True)
+    for patch in ['native.patch', 'keyboard.patch']:
+        subprocess.run(['patch','--batch','--fuzz=0','-p1','-d',str(libraries),'-i',str(HERE/patch)],check=True)
     import importlib.util
     spec=importlib.util.spec_from_file_location('native_downloads',HERE.parent/'downloads/prepare.py')
     downloads=importlib.util.module_from_spec(spec);spec.loader.exec_module(downloads)

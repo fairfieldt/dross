@@ -42,7 +42,7 @@ enum {
     OSCAR_LADYBIRD_DOWNLOADS = 18,
     OSCAR_LADYBIRD_POINTER = 20, /* page x/y; flags: primary held */
     OSCAR_LADYBIRD_WHEEL = 21, /* page x/y; code: signed delta notches */
-    OSCAR_LADYBIRD_KEY = 22, /* device: HID usage; flags: press=0/repeat=1/release=2 */
+    OSCAR_LADYBIRD_KEY = 22, /* device: HID usage; flags: press=0/repeat=1/release=2; count=1: text is explicit, even empty */
     OSCAR_LADYBIRD_TEXT = 23, /* committed UTF-8, distinct from physical key */
     OSCAR_LADYBIRD_PREEDIT = 24, /* text, code: byte cursor or UINT32_MAX; count segments */
     OSCAR_LADYBIRD_FOCUS = 25, /* flags: focused */
