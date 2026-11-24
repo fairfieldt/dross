@@ -57,6 +57,7 @@ def graphics_evidence(serials):
         and all([item.get('phase') for item in reports if item.get('cycle') == cycle] == expected_phases
                 for cycle in range(2))
         and all(not item.get('error') and [ctx.get('version') for ctx in item.get('contexts', [])] == [1, 2]
+                and item.get('filterCycles') == (2 if item.get('phase') == 'contexts-restored' else 1)
                 and all(ctx.get('drawCalls', 0) > 0 and ctx.get('readbacks', 0) > 0 for ctx in item['contexts'])
                 for item in reports)
         and all(ctx.get('lost') == 1 and ctx.get('restored') == 1

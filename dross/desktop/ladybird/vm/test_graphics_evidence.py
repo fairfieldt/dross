@@ -16,7 +16,8 @@ def receipt():
             restored = int(phase == 'contexts-restored')
             contexts = [dict(version=v, drawCalls=10, readbacks=11, lost=restored, restored=restored,
                              renderer='This untrusted string says GPU') for v in (1, 2)]
-            lines.append('ladybird-graphics-report: ' + json.dumps(dict(cycle=cycle, phase=phase, contexts=contexts)))
+            lines.append('ladybird-graphics-report: ' + json.dumps(dict(cycle=cycle, phase=phase, contexts=contexts,
+                                                                     filterCycles=1+restored)))
         lines += ['ladybird-graphics: backend=softpipe hardware=false',
                   'ladybird-graphics: retired contexts=1 completed-drains=5 hardware=0',
                   'ladybird: compositor retired status=0']
@@ -48,6 +49,7 @@ class GraphicsEvidence(unittest.TestCase):
 
     def test_context_recovery_and_json_are_required(self):
         self.assertFalse(self.check_log(receipt().replace('"restored": 1', '"restored": 0'))['reports_valid'])
+        self.assertFalse(self.check_log(receipt().replace('"filterCycles": 2', '"filterCycles": 1'))['reports_valid'])
         self.assertFalse(self.check_log(receipt() + '\nladybird-graphics-report: invalid JSON')['reports_valid'])
 
 
