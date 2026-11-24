@@ -23,6 +23,12 @@ unsafe extern "C" fn diagnostics(out: *mut u8, capacity: usize) -> usize {
     for (op, count, total, max) in dross_native_agx::timing::snapshot() {
         let _ = writeln!(text, "{op:?} {count} {total} {max}");
     }
+    for (name, (count, total, max)) in ["SubmitSuccess", "WaitSuccess"]
+        .into_iter()
+        .zip(dross_native_agx::timing::successful_work())
+    {
+        let _ = writeln!(text, "{name} {count} {total} {max}");
+    }
     let n = text.len().min(capacity);
     if n > 0 {
         unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), out, n) };
@@ -56,14 +62,20 @@ pub fn initialize(gpus: &[u32]) -> i32 {
     }
 }
 
-pub unsafe extern "C" fn get_instance_proc_addr(instance: *mut c_void, name: *const c_char) -> *const c_void {
+pub unsafe extern "C" fn get_instance_proc_addr(
+    instance: *mut c_void,
+    name: *const c_char,
+) -> *const c_void {
     if !ADMITTED.load(Ordering::Acquire) {
         return std::ptr::null();
     }
     unsafe { hk_GetInstanceProcAddr(instance, name) }
 }
 
-pub unsafe extern "C" fn get_device_proc_addr(device: *mut c_void, name: *const c_char) -> *const c_void {
+pub unsafe extern "C" fn get_device_proc_addr(
+    device: *mut c_void,
+    name: *const c_char,
+) -> *const c_void {
     if !ADMITTED.load(Ordering::Acquire) {
         return std::ptr::null();
     }

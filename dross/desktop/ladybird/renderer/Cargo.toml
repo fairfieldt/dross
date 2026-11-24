@@ -6,5 +6,7 @@ edition = "2024"
 [dependencies]
 dross-host = { path = "../../../toolchain/host" }
 dross-c-runtime = { path = "../../../toolchain/c-runtime" }
+ladybird-native-graphics = { path = "../graphics" }
+dross-rt = { path = "../../../user/rt", default-features = false, features = ["hosted"] }
 [profile.release]
 panic = "abort"

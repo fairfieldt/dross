@@ -1,0 +1,15 @@
+[package]
+name = "ladybird-native-graphics"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+
+[workspace]
+
+[dependencies]
+dross-native-gl = { path = "../../../toolchain/native-gl" }
+dross-native-vulkan = { path = "../../../toolchain/native-vulkan" }
+dross-rt = { path = "../../../user/rt", default-features = false, features = ["hosted"] }
+
+[profile.release]
+panic = "abort"

@@ -41,6 +41,7 @@
 #include <drm/radeon_drm.h>
 
 #include "gpud_proto.h"
+#include "gpud_diagnostics.h"
 #ifdef DROSS_NATIVE_CLIENT
 /* Explicit process-local adapter; these descriptors name native Memory only. */
 extern int dross_mesa_memory_fd(uint32_t);
@@ -116,6 +117,16 @@ static struct gdev devs[GPUD_MAX_DEVICES];
 static int ndevs;
 
 static bool debug;
+static struct gpud_success_counter submit_success, wait_success;
+static int64_t now_ns(void);
+
+/* A module queries these after its contexts have drained. Counts describe real
+ * successful GPUD_SUBMIT / GPUD_WAIT replies, not GL calls or queued work. */
+void dross_mesa_gpud_successful_work(uint64_t out[6])
+{
+    gpud_success_snapshot(&submit_success,out);
+    gpud_success_snapshot(&wait_success,out+3);
+}
 
 /* ioctl's request type: unsigned long in glibc, int in musl (dross runs Alpine's musl builds of Mesa). */
 #ifdef __GLIBC__
@@ -243,6 +254,8 @@ static int rpc_att(struct gdev *g, long att_in, uint32_t op, const void *req, ui
 	struct gpud_req *h = (struct gpud_req *)buf;
 	struct gpud_rep *rh = (struct gpud_rep *)buf;
 	ssize_t n;
+    struct gpud_success_counter *success = op == GPUD_SUBMIT ? &submit_success : op == GPUD_WAIT ? &wait_success : NULL;
+    int64_t started = success ? now_ns() : 0;
 
 	if (att_out)
 		*att_out = -1;
@@ -333,6 +346,11 @@ static int rpc_att(struct gdev *g, long att_in, uint32_t op, const void *req, ui
 	}
 	if (n < (ssize_t)sizeof(*rh))
 		return -EIO;
+    if (success) {
+        bool complete = rh->len <= (uint64_t)n-sizeof(*rh) && (!rep || rh->len >= rep_len);
+        int64_t elapsed = now_ns()-started;
+        gpud_record_success(success,rh->status,complete,elapsed > 0 ? (uint64_t)elapsed : 0);
+    }
 	if (rh->status == 0 && rep)
 		memcpy(rep, buf + sizeof(*rh), rh->len < rep_len ? rh->len : rep_len);
 	return rh->status;

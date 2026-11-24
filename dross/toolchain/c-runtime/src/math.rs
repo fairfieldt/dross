@@ -51,3 +51,9 @@ pub unsafe extern "C" fn frexpf(x: f32, exponent: *mut i32) -> f32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nextafterf(x: f32, y: f32) -> f32 { libm::nextafterf(x, y) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ilogbf(x: f32) -> i32 { libm::ilogbf(x) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn atanhf(x: f32) -> f32 { libm::atanhf(x) }

@@ -23,6 +23,7 @@ MESA_TOOLS = HERE.parent
 SDK = HERE.parents[1]
 REPO = HERE.parents[3]
 sys.path.insert(0, str(MESA_TOOLS))
+from gpu_namespace import is_public_gl_name
 spec = importlib.util.spec_from_file_location('qualified_asahi_tools', MESA_TOOLS / 'build-asahi.py')
 tools = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tools)
@@ -274,6 +275,13 @@ default_library = 'static'
         if leaks:
             raise ValueError('unprefixed GPU OS symbols remain: ' + ', '.join(leaks))
         record['unprefixed_gpu_os_symbols'] = leaks
+        gl_leaks = sorted({line.split()[0] for line in symbols.splitlines()
+                           if len(line.split()) > 1
+                           and line.split()[1] in ('T', 'D', 'B', 'R', 'S', 'C', 'W', 'V', 'U', 'I', 'w', 'v')
+                           and is_public_gl_name(line.split()[0])})
+        if gl_leaks:
+            raise ValueError('unprefixed public GL symbols remain: ' + ', '.join(gl_leaks))
+        record['unprefixed_public_gl_symbols'] = gl_leaks
         record['complete'] = True
     finally:
         (out / 'build.json').write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')

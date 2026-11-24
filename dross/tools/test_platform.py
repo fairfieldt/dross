@@ -173,6 +173,22 @@ class Commands(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual((first/'x').read_text(), '1')
 
+    def test_cached_browser_still_verifies_local_shared_gl_provider(self):
+        for arch in ('x86_64', 'aarch64', 'riscv64'):
+            with self.subTest(arch=arch), \
+                    mock.patch.object(platform, 'BUILDER', {'jobs': 3}), \
+                    mock.patch.object(platform, 'tree_key', return_value='key'), \
+                    mock.patch.object(platform, 'cached', return_value=Path('/cache/browser')), \
+                    mock.patch.object(platform, 'step') as step:
+                env = {}
+                binary = platform.browser(arch, '1'*40, Path('/results/build.inputs.log'), env)
+                self.assertEqual(binary, Path('/cache/browser/oscar-browser-window'))
+                self.assertEqual(step.call_count, 1)
+                self.assertIn('toolchain/gl/provider.py', step.call_args.args[1])
+                self.assertEqual(env['DROSS_HONEYKRISP_ROOT'], str(platform.REPO/'target/native-zink'/arch))
+                self.assertEqual(env['DROSS_HONEYKRISP_RECORD'],
+                                 str(platform.REPO/'target/graphics-provider'/arch/'zink-build.json'))
+
     def test_cached_keeps_nothing_from_a_failed_make(self):
         with tempfile.TemporaryDirectory() as root, \
                 mock.patch.object(platform, 'BUILDER', {'root': root}):

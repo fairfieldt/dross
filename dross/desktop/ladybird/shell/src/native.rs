@@ -14,6 +14,12 @@ pub struct Bridge {
     delivered: Option<OwnedEvent>,
     in_flight: Option<(u64, u64)>,
     late_frame_reads: usize,
+    submitted_frames: u64,
+    acknowledged_frames: u64,
+    page_frames: u64,
+    opened_at: u64,
+    first_submission: u64,
+    last_acknowledgement: u64,
     clipboard_pending: Option<(u64, bool, u64)>,
     clipboard_poisoned: bool,
     font: Arc<[u8]>,
@@ -144,11 +150,15 @@ impl Bridge {
     fn flush(&mut self) -> Result<(), i32> {
         if let Some((generation, _)) = self.in_flight {
             if self.window.can_present() {
+                // Window only clears its in-flight bit for the matching
+                // FrameDone serial; resize or an unrelated message cannot count.
+                self.acknowledged_frames += 1;
+                self.last_acknowledgement = sys::clock();
+                self.in_flight = None;
+                self.late_frame_reads = 0;
                 let mut done = OwnedEvent::new(3, 0);
                 done.event.generation = generation;
                 self.shell.enqueue(done)?;
-                self.in_flight = None;
-                self.late_frame_reads = 0;
             }
         }
         if self.shell.redraw && self.window.can_present() {
@@ -159,7 +169,10 @@ impl Bridge {
                 .map_err(|error| { println!("Ladybird window: present failed {error:?}"); PLATFORM })?
             {
                 self.shell.redraw = false;
-                self.in_flight = Some((self.shell.generation, sys::clock()));
+                let now = sys::clock();
+                self.submitted_frames += 1;
+                if self.first_submission == 0 { self.first_submission = now; }
+                self.in_flight = Some((self.shell.generation, now));
                 self.late_frame_reads = 0;
             }
         }
@@ -338,6 +351,12 @@ pub unsafe extern "C" fn oscar_ladybird_open(
         delivered: None,
         in_flight: None,
         late_frame_reads: 0,
+        submitted_frames: 0,
+        acknowledged_frames: 0,
+        page_frames: 0,
+        opened_at: sys::clock(),
+        first_submission: 0,
+        last_acknowledgement: 0,
         clipboard_pending: None,
         clipboard_poisoned: false,
         font: Arc::from(unsafe { bytes(font) }.unwrap()),
@@ -360,7 +379,12 @@ pub unsafe extern "C" fn oscar_ladybird_open(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oscar_ladybird_destroy(bridge: *mut Bridge) {
     if !bridge.is_null() {
-        drop(unsafe { Box::from_raw(bridge) });
+        let bridge = unsafe { Box::from_raw(bridge) };
+        println!("ladybird-presentation: submitted={} acknowledged={} page-frames={} elapsed-ns={} first-submit-ns={} last-ack-ns={} pending={}",
+            bridge.submitted_frames, bridge.acknowledged_frames, bridge.page_frames,
+            sys::clock().saturating_sub(bridge.opened_at), bridge.first_submission,
+            bridge.last_acknowledgement, u8::from(bridge.in_flight.is_some()));
+        drop(bridge);
     }
 }
 #[unsafe(no_mangle)]
@@ -470,6 +494,7 @@ pub unsafe extern "C" fn oscar_ladybird_frame(
         bridge
             .shell
             .frame(generation, width, height, unsafe { bytes(rgba)? })?;
+        bridge.page_frames += 1;
         bridge.flush()
     })())
 }

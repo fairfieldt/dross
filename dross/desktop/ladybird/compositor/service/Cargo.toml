@@ -11,6 +11,7 @@ compositor_core = { path = "../../target/runtime-js/source/Services/Compositor/R
 libgc_rust = { path = "../../target/runtime-js/source/Libraries/LibGC/Rust" }
 libipc_rust = { path = "../../target/runtime-js/source/Libraries/LibIPC/Rust" }
 ladybird-native-core = { path = "../../gc/platform" }
+ladybird-native-graphics = { path = "../../graphics" }
 dross-c-runtime = { path = "../../../../toolchain/c-runtime" }
 dross-host = { path = "../../../../toolchain/host" }
 dross-rt = { path = "../../../../user/rt", default-features = false, features = ["hosted"] }

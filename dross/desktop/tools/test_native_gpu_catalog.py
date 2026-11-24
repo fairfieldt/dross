@@ -19,10 +19,11 @@ class NativeGpuCatalog(unittest.TestCase):
         rows=app_catalog.entries(text)
         gpu={row[0]:row for row in rows if 'gpu' in row[4].split(',')}
         # The browser asks for the GPU too, but renders on the CPU without one: it is no hardware-only app.
-        self.assertEqual(set(gpu),{'wgpudraw','browser'})
+        self.assertEqual(set(gpu),{'wgpudraw','browser','ladybird'})
         self.assertEqual(gpu['wgpudraw'][1:5],['oscar-wgpudraw','native','480x320','gpu'])
         programs={row[1]:b'fixture image' for row in rows}
         programs.update({name:b'fixture helper' for name in ['six-run','oscar-terminal','oscar-native-supervisor']})
+        programs.update({name:b'fixture helper' for name in app_catalog.LADYBIRD_PROGRAMS[1:]})
         manifest=app_catalog.manifest(programs,'a'*40,3,'aarch64',native_gpu=True)
         self.assertEqual(manifest['hardware_only_apps'],['oscar-wgpudraw'])
         self.assertEqual(len(manifest['software_apps']),len(app_catalog.entries(app_catalog.apps_conf('aarch64'))))

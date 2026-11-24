@@ -46,7 +46,7 @@ use oscar_desktop_native::windowd::{
 };
 use oscar_intl::Intl;
 use oscar_launcher::{Decision, HEIGHT, Launcher, MenuAction, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, POWER_HEIGHT, POWER_TOUCH_HEIGHT, POWER_WIDTH, Permission, PowerDialog, Program, Reach, WIDTH, app_line, m, menu_actions};
-use oscar_launcher::routing::{CheckedExits, Connections, Driver, Graphics, Provider, reap_children};
+use oscar_launcher::routing::{CheckedExits, Connections, Driver, Graphics, JobRetirement, Provider, job_retirement, reap_children};
 use oscar_text::TextSystem;
 use oscar_text_native::{map_font, packed_fonts};
 use oscar_ui::{BackendError, Event, Ui, UiOptions};
@@ -482,6 +482,10 @@ impl Desktop<'_> {
     /// the session's end; none is stopped. Their windows are windowd's, their services their own connections and
     /// views, so they go on as they were. False if init refused the handoff (the caller then ends them).
     fn hand_over(&mut self) -> bool {
+        if !self.checked_exits.clean() || self.jobs.iter().any(|job| job.graphics && sys::process_wait(job.leader, 0).is_ok()) {
+            println!("launcher: retaining failed checked jobs instead of handing over incomplete ownership");
+            return false;
+        }
         let mut w = dross_rt::service::Writer::default();
         w.u64(LAUNCHER_HANDOFF).u64(self.running.len() as u64);
         let pid = |process: Handle| sys::process_info(process).map(|info| info.pid).ok();
@@ -538,7 +542,7 @@ impl Desktop<'_> {
                 self.named.push((copy, name.clone()));
             }
             if let (Ok(leader), Ok(account)) = (sys::dup(process, rights::ALL), sys::process_account(process)) {
-                self.jobs.push(Job { leader, account, program: name });
+                self.jobs.push(Job { leader, account, program: name, graphics: graphics != 0 });
             }
             taken += 1;
         }
@@ -563,7 +567,7 @@ impl Desktop<'_> {
         let until = sys::after_ms(5_000);
         // Whether every program has stopped is checked against the jobs, after the waits below: what an app that
         // ended with a failure earlier left running was ended with it then (end_jobs).
-        let mut clean = true;
+        let mut clean = self.checked_exits.clean();
         for process in &self.running {
             println!(
                 "launcher: stop owned child {:?}",
@@ -1047,7 +1051,8 @@ impl Desktop<'_> {
                 self.named.push((copy, entry.program.clone()));
             }
             match (sys::dup(process, rights::ALL), sys::process_account(process)) {
-                (Ok(leader), Ok(account)) => self.jobs.push(Job { leader, account, program: entry.program.clone() }),
+                (Ok(leader), Ok(account)) => self.jobs.push(Job { leader, account, program: entry.program.clone(),
+                    graphics: self.graphics_owned.contains(&process) }),
                 (leader, account) => {
                     println!("launcher: {} has no job to end it by: {:?}", entry.program, account.as_ref().err());
                     for handle in [leader.ok(), account.ok()].into_iter().flatten() {
@@ -1064,22 +1069,27 @@ impl Desktop<'_> {
     fn end_jobs(&mut self, all: bool) -> bool {
         let mut ended = true;
         for job in core::mem::take(&mut self.jobs) {
-            let leader_gone = sys::process_wait(job.leader, 0).is_ok();
-            if !leader_gone && !all {
-                self.jobs.push(job);
-                continue;
-            }
-            let left = sys::account_processes(job.account).unwrap_or(0);
-            if left != 0 {
-                let what = if leader_gone { "ended" } else { "is stopping" };
-                println!("launcher: {} {what}, leaving {left} of its processes running; ending them", job.program);
-                let _ = sys::account_terminate(job.account, -9);
-                let until = sys::after_ms(2000);
-                while sys::account_processes(job.account).unwrap_or(0) != 0 && sys::clock() < until {
-                    dross_rt::thread::sleep(Duration::from_millis(10));
+            let status = sys::process_wait(job.leader, 0).ok();
+            let left = sys::account_processes(job.account).ok();
+            match job_retirement(job.graphics, status, left, all) {
+                JobRetirement::Running => { self.jobs.push(job); continue; }
+                JobRetirement::Retain => {
+                    println!("launcher: {} retains its job; exit {status:?}, remaining {left:?}", job.program);
+                    ended = false;
+                    self.jobs.push(job);
+                    continue;
                 }
+                JobRetirement::Terminate => {
+                    println!("launcher: {} left {left:?} processes running; ending them", job.program);
+                    let _ = sys::account_terminate(job.account, -9);
+                    let until = sys::after_ms(2000);
+                    while sys::account_processes(job.account).ok() != Some(0) && sys::clock() < until {
+                        dross_rt::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                JobRetirement::Reap => {}
             }
-            if sys::account_processes(job.account).unwrap_or(0) != 0 {
+            if sys::account_processes(job.account).ok() != Some(0) {
                 println!("launcher: {} still has processes running after they were ended", job.program);
                 ended = false;
                 self.jobs.push(job);
@@ -1132,8 +1142,13 @@ impl Desktop<'_> {
             return self.start_browser(entry.picker, provider);
         }
         let native = entry.environment == Environment::Native;
-        let graphics = provider.for_app(native, entry.gpu);
-        if entry.gpu && graphics.connections == Connections::None {
+        let graphics = if entry.program == "oscar-ladybird" {
+            let selected = if entry.gpu { provider } else { Provider::Software };
+            selected.for_browser(self.b.value("gpu-software") == Some("1"))
+        } else {
+            provider.for_app(native, entry.gpu)
+        };
+        if entry.gpu && graphics.connections == Connections::None && entry.program != "oscar-ladybird" {
             println!("launcher: {}: the graphics provider has no renderer for this program", entry.program);
             return Err(Error::NotSupported);
         }
@@ -1660,9 +1675,12 @@ impl Desktop<'_> {
         reap_children(&mut self.running, &mut self.graphics_owned, &mut self.managed,
             &mut self.checked_exits, |process| {
                 let status = sys::process_wait(process, 0).ok()?;
+                let pid = sys::process_info(process).map(|info| info.pid).unwrap_or(0);
+                let name = names.iter().find(|(p, _)| *p == pid).map_or("a program", |(_, name)| name.as_str());
+                if name == "oscar-ladybird" {
+                    println!("launcher: checked-exit program=oscar-ladybird status={status}");
+                }
                 if status != 0 {
-                    let pid = sys::process_info(process).map(|info| info.pid).unwrap_or(0);
-                    let name = names.iter().find(|(p, _)| *p == pid).map_or("a program", |(_, name)| name.as_str());
                     println!("launcher: {name} (pid {pid}) ended with status {status}");
                     // Its supervisor says it lost its GPU or died of a fault (oscar_native_supervisor::START_AGAIN).
                     gpu_lost |= name == "oscar-browser-window" && status == START_AGAIN;
@@ -1714,7 +1732,17 @@ impl Desktop<'_> {
 
     /// Ends an app's process and everything it started (its job: a supervised app with its supervisor), and
     /// waits briefly for it to go.
+    fn graphics_process(&self, process: Handle) -> bool {
+        let pid = sys::process_info(process).map(|info| info.pid).ok();
+        self.graphics_owned.iter().any(|owned| sys::process_info(*owned).ok().map(|info| info.pid) == pid)
+            || self.jobs.iter().any(|job| job.graphics && sys::process_info(job.leader).ok().map(|info| info.pid) == pid)
+    }
+
     fn end_job(&self, process: Handle) {
+        if self.graphics_process(process) {
+            println!("launcher: refusing forced termination of a graphics job");
+            return;
+        }
         let pid = sys::process_info(process).map(|info| info.pid).ok();
         match self.jobs.iter().find(|job| sys::process_info(job.leader).map(|info| info.pid).ok() == pid) {
             Some(job) => { let _ = sys::account_terminate(job.account, -9); }
@@ -1744,6 +1772,10 @@ impl Desktop<'_> {
             if processes.is_empty() {
                 println!("launcher: close -f {} from a shell (pid {}): not running", request.reach, request.pid);
                 return Error::NotFound as i32;
+            }
+            if processes.iter().any(|process| self.graphics_process(*process)) {
+                println!("launcher: close -f {program} refused; graphics ownership requires checked retirement");
+                return Error::AccessDenied as i32;
             }
             println!("launcher: close -f {program} from a shell (pid {}): ending it now", request.pid);
             for process in processes {
@@ -1787,6 +1819,10 @@ impl Desktop<'_> {
         let until = sys::after_ms(if supervised { SUPERVISED_CLOSE_MS } else { CLOSE_MS });
         for process in processes {
             if sys::process_wait(process, until).is_err() {
+                if self.graphics_process(process) {
+                    println!("launcher: {program} close timed out; retaining graphics ownership");
+                    return Error::TimedOut as i32;
+                }
                 // The whole job, so that an app its supervisor started doesn't outlive it.
                 println!("launcher: {program} did not close in time; ending it and all it started");
                 self.end_job(process);
@@ -2349,6 +2385,7 @@ struct Job {
     leader: Handle,
     account: Handle,
     program: String,
+    graphics: bool,
 }
 
 /// A view of `service` alone, for a program to connect through again when the service has restarted.

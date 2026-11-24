@@ -1,0 +1,218 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Graphics check</title>
+<style>
+html,body { margin:0; background:#162332; color:white; font:14px monospace }
+canvas { position:absolute; top:32px; image-rendering:pixelated }
+#one { left:36px } #two { left:276px }
+#next { position:absolute; left:36px; top:172px; width:180px; height:40px; border:0; background:#7e536b; color:white }
+#result { position:absolute; left:36px; top:224px; width:620px; white-space:pre-wrap; overflow-wrap:anywhere }
+</style>
+<canvas id="one" width="128" height="96"></canvas><canvas id="two" width="128" height="96"></canvas>
+<button id="next" disabled>Continue</button><pre id="result">Checking graphics</pre>
+<script>
+'use strict';
+// This page runs unchanged through the normal WebGL and compositor paths.
+// GL strings and API call counts are observations, never proof of hardware use.
+const reportURL = '__GRAPHICS_REPORT_URL__';
+const cycle = __GRAPHICS_CYCLE__;
+const result = document.getElementById('result');
+const next = document.getElementById('next');
+const report = {cycle, phase:'starting', checks:[], contexts:[]};
+let contexts = [], phase = 0, resized = false, failed = false, busy = false;
+function assert(value, message) { if (!value) throw new Error(message); }
+function same(actual, expected, name) {
+    assert(actual.length === expected.length && actual.every((v,i) => v === expected[i]),
+           name + ': ' + JSON.stringify(Array.from(actual)) + ' != ' + JSON.stringify(expected));
+}
+function paint(color) { document.body.style.background = document.documentElement.style.background = color; }
+function emit(name) {
+    report.phase = name;
+    result.textContent = JSON.stringify(report);
+    // Ordinary HTTP reporting; no private browser test API or filesystem grant.
+    if (reportURL.startsWith('http')) return fetch(reportURL + '?' + encodeURIComponent(JSON.stringify(report)),
+        {mode:'no-cors', cache:'no-store'}).catch(() => {});
+    return Promise.resolve();
+}
+function fail(error) {
+    failed = true; next.disabled = true;
+    report.error = String(error && error.stack || error);
+    paint('#d92732'); emit('failed');
+}
+addEventListener('error', event => fail(event.error || event.message));
+addEventListener('unhandledrejection', event => fail(event.reason));
+const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+function noError(gl, name) { assert(gl.getError() === gl.NO_ERROR, name + ': GL error'); }
+function shader(gl, type, source) {
+    const value = gl.createShader(type); assert(value, 'createShader');
+    gl.shaderSource(value, source); gl.compileShader(value);
+    assert(gl.getShaderParameter(value, gl.COMPILE_STATUS), gl.getShaderInfoLog(value));
+    return value;
+}
+function program(ctx, kind = 'solid') {
+    const {gl, version} = ctx;
+    const header = version === 2 ? '#version 300 es\n' : '';
+    const vertex = header + (version === 2 ? 'in' : 'attribute') + ' vec2 point;\n' +
+        (version === 2 ? 'out' : 'varying') + ' vec2 uv;\n' +
+        'void main(){gl_Position=vec4(point,0.0,1.0);uv=(point+1.0)*0.5;}';
+    let fragment = header + 'precision highp float;\n';
+    if (kind === 'mrt') fragment += 'layout(location=0) out vec4 first;layout(location=1) out vec4 second;void main(){first=vec4(0.2,0.4,0.6,1.0);second=vec4(0.6,0.4,0.2,1.0);}';
+    else {
+        fragment += (version === 2 ? 'in' : 'varying') + ' vec2 uv;\n';
+        if (version === 2) fragment += 'out vec4 color;\n';
+        fragment += kind === 'texture' ? 'uniform sampler2D image;\n' : 'uniform vec4 tint;\n';
+        const expression = kind === 'texture' ? (version === 2 ? 'texture' : 'texture2D') + '(image,uv)' : 'tint';
+        fragment += 'void main(){' + (version === 2 ? 'color' : 'gl_FragColor') + '=' + expression + ';}';
+    }
+    const vs = shader(gl, gl.VERTEX_SHADER, vertex), fs = shader(gl, gl.FRAGMENT_SHADER, fragment);
+    const p = gl.createProgram(); assert(p, 'createProgram');
+    gl.attachShader(p, vs); gl.attachShader(p, fs); gl.bindAttribLocation(p, 0, 'point'); gl.linkProgram(p);
+    gl.deleteShader(vs); gl.deleteShader(fs);
+    assert(gl.getProgramParameter(p, gl.LINK_STATUS), gl.getProgramInfoLog(p));
+    return p;
+}
+function setup(ctx) {
+    const {gl} = ctx;
+    if (ctx.version === 2) { ctx.vao = gl.createVertexArray(); gl.bindVertexArray(ctx.vao); }
+    ctx.buffer = gl.createBuffer(); assert(ctx.buffer, 'createBuffer');
+    gl.bindBuffer(gl.ARRAY_BUFFER, ctx.buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,3,-1,-1,3]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+    ctx.solid = program(ctx); noError(gl,'setup');
+}
+function draw(ctx, p, rgb) {
+    const {gl} = ctx;
+    gl.useProgram(p);
+    if (rgb) gl.uniform4f(gl.getUniformLocation(p,'tint'),rgb[0]/255,rgb[1]/255,rgb[2]/255,1);
+    gl.drawArrays(gl.TRIANGLES,0,3); ctx.info.drawCalls++;
+}
+function pixels(ctx, width, height) {
+    const {gl} = ctx;
+    // A view into a larger buffer catches writes outside the JS destination.
+    const whole = new Uint8Array(width*height*4+32); whole.fill(0xa5);
+    const view = new Uint8Array(whole.buffer,16,width*height*4);
+    gl.readPixels(0,0,width,height,gl.RGBA,gl.UNSIGNED_BYTE,view); ctx.info.readbacks++;
+    noError(gl,'readPixels');
+    assert(whole.subarray(0,16).every(v=>v===0xa5) && whole.subarray(whole.length-16).every(v=>v===0xa5),'readPixels wrote outside view');
+    return view;
+}
+function uniformPixels(ctx, width, height, rgb) {
+    const bytes = pixels(ctx,width,height);
+    for (let at=0;at<bytes.length;at+=4)
+        if(bytes[at]!==rgb[0]||bytes[at+1]!==rgb[1]||bytes[at+2]!==rgb[2]||bytes[at+3]!==255)
+            throw new Error('pixel '+at/4+' differs from '+rgb);
+}
+function surface(ctx, width, height, rgb) {
+    const {gl,canvas} = ctx;
+    canvas.width=width; canvas.height=height;
+    assert(gl.drawingBufferWidth===width && gl.drawingBufferHeight===height,'drawing-buffer dimensions');
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null); gl.viewport(0,0,width,height);
+    draw(ctx,ctx.solid,rgb); gl.finish(); uniformPixels(ctx,width,height,rgb);
+}
+function texture(gl,width,height,bytes=null,immutable=false) {
+    const value=gl.createTexture(); assert(value,'createTexture');
+    gl.bindTexture(gl.TEXTURE_2D,value);
+    for (const param of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D,param,gl.NEAREST);
+    for (const param of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D,param,gl.CLAMP_TO_EDGE);
+    if (immutable) gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA8,width,height);
+    else gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,width,height,0,gl.RGBA,gl.UNSIGNED_BYTE,bytes);
+    return value;
+}
+function checks(ctx) {
+    const {gl,version}=ctx;
+    const broken=gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(broken,'this is not GLSL'); gl.compileShader(broken);
+    assert(!gl.getShaderParameter(broken,gl.COMPILE_STATUS),'invalid shader compiled');gl.deleteShader(broken);
+    gl.enable(0xdead);assert(gl.getError()===gl.INVALID_ENUM,'invalid enum not rejected');noError(gl,'error queue clears');
+    gl.drawArrays(gl.TRIANGLES,0,4);assert(gl.getError()===gl.INVALID_OPERATION,'vertex buffer bounds not checked');
+    const fb=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
+    assert(gl.checkFramebufferStatus(gl.FRAMEBUFFER)===gl.FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT,'empty FBO completeness');
+    const target=texture(gl,8,8);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,target,0);
+    assert(gl.checkFramebufferStatus(gl.FRAMEBUFFER)===gl.FRAMEBUFFER_COMPLETE,'FBO completeness');
+    gl.viewport(0,0,8,8);draw(ctx,ctx.solid,[17,85,153]);uniformPixels(ctx,8,8,[17,85,153]);
+    const texels=new Uint8Array([255,0,0,255,0,255,0,255,0,0,255,255,255,255,0,255]);
+    const sampled=texture(gl,2,2,texels),sampleProgram=program(ctx,'texture');
+    gl.useProgram(sampleProgram);gl.uniform1i(gl.getUniformLocation(sampleProgram,'image'),0);draw(ctx,sampleProgram);
+    const read=pixels(ctx,8,8);
+    for(let y=0;y<8;y++)for(let x=0;x<8;x++)same(read.subarray((y*8+x)*4,(y*8+x+1)*4),Array.from(texels.subarray((Math.floor(y/4)*2+Math.floor(x/4))*4,(Math.floor(y/4)*2+Math.floor(x/4)+1)*4)),'sampled texture');
+    gl.deleteProgram(sampleProgram);gl.deleteTexture(sampled);gl.deleteTexture(target);gl.deleteFramebuffer(fb);
+    if(version===2) {
+        const mrt=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,mrt);
+        const first=texture(gl,4,4,null,true),second=texture(gl,4,4,null,true),p=program(ctx,'mrt');
+        gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,first,0);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT1,gl.TEXTURE_2D,second,0);
+        gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.COLOR_ATTACHMENT1]);
+        assert(gl.checkFramebufferStatus(gl.FRAMEBUFFER)===gl.FRAMEBUFFER_COMPLETE,'WebGL2 MRT completeness');
+        gl.viewport(0,0,4,4);draw(ctx,p);
+        gl.readBuffer(gl.COLOR_ATTACHMENT0);uniformPixels(ctx,4,4,[51,102,153]);
+        gl.readBuffer(gl.COLOR_ATTACHMENT1);uniformPixels(ctx,4,4,[153,102,51]);
+        gl.deleteProgram(p);gl.deleteTexture(first);gl.deleteTexture(second);gl.deleteFramebuffer(mrt);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);noError(gl,'completed GL checks');
+    report.checks.push('WebGL'+version+': shader, texture, FBO, bounded readback, errors'+(version===2?', VAO, immutable texture, MRT':''));
+}
+function create(id,version) {
+    const canvas=document.getElementById(id);
+    const gl=canvas.getContext(version===1?'webgl':'webgl2',{alpha:false,antialias:false,preserveDrawingBuffer:true});
+    assert(gl,'WebGL'+version+' unavailable');
+    const debug=gl.getExtension('WEBGL_debug_renderer_info');
+    const info={version,renderer:gl.getParameter(gl.RENDERER),vendor:gl.getParameter(gl.VENDOR),
+        glVersion:gl.getParameter(gl.VERSION),unmaskedRenderer:debug?gl.getParameter(debug.UNMASKED_RENDERER_WEBGL):null,
+        drawCalls:0,readbacks:0,lost:0,restored:0};
+    report.contexts.push(info);
+    const ctx={canvas,gl,version,info};setup(ctx);gl.useProgram(ctx.solid);checks(ctx);return ctx;
+}
+function event(ctx,name,action) {
+    return new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>reject(new Error(name+' timed out')),5000);
+        ctx.canvas.addEventListener(name,e=>{
+            try {assert(e.isTrusted && e.target===ctx.canvas,'untrusted context event');
+                if(name==='webglcontextlost')e.preventDefault();clearTimeout(timer);resolve(e);
+            }catch(error){clearTimeout(timer);reject(error);}
+        },{once:true});
+        action();
+    });
+}
+async function restore(ctx) {
+    const {gl}=ctx;const lose=gl.getExtension('WEBGL_lose_context');assert(lose,'WEBGL_lose_context unavailable');
+    const oldBuffer=ctx.buffer,oldProgram=ctx.solid;
+    await event(ctx,'webglcontextlost',()=>lose.loseContext());ctx.info.lost++;
+    assert(gl.isContextLost(),'context not lost');assert(gl.getError()===gl.CONTEXT_LOST_WEBGL,'context-lost error');
+    assert(gl.createBuffer()===null,'lost context created a buffer');
+    await event(ctx,'webglcontextrestored',()=>lose.restoreContext());ctx.info.restored++;
+    assert(!gl.isContextLost() && !gl.isBuffer(oldBuffer) && !gl.isProgram(oldProgram),'old context resources survived restoration');
+    assert(gl.getParameter(gl.CURRENT_PROGRAM)===null,'restored GL state not reset');
+    setup(ctx);gl.useProgram(ctx.solid);checks(ctx);
+}
+async function publish(name,color) {
+    await frame();assert(!failed,'earlier graphics failure');await emit(name);
+    assert(!failed,'earlier graphics failure');next.disabled=false;paint(color);
+}
+next.onclick=async()=>{
+    if(busy||failed)return;busy=true;next.disabled=true;
+    try {
+        if(phase===0) {
+            surface(contexts[0],192,112,[53,166,109]);surface(contexts[1],192,112,[134,85,187]);
+            phase=1;next.textContent='Resize window, then continue';await publish('canvas-resized','#2b5866');
+        } else if(phase===1) {
+            assert(resized,'resize the actual browser window first');
+            for(const ctx of contexts)await restore(ctx);
+            surface(contexts[0],192,112,[43,140,196]);surface(contexts[1],192,112,[196,140,43]);
+            phase=2;await publish('contexts-restored','#3c7b62');next.disabled=true;next.textContent='Passed';
+        }
+    } catch(error){fail(error);}finally{busy=false;}
+};
+addEventListener('resize',async()=>{
+    if(phase!==1||resized||failed||innerWidth>=780||innerHeight>=500)return;
+    resized=true;
+    try {surface(contexts[0],192,112,[85,170,51]);surface(contexts[1],192,112,[170,51,102]);
+        report.checks.push('visible canvas after native window resize');await publish('window-resized','#3a6677');
+    }catch(error){fail(error);}
+});
+(async()=>{
+    try {contexts=[create('one',1),create('two',2)];
+        surface(contexts[0],128,96,[34,119,187]);surface(contexts[1],128,96,[187,119,51]);
+        await publish('ready','#234657');
+    }catch(error){fail(error);}
+})();
+</script>

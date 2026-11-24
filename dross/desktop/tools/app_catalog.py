@@ -38,7 +38,7 @@ LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unkno
 LINUX_ROOT = 'linux-root'
 PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'exceptions', 'ship-exception', 'disk'}
 TOOL_KEYS = {'builder', 'out', 'files', 'links'}
-TEST_KEYS = {'name', 'program', 'runs', 'size', 'reach'}
+TEST_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'app'}
 APP_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'helpers', 'needs', 'uses', 'data', 'grants', 'values', 'listed', 'on'}
 HEADER = ('# What the launcher can start: COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...\n'
           '# Generated from desktop/oscar/catalog.toml for this platform by desktop/tools/app_catalog.py; edit the catalog.\n')
@@ -201,7 +201,12 @@ def validate(catalog):
             problems.append(f'test {name}: runs is native or linux')
         if set(spec.get('reach', [])) - set(REACH) or 'folder' in spec.get('reach', []):
             problems.append(f'test {name}: reach is some of {", ".join(r for r in REACH if r != "folder")}')
-        if spec.get('program') in programs or name in apps:
+        base = apps.get(spec.get('app'))
+        if spec.get('app') is not None:
+            if (not base or spec.get('program') != base['program'] or spec.get('runs') != base['runs']
+                    or not set(spec.get('reach', [])) <= set(base.get('reach', []))):
+                problems.append(f'test {name}: app must name the same program and runtime with no added reach')
+        if name in apps or spec.get('program') in programs and not base:
             problems.append(f'test {name}: its id and program are not an app\'s')
     for name, reason in catalog.get('transitional', {}).items():
         if (name not in apps and name != 'fonts') or not isinstance(reason, str) or len(reason) < 20:
@@ -489,6 +494,12 @@ def recipe(program, arch):
         # source/output cache when ship.py requests individual helper programs.
         return Recipe([sys.executable, 'desktop/ladybird/build.py', '--arch', arch], {},
                       DESKTOP / f'ladybird/target/runtime-js/cargo/{arch}-unknown-dross/release/{program}')
+    if program == 'ladybird-angle-native':
+        return Recipe([sys.executable, 'desktop/ladybird/webgl/probe_build.py', '--arch', arch], {},
+                      DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/{program}')
+    if program == 'ladybird-skia-native':
+        return Recipe([sys.executable, 'desktop/ladybird/renderer/probe_build.py', '--arch', arch], {},
+                      DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/{program}')
     if program == 'oscar-gpuhang':
         # A native GPU program, built as the compositor is, for the platform's driver module.
         return Recipe([sys.executable, 'toolchain/build.py', '--arch', arch, str(DESKTOP / 'gpu/Cargo.toml'), '--bin', program], {},

@@ -3,6 +3,15 @@ mod descriptors;
 unsafe extern "C" {
     fn dross_mesa_gpud_initialize(channel: u32) -> i32;
     fn dross_mesa_gpud_hold_factory(channel: u32) -> i32;
+    fn dross_mesa_gpud_successful_work(out: *mut u64);
+}
+
+/// Successful owner submissions and completed fence waits, each as
+/// `(count,total_ns,max_ns)`. Failed requests and pending polls are excluded.
+pub fn successful_work() -> [(u64, u64, u64); 2] {
+    let mut values = [0; 6];
+    unsafe { dross_mesa_gpud_successful_work(values.as_mut_ptr()) };
+    [(values[0], values[1], values[2]), (values[3], values[4], values[5])]
 }
 
 /// Admits this program's one fresh gpud connection, which the module owns from here on. A renderer never

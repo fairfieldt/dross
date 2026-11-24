@@ -188,10 +188,10 @@ name = "Ladybird"
 program = "oscar-ladybird"
 runs = "native"
 size = "800x600"
-reach = ["network", "audio", "microphone", "picker"]
+reach = ["gpu", "network", "audio", "microphone", "picker"]
 helpers = ["oscar-ladybird-compositor", "oscar-ladybird-request-server", "oscar-ladybird-image-decoder", "oscar-ladybird-web-content", "oscar-ladybird-media-server", "oscar-ladybird-audio-server", "oscar-ladybird-video-decoder", "oscar-ladybird-web-rtc"]
 needs = ["files"]
-uses = { network = "opens local pages", audio = "plays without audio", microphone = "denies microphone access" }
+uses = { gpu = "renders on the CPU", network = "opens local pages", audio = "plays without audio", microphone = "denies microphone access" }
 
 [apps.tray]
 name = "Tray"
@@ -236,6 +236,16 @@ runs = "native"
 size = "320x200"
 reach = ["gpu"]
 
+# The same browser with no GPU authority, for paired end-to-end measurements.
+# Only `ship.py --test ladybird-cpu` publishes this test entry.
+[tests.ladybird-cpu]
+app = "ladybird"
+name = "Ladybird CPU check"
+program = "oscar-ladybird"
+runs = "native"
+size = "800x600"
+reach = ["network", "audio", "microphone", "picker"]
+
 # Plays a 1 kHz tone for 30 s through the `audio` service, as an app does, and says what reached it.
 [tests.audio-check]
 name = "Audio check"
@@ -251,6 +261,13 @@ program = "oscar-lichess-public-probe"
 runs = "native"
 size = "320x132"
 reach = ["network", "resources"]
+
+[tests.ladybird-skia-check]
+name = "Ladybird rendering check"
+program = "ladybird-skia-native"
+runs = "native"
+size = "320x132"
+reach = ["gpu"]
 
 # What still reads data outside the file service, and why. Each goes when its app reads its folder instead.
 [transitional]
@@ -326,3 +343,10 @@ reason = "Needs a Vulkan driver module, and the phone's Turnip is still linked i
 [platforms.five.exceptions.tray]
 reason = "Not yet built or run for RISC-V: its libraries (dross-rt, oscar-wifi-control, powerd and audiod, no_std) have not been compiled for riscv64."
 
+# Original ANGLE WebGL validation over the native software GL provider, with no GPU grant.
+[tests.ladybird-webgl-check]
+name = "WebGL check"
+program = "ladybird-angle-native"
+runs = "native"
+size = "320x132"
+reach = []

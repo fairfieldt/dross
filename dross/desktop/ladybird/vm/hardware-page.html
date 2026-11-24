@@ -1,0 +1,142 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Browser checks</title>
+<style>
+body{font:18px/1.5 sans-serif;color:#172438;background:#edf2f6;margin:24px;max-width:1000px}
+h1{font-size:30px;margin:0 0 12px}h2{font-size:21px;margin:0 0 10px}
+header,section{padding:20px;background:white;border:2px solid #c5d0dc;border-radius:10px}
+header{margin-bottom:16px}#status{margin:0;font-weight:bold}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+p{margin:8px 0}canvas,svg{display:block;width:240px;height:120px;border:1px solid #9aaabc}
+label{display:block;margin:10px 0}input,select,button{font:inherit;padding:5px}input[type=text]{width:190px}
+button{background:#234b89;color:white;border:0;border-radius:4px}ul{font-size:15px;padding-left:22px}
+body[data-state=pass] header{border:6px solid #14823b}body[data-state=fail] header{border:6px solid #b32424}
+@media(max-width:600px){.grid{grid-template-columns:1fr}}
+</style>
+<header><h1>Browser checks</h1><p id="status">Running checks…</p><p id="identity"></p></header>
+<div class="grid" id="grid">
+<section id="layout"><h2>Text and layout</h2><p id="unicode">Café · Ελληνικά · 日本語</p><p>Text wraps inside this panel. <strong>Bold text</strong> and <em>italic text</em> keep their styles.</p>
+<svg id="vector" viewBox="0 0 240 120" xmlns="http://www.w3.org/2000/svg"><rect width="240" height="120" fill="#eef7ff"/><circle id="circle" cx="60" cy="60" r="40" fill="#215bc4"/><path d="M130 100 L180 20 L230 100 Z" fill="#f0a41b"/></svg></section>
+<section><h2>Canvas</h2><canvas id="canvas" width="240" height="120"></canvas><ul id="results"></ul></section>
+<section><h2>Input</h2><form id="form"><label>Type a word <input id="word" type="text" required></label><label><input id="check" type="checkbox"> Check this box</label><label>Choose a color <select id="color"><option>Blue</option><option>Green</option></select></label><button>Submit</button></form><p id="answer"></p></section>
+<section><h2>Navigation</h2><p>The page checks a round trip and browser history automatically.</p><p><a id="next" href="#">Open the next page</a></p><p id="storage"></p></section>
+</div>
+<script>
+'use strict';
+const query = new URLSearchParams(location.search);
+const target = query.get('target') || 'unknown';
+const run = query.get('run') || 'unnamed';
+const route = query.get('stage') || 'start';
+const identity = {target, run, user_agent: navigator.userAgent};
+const sessionKey = 'ladybird.hardware.' + target + '.' + run;
+const storageKey = 'ladybird.hardware.previous.' + target;
+document.getElementById('identity').textContent = target + ' · ' + run;
+document.getElementById('next').href = '/navigate?' + query;
+const checks = [];
+const startTime = performance.now();
+function require(value, message) { if (!value) throw new Error(message); }
+function draw() {
+    const context = document.getElementById('canvas').getContext('2d');
+    require(context, 'Canvas 2D unavailable');
+    context.fillStyle = '#ffffff'; context.fillRect(0, 0, 240, 120);
+    for (let y=0; y<3; y++) for (let x=0; x<6; x++) {
+        context.fillStyle = (x+y)%2 ? '#edb321' : '#185ba8';
+        context.fillRect(x*40, y*40, 40, 40);
+    }
+    return context;
+}
+function display(result) {
+    if (result.checks.some(check => check.name==='Canvas pixels' && check.passed)) draw();
+    document.body.dataset.state = result.passed ? 'pass' : 'fail';
+    document.getElementById('status').textContent = result.passed ? 'Checks passed' : 'A check failed';
+    document.getElementById('results').replaceChildren(...result.checks.map(check => {
+        const li=document.createElement('li'); li.textContent=check.name + ': ' + (check.passed ? 'passed' : check.error); return li;
+    }));
+    document.getElementById('storage').textContent = result.previous_run ? 'Previous run: ' + result.previous_run : 'First run in this profile';
+}
+async function report(result) {
+    const response = await fetch('/report?' + query, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({...identity,...result})});
+    require(response.ok, 'Result upload failed');
+}
+async function check(name, action) {
+    try { await action(); checks.push({name,passed:true}); }
+    catch (error) { checks.push({name,passed:false,error:String(error)}); }
+}
+async function main() {
+    if (route === 'returned') {
+        const result = JSON.parse(sessionStorage.getItem(sessionKey));
+        require(result && result.navigation_seen, 'Navigation did not preserve session storage');
+        result.checks.push({name:'Navigation and session storage',passed:true});
+        result.elapsed_ms += performance.now()-startTime;
+        result.stage='complete'; display(result); await report(result); return;
+    }
+    await check('CSS and text layout', () => {
+        const panel=document.getElementById('layout').getBoundingClientRect();
+        const text=document.getElementById('unicode').getBoundingClientRect();
+        require(panel.width>240 && text.width>150 && text.height>15, 'Missing layout geometry');
+        require(text.left>panel.left && text.right<panel.right, 'Text escaped panel');
+        require(getComputedStyle(document.getElementById('grid')).display==='grid', 'CSS grid unavailable');
+    });
+    await check('SVG geometry', () => {
+        const box=document.getElementById('circle').getBBox();
+        require(box.x===20 && box.y===20 && box.width===80 && box.height===80, 'Wrong SVG circle bounds');
+    });
+    await check('Canvas pixels', () => {
+        const context=draw(), blue=context.getImageData(20,20,1,1).data, yellow=context.getImageData(60,20,1,1).data;
+        require(String(blue)==='24,91,168,255' && String(yellow)==='237,179,33,255', 'Wrong Canvas pixels');
+    });
+    await check('JavaScript and Unicode', async () => {
+        require(await Promise.resolve(6*7)===42, 'Promise result');
+        require(new Map([['value',42]]).get('value')===42, 'Map result');
+        require(/\p{Letter}+/u.test('日本語') && 'e\u0301'.normalize('NFC')==='é', 'Unicode result');
+        require(new Intl.NumberFormat('en-US').format(1234)==='1,234', 'Intl result');
+    });
+    await check('WebAssembly', async () => {
+        const bytes=new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,7,1,3,97,100,100,0,0,10,9,1,7,0,32,0,32,1,106,11]);
+        const module=await WebAssembly.instantiate(bytes);
+        require(module.instance.exports.add(20,22)===42, 'Wasm add result');
+    });
+    await check('HTTP fetch', async () => {
+        const response=await fetch('/payload?' + query, {cache:'no-store'}), body=await response.json();
+        require(response.ok && body.run===run && body.text==='Café 日本語' && body.values.reduce((a,b)=>a+b,0)===42, 'Wrong response');
+    });
+    let previous=null;
+    await check('Persistent storage', () => {
+        previous=localStorage.getItem(storageKey); localStorage.setItem(storageKey,run);
+        require(localStorage.getItem(storageKey)===run, 'Local storage readback');
+    });
+    await check('Form control state', () => {
+        const word=document.getElementById('word'), checkbox=document.getElementById('check'), color=document.getElementById('color');
+        require(!word.checkValidity(), 'Required empty input accepted');
+        word.value='Café'; checkbox.checked=true; color.value='Green';
+        require(word.checkValidity() && word.value==='Café' && checkbox.checked && color.selectedIndex===1, 'Control state');
+        word.value=''; checkbox.checked=false; color.selectedIndex=0;
+    });
+    await check('History traversal', async () => {
+        const original=location.href;
+        history.pushState({test:run},'',original+'&history=1');
+        require(history.state.test===run, 'History state');
+        await new Promise((resolve,reject) => {
+            const timeout=setTimeout(()=>reject(new Error('History back timeout')),5000);
+            addEventListener('popstate',()=>{clearTimeout(timeout);resolve();},{once:true}); history.back();
+        });
+        require(location.href===original, 'History location');
+    });
+    const result={stage:'before-navigation',checks,passed:checks.every(x=>x.passed),previous_run:previous,elapsed_ms:performance.now()-startTime};
+    display(result); sessionStorage.setItem(sessionKey,JSON.stringify(result)); await report(result);
+    if (result.passed) location.replace('/navigate?' + query);
+}
+document.getElementById('form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const value=document.getElementById('word').value;
+    document.getElementById('answer').textContent='You entered: ' + value;
+    await report({stage:'form-submit',value,checked:document.getElementById('check').checked,color:document.getElementById('color').value,trusted_submit:event.isTrusted});
+});
+document.getElementById('word').addEventListener('input', event => {
+    void report({stage:'input-event',value:event.target.value,trusted_input:event.isTrusted,input_type:event.inputType});
+});
+main().catch(async error => {
+    const result={stage:'fatal',passed:false,checks:[...checks,{name:'Page execution',passed:false,error:String(error)}]};
+    display(result); try { await report(result); } catch (_) { document.getElementById('status').textContent='Could not send results'; }
+});
+</script>

@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "ash"
+version = "0.38.0+1.3.281"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
+
+[[package]]
 name = "dross-abi"
 version = "0.1.0"
 
@@ -17,9 +23,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "dross-driver-module"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "dross-host"
 version = "0.1.0"
 dependencies = [
+ "dross-rt",
+]
+
+[[package]]
+name = "dross-native-gl"
+version = "0.1.0"
+dependencies = [
+ "dross-c-runtime",
+ "dross-native-vulkan",
+]
+
+[[package]]
+name = "dross-native-vulkan"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "dross-driver-module",
+ "dross-host",
  "dross-rt",
 ]
 
@@ -38,11 +69,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "ladybird-native-graphics"
+version = "0.1.0"
+dependencies = [
+ "dross-native-gl",
+ "dross-native-vulkan",
+ "dross-rt",
+]
+
+[[package]]
 name = "ladybird-skia-native"
 version = "0.1.0"
 dependencies = [
  "dross-c-runtime",
  "dross-host",
+ "dross-rt",
+ "ladybird-native-graphics",
 ]
 
 [[package]]

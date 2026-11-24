@@ -5,10 +5,12 @@ use dross_rt::{
     deadline::{Deadline, Duration},
     launch,
     owned::{Channel, Memory, Message, OwnedHandle, Process},
-    protocol::{directory, schema},
+    protocol::{directory, gpu, schema},
     sys,
 };
 use std::{cell::RefCell, collections::BTreeMap};
+#[path = "../../graphics/lifecycle.rs"]
+mod graphics_lifecycle;
 
 const COMPOSITOR: u32 = 1;
 const REQUEST_SERVER: u32 = 2;
@@ -24,6 +26,9 @@ thread_local! { static CHILDREN: RefCell<Option<Children>> = const { RefCell::ne
 struct Children {
     images: BTreeMap<u32, Memory>,
     processes: BTreeMap<u64, Process>,
+    graphics: Option<Graphics>,
+    compositors: BTreeMap<u64, CompositorLifetime>,
+    test_ganesh: bool,
     services: Option<directory::Client>,
     audio: Option<directory::Client>,
     microphone: Option<OwnedHandle>,
@@ -35,6 +40,108 @@ struct Children {
     resources: String,
     epoch: Option<u64>,
     next: u64,
+}
+
+struct CompositorLifetime {
+    channel: Channel,
+    hardware: bool,
+    stop_sent: bool,
+    retired: Option<i32>,
+    confirmed: bool,
+}
+
+impl CompositorLifetime {
+    fn retire(&mut self, process: &Process) -> Result<(), Error> {
+        if self.confirmed { return Ok(()); }
+        let mut warned = false;
+        loop {
+            let deadline = Deadline::from_now(Duration::from_secs(if warned { 30 } else { 10 }));
+            let attempt = (|| {
+                if !self.stop_sent && self.retired.is_none() {
+                    match self.channel.try_send(Message::try_from_bytes(graphics_lifecycle::STOP)?) {
+                        Ok(()) => self.stop_sent = true,
+                        Err(error) if error.error == Error::PeerClosed => {},
+                        Err(error) => return Err(error.error),
+                    }
+                }
+                if self.retired.is_none() {
+                    let message = self.channel.receive(deadline)?;
+                    self.retired = Some(graphics_lifecycle::retired_status(message.bytes(), message.handle_count())
+                        .ok_or(Error::InvalidArgs)?);
+                }
+                let status = process.wait_until(deadline)?;
+                if status != i64::from(self.retired.unwrap()) { return Err(Error::InvalidArgs); }
+                Ok(())
+            })();
+            match attempt {
+                Ok(()) => {
+                    self.confirmed = true;
+                    println!("ladybird: compositor retired status={}", self.retired.unwrap());
+                    return Ok(());
+                }
+                Err(error) if !self.hardware => {
+                    // A software worker can be reaped after a fault, or stopped
+                    // after its graceful deadline. This is explicitly not a
+                    // successful rendering/retirement receipt.
+                    let status = match process.wait_until(Deadline::IMMEDIATE) {
+                        Ok(status) => status,
+                        Err(Error::TimedOut | Error::ShouldWait) => {
+                            sys::process_terminate(process.as_handle().as_raw(), 1)?;
+                            process.wait_until(Deadline::from_now(Duration::from_secs(3)))?
+                        }
+                        Err(wait_error) => return Err(wait_error),
+                    };
+                    println!("ladybird: software compositor ended without retirement status={status} error={error:?}");
+                    self.confirmed = true;
+                    return Ok(());
+                }
+                Err(error) => {
+                    if !warned {
+                        eprintln!("ladybird: compositor GPU_CUSTODY_RETAINED; retirement unproven: {error:?}");
+                        warned = true;
+                    }
+                    if !matches!(error, Error::ShouldWait | Error::TimedOut) {
+                        // A fault, EOF without a receipt, or malformed proof is
+                        // never converted into normal GPU retirement.
+                        loop { std::thread::park(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Graphics {
+    renderer: OwnedHandle,
+    driver: OwnedHandle,
+    factory: Option<OwnedHandle>,
+}
+
+impl Graphics {
+    fn take(boot: &mut Bootstrap) -> Result<Option<Self>, Error> {
+        let count = |name| boot.handles.iter().filter(|(key, _)| key == name).count();
+        match (count("gpu"), count(gpu::VULKAN_DRIVER), count(gpu::FACTORY)) {
+            (0, 0, 0) => Ok(None),
+            (1, 1, 0 | 1) => Ok(Some(Self {
+                renderer: take(boot, "gpu").unwrap(),
+                driver: take(boot, gpu::VULKAN_DRIVER).unwrap(),
+                factory: take(boot, gpu::FACTORY),
+            })),
+            _ => Err(Error::InvalidArgs),
+        }
+    }
+
+    fn delegate(&self, bootstrap: &mut Message) -> Result<(), Error> {
+        let source = self.factory.as_ref().unwrap_or(&self.renderer);
+        let raw = gpu::connect(source.as_handle().as_raw())?;
+        // CONNECT returns a new owned channel, never an alias of a live worker.
+        grant(bootstrap, "gpu", unsafe { OwnedHandle::from_raw(raw) })?;
+        grant(bootstrap, gpu::VULKAN_DRIVER, self.driver.try_duplicate(gpu::DRIVER_RIGHTS)?)?;
+        if let Some(factory) = &self.factory {
+            grant(bootstrap, gpu::FACTORY, factory.try_duplicate(dross_rt::abi::rights::ALL)?)?;
+        }
+        Ok(())
+    }
 }
 
 fn take(boot: &mut Bootstrap, name: &str) -> Option<OwnedHandle> {
@@ -67,6 +174,9 @@ pub fn install(boot: &mut Bootstrap) -> Result<(), Error> {
         *state = Some(Children {
             images,
             processes: BTreeMap::new(),
+            graphics: Graphics::take(boot)?,
+            compositors: BTreeMap::new(),
+            test_ganesh: boot.value("ladybird-test-ganesh") == Some("1"),
             services: take(boot, "services").map(directory::Client::new),
             audio: take(boot, "audio-view").map(directory::Client::new),
             microphone: take(boot, "microphone"),
@@ -118,6 +228,15 @@ fn errno(error: Error) -> i64 {
 
 impl Children {
     fn start(&mut self, kind: u32, arguments: &[&str]) -> Result<(u64, Channel), Error> {
+        if kind == COMPOSITOR {
+            // Upstream can restart a compositor directly after observing its
+            // process exit. An exit alone does not retire the prior GPU work.
+            for (id, lifetime) in &mut self.compositors {
+                if lifetime.hardware {
+                    lifetime.retire(self.processes.get(id).ok_or(Error::BadHandle)?)?;
+                }
+            }
+        }
         let name = match kind {
             COMPOSITOR => "Ladybird Compositor",
             REQUEST_SERVER => "Ladybird RequestServer",
@@ -139,6 +258,17 @@ impl Children {
         let mut bootstrap =
             Message::try_from_bytes(format!("program {name}\nresource-root /\n").as_bytes())?;
         grant(&mut bootstrap, "ladybird-control", remote.into_untyped())?;
+        let compositor_lifetime = if kind == COMPOSITOR {
+            let (channel, remote) = Channel::pair()?;
+            grant(&mut bootstrap, "ladybird-graphics-control", remote.into_untyped())?;
+            Some(CompositorLifetime { channel, hardware: self.graphics.is_some(), stop_sent: false, retired: None, confirmed: false })
+        } else { None };
+        if kind == COMPOSITOR && let Some(graphics) = &self.graphics {
+            graphics.delegate(&mut bootstrap)?;
+        }
+        if kind == COMPOSITOR && self.test_ganesh {
+            bootstrap.try_extend_bytes(b"ladybird-test-ganesh 1\n")?;
+        }
         for argument in arguments {
             bootstrap.try_extend_bytes(format!("arg {argument}\n").as_bytes())?;
         }
@@ -256,6 +386,9 @@ impl Children {
             .map_err(|failure| failure.error)?;
         self.next = next;
         self.processes.insert(id, process);
+        if let Some(lifetime) = compositor_lifetime {
+            self.compositors.insert(id, lifetime);
+        }
         if transfers_microphone {
             self.microphone_process = Some(id);
         }
@@ -264,6 +397,12 @@ impl Children {
 
     fn stop(&mut self, id: u64) -> Result<(), Error> {
         let process = self.processes.get(&id).ok_or(Error::NotFound)?;
+        if let Some(lifetime) = self.compositors.get_mut(&id) {
+            lifetime.retire(process)?;
+            self.processes.remove(&id);
+            self.compositors.remove(&id);
+            return Ok(());
+        }
         match process.wait_until(Deadline::IMMEDIATE) {
             Ok(_) => {}
             Err(Error::TimedOut | Error::ShouldWait) => {
@@ -450,13 +589,12 @@ pub unsafe extern "C" fn ladybird_child_wait(id: u64, deadline_ns: u64, status: 
 #[unsafe(no_mangle)]
 pub extern "C" fn ladybird_child_terminate(id: u64, status: i32) -> i32 {
     CHILDREN.with(|state| {
-        let state = state.borrow();
-        let Some(process) = state
-            .as_ref()
-            .and_then(|children| children.processes.get(&id))
-        else {
-            return -2;
-        };
+        let mut state = state.borrow_mut();
+        let Some(children) = state.as_mut() else { return -2; };
+        let Some(process) = children.processes.get(&id) else { return -2; };
+        if let Some(lifetime) = children.compositors.get_mut(&id) {
+            return lifetime.retire(process).map_or_else(|error| errno(error) as i32, |()| 0);
+        }
         match sys::process_terminate(process.as_handle().as_raw(), i64::from(status)) {
             Ok(()) => 0,
             Err(_) if process.wait_until(Deadline::IMMEDIATE).is_ok() => 0,

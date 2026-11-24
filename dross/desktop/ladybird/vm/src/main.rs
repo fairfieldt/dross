@@ -8,6 +8,7 @@ mod interactions;
 mod find;
 mod clipboard;
 mod typing;
+mod graphics;
 use dross_rt::{
     abi::rights,
     bootstrap::Bootstrap,
@@ -148,6 +149,8 @@ fn main() {
     let (window_interactions, client_interactions) = Channel::pair().unwrap();
     let (window_find, client_find) = Channel::pair().unwrap();
     let (window_typing, client_typing) = Channel::pair().unwrap();
+    let (window_graphics, client_graphics) = Channel::pair().unwrap();
+    let (window_graphics_again, client_graphics_again) = Channel::pair().unwrap();
     let mut session_boot = Message::try_from_bytes(format!(
         "program ladybird-vm-session\napp none\nwidth {WIDTH}\nheight {HEIGHT}\nstride {STRIDE}\noffset {OFFSET}\nformat bgr\nboot-epoch {epoch}\nlayout us,us-intl,ar,test-composer\n").as_bytes()).unwrap();
     grant(&mut session_boot, "display", display.try_duplicate(rights::ALL).unwrap().into_untyped());
@@ -161,8 +164,11 @@ fn main() {
     grant(&mut session_boot, "client/ladybird-interactions", client_interactions.into_untyped());
     grant(&mut session_boot, "client/ladybird-find", client_find.into_untyped());
     grant(&mut session_boot, "client/ladybird-typing", client_typing.into_untyped());
+    grant(&mut session_boot, "client/ladybird-graphics", client_graphics.into_untyped());
+    grant(&mut session_boot, "client/ladybird-graphics-again", client_graphics_again.into_untyped());
     grant(&mut session_boot, "module/oscar-windowd", windowd_image.into_untyped());
     let session = launch::spawn(session_image.as_handle(), "ladybird-vm-session", session_boot, Default::default()).unwrap();
+    if !cfg!(feature = "graphics-only") {
     for (iteration, window) in [window, window_again].into_iter().enumerate() {
         let tls = iteration == 1;
         let url = network.url(tls);
@@ -262,6 +268,9 @@ fn main() {
     find::run(window_find, &browser_image, &grants, &font_image, font.len(),
         &epoch, roots_size, &mut network, &seat, at);
     typing::run(window_typing, &browser_image, &grants, &font_image, font.len(),
+        &epoch, roots_size, &mut network, &seat, at);
+    }
+    graphics::run([window_graphics, window_graphics_again], &browser_image, &grants, &font_image, font.len(),
         &epoch, roots_size, &mut network, &seat, at);
     network.finish();
     sys::channel_write(control.as_handle().as_raw(), b"stop", &[]).unwrap();

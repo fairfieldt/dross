@@ -277,7 +277,7 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
     def test_ship_table_is_the_catalog(self):
         import ship
         # Besides the apps, the machine's Vulkan driver module (toolchain/driver-module) and the test programs.
-        tests = {spec['program'] for spec in app_catalog.load().get('tests', {}).values()}
+        tests = {spec['program'] for spec in app_catalog.load().get('tests', {}).values() if not spec.get('app')}
         apps = {name for name in ship.PROGRAMS if not name.startswith('vulkan-') and name not in tests}
         self.assertEqual(apps, app_catalog.platform('indite').programs)
 
@@ -290,6 +290,19 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
         catalog = copy.deepcopy(app_catalog.load())
         catalog['tests']['quake'] = dict(catalog['tests'][test])
         self.assertTrue(any('not an app' in p for p in app_catalog.validate(catalog)))
+
+    def test_app_test_profile_preserves_binary_and_cannot_add_authority(self):
+        catalog = copy.deepcopy(app_catalog.load())
+        entry = app_catalog.test_entry('ladybird-cpu', catalog)
+        self.assertEqual(entry.program, catalog['apps']['ladybird']['program'])
+        self.assertNotIn('gpu', entry.reach)
+        self.assertIn('test', entry.reach)
+        self.assertFalse(app_catalog.validate(catalog))
+        for key, value in [('app', 'missing'), ('program', 'different'), ('runs', 'linux'),
+                           ('reach', ['files'])]:
+            changed = copy.deepcopy(catalog)
+            changed['tests']['ladybird-cpu'][key] = value
+            self.assertTrue(any('app must name' in error for error in app_catalog.validate(changed)))
 
 
 # What may still read data outside the file service. Remove a name when its app moves; never add one.

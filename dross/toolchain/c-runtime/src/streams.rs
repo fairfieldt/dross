@@ -278,6 +278,13 @@ pub unsafe extern "C" fn setvbuf(
     }
     fflush(p)
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setbuf(p: *mut c_void, buffer: *mut c_char) {
+    // The native C headers use BUFSIZ=1024. setvbuf preserves explicit ENOTSUP
+    // for buffered modes; the supported null-buffer request performs real flush.
+    let _ = unsafe { setvbuf(p, buffer, if buffer.is_null() { 2 } else { 0 }, 1024) };
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn open_memstream(
     pointer: *mut *mut c_char,

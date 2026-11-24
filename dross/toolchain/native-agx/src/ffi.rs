@@ -457,7 +457,11 @@ unsafe fn rpc_body(
             .request;
         let started = dross_rt::sys::clock();
         let reply = call.request(request);
-        crate::timing::record(op, dross_rt::sys::clock().saturating_sub(started));
+        crate::timing::record(
+            op,
+            dross_rt::sys::clock().saturating_sub(started),
+            reply.is_ok(),
+        );
         let reply = reply?;
         let packet = wire::encode_reply(&wire::ReplyPacket {
             request_id: 1,

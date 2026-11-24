@@ -5,6 +5,7 @@ fn main() {
     assert_eq!(env::var("CARGO_CFG_TARGET_OS").unwrap(), "dross");
     assert_eq!(env::var("CARGO_CFG_TARGET_ARCH").unwrap(), "x86_64", "native Mesa wrapper currently supports x86_64");
     let repo = here.join("../../..");
+    println!("cargo:rerun-if-changed={}",repo.join("driver/client/gpud_diagnostics.h").display());
     let mut objects = Vec::new();
     for source in [repo.join("driver/client/gpud_drm.c"), here.join("compat.c")] {
         let object = out.join(source.file_stem().unwrap()).with_extension("o");

@@ -13,7 +13,7 @@ mod ffi;
 mod native;
 #[cfg(target_os = "dross")]
 pub use ffi::{hold_factory, initialize_channel};
-#[cfg(target_os = "dross")]
+#[cfg(any(target_os = "dross", test))]
 pub mod timing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

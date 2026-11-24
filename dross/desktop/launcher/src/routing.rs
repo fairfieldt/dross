@@ -15,6 +15,30 @@ impl CheckedExits {
     }
 }
 
+/// A GPU job's children can still own DMA after its leader failed. Neither a
+/// close deadline nor a later session stop may turn that into forced teardown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobRetirement {
+    Running,
+    Retain,
+    Terminate,
+    Reap,
+}
+
+pub fn job_retirement(graphics: bool, leader_status: Option<i64>, remaining: Option<u64>, stop_all: bool) -> JobRetirement {
+    if leader_status.is_none() && !stop_all {
+        return JobRetirement::Running;
+    }
+    if graphics && leader_status != Some(0) {
+        return JobRetirement::Retain;
+    }
+    match remaining {
+        Some(0) => JobRetirement::Reap,
+        Some(_) if !graphics => JobRetirement::Terminate,
+        _ => JobRetirement::Retain,
+    }
+}
+
 /// Reap from one wait snapshot per child. Record checked failures before
 /// removing ownership metadata, and close disposed process/control slots once.
 pub fn reap_children<T: Copy + Eq>(

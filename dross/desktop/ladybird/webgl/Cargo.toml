@@ -1,0 +1,11 @@
+[package]
+name = "ladybird-angle-native"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+dross-host = { path = "../../../toolchain/host" }
+dross-c-runtime = { path = "../../../toolchain/c-runtime" }
+ladybird-native-graphics = { path = "../graphics" }
+[profile.release]
+panic = "abort"

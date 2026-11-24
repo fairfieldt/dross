@@ -11,7 +11,7 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -76,12 +76,32 @@ fn download_response() -> Vec<u8> {
 const NOT_FOUND: &[u8] =
     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+fn graphics_report(request: &[u8]) -> Option<String> {
+    let line = request.split(|byte| *byte == b'\r').next()?;
+    let encoded = line.strip_prefix(b"GET /graphics-report?")?.split(|byte| *byte == b' ').next()?;
+    if encoded.len() > 12_000 { return None; }
+    let mut decoded = Vec::with_capacity(encoded.len());
+    let mut index = 0;
+    while index < encoded.len() {
+        if encoded[index] == b'%' {
+            let digits = std::str::from_utf8(encoded.get(index+1..index+3)?).ok()?;
+            decoded.push(u8::from_str_radix(digits,16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(encoded[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
 pub struct Fixture {
     directory: Client,
     stop: Arc<AtomicBool>,
     workers: Vec<std::thread::JoinHandle<()>>,
     accepted: [Arc<AtomicUsize>; 2],
     downloads: [Arc<AtomicUsize>; 2],
+    graphics_reports: Arc<Mutex<Vec<String>>>,
     ports: [u16; 2],
     pub roots: Vec<u8>,
 }
@@ -108,6 +128,7 @@ impl Fixture {
         let stop = Arc::new(AtomicBool::new(false));
         let accepted = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
         let downloads = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let graphics_reports = Arc::new(Mutex::new(Vec::new()));
         let mut ports = [0; 2];
         let mut workers = Vec::new();
         for index in 0..2 {
@@ -117,6 +138,7 @@ impl Fixture {
             let stop = stop.clone();
             let count = accepted[index].clone();
             let download_count = downloads[index].clone();
+            let reports = graphics_reports.clone();
             workers.push(std::thread::spawn(move || {
                 let download = download_response();
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n{html}", html.len());
@@ -148,6 +170,15 @@ impl Fixture {
                             if request.windows(4).any(|v| v == b"\r\n\r\n") { break; }
                         }
                         if !request.windows(4).any(|v| v == b"\r\n\r\n") { continue; }
+                        if let Some(report) = graphics_report(&request) {
+                            let mut reports = reports.lock().unwrap();
+                            assert!(reports.len() < 32, "bounded graphics reports");
+                            println!("ladybird-graphics-report: {report}");
+                            reports.push(report);
+                            drop(reports);
+                            stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").unwrap();
+                            continue;
+                        }
                         match unsafe { ladybird_vm_request_route(request.as_ptr(), request.len()) } {
                             1 => stream.write_all(response.as_bytes()).unwrap(),
                             2 => {
@@ -168,6 +199,7 @@ impl Fixture {
             workers,
             accepted,
             downloads,
+            graphics_reports,
             ports,
             roots,
         }
@@ -185,6 +217,12 @@ impl Fixture {
             if tls { "https" } else { "http" },
             self.ports[usize::from(tls)]
         )
+    }
+    pub fn graphics_report_url(&self) -> String {
+        format!("http://fixture.test:{}/graphics-report", self.ports[0])
+    }
+    pub fn graphics_reports(&self) -> Vec<String> {
+        self.graphics_reports.lock().unwrap().clone()
     }
     pub fn verify_downloads(&self, tls: bool) {
         assert!(

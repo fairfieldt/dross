@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Ladybird's pinned Skia raster backend with native Dross C/C++."""
+"""Build Ladybird's pinned Skia raster and Ganesh GL backends for native Dross."""
 import argparse
 import hashlib
 import json
@@ -81,17 +81,17 @@ def build(arch, out, jobs=4):
             'extra_cflags':['-fno-pic', '-ffunction-sections', '-fdata-sections', native_toolchain_flag()]+(['-mno-red-zone'] if arch=='x86_64' else [])}
     for option in ['enable_tools','enable_pdf','enable_svg','enable_skottie','enable_fontmgr_empty','enable_fontmgr_custom_directory',
                    'enable_fontmgr_android','use_fontconfig','use_harfbuzz','use_icu','use_expat','use_piex','use_wuffs','use_x11',
-                   'use_gl','use_vulkan','use_perfetto','enable_ganesh','enable_graphite','use_libjpeg_turbo_decode','use_libjpeg_turbo_encode',
+                   'use_egl','use_vulkan','use_perfetto','enable_graphite','use_libjpeg_turbo_decode','use_libjpeg_turbo_encode',
                    'use_libwebp_decode','use_libwebp_encode','use_system_freetype2','use_system_libpng','use_system_zlib']:
         args['skia_'+option] = False
-    for option in ['use_freetype','use_zlib','use_libpng_decode','use_libpng_encode']:
+    for option in ['use_gl','enable_ganesh','use_freetype','use_zlib','use_libpng_decode','use_libpng_encode']:
         args['skia_'+option] = True
     write(build_dir/'args.gn', ''.join(name+'='+json.dumps(value)+'\n' for name,value in args.items()))
     run([gn, 'gen', build_dir], cwd=source)
     run(['ninja', '-C', build_dir, '-j', str(jobs), 'skia'], cwd=source)
     manifest = {'arch':arch, 'revision':REVISION, 'sha512':SOURCE_SHA, 'source':str(source), 'gn_revision':GN_REVISION,
                 'toolchain':native_toolchain_identity(),
-                'args':args, 'dependencies':DEPENDENCIES,
+                'args':args, 'dependencies':DEPENDENCIES, 'definitions':['SK_GANESH','SK_GL'],
                 'archives':{name:str(build_dir/('lib'+name+'.a')) for name in ['skia','freetype2','png','zlib','skcms']},
                 'port_files':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in [HERE/'native.patch',Path(__file__)]}}
     (build_dir/'build.json').write_text(json.dumps(manifest, indent=2)+'\n')

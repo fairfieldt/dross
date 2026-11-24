@@ -99,12 +99,16 @@ class Build:
 
     def compile(self):
         arch, jobs = ['--arch', self.arch], ['-j', self.jobs]
+        self.run('graphics-provider', '../../toolchain/gl/provider.py', *arch, *jobs,
+                 '--out', self.out / 'graphics-provider')
+        self.env.update(json.loads((self.out / 'graphics-provider/build.json').read_text())['environment'])
         self.run('upstream', 'prepare.py')
         self.run('runtime-source', 'runtime-js/prepare.py')
         self.run('sqlite-source', 'application/prepare.py')
         self.run('renderer', 'renderer/build.py', *arch, *jobs)
         self.run('unicode', 'unicode/build.py', *arch, '--out', self.icu.parent, *jobs)
         self.run('dependencies', 'native-deps/build.py', *arch, *jobs)
+        self.run('webgl', 'webgl/build.py', *arch, '--out', TARGET / 'webgl' / self.arch, *jobs)
         self.run('protocols', 'native-deps/protocols.py', *arch, '--out', TARGET / 'protocols' / self.arch,
                  '--native-deps-manifest', self.deps, *jobs)
         self.run('web-generators', 'web/generate.py', '--source', self.source, '--out', self.web)

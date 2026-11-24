@@ -4,6 +4,33 @@ use oscar_launcher::{
 };
 
 #[test]
+fn a_graphics_job_survives_close_timeout_session_stop_and_failed_leader() {
+    use oscar_launcher::routing::{JobRetirement, job_retirement};
+    // A named process and its job leader are separate capability aliases. The
+    // durable job flag still protects the descendants after reap removes the
+    // original process from graphics_owned.
+    assert_eq!(job_retirement(true, None, Some(3), false), JobRetirement::Running);
+    assert_eq!(job_retirement(true, None, Some(3), true), JobRetirement::Retain);
+    for status in [-9, 1, 137] {
+        for remaining in [None, Some(0), Some(2)] {
+            assert_eq!(job_retirement(true, Some(status), remaining, true), JobRetirement::Retain);
+        }
+    }
+    assert_eq!(job_retirement(true, Some(0), Some(1), true), JobRetirement::Retain);
+    assert_eq!(job_retirement(true, Some(0), None, true), JobRetirement::Retain);
+    assert_eq!(job_retirement(true, Some(0), Some(0), true), JobRetirement::Reap);
+}
+
+#[test]
+fn cpu_jobs_keep_bounded_termination_without_assuming_failed_queries_are_empty() {
+    use oscar_launcher::routing::{JobRetirement, job_retirement};
+    assert_eq!(job_retirement(false, None, Some(2), true), JobRetirement::Terminate);
+    assert_eq!(job_retirement(false, Some(1), Some(2), false), JobRetirement::Terminate);
+    assert_eq!(job_retirement(false, Some(1), Some(0), false), JobRetirement::Reap);
+    assert_eq!(job_retirement(false, Some(0), None, true), JobRetirement::Retain);
+}
+
+#[test]
 fn earlier_nonzero_graphics_or_managed_reap_cannot_be_forgotten_at_stop() {
     use oscar_launcher::routing::{CheckedExits, reap_children};
     for managed_child in [false, true] {

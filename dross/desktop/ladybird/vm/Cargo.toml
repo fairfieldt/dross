@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 [workspace]
+[features]
+graphics-only = []
 [dependencies]
 dross-host = { path = "../../../toolchain/host" }
 dross-rt = { path = "../../../user/rt", default-features = false }

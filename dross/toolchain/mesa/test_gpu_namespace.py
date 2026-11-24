@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from gpu_namespace import object_output, objcopy_tool, read_map, rewrite_object
+from gpu_namespace import object_output, objcopy_tool, read_map, rewrite_object, public_gl_symbols
 
 
 HERE = Path(__file__).resolve().parent
@@ -57,6 +57,64 @@ class NamespaceTests(unittest.TestCase):
 
     def test_actual_aarch64_cxx_members_and_struct_tags_keep_their_abi(self):
         self.check_actual_boundary('aarch64')
+
+    def test_native_gl_definitions_references_and_lookup_strings(self):
+        tool = objcopy_tool(os.environ.get('DROSS_TEST_OBJCOPY'))
+        nm = tool.with_name('llvm-nm')
+        sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
+        linkers = list(sysroot.glob('lib/rustlib/*/bin/rust-lld'))
+        self.assertEqual(len(linkers), 1)
+        for arch in ['x86_64', 'aarch64', 'riscv64']:
+            with self.subTest(arch=arch):
+                definition = self.root / f'gl-definition-{arch}.cpp'
+                definition.write_text('''
+extern "C" {
+int glClear(unsigned x) { return x + 1; }
+__attribute__((weak)) int glGetError() { return 0; }
+__attribute__((used, noinline)) static int glLocal(unsigned x) { return x + 3; }
+}
+struct API { int glClear(); };
+int API::glClear() { return 4; }
+''')
+                reference = self.root / f'gl-reference-{arch}.cpp'
+                reference.write_text('''
+extern "C" {
+int glClear(unsigned);
+int glGetError();
+__attribute__((section(".gl_lookup_test"))) char lookup_name[] = "glClear";
+int (*lookup_function)(unsigned) = glClear;
+int caller() { return lookup_function(7) + glGetError(); }
+}
+''')
+                objects = []
+                for source in [definition, reference]:
+                    obj = source.with_suffix('.o')
+                    subprocess.run([str(HERE / 'compiler.py'), '--cxx', '--dross-arch=' + arch,
+                                    '--dross-gpu-namespace=' + str(self.mapping),
+                                    '--dross-gpu-objcopy=' + str(tool),
+                                    '-O0', '-c', str(source), '-o', str(obj)], check=True)
+                    self.assertEqual(public_gl_symbols(obj), set())
+                    objects.append(obj)
+                linked = self.root / f'gl-linked-{arch}.o'
+                subprocess.run([str(linkers[0]), '-flavor', 'gnu', '-r', *map(str, objects), '-o', str(linked)], check=True)
+                symbols = subprocess.check_output([str(nm), '--format=posix', str(linked)], text=True)
+                names = {line.split()[0]: line.split()[1] for line in symbols.splitlines() if line.strip()}
+                self.assertEqual(names['dross_gpu_glClear'], 'T')
+                self.assertEqual(names['dross_gpu_glGetError'], 'W')
+                self.assertEqual(names['glLocal'], 't')
+                self.assertEqual(names['_ZN3API7glClearEv'], 'T')
+                self.assertNotIn('glClear', names)
+                self.assertNotIn('glGetError', names)
+                self.assertFalse(any(kind == 'U' for kind in names.values()), symbols)
+                literal = self.root / f'lookup-{arch}.bin'
+                subprocess.run([str(tool), '--dump-section=.gl_lookup_test=' + str(literal), str(linked)], check=True)
+                self.assertEqual(literal.read_bytes(), b'glClear\0')
+
+    def test_malformed_elf_symbol_tables_are_rejected(self):
+        obj = self.root / 'truncated.o'
+        obj.write_bytes(b'\x7fELF\x02\x01' + b'\0' * 10 + b'\x01\0' + b'\0' * 2)
+        with self.assertRaises(ValueError):
+            public_gl_symbols(obj)
 
     def check_actual_boundary(self, arch):
         # Use the production compiler, not a preprocessor or mocked objcopy.

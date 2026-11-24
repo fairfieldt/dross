@@ -9,6 +9,10 @@ fn main() {
     let sdk = root.join("../../toolchain");
     let compositor: Value = serde_json::from_slice(&fs::read(root.join(format!("target/compositor/{arch}/build.json"))).unwrap()).unwrap();
     assert_eq!(compositor["arch"].as_str(), Some(arch.as_str()));
+    let angle_manifest = root.join(format!("target/webgl/{arch}/build.json"));
+    let angle: Value = serde_json::from_slice(&fs::read(&angle_manifest).unwrap()).unwrap();
+    assert_eq!(angle["arch"].as_str(), Some(arch.as_str()), "ANGLE architecture mismatch");
+    println!("cargo:rerun-if-changed={}", angle_manifest.display());
     let directory = |name: &str, fallback: &str| {
         compositor["dependencies"][name].as_str().map(|manifest| PathBuf::from(manifest).parent().unwrap().to_owned())
             .unwrap_or_else(|| root.join("target").join(fallback))
@@ -27,6 +31,9 @@ fn main() {
     let mut command = Command::new(sdk.join("mesa/compiler.py"));
     command.args(["--cxx", &format!("--dross-arch={arch}"), "-std=c++23", "-O2", "-fno-exceptions", "-frtti", "-D_GNU_SOURCE", "-DNDEBUG"]);
     if arch == "x86_64" { command.arg("-mno-red-zone"); }
+    for definition in compositor["definitions"].as_array().into_iter().flatten() {
+        command.arg(format!("-D{}", definition.as_str().unwrap()));
+    }
     for include in compositor["includes"].as_array().unwrap() { command.arg(format!("-I{}", include.as_str().unwrap())); }
     assert!(command.arg("-c").arg(&source).arg("-o").arg(&object).status().unwrap().success());
     println!("cargo:rustc-link-arg={}", object.display());
@@ -57,6 +64,9 @@ fn main() {
         link(&prefix.join(format!("lib{name}.a")));
     }
     for name in ["skia", "freetype2", "skcms"] { link(&root.join(format!("target/skia/build-{arch}/lib{name}.a"))); }
+    for archive in angle["archives"].as_object().unwrap().values() {
+        link(Path::new(archive.as_str().unwrap()));
+    }
     link(&out.join("cxx/libnativecxx.a"));
     println!("cargo:rerun-if-env-changed=LADYBIRD_GC_BUILD");
 }

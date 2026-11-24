@@ -45,6 +45,8 @@ def main():
         raise ValueError('use one coherent native GL/Zink/Honeykrisp configuration')
     if record.get('unprefixed_gpu_os_symbols') != []:
         raise ValueError('qualified private GPU namespace required')
+    if record.get('unprefixed_public_gl_symbols') != []:
+        raise ValueError('qualified private GL namespace required')
     qualified = Path(record['qualified_root'])
     watches = [record_path,root/'frontend/libdross_gl_frontend.a']
     compiler = record['compiler']

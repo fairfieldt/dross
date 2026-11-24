@@ -67,6 +67,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "ash"
+version = "0.38.0+1.3.281"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
+
+[[package]]
 name = "autocfg"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -199,9 +205,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "dross-driver-module"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "dross-host"
 version = "0.1.0"
 dependencies = [
+ "dross-rt",
+]
+
+[[package]]
+name = "dross-native-gl"
+version = "0.1.0"
+dependencies = [
+ "dross-c-runtime",
+ "dross-native-vulkan",
+]
+
+[[package]]
+name = "dross-native-vulkan"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "dross-driver-module",
+ "dross-host",
  "dross-rt",
 ]
 
@@ -336,6 +367,15 @@ name = "ladybird-native-core"
 version = "0.1.0"
 dependencies = [
  "dross-host",
+ "dross-rt",
+]
+
+[[package]]
+name = "ladybird-native-graphics"
+version = "0.1.0"
+dependencies = [
+ "dross-native-gl",
+ "dross-native-vulkan",
  "dross-rt",
 ]
 
@@ -483,6 +523,7 @@ dependencies = [
  "dross-host",
  "dross-rt",
  "ladybird-native-core",
+ "ladybird-native-graphics",
  "libgc_rust",
  "libipc_rust",
  "serde_json",

@@ -13,6 +13,7 @@ platforms.toml lists the targets and what each needs. Builds and sessions are re
 import argparse
 from datetime import datetime, timezone
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -239,25 +240,19 @@ def step(log, command, env=None):
 
 def browser(arch, sha, log, env):
     """The Servo browser for arch, built from this tree: C runtime, Mesa, its Zink GL provider, then Servo."""
+    spec = importlib.util.spec_from_file_location('native_gl_provider', DROSS/'toolchain/gl/provider.py')
+    provider_tools = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(provider_tools)
+    # Both browsers use this tree's verified GL provider, including when Servo's
+    # executable cache hits. No consumer depends on another checkout's target/.
+    step(log, ['python3', 'toolchain/gl/provider.py', '--arch', arch,
+               '--out', log.parent/(log.stem+'-gl'), '--jobs', BUILDER['jobs']], env)
+    env.update(provider_tools.environment(arch))
     key = tree_key(sha, 'desktop/browser', 'toolchain')
 
     def make(out):
-        runtime = DROSS/f'toolchain/target/build/{arch}-unknown-dross/release/libdross_c_runtime.a'
-        step(log, ['python3', 'toolchain/build.py', '--arch', arch, 'toolchain/c-runtime/Cargo.toml'], env)
-        mesa = REPO/f'target/{arch}/mesa-integration'
-        step(log, ['python3', 'toolchain/mesa/build-asahi.py', '--arch', arch, '--build-root', mesa,
-                   '--runtime-archive', runtime, '--out', out/'mesa', '--jobs', BUILDER['jobs']], env)
-        zink = REPO/'target/native-zink'
-        step(log, ['python3', 'toolchain/mesa/zink/build.py', '--arch', arch, '--mesa-root', mesa,
-                   '--mesa-record', out/'mesa/build.json', '--build-root', zink, '--out', out/'zink',
-                   '--jobs', BUILDER['jobs']], env)
-        # The browser takes its provider only from inside the tree it builds in.
-        record = REPO/f'target/browser-provider/{arch}/zink-build.json'
-        record.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(out/'zink/build.json', record)
-        provider = dict(env, DROSS_HONEYKRISP_ROOT=str(zink), DROSS_HONEYKRISP_RECORD=str(record))
         step(log, ['python3', 'desktop/browser/tools/build.py', '--arch', arch, '--bin', 'oscar-browser-window',
-                   '--out', out/'browser'], provider)
+                   '--out', out/'browser'], env)
         shutil.copy2(DROSS/f'desktop/browser/target/{arch}/oscar-browser-window', out/'oscar-browser-window')
 
     return cached(f'browser-{arch}', key, make)/'oscar-browser-window'
