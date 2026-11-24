@@ -6,38 +6,68 @@
 //! while the paired readings are sane. If the owner stops feeding it (a crash, a hang, readings it
 //! won't vouch for) the bite turns charging off by itself within one bark-plus-bite period.
 //!
-//! The current rises in steps (`STEPS`: 100, 200, 350, then 500 mA, the 500 mA SDP input's own
-//! limit; R11 DTBO 21's `qcom,fcc-max-ua` is also 500 mA). Nothing here changes the USB input
-//! limit, the float voltage, JEITA or the charger's enable command.
+//! The owner sets the input current limit the source offers (`icl_for`, AICL left on) and the OEM's
+//! charge current for the pack's temperature region (`fcc_for`), as the stock phone does. Nothing
+//! here changes the float voltage, JEITA, termination, recharge or the charger's enable command.
 //!
 //! `check` decides whether one sample is sane. One bad sample never stops charging: the owner
 //! counts consecutive bad samples (`BAD_SAMPLES`) and only stops after that many.
 use super::{Access, External, Refusal, Summary, cutoff::put, regs};
-use core::ops::RangeInclusive;
+use pmi8998_battery::decode::{Advertised, IclMode, Source};
 
-/// FCC steps in raw 25 mA units: 100, 200, 350, 500 mA.
-pub const STEPS: [u8; 4] = [4, 8, 14, 20];
 pub const STEP_MA: u32 = regs::CURRENT_STEP_UA / 1000;
-/// The highest FCC the owner (and spmid) will set: the 500 mA SDP input's limit.
-pub const MAX_RAW: u8 = 20;
-/// How long a step must stay sane before the next one.
-pub const STEP_MS: u64 = 240_000;
+/// The OEM's charge current per temperature region (DTBO 21 qpnp-smb2, applied by R11
+/// smb-lib.c op_check_battery_temp / handle_batt_temp_*): pre-normal, 12.0-16.0 C,
+/// ibatmax-pre-normal-ma 1625; normal, 16.0-45.0 C, ibatmax-normal-ma 1950. Both regions'
+/// vbatmax is 4.40 V, above the PMIC's 4.35 V float, which stays as the OEM left it. Below 12 C
+/// and from 45 C the OEM lowers the current or the float; this owner doesn't charge there.
+pub const PRE_NORMAL_RAW: u8 = 65;
+pub const NORMAL_RAW: u8 = 78;
+pub const MAX_RAW: u8 = NORMAL_RAW;
+/// little-cool-bat-decidegc, pre-normal-bat-decidegc, warm-bat-decidegc.
+pub const LITTLE_COOL_DECIC: i16 = 120;
+pub const PRE_NORMAL_DECIC: i16 = 160;
+pub const WARM_DECIC: i16 = 450;
+/// The input current limit from what the source offers (USBIN_CURRENT_LIMIT_CFG, 25 mA steps):
+/// a Type-C source's advertisement (1.5 A; 3.0 A capped at DTBO 21's qcom,usb-icl-ua 1.8 A), a
+/// BC1.2 charging port's 1.5 A, else USB 2.0's 500 mA. AICL stays on and backs off if the source
+/// sags. USB-PD and HVDCP negotiation are not done here.
+pub const ICL_MAX_RAW: u8 = 72;
 /// Consecutive bad samples (at the owner's 400 ms poll, 4 s) before charging stops.
 pub const BAD_SAMPLES: u32 = 10;
-/// The OEM's normal and pre-normal regions (DTBO 21 qpnp-smb2: pre-normal-bat-decidegc 160,
-/// warm-bat-decidegc 450), where it allows 1625-1950 mA and 4.40 V; below or above it lowers the
-/// current or the float voltage, which this owner doesn't change, so it doesn't charge there.
-pub const PACK_DECIC: RangeInclusive<i16> = 160..=450;
 /// Neither gauge may read above the OEM's 4.35 V float plus 50 mV.
 pub const MAX_MV: u32 = 4400;
-/// Largest normal gap between the TI pack voltage and the PMIC's: 18 mV seen under a load burst
-/// at 3.66 V (results/charge-2300/ram-4-diag); set from the ramp's measurements (battery-charging.md).
+/// Largest normal gap between the TI pack voltage and the PMIC's (results/charge-2300: within
+/// 5 mV at 220 mA, 18 mV in a load burst); widened for IR drop at full current.
 pub const VOLTAGE_GAP_MV: u32 = 100;
-/// Largest normal gap between the TI's one-second average current and the PMIC's (averaged by
-/// the owner over its last samples): a load burst showed 130 mA for one sample.
+/// Largest normal gap between the TI's one-second average current and the PMIC's (averaged by the
+/// owner over its last samples): 200 mA, or a fifth of the current, whichever is more.
 pub const CURRENT_GAP_MA: i32 = 200;
 /// Neither gauge may show more current into the pack than requested plus this.
 pub const OVER_MA: i32 = 150;
+
+/// The OEM's charge current for this pack temperature, or None outside 12-45 C.
+pub fn fcc_for(decic: i16) -> Option<u8> {
+    match decic {
+        t if (LITTLE_COOL_DECIC..PRE_NORMAL_DECIC).contains(&t) => Some(PRE_NORMAL_RAW),
+        t if (PRE_NORMAL_DECIC..WARM_DECIC).contains(&t) => Some(NORMAL_RAW),
+        _ => None,
+    }
+}
+
+/// The input limit the source offers, or None to leave the inherited one (not in register mode,
+/// or AICL off, so a raise would have nothing to back it off).
+pub fn icl_for(s: &Summary) -> Option<u8> {
+    let c = s.charger;
+    if c.icl_mode() != IclMode::Register || c.aicl_options & 0x04 == 0 {
+        return None;
+    }
+    Some(match (c.advertised(), c.source()) {
+        (Advertised::High, _) => ICL_MAX_RAW,
+        (Advertised::Medium, _) | (_, Source::Cdp | Source::Dcp) => 60,
+        _ => 20,
+    })
+}
 
 /// The PMIC's view of the charger right now, for the owner's decisions.
 pub fn plugged(s: &Summary) -> bool {
@@ -67,7 +97,7 @@ pub fn check(s: &Summary, p: External, pmic_avg_ma: i32, fcc_raw: u8, armed: boo
     {
         return Err(Refusal::Protection);
     }
-    if !PACK_DECIC.contains(&p.decic) {
+    if fcc_for(p.decic).is_none() {
         return Err(Refusal::Temperature);
     }
     let pmic_mv = g.microvolts() / 1000;
@@ -79,7 +109,8 @@ pub fn check(s: &Summary, p: External, pmic_avg_ma: i32, fcc_raw: u8, armed: boo
     if i32::from(p.ma) > limit || pmic_ma > limit || pmic_avg_ma > limit {
         return Err(Refusal::Protection);
     }
-    if (i32::from(p.ma) - pmic_avg_ma).abs() > CURRENT_GAP_MA {
+    let gap = CURRENT_GAP_MA.max(i32::from(p.ma).abs().max(pmic_avg_ma.abs()) / 5);
+    if (i32::from(p.ma) - pmic_avg_ma).abs() > gap {
         return Err(Refusal::Pack);
     }
     if armed && ((c.wd_cfg, c.wd_timeouts) != (1, 0x83) || c.fcc_raw != fcc_raw) {
@@ -99,23 +130,32 @@ pub fn bitten(s: &Summary) -> bool {
     s.charger.state() == pmi8998_battery::decode::State::NotCharging
 }
 
-/// Start charging from the inherited state: watchdog armed first, then the first step.
-pub fn start<A: Access>(a: &mut A, s: &Summary) -> Result<(), Refusal> {
+/// Start charging from the inherited state: watchdog armed first, then the input limit the
+/// source offers, then the OEM's current for this temperature.
+pub fn start<A: Access>(a: &mut A, s: &Summary, fcc: u8) -> Result<(), Refusal> {
     let c = s.charger;
-    if (c.wd_cfg, c.wd_timeouts, c.fcc_raw) != (0, 0x0f, 0) {
+    if (c.wd_cfg, c.wd_timeouts, c.fcc_raw) != (0, 0x0f, 0) || fcc > MAX_RAW {
         return Err(Refusal::Owner);
     }
     put(a, regs::SNARL_BARK_BITE_WD_CFG, 0x83)?;
     put(a, regs::WD_CFG, 1)?;
-    put(a, regs::FAST_CHARGE_CURRENT_CFG, STEPS[0])
+    if let Some(icl) = icl_for(s) {
+        put(a, regs::USBIN_CURRENT_LIMIT_CFG, icl)?;
+    }
+    put(a, regs::FAST_CHARGE_CURRENT_CFG, fcc)
 }
 
-/// A new step's current, never above `MAX_RAW`.
+/// A new charge current (a temperature region change), never above `MAX_RAW`.
 pub fn set<A: Access>(a: &mut A, raw: u8) -> Result<(), Refusal> {
     if raw > MAX_RAW {
         return Err(Refusal::Owner);
     }
     put(a, regs::FAST_CHARGE_CURRENT_CFG, raw)
+}
+
+/// The input limit back to what it was before the start.
+pub fn restore_icl<A: Access>(a: &mut A, raw: u8) -> Result<(), Refusal> {
+    put(a, regs::USBIN_CURRENT_LIMIT_CFG, raw)
 }
 
 /// Feed the watchdog after its bark (WDOG_STATUS bit 0 clear), as R11's bark handler does.

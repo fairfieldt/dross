@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! The OnePlus 6T's charge owner: normal charging to full, as a phone charges. The PMI8998's own
 //! charger does constant current and voltage, termination, recharge and JEITA from the OEM's setup;
-//! this owner sets the fast-charge current, raised in steps (driver/fajita-charger `normal`: 100,
-//! 200, 350, then 500 mA, the SDP input's limit), and feeds the PMIC's charge watchdog while the
+//! this owner sets the input current limit the source offers (1.5 A on a Type-C 1.5 A port; AICL
+//! stays on) and the OEM's charge current for the pack's temperature region (1950 mA at 16-45 C,
+//! 1625 mA at 12-16 C; driver/fajita-charger `normal`), and feeds the PMIC's charge watchdog while the
 //! paired readings (qcom-gauged's TI pack gauge and the PMIC's own gauge) are fresh and sane. If it
 //! stops feeding it, the watchdog's bite turns charging off by itself.
 //!
-//! Two user-space services carry it: spmid's battery window (FCC 0x1061 up to 500 mA, the
-//! watchdog's two settings and its pet, each read back but the pet) and qcom-gauged. No shell or
-//! settings control, no USB input limit, float voltage, JEITA or enable-command change.
+//! Two user-space services carry it: spmid's battery window (FCC 0x1061 up to 1950 mA, the input
+//! limit 0x1370 up to 1.8 A, the watchdog's two settings and its pet, each read back but the pet)
+//! and qcom-gauged. No shell or settings control, no float voltage, JEITA or enable-command change.
 //!
 //! Charging stops (FCC zero, then the inherited watchdog back once both gauges are quiet) on an
-//! unplugged cable, a pack temperature outside the OEM's normal regions (16-45 C), an unreachable or
+//! unplugged cable, a pack temperature outside the OEM's pre-normal and normal regions (12-45 C), an unreachable or
 //! unready gauge, or a disagreement or protection reading, but only after `normal::BAD_SAMPLES`
 //! bad samples in a row: one bad sample never stops it. It starts again by itself once a clean
 //! baseline returns. A stop for a fault (anything but the cable, the temperature or the gauge being
@@ -113,11 +114,9 @@ pub struct Owner<A: Access, E: Env> {
     good: Option<u64>,
     cool_until: u64,
     logged: u64,
-    /// The FCC step in use (index into normal::STEPS) and since when.
-    step: usize,
-    step_since: u64,
-    step_samples: u32,
-    step_bad: u32,
+    /// The charge current set (raw, 25 mA steps), and the input limit found before the start.
+    fcc: u8,
+    icl_before: Option<u8>,
     /// Consecutive bad samples, and the last reason.
     bad: u32,
     last_bad: Option<Refusal>,
@@ -154,10 +153,8 @@ impl<A: Access, E: Env> Owner<A, E> {
             good: None,
             cool_until: 0,
             logged: 0,
-            step: 0,
-            step_since: 0,
-            step_samples: 0,
-            step_bad: 0,
+            fcc: 0,
+            icl_before: None,
             bad: 0,
             last_bad: None,
             stats: Stats::default(),
@@ -178,7 +175,7 @@ impl<A: Access, E: Env> Owner<A, E> {
     }
     /// The FCC the owner has set, in mA (0 when not charging).
     pub fn current_ma(&self) -> u32 {
-        if self.phase == Phase::Charging { u32::from(normal::STEPS[self.step]) * normal::STEP_MA } else { 0 }
+        if self.phase == Phase::Charging { u32::from(self.fcc) * normal::STEP_MA } else { 0 }
     }
     pub fn pmic(&mut self) -> &mut A {
         &mut self.pmic
@@ -237,6 +234,7 @@ impl<A: Access, E: Env> Owner<A, E> {
             };
             match step {
                 Ok(true) => {
+                    self.put_back_icl();
                     self.env.log(format_args!("powerd: charging off for the stop (zero={r:?}); watchdog restored"));
                     self.phase = Phase::Idle;
                     return;
@@ -249,6 +247,15 @@ impl<A: Access, E: Env> Owner<A, E> {
                     return;
                 }
             }
+        }
+    }
+
+    /// The input limit back to what it was before this run raised it.
+    fn put_back_icl(&mut self) {
+        if let Some(raw) = self.icl_before.take()
+            && let Err(e) = normal::restore_icl(&mut self.pmic, raw)
+        {
+            self.env.log(format_args!("powerd: input limit restore refused {e:?}"));
         }
     }
 
@@ -308,6 +315,7 @@ impl<A: Access, E: Env> Owner<A, E> {
             Phase::Closed => self.closed(&s, p, pmic_ma),
             Phase::Stopping => match self.unwind.step(&mut self.pmic, p, start, now) {
                 Ok(true) => {
+                    self.put_back_icl();
                     let after = self.capacity();
                     self.env.log(format_args!(
                         "powerd: charging off, watchdog restored; stored {:?}->{after:?} mAh",
@@ -331,7 +339,6 @@ impl<A: Access, E: Env> Owner<A, E> {
 
     fn bad_sample(&mut self, now: u64, reason: Refusal) {
         self.bad += 1;
-        self.step_bad += 1;
         self.stats.bad += 1;
         self.last_bad = Some(reason);
         if self.bad >= normal::BAD_SAMPLES {
@@ -421,21 +428,23 @@ impl<A: Access, E: Env> Owner<A, E> {
         if now - *self.good.get_or_insert(now) < SETTLE_MS {
             return;
         }
-        match normal::start(&mut self.pmic, s) {
+        let Some(fcc) = normal::fcc_for(p.decic) else { return };
+        self.icl_before = normal::icl_for(s).map(|_| s.charger.icl_cfg_raw);
+        match normal::start(&mut self.pmic, s, fcc) {
             Ok(()) => {
                 self.started_mah = self.capacity();
                 self.phase = Phase::Charging;
-                self.step = 0;
-                self.step_since = now;
-                self.step_samples = 0;
-                self.step_bad = 0;
+                self.fcc = fcc;
                 self.bad = 0;
                 self.stats = Stats::default();
                 self.reported = now;
                 self.full = false;
                 self.env.log(format_args!(
-                    "powerd: charging started at {} mA: TI {} mV {} deciC {}%, stored {:?} mAh",
-                    self.current_ma(), p.mv, p.decic, p.percent, self.started_mah
+                    "powerd: charging started at {} mA, input limit {:?} mA ({:?}, {:?}): TI {} mV {} deciC {}%, stored {:?} mAh",
+                    self.current_ma(),
+                    normal::icl_for(s).map(|r| u32::from(r) * normal::STEP_MA),
+                    s.charger.advertised(), s.charger.source(),
+                    p.mv, p.decic, p.percent, self.started_mah
                 ));
             }
             Err(e) => {
@@ -452,8 +461,7 @@ impl<A: Access, E: Env> Owner<A, E> {
             return;
         }
         let avg = self.average(pmic_ma);
-        let fcc = normal::STEPS[self.step];
-        let mut verdict = normal::check(s, p, avg, fcc, true);
+        let mut verdict = normal::check(s, p, avg, self.fcc, true);
         // The charger disabled by the watchdog's bite: a pet was missed.
         if verdict.is_ok() && c.state() == State::NotCharging {
             verdict = Err(Refusal::Cutoff);
@@ -472,7 +480,6 @@ impl<A: Access, E: Env> Owner<A, E> {
             return;
         }
         self.bad = 0;
-        self.step_samples += 1;
         self.stats.add(p, pmic_ma, c.input_limited());
         if normal::barked(s)
             && let Err(e) = normal::pet(&mut self.pmic)
@@ -493,20 +500,14 @@ impl<A: Access, E: Env> Owner<A, E> {
             }
             _ => {}
         }
-        // The next step only after a whole step's worth of sane samples (2 % bad at most).
-        if self.step + 1 < normal::STEPS.len()
-            && now - self.step_since >= normal::STEP_MS
-            && self.step_bad * 50 <= self.step_samples
+        // A temperature region change: the OEM's current for the new region.
+        if let Some(want) = normal::fcc_for(p.decic)
+            && want != self.fcc
         {
-            let next = normal::STEPS[self.step + 1];
-            match normal::set(&mut self.pmic, next) {
+            match normal::set(&mut self.pmic, want) {
                 Ok(()) => {
-                    self.report(u64::MAX, s);
-                    self.step += 1;
-                    self.step_since = now;
-                    self.step_samples = 0;
-                    self.step_bad = 0;
-                    self.env.log(format_args!("powerd: charge current raised to {} mA", self.current_ma()));
+                    self.fcc = want;
+                    self.env.log(format_args!("powerd: charge current {} mA for {} deciC", self.current_ma(), p.decic));
                 }
                 Err(e) => self.stop(now, e),
             }
@@ -524,12 +525,12 @@ impl<A: Access, E: Env> Owner<A, E> {
         let ti_percent = self.env.gauge(SAMPLE).map_or(0, |v| pack(v).percent);
         self.env.log(format_args!(
             "powerd: charging {} mA: TI {}/{}/{} mA PMIC {}/{}/{} mA (min/mean/max), TI {}-{} mV {}-{} deciC, \
-             {}% PMIC {}%, stored {mah:?} mAh, state={} limited {}/{} bad {} last {:?}",
+             {}% PMIC {}%, stored {mah:?} mAh, state={} input {}/{} mA aicl={:02x} limited {}/{} bad {} last {:?}",
             self.current_ma(),
             t.ti.0, t.mean(t.ti.2), t.ti.1, t.pmic.0, t.mean(t.pmic.2), t.pmic.1,
             t.mv.0, t.mv.1, t.decic.0, t.decic.1,
             ti_percent, s.gauge.percent(),
-            c.state().name(), t.limited, t.samples, t.bad, self.last_bad
+            c.state().name(), c.icl_now_ma(), c.icl_cfg_ma(), c.aicl_status, t.limited, t.samples, t.bad, self.last_bad
         ));
         self.stats = Stats::default();
         self.last_bad = None;

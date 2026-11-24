@@ -138,15 +138,18 @@ impl Client {
     }
 }
 
-/// PMI8998 SID 2, R11 smb-reg.h. FAST_CHARGE_CURRENT_CFG (0x1061) in 25 mA steps: 0, or at most
-/// 20 (500 mA: the 6T's SDP input limit and DTBO 21's qcom,fcc-max-ua; fajita_charger::normal
-/// steps 100, 200, 350, 500 mA). The input limit itself is not writable here. WD_CFG (0x1651): off or
-/// the timer on. SNARL_BARK_BITE_WD_CFG (0x1653): the inherited 0x0f or the owner's 0x83 (bite
-/// disables charging, 8 s bite). BARK_BITE_WDOG_PET (0x1643): the pet bit only; the register is a
-/// command and reads back as nothing, so it is the one write without a readback comparison.
+/// PMI8998 SID 2, R11 smb-reg.h. FAST_CHARGE_CURRENT_CFG (0x1061) in 25 mA steps: at most 78
+/// (1950 mA, DTBO 21's ibatmax-normal-ma). USBIN_CURRENT_LIMIT_CFG (0x1370), 25 mA steps: at most
+/// 72 (1.8 A, DTBO 21's qcom,usb-icl-ua); the owner sets what the source advertises and AICL stays
+/// on. WD_CFG (0x1651): off or the timer on. SNARL_BARK_BITE_WD_CFG (0x1653): the inherited 0x0f or
+/// the owner's 0x83 (bite disables charging, 8 s bite). BARK_BITE_WDOG_PET (0x1643): the pet bit
+/// only; the register is a command and reads back as nothing, so it is the one write without a
+/// readback comparison. Float voltage, JEITA, termination, AICL and the enable command are not
+/// writable (fajita_charger::normal).
 pub fn battery_value_allowed(address: u16, value: u8) -> bool {
     match address {
-        0x1061 => value <= 20,
+        0x1061 => value <= 78,
+        0x1370 => value <= 72,
         0x1651 => value <= 1,
         0x1653 => matches!(value, 0x0f | 0x83),
         0x1643 => value == 1,
@@ -154,9 +157,9 @@ pub fn battery_value_allowed(address: u16, value: u8) -> bool {
     }
 }
 
-/// The charger peripherals those four registers sit in (CHGR 0x1000, MISC 0x1600 on SID 2):
+/// The charger peripherals those registers sit in (CHGR 0x1000, USBIN 0x1300, MISC 0x1600 on SID 2):
 /// spmid maps their channel pages writable, beside the key and haptics peripherals.
-pub const BATTERY_WRITE_PPIDS: [u16; 2] = [0x210, 0x216];
+pub const BATTERY_WRITE_PPIDS: [u16; 3] = [0x210, 0x213, 0x216];
 
 /// Whether the owner compares a battery write with what the register then reads.
 pub fn battery_write_reads_back(address: u16) -> bool {
@@ -271,10 +274,10 @@ mod tests {
     #[test]
     fn battery_writes_are_four_registers_and_their_owner_values_only() {
         let w = |address: u64, value: u64| ask(Client::Battery, pmic::WRITE, (1 << 32) | 0x2_0000 | address, value);
-        for (address, value) in [(0x1061, 0), (0x1061, 4), (0x1061, 14), (0x1061, 20), (0x1651, 0), (0x1651, 1), (0x1653, 0x0f), (0x1653, 0x83), (0x1643, 1)] {
+        for (address, value) in [(0x1061, 0), (0x1061, 65), (0x1061, 78), (0x1370, 20), (0x1370, 60), (0x1370, 72), (0x1651, 0), (0x1651, 1), (0x1653, 0x0f), (0x1653, 0x83), (0x1643, 1)] {
             assert_eq!(w(address, value), Ok(Operation::BatteryWrite(address as u16, value as u8)));
         }
-        for (address, value) in [(0x1061, 21), (0x1061, 0x3f), (0x1651, 2), (0x1653, 0), (0x1653, 0x80), (0x1643, 0), (0x1060, 0), (0x1070, 0), (0x1370, 0)] {
+        for (address, value) in [(0x1061, 79), (0x1061, 0xff), (0x1370, 73), (0x1651, 2), (0x1653, 0), (0x1653, 0x80), (0x1643, 0), (0x1060, 0), (0x1070, 0), (0x1366, 0), (0x1380, 0)] {
             assert_eq!(w(address, value), Err(Error::AccessDenied), "{address:#x}={value:#x}");
         }
         // Another slave, stray high address bits or a multi-byte write.
@@ -287,7 +290,7 @@ mod tests {
         }
         assert!(battery_write_reads_back(0x1061) && !battery_write_reads_back(0x1643));
         // Every admitted write lands in a peripheral whose channel spmid maps writable.
-        for address in [0x1061u16, 0x1643, 0x1651, 0x1653] {
+        for address in [0x1061u16, 0x1370, 0x1643, 0x1651, 0x1653] {
             assert!(BATTERY_WRITE_PPIDS.contains(&qcom_spmi::ppid(2, address)), "{address:#x}");
         }
     }

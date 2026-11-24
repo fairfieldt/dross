@@ -5,12 +5,12 @@
 extern crate std;
 use super::*;
 use core::cell::Cell;
-use fajita_charger::normal::{STEPS, STEP_MA, STEP_MS};
+use fajita_charger::normal::STEP_MA;
 use pmi8998_battery::regs;
 use std::{collections::HashMap, rc::Rc, string::String, vec::Vec};
 
-/// What the battery takes at most on this port with the phone's own load.
-const AVAILABLE_MA: i32 = 420;
+/// The phone's own load, in battery-side mA; the rest of the input goes to the battery.
+const LOAD_MA: i32 = 200;
 
 struct Pmic {
     map: HashMap<u16, u8>,
@@ -40,6 +40,8 @@ impl Pmic {
             (0x1006, 2), (0x100b, 0x94), (0x100c, 4), (0x100d, 0xf0), (0x1060, 10), (0x1070, 0x73), (0x1090, 31),
             (0x1092, 40), (0x1307, 1), (0x1308, 1), (0x130e, 0x71), (0x1310, 0x10), (0x1370, 20), (0x1606, 2),
             (0x1607, 20), (0x160b, 0x91), (0x1653, 0x0f), (regs::WDOG_STATUS, 1),
+            // Type-C 1.5 A advertised, the input limit in register mode, AICL on.
+            (0x130b, 0x40), (0x1366, 0x03), (0x1380, 0x04),
         ] {
             map.insert(a, v);
         }
@@ -55,7 +57,9 @@ impl Pmic {
         if !self.plugged || self.bitten || self.full {
             return 0;
         }
-        (self.get(0x1061) as i32 * STEP_MA as i32).min(AVAILABLE_MA)
+        // 5 V in at the input limit, about 3.7 V and 85 % out, less the phone's load.
+        let available = self.get(0x1370) as i32 * 25 * 115 / 100 - LOAD_MA;
+        (self.get(0x1061) as i32 * STEP_MA as i32).min(available.max(0))
     }
     fn settle(&mut self) {
         let now = self.clock.get();
@@ -70,6 +74,7 @@ impl Pmic {
         let ma = self.delivering();
         self.ti.set(ma);
         self.map.insert(regs::WDOG_STATUS, status);
+        self.map.insert(0x1607, self.get(0x1370));
         self.map.insert(regs::BATTERY_CHARGER_STATUS_4, if ma > 0 { self.get(0x1061) } else { 0 });
         let raw = if self.burst > 0 { current_raw(-104) } else { current_raw(ma) };
         let [lo, hi] = raw.to_le_bytes();
@@ -204,27 +209,59 @@ fn charging(o: &mut Owner<Pmic, Sim>) {
 }
 
 #[test]
-fn charging_starts_after_a_clean_baseline_and_rises_through_every_step() {
+fn charging_starts_at_the_oems_current_with_the_input_limit_the_source_offers() {
     let mut o = owner();
     run(&mut o, 5_000);
     assert_eq!(o.phase(), Phase::Idle);
     assert!(o.pmic.writes.is_empty(), "nothing written before the settled baseline");
     run(&mut o, 10_000);
     assert_eq!(o.phase(), Phase::Charging, "{:#?}", o.env.log);
-    assert_eq!(o.pmic.writes[..3], [(0x1653, 0x83), (0x1651, 1), (0x1061, 4)], "watchdog armed before any current");
-    for (i, &raw) in STEPS.iter().enumerate() {
-        assert_eq!(o.pmic.get(0x1061), raw, "step {i}: {:#?}", o.env.log);
-        assert_eq!(o.current_ma(), raw as u32 * STEP_MA);
-        run(&mut o, STEP_MS);
-    }
+    assert_eq!(o.pmic.writes[..4], [(0x1653, 0x83), (0x1651, 1), (0x1370, 60), (0x1061, 78)], "watchdog armed before any current");
+    assert_eq!(o.current_ma(), 1950);
     run(&mut o, 30 * 60_000);
     assert_eq!(o.phase(), Phase::Charging);
-    assert_eq!(o.pmic.get(0x1061), 20, "holds the input's 500 mA limit");
+    assert!(o.pmic.delivering() > 1000, "the 1.5 A input gives the battery over 1 A");
     assert!(!o.pmic.bitten, "the watchdog was fed throughout");
     assert!(o.pmic.writes.iter().filter(|w| **w == (0x1643, 1)).count() > 100);
-    assert!(logged(&o, "powerd: charging 500 mA:") >= 30, "a report a minute");
+    assert!(logged(&o, "powerd: charging 1950 mA:") >= 29, "a report a minute: {:#?}", o.env.log);
     assert!(o.pmic.writes.iter().all(|&(a, v)| qcom_pmic::policy::battery_value_allowed(a, v)));
-    assert!(o.pmic.writes.iter().all(|&(a, _)| matches!(a, 0x1061 | 0x1643 | 0x1651 | 0x1653)));
+    assert!(o.pmic.writes.iter().all(|&(a, _)| matches!(a, 0x1061 | 0x1370 | 0x1643 | 0x1651 | 0x1653)));
+}
+
+#[test]
+fn a_usb2_port_keeps_500_ma_and_aicl_off_leaves_the_input_limit_alone() {
+    let mut o = owner();
+    o.pmic.map.insert(0x130b, 0x80); // default USB power advertised
+    charging(&mut o);
+    assert_eq!(o.pmic.get(0x1370), 20);
+    let mut o = owner();
+    o.pmic.map.insert(0x1380, 0x00); // AICL off
+    charging(&mut o);
+    assert!(o.pmic.writes.iter().all(|&(a, _)| a != 0x1370), "{:?}", o.pmic.writes);
+}
+
+#[test]
+fn the_current_follows_the_oems_temperature_regions() {
+    let mut o = owner();
+    o.env.decic = 140;
+    charging(&mut o);
+    assert_eq!(o.pmic.get(0x1061), 65, "pre-normal, 12-16 C: 1625 mA");
+    o.env.decic = 200;
+    run(&mut o, 2_000);
+    assert_eq!(o.pmic.get(0x1061), 78, "normal, 16-45 C: 1950 mA");
+    o.env.decic = 110;
+    run(&mut o, 10_000);
+    assert_eq!(logged(&o, "charging stopped (Temperature)"), 1, "below 12 C the OEM lowers what this owner doesn't");
+}
+
+#[test]
+fn a_stop_puts_the_input_limit_back() {
+    let mut o = owner();
+    charging(&mut o);
+    assert_eq!(o.pmic.get(0x1370), 60);
+    o.pmic.plug(false);
+    run(&mut o, 10_000);
+    assert_eq!((o.pmic.get(0x1061), o.pmic.get(0x1651), o.pmic.get(0x1370)), (0, 0, 20), "{:#?}", o.env.log);
 }
 
 #[test]
@@ -274,7 +311,7 @@ fn a_hot_pack_stops_charging_and_it_starts_again_once_back_in_range() {
     o.env.decic = 420;
     run(&mut o, 15_000);
     assert_eq!(o.phase(), Phase::Charging);
-    assert_eq!(o.pmic.get(0x1061), STEPS[0], "a new start ramps from the first step");
+    assert_eq!(o.pmic.get(0x1061), 78, "a new start goes straight to the OEM's current");
 }
 
 #[test]
@@ -350,7 +387,7 @@ fn a_planned_stop_zeroes_and_restores_the_watchdog_so_a_restart_cannot_bite() {
     charging(&mut o);
     run(&mut o, 60_000);
     o.quiesce();
-    assert_eq!((o.pmic.get(0x1061), o.pmic.get(0x1651), o.pmic.get(0x1653)), (0, 0, 0x0f), "{:#?}", o.env.log);
+    assert_eq!((o.pmic.get(0x1061), o.pmic.get(0x1651), o.pmic.get(0x1653), o.pmic.get(0x1370)), (0, 0, 0x0f, 20), "{:#?}", o.env.log);
     // However long the restart takes, nothing bites.
     o.env.clock.set(o.env.clock.get() + 120_000);
     o.pmic.settle();
