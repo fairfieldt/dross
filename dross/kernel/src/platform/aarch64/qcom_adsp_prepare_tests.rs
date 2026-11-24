@@ -111,6 +111,15 @@ fn actual_initialized_session_backend_custody_and_publication() {
         assert!(ADMITTED.lock().is_none());
         assert!(!USED.load(Ordering::Acquire));
     }
+    let dir = std::env::var("ADSP_STOP_FIXTURES").unwrap();
+    for item in std::fs::read_dir(dir).unwrap() {
+        let path = item.unwrap().path();
+        if path.file_name().unwrap().to_string_lossy().starts_with("reject-") {
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(register(&fdt::Fdt::new(&bytes).unwrap()).is_err(), "{path:?}");
+            assert!(ADMITTED.lock().is_none());
+        }
+    }
     let bytes = tree("board.dtb");
     register(&fdt::Fdt::new(&bytes).unwrap()).unwrap();
     let process = crate::process::Process::fixture();
@@ -142,6 +151,13 @@ fn actual_initialized_session_backend_custody_and_publication() {
         base: 1,
         size: 1,
     };
+    if let Some(path) = std::env::var("ADSP_OTHER_MDT").ok().filter(|path| !path.is_empty()) {
+        let other_image = Arc::new(crate::memory::Memory::other_firmware(&path));
+        assert!(matches!(prepare(&process, &grant, power.clone(), other_image), Err(Error::InvalidArgs)));
+        assert!(!USED.load(Ordering::Acquire));
+        assert_eq!(crate::fixture::BORROWS.load(Ordering::Acquire), 0);
+        assert!(wire().lock().unwrap().frames.is_empty());
+    }
     assert!(prepare(&other, &grant, power.clone(), image.clone()).is_err());
     assert!(!USED.load(Ordering::Acquire));
     power.live.store(false, Ordering::Release);

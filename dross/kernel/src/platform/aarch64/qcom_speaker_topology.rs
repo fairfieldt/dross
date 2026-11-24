@@ -47,8 +47,7 @@ fn tfa9894_node(amp: &fdt::node::FdtNode<'_, '_>, tid: u32) -> bool {
 }
 /// The handed FDT's stock nodes: SDM845 v2 TLMM and GENI4 I2C with either
 /// (OnePlus 6) exactly one enabled max98927@3a, or (6T, DTBO entry 21) an
-/// enabled tfa98xx@34 beside a disabled max98927@3a; and no RAM over any page
-/// this owns.
+/// enabled tfa98xx@34 beside a disabled max98927@3a.
 pub(super) fn amplifier(tree: &fdt::Fdt<'_>) -> Result<Amp, Error> {
     let get = |p| tree.find_node(p).ok_or(Error::NotSupported);
     let root = get("/")?;
@@ -78,4 +77,13 @@ pub(super) fn amplifier(tree: &fdt::Fdt<'_>) -> Result<Amp, Error> {
         _ => return Err(Error::NotSupported),
     };
     Ok(amp)
+}
+
+/// Q's stock entry 21 explicitly sets both statuses. A missing or malformed
+/// property cannot identify this additional PAS firmware variant.
+pub(super) fn fajita_q(tree: &fdt::Fdt<'_>) -> bool {
+    let status = |path| tree.find_node(path).and_then(|n| n.property("status")).map(|p| p.value);
+    matches!(status("/soc/i2c@890000/tfa98xx@34"), Some(b"ok\0" | b"okay\0"))
+        && status("/soc/i2c@890000/max98927@3a") == Some(&b"disabled\0"[..])
+        && amplifier(tree) == Ok(Amp::Tfa9894)
 }

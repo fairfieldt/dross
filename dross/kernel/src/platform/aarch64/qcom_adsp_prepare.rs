@@ -32,7 +32,11 @@ enum Board {
 
 impl Board {
     fn allows(self, firmware: qcom_audio::adsp::Variant) -> bool {
-        (self == Self::FajitaQ) == (firmware == qcom_audio::adsp::Variant::FajitaQ)
+        use qcom_audio::adsp::Variant;
+        match firmware {
+            Variant::Enchilada | Variant::Fajita => self == Self::MtpR,
+            Variant::FajitaQ => self == Self::FajitaQ,
+        }
     }
 }
 
@@ -128,7 +132,7 @@ fn board(tree: &fdt::Fdt<'_>, root: &fdt::node::FdtNode<'_, '_>) -> Option<Board
     }
     if !cells(root, "qcom,board-id", &[8, 0, 18801, 41])
         || !property(root, "compatible", b"qcom,sdm845-mtp\0qcom,sdm845\0qcom,mtp\0")
-        || super::qcom_speaker_topology::amplifier(tree) != Ok(qcom_audio::speaker_bus::Amp::Tfa9894)
+        || !super::qcom_speaker_topology::fajita_q(tree)
     {
         return None;
     }
