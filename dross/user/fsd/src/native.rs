@@ -1180,6 +1180,21 @@ impl Objects {
                             {
                                 writable
                             }
+                            FileConnection::Stream { access, .. }
+                                if matches!(ordinal,
+                                    file_ops::READ | file_ops::WRITE | file_ops::APPEND
+                                    | file_ops::INFO | file_ops::TRUNCATE | file_ops::SYNC
+                                    | file_ops::SET_PERMISSIONS | schema::FILE_SET_TIMES) =>
+                            {
+                                // A stream is still a file capability. Metadata and
+                                // positional I/O leave its shared sequential cursor
+                                // unchanged, and must honor this endpoint's attenuated
+                                // access rather than the backing open owner's access.
+                                if ordinal == file_ops::READ && access & open_flags::READ == 0 {
+                                    return reply(channel, schema::PROTOCOL_FILE, ordinal, id, Err(code::DENIED));
+                                }
+                                access & open_flags::WRITE != 0
+                            }
                             connection => {
                                 let deadline = Deadline::at_monotonic_ns(
                                     u64_at(&buffer[schema::MAX_HEADER_BYTES..length], 0)

@@ -223,6 +223,16 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
             return std::ptr::null_mut();
         }
     }
+    // C11's exclusive-create modifier must not open or truncate an existing
+    // file. OpenOptions forwards this as the filesystem service's EXCLUSIVE
+    // request, so the check and creation happen in one operation.
+    if mode.contains(&b'x') {
+        if mode.first() != Some(&b'w') {
+            *crate::__errno_location() = crate::EINVAL;
+            return std::ptr::null_mut();
+        }
+        options.create_new(true);
+    }
     match options.open(std::path::Path::new(path)) {
         Ok(file) => stream(Data::File(file)),
         Err(e) => {

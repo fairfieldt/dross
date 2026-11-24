@@ -22,6 +22,12 @@ int dross_file_get_info(FILE *, struct dross_file_info *);
  * accept a null output. Failures clear a valid output, including partial reads.
  * Both calls return 0 on success or -1 with errno on failure. */
 int dross_file_read_exact_at(FILE *, void *, size_t, uint64_t offset);
+/* Directory iteration uses the process's delegated filesystem root. The name
+ * returned by next remains valid until the next call or close. next returns
+ * 1 for an entry, 0 at EOF, or -1 with errno on failure. */
+void *dross_directory_open(const char *);
+int dross_directory_next(void *, const char **);
+void dross_directory_close(void *);
 #ifdef __cplusplus
 }
 #endif

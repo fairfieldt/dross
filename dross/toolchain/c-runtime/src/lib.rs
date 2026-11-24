@@ -8,6 +8,7 @@ mod memory;
 mod native_vm;
 mod prng;
 mod streams;
+mod directory;
 mod threads;
 use dross_rt::sys;
 pub use memory::*;
@@ -126,6 +127,10 @@ pub extern "C" fn exit(code: c_int) -> ! {
     std::process::exit(code)
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn _exit(code: c_int) -> ! {
+    sys::exit(code as i64)
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn getpid() -> c_int {
     sys::process_self_id() as c_int
 }
@@ -134,6 +139,87 @@ pub extern "C" fn sched_yield() -> c_int {
     sys::yield_now();
     0
 }
+static C_ENVIRONMENT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int {
+    if name.is_null() || value.is_null() {
+        *__errno_location() = EINVAL;
+        return -1;
+    }
+    let name = CStr::from_ptr(name).to_bytes();
+    if name.is_empty() || name.contains(&b'=') {
+        *__errno_location() = EINVAL;
+        return -1;
+    }
+    let name = std::ffi::OsStr::from_encoded_bytes_unchecked(name);
+    let value = std::ffi::OsStr::from_encoded_bytes_unchecked(CStr::from_ptr(value).to_bytes());
+    let _guard = C_ENVIRONMENT_LOCK.lock().unwrap();
+    if overwrite != 0 || std::env::var_os(name).is_none() {
+        // Dross std stores the process environment behind its own mutex;
+        // there is no libc environ array or host environment to mutate.
+        std::env::set_var(name, value);
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
+    if name.is_null() {
+        *__errno_location() = EINVAL;
+        return -1;
+    }
+    let name = CStr::from_ptr(name).to_bytes();
+    if name.is_empty() || name.contains(&b'=') {
+        *__errno_location() = EINVAL;
+        return -1;
+    }
+    let _guard = C_ENVIRONMENT_LOCK.lock().unwrap();
+    std::env::remove_var(std::ffi::OsStr::from_encoded_bytes_unchecked(name));
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn clearenv() -> c_int {
+    let _guard = C_ENVIRONMENT_LOCK.lock().unwrap();
+    let names: Vec<_> = std::env::vars_os().map(|(name, _)| name).collect();
+    for name in names {
+        unsafe { std::env::remove_var(name) };
+    }
+    0
+}
+
+/// A thread-owned snapshot for C iterators. Pointers remain valid until this
+/// thread requests a changed snapshot; the native environment remains owned
+/// by std and never exposes a mutable process-global `environ` array.
+#[unsafe(no_mangle)]
+pub extern "C" fn dross_environment_snapshot() -> *mut *mut c_char {
+    use std::{cell::RefCell, ffi::CString};
+    #[derive(Default)]
+    struct Snapshot {
+        strings: Vec<CString>,
+        pointers: Vec<*mut c_char>,
+    }
+    thread_local! { static SNAPSHOT: RefCell<Snapshot> = RefCell::new(Snapshot::default()); }
+    let _guard = C_ENVIRONMENT_LOCK.lock().unwrap();
+    let mut entries: Vec<Vec<u8>> = std::env::vars_os().map(|(name, value)| {
+        let mut entry = name.as_encoded_bytes().to_vec();
+        entry.push(b'=');
+        entry.extend_from_slice(value.as_encoded_bytes());
+        entry
+    }).collect();
+    entries.sort();
+    SNAPSHOT.with(|snapshot| {
+        let mut snapshot = snapshot.borrow_mut();
+        if snapshot.pointers.is_empty() || !snapshot.strings.iter().map(|entry| entry.as_bytes()).eq(entries.iter().map(Vec::as_slice)) {
+            snapshot.strings = entries.into_iter().map(|entry| CString::new(entry).expect("native environment contains no NUL")).collect();
+            snapshot.pointers = snapshot.strings.iter().map(|entry| entry.as_ptr().cast_mut()).collect();
+            snapshot.pointers.push(std::ptr::null_mut());
+        }
+        snapshot.pointers.as_mut_ptr()
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
     use std::collections::BTreeMap;
@@ -141,6 +227,10 @@ pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
     use std::sync::{LazyLock, Mutex};
     static CACHE: LazyLock<Mutex<BTreeMap<Vec<u8>, CString>>> =
         LazyLock::new(|| Mutex::new(BTreeMap::new()));
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
+    let _guard = C_ENVIRONMENT_LOCK.lock().unwrap();
     let key = CStr::from_ptr(name).to_bytes();
     let key_os = OsStr::from_encoded_bytes_unchecked(key);
     let Some(value) = std::env::var_os(key_os) else {

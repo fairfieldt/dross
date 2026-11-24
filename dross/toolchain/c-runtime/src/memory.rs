@@ -5,9 +5,9 @@ unsafe extern "C" {
     fn dross_host_realloc(pointer: *mut u8, size: usize) -> *mut u8;
 }
 use std::{
-    cell::RefCell,
     collections::BTreeMap,
     ffi::{c_int, c_void},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 unsafe fn allocate(size: usize, alignment: usize, zero: bool) -> *mut c_void {
     if !alignment.is_power_of_two() {
@@ -93,12 +93,80 @@ impl Drop for Slot {
         unsafe { free(self.0) }
     }
 }
-thread_local! {static EMUTLS:RefCell<BTreeMap<usize,Slot>>=const{RefCell::new(BTreeMap::new())};}
+type ThreadDestructor = unsafe extern "C" fn(*mut c_void);
+#[derive(Default)]
+struct CxxThreadState {
+    slots: BTreeMap<usize, Slot>,
+    destructors: Vec<(ThreadDestructor, *mut c_void)>,
+}
+unsafe extern "C" {
+    fn dross_host_tls_create(dtor: Option<ThreadDestructor>) -> usize;
+    fn dross_host_tls_destroy(key: usize);
+    fn dross_host_tls_get(key: usize) -> *mut c_void;
+    fn dross_host_tls_set(key: usize, value: *mut c_void);
+}
+static CXX_TLS_KEY: AtomicUsize = AtomicUsize::new(0);
+fn cxx_tls_key() -> usize {
+    let key = CXX_TLS_KEY.load(Ordering::Acquire);
+    if key != 0 {
+        return key;
+    }
+    let new_key = unsafe { dross_host_tls_create(Some(destroy_cxx_thread_state)) };
+    match CXX_TLS_KEY.compare_exchange(0, new_key, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => new_key,
+        Err(key) => {
+            unsafe { dross_host_tls_destroy(new_key) };
+            key
+        }
+    }
+}
+unsafe fn cxx_thread_state() -> *mut CxxThreadState {
+    let key = cxx_tls_key();
+    let mut state = dross_host_tls_get(key).cast::<CxxThreadState>();
+    if state.is_null() {
+        state = Box::into_raw(Box::new(CxxThreadState::default()));
+        dross_host_tls_set(key, state.cast());
+    }
+    state
+}
+unsafe extern "C" fn destroy_cxx_thread_state(pointer: *mut c_void) {
+    let state = pointer.cast::<CxxThreadState>();
+    // The host clears a key before invoking its destructor. Keep this state
+    // reachable while C++ destructors access existing TLS or initialize new TLS.
+    let key = cxx_tls_key();
+    dross_host_tls_set(key, pointer);
+    while let Some((destructor, object)) = (*state).destructors.pop() {
+        destructor(object);
+    }
+    dross_host_tls_set(key, std::ptr::null_mut());
+    // EMUTLS storage must outlive every C++ destructor, including one registered
+    // by another destructor. Slot::drop releases the actual native allocations.
+    drop(Box::from_raw(state));
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __cxa_thread_atexit(
+    destructor: ThreadDestructor,
+    object: *mut c_void,
+    _dso: *mut c_void,
+) -> c_int {
+    // The native SDK links static executables, so no DSO can unload before exit.
+    (*cxx_thread_state()).destructors.push((destructor, object));
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __cxa_thread_atexit_impl(
+    destructor: ThreadDestructor,
+    object: *mut c_void,
+    dso: *mut c_void,
+) -> c_int {
+    __cxa_thread_atexit(destructor, object, dso)
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __emutls_get_address(control: *const EmuTlsControl) -> *mut c_void {
-    EMUTLS.with(|slots| {
-        let mut slots = slots.borrow_mut();
-        let slot = slots.entry(control as usize).or_insert_with(|| {
+    let slot = (*cxx_thread_state())
+        .slots
+        .entry(control as usize)
+        .or_insert_with(|| {
             let c = &*control;
             let p = allocate(c.size, c.align, true);
             if p.is_null() {
@@ -109,6 +177,5 @@ pub unsafe extern "C" fn __emutls_get_address(control: *const EmuTlsControl) -> 
             }
             Slot(p)
         });
-        slot.0
-    })
+    slot.0
 }

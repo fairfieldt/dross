@@ -155,6 +155,7 @@ pub struct Entry {
     pub name: String,
     pub mode: u32,
     pub size: u64,
+    pub inode: u64,
 }
 
 /// The result after a reply's status, and what it attached.
@@ -322,6 +323,7 @@ impl Directory {
                 name: String::from_utf8_lossy(name).into_owned(),
                 mode,
                 size,
+                inode: u64::from_le_bytes(row[28..36].try_into().unwrap()),
             });
             at += 40 + name_length + target_length;
         }
