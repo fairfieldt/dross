@@ -87,7 +87,7 @@ mod tone;
 #[path="qcom_adsp_playback.rs"]
 mod playback;
 #[cfg(not(test))]
-pub(crate) use playback::retained as playback_retained;
+pub(crate) use playback::{MutedPlaybackBank, retained as playback_retained};
 
 #[cfg(any(feature="enchilada-ngd-enumerate",feature="enchilada-wcn-census"))]
 #[path="qcom_ngd_enum.rs"]

@@ -59,9 +59,44 @@ pub(super) fn choose_wlan(s: &inventory::Snapshot, stream: u32, mask: u32, exclu
     let vmid = (1..=255u8).find(|v| !s.banks.iter().any(|k| k.vmid() == *v)).ok_or(Error::NoResources)?;
     Ok((bank, smr, vmid))
 }
-pub(super) fn prepare_wlan(group: &Group, base: u64, geometry: model::Geometry) -> Result<Prepared, Error> {
+/// The audio session has its own power and watchdog. Its private bank may
+/// share the aperture only while the independently held UFS domain and power
+/// lease still agree, the UFS master is stopped and the exact binding is live.
+pub(super) fn verify_muted_peer(group: &Group, source: &super::MutedAdmission<'_>) -> Result<(), Error> {
+    source.session.verify()?;
     let peer = group.peer.as_ref().ok_or(Error::NotSupported)?;
-    if group.master == Master::Usb {
+    if group.master != Master::AdspAudio || peer.master != Master::Ufs {
+        return Err(Error::AccessDenied);
+    }
+    let holder = source.storage.as_ref().and_then(alloc::sync::Weak::upgrade).ok_or(Error::AccessDenied)?;
+    if holder.is_dying() {
+        return Err(Error::AccessDenied);
+    }
+    crate::board::qcom_power::require_ufs_owner(&holder)?;
+    super::power_ready(group)?;
+    master_quiescent(peer)?;
+    let binding = peer.active.lock().ok_or(Error::Busy)?;
+    let receipt = peer.clean.lock();
+    let clean = receipt.as_ref().ok_or(Error::AccessDenied)?;
+    if clean.bank() != binding.bank || clean.stream() != binding.smr || binding.vmid != clean.vmid()
+        || io::read32(binding.base) & inventory::FORBIDDEN_CONTROL != 0
+        || io::read32(binding.base + 0x800 + binding.smr as u64 * 4) != clean.expected_smr()
+        || io::read32(binding.base + 0xc00 + binding.smr as u64 * 4) != stream_control(Master::Ufs, binding.bank)
+        || io::read32(binding.base + 0x1000 + binding.bank as u64 * 4) != clean.cbar()
+        || io::read32(binding.base + 0x1800 + binding.bank as u64 * 4) != clean.cba2r()
+        || io::read32(binding.cb) != super::handoff::SCTLR || io::read32(binding.cb + 0x58) & 0xc00001fe != 0
+        || peer.failed.load(core::sync::atomic::Ordering::Acquire)
+    {
+        return Err(Error::AccessDenied);
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_wlan(group: &Group, base: u64, geometry: model::Geometry, muted: Option<&super::MutedAdmission<'_>>) -> Result<Prepared, Error> {
+    let peer = group.peer.as_ref().ok_or(Error::NotSupported)?;
+    if let Some(session) = muted {
+        verify_muted_peer(group, session)?;
+    } else if group.master == Master::Usb {
         // A user-owned bank: the caller holds the USB lease and the controller
         // is halted; the Apps/UFS domain may belong to any process.
         master_quiescent(group)?;
