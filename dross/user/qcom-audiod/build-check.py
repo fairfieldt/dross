@@ -34,7 +34,10 @@ def main():
     args = parser.parse_args()
     board = enchilada_dtb.board(fdt.parse(args.mainline_dtb.read_bytes()))
     metadata = args.firmware.resolve() / 'adsp.mdt'
-    if sha(metadata) != MDT_SHA[board]:
+    q_fajita = board == 'fajita' and sha(metadata) == '74d4c4bca4c16edeafbe3b5d26214a4458aac4c4f11282088165ec2dea4b5704'
+    if q_fajita and sha(args.stock_dtb) != '52d7ff0ac89faad5af73924fe97e09fea609914cbb161ebfbdb7d0bbc2a4f5a2':
+        parser.error('Fajita 10.3.12 requires its stock v2.1 DTB')
+    if not q_fajita and sha(metadata) != MDT_SHA[board]:
         parser.error('ADSP metadata does not match the selected model')
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -53,14 +56,14 @@ def main():
         '@resource/qcom-usb-power=resource/qcom-usb-power', '@resource/qcom-usb-dma=resource/qcom-usb-dma',
         '%qcom-usb-dma-group=$qcom-usb-dma-group', '@resource/qcom-usb-core=resource/qcom-usb-core',
         '@resource/qcom-usb-qscratch=resource/qcom-usb-qscratch', '@resource/qcom-usb-phy=resource/qcom-usb-phy',
-        '%qcom-usb-phy-seq=$qcom-usb-phy-seq', '%usb-serial=$qcom-serial', '%usb-session-ms=30000', '%usb-until-ms=29500',
+        '%qcom-usb-phy-seq=$qcom-usb-phy-seq', '%usb-serial=$qcom-serial', '%usb-until-ms=12500',
     ])
     config.write_text('check-timeout 14000\nchannel audioadmin\nchannel audioview\nchannel console-done\nchannel console-ready\nchannel episode1\n'
                       'broker @audioadmin=admin/audio @audioview=view/check %rules/check=audio:audio\n'
                       'native phone-console-domain @resource/qcom-ufs-power=resource/qcom-ufs-power '
                       '@resource/qcom-ufs-dma=resource/qcom-ufs-dma %qcom-ufs-dma-group=$qcom-ufs-dma-group\n'
                       + console + '\nrequire console-ready 7500 7265616479\nnative qcom-audio-check @audioview=audio-view @episode1=episode1\nsleep 400\n'
-                      + checks + 'send episode1 complete\nwait console-done 30000\nreboot\n')
+                      + checks + 'send episode1 complete\nwait console-done 13500\nreboot\n')
 
     with (out / 'build.log').open('wb') as log:
         def run(command, cwd=ROOT, **env):
@@ -85,7 +88,7 @@ def main():
             modules.extend(('--module', f'{program}={converted}'))
         run([sys.executable, 'phone/build_enchilada.py', '--stock-dtb', str(args.stock_dtb.resolve()),
              '--mainline-dtb', str(args.mainline_dtb.resolve()), '--out', str(out), '--config', str(config),
-             '--probe-watchdog', '--usb-session-ms', '30000', *modules, '--module', f'adsp-mdt={metadata}',
+             '--probe-watchdog', *modules, '--module', f'adsp-mdt={metadata}',
              '--module', f'adsp-loads={out / "adsp-loads.bin"}'])
 
     image = out / f'dross-{board}.img'

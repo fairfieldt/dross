@@ -29,23 +29,31 @@ pub enum Variant {
     Enchilada,
     /// OnePlus 6T A6013, 11.1.2.2.
     Fajita,
+    /// OnePlus 6T A6013, 10.3.12.
+    FajitaQ,
 }
 impl Variant {
-    pub const ALL: [Variant; 2] = [Variant::Enchilada, Variant::Fajita];
+    pub const ALL: [Variant; 3] = [Variant::Enchilada, Variant::Fajita, Variant::FajitaQ];
     /// SHA-256 of the exact 7452-byte signed metadata (adsp.mdt).
     pub const fn metadata_sha256(self) -> [u8; 32] {
         match self {
             Variant::Enchilada => ENCHILADA_METADATA,
             Variant::Fajita => FAJITA_METADATA,
+            Variant::FajitaQ => FAJITA_Q_METADATA,
         }
     }
     fn loads(self) -> &'static [Load; 13] {
         match self {
             Variant::Enchilada => &LOADS,
             Variant::Fajita => &FAJITA_LOADS,
+            Variant::FajitaQ => &FAJITA_Q_LOADS,
         }
     }
 }
+const FAJITA_Q_METADATA: [u8; 32] = [
+    0x74, 0xd4, 0xc4, 0xbc, 0xa4, 0xc1, 0x6e, 0xde, 0xaf, 0xbe, 0x3b, 0x5d, 0x26, 0x21, 0x4a, 0x44,
+    0x58, 0xaa, 0xc4, 0xc4, 0xf1, 0x12, 0x82, 0x08, 0x81, 0x65, 0xec, 0x2d, 0xea, 0x4b, 0x57, 0x04,
+];
 const ENCHILADA_METADATA: [u8; 32] = [
     0xcb, 0xb4, 0x54, 0xa4, 0x5b, 0xa5, 0x26, 0x83, 0xb6, 0xb6, 0xe6, 0xd0, 0x52, 0x76, 0xa2, 0x44, 0xe5, 0x61,
     0x06, 0x9c, 0x9d, 0x60, 0x44, 0xea, 0x4c, 0xcc, 0x8c, 0x8c, 0x11, 0x06, 0xdb, 0x0b,
@@ -84,6 +92,13 @@ const FAJITA_LOADS: [Load; 13] = {
     let mut loads = LOADS;
     loads[2].files = 1849280;
     loads[3].files = 1144476;
+    loads
+};
+
+/// The 10.3.12 signed ELF uses the same addresses and memory extents. Only b04's file length differs.
+const FAJITA_Q_LOADS: [Load; 13] = {
+    let mut loads = FAJITA_LOADS;
+    loads[2].files = 1849216;
     loads
 };
 

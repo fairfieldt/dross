@@ -108,7 +108,7 @@ fn actual_initialized_session_backend_custody_and_publication() {
     ] {
         let bytes = tree(name);
         assert!(register(&fdt::Fdt::new(&bytes).unwrap()).is_err());
-        assert!(!ADMITTED.load(Ordering::Acquire));
+        assert!(ADMITTED.lock().is_none());
         assert!(!USED.load(Ordering::Acquire));
     }
     let bytes = tree("board.dtb");

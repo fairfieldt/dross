@@ -24,7 +24,19 @@ use core::{
 use dross_abi::Error;
 use qcom_audio::pas_prepare::{Phase, Sequence};
 use spin::Mutex;
-static ADMITTED: AtomicBool = AtomicBool::new(false);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Board {
+    MtpR,
+    FajitaQ,
+}
+
+impl Board {
+    fn allows(self, firmware: qcom_audio::adsp::Variant) -> bool {
+        (self == Self::FajitaQ) == (firmware == qcom_audio::adsp::Variant::FajitaQ)
+    }
+}
+
+static ADMITTED: Mutex<Option<Board>> = Mutex::new(None);
 static USED: AtomicBool = AtomicBool::new(false);
 static RETAINED: Mutex<Option<Arc<InitializedSession>>> = Mutex::new(None);
 #[cfg(not(test))]
@@ -109,6 +121,32 @@ fn cells(node: &fdt::node::FdtNode<'_, '_>, name: &str, expected: &[u32]) -> boo
                 .all(|(a, b)| a == b.to_be_bytes())
     })
 }
+/// Q's PVT/MP overlay carries project and hardware revision in the board ID.
+fn board(tree: &fdt::Fdt<'_>, root: &fdt::node::FdtNode<'_, '_>) -> Option<Board> {
+    if cells(root, "qcom,board-id", &[8, 0]) {
+        return Some(Board::MtpR);
+    }
+    if !cells(root, "qcom,board-id", &[8, 0, 18801, 41])
+        || !property(root, "compatible", b"qcom,sdm845-mtp\0qcom,sdm845\0qcom,mtp\0")
+        || super::qcom_speaker_topology::amplifier(tree) != Ok(qcom_audio::speaker_bus::Amp::Tfa9894)
+    {
+        return None;
+    }
+    let reserved = tree.find_node("/reserved-memory")?;
+    for (name, base, length) in [
+        ("cdsp_region@0x95d00000", 0x95d00000, 0x800000),
+        ("mba_region@0x96500000", 0x96500000, 0x200000),
+        ("slpi_region@0x96700000", 0x96700000, 0x1400000),
+        ("pil_spss_region@0x97b00000", 0x97b00000, 0x100000),
+    ] {
+        let mut matches = reserved.children().filter(|n| n.name == name);
+        let node = matches.next()?;
+        if matches.next().is_some() || !cells(&node, "reg", &[0, base, 0, length]) || !property(&node, "no-map", b"") {
+            return None;
+        }
+    }
+    Some(Board::FajitaQ)
+}
 /// Metadata only. A power profile or a generic/no-auth PIL node is not cold-prepare
 /// authority. Later prepare still resolves the actual caller's profile6 lease.
 /// Runtime board8/0 was observed in results/oneplus-6/port-20261111/cold-metadata-1;
@@ -124,11 +162,12 @@ pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
             property(n, "compatible", b"qcom,pil-tz-generic\0") && cells(n, "qcom,pas-id", &[1])
         })
         .count();
+    let board = board(tree, &root);
     if !root
         .compatible()
         .is_some_and(|c| c.all().any(|s| s == "qcom,sdm845"))
         || !cells(&root, "qcom,msm-id", &[321, 0x20001])
-        || !cells(&root, "qcom,board-id", &[8, 0])
+        || board.is_none()
         || !property(&node, "compatible", b"qcom,pil-tz-generic\0")
         || !cells(&node, "reg", &[0x17300000, 0x100])
         || pas1_nodes != 1
@@ -179,9 +218,11 @@ pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
             region.name, region.property("reg").map(|p| p.value), property(&region, "no-map", b""));
         return Err(Error::NotSupported);
     }
-    if ADMITTED.swap(true, Ordering::AcqRel) {
+    let mut admitted = ADMITTED.lock();
+    if admitted.is_some() {
         return Err(Error::Busy);
     }
+    *admitted = board;
     Ok(())
 }
 fn verify(
@@ -469,9 +510,7 @@ pub(crate) fn prepare(
     if authority.base != 1 || authority.size != 1 {
         return Err(Error::AccessDenied);
     }
-    if !ADMITTED.load(Ordering::Acquire) {
-        return Err(Error::NotSupported);
-    }
+    let board = ADMITTED.lock().ok_or(Error::NotSupported)?;
     power.verify_adsp_owner(process)?;
     if !image.is_immutable() || image.writable() || image.size() != 8192 {
         return Err(Error::AccessDenied);
@@ -487,7 +526,7 @@ pub(crate) fn prepare(
             (0x86000000, 0x200000),
             (0x8df00000, 0x100000),
             (0x8e000000, 0x7800000),
-            (0x96600000, 0x200000),
+            (0x96500000, 0x300000), // union of the Q and R MBA reservations
             (0x8c415000, 0x2000),
         ] {
             if physical < base + bytes && base < end {
@@ -502,7 +541,10 @@ pub(crate) fn prepare(
     if bytes[7452..].iter().any(|&v| v != 0) {
         return Err(Error::InvalidArgs);
     }
-    qcom_audio::adsp::validate_metadata(&bytes[..7452]).map_err(|_| Error::InvalidArgs)?;
+    let firmware = qcom_audio::adsp::validate_metadata(&bytes[..7452]).map_err(|_| Error::InvalidArgs)?;
+    if !board.allows(firmware) {
+        return Err(Error::InvalidArgs);
+    }
     let metadata = Arc::new(Memory::dma_noncached_in(8192, process.account.clone())?);
     metadata.write(0, &bytes)?;
     let address = metadata

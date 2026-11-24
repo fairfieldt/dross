@@ -75,10 +75,11 @@ mod board{
   pub fn borrow_adsp_lifecycle()->Result<FiniteGuard,Error>{if !GUARD_AVAILABLE.load(Ordering::Acquire){return Err(Error::NotSupported)}BORROWS.fetch_add(1,Ordering::AcqRel);Ok(FiniteGuard{deadline:12_000_000_000})}
  }
 '''
+source+=f'#[path={json.dumps(str(k/"qcom_speaker_topology.rs"))}] pub mod qcom_speaker_topology;\n'
 source+=f'#[path={json.dumps(str(k/"qcom_scm_lock.rs"))}] pub mod qcom_scm;\n'
 source+=f'#[path={json.dumps(str(k/"qcom_adsp_prepare.rs"))}] pub mod qcom_adsp_prepare;\n}}\n'
 source+=f'#[path={json.dumps(str(root/"driver/qcom-audio/src/pas_prepare.rs"))}] pub mod pas_prepare;\n'
-source+=f'#[path={json.dumps(str(root/"driver/qcom-audio/src/adsp.rs"))}] pub mod adsp;\n'
+source+=f'pub use audio_driver::{{speaker_bus,tfa9894}};\n#[path={json.dumps(str(root/"driver/qcom-audio/src/adsp.rs"))}] pub mod adsp;\n'
 # Execute the real fixed128 branch and guarded output publication. Unrelated
 # object implementations are opaque stubs; no competing RMTFS positive owner.
 objects=(root/'dross/kernel/src/object.rs').read_text()
@@ -109,7 +110,7 @@ source+=r'''pub(crate) fn fixture_publication(p:&Arc<Process>,entry:Entry,comple
 }
 '''
 (out/'src/lib.rs').write_text(source)
-(out/'Cargo.toml').write_text('[package]\nname="adsp-prepare-native-source-model"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nsha2={version="0.10",default-features=false}\nfdt="0.1.5"\nqcom-mdt={path='+json.dumps(str(root/'driver/qcom-mdt'))+'}\ndross-abi={path='+json.dumps(str(root/'dross/abi'))+'}\n')
+(out/'Cargo.toml').write_text('[package]\nname="adsp-prepare-native-source-model"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nsha2={version="0.10",default-features=false}\nfdt="0.1.5"\naudio_driver={package="qcom-audio",path='+json.dumps(str(root/'driver/qcom-audio'))+'}\nqcom-mdt={path='+json.dumps(str(root/'driver/qcom-mdt'))+'}\ndross-abi={path='+json.dumps(str(root/'dross/abi'))+'}\n')
 command=['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'cargo'),'--','--test-threads=1','--nocapture']
 cases=['start-auth','start-refused','start-unknown','start-expired','start-drop','start-lane-busy','healthy','lane-busy','no-guard','guard-before','guard-after','probe-unavailable','secure-error','transport-error','unknown-positive','interrupted-deadline','busy-exhausted','continuation','publication-drop','publication-deadline','syscall','observer','observer-failure','publication-cancel','preempted-observer','preempted-quarantine','init-secure-error']
 for case in cases:
@@ -142,11 +143,12 @@ mod board{
  pub mod qcom_power{pub struct Lease;pub type LeaseArc=alloc::sync::Arc<Lease>;pub struct LeaseHandle(LeaseArc);impl Lease{pub fn verify_adsp_owner(&self,_:&alloc::sync::Arc<crate::process::Process>)->Result<(),dross_abi::Error>{Err(dross_abi::Error::NotSupported)}pub fn handle(self:&alloc::sync::Arc<Self>)->alloc::sync::Arc<LeaseHandle>{alloc::sync::Arc::new(LeaseHandle(self.clone()))}}impl LeaseHandle{pub fn present(&self,_:&alloc::sync::Arc<crate::process::Process>)->Result<LeaseArc,dross_abi::Error>{Ok(self.0.clone())}}}
  pub mod qcom_watchdog_runtime{pub struct FiniteGuard;impl FiniteGuard{pub fn deadline(&self)->u64{0}pub fn verify_deadline(&self,_:u64,_:u64)->Result<(),dross_abi::Error>{Err(dross_abi::Error::NotSupported)}}pub fn borrow_adsp_lifecycle()->Result<FiniteGuard,dross_abi::Error>{Err(dross_abi::Error::NotSupported)}}
 '''
+native_source+=f'#[path={json.dumps(str(k/"qcom_speaker_topology.rs"))}] pub mod qcom_speaker_topology;\n'
 native_source+=f'#[path={json.dumps(str(k/"qcom_scm_lock.rs"))}] pub mod qcom_scm;\n'
 native_source+=f'#[path={json.dumps(str(k/"qcom_adsp_prepare.rs"))}] pub mod qcom_adsp_prepare;\n}}\n'
 native_source+=f'#[path={json.dumps(str(root/"driver/qcom-audio/src/pas_prepare.rs"))}] pub mod pas_prepare;\n'
-native_source+=f'#[path={json.dumps(str(root/"driver/qcom-audio/src/adsp.rs"))}] pub mod adsp;\n'
-source+=f'#[path={json.dumps(str(root/"driver/qcom-audio/src/adsp.rs"))}] pub mod adsp;\n'
+native_source+=f'pub use audio_driver::{{speaker_bus,tfa9894}};\n#[path={json.dumps(str(root/"driver/qcom-audio/src/adsp.rs"))}] pub mod adsp;\n'
+source+=f'pub use audio_driver::{{speaker_bus,tfa9894}};\n#[path={json.dumps(str(root/"driver/qcom-audio/src/adsp.rs"))}] pub mod adsp;\n'
 (native/'src/lib.rs').write_text(native_source)
 (native/'Cargo.toml').write_text((out/'Cargo.toml').read_text().replace('adsp-prepare-native-source-model','adsp-prepare-refusal-only-native-build'))
 subprocess.run(['cargo','build','--manifest-path',str(native/'Cargo.toml'),'--target','aarch64-unknown-none-softfloat','--target-dir',str(native/'cargo')],check=True,timeout=120)
