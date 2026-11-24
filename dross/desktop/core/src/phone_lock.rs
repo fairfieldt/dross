@@ -65,6 +65,12 @@ impl Server {
     pub(super) fn phone_lock_enabled(&self) -> bool {
         self.text_seat.lock.screen != Screen::Disabled
     }
+    pub(super) fn lock_phone(&mut self) {
+        let lock = &mut self.text_seat.lock;
+        lock.revoke |= !lock.showing();
+        lock.change(Screen::Asleep);
+        self.add_damage(self.screen.bounds());
+    }
     pub(super) fn phone_power_press(&mut self, out: &mut Vec<Delivery>) {
         let next = if self.text_seat.lock.screen == Screen::Asleep { Screen::Glance } else { Screen::Asleep };
         self.phone_screen(next, out);
@@ -146,7 +152,8 @@ impl Server {
         }
         lock.now = now;
         if lock.revoke {
-            self.phone_screen(Screen::Glance, &mut out);
+            let screen = lock.screen;
+            self.phone_screen(screen, &mut out);
         } else if lock.accepted {
             self.phone_screen(Screen::Open, &mut out);
         } else if matches!(

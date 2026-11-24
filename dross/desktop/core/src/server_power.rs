@@ -5,9 +5,8 @@
 //! a press asks at once; on a phone ([`PowerKey::Lock`]) a short press locks the screen, or wakes the lock screen, and
 //! holding the key for [`HOLD_NS`] asks. A platform's own long hold (forced power-off or reset) is below all this.
 //!
-//! The lock screen covers everything in black, as a phone's screen is off, until the screen is touched or the key
-//! pressed again: then it says how to unlock, for [`LOCK_FACE_NS`]. A swipe up of a fifth of the screen unlocks; so
-//! does Enter on a keyboard. Nothing under it hears any input meanwhile.
+//! Phones with a credential service use the trusted Lock Screen in `phone_lock`. Profiles with only
+//! a power key use the simple lock face below. Both keep the power dialog available while locked.
 //!
 //! A system window (a client connected with `set_system`, the launcher's power dialog) opens in the middle of the
 //! screen at its own size, above every other window, the lock screen included, and keeps focus: while one is open,
@@ -69,11 +68,13 @@ impl Server {
     }
     /// Whether the lock screen is up.
     pub fn locked(&self) -> bool {
-        self.desktop.lock.is_some()
+        self.phone_locked() || self.desktop.lock.is_some()
     }
     /// Locks the screen now.
     pub fn lock(&mut self) {
-        if self.desktop.lock.is_none() {
+        if self.phone_lock_enabled() {
+            self.lock_phone();
+        } else if self.desktop.lock.is_none() {
             self.desktop.lock = Some(Lock::default());
             self.add_damage(self.screen.bounds());
         }

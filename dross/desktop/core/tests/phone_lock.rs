@@ -174,3 +174,23 @@ fn edge_swipe_sends_back_once_and_preserves_a_vertical_app_drag() {
             Message::Input(Input::Pointer { down: true, .. })
         )));
 }
+
+#[test]
+fn a_session_lock_uses_the_configured_phone_credential() {
+    let mut s = Server::new(360, 760).unwrap();
+    s.set_input_service(99, true);
+    let id = app(&mut s, 1);
+    s.enable_phone_lock();
+    s.set_lock_credential(Some(false));
+    s.input(Input::press(Key::Enter, Mods(0)));
+    assert!(!s.locked());
+    s.set_lock_credential(Some(true));
+    s.lock();
+    assert!(s.locked());
+    assert!(s.phone_idle(1).iter().any(|d| d.packet.window == id && d.packet.message == Message::Focus(false)));
+    assert!(s.render().pixels().iter().all(|p| *p == 0));
+    s.input(Input::press(Key::Enter, Mods(0))); // wake
+    s.input(Input::press(Key::Enter, Mods(0))); // enter the passcode
+    enter_pin(&mut s, "654321");
+    assert_eq!(s.take_passcode_attempt(), Some(*b"654321"));
+}
