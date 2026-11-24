@@ -52,6 +52,8 @@ class GaugeGrants(unittest.TestCase):
             self.assertEqual(len(matching(text, 'channel pack-gauge')), 1, label)
             [powerd] = matching(text, 'service powerd ')
             self.assertIn('@pack-gauge=pack-gauge', powerd.split(), label)
+            # Stopped before every restart, so it can put the charge watchdog back (fajita_charge.rs quiesce).
+            self.assertIn('%end-stop=1', powerd.split(), label)
             self.assertEqual(sum(row.split().count('@pack-gauge=pack-gauge') for row in text.splitlines()), 2, label)
             self.assertNotIn('native qcom-gauged', text)
             # The gauge's service starts before powerd asks it anything.

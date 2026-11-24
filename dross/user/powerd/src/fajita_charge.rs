@@ -34,6 +34,7 @@ pub trait Env {
     /// One gauge request (qcom_gauged::{SAMPLE, STATUS, CAPACITY, THERMOMETRY}).
     fn gauge(&mut self, op: u64) -> Result<u64, Error>;
     fn now_ms(&self) -> u64;
+    fn sleep_ms(&mut self, ms: u64);
     fn log(&mut self, line: fmt::Arguments);
 }
 
@@ -57,6 +58,9 @@ const FAULT_WINDOW_MS: u64 = 30 * 60_000;
 const MAX_FAULTS: usize = 3;
 /// PMIC current samples averaged against the TI's one-second average.
 const AVERAGE: usize = 5;
+/// A planned stop's bound for showing both gauges quiet (unwind needs 2.5 s of it).
+const QUIESCE_MS: u64 = 6_000;
+const QUIESCE_POLL_MS: u64 = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
@@ -127,6 +131,7 @@ pub struct Owner<A: Access, E: Env> {
     full: bool,
     started_mah: Option<u16>,
     bad_logged: u64,
+    told_bitten: bool,
 }
 
 fn pack(v: u64) -> External {
@@ -165,6 +170,7 @@ impl<A: Access, E: Env> Owner<A, E> {
             full: false,
             started_mah: None,
             bad_logged: 0,
+            told_bitten: false,
         }
     }
     pub fn phase(&self) -> Phase {
@@ -211,11 +217,38 @@ impl<A: Access, E: Env> Owner<A, E> {
         self.history[..n].iter().sum::<i32>() / n as i32
     }
 
-    /// Before a planned exit (init's stop): zero current. The watchdog stays armed; the next run
-    /// unwinds it once both gauges are quiet.
+    /// Before a planned exit (init's stop, which on the phone also comes before every restart and
+    /// power-off, `%end-stop=1`): zero current, then put the inherited watchdog back once both
+    /// gauges are quiet, within `QUIESCE_MS`. A watchdog left armed would bite while the phone
+    /// restarts and leave the charger disabled until the cable is reconnected. If quiet can't be
+    /// shown in time the watchdog stays armed: the bite then stops charging, as it must.
     pub fn quiesce(&mut self) {
-        if matches!(self.phase, Phase::Charging | Phase::Stopping) {
-            let _ = normal::stop(&mut self.pmic);
+        if matches!(self.phase, Phase::Idle | Phase::Closed) {
+            return;
+        }
+        let r = normal::stop(&mut self.pmic);
+        let mut unwind = Unwind::new();
+        let end = self.env.now_ms() + QUIESCE_MS;
+        loop {
+            let start = self.env.now_ms();
+            let step = match (Sample::take(&mut Raw(&mut self.pmic)), self.sample()) {
+                (Ok(_), Ok(p)) => unwind.step(&mut self.pmic, p, start, self.env.now_ms()),
+                _ => Ok(false),
+            };
+            match step {
+                Ok(true) => {
+                    self.env.log(format_args!("powerd: charging off for the stop (zero={r:?}); watchdog restored"));
+                    self.phase = Phase::Idle;
+                    return;
+                }
+                Ok(false) if self.env.now_ms() < end => self.env.sleep_ms(QUIESCE_POLL_MS),
+                other => {
+                    self.env.log(format_args!(
+                        "powerd: charging zeroed for the stop (zero={r:?}) but not shown quiet ({other:?}); watchdog left armed"
+                    ));
+                    return;
+                }
+            }
         }
     }
 
@@ -371,6 +404,15 @@ impl<A: Access, E: Env> Owner<A, E> {
                 s.gauge.microvolts() / 1000, pmic_ma, s.gauge.percent(),
                 c.state().name(), c.icl_now_ma(), c.icl_cfg_ma()
             ));
+        }
+        if guard == Err(Refusal::ChargePath) && normal::plugged(s) && !self.told_bitten {
+            self.told_bitten = true;
+            self.env.log(format_args!(
+                "powerd: the charger is disabled (a watchdog bite, from an earlier run or boot); charging needs the cable unplugged and plugged in"
+            ));
+        }
+        if !normal::plugged(s) {
+            self.told_bitten = false;
         }
         if now < self.cool_until || guard.is_err() {
             self.good = None;
@@ -539,6 +581,9 @@ impl Env for System {
     }
     fn now_ms(&self) -> u64 {
         dross_rt::sys::clock() / 1_000_000
+    }
+    fn sleep_ms(&mut self, ms: u64) {
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(ms));
     }
     fn log(&mut self, line: fmt::Arguments) {
         dross_rt::println!("{line}");

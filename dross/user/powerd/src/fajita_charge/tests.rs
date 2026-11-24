@@ -24,12 +24,14 @@ struct Pmic {
     burst: u32,
     /// A PMIC voltage offset from the TI's, for a disagreement.
     skew_mv: i32,
+    /// What the TI gauge sees: the current delivered, kept up to date here.
+    ti: Rc<Cell<i32>>,
 }
 fn current_raw(ma: i32) -> i16 {
     (-(ma as i64) * 1_000_000 / 488_281) as i16
 }
 impl Pmic {
-    fn new(clock: Rc<Cell<u64>>) -> Self {
+    fn new(clock: Rc<Cell<u64>>, ti: Rc<Cell<i32>>) -> Self {
         let mut map = HashMap::new();
         for (a, v) in [
             (0x102, 1), (0x103, 2), (0x104, 0x51), (0x105, 0x15),
@@ -41,7 +43,7 @@ impl Pmic {
         ] {
             map.insert(a, v);
         }
-        let mut p = Self { map, writes: Vec::new(), clock, armed_at: None, bitten: false, plugged: true, full: false, burst: 0, skew_mv: 0 };
+        let mut p = Self { map, writes: Vec::new(), clock, armed_at: None, bitten: false, plugged: true, full: false, burst: 0, skew_mv: 0, ti };
         p.settle();
         p
     }
@@ -66,6 +68,7 @@ impl Pmic {
             }
         }
         let ma = self.delivering();
+        self.ti.set(ma);
         self.map.insert(regs::WDOG_STATUS, status);
         self.map.insert(regs::BATTERY_CHARGER_STATUS_4, if ma > 0 { self.get(0x1061) } else { 0 });
         let raw = if self.burst > 0 { current_raw(-104) } else { current_raw(ma) };
@@ -168,6 +171,9 @@ impl Env for Sim {
     fn now_ms(&self) -> u64 {
         self.clock.get()
     }
+    fn sleep_ms(&mut self, ms: u64) {
+        self.clock.set(self.clock.get() + ms);
+    }
     fn log(&mut self, line: fmt::Arguments) {
         self.log.push(std::format!("{line}"));
     }
@@ -175,15 +181,15 @@ impl Env for Sim {
 
 fn owner() -> Owner<Pmic, Sim> {
     let clock = Rc::new(Cell::new(1_000));
-    let sim = Sim { clock: clock.clone(), ma: Rc::new(Cell::new(0)), stored: 1000, fail: 0, decic: 300, log: Vec::new() };
-    Owner::new(Pmic::new(clock), sim)
+    let ma = Rc::new(Cell::new(0));
+    let sim = Sim { clock: clock.clone(), ma: ma.clone(), stored: 1000, fail: 0, decic: 300, log: Vec::new() };
+    Owner::new(Pmic::new(clock, ma), sim)
 }
 /// Run the owner for `ms`, polling as powerd's loop does.
 fn run(o: &mut Owner<Pmic, Sim>, ms: u64) {
     let end = o.env.clock.get() + ms;
     while o.env.clock.get() < end {
-        let ma = o.pmic.delivering();
-        o.env.ma.set(ma);
+        o.pmic.settle();
         o.poll();
         let next = o.next_ms().max(o.env.clock.get() + 50);
         o.env.clock.set(next.min(end));
@@ -339,10 +345,42 @@ fn an_earlier_runs_charge_is_unwound_before_anything_else() {
 }
 
 #[test]
-fn quiesce_zeroes_and_leaves_the_watchdog_armed() {
+fn a_planned_stop_zeroes_and_restores_the_watchdog_so_a_restart_cannot_bite() {
     let mut o = owner();
     charging(&mut o);
+    run(&mut o, 60_000);
+    o.quiesce();
+    assert_eq!((o.pmic.get(0x1061), o.pmic.get(0x1651), o.pmic.get(0x1653)), (0, 0, 0x0f), "{:#?}", o.env.log);
+    // However long the restart takes, nothing bites.
+    o.env.clock.set(o.env.clock.get() + 120_000);
+    o.pmic.settle();
+    assert!(!o.pmic.bitten);
+}
+
+#[test]
+fn a_stop_that_cannot_show_quiet_leaves_the_watchdog_armed() {
+    let mut o = owner();
+    charging(&mut o);
+    o.env.fail = u32::MAX;
     o.quiesce();
     assert_eq!(o.pmic.get(0x1061), 0);
     assert_eq!((o.pmic.get(0x1651), o.pmic.get(0x1653)), (1, 0x83));
+}
+
+#[test]
+fn a_bitten_charger_is_never_started_and_waits_for_a_reconnect() {
+    let mut o = owner();
+    // An earlier boot's bite: watchdog restored since, charger still disabled.
+    o.pmic.bitten = true;
+    o.pmic.settle();
+    run(&mut o, 120_000);
+    assert_eq!(o.phase(), Phase::Idle);
+    assert!(o.pmic.writes.is_empty(), "{:#?}", o.env.log);
+    assert_eq!(logged(&o, "needs the cable unplugged and plugged in"), 1);
+    o.pmic.plug(false);
+    o.pmic.bitten = false;
+    run(&mut o, 2_000);
+    o.pmic.plug(true);
+    run(&mut o, 15_000);
+    assert_eq!(o.phase(), Phase::Charging);
 }

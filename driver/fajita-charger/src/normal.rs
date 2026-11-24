@@ -85,7 +85,18 @@ pub fn check(s: &Summary, p: External, pmic_avg_ma: i32, fcc_raw: u8, armed: boo
     if armed && ((c.wd_cfg, c.wd_timeouts) != (1, 0x83) || c.fcc_raw != fcc_raw) {
         return Err(Refusal::Owner);
     }
+    // Before a start: the charge path enabled. A watchdog bite leaves it disabled (phase 7) until
+    // the cable is unplugged and plugged in (results/cell-2250/zero-86-after-reconnect.log); R11
+    // has no software way out of it and this owner doesn't force-enable the charger.
+    if !armed && bitten(s) {
+        return Err(Refusal::ChargePath);
+    }
     Ok(())
+}
+
+/// The charger disabled, as a watchdog bite leaves it until a cable reconnect.
+pub fn bitten(s: &Summary) -> bool {
+    s.charger.state() == pmi8998_battery::decode::State::NotCharging
 }
 
 /// Start charging from the inherited state: watchdog armed first, then the first step.
