@@ -122,3 +122,52 @@ deadline is not a physical limit or a proposed production timeout.
 Continuous normal-image playback also needs safe DMA retirement or
 retention across client writes and owner replacement. The normal phone
 graph stays on its existing configuration until those gates are met.
+
+### OnePlus 6T with different firmware in the two slots
+
+On A6013 serial `26f89353`, the installed slot selects the bootloader overlay
+and the signed Qualcomm firmware. Read the active slot's `image/adsp.mdt`
+before choosing the build. The `ufsd-adsp-mdt-check` binary takes only a broker
+view of the read-only `block/modem` service and the bootstrap value
+`%boot-slot=$qcom-slot`. Its 7,452-byte digest and the UFS provider's
+`modem_a` or `modem_b` record identify the firmware.
+
+| Firmware | Signed MDT SHA-256 | Stock SDM845 v2.1 DTB SHA-256 |
+| --- | --- | --- |
+| 11.1.2.2 | `8073da8bd40e1031fef87bcd0adfb18f26c62472174d2086a516a2dccdffada2` | `2c01abd059d0a53d87f2438345a554c6b3cb7daf1a4d471a92274f5bea48805b` |
+| 10.3.12 | `74d4c4bca4c16edeafbe3b5d26214a4458aac4c4f11282088165ec2dea4b5704` | `52d7ff0ac89faad5af73924fe97e09fea609914cbb161ebfbdb7d0bbc2a4f5a2` |
+
+To reproduce the 10.3.12 input from the archived OnePlus OTA on Pinkerton,
+run from the repository root. Use the existing physical-console procedure
+above for each output. The finite graph waits for the host to open the USB
+console before the owner starts. Its private Apps/UFS domain holder performs
+no storage I/O.
+
+```sh
+assets="$HOME/dev/dross/results/oneplus-6t"
+trial="$PWD/target/fajita-q-audio"
+mkdir -p "$trial/adsp"
+python3 -I "$assets/firmware/tools/payload_extract.py" \
+  "$assets"/firmware/downloads/ota-10.3.12-global/*.zip "$trial/ota" --only boot,dtbo,modem
+python3 -I "$assets/port-20261112/firmware-diff/split.py" \
+  "$trial/ota/boot.img" "$trial/ota/dtbo.img" "$trial/dts"
+mcopy -i "$trial/ota/modem.img" '::/image/adsp.*' "$trial/adsp"
+for mode in normal owner-loss; do
+  set --
+  if [ "$mode" = owner-loss ]; then set -- --owner-loss; fi
+  python3 dross/user/qcom-audiod/build-check.py \
+    --stock-dtb "$trial/dts/appended-01.dtb" \
+    --mainline-dtb "$assets/port-20261112/inputs/mainline-fajita-v6.12.dtb" \
+    --firmware "$trial/adsp" --out "$trial/$mode" "$@"
+  python3 dross/phone/abl_sim.py "$trial/$mode/dross-fajita.img" "$trial/$mode/abl"
+done
+```
+
+The loader simulation checks image layout. On physical 10.3.12, ABL hands
+the kernel stock entry 21 with board cells 8, 0, 18801, 41. PAS admission
+requires the Fajita speaker topology, the Q carveouts, and the signed Q MDT.
+Mixed-release and mismatched-board refusals happen before the first secure
+firmware call. Preserve the USB receipt and confirm the installed system
+returns on the same slot after each RAM boot. The GPIO readbacks verify
+digital reset state. Continuous electrical and speaker-output measurements
+require the probe procedure above.
