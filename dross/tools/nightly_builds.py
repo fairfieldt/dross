@@ -13,8 +13,10 @@ branch's own. Targets build one after another; a build already running in a targ
 
 For each target it records pass or fail, the commit, the duration, its log and the builder's build directory in
 ~/.local/state/dross/nightly/results.jsonl, with the night's logs and summary in runs/STAMP/. When a target that passed
-on its last check fails, it tells the user: a line in NOTIFY.md, a macOS notification, and a webb3 message
-(message_user through webb3-daemon's MCP server; the summary records whether webb3 took it). Builds use their own
+on its last check fails, it tells the user: a line in NOTIFY.md and a macOS notification on pinkerton. It also offers
+webb3 the message (message_user through webb3-daemon's MCP server), but webb3 takes messages only from an agent's task
+and refuses this job ("couldn't tell which task is calling", 2026-11-23); the summary records its answer, so an agent
+reading NOTIFY.md or the summary is what puts a broken build in the user's inbox. Builds use their own
 platform state (DROSS_PLATFORM_STATE), so `cargo xtask run TARGET` keeps running your last build, not the night's.
 Of the night's own builds, the last two per target keep their images; older ones keep only their logs and records."""
 import argparse

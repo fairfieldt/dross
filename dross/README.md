@@ -197,7 +197,8 @@ python3 tools/nightly_builds.py uninstall
 
 Results are in `~/.local/state/dross/nightly/`: `results.jsonl` (target, pass or fail, commit, minutes, log, build
 directory) and `runs/STAMP/` (each target's log, `summary.md`). When a target that passed on its last check fails, the
-check says so in `NOTIFY.md`, as a macOS notification on pinkerton, and as a webb3 message. Its builds keep their own
+check says so in `NOTIFY.md` and as a macOS notification on pinkerton. webb3 takes messages only from an agent's task,
+so the job can't reach the inbox itself: an agent reading `NOTIFY.md` passes it on. Its builds keep their own
 platform state, so `cargo xtask run` still boots your last build; of its own builds, the last two per target keep
 their images and older ones only their logs.
 
