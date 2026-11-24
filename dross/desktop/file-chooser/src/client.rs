@@ -1,7 +1,7 @@
 //! An app's side of the picker: its `picker` channel, one request at a time. `send` asks and returns at once, so a
 //! program with a window of its own goes on drawing it; `answer` takes the reply when it comes. `open` and `save` do
 //! both for a program that can wait.
-use crate::{CANCELED, OK, OPEN, Reply, Request, SAVE};
+use crate::{CANCEL, CANCELED, OK, OPEN, Reply, Request, SAVE};
 use alloc::{string::String, vec::Vec};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, owned::OwnedHandle, sys};
 
@@ -19,6 +19,7 @@ pub struct Picker {
     next: u64,
     /// The request waiting for its reply.
     asked: Option<u64>,
+    cancel_sent: bool,
 }
 
 impl Picker {
@@ -29,7 +30,7 @@ impl Picker {
     }
 
     pub fn new(channel: OwnedHandle) -> Self {
-        Self { channel, next: sys::clock().max(1), asked: None }
+        Self { channel, next: sys::clock().max(1), asked: None, cancel_sent: false }
     }
 
     /// The channel, to wait on with the program's other handles.
@@ -58,6 +59,18 @@ impl Picker {
             return Err(error);
         }
         self.asked = Some(id);
+        self.cancel_sent = false;
+        Ok(())
+    }
+
+    /// Close only this client's pending chooser. Keep draining its reply: a
+    /// selection may already be in flight and still owns its returned File.
+    pub fn cancel(&mut self) -> Result<(), Error> {
+        let Some(id) = self.asked else { return Ok(()) };
+        if self.cancel_sent { return Ok(()); }
+        let request = Request { op: CANCEL, id, extensions: Vec::new(), name: String::new() };
+        sys::channel_write(self.channel.as_handle().as_raw(), &request.encode(), &[])?;
+        self.cancel_sent = true;
         Ok(())
     }
 

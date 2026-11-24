@@ -1,0 +1,162 @@
+--- a/AK/Platform.h
++++ b/AK/Platform.h
+@@ -77,6 +77,10 @@
+ #    define AK_LIBC_GLIBC_PREREQ(maj, min) __GLIBC_PREREQ((maj), (min))
+ #else
+ #    define AK_LIBC_GLIBC_PREREQ(maj, min) 0
++#endif
++
++#if defined(__dross__)
++#    define AK_OS_DROSS
+ #endif
+ 
+ #if defined(__serenity__)
+@@ -153,7 +157,7 @@
+ // Reads a thread-local variable straight from the thread pointer instead of through __tls_get_addr(). It is for hot
+ // variables of libraries that a program links, since a library that dlopen() loads later has no room for them: Android
+ // loads all of its code that way.
+-#if defined(__ELF__) && !defined(AK_OS_ANDROID)
++#if defined(__ELF__) && !defined(AK_OS_ANDROID) && !defined(AK_OS_DROSS)
+ #    define AK_TLS_INITIAL_EXEC __attribute__((tls_model("initial-exec")))
+ #else
+ #    define AK_TLS_INITIAL_EXEC
+--- a/AK/kmalloc.cpp
++++ b/AK/kmalloc.cpp
+@@ -12,7 +12,7 @@
+ #include <AK/StdLibExtras.h>
+ #include <AK/kmalloc.h>
+ 
+-#if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__) || defined(HAS_THREAD_SANITIZER)
++#if defined(AK_OS_DROSS) || __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__) || defined(HAS_THREAD_SANITIZER)
+ // LeakSanitizer does not reliably trace references stored in mimalloc-managed
+ // AK containers, and ThreadSanitizer cannot see memory being freed on one thread
+ // and reused on another inside mimalloc, so sanitizer builds fall back to the
+--- a/AK/Random.cpp
++++ b/AK/Random.cpp
+@@ -9,6 +9,10 @@
+ #include <AK/Platform.h>
+ #include <AK/Random.h>
+ #include <AK/String.h>
++
++#if defined(AK_OS_DROSS)
++#    include <dross/native_vm.h>
++#endif
+ 
+ #if defined(AK_OS_LINUX)
+ #    include <sys/random.h>
+@@ -22,7 +26,10 @@
+ {
+     // We shouldn't use OpenSSL's RAND_bytes function here, because we want to avoid adding dependencies to AK.
+     // Therefore, we will use the best platform-specific CSPRNG.
+-#if defined(AK_OS_SERENITY) || defined(AK_OS_ANDROID) || defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU) || AK_LIBC_GLIBC_PREREQ(2, 36)
++#if defined(AK_OS_DROSS)
++    if (dross_random_bytes(buf, size) != 0)
++        return Error::from_errno(errno);
++#elif defined(AK_OS_SERENITY) || defined(AK_OS_ANDROID) || defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU) || AK_LIBC_GLIBC_PREREQ(2, 36)
+     // This target also covers MacOS and iOS and they both seem to support arc4random_buf
+     arc4random_buf(buf, size);
+ #elif defined(AK_OS_LINUX)
+--- a/AK/StackInfo.cpp
++++ b/AK/StackInfo.cpp
+@@ -10,7 +10,9 @@
+ #include <stdio.h>
+ #include <string.h>
+ 
+-#ifdef AK_OS_SERENITY
++#ifdef AK_OS_DROSS
++#    include <dross/native_vm.h>
++#elif defined(AK_OS_SERENITY)
+ #    include <serenity.h>
+ #elif defined(AK_OS_LINUX) || defined(AK_LIBC_GLIBC) || defined(AK_OS_MACOS) || defined(AK_OS_IOS) || defined(AK_OS_NETBSD) || defined(AK_OS_SOLARIS) || defined(AK_OS_HAIKU)
+ #    include <pthread.h>
+@@ -41,7 +43,13 @@
+         return;
+     }
+ 
+-#ifdef AK_OS_SERENITY
++#ifdef AK_OS_DROSS
++    void* low = nullptr;
++    void* high = nullptr;
++    VERIFY(dross_thread_stack_bounds(&low, &high) == 0);
++    m_base = reinterpret_cast<FlatPtr>(low);
++    m_size = reinterpret_cast<FlatPtr>(high) - m_base;
++#elif defined(AK_OS_SERENITY)
+     if (get_stack_bounds(&m_base, &m_size) < 0) {
+         perror("get_stack_bounds");
+         VERIFY_NOT_REACHED();
+--- a/AK/ThreadID.cpp
++++ b/AK/ThreadID.cpp
+@@ -20,7 +20,9 @@
+ 
+ static u64 query_current_thread_id()
+ {
+-#if defined(AK_OS_LINUX)
++#if defined(AK_OS_DROSS)
++    return static_cast<u64>(pthread_self());
++#elif defined(AK_OS_LINUX)
+     return static_cast<u64>(gettid());
+ #elif defined(AK_OS_WINDOWS)
+     return GetCurrentThreadId();
+--- a/AK/MutexPOSIX.cpp
++++ b/AK/MutexPOSIX.cpp
+@@ -81,8 +81,12 @@
+     } else {
+         pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK);
+     }
++#ifdef AK_OS_DROSS
++    static_assert(!IsSame<InterprocessPolicy, PolicyInterprocess>, "Dross does not support process-shared pthread mutexes");
++#else
+     if constexpr (IsSame<InterprocessPolicy, PolicyInterprocess>)
+         pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
++#endif
+     int result = pthread_mutex_init(mutex_ptr, &attr);
+     if (result != 0) {
+         warnln("pthread_mutex_init failed with: {}", Error::from_errno(result));
+@@ -93,7 +97,9 @@
+ 
+ template class MutexBase<PolicyNonRecursive, PolicyIntraprocess>;
+ template class MutexBase<PolicyRecursive, PolicyIntraprocess>;
++#ifndef AK_OS_DROSS
+ template class MutexBase<PolicyNonRecursive, PolicyInterprocess>;
+ template class MutexBase<PolicyRecursive, PolicyInterprocess>;
++#endif
+ 
+ }
+--- a/AK/Format.cpp
++++ b/AK/Format.cpp
+@@ -1163,11 +1163,13 @@
+             auto thread_id = ThreadID::current();
+ 
+             if (thread_id.is_valid() && thread_id != s_main_thread_id) {
++#ifndef AK_OS_DROSS
+                 char thread_name[16];
+                 auto thread_name_result = pthread_getname_np(pthread_self(), thread_name, sizeof(thread_name));
+                 if (thread_name_result == 0 && strlen(thread_name) > 0)
+                     builder.appendff(" {}", thread_name);
+                 else
++#endif
+                     builder.append(" Thread"sv);
+                 builder.appendff("({})", thread_id);
+             }
+@@ -1187,6 +1189,8 @@
+ 
+ #ifdef AK_OS_ANDROID
+     __android_log_write(ANDROID_LOG_DEBUG, s_log_tag_name, string.characters_without_null_termination());
++#elif defined(AK_OS_DROSS)
++    [[maybe_unused]] auto rc = fwrite(string.characters_without_null_termination(), 1, string.length(), stderr);
+ #elif defined(AK_OS_WINDOWS)
+     [[maybe_unused]] auto rc = _write(_fileno(stderr), string.characters_without_null_termination(), string.length());
+ #else
+--- a/AK/Assertions.cpp
++++ b/AK/Assertions.cpp
+@@ -264,7 +264,9 @@
+ 
+ bool ak_colorize_output(void)
+ {
+-#if defined(AK_OS_SERENITY) || defined(AK_OS_ANDROID)
++#if defined(AK_OS_DROSS)
++    return false;
++#elif defined(AK_OS_SERENITY) || defined(AK_OS_ANDROID)
+     return true;
+ #elif defined(AK_OS_WINDOWS)
+     HANDLE hStdErr = GetStdHandle(STD_ERROR_HANDLE);

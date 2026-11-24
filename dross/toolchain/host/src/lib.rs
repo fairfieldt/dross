@@ -36,6 +36,12 @@ pub fn add_picked(
 pub fn has_wall_clock() -> bool {
     BOOT_EPOCH.load(core::sync::atomic::Ordering::Acquire) != 0
 }
+/// Current addressed links of the explicitly delegated native network service.
+/// Missing network authority fails; this never discovers an ambient service.
+pub fn network_links(deadline: dross_rt::deadline::Deadline)
+    -> Result<dross_rt::protocol::network::Links, dross_rt::protocol::network::NetworkError> {
+    network::links(deadline)
+}
 pub fn has_network() -> bool {
     network::available()
 }

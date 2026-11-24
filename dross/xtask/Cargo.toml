@@ -7,5 +7,6 @@ description = "cargo xtask: builds dross images for each platform (README.md, Bu
 publish = false
 
 [dependencies]
+fatfs = { git = "https://github.com/rafalh/rust-fatfs", rev = "4eccb50d011146fbed20e133d33b22f3c27292e7", default-features = false, features = ["std", "alloc"] }
 serde_json = "1"
 sha2 = "0.10"

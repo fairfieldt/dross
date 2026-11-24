@@ -25,6 +25,23 @@ pub struct PerCpu {
 }
 static CPUS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static DATA_CACHE_LINE_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
+static INSTRUCTION_FEATURES: AtomicU64 = AtomicU64::new(u64::MAX);
+fn decode_instruction_features(pfr0: u64, isar0: u64) -> u64 {
+    use dross_abi::cpu_features::aarch64::{NEON, LSE, RDM};
+    // Arm ID_AA64PFR0_EL1.AdvSIMD and ID_AA64ISAR0_EL1.Atomic/RDM.
+    // Reject reserved encodings instead of advertising unrecognized features.
+    let neon = matches!((pfr0 >> 20) & 15, 0 | 1);
+    let lse = matches!((isar0 >> 20) & 15, 2 | 3);
+    let rdm = (isar0 >> 28) & 15 == 1;
+    if !neon { return if lse { LSE } else { 0 }; }
+    NEON | if lse { LSE } else { 0 } | if rdm { RDM } else { 0 }
+}
+/// All boot CPUs enter before user processes start. Cache only the intersection
+/// so optional instructions remain valid when a thread migrates between cores.
+pub fn instruction_features() -> u64 {
+    let features = INSTRUCTION_FEATURES.load(Ordering::Acquire);
+    if features == u64::MAX { 0 } else { features }
+}
 fn data_cache_line(ctr: u64) -> u64 { 4 << ((ctr >> 16) & 15) }
 /// All boot CPUs enter before device capabilities are issued. Retain the
 /// smallest line even if a core later goes idle; owner threads can migrate.
@@ -120,6 +137,12 @@ pub fn discard(cpu: &'static mut PerCpu) {
 }
 /// Sets up this CPU, running on its block's stack, with that block. Others find it once it's published.
 pub fn enter(cpu: &PerCpu) {
+    let (pfr0, isar0): (u64, u64);
+    unsafe {
+        asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack, preserves_flags));
+        asm!("mrs {}, id_aa64isar0_el1", out(reg) isar0, options(nomem, nostack, preserves_flags));
+    }
+    INSTRUCTION_FEATURES.fetch_and(decode_instruction_features(pfr0, isar0), Ordering::AcqRel);
     let ctr:u64;
     // SAFETY: fixed architectural read on the CPU being admitted. No controls
     // change; publication below follows this system-minimum update.
@@ -148,6 +171,12 @@ pub fn enter(cpu: &PerCpu) {
 }
 #[cfg(feature="audit-test")]
 pub fn audit_data_cache_lines() {
+    use dross_abi::cpu_features::aarch64::{NEON, LSE, RDM};
+    assert_eq!(decode_instruction_features(0, 0), NEON);
+    assert_eq!(decode_instruction_features(15 << 20, 0), 0);
+    assert_eq!(decode_instruction_features(1 << 20, (2 << 20) | (1 << 28)), NEON | LSE | RDM);
+    assert_eq!(decode_instruction_features(0, (1 << 20) | (15 << 28)), NEON);
+    assert_eq!(decode_instruction_features(15 << 20, (3 << 20) | (1 << 28)), LSE);
     for (encoding,bytes) in [(0,4),(4,64),(5,128),(15,131072)] {
         assert_eq!(data_cache_line(encoding<<16),bytes);
         assert_eq!(data_cache_line((u64::MAX&!(15<<16))|(encoding<<16)),bytes);

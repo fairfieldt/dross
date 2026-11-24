@@ -1,0 +1,116 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Ladybird VM</title>
+<style>
+    html, body { margin: 0; background: #123456 }
+    button, input, a {
+        position: absolute;
+        box-sizing: border-box;
+        border: 0;
+        width: 160px;
+        height: 50px;
+        left: 40px;
+    }
+    button { top: 40px; background: #cc4422 }
+    input { top: 120px; background: #ddbbee }
+    a { top: 200px; background: #eecc22 }
+    #clipboard { top: 280px; background: #734d91; display: none }
+    #clipboard-paste { top: 360px; background: #8bb7d3; display: none }
+</style>
+<button onclick="paint('#22aa55')">Change color</button>
+<input aria-label="Text" oninput="paint('#9a3344')"
+       onkeyup="paint(this.value === 'a' ? '#2255aa' : '#9a3344')">
+<a href="about:blank">Next page</a>
+<button id="clipboard" onclick="checkClipboard()">Check clipboard</button>
+<input id="clipboard-paste" aria-label="Clipboard text"
+       oninput="if (this.value === 'Native clipboard α') paint('#53974a')">
+<script>
+    function paint(color) {
+        document.body.style.background = color;
+        document.documentElement.style.background = color;
+    }
+
+    function require(value, message) {
+        if (!value) throw new Error(message);
+    }
+
+    function item(type, text) {
+        return new ClipboardItem({ [type]: new Blob([text], { type }) });
+    }
+
+    async function rejected(operation, expected) {
+        try {
+            await operation();
+        } catch (error) {
+            require(error.name === expected, error.name);
+            return;
+        }
+        throw new Error('Unsupported write succeeded');
+    }
+
+    async function rejects(items, expected = 'NotSupportedError') {
+        await rejected(() => navigator.clipboard.write(items), expected);
+    }
+
+    let clipboardStep = 0;
+    const clipboardColors = ['#386953', '#3a6b55', '#3c6d57', '#3e6f59', '#40715b'];
+
+    async function checkClipboard() {
+        try {
+            if (clipboardStep === 0) {
+                require(ClipboardItem.supports('text/plain'), 'Plain text missing');
+                for (const type of ['text/html', 'image/png', 'web text/plain']) {
+                    require(!ClipboardItem.supports(type), 'Unsupported type advertised');
+                }
+                await navigator.clipboard.writeText('Native clipboard α');
+                await navigator.clipboard.write([item('text/plain', 'Native clipboard α')]);
+                await rejects([item('text/html', '<b>rejected</b>')]);
+                await rejects([item('image/png', 'rejected')]);
+                await rejects([new ClipboardItem({
+                    'web text/plain': new Blob(['rejected'], { type: 'text/plain' }),
+                })]);
+                await rejects([new ClipboardItem({
+                    'text/plain': new Blob(['must not replace'], { type: 'text/plain' }),
+                    'text/html': new Blob(['<b>rejected</b>'], { type: 'text/html' }),
+                })]);
+                await rejects([
+                    item('text/plain', 'must not replace'),
+                    item('text/html', '<b>rejected</b>'),
+                ]);
+                await rejects([
+                    item('text/plain', 'first must not replace'),
+                    item('text/plain', 'second must not replace'),
+                ]);
+                await rejects([
+                    item('text/plain', 'first must not replace'),
+                    new ClipboardItem({
+                        'text/plain': new Blob(['rejected'], { type: 'text/html' }),
+                    }),
+                ]);
+                await rejects([new ClipboardItem({
+                    'text/plain': new Blob(['rejected'], { type: 'text/html' }),
+                })]);
+            } else if (clipboardStep === 1) {
+                await rejected(() => navigator.clipboard.writeText('x'.repeat(1024 * 1024 + 1)), 'QuotaExceededError');
+            } else if (clipboardStep === 2) {
+                // The UTF-16 length fits, but its UTF-8 representation exceeds 1 MiB.
+                await rejected(() => navigator.clipboard.writeText('α'.repeat(512 * 1024 + 1)), 'QuotaExceededError');
+            } else if (clipboardStep === 3) {
+                await rejects([item('text/plain', 'x'.repeat(1024 * 1024 + 1))], 'QuotaExceededError');
+            } else if (clipboardStep === 4) {
+                await rejects([new ClipboardItem({
+                    'text/plain': new Blob([new Uint8Array([0xc3, 0x28])], { type: 'text/plain' }),
+                })], 'DataError');
+            }
+            paint(clipboardColors[clipboardStep++]);
+        } catch (error) {
+            document.title = 'Clipboard failure: ' + error.name + ' ' + error.message;
+            paint('#cc1133');
+        }
+    }
+
+    if (isSecureContext && navigator.clipboard) {
+        document.getElementById('clipboard').style.display = 'block';
+        document.getElementById('clipboard-paste').style.display = 'block';
+    }
+</script>

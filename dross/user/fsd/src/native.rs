@@ -716,15 +716,35 @@ impl Objects {
                 info.extend_from_slice(path.as_bytes());
                 done(mount_op(&info, readonly, mapped)?)
             }
-            directory_ops::CREATE_DIRECTORY => {
+            schema::FILES_SPACE => {
+                // Resolve under the pinned root before revealing metadata. The
+                // service owns one mounted volume; capacity grants no access
+                // to any other directory or file on that volume.
+                let (_, mode) = self.directories[at].resolve(request)?;
+                mode.ok_or(code::NOT_FOUND)?;
+                let mut stats = [0u64; 5];
+                super::check(unsafe { lwext4::oscar_statfs(stats.as_mut_ptr()) }).map_err(wire_code)?;
+                let total = stats[0].checked_mul(stats[4]).ok_or(code::LIMIT)?;
+                let free = stats[1].checked_mul(stats[4]).ok_or(code::LIMIT)?;
+                if stats[4] == 0 || free > total { return Err(code::FAILED); }
+                let mut bytes = total.to_le_bytes().to_vec();
+                bytes.extend_from_slice(&free.to_le_bytes());
+                done(bytes)
+            }
+            directory_ops::CREATE_DIRECTORY | schema::FILES_CREATE_DIRECTORY_MODE => {
                 let dir = &self.directories[at];
                 dir.require_writable()?;
-                let (path, mode) = dir.resolve(request)?;
+                let (permissions, path) = if ordinal == schema::FILES_CREATE_DIRECTORY_MODE {
+                    let permissions = u32_at(request, 0)?;
+                    if permissions & !0o777 != 0 { return Err(code::INVALID); }
+                    (permissions, request.get(4..).ok_or(code::INVALID)?)
+                } else { (0o755, request) };
+                let (path, mode) = dir.resolve(path)?;
                 if mode.is_some() {
                     return Err(code::EXISTS);
                 }
                 let mut create = 3u32.to_le_bytes().to_vec();
-                create.extend_from_slice(&(S_IFDIR | 0o755).to_le_bytes());
+                create.extend_from_slice(&(S_IFDIR | permissions).to_le_bytes());
                 create.extend_from_slice(&[0; 8]);
                 create.extend_from_slice(path.as_bytes());
                 done(mount_op(&create, readonly, mapped)?)
@@ -1125,6 +1145,7 @@ impl Objects {
                                 | directory_ops::SYNC
                                 | schema::FILES_LINK_INFO
                                 | schema::FILES_READ_LINK
+                                | schema::FILES_SPACE
                         ) {
                             changed();
                         }
@@ -1179,6 +1200,21 @@ impl Objects {
                                 if ordinal != schema::FILE_OPEN_STREAM =>
                             {
                                 writable
+                            }
+                            FileConnection::Stream { access, .. }
+                                if matches!(ordinal,
+                                    file_ops::READ | file_ops::WRITE | file_ops::APPEND
+                                    | file_ops::INFO | file_ops::TRUNCATE | file_ops::SYNC
+                                    | file_ops::SET_PERMISSIONS | schema::FILE_SET_TIMES) =>
+                            {
+                                // A stream is still a file capability. Metadata and
+                                // positional I/O leave its shared sequential cursor
+                                // unchanged, and must honor this endpoint's attenuated
+                                // access rather than the backing open owner's access.
+                                if ordinal == file_ops::READ && access & open_flags::READ == 0 {
+                                    return reply(channel, schema::PROTOCOL_FILE, ordinal, id, Err(code::DENIED));
+                                }
+                                access & open_flags::WRITE != 0
                             }
                             connection => {
                                 let deadline = Deadline::at_monotonic_ns(

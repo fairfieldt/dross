@@ -441,16 +441,21 @@ pub fn spawn_owned(
     arg: u64,
     size: u64,
 ) -> Result<Arc<Thread>, Error> {
-    if (cpu_index != ANY_CPU && cpu::get(cpu_index as usize).is_none()) || size < 4096 || size > 16 << 20 || size % 4096 != 0
+    if (cpu_index != ANY_CPU && cpu::get(cpu_index as usize).is_none()) || size < 4096 || size > 64 << 20 || size % 4096 != 0
     {
         return Err(Error::InvalidArgs);
     }
-    let memory = Arc::new(crate::memory::Memory::anonymous_in(
+    // Language runtimes reserve large stacks for deeply nested documents. Keep
+    // their backing demand-zero, charged on first touch, and owned by the same
+    // thread-stack reaper as eagerly allocated smaller stacks.
+    let memory = Arc::new(if size > 16 << 20 {
+        crate::memory::Memory::anonymous_paged_in(size, process.account.clone())?
+    } else { crate::memory::Memory::anonymous_in(
         size,
         false,
         false,
         process.account.clone(),
-    )?);
+    )? });
     let base = process.aspace.map(
         memory.clone(),
         0,

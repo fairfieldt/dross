@@ -136,12 +136,12 @@ fn known(protocol: u32, op: u32) -> bool {
     match protocol {
         PROTOCOL_NETWORK => op <= 4,
         PROTOCOL_TCP_STREAM => (1..=13).contains(&op),
-        PROTOCOL_TCP_LISTENER => [1, 4, 5, 6, 7, TCP_LISTENER_TAKE_ERROR].contains(&op),
+        PROTOCOL_TCP_LISTENER => [1, 4, 5, 6, 7, TCP_LISTENER_CLOSE, TCP_LISTENER_TAKE_ERROR].contains(&op),
         PROTOCOL_DATAGRAM_SOCKET => {
             (1..=7).contains(&op)
                 || matches!(
                     op,
-                    DATAGRAM_SOCKET_TAKE_ERROR | DATAGRAM_SOCKET_GET_TTL | DATAGRAM_SOCKET_SET_TTL | DATAGRAM_SOCKET_GET_OPTION | DATAGRAM_SOCKET_SET_OPTION
+                    DATAGRAM_SOCKET_TAKE_ERROR | DATAGRAM_SOCKET_GET_TTL | DATAGRAM_SOCKET_SET_TTL | DATAGRAM_SOCKET_GET_OPTION | DATAGRAM_SOCKET_SET_OPTION | DATAGRAM_SOCKET_MEMBERSHIP_V4
                 )
         }
         _ => false,
@@ -284,11 +284,13 @@ fn factory(d: &mut Daemon, f: &mut Factory, m: Message) {
             }
         } else if h.ordinal == NETWORK_LISTEN {
             d.engine
-                .bind_ip(socket, ep)
+                .set_tcp_option(socket, 6, u32at(b, 44))
+                .and_then(|()| d.engine.bind_ip(socket, ep))
                 .and_then(|()| d.engine.listen(socket, u32at(b, 40) as usize))
                 .map(|()| false)
         } else {
-            d.engine.udp_bind(socket, ep).map(|()| false)
+            d.engine.udp_reuse_address(socket, u32at(b, 36) != 0)
+                .and_then(|()| d.engine.udp_bind(socket, ep)).map(|()| false)
         };
         let connecting = match setup {
             Ok(c) => c,
@@ -476,13 +478,13 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, mut m: Message) {
         let need = if matches!(c.role, Role::Datagram { .. }) {
             match h.ordinal {
                 1 | DATAGRAM_SOCKET_SET_TTL | DATAGRAM_SOCKET_SET_OPTION => 1,
-                2 | 3 => 2,
+                2 | 3 | DATAGRAM_SOCKET_MEMBERSHIP_V4 => 2,
                 4 | DATAGRAM_SOCKET_TAKE_ERROR | DATAGRAM_SOCKET_GET_TTL | DATAGRAM_SOCKET_GET_OPTION => 8,
                 _ => 4,
             }
         } else if listener {
             match h.ordinal {
-                1 => 1,
+                1 | TCP_LISTENER_CLOSE => 1,
                 4 | TCP_LISTENER_TAKE_ERROR => 4,
                 _ => 2,
             }
@@ -506,7 +508,7 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, mut m: Message) {
         if matches!(c.role, Role::Datagram { .. })
             && matches!(
                 h.ordinal,
-                1 | 2 | 3 | DATAGRAM_SOCKET_GET_TTL | DATAGRAM_SOCKET_SET_TTL | DATAGRAM_SOCKET_GET_OPTION | DATAGRAM_SOCKET_SET_OPTION
+                1 | 2 | 3 | DATAGRAM_SOCKET_GET_TTL | DATAGRAM_SOCKET_SET_TTL | DATAGRAM_SOCKET_GET_OPTION | DATAGRAM_SOCKET_SET_OPTION | DATAGRAM_SOCKET_MEMBERSHIP_V4
             )
         {
             return datagram(d, c, &m, h);
@@ -648,6 +650,16 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, mut m: Message) {
                 out.bytes_mut()[36..40].copy_from_slice(&(count as u32).to_le_bytes());
                 Ok(out)
             }
+            TCP_LISTENER_CLOSE if listener => {
+                let out = reply(h, 4, 0).map_err(|_| STATUS_LIMIT)?;
+                if c.engine_alive {
+                    d.engine.close(c.socket).map_err(status)?;
+                    c.engine_alive = false;
+                }
+                c.observer.take();
+                c.retire_after_reply = true;
+                Ok(out)
+            }
             TCP_STREAM_SHUTDOWN_SEND | TCP_STREAM_SHUTDOWN_RECEIVE => {
                 let out = reply(h, 4, 0).map_err(|_| STATUS_LIMIT)?;
                 if !c.engine_alive {
@@ -691,6 +703,11 @@ fn datagram(d: &mut Daemon, c: &mut Connection, m: &Message, h: Header) -> Resul
     use dross_rt::protocol::datagram as udp;
     let request = udp::decode_request(m.bytes(), m.handle_count()).map_err(|_| STATUS_MALFORMED)?;
     match request.operation {
+        udp::Operation::MembershipV4 { group, interface, join } => {
+            let out = reply(h, 4, 0).map_err(|_| STATUS_LIMIT)?;
+            d.engine.udp_membership_v4(c.socket, group, interface, join).map_err(status)?;
+            Ok(out)
+        }
         udp::Operation::Ipv4Option(option, set) => {
             let mut out = reply(h, 8, 0).map_err(|_| STATUS_LIMIT)?;
             let value = match option {

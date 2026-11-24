@@ -13,7 +13,7 @@ unsafe extern "C" {
         end: u64,
         out: *mut usize,
     ) -> i32;
-    fn dross_host_tcp_listen(address: *const u8, out: *mut usize) -> i32;
+    fn dross_host_tcp_listen_reuse(address: *const u8, reuse: bool, out: *mut usize) -> i32;
     fn dross_host_tcp_close(id: usize);
     fn dross_host_tcp_listener_close(id: usize);
     fn dross_host_tcp_accept(
@@ -303,10 +303,13 @@ impl TcpListener {
         self.0.options().nonblocking
     }
     pub fn bind<A: ToSocketAddrs>(address: A) -> io::Result<Self> {
+        Self::bind_with_reuse(address, false)
+    }
+    pub fn bind_with_reuse<A: ToSocketAddrs>(address: A, reuse: bool) -> io::Result<Self> {
         super::super::each_addr(address, |address| {
             let address = encode(address)?;
             let mut id = 0;
-            result(unsafe { dross_host_tcp_listen(address.as_ptr(), &mut id) })?;
+            result(unsafe { dross_host_tcp_listen_reuse(address.as_ptr(), reuse, &mut id) })?;
             Ok(Self(Description::new(id, true)))
         })
     }

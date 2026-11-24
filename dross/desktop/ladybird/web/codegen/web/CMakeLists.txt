@@ -1,0 +1,7 @@
+set(CMAKE_CURRENT_SOURCE_DIR "${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb")
+add_library(LibWeb OBJECT EXCLUDE_FROM_ALL "${DROSS_WEB_CODEGEN}/dummy.cpp")
+set_target_properties(LibWeb PROPERTIES LADYBIRD_EXPORT_MACRO WEB_API)
+generate_css_implementation()
+generate_html_implementation()
+generate_picture_in_picture_implementation()
+generate_js_bindings(LibWeb)

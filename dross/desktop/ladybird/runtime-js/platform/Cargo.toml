@@ -1,0 +1,9 @@
+[package]
+name = "ladybird-dross-platform"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[dependencies]
+dross-rt = { path = "../../../../user/rt", default-features = false, features = ["hosted"] }
+getrandom = "=0.4.2"
+[workspace]

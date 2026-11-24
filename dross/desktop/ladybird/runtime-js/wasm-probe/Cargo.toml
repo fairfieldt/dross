@@ -1,0 +1,14 @@
+[package]
+name = "ladybird-wasm-probe"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+[workspace]
+[dependencies]
+libwasm_engine = { path = "../../target/runtime-js/source/Libraries/LibWasm/Engine" }
+dross-c-runtime = { path = "../../../../toolchain/c-runtime" }
+dross-host = { path = "../../../../toolchain/host" }
+[profile.release]
+panic = "abort"
+[profile.release.package.flapc]
+opt-level = 3

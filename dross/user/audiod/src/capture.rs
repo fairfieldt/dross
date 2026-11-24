@@ -482,6 +482,10 @@ pub mod client {
     pub fn state(endpoint: Handle, deadline: u64) -> Result<u16, Error> {
         Ok(call(endpoint, CAPTURE_STATE, 0, deadline)?.0.capturing)
     }
+    /// Device format and current state without enabling capture.
+    pub fn information(endpoint: Handle, deadline: u64) -> Result<Reply, Error> {
+        Ok(call(endpoint, CAPTURE_STATE, 0, deadline)?.0)
+    }
     /// As `state`, returning when the count differs from `seen` or at `deadline`.
     pub fn watch(endpoint: Handle, seen: u16, deadline: u64) -> Result<u16, Error> {
         Ok(call(endpoint, CAPTURE_WATCH, (seen as u32).min(MAX_SESSIONS as u32), deadline)?.0.capturing)

@@ -1,0 +1,21 @@
+[package]
+name = "ladybird-js-evaluator"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+[workspace]
+[dependencies]
+ak = { path = "../../target/runtime-js/source/AK/Rust" }
+libjs_rust = { path = "../../target/runtime-js/source/Libraries/LibJS/Rust", default-features = false }
+libgc_rust = { path = "../../target/runtime-js/source/Libraries/LibGC/Rust" }
+libunicode_rust = { path = "../../target/runtime-js/source/Libraries/LibUnicode/Rust" }
+libtextcodec_rust = { path = "../../target/runtime-js/source/Libraries/LibTextCodec/Rust" }
+ladybird-native-core = { path = "../../gc/platform" }
+dross-c-runtime = { path = "../../../../toolchain/c-runtime" }
+dross-host = { path = "../../../../toolchain/host" }
+[target.'cfg(not(target_arch = "riscv64"))'.dependencies]
+libjs_rust = { path = "../../target/runtime-js/source/Libraries/LibJS/Rust", default-features = false, features = ["jit"] }
+[profile.release]
+panic = "abort"
+[profile.release.package.flapc]
+opt-level = 3

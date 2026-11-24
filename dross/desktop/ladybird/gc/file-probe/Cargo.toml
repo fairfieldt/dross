@@ -1,0 +1,12 @@
+[package]
+name = "ladybird-file-import-probe"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+[workspace]
+[dependencies]
+ladybird-native-core = { path = "../platform" }
+dross-host = { path = "../../../../toolchain/host" }
+dross-rt = { path = "../../../../user/rt", default-features = false }
+[profile.release]
+panic = "abort"

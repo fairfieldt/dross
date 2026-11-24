@@ -11,6 +11,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+mod esp;
+
 const USAGE: &str = "usage: cargo xtask build|install|run|stop|status TARGET   (platforms.toml; the everyday commands)
        cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
 
@@ -28,7 +30,7 @@ const USAGE: &str = "usage: cargo xtask build|install|run|stop|status TARGET   (
            (MESA names another)
   phone    OnePlus 6 or 6T touch shell, DIR/image/dross-BOARD.img: phone/shell_image.py with ARGS (--stock DTB
            --mainline DTB --board-dir DIR; --probe MS for a test image, --bluetooth IMAGE)
-  x86-vm   x86 QEMU desktop (q35, Intel IOMMU, e1000, NVMe, xHCI, HDA): DIR/DROSS.EFI and DIR/data.img, from
+  x86-vm   x86 QEMU desktop (q35, Intel IOMMU, e1000, NVMe, xHCI, HDA): DIR/DROSS.EFI, DIR/esp.img and DIR/data.img, from
            desktop/tools/build-x86-vm.py; run it with desktop/tools/run-x86-vm.py DIR on an x86_64 host with KVM
   hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle, always the whole machine and the whole catalog: the
            AGX owner, the Honeykrisp driver module, the compositor on the GPU and the native vkQuake
@@ -508,7 +510,16 @@ fn x86_vm(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     args.extend(browser_args(b, "x86_64")?);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     b.run("python3", &args, &[])?;
-    Ok((json!(null), ["DROSS.EFI", "data.img", "init.conf", "manifest.json"].iter().map(|n| b.o.out.join(n)).collect()))
+    let image = b.o.out.join("esp.img");
+    esp::create(&b.o.out.join("DROSS.EFI"), &image).map_err(|e| format!("building x86 VM ESP: {e}"))?;
+    let manifest_path = b.o.out.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    manifest["files"]["esp.img"] = json!({"bytes": fs::metadata(&image).map_err(|e| e.to_string())?.len(),
+        "sha256": sha256(&image)?});
+    fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap() + "\n").map_err(|e| e.to_string())?;
+    Ok((json!(null), ["DROSS.EFI", "esp.img", "data.img", "init.conf", "manifest.json"]
+        .iter().map(|n| b.o.out.join(n)).collect()))
 }
 
 /// The AArch64 software desktop, then J413's drivers, powerd and network settings (aarch64/apple/desktop.py),

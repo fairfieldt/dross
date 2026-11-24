@@ -18,7 +18,8 @@ unsafe extern "C" {
         capacity: usize,
         count: *mut usize,
     ) -> i32;
-    fn dross_host_udp_open(address: *const u8, out: *mut usize) -> i32;
+    fn dross_host_udp_open_reuse(address: *const u8, reuse: bool, out: *mut usize) -> i32;
+    fn dross_host_udp_membership_v4(id: usize, group: *const u8, interface: *const u8, join: bool) -> i32;
     fn dross_host_udp_close(id: usize);
     fn dross_host_udp_addr(id: usize, out: *mut u8) -> i32;
     fn dross_host_udp_subscribe(
@@ -170,11 +171,12 @@ impl UdpSocket {
         result(unsafe { dross_host_udp_error(self.0.id, &mut status) })?;
         Ok((status != 0).then(|| error(status)))
     }
-    pub fn bind<A: ToSocketAddrs>(address: A) -> io::Result<Self> {
+    pub fn bind<A: ToSocketAddrs>(address: A) -> io::Result<Self> { Self::bind_with_reuse(address, false) }
+    pub fn bind_with_reuse<A: ToSocketAddrs>(address: A, reuse: bool) -> io::Result<Self> {
         super::each_addr(address, |address| {
             let address = encode(address)?;
             let mut id = 0;
-            result(unsafe { dross_host_udp_open(address.as_ptr(), &mut id) })?;
+            result(unsafe { dross_host_udp_open_reuse(address.as_ptr(), reuse, &mut id) })?;
             Ok(Self(Arc::new(Description {
                 id,
                 options: Mutex::new(Options::default()),
@@ -324,14 +326,14 @@ impl UdpSocket {
     pub fn multicast_loop_v6(&self) -> io::Result<bool> {
         unsupported()
     }
-    pub fn join_multicast_v4(&self, _: &Ipv4Addr, _: &Ipv4Addr) -> io::Result<()> {
-        unsupported()
+    pub fn join_multicast_v4(&self, group: &Ipv4Addr, interface: &Ipv4Addr) -> io::Result<()> {
+        result(unsafe { dross_host_udp_membership_v4(self.0.id, group.octets().as_ptr(), interface.octets().as_ptr(), true) })
     }
     pub fn join_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
         unsupported()
     }
-    pub fn leave_multicast_v4(&self, _: &Ipv4Addr, _: &Ipv4Addr) -> io::Result<()> {
-        unsupported()
+    pub fn leave_multicast_v4(&self, group: &Ipv4Addr, interface: &Ipv4Addr) -> io::Result<()> {
+        result(unsafe { dross_host_udp_membership_v4(self.0.id, group.octets().as_ptr(), interface.octets().as_ptr(), false) })
     }
     pub fn leave_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
         unsupported()

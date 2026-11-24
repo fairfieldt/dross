@@ -170,7 +170,11 @@ rights are explicit; the helper does not add them. `listen_tcp(local,
 listener_rights, accepted_stream_rights, backlog, deadline)` creates a listener;
 port zero selects an available port, reported by `listener.info(deadline)`.
 `accept(rights, deadline)` returns a fresh stream or WouldBlock. `accept_wait`
-uses the listener's readiness observer while waiting.
+uses the listener's readiness observer while waiting. `listen_tcp_with_reuse`
+selects address reuse before binding. `listener.close(deadline)` requires ACCEPT,
+releases the port before replying, and leaves accepted streams alive. It retires
+the client endpoint even on error, since a failed reply can leave the outcome
+unknown.
 
 ```rust,ignore
 use dross_rt::protocol::network::{Endpoint, ReadResult, stream_rights};

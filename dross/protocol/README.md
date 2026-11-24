@@ -156,6 +156,17 @@ not retract an OFFER already delivered to a provider.
 
 ## Native filesystem coordination
 
+FILES ordinal 17, `CREATE_DIRECTORY_MODE`, takes permission bits as a u32
+followed by a relative path. The service creates the directory with those bits
+in one operation; bits outside `0777` are rejected. The caller applies its
+creation mask. Existing directories return `EXISTS` without changing their mode.
+
+FILES ordinal 18, `SPACE`, takes an existing relative path and returns total and
+free volume bytes as two u64 values. It validates the path beneath the pinned
+Directory root, including on read-only grants. The result reflects current
+filesystem block counts; free space is shared by writers, not reserved for the
+caller. It does not grant access to other paths or volumes.
+
 FILES and FILE major version 1 retain the existing operations. Additive FILES
 ordinal 9 is `REMOVE_TREE`; FILE ordinals 7–10 are `SET_LOCKS`, `HAS_CONFLICT`,
 `SHARED_REGION` and `RELEASE_SHARED`. Requests use the existing absolute monotonic

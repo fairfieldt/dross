@@ -48,6 +48,7 @@ pub enum Operation<'a> {
     Open {
         local: Endpoint,
         rights: u32,
+        reuse_address: bool,
     },
     SendTo {
         destination: Endpoint,
@@ -63,6 +64,7 @@ pub enum Operation<'a> {
     TakeError,
     HopLimit(Option<core::num::NonZeroU8>),
     Ipv4Option(Ipv4Option, Option<u32>),
+    MembershipV4 { group: [u8; 4], interface: [u8; 4], join: bool },
     Observe {
         mask: u32,
         key: u64,
@@ -97,7 +99,7 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
             if b.len() != 40 || handles != 0 {
                 return Err(ProtocolError::Malformed);
             }
-            if get32(b, 36) != 0 {
+            if get32(b, 36) > 1 {
                 return Err(ProtocolError::Unsupported);
             }
             let rights = get32(b, 32);
@@ -107,7 +109,14 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
             Operation::Open {
                 local: Endpoint::decode(&b[8..32])?,
                 rights,
+                reuse_address: get32(b, 36) == 1,
             }
+        }
+        (PROTOCOL_DATAGRAM_SOCKET, DATAGRAM_SOCKET_MEMBERSHIP_V4) => {
+            if b.len() != 24 || handles != 0 || get32(b, 16) > 1 || get32(b, 20) != 0
+                || !(224..=239).contains(&b[8]) { return Err(ProtocolError::Malformed); }
+            Operation::MembershipV4 { group: b[8..12].try_into().unwrap(),
+                interface: b[12..16].try_into().unwrap(), join: get32(b, 16) == 1 }
         }
         (PROTOCOL_DATAGRAM_SOCKET, DATAGRAM_SOCKET_SEND_TO) => {
             if b.len() < 40 || handles != 0 || get32(b, 36) != 0 {
@@ -332,12 +341,17 @@ impl Network {
         requested: u32,
         deadline: Deadline,
     ) -> Result<DatagramSocket, NetworkError> {
+        self.open_datagram_with_reuse(local, requested, false, deadline)
+    }
+    pub fn open_datagram_with_reuse(&mut self, local: Endpoint, requested: u32,
+        reuse_address: bool, deadline: Deadline) -> Result<DatagramSocket, NetworkError> {
         if requested & !rights::ALL != 0 {
             return Err(ProtocolError::Malformed.into());
         }
         let mut body = [0; 32];
         body[..24].copy_from_slice(&local.encode());
         body[24..28].copy_from_slice(&requested.to_le_bytes());
+        body[28..32].copy_from_slice(&u32::from(reuse_address).to_le_bytes());
         let mut reply = self
             .rpc
             .call(NETWORK_OPEN_DATAGRAM, &[&body], None, deadline)?;
@@ -352,6 +366,17 @@ impl Network {
     }
 }
 impl DatagramSocket {
+    /// Join or leave a group on a local address; zero asks the service to select a route.
+    pub fn multicast_membership_v4(&mut self, group: [u8; 4], interface: [u8; 4], join: bool,
+        deadline: Deadline) -> Result<(), NetworkError> {
+        if !(224..=239).contains(&group[0]) { return Err(ProtocolError::Malformed.into()); }
+        let mut body = [0; 16];
+        body[..4].copy_from_slice(&group); body[4..8].copy_from_slice(&interface);
+        body[8..12].copy_from_slice(&u32::from(join).to_le_bytes());
+        let reply = self.rpc.call(DATAGRAM_SOCKET_MEMBERSHIP_V4, &[&body], None, deadline)?;
+        if reply.bytes().len() != 36 || reply.handle_count() != 0 { return self.rpc.invalid(ProtocolError::Malformed); }
+        Ok(())
+    }
     pub fn ipv4_option(
         &mut self,
         option: Ipv4Option,

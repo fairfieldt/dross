@@ -183,6 +183,16 @@ reach = ["gpu", "picker"]
 helpers = ["oscar-native-supervisor"]
 uses = { gpu = "renders on the CPU", network = "opens no pages from the network" }
 
+[apps.ladybird]
+name = "Ladybird"
+program = "oscar-ladybird"
+runs = "native"
+size = "800x600"
+reach = ["network", "audio", "microphone", "picker"]
+helpers = ["oscar-ladybird-compositor", "oscar-ladybird-request-server", "oscar-ladybird-image-decoder", "oscar-ladybird-web-content", "oscar-ladybird-media-server", "oscar-ladybird-audio-server", "oscar-ladybird-video-decoder", "oscar-ladybird-web-rtc"]
+needs = ["files"]
+uses = { network = "opens local pages", audio = "plays without audio", microphone = "denies microphone access" }
+
 [apps.tray]
 name = "Tray"
 program = "oscar-tray"
@@ -295,7 +305,7 @@ provides = ["location", "files", "touch", "linux", "phone"]
 # install after the first boot from flash, puts them on the disk. What the image keeps is what reaches the shell, the
 # disk and the USB console, and the small apps. `linux-root`: the Linux root, at /disk/linux, and with it the Linux
 # programs (Terminal, Doom, Six's six-run). The network apps and Six are the largest native programs (7-10 MB each).
-disk = ["browser", "python", "linux-root", "webb3", "lichess", "rag", "six"]
+disk = ["browser", "ladybird", "python", "linux-root", "webb3", "lichess", "rag", "six"]
 
 
 # Quake: one engine, oscar-quake (vkQuake), on each platform's Vulkan driver module.

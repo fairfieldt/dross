@@ -117,6 +117,13 @@ connection returns its local and peer addresses. The waiting helper uses the
 listener's one-shot readiness observer.
 Accepting one connection does not consume the listener.
 
+`listen_tcp_with_reuse` opts into address reuse before binding; the ordinary
+listen API keeps it disabled. `TcpListener::close(deadline)` requires ACCEPT and
+acknowledges only after releasing the listening socket and port. Already
+accepted streams remain live. The client retires its control endpoint even if
+close fails, because a timed-out close may already have taken effect. Native std
+uses this bounded operation when the last cloned listener is dropped.
+
 Shutdown operations have distinct meanings:
 
 | Operation | Result |
@@ -221,11 +228,17 @@ represent a zero TTL for local-only delivery. Multicast sends use the routing
 table for the socket's source address. Ethernet multicast routes select the
 link directly, with the same metrics as the other on-link routes.
 
-Application multicast group joins and leaves remain unsupported. The
-Ethernet transport carries frames and link state but has no operation to
-program or acknowledge a device's multicast receive filter. IPv6 application
-multicast also needs scope-to-interface selection in the engine's endpoint
-conversion; it currently rejects IPv6 multicast destinations.
+IPv4 group joins and leaves use DATAGRAM_SOCKET MEMBERSHIP_V4 (16), with an
+explicit group address, interface address and join/leave boolean. The service
+selects the actual addressed link, applies Netstack3 group membership and limits
+each socket to 64 memberships. Duplicate joins, unknown leaves and non-multicast
+groups fail. UDP address reuse is selected before binding through
+`open_datagram_with_reuse`; ordinary opens retain exclusive binding.
+
+The VM tests deliver one multicast packet to both sockets sharing a port.
+Physical multicast reception also depends on the device's receive filtering;
+this port has not validated that hardware path. IPv6 application multicast still
+needs scope-to-interface selection and remains unsupported.
 
 Datagrams use the same one-shot observers and absolute deadlines as TCP.
 `receive_wait` waits for readable/error state; `receive` and `send_to` are

@@ -22,6 +22,15 @@ pub fn initialize(handle: dross_rt::Handle) {
 pub fn available() -> bool {
     AVAILABLE.load(core::sync::atomic::Ordering::Acquire)
 }
+/// Read the current links through this process's delegated datagram factory.
+pub(crate) fn links(deadline: Deadline) -> Result<network::Links, NetworkError> {
+    let mut root = ROOT.lock();
+    if root.is_none() {
+        let handle = PENDING.with(Option::take).ok_or(NetworkError::Denied)?;
+        *root = Some(Network::new(unsafe { OwnedHandle::from_raw(handle) })?);
+    }
+    root.as_mut().unwrap().links(deadline)
+}
 fn deadline() -> Deadline {
     Deadline::from_now(Duration::from_secs(5))
 }
@@ -74,13 +83,17 @@ unsafe fn endpoint(ptr: *const u8) -> Result<Endpoint, i32> {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn dross_host_udp_open(address: *const u8, out: *mut usize) -> i32 {
+    unsafe { dross_host_udp_open_reuse(address, false, out) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_udp_open_reuse(address: *const u8, reuse: bool, out: *mut usize) -> i32 {
     let result = (|| {
         let local = unsafe { endpoint(address) }?;
         let mut root = factory()?;
         let rpc = root
             .as_mut()
             .unwrap()
-            .open_datagram(local, datagram::rights::ALL, deadline())
+            .open_datagram_with_reuse(local, datagram::rights::ALL, reuse, deadline())
             .map_err(error)?;
         unsafe {
             *out = Box::into_raw(Box::new(Socket {
@@ -138,6 +151,14 @@ unsafe extern "C" fn dross_host_udp_subscribe(
             0
         }
         Err(failure) => error(NetworkError::NotSent(failure)),
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_udp_membership_v4(id: usize, group: *const u8, interface: *const u8, join: bool) -> i32 {
+    let group = unsafe { core::ptr::read_unaligned(group.cast::<[u8; 4]>()) };
+    let interface = unsafe { core::ptr::read_unaligned(interface.cast::<[u8; 4]>()) };
+    match unsafe { socket(id) }.rpc.lock().multicast_membership_v4(group, interface, join, deadline()) {
+        Ok(()) => 0, Err(failure) => error(failure),
     }
 }
 #[unsafe(no_mangle)]

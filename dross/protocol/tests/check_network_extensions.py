@@ -17,6 +17,12 @@ with tempfile.TemporaryDirectory(prefix='oscar-network-extensions-') as temp:
  def frame(proto,op,body,h=0,kind=1):return struct.pack('<IHHIIQHHI',proto,1,kind,op,len(body),7 if kind!=3 else 0,h,0,0)+body
  deadline=struct.pack('<Q',0xffffffffffffffff);udp=0x5044554f;resolver=0x5345524f;query=0x5152444f
  requests=[('udp-request',frame(0x4b57544e,3,deadline+ep(6,0)+struct.pack('<II',15,0)),0),('udp-request',frame(udp,1,deadline+ep()+struct.pack('<II',0,0)),0),('udp-request',frame(udp,1,deadline+ep(6)+struct.pack('<II',3,0)+b'abc'),0),('udp-request',frame(udp,2,deadline+struct.pack('<II',0,0)),0),('dns-request',frame(resolver,0,deadline),0),('dns-request',frame(resolver,1,deadline+struct.pack('<HHI',1,12,15)+b'example.test'),0),('dns-request',frame(resolver,1,deadline+struct.pack('<HHI',28,1,1)+b'.'),0)]
+ requests.append(('udp-request',frame(0x4b57544e,3,deadline+ep(4,0)+struct.pack('<II',15,1)),0))
+ check('udp-request',frame(0x4b57544e,3,deadline+ep(4,0)+struct.pack('<II',15,2)),expected=1)
+ for join in (0,1):
+  requests.append(('udp-request',frame(udp,16,deadline+bytes([224,0,0,251,192,0,2,1])+struct.pack('<II',join,0)),0))
+ for group,join,reserved in (([127,0,0,1],1,0),([240,0,0,1],1,0),([224,0,0,251],2,0),([224,0,0,251],1,1)):
+  check('udp-request',frame(udp,16,deadline+bytes(group+[192,0,2,1])+struct.pack('<II',join,reserved)),expected=-1)
  for opt,value in ((0,0),(0,1),(1,1),(2,255)):
   requests.append(('udp-request',frame(udp,14,deadline+struct.pack('<I',opt)),0))
   requests.append(('udp-request',frame(udp,15,deadline+struct.pack('<II',opt,value)),0))

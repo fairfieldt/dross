@@ -53,8 +53,7 @@ def main():
             if hashlib.file_digest(source, 'sha256').hexdigest() != expected['sha256']:
                 sys.exit(f'Artifact hash mismatch: {name}')
     run = directory / f'run-{time.time_ns()}'
-    (run / 'esp/EFI/BOOT').mkdir(parents=True)
-    shutil.copy2(directory / 'DROSS.EFI', run / 'esp/EFI/BOOT/BOOTX64.EFI')
+    run.mkdir()
     code, variables = firmware()
     shutil.copy2(variables, run / 'vars.fd')
     sockets = tempfile.TemporaryDirectory(prefix='dross-x86-vm-')
@@ -66,7 +65,7 @@ def main():
                '-smp', str(args.smp), '-m', args.memory,
                '-device', 'intel-iommu,intremap=on',
                '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={run}/vars.fd',
-               '-drive', f'format=raw,file=fat:rw:{run}/esp',
+               '-drive', f'format=raw,file={directory}/esp.img',
                '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
                '-drive', f'if=none,id=data,format=raw,file={directory}/data.img', '-device', 'nvme,drive=data,serial=dross-data',
                '-netdev', network, '-device', 'e1000,netdev=net0',

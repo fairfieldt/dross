@@ -1,0 +1,13 @@
+[package]
+name = "oscar-ladybird-shell-smoke"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[workspace]
+[dependencies]
+oscar-ladybird-shell = { path = ".." }
+oscar-desktop = { path = "../../../core" }
+dross-host = { path = "../../../../toolchain/host" }
+dross-rt = { path = "../../../../user/rt", default-features = false }
+[profile.release]
+panic = "abort"

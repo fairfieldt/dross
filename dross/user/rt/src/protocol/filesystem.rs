@@ -155,6 +155,15 @@ pub struct Entry {
     pub name: String,
     pub mode: u32,
     pub size: u64,
+    pub inode: u64,
+}
+
+/// Current capacity of the mounted volume containing a delegated path.
+/// Free space is shared by the volume's writers, not reserved for this caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
 }
 
 /// The result after a reply's status, and what it attached.
@@ -322,6 +331,7 @@ impl Directory {
                 name: String::from_utf8_lossy(name).into_owned(),
                 mode,
                 size,
+                inode: u64::from_le_bytes(row[28..36].try_into().unwrap()),
             });
             at += 40 + name_length + target_length;
         }
@@ -334,6 +344,15 @@ impl Directory {
                 .call(directory_ops::INFO, &[path.as_bytes()], deadline)?
                 .0,
         )
+    }
+
+    pub fn space(&mut self, path: &str, deadline: Deadline) -> Result<Space, FileError> {
+        let (bytes, handle) = self.call(super::schema::FILES_SPACE, &[path.as_bytes()], deadline)?;
+        if bytes.len() != 16 || handle.is_some() { return Err(FileError::Failed); }
+        let total_bytes = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let free_bytes = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        if free_bytes > total_bytes { return Err(FileError::Failed); }
+        Ok(Space { total_bytes, free_bytes })
     }
 
     pub fn read_link(&mut self, path: &str, deadline: Deadline) -> Result<Vec<u8>, FileError> {
@@ -356,6 +375,14 @@ impl Directory {
             deadline,
         )
         .map(|_| ())
+    }
+
+    /// Creates with these permission bits atomically, relative to this grant.
+    /// The caller applies its process creation mask before making the request.
+    pub fn create_directory_with_permissions(&mut self, path: &str, permissions: u32, deadline: Deadline) -> Result<(), FileError> {
+        if permissions & !0o777 != 0 { return Err(FileError::Invalid); }
+        self.call(super::schema::FILES_CREATE_DIRECTORY_MODE,
+            &[&permissions.to_le_bytes(), path.as_bytes()], deadline).map(|_| ())
     }
 
     /// Removes a file or an empty directory.

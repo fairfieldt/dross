@@ -153,16 +153,25 @@ unsafe extern "C" fn dross_host_tcp_connect(
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn dross_host_tcp_listen(address: *const u8, out: *mut usize) -> i32 {
+    unsafe { dross_host_tcp_listen_reuse(address, false, out) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_tcp_listen_reuse(
+    address: *const u8,
+    reuse: bool,
+    out: *mut usize,
+) -> i32 {
     code((|| {
         let address = unsafe { super::endpoint(address) }?;
         let rpc = factory()?
             .as_mut()
             .unwrap()
-            .listen_tcp(
+            .listen_tcp_with_reuse(
                 address,
                 network::listener_rights::ALL,
                 network::stream_rights::ALL,
                 network::MAX_BACKLOG,
+                reuse,
                 super::deadline(),
             )
             .map_err(super::error)?;
@@ -178,7 +187,11 @@ unsafe extern "C" fn dross_host_tcp_close(id: usize) {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn dross_host_tcp_listener_close(id: usize) {
-    drop(unsafe { Box::from_raw(id as *mut Mutex<TcpListener>) });
+    let listener = unsafe { Box::from_raw(id as *mut Mutex<TcpListener>) };
+    // Port ownership is released by the service before Drop returns. Merely
+    // closing the capability races a subsequent bind on a different channel.
+    let _ = listener.lock().close(super::deadline());
+    drop(listener);
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn dross_host_tcp_accept(
