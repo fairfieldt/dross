@@ -26,6 +26,14 @@ independent reset. The VM uses a modeled I2C bus and independent expiry.
   accepted. The PCM pages are private Normal-NC, copied and frozen before
   the first TX, bounded to −18 dBFS on both models, and mapped read-only to SID 0x1821 at
   `0x1_10000000` as seen by the ADSP.
+- `phone-console-domain` holds the UFS power lease and translated UFS bank.
+  The qualification graph supplies it no controller MMIO. `qcom-audiod` has
+  its own ADSP power lease and running session. When creating the separate
+  PCM bank, the kernel holds the storage domain owner and its power lease,
+  checks that writable UFS HCI memory has never been issued, and verifies
+  the stopped controller and translation registers through stream publication.
+  Older bundles in which the same process holds both domains use their original
+  storage-lease check.
 - Only the kernel drives GPIO69, low on MAX98927 and high on TFA9894.
   It verifies reset before forwarding APR/PCM, and verifies it again on
   finish or the retained-state report. The muted owner cannot release
@@ -46,6 +54,7 @@ From the repository root:
 
 ```sh
 cargo test --locked --manifest-path driver/Cargo.toml -p qcom-audio --target-dir target/g3-driver
+cargo test --offline --locked --manifest-path driver/adreno630/Cargo.toml --test smmu -- --test-threads=1
 cargo test --locked --manifest-path dross/Cargo.toml -p dross-abi --target-dir target/g3-abi
 python3 dross/user/qcom-audiod/test-vm.py --work target/g3-vm
 ```
@@ -61,7 +70,7 @@ latched and no owner call. The guest also runs denial cases on the real
 AArch64 syscall dispatcher. QEMU virt has no physical PAS, LPASS, SMMU
 or GPIO69.
 
-## Deferred phone runs
+## Phone qualification
 
 Use a clean integrated checkout containing the G3 commit. Use a fresh image directory
 for each normal and owner-loss run. The stock tree and firmware paths below
@@ -72,7 +81,7 @@ are relative to the primary checkout's `results` directory.
 | OnePlus 6 · enchilada · MAX98927 | `3563e30d` | `oneplus-6/port-20261111/wifi/rfsa-inputs/stock-input.dtb` | `oneplus-6/port-20261111/wifi/rfsa-inputs/mainline-input.dtb` | `oneplus-6/port-20261111/audio/adsp-start-inputs-takeover-1` |
 | OnePlus 6T · fajita · TFA9894 | `26f89353` | `oneplus-6t/firmware/extracted/11.1.2.2/boot/appended-01.dtb` | `oneplus-6t/port-20261112/inputs/mainline-fajita-v6.12.dtb` | `oneplus-6t/port-20261112/wifi-inputs/image` |
 
-Set `STOCK`, `MAINLINE`, `FIRMWARE`, `BOARD`, `SERIAL` from the row.
+On the 6T, use the active-slot check below to select the matching firmware and stock DTB. Set `STOCK`, `MAINLINE`, `FIRMWARE`, `BOARD`, and `SERIAL` for the selected inputs.
 Set `OUT` to a new directory under `target/` and `EVIDENCE` to a new
 directory under primary `results/`. Run each row with and without
 `--owner-loss`. Preserve `build.json`, `build.log` and `input.conf` and
