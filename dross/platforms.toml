@@ -149,7 +149,7 @@ run = "hallow-ram"             # aarch64/apple/platform_session.py: gpuq lease, 
 # holds it until `stop`, which returns the machine to Debian (stability/mac_installed.py through run_prepared.py).
 # Its address comes from DHCP. --trashcan-in-place starts the model server already on its USB data disk.
 [targets.indite]
-tree = "x86"            # one x86_64 tree for indite, the Deck and x86-vm: same Unix build, Mesa and browser
+tree = "indite"         # one x86_64 tree for indite, the Deck and x86-vm (same Unix build, Mesa and browser); its builds embed its path, so it keeps the name it was made with
 description = "Mac Pro 6,1 (indite): the desktop on both D700s, installed beside Debian and booted once per run from GRUB"
 image = "indite"
 browser = "x86_64"
@@ -164,7 +164,7 @@ run = "indite-installed"  # run_prepared.py's indite-installed profile: lease, o
 # replaces the card's EFI image from SteamOS (stability/deck_install.py); `run` selects it for one boot through the
 # armed boot.return and holds it until `stop`, which returns to SteamOS (stability/deck_boot_target.py).
 [targets.deck]
-tree = "x86"            # one x86_64 tree for indite, the Deck and x86-vm: same Unix build, Mesa and browser
+tree = "indite"         # one x86_64 tree for indite, the Deck and x86-vm (same Unix build, Mesa and browser); its builds embed its path, so it keeps the name it was made with
 description = "Steam Deck LCD (deck): the desktop from its microSD card, selected once per run from SteamOS"
 image = "deck"
 browser = "x86_64"
@@ -182,7 +182,7 @@ run = "deck-sd"           # stability/deck_boot_target.py: lease, one boot of th
 # would (through powerd), and QEMU exits at the reset. There is nothing to install: the image is the build, and each
 # run boots a fresh copy of it (its data disk included).
 [targets.x86-vm]
-tree = "x86"            # one x86_64 tree for indite, the Deck and x86-vm: same Unix build, Mesa and browser
+tree = "indite"         # one x86_64 tree for indite, the Deck and x86-vm (same Unix build, Mesa and browser); its builds embed its path, so it keeps the name it was made with
 description = "x86 QEMU desktop: the one desktop graph on q35 (Intel IOMMU, e1000, NVMe, xHCI, HDA) under KVM on voyage"
 image = "x86-vm"
 browser = "x86_64"
