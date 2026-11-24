@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -68,6 +69,18 @@ class MacRemoteTests(unittest.TestCase):
         with patch.object(mac_remote.os,'fsync',side_effect=lambda fd:calls.append('image-fsync')),patch.object(mac_remote,'cmd',command):
             self.stage()
         self.assertEqual(calls,['image-fsync'])
+    def test_snapshot_does_not_require_space_for_an_image_but_stage_does(self):
+        # Installed images live on ext4; the shared read-only host proof must
+        # still work when a temporary full image would not fit on the ESP.
+        self.config['size'] = 700 << 20
+        with patch.object(mac_remote.os,'statvfs',return_value=SimpleNamespace(f_bavail=32<<20,f_frsize=1)):
+            before = mac_remote.take_snapshot(self.config)
+            self.config['before'] = before
+            with self.assertRaisesRegex(ValueError,'insufficient EFI space'):
+                mac_remote.stage(self.config)
+        self.assertEqual(mac_remote.file_inventory(self.mount),before['esp_files'])
+        self.assertIsNone(self.entry);self.assertIsNone(self.next)
+        self.assertFalse((self.mount/'EFI'/('dross-run-'+self.token)).exists())
     def test_image_fsync_failure_prevents_boot_selection_and_restores(self):
         with patch.object(mac_remote.os,'fsync',side_effect=OSError('injected image flush failure')):
             with self.assertRaisesRegex(OSError,'image flush'):self.stage()

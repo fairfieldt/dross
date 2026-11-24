@@ -144,8 +144,8 @@ def install(config):
         if sys.stdin.buffer.read(1): raise ValueError('trailing input')
         modules = ordinary_image(image, config['source'])
         stats = os.statvfs('/boot/efi')
-        if stats.f_bavail*stats.f_frsize < config['loader_size']+config['size']+(16 << 20):
-            raise ValueError('installation would leave insufficient space for canonical temporary EFI')
+        if stats.f_bavail*stats.f_frsize < config['loader_size']+(16 << 20):
+            raise ValueError('insufficient EFI space for persistent loader')
         unchanged(before)
         if file_inventory(Path('/boot/efi')) != before['esp_files']: raise ValueError('EFI volume changed during staging')
         shutil.copyfile(loader, temp); sync_file(temp)

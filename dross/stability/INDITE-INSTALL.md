@@ -14,8 +14,9 @@ The complete EFI stays on Linux ext4 at
 loader finds the verified Linux filesystem by UUID, writes and reads back the
 verified current-kernel return selector, then chainloads that complete image.
 The existing `dross` GRUB entry, Linux default, custom file and EFI BootOrder
-stay unchanged. Canonical temporary EFI testing still has the full image size
-plus 16 MiB available after installation.
+stay unchanged. Installation requires the full image and loader plus 32 MiB on
+Linux ext4, and the small loader plus 16 MiB on the ESP. Temporary EFI staging
+independently checks for its full image plus 16 MiB before writing the ESP.
 
 The installer automatically builds the small loader using the existing
 `grub-mkstandalone` on Voyage. Its config, build command, log and image remain

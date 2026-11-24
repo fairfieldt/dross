@@ -158,7 +158,19 @@ class Transactions(unittest.TestCase):
 
     def test_insufficient_esp_space_leaves_stub_and_retained_artifact(self):
         self.ns['os'].statvfs = lambda path:SimpleNamespace(f_bavail=1 if str(path)=='/boot/efi' else 4<<30,f_frsize=1)
-        with self.assertRaisesRegex(ValueError,'canonical temporary EFI'): self.run_install()
+        with self.assertRaisesRegex(ValueError,'persistent loader'): self.run_install()
+        self.assertEqual(self.inventory(None),self.before['esp_files'])
+
+    def test_persistent_image_needs_only_loader_space_on_esp(self):
+        available = len(self.loader)+(16 << 20)
+        self.ns['os'].statvfs = lambda path:SimpleNamespace(f_bavail=available if str(path)=='/boot/efi' else 4<<30,f_frsize=1)
+        receipt = self.run_install()
+        self.assertEqual(self.stub.read_bytes(),self.loader)
+        self.assertEqual(Path(receipt['image']).read_bytes(),self.image)
+
+    def test_insufficient_linux_space_keeps_esp_unchanged(self):
+        self.ns['os'].statvfs = lambda path:SimpleNamespace(f_bavail=self.config['size']+self.config['loader_size']+(32<<20)-1,f_frsize=1)
+        with self.assertRaisesRegex(ValueError,'insufficient Linux space'): self.run_install()
         self.assertEqual(self.inventory(None),self.before['esp_files'])
 
     def test_rejects_seed_before_switch(self):

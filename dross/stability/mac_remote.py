@@ -120,8 +120,6 @@ def take_snapshot(config):
         trace = mount/'DROSS-BOOT.LOG'
         trace_bytes = trace.read_bytes() if trace.exists() else None
         if trace_bytes is not None and len(trace_bytes) > 32768: raise ValueError('trace too large')
-        stats = os.statvfs(mount)
-        if stats.f_bavail*stats.f_frsize < config['size']+(16 << 20): raise ValueError('insufficient EFI space')
         return {**info, 'esp_files': files, 'trace_base64': base64.b64encode(trace_bytes).decode() if trace_bytes is not None else None}
     finally: finish_volume(mount, owned)
 
@@ -133,6 +131,10 @@ def stage(config):
     mount, owned = volume(config['target'], current, config['token'])
     try:
         if file_inventory(mount) != before['esp_files']: raise ValueError('EFI volume changed')
+        # Only temporary-image staging allocates the full image on the ESP.
+        # Persistent installations use this same snapshot with an ext4 image.
+        stats = os.statvfs(mount)
+        if stats.f_bavail*stats.f_frsize < config['size']+(16 << 20): raise ValueError('insufficient EFI space')
         folder = mount/'EFI'/('dross-run-'+config['token']); folder.mkdir(mode=0o700)
         (folder/'owner').write_text(config['token'])
         image = folder/'BOOTX64.EFI'
