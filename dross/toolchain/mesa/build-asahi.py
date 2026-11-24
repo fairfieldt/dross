@@ -14,14 +14,15 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import urllib.request
 
-from gpu_namespace import objcopy_tool, read_map
+from gpu_namespace import build_objcopy, objcopy_tool, read_map
 
 
 HERE = Path(__file__).resolve().parent
 SDK = HERE.parent
 REPO = SDK.parents[1]
+sys.path.insert(0, str(SDK.parent / 'tools'))
+import pinned  # noqa: E402
 PACKAGES = [
     ('mesa-26.1.6', 'https://archive.mesa3d.org/mesa-26.1.6.tar.xz',
      '5296b88a0f1e012e2cb9ada150a2bbadf728ca81e5a4fb2ab43c83a4d2158606'),
@@ -98,12 +99,8 @@ def sources(root, out):
     for name, url, expected in PACKAGES:
         archive = root / 'archives' / (name + '.tar.xz')
         archive.parent.mkdir(parents=True, exist_ok=True)
-        if not archive.is_file():
-            partial = archive.with_suffix('.download')
-            urllib.request.urlretrieve(url, partial)
-            if sha(partial) != expected:
-                raise ValueError(f'{url}: archive hash mismatch')
-            partial.replace(archive)
+        # From the input store first (tools/pinned.py), so an upstream that drops a version can't break the build.
+        pinned.fetch(url, expected, archive)
         if sha(archive) != expected:
             raise ValueError(f'{archive}: archive hash mismatch')
         patches = [HERE / 'patches' / (name + '.patch')]
@@ -252,7 +249,7 @@ def main():
         runtime = args.runtime_archive.resolve()
         record['runtime_archive'] = str(runtime)
         record['runtime_archive_sha256'] = sha(runtime)
-        objcopy = objcopy_tool('/opt/homebrew/opt/llvm@20/bin/llvm-objcopy')
+        objcopy = build_objcopy()
         mapping = SDK / 'native-gpu/symbols.map'
         read_map(mapping)
         compiler = HERE / 'compiler.py'

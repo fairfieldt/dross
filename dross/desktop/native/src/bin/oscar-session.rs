@@ -29,7 +29,7 @@ fn main(bootstrap: Handle) -> i32 {
     }
     for name in [
         "width", "height", "stride", "format", "offset", "gpu-bus", "rotation", "layout", "scale",
-        "mobile", "phone-lock", "boot-epoch", "timezone", "cutout", "wifi", "battery",
+        "mobile", "boot-epoch", "timezone", "cutout", "wifi", "battery", "phone-lock", "power-key",
     ] {
         if let Some(value) = b.value(name) {
             wb = wb.value(name, value);

@@ -48,10 +48,10 @@ use dross_rt::{
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
     LAUNCHER_DESKTOP_FILES, LAUNCHER_DESKTOP_OPEN, LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APP, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
-    LAUNCHER_ADJUSTS, LAUNCHER_SURFACES,
+    LAUNCHER_ADJUSTS, LAUNCHER_CONNECT_SYSTEM, LAUNCHER_POWER_KEY, LAUNCHER_SURFACES,
 };
 use oscar_intl::Intl;
-use oscar_launcher::{Decision, HEIGHT, Launcher, MenuAction, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, Permission, Program, Reach, WIDTH, app_line, m, menu_actions};
+use oscar_launcher::{Decision, HEIGHT, Launcher, MenuAction, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, POWER_HEIGHT, POWER_TOUCH_HEIGHT, POWER_WIDTH, Permission, PowerDialog, Program, Reach, WIDTH, app_line, m, menu_actions};
 use oscar_launcher::routing::{CheckedExits, Connections, Driver, Graphics, Provider, reap_children};
 use oscar_text::TextSystem;
 use oscar_text_native::{map_font, packed_fonts};
@@ -64,6 +64,12 @@ const WINDOW_SERVER_BIT: u64 = 40;
 const CONTROL_BIT: u64 = 41;
 /// Every app's `picker` channel and the chooser's answer.
 const PICKER_BIT: u64 = 42;
+/// powerd's `power-menu`: the power button's `pwrb` (powerd::platform::Prompt).
+const POWER_BIT: u64 = 43;
+/// What powerd sends when the power button asks for the dialog, and what it hears back when the dialog is up
+/// (powerd::platform::ASK and SHOWN).
+const POWER_ASK: &[u8] = b"pwrb";
+const POWER_SHOWN: &[u8] = b"show";
 /// The file chooser's window, where the app's own doesn't bound it.
 const CHOOSER_SIZE: (u32, u32) = (560, 380);
 
@@ -406,6 +412,9 @@ struct Desktop<'a> {
     read_recent_files: bool,
     pending_hot_key: bool,
     pending_screenshot: bool,
+    /// The power button (powerd's `pwrb`) or the power key (the window server's LAUNCHER_POWER_KEY) asked for the power
+    /// dialog.
+    pending_power: bool,
     /// Commands tapped on Home, not yet started.
     pending_open: Vec<String>,
     /// The list Home was last told, so that it hears only of a change.
@@ -2117,6 +2126,10 @@ impl Desktop<'_> {
             if let Some(decision) = prompt.handle(&event) {
                 return Ok(decision);
             }
+            // The power dialog goes over the question, which waits for it.
+            if self.power_asked() {
+                self.power_dialog(notify);
+            }
         }
     }
     fn run_window(&mut self, notify: Handle) -> Result<Option<App>, BackendError> {
@@ -2207,7 +2220,7 @@ impl Desktop<'_> {
                         let alert = Alert::new(choice.clone(), question).destructive(choice);
                         let dialog = alert.open(&mut ui)?;
                         loop {
-                            if self.stop_requested() || self.hot_key_pressed() { return Ok(None); }
+                            if self.stop_requested() || self.hot_key_pressed() || self.power_asked() { return Ok(None); }
                             let event = ui.wait(sys::after_ms(100))?;
                             if event == Event::CloseRequested { return Ok(None); }
                             if let Some(answer) = dialog.handle(&event) {
@@ -2221,7 +2234,7 @@ impl Desktop<'_> {
                     }
                 },
             }
-            if self.hot_key_pressed() {
+            if self.hot_key_pressed() || self.power_asked() {
                 return Ok(None);
             }
         }
@@ -2247,6 +2260,8 @@ impl Desktop<'_> {
             self.pending_screenshot = true;
         } else if message == LAUNCHER_HOT_KEY {
             self.pending_hot_key = true;
+        } else if message == LAUNCHER_POWER_KEY {
+            self.pending_power = true;
         } else if let Some(count) = message.strip_prefix(LAUNCHER_SURFACES)
             && let Ok(count) = <[u8; 4]>::try_from(count)
         {
@@ -2283,6 +2298,84 @@ impl Desktop<'_> {
         note.extend_from_slice(Intl::new(&tags).format(&result).as_bytes());
         let _ = sys::channel_write(self.windowd, &note, &[]);
     }
+
+    /// Whether the power button or the power key asked for the power dialog: powerd's `power-menu` and the window
+    /// server, read through. `ok`, powerd's answer to a choice, needs nothing.
+    fn power_asked(&mut self) -> bool {
+        let mut bytes = [0u8; oscar_desktop::server::HOME_ORDER_BYTES + 4];
+        if let Some(menu) = self.b.handle("power-menu") {
+            while let Ok((n, _)) = sys::channel_read(menu, &mut bytes, &mut [], 0) {
+                self.pending_power |= &bytes[..n] == POWER_ASK;
+            }
+        }
+        while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
+            self.heard(&bytes[..n]);
+        }
+        self.pending_power
+    }
+
+    /// The power dialog (oscar_launcher::PowerDialog), in a system window over everything, until the user chooses. Shut
+    /// Down and Restart go to powerd as the menu's do; Cancel tells it nothing ends. powerd hears `show` once it's up,
+    /// and powers off by itself if it doesn't. Another press while it's open keeps it open, and powerd hears so again.
+    fn power_dialog(&mut self, notify: Handle) {
+        self.pending_power = false;
+        let Some(power) = self.b.handle("power-menu") else {
+            println!("launcher: the power key asked for the power dialog, but this session has no power route");
+            return;
+        };
+        let opened = (|| {
+            let (ours, theirs) = sys::channel_create().map_err(|_| BackendError::Disconnected)?;
+            sys::channel_write(self.windowd, LAUNCHER_CONNECT_SYSTEM, &[theirs]).map_err(|_| BackendError::Disconnected)?;
+            let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
+            let intl = Intl::new(&tags);
+            let title = intl.format(&m::power_title());
+            let touch = self.b.value("touch") == Some("1");
+            let (width, height) = self.fit((POWER_WIDTH, if touch { POWER_TOUCH_HEIGHT } else { POWER_HEIGHT }));
+            let backend = WindowBackend::open_shared(ours, width, height, &title, notify).map_err(|_| BackendError::Disconnected)?;
+            Ui::open(backend, UiOptions { width, height, scale: 1, text: self.text(), intl })
+        })();
+        let mut ui = match opened {
+            Ok(ui) => ui,
+            Err(error) => {
+                println!("launcher: the power dialog didn't open: {error:?}");
+                return;
+            }
+        };
+        let dialog = PowerDialog::build(&mut ui);
+        if self.b.value("touch") == Some("1") {
+            dialog.finger_sized(&mut ui);
+        }
+        // Drawn before powerd hears it's up.
+        if let Err(error) = ui.frame() {
+            println!("launcher: the power dialog didn't draw: {error:?}");
+            return;
+        }
+        let _ = sys::channel_write(power, POWER_SHOWN, &[]);
+        println!("launcher: power dialog shown");
+        loop {
+            if self.stop_requested() {
+                return;
+            }
+            let event = match ui.wait(sys::after_ms(100)) {
+                Ok(event) => event,
+                Err(error) => {
+                    println!("launcher: the power dialog closed: {error:?}");
+                    return;
+                }
+            };
+            if let Some(choice) = dialog.handle(&mut ui, &event) {
+                println!("launcher: power dialog: {choice:?}");
+                let _ = sys::channel_write(power, choice.request(), &[]);
+                return;
+            }
+            if self.power_asked() {
+                self.pending_power = false;
+                println!("launcher: power dialog kept open for another press");
+                let _ = sys::channel_write(power, POWER_SHOWN, &[]);
+            }
+        }
+    }
+
     fn hot_key_pressed(&mut self) -> bool {
         let mut bytes = [0u8; oscar_desktop::server::HOME_ORDER_BYTES+4];
         while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
@@ -2444,6 +2537,9 @@ fn main(bootstrap: Handle) -> i32 {
     let windowd = b.handle("windowd").expect("window server channel");
     let notify = sys::notify_create().expect("notification");
     sys::channel_bind(windowd, notify, 1 << WINDOW_SERVER_BIT).expect("bind window server");
+    if let Some(menu) = b.handle("power-menu") {
+        sys::channel_bind(menu, notify, 1 << POWER_BIT).expect("bind power menu");
+    }
     if let Some(control) = b.handle("control") {
         sys::channel_bind(control, notify, 1 << CONTROL_BIT).expect("bind session control");
     }
@@ -2472,6 +2568,7 @@ fn main(bootstrap: Handle) -> i32 {
         pending_screenshot: false,
         home_order_loaded: false,
         home_order_pending: None,
+        pending_power: false,
         pending_open: Vec::new(),
         published: Vec::new(),
         window_surfaces: None,
@@ -2544,6 +2641,10 @@ fn main(bootstrap: Handle) -> i32 {
         }
         let pressed = desktop.hot_key_pressed();
         desktop.open_tapped();
+        if desktop.power_asked() {
+            desktop.power_dialog(notify);
+            continue;
+        }
         if !pressed {
             continue;
         }
@@ -2553,6 +2654,8 @@ fn main(bootstrap: Handle) -> i32 {
                     println!("launcher: {} didn't start: {error:?}", entry.command);
                 }
             }
+            // The menu closed for the power dialog.
+            Ok(None) if desktop.pending_power => desktop.power_dialog(notify),
             Ok(None) => {}
             Err(error) => {
                 // The window server has gone: the session is over.

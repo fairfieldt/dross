@@ -31,8 +31,8 @@ with the catalog.
   `serial.log`.
 - x86, under KVM: `desktop/ui-native/test-qemu.py --catalog DIR deck` (or `indite`) boots a `cargo xtask image` output's
   own launcher, list and programs on the CPU window server and runs the check.
-- RISC-V, under QEMU on voyage (never TCG on a Mac): build with `cargo xtask image five --test`, boot
-  `target/rv64-gl/desktop-test-bundle` with the image's `kernel.Image`, then `check-log five`.
+- RISC-V, under QEMU on voyage (never TCG on a Mac): `rv64/build-graph.py --platform five-vm` and `rv64/run-graph.py`
+  boot the same graph as the board, then `check-log five` on its log.
 
 ## App data
 
@@ -60,11 +60,7 @@ the fonts, the one bundle of CA roots (`resources/ca/roots.pem`, Mozilla's, refr
 Scrawl's word list. An app reaches it as `resources`; each file is one read-only memory, so every app maps the same
 pages. A restarted service is found again through the app's view of it.
 
-These still read data another way, under `[transitional]` in the catalog. The list may only shrink:
-
-| What | How it reads data now |
-| --- | --- |
-| Doom on five | The IWAD at `/freedoom1.wad` in the Linux root, until five runs the desktop graph |
+Nothing reads data another way now: `[transitional]` in the catalog is empty, and may only stay so.
 
 ## The data disk
 
@@ -128,7 +124,7 @@ root and Linux programs, Files, Media Player, Maps, the browser and Python are o
 | Tray (`oscar-tray`) | native | native | no | native | native | native | native |
 | Resource service (`oscar-resourced`) | native | native | native | native | native | native | native |
 | File chooser (`oscar-file-chooser`) | native | native | native | native | native | native | native |
-| Settings service (`oscar-settingsd`) | native | native | no | native | native | native | native |
+| Settings service (`oscar-settingsd`) | native | native | native | native | native | native | native |
 
 ## Working with files and media
 

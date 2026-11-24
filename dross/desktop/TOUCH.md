@@ -1,6 +1,6 @@
 # Touch shell and virtual keyboard
 
-Oscar keeps its NeXT charcoal title bars, BeOS yellow active tab, gray beveled controls and slate tray. Touch changes placement, navigation and input behavior. This document describes the implemented API and its limits as of 2026-11-07.
+Oscar keeps its NeXT charcoal title bars, BeOS yellow active tab, gray beveled controls and slate tray. Touch changes placement, navigation and input behavior. This document describes the implemented API and its limits.
 See [source and acceptance boundaries](../STATUS.md) for profile-specific evidence and limits.
 
 ## Screen geometry
@@ -19,21 +19,11 @@ The [QEMU profile](../aarch64/PHONE.md) exercises all five geometries. It emulat
 
 ## Status bar and safe area
 
-In the touch shell the window server draws a status bar across the top of the screen, over every app: the time in a recessed well at the left, then Wi-Fi bars and the battery with its percentage at the right. Apps are placed below it and `work_size` excludes it, so an app must not subtract it again. A press that begins on the bar reaches nothing. On a screen under 500 units high, a phone on its side, the bar gives its room to the app while the keyboard is up. There is nothing to pull down from it and no other indicators.
+The touch shell places the clock to the left of the camera cutout and tray icons to its right. Tap an icon to open its panel or pull down from the bar to open Notifications. Apps receive a `work_size` below the bar. When a short screen shows the keyboard, the bar gives its space to the app.
 
 `%cutout=WIDTHxHEIGHT` on the session gives the camera's cutout in panel pixels, centered on the top edge. The bar is as high as the cutout, and at least 32 units, and its parts stay either side of it and 18 units clear of each edge for the panel's rounded corners. The navigation strip's buttons keep the same 18 units. `phone.py` uses 150 × 96 for the 6T's teardrop and 330 × 126 for the OnePlus 6's notch, with corners of radius 100; these are estimates from published dimensions and need measuring on the panels. A cutout on a side edge (landscape) has no layout: the profile passes none and the bar is 32 units.
 
-The values come through `oscar_desktop::status::StatusSource`, which the server asks once a frame (`Server::poll_status`) and repaints from only on a change:
-
-```rust
-pub trait StatusSource {
-    fn wall_time(&mut self) -> Option<u64>;   // seconds, as set_wall_time takes them
-    fn wifi(&mut self) -> Option<Wifi>;       // Off, or Connected(0..=4 bars)
-    fn battery(&mut self) -> Option<Battery>; // percent, charging
-}
-```
-
-`None` leaves that part out; the bar never shows a value it wasn't given. windowd's source is the boot's wall clock plus fixed `%wifi=off|0..4` and `%battery=PERCENT[+]` values, which the QEMU profile sets because it has no radio or battery. A phone replaces those two with answers from its WLAN and battery services. The time is UTC: there is no time zone setting yet.
+The window server reads wall time from `oscar_desktop::status::StatusSource` and applies the time zone and clock format from Settings. The tray gets Wi-Fi and battery status from their services. On the OnePlus phones it also receives cellular registration and signal strength from the modem. The QEMU phone profile supplies simulated Wi-Fi and battery services.
 
 ## Mobile shell
 
@@ -51,7 +41,7 @@ Home preserves processes; it is not a suspension or process-eviction policy. The
 
 ## Phone Lock Screen and gestures
 
-The side button blanks the screen and locks the session. A tap on the dark screen or another side-button press wakes it. The Lock Screen shows local date and time. Swipe up from its lower half or select Unlock. If a six-digit passcode is set, enter it to return to the previous app. The phone waits for the private store to answer before offering unlock or initial passcode setup. The active session locks after two idle minutes. A glance or unfinished entry goes dark after 30 seconds.
+A short side-button press blanks the screen and locks the session. Holding it opens Restart and Shut Down, including while the phone is locked. Cancel returns to the same lock screen or app. A tap on the dark screen or another side-button press wakes it. The Lock Screen shows local date and time. Swipe up from its lower half or select Unlock. If a six-digit passcode is set, enter it to return to the previous app. The phone waits for the private store to answer before offering unlock or initial passcode setup. The active session locks after two idle minutes. A glance or unfinished entry goes dark after 30 seconds.
 
 The touch shell reserves the bottom edge for Home and app switching, the left edge for Back, and pull-down inside Home for search. The visible controls offer another way to reach Home, Search, Running, and the app pages. These follow the platform patterns in [Apple’s gesture guidance](https://developer.apple.com/design/human-interface-guidelines/gestures), [the iPhone app-switching guide](https://support.apple.com/guide/iphone/iph1a1f981ad/ios), and [Android system navigation](https://developer.android.com/design/ui/mobile/guides/foundations/system-bars). Maps and photo previews support two-finger pinch to zoom around the midpoint. Photos also support double-tap to zoom in or return to Fit, dragging to pan, and visible zoom buttons. The shell cancels the original drag when it recognizes the pinch and waits for both fingers to lift before accepting another tap.
 

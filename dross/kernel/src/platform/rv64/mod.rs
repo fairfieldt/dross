@@ -170,14 +170,27 @@ pub mod power {
     pub fn set_restart_reason(reason: u64) -> Result<(), dross_abi::Error> {
         if reason == dross_abi::restart::NORMAL { Ok(()) } else { Err(dross_abi::Error::NotSupported) }
     }
-    /// Restarts the machine for the supervisor: SBI system reset as for a passed run.
-    pub fn reset() -> ! { off(true) }
+    /// SBI's System Reset extension (`SRST`) and its reset types.
+    const SRST: u64 = 0x53525354;
+    const COLD_REBOOT: u64 = 1;
+    const WARM_REBOOT: u64 = 2;
+    /// Restarts the machine (a shell's reboot, the launcher's Restart): SBI's cold reboot, else its warm reboot. On the
+    /// Unmatched OpenSBI resets the board through the PMIC; its firmware has no shutdown, so a shutdown request (`off`)
+    /// halts instead.
+    pub fn reset() -> ! {
+        crate::log_ring::finish();
+        for kind in [COLD_REBOOT, WARM_REBOOT] {
+            let _ = super::sbi(SRST, 0, [kind, 0, 0, 0, 0, 0]);
+        }
+        crate::println!("rv64: restart unavailable: the firmware refused SBI cold and warm reboot; halted");
+        crate::cpu::halt_forever()
+    }
     /// A power-off request: SBI system reset (shutdown), as for a passed run.
     pub fn soft_off() -> ! { off(true) }
     /// Ends the run, which passed if `ok`.
     pub fn off(ok: bool) -> ! {
         crate::log_ring::finish();
-        let _ = super::sbi(0x53525354, 0, [0, if ok { 0 } else { 1 }, 0, 0, 0, 0]);
+        let _ = super::sbi(SRST, 0, [0, if ok { 0 } else { 1 }, 0, 0, 0, 0]);
         crate::println!(
             "rv64: shutdown unavailable; halted ({})",
             if ok { "success" } else { "failure" }

@@ -469,6 +469,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fajita-charger"
+version = "0.1.0"
+dependencies = [
+ "pmi8998-battery",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1740,6 +1747,7 @@ dependencies = [
  "oscar-text-native",
  "oscar-ui",
  "oscar-ui-native",
+ "png",
 ]
 
 [[package]]
@@ -2367,6 +2375,7 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "fajita-charger",
  "pmi8998-battery",
  "qcom-pmic",
 ]

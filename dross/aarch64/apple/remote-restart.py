@@ -29,7 +29,9 @@ def ssh(host, command, data=None, timeout=30):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--host', required=True, help='e.g. hallow-dross-1, or what hallow_host.py host prints')
+    parser.add_argument('--key', type=Path, default=KEY, help='the client key the image authorizes (default hallow\'s test key)')
     args = parser.parse_args()
+    globals()['KEY'] = args.key
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '-p', 'apple-smc',
                     '--features', 'restart-now', '--target-dir', str(TARGET)], cwd=ROOT, check=True)
     sys.path.insert(0, str(ROOT / 'rv64'))

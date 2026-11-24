@@ -40,7 +40,10 @@ def configuration(conf):
         lines.remove(matches[0])
     # Do not choose a shipped replacement for any of the audited image's services.
     lines = [' '.join(w for w in s.split() if not w.startswith('%shipped=')) for s in lines]
-    if lines.count('wait fsready 60000') != 1 or lines[-3:] != ['wait usbdone 192000', 'sleep 300', 'reboot']:
+    if lines.count('wait fsready 60000') != 1 or lines[-3:] not in (
+        ['wait usbdone 192000', 'sleep 300', 'reboot'],
+        ['wait-session usbdone 192000', 'sleep 300', 'reboot'],
+    ):
         raise ValueError('unexpected filesystem readiness or shutdown')
     lines[lines.index('wait fsready 60000')] = 'require fsready 60000 7265616479'
     lines[-3:-3] = ['sleep 1200', 'check-timeout 60000', CHECK]

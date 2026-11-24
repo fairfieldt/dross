@@ -7,9 +7,11 @@ STORE = Path('/var/lib/dross/indite')
 STUB = Path('/boot/efi/EFI/dross/BOOTX64.EFI')
 GRUBENV = Path('/boot/grub/grubenv')
 BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
+# The one desktop graph's modules; the launcher's programs (the terminal, six and the rest) are one pack
+# (desktop_graph.launcher_packs).
 FULL_MODULES = {'dross.elf', 'init', 'pcid', 'usbd', 'fsd', 'unixd', 'gpud',
                 'rootfs.tar', 'init.conf', 'apps.conf', 'oscar-windowd-gpu',
-                'oscar-launcher', 'oscar-terminal', 'oscar-six'}
+                'oscar-launcher', 'oscar-session', 'launcher-programs.pack'}
 
 
 def ordinary_image(path, source=None):

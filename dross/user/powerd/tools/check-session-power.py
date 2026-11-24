@@ -15,9 +15,20 @@ sys.path.insert(0, str(ROOT / 'rv64'))
 from module import compact
 from pack import pack
 
-CASES = {'menu-restart': 'Restart', 'menu-off': 'PowerOff', 'button': 'PowerOff', 'lid': 'PowerOff',
+CASES = {'menu-restart': 'Restart', 'menu-off': 'PowerOff', 'phone-restart': 'Restart', 'phone-off': 'PowerOff', 'button': 'PowerOff', 'lid': 'PowerOff',
          'lid-button': 'Restart', 'unix-poweroff': 'PowerOff', 'unix-reboot': 'Restart', 'stuck-end': 'Restart',
-         'unix-reboot-disk': 'Restart'}
+         'unix-reboot-disk': 'Restart', 'button-dialog-off': 'PowerOff', 'button-dialog-restart': 'Restart',
+         'button-dialog-cancel': 'Restart', 'button-silent': 'PowerOff'}
+# Lines a case's log must also have, in this order.
+MARKERS = {
+    'button': ['powerd: power button ends the session'],
+    'button-dialog-off': ['powerd: power button; the launcher is asked', 'powerd: the power dialog is showing', 'powerd: PowerOff requested'],
+    'button-dialog-restart': ['powerd: power button; the launcher is asked', 'powerd: the power dialog is showing', 'powerd: Restart requested'],
+    'button-dialog-cancel': ['powerd: the power dialog is showing', 'powerd: the power dialog is cancelled',
+                             'launcher still running after Cancel', 'powerd: Restart requested'],
+    'button-silent': ['powerd: power button; the launcher is asked', "powerd: the launcher didn't show the power dialog within",
+                      'powerd: power button ends the session'],
+}
 E2FSPROGS = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
 
 
@@ -41,7 +52,7 @@ def main():
     run('cargo', 'build', *common, '--target', 'aarch64-unknown-none', '-p', 'virtiod', '--features', 'native', '--bin', 'virtiod')
     # The Unix root with BusyBox, as unix/build.py stages it.
     rootfs = ROOT / 'unix/target/aarch64/esp/modules/rootfs.tar'
-    if not rootfs.is_file():
+    if not rootfs.is_file() and any(case.startswith('unix-') for case in (args.cases or CASES)):
         run('python3', 'unix/build.py', '--arch', 'aarch64')
     crate = work / 'fixture'
     (crate / 'src').mkdir(parents=True, exist_ok=True)
@@ -82,8 +93,8 @@ panic = "abort"
         bundle = inputs / f'{case}.bundle'
         disk = case == 'unix-reboot-disk'
         pack(bundle, [('init', binaries['session-power-fixture']), ('production-init', binaries['init']), ('powerd', binaries['powerd']),
-                      ('fixture', binaries['session-power-fixture']), ('case', inputs / 'case'),
-                      ('unixd', binaries['unixd']), ('rootfs.tar', rootfs)]
+                      ('fixture', binaries['session-power-fixture']), ('case', inputs / 'case')]
+             + ([('unixd', binaries['unixd']), ('rootfs.tar', rootfs)] if case.startswith('unix-') else [])
              + ([('virtiod', binaries['virtiod']), ('fsd', binaries['fsd'])] if disk else []), include_entropy=False)
         for cpus in [1, 4]:
             command = ['qemu-system-aarch64', '-machine', 'virt,gic-version=3', '-accel', 'hvf', '-cpu', 'host',
@@ -116,6 +127,16 @@ panic = "abort"
                 child.wait()
             text = output.decode(errors='replace')
             (logs / f'{case}-{cpus}.log').write_text(text)
+            if case.startswith('phone-'):
+                # The charger owner has already stopped when init makes the selected kernel call.
+                markers = [f'powerd: {action} requested', 'power: powerd stopped for the session',
+                           f'power: {action} through the kernel after session drain (finished=true)']
+                offsets = [text.find(marker) for marker in markers]
+                passed = child.returncode == 0 and min(offsets) >= 0 and offsets == sorted(offsets)
+                print(f'{case} cpus={cpus}: {"PASS" if passed else "FAIL"}', flush=True)
+                if not passed:
+                    failures.append(f'{case}-{cpus}')
+                continue
             # init asks for its configured restart; the menu or button chooses what powerd runs.
             acknowledged = 'power: platform Restart: Ok(CommandAcknowledged)'
             wanted = [f'session-power CPU: {case} participant ', f'powerd: {action} status=CommandAcknowledged', acknowledged,
@@ -129,6 +150,13 @@ panic = "abort"
                 wanted = [f'powerd: {action} status=CommandAcknowledged', 'model SMC cuts the power',
                           'power: disks finished in']
             missing = [marker for marker in wanted if marker not in text]
+            at = 0
+            for marker in MARKERS.get(case, []):
+                found = text.find(marker, at)
+                if found < 0:
+                    missing.append(f'{marker} (in order)')
+                else:
+                    at = found
             if disk:
                 header = subprocess.run([str(E2FSPROGS / 'dumpe2fs'), '-h', str(image_file)], capture_output=True, text=True).stdout
                 state = next((l.split(':', 1)[1].strip() for l in header.splitlines() if l.startswith('Filesystem state:')), '?')

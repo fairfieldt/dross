@@ -51,8 +51,12 @@ static GRAPHICS: dross_rt::Lock<alloc::vec::Vec<(&'static str, Handle, Handle)>>
 /// The restart reason (`dross_abi::restart`) for the run's end: a program `wait` heard from answered `bootloader`
 /// (dwc3d, when the host on the console asked for the phone's fastboot screen).
 static RESTART_REASON: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(dross_rt::abi::restart::NORMAL);
-/// `reboot CHANNEL` / `poweroff CHANNEL`: init's end of powerd's `system` route, used once the disks finish.
-static PLATFORM_POWER: dross_rt::Lock<Option<(powerd::system::Action, Handle)>> = dross_rt::Lock::new(None);
+/// Who finishes the session once graphics, storage and end-stop services have drained.
+enum SessionPower {
+    Platform(powerd::system::Action, Handle),
+    Kernel(powerd::system::Action),
+}
+static SESSION_POWER: dross_rt::Lock<Option<SessionPower>> = dross_rt::Lock::new(None);
 /// `poweroff` with no powerd channel: the kernel powers the machine off at the end (ACPI S5 on a PC).
 static KERNEL_POWER_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static EXPECT_UNIX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -384,7 +388,7 @@ fn main(boot: Handle) -> i32 {
     // init.conf's `start` and `native` lines up to the first `wait` (services such as ethd's network log) before
     // anything else, so their output covers the rest of the run; the rest run in order below.
     let mut ends: alloc::vec::Vec<Option<Handle>> = conf_ends;
-    let early = all.iter().position(|w| matches!(w[0], "wait" | "require" | "root")).unwrap_or(all.len());
+    let early = all.iter().position(|w| matches!(w[0], "wait" | "wait-session" | "require" | "root")).unwrap_or(all.len());
     let mut li = 0;
     for words in &all[..early] {
         if matches!(words[0], "start" | "native") {
@@ -485,7 +489,7 @@ fn main(boot: Handle) -> i32 {
                     _ => { println!("init.conf: invalid check-timeout"); ok = false; }
                 }
             }
-            "wait" => ok &= wait(&mut channels, words),
+            "wait" | "wait-session" => ok &= wait(&mut channels, words),
             "require" => {
                 let ms = words.get(2).and_then(|v| v.parse().ok()).unwrap_or(30_000);
                 let Some(end) = words.get(1).and_then(|c| channels.iter_mut().find(|(n, _)| n == c)).and_then(|(_, e)| e.pop()) else {
@@ -568,7 +572,7 @@ fn main(boot: Handle) -> i32 {
                 if let Some(name) = words.get(1) {
                     let action = if words[0] == "reboot" { powerd::system::Action::Restart } else { powerd::system::Action::PowerOff };
                     match channels.iter_mut().find(|(n, _)| n == name).and_then(|(_, e)| e.pop()) {
-                        Some(end) => PLATFORM_POWER.with(|p| *p = Some((action, end))),
+                        Some(end) => SESSION_POWER.with(|p| *p = Some(SessionPower::Platform(action, end))),
                         None => { println!("init.conf: {}: no free end of channel {name}", words[0]); ok = false; }
                     }
                 } else if words[0] == "poweroff" {
@@ -690,7 +694,7 @@ fn drain_graphics() -> bool {
     // Before a platform reset the drain runs once. The session end calls it at the `reboot` line and again at the
     // exit; a second full budget for owners that already failed to prove their drain pushed the disks past powerd's
     // bound, and powerd restarted without them (#272: both disks needed journal replay).
-    if PLATFORM_POWER.with(|p| p.is_some()) {
+    if SESSION_POWER.with(|p| p.is_some()) {
         match PLATFORM_DRAIN.load(Ordering::Relaxed) {
             1 => return true,
             2 => return false,
@@ -711,7 +715,7 @@ fn drain_graphics_once() -> bool {
         // Process authority and the complete epoch until watchdog/reset.
         // A platform restart or power-off resets the GPU with the machine, so the
         // AGX owner and its memory stay as they are until then.
-        let platform_reset = PLATFORM_POWER.with(|p| p.is_some());
+        let platform_reset = SESSION_POWER.with(|p| p.is_some());
         // Before a platform reset the whole drain gets DRAIN_BEFORE_RESET_MS, so the disks still finish inside
         // powerd's bound on the session end (powerd::system::SESSION_END_NS) even if no owner answers.
         let budget = platform_reset.then(|| sys::after_ms(DRAIN_BEFORE_RESET_MS));
@@ -839,9 +843,18 @@ fn checked_exit(system: Handle, status: u64) -> ! {
     if reason != dross_rt::abi::restart::NORMAL {
         restart_for(system, reason);
     }
-    let platform = PLATFORM_POWER.with(|p| p.take());
-    if let Some((action, channel)) = platform {
-        platform_power(action, channel, finished);
+    match SESSION_POWER.with(|p| p.take()) {
+        Some(SessionPower::Platform(action, channel)) => platform_power(action, channel, finished),
+        Some(SessionPower::Kernel(action)) => {
+            println!("power: {action:?} through the kernel after session drain (finished={finished})");
+            match action {
+                powerd::system::Action::PowerOff => sys::system_power_off_now(system),
+                powerd::system::Action::Restart => {
+                    let _ = sys::system_reset(system, dross_rt::abi::restart::NORMAL);
+                }
+            }
+        }
+        None => {}
     }
     if !finished {
         println!("power: forcing machine exit with incomplete storage drain");
@@ -1010,6 +1023,14 @@ fn wait(channels: &mut Channels, words: &[&str]) -> bool {
     let mut buf = [0u8; 64];
     let got = sys::channel_read(end, &mut buf, &mut [], sys::after_ms(ms));
     println!("{}: {:?}", words.join(" "), got.map(|(n, _)| core::str::from_utf8(&buf[..n]).unwrap_or("?")));
+    if words[0] == "wait-session" && let Ok((n, 0)) = got {
+        // Only explicit menu actions replace the configured reboot. The USB console's
+        // completion, probe timeout and bootloader request retain their own exit paths.
+        use powerd::system::Action;
+        if let Some(action) = [Action::PowerOff, Action::Restart].into_iter().find(|a| a.session_word() == &buf[..n]) {
+            SESSION_POWER.with(|p| *p = Some(SessionPower::Kernel(action)));
+        }
+    }
     if got.is_ok_and(|(n, _)| &buf[..n] == b"bootloader") {
         RESTART_REASON.store(dross_rt::abi::restart::BOOTLOADER, core::sync::atomic::Ordering::Relaxed);
     }
@@ -1337,7 +1358,7 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     let managed = args.values.iter().find(|(name, _)| name == "graphics-owner");
     if managed.is_some_and(|(_, name)| name != "trashcan"
         || !NATIVE_GRAPHICS.load(core::sync::atomic::Ordering::Relaxed)
-        || !argv.contains(&"/data/trashcan/trashcan") || !argv.contains(&"serve")
+        || !argv.contains(&graphics::MODEL_SERVER) || !argv.contains(&"serve")
         || args.handles.iter().any(|(name, _)| name == "control")) {
         println!("managed hosted graphics owner requires the SDK server and private native control");
         return None;

@@ -20,6 +20,13 @@ pub enum Action {
     PowerOff,
 }
 impl Action {
+    /// The session-ending display and init's kernel-owned session route use the same action words.
+    pub const fn session_word(self) -> &'static [u8] {
+        match self {
+            Self::Restart => b"restart",
+            Self::PowerOff => b"off",
+        }
+    }
     pub const fn route(self) -> Route {
         match self {
             Self::Restart => Route::SystemRestart,

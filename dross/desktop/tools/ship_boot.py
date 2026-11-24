@@ -66,7 +66,7 @@ def restart_and_wait(host, key, log, timeout=300):
     raise RuntimeError(f'{host} did not come back within {timeout} s')
 
 
-def ship_boot(host, platform, image, trial=False, restart=True, key=KEY, log=print):
+def ship_boot(host, platform, image, trial=False, restart=True, key=KEY, log=print, restart_after=True):
     image = Path(image)
     data = image.read_bytes()
     sha = hashlib.sha256(data).hexdigest()
@@ -100,7 +100,9 @@ def ship_boot(host, platform, image, trial=False, restart=True, key=KEY, log=pri
     log('boot-update: ' + (result or 'no result'))
     if not result.startswith('installed '):
         raise RuntimeError('the image was not installed; the machine still boots its previous image')
-    restart_and_wait(host, key, log)
+    if restart_after:
+        # restart_after=False: the caller restarts it (hallow's cargo xtask install boots it through the gate).
+        restart_and_wait(host, key, log)
     return result
 
 def main():

@@ -36,18 +36,22 @@ def fields(line):
 
 class BundleCapacity(unittest.TestCase):
     def test_normal_bluetooth_and_wifi_read_fit_with_typed_display(self):
+        """The bundle holds 48 members (rv64/pack.py). The 6T's pack gauge service is the 45th optional module, so a
+        6T image fits Bluetooth or a Wi-Fi check, and refuses both at once rather than dropping one."""
         out = Path('/unused')
         options = SimpleNamespace(bluetooth=True, hardware_check=False)
         module = lambda path, name: f'{name}={path}'
-        optional = shell_image.shell_modules(options, out, out, out,
-                                              {'unixd': out / 'unixd', 'unix-netd': out / 'unix-netd'},
-                                              ['wifi-control-check=/unused/wifi-check'], module)
-        names = [value.split('=', 1)[0] for value in optional]
-        self.assertEqual(len(names), 44)
-        self.assertIn('btd', names)
-        self.assertIn('wifi-control-check', names)
-        for board in ('enchilada', 'fajita'):
-            config = shell_image.configuration(board, None, bluetooth=True, wifi_check='read')
+        for board, check in (('enchilada', 'read'), ('fajita', None)):
+            checks = ['wifi-control-check=/unused/wifi-check'] if check else []
+            optional = shell_image.shell_modules(options, out, out, out,
+                                                  {'unixd': out / 'unixd', 'unix-netd': out / 'unix-netd'},
+                                                  checks, module, board)
+            names = [value.split('=', 1)[0] for value in optional]
+            self.assertEqual(len(names), 44)
+            self.assertEqual('qcom-gauged' in names, board == 'fajita')
+            self.assertIn('btd', names)
+            self.assertEqual('wifi-control-check' in names, bool(check))
+            config = shell_image.configuration(board, None, bluetooth=True, wifi_check=check)
             mandatory = [('init', b'init'), ('init.conf', config.encode()),
                          ('entropy.seed', bytes(32)), ('boot-epoch', b'1')]
             bundle = deflate(encode(mandatory + [(name, b'fixture') for name in names]))
@@ -59,6 +63,11 @@ class BundleCapacity(unittest.TestCase):
             self.assertEqual(set(unpack(loaded.ramdisk)), set(names) | {name for name, _ in mandatory})
             self.assertEqual(len(unpack(loaded.ramdisk)), 48)
             self.assertEqual(fdt.parse(loaded.dtb).find('/chosen').props['dross,boot-display'], value)
+        both = shell_image.shell_modules(options, out, out, out, {'unixd': out / 'unixd', 'unix-netd': out / 'unix-netd'},
+                                         ['wifi-control-check=/unused/wifi-check'], module, 'fajita')
+        with self.assertRaises(ValueError):
+            encode([('init', b'init'), ('init.conf', b''), ('entropy.seed', bytes(32)), ('boot-epoch', b'1')]
+                   + [(value.split('=', 1)[0], b'fixture') for value in both], check_capacity=False)
 
 
 class PrivateStore(unittest.TestCase):
@@ -108,11 +117,13 @@ class SessionPower(unittest.TestCase):
             for duration in (None, 20000):
                 text = shell_image.configuration(board, duration)
                 [power] = lines(text, 'service powerd ')
-                self.assertIn('@usbdone=session', fields(power))
+                self.assertIn('@usbdone=session/kernel', fields(power))
+                self.assertNotIn('@resource/system=system-reset', fields(power))
                 self.assertIn('@powermenu=power-menu', fields(power))
                 self.assertIn('@+usbdone=done', text)
                 self.assertIn('@powermenu=power-menu', next(line for line in text.splitlines() if ' oscar-launcher ' in line))
-                self.assertIn('reboot powersystem', text.splitlines())
+                self.assertEqual(len(lines(text, 'wait-session usbdone ')), 1)
+                self.assertIn('reboot', text.splitlines())
 
 
 class HardwareCheck(unittest.TestCase):
@@ -166,6 +177,15 @@ class BrowserProbeIsRadioFree(unittest.TestCase):
         self.assertIn('oscar-launcher', text)
         self.assertIn('%usb-session-ms=20000', text)
 
+
+
+class PowerKey(unittest.TestCase):
+    def test_the_phones_power_key_locks_the_screen(self):
+        # The catalog says the phone is a handset (`phone`): its window server locks on a short press of the power key
+        # and asks the launcher for the power dialog on a hold.
+        for board in ('enchilada', 'fajita'):
+            [session] = [line for line in shell_image.configuration(board, None).splitlines() if 'oscar-session' in line]
+            self.assertIn('%power-key=lock', fields(session))
 
 if __name__ == '__main__':
     unittest.main()

@@ -17,8 +17,8 @@ def build():
     root = phone.ROOT
     subprocess.run([root / 'aarch64/build.sh'], cwd=root, check=True)
     cargo = ['cargo', 'build', '--release', '--no-default-features', '--target', 'aarch64-unknown-none']
-    subprocess.run([*cargo, '-p', 'init', '-p', 'virtiod', '-p', 'fsd', '-p', 'dross-serviced', '-p', 'service-check',
-                    '--features', 'virtiod/native', '--bin','init','--bin','virtiod','--bin','fsd','--bin','serviced','--bin','audio-fake'], cwd=root, check=True)
+    subprocess.run([*cargo, '-p', 'init', '-p', 'virtiod', '-p', 'fsd', '-p', 'dross-serviced', '-p', 'service-check', '-p', 'powerd',
+                    '--features', 'virtiod/native,powerd/native', '--bin','init','--bin','virtiod','--bin','fsd','--bin','serviced','--bin','audio-fake','--bin','powerd'], cwd=root, check=True)
     subprocess.run([*cargo, '-p', 'oscar-desktop-native', '-p', 'oscar-ui-native', '-p', 'oscar-keyboard', '-p', 'oscar-settingsd', '-p', 'oscar-launcher', '-p', 'oscar-notepad', '-p', 'oscar-chat',
                     '--features', 'oscar-desktop-native/native,oscar-ui-native/native,oscar-keyboard/native,oscar-settingsd/native,oscar-launcher/native,oscar-notepad/app,oscar-chat/gui',
                     '--bin', 'oscar-session', '--bin', 'oscar-windowd', '--bin', 'oscar-inputcheck', '--bin', 'oscar-keyboard',
@@ -40,17 +40,24 @@ channel settingsadmin
 channel settingsview
 channel keyboard
 channel inputcheck
+channel powersystem
+channel sessiondone
+channel powermenu
+channel powerready
 broker @audioadmin=admin/audio @launchview=view/launcher %rules/launcher=audio:audio,files:files @fsadmin=admin/files @settingsadmin=admin/settings @settingsview=view/settingsd %rules/settingsd=settings:files,files:files
 native virtiod @disk=disk @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
 service fsd @disk=block @fsadmin=services @fsready=ready %files-root=/home %settings-root=/settings %format=1 %uuid={phone.DISK_UUID} %writable=1
 require fsready 60000 7265616479
+service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready
+require powerready 5000 7265616479
 service audio-fake @audioadmin=services
 service oscar-settingsd @settings=window @settingsadmin=admin @settingsview=services
 native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @settings=settings @keyboard=client/keyboard @inputcheck=client/inputcheck %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %scale={scale} %mobile=1 %phone-lock={int(lock)} %boot-epoch=1795460000
-native oscar-launcher @launch=windowd @launchview=services @module/oscar-notepad=module/oscar-notepad @module/oscar-chat-gui=module/oscar-chat-gui %touch=1 %screen-width={w} %screen-height={h} {fonts}
+native oscar-launcher @launch=windowd @launchview=services @powermenu=power-menu @module/oscar-notepad=module/oscar-notepad @module/oscar-chat-gui=module/oscar-chat-gui %touch=1 %max-width={w-8} %max-height={h-64} %screen-width={w} %screen-height={h} {fonts}
 native oscar-keyboard @keyboard=window %width={w} %screen-height={h}
 native oscar-inputcheck @inputcheck=window {fonts}
-sleep 86400000
+require sessiondone 86400000 646f6e65
+reboot powersystem
 """
 
 
@@ -84,6 +91,25 @@ def check(qmp, child, out, dims, scale, layout, lock):
             if pixels[px:px+3] == bytes.fromhex('aaaaaa'): break
             if time.monotonic()>end: raise RuntimeError('no unlock button after enrollment')
             time.sleep(.2)
+        # A long hold can open the system power dialog over a PIN-protected phone.
+        # Outside touches stay in the dialog. Cancel returns to the same locked screen.
+        qmp.key('power 1250')
+        phone.wait_for(child,out/'qemu.log','launcher: power dialog shown',8)
+        time.sleep(.6)
+        # Ignore the clock face, which can advance while the dialog is open.
+        def lower_half(frame):
+            return frame[(height//2)*width*3:]
+        over_lock=lower_half(screen('power-over-lock'))
+        if over_lock==lower_half(pixels): raise RuntimeError('power dialog did not appear over the Lock Screen')
+        tap(w/2,h-54)
+        if lower_half(screen('power-after-outside-touch'))!=over_lock:
+            raise RuntimeError('touch outside the power dialog changed the locked screen')
+        qmp.key('esc')
+        phone.wait_for(child,out/'qemu.log','launcher: power dialog: Cancel',5)
+        end=time.monotonic()+5
+        while lower_half(screen('power-cancelled'))!=lower_half(pixels):
+            if time.monotonic()>end: raise RuntimeError('Cancel did not restore the PIN-protected Lock Screen')
+            time.sleep(.15)
         finger(w/2,h-8,w/2,h-95)
         for key in '583194': qmp.key(key)
         time.sleep(1.5)
@@ -243,7 +269,7 @@ def main():
     layout=json.loads(subprocess.check_output([phone.ROOT/'desktop/target/release/examples/layout',str(width//scale),str(height//scale)],text=True))
     with tempfile.TemporaryDirectory(prefix='touch-',dir=phone.ROOT/'target') as tmp, tempfile.TemporaryDirectory(prefix='touch-qmp-') as sock:
         bundle=Path(tmp)/'modules'
-        phone.pack(bundle,[(name,phone.NATIVE/name) for name in ['init','virtiod','fsd','serviced','audio-fake']]
+        phone.pack(bundle,[(name,phone.NATIVE/name) for name in ['init','virtiod','fsd','serviced','audio-fake','powerd']]
             +[(name,phone.DESKTOP/name) for name in ['oscar-session','oscar-windowd','oscar-inputcheck','oscar-keyboard','oscar-settingsd','oscar-launcher','oscar-notepad','oscar-chat-gui']]
             +[(name,phone.ROOT/'desktop/fonts'/name) for name in phone.FONTS]+[('init.conf',out/'init.conf')])
         disk=Path(tmp)/'userdata.img'

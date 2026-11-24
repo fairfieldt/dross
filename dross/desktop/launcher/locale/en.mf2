@@ -25,6 +25,11 @@ shut-down = {{Shut Down}}
 restart-question = {{Close apps and restart?}}
 shut-down-question = {{Close apps and shut down?}}
 
+power-title = {{Shut Down}}
+power-banner = {{Dross}}
+power-question = {{What do you want the computer to do?}}
+power-cancel = {{Cancel}}
+
 permission-title = {{Permission}}
 permission-microphone = {{{$command} wants to listen to the microphone.}}
 permission-bluetooth = {{{$command} wants to find and connect Bluetooth devices.}}

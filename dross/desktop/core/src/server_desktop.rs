@@ -57,6 +57,8 @@ pub(super) struct Desktop {
     pub panel_protocol: bool,
     pub panel_wanted: Option<u32>,
     pub panel_requests: Vec<(Client, u32)>,
+    /// The lock screen, while it's up (server_power).
+    pub lock: Option<super::power::Lock>,
 }
 fn tray_width(icons: usize) -> u32 {
     TRAY_W.max(6 + TRAY_STEP * icons as u32 + 2)
@@ -69,7 +71,7 @@ fn apps<'a>(windows: &'a [Window], tray: &[Client]) -> Vec<&'a Window> {
     let mut result: Vec<&Window> = Vec::new();
     let mut roots: Vec<_> = windows
         .iter()
-        .filter(|w| !w.popup && w.parent.is_none() && !tray.contains(&w.owner))
+        .filter(|w| !w.popup && !w.system && w.parent.is_none() && !tray.contains(&w.owner))
         .collect();
     roots.sort_by_key(|w| w.id);
     for w in roots {

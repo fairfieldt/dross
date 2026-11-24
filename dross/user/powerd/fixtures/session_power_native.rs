@@ -11,6 +11,10 @@
 //! `unix-reboot` with a writable fsd disk and a display owner that never proves its drain, as hallow's session has;
 //! the model SMC cuts the power the moment it takes the restart, as the real one does, so the host can check the
 //! disk was finished (clean, no journal to replay) before the platform restart.
+//! The power button's dialog (powerd::platform::Prompt), with the launcher on `power-menu`: `button-dialog-off` and
+//! `button-dialog-restart` (the launcher shows it and the user chooses), `button-dialog-cancel` (Cancel, then nothing
+//! ends for longer than the answer bound, then the menu restarts) and `button-silent` (a launcher that never answers:
+//! the button powers off after the bound). `button` has no launcher route, so it powers off at once.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -93,7 +97,7 @@ fn smc(b: Bootstrap) -> i32 {
     let send = |e: Event| sys::channel_write(b.handle("events").unwrap(), &e.encode(), &[]).unwrap();
     let (press, release) = (Event::PowerButton { pressed: true }, Event::PowerButton { pressed: false });
     match &case[..] {
-        b"button" => {
+        b"button" | b"button-dialog-off" | b"button-dialog-restart" | b"button-dialog-cancel" | b"button-silent" => {
             sleep(300);
             send(press);
             send(release);
@@ -129,13 +133,41 @@ fn smc(b: Bootstrap) -> i32 {
 
 /// The launcher's power menu: one choice.
 fn launcher(b: Bootstrap) -> i32 {
+    let menu = b.handle("power-menu").unwrap();
+    let case = b.value("case").unwrap_or("");
+    if let Some(dialog) = case.strip_prefix("button-") {
+        // The power button's dialog: powerd asks, the stand-in shows it, then answers as the user would.
+        if dialog == "silent" {
+            park();
+        }
+        let asked = receive(menu, 5000);
+        dross_rt::println!("session-power CPU: launcher heard {:?}", asked.as_deref().map(core::str::from_utf8));
+        if asked.as_deref() != Some(powerd::platform::ASK) {
+            park();
+        }
+        sys::channel_write(menu, powerd::platform::SHOWN, &[]).unwrap();
+        sleep(500);
+        let choice: &[u8] = match dialog {
+            "dialog-restart" => b"rest",
+            "dialog-cancel" => powerd::platform::CANCELLED,
+            _ => b"poff",
+        };
+        sys::channel_write(menu, choice, &[]).unwrap();
+        if dialog == "dialog-cancel" {
+            // Longer than the answer bound: a cancelled dialog must end nothing. Then the menu restarts.
+            sleep(powerd::platform::ANSWER_NS / 1_000_000 + 2000);
+            dross_rt::println!("session-power CPU: launcher still running after Cancel; menu restarts");
+            sys::channel_write(menu, b"rest", &[]).unwrap();
+        }
+        park()
+    }
     let choice = match b.value("case") {
-        Some("menu-restart" | "lid-button" | "stuck-end") => b"rest",
+        Some("menu-restart" | "phone-restart" | "lid-button" | "stuck-end") => b"rest",
         _ => b"poff",
     };
     // After lid-button's events, so a release that wrongly ended the session would show.
     sleep(if b.value("case") == Some("lid-button") { 2000 } else { 300 });
-    sys::channel_write(b.handle("power-menu").unwrap(), choice, &[]).unwrap();
+    sys::channel_write(menu, choice, &[]).unwrap();
     park()
 }
 
@@ -206,19 +238,27 @@ fn main(boot: Handle) -> i32 {
     } else {
         ""
     };
-    let conf = alloc::format!(
-        "{disk_conf}{stuck_channel}channel smcpower\nchannel smcsystem\nchannel smcevents\nchannel smcready\nchannel sessiondone\n\
-         channel powersystem\nchannel powermenu\nchannel powerready\n\
-         native apple-smc @report=report @smcpower=power @smcsystem=restart @smcevents=events @smcready=ready %chip=33042 %board=apple,j413\n\
-         require smcready 5000 7265616479\n\
-         {part_conf}\
-         service powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events @sessiondone=session{menu}{part_route} @powerready=ready\n\
-         require powerready 5000 7265616479\n\
-         {launcher}\
-         require sessiondone 20000 646f6e65\n\
-         {stuck}\
-         reboot powersystem\n"
-    );
+    let conf = if case.starts_with("phone-") {
+        alloc::format!(
+            "channel usbdone\nchannel powermenu\nchannel powerready\n\
+             service powerd @powermenu=power-menu @usbdone=session/kernel @powerready=ready %end-stop=1 %stop-ms=10000\n\
+             require powerready 5000 7265616479\n{launcher}wait-session usbdone 5000\nreboot\n"
+        )
+    } else {
+        alloc::format!(
+            "{disk_conf}{stuck_channel}channel smcpower\nchannel smcsystem\nchannel smcevents\nchannel smcready\nchannel sessiondone\n\
+             channel powersystem\nchannel powermenu\nchannel powerready\n\
+             native apple-smc @report=report @smcpower=power @smcsystem=restart @smcevents=events @smcready=ready %chip=33042 %board=apple,j413\n\
+             require smcready 5000 7265616479\n\
+             {part_conf}\
+             service powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events @sessiondone=session{menu}{part_route} @powerready=ready\n\
+             require powerready 5000 7265616479\n\
+             {launcher}\
+             require sessiondone 20000 646f6e65\n\
+             {stuck}\
+             reboot powersystem\n"
+        )
+    };
     dross_rt::println!("session-power CPU: {case}");
     let system = b.handle("resource/system").unwrap();
     let dup = |h| sys::dup(h, dross_abi::rights::ALL).unwrap();
@@ -272,7 +312,8 @@ fn main(boot: Handle) -> i32 {
         sequence.push_str(core::str::from_utf8(&bytes).unwrap());
     }
     // Metadata, warning, PMU cells (F sets the shutdown flag), final command.
-    let expected = if matches!(case, "menu-restart" | "lid-button" | "unix-reboot" | "unix-reboot-disk" | "stuck-end") { "MWPR" } else { "MwFO" };
+    let expected = if matches!(case, "menu-restart" | "lid-button" | "unix-reboot" | "unix-reboot-disk" | "stuck-end"
+        | "button-dialog-restart" | "button-dialog-cancel") { "MWPR" } else { "MwFO" };
     let mut quiesce = String::new();
     while let Some(bytes) = receive(preport, 0) {
         quiesce.push_str(core::str::from_utf8(&bytes).unwrap());

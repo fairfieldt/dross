@@ -589,6 +589,7 @@ mod tests {
 
     fn key(s: &mut Server, key: Key) {
         s.input(Input::press(key, Mods(0)));
+        s.input(Input::Key { usage: 0, logical: key, state: KeyState::Release, mods: Mods(0) });
     }
     fn tap(s: &mut Server, x: i32, y: i32) {
         for down in [true, false] {

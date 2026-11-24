@@ -145,7 +145,7 @@ def check(text, name='init.conf', move_only=None):
                 if chan.startswith('!') or chan.startswith('/'):
                     continue
                 take(n, chan.lstrip('+'), chan.startswith('+'))
-        elif w[0] in ('require', 'wait') and len(w) > 1:
+        elif w[0] in ('require', 'wait', 'wait-session') and len(w) > 1:
             take(n, w[1])
         elif w[0] in ('reboot', 'poweroff') and len(w) == 2:
             take(n, w[1])

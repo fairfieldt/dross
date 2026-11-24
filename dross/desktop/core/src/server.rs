@@ -17,6 +17,9 @@ mod desktop_files;
 mod desktop;
 #[path = "server_home.rs"]
 mod home;
+#[path = "server_power.rs"]
+mod power;
+pub use power::{HOLD_NS, LOCK_FACE_NS, PowerKey};
 pub use desktop::{AppIcon, CLOCK_PRESS};
 pub use home::{HomeApp, HomeLayout, MAX_HOME_APPS, TOUCH, Target, home_apps, label_lines};
 use crate::{
@@ -117,6 +120,8 @@ struct Window {
     modal: bool,
     /// A tray panel in the touch shell: shown over whatever is shown, Home included (`window_visible`).
     tray: bool,
+    /// The system's (server_power): above everything, and everything else takes no input while it's open.
+    system: bool,
 }
 impl Window {
     /// Takes these rectangles of a client's frame into this window's pixels. They're inside the window, with something
@@ -516,6 +521,10 @@ pub struct Server {
     closing_apps: bool,
     /// Clients whose windows open in the middle of the screen.
     centered: Vec<Client>,
+    /// Clients whose windows are the system's (server_power).
+    system: Vec<Client>,
+    /// The power key and the lock screen (server_power).
+    power: power::Power,
     /// Clients that read `Adjusted` (`Understands`).
     adjustable: Vec<Client>,
     pinch_clients: Vec<Client>,
@@ -568,6 +577,8 @@ impl Server {
             screenshot_wanted: false,
             closing_apps: false,
             centered: Vec::new(),
+            system: Vec::new(),
+            power: power::Power::default(),
             adjustable: Vec::new(),
             pinch_clients: Vec::new(),
             over: Vec::new(),
@@ -609,7 +620,8 @@ impl Server {
         core::mem::take(&mut self.screenshot_wanted)
     }
     pub fn take_launcher_request(&mut self) -> bool {
-        core::mem::take(&mut self.launcher_wanted)
+        // Not while the system asks something: the launcher is showing that.
+        core::mem::take(&mut self.launcher_wanted) && self.system_window().is_none()
     }
     /// Asks launcher-owned applications to close normally, keeping their windows and presentation alive.
     pub fn request_close_apps(&mut self) -> Vec<Delivery> {
@@ -768,6 +780,8 @@ impl Server {
                 .map_or(0, |(_, rank)| *rank)
         };
         self.windows.sort_by_key(|w| rank_of(w.id));
+        // The system's windows stay above everything.
+        self.windows.sort_by_key(|w| w.system);
         for (window, rank) in &ranks {
             if *rank != 0 {
                 self.damage_window(Some(*window));
@@ -864,6 +878,7 @@ impl Server {
             parent: Some(parent),
             modal: false,
             tray: false,
+            system: false,
             text: TextState::default(),
             x: placed.x,
             y: placed.y,
@@ -898,8 +913,10 @@ impl Server {
         Ok(())
     }
     fn set_focus(&mut self, id: Option<u32>, out: &mut Vec<Delivery>) {
-        // Keep the focused app for wake. A closing app can still hand its place to the next one.
-        if self.focus == id || (self.phone_locked() && self.windows.iter().any(|w| Some(w.id) == self.focus)) {
+        let id = self.focus_allowed(id);
+        // Preserve the app for wake while allowing the system power dialog to take focus.
+        if self.focus == id || (self.phone_locked() && self.system_window().is_none()
+            && self.windows.iter().any(|w| Some(w.id) == self.focus)) {
             return;
         }
         self.dismiss_popup(out);
@@ -935,7 +952,7 @@ impl Server {
             self.text_seat.home = true;
         }
         self.text_focus_changed(out);
-        if self.phone_locked() { return; }
+        if self.phone_locked() && self.system_window().is_none() { return; }
         if let Some(w) = self.windows.iter().find(|w| Some(w.id) == id) {
             out.push(Self::delivery(w, 0, Message::Focus(true)));
             if self.keyboard != (0, [0; 6]) {
@@ -1014,7 +1031,9 @@ impl Server {
             {
                 return Err(Fault::Ownership);
             }
-            let (width, height) = if tray_panel {
+            // A system window keeps its size and opens in the middle, in the touch shell too.
+            let system = child.is_none() && self.system.contains(&client);
+            let (width, height) = if tray_panel || system {
                 let size = self.work_size();
                 (width.min(size.0), height.min(size.1))
             } else if self.text_seat.mobile && shared {
@@ -1137,6 +1156,13 @@ impl Server {
                 }
                 root
             });
+            if system && self.system_window().is_none() {
+                self.power.previous_focus = self.focus;
+                self.capture = None;
+                self.drag = None;
+                self.resize = None;
+                self.text_seat.editing = Default::default();
+            }
             self.damage_desktop();
             self.windows.push(Window {
                 id,
@@ -1148,12 +1174,12 @@ impl Server {
                 popup: false,
                 x: if tray_panel {
                     self.tray_panel_x(width + BORDER * 2)
-                } else if self.text_seat.mobile && child.is_none() {
+                } else if self.text_seat.mobile && child.is_none() && !system {
                     0
                 } else {
                     x
                 },
-                y: if self.text_seat.mobile && child.is_none() {
+                y: if self.text_seat.mobile && child.is_none() && !system {
                     self.status_height() as i32
                 } else {
                     y
@@ -1170,6 +1196,7 @@ impl Server {
                 parent: child.map(|c| c.parent).or(tray_parent),
                 modal: child.is_some_and(|c| c.modal),
                 tray: tray_panel,
+                system,
             });
             out.push(Self::delivery(
                 self.windows.last().unwrap(),
@@ -1524,7 +1551,15 @@ impl Server {
         }
         // The top window never has a modal child, which would be above it.
         if self.focus == Some(w.id) {
-            self.set_focus(self.windows.last().map(|w| w.id), out);
+            let top = self.windows.last().map(|w| w.id);
+            let next = if w.system && self.system_window().is_none() {
+                self.power.previous_focus.take().and_then(|prior| {
+                    self.windows.iter().find(|w| w.id == prior).map(|w| w.id).or(top)
+                })
+            } else {
+                top
+            };
+            self.set_focus(next, out);
         }
         self.update_cursor();
     }
@@ -1586,6 +1621,10 @@ impl Server {
     }
     /// Keys the window server keeps for itself: true if this was one.
     fn window_key(&mut self, key: Key, state: KeyState, mods: Mods, out: &mut Vec<Delivery>) -> bool {
+        // While the system asks something, every key is for its window.
+        if self.system_window().is_some() {
+            return false;
+        }
         match key {
             Key::PrintScreen if self.desktop.launcher => {
                 self.screenshot_wanted |= state == KeyState::Press;
@@ -1658,6 +1697,14 @@ impl Server {
     }
     /// A key, as the layout makes it out: the window server's own, the composer's, or the focused window's.
     fn key(&mut self, usage: u8, key: Key, state: KeyState, mods: Mods, text: Option<String>, out: &mut Vec<Delivery>) {
+        // The power key is the launcher's power dialog, or the lock screen (server_power). The focused window still
+        // hears it, unless the screen is locked.
+        if key == Key::Power && (self.desktop.launcher || self.phone_lock_enabled()) {
+            self.power_key(state, out);
+            if self.desktop.lock.is_some() || self.phone_lock_enabled() {
+                return;
+            }
+        }
         if !self.desktop.switcher.is_empty() && !mods.has(self.desktop.modifier) {
             self.finish_switch(true, out);
         }
@@ -1700,8 +1747,10 @@ impl Server {
     /// Only the trusted seat backend calls this, never an application connection.
     pub fn input(&mut self, input: Input) -> Vec<Delivery> {
         let mut out = Vec::new();
-        if self.phone_lock_input(input, &mut out)
-            || self.edit_gesture(input, &mut out)
+        let system_modal = self.system_window().is_some();
+        if self.power_guard(&input, &mut out)
+            || (!system_modal && self.phone_lock_input(input, &mut out))
+            || (!system_modal && !self.phone_locked() && self.edit_gesture(input, &mut out))
             || self.touch_frame(input, &mut out)
         {
             return out;
@@ -1710,7 +1759,7 @@ impl Server {
             self.text_seat.pointer_hidden = self.text_seat.in_touch;
             self.add_damage(self.screen.bounds());
         }
-        if self.activity_input(input, &mut out) || self.panel_input(input, &mut out) {
+        if !system_modal && (self.activity_input(input, &mut out) || self.panel_input(input, &mut out)) {
             return out;
         }
         if let Some(events) = self.touch_pointer(input) {
@@ -1831,7 +1880,7 @@ impl Server {
                     self.add_damage(pointer_area((x, y), self.cursor));
                 }
                 self.pointer = (x, y);
-                if self.desktop_file_pointer(x, y, down, &mut out) || self.desktop_pointer(x, y, down, &mut out) {
+                if !system_modal && (self.desktop_file_pointer(x, y, down, &mut out) || self.desktop_pointer(x, y, down, &mut out)) {
                     self.update_cursor();
                     return out;
                 }
@@ -2038,7 +2087,7 @@ impl Server {
         depth: u32,
     ) {
         let(screen,rect)=target;
-        if seat.mobile || seat.visible || desktop.activities.draws() || !desktop.switcher.is_empty() || rect.y + rect.h as i32 > screen.height() as i32 - desktop::TASKBAR_H as i32 {
+        if seat.mobile || seat.lock.showing() || desktop.lock.is_some() || seat.visible || desktop.activities.draws() || !desktop.switcher.is_empty() || rect.y + rect.h as i32 > screen.height() as i32 - desktop::TASKBAR_H as i32 {
             let mut clipped = Clipped {
                 canvas: screen,
                 clip: rect,
@@ -2117,7 +2166,13 @@ impl Server {
         desktop: &desktop::Desktop,
         c: &mut impl Painter,
     ) {
-        if seat.lock.showing() { phone_lock::paint(&seat.lock,desktop,c); return; }
+        if seat.lock.showing() {
+            phone_lock::paint(&seat.lock, desktop, c);
+            for w in windows.iter().filter(|w| w.system) {
+                Self::paint_window(windows, w, focus, seat, c);
+            }
+            return;
+        }
         if let Some(image) = &desktop.wallpaper {
             c.blit(image, 0, 0);
         } else if let Some(color) = desktop.background {
@@ -2210,15 +2265,26 @@ impl Server {
     ) {
         // A tray panel opened on Home is drawn after Home, which the touch shell draws over the windows.
         let over_home = |w: &Window| seat.mobile && seat.home && w.tray && w.parent.is_none();
-        for w in windows.iter().filter(|w| !over_home(w)) {
+        for w in windows.iter().filter(|w| !over_home(w) && !w.system) {
             Self::paint_window(windows, w, focus, seat, c);
         }
         text_input::paint_shell(seat, windows, &desktop.tray, desktop.minute, c);
-        for w in windows.iter().filter(|w| over_home(w)) {
+        for w in windows.iter().filter(|w| over_home(w) && !w.system) {
             Self::paint_window(windows, w, focus, seat, c);
         }
         desktop::paint(windows, focus, seat, desktop, c);
         desktop.activities.paint(c,desktop.minute,desktop.twelve_hour);
+        // The lock screen covers everything but the system's windows, which go over it and the taskbar alike.
+        if let Some(lock) = &desktop.lock {
+            power::paint_lock(lock, c);
+        }
+        for w in windows.iter().filter(|w| w.system) {
+            Self::paint_window(windows, w, focus, seat, c);
+        }
+        // A locked screen shows no pointer, unless the system is asking something over it.
+        if desktop.lock.is_some() && !windows.iter().any(|w| w.system) {
+            return;
+        }
         // The pointer is drawn by the compositor, never by clients. Runs keep a renderer's draws few.
         let Some(cursor) = cursor else { return };
         let (hot_x, hot_y, rows, mirrored) = cursor.shape();

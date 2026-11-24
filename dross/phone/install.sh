@@ -14,7 +14,9 @@
 #   [optional] ship.py --missing, only if this checkout's ship.py has it, bounded, never fatal;
 #   5. `usb_console.py --restart`, read the file again; 6. one update round (--fastboot, both slots, reboot).
 # Never erases, wipes (-w) or locks. DRY_RUN=1 prints the commands without running them. SKIP_SHIP=1 skips the
-# optional step; SHIP_TIMEOUT (default 900 s) bounds it.
+# optional step; SHIP_TIMEOUT (default 900 s) bounds it. SLOT=a or SLOT=b writes only that slot and makes it active,
+# so the other keeps the image it had as the bootloader's fallback (default SLOT=both). On the 6T every partition
+# write first needs a fresh, affirmative bootloader battery reading of 3600..4400 mV (flash_power.py).
 set -euo pipefail
 
 [ $# -eq 6 ] || { sed -n '2,9p' "$0" >&2; exit 64; }
@@ -26,10 +28,12 @@ SHIP=$DROSS/dross/desktop/tools/ship.py
 SSH6=$TOOLS/ssh6.py
 [ -f "$SSH6" ] || SSH6=$DROSS/dross/phone/ssh6.py
 DRY=${DRY_RUN:-0}
+SLOT=${SLOT:-both}
 MAX=67108864   # boot_a and boot_b are 0x4000000 on both phones
 
 die() { echo "install.sh: $*" >&2; exit 1; }
 [ -f "$CONSOLE" ] || die "no $CONSOLE: run from a dross checkout or set DROSS"
+case "$SLOT" in a|b|both) ;; *) die "SLOT must be a, b or both" ;; esac
 [ -f "$IMG" ] || die "no image $IMG"
 [ -f "$KEY" ] || die "no key $KEY"
 size=$(wc -c < "$IMG" | tr -d ' ')
@@ -64,10 +68,26 @@ fastboot_up() {  # wait for the phone in fastboot, up to 60 s
   die "$SERIAL did not reach fastboot within 60 s"
 }
 on_phone() { g python3 "$SSH6" --wait "${WAIT:-180}" "$SERIAL" "$KEY" "$@"; }
+flash_partition() {
+  if [ "$MACHINE" = oneplus6t ] || [ "$SERIAL" = 26f89353 ]; then
+    if [ "$DRY" = 1 ]; then echo '+ require affirmative 6T flash check and 3600..4400 mV'; else
+      # Fresh before EACH partition, not a cached reading from before the RAM boot. Pipefail also rejects
+      # a partial reply followed by a fastboot error. Do not log `getvar all`: it contains identifiers.
+      g fastboot -s "$SERIAL" getvar all 2>&1 | python3 "$TOOLS/flash_power.py" || die 'unsafe or unknown power; not flashing'
+    fi
+  fi
+  g fastboot -s "$SERIAL" flash "$1" "$IMG"
+}
 flash_both() {
-  g fastboot -s "$SERIAL" flash boot_a "$IMG"
-  g fastboot -s "$SERIAL" flash boot_b "$IMG"
-  g fastboot -s "$SERIAL" set_active a
+  if [ "$SLOT" = both ]; then
+    flash_partition boot_a
+    flash_partition boot_b
+    g fastboot -s "$SERIAL" set_active a
+  else
+    # One slot: the other keeps the image it had, and the bootloader falls back to it if this one never boots.
+    flash_partition "boot_$SLOT"
+    g fastboot -s "$SERIAL" set_active "$SLOT"
+  fi
   getvar
 }
 bounded() {  # bounded SECONDS CMD...: run CMD in its own process group, end that group after SECONDS
@@ -115,7 +135,7 @@ g python3 "$CONSOLE" --fastboot --serial "$SERIAL"
 fastboot_up
 wait || true
 
-step "3. flash boot_a and boot_b, set_active a, reboot"
+step "3. flash (slot $SLOT), set active, reboot"
 flash_both | tee "$RESULTS/getvar-after-flash.txt"
 console console-2-first-boot
 g fastboot -s "$SERIAL" reboot
@@ -148,7 +168,7 @@ got=$(on_phone "cat $FILE"); echo "$got"
 [ "$DRY" = 1 ] || [ "$got" = "$TOKEN" ] || die "the file on /disk/home did not survive the restart"
 echo "persistence: ok"
 
-step "6. update round: --fastboot, both slots, set_active a, reboot"
+step "6. update round: --fastboot, flash (slot $SLOT), set active, reboot"
 g python3 "$CONSOLE" --fastboot --serial "$SERIAL"
 fastboot_up
 wait || true
@@ -160,6 +180,6 @@ got=$(on_phone "cat $FILE"); echo "$got"
 [ "$DRY" = 1 ] || [ "$got" = "$TOKEN" ] || die "the file on /disk/home did not survive the update"
 wait || true
 
-step "done: Dross on boot_a and boot_b, slot a active, file kept across a restart and an update"
+step "done: Dross on slot $SLOT, file kept across a restart and an update"
 } 2>&1 | tee "$RESULTS/install.log"
 exit "${PIPESTATUS[0]}"

@@ -4,11 +4,13 @@ from pathlib import Path
 import hashlib
 import io
 import json
+import sys
 import tarfile
-import urllib.request
 
 HERE = Path(__file__).resolve().parent
 OUT = HERE.parent / 'target/deck-mesa'
+sys.path.insert(0, str(HERE.parent / 'tools'))
+import pinned  # noqa: E402
 
 
 def main():
@@ -19,10 +21,8 @@ def main():
     for package in manifest:
         url = package['url']
         archive = cache / url.rsplit('/', 1)[1]
-        if not archive.exists():
-            temporary = archive.with_suffix('.download')
-            urllib.request.urlretrieve(url, temporary)
-            temporary.replace(archive)
+        # Alpine drops old versions from its mirrors: the input store (tools/pinned.py) keeps the pinned file.
+        pinned.fetch(url, package['sha256'], archive)
         data = archive.read_bytes()
         if hashlib.sha256(data).hexdigest() != package['sha256']:
             raise SystemExit(f'Checksum mismatch: {archive}')

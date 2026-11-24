@@ -15,6 +15,7 @@ mod deck_plan;
 pub mod deck_wifi;
 pub mod display_idle;
 pub mod events;
+pub mod fajita_charge;
 pub mod lid;
 pub mod participant;
 pub mod platform;

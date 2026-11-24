@@ -58,6 +58,14 @@ fn a_plugged_in_phone_decodes() {
 }
 
 #[test]
+fn charge_path_separates_register_command_from_actual_enable_and_post_jeita_limit() {
+    let s = with(&[(0x1042, 0), (0x1051, 0x80), (0x100a, 3), (0x100b, 0x90)]);
+    assert_eq!(s.charge_path_line().to_string(), "charge-path cmd=0 src-bit=1 polarity-bit=0 valid-input=1 disabled=0 force-zero=0 enabled=1 post-jeita-raw=03");
+    let s = with(&[(0x1042, 1), (0x1051, 0x40), (0x100a, 0), (0x100b, 0x60)]);
+    assert_eq!(s.charge_path_line().to_string(), "charge-path cmd=1 src-bit=0 polarity-bit=1 valid-input=0 disabled=1 force-zero=1 enabled=0 post-jeita-raw=00");
+}
+
+#[test]
 fn console_lines() {
     let s = summary(&plugged());
     assert_eq!(s.pmic_line().to_string(), "pmic type=51 subtype=15 v2.0 PMI8998 fg=10/11");
@@ -72,14 +80,14 @@ fn console_lines() {
     );
     assert_eq!(
         s.charger_line().to_string(),
-        "charger state=charging phase=fast step=0 en=1 fcc=500mA pre=150mA fv=4350.0mV jeita=hard:1 soft:f cc-1000mA \
+        "charger state=charging phase=fast step=0 cmd=1 fcc=500mA pre=150mA fv=4350.0mV jeita=hard:1 soft:f cc-1000mA \
          temp=0 err=00 wd=0 bark=16s bite=3 stop=0 wd-sts=0"
     );
     assert_eq!(s.brief().to_string(), "soc=82% vbat=4109mV ibat=-350mA(in) temp=34.3C usb=1 state=charging");
     let raw = decode::Raw(&sample(&plugged()), 0..2).to_string();
     assert_eq!(raw, "0102:00.02.51.15 4005:10");
     // Every line stays short enough for one kernel log record and one camera line.
-    for line in [s.pmic_line().to_string(), s.gauge_line().to_string(), s.usb_line().to_string(), s.charger_line().to_string()] {
+    for line in [s.pmic_line().to_string(), s.gauge_line().to_string(), s.usb_line().to_string(), s.charger_line().to_string(), s.charge_path_line().to_string()] {
         assert!(line.len() < 160, "{line}");
     }
 }
@@ -317,3 +325,6 @@ fn the_oneplus_6_boot_decodes_as_it_printed() {
     // The watchdog timer is off; WDOG_STATUS bit 0 is set.
     assert_eq!((c.watchdog_enabled(), c.wdog_status), (false, 0x01));
 }
+
+#[path = "recovery_tests.rs"]
+mod recovery_control;

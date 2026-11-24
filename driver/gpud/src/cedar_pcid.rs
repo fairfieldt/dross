@@ -29,6 +29,8 @@ pub struct Grant {
     pub sclk_khz: u32,
     pub scanout_token: u64,
     pub splash_base: Option<u64>,
+    /// When the scanout came up (sys::clock), with the boot screen on it when there is one.
+    pub link_up_ns: u64,
     /// The HDMI sink's audio, if it takes 48 kHz stereo PCM: started for audiod over `@hdmi` (audiod::afmt).
     pub audio: Option<gpud_platform::atom::audio::HdmiAudio>,
 }
@@ -129,6 +131,7 @@ pub fn bring_up(boot: &Bootstrap) -> Result<Grant> {
         && oscar_scanout::boot::BootLog::source(boot).is_some();
     let mut card = PciCard { device, mmio, rom, vram, vram_visible, splash };
     let lit = cedar_bringup::bring_up(&mut card).map_err(|e| anyhow!("Cedar bring-up: {e}"))?;
+    let link_up_ns = sys::clock();
     let image = gpud_platform::atom::Image::parse(&lit.rom, 0x1002, 0x68f9).map_err(|e| anyhow!("ROM: {e}"))?;
     let sclk_khz = gpud_platform::cedar::read_clocks(&image, &mut Clocks(&mut card)).map_or(0, |c| c.engine_10khz * 10);
     let notification = sys::notify_create().map_err(|e| anyhow!("notification: {e:?}"))?;
@@ -147,6 +150,7 @@ pub fn bring_up(boot: &Bootstrap) -> Result<Grant> {
         width: lit.mode.width as u32, height: lit.mode.height as u32, pitch: lit.pitch, sclk_khz,
         scanout_token: u64::from_le_bytes(token),
         splash_base: card.splash.then_some(vram + SCANOUT_OFFSET),
+        link_up_ns,
         audio: lit.audio,
     })
 }

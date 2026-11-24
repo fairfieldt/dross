@@ -1,6 +1,6 @@
 use oscar_desktop::{
     canvas::Rect,
-    protocol::{Input, Key, Message, Mods, Packet, TouchPhase},
+    protocol::{Input, Key, KeyState, Message, Mods, Packet, TouchPhase},
     server::Server,
 };
 
@@ -60,12 +60,14 @@ fn credentials_are_required_before_open_and_a_stale_verification_cannot_unlock()
         s.set_clipboard(1, id, b"private".to_vec()),
         Err(oscar_desktop::protocol::Fault::Ownership)
     );
-    s.input(Input::press(Key::Power, Mods(0))); // lock again before the response
+    s.input(Input::press(Key::Power, Mods(0)));
+    s.input(Input::Key { usage: 0x66, logical: Key::Power, state: KeyState::Release, mods: Mods(0) }); // lock again before the response
     s.finish_passcode(true);
     s.phone_idle(5);
     assert!(s.phone_locked());
     assert!(s.render().pixels().iter().all(|p| *p == 0));
     s.input(Input::press(Key::Power, Mods(0)));
+    s.input(Input::Key { usage: 0x66, logical: Key::Power, state: KeyState::Release, mods: Mods(0) });
     enter(&mut s);
     enter_pin(&mut s, "987654");
     assert_eq!(s.take_passcode_attempt(), Some(*b"987654"));

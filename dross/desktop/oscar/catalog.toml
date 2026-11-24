@@ -33,7 +33,9 @@
 # Capabilities: gpu (a hardware 3D GPU for programs), vulkan (a Vulkan driver for programs: hardware, or lavapipe on
 # the CPU), gl (OpenGL for Linux programs: hardware, or softpipe on the CPU), network, audio, files (a writable disk
 # for the user's files), camera, microphone, location (a GPS receiver's control), linux (the Linux compatibility layer
-# with a root: an app that runs as `linux` needs it, and a Linux helper ships only where it is).
+# with a root: an app that runs as `linux` needs it, and a Linux helper ships only where it is), touch (a touch screen:
+# the on-screen keyboard), phone (a handset: a short press of the power key locks the screen, and holding it asks to
+# shut down; elsewhere a press asks).
 #
 # [platforms.NAME]   one per `cargo xtask image NAME` that has a desktop
 #   provides         the capabilities its image gives programs
@@ -268,7 +270,6 @@ reach = ["network", "resources"]
 
 # What still reads data outside the file service, and why. Each goes when its app reads its folder instead.
 [transitional]
-doom = "On five, which doesn't run the desktop graph yet, rv-desktop gives Linux Doom /freedoom1.wad in the Linux root (%iwad), not Doom/ in the user's files."
 
 # Command-line programs in the Linux root of every image whose platform provides `linux`, which tools/ship.py
 # --net-tools also sends. `builder` runs with --arch ARCH and writes under `out`; `files` maps what it writes ({arch}:
@@ -290,9 +291,8 @@ builder = "desktop/tools/build-mac-desktop.py"
 provides = ["gpu", "vulkan", "network", "files", "linux"]
 
 [platforms.five]
-ship-exception = "rv-desktop builds its graph in code and starts the launcher itself; it moves to the one desktop graph (desktop/tools/desktop_graph.py)."
 arch = "riscv64"
-builder = "rv64/build-desktop.py"
+builder = "rv64/build-graph.py"
 provides = ["gpu", "gl", "network", "files", "linux", "audio"]
 
 [platforms.aarch64]
@@ -316,7 +316,7 @@ provides = ["gpu", "vulkan", "gl", "network", "files", "linux", "audio", "microp
 [platforms.phone]
 arch = "aarch64"
 builder = "phone/shell_image.py"
-provides = ["location", "files", "touch", "linux"]
+provides = ["location", "files", "touch", "linux", "phone"]
 # Too big for the boot partition with the rest (64 MiB): the image lists them and ship.py --missing, run by the
 # install after the first boot from flash, puts them on the disk. What the image keeps is what reaches the shell, the
 # disk and the USB console, and the small apps. `linux-root`: the Linux root, at /disk/linux, and with it the Linux
@@ -338,9 +338,6 @@ reason = "Needs a Vulkan driver: QEMU gives programs no GPU, and the x86 image c
 
 [platforms.phone.exceptions.quake]
 reason = "Needs a Vulkan driver module, and the phone's Turnip is still linked into programs rather than a module."
-
-[platforms.five.exceptions.settingsd]
-reason = "rv-desktop builds its graph in code (user/rv-desktop), not the one desktop graph that runs settingsd."
 
 [platforms.five.exceptions.tray]
 reason = "Not yet built or run for RISC-V: its libraries (dross-rt, oscar-wifi-control, powerd and audiod, no_std) have not been compiled for riscv64."

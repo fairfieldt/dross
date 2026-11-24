@@ -62,6 +62,13 @@ impl Server {
     pub fn phone_locked(&self) -> bool {
         self.text_seat.lock.showing()
     }
+    pub(super) fn phone_lock_enabled(&self) -> bool {
+        self.text_seat.lock.screen != Screen::Disabled
+    }
+    pub(super) fn phone_power_press(&mut self, out: &mut Vec<Delivery>) {
+        let next = if self.text_seat.lock.screen == Screen::Asleep { Screen::Glance } else { Screen::Asleep };
+        self.phone_screen(next, out);
+    }
     /// After confirming the new code, wait for the store to acknowledge a durable create.
     pub fn take_passcode_enrollment(&mut self) -> Option<[u8; 6]> {
         let lock = &mut self.text_seat.lock;
@@ -88,6 +95,7 @@ impl Server {
     /// Real phone platforms enable this once. Missing credential state keeps the phone locked.
     pub fn enable_phone_lock(&mut self) {
         if self.text_seat.lock.screen == Screen::Disabled {
+            self.set_power_key(PowerKey::Lock);
             self.text_seat.lock.change(Screen::Glance);
             self.add_damage(self.screen.bounds());
         }
@@ -323,16 +331,7 @@ impl Server {
             _ => None,
         };
         if let Some((Key::Power, state)) = key {
-            if state == KeyState::Press {
-                self.phone_screen(
-                    if self.text_seat.lock.screen == Screen::Asleep {
-                        Screen::Glance
-                    } else {
-                        Screen::Asleep
-                    },
-                    out,
-                );
-            }
+            self.power_key(state, out);
             return true;
         }
         if !self.text_seat.lock.showing() {

@@ -86,6 +86,10 @@ TOUCH = ['@resource/qcom-touch-power=resource/qcom-touch-power', '@resource/qcom
          '%se-base=$qcom-touch-se-base', '%se-size=$qcom-touch-se-size',
          '@resource/qcom-touch-irq=resource/qcom-touch-irq', '%irq=$qcom-touch-irq-source',
          *[f'@hardware/qcom-tlmm-gpio{pin}=hardware/qcom-tlmm-gpio{pin}' for pin in (49, 50, 88, 99, 125)]]
+# The 6T's pack gauge (kernel qcom_gauge_power.rs): power profile 9, SE10's registers and its two bus pads.
+GAUGE = ['@resource/qcom-gauge-power=resource/qcom-gauge-power', '@resource/qcom-gauge-se=resource/qcom-gauge-se',
+         '%se-base=$qcom-gauge-se-base', '%se-size=$qcom-gauge-se-size',
+         *[f'@hardware/qcom-tlmm-gpio{pin}=hardware/qcom-tlmm-gpio{pin}' for pin in (55, 56)]]
 # dwc3d's grants (user/dwc3d/README.md). ufsd installs the Apps/UFS domain when it starts and the USB bank goes beside
 # it: dwc3d asks for the bank until it is there. dwc3d has no UFS grant.
 USB = ['%ufs-domain=ufsd', '@resource/qcom-usb-power=resource/qcom-usb-power',
@@ -134,21 +138,23 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
         # 0 is no end, to both workers. init has nothing more to do but wait (ten years) for the console to say
         # the host asked for a restart, or for the launcher to request restart or power-off.
         usb, session_ms, usb_line = '%usb-stay=1', 0, 'service'
-        end = ['wait usbdone 315360000000', 'sleep 300', 'reboot powersystem']
+        end = ['wait-session usbdone 315360000000', 'sleep 300', 'reboot']
     else:
         until = probe_ms + TAIL_MS
         usb, session_ms, usb_line = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms, 'native'
-        end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot powersystem']
+        end = [*(['wait btdone 5000'] if bluetooth else []), f'wait-session usbdone {until + 1000}', 'sleep 300', 'reboot']
     values = {'ufs': ' '.join(UFS), 'modem_files': ' '.join(MODEM_FILES), 'modem': ' '.join(MODEM),
               'disk_fresh': ' %disk-fresh=1' if fresh_disk else ' %disk-preserve=1' if read_only else '', 'usb': ' '.join(USB) + ' ' + usb, 'usb_line': usb_line,
-              'session_ms': session_ms, 'touch': ' '.join(TOUCH), 'keys': ' '.join(f'@{name}={name}' for name in KEYS),
+              'session_ms': session_ms, 'touch': ' '.join(TOUCH), 'gauge': ' '.join(GAUGE), 'keys': ' '.join(f'@{name}={name}' for name in KEYS),
               'spmi_owner': spmi.owner_line('spmi-keys', 'spmi-vibra', 'spmi-battery'), 'end': end,
               'cutout': f'{cutout[0]}x{cutout[1]}', 'keyboard_width': width // SCALE, 'keyboard_height': height // SCALE,
               'max_width': width // SCALE - 12, 'max_height': height // SCALE - 28,
               'bt_patch_bytes': BT_FIRMWARE['crbtfw21'][1], 'bt_nvm_bytes': BT_FIRMWARE['crnv21'][1],
               'wifi_check': wifi_check or '', 'soak_minutes': f' %minutes={soak_minutes}' if wifi_check == 'soak' else ''}
     checks = {*(['wifi-check'] if wifi_check else []), *(['soak'] if wifi_check == 'soak' else []),
-              *(['hardware-check'] if hardware_check else [])}
+              *(['hardware-check'] if hardware_check else []),
+              # Native charging (qcom-gauged and powerd's charge owner) is the 6T's: its gauge is the one admitted.
+              *(['charging'] if board == 'fajita' else [])}
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     # Nothing is routed beyond the cable, so no Tailscale; Home opens on its own, so no %start.
     # Wi-Fi on every phone image (phone.toml's [features.wifi]): qcom-wland and the modem started at boot.
@@ -211,13 +217,14 @@ def client_key(board):
     return key.with_suffix('.pub')
 
 
-def shell_modules(a, user, desktop, out, built, checks, module):
-    """The optional bundle inventory, before the four loader and init members."""
+def shell_modules(a, user, desktop, out, built, checks, module, board=None):
+    """The optional bundle inventory, before the four loader and init members. The 6T adds its pack gauge's service."""
     return [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
                module(out / 'cargo-spmid/aarch64-unknown-none/release/spmid', 'spmid'),
                module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),
                module(out / 'cargo-vibrad/aarch64-unknown-none/release/phone-vibrad', 'phone-vibrad'),
                module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
+               *([module(user / 'aarch64-unknown-none/release/qcom-gauged', 'qcom-gauged')] if board == 'fajita' else []),
                module(user / 'aarch64-unknown-none/release/serviced', 'serviced'),
                module(user / 'aarch64-unknown-none/release/tcp6-relay', 'tcp6-relay'),
                module(user / 'aarch64-unknown-none/release/fsd', 'fsd'),
@@ -335,6 +342,7 @@ def main():
         cargo = ['cargo', 'build', '--offline', '--locked', '--release', '--target', 'aarch64-unknown-none']
         run([*cargo, '-p', 'dwc3d', '--features', 'native', '--bin', 'dwc3d', '--target-dir', str(user)])
         run([*cargo, '-p', 'qcom-touchd', '--features', 'native', '--bin', 'qcom-touchd', '--target-dir', str(user)])
+        run([*cargo, '-p', 'qcom-gauged', '--features', 'native', '--bin', 'qcom-gauged', '--target-dir', str(user)])
         run([*cargo, '-p', 'dross-serviced', '--target-dir', str(user)])
         run([*cargo, '-p', 'tcp6-relay', '--bin', 'tcp6-relay', '--target-dir', str(user)])
         run([*cargo, '-p', 'fsd', '--bin', 'fsd', '--target-dir', str(user)])
@@ -387,7 +395,7 @@ def main():
         if a.bluetooth:
             run([*cargo, '--manifest-path', 'user/phone-btd/Cargo.toml', '--bin', 'phone-btd',
                  '--target-dir', str(out / 'cargo-btd')])
-        modules = shell_modules(a, user, desktop, out, built, checks, module)
+        modules = shell_modules(a, user, desktop, out, built, checks, module, board)
         boot_display = ([] if a.hardware_check else
                         ['--boot-display', str(desktop_graph.write_boot_display('phone', out))])
         run([sys.executable, 'phone/build_enchilada.py', '--stock-dtb', str(inputs['stock']),
@@ -401,7 +409,7 @@ def main():
              *(['oscar-phone-check.elf'] if a.hardware_check else ['boot-slots.elf']),
              'qcom-wland.elf', 'bdwlan.bundle', 'spmid.elf', 'phone-buttonsd.elf', 'phone-vibrad.elf',
              'tcp6-relay.elf', 'fsd.elf', 'powerd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
-             *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else [])]
+             *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else []), *(['qcom-gauged.elf'] if board == 'fajita' else [])]
     result = {
         'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head
         and git('status', '--porcelain') == '',

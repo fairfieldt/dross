@@ -2,6 +2,7 @@
 //! Powered, exclusive GENI FIFO I2C and UART, and Synaptics RMI4 input foundations.
 //! No function obtains a physical mapping, enables a rail, or loads firmware.
 #![cfg_attr(not(test), no_std)]
+pub mod bq27;
 pub mod i2c;
 pub mod rmi4;
 pub mod uart;

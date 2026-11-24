@@ -428,6 +428,8 @@ def linux_root(archive, name, arch, out):
         entry = tarfile.TarInfo(path)
         entry.type, entry.linkname, entry.mode = tarfile.SYMTYPE, target, 0o777
         archive.addfile(entry)
+    # A login shell's PATH (SSH), the terminal's (oscar-term): Six's tools and the like are in /usr/local/bin.
+    add('etc/profile', b'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n')
     # tools/ship.py's side of the machine: the programs folder on the data disk at /oscar.
     link('oscar', '/disk' + PROGRAMS_ROOT)
     link(*RESOLV_CONF)
@@ -496,7 +498,8 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
         print('warning: ' + warning, file=sys.stderr)
     values = {'hostname': hostname(name), **(values or {})}
     # A touch screen gets the on-screen keyboard (the catalog's `touch` capability).
-    features = set(features) | ({'touch'} if 'touch' in app_catalog.load()['platforms'][catalog or name].get('provides', []) else set())
+    provides = app_catalog.load()['platforms'][catalog or name].get('provides', [])
+    features = set(features) | ({'touch'} if 'touch' in provides else set())
     selected = groups(data, features, values)
     shipped = app_catalog.platform(catalog or name, inputs)
     files, programs = FILES_ROOT, PROGRAMS_ROOT
@@ -597,6 +600,9 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
                '' if data.get('display') == 'scanout' else
                '@display=display %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format',
                f'%rotation={rotation}' if rotation else '',
+               # A phone's power key locks the screen, and holding it asks to shut down; elsewhere a press asks (the
+               # launcher's power dialog).
+               '%power-key=lock' if 'phone' in provides else '',
                words(selected, 'session', values)),
         # A build shipped to /oscar/bin/VERSION/oscar-launcher replaces this one on the running machine.
         overriding(joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,
