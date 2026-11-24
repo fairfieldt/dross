@@ -28,6 +28,11 @@ pub const fn slider_state(pin126: bool, pin52: bool, pin24: bool) -> SliderState
     }
 }
 
+/// A refused slider has no electrical sample. Its state stays unknown while keys continue.
+fn sampled_state(pins: Option<(bool, bool, bool)>) -> SliderState {
+    pins.map_or(SliderState::Unknown, |(top, middle, bottom)| slider_state(top, middle, bottom))
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SliderTracker {
     reported: SliderState,
@@ -62,13 +67,13 @@ pub struct Worker {
 
 impl Worker {
     /// Start from the first readings. Returns the worker and the seed record (the slider's state, sequence 1).
-    pub fn new(epoch: u64, raw: Raw, pins: (bool, bool, bool), now_ms: u32, time_ns: u64) -> (Worker, Record) {
+    pub fn new(epoch: u64, raw: Raw, pins: impl Into<Option<(bool, bool, bool)>>, now_ms: u32, time_ns: u64) -> (Worker, Record) {
         let keys = Keys::new(raw, now_ms);
         let mut swallow = [false; 3];
         for key in crate::Key::ALL {
             swallow[key.index()] = raw.pressed(key);
         }
-        let state = slider_state(pins.0, pins.1, pins.2);
+        let state = sampled_state(pins.into());
         let worker = Worker {
             keys,
             swallow,
@@ -87,7 +92,7 @@ impl Worker {
     }
 
     /// One poll. `out` receives the records in order (key events, then a slider change); the count is returned.
-    pub fn poll(&mut self, raw: Raw, pins: (bool, bool, bool), now_ms: u32, time_ns: u64, out: &mut [Option<Record>; MAX_PER_POLL]) -> usize {
+    pub fn poll(&mut self, raw: Raw, pins: impl Into<Option<(bool, bool, bool)>>, now_ms: u32, time_ns: u64, out: &mut [Option<Record>; MAX_PER_POLL]) -> usize {
         *out = [None; MAX_PER_POLL];
         if self.ended {
             return 0;
@@ -104,7 +109,7 @@ impl Worker {
             out[n] = Some(self.next(time_ns, Payload::Key(event)));
             n += 1;
         }
-        if let Some(state) = self.slider.sample(now_ms, slider_state(pins.0, pins.1, pins.2)) {
+        if let Some(state) = self.slider.sample(now_ms, sampled_state(pins.into())) {
             out[n] = Some(self.next(time_ns, Payload::Slider(state)));
             n += 1;
         }

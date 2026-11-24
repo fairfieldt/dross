@@ -1,6 +1,7 @@
 # Steam Deck LCD: what this platform adds to the one desktop graph (desktop/tools/desktop_graph.py). Only devices and
 # their services; the desktop itself is the graph's. deck/build-desktop.py fills {NAME}.
 arch = "x86_64"
+display-rotation = 90
 # deck/build-desktop.py's --host-key is Dropbear's own.
 ssh-hostkey = "dropbear:/etc/dropbear/hostkey"
 
@@ -22,10 +23,19 @@ session = "%client-width=800 %client-height=500"
 keyboard = "%width=1280 %screen-height=800"
 
 [base]
-channels = ["channel acpi-ready", "channel seat 3", "channel ethernet", "channel disk"]
+channels = ["channel acpi-ready", "channel seat 3", "channel ethernet", "channel disk", "channel acpievents",
+            "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready"]
 # ACPI first ({acpi}: its I/O ports, memory regions and acpid), then the platform's devices.
+# acpid's power button (fixed PM1 and PNP0C0C notifications) goes to powerd as `DPW1` records on `acpievents`. powerd asks
+# the launcher's power dialog (Shut Down, Restart, Cancel), or with no answer ends the session with power-off; it also
+# ends it from the launcher's Restart and Shut Down and from a shell's reboot and poweroff, as on every platform. The
+# kernel then resets or powers off (ACPI S5) through `@resource/system=system-reset`; a session end that doesn't finish
+# in 60 s restarts anyway.
+add = { acpid = "@acpievents=events" }
 drivers = [
     "{acpi}",
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpievents=events",
+    "require powerready 5000 7265616479",
     "physical watchdog 0xfed80000 4096", "physical touch-i2c 0xfedc3000 4096", "physical touch-gpio 0xfed81000 4096",
     "ioport i8042 0x60 5", "physical ec-mmio 0xfe700000 4096",
     "service usbd %service=usbd-seat @seat=seat %controller=0x0404 %width=1280 %height=800",
@@ -33,14 +43,15 @@ drivers = [
     "native deck-input @touch-i2c=i2c @touch-gpio=gpio @seat=seat",
 ]
 # The source this image reports, which the hardware runner reads (stability/deck_run.py).
-session = "%offset=0 %rotation=90"
+session = "%offset=0"
 services = ["native deck-watchdog @watchdog=resource/physical", "check busybox 0 cat /etc/dross-build.json"]
 # The wired address, router and DNS servers come from DHCP, asked for under the machine's name.
 netd = "%dhcp=1 %hostname={hostname}"
 # The volume keeps the source tree at its root; Tailscale's state was in var/lib/tailscale.
 fsd = "%source-root=/src %link=/.tailscale:/var/lib/tailscale"
 # Linux programs reach the GPU through gpud (libgpud_drm.so, RADV).
-launcher = "%LD_LIBRARY_PATH=/usr/lib:/lib %LD_PRELOAD=/usr/lib/libgpud_drm.so %VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json %source-path=/disk/src %webb3={webb3}"
+end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
+launcher = "@powermenu=power-menu %LD_LIBRARY_PATH=/usr/lib:/lib %LD_PRELOAD=/usr/lib/libgpud_drm.so %VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json %source-path=/disk/src %webb3={webb3}"
 
 # The data volume on the USB stick, through the hub's controller, with the wired network.
 [features.usb-data]

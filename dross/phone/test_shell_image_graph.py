@@ -6,12 +6,14 @@ that must never be there: fsd's private Bluetooth root, the owner's one view of 
 the user asks for, and a browser-only probe that keeps the disk and transmits nothing.
 """
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import shell_image  # noqa: E402
+from test_boot import DTB, abl_sim, build, deflate, encode, fdt, kernel, unpack  # noqa: E402
 
 
 def bluetooth_image(board='enchilada'):
@@ -30,6 +32,33 @@ def lines(text, prefix):
 
 def fields(line):
     return line.split()
+
+
+class BundleCapacity(unittest.TestCase):
+    def test_normal_bluetooth_and_wifi_read_fit_with_typed_display(self):
+        out = Path('/unused')
+        options = SimpleNamespace(bluetooth=True, hardware_check=False)
+        module = lambda path, name: f'{name}={path}'
+        optional = shell_image.shell_modules(options, out, out, out,
+                                              {'unixd': out / 'unixd', 'unix-netd': out / 'unix-netd'},
+                                              ['wifi-control-check=/unused/wifi-check'], module)
+        names = [value.split('=', 1)[0] for value in optional]
+        self.assertEqual(len(names), 44)
+        self.assertIn('btd', names)
+        self.assertIn('wifi-control-check', names)
+        for board in ('enchilada', 'fajita'):
+            config = shell_image.configuration(board, None, bluetooth=True, wifi_check='read')
+            mandatory = [('init', b'init'), ('init.conf', config.encode()),
+                         ('entropy.seed', bytes(32)), ('boot-epoch', b'1')]
+            bundle = deflate(encode(mandatory + [(name, b'fixture') for name in names]))
+            tree = fdt.parse(DTB)
+            import desktop_graph
+            value = desktop_graph.boot_display('phone')
+            shell_image.enchilada_dtb.set_boot_display(tree.find('/chosen'), value)
+            loaded = abl_sim.load(build(kernel(), tree.pack(), bundle), 8)
+            self.assertEqual(set(unpack(loaded.ramdisk)), set(names) | {name for name, _ in mandatory})
+            self.assertEqual(len(unpack(loaded.ramdisk)), 48)
+            self.assertEqual(fdt.parse(loaded.dtb).find('/chosen').props['dross,boot-display'], value)
 
 
 class PrivateStore(unittest.TestCase):
@@ -73,6 +102,28 @@ class NoProvisionedPeer(unittest.TestCase):
                 )
 
 
+class HardwareCheck(unittest.TestCase):
+    def test_each_phone_uses_existing_userdata_and_a_ram_host_key(self):
+        for board in ('enchilada', 'fajita'):
+            with self.subTest(board=board):
+                text = shell_image.configuration(board, None, hardware_check=True)
+                [fsd] = lines(text, 'service fsd ')
+                [ufs] = lines(text, 'service ufsd ')
+                self.assertIn('%disk-preserve=1', fields(ufs))
+                self.assertNotIn('%format=1', fields(fsd))
+                self.assertNotIn('%writable=1', fields(fsd))
+                self.assertNotIn('service boot-slots ', text)
+                self.assertNotIn('send bootgood ', text)
+                self.assertNotIn('%shipped=', text)
+                self.assertIn('native oscar-phone-check ', text)
+                self.assertIn('-r /tmp/phone-check-hostkey', text)
+
+    def test_formatting_and_probe_watchdog_are_incompatible(self):
+        for duration, fresh in ((None, True), (20_000, False)):
+            with self.assertRaises(ValueError):
+                shell_image.configuration('enchilada', duration, hardware_check=True, fresh_disk=fresh)
+
+
 class BrowserProbeIsRadioFree(unittest.TestCase):
     def test_a_browser_probe_that_preserves_the_disk_has_no_bluetooth(self):
         text = browser_probe()
@@ -102,6 +153,15 @@ class BrowserProbeIsRadioFree(unittest.TestCase):
         self.assertIn('oscar-launcher', text)
         self.assertIn('%usb-session-ms=20000', text)
 
+
+
+class PowerKey(unittest.TestCase):
+    def test_the_phones_power_key_locks_the_screen(self):
+        # The catalog says the phone is a handset (`phone`): its window server locks on a short press of the power key
+        # and asks the launcher for the power dialog on a hold.
+        for board in ('enchilada', 'fajita'):
+            [session] = [line for line in shell_image.configuration(board, None).splitlines() if 'oscar-session' in line]
+            self.assertIn('%power-key=lock', fields(session))
 
 if __name__ == '__main__':
     unittest.main()

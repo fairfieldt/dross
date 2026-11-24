@@ -25,11 +25,31 @@ python3 phone/shell_image.py --stock "$STOCK" --mainline "$MAINLINE" \
   --record "$EVIDENCE/$BOARD-shell.json"
 ```
 
-Use `python3 phone/run.py -s "$SERIAL" boot "$EVIDENCE/$BOARD-$MODE/dross-$BOARD.img"` for each RAM
-boot, changing `MODE` for each run. Check the display and the finite watchdog's return to Android between
-boots. The init console on the display shows the checker verdict.
+Use the model's gpuq lease for handset commands. Run
+`python3 phone/run.py -s "$SERIAL" boot "$EVIDENCE/$BOARD-$MODE/dross-$BOARD.img"` for each RAM
+boot, changing `MODE` for each run. Capture the checker verdict from the display and verify return to
+the installed OS between runs. For an installed Dross phone, verify its normal USB console and direct
+USB SSH on the same serial.
 
 ## Vibration, buttons and battery
+
+For attended checks on a phone with installed Dross, build the Oscar window
+from `dross/` with the same stock tree, mainline tree and board data:
+
+```sh
+python3 phone/shell_image.py --stock "$STOCK" --mainline "$MAINLINE" \
+  --board-dir "$INPUTS/$BOARD-board" --hardware-check \
+  --out "$EVIDENCE/$BOARD-hardware-check" --record "$EVIDENCE/$BOARD-hardware-check.json"
+```
+
+RAM-boot it with the same serial-specific runner. The image mounts the
+existing filesystem read-only and starts the **Phone hardware check** window.
+Tap **Start button check** and press and release each key. Tap **Start slider
+check** and move through all three positions. Tap **Vibrate** and confirm
+whether you felt the pulse. The owner sends the same input records to the
+seat and to this window. Each pulse reports the actuator's stop readback
+over the USB log. Use the finite fixtures below for register and interrupt
+counts. Restore the installed image with a normal restart.
 
 1. In `inventory`, check the EE 0 arbiter version and APIDs for PON, GPIO5/6 and haptics. Record the PON
    reset registers. In `vibra`, feel three distinct pulses and record `DONE PASS`, with the module enable
@@ -45,7 +65,7 @@ boots. The init console on the display shows the checker verdict.
    voltage and charging status against the powerd log, then unplug and reconnect an external power source
    and observe an updated adapter and charging state. Check that the gauge claims its measured fields only
    when the PMI8998 sample validates.
-4. Use `python3 phone/usb_host.py --key "$KEY" --out "$EVIDENCE/$BOARD-usb.json" --shell` to open a shell
+4. Use `python3 phone/usb_host.py --serial "$SERIAL" --key "$KEY" --out "$EVIDENCE/$BOARD-usb.json" --shell` to open a shell
    with that model's existing client key. Run `initctl restart spmid` and check the clean-handoff/reacquire
    log and resumed button and battery traffic. Run `initctl kill spmid` while idle and verify the
    replacement reports verified cleanup before resuming. With an active bounded vibration request, repeat
@@ -93,6 +113,8 @@ The owner case should log `spmid: bootloader PON spare`; the ownerless case shou
 `python3 phone/usb_console.py --serial "$SERIAL" --fastboot` from the host, on separate shell boots.
 A normal restart should return to the configured normal boot target. Use the existing bootloader selection
 and recovery procedure if a finite run times out.
+On an installed Dross phone, use `python3 phone/run.py -s "$SERIAL" fastboot reboot` after recording the
+bootloader state. Check the installed slot and reconnect over direct USB SSH before starting the next run.
 
 The GIC, actual arbiter table, actuator stop and firmware reset reason require these device runs. QEMU virt
 checks the common Arm kernel ABI and supplies neither the SDM845 arbiter nor the PM8998/PMI8998.

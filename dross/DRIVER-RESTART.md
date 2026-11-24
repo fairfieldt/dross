@@ -92,8 +92,11 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
 
 - **MMIO** (`Resource` Physical → `mem_physical`): mappings vanish with the address space; the next run maps
   again. Nothing to do.
-- **Interrupts** (`Interrupt` from `IRQ_BIND`/MSI): the kernel masks the source and frees the binding when the
-  last handle closes (AIC, GIC, PLIC, x86 remap). The next run binds again. Nothing to do.
+- **Interrupts.** On AIC, GIC and PLIC, closing the last interrupt handle masks the source and frees
+  the binding. On x86, pcid keeps its MSI or MSI-X handle until it confirms the device has stopped
+  using that route. Closing the last handle starts vector retirement on the target CPU. A wired line
+  stays busy until both its I/O APIC route and the old CPU have drained. A successor can retry
+  `IRQ_BIND` after `Busy`.
 - **DMA through an IOMMU.** Today aarch64 DART and SMMU groups stay `busy` after their owner dies, with their
   tables quarantined until reboot (`dart.rs` Drop, `smmu.rs` Drop); the phone and M2 PCIe DMA view is one use
   per boot. The contract:
@@ -140,7 +143,11 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     the exited process and a private reply endpoint. pcid checks exit and uses the backend's existing stop
     and readback checks before releasing each function and its backing. Init reuses the connection only after
     a complete release receipt and after draining old replies. A missing, refused or invalid receipt leaves
-    release unknown. A function that fails readback keeps its owner and backing. Even if some functions were
+    release unknown. A function that fails readback keeps its owner, DMA backing and IRQ routes. Direct IRQ
+    disable returns `Busy` and keeps the routes when pcid cannot verify MSI and MSI-X are off. Plain MSI
+    replacement verifies disable before retiring the old route and retains the new route if enable readback
+    fails after programming. Indexed MSI-X requests retain routes per entry. Before it lifts the function
+    mask, pcid masks and verifies every table entry with no active route. Even if some functions were
     released, init blocks the entire service until reset when any is quarantined or release is unknown.
     Independently owned connections may still use released functions. Use matched init and pcid binaries.
   - *No IOMMU* (Unmatched, rv64; aarch64 QEMU virt): DMA is trusted physical memory. The driver's own stop must

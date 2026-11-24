@@ -1,8 +1,10 @@
 # Six tools on RV64
 
-`build-desktop.py --six-tools AUDITED_DIRECTORY` composes the desktop with pinned
-RV64 musl [Rust 1.99.1](https://static.rust-lang.org/dist/channel-rust-1.99.1.toml) (`cargo`, `rustc`, `rustdoc`, target standard libraries and
-`rust-analyzer`) and [Git 2.54.0](https://pkgs.alpinelinux.org/package/v3.24/main/riscv64/git). The default editor-only desktop remains a smaller
+Five's desktop is the one desktop graph (`cargo xtask build five`), which keeps these
+tools on the data disk at `/disk/tools`, as other platforms do, rather than in the boot
+RAM archive. The RAM composition below (`build-desktop.py --six-tools`) was retired with
+the standalone RV desktop. The pinned set is RV64 musl [Rust 1.99.1](https://static.rust-lang.org/dist/channel-rust-1.99.1.toml) (`cargo`, `rustc`, `rustdoc`, target standard libraries and
+`rust-analyzer`) and [Git 2.54.1](https://pkgs.alpinelinux.org/package/v3.24/main/riscv64/git). The default editor-only desktop remains a smaller
 profile without these tools.
 
 ## Storage and startup

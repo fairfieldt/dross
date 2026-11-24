@@ -175,11 +175,22 @@ struct Seen {
     slider_changes: u32,
 }
 
-fn send(sink: Option<Handle>, rx: &mut Receiver, seen: &mut Seen, record: Record) -> Result<(), Error> {
+fn send(
+    sink: Option<Handle>,
+    observer: Option<Handle>,
+    rx: &mut Receiver,
+    seen: &mut Seen,
+    record: Record,
+) -> Result<(), Error> {
     let bytes = record.encode().map_err(|_| Error::InvalidArgs)?;
     if let Some(channel) = sink {
         // A full queue is terminal: a dropped key edge would leave the seat's idea of the keys wrong.
-        return sys::channel_write(channel, &bytes, &[]);
+        sys::channel_write(channel, &bytes, &[])?;
+        if let Some(observer) = observer {
+            // A qualification window may close or fall behind. The seat still receives every record.
+            let _ = sys::channel_write(observer, &bytes, &[]);
+        }
+        return Ok(());
     }
     match rx.accept(&bytes, 0) {
         Ok(Output::Key { usage, pressed }) => {
@@ -217,6 +228,7 @@ fn run(handle: Handle) -> i32 {
     };
     let service = Service::from(&boot);
     let sink = boot.handle("keys");
+    let observer = boot.handle("qualification-events");
     let selftest = sink.is_none();
     let steps = boot.value_u64("guard-steps") != Some(0);
     let session_ms = match boot.value_u64("session-ms") {
@@ -252,10 +264,28 @@ fn run(handle: Handle) -> i32 {
             }
         }
     }
+    let mut slider_pins = SLIDER.map(|index| Pin(pages[index]));
+    let slider_available = match qcom_tlmm::prepare_slider_inputs(&mut slider_pins) {
+        Ok(previous) => {
+            for (i, &ctl) in previous.iter().enumerate() {
+                out!("buttonsd: slider GPIO{} CTL {ctl:#x} -> {:#x}", PINS[SLIDER[i]], ctl & !3);
+            }
+            true
+        }
+        Err(e) => {
+            out!("buttonsd: slider input configuration refused: {e:?}");
+            if selftest {
+                out!("buttonsd: DONE FAIL: slider unavailable");
+                sys::log_written();
+                return 1;
+            }
+            false
+        }
+    };
     let mut hw = Hw { pmic: Control(pmic), pages };
-    let mut irq = irq_setup(&boot, &pages);
+    let mut irq = if slider_available { irq_setup(&boot, &pages) } else { None };
     out!("buttonsd: {} session {session_ms} ms, slider interrupts {}, run {}", if selftest { "selftest" } else { "worker" },
-        if irq.is_some() { "armed" } else { "off (polling)" }, service.start());
+        if !slider_available { "unavailable" } else if irq.is_some() { "armed" } else { "off (polling)" }, service.start());
     let start = sys::clock();
     let now_ms = |c: u64| (c.saturating_sub(start) / 1_000_000) as u32;
     let epoch = start | 1;
@@ -269,10 +299,11 @@ fn run(handle: Handle) -> i32 {
             return 1;
         }
     };
-    let (mut worker, seed) = Worker::new(epoch, raw, hw.pins(), 0, start.max(1));
+    let initial_pins = slider_available.then(|| hw.pins());
+    let (mut worker, seed) = Worker::new(epoch, raw, initial_pins, 0, start.max(1));
     let mut rx = Receiver::default();
     let mut seen = Seen::default();
-    let mut failed = send(sink, &mut rx, &mut seen, seed).is_err();
+    let mut failed = send(sink, observer, &mut rx, &mut seen, seed).is_err();
     if selftest {
         out!("Press each key, then move the slider");
     }
@@ -302,16 +333,13 @@ fn run(handle: Handle) -> i32 {
                 break;
             }
         };
-        let n = worker.poll(raw, hw.pins(), now_ms(now), now.max(1), &mut records);
+        let pins = slider_available.then(|| hw.pins());
+        let n = worker.poll(raw, pins, now_ms(now), now.max(1), &mut records);
         for r in records.into_iter().take(n).flatten() {
-            let unknown = matches!(r.payload, Payload::Slider(SliderState::Unknown));
-            if matches!(r.payload, Payload::Slider(_)) && (selftest || unknown) {
-                // The raw pins behind a slider report, so an unexpected state can be read off the screen. A worker
-                // says them only for a state it can't name.
-                let (p126, p52, p24) = hw.pins();
-                out!("  pins 126={} 52={} 24={}", p126 as u8, p52 as u8, p24 as u8);
+            if let (Payload::Slider(state), Some((p126, p52, p24))) = (r.payload, pins) {
+                out!("buttonsd: slider {} pins 126={} 52={} 24={}", slider_name(state), p126 as u8, p52 as u8, p24 as u8);
             }
-            if send(sink, &mut rx, &mut seen, r).is_err() {
+            if send(sink, observer, &mut rx, &mut seen, r).is_err() {
                 failed = true;
                 break;
             }
@@ -324,7 +352,7 @@ fn run(handle: Handle) -> i32 {
         since_step += POLL_MS as u32 + 1;
     }
     let terminal = worker.terminal(sys::clock().max(1));
-    let terminal_ok = send(sink, &mut rx, &mut seen, terminal).is_ok();
+    let terminal_ok = send(sink, observer, &mut rx, &mut seen, terminal).is_ok();
     let (wakes, masked) = irq.take().map_or((0, false), |i| i.finish());
     let ok = !failed && terminal_ok && stepped;
     if selftest {

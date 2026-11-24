@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The filesystem the RV64 desktop keeps files on: ext4, with the UUID rv-desktop asks fsd for, and an empty /home, which programs get as `files`.
 `DROSS_RV_NVME_MODE=install DROSS_RV_NVME_FIXTURE=OUT ./rv64/build.sh rv-nvme` builds what puts it on the drive, erasing the start of it.
-Make it on voyage, not the Mac. --root names build-desktop.py's desktop-root.tar; the bundle must then use --nvme-root.
+Make it on voyage, not the Mac. --root names a Linux root tar (the retired build-desktop.py's desktop-root.tar was one).
 usage: make-desktop-fs.py OUT [GIB] [--root ARCHIVE]"""
 import argparse, copy, os, subprocess, tarfile, tempfile
 from pathlib import Path, PurePosixPath

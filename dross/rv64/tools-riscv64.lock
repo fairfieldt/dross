@@ -266,27 +266,27 @@
     },
     {
       "name": "git",
-      "version": "2.54.0-r0",
-      "filename": "git-2.54.0-r0.apk",
-      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/git-2.54.0-r0.apk",
-      "sha256": "79b4755f4c01972d034d02eb20b7fcd739fbb3d2dd33486b2fbf3921de6d7223",
-      "bytes": 3607167,
-      "installed_bytes": 6406744,
+      "version": "2.54.1-r0",
+      "filename": "git-2.54.1-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/git-2.54.1-r0.apk",
+      "sha256": "fa9407da7dd1d6f13d9edbea705f251d5cade57e74f9449e57d3f59e531757eb",
+      "bytes": 3608172,
+      "installed_bytes": 6406760,
       "dependencies": "so:libc.musl-riscv64.so.1 so:libcurl.so.4 so:libexpat.so.1 so:libpcre2-8.so.0 so:libz.so.1",
       "license": "GPL-2.0-only",
-      "apk_index_checksum": "Q1e4exTz3hIYxh19etdbOemSjFtzA="
+      "apk_index_checksum": "Q1am3lugvw+jSjFPi53LKFvxufAEs="
     },
     {
       "name": "git-init-template",
-      "version": "2.54.0-r0",
-      "filename": "git-init-template-2.54.0-r0.apk",
-      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/git-init-template-2.54.0-r0.apk",
-      "sha256": "4dcf35b2aa92256a8bc4e10e90401167b7c87188fed4e4db0db64ba4c721f1c2",
-      "bytes": 10562,
+      "version": "2.54.1-r0",
+      "filename": "git-init-template-2.54.1-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/git-init-template-2.54.1-r0.apk",
+      "sha256": "21486971f5a95331b3b58e6b20e215a607e0f9fb52be9a7657035b51f4c13f1b",
+      "bytes": 10561,
       "installed_bytes": 22490,
       "dependencies": "",
       "license": "GPL-2.0-only",
-      "apk_index_checksum": "Q1sm6BGI9tPhPdbqYA+4ruOhbg5c0="
+      "apk_index_checksum": "Q17fsJiWphzzxg4ptB0IBPvs2vLUo="
     },
     {
       "name": "libcurl",

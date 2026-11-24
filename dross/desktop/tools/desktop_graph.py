@@ -224,13 +224,35 @@ def platform_data(name):
     if not path.is_file():
         raise ValueError(f'{name}: no desktop/oscar/platforms/{name}.toml')
     data = tomllib.loads(path.read_text())
-    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey', 'boot-staging', 'disk', 'network-optional', 'display'}
+    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey', 'boot-staging', 'disk', 'network-optional', 'display', 'display-rotation'}
     unknown |= {f'gpu.{key}' for key in set(data.get('gpu', {})) - GPU_KEYS}
     for group in [data.get('base', {}), *data.get('features', {}).values()]:
         unknown |= set(group) - KEYS
     if unknown:
         raise ValueError(f'{path}: unknown keys {sorted(unknown)}')
+    display_rotation(data)
     return data
+
+
+BOOT_DISPLAY = 'boot-display'
+
+
+def display_rotation(data):
+    rotation = data.get('display-rotation', 0)
+    if type(rotation) is not int or rotation not in (0, 90):
+        raise ValueError(f'unsupported display rotation: {rotation!r}')
+    return rotation
+
+
+def boot_display(name):
+    """The kernel-only V1 property, independent of generated init.conf text."""
+    return bytes((1, display_rotation(platform_data(name)) // 90))
+
+
+def write_boot_display(name, directory):
+    path = directory / BOOT_DISPLAY
+    path.write_bytes(boot_display(name))
+    return path
 
 
 def touch_group(data):
@@ -411,6 +433,8 @@ def linux_root(archive, name, arch, out):
         entry = tarfile.TarInfo(path)
         entry.type, entry.linkname, entry.mode = tarfile.SYMTYPE, target, 0o777
         archive.addfile(entry)
+    # A login shell's PATH (SSH), the terminal's (oscar-term): Six's tools and the like are in /usr/local/bin.
+    add('etc/profile', b'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n')
     # tools/ship.py's side of the machine: the programs folder on the data disk at /oscar.
     link('oscar', '/disk' + PROGRAMS_ROOT)
     link(*RESOLV_CONF)
@@ -473,12 +497,14 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
     platform's lines ({hostname}, the machine's name in its DHCP requests, is the platform's name unless given);
     `launcher_extra` is what the image adds for build inputs (the browser's checked assets)."""
     data = platform_data(name)
+    rotation = display_rotation(data)
     # A driver that isn't a `service` line is a warning until ARCHITECTURE.md's Phase 7 (init_conf_check.py).
     for warning in unsupervised(data, f'{name}.toml'):
         print('warning: ' + warning, file=sys.stderr)
     values = {'hostname': hostname(name), **(values or {})}
     # A touch screen gets the on-screen keyboard (the catalog's `touch` capability).
-    features = set(features) | ({'touch'} if 'touch' in app_catalog.load()['platforms'][catalog or name].get('provides', []) else set())
+    provides = app_catalog.load()['platforms'][catalog or name].get('provides', [])
+    features = set(features) | ({'touch'} if 'touch' in provides else set())
     selected = groups(data, features, values)
     shipped = app_catalog.platform(catalog or name, inputs)
     files, programs = FILES_ROOT, PROGRAMS_ROOT
@@ -578,6 +604,10 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
                # display driver's scanout channel in its `session` words instead.
                '' if data.get('display') == 'scanout' else
                '@display=display %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format',
+               f'%rotation={rotation}' if rotation else '',
+               # A phone's power key locks the screen, and holding it asks to shut down; elsewhere a press asks (the
+               # launcher's power dialog).
+               '%power-key=lock' if 'phone' in provides else '',
                words(selected, 'session', values)),
         # A build shipped to /oscar/bin/VERSION/oscar-launcher replaces this one on the running machine.
         overriding(joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,

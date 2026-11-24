@@ -12,6 +12,7 @@ pub mod apple_pmgr;
 pub mod direct_map;
 pub mod fdt_nop;
 pub mod fdt_seed;
+pub mod splash;
 mod region_map;
 pub use region_map::{RegionMap, RegionMapError};
 

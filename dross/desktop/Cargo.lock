@@ -1640,6 +1640,7 @@ dependencies = [
  "oscar-text-native",
  "oscar-ui",
  "oscar-ui-native",
+ "png",
 ]
 
 [[package]]
@@ -1977,6 +1978,8 @@ dependencies = [
  "oscar-text-native",
  "oscar-ui",
  "oscar-ui-gallery",
+ "phone-vibrad",
+ "qcom-buttons",
 ]
 
 [[package]]
@@ -2133,6 +2136,10 @@ dependencies = [
  "oscar-desktop",
  "qcom-buttons",
 ]
+
+[[package]]
+name = "phone-vibrad"
+version = "0.1.0"
 
 [[package]]
 name = "pin-project-lite"

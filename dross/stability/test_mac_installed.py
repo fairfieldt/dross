@@ -13,7 +13,9 @@ import mac_run
 SOURCE = 'a'*40
 BEFORE = {'boot_id':'old','efibootmgr':'BootOrder: 0000,0080\n'}
 RECEIPT = {'format':'dross-indite-install-v1','source':SOURCE,'sha256':'b'*64,'size':723545088,'token':'c'*32}
-READY = 'launcher: 11 programs\nwindowd graphics: ready\ntrashcan: trusted control ready\n'
+READY = ('oscar-windowd-gpu: windowd: first frame on the display at 900 ms\n'
+         'oscar-launcher: launcher: lists terminal notepad\noscar-launcher: launcher: started oscar-term\n'
+         'trashcan: trusted control ready\n')
 DRAIN = ('graphics shutdown: trashcan acknowledged close and exited normally\n'
          'supervisor: drained GPU stopped\nsupervisor: drained GPU stopped\n'
          'graphics shutdown: native applications, display and GPU drained\n')
@@ -72,7 +74,7 @@ class InstalledTests(unittest.TestCase):
         self.manifest['source_commit_claimed']='e'*40
         with self.assertRaisesRegex(ValueError,'source mismatch'):mac_installed.receipt_for(self.manifest)
 
-    def observer(self, shutdown=DRAIN, stop=False, qualify=None):
+    def observer(self, shutdown=DRAIN, stop=False, qualify=None, ready=READY, polls=1):
         backend=mac_installed.Backend(self.out,42,RECEIPT,1,qualify); clock=[0.0]; calls=[]
         deck_run.save(self.out/'result.json',{'status':'running'})
         class Live:
@@ -83,13 +85,13 @@ class InstalledTests(unittest.TestCase):
             calls.append(command[-1]);return subprocess.CompletedProcess(command,0,b'',b'')
         def returned(*args):return {'returned':True,'boot_id':'new','native_seen':False,'native_failures':[]}
         def interrupted():return stop and (self.out/'READY.json').exists()
-        with patch.object(backend,'sample',return_value=(SOURCE,READY)) as sample,patch.object(backend,'model_response',return_value=True), \
+        with patch.object(backend,'sample',return_value=(SOURCE,ready)) as sample,patch.object(backend,'model_response',return_value=True), \
              patch.object(mac_installed.subprocess,'Popen',side_effect=live),patch.object(mac_installed.subprocess,'run',side_effect=run), \
              patch.object(mac_run.Backend,'observe',side_effect=returned), \
              patch.object(mac_installed.time,'monotonic',side_effect=lambda:clock[0]), \
              patch.object(mac_installed.time,'sleep',side_effect=lambda seconds:clock.__setitem__(0,clock[0]+seconds)):
             result=backend.observe('old',SOURCE,601,interrupted)
-        self.assertEqual(sample.call_count,1, 'ready session must not keep polling the guest log')
+        self.assertEqual(sample.call_count,polls, 'ready session must not keep polling the guest log')
         return backend,result,calls
 
     def test_ready_stop_observes_normal_close_and_both_drains(self):
@@ -119,6 +121,16 @@ class InstalledTests(unittest.TestCase):
         self.assertFalse((self.out/'READY.json').exists());self.assertIn('busybox reboot -f',calls)
         self.assertTrue(result['returned']);self.assertIn('offline Pi qualification failed',result['native_failures'])
         self.assertFalse(backend.session_stopped_normally)
+
+    def test_launcher_error_or_no_app_is_never_ready(self):
+        # A failure ends the start at once; a missing app is waited for until the 240 s start limit (2 s polls).
+        for text,polls in [(READY+'oscar-launcher: launcher: quake: could not delegate vulkan: AccessDenied\n',1),
+                           (READY.replace('launcher: started oscar-term','launcher: waiting'),120)]:
+            with self.subTest(text):
+                (self.out/'READY.json').unlink(missing_ok=True)
+                backend,result,calls=self.observer(ready=text,polls=polls)
+                self.assertFalse((self.out/'READY.json').exists());self.assertFalse(result['native_desktop_ready'])
+                self.assertIn('busybox reboot -f',calls)
 
     def test_ready_session_observes_live_failure_without_more_ssh_polls(self):
         backend,result,calls=self.observer(shutdown='kernel fault\n'+DRAIN)

@@ -84,7 +84,7 @@ const GPU_DEVICE: u32 = 16;
 /// The transports as one range of each resource, the DMA grant, and, if there's a GPU to show it, a framebuffer in
 /// RAM: as far as programs can tell, the one firmware leaves on the Mac Pro. QEMU's transports share 4 KiB pages,
 /// so they don't delegate separately. Empty transports stay in the range; a driver finds nothing behind them.
-pub fn resources(fdt: &fdt::Fdt<'_>, profiles: Option<&[u8]>, text: &mut String, handles: &mut Vec<Entry>) {
+pub fn resources(fdt: &fdt::Fdt<'_>, profiles: Option<&[u8]>, rotation: Option<bootinfo::splash::Rotation>, text: &mut String, handles: &mut Vec<Entry>) {
     let root = fdt.find_node("/");
     let compatible = root.and_then(|n| n.compatible());
     let t8112 = compatible.is_some_and(|c| c.all().any(|s| s == "apple,t8112"));
@@ -118,14 +118,14 @@ pub fn resources(fdt: &fdt::Fdt<'_>, profiles: Option<&[u8]>, text: &mut String,
             .filter(|s| matches!(*s, "boot" | "previous" | "trial")).unwrap_or("none");
         description.push_str(&format!("dross-boot-slot {slot}\n"));
         let mut grants = Vec::new();
-        direct_resources(fdt, profiles, &mut description, &mut grants);
+        direct_resources(fdt, profiles, rotation, &mut description, &mut grants);
         isp_resources(fdt, &mut description, &mut grants);
         ans_resources(fdt, &mut description, &mut grants);
         crate::println!("aarch64: platform collection holds {} grants", grants.len());
         text.push_str("@hardware/apple-platform\n");
         handles.push(collection(description, grants, "Apple"));
     } else {
-        direct_resources(fdt, profiles, text, handles);
+        direct_resources(fdt, profiles, rotation, text, handles);
     }
 }
 
@@ -147,7 +147,7 @@ pub(super) fn collection(description: String, mut grants: Vec<Entry>, platform: 
     Entry::with_rights(Object::Channel(consumer), dross_abi::rights::READ | dross_abi::rights::WAIT | dross_abi::rights::TRANSFER)
 }
 
-fn direct_resources(fdt: &fdt::Fdt<'_>, profiles: J413, text: &mut String, handles: &mut Vec<Entry>) {
+fn direct_resources(fdt: &fdt::Fdt<'_>, profiles: J413, rotation: Option<bootinfo::splash::Rotation>, text: &mut String, handles: &mut Vec<Entry>) {
     super::qcom::resources(fdt, text, handles);
     usb_resources(fdt, text, handles);
     super::typec::resources(fdt, text, handles);
@@ -244,12 +244,22 @@ fn direct_resources(fdt: &fdt::Fdt<'_>, profiles: J413, text: &mut String, handl
         let stride = width;
         let size = (stride * height) as u64 * 4;
         match crate::memory::Memory::anonymous(size.next_multiple_of(4096), true, false) {
-            Ok(memory) => {
+            Ok(mut memory) => {
+                if rotation.is_some() {
+                    memory.mark_scanout_ram();
+                }
+                let memory = Arc::new(memory);
+                if let Some(rotation) = rotation {
+                    let fb = bootinfo::Framebuffer { base: memory.page_phys(0), width, height, stride, size, format: bootinfo::PixelFormat::Bgr };
+                    if let Some(console) = crate::fbcon::Console::in_ram(&fb, memory.clone(), rotation) {
+                        crate::log::init_framebuffer(console);
+                    }
+                }
                 text.push_str(&format!(
                     "@display\ndisplay-width {width}\ndisplay-height {height}\ndisplay-stride {stride}\ndisplay-format bgr\ndisplay-phys {}\n",
                     memory.page_phys(0)
                 ));
-                handles.push(Entry::new(Object::Memory(Arc::new(memory))));
+                handles.push(Entry::new(Object::Memory(memory)));
             }
             Err(error) => crate::println!("aarch64: no framebuffer: {error:?}"),
         }
@@ -595,6 +605,6 @@ fn usb_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
 pub fn bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
     let mut text = String::from("platform qemu-virt\n");
     let mut handles = Vec::new();
-    resources(fdt, None, &mut text, &mut handles);
+    resources(fdt, None, None, &mut text, &mut handles);
     Message::new(text.into_bytes(), handles)
 }

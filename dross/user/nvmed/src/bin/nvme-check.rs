@@ -503,7 +503,11 @@ fn stopped_well(boot: &Bootstrap, mode: &str) -> bool {
     let line: String = String::from_utf8_lossy(&line[..length]).into_owned();
     let wanted = if mode == "hang" { "stopped clean=0 quiescent=1 reclaimed=1" } else { "stopped clean=1 quiescent=1 reclaimed=1" };
     println!("nvmed {line}");
-    line == wanted
+    let Some((status, timing)) = line.split_once(" shutdown=") else {
+        return line == wanted;
+    };
+    let elapsed = if mode == "hang" { timing.strip_prefix("unfinished after ").unwrap_or(timing) } else { timing };
+    status == wanted && elapsed.strip_suffix("ms").is_some_and(|number| number.parse::<u64>().is_ok())
 }
 
 fn main(handle: Handle) -> i32 {

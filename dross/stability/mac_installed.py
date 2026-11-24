@@ -8,6 +8,7 @@ import subprocess
 import time
 
 import deck_run
+import desktop_ready
 import indite_install
 import mac_run
 import run_manifest
@@ -122,8 +123,13 @@ class Backend(mac_run.Backend):
                             live_stream = (self.out/'live-kmsg.log').open('xb')
                             live = subprocess.Popen(self.native+['cat /dev/kmsg'], stdout=live_stream, stderr=subprocess.STDOUT)
                         if failures: break
-                        if ready_at is None and all(marker in text for marker in
-                            ('launcher: ', ' programs', 'windowd graphics:', 'trusted control ready')) and self.model_response():
+                        # Ready: the build's commit (checked above), a frame, the launcher's list and its first app
+                        # with no failure (desktop_ready), and trashcan's model answering.
+                        desktop, problems = desktop_ready.readiness(text)
+                        failed = [p for p in problems if p.startswith('failed: ')]
+                        if ready_at is None and failed:
+                            failures.update(failed); break
+                        if ready_at is None and desktop and 'trusted control ready' in text and self.model_response():
                             if self.qualify:
                                 try:
                                     self.offline_qualification = self.qualify(self.native,self.out/'pi-offline',source,self.target,self.ticket)

@@ -207,10 +207,10 @@ def check(text, name='init.conf', move_only=None):
         elif w[0] == 'broker':
             views = list(_pairs(w[1:], '@'))
             values = list(_pairs(w[1:], '%'))
-            entries = len(views) + len(values) + 1  # + handoff-ms
+            entries = len(views) + len(values) + 2  # events and handoff-ms, added by start_broker
             if entries > lim['MAX_BOOTSTRAP_ENTRIES']:
                 errors.append(f'{name}:{n}: broker seed has {entries} entries; its bootstrap holds {lim["MAX_BOOTSTRAP_ENTRIES"]}')
-            if len(views) > min(lim['MAX_VIEWS'], lim['MAX_HANDLES']):
+            if len(views) > min(lim['MAX_VIEWS'], lim['MAX_HANDLES'] - 1):
                 errors.append(f'{name}:{n}: broker has {len(views)} views; it serves {lim["MAX_VIEWS"]}')
             for _, entry in views:
                 if len(entry.encode()) > lim['MAX_NAME_BYTES']:

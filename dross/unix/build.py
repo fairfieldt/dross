@@ -106,7 +106,15 @@ if arch.name != 'x86_64': env[f'CARGO_TARGET_{key}_RUSTFLAGS']+=' -C target-feat
 run(['cargo','build','--locked','--manifest-path',here/'Cargo.toml','-p','unix-terminal-bridge','-p','oscar-native-run','--target',arch.linux,'--release'],dross,env)
 for name in ['test-hostkey','test-client','test-stranger']:
  if not (out/name).exists():run(['ssh-keygen','-q','-t','ed25519','-N','','-C','oscar-test','-f',out/name])
-(out/'musl-COPYRIGHT').write_bytes((Path(json.loads(subprocess.check_output(['zig','env']))['lib_dir'])/'libc/musl/COPYRIGHT').read_bytes())
+zig_env=subprocess.check_output(['zig','env'],text=True)
+try:
+ zig_lib=json.loads(zig_env)['lib_dir']
+except json.JSONDecodeError:
+ # Zig 0.15 switched from JSON to ZON. Only read the library directory.
+ match=re.search(r'^\s*\.lib_dir\s*=\s*("(?:[^"\\]|\\.)*"),?\s*$',zig_env,re.M)
+ if not match:raise SystemExit('zig env did not report lib_dir')
+ zig_lib=json.loads(match[1])
+(out/'musl-COPYRIGHT').write_bytes((Path(zig_lib)/'libc/musl/COPYRIGHT').read_bytes())
 manifest={'architecture':arch.name,'native_target':arch.native,'linux_target':arch.linux,'packages':[{'name':name,'version':version,'url':url,'sha256':sha}for name,version,url,sha in packages+[alpine]]}
 (out/'build-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
 run(['python3',here/'stage.py','--arch',arch.name])

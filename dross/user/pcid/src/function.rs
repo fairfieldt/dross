@@ -415,7 +415,7 @@ impl<C: ConfigSpace> Broker<C> {
             }
             // No IOMMU domain or plain MSI. MSI-X attachments are handled by serve below.
             op::DISABLE_IRQS if own => (self.disable_irqs(), Vec::new(), None),
-            op::DOMAIN | op::MSI if own => (Err(Error::NotFound), Vec::new(), None),
+            op::DOMAIN | op::MSI | op::MSI_VECTOR if own => (Err(Error::NotFound), Vec::new(), None),
             _ => (Err(Error::AccessDenied), Vec::new(), None),
         }
     }
@@ -459,14 +459,16 @@ impl<C: ConfigSpace> Broker<C> {
 
     /// One request and the handles it carried: the reply's status, payload and handle.
     pub fn request(&mut self, request: Request, handles: &[Handle]) -> (Result<u64, Error>, Vec<u8>, Option<Handle>) {
-        if request.op == op::MSI && request.bdf == self.bdf as u32 && handles.len() == 1 && self.interrupts.is_none()
+        let irq_request = matches!(request.op, op::MSI | op::MSI_VECTOR)
+            && request.bdf == self.bdf as u32 && handles.len() == 1 && self.interrupts.is_none();
+        if irq_request
             && self.msix.is_none() && self.whole {
             return match self.enable_msi(handles[0], request.a, request.c) {
                 Ok(token) => (Ok(0), Vec::new(), Some(token)),
                 Err(error) => { let _ = sys::close(handles[0]); (Err(error), Vec::new(), None) }
             };
         }
-        if request.op == op::MSI && request.bdf == self.bdf as u32 && handles.len() == 1 && self.interrupts.is_none() {
+        if irq_request {
             return match msix::Enabled::enable(&mut self.config, &self.info, self.bar_resources[0], handles[0], request.a, request.c) {
                 Ok((enabled, token)) => { self.interrupts = Some(enabled); (Ok(0), Vec::new(), Some(token)) },
                 Err(error) => { let _ = sys::close(handles[0]); (Err(error), Vec::new(), None) }

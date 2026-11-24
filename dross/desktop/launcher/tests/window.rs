@@ -1,5 +1,5 @@
 use oscar_intl::Intl;
-use oscar_launcher::{Launcher, Outcome, Program, matches};
+use oscar_launcher::{Launcher, MenuAction, Outcome, Program, matches, menu_actions};
 use oscar_text::TextSystem;
 use oscar_ui::{BackendEvent, Event, Headless, Input, Key, Mods, Role, Ui, UiOptions};
 use std::{fs, path::Path};
@@ -25,6 +25,9 @@ fn programs() -> Vec<Program> {
     ]
 }
 fn opened() -> (Ui<Headless>, Launcher) {
+    open_programs(&programs())
+}
+fn open_programs(programs: &[Program]) -> (Ui<Headless>, Launcher) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut text = TextSystem::new(1 << 20);
     text.register(Box::leak(
@@ -40,7 +43,7 @@ fn opened() -> (Ui<Headless>, Launcher) {
         intl: Intl::new(&["en"]),
     };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
-    let launcher = Launcher::build(&mut ui, &programs());
+    let launcher = Launcher::build(&mut ui, programs);
     ui.frame().unwrap();
     (ui, launcher)
 }
@@ -343,4 +346,29 @@ fn a_shell_program_is_asked_what_it_may_do_and_where_it_came_from_with_once_firs
     let options = UiOptions { width: 420, height: PERMISSION_HEIGHT, scale: 1, text: fonts(), intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     assert!(Permission::build(&mut ui, &Reach::Files, "x", None).is_none());
+}
+
+#[test]
+fn search_dispatches_the_visible_app_and_power_rows_with_hidden_catalog_entries() {
+    let catalog = [("hidden probe", true), ("Terminal", false), ("another probe", true), ("Notepad", false)];
+    let visible = || catalog.iter().filter(|(_, hidden)| !hidden).map(|(name, _)| *name);
+    assert_eq!(menu_actions(visible(), false), [MenuAction::App("Terminal"), MenuAction::App("Notepad")]);
+    let actions = menu_actions(visible(), true);
+    let programs: Vec<_> = actions.iter().map(|action| {
+        let name = match action {
+            MenuAction::App(name) => *name,
+            MenuAction::Restart => "Restart",
+            MenuAction::ShutDown => "Shut Down",
+        };
+        Program { command: name.into(), name: name.into() }
+    }).collect();
+    for (query, expected) in [("notepad", MenuAction::App("Notepad")), ("restart", MenuAction::Restart),
+                              ("shut down", MenuAction::ShutDown)] {
+        let (mut ui, mut launcher) = open_programs(&programs);
+        typed(&mut ui, query);
+        settle(&mut ui, &mut launcher);
+        press(&mut ui, Key::Enter);
+        let Outcome::Launch(row) = settle(&mut ui, &mut launcher) else { panic!("no selected row for {query}"); };
+        assert_eq!(actions[row], expected);
+    }
 }

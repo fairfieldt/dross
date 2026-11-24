@@ -30,6 +30,36 @@ def run(*args, **kwargs):
     return subprocess.run(list(map(str, args)), check=True, **kwargs)
 
 
+def linux_file(path, attempts=8):
+    """A file of the pinned Linux tree. A commit's files never change, so each is kept once per user
+    (~/.cache/dross/linux-dt/REVISION/PATH); raw.githubusercontent.com answers a burst of requests with HTTP 429, so
+    those and other transient failures are retried with backoff."""
+    import time
+    import urllib.error
+    cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'dross/linux-dt' / LINUX / path
+    if cache.is_file():
+        return cache.read_bytes()
+    url = f'https://raw.githubusercontent.com/torvalds/linux/{LINUX}/{path}'
+    for attempt in range(attempts):
+        try:
+            data = urllib.request.urlopen(url, timeout=30).read()
+            break
+        except urllib.error.HTTPError as error:
+            if error.code != 429 and error.code < 500 or attempt == attempts - 1:
+                raise
+            wait = int(error.headers.get('Retry-After') or 0) or 2 ** attempt
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == attempts - 1:
+                raise
+            wait = 2 ** attempt
+        time.sleep(min(wait, 60))
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    partial = cache.with_name(cache.name + f'.{os.getpid()}.partial')
+    partial.write_bytes(data)
+    partial.replace(cache)
+    return data
+
+
 def build_dtb(out):
     source = out / 'vendor/linux-dt'
     top = Path('arch/arm64/boot/dts/apple/t8112-j413.dts')
@@ -40,7 +70,7 @@ def build_dtb(out):
             return
         seen.add(path)
         # All includes come from this pinned upstream tree; keep downloaded inputs in the build directory.
-        data = urllib.request.urlopen(f'https://raw.githubusercontent.com/torvalds/linux/{LINUX}/{path}', timeout=30).read()
+        data = linux_file(path)
         dest = source / path
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)

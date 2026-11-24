@@ -374,7 +374,7 @@ def quake_timedemo_lines(geometry, values, gpu, bus, control, before=()):
     gpud connections `GPU-session` and `GPU-launcher`, and the time Quake has to quit by itself. `control` is
     ram-assets' private stop channel."""
     return [
-        f'native ram-assets @module/quake-files=image @module/fsd=fsd @fsadmin=admin @fsready=ready @{control}=control '
+        f'native ram-assets %pci=none @module/quake-files=image @module/fsd=fsd @fsadmin=admin @fsready=ready @{control}=control '
             '%boot-epoch=$boot-epoch',
         'require fsready 60000 7265616479',
         'sleep 3000',
@@ -807,6 +807,9 @@ def stage(args, mesa, target):
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'deck-watchdog', 'deck-input', 'deck-power', 'acpid', 'unixd']}
     if args.s3_cycles:
         files.update({name: (binaries / name).read_bytes() for name in ['powerd', 'deck-park', 'acpi-nvscheck']})
+    # The desktop's powerd: the power button's dialog and the session's end (deck.toml).
+    if is_desktop(args):
+        files['powerd'] = (binaries / 'powerd').read_bytes()
     if args.data:
         files['fsd'] = (binaries / 'fsd').read_bytes()
     if getattr(args, 'sd_data', False):
@@ -850,6 +853,7 @@ def stage(args, mesa, target):
     files.update(boot_modules(args))
     if is_desktop(args):
         # The launcher's programs as one pack (desktop_graph.launcher_packs), in place of a module each.
+        files[desktop_graph.BOOT_DISPLAY] = desktop_graph.boot_display(args.profile)
         files = desktop_graph.launcher_packs(args.profile, files)
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     check_init_conf(files['init.conf'])
@@ -968,6 +972,7 @@ def stage_mac(args, mesa, target):
     files.update(boot_modules(args))
     if is_desktop(args):
         # The launcher's programs as one pack (desktop_graph.launcher_packs), in place of a module each.
+        files[desktop_graph.BOOT_DISPLAY] = desktop_graph.boot_display(args.profile)
         files = desktop_graph.launcher_packs(args.profile, files)
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     check_init_conf(files['init.conf'])

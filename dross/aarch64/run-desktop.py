@@ -19,6 +19,9 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('directory', type=Path)
 parser.add_argument('--headless', action='store_true')
 parser.add_argument('--ssh', type=int, metavar='PORT', help="forward this host port, on 127.0.0.1 only, to the guest's SSH (ship.py --port)")
+parser.add_argument('--vnc', metavar='ADDRESS:DISPLAY', help="also show the screen over VNC there, with a password QMP's "
+                    "set_password gives (tools/vm_session.py)")
+parser.add_argument('--qmp', type=Path, metavar='SOCKET', help="QEMU's QMP on this Unix socket (default a private one)")
 args = parser.parse_args()
 directory = args.directory.resolve()
 if platform.machine().lower() not in ('arm64', 'aarch64'):
@@ -54,9 +57,10 @@ command = [qemu, '-name', 'Dross — AArch64', '-machine', 'virt,gic-version=3',
            '-device', 'virtio-net-device,netdev=net',
            '-audiodev', 'none,id=audio',
            '-serial', f'file:{run_directory}/serial.log',
-           '-qmp', f'unix:{socket_directory}/qmp.sock,server=on,wait=off',
+           '-qmp', f'unix:{args.qmp.resolve() if args.qmp else socket_directory / "qmp.sock"},server=on,wait=off',
            '-monitor', f'unix:{socket_directory}/monitor.sock,server=on,wait=off',
-           '-display', 'none' if args.headless else ('cocoa,zoom-to-fit=on,swap-opt-cmd=on,left-command-key=on' if darwin else 'gtk'), '-no-reboot']
+           '-display', 'none' if args.headless else ('cocoa,zoom-to-fit=on,swap-opt-cmd=on,left-command-key=on' if darwin else 'gtk'), '-no-reboot',
+           *(['-vnc', f'{args.vnc},password=on'] if args.vnc else [])]
 boot_dtb = socket_directory / 'boot.dtb'
 # QEMU builds the exact device tree without starting a guest. Keep its RNG seed
 # inside the private temporary directory and do not retain/hash the tree.
@@ -65,7 +69,7 @@ machine = dump_command.index('-machine') + 1
 dump_command[machine] += f',dumpdtb={boot_dtb}'
 dump_command[dump_command.index('-display') + 1] = 'none'
 dump_command[dump_command.index('-serial') + 1] = 'none'
-for option in ['-qmp', '-monitor']:
+for option in ['-qmp', '-monitor', *(['-vnc'] if args.vnc else [])]:
     at = dump_command.index(option)
     del dump_command[at:at + 2]
 try:

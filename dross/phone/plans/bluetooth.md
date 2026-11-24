@@ -1133,10 +1133,12 @@ git rev-parse HEAD
         --mainline "$INPUTS/$BOARD-mainline.dtb" \
         --board-dir "$INPUTS/$BOARD-board" --bluetooth "$INPUTS/bt"
 )
-# Start the console reader in a second terminal before the fastboot command.
+# With installed Dross, enter fastboot inside the phone's gpuq lease.
+python3 dross/phone/usb_console.py --serial "$SERIAL" --fastboot
+# After that serial reaches fastboot, start the reader before sending the RAM image.
 python3 dross/phone/usb_console.py --serial "$SERIAL" --read 900 --rejoin 30 \
-    --out "$RECORD/$BOARD-console.log"
-python3 dross/phone/run.py --serial "$SERIAL" boot \
+    --out "$RECORD/$BOARD-console.log" &
+python3 dross/phone/run.py -s "$SERIAL" boot \
     "$BUILD_ROOT/$BOARD/image/dross-$BOARD.img"
 ```
 
@@ -1162,5 +1164,6 @@ python3 dross/phone/run.py --serial "$SERIAL" boot \
    start. Reboot the same image and confirm that Bluetooth works again.
 4. Check that USB and SSH remain up through the btd restart and crash. Check
    that Wi-Fi still associates with the saved test network and that the disk
-   remains mounted. Retain both board receipts before retiring the legacy
-   ABI.
+   remains mounted. Restart into installed Dross with the serial-scoped USB
+   console and verify the installed slot and direct USB SSH. Retain both board
+   receipts before retiring the legacy ABI.
