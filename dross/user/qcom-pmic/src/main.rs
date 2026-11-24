@@ -262,8 +262,9 @@ impl Owner {
             Error::NotSupported
         })?;
 
-        // Map writable pages only for the existing profiles. Foreign APIDs are read-only.
-        for ppid in WRITE_PPIDS {
+        // Map writable pages only for the existing profiles (and the battery's two charger
+        // peripherals, whose writes policy::battery_value_allowed limits). Foreign APIDs are read-only.
+        for ppid in WRITE_PPIDS.into_iter().chain(policy::BATTERY_WRITE_PPIDS) {
             if let Some(apid) = bus.apid_for(ppid) {
                 let regs = bus.regs();
                 let offset = u64::from(apid) * qcom_spmi::CHNL_APID_STRIDE;
@@ -429,6 +430,20 @@ impl Owner {
                     .read(slave, address, &mut bytes[..len])
                     .map_err(|e| self.error(e.into()))?;
                 Ok(u64::from_le_bytes(bytes))
+            }
+            Operation::BatteryWrite(address, value) if !policy::battery_write_reads_back(address) => {
+                self.bus.write(2, address, &[value]).map_err(|e| self.error(e.into()))?;
+                Ok(u64::from(value))
+            }
+            Operation::BatteryWrite(address, value) => {
+                let wrote = self.bus.write(2, address, &[value]);
+                let mut readback = [0u8; 1];
+                let read = self.bus.read(2, address, &mut readback);
+                match (wrote, read) {
+                    (Ok(()), Ok(())) if readback[0] == value => Ok(u64::from(value)),
+                    (Err(e), _) | (_, Err(e)) => Err(self.error(e.into())),
+                    _ => Err(self.error(CtlError::Readback(2, address, value, readback[0]))),
+                }
             }
             Operation::KeyControl(request) => {
                 let touched = match request {

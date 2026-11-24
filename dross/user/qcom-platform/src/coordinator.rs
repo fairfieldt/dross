@@ -19,6 +19,8 @@ pub enum Profile {
     /// Bluetooth UART engine 6 controller votes (phone/plans/bluetooth.md).
     /// 6, after Usb = 5.
     Bluetooth = 6,
+    /// The 6T's pack-gauge I2C engine (SE10) controller votes. 7, after Bluetooth = 6.
+    Gauge = 7,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -49,7 +51,7 @@ pub struct Coordinator<R: Registers> {
     io: ManuallyDrop<R>,
     rsc: Rsc,
     epoch: u64,
-    states: [State; 7],
+    states: [State; 8],
     poisoned: bool,
     attempted: bool,
     /// A failed profile poisons only itself unless the RSC itself failed (`isolate_failures`).
@@ -67,7 +69,7 @@ impl<R: Registers> Coordinator<R> {
             io: ManuallyDrop::new(io),
             rsc,
             epoch,
-            states: [State::Prepared; 7],
+            states: [State::Prepared; 8],
             poisoned: false,
             attempted: false,
             isolate: false,

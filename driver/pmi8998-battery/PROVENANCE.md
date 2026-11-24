@@ -22,8 +22,7 @@ Every register, bit, scale and decoding rule comes from the drivers that run thi
 | L612 `include/soc/qcom/qcom-spmi-pmic.h` | `8a40cce8a28b78d4541253b99979243eef7f60d13245ae42832af1902f46a91d` |
 
 `tools/check-sources.py DIR` (DIR holding `r11/` and `l612/` with those files) checks the hashes, evaluates the C
-`#define`s and compares 221 constants in `src/regs.rs` and all 81 registers of `READ_NAMES` with them: 302
-comparisons, 0 mismatches at this commit. A changed constant or read address fails it.
+`#define`s and compares the constants in `src/regs.rs` and all 81 registers of `READ_NAMES` with them (310 comparisons, 0 mismatches). A changed constant or read address fails it.
 
 ## Where each part comes from
 
@@ -52,7 +51,10 @@ comparisons, 0 mismatches at this commit. A changed constant or read address fai
   `qpnp-smb2.c:44-135` `step_u = 25000`; L612 `CURRENT_SCALE_FACTOR`, `:351`, and the pre-charge write at `:869-875`).
   Float voltage 3487.5 mV plus 7.5 mV a step (R11 `qpnp-smb2.c` `.fv`). `ICL_STATUS` is the limit in force
   (L612 `smb2_get_current_limit`, `:522-530`). Not decoded, raw only: `BATTERY_CHARGER_STATUS_3/4` (post-JEITA
-  float voltage and current; neither driver reads them), `JEITA_FVCOMP_CFG`, the termination setting.
+  float voltage and current; neither driver supplies separate scaling for the status fields), `JEITA_FVCOMP_CFG`, the termination setting.
+- **Charge path.** R11 `qpnp-smb2.c:2084-2097` selects software control, active high, by clearing CHGR_CFG2 bits 7:6.
+  The command at `0x1042` alone does not report hardware enable. R11 `smb-reg.h:67-83` defines the post-JEITA
+  current field (`0x100a`, reported raw) and the independent valid-input, disable, force-zero and enable status bits (`0x100b`).
 - **Present, online, state.** Present is `USBIN INT_RT_STS` bit 4 (R11 `smb-lib.c:2763-2777`); online is
   `POWER_PATH_STATUS` use-USBIN and valid-source (R11 `:2779-2806`, L612 `:414-428`), DC the same with use-DCIN
   (R11 `:2712-2736`). Battery state as R11 `smblib_get_prop_batt_status` (`:1982-2080`), including the

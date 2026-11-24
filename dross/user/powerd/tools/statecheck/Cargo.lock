@@ -15,6 +15,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fajita-charger"
+version = "0.1.0"
+dependencies = [
+ "pmi8998-battery",
+]
+
+[[package]]
 name = "linked_list_allocator"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -33,6 +40,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pmi8998-battery"
+version = "0.1.0"
+
+[[package]]
 name = "power-statecheck"
 version = "0.1.0"
 dependencies = [
@@ -47,7 +58,22 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "fajita-charger",
+ "pmi8998-battery",
+ "qcom-pmic",
 ]
+
+[[package]]
+name = "qcom-pmic"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "qcom-spmi",
+]
+
+[[package]]
+name = "qcom-spmi"
+version = "0.1.0"
 
 [[package]]
 name = "scopeguard"

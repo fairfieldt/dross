@@ -63,6 +63,11 @@ fn main(boot: Handle) -> i32 {
         none.retire();
         (alloc::boxed::Box::new(none), "no battery state")
     };
+    // The 6T's charge owner, when its image hands powerd both spmid's battery window and the pack gauge.
+    let mut charging = powerd::fajita_charge::from_boot(&b);
+    if charging.is_some() {
+        println!("powerd: native charge owner over spmid and qcom-gauged");
+    }
     let mut service = Service::new();
     // With nothing pending, the loop waits here for a message or its next battery query.
     let wake = sys::notify_create().expect("power wake");
@@ -283,6 +288,9 @@ fn main(boot: Handle) -> i32 {
     loop {
         // A terminal restart or power-off already handed to the SMC keeps this run (and its custody) to the end.
         if supervision.stop_requested() && !system.as_ref().is_some_and(|s| s.taken()) {
+            if let Some(owner) = &mut charging {
+                owner.quiesce();
+            }
             if suspend.state() == powerd::suspend::State::Suspended {
                 suspend.resume(&mut participants, 4_000_000_000);
             }
@@ -519,6 +527,9 @@ fn main(boot: Handle) -> i32 {
                 }
             }
         }
+        if let Some(owner) = &mut charging {
+            owner.poll();
+        }
         if let Some(provider) = &mut provider {
             provider.step(&mut service, sys::clock());
         }
@@ -537,7 +548,8 @@ fn main(boot: Handle) -> i32 {
             && provider.as_ref().is_none_or(|p| p.idle())
             && !source.pending();
         if idle {
-            let until = query_at.max(sys::after_ms(5)).min(sys::after_ms(1000));
+            let charge_at = charging.as_ref().map_or(u64::MAX, |o| o.next_ms().saturating_mul(1_000_000));
+            let until = query_at.min(charge_at).max(sys::after_ms(5)).min(sys::after_ms(1000));
             let _ = sys::notify_wait(wake, prompt.deadline().map_or(until, |deadline| until.min(deadline)));
         } else {
             dross_rt::thread::sleep(Duration::from_millis(5));

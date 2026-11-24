@@ -4,8 +4,9 @@
 //! temperature limits, watchdog, errors).
 //!
 //! The crate names every register it reads in one fixed table, [`READS`], and decodes a [`Sample`] of them into a
-//! [`decode::Summary`]. It writes nothing and has no write encoder: no fuel-gauge SRAM access (that needs a
-//! request-and-grant handshake written to the memory interface at `0x4400`), no charger configuration.
+//! [`decode::Summary`]. The reader writes nothing. The separate `recovery` state machine only names a zero or fixed trial
+//! action on a qualified owner’s port. There is no fuel-gauge SRAM access (that needs a
+//! request-and-grant handshake written to the memory interface at `0x4400`).
 //!
 //! Stock Android reports the TI gauge on I2C (`oem,use_external_fg`), but its kernel still starts the PMIC gauge with
 //! the battery profile (`qcom,fg-force-load-profile`), so the PMIC gauge runs under Dross too, from the state Android
@@ -18,6 +19,7 @@
 extern crate std;
 
 pub mod decode;
+pub mod recovery;
 pub mod regs;
 #[cfg(test)]
 mod tests;

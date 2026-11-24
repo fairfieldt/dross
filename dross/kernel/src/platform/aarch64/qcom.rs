@@ -343,6 +343,23 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 },
                 Err(error)=>crate::println!("qcom-bt-uart: optional metadata/policy refused {error:?}"),
             }
+            // The 6T's TI pack gauge for userland's qcom-gauged (qcom_gauge_power.rs): its power profile, I2C10's
+            // registers (mapped only under that lease) and the two bus pins, read and write. The OnePlus 6's tree
+            // has no admitted gauge wiring, so it gets none of these.
+            match super::qcom_power::register_optional_gauge(fdt) {
+                Ok(())=>{
+                    use super::qcom_gauge_power::{PINS,SE};
+                    power_authority(&mut description,&mut grants,"qcom-gauge-power",super::qcom_power::GAUGE);
+                    physical(&mut description,&mut grants,"qcom-gauge-se",SE.0,SE.1);
+                    for (pin,page) in PINS {
+                        super::devices::delegate_mmio_window(page,4096);
+                        description.push_str(&format!("@hardware/qcom-tlmm-gpio{pin}\n"));
+                        grants.push(Entry::with_rights(Object::Memory(Arc::new(Memory::device(page,4096))),
+                            rights::READ|rights::WRITE|rights::MAP|rights::TRANSFER|rights::DUPLICATE));
+                    }
+                },
+                Err(error)=>crate::println!("qcom-gauge: metadata/policy refused {error:?}"),
+            }
         }
         if fdt.find_node("/soc/qcom,lpass@17300000").is_some() {
             match super::qcom_adsp_inventory::register(fdt,snapshot.clone(),size) {

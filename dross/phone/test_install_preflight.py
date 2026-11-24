@@ -52,5 +52,34 @@ class Preflight(unittest.TestCase):
         self.check('unlocked: yes', status=42)
 
 
+class DryRunSlots(unittest.TestCase):
+    """DRY_RUN prints every command: which partitions a 6T install writes, and that each write is gated."""
+    def plan(self, slot):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / 'img').write_bytes(b'x')
+            env = dict(os.environ, DROSS=str(ROOT), DRY_RUN='1', SKIP_SHIP='1', SLOT=slot)
+            result = subprocess.run(['bash', ROOT / 'dross/phone/install.sh', '26f89353', 'oneplus6t', '1',
+                                     path / 'img', path / 'img', path / 'results'],
+                                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=10)
+            return result
+
+    def test_one_slot_keeps_the_other_as_fallback(self):
+        out = self.plan('b').stdout
+        self.assertNotIn('flash boot_a', out)
+        self.assertEqual(out.count('flash boot_b'), 2)  # the install and the update round
+        self.assertEqual(out.count('set_active b'), 2)
+        self.assertNotIn('set_active a', out)
+        self.assertEqual(out.count('require affirmative 6T flash check'), 2)
+
+    def test_both_slots_gate_each_write(self):
+        out = self.plan('both').stdout
+        self.assertEqual(out.count('require affirmative 6T flash check'), 4)
+        self.assertEqual(out.count('set_active a'), 2)
+
+    def test_unknown_slot_is_refused(self):
+        self.assertNotEqual(self.plan('c').returncode, 0)
+
+
 if __name__ == '__main__':
     unittest.main()
