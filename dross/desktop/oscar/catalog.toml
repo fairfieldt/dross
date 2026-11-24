@@ -267,7 +267,7 @@ name = "Ladybird rendering check"
 program = "ladybird-skia-native"
 runs = "native"
 size = "320x132"
-reach = ["gpu"]
+reach = []
 
 # What still reads data outside the file service, and why. Each goes when its app reads its folder instead.
 [transitional]

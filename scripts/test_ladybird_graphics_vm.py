@@ -29,6 +29,43 @@ def screenshot(report):
 
 
 class GraphicsVM(unittest.TestCase):
+    def test_standard_source_proof_rejects_missing_mismatched_and_contradictory_inputs(self):
+        for kind in ('five-vm', 'aarch64', 'x86-vm'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                run = Path(temporary).resolve(); image = run/'image'; image.mkdir(); source = 'a'*40
+                (run/'session.json').write_text(json.dumps(dict(kind=kind, source=source)))
+                (run/'READY.json').write_text(json.dumps(dict(kind=kind, source=source)))
+                (run/'vm.json').write_text(json.dumps(dict(qmp=str(run/'qmp.sock'), command=['runner', str(image)])))
+                names = ('DROSS.EFI', 'esp.img') if kind == 'x86-vm' else ('kernel.Image', 'desktop.bundle')
+                files = {}
+                for name in names:
+                    (image/name).write_bytes(name.encode()); files[name] = dict(bytes=len(name), sha256=vm.sha(name.encode()))
+                (image/'manifest.json').write_text(json.dumps(dict(source_sha=source, files=files)))
+                serial = run/'serial.log'; serial.write_text('init: DROSS_SOURCE_SHA='+source+'\n')
+                def prove(): return vm.standard_source_proof(run, source, serial, dict(running=True))
+                self.assertEqual(prove()['native_markers'], [source])
+                serial.write_text('no native marker')
+                with self.assertRaisesRegex(ValueError, 'native source'): prove()
+                serial.write_text('DROSS_SOURCE_SHA='+source+'\nDROSS_SOURCE_SHA='+'b'*40+'\n')
+                with self.assertRaisesRegex(ValueError, 'contradictory'): prove()
+                serial.write_text('DROSS_SOURCE_SHA='+source+'\n')
+                (image/names[0]).write_bytes(b'changed')
+                with self.assertRaisesRegex(ValueError, 'artifact'): prove()
+                (image/names[0]).write_bytes(names[0].encode())
+                (run/'READY.json').write_text(json.dumps(dict(kind=kind, source='b'*40)))
+                with self.assertRaisesRegex(ValueError, 'source differs'): prove()
+                (run/'READY.json').write_text(json.dumps(dict(kind=kind, source=source)))
+                with self.assertRaisesRegex(ValueError, 'not running'):
+                    vm.standard_source_proof(run, source, serial, dict(running=False))
+                (image/'manifest.json').unlink()
+                with self.assertRaises(FileNotFoundError): prove()
+
+    def test_optional_live_metadata_rejects_mismatch_and_malformed_data(self):
+        self.assertIn('absent', vm.guest_source(b'LADYBIRD_VM_SOURCE_ABSENT\n', 'a'*40))
+        self.assertIn('matching', vm.guest_source(json.dumps(dict(source_sha='a'*40)).encode(), 'a'*40))
+        for raw in (b'{}', json.dumps(dict(source_sha='b'*40)).encode(), b'garbled'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError): vm.guest_source(raw, 'a'*40)
+
     def test_standard_serial_layouts_and_escape_rejection(self):
         with tempfile.TemporaryDirectory() as temporary:
             run = Path(temporary).resolve() / 'run'

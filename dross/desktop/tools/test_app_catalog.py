@@ -304,6 +304,13 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
             changed['tests']['ladybird-cpu'][key] = value
             self.assertTrue(any('app must name' in error for error in app_catalog.validate(changed)))
 
+    def test_software_gl_checks_can_launch_without_a_hardware_provider(self):
+        for name in ('ladybird-skia-check', 'ladybird-webgl-check'):
+            with self.subTest(name=name):
+                entry = app_catalog.test_entry(name)
+                self.assertNotIn('gpu', entry.reach)
+                self.assertIn('test', entry.reach)
+
 
 # What may still read data outside the file service. Remove a name when its app moves; never add one.
 # Scrawl's word list, the CA roots and the fonts, the browser's among them, went to the resource service (oscar-resourced);

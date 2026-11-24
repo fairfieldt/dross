@@ -63,6 +63,63 @@ def serial_path(run, kind):
     return path
 
 
+def standard_source_proof(run, source, serial, qmp_status):
+    """Attest the ordinary VM's actual boot files and native source marker.
+
+    Standard desktop images do not all package /etc/dross-build.json. Their
+    runner already authenticates these boot files; retain an independent check
+    before any page transfer instead of guessing a guest metadata path.
+    """
+    run = run.resolve()
+    config = json.loads((run / 'session.json').read_text())
+    ready = json.loads((run / 'READY.json').read_text())
+    vm = json.loads((run / 'vm.json').read_text())
+    kind = config.get('kind')
+    if kind not in ('five-vm', 'aarch64', 'x86-vm') or ready.get('kind') != kind:
+        raise ValueError('standard VM identity differs')
+    if config.get('source') != source or ready.get('source') != source:
+        raise ValueError('standard VM source differs')
+    if Path(vm['qmp']).resolve() != run / 'qmp.sock' or not qmp_status.get('running'):
+        raise ValueError('standard VM is not running at its recorded QMP socket')
+    image = (run / 'image').resolve()
+    if not image.is_relative_to(run) or str(run / 'image') not in vm.get('command', []):
+        raise ValueError('standard VM command does not use its confined image')
+    manifest_path = image / 'manifest.json'
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes)
+    if manifest.get('source_sha') != source:
+        raise ValueError('image manifest source differs')
+    names = ('DROSS.EFI', 'esp.img') if kind == 'x86-vm' else ('kernel.Image', 'desktop.bundle')
+    files = []
+    for name in names:
+        path = (image / name).resolve()
+        if path.parent != image:
+            raise ValueError('boot artifact escapes standard image')
+        expected = manifest['files'][name]
+        with path.open('rb') as stream:
+            actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if path.stat().st_size != expected['bytes'] or actual != expected['sha256']:
+            raise ValueError('boot artifact hash/size differs: ' + name)
+        files.append(dict(path=str(path), bytes=expected['bytes'], sha256=actual))
+    native = serial.read_bytes()
+    markers = set(re.findall(rb'DROSS_SOURCE_SHA=([0-9a-f]{40})(?![0-9a-f])', native))
+    if markers != {source.encode()}:
+        raise ValueError('missing or contradictory native source marker')
+    return dict(method='standard-session-ready-qmp-boot-hashes-native-uart', source=source,
+                manifest=dict(path=str(manifest_path), sha256=sha(manifest_bytes)), files=files,
+                serial_prefix=dict(path=str(serial), bytes=len(native), sha256=sha(native)),
+                native_markers=[x.decode() for x in sorted(markers)], guest_metadata=[])
+
+
+def guest_source(data, source):
+    if data == b'LADYBIRD_VM_SOURCE_ABSENT\n':
+        return 'absent; standard boot proof required'
+    parsed = json.loads(data)
+    if not isinstance(parsed, dict) or parsed.get('source_sha') != source:
+        raise ValueError('live guest source differs')
+    return 'matching live /etc/dross-build.json'
+
+
 def adapt_page(original, cycle, token):
     """Only replace the ordinary HTTP reporter; all graphics assertions stay intact."""
     if not re.fullmatch(r'[0-9a-f]{32}', token) or cycle not in (0, 1):
@@ -320,8 +377,12 @@ def main():
         (out / name).write_bytes((run / name).read_bytes())
     control = Control(vm['qmp'], out, config['kind'])
     serial = serial_path(run, config['kind'])
-    if not control.call('query-status').get('running'):
-        raise RuntimeError('standard VM is not running')
+    source_proof = standard_source_proof(run, args.source, serial, control.call('query-status'))
+    (out / 'image-manifest.json').write_bytes(Path(source_proof['manifest']['path']).read_bytes())
+    (out / 'source-serial.log').write_bytes(serial.read_bytes()[:source_proof['serial_prefix']['bytes']])
+    source_proof['manifest']['retained_path'] = str(out / 'image-manifest.json')
+    source_proof['serial_prefix']['retained_path'] = str(out / 'source-serial.log')
+    save(out / 'source-attestation.json', source_proof)
     ssh = None
     if vm.get('ssh_port'):
         ssh = ['ssh', '-F', '/dev/null', '-i', str(run / 'ssh-client'), '-p', str(vm['ssh_port']),
@@ -352,9 +413,10 @@ def main():
         for cycle in range(2):
             staged_at = time.monotonic()
             if ssh:
-                live = json.loads(remote('cat /etc/dross-build.json', f'live-source-{cycle}.json'))
-                if live.get('source_sha') != args.source:
-                    raise RuntimeError('live guest source differs')
+                live = remote('if test -e /etc/dross-build.json; then cat /etc/dross-build.json; '
+                              "else printf 'LADYBIRD_VM_SOURCE_ABSENT\\n'; fi", f'live-source-{cycle}.log')
+                source_proof['guest_metadata'].append(dict(cycle=cycle, result=guest_source(live, args.source)))
+                save(out / 'source-attestation.json', source_proof)
             if cycle == 1:
                 next_token = uuid.uuid4().hex
                 page, expression = restart_page(page, token, next_token)
@@ -372,9 +434,7 @@ def main():
             before = serial.stat().st_size
             # file:/// is relative to the launcher's /disk/home grant, not the
             # Unix root. The browser receives only this selected File endpoint.
-            source_pattern = '"source_sha"[[:space:]]*:[[:space:]]*"' + args.source + '"'
             checked_open = (f'test "$(sha256sum {shlex.quote(destination)} | cut -d " " -f 1)" = {sha(page)}'
-                            f' && grep -Eq {shlex.quote(source_pattern)} /etc/dross-build.json'
                             ' && open ladybird ' + shlex.quote(url))
             remote(checked_open, f'open-{cycle}.log')
             try:
@@ -451,6 +511,7 @@ def main():
         save(out / 'result.json', dict(source=args.source, kind=config['kind'], passed=error is None and len(records) == 2,
             error=error, fixture_sha256=sha(template.encode()), controller_sha256=sha(Path(__file__).read_bytes()),
             native_evidence_sha256=sha(args.native_evidence.read_bytes()), serial_path=str(serial),
+            source_attestation=source_proof,
             commands=commands, staging=staging, records=records,
             lifecycle='Attached to an existing standard VM. Caller must finish with cargo xtask stop.',
             evidence=[dict(path=str(path), sha256=sha(path.read_bytes())) for path in sorted(out.iterdir()) if path.is_file()]))
