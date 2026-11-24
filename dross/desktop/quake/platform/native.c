@@ -163,26 +163,6 @@ ssize_t readlink (const char *path, char *out, size_t size)
 }
 
 /* The stream calls the runtime doesn't have, made of fgetc and ungetc. */
-char *fgets (char *out, int size, FILE *f)
-{
-	if (size <= 0)
-		return NULL;
-	int n = 0;
-	while (n < size - 1)
-	{
-		int c = fgetc (f);
-		if (c == EOF)
-			break;
-		out[n++] = (char)c;
-		if (c == '\n')
-			break;
-	}
-	if (!n)
-		return NULL;
-	out[n] = 0;
-	return out;
-}
-
 ssize_t getline (char **line, size_t *capacity, FILE *f)
 {
 	size_t n = 0;
@@ -556,13 +536,6 @@ struct passwd *getpwuid (uid_t uid)
 {
 	(void)uid;
 	return NULL;
-}
-int setenv (const char *name, const char *value, int overwrite)
-{
-	(void)name;
-	(void)value;
-	(void)overwrite;
-	return 0;
 }
 int putenv (char *text)
 {
