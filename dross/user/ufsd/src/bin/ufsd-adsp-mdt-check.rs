@@ -29,10 +29,10 @@ fn digest(view: Handle) -> Result<sha2::digest::Output<Sha256>, &'static str> {
 fn run(handle: Handle) -> i32 {
     let Ok(boot) = Bootstrap::read(handle) else { return 1 };
     let Some(view) = boot.handle("modem-storage") else { return 1 };
-    if boot.value("boot-slot") != Some("b") { return 1; }
+    let Some(slot @ ("a" | "b")) = boot.value("boot-slot") else { return 1 };
     match digest(view) {
         Ok(hash) => {
-            println!("adsp-mdt-check: active slot b image/adsp.mdt 7452 bytes sha256 {hash:x}");
+            println!("adsp-mdt-check: active slot {slot} image/adsp.mdt 7452 bytes sha256 {hash:x}");
             0
         }
         Err(reason) => {
