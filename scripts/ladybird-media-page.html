@@ -1,0 +1,73 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Media checks</title>
+<style>body{font:18px/1.5 sans-serif;margin:24px;max-width:1000px;background:#eef2f6;color:#15243a}header,section{background:white;border:2px solid #b8c9d9;padding:18px;margin-bottom:16px;border-radius:8px}h1{margin:0;font-size:30px}h2{font-size:22px}.images{display:flex;gap:16px}.images img{width:120px;height:120px;image-rendering:pixelated;border:1px solid #9daabd}video,#frame{width:427px;max-width:100%;height:auto;border:1px solid #9daabd}body[data-state=pass] header{border:6px solid #14823b}body[data-state=fail] header{border:6px solid #b32424}</style>
+<header><h1>Media checks</h1><p id="status">Running checks…</p><p id="identity"></p></header>
+<section><h2>Images</h2><div class="images"><img id="png" alt="PNG color grid"><img id="jxl" alt="JPEG XL color grid"></div></section>
+<section><h2>Muted video</h2><video id="video" muted playsinline controls preload="auto"></video><canvas id="frame" width="854" height="480"></canvas></section>
+<section><h2>Results</h2><ul id="results"></ul></section>
+<script>
+'use strict';
+const query=new URLSearchParams(location.search), target=query.get('target')||'unknown', run=query.get('run')||'unnamed';
+document.getElementById('identity').textContent=target+' · '+run;
+const checks=[], observations={};
+const expected=[0xff0000,0x00ff00,0x0000ff,0x804040,0x408040,0x404080,0xffffff,0x808080,0x000000];
+const reference=[{x:100,y:100,rgba:[22,34,30,255]},{x:400,y:100,rgba:[37,60,4,255]},{x:700,y:100,rgba:[96,94,83,255]},{x:100,y:350,rgba:[8,26,38,255]},{x:400,y:350,rgba:[153,151,140,255]},{x:700,y:350,rgba:[41,40,34,255]}];
+function require(value,message){if(!value)throw new Error(message);}
+function timeout(promise,label,ms=15000){return new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error(label+' timeout')),ms);Promise.resolve(promise).then(value=>{clearTimeout(timer);resolve(value);},error=>{clearTimeout(timer);reject(error);});});}
+function waitFor(video,predicate,label){return new Promise((resolve,reject)=>{const end=performance.now()+15000;function poll(){if(video.error){reject(new Error(label+': media error '+video.error.code));return;}if(predicate()){resolve();return;}if(performance.now()>=end){reject(new Error(label+' timeout'));return;}setTimeout(poll,25);}poll();});}
+function eventOnce(video,name){return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{cleanup();reject(new Error(name+' timeout'));},15000);function cleanup(){clearTimeout(timer);video.removeEventListener(name,done);video.removeEventListener('error',failed);}function done(){cleanup();resolve();}function failed(){cleanup();reject(new Error('Media error '+(video.error&&video.error.code)));}video.addEventListener(name,done);video.addEventListener('error',failed);});}
+function display(){document.getElementById('results').replaceChildren(...checks.map(check=>{const li=document.createElement('li');li.textContent=check.name+': '+(check.passed?'passed':check.error);return li;}));}
+async function report(stage){const response=await fetch('/report?'+query,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target,run,stage,checks,observations,passed:checks.every(check=>check.passed),user_agent:navigator.userAgent})});require(response.ok,'Result upload failed');}
+async function check(name,action){try{await action();checks.push({name,passed:true});}catch(error){checks.push({name,passed:false,error:String(error)});}display();await report('progress');}
+function fingerprint(data){let hash=2166136261;for(let i=0;i<data.length;i+=97)hash=Math.imul(hash^data[i],16777619);return hash>>>0;}
+function frame(video){const canvas=document.getElementById('frame'),context=canvas.getContext('2d');context.drawImage(video,0,0);return context.getImageData(0,0,854,480).data;}
+async function main(){
+    for(const format of ['png','jxl'])await check(format==='png'?'PNG exact pixels':'JPEG XL exact pixels',async()=>{
+        const image=document.getElementById(format);image.src='/grid.'+format;
+        await timeout(image.decode(),format+' decode');require(image.naturalWidth===3&&image.naturalHeight===3,'Wrong image dimensions');
+        const canvas=document.createElement('canvas');canvas.width=3;canvas.height=3;const context=canvas.getContext('2d');context.drawImage(image,0,0);
+        const pixels=context.getImageData(0,0,3,3).data;
+        for(let i=0;i<9;i++)require(pixels[4*i]===((expected[i]>>16)&255)&&pixels[4*i+1]===((expected[i]>>8)&255)&&pixels[4*i+2]===(expected[i]&255)&&pixels[4*i+3]===255,'Wrong image pixel '+i);
+        observations[format+'_pixels']=Array.from(pixels);
+    });
+    await check('WAV decode through Web Audio',async()=>{
+        const response=await fetch('/samples.wav');require(response.ok,'WAV fetch');
+        const context=new OfflineAudioContext(2,480,48000),decoded=await timeout(context.decodeAudioData(await response.arrayBuffer()),'WAV decode');
+        require(decoded.numberOfChannels===2&&decoded.sampleRate===48000&&decoded.length===480,'Wrong WAV format');
+        for(let channel=0;channel<2;channel++){const samples=decoded.getChannelData(channel),value=channel===0?0.25:-0.25;for(let i=0;i<samples.length;i++)require(Math.abs(samples[i]-value)<0.00001,'Wrong WAV sample');}
+        observations.wav={channels:decoded.numberOfChannels,sample_rate:decoded.sampleRate,frames:decoded.length};
+    });
+    const video=document.getElementById('video');video.muted=true;video.volume=0;
+    let initial;
+    await check('VP9 and Opus WebM loading',async()=>{
+        video.src='/clip.webm';video.load();await waitFor(video,()=>video.readyState>=2,'Video load');
+        require(video.videoWidth===854&&video.videoHeight===480,'Wrong video dimensions');
+        require(Math.abs(video.duration-1.028)<0.05,'Wrong video duration');
+        // The pinned clip's Opus track starts at zero, but its first VP9 frame
+        // covers 0.011..0.051 seconds. Sample inside that frame after the seek.
+        const firstSeek=eventOnce(video,'seeked');video.currentTime=0.020;await firstSeek;
+        await timeout(new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))),'First video frame');
+        observations.video={width:video.videoWidth,height:video.videoHeight,duration:video.duration,time:video.currentTime,ready_state:video.readyState};
+        initial=frame(video);const samples=reference.map(point=>{const at=(point.y*854+point.x)*4;return Array.from(initial.slice(at,at+4));});
+        observations.first_frame_samples=samples;observations.first_frame_fingerprint=fingerprint(initial);
+        for(let i=0;i<reference.length;i++){const pixel=samples[i],point=reference[i];for(let c=0;c<3;c++)require(Math.abs(pixel[c]-point.rgba[c])<=12,'Wrong first video frame color');require(pixel[3]===255,'Nonopaque video pixel');}
+    });
+    if(initial){
+        await check('Muted playback and pause',async()=>{
+            const start=video.currentTime;await timeout(video.play(),'Video play');await waitFor(video,()=>video.currentTime>=start+0.2,'Video clock');
+            video.pause();require(video.paused,'Video did not pause');const paused=video.currentTime;
+            await new Promise(resolve=>setTimeout(resolve,300));require(Math.abs(video.currentTime-paused)<0.06,'Paused video clock advanced');
+            observations.playback={start,paused,after_pause:video.currentTime,muted:video.muted,volume:video.volume};
+        });
+        await check('Video seek and new frame pixels',async()=>{
+            video.pause();const seeked=eventOnce(video,'seeked');video.currentTime=0.6;await seeked;
+            require(!video.seeking&&Math.abs(video.currentTime-0.6)<0.08,'Wrong seek result');
+            await timeout(new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))),'Seek frame');
+            const pixels=frame(video),after=fingerprint(pixels);require(after!==fingerprint(initial),'Seek retained the old frame');
+            observations.seek={time:video.currentTime,frame_fingerprint:after};
+        });
+    }
+    video.pause();document.body.dataset.state=checks.every(check=>check.passed)?'pass':'fail';document.getElementById('status').textContent=checks.every(check=>check.passed)?'Checks passed':'A check failed';await report('complete');
+}
+main().catch(async error=>{checks.push({name:'Page execution',passed:false,error:String(error)});display();document.body.dataset.state='fail';document.getElementById('status').textContent='A check failed';try{await report('fatal');}catch(_){document.getElementById('status').textContent='Could not send results';}});
+</script>
