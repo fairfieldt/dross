@@ -73,6 +73,29 @@ input 1500 mA, 1.12-1.27 A into the pack (TI and PMIC within 15 mA), stored char
 The earlier 500 mA measurements (100-500 mA FCC steps, results/charge-2300/ram-6, ram-8-ramp) showed the 500 mA input
 saturating at about 220 mA into the pack, which is why the user saw 40-70 mA once the phone's own load was added.
 
+**The watchdog-bite latch, and how it is now handled (2026-11-23).** Stock never meets it: R11 qpnp-smb2.c:2157-2163
+writes SNARL_BARK_BITE_WD_CFG with BITE_WDOG_DISABLE_CHARGING_CFG in the mask but not the value (a bite never
+disables charging there) and pets on every bark, including once at probe; R11 has no code that clears the latch.
+Dross keeps bite-disables-charging because its owner is the only temperature supervision (the PMIC's own battery
+thermistor reads a fixed 25 C on this board). Three layers:
+
+- **Prevention, planned ends.** powerd is `%end-stop=1`: init stops it before every restart and power-off (Unix
+  `reboot`, `reboot bootloader`, `usb_console.py --restart/--fastboot`, a finite image's `reboot` line). Its stop zeroes
+  FCC and restores the watchdog once the charger itself shows no current for 1 s (FCC zero, post-JEITA status zero,
+  PMIC current not inward); the TI's one-second average lags and once kept a stop past its bound. Seen at 1.2 A:
+  "charging off for the stop ... watchdog restored", powerd stopped in 2.2 s (results/charge-2300/ram-11-guard).
+- **Prevention, everything else.** spmid, in every phone image, watches the battery client once it has armed the
+  watchdog: 3 s of silence, spmid's own stop, or a bootloader reset request, and spmid zeroes FCC and restores the
+  watchdog itself. A watchdog found armed at spmid's start is watched the same way. A crashed powerd is restarted by
+  init within milliseconds; the new run unwinds the charge (FCC zero at once) on the same charger-quiet rule.
+- **Recovery.** Only a reset with no software at all can still leave a bite. powerd, finding the charger disabled with
+  the watchdog clean, tries once per plug-in WDOG_RST (MISC 0x40; named in R11, never used: it did **not** clear the
+  latch on the 6T) and then one USB input suspend and resume (USBIN_CMD_IL bit 0, R11 smblib_set_usb_suspend), which
+  **did**: on the 6T latched by #2265's qualification image, "the bitten charger is enabled again after an input
+  suspend and resume; no reconnect needed", charging at 1.19 A from then (results/charge-2300/ram-10-latch-2). The
+  input is always resumed, also at start if an earlier run died with it suspended; a pack under 3.5 V gets no suspend.
+  Only if both fail does it ask for a reconnect.
+
 Measuring this found one more hazard: a session that rebooted mid-charge left the watchdog armed, it bit during the
 restart, and the charger stayed disabled into the next boot until the cable was replugged (the user did,
 2026-11-23). Since then every planned stop puts the watchdog back first; seen on the phone as "charging off for the
