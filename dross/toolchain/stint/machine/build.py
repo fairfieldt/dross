@@ -11,14 +11,14 @@ import sys
 HERE = Path(__file__).resolve().parent
 SDK = HERE.parent.parent
 sys.path.insert(0, str(HERE.parent))
-from dependencies import native_env, stage_crypto
+from dependencies import native_env, stage_native
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--arch', choices=['x86_64', 'aarch64', 'riscv64'], default='x86_64')
 args = parser.parse_args()
 metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--format-version', '1'], cwd=HERE))
 out = HERE / 'target'
-patches = stage_crypto(metadata, out / 'dependencies')
+patches = stage_native(metadata, out / 'dependencies')
 # Keep build-std's and the patched crates' Cargo.lock separate from the registry lock.
 stage = out / 'machine'
 stage.mkdir(exist_ok=True)

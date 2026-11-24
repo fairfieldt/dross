@@ -20,7 +20,7 @@ out.mkdir(parents=True, exist_ok=True)
 
 
 sys.path.insert(0, str(sdk / "stint"))
-from dependencies import dependency, native_env, stage_crypto
+from dependencies import dependency, native_env, stage_native
 
 # Preserve workspace-relative source paths, including new platform modules.
 staged = out / "stint"
@@ -32,7 +32,7 @@ for name in ["Cargo.toml", "Cargo.lock"]:
 metadata = json.loads(subprocess.check_output(
     ["cargo", "metadata", "--locked", "--format-version", "1"], cwd=source
 ))
-patches = stage_crypto(metadata, out)
+patches = stage_native(metadata, out)
 for package in ["stint", "supervisor"]:
     manifest = staged / "crates" / package / "Cargo.toml"
     dependency(manifest, "dross-host", sdk / "host")

@@ -48,11 +48,23 @@ class Model(BaseHTTPRequestHandler):
             turn = "third" if "reboot" in prompt else "second" if "reopen" in prompt else "first"
             replies = [m for m in messages[user + 1:] if m["role"] == "tool"]
             if not replies:
-                if not any(t["function"]["name"] == "shell" for t in body["tools"]):
-                    raise ValueError("Stint did not advertise the shell tool")
+                tools = [t["function"]["name"] for t in body["tools"]]
                 command = "cat seed.txt > proof.txt && cat proof.txt" if turn == "first" else "cat proof.txt"
+                if tools == ["run_lua"]:
+                    # Stint 0.2.0: the one tool is a Lua script. It first checks the native C
+                    # runtime under Lua: a caught error (setjmp/longjmp), string order
+                    # (strcoll) and number reading (localeconv).
+                    code = ('local ok, err = pcall(error, "probe")\n'
+                            'assert(not ok and tostring(err):find("probe", 1, true), "pcall did not catch")\n'
+                            'assert("apple" < "banana" and tonumber("2.5") * 2 == 5, "order or numbers")\n'
+                            f'print(shell({json.dumps(command)}).text)')
+                    name, arguments = "run_lua", {"code": code}
+                elif "shell" in tools:
+                    name, arguments = "shell", {"command": command}
+                else:
+                    raise ValueError("Stint advertised neither run_lua nor shell")
                 call = {"index": 0, "id": "call_" + turn, "type": "function",
-                        "function": {"name": "shell", "arguments": json.dumps({"command": command})}}
+                        "function": {"name": name, "arguments": json.dumps(arguments)}}
                 delta, reason = {"tool_calls": [call]}, "tool_calls"
             else:
                 if self.server.seed not in json.dumps(replies[-1]["content"]):
