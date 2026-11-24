@@ -291,6 +291,20 @@ class InstalledTargets(unittest.TestCase):
                     platform.stop(name)
                 self.assertTrue((out/'STOP').exists())
 
+    def test_finished_unsafe_hardware_is_still_an_active_session(self):
+        out = self.state/'five/sessions/failed'
+        session = {'out': str(out), 'source': SHA, 'run': 'five-desktop', 'pid': os.getpid()}
+        platform.save(self.state/'five/session.json', session)
+        platform.save(out/'run/result.json', {'phase': 'finished', 'status': 'fail', 'safe_to_release': False})
+        self.assertEqual(platform.active_session('five'), session)
+        with mock.patch.object(platform, 'run') as command:
+            def recovered(seconds):
+                platform.save(out/'run/result.json', {'phase': 'finished', 'status': 'fail', 'safe_to_release': True})
+            with mock.patch.object(platform.time, 'sleep', side_effect=recovered):
+                platform.stop('five')
+            self.assertIn('stop', command.call_args.args[0])
+        self.assertIsNone(platform.active_session('five'))
+
     def test_deck_install_worker_takes_the_lock_and_the_boot_target(self):
         out = self.state/'deck/installs/w'
         out.mkdir(parents=True)

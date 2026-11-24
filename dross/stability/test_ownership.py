@@ -63,14 +63,14 @@ class OwnershipTests(unittest.TestCase):
             class Child:
                 def __init__(self,*a,**kw):(out/'result.json').write_text('{"safe_to_release":false}')
                 def wait(self):return 1
-            def held(out,ticket):
+            def held(out,ticket,**kwargs):
                 self.assertTrue(callable(signal.getsignal(signal.SIGTERM)))
                 fd=os.open(lock,os.O_RDWR)
                 try:
                     with self.assertRaises(BlockingIOError):fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
                     calls.append(ticket)
                 finally:os.close(fd)
-            with patch.dict(os.environ,env),patch.object(five_guard.sys,'argv',['five_guard.py',str(root/'manifest'),str(out)]),patch.object(five_guard.controller_identity,'inspect',return_value={'fixture':True}),patch.object(five_guard.subprocess,'Popen',Child),patch.object(five_guard,'hold_unsafe',side_effect=held):
+            with patch.dict(os.environ,env),patch.object(five_guard.sys,'argv',['five_guard.py',str(root/'manifest'),str(out)]),patch.object(five_guard.controller_identity,'inspect',return_value={'fixture':True}),patch.object(five_guard.subprocess,'Popen',Child),patch.object(five_guard,'hold_failed_run',side_effect=held):
                 self.assertEqual(five_guard.main(),1)
             self.assertEqual(calls,[77])
             fd=os.open(lock,os.O_RDWR)

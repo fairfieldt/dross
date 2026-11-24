@@ -205,6 +205,13 @@ class Backend:
             sys.argv = old_args
     def warm_reset(self, name):
         runner = load_runner()
+        # A failed reset may already have produced both logs. Keep that evidence and
+        # give the guarded recovery attempt its own files.
+        original = name
+        attempt = 1
+        while any((self.out/(name+suffix)).exists() for suffix in ('-uart.log', '-jtag.log')):
+            attempt += 1
+            name = f'{original}-{attempt}'
         with (self.out/(name+'-uart.log')).open('xb') as uart, (self.out/(name+'-jtag.log')).open('xb') as debug:
             console = RestoringConsole(self.port, uart)
             try:

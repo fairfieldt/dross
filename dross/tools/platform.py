@@ -633,8 +633,12 @@ def active_session(name):
         return session if vm().alive(session) else None
     out = Path(session['out'])
     _, result = session_files(session)
-    if result.exists() and json.loads(result.read_text()).get('phase') == 'finished':
-        return None
+    if result.exists():
+        finished = json.loads(result.read_text())
+        if finished.get('phase') == 'finished':
+            # A failed hardware controller can finish while its outer guard still
+            # owns the device. Keep STOP and status routed to that custody holder.
+            return session if finished.get('safe_to_release') is False else None
     launch = out/'launch.json'
     pid = session.get('pid') or (json.loads(launch.read_text())['pid'] if launch.exists() else None)
     if pid:

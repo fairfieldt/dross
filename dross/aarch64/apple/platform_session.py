@@ -115,7 +115,7 @@ def reach(key, deadline, names=None):
 
 
 class Lease:
-    """A gpuq hallow ticket of this process's own, released on every exit path."""
+    """A gpuq hallow ticket, retained if restoration cannot be confirmed."""
 
     def __init__(self, label, minutes, out):
         self.out, self.id = out, None
@@ -272,11 +272,37 @@ def end_session(key, host, log):
             'end_problems': ['missing: ' + m for m in END_REQUIRED if m not in text]}
 
 
+def restore_installed(lease, out, key, host=None):
+    """Leave the previous installed desktop reachable after a failed RAM boot/install."""
+    if host:
+        end_session(key, host, out / 'kmsg.log')
+    host = boot_installed(lease, out, key)
+    follow = Follow(key, host, out / 'recovery-kmsg.log')
+    try:
+        # The previous image may have a different source than the failed candidate.
+        deadline = time.monotonic() + READY_SECONDS
+        while time.monotonic() < deadline:
+            follow.poll()
+            text = boot_log(key, host)
+            if text is not None:
+                (out / 'recovery-boot-log.txt').write_text(text)
+                sources = re.findall(r'DROSS_SOURCE_SHA=([0-9a-f]{40})', text)
+                if sources and readiness(text, sources[-1])[0]:
+                    return {'restored_installed_host': host, 'restored_source': sources[-1],
+                            'safe_to_release': True}
+                if failures(text):
+                    raise RuntimeError('restored desktop failed: ' + '; '.join(failures(text)))
+            time.sleep(5)
+        raise RuntimeError('restored desktop did not become ready')
+    finally:
+        follow.close()
+
+
 def supervise(out):
     prepared = json.loads((out / 'prepared.json').read_text())
     build, source, key = Path(prepared['build']), prepared['source'], out / 'ssh-client'
     state = {'phase': 'waiting for the lease', 'status': 'running', 'source': source, 'pid': os.getpid(),
-             'started_unix': time.time()}
+             'started_unix': time.time(), 'safe_to_release': False}
 
     def update(**values):
         state.update(values)
@@ -334,15 +360,18 @@ def supervise(out):
         update(phase='stopping')
         if host:
             update(**end_session(key, host, out / 'kmsg.log'))
+            host = None
         update(phase='starting the installed image')
-        update(installed_host=boot_installed(lease, out, key))
-        update(phase='finished', status='pass')
+        update(**restore_installed(lease, out, key))
+        if state.get('end_problems'):
+            update(phase='finished', status='fail', error='; '.join(state['end_problems']))
+        else:
+            update(phase='finished', status='pass')
     except BaseException as error:
         update(error=repr(error))
         if host and granted:
             try:
-                update(phase='stopping', **end_session(key, host, out / 'kmsg.log'))
-                update(phase='starting the installed image', installed_host=boot_installed(lease, out, key))
+                update(phase='restoring the installed image', **restore_installed(lease, out, key, host))
             except BaseException as end_error:
                 update(end_error=repr(end_error))
         elif state.get('booted') and granted:
@@ -352,13 +381,22 @@ def supervise(out):
             while time.monotonic() < ends and not hallow_gate.proxy_up():
                 time.sleep(2)
             update(gate_after_failed_boot=hallow_gate.proxy_up())
+            try:
+                update(phase='restoring the installed image', **restore_installed(lease, out, key))
+            except BaseException as end_error:
+                update(end_error=repr(end_error))
         update(phase='finished', status='fail')
     finally:
         if follow:
             follow.close()
-        if lease:
+        if not granted:
+            update(safe_to_release=True)
+        if lease and (not granted or state.get('safe_to_release')):
             lease.end(granted, f'cargo xtask run hallow {source[:12]}: {state.get("status")}'
                                f' ({state.get("stop_reason") or state.get("error") or ""}); hallow left on its installed image')
+        elif lease:
+            update(lease_held=True)
+            print(f'Hallow restoration is unconfirmed; gpuq ticket {lease.id} remains held. See {out}.', flush=True)
         update(finished_unix=time.time())
 
 
@@ -414,9 +452,9 @@ def install(args):
     package = out / 'package'
     subprocess.run([sys.executable, str(HERE / 'prepare_update.py'), '--tools', str(TOOLS), '--desktop', str(build),
                     '--out', str(package), '--dtb-sha256', manifest['dtb_sha256']], check=True)
-    state = {'source': args.source, 'package': str(package)}
+    state = {'source': args.source, 'package': str(package), 'safe_to_release': False}
     lease = Lease(f'cargo xtask install hallow: {args.source[:12]} onto DROSSBOOT', 40, out)
-    granted = False
+    granted, host = False, None
     try:
         granted = lease.wait(lambda: False)
         state['ticket'] = lease.id
@@ -433,6 +471,9 @@ def install(args):
             state['boot_update'] = ship_boot('root@' + host, 'hallow', package / 'boot.bin', key=key,
                                              log=lambda text: print('hallow: ' + text, flush=True), restart_after=False)
             state.update(end_session(key, host, out / 'ram-kmsg.log'))
+            host = None
+            if state.get('end_problems'):
+                raise RuntimeError('; '.join(state['end_problems']))
         finally:
             follow.close()
         print('hallow: starting the installed image from DROSSBOOT', flush=True)
@@ -442,15 +483,22 @@ def install(args):
             wait_ready(key, host, args.source, out, follow, lambda: False)
         finally:
             follow.close()
-        state.update(status='pass', host=host)
+        state.update(status='pass', host=host, safe_to_release=True)
         print(f'hallow: installed {args.source[:12]} on DROSSBOOT; it is running ({host}) and stays up', flush=True)
     except BaseException as error:
         state.update(status='fail', error=repr(error))
+        if granted:
+            try:
+                state.update(restore_installed(lease, out, key, host))
+            except BaseException as recovery_error:
+                state.update(recovery_error=repr(recovery_error), safe_to_release=False, lease_held=True)
+                print(f'Hallow restoration is unconfirmed; gpuq ticket {lease.id} remains held. See {out}.', flush=True)
         raise
     finally:
         save(out / 'result.json', state)
-        lease.end(granted, f'cargo xtask install hallow {args.source[:12]}: {state.get("status")} '
-                           f'{state.get("error") or ""}')
+        if not granted or state.get('safe_to_release'):
+            lease.end(granted, f'cargo xtask install hallow {args.source[:12]}: {state.get("status")} '
+                               f'{state.get("error") or ""}')
 
 
 def main(argv=None):
