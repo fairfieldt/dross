@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 LADYBIRD = HERE.parent
 SDK = LADYBIRD.parents[1] / 'toolchain'
 sys.path.insert(0, str(LADYBIRD))
-from dependencies import fetch, unpack
+from dependencies import fetch, unpack, native_toolchain_identity, native_toolchain_hash
 from prepare import prepare
 
 ICU_SHA = '04a49455e1489030c520a4bfd2664fa2171e7938d08f2acdbbcb1fda976639fd8b1f0704f2eec89ba59a7b6d118ceaab6ec5a096e40d9085a0895d91ce225245'
@@ -64,12 +64,13 @@ def build(arch, out, jobs=4):
         data.write_text(assembly)
     archives['icudata'] = [out/'icudata.o']
     commands.append([SDK/'mesa/compiler.py', f'--dross-arch={arch}', '-c', data, '-o', out/'icudata.o'])
-    signature = hashlib.sha256((Path(__file__).read_text()+(HERE/'native.patch').read_text()).encode()).hexdigest()
+    signature = hashlib.sha256((Path(__file__).read_text()+(HERE/'native.patch').read_text()+(LADYBIRD/'upstream.json').read_text()).encode()).hexdigest()
+    compiler_identity = native_toolchain_hash()
     def compile_one(command):
         obj = Path(command[-1])
         source = Path(command[command.index('-c')+1])
         stamp = obj.with_suffix('.json')
-        key = {'signature':signature, 'command':list(map(str,command)), 'source':hashlib.sha256(source.read_bytes()).hexdigest()}
+        key = {'signature':signature, 'toolchain':compiler_identity, 'command':list(map(str,command)), 'source':hashlib.sha256(source.read_bytes()).hexdigest()}
         if obj.exists() and stamp.exists() and json.loads(stamp.read_text()) == key:
             return
         run(command)
@@ -81,6 +82,7 @@ def build(arch, out, jobs=4):
         archive.unlink(missing_ok=True)
         run(['zig', 'ar', 'crs', archive, *objects])
     manifest = {'arch':arch, 'includes':list(map(str, includes)), 'definitions':definitions,
+                'toolchain':native_toolchain_identity(),
                 'archives':{name:str(out/('lib'+name+'.a')) for name in archives},
                 'icu_sha512':ICU_SHA, 'llvm_revision':LLVM_REV, 'llvm_sha512':LLVM_SHA,
                 'commands':[[str(x) for x in command] for command in commands]}

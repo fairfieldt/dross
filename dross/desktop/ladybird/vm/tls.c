@@ -2,6 +2,7 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 static SSL_CTX* context;
@@ -9,6 +10,7 @@ static BIO_METHOD* method;
 static BIO* roots;
 extern int ladybird_vm_read(void*, unsigned char*, int);
 extern int ladybird_vm_write(void*, unsigned char const*, int);
+extern uint32_t ladybird_vm_request_route(unsigned char const*, size_t);
 static int read_bytes(BIO* bio, char* bytes, int length) { return ladybird_vm_read(BIO_get_data(bio), (unsigned char*)bytes, length); }
 static int write_bytes(BIO* bio, char const* bytes, int length) { return ladybird_vm_write(BIO_get_data(bio), (unsigned char const*)bytes, length); }
 static int create(BIO* bio)
@@ -56,7 +58,7 @@ int ladybird_vm_tls_initialize(unsigned char const** bytes, size_t* length)
     *length = BIO_get_mem_data(roots, bytes);
     return 0;
 }
-int ladybird_vm_tls_serve(void* stream, unsigned char const* response, size_t length)
+int ladybird_vm_tls_serve(void* stream, unsigned char const* response, size_t length, unsigned char const* download, size_t download_length)
 {
     SSL* ssl = SSL_new(context);
     BIO* bio = BIO_new(method);
@@ -67,7 +69,7 @@ int ladybird_vm_tls_serve(void* stream, unsigned char const* response, size_t le
     }
     BIO_set_data(bio, stream);
     SSL_set_bio(ssl, bio, bio);
-    int result = 2;
+    int result = 1;
     if (SSL_accept(ssl) != 1)
         goto done;
     char request[16384];
@@ -84,8 +86,17 @@ int ladybird_vm_tls_serve(void* stream, unsigned char const* response, size_t le
                 break;
             }
     }
-    if (!complete || used < 4 || memcmp(request, "GET ", 4))
+    if (!complete)
         goto done;
+    uint32_t route = ladybird_vm_request_route((unsigned char const*)request, used);
+    static unsigned char const not_found[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    if (route == 2) {
+        response = download;
+        length = download_length;
+    } else if (route != 1) {
+        response = not_found;
+        length = sizeof(not_found) - 1;
+    }
     for (size_t sent = 0; sent < length;) {
         int count = SSL_write(ssl, response + sent, length - sent);
         if (count <= 0)
@@ -93,7 +104,7 @@ int ladybird_vm_tls_serve(void* stream, unsigned char const* response, size_t le
         sent += count;
     }
     SSL_shutdown(ssl);
-    result = 0;
+    result = route == 1 ? 0 : route == 2 ? 3 : 2;
 done:
     SSL_free(ssl);
     return result;

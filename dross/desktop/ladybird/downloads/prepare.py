@@ -35,6 +35,10 @@ def install(webview, upstream=None):
     active->file = nullptr;
     if (NativeDownloads::is_destination(download->destination)) {
         active->native_copy_pending = true;
+        // The response is complete and the selected grant is being consumed.
+        // Network resume no longer applies during publication; cancellation is
+        // still checked between bounded copies.
+        download->can_resume = false;
         NativeDownloads::finish(download->destination, active->temporary_destination,
             [weak = make_weak_ptr(), id] {
                 if (!weak) return false;

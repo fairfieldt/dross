@@ -117,6 +117,30 @@ mod shown {
         pub fn accept_dialog(&self) -> Option<Answer> {
             self.0.accept_dialog()
         }
+
+        /// Read only after the user activates an action in this focused menu.
+        /// Keep its window alive until the one-shot native clipboard reply is
+        /// received; closing it first would correctly revoke paste permission.
+        pub fn selected_action_clipboard(&mut self) -> Result<Option<String>, BackendError> {
+            use oscar_ui::BackendEvent;
+            let backend = self.0.ui.backend_mut();
+            backend.request_clipboard()?;
+            let until = backend.now().saturating_add(3_000_000_000);
+            loop {
+                match backend.poll()? {
+                    Some(BackendEvent::Clipboard) => return Ok(Some(backend.take_clipboard())),
+                    Some(BackendEvent::CloseRequested | BackendEvent::Focus(false)) => return Ok(None),
+                    // This action already closed interaction with the menu.
+                    // Its trailing key release and frame replies stay here.
+                    Some(_) => {},
+                    None => {
+                        if backend.now() >= until { return Ok(None); }
+                        backend.wait(until)?;
+                    },
+                }
+                if backend.now() >= until { return Ok(None); }
+            }
+        }
     }
 
     impl<B: Backend> Shown<B> {

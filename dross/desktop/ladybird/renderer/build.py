@@ -12,7 +12,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 SDK = HERE.parents[2]/'toolchain'
 sys.path.insert(0, str(HERE.parent))
-from dependencies import fetch, unpack
+from dependencies import fetch, unpack, native_toolchain_identity, native_toolchain_flag
 
 REVISION = 'e7c90ecca9444fe09598f1630ab7cee2c0ee027a'
 SOURCE_SHA = 'f52286fcac1d1b2b45046d7df72cee384b664f0b512c4b4a76bca743747f2113fef6991059b4e71ad804d0209103003ba0f01aa90afac786de20a52e8484018d'
@@ -78,7 +78,7 @@ def build(arch, out, jobs=4):
     args = {'target_os':'dross', 'target_cpu':{'x86_64':'x64','aarch64':'arm64','riscv64':'riscv64'}[arch],
             'cc':str(wrappers/'cc'), 'cxx':str(wrappers/'cxx'), 'ar':str(wrappers/'ar'),
             'is_official_build':True, 'is_debug':False,
-            'extra_cflags':['-fno-pic', '-ffunction-sections', '-fdata-sections']+(['-mno-red-zone'] if arch=='x86_64' else [])}
+            'extra_cflags':['-fno-pic', '-ffunction-sections', '-fdata-sections', native_toolchain_flag()]+(['-mno-red-zone'] if arch=='x86_64' else [])}
     for option in ['enable_tools','enable_pdf','enable_svg','enable_skottie','enable_fontmgr_empty','enable_fontmgr_custom_directory',
                    'enable_fontmgr_android','use_fontconfig','use_harfbuzz','use_icu','use_expat','use_piex','use_wuffs','use_x11',
                    'use_gl','use_vulkan','use_perfetto','enable_ganesh','enable_graphite','use_libjpeg_turbo_decode','use_libjpeg_turbo_encode',
@@ -90,6 +90,7 @@ def build(arch, out, jobs=4):
     run([gn, 'gen', build_dir], cwd=source)
     run(['ninja', '-C', build_dir, '-j', str(jobs), 'skia'], cwd=source)
     manifest = {'arch':arch, 'revision':REVISION, 'sha512':SOURCE_SHA, 'source':str(source), 'gn_revision':GN_REVISION,
+                'toolchain':native_toolchain_identity(),
                 'args':args, 'dependencies':DEPENDENCIES,
                 'archives':{name:str(build_dir/('lib'+name+'.a')) for name in ['skia','freetype2','png','zlib','skcms']},
                 'port_files':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in [HERE/'native.patch',Path(__file__)]}}

@@ -48,6 +48,7 @@ fn main(bootstrap: Handle) -> i32 {
         builder = builder.handle(name, grant);
     }
     let mut services = alloc::vec::Vec::new();
+    let mut filesystem_shutdown = None;
     if let Some((files, disk)) = FILESYSTEM {
         let (block, disk_channel) = sys::channel_create().unwrap();
         let disk_image = copy_image(disk);
@@ -64,6 +65,8 @@ fn main(bootstrap: Handle) -> i32 {
         );
         sys::close(disk_image).unwrap();
         let (client, server) = sys::channel_create().unwrap();
+        let (shutdown, shutdown_server) = sys::channel_create().unwrap();
+        filesystem_shutdown = Some(shutdown);
         let fs_image = copy_image(files);
         services.push(
             bootstrap::spawn(
@@ -72,6 +75,7 @@ fn main(bootstrap: Handle) -> i32 {
                 Builder::default()
                     .handle("block", block)
                     .handle("files", server)
+                    .handle("shutdown", shutdown_server)
                     .value("files-root", "/profile")
                     .value("writable", "1")
                     .value("format", "1")
@@ -92,6 +96,21 @@ fn main(bootstrap: Handle) -> i32 {
         .unwrap();
     let code = sys::process_wait(child, sys::after_ms(timeout)).expect("native completion");
     sys::close(child).unwrap();
+    if let Some(shutdown) = filesystem_shutdown {
+        use dross_rt::abi::storage_shutdown as wire;
+        let until = sys::after_ms(3000);
+        let (reply, reply_server) = sys::channel_create().unwrap();
+        sys::channel_write(shutdown, &wire::request(until), &[reply_server])
+            .expect("filesystem shutdown request");
+        let mut bytes = [0; wire::REPLY_BYTES];
+        let (size, handles) = sys::channel_read(reply, &mut bytes, &mut [], until)
+            .expect("filesystem shutdown reply");
+        let report = wire::Report::decode(&bytes[..size], handles).expect("filesystem shutdown report");
+        assert_eq!(report.status(), 0, "filesystem shutdown: {report:?}");
+        sys::close(reply).unwrap();
+        sys::close(shutdown).unwrap();
+        dross_rt::println!("std-supervisor: profile filesystem drained");
+    }
     for service in services.into_iter().rev() {
         let _ = sys::process_terminate(service, 0);
         sys::process_wait(service, sys::after_ms(3000)).expect("test service termination");

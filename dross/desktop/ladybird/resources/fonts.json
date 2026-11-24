@@ -1,0 +1,37 @@
+{
+  "local": [
+    "IBMPlexMono-Bold.ttf",
+    "IBMPlexMono-BoldItalic.ttf",
+    "IBMPlexMono-Italic.ttf",
+    "IBMPlexMono-Regular.ttf",
+    "LICENSE-TeXGyre.txt",
+    "NotoEmoji-Regular.ttf",
+    "NotoSans-Bold.ttf",
+    "NotoSans-BoldItalic.ttf",
+    "NotoSans-Italic.ttf",
+    "NotoSans-Regular.ttf",
+    "NotoSansArabic-Regular.ttf",
+    "NotoSansDevanagari-Regular.ttf",
+    "NotoSansHebrew-Regular.ttf",
+    "NotoSansMono-Bold.ttf",
+    "NotoSansMono-Regular.ttf",
+    "NotoSansSymbols2-Regular.ttf",
+    "NotoSansThai-Regular.ttf",
+    "OFL-IBMPlexMono.txt",
+    "OFL-NotoCJK.txt",
+    "OFL-NotoEmoji.txt",
+    "OFL.txt",
+    "texgyreheros-bold.otf",
+    "texgyreheros-bolditalic.otf",
+    "texgyreheros-italic.otf",
+    "texgyreheros-regular.otf",
+    "texgyretermes-bold.otf",
+    "texgyretermes-bolditalic.otf",
+    "texgyretermes-italic.otf",
+    "texgyretermes-regular.otf"
+  ],
+  "download": [
+    "NotoSansCJKjp-Regular.otf",
+    "NotoSansCJKsc-Regular.otf"
+  ]
+}

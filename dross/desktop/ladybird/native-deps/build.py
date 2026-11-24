@@ -16,7 +16,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 SDK = HERE.parents[2]/'toolchain'
 sys.path.insert(0, str(HERE.parent))
-from dependencies import fetch, unpack
+from dependencies import fetch, unpack, native_toolchain_identity, native_toolchain_flag, native_toolchain_hash, prepare_cmake_cache
 PINS = json.loads((HERE/'pins.json').read_text())
 
 
@@ -81,15 +81,15 @@ def build(arch, out, names, jobs):
             'os.environ["PKG_CONFIG_PATH"]=""\n'
             'os.execv('+repr(pkgconfig)+', ['+repr(pkgconfig)+']+sys.argv[1:])\n')
         wrapper.chmod(0o755)
-    flags = ['-O2','-D_GNU_SOURCE','-fno-pic','-ffunction-sections','-fdata-sections']+(['-mno-red-zone'] if arch=='x86_64' else [])
+    flags = ['-O2','-D_GNU_SOURCE','-fno-pic','-ffunction-sections','-fdata-sections',native_toolchain_flag()]+(['-mno-red-zone'] if arch=='x86_64' else [])
     toolchain = out/'toolchain.cmake'
     toolchain.write_text('\n'.join([
         'set(CMAKE_SYSTEM_NAME Generic)', f'set(CMAKE_SYSTEM_PROCESSOR {arch})',
         f'set(CMAKE_C_COMPILER "{cc}")', f'set(CMAKE_CXX_COMPILER "{cxx}")', f'set(CMAKE_AR "{ar}")',
         f'set(CMAKE_RANLIB "{ranlib}" CACHE FILEPATH "Native ELF ranlib" FORCE)',
         'set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)',
-        'set(CMAKE_C_FLAGS_INIT "'+' '.join(flags)+'")',
-        'set(CMAKE_CXX_FLAGS_INIT "'+' '.join(flags+['-fno-exceptions','-frtti'])+'")',
+        'set(CMAKE_C_FLAGS "'+' '.join(flags)+'" CACHE STRING "Native C flags" FORCE)',
+        'set(CMAKE_CXX_FLAGS "'+' '.join(flags+['-fno-exceptions','-frtti'])+'" CACHE STRING "Native C++ flags" FORCE)',
         f'set(CMAKE_FIND_ROOT_PATH "{prefix}")', 'set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)',
         'set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)', 'set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)',
         'set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)',
@@ -97,6 +97,15 @@ def build(arch, out, names, jobs):
     with concurrent.futures.ThreadPoolExecutor(min(jobs,4)) as pool:
         sources = dict(zip(names, pool.map(lambda name: prepare(name,out), names)))
     commands=[]
+    def make_identity(directory, configuration):
+        stamp=directory/'native-compile-identity.json'
+        key={'toolchain':native_toolchain_hash(),'configuration':list(map(str,configuration))}
+        if not stamp.exists() or json.loads(stamp.read_text())!=key:
+            # Make does not compare compile commands. Remove only objects: keep
+            # all configuration, logs and installed archives until rebuilt.
+            for obj in directory.rglob('*.o'):
+                if obj.is_file() and not obj.is_symlink():obj.unlink()
+        return stamp,key
     def compile_archive(name, sources, includes=(), definitions=(), cplusplus=False):
         objdir=out/'objects'/name
         objdir.mkdir(parents=True,exist_ok=True)
@@ -114,9 +123,11 @@ def build(arch, out, names, jobs):
         run([ar,'crs',archive,*objects])
     def cmake(name, options, targets):
         directory=out/'build'/name
-        run(['cmake','-G','Ninja','-S',sources[name],'-B',directory,'-DCMAKE_TOOLCHAIN_FILE='+str(toolchain),
+        fresh,stamp,key=prepare_cmake_cache(directory)
+        run(['cmake',*fresh,'-G','Ninja','-S',sources[name],'-B',directory,'-DCMAKE_TOOLCHAIN_FILE='+str(toolchain),
              '-DCMAKE_RANLIB:FILEPATH='+str(ranlib),
              '-DCMAKE_BUILD_TYPE=Release','-DCMAKE_INSTALL_PREFIX='+str(prefix),*options])
+        stamp.write_text(json.dumps(key,indent=2)+'\n')
         run(['cmake','--build',directory,'-j',jobs,'--target',*targets])
         return directory
     def package(name, version, libs, include_suffix=''):
@@ -174,10 +185,13 @@ def build(arch, out, names, jobs):
             directory=out/'build/openssl'
             directory.mkdir(parents=True,exist_ok=True)
             env=dict(os.environ,CC=str(cc),AR=str(ar),RANLIB=str(ranlib))
-            run(['perl',source/'Configure','dross-native','no-shared','no-asm','no-dso','no-module','no-engine',
+            configuration=['perl',source/'Configure','dross-native','no-shared','no-asm','no-dso','no-module','no-engine',
                  'no-ui-console','no-stdio','no-sock','no-posix-io','no-async','no-secure-memory','no-tests','no-apps',
-                 '--with-rand-seed=getrandom','--prefix='+str(prefix)],cwd=directory,env=env)
+                 '--with-rand-seed=getrandom','--prefix='+str(prefix),native_toolchain_flag()]
+            stamp,key=make_identity(directory,configuration)
+            run(configuration,cwd=directory,env=env)
             run(['make','-j'+str(jobs),'build_libs'],cwd=directory,env=env)
+            stamp.write_text(json.dumps(key,indent=2)+'\n')
             for name in ['crypto','ssl']: shutil.copy2(directory/('lib'+name+'.a'),prefix/'lib'/('lib'+name+'.a'))
             shutil.copytree(source/'include/openssl',prefix/'include/openssl',dirs_exist_ok=True)
             shutil.copytree(directory/'include/openssl',prefix/'include/openssl',dirs_exist_ok=True)
@@ -226,8 +240,9 @@ def build(arch, out, names, jobs):
                 "[host_machine]\nsystem = 'dross'\ncpu_family = "+repr(arch)+'\ncpu = '+repr(arch)+"\nendian = 'little'\n"
                 '[properties]\nneeds_exe_wrapper = true\n[built-in options]\nc_args = '+repr(flags)+'\n')
             directory=out/'build/dav1d'
-            run([meson,'setup',directory,source,'--cross-file',cross,'--prefix',prefix,'--libdir','lib','--default-library','static',
-                 '--buildtype','release','-Denable_asm=false','-Denable_tools=false','-Denable_tests=false','-Denable_examples=false'])
+            reconfigure=['--reconfigure'] if (directory/'meson-private/coredata.dat').exists() else []
+            run([meson,'setup',*reconfigure,directory,source,'--cross-file',cross,'--prefix',prefix,'--libdir','lib','--default-library','static',
+                 '--buildtype','release','-Dc_args='+repr(flags),'-Denable_asm=false','-Denable_tools=false','-Denable_tests=false','-Denable_examples=false'])
             run(['ninja','-C',directory,'-j',jobs])
             run([meson,'install','-C',directory,'--no-rebuild'])
         elif name=='avif':
@@ -253,13 +268,15 @@ def build(arch, out, names, jobs):
                      '--enable-pthreads','--enable-libdav1d','--enable-libopus','--enable-zlib',
                      '--enable-decoder=vp8,vp9,libdav1d,theora,vorbis,opus,flac,mp3float,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_alaw,pcm_mulaw',
                      '--enable-parser=vp8,vp9,av1,mpegaudio','--enable-encoder=libopus']
+            stamp,key=make_identity(directory,[source/'configure',*options])
             run([source/'configure',*options],cwd=directory)
             run(['make','-j'+str(jobs)],cwd=directory)
+            stamp.write_text(json.dumps(key,indent=2)+'\n')
             run(['make','install-libs','install-headers'],cwd=directory)
         else:
             raise SystemExit(f'{name}: native build integration pending')
     previous=json.loads((out/'build.json').read_text()) if (out/'build.json').exists() else {}
-    manifest={'arch':arch,'prefix':str(prefix),'includes':[str(prefix/'include')],
+    manifest={'arch':arch,'prefix':str(prefix),'includes':[str(prefix/'include')],'toolchain':native_toolchain_identity(),
               'sources':{k:str(v) for k,v in sources.items()},'pins':{k:PINS[k] for k in names},
               'archives':{p.stem.removeprefix('lib'):str(p) for p in (prefix/'lib').glob('*.a')},
               'commands':[[str(x) for x in command] for command in commands]}

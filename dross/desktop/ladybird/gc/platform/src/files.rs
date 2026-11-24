@@ -393,8 +393,10 @@ extern "C" fn ladybird_dross_file_export(fd: i32) -> i64 {
     .unwrap_or_else(|error: i32| -i64::from(error))
 }
 
-/// Adopt a transferred file capability. The server's grant remains the access
-/// ceiling; local flags cannot grant operations that endpoint lacks.
+/// Adopt a transferred file capability. Existing streams retain their shared
+/// cursor; a pinned File (for example a picker result) gets a fresh cursor.
+/// The server's grant remains the access ceiling; local flags cannot grant
+/// operations that endpoint lacks.
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_dross_file_import(raw: u32, access: u32) -> i32 {
     let handle = unsafe { dross_rt::owned::OwnedHandle::from_raw(dross_rt::Handle(raw)) };
@@ -404,6 +406,17 @@ extern "C" fn ladybird_dross_file_import(raw: u32, access: u32) -> i32 {
         }
         let mut file = fs::File::new(handle).map_err(error)?;
         file.info(deadline()).map_err(error)?;
+        // A zero relative seek leaves an existing cursor unchanged. A pinned
+        // File rejects stream operations with Invalid, and only that response
+        // permits opening a new cursor. Do not hide denial, timeout, or protocol
+        // errors, or reset the cursor shared by Core/IPC file descriptions.
+        match file.seek_stream(1, 0, deadline()) {
+            Ok(_) => {}
+            Err(FileError::Invalid) => {
+                file = file.open_stream(access, 0, false, deadline()).map_err(error)?;
+            }
+            Err(e) => return Err(error(e)),
+        }
         insert(Arc::new(Mutex::new(Description::File(OpenFile {
             file,
             readable: access & 1 != 0,
@@ -498,6 +511,17 @@ unsafe extern "C" fn ladybird_dross_directory_create(name: *const u8, length: us
         with_directory(ROOT, path, |dir, name| {
             dir.create_directory_with_permissions(name, permissions, deadline()).map_err(error)
         })?;
+        Ok(0)
+    })().unwrap_or_else(|e: i32| -e)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ladybird_dross_disk_space(name: *const u8, length: usize, total: *mut u64, free: *mut u64) -> i32 {
+    if total.is_null() || free.is_null() { return -22; }
+    (|| {
+        let path = unsafe { path(name, length) }?;
+        let space = with_directory(ROOT, path, |dir, name| dir.space(name, deadline()).map_err(error))?;
+        unsafe { total.write(space.total_bytes); free.write(space.free_bytes); }
         Ok(0)
     })().unwrap_or_else(|e: i32| -e)
 }

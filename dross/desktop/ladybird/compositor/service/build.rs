@@ -47,6 +47,10 @@ fn main() {
     link(&gc.join("ak/libladybird_ak_core.a"));
     link(&ipc.join("libladybird_ipc_native.a"));
     link(&js.join("libladybird_filesystem_native.a"));
+    if probe {
+        link(&js.join("libladybird_coreintegration_native.a"));
+        link(&js.join("libladybird_unicode_native.a"));
+    }
     println!("cargo:rustc-link-arg=--error-limit=0");
     let prefix = root.join(format!("target/native-deps/{arch}/install/lib"));
     for name in ["harfbuzz", "woff2dec", "woff2common", "brotlidec", "brotlicommon", "z", "png", "jpeg", "avcodec", "avutil", "swresample", "dav1d", "opus", "crypto", "ssl", "simdjson", "zstd"] {

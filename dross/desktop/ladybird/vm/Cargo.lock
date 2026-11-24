@@ -45,6 +45,7 @@ dependencies = [
  "dross-host",
  "dross-rt",
  "oscar-desktop",
+ "oscar-file-chooser",
 ]
 
 [[package]]
@@ -89,6 +90,10 @@ version = "0.1.0"
 dependencies = [
  "noto-sans-mono-bitmap",
 ]
+
+[[package]]
+name = "oscar-file-chooser"
+version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"

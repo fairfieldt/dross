@@ -21,6 +21,8 @@ unsafe extern "C" {
         stream: *mut std::ffi::c_void,
         response: *const u8,
         length: usize,
+        download: *const u8,
+        download_length: usize,
     ) -> i32;
     fn ladybird_vm_tls_finish();
 }
@@ -52,11 +54,34 @@ unsafe extern "C" fn ladybird_vm_write(
         .write(unsafe { std::slice::from_raw_parts(bytes, length as usize) })
         .map_or(-1, |n| n as i32)
 }
+// Both listeners use these routes; favicon and unknown paths are 404.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ladybird_vm_request_route(bytes: *const u8, length: usize) -> u32 {
+    let request = unsafe { std::slice::from_raw_parts(bytes, length) };
+    let Some(end) = request.windows(2).position(|v| v == b"\r\n") else {
+        return 0;
+    };
+    match &request[..end] {
+        b"GET /page HTTP/1.1" | b"GET /page HTTP/1.0" => 1,
+        b"GET /download HTTP/1.1" | b"GET /download HTTP/1.0" => 2,
+        _ => 0,
+    }
+}
+pub const DOWNLOAD_SIZE: usize = 256 * 1024;
+fn download_response() -> Vec<u8> {
+    let mut response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"ladybird-download.bin\"\r\nContent-Length: {DOWNLOAD_SIZE}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").into_bytes();
+    response.extend((0..DOWNLOAD_SIZE).map(|index| (index % 251) as u8));
+    response
+}
+const NOT_FOUND: &[u8] =
+    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 pub struct Fixture {
     directory: Client,
     stop: Arc<AtomicBool>,
     workers: Vec<std::thread::JoinHandle<()>>,
     accepted: [Arc<AtomicUsize>; 2],
+    downloads: [Arc<AtomicUsize>; 2],
     ports: [u16; 2],
     pub roots: Vec<u8>,
 }
@@ -82,6 +107,7 @@ impl Fixture {
         let roots = unsafe { std::slice::from_raw_parts(roots, size) }.to_vec();
         let stop = Arc::new(AtomicBool::new(false));
         let accepted = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let downloads = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
         let mut ports = [0; 2];
         let mut workers = Vec::new();
         for index in 0..2 {
@@ -90,7 +116,9 @@ impl Fixture {
             listener.set_nonblocking(true).unwrap();
             let stop = stop.clone();
             let count = accepted[index].clone();
+            let download_count = downloads[index].clone();
             workers.push(std::thread::spawn(move || {
+                let download = download_response();
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n{html}", html.len());
                 while !stop.load(Ordering::Acquire) {
                     let (mut stream, _) = match listener.accept() {
@@ -105,8 +133,9 @@ impl Fixture {
                     stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
                     stream.set_write_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
                     if index == 1 {
-                        let result = unsafe { ladybird_vm_tls_serve((&mut stream as *mut TcpStream).cast(), response.as_ptr(), response.len()) };
+                        let result = unsafe { ladybird_vm_tls_serve((&mut stream as *mut TcpStream).cast(), response.as_ptr(), response.len(), download.as_ptr(), download.len()) };
                         // Browsers may cancel speculative requests before sending headers.
+                        if result == 3 { download_count.fetch_add(1, Ordering::Release); continue; }
                         if result != 0 { continue; }
                     } else {
                         let mut request = Vec::new();
@@ -118,9 +147,16 @@ impl Fixture {
                             assert!(request.len() <= 16384);
                             if request.windows(4).any(|v| v == b"\r\n\r\n") { break; }
                         }
-                        if request.is_empty() { continue; }
-                        assert!(request.starts_with(b"GET "));
-                        stream.write_all(response.as_bytes()).unwrap();
+                        if !request.windows(4).any(|v| v == b"\r\n\r\n") { continue; }
+                        match unsafe { ladybird_vm_request_route(request.as_ptr(), request.len()) } {
+                            1 => stream.write_all(response.as_bytes()).unwrap(),
+                            2 => {
+                                stream.write_all(&download).unwrap();
+                                download_count.fetch_add(1, Ordering::Release);
+                                continue;
+                            }
+                            _ => { stream.write_all(NOT_FOUND).unwrap(); continue; }
+                        }
                     }
                     count.fetch_add(1, Ordering::Release);
                 }
@@ -131,6 +167,7 @@ impl Fixture {
             stop,
             workers,
             accepted,
+            downloads,
             ports,
             roots,
         }
@@ -141,6 +178,19 @@ impl Fixture {
             if tls { "https" } else { "http" },
             self.ports[usize::from(tls)]
         )
+    }
+    pub fn download_url(&self, tls: bool) -> String {
+        format!(
+            "{}://fixture.test:{}/download",
+            if tls { "https" } else { "http" },
+            self.ports[usize::from(tls)]
+        )
+    }
+    pub fn verify_downloads(&self, tls: bool) {
+        assert!(
+            self.downloads[usize::from(tls)].load(Ordering::Acquire) > 0,
+            "download must use the real RequestServer network path"
+        );
     }
     pub fn browser_resolver(&mut self) -> OwnedHandle {
         self.directory

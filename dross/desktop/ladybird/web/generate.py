@@ -31,7 +31,7 @@ set_target_properties({name} PROPERTIES LADYBIRD_EXPORT_MACRO {macro})
     import importlib.util
     spec=importlib.util.spec_from_file_location('native_downloads',HERE.parent/'downloads/prepare.py')
     downloads=importlib.util.module_from_spec(spec);spec.loader.exec_module(downloads)
-    downloads.install(libraries/'LibWebView')
+    downloads.install(libraries/'LibWebView',source/'Libraries/LibWebView')
     version=re.search(r'project\(ladybird\s+VERSION\s+(\S+)',(source/'CMakeLists.txt').read_text()).group(1)
     variables={'LADYBIRD_BROWSER_VERSION':version,'CMAKE_BUILD_TYPE':'Release','browser_product_name':'Ladybird','browser_release_stage':'','browser_is_release_build':'0','browser_is_final_release':'0'}
     header=(source/'Libraries/LibCore/BrowserVersion.h.in').read_text()

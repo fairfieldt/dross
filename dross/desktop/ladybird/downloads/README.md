@@ -27,3 +27,5 @@ check for exact bytes, truncation, synchronization, canceled selections,
 cancellation between short reads and private staging. Run it with `--filesystem`
 using the SDK's VM harness. This probe checks the File capability adapter;
 browser UI acceptance separately checks the save picker and original downloader.
+Set `LADYBIRD_GC_BUILD` to the Core build being tested (`target/gc`, `target/gc-arm`,
+or `target/gc-rv` after the complete build).

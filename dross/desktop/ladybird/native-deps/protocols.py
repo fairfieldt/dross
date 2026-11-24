@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SDK = ROOT.parents[1] / 'toolchain'
 sys.path.insert(0, str(ROOT))
-from dependencies import fetch, unpack
+from dependencies import fetch, unpack, native_toolchain_identity, native_toolchain_flag, prepare_cmake_cache
 
 
 def build(arch, out, dependency_manifest, jobs):
@@ -36,7 +36,7 @@ def build(arch, out, dependency_manifest, jobs):
         path.write_text('#!/usr/bin/env python3\nimport os,sys\nargs=' + repr(arguments) + '+sys.argv[1:]\nos.execvp(args[0],args)\n')
         path.chmod(0o755)
         wrappers[name] = path
-    flags = '-O2 -D_GNU_SOURCE -fno-pic -ffunction-sections -fdata-sections'
+    flags = '-O2 -D_GNU_SOURCE -fno-pic -ffunction-sections -fdata-sections ' + native_toolchain_flag()
     if arch == 'x86_64':
         flags += ' -mno-red-zone'
     toolchain = out / 'toolchain.cmake'
@@ -44,8 +44,8 @@ def build(arch, out, dependency_manifest, jobs):
         'set(CMAKE_SYSTEM_NAME Generic)', f'set(CMAKE_SYSTEM_PROCESSOR {arch})',
         f'set(CMAKE_C_COMPILER "{wrappers["cc"]}")', f'set(CMAKE_CXX_COMPILER "{wrappers["cxx"]}")',
         f'set(CMAKE_AR "{wrappers["ar"]}")', f'set(CMAKE_RANLIB "{wrappers["ranlib"]}" CACHE FILEPATH "Native ELF ranlib" FORCE)',
-        'set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)', f'set(CMAKE_C_FLAGS_INIT "{flags}")',
-        f'set(CMAKE_CXX_FLAGS_INIT "{flags} -fno-exceptions -frtti")',
+        'set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)', f'set(CMAKE_C_FLAGS "{flags}" CACHE STRING "Native C flags" FORCE)',
+        f'set(CMAKE_CXX_FLAGS "{flags} -fno-exceptions -frtti" CACHE STRING "Native C++ flags" FORCE)',
         f'set(CMAKE_FIND_ROOT_PATH "{prefix};{native_prefix}")',
         'set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)', 'set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)',
         'set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)', 'set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)',
@@ -95,16 +95,18 @@ def build(arch, out, dependency_manifest, jobs):
                         '-DOPENSSL_SSL_LIBRARY=' + str(native_prefix / 'lib/libssl.a')]
             targets.append('ngtcp2_crypto_ossl_static')
         directory = out / 'build' / name
-        run(['cmake', '-G', 'Ninja', '-S', sources[name], '-B', directory,
+        fresh, stamp, key = prepare_cmake_cache(directory)
+        run(['cmake', *fresh, '-G', 'Ninja', '-S', sources[name], '-B', directory,
              '-DCMAKE_TOOLCHAIN_FILE=' + str(toolchain), '-DCMAKE_BUILD_TYPE=Release',
              '-DCMAKE_INSTALL_PREFIX=' + str(prefix), '-DCMAKE_INSTALL_LIBDIR=lib', *options])
+        stamp.write_text(json.dumps(key, indent=2) + '\n')
         run(['cmake', '--build', directory, '-j', jobs, '--target', *targets])
         run(['cmake', '--install', directory])
     archives = {name: str(prefix / 'lib' / ('lib' + name + '.a')) for name in ['nghttp2', 'nghttp3', 'ngtcp2', 'ngtcp2_crypto_ossl']}
     for path in archives.values():
         if not Path(path).is_file():
             raise ValueError(f'Missing expected protocol archive: {path}')
-    manifest = {'arch': arch, 'pins': pins, 'includes': [str(prefix / 'include')],
+    manifest = {'arch': arch, 'pins': pins, 'includes': [str(prefix / 'include')], 'toolchain': native_toolchain_identity(),
                 'definitions': ['NGHTTP2_STATICLIB', 'NGHTTP3_STATICLIB', 'NGTCP2_STATICLIB'],
                 'archives': archives,
                 'archive_sha256': {name: hashlib.sha256(Path(path).read_bytes()).hexdigest() for name, path in archives.items()},

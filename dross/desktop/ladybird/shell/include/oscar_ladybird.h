@@ -38,6 +38,8 @@ enum {
     OSCAR_LADYBIRD_BACK = 11, OSCAR_LADYBIRD_FORWARD = 12,
     OSCAR_LADYBIRD_RELOAD = 13, OSCAR_LADYBIRD_NEW_TAB = 14,
     OSCAR_LADYBIRD_ACTIVATE = 15, OSCAR_LADYBIRD_CLOSE_TAB = 16,
+    OSCAR_LADYBIRD_REOPEN_TAB = 17,
+    OSCAR_LADYBIRD_DOWNLOADS = 18,
     OSCAR_LADYBIRD_POINTER = 20, /* page x/y; flags: primary held */
     OSCAR_LADYBIRD_WHEEL = 21, /* page x/y; code: signed delta notches */
     OSCAR_LADYBIRD_KEY = 22, /* device: HID usage; flags: press=0/repeat=1/release=2 */
@@ -105,6 +107,13 @@ int32_t oscar_ladybird_prompt_text(OscarLadybird *, uint64_t id, OscarLadybirdBy
    COLOR/SELECT. Choice data is copied, up to 4096 choices and 1MiB of text. */
 int32_t oscar_ladybird_color(OscarLadybird *, uint64_t id, OscarLadybirdBytes origin, uint32_t rgb);
 int32_t oscar_ladybird_select(OscarLadybird *, uint64_t id, OscarLadybirdBytes origin, const OscarLadybirdChoice *, size_t count);
+/* Native action menu; empty labels separate groups. SELECT code is the chosen
+   zero-based item index, delivered after native focus returns to the parent.
+   clipboard_index requests a one-shot clipboard read through the focused menu
+   only if that item is activated; UINT32_MAX disables it. SELECT flags & 2
+   reports that text contains this authorized snapshot. Bounds and cancellation
+   match select. */
+int32_t oscar_ladybird_menu(OscarLadybird *, uint64_t id, OscarLadybirdBytes title, const OscarLadybirdBytes *, size_t count, uint32_t clipboard_index);
 /* set_picker consumes its explicitly delegated channel, even on error.
    pick_file is asynchronous; FILE answers are sent by poll. take_picked then
    transfers the sole owned PROTOCOL_FILE capability, never an ambient path.

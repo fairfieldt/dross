@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import tempfile
 import tomllib
 
 HERE = Path(__file__).resolve().parent
@@ -25,7 +26,15 @@ def verify_upstream():
 
 def prepare():
     source = verify_upstream()
-    destination = WORK/'source'
+    WORK.mkdir(parents=True, exist_ok=True)
+    spec = importlib.util.spec_from_file_location('ladybird_dependencies', ROOT/'dependencies.py')
+    dependencies = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dependencies)
+    with tempfile.TemporaryDirectory(prefix='prepare-', dir=WORK) as temporary:
+        destination = prepare_source(source, Path(temporary))
+        return dependencies.publish_tree(destination, WORK/'source')
+
+def prepare_source(source, destination):
     destination.mkdir(parents=True, exist_ok=True)
     for name in ['AK', 'Libraries', 'Meta', 'Services']:
         shutil.copytree(source/name, destination/name, dirs_exist_ok=True)
@@ -174,8 +183,12 @@ fn take_pins_nothing_holds(pins: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
             continue
         text = manifest.read_text()
         if '[lints]\nworkspace = true' in text:
-            text = text.replace('[package]\n', '[package]\nworkspace = '+json.dumps(os.path.relpath(destination, manifest.parent))+'\n', 1)
-            manifest.write_text(text)
+            declared = tomllib.loads(text)['package'].get('workspace')
+            if declared is None:
+                text = text.replace('[package]\n', '[package]\nworkspace = '+json.dumps(os.path.relpath(destination, manifest.parent))+'\n', 1)
+                manifest.write_text(text)
+            elif (manifest.parent / declared).resolve() != destination.resolve():
+                raise ValueError(f'Unexpected package workspace in {manifest}: {declared}')
     # This lock retains all upstream registry versions and explicitly adds only
     # dependencies of the native adapters. Builds cannot silently refresh it.
     shutil.copy2(HERE/'native-Cargo.lock', destination/'Cargo.lock')

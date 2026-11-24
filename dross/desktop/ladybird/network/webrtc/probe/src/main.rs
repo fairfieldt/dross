@@ -79,7 +79,8 @@ fn network() {
         );
     }
     for _ in 0..16 {
-        let listener = TcpListener::bind_with_reuse(&(Ipv4Addr::LOCALHOST, 0).into(), true).unwrap();
+        let listener =
+            TcpListener::bind_with_reuse(&(Ipv4Addr::LOCALHOST, 0).into(), true).unwrap();
         let address = listener.local_addr().unwrap();
         let mut client = TcpStream::connect(address).unwrap();
         let (mut accepted, _) = listener.accept().unwrap();

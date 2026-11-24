@@ -52,6 +52,14 @@ use oscar_text_native::{map_font, packed_fonts};
 use oscar_ui::{BackendError, Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
+// Builder holds borrowed numeric slots. Keep each new capability owned until
+// the bootstrap send MOVEs it; the native spawn adapter then commits owners.
+fn retained_handle(boot: Builder, owners: &mut Vec<OwnedHandle>, name: &str, handle: OwnedHandle) -> Builder {
+    let raw = handle.as_handle().as_raw();
+    owners.push(handle);
+    boot.handle(name, raw)
+}
+
 /// How often the list of programs is read again while nothing asks for it.
 const LOOK_MS: u64 = 3000;
 const WINDOW_SERVER_BIT: u64 = 40;
@@ -625,7 +633,7 @@ impl Desktop<'_> {
     }
 
     /// A new connection for this start of the program, for each service its entry names.
-    fn connect(&mut self, entry: &App, mut boot: Builder) -> Result<Builder, Error> {
+    fn connect(&mut self, entry: &App, mut boot: Builder, owners: &mut Vec<OwnedHandle>) -> Result<Builder, Error> {
         let Some(broker) = &mut self.services else {
             // A directory given as a grant is at the same place, and it's this that says where.
             if entry.services.contains(&SOURCE)
@@ -648,13 +656,13 @@ impl Desktop<'_> {
                 if !rules.is_empty() {
                     let view = broker.delegate(&rules, until).map_err(|_| Error::NoResources)?
                         .into_endpoint().ok_or(Error::NoResources)?;
-                    boot = boot.handle("services", view.into_raw());
+                    boot = retained_handle(boot, owners, "services", view);
                 }
                 // Original RequestControlClient resolves names in the browser,
                 // while the network workers own their separate connections.
                 if !self.b.handles.iter().any(|(n, _)| n == &format!("grant/{}/resolver", entry.program)) {
                     match broker.connect(RESOLVE.1, RESOLVE.2, ENDPOINT_RIGHTS, until) {
-                        Ok(resolver) => boot = boot.handle(RESOLVE.0, resolver.endpoint.into_raw()),
+                        Ok(resolver) => boot = retained_handle(boot, owners, RESOLVE.0, resolver.endpoint),
                         Err(error) => println!("launcher: {}: {error:?}", RESOLVE.1),
                     }
                 }
@@ -664,7 +672,7 @@ impl Desktop<'_> {
             // alone, through which they connect again, as the tray does through its own.
             if *service == SETTINGS.1 || *service == RESOURCES.1 {
                 match view(broker, service, *protocol, until) {
-                    Some(view) => boot = boot.handle(name, view.into_raw()),
+                    Some(view) => boot = retained_handle(boot, owners, name, view),
                     None => println!("launcher: no view of {service}"),
                 }
                 continue;
@@ -703,8 +711,8 @@ impl Desktop<'_> {
                     println!("launcher: {service}: {error:?}");
                     continue;
                 }
-                // No camera on this machine: the program says so itself.
-                Err(error) if *protocol == PROTOCOL_CAMERA => {
+                // Missing capture devices leave the app without capture authority.
+                Err(error) if matches!(*protocol, PROTOCOL_CAMERA | dross_rt::protocol::schema::PROTOCOL_MICROPHONE) => {
                     println!("launcher: {service}: {error:?}");
                     continue;
                 }
@@ -713,14 +721,14 @@ impl Desktop<'_> {
                     return Err(Error::NoResources);
                 }
             };
-            boot = boot.handle(name, connection.endpoint.into_raw());
+            boot = retained_handle(boot, owners, name, connection.endpoint);
             // A view of its own for each files reach, through which the app's Directory connects again when fsd
             // restarts (filesystem::Directory::from_bootstrap; DRIVER-RESTART.md, "Clients reconnect").
             if *protocol == PROTOCOL_FILES {
                 let rule = directory::Rule { name: String::from(reached), protocol: *protocol, rights: ENDPOINT_RIGHTS };
                 match broker.delegate(&[rule], until).ok().and_then(Client::into_endpoint) {
                     Some(view) => {
-                        boot = boot.handle(&format!("{name}-view"), view.into_raw());
+                        boot = retained_handle(boot, owners, &format!("{name}-view"), view);
                         if reached != *name {
                             boot = boot.value(&format!("{name}-service"), reached);
                         }
@@ -736,7 +744,7 @@ impl Desktop<'_> {
                 match rule.map(|rule| broker.delegate(&[rule], until)) {
                     Some(Ok(view)) => {
                         if let Some(view) = view.into_endpoint() {
-                            boot = boot.handle("location-view", view.into_raw());
+                            boot = retained_handle(boot, owners, "location-view", view);
                         }
                     }
                     Some(Err(error)) => println!("launcher: a view for {service}: {error:?}"),
@@ -747,7 +755,7 @@ impl Desktop<'_> {
             // `network`, so no app needs its own DNS or proxy settings. A netd without it leaves the app as before.
             if *service == NETWORK.1 && !self.b.handles.iter().any(|(n, _)| n == &format!("grant/{}/resolver", entry.program)) {
                 match broker.connect(RESOLVE.1, RESOLVE.2, ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(5))) {
-                    Ok(resolver) => boot = boot.handle(RESOLVE.0, resolver.endpoint.into_raw()),
+                    Ok(resolver) => boot = retained_handle(boot, owners, RESOLVE.0, resolver.endpoint),
                     Err(error) => println!("launcher: {}: {error:?}", RESOLVE.1),
                 }
             }
@@ -1153,7 +1161,7 @@ impl Desktop<'_> {
         // service restarts (audiod::playback). The broker holds it, so it outlives this launcher's run too.
         if entry.audio {
             match self.services.as_mut().and_then(|broker| view(broker, AUDIO.1, AUDIO.2, Deadline::from_now(Duration::from_secs(5)))) {
-                Some(view) => boot = boot.handle(AUDIO.0, view.into_raw()),
+                Some(view) => boot = retained_handle(boot, &mut owners, AUDIO.0, view),
                 None => println!("launcher: no view of {}: the program runs silent", AUDIO.1),
             }
         }
@@ -1198,7 +1206,7 @@ impl Desktop<'_> {
             boot = boot.value("arg", value);
         }
         if entry.picker {
-            boot = self.picker_channel(boot)?;
+            boot = self.picker_channel(boot, &mut owners)?;
         }
         let granted = format!("grant/{}/", entry.program);
         let mut used = Vec::new();
@@ -1381,7 +1389,7 @@ impl Desktop<'_> {
         // refuses what it can't load.
         let opened = self.open_argument.clone();
         let url = opened.as_deref().or(b.value("browser-url"));
-        if url.is_some_and(|url| fixture || !browser_url(url)) {
+        if url.is_some_and(|url| fixture || !oscar_launcher::browser_launch::accepts_argument("oscar-browser-window", url)) {
             return Err(Error::InvalidArgs);
         }
         let graphics = provider.for_browser(b.value("gpu-software") == Some("1"));
@@ -1562,27 +1570,27 @@ impl Desktop<'_> {
                 .or_else(|| self.module("oscar-terminal"))
                 .ok_or(Error::InvalidArgs)?;
             let (stream, console) = sys::channel_create()?;
-            let mut boot = boot.handle("terminal", stream).value("title", &entry.name);
+            let console = unsafe { OwnedHandle::from_raw(console) };
+            let mut boot = retained_handle(boot, &mut owners, "terminal", unsafe { OwnedHandle::from_raw(stream) }).value("title", &entry.name);
             // The terminal draws the program's text, with the fonts the program's reach gives.
             if entry.services.contains(&RESOURCES)
                 && let Some(broker) = &mut self.services
                 && let Some(view) = view(broker, RESOURCES.1, RESOURCES.2, Deadline::from_now(Duration::from_secs(35)))
             {
-                boot = boot.handle(RESOURCES.0, view.into_raw());
+                boot = retained_handle(boot, &mut owners, RESOURCES.0, view);
             }
             let started = spawn::native(terminal, "oscar-terminal", boot, owners);
             if let Some(memory) = shipped {
                 let _ = sys::close(memory);
             }
             self.running.push(started?);
-            let python = self
-                .connect(entry, Builder::default().handle("console", console))?
-                .send()?;
-            self.running
-                .push(sys::spawn(image, program, Some(python), u64::MAX)?);
+            let mut python_owners = Vec::new();
+            let boot = retained_handle(Builder::default(), &mut python_owners, "console", console);
+            let boot = self.connect(entry, boot, &mut python_owners)?;
+            self.running.push(spawn::native(image, program, boot, python_owners)?);
             return Ok(());
         }
-        let mut boot = self.connect(entry, boot)?;
+        let mut boot = self.connect(entry, boot, &mut owners)?;
         if program == "oscar-ladybird" {
             boot = self.ladybird_grants(boot, &mut owners)?;
         }
@@ -1781,12 +1789,12 @@ impl Desktop<'_> {
     }
 
     /// A `picker` channel for the app being started: its end goes in `boot`, this end is kept once the app runs.
-    fn picker_channel(&mut self, boot: Builder) -> Result<Builder, Error> {
+    fn picker_channel(&mut self, boot: Builder, owners: &mut Vec<OwnedHandle>) -> Result<Builder, Error> {
         let (ours, theirs) = sys::channel_create()?;
         if let Some(earlier) = self.new_picker.replace(ours) {
             let _ = sys::close(earlier);
         }
-        Ok(boot.handle(oscar_file_chooser::BOOTSTRAP, theirs))
+        Ok(retained_handle(boot, owners, oscar_file_chooser::BOOTSTRAP, unsafe { OwnedHandle::from_raw(theirs) }))
     }
 
     fn forget_picker(&mut self, client: PickerClient) {
@@ -1835,11 +1843,19 @@ impl Desktop<'_> {
 
     /// One request from app `at`: it starts the chooser, unless one is open already.
     fn picker_request(&mut self, at: usize, bytes: &[u8], handles: &[Handle]) {
-        use oscar_file_chooser::{BAD_STATE, MALFORMED, Request, SAVE};
+        use oscar_file_chooser::{BAD_STATE, CANCEL, CANCELED, MALFORMED, Request, SAVE};
         let channel = self.pickers[at].channel;
         let program = self.pickers[at].program.clone();
         let request = Request::decode(bytes);
-        let (Some(request), &[window]) = (request.clone(), handles) else {
+        if let Some(request) = request.as_ref().filter(|request| request.op == CANCEL && handles.is_empty()) {
+            if self.picking.as_ref().is_some_and(|picking| picking.channel == channel && picking.id == request.id) {
+                let picking = self.picking.take().unwrap();
+                self.end_chooser(picking, false);
+            }
+            Self::picker_reply(channel, request.id, CANCELED, "", None);
+            return;
+        }
+        let (Some(request), &[window]) = (request.clone().filter(|request| request.op != CANCEL), handles) else {
             for handle in handles {
                 let _ = sys::close(*handle);
             }
@@ -2007,7 +2023,7 @@ impl Desktop<'_> {
     fn shell_grants(&mut self, notify: Handle) {
         let Some(channel) = self.b.handle("shell-grants") else { return };
         loop {
-            let mut bytes = [0u8; 160];
+            let mut bytes = [0u8; oscar_launcher::browser_launch::SHELL_REQUEST_BYTES];
             let mut handles = [Handle(0); 2];
             let Ok((length, count)) = sys::channel_read(channel, &mut bytes, &mut handles, 0) else { return };
             for handle in &handles[..count] {
@@ -2048,7 +2064,7 @@ impl Desktop<'_> {
         println!("launcher: open {} from a shell (pid {})", entry.command, request.pid);
         // Only the browser takes an argument, a page to start at; anything else given one doesn't start.
         if !request.argument.is_empty() {
-            if entry.program != "oscar-browser-window" || !browser_url(&request.argument) {
+            if !oscar_launcher::browser_launch::accepts_argument(&entry.program, &request.argument) {
                 println!("launcher: {} takes no such argument", entry.command);
                 return Error::InvalidArgs as i32;
             }
@@ -2260,14 +2276,6 @@ struct Job {
     leader: Handle,
     account: Handle,
     program: String,
-}
-
-/// A start page the browser may be given: an absolute http(s) URL of bounded length, as one word.
-fn browser_url(url: &str) -> bool {
-    url.len() <= 2048
-        && (url.starts_with("http://") || url.starts_with("https://"))
-        && url.len() > url.find("//").unwrap() + 2
-        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 /// A view of `service` alone, for a program to connect through again when the service has restarted.

@@ -111,8 +111,9 @@ if args.filesystem:
     conf = '''check-timeout 30000
 channel disk
 channel files
+fs-shutdown fs-stop
 native usbd @disk=block
-native fsd @disk=block @files=files %writable=1 %files-root=/project %epoch=$boot-epoch
+native fsd @disk=block @files=files @fs-stop=shutdown %writable=1 %files-root=/project %epoch=$boot-epoch
 native-check NAME 0 @files=files
 reboot
 '''.replace('NAME', name)
@@ -212,6 +213,14 @@ if args.filesystem:
     passed &= fsck.returncode == 0
     secret = subprocess.check_output([str(sbin / 'debugfs'), '-R', 'cat /secret', str(disk)], stderr=subprocess.DEVNULL)
     passed &= secret == b'outside the delegated root\n'
+    if fsck.returncode:
+        # Keep the failed generated image only while its filesystem is being
+        # diagnosed; the retained evidence records who must clean it afterward.
+        diagnostic = vm / (Path(run_dir.name).name + '-fsck-failure.img')
+        disk.replace(diagnostic)
+        (args.out / 'fsck-failure.json').write_text(json.dumps({
+            'disk': str(diagnostic), 'consumer': 'task diagnosing this failed filesystem check',
+            'cleanup': 'delete after diagnosis; disk contains generated fixture data only'}, indent=2) + '\n')
     run_dir.cleanup()
 print(serial[-5000:])
 raise SystemExit(0 if passed else 1)

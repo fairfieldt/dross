@@ -84,7 +84,7 @@ def build(source, out, gc_build, icu_manifest, unicode_header, embedding_headers
     if 'LibFileSystem' in libraries:
         path = generated / 'LibFileSystem/FileSystem.cpp'
         text = path.read_text()
-        text = text.replace('#include <LibCore/System.h>', '#include <LibCore/System.h>\n#include <AK/Array.h>\nextern "C" intptr_t ladybird_dross_realpath(unsigned char const*, size_t, unsigned char*, size_t);\nextern "C" unsigned ladybird_dross_umask(unsigned);')
+        text = text.replace('#include <LibCore/System.h>', '#include <LibCore/System.h>\n#include <AK/Array.h>\nextern "C" intptr_t ladybird_dross_realpath(unsigned char const*, size_t, unsigned char*, size_t);\nextern "C" unsigned ladybird_dross_umask(unsigned);\nextern "C" int ladybird_dross_disk_space(unsigned char const*, size_t, uint64_t*, uint64_t*);')
         before = '''    ByteString dep_path = path;
     char* real_path = realpath(dep_path.characters(), nullptr);
     ScopeGuard free_path = [real_path]() { free(real_path); };
@@ -103,9 +103,10 @@ def build(source, out, gc_build, icu_manifest, unicode_header, embedding_headers
     struct statvfs stats {};'''
         assert text.count(before) == 1
         text = text.replace(before, '''#elif defined(__dross__)
-    // The delegated Directory protocol does not expose volume capacity.
-    (void)path;
-    return Error::from_errno(ENOTSUP);
+    u64 total_bytes, free_bytes;
+    auto result = ladybird_dross_disk_space(reinterpret_cast<u8 const*>(path.string().characters()), path.string().length(), &total_bytes, &free_bytes);
+    if (result < 0) return Error::from_errno(-result);
+    return DiskSpace { .free_bytes = free_bytes, .total_bytes = total_bytes };
 #else
     struct statvfs stats {};''')
         path.write_text(text)

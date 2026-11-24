@@ -30,7 +30,10 @@ def inputs():
                for name in sorted(set(paths)) if (REPO / name).is_file()}
     tools = {command: subprocess.check_output(command.split(), cwd=REPO, text=True).strip()
              for command in ['rustc -Vv', 'zig version', 'cmake --version', 'ninja --version']}
-    return {'sources': sources, 'tools': tools}
+    spec = importlib.util.spec_from_file_location('ladybird_toolchain_identity', HERE / 'dependencies.py')
+    native = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(native)
+    return {'sources': sources, 'tools': tools, 'native_toolchain': native.native_toolchain_identity()}
 
 
 class Build:
@@ -48,6 +51,7 @@ class Build:
         self.deps = TARGET / 'native-deps' / arch / 'build.json'
         self.icu = TARGET / 'unicode' / arch / 'build.json'
         self.env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', LADYBIRD_GC_BUILD=str(self.gc))
+        self.rust_builds = []
         self.record = {'arch': arch, 'head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip(),
                        'upstream': json.loads((HERE / 'upstream.json').read_text()), 'inputs': identity, 'steps': []}
 
@@ -68,20 +72,36 @@ class Build:
         (self.out / 'build.json').write_text(json.dumps(self.record, indent=2) + '\n')
 
     def rust(self, package):
+        out = self.out / ('rust-' + package)
         self.run('rust-' + package, 'runtime-js/build.py', '--arch', self.arch, '--prepared',
-                 '--package', package, '--out', self.out / ('rust-' + package))
+                 '--package', package, '--out', out)
+        self.rust_builds.append(out / 'build.json')
 
     def header(self, crate, name='RustFFI.h'):
-        build = TARGET / f'runtime-js/cargo/{self.arch}-unknown-dross/release/build'
-        paths = sorted(build.glob(f'{crate}-*/out/{name}'))
+        build = (TARGET / f'runtime-js/cargo/{self.arch}-unknown-dross/release/build').resolve()
+        paths = set()
+        for manifest in self.rust_builds:
+            record = json.loads(manifest.read_text())
+            if record['arch'] != self.arch or record['returncode']:
+                raise SystemExit(f'Unsuccessful or mismatched Rust build: {manifest}')
+            for entry in record['build_scripts']:
+                out = Path(entry['out_dir']).resolve()
+                if out.is_relative_to(build) and out.parent.name.startswith(crate + '-'):
+                    path = out / name
+                    if path.is_file():
+                        paths.add(path)
+        paths = sorted(paths)
         if not paths or len({path.read_bytes() for path in paths}) != 1:
             raise SystemExit(f'Generated {crate}/{name} headers missing or inconsistent for {self.arch}')
+        self.record.setdefault('generated_headers', {})[crate + '/' + name] = {
+            'path': str(paths[0]), 'sha256': hashlib.sha256(paths[0].read_bytes()).hexdigest()}
         return paths[0]
 
     def compile(self):
         arch, jobs = ['--arch', self.arch], ['-j', self.jobs]
         self.run('upstream', 'prepare.py')
         self.run('runtime-source', 'runtime-js/prepare.py')
+        self.run('sqlite-source', 'application/prepare.py')
         self.run('renderer', 'renderer/build.py', *arch, *jobs)
         self.run('unicode', 'unicode/build.py', *arch, '--out', self.icu.parent, *jobs)
         self.run('dependencies', 'native-deps/build.py', *arch, *jobs)
@@ -90,7 +110,8 @@ class Build:
         self.run('web-generators', 'web/generate.py', '--source', self.source, '--out', self.web)
         rust_web = self.out / 'rust-web'
         self.run('rust-web', 'web/build-rust.py', *arch, '--generated', self.web / 'source', '--out', rust_web)
-        for package in ['embedding-headers', 'image-decoders', 'compositor']:
+        self.rust_builds.append(rust_web / 'build.json')
+        for package in ['gc', 'embedding-headers', 'image-decoders', 'compositor']:
             self.rust(package)
         self.run('gc-core', 'gc/build.py', *arch, '--source', self.source, '--out', self.gc,
                  '--gc-header', self.header('libgc_rust'), *jobs)

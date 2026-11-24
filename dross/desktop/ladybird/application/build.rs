@@ -16,10 +16,13 @@ fn main() {
     let web: Value = serde_json::from_slice(&fs::read(&web).unwrap()).unwrap();
     assert_eq!(web["arch"].as_str(), Some(arch.as_str()));
     let platform_directory = |name: &str| if arch == "x86_64" { name.to_owned() } else { format!("{name}-{arch}") };
-    let sources = if service { vec![root.join("resources/ResourceBundle.cpp")] } else { vec![here.join("frontend.cpp"), here.join("../web/frontend-smoke.cpp"), here.join("compositor.cpp"), root.join("resources/ResourceBundle.cpp"),
+    let mut sources = if service { vec![root.join("resources/ResourceBundle.cpp")] } else { vec![here.join("frontend.cpp"), here.join("../web/frontend-smoke.cpp"), here.join("compositor.cpp"), root.join("resources/ResourceBundle.cpp"),
         root.join("target/upstream/Libraries/LibWebView/CompositorClient.cpp"),
+        root.join("target/upstream/UI/Qt/SessionStore.cpp"),
+        root.join("target/upstream/UI/Qt/SessionHistorySnapshotStorage.cpp"),
         root.join(format!("target/web/{arch}/codegen/Services/Compositor/CompositorControlClientEndpoint.cpp")),
         root.join(format!("target/web/{arch}/codegen/Services/Compositor/CompositorControlServerEndpoint.cpp"))] };
+    sources.push(root.join("application/lifecycle.cpp"));
     for (index, source) in sources.iter().enumerate() {
         let object = out.join(format!("frontend-{index}.o"));
         let mut command = Command::new(sdk.join("mesa/compiler.py"));

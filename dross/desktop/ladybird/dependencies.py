@@ -1,12 +1,67 @@
 #!/usr/bin/env python3
 """Authenticated, reproducible source preparation for native Ladybird libraries."""
 import hashlib
+import functools
+import json
+import datetime
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import urllib.request
+
+
+@functools.lru_cache(maxsize=None)
+def native_toolchain_identity():
+    """Inputs hidden behind the stable native compiler wrapper command."""
+    sdk = Path(__file__).resolve().parents[2] / 'toolchain'
+    files = [sdk / 'mesa/compiler.py', sdk / 'mesa/gpu_namespace.py']
+    files += sorted(path for path in (sdk / 'c-runtime/include').rglob('*') if path.is_file())
+    zig = Path(shutil.which('zig')).resolve()
+    with zig.open('rb') as stream:
+        zig_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    return {'sdk_files': {str(path.relative_to(sdk)): hashlib.sha256(path.read_bytes()).hexdigest() for path in files},
+            'zig': {'path': str(zig), 'sha256': zig_digest,
+                    'version': subprocess.check_output([str(zig), 'version'], text=True).strip()},
+            'python': {'path': sys.executable, 'version': sys.version}}
+
+
+def native_toolchain_hash():
+    return hashlib.sha256(json.dumps(native_toolchain_identity(), sort_keys=True).encode()).hexdigest()
+
+
+def native_toolchain_flag():
+    # Build systems hash commands but do not follow our Python compiler wrapper's
+    # imports or SDK headers. The unused definition gives those inputs an edge.
+    return '-DDROSS_NATIVE_TOOLCHAIN_ID=0x' + native_toolchain_hash()[:16]
+
+
+def prepare_cmake_cache(directory):
+    """Refresh capability probes when the native compiler changes, retaining logs."""
+    directory = Path(directory)
+    stamp = directory / 'native-compiler-identity.json'
+    key = {'toolchain': native_toolchain_hash(),
+           'cmake': subprocess.check_output(['cmake', '--version'], text=True).strip()}
+    if stamp.is_file() and json.loads(stamp.read_text()) == key:
+        return [], stamp, key
+    if not (directory / 'CMakeCache.txt').exists() and not (directory / 'CMakeFiles').exists():
+        return [], stamp, key
+    repo = Path(__file__).resolve().parents[3]
+    common = Path(subprocess.check_output(['git', 'rev-parse', '--git-common-dir'], cwd=repo, text=True).strip())
+    primary = (repo / common).resolve().parent
+    evidence = primary / 'results/ladybird/build-cache' / (datetime.datetime.now(datetime.UTC).strftime('%Y%m%dT%H%M%S%fZ') + '-' + directory.name)
+    evidence.mkdir(parents=True)
+    for path in sorted(directory.rglob('*')):
+        if path.is_file() and (path.suffix == '.log' or path.name in ['CMakeConfigureLog.yaml', 'CMakeCache.txt']):
+            target = evidence / path.relative_to(directory)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+    (evidence / 'reset.json').write_text(json.dumps({'build_directory': str(directory),
+        'previous': json.loads(stamp.read_text()) if stamp.is_file() else None, 'current': key}, indent=2) + '\n')
+    print('Preserved CMake configuration before compiler reset:', evidence, flush=True)
+    return ['--fresh'], stamp, key
 
 
 def publish_tree(source, destination):

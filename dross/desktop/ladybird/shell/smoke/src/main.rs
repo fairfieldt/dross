@@ -55,6 +55,69 @@ fn until(bridge: *mut Bridge, mut predicate: impl FnMut(&EngineEvent) -> bool) -
         }
     }
 }
+/// A real native channel and shared surface, with a deliberately broken peer.
+/// This verifies the deadline remains effective even while other events arrive.
+fn missing_frame_ack(font: &[u8], flood: bool) {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let (client, peer) = sys::channel_create().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = stop.clone();
+    let server = std::thread::spawn(move || {
+        let mut buffer = vec![0; oscar_desktop::protocol::MAX_PACKET];
+        let mut handles = [Handle(0); dross_rt::abi::MSG_HANDLES];
+        let (length, count) = sys::channel_read(peer, &mut buffer, &mut handles, sys::after_ms(5000)).unwrap();
+        assert_eq!(count, 0);
+        let request = Packet::decode(&buffer[..length]).unwrap();
+        let Message::CreateShared { width, height, .. } = request.message else { panic!("shared window create"); };
+        let memory = sys::mem_create((u64::from(width) * u64::from(height) * 4).next_multiple_of(16384), 0).unwrap();
+        let created = Packet::new(request.serial, 1, Message::CreatedShared { width, height }).encode().unwrap();
+        sys::channel_write(peer, &created, &[memory]).unwrap();
+        let focus = Packet::new(1, 1, Message::Focus(true)).encode().unwrap();
+        let mut presents = 0;
+        while !server_stop.load(Ordering::Acquire) {
+            if flood {
+                match sys::channel_write(peer, &focus, &[]) {
+                    Ok(()) | Err(dross_rt::Error::ShouldWait) => {},
+                    Err(dross_rt::Error::PeerClosed) => break,
+                    other => panic!("focus traffic: {other:?}"),
+                }
+            }
+            match sys::channel_read(peer, &mut buffer, &mut handles, 0) {
+                Ok((length, count)) => {
+                    assert_eq!(count, 0);
+                    if matches!(Packet::decode(&buffer[..length]).unwrap().message,
+                        Message::PresentShared { .. } | Message::PresentConfigured { .. }) { presents += 1; }
+                }
+                Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => {},
+                Err(dross_rt::Error::PeerClosed) => break,
+                other => panic!("window traffic: {other:?}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        sys::close(peer).unwrap();
+        assert!(presents > 0, "the server received a real frame");
+    });
+    let bridge = unsafe { oscar_ladybird_open(client.0, 320, 240, Bytes { data: font.as_ptr(), len: font.len() }) };
+    assert!(!bridge.is_null());
+    until(bridge, |event| event.kind == 1);
+    std::thread::sleep(std::time::Duration::from_millis(3250));
+    let started = sys::clock();
+    let mut calls = 0;
+    loop {
+        calls += 1;
+        assert!(calls <= 2 * dross_rt::abi::CHANNEL_DEPTH, "continuous input postponed the frame deadline");
+        let mut event = EngineEvent::default();
+        let result = unsafe { oscar_ladybird_poll(bridge, 20, &mut event) };
+        if result < 0 { assert_eq!(result, PLATFORM); break; }
+        assert_ne!(event.kind, 3, "withheld FrameDone cannot acknowledge a frame");
+    }
+    assert!(sys::clock().saturating_sub(started) < 1_000_000_000, "overdue ACK check remains bounded");
+    stop.store(true, Ordering::Release);
+    unsafe { oscar_ladybird_destroy(bridge) };
+    server.join().unwrap();
+    println!("ladybird-shell: withheld frame ACK rejected, continuous input {flood}, polls {calls}");
+}
+
 fn main() {
     let _boot = dross_host::take_bootstrap().expect("native bootstrap");
     assert_eq!(std::mem::size_of::<EngineEvent>(), 528);
@@ -139,6 +202,11 @@ fn main() {
         },
         0
     );
+    // An engine call can occupy this thread while windowd already owns and
+    // acknowledges the submitted frame. Poll must read that queued ACK before
+    // deciding the server missed its deadline.
+    println!("ladybird-shell: delaying engine while frame ACK is queued");
+    std::thread::sleep(std::time::Duration::from_millis(3250));
     // A generation can have several chrome/page frames. Observe the actual
     // framebuffer as well as FrameDone, so an earlier chrome ACK cannot pass.
     println!("ladybird-shell: waiting initial pixels");
@@ -320,5 +388,7 @@ fn main() {
         sys::close(handle).unwrap();
     }
     sys::vm_unmap(at, span).unwrap();
+    missing_frame_ack(font, false);
+    missing_frame_ack(font, true);
     println!("ladybird-shell: native C bridge window/input/resize/close PASS");
 }

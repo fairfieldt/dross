@@ -1,6 +1,22 @@
 //! Validate bootstrap arguments and identify an explicitly selected local file.
 use alloc::{string::String, vec::Vec};
 
+/// Header, two bounded names and the optional argument length and bytes.
+pub const SHELL_REQUEST_BYTES: usize = 20 + 2 * dross_rt::shell_grant::MAX_NAME + dross_rt::shell_grant::MAX_ARGUMENT;
+
+/// The shell may pass a start page only to a browser. Local files are resolved
+/// into a selected File capability later by the Ladybird grant builder.
+pub fn accepts_argument(program: &str, value: &str) -> bool {
+    match program {
+        "oscar-ladybird" => valid_argument(value) && local_file(value).is_ok(),
+        "oscar-browser-window" => value.len() <= 2048
+            && (value.starts_with("http://") || value.starts_with("https://"))
+            && value.len() > value.find("//").unwrap() + 2
+            && !value.chars().any(|c| c.is_control() || c.is_whitespace()),
+        _ => false,
+    }
+}
+
 pub fn valid_argument(value: &str) -> bool {
     !value.is_empty() && value.len() <= 16 * 1024 && !value.chars().any(char::is_control)
 }
@@ -38,6 +54,36 @@ pub fn local_file(value: &str) -> Result<Option<String>, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shell_accepts_full_length_browser_urls_without_truncation() {
+        use dross_rt::shell_grant::{Kind, Request, MAX_ARGUMENT, MAX_NAME};
+        let prefix = "https://example.test/";
+        let url = alloc::format!("{prefix}{}", "a".repeat(MAX_ARGUMENT - prefix.len()));
+        let request = Request { kind: Kind::Open, id: 7, pid: 42,
+            reach: "l".repeat(MAX_NAME), command: "c".repeat(MAX_NAME), argument: url.clone() };
+        let wire = request.encode();
+        let mut receive = [0u8; SHELL_REQUEST_BYTES];
+        receive[..wire.len()].copy_from_slice(&wire);
+        let decoded = Request::decode(&receive[..wire.len()]).unwrap();
+        assert_eq!(decoded, request);
+        assert_eq!(wire.len(), receive.len());
+        assert!(accepts_argument("oscar-ladybird", &decoded.argument));
+        assert!(accepts_argument("oscar-browser-window", &decoded.argument));
+    }
+
+    #[test]
+    fn shell_keeps_browser_arguments_and_file_authority_scoped() {
+        for url in ["https://example.test/", "about:blank", "data:text/html,hello", "file:///Documents/a%20b.html"] {
+            assert!(accepts_argument("oscar-ladybird", url), "{url}");
+            assert!(!accepts_argument("oscar-notepad", url));
+        }
+        for url in ["file://remote/a", "file:///a/../b", "file:///%00", "https://x.test/\n@files"] {
+            assert!(!accepts_argument("oscar-ladybird", url), "{url}");
+        }
+        assert!(!accepts_argument("oscar-browser-window", "file:///a.html"));
+        assert!(!accepts_argument("oscar-browser-window", "https://"));
+    }
+
     #[test]
     fn local_urls_preserve_selected_file_names() {
         assert_eq!(local_file("file:///Documents/a%20b.html#part").unwrap().as_deref(), Some("Documents/a b.html"));

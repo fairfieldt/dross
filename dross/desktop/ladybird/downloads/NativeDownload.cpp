@@ -4,6 +4,7 @@
 #include <AK/HashMap.h>
 #include <AK/Random.h>
 #include <AK/RefCounted.h>
+#include <AK/String.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
 #include <LibCore/System.h>
@@ -50,7 +51,9 @@ ErrorOr<LexicalPath> temporary_destination(LexicalPath const& destination)
     if (created.is_error() && created.error().code() != EEXIST) return created.release_error();
     auto info = TRY(Core::System::stat(directory));
     if (!S_ISDIR(info.st_mode) || (info.st_mode & 0777) != 0700) return Error::from_errno(EACCES);
-    return LexicalPath { ByteString::formatted("{}/transfer.ladybird-download-{}.part", directory, *id) };
+    // Retain upstream's recognized suffix so its age-based orphan sweep can
+    // remove an unresumable partial left by a terminated browser process.
+    return LexicalPath { ByteString::formatted("{}/transfer.{}.{}.download", directory, *id, generate_random_uuid()) };
 }
 
 class Copy final : public RefCounted<Copy> {

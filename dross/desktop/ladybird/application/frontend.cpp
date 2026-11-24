@@ -3,7 +3,9 @@
 #include <AK/LexicalPath.h>
 #include <AK/HashTable.h>
 #include <AK/ScopeGuard.h>
+#include <AK/Time.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibURL/URL.h>
 #include <LibURL/Parser.h>
@@ -12,6 +14,10 @@
 #include <LibWebView/PageBackingStores.h>
 #include <LibWebView/URL.h>
 #include <LibWebView/MicrophoneAuthorizer.h>
+#include <LibWebView/HistoryStore.h>
+#include <LibWebView/NativeDownload.h>
+#include <LibWebCommon/Loader/DownloadFilename.h>
+#include <UI/Qt/SessionStore.h>
 
 extern "C" i64 ladybird_download_register(u32);
 extern "C" void ladybird_download_cancel(u64);
@@ -69,6 +75,15 @@ Web::UIEvents::KeyCode key_code(u32 code)
 class NativeView final : public WebView::ViewImplementation {
 public:
     AK_ALLOC_WITH_KMALLOC;
+    Optional<Ladybird::SessionTabId> session_tab;
+    Function<void(WebView::SessionHistorySnapshot const&, URL::URL const&)> on_session_history;
+    Function<void(URL::URL const&, Optional<String> const&, WebView::HistoryVisitTransition)> on_visit;
+    Function<void(URL::URL const&, String const&)> on_visit_title;
+    Function<void(WebView::ContextMenuRequest)> on_context_menu;
+    void did_change_session_history(WebView::SessionHistorySnapshot const& snapshot, URL::URL const& url) override { if (on_session_history) on_session_history(snapshot, url); }
+    void did_visit_page(URL::URL const& url, Optional<String> const& title, WebView::HistoryVisitTransition transition) override { if (on_visit) on_visit(url, title, transition); }
+    void did_change_visited_page_title(URL::URL const& url, String const& title) override { if (on_visit_title) on_visit_title(url, title); }
+    void did_request_context_menu(WebView::ContextMenuRequest request) override { if (on_context_menu) on_context_menu(move(request)); }
     static NonnullOwnPtr<NativeView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize size,
         WebView::IsPrivate is_private = WebView::IsPrivate::No, Optional<WebView::CanonicalTraversable&> traversable = {})
     {
@@ -82,7 +97,19 @@ public:
         set_window_size(size.to_type<int>());
         handle_resize();
     }
+    void paste_context_text(StringView text)
+    {
+        if (text.is_empty()) return;
+        m_context_clipboard = Web::Clipboard::SystemClipboardItem { { { .name = "text/plain"_string, .data = ByteString(text) } } };
+        paste_from_clipboard(Web::Clipboard::PasteMode::PlainTextOnly);
+        m_context_clipboard.clear();
+    }
 private:
+    void read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)> callback) const override
+    {
+        if (m_context_clipboard.has_value()) callback(m_context_clipboard.release_value());
+        else WebView::Application::the().read_clipboard_item(move(callback));
+    }
     NativeView(Core::AnonymousBuffer theme, Web::DevicePixelSize size, WebView::IsPrivate is_private)
         : ViewImplementation(is_private), m_theme(move(theme)), m_size(size)
     {
@@ -97,6 +124,7 @@ private:
     Gfx::IntPoint to_widget_position(Gfx::IntPoint point) const override { return point; }
     Core::AnonymousBuffer m_theme;
     Web::DevicePixelSize m_size;
+    mutable Optional<Web::Clipboard::SystemClipboardItem> m_context_clipboard;
 };
 
 class NativeApplication final : public WebView::Application {
@@ -117,10 +145,27 @@ public:
         // The launcher's private directory is the complete profile namespace.
         for (auto& argument : m_arguments) { m_argv.append(const_cast<char*>(argument.characters())); m_argument_views.append(argument); }
         TRY(initialize({ static_cast<int>(m_argv.size()), m_argv.data(), m_argument_views }));
-        auto& view = add_tab();
+        create_history();
+        auto plan = m_sessions->take_launch_plan();
+        if (plan.is_empty()) m_session_window = TRY(m_sessions->window_opened());
+        else m_session_window = plan.first().window_id;
+        for (auto& window : plan) {
+            u64 selected = 0;
+            for (size_t i = 0; i < window.tabs.size(); ++i) {
+                auto const& tab = window.tabs[i];
+                if (window.window_id != m_session_window)
+                    m_sessions->tab_moved({ tab.tab_id, m_session_window, static_cast<i64>(m_views.size()) });
+                auto history = m_sessions->load_tab_history(tab.tab_id);
+                auto& view = add_tab(tab.tab_id);
+                restore_history(view, move(history), tab.url);
+                if (static_cast<i64>(i) == window.active_tab_index) selected = view.view_id();
+            }
+            if (window.window_id != m_session_window) m_sessions->window_detached(window.window_id);
+            if (selected) activate(selected);
+        }
         auto url = WebView::sanitize_url(initial_url);
         if (!url.has_value()) return Error::from_errno(EINVAL);
-        view.load_from_browser_ui(*url);
+        if (m_views.is_empty() || *url != URL::about_blank()) add_tab().load_from_browser_ui(*url);
         return {};
     }
 
@@ -135,11 +180,24 @@ public:
         auto previous = self.m_active;
         auto& view = self.add_tab();
         if (activate == Web::HTML::ActivateTab::No) self.activate(previous);
+        warnln("Ladybird menu trace: new tab {} from {}, activate {}", view.view_id(), previous, static_cast<int>(activate));
         return view;
     }
     bool should_coordinate_browser_process() const override { return false; }
     bool should_use_os_geolocation() const override { return false; }
+    void did_clear_history_since(UnixDateTime since) const override
+    {
+        if (m_history) m_history->remove_entries_accessed_since(since);
+        if (m_sessions) if (auto result = m_sessions->remove_entries_accessed_since(since); result.is_error()) warnln("Ladybird sessions: {}", result.error());
+    }
     NonnullOwnPtr<WebView::MicrophoneAuthorizer> create_microphone_authorizer() override { return make<NativeMicrophoneAuthorizer>(); }
+    void display_error_dialog(StringView message) const override
+    {
+        auto& self = const_cast<NativeApplication&>(*this);
+        auto serial = ++self.m_dialog_serial;
+        if (oscar_ladybird_dialog(m_shell, serial, 1, bytes("Ladybird"sv), bytes(message), {}) < 0) return;
+        self.m_dialogs.append({ serial, 0, 11, {}, {} });
+    }
     NonnullRefPtr<Core::Promise<ByteString>> ask_user_for_download_path(ByteString const& file) const override
     {
         auto& self = const_cast<NativeApplication&>(*this);
@@ -152,6 +210,28 @@ public:
         }
         self.m_dialogs.append({ serial, 0, 9, {}, {}, promise });
         return promise;
+    }
+    ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const& file) const override
+    {
+        // Attachment IPC needs a synchronous answer, but the destination still
+        // comes only from an asynchronous native save picker. Promise::await
+        // pumps Core; keep Oscar events moving on that same owner thread too.
+        auto& self = const_cast<NativeApplication&>(*this);
+        auto promise = ask_user_for_download_path(Web::sanitize_suggested_download_filename(file));
+        auto timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(5), [&self, promise] {
+            OscarLadybirdEvent event {};
+            auto result = oscar_ladybird_poll(self.m_shell, 0, &event);
+            if (result < 0) { self.m_platform_failed = true; self.m_closed = true; }
+            else if (result == 1) self.handle(event);
+            if (self.m_needs_chrome) self.refresh_chrome();
+            if (self.m_needs_paint && self.m_generation) self.paint();
+            if ((self.m_closed || Core::EventLoop::current().was_exit_requested()) && !promise->is_resolved() && !promise->is_rejected())
+                promise->reject(Error::from_errno(ECANCELED));
+        });
+        timer->start();
+        auto destination = promise->await();
+        timer->stop();
+        return LexicalPath { TRY(move(destination)) };
     }
     void set_clipboard_text(String text, ClipboardType type = ClipboardType::Text) override
     {
@@ -189,7 +269,7 @@ public:
             loop.pump(Core::EventLoop::WaitMode::PollForEvents);
             OscarLadybirdEvent event {};
             auto result = oscar_ladybird_poll(m_shell, 5, &event);
-            if (result < 0) return 1;
+            if (result < 0) { warnln("Ladybird window poll failed: {}", result); return 1; }
             if (result == 1) handle(event);
             if (m_needs_chrome) refresh_chrome();
             if (m_needs_paint && m_generation) paint();
@@ -199,14 +279,68 @@ public:
             if (dialog.download) dialog.download->reject(Error::from_errno(ECANCELED));
         }
         m_dialogs.clear();
+        if (m_download_menu) oscar_ladybird_cancel_dialog(m_shell, m_download_menu);
+        m_download_menu = 0;
+        m_download_selected = {};
+        m_context_menu_view.clear();
+        i64 active_index = 0;
+        for (size_t i = 0; i < m_views.size(); ++i) if (m_views[i]->view_id() == m_active) active_index = static_cast<i64>(i);
+        if (auto result = m_sessions->window_closing({ m_session_window, active_index, UnixDateTime::now() }); result.is_error()) warnln("Ladybird sessions: {}", result.error());
+        m_sessions->flush_dirty_state();
+        m_sessions->mark_clean_exit(settings().restore_previous_session() ? Ladybird::SessionStore::AfterExit::KeepEverything : Ladybird::SessionStore::AfterExit::KeepPinnedTabs);
         Vector<Function<void()>> close_requests;
         for (auto& view : m_views) close_requests.append(view->prepare_for_close_without_prompting());
         for (auto& request : close_requests) request();
         m_views.clear();
-        return 0;
+        return m_platform_failed ? 1 : 0;
     }
 
 private:
+    void create_history()
+    {
+        auto session = [&]() -> ErrorOr<NonnullOwnPtr<Ladybird::SessionStore>> {
+            if (!persists_sessions()) return Ladybird::SessionStore::create();
+            auto database = TRY(Database::Database::create(profile().paths().data, "Sessions"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
+            if (TRY(Ladybird::SessionStore::migrate_schema(database)) != Database::MigrationOutcome::Success)
+                return Error::from_string_literal("Sessions database has a newer schema");
+            return Ladybird::SessionStore::create(database, settings().restore_previous_session() ? Ladybird::SessionLaunchPolicy::Everything : Ladybird::SessionLaunchPolicy::PinnedOnly);
+        }();
+        if (session.is_error()) { warnln("Ladybird sessions: {}", session.error()); m_sessions = Ladybird::SessionStore::create(); }
+        else m_sessions = session.release_value();
+        auto history = [&]() -> ErrorOr<NonnullOwnPtr<WebView::HistoryStore>> {
+            if (!persists_sessions()) return WebView::HistoryStore::create_disabled();
+            auto database = TRY(Database::Database::create(profile().paths().data, "History"sv));
+            // The original history queries join the shared Favicons table.
+            // Check both schemas before changing a database from a newer build.
+            if (TRY(WebView::FaviconStore::migrate_schema(database, Database::MigrationMode::CheckOnly)) != Database::MigrationOutcome::Success
+                || TRY(WebView::HistoryStore::migrate_schema(database, Database::MigrationMode::CheckOnly)) != Database::MigrationOutcome::Success)
+                return Error::from_string_literal("History database has a newer schema");
+            if (TRY(WebView::FaviconStore::migrate_schema(database)) != Database::MigrationOutcome::Success)
+                return Error::from_string_literal("Favicons database has a newer schema");
+            if (TRY(WebView::HistoryStore::migrate_schema(database)) != Database::MigrationOutcome::Success)
+                return Error::from_string_literal("History database has a newer schema");
+            return WebView::HistoryStore::create(database);
+        }();
+        if (history.is_error()) { warnln("Ladybird history: {}", history.error()); m_history = WebView::HistoryStore::create(); }
+        else m_history = history.release_value();
+    }
+    void restore_history(NativeView& view, Optional<WebView::SessionHistorySnapshot> snapshot, URL::URL const& url)
+    {
+        if (snapshot.has_value()) {
+            auto result = view.restore_session_history_from_snapshot(snapshot.release_value());
+            if (!result.is_error()) return;
+            warnln("Ladybird session restore: {}", result.error());
+        }
+        view.load_from_browser_ui(url);
+    }
+    void reopen_closed_tab()
+    {
+        auto closed = m_sessions->take_most_recently_closed();
+        if (closed.is_error()) { warnln("Ladybird sessions: {}", closed.error()); return; }
+        auto unit = closed.release_value();
+        if (!unit.has_value()) return;
+        for (auto& tab : unit->tabs) restore_history(add_tab(), move(tab.history), tab.active_url);
+    }
     void close_tab(u64 id)
     {
         for (auto& view : m_views) if (view->view_id() == id) {
@@ -218,6 +352,7 @@ private:
     }
     void request_tab_close(u64 id)
     {
+        if (m_views.size() == 1) { request_window_close(); return; }
         for (auto& view : m_views) if (view->view_id() == id) {
             if (!view->needs_beforeunload_check()) { close_tab(id); return; }
             view->request_close_preflight([this, id](bool approved) { if (approved) close_tab(id); });
@@ -236,6 +371,8 @@ private:
                 return;
             }
         }
+        file_downloader().cancel_unresumable_downloads();
+        file_downloader().pause_active_downloads();
         m_closed = true;
     }
     void request_window_close()
@@ -245,12 +382,188 @@ private:
         m_window_close_index = 0;
         m_window_close_tabs.clear();
         for (auto const& view : m_views) m_window_close_tabs.append(view->view_id());
+        if (file_downloader().has_unresumable_downloads()) {
+            auto serial = ++m_dialog_serial;
+            if (oscar_ladybird_dialog(m_shell, serial, 2, bytes("Downloads"sv), bytes("Close and cancel downloads that cannot be resumed?"sv), {}) < 0) {
+                m_window_closing = false;
+                return;
+            }
+            m_dialogs.append({ serial, 0, 11, {}, [this](bool accepted) {
+                if (accepted) continue_window_close();
+                else m_window_closing = false;
+            } });
+            return;
+        }
         continue_window_close();
     }
-    NativeView& add_tab()
+    void show_choices(StringView title, Vector<String> labels, Function<void(u32, StringView)> selected, u32 clipboard_index = NumericLimits<u32>::max())
+    {
+        if (m_download_menu) return;
+        Vector<OscarLadybirdBytes> choices;
+        for (auto const& label : labels) choices.append(bytes(label));
+        auto serial = ++m_dialog_serial;
+        if (oscar_ladybird_menu(m_shell, serial, bytes(title), choices.data(), choices.size(), clipboard_index) < 0) return;
+        m_download_menu = serial;
+        m_download_selected = move(selected);
+    }
+    void show_context_menu(u64 id, WebView::ContextMenuRequest request)
+    {
+        warnln("Ladybird menu trace: view {} kind {} link {} image {}", id, static_cast<int>(request.kind), request.link_navigation.has_value(), request.navigation.has_value());
+        if (id != m_active || m_download_menu) return;
+        Vector<String> labels;
+        Vector<Function<void()>> actions;
+        u32 paste_index = NumericLimits<u32>::max();
+        auto add = [&](StringView label, Function<void(NativeView&)> action) {
+            labels.append(MUST(String::from_utf8(label)));
+            // A page may close while its menu is open. Resolve the owning view
+            // at activation instead of retaining a reference to a closed tab.
+            actions.append([this, id, action = move(action)] {
+                for (auto& view : m_views) if (view->view_id() == id) { action(*view); return; }
+            });
+        };
+        auto copy_url = [this](URL::URL const& url) { set_clipboard_text(MUST(String::from_byte_string(WebView::url_text_to_copy(url)))); };
+        auto open_link = [&](Web::HTML::PreparedNavigationDescriptor const& navigation) {
+            add("Open link"sv, [navigation](auto& view) { view.load(navigation); });
+            add("Open link in new tab"sv, [navigation](auto& view) { view.open_navigation_in_new_tab(navigation, Web::HTML::ActivateTab::No); });
+            add("Copy link"sv, [copy_url, url = navigation.url](auto&) { copy_url(url); });
+            add("Save link…"sv, [url = navigation.url](auto& view) { view.download_url(url, WebView::ViewImplementation::PromptForPath::Yes); });
+        };
+        if (request.link_navigation.has_value()) open_link(*request.link_navigation);
+        if (request.kind == WebView::ContextMenuKind::Image && request.navigation.has_value()) {
+            auto navigation = *request.navigation;
+            add("Open image"sv, [navigation](auto& view) { view.load(navigation); });
+            add("Open image in new tab"sv, [navigation](auto& view) { view.open_navigation_in_new_tab(navigation, Web::HTML::ActivateTab::No); });
+            add("Copy image address"sv, [copy_url, url = navigation.url](auto&) { copy_url(url); });
+            add("Save image…"sv, [url = navigation.url, mime = request.image_mime_type](auto& view) { view.download_url(url, WebView::ViewImplementation::PromptForPath::Yes, mime); });
+        }
+        if (request.kind == WebView::ContextMenuKind::Media && request.media.has_value()) {
+            auto const& media = *request.media;
+            using Action = WebView::ContextMenuMediaAction;
+            add(media.is_playing ? "Pause"sv : "Play"sv, [](auto& view) { view.do_context_menu_media_action(Action::TogglePlay); });
+            add(media.is_muted ? "Unmute"sv : "Mute"sv, [](auto& view) { view.do_context_menu_media_action(Action::ToggleMute); });
+            add(media.has_user_agent_controls ? "Hide controls"sv : "Show controls"sv, [](auto& view) { view.do_context_menu_media_action(Action::ToggleControls); });
+            add(media.is_looping ? "Stop looping"sv : "Loop"sv, [](auto& view) { view.do_context_menu_media_action(Action::ToggleLoop); });
+            if (request.navigation.has_value()) {
+                auto navigation = *request.navigation;
+                add("Open media in new tab"sv, [navigation](auto& view) { view.open_navigation_in_new_tab(navigation, Web::HTML::ActivateTab::No); });
+                add("Copy media address"sv, [copy_url, url = navigation.url](auto&) { copy_url(url); });
+                add("Save media…"sv, [url = navigation.url](auto& view) { view.download_url(url, WebView::ViewImplementation::PromptForPath::Yes); });
+            }
+        }
+        if (request.kind == WebView::ContextMenuKind::Page) {
+            if (!request.is_editable && !request.selected_text.has_value()) {
+                if (auto view = active_web_view(); view.has_value()) {
+                    if (view->can_navigate_back()) add("Back"sv, [](auto& view) { view.traverse_the_history_by_delta(-1); });
+                    if (view->can_navigate_forward()) add("Forward"sv, [](auto& view) { view.traverse_the_history_by_delta(1); });
+                }
+                add("Reload"sv, [](auto& view) { view.reload(); });
+            }
+            auto copy_selection = [this](NativeView& view, bool cut) {
+                auto weak = view.make_weak_ptr();
+                (cut ? view.cut_selected_text() : view.selected_text())->when_resolved([this, weak](ByteString const& value) {
+                    if (weak && !value.is_empty()) set_clipboard_text(MUST(String::from_byte_string(value)));
+                });
+            };
+            if (request.is_editable) add("Cut"sv, [copy_selection](auto& view) { copy_selection(view, true); });
+            if (request.is_editable || request.selected_text.has_value()) add("Copy"sv, [copy_selection](auto& view) { copy_selection(view, false); });
+            if (request.is_editable) { paste_index = labels.size(); add("Paste"sv, [](auto&) {}); }
+            add("Select all"sv, [](auto& view) { view.select_all(); });
+        }
+        if (labels.is_empty()) return;
+        show_choices("Page actions"sv, move(labels), [this, id, paste_index, actions = move(actions)](u32 index, StringView clipboard) {
+            if (index == paste_index) {
+                for (auto& view : m_views) if (view->view_id() == id) { view->paste_context_text(clipboard); return; }
+                return;
+            }
+            if (index < actions.size()) actions[index]();
+        }, paste_index);
+        if (m_download_menu) m_context_menu_view = id;
+    }
+    void cancel_context_menu(u64 id)
+    {
+        if (m_context_menu_view != id) return;
+        if (m_download_menu) oscar_ladybird_cancel_dialog(m_shell, m_download_menu);
+        m_download_menu = 0;
+        m_download_selected = {};
+        m_context_menu_view.clear();
+    }
+    void show_downloads()
+    {
+        if (m_download_menu) return;
+        auto view = active_web_view();
+        auto downloads = file_downloader().downloads_of_session(view.has_value() ? view->is_private() : WebView::IsPrivate::No);
+        if (downloads.is_empty()) { display_error_dialog("No downloads."sv); return; }
+        Vector<String> labels;
+        Vector<u64> ids;
+        // The native list has a bounded row count. Keep the newest entries.
+        for (size_t i = downloads.size(); i > 0 && labels.size() < 4096; --i) {
+            auto const& download = downloads[i - 1];
+            StringView status;
+            switch (download.status) {
+            case WebView::FileDownloader::DownloadStatus::InProgress: status = "Downloading"sv; break;
+            case WebView::FileDownloader::DownloadStatus::Paused: status = "Paused"sv; break;
+            case WebView::FileDownloader::DownloadStatus::Completed: status = "Saved"sv; break;
+            case WebView::FileDownloader::DownloadStatus::Canceled: status = "Canceled"sv; break;
+            case WebView::FileDownloader::DownloadStatus::Failed: status = "Failed"sv; break;
+            }
+            labels.append(MUST(String::formatted("{} — {}", download.destination.basename(), status)));
+            ids.append(download.id);
+        }
+        show_choices("Downloads"sv, move(labels), [this, ids = move(ids)](u32 index, StringView) {
+            if (index < ids.size()) show_download_actions(ids[index]);
+        });
+    }
+    void show_download_actions(u64 id)
+    {
+        auto download = file_downloader().download(id);
+        if (!download.has_value()) return;
+        using Status = WebView::FileDownloader::DownloadStatus;
+        Vector<String> labels;
+        Vector<u32> actions;
+        if (download->status == Status::InProgress && download->can_resume) { labels.append("Pause"_string); actions.append(0); }
+        if (download->status == Status::Paused && download->can_resume) { labels.append("Resume…"_string); actions.append(1); }
+        if (WebView::FileDownloader::status_is_active(download->status)) { labels.append("Cancel download"_string); actions.append(2); }
+        if (download->status == Status::Failed || download->status == Status::Canceled) { labels.append("Retry…"_string); actions.append(3); }
+        if (actions.is_empty()) return;
+        show_choices(download->destination.basename(), move(labels), [this, id, actions = move(actions)](u32 index, StringView) {
+            if (index >= actions.size()) return;
+            switch (actions[index]) {
+            case 0: file_downloader().pause_download(id); break;
+            case 1: choose_download_destination(id, false); break;
+            case 2: file_downloader().cancel_download(id); break;
+            case 3: choose_download_destination(id, true); break;
+            }
+        });
+    }
+    void choose_download_destination(u64 id, bool retry)
+    {
+        auto download = file_downloader().download(id);
+        if (!download.has_value()) return;
+        auto promise = ask_user_for_download_path(download->destination.basename());
+        promise->when_resolved([this, id, retry](ByteString const& selected) {
+            auto download = file_downloader().download(id);
+            LexicalPath destination(selected);
+            if (!download.has_value()) { WebView::NativeDownloads::cancel(destination); return; }
+            if (retry) {
+                auto url = download->url;
+                auto is_private = download->is_private;
+                file_downloader().download_file(is_private, url, move(destination));
+                return;
+            }
+            auto result = file_downloader().set_native_download_destination(id, destination);
+            if (result.is_error()) {
+                WebView::NativeDownloads::cancel(destination);
+                display_error_dialog("This download could not be resumed."sv);
+                return;
+            }
+            file_downloader().resume_download(id);
+        });
+    }
+    NativeView& add_tab(Optional<Ladybird::SessionTabId> restored = {})
     {
         auto view = NativeView::create(m_theme, { static_cast<int>(m_width), static_cast<int>(m_height) });
         auto& reference = *view;
+        reference.session_tab = restored;
         configure(reference);
         m_views.append(move(view));
         activate(reference.view_id());
@@ -259,6 +572,20 @@ private:
     void configure(NativeView& view)
     {
         auto id = view.view_id();
+        view.on_context_menu = [this, id](auto request) { show_context_menu(id, move(request)); };
+        if (view.is_private() == WebView::IsPrivate::No) {
+            if (!view.session_tab.has_value()) {
+                auto tab = m_sessions->tab_opened({ .window_id = m_session_window, .initial_url = URL::about_blank() });
+                if (tab.is_error()) warnln("Ladybird sessions: {}", tab.error());
+                else view.session_tab = tab.release_value();
+            }
+            view.on_session_history = [this, &view](auto const& history, auto const& url) {
+                if (view.session_tab.has_value()) m_sessions->update_tab_state({ *view.session_tab, history, url });
+            };
+            view.on_visit = [this](auto const& url, auto const& title, auto transition) { m_history->record_visit(url, title, UnixDateTime::now(), transition); };
+            view.on_visit_title = [this](auto const& url, auto const& title) { m_history->update_title(url, title); };
+            view.set_reports_session_history(true);
+        }
         view.on_cursor_change = [this, id](Gfx::Cursor const& cursor) {
             if (id != m_active) return;
             u32 native = 0;
@@ -358,12 +685,15 @@ private:
         view.on_url_change = [this](auto const&) { m_needs_chrome = true; };
         view.on_loading_state_change = [this](bool) { m_needs_chrome = true; };
         view.on_browser_history_traversal_complete = [this] { m_needs_chrome = true; };
-        view.on_top_level_navigation_commit = [this, id] { m_waiting_for_frame.set(id); if (id == m_active) invalidate(); m_needs_chrome = true; };
+        view.on_top_level_navigation_commit = [this, id] { cancel_context_menu(id); m_waiting_for_frame.set(id); if (id == m_active) invalidate(); m_needs_chrome = true; };
         view.on_activate_tab = [this, id] { activate(id); };
         view.on_close = [this, id] {
             Core::EventLoop::current().deferred_invoke([this, id] {
+                cancel_context_menu(id);
                 for (auto const& dialog : m_dialogs) if (dialog.view == id) oscar_ladybird_cancel_dialog(m_shell, dialog.id);
                 m_dialogs.remove_all_matching([id](auto const& dialog) { return dialog.view == id; });
+                for (auto const& view : m_views) if (view->view_id() == id && view->session_tab.has_value())
+                    if (auto result = m_sessions->tab_closed({ *view->session_tab, UnixDateTime::now() }); result.is_error()) warnln("Ladybird sessions: {}", result.error());
                 m_views.remove_first_matching([id](auto const& candidate) { return candidate->view_id() == id; });
                 m_waiting_for_frame.remove(id);
                 if (m_views.is_empty()) { m_closed = true; return; }
@@ -447,6 +777,8 @@ private:
     }
     void activate(u64 id)
     {
+        warnln("Ladybird menu trace: activate {} from {}", id, m_active);
+        if (m_active != id) cancel_context_menu(m_active);
         bool found = false;
         for (auto& view : m_views) {
             bool selected = view->view_id() == id;
@@ -456,6 +788,7 @@ private:
         }
         if (!found) return;
         m_active = id;
+        for (auto const& view : m_views) if (view->view_id() == id && view->session_tab.has_value()) m_sessions->active_tab_changed(*view->session_tab);
         if (auto view = active_web_view(); view.has_value()) update_input_method(*view);
         m_needs_chrome = true;
         m_needs_paint = true;
@@ -493,6 +826,16 @@ private:
     }
     void handle(OscarLadybirdEvent const& event)
     {
+        if (event.kind == OSCAR_LADYBIRD_DOWNLOADS) { show_downloads(); return; }
+        if (m_download_menu == event.tab && (event.kind == OSCAR_LADYBIRD_SELECT || event.kind == OSCAR_LADYBIRD_DIALOG)) {
+            warnln("Ladybird menu trace: result kind {} index {}", event.kind, event.code);
+            m_download_menu = 0;
+            auto selected = move(m_download_selected);
+            m_download_selected = {};
+            m_context_menu_view.clear();
+            if (event.kind == OSCAR_LADYBIRD_SELECT && selected) selected(event.code, event.flags & 2 ? text(event.text) : StringView {});
+            return;
+        }
         if (event.kind == OSCAR_LADYBIRD_DIALOG_SHOWN) {
             for (auto const& dialog : m_dialogs) if (dialog.id == event.tab && dialog.permission.has_value())
                 for (auto& view : m_views) if (view->view_id() == dialog.view) view->did_show_permission_prompt(*dialog.permission);
@@ -550,6 +893,7 @@ private:
             return;
         }
         if (event.kind == OSCAR_LADYBIRD_ACTIVATE) { activate(event.tab); return; }
+        if (event.kind == OSCAR_LADYBIRD_REOPEN_TAB) { reopen_closed_tab(); return; }
         if (event.kind == OSCAR_LADYBIRD_NEW_TAB) { add_tab().load_from_browser_ui(URL::about_blank()); return; }
         if (event.kind == OSCAR_LADYBIRD_VIEWPORT) {
             m_generation = event.generation; m_width = event.width; m_height = event.height;
@@ -570,7 +914,9 @@ private:
         case OSCAR_LADYBIRD_CLOSE_TAB:
             request_tab_close(event.tab);
             break;
-        case OSCAR_LADYBIRD_FOCUS: view.set_has_system_focus(event.flags != 0); break;
+        case OSCAR_LADYBIRD_FOCUS:
+            view.set_has_system_focus(event.flags != 0);
+            break;
         case OSCAR_LADYBIRD_KEY:
             view.enqueue_input_event(Web::KeyEvent { .type = event.flags == 2 ? Web::KeyEvent::Type::KeyUp : Web::KeyEvent::Type::KeyDown,
                 .key = key_code(event.code), .modifiers = modifiers(event.modifiers), .code_point = event.code < 0x110000 ? event.code : 0,
@@ -582,10 +928,19 @@ private:
             bool held = event.flags & 1;
             auto kind = held != m_primary ? (held ? Web::MouseEvent::Type::MouseDown : Web::MouseEvent::Type::MouseUp) : Web::MouseEvent::Type::MouseMove;
             auto button = held != m_primary ? Web::UIEvents::MouseButton::Primary : Web::UIEvents::MouseButton::None;
+            if (kind == Web::MouseEvent::Type::MouseDown) {
+                auto now = MonotonicTime::now();
+                auto distance = abs(static_cast<i64>(event.x) - m_click_position.x()) + abs(static_cast<i64>(event.y) - m_click_position.y());
+                if (m_click_view == view.view_id() && m_click_time.has_value() && (now - *m_click_time).to_milliseconds() < 500 && distance < 8 && m_click_count < NumericLimits<int>::max()) ++m_click_count;
+                else m_click_count = 1;
+                m_click_view = view.view_id();
+                m_click_time = now;
+                m_click_position = { event.x, event.y };
+            }
             m_primary = held;
             view.enqueue_input_event(Web::MouseEvent { .type = kind, .position = { event.x, event.y }, .screen_position = { event.x, event.y },
                 .button = button, .buttons = held ? Web::UIEvents::MouseButton::Primary : Web::UIEvents::MouseButton::None,
-                .modifiers = modifiers(event.modifiers), .click_count = button != Web::UIEvents::MouseButton::None ? 1 : 0 });
+                .modifiers = modifiers(event.modifiers), .click_count = m_click_count });
             break;
         }
         case OSCAR_LADYBIRD_WHEEL: {
@@ -595,6 +950,7 @@ private:
             break;
         }
         case OSCAR_LADYBIRD_SECONDARY:
+            m_click_time.clear();
             for (auto kind : { Web::MouseEvent::Type::MouseDown, Web::MouseEvent::Type::MouseUp })
                 view.enqueue_input_event(Web::MouseEvent { .type = kind, .position = { event.x, event.y }, .screen_position = { event.x, event.y },
                     .button = Web::UIEvents::MouseButton::Secondary, .buttons = kind == Web::MouseEvent::Type::MouseDown ? Web::UIEvents::MouseButton::Secondary : Web::UIEvents::MouseButton::None,
@@ -618,6 +974,9 @@ private:
     Vector<char*> m_argv;
     Vector<StringView> m_argument_views;
     Core::AnonymousBuffer m_theme;
+    OwnPtr<Ladybird::SessionStore> m_sessions;
+    OwnPtr<WebView::HistoryStore> m_history;
+    Ladybird::SessionWindowId m_session_window { 0 };
     Vector<NonnullOwnPtr<NativeView>> m_views;
     Vector<Dialog> m_dialogs;
     HashTable<u64> m_waiting_for_frame;
@@ -625,11 +984,18 @@ private:
     size_t m_window_close_index { 0 };
     bool m_window_closing { false };
     u64 m_dialog_serial { 0 };
+    u64 m_download_menu { 0 };
+    Optional<u64> m_context_menu_view;
+    Function<void(u32, StringView)> m_download_selected;
     u64 m_clipboard_serial { 0 };
     Function<void(StringView)> m_clipboard_callback;
     u64 m_active { 0 }, m_generation;
     u32 m_width, m_height;
-    bool m_closed { false }, m_needs_chrome { true }, m_needs_paint { false }, m_primary { false };
+    bool m_closed { false }, m_needs_chrome { true }, m_needs_paint { false }, m_primary { false }, m_platform_failed { false };
+    Optional<MonotonicTime> m_click_time;
+    Gfx::IntPoint m_click_position;
+    u64 m_click_view { 0 };
+    int m_click_count { 0 };
 };
 }
 

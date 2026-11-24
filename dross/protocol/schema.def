@@ -214,6 +214,8 @@ ORDINAL FILES REMOVE_DIRECTORY 15
 ORDINAL FILES SET_TIMES 16
 # Atomically create a directory: permission bits u32 LE followed by its path.
 ORDINAL FILES CREATE_DIRECTORY_MODE 17
+# Mounted volume space for an existing path: total bytes, free bytes (u64 LE).
+ORDINAL FILES SPACE 18
 # The desktop's settings (desktop/settingsd/PROTOCOL.md): its own framing, so no ordinals here.
 PROTOCOL SETTINGS 0x54544553 1
 # The read-only resource service (desktop/resources): `RSRC`.

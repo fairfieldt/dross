@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn ladybird_install_resources(memory: u32) -> i32;
     fn ladybird_browser_main(window: *mut std::ffi::c_void, initial_url: *const std::ffi::c_char) -> i32;
     fn ladybird_browser_open_file(raw: u32, url: *const std::ffi::c_char) -> i32;
+    fn ladybird_destroy_event_loop();
 }
 
 fn run(mut boot: dross_rt::bootstrap::Bootstrap) {
@@ -72,6 +73,11 @@ fn main() {
     ladybird_native_core::link();
     let boot = dross_host::take_bootstrap().expect("browser bootstrap");
     std::thread::Builder::new().name("Ladybird Web".into()).stack_size(16 * 1024 * 1024)
-        .spawn(move || run(boot)).unwrap().join().unwrap();
-    dross_c_runtime::finish();
+        .spawn(move || {
+            run(boot);
+            // C++ singleton teardown may unregister native timers and notifiers.
+            // Keep it on their event-loop thread, before that thread exits.
+            dross_c_runtime::finish();
+            unsafe { ladybird_destroy_event_loop() };
+        }).unwrap().join().unwrap();
 }

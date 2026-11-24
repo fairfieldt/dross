@@ -21,11 +21,15 @@ wait until the complete browser passes on all three architectures.
 | Compositor | All three: original service, native control/client connections, contexts, bundled fonts, EOF and restart | `results/ladybird/full-native/compositor-resource-vm-*` |
 | RequestServer | All three: original HTTP streaming, 256 KiB body, verified HTTPS from read-only CA Memory, rejection of wrong roots, EOF and restart | `results/ladybird/full-native/requestserver-vm-*` |
 | MediaServer, AudioServer and VideoDecoderServer | All three: original WAV decoding, shared-ring PCM playback, native capture/revocation, VP9 pixels and worker restart | `results/ladybird/full-native/media-acceptance.json` |
-| WebRTC | ARM64 and RV64: native multicast, two real peers exchanging text and 64 KiB binary over ICE/DTLS/SCTP, EOF and restart; x86 listener-close regression is being corrected | `results/ladybird/full-native/webrtc-vm-*` |
+| WebRTC | All three: native multicast, two real peers exchanging text and 64 KiB binary over ICE/DTLS/SCTP, EOF and restart, immediate listener close/rebind with surviving accepted streams | `results/ladybird/full-native/webrtc-vm-*-close` |
+| Persistent HTTP cache | All three: original disk cache survives worker restart and serves the same 256 KiB response after origin shutdown | `results/ladybird/full-native/requestserver-vm-*-cache*` |
+| Session storage | All three: original schema migrations, history snapshots, pinned and closed tabs, disk reopen, crash recovery and clean exit | `results/ladybird/full-native/session-acceptance.json` |
+| Download adapter | All three: bounded copy to the selected File, exact bytes, cancellation and private staging | `results/ladybird/full-native/download-final-acceptance.json` |
 | Skia, ICU, image/media/TLS libraries | All three: software rendering, text, codec fixtures and protocol primitives | `results/ladybird/continuation/`, `results/ladybird/full-native/protocol-probe-vm-*` |
 | Large native thread stacks | All three: demand-paged 64 MiB stacks, 32 MiB live recursion and repeated teardown | `results/ladybird/full-native/large-stack-vm-*` |
-| Original Web engine | x86_64: HTML, DOM, CSS, JavaScript, layout and exact pixels rasterized by a separate Compositor process | `results/ladybird-oscar-web-20261123/application-vm-classic-script` |
-| Interactive frontend | x86_64: HTTP rendering, real pointer/keyboard DOM events, back/forward and native resize pass; shutdown and full restart acceptance remain pending | `results/ladybird/full-native/browser-ui-vm-x86-dns-font-ipc` |
+| Original Web engine | All three: HTML, DOM, CSS, JavaScript, layout and exact pixels rasterized by a separate Compositor process | `results/ladybird/full-native/browser-ui-vm-*-menus-save/vm/serial.log` |
+| Interactive frontend | All three: HTTP/HTTPS, pointer/keyboard DOM events, back/forward, tabs, resize, dialogs, selected-file confinement/reload, Unicode upload, exact HTTPS download, ordinary launcher activation and clean restart. Context-menu acceptance remains pending | Same browser logs; these runs fail at the later context-menu tab check |
+| Font selection | All three: original FontService and SharedFontProvider, Japanese/Han fallback, CSS family/style matching, missing glyphs and Compositor restart | `results/ladybird/full-native/font-native-validation.json` |
 
 RV64 has a genuine Flap portable interpreter and a target-sized guarded heap;
 it does not claim a JIT. Differential execution covers 15,387 JavaScript cases
@@ -41,14 +45,17 @@ adapters and generated copies live separately under this task's `target/`.
 
 `build.py --arch ARCH` coordinates the complete source graph and records commands,
 hashes and logs in the primary checkout's `results/ladybird/builds/`. This build
-entry point is being integrated alongside the remaining browser services; it has
-not yet passed a clean complete build. Detailed builders remain alongside their
-components for diagnosis.
+entry point has completed every x86_64 build step and verified all nine ELFs.
+Final acceptance requires a stable source tree throughout each complete build;
+those passes remain pending. Detailed builders remain alongside their components
+for diagnosis.
 
 The full browser fixture is `vm/test.py --arch ARCH --out RESULTS`. It launches
 the actual browser and helper ELFs, production Oscar session/windowd, an isolated
 profile filesystem and real seat input. It checks HTML/CSS pixels, JavaScript
-pointer and keyboard handling, navigation/history, resize, shutdown and restart.
+pointer and keyboard handling, navigation/history, resize, shutdown and restart,
+selected-file confinement and reload, dialogs, upload and saved download bytes,
+native context menus and ordinary launcher use.
 The final runner requires all eight helper executables. Its acceptance result is
 still pending. The original C++ graph compiles on all three architectures;
 final browser links and interactive acceptance must also pass on each.
@@ -68,8 +75,14 @@ a fresh playback service view; microphone access requires an existing explicit
 grant. No helper obtains ambient filesystem or device authority.
 
 Resources are a deterministic read-only bundle made from authenticated upstream
-`Base/res` and Oscar's existing desktop fonts and licenses. Original resource URIs
-are retained for fonts and CSS. Profile paths resolve within the browser's private
+`Base/res` and the explicit `resources/fonts.json` inventory. Both browser and VM
+launcher packs use the same resolver; pinned Japanese and Simplified Chinese
+fonts are downloaded only into `target/fonts`, and optional source-directory
+files cannot change the bundle. Bundled fonts retain their licenses. Native
+font matching uses their glyph maps and upstream CSS style matching, with
+Japanese/Han and missing-glyph checks through the real FontService on all three
+architectures in `results/ladybird/full-native/font-native-validation.json`. Original resource URIs are retained
+for fonts and CSS. Profile paths resolve within the browser's private
 delegated Directory. The catalog lists Ladybird and all eight native helpers; the
 launcher supplies its private profile, resources and selected-file capabilities.
 

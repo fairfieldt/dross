@@ -158,6 +158,14 @@ pub struct Entry {
     pub inode: u64,
 }
 
+/// Current capacity of the mounted volume containing a delegated path.
+/// Free space is shared by the volume's writers, not reserved for this caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
 /// The result after a reply's status, and what it attached.
 fn result(mut message: Message) -> Result<(Vec<u8>, Option<OwnedHandle>), FileError> {
     let body = message.bytes().get(36..).ok_or(FileError::Failed)?;
@@ -336,6 +344,15 @@ impl Directory {
                 .call(directory_ops::INFO, &[path.as_bytes()], deadline)?
                 .0,
         )
+    }
+
+    pub fn space(&mut self, path: &str, deadline: Deadline) -> Result<Space, FileError> {
+        let (bytes, handle) = self.call(super::schema::FILES_SPACE, &[path.as_bytes()], deadline)?;
+        if bytes.len() != 16 || handle.is_some() { return Err(FileError::Failed); }
+        let total_bytes = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let free_bytes = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        if free_bytes > total_bytes { return Err(FileError::Failed); }
+        Ok(Space { total_bytes, free_bytes })
     }
 
     pub fn read_link(&mut self, path: &str, deadline: Deadline) -> Result<Vec<u8>, FileError> {

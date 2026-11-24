@@ -1,5 +1,26 @@
 use super::*;
 use oscar_desktop::protocol::Mods;
+
+#[test]
+fn external_titles_fit_the_window_protocol() {
+    use oscar_desktop::protocol::{Message, Packet};
+    for title in [format!("data:text/html,{}", "x".repeat(4096)), "Page\nline\tname\0".into(), "\r\n".into()] {
+        assert!(Packet::new(1, 1, Message::SetTitle(title.clone())).encode().is_err());
+        let shown = window_title(&title);
+        assert!(!shown.is_empty());
+        assert!(Packet::new(1, 1, Message::SetTitle(shown)).encode().is_ok());
+    }
+    assert_eq!(window_title("Page\nline\tname\0"), "Page line name ");
+}
+
+#[test]
+fn native_title_limit_preserves_whole_graphemes() {
+    let family = format!("{}👩‍👩‍👧‍👦tail", "x".repeat(250));
+    assert_eq!(window_title(&family), "x".repeat(250));
+    let combining = "a\u{301}".repeat(100);
+    assert_eq!(window_title(&combining), "a\u{301}".repeat(85));
+    assert_eq!(window_title("短いタイトル 🐦"), "短いタイトル 🐦");
+}
 fn shell() -> Shell {
     let font = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),

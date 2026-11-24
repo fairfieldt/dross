@@ -6,17 +6,20 @@
 #include <LibRequests/RequestClient.h>
 #include <LibRequests/RequestControlClient.h>
 #include <LibURL/Parser.h>
+#include <LibURL/Site.h>
 #include <stdio.h>
 #include <unistd.h>
 struct Session {
     AK_ALLOC_WITH_KMALLOC;
     Core::EventLoop loop;
+    bool persistent_cache { false };
     RefPtr<Requests::RequestControlClient> control;
     RefPtr<Requests::RequestClient> client;
 };
-extern "C" void* ladybird_request_probe_open(u32 handle)
+extern "C" void* ladybird_request_probe_open(u32 handle, bool persistent_cache)
 {
     auto session = make<Session>();
+    session->persistent_cache = persistent_cache;
     auto transport = IPC::Transport::adopt_fd(static_cast<int>(handle));
     if (transport.is_error())
         return nullptr;
@@ -28,7 +31,7 @@ extern "C" void* ladybird_request_probe_open(u32 handle)
         [](auto, auto&, auto&, auto, auto&, auto&) { };
     session->control->async_set_use_system_dns();
     auto created = session->control->try_connect_new_client(
-        RequestServer::IsPrivate::Yes, RequestServer::SiteBinding::Unrestricted);
+        persistent_cache ? RequestServer::IsPrivate::No : RequestServer::IsPrivate::Yes, RequestServer::SiteBinding::Unrestricted);
     if (created.is_error())
         return nullptr;
     auto response = created.release_value();
@@ -48,8 +51,17 @@ extern "C" int ladybird_request_probe_fetch(void* opaque, u16 port, bool tls,
         "{}://fixture.test:{}/stream", tls ? "https" : "http", port)));
     if (!url.has_value())
         return 1;
+    Optional<HTTP::NetworkIsolationKey> key;
+    if (session.persistent_cache) {
+        auto site = URL::Site::serialize_for_partitioning(url->origin());
+        VERIFY(site.has_value());
+        key = HTTP::NetworkIsolationKey { *site, *site };
+    }
     auto request = session.client->start_request(
-        "GET", *url, HTTP::Cookie::SameSiteContext::same_site());
+        "GET", *url, HTTP::Cookie::SameSiteContext::same_site(), {}, {},
+        HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes,
+        Requests::RequestClient::TransferLease::No, {},
+        Requests::RequestClient::CacheMissNotification::No, 0, move(key));
     if (!request)
         return 2;
     bool done = false;

@@ -5,18 +5,20 @@ use oscar_desktop::protocol::Message;
 use oscar_desktop_native::window::Event as WindowEvent;
 use oscar_browser_shell::page_control::{Answer, PageControl, Prompt};
 
-struct DialogRequest { id: u64, origin: String, prompt: Prompt }
-struct Dialog { id: u64, control: PageControl }
+struct DialogRequest { id: u64, origin: String, prompt: Prompt, clipboard_index: Option<u32> }
+struct Dialog { id: u64, control: PageControl, clipboard_index: Option<u32> }
 
 pub struct Bridge {
     shell: Shell,
     window: BrowserWindow,
     delivered: Option<OwnedEvent>,
     in_flight: Option<(u64, u64)>,
+    late_frame_reads: usize,
     clipboard_pending: Option<(u64, bool, u64)>,
     clipboard_poisoned: bool,
     font: Arc<[u8]>,
     dialog: Option<Dialog>,
+    menu_answer: Option<OwnedEvent>,
     dialogs: VecDeque<DialogRequest>,
     picker: Option<oscar_file_chooser::client::Picker>,
     picking: Option<(u64, bool)>,
@@ -29,12 +31,14 @@ pub struct Bridge {
 impl Bridge {
     fn has_dialog(&self, id: u64) -> bool {
         self.dialog.as_ref().is_some_and(|dialog| dialog.id == id)
+            || self.menu_answer.as_ref().is_some_and(|answer| answer.event.tab == id)
             || self.dialogs.iter().any(|dialog| dialog.id == id)
             || self.picking.is_some_and(|(request, _)| request == id)
             || self.picked.as_ref().is_some_and(|(request, _)| *request == id)
     }
     fn pump_dialog(&mut self) -> Result<(), i32> {
         if let (Some((id, cancelled)), Some(picker)) = (self.picking, &mut self.picker) {
+            if cancelled { let _ = picker.cancel(); }
             if let Some(answer) = picker.answer(0) {
                 self.picking = None;
                 if !cancelled {
@@ -48,12 +52,12 @@ impl Bridge {
                 }
             }
         }
-        if self.dialog.is_none() {
+        if self.dialog.is_none() && self.menu_answer.is_none() {
             if let Some(request) = self.dialogs.pop_front() {
                 let channel = self.window.modal_connection().map_err(|_| PLATFORM)?;
                 let control = PageControl::open(channel, &request.origin, &request.prompt, &[self.font.clone()]).map_err(|_| PLATFORM)?;
                 self.shell.enqueue(OwnedEvent::new(35, request.id))?;
-                self.dialog = Some(Dialog { id: request.id, control });
+                self.dialog = Some(Dialog { id: request.id, control, clipboard_index: request.clipboard_index });
             }
         }
         let answer = match &mut self.dialog {
@@ -61,16 +65,28 @@ impl Bridge {
             None => None,
         };
         if let Some(answer) = answer {
-            let dialog = self.dialog.take().unwrap();
+            let mut dialog = self.dialog.take().unwrap();
             let mut event = OwnedEvent::new(30, dialog.id);
+            let mut menu = false;
             match answer {
                 Answer::Confirm(value) => { event.event.flags = 1; event.text = value.unwrap_or_default(); }
                 Answer::Color([r, g, b]) => { event.event.kind = 32; event.event.flags = 1; event.event.code = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b); }
                 Answer::Select(selected) => { event.event.kind = 33; if let Some(id) = selected.first() { event.event.flags = 1; event.event.code = *id as u32; } }
+                Answer::Menu(index) => {
+                    event.event.kind = 33; event.event.flags = 1; event.event.code = index as u32; menu = true;
+                    if dialog.clipboard_index == Some(index as u32) {
+                        if let Some(text) = dialog.control.selected_action_clipboard().map_err(|_| PLATFORM)? {
+                            event.event.flags |= 2;
+                            event.text = text;
+                        }
+                    }
+                }
                 Answer::Dismiss => {}
                 _ => return Err(PLATFORM),
             }
-            self.shell.enqueue(event)?;
+            // Copy/paste and another picker require the parent's actual native
+            // focus. Closing the modal restores it asynchronously in windowd.
+            if menu { self.menu_answer = Some(event); } else { self.shell.enqueue(event)?; }
         }
         Ok(())
     }
@@ -130,25 +146,35 @@ impl Bridge {
         self.apply(effects)
     }
     fn flush(&mut self) -> Result<(), i32> {
-        if let Some((generation, start)) = self.in_flight {
+        if let Some((generation, _)) = self.in_flight {
             if self.window.can_present() {
                 let mut done = OwnedEvent::new(3, 0);
                 done.event.generation = generation;
                 self.shell.enqueue(done)?;
                 self.in_flight = None;
-            } else if sys::clock().saturating_sub(start) > 3_000_000_000 {
-                return Err(PLATFORM);
+                self.late_frame_reads = 0;
             }
         }
         if self.shell.redraw && self.window.can_present() {
-            self.shell.compose()?;
+            self.shell.compose().inspect_err(|code| println!("Ladybird window: compose failed {code}"))?;
             if self
                 .window
                 .present_xrgb(self.shell.width, self.shell.height, &self.shell.pixels)
-                .map_err(|_| PLATFORM)?
+                .map_err(|error| { println!("Ladybird window: present failed {error:?}"); PLATFORM })?
             {
                 self.shell.redraw = false;
                 self.in_flight = Some((self.shell.generation, sys::clock()));
+                self.late_frame_reads = 0;
+            }
+        }
+        Ok(())
+    }
+    fn check_frame_deadline(&self) -> Result<(), i32> {
+        if let Some((generation, start)) = self.in_flight {
+            let elapsed = sys::clock().saturating_sub(start);
+            if elapsed > 3_000_000_000 {
+                println!("Ladybird window: frame acknowledgement deadline, generation {generation}, elapsed {elapsed} ns");
+                return Err(PLATFORM);
             }
         }
         Ok(())
@@ -156,7 +182,7 @@ impl Bridge {
     fn poll(&mut self, timeout_ms: u32) -> Result<Option<EngineEvent>, i32> {
         let deadline = sys::after_ms(u64::from(timeout_ms.min(1000)));
         loop {
-            self.pump_dialog()?;
+            self.pump_dialog().inspect_err(|code| println!("Ladybird window: dialog poll failed {code}"))?;
             if self.page_clipboard.is_some_and(|(_, _, _, until)| sys::clock() >= until) {
                 let (id, _, _, _) = self.page_clipboard.take().unwrap();
                 self.clipboard_poisoned = true;
@@ -170,8 +196,8 @@ impl Bridge {
                 self.clipboard_poisoned = true;
                 self.event(Event::Clipboard(Err("Clipboard unavailable")))?;
             }
-            let effects = self.shell.chrome.tick(sys::clock()).map_err(|_| PLATFORM)?;
-            self.apply(effects)?;
+            let effects = self.shell.chrome.tick(sys::clock()).map_err(|error| { println!("Ladybird window: chrome tick failed {error:?}"); PLATFORM })?;
+            self.apply(effects).inspect_err(|code| println!("Ladybird window: tick effects failed {code}"))?;
             self.flush()?;
             self.delivered = self.shell.events.pop_front();
             if let Some(value) = self.delivered.as_mut() {
@@ -182,9 +208,28 @@ impl Bridge {
                 return Ok(Some(value.event));
             }
             let wake = deadline.min(self.shell.chrome.next_timer().unwrap_or(deadline));
-            match self.window.poll(wake) {
-                Err(Error::TimedOut | Error::ShouldWait) => return Ok(None),
-                Err(_) => return Err(PLATFORM),
+            let received = self.window.poll(wake);
+            if received.is_ok() && !self.window.can_present()
+                && self.in_flight.is_some_and(|(_, start)| sys::clock().saturating_sub(start) > 3_000_000_000)
+            {
+                // Every ACK already delivered when the deadline was observed
+                // fits within one kernel queue. Continuous input must not keep
+                // a server that never acknowledges alive indefinitely.
+                self.late_frame_reads += 1;
+                if self.late_frame_reads >= dross_rt::abi::CHANNEL_DEPTH {
+                    self.check_frame_deadline()?;
+                }
+            }
+            match received {
+                Err(Error::TimedOut | Error::ShouldWait) => {
+                    // Engine work can delay polling while FrameDone is already
+                    // queued. Judge the deadline only after all earlier Oscar
+                    // messages have been routed, never before reading its ACK.
+                    // Regression: results/ladybird/full-native/shell-queued-ack-before.
+                    self.check_frame_deadline()?;
+                    return Ok(None);
+                },
+                Err(error) => { println!("Ladybird window: receive failed {error:?}"); return Err(PLATFORM); }
                 Ok(None) => {}
                 Ok(Some(WindowEvent::Close)) => self.shell.enqueue(OwnedEvent::new(2, 0))?,
                 Ok(Some(
@@ -202,6 +247,19 @@ impl Bridge {
                         if let Some((_, _, valid, _)) = &mut self.page_clipboard { *valid = false; }
                     }
                     self.event(Event::Focus(focused))?;
+                    if focused { if let Some(answer) = self.menu_answer.take() { self.shell.enqueue(answer)?; } }
+                }
+                Ok(Some(WindowEvent::Input(Input::Key { logical: Key::Function(4), state, mods, .. })))
+                    if mods.has(oscar_desktop::protocol::Mods::ALT) => {
+                    if state == KeyState::Press { self.shell.enqueue(OwnedEvent::new(2, 0))?; }
+                }
+                Ok(Some(WindowEvent::Input(Input::Key { logical: Key::Character('t' | 'T'), state, mods, .. })))
+                    if mods.shortcut() && mods.has(oscar_desktop::protocol::Mods::SHIFT) && !mods.has(oscar_desktop::protocol::Mods::ALT) => {
+                    if state == KeyState::Press { self.shell.enqueue(OwnedEvent::new(17, 0))?; }
+                }
+                Ok(Some(WindowEvent::Input(Input::Key { logical: Key::Character('j' | 'J'), state, mods, .. })))
+                    if mods.shortcut() && !mods.has(oscar_desktop::protocol::Mods::ALT) => {
+                    if state == KeyState::Press { self.shell.enqueue(OwnedEvent::new(18, 0))?; }
                 }
                 Ok(Some(WindowEvent::Input(input))) => self.event(Event::Input(input))?,
                 Ok(Some(WindowEvent::Text(text))) => self.event(Event::Text(text))?,
@@ -283,10 +341,12 @@ pub unsafe extern "C" fn oscar_ladybird_open(
         window,
         delivered: None,
         in_flight: None,
+        late_frame_reads: 0,
         clipboard_pending: None,
         clipboard_poisoned: false,
         font: Arc::from(unsafe { bytes(font) }.unwrap()),
         dialog: None,
+        menu_answer: None,
         dialogs: VecDeque::new(),
         picker: None,
         picking: None,
@@ -382,7 +442,7 @@ pub unsafe extern "C" fn oscar_ladybird_tabs(
         }
         bridge
             .window
-            .set_title(&values.iter().find(|tab| tab.id.0 == active).unwrap().title)
+            .set_title(&window_title(&values.iter().find(|tab| tab.id.0 == active).unwrap().title))
             .map_err(|_| PLATFORM)
     })())
 }
@@ -434,7 +494,7 @@ pub unsafe extern "C" fn oscar_ladybird_dialog(
             3 => Prompt::Prompt { message, value: unsafe { string(value)? } },
             _ => return Err(INVALID),
         };
-        bridge.dialogs.push_back(DialogRequest { id, origin: unsafe { string(origin)? }, prompt });
+        bridge.dialogs.push_back(DialogRequest { id, origin: unsafe { string(origin)? }, prompt, clipboard_index: None });
         bridge.pump_dialog()
     })())
 }
@@ -443,6 +503,7 @@ pub unsafe extern "C" fn oscar_ladybird_dialog(
 pub unsafe extern "C" fn oscar_ladybird_cancel_dialog(bridge: *mut Bridge, id: u64) -> i32 {
     let Some(bridge) = (unsafe { bridge.as_mut() }) else { return INVALID; };
     if bridge.dialog.as_ref().is_some_and(|dialog| dialog.id == id) { bridge.dialog = None; }
+    if bridge.menu_answer.as_ref().is_some_and(|answer| answer.event.tab == id) { bridge.menu_answer = None; }
     bridge.dialogs.retain(|dialog| dialog.id != id);
     if let Some((request, cancelled)) = &mut bridge.picking { if *request == id { *cancelled = true; } }
     if bridge.picked.as_ref().is_some_and(|(request, _)| *request == id) { bridge.picked = None; }
@@ -587,7 +648,7 @@ pub unsafe extern "C" fn oscar_ladybird_color(bridge: *mut Bridge, id: u64, orig
     status((|| {
         if id == 0 || origin.len > 65536 || bridge.has_dialog(id) { return Err(INVALID); }
         if bridge.dialogs.len() >= 32 { return Err(OVERFLOW); }
-        bridge.dialogs.push_back(DialogRequest { id, origin: unsafe { string(origin)? }, prompt: Prompt::Color { current: Some([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]) } });
+        bridge.dialogs.push_back(DialogRequest { id, origin: unsafe { string(origin)? }, prompt: Prompt::Color { current: Some([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]) }, clipboard_index: None });
         bridge.pump_dialog()
     })())
 }
@@ -608,7 +669,26 @@ pub unsafe extern "C" fn oscar_ladybird_select(bridge: *mut Bridge, id: u64, ori
                 label: unsafe { string(choice.label)? }, group: if choice.group.len == 0 { None } else { Some(unsafe { string(choice.group)? }) }, disabled: choice.flags & 2 != 0 });
             if choice.flags & 1 != 0 { selected.push(choice.id as usize); }
         } }
-        bridge.dialogs.push_back(DialogRequest { id, origin: unsafe { string(origin)? }, prompt: Prompt::Select { choices: values, selected, multiple: false } });
+        bridge.dialogs.push_back(DialogRequest { id, origin: unsafe { string(origin)? }, prompt: Prompt::Select { choices: values, selected, multiple: false }, clipboard_index: None });
+        bridge.pump_dialog()
+    })())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oscar_ladybird_menu(bridge: *mut Bridge, id: u64, title: Bytes, labels: *const Bytes, count: usize, clipboard_index: u32) -> i32 {
+    let Some(bridge) = (unsafe { bridge.as_mut() }) else { return INVALID; };
+    status((|| {
+        if id == 0 || title.len > 65536 || count == 0 || count > 4096 || labels.is_null() || bridge.has_dialog(id) { return Err(INVALID); }
+        if clipboard_index != u32::MAX && clipboard_index as usize >= count { return Err(INVALID); }
+        if bridge.dialogs.len() >= 32 { return Err(OVERFLOW); }
+        let mut items = Vec::new();
+        let mut total = 0usize;
+        for label in unsafe { std::slice::from_raw_parts(labels, count) } {
+            total = total.checked_add(label.len).ok_or(INVALID)?;
+            if total > 1024 * 1024 { return Err(INVALID); }
+            items.push(if label.len == 0 { None } else { Some((unsafe { string(*label)? }, true)) });
+        }
+        bridge.dialogs.push_back(DialogRequest { id, origin: unsafe { string(title)? }, prompt: Prompt::Menu { items }, clipboard_index: (clipboard_index != u32::MAX).then_some(clipboard_index) });
         bridge.pump_dialog()
     })())
 }

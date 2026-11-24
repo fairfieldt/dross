@@ -716,6 +716,21 @@ impl Objects {
                 info.extend_from_slice(path.as_bytes());
                 done(mount_op(&info, readonly, mapped)?)
             }
+            schema::FILES_SPACE => {
+                // Resolve under the pinned root before revealing metadata. The
+                // service owns one mounted volume; capacity grants no access
+                // to any other directory or file on that volume.
+                let (_, mode) = self.directories[at].resolve(request)?;
+                mode.ok_or(code::NOT_FOUND)?;
+                let mut stats = [0u64; 5];
+                super::check(unsafe { lwext4::oscar_statfs(stats.as_mut_ptr()) }).map_err(wire_code)?;
+                let total = stats[0].checked_mul(stats[4]).ok_or(code::LIMIT)?;
+                let free = stats[1].checked_mul(stats[4]).ok_or(code::LIMIT)?;
+                if stats[4] == 0 || free > total { return Err(code::FAILED); }
+                let mut bytes = total.to_le_bytes().to_vec();
+                bytes.extend_from_slice(&free.to_le_bytes());
+                done(bytes)
+            }
             directory_ops::CREATE_DIRECTORY | schema::FILES_CREATE_DIRECTORY_MODE => {
                 let dir = &self.directories[at];
                 dir.require_writable()?;
@@ -1130,6 +1145,7 @@ impl Objects {
                                 | directory_ops::SYNC
                                 | schema::FILES_LINK_INFO
                                 | schema::FILES_READ_LINK
+                                | schema::FILES_SPACE
                         ) {
                             changed();
                         }

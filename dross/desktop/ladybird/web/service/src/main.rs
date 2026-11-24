@@ -10,6 +10,7 @@ use std::ffi::CString;
 unsafe extern "C" {
     fn ladybird_webcontent_main(argc: i32, argv: *mut *mut std::ffi::c_char) -> i32;
     fn ladybird_install_resources(memory: u32) -> i32;
+    fn ladybird_destroy_event_loop();
 }
 
 fn main() {
@@ -29,8 +30,10 @@ fn main() {
         .spawn(move || {
             assert_eq!(unsafe { ladybird_install_resources(resources.0) }, 0);
             let mut arguments: Vec<_> = strings.iter().map(|arg| arg.as_ptr().cast_mut()).collect();
-            unsafe { ladybird_webcontent_main(arguments.len() as i32, arguments.as_mut_ptr()) }
+            let result = unsafe { ladybird_webcontent_main(arguments.len() as i32, arguments.as_mut_ptr()) };
+            dross_c_runtime::finish();
+            unsafe { ladybird_destroy_event_loop() };
+            result
         }).expect("WebContent thread").join().expect("WebContent terminated");
-    dross_c_runtime::finish();
     std::process::exit(result);
 }

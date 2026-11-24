@@ -1,6 +1,10 @@
 //! End-to-end browser acceptance through real Oscar windows and seat input.
 #[path = "../network.rs"]
 mod network;
+mod local_file;
+mod picker;
+mod launcher;
+mod interactions;
 use dross_rt::{
     abi::rights,
     bootstrap::Bootstrap,
@@ -90,6 +94,21 @@ fn wait_color(at: u64, process: &Process, color: u32, minimum: usize) -> Region 
     }
 }
 
+fn wait_blank(at: u64, process: &Process) {
+    let deadline = sys::after_ms(30_000);
+    loop {
+        // A partially painted previous page can contain both white pixels and
+        // its old controls. Wait for the old page to disappear before the next
+        // history or tab shortcut, so it cannot satisfy the following check.
+        let white = region(at, 0xffffff);
+        let button = region(at, 0xcc4422);
+        if white.count >= 350_000 && button.count == 0 { return; }
+        assert!(process.wait_until(Deadline::IMMEDIATE).is_err(), "browser exited before blank page");
+        assert!(sys::clock() < deadline, "blank page missing: {white:?}, old button: {button:?}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn main() {
     dross_c_runtime::link();
     let mut boot = dross_host::take_bootstrap().expect("native VM bootstrap");
@@ -120,6 +139,10 @@ fn main() {
     let (control, lifetime) = Channel::pair().unwrap();
     let (window, client) = Channel::pair().unwrap();
     let (window_again, client_again) = Channel::pair().unwrap();
+    let (window_local, client_local) = Channel::pair().unwrap();
+    let (window_picker, client_picker) = Channel::pair().unwrap();
+    let (launcher_window, launcher_server) = Channel::pair().unwrap();
+    let (window_interactions, client_interactions) = Channel::pair().unwrap();
     let mut session_boot = Message::try_from_bytes(format!(
         "program ladybird-vm-session\napp none\nwidth {WIDTH}\nheight {HEIGHT}\nstride {STRIDE}\noffset {OFFSET}\nformat bgr\nboot-epoch {epoch}\n").as_bytes()).unwrap();
     grant(&mut session_boot, "display", display.try_duplicate(rights::ALL).unwrap().into_untyped());
@@ -127,6 +150,10 @@ fn main() {
     grant(&mut session_boot, "shutdown", lifetime.into_untyped());
     grant(&mut session_boot, "client/ladybird", client.into_untyped());
     grant(&mut session_boot, "client/ladybird-again", client_again.into_untyped());
+    grant(&mut session_boot, "client/ladybird-local", client_local.into_untyped());
+    grant(&mut session_boot, "client/ladybird-picker", client_picker.into_untyped());
+    grant(&mut session_boot, "launcher", launcher_server.into_untyped());
+    grant(&mut session_boot, "client/ladybird-interactions", client_interactions.into_untyped());
     grant(&mut session_boot, "module/oscar-windowd", windowd_image.into_untyped());
     let session = launch::spawn(session_image.as_handle(), "ladybird-vm-session", session_boot, Default::default()).unwrap();
     for (iteration, window) in [window, window_again].into_iter().enumerate() {
@@ -146,7 +173,17 @@ fn main() {
         let mut files = dross_host::files(deadline).expect("private profile filesystem");
         grant(&mut app_boot, "files", files.open_directory_endpoint("", true, deadline).unwrap());
         let browser = launch::spawn(browser_image.as_handle(), "Ladybird", app_boot, Default::default()).unwrap();
-        let page = wait_color(at, &browser, 0x123456, 200_000);
+        // Windowd paints this shared display asynchronously. Wait for the full
+        // 800x600 window's viewport before using its edges as input coordinates.
+        let complete_by = sys::after_ms(30_000);
+        let page = loop {
+            let painted = wait_color(at, &browser, 0x123456, 200_000);
+            if painted.right - painted.left + 1 == 800 && painted.bottom - painted.top + 1 == 600 - 88 {
+                break painted;
+            }
+            assert!(sys::clock() < complete_by, "initial viewport incomplete: {painted:?}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
         network.verify_requests(tls);
         println!("ladybird-browser-vm: original HTML/CSS over {} {iteration} {page:?}", if tls { "verified HTTPS" } else { "HTTP" });
         let button = wait_color(at, &browser, 0xcc4422, 6_000);
@@ -162,14 +199,23 @@ fn main() {
         let link = wait_color(at, &browser, 0xeecc22, 6_000);
         let (x,y) = link.center();
         click(&seat, x, y);
-        wait_color(at, &browser, 0xffffff, 200_000);
+        wait_blank(at, &browser);
         key(&seat, 80, 4); // Alt-Left through the native seat and browser chrome.
         wait_color(at, &browser, 0xcc4422, 6_000);
         key(&seat, 79, 4);
-        wait_color(at, &browser, 0xffffff, 200_000);
+        wait_blank(at, &browser);
         key(&seat, 80, 4);
         wait_color(at, &browser, 0xcc4422, 6_000);
         println!("ladybird-browser-vm: native navigation, back and forward passed");
+        key(&seat, 23, 1); // HID left Ctrl + T opens another tab.
+        wait_blank(at, &browser);
+        key(&seat, 43, 3); // Ctrl-Shift-Tab selects the original page.
+        wait_color(at, &browser, 0xcc4422, 6_000);
+        key(&seat, 26, 1); // Ctrl-W closes that tab, leaving the blank one.
+        wait_blank(at, &browser);
+        key(&seat, 23, 3); // Ctrl-Shift-T restores the closed tab.
+        wait_color(at, &browser, 0xcc4422, 6_000);
+        println!("ladybird-browser-vm: native tab creation, switching, close and restore passed");
         // Drag the actual window frame, using the rendered page to locate it.
         let right = page.right + 3;
         let bottom = page.bottom + 3;
@@ -178,18 +224,33 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
         let deadline = sys::after_ms(10_000);
-        loop {
+        let resized = loop {
             let red = region(at, 0xcc4422);
             let background = [0x123456,0x22aa55,0x2255aa].into_iter().map(|color|region(at,color)).max_by_key(|r|r.count).unwrap();
-            if red.count >= 6_000 && background.count > 100_000 && background.right <= page.right-100 && background.bottom <= page.bottom-50 { break; }
+            if red.count >= 6_000 && background.count > 100_000 && background.right <= page.right-100 && background.bottom <= page.bottom-50 { break background; }
             assert!(sys::clock() < deadline, "browser did not redraw resized viewport: {background:?}");
             std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        };
         println!("ladybird-browser-vm: native window resize rerendered the page");
-        key(&seat, 61, 4); // Alt-F4 closes the real native window.
+        if iteration == 0 {
+            // The desktop browser chrome occupies 88 pixels above its page.
+            // Click the actual window server title-bar close control.
+            let frame_right = resized.right + 1 + oscar_desktop::server::BORDER as i32;
+            let frame_top = resized.top - 88 - oscar_desktop::server::TITLE_H as i32;
+            click(&seat, frame_right - 13, frame_top + 12);
+        } else {
+            key(&seat, 61, 4); // The browser's Alt-F4 shortcut uses the same close preflight.
+        }
         assert_eq!(browser.wait_until(Deadline::from_now(Duration::from_secs(10))).unwrap(), 0);
         println!("ladybird-browser-vm: browser and helpers shut down cleanly {iteration}");
     }
+    local_file::run(window_local, &browser_image, &grants, &font_image, font.len(),
+        &epoch, roots_size, &mut network, &seat, at);
+    launcher::run(launcher_window, &browser_image, &grants, &epoch, &mut network, &seat, at);
+    picker::run(window_picker, &browser_image, &grants, &font_image, font.len(),
+        &epoch, roots_size, &mut network, &seat, at);
+    interactions::run(window_interactions, &browser_image, &grants, &font_image, font.len(),
+        &epoch, roots_size, &mut network, &seat, at);
     network.finish();
     sys::channel_write(control.as_handle().as_raw(), b"stop", &[]).unwrap();
     let mut reply = [0;8];

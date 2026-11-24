@@ -17,6 +17,7 @@ intptr_t ladybird_dross_file_pread(int, unsigned char*, size_t, uint64_t);
 intptr_t ladybird_dross_realpath(unsigned char const*, size_t, unsigned char*,
     size_t);
 int64_t ladybird_dross_directory_open(int);
+int ladybird_dross_disk_space(unsigned char const*, size_t, uint64_t*, uint64_t*);
 int ladybird_dross_directory_next(void*, unsigned char const**, uint32_t*,
     uint64_t*);
 void ladybird_dross_directory_close(void*);

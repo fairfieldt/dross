@@ -5,6 +5,8 @@ from pathlib import Path
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parent
 SDK=ROOT.parents[1]/'toolchain'
+spec=importlib.util.spec_from_file_location('ladybird_dependencies',ROOT/'dependencies.py')
+native_dependencies=importlib.util.module_from_spec(spec);spec.loader.exec_module(native_dependencies)
 LIBRARIES=['LibGfx','LibWebCommon','LibCompositing','LibWeb','LibCompress','LibWebRTCClient','LibPlatformFeatures','LibSandbox','LibDevTools','LibWebView']
 
 def build_information(source, out):
@@ -38,7 +40,7 @@ def sources(upstream, generated, library):
     cmake=(upstream/'Libraries'/library/'CMakeLists.txt').read_text()
     names=re.search(r'set\(SOURCES(.*?)\n\)',cmake,re.S).group(1).split()
     result=[generated/library/name for name in names if name.endswith('.cpp')]
-    if library=='LibGfx':result.append(generated/library/'Font/SystemFontMatcherNone.cpp')
+    if library=='LibGfx':result.append(generated/library/'Font/SystemFontMatcherDross.cpp')
     for path in (generated/library).rglob('*.cpp'):
         if not (upstream/'Libraries'/library/path.relative_to(generated/library)).exists():result.append(path)
     # Service endpoint implementations belong to the upstream library that declares compile_ipc.
@@ -59,7 +61,7 @@ def fresh(obj, command):
     signature=obj.with_suffix('.json')
     if not obj.is_file() or not signature.is_file():return False
     old=json.loads(signature.read_text())
-    if old['command']!=command:return False
+    if old['command']!=command or old.get('toolchain')!=native_dependencies.native_toolchain_hash():return False
     for path,mtime in old['dependencies'].items():
         file=Path(path)
         if not file.exists():return False
@@ -78,7 +80,7 @@ def compile_one(item):
     deptext=obj.with_suffix('.d').read_text().replace('\\\n',' ')
     dependencies=deptext.split(':',1)[1].split()
     mtimes={p:Path(p).stat().st_mtime_ns for p in dependencies}
-    obj.with_suffix('.json').write_text(json.dumps({'command':command,'dependencies':mtimes,'hashes':{p:content_hash(p,t) for p,t in mtimes.items()}},indent=2)+'\n')
+    obj.with_suffix('.json').write_text(json.dumps({'command':command,'toolchain':native_dependencies.native_toolchain_hash(),'dependencies':mtimes,'hashes':{p:content_hash(p,t) for p,t in mtimes.items()}},indent=2)+'\n')
 
 def build(args):
     source=args.source.resolve();out=args.out.resolve();generated=out/'source';out.mkdir(parents=True,exist_ok=True)
@@ -110,11 +112,15 @@ def build(args):
                 target=generated/library/path.relative_to(source/'Libraries'/library)
                 if not target.exists():
                     target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(path,target)
+        if library=='LibGfx':
+            matcher=generated/library/'Font/SystemFontMatcherDross.cpp'
+            native=HERE/'SystemFontMatcherDross.cpp'
+            if not matcher.exists() or matcher.read_bytes()!=native.read_bytes():shutil.copy2(native,matcher)
         if library=='LibWebView':
             build_information(source,out)
             spec=importlib.util.spec_from_file_location('native_downloads',ROOT/'downloads/prepare.py')
             downloads=importlib.util.module_from_spec(spec);spec.loader.exec_module(downloads)
-            downloads.install(generated/library)
+            downloads.install(generated/library,source/'Libraries/LibWebView')
             spec=importlib.util.spec_from_file_location('native_process_monitor',ROOT/'gc/webview_process.py')
             monitor=importlib.util.module_from_spec(spec);spec.loader.exec_module(monitor)
             monitor.install(generated/library)
@@ -137,6 +143,6 @@ def build(args):
         archive=out/(library+'.a');archive.unlink(missing_ok=True)
         subprocess.run(['zig','ar','rcs',str(archive),*[str(item[1]) for item in jobs]],check=True)
         archives[library]=str(archive)
-        (out/'build.json').write_text(json.dumps({'arch':args.arch,'source':str(source),'includes':list(map(str,includes)),'archives':archives,'dependencies':dependencies,'commands':commands},indent=2)+'\n')
+        (out/'build.json').write_text(json.dumps({'arch':args.arch,'source':str(source),'includes':list(map(str,includes)),'archives':archives,'dependencies':dependencies,'commands':commands,'toolchain':native_dependencies.native_toolchain_identity()},indent=2)+'\n')
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--source',type=Path,required=True);p.add_argument('--out',type=Path,required=True);p.add_argument('--gc-build',type=Path,required=True);p.add_argument('--ipc-build',type=Path,required=True);p.add_argument('--arch',choices=['x86_64','aarch64','riscv64'],required=True);p.add_argument('--rust-build',type=Path,action='append',default=[]);p.add_argument('--dependency',type=Path,action='append',default=[]);p.add_argument('--include',action='append',default=[]);p.add_argument('--library',action='append',choices=LIBRARIES);p.add_argument('-j','--jobs',type=int,default=4);a=p.parse_args();a.library=a.library or LIBRARIES;build(a)

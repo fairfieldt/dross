@@ -7,7 +7,7 @@ HERE=Path(__file__).resolve().parent
 ROOT=HERE.parent
 SDK=ROOT.parents[1]/'toolchain'
 sys.path.insert(0,str(ROOT))
-from dependencies import fetch,unpack
+from dependencies import fetch,unpack,native_toolchain_identity,native_toolchain_flag,prepare_cmake_cache
 PIN={'version':'8.23.0','url':'https://codeload.github.com/curl/curl/tar.gz/refs/tags/curl-8_23_0','sha512':'e1003f374675a6ae50463995a6c705208c4247120093f1fcccf030847161235b3dfc0e40927114ccbc5b4530893990ccb96ec15400ffe4bcb275d26a0499f10e'}
 def build(arch,out,jobs):
     out.mkdir(parents=True,exist_ok=True)
@@ -39,12 +39,12 @@ def build(arch,out,jobs):
     wrappers={}
     for name,args in [('cc',[str(SDK/'mesa/compiler.py'),'--dross-arch='+arch]),('ar',['zig','ar']),('ranlib',['zig','ranlib'])]:
         p=tools/name;p.write_text('#!/usr/bin/env python3\nimport os,sys\na='+repr(args)+'+sys.argv[1:]\nos.execvp(a[0],a)\n');p.chmod(0o755);wrappers[name]=p
-    flags='-O2 -D_GNU_SOURCE -fno-pic -ffunction-sections -fdata-sections'
+    flags='-O2 -D_GNU_SOURCE -fno-pic -ffunction-sections -fdata-sections '+native_toolchain_flag()
     if arch=='x86_64':flags+=' -mno-red-zone'
     tc=out/'toolchain.cmake';tc.write_text('\n'.join([
         'set(CMAKE_SYSTEM_NAME Generic)',f'set(CMAKE_SYSTEM_PROCESSOR {arch})',
         f'set(CMAKE_C_COMPILER "{wrappers["cc"]}")',f'set(CMAKE_AR "{wrappers["ar"]}")',f'set(CMAKE_RANLIB "{wrappers["ranlib"]}" CACHE FILEPATH "Native ELF ranlib" FORCE)',
-        'set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)',f'set(CMAKE_C_FLAGS_INIT "{flags}")',
+        'set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)',f'set(CMAKE_C_FLAGS "{flags}" CACHE STRING "Native C flags" FORCE)',
         f'set(CMAKE_FIND_ROOT_PATH "{prefix};{native};{protocols}")','set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)','set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)','set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)','set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)'])+'\n')
     options={'BUILD_CURL_EXE':'OFF','BUILD_SHARED_LIBS':'OFF','BUILD_STATIC_LIBS':'ON','BUILD_TESTING':'OFF','BUILD_LIBCURL_DOCS':'OFF','BUILD_MISC_DOCS':'OFF','ENABLE_CURL_MANUAL':'OFF','CURL_USE_PKGCONFIG':'OFF','CURL_USE_CMAKECONFIG':'OFF','CURL_USE_OPENSSL':'ON','OPENSSL_USE_STATIC_LIBS':'TRUE','OPENSSL_ROOT_DIR':native,'OPENSSL_INCLUDE_DIR':native/'include','OPENSSL_CRYPTO_LIBRARY':native/'lib/libcrypto.a','OPENSSL_SSL_LIBRARY':native/'lib/libssl.a',
       'USE_NGHTTP2':'ON','USE_NGTCP2':'ON','NGHTTP2_INCLUDE_DIR':protocols/'include','NGHTTP2_LIBRARY':protocols/'lib/libnghttp2.a','NGHTTP3_INCLUDE_DIR':protocols/'include','NGHTTP3_LIBRARY':protocols/'lib/libnghttp3.a','NGTCP2_INCLUDE_DIR':protocols/'include','NGTCP2_LIBRARY':protocols/'lib/libngtcp2.a','NGTCP2_CRYPTO_OSSL_LIBRARY':protocols/'lib/libngtcp2_crypto_ossl.a','NGTCP2_USE_STATIC_LIBS':'TRUE','NGHTTP2_USE_STATIC_LIBS':'TRUE','NGHTTP3_USE_STATIC_LIBS':'TRUE',
@@ -58,11 +58,13 @@ def build(arch,out,jobs):
     commands=[]
     def run(command):
         command=[str(x)for x in command];commands.append(command);print(' '.join(command),flush=True);subprocess.run(command,check=True)
-    run(['cmake','-G','Ninja','-S',source,'-B',out/'build','-DCMAKE_TOOLCHAIN_FILE='+str(tc),'-DCMAKE_BUILD_TYPE=Release','-DCMAKE_INSTALL_PREFIX='+str(prefix),*[f'-D{k}={v}'for k,v in options.items()]])
+    fresh,stamp,key=prepare_cmake_cache(out/'build')
+    run(['cmake',*fresh,'-G','Ninja','-S',source,'-B',out/'build','-DCMAKE_TOOLCHAIN_FILE='+str(tc),'-DCMAKE_BUILD_TYPE=Release','-DCMAKE_INSTALL_PREFIX='+str(prefix),*[f'-D{k}={v}'for k,v in options.items()]])
+    stamp.write_text(json.dumps(key,indent=2)+'\n')
     run(['cmake','--build',out/'build','-j',jobs,'--target','libcurl_static'])
     run(['cmake','--install',out/'build'])
     (out/'build.json').write_text(json.dumps({
-        'arch': arch, 'pin': PIN, 'commands': commands,
+        'arch': arch, 'pin': PIN, 'commands': commands, 'toolchain': native_toolchain_identity(),
         'archive': str(prefix/'lib/libcurl.a'),
         'archive_sha256': hashlib.sha256((prefix/'lib/libcurl.a').read_bytes()).hexdigest(),
         'includes': [str(prefix/'include')],

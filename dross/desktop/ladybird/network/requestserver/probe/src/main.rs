@@ -23,7 +23,7 @@ unsafe extern "C" {
     ) -> i32;
     fn ladybird_network_certificates_free();
     fn ladybird_network_https_server(socket: i32, accepted: bool) -> i32;
-    fn ladybird_request_probe_open(control: u32) -> *mut std::ffi::c_void;
+    fn ladybird_request_probe_open(control: u32, persistent_cache: bool) -> *mut std::ffi::c_void;
     fn ladybird_request_probe_fetch(
         session: *mut std::ffi::c_void,
         port: u16,
@@ -70,6 +70,11 @@ fn run(mut boot: Bootstrap) {
         },
         0
     );
+    let persistent_cache = dross_host::has_files();
+    if persistent_cache {
+        std::fs::create_dir_all("/cache/tmp").unwrap();
+    }
+    let mut cached_port = None;
     for iteration in 0..2 {
         let roots = if iteration == 0 {
             unsafe { std::slice::from_raw_parts(good, good_size) }
@@ -85,7 +90,8 @@ fn run(mut boot: Bootstrap) {
         let (control, child_control) = Channel::pair().unwrap();
         let mut message = Message::try_from_bytes(
             format!(
-                "program RequestServer\nboot-epoch {epoch}\narg --cache-path\narg /not-delegated\narg --http-disk-cache-mode\narg disabled\nladybird-ca-roots-size {}\n",
+                "program RequestServer\nboot-epoch {epoch}\narg --cache-path\narg /not-delegated\narg --http-disk-cache-mode\narg {}\nladybird-ca-roots-size {}\n",
+                if persistent_cache { "enabled" } else { "disabled" },
                 if iteration == 0 {
                     good_size
                 } else {
@@ -113,7 +119,17 @@ fn run(mut boot: Bootstrap) {
                 },
             ),
         );
-        // No files grant: this proves HTTPS obtains its roots from native Memory.
+        if persistent_cache {
+            message
+                .try_extend_bytes(b"ladybird-cache-root /\n")
+                .unwrap();
+            let files = dross_host::files(Deadline::from_now(Duration::from_secs(5)))
+                .unwrap()
+                .open_directory_endpoint("cache", true, Deadline::from_now(Duration::from_secs(5)))
+                .unwrap();
+            grant(&mut message, "files", files);
+        }
+        // The no-files run proves HTTPS obtains its roots from native Memory.
         let child = launch::spawn(
             image.as_handle(),
             "Ladybird RequestServer",
@@ -121,11 +137,36 @@ fn run(mut boot: Bootstrap) {
             Default::default(),
         )
         .unwrap();
-        let session = unsafe { ladybird_request_probe_open(control.into_raw().0) };
+        let session =
+            unsafe { ladybird_request_probe_open(control.into_raw().0, persistent_cache) };
         assert!(!session.is_null(), "RequestServer connection");
         for tls in [false, true] {
+            if persistent_cache && !tls && iteration == 1 {
+                // The origin is closed and the first worker has exited. Only a
+                // persisted cache entry can satisfy this identical URL now.
+                assert_eq!(
+                    unsafe {
+                        ladybird_request_probe_fetch(
+                            session,
+                            cached_port.unwrap(),
+                            false,
+                            false,
+                            262144,
+                        )
+                    },
+                    0,
+                    "persistent cache after worker restart"
+                );
+                println!(
+                    "ladybird-request: persistent cache served 256 KiB with origin stopped after worker restart"
+                );
+                continue;
+            }
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
+            if persistent_cache && !tls {
+                cached_port = Some(port);
+            }
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 if tls {
@@ -144,7 +185,7 @@ fn run(mut boot: Bootstrap) {
                         assert!(request.len() < 8192);
                     }
                     let body: Vec<_> = (0..262144).map(|i| (i % 251) as u8).collect();
-                    stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).unwrap();
+                    stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: max-age=3600\r\n\r\n", body.len()).as_bytes()).unwrap();
                     stream.write_all(&body).unwrap();
                     0
                 }

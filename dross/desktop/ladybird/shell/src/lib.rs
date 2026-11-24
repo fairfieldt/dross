@@ -18,6 +18,13 @@ pub const STALE: i32 = -3;
 pub const OVERFLOW: i32 = -4;
 const MAX_EVENTS: usize = 256;
 
+fn window_title(title: &str) -> String {
+    let mut title: String = title.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
+    let end = oscar_text::clean::snap_to_grapheme(&title, oscar_desktop::protocol::MAX_TITLE);
+    title.truncate(end);
+    if title.trim().is_empty() { "Ladybird".into() } else { title }
+}
+
 /// UTF-8 bytes, not NUL terminated. A null pointer is valid only for an empty slice.
 #[repr(C)]
 #[derive(Clone, Copy)]

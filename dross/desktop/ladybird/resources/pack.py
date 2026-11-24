@@ -5,20 +5,21 @@ import importlib.util
 from pathlib import Path
 import struct
 import sys
+import tempfile
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location('ladybird_font_inventory', Path(__file__).with_name('fonts.py'))
+fonts = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fonts)
 
 
-def pack(source, destination):
+def pack(source, destination, *, font_paths=None):
     entries = {'' if path == source else path.relative_to(source).as_posix(): path
                for path in [source, *sorted(source.rglob('*'))]}
-    # Upstream's test fonts lack the monospace family required by the normal
-    # browser. Supply the same fonts and licenses as the Oscar desktop.
-    fonts = ROOT.parent / 'fonts'
-    for path in sorted(fonts.iterdir()):
-        if path.suffix not in ('.ttf', '.otf', '.txt'):
-            continue
-        name = 'fonts/' + path.name
+    # Explicit assets include the desktop's generic-family fonts, licenses and
+    # pinned CJK faces. Optional files in the source directory cannot alter it.
+    for basename, path in (fonts.resolve() if font_paths is None else font_paths).items():
+        name = 'fonts/' + basename
         if name in entries:
             raise ValueError(f'duplicate resource: {name}')
         entries[name] = path
@@ -31,7 +32,13 @@ def pack(source, destination):
         data += struct.pack('<IIQ', len(name), int(path.is_dir()), len(content)) + name + content
     destination.parent.mkdir(parents=True, exist_ok=True)
     if not destination.exists() or destination.read_bytes() != data:
-        destination.write_bytes(data)
+        with tempfile.NamedTemporaryFile(prefix=destination.name + '.', suffix='.part', dir=destination.parent, delete=False) as file:
+            temporary = Path(file.name)
+            file.write(data)
+        try:
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
     return destination
 
 
