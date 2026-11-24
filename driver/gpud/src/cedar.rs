@@ -989,6 +989,10 @@ pub fn run() -> Result<()> {
     // No pointer over the boot screen: positions wait until the desktop's first frame is up (serve_scanout).
     let desktop_shown = Arc::new(AtomicBool::new(grant.splash_base.is_none()));
     let pointer_waits = desktop_shown.clone();
+    // Cursor::start shows the first shape at the top left; over the boot screen, off until the desktop draws one.
+    if !desktop_shown.load(Ordering::Acquire) {
+        cursor.stop();
+    }
     // Without a cursor channel the window server draws the pointer itself.
     if let Some(cursor_channel) = boot.handle("cursor") { std::thread::spawn(move || {
         let mut bytes = [0; oscar_desktop_native::present::CURSOR_MESSAGE];
