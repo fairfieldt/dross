@@ -14,7 +14,7 @@ pub struct Monitor {
     port: Option<u32>,
     transaction: u16,
     next: u64,
-    deadline: u64,
+    deadline: Option<u64>,
     registration: Option<u8>,
 }
 
@@ -22,13 +22,22 @@ impl Monitor {
     /// The router correlates one request per port. Read registration first, then RSSI.
     /// An unavailable RSSI still yields a registration sample.
     pub fn poll(&mut self, ports: &mut impl Ports, now: u64) -> Option<[u8; 14]> {
-        if self.port.is_none() && now >= self.next {
+        if self.deadline.is_none() {
+            if now < self.next {
+                return None;
+            }
             self.next = now.saturating_add(PERIOD);
-            let port = ports.open(NAS).ok()?;
-            self.port = Some(port);
-            self.registration = None;
+            // QRTR identifies the modem's NAS client by this address. Keep it between samples.
+            let port = match self.port {
+                Some(port) => port,
+                None => {
+                    let port = ports.open(NAS).ok()?;
+                    self.port = Some(port);
+                    port
+                }
+            };
             if !self.request(ports, port, SERVING, now) {
-                return self.finish(ports, port, now, None);
+                return self.disconnected(ports, port, now);
             }
         }
         let port = self.port?;
@@ -36,7 +45,7 @@ impl Monitor {
             let bytes = match ports.receive(port) {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => break,
-                Err(_) => return self.finish(ports, port, now, None),
+                Err(_) => return self.disconnected(ports, port, now),
             };
             let expected = if self.registration.is_none() {
                 SERVING
@@ -53,7 +62,7 @@ impl Monitor {
                 continue;
             }
             if message.field(2).ok().flatten() != Some(&[0, 0, 0, 0]) {
-                return self.finish(ports, port, now, None);
+                return self.finish(now, None);
             }
             let value = message.field(1).ok().flatten().unwrap_or_default();
             if expected == SIGNAL {
@@ -63,25 +72,25 @@ impl Monitor {
                     }
                     _ => None,
                 };
-                return self.finish(ports, port, now, strength);
+                return self.finish(now, strength);
             }
             if value.len() < 5 || value.len() != 5 + usize::from(value[4]) || value[0] > 4 {
-                return self.finish(ports, port, now, None);
+                return self.finish(now, None);
             }
             self.registration = Some(value[0]);
             if !self.request(ports, port, SIGNAL, now) {
-                return self.finish(ports, port, now, None);
+                return self.disconnected(ports, port, now);
             }
         }
-        if now >= self.deadline {
-            return self.finish(ports, port, now, None);
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            return self.finish(now, None);
         }
         None
     }
 
     fn request(&mut self, ports: &mut impl Ports, port: u32, id: u16, now: u64) -> bool {
         self.transaction = self.transaction.wrapping_add(1).max(1);
-        self.deadline = now.saturating_add(TIMEOUT);
+        self.deadline = Some(now.saturating_add(TIMEOUT));
         ports
             .send(
                 port,
@@ -90,15 +99,14 @@ impl Monitor {
             .is_ok()
     }
 
-    fn finish(
-        &mut self,
-        ports: &mut impl Ports,
-        port: u32,
-        now: u64,
-        strength: Option<i8>,
-    ) -> Option<[u8; 14]> {
+    fn disconnected(&mut self, ports: &mut impl Ports, port: u32, now: u64) -> Option<[u8; 14]> {
         let _ = ports.close(port);
         self.port = None;
+        self.finish(now, None)
+    }
+
+    fn finish(&mut self, now: u64, strength: Option<i8>) -> Option<[u8; 14]> {
+        self.deadline = None;
         let mut out = [0; 14];
         out[..4].copy_from_slice(b"NAS1");
         out[4..12].copy_from_slice(&now.to_le_bytes());
@@ -119,6 +127,7 @@ mod tests {
         outstanding: Option<(u16, u16)>,
         reply: Option<Vec<u8>>,
         open: bool,
+        opens: usize,
     }
 
     impl Ports for Port {
@@ -126,6 +135,7 @@ mod tests {
             assert_eq!(service, NAS);
             assert!(!self.open);
             self.open = true;
+            self.opens += 1;
             Ok(1)
         }
         fn version(&self, _: u32) -> Option<u32> {
@@ -135,6 +145,9 @@ mod tests {
             self.open
         }
         fn send(&mut self, _: u32, bytes: &[u8]) -> Result<()> {
+            if !self.open {
+                return Err(qcom_ipc::Error::Missing);
+            }
             let m = Message::parse(bytes).unwrap();
             assert!(
                 self.outstanding.replace((m.id, m.transaction)).is_none(),
@@ -177,7 +190,40 @@ mod tests {
             let report = monitor.poll(&mut ports, now + 1 + TIMEOUT).unwrap();
             assert_eq!(&report[..4], b"NAS1");
             assert_eq!(&report[12..], &[3, rssi.unwrap_or(0) as u8]);
-            assert!(!ports.open);
+            assert!(ports.open);
         }
+        // The unanswered RSSI from the second poll can still arrive on this port.
+        ports.answer(SIGNAL, &[(-60i8) as u8, 8]);
+        assert!(monitor.poll(&mut ports, 2 * PERIOD).is_none());
+        assert_eq!(ports.outstanding.unwrap().0, SERVING);
+        ports.answer(SERVING, &[0, 0, 0, 0, 0]);
+        assert!(monitor.poll(&mut ports, 2 * PERIOD + 1).is_none());
+        ports.answer(SIGNAL, &[0, 0]);
+        let report = monitor.poll(&mut ports, 2 * PERIOD + 2).unwrap();
+        assert_eq!(&report[12..], &[0, 0]);
+    }
+
+    #[test]
+    fn reuses_one_nas_client_across_samples_and_recovers_after_a_disconnect() {
+        let mut monitor = Monitor::default();
+        let mut ports = Port::default();
+        for i in 0..25 {
+            let now = i * PERIOD;
+            assert!(monitor.poll(&mut ports, now).is_none());
+            ports.answer(SERVING, &[1, 1, 1, 2, 1, 8]);
+            assert!(monitor.poll(&mut ports, now + 1).is_none());
+            ports.answer(SIGNAL, &[(-83i8) as u8, 8]);
+            assert_eq!(
+                &monitor.poll(&mut ports, now + 2).unwrap()[12..],
+                &[1, (-83i8) as u8]
+            );
+            assert!(monitor.poll(&mut ports, now + PERIOD - 1).is_none());
+        }
+        assert_eq!(ports.opens, 1);
+        ports.open = false; // the next send discovers that the link disappeared
+        assert!(monitor.poll(&mut ports, 25 * PERIOD).is_none());
+        assert!(monitor.poll(&mut ports, 26 * PERIOD).is_none());
+        assert_eq!(ports.opens, 2);
+        assert_eq!(ports.outstanding.unwrap().0, SERVING);
     }
 }
