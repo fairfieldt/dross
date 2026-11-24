@@ -1,34 +1,32 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The OnePlus 6T's native charge owner: bounded low-pack charge windows (driver/fajita-charger's
-//! managed `Hold`) over two user-space services, spmid's battery window and qcom-gauged's TI pack
-//! gauge. Nothing here is a general charger interface: spmid admits only FCC 0x1061 (at most
-//! 75 mA), the watchdog 0x1651/0x1653 at the inherited or the owner's values and the 0x1643 pet,
-//! and reads every set value back. The policy (when to open, step, rest, stop) is the Hold's; the
-//! independent stop is the PMIC's own watchdog, armed for every window and still running if this
-//! process dies (no check-in, then the bite disables charging). No shell or settings control, no
-//! user-set current, no force-enable, no USB input limit, float voltage or JEITA change.
+//! The OnePlus 6T's charge owner: normal charging to full, as a phone charges. The PMI8998's own
+//! charger does constant current and voltage, termination, recharge and JEITA from the OEM's setup;
+//! this owner sets the fast-charge current, raised in steps (driver/fajita-charger `normal`: 100,
+//! 200, 350, then 500 mA, the SDP input's limit), and feeds the PMIC's charge watchdog while the
+//! paired readings (qcom-gauged's TI pack gauge and the PMIC's own gauge) are fresh and sane. If it
+//! stops feeding it, the watchdog's bite turns charging off by itself.
 //!
-//! What this file adds to the Hold, as the kernel profile on phone/6t-cellular did: each opening
-//! and each step needs a ready, sealed gauge (STATUS) whose Temperature is the chip's own reading
-//! (THERMOMETRY: TEMPS clear, internal and used within 0.3 K) and a fresh SAMPLE. A single failed
-//! gauge read or check skips one step (the Hold's own freshness bound still applies); two in a row
-//! end the window in the ordinary way. A window that ends ordinarily (time, input limit, no
-//! inflow, a stale or bad sample) rests and may open again. A protection end (one current sample
-//! out of range, a charger protection field) also rests, and the next window again needs the whole
-//! clean baseline; the third in a row without a full window between closes the owner. Any other
-//! classified fault (identity, owner, uncertain stop) closes it at once. Closed lasts until the
-//! cable is unplugged and plugged in. The installed phone/6t-cellular image locked itself out on a
-//! single such sample (window 3, results/charge-2300).
-//! A window an earlier run left (powerd restarted mid-window) is unwound first (`Unwind`).
+//! Two user-space services carry it: spmid's battery window (FCC 0x1061 up to 500 mA, the
+//! watchdog's two settings and its pet, each read back but the pet) and qcom-gauged. No shell or
+//! settings control, no USB input limit, float voltage, JEITA or enable-command change.
+//!
+//! Charging stops (FCC zero, then the inherited watchdog back once both gauges are quiet) on an
+//! unplugged cable, a pack temperature outside the OEM's normal regions (16-45 C), an unreachable or
+//! unready gauge, or a disagreement or protection reading, but only after `normal::BAD_SAMPLES`
+//! bad samples in a row: one bad sample never stops it. It starts again by itself once a clean
+//! baseline returns. A stop for a fault (anything but the cable, the temperature or the gauge being
+//! unreachable) that happens a third time within 30 minutes closes the owner until the cable is
+//! unplugged and plugged in. Termination (full) keeps the watchdog fed, and the PMIC recharges by
+//! itself at its threshold. A window an earlier run left (powerd restarted) is unwound first.
 #[cfg(feature = "native")]
 extern crate alloc;
 use core::fmt;
 use dross_rt::Error;
-use fajita_charger::{Access, hold::Hold, refresh::pack_ready, unwind::Unwind};
+use fajita_charger::{Access, normal, refresh::pack_ready, unwind::Unwind};
 use pmi8998_battery::{
     Sample,
-    decode::Summary,
-    recovery::{External, Refusal, check_external_fg, managed_baseline, stable_supply},
+    decode::{State, Summary},
+    recovery::{External, Refusal},
 };
 
 /// What the owner runs on: the gauge service, the clock and the log. The PMIC is an `Access`.
@@ -46,75 +44,98 @@ const STATUS: u64 = 2;
 const CAPACITY: u64 = 3;
 const THERMOMETRY: u64 = 4;
 
-/// Poll period with a window open or being decided; while closed, slower.
 const POLL_MS: u64 = 400;
 const CLOSED_POLL_MS: u64 = 2000;
-/// A window is ended by the owner before the Hold's own five-minute limit.
-const WINDOW_MS: u64 = 290_000;
-/// Clean baseline the owner wants before opening a window, and the rest after one.
-const SETTLE_MS: u64 = 21_000;
-const REST_MS: u64 = 31_000;
-/// Protection-ended windows in a row that close the owner until a cable reconnect.
-const MAX_PROTECTION_STOPS: u8 = 3;
+/// A clean, plugged baseline this long before charging starts.
+const SETTLE_MS: u64 = 10_000;
+/// Rest after a stop before a new start.
+const REST_MS: u64 = 30_000;
+/// Measurements logged this often while charging.
+const REPORT_MS: u64 = 60_000;
+/// Fault stops within this long that close the owner.
+const FAULT_WINDOW_MS: u64 = 30 * 60_000;
+const MAX_FAULTS: usize = 3;
+/// PMIC current samples averaged against the TI's one-second average.
+const AVERAGE: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
-    /// An earlier run's window is being taken back to the inherited state.
+    /// An earlier run's charge is being taken back to the inherited state.
     Unwinding,
     Idle,
-    Active,
+    Charging,
     Stopping,
-    /// After a fault: nothing until the cable is unplugged and plugged in again.
+    /// After repeated faults: nothing until the cable is unplugged and plugged in again.
     Closed,
 }
 
-enum Op {
-    Begin,
-    Step,
-    Backoff,
-    Zero,
-    Restore,
+/// Measurements over one report period, logged and then started again.
+#[derive(Clone, Copy, Default)]
+struct Stats {
+    samples: u32,
+    bad: u32,
+    limited: u32,
+    ti: (i32, i32, i32),
+    pmic: (i32, i32, i32),
+    mv: (u32, u32),
+    decic: (i16, i16),
 }
-
-/// Why an op didn't run or ended the window.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Stop {
-    /// The gauge wasn't ready or a read failed: skip this step.
-    Miss,
-    /// An ordinary end: rest, then a new window may open.
-    Ordinary(Refusal),
-    /// A classified fault: close until the cable is reconnected.
-    Fault(Refusal),
+impl Stats {
+    fn add(&mut self, p: External, pmic_ma: i32, limited: bool) {
+        let first = self.samples == 0;
+        let ma = i32::from(p.ma);
+        let span = |v: &mut (i32, i32, i32), x: i32| {
+            *v = if first { (x, x, x) } else { (v.0.min(x), v.1.max(x), v.2 + x) };
+        };
+        span(&mut self.ti, ma);
+        span(&mut self.pmic, pmic_ma);
+        let mv = u32::from(p.mv);
+        self.mv = if first { (mv, mv) } else { (self.mv.0.min(mv), self.mv.1.max(mv)) };
+        self.decic = if first { (p.decic, p.decic) } else { (self.decic.0.min(p.decic), self.decic.1.max(p.decic)) };
+        self.samples += 1;
+        self.limited += u32::from(limited);
+    }
+    fn mean(&self, sum: i32) -> i32 {
+        sum / self.samples.max(1) as i32
+    }
 }
 
 pub struct Owner<A: Access, E: Env> {
     pmic: A,
     env: E,
-    hold: Hold,
     unwind: Unwind,
     phase: Phase,
     next: u64,
     good: Option<u64>,
-    started: u64,
-    quiet: Option<u64>,
     cool_until: u64,
-    stop_time: u64,
-    lock: bool,
     logged: u64,
-    last_need: u64,
-    remaining: Option<u16>,
+    /// The FCC step in use (index into normal::STEPS) and since when.
+    step: usize,
+    step_since: u64,
+    step_samples: u32,
+    step_bad: u32,
+    /// Consecutive bad samples, and the last reason.
+    bad: u32,
+    last_bad: Option<Refusal>,
+    stats: Stats,
+    reported: u64,
+    history: [i32; AVERAGE],
+    seen: usize,
+    faults: [Option<u64>; MAX_FAULTS],
+    lock: bool,
     saw_unplug: bool,
-    misses: u8,
-    /// The Hold's restore was refused (a pack outside its recovery bounds); unwind instead.
-    fallback: bool,
-    /// Windows ended by a protection check since the last full window. One out-of-range current
-    /// sample (the PMIC gauge has read +136 mA for an instant after a zero request) rests and
-    /// re-checks the whole baseline; the third in a row closes the owner.
-    protection_stops: u8,
+    full: bool,
+    started_mah: Option<u16>,
+    bad_logged: u64,
 }
 
 fn pack(v: u64) -> External {
     External { mv: v as u16, decic: (v >> 16) as i16, ma: (v >> 32) as i16, percent: (v >> 48) as u8 }
+}
+
+/// Whether a stop is a fault that counts toward closing the owner.
+fn fault(reason: Refusal) -> bool {
+    !matches!(reason, Refusal::Source | Refusal::Temperature | Refusal::Stale)
 }
 
 impl<A: Access, E: Env> Owner<A, E> {
@@ -122,27 +143,36 @@ impl<A: Access, E: Env> Owner<A, E> {
         Self {
             pmic,
             env,
-            hold: Hold::managed(),
             unwind: Unwind::new(),
             phase: Phase::Unwinding,
             next: 0,
             good: None,
-            started: 0,
-            quiet: None,
             cool_until: 0,
-            stop_time: 0,
-            lock: false,
             logged: 0,
-            last_need: 99,
-            remaining: None,
+            step: 0,
+            step_since: 0,
+            step_samples: 0,
+            step_bad: 0,
+            bad: 0,
+            last_bad: None,
+            stats: Stats::default(),
+            reported: 0,
+            history: [0; AVERAGE],
+            seen: 0,
+            faults: [None; MAX_FAULTS],
+            lock: false,
             saw_unplug: false,
-            misses: 0,
-            fallback: false,
-            protection_stops: 0,
+            full: false,
+            started_mah: None,
+            bad_logged: 0,
         }
     }
     pub fn phase(&self) -> Phase {
         self.phase
+    }
+    /// The FCC the owner has set, in mA (0 when not charging).
+    pub fn current_ma(&self) -> u32 {
+        if self.phase == Phase::Charging { u32::from(normal::STEPS[self.step]) * normal::STEP_MA } else { 0 }
     }
     pub fn pmic(&mut self) -> &mut A {
         &mut self.pmic
@@ -158,17 +188,15 @@ impl<A: Access, E: Env> Owner<A, E> {
     fn sample(&mut self) -> Result<External, Error> {
         self.env.gauge(SAMPLE).map(pack)
     }
-    /// The checks a window opening or step needs from the gauge, then a fresh sample.
+    /// A ready, sealed gauge whose Temperature is its own reading, then a fresh sample.
     fn admitted(&mut self) -> Result<External, Error> {
-        let status = self.env.gauge(STATUS)?;
-        if !pack_ready(status as u32) {
+        if !pack_ready(self.env.gauge(STATUS)? as u32) {
             return Err(Error::ShouldWait);
         }
         // SLUUAS7B 2.2, 4.2, 4.14: Temperature can be host-written; this Fajita reports TEMPS=0
         // and matching on-chip readings (results/cell-2250/thermal-93-live.log).
         let t = self.env.gauge(THERMOMETRY)?;
-        let (internal, used) = ((t >> 16) as u16, (t >> 32) as u16);
-        if t & 1 != 0 || internal.abs_diff(used) > 3 {
+        if t & 1 != 0 || ((t >> 16) as u16).abs_diff((t >> 32) as u16) > 3 {
             return Err(Error::ShouldWait);
         }
         self.sample()
@@ -176,72 +204,39 @@ impl<A: Access, E: Env> Owner<A, E> {
     fn capacity(&mut self) -> Option<u16> {
         self.env.gauge(CAPACITY).ok().map(|v| v as u16)
     }
-
-    fn op(&mut self, op: Op, t: u64) -> Result<u64, Stop> {
-        let p = match op {
-            Op::Zero => External { mv: 0, decic: 0, ma: 0, percent: 0 },
-            Op::Restore => self.sample().map_err(|_| Stop::Miss)?,
-            Op::Begin | Op::Step | Op::Backoff => self.admitted().map_err(|_| Stop::Miss)?,
-        };
-        let env = &self.env;
-        let ms = || env.now_ms();
-        let r = match op {
-            Op::Begin => self.hold.begin(&mut self.pmic, p, t, ms),
-            Op::Zero => self.hold.clear(&mut self.pmic),
-            Op::Restore => self.hold.restore(&mut self.pmic, p, t, ms),
-            Op::Step => self.hold.step(&mut self.pmic, p, t, ms, false),
-            Op::Backoff => self.hold.step(&mut self.pmic, p, t, ms, true),
-        };
-        if r.is_err() {
-            self.hold.abort();
-        }
-        r.map_err(|reason| match reason {
-            Refusal::InputLimit
-            | Refusal::Stale
-            | Refusal::Readback
-            | Refusal::NoInflow
-            | Refusal::Cutoff
-            | Refusal::Time
-            | Refusal::Source
-            | Refusal::Pack
-            | Refusal::Voltage
-            | Refusal::Temperature => Stop::Ordinary(reason),
-            _ => Stop::Fault(reason),
-        })
+    fn average(&mut self, pmic_ma: i32) -> i32 {
+        self.history[self.seen % AVERAGE] = pmic_ma;
+        self.seen += 1;
+        let n = self.seen.min(AVERAGE);
+        self.history[..n].iter().sum::<i32>() / n as i32
     }
 
-    /// Whether a window end closes the owner. Protection ends rest and re-check until the third.
-    fn closes(&mut self, stop: Stop) -> bool {
-        match stop {
-            Stop::Fault(Refusal::Protection) => {
-                self.protection_stops = self.protection_stops.saturating_add(1);
-                self.protection_stops >= MAX_PROTECTION_STOPS
+    /// Before a planned exit (init's stop): zero current. The watchdog stays armed; the next run
+    /// unwinds it once both gauges are quiet.
+    pub fn quiesce(&mut self) {
+        if matches!(self.phase, Phase::Charging | Phase::Stopping) {
+            let _ = normal::stop(&mut self.pmic);
+        }
+    }
+
+    fn stop(&mut self, now: u64, reason: Refusal) {
+        if fault(reason) {
+            self.faults.rotate_left(1);
+            self.faults[MAX_FAULTS - 1] = Some(now);
+            if self.faults.iter().all(|t| t.is_some_and(|t| now - t <= FAULT_WINDOW_MS)) {
+                self.lock = true;
             }
-            Stop::Fault(_) => true,
-            Stop::Miss | Stop::Ordinary(_) => false,
         }
-    }
-
-    fn stop(&mut self, now: u64, lock: bool) {
-        self.lock |= lock;
-        self.good = None;
-        self.quiet = None;
-        self.misses = 0;
-        self.fallback = false;
+        let r = normal::stop(&mut self.pmic);
+        self.env.log(format_args!(
+            "powerd: charging stopped ({reason:?}{}) at {} mA, zero={r:?}; restoring the watchdog once both gauges are quiet",
+            if self.lock { ", repeated: closed until the cable is reconnected" } else { "" },
+            self.current_ma()
+        ));
         self.unwind = Unwind::new();
         self.phase = Phase::Stopping;
-        self.stop_time = now;
-        let r = self.op(Op::Zero, now);
-        self.env.log(format_args!("powerd: native charge stop {r:?}; checking both gauges before restoring watchdog"));
-    }
-
-    /// Before a planned exit (init's stop): take a running window to zero. The watchdog stays
-    /// armed; the next run unwinds it once both gauges are quiet.
-    pub fn quiesce(&mut self) {
-        if matches!(self.phase, Phase::Active | Phase::Stopping) {
-            let t = self.env.now_ms();
-            let _ = self.op(Op::Zero, t);
-        }
+        self.good = None;
+        self.bad = 0;
     }
 
     pub fn poll(&mut self) {
@@ -251,46 +246,69 @@ impl<A: Access, E: Env> Owner<A, E> {
         }
         self.next = start + if self.phase == Phase::Closed { CLOSED_POLL_MS } else { POLL_MS };
         let s = Sample::take(&mut Raw(&mut self.pmic)).map(|raw| Summary::decode(&raw));
-        let pack = self.sample();
-        let (Ok(s), Ok(p)) = (s, pack) else {
-            self.good = None;
-            self.quiet = None;
-            if self.phase == Phase::Active {
-                self.misses += 1;
-                if self.misses >= 2 {
-                    self.env.log(format_args!("powerd: native charge lost its readings; ending the window"));
-                    self.stop(start, false);
-                }
-            }
-            return;
+        let p = match self.phase {
+            Phase::Idle | Phase::Charging => self.admitted(),
+            _ => self.sample(),
         };
         let now = self.env.now_ms();
-        let c = s.charger;
-        let ma = -(s.gauge.microamps() / 1000);
-        let clean = c.fcc_raw == 0 && c.status[4] == 0 && (-80..=10).contains(&p.ma) && (-80..=10).contains(&ma);
-        match self.phase {
-            Phase::Unwinding => self.unwinding(start, now, p, &s),
-            Phase::Closed => {
-                if !c.usb_present() && !c.attached() {
-                    self.saw_unplug = true;
-                }
-                if self.saw_unplug && c.attached() && clean && c.wd_cfg == 0 && c.wd_timeouts == 0xf {
-                    self.env.log(format_args!("powerd: native charge reopened after a cable reconnect"));
-                    self.phase = Phase::Idle;
-                    self.lock = false;
-                    self.saw_unplug = false;
+        let (s, p) = match (s, p) {
+            (Ok(s), Ok(p)) => (s, p),
+            (s, _) => {
+                // An unreachable or unready gauge (or PMIC read) is a bad sample like any other.
+                if self.phase == Phase::Charging {
+                    if let Ok(s) = &s
+                        && !normal::plugged(s)
+                    {
+                        self.stop(now, Refusal::Source);
+                        return;
+                    }
+                    self.bad_sample(now, Refusal::Stale);
+                } else {
                     self.good = None;
                 }
+                return;
             }
-            Phase::Stopping => self.stopping(start, now, p, ma, clean, &s),
-            Phase::Idle => self.idle(start, now, p, ma, clean, &s),
-            Phase::Active => self.active(start, now, p, ma, &s),
+        };
+        let pmic_ma = -(s.gauge.microamps() / 1000);
+        match self.phase {
+            Phase::Unwinding => self.unwinding(start, now, p, &s),
+            Phase::Closed => self.closed(&s, p, pmic_ma),
+            Phase::Stopping => match self.unwind.step(&mut self.pmic, p, start, now) {
+                Ok(true) => {
+                    let after = self.capacity();
+                    self.env.log(format_args!(
+                        "powerd: charging off, watchdog restored; stored {:?}->{after:?} mAh",
+                        self.started_mah
+                    ));
+                    self.phase = if self.lock { Phase::Closed } else { Phase::Idle };
+                    self.cool_until = now + REST_MS;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    if now - self.logged >= 5000 {
+                        self.logged = now;
+                        self.env.log(format_args!("powerd: charge stop not yet verified: {e:?}"));
+                    }
+                }
+            },
+            Phase::Idle => self.idle(now, p, pmic_ma, &s),
+            Phase::Charging => self.charging(now, p, pmic_ma, &s),
+        }
+    }
+
+    fn bad_sample(&mut self, now: u64, reason: Refusal) {
+        self.bad += 1;
+        self.step_bad += 1;
+        self.stats.bad += 1;
+        self.last_bad = Some(reason);
+        if self.bad >= normal::BAD_SAMPLES {
+            self.stop(now, reason);
         }
     }
 
     fn unwinding(&mut self, start: u64, now: u64, p: External, s: &Summary) {
         if fajita_charger::unwind::clean(s) {
-            self.env.log(format_args!("powerd: native charge owner starts from the inherited charger state"));
+            self.env.log(format_args!("powerd: charge owner starts from the inherited charger state"));
             self.phase = Phase::Idle;
             return;
         }
@@ -298,193 +316,183 @@ impl<A: Access, E: Env> Owner<A, E> {
             self.logged = now;
             let c = s.charger;
             self.env.log(format_args!(
-                "powerd: unwinding an earlier run's charge window: FCC/post={}/{} WD={:02x}/{:02x} TI/PMIC={}/{} mA",
+                "powerd: unwinding an earlier run's charge: FCC/post={}/{} WD={:02x}/{:02x} TI/PMIC={}/{} mA",
                 c.fcc_raw, c.status[4], c.wd_cfg, c.wd_timeouts, p.ma, -(s.gauge.microamps() / 1000)
             ));
         }
         match self.unwind.step(&mut self.pmic, p, start, now) {
             Ok(true) => {
-                self.env.log(format_args!("powerd: earlier charge window unwound; watchdog restored"));
-                self.phase = if self.lock { Phase::Closed } else { Phase::Idle };
+                self.env.log(format_args!("powerd: earlier charge unwound; watchdog restored"));
+                self.phase = Phase::Idle;
                 self.cool_until = now + REST_MS;
             }
             Ok(false) => {}
             Err(e) => {
-                self.env.log(format_args!("powerd: charge window unwind refused {e:?}; owner closed"));
+                self.env.log(format_args!("powerd: charge unwind refused {e:?}; owner closed"));
                 self.lock = true;
                 self.phase = Phase::Closed;
             }
         }
     }
 
-    fn stopping(&mut self, start: u64, now: u64, p: External, ma: i32, clean: bool, s: &Summary) {
+    fn closed(&mut self, s: &Summary, p: External, pmic_ma: i32) {
         let c = s.charger;
-        if p.ma > 95 || ma > 95 || (c.fcc_raw == 0 && c.status[4] > 3) {
-            self.lock = true;
+        if !normal::plugged(s) {
+            self.saw_unplug = true;
         }
-        if self.fallback {
-            match self.unwind.step(&mut self.pmic, p, start, now) {
-                Ok(true) => self.stopped(now, p, ma),
-                Ok(false) => {}
-                Err(e) => {
-                    self.env.log(format_args!("powerd: charge stop unwind refused {e:?}"));
-                    self.fallback = false;
-                }
-            }
-            return;
-        }
-        // A post-command status byte is not a measured current. Neither FCC zero nor one zero gauge is enough.
-        if clean && now - start <= 1000 {
-            if now - *self.quiet.get_or_insert(now) >= 2500 {
-                match self.op(Op::Restore, now) {
-                    Ok(_) => self.stopped(now, p, ma),
-                    Err(Stop::Miss) => {}
-                    Err(e) => {
-                        // The Hold restores only inside its recovery bounds; a pack that left them
-                        // during the window is still taken back to the inherited state, by the
-                        // same quiet-then-restore rule.
-                        self.env.log(format_args!("powerd: charge restore refused {e:?}; unwinding"));
-                        self.fallback = true;
-                        self.unwind = Unwind::new();
-                    }
-                }
-            }
-        } else {
-            self.quiet = None;
-        }
-        if now - self.stop_time >= 15_000 && now - self.logged >= 5000 {
-            self.logged = now;
-            let r = self.op(Op::Zero, now);
-            self.env.log(format_args!(
-                "powerd: awaiting electrical stop; zero={r:?}, FCC/post={}/{}, TI/PMIC={}/{}",
-                c.fcc_raw, c.status[4], p.ma, ma
-            ));
+        let quiet = (-80..=10).contains(&p.ma) && (-80..=10).contains(&pmic_ma);
+        if self.saw_unplug && normal::plugged(s) && quiet && fajita_charger::unwind::clean(s) && c.wd_cfg == 0 {
+            self.env.log(format_args!("powerd: charge owner reopened after a cable reconnect"));
+            self.phase = Phase::Idle;
+            self.lock = false;
+            self.saw_unplug = false;
+            self.faults = [None; MAX_FAULTS];
+            self.good = None;
         }
     }
 
-    fn stopped(&mut self, now: u64, p: External, ma: i32) {
-        let after = self.capacity();
-        self.env.log(format_args!(
-            "powerd: native charge stopped at TI/PMIC {}/{} mA; stored {:?}->{after:?} mAh; watchdog restored",
-            p.ma, ma, self.remaining
-        ));
-        self.phase = if self.lock { Phase::Closed } else { Phase::Idle };
-        self.cool_until = now + REST_MS;
-        self.quiet = None;
-        self.good = None;
-        self.fallback = false;
-    }
-
-    fn idle(&mut self, start: u64, now: u64, p: External, ma: i32, clean: bool, s: &Summary) {
-        let c = s.charger;
-        // Not ours: a window this run didn't open. Take it back first.
-        if c.wd_cfg != 0 || c.wd_timeouts != 0xf || c.fcc_raw != 0 {
+    fn idle(&mut self, now: u64, p: External, pmic_ma: i32, s: &Summary) {
+        // Not ours: a charge this run didn't start. Take it back first.
+        if !fajita_charger::unwind::clean(s) {
             self.unwind = Unwind::new();
             self.phase = Phase::Unwinding;
             return;
         }
-        let guard = managed_baseline(s, p, start, now);
+        let avg = self.average(pmic_ma);
+        let guard = normal::check(s, p, avg, 0, false);
         if now - self.logged >= 10_000 {
             self.logged = now;
+            let c = s.charger;
             self.env.log(format_args!(
-                "powerd: native charge baseline {guard:?} quiet={clean} good-ms={} TI={}/{}/{} PMIC={}/{}/{} CC/USB-RT/AICL={:02x}/{:02x}/{:02x} FCC/post={}/{} WD={:02x}/{:02x}",
+                "powerd: charge baseline {guard:?} plugged={} good-ms={} TI={}/{}/{}/{}% PMIC={}/{}/{}% state={} ICL={}/{}",
+                normal::plugged(s),
                 self.good.map_or(0, |t| now - t),
-                p.mv, p.decic, p.ma,
-                s.gauge.microvolts() / 1000, s.gauge.decicelsius(), ma,
-                c.typec_4, c.usbin_rt_sts, c.aicl_status, c.fcc_raw, c.status[4], c.wd_cfg, c.wd_timeouts
+                p.mv, p.decic, p.ma, p.percent,
+                s.gauge.microvolts() / 1000, pmic_ma, s.gauge.percent(),
+                c.state().name(), c.icl_now_ma(), c.icl_cfg_ma()
             ));
         }
-        if now < self.cool_until || guard.is_err() || !clean {
+        if now < self.cool_until || guard.is_err() {
             self.good = None;
             return;
         }
         if now - *self.good.get_or_insert(now) < SETTLE_MS {
             return;
         }
-        self.remaining = self.capacity();
-        if self.remaining.is_none() {
-            self.good = None;
-            return;
-        }
-        let t = self.env.now_ms();
-        match self.op(Op::Begin, t) {
-            Ok(_) => {
-                self.phase = Phase::Active;
-                self.started = now;
-                self.logged = now;
-                self.last_need = 99;
-                self.misses = 0;
+        match normal::start(&mut self.pmic, s) {
+            Ok(()) => {
+                self.started_mah = self.capacity();
+                self.phase = Phase::Charging;
+                self.step = 0;
+                self.step_since = now;
+                self.step_samples = 0;
+                self.step_bad = 0;
+                self.bad = 0;
+                self.stats = Stats::default();
+                self.reported = now;
+                self.full = false;
                 self.env.log(format_args!(
-                    "powerd: native charge started on {:?}: {} mV, TI {} deciC, stored {:?} mAh",
-                    c.source(), p.mv, p.decic, self.remaining
+                    "powerd: charging started at {} mA: TI {} mV {} deciC {}%, stored {:?} mAh",
+                    self.current_ma(), p.mv, p.decic, p.percent, self.started_mah
                 ));
             }
-            Err(Stop::Miss) => self.good = None,
             Err(e) => {
-                self.env.log(format_args!("powerd: native charge start refused {e:?}"));
-                let lock = self.closes(e);
-                self.stop(now, lock);
+                self.env.log(format_args!("powerd: charge start refused {e:?}"));
+                self.stop(now, e);
             }
         }
     }
 
-    fn active(&mut self, start: u64, now: u64, p: External, ma: i32, s: &Summary) {
+    fn charging(&mut self, now: u64, p: External, pmic_ma: i32, s: &Summary) {
         let c = s.charger;
-        if now - self.started >= WINDOW_MS {
-            self.protection_stops = 0;
-            self.stop(now, false);
+        if !normal::plugged(s) {
+            self.stop(now, Refusal::Source);
             return;
         }
-        let command = match check_external_fg(s, p, start, now) {
-            Ok(()) => Op::Step,
-            // A 500 mA port defending its ceiling is normal; R11 only logs it. Keep the fixed
-            // request and let the hardware regulator decide what the battery gets.
-            Err(Refusal::InputLimit) if stable_supply(&c) => Op::Step,
-            Err(Refusal::InputLimit) => Op::Backoff,
-            Err(e) => {
-                self.env.log(format_args!("powerd: charge admission ended: {e:?}"));
-                let stop = match e {
-                    Refusal::Source | Refusal::Pack | Refusal::Voltage | Refusal::Temperature | Refusal::Stale => {
-                        Stop::Ordinary(e)
-                    }
-                    _ => Stop::Fault(e),
-                };
-                let lock = self.closes(stop);
-                self.stop(now, lock);
-                return;
-            }
-        };
-        let t = self.env.now_ms();
-        match self.op(command, t) {
-            Ok(code) => {
-                self.misses = 0;
-                if code != self.last_need || now - self.logged >= 10_000 {
-                    self.logged = now;
-                    self.last_need = code;
-                    let rem = self.capacity();
-                    self.env.log(format_args!(
-                        "powerd: native charge step {code} FCC/post={}/{} USB limit={}/{} regulated={} TI/PMIC={}/{} mA stored={rem:?} mAh",
-                        c.fcc_raw, c.status[4], c.icl_now_ma(), c.icl_cfg_ma(), c.input_limited(), p.ma, ma
-                    ));
-                }
-            }
-            Err(Stop::Miss) => {
-                self.misses += 1;
-                if self.misses >= 2 {
-                    self.env.log(format_args!("powerd: pack gauge not ready twice; ending the window"));
-                    self.stop(now, false);
-                }
-            }
-            Err(e) => {
-                // This poll's readings: the step read its own, a moment later, but these name the field.
+        let avg = self.average(pmic_ma);
+        let fcc = normal::STEPS[self.step];
+        let mut verdict = normal::check(s, p, avg, fcc, true);
+        // The charger disabled by the watchdog's bite: a pet was missed.
+        if verdict.is_ok() && c.state() == State::NotCharging {
+            verdict = Err(Refusal::Cutoff);
+        }
+        self.report(now, s);
+        if let Err(e) = verdict {
+            if self.bad == 0 && now - self.bad_logged >= 10_000 {
+                self.bad_logged = now;
                 self.env.log(format_args!(
-                    "powerd: native charge guard ended the window: {e:?} (poll: FCC/post={}/{} WD={:02x}/{:02x}/{:02x} TI/PMIC={}/{} mA {}/{} mV)",
-                    c.fcc_raw, c.status[4], c.wd_cfg, c.wd_timeouts, c.wdog_status, p.ma, ma, p.mv,
-                    s.gauge.microvolts() / 1000
+                    "powerd: charge sample refused {e:?}: TI {}/{}/{} PMIC {}/{} (avg {avg}) mA FCC/post={}/{} WD={:02x}/{:02x} state={}",
+                    p.mv, p.decic, p.ma, s.gauge.microvolts() / 1000, pmic_ma, c.fcc_raw, c.status[4], c.wd_cfg,
+                    c.wd_timeouts, c.state().name()
                 ));
-                let lock = self.closes(e);
-                self.stop(now, lock);
             }
+            self.bad_sample(now, e);
+            return;
+        }
+        self.bad = 0;
+        self.step_samples += 1;
+        self.stats.add(p, pmic_ma, c.input_limited());
+        if normal::barked(s)
+            && let Err(e) = normal::pet(&mut self.pmic)
+        {
+            self.env.log(format_args!("powerd: watchdog pet failed {e:?}"));
+            self.stop(now, e);
+            return;
+        }
+        match (c.state(), self.full) {
+            (State::Full, false) => {
+                self.full = true;
+                let mah = self.capacity();
+                self.env.log(format_args!("powerd: charge terminated (full): TI {} mV {}%, stored {mah:?} mAh", p.mv, p.percent));
+            }
+            (State::Charging, true) => {
+                self.full = false;
+                self.env.log(format_args!("powerd: recharging: TI {} mV {}%", p.mv, p.percent));
+            }
+            _ => {}
+        }
+        // The next step only after a whole step's worth of sane samples (2 % bad at most).
+        if self.step + 1 < normal::STEPS.len()
+            && now - self.step_since >= normal::STEP_MS
+            && self.step_bad * 50 <= self.step_samples
+        {
+            let next = normal::STEPS[self.step + 1];
+            match normal::set(&mut self.pmic, next) {
+                Ok(()) => {
+                    self.report(u64::MAX, s);
+                    self.step += 1;
+                    self.step_since = now;
+                    self.step_samples = 0;
+                    self.step_bad = 0;
+                    self.env.log(format_args!("powerd: charge current raised to {} mA", self.current_ma()));
+                }
+                Err(e) => self.stop(now, e),
+            }
+        }
+    }
+
+    /// Every `REPORT_MS` (or at once with `u64::MAX`): the period's measurements at this step.
+    fn report(&mut self, now: u64, s: &Summary) {
+        if now != u64::MAX && now - self.reported < REPORT_MS {
+            return;
+        }
+        let t = self.stats;
+        let mah = self.capacity();
+        let c = s.charger;
+        let ti_percent = self.env.gauge(SAMPLE).map_or(0, |v| pack(v).percent);
+        self.env.log(format_args!(
+            "powerd: charging {} mA: TI {}/{}/{} mA PMIC {}/{}/{} mA (min/mean/max), TI {}-{} mV {}-{} deciC, \
+             {}% PMIC {}%, stored {mah:?} mAh, state={} limited {}/{} bad {} last {:?}",
+            self.current_ma(),
+            t.ti.0, t.mean(t.ti.2), t.ti.1, t.pmic.0, t.mean(t.pmic.2), t.pmic.1,
+            t.mv.0, t.mv.1, t.decic.0, t.decic.1,
+            ti_percent, s.gauge.percent(),
+            c.state().name(), t.limited, t.samples, t.bad, self.last_bad
+        ));
+        self.stats = Stats::default();
+        self.last_bad = None;
+        if now != u64::MAX {
+            self.reported = now;
         }
     }
 }
@@ -541,8 +549,6 @@ impl Env for System {
 #[cfg(feature = "native")]
 pub fn from_boot(b: &dross_rt::bootstrap::Bootstrap) -> Option<Owner<Battery, System>> {
     let battery = Battery(qcom_pmic::Control(b.handle("spmi-battery")?));
-    // Which protection field refused a window (fajita_charger::diag!), in the log.
-    fajita_charger::diag_sink::SINK.set(|line| dross_rt::println!("powerd: {line}"));
     let gauge = System(qcom_pmic::Control(b.handle("pack-gauge")?));
     Some(Owner::new(battery, gauge))
 }

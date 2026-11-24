@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The owner against a simulated PMI8998 (FCC response, the watchdog's bark, pet and bite) and a
-//! simulated TI gauge. Register baseline: driver/fajita-charger's tests (the 6T at 3 %, 3624 mV,
-//! fast phase, SDP at 500 mA).
+//! The owner against a simulated PMI8998 (FCC response limited by the 500 mA input, termination,
+//! the watchdog's bark, pet and bite) and a simulated TI gauge. Register baseline: the 6T on its
+//! SDP at 500 mA, fast phase, OEM float and JEITA (driver/fajita-charger's tests).
 extern crate std;
 use super::*;
 use core::cell::Cell;
+use fajita_charger::normal::{STEPS, STEP_MA, STEP_MS};
 use pmi8998_battery::regs;
 use std::{collections::HashMap, rc::Rc, string::String, vec::Vec};
+
+/// What the battery takes at most on this port with the phone's own load.
+const AVAILABLE_MA: i32 = 420;
 
 struct Pmic {
     map: HashMap<u16, u8>,
@@ -15,8 +19,14 @@ struct Pmic {
     armed_at: Option<u64>,
     bitten: bool,
     plugged: bool,
-    /// Reads left that show a load burst: the battery helping a saturated 500 mA port.
+    full: bool,
+    /// Reads left that show a load burst: the battery helping a saturated port.
     burst: u32,
+    /// A PMIC voltage offset from the TI's, for a disagreement.
+    skew_mv: i32,
+}
+fn current_raw(ma: i32) -> i16 {
+    (-(ma as i64) * 1_000_000 / 488_281) as i16
 }
 impl Pmic {
     fn new(clock: Rc<Cell<u64>>) -> Self {
@@ -24,22 +34,27 @@ impl Pmic {
         for (a, v) in [
             (0x102, 1), (0x103, 2), (0x104, 0x51), (0x105, 0x15),
             (0x4005, 0x10), (0x4009, 7), (0x400a, 7), (0x4010, 2), (0x4046, 128), (0x4105, 0x11),
-            (0x4150, 0xa8), (0x4151, 4), (0x41a0, 0x60), (0x41a1, 0x74),
+            (0x4150, 0xa8), (0x4151, 4),
             (0x1006, 2), (0x100b, 0x94), (0x100c, 4), (0x100d, 0xf0), (0x1060, 10), (0x1070, 0x73), (0x1090, 31),
             (0x1092, 40), (0x1307, 1), (0x1308, 1), (0x130e, 0x71), (0x1310, 0x10), (0x1370, 20), (0x1606, 2),
             (0x1607, 20), (0x160b, 0x91), (0x1653, 0x0f), (regs::WDOG_STATUS, 1),
         ] {
             map.insert(a, v);
         }
-        Self { map, writes: Vec::new(), clock, armed_at: None, bitten: false, plugged: true, burst: 0 }
+        let mut p = Self { map, writes: Vec::new(), clock, armed_at: None, bitten: false, plugged: true, full: false, burst: 0, skew_mv: 0 };
+        p.settle();
+        p
     }
     fn get(&self, a: u16) -> u8 {
         self.map.get(&a).copied().unwrap_or(0)
     }
-    fn charging(&self) -> bool {
-        self.plugged && !self.bitten && self.get(0x1061) != 0
+    /// Battery current the charger delivers now, in mA.
+    fn delivering(&self) -> i32 {
+        if !self.plugged || self.bitten || self.full {
+            return 0;
+        }
+        (self.get(0x1061) as i32 * STEP_MA as i32).min(AVAILABLE_MA)
     }
-    /// The hardware's own state at this instant: watchdog status, bite, current.
     fn settle(&mut self) {
         let now = self.clock.get();
         let mut status = 1;
@@ -50,20 +65,21 @@ impl Pmic {
                 self.bitten = true;
             }
         }
-        let on = self.charging();
-        let fcc = self.get(0x1061);
+        let ma = self.delivering();
         self.map.insert(regs::WDOG_STATUS, status);
-        self.map.insert(regs::BATTERY_CHARGER_STATUS_4, if on { fcc } else { 0 });
-        // +40 mA into the pack while charging; about -104 mA out of it during a load burst.
-        let raw: i16 = if self.burst > 0 { 218 } else if on { -84 } else { 0 };
+        self.map.insert(regs::BATTERY_CHARGER_STATUS_4, if ma > 0 { self.get(0x1061) } else { 0 });
+        let raw = if self.burst > 0 { current_raw(-104) } else { current_raw(ma) };
         let [lo, hi] = raw.to_le_bytes();
         self.map.insert(regs::BATT_INFO_IBATT_LSB, lo);
         self.map.insert(regs::BATT_INFO_IBATT_MSB, hi);
-        // Charging disabled by a bite: path enable clear, phase "disabled".
-        if self.bitten {
-            self.map.insert(0x1006, 7);
-            self.map.insert(0x100b, 0x94 & !1);
-        }
+        // 3.7 V plus the skew, at 122.07 uV a step.
+        let mv = 3700 + self.skew_mv;
+        let [lo, hi] = ((mv as i64 * 1000 * 1000 / 122_070) as u16).to_le_bytes();
+        self.map.insert(0x41a0, lo);
+        self.map.insert(0x41a1, hi);
+        let phase = if self.bitten { 7 } else if self.full { 5 } else { 2 };
+        self.map.insert(0x1006, phase);
+        self.map.insert(0x100b, if self.bitten { 0x94 & !1 } else { 0x94 });
         if !self.plugged {
             for a in [0x1307, 0x1308, 0x130e, 0x1310, 0x160b] {
                 self.map.insert(a, 0);
@@ -73,21 +89,23 @@ impl Pmic {
     fn plug(&mut self, on: bool) {
         self.plugged = on;
         if on {
-            for (a, v) in [(0x1307, 1), (0x1308, 1), (0x130e, 0x71), (0x1310, 0x10), (0x160b, 0x91), (0x1006, 2), (0x100b, 0x94)] {
+            for (a, v) in [(0x1307, 1), (0x1308, 1), (0x130e, 0x71), (0x1310, 0x10), (0x160b, 0x91)] {
                 self.map.insert(a, v);
             }
-            self.bitten = false;
         }
+        self.settle();
     }
 }
 impl Access for Pmic {
     fn read(&mut self, address: u16, out: &mut [u8]) -> Result<(), ()> {
-        if address == regs::BATT_INFO_IBATT_MSB && self.burst > 0 {
-            self.burst -= 1;
-        }
         self.settle();
         for (i, b) in out.iter_mut().enumerate() {
             *b = self.get(address + i as u16);
+        }
+        // A burst lasts for this many reads of the current register.
+        let covers = (address..address + out.len() as u16).contains(&regs::BATT_INFO_IBATT_MSB);
+        if covers && self.burst > 0 {
+            self.burst -= 1;
         }
         Ok(())
     }
@@ -110,8 +128,6 @@ impl Access for Pmic {
                 self.map.insert(address, *v);
                 if *v == 0 {
                     self.bitten = false;
-                    self.map.insert(0x1006, 2);
-                    self.map.insert(0x100b, 0x94);
                 }
             }
             _ => {
@@ -125,12 +141,11 @@ impl Access for Pmic {
 
 struct Sim {
     clock: Rc<Cell<u64>>,
-    /// Shared view of whether the simulated charger is delivering current, for the TI reading.
-    on: Rc<Cell<bool>>,
+    /// Shared view of what the simulated charger delivers, for the TI reading.
+    ma: Rc<Cell<i32>>,
     stored: u16,
     fail: u32,
-    /// Samples left that read an impossible +130 mA.
-    spike: u32,
+    decic: i16,
     log: Vec<String>,
 }
 impl Env for Sim {
@@ -141,12 +156,8 @@ impl Env for Sim {
         }
         Ok(match op {
             SAMPLE => {
-                let mut ma: i16 = if self.on.get() { 45 } else { 2 };
-                if self.spike > 0 {
-                    self.spike -= 1;
-                    ma = 130;
-                }
-                3624 | (300u64 << 16) | (u64::from(ma as u16) << 32) | (3u64 << 48)
+                let ma = self.ma.get() as i16 + 2;
+                3700 | (u64::from(self.decic as u16) << 16) | (u64::from(ma as u16) << 32) | (40u64 << 48)
             }
             STATUS => 0x2090 | (8 << 16),
             CAPACITY => u64::from(self.stored) | (3400 << 16),
@@ -164,15 +175,15 @@ impl Env for Sim {
 
 fn owner() -> Owner<Pmic, Sim> {
     let clock = Rc::new(Cell::new(1_000));
-    let sim = Sim { clock: clock.clone(), on: Rc::new(Cell::new(false)), stored: 100, fail: 0, spike: 0, log: Vec::new() };
+    let sim = Sim { clock: clock.clone(), ma: Rc::new(Cell::new(0)), stored: 1000, fail: 0, decic: 300, log: Vec::new() };
     Owner::new(Pmic::new(clock), sim)
 }
 /// Run the owner for `ms`, polling as powerd's loop does.
 fn run(o: &mut Owner<Pmic, Sim>, ms: u64) {
     let end = o.env.clock.get() + ms;
     while o.env.clock.get() < end {
-        let on = o.pmic.charging();
-        o.env.on.set(on);
+        let ma = o.pmic.delivering();
+        o.env.ma.set(ma);
         o.poll();
         let next = o.next_ms().max(o.env.clock.get() + 50);
         o.env.clock.set(next.min(end));
@@ -181,51 +192,143 @@ fn run(o: &mut Owner<Pmic, Sim>, ms: u64) {
 fn logged(o: &Owner<Pmic, Sim>, text: &str) -> usize {
     o.env.log.iter().filter(|l| l.contains(text)).count()
 }
+fn charging(o: &mut Owner<Pmic, Sim>) {
+    run(o, 15_000);
+    assert_eq!(o.phase(), Phase::Charging, "{:#?}", o.env.log);
+}
 
 #[test]
-fn a_clean_start_opens_bounded_windows_that_pet_stop_rest_and_open_again() {
+fn charging_starts_after_a_clean_baseline_and_rises_through_every_step() {
     let mut o = owner();
     run(&mut o, 5_000);
     assert_eq!(o.phase(), Phase::Idle);
     assert!(o.pmic.writes.is_empty(), "nothing written before the settled baseline");
-    run(&mut o, 20_000);
-    assert_eq!(o.phase(), Phase::Active, "{:#?}", o.env.log);
-    run(&mut o, 60_000);
-    assert_eq!(o.phase(), Phase::Active, "{:#?}", o.env.log);
-    assert!(o.pmic.writes.iter().filter(|w| **w == (0x1643, 1)).count() >= 2, "periodic check-ins");
-    assert_eq!(o.pmic.get(0x1061), 2, "the window holds 50 mA after the first paired inflow");
-    run(&mut o, 240_000);
-    assert_eq!(logged(&o, "native charge stopped"), 1, "{:#?}", o.env.log);
-    assert!(matches!(o.phase(), Phase::Idle | Phase::Active));
-    run(&mut o, 60_000);
-    assert_eq!(logged(&o, "native charge started"), 2, "a second window after the rest");
-    assert!(!o.pmic.bitten, "check-ins kept the watchdog from biting");
-    // Only the owner's values on spmid's four registers.
+    run(&mut o, 10_000);
+    assert_eq!(o.phase(), Phase::Charging, "{:#?}", o.env.log);
+    assert_eq!(o.pmic.writes[..3], [(0x1653, 0x83), (0x1651, 1), (0x1061, 4)], "watchdog armed before any current");
+    for (i, &raw) in STEPS.iter().enumerate() {
+        assert_eq!(o.pmic.get(0x1061), raw, "step {i}: {:#?}", o.env.log);
+        assert_eq!(o.current_ma(), raw as u32 * STEP_MA);
+        run(&mut o, STEP_MS);
+    }
+    run(&mut o, 30 * 60_000);
+    assert_eq!(o.phase(), Phase::Charging);
+    assert_eq!(o.pmic.get(0x1061), 20, "holds the input's 500 mA limit");
+    assert!(!o.pmic.bitten, "the watchdog was fed throughout");
+    assert!(o.pmic.writes.iter().filter(|w| **w == (0x1643, 1)).count() > 100);
+    assert!(logged(&o, "powerd: charging 500 mA:") >= 30, "a report a minute");
     assert!(o.pmic.writes.iter().all(|&(a, v)| qcom_pmic::policy::battery_value_allowed(a, v)));
+    assert!(o.pmic.writes.iter().all(|&(a, _)| matches!(a, 0x1061 | 0x1643 | 0x1651 | 0x1653)));
 }
 
 #[test]
-fn one_failed_gauge_read_skips_a_step_and_two_end_the_window_ordinarily() {
+fn termination_keeps_the_watchdog_fed_and_recharge_needs_no_restart() {
     let mut o = owner();
-    run(&mut o, 30_000);
-    assert_eq!(o.phase(), Phase::Active);
-    o.env.fail = 1;
-    run(&mut o, 2_000);
-    assert_eq!(o.phase(), Phase::Active, "{:#?}", o.env.log);
-    o.env.fail = 4;
-    run(&mut o, 2_000);
-    assert_eq!(o.phase(), Phase::Stopping, "{:#?}", o.env.log);
-    assert_eq!(o.pmic.get(0x1061), 0);
-    run(&mut o, 80_000);
-    assert_eq!(logged(&o, "native charge started"), 2, "an ordinary end may open again: {:#?}", o.env.log);
+    charging(&mut o);
+    run(&mut o, 60_000);
+    o.pmic.full = true;
+    run(&mut o, 10 * 60_000);
+    assert_eq!(o.phase(), Phase::Charging);
+    assert_eq!(logged(&o, "charge terminated (full)"), 1, "{:#?}", o.env.log);
+    assert!(!o.pmic.bitten);
+    o.pmic.full = false;
+    run(&mut o, 60_000);
+    assert_eq!(logged(&o, "recharging"), 1);
+    assert_eq!(logged(&o, "charging started"), 1, "the PMIC recharges by itself; no new start");
 }
 
 #[test]
-fn an_earlier_runs_window_is_unwound_before_anything_else() {
+fn one_bad_sample_never_stops_charging() {
+    let mut o = owner();
+    charging(&mut o);
+    for _ in 0..20 {
+        o.env.fail = 1;
+        run(&mut o, 2_000);
+        o.pmic.burst = 1;
+        run(&mut o, 2_000);
+        o.env.decic = 460;
+        run(&mut o, 400);
+        o.env.decic = 300;
+        run(&mut o, 2_000);
+    }
+    assert_eq!(o.phase(), Phase::Charging, "{:#?}", o.env.log);
+    assert_eq!(logged(&o, "charging stopped"), 0);
+}
+
+#[test]
+fn a_hot_pack_stops_charging_and_it_starts_again_once_back_in_range() {
+    let mut o = owner();
+    charging(&mut o);
+    o.env.decic = 455;
+    run(&mut o, 10_000);
+    assert_eq!(logged(&o, "charging stopped (Temperature)"), 1, "{:#?}", o.env.log);
+    run(&mut o, 60_000);
+    assert_eq!(o.phase(), Phase::Idle, "no start while hot");
+    assert_eq!((o.pmic.get(0x1061), o.pmic.get(0x1651), o.pmic.get(0x1653)), (0, 0, 0x0f));
+    o.env.decic = 420;
+    run(&mut o, 15_000);
+    assert_eq!(o.phase(), Phase::Charging);
+    assert_eq!(o.pmic.get(0x1061), STEPS[0], "a new start ramps from the first step");
+}
+
+#[test]
+fn a_sustained_gauge_disagreement_stops_and_the_third_fault_closes_until_a_reconnect() {
+    let mut o = owner();
+    for n in 1..=3 {
+        charging(&mut o);
+        o.pmic.skew_mv = 150;
+        run(&mut o, 10_000);
+        assert_eq!(logged(&o, "charging stopped (Voltage"), n, "{:#?}", o.env.log);
+        o.pmic.skew_mv = 0;
+        run(&mut o, 35_000);
+    }
+    assert_eq!(o.phase(), Phase::Closed, "{:#?}", o.env.log);
+    run(&mut o, 120_000);
+    assert_eq!(logged(&o, "charging started"), 3);
+    o.pmic.plug(false);
+    run(&mut o, 5_000);
+    o.pmic.plug(true);
+    run(&mut o, 20_000);
+    assert_eq!(logged(&o, "reopened after a cable reconnect"), 1, "{:#?}", o.env.log);
+    assert_eq!(o.phase(), Phase::Charging);
+}
+
+#[test]
+fn an_unplugged_cable_stops_at_once_without_counting_as_a_fault() {
+    let mut o = owner();
+    for _ in 0..4 {
+        charging(&mut o);
+        o.pmic.plug(false);
+        run(&mut o, 1_000);
+        assert_eq!(o.phase(), Phase::Stopping);
+        run(&mut o, 5_000);
+        o.pmic.plug(true);
+        run(&mut o, 30_000);
+    }
+    assert_eq!(logged(&o, "charging stopped (Source)"), 4);
+    assert_ne!(o.phase(), Phase::Closed);
+}
+
+#[test]
+fn an_unreachable_gauge_lets_the_watchdog_bite_only_if_the_owner_cannot_stop_first() {
+    let mut o = owner();
+    charging(&mut o);
+    o.env.fail = u32::MAX;
+    run(&mut o, 10_000);
+    assert_eq!(logged(&o, "charging stopped (Stale)"), 1, "{:#?}", o.env.log);
+    assert_eq!(o.pmic.get(0x1061), 0, "zero at once");
+    assert_eq!(o.pmic.get(0x1651), 1, "the watchdog stays armed until both gauges are quiet again");
+    o.env.fail = 0;
+    run(&mut o, 10_000);
+    assert_eq!((o.pmic.get(0x1651), o.pmic.get(0x1653)), (0, 0x0f));
+}
+
+#[test]
+fn an_earlier_runs_charge_is_unwound_before_anything_else() {
     let mut o = owner();
     o.pmic.write(0x1653, &[0x83]).unwrap();
     o.pmic.write(0x1651, &[1]).unwrap();
-    o.pmic.write(0x1061, &[2]).unwrap();
+    o.pmic.write(0x1061, &[14]).unwrap();
     o.pmic.writes.clear();
     run(&mut o, 500);
     assert_eq!(o.phase(), Phase::Unwinding);
@@ -236,68 +339,10 @@ fn an_earlier_runs_window_is_unwound_before_anything_else() {
 }
 
 #[test]
-fn a_protection_end_rests_and_rechecks_and_never_reopens_on_a_standing_fault() {
+fn quiesce_zeroes_and_leaves_the_watchdog_armed() {
     let mut o = owner();
-    run(&mut o, 30_000);
-    assert_eq!(o.phase(), Phase::Active);
-    // A charger error bit: the window ends, and the baseline refuses while it stands.
-    o.pmic.map.insert(0x100d, 0xff);
-    run(&mut o, 120_000);
-    assert_eq!(logged(&o, "admission ended: Protection"), 1, "{:#?}", o.env.log);
-    assert_eq!(o.phase(), Phase::Idle);
-    assert_eq!(o.pmic.get(0x1061), 0);
-    assert_eq!(logged(&o, "native charge started"), 1);
-    // Cleared: a new window after the clean baseline, no cable reconnect needed.
-    o.pmic.map.insert(0x100d, 0xf0);
-    run(&mut o, 60_000);
-    assert_eq!(logged(&o, "native charge started"), 2, "{:#?}", o.env.log);
-}
-
-#[test]
-fn a_single_out_of_range_current_rests_but_three_in_a_row_close_until_a_reconnect() {
-    let mut o = owner();
-    for window in 1..=3 {
-        run(&mut o, 60_000);
-        assert_eq!(o.phase(), Phase::Active, "window {window}: {:#?}", o.env.log);
-        // One impossible TI sample, above the 95 mA bound with 50 mA requested.
-        o.env.spike = 2; // the poll's sample and the step's own
-        run(&mut o, 1_000);
-        assert_eq!(o.phase(), Phase::Stopping, "window {window}: {:#?}", o.env.log);
-        run(&mut o, 10_000);
-        let want = if window < 3 { Phase::Idle } else { Phase::Closed };
-        assert_eq!(o.phase(), want, "window {window}: {:#?}", o.env.log);
-    }
-    assert_eq!(o.pmic.get(0x1061), 0);
-    assert_eq!((o.pmic.get(0x1651), o.pmic.get(0x1653)), (0, 0x0f), "watchdog restored even when closing");
-    run(&mut o, 120_000);
-    assert_eq!(logged(&o, "native charge started"), 3);
-    o.pmic.plug(false);
-    run(&mut o, 5_000);
-    o.pmic.plug(true);
-    run(&mut o, 60_000);
-    assert_eq!(logged(&o, "reopened after a cable reconnect"), 1, "{:#?}", o.env.log);
-    assert_eq!(logged(&o, "native charge started"), 4);
-}
-
-#[test]
-fn quiesce_takes_a_running_window_to_zero_and_leaves_the_watchdog_armed() {
-    let mut o = owner();
-    run(&mut o, 30_000);
-    assert_eq!(o.phase(), Phase::Active);
+    charging(&mut o);
     o.quiesce();
     assert_eq!(o.pmic.get(0x1061), 0);
     assert_eq!((o.pmic.get(0x1651), o.pmic.get(0x1653)), (1, 0x83));
-}
-
-#[test]
-fn a_load_burst_discharge_does_not_end_a_window() {
-    let mut o = owner();
-    run(&mut o, 30_000);
-    assert_eq!(o.phase(), Phase::Active);
-    // The PMIC's instantaneous reading out of the pack for a few reads (ram-4-diag: -104 mA).
-    o.pmic.burst = 6;
-    run(&mut o, 3_000);
-    assert_eq!(o.phase(), Phase::Active, "{:#?}", o.env.log);
-    run(&mut o, 30_000);
-    assert_eq!(logged(&o, "guard ended"), 0, "{:#?}", o.env.log);
 }

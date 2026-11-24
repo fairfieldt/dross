@@ -139,13 +139,14 @@ impl Client {
 }
 
 /// PMI8998 SID 2, R11 smb-reg.h. FAST_CHARGE_CURRENT_CFG (0x1061) in 25 mA steps: 0, or at most
-/// 3 (75 mA, the native window's opening request; it then holds 2, 50 mA). WD_CFG (0x1651): off or
+/// 20 (500 mA: the 6T's SDP input limit and DTBO 21's qcom,fcc-max-ua; fajita_charger::normal
+/// steps 100, 200, 350, 500 mA). The input limit itself is not writable here. WD_CFG (0x1651): off or
 /// the timer on. SNARL_BARK_BITE_WD_CFG (0x1653): the inherited 0x0f or the owner's 0x83 (bite
 /// disables charging, 8 s bite). BARK_BITE_WDOG_PET (0x1643): the pet bit only; the register is a
 /// command and reads back as nothing, so it is the one write without a readback comparison.
 pub fn battery_value_allowed(address: u16, value: u8) -> bool {
     match address {
-        0x1061 => value <= 3,
+        0x1061 => value <= 20,
         0x1651 => value <= 1,
         0x1653 => matches!(value, 0x0f | 0x83),
         0x1643 => value == 1,
@@ -270,10 +271,10 @@ mod tests {
     #[test]
     fn battery_writes_are_four_registers_and_their_owner_values_only() {
         let w = |address: u64, value: u64| ask(Client::Battery, pmic::WRITE, (1 << 32) | 0x2_0000 | address, value);
-        for (address, value) in [(0x1061, 0), (0x1061, 2), (0x1061, 3), (0x1651, 0), (0x1651, 1), (0x1653, 0x0f), (0x1653, 0x83), (0x1643, 1)] {
+        for (address, value) in [(0x1061, 0), (0x1061, 4), (0x1061, 14), (0x1061, 20), (0x1651, 0), (0x1651, 1), (0x1653, 0x0f), (0x1653, 0x83), (0x1643, 1)] {
             assert_eq!(w(address, value), Ok(Operation::BatteryWrite(address as u16, value as u8)));
         }
-        for (address, value) in [(0x1061, 4), (0x1061, 0x14), (0x1651, 2), (0x1653, 0), (0x1653, 0x80), (0x1643, 0), (0x1060, 0), (0x1070, 0), (0x1370, 0)] {
+        for (address, value) in [(0x1061, 21), (0x1061, 0x3f), (0x1651, 2), (0x1653, 0), (0x1653, 0x80), (0x1643, 0), (0x1060, 0), (0x1070, 0), (0x1370, 0)] {
             assert_eq!(w(address, value), Err(Error::AccessDenied), "{address:#x}={value:#x}");
         }
         // Another slave, stray high address bits or a multi-byte write.

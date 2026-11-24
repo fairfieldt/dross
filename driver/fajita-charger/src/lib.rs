@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Device transaction for a qualified Fajita owner. No generic PMIC access is released to a
-//! client. This is not in the installed image: see `dross/phone/plans/battery-charging.md`.
+//! The Fajita charge owner's device logic over a bus owner's narrow PMIC window. `normal` is what
+//! powerd runs: normal charging to full, the PMIC's own charger doing CC/CV, termination and JEITA.
+//! `unwind` takes back a charge an earlier owner run left. `hold`, `pulse`, `refresh` and `cutoff`
+//! are the bounded low-charge recovery trials #2250 qualified the hardware with; nothing runs them
+//! now. See `dross/phone/plans/battery-charging.md`.
 #![no_std]
 pub mod cutoff;
 pub mod hold;
+pub mod normal;
 pub mod pulse;
 pub mod refresh;
 pub mod unwind;
