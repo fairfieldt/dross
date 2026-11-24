@@ -1,0 +1,87 @@
+{
+  "openssl": {
+    "url": "https://codeload.github.com/openssl/openssl/tar.gz/refs/tags/openssl-3.6.5",
+    "sha512": "40f0b346a9a5cf4cb37f1ecebdc74750c39a95783710061bfac58964883b0831543ecee0aee9f747ea093781b13c58a543b0b935d222519e3cb19648d77a0276",
+    "version": "3.6.5"
+  },
+  "brotli": {
+    "url": "https://codeload.github.com/google/brotli/tar.gz/refs/tags/v1.2.1",
+    "sha512": "460591287d428c8b5a8a2766b5b424d14501fcda12c7118b8f3cc4bfae44b90ac75ca156557f07b6e22542612724d904533e5f70019be07dbbb604c46f03ab69",
+    "version": "1.2.1"
+  },
+  "woff2": {
+    "url": "https://codeload.github.com/google/woff2/tar.gz/refs/tags/v1.0.2",
+    "sha512": "c788bba1530aec463e755e901f9342f4b599e3a07f54645fef1dc388ab5d5c30625535e5dd38e9e792e04a640574baa50eeefb6b7338ab403755f4a4e0c3044d",
+    "version": "1.0.2"
+  },
+  "jpeg": {
+    "url": "https://codeload.github.com/libjpeg-turbo/libjpeg-turbo/tar.gz/refs/tags/3.2.1",
+    "sha512": "680b97652a51846e1965e70b5498f74ebf9e6eaa31c122546ba7b8eff9fa6b6eb85972802970e94cce4f539518ad421395eaffe121bce7ad7b8f23a9ab9731ef",
+    "version": "3.2.1"
+  },
+  "png": {
+    "url": "https://codeload.github.com/pnggroup/libpng/tar.gz/refs/tags/v1.6.59",
+    "sha512": "2d753e764846a0a75a10f2a00c6f4ae23d2ae37237c69d59d5e619da3f143d59f4ea9ce29c1fb39435df1cef77877c83b042a2275934c353a6603061da2d2dd9",
+    "version": "1.6.59"
+  },
+  "zlib": {
+    "url": "https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v1.4",
+    "sha512": "67f3ce120210a69aa05cece6f76d5f45b50d947c095169f0d699732d0182d7d04aec1af56a3fc6bbcc2af91a57e099cd73980b17f7d96ad90aeabbeaafbf1cbc",
+    "version": "1.4"
+  },
+  "simdjson": {
+    "url": "https://codeload.github.com/simdjson/simdjson/tar.gz/refs/tags/v5.1.1",
+    "sha512": "e76fe4302be3e3646167d0ecffa2b5b8231cd38f4aadbe4ba958daa7e627f53ea36eac610e2d33d2a048ebd4ff08d13518bd281aa173bcb4983aabc76fb529a3",
+    "version": "5.1.1"
+  },
+  "harfbuzz": {
+    "url": "https://codeload.github.com/harfbuzz/harfbuzz/tar.gz/refs/tags/10.2.0",
+    "sha512": "697205a571bb3d52d83598e8511e2e21e7cd15630aac32d8deb4354e462efda6a5ce46510cf4a1c18365dffe935cf2e4f1fda65d1779f17c9bb60c503315bf5c",
+    "version": "10.2.0"
+  },
+  "zstd": {
+    "url": "https://codeload.github.com/facebook/zstd/tar.gz/refs/tags/v1.5.7",
+    "sha512": "26e441267305f6e58080460f96ab98645219a90d290a533410b1b0b1d2f870721c95f8384e342ee647c5e968385a5b7e30c2d04340c37f59b3e6d86762c3260c",
+    "version": "1.5.7"
+  },
+  "psl": {
+    "url": "https://codeload.github.com/rockdaboot/libpsl/tar.gz/refs/tags/0.23.3",
+    "sha512": "b9e360fd7eb5f219594de33b705090a68fdf3568b2e017cf6df2d15774bf5165c0976a441648646a5b9a10cb94e292b9bf14e9d0abc1df61697d6d1a9e901ca5",
+    "version": "0.23.3"
+  },
+  "webp": {
+    "url": "https://codeload.github.com/webmproject/libwebp/tar.gz/refs/tags/v1.6.0",
+    "sha512": "298e0ad4c09392213baf5abb69d330c6203b618800073fe2df91d01d35034197c5d3e29a74573b06971473c52c74514f0e6e0f6c8162f923e2dd15cb1a692aef",
+    "version": "1.6.0"
+  },
+  "avif": {
+    "url": "https://codeload.github.com/AOMediaCodec/libavif/tar.gz/refs/tags/v1.4.2",
+    "sha512": "cbf31827884058acc54d3b1fa0f2059f022691609a76e0f913981d5b8c1be60f52069a25b61c888c09e963161d1f4c9bf692c0716ab0ee067a4ccaa4e36d9ce1",
+    "version": "1.4.2"
+  },
+  "opus": {
+    "url": "https://codeload.github.com/xiph/opus/tar.gz/refs/tags/v1.6.1",
+    "sha512": "b9a504f8576c977df57caee808412ab95e7424e9a64e3dd4045f05616c3ed58706bc3549195b61e25721e299547509d15206d246d96f1a307b82562b703b412c",
+    "version": "1.6.1"
+  },
+  "dav1d": {
+    "url": "https://codeload.github.com/videolan/dav1d/tar.gz/refs/tags/1.5.4",
+    "sha512": "7ee5906640495919462b2242c44a8c3cc577fdda52fc25257792f6df919429d54e4a48c315a7a11759385f044f68d3d6573fd720853f447e2d8520a13693827f",
+    "version": "1.5.4"
+  },
+  "wuffs": {
+    "url": "https://codeload.github.com/google/wuffs-mirror-release-c/tar.gz/refs/tags/v0.3.5",
+    "sha512": "5c646fdc8aa61c504ca5569e4c644924ae6b5340b95f4a30eb700fc08a1f006c3e81031fec405eaa08e5ac5c2699cbf88d7e54a193fee0759f044e42ba8334eb",
+    "version": "0.3.5"
+  },
+  "angle-headers": {
+    "url": "https://codeload.github.com/google/angle/tar.gz/d9fc4a372074b1079c193c422fc4a180e79b6636",
+    "sha512": "483f29b6eaac5c657a3aeb238e5da48b9dd92aaa0b5eb3b4f95ebd771360cea84249ef6870dac9e1fc3b6f6c8686fa46a7a45a89a912f9b4fc258575065a28c7",
+    "version": "7258"
+  },
+  "ffmpeg": {
+    "url": "https://codeload.github.com/ffmpeg/ffmpeg/tar.gz/refs/tags/n9.0.2",
+    "sha512": "21bf3fbcdfd2f41ea6edeab40433fecfe362b09ecaa177a652471b54f9357011b4f74dab18245ab1c26f1a473b94205490baecb42289afd2effd603cd0b22b59",
+    "version": "9.0.2"
+  }
+}

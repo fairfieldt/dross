@@ -9,8 +9,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
+import tempfile
 import urllib.request
+
+sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -30,20 +34,23 @@ def build(source, out, arch='x86_64', jobs=4):
     upstream = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(upstream)
     source = upstream.prepare(source)
+    spec = importlib.util.spec_from_file_location('ladybird_dependencies', HERE.parent/'dependencies.py')
+    dependencies = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dependencies)
     out.mkdir(parents=True, exist_ok=True)
     deps = out / 'dependencies'
     deps.mkdir(exist_ok=True)
+    dependency_staging = tempfile.TemporaryDirectory(prefix='prepare-', dir=deps)
+    prepared_dependencies = Path(dependency_staging.name)
     for name, repo, tag, expected in DEPS:
         archive = deps / (name+'.tar.gz')
         if not archive.exists():
             archive.write_bytes(urllib.request.urlopen(f'https://codeload.github.com/{repo}/tar.gz/refs/tags/{tag}', timeout=60).read())
         if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
             raise SystemExit(f'{archive}: SHA-256 mismatch')
-        dest = deps / name
+        dest = prepared_dependencies / name
         # Recreate disposable sources from authenticated bytes; a cached header
         # edited after extraction must not silently change the next build.
-        if dest.exists():
-            shutil.rmtree(dest)
         dest.mkdir()
         with tarfile.open(archive) as tar:
             prefix = tar.getmembers()[0].name + '/'
@@ -52,20 +59,23 @@ def build(source, out, arch='x86_64', jobs=4):
                     entry.name = entry.name[len(prefix):]
                     tar.extract(entry, dest, filter='data')
     # vcpkg's pinned zmij overlay fixes declarations rejected by clang 19.
-    zmij = deps/'zmij/zmij.h'
+    zmij = prepared_dependencies/'zmij/zmij.h'
     data = zmij.read_text()
     for name, size in [('minor',28), ('major',25), ('fixups',21)]:
         data = data.replace(name+'[] =', name+f'[{size}] =')
     zmij.write_text(data)
-    prepared = out / 'source'
-    if prepared.exists():
-        shutil.rmtree(prepared)
+    dependencies.publish_tree(prepared_dependencies, deps)
+    dependency_staging.cleanup()
+    source_staging = tempfile.TemporaryDirectory(prefix='prepare-', dir=out)
+    prepared = Path(source_staging.name)
     (prepared/'AK').mkdir(parents=True)
     shutil.copytree(source/'AK', prepared/'AK', dirs_exist_ok=True)
     run(['patch', '-p1', '-d', prepared, '-i', HERE/'native.patch'])
     (prepared/'AK/Backtrace.h').write_text('#pragma once\n')
     debug = (source/'AK/Debug.h.in').read_text()
     (prepared/'AK/Debug.h').write_text(re.sub(r'#\s*cmakedefine01 (\w+)', r'#define \1 0', debug))
+    prepared = dependencies.publish_tree(prepared, out/'source')
+    source_staging.cleanup()
     names = re.search(r'set\(SOURCES(.*?)\n\)', (source/'AK/CMakeLists.txt').read_text(), re.S).group(1).split()
     # LLVM-libc shared math headers are outside this core probe. Do not replace
     # Ladybird's math semantics with host libm or claim runtime completeness.
@@ -73,7 +83,7 @@ def build(source, out, arch='x86_64', jobs=4):
     names += ['LexicalPath.cpp', 'ConditionVariablePOSIX.cpp', 'MutexPOSIX.cpp', 'RWLockPOSIX.cpp']
     sources = [prepared/'AK'/name for name in names]
     sources += [deps/'simdutf/src/simdutf.cpp', deps/'zmij/zmij.cc', HERE/'probe.cpp']
-    flags = ['-std=c++23', '-O2', '-fno-exceptions', '-fno-rtti', '-fno-pic', '-DNDEBUG', '-Wno-user-defined-literals', '-Wno-unknown-warning-option',
+    flags = ['-std=c++23', '-O2', '-fno-exceptions', '-frtti', '-fno-pic', '-DNDEBUG', '-Wno-user-defined-literals', '-Wno-unknown-warning-option',
              '-I'+str(prepared), '-I'+str(deps/'fast-float/include'),
              '-I'+str(deps/'simdutf/include'), '-I'+str(deps/'simdutf/src'), '-I'+str(deps/'zmij')]
     if arch == 'x86_64':

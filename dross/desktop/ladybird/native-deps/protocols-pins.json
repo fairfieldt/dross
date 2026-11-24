@@ -1,0 +1,26 @@
+{
+  "nghttp2": {
+    "url": "https://codeload.github.com/nghttp2/nghttp2/tar.gz/v1.71.0",
+    "sha512": "bb838c3c111d6be59b2a2d73643278a19da52057dbdbf663992b54742fe006c6f760ff4ae36d98745d1aa1a5047666383d96eb8569109724ed2a867b9aae9a68",
+    "version": "1.71.0",
+    "ref": "v1.71.0"
+  },
+  "nghttp3": {
+    "url": "https://codeload.github.com/ngtcp2/nghttp3/tar.gz/v1.19.0",
+    "sha512": "92563853bda19988f64ba92a89f9fa4d71b0377c77da6cf490c606ab62d4d741ed0b6ff4479a230864f5f1741a8fee8d470b10dede6ba9144e75615cb6cd9b5d",
+    "version": "1.19.0",
+    "ref": "v1.19.0"
+  },
+  "ngtcp2": {
+    "url": "https://codeload.github.com/ngtcp2/ngtcp2/tar.gz/v1.26.0",
+    "sha512": "e01eba5a36b8c16998eaafad08eb9c5812f3f432755a484cd73dda51b958fea6d391860c8e5296a52a3973e9302e851fc66a50d0b759e85c39efe5f3251d6898",
+    "version": "1.26.0",
+    "ref": "v1.26.0"
+  },
+  "sfparse": {
+    "url": "https://codeload.github.com/ngtcp2/sfparse/tar.gz/4b313cfd2e1b389ae632b36dcd50402307289af2",
+    "sha512": "cf5e7ac12af29c7ff77247b71d74e9b109444fd61a52f8b44c4421eb48e23865aba3618371f658d362740df92a21657b5e1298cea1e5685f24dbd7ed3b9ca5d1",
+    "version": "2026-06-04",
+    "ref": "4b313cfd2e1b389ae632b36dcd50402307289af2"
+  }
+}

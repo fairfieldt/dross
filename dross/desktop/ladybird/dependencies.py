@@ -9,6 +9,36 @@ import tempfile
 import urllib.request
 
 
+def publish_tree(source, destination):
+    """Publish complete prepared files atomically, keeping identical mtimes.
+
+    Consumers may compile against the published include tree concurrently. Do
+    not temporarily replace its native headers with unpatched upstream files.
+    """
+    source, destination = Path(source), Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    for path in sorted(source.rglob('*')):
+        target = destination / path.relative_to(source)
+        if path.is_symlink():
+            if target.is_symlink() and target.readlink() == path.readlink():
+                continue
+            with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
+                link = Path(temporary) / 'link'
+                link.symlink_to(path.readlink())
+                link.replace(target)
+        elif path.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif not target.is_file() or target.is_symlink() or path.read_bytes() != target.read_bytes():
+            with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temporary:
+                replacement = Path(temporary.name)
+            try:
+                shutil.copy2(path, replacement)
+                replacement.replace(target)
+            finally:
+                replacement.unlink(missing_ok=True)
+    return destination
+
+
 def fetch(url, archive, checksum):
     archive = Path(archive)
     archive.parent.mkdir(parents=True, exist_ok=True)
