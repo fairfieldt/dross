@@ -146,6 +146,9 @@ pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
         .iter()
         .any(|n| node.property(n).is_some())
     {
+        crate::println!("qcom-adsp-prepare: runtime inventory msm={:x?} board={:x?} PAS1 nodes={}",
+            root.property("qcom,msm-id").map(|p| p.value),
+            root.property("qcom,board-id").map(|p| p.value), pas1_nodes);
         return Err(Error::NotSupported);
     }
     let phandle = node
@@ -160,7 +163,10 @@ pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     let mut matches = reserved
         .children()
         .filter(|n| n.property("phandle").and_then(|p| p.as_usize()) == Some(phandle));
-    let region = matches.next().ok_or(Error::NotSupported)?;
+    let region = matches.next().ok_or_else(|| {
+        crate::println!("qcom-adsp-prepare: missing reserved-memory phandle {phandle:#x}");
+        Error::NotSupported
+    })?;
     if matches.next().is_some()
         || !property(&region, "no-map", b"")
         || !region.reg().is_some_and(|mut r| {
@@ -169,6 +175,8 @@ pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
             }) && r.next().is_none()
         })
     {
+        crate::println!("qcom-adsp-prepare: rejected reserved memory {} reg={:x?} no-map={}",
+            region.name, region.property("reg").map(|p| p.value), property(&region, "no-map", b""));
         return Err(Error::NotSupported);
     }
     if ADMITTED.swap(true, Ordering::AcqRel) {

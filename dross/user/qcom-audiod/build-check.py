@@ -42,24 +42,25 @@ def main():
     owner = ' '.join([
         read_start, '@audioadmin=audio-admin', '@resource/qcom-adsp-power=resource/qcom-adsp-power',
         '@resource/qcom-adsp-prepare=resource/qcom-adsp-prepare',
-        '@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-dma=resource/qcom-ufs-dma',
-        '%qcom-ufs-dma-group=$qcom-ufs-dma-group', '@module/adsp-mdt=mdt', '@module/adsp-loads=loads',
+        '@module/adsp-mdt=mdt', '@module/adsp-loads=loads',
     ])
     checks = (f'native-check qcom-audiod 23 {owner} %owner-loss=1\n'
               f'native-check qcom-audiod 2 {read_start}\n' if args.owner_loss else
               f'native-check qcom-audiod 0 {owner}\n')
     config = out / 'input.conf'
     console = ' '.join([
-        'native dwc3d', '@console-done=done', '@resource/system=resource/system',
+        'native dwc3d', '%ufs-domain=phone-console-domain', '@console-ready=console-ready', '@console-done=done', '@resource/system=resource/system',
         '@resource/qcom-usb-power=resource/qcom-usb-power', '@resource/qcom-usb-dma=resource/qcom-usb-dma',
         '%qcom-usb-dma-group=$qcom-usb-dma-group', '@resource/qcom-usb-core=resource/qcom-usb-core',
         '@resource/qcom-usb-qscratch=resource/qcom-usb-qscratch', '@resource/qcom-usb-phy=resource/qcom-usb-phy',
-        '%qcom-usb-phy-seq=$qcom-usb-phy-seq', '%usb-serial=$qcom-serial', '%usb-until-ms=12500',
+        '%qcom-usb-phy-seq=$qcom-usb-phy-seq', '%usb-serial=$qcom-serial', '%usb-session-ms=30000', '%usb-until-ms=29500',
     ])
-    config.write_text('check-timeout 14000\nchannel audioadmin\nchannel audioview\nchannel console-done\nchannel episode1\n'
+    config.write_text('check-timeout 14000\nchannel audioadmin\nchannel audioview\nchannel console-done\nchannel console-ready\nchannel episode1\n'
                       'broker @audioadmin=admin/audio @audioview=view/check %rules/check=audio:audio\n'
-                      + console + '\nnative qcom-audio-check @audioview=audio-view @episode1=episode1\nsleep 400\n'
-                      + checks + 'send episode1 complete\nwait console-done 13500\nreboot\n')
+                      'native phone-console-domain @resource/qcom-ufs-power=resource/qcom-ufs-power '
+                      '@resource/qcom-ufs-dma=resource/qcom-ufs-dma %qcom-ufs-dma-group=$qcom-ufs-dma-group\n'
+                      + console + '\nrequire console-ready 7500 7265616479\nnative qcom-audio-check @audioview=audio-view @episode1=episode1\nsleep 400\n'
+                      + checks + 'send episode1 complete\nwait console-done 30000\nreboot\n')
 
     with (out / 'build.log').open('wb') as log:
         def run(command, cwd=ROOT, **env):
@@ -74,15 +75,17 @@ def main():
              '-p', 'qcom-audiod', '-p', 'dross-serviced', '--bins'], CARGO_TARGET_DIR=str(target))
         run(['cargo', 'build', '--offline', '--locked', '--release', '--target', 'aarch64-unknown-none',
              '-p', 'dwc3d', '--features', 'native', '--bin', 'dwc3d'], CARGO_TARGET_DIR=str(target))
+        run(['cargo', 'build', '--offline', '--locked', '--release', '--target', 'aarch64-unknown-none',
+             '--manifest-path', 'phone/console-domain/Cargo.toml'], CARGO_TARGET_DIR=str(target))
         native = target / 'aarch64-unknown-none/release'
         modules = []
-        for program in ('qcom-audiod', 'qcom-audio-check', 'serviced', 'dwc3d'):
+        for program in ('qcom-audiod', 'qcom-audio-check', 'serviced', 'dwc3d', 'phone-console-domain'):
             converted = out / f'{program}.elf'
             run([sys.executable, 'rv64/module.py', str(native / program), str(converted)])
             modules.extend(('--module', f'{program}={converted}'))
         run([sys.executable, 'phone/build_enchilada.py', '--stock-dtb', str(args.stock_dtb.resolve()),
              '--mainline-dtb', str(args.mainline_dtb.resolve()), '--out', str(out), '--config', str(config),
-             '--probe-watchdog', *modules, '--module', f'adsp-mdt={metadata}',
+             '--probe-watchdog', '--usb-session-ms', '30000', *modules, '--module', f'adsp-mdt={metadata}',
              '--module', f'adsp-loads={out / "adsp-loads.bin"}'])
 
     image = out / f'dross-{board}.img'
@@ -93,7 +96,7 @@ def main():
         'owner_loss': args.owner_loss,
         'inputs': {str(path): sha(path) for path in (metadata, args.stock_dtb, args.mainline_dtb)},
         'outputs': {name: sha(out / name) for name in (image.name, 'qcom-audiod.elf', 'qcom-audio-check.elf',
-                                                     'dwc3d.elf', 'serviced.elf', 'adsp-loads.bin', config.name)},
+                                                     'dwc3d.elf', 'serviced.elf', 'phone-console-domain.elf', 'adsp-loads.bin', config.name)},
     }
     (out / 'build.json').write_text(json.dumps(receipt, indent=2) + '\n')
     print(f'{image} {receipt["outputs"][image.name]}')
