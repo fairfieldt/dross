@@ -22,26 +22,67 @@ Marks: **verified** = I read it in the named source. **reported** = someone says
 
 ## Status
 
-**Native charging on main's architecture (2026-11-23, branch `phone/charge-main-2`).** The installed
-phone/6t-cellular image kept the charge owner and the TI gauge in the kernel. On main they are user space:
+**Normal charging on main's architecture (2026-11-23, branch `phone/charge-main-2`).** The 6T charges as a phone
+does, to full. This replaces the low-pack recovery windows (open only at or below 30 % and under 3.8 V, 50-75 mA,
+five-minute windows) that #2250 used to qualify the hardware; those were never the user's policy. The PMI8998's own
+charger does constant current, constant voltage, termination, recharge and JEITA from the OEM setup (4.35 V float,
+hard and soft JEITA on, precharge 250 mA), none of which Dross changes, nor the USB input limit (500 mA on the Mac's
+SDP port). The owner sets the fast-charge current and feeds the PMIC's charge watchdog (bite disables charging) after
+each bark while the paired readings are sane; if it stops feeding it, the bite stops charging by itself.
 
 | Piece | Where |
 |---|---|
-| Gauge power and grants | kernel `qcom_gauge_power.rs`: power profile 9 (QUP wrapper 1 clocks and SE10's branch, no rail), `resource/qcom-gauge-se` mapped only under the lease, `hardware/qcom-tlmm-gpio55/56`; admitted only on the stock fajita tree with `oem,use_external_fg` |
+| Gauge power and grants | kernel `qcom_gauge_power.rs`: power profile 9 (QUP wrapper 1 clocks and SE10's branch, no rail), `resource/qcom-gauge-se` mapped only under the lease, `hardware/qcom-tlmm-gpio55/56`; admitted only on the stock fajita tree with `oem,use_external_fg`. SMP4 soak 31/35 vs main 33/35 over two rounds (19/20 each in the second), every failure a signature main also shows |
 | TI gauge | `user/qcom-gauged`: pads, standard-mode I2C, BQ27411 identify, four read-only ops (sample, status, capacity, thermometry) on channel `pack-gauge`; never another address, never a gauge write |
-| PMIC writes | spmid's battery client: FCC 0x1061 at most 3 (75 mA), WD_CFG 0x1651 0/1, 0x1653 0x0f/0x83, the 0x1643 pet (write-only); each read back except the pet; CHGR and MISC channels mapped writable |
-| Owner | powerd `fajita_charge.rs`, driver/fajita-charger's managed `Hold` over those two services; an earlier run's window is unwound first (`unwind.rs`) |
+| PMIC writes | spmid's battery client: FCC 0x1061 at most 20 (500 mA), WD_CFG 0x1651 0/1, 0x1653 0x0f/0x83, the 0x1643 pet (write-only); each read back except the pet; CHGR and MISC channels mapped writable |
+| Policy | driver/fajita-charger `normal.rs`: sanity check, FCC steps, register sequences; `unwind.rs` takes back a charge an earlier run left |
+| Owner | powerd `fajita_charge.rs`; `%end-stop=1` so init stops it before every restart and power-off |
 | Image | `[features.charging]` in platforms/phone.toml, fajita only; `cargo xtask image phone ...` |
 
-Two fixes over the installed image, both from this phone's logs (results/charge-2300/): a protection end rests and
-re-checks the baseline instead of closing until a cable reconnect (the installed image closed after one sample), and
-a native window accepts a load-burst discharge sample (the PMIC's instantaneous current read -104 mA against the TI
-average's +26 mA whenever a load burst took more than the 500 mA port gives, which ended every window). The policy
-is still low-pack recovery: windows open only at or below 30 % and under 3800 mV.
+The owner:
 
-Proven on the 6T: probe RAM boot ram-3 (gauge 3666 mV vs PMIC 3662 mV; windows storing 125 -> 129 mAh), RAM boot
-ram-5 (a full 290 s window, TI/PMIC +45/+45 mA, 133 -> 137 mAh), then installed to slot b only with `SLOT=b
-phone/install.sh` (flash gate before each write; slot a keeps the phone/6t-cellular image as the fallback).
+- starts after 10 s of a clean, plugged baseline with the charge path enabled: watchdog armed (0x83, then timer on),
+  then FCC 100 mA;
+- raises FCC to 200, 350 and 500 mA, each step after 4 minutes with at most 2 % bad samples;
+- stops (FCC zero, then the inherited watchdog back once both gauges show quiet for 2.5 s) on an unplugged cable at
+  once, and otherwise only after 10 bad samples in a row (4 s at its 400 ms poll): one bad sample never stops it. A
+  sample is bad if the gauge is unreachable or not ready, the pack is outside 16-45 C (the OEM's pre-normal and normal
+  regions, DTBO 21 qpnp-smb2, where it allows 1625-1950 mA and 4.40 V; outside them it lowers float or current,
+  which Dross doesn't), either voltage is above 4.40 V or they differ by more than 100 mV, either current is above
+  FCC + 150 mA, the TI average and the PMIC's (averaged over its last five samples) differ by more than 200 mA, a
+  charger protection field is set, or the OEM setup has changed. A load burst can briefly take the battery out of
+  charge on this port (-104 mA seen); that is not a fault;
+- starts again by itself on a clean baseline after a 30 s rest; a third stop for a fault (anything but the cable, the
+  temperature or the gauge being unreachable) within 30 minutes closes it until the cable is reconnected;
+- keeps the watchdog fed through termination; the PMIC recharges by itself at its threshold (DTBO 21:
+  `qcom,auto-recharge-soc`);
+- on a planned stop (init's, before every restart) zeroes FCC and restores the watchdog once both gauges are quiet,
+  within 6 s, else leaves it armed. A watchdog left armed through a restart bites, and the charger then stays
+  disabled (phase 7) into the next boot until the cable is reconnected; R11 has no software path out of it and Dross
+  doesn't force-enable the charger. The owner never starts on such a charger and says once that it needs a reconnect.
+
+FCC steps measured on the 6T's 500 mA SDP (results/charge-2300/ram-6, ram-8-ramp; TI/PMIC mean battery current,
+pack voltage, TI temperature):
+
+| FCC | TI mA | PMIC mA | Pack mV | deci-C | Input-limited samples |
+|---|---|---|---|---|---|
+| 100 | 97 | 89 | 3700-3713 | 319 | 1-2 of 150 |
+| 200 | 196-197 | 190-196 | 3713-3728 | 319-320 | about 133 of 150 |
+| 350 | 218 | 222 | 3728-3731 | 319-320 | all |
+| 500 | 218-219 | 221-226 | 3734-3736 | 317-318 | all |
+
+Each step ran 4 minutes (six one-minute reports at 500 mA) with no bad sample. The TI/PMIC voltage gap stayed
+within 5 mV and the currents within 10 mA except single-sample load dips (PMIC 79-82 mA for one sample). From
+350 mA up the PMIC regulates the 500 mA input and the battery gets about 220 mA on this port with the screen on, so
+350 and 500 mA deliver the same here. **The final FCC is 500 mA**, the input's own limit (and DTBO 21's
+`qcom,fcc-max-ua`): it never raises the input current, the temperature stayed flat (31.5-31.8 C) and the voltages
+sane through it, and whenever the phone's own load drops (screen off) the battery can take what the input then
+spares instead of being held at 350 mA. Stored charge rose about 3.5 mAh a minute at 500 mA.
+
+Measuring this found one more hazard: a session that rebooted mid-charge left the watchdog armed, it bit during the
+restart, and the charger stayed disabled into the next boot until the cable was replugged (the user did,
+2026-11-23). Since then every planned stop puts the watchdog back first; seen on the phone as "charging off for the
+stop ... watchdog restored", then "powerd stopped for the session's end (4163 ms)".
 
 
 2026-11-12, branch `phone/battery`. Round 1 is read-only PMIC state over SPMI, on both phones, ahead of the
