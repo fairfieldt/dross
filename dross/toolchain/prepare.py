@@ -150,6 +150,12 @@ def patch_library(source, library):
         'pub const DLL_PREFIX: &str = "lib"; pub const DLL_SUFFIX: &str = ".so";',
         'pub const DLL_EXTENSION: &str = "so"; pub const EXE_SUFFIX: &str = "";',
         'pub const EXE_EXTENSION: &str = "";', '}']))
+    # The compiler requires the eh_personality item for `extern "C-unwind"`
+    # calls (mlua's, for Stint's Lua scripts), also with panic=abort. Native
+    # programs have no unwinder, so nothing calls it: an aborting stub, as
+    # upstream gives MSVC and wasm.
+    replace('std/src/sys/personality/mod.rs', '    any(target_env = "msvc", target_family = "wasm") => {',
+            '    any(target_env = "msvc", target_family = "wasm", target_os = "dross") => {')
     replace('std/src/os/mod.rs', 'pub mod raw;',
             'pub mod raw;\n\n#[cfg(target_os = "dross")]\npub mod dross;')
     shutil.copytree(HERE / 'std', library / 'std', dirs_exist_ok=True)
