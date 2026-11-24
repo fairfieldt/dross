@@ -56,6 +56,53 @@ fn code_memory() {
     }
 }
 
+#[inline(never)]
+fn deep_stack(depth: usize) -> (usize, usize, usize) {
+    let mut frame = std::mem::MaybeUninit::<[u8; 8192]>::uninit();
+    let bytes = frame.as_mut_ptr().cast::<u8>();
+    // Touch both pages, retaining them across the recursive call. No heap
+    // allocation can substitute for this test of native stack page faults.
+    unsafe {
+        bytes.write_volatile(depth as u8);
+        bytes.add(4096).write_volatile((depth >> 8) as u8);
+        bytes.add(8191).write_volatile(0x5a);
+    }
+    let (sum, low, high) = if depth == 0 { (0, bytes as usize, bytes as usize) } else { deep_stack(depth - 1) };
+    let value = unsafe {
+        assert_eq!(bytes.add(8191).read_volatile(), 0x5a);
+        usize::from(bytes.read_volatile()) | (usize::from(bytes.add(4096).read_volatile()) << 8)
+    };
+    assert_eq!(value, depth);
+    (sum + value, low.min(bytes as usize), high.max(bytes as usize))
+}
+
+fn large_threads() {
+    for _ in 0..4 {
+        let (sum, low, high) = std::thread::Builder::new().stack_size(64 << 20)
+            .spawn(|| deep_stack(4096)).unwrap().join().unwrap();
+        assert_eq!(sum, 4096 * 4097 / 2);
+        assert!(high - low >= 32 << 20);
+    }
+    assert!(std::thread::Builder::new().stack_size((64 << 20) + 4096).spawn(|| ()).is_err());
+    println!("ladybird-platform: 64 MiB stacks, 32 MiB live recursion and oversized rejection passed");
+}
+
+fn delegated_files() {
+    if !dross_host::has_files() { return; }
+    use std::io::Write;
+    std::fs::create_dir_all("history").unwrap();
+    let data: Vec<u8> = (0..65537).map(|index| (index % 251) as u8).collect();
+    let mut file = std::fs::File::create("history/pending").unwrap();
+    file.write_all(&data).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::rename("history/pending", "history/data").unwrap();
+    assert_eq!(std::fs::read("history/data").unwrap(), data);
+    std::fs::remove_file("history/data").unwrap();
+    std::fs::remove_dir("history").unwrap();
+    println!("ladybird-platform: delegated ext4 profile write, sync, rename and reopen passed");
+}
+
 fn main() {
     dross_c_runtime::link();
     #[cfg(target_arch = "aarch64")]
@@ -76,6 +123,8 @@ fn main() {
     assert_ne!(first, second);
     for _ in 0..32 { lifeline_transfer(); }
     code_memory();
+    large_threads();
+    delegated_files();
     dross_c_runtime::finish();
     println!("ladybird-platform: entropy, transferred lifelines and native RW/RX execution passed");
 }

@@ -98,7 +98,7 @@ if args.filesystem:
     subprocess.run([str(sbin / 'debugfs'), '-w', '-R', 'symlink /project/escape /secret', str(disk)], check=True)
     subprocess.run(['cargo', 'build', '--release', '-p', 'fsd', '--target', 'x86_64-unknown-none',
                     '--target-dir', str(vm / 'cargo')], cwd=DROSS, check=True)
-    extra_modules = ['--module', f'fsd={vm}/cargo/x86_64-unknown-none/release/fsd']
+    extra_modules += ['--module', f'fsd={vm}/cargo/x86_64-unknown-none/release/fsd']
     omit = ['--omit-module', 'selftest']
     extra_devices = ['-device', 'qemu-xhci,id=xhci', '-drive', f'if=none,id=stick,format=raw,file={disk}',
                      '-device', 'usb-storage,bus=xhci.0,drive=stick']
@@ -112,7 +112,8 @@ reboot
 '''.replace('NAME', name)
     if args.program:
         conf = conf.replace(f'native-check {name} 0 @files=files',
-                            f'native-check {name} 0 @files=files'+''.join(f' %arg={a}' for a in args.arg))
+                            f'native-check {name} 0 @files=files'+''.join(f' %arg={a}' for a in args.arg)
+                            +''.join(f' @module/{n}={h}' for n, _, h in grants))
 (args.out / 'init.conf').write_text(conf)
 with tarfile.open(vm / 'empty.tar', 'w'): pass
 image = args.program.resolve() if args.program else HERE / f'target/build/x86_64-unknown-dross/release/{name}'
