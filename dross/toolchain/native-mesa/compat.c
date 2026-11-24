@@ -204,23 +204,6 @@ void syslog(int priority, const char *fmt, ...) {
   va_end(ap);
   fputc('\n', stderr);
 }
-char *fgets(char *out, int count, FILE *file) {
-  if (count <= 0)
-    return NULL;
-  int n = 0;
-  while (n < count - 1) {
-    int ch = fgetc(file);
-    if (ch == EOF)
-      break;
-    out[n++] = ch;
-    if (ch == '\n')
-      break;
-  }
-  if (n == 0)
-    return NULL;
-  out[n] = 0;
-  return out;
-}
 ssize_t getline(char **line, size_t *capacity, FILE *file) {
   size_t n = 0;
   for (;;) {
