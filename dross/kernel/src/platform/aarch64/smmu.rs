@@ -113,7 +113,7 @@ struct Binding {
 // the same order as holder_gone, and refuse a contested handoff immediately.
 struct MutedAdmission<'a> {
     session: &'a MutedPlaybackBank<'a>,
-    storage: spin::MutexGuard<'a, Option<Weak<crate::process::Process>>>,
+    power: crate::board::qcom_power::ParkedUfs,
 }
 static GROUPS: Mutex<Vec<Arc<Group>>> = Mutex::new(Vec::new());
 // Serialize context/SMR selection across different devices on one SMMU.
@@ -658,7 +658,9 @@ impl Domain {
         let group = GROUPS.lock().iter().find(|g| g.master == Master::AdspAudio).cloned().ok_or(Error::NotSupported)?;
         let peer = group.peer.clone().ok_or(Error::NotSupported)?;
         let storage = peer.holder.try_lock().ok_or(Error::Busy)?;
-        Self::create(group, Some(&MutedAdmission { session, storage }))
+        let holder = storage.as_ref().and_then(Weak::upgrade).ok_or(Error::AccessDenied)?;
+        let power = crate::board::qcom_power::borrow_parked_ufs(holder)?;
+        Self::create(group, Some(&MutedAdmission { session, power }))
     }
     pub fn new_platform(index: u64) -> Result<Self, Error> {
         let group = GROUPS
@@ -709,6 +711,9 @@ impl Domain {
         let result = domain.install(muted).and_then(|()| {
             if let Some(session) = muted {
                 wlan::verify_muted_peer(&group, session)?;
+                if io::read32(binding.cb) != handoff::SCTLR {
+                    return Err(Error::AccessDenied);
+                }
             }
             if group.master == Master::Ufs {
                 domain.trace.lock().stage = InstallStage::CompletionGuard;
@@ -845,6 +850,7 @@ impl Domain {
         } else {
             if let Some(session) = muted {
                 wlan::verify_muted_peer(&self.group, session)?;
+                wlan::verify_muted_namespace(&self.group, b, false)?;
             }
             let s2cr = stream_control(self.group.master, b.bank);
             io::write32(b.base + 0xc00 + b.smr as u64 * 4, s2cr);
@@ -852,6 +858,10 @@ impl Domain {
                 return Err(Error::AccessDenied);
             }
             let smr = 1 << 31 | (self.group.scope.mask << 16) | self.group.scope.stream;
+            if let Some(session) = muted {
+                wlan::verify_muted_peer(&self.group, session)?;
+                wlan::verify_muted_namespace(&self.group, b, true)?;
+            }
             device_fence();
             io::write32(b.base + 0x800 + b.smr as u64 * 4, smr);
             if io::read32(b.base + 0x800 + b.smr as u64 * 4) != smr {
@@ -1459,16 +1469,19 @@ fn flush(binding: Binding, diagnostic: Option<&Mutex<InstallTrace>>) -> Result<(
 impl Drop for Domain {
     fn drop(&mut self) {
         let failed = self.group.failed.swap(true, Ordering::AcqRel);
-        let uncertain_apps = self.group.master == Master::Ufs
-            && (!self.installed.load(Ordering::Acquire) || failed || self.clean.is_none());
-        if !uncertain_apps {
+        let partial = !self.installed.load(Ordering::Acquire);
+        let uncertain = (self.group.master == Master::Ufs && (partial || failed || self.clean.is_none()))
+            || (self.group.master == Master::AdspAudio && partial && failed);
+        // A partially installed ADSP bank may have lost namespace or power
+        // custody. Preserve its tables with no further PTE or MMIO writes.
+        if !uncertain {
             let state = self.state.get_mut();
             state.clear();
             let _ = state.clean();
         }
         // Never disable SCTLR or invalidate an SMR: unmatched/disabled state
         // may become firmware bypass. Retain the enabled empty context instead.
-        if !uncertain_apps && power_ready(&self.group).is_ok() && self.owned_namespace_valid() {
+        if !uncertain && power_ready(&self.group).is_ok() && self.owned_namespace_valid() {
             let _ = flush(self.binding, None);
         }
         let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new() });

@@ -64,17 +64,19 @@ pub(super) fn choose_wlan(s: &inventory::Snapshot, stream: u32, mask: u32, exclu
 /// lease still agree, the UFS master is stopped and the exact binding is live.
 pub(super) fn verify_muted_peer(group: &Group, source: &super::MutedAdmission<'_>) -> Result<(), Error> {
     source.session.verify()?;
+    if group.failed.load(core::sync::atomic::Ordering::Acquire) {
+        return Err(Error::AccessDenied);
+    }
     let peer = group.peer.as_ref().ok_or(Error::NotSupported)?;
     if group.master != Master::AdspAudio || peer.master != Master::Ufs {
         return Err(Error::AccessDenied);
     }
-    let holder = source.storage.as_ref().and_then(alloc::sync::Weak::upgrade).ok_or(Error::AccessDenied)?;
-    if holder.is_dying() {
-        return Err(Error::AccessDenied);
-    }
-    crate::board::qcom_power::require_ufs_owner(&holder)?;
+    source.power.verify()?;
     super::power_ready(group)?;
     master_quiescent(peer)?;
+    if group.active.lock().is_some_and(|local| io::read32(local.cb + 0x58) & 0xc00001fe != 0) {
+        return Err(Error::AccessDenied);
+    }
     let binding = peer.active.lock().ok_or(Error::Busy)?;
     let receipt = peer.clean.lock();
     let clean = receipt.as_ref().ok_or(Error::AccessDenied)?;
@@ -134,6 +136,25 @@ pub(super) fn wlan_namespace_unchanged(group: &Group, base: u64) -> Result<(), E
     }
     Ok(())
 }
+/// Immediately before each publication write the new bank is the only bank
+/// that may differ. Its SMR must remain invalid until the S2CR is verified.
+pub(super) fn verify_muted_namespace(group: &Group, b: Binding, s2cr_written: bool) -> Result<(), Error> {
+    let mut expected = group.snapshot.lock().clone().ok_or(Error::Busy)?;
+    expected.banks[b.bank] = inventory::Bank {
+        cbar: (1 << 16) | (15 << 12) | (3 << 8) | u32::from(b.vmid),
+        cba2r: 1,
+        sctlr: super::handoff::SCTLR,
+    };
+    if s2cr_written {
+        expected.streams[b.smr].s2cr = stream_control(group.master, b.bank);
+    }
+    let observed = observe_twice(b.base)?;
+    if !same(&expected, &observed) {
+        return Err(Error::AccessDenied);
+    }
+    Ok(())
+}
+
 /// After publication, only the chosen SMR/S2CR and bank may differ from the
 /// snapshot, and they must hold exactly what was written.
 pub(super) fn wlan_only_own_rows_changed(group: &Group, b: Binding) -> Result<(), Error> {
