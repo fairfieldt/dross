@@ -39,6 +39,19 @@ def run(command, cwd=None, env=None):
     subprocess.run(list(map(str, command)), cwd=cwd, env=env, check=True)
 
 
+def llvm_nm():
+    sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
+    host = next(line.removeprefix('host: ') for line in
+                subprocess.check_output(['rustc', '-vV'], text=True).splitlines() if line.startswith('host: '))
+    tool = sysroot / 'lib/rustlib' / host / 'bin/llvm-nm'
+    if tool.is_file():
+        return str(tool)
+    tool = shutil.which('llvm-nm')
+    if not tool:
+        raise SystemExit('install the pinned Rust llvm-tools component or put llvm-nm on PATH')
+    return tool
+
+
 def prepare(name, out):
     pin = PINS[name]
     archive = fetch(pin['url'], HERE.parent/'target/dependencies'/(name+'.tar.gz'), pin['sha512'])
@@ -256,7 +269,7 @@ def build(arch, out, names, jobs):
         elif name=='ffmpeg':
             directory=out/'build/ffmpeg'
             directory.mkdir(parents=True,exist_ok=True)
-            nm=shutil.which('llvm-nm') or '/opt/homebrew/opt/llvm/bin/llvm-nm'
+            nm=llvm_nm()
             options=['--enable-cross-compile','--target-os=none','--arch='+arch,'--cc='+str(cc),'--cxx='+str(cxx),
                      '--ld='+str(cc),'--ar='+str(ar),'--ranlib='+str(ranlib),'--nm='+nm,
                      '--pkg-config='+str(out/'tools/pkg-config'),'--pkg-config-flags=--static',

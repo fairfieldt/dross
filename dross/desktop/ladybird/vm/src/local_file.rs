@@ -20,19 +20,19 @@ fn html(color: u32) -> String {
     format!(r#"<!doctype html><meta charset=utf-8><title>Selected file</title>
 <style>html,body{{margin:0;height:100%;background:#081022}}button{{position:absolute;left:40px;width:180px;height:50px;border:0}}#prompt{{top:40px;background:#aa5522}}#protect{{top:120px;background:#4477bb}}iframe{{display:none}}</style>
 <script>
-let loaded=0, leaked=false, protect=false;
+let loaded=0, leaked=false, protect=false, protectedClicks=0;
 function paint(color){{document.documentElement.style.background=color;document.body.style.background=color}}
 addEventListener('message',event=>{{if(event.data==='native-file-leak'){{leaked=true;paint('#dd1133')}}}});
 function checked(){{if(++loaded===2)setTimeout(()=>{{if(!leaked)paint('#{color:06x}')}},100)}}
 addEventListener('beforeunload',event=>{{if(protect){{event.preventDefault();event.returnValue=''}}}});
 </script>
 <button id=prompt onclick="if(prompt('Value','ready')==='edited')paint('#146c43')">Prompt</button>
-<button id=protect onclick="protect=true;paint('#614b94')">Protect</button>
+<button id=protect onclick="protect=true;paint(++protectedClicks===1?'#614b94':'#705a83')">Protect</button>
 <iframe src=file:///selected/neighbor.html onload=checked()></iframe>
 <iframe src=file:///private.html onload=checked()></iframe>"#)
 }
 
-fn modal(at: u64, browser: &Process, page: Region) {
+fn modal(at: u64, browser: &Process, page: Region, shown: bool) {
     // Count the dialog inside the page, not the desktop or browser chrome.
     // Their asynchronous repaint made a whole-display baseline unreliable.
     let deadline = sys::after_ms(30_000);
@@ -44,9 +44,9 @@ fn modal(at: u64, browser: &Process, page: Region) {
                 if pixel & 0x00ff_ffff == oscar_desktop::theme::Theme::FACE { count += 1; }
             }
         }
-        if count >= 20_000 { return; }
+        if if shown { count >= 20_000 } else { count == 0 } { return; }
         assert!(browser.wait_until(Deadline::IMMEDIATE).is_err(), "browser exited before modal");
-        assert!(sys::clock() < deadline, "modal missing inside page: {count} pixels");
+        assert!(sys::clock() < deadline, "modal visibility {shown} not reached inside page: {count} pixels");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
@@ -88,7 +88,7 @@ pub fn run(window: Channel, browser_image: &Memory, grants: &[(&str, Memory)], f
     let button = wait_color(at, &browser, 0xaa5522, 6_000);
     let (x,y) = button.center();
     click(seat, x, y);
-    modal(at, &browser, page);
+    modal(at, &browser, page, true);
     key(seat, 4, 1); // Select the prompt value with Ctrl-A.
     for usage in [8,7,12,23,8,7] { key(seat, usage, 0); } // "edited"
     key(seat, 40, 0);
@@ -100,12 +100,19 @@ pub fn run(window: Channel, browser_image: &Memory, grants: &[(&str, Memory)], f
     click(seat, x, y);
     wait_color(at, &browser, 0x614b94, 200_000);
     key(seat, 61, 4);
-    modal(at, &browser, page);
+    println!("ladybird-browser-vm: waiting for first beforeunload dialog");
+    modal(at, &browser, page, true);
     key(seat, 41, 0); // Cancel the original beforeunload preflight.
+    modal(at, &browser, page, false);
     wait_color(at, &browser, 0x614b94, 350_000);
     assert!(browser.wait_until(Deadline::IMMEDIATE).is_err());
+    // A fresh DOM paint confirms the page resumed after cancellation; an old
+    // background frame alone cannot acknowledge the asynchronous preflight.
+    click(seat, x, y);
+    wait_color(at, &browser, 0x705a83, 350_000);
     key(seat, 61, 4);
-    modal(at, &browser, page);
+    println!("ladybird-browser-vm: waiting for second beforeunload dialog");
+    modal(at, &browser, page, true);
     key(seat, 40, 0);
     assert_eq!(browser.wait_until(Deadline::from_now(Duration::from_secs(10))).unwrap(), 0);
     println!("ladybird-browser-vm: beforeunload cancellation and accepted shutdown passed");

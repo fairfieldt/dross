@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import urllib.request
 
 sys.dont_write_bytecode = True
 
@@ -43,11 +42,7 @@ def build(source, out, arch='x86_64', jobs=4):
     dependency_staging = tempfile.TemporaryDirectory(prefix='prepare-', dir=deps)
     prepared_dependencies = Path(dependency_staging.name)
     for name, repo, tag, expected in DEPS:
-        archive = deps / (name+'.tar.gz')
-        if not archive.exists():
-            archive.write_bytes(urllib.request.urlopen(f'https://codeload.github.com/{repo}/tar.gz/refs/tags/{tag}', timeout=60).read())
-        if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
-            raise SystemExit(f'{archive}: SHA-256 mismatch')
+        archive = dependencies.fetch(f'https://codeload.github.com/{repo}/tar.gz/refs/tags/{tag}', deps / (name+'.tar.gz'), expected)
         dest = prepared_dependencies / name
         # Recreate disposable sources from authenticated bytes; a cached header
         # edited after extraction must not silently change the next build.

@@ -182,7 +182,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--arch', choices=['x86_64', 'aarch64', 'riscv64'], required=True)
     parser.add_argument('--out', type=Path, help='New retained evidence directory; defaults to primary results/ladybird/builds/')
-    parser.add_argument('-j', '--jobs', type=int, default=4)
+    parser.add_argument('-j', '--jobs', type=int, default=os.environ.get('CARGO_BUILD_JOBS', 4))
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error('--jobs must be positive')

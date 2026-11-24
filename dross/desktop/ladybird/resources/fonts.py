@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Resolve Ladybird's explicit desktop font set and existing pinned CJK assets."""
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import re
-import tempfile
-import urllib.request
 
 HERE = Path(__file__).resolve().parent
 LADYBIRD = HERE.parent
 DESKTOP_FONTS = LADYBIRD.parent / 'fonts'
 CACHE = LADYBIRD / 'target/fonts'
 FONT_SUFFIXES = {'.ttf', '.otf'}
+_spec = importlib.util.spec_from_file_location('ladybird_dependencies', LADYBIRD / 'dependencies.py')
+_dependencies = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_dependencies)
 
 
 def inventory():
@@ -51,22 +53,9 @@ def resolve(local_directory=DESKTOP_FONTS, cache=CACHE):
         path = cache / name
         if path.is_symlink():
             raise ValueError(f'font cache entry is a symlink: {path}')
-        if not path.exists():
-            cache.mkdir(parents=True, exist_ok=True)
-            # Parallel architecture builds may resolve the same font. Publish
-            # only a complete authenticated file, using a unique temporary path.
-            with tempfile.NamedTemporaryFile(prefix=name + '.', suffix='.part', dir=cache, delete=False) as file:
-                temporary = Path(file.name)
-            try:
-                urllib.request.urlretrieve(
-                    f'https://cdn.jsdelivr.net/gh/notofonts/noto-cjk/Sans/OTF/{language}/{name}', temporary)
-                if digest(temporary) != expected:
-                    raise ValueError(f'font digest mismatch: {name}')
-                temporary.replace(path)
-            finally:
-                temporary.unlink(missing_ok=True)
-        if not path.is_file() or digest(path) != expected:
+        if path.exists() and (not path.is_file() or digest(path) != expected):
             raise ValueError(f'font digest mismatch: {name}')
+        _dependencies.fetch(f'https://cdn.jsdelivr.net/gh/notofonts/noto-cjk/Sans/OTF/{language}/{name}', path, expected)
         result[name] = path
     return dict(sorted(result.items()))
 

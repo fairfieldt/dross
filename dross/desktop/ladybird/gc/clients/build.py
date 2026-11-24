@@ -13,7 +13,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import urllib.request
 
 sys.dont_write_bytecode = True
 
@@ -29,16 +28,6 @@ def run(command):
     subprocess.run(list(map(str, command)), check=True)
 
 
-def fetch(path, url, digest):
-    if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-        data = urllib.request.urlopen(url, timeout=120).read()
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError(f'Checksum mismatch for {url}')
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-    return path
-
-
 def replace(path, before, after):
     text = path.read_text()
     if text.count(before) != 1:
@@ -47,6 +36,9 @@ def replace(path, before, after):
 
 
 def build(args):
+    spec = importlib.util.spec_from_file_location('ladybird_dependencies', LADYBIRD / 'dependencies.py')
+    dependencies = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dependencies)
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / 'build.json').unlink(missing_ok=True)
     spec = importlib.util.spec_from_file_location('ladybird_prepare', LADYBIRD / 'prepare.py')
@@ -100,8 +92,8 @@ static ErrorOr<int> export_body_file(int file_id)
 
     cache = LADYBIRD / 'target/client-deps'
     pin = json.loads((HERE / 'hsts.json').read_text())
-    hsts = fetch(cache / 'hsts.json', pin['url'], pin['sha256'])
-    archive = fetch(cache / 'libsqlite3-sys-0.36.0.crate', SQLITE_URL, SQLITE_SHA256)
+    hsts = dependencies.fetch(pin['url'], cache / 'hsts.json', pin['sha256'])
+    archive = dependencies.fetch(SQLITE_URL, cache / 'libsqlite3-sys-0.36.0.crate', SQLITE_SHA256)
     with tarfile.open(archive, 'r:gz') as crate:
         header = crate.extractfile('libsqlite3-sys-0.36.0/sqlite3/sqlite3.h').read()
         if not (cache / 'sqlite3.h').exists() or (cache / 'sqlite3.h').read_bytes() != header:
@@ -115,9 +107,6 @@ static ErrorOr<int> export_body_file(int file_id)
         shutil.copy2(args.image_decoder_header, generated / 'LibImageDecoders/RustFFI.h')
         shutil.copytree(source / 'Libraries/LibGfx/ImageFormats', generated / 'LibGfx/ImageFormats', dirs_exist_ok=True)
         run([sys.executable, '-B', source / 'Libraries/LibGfx/TIFFGenerator.py', '-o', generated / 'LibGfx/ImageFormats'])
-    spec = importlib.util.spec_from_file_location('ladybird_dependencies', LADYBIRD / 'dependencies.py')
-    dependencies = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(dependencies)
     generated = dependencies.publish_tree(generated, args.out / 'source')
     staging.cleanup()
 

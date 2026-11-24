@@ -2,6 +2,7 @@
 """Authenticated, reproducible source preparation for native Ladybird libraries."""
 import hashlib
 import functools
+import importlib.util
 import json
 import datetime
 from pathlib import Path
@@ -10,7 +11,12 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import urllib.request
+
+HERE = Path(__file__).resolve().parent
+SHA256_LOCK = HERE / 'inputs-sha256.json'
+_pinned_spec = importlib.util.spec_from_file_location('ladybird_pinned_inputs', HERE.parents[1] / 'tools/pinned.py')
+pinned = importlib.util.module_from_spec(_pinned_spec)
+_pinned_spec.loader.exec_module(pinned)
 
 
 @functools.lru_cache(maxsize=None)
@@ -95,26 +101,41 @@ def publish_tree(source, destination):
 
 
 def fetch(url, archive, checksum):
+    """Use the shared input store without accepting changed local archives.
+
+    Existing upstream SHA-512 pins remain mandatory. Their additional SHA-256
+    lock addresses the same authenticated bytes in Dross's shared input store.
+    """
     archive = Path(archive)
     archive.parent.mkdir(parents=True, exist_ok=True)
+    if len(checksum) not in (64, 128) or any(c not in '0123456789abcdef' for c in checksum):
+        raise ValueError('Expected a pinned SHA-256 or SHA-512 checksum')
     algorithm = 'sha512' if len(checksum) == 128 else 'sha256'
+    sha256, size = checksum, None
+    if algorithm == 'sha512':
+        entries = json.loads(SHA256_LOCK.read_text())['inputs']
+        matches = [entry for entry in entries if entry['sha512'] == checksum]
+        if len(matches) != 1:
+            raise ValueError(f'Missing or duplicate SHA-256 lock for SHA-512 {checksum}')
+        sha256, size = matches[0]['sha256'], matches[0]['bytes']
     def digest(path):
         with path.open('rb') as stream:
             return hashlib.file_digest(stream, algorithm).hexdigest()
-    if not archive.exists():
-        with tempfile.NamedTemporaryFile(dir=archive.parent, delete=False) as download:
-            temporary = Path(download.name)
-            try:
-                with urllib.request.urlopen(url, timeout=120) as response:
-                    shutil.copyfileobj(response, download)
-                download.close()
-                if digest(temporary) != checksum:
-                    raise ValueError(f'{url}: checksum mismatch')
-                temporary.replace(archive)
-            finally:
-                temporary.unlink(missing_ok=True)
-    if digest(archive) != checksum:
-        raise ValueError(f'{archive}: checksum mismatch')
+    if archive.is_symlink() or (archive.exists() and not archive.is_file()):
+        raise ValueError(f'{archive}: expected a regular archive')
+    if archive.exists():
+        if digest(archive) != checksum or pinned.file_sha256(archive) != sha256 or (size is not None and archive.stat().st_size != size):
+            raise ValueError(f'{archive}: checksum mismatch')
+        pinned.add(archive, sha256)
+        return archive
+    # The shared downloader verifies its SHA-256 pin before publication here.
+    # A distinct staging path also supports concurrent architecture builds.
+    with tempfile.TemporaryDirectory(prefix=archive.name + '.', dir=archive.parent) as directory:
+        temporary = Path(directory) / archive.name
+        pinned.fetch(url, sha256, temporary, size=size)
+        if digest(temporary) != checksum:
+            raise ValueError(f'{url}: checksum mismatch')
+        temporary.replace(archive)
     return archive
 
 

@@ -1,0 +1,168 @@
+{
+  "schema": 1,
+  "provenance": "SHA-256 digests calculated only after each archive matched its existing pinned SHA-512 digest. Both are checked by dependencies.fetch.",
+  "inputs": [
+    {
+      "name": "angle-headers.tar.gz",
+      "sha512": "483f29b6eaac5c657a3aeb238e5da48b9dd92aaa0b5eb3b4f95ebd771360cea84249ef6870dac9e1fc3b6f6c8686fa46a7a45a89a912f9b4fc258575065a28c7",
+      "sha256": "f79fafb41e372942f167aa7fd5c2b121bb8dfd89fd2f64b70114b40745f1cd0e",
+      "bytes": 15510456
+    },
+    {
+      "name": "avif.tar.gz",
+      "sha512": "cbf31827884058acc54d3b1fa0f2059f022691609a76e0f913981d5b8c1be60f52069a25b61c888c09e963161d1f4c9bf692c0716ab0ee067a4ccaa4e36d9ce1",
+      "sha256": "2b645287340ba5a631d268b551dc2d72bd73ac33335962dd36dcdb6d8366921d",
+      "bytes": 14665927
+    },
+    {
+      "name": "brotli.tar.gz",
+      "sha512": "460591287d428c8b5a8a2766b5b424d14501fcda12c7118b8f3cc4bfae44b90ac75ca156557f07b6e22542612724d904533e5f70019be07dbbb604c46f03ab69",
+      "sha256": "98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f",
+      "bytes": 646598
+    },
+    {
+      "name": "curl.tar.gz",
+      "sha512": "e1003f374675a6ae50463995a6c705208c4247120093f1fcccf030847161235b3dfc0e40927114ccbc5b4530893990ccb96ec15400ffe4bcb275d26a0499f10e",
+      "sha256": "d0605d5883124ef5ae64c6d2b307e1417c482b362583b57491fdf37d9a99a792",
+      "bytes": 3750602
+    },
+    {
+      "name": "dav1d.tar.gz",
+      "sha512": "7ee5906640495919462b2242c44a8c3cc577fdda52fc25257792f6df919429d54e4a48c315a7a11759385f044f68d3d6573fd720853f447e2d8520a13693827f",
+      "sha256": "a1d5b63d2d38ec9bd03acf643caa51fa22edd1e89c5a109c4807717216bbec07",
+      "bytes": 1748189
+    },
+    {
+      "name": "ffmpeg.tar.gz",
+      "sha512": "21bf3fbcdfd2f41ea6edeab40433fecfe362b09ecaa177a652471b54f9357011b4f74dab18245ab1c26f1a473b94205490baecb42289afd2effd603cd0b22b59",
+      "sha256": "6e374ed621e48faa40639307dff48ba6fe574a509977956d2cce9669b7cc27e9",
+      "bytes": 17319950
+    },
+    {
+      "name": "harfbuzz.tar.gz",
+      "sha512": "697205a571bb3d52d83598e8511e2e21e7cd15630aac32d8deb4354e462efda6a5ce46510cf4a1c18365dffe935cf2e4f1fda65d1779f17c9bb60c503315bf5c",
+      "sha256": "11749926914fd488e08e744538f19329332487a6243eec39ef3c63efa154a578",
+      "bytes": 36853300
+    },
+    {
+      "name": "icu.tar.gz",
+      "sha512": "04a49455e1489030c520a4bfd2664fa2171e7938d08f2acdbbcb1fda976639fd8b1f0704f2eec89ba59a7b6d118ceaab6ec5a096e40d9085a0895d91ce225245",
+      "sha256": "3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0",
+      "bytes": 27977255
+    },
+    {
+      "name": "jpeg.tar.gz",
+      "sha512": "680b97652a51846e1965e70b5498f74ebf9e6eaa31c122546ba7b8eff9fa6b6eb85972802970e94cce4f539518ad421395eaffe121bce7ad7b8f23a9ab9731ef",
+      "sha256": "6f5819c51649bce2571a23b1b0cd41eae2f57fc3f8908c7ec9e7047efb65ca13",
+      "bytes": 2549854
+    },
+    {
+      "name": "llvm-libc.tar.gz",
+      "sha512": "4ab7f1f2c49a661148b38414c16d3600467f43a295ab0383358098eb2434dd0c21ea202da25bcd466d3b8f1b397527dd7793f4a7025f79388492fee291947bed",
+      "sha256": "db3ee51752d716118e3ff1109c7920a32dfc29bd414112e8d18ff6280e608c1c",
+      "bytes": 323556409
+    },
+    {
+      "name": "nghttp2.tar.gz",
+      "sha512": "bb838c3c111d6be59b2a2d73643278a19da52057dbdbf663992b54742fe006c6f760ff4ae36d98745d1aa1a5047666383d96eb8569109724ed2a867b9aae9a68",
+      "sha256": "81c3702fdaee37145c875cb6d1288698e4f755558341fc85335d9750fb718f33",
+      "bytes": 1059250
+    },
+    {
+      "name": "nghttp3.tar.gz",
+      "sha512": "92563853bda19988f64ba92a89f9fa4d71b0377c77da6cf490c606ab62d4d741ed0b6ff4479a230864f5f1741a8fee8d470b10dede6ba9144e75615cb6cd9b5d",
+      "sha256": "f061cc110b932534d5fc6f2c9cf918956cd55de1c3cd0923b6cc0d64ee9d2e30",
+      "bytes": 217569
+    },
+    {
+      "name": "ngtcp2.tar.gz",
+      "sha512": "e01eba5a36b8c16998eaafad08eb9c5812f3f432755a484cd73dda51b958fea6d391860c8e5296a52a3973e9302e851fc66a50d0b759e85c39efe5f3251d6898",
+      "sha256": "bbaa61613f9e79619075f1ce5347f7aa008fd4ee4ffd6964afba4a48ec1dd689",
+      "bytes": 720289
+    },
+    {
+      "name": "openssl.tar.gz",
+      "sha512": "40f0b346a9a5cf4cb37f1ecebdc74750c39a95783710061bfac58964883b0831543ecee0aee9f747ea093781b13c58a543b0b935d222519e3cb19648d77a0276",
+      "sha256": "f3091b7ccb41a11d877b7406b7afc9dd9c5003d299c6bb33cff882127bc06c91",
+      "bytes": 55261814
+    },
+    {
+      "name": "opus.tar.gz",
+      "sha512": "b9a504f8576c977df57caee808412ab95e7424e9a64e3dd4045f05616c3ed58706bc3549195b61e25721e299547509d15206d246d96f1a307b82562b703b412c",
+      "sha256": "bf0b97ec7a65890b8db90ef94c4d6c18de12584c3085031953a10986f5917745",
+      "bytes": 4888071
+    },
+    {
+      "name": "png-apng.patch.gz",
+      "sha512": "a27ed2769b3c8d1703267b807663aa8e543b62355237e223d7731662034dd126951b88117c1038dc976750cf515d7e0e26e4a9278bf951f96ec4ed8f74105db7",
+      "sha256": "29693a9c9953ca1e88e25401ee500ed959e73f93dc98163fa967df71d3e7a990",
+      "bytes": 10680
+    },
+    {
+      "name": "png.tar.gz",
+      "sha512": "2d753e764846a0a75a10f2a00c6f4ae23d2ae37237c69d59d5e619da3f143d59f4ea9ce29c1fb39435df1cef77877c83b042a2275934c353a6603061da2d2dd9",
+      "sha256": "2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5",
+      "bytes": 1600400
+    },
+    {
+      "name": "psl.tar.gz",
+      "sha512": "b9e360fd7eb5f219594de33b705090a68fdf3568b2e017cf6df2d15774bf5165c0976a441648646a5b9a10cb94e292b9bf14e9d0abc1df61697d6d1a9e901ca5",
+      "sha256": "6ae8b6bd4d8632ca0808f496d490f92adf27fee1b4747505ee1a1f2d42a278b9",
+      "bytes": 7004381
+    },
+    {
+      "name": "public_suffix_list.dat",
+      "sha512": "5db12194e4a25bd02b80add28dbdcaa5da7adfda7ff9933098dfbabb815d8058cef6608fa5337fd9af037e28205d9edb4c00b7abce3975316f095efd5d256866",
+      "sha256": "fec2c726dc5f1fe42e863e41299e58954565ddf85eec7681abade762274c236d",
+      "bytes": 341470
+    },
+    {
+      "name": "sfparse.tar.gz",
+      "sha512": "cf5e7ac12af29c7ff77247b71d74e9b109444fd61a52f8b44c4421eb48e23865aba3618371f658d362740df92a21657b5e1298cea1e5685f24dbd7ed3b9ca5d1",
+      "sha256": "cc8256a65a03577654941839e100b3d61fe7f7d69f2a08f9b2f17a123b580b4c",
+      "bytes": 36580
+    },
+    {
+      "name": "simdjson.tar.gz",
+      "sha512": "e76fe4302be3e3646167d0ecffa2b5b8231cd38f4aadbe4ba958daa7e627f53ea36eac610e2d33d2a048ebd4ff08d13518bd281aa173bcb4983aabc76fb529a3",
+      "sha256": "d669fa399613c20bbf7705f057a72984331b223cd5e8d20666ef063dbf97f3e6",
+      "bytes": 8817228
+    },
+    {
+      "name": "skia.tar.gz",
+      "sha512": "f52286fcac1d1b2b45046d7df72cee384b664f0b512c4b4a76bca743747f2113fef6991059b4e71ad804d0209103003ba0f01aa90afac786de20a52e8484018d",
+      "sha256": "7b5158952ebc4e2ce8de19f036b7613e266705003469579d9e98070ead62fc3b",
+      "bytes": 67174831
+    },
+    {
+      "name": "webp.tar.gz",
+      "sha512": "298e0ad4c09392213baf5abb69d330c6203b618800073fe2df91d01d35034197c5d3e29a74573b06971473c52c74514f0e6e0f6c8162f923e2dd15cb1a692aef",
+      "sha256": "93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136",
+      "bytes": 3833512
+    },
+    {
+      "name": "woff2.tar.gz",
+      "sha512": "c788bba1530aec463e755e901f9342f4b599e3a07f54645fef1dc388ab5d5c30625535e5dd38e9e792e04a640574baa50eeefb6b7338ab403755f4a4e0c3044d",
+      "sha256": "add272bb09e6384a4833ffca4896350fdb16e0ca22df68c0384773c67a175594",
+      "bytes": 38934
+    },
+    {
+      "name": "wuffs.tar.gz",
+      "sha512": "5c646fdc8aa61c504ca5569e4c644924ae6b5340b95f4a30eb700fc08a1f006c3e81031fec405eaa08e5ac5c2699cbf88d7e54a193fee0759f044e42ba8334eb",
+      "sha256": "bbf18c23f17f335ded7274e9fcfcf9b625226f1e6b3b2943992cf63033bbcda4",
+      "bytes": 781880
+    },
+    {
+      "name": "zlib.tar.gz",
+      "sha512": "67f3ce120210a69aa05cece6f76d5f45b50d947c095169f0d699732d0182d7d04aec1af56a3fc6bbcc2af91a57e099cd73980b17f7d96ad90aeabbeaafbf1cbc",
+      "sha256": "4331355048e286908260fdbeaa0b8cf75ceaf2907c75855a093a6487c7032aaa",
+      "bytes": 1569065
+    },
+    {
+      "name": "zstd.tar.gz",
+      "sha512": "26e441267305f6e58080460f96ab98645219a90d290a533410b1b0b1d2f870721c95f8384e342ee647c5e968385a5b7e30c2d04340c37f59b3e6d86762c3260c",
+      "sha256": "37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3",
+      "bytes": 2451884
+    }
+  ]
+}

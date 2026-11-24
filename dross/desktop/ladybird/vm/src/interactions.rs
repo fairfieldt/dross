@@ -22,6 +22,8 @@ fn data_url() -> String {
 fn choose(seat: &Channel, at: u64, browser: &Process, x: i32, y: i32, index: usize) {
     let face = oscar_desktop::theme::Theme::FACE;
     let baseline = region(at, face).count;
+    // The seat tracks its pointer separately from the secondary-button edge.
+    input(seat, Input::Pointer { x, y, down: false });
     input(seat, Input::SecondaryPress { x, y });
     wait_color(at, browser, face, baseline + 10_000);
     key(seat, 74, 0); // Home selects the first enabled native menu action.

@@ -208,6 +208,7 @@ fn header(files: &[(&str, u64)]) -> (Vec<u8>, u64) {
 }
 
 fn programs(browser: &Memory, grants: &[(&str, Memory)]) -> Memory {
+    let chooser = image(include_bytes!(env!("OSCAR_LADYBIRD_CHOOSER")));
     let mut files = vec![("oscar-ladybird".to_owned(), browser)];
     for (grant, memory) in grants {
         if let Some(name) = grant.strip_prefix("ladybird-").and_then(|name| name.strip_suffix("-image")) {
@@ -215,6 +216,7 @@ fn programs(browser: &Memory, grants: &[(&str, Memory)]) -> Memory {
         }
     }
     assert_eq!(files.len(), 9, "production launcher needs all eight real helpers");
+    files.push(("oscar-file-chooser".into(), &chooser));
     let sizes: Vec<_> = files.iter().map(|(name, memory)| (name.as_str(), memory.size().unwrap())).collect();
     let (header, size) = header(&sizes);
     let memory = unsafe { Memory::from_raw(sys::mem_create(size.next_multiple_of(4096), 0).unwrap()) };
@@ -230,7 +232,7 @@ fn programs(browser: &Memory, grants: &[(&str, Memory)]) -> Memory {
     }
     let packed = unsafe { std::slice::from_raw_parts(output, size as usize) };
     let index = oscar_desktop::pack::unpack(packed).unwrap();
-    assert_eq!(index.len(), 9);
+    assert_eq!(index.len(), 10);
     assert!(index.iter().all(|(_, bytes)| bytes.starts_with(b"\x7fELF")));
     drop(mapping);
     memory
@@ -257,6 +259,50 @@ fn request_status(channel: &Channel, id: u64, kind: shell_grant::Kind, argument:
     assert_eq!(shell_grant::decode_reply(reply.bytes()), Some((id, expected)), "ordinary launcher request {request:?}");
 }
 
+// Inline handlers include Document in their scope chain. Spell window.close()
+// explicitly, because bare close() would call document.close() instead.
+const CANCEL_PAGE: &str = r#"<!doctype html><title>Picker lifetime</title>
+<style>html,body{margin:0;height:100%;background:#26394b}button{position:absolute;left:40px;width:180px;height:50px;border:0}#child{top:40px;background:#bd7134}#retry{top:120px;background:#965ca7}input{display:none}</style>
+<script>
+let childReady=false, childTimer=false;
+function pickerReady(){childReady=true;return window}
+function pickerTimed(){childTimer=true;let color=childReady&&childTimer?'#286943':'#d62857';document.documentElement.style.background=color;document.body.style.background=color}
+function spawnChild(){let w=window.open('about:blank');w.document.write(`<!doctype html><title>Pending picker</title><style>html,body{margin:0;height:100%;background:#61556e}button{position:absolute;left:40px;top:40px;width:180px;height:50px;border:0;background:#cd9531}input{display:none}</style><body onload="try{if(opener===null){document.body.style.background='#e25141';return}if(typeof opener.pickerReady!=='function'){document.body.style.background='#e2b241';return}if(opener.pickerReady()!==opener){document.body.style.background='#e28641';return}document.body.style.background='#4b2c63'}catch(error){document.body.style.background='#d657a5'}"><button onclick="setTimeout(()=>{document.body.style.background='#25a9b6';try{opener.pickerTimed()}catch(error){document.body.style.background='#dc456f'}finally{window.close()}},5000);document.getElementById('pick').click()">Open file</button><input id=pick type=file>`);w.document.close()}
+</script>
+<button id=child onclick=spawnChild()>Open tab</button><button id=retry onclick="document.getElementById('pick').click()">Open file</button><input id=pick type=file>"#;
+
+fn cancel_picker(shell: &Channel, launcher: &Process, seat: &Channel, at: u64) {
+    request(shell, 6, shell_grant::Kind::Open, "file:///picker-cancel.html");
+    wait_color(at, launcher, 0x26394b, 350_000);
+    let (x, y) = wait_color(at, launcher, 0xbd7134, 6_000).center();
+    click(seat, x, y);
+    let until = sys::after_ms(30_000);
+    loop {
+        for (color, failure) in [(0xe25141, "null opener"), (0xe2b241, "missing opener callback"), (0xe28641, "opener identity changed"), (0xd657a5, "opener callback threw")] {
+            assert!(region(at, color).count < 200_000, "script-created child: {failure}");
+        }
+        if region(at, 0x4b2c63).count >= 350_000 { break; }
+        assert!(launcher.wait_until(Deadline::IMMEDIATE).is_err());
+        assert!(sys::clock() < until, "script-created child did not verify its opener");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    println!("ladybird-launcher-vm: script-created child verified opener and parent callback");
+    let (x, y) = wait_color(at, launcher, 0xcd9531, 6_000).center();
+    click(seat, x, y);
+    // These pixels belong to the actual native chooser, which has no page
+    // content. The child's timer must call the opener and close its own tab
+    // without modal input; only that callback can paint the parent green.
+    wait_color(at, launcher, oscar_desktop::theme::Theme::PAPER, 60_000);
+    wait_color(at, launcher, 0x286943, 350_000);
+    let (x, y) = wait_color(at, launcher, 0x965ca7, 6_000).center();
+    click(seat, x, y);
+    wait_color(at, launcher, oscar_desktop::theme::Theme::PAPER, 60_000);
+    key(seat, 41, 0); // Escape dismisses the second, independent chooser.
+    wait_color(at, launcher, 0x286943, 350_000);
+    request(shell, 7, shell_grant::Kind::Close, "");
+    println!("ladybird-launcher-vm: closing a requesting tab canceled its real chooser; reopen and Escape passed");
+}
+
 pub fn run(windowd: Channel, browser: &Memory, grants: &[(&str, Memory)], epoch: &str,
     network: &mut network::Fixture, seat: &Channel, at: u64)
 {
@@ -267,6 +313,8 @@ pub fn run(windowd: Channel, browser: &Memory, grants: &[(&str, Memory)], epoch:
     let html = b"<!doctype html><style>html,body{margin:0;height:100%;background:#4876a3}</style><title>Launcher selected file</title>";
     let mut selected = files.open("selected.html", open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE, soon()).unwrap();
     selected.write_all(0, html, soon()).unwrap(); selected.sync(soon()).unwrap(); drop(selected);
+    let mut cancel = files.open("picker-cancel.html", open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE, soon()).unwrap();
+    cancel.write_all(0, CANCEL_PAGE.as_bytes(), soon()).unwrap(); cancel.sync(soon()).unwrap(); drop(cancel);
     let broker = Broker::new(files.open_directory_endpoint("", true, soon()).unwrap(), network);
     let resource_image = image(include_bytes!(env!("OSCAR_LADYBIRD_RESOURCED")));
     let fonts = image(include_bytes!(env!("OSCAR_LADYBIRD_FONTS_PACK")));
@@ -334,6 +382,7 @@ pub fn run(windowd: Channel, browser: &Memory, grants: &[(&str, Memory)], epoch:
     wait_color(at, &launcher, 0x5a8b42, 200_000);
     request(&shell, 5, shell_grant::Kind::Close, "");
     assert!(files.open_directory(".apps/oscar-ladybird", false, soon()).is_ok());
+    cancel_picker(&shell, &launcher, seat, at);
     sys::channel_write(stop_launcher.as_handle().as_raw(), b"stop", &[]).unwrap();
     let reply = stop_launcher.receive(Deadline::from_now(Duration::from_secs(30))).unwrap();
     assert_eq!(reply.bytes(), &0i64.to_le_bytes());

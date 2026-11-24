@@ -26,7 +26,7 @@ use alloc::{format, string::String, vec::Vec};
 use dross_abi::rights;
 use dross_rt::{
     Error, Handle,
-    bootstrap::{self, Bootstrap, Builder},
+    bootstrap::{Bootstrap, Builder},
     deadline::{Deadline, Duration},
     owned::OwnedHandle,
     println,
@@ -1893,12 +1893,12 @@ impl Desktop<'_> {
     /// Starts oscar-file-chooser in `window` over the user's files, read-only. Its process and the channel it answers on.
     fn start_chooser(&mut self, request: &oscar_file_chooser::Request, window: Handle) -> Result<(Handle, Handle), i32> {
         use oscar_file_chooser::{CHOOSER, SAVE, UNAVAILABLE};
-        let unavailable = |window: Handle| {
-            let _ = sys::close(window);
-            UNAVAILABLE
-        };
-        let shipped = self.shipped(CHOOSER);
-        let Some(image) = shipped.or_else(|| self.module(CHOOSER)) else { return Err(unavailable(window)) };
+        // The request moved this window here. Retain it and every acquired
+        // attachment until the bootstrap MOVE succeeds, including early exits.
+        let window = unsafe { OwnedHandle::from_raw(window) };
+        let shipped: Option<OwnedHandle> = self.shipped(CHOOSER).map(|image| unsafe { OwnedHandle::from_raw(image) });
+        let image = shipped.as_ref().map(|image| image.as_handle().as_raw())
+            .or_else(|| self.module(CHOOSER)).ok_or(UNAVAILABLE)?;
         let until = Deadline::from_now(Duration::from_secs(10));
         let files = self
             .services
@@ -1906,21 +1906,15 @@ impl Desktop<'_> {
             .and_then(|broker| broker.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until).ok())
             .and_then(|connection| Directory::new(connection.endpoint).ok())
             .and_then(|mut root| root.open_directory_endpoint("", false, until).ok());
-        let Some(files) = files else {
-            if let Some(memory) = shipped {
-                let _ = sys::close(memory);
-            }
-            return Err(unavailable(window));
-        };
-        let (answer, theirs) = match sys::channel_create() {
-            Ok(pair) => pair,
-            Err(_) => return Err(unavailable(window)),
-        };
+        let files = files.ok_or(UNAVAILABLE)?;
+        let (answer, theirs) = sys::channel_create().map_err(|_| UNAVAILABLE)?;
+        let answer: OwnedHandle = unsafe { OwnedHandle::from_raw(answer) };
+        let theirs = unsafe { OwnedHandle::from_raw(theirs) };
         let (width, height) = self.fit(CHOOSER_SIZE);
-        let mut boot = Builder::default()
-            .handle("window", window)
-            .handle("files", files.into_raw())
-            .handle("answer", theirs)
+        let mut owners = Vec::new();
+        let boot = retained_handle(Builder::default(), &mut owners, "window", window);
+        let boot = retained_handle(boot, &mut owners, "files", files);
+        let mut boot = retained_handle(boot, &mut owners, "answer", theirs)
             .value("mode", if request.op == SAVE { "save" } else { "open" })
             .value("extensions", &request.extensions.join(","))
             .value("name", &request.name)
@@ -1932,25 +1926,20 @@ impl Desktop<'_> {
         // Its fonts, as the apps get theirs; or the launcher's own pack.
         let resources = self.services.as_mut().and_then(|broker| view(broker, RESOURCES.1, RESOURCES.2, until));
         match resources {
-            Some(view) => boot = boot.handle(RESOURCES.0, view.into_raw()),
+            Some(view) => boot = retained_handle(boot, &mut owners, RESOURCES.0, view),
             None => {
                 if let Some(pack) = self.b.handle("fonts-pack").and_then(|pack| sys::dup(pack, rights::READ | rights::MAP | rights::TRANSFER).ok()) {
-                    boot = boot.handle("fonts-pack", pack);
+                    boot = retained_handle(boot, &mut owners, "fonts-pack", unsafe { OwnedHandle::from_raw(pack) });
                 }
             }
         }
-        let started = bootstrap::spawn(image, CHOOSER, boot, u64::MAX);
-        if let Some(memory) = shipped {
-            let _ = sys::close(memory);
-        }
-        match started {
+        match spawn::native(image, CHOOSER, boot, owners) {
             Ok(process) => {
-                let _ = sys::channel_bind(answer, self.notify, 1 << PICKER_BIT);
-                Ok((process, answer))
+                let _ = sys::channel_bind(answer.as_handle().as_raw(), self.notify, 1 << PICKER_BIT);
+                Ok((process, answer.into_raw()))
             }
             Err(error) => {
                 println!("launcher: {CHOOSER}: {error:?}");
-                let _ = sys::close(answer);
                 Err(UNAVAILABLE)
             }
         }

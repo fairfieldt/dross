@@ -2,15 +2,17 @@
 """Fetch and verify the pinned Ladybird source; keep generated code elsewhere."""
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path, PurePosixPath
-import shutil
 import tarfile
 import tempfile
-from urllib.request import urlopen
 
 HERE = Path(__file__).resolve().parent
 PIN = json.loads((HERE / 'upstream.json').read_text())
+_spec = importlib.util.spec_from_file_location('ladybird_dependencies', HERE / 'dependencies.py')
+_dependencies = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_dependencies)
 
 
 def digest(path):
@@ -21,21 +23,7 @@ def digest(path):
 def prepare(out=None, archive=None):
     out = Path(out or HERE / 'target/upstream').resolve()
     archive = Path(archive or HERE / 'target/ladybird.tar.gz').resolve()
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    if not archive.exists():
-        with tempfile.NamedTemporaryFile(dir=archive.parent, delete=False) as download:
-            temporary = Path(download.name)
-            try:
-                with urlopen(PIN['archive_url'], timeout=120) as response:
-                    shutil.copyfileobj(response, download)
-                download.close()
-                if digest(temporary) != PIN['archive_sha256']:
-                    raise ValueError('Ladybird archive checksum mismatch')
-                temporary.replace(archive)
-            finally:
-                temporary.unlink(missing_ok=True)
-    if digest(archive) != PIN['archive_sha256']:
-        raise ValueError('Ladybird archive checksum mismatch')
+    _dependencies.fetch(PIN.get('archive_url'), archive, PIN['archive_sha256'])
     prefix = 'ladybird-' + PIN['revision']
     out.parent.mkdir(parents=True, exist_ok=True)
     # A cached source must still match the authenticated archive, including links.
