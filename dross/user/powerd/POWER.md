@@ -315,11 +315,29 @@ those are not written here.
 With `events` on both the SMC owner and powerd, the owner enables notifications
 (`NTAP=1`), keeps every notification that arrives during a command, and sends
 power button (0x7201, data1 0x01 or 0x06) and lid (0x7203) events as four bytes.
-powerd logs them, and a button press sends `done` once on its `session` route
-and selects power-off; init's `require` on that channel then ends the session.
+On the Deck acpid sends the power button (fixed PM1 events and `PNP0C0C`
+notifications) as 16-byte `DPW1` records on the same route (`acpievents` in
+deck.toml); powerd reads type 1 as the button and ignores the volume keys.
 The launcher, given powerd's `power-menu` route, lists Restart and Shut Down;
-choosing one sends `rest` or `poff`, which selects the action the same way. powerd
-also logs the battery percentage, charger and charging state when they change.
+choosing one sends `rest` or `poff`, which selects the action and sends `done` once
+on powerd's `session` route; init's `require` on that channel then ends the session.
+
+A released power button asks the launcher first (`platform::Prompt`): powerd sends
+`pwrb` on `power-menu`, and the launcher shows its Shut Down / Restart / Cancel
+dialog in a system window over everything and answers `show`. The choice comes
+back as `poff` or `rest`, as from the menu, or `cncl`, which ends nothing. A press
+while the dialog is up asks again; the launcher keeps it open and answers `show`
+again. With no `power-menu` route (a headless or test image), or no `show` within
+3 s, the button selects power-off and ends the session, as it always has, so the
+button is never a no-op. The hardware's own long press (`PowerHeld`, the firmware's
+forced off) is unchanged. A keyboard's Power key (and a phone's, through the seat)
+reaches the same dialog through the window server (`PWRK` to the launcher); on a
+platform whose catalog entry provides `phone`, a short press locks the screen and
+holding it for 0.8 s asks for the dialog. `tools/check-session-power.py` covers
+`button` (no launcher), `button-dialog-off`, `button-dialog-restart`,
+`button-dialog-cancel` and `button-silent` (a launcher that never answers), and
+`desktop/ui-native/test-qemu.py --power` and `--power-lock` the dialog itself.
+powerd also logs the battery percentage, charger and charging state when they change.
 
 `aarch64/apple/build-power-test.py` builds the four-process J413 graph used on
 hallow (`--action reboot|poweroff|kernel`, `--button`); run it with `run.py

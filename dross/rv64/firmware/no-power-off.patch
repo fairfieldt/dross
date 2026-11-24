@@ -1,0 +1,16 @@
+--- a/platform/generic/sifive/fu740.c
++++ b/platform/generic/sifive/fu740.c
+@@ -45,8 +45,12 @@
+ static int da9063_system_reset_check(u32 type, u32 reason)
+ {
+ 	switch (type) {
++	/*
++	 * Dross: nothing can power the Unmatched on again without a person at its power button, so this
++	 * firmware refuses power-off (dross/rv64/firmware/README.md). A shutdown request halts instead.
++	 */
+ 	case SBI_SRST_RESET_TYPE_SHUTDOWN:
+-		return 1;
++		return 0;
+ 	case SBI_SRST_RESET_TYPE_COLD_REBOOT:
+ 	case SBI_SRST_RESET_TYPE_WARM_REBOOT:
+ 		return 255;

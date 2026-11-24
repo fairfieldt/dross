@@ -1337,7 +1337,7 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     let managed = args.values.iter().find(|(name, _)| name == "graphics-owner");
     if managed.is_some_and(|(_, name)| name != "trashcan"
         || !NATIVE_GRAPHICS.load(core::sync::atomic::Ordering::Relaxed)
-        || !argv.contains(&"/data/trashcan/trashcan") || !argv.contains(&"serve")
+        || !argv.contains(&graphics::MODEL_SERVER) || !argv.contains(&"serve")
         || args.handles.iter().any(|(name, _)| name == "control")) {
         println!("managed hosted graphics owner requires the SDK server and private native control");
         return None;

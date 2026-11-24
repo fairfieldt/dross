@@ -106,7 +106,16 @@ impl Layout {
         self.color(BACKGROUND)
     }
 
-    pub fn draw(self, mut write: impl FnMut(usize, u32)) {
+    pub fn draw(self, write: impl FnMut(usize, u32)) {
+        self.draw_screen(ISA, write);
+    }
+
+    /// The session's end, in the boot screen's style: the wordmark, and what is happening under it.
+    pub fn draw_ending(self, ending: Ending, write: impl FnMut(usize, u32)) {
+        self.draw_screen(ending.text(), write);
+    }
+
+    fn draw_screen(self, subtitle: &[u8], mut write: impl FnMut(usize, u32)) {
         // Clear in physical scanline order, also on rotated panels.
         let (width, height) = match self.rotation {
             Rotation::Normal => (self.width, self.height),
@@ -118,14 +127,14 @@ impl Layout {
                 write(y * self.stride + x, background);
             }
         }
-        self.draw_signature(write);
+        self.draw_signature(subtitle, write);
     }
 
-    fn draw_signature(self, mut write: impl FnMut(usize, u32)) {
+    fn draw_signature(self, subtitle: &[u8], mut write: impl FnMut(usize, u32)) {
         // Fit both lines even if an EDID mode is unusually wide or the
         // rotation puts the panel's short dimension across the type.
         let unit = (self.width / 240).clamp(1, 16).min(self.height / 24);
-        let arch_cols = (ISA.len() * 7).saturating_sub(2);
+        let arch_cols = (subtitle.len() * 7).saturating_sub(2);
         let arch_unit = (self.height / 450).clamp(1, 4).min(self.width / arch_cols.max(1));
         let gap = 3 * unit;
         let word_x = (self.width - WORD[0].len() * unit) / 2;
@@ -143,7 +152,7 @@ impl Layout {
         let arch_x = (self.width - arch_cols * arch_unit) / 2;
         let arch_y = top + WORD.len() * unit + gap;
         let arch_color = self.color(ARCH);
-        for (col, &b) in ISA.iter().enumerate() {
+        for (col, &b) in subtitle.iter().enumerate() {
             for row in 0..8 {
                 let bits = font::row(b, row);
                 for bit in 0..5 {
@@ -205,6 +214,37 @@ impl Layout {
             if !write(offset, step, pixels) {
                 break;
             }
+        }
+    }
+}
+
+/// How a session ends, as powerd tells the display owner (`session-end`: `restart` or `off`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ending {
+    Restarting,
+    ShuttingDown,
+}
+
+impl Ending {
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        match message {
+            b"restart" => Some(Self::Restarting),
+            b"off" => Some(Self::ShuttingDown),
+            _ => None,
+        }
+    }
+
+    pub const fn message(self) -> &'static [u8] {
+        match self {
+            Self::Restarting => b"restart",
+            Self::ShuttingDown => b"off",
+        }
+    }
+
+    const fn text(self) -> &'static [u8] {
+        match self {
+            Self::Restarting => b"Restarting",
+            Self::ShuttingDown => b"Shutting down",
         }
     }
 }

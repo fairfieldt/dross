@@ -48,6 +48,8 @@ pub(super) struct Desktop {
     pub clock_pressable: bool,
     /// Where along the taskbar the last reported press was, so that its panel opens above it.
     pub tray_anchor: i32,
+    /// The lock screen, while it's up (server_power).
+    pub lock: Option<super::power::Lock>,
 }
 fn tray_width(icons: usize) -> u32 {
     TRAY_W.max(6 + TRAY_STEP * icons as u32 + 2)
@@ -60,7 +62,7 @@ fn apps<'a>(windows: &'a [Window], tray: &[Client]) -> Vec<&'a Window> {
     let mut result: Vec<&Window> = Vec::new();
     let mut roots: Vec<_> = windows
         .iter()
-        .filter(|w| !w.popup && w.parent.is_none() && !tray.contains(&w.owner))
+        .filter(|w| !w.popup && !w.system && w.parent.is_none() && !tray.contains(&w.owner))
         .collect();
     roots.sort_by_key(|w| w.id);
     for w in roots {

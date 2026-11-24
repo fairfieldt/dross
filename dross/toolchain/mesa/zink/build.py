@@ -81,7 +81,7 @@ def prepare_frontend(root, out):
             shutil.rmtree(directory)
         directory.mkdir(parents=True)
         for target, path in imports['frontend_files'].items():
-            data = subprocess.check_output(['git', 'show', imports['servo_commit'] + ':' + path], cwd=REPO)
+            data = (HERE / 'frontend' / target).read_bytes()
             if hashlib.sha256(data).hexdigest() != imports['inputs'][path]['sha256']:
                 raise ValueError('changed committed frontend input: ' + path)
             destination = directory / target
@@ -181,7 +181,7 @@ def main():
                    PKG_CONFIG_SYSROOT_DIR=str(qualified / 'stage'))
         compiler = MESA_TOOLS / 'compiler.py'
         mapping = SDK / 'native-gpu/symbols.map'
-        objcopy = Path('/opt/homebrew/opt/llvm@20/bin/llvm-objcopy')
+        objcopy = tools.build_objcopy()
         command = [str(compiler), f'--dross-arch={args.arch}', '--dross-runtime-archive=' + str(runtime),
                    '--dross-gpu-namespace=' + str(mapping), '--dross-gpu-objcopy=' + str(objcopy)]
         compiler_identity = {'compiler_sha256': tools.sha(compiler),

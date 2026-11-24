@@ -9,11 +9,12 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import urllib.request
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = ROOT / 'target/native-graphics'
+sys.path.insert(0, str(ROOT.parent / 'tools'))
+import pinned  # noqa: E402
 LOG = ROOT.parents[1] / 'results/native-graphics'
 INPUTS = [
     ('mesa-26.1.6', 'tar.xz', 'https://archive.mesa3d.org/mesa-26.1.6.tar.xz',
@@ -52,12 +53,8 @@ def main():
     source_records = []
     for name, extension, url, digest in INPUTS:
         archive = OUT / 'sources' / f'{name}.{extension}'
-        if not archive.exists():
-            temporary = archive.with_suffix(archive.suffix+'.download')
-            urllib.request.urlretrieve(url, temporary)
-            if sha(temporary) != digest:
-                raise SystemExit(f'Hash mismatch: {url}')
-            temporary.replace(archive)
+        # From the input store first (tools/pinned.py), so an upstream that drops a version can't break the build.
+        pinned.fetch(url, digest, archive)
         if sha(archive) != digest:
             raise SystemExit(f'Hash mismatch: {archive}')
         patch = HERE / 'patches' / f'{name}.patch'

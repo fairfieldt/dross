@@ -36,7 +36,8 @@ def main():
     parser.add_argument('--port', required=True, help='verified hallow primary m1n1 serial port')
     parser.add_argument('--power-off', action='store_true',
                         help='the session ends by powering off: pass if m1n1 stays away for the recovery window, then wait for a power-button start')
-    parser.add_argument('--out', type=Path, required=True, help='new evidence directory under the primary results/')
+    parser.add_argument('--out', type=Path, required=True,
+                        help='new evidence directory outside target/: under results/, or a cargo xtask session\'s')
     parser.add_argument('--restart-qualification', type=Path, help='exact compile-time qualification build manifest')
     parser.add_argument('--urgent-low-qualification', type=Path, help='exact private LOW/control build manifest')
     parser.add_argument('--urgent-low-elf', type=Path, help='exact ELF bound to the LOW/control Image')
@@ -83,8 +84,8 @@ def main():
     except (ValueError, KeyError, OSError, UnicodeError, TypeError) as error:
         parser.error(str(error))
     out = args.out.resolve()
-    if 'results' not in out.parts or 'target' in out.parts or out.exists():
-        parser.error('--out must be a new directory under results/, outside target/.')
+    if 'target' in out.parts or out.exists():
+        parser.error('--out must be a new directory outside target/.')
     tools = args.tools.resolve()
     manifest = json.loads((tools / 'host-tools.json').read_text())
     from serial.tools import list_ports

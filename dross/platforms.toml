@@ -1,0 +1,216 @@
+# Every target's build, install and run, for `cargo xtask build|install|run|stop|status TARGET` (tools/platform.py).
+# README.md, "Build, install and run", is the user's view of this file.
+
+# Builds run on the target's builder (`builder`, default voyage), from a git mirror there: `cargo xtask build` pushes
+# the commit, builds it in that target's persistent tree (incremental, like any checkout) and keeps the image under
+# builds/. Run on the builder itself, it builds the same way without SSH. Inputs that can't be built from this tree are
+# pinned by SHA-256 and kept in the builder's input store (tools/pinned.py), so they never depend on an upstream mirror
+# still serving an old version; a builder with input_mirror copies a declared input it lacks from that store.
+# setup: a file the builder's shell sources first; path: prepended to PATH; wrap: what runs the build (its priority).
+[builders.voyage]
+host = "voyage.tdf.sh"
+root = "/storage/dross-build"            # dross.git, trees/TARGET, builds/TARGET, cache/
+input_store = "/storage/dross-inputs"    # tools/pinned.py's DROSS_INPUT_STORE
+setup = "$HOME/claude-work/dross-tools/env.sh"   # the builder's pinned Rust and Zig on PATH
+path = ["$HOME/claude-work/dross-tools/gbin"]
+wrap = "nice -n 19 ionice -c3"
+jobs = 8
+
+# Pinkerton, the Apple-silicon Mac that controls hallow: the M2 GPU's Mesa (Asahi's shader compiler) builds with the
+# host LLVM 20.1.8, libclc, SPIRV-LLVM-Translator and SPIRV-Tools from Homebrew (toolchain/mesa/build-asahi.py checks
+# that cohort), so hallow builds here.
+[builders.pinkerton]
+host = "pinkerton"
+root = "/Users/fairfieldt/.local/state/dross/build"
+input_store = "/Users/fairfieldt/.cache/dross/inputs"
+input_mirror = "voyage.tdf.sh:/storage/dross-inputs"
+path = ["/opt/homebrew/bin"]
+wrap = "nice -n 10"
+jobs = 12
+
+# Files no step can build, by hash. Each lands at the path named here, under its input's directory in cache/.
+[inputs.quake]
+files = { "id1/pak0.pak" = "35a9c55e5e5a284a159ad2a62e0e8def23d829561fe2f54eb402dbc0a9a946af" }
+
+# Hallow's firmware, which no step can build: the J413 trackpad firmware aarch64/apple/firmware.py extracts from
+# Apple's macOS 13.5 restore image (on macOS only), and the BCM4387 Wi-Fi and Bluetooth firmware and the camera daemon
+# holding the IMX558 calibration, from macOS's /usr/share/firmware and /usr/sbin (aarch64/apple/desktop.py).
+[inputs.hallow-firmware.files]
+"tpmtfw-j413.bin" = "f06776c81796d4da6cd80efbbb4f773f545c97a6c9ac58a3ea69938e830f6c5d"
+"wifi/maldives.trx" = "a39a3774d54870aa7961cfdab2f0d3c9b97c0043c91f21d287c873f9102d80d0"
+"wifi/P-hokkaido_M-TPHN_V-u__m-4.7.txt" = "289f1a152e4732429ca5bef14efea1aac46ea10dba883fcc8949ce1ac65f893d"
+"wifi/hokkaido.clmb" = "a7cf9696ae0bf8c3210183c5e71711664ff30e14d6bc6a87bb34f9d37ed5d8d1"
+"wifi/hokkaido.txcb" = "8daf7c194799a42c8e1a5537139df340deb3096507f3f96e4aca726cfa47697f"
+"bluetooth/BCM4387C2_24.1.640.5755_PCIE_macOS_HokkaidoES2_CLPC_OS_USI_20260204.bin" = "0a31c9b2202591429d39a2dedaa68039996cee551d9934b7d464565279377620"
+"bluetooth/BCM4387C2_Final_PCIE_macOS_HokkaidoES2_CLPC_OS_USI_K_R_202120317.ptb" = "979c51e8bbb37657de0e49e964922a9ee3aee83a5e63df6ff88b0714b74c4a98"
+"camera/appleh13camerad" = "ee9532688c75ad4ea64257753e5cd2a4cd236bcbb080f1e57edbad851522d169"
+
+# Hallow's SSH test keys: the host key its images serve and the client key they authorize for root, which every hallow
+# tool on the controller uses (~/.config/dross/apple-m2-20261110/aarch64 there). Images carry them anyway.
+[inputs.hallow-keys.files]
+"test-hostkey" = "fff7eed969ba00dedb5ae2857c989e375f6c281eb055c607ae2132eb042cb801"
+"test-hostkey.pub" = "b980bedfad7cac1ece01402e9f122b5d14dd848fea33f09a14b4e61388333a45"
+"test-client" = "12f86d75e97bacbc5bbab9ccb8b8be75e028c9dff813355b714bd5981990200c"
+"test-client.pub" = "9c1b139d68ef1ae1dff48ace1da6b5a91c0afbdb282434f5d667cdda7b2a2c41"
+"test-stranger" = "86daa19522417a12000c689a8cd73e844ad548931166a9ff05e0a87b07ae8588"
+"test-stranger.pub" = "e360b2a3ae49f44e5ac9031f432f9079459cf4cb4f2a78476ff581d133f5b4e7"
+
+# The Mac Pro's Tahiti firmware (deck/build-desktop.py mac_firmware), Debian's firmware-amd-graphics as voyage had it
+# in /usr/lib/firmware; radeon/TAHITI_mc.bin is Debian's link to PITCAIRN_mc.bin, pinned by its contents.
+[inputs.indite-firmware.files]
+"amdgpu/tahiti_ce.bin" = "04027c3a7c875aaf581ca438ae5ff93ec90002e0e057dc107e7b47048331ee3c"
+"amdgpu/tahiti_mc.bin" = "d33b357cce7af8eabea0fa22197131e7a337fd4201a8cff96ad288cd882af533"
+"amdgpu/tahiti_me.bin" = "87617358bb876187786c422c3456fef1d072e6532382ecace0847259045131cb"
+"amdgpu/tahiti_pfp.bin" = "aabdb871219fe135cb125c4e38adababdd27a02519324f5534abc00f46b24b5b"
+"amdgpu/tahiti_rlc.bin" = "46da3468097bb48a24ba47d0cc883695752d8e4f1d333c8a8bdb6e339894bac3"
+"amdgpu/tahiti_smc.bin" = "6fa1ebd7df9eabfe5764e3f4f1791bfb87a0c9ba970698680bf276b71e5cfa51"
+"radeon/TAHITI_ce.bin" = "ff33893f2264ba1bfc070695f9460a533a76f05c34384010718d83f6f564b1d6"
+"radeon/TAHITI_mc.bin" = "cda77c1cbc61ff40dda4675d131aca53b46954b04073e1be57364fe346629539"
+"radeon/TAHITI_mc2.bin" = "1922565d824fccb4624ca9f351cdd88ba1e0337b5c00f68340383d13568ae27f"
+"radeon/TAHITI_me.bin" = "935832c3f400058cef156a0e00746849d34c054000e66aa5dd672310a9f1c47e"
+"radeon/TAHITI_pfp.bin" = "5aff5ef8efda66332358ddb45c6b3b0d87fe9f06afc48f0ecbc24d00363b4ff5"
+"radeon/TAHITI_rlc.bin" = "1816d3a799a873b598bbdf774b0eeee7e29610384efbf7cacdc0fae724ad6acd"
+"radeon/TAHITI_smc.bin" = "d2b41651d0939b3f119cece25649891a549a755b10d5ecda2a015c812960e539"
+
+# The Steam Deck's Van Gogh firmware (deck/build-desktop.py FW_NAMES) with the manifests of where it was captured.
+[inputs.deck-firmware.files]
+"vangogh_asd.bin" = "3dc9ddf8d19366aa65f33dcdfbff1bf7b84b8e5582f214fae0d8544a847b9136"
+"vangogh_ce.bin" = "fed58435d45f401fac6047fc08c7a80711009fc91de9ae75b262455dd7c691bd"
+"vangogh_dmcub.bin" = "a9fd60b41b5924f8826a7d604c667716ef38c9af156ef42ad2651807b4fb2654"
+"vangogh_me.bin" = "923e05a4d86dbeafa9129072301bd230d6c03769ec1ce55e25b11d4bc42ce19e"
+"vangogh_mec.bin" = "cadf8d6182ae14fc0fc8605673a4e707973fa938713e131e739ed1af97515d44"
+"vangogh_mec2.bin" = "cadf8d6182ae14fc0fc8605673a4e707973fa938713e131e739ed1af97515d44"
+"vangogh_pfp.bin" = "0e82f77cf4c39746195d1484b3ba51122277f4223c56872397271b76ed4ca9f3"
+"vangogh_rlc.bin" = "a3512355132203d8aca122e246b3fa8dcf5aa13c064011e8ffedf5674656b58b"
+"vangogh_sdma.bin" = "7e81b24cb357e3373bf0d7b94bff53c8b0225fd87d07d6940d98241d9ec572fd"
+"vangogh_toc.bin" = "2ca90c91f7e1756d5c1bd5443007768c692fbe14a228eb5a87e47953c62f5d75"
+"graphics-manifest.json" = "e0a560af719842de13c2790d6851d0f5af399d78574d4a1b3cce15ba9d5a6c2f"
+"psp-manifest.json" = "749abd61c242b542b5b5b6017af1559ce48ccbd725fa23d4a173b54ad0257be7"
+
+# The x86 desktops' SSH identity. The image serves `hostkey` (private: the store keeps it 0600, and only the builder,
+# which must put it in the image, ever gets it) and authorizes `authorized_keys`: the controller's client key
+# (~/.config/dross/deck-ssh/client.pub, which stability/mac_run.py, mac_installed.py and deck_run.py log in with) and
+# the machine's own root key (~/.config/dross/MACHINE/root.pub). Private client keys never leave the controller.
+[inputs.indite-keys.files]
+"hostkey" = "993f5a0b5fa2b9897d3a5e09db6a988115a443bc38bbc976e4f401651673912e"
+"authorized_keys" = "491f3285d46546ed47dabf1e36de047bf93fd5e4b58ec534685041d737e753b6"
+
+[inputs.deck-keys.files]
+"hostkey" = "993f5a0b5fa2b9897d3a5e09db6a988115a443bc38bbc976e4f401651673912e"
+"authorized_keys" = "7e16e74cb57bebf474983f5bae6d3c970867aa4b3f6a7ec07841c24d86c9fa48"
+
+# pi and Webb3 for x86 (linux/pi/prepare.py), which builds from the webb3 repository rather than this tree: the
+# immutable runtime the desktops' data trees carry, by the hash its manifest records.
+[inputs.pi-runtime-x86.files]
+"runtime.tar" = "0bf63b0984108e266311ef532903589a74dd4520e30abdb2e6ac21428578ac6e"
+
+# The Deck's boot target (stability/boot_return_policy.py freeze, from SteamOS's EFI variables on 2026-11-09): the
+# boot.return module the image carries, which arms its return to SteamOS (entry 0000) once started from entry D032, and
+# boot-target.json, what stability/deck_boot_target.py selects and checks it by. The controller takes boot-target.json
+# from its own input store (`controller_inputs`).
+[inputs.deck-boot-target.files]
+"boot.return" = "9fe464d7e48be41ee6777438e2812c7d2111ab530b3ac7db4f4078106c06dad8"
+"boot-target.json" = "679246e4add7dc05b114a174923d97689cd9a6fabf6589d435e7c5957583d3a0"
+
+# One table per target. builder: the [builders] table that builds it (default voyage); image: `cargo xtask image`
+# platform; browser: the browser's architecture; quake: pass --quake-data; ssh_key: the build's client key the image authorizes, kept beside the image; args: the rest of the
+# image command; env: the build's environment; install and run: how the image reaches the machine and starts.
+[targets.five]
+description = "HiFive Unmatched (Five): the desktop graph on the Radeon Cedar, booted into RAM over the network"
+image = "five"
+browser = "riscv64"
+quake = true
+# The image authorizes this client key for root (unix/stage.py); `stop` uses it to reboot as a shell would.
+ssh_key = "unix/target/riscv64/test-client"
+env = { DROSS_LINUX_ARCH = "riscv64", CC_riscv64gc_unknown_none_elf = "/usr/bin/clang", AR_riscv64gc_unknown_none_elf = "/usr/bin/llvm-ar" }
+# The image boots from RAM; Six's developer tools (Rust, C, Git, rust-analyzer) live on the data disk, /disk/tools.
+disk_tools = "riscv64"
+install = "disk-tools"  # puts them on the running board's disk (cargo xtask run five first)
+run = "five-desktop"    # stability/five_desktop.py: gpuq lease, boot, READY, held until stop
+
+[targets.hallow]
+description = "MacBook Air M2 (hallow): the whole machine's desktop, booted into RAM through the m1n1 gate over pinkerton's development cable, or installed on DROSSBOOT"
+builder = "pinkerton"
+image = "hallow"
+browser = "aarch64"
+quake = true
+# The image authorizes this client key for root: hallow's own test key, from inputs.hallow-keys.
+ssh_key = "unix/target/aarch64/test-client"
+# OS updates (boot-update serves DROSSBOOT, so `install` works from the running system) and the tailnet node.
+args = ["--firmware", "{inputs.hallow-firmware}/tpmtfw-j413.bin", "--wifi-firmware", "{inputs.hallow-firmware}/wifi",
+        "--bluetooth-firmware", "{inputs.hallow-firmware}/bluetooth",
+        "--camera-daemon", "{inputs.hallow-firmware}/camera/appleh13camerad", "--boot-update", "--tailscale"]
+env = { DROSS_LINUX_ARCH = "aarch64", DROSS_TEST_KEYS = "{inputs.hallow-keys}" }
+install = "hallow-drossboot"   # aarch64/apple/platform_session.py install: boot.bin onto DROSSBOOT, then boots it
+run = "hallow-ram"             # aarch64/apple/platform_session.py: gpuq lease, RAM boot through the gate, READY, held until stop
+
+# The Mac Pro 6,1 (indite): the desktop on both D700s, installed beside Debian. `install` puts DROSS.EFI under
+# /var/lib/dross/indite/releases/ with a GRUB loader (stability/indite_install.py); `run` selects it for one boot and
+# holds it until `stop`, which returns the machine to Debian (stability/mac_installed.py through run_prepared.py).
+# Its address comes from DHCP. --trashcan-in-place starts the model server already on its USB data disk.
+[targets.indite]
+tree = "indite"         # one x86_64 tree for indite, the Deck and x86-vm (same Unix build, Mesa and browser); its builds embed its path, so it keeps the name it was made with
+description = "Mac Pro 6,1 (indite): the desktop on both D700s, installed beside Debian and booted once per run from GRUB"
+image = "indite"
+browser = "x86_64"
+args = ["--firmware", "{inputs.indite-firmware}", "--host-key", "{inputs.indite-keys}/hostkey",
+        "--authorized-key", "{inputs.indite-keys}/authorized_keys", "--data", "--six", "--trashcan-in-place",
+        "--quake-data", "{inputs.quake}", "--pi-runtime", "{inputs.pi-runtime-x86}/runtime.tar",
+        "--pi-runtime-sha256", "0bf63b0984108e266311ef532903589a74dd4520e30abdb2e6ac21428578ac6e"]
+install = "indite-grub"   # stability/indite_install.py: DROSS.EFI and its loader, inside the controller's lease
+run = "indite-installed"  # run_prepared.py's indite-installed profile: lease, one boot of the installed image, READY, held until stop
+
+# The Steam Deck LCD (deck): the desktop from its microSD card, with its data on the card's second partition. `install`
+# replaces the card's EFI image from SteamOS (stability/deck_install.py); `run` selects it for one boot through the
+# armed boot.return and holds it until `stop`, which returns to SteamOS (stability/deck_boot_target.py).
+[targets.deck]
+tree = "indite"         # one x86_64 tree for indite, the Deck and x86-vm (same Unix build, Mesa and browser); its builds embed its path, so it keeps the name it was made with
+description = "Steam Deck LCD (deck): the desktop from its microSD card, selected once per run from SteamOS"
+image = "deck"
+browser = "x86_64"
+args = ["--firmware", "{inputs.deck-firmware}", "--host-key", "{inputs.deck-keys}/hostkey",
+        "--authorized-key", "{inputs.deck-keys}/authorized_keys", "--sd-data", "--six",
+        "--boot-return-policy", "{inputs.deck-boot-target}/boot.return",
+        "--quake-data", "{inputs.quake}", "--pi-runtime", "{inputs.pi-runtime-x86}/runtime.tar",
+        "--pi-runtime-sha256", "0bf63b0984108e266311ef532903589a74dd4520e30abdb2e6ac21428578ac6e"]
+controller_inputs = ["deck-boot-target"]
+install = "deck-sd"       # stability/deck_install.py: the card's EFI image, from SteamOS, inside the controller's lease
+run = "deck-sd"           # stability/deck_boot_target.py: lease, one boot of the card, READY, held until stop
+
+# The virtual machines. run = "vm": tools/vm_session.py boots the build under QEMU on vm.host and leaves it running,
+# ready once the launcher has listed the catalog's apps and started the terminal; `stop` ends it as a shell's reboot
+# would (through powerd), and QEMU exits at the reset. There is nothing to install: the image is the build, and each
+# run boots a fresh copy of it (its data disk included).
+[targets.x86-vm]
+tree = "indite"         # one x86_64 tree for indite, the Deck and x86-vm (same Unix build, Mesa and browser); its builds embed its path, so it keeps the name it was made with
+description = "x86 QEMU desktop: the one desktop graph on q35 (Intel IOMMU, e1000, NVMe, xHCI, HDA) under KVM on voyage"
+image = "x86-vm"
+browser = "x86_64"
+ssh_key = "unix/target/test-client"   # unix/build.py's test client: the image's root authorized_keys
+install = "none"
+run = "vm"
+vm = { host = "voyage.tdf.sh", kind = "x86-vm" }   # KVM: never TCG
+
+[targets.aarch64]
+description = "AArch64 QEMU virt desktop (virtio disk, network, input and display) under HVF on pinkerton"
+# Its browser's Mesa needs the LLVM 20.1.8 cohort, as hallow's does: it builds on pinkerton, in hallow's tree (the
+# same AArch64 Unix build, Mesa and browser), one build at a time.
+builder = "pinkerton"
+tree = "hallow"
+image = "aarch64"
+browser = "aarch64"
+ssh_key = "unix/target/aarch64/test-client"
+install = "none"
+run = "vm"
+vm = { host = "pinkerton", kind = "aarch64" }      # HVF on Apple silicon
+
+[targets.five-vm]
+description = "Five's desktop graph on QEMU virt riscv64 (bochs-display, NVMe, xHCI): TCG on voyage, never on the Mac"
+image = "five-vm"
+tree = "five"           # Five's graph and its Mesa r600: built in Five's tree, one build at a time
+browser = "riscv64"
+quake = true
+env = { DROSS_LINUX_ARCH = "riscv64", CC_riscv64gc_unknown_none_elf = "/usr/bin/clang", AR_riscv64gc_unknown_none_elf = "/usr/bin/llvm-ar" }
+install = "none"
+run = "vm"
+vm = { host = "voyage.tdf.sh", kind = "five-vm" }  # no network card: stop types `reboot` into its terminal

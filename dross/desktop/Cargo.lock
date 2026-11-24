@@ -1647,6 +1647,7 @@ dependencies = [
  "oscar-text-native",
  "oscar-ui",
  "oscar-ui-native",
+ "png",
 ]
 
 [[package]]

@@ -25,7 +25,7 @@ fn main() {
     );
     let compiler = here.join("../mesa/compiler.py");
     let mapping = here.join("../native-gpu/symbols.map");
-    let objcopy = "/opt/homebrew/opt/llvm@20/bin/llvm-objcopy";
+    let objcopy = build_objcopy(&here);
     let mut objects = Vec::new();
     for source in [here.join("compat.c"), here.join("uapi.c"), here.join("../native-gpu/files.c")] {
         let name = source.file_name().unwrap().to_str().unwrap().to_owned();
@@ -77,4 +77,18 @@ fn main() {
     for path in [compiler, mapping, header, here.join("include/native_agx.h")] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
+}
+
+/// The objcopy the Mesa builds use (toolchain/mesa/gpu_namespace.py, build_objcopy): Homebrew's LLVM 20 on the Mac,
+/// else the pinned Rust llvm-tools or the host's llvm-objcopy.
+fn build_objcopy(here: &std::path::Path) -> String {
+    let found = Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg("-c")
+        .arg("import sys; sys.path.insert(0, sys.argv[1]); import gpu_namespace; print(gpu_namespace.build_objcopy())")
+        .arg(here.join("../mesa"))
+        .output()
+        .unwrap();
+    assert!(found.status.success(), "llvm-objcopy: {}", String::from_utf8_lossy(&found.stderr));
+    String::from_utf8(found.stdout).unwrap().trim().to_owned()
 }

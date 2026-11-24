@@ -163,5 +163,14 @@ class BrowserProbeIsRadioFree(unittest.TestCase):
         self.assertIn('%usb-session-ms=20000', text)
 
 
+
+class PowerKey(unittest.TestCase):
+    def test_the_phones_power_key_locks_the_screen(self):
+        # The catalog says the phone is a handset (`phone`): its window server locks on a short press of the power key
+        # and asks the launcher for the power dialog on a hold.
+        for board in ('enchilada', 'fajita'):
+            [session] = [line for line in shell_image.configuration(board, None).splitlines() if 'oscar-session' in line]
+            self.assertIn('%power-key=lock', fields(session))
+
 if __name__ == '__main__':
     unittest.main()

@@ -121,11 +121,12 @@ class Remote:
         return json.loads((self.out/(action+'.stdout')).read_text())
 
 
-def build_loader(builder, config, out):
+def build_loader(builder, config, out, loader_root='/storage/claude-work'):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]*', builder): raise ValueError('invalid builder host')
     cfg = loader_config(config['before']['root_uuid'], config['token'], config['before']['linux_entry']['selector'])
     (out/'grub.cfg').write_text(cfg)
-    destination = '/storage/claude-work/indite-persistent-loader-'+config['token']+'/results'
+    if not re.fullmatch(r'/[A-Za-z0-9_./-]+', loader_root) or '..' in loader_root.split('/'): raise ValueError('invalid loader root')
+    destination = loader_root+'/indite-persistent-loader-'+config['token']+'/results'
     script = '''import hashlib,json,subprocess,sys
 from pathlib import Path
 p=Path(sys.argv[1]);p.mkdir(parents=True,exist_ok=False)
@@ -162,7 +163,7 @@ def output(path):
     return path
 
 
-def install(image, source, sha256, out, ticket, builder='voyage.tdf.sh'):
+def install(image, source, sha256, out, ticket, builder='voyage.tdf.sh', loader_root='/storage/claude-work'):
     if not re.fullmatch('[0-9a-f]{40}', source) or not re.fullmatch('[0-9a-f]{64}', sha256):
         raise ValueError('full source commit and SHA-256 are required')
     artifact = run_manifest.artifact_info(image)
@@ -173,7 +174,7 @@ def install(image, source, sha256, out, ticket, builder='voyage.tdf.sh'):
     config = {'token':uuid.uuid4().hex,'source':source,'sha256':sha256,'size':artifact['size']}
     remote = Remote(out); config['before'] = remote.action('baseline', config)
     (out/'baseline.json').write_text(json.dumps(config['before'],indent=2)+'\n')
-    loader, built = build_loader(builder, config, out)
+    loader, built = build_loader(builder, config, out, loader_root)
     config.update(loader_size=built['size'], loader_sha256=built['sha256'])
     (out/'inputs.json').write_text(json.dumps({**config,'artifact':artifact},indent=2)+'\n')
     leased(ticket)

@@ -9,6 +9,8 @@ from pathlib import Path
 here = Path(__file__).resolve().parent
 dross = here.parent.parent
 sys.path.insert(0, str(dross / 'unix'))
+sys.path.insert(0, str(dross / 'tools'))
+import pinned
 from architecture import ARCHITECTURES
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--arch', choices=ARCHITECTURES, default='x86_64')
@@ -65,13 +67,15 @@ def main():
     with tarfile.open(temporary, 'w', format=tarfile.PAX_FORMAT) as packed:
         for name, version in versions.items():
             file = out / f'{name}-{version}.apk'
-            if not file.exists():
+            if name in lock:
+                # Alpine's mirror keeps only each package's latest build: the input store keeps the locked one.
+                pinned.fetch(f'{MIRROR}/{file.name}', lock[name]['sha256'], file)
+            elif not file.exists():
                 partial = file.with_suffix('.part')
                 partial.write_bytes(get(f'{MIRROR}/{file.name}'))
                 partial.replace(file)
             sha256 = hashlib.sha256(file.read_bytes()).hexdigest()
-            if name in lock and lock[name]['sha256'] != sha256:
-                raise SystemExit(f'checksum mismatch: {file}')
+            pinned.add(file, sha256)
             new_lock[name] = {'version': version, 'sha256': sha256}
             # An apk is three gzip streams of tar: signature, control and the files. Only the last has real paths.
             with tarfile.open(file, 'r:gz', ignore_zeros=True) as apk:

@@ -198,17 +198,19 @@ python3 dross/stability/five_desktop.py start \
   --seconds 43200 --out "$HOME/results/five-production-3434-20261109"
 ```
 
-The normal bundle must come from `rv64/build-desktop.py`'s `desktop-bundle`.
-The profile validates the seedless bundle and full desktop/app modules and
-rejects seat/test/probe modules. There are no customizable shell hooks or
+`cargo xtask run five` runs this for the last `cargo xtask build five`; the bundle is
+the desktop graph's (`rv64/build-graph.py --platform five`). The profile validates the
+seedless bundle and the graph's service modules and rejects test, probe and
+input-injection modules. There are no customizable shell hooks or
 readiness/teardown options. The root build's `normal-proof.json` retains its
 normal-versus-test inventory comparison beside the two inputs above. Each run
 retains its own hashed artifacts, module inventory, controller source hashes,
 source marker, and actual U-Boot-verified kernel/initrd RAM SHA-256 receipts.
 
 Starting the controller does not mean it is ready. `run/READY.json` is a fixed
-startup receipt written only after the source, loaded RAM, terminal first frame,
-native terminal and Cedar/OpenGL markers match, with current controller/lease
+startup receipt written only after the source, loaded RAM, the window server's first
+frame, the launcher's list and its terminal, and the data disk match, with no
+missing fonts or refused power request, with current controller/lease
 checks. It explicitly has `final_acceptance: false`. `run/result.json` continues
 to report the phase and heartbeat; readiness has `status: running` and
 `safe_to_release: false`. The controller checks the lease and identity every
