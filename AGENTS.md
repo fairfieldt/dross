@@ -64,7 +64,9 @@ session rediscovering how to boot a machine. The rules that keep them working:
 - **A new target or a new kind of image is added to `platforms.toml` and these commands in the same change.**
 - **Each target names its builder** (`builder` in platforms.toml, default voyage). Hallow builds on pinkerton, because
   the M2 GPU's Mesa needs Homebrew's LLVM 20.1.8 cohort there; its macOS-sourced firmware and its test keys are
-  declared inputs, so the build reads no macOS path.
+  declared inputs, so the build reads no macOS path. Indite and the Deck build on voyage; their firmware, SSH keys, pi
+  runtime and the Deck's boot target are declared inputs too (a private key stays 0600 in the store, and only the image's
+  own host key ever reaches a builder; client keys stay on the controller).
 
 # GPU job length
 

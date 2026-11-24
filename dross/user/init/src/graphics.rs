@@ -2,6 +2,9 @@
 //! This classifies custody only; process exit is never a hardware-drain proof.
 
 pub const RETAINED_AGX: &str = "apple-agxd";
+/// The model server the Mac desktop starts from its data disk as a managed graphics owner (deck/build-desktop.py
+/// trashcan_line, which deck/test_native_graphics_builder.py checks against this).
+pub const MODEL_SERVER: &str = "/disk/trashcan/trashcan";
 
 fn is_agx(program: &str) -> bool {
     program.rsplit('/').next() == Some(RETAINED_AGX)

@@ -294,8 +294,10 @@ def last_build(name):
 
 
 # How each run method's session reports: its directory's READY and result files, relative to the session directory.
-SESSION_FILES = {'five-desktop': ('run/READY.json', 'run/result.json'), 'hallow-ram': ('READY.json', 'result.json')}
+SESSION_FILES = {'five-desktop': ('run/READY.json', 'run/result.json'), 'hallow-ram': ('READY.json', 'result.json'),
+                 'indite-installed': ('run/READY.json', 'run/result.json'), 'deck-sd': ('READY.json', 'result.json')}
 HALLOW = DROSS/'aarch64/apple'
+STABILITY = DROSS/'stability'
 
 
 def hallow_tools(chainloading=False):
@@ -314,6 +316,47 @@ def hallow_tools(chainloading=False):
         cwd=HALLOW)
     mark.write_text(key+'\n')
     return tools
+
+
+def dry_run(name, command, seconds=43200):
+    """`install|run TARGET --dry-run` for the installed x86 targets: every check that needs neither the machine nor
+    its lease. The build is on its builder with the hash recorded; the Deck's boot target reproduces the boot.return its
+    image carries, names the card's ESP and makes a session config deck_boot_target.py accepts; the programs install
+    would send to SteamOS compile. Prints what the command would then run."""
+    t = target_config(name)
+    if t['install'] not in ('indite-grub', 'deck-sd'):
+        raise SystemExit(f'{name}: --dry-run is for the targets that install an image (indite, deck)')
+    sys.path.insert(0, str(STABILITY))
+    import run_manifest
+    built = last_build(name)
+    image = built['image']['artifacts']['DROSS.EFI']
+    found = run_manifest.artifact_info(built['directory']+'/DROSS.EFI')
+    if found['sha256'] != image['sha256'] or found['size'] != image['bytes']:
+        raise SystemExit(f'{name}: {found["path"]} is not the image the build recorded')
+    say(f'{name}: build {built["source"][:12]}: {found["path"]} ({found["size"]} bytes, SHA-256 {found["sha256"][:16]}…)')
+    if name == 'deck':
+        import deck_boot_target, deck_install
+        boot = controller_input(name, 'deck-boot-target', 'boot-target.json')
+        if boot['policy_sha256'] != CONFIG['inputs']['deck-boot-target']['files']['boot.return']:
+            raise SystemExit('deck: boot-target.json is not the boot target of the boot.return the image carries')
+        config = dict(boot, native_source_commit=built['source'], installed_efi_sha256=image['sha256'])
+        deck_boot_target.validate_config(config)
+        for body, writable in ((deck_install.BACKUP, False), (deck_install.REPLACE, True)):
+            compile('NEW_SIZE=0\nNEW_SHA=""\nOLD_SHA=None\n'+deck_install.program(boot, body, writable), 'remote', 'exec')
+        say(f'deck: boot target {boot["token"]}: Dross entry {boot["dross_entry"]} (made only for a session), return to '
+            f'{boot["steamos_entry"]}; the image goes to the card\'s ESP at {deck_boot_target.media_target(boot)}')
+    if command == 'install':
+        say(f'{name}: would take gpuq --on {name}, then run inside it: {sys.executable} {Path(__file__).resolve()} '
+            f'_install {name} {STATE/name/"installs"/"STAMP"}')
+    else:
+        installed = installed_record(name) or {}
+        if installed.get('source') != built['source']:
+            say(f'{name}: the last build is not installed yet; run would refuse until: cargo xtask install {name}')
+            installed = {'receipt': str(STATE/name/'installs/STAMP/receipt.json'),
+                         'config': str(STATE/name/'installs/STAMP/boot-config.json')}
+        out = session_dir(name)/'STAMP'
+        say(f'{name}: would run, detached: {shlex.join(map(str, run_command(name, t, installed, seconds, out)))}')
+        say(f'{name}: and wait for {out/SESSION_FILES[t["run"]][0]}; stop touches {out}/STOP')
 
 
 def install(name):
@@ -336,6 +379,16 @@ def install(name):
         run([python, HALLOW/'platform_session.py', 'install', '--build', built['directory'],
              '--source', built['source'], '--out', out], cwd=HALLOW)
         save(STATE/name/'installed.json', {'source': built['source'], 'out': str(out), 'installed_utc': stamp()})
+        return
+    if t['install'] in ('indite-grub', 'deck-sd'):
+        if active_session(name):
+            raise SystemExit(f'{name} is running a session; cargo xtask stop {name} first')
+        image = built['image']['artifacts']['DROSS.EFI']
+        installed = installed_record(name)
+        if installed and installed.get('image_sha256') == image['sha256']:
+            say(f'{name}: {built["source"][:12]} is already installed')
+            return
+        leased_install(name, built)
         return
     raise SystemExit(f'{name}: install method {t["install"]!r} is not implemented')
 
@@ -384,6 +437,113 @@ def install_disk_tools(name, built):
     save(STATE/name/'installed.json', {'tools_sha256': tools['sha256'], 'installed_utc': stamp()})
 
 
+def installed_record(name):
+    path = STATE/name/'installed.json'
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def gpuq(machine, *args, timeout=30):
+    return subprocess.run(['gpuq', '--on', machine, *map(str, args)], capture_output=True, text=True, timeout=timeout,
+                          check=True)
+
+
+def leased_install(name, built):
+    """The installs that run inside a gpuq lease of the controller's own (the machine's other OS stays up and is what
+    installs): requests and waits for the lease, runs `_install` inside `gpuq run`, releases once it reports the
+    machine safe. A failed install that isn't safe keeps the lease (ownership.hold_unsafe) for a person to inspect."""
+    sys.path.insert(0, str(STABILITY))
+    import run_prepared
+    out = STATE/name/'installs'/stamp()
+    while out.exists():
+        out = out.with_name(out.name+'x')
+    out.mkdir(parents=True, mode=0o700)
+    reply = json.loads(gpuq(name, '--json', 'request', f'cargo xtask install {name}: {built["source"][:12]}',
+                            '--est', 20, '--owner', f'cargo xtask {name}').stdout)
+    ticket = int(reply['ticket']['id'])
+    save(out/'ticket.json', reply)
+    say(f'{name}: waiting for gpuq ticket {ticket} ({out})')
+    run_prepared.await_lease(name, ticket, out)
+    say(f'{name}: installing {built["source"][:12]}')
+    with (out/'install.log').open('wb') as log:
+        subprocess.run(['gpuq', '--on', name, 'run', str(ticket), '--', sys.executable, Path(__file__).resolve(),
+                        '_install', name, str(out)], stdout=log, stderr=subprocess.STDOUT, cwd=STABILITY)
+    result = json.loads((out/'result.json').read_text()) if (out/'result.json').exists() else {}
+    if not result.get('safe_to_release'):
+        raise SystemExit(f'{name}: install failed and the machine is not known to be safe; ticket {ticket} is held. '
+                         f'See {out}/install.log')
+    gpuq(name, 'release', ticket, '-r', f'cargo xtask install {name} {built["source"][:12]}: {result.get("status")}')
+    if result.get('status') != 'pass':
+        raise SystemExit(f'{name}: install failed ({result.get("error")}); the machine was left as it was. '
+                         f'See {out}/install.log')
+    save(STATE/name/'installed.json', result['installed'])
+    say(f'{name}: installed {built["source"][:12]}')
+
+
+def install_worker(name, out):
+    """`_install`, inside the gpuq run lease: the install itself, recorded in OUT/result.json."""
+    out = Path(out)
+    sys.path.insert(0, str(STABILITY))
+    ticket = int(os.environ['GPUQ_TICKET'])
+    built = last_build(name)
+    image = built['image']['artifacts']['DROSS.EFI']
+    path = built['directory']+'/DROSS.EFI'
+    state = {'status': 'fail', 'safe_to_release': False, 'ticket': ticket, 'source': built['source']}
+    try:
+        if name == 'indite':
+            import indite_install
+            b = builder(name)
+            receipt = indite_install.install(path, built['source'], image['sha256'], out/'install', ticket,
+                                             builder=b['host'], loader_root=b['root']+'/loaders')
+            save(out/'receipt.json', receipt)
+            installed = {'receipt': str(out/'receipt.json')}
+        else:
+            import deck_install
+            lock = os.open('/tmp/deck.lock', os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                config = deck_install.install(controller_input(name, 'deck-boot-target', 'boot-target.json'), path,
+                                              built['source'], out/'install', ticket)
+            finally:
+                os.close(lock)
+            save(out/'boot-config.json', config)
+            installed = {'config': str(out/'boot-config.json')}
+        state.update(status='pass', safe_to_release=True,
+                     installed={**installed, 'source': built['source'], 'image_sha256': image['sha256'],
+                                'out': str(out), 'installed_utc': stamp()})
+    except BaseException as error:
+        # The install tools change nothing until their checks pass, and undo a failed switch themselves; an SSH that
+        # dropped mid-change (RemoteUncertain) is the one case nobody can call safe without looking.
+        state.update(error=repr(error), safe_to_release=type(error).__name__ != 'RemoteUncertain')
+        raise
+    finally:
+        save(out/'result.json', state)
+        if not state['safe_to_release']:
+            from ownership import hold_unsafe
+            hold_unsafe(out, ticket)
+
+
+def controller_input(name, kind, file):
+    """A declared input the controller needs, from this machine's input store (DROSS_INPUT_STORE or
+    ~/.cache/dross/inputs), copied by hash from the target's builder's store when it isn't there yet."""
+    sys.path.insert(0, str(DROSS/'tools'))
+    import pinned
+    if kind not in target_config(name).get('controller_inputs', []):
+        raise SystemExit(f'{name}: {kind} is not in its controller_inputs')
+    digest = CONFIG['inputs'][kind]['files'][file]
+    if not pinned.stored(digest).exists():
+        b = builder(name)
+        partial = pinned.store()/'sha256'/f'{digest}.{os.getpid()}.partial'
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        source = b['input_store'] if local(b['host']) else f'{b["host"]}:{b["input_store"]}'
+        subprocess.run(['scp', '-q', f'{source}/sha256/{digest}', partial], check=True)
+        if pinned.file_sha256(partial) != digest:
+            partial.unlink()
+            raise SystemExit(f'{name}: {kind}/{file} from {b["host"]} has the wrong SHA-256')
+        partial.replace(pinned.stored(digest))
+    data = pinned.stored(digest).read_bytes()
+    return json.loads(data) if file.endswith('.json') else data
+
+
 def session_dir(name):
     return STATE/name/'sessions'
 
@@ -404,8 +564,8 @@ def active_session(name):
     if result.exists() and json.loads(result.read_text()).get('phase') == 'finished':
         return None
     launch = out/'launch.json'
-    if launch.exists():
-        pid = json.loads(launch.read_text())['pid']
+    pid = session.get('pid') or (json.loads(launch.read_text())['pid'] if launch.exists() else None)
+    if pid:
         alive = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
         if not alive or alive.startswith('Z'):
             return None
@@ -433,12 +593,16 @@ def run_target(name, seconds):
             key.chmod(0o600)
             command += ['--ssh-key', key]
         run(command, cwd=DROSS/'stability')
-    else:
+    elif t['run'] == 'hallow-ram':
         python = hallow_tools()/'venv/bin/python'   # the m1n1 proxy client's, with pyserial
         hallow_tools(chainloading=True)
         run([python, HALLOW/'platform_session.py', 'start', '--build', directory, '--source', built['source'],
              '--seconds', seconds, '--out', out], cwd=HALLOW)
-    session = {'out': str(out), 'source': built['source'], 'started_utc': stamp(), 'seconds': seconds, 'run': t['run']}
+    pid = None
+    if t['run'] in ('indite-installed', 'deck-sd'):
+        pid = start_installed(name, t, built, seconds, out)
+    session = {'out': str(out), 'source': built['source'], 'started_utc': stamp(), 'seconds': seconds, 'run': t['run'],
+               'pid': pid}
     save(STATE/name/'session.json', session)
     say(f'{name}: waiting for the gpuq lease and the desktop ({out})')
     (ready, result), last = session_files(session), 0
@@ -449,13 +613,40 @@ def run_target(name, seconds):
                 raise SystemExit(f'{name}: did not reach the desktop: {state.get("error") or state.get("status")}; '
                                  f'see {out}')
         if not active_session(name):
-            raise SystemExit(f'{name}: the run ended before the desktop was ready; see {out}/supervisor.log')
+            log = out/'supervisor.log' if t['run'] in ('five-desktop', 'hallow-ram') else f'{out}.log'
+            raise SystemExit(f'{name}: the run ended before the desktop was ready; see {log} and {out}')
         if time.monotonic()-last > 60:
             phase = json.loads(result.read_text()).get('phase') if result.exists() else 'waiting for the lease'
             say(f'{name}: {phase}')
             last = time.monotonic()
         time.sleep(3)
     say(f'{name}: ready, running {built["source"][:12]}. It stays up for {seconds} s or until: cargo xtask stop {name}')
+
+
+def run_command(name, t, installed, seconds, out):
+    """The command that runs an installed x86 target's session in the foreground until it has returned the machine to
+    its other OS; it takes its own gpuq lease (never inside `gpuq run`)."""
+    if t['run'] == 'indite-installed':
+        return [sys.executable, STABILITY/'mac_installed.py', '--receipt', installed['receipt'], '--seconds', seconds,
+                '--out', out]
+    return [sys.executable, STABILITY/'deck_boot_target.py', installed['config'], 'dross', out,
+            '--hold-seconds', seconds]
+
+
+def start_installed(name, t, built, seconds, out):
+    """Starts the session of a target that runs its installed image (indite, deck), detached, and returns its pid."""
+    installed = installed_record(name)
+    if not installed or installed.get('source') != built['source']:
+        raise SystemExit(f'{name}: the last build ({built["source"][:12]}) is not installed; run: cargo xtask install {name}')
+    if not 1 <= seconds <= 72000:
+        raise SystemExit(f'{name}: --seconds must be 1..72000 (20 hours) for an installed run')
+    command = [str(c) for c in run_command(name, t, installed, seconds, out)]
+    if sys.platform == 'darwin':
+        command = ['caffeinate', '-is', *command]
+    with out.parent.joinpath(out.name+'.log').open('xb') as log:
+        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                 start_new_session=True, cwd=STABILITY)
+    return child.pid
 
 
 def stop(name):
@@ -465,10 +656,15 @@ def stop(name):
         say(f'{name}: not running')
         return
     out = Path(session['out'])
-    if session.get('run', 'five-desktop') == 'five-desktop':
+    method = session.get('run', 'five-desktop')
+    if method == 'five-desktop':
         run([sys.executable, DROSS/'stability/five_desktop.py', 'stop', '--out', out], cwd=DROSS/'stability')
-    else:
+    elif method == 'hallow-ram':
         run([sys.executable, HALLOW/'platform_session.py', 'stop', '--out', out], cwd=HALLOW)
+    else:
+        # indite: run_prepared.py and mac_run.py watch OUT/STOP (the run's parent); the Deck's hold watches OUT/STOP.
+        out.mkdir(parents=True, exist_ok=True)
+        (out/'STOP').touch()
     _, result = session_files(session)
     deadline = time.monotonic()+900
     while active_session(name):
@@ -496,20 +692,25 @@ def main(argv):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
     p = commands.add_parser('build'); p.add_argument('target'); p.add_argument('--source', default='HEAD')
-    commands.add_parser('install').add_argument('target')
+    p = commands.add_parser('install'); p.add_argument('target')
+    p.add_argument('--dry-run', action='store_true', help='indite, deck: check all that needs no machine; change nothing')
     p = commands.add_parser('run'); p.add_argument('target'); p.add_argument('--seconds', type=int, default=43200)
+    p.add_argument('--dry-run', action='store_true', help='indite, deck: check all that needs no machine; start nothing')
     commands.add_parser('stop').add_argument('target')
     commands.add_parser('status').add_argument('target', nargs='?')
     for hidden in ('_checkout', '_build'):
         p = commands.add_parser(hidden); p.add_argument('target'); p.add_argument('sha')
+    p = commands.add_parser('_install'); p.add_argument('target'); p.add_argument('out')
     args = parser.parse_args(argv)
     if args.command == 'build': build(args.target, args.source)
+    elif args.command in ('install', 'run') and args.dry_run: dry_run(args.target, args.command, getattr(args, 'seconds', 43200))
     elif args.command == 'install': install(args.target)
     elif args.command == 'run': run_target(args.target, args.seconds)
     elif args.command == 'stop': stop(args.target)
     elif args.command == 'status': status([args.target] if args.target else list(TARGETS))
     elif args.command == '_checkout': checkout(args.target, args.sha)
     elif args.command == '_build': build_here(args.target, args.sha)
+    elif args.command == '_install': install_worker(args.target, args.out)
     return 0
 
 
