@@ -32,7 +32,35 @@ impl ReadAt for File {
         self.read_exact_at(at, buf, soon()).ok()
     }
 }
+/// Service at most one packet or PCM write so input can run between decoder calls.
+fn queue_aac(
+    track: &mut crate::mp4::Audio,
+    file: &mut File,
+    sink: &mut Playback<Channels>,
+    now: u64,
+) -> Option<u64> {
+    if now < track.due {
+        return Some(track.due);
+    }
+    use crate::mp4::AudioStep;
+    let mut pcm = [0; 3840];
+    let due = match track.next(file, &mut pcm)? {
+        AudioStep::End => u64::MAX,
+        AudioStep::Decode => now,
+        AudioStep::Frames(n) => match sink.write(&pcm[..n * 4]).ok()? {
+            Wrote::Queued(queued) => {
+                track.advance(n);
+                now + u64::from(queued.saturating_sub(1440)) * 1_000_000_000 / 48000
+            }
+            Wrote::Full(_) | Wrote::Dropped(_) => sys::after_ms(20),
+        },
+    };
+    track.due = due;
+    Some(due)
+}
+
 struct Player {
+    status: Id<Label>,
     image: Id<Image>,
     photo: Id<crate::photo::Photo>,
     zoom_in: Id<Button>,
@@ -43,6 +71,7 @@ struct Player {
     cursor: u64,
     next: u64,
     video_due: u64,
+    paused_at: u64,
 }
 impl Player {
     fn clear_photo(&self, ui: &mut Window) {
@@ -61,11 +90,23 @@ impl Player {
         ui.set_visible(self.image, false);
         let size = file.info(soon()).map_err(|_| m::open_failed())?.size;
         let media = riff::open(&mut file, size)
+            .or_else(|| crate::mp4::Movie::open(&mut file, size).map(Media::Mp4))
             .or_else(|| crate::mp3::Mp3::open(&mut file, size).map(Media::Mp3));
-        if let Some(media) = media {
-            match &media {
+        if let Some(mut media) = media {
+            match &mut media {
                 Media::Wave(_) | Media::Mp3(_) if self.audio.is_none() => return Err(m::no_sound()),
                 Media::Wave(_) | Media::Mp3(_) => self.cursor = 0,
+                Media::Mp4(movie) => {
+                    let now = sys::clock();
+                    self.video_due = now.saturating_add(movie.delay_ns);
+                    if let Some(track) = &mut movie.audio {
+                        track.due = now.saturating_add(track.delay_ns);
+                    }
+                    ui.set_visible(self.image, true);
+                    if movie.has_sound && (movie.audio.is_none() || self.audio.is_none()) {
+                        ui.update(self.status, |l, _| l.set_message(m::no_movie_sound()));
+                    }
+                }
                 Media::Movie(movie) => {
                     self.video_due = sys::clock();
                     self.cursor = movie.data.start;
@@ -102,6 +143,7 @@ impl Player {
         Ok(())
     }
     fn pause(&mut self, ui: &mut Window) {
+        self.paused_at = sys::clock();
         self.next = u64::MAX;
         ui.update(self.play, |b, _| b.set_message(m::play()));
     }
@@ -115,7 +157,7 @@ impl Player {
                 let frames = match media {
                     Media::Wave(wave) => wave.pcm(file, self.cursor, &mut pcm),
                     Media::Mp3(track) => track.pcm(file, &mut pcm),
-                    Media::Movie(_) => unreachable!(),
+                    Media::Movie(_) | Media::Mp4(_) => unreachable!(),
                 }
                 .ok_or_else(m::open_failed)?;
                 if frames == 0 {
@@ -143,6 +185,39 @@ impl Player {
                             + u64::from(queued.saturating_sub(1440)) * 1_000_000_000 / 48000;
                     }
                     Wrote::Full(_) | Wrote::Dropped(_) => self.next = sys::after_ms(20),
+                }
+            }
+            Media::Mp4(movie) => {
+                use crate::mp4::Step;
+                let now = sys::clock();
+                let mut audio_due = u64::MAX;
+                if let (Some(track), Some(sink)) = (&mut movie.audio, &mut self.audio) {
+                    if let Some(due) = queue_aac(track, file, sink, now) {
+                        audio_due = due;
+                    } else {
+                        movie.audio = None;
+                        ui.update(self.status, |l, _| l.set_message(m::no_movie_sound()));
+                    }
+                }
+                if now >= self.video_due {
+                    match movie.step(file).ok_or_else(m::unsupported)? {
+                        Step::Decode => (),
+                        Step::Frame(frame, interval) => {
+                            ui.update(self.image, |i, _| i.set_picture(Some(Arc::new(frame))));
+                            self.video_due = self.video_due.saturating_add(interval);
+                        }
+                        Step::End => self.video_due = u64::MAX,
+                    }
+                }
+                self.next = self.video_due.min(audio_due);
+                if self.next == u64::MAX {
+                    movie.rewind().ok_or_else(m::unsupported)?;
+                    let now = sys::clock();
+                    self.video_due = now.saturating_add(movie.delay_ns);
+                    if let Some(track) = &mut movie.audio {
+                        track.due = now.saturating_add(track.delay_ns);
+                    }
+                    self.pause(ui);
                 }
             }
             Media::Movie(movie) => {
@@ -262,6 +337,7 @@ pub fn run(handle: Handle, files_app: bool) -> i32 {
     ui.set_visible(image, false);
     ui.set_visible(play, false);
     let mut player = Player {
+        status,
         image,
         photo,
         zoom_in,
@@ -272,6 +348,7 @@ pub fn run(handle: Handle, files_app: bool) -> i32 {
         cursor: 0,
         next: u64::MAX,
         video_due: 0,
+        paused_at: 0,
     };
     let mut picker = Picker::from_bootstrap(&b);
     let source = picker
@@ -327,8 +404,12 @@ pub fn run(handle: Handle, files_app: bool) -> i32 {
             }
             Event::Activated(id) if id == open => {
                 if let (Some(p), Ok(window)) = (&mut picker, ui.backend().picker_window()) {
-                    if p.send(None, &["png", "jpg", "jpeg", "wav", "mp3", "avi"], window)
-                        .is_ok()
+                    if p.send(
+                        None,
+                        &["png", "jpg", "jpeg", "wav", "mp3", "avi", "mp4"],
+                        window,
+                    )
+                    .is_ok()
                     {
                         ui.set_enabled(open, false);
                     } else {
@@ -362,7 +443,15 @@ pub fn run(handle: Handle, files_app: bool) -> i32 {
             Event::Activated(id) if id == play => {
                 if player.next == u64::MAX {
                     player.next = sys::clock();
-                    player.video_due = player.next;
+                    if let Some((_, Media::Mp4(movie))) = &mut player.media {
+                        let elapsed = player.next.saturating_sub(player.paused_at);
+                        player.video_due = player.video_due.saturating_add(elapsed);
+                        if let Some(track) = &mut movie.audio {
+                            track.due = track.due.saturating_add(elapsed);
+                        }
+                    } else {
+                        player.video_due = player.next;
+                    }
                     ui.update(play, |b, _| b.set_message(m::pause()));
                 } else {
                     player.pause(&mut ui);

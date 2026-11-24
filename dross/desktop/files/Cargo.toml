@@ -10,6 +10,9 @@ description = "File browser and media viewer for Oscar"
 app = ["dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native", "dep:oscar-file-chooser", "dep:oscar-settingsd", "dep:audiod", "audiod/client"]
 
 [dependencies]
+oscar-aac-decoder = { path = "../vendor/filmcraft-aac" }
+rusty_h264-decoder = { version = "=0.17.4", default-features = false, features = ["libm"] }
+rusty_h264-common = { version = "=0.17.4", default-features = false }
 nanomp3-core = { version = "0.2.0", default-features = false }
 oscar-ui = { path = "../ui" }
 oscar-intl = { path = "../intl" }

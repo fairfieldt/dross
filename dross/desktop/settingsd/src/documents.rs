@@ -28,7 +28,7 @@ pub fn for_path(path: &str) -> Option<&'static Key> {
         "md" | "markdown" => 1,
         "png" | "jpg" | "jpeg" => 2,
         "wav" | "mp3" => 3,
-        "avi" => 4,
+        "avi" | "mp4" => 4,
         _ => return None,
     };
     Some(&KEYS[index])

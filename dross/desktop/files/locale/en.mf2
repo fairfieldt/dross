@@ -33,3 +33,4 @@ background_saved = {{Desktop background changed.}}
 shortcut_saved = {{Shortcut added to Desktop.}}
 zoom_in = {{Zoom In}}
 zoom_out = {{Zoom Out}}
+no_movie_sound = {{The audio in this video can’t be played.}}

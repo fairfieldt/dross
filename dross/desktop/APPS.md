@@ -130,7 +130,7 @@ root and Linux programs, Files, Media Player, Maps, the browser and Python are o
 
 Files opens folders, creates and renames items, and moves them between folders. Trash keeps each item’s original location for Restore. Files and folders placed in Desktop appear on the desktop. Select Add to Desktop to create a shortcut to a file or folder. The launcher offers the same action for programs.
 
-Files previews PNG and JPEG photos, MP3 music, 16-bit PCM WAV recordings and Motion JPEG AVI movies with optional PCM sound. Media Player opens these formats from the system file picker. In Recorder, Play opens the last saved WAV. Settings → Apps controls the preferred viewer for each document type. In Settings → Display, choose a picture and select Fit to see the whole image or Fill to cover the desktop.
+Files previews PNG and JPEG photos, MP3 music, 16-bit PCM WAV recordings and Motion JPEG AVI movies with optional PCM sound. MP4 playback supports 8-bit progressive H.264 video up to 1280×720 or 720×1280 with mono or stereo AAC-LC sound. Files can also play the picture when a video's audio format is unsupported. Media Player opens these formats from the system file picker. In Recorder, Play opens the last saved WAV. Settings → Apps controls the preferred viewer for each document type. In Settings → Display, choose a picture and select Fit to see the whole image or Fill to cover the desktop.
 
 ## Maps and GPS
 
