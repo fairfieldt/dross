@@ -133,6 +133,14 @@ pub struct TransportNative {
     receiver: Mutex<Option<JoinHandle<()>>>,
 }
 impl TransportNative {
+    /// Adopt one uniquely owned native Channel endpoint.
+    ///
+    /// # Safety
+    /// The caller transfers ownership of a valid channel capability; no other
+    /// owner may close or transfer the same process-local handle slot.
+    pub unsafe fn adopt_raw(raw: u32) -> io::Result<Self> {
+        Self::new(unsafe { OwnedHandle::from_raw(raw as i32) })
+    }
     pub fn create_paired() -> io::Result<(Self, OwnedHandle)> {
         let (a,b) = sys::channel_create().map_err(io_error)?;
         let (a,b) = unsafe { (OwnedHandle::from_raw(a.0 as i32), OwnedHandle::from_raw(b.0 as i32)) };

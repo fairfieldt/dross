@@ -1,0 +1,22 @@
+[package]
+name = "ladybird-compositor-probe"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+
+[workspace]
+
+[dependencies]
+compositor_core = { path = "../../target/runtime-js/source/Services/Compositor/Rust" }
+libgc_rust = { path = "../../target/runtime-js/source/Libraries/LibGC/Rust" }
+libipc_rust = { path = "../../target/runtime-js/source/Libraries/LibIPC/Rust" }
+ladybird-native-core = { path = "../../gc/platform" }
+dross-c-runtime = { path = "../../../../toolchain/c-runtime" }
+dross-host = { path = "../../../../toolchain/host" }
+dross-rt = { path = "../../../../user/rt", default-features = false, features = ["hosted"] }
+
+[build-dependencies]
+serde_json = "=1.0.149"
+
+[profile.release]
+panic = "abort"

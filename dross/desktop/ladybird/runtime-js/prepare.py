@@ -162,7 +162,7 @@ fn take_pins_nothing_holds(pins: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
     rv = importlib.util.module_from_spec(rv_spec)
     rv_spec.loader.exec_module(rv)
     rv.install(destination)
-    for name, path in [('native_wasm', HERE/'wasm.py'), ('rv64_wasm', ROOT/'rv64/wasm.py'), ('native_web', ROOT/'web/prepare.py'), ('native_image_decoder', ROOT/'gc/clients/image_decoder.py')]:
+    for name, path in [('native_wasm', HERE/'wasm.py'), ('rv64_wasm', ROOT/'rv64/wasm.py'), ('native_web', ROOT/'web/prepare.py'), ('native_image_decoder', ROOT/'gc/clients/image_decoder.py'), ('native_webrtc', ROOT/'network/webrtc/prepare.py')]:
         spec = importlib.util.spec_from_file_location(name, path)
         overlay = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(overlay)
@@ -182,6 +182,9 @@ fn take_pins_nothing_holds(pins: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
     return destination
 
 def install_compositor(destination):
+    manifest = destination/'Services/Compositor/Rust/Cargo.toml'
+    text = manifest.read_text()
+    manifest.write_text(text.replace('crate-type = ["staticlib"]', 'crate-type = ["staticlib", "rlib"]'))
     path = destination/'Services/Compositor/Rust/src/raster_host.rs'
     before = '        #[cfg(windows)]\n        let descriptor = file.0.into_raw();'
     after = '        #[cfg(any(windows, target_os = "dross"))]\n        let descriptor = file.0.into_raw();'

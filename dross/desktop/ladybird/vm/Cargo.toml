@@ -1,0 +1,12 @@
+[package]
+name = "ladybird-browser-vm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[workspace]
+[dependencies]
+dross-host = { path = "../../../toolchain/host" }
+dross-rt = { path = "../../../user/rt", default-features = false }
+oscar-desktop = { path = "../../core" }
+[profile.release]
+panic = "abort"

@@ -26,7 +26,7 @@ def source_hashes(source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--arch', choices=['x86_64', 'aarch64', 'riscv64'], default='x86_64')
-    parser.add_argument('--package', choices=['gc', 'js', 'ipc', 'unicode', 'textcodec', 'image-decoders', 'compositor', 'embedding-headers', 'evaluator', 'gc-probe', 'ipc-probe', 'ipc-cpp-probe', 'wasm-probe', 'platform-probe'], default='js')
+    parser.add_argument('--package', choices=['gc', 'js', 'ipc', 'unicode', 'textcodec', 'image-decoders', 'image-decoder-service', 'image-service-probe', 'compositor', 'compositor-service', 'compositor-probe', 'embedding-headers', 'evaluator', 'gc-probe', 'ipc-probe', 'ipc-cpp-probe', 'image-probe', 'network-probe', 'request-service', 'request-probe', 'webrtc-service', 'wasm-probe', 'platform-probe'], default='js')
     parser.add_argument('--prepared', action='store_true', help='Reuse this task\'s prepared native source')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
@@ -43,11 +43,17 @@ def main():
     (out/'prepared-source.sha256.json').write_text(json.dumps(used_source, indent=2)+'\n')
     target = prepare.WORK/'cargo'
     flags = f'-C link-arg=-T{SDK.parent}/user/user.ld '+sdk.overlay_rustflags()+' --cfg=getrandom_backend="custom"'
-    package = {'gc': 'libgc_rust', 'js': 'libjs_rust', 'ipc': 'libipc_rust', 'unicode': 'libunicode_rust', 'textcodec': 'libtextcodec_rust', 'image-decoders': 'libimagedecoders_rust', 'compositor': 'compositor_core', 'embedding-headers': 'libjs_embedding_headers', 'evaluator': 'ladybird-js-evaluator', 'gc-probe': 'ladybird-gc-probe', 'ipc-probe': 'ladybird-ipc-probe', 'ipc-cpp-probe': 'ladybird-ipc-cpp-probe', 'wasm-probe': 'ladybird-wasm-probe', 'platform-probe': 'ladybird-platform-probe'}[args.package]
-    manifests = {'gc-probe': HERE.parent/'gc/probe/Cargo.toml', 'ipc-cpp-probe': HERE.parent/'gc/ipc/probe/Cargo.toml'}
+    package = {'gc': 'libgc_rust', 'js': 'libjs_rust', 'ipc': 'libipc_rust', 'unicode': 'libunicode_rust', 'textcodec': 'libtextcodec_rust', 'image-decoders': 'libimagedecoders_rust', 'image-decoder-service': 'oscar-ladybird-image-decoder', 'image-service-probe': 'ladybird-image-service-probe', 'compositor': 'compositor_core', 'compositor-service': 'oscar-ladybird-compositor', 'compositor-probe': 'ladybird-compositor-probe', 'embedding-headers': 'libjs_embedding_headers', 'evaluator': 'ladybird-js-evaluator', 'gc-probe': 'ladybird-gc-probe', 'ipc-probe': 'ladybird-ipc-probe', 'ipc-cpp-probe': 'ladybird-ipc-cpp-probe', 'image-probe': 'ladybird-image-probe', 'network-probe': 'ladybird-network-probe', 'request-service': 'oscar-ladybird-request-server', 'webrtc-service': 'oscar-ladybird-web-rtc', 'request-probe': 'ladybird-request-probe', 'wasm-probe': 'ladybird-wasm-probe', 'platform-probe': 'ladybird-platform-probe'}[args.package]
+    manifests = {'webrtc-service': HERE.parent/'network/webrtc/service/Cargo.toml', 'request-service': HERE.parent/'network/requestserver/service/Cargo.toml', 'request-probe': HERE.parent/'network/requestserver/probe/Cargo.toml', 'image-service-probe': HERE.parent/'image-decoder/probe/Cargo.toml', 'image-decoder-service': HERE.parent/'image-decoder/service/Cargo.toml', 'compositor-probe': HERE.parent/'compositor/probe/Cargo.toml', 'network-probe': HERE.parent/'network/probe/Cargo.toml', 'compositor-service': HERE.parent/'compositor/service/Cargo.toml', 'gc-probe': HERE.parent/'gc/probe/Cargo.toml', 'ipc-cpp-probe': HERE.parent/'gc/ipc/probe/Cargo.toml', 'image-probe': HERE.parent/'gc/clients/image-probe/Cargo.toml'}
     manifest = HERE/f'{args.package}/Cargo.toml' if args.package in ['platform-probe', 'ipc-probe', 'wasm-probe', 'evaluator'] else manifests.get(args.package, source/'Cargo.toml')
     if manifest != source/'Cargo.toml' and not (manifest.parent/'Cargo.lock').exists():
         shutil.copy2(source/'Cargo.lock', manifest.parent/'Cargo.lock')
+        # Add only the new executable's local dependency node while retaining
+        # already pinned registry versions; all subsequent builds are locked.
+        with (out/'lock-initialization.log').open('w') as log:
+            subprocess.run(['cargo', 'metadata', '--offline', '--format-version', '1',
+                            '--manifest-path', str(manifest)], stdout=subprocess.DEVNULL,
+                           stderr=log, check=True)
     command = ['cargo', 'build', '--locked', '--release', '--manifest-path', str(manifest),
                '-p', package, '--no-default-features', '--target', str(SDK/f'target/{args.arch}-unknown-dross.json'),
                '-Zjson-target-spec', '-Zbuild-std=std,panic_abort', '-Zbuild-std-features=compiler-builtins-mem', '--message-format=json']
@@ -58,6 +64,8 @@ def main():
                CC=str(SDK/'mesa/compiler.py'), CXX=str(SDK/'mesa/compiler.py')+' --cxx',
                AR=str(SDK/'c-runtime/ar'), CFLAGS=f'--dross-arch={args.arch}', CXXFLAGS=f'--dross-arch={args.arch}')
     pin = json.loads((HERE.parent/'upstream.json').read_text())
+    if args.package == 'webrtc-service':
+        env['CFLAGS'] += ' -D_GNU_SOURCE'
     record = {'command': command, 'RUSTFLAGS': flags, 'upstream': pin, 'arch': args.arch,
               'source': {'upstream_authenticated': True, 'prepared_files': 'prepared-source.sha256.json',
                          'prepared_manifest_sha256': hashlib.sha256((out/'prepared-source.sha256.json').read_bytes()).hexdigest()},
@@ -84,7 +92,7 @@ def main():
     (out/'build.json').write_text(json.dumps(record, indent=2)+'\n')
     print((out/'build.log').read_text()[-10000:])
     if record['returncode'] == 0:
-        print(target/f'{args.arch}-unknown-dross/release'/(package if args.package.endswith('probe') or args.package == 'evaluator' else f'lib{package}.a'))
+        print(target/f'{args.arch}-unknown-dross/release'/(package if args.package.endswith(('probe', '-service')) or args.package == 'evaluator' else f'lib{package}.a'))
         for entry in record['build_scripts']:
             header = Path(entry['out_dir'])/'RustFFI.h'
             if package in entry['package_id'] and header.exists():

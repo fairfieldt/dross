@@ -1,0 +1,200 @@
+//! End-to-end browser acceptance through real Oscar windows and seat input.
+use dross_rt::{
+    abi::rights,
+    bootstrap::Bootstrap,
+    deadline::{Deadline, Duration},
+    launch,
+    owned::{Channel, Memory, Message, OwnedHandle, Process},
+    sys,
+};
+use oscar_desktop::protocol::{Input, KeyState, Message as WindowMessage, Packet};
+
+const READ_ONLY: u32 = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
+const WIDTH: u64 = 1024;
+const HEIGHT: u64 = 768;
+const STRIDE: u64 = 1032;
+const OFFSET: u64 = 4096;
+const SPAN: u64 = (OFFSET + STRIDE * HEIGHT * 4).next_multiple_of(4096);
+const HTML: &str = r#"<!doctype html><meta charset=utf-8><title>Ladybird VM</title><style>html,body{margin:0;background:#123456}button,input,a{position:absolute;box-sizing:border-box;border:0;width:160px;height:50px;left:40px}button{top:40px;background:#cc4422}input{top:120px;background:#ddbbee}a{top:200px;background:#eecc22}</style><button onclick="document.body.style.background='#22aa55';document.documentElement.style.background='#22aa55'">Change color</button><input aria-label=Text oninput="if(this.value==='a'){document.body.style.background='#2255aa';document.documentElement.style.background='#2255aa'}"><a href=about:blank>Next page</a>"#;
+
+fn take(boot: &mut Bootstrap, name: &str) -> OwnedHandle {
+    let index = boot.handles.iter().position(|(key, _)| key == name).expect(name);
+    unsafe { OwnedHandle::from_raw(boot.handles.swap_remove(index).1) }
+}
+
+fn image(bytes: &[u8]) -> Memory {
+    let span = (bytes.len() as u64).next_multiple_of(4096);
+    let raw = sys::mem_create(span, 0).unwrap();
+    let at = sys::vm_map(raw, 0, span, 0, 3).unwrap();
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+    sys::vm_unmap(at, span).unwrap();
+    unsafe { Memory::from_raw(raw) }
+}
+
+fn grant(message: &mut Message, name: &str, handle: OwnedHandle) {
+    message.try_extend_bytes(format!("@{name}\n").as_bytes()).unwrap();
+    message.try_push_handle(handle).unwrap();
+}
+
+fn data_url(html: &str) -> String {
+    let mut result = String::from("data:text/html,");
+    for byte in html.bytes() {
+        use std::fmt::Write;
+        write!(&mut result, "%{byte:02X}").unwrap();
+    }
+    result
+}
+
+fn input(seat: &Channel, input: Input) {
+    let packet = Packet::new(0, 0, WindowMessage::Input(input)).encode().unwrap();
+    sys::channel_write(seat.as_handle().as_raw(), &packet, &[]).unwrap();
+}
+
+fn click(seat: &Channel, x: i32, y: i32) {
+    for down in [false, true, false] {
+        input(seat, Input::Pointer { x, y, down });
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn key(seat: &Channel, usage: u8, modifiers: u8) {
+    for state in [KeyState::Press, KeyState::Release] {
+        input(seat, Input::SeatKey { usage, state, modifiers });
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Region { count: usize, left: i32, top: i32, right: i32, bottom: i32 }
+impl Region {
+    fn center(self) -> (i32, i32) { ((self.left+self.right)/2, (self.top+self.bottom)/2) }
+}
+
+fn region(at: u64, color: u32) -> Region {
+    let mut result = Region { count: 0, left: WIDTH as i32, top: HEIGHT as i32, right: 0, bottom: 0 };
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let pixel = unsafe { ((at + OFFSET) as *const u32).add((y*STRIDE+x) as usize).read_volatile() };
+            if pixel & 0x00ff_ffff == color {
+                result.count += 1;
+                result.left = result.left.min(x as i32);
+                result.top = result.top.min(y as i32);
+                result.right = result.right.max(x as i32);
+                result.bottom = result.bottom.max(y as i32);
+            }
+        }
+    }
+    result
+}
+
+fn wait_color(at: u64, process: &Process, color: u32, minimum: usize) -> Region {
+    let deadline = sys::after_ms(30_000);
+    loop {
+        let pixels = region(at, color);
+        if pixels.count >= minimum { return pixels; }
+        assert!(process.wait_until(Deadline::IMMEDIATE).is_err(), "browser exited before color {color:06x}");
+        assert!(sys::clock() < deadline, "color {color:06x} missing: {pixels:?}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn main() {
+    let mut boot = dross_host::take_bootstrap().expect("native VM bootstrap");
+    let browser_image = take(&mut boot, "ladybird-browser-image").try_into_memory().unwrap();
+    let mut grants = Vec::new();
+    for name in ["ladybird-compositor-image", "ladybird-request-server-image", "ladybird-image-decoder-image",
+        "ladybird-web-content-image", "ladybird-resources", "ladybird-ca-roots"] {
+        grants.push((name, take(&mut boot, name).try_into_memory().unwrap()));
+    }
+    for name in ["ladybird-media-server-image", "ladybird-audio-server-image", "ladybird-video-decoder-image", "ladybird-web-rtc-image"] {
+        if boot.handles.iter().any(|(key, _)| key == name) {
+            grants.push((name, take(&mut boot, name).try_into_memory().unwrap()));
+        }
+    }
+    println!("ladybird-browser-vm: {} helper images supplied", grants.len() - 2);
+    let epoch = boot.value("boot-epoch").expect("real boot epoch").to_owned();
+    let font = include_bytes!("../../../fonts/NotoSans-Regular.ttf");
+    let font_image = image(font);
+    let roots_size = include_bytes!("../../../resources/ca/roots.pem").len();
+    let session_image = image(include_bytes!(env!("OSCAR_LADYBIRD_SESSION")));
+    let windowd_image = image(include_bytes!(env!("OSCAR_LADYBIRD_WINDOWD")));
+    let display = unsafe { Memory::from_raw(sys::mem_create(SPAN, 0).unwrap()) };
+    let at = sys::vm_map(display.as_handle().as_raw(), 0, SPAN, 0, 1).unwrap();
+    let (seat, input_channel) = Channel::pair().unwrap();
+    let (control, lifetime) = Channel::pair().unwrap();
+    let (window, client) = Channel::pair().unwrap();
+    let (window_again, client_again) = Channel::pair().unwrap();
+    let mut session_boot = Message::try_from_bytes(format!(
+        "program ladybird-vm-session\napp none\nwidth {WIDTH}\nheight {HEIGHT}\nstride {STRIDE}\noffset {OFFSET}\nformat bgr\nboot-epoch {epoch}\n").as_bytes()).unwrap();
+    grant(&mut session_boot, "display", display.try_duplicate(rights::ALL).unwrap().into_untyped());
+    grant(&mut session_boot, "input", input_channel.into_untyped());
+    grant(&mut session_boot, "shutdown", lifetime.into_untyped());
+    grant(&mut session_boot, "client/ladybird", client.into_untyped());
+    grant(&mut session_boot, "client/ladybird-again", client_again.into_untyped());
+    grant(&mut session_boot, "module/oscar-windowd", windowd_image.into_untyped());
+    let session = launch::spawn(session_image.as_handle(), "ladybird-vm-session", session_boot, Default::default()).unwrap();
+    let url = data_url(HTML);
+    for (iteration, window) in [window, window_again].into_iter().enumerate() {
+        let mut app_boot = Message::try_from_bytes(format!(
+            "program oscar-ladybird\narg {url}\nwidth 800\nheight 600\nboot-epoch {epoch}\nladybird-ui-font-size {}\nladybird-ca-roots-size {roots_size}\n",
+            font.len()).as_bytes()).unwrap();
+        grant(&mut app_boot, "window", window.into_untyped());
+        grant(&mut app_boot, "ladybird-ui-font", font_image.try_duplicate(READ_ONLY).unwrap().into_untyped());
+        for (name, memory) in &grants {
+            grant(&mut app_boot, name, memory.try_duplicate(READ_ONLY).unwrap().into_untyped());
+        }
+        let deadline = Deadline::from_now(Duration::from_secs(5));
+        let mut files = dross_host::files(deadline).expect("private profile filesystem");
+        grant(&mut app_boot, "files", files.open_directory_endpoint(".", true, deadline).unwrap());
+        let browser = launch::spawn(browser_image.as_handle(), "Ladybird", app_boot, Default::default()).unwrap();
+        let page = wait_color(at, &browser, 0x123456, 200_000);
+        println!("ladybird-browser-vm: original HTML/CSS rendering {iteration} {page:?}");
+        let button = wait_color(at, &browser, 0xcc4422, 6_000);
+        let (x,y) = button.center();
+        click(&seat, x, y);
+        wait_color(at, &browser, 0x22aa55, 200_000);
+        let field = wait_color(at, &browser, 0xddbbee, 6_000);
+        let (x,y) = field.center();
+        click(&seat, x, y);
+        key(&seat, 4, 0);
+        wait_color(at, &browser, 0x2255aa, 200_000);
+        println!("ladybird-browser-vm: real pointer and keyboard reached DOM JavaScript");
+        let link = wait_color(at, &browser, 0xeecc22, 6_000);
+        let (x,y) = link.center();
+        click(&seat, x, y);
+        wait_color(at, &browser, 0xffffff, 200_000);
+        key(&seat, 80, 4); // Alt-Left through the native seat and browser chrome.
+        wait_color(at, &browser, 0xcc4422, 6_000);
+        key(&seat, 79, 4);
+        wait_color(at, &browser, 0xffffff, 200_000);
+        key(&seat, 80, 4);
+        wait_color(at, &browser, 0xcc4422, 6_000);
+        println!("ladybird-browser-vm: native navigation, back and forward passed");
+        // Drag the actual window frame, using the rendered page to locate it.
+        let right = page.right + 3;
+        let bottom = page.bottom + 3;
+        for (x,y,down) in [(right,bottom,false),(right,bottom,true),(right-160,bottom-100,true),(right-160,bottom-100,false)] {
+            input(&seat, Input::Pointer { x, y, down });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let deadline = sys::after_ms(10_000);
+        loop {
+            let red = region(at, 0xcc4422);
+            let background = [0x123456,0x22aa55,0x2255aa].into_iter().map(|color|region(at,color)).max_by_key(|r|r.count).unwrap();
+            if red.count >= 6_000 && background.count > 100_000 && background.right <= page.right-100 && background.bottom <= page.bottom-50 { break; }
+            assert!(sys::clock() < deadline, "browser did not redraw resized viewport: {background:?}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        println!("ladybird-browser-vm: native window resize rerendered the page");
+        key(&seat, 61, 4); // Alt-F4 closes the real native window.
+        assert_eq!(browser.wait_until(Deadline::from_now(Duration::from_secs(10))).unwrap(), 0);
+        println!("ladybird-browser-vm: browser and helpers shut down cleanly {iteration}");
+    }
+    sys::channel_write(control.as_handle().as_raw(), b"stop", &[]).unwrap();
+    let mut reply = [0;8];
+    assert_eq!(sys::channel_read(control.as_handle().as_raw(), &mut reply, &mut [], sys::after_ms(5000)).unwrap(), (8,0));
+    assert_eq!(i64::from_le_bytes(reply), 0);
+    assert_eq!(session.wait_until(Deadline::from_now(Duration::from_secs(5))).unwrap(), 0);
+    sys::vm_unmap(at, SPAN).unwrap();
+    for (_, handle) in boot.handles { let _ = sys::close(handle); }
+    println!("ladybird-browser-vm: rendering, input, navigation, resize, shutdown and restart PASS");
+}

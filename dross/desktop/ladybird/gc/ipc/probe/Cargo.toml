@@ -1,0 +1,14 @@
+[package]
+name = "ladybird-ipc-cpp-probe"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+[workspace]
+[dependencies]
+libgc_rust = { path = "../../../target/runtime-js/source/Libraries/LibGC/Rust" }
+libipc_rust = { path = "../../../target/runtime-js/source/Libraries/LibIPC/Rust" }
+ladybird-native-core = { path = "../../platform" }
+dross-c-runtime = { path = "../../../../../toolchain/c-runtime" }
+dross-host = { path = "../../../../../toolchain/host" }
+[profile.release]
+panic = "abort"

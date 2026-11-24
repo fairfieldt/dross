@@ -1,0 +1,1143 @@
+--- a/LibWebCommon/Loader/UserAgent.h
++++ b/LibWebCommon/Loader/UserAgent.h
+@@ -32,7 +32,9 @@
+ #    error Unknown architecture
+ #endif
+ 
+-#if defined(AK_OS_SERENITY)
++#if defined(AK_OS_DROSS)
++#    define OS_STRING "Dross"
++#elif defined(AK_OS_SERENITY)
+ #    define OS_STRING "SerenityOS"
+ #elif defined(AK_OS_ANDROID)
+ #    define OS_STRING "Android 10"
+--- a/LibGfx/Font/SharedFontProvider.cpp
++++ b/LibGfx/Font/SharedFontProvider.cpp
+@@ -38,7 +38,7 @@
+         return create_empty(generation, move(callbacks));
+     }
+ 
+-    auto mapping = Core::MappedFile::map_from_fd_range_and_close(file.take_fd(), "font catalog"sv, 0, static_cast<size_t>(size));
++    auto mapping = Core::MappedFile::map_from_native_handle_range_and_close(file.take_fd(), "font catalog"sv, 0, static_cast<size_t>(size));
+     if (mapping.is_error()) {
+         dbgln("SharedFontProvider: Unable to map font catalog: {}. Using an empty catalog.", mapping.error());
+         return create_empty(generation, move(callbacks));
+@@ -59,7 +59,7 @@
+     auto buffer = TRY(Core::AnonymousBuffer::create_with_size(serialized.size()));
+     serialized.bytes().copy_to({ buffer.data<u8>(), buffer.size() });
+     auto file = TRY(IPC::File::clone_fd(buffer.fd()));
+-    auto mapping = TRY(Core::MappedFile::map_from_fd_range_and_close(file.take_fd(), "empty font catalog"sv, 0, serialized.size()));
++    auto mapping = TRY(Core::MappedFile::map_from_native_handle_range_and_close(file.take_fd(), "empty font catalog"sv, 0, serialized.size()));
+     return create(move(mapping), generation, move(callbacks));
+ }
+ 
+@@ -268,7 +268,7 @@
+     if (m_failed_face_ids.contains(face_id))
+         return nullptr;
+ 
+-    auto mapped_file = Core::MappedFile::map_from_fd_and_close(file.take_fd(), "brokered font"sv);
++    auto mapped_file = Core::MappedFile::map_from_native_handle_and_close(file.take_fd(), "brokered font"sv);
+     if (mapped_file.is_error()) {
+         m_failed_face_ids.set(face_id);
+         return nullptr;
+--- a/LibGfx/Font/PathFontProvider.cpp
++++ b/LibGfx/Font/PathFontProvider.cpp
+@@ -81,12 +81,18 @@
+             return IterationDecision::Continue;
+ 
+         auto filesystem_path = resource.filesystem_path();
+-        auto canonical_path = FileSystem::real_path(filesystem_path.bytes_as_string_view());
+-        if (canonical_path.is_error()) {
+-            dbgln("PathFontProvider: Unable to canonicalize '{}': {}", filesystem_path, canonical_path.error());
+-            return IterationDecision::Continue;
++        // Immutable bundled resources already have canonical process-independent URIs.
++        // Keep that URI as the broker's font identity without filesystem authority.
++        if (uri.bytes_as_string_view().starts_with("resource://"sv)) {
++            filesystem_path = uri;
++        } else {
++            auto canonical_path = FileSystem::real_path(filesystem_path.bytes_as_string_view());
++            if (canonical_path.is_error()) {
++                dbgln("PathFontProvider: Unable to canonicalize '{}': {}", filesystem_path, canonical_path.error());
++                return IterationDecision::Continue;
++            }
++            filesystem_path = MUST(String::from_byte_string(canonical_path.release_value()));
+         }
+-        filesystem_path = MUST(String::from_byte_string(canonical_path.release_value()));
+         if (loaded_paths.set(filesystem_path, AK::HashSetExistingEntryBehavior::Keep) != AK::HashSetResult::InsertedNewEntry)
+             return IterationDecision::Continue;
+ 
+--- a/LibWebView/FontService.cpp
++++ b/LibWebView/FontService.cpp
+@@ -8,6 +8,8 @@
+ #include <AK/ScopeGuard.h>
+ #include <LibCore/AnonymousBuffer.h>
+ #include <LibCore/File.h>
++#include <LibCore/Resource.h>
++#include <LibCore/native.h>
+ #include <LibCore/System.h>
+ #include <LibGfx/Font/FontDatabase.h>
+ #include <LibGfx/Font/PathFontProvider.h>
+@@ -98,8 +100,9 @@
+ 
+     auto directories = TRY(Gfx::FontDatabase::font_directories());
+     directories.extend(m_additional_font_directories);
++    directories.append("resource://fonts"_string);
+     for (auto const& directory : directories) {
+-        auto uri = TRY(String::formatted("file://{}", directory));
++        auto uri = directory.bytes_as_string_view().starts_with("resource://"sv) ? directory : TRY(String::formatted("file://{}", directory));
+         auto collect_typeface = [&](String const& path, u32 ttc_index, Gfx::FontFileFormat format, NonnullRefPtr<Gfx::Typeface> typeface) {
+             if (callback_error.has_value())
+                 return;
+@@ -180,49 +183,14 @@
+ 
+ ErrorOr<IPC::File> FontService::create_immutable_font_data(ReadonlyBytes bytes)
+ {
+-#if defined(F_ADD_SEALS) && defined(F_SEAL_GROW) && defined(F_SEAL_SHRINK) && defined(F_SEAL_WRITE) && defined(F_SEAL_SEAL)
+-    // Written through the descriptor: the write seal fails with EBUSY while any process maps the memory writable, which
+-    // a helper forked by the main thread would do until it execs.
+-    auto file = IPC::File::adopt_fd(TRY(Core::System::anon_create(bytes.size(), O_CLOEXEC, Core::System::AllowSealing::Yes)));
+-    while (!bytes.is_empty())
+-        bytes = bytes.slice(TRY(Core::System::write(file.fd(), bytes)));
+-    if (::fcntl(file.fd(), F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL) < 0)
+-        return Error::from_errno(errno);
+-    return file;
+-#elif defined(AK_OS_WINDOWS)
+     auto buffer = TRY(Core::AnonymousBuffer::create_with_size(bytes.size()));
+     bytes.copy_to({ buffer.data<u8>(), buffer.size() });
+-    return IPC::File::clone_fd(buffer.fd());
+-#else
+-    // Without file seals, hand out a descriptor that was opened read-only, so that a helper cannot map the data writable
+-    // and change it for every other process that uses it. Fill the object through a descriptor that nobody else sees.
+-    auto name = ByteString::formatted("/shm-{:016x}-font", get_random<u64>());
+-    auto writable_fd = shm_open(name.characters(), O_RDWR | O_CREAT | O_EXCL, 0600);
+-    if (writable_fd < 0)
+-        return Error::from_syscall("shm_open"sv, errno);
+-    ScopeGuard unlink_and_close_writable_fd = [&] {
+-        shm_unlink(name.characters());
+-        close(writable_fd);
+-    };
+-    if (::ftruncate(writable_fd, static_cast<off_t>(max(bytes.size(), 1uz))) < 0)
+-        return Error::from_syscall("ftruncate"sv, errno);
+-    if (!bytes.is_empty()) {
+-        auto* mapping = ::mmap(nullptr, bytes.size(), PROT_READ | PROT_WRITE, MAP_SHARED, writable_fd, 0);
+-        if (mapping == MAP_FAILED)
+-            return Error::from_syscall("mmap"sv, errno);
+-        bytes.copy_to({ static_cast<u8*>(mapping), bytes.size() });
+-        ::munmap(mapping, bytes.size());
+-    }
+-    auto read_only_fd = shm_open(name.characters(), O_RDONLY, 0);
+-    if (read_only_fd < 0)
+-        return Error::from_syscall("shm_open"sv, errno);
+-    if (::fcntl(read_only_fd, F_SETFD, FD_CLOEXEC) < 0) {
+-        auto saved_errno = errno;
+-        close(read_only_fd);
+-        return Error::from_syscall("fcntl"sv, saved_errno);
+-    }
+-    return IPC::File::adopt_fd(read_only_fd);
+-#endif
++    auto readonly_handle = ladybird_dross_memory_duplicate_readonly(static_cast<u32>(buffer.fd()));
++    if (readonly_handle < 0)
++        return Error::from_errno(-readonly_handle);
++    // Dropping the only writable mapping and capability makes the returned
++    // object immutable. Receivers can map and duplicate it, never modify it.
++    return IPC::File::adopt_fd(static_cast<int>(readonly_handle));
+ }
+ 
+ Gfx::BrokeredFont FontService::open_font(u64 generation, u64 face_id)
+@@ -239,6 +207,22 @@
+         return {};
+ 
+     if (auto source = m_font_sources.get(face_id); source.has_value()) {
++        if (source->path.bytes_as_string_view().starts_with("resource://"sv)) {
++            auto resource = Core::Resource::load_from_uri(source->path);
++            if (resource.is_error())
++                return {};
++            auto file = create_immutable_font_data(resource.value()->data());
++            if (file.is_error())
++                return {};
++            return {
++                .face_id = face_id,
++                .source = Gfx::BrokeredFontFile {
++                    .ttc_index = source->ttc_index,
++                    .format = source->format,
++                    .file = file.release_value(),
++                },
++            };
++        }
+         auto file = Core::File::open(source->path, Core::File::OpenMode::Read);
+         if (file.is_error())
+             return {};
+--- a/LibWebCommon/WebView/Utilities.cpp
++++ b/LibWebCommon/WebView/Utilities.cpp
+@@ -71,38 +71,16 @@
+ 
+ void platform_init(Optional<ByteString> ladybird_binary_path)
+ {
++    // The bootstrap installed the immutable resource bundle before Application.
+     s_ladybird_binary_path = move(ladybird_binary_path);
+-
+-    s_ladybird_resource_root = [] {
+-        auto app_dir = MUST(application_directory());
+-#ifdef AK_OS_MACOS
+-        return LexicalPath(app_dir).parent().append("Resources"sv).string();
+-#else
+-        return find_prefix(LexicalPath(app_dir)).append("share/Lagom"sv).string();
+-#endif
+-    }();
+-
+-    Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(MUST(String::from_byte_string(s_ladybird_resource_root))));
++    s_ladybird_resource_root = "resource://";
+ }
+ 
+ ErrorOr<Vector<ByteString>> get_paths_for_helper_process(StringView process_name)
+ {
+-    auto application_path = TRY(application_directory());
+-    Vector<ByteString> paths;
+-
+-#if !defined(AK_OS_MACOS) && !defined(AK_OS_WINDOWS)
+-    auto prefix = find_prefix(LexicalPath(application_path));
+-    TRY(paths.try_append(LexicalPath::join(prefix.string(), libexec_path, process_name).string()));
+-    TRY(paths.try_append(LexicalPath::join(prefix.string(), "bin"sv, process_name).string()));
+-#endif
+-#if defined(AK_OS_WINDOWS)
+-    // An executable's file name on Windows ends in .exe, so a lookup by path without it finds nothing there.
+-    TRY(paths.try_append(ByteString::formatted("{}/{}.exe", application_path, process_name)));
+-#else
+-    TRY(paths.try_append(ByteString::formatted("{}/{}", application_path, process_name)));
+-#endif
+-    // NOTE: Add platform-specific paths here
+-    return paths;
++    // Native helpers are selected by typed delegated image grants. No ambient
++    // executable path is searched or inherited by a child.
++    return Vector<ByteString> { process_name };
+ }
+ 
+ ErrorOr<void> handle_attached_debugger()
+--- a/LibWebView/Process.cpp
++++ b/LibWebView/Process.cpp
+@@ -228,118 +228,40 @@
+     return process;
+ }
+ 
++extern "C" int64_t ladybird_child_start_with_args(uint32_t, char const* const*, size_t, uint64_t*);
++extern "C" int32_t ladybird_child_stop(uint64_t);
++
+ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output)
+ {
+-    // Set up pipes for stdout/stderr capture if requested
+-    ProcessOutputCapture output_capture;
+-    Array<int, 2> stdout_pipe {};
+-    Array<int, 2> stderr_pipe {};
+-
+-    auto spawn_options = options;
+-    apply_helper_spawn_options(type, spawn_options);
+-    Vector<ByteString> arguments_with_stats;
+-    if (auto* stats_log = Core::StatsLog::the()) {
+-        arguments_with_stats = Vector<ByteString> { options.arguments };
+-        arguments_with_stats.append(ByteString::formatted("--stats-log-dir={}", stats_log->directory()));
+-        spawn_options.arguments = arguments_with_stats;
+-    }
+-
+-    if (capture_output) {
+-        stdout_pipe = TRY(Core::System::pipe2(O_CLOEXEC));
+-        stderr_pipe = TRY(Core::System::pipe2(O_CLOEXEC));
+-
+-        // The write ends stay close-on-exec, so no other process that is spawned meanwhile inherits them. The child
+-        // gets its copies from these file actions.
+-        spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = stdout_pipe[1], .fd = STDOUT_FILENO });
+-        spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = stderr_pipe[1], .fd = STDERR_FILENO });
+-    }
+-
+-    // NB: A helper that we fail to connect to is ended rather than left running untracked.
+-    Optional<Core::Process> process;
+-    ArmedScopeGuard terminate_process_on_failure { [&] {
+-        if (!process.has_value())
+-            return;
+-        (void)Core::Process::terminate_process(process->pid(), Core::Process::TerminationMode::Forceful);
+-#if defined(AK_OS_MACOS)
+-        Application::transport_bootstrap_server().unregister_child_transport(process->pid());
+-#endif
+-    } };
+-
+-#if defined(AK_OS_MACOS)
+-    auto port_a_recv = TRY(Core::MachPort::create_with_right(Core::MachPort::PortRight::Receive));
+-    auto port_a_send = TRY(port_a_recv.insert_right(Core::MachPort::MessageRight::MakeSend));
+-    auto port_b_recv = TRY(Core::MachPort::create_with_right(Core::MachPort::PortRight::Receive));
+-    auto port_b_send = TRY(port_b_recv.insert_right(Core::MachPort::MessageRight::MakeSend));
+-
+-    // The child may receive startup messages before it has constructed its transport.
+-    IPC::TransportMachPort::raise_receive_queue_limit(port_b_recv);
+-
+-    MutexLocker child_registration_locker(Application::transport_bootstrap_server().child_registration_lock());
+-    process = TRY(Core::Process::spawn(spawn_options));
+-    watch_with_process_reaper(process->pid());
+-
+-    Application::transport_bootstrap_server().register_child_transport(process->pid(), IPC::TransportBootstrapMachPorts { move(port_b_recv), move(port_a_send) });
+-
+-    auto transport = make<IPC::Transport>(move(port_a_recv), move(port_b_send));
+-#elif defined(AK_OS_WINDOWS)
+-    // A Windows pipe cannot carry a handle, so the helper also gets a line to the Browser's handle broker.
+-    auto channel = TRY(Core::System::duplex_pipe());
+-    ArmedScopeGuard guard_channel_0 { [&] { MUST(Core::System::close(channel[0])); } };
+-    ArmedScopeGuard guard_channel_1 { [&] { MUST(Core::System::close(channel[1])); } };
+-    auto broker_channel = TRY(Core::System::duplex_pipe());
+-    ArmedScopeGuard guard_broker_channel_0 { [&] { MUST(Core::System::close(broker_channel[0])); } };
+-    ArmedScopeGuard guard_broker_channel_1 { [&] { MUST(Core::System::close(broker_channel[1])); } };
+-
+-    // Only the helper's ends reach the helper, and only this helper.
+-    spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = channel[1], .fd = channel[1] });
+-    spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = broker_channel[1], .fd = broker_channel[1] });
+-    TRY(Core::Environment::set("SOCKET_TAKEOVER"sv, ByteString::formatted("ipc:{};handle-broker:{}", channel[1], broker_channel[1]), Core::Environment::Overwrite::Yes));
+-
+-    process = TRY(Core::Process::spawn(spawn_options));
+-
+-    auto transport = TRY(IPC::Transport::adopt_fd(channel[0]));
+-    guard_channel_0.disarm();
+-
+-    guard_broker_channel_0.disarm();
+-    Application::handle_broker_server().add_child(process->pid(), broker_channel[0]);
+-#else
+-    int socket_fds[2] {};
+-    TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0, socket_fds));
+-
+-    ArmedScopeGuard guard_fd_0 { [&] { MUST(Core::System::close(socket_fds[0])); } };
+-    ArmedScopeGuard guard_fd_1 { [&] { MUST(Core::System::close(socket_fds[1])); } };
+-
+-    // Only the helper's end reaches the helper, and only this helper.
+-    spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = socket_fds[1], .fd = socket_fds[1] });
+-
+-    // NB: Only the helper gets to see this, if it has an environment of its own.
+-    auto takeover_string = ByteString::formatted("ipc:{}", socket_fds[1]);
+-    if (spawn_options.environment.has_value())
+-        spawn_options.environment->append(ByteString::formatted("SOCKET_TAKEOVER={}", takeover_string));
+-    else
+-        TRY(Core::Environment::set("SOCKET_TAKEOVER"sv, takeover_string, Core::Environment::Overwrite::Yes));
+-
+-    process = TRY(Core::Process::spawn(spawn_options));
+-
+-    auto ipc_socket = TRY(Core::LocalSocket::adopt_fd(socket_fds[0]));
+-    guard_fd_0.disarm();
+-    TRY(ipc_socket->set_blocking(true));
+-
+-    auto transport = make<IPC::Transport>(move(ipc_socket));
+-#endif
+-
+-    if (capture_output) {
+-        // Close write ends in parent
+-        MUST(Core::System::close(stdout_pipe[1]));
+-        MUST(Core::System::close(stderr_pipe[1]));
+-
+-        // Wrap read ends in File objects
+-        output_capture.stdout_file = TRY(Core::File::adopt_fd(stdout_pipe[0], Core::File::OpenMode::Read));
+-        output_capture.stderr_file = TRY(Core::File::adopt_fd(stderr_pipe[0], Core::File::OpenMode::Read));
+-    }
+-
+-    terminate_process_on_failure.disarm();
+-    return ProcessAndIPCTransport { process.release_value(), move(transport), move(output_capture) };
++    u32 kind;
++    switch (type) {
++    case ProcessType::Compositor: kind = 1; break;
++    case ProcessType::RequestServer: kind = 2; break;
++    case ProcessType::ImageDecoder: kind = 3; break;
++    case ProcessType::WebContent: kind = 4; break;
++    case ProcessType::MediaServer: kind = 5; break;
++    case ProcessType::AudioServer: kind = 6; break;
++    case ProcessType::VideoDecoderServer: kind = 7; break;
++    case ProcessType::WebRTCClient: kind = 8; break;
++    default: return Error::from_errno(ENOTSUP);
++    }
++    // Console output is retained by the native parent supervisor; children do
++    // not inherit a terminal, ambient descriptors, or arbitrary file actions.
++    (void)capture_output;
++    if (!options.file_actions.is_empty())
++        return Error::from_errno(ENOTSUP);
++    Vector<char const*> argv;
++    for (auto const& argument : options.arguments)
++        TRY(argv.try_append(argument.characters()));
++    u64 token = 0;
++    auto channel = ladybird_child_start_with_args(kind, argv.data(), argv.size(), &token);
++    if (channel < 0)
++        return Error::from_errno(-channel);
++    ArmedScopeGuard stop_on_failure { [&] { (void)ladybird_child_stop(token); } };
++    auto transport = TRY(IPC::Transport::adopt_fd(static_cast<int>(channel)));
++    auto process = TRY(Core::Process::adopt_native_child(token));
++    stop_on_failure.disarm();
++    return ProcessAndIPCTransport { move(process), move(transport), {} };
+ }
+ 
+ ErrorOr<Optional<pid_t>> Process::get_process_pid(StringView process_name, StringView pid_path)
+--- a/LibWebView/BrowserProcess.cpp
++++ b/LibWebView/BrowserProcess.cpp
+@@ -1,491 +1,21 @@
+-/*
+- * Copyright (c) 2024, Andrew Kaster <akaster@serenityos.org>
+- *
+- * SPDX-License-Identifier: BSD-2-Clause
+- */
+-
+-#include <AK/ByteString.h>
++// SPDX-License-Identifier: BSD-2-Clause
+ #include <AK/NeverDestroyed.h>
+-#include <AK/Time.h>
+-#include <LibCore/Process.h>
+-#include <LibCore/Socket.h>
+-#include <LibCore/System.h>
+-#include <LibFileSystem/FileSystem.h>
+-#include <LibIPC/ConnectionToServer.h>
+-#include <LibIPC/Transport.h>
+-#if defined(AK_OS_MACOS)
+-#    include <LibCore/MachPort.h>
+-#    include <LibIPC/TransportBootstrapMach.h>
+-#endif
+-#include <LibWebView/Application.h>
+ #include <LibWebView/BrowserProcess.h>
+ #include <LibWebView/URL.h>
+-#include <LibWebView/Utilities.h>
+-
+-#if defined(AK_OS_MACOS)
+-#    include <sys/proc.h>
+-#    include <sys/sysctl.h>
+-#endif
+-
+-#if defined(AK_OS_WINDOWS)
+-#    include <AK/Windows.h>
+-#else
+-#    include <errno.h>
+-#    include <limits.h>
+-#    include <signal.h>
+-#    include <sys/file.h>
+-#    include <unistd.h>
+-#endif
+ 
+ namespace WebView {
+-
+ static HashMap<int, RefPtr<UIProcessConnectionFromClient>>& connections()
+ {
+-    static NeverDestroyed<HashMap<int, RefPtr<UIProcessConnectionFromClient>>> connections;
+-    return *connections;
++    static NeverDestroyed<HashMap<int, RefPtr<UIProcessConnectionFromClient>>> value;
++    return *value;
+ }
+-
+-// How long a browser that is already running gets to take what this process was asked to open.
+-static constexpr auto handover_timeout = AK::Duration::from_seconds(5);
+-// How long a browser that the user chose to replace gets to show that it answers again.
+-static constexpr auto replaced_browser_handover_timeout = AK::Duration::from_milliseconds(500);
+-// How long a browser may take to start, during which it does not answer yet.
+-static constexpr auto browser_startup_time = AK::Duration::from_seconds(30);
+-
+-// NB: A browser writes its PID file as it starts.
+-static Optional<UnixDateTime> start_time_of_browser_with(StringView pid_path)
++BrowserProcess::~BrowserProcess() = default;
++ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteString> const&, NewWindow, StringView, StringView, Optional<pid_t>, Optional<UnixDateTime>)
+ {
+-    auto pid_file_status = Core::File::stat(pid_path);
+-    if (pid_file_status.is_error())
+-        return {};
+-#if defined(AK_OS_MACOS)
+-    return UnixDateTime::from_unix_timespec(pid_file_status.value().st_mtimespec);
+-#elif !defined(AK_OS_WINDOWS)
+-    return UnixDateTime::from_unix_timespec(pid_file_status.value().st_mtim);
+-#else
+-    return UnixDateTime::from_seconds_since_epoch(pid_file_status.value().st_mtime);
+-#endif
++    // Oscar's launcher owns instance activation and exclusive profile grants.
++    // A caller cannot create an ambient named IPC endpoint on Dross.
++    return Error::from_errno(EOPNOTSUPP);
+ }
+-
+-// NB: A browser may be busy starting for a while after it wrote its PID file. A launch that comes right after it, as
+-//     when the user opens two links at once, waits for it longer.
+-static AK::Duration remaining_startup_time_of_browser(Optional<UnixDateTime> start_time)
+-{
+-    if (!start_time.has_value())
+-        return AK::Duration::zero();
+-    auto time_since_start = UnixDateTime::now() - *start_time;
+-    if (time_since_start < AK::Duration::zero() || time_since_start >= browser_startup_time)
+-        return AK::Duration::zero();
+-    return browser_startup_time - time_since_start;
+-}
+-
+-class UIProcessClient final
+-    : public IPC::ConnectionToServer<UIProcessClientEndpoint, UIProcessServerEndpoint> {
+-    C_OBJECT(UIProcessClient);
+-
+-public:
+-    // A browser that ends while we hand over to it leaves the profile to us.
+-    virtual void die() override { }
+-
+-private:
+-    explicit UIProcessClient(NonnullOwnPtr<IPC::Transport>);
+-};
+-
+-#if !defined(AK_OS_WINDOWS)
+-// How long another process that is starting on the profile gets to finish. That takes it no longer than a handover to
+-// a browser that is still starting and the end of an unresponsive browser do.
+-static constexpr auto startup_lock_timeout = AK::Duration::from_seconds(40);
+-static constexpr auto browser_exit_timeout = AK::Duration::from_seconds(5);
+-
+-static bool process_is_gone(pid_t pid)
+-{
+-    if (kill(pid, 0) < 0 && errno == ESRCH)
+-        return true;
+-
+-    // NB: A process that has ended keeps its PID until its parent takes note, and a parent that is stuck never does.
+-#    if defined(AK_OS_MACOS)
+-    struct kinfo_proc info {};
+-    size_t size = sizeof(info);
+-    int name[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+-    if (sysctl(name, 4, &info, &size, nullptr, 0) == 0 && size == sizeof(info))
+-        return info.kp_proc.p_stat == SZOMB;
+-#    elif defined(AK_OS_LINUX)
+-    if (auto file = Core::File::open(ByteString::formatted("/proc/{}/stat", pid), Core::File::OpenMode::Read); !file.is_error()) {
+-        if (auto contents = file.value()->read_until_eof(); !contents.is_error()) {
+-            // The state follows the name of the process, which is in parentheses and may itself contain any character.
+-            auto stat = StringView { contents.value() };
+-            if (auto end_of_name = stat.find_last(')'); end_of_name.has_value() && *end_of_name + 2 < stat.length())
+-                return stat[*end_of_name + 2] == 'Z';
+-        }
+-    }
+-#    endif
+-    return false;
+-}
+-
+-#    if defined(AK_OS_MACOS)
+-// Whether the process with this PID was there when the file was written. A browser writes its PID file after it
+-// starts, so a process that started later only got the PID of a browser that is gone. We only say yes when we know.
+-static bool process_may_have_written_file(pid_t pid, StringView path)
+-{
+-    auto file_status = Core::System::stat(path);
+-    if (file_status.is_error())
+-        return false;
+-    struct kinfo_proc info {};
+-    size_t size = sizeof(info);
+-    int name[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+-    if (sysctl(name, 4, &info, &size, nullptr, 0) != 0 || size != sizeof(info))
+-        return false;
+-    auto const& start_time = info.kp_proc.p_starttime;
+-    auto process_started_at = UnixDateTime::from_microseconds_since_epoch(static_cast<i64>(start_time.tv_sec) * 1'000'000 + start_time.tv_usec);
+-    return process_started_at <= UnixDateTime::from_unix_timespec(file_status.value().st_mtimespec);
+-}
+-#    endif
+-
+-#    if !defined(AK_OS_MACOS)
+-// Whether the process with this PID can be a browser, as far as we can tell. A process that runs another program is
+-// not, and only got the PID of a browser that is gone.
+-static bool process_may_be_a_browser([[maybe_unused]] pid_t pid)
+-{
+-#        if defined(AK_OS_LINUX)
+-    auto executable_of = [](StringView process_directory) -> Optional<ByteString> {
+-        char path[PATH_MAX] = {};
+-        auto length = ::readlink(ByteString::formatted("{}/exe", process_directory).characters(), path, sizeof(path));
+-        if (length <= 0 || static_cast<size_t>(length) >= sizeof(path))
+-            return {};
+-        return ByteString { path, static_cast<size_t>(length) };
+-    };
+-    auto our_executable = executable_of("/proc/self"sv);
+-    auto process_directory = ByteString::formatted("/proc/{}", pid);
+-    auto its_executable = executable_of(process_directory);
+-    if (our_executable.has_value() && its_executable.has_value())
+-        return *our_executable == *its_executable;
+-#        endif
+-    return true;
+-}
+-#    endif
+-
+-static ErrorOr<bool> lock_until(int fd, MonotonicTime deadline)
+-{
+-    for (;;) {
+-        if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+-            return true;
+-        if (errno != EWOULDBLOCK && errno != EINTR)
+-            return Error::from_syscall("flock"sv, errno);
+-        if (MonotonicTime::now() >= deadline)
+-            return false;
+-        usleep(10'000);
+-    }
+-}
+-
+-static bool wait_for_process_to_be_gone(pid_t pid, AK::Duration timeout)
+-{
+-    auto deadline = MonotonicTime::now() + timeout;
+-    while (!process_is_gone(pid)) {
+-        if (MonotonicTime::now() >= deadline)
+-            return false;
+-        usleep(10'000);
+-    }
+-    return true;
+-}
+-
+-// Whether the browser is gone after this. One that is not still has the profile.
+-static bool end_browser(pid_t pid)
+-{
+-    warnln("Ending the unresponsive browser with PID {}", pid);
+-    (void)kill(pid, SIGKILL);
+-    // NB: The browser lets go of the profile as it ends, and its helpers end soon after it.
+-    return wait_for_process_to_be_gone(pid, browser_exit_timeout);
+-}
+-
+-// Whether the browser with this PID wrote that it has a UI in another process, and that process is gone.
+-static bool ui_of_browser_is_gone(StringView ui_pid_path, pid_t browser_pid)
+-{
+-    auto file = Core::File::open(ui_pid_path, Core::File::OpenMode::Read);
+-    if (file.is_error())
+-        return false;
+-    auto contents = file.value()->read_until_eof();
+-    if (contents.is_error())
+-        return false;
+-    auto pids = StringView { contents.value() }.split_view(' ');
+-    if (pids.size() != 2)
+-        return false;
+-    auto written_browser_pid = pids[0].to_number<pid_t>();
+-    auto ui_pid = pids[1].to_number<pid_t>();
+-    if (!written_browser_pid.has_value() || !ui_pid.has_value() || *written_browser_pid != browser_pid || *ui_pid <= 0)
+-        return false;
+-    return process_is_gone(*ui_pid);
+-}
+-#endif
+-
+-// Reads the PID file and leaves it as it is, which is all that a process without the startup lock may do to it.
+-static Optional<pid_t> read_pid_file(StringView pid_path)
+-{
+-    auto file = Core::File::open(pid_path, Core::File::OpenMode::Read);
+-    if (file.is_error())
+-        return {};
+-    auto contents = file.value()->read_until_eof();
+-    if (contents.is_error())
+-        return {};
+-    return StringView { contents.value() }.to_number<pid_t>();
+-}
+-
+-ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteString> const& raw_urls, NewWindow new_window, StringView runtime_directory, [[maybe_unused]] StringView profile_identity, Optional<pid_t> ui_pid, Optional<UnixDateTime> replace_browser_from_before)
+-{
+-    static constexpr auto process_name = "Ladybird"sv;
+-
+-    auto startup_lock_path = LexicalPath::join(runtime_directory, "startup.lock"sv).string();
+-    auto startup_lock = TRY(Core::File::open(startup_lock_path, Core::File::OpenMode::ReadWrite));
+-    bool has_startup_lock = true;
+-#if defined(AK_OS_WINDOWS)
+-    // FIXME: Stop waiting after a while, as on the other platforms.
+-    OVERLAPPED overlapped {};
+-    if (!LockFileEx(to_handle(startup_lock->fd()), LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &overlapped))
+-        return Error::from_windows_error();
+-#else
+-    // NB: Whoever has the lock is starting on this profile as well. We do not wait for it here, as one that is stuck
+-    //     would keep every later launch waiting, with nothing to show the user. Without the lock, we can still reach
+-    //     a browser that is already running. Becoming the browser of the profile takes the lock, or two processes
+-    //     could both do it, so that is what we wait for the lock for.
+-    has_startup_lock = TRY(lock_until(startup_lock->fd(), MonotonicTime::now()));
+-#endif
+-    auto wait_for_startup_lock = [&]() -> ErrorOr<void> {
+-#if !defined(AK_OS_WINDOWS)
+-        if (!TRY(lock_until(startup_lock->fd(), MonotonicTime::now() + startup_lock_timeout)))
+-            return Error::from_string_literal("Another process has been starting on this profile for too long");
+-        has_startup_lock = true;
+-#endif
+-        return {};
+-    };
+-
+-    auto [socket_path, pid_path] = TRY(Process::paths_for_process(process_name, runtime_directory));
+-    auto ui_pid_path = ByteString::formatted("{}.ui", pid_path);
+-
+-    // NB: Each round finds a browser that is gone, or ends one. Other launches wait for the lock meanwhile, so rounds
+-    //     only run out if something keeps bringing the PID file back.
+-    static constexpr size_t maximum_rounds = 8;
+-    for (size_t round = 0;; ++round) {
+-        // NB: Only the process with the lock changes the PID file. Whoever has the lock may be writing its own PID
+-        //     file right now, so without the lock, a file that is empty or left over is not ours to remove. All we do
+-        //     with a browser that we found gone, or ended, is to look again with the lock, for a browser that started
+-        //     meanwhile.
+-        auto pid = has_startup_lock ? TRY(Process::get_process_pid(process_name, pid_path)) : read_pid_file(pid_path);
+-        if (!pid.has_value()) {
+-            if (has_startup_lock)
+-                break;
+-            TRY(wait_for_startup_lock());
+-            continue;
+-        }
+-        if (round == maximum_rounds)
+-            return Error::from_string_literal("Unable to take over the profile from a browser that is gone");
+-
+-        // NB: The user has already waited for the browser that they decided to replace, so it only gets a moment to
+-        //     show that it answers again. A browser that started after the user was asked is not that browser.
+-        auto start_time = start_time_of_browser_with(pid_path);
+-        auto user_wants_to_replace_browser = replace_browser_from_before.has_value() && start_time.has_value() && *start_time < *replace_browser_from_before;
+-        auto timeout = user_wants_to_replace_browser
+-            ? replaced_browser_handover_timeout
+-            : max(handover_timeout, remaining_startup_time_of_browser(start_time));
+-#if defined(AK_OS_MACOS)
+-        auto result = TRY(connect_as_client(*pid, raw_urls, new_window, profile_identity, timeout));
+-#else
+-        auto result_or_error = connect_as_client(socket_path, raw_urls, new_window, timeout);
+-        if (result_or_error.is_error()) {
+-            if (!has_startup_lock) {
+-                TRY(wait_for_startup_lock());
+-                continue;
+-            }
+-            // NB: A browser that ends removes its PID file and then its socket, so we may have read the one and missed
+-            //     the other. A browser that is still in the PID file is running without a socket that we can reach,
+-            //     and nothing may start on its profile then.
+-            if (TRY(Process::get_process_pid(process_name, pid_path)) != pid)
+-                continue;
+-            return result_or_error.release_error();
+-        }
+-        auto result = result_or_error.release_value();
+-        // NB: A socket that is missing, or that nothing listens on, does not tell whether the process in the PID file
+-        //     is gone. That process has to be gone before its files are taken to be left over, unless we know that it
+-        //     is some other process that got the PID of a browser that is gone.
+-#    if !defined(AK_OS_WINDOWS)
+-        if (result.handover == Handover::BrowserIsGone && !result.browser_pid.has_value() && process_may_be_a_browser(*pid))
+-            result.browser_pid = *pid;
+-#    endif
+-#endif
+-        if (result.handover == Handover::Done)
+-            return ProcessDisposition::ExitProcess;
+-
+-#if defined(AK_OS_MACOS)
+-        // NB: A browser that is ending lets go of its Mach server a while before it removes its PID file. So a process
+-        //     that is in the PID file without a server may be that browser, and it gets a moment to end. One that is
+-        //     still there after that has the profile and cannot be reached, like an unresponsive browser. A process
+-        //     that started after the file was written is some other process that got the PID of a browser that is gone.
+-        if (result.handover == Handover::BrowserIsGone && !result.browser_pid.has_value() && process_may_have_written_file(*pid, pid_path)) {
+-            auto deadline = MonotonicTime::now() + browser_exit_timeout;
+-            while (read_pid_file(pid_path) == pid && !process_is_gone(*pid) && MonotonicTime::now() < deadline)
+-                usleep(10'000);
+-            // NB: The PID may have gone to another process while we waited.
+-            if (read_pid_file(pid_path) == pid && !process_is_gone(*pid) && process_may_have_written_file(*pid, pid_path))
+-                result = { Handover::BrowserIsUnresponsive, *pid };
+-        }
+-#endif
+-
+-        if (result.handover == Handover::BrowserIsUnresponsive) {
+-#if defined(AK_OS_WINDOWS)
+-            // FIXME: End the unresponsive browser when asked to.
+-            return ProcessDisposition::BrowserIsUnresponsive;
+-#else
+-            if (!result.browser_pid.has_value())
+-                return ProcessDisposition::BrowserIsUnresponsive;
+-            if (!user_wants_to_replace_browser && !ui_of_browser_is_gone(ui_pid_path, *result.browser_pid))
+-                return ProcessDisposition::BrowserIsUnresponsive;
+-            // NB: The browser that we reached is ended on what the PID file told us before we reached it. If another
+-            //     browser took the profile in between, the file has changed, and we look again.
+-            if (user_wants_to_replace_browser && (read_pid_file(pid_path) != result.browser_pid || start_time_of_browser_with(pid_path) != start_time))
+-                continue;
+-            if (!end_browser(*result.browser_pid))
+-                return Error::from_string_literal("Unable to end the unresponsive browser that is already running");
+-#endif
+-        }
+-
+-#if !defined(AK_OS_WINDOWS)
+-        // NB: A browser that turned us away without ending still has the profile, and nothing may start on it then.
+-        //     One that is ending takes a moment from closing its connections until it is gone.
+-        if (result.handover == Handover::BrowserIsGone && result.browser_pid.has_value()) {
+-            if (!wait_for_process_to_be_gone(*result.browser_pid, browser_exit_timeout))
+-                return Error::from_string_literal("The browser that is already running did not take what it was asked to open");
+-        }
+-#endif
+-
+-        if (!has_startup_lock) {
+-            TRY(wait_for_startup_lock());
+-            continue;
+-        }
+-
+-        // The PID file is left over from a browser that is gone, which may have the PID of some other process by now.
+-        if (auto removal = FileSystem::remove(pid_path, FileSystem::RecursionMode::Disallowed); removal.is_error() && FileSystem::exists(pid_path))
+-            return removal.release_error();
+-    }
+-
+-#if defined(AK_OS_MACOS)
+-    TRY(connect_as_server());
+-#else
+-    TRY(connect_as_server(socket_path));
+-#endif
+-
+-    m_startup_lock_path = startup_lock_path;
+-    m_pid_path = pid_path;
+-    m_pid_file = TRY(Core::File::open(pid_path, Core::File::OpenMode::Write));
+-    TRY(m_pid_file->write_until_depleted(ByteString::number(Core::System::getpid())));
+-
+-    // NB: A UI file that an earlier browser left behind names that browser, so it is never taken for ours.
+-    (void)FileSystem::remove(ui_pid_path, FileSystem::RecursionMode::Disallowed);
+-    if (ui_pid.has_value()) {
+-        auto ui_pid_file = TRY(Core::File::open(ui_pid_path, Core::File::OpenMode::Write));
+-        TRY(ui_pid_file->write_until_depleted(ByteString::formatted("{} {}", Core::System::getpid(), *ui_pid)));
+-        m_ui_pid_path = move(ui_pid_path);
+-    }
+-
+-    return ProcessDisposition::ContinueMainProcess;
+-}
+-
+-static BrowserProcess::Handover hand_over(UIProcessClient& client, Vector<ByteString> const& raw_urls, NewWindow new_window, AK::Duration timeout)
+-{
+-    auto deadline = MonotonicTime::now() + timeout;
+-    bool done = false;
+-    switch (new_window) {
+-    case NewWindow::Yes:
+-        done = client.send_sync_until<Messages::UIProcessServer::CreateNewWindow>(deadline, raw_urls);
+-        break;
+-    case NewWindow::No:
+-        done = client.send_sync_until<Messages::UIProcessServer::CreateNewTab>(deadline, raw_urls);
+-        break;
+-    }
+-    if (done)
+-        return BrowserProcess::Handover::Done;
+-    // NB: A wait that ends before its deadline found the browser gone. The connection does not tell, as a socket
+-    //     stays open until its closing is handled, which is after the wait.
+-    if (client.is_open() && MonotonicTime::now() >= deadline)
+-        return BrowserProcess::Handover::BrowserIsUnresponsive;
+-    return BrowserProcess::Handover::BrowserIsGone;
+-}
+-
+-#if defined(AK_OS_MACOS)
+-ErrorOr<BrowserProcess::HandoverResult> BrowserProcess::connect_as_client(pid_t pid, Vector<ByteString> const& raw_urls, NewWindow new_window, StringView profile_identity, AK::Duration handover_timeout)
+-{
+-    // NB: Only the browser of this profile with this PID has a server of this name. A PID file that an earlier browser
+-    //     left behind does not lead to one, whichever process has that PID now.
+-    auto process_name = ByteString::formatted("Ladybird-{}", profile_identity);
+-    auto server_port = Core::MachPort::look_up_from_bootstrap_server(mach_server_name_for_process(process_name, pid));
+-    if (server_port.is_error())
+-        return HandoverResult { Handover::BrowserIsGone };
+-
+-    auto transport_ports = IPC::bootstrap_transport_from_server_port(server_port.value(), min(handover_timeout, AK::Duration::from_seconds(5)));
+-    if (transport_ports.is_error())
+-        return HandoverResult { process_is_gone(pid) ? Handover::BrowserIsGone : Handover::BrowserIsUnresponsive, pid };
+-
+-    auto client = UIProcessClient::construct(make<IPC::Transport>(move(transport_ports.value().receive_right), move(transport_ports.value().send_right)));
+-    return HandoverResult { hand_over(*client, raw_urls, new_window, handover_timeout), pid };
+-}
+-#else
+-ErrorOr<BrowserProcess::HandoverResult> BrowserProcess::connect_as_client(ByteString const& socket_path, Vector<ByteString> const& raw_urls, NewWindow new_window, AK::Duration handover_timeout)
+-{
+-    auto socket = Core::LocalSocket::connect(socket_path);
+-    if (socket.is_error()) {
+-        // Nothing listens on a socket that a browser left behind. A browser makes its socket before its PID file and
+-        // removes it after, so a PID file without a socket is left behind as well.
+-        if (socket.error().is_errno() && (socket.error().code() == ECONNREFUSED || socket.error().code() == ENOENT))
+-            return HandoverResult { Handover::BrowserIsGone };
+-        return socket.release_error();
+-    }
+-
+-    Optional<pid_t> browser_pid;
+-#    if !defined(AK_OS_WINDOWS)
+-    // NB: A peer in another PID namespace has no PID here, and is reported as 0.
+-    if (auto peer_pid = socket.value()->peer_pid(); !peer_pid.is_error() && peer_pid.value() > 0)
+-        browser_pid = peer_pid.value();
+-#    endif
+-
+-    auto transport = TRY(IPC::Transport::from_socket(socket.release_value()));
+-    auto client = UIProcessClient::construct(move(transport));
+-    auto handover = hand_over(*client, raw_urls, new_window, handover_timeout);
+-#    if defined(AK_OS_WINDOWS)
+-    // FIXME: Find out whether a browser that turned us away is gone, as on the other platforms. Until then, nothing
+-    //        starts on its profile.
+-    if (handover == Handover::BrowserIsGone)
+-        return Error::from_string_literal("The browser that is already running did not take what it was asked to open");
+-#    endif
+-    return HandoverResult { handover, browser_pid };
+-}
+-#endif
+-
+-#if defined(AK_OS_MACOS)
+-ErrorOr<void> BrowserProcess::connect_as_server()
+-{
+-    Application::the().set_browser_process_transport_handler([this](auto transport) {
+-        accept_transport(move(transport));
+-    });
+-    return {};
+-}
+-#else
+-ErrorOr<void> BrowserProcess::connect_as_server(ByteString const& socket_path)
+-{
+-    auto socket_fd = TRY(Process::create_ipc_socket(socket_path));
+-    m_socket_path = socket_path;
+-    m_local_server = Core::LocalServer::construct();
+-    TRY(m_local_server->take_over_fd(socket_fd));
+-
+-    m_local_server->on_accept = [this](auto client_socket) {
+-        auto transport = IPC::Transport::from_socket(move(client_socket));
+-        if (transport.is_error()) {
+-            dbgln("Failed to create IPC transport for UIProcess client: {}", transport.error());
+-            return;
+-        }
+-
+-        accept_transport(transport.release_value());
+-    };
+-
+-    return {};
+-}
+-#endif
+ 
+ void BrowserProcess::accept_transport(NonnullOwnPtr<IPC::Transport> transport)
+ {
+@@ -499,62 +29,6 @@
+         if (this->on_new_window)
+             this->on_new_window(raw_urls);
+     };
+-}
+-
+-BrowserProcess::~BrowserProcess()
+-{
+-#if defined(AK_OS_MACOS)
+-    Application::the().set_browser_process_transport_handler({});
+-#endif
+-
+-#if !defined(AK_OS_WINDOWS)
+-    // NB: A launch only changes the files of the profile while it has the startup lock, so with the lock we know whose
+-    //     they are for as long as we remove ours. A launch that has the lock right now is busy with this profile, and
+-    //     takes what we leave behind to be left over once we are gone. We do not wait for it.
+-    OwnPtr<Core::File> startup_lock;
+-    if (m_pid_file) {
+-        auto lock_file = Core::File::open(m_startup_lock_path, Core::File::OpenMode::ReadWrite);
+-        if (lock_file.is_error() || flock(lock_file.value()->fd(), LOCK_EX | LOCK_NB) != 0)
+-            return;
+-        startup_lock = lock_file.release_value();
+-    }
+-#endif
+-
+-    // NB: A launch that found this browser ending may have taken the PID file to be left over, and put the files of
+-    //     its own browser in their place. Those files are not ours to remove.
+-    auto pid_file_is_ours = m_pid_file && read_pid_file(m_pid_path) == Core::System::getpid();
+-
+-    // NB: The UI file goes first. No other browser starts on the profile for as long as the PID file names us.
+-    if (pid_file_is_ours && !m_ui_pid_path.is_empty())
+-        (void)FileSystem::remove(m_ui_pid_path, FileSystem::RecursionMode::Disallowed);
+-
+-    if (m_pid_file) {
+-#if defined(AK_OS_WINDOWS)
+-        MUST(m_pid_file->truncate(0));
+-        // NOTE: On Windows, be conservative and close the pid file's handle before
+-        // removing the file; removal of an open file requires cooperative sharing modes.
+-        m_pid_file->close();
+-#endif
+-        // NB: The file names us until it is removed, and is not emptied first. A launch does not start on the profile
+-        //     while a file names a browser that is still there, but it does when it finds an empty file.
+-        // NB: That launch may also remove the file right now, so the file can be gone by the time we remove it.
+-        if (pid_file_is_ours)
+-            (void)FileSystem::remove(m_pid_path, FileSystem::RecursionMode::Disallowed);
+-    }
+-
+-    if (!m_socket_path.is_empty()) {
+-#if defined(AK_OS_WINDOWS)
+-        MUST(FileSystem::remove(m_socket_path, FileSystem::RecursionMode::Disallowed));
+-#else
+-        if (pid_file_is_ours)
+-            (void)FileSystem::remove(m_socket_path, FileSystem::RecursionMode::Disallowed);
+-#endif
+-    }
+-}
+-
+-UIProcessClient::UIProcessClient(NonnullOwnPtr<IPC::Transport> transport)
+-    : IPC::ConnectionToServer<UIProcessClientEndpoint, UIProcessServerEndpoint>(*this, move(transport))
+-{
+ }
+ 
+ UIProcessConnectionFromClient::UIProcessConnectionFromClient(NonnullOwnPtr<IPC::Transport> transport, int client_id)
+--- a/LibWebView/WebDriverBrowserConnection.cpp
++++ b/LibWebView/WebDriverBrowserConnection.cpp
+@@ -16,17 +16,18 @@
+ #    include <LibCore/Socket.h>
+ #endif
+ 
++extern "C" int64_t ladybird_webdriver_transport() __attribute__((weak));
++
+ namespace WebView {
+ 
+ ErrorOr<NonnullRefPtr<WebDriverBrowserConnection>> WebDriverBrowserConnection::connect(ByteString const& webdriver_endpoint)
+ {
+-#if defined(AK_OS_MACOS)
+-    auto transport_ports = TRY(IPC::bootstrap_transport_from_mach_server(webdriver_endpoint));
+-    auto transport = make<IPC::Transport>(move(transport_ports.receive_right), move(transport_ports.send_right));
+-#else
+-    auto socket = TRY(Core::LocalSocket::connect(webdriver_endpoint));
+-    auto transport = TRY(IPC::Transport::from_socket(move(socket)));
+-#endif
++    if (webdriver_endpoint != "native"sv || !ladybird_webdriver_transport)
++        return Error::from_errno(ENOENT);
++    auto handle = ladybird_webdriver_transport();
++    if (handle < 0)
++        return Error::from_errno(-handle);
++    auto transport = TRY(IPC::Transport::adopt_fd(static_cast<int>(handle)));
+     return adopt_nonnull_ref_or_enomem(new (nothrow) WebDriverBrowserConnection(move(transport)));
+ }
+ 
+--- a/LibWebView/Application.cpp
++++ b/LibWebView/Application.cpp
+@@ -87,7 +87,7 @@
+ #include <LibWebView/WebUI/SupportUI.h>
+ #include <LibWebView/WorkerAgentManager.h>
+ 
+-#if !defined(AK_OS_WINDOWS)
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_DROSS)
+ #    include <LibWebView/TerminalWebView.h>
+ #endif
+ 
+@@ -105,7 +105,7 @@
+ #    include <LibGfx/Direct3DContext.h>
+ #endif
+ 
+-#if !defined(AK_OS_WINDOWS)
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_DROSS)
+ #    include <signal.h>
+ #    include <sys/wait.h>
+ #endif
+@@ -225,7 +225,7 @@
+ 
+ Application::~Application()
+ {
+-#if !defined(AK_OS_WINDOWS)
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_DROSS)
+     // No event loop runs the handlers during teardown, so a signal from here on takes its default action again.
+     for (auto handler : m_session_signal_handlers)
+         Core::EventLoop::unregister_signal(handler);
+@@ -242,7 +242,7 @@
+         m_compositor_presentation_client->on_death = nullptr;
+ 
+     if (m_cpu_profiler_process.has_value()) {
+-#if !defined(AK_OS_WINDOWS)
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_DROSS)
+         for (auto handler : m_cpu_profiler_signal_handlers)
+             Core::EventLoop::unregister_signal(handler);
+         auto wait_result = Core::System::waitpid(m_cpu_profiler_process->pid(), WNOHANG);
+@@ -292,7 +292,7 @@
+     VERIFY(!m_cpu_profiler_process.has_value());
+     m_cpu_profiler_process = move(process);
+     m_cpu_profiler_control_socket = move(control_socket);
+-#if !defined(AK_OS_WINDOWS)
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_DROSS)
+     m_cpu_profiler_signal_handlers.append(Core::EventLoop::register_signal(SIGINT, [this](int) { m_event_loop->quit(0); }));
+     m_cpu_profiler_signal_handlers.append(Core::EventLoop::register_signal(SIGTERM, [this](int) { m_event_loop->quit(0); }));
+ #endif
+@@ -405,7 +405,7 @@
+                 headless_mode = HeadlessMode::Text;
+             else if (value.equals_ignoring_ascii_case("manual"sv))
+                 headless_mode = HeadlessMode::Manual;
+-#if !defined(AK_OS_WINDOWS)
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_DROSS)
+             else if (value.equals_ignoring_ascii_case("terminal"sv))
+                 headless_mode = HeadlessMode::Terminal;
+ #endif
+@@ -434,7 +434,7 @@
+         .hide_mode = Core::ArgsParser::OptionHideMode::CommandLineAndMarkdown,
+     });
+     args_parser.add_option(new_window, "Force opening in a new window", "new-window", 'n');
+-#if !defined(AK_OS_WINDOWS)
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_DROSS)
+     // FIXME: Offer this on Windows as well, once an unresponsive browser can be ended there.
+     args_parser.add_option(replace_browser_from_before, "End a browser that is running for the profile if it is unresponsive and started before this time, and start in its place", "replace-unresponsive-browser-from-before", 0, "unix-time-in-milliseconds");
+ #endif
+@@ -619,7 +619,7 @@
+     if (device_pixel_ratio.has_value())
+         m_browser_options.device_pixel_ratio = *device_pixel_ratio;
+ 
+-#if !defined(AK_OS_WINDOWS)
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_DROSS)
+     if (headless_mode == HeadlessMode::Terminal)
+         TRY(TerminalWebView::take_over_terminal());
+ #endif
+@@ -1973,7 +1973,7 @@
+ 
+     m_file_downloader.adopt_download_store({}, *m_download_store);
+ 
+-#if !defined(AK_OS_WINDOWS)
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_DROSS)
+     // A run stopped by SIGINT or SIGTERM ends like a quit, rather than like a crash: It saves the session, leaves its
+     // windows for the next launch to recover, and records a clean exit.
+     if (m_persists_sessions) {
+@@ -2571,7 +2571,7 @@
+         auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
+         auto theme = TRY(Gfx::load_system_theme(theme_path.string()));
+ 
+-#if !defined(AK_OS_WINDOWS)
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_DROSS)
+         if (*m_browser_options.headless_mode == HeadlessMode::Terminal)
+             view = TRY(TerminalWebView::create(move(theme), m_browser_options.device_pixel_ratio));
+         else
+--- a/LibWebView/CrashReport.cpp
++++ b/LibWebView/CrashReport.cpp
+@@ -15,7 +15,7 @@
+ #include <LibWebView/CrashReportStore.h>
+ #include <LibWebView/ProcessManager.h>
+ 
+-#if !defined(AK_OS_WINDOWS)
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_DROSS)
+ #    include <fcntl.h>
+ #    include <signal.h>
+ #    include <sys/utsname.h>
+@@ -34,7 +34,7 @@
+     s_disable_sandbox = disable_sandbox;
+ }
+ 
+-#if !defined(AK_OS_WINDOWS)
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_DROSS)
+ 
+ // A record keeps a description of the build that wrote it after its last frame, where the crash handler never writes,
+ // as its length followed by its text.
+@@ -244,7 +244,7 @@
+ 
+ ErrorOr<NonnullOwnPtr<CrashReport>> CrashReport::create(ProcessType)
+ {
+-    return Error::from_string_literal("Crash reports are not supported on Windows yet");
++    return Error::from_string_literal("Crash capture is not available on this platform");
+ }
+ 
+ ErrorOr<void> CrashReport::save(int, ByteString const&, Optional<UnixDateTime>) { return {}; }
+--- a/LibWebView/CrashReportStore.cpp
++++ b/LibWebView/CrashReportStore.cpp
+@@ -24,7 +24,7 @@
+ #include <LibWebView/CrashReportStore.h>
+ #include <LibWebView/ProcessManager.h>
+ 
+-#if !defined(AK_OS_WINDOWS)
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_DROSS)
+ #    include <fcntl.h>
+ #    include <stdlib.h>
+ #    include <sys/file.h>
+@@ -69,7 +69,7 @@
+     return false;
+ }
+ 
+-#if !defined(AK_OS_WINDOWS)
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_DROSS)
+ 
+ static constexpr auto seen_directory_name = "Seen"sv;
+ static constexpr auto pending_prefix = "Browser-"sv;
+--- a/LibWebView/SystemProbeClient.cpp
++++ b/LibWebView/SystemProbeClient.cpp
+@@ -13,6 +13,12 @@
+ #include <LibWebCommon/WebView/Utilities.h>
+ #include <LibWebView/Process.h>
+ #include <LibWebView/SystemProbeClient.h>
++#if defined(AK_OS_DROSS)
++extern "C" {
++#include <libavcodec/avcodec.h>
++#include <libavutil/avutil.h>
++}
++#endif
+ 
+ namespace WebView {
+ 
+@@ -44,6 +50,17 @@
+     auto& client = *client_owner;
+     client.m_on_finish = move(on_finish);
+ 
++#if defined(AK_OS_DROSS)
++    // A native child has no GPU or driver capability. The software codecs are
++    // linked from the same pinned FFmpeg build used by the media helpers.
++    PlatformFeatures::SystemFacts facts;
++    facts.bundled_ffmpeg = PlatformFeatures::FFmpegFacts {
++        .avcodec_version = avcodec_version(),
++        .avutil_version = avutil_version(),
++        .shares_bundled_struct_layouts = true,
++    };
++    client.finish(move(facts));
++#else
+     auto pipe = Core::System::pipe2(O_CLOEXEC);
+     if (pipe.is_error()) {
+         client.fail("Could not create a pipe for its report"sv);
+@@ -74,6 +91,7 @@
+         client.fail("It did not report in time"sv);
+     });
+     client.m_timeout_timer->start();
++#endif
+     return client_owner;
+ }
+ 
