@@ -174,3 +174,40 @@ args = ["--firmware", "{inputs.deck-firmware}", "--host-key", "{inputs.deck-keys
 controller_inputs = ["deck-boot-target"]
 install = "deck-sd"       # stability/deck_install.py: the card's EFI image, from SteamOS, inside the controller's lease
 run = "deck-sd"           # stability/deck_boot_target.py: lease, one boot of the card, READY, held until stop
+
+# The virtual machines. run = "vm": tools/vm_session.py boots the build under QEMU on vm.host and leaves it running,
+# ready once the launcher has listed the catalog's apps and started the terminal; `stop` ends it as a shell's reboot
+# would (through powerd), and QEMU exits at the reset. There is nothing to install: the image is the build, and each
+# run boots a fresh copy of it (its data disk included).
+[targets.x86-vm]
+description = "x86 QEMU desktop: the one desktop graph on q35 (Intel IOMMU, e1000, NVMe, xHCI, HDA) under KVM on voyage"
+image = "x86-vm"
+browser = "x86_64"
+ssh_key = "unix/target/test-client"   # unix/build.py's test client: the image's root authorized_keys
+install = "none"
+run = "vm"
+vm = { host = "voyage.tdf.sh", kind = "x86-vm" }   # KVM: never TCG
+
+[targets.aarch64]
+description = "AArch64 QEMU virt desktop (virtio disk, network, input and display) under HVF on pinkerton"
+# Its browser's Mesa needs the LLVM 20.1.8 cohort, as hallow's does: it builds on pinkerton, in hallow's tree (the
+# same AArch64 Unix build, Mesa and browser), one build at a time.
+builder = "pinkerton"
+tree = "hallow"
+image = "aarch64"
+browser = "aarch64"
+ssh_key = "unix/target/aarch64/test-client"
+install = "none"
+run = "vm"
+vm = { host = "pinkerton", kind = "aarch64" }      # HVF on Apple silicon
+
+[targets.five-vm]
+description = "Five's desktop graph on QEMU virt riscv64 (bochs-display, NVMe, xHCI): TCG on voyage, never on the Mac"
+image = "five-vm"
+tree = "five"           # Five's graph and its Mesa r600: built in Five's tree, one build at a time
+browser = "riscv64"
+quake = true
+env = { DROSS_LINUX_ARCH = "riscv64", CC_riscv64gc_unknown_none_elf = "/usr/bin/clang", AR_riscv64gc_unknown_none_elf = "/usr/bin/llvm-ar" }
+install = "none"
+run = "vm"
+vm = { host = "voyage.tdf.sh", kind = "five-vm" }  # no network card: stop types `reboot` into its terminal

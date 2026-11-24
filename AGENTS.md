@@ -62,6 +62,11 @@ session rediscovering how to boot a machine. The rules that keep them working:
 - **`run` checks the apps, not just a frame.** A target's ready check includes its launcher's apps starting without
   errors. "The desktop drew" is not "it works".
 - **A new target or a new kind of image is added to `platforms.toml` and these commands in the same change.**
+- **Every target is built every night** from main by `dross/tools/nightly_builds.py` (a launchd job on pinkerton). A
+  target that stops building is written to `~/.local/state/dross/nightly/NOTIFY.md` on pinkerton (the job can't reach
+  webb3): pass it to the user with message_user, and fixing it comes before new work on that target.
+- **The VMs are targets** (`x86-vm`, `aarch64`, `five-vm`): use `cargo xtask run|stop` for them, not the runners by
+  hand. `run` prints the VM's SSH and VNC addresses.
 - **Each target names its builder** (`builder` in platforms.toml, default voyage). Hallow builds on pinkerton, because
   the M2 GPU's Mesa needs Homebrew's LLVM 20.1.8 cohort there; its macOS-sourced firmware and its test keys are
   declared inputs, so the build reads no macOS path. Indite and the Deck build on voyage; their firmware, SSH keys, pi

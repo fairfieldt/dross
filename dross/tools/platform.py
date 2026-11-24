@@ -55,6 +55,11 @@ def target_config(name):
     return TARGETS[name]
 
 
+# Runs a shell command holding an exclusive lock on a file (argv: LOCK COMMAND), on any builder (macOS has no flock(1)).
+TREE_LOCK = ('import fcntl, os, sys; lock = open(sys.argv[1], "a"); fcntl.flock(lock, fcntl.LOCK_EX); '
+             'os.set_inheritable(lock.fileno(), True); os.execvp("bash", ["bash", "-c", sys.argv[2]])')
+
+
 # ---- build: on this machine --------------------------------------------------------------------------------
 
 def builder(name):
@@ -95,12 +100,22 @@ def build(name, rev):
     say(f'{name}: sending {sha[:12]} to {host}')
     run(on_builder(b, f'mkdir -p {root} && (test -d {root}/dross.git || git init -q --bare {root}/dross.git)'))
     mirror = f'{root}/dross.git' if local(host) else f'ssh://{host}{root}/dross.git'
-    run(['git', 'push', '-q', '--force', mirror, f'{sha}:refs/builds/{sha}'], cwd=REPO)
-    # The builder runs this file from the commit being built, so a build is that commit's own procedure.
+    # Two builds of one commit at once push the same ref: the one that loses the ref's lock tries again.
+    for attempt in range(3):
+        pushed = subprocess.run(['git', 'push', '-q', '--force', mirror, f'{sha}:refs/builds/{sha}'], cwd=REPO)
+        if pushed.returncode == 0:
+            break
+        time.sleep(2+3*attempt)
+    else:
+        raise SystemExit(f'{name}: could not push {sha[:12]} to {mirror}')
+    # The builder runs this file from the commit being built, so a build is that commit's own procedure. One build at
+    # a time in a tree, from its checkout to its image (targets sharing a tree with `tree` wait for each other).
+    tree = target_config(name).get('tree', name)
+    inner = (f'if [ ! -e trees/{tree}/.git ]; then git --git-dir=dross.git worktree add -q --detach trees/{tree} {sha}; fi && '
+             f'python3 trees/{tree}/dross/tools/platform.py _checkout {name} {sha} && '
+             f'python3 trees/{tree}/dross/tools/platform.py _build {name} {sha}')
     bootstrap = (f'cd {shlex.quote(root)} && mkdir -p trees && '
-                 f'if [ ! -e trees/{name}/.git ]; then git --git-dir=dross.git worktree add -q --detach trees/{name} {sha}; fi && '
-                 f'python3 trees/{name}/dross/tools/platform.py _checkout {name} {sha} && '
-                 f'python3 trees/{name}/dross/tools/platform.py _build {name} {sha}')
+                 f'exec python3 -c {shlex.quote(TREE_LOCK)} trees/.{tree}.lock {shlex.quote(inner)}')
     say(f'{name}: building on {host} (log: {host}:{root}/builds/{name}/…/build.log)')
     child = subprocess.Popen(on_builder(b, builder_shell(b, 'bash -c '+shlex.quote(bootstrap))), stdout=subprocess.PIPE,
                              stdin=subprocess.DEVNULL, text=True)
@@ -139,6 +154,13 @@ def cached(kind, key, make):
     """A directory under cache/KIND/KEY, made once by make(directory)."""
     root = Path(BUILDER['root'])/'cache'/kind
     done = root/key
+    if done.is_dir():
+        return done
+    # Builds of two targets may want the same input at once (x86-vm's and indite's browser): one makes it, the other
+    # waits for it.
+    root.mkdir(parents=True, exist_ok=True)
+    lock = (root/f'{key}.lock').open('w')
+    fcntl.flock(lock, fcntl.LOCK_EX)
     if done.is_dir():
         return done
     work = root/f'{key}.{os.getpid()}.partial'
@@ -363,7 +385,8 @@ def install(name):
     t = target_config(name)
     built = last_build(name)
     if t['install'] == 'none':
-        say(f'{name}: boots its image into RAM each time; nothing to install. Start it with: cargo xtask run {name}')
+        what = 'the VM boots the build itself' if t['run'] == 'vm' else 'boots its image into RAM each time'
+        say(f'{name}: {what}; nothing to install. Start it with: cargo xtask run {name}')
         return
     if t['install'] == 'disk-tools':
         install_disk_tools(name, built)
@@ -559,6 +582,8 @@ def active_session(name):
     if not path.exists():
         return None
     session = json.loads(path.read_text())
+    if session.get('run') == 'vm':
+        return session if vm().alive(session) else None
     out = Path(session['out'])
     _, result = session_files(session)
     if result.exists() and json.loads(result.read_text()).get('phase') == 'finished':
@@ -572,11 +597,34 @@ def active_session(name):
     return session
 
 
+def vm():
+    """tools/vm_session.py: the sessions of targets whose run is "vm"."""
+    sys.path.insert(0, str(DROSS/'tools'))
+    import vm_session
+    return vm_session
+
+
+def run_vm(name, t, built, seconds):
+    out = session_dir(name)/stamp()
+    out.mkdir(parents=True)
+    session = vm().start(name, t, built, seconds, out, CONFIG, DROSS, say)
+    save(STATE/name/'session.json', session)
+    say(f'{name}: booting on {session["host"]}; waiting for the launcher and its apps')
+    ready = vm().wait_ready(name, session, out, say)
+    session['ssh_key'] = vm().fetch_key(session, out)
+    save(STATE/name/'session.json', session)
+    say(f'{name}: ready in {ready["boot_seconds"]} s, running {built["source"][:12]}; the launcher listed the catalog\'s '
+        f'apps and started the terminal. It stays up for {seconds} s or until: cargo xtask stop {name}')
+    say(vm().where(name, session))
+
+
 def run_target(name, seconds):
     t = target_config(name)
     built = last_build(name)
     if active_session(name):
         raise SystemExit(f'{name} is already running; cargo xtask status {name}, or cargo xtask stop {name}')
+    if t['run'] == 'vm':
+        return run_vm(name, t, built, seconds)
     if t['run'] not in SESSION_FILES:
         raise SystemExit(f'{name}: run method {t["run"]!r} is not implemented')
     out = session_dir(name)/stamp()
@@ -656,6 +704,11 @@ def stop(name):
         say(f'{name}: not running')
         return
     out = Path(session['out'])
+    if session.get('run') == 'vm':
+        state = vm().stop(name, session, say)
+        say(f'{name}: stopped ({state.get("status")}; clean end through powerd: {state.get("clean_end")}; '
+            f'{state.get("end_request") or state.get("stop_reason")})')
+        return
     method = session.get('run', 'five-desktop')
     if method == 'five-desktop':
         run([sys.executable, DROSS/'stability/five_desktop.py', 'stop', '--out', out], cwd=DROSS/'stability')
@@ -681,7 +734,12 @@ def status(names):
         built = json.loads(path.read_text()) if path.exists() else None
         session = active_session(name)
         running = 'not running'
-        if session:
+        if session and session.get('run') == 'vm':
+            up = vm().ready(session)
+            running = ('running ' if up else 'starting ')+session['source'][:12]+f' on {session["host"]}'
+            if up:
+                running += '\n'+vm().where(name, session)
+        elif session:
             ready, _ = session_files(session)
             running = ('running ' if ready.exists() else 'starting ')+session['source'][:12]
         say(f'{name}: {"built "+built["source"][:12]+" at "+built["directory"] if built else "not built"}; {running}')
