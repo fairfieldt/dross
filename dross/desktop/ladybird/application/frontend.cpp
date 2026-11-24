@@ -803,6 +803,7 @@ private:
         bool found = false;
         for (auto& view : m_views) {
             bool selected = view->view_id() == id;
+            if (!selected) view->consume_find_escape_release = false;
             found |= selected;
             view->set_system_visibility_state(selected ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
             view->set_has_system_focus(selected);
@@ -946,6 +947,7 @@ private:
             request_tab_close(event.tab);
             break;
         case OSCAR_LADYBIRD_FOCUS:
+            if (!event.flags) static_cast<NativeView&>(view).consume_find_escape_release = false;
             view.set_has_system_focus(event.flags != 0);
             break;
         case OSCAR_LADYBIRD_KEY:

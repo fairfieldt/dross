@@ -4,7 +4,7 @@ use dross_rt::protocol::filesystem::{FileError, open_flags};
 
 const PAGE: &str = r#"<!doctype html><meta charset=utf-8><title>Find and zoom</title>
 <style>html,body{margin:0;background:#26394c}header{height:600px}section{height:1200px;box-sizing:border-box;padding-top:600px;font:28px sans-serif}#first{background:#674862}#second{background:#3b6857}#measure{position:fixed;left:20px;top:20px;width:100px;height:60px;background:#bc7139}</style>
-<script>addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&['f','g','+','=','-','0'].includes(e.key.toLowerCase())){document.documentElement.style.background='#da1122';document.body.innerHTML='Browser shortcut reached page'}})</script>
+<script>addEventListener('keydown',e=>{if(e.key==='Escape')document.getElementById('measure').style.background='#e8a066';if((e.ctrlKey||e.metaKey)&&['f','g','+','=','-','0'].includes(e.key.toLowerCase())){document.documentElement.style.background='#da1122';document.body.innerHTML='Browser shortcut reached page'}})</script>
 <header></header><section id=first>Needle first</section><section id=second>Needle second</section><div id=measure></div>"#;
 
 fn modal(at: u64, browser: &Process, page: Region, shown: bool) {
@@ -93,7 +93,18 @@ pub fn run(window: Channel, browser_image: &Memory, grants: &[(&str, Memory)], f
     wait_color(at, &browser, 0x674862, 200_000);
     println!("ladybird-browser-vm: native find, next/previous and both wrap directions moved to real text matches");
 
-    key(seat, 41, 0); // Escape ends the current find mode.
+    // The release goes to a different tab. It cannot clear the original
+    // view's consumed-key flag, so deactivation must end that input sequence.
+    input(seat, Input::SeatKey { usage: 41, state: KeyState::Press, modifiers: 0 });
+    key(seat, 23, 1); // Ctrl-T.
+    wait_color(at, &browser, 0xffffff, 200_000);
+    input(seat, Input::SeatKey { usage: 41, state: KeyState::Release, modifiers: 0 });
+    key(seat, 43, 3); // Return to the original view.
+    wait_color(at, &browser, 0x674862, 200_000);
+    wait_color(at, &browser, 0xbc7139, 6_000);
+    key(seat, 41, 0); // A fresh Escape must reach its actual DOM handler.
+    wait_color(at, &browser, 0xe8a066, 6_000);
+    println!("ladybird-browser-vm: held find Escape released in another tab did not swallow a fresh DOM Escape");
     key(seat, 10, 1);
     modal(at, &browser, page, true);
     key(seat, 41, 0); // Cancel the prompt without forwarding Escape to the document.
@@ -104,6 +115,21 @@ pub fn run(window: Channel, browser_image: &Memory, grants: &[(&str, Memory)], f
     modal(at, &browser, page, false);
     key(seat, 10, 1);
     wait_color(at, &browser, 0x3b6857, 200_000);
+    // A modal window is a separate focus-loss path without tab activation.
+    // Release Escape there, then accept a new query. A fresh Escape must end
+    // that search, which is observable because Ctrl-G opens the prompt again.
+    input(seat, Input::SeatKey { usage: 41, state: KeyState::Press, modifiers: 0 });
+    key(seat, 9, 1);
+    modal(at, &browser, page, true);
+    input(seat, Input::SeatKey { usage: 41, state: KeyState::Release, modifiers: 0 });
+    key(seat, 40, 0);
+    modal(at, &browser, page, false);
+    key(seat, 41, 0);
+    key(seat, 10, 1);
+    modal(at, &browser, page, true);
+    key(seat, 40, 0);
+    modal(at, &browser, page, false);
+    println!("ladybird-browser-vm: held find Escape released in a modal did not swallow the next search cancellation");
     // Changing only this fixed marker proves the new document rendered,
     // regardless of the original engine's legitimate scroll restoration.
     let changed = PAGE.replace("#bc7139", "#cd824a");
