@@ -5,6 +5,8 @@ mod local_file;
 mod picker;
 mod launcher;
 mod interactions;
+mod find;
+mod clipboard;
 use dross_rt::{
     abi::rights,
     bootstrap::Bootstrap,
@@ -21,7 +23,7 @@ const HEIGHT: u64 = 768;
 const STRIDE: u64 = 1032;
 const OFFSET: u64 = 4096;
 const SPAN: u64 = (OFFSET + STRIDE * HEIGHT * 4).next_multiple_of(4096);
-const HTML: &str = r#"<!doctype html><meta charset=utf-8><title>Ladybird VM</title><style>html,body{margin:0;background:#123456}button,input,a{position:absolute;box-sizing:border-box;border:0;width:160px;height:50px;left:40px}button{top:40px;background:#cc4422}input{top:120px;background:#ddbbee}a{top:200px;background:#eecc22}</style><button onclick="document.body.style.background='#22aa55';document.documentElement.style.background='#22aa55'">Change color</button><input aria-label=Text oninput="if(this.value==='a'){document.body.style.background='#2255aa';document.documentElement.style.background='#2255aa'}"><a href=about:blank>Next page</a>"#;
+const HTML: &str = include_str!("page.html");
 
 fn take(boot: &mut Bootstrap, name: &str) -> OwnedHandle {
     let index = boot.handles.iter().position(|(key, _)| key == name).expect(name);
@@ -143,6 +145,7 @@ fn main() {
     let (window_picker, client_picker) = Channel::pair().unwrap();
     let (launcher_window, launcher_server) = Channel::pair().unwrap();
     let (window_interactions, client_interactions) = Channel::pair().unwrap();
+    let (window_find, client_find) = Channel::pair().unwrap();
     let mut session_boot = Message::try_from_bytes(format!(
         "program ladybird-vm-session\napp none\nwidth {WIDTH}\nheight {HEIGHT}\nstride {STRIDE}\noffset {OFFSET}\nformat bgr\nboot-epoch {epoch}\n").as_bytes()).unwrap();
     grant(&mut session_boot, "display", display.try_duplicate(rights::ALL).unwrap().into_untyped());
@@ -154,6 +157,7 @@ fn main() {
     grant(&mut session_boot, "client/ladybird-picker", client_picker.into_untyped());
     grant(&mut session_boot, "launcher", launcher_server.into_untyped());
     grant(&mut session_boot, "client/ladybird-interactions", client_interactions.into_untyped());
+    grant(&mut session_boot, "client/ladybird-find", client_find.into_untyped());
     grant(&mut session_boot, "module/oscar-windowd", windowd_image.into_untyped());
     let session = launch::spawn(session_image.as_handle(), "ladybird-vm-session", session_boot, Default::default()).unwrap();
     for (iteration, window) in [window, window_again].into_iter().enumerate() {
@@ -196,6 +200,7 @@ fn main() {
         key(&seat, 4, 0);
         wait_color(at, &browser, 0x2255aa, 200_000);
         println!("ladybird-browser-vm: real pointer and keyboard reached DOM JavaScript");
+        if tls { clipboard::run(&seat, at, &browser); }
         let link = wait_color(at, &browser, 0xeecc22, 6_000);
         let (x,y) = link.center();
         click(&seat, x, y);
@@ -250,6 +255,8 @@ fn main() {
     picker::run(window_picker, &browser_image, &grants, &font_image, font.len(),
         &epoch, roots_size, &mut network, &seat, at);
     interactions::run(window_interactions, &browser_image, &grants, &font_image, font.len(),
+        &epoch, roots_size, &mut network, &seat, at);
+    find::run(window_find, &browser_image, &grants, &font_image, font.len(),
         &epoch, roots_size, &mut network, &seat, at);
     network.finish();
     sys::channel_write(control.as_handle().as_raw(), b"stop", &[]).unwrap();

@@ -54,7 +54,10 @@ enum {
     OSCAR_LADYBIRD_COLOR = 32, /* tab: request id; flags: accepted; code: RGB */
     OSCAR_LADYBIRD_SELECT = 33, /* tab: request id; flags: accepted; code: option id */
     OSCAR_LADYBIRD_CLIPBOARD = 34, /* tab: request id; flags: available; text: clipboard */
-    OSCAR_LADYBIRD_DIALOG_SHOWN = 35 /* tab: request id; modal window opened */
+    OSCAR_LADYBIRD_DIALOG_SHOWN = 35, /* tab: request id; modal window opened */
+    OSCAR_LADYBIRD_FIND = 36,
+    OSCAR_LADYBIRD_FIND_NEXT = 37, /* flags: previous=1 */
+    OSCAR_LADYBIRD_ZOOM = 38 /* code: signed step (-1, +1), or zero to reset */
 };
 /* KEY code: Unicode scalar, or 0x110000 plus the enum below. F1..F24: 0x110100+n.
    Modifiers: Shift=1, Control=2, Alt=4, Super=8, Caps=16. */

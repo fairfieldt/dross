@@ -98,7 +98,9 @@ pub fn run(window: Channel, browser_image: &Memory, grants: &[(&str, Memory)], f
     paste(seat, at, &browser, 0x5b437c);
     println!("ladybird-browser-vm: native page reload and prepared link navigation/copy passed");
 
-    let bitmap = wait_color(at, &browser, 0x19a7a0, 6_000);
+    // SVG's default aspect ratio fits its square into the 120×70 image box:
+    // the colored area is 70×70. Opening the document below requires 400×400.
+    let bitmap = wait_color(at, &browser, 0x19a7a0, 4_900);
     let (x, y) = bitmap.center();
     choose(seat, at, &browser, x, y, 2); // Copy image address.
     paste(seat, at, &browser, 0x487842);

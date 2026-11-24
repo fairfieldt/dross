@@ -322,6 +322,22 @@ impl Shell {
         Ok(())
     }
 }
+fn browser_command(key: Key, mods: oscar_desktop::protocol::Mods) -> Option<(u32, u32, u32)> {
+    use oscar_desktop::protocol::Mods;
+    if key == Key::Function(4) && mods.has(Mods::ALT) { return Some((2, 0, 0)); }
+    if !mods.shortcut() || mods.has(Mods::ALT) { return None; }
+    Some(match key {
+        Key::Character('t' | 'T') if mods.has(Mods::SHIFT) => (17, 0, 0),
+        Key::Character('j' | 'J') => (18, 0, 0),
+        Key::Character('f' | 'F') => (36, 0, 0),
+        Key::Character('g' | 'G') => (37, 0, u32::from(mods.has(Mods::SHIFT))),
+        Key::Character('+' | '=') => (38, 1, 0),
+        Key::Character('-') => (38, (-1i32) as u32, 0),
+        Key::Character('0') => (38, 0, 0),
+        _ => return None,
+    })
+}
+
 fn logical_key(key: Key) -> u32 {
     use Key::*;
     let named = match key {

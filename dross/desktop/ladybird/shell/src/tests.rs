@@ -2,6 +2,23 @@ use super::*;
 use oscar_desktop::protocol::Mods;
 
 #[test]
+fn native_find_and_zoom_shortcuts_preserve_text_modifiers() {
+    for primary in [Mods::CTRL, Mods::SUPER] {
+        assert_eq!(browser_command(Key::Character('f'), Mods(primary)), Some((36, 0, 0)));
+        assert_eq!(browser_command(Key::Character('G'), Mods(primary | Mods::SHIFT)), Some((37, 0, 1)));
+        assert_eq!(browser_command(Key::Character('g'), Mods(primary)), Some((37, 0, 0)));
+        assert_eq!(browser_command(Key::Character('='), Mods(primary)), Some((38, 1, 0)));
+        assert_eq!(browser_command(Key::Character('+'), Mods(primary | Mods::SHIFT)), Some((38, 1, 0)));
+        assert_eq!(browser_command(Key::Character('-'), Mods(primary)), Some((38, (-1i32) as u32, 0)));
+        assert_eq!(browser_command(Key::Character('0'), Mods(primary)), Some((38, 0, 0)));
+    }
+    for key in ['f', 'g', '=', '+', '-', '0'] {
+        assert_eq!(browser_command(Key::Character(key), Mods(0)), None);
+        assert_eq!(browser_command(Key::Character(key), Mods(Mods::CTRL | Mods::ALT)), None);
+    }
+}
+
+#[test]
 fn external_titles_fit_the_window_protocol() {
     use oscar_desktop::protocol::{Message, Packet};
     for title in [format!("data:text/html,{}", "x".repeat(4096)), "Page\nline\tname\0".into(), "\r\n".into()] {

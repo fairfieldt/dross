@@ -76,6 +76,9 @@ class NativeView final : public WebView::ViewImplementation {
 public:
     AK_ALLOC_WITH_KMALLOC;
     Optional<Ladybird::SessionTabId> session_tab;
+    String find_query;
+    bool finding { false };
+    bool consume_find_escape_release { false };
     Function<void(WebView::SessionHistorySnapshot const&, URL::URL const&)> on_session_history;
     Function<void(URL::URL const&, Optional<String> const&, WebView::HistoryVisitTransition)> on_visit;
     Function<void(URL::URL const&, String const&)> on_visit_title;
@@ -180,7 +183,6 @@ public:
         auto previous = self.m_active;
         auto& view = self.add_tab();
         if (activate == Web::HTML::ActivateTab::No) self.activate(previous);
-        warnln("Ladybird menu trace: new tab {} from {}, activate {}", view.view_id(), previous, static_cast<int>(activate));
         return view;
     }
     bool should_coordinate_browser_process() const override { return false; }
@@ -408,7 +410,6 @@ private:
     }
     void show_context_menu(u64 id, WebView::ContextMenuRequest request)
     {
-        warnln("Ladybird menu trace: view {} kind {} link {} image {}", id, static_cast<int>(request.kind), request.link_navigation.has_value(), request.navigation.has_value());
         if (id != m_active || m_download_menu) return;
         Vector<String> labels;
         Vector<Function<void()>> actions;
@@ -685,7 +686,7 @@ private:
         view.on_url_change = [this](auto const&) { m_needs_chrome = true; };
         view.on_loading_state_change = [this](bool) { m_needs_chrome = true; };
         view.on_browser_history_traversal_complete = [this] { m_needs_chrome = true; };
-        view.on_top_level_navigation_commit = [this, id] { cancel_context_menu(id); m_waiting_for_frame.set(id); if (id == m_active) invalidate(); m_needs_chrome = true; };
+        view.on_top_level_navigation_commit = [this, id, &view] { clear_find(view); cancel_context_menu(id); m_waiting_for_frame.set(id); if (id == m_active) invalidate(); m_needs_chrome = true; };
         view.on_activate_tab = [this, id] { activate(id); };
         view.on_close = [this, id] {
             Core::EventLoop::current().deferred_invoke([this, id] {
@@ -733,12 +734,25 @@ private:
         m_clipboard_serial = serial;
         m_clipboard_callback = move(callback);
     }
+    void clear_find(NativeView& view)
+    {
+        if (view.finding) view.find_in_page_end();
+        view.finding = false;
+        for (auto const& dialog : m_dialogs) if (dialog.view == view.view_id() && dialog.kind == 12)
+            oscar_ladybird_cancel_dialog(m_shell, dialog.id);
+        m_dialogs.remove_all_matching([&](auto const& dialog) { return dialog.view == view.view_id() && dialog.kind == 12; });
+    }
+    void show_find(NativeView& view)
+    {
+        for (auto const& dialog : m_dialogs) if (dialog.view == view.view_id() && dialog.kind == 12) return;
+        show_dialog(view.view_id(), 12, "Find in page"sv, view.find_query.bytes_as_string_view());
+    }
     void show_dialog(u64 id, u32 kind, StringView message, StringView value, Function<void(bool)> callback = {})
     {
         for (auto const& view : m_views) if (view->view_id() == id) {
             auto serial = ++m_dialog_serial;
             auto origin = view->displayed_url().origin().serialize();
-            if (oscar_ladybird_dialog(m_shell, serial, kind == 4 ? 2 : kind == 8 ? 3 : kind, bytes(origin), bytes(message), bytes(value)) < 0) { m_closed = true; return; }
+            if (oscar_ladybird_dialog(m_shell, serial, kind == 4 ? 2 : (kind == 8 || kind == 12) ? 3 : kind, bytes(origin), bytes(message), bytes(value)) < 0) { m_closed = true; return; }
             m_dialogs.append({ serial, id, kind, MUST(String::from_utf8(value)), move(callback) });
             return;
         }
@@ -764,6 +778,14 @@ private:
                 case 6: view->color_picker_update({}, Web::HTML::ColorPickerUpdateState::Closed); break;
                 case 7: view->select_dropdown_closed({}); break;
                 case 8: view->date_picker_closed(accepted ? Optional<Utf16String>(Utf16String::from_utf8(value)) : OptionalNone {}); break;
+                case 12:
+                    if (accepted) {
+                        view->find_query = MUST(String::from_utf8(value));
+                        view->finding = !value.is_empty();
+                        if (view->finding) view->find_in_page(Utf16String::from_utf8(value), CaseSensitivity::CaseInsensitive, true);
+                        else view->find_in_page_end();
+                    }
+                    break;
                 }
             }
             return;
@@ -777,7 +799,6 @@ private:
     }
     void activate(u64 id)
     {
-        warnln("Ladybird menu trace: activate {} from {}", id, m_active);
         if (m_active != id) cancel_context_menu(m_active);
         bool found = false;
         for (auto& view : m_views) {
@@ -828,7 +849,6 @@ private:
     {
         if (event.kind == OSCAR_LADYBIRD_DOWNLOADS) { show_downloads(); return; }
         if (m_download_menu == event.tab && (event.kind == OSCAR_LADYBIRD_SELECT || event.kind == OSCAR_LADYBIRD_DIALOG)) {
-            warnln("Ladybird menu trace: result kind {} index {}", event.kind, event.code);
             m_download_menu = 0;
             auto selected = move(m_download_selected);
             m_download_selected = {};
@@ -905,6 +925,17 @@ private:
         if (!active.has_value()) return;
         auto& view = *active;
         switch (event.kind) {
+        case OSCAR_LADYBIRD_FIND: show_find(static_cast<NativeView&>(view)); break;
+        case OSCAR_LADYBIRD_FIND_NEXT:
+            if (!static_cast<NativeView&>(view).finding) show_find(static_cast<NativeView&>(view));
+            else if (event.flags & 1) view.find_in_page_previous_match();
+            else view.find_in_page_next_match();
+            break;
+        case OSCAR_LADYBIRD_ZOOM:
+            if (static_cast<i32>(event.code) > 0) view.zoom_in();
+            else if (static_cast<i32>(event.code) < 0) view.zoom_out();
+            else view.reset_zoom();
+            break;
         case OSCAR_LADYBIRD_NAVIGATE:
             if (auto url = WebView::sanitize_url(text(event.text)); url.has_value()) view.load_from_browser_ui(*url);
             break;
@@ -918,6 +949,14 @@ private:
             view.set_has_system_focus(event.flags != 0);
             break;
         case OSCAR_LADYBIRD_KEY:
+            if (event.code == 0x110000 + OSCAR_KEY_ESCAPE) {
+                auto& native = static_cast<NativeView&>(view);
+                if (native.consume_find_escape_release) {
+                    if (event.flags == 2) native.consume_find_escape_release = false;
+                    break;
+                }
+                if (event.flags != 2 && native.finding) { clear_find(native); native.consume_find_escape_release = true; break; }
+            }
             view.enqueue_input_event(Web::KeyEvent { .type = event.flags == 2 ? Web::KeyEvent::Type::KeyUp : Web::KeyEvent::Type::KeyDown,
                 .key = key_code(event.code), .modifiers = modifiers(event.modifiers), .code_point = event.code < 0x110000 ? event.code : 0,
                 .repeat = event.flags == 1, .should_insert_text = false });

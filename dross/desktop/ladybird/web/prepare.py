@@ -2,10 +2,14 @@
 """Install native Web shared-memory ownership into an owned upstream copy."""
 from pathlib import Path
 import json
+import importlib.util
 HERE=Path(__file__).resolve().parent
 
 def install(source):
     source=Path(source)
+    spec=importlib.util.spec_from_file_location('native_clipboard',HERE/'clipboard.py')
+    clipboard=importlib.util.module_from_spec(spec);spec.loader.exec_module(clipboard)
+    clipboard.install(source)
     content=source/'Libraries/LibWeb/ContentBlocker/Rust/Cargo.toml'
     content.write_text(content.read_text().replace('crate-type = ["staticlib"]','crate-type = ["staticlib", "rlib"]'))
     manifest=source/'Libraries/LibWeb/Rust/Cargo.toml'

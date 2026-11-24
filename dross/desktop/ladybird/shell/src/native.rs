@@ -249,17 +249,16 @@ impl Bridge {
                     self.event(Event::Focus(focused))?;
                     if focused { if let Some(answer) = self.menu_answer.take() { self.shell.enqueue(answer)?; } }
                 }
-                Ok(Some(WindowEvent::Input(Input::Key { logical: Key::Function(4), state, mods, .. })))
-                    if mods.has(oscar_desktop::protocol::Mods::ALT) => {
-                    if state == KeyState::Press { self.shell.enqueue(OwnedEvent::new(2, 0))?; }
-                }
-                Ok(Some(WindowEvent::Input(Input::Key { logical: Key::Character('t' | 'T'), state, mods, .. })))
-                    if mods.shortcut() && mods.has(oscar_desktop::protocol::Mods::SHIFT) && !mods.has(oscar_desktop::protocol::Mods::ALT) => {
-                    if state == KeyState::Press { self.shell.enqueue(OwnedEvent::new(17, 0))?; }
-                }
-                Ok(Some(WindowEvent::Input(Input::Key { logical: Key::Character('j' | 'J'), state, mods, .. })))
-                    if mods.shortcut() && !mods.has(oscar_desktop::protocol::Mods::ALT) => {
-                    if state == KeyState::Press { self.shell.enqueue(OwnedEvent::new(18, 0))?; }
+                Ok(Some(WindowEvent::Input(input @ Input::Key { logical, state, mods, .. }))) => {
+                    if let Some((kind, code, flags)) = browser_command(logical, mods) {
+                        // Consume both edges; only zoom repeats while held.
+                        if state == KeyState::Press || (kind == 38 && state == KeyState::Repeat) {
+                            let mut event = OwnedEvent::new(kind, self.shell.chrome.active().map_or(0, |id| id.0));
+                            event.event.code = code;
+                            event.event.flags = flags;
+                            self.shell.enqueue(event)?;
+                        }
+                    } else { self.event(Event::Input(input))?; }
                 }
                 Ok(Some(WindowEvent::Input(input))) => self.event(Event::Input(input))?,
                 Ok(Some(WindowEvent::Text(text))) => self.event(Event::Text(text))?,
