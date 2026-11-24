@@ -428,6 +428,8 @@ def linux_root(archive, name, arch, out):
         entry = tarfile.TarInfo(path)
         entry.type, entry.linkname, entry.mode = tarfile.SYMTYPE, target, 0o777
         archive.addfile(entry)
+    # A login shell's PATH (SSH), the terminal's (oscar-term): Six's tools and the like are in /usr/local/bin.
+    add('etc/profile', b'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n')
     # tools/ship.py's side of the machine: the programs folder on the data disk at /oscar.
     link('oscar', '/disk' + PROGRAMS_ROOT)
     link(*RESOLV_CONF)
