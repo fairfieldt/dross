@@ -27,7 +27,7 @@ pub fn for_path(path: &str) -> Option<&'static Key> {
         | "xml" | "yaml" | "yml" | "ini" | "conf" => 0,
         "md" | "markdown" => 1,
         "png" | "jpg" | "jpeg" => 2,
-        "wav" => 3,
+        "wav" | "mp3" => 3,
         "avi" => 4,
         _ => return None,
     };

@@ -60,10 +60,12 @@ impl Player {
         ui.set_visible(self.play, false);
         ui.set_visible(self.image, false);
         let size = file.info(soon()).map_err(|_| m::open_failed())?.size;
-        if let Some(media) = riff::open(&mut file, size) {
+        let media = riff::open(&mut file, size)
+            .or_else(|| crate::mp3::Mp3::open(&mut file, size).map(Media::Mp3));
+        if let Some(media) = media {
             match &media {
-                Media::Wave(_) if self.audio.is_none() => return Err(m::no_sound()),
-                Media::Wave(_) => self.cursor = 0,
+                Media::Wave(_) | Media::Mp3(_) if self.audio.is_none() => return Err(m::no_sound()),
+                Media::Wave(_) | Media::Mp3(_) => self.cursor = 0,
                 Media::Movie(movie) => {
                     self.video_due = sys::clock();
                     self.cursor = movie.data.start;
@@ -108,13 +110,19 @@ impl Player {
             return Ok(());
         };
         match media {
-            Media::Wave(wave) => {
+            Media::Wave(_) | Media::Mp3(_) => {
                 let mut pcm = [0; 3840];
-                let frames = wave
-                    .pcm(file, self.cursor, &mut pcm)
-                    .ok_or_else(m::open_failed)?;
+                let frames = match media {
+                    Media::Wave(wave) => wave.pcm(file, self.cursor, &mut pcm),
+                    Media::Mp3(track) => track.pcm(file, &mut pcm),
+                    Media::Movie(_) => unreachable!(),
+                }
+                .ok_or_else(m::open_failed)?;
                 if frames == 0 {
                     self.cursor = 0;
+                    if let Media::Mp3(track) = media {
+                        track.rewind();
+                    }
                     self.pause(ui);
                     return Ok(());
                 }
@@ -126,7 +134,11 @@ impl Player {
                     .map_err(|_| m::no_sound())?
                 {
                     Wrote::Queued(queued) => {
-                        self.cursor += frames as u64;
+                        if let Media::Mp3(track) = media {
+                            track.advance(frames);
+                        } else {
+                            self.cursor += frames as u64;
+                        }
                         self.next = sys::clock()
                             + u64::from(queued.saturating_sub(1440)) * 1_000_000_000 / 48000;
                     }
@@ -315,7 +327,7 @@ pub fn run(handle: Handle, files_app: bool) -> i32 {
             }
             Event::Activated(id) if id == open => {
                 if let (Some(p), Ok(window)) = (&mut picker, ui.backend().picker_window()) {
-                    if p.send(None, &["png", "jpg", "jpeg", "wav", "avi"], window)
+                    if p.send(None, &["png", "jpg", "jpeg", "wav", "mp3", "avi"], window)
                         .is_ok()
                     {
                         ui.set_enabled(open, false);

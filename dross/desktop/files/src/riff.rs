@@ -76,10 +76,7 @@ pub struct MovieAudio {
     output: u64,
     pub due: u64,
 }
-pub enum Media {
-    Wave(Wave),
-    Movie(Movie),
-}
+pub use crate::Media;
 
 fn pcm_format(src: &mut impl ReadAt, fmt: Range<u64>) -> Option<(u16, u32)> {
     if fmt.end - fmt.start < 16 {

@@ -465,7 +465,7 @@ impl Browser {
             .rsplit_once('.')
             .map(|(_, s)| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if !matches!(ext.as_str(), "jpg" | "png" | "jpeg" | "wav" | "avi") && self.opener.is_some()
+        if !matches!(ext.as_str(), "jpg" | "png" | "jpeg" | "wav" | "mp3" | "avi") && self.opener.is_some()
         {
             self.ask_launcher(ui, path);
             return None;
