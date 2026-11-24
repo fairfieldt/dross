@@ -12,6 +12,7 @@ mod inventory;
 mod model;
 #[path = "smmu_wlan.rs"]
 mod wlan;
+use crate::board::qcom_adsp_start::MutedPlaybackBank;
 use wlan::{prepare_wlan, wlan_namespace_unchanged, wlan_only_own_rows_changed};
 #[cfg(test)]
 use crate::smmu_test_io as io;
@@ -84,6 +85,11 @@ struct Group {
     failed: AtomicBool,
     attempted: AtomicBool,
     active: Mutex<Option<Binding>>,
+    /// A kept domain's holder (Apps/UFS and USB, `kept`): the process using the domain now (DRIVER-RESTART.md
+    /// section 3). The kernel keeps such a domain for the boot (iommu.rs `platform_for`), and it passes to the next
+    /// holder of the master's power lease once this one has stopped (`take_over`). None until the syscall records
+    /// the creator.
+    holder: Mutex<Option<Weak<crate::process::Process>>>,
     namespace: Option<Mutex<handoff::Namespace>>,
     clean: Mutex<Option<Arc<handoff::Clean>>>,
     guard: Mutex<Option<crate::board::UfsHandoffGuard>>,
@@ -102,6 +108,12 @@ struct Binding {
     irq: u32,
     /// CBAR VMID: 0 for the fixed Apps/UFS and Adreno policies; WLAN's is unused elsewhere.
     vmid: u8,
+}
+// The holder guard spans every configuration write. Take it before CONFIG, in
+// the same order as holder_gone, and refuse a contested handoff immediately.
+struct MutedAdmission<'a> {
+    session: &'a MutedPlaybackBank<'a>,
+    power: crate::board::qcom_power::ParkedUfs,
 }
 static GROUPS: Mutex<Vec<Arc<Group>>> = Mutex::new(Vec::new());
 // Serialize context/SMR selection across different devices on one SMMU.
@@ -226,6 +238,7 @@ fn register(master: Master, scope: UfsScope) -> Result<u64, Error> {
         failed: AtomicBool::new(false),
         attempted: AtomicBool::new(false),
         active: Mutex::new(None),
+        holder: Mutex::new(None),
         // SAFETY: canonical UFS scope is registered once per Apps SMMU;
         // duplicate registry admission returns its original Group above.
         namespace: (master == Master::Ufs).then(|| Mutex::new(unsafe { handoff::Namespace::new_owner() })),
@@ -524,11 +537,7 @@ pub struct Domain {
     clean: Option<Arc<handoff::Clean>>,
     installed: AtomicBool,
     trace: Mutex<InstallTrace>,
-    /// A kept domain's holder (Apps/UFS and USB, `kept`): the process using the domain now (DRIVER-RESTART.md
-    /// section 3). The kernel keeps such a domain for the boot (iommu.rs `platform_for`), and it passes to the next
-    /// holder of the master's power lease once this one has stopped (`take_over`). None until the syscall records
-    /// the creator.
-    holder: Mutex<Option<Weak<crate::process::Process>>>,
+
 }
 impl Domain {
     /// Whether this domain outlives its holder (`kept`).
@@ -539,10 +548,15 @@ impl Domain {
     pub fn is_kept_group(index: u64) -> bool {
         GROUPS.lock().get(index as usize).is_some_and(|g| kept(g.master))
     }
+    #[cfg(test)]
+    pub fn test_while_holder_locked<T>(&self, op: impl FnOnce() -> T) -> T {
+        let _holder = self.group.holder.lock();
+        op()
+    }
     /// Records the process that created a kept domain as its holder.
     pub fn hold(&self, p: &Arc<crate::process::Process>) {
         if self.is_kept() {
-            *self.holder.lock() = Some(Arc::downgrade(p));
+            *self.group.holder.lock() = Some(Arc::downgrade(p));
         }
     }
     /// Whether `p` may map into or unmap from this domain: any holder of the handle for the other banks, only the
@@ -551,7 +565,7 @@ impl Domain {
         if !self.is_kept() {
             return true;
         }
-        self.holder.lock().as_ref().is_some_and(|h| core::ptr::eq(h.as_ptr(), p))
+        self.group.holder.lock().as_ref().is_some_and(|h| core::ptr::eq(h.as_ptr(), p))
     }
     /// A kept domain passes to `p`, the next holder of its master's power lease, once its holder has stopped
     /// (DRIVER-RESTART.md section 3, "Proven release"). The kernel reads the master quiescent first (`master_quiescent`):
@@ -564,7 +578,7 @@ impl Domain {
         if !self.is_kept() {
             return Err(Error::Busy);
         }
-        let mut holder = self.holder.lock();
+        let mut holder = self.group.holder.lock();
         match claim(holder.as_ref(), &Arc::downgrade(p)) {
             Claim::TakeOver | Claim::Free => {}
             Claim::Own | Claim::Held => return Err(Error::Busy),
@@ -610,7 +624,7 @@ impl Domain {
         if !self.is_kept() {
             return;
         }
-        let mut holder = self.holder.lock();
+        let mut holder = self.group.holder.lock();
         if !holder.as_ref().is_some_and(|h| core::ptr::eq(h.as_ptr(), p)) {
             return;
         }
@@ -640,12 +654,30 @@ impl Domain {
         let index = GROUPS.lock().iter().position(|g| g.master == Master::AdspAudio).ok_or(Error::NotSupported)?;
         Self::new_platform(index as u64)
     }
+    pub(crate) fn new_muted_adsp_audio(session: &MutedPlaybackBank<'_>) -> Result<Self, Error> {
+        let group = GROUPS.lock().iter().find(|g| g.master == Master::AdspAudio).cloned().ok_or(Error::NotSupported)?;
+        let peer = group.peer.clone().ok_or(Error::NotSupported)?;
+        let storage = peer.holder.try_lock().ok_or(Error::Busy)?;
+        let holder = storage.as_ref().and_then(Weak::upgrade).ok_or(Error::AccessDenied)?;
+        session.verify()?;
+        let caller = crate::sched::try_current_process().ok_or(Error::AccessDenied)?;
+        if Arc::ptr_eq(&holder, &caller) {
+            // Older muted bundles already own storage. Their original path
+            // verifies the caller's own UFS power lease in prepare_wlan.
+            return Self::create(group, None);
+        }
+        let power = crate::board::qcom_power::borrow_parked_ufs(holder)?;
+        Self::create(group, Some(&MutedAdmission { session, power }))
+    }
     pub fn new_platform(index: u64) -> Result<Self, Error> {
         let group = GROUPS
             .lock()
             .get(index as usize)
             .cloned()
             .ok_or(Error::NotFound)?;
+        Self::create(group, None)
+    }
+    fn create(group: Arc<Group>, muted: Option<&MutedAdmission<'_>>) -> Result<Self, Error> {
         if group.master == Master::Ufs && group.failed.load(Ordering::Acquire) {
             return Err(Error::AccessDenied);
         }
@@ -654,7 +686,7 @@ impl Domain {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| Error::Busy)?;
         let _configuration = CONFIG.lock();
-        let prepared = prepare(&group);
+        let prepared = prepare(&group, muted);
         let (binding, geometry, root, clean) = match prepared {
             Ok(v) => v,
             Err(e) => {
@@ -679,12 +711,17 @@ impl Domain {
             clean,
             installed: AtomicBool::new(false),
             trace: Mutex::new(InstallTrace::default()),
-            holder: Mutex::new(None),
         };
         // Publish the exact binding before enabling its IRQ. From this point,
         // every failure pins tables and reserves this group until reboot.
         *group.active.lock() = Some(binding);
-        let result = domain.install().and_then(|()| {
+        let result = domain.install(muted).and_then(|()| {
+            if let Some(session) = muted {
+                wlan::verify_muted_peer(&group, session)?;
+                if io::read32(binding.cb) != handoff::SCTLR {
+                    return Err(Error::AccessDenied);
+                }
+            }
             if group.master == Master::Ufs {
                 domain.trace.lock().stage = InstallStage::CompletionGuard;
                 if group.failed.load(Ordering::Acquire) {
@@ -729,7 +766,7 @@ impl Domain {
         );
         Ok(domain)
     }
-    fn install(&self) -> Result<(), Error> {
+    fn install(&self, muted: Option<&MutedAdmission<'_>>) -> Result<(), Error> {
         let b = self.binding;
         let gr1 = b.base + 4096;
         let root = self.state.lock().tables[0].physical;
@@ -739,6 +776,9 @@ impl Domain {
         if private(self.group.master) {
             // Re-read the complete namespace immediately before the first write.
             wlan_namespace_unchanged(&self.group, b.base)?;
+        }
+        if let Some(session) = muted {
+            wlan::verify_muted_peer(&self.group, session)?;
         }
         self.trace.lock().stage = InstallStage::Irq;
         crate::irq::enable_iommu_irq(b.irq)?;
@@ -815,12 +855,20 @@ impl Domain {
             }
             // Never invalidate/rewrite SMR5: it stays exact/valid throughout.
         } else {
+            if let Some(session) = muted {
+                wlan::verify_muted_peer(&self.group, session)?;
+                wlan::verify_muted_namespace(&self.group, b, false)?;
+            }
             let s2cr = stream_control(self.group.master, b.bank);
             io::write32(b.base + 0xc00 + b.smr as u64 * 4, s2cr);
             if io::read32(b.base + 0xc00 + b.smr as u64 * 4) != s2cr {
                 return Err(Error::AccessDenied);
             }
             let smr = 1 << 31 | (self.group.scope.mask << 16) | self.group.scope.stream;
+            if let Some(session) = muted {
+                wlan::verify_muted_peer(&self.group, session)?;
+                wlan::verify_muted_namespace(&self.group, b, true)?;
+            }
             device_fence();
             io::write32(b.base + 0x800 + b.smr as u64 * 4, smr);
             if io::read32(b.base + 0x800 + b.smr as u64 * 4) != smr {
@@ -1280,7 +1328,7 @@ fn prepare_apps(group: &Group, base: u64, geometry: model::Geometry) -> Result<P
     Ok((binding, geometry, root, Some(clean)))
 }
 type Prepared = (Binding, model::Geometry, Table, Option<Arc<handoff::Clean>>);
-fn prepare(group: &Group) -> Result<Prepared, Error> {
+fn prepare(group: &Group, muted: Option<&MutedAdmission<'_>>) -> Result<Prepared, Error> {
     if group.master == Master::Ufs {
         apps_profile_owner(group)?;
     }
@@ -1318,7 +1366,7 @@ fn prepare(group: &Group) -> Result<Prepared, Error> {
         return prepare_apps(group, base, geometry);
     }
     if private(group.master) {
-        return prepare_wlan(group, base, geometry);
+        return prepare_wlan(group, base, geometry, muted);
     }
     let mut occupied = [false; 64];
     let mut free_smr = None;
@@ -1428,16 +1476,19 @@ fn flush(binding: Binding, diagnostic: Option<&Mutex<InstallTrace>>) -> Result<(
 impl Drop for Domain {
     fn drop(&mut self) {
         let failed = self.group.failed.swap(true, Ordering::AcqRel);
-        let uncertain_apps = self.group.master == Master::Ufs
-            && (!self.installed.load(Ordering::Acquire) || failed || self.clean.is_none());
-        if !uncertain_apps {
+        let partial = !self.installed.load(Ordering::Acquire);
+        let uncertain = (self.group.master == Master::Ufs && (partial || failed || self.clean.is_none()))
+            || (self.group.master == Master::AdspAudio && partial && failed);
+        // A partially installed ADSP bank may have lost namespace or power
+        // custody. Preserve its tables with no further PTE or MMIO writes.
+        if !uncertain {
             let state = self.state.get_mut();
             state.clear();
             let _ = state.clean();
         }
         // Never disable SCTLR or invalidate an SMR: unmatched/disabled state
         // may become firmware bypass. Retain the enabled empty context instead.
-        if !uncertain_apps && power_ready(&self.group).is_ok() && self.owned_namespace_valid() {
+        if !uncertain && power_ready(&self.group).is_ok() && self.owned_namespace_valid() {
             let _ = flush(self.binding, None);
         }
         let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new() });

@@ -67,17 +67,9 @@ fn play(boot: &Bootstrap, start: Handle) -> sys::Result<()> {
     let prepare = get("resource/qcom-adsp-prepare")?;
     let metadata = get("mdt")?;
     let loads = get("loads")?;
-    let ufs_power = get("resource/qcom-ufs-power")?;
-    let ufs_dma = get("resource/qcom-ufs-dma")?;
-    let group = boot
-        .value_u64("qcom-ufs-dma-group")
-        .ok_or(Error::InvalidArgs)?;
     let admin = get("audio-admin")?;
     let (_provider, pcm) = broker::collect(admin, false)?;
     start_playback(
-        ufs_power,
-        ufs_dma,
-        group,
         power,
         prepare,
         start,
@@ -89,9 +81,6 @@ fn play(boot: &Bootstrap, start: Handle) -> sys::Result<()> {
 }
 
 fn start_playback(
-    ufs_power: Handle,
-    ufs_dma: Handle,
-    group: u64,
     power: Handle,
     prepare: Handle,
     start: Handle,
@@ -100,13 +89,6 @@ fn start_playback(
     pcm: &[u8],
     owner_loss: bool,
 ) -> sys::Result<()> {
-    // The same cold-boot qualification dependency as the historical tone
-    // check. The owner installs the Apps/UFS domain with UFS otherwise idle.
-    let _ufs_lease = sys::platform_power_acquire(ufs_power)?;
-    let _ufs_domain = sys::raw(
-        dross_rt::abi::sys::DMA_DOMAIN_CREATE,
-        [ufs_dma.0 as u64, group, 0, 0, 0, 0],
-    )?;
     let lease = sys::platform_power_acquire(power)?;
     let initialized = sys::adsp_prepare(prepare, lease, metadata)?;
     let running = sys::adsp_start(start, initialized, loads)?;

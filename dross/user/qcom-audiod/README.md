@@ -26,6 +26,14 @@ independent reset. The VM uses a modeled I2C bus and independent expiry.
   accepted. The PCM pages are private Normal-NC, copied and frozen before
   the first TX, bounded to −18 dBFS on both models, and mapped read-only to SID 0x1821 at
   `0x1_10000000` as seen by the ADSP.
+- `phone-console-domain` holds the UFS power lease and translated UFS bank.
+  The qualification graph supplies it no controller MMIO. `qcom-audiod` has
+  its own ADSP power lease and running session. When creating the separate
+  PCM bank, the kernel holds the storage domain owner and its power lease,
+  checks that writable UFS HCI memory has never been issued, and verifies
+  the stopped controller and translation registers through stream publication.
+  Older bundles in which the same process holds both domains use their original
+  storage-lease check.
 - Only the kernel drives GPIO69, low on MAX98927 and high on TFA9894.
   It verifies reset before forwarding APR/PCM, and verifies it again on
   finish or the retained-state report. The muted owner cannot release
@@ -46,6 +54,7 @@ From the repository root:
 
 ```sh
 cargo test --locked --manifest-path driver/Cargo.toml -p qcom-audio --target-dir target/g3-driver
+cargo test --offline --locked --manifest-path driver/adreno630/Cargo.toml --test smmu -- --test-threads=1
 cargo test --locked --manifest-path dross/Cargo.toml -p dross-abi --target-dir target/g3-abi
 python3 dross/user/qcom-audiod/test-vm.py --work target/g3-vm
 ```
@@ -61,7 +70,7 @@ latched and no owner call. The guest also runs denial cases on the real
 AArch64 syscall dispatcher. QEMU virt has no physical PAS, LPASS, SMMU
 or GPIO69.
 
-## Deferred phone runs
+## Phone qualification
 
 Use a clean integrated checkout containing the G3 commit. Use a fresh image directory
 for each normal and owner-loss run. The stock tree and firmware paths below
@@ -72,7 +81,7 @@ are relative to the primary checkout's `results` directory.
 | OnePlus 6 · enchilada · MAX98927 | `3563e30d` | `oneplus-6/port-20261111/wifi/rfsa-inputs/stock-input.dtb` | `oneplus-6/port-20261111/wifi/rfsa-inputs/mainline-input.dtb` | `oneplus-6/port-20261111/audio/adsp-start-inputs-takeover-1` |
 | OnePlus 6T · fajita · TFA9894 | `26f89353` | `oneplus-6t/firmware/extracted/11.1.2.2/boot/appended-01.dtb` | `oneplus-6t/port-20261112/inputs/mainline-fajita-v6.12.dtb` | `oneplus-6t/port-20261112/wifi-inputs/image` |
 
-Set `STOCK`, `MAINLINE`, `FIRMWARE`, `BOARD`, `SERIAL` from the row.
+On the 6T, use the active-slot check below to select the matching firmware and stock DTB. Set `STOCK`, `MAINLINE`, `FIRMWARE`, `BOARD`, and `SERIAL` for the selected inputs.
 Set `OUT` to a new directory under `target/` and `EVIDENCE` to a new
 directory under primary `results/`. Run each row with and without
 `--owner-loss`. Preserve `build.json`, `build.log` and `input.conf` and
@@ -83,7 +92,12 @@ from source as needed. Use the model's gpuq lease for the handset commands.
 python3 dross/user/qcom-audiod/build-check.py \
   --stock-dtb "$STOCK" --mainline-dtb "$MAINLINE" --firmware "$FIRMWARE" --out "$OUT"
 mkdir -p "$EVIDENCE"
-python3 dross/phone/usb_console.py --serial "$SERIAL" --fastboot
+if [ "$BOARD" = fajita ]; then
+  python3 dross/phone/ssh6.py --wait 5 "$SERIAL" \
+    "$HOME/.config/dross/oneplus-6t/phone-client" 'reboot bootloader'
+else
+  python3 dross/phone/usb_console.py --serial "$SERIAL" --fastboot
+fi
 # After the same serial enters fastboot, capture the trial console.
 python3 dross/phone/usb_console.py --serial "$SERIAL" --wait 120 --read 35 --rejoin 0 \
   --out "$EVIDENCE/console.log" &
@@ -92,7 +106,7 @@ python3 dross/phone/run.py -s "$SERIAL" boot "$OUT/dross-$BOARD.img" > "$EVIDENC
 wait "$CONSOLE_PID"
 ```
 
-Both images RAM-boot. The commands above start from installed Dross. Record
+Both images RAM-boot. The commands above start from installed Dross. The 6T’s shell restart gives init time to stop powerd before handing control to the bootloader. Record
 its normal USB console and confirm direct USB SSH on the same serial after the
 probe returns. On a test phone with Android and a dedicated camera, use
 `record_boot.py` for the boot and confirm ADB returns authorized. Check these
@@ -122,3 +136,52 @@ deadline is not a physical limit or a proposed production timeout.
 Continuous normal-image playback also needs safe DMA retirement or
 retention across client writes and owner replacement. The normal phone
 graph stays on its existing configuration until those gates are met.
+
+### OnePlus 6T with different firmware in the two slots
+
+On A6013 serial `26f89353`, the installed slot selects the bootloader overlay
+and the signed Qualcomm firmware. Read the active slot's `image/adsp.mdt`
+before choosing the build. The `ufsd-adsp-mdt-check` binary takes only a broker
+view of the read-only `block/modem` service and the bootstrap value
+`%boot-slot=$qcom-slot`. Its 7,452-byte digest and the UFS provider's
+`modem_a` or `modem_b` record identify the firmware.
+
+| Firmware | Signed MDT SHA-256 | Stock SDM845 v2.1 DTB SHA-256 |
+| --- | --- | --- |
+| 11.1.2.2 | `8073da8bd40e1031fef87bcd0adfb18f26c62472174d2086a516a2dccdffada2` | `2c01abd059d0a53d87f2438345a554c6b3cb7daf1a4d471a92274f5bea48805b` |
+| 10.3.12 | `74d4c4bca4c16edeafbe3b5d26214a4458aac4c4f11282088165ec2dea4b5704` | `52d7ff0ac89faad5af73924fe97e09fea609914cbb161ebfbdb7d0bbc2a4f5a2` |
+
+To reproduce the 10.3.12 input from the archived OnePlus OTA on Pinkerton,
+run from the repository root. Use the existing physical-console procedure
+above for each output. The finite graph waits for the host to open the USB
+console before the owner starts. Its private Apps/UFS domain holder performs
+no storage I/O.
+
+```sh
+assets="$HOME/dev/dross/results/oneplus-6t"
+trial="$PWD/target/fajita-q-audio"
+mkdir -p "$trial/adsp"
+python3 -I "$assets/firmware/tools/payload_extract.py" \
+  "$assets"/firmware/downloads/ota-10.3.12-global/*.zip "$trial/ota" --only boot,dtbo,modem
+python3 -I "$assets/port-20261112/firmware-diff/split.py" \
+  "$trial/ota/boot.img" "$trial/ota/dtbo.img" "$trial/dts"
+mcopy -i "$trial/ota/modem.img" '::/image/adsp.*' "$trial/adsp"
+for mode in normal owner-loss; do
+  set --
+  if [ "$mode" = owner-loss ]; then set -- --owner-loss; fi
+  python3 dross/user/qcom-audiod/build-check.py \
+    --stock-dtb "$trial/dts/appended-01.dtb" \
+    --mainline-dtb "$assets/port-20261112/inputs/mainline-fajita-v6.12.dtb" \
+    --firmware "$trial/adsp" --out "$trial/$mode" "$@"
+  python3 dross/phone/abl_sim.py "$trial/$mode/dross-fajita.img" "$trial/$mode/abl"
+done
+```
+
+The loader simulation checks image layout. On physical 10.3.12, ABL hands
+the kernel stock entry 21 with board cells 8, 0, 18801, 41. PAS admission
+requires the Fajita speaker topology, the Q carveouts, and the signed Q MDT.
+Mixed-release and mismatched-board refusals happen before the first secure
+firmware call. Preserve the USB receipt and confirm the installed system
+returns on the same slot after each RAM boot. The GPIO readbacks verify
+digital reset state. Continuous electrical and speaker-output measurements
+require the probe procedure above.

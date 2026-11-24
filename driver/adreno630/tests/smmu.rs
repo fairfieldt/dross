@@ -37,6 +37,9 @@ struct Hooks {
     fail_guard_at: Option<usize>,
     fail_complete: bool,
     deny_owner: bool,
+    ufs_owner: Option<std::sync::Weak<process::Process>>,
+    hci_exposed: bool,
+    drift_on_write: Option<(u64, u64, u32)>,
     deny_usb_owner: bool,
     fault_on_write: Option<u64>,
 }
@@ -57,7 +60,8 @@ mod process {
 }
 mod sched {
     pub fn try_current_process() -> Option<std::sync::Arc<crate::process::Process>> {
-        Some(std::sync::Arc::new(crate::process::Process::default()))
+        static CURRENT: std::sync::OnceLock<std::sync::Arc<crate::process::Process>> = std::sync::OnceLock::new();
+        Some(CURRENT.get_or_init(|| std::sync::Arc::new(crate::process::Process::default())).clone())
     }
 }
 // Explicit host boundary models: no claim of actual physical WDT/power proof.
@@ -72,9 +76,43 @@ mod board {
             self.upgrade().is_none_or(|p| p.is_dying())
         }
     }
+    pub mod qcom_adsp_start {
+        use std::sync::Arc;
+        pub struct MutedPlaybackBank<'a> {
+            pub owner: &'a Arc<crate::process::Process>,
+            pub healthy: bool,
+        }
+        impl MutedPlaybackBank<'_> {
+            pub fn verify(&self) -> Result<(), dross_abi::Error> {
+                let current = crate::sched::try_current_process().unwrap();
+                if self.healthy && Arc::ptr_eq(self.owner, &current) && !current.is_dying() {
+                    Ok(())
+                } else {
+                    Err(dross_abi::Error::AccessDenied)
+                }
+            }
+        }
+    }
     pub mod qcom_power {
-        pub fn require_ufs_owner(_: &std::sync::Arc<crate::process::Process>) -> Result<(), dross_abi::Error> {
-            if crate::hooks().lock().unwrap().deny_owner { Err(dross_abi::Error::AccessDenied) } else { Ok(()) }
+        pub struct ParkedUfs(std::sync::Arc<crate::process::Process>);
+        pub fn borrow_parked_ufs(p: std::sync::Arc<crate::process::Process>) -> Result<ParkedUfs, dross_abi::Error> {
+            if crate::hooks().lock().unwrap().hci_exposed { return Err(dross_abi::Error::Busy); }
+            require_ufs_owner(&p)?;
+            Ok(ParkedUfs(p))
+        }
+        impl ParkedUfs {
+            pub fn verify(&self) -> Result<(), dross_abi::Error> {
+                if self.0.is_dying() { return Err(dross_abi::Error::AccessDenied); }
+                require_ufs_owner(&self.0)
+            }
+        }
+        pub fn require_ufs_owner(p: &std::sync::Arc<crate::process::Process>) -> Result<(), dross_abi::Error> {
+            let h = crate::hooks().lock().unwrap();
+            if h.deny_owner || h.ufs_owner.as_ref().is_some_and(|owner| !std::ptr::eq(owner.as_ptr(), &**p)) {
+                Err(dross_abi::Error::AccessDenied)
+            } else {
+                Ok(())
+            }
         }
         pub fn require_usb_owner(_: &std::sync::Arc<crate::process::Process>) -> Result<(), dross_abi::Error> {
             if crate::hooks().lock().unwrap().deny_usb_owner { Err(dross_abi::Error::AccessDenied) } else { Ok(()) }
@@ -138,7 +176,10 @@ mod smmu_test_io {
         if fault {
             h.fault_on_write = None;
         }
+        let drift = h.drift_on_write.filter(|(on, _, _)| *on == p);
+        if drift.is_some() { h.drift_on_write = None; }
         drop(h);
+        if let Some((_, target, value)) = drift { crate::write(target, value); }
         if fault {
             crate::write(0x15043058, 2);
             assert!(crate::smmu::handle_fault(131));
@@ -868,6 +909,99 @@ fn open_usb() -> Result<smmu::Domain, Error> {
     let id = smmu::register_usb()?;
     smmu::Domain::new_platform(id & !(1 << 63))
 }
+#[test]
+fn muted_playback_uses_its_running_session_and_the_independently_held_ufs_bank() {
+    use board::qcom_adsp_start::MutedPlaybackBank;
+    use std::sync::Arc;
+    let _guard = setup();
+    let audio = sched::try_current_process().unwrap();
+    let storage = process();
+    let session = MutedPlaybackBank { owner: &audio, healthy: true };
+    let ufs = open().unwrap();
+    smmu::register_adsp_audio().unwrap();
+    hooks().lock().unwrap().ufs_owner = Some(Arc::downgrade(&storage));
+    let denied = |session: &MutedPlaybackBank<'_>| {
+        hooks().lock().unwrap().events.clear();
+        assert!(smmu::Domain::new_muted_adsp_audio(session).is_err());
+        assert!(!trace().iter().any(|e| matches!(e, Event::Write(..) | Event::Allocate)));
+    };
+
+    denied(&session); // No recorded UFS domain holder yet.
+    ufs.hold(&audio);
+    denied(&session); // Its recorded holder does not hold the live UFS power lease.
+    ufs.hold(&storage);
+    ufs.test_while_holder_locked(|| {
+        assert!(matches!(smmu::Domain::new_muted_adsp_audio(&session), Err(Error::Busy)));
+    });
+    denied(&MutedPlaybackBank { owner: &storage, healthy: true });
+    denied(&MutedPlaybackBank { owner: &audio, healthy: false });
+    hooks().lock().unwrap().hci_exposed = true;
+    denied(&session);
+    hooks().lock().unwrap().hci_exposed = false;
+    storage.dying.store(true, Ordering::Release);
+    denied(&session);
+    storage.dying.store(false, Ordering::Release);
+    // Reject active UFS lists, missing clock, changed UFS SMR/S2CR/CBAR/CBA2R/SCTLR or fault.
+    for (address, bad) in [
+        (0x1d84060, 1), (0x177010, 0), (0x15000814, 0), (0x15000c14, 2),
+        (0x1500100c, 0), (0x1500180c, 0), (0x15043000, 0), (0x15043058, 2),
+    ] {
+        let previous = read(address);
+        write(address, bad);
+        denied(&session);
+        write(address, previous);
+    }
+
+    assert!(matches!(smmu::Domain::new_adsp_audio(), Err(Error::AccessDenied)), "legacy tone/capture still require UFS custody");
+    let bank = smmu::Domain::new_muted_adsp_audio(&session).unwrap();
+    assert_eq!(read(0x15000818), (1 << 31) | 0x1821);
+    assert_eq!(read(0x15000c18), (2 << 24) | 4);
+    let pcm = Arc::new(memory::Memory::new(1));
+    bank.map(pcm, 0, 4096, 0x100000, dma::READ).unwrap();
+    drop(bank);
+    drop(ufs);
+}
+
+#[test]
+fn legacy_muted_bundle_still_uses_its_own_ufs_lease() {
+    let _guard = setup();
+    let ufs = open().unwrap();
+    let audio = sched::try_current_process().unwrap();
+    ufs.hold(&audio);
+    hooks().lock().unwrap().ufs_owner = Some(std::sync::Arc::downgrade(&audio));
+    hooks().lock().unwrap().hci_exposed = true;
+    smmu::register_adsp_audio().unwrap();
+    let session = board::qcom_adsp_start::MutedPlaybackBank { owner: &audio, healthy: true };
+    drop(smmu::Domain::new_muted_adsp_audio(&session).unwrap());
+    drop(ufs);
+}
+
+#[test]
+fn muted_playback_never_publishes_a_stream_after_namespace_drift() {
+    for drift in [
+        (0x15044000, 0x15000808, 0), // Foreign SMR changed while configuring our CB.
+        (0x15000c18, 0x15000818, 7), // Chosen invalid SMR changed after its S2CR.
+        (0x15000c18, 0x15044000, 1), // Chosen CB stayed enabled, but lost its required attributes.
+        (0x15000c18, 0x15044058, 2), // The new ADSP bank faulted before SMR publication.
+    ] {
+        let _guard = setup();
+        let ufs = open().unwrap();
+        let storage = process();
+        ufs.hold(&storage);
+        smmu::register_adsp_audio().unwrap();
+        let audio = sched::try_current_process().unwrap();
+        let session = board::qcom_adsp_start::MutedPlaybackBank { owner: &audio, healthy: true };
+        hooks().lock().unwrap().drift_on_write = Some(drift);
+        assert!(smmu::Domain::new_muted_adsp_audio(&session).is_err());
+        let events = trace();
+        assert!(!events.contains(&Event::Write(0x15000818, (1 << 31) | 0x1821)));
+        let injection = events.iter().rposition(|e| matches!(e, Event::Write(p, _) if *p == drift.0)).unwrap();
+        assert!(!events[injection + 1..].iter().any(|e| matches!(e, Event::Write(..))), "post-refusal write");
+        assert!(matches!(smmu::Domain::new_muted_adsp_audio(&session), Err(Error::Busy)));
+        drop(ufs);
+    }
+}
+
 #[test]
 fn usb_bank_is_a_private_bank_for_the_lease_holder_with_its_smr_last() {
     let _guard = setup();
