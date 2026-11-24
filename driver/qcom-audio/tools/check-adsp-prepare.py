@@ -54,11 +54,17 @@ mod memory{
 mod process{pub struct Process{pub account:alloc::sync::Arc<crate::account::Account>,pub handles:spin::Mutex<crate::object::HandleTable>}impl Process{pub fn fixture()->alloc::sync::Arc<Self>{let account=crate::account::Account::new(64<<20);alloc::sync::Arc::new(Self{account:account.clone(),handles:spin::Mutex::new(crate::object::HandleTable::new(account))})}}}
 mod board{
  pub mod qcom_adsp_start{pub struct RunningSession;}
+ pub mod qcom_secure_firmware{pub struct Session;}
  pub mod qcom_wlfw{pub struct Session;}pub mod qcom_rmtfs{pub struct Issuer;pub struct Backing;}
  pub mod qcom_power{
   use alloc::sync::Arc;use core::sync::atomic::{AtomicBool,Ordering};use crate::process::Process;use dross_abi::Error;
   pub struct Lease{owner:Arc<Process>,pub live:AtomicBool}pub type LeaseArc=Arc<Lease>;
-  impl Lease{pub fn fixture(owner:&Arc<Process>)->LeaseArc{Arc::new(Self{owner:owner.clone(),live:AtomicBool::new(true)})}
+  pub struct LeaseHandle(LeaseArc);
+  impl LeaseHandle { pub fn present(&self,p:&Arc<Process>)->Result<LeaseArc,Error>{
+    self.0.verify_adsp_owner(p)?;Ok(self.0.clone())
+  } }
+  impl Lease{pub fn handle(self:&Arc<Self>)->Arc<LeaseHandle>{Arc::new(LeaseHandle(self.clone()))}
+   pub fn fixture(owner:&Arc<Process>)->LeaseArc{Arc::new(Self{owner:owner.clone(),live:AtomicBool::new(true)})}
    pub fn verify_adsp_owner(&self,p:&Arc<Process>)->Result<(),Error>{if !Arc::ptr_eq(p,&self.owner){return Err(Error::AccessDenied)}if !self.live.load(Ordering::Acquire){return Err(Error::Busy)}Ok(())}}
  }
  pub mod qcom_watchdog_runtime{
