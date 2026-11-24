@@ -100,7 +100,14 @@ def build(name, rev):
     say(f'{name}: sending {sha[:12]} to {host}')
     run(on_builder(b, f'mkdir -p {root} && (test -d {root}/dross.git || git init -q --bare {root}/dross.git)'))
     mirror = f'{root}/dross.git' if local(host) else f'ssh://{host}{root}/dross.git'
-    run(['git', 'push', '-q', '--force', mirror, f'{sha}:refs/builds/{sha}'], cwd=REPO)
+    # Two builds of one commit at once push the same ref: the one that loses the ref's lock tries again.
+    for attempt in range(3):
+        pushed = subprocess.run(['git', 'push', '-q', '--force', mirror, f'{sha}:refs/builds/{sha}'], cwd=REPO)
+        if pushed.returncode == 0:
+            break
+        time.sleep(2+3*attempt)
+    else:
+        raise SystemExit(f'{name}: could not push {sha[:12]} to {mirror}')
     # The builder runs this file from the commit being built, so a build is that commit's own procedure. One build at
     # a time in a tree, from its checkout to its image (targets sharing a tree with `tree` wait for each other).
     tree = target_config(name).get('tree', name)
