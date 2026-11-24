@@ -150,6 +150,51 @@ def checkout(name, sha):
 BUILDER = None
 
 
+# Builds and cached inputs kept per target or kind: the newest, and the one before it to compare with or go back to.
+# Older ones are deleted after each build so the builder's disk doesn't fill; their logs are kept, in logs/.
+KEEP = 2
+
+
+def keep_logs(path, logs):
+    """Moves path's logs (a build or cache directory, or a log beside one) into logs/, named after it."""
+    logs.mkdir(exist_ok=True)
+    if path.is_file():
+        path.replace(logs/path.name)
+        return
+    for log in path.rglob('*.log'):
+        if log.is_file():
+            target = logs/f'{path.name}--{"--".join(log.relative_to(path).parts)}'
+            log.replace(target)
+
+
+def prune(directory, keep):
+    """Deletes all but the `keep` newest entries of directory (builds, or a cached input's keys) and any
+    unfinished ones, keeping their logs in directory/logs."""
+    if not directory.is_dir():
+        return
+    logs = directory/'logs'
+    entries = [e for e in directory.iterdir() if e.is_dir() and not e.is_symlink() and e.name != 'logs']
+    finished = sorted((e for e in entries if not e.name.endswith('.partial')), key=lambda e: e.stat().st_mtime,
+                      reverse=True)
+    for old in finished[keep:] + [e for e in entries if e.name.endswith('.partial') and not alive_partial(e)]:
+        keep_logs(old, logs)
+        side = directory/f'{old.name}.inputs.log'
+        if side.exists():
+            keep_logs(side, logs)
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def alive_partial(entry):
+    """Whether an unfinished cache entry (KEY.PID.partial) belongs to a build still running."""
+    try:
+        os.kill(int(entry.name.split('.')[-2]), 0)
+        return True
+    except (ValueError, ProcessLookupError, IndexError):
+        return False
+    except PermissionError:
+        return True
+
+
 def cached(kind, key, make):
     """A directory under cache/KIND/KEY, made once by make(directory)."""
     root = Path(BUILDER['root'])/'cache'/kind
@@ -168,6 +213,7 @@ def cached(kind, key, make):
     work.mkdir(parents=True)
     make(work)
     work.replace(done)
+    prune(root, KEEP)
     return done
 
 
@@ -303,6 +349,7 @@ def build_here(name, sha):
     latest = out.parent/'latest'
     latest.unlink(missing_ok=True)
     latest.symlink_to(out.name)
+    prune(out.parent, KEEP)
     print(f'BUILD {out}', flush=True)
 
 

@@ -514,6 +514,28 @@ class Nightly(unittest.TestCase):
             self.assertIn(key, record)
 
 
+class Prune(unittest.TestCase):
+    def test_keeps_the_newest_and_the_logs_of_the_rest(self):
+        with tempfile.TemporaryDirectory() as root:
+            builds = Path(root)
+            for i in range(4):
+                out = builds/f'b{i}'
+                out.mkdir()
+                (out/'build.log').write_text(f'log {i}')
+                (out/'kernel.Image').write_bytes(b'x' * 100)
+                (builds/f'b{i}.inputs.log').write_text(f'inputs {i}')
+                os.utime(out, (1000 + i, 1000 + i))
+            (builds/'latest').symlink_to('b3')
+            (builds/'gone.99999999.partial').mkdir()
+            platform.prune(builds, 2)
+            self.assertEqual(sorted(p.name for p in builds.iterdir() if p.is_dir() and not p.is_symlink()),
+                             ['b2', 'b3', 'logs'])
+            self.assertTrue((builds/'latest').is_symlink())
+            self.assertEqual((builds/'logs/b0--build.log').read_text(), 'log 0')
+            self.assertEqual((builds/'logs/b1.inputs.log').read_text(), 'inputs 1')
+            self.assertTrue((builds/'b3.inputs.log').exists())
+
+
 class Pinned(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
