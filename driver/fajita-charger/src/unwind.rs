@@ -5,7 +5,8 @@
 //! stops charging by itself once check-ins stop. A fresh run must not adopt that window. It sets
 //! zero at once, waits until neither gauge shows inflow and the post-JEITA status is zero for
 //! 2.5 s, then puts back the inherited watchdog (0, 0x0f), in the same order as the pulse's own
-//! restore. It never sets a positive current, never pets, and refuses a watchdog setting that is
+//! restore (both gauges were required once; now the PMIC's instantaneous current and status, see
+//! `step`). It never sets a positive current, never pets, and refuses a watchdog setting that is
 //! neither the inherited nor the owner's.
 use super::{Access, External, Raw, Refusal, Sample, Summary, cutoff::put, regs};
 
@@ -40,9 +41,12 @@ impl Unwind {
         if clean(&s) {
             return Ok(true);
         }
+        // The charger's own readings decide: the TI's one-second average lags and rests at +3 to
+        // +15 mA on this pack, which kept an unwind waiting toward the 24 s bite
+        // (results/charge-2300/ram-11-guard). The TI sample still has to be fresh and sane.
         let ma = -(s.gauge.microamps() / 1000);
         let fresh = now.checked_sub(start).is_some_and(|ms| ms <= 1000);
-        if !fresh || p.ma > 10 || ma > 10 || c.status[4] != 0 {
+        if !fresh || p.ma > 95 || ma > 10 || c.status[4] != 0 {
             self.quiet = None;
             return Ok(false);
         }

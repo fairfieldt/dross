@@ -26,6 +26,12 @@ struct Pmic {
     skew_mv: i32,
     /// What the TI gauge sees: the current delivered, kept up to date here.
     ti: Rc<Cell<i32>>,
+    /// Which write clears a bite in this simulation: the watchdog reset (0x1640) or an input
+    /// suspend and resume (0x1340); None: only a cable reconnect.
+    clears: Option<u16>,
+    suspended_once: bool,
+    /// The charger keeps delivering whatever FCC says (a stop the hardware doesn't honour).
+    stuck: bool,
 }
 fn current_raw(ma: i32) -> i16 {
     (-(ma as i64) * 1_000_000 / 488_281) as i16
@@ -45,7 +51,7 @@ impl Pmic {
         ] {
             map.insert(a, v);
         }
-        let mut p = Self { map, writes: Vec::new(), clock, armed_at: None, bitten: false, plugged: true, full: false, burst: 0, skew_mv: 0, ti };
+        let mut p = Self { map, writes: Vec::new(), clock, armed_at: None, bitten: false, plugged: true, full: false, burst: 0, skew_mv: 0, ti, clears: None, suspended_once: false, stuck: false };
         p.settle();
         p
     }
@@ -54,6 +60,9 @@ impl Pmic {
     }
     /// Battery current the charger delivers now, in mA.
     fn delivering(&self) -> i32 {
+        if self.stuck {
+            return 300;
+        }
         if !self.plugged || self.bitten || self.full {
             return 0;
         }
@@ -75,7 +84,7 @@ impl Pmic {
         self.ti.set(ma);
         self.map.insert(regs::WDOG_STATUS, status);
         self.map.insert(0x1607, self.get(0x1370));
-        self.map.insert(regs::BATTERY_CHARGER_STATUS_4, if ma > 0 { self.get(0x1061) } else { 0 });
+        self.map.insert(regs::BATTERY_CHARGER_STATUS_4, if ma > 0 { self.get(0x1061).max(1) } else { 0 });
         let raw = if self.burst > 0 { current_raw(-104) } else { current_raw(ma) };
         let [lo, hi] = raw.to_le_bytes();
         self.map.insert(regs::BATT_INFO_IBATT_LSB, lo);
@@ -126,6 +135,19 @@ impl Access for Pmic {
         self.writes.push((address, *v));
         let now = self.clock.get();
         match address {
+            0x1640 => {
+                if self.clears == Some(0x1640) {
+                    self.bitten = false;
+                }
+            }
+            0x1340 => {
+                self.map.insert(address, *v);
+                if *v == 1 {
+                    self.suspended_once = true;
+                } else if self.suspended_once && self.clears == Some(0x1340) {
+                    self.bitten = false;
+                }
+            }
             0x1643 => {
                 if self.armed_at.is_some() && !self.bitten {
                     self.armed_at = Some(now);
@@ -154,6 +176,7 @@ struct Sim {
     stored: u16,
     fail: u32,
     decic: i16,
+    mv: u16,
     log: Vec<String>,
 }
 impl Env for Sim {
@@ -165,7 +188,7 @@ impl Env for Sim {
         Ok(match op {
             SAMPLE => {
                 let ma = self.ma.get() as i16 + 2;
-                3700 | (u64::from(self.decic as u16) << 16) | (u64::from(ma as u16) << 32) | (40u64 << 48)
+                u64::from(self.mv) | (u64::from(self.decic as u16) << 16) | (u64::from(ma as u16) << 32) | (40u64 << 48)
             }
             STATUS => 0x2090 | (8 << 16),
             CAPACITY => u64::from(self.stored) | (3400 << 16),
@@ -187,7 +210,7 @@ impl Env for Sim {
 fn owner() -> Owner<Pmic, Sim> {
     let clock = Rc::new(Cell::new(1_000));
     let ma = Rc::new(Cell::new(0));
-    let sim = Sim { clock: clock.clone(), ma: ma.clone(), stored: 1000, fail: 0, decic: 300, log: Vec::new() };
+    let sim = Sim { clock: clock.clone(), ma: ma.clone(), stored: 1000, fail: 0, decic: 300, mv: 3700, log: Vec::new() };
     Owner::new(Pmic::new(clock, ma), sim)
 }
 /// Run the owner for `ms`, polling as powerd's loop does.
@@ -398,21 +421,57 @@ fn a_planned_stop_zeroes_and_restores_the_watchdog_so_a_restart_cannot_bite() {
 fn a_stop_that_cannot_show_quiet_leaves_the_watchdog_armed() {
     let mut o = owner();
     charging(&mut o);
-    o.env.fail = u32::MAX;
+    o.pmic.stuck = true;
     o.quiesce();
     assert_eq!(o.pmic.get(0x1061), 0);
     assert_eq!((o.pmic.get(0x1651), o.pmic.get(0x1653)), (1, 0x83));
 }
 
-#[test]
-fn a_bitten_charger_is_never_started_and_waits_for_a_reconnect() {
+fn bitten_owner(clears: Option<u16>) -> Owner<Pmic, Sim> {
     let mut o = owner();
     // An earlier boot's bite: watchdog restored since, charger still disabled.
     o.pmic.bitten = true;
+    o.pmic.clears = clears;
     o.pmic.settle();
+    o
+}
+
+#[test]
+fn a_planned_stop_does_not_wait_for_the_ti_average() {
+    let mut o = owner();
+    charging(&mut o);
+    // The TI gauge unreachable (or lagging): the charger's own readings decide.
+    o.env.fail = u32::MAX;
+    o.quiesce();
+    assert_eq!((o.pmic.get(0x1061), o.pmic.get(0x1651), o.pmic.get(0x1653)), (0, 0, 0x0f), "{:#?}", o.env.log);
+}
+
+#[test]
+fn a_bite_cleared_by_the_watchdog_reset_charges_without_touching_the_input() {
+    let mut o = bitten_owner(Some(0x1640));
+    run(&mut o, 30_000);
+    assert_eq!(o.phase(), Phase::Charging, "{:#?}", o.env.log);
+    assert_eq!(o.pmic.writes[0], (0x1640, 1));
+    assert!(o.pmic.writes.iter().all(|&(a, _)| a != 0x1340));
+    assert_eq!(logged(&o, "enabled again after the watchdog reset"), 1);
+}
+
+#[test]
+fn a_bite_cleared_by_an_input_suspend_and_resume_charges_and_the_input_is_back() {
+    let mut o = bitten_owner(Some(0x1340));
+    run(&mut o, 40_000);
+    assert_eq!(o.phase(), Phase::Charging, "{:#?}", o.env.log);
+    assert_eq!(o.pmic.writes[..3], [(0x1640, 1), (0x1340, 1), (0x1340, 0)]);
+    assert_eq!(o.pmic.get(0x1340), 0);
+    assert_eq!(logged(&o, "enabled again after an input suspend and resume"), 1);
+}
+
+#[test]
+fn a_bite_nothing_clears_asks_once_for_a_reconnect_and_never_starts() {
+    let mut o = bitten_owner(None);
     run(&mut o, 120_000);
     assert_eq!(o.phase(), Phase::Idle);
-    assert!(o.pmic.writes.is_empty(), "{:#?}", o.env.log);
+    assert_eq!(o.pmic.writes, [(0x1640, 1), (0x1340, 1), (0x1340, 0)], "one try each, the input resumed");
     assert_eq!(logged(&o, "needs the cable unplugged and plugged in"), 1);
     o.pmic.plug(false);
     o.pmic.bitten = false;
@@ -421,3 +480,21 @@ fn a_bitten_charger_is_never_started_and_waits_for_a_reconnect() {
     run(&mut o, 15_000);
     assert_eq!(o.phase(), Phase::Charging);
 }
+
+#[test]
+fn a_low_pack_gets_the_watchdog_reset_but_no_input_suspend() {
+    let mut o = bitten_owner(None);
+    o.env.mv = 3450;
+    run(&mut o, 60_000);
+    assert!(o.pmic.writes.iter().all(|&(a, _)| a != 0x1340), "{:?}", o.pmic.writes);
+}
+
+#[test]
+fn an_input_an_earlier_run_left_suspended_is_resumed_at_start() {
+    let mut o = owner();
+    o.pmic.map.insert(0x1340, 1);
+    run(&mut o, 1_000);
+    assert_eq!(o.pmic.get(0x1340), 0);
+    assert_eq!(logged(&o, "resumed the USB input an earlier run left suspended"), 1);
+}
+

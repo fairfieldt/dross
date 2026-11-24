@@ -158,6 +158,24 @@ pub fn restore_icl<A: Access>(a: &mut A, raw: u8) -> Result<(), Refusal> {
     put(a, regs::USBIN_CURRENT_LIMIT_CFG, raw)
 }
 
+/// A bitten charger stays disabled until the input goes away and comes back. R11 has no code that
+/// clears it (stock never sets bite-disables-charging, qpnp-smb2.c:2157-2163, and pets on every
+/// bark). Two writes to try, in this order, before asking for a cable reconnect: the watchdog's
+/// reset command (WDOG_RST, MISC 0x40 bit 0, named in R11 smb-reg.h:900-901 and otherwise unused),
+/// then the input suspend and resume the stock driver uses for its USB votes (USBIN_CMD_IL bit 0,
+/// smb-lib.c:480 smblib_set_usb_suspend), the software form of a detach and reattach.
+pub fn watchdog_reset<A: Access>(a: &mut A) -> Result<(), Refusal> {
+    a.write(regs::MISC_BASE + 0x40, &[1]).map_err(|_| Refusal::Readback)
+}
+pub fn input_suspend<A: Access>(a: &mut A, on: bool) -> Result<(), Refusal> {
+    put(a, regs::USBIN_CMD_IL, u8::from(on))
+}
+/// How long the input stays suspended, and how long each try waits to see the charger enabled.
+pub const SUSPEND_MS: u64 = 1500;
+pub const SETTLE_AFTER_TRY_MS: u64 = 3000;
+/// Below this the pack doesn't carry the phone through a suspended input.
+pub const SUSPEND_MIN_MV: u16 = 3500;
+
 /// Feed the watchdog after its bark (WDOG_STATUS bit 0 clear), as R11's bark handler does.
 pub fn barked(s: &Summary) -> bool {
     s.charger.wdog_status & regs::BARK_BITE_STATUS_BIT == 0
@@ -165,6 +183,25 @@ pub fn barked(s: &Summary) -> bool {
 pub fn pet<A: Access>(a: &mut A) -> Result<(), Refusal> {
     a.write(0x1643, &[1]).map_err(|_| Refusal::Readback)
 }
+
+/// The inherited watchdog back (timer off, then 0x0f), only with FCC reading zero.
+pub fn restore_watchdog<A: Access>(a: &mut A) -> Result<(), Refusal> {
+    let mut f = [0];
+    a.read(regs::FAST_CHARGE_CURRENT_CFG, &mut f).map_err(|_| Refusal::Readback)?;
+    if f[0] != 0 {
+        return Err(Refusal::UncertainStop);
+    }
+    put(a, regs::WD_CFG, 0).and_then(|_| put(a, regs::SNARL_BARK_BITE_WD_CFG, 0x0f))
+}
+
+/// At a planned stop the charger itself must show no current: FCC reading zero, the post-JEITA
+/// status zero and the PMIC's instantaneous battery current not into the pack. The TI's one-second
+/// average lags a step and kept a shutdown waiting past its bound (results/charge-2300/ram-10-latch-2).
+pub fn charger_quiet(s: &Summary) -> bool {
+    let c = s.charger;
+    c.fcc_raw == 0 && c.status[4] == 0 && -(s.gauge.microamps() / 1000) <= 10
+}
+pub const QUIET_FOR_STOP_MS: u64 = 1000;
 
 /// Zero current at once; the watchdog is put back by `unwind::Unwind` once both gauges are quiet.
 pub fn stop<A: Access>(a: &mut A) -> Result<(), Refusal> {

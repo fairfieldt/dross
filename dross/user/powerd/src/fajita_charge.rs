@@ -63,6 +63,16 @@ const AVERAGE: usize = 5;
 const QUIESCE_MS: u64 = 6_000;
 const QUIESCE_POLL_MS: u64 = 200;
 
+/// Clearing a bitten charger (normal::watchdog_reset, then normal::input_suspend), once per plug-in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Recover {
+    Ready,
+    Reset(u64),
+    Suspended(u64),
+    Resumed(u64),
+    Failed,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
     /// An earlier run's charge is being taken back to the inherited state.
@@ -130,7 +140,7 @@ pub struct Owner<A: Access, E: Env> {
     full: bool,
     started_mah: Option<u16>,
     bad_logged: u64,
-    told_bitten: bool,
+    recover: Recover,
 }
 
 fn pack(v: u64) -> External {
@@ -167,7 +177,7 @@ impl<A: Access, E: Env> Owner<A, E> {
             full: false,
             started_mah: None,
             bad_logged: 0,
-            told_bitten: false,
+            recover: Recover::Ready,
         }
     }
     pub fn phase(&self) -> Phase {
@@ -220,33 +230,51 @@ impl<A: Access, E: Env> Owner<A, E> {
     /// restarts and leave the charger disabled until the cable is reconnected. If quiet can't be
     /// shown in time the watchdog stays armed: the bite then stops charging, as it must.
     pub fn quiesce(&mut self) {
+        if let Recover::Suspended(_) = self.recover {
+            let _ = normal::input_suspend(&mut self.pmic, false);
+            self.recover = Recover::Failed;
+        }
         if matches!(self.phase, Phase::Idle | Phase::Closed) {
             return;
         }
         let r = normal::stop(&mut self.pmic);
-        let mut unwind = Unwind::new();
         let end = self.env.now_ms() + QUIESCE_MS;
+        let mut quiet: Option<u64> = None;
+        let mut last = None;
         loop {
-            let start = self.env.now_ms();
-            let step = match (Sample::take(&mut Raw(&mut self.pmic)), self.sample()) {
-                (Ok(_), Ok(p)) => unwind.step(&mut self.pmic, p, start, self.env.now_ms()),
-                _ => Ok(false),
-            };
-            match step {
-                Ok(true) => {
-                    self.put_back_icl();
-                    self.env.log(format_args!("powerd: charging off for the stop (zero={r:?}); watchdog restored"));
-                    self.phase = Phase::Idle;
-                    return;
+            let now = self.env.now_ms();
+            match Sample::take(&mut Raw(&mut self.pmic)).map(|raw| Summary::decode(&raw)) {
+                Ok(s) if normal::charger_quiet(&s) => {
+                    if now - *quiet.get_or_insert(now) >= normal::QUIET_FOR_STOP_MS {
+                        let w = normal::restore_watchdog(&mut self.pmic);
+                        if w.is_ok() {
+                            self.put_back_icl();
+                            self.env.log(format_args!("powerd: charging off for the stop (zero={r:?}); watchdog restored"));
+                            self.phase = Phase::Idle;
+                            return;
+                        }
+                        last = Some(w);
+                    }
                 }
-                Ok(false) if self.env.now_ms() < end => self.env.sleep_ms(QUIESCE_POLL_MS),
-                other => {
-                    self.env.log(format_args!(
-                        "powerd: charging zeroed for the stop (zero={r:?}) but not shown quiet ({other:?}); watchdog left armed"
-                    ));
-                    return;
+                Ok(s) => {
+                    quiet = None;
+                    let c = s.charger;
+                    last = Some(Err(Refusal::UncertainStop));
+                    if now >= end {
+                        self.env.log(format_args!(
+                            "powerd: charging zeroed for the stop (zero={r:?}) but the charger shows FCC/post={}/{} PMIC {} mA; watchdog left armed",
+                            c.fcc_raw, c.status[4], -(s.gauge.microamps() / 1000)
+                        ));
+                        return;
+                    }
                 }
+                Err(_) => quiet = None,
             }
+            if now >= end {
+                self.env.log(format_args!("powerd: charging zeroed for the stop (zero={r:?}) but not shown quiet ({last:?}); watchdog left armed"));
+                return;
+            }
+            self.env.sleep_ms(QUIESCE_POLL_MS);
         }
     }
 
@@ -347,6 +375,11 @@ impl<A: Access, E: Env> Owner<A, E> {
     }
 
     fn unwinding(&mut self, start: u64, now: u64, p: External, s: &Summary) {
+        // An earlier run that died with the input suspended (clearing a bite) left it so: resume it.
+        if s.charger.cmd_il & 1 != 0 {
+            let r = normal::input_suspend(&mut self.pmic, false);
+            self.env.log(format_args!("powerd: resumed the USB input an earlier run left suspended: {r:?}"));
+        }
         if fajita_charger::unwind::clean(s) {
             self.env.log(format_args!("powerd: charge owner starts from the inherited charger state"));
             self.phase = Phase::Idle;
@@ -372,6 +405,69 @@ impl<A: Access, E: Env> Owner<A, E> {
                 self.lock = true;
                 self.phase = Phase::Closed;
             }
+        }
+    }
+
+    /// A charger a watchdog bite left disabled (an earlier run or boot reset with it armed): try
+    /// normal::watchdog_reset, then one input suspend and resume, before asking for a reconnect.
+    /// True while a try is in progress (nothing else runs meanwhile).
+    fn recover_bite(&mut self, now: u64, p: External, s: &Summary) -> bool {
+        // The input is never left suspended, whatever else is true now.
+        if let Recover::Suspended(at) = self.recover {
+            if now - at < normal::SUSPEND_MS {
+                return true;
+            }
+            let r = normal::input_suspend(&mut self.pmic, false);
+            self.env.log(format_args!("powerd: USB input resumed: {r:?}"));
+            self.recover = if r.is_ok() { Recover::Resumed(now) } else { Recover::Failed };
+            return true;
+        }
+        if !normal::plugged(s) {
+            self.recover = Recover::Ready;
+            return false;
+        }
+        if !normal::bitten(s) {
+            let how = match self.recover {
+                Recover::Reset(_) => Some("the watchdog reset"),
+                Recover::Resumed(_) => Some("an input suspend and resume"),
+                _ => None,
+            };
+            if let Some(how) = how {
+                self.env.log(format_args!("powerd: the bitten charger is enabled again after {how}; no reconnect needed"));
+                self.recover = Recover::Ready;
+            }
+            return false;
+        }
+        let c = s.charger;
+        let ours_clean = fajita_charger::unwind::clean(s) && c.cmd_il == 0;
+        match self.recover {
+            Recover::Ready if ours_clean => {
+                self.env.log(format_args!(
+                    "powerd: the charger is disabled by a watchdog bite (an earlier run or boot reset with it armed); trying the watchdog reset"
+                ));
+                let r = normal::watchdog_reset(&mut self.pmic);
+                self.recover = if r.is_ok() { Recover::Reset(now) } else { Recover::Failed };
+                true
+            }
+            Recover::Reset(at) if now - at < normal::SETTLE_AFTER_TRY_MS => true,
+            Recover::Reset(_) if ours_clean && p.mv >= normal::SUSPEND_MIN_MV => {
+                self.env.log(format_args!("powerd: still disabled; suspending the USB input for {} ms", normal::SUSPEND_MS));
+                let r = normal::input_suspend(&mut self.pmic, true);
+                self.recover = if r.is_ok() { Recover::Suspended(now) } else { Recover::Failed };
+                if r.is_err() {
+                    let _ = normal::input_suspend(&mut self.pmic, false);
+                }
+                true
+            }
+            Recover::Resumed(at) if now - at < normal::SETTLE_AFTER_TRY_MS => true,
+            Recover::Reset(_) | Recover::Resumed(_) => {
+                self.recover = Recover::Failed;
+                self.env.log(format_args!(
+                    "powerd: the charger stays disabled after the watchdog reset and an input suspend and resume; charging needs the cable unplugged and plugged in"
+                ));
+                false
+            }
+            _ => false,
         }
     }
 
@@ -412,14 +508,9 @@ impl<A: Access, E: Env> Owner<A, E> {
                 c.state().name(), c.icl_now_ma(), c.icl_cfg_ma()
             ));
         }
-        if guard == Err(Refusal::ChargePath) && normal::plugged(s) && !self.told_bitten {
-            self.told_bitten = true;
-            self.env.log(format_args!(
-                "powerd: the charger is disabled (a watchdog bite, from an earlier run or boot); charging needs the cable unplugged and plugged in"
-            ));
-        }
-        if !normal::plugged(s) {
-            self.told_bitten = false;
+        if self.recover_bite(now, p, s) {
+            self.good = None;
+            return;
         }
         if now < self.cool_until || guard.is_err() {
             self.good = None;

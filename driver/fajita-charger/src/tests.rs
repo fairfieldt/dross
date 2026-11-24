@@ -441,9 +441,14 @@ fn an_inherited_window_is_zeroed_first_and_the_watchdog_restored_only_after_quie
         assert_eq!(u.step(&mut a, quiet_pack(), t, t + 10), Ok(false));
     }
     a.set(regs::BATTERY_CHARGER_STATUS_4, 0);
-    // A gauge reporting inflow restarts the quiet interval.
-    assert_eq!(u.step(&mut a, quiet_pack(), 7000, 7010), Ok(false));
-    assert_eq!(u.step(&mut a, External { ma: 40, ..quiet_pack() }, 8000, 8010), Ok(false));
+    // The PMIC reporting inflow restarts the quiet interval; the TI's lagging average doesn't.
+    assert_eq!(u.step(&mut a, External { ma: 40, ..quiet_pack() }, 7000, 7010), Ok(false));
+    let [lo, hi] = (-84i16).to_le_bytes();
+    a.set(regs::BATT_INFO_IBATT_LSB, lo);
+    a.set(regs::BATT_INFO_IBATT_MSB, hi);
+    assert_eq!(u.step(&mut a, quiet_pack(), 8000, 8010), Ok(false));
+    a.set(regs::BATT_INFO_IBATT_LSB, 0);
+    a.set(regs::BATT_INFO_IBATT_MSB, 0);
     assert_eq!(u.step(&mut a, quiet_pack(), 9000, 9010), Ok(false));
     assert_eq!(u.step(&mut a, quiet_pack(), 11000, 11010), Ok(false));
     assert_eq!(a.writes.len(), 1);
