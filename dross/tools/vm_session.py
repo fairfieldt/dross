@@ -142,6 +142,11 @@ def serve(run):
         save(run/'result.json', state)
     update()
     qmp_socket = run/'qmp.sock'
+    # Sessions on one host choose their ports one at a time, each holding the choice until its QEMU has bound them
+    # (its QMP socket is there): two keepers starting together took the same VNC display.
+    import fcntl
+    ports = (run.parent.parent/'.ports.lock').open('w')
+    fcntl.flock(ports, fcntl.LOCK_EX)
     vnc_port = free_port(5900)
     password = ''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(8))  # VNC's limit
     image = run/'image'
@@ -158,6 +163,11 @@ def serve(run):
     with (run/'runner.log').open('ab') as log:
         child = subprocess.Popen([str(c) for c in command], stdin=subprocess.DEVNULL, stdout=log,
                                  stderr=subprocess.STDOUT, start_new_session=True, cwd=runner.parent)
+    bound_by = time.monotonic()+60
+    while child.poll() is None and not qmp_socket.exists() and time.monotonic() < bound_by:
+        time.sleep(0.5)
+    time.sleep(1)
+    ports.close()
     vm = {'runner_pid': child.pid, 'command': [str(c) for c in command], 'vnc_port': vnc_port, 'vnc_password': password,
           'ssh_port': ssh_port, 'qmp': str(qmp_socket)}
     save(run/'vm.json', vm)
