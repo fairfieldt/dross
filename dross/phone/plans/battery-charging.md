@@ -22,36 +22,43 @@ Marks: **verified** = I read it in the named source. **reported** = someone says
 
 ## Status
 
-**Normal charging on main's architecture (2026-11-23, branch `phone/charge-main-2`).** The 6T charges as a phone
-does, to full. This replaces the low-pack recovery windows (open only at or below 30 % and under 3.8 V, 50-75 mA,
-five-minute windows) that #2250 used to qualify the hardware; those were never the user's policy. The PMI8998's own
-charger does constant current, constant voltage, termination, recharge and JEITA from the OEM setup (4.35 V float,
-hard and soft JEITA on, precharge 250 mA), none of which Dross changes, nor the USB input limit (500 mA on the Mac's
-SDP port). The owner sets the fast-charge current and feeds the PMIC's charge watchdog (bite disables charging) after
-each bark while the paired readings are sane; if it stops feeding it, the bite stops charging by itself.
+**Normal charging at the stock rate on main's architecture (2026-11-23, branch `phone/charge-main-2`).** The 6T
+charges as the stock phone does, to full. This replaces the low-pack recovery windows (open only at or below 30 %
+and under 3.8 V, 50-75 mA, five-minute windows) #2250 used to qualify the hardware, and the 500 mA input cap and
+100-500 mA ramp that followed; neither was a hardware or user limit. The PMI8998's own charger does constant
+current, constant voltage, termination, recharge and JEITA from the OEM setup (4.35 V float, hard and soft JEITA on,
+precharge 250 mA), none of which Dross changes. The owner sets the input current limit the source offers and the
+OEM's charge current, and feeds the PMIC's charge watchdog (bite disables charging) after each bark while the paired
+readings are sane; if it stops feeding it, the bite stops charging by itself.
 
 | Piece | Where |
 |---|---|
 | Gauge power and grants | kernel `qcom_gauge_power.rs`: power profile 9 (QUP wrapper 1 clocks and SE10's branch, no rail), `resource/qcom-gauge-se` mapped only under the lease, `hardware/qcom-tlmm-gpio55/56`; admitted only on the stock fajita tree with `oem,use_external_fg`. SMP4 soak 31/35 vs main 33/35 over two rounds (19/20 each in the second), every failure a signature main also shows |
 | TI gauge | `user/qcom-gauged`: pads, standard-mode I2C, BQ27411 identify, four read-only ops (sample, status, capacity, thermometry) on channel `pack-gauge`; never another address, never a gauge write |
-| PMIC writes | spmid's battery client: FCC 0x1061 at most 20 (500 mA), WD_CFG 0x1651 0/1, 0x1653 0x0f/0x83, the 0x1643 pet (write-only); each read back except the pet; CHGR and MISC channels mapped writable |
-| Policy | driver/fajita-charger `normal.rs`: sanity check, FCC steps, register sequences; `unwind.rs` takes back a charge an earlier run left |
+| PMIC writes | spmid's battery client: FCC 0x1061 up to 78 (1950 mA), USBIN_CURRENT_LIMIT_CFG 0x1370 up to 72 (1.8 A), WD_CFG 0x1651 0/1, 0x1653 0x0f/0x83, the 0x1643 pet (write-only); each read back except the pet; CHGR, USBIN and MISC channels mapped writable |
+| Policy | driver/fajita-charger `normal.rs`: input limit, OEM current per region, sanity check, register sequences; `unwind.rs` takes back a charge an earlier run left |
 | Owner | powerd `fajita_charge.rs`; `%end-stop=1` so init stops it before every restart and power-off |
 | Image | `[features.charging]` in platforms/phone.toml, fajita only; `cargo xtask image phone ...` |
 
 The owner:
 
 - starts after 10 s of a clean, plugged baseline with the charge path enabled: watchdog armed (0x83, then timer on),
-  then FCC 100 mA;
-- raises FCC to 200, 350 and 500 mA, each step after 4 minutes with at most 2 % bad samples;
-- stops (FCC zero, then the inherited watchdog back once both gauges show quiet for 2.5 s) on an unplugged cable at
-  once, and otherwise only after 10 bad samples in a row (4 s at its 400 ms poll): one bad sample never stops it. A
-  sample is bad if the gauge is unreachable or not ready, the pack is outside 16-45 C (the OEM's pre-normal and normal
-  regions, DTBO 21 qpnp-smb2, where it allows 1625-1950 mA and 4.40 V; outside them it lowers float or current,
-  which Dross doesn't), either voltage is above 4.40 V or they differ by more than 100 mV, either current is above
-  FCC + 150 mA, the TI average and the PMIC's (averaged over its last five samples) differ by more than 200 mA, a
-  charger protection field is set, or the OEM setup has changed. A load burst can briefly take the battery out of
-  charge on this port (-104 mA seen); that is not a fault;
+  the input limit, then the OEM's charge current;
+- input limit (`normal::icl_for`): what the source offers, only with the limit in register mode and AICL on (so the
+  PMIC backs off a sagging source): a Type-C 1.5 A advertisement or a BC1.2 CDP/DCP gives 1.5 A, Type-C 3.0 A gives
+  DTBO 21's `qcom,usb-icl-ua` 1.8 A, anything else USB 2.0's 500 mA. USB-PD and HVDCP are not negotiated yet. The
+  Mac's port advertises Type-C 1.5 A;
+- charge current (`normal::fcc_for`): the OEM's for the pack's temperature region, R11 `op_check_battery_temp` with
+  DTBO 21: 1625 mA from 12 C (little-cool) to 16 C (pre-normal), 1950 mA from 16 C to 45 C (warm). Both regions'
+  vbatmax is 4.40 V, above the PMIC's 4.35 V float. Below 12 C and from 45 C the OEM lowers the current or the float,
+  which Dross doesn't, so it doesn't charge there; in practice the input limits the current;
+- stops (FCC zero, then the inherited watchdog and input limit back once both gauges show quiet for 2.5 s) on an
+  unplugged cable at once, and otherwise only after 10 bad samples in a row (4 s at its 400 ms poll): one bad sample
+  never stops it. A sample is bad if the gauge is unreachable or not ready, the pack is outside 12-45 C, either
+  voltage is above 4.40 V or they differ by more than 100 mV, either current is above FCC + 150 mA, the TI's
+  one-second average and the PMIC's (averaged over its last five samples) differ by more than 200 mA or a fifth of the
+  current, a charger protection field is set, or the OEM setup has changed. Load bursts dip the PMIC's instantaneous
+  current for a sample or two (641 mA against the TI's 1051 mA at full rate); that never stops it;
 - starts again by itself on a clean baseline after a 30 s rest; a third stop for a fault (anything but the cable, the
   temperature or the gauge being unreachable) within 30 minutes closes it until the cable is reconnected;
 - keeps the watchdog fed through termination; the PMIC recharges by itself at its threshold (DTBO 21:
@@ -61,23 +68,10 @@ The owner:
   disabled (phase 7) into the next boot until the cable is reconnected; R11 has no software path out of it and Dross
   doesn't force-enable the charger. The owner never starts on such a charger and says once that it needs a reconnect.
 
-FCC steps measured on the 6T's 500 mA SDP (results/charge-2300/ram-6, ram-8-ramp; TI/PMIC mean battery current,
-pack voltage, TI temperature):
-
-| FCC | TI mA | PMIC mA | Pack mV | deci-C | Input-limited samples |
-|---|---|---|---|---|---|
-| 100 | 97 | 89 | 3700-3713 | 319 | 1-2 of 150 |
-| 200 | 196-197 | 190-196 | 3713-3728 | 319-320 | about 133 of 150 |
-| 350 | 218 | 222 | 3728-3731 | 319-320 | all |
-| 500 | 218-219 | 221-226 | 3734-3736 | 317-318 | all |
-
-Each step ran 4 minutes (six one-minute reports at 500 mA) with no bad sample. The TI/PMIC voltage gap stayed
-within 5 mV and the currents within 10 mA except single-sample load dips (PMIC 79-82 mA for one sample). From
-350 mA up the PMIC regulates the 500 mA input and the battery gets about 220 mA on this port with the screen on, so
-350 and 500 mA deliver the same here. **The final FCC is 500 mA**, the input's own limit (and DTBO 21's
-`qcom,fcc-max-ua`): it never raises the input current, the temperature stayed flat (31.5-31.8 C) and the voltages
-sane through it, and whenever the phone's own load drops (screen off) the battery can take what the input then
-spares instead of being held at 350 mA. Stored charge rose about 3.5 mAh a minute at 500 mA.
+At the stock rate on the Mac's Type-C 1.5 A port (results/charge-2300/ram-9, install-5, long-run-stock-rate.log):
+input 1500 mA, 1.12-1.27 A into the pack (TI and PMIC within 15 mA), stored charge rising about 19-21 mAh a minute.
+The earlier 500 mA measurements (100-500 mA FCC steps, results/charge-2300/ram-6, ram-8-ramp) showed the 500 mA input
+saturating at about 220 mA into the pack, which is why the user saw 40-70 mA once the phone's own load was added.
 
 Measuring this found one more hazard: a session that rebooted mid-charge left the watchdog armed, it bit during the
 restart, and the charger stayed disabled into the next boot until the cable was replugged (the user did,
