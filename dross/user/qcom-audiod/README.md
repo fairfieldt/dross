@@ -92,7 +92,12 @@ from source as needed. Use the model's gpuq lease for the handset commands.
 python3 dross/user/qcom-audiod/build-check.py \
   --stock-dtb "$STOCK" --mainline-dtb "$MAINLINE" --firmware "$FIRMWARE" --out "$OUT"
 mkdir -p "$EVIDENCE"
-python3 dross/phone/usb_console.py --serial "$SERIAL" --fastboot
+if [ "$BOARD" = fajita ]; then
+  python3 dross/phone/ssh6.py --wait 5 "$SERIAL" \
+    "$HOME/.config/dross/oneplus-6t/phone-client" 'reboot bootloader'
+else
+  python3 dross/phone/usb_console.py --serial "$SERIAL" --fastboot
+fi
 # After the same serial enters fastboot, capture the trial console.
 python3 dross/phone/usb_console.py --serial "$SERIAL" --wait 120 --read 35 --rejoin 0 \
   --out "$EVIDENCE/console.log" &
@@ -101,7 +106,7 @@ python3 dross/phone/run.py -s "$SERIAL" boot "$OUT/dross-$BOARD.img" > "$EVIDENC
 wait "$CONSOLE_PID"
 ```
 
-Both images RAM-boot. The commands above start from installed Dross. Record
+Both images RAM-boot. The commands above start from installed Dross. The 6T’s shell restart gives init time to stop powerd before handing control to the bootloader. Record
 its normal USB console and confirm direct USB SSH on the same serial after the
 probe returns. On a test phone with Android and a dedicated camera, use
 `record_boot.py` for the boot and confirm ADB returns authorized. Check these
