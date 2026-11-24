@@ -6,7 +6,7 @@
 extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use dross_rt::{
-    Handle, bootstrap::Bootstrap, owned::OwnedHandle, println, protocol::filesystem::Directory, sys,
+    Handle, bootstrap::Bootstrap, println, protocol::filesystem::Directory, sys,
 };
 use oscar_intl::Intl;
 use oscar_notepad::{HEIGHT, Notepad, Request, WIDTH, m};

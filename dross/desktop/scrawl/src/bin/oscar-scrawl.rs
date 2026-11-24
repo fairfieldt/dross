@@ -9,7 +9,6 @@ use dross_rt::{
     Handle,
     bootstrap::Bootstrap,
     deadline::{Deadline, Duration},
-    owned::OwnedHandle,
     println,
     protocol::filesystem::{Directory, FileError, open_flags},
     sys,
