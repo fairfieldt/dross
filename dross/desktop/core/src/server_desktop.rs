@@ -219,7 +219,7 @@ impl Server {
         self.desktop.panel_protocol = true;
     }
     pub fn explicit_tray_panels(&self) -> bool {
-        self.desktop.panel_protocol && !self.text_seat.mobile
+        self.desktop.panel_protocol
     }
     pub fn connect_tray_panel(&mut self, client: Client, icon: u32) {
         self.set_tray_client(client);
@@ -231,7 +231,7 @@ impl Server {
             self.remove(i, out);
         }
     }
-    fn press_tray(&mut self, id: Option<u32>, x: i32, out: &mut Vec<Delivery>) {
+    pub(super) fn press_tray(&mut self, id: Option<u32>, x: i32, out: &mut Vec<Delivery>) {
         if self.explicit_tray_panels() {
             let previous = self.desktop.panel_wanted;
             self.dismiss_tray(out);

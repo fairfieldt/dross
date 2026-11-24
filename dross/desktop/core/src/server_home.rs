@@ -505,17 +505,17 @@ impl Server {
         if down { return true; }
         let (sx,sy)=self.text_seat.shell.bar_start.take().unwrap();
         let (dx,dy)=(x-sx,y-sy);
-        if dy>32 && dy>dx.abs() { out.extend(self.show_clock(true)); }
+        if dy > 32 && dy > dx.abs() {
+            self.press_tray(None, sx, out);
+            out.extend(self.show_clock(true));
+        }
         else if dx.abs()<16 && dy.abs()<16 {
             let layout=self.status_layout();
             let near=|r:Rect|Rect::new(r.x-3,0,r.w+6,layout.bar.h).contains(sx,sy);
             let pressed=(0..self.desktop.tray.len()).find(|&i|layout.tray_icon(i).is_some_and(near))
                 .map(|i|self.desktop.tray[i].0)
                 .or_else(||(self.desktop.clock_pressable && near(layout.time)).then_some(super::desktop::CLOCK_PRESS));
-            if let Some(id)=pressed && self.desktop.tray_pressed.len()<super::desktop::MAX_TRAY_ICONS {
-                self.desktop.tray_pressed.push(id);
-                self.desktop.tray_anchor=sx;
-            }
+            self.press_tray(pressed, sx, out);
         }
         true
     }

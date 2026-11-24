@@ -402,6 +402,12 @@ impl Server {
         if self.text_seat.nav_down.is_none() && self.text_seat.home_down.is_none() && self.status_pointer(x, y, down, out) {
             return true;
         }
+        if self.text_seat.mobile && down && !self.down && self.desktop.panel_wanted.is_some()
+            && !self.windows.iter().any(|w| w.tray)
+        {
+            // The user has left the status bar before the requested panel was ready.
+            self.desktop.panel_wanted = None;
+        }
         if self.text_seat.mobile
             && (self.text_seat.nav_down.is_some() || (!self.down && self.text_seat.home_down.is_none() && !self.text_seat.captured && y >= self.screen.height() as i32 - self.bottom_strip() as i32))
         {

@@ -538,3 +538,27 @@ fn the_shell_closes_a_busy_tray_panel_without_waiting_for_its_client() {
     let out = s.request(5, Packet::new(1, 0, Message::Create { width: 160, height: 100, title: "Wi-Fi".into() }));
     assert!(!out.iter().any(|d| matches!(d.packet.message, Message::Created { .. })));
 }
+
+#[test]
+fn mobile_status_taps_close_a_busy_panel_and_cancel_a_late_open() {
+    let mut s = Server::new(360, 760).unwrap();
+    s.set_input_service(42, true);
+    s.enable_tray_panels();
+    s.set_tray_icon(1, Some(tray_icon(0xff0000))).unwrap();
+    let icon = s.status_layout().tray_icon(0).unwrap();
+    let (x, y) = (icon.x + 8, icon.y + 8);
+    press(&mut s, x, y);
+    assert_eq!(s.take_tray_press(), Some(1));
+    s.connect_tray_panel(2, 1);
+    let panel = create(&mut s, 2, "Wi-Fi");
+    press(&mut s, x, y);
+    assert_eq!(s.window_rect(panel), None);
+    assert_eq!(s.take_tray_press(), None);
+
+    press(&mut s, x, y);
+    assert_eq!(s.take_tray_press(), Some(1));
+    press(&mut s, 100, 400);
+    s.connect_tray_panel(3, 1);
+    let out = s.request(3, Packet::new(1, 0, Message::Create { width: 160, height: 100, title: "Wi-Fi".into() }));
+    assert!(!out.iter().any(|d| matches!(d.packet.message, Message::Created { .. })));
+}
