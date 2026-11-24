@@ -32,7 +32,7 @@ HERE = Path(__file__).resolve()
 # directory; they land in RUN/image), its catalog platform, how a session is ended, and how long a boot may take.
 KINDS = {
     'x86-vm': {'runner': 'desktop/tools/run-x86-vm.py', 'catalog': 'x86-vm', 'end': 'ssh', 'ready_seconds': 300,
-               'files': ['DROSS.EFI', 'data.img', 'init.conf', 'manifest.json']},
+               'files': ['DROSS.EFI', 'esp.img', 'data.img', 'init.conf', 'manifest.json']},
     'aarch64': {'runner': 'aarch64/run-desktop.py', 'catalog': 'aarch64', 'end': 'ssh', 'ready_seconds': 300,
                 'files': ['image/kernel.Image', 'image/desktop.bundle', 'image/data.img', 'image/manifest.json']},
     # TCG: boots take minutes, and QEMU runs at low priority beside the host's other work.
