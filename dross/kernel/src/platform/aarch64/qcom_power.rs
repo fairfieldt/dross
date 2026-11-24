@@ -1065,15 +1065,52 @@ fn require(process: &Arc<Process>, profile: u64) -> Result<LeaseArc, Error> {
 }
 impl Lease {
 }
-pub fn require_ufs_owner(process: &Arc<Process>) -> Result<(), Error> {
+fn stopped_ufs_lease(process: &Arc<Process>) -> Result<LeaseArc, Error> {
     let lease = require(process, UFS)?;
     match &lease.receipt {
         Receipt::Ufs(held)
             if held.receipt().after().transfer_run == 0 && held.receipt().after().task_run == 0 =>
         {
-            Ok(())
+            Ok(lease)
         }
         _ => Err(Error::AccessDenied),
+    }
+}
+pub fn require_ufs_owner(process: &Arc<Process>) -> Result<(), Error> {
+    stopped_ufs_lease(process).map(|_| ())
+}
+
+/// A writable HCI Memory may outlive its holder or move through a channel.
+/// Once the kernel permits its derivation, this boot can no longer prove the
+/// controller remains parked between two reads of its command-list registers.
+static UFS_HCI_EXPOSED: Mutex<bool> = Mutex::new(false);
+
+pub(crate) struct ParkedUfs {
+    _hci: spin::MutexGuard<'static, bool>,
+    handle: Arc<LeaseHandle>,
+    process: Arc<Process>,
+}
+pub(crate) fn borrow_parked_ufs(process: Arc<Process>) -> Result<ParkedUfs, Error> {
+    let hci = UFS_HCI_EXPOSED.try_lock().ok_or(Error::Busy)?;
+    if *hci || process.is_dying() {
+        return Err(Error::Busy);
+    }
+    let lease = stopped_ufs_lease(&process)?;
+    // Retain an existing handle through publication so last-close cannot
+    // release its process association. Never manufacture a handle for a peer.
+    let handle = lease.handle.lock().upgrade().ok_or(Error::AccessDenied)?;
+    Ok(ParkedUfs { _hci: hci, handle, process })
+}
+impl ParkedUfs {
+    pub(crate) fn verify(&self) -> Result<(), Error> {
+        if self.process.is_dying() {
+            return Err(Error::AccessDenied);
+        }
+        let current = stopped_ufs_lease(&self.process)?;
+        if !Arc::ptr_eq(&self.handle.0, &current) {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
     }
 }
 /// The caller holds the live USB lease, so the controller's power domain, clocks
@@ -1218,6 +1255,7 @@ pub fn authorize_mmio(
     let end = physical.checked_add(bytes).ok_or(Error::OutOfRange)?;
     if physical < 0x1d87000 && end > 0x1d84000 {
         require_ufs_owner(process)?;
+        *UFS_HCI_EXPOSED.try_lock().ok_or(Error::Busy)? = true;
     }
     Ok(())
 }

@@ -18,6 +18,7 @@ pub(crate) mod qcom_codec_deadline;
 pub(crate) mod qcom_adsp_prepare;
 pub(crate) mod qcom_adsp_start;
 mod qcom_speaker_amp;
+mod qcom_speaker_topology;
 mod qcom_usb_power;
 pub(crate) mod qcom_bt_uart;
 pub(crate) mod qcom_bt_user_uart;

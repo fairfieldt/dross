@@ -25,7 +25,23 @@ python3 phone/shell_image.py --stock "$STOCK" --mainline "$MAINLINE" \
   --record "$EVIDENCE/$BOARD-shell.json"
 ```
 
-Use the model's gpuq lease for handset commands. Run
+Use the model's gpuq lease for handset commands. On a charging 6T with installed Dross,
+enter ABL through the normal shutdown path before a finite test image takes over.
+This command uses its direct USB link from the repository root on Pinkerton.
+
+```sh
+python3 dross/phone/ssh6.py --wait 5 26f89353 \
+  "$HOME/.config/dross/oneplus-6t/phone-client" 'reboot bootloader'
+```
+
+The USB SSH session can end as init stops services. Confirm the serial and active slot
+in fastboot before loading the RAM image. The physical Unix restart exercised the
+storage drain and powerd stop. A watchdog bite persisted across reboot on installed
+build `994aac7de`. A revised charge owner cleared it during a RAM trial on the same
+USB connection. After returning to installed Dross, check the charge owner's log and
+verify positive current on both the pack gauge and the PMIC.
+
+Run
 `python3 phone/run.py -s "$SERIAL" boot "$EVIDENCE/$BOARD-$MODE/dross-$BOARD.img"` for each RAM
 boot, changing `MODE` for each run. Capture the checker verdict from the display and verify return to
 the installed OS between runs. For an installed Dross phone, verify its normal USB console and direct

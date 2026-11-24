@@ -87,7 +87,7 @@ mod tone;
 #[path="qcom_adsp_playback.rs"]
 mod playback;
 #[cfg(not(test))]
-pub(crate) use playback::retained as playback_retained;
+pub(crate) use playback::{MutedPlaybackBank, retained as playback_retained};
 
 #[cfg(any(feature="enchilada-ngd-enumerate",feature="enchilada-wcn-census"))]
 #[path="qcom_ngd_enum.rs"]
@@ -480,7 +480,7 @@ pub(crate) fn start(process:&Arc<Process>,authority:&Resource,initialized:Arc<In
     if !bundle.is_immutable()||bundle.writable()||bundle.size()!=PADDED_BYTES as u64{return Err(Error::AccessDenied)}
     for n in 0..PADDED_BYTES/4096{
         let p=bundle.page_phys(n);let end=p.checked_add(4096).ok_or(Error::OutOfRange)?;
-        if p==0||[(0x8c500000u64,0x1a00000u64),(0x86000000,0x200000),(0x8df00000,0x100000),(0x8e000000,0x7800000),(0x96600000,0x200000),(0x8c415000,0x2000)].iter().any(|&(at,n)|p<at+n&&at<end){return Err(Error::AccessDenied)}
+        if p==0||[(0x8c500000u64,0x1a00000u64),(0x86000000,0x200000),(0x8df00000,0x100000),(0x8e000000,0x7800000),(0x96500000,0x300000),(0x8c415000,0x2000)].iter().any(|&(at,n)|p<at+n&&at<end){return Err(Error::AccessDenied)}
     }
     let charge=process.account.reserve((PADDED_BYTES*2+16384)as u64)?;
     let mut bytes=Vec::new();bytes.try_reserve_exact(PADDED_BYTES).map_err(|_|Error::NoMemory)?;bytes.resize(PADDED_BYTES,0);bundle.read(0,&mut bytes)?;

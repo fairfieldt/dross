@@ -24,6 +24,25 @@ pub(super) struct Playback {
     transmitted: bool,
 }
 
+/// Only the running session, while handling its first muted BEGIN under its
+/// transaction lock, can supply this proof to the private playback bank.
+pub(crate) struct MutedPlaybackBank<'a> {
+    session: &'a RunningSession,
+    inner: &'a Inner,
+}
+
+impl MutedPlaybackBank<'_> {
+    pub(crate) fn verify(&self) -> Result<(), Error> {
+        let caller = crate::sched::try_current_process().ok_or(Error::AccessDenied)?;
+        if !Arc::ptr_eq(&caller, &self.session.process) || caller.is_dying()
+            || self.inner.phase != Phase::Published || self.inner.auth.is_none()
+        {
+            return Err(Error::AccessDenied);
+        }
+        self.session.check(self.inner)
+    }
+}
+
 pub(crate) fn retained() -> Result<bool, Error> {
     let running = RETAINED.lock().clone();
     if let Some(running) = running {
@@ -109,7 +128,7 @@ impl RunningSession {
                 Ok(_) | Err(Error::Busy) => {}
                 Err(e) => return Err(e),
             }
-            let domain = iommu::SmmuDomain::new_adsp_audio()?;
+            let domain = iommu::SmmuDomain::new_muted_adsp_audio(&MutedPlaybackBank { session: self, inner })?;
             // Pin even on partial map or failed verification.
             let domain = ManuallyDrop::new(domain);
             let _pinned = ManuallyDrop::new(pcm.clone());
