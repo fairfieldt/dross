@@ -515,7 +515,7 @@ impl<A: Access, E: Env> Owner<A, E> {
 
     /// Every `REPORT_MS` (or at once with `u64::MAX`): the period's measurements at this step.
     fn report(&mut self, now: u64, s: &Summary) {
-        if now != u64::MAX && now - self.reported < REPORT_MS {
+        if now != u64::MAX && now - self.reported < REPORT_MS || self.stats.samples == 0 && self.stats.bad == 0 {
             return;
         }
         let t = self.stats;
