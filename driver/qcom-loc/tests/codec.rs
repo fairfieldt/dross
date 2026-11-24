@@ -96,6 +96,23 @@ fn answers_decode_status_and_value() {
 }
 
 #[test]
+fn position_needs_both_coordinate_fields() {
+    let coordinate = 0.0f64.to_le_bytes();
+    for (latitude, longitude) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut fields: Vec<(u8, &[u8])> = vec![(1, &[0; 4]), (2, &[1])];
+        if latitude {
+            fields.push((0x10, &coordinate));
+        }
+        if longitude {
+            fields.push((0x11, &coordinate));
+        }
+        let wire = indication(msg::POSITION_REPORT, &fields);
+        let Event::Position(report) = messages::decode(&wire).unwrap().event else { panic!() };
+        assert_eq!(report.has_coordinates(), latitude && longitude);
+    }
+}
+
+#[test]
 fn optional_tlv_of_wrong_size_is_skipped_mandatory_is_not() {
     let q = indication(msg::POSITION_REPORT, &[(1, &[0; 4]), (2, &[1]), (0x10, &[1, 2, 3])]);
     let d = messages::decode(&q).unwrap();

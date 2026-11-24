@@ -145,7 +145,7 @@ impl Loc {
                 }
                 Report::Event(d) => match d.event {
                     Event::Nmea(text) => self.stats.nmea(text, t),
-                    Event::Position(p) => self.stats.position(p.status, p.latitude.is_some(), t),
+                    Event::Position(p) => self.stats.position(p.status, p.has_coordinates(), t),
                     _ => {}
                 },
                 _ => {}

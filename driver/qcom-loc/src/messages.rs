@@ -222,6 +222,13 @@ pub struct PositionReport {
     pub satellites_used: Option<Vec<u16>>,
 }
 
+impl PositionReport {
+    /// A complete location needs both optional coordinate fields.
+    pub fn has_coordinates(&self) -> bool {
+        self.latitude.is_some() && self.longitude.is_some()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Satellite {
     pub valid: u32,
