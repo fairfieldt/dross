@@ -6,5 +6,6 @@ license = "BSD-2-Clause"
 [workspace]
 [dependencies]
 dross-rt = { path = "../../../../user/rt" }
+oscar-ethernet = { path = "../../../../unix/ethernet" }
 [profile.release]
 panic = "abort"

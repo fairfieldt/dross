@@ -163,7 +163,8 @@ class Catalog(unittest.TestCase):
         # the Linux root on the disk every Linux program; its image lists the apps but carries none of them.
         self.assertEqual(phone.disk_programs, {'oscar-browser-window', 'oscar-native-supervisor', 'oscar-python',
                                                'oscar-terminal', 'oscar-term', 'oscar-doom', 'six-run',
-                                               'oscar-webb3', 'oscar-lichess', 'oscar-rag', 'oscar-six'})
+                                               'oscar-webb3', 'oscar-lichess', 'oscar-rag', 'oscar-six',
+                                               *app_catalog.LADYBIRD_PROGRAMS})
         self.assertTrue(phone.linux_on_disk)
         self.assertNotIn('oscar-six', app_catalog.image_apps('phone')[1])
         self.assertIn('oscar-scrawl', app_catalog.image_apps('phone')[1])

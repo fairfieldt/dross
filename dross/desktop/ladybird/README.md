@@ -20,9 +20,12 @@ wait until the complete browser passes on all three architectures.
 | ImageDecoder | All three: original service, exact PNG/JXL pixels, malformed input, asynchronous decoding, EOF and restart | Same ImageDecoder process runs |
 | Compositor | All three: original service, native control/client connections, contexts, bundled fonts, EOF and restart | `results/ladybird/full-native/compositor-resource-vm-*` |
 | RequestServer | All three: original HTTP streaming, 256 KiB body, verified HTTPS from read-only CA Memory, rejection of wrong roots, EOF and restart | `results/ladybird/full-native/requestserver-vm-*` |
+| MediaServer, AudioServer and VideoDecoderServer | All three: original WAV decoding, shared-ring PCM playback, native capture/revocation, VP9 pixels and worker restart | `results/ladybird/full-native/media-acceptance.json` |
+| WebRTC | ARM64 and RV64: native multicast, two real peers exchanging text and 64 KiB binary over ICE/DTLS/SCTP, EOF and restart; x86 listener-close regression is being corrected | `results/ladybird/full-native/webrtc-vm-*` |
 | Skia, ICU, image/media/TLS libraries | All three: software rendering, text, codec fixtures and protocol primitives | `results/ladybird/continuation/`, `results/ladybird/full-native/protocol-probe-vm-*` |
 | Large native thread stacks | All three: demand-paged 64 MiB stacks, 32 MiB live recursion and repeated teardown | `results/ladybird/full-native/large-stack-vm-*` |
 | Original Web engine | x86_64: HTML, DOM, CSS, JavaScript, layout and exact pixels rasterized by a separate Compositor process | `results/ladybird-oscar-web-20261123/application-vm-classic-script` |
+| Interactive frontend | x86_64: HTTP rendering, real pointer/keyboard DOM events, back/forward and native resize pass; shutdown and full restart acceptance remain pending | `results/ladybird/full-native/browser-ui-vm-x86-dns-font-ipc` |
 
 RV64 has a genuine Flap portable interpreter and a target-sized guarded heap;
 it does not claim a JIT. Differential execution covers 15,387 JavaScript cases
@@ -47,7 +50,8 @@ the actual browser and helper ELFs, production Oscar session/windowd, an isolate
 profile filesystem and real seat input. It checks HTML/CSS pixels, JavaScript
 pointer and keyboard handling, navigation/history, resize, shutdown and restart.
 The final runner requires all eight helper executables. Its acceptance result is
-still pending. Media/audio/video/WebRTC service integration is also in progress.
+still pending. The original C++ graph compiles on all three architectures;
+final browser links and interactive acceptance must also pass on each.
 
 VM fixtures share SDK staging directories. Run only one fixture per architecture
 at a time. Builds share the prepared Rust source and Cargo target. Generated
@@ -64,9 +68,10 @@ a fresh playback service view; microphone access requires an existing explicit
 grant. No helper obtains ambient filesystem or device authority.
 
 Resources are a deterministic read-only bundle made from authenticated upstream
-`Base/res`. Original resource URIs are retained for fonts and CSS. Profile paths
-resolve within the browser's private delegated Directory. The shared launcher
-integration is being connected to the normal catalog and deployment tools.
+`Base/res` and Oscar's existing desktop fonts and licenses. Original resource URIs
+are retained for fonts and CSS. Profile paths resolve within the browser's private
+delegated Directory. The catalog lists Ladybird and all eight native helpers; the
+launcher supplies its private profile, resources and selected-file capabilities.
 
 The renderer currently uses Skia's CPU backend. ANGLE headers are present for the
 upstream API declarations; they do not provide WebGL or delegated GPU rendering.

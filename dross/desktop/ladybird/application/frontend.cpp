@@ -1,15 +1,33 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "../shell/include/oscar_ladybird.h"
+#include <AK/LexicalPath.h>
+#include <AK/HashTable.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibURL/URL.h>
+#include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
-#include <LibWebView/HeadlessWebView.h>
+#include <LibWebView/ViewImplementation.h>
 #include <LibWebView/PageBackingStores.h>
 #include <LibWebView/URL.h>
+#include <LibWebView/MicrophoneAuthorizer.h>
+
+extern "C" i64 ladybird_download_register(u32);
+extern "C" void ladybird_download_cancel(u64);
+extern "C" int ladybird_has_microphone_authority();
 
 namespace {
+class NativeMicrophoneAuthorizer final : public WebView::MicrophoneAuthorizer {
+public:
+    WebView::MicrophoneAuthorization authorization() const override
+    {
+        return ladybird_has_microphone_authority() ? WebView::MicrophoneAuthorization::Authorized : WebView::MicrophoneAuthorization::Denied;
+    }
+    void request_authorization(Function<void(WebView::MicrophoneAuthorization)> callback) override { callback(authorization()); }
+    void open_system_settings() override { }
+};
+
 OscarLadybirdBytes bytes(StringView text) { return { reinterpret_cast<u8 const*>(text.characters_without_null_termination()), text.length() }; }
 StringView text(OscarLadybirdBytes value) { return { reinterpret_cast<char const*>(value.data), value.len }; }
 
@@ -47,6 +65,39 @@ Web::UIEvents::KeyCode key_code(u32 code)
     default: return Key_Invalid;
     }
 }
+
+class NativeView final : public WebView::ViewImplementation {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+    static NonnullOwnPtr<NativeView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize size,
+        WebView::IsPrivate is_private = WebView::IsPrivate::No, Optional<WebView::CanonicalTraversable&> traversable = {})
+    {
+        auto view = adopt_own(*new NativeView(move(theme), size, is_private));
+        view->initialize_tab(Web::HTML::VisibilityState::Visible, traversable);
+        return view;
+    }
+    void reset_viewport_size(Web::DevicePixelSize size)
+    {
+        m_size = size;
+        set_window_size(size.to_type<int>());
+        handle_resize();
+    }
+private:
+    NativeView(Core::AnonymousBuffer theme, Web::DevicePixelSize size, WebView::IsPrivate is_private)
+        : ViewImplementation(is_private), m_theme(move(theme)), m_size(size)
+    {
+        m_window_size = size.to_type<int>();
+        // Oscar grants a resizable window, not authority to move, minimize or
+        // make it fullscreen. Keep the engine's geometry tied to Configure.
+        on_fullscreen_window = [this] { deny_fullscreen_window(); };
+    }
+    Core::AnonymousBuffer system_theme() override { return m_theme; }
+    Web::DevicePixelSize viewport_size() const override { return m_size; }
+    Gfx::IntPoint to_content_position(Gfx::IntPoint point) const override { return point; }
+    Gfx::IntPoint to_widget_position(Gfx::IntPoint point) const override { return point; }
+    Core::AnonymousBuffer m_theme;
+    Web::DevicePixelSize m_size;
+};
 
 class NativeApplication final : public WebView::Application {
 public:
@@ -88,6 +139,44 @@ public:
     }
     bool should_coordinate_browser_process() const override { return false; }
     bool should_use_os_geolocation() const override { return false; }
+    NonnullOwnPtr<WebView::MicrophoneAuthorizer> create_microphone_authorizer() override { return make<NativeMicrophoneAuthorizer>(); }
+    NonnullRefPtr<Core::Promise<ByteString>> ask_user_for_download_path(ByteString const& file) const override
+    {
+        auto& self = const_cast<NativeApplication&>(*this);
+        auto promise = Core::Promise<ByteString>::construct();
+        auto serial = ++self.m_dialog_serial;
+        auto name = LexicalPath::basename(file);
+        if (oscar_ladybird_save_file(m_shell, serial, bytes(name)) < 0) {
+            promise->reject(Error::from_errno(ECANCELED));
+            return promise;
+        }
+        self.m_dialogs.append({ serial, 0, 9, {}, {}, promise });
+        return promise;
+    }
+    void set_clipboard_text(String text, ClipboardType type = ClipboardType::Text) override
+    {
+        if (type != ClipboardType::Text) return;
+        oscar_ladybird_write_clipboard(m_shell, bytes(text));
+        Application::set_clipboard_text(move(text), type);
+    }
+    void insert_clipboard_item(Web::Clipboard::SystemClipboardItem item) override
+    {
+        for (auto const& representation : item.system_clipboard_representations) {
+            if (representation.name == "text/plain"sv) if (auto* text = representation.data.get_pointer<ByteString>()) oscar_ladybird_write_clipboard(m_shell, bytes(*text));
+        }
+        Application::insert_clipboard_item(move(item));
+    }
+    void read_clipboard_text(ClipboardType type, Function<void(Utf16String)> callback) const override
+    {
+        if (type != ClipboardType::Text) { callback({}); return; }
+        const_cast<NativeApplication&>(*this).read_clipboard([callback = move(callback)](StringView text) { callback(Utf16String::from_utf8(text)); });
+    }
+    void read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)> callback) const override
+    {
+        const_cast<NativeApplication&>(*this).read_clipboard([callback = move(callback)](StringView text) {
+            callback({ { { .name = "text/plain"_string, .data = ByteString(text) } } });
+        });
+    }
     void create_platform_options(WebView::BrowserOptions&, WebView::RequestServerOptions&, WebView::WebContentOptions& options) override
     {
         options.force_cpu_painting = WebView::ForceCPUPainting::Yes;
@@ -105,41 +194,185 @@ public:
             if (m_needs_chrome) refresh_chrome();
             if (m_needs_paint && m_generation) paint();
         }
-        for (auto& view : m_views) view->prepare_for_immediate_close();
+        for (auto& dialog : m_dialogs) {
+            oscar_ladybird_cancel_dialog(m_shell, dialog.id);
+            if (dialog.download) dialog.download->reject(Error::from_errno(ECANCELED));
+        }
+        m_dialogs.clear();
+        Vector<Function<void()>> close_requests;
+        for (auto& view : m_views) close_requests.append(view->prepare_for_close_without_prompting());
+        for (auto& request : close_requests) request();
         m_views.clear();
         return 0;
     }
 
 private:
-    WebView::HeadlessWebView& add_tab()
+    void close_tab(u64 id)
     {
-        auto view = WebView::HeadlessWebView::create(m_theme, { static_cast<int>(m_width), static_cast<int>(m_height) });
+        for (auto& view : m_views) if (view->view_id() == id) {
+            auto close = view->prepare_for_close_without_prompting();
+            close();
+            view->on_close();
+            return;
+        }
+    }
+    void request_tab_close(u64 id)
+    {
+        for (auto& view : m_views) if (view->view_id() == id) {
+            if (!view->needs_beforeunload_check()) { close_tab(id); return; }
+            view->request_close_preflight([this, id](bool approved) { if (approved) close_tab(id); });
+            return;
+        }
+    }
+    void continue_window_close()
+    {
+        while (m_window_close_index < m_window_close_tabs.size()) {
+            auto id = m_window_close_tabs[m_window_close_index++];
+            for (auto& view : m_views) if (view->view_id() == id && view->needs_beforeunload_check()) {
+                view->request_close_preflight([this](bool approved) {
+                    if (!approved) { m_window_closing = false; return; }
+                    continue_window_close();
+                });
+                return;
+            }
+        }
+        m_closed = true;
+    }
+    void request_window_close()
+    {
+        if (m_window_closing) return;
+        m_window_closing = true;
+        m_window_close_index = 0;
+        m_window_close_tabs.clear();
+        for (auto const& view : m_views) m_window_close_tabs.append(view->view_id());
+        continue_window_close();
+    }
+    NativeView& add_tab()
+    {
+        auto view = NativeView::create(m_theme, { static_cast<int>(m_width), static_cast<int>(m_height) });
         auto& reference = *view;
         configure(reference);
         m_views.append(move(view));
         activate(reference.view_id());
         return reference;
     }
-    void configure(WebView::HeadlessWebView& view)
+    void configure(NativeView& view)
     {
         auto id = view.view_id();
-        view.on_ready_to_paint = [this, id] { if (id == m_active) m_needs_paint = true; };
+        view.on_cursor_change = [this, id](Gfx::Cursor const& cursor) {
+            if (id != m_active) return;
+            u32 native = 0;
+            if (auto* standard = cursor.get_pointer<Gfx::StandardCursor>()) switch (*standard) {
+            case Gfx::StandardCursor::IBeam: native = 1; break;
+            case Gfx::StandardCursor::Hand: native = 2; break;
+            case Gfx::StandardCursor::ResizeHorizontal: case Gfx::StandardCursor::ResizeColumn: native = 3; break;
+            case Gfx::StandardCursor::ResizeVertical: case Gfx::StandardCursor::ResizeRow: native = 4; break;
+            default: break;
+            }
+            oscar_ladybird_cursor(m_shell, native);
+        };
+        view.on_input_method_state_change = [this, id, &view] {
+            if (id == m_active) update_input_method(view);
+        };
+        view.on_request_alert = [this, id](auto const& message) { show_dialog(id, 1, message.to_utf8(), {}); };
+        view.on_request_confirm = [this, id](auto const& message) { show_dialog(id, 2, message.to_utf8(), {}); };
+        view.on_request_prompt = [this, id](auto const& message, auto const& value) { show_dialog(id, 3, message.to_utf8(), value.to_utf8()); };
+        view.on_request_before_unload = [this, id](auto const&, auto callback) { show_dialog(id, 4, "Leave this page?"sv, {}, move(callback)); };
+        view.on_request_permission = [this, id](auto const& request, auto callback) {
+            using namespace Web::Permissions;
+            // Neither a location provider nor a notification endpoint is
+            // delegated to this frontend. Do not record a user decision for
+            // features the platform cannot provide.
+            if (request.name != PermissionName::Microphone) { callback(PromptOutcome::Cancelled); return; }
+            auto serial = ++m_dialog_serial;
+            auto notice = request.kind == WebView::PermissionPromptKind::SystemDeniedNotice || !ladybird_has_microphone_authority();
+            auto origin = request.is_file ? "Local file"_string : request.top_level_origin.serialize();
+            auto message = notice ? "Microphone access is unavailable."sv : "Allow this page to use the microphone once?"sv;
+            if (oscar_ladybird_dialog(m_shell, serial, notice ? 1 : 2, bytes(origin), bytes(message), {}) < 0) {
+                callback(PromptOutcome::Cancelled); return;
+            }
+            m_dialogs.append({ serial, id, 10, {}, [callback = move(callback), notice](bool accepted) {
+                callback(notice ? PromptOutcome::Cancelled : accepted ? PromptOutcome::AllowOnce : PromptOutcome::Dismissed);
+            }, {}, request });
+        };
+        view.on_cancel_permission_prompt = [this, id](auto const& request) {
+            for (auto const& dialog : m_dialogs) if (dialog.view == id && dialog.permission.has_value() && dialog.permission->is_same_request_as(request))
+                oscar_ladybird_cancel_dialog(m_shell, dialog.id);
+            m_dialogs.remove_all_matching([&](auto const& dialog) { return dialog.view == id && dialog.permission.has_value() && dialog.permission->is_same_request_as(request); });
+        };
+        view.on_request_set_prompt_text = [this, id](auto const& value) {
+            for (auto& dialog : m_dialogs) if (dialog.view == id && dialog.kind == 3) {
+                dialog.value = value.to_utf8();
+                if (oscar_ladybird_prompt_text(m_shell, dialog.id, bytes(dialog.value)) < 0) m_closed = true;
+            }
+        };
+        view.on_request_accept_dialog = [this, id] { answer_view_dialog(id, true); };
+        view.on_request_dismiss_dialog = [this, id] { answer_view_dialog(id, false); };
+        view.on_request_file_picker = [this, id, &view](auto const& accepted_types, auto) {
+            Vector<String> extensions;
+            bool has_mime_type = false;
+            for (auto const& filter : accepted_types.filters) filter.visit(
+                [&](Web::HTML::FileFilter::Extension const& extension) { extensions.append(extension.value.to_utf8()); },
+                [&](auto const&) { has_mime_type = true; });
+            // A MIME group may contain extensions unknown to the UI. Show all
+            // files in that case, as the native picker accepts extension filters.
+            Vector<OscarLadybirdBytes> filters;
+            if (!has_mime_type) for (auto const& extension : extensions) filters.append(bytes(extension.bytes_as_string_view().trim("."sv, TrimMode::Left)));
+            auto serial = ++m_dialog_serial;
+            if (oscar_ladybird_pick_file(m_shell, serial, filters.data(), filters.size()) < 0) { view.file_picker_closed({}); return; }
+            m_dialogs.append({ serial, id, 5, {}, {} });
+        };
+        view.on_request_color_picker = [this, id, &view](Gfx::Color color) {
+            auto serial = ++m_dialog_serial;
+            auto origin = view.displayed_url().origin().serialize();
+            if (oscar_ladybird_color(m_shell, serial, bytes(origin), color.value() & 0xffffff) < 0) {
+                view.color_picker_update({}, Web::HTML::ColorPickerUpdateState::Closed); return;
+            }
+            m_dialogs.append({ serial, id, 6, {}, {} });
+        };
+        view.on_request_select_dropdown = [this, id, &view](auto, auto, auto items) {
+            Vector<String> labels, groups;
+            Vector<OscarLadybirdChoice> choices;
+            auto append = [&](Web::HTML::SelectItemOption const& option, StringView group) {
+                labels.append(option.label.to_utf8()); groups.append(MUST(String::from_utf8(group)));
+                choices.append({ option.id, (option.selected ? 1u : 0u) | (option.disabled ? 2u : 0u), {}, {} });
+            };
+            for (auto const& item : items) item.visit(
+                [&](Web::HTML::SelectItemOption const& option) { append(option, {}); },
+                [&](Web::HTML::SelectItemOptionGroup const& group) { auto label = group.label.to_utf8(); for (auto const& option : group.items) append(option, label); },
+                [&](Web::HTML::SelectItemSeparator const&) {});
+            for (size_t i = 0; i < choices.size(); ++i) { choices[i].label = bytes(labels[i]); choices[i].group = bytes(groups[i]); }
+            auto serial = ++m_dialog_serial;
+            auto origin = view.displayed_url().origin().serialize();
+            if (oscar_ladybird_select(m_shell, serial, bytes(origin), choices.data(), choices.size()) < 0) { view.select_dropdown_closed({}); return; }
+            m_dialogs.append({ serial, id, 7, {}, {} });
+        };
+        view.on_request_date_picker = [this, id](auto const& type, auto const& value, auto const&, auto const&) {
+            auto kind = type.to_utf8();
+            auto label = kind == "time"sv ? "Time (HH:MM)"sv : kind == "month"sv ? "Month (YYYY-MM)"sv
+                : kind == "week"sv ? "Week (YYYY-Www)"sv : kind == "datetime-local"sv ? "Date and time (YYYY-MM-DDTHH:MM)"sv : "Date (YYYY-MM-DD)"sv;
+            show_dialog(id, 8, label, value.to_utf8());
+        };
+        view.on_ready_to_paint = [this, id] { m_waiting_for_frame.remove(id); if (id == m_active) m_needs_paint = true; };
         view.on_title_change = [this](auto const&) { m_needs_chrome = true; };
         view.on_url_change = [this](auto const&) { m_needs_chrome = true; };
         view.on_loading_state_change = [this](bool) { m_needs_chrome = true; };
         view.on_browser_history_traversal_complete = [this] { m_needs_chrome = true; };
-        view.on_top_level_navigation_commit = [this, id] { if (id == m_active) invalidate(); m_needs_chrome = true; };
+        view.on_top_level_navigation_commit = [this, id] { m_waiting_for_frame.set(id); if (id == m_active) invalidate(); m_needs_chrome = true; };
         view.on_activate_tab = [this, id] { activate(id); };
         view.on_close = [this, id] {
             Core::EventLoop::current().deferred_invoke([this, id] {
+                for (auto const& dialog : m_dialogs) if (dialog.view == id) oscar_ladybird_cancel_dialog(m_shell, dialog.id);
+                m_dialogs.remove_all_matching([id](auto const& dialog) { return dialog.view == id; });
                 m_views.remove_first_matching([id](auto const& candidate) { return candidate->view_id() == id; });
+                m_waiting_for_frame.remove(id);
                 if (m_views.is_empty()) { m_closed = true; return; }
                 if (m_active == id) activate(m_views.first()->view_id());
                 m_needs_chrome = true;
             });
         };
         view.on_new_web_view = [this, &view](auto activate_tab, auto, WebView::CanonicalTraversable& traversable) {
-            auto child = WebView::HeadlessWebView::create_child(view, traversable);
+            auto child = NativeView::create(m_theme, { static_cast<int>(m_width), static_cast<int>(m_height) }, view.is_private(), traversable);
             auto& reference = *child;
             configure(reference);
             m_views.append(move(child));
@@ -147,6 +380,64 @@ private:
             m_needs_chrome = true;
             return reference.handle();
         };
+    }
+    struct Dialog {
+        u64 id, view;
+        u32 kind;
+        String value;
+        Function<void(bool)> before_unload;
+        RefPtr<Core::Promise<ByteString>> download;
+        Optional<WebView::PermissionPromptRequest> permission;
+    };
+    void update_input_method(WebView::ViewImplementation const& view)
+    {
+        auto const& state = view.input_method_state();
+        auto rect = state.caret_rect.value_or(Web::DevicePixelRect {}).to_type<int>();
+        oscar_ladybird_text_state(m_shell, state.is_enabled, rect.x(), rect.y(), max(0, rect.width()), max(0, rect.height()));
+    }
+    void read_clipboard(Function<void(StringView)> callback)
+    {
+        if (m_clipboard_callback) { callback({}); return; }
+        auto serial = ++m_dialog_serial;
+        if (oscar_ladybird_read_clipboard(m_shell, serial) < 0) { callback({}); return; }
+        m_clipboard_serial = serial;
+        m_clipboard_callback = move(callback);
+    }
+    void show_dialog(u64 id, u32 kind, StringView message, StringView value, Function<void(bool)> callback = {})
+    {
+        for (auto const& view : m_views) if (view->view_id() == id) {
+            auto serial = ++m_dialog_serial;
+            auto origin = view->displayed_url().origin().serialize();
+            if (oscar_ladybird_dialog(m_shell, serial, kind == 4 ? 2 : kind == 8 ? 3 : kind, bytes(origin), bytes(message), bytes(value)) < 0) { m_closed = true; return; }
+            m_dialogs.append({ serial, id, kind, MUST(String::from_utf8(value)), move(callback) });
+            return;
+        }
+    }
+    void answer_view_dialog(u64 view, bool accepted)
+    {
+        for (auto const& dialog : m_dialogs) if (dialog.view == view && dialog.kind >= 1 && dialog.kind <= 4) {
+            if (oscar_ladybird_answer_dialog(m_shell, dialog.id, accepted) < 0) m_closed = true;
+            return;
+        }
+    }
+    void answer_dialog(u64 id, bool accepted, StringView value)
+    {
+        for (size_t i = 0; i < m_dialogs.size(); ++i) if (m_dialogs[i].id == id) {
+            auto dialog = move(m_dialogs[i]);
+            m_dialogs.remove(i);
+            if (dialog.before_unload) { dialog.before_unload(accepted); return; }
+            for (auto const& view : m_views) if (view->view_id() == dialog.view) {
+                switch (dialog.kind) {
+                case 1: view->alert_closed(); break;
+                case 2: view->confirm_closed(accepted); break;
+                case 3: view->prompt_closed(accepted ? Optional<Utf16String>(Utf16String::from_utf8(value)) : OptionalNone {}); break;
+                case 6: view->color_picker_update({}, Web::HTML::ColorPickerUpdateState::Closed); break;
+                case 7: view->select_dropdown_closed({}); break;
+                case 8: view->date_picker_closed(accepted ? Optional<Utf16String>(Utf16String::from_utf8(value)) : OptionalNone {}); break;
+                }
+            }
+            return;
+        }
     }
     void invalidate()
     {
@@ -165,6 +456,7 @@ private:
         }
         if (!found) return;
         m_active = id;
+        if (auto view = active_web_view(); view.has_value()) update_input_method(*view);
         m_needs_chrome = true;
         m_needs_paint = true;
     }
@@ -185,7 +477,7 @@ private:
     {
         m_needs_paint = false;
         auto active = active_web_view();
-        if (!active.has_value()) return;
+        if (!active.has_value() || m_waiting_for_frame.contains(active->view_id())) return;
         auto frame = active->backing_stores().displayed_frame();
         if (!frame.has_value() || !frame->shared_image_buffer) return;
         auto bitmap = frame->shared_image_buffer->bitmap_if_present();
@@ -201,7 +493,62 @@ private:
     }
     void handle(OscarLadybirdEvent const& event)
     {
-        if (event.kind == OSCAR_LADYBIRD_CLOSE) { m_closed = true; return; }
+        if (event.kind == OSCAR_LADYBIRD_DIALOG_SHOWN) {
+            for (auto const& dialog : m_dialogs) if (dialog.id == event.tab && dialog.permission.has_value())
+                for (auto& view : m_views) if (view->view_id() == dialog.view) view->did_show_permission_prompt(*dialog.permission);
+            return;
+        }
+        if (event.kind == OSCAR_LADYBIRD_CLOSE) { request_window_close(); return; }
+        if (event.kind == OSCAR_LADYBIRD_DIALOG) { answer_dialog(event.tab, event.flags != 0, text(event.text)); return; }
+        if (event.kind == OSCAR_LADYBIRD_COLOR || event.kind == OSCAR_LADYBIRD_SELECT) {
+            for (size_t i = 0; i < m_dialogs.size(); ++i) if (m_dialogs[i].id == event.tab) {
+                auto id = m_dialogs[i].view;
+                m_dialogs.remove(i);
+                for (auto const& view : m_views) if (view->view_id() == id) {
+                    if (event.kind == OSCAR_LADYBIRD_COLOR) view->color_picker_update(Gfx::Color((event.code >> 16) & 255, (event.code >> 8) & 255, event.code & 255), Web::HTML::ColorPickerUpdateState::Closed);
+                    else view->select_dropdown_closed(event.code);
+                }
+                break;
+            }
+            return;
+        }
+        if (event.kind == OSCAR_LADYBIRD_CLIPBOARD) {
+            if (event.tab == m_clipboard_serial && m_clipboard_callback) {
+                auto callback = move(m_clipboard_callback);
+                m_clipboard_callback = {};
+                callback(event.flags ? text(event.text) : StringView {});
+            }
+            return;
+        }
+        if (event.kind == OSCAR_LADYBIRD_FILE) {
+            auto raw = event.flags ? oscar_ladybird_take_picked(m_shell, event.tab) : -1;
+            Optional<IPC::File> file;
+            if (raw >= 0) file = IPC::File::adopt_fd(static_cast<int>(raw));
+            for (size_t i = 0; i < m_dialogs.size(); ++i) if (m_dialogs[i].id == event.tab) {
+                auto dialog = move(m_dialogs[i]);
+                m_dialogs.remove(i);
+                if (dialog.download) {
+                    auto name = text(event.text);
+                    if (!file.has_value() || name.is_empty() || name == "."sv || name == ".."sv || name.contains('/') || name.contains('\\') || name.contains('\0')) {
+                        dialog.download->reject(Error::from_errno(ECANCELED));
+                        return;
+                    }
+                    auto token = ladybird_download_register(file->take_fd());
+                    if (token < 0) { dialog.download->reject(Error::from_errno(-token)); return; }
+                    if (dialog.download->is_rejected()) { ladybird_download_cancel(token); return; }
+                    dialog.download->resolve(ByteString::formatted("/.ladybird-download/{}/{}", token, name));
+                    return;
+                }
+                auto id = dialog.view;
+                for (auto const& view : m_views) if (view->view_id() == id) {
+                    Vector<Web::HTML::SelectedFile> selected;
+                    if (file.has_value()) selected.empend(Utf16String::from_utf8(text(event.text)), file.release_value());
+                    view->file_picker_closed(move(selected));
+                }
+                break;
+            }
+            return;
+        }
         if (event.kind == OSCAR_LADYBIRD_ACTIVATE) { activate(event.tab); return; }
         if (event.kind == OSCAR_LADYBIRD_NEW_TAB) { add_tab().load_from_browser_ui(URL::about_blank()); return; }
         if (event.kind == OSCAR_LADYBIRD_VIEWPORT) {
@@ -221,7 +568,7 @@ private:
         case OSCAR_LADYBIRD_FORWARD: view.traverse_the_history_by_delta(1); break;
         case OSCAR_LADYBIRD_RELOAD: view.reload(); break;
         case OSCAR_LADYBIRD_CLOSE_TAB:
-            for (auto& tab : m_views) if (tab->view_id() == event.tab) { tab->request_close(); break; }
+            request_tab_close(event.tab);
             break;
         case OSCAR_LADYBIRD_FOCUS: view.set_has_system_focus(event.flags != 0); break;
         case OSCAR_LADYBIRD_KEY:
@@ -247,6 +594,22 @@ private:
                 .modifiers = modifiers(event.modifiers), .wheel_delta_y = delta, .wheel_tick_120ths_y = delta });
             break;
         }
+        case OSCAR_LADYBIRD_SECONDARY:
+            for (auto kind : { Web::MouseEvent::Type::MouseDown, Web::MouseEvent::Type::MouseUp })
+                view.enqueue_input_event(Web::MouseEvent { .type = kind, .position = { event.x, event.y }, .screen_position = { event.x, event.y },
+                    .button = Web::UIEvents::MouseButton::Secondary, .buttons = kind == Web::MouseEvent::Type::MouseDown ? Web::UIEvents::MouseButton::Secondary : Web::UIEvents::MouseButton::None,
+                    .modifiers = modifiers(event.modifiers), .click_count = 1 });
+            break;
+        case OSCAR_LADYBIRD_TOUCH: {
+            auto kind = event.flags == 0 ? Web::MouseEvent::Type::MouseDown : event.flags == 1 ? Web::MouseEvent::Type::MouseMove
+                : event.flags == 2 ? Web::MouseEvent::Type::MouseUp : Web::MouseEvent::Type::MouseCancel;
+            Web::PointerProperties properties { .pointer_id = static_cast<i32>(event.code), .pointer_type = Web::PointerType::Touch, .pressure = event.flags < 2 ? 0.5 : 0.0 };
+            view.enqueue_input_event(Web::MouseEvent { .type = kind, .position = { event.x, event.y }, .screen_position = { event.x, event.y },
+                .button = event.flags == 1 ? Web::UIEvents::MouseButton::None : Web::UIEvents::MouseButton::Primary,
+                .buttons = event.flags < 2 ? Web::UIEvents::MouseButton::Primary : Web::UIEvents::MouseButton::None,
+                .modifiers = modifiers(event.modifiers), .pointer_data = Web::PointerInputData(properties) });
+            break;
+        }
         default: break;
         }
     }
@@ -255,7 +618,15 @@ private:
     Vector<char*> m_argv;
     Vector<StringView> m_argument_views;
     Core::AnonymousBuffer m_theme;
-    Vector<NonnullOwnPtr<WebView::HeadlessWebView>> m_views;
+    Vector<NonnullOwnPtr<NativeView>> m_views;
+    Vector<Dialog> m_dialogs;
+    HashTable<u64> m_waiting_for_frame;
+    Vector<u64> m_window_close_tabs;
+    size_t m_window_close_index { 0 };
+    bool m_window_closing { false };
+    u64 m_dialog_serial { 0 };
+    u64 m_clipboard_serial { 0 };
+    Function<void(StringView)> m_clipboard_callback;
     u64 m_active { 0 }, m_generation;
     u32 m_width, m_height;
     bool m_closed { false }, m_needs_chrome { true }, m_needs_paint { false }, m_primary { false };
@@ -274,4 +645,14 @@ extern "C" int ladybird_browser_main(OscarLadybird* shell, char const* initial_u
     auto result = application.start(StringView { initial_url, strlen(initial_url) });
     if (result.is_error()) { warnln("Ladybird: {}", result.error()); return 1; }
     return application.run();
+}
+
+extern "C" int ladybird_local_file_install(u32, u8 const*, size_t);
+extern "C" int ladybird_browser_open_file(u32 raw, char const* input)
+{
+    auto url = URL::Parser::basic_parse(StringView { input, strlen(input) });
+    if (!url.has_value() || url->scheme() != "file"sv || (!url->serialized_host().is_empty() && url->serialized_host() != "localhost"sv))
+        return ladybird_local_file_install(raw, nullptr, 0);
+    auto path = LexicalPath::canonicalized_path(url->file_path());
+    return ladybird_local_file_install(raw, reinterpret_cast<u8 const*>(path.characters()), path.length());
 }

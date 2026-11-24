@@ -54,7 +54,7 @@ def dependencies():
     packages = tomllib.loads((upstream/'Cargo.lock').read_text())['package']
     helpers = module('ladybird_webrtc_dependencies', ROOT/'dependencies.py')
     records = {}
-    for name, version in [('mio', '1.2.4'), ('tokio', '1.54.1'), ('socket2', '0.6.5'), ('webrtc-mdns', '0.17.3')]:
+    for name, version in [('mio', '1.2.4'), ('tokio', '1.54.1'), ('socket2', '0.6.5'), ('webrtc-mdns', '0.17.3'), ('webrtc-util', '0.17.3'), ('ring', '0.17.14')]:
         package = next(p for p in packages if p['name'] == name and p['version'] == version)
         archive = helpers.fetch(f'https://static.crates.io/crates/{name}/{name}-{version}.crate', OUT/'archives'/f'{name}-{version}.crate', package['checksum'])
         destination = OUT/f'{name}-{version}'
@@ -69,11 +69,33 @@ def dependencies():
             manifest = staging/'Cargo.toml'
             text = manifest.read_text()
             text = text.replace('path = "../../../../../user/rt"', 'path = '+json.dumps(str(SDK.parent/'user/rt')))
+            if name == 'ring':
+                rand = staging/'src/rand.rs'
+                text_rand = rand.read_text()
+                assert text_rand.count('    target_os = "redox",') == 1
+                rand.write_text(text_rand.replace('    target_os = "redox",', '    target_os = "redox",\n    target_os = "dross",'))
+                build = staging/'build.rs'
+                build_text = build.read_text()
+                assert build_text.count('const LINUX_ABI: &[&str] = &[') == 1
+                build.write_text(build_text.replace('const LINUX_ABI: &[&str] = &[', 'const LINUX_ABI: &[&str] = &[\n    "dross",'))
+            if name == 'socket2':
+                module('ladybird_webrtc_socket2', HERE/'socket2.py').install(staging)
             if name == 'webrtc-mdns':
                 # Native Tokio already uses this exact upstream-locked Socket2.
                 # Select its native implementation instead of the older Unix-only copy.
                 text = text.replace('[dependencies.socket2]', '[target.\'cfg(not(target_os = "dross"))\'.dependencies.socket2]')
                 text += '\n[target.\'cfg(target_os = "dross")\'.dependencies.socket2]\nversion = "=0.6.5"\nfeatures = ["all"]\n'
+                conn = staging/'src/conn/mod.rs'
+                original = '        let socket = UdpSocket::from_std(socket.into())?;'
+                native = '        #[cfg(not(target_os = "dross"))]\n'+original+'\n        #[cfg(target_os = "dross")]\n        let socket = UdpSocket::from_std(socket.try_into()?)?;'
+                assert conn.read_text().count(original) == 1
+                conn.write_text(conn.read_text().replace(original, native))
+            if name == 'webrtc-util':
+                text += '\n[target.\'cfg(target_os = "dross")\'.dependencies.dross-host]\npath = '+json.dumps(str(SDK/'host'))+'\n'
+                text += '\n[target.\'cfg(target_os = "dross")\'.dependencies.dross-rt]\npath = '+json.dumps(str(SDK.parent/'user/rt'))+'\ndefault-features = false\n'
+                ffi = staging/'src/ifaces/ffi'
+                (ffi/'mod.rs').write_text((ffi/'mod.rs').read_text()+'\n#[cfg(target_os = "dross")]\nmod dross;\n#[cfg(target_os = "dross")]\npub use dross::ifaces;\n')
+                shutil.copy2(HERE/'interfaces.rs', ffi/'dross.rs')
             manifest.write_text(text)
             helpers.publish_tree(staging,destination)
         records[name] = {'version':version,'checksum':package['checksum'],'path':str(destination),

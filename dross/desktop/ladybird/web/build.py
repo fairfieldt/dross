@@ -112,6 +112,9 @@ def build(args):
                     target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(path,target)
         if library=='LibWebView':
             build_information(source,out)
+            spec=importlib.util.spec_from_file_location('native_downloads',ROOT/'downloads/prepare.py')
+            downloads=importlib.util.module_from_spec(spec);spec.loader.exec_module(downloads)
+            downloads.install(generated/library)
             spec=importlib.util.spec_from_file_location('native_process_monitor',ROOT/'gc/webview_process.py')
             monitor=importlib.util.module_from_spec(spec);spec.loader.exec_module(monitor)
             monitor.install(generated/library)

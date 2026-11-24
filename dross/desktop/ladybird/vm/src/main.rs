@@ -1,4 +1,6 @@
 //! End-to-end browser acceptance through real Oscar windows and seat input.
+#[path = "../network.rs"]
+mod network;
 use dross_rt::{
     abi::rights,
     bootstrap::Bootstrap,
@@ -34,15 +36,6 @@ fn image(bytes: &[u8]) -> Memory {
 fn grant(message: &mut Message, name: &str, handle: OwnedHandle) {
     message.try_extend_bytes(format!("@{name}\n").as_bytes()).unwrap();
     message.try_push_handle(handle).unwrap();
-}
-
-fn data_url(html: &str) -> String {
-    let mut result = String::from("data:text/html,");
-    for byte in html.bytes() {
-        use std::fmt::Write;
-        write!(&mut result, "%{byte:02X}").unwrap();
-    }
-    result
 }
 
 fn input(seat: &Channel, input: Input) {
@@ -98,11 +91,12 @@ fn wait_color(at: u64, process: &Process, color: u32, minimum: usize) -> Region 
 }
 
 fn main() {
+    dross_c_runtime::link();
     let mut boot = dross_host::take_bootstrap().expect("native VM bootstrap");
     let browser_image = take(&mut boot, "ladybird-browser-image").try_into_memory().unwrap();
     let mut grants = Vec::new();
     for name in ["ladybird-compositor-image", "ladybird-request-server-image", "ladybird-image-decoder-image",
-        "ladybird-web-content-image", "ladybird-resources", "ladybird-ca-roots"] {
+        "ladybird-web-content-image", "ladybird-resources"] {
         grants.push((name, take(&mut boot, name).try_into_memory().unwrap()));
     }
     for name in ["ladybird-media-server-image", "ladybird-audio-server-image", "ladybird-video-decoder-image", "ladybird-web-rtc-image"] {
@@ -110,11 +104,14 @@ fn main() {
             grants.push((name, take(&mut boot, name).try_into_memory().unwrap()));
         }
     }
-    println!("ladybird-browser-vm: {} helper images supplied", grants.len() - 2);
+    println!("ladybird-browser-vm: {} helper images supplied", grants.len() - 1);
     let epoch = boot.value("boot-epoch").expect("real boot epoch").to_owned();
     let font = include_bytes!("../../../fonts/NotoSans-Regular.ttf");
     let font_image = image(font);
-    let roots_size = include_bytes!("../../../resources/ca/roots.pem").len();
+    let mut network = network::Fixture::new(take(&mut boot, "services"), take(&mut boot, "fixture-ethernet"), HTML);
+    let roots_size = network.roots.len();
+    let roots = image(&network.roots);
+    grants.push(("ladybird-ca-roots", roots));
     let session_image = image(include_bytes!(env!("OSCAR_LADYBIRD_SESSION")));
     let windowd_image = image(include_bytes!(env!("OSCAR_LADYBIRD_WINDOWD")));
     let display = unsafe { Memory::from_raw(sys::mem_create(SPAN, 0).unwrap()) };
@@ -132,22 +129,26 @@ fn main() {
     grant(&mut session_boot, "client/ladybird-again", client_again.into_untyped());
     grant(&mut session_boot, "module/oscar-windowd", windowd_image.into_untyped());
     let session = launch::spawn(session_image.as_handle(), "ladybird-vm-session", session_boot, Default::default()).unwrap();
-    let url = data_url(HTML);
     for (iteration, window) in [window, window_again].into_iter().enumerate() {
+        let tls = iteration == 1;
+        let url = network.url(tls);
         let mut app_boot = Message::try_from_bytes(format!(
             "program oscar-ladybird\narg {url}\nwidth 800\nheight 600\nboot-epoch {epoch}\nladybird-ui-font-size {}\nladybird-ca-roots-size {roots_size}\n",
             font.len()).as_bytes()).unwrap();
         grant(&mut app_boot, "window", window.into_untyped());
+        grant(&mut app_boot, "services", network.browser_services());
+        grant(&mut app_boot, "resolver", network.browser_resolver());
         grant(&mut app_boot, "ladybird-ui-font", font_image.try_duplicate(READ_ONLY).unwrap().into_untyped());
         for (name, memory) in &grants {
             grant(&mut app_boot, name, memory.try_duplicate(READ_ONLY).unwrap().into_untyped());
         }
         let deadline = Deadline::from_now(Duration::from_secs(5));
         let mut files = dross_host::files(deadline).expect("private profile filesystem");
-        grant(&mut app_boot, "files", files.open_directory_endpoint(".", true, deadline).unwrap());
+        grant(&mut app_boot, "files", files.open_directory_endpoint("", true, deadline).unwrap());
         let browser = launch::spawn(browser_image.as_handle(), "Ladybird", app_boot, Default::default()).unwrap();
         let page = wait_color(at, &browser, 0x123456, 200_000);
-        println!("ladybird-browser-vm: original HTML/CSS rendering {iteration} {page:?}");
+        network.verify_requests(tls);
+        println!("ladybird-browser-vm: original HTML/CSS over {} {iteration} {page:?}", if tls { "verified HTTPS" } else { "HTTP" });
         let button = wait_color(at, &browser, 0xcc4422, 6_000);
         let (x,y) = button.center();
         click(&seat, x, y);
@@ -189,6 +190,7 @@ fn main() {
         assert_eq!(browser.wait_until(Deadline::from_now(Duration::from_secs(10))).unwrap(), 0);
         println!("ladybird-browser-vm: browser and helpers shut down cleanly {iteration}");
     }
+    network.finish();
     sys::channel_write(control.as_handle().as_raw(), b"stop", &[]).unwrap();
     let mut reply = [0;8];
     assert_eq!(sys::channel_read(control.as_handle().as_raw(), &mut reply, &mut [], sys::after_ms(5000)).unwrap(), (8,0));

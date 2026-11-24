@@ -19,9 +19,10 @@ bridge on platform/overflow errors. `frame` copies its input, so C++ can release
 the input buffer as soon as the call returns.
 
 The bridge forwards keyboard, text, composition, pointer, wheel and touch events.
-Address-field clipboard access uses the delegated window. Page clipboard,
-page caret/cursor updates, dialogs, accessibility and gamepads still need
-frontend integration; these are not claimed by this initial adapter.
+Clipboard access and page caret/cursor updates use the delegated window. Script
+dialogs, color and selection controls use native modal windows. Open and save
+dialogs use the delegated picker and return owned File capabilities. Accessibility
+and gamepad integration are not provided by this bridge.
 
 From the repository root, with its pinned Rust/Zig tools and QEMU installed:
 

@@ -38,6 +38,10 @@ fn main() {
     options
         .parse(std::env::args().skip(1))
         .expect("RequestServer startup options");
+    // The launcher maps the original profile cache path to this confined root.
+    if let Some(root) = boot.value("ladybird-cache-root") {
+        options.cache = Some(root.to_owned());
+    }
     let cache_mode = options.mode();
     let certificates = options.certificate.map(|v| CString::new(v).unwrap());
     let cache = options.cache.map(|v| CString::new(v).unwrap());

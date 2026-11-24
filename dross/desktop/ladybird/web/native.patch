@@ -1141,3 +1141,144 @@
      return client_owner;
  }
  
+--- a/LibWebCommon/HTML/SelectedFile.cpp
++++ b/LibWebCommon/HTML/SelectedFile.cpp
+@@ -8,6 +8,8 @@
+ #include <LibIPC/Decoder.h>
+ #include <LibIPC/Encoder.h>
+ #include <LibWebCommon/HTML/SelectedFile.h>
++
++extern "C" int ladybird_dross_file_import(unsigned, unsigned);
+ 
+ namespace Web::HTML {
+ 
+@@ -75,7 +77,9 @@
+     ByteBuffer contents;
+ 
+     if (file_or_contents.has<IPC::File>()) {
+-        auto file = TRY(Core::File::adopt_fd(file_or_contents.get<IPC::File>().take_fd(), Core::File::OpenMode::Read));
++        auto id = ladybird_dross_file_import(file_or_contents.get<IPC::File>().take_fd(), 1);
++        if (id < 0) return Error::from_errno(-id);
++        auto file = TRY(Core::File::adopt_fd(id, Core::File::OpenMode::Read));
+         contents = TRY(file->read_until_eof());
+     } else {
+         contents = move(file_or_contents.get<ByteBuffer>());
+--- a/LibWebView/NavigationLoader.cpp
++++ b/LibWebView/NavigationLoader.cpp
+@@ -38,6 +38,8 @@
+ #include <LibWebView/WebContentPage.h>
+ #include <LibWebView/WorkerAgentManager.h>
+ 
++extern "C" int ladybird_dross_file_import(unsigned, unsigned);
++
+ namespace WebView {
+ 
+ // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
+@@ -454,8 +456,9 @@
+             auto opened = TRY(access.has<UserSelectedLocalFile>()
+                     ? open_local_file_the_user_chose(path)
+                     : open_local_file_for_renderer(path, access.get<Vector<LocalFileRoot>>()));
+-            auto file = TRY(Core::File::adopt_fd(opened.file.fd(), Core::File::OpenMode::Read));
+-            (void)opened.file.take_fd();
++            auto id = ladybird_dross_file_import(opened.file.take_fd(), 1);
++            if (id < 0) return Error::from_errno(-id);
++            auto file = TRY(Core::File::adopt_fd(id, Core::File::OpenMode::Read));
+             if (TRY(Core::Directory::is_valid_directory(file->fd())))
+                 return Error::from_errno(EISDIR);
+             auto stat = TRY(file->stat());
+--- a/LibWebView/Application.cpp
++++ b/LibWebView/Application.cpp
+@@ -658,7 +658,10 @@
+     };
+ 
+     create_platform_options(m_browser_options, m_request_server_options, m_web_content_options);
+-    TRY(create_profile(profile_name, profile_path, temporary_profile));
++    if (auto result = create_profile(profile_name, profile_path, temporary_profile); result.is_error()) {
++        warnln("Ladybird profile: {}", result.error());
++        return result.release_error();
++    }
+ 
+     // Browsers launched by WebDriver are driven directly and must never join an existing browser process. A browser
+     // that logs process statistics must not join one either, since that browser would not sample them.
+@@ -755,7 +758,10 @@
+     m_font_service_host = FontServiceHost::create(*m_font_service);
+     if (m_stats_log)
+         m_stats_log->start_sampling();
+-    TRY(launch_services());
++    if (auto result = launch_services(); result.is_error()) {
++        warnln("Ladybird services: {}", result.error());
++        return result.release_error();
++    }
+ 
+     if (m_browser_options.enable_content_blocker == EnableContentBlocker::Yes) {
+         m_content_blocker_list_update_timer = Core::Timer::create_repeating(AK::Duration::from_seconds(24 * 60 * 60), [this] {
+--- a/LibWebView/Utilities.cpp
++++ b/LibWebView/Utilities.cpp
+@@ -25,6 +25,8 @@
+ #    include <linux/magic.h>
+ #endif
+ 
++extern "C" int64_t ladybird_open_selected_file(unsigned char const*, size_t) __attribute__((weak));
++
+ namespace WebView {
+ 
+ ErrorOr<Web::HTML::SelectedFile> create_selected_file(ByteString const& file_path)
+@@ -45,7 +47,19 @@
+ 
+ static ErrorOr<OpenedLocalFile> open_local_file(ByteString const& path, Optional<ReadonlySpan<LocalFileRoot>> roots)
+ {
+-#if defined(AK_OS_WINDOWS)
++#if defined(AK_OS_DROSS)
++    // A typed URL does not grant the renderer the browser's private profile or
++    // a neighboring file. Only the launcher's selected file has an endpoint.
++    auto canonical_path = LexicalPath::canonicalized_path(path);
++    if (roots.has_value() && !any_of(*roots, [&](auto const& root) { return root.covers(canonical_path); }))
++        return Error::from_errno(EACCES);
++    if (!ladybird_open_selected_file)
++        return Error::from_errno(EACCES);
++    auto raw = ladybird_open_selected_file(reinterpret_cast<u8 const*>(canonical_path.characters()), canonical_path.length());
++    if (raw < 0)
++        return Error::from_errno(-raw);
++    return OpenedLocalFile { IPC::File::adopt_fd(static_cast<int>(raw)), move(canonical_path) };
++#elif defined(AK_OS_WINDOWS)
+     // FIXME: Check the roots here too, once FileSystem::real_path() resolves links and drive-letter paths.
+     (void)roots;
+     auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
+--- a/LibGfx/Font/Typeface.cpp
++++ b/LibGfx/Font/Typeface.cpp
+@@ -1,3 +1,4 @@
++#include <LibCore/Resource.h>
+ /*
+  * Copyright (c) 2023, Andreas Kling <andreas@ladybird.org>
+  *
+@@ -603,7 +604,10 @@
+         auto file_path = TRY(decoder.decode<String>());
+         auto ttc_index = TRY(decoder.decode<u32>());
+ 
+-        auto typeface = TRY(Gfx::Typeface::try_load_from_mapped_file(TRY(Core::MappedFile::map(file_path)), ttc_index));
++        auto mapped = file_path.bytes_as_string_view().starts_with("resource://"sv)
++            ? TRY(Core::Resource::load_from_uri(file_path))->release_mapped_file()
++            : TRY(Core::MappedFile::map(file_path));
++        auto typeface = TRY(Gfx::Typeface::try_load_from_mapped_file(move(mapped), ttc_index));
+         typeface->set_file_path(move(file_path));
+         return typeface;
+     }
+--- a/LibGfx/Font/SystemFontMatcher.cpp
++++ b/LibGfx/Font/SystemFontMatcher.cpp
+@@ -1,3 +1,4 @@
++#include <LibCore/Resource.h>
+ /*
+  * Copyright (c) 2026-present, the Ladybird developers.
+  *
+@@ -117,7 +118,10 @@
+                 if (auto it = caches.typefaces.find(file); it != caches.typefaces.end())
+                     return it->value;
+             }
+-            auto typeface = TRY(load_mapped_file(TRY(Core::MappedFile::map(file.path)), file.ttc_index, file.format));
++            auto mapped = file.path.bytes_as_string_view().starts_with("resource://"sv)
++                ? TRY(Core::Resource::load_from_uri(file.path))->release_mapped_file()
++                : TRY(Core::MappedFile::map(file.path));
++            auto typeface = TRY(load_mapped_file(move(mapped), file.ttc_index, file.format));
+             if (file.format == FontFileFormat::OpenType)
+                 typeface->set_file_path(file.path);
+             MutexLocker locker { caches.mutex };

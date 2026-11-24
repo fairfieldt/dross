@@ -22,8 +22,19 @@ def primary_checkout():
     return (REPO / common).resolve().parent
 
 
+def inputs():
+    """Source and tool identity for repeated helper recipes in one ship batch."""
+    paths = subprocess.check_output(['git', 'ls-files', '--cached', '--others', '--exclude-standard', '--',
+                                    'dross', 'driver'], cwd=REPO, text=True).splitlines()
+    sources = {name: hashlib.sha256((REPO / name).read_bytes()).hexdigest()
+               for name in sorted(set(paths)) if (REPO / name).is_file()}
+    tools = {command: subprocess.check_output(command.split(), cwd=REPO, text=True).strip()
+             for command in ['rustc -Vv', 'zig version', 'cmake --version', 'ninja --version']}
+    return {'sources': sources, 'tools': tools}
+
+
 class Build:
-    def __init__(self, arch, out, jobs):
+    def __init__(self, arch, out, jobs, identity):
         self.arch, self.out, self.jobs = arch, out, jobs
         self.source = TARGET / 'upstream'
         self.gc = TARGET / {'x86_64': 'gc', 'aarch64': 'gc-arm', 'riscv64': 'gc-rv'}[arch]
@@ -38,7 +49,7 @@ class Build:
         self.icu = TARGET / 'unicode' / arch / 'build.json'
         self.env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', LADYBIRD_GC_BUILD=str(self.gc))
         self.record = {'arch': arch, 'head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip(),
-                       'upstream': json.loads((HERE / 'upstream.json').read_text()), 'steps': []}
+                       'upstream': json.loads((HERE / 'upstream.json').read_text()), 'inputs': identity, 'steps': []}
 
     def run(self, name, script, *args):
         command = list(map(str, [sys.executable, HERE / script, *args]))
@@ -136,7 +147,14 @@ class Build:
             self.record['programs'][name] = {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
                                               'elf': elf.check(path, self.arch)}
         self.record['complete'] = True
+        bundle = TARGET / 'resources/ladybird-resources'
+        self.record['resources'] = {'path': str(bundle), 'sha256': hashlib.sha256(bundle.read_bytes()).hexdigest()}
+        if inputs() != self.record['inputs']:
+            self.record['complete'] = False
+            self.save()
+            raise SystemExit('build inputs changed; rerun against stable source')
         self.save()
+        (TARGET / f'build-{self.arch}.json').write_text(json.dumps(self.record, indent=2) + '\n')
 
 
 def main():
@@ -147,7 +165,7 @@ def main():
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error('--jobs must be positive')
-    out = args.out or primary_checkout() / 'results/ladybird/builds' / (datetime.datetime.now(datetime.UTC).strftime('%Y%m%dT%H%M%SZ') + '-' + args.arch)
+    out = args.out or primary_checkout() / 'results/ladybird/builds' / (datetime.datetime.now(datetime.UTC).strftime('%Y%m%dT%H%M%S%fZ') + '-' + args.arch)
     if 'target' in out.resolve().parts:
         parser.error('retain build evidence outside target/')
     out.mkdir(parents=True, exist_ok=False)
@@ -155,7 +173,16 @@ def main():
     # Every architecture shares the prepared Rust source and Cargo dependency tree.
     with (TARGET / 'build.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        Build(args.arch, out.resolve(), args.jobs).compile()
+        identity = inputs()
+        stamp = TARGET / f'build-{args.arch}.json'
+        previous = json.loads(stamp.read_text()) if stamp.exists() else {}
+        artifacts = [*previous.get('programs', {}).values(), previous.get('resources', {})]
+        if (previous.get('complete') and previous.get('inputs') == identity
+            and all(Path(item.get('path', '')).is_file() and hashlib.sha256(Path(item['path']).read_bytes()).hexdigest() == item['sha256'] for item in artifacts)):
+            (out / 'build.json').write_text(json.dumps({'arch': args.arch, 'reused_verified_build': str(stamp),
+                'programs': previous['programs'], 'resources': previous['resources'], 'inputs': identity}, indent=2) + '\n')
+        else:
+            Build(args.arch, out.resolve(), args.jobs, identity).compile()
     print('Native Ladybird build evidence:', out)
 
 

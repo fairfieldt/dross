@@ -2,6 +2,7 @@
 #define OSCAR_LADYBIRD_H
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -23,6 +24,10 @@ typedef struct {
     OscarLadybirdBytes title, url;
     uint32_t flags; /* Back=1, Forward=2, loading=4. */
 } OscarLadybirdTab;
+typedef struct {
+    uint32_t id, flags; /* selected=1, disabled=2 */
+    OscarLadybirdBytes label, group;
+} OscarLadybirdChoice;
 enum {
     OSCAR_LADYBIRD_INVALID = -1, OSCAR_LADYBIRD_PLATFORM = -2,
     OSCAR_LADYBIRD_STALE = -3, OSCAR_LADYBIRD_OVERFLOW = -4,
@@ -41,7 +46,13 @@ enum {
     OSCAR_LADYBIRD_FOCUS = 25, /* flags: focused */
     OSCAR_LADYBIRD_SECONDARY = 26, /* page x/y */
     OSCAR_LADYBIRD_TOUCH = 27, /* device, code:id, x/y, time; flags: down/move/up/cancel=0..3 */
-    OSCAR_LADYBIRD_TOUCH_FRAME = 28 /* device, time, count touches; flags: cancel */
+    OSCAR_LADYBIRD_TOUCH_FRAME = 28, /* device, time, count touches; flags: cancel */
+    OSCAR_LADYBIRD_DIALOG = 30, /* tab: dialog id; flags: accepted; text: prompt value */
+    OSCAR_LADYBIRD_FILE = 31, /* tab: request id; flags: accepted; text: file name */
+    OSCAR_LADYBIRD_COLOR = 32, /* tab: request id; flags: accepted; code: RGB */
+    OSCAR_LADYBIRD_SELECT = 33, /* tab: request id; flags: accepted; code: option id */
+    OSCAR_LADYBIRD_CLIPBOARD = 34, /* tab: request id; flags: available; text: clipboard */
+    OSCAR_LADYBIRD_DIALOG_SHOWN = 35 /* tab: request id; modal window opened */
 };
 /* KEY code: Unicode scalar, or 0x110000 plus the enum below. F1..F24: 0x110100+n.
    Modifiers: Shift=1, Control=2, Alt=4, Super=8, Caps=16. */
@@ -60,6 +71,8 @@ enum {
    No implicit filesystem/network/device/clipboard authority is acquired.
    open consumes the delegated channel on success AND failure and copies font.
    Font bytes must come from the application's verified delegated font asset.
+   PLATFORM and OVERFLOW are terminal: stop and destroy the bridge. INVALID and
+   STALE leave it usable; correct the arguments or wait for the new viewport.
    destroy releases its window; stop the engine and drain PRESENTED first. */
 OscarLadybird *oscar_ladybird_open(uint32_t channel, uint32_t width, uint32_t height, OscarLadybirdBytes font);
 void oscar_ladybird_destroy(OscarLadybird *);
@@ -78,6 +91,39 @@ int32_t oscar_ladybird_invalidate_page(OscarLadybird *);
    pixels are reused only after the compositor's matching FrameDone. Stale
    generation/geometry is rejected with STALE. Continue polling while rendering. */
 int32_t oscar_ladybird_frame(OscarLadybird *, uint64_t generation, uint32_t width, uint32_t height, OscarLadybirdBytes rgba);
+/* Page dialogs use native modal child windows. kind: alert=1, confirm=2,
+   prompt=3. IDs are nonzero and unique while pending; strings are copied.
+   poll emits DIALOG exactly once for a user answer. Cancel removes a pending
+   dialog without an answer (e.g. its page closed). At most 32 may be queued. */
+int32_t oscar_ladybird_dialog(OscarLadybird *, uint64_t id, uint32_t kind, OscarLadybirdBytes origin, OscarLadybirdBytes message, OscarLadybirdBytes value);
+int32_t oscar_ladybird_cancel_dialog(OscarLadybird *, uint64_t id);
+/* Answers an alert, confirm or prompt; acceptance reads the current editable value.
+   The normal asynchronous DIALOG event carries the result. */
+int32_t oscar_ladybird_answer_dialog(OscarLadybird *, uint64_t id, bool accepted);
+int32_t oscar_ladybird_prompt_text(OscarLadybird *, uint64_t id, OscarLadybirdBytes value);
+/* A cancelled color/select emits DIALOG with flags=0; accepted answers emit
+   COLOR/SELECT. Choice data is copied, up to 4096 choices and 1MiB of text. */
+int32_t oscar_ladybird_color(OscarLadybird *, uint64_t id, OscarLadybirdBytes origin, uint32_t rgb);
+int32_t oscar_ladybird_select(OscarLadybird *, uint64_t id, OscarLadybirdBytes origin, const OscarLadybirdChoice *, size_t count);
+/* set_picker consumes its explicitly delegated channel, even on error.
+   pick_file is asynchronous; FILE answers are sent by poll. take_picked then
+   transfers the sole owned PROTOCOL_FILE capability, never an ambient path.
+   The picker selects one file; selecting one is valid for a multiple input.
+   Cancelled requests discard any late file capability. */
+int32_t oscar_ladybird_set_picker(OscarLadybird *, uint32_t channel);
+int32_t oscar_ladybird_pick_file(OscarLadybird *, uint64_t id, const OscarLadybirdBytes *extensions, size_t count);
+/* save_file returns the writable selected File through the same FILE/take_picked
+   handshake. name is a suggested basename, never a filesystem path. */
+int32_t oscar_ladybird_save_file(OscarLadybird *, uint64_t id, OscarLadybirdBytes name);
+int64_t oscar_ladybird_take_picked(OscarLadybird *, uint64_t id);
+/* Clipboard reads are asynchronous, bounded to three seconds, and invalidated
+   by focus or active-document changes. The window server enforces user intent. */
+int32_t oscar_ladybird_read_clipboard(OscarLadybird *, uint64_t id);
+int32_t oscar_ladybird_write_clipboard(OscarLadybird *, OscarLadybirdBytes text);
+/* cursor: arrow=0, text=1, hand=2, horizontal resize=3, vertical resize=4.
+   Caret coordinates are in the page viewport, translated by the shell. */
+int32_t oscar_ladybird_cursor(OscarLadybird *, uint32_t cursor);
+int32_t oscar_ladybird_text_state(OscarLadybird *, uint32_t enabled, int32_t x, int32_t y, uint32_t width, uint32_t height);
 #ifdef __cplusplus
 }
 #endif

@@ -109,6 +109,14 @@ mod shown {
         pub fn pump(&mut self) -> Result<Option<Answer>, BackendError> {
             self.0.pump()
         }
+
+        pub fn set_prompt_text(&mut self, text: &str) -> bool {
+            self.0.set_prompt_text(text)
+        }
+
+        pub fn accept_dialog(&self) -> Option<Answer> {
+            self.0.accept_dialog()
+        }
     }
 
     impl<B: Backend> Shown<B> {
@@ -237,6 +245,19 @@ mod shown {
             Ok(Self { ui, kind, cancel })
         }
 
+        /// Replaces the editable value of a script prompt, preserving the pending dialog.
+        pub fn set_prompt_text(&mut self, text: &str) -> bool {
+            let Kind::Dialog { field: Some(field), .. } = &self.kind else { return false; };
+            self.ui.update(*field, |field, cx| field.set_text(cx, text));
+            true
+        }
+
+        /// Script and WebDriver acceptance uses the current field, including edits already made by the user.
+        pub fn accept_dialog(&self) -> Option<Answer> {
+            let Kind::Dialog { field, .. } = &self.kind else { return None; };
+            Some(Answer::Confirm(field.and_then(|field| self.ui.get(field)).map(|field| field.text())))
+        }
+
         /// Runs what has come for the window, without waiting: the answer, once the user gives one. Closing the
         /// window, Escape or Cancel dismisses it.
         pub fn pump(&mut self) -> Result<Option<Answer>, BackendError> {
@@ -361,5 +382,20 @@ mod tests {
         for wrong in ["", "#12345", "#1234567", "#gg0000", "red"] {
             assert_eq!(parse_color(wrong), None, "{wrong}");
         }
+    }
+
+    #[test]
+    fn prompt_replacement_is_submitted_by_the_user() {
+        use oscar_desktop::protocol::{Input, Key, Mods};
+        use oscar_ui::BackendEvent;
+        let mut control = shown(&Prompt::Prompt { message: "Name".into(), value: "first".into() });
+        assert!(control.set_prompt_text("second"));
+        assert_eq!(control.accept_dialog(), Some(Answer::Confirm(Some("second".into()))));
+        assert_eq!(control.pump().unwrap(), None);
+        control.ui.backend_mut().pending.push_back(BackendEvent::Input(Input::press(Key::Enter, Mods::default())));
+        assert_eq!(control.pump().unwrap(), Some(Answer::Confirm(Some("second".into()))));
+        let mut alert = shown(&Prompt::Alert { message: "Message".into() });
+        assert!(!alert.set_prompt_text("unused"));
+        assert_eq!(alert.pump().unwrap(), None);
     }
 }

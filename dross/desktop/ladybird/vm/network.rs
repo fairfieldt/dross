@@ -1,0 +1,190 @@
+//! Private HTTP/TLS fixture using only the delegated native network service.
+use dross_rt::{
+    deadline::{Deadline, Duration},
+    owned::OwnedHandle,
+    protocol::{
+        directory::{Client, ENDPOINT_RIGHTS, Rule},
+        schema::{PROTOCOL_NETWORK, PROTOCOL_RESOLVER},
+    },
+};
+use std::{
+    io::{Read, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
+unsafe extern "C" {
+    fn ladybird_vm_tls_initialize(roots: *mut *const u8, length: *mut usize) -> i32;
+    fn ladybird_vm_tls_serve(
+        stream: *mut std::ffi::c_void,
+        response: *const u8,
+        length: usize,
+    ) -> i32;
+    fn ladybird_vm_tls_finish();
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ladybird_vm_read(
+    stream: *mut std::ffi::c_void,
+    bytes: *mut u8,
+    length: i32,
+) -> i32 {
+    if length <= 0 {
+        return 0;
+    }
+    let stream = unsafe { &mut *stream.cast::<TcpStream>() };
+    stream
+        .read(unsafe { std::slice::from_raw_parts_mut(bytes, length as usize) })
+        .map_or(-1, |n| n as i32)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ladybird_vm_write(
+    stream: *mut std::ffi::c_void,
+    bytes: *const u8,
+    length: i32,
+) -> i32 {
+    if length <= 0 {
+        return 0;
+    }
+    let stream = unsafe { &mut *stream.cast::<TcpStream>() };
+    stream
+        .write(unsafe { std::slice::from_raw_parts(bytes, length as usize) })
+        .map_or(-1, |n| n as i32)
+}
+pub struct Fixture {
+    directory: Client,
+    stop: Arc<AtomicBool>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    accepted: [Arc<AtomicUsize>; 2],
+    ports: [u16; 2],
+    pub roots: Vec<u8>,
+}
+impl Fixture {
+    pub fn new(directory: OwnedHandle, ethernet: OwnedHandle, html: &'static str) -> Self {
+        let ether_raw = ethernet.into_raw();
+        std::thread::spawn(move || {
+            let ether = unsafe { OwnedHandle::from_raw(ether_raw) };
+            loop {
+                match dross_rt::owned::receive(ether.as_handle(), Deadline::FOREVER) {
+                    Ok(message) => assert_eq!(message.handle_count(), 0),
+                    Err(dross_rt::Error::PeerClosed) => break,
+                    Err(error) => panic!("private network adapter: {error:?}"),
+                }
+            }
+        });
+        let mut roots = std::ptr::null();
+        let mut size = 0;
+        assert_eq!(
+            unsafe { ladybird_vm_tls_initialize(&mut roots, &mut size) },
+            0
+        );
+        let roots = unsafe { std::slice::from_raw_parts(roots, size) }.to_vec();
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let mut ports = [0; 2];
+        let mut workers = Vec::new();
+        for index in 0..2 {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            ports[index] = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let stop = stop.clone();
+            let count = accepted[index].clone();
+            workers.push(std::thread::spawn(move || {
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n{html}", html.len());
+                while !stop.load(Ordering::Acquire) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(value) => value,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            continue;
+                        },
+                        Err(error) => panic!("private HTTP accept: {error}"),
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+                    stream.set_write_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+                    if index == 1 {
+                        let result = unsafe { ladybird_vm_tls_serve((&mut stream as *mut TcpStream).cast(), response.as_ptr(), response.len()) };
+                        // Browsers may cancel speculative requests before sending headers.
+                        if result != 0 { continue; }
+                    } else {
+                        let mut request = Vec::new();
+                        loop {
+                            let mut bytes = [0; 1024];
+                            let n = stream.read(&mut bytes).unwrap();
+                            if n == 0 { break; }
+                            request.extend_from_slice(&bytes[..n]);
+                            assert!(request.len() <= 16384);
+                            if request.windows(4).any(|v| v == b"\r\n\r\n") { break; }
+                        }
+                        if request.is_empty() { continue; }
+                        assert!(request.starts_with(b"GET "));
+                        stream.write_all(response.as_bytes()).unwrap();
+                    }
+                    count.fetch_add(1, Ordering::Release);
+                }
+            }));
+        }
+        Self {
+            directory: Client::new(directory),
+            stop,
+            workers,
+            accepted,
+            ports,
+            roots,
+        }
+    }
+    pub fn url(&self, tls: bool) -> String {
+        format!(
+            "{}://fixture.test:{}/page",
+            if tls { "https" } else { "http" },
+            self.ports[usize::from(tls)]
+        )
+    }
+    pub fn browser_resolver(&mut self) -> OwnedHandle {
+        self.directory
+            .connect(
+                "net/resolve",
+                PROTOCOL_RESOLVER,
+                ENDPOINT_RIGHTS,
+                Deadline::from_now(Duration::from_secs(5)),
+            )
+            .unwrap()
+            .endpoint
+    }
+    pub fn browser_services(&mut self) -> OwnedHandle {
+        let rules = ["net/connect", "net/datagram", "net/resolve"]
+            .into_iter()
+            .map(|name| Rule {
+                name: name.into(),
+                protocol: if name == "net/resolve" {
+                    PROTOCOL_RESOLVER
+                } else {
+                    PROTOCOL_NETWORK
+                },
+                rights: ENDPOINT_RIGHTS,
+            })
+            .collect::<Vec<_>>();
+        self.directory
+            .delegate(&rules, Deadline::from_now(Duration::from_secs(5)))
+            .unwrap()
+            .into_endpoint()
+            .unwrap()
+    }
+    pub fn verify_requests(&self, tls: bool) {
+        assert!(
+            self.accepted[usize::from(tls)].load(Ordering::Acquire) > 0,
+            "page must have crossed the real RequestServer network path"
+        );
+    }
+    pub fn finish(mut self) {
+        self.stop.store(true, Ordering::Release);
+        for worker in self.workers.drain(..) {
+            worker.join().unwrap();
+        }
+        unsafe {
+            ladybird_vm_tls_finish();
+        }
+    }
+}

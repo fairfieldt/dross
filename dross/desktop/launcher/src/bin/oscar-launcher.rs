@@ -637,6 +637,29 @@ impl Desktop<'_> {
         };
         for (name, service, protocol) in &entry.services {
             let until = Deadline::from_now(Duration::from_secs(35));
+            if entry.program == "oscar-ladybird" && *service == NETWORK.1 {
+                // The browser delegates a fresh connection to each independently
+                // restartable RequestServer. Its view cannot reach other services.
+                let allowed = [("net/connect", PROTOCOL_NETWORK), ("net/datagram", PROTOCOL_NETWORK),
+                    ("net/resolve", dross_rt::protocol::schema::PROTOCOL_RESOLVER)];
+                let rules: Vec<_> = broker.list(until).map_err(|_| Error::NoResources)?.into_iter()
+                    .filter(|rule| allowed.iter().any(|(path, protocol)| rule.name == *path && rule.protocol == *protocol))
+                    .collect();
+                if !rules.is_empty() {
+                    let view = broker.delegate(&rules, until).map_err(|_| Error::NoResources)?
+                        .into_endpoint().ok_or(Error::NoResources)?;
+                    boot = boot.handle("services", view.into_raw());
+                }
+                // Original RequestControlClient resolves names in the browser,
+                // while the network workers own their separate connections.
+                if !self.b.handles.iter().any(|(n, _)| n == &format!("grant/{}/resolver", entry.program)) {
+                    match broker.connect(RESOLVE.1, RESOLVE.2, ENDPOINT_RIGHTS, until) {
+                        Ok(resolver) => boot = boot.handle(RESOLVE.0, resolver.endpoint.into_raw()),
+                        Err(error) => println!("launcher: {}: {error:?}", RESOLVE.1),
+                    }
+                }
+                continue;
+            }
             // settingsd and resourced restart under the programs that use them: those get a view of the one service
             // alone, through which they connect again, as the tray does through its own.
             if *service == SETTINGS.1 || *service == RESOURCES.1 {
@@ -1081,6 +1104,12 @@ impl Desktop<'_> {
             }
             break;
         }
+        if entry.program == "oscar-ladybird" && self.named.iter().any(|(process, name)|
+            name == &entry.program && sys::process_wait(*process, 0).is_err()) {
+            // The first instance may still be opening its window. Keep its
+            // profile exclusive during that interval as well as after activation.
+            return Err(Error::Busy);
+        }
         let provider = self.graphics_provider(&entry.program)?;
         if entry.program == "oscar-browser-window" {
             return self.start_browser(entry.picker, provider);
@@ -1260,20 +1289,21 @@ impl Desktop<'_> {
         }
     }
 
-    fn browser_profile(&mut self) -> Result<Option<OwnedHandle>, Error> {
+    fn browser_profile(&mut self, program: &str) -> Result<Option<OwnedHandle>, Error> {
         let Some(broker) = self.services.as_mut() else { return Ok(None) };
         let until = Deadline::from_now(Duration::from_secs(10));
         let profile = broker.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until)
             .map_err(|error| format!("{error:?}"))
             .and_then(|connection| Directory::new(connection.endpoint).map_err(|error| format!("{error:?}")))
             .and_then(|mut root| {
-                for directory in [".apps", ".apps/oscar-browser-window"] {
+                let path = format!(".apps/{program}");
+                for directory in [".apps", path.as_str()] {
                     match root.create_directory(directory, until) {
                         Ok(()) | Err(FileError::Exists) => {}
                         Err(error) => return Err(format!("{directory}: {error:?}")),
                     }
                 }
-                root.open_directory_endpoint(".apps/oscar-browser-window", true, until)
+                root.open_directory_endpoint(&path, true, until)
                     .map_err(|error| format!("{error:?}"))
             });
         match profile {
@@ -1290,12 +1320,56 @@ impl Desktop<'_> {
 
     /// File `name` from the resource service, as a read-only memory.
     fn resource(&mut self, name: &str) -> Option<OwnedHandle> {
+        self.resource_with_length(name).map(|(memory, _)| memory)
+    }
+
+    fn resource_with_length(&mut self, name: &str) -> Option<(OwnedHandle, u64)> {
         if self.resources.is_none() {
             let view = view(self.services.as_mut()?, RESOURCES.1, RESOURCES.2, Deadline::from_now(Duration::from_secs(10)))?;
             self.resources = Some(oscar_resources::client::Resources::from_view(view));
         }
         // SAFETY: a memory handle the service gave this launcher alone.
-        self.resources.as_mut()?.memory(name).map(|(memory, _)| unsafe { OwnedHandle::from_raw(memory) })
+        self.resources.as_mut()?.memory(name).map(|(memory, length)| (unsafe { OwnedHandle::from_raw(memory) }, length))
+    }
+
+    fn ladybird_grants(&mut self, mut boot: Builder, owners: &mut Vec<OwnedHandle>) -> Result<Builder, Error> {
+        for (program, grant) in [
+            ("oscar-ladybird-compositor", "ladybird-compositor-image"),
+            ("oscar-ladybird-request-server", "ladybird-request-server-image"),
+            ("oscar-ladybird-image-decoder", "ladybird-image-decoder-image"),
+            ("oscar-ladybird-web-content", "ladybird-web-content-image"),
+            ("oscar-ladybird-media-server", "ladybird-media-server-image"),
+            ("oscar-ladybird-audio-server", "ladybird-audio-server-image"),
+            ("oscar-ladybird-video-decoder", "ladybird-video-decoder-image"),
+            ("oscar-ladybird-web-rtc", "ladybird-web-rtc-image"),
+        ] {
+            let shipped: Option<OwnedHandle> = self.shipped(program).map(|memory| unsafe { OwnedHandle::from_raw(memory) });
+            let image = shipped.as_ref().map(|memory| memory.as_handle().as_raw())
+                .or_else(|| self.module(program)).ok_or(Error::NotFound)?;
+            let image: OwnedHandle = unsafe { OwnedHandle::from_raw(sys::dup(image,
+                rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE)?) };
+            boot = boot.handle(grant, image.as_handle().as_raw());
+            owners.push(image);
+        }
+        for (name, grant) in [("ladybird/resources", "ladybird-resources"),
+            (oscar_resources::CA_ROOTS, "ladybird-ca-roots"), ("fonts/NotoSans-Regular.ttf", "ladybird-ui-font")] {
+            let (memory, length) = self.resource_with_length(name).ok_or(Error::NotFound)?;
+            boot = boot.handle(grant, memory.as_handle().as_raw()).value(&format!("{grant}-size"), &format!("{length}"));
+            owners.push(memory);
+        }
+        let profile = self.browser_profile("oscar-ladybird")?.ok_or(Error::NotFound)?;
+        boot = boot.handle("files", profile.as_handle().as_raw());
+        owners.push(profile);
+        if let Some(url) = self.open_argument.clone() {
+            let selected = oscar_launcher::browser_launch::local_file(&url).map_err(|_| Error::InvalidArgs)?;
+            if let Some(path) = selected {
+                let file = self.open_picked(&path, oscar_file_chooser::OPEN).ok_or(Error::NotFound)?;
+                boot = boot.handle("ladybird-open-file", file.as_handle().as_raw()).value("ladybird-open-url", &url);
+                owners.push(file);
+            }
+            boot = boot.value("arg", &url);
+        }
+        Ok(boot)
     }
 
     fn start_browser(&mut self, picker: bool, provider: Provider) -> Result<(), Error> {
@@ -1428,7 +1502,7 @@ impl Desktop<'_> {
         }
         // Its profile: a directory of its own within the user's files, never the files themselves.
         // Without a files service (no disk) it keeps its data in memory.
-        if let Some(profile) = self.browser_profile()? {
+        if let Some(profile) = self.browser_profile("oscar-browser-window")? {
             boot = boot.handle("files", profile.as_handle().as_raw());
             owners.push(profile);
         }
@@ -1509,6 +1583,9 @@ impl Desktop<'_> {
             return Ok(());
         }
         let mut boot = self.connect(entry, boot)?;
+        if program == "oscar-ladybird" {
+            boot = self.ladybird_grants(boot, &mut owners)?;
+        }
         if let Some(directory) = entry.folder.as_deref().and_then(|name| self.user_folder(name)) {
             boot = boot.handle("files", directory.as_handle().as_raw());
             owners.push(directory);

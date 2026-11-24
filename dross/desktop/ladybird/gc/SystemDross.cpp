@@ -90,6 +90,7 @@ int ladybird_dross_path_stat(int, unsigned char const*, size_t, int,
 int ladybird_dross_file_op(int, unsigned, uint64_t);
 int ladybird_dross_path_op(unsigned, unsigned char const*, size_t,
     unsigned char const*, size_t);
+int ladybird_dross_directory_create(unsigned char const*, size_t, unsigned);
 }
 namespace Core::System {
 static ErrorOr<void> result(int status)
@@ -255,10 +256,8 @@ static ErrorOr<void> path_op(unsigned operation, StringView name,
 }
 ErrorOr<void> mkdir(StringView path, mode_t mode)
 {
-    // The delegated Directory protocol currently creates directories at 0755.
-    if ((mode & 0777) != 0755)
-        return Error::from_errno(ENOTSUP);
-    return path_op(0, path);
+    return result(ladybird_dross_directory_create(
+        reinterpret_cast<unsigned char const*>(path.characters_without_null_termination()), path.length(), mode));
 }
 ErrorOr<void> unlink(StringView path) { return path_op(1, path); }
 ErrorOr<void> rmdir(StringView path) { return path_op(2, path); }

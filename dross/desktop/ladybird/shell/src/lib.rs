@@ -74,6 +74,18 @@ pub struct EngineTab {
     pub url: Bytes,
     pub flags: u32,
 }
+#[repr(C)]
+pub struct EngineChoice {
+    pub id: u32,
+    pub flags: u32,
+    pub label: Bytes,
+    pub group: Bytes,
+}
+const _: () = {
+    assert!(std::mem::size_of::<EngineChoice>() == 40);
+    assert!(std::mem::offset_of!(EngineChoice, label) == 8);
+    assert!(std::mem::offset_of!(EngineChoice, group) == 24);
+};
 struct OwnedEvent {
     event: EngineEvent,
     text: String,

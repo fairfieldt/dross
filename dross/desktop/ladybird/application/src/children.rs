@@ -27,6 +27,7 @@ struct Children {
     services: Option<directory::Client>,
     audio: Option<directory::Client>,
     microphone: Option<OwnedHandle>,
+    microphone_process: Option<u64>,
     webdriver: Option<OwnedHandle>,
     bundle: Option<Memory>,
     ca_roots: Option<Memory>,
@@ -69,6 +70,7 @@ pub fn install(boot: &mut Bootstrap) -> Result<(), Error> {
             services: take(boot, "services").map(directory::Client::new),
             audio: take(boot, "audio-view").map(directory::Client::new),
             microphone: take(boot, "microphone"),
+            microphone_process: None,
             webdriver: take(boot, "ladybird-webdriver"),
             bundle: take(boot, "ladybird-resources")
                 .map(|handle| handle.try_into_memory().map_err(|error| error.error))
@@ -185,6 +187,28 @@ impl Children {
                 .map_err(|_| Error::AccessDenied)?;
             grant(&mut bootstrap, "files", resources)?;
         }
+        if kind == REQUEST_SERVER && self.bundle.is_some() && dross_host::has_files() {
+            let disabled = arguments.contains(&"--http-disk-cache-mode=disabled")
+                || arguments.windows(2).any(|pair| pair == ["--http-disk-cache-mode", "disabled"]);
+            let requested = arguments.iter().find_map(|argument| argument.strip_prefix("--cache-path="))
+                .or_else(|| arguments.windows(2).find(|pair| pair[0] == "--cache-path").map(|pair| pair[1]));
+            if !disabled && let Some(requested) = requested {
+                // LibWebView names paths within its private profile. Delegate
+                // just this cache subtree, retaining its original disk location.
+                let relative = requested.trim_start_matches('/');
+                if !(relative == "cache" || relative.starts_with("cache/"))
+                    || relative.split('/').any(|part| part.is_empty() || matches!(part, "." | ".."))
+                {
+                    return Err(Error::AccessDenied);
+                }
+                std::fs::create_dir_all(format!("/{relative}/tmp")).map_err(|_| Error::Io)?;
+                let deadline = Deadline::from_now(Duration::from_secs(5));
+                let mut files = dross_host::files(deadline).map_err(|_| Error::AccessDenied)?;
+                let cache = files.open_directory_endpoint(relative, true, deadline).map_err(|_| Error::AccessDenied)?;
+                grant(&mut bootstrap, "files", cache)?;
+                bootstrap.try_extend_bytes(b"ladybird-cache-root /\n")?;
+            }
+        }
         if matches!(kind, REQUEST_SERVER | WEB_RTC)
             && let Some(services) = self.services.as_mut()
         {
@@ -222,6 +246,7 @@ impl Children {
                 .ok_or(Error::BadHandle)?;
             grant(&mut bootstrap, "audio-view", endpoint)?;
         }
+        let transfers_microphone = kind == AUDIO_SERVER && self.microphone.is_some();
         if kind == AUDIO_SERVER && let Some(microphone) = self.microphone.take() {
             // Transfer only an already authorized input endpoint. A terminated
             // capture worker must obtain a new grant before recording again.
@@ -231,6 +256,9 @@ impl Children {
             .map_err(|failure| failure.error)?;
         self.next = next;
         self.processes.insert(id, process);
+        if transfers_microphone {
+            self.microphone_process = Some(id);
+        }
         Ok((id, local))
     }
 
@@ -251,6 +279,20 @@ impl Children {
         self.processes.remove(&id);
         Ok(())
     }
+}
+
+/// Authority stays available while held here or by the live capture worker.
+/// Restarting that worker cannot silently reacquire a microphone endpoint.
+#[unsafe(no_mangle)]
+pub extern "C" fn ladybird_has_microphone_authority() -> i32 {
+    CHILDREN.with(|state| {
+        let state = state.borrow();
+        let Some(children) = state.as_ref() else { return 0 };
+        i32::from(children.microphone.is_some() || children.microphone_process
+            .and_then(|id| children.processes.get(&id))
+            .is_some_and(|process| matches!(process.wait_until(Deadline::IMMEDIATE),
+                Err(Error::TimedOut | Error::ShouldWait))))
+    })
 }
 
 /// An explicitly delegated WebDriver channel; ordinary browser launches have none.

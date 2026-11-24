@@ -2,12 +2,17 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../..");
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    let gc = root.join("target").join(match arch.as_str() {
-        "x86_64" => "gc-network-current-x86",
-        "aarch64" => "gc-current-aarch64",
-        "riscv64" => "gc-current-riscv64",
-        _ => panic!("architecture"),
-    });
+    let gc = env::var_os("LADYBIRD_GC_BUILD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            root.join("target").join(match arch.as_str() {
+                "x86_64" => "gc",
+                "aarch64" => "gc-arm",
+                "riscv64" => "gc-rv",
+                _ => panic!("architecture"),
+            })
+        });
+    println!("cargo:rerun-if-env-changed=LADYBIRD_GC_BUILD");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     assert!(
         Command::new("python3")

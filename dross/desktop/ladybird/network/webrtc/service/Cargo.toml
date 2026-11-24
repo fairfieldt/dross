@@ -19,5 +19,7 @@ mio = { path = "../../../target/webrtc-deps/mio-1.2.4" }
 tokio = { path = "../../../target/webrtc-deps/tokio-1.54.1" }
 socket2 = { path = "../../../target/webrtc-deps/socket2-0.6.5" }
 webrtc-mdns = { path = "../../../target/webrtc-deps/webrtc-mdns-0.17.3" }
+webrtc-util = { path = "../../../target/webrtc-deps/webrtc-util-0.17.3" }
+ring = { path = "../../../target/webrtc-deps/ring-0.17.14" }
 [profile.release]
 panic = "abort"

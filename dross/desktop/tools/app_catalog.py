@@ -452,6 +452,11 @@ class Recipe:
     output: Path
 
 
+LADYBIRD_PROGRAMS = ('oscar-ladybird', *('oscar-ladybird-' + name for name in (
+    'compositor', 'request-server', 'image-decoder', 'web-content',
+    'media-server', 'audio-server', 'video-decoder', 'web-rtc')))
+
+
 def recipe(program, arch):
     """How `program` is built for `arch`, and where it lands. None for a program supplied as a build input."""
     cargo = ['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release']
@@ -477,6 +482,12 @@ def recipe(program, arch):
                       DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/oscar-quake')
     if program == 'oscar-browser-window':
         return None
+    if program in LADYBIRD_PROGRAMS:
+        # One native build produces the browser and its independently restartable
+        # helpers. Shared recipes are deduplicated by build() and verified by the
+        # source/output cache when ship.py requests individual helper programs.
+        return Recipe([sys.executable, 'desktop/ladybird/build.py', '--arch', arch], {},
+                      DESKTOP / f'ladybird/target/runtime-js/cargo/{arch}-unknown-dross/release/{program}')
     if program == 'oscar-gpuhang':
         # A native GPU program, built as the compositor is, for the platform's driver module.
         return Recipe([sys.executable, 'toolchain/build.py', '--arch', arch, str(DESKTOP / 'gpu/Cargo.toml'), '--bin', program], {},

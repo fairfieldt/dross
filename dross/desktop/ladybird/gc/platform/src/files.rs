@@ -490,6 +490,19 @@ extern "C" fn ladybird_dross_file_op(fd: i32, operation: u32, value: u64) -> i32
     .unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn ladybird_dross_directory_create(name: *const u8, length: usize, permissions: u32) -> i32 {
+    (|| {
+        if permissions & !0o777 != 0 { return Err(22); }
+        let path = unsafe { path(name, length) }?;
+        let permissions = permissions & !CREATION_MASK.load(Ordering::Relaxed);
+        with_directory(ROOT, path, |dir, name| {
+            dir.create_directory_with_permissions(name, permissions, deadline()).map_err(error)
+        })?;
+        Ok(0)
+    })().unwrap_or_else(|e: i32| -e)
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn ladybird_dross_path_op(
     operation: u32,
     name: *const u8,

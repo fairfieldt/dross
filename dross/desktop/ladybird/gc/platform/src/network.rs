@@ -264,7 +264,7 @@ pub unsafe extern "C" fn ladybird_dross_socket_connect(
         }
         Ok(id)
     })();
-    result.unwrap_or_else(|e:i32| -e)
+    result.unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ladybird_dross_socket_close(id: i32) -> i32 {
@@ -299,7 +299,7 @@ pub extern "C" fn ladybird_dross_socket_wait(id: i32, write: bool, timeout_ms: i
     get(id)
         .and_then(|s| s.wait(write, deadline))
         .map(i32::from)
-        .unwrap_or_else(|e:i32| -e)
+        .unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ladybird_dross_socket_blocking(id: i32, blocking: bool) -> i32 {
@@ -308,7 +308,7 @@ pub extern "C" fn ladybird_dross_socket_blocking(id: i32, blocking: bool) -> i32
             s.nonblocking.store(!blocking, Ordering::Relaxed);
             0
         })
-        .unwrap_or_else(|e:i32| -e)
+        .unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ladybird_dross_socket_timeout(id: i32, nanoseconds: u64, write: bool) -> i32 {
@@ -322,7 +322,7 @@ pub extern "C" fn ladybird_dross_socket_timeout(id: i32, nanoseconds: u64, write
             .store(nanoseconds, Ordering::Relaxed);
             0
         })
-        .unwrap_or_else(|e:i32| -e)
+        .unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ladybird_dross_socket_type(id: i32) -> i32 {
@@ -336,7 +336,7 @@ pub extern "C" fn ladybird_dross_socket_type(id: i32) -> i32 {
             | Stream::Listener(_) => 1,
             Stream::Wake(_) => 3,
         })
-        .unwrap_or_else(|e:i32| -e)
+        .unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ladybird_dross_socket_read(
@@ -470,7 +470,7 @@ pub unsafe extern "C" fn ladybird_dross_resolve(
         }
         if count == 0 { Err(2) } else { Ok(0) }
     })()
-    .unwrap_or_else(|e:i32| -e)
+    .unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ladybird_dross_ipv6_reachable() -> bool {
@@ -500,7 +500,7 @@ pub extern "C" fn ladybird_dross_socket_create(family: u16, datagram: bool) -> i
     if ![4, 6].contains(&family) {
         return -97;
     }
-    insert(Stream::Pending { family, datagram }, true).unwrap_or_else(|e:i32| -e)
+    insert(Stream::Pending { family, datagram }, true).unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ladybird_dross_socket_start(id: i32, address: *const Address) -> i32 {
@@ -545,7 +545,7 @@ pub unsafe extern "C" fn ladybird_dross_socket_start(id: i32, address: *const Ad
             Ok(-115)
         }
     })()
-    .unwrap_or_else(|e:i32| -e)
+    .unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ladybird_dross_socket_bind(id: i32, address: *const Address) -> i32 {
@@ -570,7 +570,8 @@ pub unsafe extern "C" fn ladybird_dross_socket_bind(id: i32, address: *const Add
                 family,
                 datagram: false,
             } if (*family == 4) == address.is_ipv4() => {
-                let s = std::net::TcpListener::bind(address).map_err(errno)?;
+                let reuse = socket.options.lock().unwrap().get(&8).copied().unwrap_or(0) != 0;
+                let s = <std::net::TcpListener as std::os::dross::net::TcpListenerExt>::bind_with_reuse(&address, reuse).map_err(errno)?;
                 s.set_nonblocking(true).map_err(errno)?;
                 *guard = Stream::Listener(s);
                 Ok(0)
@@ -590,25 +591,42 @@ pub extern "C" fn ladybird_dross_socket_listen(id: i32) -> i32 {
                 Err(22)
             }
         })
-        .unwrap_or_else(|e:i32| -e)
+        .unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ladybird_dross_socket_accept(id: i32, address: *mut Address) -> i32 {
     (|| {
         let socket = get(id)?;
-        let guard = socket.stream.lock().unwrap();
-        let Stream::Listener(listener) = &*guard else {
-            return Err(22);
-        };
-        let (stream, peer) = listener.accept().map_err(errno)?;
-        stream.set_nonblocking(true).map_err(errno)?;
-        let id = insert(Stream::Tcp(stream), true)?;
-        if !address.is_null() {
-            unsafe { *address = Address::encode(peer) }
-        };
-        Ok(id)
+        loop {
+            let result = {
+                let guard = socket.stream.lock().unwrap();
+                let Stream::Listener(listener) = &*guard else {
+                    return Err(22);
+                };
+                listener.accept()
+            };
+            match result {
+                Ok((stream, peer)) => {
+                    stream.set_nonblocking(true).map_err(errno)?;
+                    let id = insert(Stream::Tcp(stream), true)?;
+                    if !address.is_null() {
+                        unsafe { *address = Address::encode(peer) };
+                    }
+                    return Ok(id);
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && !socket.nonblocking.load(Ordering::Relaxed) =>
+                {
+                    if !socket.wait(false, socket.deadline(false))? {
+                        return Err(110);
+                    }
+                }
+                Err(error) => return Err(errno(error)),
+            }
+        }
     })()
-    .unwrap_or_else(|e:i32| -e)
+    .unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ladybird_dross_socket_address(
@@ -643,7 +661,7 @@ pub unsafe extern "C" fn ladybird_dross_socket_address(
         unsafe { *address = Address::encode(result) };
         Ok(0)
     })()
-    .unwrap_or_else(|e:i32| -e)
+    .unwrap_or_else(|e: i32| -e)
 }
 fn set_tcp_option(s: &TcpStream, option: i32, value: u32) -> Result<(), i32> {
     let seconds = std::time::Duration::from_secs(value.into());
@@ -667,7 +685,7 @@ pub extern "C" fn ladybird_dross_socket_option(id: i32, option: i32, value: u32)
             Stream::Tcp(s) => set_tcp_option(s, option, value)?,
             Stream::Pending {
                 datagram: false, ..
-            } if (1..=6).contains(&option) => {}
+            } if (1..=6).contains(&option) || (option == 8 && value <= 1) => {}
             Stream::Udp(s) => match option {
                 6 => s.set_ttl(value).map_err(errno)?,
                 7 => s.set_broadcast(value != 0).map_err(errno)?,
@@ -678,7 +696,7 @@ pub extern "C" fn ladybird_dross_socket_option(id: i32, option: i32, value: u32)
         socket.options.lock().unwrap().insert(option, value);
         Ok(0)
     })()
-    .unwrap_or_else(|e:i32| -e)
+    .unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ladybird_dross_socket_error(id: i32) -> i32 {
@@ -694,7 +712,7 @@ pub extern "C" fn ladybird_dross_socket_error(id: i32) -> i32 {
         .map_err(errno)?;
         Ok(error.map(errno).unwrap_or(0))
     })()
-    .unwrap_or_else(|e:i32| -e)
+    .unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ladybird_dross_socket_shutdown(id: i32, how: i32) -> i32 {
@@ -713,7 +731,7 @@ pub extern "C" fn ladybird_dross_socket_shutdown(id: i32, how: i32) -> i32 {
         .map_err(errno)?;
         Ok(0)
     })()
-    .unwrap_or_else(|e:i32| -e)
+    .unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ladybird_dross_socket_receive_from(
@@ -792,7 +810,7 @@ pub extern "C" fn ladybird_dross_socket_wake_create() -> i32 {
         let (read, write) = sys::channel_create().map_err(super::errno)?;
         insert(Stream::Wake(Wake { read, write }), true)
     })()
-    .unwrap_or_else(|e:i32| -e)
+    .unwrap_or_else(|e: i32| -e)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ladybird_dross_socket_wake(id: i32, consume: bool) -> i32 {
@@ -822,7 +840,7 @@ pub extern "C" fn ladybird_dross_socket_wake(id: i32, consume: bool) -> i32 {
         }
         Ok(0)
     })()
-    .unwrap_or_else(|e:i32| -e)
+    .unwrap_or_else(|e: i32| -e)
 }
 #[repr(C)]
 pub struct Poll {
@@ -941,5 +959,5 @@ pub unsafe extern "C" fn ladybird_dross_socket_poll(
         let _ = sys::close(queue);
         result
     })()
-    .unwrap_or_else(|e:i32| -e)
+    .unwrap_or_else(|e: i32| -e)
 }

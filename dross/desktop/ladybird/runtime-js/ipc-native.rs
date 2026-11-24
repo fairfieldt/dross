@@ -169,6 +169,11 @@ impl TransportNative {
         Ok(Self { shared, lifecycle: Mutex::new(()), sender: Mutex::new(Some(sender)), receiver: Mutex::new(Some(receiver)) })
     }
     pub fn is_open(&self) -> bool { !self.shared.cancelled() && !self.shared.eof.load(Ordering::Acquire) && !self.shared.send_failed.load(Ordering::Acquire) }
+    /// Pending complete messages plus the message currently entering the kernel queue.
+    pub fn pending_message_count(&self) -> usize {
+        let queue = lock(&self.shared.send);
+        queue.messages.len() + usize::from(queue.active)
+    }
     pub fn incoming_eof(&self) -> bool {
         let queue = lock(&self.shared.received);
         self.shared.eof.load(Ordering::Acquire) && queue.messages.is_empty()

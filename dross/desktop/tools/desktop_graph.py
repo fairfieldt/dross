@@ -80,14 +80,15 @@ PROGRAMS_PACK = 'launcher-programs.pack'
 PACK_WORDS = f'@module/{PROGRAMS_PACK}=programs-pack'
 FONTS_PACK = 'usr/share/fonts/fonts.pack'
 FONTS_GRANT = f'@/{FONTS_PACK}=fonts-pack'
-# The resource service's files besides the fonts (oscar_resources): the one bundle of CA roots and Scrawl's word list,
+# The resource service's files besides the fonts (oscar_resources): CA roots, Scrawl's word list and Ladybird's data,
 # as one pack in the root, or a module where there is no root (the phones).
 RESOURCES_PACK = 'usr/share/dross/resources.pack'
 # Linux programs' name servers: unixd makes this file from netd's DNS server (a lease's) each time it is read, as
 # systemd-resolved keeps the file /etc/resolv.conf links to. tailscaled renames its own file over the link.
 RESOLV_CONF = ('etc/resolv.conf', '/proc/net/resolv.conf')
 RESOURCES_GRANT = f'@/{RESOURCES_PACK}=pack'
-RESOURCES = {'ca/roots.pem': 'desktop/resources/ca/roots.pem', 'words/en.txt': 'desktop/scrawl/data/en-words.txt'}
+RESOURCES = {'ca/roots.pem': 'desktop/resources/ca/roots.pem', 'words/en.txt': 'desktop/scrawl/data/en-words.txt',
+             'ladybird/resources': 'desktop/ladybird/target/resources/ladybird-resources'}
 
 
 
@@ -177,6 +178,10 @@ def user_data(name, inputs=()):
 
 def resources_pack():
     """The resource service's files (RESOURCES) as one pack, for RESOURCES_PACK."""
+    # Verify the pinned upstream and rebuild the deterministic bundle before
+    # packaging, including when the browser programs come from the data disk.
+    subprocess.run([sys.executable, str(app_catalog.DESKTOP / 'ladybird/resources/pack.py')],
+                   cwd=app_catalog.DROSS, check=True, stdout=subprocess.DEVNULL)
     return pack({name: (app_catalog.DROSS / path).read_bytes() for name, path in RESOURCES.items()})
 
 

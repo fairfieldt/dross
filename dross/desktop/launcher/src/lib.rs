@@ -5,6 +5,7 @@
 extern crate alloc;
 
 pub mod routing;
+pub mod browser_launch;
 
 use alloc::{string::String, vec::Vec};
 use oscar_text::TextLayout;

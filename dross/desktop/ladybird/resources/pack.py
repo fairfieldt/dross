@@ -10,12 +10,23 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def pack(source, destination):
-    entries = [source, *sorted(source.rglob('*'))]
+    entries = {'' if path == source else path.relative_to(source).as_posix(): path
+               for path in [source, *sorted(source.rglob('*'))]}
+    # Upstream's test fonts lack the monospace family required by the normal
+    # browser. Supply the same fonts and licenses as the Oscar desktop.
+    fonts = ROOT.parent / 'fonts'
+    for path in sorted(fonts.iterdir()):
+        if path.suffix not in ('.ttf', '.otf', '.txt'):
+            continue
+        name = 'fonts/' + path.name
+        if name in entries:
+            raise ValueError(f'duplicate resource: {name}')
+        entries[name] = path
     data = bytearray(b'LBR1' + struct.pack('<I', len(entries)))
-    for path in entries:
+    for name, path in sorted(entries.items()):
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
             raise ValueError(f'resource is not a regular file or directory: {path}')
-        name = b'' if path == source else path.relative_to(source).as_posix().encode('utf-8')
+        name = name.encode('utf-8')
         content = b'' if path.is_dir() else path.read_bytes()
         data += struct.pack('<IIQ', len(name), int(path.is_dir()), len(content)) + name + content
     destination.parent.mkdir(parents=True, exist_ok=True)

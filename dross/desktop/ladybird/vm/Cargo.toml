@@ -8,5 +8,6 @@ license = "MIT"
 dross-host = { path = "../../../toolchain/host" }
 dross-rt = { path = "../../../user/rt", default-features = false }
 oscar-desktop = { path = "../../core" }
+dross-c-runtime = { path = "../../../toolchain/c-runtime" }
 [profile.release]
 panic = "abort"

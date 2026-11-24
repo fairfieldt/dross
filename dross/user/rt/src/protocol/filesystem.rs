@@ -360,6 +360,14 @@ impl Directory {
         .map(|_| ())
     }
 
+    /// Creates with these permission bits atomically, relative to this grant.
+    /// The caller applies its process creation mask before making the request.
+    pub fn create_directory_with_permissions(&mut self, path: &str, permissions: u32, deadline: Deadline) -> Result<(), FileError> {
+        if permissions & !0o777 != 0 { return Err(FileError::Invalid); }
+        self.call(super::schema::FILES_CREATE_DIRECTORY_MODE,
+            &[&permissions.to_le_bytes(), path.as_bytes()], deadline).map(|_| ())
+    }
+
     /// Removes a file or an empty directory.
     pub fn remove(&mut self, path: &str, deadline: Deadline) -> Result<(), FileError> {
         self.call(directory_ops::REMOVE, &[path.as_bytes()], deadline)

@@ -18,6 +18,7 @@ oscar-intl = { path = "../../intl" }
 [target.'cfg(target_os = "dross")'.dependencies]
 dross-rt = { path = "../../../user/rt", default-features = false }
 oscar-desktop-native = { path = "../../native" }
+oscar-file-chooser = { path = "../../file-chooser", features = ["client"] }
 
 [profile.release]
 panic = "abort"

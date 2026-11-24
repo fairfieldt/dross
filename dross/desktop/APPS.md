@@ -57,7 +57,7 @@ gives the app that one file, open for reading, or for writing when saving. The a
 
 Files every app shares read-only come from the resource service, `oscar-resourced`, which init runs on every platform:
 the fonts, the one bundle of CA roots (`resources/ca/roots.pem`, Mozilla's, refreshed with `resources/ca/update.py`) and
-Scrawl's word list. An app reaches it as `resources`; each file is one read-only memory, so every app maps the same
+Scrawl's word list, and Ladybird's bundled resources. An app reaches it as `resources`; each file is one read-only memory, so every app maps the same
 pages. A restarted service is found again through the app's view of it.
 
 These still read data another way, under `[transitional]` in the catalog. The list may only shrink:
@@ -122,6 +122,7 @@ root and Linux programs, the browser and Python are on its disk (the catalog's `
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | linux | linux |
 | Quake (`oscar-quake`) | native | native | no | no | no | native | no |
 | Browser (`oscar-browser-window`) | native | native | native | native | native | native | native |
+| Ladybird (`oscar-ladybird`) | native | native | native | native | native | native | native |
 | Tray (`oscar-tray`) | native | native | no | native | native | native | native |
 | Resource service (`oscar-resourced`) | native | native | native | native | native | native | native |
 | File chooser (`oscar-file-chooser`) | native | native | native | native | native | native | native |

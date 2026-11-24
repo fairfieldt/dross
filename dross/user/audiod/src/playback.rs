@@ -310,6 +310,42 @@ mod system {
     }
 
     impl Playback<Channels> {
+        /// Open a real stream without submitting samples. False means a bounded
+        /// provider restart is still in progress; retry without inventing audio.
+        pub fn connect(&mut self) -> Result<bool, Error> {
+            if self.connected() { Ok(true) } else { self.reopen() }
+        }
+
+        /// Discard queued samples by closing this private stream. A subsequent
+        /// write opens a fresh stream through the retained delegated factory.
+        pub fn discard_queued(&mut self) {
+            self.stream = None;
+            self.pending = None;
+            self.gap = None;
+        }
+
+        /// Read the provider's queue, used to finish an exact drain before
+        /// suspending. A disappeared provider has no surviving queued samples.
+        pub fn queued_frames(&mut self) -> Result<u32, Error> {
+            let id = self.id();
+            let Some(stream) = &self.stream else { return Ok(0) };
+            let channel = stream.as_handle().as_raw();
+            let deadline = sys::clock().saturating_add(WRITE_WAIT);
+            let result = (|| {
+                sys::channel_write(channel, &Request { op: st::STREAM_STATUS, id, deadline, value: 0, flag: 0 }.encode(), &[])?;
+                let reply = answer(channel, id, deadline.saturating_add(100_000_000))?;
+                let bytes = reply.bytes();
+                if bytes.len() < 20 || reply.handles_len() != 0 { return Err(Error::InvalidArgs); }
+                let status = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                if status != 0 { return Err(Error::from_status(status as i64).unwrap_or(Error::InvalidArgs)); }
+                Ok(u32::from_le_bytes(bytes[16..20].try_into().unwrap()))
+            })();
+            match result {
+                Err(error) if refused(error) => { self.lose(error); Ok(0) }
+                result => result,
+            }
+        }
+
         /// A playback through the `audio-view` `view`, with the default bound. For a program that keeps the raw
         /// handle until the thread that plays takes it.
         ///

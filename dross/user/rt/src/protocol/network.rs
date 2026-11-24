@@ -171,6 +171,7 @@ pub enum Operation<'a> {
         rights: u32,
         stream_rights: u32,
         backlog: u32,
+        reuse_address: bool,
     },
     Accept {
         rights: u32,
@@ -187,6 +188,7 @@ pub enum Operation<'a> {
     ShutdownSend,
     ShutdownReceive,
     Abort,
+    CloseListener,
     TakeError,
     GetOption {
         option: u32,
@@ -241,7 +243,7 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
             valid_rights(rights, stream_rights::ALL)?;
             Operation::Connect { remote, rights }
         }
-        (PROTOCOL_NETWORK, NETWORK_LISTEN) if b.len() == 40 && get32(b, 36) == 0 => {
+        (PROTOCOL_NETWORK, NETWORK_LISTEN) if b.len() == 40 && get32(b, 36) <= 1 => {
             let local = Endpoint::decode(&b[..24])?;
             let rights = get32(b, 24);
             let sr = get32(b, 28);
@@ -256,6 +258,7 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
                 rights,
                 stream_rights: sr,
                 backlog,
+                reuse_address: get32(b, 36) == 1,
             }
         }
         (PROTOCOL_TCP_LISTENER, TCP_LISTENER_ACCEPT) if b.len() == 8 && get32(b, 4) == 0 => {
@@ -288,6 +291,7 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
             Operation::ShutdownReceive
         }
         (PROTOCOL_TCP_STREAM, TCP_STREAM_ABORT) if b.is_empty() => Operation::Abort,
+        (PROTOCOL_TCP_LISTENER, TCP_LISTENER_CLOSE) if b.is_empty() => Operation::CloseListener,
         (PROTOCOL_TCP_STREAM, TCP_STREAM_TAKE_ERROR)
         | (PROTOCOL_TCP_LISTENER, TCP_LISTENER_TAKE_ERROR)
             if b.is_empty() =>
@@ -1033,6 +1037,13 @@ impl Network {
         backlog: u32,
         deadline: Deadline,
     ) -> Result<TcpListener, NetworkError> {
+        self.listen_tcp_with_reuse(local, rights, accepted_rights, backlog, false, deadline)
+    }
+    /// Bind a listener with explicit TCP address reuse before selecting its port.
+    pub fn listen_tcp_with_reuse(
+        &mut self, local: Endpoint, rights: u32, accepted_rights: u32,
+        backlog: u32, reuse_address: bool, deadline: Deadline,
+    ) -> Result<TcpListener, NetworkError> {
         valid_rights(rights, listener_rights::ALL)?;
         valid_rights(accepted_rights, stream_rights::ALL)?;
         if !(1..=MAX_BACKLOG).contains(&backlog) {
@@ -1043,6 +1054,7 @@ impl Network {
         tail[24..28].copy_from_slice(&rights.to_le_bytes());
         tail[28..32].copy_from_slice(&accepted_rights.to_le_bytes());
         tail[32..36].copy_from_slice(&backlog.to_le_bytes());
+        tail[36..40].copy_from_slice(&u32::from(reuse_address).to_le_bytes());
         let reply = self.rpc.call(NETWORK_LISTEN, &[&tail], None, deadline)?;
         let cap = received_endpoint(&mut self.rpc, reply, rights)?;
         Ok(TcpListener {
@@ -1369,6 +1381,13 @@ impl TcpStream {
     }
 }
 impl TcpListener {
+    /// Close the listening socket before acknowledging, leaving already accepted streams alive.
+    /// Requires ACCEPT. On failure the caller should discard the retired endpoint.
+    pub fn close(&mut self, deadline: Deadline) -> Result<(), NetworkError> {
+        let result = self.rpc.simple(TCP_LISTENER_CLOSE, deadline);
+        self.rpc.0.retire();
+        result
+    }
     pub fn take_error(&mut self, deadline: Deadline) -> Result<Option<NetworkError>, NetworkError> {
         self.rpc.take_error(TCP_LISTENER_TAKE_ERROR, deadline)
     }

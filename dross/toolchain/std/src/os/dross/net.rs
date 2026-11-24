@@ -125,3 +125,30 @@ impl TcpStreamExt for TcpStream {
         self.as_inner().option(3)
     }
 }
+
+/// Native listener binding options, applied before the service chooses a port.
+#[stable(feature = "dross_os", since = "1.99.1")]
+pub trait TcpListenerExt: Sized {
+    /// Allow rebinding a port still used by connections accepted by an earlier listener.
+    #[stable(feature = "dross_os", since = "1.99.1")]
+    fn bind_with_reuse(address: &SocketAddr, reuse_address: bool) -> io::Result<Self>;
+}
+#[stable(feature = "dross_os", since = "1.99.1")]
+impl TcpListenerExt for TcpListener {
+    fn bind_with_reuse(address: &SocketAddr, reuse_address: bool) -> io::Result<Self> {
+        net_imp::TcpListener::bind_with_reuse(address, reuse_address).map(Self::from_inner)
+    }
+}
+
+/// Native UDP binding options applied before assigning an address.
+#[stable(feature = "dross_os", since = "1.99.1")]
+pub trait UdpSocketExt: Sized {
+    #[stable(feature = "dross_os", since = "1.99.1")]
+    fn bind_with_reuse(address: &SocketAddr, reuse_address: bool) -> io::Result<Self>;
+}
+#[stable(feature = "dross_os", since = "1.99.1")]
+impl UdpSocketExt for UdpSocket {
+    fn bind_with_reuse(address: &SocketAddr, reuse_address: bool) -> io::Result<Self> {
+        net_imp::UdpSocket::bind_with_reuse(address, reuse_address).map(Self::from_inner)
+    }
+}

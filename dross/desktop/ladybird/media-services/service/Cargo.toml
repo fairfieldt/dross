@@ -1,0 +1,27 @@
+[package]
+name = "ladybird-media-services"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+
+[workspace]
+
+[dependencies]
+libimagedecoders_rust = { path = "../../target/runtime-js/source/Libraries/LibImageDecoders/Rust" }
+libgc_rust = { path = "../../target/runtime-js/source/Libraries/LibGC/Rust" }
+libipc_rust = { path = "../../target/runtime-js/source/Libraries/LibIPC/Rust" }
+libunicode_rust = { path = "../../target/runtime-js/source/Libraries/LibUnicode/Rust" }
+libtextcodec_rust = { path = "../../target/runtime-js/source/Libraries/LibTextCodec/Rust" }
+libcrypto_rust = { path = "../../target/runtime-js/source/Libraries/LibCrypto/Rust" }
+liburl_rust = { path = "../../target/runtime-js/source/Libraries/LibURL/Rust" }
+ladybird-native-core = { path = "../../gc/platform" }
+dross-c-runtime = { path = "../../../../toolchain/c-runtime" }
+dross-host = { path = "../../../../toolchain/host" }
+dross-rt = { path = "../../../../user/rt", default-features = false, features = ["hosted"] }
+audiod = { path = "../../../../user/audiod", features = ["client"] }
+
+[build-dependencies]
+serde_json = "=1.0.149"
+
+[profile.release]
+panic = "abort"

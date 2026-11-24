@@ -53,8 +53,7 @@ def build(args):
                  '-DLADYBIRD_NATIVE_ENTRY=ladybird_' + service.replace('-', '_') + '_entry']
         if service == 'audio':
             flags += ['-DAUDIOSERVER_PLAYBACK_BACKEND=1', '-DAUDIOSERVER_CAPTURE_BACKEND=1', '-DAUDIOSERVER_DEVICE_WATCH=1']
-            if (HERE / 'AudioDross.cpp').exists():
-                sources.append(HERE / 'AudioDross.cpp')
+            sources.append(HERE / 'AudioDross.cpp')
         commands = [[SDK / 'mesa/compiler.py', '--cxx', '--dross-arch=' + args.arch, *flags,
                      '-c', path, '-o', objects / (str(index) + '-' + path.stem + '.o')] for index, path in enumerate(sources)]
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
