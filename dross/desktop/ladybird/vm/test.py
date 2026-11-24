@@ -59,7 +59,9 @@ def main():
         [sys.executable, str(SDK / 'build.py'), '--arch', args.arch, '--locked', str(HERE / 'Cargo.toml')],
         [sys.executable, str(SDK / ('test-vm.py' if args.arch == 'x86_64' else 'test-cross-vm.py')),
          *([] if args.arch == 'x86_64' else ['--arch', args.arch]), '--out', str(out / 'vm'), '--filesystem',
-         '--source-manifest-only', '--seconds', '240', '--memory-mib', '4096',
+         # The browser supervisor allows 300 seconds. Leave time for native
+         # startup and filesystem drain; the expanded RV suite exceeded 240.
+         '--source-manifest-only', '--seconds', '360', '--memory-mib', '4096',
          '--program', str(supervisor / ARCHES[args.arch] / 'release/ladybird-network-supervisor'),
          '--marker', MARKER,
          *[word for name, path in grants for word in ['--grant', f'{name}={path}:{name}']]],
