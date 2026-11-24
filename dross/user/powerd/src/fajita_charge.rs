@@ -238,29 +238,43 @@ impl<A: Access, E: Env> Owner<A, E> {
             return;
         }
         let r = normal::stop(&mut self.pmic);
-        let mut unwind = Unwind::new();
         let end = self.env.now_ms() + QUIESCE_MS;
+        let mut quiet: Option<u64> = None;
+        let mut last = None;
         loop {
-            let start = self.env.now_ms();
-            let step = match (Sample::take(&mut Raw(&mut self.pmic)), self.sample()) {
-                (Ok(_), Ok(p)) => unwind.step(&mut self.pmic, p, start, self.env.now_ms()),
-                _ => Ok(false),
-            };
-            match step {
-                Ok(true) => {
-                    self.put_back_icl();
-                    self.env.log(format_args!("powerd: charging off for the stop (zero={r:?}); watchdog restored"));
-                    self.phase = Phase::Idle;
-                    return;
+            let now = self.env.now_ms();
+            match Sample::take(&mut Raw(&mut self.pmic)).map(|raw| Summary::decode(&raw)) {
+                Ok(s) if normal::charger_quiet(&s) => {
+                    if now - *quiet.get_or_insert(now) >= normal::QUIET_FOR_STOP_MS {
+                        let w = normal::restore_watchdog(&mut self.pmic);
+                        if w.is_ok() {
+                            self.put_back_icl();
+                            self.env.log(format_args!("powerd: charging off for the stop (zero={r:?}); watchdog restored"));
+                            self.phase = Phase::Idle;
+                            return;
+                        }
+                        last = Some(w);
+                    }
                 }
-                Ok(false) if self.env.now_ms() < end => self.env.sleep_ms(QUIESCE_POLL_MS),
-                other => {
-                    self.env.log(format_args!(
-                        "powerd: charging zeroed for the stop (zero={r:?}) but not shown quiet ({other:?}); watchdog left armed"
-                    ));
-                    return;
+                Ok(s) => {
+                    quiet = None;
+                    let c = s.charger;
+                    last = Some(Err(Refusal::UncertainStop));
+                    if now >= end {
+                        self.env.log(format_args!(
+                            "powerd: charging zeroed for the stop (zero={r:?}) but the charger shows FCC/post={}/{} PMIC {} mA; watchdog left armed",
+                            c.fcc_raw, c.status[4], -(s.gauge.microamps() / 1000)
+                        ));
+                        return;
+                    }
                 }
+                Err(_) => quiet = None,
             }
+            if now >= end {
+                self.env.log(format_args!("powerd: charging zeroed for the stop (zero={r:?}) but not shown quiet ({last:?}); watchdog left armed"));
+                return;
+            }
+            self.env.sleep_ms(QUIESCE_POLL_MS);
         }
     }
 

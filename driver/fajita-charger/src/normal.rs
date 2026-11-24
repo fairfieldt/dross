@@ -184,6 +184,25 @@ pub fn pet<A: Access>(a: &mut A) -> Result<(), Refusal> {
     a.write(0x1643, &[1]).map_err(|_| Refusal::Readback)
 }
 
+/// The inherited watchdog back (timer off, then 0x0f), only with FCC reading zero.
+pub fn restore_watchdog<A: Access>(a: &mut A) -> Result<(), Refusal> {
+    let mut f = [0];
+    a.read(regs::FAST_CHARGE_CURRENT_CFG, &mut f).map_err(|_| Refusal::Readback)?;
+    if f[0] != 0 {
+        return Err(Refusal::UncertainStop);
+    }
+    put(a, regs::WD_CFG, 0).and_then(|_| put(a, regs::SNARL_BARK_BITE_WD_CFG, 0x0f))
+}
+
+/// At a planned stop the charger itself must show no current: FCC reading zero, the post-JEITA
+/// status zero and the PMIC's instantaneous battery current not into the pack. The TI's one-second
+/// average lags a step and kept a shutdown waiting past its bound (results/charge-2300/ram-10-latch-2).
+pub fn charger_quiet(s: &Summary) -> bool {
+    let c = s.charger;
+    c.fcc_raw == 0 && c.status[4] == 0 && -(s.gauge.microamps() / 1000) <= 10
+}
+pub const QUIET_FOR_STOP_MS: u64 = 1000;
+
 /// Zero current at once; the watchdog is put back by `unwind::Unwind` once both gauges are quiet.
 pub fn stop<A: Access>(a: &mut A) -> Result<(), Refusal> {
     put(a, regs::FAST_CHARGE_CURRENT_CFG, 0).map_err(|_| Refusal::UncertainStop)

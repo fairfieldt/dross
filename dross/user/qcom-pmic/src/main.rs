@@ -504,6 +504,10 @@ impl Owner {
         if sys::after_ms(10) >= deadline {
             return Err(Error::TimedOut);
         }
+        // A restart is coming: a charge watchdog left armed would bite through it (policy::ChargeGuard).
+        if self.charge.armed() {
+            self.charge_safe("restart to the bootloader");
+        }
         let (before, after) = controls::reboot_reason(&mut self.bus, controls::REASON_BOOTLOADER)
             .map_err(|e| self.error(e))?;
         println!("spmid: bootloader PON spare {before:#04x} -> {after:#04x}");

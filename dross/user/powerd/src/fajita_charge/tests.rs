@@ -30,6 +30,8 @@ struct Pmic {
     /// suspend and resume (0x1340); None: only a cable reconnect.
     clears: Option<u16>,
     suspended_once: bool,
+    /// The charger keeps delivering whatever FCC says (a stop the hardware doesn't honour).
+    stuck: bool,
 }
 fn current_raw(ma: i32) -> i16 {
     (-(ma as i64) * 1_000_000 / 488_281) as i16
@@ -49,7 +51,7 @@ impl Pmic {
         ] {
             map.insert(a, v);
         }
-        let mut p = Self { map, writes: Vec::new(), clock, armed_at: None, bitten: false, plugged: true, full: false, burst: 0, skew_mv: 0, ti, clears: None, suspended_once: false };
+        let mut p = Self { map, writes: Vec::new(), clock, armed_at: None, bitten: false, plugged: true, full: false, burst: 0, skew_mv: 0, ti, clears: None, suspended_once: false, stuck: false };
         p.settle();
         p
     }
@@ -58,6 +60,9 @@ impl Pmic {
     }
     /// Battery current the charger delivers now, in mA.
     fn delivering(&self) -> i32 {
+        if self.stuck {
+            return 300;
+        }
         if !self.plugged || self.bitten || self.full {
             return 0;
         }
@@ -79,7 +84,7 @@ impl Pmic {
         self.ti.set(ma);
         self.map.insert(regs::WDOG_STATUS, status);
         self.map.insert(0x1607, self.get(0x1370));
-        self.map.insert(regs::BATTERY_CHARGER_STATUS_4, if ma > 0 { self.get(0x1061) } else { 0 });
+        self.map.insert(regs::BATTERY_CHARGER_STATUS_4, if ma > 0 { self.get(0x1061).max(1) } else { 0 });
         let raw = if self.burst > 0 { current_raw(-104) } else { current_raw(ma) };
         let [lo, hi] = raw.to_le_bytes();
         self.map.insert(regs::BATT_INFO_IBATT_LSB, lo);
@@ -416,7 +421,7 @@ fn a_planned_stop_zeroes_and_restores_the_watchdog_so_a_restart_cannot_bite() {
 fn a_stop_that_cannot_show_quiet_leaves_the_watchdog_armed() {
     let mut o = owner();
     charging(&mut o);
-    o.env.fail = u32::MAX;
+    o.pmic.stuck = true;
     o.quiesce();
     assert_eq!(o.pmic.get(0x1061), 0);
     assert_eq!((o.pmic.get(0x1651), o.pmic.get(0x1653)), (1, 0x83));
@@ -429,6 +434,16 @@ fn bitten_owner(clears: Option<u16>) -> Owner<Pmic, Sim> {
     o.pmic.clears = clears;
     o.pmic.settle();
     o
+}
+
+#[test]
+fn a_planned_stop_does_not_wait_for_the_ti_average() {
+    let mut o = owner();
+    charging(&mut o);
+    // The TI gauge unreachable (or lagging): the charger's own readings decide.
+    o.env.fail = u32::MAX;
+    o.quiesce();
+    assert_eq!((o.pmic.get(0x1061), o.pmic.get(0x1651), o.pmic.get(0x1653)), (0, 0, 0x0f), "{:#?}", o.env.log);
 }
 
 #[test]
