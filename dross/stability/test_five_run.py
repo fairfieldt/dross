@@ -7,6 +7,37 @@ import five_run
 
 GOOD = {'warm_reset': True, 'board_identity_verified': True, 'stock_uboot_prompt': True}
 
+
+class RecoveryLogsTest(unittest.TestCase):
+    def test_failed_reset_logs_survive_a_successful_retry(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            backend = five_run.Backend.__new__(five_run.Backend)
+            backend.out, backend.port = out, 'fake-uart'
+            calls = []
+            class Console:
+                def __init__(self, port, log):
+                    log.write(b'SiFive HiFive Unmatched A00\nSF105SZ211900033\n')
+                def start_of_boot(self, seconds):
+                    if len(calls) == 1:
+                        raise TimeoutError('first reset did not reach firmware')
+                def until(self, *args): pass
+                def write(self, *args): pass
+                def close(self): pass
+            def jtag(config, log, command, timeout):
+                calls.append(command); log.write(f'reset {len(calls)}\n'.encode())
+            runner = SimpleNamespace(run_jtag=jtag)
+            with unittest.mock.patch.object(five_run, 'load_runner', return_value=runner), \
+                    unittest.mock.patch.object(five_run, 'RestoringConsole', Console):
+                with self.assertRaises(TimeoutError): backend.recover()
+                original = {p.name: p.read_bytes() for p in out.iterdir()}
+                self.assertEqual(backend.recover(), GOOD)
+            for name, data in original.items(): self.assertEqual((out/name).read_bytes(), data)
+            self.assertEqual((out/'recovery-2-jtag.log').read_text(), 'reset 2\n')
+            self.assertTrue((out/'recovery-2-uart.log').exists())
+
+
 class BoardUartTest(unittest.TestCase):
     def test_channel_b_after_hub_move(self):
         def bridge(location):

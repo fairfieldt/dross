@@ -16,7 +16,52 @@ import subprocess
 import sys
 import time
 import controller_identity
-from ownership import hold_unsafe
+from ownership import handoff, hold_unsafe
+
+
+def hold_failed_run(out, ticket, recover=None, sleep=time.sleep, *, manifest=None):
+    """Honor a later standard STOP while retaining this guard's existing board lock.
+
+    Recovery can establish firmware restoration only after the native session has
+    already proved its normal device teardown. A failed recovery remains held;
+    another explicit STOP requests another bounded attempt.
+    """
+    from five_desktop import cleanup_problems, save
+    from five_run import Backend
+    if manifest is None:
+        manifest = json.loads((out/'inputs.json').read_text())
+    if manifest.get('profile') != 'five-desktop':
+        hold_unsafe(out, ticket)
+        return
+    seen = None
+    while not handoff(out, ticket):
+        stops = [p for p in (out/'STOP', out.parent/'STOP') if p.exists()]
+        request = max((p.stat().st_mtime_ns for p in stops), default=None)
+        if request is not None and request != seen:
+            seen = request
+            result = json.loads((out/'result.json').read_text())
+            receipt = {'ticket': ticket, 'requested_mtime_ns': request, 'started_unix': time.time()}
+            try:
+                if result.get('phase') != 'finished' or not result.get('normal_teardown_verified'):
+                    raise RuntimeError('native teardown was not verified; retain device custody')
+                problems = cleanup_problems((out/'uart.log').read_text(errors='replace'))
+                if problems:
+                    raise RuntimeError('native teardown evidence is incomplete: '+', '.join(problems))
+                recovered = recover() if recover is not None else Backend(out, manifest).recover()
+                receipt['recovery'] = recovered
+                if not all(recovered.get(k) for k in ('warm_reset', 'board_identity_verified', 'stock_uboot_prompt')):
+                    raise RuntimeError('stock U-Boot recovery not verified')
+                receipt.update(status='pass', finished_unix=time.time())
+                path = out/f'stop-recovery-{request}.json'
+                save(path, receipt)
+                # The original workload failure stays a failure after recovery.
+                result.update(safe_to_release=True, restoration_verified=True, stop_recovery=str(path))
+                save(out/'result.json', result)
+                return
+            except Exception as error:
+                receipt.update(status='fail', error=repr(error), finished_unix=time.time())
+                save(out/f'stop-recovery-{request}.json', receipt)
+        sleep(1)
 
 
 def main():
@@ -54,7 +99,7 @@ def main():
         code=child.wait()
         result=json.loads((out/'result.json').read_text()) if (out/'result.json').exists() else {}
         safe=bool(result.get('safe_to_release'))
-        if not safe: hold_unsafe(out,ticket); safe=True
+        if not safe: hold_failed_run(out,ticket,manifest=json.loads(manifest.read_text())); safe=True
         return code
     finally:
         queued.unlink(missing_ok=True)

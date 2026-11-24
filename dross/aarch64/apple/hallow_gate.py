@@ -95,6 +95,17 @@ def ensure_proxy(proxyclient, primary=PRIMARY, secondary=SECONDARY, timeout=240,
     if proxy_up(primary, secondary):
         claim_proxy(proxyclient, primary)
         return 'up'
+    found = ports()
+    description = found.get(primary, '')
+    if (description.startswith('m1n1 uartproxy ') and description == found.get(secondary)
+            and not installed_proxy(description)):
+        # A failed upload can leave the RAM-loaded m1n1 running before its watchdog
+        # was armed. Restore the installed gate instead of trying SSH to an absent OS.
+        log('Restarting the RAM proxy to recover the installed gate')
+        restart_ram_proxy(proxyclient, primary)
+        if not claim_when_up(proxyclient, time.monotonic() + timeout, primary, secondary):
+            raise RuntimeError('the installed proxy did not return after restarting the RAM proxy')
+        return 'restarted RAM proxy'
     target = target or 'root@' + hallow_host.host()
     log(f'hallow is not at the proxy; restarting dross at {target} and claiming the gate')
     if not restart_dross(target, key):
@@ -102,3 +113,23 @@ def ensure_proxy(proxyclient, primary=PRIMARY, secondary=SECONDARY, timeout=240,
     if not claim_when_up(proxyclient, time.monotonic() + timeout, primary, secondary):
         raise RuntimeError(f'the installed proxy did not come up within {timeout} s of restarting dross')
     return 'restarted'
+
+
+def restart_ram_proxy(proxyclient, port):
+    if str(proxyclient) not in sys.path:
+        sys.path.insert(0, str(proxyclient))
+    from m1n1.proxy import UartInterface, M1N1Proxy
+    iface = UartInterface(port)
+    try:
+        proxy = M1N1Proxy(iface)
+        if proxy.get_chipid() != 0x8112:
+            raise RuntimeError('RAM proxy is not T8112; nothing restarted')
+        proxy.reboot()
+        iface.dev.flush()
+        # Keep the port open until the no-reply reboot request has been consumed.
+        try:
+            iface.dev.read(1)
+        except Exception:
+            pass
+    finally:
+        iface.dev.close()
