@@ -5,6 +5,7 @@
 html,body { margin:0; background:#162332; color:white; font:14px monospace }
 canvas { position:absolute; top:32px; image-rendering:pixelated }
 #one { left:36px } #two { left:276px }
+.filtered { position:absolute; left:520px; top:44px; width:48px; height:48px }
 #next { position:absolute; left:36px; top:172px; width:180px; height:40px; border:0; background:#7e536b; color:white }
 #result { position:absolute; left:36px; top:224px; width:620px; white-space:pre-wrap; overflow-wrap:anywhere }
 </style>
@@ -18,7 +19,7 @@ const reportURL = '__GRAPHICS_REPORT_URL__';
 const cycle = __GRAPHICS_CYCLE__;
 const result = document.getElementById('result');
 const next = document.getElementById('next');
-const report = {cycle, phase:'starting', checks:[], contexts:[]};
+const report = {cycle, phase:'starting', checks:[], contexts:[], filterCycles:0};
 let contexts = [], phase = 0, resized = false, failed = false, busy = false;
 function assert(value, message) { if (!value) throw new Error(message); }
 function same(actual, expected, name) {
@@ -108,6 +109,29 @@ function surface(ctx, width, height, rgb) {
     assert(gl.drawingBufferWidth===width && gl.drawingBufferHeight===height,'drawing-buffer dimensions');
     gl.bindFramebuffer(gl.FRAMEBUFFER,null); gl.viewport(0,0,width,height);
     draw(ctx,ctx.solid,rgb); gl.finish(); uniformPixels(ctx,width,height,rgb);
+    ctx.visibleColor=rgb;
+}
+async function filteredImage(color, shadow) {
+    const previous=document.querySelector('.filtered');if(previous)previous.remove();
+    const image=new Image(48,48);image.className='filtered';
+    await new Promise((resolve,reject)=>{
+        image.onload=resolve;image.onerror=()=>reject(new Error('filtered SVG image failed'));
+        image.src='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="'+color+'"/></svg>');
+    });
+    async function interleave() {
+        // Exercise both ANGLE contexts before compositor filter replacement/eviction.
+        for(const ctx of contexts){draw(ctx,ctx.solid,ctx.visibleColor);ctx.gl.finish();noError(ctx.gl,'filter interleave');}
+        await frame();
+    }
+    image.style.filter='blur(1px) drop-shadow(7px 5px 2px #334455)';document.body.append(image);
+    await interleave();
+    image.style.filter='blur(2px) drop-shadow(5px 7px 1px #554433)';await interleave();
+    image.remove();
+    // The compositor retains two generations. Dirty WebGL frames keep rendering
+    // while the removed layer ages out; exact visible output is checked by the VM.
+    for(let i=0;i<3;i++)await interleave();
+    image.style.filter='drop-shadow(64px 0 0 '+shadow+')';document.body.append(image);await interleave();
+    report.filterCycles++;
 }
 function texture(gl,width,height,bytes=null,immutable=false) {
     const value=gl.createTexture(); assert(value,'createTexture');
@@ -198,6 +222,7 @@ next.onclick=async()=>{
             assert(resized,'resize the actual browser window first');
             for(const ctx of contexts)await restore(ctx);
             surface(contexts[0],192,112,[43,140,196]);surface(contexts[1],192,112,[196,140,43]);
+            await filteredImage('#e7ad37','#547fe3');
             phase=2;await publish('contexts-restored','#3c7b62');next.disabled=true;next.textContent='Passed';
         }
     } catch(error){fail(error);}finally{busy=false;}
@@ -212,6 +237,7 @@ addEventListener('resize',async()=>{
 (async()=>{
     try {contexts=[create('one',1),create('two',2)];
         surface(contexts[0],128,96,[34,119,187]);surface(contexts[1],128,96,[187,119,51]);
+        await filteredImage('#2dc7a8','#dd579b');
         await publish('ready','#234657');
     }catch(error){fail(error);}
 })();

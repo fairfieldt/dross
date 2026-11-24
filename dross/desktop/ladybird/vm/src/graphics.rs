@@ -1,6 +1,6 @@
 //! Original browser WebGL, readback and compositor acceptance through seat input.
 use super::*;
-use dross_rt::protocol::filesystem::{FileError, open_flags};
+use dross_rt::protocol::filesystem::{open_flags, FileError};
 
 const PAGE: &str = include_str!("graphics.html");
 
@@ -142,6 +142,8 @@ pub fn run(
         );
         canvas(at, &browser, 0x2277bb, 128, 96);
         canvas(at, &browser, 0xbb7733, 128, 96);
+        canvas(at, &browser, 0x2dc7a8, 48, 48);
+        canvas(at, &browser, 0xdd579b, 48, 48);
         println!(
             "ladybird-graphics-vm: WebGL1+2 shaders, textures, framebuffer readback and exact visible pixels passed, cycle {cycle}"
         );
@@ -179,6 +181,21 @@ pub fn run(
         );
         canvas(at, &browser, 0x2b8cc4, 192, 112);
         canvas(at, &browser, 0xc48c2b, 192, 112);
+        canvas(at, &browser, 0xe7ad37, 48, 48);
+        canvas(at, &browser, 0x547fe3, 48, 48);
+        assert_eq!(
+            region(at, 0x2dc7a8).count,
+            0,
+            "old filtered image remained visible"
+        );
+        assert_eq!(
+            region(at, 0xdd579b).count,
+            0,
+            "old filter shadow remained visible"
+        );
+        println!(
+            "ladybird-graphics-vm: CSS filter replacement, removal and reinsertion with alternating WebGL contexts preserved exact visible SVG and shadow pixels, cycle {cycle}"
+        );
         let until = sys::after_ms(5_000);
         while network.graphics_reports().len() < (cycle + 1) * 4 {
             assert!(sys::clock() < until, "graphics JSON receipts missing");
