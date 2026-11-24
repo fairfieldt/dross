@@ -5,7 +5,9 @@
 //! nor a path, and keeps the file only as long as it holds the endpoint.
 //!
 //! Wire, app to launcher: a request is `PKQ1`, the operation (u32: OPEN 1, SAVE 2), an id (u64), then text: the
-//! extensions it takes, comma-separated (none for any file), and for SAVE a newline and the name to start from. It
+//! extensions it takes, comma-separated (none for any file), and for SAVE a newline and the name to start from. CANCEL
+//! (3) has only the operation and the id of this client's pending request, with no text or handles. It closes that
+//! chooser and replies CANCELED; a stale id has no effect on any other request. An OPEN or SAVE request
 //! carries one handle: a connection for a modal child of the app's window (window `child_connection(true, true)`),
 //! which the chooser draws in. The reply is `PKR1`, the id, a status (i32: OK, CANCELED, BAD_STATE while another
 //! request is open, MALFORMED, UNAVAILABLE with no files), then the file's name; with OK it carries the file's endpoint
@@ -25,6 +27,7 @@ pub const REPLY: &[u8; 4] = b"PKR1";
 pub const ANSWER: &[u8; 4] = b"PKA1";
 pub const OPEN: u32 = 1;
 pub const SAVE: u32 = 2;
+pub const CANCEL: u32 = 3;
 /// Statuses, as the schema's (protocol/schema.def STATUS).
 pub const OK: i32 = 0;
 pub const UNAVAILABLE: i32 = -3;
@@ -72,6 +75,7 @@ impl Request {
         let (extensions, name) = match op {
             OPEN => (text, ""),
             SAVE => text.split_once('\n')?,
+            CANCEL if text.is_empty() => ("", ""),
             _ => return None,
         };
         let extensions: Vec<String> = extensions.split(',').filter(|e| !e.is_empty()).map(String::from).collect();
@@ -208,5 +212,16 @@ mod tests {
         let mut bytes = save.encode();
         bytes.truncate(16);
         assert_eq!(Request::decode(&bytes), None);
+    }
+
+    #[test]
+    fn cancel_names_only_its_request() {
+        let cancel = Request { op: CANCEL, id: 19, extensions: vec![], name: String::new() };
+        assert_eq!(Request::decode(&cancel.encode()), Some(cancel.clone()));
+        let mut trailing = cancel.encode();
+        trailing.push(b'x');
+        assert_eq!(Request::decode(&trailing), None);
+        trailing.truncate(15);
+        assert_eq!(Request::decode(&trailing), None);
     }
 }

@@ -1,0 +1,76 @@
+--- a/Libraries/LibJS/Rust/build.rs
++++ b/Libraries/LibJS/Rust/build.rs
+@@ -61,6 +61,7 @@
+     architecture: flapc::Architecture,
+     object_format: flapc::ObjectFormat,
+     is_apple: bool,
++    portable: bool,
+ }
+ 
+ fn target() -> Target {
+@@ -80,9 +81,12 @@
+         );
+     }
+ 
++    let portable = architecture == "riscv64" && os == "dross";
+     let architecture = match architecture.as_str() {
+         "x86_64" => flapc::Architecture::X86_64,
+         "aarch64" => flapc::Architecture::Aarch64,
++        // Only the target-independent lowering and ELF runtime ABI are used.
++        "riscv64" if portable => flapc::Architecture::Aarch64,
+         other => panic!("the interpreter does not support {other}"),
+     };
+     let is_apple = os == "macos" || os == "ios";
+@@ -95,6 +99,7 @@
+         architecture,
+         object_format,
+         is_apple,
++        portable,
+     }
+ }
+ 
+@@ -123,7 +128,7 @@
+     let configuration = layout_table::LayoutConfiguration {
+         heap_region_offset_mask: HEAP_REGION_SIZE - 1,
+         // Mirrors GC::PrimitiveStorage::default_cage_size.
+-        primitive_storage_cage_offset_mask: 4 * TIB - 1,
++        primitive_storage_cage_offset_mask: if target.portable { 32 * GIB - 1 } else { 4 * TIB - 1 },
+         // Instrumented frames need more room before the stack is considered exhausted.
+         vm_stack_space_limit: if address_sanitizer { 96 * KIB } else { 32 * KIB },
+     };
+@@ -198,8 +203,11 @@
+         if profiling && !jit {
+             continue;
+         }
+-        let assembly = compiler
+-            .compile_prepared(&prepared)
++        let assembly = if target.portable {
++            compiler.compile_portable(&prepared)
++        } else {
++            compiler.compile_prepared(&prepared)
++        }
+             .unwrap_or_else(|error| panic!("flapc failed to compile the interpreter:\n{error}"));
+         assemblies.push((profiling, assembly));
+     }
+@@ -228,9 +236,9 @@
+         .iter()
+         .map(|(profiling, assembly)| {
+             let file_name = if *profiling {
+-                "interpreter_profiling.S"
++                if target.portable { "interpreter_profiling.c" } else { "interpreter_profiling.S" }
+             } else {
+-                "interpreter.S"
++                if target.portable { "interpreter.c" } else { "interpreter.S" }
+             };
+             let assembly_path = output_directory.join(file_name);
+             write_if_changed(&assembly_path, assembly.as_str());
+@@ -315,6 +323,9 @@
+ fn assemble_interpreter(target: &Target, assembly_paths: &[PathBuf]) {
+     let mut build = cc::Build::new();
+     build.files(assembly_paths);
++    if target.portable {
++        build.flag("-std=c11").flag("-D_GNU_SOURCE").flag("-fno-strict-aliasing");
++    }
+     if target.is_apple
+         && env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos")
+         && let Some(deployment_target) = rust_macos_deployment_target()

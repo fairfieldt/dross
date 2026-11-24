@@ -1,0 +1,57 @@
+--- a/libavutil/random_seed.c
++++ b/libavutil/random_seed.c
+@@ -19,6 +19,9 @@
+  */
+ 
+ #include "config.h"
++#ifdef __dross__
++#include <dross/native_vm.h>
++#endif
+ 
+ #if HAVE_UNISTD_H
+ #include <unistd.h>
+@@ -158,6 +161,9 @@
+ 
+ int av_random_bytes(uint8_t* buf, size_t len)
+ {
++#ifdef __dross__
++    return dross_random_bytes(buf, len) == 0 ? 0 : AVERROR_EXTERNAL;
++#endif
+     int err;
+ 
+ #if HAVE_BCRYPT
+@@ -197,8 +203,14 @@
+ {
+     uint32_t seed;
+ 
+-    if (av_random_bytes((uint8_t *)&seed, sizeof(seed)) < 0)
++    if (av_random_bytes((uint8_t *)&seed, sizeof(seed)) < 0) {
++#ifdef __dross__
++        // Native entropy has no clock or file fallback.
++        av_assert0(0);
++#else
+         return get_generic_seed();
++#endif
++    }
+ 
+     return seed;
+ }
+--- a/libavutil/file_open.c
++++ b/libavutil/file_open.c
+@@ -159,6 +159,10 @@
+ 
+ FILE *avpriv_fopen_utf8(const char *path, const char *mode)
+ {
++#ifdef __dross__
++    // fopen is backed by the explicitly delegated native directory view.
++    return fopen(path, mode);
++#else
+     int fd;
+     int access;
+     const char *m = mode;
+@@ -189,4 +193,5 @@
+     if (fd == -1)
+         return NULL;
+     return fdopen(fd, mode);
++#endif
+ }

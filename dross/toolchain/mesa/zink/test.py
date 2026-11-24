@@ -34,7 +34,7 @@ def main():
     record = {'servo_commit':imports['servo_commit'],'hardware_operations':0,'inputs':{},'results':{}}
     for name in ['test_drain.py','test_heaps.py']:
         path = 'dross/toolchain/gl/'+name
-        data = subprocess.check_output(['git','show',imports['servo_commit']+':'+path],cwd=REPO)
+        data = (HERE/'frontend/gl'/name).read_bytes()
         destination = generated/'gl'/name
         destination.write_bytes(data)
         record['inputs'][path] = hashlib.sha256(data).hexdigest()

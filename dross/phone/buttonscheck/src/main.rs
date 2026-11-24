@@ -68,7 +68,7 @@ struct Irq {
     control: Control,
     counts: IrqCounts,
     notify: Handle,
-    bound: [Handle; 2],
+    bound: Handle,
     wakes: [u32; 2],
     masked: [bool; 2],
     pins: [Pin; 4],
@@ -77,8 +77,8 @@ struct Irq {
 }
 struct Hw {
     irq: Option<Irq>,
-    pon: Handle,
-    keys: Handle,
+    pmic: Control,
+    key_wait: Handle,
     pages: [u64; 4],
     failed: bool,
     start_ms: u64,
@@ -87,8 +87,8 @@ impl Hw {
     fn now_ms(&self) -> u32 {
         ((sys::clock() / 1_000_000).wrapping_sub(self.start_ms)) as u32
     }
-    fn rd(&mut self, h: Handle, flat: u64) -> u8 {
-        match sys::pmic(h, pmic::READ, flat, 1) {
+    fn rd(&mut self, flat: u64) -> u8 {
+        match self.pmic.call(pmic::READ, flat, 1) {
             Ok(v) => v as u8,
             Err(e) => {
                 if !self.failed {
@@ -100,10 +100,9 @@ impl Hw {
         }
     }
     fn raw(&mut self) -> (Raw, u8) {
-        let (pon, keys) = (self.pon, self.keys);
-        let status = self.rd(pon, 0x0810);
-        let down = self.rd(keys, 0xc410);
-        let up = self.rd(keys, 0xc510);
+        let status = self.rd(0x0810);
+        let down = self.rd(0xc410);
+        let up = self.rd(0xc510);
         (Raw { pon_status: status, gpio_vol_down: down, gpio_vol_up: up }, status)
     }
     /// Levels of TLMM 126, 52, 24 (true = high).
@@ -125,7 +124,7 @@ impl Hw {
             }
             return;
         };
-        let bits = match sys::notify_wait(irq.notify, end) {
+        let mut bits = match sys::notify_wait(irq.notify, end) {
             Ok(bits) => bits,
             Err(Error::TimedOut) => 0,
             Err(e) => {
@@ -133,6 +132,14 @@ impl Hw {
                 0
             }
         };
+        match irq.control.call(pmic::IRQ_EVENT, 0, 0) {
+            Ok(event) if event != 0 => bits |= 1,
+            Ok(_) => {}
+            Err(e) => {
+                out!("ERR SPMI event {e:?}");
+                self.failed = true;
+            }
+        }
         for which in 0..2usize {
             if bits & (1 << which) == 0 {
                 continue;
@@ -157,7 +164,15 @@ impl Hw {
                 // Unexplained: leave the line masked and fall back to polling, as the plan says.
                 irq.masked[which] = true;
             } else {
-                let _ = sys::irq_ack(irq.bound[which]);
+                let result = if which == 0 {
+                    irq.control.call(pmic::IRQ_REARM, 0, 0).map(|_| ())
+                } else {
+                    sys::irq_ack(irq.bound)
+                };
+                if let Err(e) = result {
+                    out!("ERR IRQ rearm {e:?}");
+                    irq.masked[which] = true;
+                }
             }
         }
         while sys::clock() < end && irq.masked != [false; 2] && bits == 0 {
@@ -166,7 +181,7 @@ impl Hw {
     }
     /// One guarded KeyWait step; false means the kernel refused it, so the wait must end.
     fn step(&mut self) -> bool {
-        match sys::pmic(self.pon, pmic::KEY_WAIT_STEP, 0, 0) {
+        match sys::qcom_key_wait(self.key_wait) {
             Ok(_) => true,
             Err(e) => {
                 out!("ERR keystep {e:?}");
@@ -177,9 +192,8 @@ impl Hw {
     }
     fn pon_config(&mut self) -> [u8; 16] {
         let mut c = [0u8; 16];
-        let pon = self.pon;
         for (i, off) in (0x40u64..0x4c).chain([0x5a, 0x5b, 0x70, 0x74]).enumerate() {
-            c[i] = self.rd(pon, 0x0800 + off);
+            c[i] = self.rd(0x0800 + off);
         }
         c
     }
@@ -265,7 +279,7 @@ fn run(handle: Handle) -> i32 {
         }
     };
     let mode = boot.value("mode").unwrap_or("unattended");
-    let (Some(pon), Some(keys)) = (boot.handle("resource/qcom-pmic-pon-read"), boot.handle("resource/qcom-pmic-keys-read")) else {
+    let (Some(pmic), Some(key_wait)) = (boot.handle("spmi-keys"), boot.handle("resource/qcom-key-wait")) else {
         out!("buttons: no PMIC grants");
         sys::log_written();
         return 0;
@@ -295,10 +309,18 @@ fn run(handle: Handle) -> i32 {
             }
         }
     }
-    let mut hw = Hw { irq: None, pon, keys, pages, failed: false, start_ms: sys::clock() / 1_000_000 };
+    let mut hw = Hw { irq: None, pmic: Control(pmic), key_wait, pages, failed: false, start_ms: sys::clock() / 1_000_000 };
     let before = hw.pon_config();
     let irq_mode = mode.starts_with("irq-");
     let mode = if irq_mode { &mode[4..] } else { mode };
+    if mode == "slider" {
+        let mut slider_pins = [Pin(pages[0]), Pin(pages[1]), Pin(pages[3])];
+        if let Err(e) = qcom_tlmm::prepare_slider_inputs(&mut slider_pins) {
+            out!("buttons: slider input configuration refused: {e:?}");
+            sys::log_written();
+            return 1;
+        }
+    }
     if irq_mode {
         hw.irq = irq_setup(&boot, &pages);
         if hw.irq.is_none() {
@@ -401,10 +423,9 @@ const SOURCE_NAMES: [&str; 7] = ["power", "voldown", "volup", "g24", "g52", "g12
 /// Bind both interrupts to one notification, then arm the three PMIC sources and four pins. None of it is left
 /// armed on an error.
 fn irq_setup(boot: &Bootstrap, pages: &[u64; 4]) -> Option<Irq> {
-    let mut control = Control(boot.handle("resource/qcom-keys-irq-control")?);
-    let (spmi, tlmm) = (boot.handle("resource/qcom-spmi-irq")?, boot.handle("resource/qcom-tlmm-irq")?);
+    let mut control = Control(boot.handle("spmi-keys-irq")?);
+    let tlmm = boot.handle("resource/qcom-tlmm-irq")?;
     let notify = sys::notify_create().ok()?;
-    let b0 = sys::irq_bind(spmi, 513, notify, 1, 0).map_err(|e| out!("ERR bind 513 {e:?}")).ok()?;
     let b1 = sys::irq_bind(tlmm, 240, notify, 2, 0).map_err(|e| out!("ERR bind 240 {e:?}")).ok()?;
     for src in 0..3 {
         if let Err(e) = controls::irq_arm(&mut control, src) {
@@ -416,7 +437,7 @@ fn irq_setup(boot: &Bootstrap, pages: &[u64; 4]) -> Option<Irq> {
         }
     }
     let mut irq = Irq {
-        control, counts: IrqCounts::default(), notify, bound: [b0, b1], wakes: [0; 2], masked: [false; 2],
+        control, counts: IrqCounts::default(), notify, bound: b1, wakes: [0; 2], masked: [false; 2],
         pins: core::array::from_fn(|i| Pin(pages[i])), pin_edges: [0; 4], pin_strays: 0,
     };
     for i in 0..4 {
@@ -480,7 +501,6 @@ fn irq_finish(hw: &mut Hw, run: &Run) -> Option<bool> {
     if strays != [0, 0] || missed != 0 || irq.masked.iter().any(|&m| m) {
         ok = false;
     }
-    let _ = sys::close(irq.bound[0]);
-    let _ = sys::close(irq.bound[1]);
+    let _ = sys::close(irq.bound);
     Some(ok)
 }

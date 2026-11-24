@@ -24,7 +24,7 @@
 //!
 //! With `%unix=1` (not passed on) the program is a Unix one, started like a `start` line: its arguments are its
 //! argv, and the line's handles and values its bootstrap. Everything above holds, except that a Unix program
-//! cannot read `service/stop` or hand anything on: a stop sends it SIGTERM (BusyBox's `kill`, through unixd) and ends
+//! cannot read `service/stop` or hand anything on: a stop sends it SIGTERM through its Unix instance and ends
 //! it if it has not gone once `%stop-ms` has passed.
 //!
 //! A root shell's `initctl stop NAME` stops a service the same way and keeps it stopped until `initctl start` or
@@ -36,7 +36,7 @@
 //! controller's driver (nvmed) gets to flush and shut the drive down rather than have it lose power mid-write.
 use alloc::{format, string::String, vec::Vec};
 use dross_abi::rights;
-use dross_rt::{Handle, bootstrap::Builder, println, sys};
+use dross_rt::{Handle, bootstrap::Builder, owned::Channel, println, sys};
 
 /// How long a stop request is given unless the line's `%stop-ms` (not passed on) says otherwise, up to a minute.
 /// A running service's supervisor sleeps until its run exits or initctl posts an order to its event queue; it
@@ -83,10 +83,12 @@ static ALL_HALTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 /// shutdown, which the log says).
 pub fn stop_for_end() -> bool {
     let ids: Vec<(usize, String, u64)> = TABLE.with(|table| table.iter().enumerate()
-        .filter(|(_, s)| s.end_stop && matches!(s.state, State::Running | State::Waiting))
+        .filter(|(_, s)| s.end_stop)
         .map(|(id, s)| (id, s.name.clone(), s.stop_ms)).collect());
     for &(id, ..) in &ids {
-        TABLE.with(|table| if let Some(entry) = table.get_mut(id) {
+        TABLE.with(|table| if let Some(entry) = table.get_mut(id)
+            && matches!(entry.state, State::Running | State::Waiting)
+        {
             entry.held = true;
             entry.order = Order::Stop;
             let _ = sys::notify_signal(entry.pause, 1);
@@ -99,11 +101,22 @@ pub fn stop_for_end() -> bool {
         // The supervisor ends the run after stop_ms; a little more for it to say so.
         let end = started + (stop_ms + 1_000) * 1_000_000;
         loop {
-            let state = TABLE.with(|table| table.get(id).map(|s| (s.state, s.last)));
+            let state = TABLE.with(|table| table.get(id).map(|s| (s.state, s.last, s.last_stop)));
             match state {
-                Some((State::Stopped | State::Halted, last)) => {
-                    println!("power: {name} stopped for the session's end ({} ms, exit {last:?})", (sys::clock() - started) / 1_000_000);
-                    all &= last == Some(0);
+                Some((State::PciBlocked, _, _)) => {
+                    all = false;
+                    break;
+                }
+                Some((State::Stopped | State::Halted, last, stopped)) => {
+                    if stopped && last == Some(0) {
+                        println!("power: {name} stopped for the session's end ({} ms, exit 0)", (sys::clock() - started) / 1_000_000);
+                    } else if !stopped {
+                        println!("power: {name} controller unavailable for shutdown (exit {last:?})");
+                        all = false;
+                    } else {
+                        println!("power: {name} controller stop incomplete (exit {last:?})");
+                        all = false;
+                    }
                     break;
                 }
                 _ if sys::clock() >= end => {
@@ -136,6 +149,8 @@ pub enum State {
     Stopping,
     /// Stopped by initctl; started again only by `initctl start` or `restart`.
     Stopped,
+    /// PCI release could not be proved. Keep this service stopped until reset.
+    PciBlocked,
     /// Ended for the session's end; not started again.
     Halted,
 }
@@ -164,6 +179,8 @@ pub struct Status {
     pub pid: u64,
     /// The last run's exit code.
     pub last: Option<i64>,
+    /// Whether the last run was asked to stop through its service protocol.
+    last_stop: bool,
     /// Kept stopped by initctl.
     pub held: bool,
     pub stop_ms: u64,
@@ -193,6 +210,9 @@ pub fn order(id: usize, order: Order) -> Result<(), State> {
         if halted(&entry.name) {
             return Err(State::Halted);
         }
+        if entry.state == State::PciBlocked {
+            return Err(State::PciBlocked);
+        }
         entry.held = order == Order::Stop;
         entry.order = order;
         let _ = sys::notify_signal(entry.pause, 1);
@@ -220,20 +240,20 @@ struct Handoff {
     handles: Vec<Handle>,
 }
 impl Handoff {
-    /// A channel already holding the handoff, for the next start's `service/handoff`.
-    fn channel(self) -> Option<Handle> {
-        let (ours, theirs) = sys::channel_create().ok()?;
-        let written = sys::channel_write(ours, &self.bytes, &self.handles);
-        let _ = sys::close(ours);
-        if written.is_err() {
-            for handle in self.handles { let _ = sys::close(handle); }
-            let _ = sys::close(theirs);
-            return None;
-        }
-        Some(theirs)
+    /// Once queued, init keeps the receive endpoint until a launch succeeds.
+    fn channel(&mut self) -> sys::Result<Channel> {
+        let (ours, theirs) = Channel::pair()?;
+        sys::channel_write(ours.as_handle().as_raw(), &self.bytes, &self.handles)?;
+        self.handles.clear();
+        Ok(theirs)
     }
-    fn discard(self) {
-        for handle in self.handles { let _ = sys::close(handle); }
+}
+
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        for handle in self.handles.drain(..) {
+            let _ = sys::close(handle);
+        }
     }
 }
 
@@ -296,7 +316,7 @@ impl Capsule {
                 }
             }
         }
-        Handoff { bytes: self.bytes.clone(), handles: copies }.channel()
+        Handoff { bytes: self.bytes.clone(), handles: copies }.channel().ok().map(Channel::into_raw)
     }
 }
 
@@ -308,7 +328,6 @@ pub struct Service {
     /// The program in the boot image, if there is one.
     pub built_in: Option<Handle>,
     pub shipped: Option<String>,
-    pub system: Option<Handle>,
     pub handles: Vec<(String, Handle)>,
     pub capsules: Vec<Capsule>,
     /// pcid's connection, given to every run as `pci`.
@@ -334,6 +353,7 @@ unsafe impl Send for Service {}
 pub struct Unix {
     pub argv: Vec<String>,
     pub personality: Option<Handle>,
+    pub admin: Option<Handle>,
 }
 impl Unix {
     fn spawn(&self, image: Handle, boot: Handle) -> sys::Result<Handle> {
@@ -346,26 +366,11 @@ impl Unix {
             None => sys::spawn_linux(image, argv, &crate::LINUX_ENV, boot),
         }
     }
-    /// Asks the run `process` to stop as a Unix program is asked: SIGTERM, which unixd delivers when the root's BusyBox
-    /// `kill` sends it (the Unix process's pid is its dross one). False if it couldn't be sent.
-    fn terminate(&self, system: Option<Handle>, process: Handle) -> bool {
-        let Ok(pid) = sys::process_info(process).map(|info| info.pid) else { return false };
-        let Some(image) = system.and_then(|system| sys::unix_image(system, "/bin/busybox").ok()) else { return false };
-        let pid = alloc::format!("{pid}");
-        let sent = self.run(image, &["kill", "-TERM", &pid], None).map(|kill| {
-            let code = sys::process_wait(kill, sys::after_ms(KILL_MS));
-            if code.is_err() {
-                let _ = sys::process_terminate(kill, -9);
-            }
-            let _ = sys::close(kill);
-            code == Ok(0)
-        });
-        let _ = sys::close(image);
-        sent.unwrap_or(false)
+    /// Ask this Unix instance to deliver SIGTERM to the current run.
+    fn terminate(&self, process: Handle) -> bool {
+        self.admin.is_some_and(|admin| dross_rt::unix_admin::terminate(admin, process).is_ok())
     }
 }
-/// How long BusyBox's `kill` has to send a Unix service its SIGTERM.
-const KILL_MS: u64 = 2_000;
 
 /// This machine's ELF e_machine.
 #[cfg(target_arch = "aarch64")]
@@ -378,95 +383,81 @@ const MACHINE: u16 = 0xf3;
 /// What tells one shipped build from another: the file's exact length and its SHA-256.
 type Build = (u64, [u8; 32]);
 
-/// A shipped file: its memory, length and SHA-256, and whether it is a 64-bit little-endian ELF executable for
-/// this machine. None: no such file.
-fn identity(system: Option<Handle>, path: &str) -> Option<(Handle, u64, [u8; 32], bool)> {
-    use sha2::Digest;
-    let (memory, length) = sys::unix_image_len(system?, path).ok()?;
-    let pages = sys::mem_size(memory).unwrap_or(0);
-    // The memory is whole pages; without the file's length from the Unix server, the pages are what is compared.
-    let size = length.unwrap_or(pages).min(pages);
-    let sum = sys::vm_map(memory, 0, pages.max(4096), 0, dross_abi::vm::READ).map(|at| {
-        // SAFETY: mapped just now for `pages` bytes, at least `size`.
-        let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) };
-        let sum: [u8; 32] = sha2::Sha256::digest(bytes).into();
-        let valid = bytes.len() >= 20 && bytes[..6] == *b"\x7fELF\x02\x01"
-            && u16::from_le_bytes([bytes[16], bytes[17]]) == 2 && u16::from_le_bytes([bytes[18], bytes[19]]) == MACHINE;
-        let _ = sys::vm_unmap(at, pages.max(4096));
-        (sum, valid)
-    });
-    match sum {
-        Ok((sum, valid)) if size != 0 => Some((memory, size, sum, valid)),
-        _ => {
-            let _ = sys::close(memory);
-            None
-        }
-    }
-}
-
-/// What a shipped file was built from: `PATH.source`, the commit and its time, as tools/ship.py writes it.
-fn source_record(system: Option<Handle>, path: &str) -> Option<(String, u64)> {
-    let (memory, length) = sys::unix_image_len(system?, &format!("{path}.source")).ok()?;
-    let pages = sys::mem_size(memory).unwrap_or(0).max(4096);
-    let record = sys::vm_map(memory, 0, pages, 0, dross_abi::vm::READ).ok().and_then(|at| {
-        // SAFETY: mapped just now for `pages` bytes; at most the file's length, and no more than 256, is read.
-        let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, length.unwrap_or(0).min(pages).min(256) as usize) };
-        let record = core::str::from_utf8(bytes).ok().and_then(|text| {
-            let (sha, time) = text.trim().split_once(' ')?;
-            Some((String::from(sha), time.parse().ok()?))
-        });
-        let _ = sys::vm_unmap(at, pages);
-        record
-    });
-    let _ = sys::close(memory);
-    record
-}
-
 impl Service {
-    /// Why the shipped file at `path` is older than the image, if it is: then the built-in runs instead.
-    fn older_than_image(&self, path: &str) -> Option<String> {
-        let image = self.image_time?;
-        self.built_in?;
-        match source_record(self.system, path) {
-            None => Some(String::from("no record of what it was built from")),
-            Some((sha, time)) if time < image => Some(format!("from {sha}, shipped before this image was built")),
-            Some(_) => None,
+    /// Select one image and its build record through the same directory connection.
+    fn shipped_image(&mut self) -> Option<(crate::files::Image, Build)> {
+        use sha2::Digest;
+        let path = self.shipped.as_deref()?;
+        let mut source = if self.unix.is_some() {
+            crate::files::Source::Unix(path)
+        } else {
+            crate::files::Source::open(path)?
+        };
+        let image = source.image()?;
+        let size = image.len();
+        if size == 0 { return None; }
+        let (sum, valid) = image.with_bytes(size, |bytes| {
+            let sum: [u8; 32] = sha2::Sha256::digest(bytes).into();
+            let valid = bytes.len() >= 20 && bytes[..6] == *b"\x7fELF\x02\x01"
+                && u16::from_le_bytes([bytes[16], bytes[17]]) == 2
+                && u16::from_le_bytes([bytes[18], bytes[19]]) == MACHINE;
+            (sum, valid)
+        })?;
+        let build = (size, sum);
+        if self.failed == Some(build) {
+            return None;
         }
+        if !valid {
+            println!("service {}: the shipped file is not a program for this machine; running the built-in", self.name);
+            self.failed = Some(build);
+            return None;
+        }
+        if let Some(image_time) = self.image_time.filter(|_| self.built_in.is_some()) {
+            let reason = match source.source_record() {
+                None => Some(String::from("no record of what it was built from")),
+                Some((sha, time)) if time < image_time => Some(format!("from {sha}, shipped before this image was built")),
+                Some(_) => None,
+            };
+            if let Some(why) = reason {
+                if self.retired != Some(build) {
+                    println!("service {}: the shipped {path} ({why}) is retired; running the image's", self.name);
+                    self.retired = Some(build);
+                }
+                return None;
+            }
+        }
+        Some((image, build))
     }
 
     /// Starts the program once: the shipped file if there is one, else the built-in. Returns the process,
     /// init's end of its stop channel and the identity of the shipped file it runs.
-    fn launch(&mut self, start: u64, handoff: Option<Handoff>) -> Option<(Handle, Handle, Option<Build>)> {
-        // A shipped build that is not this machine's program, or that failed at its start, is passed over until
-        // another is shipped: the built-in runs instead.
-        let shipped = self.shipped.clone().and_then(|path| identity(self.system, &path).map(|found| (path, found)))
-            .and_then(|(path, (memory, size, sum, valid))| {
-            if valid && self.failed != Some((size, sum)) {
-                let Some(why) = self.older_than_image(&path) else { return Some((memory, size, sum)) };
-                if self.retired != Some((size, sum)) {
-                    println!("service {}: the shipped {path} ({why}) is retired; running the image's", self.name);
-                    self.retired = Some((size, sum));
-                }
-                let _ = sys::close(memory);
+    fn launch(&mut self, start: u64, handoff: Option<&Channel>) -> Option<(Handle, Handle, Option<Build>)> {
+        let shipped = self.shipped_image();
+        let image = shipped.as_ref().map(|(image, _)| image.memory.as_handle().as_raw()).or(self.built_in)?;
+        let setup = (|| {
+            let handoff = handoff.map(|ch| ch.try_duplicate(rights::ALL)).transpose()?;
+            let (ours, theirs) = Channel::pair()?;
+            let pci = self.pci.map(|pci| sys::dup(pci, rights::ALL)).transpose()?;
+            Ok::<_, dross_rt::Error>((ours, theirs, handoff, pci))
+        })();
+        let (ours, theirs, handoff, pci) = match setup {
+            Ok(setup) => setup,
+            Err(error) => {
+                println!("service {}: cannot prepare launch: {error:?}", self.name);
                 return None;
             }
-            let _ = sys::close(memory);
-            if !valid && self.failed != Some((size, sum)) {
-                println!("service {}: the shipped file is not a program for this machine; running the built-in", self.name);
-            }
-            self.failed = Some((size, sum));
-            None
-        });
-        let Some(image) = shipped.map(|(memory, ..)| memory).or(self.built_in) else {
-            if let Some(handoff) = handoff { handoff.discard(); }
-            return None;
         };
-        let (ours, theirs) = sys::channel_create().ok()?;
+        let theirs = theirs.into_raw();
         let mut boot = Builder::default().handle("service/stop", theirs);
         let mut given = alloc::vec![theirs];
-        if let Some(channel) = handoff.and_then(Handoff::channel) {
-            given.push(channel);
-            boot = boot.handle("service/handoff", channel);
+        if let Some(channel) = handoff {
+            let raw = channel.into_raw();
+            given.push(raw);
+            boot = boot.handle("service/handoff", raw);
+        }
+        if let Some(pci) = pci {
+            given.push(pci);
+            boot = boot.handle("pci", pci);
         }
         for (name, handle) in &self.handles {
             match sys::dup(*handle, rights::ALL) {
@@ -475,15 +466,6 @@ impl Service {
                     boot = boot.handle(name, copy);
                 }
                 Err(error) => println!("service {}: handle {name} cannot be given again: {error:?}", self.name),
-            }
-        }
-        if let Some(pci) = self.pci {
-            match sys::dup(pci, rights::ALL) {
-                Ok(copy) => {
-                    given.push(copy);
-                    boot = boot.handle("pci", copy);
-                }
-                Err(error) => println!("service {}: no pcid connection for this start: {error:?}", self.name),
             }
         }
         for capsule in &mut self.capsules {
@@ -499,23 +481,23 @@ impl Service {
             boot = boot.value(key, value);
         }
         if !self.values.iter().any(|(key, _)| key == "program") { boot = boot.value("program", &self.program); }
-        let process = boot.value("service-start", &format!("{start}")).send().and_then(|channel| {
+        let process = boot.value("service-start", &format!("{start}")).send().inspect_err(|_| {
+            for handle in given { let _ = sys::close(handle); }
+        }).and_then(|channel| {
             match &self.unix {
                 Some(unix) => unix.spawn(image, channel),
                 None => sys::spawn(image, &self.name, Some(channel), self.cpu),
             }.inspect_err(|_| { let _ = sys::close(channel); })
         });
-        if let Some((memory, ..)) = shipped { let _ = sys::close(memory); }
+        let build = shipped.map(|(_, build)| build);
         match process {
-            Ok(process) => Some((process, ours, shipped.map(|(_, size, sum)| (size, sum)))),
+            Ok(process) => Some((process, ours.into_raw(), build)),
             Err(error) => {
                 println!("service {}: {error:?}", self.name);
-                if let Some((_, size, sum)) = shipped {
+                if build.is_some() {
                     println!("service {}: the shipped build did not start; the next start runs the built-in", self.name);
-                    self.failed = Some((size, sum));
+                    self.failed = build;
                 }
-                for handle in given { let _ = sys::close(handle); }
-                let _ = sys::close(ours);
                 None
             }
         }
@@ -527,7 +509,7 @@ impl Service {
         let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
         // A Unix program reads no `service/stop`: it gets SIGTERM, as Unix asks a service to stop.
         if let Some(unix) = &self.unix
-            && !unix.terminate(self.system, process)
+            && !unix.terminate(process)
         {
             println!("service {}: SIGTERM could not be sent", self.name);
         }
@@ -551,7 +533,8 @@ impl Service {
     /// Runs the service for as long as there is a machine. `id`: its place in TABLE.
     pub fn supervise(mut self, id: usize, pause: Handle, queue: Option<Handle>) -> ! {
         let mut starts = 0u64;
-        let mut handoff = None;
+        let mut handoff: Option<Handoff> = None;
+        let mut handoff_channel = None;
         // Runs in a row that ended by themselves within SETTLE_MS of starting.
         let mut quick = 0u32;
         loop {
@@ -567,11 +550,25 @@ impl Service {
                 continue;
             }
             update(id, |s| s.state = State::Waiting);
+            if let Some(state) = &mut handoff {
+                match state.channel() {
+                    Ok(channel) => {
+                        handoff_channel = Some(channel);
+                        handoff = None;
+                    }
+                    Err(error) => {
+                        println!("service {}: waiting to deliver handoff: {error:?}", self.name);
+                        let _ = sys::notify_wait(pause, sys::after_ms(SETTLE_MS));
+                        continue;
+                    }
+                }
+            }
             let started = sys::clock();
-            let Some((process, stop, running)) = self.launch(starts + 1, handoff.take()) else {
+            let Some((process, stop, running)) = self.launch(starts + 1, handoff_channel.as_ref()) else {
                 let _ = sys::notify_wait(pause, sys::after_ms(SETTLE_MS));
                 continue;
             };
+            drop(handoff_channel.take());
             starts += 1;
             if let (Ok(p), Ok(s)) = (sys::dup(process, rights::ALL), sys::dup(stop, rights::ALL)) {
                 RUNS.with(|runs| {
@@ -631,7 +628,7 @@ impl Service {
                     let _ = sys::close(old_stop);
                 }
             });
-            update(id, |s| (s.pid, s.last) = (0, Some(code)));
+            update(id, |s| (s.pid, s.last, s.last_stop) = (0, Some(code), ordered));
             let soon = !ordered && sys::clock() - started < SETTLE_MS * 1_000_000;
             if !soon && quiet {
                 println!("service {}: start {starts} lasted, after {} that didn't", self.name, quick - LOUD_QUICK_EXITS);
@@ -648,10 +645,37 @@ impl Service {
                 println!("service {}: the shipped build failed at its start; the next start runs the built-in", self.name);
                 self.failed = running;
             }
-            // Without a handoff the next run starts its devices afresh: pcid turns off their bus mastering and
-            // interrupts and frees their domains first. With one, they stay as the run left them.
-            if handoff.is_none() { self.release_pci(process); }
+            let restart = self.pci.map_or(PciRestart::Unmanaged, |pci| {
+                // A stop acknowledgement can arrive before the process actually exits.
+                match sys::process_wait(process, 0) {
+                    Err(error) => PciRestart::Unknown(error),
+                    Ok(_) if handoff.is_some() => PciRestart::HandedOff,
+                    Ok(_) => match release_pci(pci, process) {
+                        Ok(dross_rt::pci::ReleaseAll::Released(count)) => PciRestart::Released(count),
+                        Ok(dross_rt::pci::ReleaseAll::Quarantined(count)) => PciRestart::Quarantined(count),
+                        Err(error) => PciRestart::Unknown(error),
+                    },
+                }
+            });
             let _ = sys::close(process);
+            match restart {
+                PciRestart::Unmanaged => {}
+                PciRestart::Released(count) => println!("service {}: pcid released {count} functions", self.name),
+                PciRestart::HandedOff => println!("service {}: PCI ownership handed off", self.name),
+                failure => {
+                    match failure {
+                        PciRestart::Quarantined(count) => println!("service {}: pcid quarantined {count} functions; restart blocked until reset", self.name),
+                        PciRestart::Unknown(error) => println!("service {}: PCI release unknown ({error:?}); restart blocked until reset", self.name),
+                        _ => unreachable!(),
+                    }
+                    // Hold the whole service even if pcid proved release of some functions.
+                    // The retained functions belong to this connection until reset.
+                    update(id, |s| s.state = State::PciBlocked);
+                    loop {
+                        let _ = sys::notify_wait(pause, dross_rt::FOREVER);
+                    }
+                }
+            }
             // A run initctl stopped is started again (or kept stopped) at once.
             if soon {
                 update(id, |s| s.state = State::Waiting);
@@ -662,46 +686,49 @@ impl Service {
     }
 }
 
-impl Service {
-    /// Asks pcid to release every PCI function the exited run `process` owned (pcid op RELEASE_ALL).
-    fn release_pci(&self, process: Handle) {
-        use dross_rt::pci::{Request, op};
-        let Some(pci) = self.pci else { return };
-        let mut reply = [0u8; 64];
-        let mut handles = [Handle(0); 4];
-        // Replies carry no request ID: drop any the run left unread.
-        while let Ok((_, n)) = sys::channel_read(pci, &mut reply, &mut handles, 0) {
-            for &handle in &handles[..n] { let _ = sys::close(handle); }
-        }
-        let Ok(proof) = sys::dup(process, rights::WAIT | rights::TRANSFER) else { return };
-        let request = Request { op: op::RELEASE_ALL, ..Default::default() }.encode();
-        if sys::channel_write(pci, &request, &[proof]).is_err() {
-            let _ = sys::close(proof);
-            println!("service {}: pcid did not take the release", self.name);
-            return;
-        }
-        let deadline = sys::after_ms(2_000);
+enum PciRestart {
+    Unmanaged,
+    Released(u32),
+    HandedOff,
+    Quarantined(u32),
+    Unknown(dross_rt::Error),
+}
+
+/// The private reply fences earlier traffic on the shared PCI connection.
+/// Clear the exited run's unread replies after this fence and before sharing it again.
+fn release_pci(pci: Handle, process: Handle) -> sys::Result<dross_rt::pci::ReleaseAll> {
+    use dross_rt::pci::{ReleaseAll, Request, op};
+    let deadline = sys::after_ms(2_000);
+    let (ours, theirs) = Channel::pair()?;
+    let proof = sys::dup(process, rights::WAIT | rights::TRANSFER)?;
+    let theirs = theirs.into_raw();
+    let request = Request { op: op::RELEASE_FOR_RESTART, ..Default::default() }.encode();
+    if let Err(error) = sys::channel_write(pci, &request, &[proof, theirs]) {
+        let _ = sys::close(proof);
+        let _ = sys::close(theirs);
+        return Err(error);
+    }
+    let mut reply = [0u8; 16];
+    let (n, _) = sys::channel_read(ours.as_handle().as_raw(), &mut reply, &mut [], deadline)?;
+    if sys::clock() >= deadline {
+        return Err(dross_rt::Error::TimedOut);
+    }
+    let result = ReleaseAll::decode(&reply[..n])?;
+    if matches!(result, ReleaseAll::Released(_)) {
+        let mut bytes = alloc::vec![0; dross_abi::MSG_BYTES];
+        let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
         loop {
-            match sys::channel_read(pci, &mut reply, &mut handles, deadline) {
-                Ok((n, nh)) => {
-                    for &handle in &handles[..nh] { let _ = sys::close(handle); }
-                    if n < 16 { continue; }
-                    let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
-                    let value = u64::from_le_bytes(reply[8..16].try_into().unwrap());
-                    if status == 0 && value >> 32 != op::RELEASED >> 32 { continue; }
-                    match status {
-                        0 => println!("service {}: pcid released {} functions", self.name, value & 0xffff_ffff),
-                        _ => println!("service {}: pcid keeps a function quarantined ({status})", self.name),
-                    }
-                    return;
-                }
-                Err(error) => {
-                    println!("service {}: no answer from pcid to the release: {error:?}", self.name);
-                    return;
-                }
+            match sys::channel_read(pci, &mut bytes, &mut handles, 0) {
+                Ok((_, n)) => for &handle in &handles[..n] { let _ = sys::close(handle); },
+                Err(dross_rt::Error::TimedOut) => break,
+                Err(error) => return Err(error),
+            }
+            if sys::clock() >= deadline {
+                return Err(dross_rt::Error::TimedOut);
             }
         }
     }
+    Ok(result)
 }
 
 /// Starts supervising a service on a thread of its own. Its id for status() and order(); None if it cannot start.
@@ -714,7 +741,7 @@ pub fn start(service: Service) -> Option<usize> {
     let pause = sys::notify_create().expect("service pause");
     let queue = sys::event_queue_create(4).ok();
     let id = TABLE.with(|table| {
-        table.push(Status { name: name.clone(), program: service.program.clone(), state: State::Waiting, starts: 0, shipped: false, pid: 0, last: None, held: false,
+        table.push(Status { name: name.clone(), program: service.program.clone(), state: State::Waiting, starts: 0, shipped: false, pid: 0, last: None, last_stop: false, held: false,
             stop_ms: service.stop_ms, end_stop: service.end_stop, order: Order::None, pause, queue });
         table.len() - 1
     });

@@ -60,8 +60,8 @@ pub fn serve_failed(service: Handle, run: &Service, tell: bool) -> i32 {
                 let answer = match op {
                     Some(BARRIER_OP) => barrier(&request[..n]),
                     Some(19) => {
-                        let _ = sys::channel_write(service, &0i64.to_le_bytes(), &[]);
-                        return 0;
+                        let _ = sys::channel_write(service, &(-5i64).to_le_bytes(), &[]);
+                        return 1;
                     }
                     _ => (-5i64).to_le_bytes().to_vec(),
                 };

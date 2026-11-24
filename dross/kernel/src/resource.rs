@@ -27,6 +27,8 @@ pub enum Kind {
     SocDma,
     /// Exact fixed kernel platform-power profile; no root or arbitrary vote interface.
     PlatformPower,
+    /// The admitted SDM845 Bluetooth UART's fixed maps and single IRQ.
+    BtUart,
     /// Explicit trust in a coherent bus master without DMA address isolation.
     /// Allocation backing is retained until authorized, quiescent reclamation.
     PhysicalDma,
@@ -57,10 +59,8 @@ pub enum Kind {
     /// Fixed PAS1 shutdown only. No generic PAS, DSP/SMEM or START authority.
     AdspPrepare,
     AdspStart,
-    /// A flat range (`slave << 16 | address`) of SPMI PMIC registers readable through `PMIC`.
-    PmicRead,
-    /// A named PMIC control profile (base = profile number, size 1); see `dross_abi::pmic::control`.
-    PmicControl,
+    /// Fixed finite KeyWait qualification operation on admitted SDM845 probes.
+    QcomKeyWait,
     /// A remote processor's SecureFirmware (base = `dross_abi::secure_firmware::MSS`, size 1): opens its session; or
     /// WLAN's (base `WLAN`), whose two operations run on the modem's session.
     SecureFirmware,
@@ -87,8 +87,8 @@ impl Resource {
 
     pub fn sub(&self, base: u64, size: u64) -> Result<Resource, Error> {
         if matches!(self.kind,Kind::AudioCutoff|Kind::SioAdmacDeny|Kind::PcieColdDeny
-            |Kind::AdspPrepare|Kind::AdspStart|Kind::PmicControl
-            |Kind::SecureFirmware|Kind::QcomIpc) { return Err(Error::AccessDenied); }
+            |Kind::AdspPrepare|Kind::AdspStart|Kind::QcomKeyWait
+            |Kind::SecureFirmware|Kind::QcomIpc|Kind::BtUart) { return Err(Error::AccessDenied); }
         if size == 0 || !self.covers(base, size) {
             return Err(Error::OutOfRange);
         }
@@ -157,7 +157,7 @@ impl Resource {
         if self.kind!=Kind::AudioCutoff{return Err(Error::WrongType)}
         let admitted=matches!(self.base,dross_abi::audio_cutoff::NATIVE_LOW_SCOPE|dross_abi::audio_cutoff::NATIVE_MUTED_INIT_SCOPE);
         #[cfg(feature="audio-cutoff-fixture")]
-        let admitted=admitted||matches!(self.base,dross_abi::audio_cutoff::FIXTURE_SCOPE|dross_abi::audio_cutoff::FIXTURE_OWNER_SCOPE|dross_abi::audio_cutoff::FIXTURE_CLOSE_SCOPE);
+        let admitted=admitted||matches!(self.base,dross_abi::audio_cutoff::FIXTURE_SCOPE|dross_abi::audio_cutoff::FIXTURE_OWNER_SCOPE|dross_abi::audio_cutoff::FIXTURE_CLOSE_SCOPE|dross_abi::audio_cutoff::FIXTURE_EXIT_SCOPE);
         if !admitted||self.size!=1{return Err(Error::AccessDenied)}Ok(self.base)
     }
     pub fn device_timestamp_scope(&self) -> Result<u64, Error> {

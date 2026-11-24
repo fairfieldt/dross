@@ -8,10 +8,13 @@ must and must not have (failures default to panics, kernel faults and checks FAI
 desktop_graph's lines, rv64/build-graph.py) sets `graph`, whose build line is init's `DROSS_SOURCE_SHA=SOURCE`, and
 `live`: it doesn't halt, so the run ends at `expect` and the warm reset after it stops the system. `build-line` names
 another image's build line before the source (`rv-nvme: build ` for rv64/build.sh rv-nvme's images)."""
+import errno
 import fcntl
 import importlib.util
 import json
 import os
+import plistlib
+import select
 import shlex
 import subprocess
 from pathlib import Path
@@ -40,21 +43,28 @@ def load_runner():
 class RestoringConsole(netboot.Console):
     def __init__(self, port, log):
         self.log = log
-        self.fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        self.fd = None
+        self.open_port(port)
+
+    def open_port(self, port):
+        fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         try:
-            fcntl.ioctl(self.fd, termios.TIOCEXCL)
-            self.previous = termios.tcgetattr(self.fd)
-            attrs = termios.tcgetattr(self.fd)
+            fcntl.ioctl(fd, termios.TIOCEXCL)
+            self.previous = termios.tcgetattr(fd)
+            attrs = termios.tcgetattr(fd)
             attrs[0] = attrs[1] = attrs[3] = 0
             attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
             attrs[4] = attrs[5] = termios.B115200
             attrs[6][termios.VMIN] = attrs[6][termios.VTIME] = 0
-            termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
         except BaseException:
-            os.close(self.fd); raise
+            os.close(fd); raise
+        self.fd = fd
         self.pending = b''; self.sent = 0; self.carry = b''
 
     def close(self):
+        if self.fd is None:
+            return
         try:
             termios.tcsetattr(self.fd, termios.TCSANOW, self.previous)
             if termios.tcgetattr(self.fd) != self.previous: raise RuntimeError('UART settings not restored')
@@ -74,8 +84,81 @@ class BoundedImageServer(netboot.ImageServer):
         self.log.write(output); self.log.flush()
 
 
+def board_uart(registry):
+    """Match OpenOCD's unique Dual RS232-HS device and take only its channel B."""
+    def children(nodes):
+        for node in nodes:
+            yield node
+            yield from children(node.get('IORegistryEntryChildren', ()))
+
+    devices = {node['locationID']: node for node in children(registry)
+               if node.get('idVendor') == 0x0403 and node.get('idProduct') == 0x6010
+               and node.get('USB Product Name') == 'Dual RS232-HS'
+               and 'bInterfaceNumber' not in node and 'locationID' in node}
+    if len(devices) != 1:
+        raise RuntimeError('expected exactly one Five FT2232H debug bridge')
+    ports = {serial['IOCalloutDevice'] for iface in children(devices.values())
+             if iface.get('bInterfaceNumber') == 1 for serial in children([iface])
+             if serial.get('IOCalloutDevice', '').startswith('/dev/cu.usbserial-')}
+    if len(ports) != 1:
+        raise RuntimeError('expected exactly one Five channel B UART')
+    return ports.pop()
+
+
 class Backend:
-    def __init__(self, out, manifest): self.out = out; self.manifest = manifest
+    def __init__(self, out, manifest):
+        self.out = out
+        self.manifest = manifest
+        self.port = self.discover_uart()
+
+    @staticmethod
+    def discover_uart():
+        registry = subprocess.check_output(['ioreg', '-a', '-r', '-l', '-c', 'IOUSBHostDevice', '-w0'], timeout=10)
+        return board_uart(plistlib.loads(registry))
+
+    def attended_start(self, console):
+        baseline = json.loads((self.out/'baseline.json').read_text())
+        if not all(baseline.get(k) for k in ('warm_reset', 'board_identity_verified', 'stock_uboot_prompt')):
+            raise RuntimeError('attended cold start requires verified idle stock firmware')
+        termios.tcflush(console.fd, termios.TCIFLUSH)
+        with (self.out/'cold-uart-armed.json').open('x') as receipt:
+            json.dump({'ticket': os.environ['GPUQ_TICKET'], 'uart': self.port,
+                       'armed_unix': time.time()}, receipt)
+        print('Waiting for an attended AC cycle and the fresh SPL banner.', flush=True)
+        deadline = time.monotonic() + 600
+        prefix = b'U-Boot SPL '
+        carry = b''
+        while time.monotonic() < deadline:
+            if console.fd is None:
+                try:
+                    self.port = self.discover_uart()
+                    console.open_port(self.port)
+                except (FileNotFoundError, RuntimeError):
+                    time.sleep(.1)
+                    continue
+            if not select.select([console.fd], [], [], .2)[0]:
+                continue
+            try:
+                data = os.read(console.fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError as error:
+                if error.errno not in (errno.ENXIO, errno.EIO, errno.ENODEV):
+                    raise
+                data = b''
+            if not data:
+                os.close(console.fd)
+                console.fd = None
+                carry = b''
+                continue
+            carry += data
+            start = carry.find(prefix)
+            if start >= 0:
+                console.carry = carry[start:]
+                return
+            carry = carry[-len(prefix):]
+        raise TimeoutError('no fresh SPL banner during attended cold start')
+
     def run(self, session=None):
         runner = load_runner()
         runner.netboot.Console = RestoringConsole
@@ -87,7 +170,7 @@ class Backend:
             # A standalone acceptance image carries its programs: no bundle.
             bundle = self.out/'artifacts/desktop.bundle'
             sys.argv = [str(RV64/'run-unmatched.py'), str(self.out/'artifacts/kernel.Image'),
-                        *(['--initrd', str(bundle)] if bundle.exists() else []), '--port', '/dev/cu.usbserial-211201',
+                        *(['--initrd', str(bundle)] if bundle.exists() else []), '--port', self.port,
                         '--log', str(self.out/'uart.log'), '--expect', options.get('expect', build_marker(self.manifest)),
                         '--timeout', str(self.manifest['duration_seconds'])]
             for line in options.get('type', []): sys.argv += ['--type', line]
@@ -111,7 +194,10 @@ class Backend:
                     return result
                 runner.netboot.fetch = verified_fetch
                 runner.netboot.ImageServer = BoundedImageServer
-            runner.main()
+            if options.get('attended-cold'):
+                runner.main(attended_start=self.attended_start)
+            else:
+                runner.main()
         finally:
             if session is not None:
                 runner.netboot.fetch = old_fetch
@@ -120,7 +206,7 @@ class Backend:
     def warm_reset(self, name):
         runner = load_runner()
         with (self.out/(name+'-uart.log')).open('xb') as uart, (self.out/(name+'-jtag.log')).open('xb') as debug:
-            console = RestoringConsole('/dev/cu.usbserial-211201', uart)
+            console = RestoringConsole(self.port, uart)
             try:
                 runner.run_jtag(RV64/'unmatched.cfg', debug, 'init; reset run; shutdown', timeout=20)
                 console.start_of_boot(30); console.until(b'Hit any key to stop autoboot', 30)

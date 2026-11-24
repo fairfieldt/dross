@@ -352,7 +352,8 @@ impl Charger {
     pub fn fv_microvolts(&self) -> u32 {
         FV_MIN_UV + self.fv_raw as u32 * FV_STEP_UV
     }
-    pub fn charging_enabled(&self) -> bool {
+    /// Software command bit only; CHGR_CFG2 may select pin control. See charge_path_line for hardware status.
+    pub fn enable_command_set(&self) -> bool {
         self.enable_cmd & CHARGING_ENABLE_CMD_BIT != 0
     }
     pub fn jeita_hard(&self) -> bool {
@@ -526,6 +527,10 @@ impl Summary {
     pub fn charger_line(&self) -> impl fmt::Display + '_ {
         Line(self, Kind::Charger)
     }
+    /// Charge enable command vs actual hardware status, and the current cap after thermal compensation.
+    pub fn charge_path_line(&self) -> impl fmt::Display + '_ {
+        Line(self, Kind::ChargePath)
+    }
     /// The one-line result: percent, voltage, current, temperature, USB, state.
     pub fn brief(&self) -> impl fmt::Display + '_ {
         Line(self, Kind::Brief)
@@ -562,6 +567,7 @@ enum Kind {
     Gauge,
     Usb,
     Charger,
+    ChargePath,
     Brief,
 }
 struct Line<'a>(&'a Summary, Kind);
@@ -618,12 +624,12 @@ impl fmt::Display for Line<'_> {
             ),
             Kind::Charger => write!(
                 f,
-                "charger state={} phase={} step={} en={} fcc={}mA pre={}mA fv={} jeita=hard:{} soft:{:x} cc-{}mA \
+                "charger state={} phase={} step={} cmd={} fcc={}mA pre={}mA fv={} jeita=hard:{} soft:{:x} cc-{}mA \
                  temp={:x} err={:02x} wd={} bark={}s bite={:x} stop={} wd-sts={}",
                 c.state().name(),
                 c.phase().name(),
                 c.step(),
-                c.charging_enabled() as u8,
+                c.enable_command_set() as u8,
                 c.fcc_ma(),
                 c.pre_ma(),
                 Millivolts(c.fv_microvolts()),
@@ -638,6 +644,17 @@ impl fmt::Display for Line<'_> {
                 c.bite_stops_charging() as u8,
                 (c.wdog_status & BARK_BITE_STATUS_BIT) as u8
             ),
+            Kind::ChargePath => {
+                // R11 qpnp-smb2.c configures CHGR_CFG2 bits 7:6 = 0 for software control, active high.
+                // STATUS_4 is post-JEITA FCC; STATUS_5 (not the command) reports the internal charge path.
+                let post = c.status[(BATTERY_CHARGER_STATUS_4 - BATTERY_CHARGER_STATUS_1) as usize];
+                let path = c.status[(BATTERY_CHARGER_STATUS_5 - BATTERY_CHARGER_STATUS_1) as usize];
+                write!(f, "charge-path cmd={} src-bit={} polarity-bit={} valid-input={} disabled={} force-zero={} enabled={} post-jeita-raw={:02x}",
+                    c.enable_command_set() as u8, (c.cfg2 & CHG_EN_SRC_BIT != 0) as u8, (c.cfg2 & CHG_EN_POLARITY_BIT != 0) as u8,
+                    (path & VALID_INPUT_POWER_SOURCE_BIT != 0) as u8, (path & DISABLE_CHARGING_BIT != 0) as u8,
+                    (path & FORCE_ZERO_CHARGE_CURRENT_BIT != 0) as u8, (path & CHARGING_ENABLE_BIT != 0) as u8,
+                    post)
+            }
             Kind::Brief => write!(
                 f,
                 "soc={}% vbat={}mV ibat={} temp={} usb={} state={}",

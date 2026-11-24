@@ -24,6 +24,8 @@ mod soak;
 mod channel_cycles;
 mod launch_tests;
 mod sdk_tests;
+mod file_tests;
+mod log_tests;
 mod network_tests;
 mod network_extension_tests;
 mod service_tests;
@@ -37,6 +39,18 @@ fn main(boot: Handle) -> i32 {
         "exit42" => 42,
         "bench" => bench::run(&b, false),
         "clock" => bench::run(&b, true),
+        "native-log" => log_tests::run(&b),
+        "native-protocols" => {
+            let mut t = Tally { passed: 0, failed: 0 };
+            network_tests::run(&mut t);
+            network_extension_tests::run(&mut t);
+            file_tests::adverse(&mut t);
+            if b.handle("files").is_some() {
+                file_tests::real(&mut t, &b);
+            }
+            println!("selftest native protocols: {} passed, {} failed", t.passed, t.failed);
+            i32::from(t.failed != 0)
+        },
         "sdk-exhaustion" => sdk_tests::exhaustion(),
         "budget-probe" => account_tests::probe(&b),
         "budget-hold" => account_tests::hold(&b),
@@ -259,6 +273,7 @@ fn run_all(b: &Bootstrap) -> i32 {
     sdk_tests::run(&mut t, b);
     network_tests::run(&mut t);
     network_extension_tests::run(&mut t);
+    file_tests::adverse(&mut t);
     service_tests::run(&mut t, b);
 
     if let Some(account) = b.handle("account/test") {
@@ -528,7 +543,8 @@ fn run_all(b: &Bootstrap) -> i32 {
     t.check("oversized spawn CPU rejected", bad_cpu && kept_boot, "");
     let bad_image = sys::spawn(image, "bad-elf", Some(boot), u64::MAX) == Err(Error::BadElf);
     let restored = sys::notify_signal(boot, 2).is_ok() && sys::notify_wait(boot, 0) == Ok(2);
-    let bad_linux = sys::spawn_linux(image, &["bad-elf"], &[], Some(boot)) == Err(Error::BadElf);
+    let unix_launch = b.handle("unix-launch");
+    let bad_linux = sys::spawn_linux_on(unix_launch, image, &["bad-elf"], &[], Some(boot)) == Err(Error::BadElf);
     let restored_linux = sys::notify_signal(boot, 4).is_ok() && sys::notify_wait(boot, 0) == Ok(4);
     t.check("failed spawn preserves bootstrap", bad_image && restored && bad_linux && restored_linux, "");
     sys::close(boot).unwrap();
@@ -536,14 +552,14 @@ fn run_all(b: &Bootstrap) -> i32 {
     elf[16..18].copy_from_slice(&3u16.to_le_bytes());
     elf[64..68].copy_from_slice(&6u32.to_le_bytes());
     elf[80..88].copy_from_slice(&u64::MAX.to_le_bytes());
-    let phdr_wrap = sys::spawn_linux(image, &["bad-elf"], &[], None) == Err(Error::BadElf);
+    let phdr_wrap = sys::spawn_linux_on(unix_launch, image, &["bad-elf"], &[], None) == Err(Error::BadElf);
     elf[16..18].copy_from_slice(&2u16.to_le_bytes());
     elf[64..68].copy_from_slice(&1u32.to_le_bytes());
     elf[72..80].copy_from_slice(&8192u64.to_le_bytes());
     elf[80..88].copy_from_slice(&4096u64.to_le_bytes());
     elf[96..104].copy_from_slice(&0u64.to_le_bytes());
     elf[104..112].copy_from_slice(&4096u64.to_le_bytes());
-    let phdr_underflow = sys::spawn_linux(image, &["bad-elf"], &[], None) == Err(Error::BadElf);
+    let phdr_underflow = sys::spawn_linux_on(unix_launch, image, &["bad-elf"], &[], None) == Err(Error::BadElf);
     t.check("malformed Linux ELF headers", phdr_wrap && phdr_underflow, "");
     sys::vm_unmap(addr, 8192).unwrap();
     sys::close(image).unwrap();
@@ -842,19 +858,13 @@ fn run_all(b: &Bootstrap) -> i32 {
     if t.failed == 0 { 0 } else { 1 }
 }
 
-/// Whether a kernel log record (LOG_READ) ends with exactly `line`.
+/// Whether a native diagnostic record contains exactly `line`.
 fn log_has(system: Handle, line: &str) -> bool {
     let mut cursor = 0u64;
-    let mut record = alloc::vec![0u8; 16 << 10];
-    while let Ok(n) = sys::raw(dross_abi::sys::LOG_READ,
-        [system.0 as u64, &mut cursor as *mut u64 as u64, record.as_mut_ptr() as u64, record.len() as u64, 0, 0])
-    {
-        let text = &record[..n as usize];
-        let text = text.strip_suffix(b"\n").unwrap_or(text);
-        if let Some(at) = text.iter().position(|&b| b == b';') {
-            if &text[at + 1..] == line.as_bytes() {
-                return true;
-            }
+    let mut buffer = alloc::vec![0u8; 16 << 10];
+    while let Ok(record) = sys::log_read_record(system, &mut cursor, &mut buffer) {
+        if record.text == line.as_bytes() {
+            return true;
         }
     }
     false

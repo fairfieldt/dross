@@ -15,6 +15,7 @@ parser.add_argument('manifest', type=Path, nargs='?', default=prepare.HERE / 'sm
 parser.add_argument('--bin', action='append', default=[], help='Build only these Cargo binary targets')
 parser.add_argument('--features', help="Cargo features of the manifest's package")
 parser.add_argument('--config', action='append', default=[], help="Cargo configuration, as cargo's --config")
+parser.add_argument('--locked', action='store_true', help='Require the manifest lockfile to remain unchanged')
 args = parser.parse_args()
 library = prepare.prepare()
 env = dict(os.environ, RUSTC_BOOTSTRAP='1', __CARGO_TESTS_ONLY_SRC_ROOT=str(library))
@@ -27,6 +28,8 @@ command = ['cargo', 'build', '--release', '--message-format=json', '--manifest-p
                 '--target', str(prepare.OUT / f'{args.arch}-unknown-dross.json'),
                 '-Zjson-target-spec', '-Zbuild-std=std,panic_abort', '-Zbuild-std-features=compiler-builtins-mem']
 command.extend(arg for name in args.bin for arg in ['--bin', name])
+if args.locked:
+    command.append('--locked')
 if args.features:
     command += ['--features', args.features]
 command.extend(arg for value in args.config for arg in ['--config', value])

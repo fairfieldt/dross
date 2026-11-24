@@ -13,9 +13,9 @@ import five_run
 
 GOOD = {'warm_reset': True, 'board_identity_verified': True, 'stock_uboot_prompt': True}
 SOURCE = 'a'*40
-STARTUP = '\n'.join(['rv-desktop: build '+SOURCE, *desktop.READY_REQUIRED])+'\n'
-ENDED = '\n'.join(desktop.CLEANUP_REQUIRED)+\
-    '\nrv-desktop: launcher owned-child stop send Ok(()), ack Ok((8, 0)), exit Ok(0)\n'
+STARTUP = '\n'.join(['DROSS_SOURCE_SHA='+SOURCE, 'unix-netd: netd: DHCP bound 192.168.0.71/24 from 192.168.0.1',
+                     *desktop.READY_REQUIRED])+'\n'
+ENDED = 'powerd: powerd: Restart requested\n'+'\n'.join(desktop.CLEANUP_REQUIRED)+'\n'
 
 
 class Clock:
@@ -56,10 +56,13 @@ class Fake:
             if self.mode == 'panic':
                 with (self.out/'uart.log').open('a') as stream: stream.write('kernel fault\n')
     def write(self, data): self.writes.append(data)
-    def until(self, marker, seconds):
-        assert marker == desktop.HALT.encode() and seconds == 60
+    def end(self, out):
+        # A shell's reboot over SSH (request_end): powerd ends the session.
+        self.writes.append('reboot')
         with (self.out/'uart.log').open('a') as stream:
-            stream.write(desktop.HALT if self.mode == 'missing-cleanup' else ENDED)
+            stream.write('powerd: powerd: Restart requested\n'+desktop.END_DONE+'\n' if self.mode == 'missing-cleanup' else ENDED)
+    def until(self, marker, seconds):
+        assert marker == desktop.END_DONE.encode() and seconds == 120
 
 
 class DesktopTests(unittest.TestCase):
@@ -71,13 +74,14 @@ class DesktopTests(unittest.TestCase):
             def lease(out):
                 checks.append(clock())
                 return mode == 'yield' and len(checks) >= 3
-            result = desktop.execute(manifest, out, fake, lambda: (out/'STOP').exists(), lease, clock)
+            with patch.object(desktop, 'request_end', fake.end):
+                result = desktop.execute(manifest, out, fake, lambda: (out/'STOP').exists(), lease, clock)
             receipt = json.loads((out/'READY.json').read_text()) if (out/'READY.json').exists() else None
             return result, receipt, fake, checks
     def test_stop_has_fixed_ready_receipt_then_full_stop_and_restoration(self):
         result, ready, fake, _ = self.execute()
         self.assertEqual(fake.calls, ['baseline', 'run', 'recover'])
-        self.assertEqual(fake.writes, [b'\x04'])
+        self.assertEqual(fake.writes, ['reboot'])
         self.assertEqual(result['status'], 'pass'); self.assertTrue(result['safe_to_release'])
         self.assertTrue(result['normal_teardown_verified']); self.assertTrue(result['restoration_verified'])
         self.assertEqual(result['stop_reason'], 'explicit-stop')
@@ -89,13 +93,13 @@ class DesktopTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 result, ready, fake, checks = self.execute(mode, seconds)
                 self.assertIsNotNone(ready); self.assertEqual(result['status'], status)
-                self.assertEqual(result['stop_reason'], reason); self.assertEqual(fake.writes, [b'\x04'])
+                self.assertEqual(result['stop_reason'], reason); self.assertEqual(fake.writes, ['reboot'])
                 self.assertTrue(result['safe_to_release']); self.assertGreaterEqual(len(checks), 3)
     def test_workload_failure_is_not_erased_by_clean_teardown(self):
         result, ready, fake, _ = self.execute('panic')
         self.assertIsNotNone(ready); self.assertEqual(result['status'], 'fail')
         self.assertTrue(result['safe_to_release']); self.assertIn('kernel fault', result['error'])
-        self.assertEqual(fake.writes, [b'\x04'])
+        self.assertEqual(fake.writes, ['reboot'])
     def test_missing_teardown_retains_custody_despite_stock_uboot_recovery(self):
         result, ready, fake, _ = self.execute('missing-cleanup')
         self.assertIsNotNone(ready); self.assertTrue(result['restoration_verified'])
@@ -112,7 +116,7 @@ class DesktopTests(unittest.TestCase):
     def test_ram_hash_mismatch_never_writes_ready(self):
         result, ready, fake, _ = self.execute('ram-mismatch')
         self.assertIsNone(ready); self.assertEqual(result['status'], 'fail')
-        self.assertIn('SHA-256 receipt mismatch', result['error']); self.assertEqual(fake.writes, [b'\x04'])
+        self.assertIn('SHA-256 receipt mismatch', result['error']); self.assertEqual(fake.writes, ['reboot'])
     def test_normal_profile_has_fixed_checks_and_bounded_lifetime(self):
         manifest = {'target': 'five', 'profile': 'five-desktop', 'duration_seconds': desktop.MAX_SECONDS}
         desktop.validate(manifest)
@@ -129,7 +133,7 @@ class DesktopTests(unittest.TestCase):
             return data
         modules = desktop.normal_bundle(bundle(sorted(desktop.FULL_MODULES)))
         self.assertEqual(set(modules), desktop.FULL_MODULES)
-        for names in (desktop.FULL_MODULES|{'seat-test'}, desktop.FULL_MODULES|{'entropy.seed'}, desktop.FULL_MODULES-{'oscar-six'}):
+        for names in (desktop.FULL_MODULES|{'seat-test'}, desktop.FULL_MODULES|{'entropy.seed'}, desktop.FULL_MODULES-{'oscar-launcher'}):
             with self.assertRaises(ValueError): desktop.normal_bundle(bundle(sorted(names)))
     def test_verified_fetch_receipt_requires_success_and_restores_shared_fetch(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -162,7 +166,7 @@ class DesktopTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); kernel = root/'kernel'; bundle = root/'bundle'
             kernel.write_bytes(b'kernel'); bundle.write_bytes(b'bundle'); out = root/'desktop'
-            args = argparse.Namespace(out=out, kernel=str(kernel), bundle=str(bundle), source=SOURCE, seconds=60)
+            args = argparse.Namespace(out=out, kernel=str(kernel), bundle=str(bundle), source=SOURCE, seconds=60, ssh_key=None)
             with patch.object(desktop.controller_identity, 'inspect', return_value={'fixture':True}), \
                  patch.object(desktop.subprocess, 'Popen') as process:
                 process.return_value.pid = 100
@@ -171,6 +175,57 @@ class DesktopTests(unittest.TestCase):
                 self.assertEqual(process.call_args.kwargs['stdin'], desktop.subprocess.DEVNULL)
                 desktop.stop(out)
             self.assertTrue((out/'STOP').exists()); self.assertFalse((out/'run').exists())
+
+
+
+class GraphTests(unittest.TestCase):
+    def test_missing_fonts_or_refused_power_fail_readiness(self):
+        for line in ['unixd: oscar-term: no fonts: pass them to this program as file/NAME',
+                     'unixd: reboot by unix-terminal-bridge: power request failed (AccessDenied)']:
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp); clock = Clock(); fake = Fake(out, clock, 'stop')
+                manifest = {'target': 'five', 'profile': 'five-desktop', 'source_commit_claimed': SOURCE,
+                            'duration_seconds': 1000, 'artifacts': [{'size': 1, 'sha256': 'a'*64}]*2}
+                original = fake.run
+                def run(session, line=line):
+                    global STARTUP
+                    saved = STARTUP; STARTUP = saved+line+'\n'
+                    try: original(session)
+                    finally: STARTUP = saved
+                fake.run = run
+                with patch.object(desktop, 'request_end', fake.end):
+                    result = desktop.execute(manifest, out, fake, lambda: False, lambda out: False, clock)
+                self.assertFalse((out/'READY.json').exists())
+                self.assertEqual(result['status'], 'fail')
+
+    def test_a_users_restart_boots_the_image_again_and_stop_ends_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp); clock = Clock(); fake = Fake(out, clock, 'none'); boots = []
+            manifest = {'target': 'five', 'profile': 'five-desktop', 'source_commit_claimed': SOURCE,
+                        'duration_seconds': 70000, 'artifacts': [{'size': 1, 'sha256': 'a'*64}]*2}
+            original = fake.run
+            def run(session):
+                boots.append(len(boots)+1)
+                original(session)
+            fake.run = run
+            def drain(seconds, fake=fake, boots=boots):
+                clock.value += 31
+                if (out/'READY.json').exists() and 'Restart requested' not in (out/'uart.log').read_text():
+                    with (out/'uart.log').open('a') as stream:
+                        if len(boots) == 1: stream.write(ENDED)  # the user's reboot
+                        else: (out/'STOP').touch()
+            fake.drain = drain
+            with patch.object(desktop, 'request_end', fake.end):
+                result = desktop.execute(manifest, out, fake, lambda: (out/'STOP').exists(), lambda out: False, clock)
+            self.assertEqual(boots, [1, 2])
+            self.assertEqual(fake.calls, ['baseline', 'run', 'recover', 'run', 'recover'])
+            self.assertEqual(result['stop_reason'], 'explicit-stop'); self.assertEqual(result['status'], 'pass')
+            self.assertTrue((out/'boot-1-uart.log').exists()); self.assertTrue((out/'READY-boot-2.json').exists())
+
+    def test_a_users_restart_ends_the_session_without_a_request(self):
+        log = 'powerd: powerd: Restart requested\n'+'\n'.join(desktop.CLEANUP_REQUIRED)
+        self.assertEqual(desktop.cleanup_problems(log), [])
+        self.assertTrue(desktop.cleanup_problems('\n'.join(desktop.CLEANUP_REQUIRED)))
 
 
 if __name__ == '__main__': unittest.main()

@@ -23,6 +23,11 @@ settings = {{Settings}}
 restart = {{Restart}}
 shut-down = {{Shut Down}}
 
+power-title = {{Shut Down}}
+power-banner = {{Dross}}
+power-question = {{What do you want the computer to do?}}
+power-cancel = {{Cancel}}
+
 permission-title = {{Permission}}
 permission-microphone = {{{$command} wants to listen to the microphone.}}
 permission-bluetooth = {{{$command} wants to find and connect Bluetooth devices.}}

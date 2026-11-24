@@ -8,6 +8,10 @@ from pathlib import Path, PurePosixPath
 import struct
 import tarfile
 import urllib.request
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import pinned  # noqa: E402
 
 LOCK = Path(__file__).with_name('tools-riscv64.lock')
 DISK = '/disk/tools'
@@ -189,16 +193,8 @@ def configure_root(archive, manifest, loader_bytes):
 
 
 def fetch_file(entry, cache):
-    path = cache / entry['filename']
-    if not path.exists():
-        partial = path.with_suffix('.partial')
-        with urllib.request.urlopen(entry['url'], timeout=120) as response, partial.open('wb') as dest:
-            while chunk := response.read(1024 * 1024):
-                dest.write(chunk)
-        partial.replace(path)
-    if path.stat().st_size != entry['bytes'] or file_sha256(path) != entry['sha256']:
-        raise ValueError(f'{path.name}: checksum/size mismatch')
-    return path
+    # Upstream mirrors drop old versions: the input store (tools/pinned.py) keeps the locked file.
+    return pinned.fetch(entry.get('url'), entry['sha256'], cache / entry['filename'], entry['bytes'])
 
 
 def rust_rpath_aliases(files):

@@ -7,7 +7,7 @@
 //! With no `ethernet` channel it is the console: an ACM serial port carrying the kernel log, until the boot clock reaches
 //! `usb-until-ms`, then it takes itself off the bus and exits. Every step names itself on the screen before it runs, and a
 //! failure names the step.
-use crate::console::{Console, Restart, Source, kmsg_line};
+use crate::console::{Console, Restart, Source, diagnostic_line, kmsg_line};
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::descriptors::{Class, Identity, Macs};
 use crate::gadget::Driver;
@@ -148,26 +148,29 @@ impl Channel for Endpoint {
     }
 }
 
-/// The kernel log, oldest record kept first, through `LOG_READ`.
+/// The kernel log, oldest record kept first.
 struct KernelLog {
     system: Handle,
     cursor: u64,
     record: Vec<u8>,
+    legacy: bool,
 }
 
 impl Source for KernelLog {
     fn next(&mut self, out: &mut Vec<u8>) -> bool {
-        let arguments = [
-            self.system.0 as u64,
-            &mut self.cursor as *mut u64 as u64,
-            self.record.as_mut_ptr() as u64,
-            self.record.len() as u64,
-            0,
-            0,
-        ];
-        match sys::raw(dross_rt::abi::sys::LOG_READ, arguments) {
-            Ok(length) => {
-                kmsg_line(&self.record[..length as usize], out);
+        if !self.legacy {
+            match sys::log_read_record(self.system, &mut self.cursor, &mut self.record) {
+                Ok(record) => {
+                    diagnostic_line(record.header.monotonic_us, record.text, out);
+                    return true;
+                }
+                Err(dross_rt::Error::BadSyscall) => self.legacy = true,
+                Err(_) => return false,
+            }
+        }
+        match sys::log_read_kmsg(self.system, &mut self.cursor, &mut self.record) {
+            Ok(record) => {
+                kmsg_line(record, out);
                 true
             }
             Err(_) => false,
@@ -327,8 +330,10 @@ pub fn run(boot: &Bootstrap, this: &Run) -> Result<Option<Restart>, Error> {
     let mut until = requested.map(|ms| ms.min(UNTIL_MS_MAX));
     println!("usb: console={} network={} until {:?} ms", system.is_some() as u8, ethernet.is_some() as u8, until);
     let mut driver = bring_up(boot, identity, this.restarted)?;
-    // Records are lines of at most 4096 bytes and a header; LOG_READ refuses a record too long for the buffer.
-    let mut log = system.map(|system| KernelLog { system, cursor: this.cursor, record: alloc::vec![0; 16 << 10] });
+    // An ordinary record fits 16 KiB, including the longest program line.
+    let mut log = system.map(|system| KernelLog {
+        system, cursor: this.cursor, record: alloc::vec![0; 16 << 10], legacy: false,
+    });
     let mut console = Console::new();
     let wake = sys::notify_create().map_err(|_| Error::Power("notification"))?;
     step("run", driver.start())?;
@@ -417,6 +422,11 @@ pub fn run(boot: &Bootstrap, this: &Run) -> Result<Option<Restart>, Error> {
                 }
                 if !opened && driver.console_open() {
                     opened = true;
+                    // Optional startup dependency. Observation is stronger than power-on or
+                    // enumeration: the host asserted DTR on this actual ACM interface.
+                    if let Some(ready)=boot.handle("console-ready") {
+                        sys::channel_write(ready,b"ready",&[]).map_err(|_|Error::ChannelClosed)?;
+                    }
                     println!("usb: host opened the console t={}ms", milliseconds() - started);
                 }
                 if network.is_some() && linked != driver.link().up {

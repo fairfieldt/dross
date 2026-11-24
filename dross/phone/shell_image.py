@@ -55,6 +55,7 @@ REPO = ROOT.parent
 sys.path.insert(0, str(ROOT / 'phone'))
 import enchilada_dtb  # noqa: E402
 import fdt  # noqa: E402
+import spmi  # noqa: E402
 
 # Panel pixels, as aarch64/phone.py has them for the same phones (the 6's notch, the 6T's teardrop); the
 # cutouts are estimates until they are measured. The board comes from the mainline tree's compatible.
@@ -78,15 +79,17 @@ CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-keyboard',
 RESOURCES = 'resources.pack'
 DESKTOP = [*CORE, *[name for name in CARGO_APPS if name not in CORE]]
 # As phone/buttonscheck/grants.json gives them to buttonsd's self test.
-KEYS = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read', 'hardware/qcom-tlmm-gpio24',
+KEYS = ['hardware/qcom-tlmm-gpio24',
         'hardware/qcom-tlmm-gpio52', 'hardware/qcom-tlmm-gpio124', 'hardware/qcom-tlmm-gpio126', 'resource/qcom-tlmm-irq']
 # The touchscreen's (kernel qcom_touch_power.rs): power profile 4, I2C12's registers and interrupt, and its five pins.
 TOUCH = ['@resource/qcom-touch-power=resource/qcom-touch-power', '@resource/qcom-touch-se=resource/qcom-touch-se',
          '%se-base=$qcom-touch-se-base', '%se-size=$qcom-touch-se-size',
          '@resource/qcom-touch-irq=resource/qcom-touch-irq', '%irq=$qcom-touch-irq-source',
          *[f'@hardware/qcom-tlmm-gpio{pin}=hardware/qcom-tlmm-gpio{pin}' for pin in (49, 50, 88, 99, 125)]]
-# driver/pmi8998-battery GRANTS: read-only.
-BATTERY = ['resource/qcom-pmic-revid-read', 'resource/qcom-pmic-charger-read', 'resource/qcom-pmic-fg-read']
+# The 6T's pack gauge (kernel qcom_gauge_power.rs): power profile 9, SE10's registers and its two bus pads.
+GAUGE = ['@resource/qcom-gauge-power=resource/qcom-gauge-power', '@resource/qcom-gauge-se=resource/qcom-gauge-se',
+         '%se-base=$qcom-gauge-se-base', '%se-size=$qcom-gauge-se-size',
+         *[f'@hardware/qcom-tlmm-gpio{pin}=hardware/qcom-tlmm-gpio{pin}' for pin in (55, 56)]]
 # dwc3d's grants (user/dwc3d/README.md). ufsd installs the Apps/UFS domain when it starts and the USB bank goes beside
 # it: dwc3d asks for the bank until it is there. dwc3d has no UFS grant.
 USB = ['%ufs-domain=ufsd', '@resource/qcom-usb-power=resource/qcom-usb-power',
@@ -119,11 +122,16 @@ TAIL_MS = 11_000
 
 
 def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha=None, browser='', wifi_check=None,
-                  soak_minutes=30):
+                  soak_minutes=30, preserve_disk=False, hardware_check=False):
     """init.conf for normal use, or with `probe_ms` for a test session that long under the probe watchdog: the one
     desktop graph (desktop/tools/desktop_graph.py) with the phone's devices (desktop/oscar/platforms/phone.toml).
     `browser` is the launcher's words for the browser's assets (browser_input.launcher_words)."""
     import desktop_graph
+    if preserve_disk and (board != 'enchilada' or probe_ms is None or fresh_disk or bluetooth or wifi_check):
+        raise ValueError('preserve-disk requires a finite OnePlus 6 probe and excludes fresh-disk')
+    if hardware_check and (probe_ms is not None or fresh_disk):
+        raise ValueError('hardware-check uses normal deadlines and preserves the existing disk')
+    read_only = preserve_disk or hardware_check
     width, height = PANEL[board]['size']
     cutout = PANEL[board]['cutout']
     if probe_ms is None:
@@ -136,21 +144,60 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
         usb, session_ms, usb_line = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms, 'native'
         end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot']
     values = {'ufs': ' '.join(UFS), 'modem_files': ' '.join(MODEM_FILES), 'modem': ' '.join(MODEM),
-              'disk_fresh': ' %disk-fresh=1' if fresh_disk else '', 'usb': ' '.join(USB) + ' ' + usb, 'usb_line': usb_line,
-              'session_ms': session_ms, 'touch': ' '.join(TOUCH), 'keys': ' '.join(f'@{name}={name}' for name in KEYS),
-              'battery': ' '.join(f'@{name}={name}' for name in BATTERY), 'end': end,
+              'disk_fresh': ' %disk-fresh=1' if fresh_disk else ' %disk-preserve=1' if read_only else '', 'usb': ' '.join(USB) + ' ' + usb, 'usb_line': usb_line,
+              'session_ms': session_ms, 'touch': ' '.join(TOUCH), 'gauge': ' '.join(GAUGE), 'keys': ' '.join(f'@{name}={name}' for name in KEYS),
+              'spmi_owner': spmi.owner_line('spmi-keys', 'spmi-vibra', 'spmi-battery'), 'end': end,
               'cutout': f'{cutout[0]}x{cutout[1]}', 'keyboard_width': width // SCALE, 'keyboard_height': height // SCALE,
               'max_width': width // SCALE - 12, 'max_height': height // SCALE - 28,
               'bt_patch_bytes': BT_FIRMWARE['crbtfw21'][1], 'bt_nvm_bytes': BT_FIRMWARE['crnv21'][1],
               'wifi_check': wifi_check or '', 'soak_minutes': f' %minutes={soak_minutes}' if wifi_check == 'soak' else ''}
-    checks = {*(['wifi-check'] if wifi_check else []), *(['soak'] if wifi_check == 'soak' else [])}
+    checks = {*(['wifi-check'] if wifi_check else []), *(['soak'] if wifi_check == 'soak' else []),
+              *(['hardware-check'] if hardware_check else []),
+              # Native charging (qcom-gauged and powerd's charge owner) is the 6T's: its gauge is the one admitted.
+              *(['charging'] if board == 'fajita' else [])}
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     # Nothing is routed beyond the cable, so no Tailscale; Home opens on its own, so no %start.
     # Wi-Fi on every phone image (phone.toml's [features.wifi]): qcom-wland and the modem started at boot.
-    return desktop_graph.init_conf('phone', source_sha=source_sha or '0' * 40, fonts=fonts,
+    conf = desktop_graph.init_conf('phone', source_sha=source_sha or '0' * 40, fonts=fonts,
                                    resources=f'@module/{RESOURCES}=pack',
-                                   features={'browser', 'wifi', *checks, *(['bluetooth'] if bluetooth else [])}, values=values,
-                                   start='', tailscale=False, launcher_extra=browser)
+                                   features={'browser', *([] if preserve_disk else ['wifi']), *checks, *(['bluetooth'] if bluetooth else [])}, values=values,
+                                   start='', tailscale=False, launcher_extra=browser, read_only=read_only)
+
+    if preserve_disk:
+        # Never format, even if userdata is unrecognized. fsd verifies the
+        # same pinned UUID *before* mounting. ufsd never clears or marks a
+        # slot in this mode. Refuse graph drift rather than boot a weaker probe.
+        skip = ('service boot-slots ', 'send bootgood ', 'start /bin/busybox sh /etc/linux-root.sh ',
+                'service phone-modemd ', 'service modemd ')
+        lines = [line for line in conf.splitlines() if not line.startswith(skip)]
+        conf = '\n'.join(lines).replace(' %format=1 ', ' ') + '\n'
+        fsd = [line.split() for line in lines if line.startswith('service fsd ')]
+        if (len(fsd) != 1 or '%uuid=0f5ca7d1-5c00-4d15-8000-70686f6e6521' not in fsd[0]
+                or any(w.startswith(('%format=', '%replace=')) for l in conf.splitlines() if l.startswith('service fsd ') for w in l.split())
+                or any(w in conf for w in ('%disk-fresh=', '%writable=1', '%modem-start=boot', 'service qcom-wland '))
+                or not any(l.startswith('service ufsd ') and '%disk-preserve=1' in l.split() for l in lines)):
+            raise ValueError('cannot verify the existing-filesystem-only probe configuration')
+    if hardware_check:
+        # RAM qualification may read existing userdata. The graph neither
+        # formats it nor publishes a successful boot to the slot service.
+        lines = []
+        for line in conf.splitlines():
+            if line.startswith(('service boot-slots ', 'send bootgood ')):
+                continue
+            if line.startswith('service fsd '):
+                line = ' '.join(word for word in line.split() if not word.startswith('%format='))
+            if line.startswith('service '):
+                line = ' '.join(word for word in line.split() if not word.startswith('%shipped='))
+            if line.startswith('service /usr/sbin/dropbear '):
+                key = '/tmp/phone-check-hostkey'
+                lines.append(f'check /usr/sbin/dropbearkey 0 -t ed25519 -f {key}')
+                line = line.removesuffix(' -R') + f' -r {key}'
+            if line.startswith('broker '):
+                line = ' '.join(word for word in line.split()
+                                if not word.startswith(('@bootslotview=', '%rules/boot-slots=')))
+            lines.append(line)
+        conf = '\n'.join(lines) + '\n'
+    return conf
 
 
 def sha(path):
@@ -170,6 +217,34 @@ def client_key(board):
     return key.with_suffix('.pub')
 
 
+def shell_modules(a, user, desktop, out, built, checks, module, board=None):
+    """The optional bundle inventory, before the four loader and init members. The 6T adds its pack gauge's service."""
+    return [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
+               module(out / 'cargo-spmid/aarch64-unknown-none/release/spmid', 'spmid'),
+               module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),
+               module(out / 'cargo-vibrad/aarch64-unknown-none/release/phone-vibrad', 'phone-vibrad'),
+               module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
+               *([module(user / 'aarch64-unknown-none/release/qcom-gauged', 'qcom-gauged')] if board == 'fajita' else []),
+               module(user / 'aarch64-unknown-none/release/serviced', 'serviced'),
+               module(user / 'aarch64-unknown-none/release/tcp6-relay', 'tcp6-relay'),
+               module(user / 'aarch64-unknown-none/release/fsd', 'fsd'),
+               module(user / 'aarch64-unknown-none/release/powerd', 'powerd'),
+               module(built['unixd'], 'unixd'), module(built['unix-netd'], 'unix-netd'),
+               f'rootfs.tar={out / "rootfs.tar"}',
+               *([module(out / 'cargo-btd/aarch64-unknown-none/release/phone-btd', 'btd'),
+                  *[f'{name}={out / name}' for name in BT_FIRMWARE]] if a.bluetooth else []),
+               module(user / 'aarch64-unknown-none/release/ufsd', 'ufsd'),
+               *([module(user / 'aarch64-unknown-none/release/boot-slots', 'boot-slots')] if not a.hardware_check else []),
+               module(user / 'aarch64-unknown-none/release/phone-modemd', 'phone-modemd'),
+               module(user / 'aarch64-unknown-none/release/modemd', 'modemd'),
+               module(user / 'aarch64-unknown-none/release/qcom-wland', 'qcom-wland'), *checks,
+               f'bdwlan={out / "bdwlan.bundle"}',
+               *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
+               *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
+               f'{RESOURCES}={out / RESOURCES}',
+               *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--stock', type=Path, required=True, help='stock appended DTB')
@@ -187,6 +262,7 @@ def main():
     p.add_argument('--fresh-disk', action='store_true',
                    help="a test image whose disk starts empty: ufsd clears the userdata partition's file system "
                         'at boot and fsd formats it anew; everything on the disk is lost, at every boot of this image')
+    p.add_argument('--preserve-disk', action='store_true', help='finite OnePlus 6 probe: only mount the existing Oscar filesystem; no format, Android replacement, or boot slot marking')
     p.add_argument('--authorized-key', type=Path, metavar='PUB',
                    help="the public key root logs in with (default: the phone's own in ~/.config/dross/oneplus-6{,t})")
     p.add_argument('--wifi-check', choices=['read', 'cycle', 'power', 'soak'],
@@ -195,6 +271,8 @@ def main():
     p.add_argument('--soak-minutes', type=int, default=30)
     p.add_argument('--probe', type=int, metavar='SESSION_MS',
                    help='a test image: the probe watchdog, a USB session this long (10000..600000), then a reboot')
+    p.add_argument('--hardware-check', action='store_true',
+                   help='RAM trial with a touch-driven button, slider and vibration check on read-only userdata')
     browser_input.add_arguments(p, 'aarch64')
     a = p.parse_args()
     browser_input.resolve(p, a, 'aarch64', program=False)
@@ -208,9 +286,13 @@ def main():
               if not any(grant[1].startswith(f'grant/{left}/') for left in a.without)}
     if a.probe is not None and not 10_000 <= a.probe <= 600_000:
         p.error('--probe must be 10000..600000: the kernel refuses a longer USB session')
+    if a.hardware_check and (a.probe is not None or a.fresh_disk):
+        p.error('--hardware-check uses normal deadlines and preserves the existing disk')
     out, record = a.out.resolve(), a.record.resolve()
     if out.exists() or record.exists():
         p.error('fresh --out and --record required; never replace an artifact that was booted')
+    if a.preserve_disk and (a.fresh_disk or a.probe is None):
+        p.error('--preserve-disk requires --probe and excludes --fresh-disk')
     inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
     unix = ROOT / 'unix/target/aarch64'
     built = {'unixd': unix / 'kernel/aarch64-unknown-none/release/unixd',
@@ -242,8 +324,9 @@ def main():
                 subprocess.run(['mcopy', '-i', str(source), '::' + path, str(out / name)], check=True)
             if (out / name).stat().st_size != length or sha(out / name) != digest:
                 p.error(f'{path} in {a.bluetooth} is not the pinned file')
-    (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth), a.fresh_disk, a.source_sha if hasattr(a, 'source_sha') else None,
-                                                  browser_input.launcher_words(), a.wifi_check, a.soak_minutes))
+    (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth), a.fresh_disk, head,
+                                                  browser_input.launcher_words(), a.wifi_check, a.soak_minutes,
+                                                  preserve_disk=a.preserve_disk, hardware_check=a.hardware_check))
     commands = []
     env = dict(os.environ, CARGO_NET_OFFLINE='true')
     began = time.time_ns()
@@ -259,6 +342,7 @@ def main():
         cargo = ['cargo', 'build', '--offline', '--locked', '--release', '--target', 'aarch64-unknown-none']
         run([*cargo, '-p', 'dwc3d', '--features', 'native', '--bin', 'dwc3d', '--target-dir', str(user)])
         run([*cargo, '-p', 'qcom-touchd', '--features', 'native', '--bin', 'qcom-touchd', '--target-dir', str(user)])
+        run([*cargo, '-p', 'qcom-gauged', '--features', 'native', '--bin', 'qcom-gauged', '--target-dir', str(user)])
         run([*cargo, '-p', 'dross-serviced', '--target-dir', str(user)])
         run([*cargo, '-p', 'tcp6-relay', '--bin', 'tcp6-relay', '--target-dir', str(user)])
         run([*cargo, '-p', 'fsd', '--bin', 'fsd', '--target-dir', str(user)])
@@ -267,7 +351,8 @@ def main():
         import stage_unix
         stage_unix.stage(unix, out, inputs['authorized-key'])
         run([*cargo, '-p', 'ufsd', '--features', 'native', '--bin', 'ufsd', '--target-dir', str(user)])
-        run([*cargo, '-p', 'boot-slots', '--features', 'native', '--bin', 'boot-slots', '--target-dir', str(user)])
+        if not a.hardware_check:
+            run([*cargo, '-p', 'boot-slots', '--features', 'native', '--bin', 'boot-slots', '--target-dir', str(user)])
         run([*cargo, '-p', 'phone-modemd', '--features', 'native', '--bin', 'phone-modemd', '--target-dir', str(user)])
         run([*cargo, '-p', 'modemd', '--features', 'native', '--bin', 'modemd', '--target-dir', str(user)])
         run([*cargo, '-p', 'qcom-wland', '--features', 'native', '--bin', 'qcom-wland', '--target-dir', str(user)])
@@ -298,51 +383,41 @@ def main():
         for name in CARGO_APPS:
             run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', 'desktop/Cargo.toml',
                  '--target-dir', str(desktop), *RECIPES[name][0]], **BUILD_ENV)
+        if a.hardware_check:
+            run([*cargo, '--manifest-path', 'desktop/Cargo.toml', '--target-dir', str(desktop),
+                 '-p', 'oscar-ui-native', '--features', 'phone-check', '--bin', 'oscar-phone-check'])
+            checks.append(module(desktop / 'aarch64-unknown-none/release/oscar-phone-check', 'oscar-phone-check'))
+        run([*cargo, '--manifest-path', 'user/qcom-pmic/Cargo.toml', '--features', 'native', '--bin', 'spmid',
+             '--target-dir', str(out / 'cargo-spmid')])
         run([*cargo, '--manifest-path', 'user/phone-buttonsd/Cargo.toml', '--target-dir', str(out / 'cargo-buttonsd')])
         run([*cargo, '--manifest-path', 'user/phone-vibrad/Cargo.toml', '--features', 'native', '--bin', 'phone-vibrad',
              '--target-dir', str(out / 'cargo-vibrad')])
         if a.bluetooth:
             run([*cargo, '--manifest-path', 'user/phone-btd/Cargo.toml', '--bin', 'phone-btd',
                  '--target-dir', str(out / 'cargo-btd')])
-        modules = [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
-                   module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),
-                   module(out / 'cargo-vibrad/aarch64-unknown-none/release/phone-vibrad', 'phone-vibrad'),
-                   module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
-                   module(user / 'aarch64-unknown-none/release/serviced', 'serviced'),
-                   module(user / 'aarch64-unknown-none/release/tcp6-relay', 'tcp6-relay'),
-                   module(user / 'aarch64-unknown-none/release/fsd', 'fsd'),
-                   module(user / 'aarch64-unknown-none/release/powerd', 'powerd'),
-                   module(built['unixd'], 'unixd'), module(built['unix-netd'], 'unix-netd'),
-                   f'rootfs.tar={out / "rootfs.tar"}',
-                   *([module(out / 'cargo-btd/aarch64-unknown-none/release/phone-btd', 'btd'),
-                      *[f'{name}={out / name}' for name in BT_FIRMWARE]] if a.bluetooth else []),
-                   module(user / 'aarch64-unknown-none/release/ufsd', 'ufsd'),
-                   module(user / 'aarch64-unknown-none/release/boot-slots', 'boot-slots'),
-                   module(user / 'aarch64-unknown-none/release/phone-modemd', 'phone-modemd'),
-                   module(user / 'aarch64-unknown-none/release/modemd', 'modemd'),
-                   module(user / 'aarch64-unknown-none/release/qcom-wland', 'qcom-wland'), *checks,
-                   f'bdwlan={out / "bdwlan.bundle"}',
-                   *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
-                   *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
-                   f'{RESOURCES}={out / RESOURCES}',
-                   *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
+        modules = shell_modules(a, user, desktop, out, built, checks, module, board)
+        boot_display = ([] if a.hardware_check else
+                        ['--boot-display', str(desktop_graph.write_boot_display('phone', out))])
         run([sys.executable, 'phone/build_enchilada.py', '--stock-dtb', str(inputs['stock']),
              '--mainline-dtb', str(inputs['mainline']), '--out', str(out), '--config', str(out / 'input.conf'),
-             *[x for m in modules for x in ('--module', m)],
+             *[x for m in modules for x in ('--module', m)], *boot_display,
              *(['--normal-use'] if a.probe is None else ['--probe-watchdog', '--usb-session-ms', str(a.probe)])],
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
-             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'ufsd.elf', 'boot-slots.elf', 'phone-modemd.elf', 'modemd.elf',
-             'qcom-wland.elf', 'bdwlan.bundle', 'phone-buttonsd.elf', 'phone-vibrad.elf',
+             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'ufsd.elf', 'phone-modemd.elf', 'modemd.elf',
+             *(['oscar-phone-check.elf'] if a.hardware_check else ['boot-slots.elf']),
+             'qcom-wland.elf', 'bdwlan.bundle', 'spmid.elf', 'phone-buttonsd.elf', 'phone-vibrad.elf',
              'tcp6-relay.elf', 'fsd.elf', 'powerd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
-             *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else [])]
+             *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else []), *(['qcom-gauged.elf'] if board == 'fajita' else [])]
     result = {
         'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head
         and git('status', '--porcelain') == '',
         'time_started_ns': began, 'time_finished_ns': time.time_ns(),
         'mode': ('normal use: no session and no end' if a.probe is None else f'probe: USB session of {a.probe} ms')
-                + ('; fresh disk: userdata cleared and formatted at every boot' if a.fresh_disk else ''),
+                + ('; existing Oscar disk only; no format or slot mark' if a.preserve_disk else '')
+                + ('; fresh disk: userdata cleared and formatted at every boot' if a.fresh_disk else '')
+                + ('; hardware check: read-only userdata' if a.hardware_check else ''),
         'panel': PANEL[board], 'scale': SCALE, 'config': (out / 'input.conf').read_text(),
         'inputs': {k: {'path': str(f), 'bytes': f.stat().st_size, 'sha256': sha(f)} for k, f in inputs.items()},
         'fonts': {name: sha(ROOT / 'desktop/fonts' / name) for name in FONTS},
@@ -350,8 +425,8 @@ def main():
         'commands': commands, 'toolchain': subprocess.check_output(['rustc', '-vV'], text=True),
         'scope': 'CPU oscar-windowd on the firmware framebuffer, %mobile=1 at scale 3 with the notch as %cutout; '
                  'qcom-touchd as a service with touch power profile 4, I2C12, its interrupt and the five touch pins, '
-                 'writing to the seat; phone-buttonsd with the PMIC read grants and the slider pin pages, through '
-                 'oscar-touch-seat to the seat; phone-vibrad with the vibration grant, serving vibration/control; '
+                 'writing to the seat; phone-buttonsd with the read-only keys endpoint and slider pin pages, through '
+                 'oscar-touch-seat to the seat; phone-vibrad with the bounded vibration endpoint, serving vibration/control; '
                  'powerd with the three read-only PMIC battery grants; the status tray reading the battery from powerd; '
                  'ufsd, the one owner of UFS, with the UFS lease, registers and Apps/UFS domain, as an init service; '
                  'dwc3d as the USB console and network with USB power profile 7, '
@@ -368,11 +443,17 @@ def main():
                     'A USB session feeds the probe watchdog while a host drives the bus; reboot at the end. ')
                  + ('btd with power profile 8, serving bluetooth/control with Bluetooth off until Settings asks. '
                     if a.bluetooth else '')
-                 + 'The phone\'s userdata partition (LUN 0, the last partition, whole) as the disk for people\'s files '
-                 'and shipped programs, served by ufsd: READ(10), WRITE(10) and SYNCHRONIZE CACHE inside its GPT '
-                 'extent only. The first time, Android\'s f2fs or ext4 there has its first 16 blocks zeroed, and fsd '
-                 "formats it. Elsewhere UFS is read only but for boot_<slot>'s successful bit on LUN 4: the GPT, the "
-                 'modem partition and the NV snapshot. No GPU.',
+                 + ('Phone hardware check observes the input worker and uses the scoped vibration service. '
+                    'Userdata is read-only and the graph does not mark the slot successful. '
+                    if a.hardware_check else
+                    'ufsd opens existing Oscar userdata only and fsd mounts it read-only. '
+                    if a.preserve_disk else
+                    'The phone\'s userdata partition (LUN 0, the last partition, whole) as the disk for people\'s files '
+                    'and shipped programs, served by ufsd: READ(10), WRITE(10) and SYNCHRONIZE CACHE inside its GPT '
+                    'extent only. The first time, Android\'s f2fs or ext4 there has its first 16 blocks zeroed, and fsd '
+                    "formats it. Elsewhere UFS is read only but for boot_<slot>'s successful bit on LUN 4: the GPT, the "
+                    'modem partition and the NV snapshot. ')
+                 + 'No GPU.',
         'without': a.without,
         'unverified': ['the cutout estimate']
         + (['the deadline guard on the phone: touch, keys and battery reads for minutes with the cable out',
@@ -384,8 +465,9 @@ def main():
     record.write_text(json.dumps(result, indent=1) + '\n')
     print(json.dumps({'image': str(image), 'bytes': image.stat().st_size, 'sha256': sha(image),
                       'record': str(record), 'clean': result['worktree_clean']}, indent=1))
-    print(f'once the phone is up, put what it keeps on its disk (the browser, Python, the Linux root) there: python3 dross/desktop/tools/ship.py '
-          f"--host 'fe80::64:72ff:fe6f:7373%enN' --key {inputs['authorized-key'].with_suffix('')} --missing")
+    if not a.hardware_check:
+        print(f'once the phone is up, put what it keeps on its disk (the browser, Python, the Linux root) there: python3 dross/desktop/tools/ship.py '
+              f"--host 'fe80::64:72ff:fe6f:7373%enN' --key {inputs['authorized-key'].with_suffix('')} --missing")
     print('no phone commands were run')
 
 

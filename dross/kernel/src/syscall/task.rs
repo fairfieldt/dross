@@ -24,7 +24,12 @@ pub(super) fn dispatch(
     n: u64,
     a: [u64; 6],
 ) -> Option<R> {
-    if !(77..=92).contains(&n) && !(95..=101).contains(&n) && !(105..=107).contains(&n) && !(156..=158).contains(&n) {
+    if !(77..=92).contains(&n)
+        && !(95..=101).contains(&n)
+        && !(105..=107).contains(&n)
+        && !(156..=158).contains(&n)
+        && n != sys::LOG_READ_RECORD
+    {
         return None;
     }
     Some(run(p, incoming, n, a))
@@ -131,7 +136,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 Process,
                 rights::READ | rights::WRITE | rights::EXECUTE | rights::MAP | rights::SIGNAL
             )?;
-            let endpoint = target.supervisor.lock().clone().ok_or(Error::NotFound)?;
+            let endpoint = target.supervisor_endpoint().ok_or(Error::NotFound)?;
             insert(incoming, Object::Channel(endpoint))
         }
         sys::CHARGE_RELEASE => {
@@ -257,11 +262,11 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                         Kind::AdspInventory => 18,
                         Kind::AdspPrepare => 20,
                         Kind::AdspStart => 21,
-                        Kind::PmicRead => 22,
-                        Kind::PmicControl => 23,
+                        Kind::QcomKeyWait => 27, // 22 and 23 were PMIC resources.
                         Kind::Gsi => 24,
                         Kind::SecureFirmware => 25,
                         Kind::QcomIpc => 26,
+                        Kind::BtUart => 29,
                     },
                 ),
                 _ => (0, 0, 0),
@@ -397,8 +402,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
             if w[3] & !(vm::READ | vm::WRITE | vm::EXECUTE | vm::INHERIT_SHARED) != 0 {
                 return Err(Error::InvalidArgs);
             }
-            #[cfg(target_arch="aarch64")]
-            crate::board::pmgr_owner::permit_mapping(&target,&m,held)?;
+            crate::platform::owner::authorize_mapping(&target, &m, held)?;
             let _construction = target.construction()?;
             let flags = (w[3] & !vm::INHERIT_SHARED)
                 | if w[3] & vm::INHERIT_SHARED != 0 {
@@ -495,9 +499,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                             destination: &mut crate::object::HandleTable|
              -> R {
                 let entry = source.get(source_id)?.clone();
-                if entry.rights & rights::TRANSFER == 0 {
-                    return Err(Error::AccessDenied);
-                }
+                entry.check_transfer()?;
                 let id = destination.insert(entry)?;
                 // Both tables stay locked through publication, so failure leaves
                 // the source intact and success moves exactly this capability.
@@ -580,7 +582,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 crate::park::ParkError::NoMemory => Error::NoMemory,
             })
         }
-        sys::LOG_READ | sys::SYSTEM_INFO => {
+        sys::LOG_READ | sys::LOG_READ_RECORD | sys::SYSTEM_INFO => {
             let system = get_obj!(
                 p.handles.lock(),
                 u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
@@ -601,10 +603,9 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 );
             }
             let mut cursor = words(p, a[1], 1)?[0];
-            let bytes = crate::log::read_record(&mut cursor).ok_or(Error::ShouldWait)?;
-            if bytes.len() as u64 > a[3] {
-                return Err(Error::OutOfRange);
-            }
+            use crate::log_ring::Format;
+            let format = if n == sys::LOG_READ_RECORD { Format::Native } else { Format::Kmsg };
+            let bytes = crate::log_ring::read_record(&mut cursor, format, a[3] as usize)?;
             copy_out(p, a[2], &bytes)?;
             output(p, a[1], &[cursor])?;
             Ok(bytes.len() as u64)

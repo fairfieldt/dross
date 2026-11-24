@@ -33,6 +33,7 @@ struct Pool {
     service: Owned,
     idle: Vec<Idle>,
     stopped: Owned,
+    legacy_control: bool,
     _environment: Arc<Environment>,
 }
 impl Pool {
@@ -56,13 +57,13 @@ impl Pool {
         let mut handles = [Handle(0); MAX_HANDLES];
         let mut finish = None;
         loop {
-            let next = sys::personality_next(
+            let next = sys::personality_next_flags(
                 self.service.handle(),
                 finish.take(),
                 &mut bytes,
                 &mut handles,
             );
-            let (n, nh, forwarded) = match next {
+            let (n, nh, origin) = match next {
                 Ok(next) => next,
                 Err(Error::PeerClosed) => {
                     let _ = sys::notify_signal(self.stopped.handle(), 1);
@@ -79,11 +80,11 @@ impl Pool {
             if self.idle[cpu].0.fetch_sub(1, Ordering::AcqRel) == 1 {
                 let _ = self.spawn(cpu);
             }
-            finish = self.dispatch(&bytes[..n], &handles[..nh], forwarded);
+            finish = self.dispatch(&bytes[..n], &handles[..nh], origin);
             self.idle[cpu].0.fetch_add(1, Ordering::AcqRel);
         }
     }
-    fn dispatch(&self, bytes: &[u8], handles: &[Handle], forwarded: bool) -> Option<(Handle, u64)> {
+    fn dispatch(&self, bytes: &[u8], handles: &[Handle], origin: u64) -> Option<(Handle, u64)> {
         let Some(request) = bytes
             .get(..wire::REQUEST_BYTES)
             .and_then(wire::Request::decode)
@@ -94,7 +95,7 @@ impl Pool {
             return None;
         };
         let mut owned = handles.iter().copied().map(Owned::new);
-        let result = if forwarded {
+        let result = if origin == wire::NEXT_FORWARDED {
             let Some(reply) = owned.next() else {
                 return None;
             };
@@ -105,8 +106,9 @@ impl Pool {
                 handles: owned.collect(),
                 request,
             };
-            if request.number < wire::UNMOUNT
-                || matches!(request.number, wire::UPCALL | wire::FAULT)
+            if request.number != wire::BORROW
+                && (request.number < wire::UNMOUNT
+                    || matches!(request.number, wire::UPCALL | wire::FAULT))
             {
                 if let Some(reply) = envelope.handles.first() {
                     let _ = sys::channel_write(
@@ -119,9 +121,16 @@ impl Pool {
             match request.number {
                 wire::SPAWN => self.spawn_process(&mut envelope).map(|_| None),
                 wire::NET_REGISTER | wire::MOUNT | wire::IMAGE | wire::PUBLISH | wire::UNMOUNT => {
-                    self.control(&mut envelope).map(|_| None)
+                    if self.legacy_control {
+                        Self::control(&mut envelope, true).map(|_| None)
+                    } else {
+                        if let Some(reply) = envelope.handles.first() {
+                            let _ = sys::channel_write(reply.handle(), &(Error::AccessDenied as i64).to_le_bytes(), &[]);
+                        }
+                        Err(Error::AccessDenied)
+                    }
                 }
-                wire::HANDLE_FD => self.import(&mut envelope).map(|_| None),
+                wire::BORROW | wire::HANDLE_FD => self.import(&mut envelope, origin).map(|_| None),
                 _ if envelope.handles.len() == 1 && envelope.bytes.len() == wire::REQUEST_BYTES => {
                     self.syscall(envelope.handles.remove(0), bytes, request, false)
                 }
@@ -229,38 +238,79 @@ impl Pool {
         }
         result
     }
-    fn control(&self, envelope: &mut Envelope) -> Result<(), Error> {
+    fn control(envelope: &mut Envelope, legacy: bool) -> Result<(), Error> {
         if envelope.handles.is_empty() {
             return Err(Error::InvalidArgs);
         }
         let reply = envelope.handles.remove(0);
         // An image's file length, sent after the status.
         let mut length = None;
+        let extended_unmount = envelope.request.number == wire::UNMOUNT && envelope.request.args[1] != 0;
+        let mut filesystem_status = 0i64;
         let result = (|| -> Result<Option<Handle>, Error> {
             let request = envelope.request;
-            let proof = envelope.handles.pop().ok_or(Error::AccessDenied)?;
-            let info = crate::object::Cap::query(proof.handle())?;
-            if info.kind != 8
-                || info.flags != 1
-                || info.rights & rights::WRITE == 0
-                || info.aux1 != 0
-                || info.size < 1
-            {
-                return Err(Error::AccessDenied);
+            if legacy {
+                let proof = envelope.handles.pop().ok_or(Error::AccessDenied)?;
+                let info = crate::object::Cap::query(proof.handle())?;
+                if info.kind != 8
+                    || info.flags != 1
+                    || info.rights & rights::WRITE == 0
+                    || info.aux1 != 0
+                    || info.size < 1
+                {
+                    return Err(Error::AccessDenied);
+                }
+            } else if request.pid != 0 || request.tid != 0 || request.args[2..] != [0; 4] {
+                return Err(Error::InvalidArgs);
             }
             let body = &envelope.bytes[wire::REQUEST_BYTES..];
-            if request.number != wire::NET_REGISTER && request.args[0] != body.len() as u64 {
+            if (!legacy || request.number != wire::NET_REGISTER) && request.args[0] != body.len() as u64 {
                 return Err(Error::InvalidArgs);
             }
             let path = core::str::from_utf8(body).map_err(|_| Error::InvalidArgs)?;
             match request.number {
+                wire::TERMINATE if !legacy => {
+                    if !body.is_empty() || request.args[1] != 0 || envelope.handles.len() != 1 {
+                        return Err(Error::InvalidArgs);
+                    }
+                    let attached = sys::process_info(envelope.handles[0].handle())?;
+                    if attached.pid == 0 || attached.threads == 0 {
+                        return Err(Error::NotFound);
+                    }
+                    // The kernel identifies the attached process. The registry
+                    // contains only processes managed by this instance.
+                    let process = crate::process::find(attached.pid as u32)
+                        .filter(|process| process.linux.is_some())
+                        .ok_or(Error::NotFound)?;
+                    if sys::process_info(process.handle())?.started_ns != attached.started_ns {
+                        return Err(Error::NotFound);
+                    }
+                    linux::unix::signals::send(&process, 15);
+                    Ok(None)
+                }
                 wire::UNMOUNT => {
-                    linux::unix::vfs::unmount_all();
+                    if !envelope.handles.is_empty() || request.args[2..].iter().any(|&arg| arg != 0) {
+                        return Err(Error::InvalidArgs);
+                    }
+                    let limit = sys::clock().saturating_add(wire::UNMOUNT_NS);
+                    let deadline = if extended_unmount { request.args[1].min(limit) } else { limit };
+                    if let Err(error) = linux::unix::vfs::unmount_all(deadline) {
+                        filesystem_status = error.filesystem_status();
+                        return Err(error.status());
+                    }
                     Ok(None)
                 }
                 wire::NET_REGISTER | wire::MOUNT => {
-                    if envelope.handles.len() != 1 {
+                    if envelope.handles.len() != 1
+                        || (!legacy && (request.args[1] != 0
+                            || (request.number == wire::NET_REGISTER && !body.is_empty())
+                            || (request.number == wire::MOUNT && (!path.starts_with('/') || path.as_bytes().contains(&0)))))
+                    {
                         return Err(Error::InvalidArgs);
+                    }
+                    let info = crate::object::Cap::query(envelope.handles[0].handle())?;
+                    if info.rights & (rights::READ | rights::WRITE) != rights::READ | rights::WRITE {
+                        return Err(Error::AccessDenied);
                     }
                     let object = Object::adopt(envelope.handles.remove(0).take())?;
                     let Object::Channel(channel) = object else {
@@ -316,6 +366,14 @@ impl Pool {
                 _ => Err(Error::InvalidArgs),
             }
         })();
+        if extended_unmount {
+            let status = result.as_ref().err().map_or(0, |&error| error as i64);
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&status.to_le_bytes());
+            bytes[8..].copy_from_slice(&filesystem_status.to_le_bytes());
+            sys::channel_write(reply.handle(), &bytes, &[])?;
+            return result.map(|_| ());
+        }
         match result {
             Ok(Some(handle)) => {
                 let owned = Owned::new(handle);
@@ -332,47 +390,80 @@ impl Pool {
             }
         }
     }
-    fn import(&self, envelope: &mut Envelope) -> Result<(), Error> {
-        if envelope.handles.len() != 5 {
+    fn import(&self, envelope: &mut Envelope, origin: u64) -> Result<(), Error> {
+        if envelope.handles.is_empty() {
             return Err(Error::InvalidArgs);
         }
         let reply = envelope.handles.remove(0);
-        let object = Object::adopt(envelope.handles.remove(0).take())?;
-        let process = self.adopt_identities(
-            envelope.request,
-            envelope.handles.remove(0),
-            envelope.handles.remove(0),
-            envelope.handles.remove(0),
-        )?;
-        let thread = process
-            .thread_with_tid(envelope.request.tid as u32)
-            .ok_or(Error::NotFound)?;
-        thread.await_ready();
-        let call = Arc::new(linux::call::Call::new(
-            sys::dup(reply.handle(), rights::ALL)?,
-            envelope.request,
-        ));
-        let _context = sched::enter_context(thread, call);
-        let held = envelope.request.args[0] as u32;
-        let result = match object {
-            Object::Memory(memory) if held & rights::MAP != 0 => {
-                linux::memory_fd(&process, memory, held)
+        let request = envelope.request;
+        let borrow = request.number == wire::BORROW;
+        let result = (|| {
+            if borrow {
+                if origin != wire::NEXT_BORROWED {
+                    return Err(Error::AccessDenied);
+                }
+                if request.args[0] != wire::IMPORT_FD {
+                    return Err(Error::NotSupported);
+                }
             }
-            Object::Notification(notification) if held & rights::WAIT != 0 => {
-                linux::notification_fd(&process, notification)
+            let count = if borrow { 1 } else { 4 };
+            if envelope.handles.len() != count || envelope.bytes.len() != wire::REQUEST_BYTES {
+                return Err(Error::InvalidArgs);
             }
-            Object::Channel(channel)
-                if held & (rights::READ | rights::WRITE) == rights::READ | rights::WRITE =>
-            {
-                linux::unix::channel::fd(&process, channel)
-            }
-            _ => Err(linux::EINVAL),
-        };
-        let value = match result {
-            Ok(value) => value as i64,
-            Err(errno) => -errno,
-        };
-        sys::channel_write(reply.handle(), &value.to_le_bytes(), &[])
+            let owned = envelope.handles.remove(0);
+            // The capability itself supplies the rights ceiling.
+            let held = crate::object::Cap::query(owned.handle())?.rights;
+            let object = Object::adopt(owned.take())?;
+            let thread = if borrow {
+                // The kernel stamped both IDs and routed this to the caller's
+                // enrollment. A borrow cannot enroll an unfamiliar process.
+                sched::known(request.tid as u32)
+                    .filter(|thread| thread.process.as_ref().is_some_and(|p| u64::from(p.pid()) == request.pid))
+                    .or_else(|| {
+                        // spawn_with_actions holds the thread list across the
+                        // kernel start and insertion into that list. The new
+                        // thread can reach us before the ready index is filled.
+                        crate::process::find(request.pid as u32)?
+                            .thread_with_tid(request.tid as u32)
+                    })
+                    .ok_or(Error::NotFound)?
+            } else {
+                let process = self.adopt_identities(
+                    request,
+                    envelope.handles.remove(0),
+                    envelope.handles.remove(0),
+                    envelope.handles.remove(0),
+                )?;
+                process.thread_with_tid(request.tid as u32).ok_or(Error::NotFound)?
+            };
+            let process = thread.process.clone().ok_or(Error::NotFound)?;
+            thread.await_ready();
+            let call = Arc::new(linux::call::Call::new(sys::dup(reply.handle(), rights::ALL)?, request));
+            let _context = sched::enter_context(thread, call);
+            let file = match object {
+                Object::Memory(memory) if held & rights::MAP != 0 => {
+                    linux::fs::memory_file(memory, held)
+                }
+                Object::Notification(notification) if held & rights::WAIT != 0 => {
+                    linux::fs::notification_file(notification)
+                }
+                Object::Channel(channel)
+                    if held & (rights::READ | rights::WRITE) == rights::READ | rights::WRITE =>
+                {
+                    linux::unix::channel::file(channel)
+                }
+                _ => return Err(Error::AccessDenied),
+            };
+            linux::fs::publish_import(&process, file, |fd| {
+                sys::channel_write(reply.handle(), &fd.to_le_bytes(), &[]).map_err(|_| linux::EIO)
+            })
+            .map_err(|_| Error::NoResources)
+        })();
+        if let Err(error) = result {
+            let value = if borrow { error as i64 } else { -linux::EINVAL };
+            let _ = sys::channel_write(reply.handle(), &value.to_le_bytes(), &[]);
+        }
+        result
     }
     fn adopt_identities(
         &self,
@@ -553,8 +644,33 @@ impl Pool {
     }
 }
 
-pub fn run(service: Handle, environment: Environment) -> Result<(), Error> {
+/// Control traffic has its own receiver and never enters the syscall/spawn
+/// dispatcher. Closing this endpoint leaves the launch service usable.
+fn serve_admin(admin: Owned) {
+    let mut bytes = alloc::vec![0; dross_abi::MSG_BYTES];
+    let mut handles = [Handle(0); MAX_HANDLES];
+    loop {
+        match sys::personality_next_flags(admin.handle(), None, &mut bytes, &mut handles) {
+            Ok((n, nh, origin)) => {
+                let handles = handles[..nh].iter().copied().map(Owned::new).collect::<Vec<_>>();
+                let bytes = &bytes[..n];
+                let request = bytes.get(..wire::REQUEST_BYTES).and_then(wire::Request::decode);
+                if let Some(request) = request.filter(|_| origin == 0) {
+                    let mut envelope = Envelope { bytes, handles, request };
+                    // The controller can change this instance. It cannot
+                    // impersonate a stopped caller or launch a process here.
+                    let _ = Pool::control(&mut envelope, false);
+                }
+            }
+            Err(Error::PeerClosed) => return,
+            Err(_) => sys::yield_now(),
+        }
+    }
+}
+
+pub fn run(service: Handle, admin: Option<Handle>, environment: Environment) -> Result<(), Error> {
     let service = Owned::new(service);
+    let admin = admin.map(Owned::new);
     linux::set_hostname(&environment.hostname);
     let idle = (0..sys::cpu_count())
         .map(|_| Idle(AtomicUsize::new(0)))
@@ -563,10 +679,15 @@ pub fn run(service: Handle, environment: Environment) -> Result<(), Error> {
         service,
         idle,
         stopped: Owned::new(sys::notify_create()?),
+        legacy_control: admin.is_none(),
         _environment: Arc::new(environment),
     });
     for cpu in 0..pool.idle.len() {
         pool.spawn(cpu)?;
+    }
+    if let Some(admin) = admin {
+        let worker = dross_rt::thread::spawn(u64::MAX, move || serve_admin(admin))?;
+        let _ = sys::close(worker);
     }
     sys::notify_wait(pool.stopped.handle(), u64::MAX)?;
     Err(Error::PeerClosed)

@@ -29,7 +29,7 @@ fn main(bootstrap: Handle) -> i32 {
     }
     for name in [
         "width", "height", "stride", "format", "offset", "gpu-bus", "rotation", "layout", "scale",
-        "mobile", "boot-epoch", "timezone", "cutout", "wifi", "battery",
+        "mobile", "boot-epoch", "timezone", "cutout", "wifi", "battery", "power-key",
     ] {
         if let Some(value) = b.value(name) {
             wb = wb.value(name, value);
@@ -159,10 +159,11 @@ fn main(bootstrap: Handle) -> i32 {
         let environment = graphics_environment(&b);
         let env: alloc::vec::Vec<&str> = environment.iter().map(|s| s.as_str()).collect();
         let boot = dross_rt::protocol::gpu::connections(&b, ab).expect("gpud connection").send().expect("Vulkan app bootstrap");
-        sys::spawn_linux(image, &["oscar-vkdraw"], &env, Some(boot))
+        spawn_hosted(&b, image, &["oscar-vkdraw"], &env, boot)
     } else if doom {
         let boot = ab.send().expect("Doom bootstrap");
-        sys::spawn_linux(
+        spawn_hosted(
+            &b,
             image,
             &[
                 "oscar-doom",
@@ -174,7 +175,7 @@ fn main(bootstrap: Handle) -> i32 {
                 "-nosound",
             ],
             &[],
-            Some(boot),
+            boot,
         )
     } else {
         bootstrap::spawn(image, name, ab, u64::MAX)
@@ -232,12 +233,17 @@ fn graphics_environment(b: &Bootstrap) -> alloc::vec::Vec<alloc::string::String>
     environment
 }
 
+fn spawn_hosted(b: &Bootstrap, image: Handle, argv: &[&str], env: &[&str], boot: Handle) -> Result<Handle, dross_rt::Error> {
+    sys::spawn_linux_on(b.handle("unix-launch"), image, argv, env, Some(boot))
+        .inspect_err(|_| { let _ = sys::close(boot); })
+}
+
 /// The Linux-compat GPU window server, through unixd.
 #[cfg(not(target_arch = "x86_64"))]
 fn linux_windowd(b: &Bootstrap, image: Handle, child: Builder) -> Result<Handle, dross_abi::Error> {
     let environment = graphics_environment(b);
     let env: alloc::vec::Vec<&str> = environment.iter().map(|s| s.as_str()).collect();
-    sys::spawn_linux(image, &["oscar-windowd-gpu"], &env, Some(child.send().expect("windowd bootstrap")))
+    spawn_hosted(b, image, &["oscar-windowd-gpu"], &env, child.send()?)
 }
 #[cfg(target_arch = "x86_64")]
 fn linux_windowd(_: &Bootstrap, _: Handle, _: Builder) -> Result<Handle, dross_abi::Error> {

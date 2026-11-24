@@ -14,7 +14,7 @@ mod guard_control;
 mod empty_fixture;
 #[cfg(feature="audit-test")]
 pub(crate) use empty_fixture::run as audit_empty_custody;
-use crate::{object::Entry, process::Process};
+use crate::{object::{Entry, Object}, platform::owner::ProcessEvent, process::Process};
 use alloc::sync::Arc;
 pub(crate) use bootstrap::resources;
 use dross_abi::{Error, sio_admac_deny as abi};
@@ -34,15 +34,26 @@ pub(crate) fn query(p: &Arc<Process>, h: u32, epoch: u64) -> Result<abi::Snapsho
         .ok_or(Error::NotSupported)?
         .query(p, h, epoch)
 }
-pub(crate) fn handle_closed(p: &Process, h: u32, e: &Entry) {
-    empty::ROOT.handle_closed(p,h,e);
-    if let Some(c) = native::controller() {
-        c.handle_closed(p, h, e)
+pub(crate) fn handle_closed(p: &Process, h: u32, e: &Entry) -> Result<(), Error> {
+    match &e.object {
+        Object::Channel(_) => empty::ROOT.handle_closed(p, h, e),
+        Object::Resource(_) => {
+            if let Some(c) = native::controller() {
+                c.handle_closed(p, h, e);
+            }
+        }
+        _ => {}
     }
+    Ok(())
 }
-pub(crate) fn process_dying(p: &Process) {
-    if let Some(c) = native::controller() {
-        c.process_dying(p)
+
+pub(crate) fn process_event(p: &Process, event: ProcessEvent) {
+    match event {
+        ProcessEvent::Dying | ProcessEvent::LastThreadExited => {
+            if let Some(c) = native::controller() {
+                c.process_dying(p);
+            }
+        }
     }
 }
 

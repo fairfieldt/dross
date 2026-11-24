@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from unittest.mock import patch
 import deck_boot_target
 import os
@@ -142,7 +143,7 @@ class ReceiptTests(unittest.TestCase):
 
 class CustodyTests(unittest.TestCase):
     def test_dross_keeps_actual_legacy_lock_until_verified_return(self):
-        cfg=config();states=[]
+        cfg=config();cfg.update(native_source_commit='a'*40,installed_efi_sha256='b'*64);states=[]
         with tempfile.TemporaryDirectory() as directory:
             out=Path(directory)/'results';out.mkdir();(out/'RETURN').touch();lock=Path(directory)/'deck.lock'
             def check_lock():
@@ -172,6 +173,54 @@ class CustodyTests(unittest.TestCase):
         self.assertEqual(backend.calls[-1],('retire',None))  # The materialized entry never outlives a failed selection.
 
 
+READY_LOG=('{"source_sha": "'+'a'*40+'"}\nDROSS_BOOT_LOG\n6,1,1,-;oscar-windowd-gpu: windowd: first frame on the display at 900 ms\n'
+           '6,2,2,-;oscar-launcher: launcher: lists terminal notepad\n6,3,3,-;oscar-launcher: launcher: started oscar-term\n')
+
+
+class HoldTests(unittest.TestCase):
+    """The held Dross session: READY.json only for a desktop whose launcher started its first app without errors."""
+    def hold(self,logs,seconds=600,stop_after=None):
+        now=[0.0];backend=unittest.mock.Mock();calls=[]
+        def native():
+            calls.append(now[0]);backend.native_text=logs[min(len(calls),len(logs))-1]
+            if stop_after is not None and len(calls)>=stop_after:(self.out/'STOP').touch()
+        backend.native.side_effect=native
+        with patch.object(deck_boot_target,'lease_state',return_value={'state':'running'}), \
+             patch.object(deck_boot_target.time,'monotonic',side_effect=lambda:now[0]), \
+             patch.object(deck_boot_target.time,'sleep',side_effect=lambda s:now.__setitem__(0,now[0]+max(s,1))):
+            state=deck_boot_target.hold(self.out,131,backend,'a'*40,seconds)
+        return state,calls
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.out=Path(self.tmp.name)
+    def test_ready_desktop_is_ready_and_held_until_stop(self):
+        state,calls=self.hold(['', READY_LOG],stop_after=4)
+        self.assertTrue(state['desktop_ready']);self.assertEqual(state['stop_reason'],'stop')
+        self.assertEqual(json.loads((self.out/'READY.json').read_text())['source'],'a'*40)
+        # After READY the boot receipt is refreshed every minute, so it stays continuous through a long session.
+        self.assertEqual([round(b-a) for a,b in zip(calls[1:],calls[2:])],[60,60])
+    def test_long_session_keeps_its_boot_receipt_continuous(self):
+        state,calls=self.hold([READY_LOG],seconds=7300)
+        self.assertEqual(state['stop_reason'],'lifetime');self.assertGreater(len(calls),100)
+        self.assertTrue(all(b-a<=61 for a,b in zip(calls,calls[1:])))
+    def test_launcher_error_ends_the_session_unready(self):
+        state,_=self.hold([READY_LOG+'6,4,4,-;oscar-launcher: launcher: quake: could not delegate vulkan: AccessDenied\n'])
+        self.assertFalse(state['desktop_ready']);self.assertIn('could not delegate',state['stop_reason'])
+        self.assertFalse((self.out/'READY.json').exists())
+    def test_another_commit_or_no_app_is_not_ready_in_time(self):
+        for log in [READY_LOG.replace('a'*40,'c'*40),READY_LOG.replace('started oscar-term','waiting')]:
+            with self.subTest(log):
+                state,_=self.hold([log])
+                self.assertFalse(state['desktop_ready']);self.assertIn('desktop not ready: missing',state['stop_reason'])
+                self.assertFalse((self.out/'READY.json').exists())
+    def test_dross_that_stops_answering_ends_the_hold(self):
+        now=[0.0];backend=unittest.mock.Mock();backend.native.side_effect=subprocess.TimeoutExpired('ssh',12)
+        with patch.object(deck_boot_target,'lease_state',return_value={'state':'running'}), \
+             patch.object(deck_boot_target.time,'monotonic',side_effect=lambda:now[0]), \
+             patch.object(deck_boot_target.time,'sleep',side_effect=lambda s:now.__setitem__(0,now[0]+1)):
+            state=deck_boot_target.hold(self.out,131,backend,'a'*40,600)
+        self.assertEqual(state['stop_reason'],'Dross stopped answering');self.assertFalse(state['desktop_ready'])
+
+
 class WrapperTests(unittest.TestCase):
     def test_identity_rejection_happens_before_queue_or_lock(self):
         cfg=config();cfg.update(native_source_commit='a'*40,installed_efi_sha256='b'*64)
@@ -197,7 +246,7 @@ class WrapperTests(unittest.TestCase):
                  patch.object(deck_boot_target,'lease_state',return_value={'state':'running'}), \
                  patch.object(deck_boot_target.subprocess,'run',side_effect=run):
                 self.assertEqual(deck_boot_target.main(),0)
-            wait.assert_called_once_with('deck',131,out.resolve())
+            wait.assert_called_once_with('deck',131,out.resolve(),out.resolve()/'STOP')
             self.assertIn('request',commands[0]);self.assertIn('--worker',commands[1]);self.assertIn('release',commands[-1])
 
 if __name__=='__main__':unittest.main()

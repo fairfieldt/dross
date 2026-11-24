@@ -66,6 +66,9 @@ fn main(boot: Handle) -> i32 {
         println!("service-check: exiting on my own");
         return 3;
     }
+    if let Some(ready) = b.handle("ready") {
+        let _ = sys::channel_write(ready, b"ready", &[]);
+    }
     loop {
         if service.stop_requested() {
             // `%handoff-pages=N`: that many pages, to cross one message's handle limit.

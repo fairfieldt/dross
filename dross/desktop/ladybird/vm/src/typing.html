@@ -1,0 +1,90 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Text input</title>
+<style>
+html,body { margin:0; background:#234050 }
+button,input { position:absolute; box-sizing:border-box; border:0; font:24px sans-serif }
+button { top:28px; width:140px; height:45px }
+#next { left:40px; background:#c89438 }
+#check { left:220px; background:#8a6ab4 }
+#field { left:40px; top:100px; width:600px; height:60px; background:#c4d5e6 }
+#result { position:absolute; left:40px; top:185px; width:710px; white-space:pre-wrap; font:13px monospace }
+</style>
+<button id="next">Next</button><button id="check">Check</button>
+<input id="field" aria-label="Text" autocomplete="off" spellcheck="false">
+<pre id="result"></pre>
+<script>
+const names = ['keydown','keypress','keyup','beforeinput','textInput','input',
+               'compositionstart','compositionupdate','compositionend'];
+const cases = [
+    {name:'bird', value:'bird', counts:[4,4,4,4,4,4,0,0,0], data:['b','i','r','d'], ups:['b','bi','bir','bird']},
+    {name:'cancel keydown', value:'', cancel:'keydown', counts:[1,0,1,0,0,0,0,0,0], data:[], ups:['']},
+    {name:'cancel keypress', value:'', cancel:'keypress', counts:[1,1,1,0,0,0,0,0,0], data:[], ups:['']},
+    {name:'cancel beforeinput', value:'', cancel:'beforeinput', before:['a'], counts:[1,1,1,1,0,0,0,0,0], data:[], ups:['']},
+    {name:'cancel textInput', value:'', cancel:'textInput', input:[], counts:[1,1,1,1,1,0,0,0,0], data:['a'], ups:['']},
+    {name:'editing', value:'Bbd!', before:['b','i','r','d',null,null,'B','!'], input:['b','i','r','d',null,null,'B','!'], counts:[12,6,12,8,6,8,0,0,0], data:['b','i','r','d','B','!'],
+     ups:['b','bi','bir','bird','bird','bird','bid','bd','bd','Bbd','Bbd','Bbd!']},
+    {name:'AltGr', value:'é', keys:['é'], counts:[1,1,1,1,1,1,0,0,0], data:['é'], ups:['é']},
+    {name:'dead key', value:'é', finalKey:'e', counts:[2,1,2,1,1,1,0,0,0], data:['é'], ups:['','é']},
+    {name:'uncombined dead key', value:"'x", finalKey:'x', counts:[2,1,2,1,1,1,0,0,0], data:["'x"], ups:['',"'x"]},
+    {name:'Arabic', value:'لا', keys:['ل'], counts:[1,1,1,1,1,1,0,0,0], data:['لا'], ups:['لا']},
+    {name:'IME commit', value:'かな', counts:[0,0,0,5,0,5,1,5,1], data:[], ups:[],
+     before:['k','か','かn','かな','かな'], input:['k','か','かn','かな','かな'],
+     composition:['k','か','かn','かな','かな'], end:['かな']},
+    {name:'IME cancel', value:'', counts:[0,0,0,3,0,3,1,3,1], data:[], ups:[],
+     before:['k','か',''], input:['k','か',''], composition:['k','か',''], end:['']},
+    {name:'IME then key', value:'か1', counts:[1,1,1,4,1,4,1,3,1], data:['1'], ups:['か1'],
+     before:['k','か','か','1'], input:['k','か','か','1'],
+     composition:['k','か','か'], end:['か']},
+];
+let step = 0, counts, beforeData, inputData, keys, textData, ups, compositions, ends, order, invalid, checked;
+const field = document.getElementById('field');
+const result = document.getElementById('result');
+function color(value) {
+    const css = '#' + value.toString(16).padStart(6,'0');
+    document.body.style.background = css;
+    document.documentElement.style.background = css;
+}
+function same(a,b) { return JSON.stringify(a) === JSON.stringify(b); }
+function prepare() {
+    field.value = '';
+    counts = names.map(() => 0);
+    beforeData = []; inputData = []; keys = []; textData = []; ups = []; compositions = []; ends = []; order = [];
+    invalid = false; checked = false;
+    result.textContent = cases[step].name;
+    color(0x234050 + step * 0x010101);
+}
+function check() {
+    checked = true;
+    const expected = cases[step];
+    const ok = !invalid && field.value === expected.value && same(counts,expected.counts)
+        && same(beforeData,expected.before || expected.data)
+        && same(inputData,expected.input || (expected.cancel ? [] : expected.data))
+        && (!expected.keys || same(keys,expected.keys))
+        && (!expected.finalKey || keys[keys.length-1] === expected.finalKey)
+        && same(textData,expected.data) && same(ups,expected.ups)
+        && same(compositions,expected.composition || []) && same(ends,expected.end || []);
+    result.textContent = JSON.stringify({name:expected.name,value:field.value,counts,beforeData,inputData,keys,textData,ups,compositions,ends,invalid,order});
+    color(ok ? 0x348057 + step * 0x010101 : 0xd92732);
+}
+for (const [index,name] of names.entries()) {
+    field.addEventListener(name, event => {
+        counts[index]++;
+        order.push(name);
+        invalid ||= (name.startsWith('key') && !event.isTrusted) || event.repeat === true;
+        if (name === 'beforeinput') beforeData.push(event.data);
+        if (name === 'input') inputData.push(event.data);
+        if (name === 'keydown') keys.push(event.key);
+        if (name === 'textInput') textData.push(event.data);
+        if (name === 'keyup') ups.push(field.value);
+        if (name === 'compositionupdate') compositions.push(event.data);
+        if (name === 'compositionend') ends.push(event.data);
+        if (cases[step].cancel === name) event.preventDefault();
+        // A late second insertion must invalidate a previously painted success.
+        if (checked) check();
+    });
+}
+document.getElementById('check').onclick = check;
+document.getElementById('next').onclick = () => { step++; prepare(); };
+prepare();
+</script>

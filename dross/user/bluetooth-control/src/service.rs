@@ -1,6 +1,7 @@
 //! The service every platform runs: admission, discovery paging and the
 //! backend contract a controller's host implements.
 use crate::{wire::{Reply, Request}, *};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// What a platform supplies: its controller driven by the shared host.
@@ -22,6 +23,29 @@ pub trait Backend {
     fn forget(&mut self, id: DeviceId) -> Result<()>;
     /// Paired devices, with CONNECTED set on those in use.
     fn devices(&self) -> Vec<Device>;
+
+    /// Drives a platform's classic session, if it has one. The default has none: a platform that
+    /// only scans does nothing here.
+    fn classic_poll(&mut self, _now: u64) {}
+    /// The console lines of that session since the last call.
+    fn classic_lines(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// A link key a pairing made, for the owner to store: `(address, key, key type)`. It is the one
+    /// place a key leaves the platform, and it goes to the store, never to a channel.
+    fn take_classic_bond(&mut self) -> Option<([u8; 6], [u8; 16], u8)> {
+        None
+    }
+    /// The owner should drop the stored link key (a Forget).
+    fn take_classic_forget(&mut self) -> bool {
+        false
+    }
+    /// The owner's answer about the key it took: stored, or not. A key that could not be stored is
+    /// not a bond, and the platform must not treat it as one.
+    fn classic_bond_stored(&mut self, _stored: bool) {}
+    /// The owner's answer about a Forget: removed from the store, or not. A bond the store still
+    /// holds is not a forgotten device, and the platform must not page it again.
+    fn classic_bond_dropped(&mut self, _removed: bool) {}
 }
 
 /// Granted by admission, never by a packet field.

@@ -17,7 +17,9 @@ pub mod op {
     pub const CONFIG_WRITE: u32 = 5;
     pub const MAP_BAR: u32 = 6;
     pub const DOMAIN: u32 = 7;
-    /// a: bits, b: CPU (`u64::MAX`: any), c: MSI-X vector index (ignored for MSI); one notification handle.
+    /// a: bits, b: CPU (`u64::MAX`: any), c: vector index; one notification handle.
+    /// Index 0 prefers plain MSI, falling back to MSI-X. On a function with
+    /// both capabilities, use MSI_VECTOR for nonzero indexes.
     pub const MSI: u32 = 8;
     pub const DISABLE_IRQS: u32 = 9;
     /// Same-owner release after a transferred Process handle proves successful exit.
@@ -27,6 +29,43 @@ pub mod op {
     /// `RELEASED` plus the number released; Busy if any stays quarantined.
     pub const RELEASE_ALL: u32 = 11;
     pub const RELEASED: u64 = 0x5245_4c41 << 32;
+    /// Like RELEASE_ALL, with the exit proof followed by a private reply channel.
+    /// Reply on that channel only so unread driver traffic cannot authorize a restart.
+    pub const RELEASE_FOR_RESTART: u32 = 12;
+    /// Same request fields as MSI. Prefer MSI-X for indexed requests even at index 0.
+    pub const MSI_VECTOR: u32 = 13;
+    pub const QUARANTINED: u64 = 0x5155_4152 << 32;
+}
+
+/// A pcid receipt for all functions owned by one connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseAll {
+    Released(u32),
+    Quarantined(u32),
+}
+
+impl ReleaseAll {
+    pub fn value(self) -> u64 {
+        match self {
+            Self::Released(count) => op::RELEASED | u64::from(count),
+            Self::Quarantined(count) => op::QUARANTINED | u64::from(count),
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> sys::Result<Self> {
+        let bytes: &[u8; 16] = bytes.try_into().map_err(|_| Error::InvalidArgs)?;
+        let status = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let value = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        if status != 0 {
+            return Err(Error::from_status(status).unwrap_or(Error::InvalidArgs));
+        }
+        let count = value as u32;
+        match value & !u64::from(u32::MAX) {
+            op::RELEASED => Ok(Self::Released(count)),
+            op::QUARANTINED if count != 0 => Ok(Self::Quarantined(count)),
+            _ => Err(Error::InvalidArgs),
+        }
+    }
 }
 
 pub const REQUEST_LEN: usize = 32;
@@ -161,12 +200,17 @@ impl Pci {
         Pci { ch: Arc::new(crate::Lock::new(Some(ch))), timeout_ms: Some(timeout_ms) }
     }
 
+    /// Takes ownership of the outgoing attachments, including when the write fails.
     fn call(&self, r: Request, send: &[Handle]) -> sys::Result<(Vec<u8>, Vec<Handle>)> {
         let mut buf = alloc::vec![0u8; 64 * 1024];
         let mut hs = [Handle(0); 4];
         let (n, nh) = self.ch.with(|slot| {
-            let ch = (*slot).ok_or(Error::PeerClosed)?;
-            sys::channel_write(ch, &r.encode(), send)?;
+            let ch = (*slot).ok_or(Error::PeerClosed).and_then(|ch| {
+                sys::channel_write(ch, &r.encode(), send)?;
+                Ok(ch)
+            }).inspect_err(|_| {
+                for &handle in send { let _ = sys::close(handle); }
+            })?;
             let deadline = self.timeout_ms.map_or(crate::FOREVER, sys::after_ms);
             let result = sys::channel_read(ch, &mut buf, &mut hs, deadline);
             if result == Err(Error::TimedOut) {
@@ -175,11 +219,9 @@ impl Pci {
             }
             result
         })?;
-        if n < 16 {
-            return Err(Error::InvalidArgs);
-        }
-        let status = i64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let status = if n < 16 { Error::InvalidArgs as i64 } else { i64::from_le_bytes(buf[0..8].try_into().unwrap()) };
         if status != 0 {
+            for &handle in &hs[..nh] { let _ = sys::close(handle); }
             return Err(Error::from_status(status).unwrap_or(Error::BadSyscall));
         }
         buf.truncate(n);
@@ -299,17 +341,27 @@ impl Device {
     /// Programs the device's MSI (or MSI-X vector 0) to signal `bits` on `notification` (which stays the
     /// driver's).
     pub fn enable_msi(&self, notification: Handle, bits: u64) -> sys::Result<IrqEvent> {
-        self.enable_vector(notification, bits, 0)
+        self.request_irq(op::MSI, notification, bits, 0)
     }
 
     /// MSI-X vector `index` (MSI if the function has no MSI-X: then only index 0).
+    /// Requires a broker that supports MSI_VECTOR. Older brokers reject this
+    /// request. Drivers using plain MSI can use enable_msi on either broker.
     pub fn enable_vector(&self, notification: Handle, bits: u64, index: u32) -> sys::Result<IrqEvent> {
-        let n = sys::dup(notification, dross_abi::rights::ALL)?;
-        let (_, hs) = self.pci.call(Request { op: op::MSI, bdf: self.info.bdf as u32, a: bits, b: u64::MAX, c: index as u64 }, &[n])?;
-        Ok(IrqEvent { notification, bits, irq: *hs.first().ok_or(Error::InvalidArgs)?, wired: false })
+        self.request_irq(op::MSI_VECTOR, notification, bits, index)
     }
 
-    /// Turns MSI and MSI-X off; the vectors are freed.
+    fn request_irq(&self, op: u32, notification: Handle, bits: u64, index: u32) -> sys::Result<IrqEvent> {
+        let n = sys::dup(notification, dross_abi::rights::ALL)?;
+        let (_, hs) = self.pci.call(Request { op, bdf: self.info.bdf as u32, a: bits, b: u64::MAX, c: index as u64 }, &[n])?;
+        let [irq] = hs.as_slice() else {
+            for handle in hs { let _ = sys::close(handle); }
+            return Err(Error::InvalidArgs);
+        };
+        Ok(IrqEvent { notification, bits, irq: *irq, wired: false })
+    }
+
+    /// Turns MSI and MSI-X off. pcid keeps its routes and returns Busy if it cannot confirm disable.
     pub fn disable_irqs(&self) -> sys::Result<()> {
         self.pci.call(Request { op: op::DISABLE_IRQS, bdf: self.info.bdf as u32, ..Default::default() }, &[]).map(|_| ())
     }

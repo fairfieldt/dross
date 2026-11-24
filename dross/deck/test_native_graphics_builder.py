@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import types
+import re
 import unittest
 from unittest.mock import patch
 
@@ -54,7 +55,7 @@ class NativeGraphicsBuilder(unittest.TestCase):
         granted = builder.grant_vulkan_driver(conf)
         self.assertEqual([grant in line for line in granted],
                          [False, True, True, True, True, False, False, False, False])
-        self.assertTrue(granted[2].endswith(grant + ' %vulkan-driver=vulkan-radv'))
+        self.assertTrue(granted[2].endswith(grant + ' %graphics-provider=gpud-vulkan %vulkan-driver=vulkan-radv'))
 
     def test_wired_link_takes_dhcp_under_the_machine_name(self):
         for profile, options, name in [('deck', {}, 'deck'), ('indite', {}, 'indite'), ('indite', {'hostname': 'enlight'}, 'enlight')]:
@@ -73,11 +74,25 @@ class NativeGraphicsBuilder(unittest.TestCase):
         self.assertIn('GPUD_CHANNEL=bootstrap', environment)
         # Every address: the wired one is from DHCP, and Oscar asks it on the machine itself.
         self.assertIn('--host 0.0.0.0 --port 8000', line)
+        # init starts a managed graphics owner only from the path it names (user/init/src/graphics.rs MODEL_SERVER).
+        init = (Path(__file__).resolve().parents[1]/'user/init/src/graphics.rs').read_text()
+        server = re.search(r'pub const MODEL_SERVER: &str = "([^"]+)";', init).group(1)
+        self.assertIn(f' {server} serve ', line)
         lines = desktop_lines(builder, profile='indite', trashcan_in_place=True)
         line = next(line for line in lines if line.startswith('service oscar-launcher '))
         self.assertIn('%server=127.0.0.1:8000', line.split())
         trashcan = next(line for line in lines if 'trashcan' in line and line.startswith('start busybox'))
         self.assertIn('/disk/' + builder.TRASHCAN, trashcan)
+        self.assertIn('%graphics-provider=gpud-vulkan', line.split())
+        self.assertIn('%gpu-bus=6', line.split())
+        self.assertIn('@+gpu-launcher=gpu', line.split())
+        self.assertIn('@module/vulkan-radv=vulkan-driver', line.split())
+        gpu0 = next(line for line in lines if line.startswith('native gpud serve 0000:02:00.0 '))
+        gpu1 = next(line for line in lines if line.startswith('service gpud %service=gpud1 serve 0000:06:00.0 '))
+        self.assertIn('@gpu0-trash=client', gpu0.split())
+        self.assertIn('@gpu1-trash=client', gpu1.split())
+        self.assertIn('@gpu-launcher=factory', gpu1.split())
+        self.assertIn('@gpu0-trash=gpu @gpu1-trash=gpu', trashcan)
 
     def test_native_deck_driver_has_exact_memory_inputs(self):
         with tempfile.TemporaryDirectory() as directory:

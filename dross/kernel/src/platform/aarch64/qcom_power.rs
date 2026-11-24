@@ -51,6 +51,10 @@ pub const USB: u64 = 7;
 /// 8, lease slot 6 and coordinator Profile::Bluetooth = 6, after USB's 7,
 /// slot 5 and Profile::Usb = 5.
 pub const BT: u64 = 8;
+/// The 6T's pack gauge (qcom_gauge_power.rs): the QUP wrapper 1 and SE10 controller votes, no rail. The holder maps
+/// I2C10's registers; the driver (qcom-gauged) does the pins, the I2C and the gauge. 9, lease slot 7 and coordinator
+/// Profile::Gauge = 7, after Bluetooth's 8, slot 6 and Profile::Bluetooth = 6.
+pub const GAUGE: u64 = 9;
 pub type LeaseArc = Arc<Lease>;
 static QUARANTINED: AtomicBool = AtomicBool::new(false);
 static ACQUISITION_GATE: common::publication::AdmissionGate =
@@ -66,7 +70,7 @@ pub unsafe trait OperationGuard: Send {
 }
 pub type OperationGuardProvider = fn(u64) -> Result<Box<dyn OperationGuard>, Error>;
 /// Profiles acquired under a `DeadlineGuard` rather than a borrow of the probe watchdog.
-const UNGUARDED: [u64; 1] = [TOUCH];
+const UNGUARDED: [u64; 2] = [TOUCH, GAUGE];
 /// How long an unguarded acquisition may take: the votes, their acknowledgements and the clock checks.
 const UNGUARDED_BUDGET_NS: u64 = 5_000_000_000;
 /// A fixed deadline from the boot clock, checked at each step like a watchdog borrow's, with nothing to pet or return.
@@ -136,6 +140,7 @@ struct Registration {
     adsp: bool,
     usb: bool,
     bt: bool,
+    gauge: bool,
 }
 struct Registry {
     registration: Option<Registration>,
@@ -166,6 +171,7 @@ pub fn register(snapshot: Arc<Memory>, bytes: u64, ufs: bool, gpu: bool) -> Resu
         adsp: false,
         usb: false,
         bt: false,
+        gauge: false,
     });
     ADMITTED.store(true, Ordering::Release);
     Ok(())
@@ -253,6 +259,26 @@ pub(super) fn register_optional_bt(tree:&fdt::Fdt<'_>)->Result<(),Error> {
     bt_policy(&db,&mut ledger).map_err(|e|{crate::println!("qcom-bt-uart: policy refused {e:?}");common_error(e)})?;
     super::qcom_bt_uart::register(tree)?;
     r.bt=true;Ok(())
+}
+/// Optional pack-gauge power (the SE10 controller votes, the same words as touch's controller votes), merged after
+/// Bluetooth as its own transactional profile: a refusal drops only it. Reads no MMIO.
+pub(super) fn register_optional_gauge(tree:&fdt::Fdt<'_>)->Result<(),Error> {
+    let mut registry=REGISTRY.lock();
+    if registry.owner.is_some(){return Err(Error::Busy);}
+    let r=registry.registration.as_mut().ok_or(Error::NotSupported)?;
+    if r.gauge{return Err(Error::Busy);}
+    let mut bytes=vec![0;r.bytes as usize];r.snapshot.read(0,&mut bytes)?;
+    let db=Database::parse(&bytes).map_err(common_error)?;
+    let (mut ledger,..)=prepare_policy(&db,r.ufs,r.gpu,r.mss,r.touch,r.adsp)?;
+    if r.usb{common::usb::UsbPower::prepare(&db).and_then(|plan|ledger.register_profile(|c|plan.register_boot_policy(&db,c))).map_err(common_error)?;}
+    if r.bt{bt_policy(&db,&mut ledger).map_err(common_error)?;}
+    gauge_policy(&db,&mut ledger).map_err(|e|{crate::println!("qcom-gauge: policy refused {e:?}");common_error(e)})?;
+    super::qcom_gauge_power::register(tree)?;
+    r.gauge=true;Ok(())
+}
+fn gauge_policy(db:&Database<'_>,ledger:&mut Ledger)->common::Result<()> {
+    let plan=common::geni::ControllerPower::prepare(db,common::geni::Engine::Gauge10)?;
+    ledger.register_profile(|candidate|plan.register_boot_policy(db,candidate))
 }
 fn bt_policy(db:&Database<'_>,ledger:&mut Ledger)->common::Result<()> {
     let plan=common::bt::BtPower::prepare(db)?;
@@ -342,9 +368,11 @@ struct Owner {
     usb: bool,
     /// The Bluetooth UART controller votes are in the frozen ledger.
     bt: bool,
+    /// The pack gauge's SE10 controller votes are in the frozen ledger.
+    gauge: bool,
     host: UfsController,
     stopper: Stopper,
-    leases: [Option<LeaseArc>; 7],
+    leases: [Option<LeaseArc>; 8],
 }
 enum Receipt {
     Ufs(Held<Stopped>),
@@ -354,11 +382,12 @@ enum Receipt {
     Adsp(Held<super::qcom_adsp_power::AdspHeld>),
     Usb(Held<super::qcom_usb_power::UsbHeld>),
     Bt(Held<super::qcom_bt_uart::BtHeld>),
+    Gauge(Held<super::qcom_gauge_power::GaugeHeld>),
 }
 /// Profiles whose lease passes to the next holder of the grant once it is released: their drivers restart as init
 /// services. The modem, the ADSP and the GPU keep sessions TrustZone started once (MSS and WLFW, PAS1, the PAS13
 /// ZAP): the grant never passes them on, only a handle to the lease, which their driver puts in its service handoff.
-const FOLLOWS_GRANT: [u64; 4] = [UFS, TOUCH, USB, BT];
+const FOLLOWS_GRANT: [u64; 5] = [UFS, TOUCH, USB, BT, GAUGE];
 
 /// A process holding kernel authority, weakly: it is gone once its last thread is leaving.
 impl Holder for Weak<Process> {
@@ -528,6 +557,10 @@ fn prepare_policy(
             .is_ok();
     let touch=touch_requested && common::geni::TouchPower::prepare(db)
         .and_then(|plan|ledger.register_profile(|candidate|plan.register_boot_policy(db,candidate))).is_ok();
+    #[cfg(feature="enchilada-codec-census")]
+    let adsp_requested=adsp_requested && super::qcom_adsp_power::codec_supply(db).and_then(|cs|ledger.register_profile(|l|{for c in cs{l.register_fixed(c)?}Ok(())})).is_ok();
+    #[cfg(feature="enchilada-codec-clockcheck")]
+    let adsp_requested=adsp_requested && super::qcom_adsp_power::codec_clock(db).and_then(|c|ledger.register_fixed(c)).is_ok();
     let adsp=adsp_requested && qcom_audio::power::Plan::prepare(db)
         .and_then(|plan|plan.register_boot_policy(db,&mut ledger)).is_ok();
     // WCN3990 rails/clock join last, with MSS, as a separate transactional
@@ -545,7 +578,7 @@ impl Owner {
         let mut database = vec![0; r.bytes as usize];
         r.snapshot.read(0, &mut database)?;
         let db = Database::parse(&database).map_err(common_error)?;
-        let (ufs, gpu, mss, touch, adsp, wlan, speaker, usb, bt, ledger) = {
+        let (ufs, gpu, mss, touch, adsp, wlan, speaker, usb, bt, gauge, ledger) = {
             let (mut ledger, ufs, gpu, mss, touch, adsp, wlan) = prepare_policy(&db, r.ufs, r.gpu, r.mss, r.touch, r.adsp)?;
             // The speaker amplifier's controller votes join last, as their own
             // transactional profile: a refusal drops only them, never the ADSP.
@@ -561,7 +594,9 @@ impl Owner {
             // The Bluetooth profile joins last, as its own transactional profile;
             // its words equal touch's/speaker's (clocks) and Wi-Fi's (rails, rfclka2).
             let bt = r.bt && bt_policy(&db, &mut ledger).is_ok();
-            (ufs, gpu, mss, touch, adsp, wlan, speaker, usb, bt, ledger)
+            // The pack gauge's controller votes last, as their own transactional profile.
+            let gauge = r.gauge && gauge_policy(&db, &mut ledger).is_ok();
+            (ufs, gpu, mss, touch, adsp, wlan, speaker, usb, bt, gauge, ledger)
         };
         let epoch = NEXT_EPOCH
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
@@ -595,9 +630,10 @@ impl Owner {
             speaker_held: false,
             usb,
             bt,
+            gauge,
             host: UfsController,
             stopper: Stopper::new(),
-            leases: [None, None, None, None, None, None, None],
+            leases: [None, None, None, None, None, None, None, None],
         })
     }
     fn index(profile: u64) -> Result<usize, Error> {
@@ -609,6 +645,7 @@ impl Owner {
             ADSP => Ok(4),
             USB => Ok(5),
             BT => Ok(6),
+            GAUGE => Ok(7),
             _ => Err(Error::NotSupported),
         }
     }
@@ -621,6 +658,7 @@ impl Owner {
             ADSP => Ok(Profile::Adsp),
             USB => Ok(Profile::Usb),
             BT => Ok(Profile::Bluetooth),
+            GAUGE => Ok(Profile::Gauge),
             _ => Err(Error::NotSupported),
         }
     }
@@ -647,7 +685,8 @@ impl Owner {
             (Receipt::Touch(held),TOUCH)=>held.receipt().verify_held()?,
             (Receipt::Bt(held),BT)=>held.receipt().verify_held()?,
             (Receipt::Usb(held),USB)=>held.receipt().verify_held()?,
-            (Receipt::Touch(_)|Receipt::Mss(_)|Receipt::Adsp(_)|Receipt::Usb(_)|Receipt::Bt(_),_)=>return Err(Error::WrongType),
+            (Receipt::Gauge(held),GAUGE)=>held.receipt().verify_held()?,
+            (Receipt::Touch(_)|Receipt::Mss(_)|Receipt::Adsp(_)|Receipt::Usb(_)|Receipt::Bt(_)|Receipt::Gauge(_),_)=>return Err(Error::WrongType),
             _=>{},
         }
         Ok(())
@@ -766,6 +805,16 @@ impl Owner {
                 })};
                 Receipt::Bt(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
             }
+            GAUGE => {
+                if !self.gauge{return Err(Error::NotSupported);}
+                let db=Database::parse(&self.database).map_err(common_error)?;let mut exact_error=None;
+                // SAFETY: fixed source-qualified adapter (the SE10 controller votes, no rail) under the sole RSC/ledger
+                // writer and the caller's finite guard; no pin or serial-engine register is written.
+                let held=unsafe{self.coordinator.acquire(Profile::Gauge,|io,rsc|{
+                    super::qcom_gauge_power::acquire(io,rsc,&db,guard).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
+                })};
+                Receipt::Gauge(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
+            }
             _ => return Err(Error::NotSupported),
         };
         let lease = Arc::new(Lease {
@@ -877,6 +926,7 @@ pub fn adopt(process: &Arc<Process>, handle: &LeaseHandle) -> Result<(), Error> 
 /// A process with no threads left: the leases it held are released (DRIVER-RESTART.md section 3). Its handles close a
 /// moment later, which changes nothing more. Never under REGISTRY: called from process.rs outside every lock here.
 pub fn process_gone(process: &Process) {
+    super::qcom_bt_user_uart::process_gone(process);
     let leases: Vec<LeaseArc> = {
         let registry = REGISTRY.lock();
         let Some(owner) = &registry.owner else { return };
@@ -909,13 +959,13 @@ pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisiti
     Owner::index(authority.base)?;
     // Optional unsupported metadata is refused before a guard/gate is consumed.
     // No source admission or numeric profile can publish an MSS authority.
-    if authority.base == MSS || authority.base == TOUCH || authority.base == ADSP || authority.base == USB || authority.base == BT {
+    if authority.base == MSS || authority.base == TOUCH || authority.base == ADSP || authority.base == USB || authority.base == BT || authority.base == GAUGE {
         let registry = REGISTRY.lock();
         let available = registry
             .owner
             .as_ref()
-            .map(|owner|match authority.base{MSS=>owner.mss,TOUCH=>owner.touch,ADSP=>owner.adsp,USB=>owner.usb,_=>owner.bt})
-            .unwrap_or_else(|| registry.registration.as_ref().is_some_and(|r|match authority.base{MSS=>r.mss,TOUCH=>r.touch,ADSP=>r.adsp,USB=>r.usb,_=>r.bt}));
+            .map(|owner|match authority.base{MSS=>owner.mss,TOUCH=>owner.touch,ADSP=>owner.adsp,USB=>owner.usb,GAUGE=>owner.gauge,_=>owner.bt})
+            .unwrap_or_else(|| registry.registration.as_ref().is_some_and(|r|match authority.base{MSS=>r.mss,TOUCH=>r.touch,ADSP=>r.adsp,USB=>r.usb,GAUGE=>r.gauge,_=>r.bt}));
         if !available {
             return Err(Error::NotSupported);
         }
@@ -1015,15 +1065,52 @@ fn require(process: &Arc<Process>, profile: u64) -> Result<LeaseArc, Error> {
 }
 impl Lease {
 }
-pub fn require_ufs_owner(process: &Arc<Process>) -> Result<(), Error> {
+fn stopped_ufs_lease(process: &Arc<Process>) -> Result<LeaseArc, Error> {
     let lease = require(process, UFS)?;
     match &lease.receipt {
         Receipt::Ufs(held)
             if held.receipt().after().transfer_run == 0 && held.receipt().after().task_run == 0 =>
         {
-            Ok(())
+            Ok(lease)
         }
         _ => Err(Error::AccessDenied),
+    }
+}
+pub fn require_ufs_owner(process: &Arc<Process>) -> Result<(), Error> {
+    stopped_ufs_lease(process).map(|_| ())
+}
+
+/// A writable HCI Memory may outlive its holder or move through a channel.
+/// Once the kernel permits its derivation, this boot can no longer prove the
+/// controller remains parked between two reads of its command-list registers.
+static UFS_HCI_EXPOSED: Mutex<bool> = Mutex::new(false);
+
+pub(crate) struct ParkedUfs {
+    _hci: spin::MutexGuard<'static, bool>,
+    handle: Arc<LeaseHandle>,
+    process: Arc<Process>,
+}
+pub(crate) fn borrow_parked_ufs(process: Arc<Process>) -> Result<ParkedUfs, Error> {
+    let hci = UFS_HCI_EXPOSED.try_lock().ok_or(Error::Busy)?;
+    if *hci || process.is_dying() {
+        return Err(Error::Busy);
+    }
+    let lease = stopped_ufs_lease(&process)?;
+    // Retain an existing handle through publication so last-close cannot
+    // release its process association. Never manufacture a handle for a peer.
+    let handle = lease.handle.lock().upgrade().ok_or(Error::AccessDenied)?;
+    Ok(ParkedUfs { _hci: hci, handle, process })
+}
+impl ParkedUfs {
+    pub(crate) fn verify(&self) -> Result<(), Error> {
+        if self.process.is_dying() {
+            return Err(Error::AccessDenied);
+        }
+        let current = stopped_ufs_lease(&self.process)?;
+        if !Arc::ptr_eq(&self.handle.0, &current) {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
     }
 }
 /// The caller holds the live USB lease, so the controller's power domain, clocks
@@ -1079,7 +1166,7 @@ pub fn ensure_gx_retention(lease: &LeaseArc, process: &Arc<Process>) -> Result<(
 /// Shared controls are never obtainable through a broader physical capability. Read-only Memory grants
 /// are constructed separately by the kernel and retain their permission ceiling.
 pub fn kernel_mmio_owned(physical: u64, bytes: u64) -> bool {
-    if super::qcom_aop::kernel_mmio_owned(physical,bytes) || super::qcom_mss_power::kernel_mmio_owned(physical, bytes) || super::qcom_touch_power::kernel_mmio_owned(physical,bytes) || super::qcom_speaker_amp::kernel_mmio_owned(physical,bytes) || super::qcom_bt_uart::kernel_mmio_owned(physical,bytes) {
+    if super::qcom_aop::kernel_mmio_owned(physical,bytes) || super::qcom_mss_power::kernel_mmio_owned(physical, bytes) || super::qcom_touch_power::kernel_mmio_owned(physical,bytes) || super::qcom_speaker_amp::kernel_mmio_owned(physical,bytes) || super::qcom_bt_uart::kernel_mmio_owned(physical,bytes) || super::qcom_gauge_power::kernel_mmio_owned(physical,bytes) {
         return true;
     }
     if !ADMITTED.load(Ordering::Acquire) {
@@ -1129,6 +1216,7 @@ pub fn audit_test() {
     }
     assert_eq!(require_ufs_owner(&process), Err(Error::AccessDenied));
     assert!(matches!(gpu_lease_for(&process), Err(Error::AccessDenied)));
+    super::qcom_bt_user_uart::audit_unadmitted(&process);
     assert!(
         REGISTRY.lock().owner.is_none(),
         "unguarded query initialized hardware owner"
@@ -1158,12 +1246,16 @@ pub fn authorize_mmio(
     if super::qcom_touch_power::window(physical, bytes) {
         require(process, TOUCH)?;
     }
+    if super::qcom_gauge_power::window(physical, bytes) {
+        require(process, GAUGE)?;
+    }
     if !writable {
         return Ok(());
     }
     let end = physical.checked_add(bytes).ok_or(Error::OutOfRange)?;
     if physical < 0x1d87000 && end > 0x1d84000 {
         require_ufs_owner(process)?;
+        *UFS_HCI_EXPOSED.try_lock().ok_or(Error::Busy)? = true;
     }
     Ok(())
 }
@@ -1302,11 +1394,10 @@ pub(super) fn adsp_speaker_hold(process: &Arc<Process>) -> Result<(), Error> {
         Ok(())
     })
 }
-/// One fixed Bluetooth UART step (qcom_bt_uart: attach, line, send, receive)
-/// under this process's held profile 8 lease. The registry lock serializes it
-/// with every power transaction. No RPMh traffic; the only writes are
-/// qcom_bt_uart's fixed pin, SE6 RCG and engine 6 words. A refused step does
-/// not quarantine: no vote changed.
+#[cfg(feature="enchilada-wcn-census")]
+pub(super) fn wcn_owner(process:&Arc<Process>)->Result<LeaseArc,Error>{require(process,BT)}
+/// Serialize the fixed Bluetooth operation with power transactions and verify
+/// the caller's held profile 8 lease. These operations submit no RPMh votes.
 pub(super) fn bt_operation<T>(
     process: &Arc<Process>,
     lease: &LeaseArc,

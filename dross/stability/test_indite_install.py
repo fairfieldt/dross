@@ -51,6 +51,20 @@ class Images(unittest.TestCase):
             path.write_bytes(bundle(ns['FULL_MODULES'])[:-6])
             with self.assertRaises(ValueError): ns['ordinary_image'](path)
 
+    def test_the_desktop_graphs_image_is_complete(self):
+        # The modules of `cargo xtask build indite` at 725347898f27 (2026-11-23): the launcher's programs are one pack.
+        built = ('init pcid usbd fsd unixd serviced powerd acpid dross.elf gpud ethd unix-netd unix-terminal-bridge '
+                 'oscar-windowd-gpu busybox rootfs.tar audio-check oscar-gpuhang oscar-lichess-public-probe oscar-resourced '
+                 'oscar-settingsd oscar-tray vulkan-radv apps.conf oscar-session oscar-launcher oscar-windowd init.conf '
+                 'boot-display launcher-programs.pack').split()
+        ns = remote_namespace()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'image'
+            path.write_bytes(bundle(built))
+            self.assertEqual(set(ns['ordinary_image'](path,'b'*40)),set(built))
+            path.write_bytes(bundle([n for n in built if n != 'launcher-programs.pack']))
+            with self.assertRaisesRegex(ValueError,'incomplete'): ns['ordinary_image'](path)
+
     def test_loader_arms_and_reads_back_exact_linux_selector_before_chainload(self):
         selector = 'gnulinux-advanced-uuid>gnulinux-7.3.0-rc7-p2p-s2-advanced-uuid'
         cfg = indite_install.loader_config('8500a2ba-78d3-4fda-a420-6312c2cf22c5','a'*32,selector)

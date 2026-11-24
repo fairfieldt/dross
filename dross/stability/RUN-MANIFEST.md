@@ -198,17 +198,19 @@ python3 dross/stability/five_desktop.py start \
   --seconds 43200 --out "$HOME/results/five-production-3434-20261109"
 ```
 
-The normal bundle must come from `rv64/build-desktop.py`'s `desktop-bundle`.
-The profile validates the seedless bundle and full desktop/app modules and
-rejects seat/test/probe modules. There are no customizable shell hooks or
+`cargo xtask run five` runs this for the last `cargo xtask build five`; the bundle is
+the desktop graph's (`rv64/build-graph.py --platform five`). The profile validates the
+seedless bundle and the graph's service modules and rejects test, probe and
+input-injection modules. There are no customizable shell hooks or
 readiness/teardown options. The root build's `normal-proof.json` retains its
 normal-versus-test inventory comparison beside the two inputs above. Each run
 retains its own hashed artifacts, module inventory, controller source hashes,
 source marker, and actual U-Boot-verified kernel/initrd RAM SHA-256 receipts.
 
 Starting the controller does not mean it is ready. `run/READY.json` is a fixed
-startup receipt written only after the source, loaded RAM, terminal first frame,
-native terminal and Cedar/OpenGL markers match, with current controller/lease
+startup receipt written only after the source, loaded RAM, the window server's first
+frame, the launcher's list and its terminal, and the data disk match, with no
+missing fonts or refused power request, with current controller/lease
 checks. It explicitly has `final_acceptance: false`. `run/result.json` continues
 to report the phase and heartbeat; readiness has `status: running` and
 `safe_to_release: false`. The controller checks the lease and identity every
@@ -250,8 +252,8 @@ line, before the last window: prepare its manifest with `--options` holding
 check image also runs Quake's timedemo (`--quake-data DIR`); add `"quake check: PASS"` to its required lines
 (deck/README.md, `--check`).
 A Deck S3 image adds `--display-core --s3-cycles N` (and `--pm-probe` for the CMOS stage marks,
-`deck/pm-marks.py`): after the checks, `system-pmcheck` takes the machine through N real S3 cycles before the
-verdict. Require `cycle N of N resumed` as well; USB after each wake shows as `xhci power:` lines.
+`deck/pm-marks.py`): after the checks, `powerd` takes the machine through N real S3 cycles before the
+verdict. Require `Deck S3 cycle N of N resumed` as well. USB recovery appears as `xhci power:` lines.
 
 Prepare an image that emits `/etc/dross-build.json` with `source_sha`, serves
 `/usr/bin/logdump` through the configured test SSH identity, and returns to Linux

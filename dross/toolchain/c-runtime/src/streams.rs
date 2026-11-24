@@ -223,6 +223,16 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
             return std::ptr::null_mut();
         }
     }
+    // C11's exclusive-create modifier must not open or truncate an existing
+    // file. OpenOptions forwards this as the filesystem service's EXCLUSIVE
+    // request, so the check and creation happen in one operation.
+    if mode.contains(&b'x') {
+        if mode.first() != Some(&b'w') {
+            *crate::__errno_location() = crate::EINVAL;
+            return std::ptr::null_mut();
+        }
+        options.create_new(true);
+    }
     match options.open(std::path::Path::new(path)) {
         Ok(file) => stream(Data::File(file)),
         Err(e) => {
@@ -246,6 +256,28 @@ pub unsafe extern "C" fn remove(path: *const c_char) -> c_int {
             -1
         }
     }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
+    let from = std::ffi::OsStr::from_encoded_bytes_unchecked(CStr::from_ptr(from).to_bytes());
+    let to = std::ffi::OsStr::from_encoded_bytes_unchecked(CStr::from_ptr(to).to_bytes());
+    match std::fs::rename(from, to) {
+        Ok(()) => 0,
+        Err(error) => {
+            crate::error(error);
+            -1
+        }
+    }
+}
+/// Reopening a stream is unsupported. As ISO C requires, the stream is
+/// closed first; the call then fails with ENOTSUP and returns NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn freopen(_path: *const c_char, _mode: *const c_char, stream: *mut c_void) -> *mut c_void {
+    if !stream.is_null() {
+        fclose(stream);
+    }
+    crate::error(io::Error::from(io::ErrorKind::Unsupported));
+    std::ptr::null_mut()
 }
 
 // File and memory Data perform direct I/O. Console output is explicitly flushed

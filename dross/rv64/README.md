@@ -114,16 +114,32 @@ tool environment `hostname` is `pinkerton.local`; the Tailscale CLI reports
 `/dev/cu.usbserial-201201` (channel B, 115200 8N1); OpenOCD uses channel A
 through `rv64/unmatched.cfg`. Coordinate exclusive ownership before opening
 either interface. Rediscover channel B after a host reboot; the example path is
-not stable. Do not run a second serial terminal alongside the runner.
+not stable. The guarded runner identifies the unique FT2232H (0403:6010) and opens its channel B.
+On 2026-11-23 the Realtek hub was moved from the CalDigit dock directly to Pinkerton. The debug UART
+then enumerated as `/dev/cu.usbserial-83201`. The HDMI capture appeared as `USB3 Video` (345f:2131).
+Match device identities when reconnecting the hub. Do not run a second serial terminal alongside the runner.
 
 The board must already have power. JTAG warm reset is tested. The current
 shortcuts are `computer3poweron` and `computer3poweroff`, but this A00 board
-requires a physical power-button press after AC restoration. Leave the
-in-progress Uno/relay controller alone; it is not wired to the power-button header.
+requires a physical power-button press after AC restoration. The
+[Uno power-button controller](power-controller/README.md) already implements a
+300 ms timed `PRESS`. On 2026-11-23 Pinkerton had no Uno serial port, and the
+bench record lists its isolated relay contact as unwired. To qualify unattended
+starts, connect the Uno over USB and verify the isolated normally-open contact
+at the front-panel button header. Keep routine board tests on JTAG warm reset.
 Reserve `five` through gpuq on controller `ms.tdf.sh`, then retain the existing
 `unmatched-board` lock inside `gpuq --on five run ID -- ...`. See
 [hardware coordination](../stability/HARDWARE.md#controller-reservations-five-and-deck).
 CPU-only QEMU on Voyage needs no GPU lease.
+
+For an attended AC-start check, add `"attended-cold": true` to the prepared
+`five-boot` manifest options. The controller stops at verified stock U-Boot,
+opens channel B, and writes `cold-uart-armed.json` under the run directory.
+Keep the gpuq and board locks through final restoration. After the UART and
+the external HDMI capture are armed, cycle the Five outlet, restore AC, and
+press the front-panel power button. The runner waits up to ten minutes for
+a fresh SPL banner, checks the A00 board serial, then verifies and boots the
+RAM image. Retain the separate AC and HDMI records for each cold start.
 
 From `dross/`, use a new result directory for every invocation:
 

@@ -16,6 +16,7 @@ fn main(boot: Handle) -> i32 {
     icache_multihart(b.handle("system").unwrap());
     task_snapshots(b.handle("system").unwrap());
     let image = b.handle("fixture").unwrap();
+    overlapping_syscall(image);
     let server = b.handle("server").unwrap();
     let (client, service) = sys::channel_create().unwrap();
     // Missing rights must fail before creating a child or moving bootstrap.
@@ -86,7 +87,7 @@ fn main(boot: Handle) -> i32 {
     assert_eq!(sys::process_wait(daemon, sys::after_ms(10_000)).unwrap(), 0);
     sys::close(daemon).unwrap();
     println!(
-        "personality: concurrent calls, copy faults, native bypass, fork, exec and namespace passed"
+        "personality: concurrent calls, copy faults, direct Linux clocks, native bypass, fork, exec and namespace passed"
     );
     for mode in 0..6 {
         let (client, service) = sys::channel_create().unwrap();
@@ -343,6 +344,47 @@ fn load_fixture(endpoint: Handle, image: Handle, mode: &str) -> Handle {
     p.start(entry, stack).unwrap()
 }
 
+fn overlapping_syscall(image: Handle) {
+    use dross_rt::abi::{personality as wire, task};
+    use dross_unixd::loader::Owned;
+    #[cfg(target_arch = "x86_64")]
+    const OVERLAP: u64 = 228;
+    #[cfg(not(target_arch = "x86_64"))]
+    const OVERLAP: u64 = 113;
+
+    let (client, service) = sys::channel_create().unwrap();
+    let client = Owned::new(client);
+    let service = Owned::new(service);
+    for (endpoint, mode) in [(0, task::SUPERVISOR_LINUX), (client.handle().0 as u64, 2)] {
+        assert_eq!(
+            sys::raw(dross_rt::abi::sys::PROCESS_CREATE, [0, endpoint, 0, 0, 0, mode]),
+            Err(Error::InvalidArgs),
+        );
+    }
+    let child = Owned::new(load_fixture(client.handle(), image, "overlap"));
+    let receive = || {
+        let mut bytes = [0; wire::CALL_BYTES];
+        let mut handles = [Handle(0)];
+        let (n, nh) = sys::channel_read(service.handle(), &mut bytes, &mut handles, sys::after_ms(5000)).unwrap();
+        assert_eq!((n, nh), (wire::CALL_BYTES, 1));
+        (wire::Request::decode(&bytes[..wire::REQUEST_BYTES]).unwrap(), Owned::new(handles[0]))
+    };
+    let (request, reply) = receive();
+    assert_eq!(request.number, OVERLAP);
+    assert_eq!(request.pid, sys::process_info(child.handle()).unwrap().pid);
+    assert_eq!(request.args[0], 1);
+    assert_ne!(request.args[1], 0);
+    assert_eq!(request.args[2..], [0x12345678, 44, 55, 66]);
+    sys::channel_write(reply.handle(), &wire::header(wire::COMPLETE, 0x2468, 0, 0), &[]).unwrap();
+    drop(reply);
+
+    let (fault, reply) = receive();
+    assert_eq!((fault.number, fault.pid, fault.tid), (wire::FAULT, request.pid, request.tid));
+    sys::channel_write(reply.handle(), &wire::header(wire::EXIT, 0, 1, 0), &[]).unwrap();
+    assert_eq!(sys::process_wait(child.handle(), sys::after_ms(5000)).unwrap(), 0);
+    println!("personality: overlapping syscall and native fault reached the generic supervisor");
+}
+
 fn set_context(context: &mut dross_rt::abi::task::Context, pc: u64, sp: u64) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -374,10 +416,14 @@ fn context_stack(context: &dross_rt::abi::task::Context) -> u64 {
         context.registers[31]
     }
 }
-fn native_exit_code(status: u32) -> alloc::vec::Vec<u8> {
+fn native_exit_code(status: u32, tagged: bool) -> alloc::vec::Vec<u8> {
+    let number = dross_rt::abi::sys::PROCESS_EXIT as u32
+        | if tagged { dross_rt::abi::NATIVE as u32 } else { 0 };
     #[cfg(target_arch = "x86_64")]
     {
-        let mut code = alloc::vec![0x48, 0xc7, 0xc0, 1, 0, 0, 0x40, 0x48, 0xc7, 0xc7];
+        let mut code = alloc::vec![0x48, 0xc7, 0xc0];
+        code.extend_from_slice(&number.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xc7, 0xc7]);
         code.extend_from_slice(&status.to_le_bytes());
         code.extend_from_slice(&[0x0f, 0x05, 0x0f, 0x0b]);
         code
@@ -385,8 +431,8 @@ fn native_exit_code(status: u32) -> alloc::vec::Vec<u8> {
     #[cfg(target_arch = "riscv64")]
     {
         [
-            0x400008b7u32,
-            0x00188893,
+            0x000008b7u32 | (number & !0xfff),
+            0x00088893 | ((number & 0xfff) << 20),
             0x00000513 | status << 20,
             0x00000073,
             0x00100073,
@@ -395,10 +441,11 @@ fn native_exit_code(status: u32) -> alloc::vec::Vec<u8> {
         .flat_map(u32::to_le_bytes)
         .collect()
     }
-    // movz x8,#0x4000,lsl #16; orr x8,x8,#1; movz x0,#status; svc #0; brk #0
+    // movz x8,number[31:16],lsl #16; movk x8,number[15:0]; movz x0,#status; svc #0; brk #0
     #[cfg(target_arch = "aarch64")]
     {
-        [0xd2a80008u32, 0xb2400108, 0xd2800000 | status << 5, 0xd4000001, 0xd4200000]
+        [0xd2a00008u32 | ((number >> 16) << 5), 0xf2800008 | ((number & 0xffff) << 5),
+         0xd2800000 | status << 5, 0xd4000001, 0xd4200000]
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect()
@@ -410,8 +457,8 @@ fn process_controls() {
     assert_eq!(sys::process_info(process).unwrap().threads, 0);
     let memory = sys::mem_create(4096, 0).unwrap();
     let at = sys::vm_map(memory, 0, 4096, 0, vm::READ | vm::WRITE).unwrap();
-    // Native exit(42), without depending on an executable loader or libc.
-    let code = native_exit_code(42);
+    // Legacy untagged native exit(42), without an executable loader or libc.
+    let code = native_exit_code(42, false);
     for (i, byte) in code.iter().enumerate() {
         unsafe {
             ((at as *mut u8).add(i)).write_volatile(*byte);
@@ -700,7 +747,7 @@ fn execution_replace(image: Handle) {
             let target = Owned::new(sys::process_create(None, None, "replacement", None).unwrap());
             let memory = Owned::new(sys::mem_create(4096, 0).unwrap());
             let at = sys::vm_map(memory.handle(), 0, 4096, 0, vm::READ | vm::WRITE).unwrap();
-            let code = native_exit_code(43);
+            let code = native_exit_code(43, true);
             for (i, byte) in code.iter().enumerate() {
                 unsafe {
                     (at as *mut u8).add(i).write_volatile(*byte);

@@ -3,6 +3,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 pub mod acp_parent;
+pub mod chipset;
 pub mod apple;
 pub mod ecam;
 pub mod designware;
@@ -15,5 +16,9 @@ pub(crate) mod msi_receiver;
 pub mod assign;
 pub mod enumeration;
 pub mod function;
+pub mod interrupts;
 pub mod port;
 pub mod power;
+
+#[cfg(target_os = "none")]
+pub mod restart;

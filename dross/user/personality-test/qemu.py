@@ -73,6 +73,7 @@ print(log)
 assert result.returncode == 33, result.returncode
 assert 'checks passed' in log
 assert 'personality: concurrent calls' in log
+assert 'personality: overlapping syscall and native fault reached the generic supervisor' in log
 assert 'personality: server death' in log
 assert 'personality: calls served without waking' in log
 '''

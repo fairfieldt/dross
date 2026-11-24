@@ -38,7 +38,7 @@ sizes = dict((name, int(size, 16)) for name, size in re.findall(
 sizes = {re.sub(r'\.llvm\.\d+', '.llvm.ID', name): size for name, size in sizes.items()}
 selectors = {
     'trap': lambda n: n == 'a64_trap',
-    'dispatch': lambda n: 'aic::dispatch_fiq_inner ' in n,
+    'dispatch': lambda n: n.split(' (')[0].endswith('aic::dispatch_fiq_inner'),
     'time_now': lambda n: n == 'dross::time::now_ns',
     'gate': lambda n: 'audio_cutoff::gate::Gate<' in n and '>>::try_timer::' in n,
     'low_timer': lambda n: 'audio_cutoff::low::Low>::timer::' in n,
@@ -324,7 +324,11 @@ for name, info in windows.items():
         assert scope_receipts[-1]['guard_sp_and_bounds_read']
         assert scope_receipts[-1]['guard_floor_additions']
         assert scope_receipts[-1]['guard_overflow_checks']
-assert len(scope_receipts) == 7, scope_receipts
+read_leaf_sets = sorted(s['calls_under_open_f'] for s in scope_receipts if s['function'] == '<dross::memory::Memory>::read')
+assert (len(scope_receipts), read_leaf_sets) in (
+    (7, [['memcpy', 'memset']]),
+    (8, [['memcpy'], ['memset']]),
+), scope_receipts
 for scope in scope_receipts:
     instructions=functions[scope['function']]['instructions'];i=next(i for i,x in enumerate(instructions)if hex(x[0])==scope['opening'])
     before=instructions[max(0,i-8):i]

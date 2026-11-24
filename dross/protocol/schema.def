@@ -30,7 +30,8 @@ LIMIT MESSAGE_BYTES 65536
 LIMIT HANDLES 64
 LIMIT NAME_BYTES 64
 LIMIT VALUE_BYTES 1024
-LIMIT BOOTSTRAP_ENTRIES 32
+# The phone broker with Bluetooth and the Wi-Fi check needs 32 configured entries plus events and handoff-ms.
+LIMIT BOOTSTRAP_ENTRIES 34
 LIMIT VIEW_NAMES 16
 # Views the broker serves at once: init's seeds, plus each running program's delegated views (settings, location,
 # files), through which it connects again after a provider restarts (DRIVER-RESTART.md, "Clients reconnect").
@@ -65,6 +66,7 @@ ORDINAL TCP_LISTENER INFO 4
 ORDINAL TCP_LISTENER OBSERVE 5
 ORDINAL TCP_LISTENER REARM 6
 ORDINAL TCP_LISTENER CANCEL 7
+ORDINAL TCP_LISTENER CLOSE 8
 ORDINAL TCP_LISTENER TAKE_ERROR 11
 ORDINAL NETWORK_OBSERVER READY 1
 STATUS WOULD_BLOCK -9
@@ -94,6 +96,7 @@ ORDINAL DATAGRAM_SOCKET GET_TTL 12
 ORDINAL DATAGRAM_SOCKET SET_TTL 13
 ORDINAL DATAGRAM_SOCKET GET_OPTION 14
 ORDINAL DATAGRAM_SOCKET SET_OPTION 15
+ORDINAL DATAGRAM_SOCKET MEMBERSHIP_V4 16
 ORDINAL RESOLVER DESCRIBE 0
 ORDINAL RESOLVER LOOKUP 1
 ORDINAL RESOLVE_QUERY COLLECT 1
@@ -210,6 +213,10 @@ ORDINAL FILES SYMLINK 13
 ORDINAL FILES UNLINK_FILE 14
 ORDINAL FILES REMOVE_DIRECTORY 15
 ORDINAL FILES SET_TIMES 16
+# Atomically create a directory: permission bits u32 LE followed by its path.
+ORDINAL FILES CREATE_DIRECTORY_MODE 17
+# Mounted volume space for an existing path: total bytes, free bytes (u64 LE).
+ORDINAL FILES SPACE 18
 # The desktop's settings (desktop/settingsd/PROTOCOL.md): its own framing, so no ordinals here.
 PROTOCOL SETTINGS 0x54544553 1
 # The read-only resource service (desktop/resources): `RSRC`.

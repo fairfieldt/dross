@@ -25,7 +25,7 @@ pub fn check() {
     let derived = sys::vm_memory(native).unwrap().0;
     assert_eq!(sys::vm_map(derived, 0, 4096, 0, vm::READ | vm::WRITE), Err(Error::AccessDenied));
     assert_eq!(sys::vm_map(derived, 0, 4096, 0, vm::READ | vm::EXECUTE), Err(Error::AccessDenied));
-    let fd = unsafe { OwnedFd::from_raw_fd(sys::handle_fd(read_only).unwrap()) };
+    let fd = unsafe { OwnedFd::from_raw_fd(sys::import_unix_fd(read_only).unwrap()) };
     // The descriptor retains its restricted rights even after its source handles close.
     sys::close(read_only).unwrap();
     sys::close(derived).unwrap();
@@ -54,7 +54,7 @@ pub fn check() {
         assert_eq!(libc::munmap(private, 4096), 0);
     }
     let no_read = sys::dup(memory, rights::MAP).unwrap();
-    let unreadable = unsafe { OwnedFd::from_raw_fd(sys::handle_fd(no_read).unwrap()) };
+    let unreadable = unsafe { OwnedFd::from_raw_fd(sys::import_unix_fd(no_read).unwrap()) };
     unsafe {
         let mut byte = 0u8;
         assert_eq!(libc::pread(unreadable.as_raw_fd(), (&mut byte as *mut u8).cast(), 1, 0), -1);
@@ -65,7 +65,7 @@ pub fn check() {
     }
     // A write-only native capability remains usable without granting reads.
     let write_only = sys::dup(memory, rights::WRITE | rights::MAP | rights::DUPLICATE).unwrap();
-    let writable = unsafe { OwnedFd::from_raw_fd(sys::handle_fd(write_only).unwrap()) };
+    let writable = unsafe { OwnedFd::from_raw_fd(sys::import_unix_fd(write_only).unwrap()) };
     unsafe {
         let mut byte = 0u8;
         assert_eq!(
@@ -85,7 +85,7 @@ pub fn check() {
     // WAIT into SIGNAL authority, even when the source permits duplication.
     let notification = sys::notify_create().unwrap();
     let wait_only = sys::dup(notification, rights::WAIT | rights::DUPLICATE).unwrap();
-    let notified = unsafe { OwnedFd::from_raw_fd(sys::handle_fd(wait_only).unwrap()) };
+    let notified = unsafe { OwnedFd::from_raw_fd(sys::import_unix_fd(wait_only).unwrap()) };
     unsafe {
         assert_eq!(
             libc::write(notified.as_raw_fd(), 1u64.to_le_bytes().as_ptr().cast(), 8),

@@ -145,6 +145,8 @@ static void *native_next(const char *name) {
 #define NATIVE_CHANNEL_WRITE 14
 #define NATIVE_CHANNEL_READ 15
 #define NATIVE_HANDLE_FD 32
+#define NATIVE_SUPERVISOR_BORROW 168
+#define UNIX_IMPORT_FD 1
 #define NATIVE_VM_MEMORY 36
 #define NATIVE_MSG_HANDLES 64
 
@@ -220,7 +222,10 @@ static int memory_fd(uint32_t memory)
 	#ifdef DROSS_NATIVE_CLIENT
     return dross_mesa_memory_fd(memory);
 #else
-    return native_call(NATIVE_HANDLE_FD, memory, 0, &fd) ? -1 : (int)fd;
+    int64_t status = native_call6(NATIVE_SUPERVISOR_BORROW, UNIX_IMPORT_FD, memory, 0, 0, 0, 0, &fd);
+    if (status == -1) /* BadSyscall, before any request was sent. */
+        status = native_call(NATIVE_HANDLE_FD, memory, 0, &fd);
+    return status ? -1 : (int)fd;
 #endif
 }
 

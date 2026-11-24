@@ -26,6 +26,13 @@ def launcher(module, **options):
 
 
 class SixBuilderTests(unittest.TestCase):
+    def test_boot_display_and_session_use_the_platform_rotation(self):
+        for platform, quarter_turns in [('deck', 1), ('indite', 0)]:
+            lines = desktop_lines(desktop, profile=platform)
+            session = next(line for line in lines if line.startswith('native oscar-session '))
+            self.assertEqual('%rotation=90' in session.split(), quarter_turns == 1)
+            self.assertEqual(desktop.desktop_graph.boot_display(platform), bytes((1, quarter_turns)))
+
     def test_fsd_and_the_launcher_name_one_place(self):
         lines = desktop_lines(desktop, six=True)
         fsd = next(line for line in lines if line.startswith(('native fsd', 'service fsd')))

@@ -62,7 +62,7 @@ def restart_dross(target=None, key=KEY, primary=PRIMARY, secondary=SECONDARY, pa
             return True
         time.sleep(3)
     host = target.split('@', 1)[-1]
-    result = subprocess.run([sys.executable, str(Path(__file__).with_name('remote-restart.py')), '--host', host],
+    result = subprocess.run([sys.executable, str(Path(__file__).with_name('remote-restart.py')), '--host', host, '--key', str(key)],
                             capture_output=True, text=True, timeout=300)
     return result.returncode == 0
 

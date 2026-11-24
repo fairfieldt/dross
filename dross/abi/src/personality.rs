@@ -115,6 +115,21 @@ mod tests {
         assert_eq!(decode_context(&call[..CALL_BYTES - 1]), None);
         assert_eq!(decode_context(&[0; REQUEST_BYTES]), None);
     }
+
+    #[test]
+    fn unmount_requires_the_extended_receipt() {
+        use crate::Error;
+        use UnmountError::{Filesystem, Transport};
+        let mut reply = [0; 16];
+        assert_eq!(decode_unmount_reply(&reply, 0), Ok(()));
+        assert_eq!(decode_unmount_reply(&reply[..8], 0), Err(Transport(Error::InvalidArgs)));
+        assert_eq!(decode_unmount_reply(&reply, 1), Err(Transport(Error::InvalidArgs)));
+        reply[..8].copy_from_slice(&(Error::TimedOut as i64).to_le_bytes());
+        assert_eq!(decode_unmount_reply(&reply, 0), Err(Transport(Error::TimedOut)));
+        reply[..8].copy_from_slice(&(Error::Io as i64).to_le_bytes());
+        reply[8..].copy_from_slice(&(-16i64).to_le_bytes());
+        assert_eq!(decode_unmount_reply(&reply, 0), Err(Filesystem(-16)));
+    }
 }
 
 /// Supervisor launch request. Args[0..2] are packed argv/envp lengths.
@@ -147,8 +162,76 @@ pub const HANDLE_FD: u64 = u64::MAX - 6;
 
 pub const PUBLISH: u64 = u64::MAX - 7;
 
-/// The machine is about to reset: every disk finishes. The reply comes when they have, or within 20 s.
+/// Drain the mounts by the absolute monotonic deadline in args[1]. An eight-byte
+/// status reply is used for the legacy request (deadline zero). Otherwise the
+/// reply is status followed by the signed fsd error, zero for other failures.
 pub const UNMOUNT: u64 = u64::MAX - 8;
+pub use crate::storage_shutdown::DRAIN_NS as UNMOUNT_NS;
+/// Allow the receipt to cross the channel after the filesystem deadline.
+pub const UNMOUNT_REPLY_GRACE_NS: u64 = 100_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnmountError {
+    Transport(crate::Error),
+    Filesystem(i64),
+}
+
+impl UnmountError {
+    pub const fn status(self) -> crate::Error {
+        match self {
+            Self::Transport(error) => error,
+            Self::Filesystem(_) => crate::Error::Io,
+        }
+    }
+
+    pub const fn filesystem_status(self) -> i64 {
+        match self {
+            Self::Transport(_) => 0,
+            Self::Filesystem(status) => status,
+        }
+    }
+
+    pub fn from_status(error: crate::Error, filesystem_status: i64) -> Self {
+        if error == crate::Error::Io && filesystem_status < 0 {
+            Self::Filesystem(filesystem_status)
+        } else {
+            Self::Transport(error)
+        }
+    }
+}
+
+/// The legacy eight-byte reply cannot prove a drain on current images.
+pub fn decode_unmount_reply(bytes: &[u8], attachments: usize) -> Result<(), UnmountError> {
+    use crate::Error;
+    use UnmountError::{Filesystem, Transport};
+    if bytes.len() != 16 || attachments != 0 {
+        return Err(Transport(Error::InvalidArgs));
+    }
+    let status = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let filesystem_status = i64::from_le_bytes(bytes[8..].try_into().unwrap());
+    match (status, filesystem_status) {
+        (0, 0) => Ok(()),
+        (status, filesystem_status) if status == Error::Io as i64 && filesystem_status < 0 => {
+            Err(Filesystem(filesystem_status))
+        }
+        (status, 0) => Err(Transport(Error::from_status(status).unwrap_or(Error::InvalidArgs))),
+        _ => Err(Transport(Error::InvalidArgs)),
+    }
+}
+
+/// Send SIGTERM to the attached process through its Unix instance's admin channel.
+pub const TERMINATE: u64 = u64::MAX - 9;
+
+/// An authenticated capability request. Args[0] is the supervisor's
+/// operation. Attachments are the reply and borrowed capability. The kernel
+/// stamps pid and tid. The reply is one little-endian i64 status/value.
+pub const BORROW: u64 = u64::MAX - 10;
+
+/// Unix's SUPERVISOR_BORROW operation for converting the attachment to an fd.
+pub const IMPORT_FD: u64 = 1;
+
+/// PERSONALITY_NEXT's authenticated capability-request bit.
+pub const NEXT_BORROWED: u64 = 1 << 62;
 
 /// PERSONALITY_NEXT's result: the message came from the kernel's forwarding path,
 /// so its pid, tid and context are the kernel's own. Nothing else can set this.

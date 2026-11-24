@@ -1,0 +1,34 @@
+[package]
+name = "ladybird-session-probe"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+
+[workspace]
+
+[dependencies]
+libxml_rust = { path = "../../target/runtime-js/source/Libraries/LibXML/Rust" }
+libweb_bindings_rust = { path = "../../target/runtime-js/source/Libraries/LibWeb/Bindings/Rust", default-features = false }
+libweb_content_blocker_rust = { path = "../../target/runtime-js/source/Libraries/LibWeb/ContentBlocker/Rust" }
+libgc_rust = { path = "../../target/runtime-js/source/Libraries/LibGC/Rust" }
+libimagedecoders_rust = { path = "../../target/runtime-js/source/Libraries/LibImageDecoders/Rust" }
+ladybird-native-core = { path = "../../gc/platform" }
+dross-c-runtime = { path = "../../../../toolchain/c-runtime" }
+dross-host = { path = "../../../../toolchain/host" }
+dross-sqlite = { path = "../../../../toolchain/sqlite" }
+dross-rt = { path = "../../../../user/rt", default-features = false, features = ["hosted"] }
+
+[target.'cfg(not(target_arch = "riscv64"))'.dependencies]
+libweb_bindings_rust = { path = "../../target/runtime-js/source/Libraries/LibWeb/Bindings/Rust", default-features = false, features = ["jit"] }
+
+[build-dependencies]
+serde_json = "=1.0.149"
+
+[patch.crates-io]
+libsqlite3-sys = { path = "../../target/application-deps/libsqlite3-sys-0.36.0" }
+
+[profile.release]
+panic = "abort"
+
+[profile.release.package.flapc]
+opt-level = 3

@@ -29,7 +29,8 @@ REACH = ('files', 'source', 'network', 'gpu', 'linux', 'audio', 'location', 'mic
          'settings', 'resources', 'picker', 'folder')
 # Build inputs app data can come from: the player's own Quake id1 directory.
 DATA_INPUTS = ('quake-data',)
-CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'bluetooth', 'linux', 'touch')
+CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'bluetooth', 'linux', 'touch',
+                'phone')
 NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
 LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl'}
 # The one `disk` entry that is not an app: the platform's Linux root (desktop_graph.linux_root) goes on its data disk at
@@ -452,6 +453,11 @@ class Recipe:
     output: Path
 
 
+LADYBIRD_PROGRAMS = ('oscar-ladybird', *('oscar-ladybird-' + name for name in (
+    'compositor', 'request-server', 'image-decoder', 'web-content',
+    'media-server', 'audio-server', 'video-decoder', 'web-rtc')))
+
+
 def recipe(program, arch):
     """How `program` is built for `arch`, and where it lands. None for a program supplied as a build input."""
     cargo = ['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release']
@@ -477,6 +483,12 @@ def recipe(program, arch):
                       DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/oscar-quake')
     if program == 'oscar-browser-window':
         return None
+    if program in LADYBIRD_PROGRAMS:
+        # One native build produces the browser and its independently restartable
+        # helpers. Shared recipes are deduplicated by build() and verified by the
+        # source/output cache when ship.py requests individual helper programs.
+        return Recipe([sys.executable, 'desktop/ladybird/build.py', '--arch', arch], {},
+                      DESKTOP / f'ladybird/target/runtime-js/cargo/{arch}-unknown-dross/release/{program}')
     if program == 'oscar-gpuhang':
         # A native GPU program, built as the compositor is, for the platform's driver module.
         return Recipe([sys.executable, 'toolchain/build.py', '--arch', arch, str(DESKTOP / 'gpu/Cargo.toml'), '--bin', program], {},
@@ -530,7 +542,11 @@ def ship_programs(arch='x86_64'):
             unbuilt[program] = 'a build input of the image (desktop/APPS.md)'
             continue
         command = step.command
-        if command[:2] == ['cargo', 'build']:
+        if command[:2] == ['cargo', 'build'] and '--manifest-path' not in command:
+            # The system's own workspace (audio-check, in user/service-check): ship.py runs the recipe from dross/,
+            # where cargo finds that workspace; its desktop arguments would name a package the desktop hasn't.
+            table[program] = (step, step.output.parent)
+        elif command[:2] == ['cargo', 'build']:
             arguments = tuple(command[command.index('--release') + 1:])
             arguments = arguments[2:] + arguments[:2]  # ship.py's order: package first, then --target
             table[program] = (arguments, step.output.parent)
@@ -680,10 +696,20 @@ def ship_problems(modules):
     return [f'ship.py: {problem}' for problem in problems]
 
 
-# What an image without a resource service adds to the launcher's grants for the browser (rv64/build-desktop.py): its
+# What an image without a resource service adds to the launcher's grants for the browser: its
 # assets, their lengths and hashes, CPU rendering, and the apps and page it opens at start.
 BROWSER_GRANT_VALUES = ('asset-bytes/', 'asset-sha256/', 'font-bytes/', 'font-sha256/', 'gpu-software', 'start',
                         'browser-url')
+
+
+def rv_launcher_header(modules):
+    """Instance routing and direct fonts for the standalone RV desktop without a resource service."""
+    header = 'unix-instance-only\n'
+    if 'oscar-six' in modules:
+        for name in ('NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf'):
+            if name in modules:
+                header += f'grant {name} grant/oscar-six/file/{name}\n'
+    return header.encode()
 
 
 def browser_grants_extend(found, expected):
@@ -748,9 +774,13 @@ def check(name, modules):
             member = members.get(place)
             if member is None or (target is None and not member.isfile()) or (target and member.linkname != target):
                 problems.append(f'the root lacks the tool /{place}' + (f' (a link to {target})' if target else ''))
-    if 'launcher-grants' in modules and not browser_grants_extend(modules['launcher-grants'].rstrip(b'\0'),
-                                                                   shipped.launcher_conf()):
-        problems.append('launcher-grants differs from the catalog\'s')
+    if 'launcher-grants' in modules:
+        found = modules['launcher-grants'].rstrip(b'\0')
+        expected = shipped.launcher_conf()
+        if name == 'five' and found.startswith(b'unix-instance-only\n'):
+            expected = rv_launcher_header(modules) + expected
+        if not browser_grants_extend(found, expected):
+            problems.append("launcher-grants differs from the catalog's")
     # Programs of apps the catalog leaves out here mustn't ride along.
     catalog_programs = {spec['program'] for spec in load()['apps'].values()}
     for program in sorted(catalog_programs - shipped.programs):

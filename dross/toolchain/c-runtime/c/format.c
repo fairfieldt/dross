@@ -92,6 +92,24 @@ int fgetc(FILE *stream) {
   unsigned char c;
   return fread(&c, 1, 1, stream) == 1 ? c : EOF;
 }
+char *fgets(char *output, int capacity, FILE *stream) {
+  if (capacity <= 0)
+    return NULL;
+  int used = 0;
+  while (used + 1 < capacity) {
+    int ch = fgetc(stream);
+    if (ch == EOF) {
+      if (ferror(stream) || !used)
+        return NULL;
+      break;
+    }
+    output[used++] = (char)ch;
+    if (ch == '\n')
+      break;
+  }
+  output[used] = '\0';
+  return output;
+}
 int getc(FILE *stream) { return fgetc(stream); }
 int getchar(void) { return fgetc(stdin); }
 void perror(const char *prefix) {

@@ -254,7 +254,8 @@ class Backend:
         r=subprocess.run(deck_run.NATIVE+[command],capture_output=True,timeout=12)
         (self.out/f'{self.count:03d}-native.log').write_bytes(r.stdout+r.stderr)
         r.check_returncode()
-        self.native_receipt=native_boot_status(r.stdout.decode(errors='replace'),self.config,self.ticket,self.identity,self.native_receipt)
+        self.native_text=r.stdout.decode(errors='replace')
+        self.native_receipt=native_boot_status(self.native_text,self.config,self.ticket,self.identity,self.native_receipt)
         deck_run.save(self.out/'armed-boot-receipt.json',self.native_receipt)
         return self.native_receipt
     def reboot(self, system):
@@ -331,6 +332,36 @@ def lease_state(ticket):
 
 
 LEGACY_LOCK=Path('/tmp/deck.lock')
+READY_SECONDS=240     # from the verified Dross boot to the desktop's first app
+PROBE_SECONDS=60      # the armed-boot receipt must stay continuous (native_boot_status allows 15 s of drift)
+
+
+def hold(out,ticket,backend,source,seconds):
+    """Holds a verified Dross boot: READY.json once its log shows the desktop ready (desktop_ready: the commit, a frame,
+    the launcher's list and first app, nothing failed), then until RETURN or STOP, the lifetime or a gpuq yield. A
+    desktop that fails or isn't ready within READY_SECONDS ends the hold, and the caller returns to SteamOS."""
+    import desktop_ready
+    started=time.monotonic();deadline=started+seconds;ready=False;probe=0;state={}
+    # RETURN is an explicit request to the still-owning controller; no second lease is needed.
+    while time.monotonic()<deadline and not any((out/name).exists() for name in ('RETURN','STOP')):
+        if lease_state(ticket).get('yield_requested'):state['stop_reason']='gpuq yield requested';break
+        if time.monotonic()>=probe:
+            try:backend.native()
+            except (OSError,ValueError,subprocess.SubprocessError) as error:
+                state.update(stop_reason='Dross stopped answering',error=repr(error));break
+            if not ready:
+                ok,problems=desktop_ready.readiness(getattr(backend,'native_text',''),source)
+                state['ready_problems']=problems
+                if ok:
+                    ready=True;state.update(desktop_ready=True,ready_unix=time.time())
+                    deck_run.save(out/'READY.json',{'source':source,'ticket':int(ticket),'ready_unix':state['ready_unix']})
+                elif any(p.startswith('failed: ') for p in problems) or time.monotonic()-started>READY_SECONDS:
+                    state.update(desktop_ready=False,stop_reason='desktop not ready: '+'; '.join(problems));break
+            probe=time.monotonic()+(PROBE_SECONDS if ready else 5)
+        time.sleep(min(2,max(0,deadline-time.monotonic())))
+    state.setdefault('desktop_ready',ready)
+    state.setdefault('stop_reason','stop' if any((out/name).exists() for name in ('RETURN','STOP')) else 'lifetime')
+    return state
 
 def worker(cfg,target,out,hold_seconds,receipt_path=None):
     ticket=os.environ.get('GPUQ_TICKET','')
@@ -364,15 +395,13 @@ def worker(cfg,target,out,hold_seconds,receipt_path=None):
         result=execute(cfg,target,backend,out)
         if target=='dross' and result.get('target_verified'):
             deck_run.save(out/'TARGET-VERIFIED.json',result)
-            deadline=time.monotonic()+hold_seconds
-            # RETURN is an explicit request to the still-owning controller; no second lease is needed.
-            while time.monotonic()<deadline and not any((out/name).exists() for name in ('RETURN','STOP')):
-                if lease_state(ticket).get('yield_requested'):break
-                time.sleep(min(2,max(0,deadline-time.monotonic())))
+            result.update(hold(out,ticket,backend,cfg['native_source_commit'],hold_seconds))
+            deck_run.save(out/'result.json',result)
             returned=out/'return-proof';returned.mkdir(mode=0o700)
             cleanup=execute(cfg,'steamos',Backend(returned,cfg,ticket,identity,receipt,backend.native_receipt),returned)
             result={**result,'safe_to_release':cleanup['safe_to_release'],'return':cleanup,
-                    'status':'pass' if cleanup['status']=='pass' else 'fail','phase':'returned' if cleanup['safe_to_release'] else 'recovery-required'}
+                    'status':'pass' if cleanup['status']=='pass' and result.get('desktop_ready') else 'fail',
+                    'phase':'returned' if cleanup['safe_to_release'] else 'recovery-required'}
             deck_run.save(out/'result.json',result)
         if result is None or not result['safe_to_release']:hold_unsafe(out,ticket)
         return result
@@ -381,6 +410,14 @@ def worker(cfg,target,out,hold_seconds,receipt_path=None):
         if (out/'custody.json').exists() and (result is None or not result.get('safe_to_release')):hold_unsafe(out,ticket)
         os.close(lock)
         for signum,handler in handlers.items():signal.signal(signum,handler)
+
+
+def validate_config(cfg):
+    """A session's config: the frozen boot target, the commit and the hash of the image installed on the card."""
+    if cfg.get('format')!='dross-boot-target-v1' or not re.fullmatch('[0-9a-f]{40}',cfg.get('native_source_commit','')):raise ValueError('invalid prepared config')
+    _,expected=freeze({'raw_base64':cfg['raw_base64'],'boot_id':cfg['snapshot_boot_id']},cfg['dross_entry'],cfg['steamos_entry'],cfg['token'])
+    if any(cfg[k]!=expected[k] for k in ('policy_sha256','status_marker')):raise ValueError('policy/config identity differs')
+    if not re.fullmatch('[0-9a-f]{64}',cfg.get('installed_efi_sha256','')):raise ValueError('prepared image provenance missing')
 
 
 def main():
@@ -397,11 +434,8 @@ def main():
         if controller_identity.inspect('deck')!=custody['identity']:raise ValueError('session belongs to another controller')
         os.kill(custody['lock_owner_pid'],0)
         (out/'RETURN').touch();return 0
-    if cfg.get('format')!='dross-boot-target-v1' or not re.fullmatch('[0-9a-f]{40}',cfg.get('native_source_commit','')):raise ValueError('invalid prepared config')
-    _,expected=freeze({'raw_base64':cfg['raw_base64'],'boot_id':cfg['snapshot_boot_id']},cfg['dross_entry'],cfg['steamos_entry'],cfg['token'])
-    if any(cfg[k]!=expected[k] for k in ('policy_sha256','status_marker')):raise ValueError('policy/config identity differs')
-    if not re.fullmatch('[0-9a-f]{64}',cfg.get('installed_efi_sha256','')):raise ValueError('prepared image provenance missing')
-    if not 1<=a.hold_seconds<=3600:raise ValueError('Dross custody must be bounded to 1..3600 seconds')
+    validate_config(cfg)
+    if not 1<=a.hold_seconds<=72000:raise ValueError('Dross custody must be bounded to 1..72000 seconds')
     if 'target' in out.parts:raise ValueError('retain evidence outside target')
     if a.worker:
         result=worker(cfg,a.target,out,a.hold_seconds,a.staging_receipt);print(json.dumps(result,indent=2));return 0 if result['status']=='pass' else 1
@@ -409,7 +443,7 @@ def main():
     out.mkdir(mode=0o700,parents=True,exist_ok=False);deck_run.save(out/'inputs.json',cfg);deck_run.save(out/'controller.json',identity)
     request=subprocess.run(['gpuq','--on','deck','--json','request','choose Deck '+a.target,'--est',str(math.ceil((a.hold_seconds+900)/60)),'--owner','dross boot target'],capture_output=True,text=True,check=True,timeout=30)
     reply=json.loads(request.stdout);ticket=int(reply['ticket']['id']);deck_run.save(out/'ticket.json',reply)
-    run_prepared.await_lease('deck',ticket,out)
+    run_prepared.await_lease('deck',ticket,out,out/'STOP')
     if controller_identity.inspect('deck')!=identity:raise RuntimeError('registered controller changed while waiting')
     command=['gpuq','--on','deck','run',str(ticket),'--',sys.executable,str(Path(__file__).resolve()),str(a.config.resolve()),a.target,str(out),'--worker','--hold-seconds',str(a.hold_seconds)]
     if a.staging_receipt:command+=['--staging-receipt',str(a.staging_receipt.resolve())]

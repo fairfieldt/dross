@@ -44,6 +44,9 @@ enum Kind {
     SharedPages(PageRange),
     /// Owned contiguous frames.
     Contiguous(u64),
+    /// Coherent, owned RAM used for scanout. User mappings claim display
+    /// ownership but keep the allocator's normal write-back cache type.
+    ScanoutRam(u64),
     /// Private pool frames with a single Normal-NC kernel alias, never ordinary allocator frames.
     DmaNoncached(u64),
     /// Root-validated reserved no-map firmware; read-only user Normal-NC, no kernel copying or DMA authority.
@@ -1737,7 +1740,26 @@ impl Memory {
         }
     }
 
-    pub fn is_display(&self) -> bool {
+    #[cfg(feature="enchilada-wake-peer")]
+    pub(crate) fn is_wake_canvas(&self)->bool {matches!(self.kind,Kind::Display(p) if p>=crate::fbcon::PANEL_BASE && p.checked_add(self.size).is_some_and(|end|end<=crate::fbcon::PANEL_BASE+crate::fbcon::APP_BYTES))}
+    #[cfg(target_arch = "aarch64")]
+    pub fn mark_scanout_ram(&mut self) {
+        let Kind::Contiguous(physical) = self.kind else { unreachable!("scanout RAM is contiguous") };
+        self.kind = Kind::ScanoutRam(physical);
+    }
+
+    /// Both kinds stop the boot painter for the life of a user mapping.
+    pub fn claims_display(&self) -> bool {
+        match &self.kind {
+            Kind::Display(_) | Kind::ScanoutRam(_) => true,
+            Kind::Slice(source, _) => source.claims_display(),
+            _ => false,
+        }
+    }
+
+    /// Only firmware/device display memory needs the display cache type.
+    /// RAM-backed scanout stays normal write-back in both address spaces.
+    pub fn is_device_display(&self) -> bool {
         matches!(self.kind, Kind::Display(_))
     }
 
@@ -1809,6 +1831,7 @@ impl Memory {
             Kind::Pages(v) | Kind::Sealed(v) => v[i],
             Kind::SharedPages(v) => v.phys(i),
             Kind::Contiguous(p)
+            | Kind::ScanoutRam(p)
             | Kind::DmaNoncached(p)
             | Kind::FirmwareNoncached(p)
             | Kind::Module(p)
@@ -2027,7 +2050,7 @@ impl Drop for Memory {
             return;
         }
         match &self.kind {
-            Kind::Contiguous(p) => mem::free_phys(*p, (self.size / PAGE) as usize),
+            Kind::Contiguous(p) | Kind::ScanoutRam(p) => mem::free_phys(*p, (self.size / PAGE) as usize),
             Kind::DmaNoncached(p) => crate::dma_noncached::release(*p,self.size),
             Kind::FirmwareNoncached(_) => {},
             Kind::Paged(paged) => {
@@ -2128,7 +2151,9 @@ impl Memory {
         if size == 0 || size > (1u64 << 40) || parts.iter().any(|p| p.size() % PAGE != 0) {
             return Err(Error::OutOfRange);
         }
-        if parts.iter().any(|p| !p.is_ram()) {
+        // A View has no display claim. Do not let a constituent's scanout
+        // ownership disappear when it is put inside a composition.
+        if parts.iter().any(|p| !p.is_ram() || p.claims_display()) {
             return Err(Error::WrongType);
         }
         let paged = parts.iter().any(|p| p.is_paged());
@@ -2160,7 +2185,8 @@ impl Memory {
 
 impl Memory {
     pub fn write_ram(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
-        if !self.writable() || !self.is_ram() {
+        // A display writer must first acquire a mapping claim.
+        if !self.writable() || !self.is_ram() || self.claims_display() {
             return Err(Error::AccessDenied);
         }
         if offset

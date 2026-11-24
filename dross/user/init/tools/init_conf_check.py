@@ -151,6 +151,12 @@ def check(text, name='init.conf', move_only=None):
             take(n, w[1])
         elif w[0] == 'root' and len(w) >= 3:
             take(n, w[2])
+        elif w[0] in ('files-directory', 'initctl'):
+            size_ok = len(w) >= 4 if w[0] == 'files-directory' else len(w) == 2
+            if size_ok and w[1] in ends:
+                take(n, w[1])
+            else:
+                errors.append(f'{name}:{n}: {w[0]} requires a declared channel')
     if 'pcid-power' in ends:
         uses.setdefault('pcid-power', []).append((0, False))
     for channel, taken in uses.items():
@@ -201,10 +207,10 @@ def check(text, name='init.conf', move_only=None):
         elif w[0] == 'broker':
             views = list(_pairs(w[1:], '@'))
             values = list(_pairs(w[1:], '%'))
-            entries = len(views) + len(values) + 1  # + handoff-ms
+            entries = len(views) + len(values) + 2  # events and handoff-ms, added by start_broker
             if entries > lim['MAX_BOOTSTRAP_ENTRIES']:
                 errors.append(f'{name}:{n}: broker seed has {entries} entries; its bootstrap holds {lim["MAX_BOOTSTRAP_ENTRIES"]}')
-            if len(views) > min(lim['MAX_VIEWS'], lim['MAX_HANDLES']):
+            if len(views) > min(lim['MAX_VIEWS'], lim['MAX_HANDLES'] - 1):
                 errors.append(f'{name}:{n}: broker has {len(views)} views; it serves {lim["MAX_VIEWS"]}')
             for _, entry in views:
                 if len(entry.encode()) > lim['MAX_NAME_BYTES']:
@@ -264,12 +270,15 @@ def init_channels(lines, ends, name):
 
 
 def shipped_order(lines, ends, name):
-    """A `service` line whose `%shipped` build is on a disk must come after that disk is ready, so a build shipped
-    there runs from the first start (service.rs). /tmp (the default, /tmp/services) is never on a disk. A Unix
+    """A `service` line loading `%shipped` through a Unix disk mount must follow readiness, so a shipped build
+    runs from the first start. A native path with a delegated directory can use its bundled image during boot.
+    /tmp (the default, /tmp/services) is never on a disk. A Unix
     service's (`%unix=1`) path arguments, such as logd's directory, are held to the same rule."""
     errors = []
     mounts = {w[1]: w[2].rstrip('/') or '/' for _, w in lines if w[0] == 'mount' and len(w) == 3}
     roots = [n for n, w in lines if w[0] == 'root' and len(w) >= 3]
+    native_prefixes = [prefix + '/' for _, w in lines if w[0] == 'files-directory' and len(w) >= 4 and w[1] in ends
+                       for prefix in w[3:]]
 
     def ready(source):
         """The line of the first `require`/`wait` on a channel the server holding `@SOURCE=` was given, after it."""
@@ -290,6 +299,8 @@ def shipped_order(lines, ends, name):
             paths += [(f'argument {a}', a, '') for a in w[2:] if a.startswith('/')]
         for label, path, why in paths:
             if path == '/tmp' or path.startswith('/tmp/'):
+                continue
+            if values.get('unix') != '1' and any(path.startswith(prefix) for prefix in native_prefixes):
                 continue
             under = [m for m, at in mounts.items() if at == '/' or path == at or path.startswith(at + '/')]
             # A path on no mount is on the root, or behind a link onto a mounted disk, which this can't tell apart:

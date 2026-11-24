@@ -108,6 +108,12 @@ extern "C" fn boot_cpu<H: Hooks>(state: u64) -> ! {
         crate::heap::audit_test();
         crate::mem::audit_test();
         crate::paging::audit_test();
+        #[cfg(all(target_arch = "aarch64", not(feature = "enchilada-indicator-check")))]
+        if boot.fdt.root().model() == "linux,dummy-virt"
+            && boot.fdt.find_compatible(&["simple-framebuffer"]).is_none()
+        {
+            crate::address_space::audit_ram_scanout();
+        }
         crate::account::audit_test();
         crate::process::audit_prepare();
         crate::memory::audit_test();
@@ -470,7 +476,7 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
     let mut handles = Vec::new();
     for &(name, offset, size) in modules
         .iter()
-        .filter(|m| !matches!(m.0, "init" | "entropy.seed" | "boot-epoch"))
+        .filter(|m| !matches!(m.0, "init" | "entropy.seed" | "boot-epoch" | boot_bundle::boot_profiles::MODULE | bootinfo::splash::MODULE))
     {
         text.push_str(&alloc::format!("@module/{name}\n"));
         handles.push(Entry::new(Object::Memory(Arc::new(Memory::module(
@@ -483,10 +489,18 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
         Kind::System,
         1,
     )))));
-    if let Some(&(_, offset, size)) = modules.iter().find(|m| m.0 == "init.conf") {
-        INIT_CONFIG.call_once(|| &bytes[offset..offset + size]);
+    let profiles = modules.iter()
+        .find(|m| m.0 == boot_bundle::boot_profiles::MODULE)
+        .map(|&(_, offset, size)| &bytes[offset..offset + size]);
+    let display = chosen.property(bootinfo::splash::FDT_PROPERTY).map(|property| property.value)
+        .or_else(|| modules.iter().find(|m| m.0 == bootinfo::splash::MODULE)
+            .map(|&(_, offset, size)| &bytes[offset..offset + size]));
+    let rotation = display.and_then(bootinfo::splash::Rotation::decode);
+    #[cfg(target_arch = "aarch64")]
+    if let Some(rotation) = rotation {
+        crate::log::start_splash(rotation);
     }
-    crate::board::boot_resources(fdt, &mut text, &mut handles);
+    crate::board::boot_resources(fdt, profiles, rotation, &mut text, &mut handles);
     let (mine, theirs) = ChannelEnd::pair();
     mine.write(Message::new(text.into_bytes(), handles))
         .unwrap_or_else(|_| panic!("module bootstrap"));
@@ -495,8 +509,3 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
         .expect("start init");
     true
 }
-
-/// The boot bundle's init.conf, for board capsules issued only when a boot asks
-/// for them by name. The bundle stays reserved for the kernel's lifetime.
-#[allow(dead_code)]
-pub(crate) static INIT_CONFIG: spin::Once<&'static [u8]> = spin::Once::new();

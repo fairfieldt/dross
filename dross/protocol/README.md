@@ -28,6 +28,54 @@ Application statuses beginning `STATUS_` are separate from native syscall errors
 For example, directory `STATUS_DENIED` is not the native error with the same
 numeric value. Interpret each in its own result domain.
 
+The TCP, UDP, resolver and Files clients share the runtime's serial RPC
+transport. Each request carries its original absolute monotonic deadline, and
+the transport checks protocol, version, ordinal and request ID before passing
+a reply to the service client. A well-formed service error keeps the connection
+usable. A lost or invalid reply retires the connection. The request may have
+taken effect, so the transport does not replay it. Files reports envelope
+failures as `FileError::Service(RpcError)` and decodes filesystem statuses
+separately. TCP, UDP and the resolver keep their existing status mappings.
+
+## Native diagnostic records
+
+`LOG_READ_RECORD` (165) takes a System capability with READ rights, a pointer to
+an opaque `u64` cursor, an output buffer and its capacity. Read one record at a
+time. Start at cursor zero and reuse a returned cursor only within the same boot.
+If the reader fell behind the retained window, it resumes at the next whole
+record. The sequence identifies gaps from overwritten records. Loss on writer
+contention is reported by a separate diagnostic line when a writer next enters
+the ring. `ShouldWait` means there is no record to read, and `OutOfRange` means
+the buffer is too small. In both cases the cursor stays unchanged.
+
+| Offset | Field | Encoding |
+|---:|---|---|
+| 0 | Version | Little-endian `u16`, currently 1 |
+| 2 | Priority | `u8`, 0–7. Current producers use 6 |
+| 3 | Reserved | Zero |
+| 4 | Text byte count | Little-endian `u32` |
+| 8 | Boot-local sequence | Little-endian `u64`, starting at zero |
+| 16 | Monotonic timestamp in microseconds | Little-endian `u64` |
+| 24 | Text | The declared bytes of one line, without a final newline |
+
+The ring retains records within the original 1 MiB window. Kernel and
+userspace readers can switch presentations using the same cursor. Unixd
+presents the unchanged `6,SEQUENCE,USEC,-;TEXT\n` record on `/dev/kmsg`.
+`LOG_READ` (90) still returns that presentation for existing binaries.
+Updated Unixd and the phone USB console fall back to it on older kernels.
+
+Run the byte-for-byte reference and cursor comparison with
+`python3 protocol/tests/check_logs.py` from `dross/`. For an x86_64 QEMU smoke
+test with native fsd, adverse RPC peers, and live diagnostic parity:
+
+```sh
+cargo build --locked --release --target x86_64-unknown-uefi -p dross-boot
+cargo build --locked --release --target x86_64-unknown-none \
+    -p dross -p init -p pcid -p nvmed -p fsd -p selftest --features nvmed/native \
+    --bin dross --bin init --bin pcid --bin nvmed --bin fsd --bin selftest
+python3 protocol/tests/check_native_vm.py --work ../results/native-protocol-vm
+```
+
 ## Bootstrap v2
 
 Bootstrap uses protocol BOOTSTRAP, major 2, event START and request ID zero. Its
@@ -107,6 +155,17 @@ a client ends its observation and releases its retained client endpoint; it does
 not retract an OFFER already delivered to a provider.
 
 ## Native filesystem coordination
+
+FILES ordinal 17, `CREATE_DIRECTORY_MODE`, takes permission bits as a u32
+followed by a relative path. The service creates the directory with those bits
+in one operation; bits outside `0777` are rejected. The caller applies its
+creation mask. Existing directories return `EXISTS` without changing their mode.
+
+FILES ordinal 18, `SPACE`, takes an existing relative path and returns total and
+free volume bytes as two u64 values. It validates the path beneath the pinned
+Directory root, including on read-only grants. The result reflects current
+filesystem block counts; free space is shared by writers, not reserved for the
+caller. It does not grant access to other paths or volumes.
 
 FILES and FILE major version 1 retain the existing operations. Additive FILES
 ordinal 9 is `REMOVE_TREE`; FILE ordinals 7–10 are `SET_LOCKS`, `HAS_CONFLICT`,

@@ -337,8 +337,28 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 Err(error)=>crate::println!("qcom-usb: metadata/policy refused {error:?}"),
             }
             match super::qcom_power::register_optional_bt(fdt) {
-                Ok(())=>power_authority(&mut description,&mut grants,"qcom-bt-power",super::qcom_power::BT),
+                Ok(())=>{
+                    power_authority(&mut description,&mut grants,"qcom-bt-power",super::qcom_power::BT);
+                    super::qcom_bt_user_uart::publish(fdt,&mut description,&mut grants);
+                },
                 Err(error)=>crate::println!("qcom-bt-uart: optional metadata/policy refused {error:?}"),
+            }
+            // The 6T's TI pack gauge for userland's qcom-gauged (qcom_gauge_power.rs): its power profile, I2C10's
+            // registers (mapped only under that lease) and the two bus pins, read and write. The OnePlus 6's tree
+            // has no admitted gauge wiring, so it gets none of these.
+            match super::qcom_power::register_optional_gauge(fdt) {
+                Ok(())=>{
+                    use super::qcom_gauge_power::{PINS,SE};
+                    power_authority(&mut description,&mut grants,"qcom-gauge-power",super::qcom_power::GAUGE);
+                    physical(&mut description,&mut grants,"qcom-gauge-se",SE.0,SE.1);
+                    for (pin,page) in PINS {
+                        super::devices::delegate_mmio_window(page,4096);
+                        description.push_str(&format!("@hardware/qcom-tlmm-gpio{pin}\n"));
+                        grants.push(Entry::with_rights(Object::Memory(Arc::new(Memory::device(page,4096))),
+                            rights::READ|rights::WRITE|rights::MAP|rights::TRANSFER|rights::DUPLICATE));
+                    }
+                },
+                Err(error)=>crate::println!("qcom-gauge: metadata/policy refused {error:?}"),
             }
         }
         if fdt.find_node("/soc/qcom,lpass@17300000").is_some() {
@@ -373,10 +393,8 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             panic!("validated SMEM firmware view unavailable");
         }
     }
-    // PMIC reads, controls, their two interrupt lines and the slider and hall pin pages, only in a finite probe boot.
-    // One table (driver/qcom-spmi/src/grants.rs) names every one of them and the rights it carries; the image builders
-    // and host tests read the same table, and every row must be duplicable because init forwards handles with `dup`.
-    if super::qcom_pmic::register(fdt).is_ok() {
+    // SPMI custody follows the typed boot request after stock inventory validation.
+    if let Ok(reset) = super::qcom_pmic::register(fdt) {
         use qcom_spmi::grants::{self, Kind as G};
         let pinctrl = fdt.find_node("/soc/pinctrl@03400000").is_some_and(|n| compatible(&n,&["qcom,sdm845-pinctrl-v2"]));
         let bits = |r: u8| {
@@ -384,11 +402,29 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 | (if r & grants::TRANSFER != 0 { rights::TRANSFER } else { 0 }) | (if r & grants::DUPLICATE != 0 { rights::DUPLICATE } else { 0 })
                 | (if r & grants::MAP != 0 { rights::MAP } else { 0 })
         };
-        for row in grants::GRANTS {
+        let delegated = reset.is_some();
+        if let Some(entry) = reset {
+            description.push_str("@resource/qcom-spmi-reset\n");
+            grants.push(entry);
+            crate::irq::configure(grants::SPMI_INTID as u32, false);
+            let journal = Memory::anonymous(4096, false, false).expect("SPMI owner journal");
+            description.push_str("@resource/qcom-spmi-journal\n");
+            grants.push(Entry::with_rights(Object::Memory(Arc::new(journal)),
+                rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER | rights::DUPLICATE));
+            if fdt.find_node("/chosen").is_some_and(|n| n.property("dross,native-probe-watchdog").is_some()) {
+                description.push_str("@resource/qcom-key-wait\n");
+                grants.push(Entry::with_rights(Object::Resource(Arc::new(Resource {
+                    kind: Kind::QcomKeyWait, base: 0, size: 1,
+                })), rights::WRITE | rights::TRANSFER | rights::DUPLICATE));
+            }
+        }
+        for row in grants::GRANTS.iter().chain(grants::OWNER.iter().filter(|_| delegated)) {
             let resource = |kind, base, size| Object::Resource(Arc::new(Resource { kind, base, size }));
             let object = match row.kind {
-                G::PmicRead { slave, first, len } => resource(Kind::PmicRead, (slave as u64) << 16 | first as u64, len as u64),
-                G::Control { profile } => resource(Kind::PmicControl, profile, 1),
+                G::Mmio { base, len } => {
+                    super::devices::delegate_mmio_window(base, len);
+                    Object::Memory(Arc::new(Memory::device(base, len)))
+                }
                 G::Irq { intid } => resource(Kind::Irq, intid, 1),
                 G::PinPage { page, .. } => {
                     if !pinctrl { continue; }
@@ -405,8 +441,55 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
         crate::log_ring::finish();
         super::power::psci_reset();
     }
+    #[cfg(feature = "enchilada-reset-snapshot")]
+    enchilada_reset_snapshot(fdt);
+    #[cfg(feature="enchilada-hold-reset")]
+    hold_codec_reset(fdt);
     // As many messages as the grants need (devices::collection); init reads every one the description names.
     crate::println!("qcom: platform collection holds {} grants",grants.len());
     text.push_str("@hardware/qcom-platform\n");
     handles.push(super::devices::collection(description,grants,"Qualcomm"));
+}
+
+/// Finite read-only qualification image only. Booted only after the operator's
+/// scoped permission; a tree marker is NOT user consent. GPIO64 is reset, not
+/// a microphone pin. No pad writes, codec bus access, IRQ setup or grants.
+#[cfg(feature = "enchilada-reset-snapshot")]
+fn enchilada_reset_snapshot(tree: &fdt::Fdt<'_>) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    let chosen = tree.find_node("/chosen");
+    if !super::qcom_watchdog_runtime::snapshot_guard_ready() || !chosen.is_some_and(|c| {
+        c.property("dross,enchilada-reset-snapshot").is_some_and(|p| p.value == b"A6003-GPIO64-v1\0")
+            && c.property("dross,native-probe-watchdog").is_some_and(|p| p.value.is_empty())
+            && c.property("dross,deadline-guard").is_none()
+            && c.property("dross,usb-session-ms").is_none()
+    }) || !tree.find_node("/soc/pinctrl@03400000").is_some_and(|n|
+        compatible(&n, &["qcom,sdm845-pinctrl-v2"]) && extent(&n, 0, 0x03400000, 0xc00000))
+        || TAKEN.swap(true, Ordering::AcqRel) {
+        crate::println!("phone-reset-snapshot: refused; no pin read");
+        return;
+    }
+    // North tile + GPIO64 stride; pins and masks from the codec plan §5.
+    let page = crate::mem::map_mmio(0x03940000, 4096);
+    let ctl = dross_abi::io::read32(page);
+    let io = dross_abi::io::read32(page + 4);
+    let low = qcom_audio::enchilada_off::reset_observed_low(ctl, io);
+    crate::println!("phone-reset-snapshot: ctl={ctl:08x} io={io:08x} reset_low={low}");
+}
+
+/// Fixed finite image only. Assert reset, never release or pulse it. Nothing
+/// else owns this pin in this image; both the latch and pad must read low.
+#[cfg(feature="enchilada-hold-reset")]
+fn hold_codec_reset(tree:&fdt::Fdt<'_>){
+    use dross_abi::io::{read32,write32};
+    if !super::qcom_watchdog_runtime::snapshot_guard_ready() || !tree.find_node("/chosen").is_some_and(|c|
+        c.property("dross,enchilada-hold-reset").is_some_and(|v|v.value==b"A6003-GPIO64-HOLD1\0") && c.property("dross,native-probe-watchdog").is_some_and(|v|v.value.is_empty()) && c.property("dross,deadline-guard").is_none() && c.property("dross,usb-session-ms").is_none()) || !tree.find_node("/soc/pinctrl@03400000").is_some_and(|n|compatible(&n,&["qcom,sdm845-pinctrl-v2"])&&extent(&n,0,0x03400000,0xc00000)){return}
+    let page=crate::mem::map_mmio(0x03940000,4096);let ctl=read32(page);let before=read32(page+4);
+    // Only adopt the exactly observed input/pulldown with its pad low. Never
+    // clear mux bits to steal a peripheral, or drive against a high pad.
+    if ctl!=1||before!=0{crate::println!("phone-codec-cutoff: refused initial ctl={ctl:x} io={before:x}");return}
+    write32(page+4,0);crate::dma_noncached::barrier();if read32(page+4)!=0||read32(page)!=ctl{return}
+    write32(page,ctl|(1<<9));crate::dma_noncached::barrier();let c=read32(page);let v=read32(page+4);
+    let low=qcom_audio::enchilada_off::reset_observed_low(c,v);crate::println!("phone-codec-cutoff: ctl={c:08x} io={v:08x} reset_held={low}; held until reboot");
 }

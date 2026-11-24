@@ -37,6 +37,28 @@ apple-restart-qualification = []
 audio-cutoff-fixture = []
 # Private one-shot LOW-only urgent-window qualification; never a normal image.
 apple-urgent-low-qualification = []
+# OnePlus 6 finite, kernel-private GPIO64 CTL/IO snapshot; no codec access.
+enchilada-reset-snapshot = []
+enchilada-hold-reset = []
+# OnePlus 6 LPASS nameservice census only; no NGD/QMI power or codec operation.
+enchilada-slim-census = ["qcom-audio/lpass-ns"]
+enchilada-slim-power = ["enchilada-slim-census"]
+enchilada-wcn-census = ["enchilada-slim-census"]
+enchilada-ngd-enumerate = ["enchilada-slim-power"]
+enchilada-codec-census = ["enchilada-ngd-enumerate", "enchilada-hold-reset"]
+enchilada-codec-offcheck = ["enchilada-codec-census", "qcom-audio/capture-wire"]
+enchilada-codec-clockcheck = ["enchilada-codec-offcheck"]
+enchilada-codec-cutoffcheck = ["enchilada-codec-clockcheck"]
+enchilada-indicator-check = ["enchilada-codec-cutoffcheck"]
+enchilada-afe-configcheck = ["enchilada-indicator-check"]
+enchilada-silent-channel = ["enchilada-afe-configcheck"]
+enchilada-page-check = ["enchilada-silent-channel"]
+enchilada-graph-check = ["enchilada-page-check"]
+enchilada-bottom-meter = ["enchilada-graph-check"]
+# One-shot private decoder peer; never creates a public PCM endpoint.
+enchilada-wake-peer = ["enchilada-bottom-meter"]
+# Attended real-voice trial only. Same once-only IRQ reset, separately bounded 4s command lease.
+enchilada-wake-browser = ["enchilada-wake-peer"]
 # CPU qualification only; inherits Apple-board refusal and RAM cutoff.
 memory-retirement-fixture = ["audio-cutoff-fixture"]
 pm-probe = []

@@ -5,6 +5,7 @@
 extern crate alloc;
 
 pub mod routing;
+pub mod browser_launch;
 
 use alloc::{string::String, vec::Vec};
 use oscar_text::TextLayout;
@@ -31,6 +32,23 @@ pub struct Program {
     /// Also matches what's typed.
     pub command: String,
     pub name: String,
+}
+
+/// An entry in the open launcher. Keep this list for the lifetime of its window so a
+/// displayed row always dispatches the same action, including when the catalog has hidden test apps.
+#[derive(Debug, PartialEq)]
+pub enum MenuAction<T> {
+    App(T),
+    Restart,
+    ShutDown,
+}
+
+pub fn menu_actions<T>(visible_apps: impl Iterator<Item = T>, power: bool) -> Vec<MenuAction<T>> {
+    let mut entries: Vec<_> = visible_apps.map(MenuAction::App).collect();
+    if power {
+        entries.extend([MenuAction::Restart, MenuAction::ShutDown]);
+    }
+    entries
 }
 
 /// Something a program reaches through the service broker.
@@ -193,6 +211,174 @@ impl Permission {
             Event::Activated(id) if id == self.always => Some(Decision::Always),
             Event::Activated(id) if id == self.deny => Some(Decision::Deny),
             Event::CloseRequested => Some(Decision::Deny),
+            _ => None,
+        }
+    }
+}
+
+/// What the power dialog offers, in its order: Shut Down first, the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerChoice {
+    ShutDown,
+    Restart,
+    Cancel,
+}
+impl PowerChoice {
+    pub const ALL: [Self; 3] = [Self::ShutDown, Self::Restart, Self::Cancel];
+    /// What the launcher sends powerd on `power-menu` for it: the menu's own `poff` and `rest`, or `cncl`
+    /// (powerd::platform::CANCELLED).
+    pub const fn request(self) -> &'static [u8; 4] {
+        match self {
+            Self::ShutDown => b"poff",
+            Self::Restart => b"rest",
+            Self::Cancel => b"cncl",
+        }
+    }
+}
+
+/// The button after (or before) `at` of `count`, going round at either end: the dialog's arrow keys.
+pub const fn power_step(at: usize, count: usize, forward: bool) -> usize {
+    if count == 0 {
+        0
+    } else if forward {
+        (at + 1) % count
+    } else {
+        (at + count - 1) % count
+    }
+}
+
+pub const POWER_WIDTH: u32 = 420;
+pub const POWER_HEIGHT: u32 = 172;
+/// With buttons a finger can take (`PowerDialog::finger_sized`), and room for the question on two lines.
+pub const POWER_TOUCH_HEIGHT: u32 = 208;
+/// The power symbol's side, in logical pixels.
+const POWER_ICON: u32 = 40;
+
+/// The power symbol, in the title's charcoal on an amber disc: the system's own mark, which no program's window has.
+struct PowerIcon;
+impl PowerIcon {
+    /// Coverage of one physical pixel of a `side`-pixel icon, 0 to 16, from a 4 by 4 grid of samples.
+    fn coverage(side: i64, x: i64, y: i64) -> (u8, u8) {
+        // In quarter pixels from the middle.
+        let (mut disc, mut mark) = (0u8, 0u8);
+        let half = side * 2;
+        let r = |f: i64| side * 4 * f / 100;
+        let (disc_r, ring_out, ring_in, bar) = (half, r(33), r(23), r(5));
+        for sy in 0..4 {
+            for sx in 0..4 {
+                let dx = (x * 4 + sx) * 2 + 1 - half * 2;
+                let dy = (y * 4 + sy) * 2 + 1 - half * 2;
+                let (dx, dy) = (dx / 2, dy / 2);
+                let d2 = dx * dx + dy * dy;
+                if d2 <= disc_r * disc_r {
+                    disc += 1;
+                }
+                // The ring, open at the top where the bar stands, and the bar from above the middle to past the ring.
+                let ring = d2 <= ring_out * ring_out && d2 >= ring_in * ring_in && !(dy < 0 && dx.abs() < bar * 2 + bar / 2);
+                let stem = dx.abs() <= bar && dy <= 0 && dy >= -r(38);
+                if ring || stem {
+                    mark += 1;
+                }
+            }
+        }
+        (disc, mark)
+    }
+}
+impl Widget for PowerIcon {
+    fn measure(&mut self, _cx: &mut Cx, _proposal: Proposal) -> Size {
+        Size { width: POWER_ICON, height: POWER_ICON }
+    }
+    fn paint(&self, cx: &mut PaintCx) {
+        let side = (POWER_ICON * cx.scale()) as usize;
+        let mut disc = Vec::with_capacity(side * side);
+        let mut mark = Vec::with_capacity(side * side);
+        for y in 0..side {
+            for x in 0..side {
+                let (d, m) = Self::coverage(side as i64, x as i64, y as i64);
+                disc.push((d as u32 * 255 / 16) as u8);
+                mark.push((m as u32 * 255 / 16) as u8);
+            }
+        }
+        let (accent, title) = (cx.theme().accent, cx.theme().title);
+        cx.mask(0, 0, side as u32, side as u32, &disc, accent);
+        cx.mask(0, 0, side as u32, side as u32, &mark, title);
+    }
+    fn semantics(&self) -> Semantics {
+        Semantics { role: Role::Image, ..Semantics::default() }
+    }
+}
+
+/// A band of the theme's accent colour under the banner.
+struct Rule;
+impl Widget for Rule {
+    fn measure(&mut self, _cx: &mut Cx, proposal: Proposal) -> Size {
+        Size { width: proposal.width.unwrap_or(0), height: 3 }
+    }
+    fn paint(&self, cx: &mut PaintCx) {
+        let (width, height, accent) = (cx.width(), cx.height(), cx.theme().accent);
+        cx.fill(Rect::new(0, 0, width, height), accent);
+    }
+}
+
+/// The power button's dialog: the system asking, in a window of its own over everything (the window server's system
+/// connection), what the computer should do. A charcoal banner with the system's name and an amber rule, the power
+/// symbol and the question, then Shut Down (the default, with focus), Restart and Cancel. Arrow keys and Tab move
+/// between them, Enter chooses, Escape and the close box cancel.
+pub struct PowerDialog {
+    buttons: [Id<oscar_ui::widgets::Button>; 3],
+}
+impl PowerDialog {
+    pub fn build<B: Backend>(ui: &mut Ui<B>) -> Self {
+        use oscar_ui::widgets::{Align, Button, Label, Row};
+        let theme = *ui.theme();
+        let root = ui.root();
+        let page = ui.add(root, Column::new().gap(0));
+        ui.set_flex(page, 1);
+        let banner = ui.add(page, Row::new().padding(12).background(theme.title));
+        ui.add(banner, Label::new(m::power_banner()).size(22).color(theme.paper));
+        ui.add(page, Rule);
+        let body = ui.add(page, Column::new().padding(16).gap(16));
+        ui.set_flex(body, 1);
+        let ask = ui.add(body, Row::new().gap(14).align(Align::Center));
+        ui.add(ask, PowerIcon);
+        // It takes what's left beside the symbol and wraps there, as on a phone's narrow window.
+        let question = ui.add(ask, Label::new(m::power_question()));
+        ui.set_flex(question, 1);
+        let row = ui.add(body, Row::new().gap(8).at_end());
+        let shut_down = ui.add(row, Button::new(m::shut_down()).default());
+        let restart = ui.add(row, Button::new(m::restart()));
+        let cancel = ui.add(row, Button::new(m::power_cancel()).cancel());
+        ui.focus(shut_down);
+        Self { buttons: [shut_down, restart, cancel] }
+    }
+    /// Makes the buttons tall enough for a finger, for a session with touch and no pointer.
+    pub fn finger_sized<B: Backend>(&self, ui: &mut Ui<B>) {
+        for button in self.buttons {
+            ui.set_min_size(button, 0, TOUCH_ROW);
+        }
+    }
+    /// The button with focus, by its place.
+    pub fn focused<B: Backend>(&self, ui: &Ui<B>) -> Option<PowerChoice> {
+        self.buttons.iter().position(|&b| ui.focus_within(b)).map(|at| PowerChoice::ALL[at])
+    }
+    /// Responds to one event from `Ui::wait`: the choice, once one is made.
+    pub fn handle<B: Backend>(&self, ui: &mut Ui<B>, event: &Event) -> Option<PowerChoice> {
+        match *event {
+            Event::Activated(id) => self.buttons.iter().position(|&b| id == b).map(|at| PowerChoice::ALL[at]),
+            Event::CloseRequested => Some(PowerChoice::Cancel),
+            Event::UnhandledKey { key: key @ (Key::Left | Key::Right | Key::Up | Key::Down), .. } => {
+                let at = self.buttons.iter().position(|&b| ui.focus_within(b)).unwrap_or(0);
+                // Left and Right go with reading direction.
+                let rtl = ui.intl().direction() == oscar_intl::Dir::Rtl;
+                let forward = match key {
+                    Key::Down => true,
+                    Key::Up => false,
+                    Key::Right => !rtl,
+                    _ => rtl,
+                };
+                ui.focus(self.buttons[power_step(at, self.buttons.len(), forward)]);
+                None
+            }
             _ => None,
         }
     }

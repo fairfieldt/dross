@@ -572,6 +572,12 @@ fn with_core<T>(f: impl FnOnce(&mut Core<Mmio>) -> Result<T, Error>) -> Result<T
         _ => Err(Error::NotSupported),
     }
 }
+/// Unlike an admission flag, this proves the finite owner completed its
+/// readback and progress checks and has not faulted. Never pets the device.
+#[cfg(any(feature = "enchilada-reset-snapshot", feature = "enchilada-hold-reset"))]
+pub(super) fn snapshot_guard_ready() -> bool {
+    with_core(|core| Ok(core.ready && core.state == State::Armed)).unwrap_or(false)
+}
 pub(super) fn kernel_mmio_owned(base: u64, bytes: u64) -> bool {
     CLAIMED.load(Ordering::Acquire)
         && bytes != 0
@@ -665,6 +671,7 @@ fn power_provider(profile: u64) -> Result<Box<dyn super::qcom_power::OperationGu
         super::qcom_power::ADSP,
         super::qcom_power::USB,
         super::qcom_power::BT,
+        super::qcom_power::GAUGE,
     ].contains(&profile) {
         return Err(Error::InvalidArgs);
     }

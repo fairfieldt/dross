@@ -7,10 +7,56 @@ namespace. The native `unixd` service supplies Linux file descriptors, executabl
 loading, process and signal policy over these mechanisms. The kernel forwards
 enrolled processes' Linux calls to the service and validates context changes.
 
-`UNIX_MOUNT` (`sys::unix_mount`) with the path `/` makes a filesystem server the root
-of the Unix tree. `unixd` keeps `/dev`, `/proc`, `/sys`, `/tmp` and `/run`. `UNIX_IMAGE`
-(`sys::unix_image`) gives the holder of the system resource the memory of a file in that
-tree, to pass to `spawn_linux`, so that init can start a program from a root on disk.
+`unix_admin::mount` and `unix_admin::register_net` use the administrative
+channel delegated for one Unix instance. Mounting at `/` switches that
+instance to a filesystem server. Unixd keeps its service trees in `/dev`,
+`/proc`, `/sys` and `/run`, and keeps `/tmp` in memory for a read-only root.
+`spawn_linux_served` uses the instance's separate launch endpoint.
+
+Init delegates a read-only System handle for logs, memory and task statistics,
+and a channel for orderly power requests. Init or powerd owns the actual
+machine transition. An explicitly delegated initctl route still supports
+the root shell's forced-session policy.
+
+The controller gives unixd the `service` and `admin` channel endpoints at
+bootstrap and holds the admin peer privately. It can use `unix_admin::image`
+to read an executable and its exact file length from this namespace. An
+instance started with explicit endpoints can run without registering a
+machine default. Closing its admin peer leaves launch and traps available.
+
+Boot controllers can register a default for remaining compatibility clients
+with `PERSONALITY_REGISTER(system, launch, admin)`. The kernel retains the
+two endpoints. An older controller can omit the admin argument to select the
+old System-proof wire format on the launch channel. Only that registration
+mode retains the writable proof and the kernel's x86 ACPI publishing adapter.
+Boot matching init and unixd binaries when updating a cohort.
+
+The standard desktop graph starts with `unix-instance-only`. Init delegates
+`unix-launch` to the desktop session and launcher, and the launcher delegates
+it to Six when it supplies the hosted helper image. The explicit spawn ABI
+requires READ, MAP and TRANSFER on the image and accepts a separate account
+grant. A failed launch leaves the image and bootstrap with the caller.
+Init gives the bundled selftest its explicit launch grant when Unix is
+present. An older graph can keep default routing for its packaged binaries.
+Current direct users include the developer graphics supervisor, scanout and
+WGPU acceptance programs, older selftests and the legacy desktop test supervisor.
+The separate RV desktop bundles declare `unix-instance-only` in
+`launcher-grants`. Older RV desktop bundles with a launcher and without that
+declaration retain their default route. Those packages need a matching explicit
+launch grant before the default-launch ABI can retire.
+
+`SUPERVISOR_BORROW` lends a Memory, Notification or Channel to the caller's
+enrolled supervisor. The kernel stamps the sender and endpoint selection,
+keeps the source handle, and passes its exact rights. Unixd selects the
+descriptor type and publishes it when it delivers the result. Hosted DRM,
+Six, Ethernet and the PTY adapter use this route. The runtime uses
+`HANDLE_FD` when the kernel has no borrow syscall. Keep the legacy syscall
+while matching older binaries are supported.
+
+`UNIX_IMAGE` remains available to older root-image consumers and the observed
+power qualification fixture. Older boot binaries use `UNIX_MOUNT` and
+`UNIX_NET_REGISTER`. Boot matching kernel, init and unixd builds when
+enabling explicit administration. New kernels also support older boot pairs.
 
 `MEM_CREATE_PAGED` (`sys::mem_create_paged`) makes memory with no frames for its creator to fill
 as it is touched. A fault on it, or a system call needing it, writes `u64 id, u64 cluster` to the given channel and

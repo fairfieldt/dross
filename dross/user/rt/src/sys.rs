@@ -37,6 +37,40 @@ pub fn log(s: &str) {
     let _ = syscall(n::LOG, [s.as_ptr() as u64, s.len() as u64, 0, 0, 0, 0]);
 }
 
+/// Read one native diagnostic record through a read-only System capability.
+pub fn log_read_record<'a>(
+    system: Handle,
+    cursor: &mut u64,
+    buffer: &'a mut [u8],
+) -> Result<dross_abi::log_record::Record<'a>> {
+    let mut next = *cursor;
+    let bytes = read_log(n::LOG_READ_RECORD, system, &mut next, buffer)?;
+    let record = dross_abi::log_record::Record::decode(bytes).ok_or(Error::InvalidArgs)?;
+    *cursor = next;
+    Ok(record)
+}
+
+/// Legacy presentation for readers supporting kernels built before LOG_READ_RECORD.
+pub fn log_read_kmsg<'a>(
+    system: Handle,
+    cursor: &mut u64,
+    buffer: &'a mut [u8],
+) -> Result<&'a [u8]> {
+    read_log(n::LOG_READ, system, cursor, buffer)
+}
+
+fn read_log<'a>(number: u64, system: Handle, cursor: &mut u64, buffer: &'a mut [u8]) -> Result<&'a [u8]> {
+    let length = syscall(number, [
+        system.0 as u64,
+        cursor as *mut u64 as u64,
+        buffer.as_mut_ptr() as u64,
+        buffer.len() as u64,
+        0,
+        0,
+    ])?;
+    buffer.get(..length as usize).ok_or(Error::OutOfRange)
+}
+
 /// Waits until this program's unfinished stream line (`log_stream`) and the lines logged so far, by anyone, are on
 /// the console.
 pub fn log_written() {
@@ -78,6 +112,12 @@ pub fn clock() -> u64 {
 
 pub fn cpu_count() -> u32 {
     syscall(n::CPU_COUNT, [0; 6]).unwrap_or(1) as u32
+}
+
+/// Optional user instructions safe on every admitted CPU, including after
+/// migration. An unsupported architecture query returns NotSupported.
+pub fn cpu_features(architecture: u64) -> Result<u64> {
+    syscall(n::CPU_FEATURES, [architecture, 0, 0, 0, 0, 0])
 }
 
 /// All the RAM there is, in bytes.
@@ -455,11 +495,10 @@ pub fn mem_seal_firmware(authority: Handle, source: Handle, length: u64) -> Resu
 pub fn adsp_inventory(authority: Handle) -> Result<Handle> {
     syscall(n::ADSP_INVENTORY, [authority.0 as u64,0,0,0,0,0]).map(|h| Handle(h as u32))
 }
-/// One read-only SPMI PMIC operation (`dross_abi::pmic`) on a `PmicRead` resource.
-pub fn pmic(authority: Handle, op: u64, a: u64, b: u64) -> Result<u64> {
-    syscall(n::PMIC, [authority.0 as u64, op, a, b, 0, 0])
+/// One bounded step of the finite Qualcomm key qualification guard.
+pub fn qcom_key_wait(authority: Handle) -> Result<()> {
+    syscall(n::QCOM_KEY_WAIT, [authority.0 as u64, 0, 0, 0, 0, 0]).map(|_| ())
 }
-/// One named PMIC or pin control operation (`dross_abi::pmic::control`) on a `PmicControl` resource.
 /// One `SECURE_FIRMWARE` operation (`dross_abi::secure_firmware`) on a SecureFirmware resource (OPEN) or a session.
 /// Operations that hand out a handle return it as the value.
 pub fn secure_firmware(handle: Handle, op: u64, a: u64, b: u64, c: u64, d: u64) -> Result<u64> {
@@ -468,9 +507,6 @@ pub fn secure_firmware(handle: Handle, op: u64, a: u64, b: u64, c: u64, d: u64) 
 /// One `QCOM_IPC` operation (`dross_abi::secure_firmware::ipc`) on a QcomIpc resource.
 pub fn qcom_ipc(authority: Handle, op: u64, a: u64) -> Result<u64> {
     syscall(n::QCOM_IPC, [authority.0 as u64, op, a, 0, 0, 0])
-}
-pub fn pmic_control(authority: Handle, op: u64, a: u64, b: u64) -> Result<u64> {
-    syscall(n::PMIC_CONTROL, [authority.0 as u64, op, a, b, 0, 0])
 }
 /// Fixed cold PAS1 InitImage/MemSetup under the actual profile6 owner.
 /// Exact immutable OEM MDT only; initialized state grants no DSP mapping/start.
@@ -487,13 +523,14 @@ pub fn adsp_start(authority:Handle,initialized:Handle,bundle:Handle)->Result<Han
 pub fn adsp_core_state(running:Handle)->Result<u32>{
     syscall(n::ADSP_CORE_STATE,[running.0 as u64,0,0,0,0,0]).map(|v|v as u32)
 }
+/// A scoped SDM845 ADSP FIFO/PCM operation (see `dross_abi::adsp_playback`).
+pub fn adsp_playback(handle: Handle, op: u64, a: u64, b: u64, c: u64) -> Result<u64> {
+    syscall(n::ADSP_PLAYBACK, [handle.0 as u64, op, a, b, c, 0])
+}
+
 /// The fixed speaker test tone on a Running ADSP after adsp_core_state.
 pub fn adsp_speaker_tone(running:Handle)->Result<u64>{
     syscall(n::ADSP_SPEAKER_TONE,[running.0 as u64,0,0,0,0,0])
-}
-/// The 6T's TFA9894 identity on a Running ADSP after adsp_core_state: REVISIONNUMBER.
-pub fn adsp_speaker_probe(running:Handle)->Result<u16>{
-    syscall(n::ADSP_SPEAKER_PROBE,[running.0 as u64,0,0,0,0,0]).map(|v|v as u16)
 }
 
 /// Bluetooth UART (GENI engine 6) under this process's held Bluetooth lease
@@ -501,6 +538,9 @@ pub fn adsp_speaker_probe(running:Handle)->Result<u16>{
 /// engine attach, once. Returns the result word (dross_abi UART_ATTACH).
 pub fn uart_attach(lease: Handle) -> Result<u64> {
     syscall(n::UART_ATTACH, [lease.0 as u64, 0, 0, 0, 0, 0])
+}
+pub fn bt_uart_control(resource: Handle, lease: Handle, operation: u64) -> Result<u64> {
+    syscall(n::BT_UART_CONTROL, [resource.0 as u64, lease.0 as u64, operation, 0, 0, 0])
 }
 /// One fixed line state (0-3); returns the divider.
 pub fn uart_line(lease: Handle, state: u64) -> Result<u64> {
@@ -563,9 +603,37 @@ pub fn handle_fd(h: Handle) -> Result<i32> {
     syscall(n::HANDLE_FD, [h.0 as u64, 0, 0, 0, 0, 0]).map(|fd| fd as i32)
 }
 
-/// Finishes the disks (sync and unmount) without ending the run, before a platform service restarts or powers off.
+/// Borrow a capability to the calling process's supervisor. The original
+/// handle remains owned by the caller, including when the request fails.
+pub fn supervisor_borrow(operation: u64, handle: Handle) -> Result<u64> {
+    syscall(n::SUPERVISOR_BORROW, [operation, handle.0 as u64, 0, 0, 0, 0])
+}
+
+/// Import a native handle into this hosted process's fd table without moving it.
+/// Kernels predating SUPERVISOR_BORROW use the old adapter.
+pub fn import_unix_fd(handle: Handle) -> Result<i32> {
+    let fd = match supervisor_borrow(dross_abi::personality::IMPORT_FD, handle) {
+        Err(Error::BadSyscall) => return handle_fd(handle),
+        result => result?,
+    };
+    i32::try_from(fd).map_err(|_| Error::OutOfRange)
+}
+
+/// Legacy Unix disk prepare. Bound instances use their userspace admin endpoint.
 pub fn system_prepare_exit(system: Handle) -> Result<()> {
     syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 1, 0, 0, 0]).map(|_| ())
+}
+
+/// Legacy prepare with an expected participant, an absolute deadline, and the filesystem status on failure.
+pub fn system_prepare_exit_until(
+    system: Handle,
+    expect_unix: bool,
+    deadline: u64,
+) -> core::result::Result<(), dross_abi::personality::UnmountError> {
+    let mut filesystem_status = 0i64;
+    syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 1, deadline, expect_unix.into(), &mut filesystem_status as *mut i64 as u64])
+        .map(|_| ())
+        .map_err(|error| dross_abi::personality::UnmountError::from_status(error, filesystem_status))
 }
 
 /// Restarts the machine; `reason` (`dross_abi::restart`) says what the firmware does next. Returns only if the
@@ -579,6 +647,12 @@ pub fn system_exit(system: Handle, code: u64) -> ! {
     exit(code as i64)
 }
 
+/// End the run immediately after a drain attempt, or at the emergency deadline.
+pub fn system_exit_now(system: Handle, code: u64) -> ! {
+    let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, code, 0, 1, 0, 0]);
+    exit(code as i64)
+}
+
 /// Powers the machine off, once the disks are finished: ACPI S5 on a PC; where the platform has no power-off of its
 /// own (or under the restart qualification build), the same end as `system_exit` with code 0.
 pub fn system_power_off(system: Handle) -> ! {
@@ -586,6 +660,10 @@ pub fn system_power_off(system: Handle) -> ! {
     system_exit(system, 0)
 }
 
+pub fn system_power_off_now(system: Handle) -> ! {
+    let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 2, 1, 0, 0]);
+    system_exit_now(system, 0)
+}
 /// Deadline `ms` milliseconds from now.
 pub fn after_ms(ms: u64) -> u64 {
     clock().saturating_add(ms.saturating_mul(1_000_000))
@@ -647,9 +725,34 @@ pub fn spawn_linux_served(endpoint: Handle, image: Handle, argv: &[&str], envp: 
     syscall(n::SPAWN_LINUX_SERVED, [endpoint.0 as u64, &args as *const _ as u64, account.map_or(0, |h| h.0 as u64), 0, 0, 0]).map(|h| Handle(h as u32))
 }
 
+/// Use a delegated launch endpoint. Older image graphs omit the grant and
+/// keep the legacy default. A failure on an explicit endpoint is terminal.
+pub fn spawn_linux_on(endpoint: Option<Handle>, image: Handle, argv: &[&str], envp: &[&str], bootstrap: Option<Handle>) -> Result<Handle> {
+    match endpoint {
+        Some(endpoint) => spawn_linux_served(endpoint, image, argv, envp, bootstrap, None),
+        None => spawn_linux(image, argv, envp, bootstrap),
+    }
+}
+
 /// Construct an address space; executable loading belongs to its supervisor.
 pub fn process_create(account: Option<Handle>, endpoint: Option<Handle>, name: &str, bootstrap: Option<Handle>) -> Result<Handle> {
-    syscall(n::PROCESS_CREATE, [account.map_or(0,|h|h.0 as u64), endpoint.map_or(0,|h|h.0 as u64), name.as_ptr() as u64, name.len() as u64, bootstrap.map_or(0,|h|h.0 as u64), 0]).map(|h|Handle(h as u32))
+    process_create_with_mode(account, endpoint, name, bootstrap, 0)
+}
+
+/// Construct an explicitly Linux-enrolled address space for a Linux supervisor.
+pub fn process_create_linux(account: Handle, endpoint: Handle, name: &str) -> Result<Handle> {
+    process_create_with_mode(Some(account), Some(endpoint), name, None, dross_abi::task::SUPERVISOR_LINUX)
+}
+
+fn process_create_with_mode(account: Option<Handle>, endpoint: Option<Handle>, name: &str, bootstrap: Option<Handle>, mode: u64) -> Result<Handle> {
+    syscall(n::PROCESS_CREATE, [
+        account.map_or(0, |h| h.0 as u64),
+        endpoint.map_or(0, |h| h.0 as u64),
+        name.as_ptr() as u64,
+        name.len() as u64,
+        bootstrap.map_or(0, |h| h.0 as u64),
+        mode,
+    ]).map(|h| Handle(h as u32))
 }
 pub fn process_map(process: Handle, memory: Handle, mapping: dross_abi::task::Map) -> Result<u64> {
     syscall(n::PROCESS_MAP, [process.0 as u64, memory.0 as u64, &mapping as *const _ as u64, 0, 0, 0])
@@ -777,9 +880,15 @@ pub fn process_barrier(process: Handle) -> Result<()> {
 /// Finish a forwarded call with `value` if there is one, then wait for the next message. Bytes, handles, and
 /// whether the kernel's forwarding path wrote it.
 pub fn personality_next(service: Handle, finish: Option<(Handle, u64)>, bytes: &mut [u8], handles: &mut [Handle]) -> Result<(usize, usize, bool)> {
+    let (bytes, handles, flags) = personality_next_flags(service, finish, bytes, handles)?;
+    Ok((bytes, handles, flags & dross_abi::personality::NEXT_FORWARDED != 0))
+}
+
+/// PERSONALITY_NEXT with its kernel-stamped origin bits.
+pub fn personality_next_flags(service: Handle, finish: Option<(Handle, u64)>, bytes: &mut [u8], handles: &mut [Handle]) -> Result<(usize, usize, u64)> {
     let (reply, value) = finish.map_or((0, 0), |(reply, value)| (reply.0 as u64, value));
     let result = syscall(n::PERSONALITY_NEXT, [service.0 as u64, reply, value, bytes.as_mut_ptr() as u64, bytes.len() as u64 | (handles.len() as u64) << 32, handles.as_mut_ptr() as u64])?;
-    Ok((result as u32 as usize, ((result >> 32) & 0xffff) as usize, result & dross_abi::personality::NEXT_FORWARDED != 0))
+    Ok((result as u32 as usize, ((result >> 32) & 0xffff) as usize, result & (dross_abi::personality::NEXT_FORWARDED | dross_abi::personality::NEXT_BORROWED)))
 }
 
 

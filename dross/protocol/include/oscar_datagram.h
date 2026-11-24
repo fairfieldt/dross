@@ -40,9 +40,13 @@ static inline int oscar_datagram_request_decode(const uint8_t*p,size_t n,size_t 
  out->deadline=oscar_get64(p+32);
  const uint8_t*b=p+32;
  size_t size=h->body_bytes;
- if(h->protocol==OSCAR_PROTOCOL_NETWORK&&h->ordinal==OSCAR_NETWORK_OPEN_DATAGRAM){if(size!=40||handles)return -1;if(oscar_get32(b+36))return 1;if(oscar_network_endpoint_decode(b+8,24,&out->endpoint))return -1;out->rights=oscar_get32(b+32);return(out->rights&~15u)?-1:0;}
+ if(h->protocol==OSCAR_PROTOCOL_NETWORK&&h->ordinal==OSCAR_NETWORK_OPEN_DATAGRAM){if(size!=40||handles)return -1;if(oscar_get32(b+36)>1)return 1;out->reuse_address=oscar_get32(b+36);if(oscar_network_endpoint_decode(b+8,24,&out->endpoint))return -1;out->rights=oscar_get32(b+32);return(out->rights&~15u)?-1:0;}
  if(h->protocol!=OSCAR_PROTOCOL_DATAGRAM_SOCKET)return 1;
  switch(h->ordinal){
+ case OSCAR_DATAGRAM_SOCKET_MEMBERSHIP_V4:
+  if(size!=24||handles||oscar_get32(b+16)>1||oscar_get32(b+20)||b[8]<224||b[8]>239)return -1;
+  for(size_t i=0;i<4;i++){out->multicast_group[i]=b[8+i];out->multicast_interface[i]=b[12+i];}
+  out->join=oscar_get32(b+16);return 0;
  case OSCAR_DATAGRAM_SOCKET_GET_OPTION:
  case OSCAR_DATAGRAM_SOCKET_SET_OPTION:{
   int set=h->ordinal==OSCAR_DATAGRAM_SOCKET_SET_OPTION;

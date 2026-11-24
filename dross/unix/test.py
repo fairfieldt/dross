@@ -30,7 +30,8 @@ args=['qemu-system-x86_64','-machine','q35,i8042=off','-accel',ACCEL,'-cpu',os.e
 if sys.platform.startswith('linux') and shutil.which('nice') and shutil.which('ionice'):
  args=['nice','-n','19','ionice','-c','3']+args
 known=out/'known_hosts';known.write_text(f'[{host_address}]:{port} '+(out/'test-hostkey.pub').read_text())
-monitor=out/'monitor.sock'
+# Both QEMU and the monitor client run from here. Keep the socket name within sockaddr_un.
+monitor=out.relative_to(here)/'monitor.sock'
 monitor.unlink(missing_ok=True)
 args.extend(['-monitor',f'unix:{monitor},server,nowait'])
 ssh=['ssh','-F','/dev/null','-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','IdentityAgent=none','-o','AddKeysToAgent=no','-o','StrictHostKeyChecking=yes','-o',f'UserKnownHostsFile={known}','-o','ConnectTimeout=3','-i',str(out/'test-client'),'-p',str(port),f'root@{host_address}']
@@ -42,10 +43,12 @@ def run(command, data=None, expected=0):
 with open(out/'qemu-stderr.log','wb') as err:
  qemu=subprocess.Popen(args,stdout=err,stderr=err)
  try:
-  deadline=time.monotonic()+30
+  # Init runs DHCP renewal/expiry, IPv6 address checks and the Unix probe before starting dropbear.
+  deadline=time.monotonic()+180
   while True:
    if qemu.poll() is not None:raise AssertionError(('QEMU exited during startup',(out/'qemu-stderr.log').read_text()))
    log=(out/'qemu.log').read_text(errors='replace') if (out/'qemu.log').exists() else ''
+   if 'init: panic:' in log:raise RuntimeError('Unix init panicked; inspect target/qemu.log')
    if 'Not backgrounding' in log:break
    if time.monotonic()>deadline:raise TimeoutError('SSH startup; inspect target/qemu.log')
    time.sleep(.1)

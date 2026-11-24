@@ -69,6 +69,21 @@ class ObservationTests(unittest.TestCase):
             audit=dict(normal_elf_sha256=hashlib.sha256(elf.read_bytes()).hexdigest(),pt_load_comparison={'all_PT_LOAD_equal':True},static_extraction_completed=True,full_function_union_no_fp_simd_sve_or_state=True,urgent_helper_union_no_indirect_or_unresolved_calls=True,stack={'normal_low_peak_extra_below_interrupted_sp':784,'scope_guard_bytes':784},guarded_scope_cfg=[{'function':'<dross::memory::Memory>::read','visited_pcs':['0x1000']},*({'function':'other'}for _ in range(6))],zero_stack_leaf_bodies={'memcpy':{'calls':[],'sp_changes':[],'address':'0x2000','instruction_count_full_function':2}})
             (d/'audit.json').write_text(json.dumps(audit));a=classify.classify(d,elf,BODY+b'\n');b=classify.classify(d,elf,framed());self.assertEqual(a['pc'],b['pc']);self.assertEqual(b['observation']['header']['seq'],41)
             with self.assertRaises(AssertionError):classify.classify(d,elf,framed(BODY.replace(b'pc=0x1000',b'pc=0x9999')))
+            # The split backed-page copy and sparse-page zero-fill may both remain
+            # open across a leaf. Only the former is evidence for this copy probe.
+            scopes = audit['guarded_scope_cfg']
+            scopes[0]['calls_under_open_f'] = ['memcpy']
+            scopes.append(dict(function='<dross::memory::Memory>::read',
+                               calls_under_open_f=['memset'], visited_pcs=['0x3000']))
+            audit['stack'].update(normal_low_peak_extra_below_interrupted_sp=816, scope_guard_bytes=816)
+            (d/'audit.json').write_text(json.dumps(audit))
+            self.assertEqual(classify.classify(d,elf,framed())['pc'],0x1000)
+            with self.assertRaises(AssertionError):
+                classify.classify(d,elf,framed(BODY.replace(b'pc=0x1000',b'pc=0x3000')))
+            audit['stack']['scope_guard_bytes'] = 784
+            (d/'audit.json').write_text(json.dumps(audit))
+            with self.assertRaises(AssertionError):
+                classify.classify(d,elf,framed())
             elf.write_bytes(elf.read_bytes()+b'wrong')
             with self.assertRaises(AssertionError):classify.classify(d,elf,framed())
 if __name__=='__main__':unittest.main()

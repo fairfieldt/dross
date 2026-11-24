@@ -291,9 +291,35 @@ memory and mounts what the disk has, replaying its journal as after a power cut.
 fail with EBADF until reopened, and paths work again. An error with the disk still present stays latched as above.
 A device must truthfully implement SYNCHRONIZE CACHE for those guarantees to hold.
 
-A planned reboot (`reboot`, `reboot -f`, init.conf's `reboot`) asks each mount to finish: UNMOUNT writes back mappings,
-checkpoints, stops the journal and marks the disk clean, then fsd exits, and nothing needs replaying at the next mount. The
-kernel waits 20 s at most and resets anyway; a disk left unfinished is what a power cut leaves, and just as safe.
+A planned reboot writes back mappings, checkpoints and stops the journal, marks the disk clean, and waits for the
+device to confirm the flush before fsd exits. Init shares a 20 s budget across filesystems. It asks configured disk
+controllers to stop once the filesystem reports confirm completion. Refusals, disconnected peers and unanswered
+requests leave an incomplete drain in the shutdown log. A forced reset can then leave a disk requiring journal replay.
+
+A filesystem served only to native clients uses an explicit participant in `init.conf`:
+
+```
+fs-shutdown data-drain
+native fsd @disk=block @files=files @data-drain=shutdown %writable=1
+```
+
+Init keeps the control end and sends a monotonic deadline plus a private reply channel. Fsd reports writeback,
+unmount and flush status on that reply channel. The same grant works on a supervised `service fsd` line. Init drains
+a filesystem that serves a Unix mount through that instance's private admin endpoint.
+
+### Shutdown compatibility
+
+- The mount channel's fsd operation `UNMOUNT` (19) and signed status remain available. This keeps existing
+  mixed-image mount grants and shipped fsd builds usable.
+- The legacy personality registration passes zero as its third argument to `PERSONALITY_REGISTER`. Its launch
+  endpoint still carries the System proof for the kernel's `SYSTEM_EXIT` prepare adapter. OS images with a
+  separate Unix admin endpoint drain from userspace. Their kernel prepare call returns `NotSupported`.
+- The Unix administration operation `personality::UNMOUNT` keeps its numeric slot. The zero-deadline form
+  preserves the eight-byte reply for old callers, including the original rv-desktop fixture. The extended form
+  carries an absolute deadline and returns both the adapter status and any filesystem status. Current prepare
+  callers reject the old eight-byte reply because older unixd builds could acknowledge a failed drain.
+- The storage format is unchanged. Use matched init and unixd binaries for a bound image. Older images can
+  still read and recover the same supported ext4 layout.
 
 ## Restarting
 
@@ -421,7 +447,7 @@ A mount serves other requests between the megabytes of a SNAPSHOT_ON or a MAP.
 | STAT (15) | path | inode information |
 | LINK (16) | `u32 old_len, old, new` | none |
 | STATFS (18) | none | `u64 blocks, free_blocks, inodes, free_inodes, block_size` |
-| UNMOUNT (19) | none | none, once the disk is clean; the server then exits |
+| UNMOUNT (19) | none | status, after the drain attempt; the server then exits |
 
 The kernel is this server's only client, so it counts its own requests that may change
 something, and asks for a file's details again only after one. A lookup beside a large

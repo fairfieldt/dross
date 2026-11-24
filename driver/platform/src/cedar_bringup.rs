@@ -20,6 +20,11 @@ pub trait Card {
     /// VRAM through the BAR 0 aperture, at a byte offset into VRAM.
     fn vram_read(&mut self, offset: u64) -> u32;
     fn vram_write(&mut self, offset: u64, value: u32);
+    /// Prepare the two desktop surfaces before CRTC0 sees the first one.
+    /// The standalone diagnostics keep the color bars.
+    fn initial_frame(&mut self, _mode: Timing, _pitch: u32, _surface_bytes: u64) -> Option<u32> {
+        None
+    }
     fn now_ns(&mut self) -> u64;
     fn sleep_us(&mut self, us: u64);
     fn log(&mut self, line: &str);
@@ -159,7 +164,7 @@ pub fn bring_up(card: &mut impl Card) -> Result<Lit> {
     check(surface_bytes <= 16 << 20, "bounded scanout allocation")?;
     check(SCANOUT_OFFSET + 2 * surface_bytes <= after.vram_mib as u64 * 1024 * 1024, "scanout within VRAM")?;
     let vram_gpu = (after.framebuffer_location as u64 & 0xffff) << 24;
-    start_scanout(&image, card, hdmi, mode, vram_gpu + SCANOUT_OFFSET, pitch)?;
+    start_scanout(&image, card, hdmi, mode, vram_gpu + SCANOUT_OFFSET, pitch, surface_bytes)?;
     Ok(Lit { rom, mode, pitch, surface_bytes, vram_gpu, vram_bytes: after.vram_mib as u64 * 1024 * 1024, audio })
 }
 
@@ -197,10 +202,27 @@ pub fn supports(image: &atom::Image<'_>, mode: Timing) -> bool {
         && integer_pixel_pll(image, mode.clock_10khz).is_ok()
 }
 
-/// CRTC0 on the ROM-selected physical TMDS/DIG link, scanning out `gpu_address`, whose first frame (colour bars) is
-/// written here before the CRTC is enabled.
+fn color_bars(card: &mut impl Card, mode: Timing, pitch: u32) -> u32 {
+    let colors = [0xffffff, 0xffff00, 0x00ffff, 0x00ff00, 0xff00ff, 0xff0000, 0x0000ff, 0x101010];
+    for y in 0..mode.height as u32 {
+        for x in 0..pitch {
+            let color = if x >= mode.width as u32 {
+                0
+            } else if y > mode.height as u32 * 3 / 4 {
+                x * 255 / (mode.width as u32 - 1) * 0x010101
+            } else {
+                colors[(x * 8 / mode.width as u32) as usize]
+            };
+            card.vram_write(SCANOUT_OFFSET + (y as u64 * pitch as u64 + x as u64) * 4, color);
+        }
+    }
+    colors[0]
+}
+
+/// CRTC0 on the ROM-selected physical TMDS/DIG link. Its first frame is
+/// complete before the CRTC is enabled.
 fn start_scanout(image: &atom::Image<'_>, card: &mut impl Card, connector: &Connector, mode: Timing, gpu_address: u64,
-                 pitch: u32) -> Result<()> {
+                 pitch: u32, surface_bytes: u64) -> Result<()> {
     // Cedar direct UNIPHY links only. DVI-compatible video over HDMI.
     let transmitter = match connector.encoder & 255 {
         0x1e => 0,
@@ -231,20 +253,9 @@ fn start_scanout(image: &atom::Image<'_>, card: &mut impl Card, connector: &Conn
     card.log(&format!("scanout {}x{} at {} kHz, PLL ref {}, feedback {}, post {}, UNIPHY{} link {}", mode.width, mode.height,
                       mode.clock_10khz as u32 * 10, pll.reference, pll.feedback, pll.post, transmitter, link));
     // A complete image in local VRAM before its scanout is enabled.
-    let colors = [0xffffff, 0xffff00, 0x00ffff, 0x00ff00, 0xff00ff, 0xff0000, 0x0000ff, 0x101010];
-    for y in 0..mode.height as u32 {
-        for x in 0..pitch {
-            let color = if x >= mode.width as u32 {
-                0
-            } else if y > mode.height as u32 * 3 / 4 {
-                x * 255 / (mode.width as u32 - 1) * 0x010101
-            } else {
-                colors[(x * 8 / mode.width as u32) as usize]
-            };
-            card.vram_write(SCANOUT_OFFSET + (y as u64 * pitch as u64 + x as u64) * 4, color);
-        }
-    }
-    check(card.vram_read(SCANOUT_OFFSET) == colors[0], "scanout VRAM readback")?;
+    let first_pixel = card.initial_frame(mode, pitch, surface_bytes)
+        .unwrap_or_else(|| color_bars(card, mode, pitch));
+    check(card.vram_read(SCANOUT_OFFSET) == first_pixel, "scanout VRAM readback")?;
     let mut atom = Atom { card: &mut *card, table: 0, offset: 0 };
     let call = |atom: &mut Atom<'_, _>, index: usize, mut params: [u32; 16]| -> Result<()> {
         let plan = &plans.iter().find(|p| p.0 == index).unwrap().1;

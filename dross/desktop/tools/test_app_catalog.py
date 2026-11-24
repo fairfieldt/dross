@@ -18,7 +18,7 @@ import app_catalog
 
 DROSS = app_catalog.DROSS
 # Every builder that makes a desktop image, and the shared tools they use.
-BUILDERS = ['deck/build-desktop.py', 'desktop/tools/build-mac-desktop.py', 'rv64/build-desktop.py', 'aarch64/build-desktop.py',
+BUILDERS = ['deck/build-desktop.py', 'desktop/tools/build-mac-desktop.py', 'rv64/build-graph.py', 'aarch64/build-desktop.py',
             'aarch64/apple/desktop.py', 'desktop/tools/package_apps.py', 'desktop/tools/ship.py']
 
 
@@ -75,6 +75,8 @@ class Catalog(unittest.TestCase):
         body = source[source.index('fn desktop_image'):]
         body = body[:body.index('\n}\n')]
         named = set(re.findall(r'"([a-z0-9-]+)"', body.split('match o.platform')[1])) - {'--check', '--bench', '--s3-cycles'}
+        # five-vm is Five's graph on QEMU and carries Five's catalog (xtask's image check maps it to five).
+        named = {'five' if name == 'five-vm' else name for name in named}
         platforms = app_catalog.load()['platforms']
         self.assertEqual(named, set(platforms))
 
@@ -163,7 +165,8 @@ class Catalog(unittest.TestCase):
         # the Linux root on the disk every Linux program; its image lists the apps but carries none of them.
         self.assertEqual(phone.disk_programs, {'oscar-browser-window', 'oscar-native-supervisor', 'oscar-python',
                                                'oscar-terminal', 'oscar-term', 'oscar-doom', 'six-run',
-                                               'oscar-webb3', 'oscar-lichess', 'oscar-rag', 'oscar-six'})
+                                               'oscar-webb3', 'oscar-lichess', 'oscar-rag', 'oscar-six',
+                                               *app_catalog.LADYBIRD_PROGRAMS})
         self.assertTrue(phone.linux_on_disk)
         self.assertNotIn('oscar-six', app_catalog.image_apps('phone')[1])
         self.assertIn('oscar-scrawl', app_catalog.image_apps('phone')[1])
@@ -360,6 +363,19 @@ class Grants(unittest.TestCase):
                           app_catalog.platform('deck').launcher_grants('@/usr/share/dross/apps/'))
             self.assertIn(b'grant webb3-ca grant/oscar-webb3/ca\n', app_catalog.platform('five').launcher_conf())
 
+    def test_standalone_rv_launcher_matches_current_and_archived_bundles(self):
+        modules = image('five')
+        modules.update({'oscar-six': b'six', 'NotoSans-Regular.ttf': b'font'})
+        catalog = app_catalog.platform('five').launcher_conf()
+        header = app_catalog.rv_launcher_header(modules)
+        font = b'grant NotoSans-Regular.ttf grant/oscar-six/file/NotoSans-Regular.ttf\n'
+        self.assertEqual(header, b'unix-instance-only\n' + font)
+        problem = "launcher-grants differs from the catalog's"
+        for grants in (header + catalog, catalog):
+            self.assertNotIn(problem, app_catalog.check('five', modules | {'launcher-grants': grants}))
+        for grants in (b'unix-instance-only\n' + catalog, header + catalog + font.replace(b'oscar-six', b'oscar-chat')):
+            self.assertIn(problem, app_catalog.check('five', modules | {'launcher-grants': grants}))
+
     def test_missing_grant_file(self):
         with granting():
             modules = image('aarch64')
@@ -406,6 +422,24 @@ class Ship(unittest.TestCase):
         self.assertEqual(app_catalog.ship_problems(modules), [])
         self.assertEqual(app_catalog.check('aarch64', modules), [])
 
+
+    def test_a_system_workspace_test_program_keeps_its_recipe(self):
+        # audio-check is user/service-check's, in dross/'s workspace: ship.py must not build it as a desktop package.
+        for arch in ('x86_64', 'aarch64'):
+            table, _ = app_catalog.ship_programs(arch)
+            build, _ = table['audio-check']
+            self.assertIsInstance(build, app_catalog.Recipe)
+            self.assertNotIn('--manifest-path', build.command)
+            self.assertIn('service-check', build.command)
+
+    def test_a_computers_power_key_asks_rather_than_locks(self):
+        # Only a handset (`phone`) locks on the power key; elsewhere a press asks the launcher for the power dialog.
+        import desktop_graph
+        for name in ('aarch64', 'x86-vm'):
+            conf = desktop_graph.init_conf(name, source_sha='a' * 40, fonts='@/f=file/f')
+            self.assertNotIn('%power-key=lock', conf)
+        self.assertNotIn('phone', app_catalog.load()['platforms']['deck']['provides'])
+        self.assertIn('phone', app_catalog.load()['platforms']['phone']['provides'])
 
     def test_graph_keeps_the_kernel_log_once_the_disk_is_ready(self):
         import desktop_graph

@@ -3,10 +3,18 @@ name = "qcom-pmic"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-2.0-only"
-description = "qcom_spmi's control sequences over a PmicControl grant: the bus a PMIC driver process uses"
-
-[workspace]
+description = "Private client channels and SDM845 SPMI owner"
 
 [dependencies]
-dross-rt = { path = "../rt" }
+dross-rt = { path = "../rt", default-features = false }
 qcom-spmi = { path = "../../../driver/qcom-spmi" }
+
+[features]
+native = ["dross-rt/runtime"]
+
+[[bin]]
+name = "spmid"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false

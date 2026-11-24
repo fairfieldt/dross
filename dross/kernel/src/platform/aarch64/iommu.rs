@@ -17,6 +17,7 @@ pub use smmu::{
     Domain as SmmuDomain, PlatformPowerProfile, UfsScope, register_adreno,
     register_adsp_audio, register_ufs, register_usb, register_wlan,
 };
+pub(crate) use smmu::{BT_GPI_DMA_SID, BT_SE_DMA_SID, verify_bt_dma_blocked};
 const SMMU: u64 = 1 << 63;
 /// The installed Apps/UFS and USB domains by group id, kept for the boot (smmu.rs `kept`): a dropped one could never be
 /// installed again, and the USB and WLAN banks rely on the Apps/UFS one. Each passes from one holder of its power lease to

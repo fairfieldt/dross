@@ -1,0 +1,72 @@
+--- a/providers/implementations/rands/seeding/rand_unix.c
++++ b/providers/implementations/rands/seeding/rand_unix.c
+@@ -15,6 +15,9 @@
+ #include "internal/cryptlib.h"
+ #include <openssl/rand.h>
+ #include <openssl/crypto.h>
++#if defined(__dross__)
++# include <dross/native_vm.h>
++#endif
+ #include "crypto/rand_pool.h"
+ #include "crypto/rand.h"
+ #include "internal/dso.h"
+@@ -331,6 +334,9 @@
+  */
+ static ssize_t syscall_random(void *buf, size_t buflen)
+ {
++#if defined(__dross__)
++    return dross_random_bytes(buf, buflen) == 0 ? (ssize_t)buflen : -1;
++#endif
+     /*
+      * Note: 'buflen' equals the size of the buffer which is used by the
+      * get_entropy() callback of the RAND_DRBG. It is roughly bounded by
+--- a/crypto/uid.c
++++ b/crypto/uid.c
+@@ -10,7 +10,7 @@
+ #include <openssl/crypto.h>
+ #include <openssl/opensslconf.h>
+ 
+-#if defined(OPENSSL_SYS_WIN32) || defined(OPENSSL_SYS_VXWORKS) || defined(OPENSSL_SYS_UEFI) || defined(__wasi__)
++#if defined(OPENSSL_SYS_WIN32) || defined(OPENSSL_SYS_VXWORKS) || defined(OPENSSL_SYS_UEFI) || defined(__wasi__) || defined(__dross__)
+ 
+ int OPENSSL_issetugid(void)
+ {
+--- a/providers/stores.inc
++++ b/providers/stores.inc
+@@ -11,7 +11,9 @@
+ # error Macro STORE undefined
+ #endif
+ 
++#ifndef OPENSSL_NO_STDIO
+ STORE("file", "yes", ossl_file_store_functions)
++#endif
+ #ifndef OPENSSL_NO_WINSTORE
+ STORE("org.openssl.winstore", "yes", ossl_winstore_store_functions)
+ #endif
+--- a/crypto/o_str.c
++++ b/crypto/o_str.c
+@@ -375,7 +375,10 @@
+ 
+ int openssl_strerror_r(int errnum, char *buf, size_t buflen)
+ {
+-#if defined(_MSC_VER) && _MSC_VER >= 1400 && !defined(_WIN32_WCE)
++#if defined(__dross__)
++    // Native strerror returns immutable, thread-safe text.
++    return buf != NULL && buflen != 0 && OPENSSL_strlcpy(buf, strerror(errnum), buflen) < buflen;
++#elif defined(_MSC_VER) && _MSC_VER >= 1400 && !defined(_WIN32_WCE)
+     return !strerror_s(buf, buflen, errnum);
+ #elif defined(_GNU_SOURCE)
+     char *err;
+--- a/crypto/o_dir.c
++++ b/crypto/o_dir.c
+@@ -24,7 +24,9 @@
+ 
+ /* clang-format off */
+ #define LPDIR_H
+-#if defined OPENSSL_SYS_UNIX || defined DJGPP \
++#if defined(__dross__)
++# include "LPdir_dross.c"
++#elif defined OPENSSL_SYS_UNIX || defined DJGPP \
+     || (defined __VMS_VER && __VMS_VER >= 70000000)
+ # include "LPdir_unix.c"
+ #elif defined OPENSSL_SYS_VMS

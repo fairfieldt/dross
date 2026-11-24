@@ -48,7 +48,22 @@ class Model(BaseHTTPRequestHandler):
             prompt = json.dumps(messages[user]["content"]).lower()
             turn = "third" if "reboot" in prompt else "second" if "reopen" in prompt else "first"
             replies = [m for m in messages[user + 1:] if m["role"] == "tool"]
-            outward = {t["function"]["name"] for t in body["tools"] if t["function"]["name"].startswith("webb3__")}
+            tool_names = [t["function"]["name"] for t in body["tools"]]
+            lua = tool_names == ["run_lua"]
+            if lua:
+                # Stint 0.2.0: the MCP tools are Lua functions, listed in run_lua's description.
+                card = body["tools"][0]["function"]["description"]
+                outward = {"webb3__" + n for n in re.findall(r"^webb3\.(\w+)\{", card, re.M)}
+            else:
+                outward = {n for n in tool_names if n.startswith("webb3__")}
+
+            def tool_call(name, args):
+                if lua:
+                    fields = ", ".join(f"{k} = {json.dumps(v)}" for k, v in args.items())
+                    args = {"code": f"print({name.replace('webb3__', 'webb3.', 1)}{{{fields}}})"}
+                    name = "run_lua"
+                return {"tool_calls": [{"index": 0, "id": "call_" + name, "type": "function",
+                                        "function": {"name": name, "arguments": json.dumps(args)}}]}
             if "stand by for handoff" in prompt:
                 delta, reason = {"content": "recipient standing by"}, "stop"
             elif "send the fixture handoff" in prompt or "fixture ping " in prompt:
@@ -74,15 +89,25 @@ class Model(BaseHTTPRequestHandler):
                         if not self.server.delivered.wait(15):
                             raise ValueError("recipient did not receive the delivery note")
                         args = {"deliveryId": self.server.delivery_id}
-                    delta = {"tool_calls": [{"index": 0, "id": "call_" + name, "type": "function",
-                              "function": {"name": name, "arguments": json.dumps(args)}}]}
-                    reason = "tool_calls"
+                    delta, reason = tool_call(name, args), "tool_calls"
             elif not replies:
-                if not any(t["function"]["name"] == "shell" for t in body["tools"]):
-                    raise ValueError("Stint did not advertise the shell tool")
+                tools = tool_names
                 command = "cat seed.txt > proof.txt && cat proof.txt" if turn == "first" else "cat proof.txt"
+                if tools == ["run_lua"]:
+                    # Stint 0.2.0: the one tool is a Lua script. It first checks the native C
+                    # runtime under Lua: a caught error (setjmp/longjmp), string order
+                    # (strcoll) and number reading (localeconv).
+                    code = ('local ok, err = pcall(error, "probe")\n'
+                            'assert(not ok and tostring(err):find("probe", 1, true), "pcall did not catch")\n'
+                            'assert("apple" < "banana" and tonumber("2.5") * 2 == 5, "order or numbers")\n'
+                            f'print(shell({json.dumps(command)}).text)')
+                    name, arguments = "run_lua", {"code": code}
+                elif "shell" in tools:
+                    name, arguments = "shell", {"command": command}
+                else:
+                    raise ValueError("Stint advertised neither run_lua nor shell")
                 call = {"index": 0, "id": "call_" + turn, "type": "function",
-                        "function": {"name": "shell", "arguments": json.dumps({"command": command})}}
+                        "function": {"name": name, "arguments": json.dumps(arguments)}}
                 delta, reason = {"tool_calls": [call]}, "tool_calls"
             else:
                 if self.server.seed not in json.dumps(replies[-1]["content"]):

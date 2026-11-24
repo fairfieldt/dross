@@ -47,6 +47,11 @@ fn take(b: &mut Bootstrap, name: &str) -> Option<OwnedHandle> {
 }
 fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("power bootstrap");
+    #[cfg(target_arch = "x86_64")]
+    if b.value("deck-s3-cycles").is_some() {
+        let _ = sys::close(boot);
+        return powerd::deck::qualify(&b);
+    }
     // Under an init `service` line, a stop request ends this run and init starts the next with the same grants.
     let supervision = dross_rt::service::Service::from(&b);
     let (mut source, source_name): (alloc::boxed::Box<dyn Source>, &str) = if let Some(channel) = b.handle("smc") {
@@ -58,6 +63,11 @@ fn main(boot: Handle) -> i32 {
         none.retire();
         (alloc::boxed::Box::new(none), "no battery state")
     };
+    // The 6T's charge owner, when its image hands powerd both spmid's battery window and the pack gauge.
+    let mut charging = powerd::fajita_charge::from_boot(&b);
+    if charging.is_some() {
+        println!("powerd: native charge owner over spmid and qcom-gauged");
+    }
     let mut service = Service::new();
     // With nothing pending, the loop waits here for a message or its next battery query.
     let wake = sys::notify_create().expect("power wake");
@@ -157,15 +167,28 @@ fn main(boot: Handle) -> i32 {
             None
         }
     };
-    // Power button and lid from the platform owner; a press ends the session
+    // Power button and lid from the platform owner; a press opens the launcher's power dialog, or ends the session
     // through init's `require` on the `session` channel, once.
     let events = b.handle("events");
     let mut session = b.handle("session");
     // The watchdog, told when the session ends, so a session end that hangs still resets the machine.
     let watchdog = b.handle("watchdog");
-    let ending = move || {
+    // The display owners (`session-end`, `session-end/NAME`), told how the session ends as it starts to, so the screen
+    // says so through the drain (bootinfo::splash::Ending: `restart` or `off`).
+    let session_ends: alloc::vec::Vec<Handle> = b.handles.iter()
+        .filter(|(name, _)| name == "session-end" || name.starts_with("session-end/"))
+        .map(|(_, h)| *h)
+        .collect();
+    let ending = |action: powerd::system::Action| {
         if let Some(channel) = watchdog {
             let _ = sys::channel_write(channel, b"ending", &[]);
+        }
+        let message: &[u8] = match action {
+            powerd::system::Action::Restart => b"restart",
+            powerd::system::Action::PowerOff => b"off",
+        };
+        for &channel in &session_ends {
+            let _ = sys::channel_write(channel, message, &[]);
         }
     };
     // unixd's `here`: traffic from another machine (at most once a minute). The watchdog lets a test session nobody
@@ -182,6 +205,21 @@ fn main(boot: Handle) -> i32 {
         .filter(|(name, _)| name == "power-menu" || name.starts_with("power-menu/"))
         .map(|(_, h)| *h)
         .collect();
+    // The launcher's own route also shows the power button's dialog (platform::Prompt): asked with `pwrb`, it answers
+    // `show`, then `poff`, `rest` or `cncl`.
+    let dialog = b.handle("power-menu");
+    let mut prompt = powerd::platform::Prompt::new();
+    // The button ends the session with power-off: no dialog to ask, or it didn't answer in time.
+    let button_ends = |session: &mut Option<Handle>, system: &mut Option<powerd::system::Service>| {
+        if let Some(end) = session.take() {
+            println!("powerd: power button ends the session");
+            if let Some(system) = system {
+                system.choose(powerd::system::Action::PowerOff);
+            }
+            ending(powerd::system::Action::PowerOff);
+            let _ = sys::channel_write(end, b"done", &[]);
+        }
+    };
     let mut participants = Participants(
         b.handles.iter().filter(|(name, _)| name.starts_with("participant/")).map(|(_, h)| *h).collect(),
     );
@@ -250,6 +288,9 @@ fn main(boot: Handle) -> i32 {
     loop {
         // A terminal restart or power-off already handed to the SMC keeps this run (and its custody) to the end.
         if supervision.stop_requested() && !system.as_ref().is_some_and(|s| s.taken()) {
+            if let Some(owner) = &mut charging {
+                owner.quiesce();
+            }
             if suspend.state() == powerd::suspend::State::Suspended {
                 suspend.resume(&mut participants, 4_000_000_000);
             }
@@ -305,7 +346,7 @@ fn main(boot: Handle) -> i32 {
             }
         }
         if let Some(channel) = events {
-            let mut bytes = [0u8; powerd::platform::EVENT_BYTES + 1];
+            let mut bytes = [0u8; powerd::platform::MAX_EVENT_BYTES + 1];
             while let Ok((n, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
                 let Some(event) = powerd::platform::Event::parse(&bytes[..n]) else { continue };
                 println!("powerd: {event:?}");
@@ -340,14 +381,18 @@ fn main(boot: Handle) -> i32 {
                 if core::mem::take(&mut swallow_release) && event == (powerd::platform::Event::PowerButton { pressed: false }) {
                     continue;
                 }
-                if powerd::platform::respond(event) == powerd::platform::Response::EndSession {
-                    if let Some(end) = session.take() {
-                        println!("powerd: power button ends the session");
-                        if let Some(system) = &mut system {
-                            system.choose(powerd::system::Action::PowerOff);
-                        }
-                        ending();
-                        let _ = sys::channel_write(end, b"done", &[]);
+                if powerd::platform::respond(event) == powerd::platform::Response::EndSession && session.is_some() {
+                    use powerd::platform::Step;
+                    match prompt.released(sys::clock(), dialog.is_some()) {
+                        Step::Ask => match dialog.map(|channel| sys::channel_write(channel, powerd::platform::ASK, &[])) {
+                            Some(Ok(())) => println!("powerd: power button; the launcher is asked to show the power dialog"),
+                            _ => {
+                                prompt.ended();
+                                button_ends(&mut session, &mut system);
+                            }
+                        },
+                        Step::PowerOff => button_ends(&mut session, &mut system),
+                        Step::Nothing => {}
                     }
                 }
             }
@@ -355,6 +400,10 @@ fn main(boot: Handle) -> i32 {
         for &channel in &menus {
             let mut bytes = [0u8; 5];
             while let Ok((4, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
+                if Some(channel) == dialog && prompt.heard(&bytes[..4]) {
+                    println!("powerd: the power dialog is {}", if prompt.shown() { "showing" } else { "cancelled" });
+                    continue;
+                }
                 let action = match &bytes[..4] {
                     b"rest" => powerd::system::Action::Restart,
                     b"poff" => powerd::system::Action::PowerOff,
@@ -369,10 +418,11 @@ fn main(boot: Handle) -> i32 {
                     _ => continue,
                 };
                 let Some(system) = &mut system else { continue };
+                prompt.ended();
                 if let Some(end) = session.take() {
                     println!("powerd: {action:?} requested");
                     system.choose(action);
-                    ending();
+                    ending(action);
                     let _ = sys::channel_write(end, b"done", &[]);
                 }
                 // The session is ending (now or already): the requester need not end the run itself.
@@ -380,6 +430,10 @@ fn main(boot: Handle) -> i32 {
             }
         }
         let now = sys::clock();
+        if prompt.due(now) == powerd::platform::Step::PowerOff {
+            println!("powerd: the launcher didn't show the power dialog within {} ms", powerd::platform::ANSWER_NS / 1_000_000);
+            button_ends(&mut session, &mut system);
+        }
         if let Some(channel) = display_settings {
             use powerd::display_idle::settings;
             let mut bytes = [0u8; settings::REQUEST_BYTES + 1];
@@ -473,6 +527,9 @@ fn main(boot: Handle) -> i32 {
                 }
             }
         }
+        if let Some(owner) = &mut charging {
+            owner.poll();
+        }
         if let Some(provider) = &mut provider {
             provider.step(&mut service, sys::clock());
         }
@@ -491,7 +548,9 @@ fn main(boot: Handle) -> i32 {
             && provider.as_ref().is_none_or(|p| p.idle())
             && !source.pending();
         if idle {
-            let _ = sys::notify_wait(wake, query_at.max(sys::after_ms(5)).min(sys::after_ms(1000)));
+            let charge_at = charging.as_ref().map_or(u64::MAX, |o| o.next_ms().saturating_mul(1_000_000));
+            let until = query_at.min(charge_at).max(sys::after_ms(5)).min(sys::after_ms(1000));
+            let _ = sys::notify_wait(wake, prompt.deadline().map_or(until, |deadline| until.min(deadline)));
         } else {
             dross_rt::thread::sleep(Duration::from_millis(5));
         }

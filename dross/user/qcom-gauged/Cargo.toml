@@ -1,0 +1,22 @@
+[package]
+name = "qcom-gauged"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Fajita's TI pack gauge (BQ27411 on GENI I2C SE10) as a read-only user-space service"
+
+# The OnePlus 6T's pack gauge on QUP wrapper 1 serial engine 10: power profile 9 from the kernel, the engine's
+# registers and its two pads; the I2C, the pad sequence and the gauge reads are here. An init `service`.
+[features]
+native = ["dross-rt/runtime"]
+
+[dependencies]
+qcom-geni = { path = "../../../driver/qcom-geni" }
+dross-rt = { path = "../rt", default-features = false }
+
+[[bin]]
+name = "qcom-gauged"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false

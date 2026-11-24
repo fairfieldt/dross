@@ -140,9 +140,83 @@ System calls take handles: per-process integers naming kernel objects, each with
   the IOMMU (creating DMA domains, attaching devices) and the system (ending a run). init narrows them with
   `RESOURCE_SUB` before handing them on.
 
+## Build, install and run
+
+From `dross/` in any checkout, for any target in [platforms.toml](platforms.toml):
+
+```bash
+cargo xtask build TARGET     # builds this checkout's HEAD commit, with every input it needs
+cargo xtask install TARGET   # puts the last build on the machine (a no-op where it boots from RAM)
+cargo xtask run TARGET       # boots it under the machine's gpuq lease and returns once it is ready
+cargo xtask stop TARGET      # normal shutdown
+cargo xtask status           # what each target last built and whether it is running
+```
+
+No other arguments are needed. `build` pushes the commit to the target's builder in platforms.toml (voyage; hallow
+builds on pinkerton, whose Homebrew LLVM cohort the M2 GPU's Mesa needs) and builds it there in that target's
+persistent tree. It builds the browser and its GL provider from this tree, keyed by their
+sources so an unchanged browser is reused. It takes every pinned download from the input store first
+([tools/pinned.py](tools/pinned.py)), so an upstream mirror dropping an old version can't break a build. A file no
+step can build, such as Quake's `pak0.pak`, is pinned by SHA-256 in platforms.toml and kept in that store. `run`
+uses the last build and holds the machine's gpuq lease until `stop`. Builds and sessions are recorded under
+`~/.local/state/dross/platforms/TARGET/`.
+
+Hallow (the M2 MacBook Air) is driven from pinkerton over its development cable. `run hallow` boots the last build
+into RAM through the m1n1 gate and holds it until `stop`, which ends the session and starts the installed image.
+`install hallow` checks the build in RAM, installs it on DROSSBOOT from there and starts it; it stays up with no
+lease held. Hallow's installed stage 1 is still gate v3, which stays at m1n1 whenever pinkerton is attached, so with
+the cable in the installed image starts only through these commands (aarch64/apple/platform_session.py). Both set up
+the controller tools (aarch64/apple/host-setup.py) in the checkout's target/ themselves.
+
+The Mac Pro (`indite`) and the Steam Deck (`deck`) build on voyage and keep an installed image beside their own OS
+(Debian, SteamOS), which installs it. Their firmware, SSH host key and authorized keys, Quake's data, the pi runtime
+and the Deck's boot target are declared inputs in platforms.toml; no build reads a path of voyage's. `install`
+takes a gpuq lease of its own and puts the build there: on indite, DROSS.EFI and a GRUB loader under
+`/var/lib/dross/indite/` (stability/indite_install.py); on the Deck, the EFI image on the microSD card, from SteamOS,
+without creating a boot entry (stability/deck_install.py). `run` boots the installed image once and returns when the
+desktop is ready, which for every target means the log shows a frame, the launcher's list and its first app starting,
+with no failure (stability/desktop_ready.py); indite also waits for trashcan's model to answer. `stop` returns the
+machine to its own OS and releases the lease (stability/mac_installed.py, stability/deck_boot_target.py). A run is
+bounded to 20 hours (`--seconds`).
+
+The virtual machines are targets too: `x86-vm` (q35 under KVM on voyage), `aarch64` (QEMU virt under HVF on pinkerton,
+built there in hallow's tree) and `five-vm` (Five's desktop graph on QEMU virt riscv64, TCG on voyage, never on the
+Mac). `install` does nothing for them: the build is the image. `run` copies the build to the VM's host and boots it
+headless there ([tools/vm_session.py](tools/vm_session.py)), and returns once the launcher has listed exactly the
+catalog's apps and started the terminal, with nothing panicked or without its fonts. It prints how to reach the VM: an
+SSH line (x86-vm and aarch64; five-vm has no network card) and a VNC address with its password, both on the host's
+127.0.0.1 (through an `ssh -L` tunnel for voyage). The VM stays up until `stop`, which ends it as a shell's `reboot`
+would, through powerd (over SSH, or typed into five-vm's terminal); QEMU exits at the reset. Each run boots a fresh
+copy of the build, data disk included, so files saved in a VM go with its session. The host keeps each session's
+records (serial log, READY.json and the screen at readiness, result.json) under its builder root's `runs/`.
+
+If one of these commands can't do something a target needs, fix the command (tools/platform.py, platforms.toml).
+Don't work around it with a script.
+
+### The nightly build check
+
+Every target must build every time. [tools/nightly_builds.py](tools/nightly_builds.py) checks that each night: a
+launchd job on pinkerton (the controller for every builder) moves its own checkout to `forgejo/main`'s head and runs
+`cargo xtask build TARGET` for each target in platforms.toml, one at a time (voyage builds at nice 19 and idle I/O).
+
+```bash
+python3 tools/nightly_builds.py install [--branch main] [--at 01:30]   # the launchd job and its checkout
+python3 tools/nightly_builds.py run [--branch B] [--target T]           # a check now, of this checkout
+python3 tools/nightly_builds.py status                                  # each target's last result
+python3 tools/nightly_builds.py uninstall
+```
+
+Results are in `~/.local/state/dross/nightly/`: `results.jsonl` (target, pass or fail, commit, minutes, log, build
+directory) and `runs/STAMP/` (each target's log, `summary.md`). When a target that passed on its last check fails, the
+check says so in `NOTIFY.md` and as a macOS notification on pinkerton. webb3 takes messages only from an agent's task,
+so the job can't reach the inbox itself: an agent reading `NOTIFY.md` passes it on. Its builds keep their own
+platform state, so `cargo xtask run` still boots your last build; of its own builds, the last two per target keep
+their images and older ones only their logs.
+
 ## Building images
 
-One command builds a platform's image, from `dross/`, with every step it needs:
+`cargo xtask build` runs this for you. One command builds a platform's image, from `dross/`, with every step it
+needs:
 
 ```bash
 cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
@@ -153,8 +227,9 @@ cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
 | `qemu` | x86 QEMU: `DIR/esp`, for `PREBUILT=1 ./run-qemu.sh` after copying it to `target/esp` | `--init-conf FILE` |
 | `indite` | Mac Pro desktop, `DIR/DROSS.EFI`: the whole runtime with the pinned Mesa ([FULL-IMAGES.md](desktop/tools/FULL-IMAGES.md)); `--check` for the GPU checks on both D700s; `--check --bench --quake-data DIR` for the benchmark ([RUN-MANIFEST.md](stability/RUN-MANIFEST.md), Mac Pro benchmark) | `-- ` the arguments of `desktop/tools/build-mac-desktop.py` |
 | `deck` | Steam Deck desktop, `DIR/DROSS.EFI`, with the same pinned Mesa; `--check --quake-data DIR` for the GPU checks and Quake's timedemo (deck/README.md) | `-- ` the arguments of `deck/build-desktop.py` |
-| `five` | HiFive Unmatched desktop: `DIR/kernel.Image`, `DIR/desktop.bundle`; builds Mesa r600 once per tree | `--test` (a seat on the serial console); `-- ` the arguments of `rv64/build-desktop.py`, including `--six-tools DIR` |
-| `aarch64` | AArch64 QEMU virt or OnePlus 6T desktop | `-- ` the arguments of `aarch64/build-desktop.py` |
+| `five` | HiFive Unmatched desktop, the one desktop graph (`rv64/build-graph.py --platform five`): `DIR/kernel.Image`, `DIR/desktop.bundle`; builds Mesa r600 once per tree | `--quake-data DIR`; `-- ` the arguments of `rv64/build-graph.py` |
+| `aarch64` | AArch64 QEMU virt or OnePlus 6T desktop; builds its software Mesa once per tree (`MESA` names another) | `-- ` the arguments of `aarch64/build-desktop.py` |
+| `five-vm` | Five's desktop graph on QEMU virt riscv64 (`rv64/build-graph.py --platform five-vm`): `DIR/kernel.Image`, `DIR/desktop.bundle`, `DIR/data.img`, for `rv64/run-graph.py` on an x86_64 host | `--quake-data DIR` |
 | `x86-vm` | x86 QEMU desktop (`desktop/oscar/platforms/x86-vm.toml`: q35, Intel IOMMU, e1000, NVMe, xHCI, HDA), `DIR/DROSS.EFI` and `DIR/data.img`; run with `desktop/tools/run-x86-vm.py DIR` on an x86_64 host with KVM (`--check SECONDS` waits for the session) | |
 | `hallow` | M2 MacBook Air desktop, `DIR/kernel.Image` and `DIR/desktop.bundle`: always the whole machine and the whole catalog (the GPU, Wi-Fi and Bluetooth, speaker audio, the microphones, the camera, the display service, the browser), with no option to leave a part out; builds Mesa once per tree, fetches the trackpad firmware and the pinned speakersafetyd source once, and builds the speaker safety model (`toolchain/speaker-safety/build-native.py`) | `--quake-data DIR`; `--browser ELF` (default `desktop/browser/target/aarch64/oscar-browser-window`, where `desktop/browser/tools/build.py --arch aarch64` leaves it; every desktop takes it the same way); a missing one stops the build. `--gpu-check` runs `oscar-vkcheck` on the GPU at boot; `--quake-timedemo` makes Quake run `timedemo demo1` when it starts; `-- ` the arguments of `aarch64/apple/desktop.py` (`--hostname NAME` if not hallow, its storage options, `--dcp-settings SETTINGS`, and checks such as `--mic-check [MS]`, `--wifi-check`, `--camera-check`) |
 
@@ -266,8 +341,8 @@ from boot) and sends each line as a UDP datagram to the netconsole port, and `dr
 another machine prints them. `init.conf` starts it before anything else: `start ethd netlog 0000:0c:00.0 --ip
 ADDR --to RECEIVER --to-mac MAC` (macOS drops broadcasts from 0.0.0.0, so give real addresses). On hardware a
 panic, a fatal kernel fault or init.conf's `reboot` resets the machine after 1 s (the FADT reset register), a
-Linux program's `reboot(2)` or `kill(1, SIGTERM)` (BusyBox `reboot`, e.g. over SSH) after 300 ms, each unmounting the disks first, and dross clears the chipset's
-"stay off after power loss" bit, so a machine on a switched outlet can always be power-cycled.
+Linux program's `reboot(2)` or `kill(1, SIGTERM)` (BusyBox `reboot`, e.g. over SSH) after 300 ms, each unmounting the disks first, and pcid clears the C600 LPC bridge's
+"stay off after power loss" bit during PCI startup so the Mac Pro comes back when AC returns.
 
 What init runs comes from `init.conf`: `start PROG ARGS` (a Linux program) and `native PROG ARGS` (a dross
 program) run before the self-test, up to the first `wait`; `channel NAME` makes a channel whose ends go to

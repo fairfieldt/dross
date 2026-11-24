@@ -9,3 +9,6 @@ publish = false
 
 [dependencies]
 audiod = { path = "../../user/audiod" }
+
+[target.'cfg(all(target_arch="aarch64",target_os="linux"))'.dependencies]
+dross-rt = { path = "../../user/rt", default-features = false }

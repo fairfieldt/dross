@@ -127,20 +127,20 @@ impl Pcid {
         println!("pcid: {} released", pci::bdf_string(f.info.bdf));
         Ok(())
     }
-    fn release(&mut self, client: usize) -> (u64, bool) {
-        let (mut released, mut quarantined) = (0, false);
+    fn release(&mut self, client: usize) -> (u32, u32) {
+        let (mut released, mut retained) = (0, 0);
         for i in 0..self.functions.len() {
             if self.functions[i].owner == Some(client) {
                 match self.release_function(i) {
                     Ok(()) => released += 1,
                     Err(error) => {
                         println!("pcid: {} remains quarantined: {error:?}", pci::bdf_string(self.functions[i].info.bdf));
-                        quarantined = true;
+                        retained += 1;
                     }
                 }
             }
         }
-        (released, quarantined)
+        (released, retained)
     }
     fn handle(&mut self, client: usize, r: Request, sent: &[Handle]) -> (Result<u64, Error>, Vec<u8>, Option<Handle>) {
         let close = |sent: &[Handle]| for &h in sent { let _ = sys::close(h); };
@@ -195,8 +195,8 @@ impl Pcid {
                     return (Err(Error::InvalidArgs), Vec::new(), None);
                 }
                 match self.release(client) {
-                    (count, false) => (Ok(op::RELEASED | count), Vec::new(), None),
-                    (_, true) => (Err(Error::Busy), Vec::new(), None),
+                    (count, 0) => (Ok(op::RELEASED | u64::from(count)), Vec::new(), None),
+                    _ => (Err(Error::Busy), Vec::new(), None),
                 }
             }
             op::RELEASE => {
@@ -262,7 +262,19 @@ pub fn main(b: Bootstrap) -> i32 {
             loop {
                 match sys::channel_read(c, &mut buf, &mut hs, 0) {
                     Ok((nb, nh)) => {
-                        let (status, payload, handle) = match Request::decode(&buf[..nb]) {
+                        let request = Request::decode(&buf[..nb]);
+                        if request.is_some_and(|r| r.op == op::RELEASE_FOR_RESTART) {
+                            pcid::restart::reply(&hs[..nh], || {
+                                let (released, retained) = p.release(i);
+                                Ok(if retained == 0 {
+                                    pci::ReleaseAll::Released(released)
+                                } else {
+                                    pci::ReleaseAll::Quarantined(retained)
+                                })
+                            });
+                            continue;
+                        }
+                        let (status, payload, handle) = match request {
                             Some(r) => p.handle(i, r, &hs[..nh]),
                             None => {
                                 for &h in &hs[..nh] { let _ = sys::close(h); }

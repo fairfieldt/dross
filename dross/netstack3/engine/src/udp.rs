@@ -16,6 +16,7 @@ pub(super) struct DatagramSocket {
     read_closed: bool,
     write_closed: bool,
     error: Option<Error>,
+    memberships_v4: usize,
 }
 fn pending_error(e: PendingDatagramSocketError) -> Error {
     match e {
@@ -79,6 +80,7 @@ impl Engine {
             read_closed: false,
             write_closed: false,
             error: None,
+            memberships_v4: 0,
         });
         Ok(id)
     }
@@ -90,6 +92,43 @@ impl Engine {
             CoreUdp::V4(socket) => Ok(socket.clone()),
             CoreUdp::V6(_) => Err(Error::Unsupported),
         }
+    }
+    pub fn udp_reuse_address(&mut self, id: SocketId, reuse: bool) -> Result<(), Error> {
+        let index = self.datagram_index(id)?;
+        match self.datagrams[index].core.clone() {
+            CoreUdp::V4(socket) => self.api().udp::<Ipv4>().set_posix_reuse_addr(&socket, reuse),
+            CoreUdp::V6(socket) => self.api().udp::<Ipv6>().set_posix_reuse_addr(&socket, reuse),
+        }.map_err(|_| Error::Invalid)
+    }
+    /// Bound memberships per socket, with the actual core owning group/device reference counts.
+    pub fn udp_membership_v4(&mut self, id: SocketId, group: [u8; 4], interface: [u8; 4], join: bool) -> Result<(), Error> {
+        use net_types::MulticastAddr;
+        use netstack3_datagram::{MulticastInterfaceSelector, MulticastMembershipInterfaceSelector, SetMulticastMembershipError};
+        let index = self.datagram_index(id)?;
+        let socket = self.ipv4_datagram(id)?;
+        let address = MulticastAddr::new(Ipv4Addr::new(group)).ok_or(Error::Invalid)?;
+        if join && self.datagrams[index].memberships_v4 >= 64 { return Err(Error::NoResources); }
+        let selector = match SpecifiedAddr::new(Ipv4Addr::new(interface)) {
+            Some(address) => {
+                // A physical address is mirrored onto the local-delivery loopback
+                // device. Resolve the public interface address explicitly so the
+                // core does not see two equally valid devices for LocalAddress.
+                let link = (0..self.links()).find(|&link| self.link_state(link).config.address == address.ipv4_bytes())
+                    .ok_or(Error::AddressUnavailable)?;
+                MulticastMembershipInterfaceSelector::Specified(MulticastInterfaceSelector::Interface(self.link_device(link)))
+            },
+            None => MulticastMembershipInterfaceSelector::AnyInterfaceWithRoute,
+        };
+        self.api().udp::<Ipv4>().set_multicast_membership(&socket, address, selector, join)
+            .map_err(|error| match error {
+                SetMulticastMembershipError::NoDeviceAvailable => Error::NoRoute,
+                SetMulticastMembershipError::GroupAlreadyJoined => Error::AddressInUse,
+                SetMulticastMembershipError::GroupNotJoined => Error::Invalid,
+                _ => Error::AddressUnavailable,
+            })?;
+        if join { self.datagrams[index].memberships_v4 += 1; }
+        else { self.datagrams[index].memberships_v4 -= 1; }
+        Ok(())
     }
     pub fn udp_broadcast(&mut self, id: SocketId, set: Option<bool>) -> Result<bool, Error> {
         let socket = self.ipv4_datagram(id)?;

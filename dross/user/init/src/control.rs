@@ -54,15 +54,18 @@ pub fn set_power(channel: Handle) {
     POWER.store(channel.0, Ordering::Relaxed);
 }
 
-/// Serves unixd's connections for as long as there is a machine, on a thread of its own.
+/// Serves an operator's connections while its endpoint is open.
 pub fn start(listen: Handle, system: Handle) {
     match dross_rt::thread::spawn(u64::MAX, move || serve(listen, system)) {
         Ok(thread) => { let _ = sys::close(thread); }
-        Err(error) => println!("initctl: no control thread: {error:?}"),
+        Err(error) => {
+            let _ = sys::close(listen);
+            println!("initctl: no control thread: {error:?}");
+        }
     }
 }
 
-fn serve(listen: Handle, system: Handle) -> ! {
+fn serve(listen: Handle, system: Handle) {
     loop {
         let mut bytes = [0u8; 16];
         let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
@@ -73,8 +76,8 @@ fn serve(listen: Handle, system: Handle) -> ! {
             }
             Ok((_, n)) => for &handle in &handles[..n] { let _ = sys::close(handle); },
             Err(dross_rt::Error::PeerClosed) => {
-                println!("initctl: unixd closed the control channel");
-                loop { let _ = sys::notify_wait(sys::notify_create().expect("initctl park"), dross_rt::FOREVER); }
+                let _ = sys::close(listen);
+                return;
             }
             Err(_) => {}
         }
@@ -157,7 +160,7 @@ fn service_state(state: service::State) -> u8 {
         service::State::Waiting => STATE_WAITING,
         service::State::Running => STATE_RUNNING,
         service::State::Stopping => STATE_STOPPING,
-        service::State::Stopped => STATE_STOPPED,
+        service::State::Stopped | service::State::PciBlocked => STATE_STOPPED,
         service::State::Halted => STATE_HALTED,
     }
 }
@@ -266,8 +269,10 @@ fn act(number: usize, op: Op) -> i32 {
                 Op::Kill => service::Order::Kill,
                 _ => service::Order::None,
             };
-            if let Err(service::State::Halted) = service::order(id, order) {
-                return STATUS_HALTED;
+            match service::order(id, order) {
+                Err(service::State::Halted) => return STATUS_HALTED,
+                Err(service::State::PciBlocked) => return STATUS_FAILED,
+                _ => {}
             }
             let deadline = sys::after_ms(before.stop_ms + SERVICE_MARGIN_MS);
             let wait = sys::notify_create().expect("initctl wait");
@@ -279,7 +284,11 @@ fn act(number: usize, op: Op) -> i32 {
                     _ => s.state == service::State::Running,
                 });
                 if done { break 0; }
-                if now.as_ref().is_some_and(|s| s.state == service::State::Halted) { break STATUS_HALTED; }
+                match now.map(|s| s.state) {
+                    Some(service::State::Halted) => break STATUS_HALTED,
+                    Some(service::State::PciBlocked) => break STATUS_FAILED,
+                    _ => {}
+                }
                 if sys::clock() >= deadline { break STATUS_TIMED_OUT; }
                 let _ = sys::notify_wait(wait, sys::after_ms(50));
             };
@@ -298,9 +307,9 @@ fn reset(system: Handle, power_off: bool) -> ! {
     use powerd::restart::{Reply, Request, Status, REPLY_BYTES};
     let what = if power_off { "power-off" } else { "restart" };
     println!("initctl: forced {what}; not waiting for the session's end");
-    match sys::system_prepare_exit(system) {
-        Ok(()) => println!("initctl: disks finished"),
-        Err(error) => println!("initctl: disks did not finish ({error:?}); going on"),
+    let finished = crate::finish_disks("before the forced power action");
+    if !finished {
+        println!("initctl: forcing {what} with incomplete storage drain");
     }
     let channel = Handle(POWER.load(Ordering::Relaxed));
     if channel.0 == 0 {
@@ -325,8 +334,8 @@ fn reset(system: Handle, power_off: bool) -> ! {
     if !power_off {
         let _ = sys::raw(dross_abi::sys::SYSTEM_RESET, [system.0 as u64, 0, 0, 0, 0, 0]);
         println!("initctl: the kernel did not reset; its exit follows");
-        sys::system_exit(system, 0)
+        sys::system_exit_now(system, u64::from(!finished))
     }
-    sys::system_power_off(system)
+    sys::system_power_off_now(system)
 }
 

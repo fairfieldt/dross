@@ -7,6 +7,10 @@ Each case boots one driver as a `service` line with a client using it, then from
 stop request). Both times init must have pcid release the run's PCI functions (RELEASE_ALL: bus mastering and
 MSI off and read back, the IOMMU domain freed) before the next run takes the device.
 
+- release: synthetic pcid tests a complete release, handoff, partial quarantine, refused release, stale reply
+           with no receipt, and a closed receipt channel. No PCI devices or writable disks are passed through.
+- irq:   i8042 edges, level SCI acknowledgement, and cross-CPU turnover with the SCI asserted.
+- pci-irq: e1000e MSI replacement, direct disable, and indexed MSI-X custody through the pcid client.
 - nic:   unix-nic (e1000) under netd. One HTTP download runs across both restarts and must arrive intact; a new
          connection works after them.
 - nvme:  nvmed serving fsd's root disk, under a writer appending and syncing (the kill only with --crash-disks,
@@ -25,6 +29,8 @@ MSI off and read back, the IOMMU domain freed) before the next run takes the dev
       --bin fsd --bin nvmed --bin audiod --bin audio-restart-client --bin acpid
   DROSS_BUILD_SHA=service-check cargo build --release --manifest-path user/sdhcid/Cargo.toml --features native \\
       --target x86_64-unknown-none --bin sdhci-qemu-server
+  cargo build --release --target x86_64-unknown-none -p service-check \\
+      --bin pci-restart-fixture --bin irq-check --bin pci-irq-check
 The kernel, init, pcid, usbd and unixd are built by stage-image.py. Logs go to --work.
 """
 import argparse
@@ -223,7 +229,8 @@ def need(text, markers, where):
 def released(text, name, times):
     """pcid released the driver's functions between runs, `times` times, and quarantined none."""
     count = text.count(f'service {name}: pcid released ')
-    if count < times or f'service {name}: pcid keeps a function quarantined' in text:
+    if count < times or any(f'service {name}: {failure}' in text for failure in
+                           ['pcid quarantined', 'PCI release unknown']):
         raise RuntimeError(f'{name}: pcid released {count} times, expected {times}, or kept a function quarantined')
 
 
@@ -232,6 +239,47 @@ RESTART = '''/usr/bin/initctl restart {name} && echo {tag}: restarted
 /usr/bin/initctl kill {name} && echo {tag}: killed
 {after_kill}
 '''
+
+
+def release(work, iommu):
+    modes = ('released', 'handoff', 'quarantined', 'refused', 'stale', 'absent')
+    conf = ''.join(f'service pci-fixture %service={mode} %mode={mode} %stop-ms=1000\n' for mode in modes)
+    conf += 'check /bin/busybox 0 sh /test/release.sh\nsleep 2000\nreboot\n'
+    script = """set -e
+sleep 2
+/usr/bin/initctl restart released
+/usr/bin/initctl restart handoff
+for name in quarantined refused stale absent; do
+    if /usr/bin/initctl restart "$name"; then
+        echo "PCI fixture: unsafe restart of $name"
+        exit 1
+    fi
+    if /usr/bin/initctl start "$name"; then
+        echo "PCI fixture: unsafe start of $name"
+        exit 1
+    fi
+done
+/usr/bin/initctl list
+echo "PCI fixture: blocked starts rejected"
+"""
+    binary = NATIVE / 'pci-restart-fixture'
+    machine = Machine(work, conf, [], iommu, {'pci-fixture': binary, 'pcid': binary},
+                      {'test/release.sh': script.encode()})
+    try:
+        machine.finish(160)
+    finally:
+        machine.close()
+    text = machine.text()
+    need(text, [*(f'PCI fixture: {mode} run 1' for mode in modes), 'PCI fixture: released run 2',
+                'PCI fixture: handoff run 2', 'service handoff: PCI ownership handed off',
+                'service quarantined: pcid quarantined 1 functions', 'service refused: PCI release unknown (Busy)',
+                'service stale: PCI release unknown (TimedOut)', 'service absent: PCI release unknown (PeerClosed)',
+                'PCI fixture: blocked starts rejected'], machine.log)
+    if any(f'service {mode}: start 2' in text for mode in modes[2:]):
+        raise RuntimeError(f'unsafe start after blocked PCI release; see {machine.log}')
+    released(text, 'released', 1)
+    print(f'ok release ({iommu}): complete release and handoff restarted, retained and unknown releases blocked',
+          flush=True)
 
 
 def nic(work, iommu):
@@ -438,15 +486,34 @@ def wired(work, iommu):
         machine.monitor([f'sendkey {k}' for k in 'dross'], .2)
         until('irq-check: SCI bound')
         machine.monitor(['system_powerdown'])
+        until('irq-check: SCI turnover armed')
+        machine.monitor(['system_powerdown'])
         machine.finish(60)
     finally:
         machine.close()
     text = machine.text()
-    need(text, ['scan codes by interrupt', 'irq-check: SCI is level', 'irq-check: ok'], machine.log)
-    print(f'ok irq ({iommu}): the keyboard and the SCI by I/O APIC interrupts; level masked until acked', flush=True)
+    need(text, ['scan codes by interrupt', 'irq-check: SCI is level',
+                'asserted SCI transferred from CPU 0 to CPU 1; old pending bit drained once', 'irq-check: ok'], machine.log)
+    print(f'ok irq ({iommu}): keyboard and level SCI; asserted SCI handed from CPU 0 to CPU 1', flush=True)
 
 
-CASES = {'nic': nic, 'irq': wired, 'nvme': lambda w, i: disk(w, i, 'nvme'), 'usb': lambda w, i: disk(w, i, 'usb'),
+def pci_irq(work, iommu):
+    conf = 'native-check pci-irq-check 0\nsleep 2000\nreboot\n'
+    machine = Machine(work, conf, ['-nic', 'none', '-device', 'e1000e'], iommu,
+                      {'pci-irq-check': NATIVE / 'pci-irq-check'})
+    try:
+        machine.finish(60)
+    finally:
+        machine.close()
+    need(machine.text(), ['replaced enabled MSI; next link event reached the new route',
+                          'direct disable read back off; both notifications quiet',
+                          'indexed MSI-X preserved live siblings and kept previous lease entries masked',
+                          'driver adapter retired indexed events and recovered plain MSI after partial setup'], machine.log)
+    print(f'ok pci-irq ({iommu}): MSI replacement, indexed MSI-X custody and driver adapter recovery', flush=True)
+
+
+CASES = {'release': release, 'nic': nic, 'irq': wired, 'pci-irq': pci_irq,
+         'nvme': lambda w, i: disk(w, i, 'nvme'), 'usb': lambda w, i: disk(w, i, 'usb'),
          'sd': lambda w, i: disk(w, i, 'sd'), 'audio': audio, 'acpi': acpi}
 
 

@@ -1,7 +1,7 @@
 //! Directory and file capabilities from a filesystem service. A directory reaches only what is below it: paths are
 //! relative, with no `..`, and none passes through or ends at a symbolic link. A narrowed directory or file can be
 //! handed to another program. Each object has one request/reply reader.
-use super::network::{NetworkError, Rpc};
+use super::rpc::{Rpc, RpcError};
 use super::schema::{PROTOCOL_FILE, PROTOCOL_FILES};
 use crate::deadline::Deadline;
 use crate::owned::{Memory, Message, OwnedHandle};
@@ -117,10 +117,10 @@ pub enum FileError {
     /// More than the caller's limit, or too little memory for it.
     TooLarge,
     /// The service couldn't be asked, or its answer made no sense.
-    Service(NetworkError),
+    Service(RpcError),
 }
-impl From<NetworkError> for FileError {
-    fn from(error: NetworkError) -> Self {
+impl From<RpcError> for FileError {
+    fn from(error: RpcError) -> Self {
         Self::Service(error)
     }
 }
@@ -155,6 +155,15 @@ pub struct Entry {
     pub name: String,
     pub mode: u32,
     pub size: u64,
+    pub inode: u64,
+}
+
+/// Current capacity of the mounted volume containing a delegated path.
+/// Free space is shared by the volume's writers, not reserved for this caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
 }
 
 /// The result after a reply's status, and what it attached.
@@ -198,10 +207,10 @@ impl core::fmt::Debug for Again {
 }
 
 /// Whether a call failed because the service's run has gone, so the directory can connect again.
-fn lost(error: &NetworkError) -> bool {
+fn lost(error: &RpcError) -> bool {
     match error {
-        NetworkError::NotSent(e) | NetworkError::OutcomeUnknown(e) => crate::reconnect::lost(*e),
-        NetworkError::Retired => true,
+        RpcError::NotSent(e) | RpcError::OutcomeUnknown(e) => crate::reconnect::lost(*e),
+        RpcError::Retired => true,
         _ => false,
     }
 }
@@ -248,7 +257,7 @@ impl Directory {
     ) -> Result<(Vec<u8>, Option<OwnedHandle>), FileError> {
         match self.rpc.call(ordinal, parts, None, deadline) {
             Err(error) if self.again.is_some() && lost(&error) => {
-                let unsent = matches!(error, NetworkError::NotSent(_) | NetworkError::Retired);
+                let unsent = matches!(error, RpcError::NotSent(_) | RpcError::Retired);
                 let reached = self.again.as_mut().unwrap().0.connect().map_err(|_| FileError::Service(error))?;
                 crate::sys::log("files: connected again to a new run of the service");
                 self.rpc = Rpc::new(reached.endpoint, PROTOCOL_FILES)?;
@@ -322,6 +331,7 @@ impl Directory {
                 name: String::from_utf8_lossy(name).into_owned(),
                 mode,
                 size,
+                inode: u64::from_le_bytes(row[28..36].try_into().unwrap()),
             });
             at += 40 + name_length + target_length;
         }
@@ -334,6 +344,15 @@ impl Directory {
                 .call(directory_ops::INFO, &[path.as_bytes()], deadline)?
                 .0,
         )
+    }
+
+    pub fn space(&mut self, path: &str, deadline: Deadline) -> Result<Space, FileError> {
+        let (bytes, handle) = self.call(super::schema::FILES_SPACE, &[path.as_bytes()], deadline)?;
+        if bytes.len() != 16 || handle.is_some() { return Err(FileError::Failed); }
+        let total_bytes = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let free_bytes = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        if free_bytes > total_bytes { return Err(FileError::Failed); }
+        Ok(Space { total_bytes, free_bytes })
     }
 
     pub fn read_link(&mut self, path: &str, deadline: Deadline) -> Result<Vec<u8>, FileError> {
@@ -356,6 +375,14 @@ impl Directory {
             deadline,
         )
         .map(|_| ())
+    }
+
+    /// Creates with these permission bits atomically, relative to this grant.
+    /// The caller applies its process creation mask before making the request.
+    pub fn create_directory_with_permissions(&mut self, path: &str, permissions: u32, deadline: Deadline) -> Result<(), FileError> {
+        if permissions & !0o777 != 0 { return Err(FileError::Invalid); }
+        self.call(super::schema::FILES_CREATE_DIRECTORY_MODE,
+            &[&permissions.to_le_bytes(), path.as_bytes()], deadline).map(|_| ())
     }
 
     /// Removes a file or an empty directory.
@@ -718,6 +745,27 @@ impl File {
             &[&offset.to_le_bytes(), &count.to_le_bytes()],
             deadline,
         )
+    }
+
+    /// Fills `out` from `offset`, using one deadline across the whole read.
+    /// EOF before the requested count or a reply larger than requested is an error.
+    pub fn read_exact_at(
+        &mut self,
+        mut offset: u64,
+        mut out: &mut [u8],
+        deadline: Deadline,
+    ) -> Result<(), FileError> {
+        while !out.is_empty() {
+            let count = out.len().min(MAX_TRANSFER);
+            let piece = self.read(offset, count, deadline)?;
+            if piece.is_empty() || piece.len() > count {
+                return Err(FileError::Failed);
+            }
+            out[..piece.len()].copy_from_slice(&piece);
+            offset = offset.checked_add(piece.len() as u64).ok_or(FileError::Invalid)?;
+            out = &mut out[piece.len()..];
+        }
+        Ok(())
     }
 
     /// The whole file, which must be no more than `maximum` bytes.

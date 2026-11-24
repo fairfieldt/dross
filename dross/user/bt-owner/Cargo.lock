@@ -19,6 +19,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hfp"
+version = "0.1.0"
+dependencies = [
+ "bt-host",
+]
+
+[[package]]
 name = "linked_list_allocator"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -49,6 +56,7 @@ name = "phone-bt-owner"
 version = "0.1.0"
 dependencies = [
  "bt-host",
+ "hfp",
  "oscar-bluetooth-control",
  "qca-bt",
 ]

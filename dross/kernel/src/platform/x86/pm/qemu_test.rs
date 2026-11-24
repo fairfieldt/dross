@@ -322,7 +322,7 @@ pub fn s3_test(info: &'static BootInfo, acpi: &crate::firmware::Acpi) {
 #[cfg(feature = "pm-platform-test")]
 pub fn platform_test(info: &'static BootInfo, acpi: &crate::firmware::Acpi) {
     use deck_power::rtc::{Rtc, RtcIo};
-    use dross_abi::pm as abi;
+    use dross_abi::pm::x86 as abi;
     struct RtcPorts;
     impl RtcIo for RtcPorts {
         fn nmi_masked(&mut self) -> bool {
@@ -510,6 +510,13 @@ pub fn platform_test(info: &'static BootInfo, acpi: &crate::firmware::Acpi) {
         Err(dross_abi::Error::Busy),
         "active peripheral bus master must reject before parking"
     );
+    let mut refused = request;
+    refused.flags = abi::REPORT_PRE_ENTRY_REFUSAL;
+    for operation in [abi::PREFLIGHT, abi::ENTER] {
+        refused.operation = operation;
+        assert_eq!(pm::system_suspend(refused), Ok(abi::PRE_ENTRY_REFUSED));
+    }
+    crate::println!("pm-platform: opt-in refusal proved before entry");
     unsafe {
         ((edu_cfg + 4) as *mut u16).write_volatile((edu_command | 2) & !4);
     }

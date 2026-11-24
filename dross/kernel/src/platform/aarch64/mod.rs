@@ -13,11 +13,15 @@ mod qcom_mss_io;
 mod qcom_mss_power;
 mod qcom_aop;
 mod qcom_adsp_power;
+#[cfg(feature="enchilada-codec-cutoffcheck")]
+pub(crate) mod qcom_codec_deadline;
 pub(crate) mod qcom_adsp_prepare;
 pub(crate) mod qcom_adsp_start;
 mod qcom_speaker_amp;
+mod qcom_speaker_topology;
 mod qcom_usb_power;
 pub(crate) mod qcom_bt_uart;
+pub(crate) mod qcom_bt_user_uart;
 mod qcom_adsp_irqs;
 mod qcom_mss_assign;
 mod qcom_mss_smem;
@@ -35,6 +39,7 @@ mod qcom_mss_staging;
 pub(crate) mod qcom_secure_firmware;
 pub(crate) mod qcom_wlan;
 mod qcom_gpu_power;
+mod qcom_gauge_power;
 mod qcom_touch_power;
 pub(crate) mod qcom_tlmm_irq;
 mod qcom_watchdog;
@@ -470,9 +475,7 @@ pub mod power {
     pub fn set_restart_reason(reason: u64) -> Result<(), dross_abi::Error> {
         match reason {
             dross_abi::restart::NORMAL => Ok(()),
-            dross_abi::restart::BOOTLOADER if super::qcom_pmic::control_admitted() => {
-                super::qcom_pmic::restart_reason(qcom_spmi::controls::REASON_BOOTLOADER)
-            }
+            dross_abi::restart::BOOTLOADER => super::qcom_pmic::restart_reason(),
             _ => Err(dross_abi::Error::NotSupported),
         }
     }

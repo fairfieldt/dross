@@ -12,6 +12,9 @@ import cohort
 from pack import pack
 
 ROOT = cohort.ROOT
+sys.path.insert(0, str(ROOT / 'desktop/tools'))
+import app_catalog
+
 OUTPUT = ROOT / 'target/rv64-six'
 QEMU = os.environ.get('QEMU_RV64', 'qemu-system-riscv64')
 NATIVE = ROOT / 'desktop/target/riscv64gc-unknown-none-elf/release'
@@ -52,9 +55,11 @@ def bundle(place, helper, with_disk):
     dns.write_text(cohort.DNS_SERVER + '\n')
     marker = place / 'seat-test'
     marker.write_text('The serial console is a seat.\n')
-    modules = {'init': ROOT / 'target/rv64-modules/rv-desktop.elf', 'unixd': stage / 'unixd', 'unix-netd': stage / 'unix-netd', 'serviced': stage / 'serviced',
+    grants = place / 'launcher-grants'
+    modules = {'launcher-grants': grants, 'init': ROOT / 'target/rv64-modules/rv-desktop.elf', 'unixd': stage / 'unixd', 'unix-netd': stage / 'unix-netd', 'serviced': stage / 'serviced',
                'dns-server': dns, 'unix-terminal-bridge': stage / 'unix-terminal-bridge', 'rootfs.tar': stage / 'rootfs.tar',
                'oscar-terminal': NATIVE / 'oscar-terminal', 'oscar-launcher': NATIVE / 'oscar-launcher', 'oscar-six': NATIVE / 'oscar-six', 'seat-test': marker, **fonts}
+    grants.write_bytes(app_catalog.rv_launcher_header(modules))
     if helper:
         modules['six-run'] = LINUX / 'six-run'
     if with_disk:
@@ -137,6 +142,8 @@ class Machine:
                 break
             time.sleep(1)
         rows = rows[:height]
+        if len(rows) != height or any(len(row) != 3 * width for row in rows):
+            raise SystemExit(f'incomplete {name} frame; see {self.place}/uart.log')
         png(self.place / f'{name}.png', width, rows)
         return rows
 

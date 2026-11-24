@@ -402,6 +402,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fajita-charger"
+version = "0.1.0"
+dependencies = [
+ "pmi8998-battery",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1640,6 +1647,7 @@ dependencies = [
  "oscar-text-native",
  "oscar-ui",
  "oscar-ui-native",
+ "png",
 ]
 
 [[package]]
@@ -1977,6 +1985,8 @@ dependencies = [
  "oscar-text-native",
  "oscar-ui",
  "oscar-ui-gallery",
+ "phone-vibrad",
+ "qcom-buttons",
 ]
 
 [[package]]
@@ -2135,6 +2145,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "phone-vibrad"
+version = "0.1.0"
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2228,7 +2242,9 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "fajita-charger",
  "pmi8998-battery",
+ "qcom-pmic",
 ]
 
 [[package]]
@@ -2278,6 +2294,18 @@ dependencies = [
  "dross-abi",
  "dross-rt",
 ]
+
+[[package]]
+name = "qcom-pmic"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "qcom-spmi",
+]
+
+[[package]]
+name = "qcom-spmi"
+version = "0.1.0"
 
 [[package]]
 name = "quote"

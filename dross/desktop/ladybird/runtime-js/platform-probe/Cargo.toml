@@ -1,0 +1,14 @@
+[package]
+name = "ladybird-platform-probe"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[dependencies]
+ladybird-dross-platform = { path = "../platform" }
+dross-c-runtime = { path = "../../../../toolchain/c-runtime" }
+dross-host = { path = "../../../../toolchain/host" }
+dross-rt = { path = "../../../../user/rt", default-features = false }
+getrandom = "=0.4.2"
+[workspace]
+[profile.release]
+panic = "abort"

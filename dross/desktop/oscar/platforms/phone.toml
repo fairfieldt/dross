@@ -19,7 +19,8 @@ launcher = "%max-width={max_width} %max-height={max_height}"
 [base]
 channels = ["channel usbdone", "channel keys", "channel seat", "channel locadmin",
             "channel ethernet", "channel tcp6", "channel diskadmin", "channel diskview", "channel modemstorage",
-            "channel bootslotview", "channel bootgood", "channel vibadmin", "channel modemfiles", "channel poweradmin"]
+            "channel bootslotview", "channel bootgood", "channel vibadmin", "channel modemfiles", "channel poweradmin",
+            "channel spmi-keys", "channel spmi-vibra", "channel spmi-battery"]
 # GPS finds location/control, which modemd registers and serves. ufsd registers the storage services: fsd's view
 # reaches the disk, phone-modemd's the modem partition (read-only) and the NV snapshot, and a root shell's the GPT survey
 # (`ufs-survey`, through unixd's /dev/storage-survey). phone-vibrad serves vibration/control.
@@ -28,6 +29,7 @@ broker = "@poweradmin=admin/power @locadmin=admin/location @diskadmin=admin/stor
 rules = "location/control:location vibration/control:vibration power:power"
 tray-rules = "power:power"
 drivers = [
+    "{spmi_owner}",
     # The one owner of UFS (user/ufsd/src/phone.rs), before the console: it installs the Apps/UFS domain first thing,
     # and the USB bank goes beside it. It serves the disk, the modem partition and the GPT survey, and marks the
     # bootloader's slot (and no other) successful when boot-slots asks. An init service: a stop, a crash or a
@@ -55,7 +57,7 @@ session = "%offset=$display-offset %scale=3"
 # SSH over the cable's IPv6 link-local address.
 late = ["native tcp6-relay @tcp6=network %port=22"]
 after-session = [
-    "service powerd {battery} @poweradmin=services/broker-admin",
+    "service powerd @spmi-battery=spmi-battery @poweradmin=services/broker-admin",
     # The touchscreen's driver writes its frames to the seat itself (as hallow's apple-mtp does), after the screen is up.
     # An init service: ship.py --restart qcom-touchd replaces it on the running phone, and init starts it again if it
     # exits; each run takes the same power lease, registers, interrupt and pins and starts the sensor from reset. It
@@ -65,10 +67,10 @@ after-session = [
     # The kernel, or a probe's USB session, keeps the boot alive: the key worker takes no watchdog steps. It is an
     # init service (DRIVER-RESTART.md): ship.py --restart phone-buttonsd replaces it on the running phone, and init
     # starts it again if it exits.
-    "service phone-buttonsd @keys=keys {keys} %session-ms={session_ms} %guard-steps=0",
+    "service phone-buttonsd @keys=keys @spmi-keys=spmi-keys {keys} %session-ms={session_ms} %guard-steps=0",
     "native oscar-touch-seat @keys=keys @seat=seat",
     # The vibration motor, for whoever asks; it never vibrates on its own.
-    "service phone-vibrad @vibadmin=services @resource/qcom-vibra-control=resource/qcom-vibra-control",
+    "service phone-vibrad @vibadmin=services @spmi-vibra=spmi-vibra",
     # The boot is good: the shell is up and the disk has been waited for (not SSH or the network, which may never
     # come). boot-slots then has ufsd mark the slot successful.
     "send bootgood good",
@@ -77,10 +79,15 @@ end = ["{end}"]
 
 # Bluetooth's owner (user/phone-btd): off until something asks for power. An init service, like the key worker.
 [features.bluetooth]
-channels = ["channel btadmin", "channel btdone"]
-broker = "@btadmin=admin/bluetooth"
+channels = ["channel btadmin", "channel btdone", "channel btstore"]
+# fsd's private Bluetooth root, only in an image that carries the owner: nothing else on the phone
+# reads it, and an image without Bluetooth has neither the store nor the service.
+fsd = "%bluetooth-root=/bluetooth"
+# The owner's own view of fsd's private Bluetooth store (`%bluetooth-root`, [base] fsd), and no other: the link keys
+# of the headset this phone pairs with live there, and nothing else on the phone can read them.
+broker = "@btadmin=admin/bluetooth @btstore=view/btstore %rules/btstore=bluetooth:files"
 rules = "bluetooth/control:bluetooth"
-drivers = ["service btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes={bt_patch_bytes} %bt-nvm-bytes={bt_nvm_bytes} %session-ms={session_ms}"]
+drivers = ["service btd @btadmin=services @btdone=done @btstore=store @resource/qcom-bt-power=resource/qcom-bt-power @resource/qcom-bt-uart=resource/qcom-bt-uart @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes={bt_patch_bytes} %bt-nvm-bytes={bt_nvm_bytes} %session-ms={session_ms}"]
 
 # Wi-Fi: qcom-wland brings WLAN to mission mode over WLFW, a client of modemd's QRTR endpoint (`wlanqrtr`; modemd now
 # starts the modem at boot), with WLAN's rails and MSA assignment on its kernel resource and the image's board data;
@@ -116,6 +123,27 @@ channels = ["channel soaknet", "channel soakresolver"]
 services = ["native tls-download-check @soaknet=network @soakresolver=resolver @module/tls-roots.pem=ca %epoch=$boot-epoch %host=proof.ovh.net %path=/files/100Mb.dat %bytes=104857600 %rounds=0 %start=60"]
 netd = "@soaknet=native/network @soakresolver=native/resolver"
 
+# Charging on the OnePlus 6T only (shell_image.py enables it for fajita): qcom-gauged reads the TI pack gauge on SE10
+# (kernel qcom_gauge_power.rs: power profile 9, SE10's registers, the two bus pads) and answers powerd, whose charge
+# owner pairs it with the PMIC over spmid's battery endpoint (dross/phone/plans/battery-charging.md). An init service:
+# a stop, a crash or a shipped build restarts it, and the power lease passes to the next run with the grant.
+# The 6T's charging (user/powerd/src/fajita_charge.rs): qcom-gauged serves the TI pack gauge, and powerd charges over
+# it and spmid's battery window. powerd is stopped before every restart and power-off (%end-stop) so it can put the
+# charge watchdog back first: left armed it would bite during the restart and disable charging until a cable reconnect.
+[features.charging]
+channels = ["channel pack-gauge"]
+drivers = ["service qcom-gauged {gauge} @pack-gauge=pack-gauge"]
+add = { powerd = "@pack-gauge=pack-gauge %end-stop=1 %stop-ms=10000" }
+
 [features.browser]
 # No GPU for programs here: the Servo browser renders on the CPU.
 launcher = "%gpu-software=1"
+
+# The operator's RAM image adds a private observer to the existing input
+# worker and a view of the bounded haptics service.
+[features.hardware-check]
+channels = ["channel qualification-window", "channel qualification-events", "channel qualification-vibration"]
+broker = "@qualification-vibration=view/qualification-vibration %rules/qualification-vibration=vibration/control:vibration"
+session = "@qualification-window=client/phone-check"
+add = { phone-buttonsd = "@qualification-events=qualification-events" }
+after-session = ["native oscar-phone-check @qualification-window=window @qualification-events=buttons @qualification-vibration=vibration @module/NotoSans-Regular.ttf=file/NotoSans-Regular.ttf"]

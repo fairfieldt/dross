@@ -47,7 +47,7 @@ shim=out.parent/(out.name+'-platform');(shim/'src').mkdir(parents=True,exist_ok=
 (shim/'Cargo.toml').write_text('[package]\nname="power-platform-shim"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nreal-platform={package="qcom-platform",path='+json.dumps(str(root/'dross/user/qcom-platform'))+'}\n')
 (shim/'src/lib.rs').write_text('#![no_std]\npub use real_platform::*;\n#[path='+json.dumps(str(root/'dross/user/qcom-platform/src/mss.rs'))+'] pub mod mss;\n')
 (out/'Cargo.toml').write_text('[package]\nname="kernel-power-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="=0.1.5"\nreal-abi={package="dross-abi",path='+json.dumps(str(root/'dross/abi'))+'}\nqcom-mss={path='+json.dumps(str(root/'driver/qcom-mss'))+'}\nqcom-audio={path='+json.dumps(str(root/'driver/qcom-audio'))+'}\nqcom-geni={path='+json.dumps(str(root/'driver/qcom-geni'))+'}\nqcom-platform={package="power-platform-shim",path='+json.dumps(str(shim))+'}\n[lib]\npath="lib.rs"\n')
-for name in ['qcom_power','qcom_custody','qcom_mss_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_usb_power','qcom_bt_uart','qcom_touch_power']:
+for name in ['qcom_power','qcom_custody','qcom_mss_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_usb_power','qcom_bt_uart','qcom_bt_user_uart','qcom_touch_power','qcom_gauge_power']:
  path=a.power_source if name=='qcom_power' else platform/(name+'.rs')
  s=path.read_text()
  if name=='qcom_aop':
@@ -60,15 +60,44 @@ for name in ['qcom_power','qcom_custody','qcom_mss_power','qcom_mss_io','qcom_ao
 source=r'''#![allow(dead_code)]
 extern crate alloc;
 extern crate self as dross_abi;
-pub use real_abi::Error;
+pub use real_abi::{Error,bt_uart,vm};
 use std::{collections::BTreeMap,sync::{Mutex,OnceLock}};
 #[macro_export]macro_rules! println{($($a:tt)*)=>{std::println!($($a)*)}}
-pub mod memory{use super::*;pub struct Memory(pub Vec<u8>);impl Memory{pub fn size(&self)->u64{self.0.len()as u64}pub fn read(&self,o:u64,b:&mut[u8])->Result<(),Error>{b.copy_from_slice(&self.0[o as usize..o as usize+b.len()]);Ok(())}}}
-pub mod process{pub struct Process;impl Process{pub fn is_dying(&self)->bool{crate::model().lock().unwrap().dying.contains(&(self as *const Process as usize))}}}
-pub mod resource{#[derive(PartialEq)]pub enum Kind{PlatformPower,Other}pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
+pub mod memory{use super::*;pub struct Memory(pub Vec<u8>);impl Memory{pub fn device(base:u64, len:u64)->Self{Self([base.to_le_bytes(),len.to_le_bytes()].concat())}pub fn size(&self)->u64{self.0.len()as u64}pub fn read(&self,o:u64,b:&mut[u8])->Result<(),Error>{b.copy_from_slice(&self.0[o as usize..o as usize+b.len()]);Ok(())}}}
+pub mod process {
+ use super::*;
+ #[derive(Default)]pub struct Process{pub aspace:Space}
+ #[derive(Default)]pub struct Space;
+ impl Space {
+  pub fn map_restricted(&self, mem:std::sync::Arc<memory::Memory>, offset:u64, len:u64, addr:u64, flags:u64, max:u64, rights:u32)->Result<u64,Error>{
+   assert_eq!((offset,addr,max,rights),(0,0,flags,0));
+   assert_eq!(u64::from_le_bytes(mem.0[8..16].try_into().unwrap()),len);
+   let base=u64::from_le_bytes(mem.0[..8].try_into().unwrap());
+   model().lock().unwrap().maps.push((base,len,flags));
+   Ok(base+0x100000000)
+  }
+ }
+ impl Process{pub fn is_dying(&self)->bool{crate::model().lock().unwrap().dying.contains(&(self as *const Process as usize))}}}
+pub mod resource{#[derive(PartialEq)]pub enum Kind{PlatformPower,BtUart,Irq,Other}pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
+pub mod object {
+ use std::sync::Arc;
+ use crate::resource::Resource;
+ pub enum Object{Resource(Arc<Resource>)}
+ pub struct Entry(pub Object);
+ impl Entry{pub fn new(object:Object)->Self{Self(object)}}
+}
+pub mod irq {pub fn configure(source:u32,edge:bool){assert_eq!((source,edge),(639,false));}}
+pub mod iommu {
+ use crate::{Error,model};
+ pub const BT_SE_DMA_SID:u32=3;
+ pub const BT_GPI_DMA_SID:u32=0x16;
+ pub fn verify_bt_dma_blocked()->Result<(),Error>{
+  if model().lock().unwrap().dma_faulting{Ok(())}else{Err(Error::AccessDenied)}
+ }
+}
 pub mod time{pub fn now_ns()->u64{crate::model().lock().unwrap().time+=1000;crate::model().lock().unwrap().time}pub fn delay_us(us:u64){crate::model().lock().unwrap().time+=us*1000;}}
 pub mod mem{pub fn map_mmio(base:u64,_:u64)->u64{base}pub fn overlaps_ram(_:u64,_:u64)->bool{false}pub fn allocator_overlaps_releasable(_:u64,_:u64)->Result<bool,crate::Error>{Ok(false)}}
-#[derive(Default)]struct Model{words:BTreeMap<u64,u32>,writes:Vec<(u64,u32)>,reads:Vec<u64>,time:u64,fail_arc:bool,rx_stuck:bool,dying:Vec<usize>}
+#[derive(Default)]struct Model{words:BTreeMap<u64,u32>,writes:Vec<(u64,u32)>,reads:Vec<u64>,time:u64,fail_arc:bool,rx_stuck:bool,dying:Vec<usize>,maps:Vec<(u64,u64,u64)>,dma_faulting:bool}
 static MODEL:OnceLock<Mutex<Model>>=OnceLock::new();fn model()->&'static Mutex<Model>{MODEL.get_or_init(||Mutex::new(Model::default()))}
 pub mod io{
  pub fn read32(a:u64)->u32{let mut m=crate::model().lock().unwrap();m.reads.push(a);*m.words.get(&a).unwrap_or(&0)}
@@ -100,7 +129,7 @@ pub mod platform{
  // The tree's interrupt as qcom_touch_power reads it (devices.rs), without the GIC trigger write.
  // The touch attention pin's source number (qcom_tlmm_irq.rs); the cascade itself has its own test (driver/qcom-tlmm).
  pub mod qcom_tlmm_irq{pub const PIN_SOURCE_BASE:u32=0x1_0000;}
- pub mod devices{pub fn interrupt_of(n:&fdt::node::FdtNode<'_,'_>)->Option<u32>{let c=n.property("interrupts")?.value;let w=|at:usize|Some(u32::from_be_bytes(c.get(at..at+4)?.try_into().ok()?));if w(0)?!=0{return None}w(4)?.checked_add(32)}}
+ pub mod devices{pub fn delegate_mmio_window(_:u64,_:u64){}pub fn interrupt_of(n:&fdt::node::FdtNode<'_,'_>)->Option<u32>{let c=n.property("interrupts")?.value;let w=|at:usize|Some(u32::from_be_bytes(c.get(at..at+4)?.try_into().ok()?));if w(0)?!=0{return None}w(4)?.checked_add(32)}}
  pub mod qcom_watchdog_runtime{
   use crate::Error;pub struct Guard;
   unsafe impl super::qcom_power::OperationGuard for Guard{
@@ -126,7 +155,8 @@ proof=(root/'dross/kernel/src/arch/aarch64/paging_mss.rs').read_text().split('//
 proof='use crate::Error;\n'+proof[proof.index('#[derive'):]
 (out/'reservations.rs').write_text(proof)
 source=source.replace('pub mod platform{','pub mod paging{pub mod mss{include!("reservations.rs");}}\npub mod platform{')
-for n in ['qcom_power','qcom_custody','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_mss_power','qcom_usb_power','qcom_bt_uart','qcom_touch_power']:source+='#[path='+json.dumps(str(out/(n+'.rs')))+'] pub mod '+n+';\n'
+source+='#[path='+json.dumps(str(platform/'smmu_model.rs'))+'] mod smmu_model;\n'
+for n in ['qcom_power','qcom_custody','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_mss_power','qcom_usb_power','qcom_bt_uart','qcom_bt_user_uart','qcom_touch_power','qcom_gauge_power']:source+='#[path='+json.dumps(str(out/(n+'.rs')))+'] pub mod '+n+';\n'
 source+=r'''
 #[cfg(test)]mod tests{
  use crate::*;use alloc::sync::Arc;use super::qcom_power as p;use resource::{Kind,Resource};
@@ -170,7 +200,7 @@ fn adsp_database()->Vec<u8> {
     }bytes
 }
  fn adsp_case(){
-  let process=Arc::new(process::Process);let other=Arc::new(process::Process);
+  let process=Arc::new(process::Process::default());let other=Arc::new(process::Process::default());
   let authority=Resource{kind:Kind::PlatformPower,base:p::ADSP,size:1};
   assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());
   let bytes=adsp_database();p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
@@ -268,7 +298,7 @@ fn adsp_database()->Vec<u8> {
  /// identical Bluetooth words are admitted and voted, nothing for L5A.
  fn bt_wifi_case(){
   use qcom_platform::{cmd_db::Database,wlan::WlanPower,bt::BtPower};
-  let process=Arc::new(process::Process);
+  let process=Arc::new(process::Process::default());
   let bytes=bt_database(true);
   {let db=Database::parse(&bytes).unwrap();let wifi=WlanPower::prepare(&db).unwrap();let plan=BtPower::prepare(&db).unwrap();
    assert_eq!(plan.clock(),wifi.commands()[12]);assert_eq!((plan.clock().address,plan.clock().data),(0x40044,1));}
@@ -300,9 +330,77 @@ fn adsp_database()->Vec<u8> {
   assert!(sent[before..].iter().all(|&(a,_)|!(0x40050..0x40060).contains(&a)),"no L5A word from Bluetooth");
   assert!(sent.iter().all(|&(a,v)|a>>16!=4||a&15!=4||v==1),"never an off-vote");
  }
+ fn bt_user_case(){
+  use platform::{qcom_bt_uart as legacy,qcom_bt_user_uart as user};
+  use real_abi::bt_uart::*;
+  let process=Arc::new(process::Process::default());let other=Arc::new(process::Process::default());
+  let authority=Resource{kind:Kind::PlatformPower,base:p::BT,size:1};
+  let bytes=bt_database(false);p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
+  let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();p::register_optional_bt(&tree).unwrap();
+  let mut description=String::new();let mut grants=Vec::new();
+  user::publish(&tree,&mut description,&mut grants);
+  assert_eq!(description,"@resource/qcom-bt-uart\n");assert_eq!(grants.len(),1);
+  let object::Object::Resource(device)=&grants[0].0;
+  assert_eq!((device.base,device.size),(639,1));
+  let irq_root=Resource{kind:Kind::Irq,base:0,size:1020};
+  assert_eq!(user::authorize_irq(&process,&irq_root,IRQ.into()),Err(Error::AccessDenied));
+  assert_eq!(user::authorize_irq(&process,&irq_root,638),Ok(false));
+  assert_eq!(user::authorize_irq(&process,device,IRQ.into()),Err(Error::AccessDenied));
+  hardware();unsafe{p::install_operation_guard_provider(provider)}.unwrap();
+  let pending=p::acquire(&process,&authority).unwrap();let lease=pending.lease();pending.complete_after_install().unwrap();
+  let writes=model().lock().unwrap().writes.len();
+  assert_eq!(user::control(&process,device,&lease,MAP_ENGINE),Err(Error::AccessDenied));
+  assert_eq!(user::control(&process,&authority,&lease,BEGIN),Err(Error::WrongType));
+  assert_eq!(user::control(&other,device,&lease,BEGIN),Err(Error::AccessDenied));
+  assert_eq!(user::control(&process,device,&lease,0x117754),Err(Error::InvalidArgs));
+  assert_eq!(user::control(&process,device,&lease,BEGIN),Err(Error::AccessDenied),"DMA proof required");
+  {
+   let mut m=model().lock().unwrap();
+   assert_eq!(m.writes.len(),writes);assert!(m.maps.is_empty());
+   m.dma_faulting=true;
+   m.words.extend([(0x898068,0x0202),(0x898e24,0x2020_0000),(0x898e28,0x2020_0000)]);
+  }
+  assert_eq!(user::control(&process,device,&lease,BEGIN),Ok(0));
+  assert_eq!(legacy::attach(&process,&lease),Err(Error::Busy));
+  assert_eq!(user::authorize_irq(&process,device,IRQ.into()),Ok(true));
+  for wrong in [607,638,640,48]{assert_eq!(user::authorize_irq(&process,device,wrong),Err(Error::AccessDenied));}
+  assert_eq!(user::authorize_irq(&other,device,IRQ.into()),Err(Error::AccessDenied));
+  for op in [MAP_ENGINE,MAP_PINS,MAP_WRAPPER]{assert!(user::control(&process,device,&lease,op).is_ok());}
+  for base in [0x898000,0x352d000,0x8c0000,0x117000]{assert!(p::kernel_mmio_owned(base,4096));}
+  {
+   let m=model().lock().unwrap();
+   assert_eq!(m.maps,[(0x898000,4096,vm::READ|vm::WRITE),(0x352d000,16384,vm::READ|vm::WRITE),(0x8c0000,4096,vm::READ)]);
+   assert_eq!(m.writes.len(),writes);
+  }
+  tx_running(true);
+  assert_eq!(user::control(&process,device,&lease,CLOCK_INIT),Err(Error::Busy));
+  tx_running(false);
+  assert_eq!(user::control(&process,device,&lease,CLOCK_INIT),Ok(0));
+  assert_eq!(user::control(&process,device,&lease,CLOCK_RUN),Ok(0));
+  {
+   let m=model().lock().unwrap();
+   assert!(m.writes[writes..].iter().all(|&(reg,_)|(0x117754..=0x117764).contains(&reg)));
+   assert!(m.writes[writes..].contains(&(0x11775c,384)));
+   assert!(m.writes[writes..].contains(&(0x11775c,128)));
+  }
+  model().lock().unwrap().words.insert(0x898e1c,8);
+  assert_eq!(user::control(&process,device,&lease,QUIESCED),Err(Error::Busy));
+  let clean=std::env::var("MSS_CASE").as_deref()==Ok("bt-user-clean");
+  if clean{
+   model().lock().unwrap().words.insert(0x898e1c,0);
+   assert_eq!(user::control(&process,device,&lease,QUIESCED),Ok(0));
+   assert_eq!(user::authorize_irq(&process,device,IRQ.into()),Err(Error::AccessDenied));
+  }
+  let writes=model().lock().unwrap().writes.len();
+  stop(&process);p::process_gone(&process);
+  let pending=p::acquire(&other,&authority).unwrap();let lease=pending.lease();pending.complete_after_install().unwrap();
+  assert_eq!(user::control(&other,device,&lease,BEGIN),if clean{Ok(0)}else{Err(Error::Busy)});
+  assert_eq!(legacy::attach(&other,&lease),Err(Error::Busy));
+  assert_eq!(model().lock().unwrap().writes.len(),writes);
+ }
  fn bt_case(){
   use platform::qcom_bt_uart as bt;
-  let process=Arc::new(process::Process);let other=Arc::new(process::Process);
+  let process=Arc::new(process::Process::default());let other=Arc::new(process::Process::default());
   let authority=Resource{kind:Kind::PlatformPower,base:p::BT,size:1};
   assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));
   let bytes=bt_database(false);p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
@@ -377,7 +475,7 @@ fn adsp_database()->Vec<u8> {
    assert_eq!(bt::attach(&other,&again),Ok(attached));assert_eq!(model().lock().unwrap().writes.len(),at);
    assert!(!engine_read(&model().lock().unwrap()));
    assert_eq!(bt::line(&process,&lease,2),Err(Error::AccessDenied));
-   let third=Arc::new(process::Process);assert!(matches!(p::acquire(&third,&authority),Err(Error::Busy)));
+   let third=Arc::new(process::Process::default());assert!(matches!(p::acquire(&third,&authority),Err(Error::Busy)));
    assert_eq!(bt::line(&other,&again,2),Ok(2));return;
   }
   assert_eq!(bt::line(&other,&lease,2),Err(Error::AccessDenied));
@@ -492,7 +590,7 @@ fn adsp_database()->Vec<u8> {
  // USB device mode: stock-node admission, the lease, the GCC sequence on modeled
  // registers, owner-only windows and SMMU admission. No controller register.
  fn usb_case(){
-  let process=Arc::new(process::Process);let other=Arc::new(process::Process);
+  let process=Arc::new(process::Process::default());let other=Arc::new(process::Process::default());
   let authority=Resource{kind:Kind::PlatformPower,base:p::USB,size:1};
   assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));
   let bytes=usb_database();p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
@@ -536,7 +634,7 @@ fn adsp_database()->Vec<u8> {
    p::require_usb_owner(&other).unwrap();assert!(p::require_usb_owner(&process).is_err());
    assert!(p::authorize_mmio(&other,0x0a600000,0xd000,true).is_ok());assert!(p::authorize_mmio(&process,0x0a600000,0x1000,false).is_err());
    // A third process is refused while the new holder runs.
-   let third=Arc::new(process::Process);assert!(matches!(p::acquire(&third,&authority),Err(Error::Busy)));
+   let third=Arc::new(process::Process::default());assert!(matches!(p::acquire(&third,&authority),Err(Error::Busy)));
    assert!(p::require_usb_owner(&third).is_err());
   }
   if case=="usb-close"{
@@ -547,10 +645,10 @@ fn adsp_database()->Vec<u8> {
    assert_eq!(model().lock().unwrap().writes.len(),count,"a released lease taken again writes nothing");
    p::require_usb_owner(&other).unwrap();
    // Its handle, in the driver's handoff, is authority too: a live holder keeps it, a gone one lets it pass.
-   let third=Arc::new(process::Process);assert_eq!(p::adopt(&third,&passed),Err(Error::Busy));
+   let third=Arc::new(process::Process::default());assert_eq!(p::adopt(&third,&passed),Err(Error::Busy));
    stop(&other);p::process_gone(&other);assert!(p::require_usb_owner(&other).is_err(),"released when its holder has gone");
    p::adopt(&third,&passed).unwrap();p::require_usb_owner(&third).unwrap();
-   assert!(matches!(p::acquire(&Arc::new(process::Process),&authority),Err(Error::Busy)));
+   assert!(matches!(p::acquire(&Arc::new(process::Process::default()),&authority),Err(Error::Busy)));
    assert_eq!(model().lock().unwrap().writes.len(),count);
   }else{drop(handle);}
   drop(lease);
@@ -577,7 +675,7 @@ fn adsp_database()->Vec<u8> {
  }
  fn touch_case(){
   let case=std::env::var("MSS_CASE").unwrap();
-  let process=Arc::new(process::Process);let other=Arc::new(process::Process);
+  let process=Arc::new(process::Process::default());let other=Arc::new(process::Process::default());
   let authority=Resource{kind:Kind::PlatformPower,base:p::TOUCH,size:1};
   assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));
   let bytes=touch_database();p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
@@ -617,7 +715,7 @@ fn adsp_database()->Vec<u8> {
    let next=p::acquire(&other,&authority).unwrap();let taken=next.lease();next.complete_after_install().unwrap();
    assert!(Arc::ptr_eq(&taken,&lease));assert_eq!(model().lock().unwrap().writes.len(),count,"a lease taken over writes nothing");
    assert!(p::authorize_mmio(&other,0xa90000,0x4000,true).is_ok());assert!(p::authorize_mmio(&process,0xa90000,0x4000,false).is_err());
-   let third=Arc::new(process::Process);assert!(matches!(p::acquire(&third,&authority),Err(Error::Busy)));
+   let third=Arc::new(process::Process::default());assert!(matches!(p::acquire(&third,&authority),Err(Error::Busy)));
    // And again after that run: a service restarts as often as it is asked to.
    stop(&other);
    let after=p::acquire(&third,&authority).unwrap();after.complete_after_install().unwrap();
@@ -625,13 +723,62 @@ fn adsp_database()->Vec<u8> {
   }
   drop(lease);
  }
+ /// The 6T pack gauge (profile 9) on the fajita tree with DTBO 21 applied: the SE10 controller votes and nothing else,
+ /// no rail; SE10 maps only for the lease's holder; the lease passes to the next run with no write.
+ fn gauge_case(){
+  let case=std::env::var("MSS_CASE").unwrap();
+  let process=Arc::new(process::Process::default());let other=Arc::new(process::Process::default());
+  let authority=Resource{kind:Kind::PlatformPower,base:p::GAUGE,size:1};
+  assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));
+  let bytes=touch_database();p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
+  let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();
+  if case=="gauge-absent"{
+   // The OnePlus 6's tree: no admitted gauge wiring, nothing registered, nothing written, no lease.
+   assert!(matches!(p::register_optional_gauge(&tree),Err(Error::NotSupported)));
+   assert!(!p::kernel_mmio_owned(0xac0000,0x6000));
+   assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());return;
+  }
+  p::register_optional_gauge(&tree).unwrap();
+  assert!(matches!(p::register_optional_gauge(&tree),Err(Error::Busy)));
+  for(base,bytes)in[(0xac0000,0x6000),(0x118000,4)]{assert!(p::kernel_mmio_owned(base,bytes));}
+  for(base,bytes)in[(0xa88000,0x4000),(0x3937000,0x1000),(0x3938000,0x1000)]{assert!(!p::kernel_mmio_owned(base,bytes));}
+  assert!(model().lock().unwrap().writes.is_empty());hardware();
+  if case=="gauge-not-cxo"{model().lock().unwrap().words.insert(0x118278+0x1c,1<<8);}
+  // The gauge never borrows the probe watchdog either (the model's provider refuses profile 9).
+  unsafe{p::install_operation_guard_provider(provider)}.unwrap();
+  assert!(p::authorize_mmio(&process,0xa88000,0x4000,false).is_err());
+  if case=="gauge-not-cxo"{assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());return;}
+  let pending=p::acquire(&process,&authority).unwrap();let lease=pending.lease();pending.complete_after_install().unwrap();
+  // No VRM command: the gauge is powered by the pack.
+  assert!(rsc_commands().iter().all(|&(a,_)|a>>16!=4),"a rail was voted: {:x?}",rsc_commands());
+  for &(a,v) in &model().lock().unwrap().writes{
+   if (0x179e0000..0x179e4000).contains(&a){continue;}
+   assert!(a==0x152000||a==0x15200c,"write {a:#x}={v:#x} outside GPLL0 and the QUP1/SE10 votes");
+  }
+  assert_eq!(model().lock().unwrap().words.get(&0x15200c).copied().unwrap_or(0)&(1<<20|1<<21|1<<24),1<<20|1<<21|1<<24);
+  assert!(p::authorize_mmio(&process,0xa88000,0x4000,true).is_ok());
+  assert!(p::authorize_mmio(&other,0xa88000,0x4000,false).is_err());
+  let count=model().lock().unwrap().writes.len();
+  let again=p::acquire(&process,&authority).unwrap();again.complete_after_install().unwrap();
+  assert_eq!(model().lock().unwrap().writes.len(),count,"a second acquire by the holder writes nothing");
+  assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));
+  if case=="gauge-restart"{
+   stop(&process);
+   let next=p::acquire(&other,&authority).unwrap();let taken=next.lease();next.complete_after_install().unwrap();
+   assert!(Arc::ptr_eq(&taken,&lease));assert_eq!(model().lock().unwrap().writes.len(),count,"a lease taken over writes nothing");
+   assert!(p::authorize_mmio(&other,0xa88000,0x4000,true).is_ok());assert!(p::authorize_mmio(&process,0xa88000,0x4000,false).is_err());
+  }
+  drop(lease);
+ }
  #[test]fn actual_typed_mss_lease_owner_publication_and_stage_boundaries(){
+  if std::env::var("MSS_CASE").unwrap_or_default().starts_with("gauge"){gauge_case();return;}
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("usb"){usb_case();return;}
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("touch"){touch_case();return;}
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("adsp"){adsp_case();return;}
   if matches!(std::env::var("MSS_CASE").as_deref(),Ok("bt-wifi"|"bt-alone")){bt_wifi_case();return;}
+  if std::env::var("MSS_CASE").unwrap_or_default().starts_with("bt-user"){bt_user_case();return;}
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("bt"){bt_case();return;}
-  let process=Arc::new(process::Process);let other=Arc::new(process::Process);let authority=Resource{kind:Kind::PlatformPower,base:p::MSS,size:1};
+  let process=Arc::new(process::Process::default());let other=Arc::new(process::Process::default());let authority=Resource{kind:Kind::PlatformPower,base:p::MSS,size:1};
   // Optional absence cannot consume the provider or mutate any MMIO.
   assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());
   let missing=database(false);p::register(Arc::new(memory::Memory(missing.clone())),missing.len()as u64,false,false).unwrap();
@@ -679,7 +826,7 @@ fn adsp_database()->Vec<u8> {
    stop(&process);p::process_gone(&process);
    assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));
    p::adopt(&other,&handle).unwrap();lease.verify_mss_owner(&other).unwrap();assert!(lease.verify_mss_owner(&process).is_err());
-   let third=Arc::new(process::Process);assert_eq!(p::adopt(&third,&handle),Err(Error::Busy));
+   let third=Arc::new(process::Process::default());assert_eq!(p::adopt(&third,&handle),Err(Error::Busy));
    // With every handle closed nothing can pass it on: the grant still can't.
    drop(handle);assert!(lease.verify_mss_owner(&other).is_err());assert!(matches!(p::acquire(&third,&authority),Err(Error::Busy)));
    assert_eq!(model().lock().unwrap().writes.len(),writes);return;
@@ -705,13 +852,19 @@ for case in ['partial-power','abandon','guard-fail','mss-holder-stopped','mss-ha
 if a.overlay_dtb:
  (out/'current.dtb').write_bytes(a.overlay_dtb.read_bytes())
  # The Bluetooth cases need the overlaid tree; without --overlay-dtb they do not run.
- for case in ['bt','bt-clock-off','bt-stopped','bt-wifi','bt-alone','bt-rx-stuck','bt-guard-busy','bt-restart','touch','touch-not-cxo','touch-restart','touch-no-guard']:
+ for case in ['bt-user-clean','bt-user-crash','bt','bt-clock-off','bt-stopped','bt-wifi','bt-alone','bt-rx-stuck','bt-guard-busy','bt-restart','touch','touch-not-cxo','touch-restart','touch-no-guard']:
   print('Scenario:',case,flush=True)
   subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
+ print('Scenario: gauge-absent (OnePlus 6)',flush=True)
+ subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE='gauge-absent'))
  print('Scenario: usb-overlay',flush=True)
  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE='usb-overlay'))
 if a.fajita_overlay_dtb:
  (out/'current.dtb').write_bytes(a.fajita_overlay_dtb.read_bytes())
- print('Scenario: usb-fajita',flush=True)
- subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE='usb-fajita'))
-print(json.dumps(dict(actual_source=str(a.power_source),physical_operations=0,boundaries=['modeled MMIO read/write/peer acknowledgements','modeled finite guard','modeled process identity and readonly snapshot'],actual_modules=['qcom_power','qcom_mss_power','qcom_adsp_power','qcom_aop','qcom_mss_io','qcom_usb_power','qcom_bt_uart','qcom_touch_power','QMP','RSC','ledger','publication']),indent=2))
+ for case in ['usb-fajita','bt-user-clean','bt-user-crash']:
+  print('Scenario:',case,'(fajita)',flush=True)
+  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
+ for case in ['gauge','gauge-not-cxo','gauge-restart']:
+  print('Scenario:',case,'(fajita)',flush=True)
+  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
+print(json.dumps(dict(actual_source=str(a.power_source),physical_operations=0,boundaries=['modeled MMIO read/write/peer acknowledgements','modeled finite guard','modeled process identity and readonly snapshot'],actual_modules=['qcom_power','qcom_mss_power','qcom_adsp_power','qcom_aop','qcom_mss_io','qcom_usb_power','qcom_bt_uart','qcom_bt_user_uart','qcom_touch_power','qcom_gauge_power','QMP','RSC','ledger','publication']),indent=2))

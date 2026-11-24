@@ -17,7 +17,7 @@ drivers = [
     # restarts anyway.
     "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl",
     "require powerready 5000 7265616479",
-    "service vm-display @scanout=scanout",
+    "service vm-display @scanout=scanout @boot-log=boot-log",
     "service nvmed @disk=block @resource/dma-physical=resource/dma-physical %writable=1 %end-stop=1",
     "service usbd @seat=seat @resource/dma-physical=resource/dma-physical",
 ]

@@ -91,8 +91,31 @@ pub struct Observed {
     pub state: Option<u32>,
 }
 
-pub struct Probe {
-    edge: Edge,
+/// A GLINK FIFO, without channel or APR state. On the phone the kernel
+/// fences whole-frame access while the owner runs this protocol in EL0.
+pub trait Fifo<I> {
+    fn rx_capacity(&self) -> Option<usize>;
+    fn available(&mut self, io: &mut I) -> Result<usize>;
+    fn peek(&mut self, io: &mut I, count: usize) -> Result<alloc::vec::Vec<u8>>;
+    fn consume(&mut self, io: &mut I, count: usize) -> Result<()>;
+    fn send(&mut self, io: &mut I, frame: &[u8]) -> Result<()>;
+    fn notify(&mut self, io: &mut I) -> Result<()>;
+    fn kick(&mut self, io: &mut I) -> Result<()>;
+}
+
+impl<I: Shared> Fifo<I> for Edge {
+    fn rx_capacity(&self) -> Option<usize> { self.rx().map(|(_, size)| size) }
+    fn available(&mut self, io: &mut I) -> Result<usize> { self.rx_available(io) }
+    fn peek(&mut self, io: &mut I, count: usize) -> Result<alloc::vec::Vec<u8>> { self.peek(io, 0, count) }
+    fn consume(&mut self, io: &mut I, count: usize) -> Result<()> { self.consume(io, count) }
+    fn send(&mut self, io: &mut I, frame: &[u8]) -> Result<()> { self.write(io, frame) }
+    fn notify(&mut self, io: &mut I) -> Result<()> { self.read_notification(io) }
+    fn kick(&mut self, io: &mut I) -> Result<()> { io.kick() }
+}
+
+pub struct Probe<F = Edge> {
+    fifo: F,
+    #[cfg(feature="lpass-ns")] ns: Option<crate::lpass_ns::Channel>,
     link: Link,
     query: Option<Query>,
     started: u64,
@@ -106,8 +129,21 @@ impl Probe {
         if edge.poisoned() {
             return Err(Error::Poisoned);
         }
+        Self::over_fifo(edge, now_us, deadline_us)
+    }
+    pub fn stage(&self) -> Stage { self.stage_with_capacity(self.fifo.rx().is_some()) }
+    pub fn edge(&self) -> &Edge { &self.fifo }
+    pub fn needs_rx(&self) -> bool { self.fifo.rx().is_none() }
+    pub fn attach_rx(&mut self, offset: usize, bytes: usize) -> Result<()> {
+        self.fifo.attach_rx(offset, bytes)
+    }
+}
+
+impl<F> Probe<F> {
+    pub fn over_fifo(fifo: F, now_us: u64, deadline_us: u64) -> Result<Self> {
         Ok(Self {
-            edge,
+            fifo,
+            #[cfg(feature="lpass-ns")] ns:None,
             link: Link::new(EPOCH, now_us, deadline_us)?,
             query: None,
             started: now_us,
@@ -116,12 +152,24 @@ impl Probe {
             observed: Observed::default(),
         })
     }
-    pub fn edge(&self) -> &Edge {
-        &self.edge
+
+    pub fn observed(&self) -> &Observed { &self.observed }
+    pub fn fifo_mut(&mut self) -> &mut F { &mut self.fifo }
+    #[cfg(feature="lpass-ns")]
+    pub fn discover_slimbus(&mut self) -> Result<()> {
+        if self.observed.rx_frames != 0 || self.ns.is_some() {return Err(Error::Busy)}
+        self.ns=Some(crate::lpass_ns::Channel::new()?);Ok(())
     }
-    pub fn observed(&self) -> &Observed {
-        &self.observed
-    }
+    #[cfg(feature="lpass-ns")]
+    pub fn nameservice(&self)->(Option<u16>,u32,Option<(u32,u32)>){self.ns.as_ref().map(|s|(s.remote(),s.packets,s.server.map(|a|(a.node,a.port)))).unwrap_or_default()}
+    #[cfg(feature="lpass-ns")]
+    pub fn slim_vote(&self,now:u64)->Result<crate::lpass_ns::Vote>{let ns=self.ns.as_ref().ok_or(Error::Invalid)?;ns.time(now)?;ns.vote(0)}
+    #[cfg(feature="lpass-ns")]
+    pub fn advance_slim_vote(&mut self,now:u64)->Result<()>{self.ns.as_mut().ok_or(Error::Invalid)?.advance(0,now)}
+    #[cfg(feature="lpass-ns")]
+    pub fn wcn_vote(&self,now:u64)->Result<crate::lpass_ns::Vote>{let ns=self.ns.as_ref().ok_or(Error::Invalid)?;ns.time(now)?;ns.vote(1)}
+    #[cfg(feature="lpass-ns")]
+    pub fn advance_wcn_vote(&mut self,now:u64)->Result<()>{self.ns.as_mut().ok_or(Error::Invalid)?.advance(1,now)}
     /// Agreed GLINK features once VERSION negotiation finished.
     pub fn features(&self) -> Option<u32> {
         matches!(self.link.endpoint().state(), State::Opening | State::Open).then(|| self.link.endpoint().features())
@@ -140,17 +188,11 @@ impl Probe {
     pub fn foreign_commands(&self) -> u32 {
         self.link.endpoint().foreign_commands()
     }
-    pub fn needs_rx(&self) -> bool {
-        self.edge.rx().is_none()
-    }
-    pub fn attach_rx(&mut self, offset: usize, bytes: usize) -> Result<()> {
-        self.edge.attach_rx(offset, bytes)
-    }
-    pub fn stage(&self) -> Stage {
+    fn stage_with_capacity(&self, has_rx: bool) -> Stage {
         if self.observed.state.is_some() {
             return Stage::Done;
         }
-        if self.edge.rx().is_none() {
+        if !has_rx {
             return Stage::RxFifo;
         }
         match self.link.endpoint().state() {
@@ -172,7 +214,7 @@ impl Probe {
     /// One bounded poll: publish queued frames, read at most 32 commands,
     /// send GET_STATE once the channel allows it, reduce any reply.
     /// `Ok(Some(state))` is the raw AVCS state; every error is final.
-    pub fn step(&mut self, io: &mut impl Shared, now_us: u64) -> Result<Option<u32>> {
+    pub fn step<I>(&mut self, io: &mut I, now_us: u64) -> Result<Option<u32>> where F: Fifo<I> {
         if let Some(state) = self.observed.state {
             return Ok(Some(state));
         }
@@ -253,7 +295,7 @@ impl Probe {
         self.observed.state.is_some() && self.link.can_submit()
     }
     /// Queue one complete APR command and publish what the FIFO takes.
-    pub fn send(&mut self, io: &mut impl Shared, packet: &[u8], now_us: u64) -> Result<()> {
+    pub fn send<I>(&mut self, io: &mut I, packet: &[u8], now_us: u64) -> Result<()> where F: Fifo<I> {
         if !self.can_send() {
             return Err(Error::Busy);
         }
@@ -262,7 +304,7 @@ impl Probe {
     }
     /// One bounded poll after GET_STATE: publish queued frames, read at most
     /// 32 commands, return one received APR packet if any.
-    pub fn poll(&mut self, io: &mut impl Shared, now_us: u64) -> Result<Option<alloc::vec::Vec<u8>>> {
+    pub fn poll<I>(&mut self, io: &mut I, now_us: u64) -> Result<Option<alloc::vec::Vec<u8>>> where F: Fifo<I> {
         if self.observed.state.is_none() {
             return Err(Error::Busy);
         }
@@ -279,10 +321,14 @@ impl Probe {
             Err(e) => Err(e),
         }
     }
-    fn flush(&mut self, io: &mut impl Shared, now: u64) -> Result<()> {
+    fn flush<I>(&mut self, io: &mut I, now: u64) -> Result<()> where F: Fifo<I> {
         for _ in 0..FRAMES_PER_STEP {
+            #[cfg(feature="lpass-ns")]
+            if let Some(ns)=self.ns.as_mut() && let Some(frame)=ns.front(){
+                match self.fifo.send(io,frame){Ok(())=>{ns.published();self.notified=false;self.observed.tx_frames+=1;continue},Err(Error::Busy)=>{if !self.notified {match self.fifo.notify(io){Ok(())=>self.notified=true,Err(Error::Busy)=>{},Err(e)=>return Err(e)}}break},Err(e)=>return Err(e)}
+            }
             let Some((sequence, frame)) = self.link.front() else { break };
-            match self.edge.write(io, frame) {
+            match self.fifo.send(io, frame) {
                 Ok(()) => {
                     self.link.published(sequence, EPOCH, now)?;
                     self.observed.tx_frames += 1;
@@ -290,7 +336,7 @@ impl Probe {
                 }
                 Err(Error::Busy) => {
                     if !self.notified {
-                        match self.edge.read_notification(io) {
+                        match self.fifo.notify(io) {
                             Ok(()) => self.notified = true,
                             Err(Error::Busy) => {}
                             Err(e) => return self.io(Err(e)),
@@ -303,21 +349,21 @@ impl Probe {
         }
         Ok(())
     }
-    fn receive(&mut self, io: &mut impl Shared, now: u64) -> Result<()> {
-        let Some((_, length)) = self.edge.rx() else { return Ok(()) };
+    fn receive<I>(&mut self, io: &mut I, now: u64) -> Result<()> where F: Fifo<I> {
+        let Some(length) = self.fifo.rx_capacity() else { return Ok(()) };
         for _ in 0..FRAMES_PER_STEP {
-            let available = { let r = self.edge.rx_available(io); self.io(r)? };
+            let available = { let r = self.fifo.available(io); self.io(r)? };
             if available < 8 {
                 break;
             }
-            let mut prefix = { let r = self.edge.peek(io, 0, 8); self.io(r)? };
+            let mut prefix = { let r = self.fifo.peek(io, 8); self.io(r)? };
             let header = Header::parse(&prefix).map_err(|_| Error::Malformed)?;
             self.observed.last_header = Some((header.command, header.channel, header.value));
             if matches!(header.command, 9 | 12) {
                 if available < 16 {
                     break;
                 }
-                prefix = { let r = self.edge.peek(io, 0, 16); self.io(r)? };
+                prefix = { let r = self.fifo.peek(io, 16); self.io(r)? };
             }
             let size = match glink::wire_size_with(&prefix, glink::APR_INTENTS_PER_COMMAND) {
                 Ok(n) if n <= length - 8 => n,
@@ -329,13 +375,16 @@ impl Probe {
             if size > available {
                 break;
             }
-            let frame = { let r = self.edge.peek(io, 0, size); self.io(r)? };
+            let frame = { let r = self.fifo.peek(io, size); self.io(r)? };
             self.observe(&frame, header, now);
-            self.link.receive(&frame, EPOCH, now)?;
-            { let r = self.edge.consume(io, size); self.io(r)? };
+            #[cfg(feature="lpass-ns")]
+            let routed = if let Some(ns)=self.ns.as_mut(){ns.time(now)?;ns.accept(&frame,header,self.link.endpoint().remote_id(),now)?}else{false};
+            #[cfg(not(feature="lpass-ns"))] let routed=false;
+            if !routed {self.link.receive(&frame, EPOCH, now)?;}
+            { let r = self.fifo.consume(io, size); self.io(r)? };
             if header.command == 13 {
                 // The remote waits for space in its FIFO: tell it we read.
-                let r = io.kick();
+                let r = self.fifo.kick(io);
                 self.io(r)?;
             }
         }

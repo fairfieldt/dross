@@ -3,7 +3,7 @@
 use super::{
     ProtocolError,
     frame::{Frame, Header, get16, get32, get64},
-    network::{self, Address, Endpoint, NetworkError, Observation, Rpc},
+    network::{self, Address, Endpoint, NetworkError, Observation, NetworkRpc},
     schema::*,
 };
 use crate::{
@@ -396,12 +396,12 @@ impl Answers {
 }
 #[derive(Debug)]
 pub struct Resolver {
-    rpc: Rpc,
+    rpc: NetworkRpc,
 }
 impl Resolver {
     pub fn new(endpoint: OwnedHandle) -> Result<Self, ResolveError> {
         Ok(Self {
-            rpc: Rpc::new(endpoint, PROTOCOL_RESOLVER)?,
+            rpc: NetworkRpc::new(endpoint, PROTOCOL_RESOLVER)?,
         })
     }
     pub fn is_retired(&self) -> bool {
@@ -433,7 +433,7 @@ impl Resolver {
             .call(RESOLVER_LOOKUP, &[&b, name.as_bytes()], None, deadline)?;
         match network::decode_grant_reply(&m.bytes()[32..], m.handle_count(), requested) {
             Ok(network::GrantReply::Granted(_)) => Ok(ResolveQuery {
-                rpc: Rpc::new(
+                rpc: NetworkRpc::new(
                     m.take_handle(0).ok_or(ProtocolError::Malformed)?,
                     PROTOCOL_RESOLVE_QUERY,
                 )?,
@@ -466,13 +466,13 @@ impl Resolver {
 }
 #[derive(Debug)]
 pub struct ResolveQuery {
-    rpc: Rpc,
+    rpc: NetworkRpc,
     kind: QueryType,
 }
 impl ResolveQuery {
     pub fn new(endpoint: OwnedHandle, kind: QueryType) -> Result<Self, ResolveError> {
         Ok(Self {
-            rpc: Rpc::new(endpoint, PROTOCOL_RESOLVE_QUERY)?,
+            rpc: NetworkRpc::new(endpoint, PROTOCOL_RESOLVE_QUERY)?,
             kind,
         })
     }

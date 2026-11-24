@@ -44,8 +44,9 @@ class Capacities(unittest.TestCase):
         lim = checker.limits()
         many = ','.join(f's{i}:power' for i in range(lim['MAX_VIEW_NAMES'] + 1))
         self.assertIn('names', ' '.join(checker.check(f'broker @a=view/a %rules/a={many}\n')))
-        views = ' '.join(f'@v{i}=admin/v{i}' for i in range(lim['MAX_BOOTSTRAP_ENTRIES']))
-        self.assertIn('entries', ' '.join(checker.check(f'broker {views}\n')))
+        views = ' '.join(f'@v{i}=admin/v{i}' for i in range(lim['MAX_BOOTSTRAP_ENTRIES'] - 2))
+        self.assertEqual(checker.check(f'broker {views}\n'), [])
+        self.assertIn('entries', ' '.join(checker.check(f'broker {views} @extra=admin/extra\n')))
 
     def test_handles_per_process(self):
         lim = checker.limits()
@@ -123,6 +124,17 @@ class Capacities(unittest.TestCase):
         self.assertEqual(checker.check(HALLOW.replace(ready, ready + line)), [])
         # Without %unix=1 the arguments are not a Unix program's, and init passes them to no one.
         self.assertEqual(checker.check(HALLOW.replace(ready, line.replace(' %unix=1', '') + ready)), [])
+
+    def test_native_program_directory_can_be_unavailable_at_service_start(self):
+        conf = ('channel init-programs\nchannel fsready\n'
+                'mount disk /disk\n'
+                'broker @init-programs=view/init-programs %rules/init-programs=programs:files\n'
+                'files-directory init-programs programs /oscar /disk/oscar\n'
+                'service fsd @disk=service @fsready=ready %shipped=/oscar/bin/fsd\n'
+                'require fsready 60000 7265616479\n')
+        self.assertEqual(checker.check(conf), [])
+        self.assertIn('move the service line after it', ' '.join(checker.check(
+            conf.replace('service fsd ', 'service fsd %unix=1 '))))
 
     def test_unix_is_a_service_value(self):
         self.assertIn('%unix=1 on a service line only', ' '.join(checker.check('native x %unix=1\n')))

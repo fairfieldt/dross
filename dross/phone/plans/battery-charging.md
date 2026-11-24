@@ -22,6 +22,86 @@ Marks: **verified** = I read it in the named source. **reported** = someone says
 
 ## Status
 
+**Normal charging at the stock rate on main's architecture (2026-11-23, branch `phone/charge-main-2`).** The 6T
+charges as the stock phone does, to full. This replaces the low-pack recovery windows (open only at or below 30 %
+and under 3.8 V, 50-75 mA, five-minute windows) #2250 used to qualify the hardware, and the 500 mA input cap and
+100-500 mA ramp that followed; neither was a hardware or user limit. The PMI8998's own charger does constant
+current, constant voltage, termination, recharge and JEITA from the OEM setup (4.35 V float, hard and soft JEITA on,
+precharge 250 mA), none of which Dross changes. The owner sets the input current limit the source offers and the
+OEM's charge current, and feeds the PMIC's charge watchdog (bite disables charging) after each bark while the paired
+readings are sane; if it stops feeding it, the bite stops charging by itself.
+
+| Piece | Where |
+|---|---|
+| Gauge power and grants | kernel `qcom_gauge_power.rs`: power profile 9 (QUP wrapper 1 clocks and SE10's branch, no rail), `resource/qcom-gauge-se` mapped only under the lease, `hardware/qcom-tlmm-gpio55/56`; admitted only on the stock fajita tree with `oem,use_external_fg`. SMP4 soak 31/35 vs main 33/35 over two rounds (19/20 each in the second), every failure a signature main also shows |
+| TI gauge | `user/qcom-gauged`: pads, standard-mode I2C, BQ27411 identify, four read-only ops (sample, status, capacity, thermometry) on channel `pack-gauge`; never another address, never a gauge write |
+| PMIC writes | spmid's battery client: FCC 0x1061 up to 78 (1950 mA), USBIN_CURRENT_LIMIT_CFG 0x1370 up to 72 (1.8 A), WD_CFG 0x1651 0/1, 0x1653 0x0f/0x83, the 0x1643 pet (write-only); each read back except the pet; CHGR, USBIN and MISC channels mapped writable |
+| Policy | driver/fajita-charger `normal.rs`: input limit, OEM current per region, sanity check, register sequences; `unwind.rs` takes back a charge an earlier run left |
+| Owner | powerd `fajita_charge.rs`; `%end-stop=1` so init stops it before every restart and power-off |
+| Image | `[features.charging]` in platforms/phone.toml, fajita only; `cargo xtask image phone ...` |
+
+The owner:
+
+- starts after 10 s of a clean, plugged baseline with the charge path enabled: watchdog armed (0x83, then timer on),
+  the input limit, then the OEM's charge current;
+- input limit (`normal::icl_for`): what the source offers, only with the limit in register mode and AICL on (so the
+  PMIC backs off a sagging source): a Type-C 1.5 A advertisement or a BC1.2 CDP/DCP gives 1.5 A, Type-C 3.0 A gives
+  DTBO 21's `qcom,usb-icl-ua` 1.8 A, anything else USB 2.0's 500 mA. USB-PD and HVDCP are not negotiated yet. The
+  Mac's port advertises Type-C 1.5 A;
+- charge current (`normal::fcc_for`): the OEM's for the pack's temperature region, R11 `op_check_battery_temp` with
+  DTBO 21: 1625 mA from 12 C (little-cool) to 16 C (pre-normal), 1950 mA from 16 C to 45 C (warm). Both regions'
+  vbatmax is 4.40 V, above the PMIC's 4.35 V float. Below 12 C and from 45 C the OEM lowers the current or the float,
+  which Dross doesn't, so it doesn't charge there; in practice the input limits the current;
+- stops (FCC zero, then the inherited watchdog and input limit back once both gauges show quiet for 2.5 s) on an
+  unplugged cable at once, and otherwise only after 10 bad samples in a row (4 s at its 400 ms poll): one bad sample
+  never stops it. A sample is bad if the gauge is unreachable or not ready, the pack is outside 12-45 C, either
+  voltage is above 4.40 V or they differ by more than 100 mV, either current is above FCC + 150 mA, the TI's
+  one-second average and the PMIC's (averaged over its last five samples) differ by more than 200 mA or a fifth of the
+  current, a charger protection field is set, or the OEM setup has changed. Load bursts dip the PMIC's instantaneous
+  current for a sample or two (641 mA against the TI's 1051 mA at full rate); that never stops it;
+- starts again by itself on a clean baseline after a 30 s rest; a third stop for a fault (anything but the cable, the
+  temperature or the gauge being unreachable) within 30 minutes closes it until the cable is reconnected;
+- keeps the watchdog fed through termination; the PMIC recharges by itself at its threshold (DTBO 21:
+  `qcom,auto-recharge-soc`);
+- on a planned stop (init's, before every restart) zeroes FCC and restores the watchdog once both gauges are quiet,
+  within 6 s, else leaves it armed. A watchdog left armed through a restart bites, and the charger then stays
+  disabled (phase 7) into the next boot until the cable is reconnected; R11 has no software path out of it and Dross
+  doesn't force-enable the charger. The owner never starts on such a charger and says once that it needs a reconnect.
+
+At the stock rate on the Mac's Type-C 1.5 A port (results/charge-2300/ram-9, install-5, long-run-stock-rate.log):
+input 1500 mA, 1.12-1.27 A into the pack (TI and PMIC within 15 mA), stored charge rising about 19-21 mAh a minute.
+The earlier 500 mA measurements (100-500 mA FCC steps, results/charge-2300/ram-6, ram-8-ramp) showed the 500 mA input
+saturating at about 220 mA into the pack, which is why the user saw 40-70 mA once the phone's own load was added.
+
+**The watchdog-bite latch, and how it is now handled (2026-11-23).** Stock never meets it: R11 qpnp-smb2.c:2157-2163
+writes SNARL_BARK_BITE_WD_CFG with BITE_WDOG_DISABLE_CHARGING_CFG in the mask but not the value (a bite never
+disables charging there) and pets on every bark, including once at probe; R11 has no code that clears the latch.
+Dross keeps bite-disables-charging because its owner is the only temperature supervision (the PMIC's own battery
+thermistor reads a fixed 25 C on this board). Three layers:
+
+- **Prevention, planned ends.** powerd is `%end-stop=1`: init stops it before every restart and power-off (Unix
+  `reboot`, `reboot bootloader`, `usb_console.py --restart/--fastboot`, a finite image's `reboot` line). Its stop zeroes
+  FCC and restores the watchdog once the charger itself shows no current for 1 s (FCC zero, post-JEITA status zero,
+  PMIC current not inward); the TI's one-second average lags and once kept a stop past its bound. Seen at 1.2 A:
+  "charging off for the stop ... watchdog restored", powerd stopped in 2.2 s (results/charge-2300/ram-11-guard).
+- **Prevention, everything else.** spmid, in every phone image, watches the battery client once it has armed the
+  watchdog: 3 s of silence, spmid's own stop, or a bootloader reset request, and spmid zeroes FCC and restores the
+  watchdog itself. A watchdog found armed at spmid's start is watched the same way. A crashed powerd is restarted by
+  init within milliseconds; the new run unwinds the charge (FCC zero at once) on the same charger-quiet rule.
+- **Recovery.** Only a reset with no software at all can still leave a bite. powerd, finding the charger disabled with
+  the watchdog clean, tries once per plug-in WDOG_RST (MISC 0x40; named in R11, never used: it did **not** clear the
+  latch on the 6T) and then one USB input suspend and resume (USBIN_CMD_IL bit 0, R11 smblib_set_usb_suspend), which
+  **did**: on the 6T latched by #2265's qualification image, "the bitten charger is enabled again after an input
+  suspend and resume; no reconnect needed", charging at 1.19 A from then (results/charge-2300/ram-10-latch-2). The
+  input is always resumed, also at start if an earlier run died with it suspended; a pack under 3.5 V gets no suspend.
+  Only if both fail does it ask for a reconnect.
+
+Measuring this found one more hazard: a session that rebooted mid-charge left the watchdog armed, it bit during the
+restart, and the charger stayed disabled into the next boot until the cable was replugged (the user did,
+2026-11-23). Since then every planned stop puts the watchdog back first; seen on the phone as "charging off for the
+stop ... watchdog restored", then "powerd stopped for the session's end (4163 ms)".
+
+
 2026-11-12, branch `phone/battery`. Round 1 is read-only PMIC state over SPMI, on both phones, ahead of the
 I2C gauge (stage 2), and covers stage 1's charger decode and stage 3's reads.
 

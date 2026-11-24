@@ -18,7 +18,9 @@ mod platform;
 pub mod qemu_test;
 #[cfg(feature = "pm-platform-test")]
 pub use platform::audit_no_sleep;
-pub use platform::{configure as configure_platform, system_suspend};
+#[cfg(feature = "pm-platform-test")]
+use platform::system_suspend;
+pub use platform::{configure as configure_platform, system_suspend_wire};
 pub use fch::{configuration_mmio_owned, controller_io_owned, owned_bdf as platform_owned_bdf};
 
 const RUNNING: u32 = 0;
@@ -342,7 +344,9 @@ pub fn park_aps(deadline_ns: u64) -> Result<(), Error> {
         }
         paging::serve_shootdown();
         if time::now_ns() >= deadline_ns {
-            abort_park()?;
+            if let Err(error) = abort_park() {
+                platform::fail_stop("AP park timeout rollback", error);
+            }
             return Err(Error::TimedOut);
         }
         time::delay_us(100);
@@ -489,11 +493,11 @@ pub fn probe_mark(code: u8) {
 #[cfg(feature = "pm-probe")]
 pub fn probe_log(args: core::fmt::Arguments) {
     use core::fmt::Write;
-    const STAGES: [&str; 19] = [
+    const STAGES: [&str; 22] = [
         "WindowPause", "TouchPause", "GpuSuspend", "Usb0Suspend", "Usb1Suspend", "PciFreeze",
         "AcpiPrepare", "AcpiArm", "KernelPreflight", "KernelEnter", "PciRestore", "PciThaw",
         "GpuResume", "Usb0Resume", "Usb1Resume", "AcpiAbort", "AcpiWake", "TouchResume",
-        "WindowResume",
+        "WindowResume", "WifiPause", "WifiResume", "PciCancelRestore",
     ];
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     struct Line {
@@ -511,13 +515,14 @@ pub fn probe_log(args: core::fmt::Arguments) {
     let mut line = Line { bytes: [0; 200], len: 0 };
     let _ = line.write_fmt(args);
     let Ok(text) = core::str::from_utf8(&line.bytes[..line.len]) else { return };
-    if text.contains("system-pmcheck: begin") {
+    let coordinator = text.contains("system-pmcheck:") || text.contains("powerd: s3 ");
+    if coordinator && text.contains("begin ") {
         ACTIVE.store(true, Ordering::Relaxed);
     }
     if !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    if text.contains("system-pmcheck:") {
+    if coordinator {
         let stage = STAGES.iter().position(|stage| text.contains(stage));
         let base = if text.contains("completed") { 0xc0 } else { 0x80 };
         probe_mark(stage.map_or(0x7e, |index| base | index as u8));
@@ -618,6 +623,7 @@ unsafe fn restore_arch(c: &Context) {
         c.percpu,
         "PM allocated a different PerCpu"
     );
+    crate::irq::resume_retirements();
 }
 
 /// Restart APs one at a time from retained checkpoints. Keep them stopped at

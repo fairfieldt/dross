@@ -190,6 +190,15 @@ fn main(boot: Handle) -> i32 {
         return 42;
     }
     assert_eq!(nh, 4);
+    #[cfg(target_arch = "aarch64")]
+    {
+        for retired in [145, 146] {
+            assert_eq!(sys::raw(retired, [0; 6]), Err(dross_abi::Error::BadSyscall));
+        }
+        assert_eq!(sys::qcom_key_wait(handles[2]), Err(dross_abi::Error::WrongType));
+        sys::log("rv-smoke: retired PMIC calls and scoped KeyWait refused");
+    }
+
     let physical = handles[2];
     let irq_resource = handles[3];
     let image = handles[0];

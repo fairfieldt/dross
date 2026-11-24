@@ -1,0 +1,13 @@
+[package]
+name = "ladybird-download-probe"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+[workspace]
+[dependencies]
+libgc_rust = { path = "../../target/runtime-js/source/Libraries/LibGC/Rust" }
+ladybird-native-core = { path = "../../gc/platform" }
+dross-c-runtime = { path = "../../../../toolchain/c-runtime" }
+dross-host = { path = "../../../../toolchain/host" }
+[profile.release]
+panic = "abort"

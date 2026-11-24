@@ -124,3 +124,26 @@ The bounded stronger-readback rule follows the stepped
 [TAS2764 speaker volume control](https://github.com/AsahiLinux/linux/blob/6ba0637d1ed9a2e3639dd3fc9eca6cd0483a6434/sound/soc/codecs/tas2764.c#L863)
 and speakersafetyd's
 [floor conversion](https://github.com/AsahiLinux/speakersafetyd/blob/a87e6da5627150edd3ac45c622739c5998ebc3a1/src/helpers.rs#L194).
+
+### Proposed OnePlus 6 voice-command input (not a live endpoint)
+
+Do not grant the launcher the general `capture` endpoint: it can return PCM.
+Instead give the local recognizer a private, single-source session. The user
+selects either the built-in microphone or the paired headset. If the selected
+source is unavailable or disconnects, end the session; never try the other
+source. Pairing and connecting the headset's control channel must not start it.
+
+Before either route is enabled, its owner must verify the previous route is
+fully off, display `Microphone on`, and arm a cutoff that still works if the
+recognizer dies. The phone's built-in PCM requires conversion from 48 to
+16 kHz; the headset route supplies 16 kHz mono. Only the recognizer sees these
+samples, in bounded memory with no file, USB or network sink. Expiry, loss
+of the indicator, disconnect and cancellation all stop the route. Erase PCM,
+verify that DMA, DSP and the selected input are off, and only then release the
+indicator. Failure latches the session closed to further commands.
+
+The launcher's sole input is a fixed command event for the current session,
+not PCM, recognized text or a shell command. A successful recognition may
+open `/dev/open/browser` only after verified shutdown. Today only a file-replay
+adapter exercises this sequence; it does not provide physical cutoff or off
+verification. See the [microphone qualification gates](../../phone/plans/microphones.md).

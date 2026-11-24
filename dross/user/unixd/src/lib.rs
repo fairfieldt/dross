@@ -56,7 +56,11 @@ impl Environment {
 }
 /// Serves one environment. Reply channels are closed after every call, including errors.
 pub fn run(service: Handle, environment: Environment) -> Result<(), Error> {
-    crate::service::run(service, environment)
+    crate::service::run(service, None, environment)
+}
+/// Serve the explicit administration endpoint alongside launch and traps.
+pub fn run_with_admin(service: Handle, admin: Handle, environment: Environment) -> Result<(), Error> {
+    crate::service::run(service, Some(admin), environment)
 }
 #[cfg(test)]
 mod tests {

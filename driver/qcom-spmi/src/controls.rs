@@ -141,15 +141,6 @@ pub fn irq_ppids(profile: Profile) -> &'static [u16] {
     }
 }
 
-/// The profile of a `PmicControl` grant (`dross_abi::pmic::control::PROFILE_*`).
-pub fn profile(number: u64) -> Option<Profile> {
-    match number {
-        1 => Some(Profile::Irq),
-        2 => Some(Profile::Vibra),
-        _ => None,
-    }
-}
-
 pub struct Guard<'a, B> {
     pub arb: &'a mut B,
     pub profile: Profile,
@@ -436,7 +427,7 @@ pub fn vibra_pulse<B: Bus>(arb: &mut B, sample: u8, ms: u32, wait: impl FnOnce(u
 
 // ------------------------------------------------------------------------------------------- a grant's requests
 
-/// One request a `PmicControl` grant's holder makes through the kernel's arbiter (`PMIC_CONTROL`).
+/// One operation at the SPMI owner boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Request {
     /// 1..=8 bytes from `slave`:`address`, every one readable under the profile.

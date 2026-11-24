@@ -130,7 +130,7 @@ impl Backend for Kernel {
         receipt(format_args!("powerd: {action:?} through the kernel"));
         match action {
             Action::Restart => sys::system_reset(self.system, dross_rt::abi::restart::NORMAL).and(Err(Error::NoResources)),
-            Action::PowerOff => sys::system_power_off(self.system),
+            Action::PowerOff => sys::system_power_off_now(self.system),
         }
     }
 }
@@ -216,7 +216,7 @@ impl Service {
         let now = sys::clock();
         if let Some(action) = self.chosen.filter(|_| self.overdue.is_some_and(|at| now >= at)) {
             let request = Request { epoch: now.max(1), deadline: now.saturating_add(1_900_000_000) };
-            receipt(format_args!("powerd: the session end did not finish in 60 s; {action:?} without it"));
+            receipt(format_args!("powerd: session deadline expired; forcing {action:?} with incomplete drain"));
             let status = self.engine.run(&mut self.backend, action, request);
             receipt(format_args!("powerd: {action:?} status={status:?}"));
             return;

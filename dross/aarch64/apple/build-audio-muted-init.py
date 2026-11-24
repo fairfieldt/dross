@@ -13,6 +13,9 @@ from pathlib import Path
 import subprocess
 import sys
 
+import boot_profiles
+from boot_profiles import Profile
+
 ROOT = Path(__file__).resolve().parents[3]
 DROSS = ROOT / 'dross'
 sys.path.insert(0, str(DROSS / 'rv64'))
@@ -42,11 +45,19 @@ AUDIO = {
                      '@hardware/apple-audio-muted-init=cutoff @!hardware/apple-audio-playback=playback '
                      '@speakermodel=model @streamtest=stream0 @audiocontrol=control %cpu=0\n'
                      'native apple-audio-stream-test @streamtest=audio @audiocontrol=control')}
+PROFILES = {
+    'codec': (Profile.JACK,),
+    'transport': (Profile.PLAYBACK,),
+    'lease': (Profile.PLAYBACK,),
+    'model': (Profile.PLAYBACK,),
+    'service': (Profile.PLAYBACK,),
+}
 ACTORS = [('init', 'init'), ('dross-unixd', 'unixd'), ('dross-serviced', 'serviced'),
           ('apple-usbd', 'apple-usbd'), ('apple-pmgr', 'apple-pmgr'), ('apple-watchdog', 'apple-watchdog'),
           ('apple-smc', 'apple-smc'), ('powerd', 'powerd')]
 # RAM root and wired SSH only: no internal or external disk, display, SMC or MTP.
 BASE = """channel sessiondone
+channel watchdogend
 channel smc
 channel smcpower
 channel smcready
@@ -64,10 +75,10 @@ require netready 30000 7265616479
 check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey
 start /usr/sbin/dropbear -F -s -p 192.168.0.206:22 -r /tmp/m2-hostkey
 check /usr/bin/kmsg 0 /tmp/boot.log
-native apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done %base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds
+native apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done @watchdogend=ending %base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds
 native apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base %mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base %sram-size=$apple-smc-sram-size @smc=gpio @smcpower=power @smcready=ready %chip=$apple-smc-chip %board=$apple-smc-board @smcsystem=restart
 require smcready 5000 7265616479
-native powerd @smcpower=smc @powerready=ready @smcsystem=smc-system @powersystem=system
+native powerd @smcpower=smc @powerready=ready @smcsystem=smc-system @powersystem=system @watchdogend=watchdog @unix-power=power-menu/unix
 require powerready 5000 7265616479
 native apple-pmgr @hardware/apple-pmgr=hardware @pmgrready=ready @pmgraudio=audio
 require pmgrready 5000 7265616479
@@ -151,10 +162,16 @@ def main():
     out.mkdir(parents=True)
     run(['python3', '-B', DROSS / 'aarch64/image.py',
          work / 'kernel/aarch64-unknown-none-softfloat/release/dross', out / 'kernel.Image'])
-    assert (out / 'kernel.Image').read_bytes().count((modules / 'init').read_bytes()) == 1
+    image = (out / 'kernel.Image').read_bytes()
+    assert image.count((modules / 'init').read_bytes()) == 1
+    boot_profiles.require_kernel(image)
     base_data(a.base_bundle, modules)
-    (out / 'init.conf').write_text(configuration(a.mode))
-    selected = [(n, modules / n) for n in names + ['unix-netd', *BASE_DATA]] + [('init.conf', out / 'init.conf')]
+    conf = configuration(a.mode)
+    (out / 'init.conf').write_text(conf)
+    profiles = out / boot_profiles.MEMBER
+    profiles.write_bytes(boot_profiles.qualification(conf, PROFILES[a.mode]))
+    selected = [(n, modules / n) for n in names + ['unix-netd', *BASE_DATA]]
+    selected += [('init.conf', out / 'init.conf'), (boot_profiles.MEMBER, profiles)]
     pack(out / 'desktop.bundle', sorted(selected), include_entropy=False)
     head = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
     dirty = bool(subprocess.check_output(['git', '-C', str(ROOT), 'status', '--porcelain'], text=True))

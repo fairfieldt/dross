@@ -114,14 +114,27 @@ class TouchGrants(unittest.TestCase):
                 self.assertTrue(held[writer][0] == 'receiver' or session[0] == 'receiver', (label, writer, held))
 
 
+class Pmic(unittest.TestCase):
+    def test_production_graph_keeps_spmi_mmio_and_irq_with_the_owner(self):
+        roles = {'phone-buttonsd': 'spmi-keys', 'phone-vibrad': 'spmi-vibra', 'powerd': 'spmi-battery'}
+        for label, text in configurations():
+            owner = line(text, 'service spmid ')
+            self.assertEqual(shell_image.spmi.boot_request(text, {'spmid'}), shell_image.spmi.OWNER_REQUEST)
+            for grant in shell_image.spmi.OWNER_GRANTS:
+                self.assertIn(f'@{grant}={grant}', owner, label)
+                self.assertEqual(sum(f'@{grant}=' in row for row in text.splitlines()), 1, label)
+            for service, channel in roles.items():
+                client = line(text, f'service {service} ')
+                self.assertIn(f'@{channel}={channel}', client, label)
+                self.assertIn(f'@{channel}={channel}', owner, label)
+                self.assertEqual(sum(f'@{channel}=' in row for row in text.splitlines()), 2, label)
+            self.assertNotIn('%end-stop=1', owner)
+            self.assertNotIn('resource/qcom-key-wait', text)
+            self.assertNotIn('spmi-keys-irq', text)
+            buttons = line(text, 'service phone-buttonsd ')
+            for grant in shell_image.KEYS:
+                self.assertIn(f'@{grant}={grant}', buttons, label)
+
+
 if __name__ == '__main__':
     unittest.main()
-
-
-class Keys(unittest.TestCase):
-    def test_the_key_worker_gets_every_pmic_and_pin_grant(self):
-        # A name `KEYS` once meant something else in shell_image.py, and the key worker got none of these.
-        for name, text in configurations():
-            buttons = line(text, 'service phone-buttonsd ') if 'service phone-buttonsd ' in text else line(text, 'native phone-buttonsd ')
-            for grant in shell_image.KEYS:
-                self.assertIn(f'@{grant}={grant}', buttons.split(), name)

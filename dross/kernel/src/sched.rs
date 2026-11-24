@@ -441,16 +441,21 @@ pub fn spawn_owned(
     arg: u64,
     size: u64,
 ) -> Result<Arc<Thread>, Error> {
-    if (cpu_index != ANY_CPU && cpu::get(cpu_index as usize).is_none()) || size < 4096 || size > 16 << 20 || size % 4096 != 0
+    if (cpu_index != ANY_CPU && cpu::get(cpu_index as usize).is_none()) || size < 4096 || size > 64 << 20 || size % 4096 != 0
     {
         return Err(Error::InvalidArgs);
     }
-    let memory = Arc::new(crate::memory::Memory::anonymous_in(
+    // Language runtimes reserve large stacks for deeply nested documents. Keep
+    // their backing demand-zero, charged on first touch, and owned by the same
+    // thread-stack reaper as eagerly allocated smaller stacks.
+    let memory = Arc::new(if size > 16 << 20 {
+        crate::memory::Memory::anonymous_paged_in(size, process.account.clone())?
+    } else { crate::memory::Memory::anonymous_in(
         size,
         false,
         false,
         process.account.clone(),
-    )?);
+    )? });
     let base = process.aspace.map(
         memory.clone(),
         0,
@@ -1236,6 +1241,7 @@ pub fn idle() -> ! {
         // Programs' log lines, a slice at a time so that a woken thread runs between them.
         crate::log_ring::flush_due_partials();
         crate::log_ring::drain(1);
+        let splash = crate::fbcon::splash_idle();
         let collection = crate::ipc::collection_due();
         let partial = crate::log_ring::partial_due();
         if collection.is_some_and(|due| crate::time::now_ns() >= due)
@@ -1257,7 +1263,7 @@ pub fn idle() -> ! {
             continue;
         }
         // Wake when the collection may run, and when a program's unfinished log line is due.
-        for due in [collection, partial].into_iter().flatten() {
+        for due in [collection, partial, splash].into_iter().flatten() {
             crate::platform::timer::arm_by(crate::time::ticks_at_ns(due));
         }
         // A cluster performance state may drop after its CPUs stay halted for a while: wake to do it.

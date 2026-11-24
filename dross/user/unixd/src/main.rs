@@ -12,14 +12,23 @@ fn main(boot: Handle) -> i32 {
     let mut environment =
         dross_unixd::Environment::with_hostname(b.value("hostname").unwrap_or("dross").as_bytes())
             .expect("hostname");
-    if let Some(system) = b.handle("resource/system") { dross_unixd::compat::initialize_system(system).expect("system capability"); }
-    if let Some(shutdown) = b.handle("native-shutdown") { dross_unixd::qemu::initialize_shutdown(shutdown); }
+    // Older bootstrap builders use the System key. Retain only the diagnostic rights in that case.
+    let diagnostics = b.handle("diagnostics").or_else(|| {
+        let legacy = b.handle("resource/system")?;
+        let read = dross_rt::sys::dup(legacy, dross_abi::rights::READ);
+        let _ = dross_rt::sys::close(legacy);
+        read.ok()
+    });
+    if let Some(diagnostics) = diagnostics {
+        dross_unixd::compat::initialize_system(diagnostics).expect("diagnostic capability");
+    }
     if let Some(power) = b.handle("power-request") { dross_unixd::qemu::initialize_power(power); }
+    if let Some(power) = b.handle("init-power-request") { dross_unixd::qemu::initialize_init_power(power); }
     if let Some(grants) = b.handle("grant-request") { dross_unixd::qemu::initialize_grants(grants); }
     if let Some(initctl) = b.handle("initctl") { dross_unixd::qemu::initialize_initctl(initctl); }
     if let Some(view) = b.handle("storage-view") { dross_unixd::qemu::initialize_storage(view); }
     dross_unixd::linux::set_clock(b.value_u64("boot-epoch").unwrap_or(1_767_225_600));
-    if let Some(info) = b.handle("resource/system").and_then(|system| dross_rt::sys::system_memory_info(system).ok()) {
+    if let Some(info) = diagnostics.and_then(|handle| dross_rt::sys::system_memory_info(handle).ok()) {
         dross_unixd::linux::unix::vfs::set_physical_memory(info.physical_free);
     }
     dross_unixd::linux::unix::vfs::init();
@@ -30,7 +39,12 @@ fn main(boot: Handle) -> i32 {
     if dross_unixd::qemu::initctl_available() {
         let _ = dross_unixd::linux::unix::vfs::device_node("/dev/initctl", 0);
     }
-    match dross_unixd::run(service, environment) {
+    let result = if let Some(admin) = b.handle("admin") {
+        dross_unixd::run_with_admin(service, admin, environment)
+    } else {
+        dross_unixd::run(service, environment)
+    };
+    match result {
         Ok(()) | Err(dross_rt::Error::PeerClosed) => 0,
         Err(_) => 1,
     }

@@ -103,6 +103,14 @@ def root(out, platform, mesa, quake, extra=()):
         kind, folder = desktop_graph.ssh_hostkey(platform)
         if kind == 'device':
             link(archive, 'etc/dropbear', folder)
+        # Six's developer tools live on the data disk (/disk/tools, `cargo xtask install five`); their commands are here.
+        import fetch_tools
+        for directory in ('usr/local', 'usr/local/bin'):
+            entry = tarfile.TarInfo(directory)
+            entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+            archive.addfile(entry)
+        for name, target in sorted(fetch_tools.root_links().items()):
+            link(archive, name, target)
         add(archive, 'etc/dross-platform', desktop_graph.record(platform))
         add(archive, 'etc/tailscale.sh', (ROOT / 'desktop/oscar/tailscale.sh').read_bytes(), 0o755)
         link(archive, 'var/lib/tailscale', desktop_graph.tailscale_state(platform))
@@ -168,7 +176,7 @@ def main():
     if args.check:
         # Before the session's end lines: a test image's check, never a normal one's.
         lines = conf.splitlines()
-        at = next(i for i, line in enumerate(lines) if line.startswith('sleep '))
+        at = next(i for i, line in enumerate(lines) if line.startswith('require sessiondone '))
         lines.insert(at, 'start /bin/busybox sh /etc/batch-check.sh')
         conf = '\n'.join(lines) + '\n'
         extra.append((args.check.resolve(), 'etc/batch-check.sh'))

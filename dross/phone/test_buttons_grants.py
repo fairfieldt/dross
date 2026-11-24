@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Host tests: every handle name an image's init.conf asks for has a kernel grant, and the kernel builds its grants
-from the one table. irq-quiet-1 and led-1 failed on the phone with "no free end of channel resource/... and no handle of
-that name" because the control grants lacked the duplicate right init needs; these tests catch a missing grant, a
-renamed grant, a program asking for a name no image provides, and a kernel that hand-writes grants again."""
+"""Check the qualification image's private endpoint routes and hardware grants."""
 import json
 from pathlib import Path
 import re
@@ -10,91 +7,104 @@ import subprocess
 import sys
 import unittest
 
+import spmi
+
 HERE = Path(__file__).parent
 ROOT = HERE.parents[1]
 TABLE = (ROOT / 'driver/qcom-spmi/src/grants.rs').read_text()
 KERNEL = (ROOT / 'dross/kernel/src/platform/aarch64/qcom.rs').read_text()
 SPEC = json.loads((HERE / 'buttonscheck/grants.json').read_text())
 BUILD = HERE / 'buttonscheck/build_image.py'
-MAX_HANDLES = 64
-KERNEL_NAMES = re.findall(r'name: "([^"]+)"', TABLE)
 
 
 def config(mode):
-    out = subprocess.run([sys.executable, str(BUILD), '--mode', mode, '--config-only', '--stock', '/dev/null', '--mainline', '/dev/null',
-                          '--out', '/nonexistent/out', '--record', '/nonexistent/record.json'], check=True, capture_output=True, text=True)
-    return out.stdout
+    result = subprocess.run([sys.executable, str(BUILD), '--mode', mode, '--config-only', '--stock', '/dev/null',
+                             '--mainline', '/dev/null', '--out', '/nonexistent/out', '--record', '/nonexistent/record.json'],
+                            check=True, capture_output=True, text=True)
+    return result.stdout.splitlines()
+
+
+def grants(line):
+    return set(re.findall(r'@([^=\s]+)=', line))
 
 
 class Grants(unittest.TestCase):
-    def test_table_names_are_unique(self):
-        self.assertEqual(len(KERNEL_NAMES), len(set(KERNEL_NAMES)))
-        self.assertEqual(len(KERNEL_NAMES), 16)
+    def test_every_owner_grant_is_published_by_kernel(self):
+        table = set(re.findall(r'name: "([^"]+)"', TABLE))
+        direct = set(re.findall(r'description.push_str\("@([^\\]+)\\n"\)', KERNEL))
+        self.assertEqual((set(spmi.OWNER_GRANTS) - direct) - table, set())
+        self.assertIn('grants::OWNER', KERNEL)
+        self.assertIn('devices::collection(description,grants,"Qualcomm")', KERNEL)
 
-    def test_every_init_conf_handle_has_a_kernel_grant(self):
+    def test_only_spmid_gets_arbiter_grants_and_every_client_gets_its_endpoint(self):
+        table = set(re.findall(r'name: "([^"]+)"', TABLE))
+        for mode, supplied in SPEC['grants'].items():
+            lines = config(mode)
+            owner = next(line for line in lines if line.startswith('service spmid '))
+            checker = next(line for line in lines if line.startswith('native-check '))
+            clients = {g for g in supplied if g.startswith('spmi-')}
+            self.assertEqual(grants(owner), set(spmi.OWNER_GRANTS) | clients, mode)
+            self.assertEqual(grants(checker), set(supplied), mode)
+            self.assertFalse(set(spmi.OWNER_GRANTS) & grants(checker), mode)
+            self.assertEqual(set(supplied) - clients - {'resource/qcom-key-wait'} - table, set(), mode)
+            self.assertEqual({line.split()[1] for line in lines if line.startswith('channel ')}, clients, mode)
+
+    def test_key_variants_keep_the_probe_guard_and_irq_checks_keep_only_keys_irq_endpoint(self):
+        for mode, supplied in SPEC['grants'].items():
+            if SPEC['program'][mode] in ('buttonscheck', 'buttonsd'):
+                self.assertIn('resource/qcom-key-wait', supplied, mode)
+                self.assertIn('spmi-keys', supplied, mode)
+                self.assertEqual('spmi-keys-irq' in supplied, mode.startswith('irq-'), mode)
+                for pin in [24, 52, 124, 126]:
+                    self.assertIn(f'hardware/qcom-tlmm-gpio{pin}', supplied, mode)
+            if mode.startswith('irq-'):
+                self.assertIn('resource/qcom-tlmm-irq', supplied, mode)
+            if mode == 'inventory':
+                self.assertIn('spmi-inventory', supplied)
+            if mode == 'vibra':
+                self.assertIn('spmi-vibra', supplied)
+
+
+class BootRequest(unittest.TestCase):
+    def test_all_resolved_qualification_graphs_ask_for_one_owner(self):
         for mode in SPEC['program']:
-            text = config(mode)
-            handles = re.findall(r'@([^=\s]+)=([^\s]+)', text)
-            self.assertTrue(handles, mode)
-            for source, dest in handles:
-                self.assertEqual(source, dest, mode)
-                self.assertIn(source, KERNEL_NAMES, f'{mode}: init.conf names {source}, which the kernel never grants')
-            self.assertIn(f'%mode={mode}', text)
-            self.assertIn(f'phone-{SPEC["program"][mode]} ', text)
+            built = config(mode)
+            request = spmi.boot_request('\n'.join(built), {'spmid', f'phone-{SPEC["program"][mode]}'})
+            self.assertEqual(request, bytes.fromhex('0000000100000001'), mode)
 
-    def test_json_lists_match_the_generated_config(self):
-        for mode, names in SPEC['grants'].items():
-            self.assertEqual(sorted(re.findall(r'@([^=\s]+)=', config(mode))), sorted(names), mode)
+    def test_dormant_module_comment_and_similar_service_keep_legacy(self):
+        for text in ('sleep 3000\nreboot', '# ' + spmi.owner_line(), 'service spmid-check'):
+            self.assertIsNone(spmi.boot_request(text, {'spmid', 'spmid-check'}))
 
-    def test_every_name_a_program_asks_for_is_given_by_the_modes_that_run_it(self):
-        for program, directory in [('buttonscheck', HERE / 'buttonscheck'), ('indicatorcheck', HERE / 'indicatorcheck'),
-                                   ('pmiccheck', HERE / 'pmiccheck'), ('buttonsd', ROOT / 'dross/user/phone-buttonsd')]:
-            source = (directory / 'src/main.rs').read_text()
-            asked = set(re.findall(r'"((?:resource|hardware)/[a-z0-9-]+)"', source)) - {'hardware/qcom-tlmm-gpio'}
-            modes = [m for m, p in SPEC['program'].items() if p == program]
-            provided = set().union(*(SPEC['grants'][m] for m in modes))
-            for name in asked:
-                self.assertIn(name, KERNEL_NAMES, f'{program} asks for {name}')
-            # Names the program asks for only in some modes must be given in at least one mode; the irq and control
-            # names must be given in every mode that uses them.
-            self.assertTrue(asked <= provided, f'{program}: {asked - provided}')
+    def test_reordered_grants_and_an_alias_keep_the_wired_owner(self):
+        grants = spmi.owner_line().split()[2:]
+        text = 'service spmid %service=phone-pmic ' + ' '.join(reversed(grants))
+        self.assertEqual(spmi.boot_request(text, {'spmid'}), spmi.OWNER_REQUEST)
 
-    def test_tlmm_page_names_the_program_builds_are_all_granted(self):
-        source = (HERE / 'buttonscheck/src/main.rs').read_text()
-        self.assertIn('"hardware/qcom-tlmm-gpio"', source)
-        pins = [int(x) for x in re.search(r'const PINS: \[u64; 4\] = \[([0-9, ]+)\]', source).group(1).split(',')]
-        for mode, names in SPEC['grants'].items():
-            if SPEC['program'][mode] == 'buttonscheck':
-                for pin in pins:
-                    self.assertIn(f'hardware/qcom-tlmm-gpio{pin}', names, mode)
+    def test_wrong_holder_incomplete_duplicate_and_shadowed_grants_are_refused(self):
+        owner = spmi.owner_line()
+        grant = owner.split()[-1]
+        miswired = [
+            owner.replace('service spmid', 'service spmid-check'),
+            owner.replace('service spmid', 'native spmid'),
+            'service spmid',
+            owner.rsplit(' ', 1)[0],
+            f'{owner} {grant}',
+            f'{owner}\n{owner}',
+            f'{owner}\nnative check {grant}',
+            f'broker {grant}\n{owner}',
+            f'channel {spmi.OWNER_GRANTS[0]}\n{owner}',
+            f'{owner} %end-stop=1',
+            f'{owner} %unix=$default',
+            f'{owner} @{spmi.OWNER_GRANTS[0]}=other',
+            owner.replace(grant, '@foreign=' + spmi.OWNER_GRANTS[-1]),
+        ]
+        for graph in miswired:
+            with self.subTest(graph=graph), self.assertRaises(ValueError):
+                spmi.boot_request(graph, {'spmid', 'spmid-check'})
+        with self.assertRaises(ValueError):
+            spmi.boot_request(owner, {'spmid-check'})
 
-    def test_irq_modes_get_every_irq_handle_the_program_binds(self):
-        for mode in ['irq-quiet', 'irq-keys', 'irq-slider']:
-            for name in ['resource/qcom-keys-irq-control', 'resource/qcom-spmi-irq', 'resource/qcom-tlmm-irq']:
-                self.assertIn(name, SPEC['grants'][mode])
-        for mode in ['unattended', 'keys', 'slider']:
-            self.assertNotIn('resource/qcom-keys-irq-control', SPEC['grants'][mode])
-        self.assertIn('resource/qcom-vibra-control', SPEC['grants']['vibra'])
-        self.assertNotIn('resource/qcom-vibra-control', SPEC['grants']['irq-keys'])
-
-    def test_kernel_builds_its_grants_from_the_table_not_by_hand(self):
-        self.assertIn('qcom_spmi::grants', KERNEL)
-        self.assertIn('grants::GRANTS', KERNEL)
-        for name in KERNEL_NAMES:
-            self.assertNotIn(name.split('/')[1], KERNEL, f'qcom.rs spells {name} by hand')
-        # Every right the table can carry reaches the entry, including the duplicate right init needs.
-        for flag in ['grants::DUPLICATE', 'grants::TRANSFER', 'grants::READ', 'grants::WRITE', 'grants::MAP']:
-            self.assertRegex(KERNEL, re.escape(flag) + r' != 0 \{ rights::')
-
-    def test_the_platform_collection_takes_as_many_messages_as_its_grants_need(self):
-        # One message carries at most MSG_HANDLES handles; the collection goes through devices::collection, which sends
-        # the description with the first MSG_HANDLES grants and the rest in messages after it, and init reads them all.
-        # The kernel says how many at boot ("qcom: platform collection holds N grants"), which the phone images record.
-        abi = (ROOT / 'dross/abi/src/lib.rs').read_text()
-        self.assertEqual(int(re.search(r'pub const MSG_HANDLES: usize = (\d+);', abi).group(1)), MAX_HANDLES)
-        self.assertGreater(len(re.findall(r'grants\.push\(', KERNEL)), 10)
-        self.assertRegex(KERNEL, r'devices::collection\(description, ?grants, ?"Qualcomm"\)')
-        self.assertRegex(KERNEL, r'platform collection holds')
 
 if __name__ == '__main__':
     unittest.main()

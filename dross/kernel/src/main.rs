@@ -155,10 +155,17 @@ use crate::resource::{Kind, Resource};
 #[cfg(target_arch = "x86_64")]
 pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     assert_eq!(info.magic, bootinfo::MAGIC, "bad BootInfo");
-    if info.modules().iter().any(|m| m.name() == "boot.trace") {
+    let tracing = info.modules().iter().any(|m| m.name() == "boot.trace");
+    if tracing {
         unsafe { info.framebuffer.trace_marker(bootinfo::DIRECT_MAP, 4); }
     }
-    log::init(&info.framebuffer);
+    let rotation = info.modules().iter()
+        .find(|m| m.name() == bootinfo::splash::MODULE && m.size == 2).and_then(|m| {
+            // SAFETY: the loader's module allocations are retained and already mapped.
+            let property = unsafe { core::slice::from_raw_parts(mem::virt(m.phys) as *const u8, m.size as usize) };
+            bootinfo::splash::Rotation::decode(property)
+        });
+    log::init(&info.framebuffer, rotation);
     println!("dross {}", env!("CARGO_PKG_VERSION"));
     let features = cpu::Features::detect();
     println!("cpu: {} (family {:#x} model {:#x}), {}", features.brand(), features.family, features.model, features);
@@ -216,7 +223,6 @@ extern "C" fn kernel_main(info: u64) -> ! {
     pm::qemu_test::platform_test(info, &acpi);
     #[cfg(feature = "audit-test")]
     iommu::audit_test(&acpi);
-    firmware::power_on_after_power_loss(&acpi);
 
     println!(
         "boot ok: {} cpus, {} MiB free, tsc {}.{:03} MHz, {:.1} ms since loader",
@@ -226,8 +232,8 @@ extern "C" fn kernel_main(info: u64) -> ! {
         time::tick_hz() / 1_000 % 1_000,
         time::ms_since(info.tsc_at_entry)
     );
-    for t in [&Some(acpi.madt), &acpi.hpet, &acpi.mcfg, &acpi.dmar, &acpi.ivrs, &acpi.fadt, &acpi.dsdt, &acpi.vfct].into_iter().flatten() {
-        supervisor::remember_table(core::str::from_utf8(&t.header.signature).unwrap_or("?"), t.bytes);
+    for t in acpi.boot_tables() {
+        supervisor::unix::remember_legacy_table(t.header.signature, t.bytes);
     }
     start_init(info, &acpi);
     sched::idle()
@@ -261,7 +267,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         handles.push(Entry::new(o));
     };
     // As on device-tree boots: the seed is the kernel's alone, and the epoch is in the text below.
-    let given = || info.modules().iter().filter(|m| !matches!(m.name(), "init" | "entropy.seed" | "boot-epoch"));
+    let given = || info.modules().iter().filter(|m| !matches!(m.name(), "init" | "entropy.seed" | "boot-epoch" | bootinfo::splash::MODULE));
     for m in given() {
         add(&alloc::format!("module/{}", m.name()), Object::Memory(Arc::new(Memory::module(m.phys, m.size))), &mut text);
     }
@@ -292,6 +298,11 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     for (i,&(phys,len,writable)) in acpi.regions.iter().enumerate() {
         let map=firmware_maps.iter().position(|m|m.contains(phys,len,writable)).expect("unmapped ACPI table");
         text.push_str(&alloc::format!("acpi-region/{i} {map} {phys:#x} {len:#x}\n"));
+    }
+    for table in acpi.boot_tables().filter(|table| table.checksum_ok) {
+        let signature = core::str::from_utf8(&table.header.signature).unwrap();
+        let physical = table.bytes.as_ptr() as u64 - bootinfo::DIRECT_MAP;
+        text.push_str(&alloc::format!("acpi-table/{signature} {physical:#x} {}\n", table.bytes.len()));
     }
     println!("firmware: {} exact ACPI regions in {} memory handles",acpi.regions.len(),firmware_maps.len());
     // The firmware's framebuffer, for a display server: `display` and its geometry.

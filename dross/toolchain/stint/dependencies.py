@@ -1,4 +1,4 @@
-"""Target-specific crypto dependencies for Rust applications on Oscar."""
+"""Target-specific native dependencies for Rust applications on Oscar: crypto and Lua."""
 import json
 import os
 import shutil
@@ -21,16 +21,24 @@ path = {json.dumps(str(path))}
 default-features = {str(default).lower()}\n""")
 
 
-def stage_crypto(metadata, out):
+def stage_native(metadata, out):
     out.mkdir(parents=True, exist_ok=True)
     sources = {(p["name"], p["version"]): Path(p["manifest_path"]).parent for p in metadata["packages"]}
     patches = {}
     for name, ver in sorted(sources):
-        if name not in ("getrandom", "ring"):
+        if name not in ("getrandom", "ring", "lua-src"):
             continue
         path = out / f"{name}-{ver}"
         shutil.copytree(sources[name, ver], path, dirs_exist_ok=True)
         patches[f"{name}_{ver.replace('.', '_')}"] = (name, path)
+        if name == "lua-src":
+            # Stint's run_lua builds vendored Lua 5.4 (mlua). On Oscar it is
+            # plain ISO C Lua: no POSIX, no dlopen. The C runtime gives it
+            # the C locale, UTC time, files and setjmp/longjmp.
+            edit(path / "src/lib.rs", '            _ => Err(format!("don\'t know how to build Lua for {target}"))?,',
+                 '            _ if target.contains("dross") => {}\n'
+                 '            _ => Err(format!("don\'t know how to build Lua for {target}"))?,')
+            continue
         if name == "ring":
             edit(path / "build.rs", '    "dragonfly",', '    "dragonfly",\n    "dross",')
             edit(path / "src/rand.rs", '    target_os = "dragonfly",',

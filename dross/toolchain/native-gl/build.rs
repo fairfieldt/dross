@@ -28,6 +28,7 @@ fn main() {
 
     let compiler = here.join("../mesa/compiler.py");
     let mapping = here.join("../native-gpu/symbols.map");
+    let objcopy = build_objcopy(&here);
     let mut objects = Vec::new();
     for source in [here.join("compat.c"), here.join("../native-gpu/files.c")] {
         let object = out.join(source.file_name().unwrap()).with_extension("o");
@@ -36,7 +37,7 @@ fn main() {
             .arg(format!("--dross-arch={arch}"))
             .args(["-O2", "-fno-lto", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror"])
             .arg(format!("--dross-gpu-namespace={}", mapping.display()))
-            .arg("--dross-gpu-objcopy=/opt/homebrew/opt/llvm@20/bin/llvm-objcopy")
+            .arg(format!("--dross-gpu-objcopy={objcopy}"))
             .arg("-c").arg(&source).arg("-o").arg(&object)
             .status()
             .unwrap();
@@ -49,4 +50,18 @@ fn main() {
         .status().unwrap().success());
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static:+whole-archive=dross_native_gl_files");
+}
+
+/// The objcopy the Mesa builds use (toolchain/mesa/gpu_namespace.py, build_objcopy): Homebrew's LLVM 20 on the Mac,
+/// else the pinned Rust llvm-tools or the host's llvm-objcopy.
+fn build_objcopy(here: &std::path::Path) -> String {
+    let found = Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg("-c")
+        .arg("import sys; sys.path.insert(0, sys.argv[1]); import gpu_namespace; print(gpu_namespace.build_objcopy())")
+        .arg(here.join("../mesa"))
+        .output()
+        .unwrap();
+    assert!(found.status.success(), "llvm-objcopy: {}", String::from_utf8_lossy(&found.stderr));
+    String::from_utf8(found.stdout).unwrap().trim().to_owned()
 }

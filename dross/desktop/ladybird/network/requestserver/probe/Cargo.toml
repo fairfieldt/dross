@@ -1,0 +1,25 @@
+[package]
+name = "ladybird-request-probe"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+[workspace]
+[dependencies]
+libgc_rust = { path = "../../../target/runtime-js/source/Libraries/LibGC/Rust" }
+libipc_rust = { path = "../../../target/runtime-js/source/Libraries/LibIPC/Rust" }
+liburl_rust = { path = "../../../target/runtime-js/source/Libraries/LibURL/Rust" }
+libunicode_rust = { path = "../../../target/runtime-js/source/Libraries/LibUnicode/Rust" }
+libtextcodec_rust = { path = "../../../target/runtime-js/source/Libraries/LibTextCodec/Rust" }
+ladybird-native-core = { path = "../../../gc/platform" }
+dross-c-runtime = { path = "../../../../../toolchain/c-runtime" }
+dross-host = { path = "../../../../../toolchain/host" }
+dross-sqlite = { path = "../../../../../toolchain/sqlite" }
+dross-rt = { path = "../../../../../user/rt", default-features = false, features = ["hosted"] }
+libregex_rust = { path = "../../../target/runtime-js/source/Libraries/LibRegex/Rust" }
+libcrypto_rust = { path = "../../../target/runtime-js/source/Libraries/LibCrypto/Rust" }
+[build-dependencies]
+serde_json = "=1.0.149"
+[patch.crates-io]
+libsqlite3-sys = { path = "../../../target/application-deps/libsqlite3-sys-0.36.0" }
+[profile.release]
+panic = "abort"

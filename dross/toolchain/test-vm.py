@@ -8,6 +8,7 @@ import shutil
 import socket
 import subprocess
 import tarfile
+import tempfile
 import time
 from evidence import snapshot
 from elf import check
@@ -18,6 +19,8 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--out', type=Path, required=True, help='Evidence directory outside target/')
 parser.add_argument('--smp', type=int, default=4)
 parser.add_argument('--seconds', type=int, default=120)
+parser.add_argument('--memory-mib', type=int, default=2048, help='VM RAM in MiB (128–8192)')
+parser.add_argument('--source-manifest-only', action='store_true', help='Record source hashes without a rebuildable source archive')
 parser.add_argument('--audit', action='store_true', help='Run kernel allocation, IPC, wait and capability audit checks at boot')
 parser.add_argument('--program', type=Path, help='Run this native executable instead of the standard fixture')
 parser.add_argument('--marker', help='Required success text for --program')
@@ -30,6 +33,8 @@ mode.add_argument('--filesystem', action='store_true')
 mode.add_argument('--window', action='store_true')
 mode.add_argument('--network', action='store_true')
 args = parser.parse_args()
+if not 128 <= args.memory_mib <= 8192 or args.seconds < 6:
+    parser.error('--memory-mib must be 128–8192 and --seconds at least 6')
 if args.program and (not args.marker or args.window or args.network):
     parser.error('--program requires --marker and cannot use --window or --network')
 if args.fixture and not args.filesystem:
@@ -80,7 +85,9 @@ if args.network:
                      '--module', f'dross-std-network-fixture={vm}/cargo/x86_64-unknown-none/release/dross-std-network-fixture']
     conf = 'check-timeout 90000\nnative-check dross-std-network-fixture 0 @module/unix-netd=netd-image @module/dross-std-smoke=app-image\nreboot\n'
 if args.filesystem:
-    tree = args.out / 'tree'
+    # The disk and seed tree are reproducible build output, not retained evidence.
+    run_dir = tempfile.TemporaryDirectory(prefix='filesystem-', dir=vm)
+    tree = Path(run_dir.name) / 'tree'
     (tree / 'project').mkdir(parents=True, exist_ok=True)
     (tree/'project/seeded/from/child').mkdir(parents=True,exist_ok=True)
     (tree/'project/seeded/to').mkdir(parents=True,exist_ok=True)
@@ -91,27 +98,31 @@ if args.filesystem:
         shutil.copy2(HERE / 'target/build/x86_64-unknown-dross/release/dross-std-smoke', tree / 'project/bin/std-child')
     if args.fixture:
         shutil.copytree(args.fixture, tree / 'project', dirs_exist_ok=True)
-    disk = args.out / 'disk.img'
+    disk = Path(run_dir.name) / 'disk.img'
     subprocess.run(['python3', str(DROSS / 'linux/mkroot.py'), str(disk), '64', str(tree)], check=True)
     sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
     subprocess.run([str(sbin / 'debugfs'), '-w', '-R', 'symlink /project/escape /secret', str(disk)], check=True)
     subprocess.run(['cargo', 'build', '--release', '-p', 'fsd', '--target', 'x86_64-unknown-none',
                     '--target-dir', str(vm / 'cargo')], cwd=DROSS, check=True)
-    extra_modules = ['--module', f'fsd={vm}/cargo/x86_64-unknown-none/release/fsd']
+    extra_modules += ['--module', f'fsd={vm}/cargo/x86_64-unknown-none/release/fsd']
     omit = ['--omit-module', 'selftest']
     extra_devices = ['-device', 'qemu-xhci,id=xhci', '-drive', f'if=none,id=stick,format=raw,file={disk}',
                      '-device', 'usb-storage,bus=xhci.0,drive=stick']
     conf = '''check-timeout 30000
 channel disk
 channel files
+fs-shutdown fs-stop
 native usbd @disk=block
-native fsd @disk=block @files=files %writable=1 %files-root=/project %epoch=$boot-epoch
+native fsd @disk=block @files=files @fs-stop=shutdown %writable=1 %files-root=/project %epoch=$boot-epoch
 native-check NAME 0 @files=files
 reboot
 '''.replace('NAME', name)
     if args.program:
         conf = conf.replace(f'native-check {name} 0 @files=files',
-                            f'native-check {name} 0 @files=files'+''.join(f' %arg={a}' for a in args.arg))
+                            f'native-check {name} 0 @files=files'+''.join(f' %arg={a}' for a in args.arg)
+                            +''.join(f' @module/{n}={h}' for n, _, h in grants))
+if args.program:
+    conf = conf.replace('check-timeout 30000', f'check-timeout {(args.seconds - 5) * 1000}')
 (args.out / 'init.conf').write_text(conf)
 with tarfile.open(vm / 'empty.tar', 'w'): pass
 image = args.program.resolve() if args.program else HERE / f'target/build/x86_64-unknown-dross/release/{name}'
@@ -136,17 +147,19 @@ else: raise SystemExit('Install QEMU and OVMF firmware')
 shutil.copy2(variables, vm / 'vars.fd')
 command = ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel',
            'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi', '-cpu', 'IvyBridge,+x2apic',
-           '-smp', str(args.smp), '-m', '2G', '-device', 'intel-iommu,intremap=off',
+           '-smp', str(args.smp), '-m', str(args.memory_mib)+'M', '-device', 'intel-iommu,intremap=off',
            '-drive', f'if=pflash,format=raw,readonly=on,file={code}',
            '-drive', f'if=pflash,format=raw,file={vm}/vars.fd',
            '-drive', f'format=raw,file=fat:rw:{vm}/esp',
            '-device', 'isa-debug-exit,iobase=0xf4,iosize=4', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none', *extra_devices]
 if args.program:
     record = snapshot(DROSS.parent, args.out, image, command,
-                      paths=['dross/toolchain', 'dross/abi', 'dross/kernel', 'dross/user/rt', 'dross/stage-image.py', 'driver'])
+                      paths=['dross/toolchain', 'dross/abi', 'dross/kernel', 'dross/user/rt', 'dross/stage-image.py', 'driver'],
+                      archive_source=not args.source_manifest_only)
 else:
     record = snapshot(DROSS, args.out, image, command,
-                      paths=['toolchain', 'abi', 'kernel', 'user/rt', 'stage-image.py'])
+                      paths=['toolchain', 'abi', 'kernel', 'user/rt', 'stage-image.py'],
+                      archive_source=not args.source_manifest_only)
 record['elf'] = check(image, 'x86_64')
 start = time.monotonic()
 with (args.out / 'serial.log').open('w') as log:
@@ -200,5 +213,14 @@ if args.filesystem:
     passed &= fsck.returncode == 0
     secret = subprocess.check_output([str(sbin / 'debugfs'), '-R', 'cat /secret', str(disk)], stderr=subprocess.DEVNULL)
     passed &= secret == b'outside the delegated root\n'
+    if fsck.returncode:
+        # Keep the failed generated image only while its filesystem is being
+        # diagnosed; the retained evidence records who must clean it afterward.
+        diagnostic = vm / (Path(run_dir.name).name + '-fsck-failure.img')
+        disk.replace(diagnostic)
+        (args.out / 'fsck-failure.json').write_text(json.dumps({
+            'disk': str(diagnostic), 'consumer': 'task diagnosing this failed filesystem check',
+            'cleanup': 'delete after diagnosis; disk contains generated fixture data only'}, indent=2) + '\n')
+    run_dir.cleanup()
 print(serial[-5000:])
 raise SystemExit(0 if passed else 1)

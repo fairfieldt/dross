@@ -184,7 +184,15 @@ impl<R: Registers> Controller<R> {
     /// Caller owns enabled wrapper/SE clocks, 19.2MHz source, pinmux and device
     /// rails. These facts require the platform owner, not a boolean bootstrap.
     /// Loaded I2C firmware and an idle FIFO engine are checked before writes.
-    pub fn attach_powered(mut io: R, source_hz: u64) -> Result<Self> {
+    pub fn attach_powered(io: R, source_hz: u64) -> Result<Self> {
+        Self::attach(io, source_hz, false)
+    }
+    /// SE10, the 6T gauge, is a standard-mode bus (DTBO entry 21, fragment 75). The counters, not just the
+    /// divider, differ from those of the touch and amp buses. Linux v6.12 i2c-qcom-geni.c:150-151.
+    pub fn attach_standard_mode(io: R, source_hz: u64) -> Result<Self> {
+        Self::attach(io, source_hz, true)
+    }
+    fn attach(mut io: R, source_hz: u64, standard: bool) -> Result<Self> {
         let state = inventory(&io)?;
         if source_hz != 19_200_000
             || state.protocol != 3
@@ -214,14 +222,15 @@ impl<R: Registers> Controller<R> {
         io.write32(0x24, 0x7f)?;
         io.write32(0x20, 1)?;
         io.write32(0x254, 0)?;
+        let (div, high, low, cycle) = if standard { (7, 10, 11, 26) } else { (2, 5, 12, 24) };
         for (offset, value) in [
             (reg::TX_PACK0, packing[0]),
             (reg::TX_PACK1, packing[1]),
             (reg::RX_PACK0, packing[0]),
             (reg::RX_PACK1, packing[1]),
             (reg::CLK_SELECT, 0),
-            (reg::CLOCK, 2 << 4 | 1),
-            (reg::SCL_COUNTERS, 5 << 20 | 12 << 10 | 24),
+            (reg::CLOCK, div << 4 | 1),
+            (reg::SCL_COUNTERS, high << 20 | low << 10 | cycle),
             (reg::RX_WATERMARK, 1),
             (reg::RX_RFR, state.rx_depth as u32),
             (reg::TX_WATERMARK, 0),

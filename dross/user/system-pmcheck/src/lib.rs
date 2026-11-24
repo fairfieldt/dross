@@ -1,7 +1,7 @@
 //! Bounded private hardware acceptance, not a public suspend service.
 //! Failed transitions retain their capabilities and backing until reset.
 #![no_std]
-pub mod wifi;
+pub use powerd::deck_wifi as wifi;
 pub mod hda;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,10 +14,7 @@ pub enum Stage {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { AcpiAbort, Preflight, Sleep }
-/// Both outcomes require a successful ENTER return with KERNEL_READY. A
-/// PREFLIGHT result can never produce this authority.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EnterOutcome { Resumed, NoSleep }
+pub use powerd::coordinator::EnterOutcome;
 /// A completed recovery does not by itself establish that S3 was entered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunOutcome { PreparationAborted, PreflightValidated, Resumed, NoSleepRestored }

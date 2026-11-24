@@ -3,8 +3,9 @@
 //! window server. Bootstrap: `windowd`, the private channel; `module/NAME`, images of the programs that
 //! can be started; `fonts-pack` or `file/NAME`, the fonts it draws with; values `iwad` for Doom, `server` for the chat,
 //! `webb3` for the webb3 client, `start`, a command to start
-//! at once, `touch`, 1 where fingers are the only pointer, and `locale`. `gpu`: gpud channels, from each of which a Linux program it starts gets a connection of
-//! its own. Native GPU entries explicitly request `gpu` in their catalog reach.
+//! at once, `touch`, 1 where fingers are the only pointer, and `locale`. `graphics-provider` selects the
+//! renderer contract for the `gpu` connections and the `vulkan-driver` module. Native entries request
+//! a renderer with `gpu` reach. Each renderer gets a connection of its own.
 //! The window server hears the list of programs as `APPS`, for the touch shell's Home, and says `OPEN` with a command tapped there.
 //! Optional `control`: `stop` terminates/waits the owned programs, replies i64 zero only after verified reap, then exits.
 //! Run as an init `service` (with `%shipped`), a stop on `service/stop` does the same, and the shipped build starts in its
@@ -25,7 +26,7 @@ use alloc::{format, string::String, vec::Vec};
 use dross_abi::rights;
 use dross_rt::{
     Error, Handle,
-    bootstrap::{self, Bootstrap, Builder},
+    bootstrap::{Bootstrap, Builder},
     deadline::{Deadline, Duration},
     owned::OwnedHandle,
     println,
@@ -33,6 +34,7 @@ use dross_rt::{
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{self, Client, ENDPOINT_RIGHTS},
+        gpu,
         schema::{PROTOCOL_BLUETOOTH_CONTROL, PROTOCOL_CAMERA, PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
     },
     sys,
@@ -40,15 +42,23 @@ use dross_rt::{
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
     LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APP, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
-    LAUNCHER_ADJUSTS, LAUNCHER_SURFACES,
+    LAUNCHER_ADJUSTS, LAUNCHER_CONNECT_SYSTEM, LAUNCHER_POWER_KEY, LAUNCHER_SURFACES,
 };
 use oscar_intl::Intl;
-use oscar_launcher::{Decision, HEIGHT, Launcher, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, Permission, Program, Reach, WIDTH, app_line, m};
-use oscar_launcher::routing::{ARCHITECTURE, CheckedExits, Graphics, reap_children};
+use oscar_launcher::{Decision, HEIGHT, Launcher, MenuAction, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, POWER_HEIGHT, POWER_TOUCH_HEIGHT, POWER_WIDTH, Permission, PowerDialog, Program, Reach, WIDTH, app_line, m, menu_actions};
+use oscar_launcher::routing::{CheckedExits, Connections, Driver, Graphics, Provider, reap_children};
 use oscar_text::TextSystem;
 use oscar_text_native::{map_font, packed_fonts};
 use oscar_ui::{BackendError, Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
+
+// Builder holds borrowed numeric slots. Keep each new capability owned until
+// the bootstrap send MOVEs it; the native spawn adapter then commits owners.
+fn retained_handle(boot: Builder, owners: &mut Vec<OwnedHandle>, name: &str, handle: OwnedHandle) -> Builder {
+    let raw = handle.as_handle().as_raw();
+    owners.push(handle);
+    boot.handle(name, raw)
+}
 
 /// How often the list of programs is read again while nothing asks for it.
 const LOOK_MS: u64 = 3000;
@@ -56,6 +66,12 @@ const WINDOW_SERVER_BIT: u64 = 40;
 const CONTROL_BIT: u64 = 41;
 /// Every app's `picker` channel and the chooser's answer.
 const PICKER_BIT: u64 = 42;
+/// powerd's `power-menu`: the power button's `pwrb` (powerd::platform::Prompt).
+const POWER_BIT: u64 = 43;
+/// What powerd sends when the power button asks for the dialog, and what it hears back when the dialog is up
+/// (powerd::platform::ASK and SHOWN).
+const POWER_ASK: &[u8] = b"pwrb";
+const POWER_SHOWN: &[u8] = b"show";
 /// The file chooser's window, where the app's own doesn't bound it.
 const CHOOSER_SIZE: (u32, u32) = (560, 380);
 
@@ -383,6 +399,9 @@ const TERMINAL: &str = "module/oscar-terminal";
 
 struct Desktop<'a> {
     pending_hot_key: bool,
+    /// The power button (powerd's `pwrb`) or the power key (the window server's LAUNCHER_POWER_KEY) asked for the power
+    /// dialog.
+    pending_power: bool,
     /// Commands tapped on Home, not yet started.
     pending_open: Vec<String>,
     /// The list Home was last told, so that it hears only of a change.
@@ -623,7 +642,7 @@ impl Desktop<'_> {
     }
 
     /// A new connection for this start of the program, for each service its entry names.
-    fn connect(&mut self, entry: &App, mut boot: Builder) -> Result<Builder, Error> {
+    fn connect(&mut self, entry: &App, mut boot: Builder, owners: &mut Vec<OwnedHandle>) -> Result<Builder, Error> {
         let Some(broker) = &mut self.services else {
             // A directory given as a grant is at the same place, and it's this that says where.
             if entry.services.contains(&SOURCE)
@@ -635,11 +654,34 @@ impl Desktop<'_> {
         };
         for (name, service, protocol) in &entry.services {
             let until = Deadline::from_now(Duration::from_secs(35));
+            if entry.program == "oscar-ladybird" && *service == NETWORK.1 {
+                // The browser delegates a fresh connection to each independently
+                // restartable RequestServer. Its view cannot reach other services.
+                let allowed = [("net/connect", PROTOCOL_NETWORK), ("net/datagram", PROTOCOL_NETWORK),
+                    ("net/resolve", dross_rt::protocol::schema::PROTOCOL_RESOLVER)];
+                let rules: Vec<_> = broker.list(until).map_err(|_| Error::NoResources)?.into_iter()
+                    .filter(|rule| allowed.iter().any(|(path, protocol)| rule.name == *path && rule.protocol == *protocol))
+                    .collect();
+                if !rules.is_empty() {
+                    let view = broker.delegate(&rules, until).map_err(|_| Error::NoResources)?
+                        .into_endpoint().ok_or(Error::NoResources)?;
+                    boot = retained_handle(boot, owners, "services", view);
+                }
+                // Original RequestControlClient resolves names in the browser,
+                // while the network workers own their separate connections.
+                if !self.b.handles.iter().any(|(n, _)| n == &format!("grant/{}/resolver", entry.program)) {
+                    match broker.connect(RESOLVE.1, RESOLVE.2, ENDPOINT_RIGHTS, until) {
+                        Ok(resolver) => boot = retained_handle(boot, owners, RESOLVE.0, resolver.endpoint),
+                        Err(error) => println!("launcher: {}: {error:?}", RESOLVE.1),
+                    }
+                }
+                continue;
+            }
             // settingsd and resourced restart under the programs that use them: those get a view of the one service
             // alone, through which they connect again, as the tray does through its own.
             if *service == SETTINGS.1 || *service == RESOURCES.1 {
                 match view(broker, service, *protocol, until) {
-                    Some(view) => boot = boot.handle(name, view.into_raw()),
+                    Some(view) => boot = retained_handle(boot, owners, name, view),
                     None => println!("launcher: no view of {service}"),
                 }
                 continue;
@@ -678,8 +720,8 @@ impl Desktop<'_> {
                     println!("launcher: {service}: {error:?}");
                     continue;
                 }
-                // No camera on this machine: the program says so itself.
-                Err(error) if *protocol == PROTOCOL_CAMERA => {
+                // Missing capture devices leave the app without capture authority.
+                Err(error) if matches!(*protocol, PROTOCOL_CAMERA | dross_rt::protocol::schema::PROTOCOL_MICROPHONE) => {
                     println!("launcher: {service}: {error:?}");
                     continue;
                 }
@@ -688,14 +730,14 @@ impl Desktop<'_> {
                     return Err(Error::NoResources);
                 }
             };
-            boot = boot.handle(name, connection.endpoint.into_raw());
+            boot = retained_handle(boot, owners, name, connection.endpoint);
             // A view of its own for each files reach, through which the app's Directory connects again when fsd
             // restarts (filesystem::Directory::from_bootstrap; DRIVER-RESTART.md, "Clients reconnect").
             if *protocol == PROTOCOL_FILES {
                 let rule = directory::Rule { name: String::from(reached), protocol: *protocol, rights: ENDPOINT_RIGHTS };
                 match broker.delegate(&[rule], until).ok().and_then(Client::into_endpoint) {
                     Some(view) => {
-                        boot = boot.handle(&format!("{name}-view"), view.into_raw());
+                        boot = retained_handle(boot, owners, &format!("{name}-view"), view);
                         if reached != *name {
                             boot = boot.value(&format!("{name}-service"), reached);
                         }
@@ -711,7 +753,7 @@ impl Desktop<'_> {
                 match rule.map(|rule| broker.delegate(&[rule], until)) {
                     Some(Ok(view)) => {
                         if let Some(view) = view.into_endpoint() {
-                            boot = boot.handle("location-view", view.into_raw());
+                            boot = retained_handle(boot, owners, "location-view", view);
                         }
                     }
                     Some(Err(error)) => println!("launcher: a view for {service}: {error:?}"),
@@ -722,7 +764,7 @@ impl Desktop<'_> {
             // `network`, so no app needs its own DNS or proxy settings. A netd without it leaves the app as before.
             if *service == NETWORK.1 && !self.b.handles.iter().any(|(n, _)| n == &format!("grant/{}/resolver", entry.program)) {
                 match broker.connect(RESOLVE.1, RESOLVE.2, ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(5))) {
-                    Ok(resolver) => boot = boot.handle(RESOLVE.0, resolver.endpoint.into_raw()),
+                    Ok(resolver) => boot = retained_handle(boot, owners, RESOLVE.0, resolver.endpoint),
                     Err(error) => println!("launcher: {}: {error:?}", RESOLVE.1),
                 }
             }
@@ -760,16 +802,77 @@ impl Desktop<'_> {
     /// next program started, otherwise its own granted one. None if it has neither.
     fn vulkan_driver(&mut self) -> Result<Option<OwnedHandle>, Error> {
         let b = self.b;
-        if let Some(name) = b.value(dross_rt::protocol::gpu::VULKAN_DRIVER)
+        if let Some(name) = b.value(gpu::VULKAN_DRIVER)
             .filter(|n| n.starts_with("vulkan-") && !n.contains('/'))
             && let Some(memory) = self.shipped(name)
         {
-            let driver = sys::dup(memory, dross_rt::protocol::gpu::DRIVER_RIGHTS);
+            let driver = sys::dup(memory, gpu::DRIVER_RIGHTS);
             let _ = sys::close(memory);
             println!("launcher: the shipped {name}");
             return Ok(Some(unsafe { OwnedHandle::from_raw(driver?) }));
         }
-        Ok(dross_rt::protocol::gpu::driver(b)?.map(|h| unsafe { OwnedHandle::from_raw(h) }))
+        Ok(gpu::driver(b)?.map(|h| unsafe { OwnedHandle::from_raw(h) }))
+    }
+
+    fn graphics_provider(&self, program: &str) -> Result<Provider, Error> {
+        let profile = self.b.value("graphics-provider");
+        Provider::select(profile, self.b.value(gpu::VULKAN_DRIVER)).ok_or_else(|| {
+            println!("launcher: {program}: unknown graphics provider {profile:?}");
+            Error::InvalidArgs
+        })
+    }
+
+    fn graphics_driver(&mut self, program: &str, graphics: Graphics) -> Result<Option<OwnedHandle>, Error> {
+        let count = |grant: &str| self.b.handles.iter().filter(|(name, _)| name == grant).count();
+        if let Err(issue) = graphics.validate(count("gpu"), count(gpu::VULKAN_DRIVER)) {
+            println!("launcher: {program}: graphics requires {} {} grant(s), found {}",
+                issue.expected, issue.name, issue.found);
+            return Err(if issue.found == 0 { Error::NoResources } else { Error::InvalidArgs });
+        }
+        if graphics.driver == Driver::None {
+            return Ok(None);
+        }
+        self.vulkan_driver().map_err(|error| {
+            println!("launcher: {program}: could not delegate {}: {error:?}", gpu::VULKAN_DRIVER);
+            error
+        })
+    }
+
+    /// Keep each fresh renderer and delegated factory owned until bootstrap MOVE.
+    fn renderers(&self, program: &str, graphics: Graphics, mut boot: Builder, owners: &mut Vec<OwnedHandle>) -> Result<Builder, Error> {
+        if graphics.connections == Connections::None {
+            return Ok(boot);
+        }
+        let mut factories = self.b.handles.iter().filter(|(name, _)| name == "gpu").map(|(_, h)| *h);
+        let count = factories.clone().count();
+        owners.try_reserve(count + 1).map_err(|_| Error::NoMemory)?;
+        if count == 1 {
+            // The module uses the single factory to reconnect after service restart. The
+            // multi-GPU bootstrap has always carried renderers in grant order.
+            let factory = factories.clone().next().unwrap();
+            match sys::dup(factory, rights::ALL) {
+                Ok(copy) => {
+                    // SAFETY: dup returned a new slot owned by this launcher.
+                    owners.push(unsafe { OwnedHandle::from_raw(copy) });
+                    boot = boot.handle(gpu::FACTORY, copy);
+                }
+                Err(_) if graphics.connections == Connections::Legacy => {}
+                Err(error) => {
+                    println!("launcher: {program}: could not delegate the gpu factory: {error:?}");
+                    return Err(error);
+                }
+            }
+        }
+        for (index, factory) in factories.by_ref().enumerate() {
+            let raw = gpu::connect(factory).map_err(|error| {
+                println!("launcher: {program}: gpu grant {} could not open a renderer: {error:?}", index + 1);
+                error
+            })?;
+            // SAFETY: CONNECT returned one new owned slot. Keep its kernel type unchecked here.
+            owners.push(unsafe { OwnedHandle::from_raw(raw) });
+            boot = boot.handle("gpu", raw);
+        }
+        Ok(boot)
     }
 
     /// Whether the image has program `name`, given alone or in its pack.
@@ -909,14 +1012,15 @@ impl Desktop<'_> {
         let mut present = self.present(&programs);
         let supervisor = present.pop().unwrap_or(false);
         let terminal = present.pop().unwrap_or(false);
+        let provider = Provider::select(b.value("graphics-provider"), b.value(gpu::VULKAN_DRIVER));
         self.available = ENTRIES
             .iter()
             .zip(present)
             .filter(|(_, here)| *here)
             .map(|(e, _)| e)
-            // The browser renders through a gpu grant, or on the CPU where that is configured.
-            .filter(|e| e.command != "browser" || supervisor
-                && (b.handle("gpu").is_some() || b.value("gpu-software") == Some("1")))
+            // Older bootstraps listed the browser only with a renderer or an explicit software setting.
+            .filter(|e| e.command != "browser" || supervisor && (provider != Some(Provider::Legacy)
+                || b.handle("gpu").is_some() || b.value("gpu-software") == Some("1")))
             .filter(|e| e.command != "python" || terminal)
             .map(|e| App::from_entry(e, &intl))
             .collect();
@@ -994,7 +1098,6 @@ impl Desktop<'_> {
              !entry.services.is_empty() || entry.helper.is_some()) {
             return Err(Error::AccessDenied);
         }
-        let graphics = Graphics::for_app(ARCHITECTURE, entry.environment == Environment::Native, entry.gpu);
         let mut request = LAUNCHER_ACTIVATE.to_vec();
         request.extend_from_slice(entry.program.as_bytes());
         sys::channel_write(self.windowd, &request, &[])?;
@@ -1018,23 +1121,39 @@ impl Desktop<'_> {
             }
             break;
         }
-        if entry.program == "oscar-browser-window" {
-            return self.start_browser(entry.picker);
+        if entry.program == "oscar-ladybird" && self.named.iter().any(|(process, name)|
+            name == &entry.program && sys::process_wait(*process, 0).is_err()) {
+            // The first instance may still be opening its window. Keep its
+            // profile exclusive during that interval as well as after activation.
+            return Err(Error::Busy);
         }
-        if graphics.native_agx && self.b.handles.iter().filter(|(name, _)| name == "gpu").count() != 1 {
-            return Err(Error::NoResources);
+        let provider = self.graphics_provider(&entry.program)?;
+        if entry.program == "oscar-browser-window" {
+            return self.start_browser(entry.picker, provider);
+        }
+        let native = entry.environment == Environment::Native;
+        let graphics = provider.for_app(native, entry.gpu);
+        if entry.gpu && graphics.connections == Connections::None {
+            println!("launcher: {}: the graphics provider has no renderer for this program", entry.program);
+            return Err(Error::NotSupported);
+        }
+        let driver = self.graphics_driver(&entry.program, graphics)?;
+        let mut owners = Vec::new();
+        let mut boot = self.renderers(&entry.program, graphics, Builder::default(), &mut owners)?;
+        if let Some(driver) = driver {
+            boot = boot.handle(gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+            owners.push(driver);
         }
         let (ours, theirs) = sys::channel_create()?;
+        // SAFETY: channel_create returned two owned slots. Sending moves only the server's end.
+        owners.push(unsafe { OwnedHandle::from_raw(ours) });
+        let server: OwnedHandle = unsafe { OwnedHandle::from_raw(theirs) };
         let mut request = LAUNCHER_CONNECT_APP.to_vec();
         request.extend_from_slice(entry.program.as_bytes());
-        if let Err(error) = sys::channel_write(self.windowd, &request, &[theirs]) {
-            let _ = sys::close(ours);
-            let _ = sys::close(theirs);
-            return Err(error);
-        }
+        sys::channel_write(self.windowd, &request, &[theirs])?;
+        let _ = server.into_raw();
         let (width, height) = self.fit(entry.size);
-        let mut boot = Builder::default()
-            .handle("window", ours)
+        boot = boot.handle("window", ours)
             .value("program", &entry.program)
             .value("width", &format!("{width}"))
             .value("height", &format!("{height}"));
@@ -1051,7 +1170,7 @@ impl Desktop<'_> {
         // service restarts (audiod::playback). The broker holds it, so it outlives this launcher's run too.
         if entry.audio {
             match self.services.as_mut().and_then(|broker| view(broker, AUDIO.1, AUDIO.2, Deadline::from_now(Duration::from_secs(5)))) {
-                Some(view) => boot = boot.handle(AUDIO.0, view.into_raw()),
+                Some(view) => boot = retained_handle(boot, &mut owners, AUDIO.0, view),
                 None => println!("launcher: no view of {}: the program runs silent", AUDIO.1),
             }
         }
@@ -1076,6 +1195,8 @@ impl Desktop<'_> {
             "VK_DRIVER_FILES",
             "EGL_PLATFORM",
             "DRI_PRIME",
+            "LIBGL_ALWAYS_SOFTWARE",
+            "GALLIUM_DRIVER",
             // What Settings' About page shows: the image's build time and commit, and the machine's model and chip
             // where the platform reports them.
             "image-time",
@@ -1087,27 +1208,14 @@ impl Desktop<'_> {
                 boot = boot.value(name, value);
             }
         }
-        if graphics.native_agx {
-            boot = boot.value("gpu-backend", "vulkan");
+        if let Some(backend) = graphics.backend {
+            boot = boot.value("gpu-backend", backend);
         }
         for (_, value) in self.b.values.iter().filter(|(key, _)| key == "arg") {
             boot = boot.value("arg", value);
         }
-        // The native Quake supervisor mints a separate connection for its hosted renderer.
-        if graphics.fresh_connection && !graphics.native_agx {
-            boot = dross_rt::protocol::gpu::renderers(self.b, boot)?;
-            // The factory too, as with apple-agxd below: the program's driver connects again when gpud restarts.
-            if let [(_, gpu)] = self.b.handles.iter().filter(|(name, _)| name == "gpu").collect::<Vec<_>>()[..]
-                && let Ok(copy) = sys::dup(*gpu, rights::ALL)
-            {
-                boot = boot.handle(dross_rt::protocol::gpu::FACTORY, copy);
-            }
-            if let Some(driver) = self.vulkan_driver()? {
-                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.into_raw());
-            }
-        }
         if entry.picker {
-            boot = self.picker_channel(boot)?;
+            boot = self.picker_channel(boot, &mut owners)?;
         }
         let granted = format!("grant/{}/", entry.program);
         let mut used = Vec::new();
@@ -1131,14 +1239,20 @@ impl Desktop<'_> {
         if let Some(helper) = entry.helper {
             let shipped_helper = self.shipped(helper);
             let image = shipped_helper.or_else(|| self.module(helper));
-            if let Some(image) = image {
-                boot = boot.handle(
-                    "helper",
-                    sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?,
-                );
-            }
+            let grant = image.map(|image| sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER));
             if let Some(memory) = shipped_helper {
                 let _ = sys::close(memory);
+            }
+            if let Some(grant) = grant {
+                let grant = grant?;
+                // SAFETY: each dup gives this launch one owned slot until the bootstrap moves it.
+                owners.push(unsafe { OwnedHandle::from_raw(grant) });
+                boot = boot.handle("helper", grant);
+                if let Some(endpoint) = self.b.handle("unix-launch") {
+                    let grant = sys::dup(endpoint, rights::READ | rights::WRITE | rights::TRANSFER)?;
+                    owners.push(unsafe { OwnedHandle::from_raw(grant) });
+                    boot = boot.handle("unix-launch", grant);
+                }
             }
         }
         let program = entry.program.as_str();
@@ -1147,7 +1261,7 @@ impl Desktop<'_> {
         let image = shipped
             .or_else(|| self.module(program))
             .ok_or(Error::InvalidArgs)?;
-        let started = self.run(entry, boot, image, program, graphics);
+        let started = self.run(entry, boot, owners, image, graphics);
         if let Some(memory) = shipped {
             let _ = sys::close(memory);
         }
@@ -1192,20 +1306,21 @@ impl Desktop<'_> {
         }
     }
 
-    fn browser_profile(&mut self) -> Result<Option<OwnedHandle>, Error> {
+    fn browser_profile(&mut self, program: &str) -> Result<Option<OwnedHandle>, Error> {
         let Some(broker) = self.services.as_mut() else { return Ok(None) };
         let until = Deadline::from_now(Duration::from_secs(10));
         let profile = broker.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until)
             .map_err(|error| format!("{error:?}"))
             .and_then(|connection| Directory::new(connection.endpoint).map_err(|error| format!("{error:?}")))
             .and_then(|mut root| {
-                for directory in [".apps", ".apps/oscar-browser-window"] {
+                let path = format!(".apps/{program}");
+                for directory in [".apps", path.as_str()] {
                     match root.create_directory(directory, until) {
                         Ok(()) | Err(FileError::Exists) => {}
                         Err(error) => return Err(format!("{directory}: {error:?}")),
                     }
                 }
-                root.open_directory_endpoint(".apps/oscar-browser-window", true, until)
+                root.open_directory_endpoint(&path, true, until)
                     .map_err(|error| format!("{error:?}"))
             });
         match profile {
@@ -1222,15 +1337,59 @@ impl Desktop<'_> {
 
     /// File `name` from the resource service, as a read-only memory.
     fn resource(&mut self, name: &str) -> Option<OwnedHandle> {
+        self.resource_with_length(name).map(|(memory, _)| memory)
+    }
+
+    fn resource_with_length(&mut self, name: &str) -> Option<(OwnedHandle, u64)> {
         if self.resources.is_none() {
             let view = view(self.services.as_mut()?, RESOURCES.1, RESOURCES.2, Deadline::from_now(Duration::from_secs(10)))?;
             self.resources = Some(oscar_resources::client::Resources::from_view(view));
         }
         // SAFETY: a memory handle the service gave this launcher alone.
-        self.resources.as_mut()?.memory(name).map(|(memory, _)| unsafe { OwnedHandle::from_raw(memory) })
+        self.resources.as_mut()?.memory(name).map(|(memory, length)| (unsafe { OwnedHandle::from_raw(memory) }, length))
     }
 
-    fn start_browser(&mut self, picker: bool) -> Result<(), Error> {
+    fn ladybird_grants(&mut self, mut boot: Builder, owners: &mut Vec<OwnedHandle>) -> Result<Builder, Error> {
+        for (program, grant) in [
+            ("oscar-ladybird-compositor", "ladybird-compositor-image"),
+            ("oscar-ladybird-request-server", "ladybird-request-server-image"),
+            ("oscar-ladybird-image-decoder", "ladybird-image-decoder-image"),
+            ("oscar-ladybird-web-content", "ladybird-web-content-image"),
+            ("oscar-ladybird-media-server", "ladybird-media-server-image"),
+            ("oscar-ladybird-audio-server", "ladybird-audio-server-image"),
+            ("oscar-ladybird-video-decoder", "ladybird-video-decoder-image"),
+            ("oscar-ladybird-web-rtc", "ladybird-web-rtc-image"),
+        ] {
+            let shipped: Option<OwnedHandle> = self.shipped(program).map(|memory| unsafe { OwnedHandle::from_raw(memory) });
+            let image = shipped.as_ref().map(|memory| memory.as_handle().as_raw())
+                .or_else(|| self.module(program)).ok_or(Error::NotFound)?;
+            let image: OwnedHandle = unsafe { OwnedHandle::from_raw(sys::dup(image,
+                rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE)?) };
+            boot = boot.handle(grant, image.as_handle().as_raw());
+            owners.push(image);
+        }
+        for (name, grant) in [("ladybird/resources", "ladybird-resources"),
+            (oscar_resources::CA_ROOTS, "ladybird-ca-roots"), ("fonts/NotoSans-Regular.ttf", "ladybird-ui-font")] {
+            let (memory, length) = self.resource_with_length(name).ok_or(Error::NotFound)?;
+            boot = boot.handle(grant, memory.as_handle().as_raw()).value(&format!("{grant}-size"), &format!("{length}"));
+            owners.push(memory);
+        }
+        let profile = self.browser_profile("oscar-ladybird")?.ok_or(Error::NotFound)?;
+        boot = boot.handle("files", profile.as_handle().as_raw());
+        owners.push(profile);
+        if let Some(url) = self.open_argument.clone() {
+            let selected = oscar_launcher::browser_launch::local_file(&url).map_err(|_| Error::InvalidArgs)?;
+            if let Some(path) = selected {
+                let file = self.open_picked(&path, oscar_file_chooser::OPEN).ok_or(Error::NotFound)?;
+                boot = boot.handle("ladybird-open-file", file.as_handle().as_raw()).value("ladybird-open-url", &url);
+                owners.push(file);
+            }
+            boot = boot.value("arg", &url);
+        }
+        Ok(boot)
+    }
+
+    fn start_browser(&mut self, picker: bool, provider: Provider) -> Result<(), Error> {
         let b = self.b;
         let fixture = match b.value("browser-page") {
             None => false, Some("fixture") => true, _ => return Err(Error::InvalidArgs),
@@ -1239,11 +1398,11 @@ impl Desktop<'_> {
         // refuses what it can't load.
         let opened = self.open_argument.clone();
         let url = opened.as_deref().or(b.value("browser-url"));
-        if url.is_some_and(|url| fixture || !browser_url(url)) {
+        if url.is_some_and(|url| fixture || !oscar_launcher::browser_launch::accepts_argument("oscar-browser-window", url)) {
             return Err(Error::InvalidArgs);
         }
-        // CPU rendering only where the desktop configures it; a missing renderer is never a fallback.
-        let software = b.value("gpu-software") == Some("1");
+        let graphics = provider.for_browser(b.value("gpu-software") == Some("1"));
+        let driver = self.graphics_driver("oscar-browser-window", graphics)?;
         // A shipped browser and supervisor take the place of the built-in ones, as for the other programs. A platform
         // that keeps the browser on its disk (the catalog's `disk`) has only the shipped ones.
         let shipped_supervisor: Option<OwnedHandle> =
@@ -1316,13 +1475,10 @@ impl Desktop<'_> {
         owners.push(unsafe { OwnedHandle::from_raw(child) });boot = boot.handle("child", child);
         // The GPU when the service gives a renderer; otherwise the CPU, so the browser still opens when the GPU is
         // down or lost (the page renders more slowly, nothing else changes).
-        let renderer = if software {
+        let renderer = if graphics.connections == Connections::None {
             None
         } else {
-            if b.handles.iter().filter(|(name,_)| name == "gpu").count() != 1 {
-                return Err(Error::NoResources);
-            }
-            match dross_rt::protocol::gpu::connect(b.handle("gpu").unwrap()).and_then(|raw| {
+            match gpu::connect(b.handle("gpu").unwrap()).and_then(|raw| {
                 // The common CONNECT returns a renderer Channel, never a factory.
                 let original = unsafe { OwnedHandle::from_raw(raw) };
                 sys::channel_progress(raw)?;
@@ -1340,8 +1496,8 @@ impl Desktop<'_> {
                 boot = boot.handle("gpu", grant.as_handle().as_raw());
                 owners.push(grant);
                 // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
-                if let Some(driver) = self.vulkan_driver()? {
-                    boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+                if let Some(driver) = driver {
+                    boot = boot.handle(gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
                     owners.push(driver);
                 }
             }
@@ -1363,7 +1519,7 @@ impl Desktop<'_> {
         }
         // Its profile: a directory of its own within the user's files, never the files themselves.
         // Without a files service (no disk) it keeps its data in memory.
-        if let Some(profile) = self.browser_profile()? {
+        if let Some(profile) = self.browser_profile("oscar-browser-window")? {
             boot = boot.handle("files", profile.as_handle().as_raw());
             owners.push(profile);
         }
@@ -1411,10 +1567,11 @@ impl Desktop<'_> {
         &mut self,
         entry: &App,
         boot: Builder,
+        mut owners: Vec<OwnedHandle>,
         image: Handle,
-        program: &str,
         graphics: Graphics,
     ) -> Result<(), Error> {
+        let program = entry.program.as_str();
         // The window goes to the terminal, and the program gets the other end of the terminal's stream.
         if entry.command == "python" {
             let shipped = self.shipped("oscar-terminal");
@@ -1422,94 +1579,73 @@ impl Desktop<'_> {
                 .or_else(|| self.module("oscar-terminal"))
                 .ok_or(Error::InvalidArgs)?;
             let (stream, console) = sys::channel_create()?;
-            let mut boot = boot.handle("terminal", stream).value("title", &entry.name);
+            let console = unsafe { OwnedHandle::from_raw(console) };
+            let mut boot = retained_handle(boot, &mut owners, "terminal", unsafe { OwnedHandle::from_raw(stream) }).value("title", &entry.name);
             // The terminal draws the program's text, with the fonts the program's reach gives.
             if entry.services.contains(&RESOURCES)
                 && let Some(broker) = &mut self.services
                 && let Some(view) = view(broker, RESOURCES.1, RESOURCES.2, Deadline::from_now(Duration::from_secs(35)))
             {
-                boot = boot.handle(RESOURCES.0, view.into_raw());
+                boot = retained_handle(boot, &mut owners, RESOURCES.0, view);
             }
-            let window = boot.send()?;
-            let started = sys::spawn(terminal, "oscar-terminal", Some(window), u64::MAX);
+            let started = spawn::native(terminal, "oscar-terminal", boot, owners);
             if let Some(memory) = shipped {
                 let _ = sys::close(memory);
             }
             self.running.push(started?);
-            let python = self
-                .connect(entry, Builder::default().handle("console", console))?
-                .send()?;
-            self.running
-                .push(sys::spawn(image, program, Some(python), u64::MAX)?);
+            let mut python_owners = Vec::new();
+            let boot = retained_handle(Builder::default(), &mut python_owners, "console", console);
+            let boot = self.connect(entry, boot, &mut python_owners)?;
+            self.running.push(spawn::native(image, program, boot, python_owners)?);
             return Ok(());
         }
-        let mut boot = self.connect(entry, boot)?;
-        // Resolve the image, files and services before minting the renderer.
-        // Retain received capability custody until successful bootstrap MOVE;
-        // no protocol annotation is treated as a kernel Channel type check.
-        let mut renderer = Vec::new();
-        if graphics.native_agx {
-            renderer.try_reserve_exact(4).map_err(|_| Error::NoMemory)?;
-            let factory = self.b.handle("gpu").ok_or(Error::NoResources)?;
-            let raw = dross_rt::protocol::gpu::connect(factory)?;
-            // SAFETY: CONNECT returns one new owned slot. Keep it untyped until
-            // the renderer's native client verifies actual Channel type/rights.
-            let owner: OwnedHandle = unsafe { OwnedHandle::from_raw(raw) };
-            boot = boot.handle("gpu", owner.as_handle().as_raw());
-            renderer.push(owner);
-            // The factory too, as windowd gets it from the session: the program's driver module holds it and connects
-            // again when apple-agxd restarts (native-agx hold_factory, Files::revive), so the program sees a lost device
-            // it can make again rather than a GPU gone for good (ARCHITECTURE.md §2.5, GPU).
-            if let Ok(copy) = sys::dup(factory, rights::ALL) {
-                // SAFETY: a new slot this process owns until the bootstrap moves it.
-                let copy = unsafe { OwnedHandle::from_raw(copy) };
-                boot = boot.handle(dross_rt::protocol::gpu::FACTORY, copy.as_handle().as_raw());
-                renderer.push(copy);
-            }
-            // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
-            if let Some(driver) = self.vulkan_driver()? {
-                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
-                renderer.push(driver);
-            }
+        let mut boot = self.connect(entry, boot, &mut owners)?;
+        if program == "oscar-ladybird" {
+            boot = self.ladybird_grants(boot, &mut owners)?;
         }
-        // Its folder in the user's files, as its `files`. The AGX route keeps custody until the bootstrap moves it;
-        // the others give it to the bootstrap now (a start that fails before sending it leaves it open).
         if let Some(directory) = entry.folder.as_deref().and_then(|name| self.user_folder(name)) {
             boot = boot.handle("files", directory.as_handle().as_raw());
-            if graphics.native_agx {
-                renderer.push(directory);
-            } else {
-                let _ = directory.into_raw();
-            }
+            owners.push(directory);
         }
         if entry.environment == Environment::Native {
-            let started = if graphics.native_agx {
-                spawn::native(image, program, boot, renderer)
-            } else {
-                bootstrap::spawn(image, program, boot, u64::MAX)
-            };
-            let process = started?;
+            let process = spawn::native(image, program, boot, owners)?;
             if graphics.checked_close {
-                // A native renderer must receive ordinary CloseRequested and
-                // prove a normal exit before the compositor may be stopped.
+                // CloseRequested and a normal exit are required before stopping the compositor.
                 self.graphics_owned.push(process);
             }
             self.running.push(process);
             return Ok(());
         }
         let boot = boot.send()?;
+        for owner in owners {
+            let _ = owner.into_raw();
+        }
         let iwad = self.b.value("iwad").unwrap_or("/freedoom1.wad");
         let doom = ["oscar-doom", "-iwad", iwad, "-warp", "1", "1", "-nosound"];
         let plain = [program];
         let argv: &[&str] = if entry.command == "doom" { &doom } else { &plain };
-        let environment = ["HOME=/root"];
-        let process = match sys::spawn_linux(image, argv, &environment, Some(boot)) {
+        // A Linux GPU app reads the bootstrap itself. The preload uses the handles the SDK publishes.
+        let mut loader = Vec::new();
+        if graphics.linux_loader {
+            for key in ["LD_LIBRARY_PATH", "LD_PRELOAD", "VK_DRIVER_FILES", "EGL_PLATFORM", "DRI_PRIME"] {
+                if let Some(value) = self.b.value(key) {
+                    loader.push(format!("{key}={value}"));
+                }
+            }
+            loader.push(String::from("DROSS_BOOTSTRAP=1"));
+        }
+        let environment: Vec<_> = core::iter::once("HOME=/root")
+            .chain(loader.iter().map(String::as_str)).collect();
+        let process = match sys::spawn_linux_on(self.b.handle("unix-launch"), image, argv, &environment, Some(boot)) {
             Ok(p) => p,
             Err(e) => {
                 let _ = sys::close(boot);
                 return Err(e);
             }
         };
+        if graphics.checked_close {
+            self.graphics_owned.push(process);
+        }
         self.running.push(process);
         Ok(())
     }
@@ -1662,12 +1798,12 @@ impl Desktop<'_> {
     }
 
     /// A `picker` channel for the app being started: its end goes in `boot`, this end is kept once the app runs.
-    fn picker_channel(&mut self, boot: Builder) -> Result<Builder, Error> {
+    fn picker_channel(&mut self, boot: Builder, owners: &mut Vec<OwnedHandle>) -> Result<Builder, Error> {
         let (ours, theirs) = sys::channel_create()?;
         if let Some(earlier) = self.new_picker.replace(ours) {
             let _ = sys::close(earlier);
         }
-        Ok(boot.handle(oscar_file_chooser::BOOTSTRAP, theirs))
+        Ok(retained_handle(boot, owners, oscar_file_chooser::BOOTSTRAP, unsafe { OwnedHandle::from_raw(theirs) }))
     }
 
     fn forget_picker(&mut self, client: PickerClient) {
@@ -1716,11 +1852,19 @@ impl Desktop<'_> {
 
     /// One request from app `at`: it starts the chooser, unless one is open already.
     fn picker_request(&mut self, at: usize, bytes: &[u8], handles: &[Handle]) {
-        use oscar_file_chooser::{BAD_STATE, MALFORMED, Request, SAVE};
+        use oscar_file_chooser::{BAD_STATE, CANCEL, CANCELED, MALFORMED, Request, SAVE};
         let channel = self.pickers[at].channel;
         let program = self.pickers[at].program.clone();
         let request = Request::decode(bytes);
-        let (Some(request), &[window]) = (request.clone(), handles) else {
+        if let Some(request) = request.as_ref().filter(|request| request.op == CANCEL && handles.is_empty()) {
+            if self.picking.as_ref().is_some_and(|picking| picking.channel == channel && picking.id == request.id) {
+                let picking = self.picking.take().unwrap();
+                self.end_chooser(picking, false);
+            }
+            Self::picker_reply(channel, request.id, CANCELED, "", None);
+            return;
+        }
+        let (Some(request), &[window]) = (request.clone().filter(|request| request.op != CANCEL), handles) else {
             for handle in handles {
                 let _ = sys::close(*handle);
             }
@@ -1749,12 +1893,12 @@ impl Desktop<'_> {
     /// Starts oscar-file-chooser in `window` over the user's files, read-only. Its process and the channel it answers on.
     fn start_chooser(&mut self, request: &oscar_file_chooser::Request, window: Handle) -> Result<(Handle, Handle), i32> {
         use oscar_file_chooser::{CHOOSER, SAVE, UNAVAILABLE};
-        let unavailable = |window: Handle| {
-            let _ = sys::close(window);
-            UNAVAILABLE
-        };
-        let shipped = self.shipped(CHOOSER);
-        let Some(image) = shipped.or_else(|| self.module(CHOOSER)) else { return Err(unavailable(window)) };
+        // The request moved this window here. Retain it and every acquired
+        // attachment until the bootstrap MOVE succeeds, including early exits.
+        let window = unsafe { OwnedHandle::from_raw(window) };
+        let shipped: Option<OwnedHandle> = self.shipped(CHOOSER).map(|image| unsafe { OwnedHandle::from_raw(image) });
+        let image = shipped.as_ref().map(|image| image.as_handle().as_raw())
+            .or_else(|| self.module(CHOOSER)).ok_or(UNAVAILABLE)?;
         let until = Deadline::from_now(Duration::from_secs(10));
         let files = self
             .services
@@ -1762,21 +1906,15 @@ impl Desktop<'_> {
             .and_then(|broker| broker.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until).ok())
             .and_then(|connection| Directory::new(connection.endpoint).ok())
             .and_then(|mut root| root.open_directory_endpoint("", false, until).ok());
-        let Some(files) = files else {
-            if let Some(memory) = shipped {
-                let _ = sys::close(memory);
-            }
-            return Err(unavailable(window));
-        };
-        let (answer, theirs) = match sys::channel_create() {
-            Ok(pair) => pair,
-            Err(_) => return Err(unavailable(window)),
-        };
+        let files = files.ok_or(UNAVAILABLE)?;
+        let (answer, theirs) = sys::channel_create().map_err(|_| UNAVAILABLE)?;
+        let answer: OwnedHandle = unsafe { OwnedHandle::from_raw(answer) };
+        let theirs = unsafe { OwnedHandle::from_raw(theirs) };
         let (width, height) = self.fit(CHOOSER_SIZE);
-        let mut boot = Builder::default()
-            .handle("window", window)
-            .handle("files", files.into_raw())
-            .handle("answer", theirs)
+        let mut owners = Vec::new();
+        let boot = retained_handle(Builder::default(), &mut owners, "window", window);
+        let boot = retained_handle(boot, &mut owners, "files", files);
+        let mut boot = retained_handle(boot, &mut owners, "answer", theirs)
             .value("mode", if request.op == SAVE { "save" } else { "open" })
             .value("extensions", &request.extensions.join(","))
             .value("name", &request.name)
@@ -1788,25 +1926,20 @@ impl Desktop<'_> {
         // Its fonts, as the apps get theirs; or the launcher's own pack.
         let resources = self.services.as_mut().and_then(|broker| view(broker, RESOURCES.1, RESOURCES.2, until));
         match resources {
-            Some(view) => boot = boot.handle(RESOURCES.0, view.into_raw()),
+            Some(view) => boot = retained_handle(boot, &mut owners, RESOURCES.0, view),
             None => {
                 if let Some(pack) = self.b.handle("fonts-pack").and_then(|pack| sys::dup(pack, rights::READ | rights::MAP | rights::TRANSFER).ok()) {
-                    boot = boot.handle("fonts-pack", pack);
+                    boot = retained_handle(boot, &mut owners, "fonts-pack", unsafe { OwnedHandle::from_raw(pack) });
                 }
             }
         }
-        let started = bootstrap::spawn(image, CHOOSER, boot, u64::MAX);
-        if let Some(memory) = shipped {
-            let _ = sys::close(memory);
-        }
-        match started {
+        match spawn::native(image, CHOOSER, boot, owners) {
             Ok(process) => {
-                let _ = sys::channel_bind(answer, self.notify, 1 << PICKER_BIT);
-                Ok((process, answer))
+                let _ = sys::channel_bind(answer.as_handle().as_raw(), self.notify, 1 << PICKER_BIT);
+                Ok((process, answer.into_raw()))
             }
             Err(error) => {
                 println!("launcher: {CHOOSER}: {error:?}");
-                let _ = sys::close(answer);
                 Err(UNAVAILABLE)
             }
         }
@@ -1869,17 +2002,6 @@ impl Desktop<'_> {
         let _ = sys::close(picking.chooser);
     }
 
-    fn programs(&self) -> Vec<Program> {
-        self.available
-            .iter()
-            .filter(|e| !e.test)
-            .map(|e| Program {
-                command: e.command.clone(),
-                name: e.name.clone(),
-            })
-            .collect()
-    }
-
     /// The window, until it's dismissed or something is chosen. A hot key while open closes it.
     /// Answers programs started from a shell that ask for a reach (dross_rt::shell_grant, from unixd on
     /// `shell-grants`): by the user's standing grant, or by asking. A yes is the connection an application with
@@ -1888,7 +2010,7 @@ impl Desktop<'_> {
     fn shell_grants(&mut self, notify: Handle) {
         let Some(channel) = self.b.handle("shell-grants") else { return };
         loop {
-            let mut bytes = [0u8; 160];
+            let mut bytes = [0u8; oscar_launcher::browser_launch::SHELL_REQUEST_BYTES];
             let mut handles = [Handle(0); 2];
             let Ok((length, count)) = sys::channel_read(channel, &mut bytes, &mut handles, 0) else { return };
             for handle in &handles[..count] {
@@ -1929,7 +2051,7 @@ impl Desktop<'_> {
         println!("launcher: open {} from a shell (pid {})", entry.command, request.pid);
         // Only the browser takes an argument, a page to start at; anything else given one doesn't start.
         if !request.argument.is_empty() {
-            if entry.program != "oscar-browser-window" || !browser_url(&request.argument) {
+            if !oscar_launcher::browser_launch::accepts_argument(&entry.program, &request.argument) {
                 println!("launcher: {} takes no such argument", entry.command);
                 return Error::InvalidArgs as i32;
             }
@@ -2004,6 +2126,10 @@ impl Desktop<'_> {
             if let Some(decision) = prompt.handle(&event) {
                 return Ok(decision);
             }
+            // The power dialog goes over the question, which waits for it.
+            if self.power_asked() {
+                self.power_dialog(notify);
+            }
         }
     }
     fn run_window(&mut self, notify: Handle) -> Result<Option<App>, BackendError> {
@@ -2026,14 +2152,14 @@ impl Desktop<'_> {
             intl,
         };
         let mut ui = Ui::open(backend, options)?;
-        let mut programs = self.programs();
-        // With powerd's `power-menu` route, the list also ends the session.
         let power = self.b.handle("power-menu");
-        if power.is_some() {
-            let intl = Intl::new(&tags);
-            programs.push(Program { command: "restart".into(), name: intl.format(&m::restart()) });
-            programs.push(Program { command: "shut down".into(), name: intl.format(&m::shut_down()) });
-        }
+        let actions = menu_actions(self.available.iter().filter(|app| !app.test).cloned(), power.is_some());
+        let intl = Intl::new(&tags);
+        let programs: Vec<_> = actions.iter().map(|action| match action {
+            MenuAction::App(app) => Program { command: app.command.clone(), name: app.name.clone() },
+            MenuAction::Restart => Program { command: "restart".into(), name: intl.format(&m::restart()) },
+            MenuAction::ShutDown => Program { command: "shut down".into(), name: intl.format(&m::shut_down()) },
+        }).collect();
         let mut launcher = Launcher::build(&mut ui, &programs);
         if self.b.value("touch") == Some("1") {
             launcher.finger_sized(&mut ui);
@@ -2048,17 +2174,20 @@ impl Desktop<'_> {
                 event => match launcher.handle(&mut ui, event) {
                     Outcome::Stay => {}
                     Outcome::Dismiss => return Ok(None),
-                    Outcome::Launch(index) if index >= self.available.len() => {
-                        let request: &[u8] = if programs[index].command == "restart" { b"rest" } else { b"poff" };
+                    Outcome::Launch(index) => {
+                        let request: &[u8] = match &actions[index] {
+                            MenuAction::App(app) => return Ok(Some(app.clone())),
+                            MenuAction::Restart => b"rest",
+                            MenuAction::ShutDown => b"poff",
+                        };
                         if let Some(channel) = power {
                             let _ = sys::channel_write(channel, request, &[]);
                         }
                         return Ok(None);
                     }
-                    Outcome::Launch(index) => return Ok(Some(self.available[index].clone())),
                 },
             }
-            if self.hot_key_pressed() {
+            if self.hot_key_pressed() || self.power_asked() {
                 return Ok(None);
             }
         }
@@ -2068,6 +2197,8 @@ impl Desktop<'_> {
     fn heard(&mut self, message: &[u8]) -> bool {
         if message == LAUNCHER_HOT_KEY {
             self.pending_hot_key = true;
+        } else if message == LAUNCHER_POWER_KEY {
+            self.pending_power = true;
         } else if let Some(count) = message.strip_prefix(LAUNCHER_SURFACES)
             && let Ok(count) = <[u8; 4]>::try_from(count)
         {
@@ -2085,6 +2216,83 @@ impl Desktop<'_> {
             return false;
         }
         true
+    }
+
+    /// Whether the power button or the power key asked for the power dialog: powerd's `power-menu` and the window
+    /// server, read through. `ok`, powerd's answer to a choice, needs nothing.
+    fn power_asked(&mut self) -> bool {
+        let mut bytes = [0u8; 256];
+        if let Some(menu) = self.b.handle("power-menu") {
+            while let Ok((n, _)) = sys::channel_read(menu, &mut bytes, &mut [], 0) {
+                self.pending_power |= &bytes[..n] == POWER_ASK;
+            }
+        }
+        while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
+            self.heard(&bytes[..n]);
+        }
+        self.pending_power
+    }
+
+    /// The power dialog (oscar_launcher::PowerDialog), in a system window over everything, until the user chooses. Shut
+    /// Down and Restart go to powerd as the menu's do; Cancel tells it nothing ends. powerd hears `show` once it's up,
+    /// and powers off by itself if it doesn't. Another press while it's open keeps it open, and powerd hears so again.
+    fn power_dialog(&mut self, notify: Handle) {
+        self.pending_power = false;
+        let Some(power) = self.b.handle("power-menu") else {
+            println!("launcher: the power key asked for the power dialog, but this session has no power route");
+            return;
+        };
+        let opened = (|| {
+            let (ours, theirs) = sys::channel_create().map_err(|_| BackendError::Disconnected)?;
+            sys::channel_write(self.windowd, LAUNCHER_CONNECT_SYSTEM, &[theirs]).map_err(|_| BackendError::Disconnected)?;
+            let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
+            let intl = Intl::new(&tags);
+            let title = intl.format(&m::power_title());
+            let touch = self.b.value("touch") == Some("1");
+            let (width, height) = self.fit((POWER_WIDTH, if touch { POWER_TOUCH_HEIGHT } else { POWER_HEIGHT }));
+            let backend = WindowBackend::open_shared(ours, width, height, &title, notify).map_err(|_| BackendError::Disconnected)?;
+            Ui::open(backend, UiOptions { width, height, scale: 1, text: self.text(), intl })
+        })();
+        let mut ui = match opened {
+            Ok(ui) => ui,
+            Err(error) => {
+                println!("launcher: the power dialog didn't open: {error:?}");
+                return;
+            }
+        };
+        let dialog = PowerDialog::build(&mut ui);
+        if self.b.value("touch") == Some("1") {
+            dialog.finger_sized(&mut ui);
+        }
+        // Drawn before powerd hears it's up.
+        if let Err(error) = ui.frame() {
+            println!("launcher: the power dialog didn't draw: {error:?}");
+            return;
+        }
+        let _ = sys::channel_write(power, POWER_SHOWN, &[]);
+        println!("launcher: power dialog shown");
+        loop {
+            if self.stop_requested() {
+                return;
+            }
+            let event = match ui.wait(sys::after_ms(100)) {
+                Ok(event) => event,
+                Err(error) => {
+                    println!("launcher: the power dialog closed: {error:?}");
+                    return;
+                }
+            };
+            if let Some(choice) = dialog.handle(&mut ui, &event) {
+                println!("launcher: power dialog: {choice:?}");
+                let _ = sys::channel_write(power, choice.request(), &[]);
+                return;
+            }
+            if self.power_asked() {
+                self.pending_power = false;
+                println!("launcher: power dialog kept open for another press");
+                let _ = sys::channel_write(power, POWER_SHOWN, &[]);
+            }
+        }
     }
 
     fn hot_key_pressed(&mut self) -> bool {
@@ -2141,14 +2349,6 @@ struct Job {
     leader: Handle,
     account: Handle,
     program: String,
-}
-
-/// A start page the browser may be given: an absolute http(s) URL of bounded length, as one word.
-fn browser_url(url: &str) -> bool {
-    url.len() <= 2048
-        && (url.starts_with("http://") || url.starts_with("https://"))
-        && url.len() > url.find("//").unwrap() + 2
-        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 /// A view of `service` alone, for a program to connect through again when the service has restarted.
@@ -2220,6 +2420,9 @@ fn main(bootstrap: Handle) -> i32 {
     let windowd = b.handle("windowd").expect("window server channel");
     let notify = sys::notify_create().expect("notification");
     sys::channel_bind(windowd, notify, 1 << WINDOW_SERVER_BIT).expect("bind window server");
+    if let Some(menu) = b.handle("power-menu") {
+        sys::channel_bind(menu, notify, 1 << POWER_BIT).expect("bind power menu");
+    }
     if let Some(control) = b.handle("control") {
         sys::channel_bind(control, notify, 1 << CONTROL_BIT).expect("bind session control");
     }
@@ -2239,6 +2442,7 @@ fn main(bootstrap: Handle) -> i32 {
         .collect();
     let mut desktop = Desktop {
         pending_hot_key: false,
+        pending_power: false,
         pending_open: Vec::new(),
         published: Vec::new(),
         window_surfaces: None,
@@ -2310,6 +2514,10 @@ fn main(bootstrap: Handle) -> i32 {
         }
         let pressed = desktop.hot_key_pressed();
         desktop.open_tapped();
+        if desktop.power_asked() {
+            desktop.power_dialog(notify);
+            continue;
+        }
         if !pressed {
             continue;
         }
@@ -2319,6 +2527,8 @@ fn main(bootstrap: Handle) -> i32 {
                     println!("launcher: {} didn't start: {error:?}", entry.command);
                 }
             }
+            // The menu closed for the power dialog.
+            Ok(None) if desktop.pending_power => desktop.power_dialog(notify),
             Ok(None) => {}
             Err(error) => {
                 // The window server has gone: the session is over.

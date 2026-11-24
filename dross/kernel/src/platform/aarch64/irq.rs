@@ -216,10 +216,10 @@ pub fn drain_deferred_fiq() {
 /// Only the fixed byte-copy leaf and Gate checkpoint scopes may open F.
 /// No callback, page lookup or other descent may run before this guard drops.
 pub struct CutoffWindow(Option<bool>);
-// Exact emitted entry/urgent callgraph: results/apple-m2/20261110-preflight/
-// audio/cutoff-latency-guarded-1/codegen-audit-1/. Requalify all open-F
+// Exact emitted entry/urgent call graph: results/kernel-boundary-hardware-20261123/
+// hallow/qualified-elf-audits/. Requalify all open-F
 // leaf callees after changes to code generation or the urgent path.
-const CUTOFF_URGENT_STACK_BYTES: u64 = 784;
+const CUTOFF_URGENT_STACK_BYTES: u64 = 816;
 #[inline(always)]
 fn cutoff_stack_room(sp: u64, limit: u64, top: u64) -> bool {
     sp <= top

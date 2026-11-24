@@ -222,6 +222,7 @@ fn list_files(files: &mut Directory, folder: &str) -> Result<Vec<FileEntry>, Fil
 /// The Linux helper, once it's been asked for.
 struct Helper {
     image: Option<Handle>,
+    launch: Option<Handle>,
     channel: Option<Handle>,
     source: u32,
     /// What the channel won't take yet, in order.
@@ -257,15 +258,30 @@ impl Helper {
         let Some(image) = self.image else { return false };
         let Ok((ours, theirs)) = sys::channel_create() else { return false };
         let boot = dross_rt::bootstrap::Builder::default().handle("control", theirs);
-        let started = boot.send().and_then(|boot| sys::spawn_linux(image, &["six-run"], &["HOME=/root"], Some(boot)));
-        if let Err(e) = started {
-            println!("can't start six-run: {e:?}");
-            let _ = sys::close(ours);
-            return false;
-        }
+        let boot = match boot.send() {
+            Ok(boot) => boot,
+            Err(_) => {
+                let _ = sys::close(theirs);
+                let _ = sys::close(ours);
+                return false;
+            }
+        };
+        let process = match sys::spawn_linux_on(self.launch, image, &["six-run"], &["HOME=/root"], Some(boot)) {
+            Ok(process) => process,
+            Err(error) => {
+                println!("can't start six-run: {error:?}");
+                let _ = sys::close(boot);
+                let _ = sys::close(ours);
+                return false;
+            }
+        };
+        let _ = sys::close(process);
         match ui.backend_mut().watch(ours) {
             Ok(source) => self.source = source,
-            Err(_) => return false,
+            Err(_) => {
+                let _ = sys::close(ours);
+                return false;
+            }
         }
         self.channel = Some(ours);
         true
@@ -473,7 +489,7 @@ fn main(bootstrap: Handle) -> i32 {
     }
     let mut dialog: Option<Ui<WindowBackend>> = None;
     let mut waiter = AnyWindow::new();
-    let mut helper = Helper { image: b.handle("helper"), channel: None, source: 0, waiting: Default::default() };
+    let mut helper = Helper { image: b.handle("helper"), launch: b.handle("unix-launch"), channel: None, source: 0, waiting: Default::default() };
     loop {
         if app.closed {
             return 0;

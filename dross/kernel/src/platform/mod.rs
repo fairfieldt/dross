@@ -1,5 +1,6 @@
 //! Execution mechanisms supplied by the selected board/firmware backend.
 pub(crate) mod device_timestamp;
+pub(crate) mod owner;
 
 /// Cache maintenance is privileged on AArch64. The caller first validates an
 /// owned RAM object/range; no user VA or physical-address operand reaches here.
@@ -156,29 +157,6 @@ pub(crate) fn audio_cutoff_query(p:&alloc::sync::Arc<crate::process::Process>,h:
     #[cfg(target_arch="aarch64")] return crate::board::audio_cutoff::query(p,h,epoch);
     #[cfg(not(target_arch="aarch64"))] {let _=(p,h,epoch);Err(dross_abi::Error::NotSupported)}
 }
-pub(crate) fn audio_cutoff_handle_closed(p:&crate::process::Process,h:u32,e:&crate::object::Entry)->Result<(),dross_abi::Error>{
-    #[cfg(target_arch="aarch64")] return crate::board::audio_cutoff::handle_closed(p,h,e);
-    #[cfg(not(target_arch="aarch64"))] {let _=(p,h,e);Ok(())}
-}
-pub(crate) fn audio_cutoff_process_dying(p:&crate::process::Process){
-    #[cfg(target_arch="aarch64")] crate::board::audio_cutoff::process_dying(p);
-    #[cfg(not(target_arch="aarch64"))] let _=p;
-}
-
-/// A process with no threads left: platform authority it held is released after a proof (DRIVER-RESTART.md section 3).
-pub(crate) fn process_gone(p:&crate::process::Process){
-    #[cfg(target_arch="aarch64")] crate::iommu::process_gone(p);
-    // Then its power leases, which the next holder of a released domain must show.
-    #[cfg(target_arch="aarch64")] crate::board::qcom_power::process_gone(p);
-    #[cfg(not(target_arch="aarch64"))] let _=p;
-}
-
-/// PCIe has no runtime stop receipt. Death seals the exact epoch and retains.
-pub(crate) fn pcie_dma_process_dying(p:&crate::process::Process){
-    #[cfg(target_arch="aarch64")] crate::iommu::pcie_process_dying(p);
-    #[cfg(not(target_arch="aarch64"))] let _=p;
-}
-
 pub(crate) fn sio_admac_deny_home()->Result<(),dross_abi::Error>{
     #[cfg(target_arch="aarch64")] return crate::board::sio_admac_deny::home();
     #[cfg(not(target_arch="aarch64"))] Err(dross_abi::Error::NotSupported)
@@ -191,15 +169,6 @@ pub(crate) fn sio_admac_deny_query(p:&alloc::sync::Arc<crate::process::Process>,
     #[cfg(target_arch="aarch64")] return crate::board::sio_admac_deny::query(p,h,epoch);
     #[cfg(not(target_arch="aarch64"))] {let _=(p,h,epoch);Err(dross_abi::Error::NotSupported)}
 }
-pub(crate) fn sio_admac_deny_handle_closed(p:&crate::process::Process,h:u32,e:&crate::object::Entry){
-    #[cfg(target_arch="aarch64")] crate::board::sio_admac_deny::handle_closed(p,h,e);
-    #[cfg(not(target_arch="aarch64"))] let _=(p,h,e);
-}
-pub(crate) fn sio_admac_deny_process_dying(p:&crate::process::Process){
-    #[cfg(target_arch="aarch64")] crate::board::sio_admac_deny::process_dying(p);
-    #[cfg(not(target_arch="aarch64"))] let _=p;
-}
-
 pub(crate) fn pcie_dependent(p:&alloc::sync::Arc<crate::process::Process>,a:[u64;6])->Result<u64,dross_abi::Error>{
     #[cfg(target_arch="aarch64")] return crate::board::pcie_dma::dependent(p,a);
     #[cfg(not(target_arch="aarch64"))] {let _=(p,a);Err(dross_abi::Error::NotSupported)}
@@ -212,31 +181,10 @@ pub(crate) fn pcie_cold_deny_progress(p:&alloc::sync::Arc<crate::process::Proces
     #[cfg(target_arch="aarch64")] crate::board::pcie_dma::cold_progress(p,h,op,epoch,index,stage,outcome);
     #[cfg(not(target_arch="aarch64"))] let _=(p,h,op,epoch,index,stage,outcome);
 }
-pub(crate) fn pcie_cold_deny_handle_closed(p:&crate::process::Process,h:u32,e:&crate::object::Entry){
-    #[cfg(target_arch="aarch64")] crate::board::pcie_dma::cold_handle_closed(p,h,e);
-    #[cfg(not(target_arch="aarch64"))] let _=(p,h,e);
-}
-
-pub(crate) fn pmgr_handle_closed(p:&crate::process::Process,h:u32,e:&crate::object::Entry){
-    #[cfg(target_arch="aarch64")] crate::board::pmgr_owner::closed(p,h,e);
-    #[cfg(not(target_arch="aarch64"))] let _=(p,h,e);
-}
-
 pub(crate) fn sio_guard(p:&alloc::sync::Arc<crate::process::Process>,r:dross_abi::sio_admac_guard::Request)->Result<dross_abi::sio_admac_guard::Reply,dross_abi::Error>{
     #[cfg(target_arch="aarch64")] return crate::board::sio_admac_deny::guard(p,r);
     #[cfg(not(target_arch="aarch64"))] {let _=(p,r);Err(dross_abi::Error::NotSupported)}
 }
 pub(crate) fn sio_guard_output_failed(){
     #[cfg(target_arch="aarch64")] crate::board::sio_admac_deny::guard_output_failed();
-}
-/// Reserved shared platform controls cannot be recovered through a broader physical grant.
-pub fn platform_power_mmio_owned(physical:u64,bytes:u64)->bool {
-    #[cfg(target_arch = "aarch64")]
-    return crate::board::qcom_power::kernel_mmio_owned(physical,bytes)
-        || crate::board::finite_watchdog_mmio_owned(physical,bytes)
-        || crate::board::adsp_inventory_mmio_owned(physical,bytes)
-        || crate::board::qcom_pmic::kernel_mmio_owned(physical,bytes)
-        || crate::board::qcom_adsp_start::kernel_mmio_owned(physical,bytes);
-    #[cfg(not(target_arch = "aarch64"))]
-    {let _=(physical,bytes);false}
 }

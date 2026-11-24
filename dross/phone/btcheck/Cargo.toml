@@ -6,9 +6,13 @@ license = "GPL-2.0-only"
 
 [workspace]
 
+[features]
+ensured-wcn-census=[]
+
 [dependencies]
 dross-rt = { path = "../../user/rt" }
 qca-bt = { path = "../../../driver/qca-bt" }
+qcom-geni = { path = "../../../driver/qcom-geni" }
 bt-host = { path = "../../../driver/bt-host" }
 oscar-bluetooth-control = { path = "../../user/bluetooth-control" }
 phone-bt-owner = { path = "../../user/bt-owner" }

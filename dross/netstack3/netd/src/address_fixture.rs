@@ -215,11 +215,12 @@ pub fn run(seed: &mut super::seed::Seed) -> Result<(), Failure> {
     let request = link.dhcp(10, 3, "request")?;
     check(request.requested == Some(FIRST) && !request.unicast, "request names the offer")?;
     link.answer(&request, 5, FIRST, 2, 4, 30)?;
-    // No frame may use it until the probe ends: then the service says it's ready.
+    // The service can accept local requests before DHCP finishes probing this address.
     let probe = link.wait(5, &mut |f| arp_source(f, FIRST).is_some(), "ARP probe")?;
     check(arp_source(&probe, FIRST) == Some([0; 4]), "probe has no source address")?;
     let mut bytes = [0; 8];
     sys::channel_read(ready.as_handle().as_raw(), &mut bytes, &mut [], sys::after_ms(10000))?;
+    link.wait(5, &mut |f| arp_source(f, FIRST) == Some(FIRST), "first lease announcement")?;
     check_source(&link, &mut network, FIRST, "stack uses the lease")?;
     // Renewal: to the server, from the address, and the address stays.
     let renew = link.dhcp(5, 3, "renewal")?;
@@ -241,7 +242,7 @@ pub fn run(seed: &mut super::seed::Seed) -> Result<(), Failure> {
     link.answer(&again, 2, SECOND, 2, 4, 30)?;
     let request = link.dhcp(10, 3, "second request")?;
     link.answer(&request, 5, SECOND, 2, 4, 30)?;
-    dross_rt::thread::sleep(Duration::from_millis(1500));
+    link.wait(5, &mut |f| arp_source(f, SECOND) == Some(SECOND), "second lease announcement")?;
     check_source(&link, &mut network, SECOND, "stack changes to a new lease")?;
     // A refused renewal takes the address away at once.
     let renew = link.dhcp(5, 3, "renewal to refuse")?;

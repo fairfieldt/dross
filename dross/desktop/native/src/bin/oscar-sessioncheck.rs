@@ -369,7 +369,10 @@ fn interaction(b: &Bootstrap, owner: &mut Owner) -> Result<(), Error> {
                         if !matches!(
                             Packet::decode(&bytes[..n]),
                             Ok(Packet {
-                                message: Message::Input(_),
+                                message: Message::Input(_)
+                                    | Message::SeatReset
+                                    | Message::SeatMotion { .. }
+                                    | Message::SeatWheel { .. },
                                 ..
                             })
                         ) {

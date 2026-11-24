@@ -14,6 +14,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Oscar's part of the prompt of a Stint 0.2.0 session.
+const OSCAR_PROMPT: &str = "Oscar:\n\
+- This machine runs Oscar. Shell commands run in Oscar's native shell, which has its built-in commands. \
+Only programs built for Oscar run here.";
+
+/// `true` when the installed Stint is 0.2.0 or later: its model has one tool,
+/// run_lua, and it writes the system prompt itself. Asked once.
+fn script_only() -> bool {
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        let Ok(out) = Command::new("/bin/stint").arg("--version").output() else { return false };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some(version) = text.lines().next().and_then(|l| l.strip_prefix("stint ")) else { return false };
+        let mut parts = version.trim().split(['.', '-', '+']).map(|p| p.parse::<u64>().ok());
+        match (parts.next().flatten(), parts.next().flatten()) {
+            (Some(major), Some(minor)) => (major, minor) >= (0, 2),
+            _ => false,
+        }
+    })
+}
+
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
@@ -255,14 +276,21 @@ impl Tasks {
             last_grant: Instant::now(),
             waiting: HashMap::new(),
         };
-        let mut prompt = format!("You are a coding agent working in {cwd} on Oscar.");
-        for file in ["AGENTS.md", "CLAUDE.md"] {
-            if let Ok(text) = fs::read_to_string(Path::new(cwd).join(file)) {
-                prompt.push_str("\n\n");
-                prompt.extend(text.chars().take(65536));
-                break;
+        let prompt = if script_only() {
+            // Stint 0.2.0 writes the role, the work rules, the environment and
+            // the user's instruction files itself; this is Oscar's part.
+            OSCAR_PROMPT.to_string()
+        } else {
+            let mut prompt = format!("You are a coding agent working in {cwd} on Oscar.");
+            for file in ["AGENTS.md", "CLAUDE.md"] {
+                if let Ok(text) = fs::read_to_string(Path::new(cwd).join(file)) {
+                    prompt.push_str("\n\n");
+                    prompt.extend(text.chars().take(65536));
+                    break;
+                }
             }
-        }
+            prompt
+        };
         let setup = (|| {
             s.send(
                 json!({"type":"prompt","command":format!("prompt-{command_id}"),"text":prompt}),

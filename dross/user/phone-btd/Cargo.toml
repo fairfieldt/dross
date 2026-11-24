@@ -10,6 +10,7 @@ description = "The OnePlus 6 and 6T Bluetooth owner: serves bluetooth/control, t
 [dependencies]
 dross-rt = { path = "../rt" }
 qca-bt = { path = "../../../driver/qca-bt" }
+qcom-geni = { path = "../../../driver/qcom-geni" }
 bt-host = { path = "../../../driver/bt-host" }
 oscar-bluetooth-control = { path = "../bluetooth-control" }
 phone-bt-owner = { path = "../bt-owner" }

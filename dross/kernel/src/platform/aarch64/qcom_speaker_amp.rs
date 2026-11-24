@@ -26,10 +26,9 @@
 //! the same QUAT MI2S RX (stock sdm845.c's tfa98xx dailink on
 //! msm-dai-q6-mi2s.3; DTBO 21 gives dai_mi2s3 the same lines and pins as the
 //! 6). Reset pulse as stock tfa98xx_ext_reset (GPIO69 high 1 ms, then low
-//! 1 ms; RST is active high), the same GENI set-up, then either the identity
-//! read alone (ADSP_SPEAKER_PROBE) or qcom_audio::tfa9894's DSP-bypass
-//! start-up with the amplifier powered down, disabled and its boost off
-//! (the tone); either way through qcom_audio::speaker_bus's TFA fence. Off is
+//! 1 ms; RST is active high), the same GENI set-up, then the identity read
+//! and qcom_audio::tfa9894's DSP-bypass start-up, powered down, disabled and
+//! with boost off. The transactions use qcom_audio::speaker_bus's TFA fence. Off is
 //! the amplifier disabled and powered down over I2C (if written) and GPIO69
 //! high, in reset until the reboot.
 use alloc::sync::Arc;
@@ -44,7 +43,7 @@ use qcom_platform::{
 };
 use spin::Mutex;
 
-const SE: u64 = 0x890000;
+use super::qcom_speaker_topology::SE4_BASE as SE;
 const WRAPPER: u64 = 0x8c0000;
 /// GIC INTID of GENI4's SPI 605 (held masked: the bus is polled).
 const SOURCE: u32 = 637;
@@ -69,79 +68,8 @@ const CTL_I2S_DATA: u32 = 3 << 6 | 1 << 2;
 struct Admitted(Amp);
 static ADMITTED: Mutex<Option<Admitted>> = Mutex::new(None);
 
-fn cells(n: &fdt::node::FdtNode<'_, '_>, name: &str, v: &[u32]) -> bool {
-    n.property(name)
-        .is_some_and(|p| p.value.len() == v.len() * 4 && p.value.chunks_exact(4).zip(v).all(|(a, b)| a == b.to_be_bytes()))
-}
-fn compatible(n: &fdt::node::FdtNode<'_, '_>, name: &str) -> bool {
-    n.compatible().is_some_and(|c| c.all().any(|s| s == name))
-}
-fn enabled(n: &fdt::node::FdtNode<'_, '_>) -> bool {
-    matches!(n.property("status").and_then(|p| p.as_str()), None | Some("ok" | "okay"))
-}
-fn phandle(tree: &fdt::Fdt<'_>, n: &fdt::node::FdtNode<'_, '_>) -> Result<u32, Error> {
-    let id = n
-        .property("phandle")
-        .and_then(|p| p.as_usize())
-        .filter(|v| *v != 0 && *v <= u32::MAX as usize)
-        .ok_or(Error::NotSupported)? as u32;
-    if tree.all_nodes().filter(|n| cells(n, "phandle", &[id])).count() != 1 {
-        return Err(Error::NotSupported);
-    }
-    Ok(id)
-}
-/// The stock maxim,max98927L@3a node: mono mode, reset GPIO69, no supply.
-fn max98927_node(amp: &fdt::node::FdtNode<'_, '_>, tid: u32) -> bool {
-    amp.name == "max98927@3a"
-        && compatible(amp, "maxim,max98927L")
-        && cells(amp, "reg", &[0x3a])
-        && cells(amp, "mono_stereo_mode", &[0])
-        && cells(amp, "maxim,98927-reset-gpio", &[tid, 69, 0])
-        && !amp.properties().any(|p| {
-            !matches!(p.name, "status" | "maxim,98927-reset-gpio" | "mono_stereo_mode" | "reg" | "compatible" | "phandle" | "linux,phandle")
-        })
-}
-/// The stock nxp,tfa9894 tfa98xx@34 node: reset GPIO69, default (high) reset
-/// polarity, no IRQ GPIO or supply.
-fn tfa9894_node(amp: &fdt::node::FdtNode<'_, '_>, tid: u32) -> bool {
-    amp.name == "tfa98xx@34"
-        && compatible(amp, "nxp,tfa9894")
-        && cells(amp, "reg", &[u32::from(tfa9894::ADDRESS)])
-        && cells(amp, "reset-gpio", &[tid, tfa9894::RESET_GPIO, 0])
-        && !amp.properties().any(|p| !matches!(p.name, "status" | "reset-gpio" | "reg" | "compatible" | "phandle" | "linux,phandle"))
-}
-/// The handed FDT's stock nodes: SDM845 v2 TLMM and GENI4 I2C with either
-/// (OnePlus 6) exactly one enabled max98927@3a, or (6T, DTBO entry 21) an
-/// enabled tfa98xx@34 beside a disabled max98927@3a; and no RAM over any page
-/// this owns.
 fn admit(tree: &fdt::Fdt<'_>) -> Result<Admitted, Error> {
-    let get = |p| tree.find_node(p).ok_or(Error::NotSupported);
-    let root = get("/")?;
-    let se = get("/soc/i2c@890000")?;
-    let tlmm = get("/soc/pinctrl@03400000")?;
-    let tid = phandle(tree, &tlmm)?;
-    if !compatible(&root, "qcom,sdm845")
-        || !compatible(&se, "qcom,i2c-geni")
-        || !enabled(&se)
-        || !cells(&se, "reg", &[SE as u32, 0x4000])
-        || !cells(&se, "interrupts", &[0, 605, 0])
-        || !compatible(&tlmm, "qcom,sdm845-pinctrl-v2")
-        || !cells(&tlmm, "reg", &[0x3400000, 0xc00000, 0x179900f0, 0x60])
-    {
-        return Err(Error::NotSupported);
-    }
-    let children: alloc::vec::Vec<_> = se.children().collect();
-    let amp = match children.as_slice() {
-        [max] if max98927_node(max, tid) && enabled(max) => Amp::Max98927,
-        [a, b] => {
-            let (tfa, max) = if a.name == "tfa98xx@34" { (a, b) } else { (b, a) };
-            if !(tfa9894_node(tfa, tid) && enabled(tfa) && max98927_node(max, tid) && !enabled(max)) {
-                return Err(Error::NotSupported);
-            }
-            Amp::Tfa9894
-        }
-        _ => return Err(Error::NotSupported),
-    };
+    let amp = super::qcom_speaker_topology::amplifier(tree)?;
     for (p, n) in PADS.iter().map(|&p| (p, 4096)).chain([(SE, 0x4000), (WRAPPER, 0x6000)]) {
         if crate::mem::overlaps_ram(p, n) || crate::mem::allocator_overlaps_releasable(p, n)? {
             return Err(Error::AccessDenied);
@@ -411,13 +339,12 @@ impl I2c for Dyn<'_> {
 }
 
 /// Speaker power, pads, reset pulse, GENI controller, then the muted R11
-/// setup (MAX98927), or for the TFA9894 the identity read and, with `tone`,
+/// setup (MAX98927), or for the TFA9894 the identity read and
 /// the DSP-bypass start-up powered down and disabled. Once per boot, under
 /// the process's ADSP lease and the caller's guard. The refusal names the step.
 pub(super) fn prepare(
     process: &Arc<crate::process::Process>,
     check: &dyn Fn() -> Result<(), Error>,
-    tone: bool,
 ) -> Result<Prepared, Refusal> {
     let Some(amp) = amp() else {
         return Err(Error::NotSupported).at("FDT admission");
@@ -531,15 +458,13 @@ pub(super) fn prepare(
             if !tfa9894::is_tfa9894(revision) {
                 return Err(Error::NotSupported).at("TFA9894 identity (low byte 0x94)");
             }
-            if tone {
-                if revision != tfa9894::REVISION_1A94 {
-                    return Err(Error::NotSupported).at("TFA9894 init table (rev 0x1a94 only)");
-                }
-                h.written = true;
-                with_bus(&mut h, check, |bus| tfa9894::prepare_bypass(&mut Dyn(bus)))
-                    .map_err(|f| f.kernel())
-                    .at("TFA9894 bypass start-up")?;
+            if revision != tfa9894::REVISION_1A94 {
+                return Err(Error::NotSupported).at("TFA9894 init table (rev 0x1a94 only)");
             }
+            h.written = true;
+            with_bus(&mut h, check, |bus| tfa9894::prepare_bypass(&mut Dyn(bus)))
+                .map_err(|f| f.kernel())
+                .at("TFA9894 bypass start-up")?;
             revision
         }
     };
@@ -665,6 +590,29 @@ fn reset_level(amp: Amp) -> u32 {
         Amp::Tfa9894 => 2,
     }
 }
+/// Muted playback never takes the I2C bus or releases either amplifier's
+/// reset. No interrupt configuration is modified.
+pub(super) fn hold_muted_reset() -> Result<(), Error> {
+    let amp = amp().ok_or(Error::NotSupported)?;
+    if HELD.lock().is_some() || io::read32(pad(GPIO69, 8)) & 0x101 != 0 {
+        return Err(Error::Busy);
+    }
+    io::write32(pad(GPIO69, 4), reset_level(amp));
+    io::write32(pad(GPIO69, 0), CTL_RESET);
+    verify_muted_reset()
+}
+
+pub(super) fn verify_muted_reset() -> Result<(), Error> {
+    let amp = amp().ok_or(Error::NotSupported)?;
+    io::device_fence();
+    let reset = Some((io::read32(pad(GPIO69, 0)), io::read32(pad(GPIO69, 4))));
+    if !(Off { bus: Bus::NeverWritten, reset, amp }).in_reset() {
+        return Err(Error::Busy);
+    }
+    crate::println!("qcom-audio: muted {:?}, GPIO69 ctl/io={:x?}", amp, reset);
+    Ok(())
+}
+
 impl Off {
     fn in_reset(&self) -> bool {
         self.reset.is_some_and(|(ctl, io)| ctl & (0x3c | 0x200) == 0x200 && io & 2 == reset_level(self.amp))

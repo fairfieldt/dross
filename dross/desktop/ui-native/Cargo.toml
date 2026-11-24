@@ -8,6 +8,7 @@ description = "oscar-ui on the dross window server"
 [features]
 # The demo and check programs; the library (WindowBackend) needs none of what they add.
 native = ["dross-rt/runtime", "dep:oscar-text-native", "dep:oscar-ui-gallery", "dep:oscar-chat-window"]
+phone-check = ["dross-rt/runtime", "dep:oscar-text-native", "dep:phone-vibrad", "dep:qcom-buttons"]
 
 [dependencies]
 oscar-ui = { path = "../ui" }
@@ -20,6 +21,8 @@ oscar-ui-gallery = { path = "../ui-gallery", optional = true }
 oscar-chat-window = { path = "../chat-window", optional = true }
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi" }
+phone-vibrad = { path = "../../user/phone-vibrad", optional = true }
+qcom-buttons = { path = "../../user/qcom-buttons", optional = true }
 
 [[bin]]
 name = "oscar-uicheck"
@@ -42,5 +45,11 @@ bench = false
 [[bin]]
 name = "oscar-inputcheck"
 required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "oscar-phone-check"
+required-features = ["phone-check"]
 test = false
 bench = false

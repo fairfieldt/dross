@@ -11,7 +11,7 @@
 //! `ipc::Receiver` and the seat key it would send is printed, so a person can check the path on the phone.
 //!
 //! The session lasts `session-ms` (default 30000, at most 55000) and steps the kernel's finite-boot guard
-//! (`KEY_WAIT_STEP`) every 100 ms, which is what lets a person act inside the probe watchdog's span.
+//! (`QCOM_KEY_WAIT`) every 100 ms, which is what lets a person act inside the probe watchdog's span.
 //! With `guard-steps` 0 something else keeps the boot alive (the phone shell's USB session): no steps are taken, which
 //! would also collide with that holder's, and the session may be as long as that one, 600000 ms, or with
 //! `session-ms` 0 for as long as the phone is up.
@@ -29,6 +29,7 @@ use qcom_buttons::{
     ipc::{Output, Payload, Receiver, Record, SliderState},
     worker::{MAX_PER_POLL, Worker},
 };
+use qcom_pmic::Control;
 dross_rt::main!(run);
 
 fn line(args: core::fmt::Arguments<'_>) {
@@ -57,27 +58,14 @@ const POLL_MS: u64 = 10;
 const STEP_EVERY_MS: u32 = 100;
 
 struct Hw {
-    pon: Handle,
-    keys: Handle,
+    pmic: Control,
     pages: [u64; 4],
-    failed: bool,
 }
 impl Hw {
-    fn rd(&mut self, h: Handle, flat: u64) -> u8 {
-        match sys::pmic(h, pmic::READ, flat, 1) {
-            Ok(v) => v as u8,
-            Err(e) => {
-                if !self.failed {
-                    out!("buttonsd: ERR read {flat:05x} {e:?}");
-                }
-                self.failed = true;
-                0xff
-            }
-        }
-    }
-    fn raw(&mut self) -> Raw {
-        let (pon, keys) = (self.pon, self.keys);
-        Raw { pon_status: self.rd(pon, 0x0810), gpio_vol_down: self.rd(keys, 0xc410), gpio_vol_up: self.rd(keys, 0xc510) }
+    fn raw(&mut self) -> Result<Raw, Error> {
+        let deadline = sys::after_ms(50);
+        let read = |flat| self.pmic.call_until(pmic::READ, flat, 1, deadline).map(|value| value as u8);
+        Ok(Raw { pon_status: read(0x0810)?, gpio_vol_down: read(0xc410)?, gpio_vol_up: read(0xc510)? })
     }
     /// Levels of TLMM 126, 52, 24 (true = high).
     fn pins(&self) -> (bool, bool, bool) {
@@ -187,11 +175,22 @@ struct Seen {
     slider_changes: u32,
 }
 
-fn send(sink: Option<Handle>, rx: &mut Receiver, seen: &mut Seen, record: Record) -> Result<(), Error> {
+fn send(
+    sink: Option<Handle>,
+    observer: Option<Handle>,
+    rx: &mut Receiver,
+    seen: &mut Seen,
+    record: Record,
+) -> Result<(), Error> {
     let bytes = record.encode().map_err(|_| Error::InvalidArgs)?;
     if let Some(channel) = sink {
         // A full queue is terminal: a dropped key edge would leave the seat's idea of the keys wrong.
-        return sys::channel_write(channel, &bytes, &[]);
+        sys::channel_write(channel, &bytes, &[])?;
+        if let Some(observer) = observer {
+            // A qualification window may close or fall behind. The seat still receives every record.
+            let _ = sys::channel_write(observer, &bytes, &[]);
+        }
+        return Ok(());
     }
     match rx.accept(&bytes, 0) {
         Ok(Output::Key { usage, pressed }) => {
@@ -229,17 +228,23 @@ fn run(handle: Handle) -> i32 {
     };
     let service = Service::from(&boot);
     let sink = boot.handle("keys");
+    let observer = boot.handle("qualification-events");
     let selftest = sink.is_none();
     let steps = boot.value_u64("guard-steps") != Some(0);
     let session_ms = match boot.value_u64("session-ms") {
         Some(0) if !steps => u64::MAX,
         asked => asked.unwrap_or(30_000).min(if steps { 55_000 } else { 600_000 }),
     };
-    let (Some(pon), Some(keys)) = (boot.handle("resource/qcom-pmic-pon-read"), boot.handle("resource/qcom-pmic-keys-read")) else {
-        out!("buttonsd: no PMIC read grants");
+    let Some(pmic) = boot.handle("spmi-keys") else {
+        out!("buttonsd: no PMIC keys endpoint");
         sys::log_written();
         return 1;
     };
+    let key_wait = boot.handle("resource/qcom-key-wait");
+    if steps && key_wait.is_none() {
+        out!("buttonsd: no key wait grant");
+        return 1;
+    }
     let mut pages = [0u64; 4];
     for (i, pin) in PINS.into_iter().enumerate() {
         let mut name = [0u8; 40];
@@ -259,17 +264,46 @@ fn run(handle: Handle) -> i32 {
             }
         }
     }
-    let mut hw = Hw { pon, keys, pages, failed: false };
-    let mut irq = irq_setup(&boot, &pages);
+    let mut slider_pins = SLIDER.map(|index| Pin(pages[index]));
+    let slider_available = match qcom_tlmm::prepare_slider_inputs(&mut slider_pins) {
+        Ok(previous) => {
+            for (i, &ctl) in previous.iter().enumerate() {
+                out!("buttonsd: slider GPIO{} CTL {ctl:#x} -> {:#x}", PINS[SLIDER[i]], ctl & !3);
+            }
+            true
+        }
+        Err(e) => {
+            out!("buttonsd: slider input configuration refused: {e:?}");
+            if selftest {
+                out!("buttonsd: DONE FAIL: slider unavailable");
+                sys::log_written();
+                return 1;
+            }
+            false
+        }
+    };
+    let mut hw = Hw { pmic: Control(pmic), pages };
+    let mut irq = if slider_available { irq_setup(&boot, &pages) } else { None };
     out!("buttonsd: {} session {session_ms} ms, slider interrupts {}, run {}", if selftest { "selftest" } else { "worker" },
-        if irq.is_some() { "armed" } else { "off (polling)" }, service.start());
+        if !slider_available { "unavailable" } else if irq.is_some() { "armed" } else { "off (polling)" }, service.start());
     let start = sys::clock();
     let now_ms = |c: u64| (c.saturating_sub(start) / 1_000_000) as u32;
     let epoch = start | 1;
-    let (mut worker, seed) = Worker::new(epoch, hw.raw(), hw.pins(), 0, start.max(1));
+    let raw = match hw.raw() {
+        Ok(raw) => raw,
+        Err(e) => {
+            out!("buttonsd: initial PMIC sample failed {e:?}");
+            if let Some(irq) = irq.take() {
+                irq.finish();
+            }
+            return 1;
+        }
+    };
+    let initial_pins = slider_available.then(|| hw.pins());
+    let (mut worker, seed) = Worker::new(epoch, raw, initial_pins, 0, start.max(1));
     let mut rx = Receiver::default();
     let mut seen = Seen::default();
-    let mut failed = send(sink, &mut rx, &mut seen, seed).is_err();
+    let mut failed = send(sink, observer, &mut rx, &mut seen, seed).is_err();
     if selftest {
         out!("Press each key, then move the slider");
     }
@@ -283,7 +317,7 @@ fn run(handle: Handle) -> i32 {
         }
         if steps && since_step >= STEP_EVERY_MS {
             since_step = 0;
-            if let Err(e) = sys::pmic(hw.pon, pmic::KEY_WAIT_STEP, 0, 0) {
+            if let Err(e) = sys::qcom_key_wait(key_wait.unwrap()) {
                 out!("buttonsd: ERR keystep {e:?}");
                 stepped = false;
                 break;
@@ -291,16 +325,21 @@ fn run(handle: Handle) -> i32 {
         }
         let now = sys::clock();
         let mut records = [None; MAX_PER_POLL];
-        let n = worker.poll(hw.raw(), hw.pins(), now_ms(now), now.max(1), &mut records);
-        for r in records.into_iter().take(n).flatten() {
-            let unknown = matches!(r.payload, Payload::Slider(SliderState::Unknown));
-            if matches!(r.payload, Payload::Slider(_)) && (selftest || unknown) {
-                // The raw pins behind a slider report, so an unexpected state can be read off the screen. A worker
-                // says them only for a state it can't name.
-                let (p126, p52, p24) = hw.pins();
-                out!("  pins 126={} 52={} 24={}", p126 as u8, p52 as u8, p24 as u8);
+        let raw = match hw.raw() {
+            Ok(raw) => raw,
+            Err(e) => {
+                out!("buttonsd: PMIC sample failed {e:?}");
+                failed = true;
+                break;
             }
-            if send(sink, &mut rx, &mut seen, r).is_err() {
+        };
+        let pins = slider_available.then(|| hw.pins());
+        let n = worker.poll(raw, pins, now_ms(now), now.max(1), &mut records);
+        for r in records.into_iter().take(n).flatten() {
+            if let (Payload::Slider(state), Some((p126, p52, p24))) = (r.payload, pins) {
+                out!("buttonsd: slider {} pins 126={} 52={} 24={}", slider_name(state), p126 as u8, p52 as u8, p24 as u8);
+            }
+            if send(sink, observer, &mut rx, &mut seen, r).is_err() {
                 failed = true;
                 break;
             }
@@ -313,9 +352,9 @@ fn run(handle: Handle) -> i32 {
         since_step += POLL_MS as u32 + 1;
     }
     let terminal = worker.terminal(sys::clock().max(1));
-    let terminal_ok = send(sink, &mut rx, &mut seen, terminal).is_ok();
+    let terminal_ok = send(sink, observer, &mut rx, &mut seen, terminal).is_ok();
     let (wakes, masked) = irq.take().map_or((0, false), |i| i.finish());
-    let ok = !failed && terminal_ok && stepped && !hw.failed;
+    let ok = !failed && terminal_ok && stepped;
     if selftest {
         out!("buttonsd: keys power {}/{} volup {}/{} voldown {}/{}; slider changes {}; irq wakes {wakes} masked {}",
             seen.press[0], seen.release[0], seen.press[1], seen.release[1], seen.press[2], seen.release[2], seen.slider_changes, masked as u8);

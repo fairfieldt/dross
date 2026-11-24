@@ -12,20 +12,22 @@ display = "scanout"
 # Cedar: gpud brings it up from reset (gpud_platform::cedar_bringup), serves the window server's scanout, and Mesa
 # r600 reaches it through libgpud_drm.so. It has no Vulkan driver.
 [gpu]
-driver = ["service gpud cedar @scanout=scanout @cursor=cursor @hdmiaudio=hdmi @resource/dma-physical=resource/dma-physical %stop-ms=5000 {serve}"]
+profile = "gpud-gles"
+driver = ["service gpud cedar @scanout=scanout @boot-log=boot-log @session-end=session-end @cursor=cursor @hdmiaudio=hdmi @resource/dma-physical=resource/dma-physical %stop-ms=5000 {serve}"]
 channel = "channel gpu-{client}"
 serve = "@gpu-{client}=client"
 client = "@gpu-{client}=gpu"
 launcher = "%gpu-backend=gles %LD_PRELOAD=/usr/lib/libgpud_drm.so %EGL_PLATFORM=surfaceless %LD_LIBRARY_PATH=/usr/lib:/lib"
 
 [base]
-channels = ["channel scanout", "channel cursor", "channel seat", "channel ethernet", "channel disk", "channel hdmiaudio", "channel audioadmin", "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready"]
+channels = ["channel scanout", "channel cursor", "channel seat", "channel ethernet", "channel disk", "channel hdmiaudio", "channel audioadmin", "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready", "channel session-end"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down and from a shell's reboot and poweroff, as on every
     # platform; with no platform owner the kernel restarts or powers off (`@resource/system=system-reset`). init's bounded
     # drain before it finishes the disks and stops the `%end-stop` services. A session end that doesn't finish in 60 s
     # restarts anyway.
-    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl",
+    # The display owner (gpud) hears how the session ends as it starts to, and shows it (`session-end`).
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @session-end=session-end",
     "require powerready 5000 7265616479",
     # The Intel 600p in the M.2 slot, the one drive here whose owner has said it may be written.
     # Its stop is a normal NVMe shutdown, which the drive may take up to its RTD3E for (nvmed allows 10 s): longer than

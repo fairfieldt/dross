@@ -31,6 +31,13 @@ A driver or service that must be replaceable runs from an init `service` line (u
   which `ship.py --restart` runs after writing the file: init asks the program to stop and starts the file. Init
   looks at the shipped path only when it starts a run, so an idle machine has no timer for it; it tells builds
   apart by exact length and SHA-256.
+
+For native files on disk, `files-directory CHANNEL SERVICE PATH...` gives init a broker view for a filesystem
+directory. Each absolute path is an alias for that directory. The desktop gives init only the read-only
+`programs` service at `/oscar` and `/disk/oscar`. Init uses it for native service images, their `.source` records,
+`include` files, native executable paths and file attachments under those aliases. If the directory is
+unavailable, services with a bundled image use it. Paths outside the configured directories keep their Unix lookup
+on mixed images, including `/tmp/services`.
 - At boot, a valid build already at the shipped path runs from the first start: the built-in never runs first
   only to be replaced. So a line whose `%shipped` path is on a disk goes after the `require`/`wait` that the disk's
   server signals; otherwise the path is missing when the line runs. user/init/tools/init_conf_check.py enforces
@@ -85,8 +92,11 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
 
 - **MMIO** (`Resource` Physical → `mem_physical`): mappings vanish with the address space; the next run maps
   again. Nothing to do.
-- **Interrupts** (`Interrupt` from `IRQ_BIND`/MSI): the kernel masks the source and frees the binding when the
-  last handle closes (AIC, GIC, PLIC, x86 remap). The next run binds again. Nothing to do.
+- **Interrupts.** On AIC, GIC and PLIC, closing the last interrupt handle masks the source and frees
+  the binding. On x86, pcid keeps its MSI or MSI-X handle until it confirms the device has stopped
+  using that route. Closing the last handle starts vector retirement on the target CPU. A wired line
+  stays busy until both its I/O APIC route and the old CPU have drained. A successor can retry
+  `IRQ_BIND` after `Busy`.
 - **DMA through an IOMMU.** Today aarch64 DART and SMMU groups stay `busy` after their owner dies, with their
   tables quarantined until reboot (`dart.rs` Drop, `smmu.rs` Drop); the phone and M2 PCIe DMA view is one use
   per boot. The contract:
@@ -128,11 +138,18 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
   - *M2 PCIe DMA view.* Its single handle carries TRANSFER. Its owner's death detaches the lease instead of closing it; the first live process
     that then uses the view's handle (map or authorize) becomes the owner. If no run took the handle over, its
     last handle closing seals the view, poisons its MSI scope and blocks SID0, as before (owner.rs).
-  - *x86 PCI.* pcid owns domains and MSI. A `service` line gets a pcid connection like a `native` line, but
-    init keeps it and gives each run a duplicate as `pci`. After a run exits without a handoff, init sends pcid
-    `RELEASE_ALL` with the exited process: pcid turns off bus mastering and MSI, reads them back, and closes the
-    domains of every function that connection owns, then init starts the next run. A function that won't read
-    back off stays quarantined, and init logs it. After a handoff, ownership stays as the run left it.
+  - *PCI through pcid.* Init gives each run a duplicate of the same `pci` connection. When the old run exits,
+    init can pass a driver handoff and keep the connection's ownership, or request `RELEASE_FOR_RESTART` with
+    the exited process and a private reply endpoint. pcid checks exit and uses the backend's existing stop
+    and readback checks before releasing each function and its backing. Init reuses the connection only after
+    a complete release receipt and after draining old replies. A missing, refused or invalid receipt leaves
+    release unknown. A function that fails readback keeps its owner, DMA backing and IRQ routes. Direct IRQ
+    disable returns `Busy` and keeps the routes when pcid cannot verify MSI and MSI-X are off. Plain MSI
+    replacement verifies disable before retiring the old route and retains the new route if enable readback
+    fails after programming. Indexed MSI-X requests retain routes per entry. Before it lifts the function
+    mask, pcid masks and verifies every table entry with no active route. Even if some functions were
+    released, init blocks the entire service until reset when any is quarantined or release is unknown.
+    Independently owned connections may still use released functions. Use matched init and pcid binaries.
   - *No IOMMU* (Unmatched, rv64; aarch64 QEMU virt): DMA is trusted physical memory. The driver's own stop must
     quiesce the device. A crash cannot be proven safe; such a device is reset by the next run before it enables
     DMA, and the dead run's pins stay out of use until reboot (they count against the 64 MiB pin limit).
@@ -230,6 +247,8 @@ Every image's init serves a control channel on a thread of its own (user/init/sr
   start, `%stop-ms`, then terminated) and stays stopped until `initctl start` or `initctl restart`. Any other
   program is terminated and not started again; this is the way to end a native process, which a shell's `kill`
   can't reach. A name two programs share is refused; use the number.
+- A hosted service receives SIGTERM through the Unix instance that started it. Init keeps the same forced-stop
+  deadline for a service that does not exit.
 - `initctl restart NAME|NUMBER` / `initctl start NAME|NUMBER`: services only. A service halted for the session's
   end is refused.
 - `initctl reset [--power-off]`: restarts (or powers off) without waiting for the session's end or any drain. The
@@ -239,7 +258,9 @@ Every image's init serves a control channel on a thread of its own (user/init/sr
   uses). Each step is in the kernel log as `initctl: ...`. It works while init's main thread is stuck in a
   session end, as on hallow when a graphics drain failed and the session end never asked for the restart.
 
-Wiring: init gives unixd the channel whenever the image has unixd; nothing in init.conf. powerd's route is
+Wiring: init gives unixd the channel whenever the image has unixd. A native operator can receive a named channel
+from a boot graph with `initctl CHANNEL`. This client can perform the same operations as the Unix root shell.
+powerd's route is
 `@initctl-power=system/initctl` on powerd's line, beside its `smc-system` (init makes the channel; hallow's
 graph has it). powerd takes one platform request per boot: a forced request runs the action it names, whatever the
 session chose, and after the session end's request it is refused and the kernel resets. Without powerd the

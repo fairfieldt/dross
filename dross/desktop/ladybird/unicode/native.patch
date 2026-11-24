@@ -1,0 +1,90 @@
+--- a/source/common/unicode/platform.h
++++ b/source/common/unicode/platform.h
+@@ -87,6 +87,7 @@
+ 
+ /** Unknown platform. @internal */
+ #define U_PF_UNKNOWN 0
++#define U_PF_DROSS 14000
+ /** Windows @internal */
+ #define U_PF_WINDOWS 1000
+ /** MinGW. Windows, calls to Win32 API, but using GNU gcc and binutils. @internal */
+@@ -152,6 +153,8 @@
+ 
+ #ifdef U_PLATFORM
+     /* Use the predefined value. */
++#elif defined(__dross__)
++#   define U_PLATFORM U_PF_DROSS
+ #elif defined(__MINGW32__)
+ #   define U_PLATFORM U_PF_MINGW
+ #elif defined(__CYGWIN__)
+--- a/source/common/putil.cpp
++++ b/source/common/putil.cpp
+@@ -154,7 +154,11 @@
+ #else
+ #   define HAVE_DLFCN_H 0
+ #   define HAVE_DLOPEN 0
+-#   define HAVE_GETTIMEOFDAY 0
++#   if defined(__dross__)
++#       define HAVE_GETTIMEOFDAY 1
++#   else
++#       define HAVE_GETTIMEOFDAY 0
++#   endif
+ #endif
+ 
+ U_NAMESPACE_USE
+@@ -631,7 +635,9 @@
+ U_CAPI void U_EXPORT2
+ uprv_tzset()
+ {
+-#if defined(U_TZSET)
++#if defined(__dross__)
++    // Native clocks use UTC; explicit ICU zones still use the full tzdata.
++#elif defined(U_TZSET)
+     U_TZSET();
+ #else
+     /* no initialization*/
+@@ -641,7 +647,9 @@
+ U_CAPI int32_t U_EXPORT2
+ uprv_timezone()
+ {
+-#ifdef U_TIMEZONE
++#if defined(__dross__)
++    return 0;
++#elif defined(U_TIMEZONE)
+     return U_TIMEZONE;
+ #else
+     time_t t, t1, t2;
+@@ -1106,6 +1114,10 @@
+ U_CAPI const char* U_EXPORT2
+ uprv_tzname(int n)
+ {
++#if defined(__dross__)
++    (void)n;
++    return "Etc/UTC";
++#else
+     (void)n; // Avoid unreferenced parameter warning.
+     const char *tzid = nullptr;
+ #if U_PLATFORM_USES_ONLY_WIN32_API
+@@ -1266,6 +1278,7 @@
+ #else
+     return "";
+ #endif
++#endif // __dross__
+ }
+ 
+ /* Get and set the ICU data directory --------------------------------------- */
+--- a/source/common/putil.cpp
++++ b/source/common/putil.cpp
+@@ -1615,7 +1615,12 @@
+         * Do not call setlocale(LC_*, "")! Using an empty string instead
+         * of nullptr, will modify the libc behavior.
+         */
++#if defined(__dross__)
++        // Native C locale is fixed; explicit ICU locales remain fully supported.
++        posixID = "C";
++#else
+         posixID = setlocale(category, nullptr);
++#endif
+         if ((posixID == nullptr)
+             || (uprv_strcmp("C", posixID) == 0)
+             || (uprv_strcmp("POSIX", posixID) == 0))

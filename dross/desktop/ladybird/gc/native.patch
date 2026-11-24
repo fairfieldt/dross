@@ -1,0 +1,86 @@
+--- a/LibCore/EventLoopImplementation.cpp
++++ b/LibCore/EventLoopImplementation.cpp
+@@ -8,7 +8,9 @@
+ #include <LibCore/Event.h>
+ #include <LibCore/EventLoopImplementation.h>
+ #include <LibCore/ThreadEventQueue.h>
+-#ifdef AK_OS_WINDOWS
++#if defined(AK_OS_DROSS)
++#    include <LibCore/EventLoopDross.h>
++#elif defined(AK_OS_WINDOWS)
+ #    include <LibCore/EventLoopImplementationWindows.h>
+ #else
+ #    include <LibCore/EventLoopImplementationUnix.h>
+--- a/LibCore/StatsLog.cpp
++++ b/LibCore/StatsLog.cpp
+@@ -14,7 +14,7 @@
+ #include <LibCore/System.h>
+ #include <LibCore/Timer.h>
+ 
+-#if !__has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__) && !defined(HAS_THREAD_SANITIZER)
++#if !defined(AK_OS_DROSS) && !__has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__) && !defined(HAS_THREAD_SANITIZER)
+ #    include <mimalloc.h>
+ #endif
+ 
+@@ -88,7 +88,7 @@
+ void StatsLog::sample()
+ {
+     JsonObject values;
+-#if !__has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__) && !defined(HAS_THREAD_SANITIZER)
++#if !defined(AK_OS_DROSS) && !__has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__) && !defined(HAS_THREAD_SANITIZER)
+     size_t current_rss = 0, peak_rss = 0, current_commit = 0, peak_commit = 0;
+     mi_process_info(nullptr, nullptr, nullptr, &current_rss, &peak_rss, &current_commit, &peak_commit, nullptr);
+     values.set("mimalloc.current_rss_bytes"sv, current_rss);
+--- a/LibThreading/Thread.cpp
++++ b/LibThreading/Thread.cpp
+@@ -24,6 +24,10 @@
+ 
+ ErrorOr<void> Thread::set_priority(int priority)
+ {
++#ifdef AK_OS_DROSS
++    (void)priority;
++    return Error::from_errno(ENOTSUP);
++#else
+     // MacOS has an extra __opaque field, so list initialization will not compile on MacOS Lagom.
+     sched_param scheduling_parameters {};
+     scheduling_parameters.sched_priority = priority;
+@@ -31,6 +35,7 @@
+     if (result != 0)
+         return Error::from_errno(result);
+     return {};
++#endif
+ }
+ 
+ ByteString Thread::thread_name() const { return m_thread_name; }
+@@ -82,7 +87,10 @@
+             {
+                 // pthread_setname_np expects a 16-byte or shorter null-terminated C string.
+                 auto thread_name = self->thread_name().substring(0, min(self->thread_name().length(), 15));
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_DROSS)
++                // The native thread API has no diagnostic naming operation.
++                (void)thread_name;
++#elif defined(AK_OS_MACOS)
+                 pthread_setname_np(thread_name.characters());
+ #elif defined(AK_OS_OPENBSD)
+                 pthread_set_name_np(pthread_self(), thread_name.characters());
+--- a/LibCore/Notifier.cpp
++++ b/LibCore/Notifier.cpp
+@@ -25,7 +25,7 @@
+ 
+ void Notifier::set_enabled(bool enabled)
+ {
+-    if (m_fd < 0)
++    if (m_fd == -1)
+         return;
+     if (enabled == m_is_enabled)
+         return;
+@@ -38,7 +38,7 @@
+ 
+ void Notifier::close()
+ {
+-    if (m_fd < 0)
++    if (m_fd == -1)
+         return;
+     set_enabled(false);
+     m_fd = -1;

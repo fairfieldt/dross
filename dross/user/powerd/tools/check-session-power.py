@@ -17,7 +17,18 @@ from pack import pack
 
 CASES = {'menu-restart': 'Restart', 'menu-off': 'PowerOff', 'button': 'PowerOff', 'lid': 'PowerOff',
          'lid-button': 'Restart', 'unix-poweroff': 'PowerOff', 'unix-reboot': 'Restart', 'stuck-end': 'Restart',
-         'unix-reboot-disk': 'Restart'}
+         'unix-reboot-disk': 'Restart', 'button-dialog-off': 'PowerOff', 'button-dialog-restart': 'Restart',
+         'button-dialog-cancel': 'Restart', 'button-silent': 'PowerOff'}
+# Lines a case's log must also have, in this order.
+MARKERS = {
+    'button': ['powerd: power button ends the session'],
+    'button-dialog-off': ['powerd: power button; the launcher is asked', 'powerd: the power dialog is showing', 'powerd: PowerOff requested'],
+    'button-dialog-restart': ['powerd: power button; the launcher is asked', 'powerd: the power dialog is showing', 'powerd: Restart requested'],
+    'button-dialog-cancel': ['powerd: the power dialog is showing', 'powerd: the power dialog is cancelled',
+                             'launcher still running after Cancel', 'powerd: Restart requested'],
+    'button-silent': ['powerd: power button; the launcher is asked', "powerd: the launcher didn't show the power dialog within",
+                      'powerd: power button ends the session'],
+}
 E2FSPROGS = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
 
 
@@ -122,13 +133,20 @@ panic = "abort"
                       'system: exit requested by production-init']
             if case == 'stuck-end':
                 # init never asks: powerd acts after its bound, and the model SMC doesn't stop the guest.
-                wanted = [f'session-power CPU: {case} participant ', 'powerd: the session end did not finish in 60 s; Restart without it',
+                wanted = [f'session-power CPU: {case} participant ', 'powerd: session deadline expired; forcing Restart with incomplete drain',
                           f'powerd: {action} status=CommandAcknowledged']
             if disk:
                 # The platform restart cut the power; init's own exit never comes. What matters is the disk.
                 wanted = [f'powerd: {action} status=CommandAcknowledged', 'model SMC cuts the power',
                           'power: disks finished in']
             missing = [marker for marker in wanted if marker not in text]
+            at = 0
+            for marker in MARKERS.get(case, []):
+                found = text.find(marker, at)
+                if found < 0:
+                    missing.append(f'{marker} (in order)')
+                else:
+                    at = found
             if disk:
                 header = subprocess.run([str(E2FSPROGS / 'dumpe2fs'), '-h', str(image_file)], capture_output=True, text=True).stdout
                 state = next((l.split(':', 1)[1].strip() for l in header.splitlines() if l.startswith('Filesystem state:')), '?')

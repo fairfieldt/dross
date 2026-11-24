@@ -14,8 +14,10 @@ Rust frontend/backend selection and actual owner/delegation integration.
 
 `imports.json` pins selected Servo files at
 `2c7d6ac31f67fdf17208f3d8637837a87f383017`, including every blob and SHA256.
+That commit is on the port branches, not main, so the files are kept here in
+`frontend/` at exactly those contents; the build checks each SHA256.
 The public `Context` methods and lifecycle remain the integration interface.
-The frontend/header are read from that committed ref into the private target
+The frontend/header are copied from `frontend/` into the private target
 prefix, then `frontend-honeykrisp.patch` selects actual Honeykrisp entrypoints
 and a private explicit backend value. No whole-directory import or modification
 of the active Servo checkout occurs.

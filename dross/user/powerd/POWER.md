@@ -1,13 +1,101 @@
 # Shared power service
 
 `powerd` provides common OSCP power state and a platform-independent coordinator
-foundation. The first native adapter reads M2 battery/charger state through the
-existing `apple-smc` owner. It has no SMC/PMGR mapping, private DMA, reset or
-kernel suspend capability. Apple sleep is unsupported.
+foundation. The Apple state adapter reads M2 battery and charger state through `apple-smc`.
+Apple platform sleep remains unsupported.
 
-`system-pmcheck` remains the Deck's qualified private suspend fixture. Its code,
-phase order, ACPI/PCI/kernel restoration checks, Wi-Fi rejoin and retained-HDA
-rules are unchanged. This cohort does not migrate Deck entry into `powerd`.
+The opt-in LCD Deck S3 check image gives `powerd` the private supervisor and
+platform handles. `system-pmcheck` shares its device/firmware exchanges and
+continues to run the existing preparation, preflight and retained-HDA
+diagnostics.
+
+## Private LCD Deck suspend
+
+The check image parks storage before giving CPU0's coordinator the suspend
+System resource and exclusive control endpoints. `Intent` carries a fresh
+epoch and an absolute monotonic deadline. Each owner exchange clamps that
+deadline to its verified bound. A private `suspend-cancel` endpoint, if
+supplied, takes one little-endian 64-bit epoch. Cancellation is sampled
+between acknowledged phases before entry and cannot cancel a later epoch.
+A separate bounded recovery interval covers rollback or restoration.
+
+The order is window, touch, optional Wi-Fi, GPU, internal xHCI, dock xHCI,
+PCI Freeze, ACPI Prepare, ACPI Arm, kernel preflight and ENTER. After the
+kernel's ready receipt, PCI Restore keeps bus mastering off while acpid
+runs WakeComplete after actual S3, or Abort after a checked no-sleep return.
+PCI Thaw then permits GPU, dock xHCI, internal xHCI, optional Wi-Fi, touch and
+window resume. Userspace keeps the PM1 values inside the x86 owner adapter.
+
+On confirmed pre-entry refusal or cancellation, restore PCI only if Freeze
+completed, abort firmware only if acpid acknowledged preparation or
+explicitly requested cleanup via its Failed state, and resume only owners
+that acknowledged quiescence. A missing, malformed or late phase reply
+retains the owner channels and remaining device gates until reset. Any failed
+rollback or unproved entry also retains those gates. The ordinary desktop
+and the OSCP Suspend operation keep their existing behavior.
+
+### Physical qualification
+
+Use a clean checkout of the integrated source SHA on the normal x86 image
+builder. On Voyage, source `~/claude-work/dross-tools/env.sh` and add
+`~/claude-work/dross-tools/gbin` to PATH. Use the target’s normal firmware and
+dedicated test SSH keys. The image runner handles each device’s lease and
+one-shot boot.
+
+```sh
+# In dross/ on the image builder.
+cargo xtask image deck --out "$DECK_OUT" --source "$SHA" -- \
+  --firmware "$DECK_FW" --host-key "$HOST_KEY" --authorized-key "$CLIENT_PUB" \
+  --check --display-core --s3-cycles 3 --pm-probe
+cargo xtask image indite --out "$MAC_OUT" --source "$SHA" -- \
+  --firmware "$MAC_FW" --host-key "$HOST_KEY" --authorized-key "$CLIENT_PUB" --check
+```
+
+For the docked LCD Deck with BIOS F7A0133, prepare and run the finite
+`deck-boot` manifest from the repository root. Use three cycles and a camera
+or direct panel observation. Use the same dock and Ethernet path throughout.
+
+```sh
+printf '%s\n' '{"required":["powerd: Deck S3 cycle 3 of 3 resumed","all checks passed"]}' > "$RUN/deck-options.json"
+python3 dross/stability/run_manifest.py prepare --target deck --source "$SHA" \
+  --profile deck-boot --seconds 570 --artifact "$DECK_ARTIFACT" \
+  --options "$RUN/deck-options.json" --out "$RUN/deck.json"
+python3 dross/stability/run_prepared.py --manifest "$RUN/deck.json" --out "$RUN/deck"
+```
+
+Before the run, record the SteamOS BIOS version with `sudo dmidecode -s
+bios-version` and clear the CMOS trace
+with `sudo python3 dross/deck/pm-marks.py --clear` on the Deck. Archive the
+native source report and log, the panel recording, and `sudo python3
+dross/deck/pm-marks.py` after SteamOS returns. Require one firmware
+wake-vector/READY|RESUMED return per cycle, retained AP and AMD-Vi
+restoration before PCI Restore, WakeComplete before Thaw, and full
+owner acknowledgements. Between cycles, confirm the internal display
+repaints, touch or buttons reach the retained session, and Ethernet
+returns with a fresh authenticated SSH read. Keep the prepared image
+free of writable guest data mounts. A no-sleep receipt or watchdog reboot
+fails the S3 check.
+
+For the Mac Pro 6,1, use the Indite finite boot manifest and keep the full
+`GEN_PMCON_3` before/after line.
+
+```sh
+printf '%s\n' '{"required":["chipset: power on after power loss","all checks passed"]}' > "$RUN/mac-options.json"
+python3 dross/stability/run_manifest.py prepare --target indite --source "$SHA" \
+  --profile indite-boot --seconds 180 --artifact "$MAC_ARTIFACT" \
+  --options "$RUN/mac-options.json" --out "$RUN/mac.json"
+python3 dross/stability/run_prepared.py --manifest "$RUN/mac.json" --out "$RUN/mac"
+```
+
+On stock Linux, verify
+`lspci -nn -s 00:1f.0` reports `8086:1d41` and record
+`sudo setpci -s 00:1f.0 a4.b` before the check boot. The native after byte
+must equal the native before byte with bit 0 cleared. During a separate
+attended check boot, cut and restore AC with the machine running the same
+no-data image after the readback. Confirm it powers up without pressing
+the power button, then verify normal Linux return. Record whether the
+firmware had already cleared the bit and preserve the Linux boot IDs and
+exact AC removal/restore observations.
 
 ## Native bootstrap
 
@@ -210,25 +298,46 @@ event, wake/sleep policy, automatic close action or public UI. See
 
 `reboot CHANNEL` or `poweroff CHANNEL` in init.conf names the channel whose other
 end powerd holds as `system`. When the session ends, init drains graphics (an
-AGX owner stays running; the machine resets it), finishes the disks with
-`sys::system_prepare_exit` (SYSTEM_EXIT with prepare 1: log flush and Unix
-unmount, then return), and sends one 32-byte `PSRQ` (restart) or `PSOQ`
+AGX owner stays running until reset), drains the configured native filesystem
+participants and any Unix mounts, waits for the configured storage controllers, and
+sends one 32-byte `PSRQ` (restart) or `PSOQ`
 (power-off) request. powerd sends `SRQ1` or `SOQ1` on its `smc-system` route to
 the SMC owner's `restart` endpoint, which runs Linux macsmc-reboot's sequence:
 MBSE metadata, then `rest`, `phra` or `offw`, `off1`. powerd takes one request
 per boot and then stops sending SMC commands. If the machine is still running
 2 s after an acknowledgement, or the request fails, init's ordinary
-`SYSTEM_EXIT` follows. Linux also writes PMU boot-stage and shutdown-flag cells;
+`SYSTEM_EXIT` follows. If a filesystem or controller fails to confirm
+shutdown, init records the incomplete stage before forcing the power action.
+If init never responds, powerd records incomplete drain at the 60 s session
+deadline and forces the selected action. Linux also writes PMU boot-stage and shutdown-flag cells;
 those are not written here.
 
 With `events` on both the SMC owner and powerd, the owner enables notifications
 (`NTAP=1`), keeps every notification that arrives during a command, and sends
 power button (0x7201, data1 0x01 or 0x06) and lid (0x7203) events as four bytes.
-powerd logs them, and a button press sends `done` once on its `session` route
-and selects power-off; init's `require` on that channel then ends the session.
+On the Deck acpid sends the power button (fixed PM1 events and `PNP0C0C`
+notifications) as 16-byte `DPW1` records on the same route (`acpievents` in
+deck.toml); powerd reads type 1 as the button and ignores the volume keys.
 The launcher, given powerd's `power-menu` route, lists Restart and Shut Down;
-choosing one sends `rest` or `poff`, which selects the action the same way. powerd
-also logs the battery percentage, charger and charging state when they change.
+choosing one sends `rest` or `poff`, which selects the action and sends `done` once
+on powerd's `session` route; init's `require` on that channel then ends the session.
+
+A released power button asks the launcher first (`platform::Prompt`): powerd sends
+`pwrb` on `power-menu`, and the launcher shows its Shut Down / Restart / Cancel
+dialog in a system window over everything and answers `show`. The choice comes
+back as `poff` or `rest`, as from the menu, or `cncl`, which ends nothing. A press
+while the dialog is up asks again; the launcher keeps it open and answers `show`
+again. With no `power-menu` route (a headless or test image), or no `show` within
+3 s, the button selects power-off and ends the session, as it always has, so the
+button is never a no-op. The hardware's own long press (`PowerHeld`, the firmware's
+forced off) is unchanged. A keyboard's Power key (and a phone's, through the seat)
+reaches the same dialog through the window server (`PWRK` to the launcher); on a
+platform whose catalog entry provides `phone`, a short press locks the screen and
+holding it for 0.8 s asks for the dialog. `tools/check-session-power.py` covers
+`button` (no launcher), `button-dialog-off`, `button-dialog-restart`,
+`button-dialog-cancel` and `button-silent` (a launcher that never answers), and
+`desktop/ui-native/test-qemu.py --power` and `--power-lock` the dialog itself.
+powerd also logs the battery percentage, charger and charging state when they change.
 
 `aarch64/apple/build-power-test.py` builds the four-process J413 graph used on
 hallow (`--action reboot|poweroff|kernel`, `--button`); run it with `run.py

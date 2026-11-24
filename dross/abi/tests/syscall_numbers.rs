@@ -16,6 +16,20 @@ fn native_syscall_numbers_are_unique() {
     }
     assert_eq!(numbers.get(&dross_abi::sys::VM_CONTROL), Some(&"VM_CONTROL".to_owned()));
     assert_eq!(numbers.get(&dross_abi::sys::THREAD_STACK_BOUNDS), Some(&"THREAD_STACK_BOUNDS".to_owned()));
+    // Old phone binaries must never reach a different operation with a retired number.
+    for retired in [145, 146, 155] {
+        assert!(!numbers.contains_key(&retired), "retired syscall {retired} was reassigned");
+    }
+}
+
+#[test]
+fn boundary_syscall_numbers_stay_fixed() {
+    use dross_abi::sys;
+    assert_eq!([sys::ADSP_PLAYBACK, sys::LOG_READ_RECORD, sys::BT_UART_CONTROL, sys::QCOM_KEY_WAIT],
+               [164, 165, 166, 167]);
+    assert_eq!([sys::UART_ATTACH, sys::UART_LINE, sys::UART_SEND, sys::UART_RECV], [137, 138, 139, 140]);
+    assert_eq!(sys::SUPERVISOR_BORROW, 168);
+    assert_eq!(sys::LOG_READ, 90);
 }
 
 #[test]

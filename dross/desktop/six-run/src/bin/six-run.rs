@@ -281,7 +281,7 @@ fn main() {
     let control = b.handle("control").expect("six-run control channel");
     let notify = sys::notify_create().expect("six-run notification");
     sys::channel_bind(control, notify, CHANNEL_BIT).expect("six-run channel");
-    let notify_fd = sys::handle_fd(notify).expect("six-run notification fd");
+    let notify_fd = sys::import_unix_fd(notify).expect("six-run notification fd");
     let mut processes: BTreeMap<u32, Process> = BTreeMap::new();
     let mut outbox = Outbox { control, waiting: Default::default(), bytes: 0 };
     let mut message = vec![0u8; MAX_OUTPUT * 2];

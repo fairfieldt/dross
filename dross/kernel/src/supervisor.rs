@@ -1,58 +1,33 @@
 //! Syscall transport. Unix policy belongs to the server; native calls bypass it.
 use crate::{
     interrupts::Frame,
-    ipc::{ChannelEnd, Message, ReadError},
+    ipc::{ChannelEnd, Message, MessageOrigin, ReadError},
     object::{Entry, Object},
+    process::{Process, SupervisorKind},
     sched::{self, WaitError},
     trap::UserFrame,
 };
 use alloc::{sync::Arc, vec::Vec};
 use dross_abi::personality as wire;
 
-pub fn syscall(frame: &mut Frame) -> u64 {
-    frame.save_original_syscall();
+pub(crate) mod unix;
+
+/// Dispatch an untagged call if the process is enrolled.
+pub fn syscall(frame: &mut Frame) -> Option<u64> {
     let p = sched::current_process();
-    let endpoint = p.supervisor.lock().clone();
-    let Some(endpoint) = endpoint else {
-        return (-38i64) as u64;
-    };
+    let supervisor = p.supervisor.lock().clone()?;
+    frame.save_original_syscall();
     let number = frame.original_syscall_number();
-    if let Some(result) = clock(&p, frame, number) {
-        return result;
+    if matches!(supervisor.kind, SupervisorKind::Linux) {
+        if let Some(result) = unix::clock(&p, frame, number) {
+            return Some(result);
+        }
     }
-    match forward(&p, &endpoint, frame, number, None) {
+    Some(match forward(&p, &supervisor.endpoint, frame, number, None) {
         Ok(result) => result,
         // Never execute the syscall a second time after a transport failure.
         Err(()) => (-5i64) as u64,
-    }
-}
-/// Linux's clock_gettime of the clocks that are only the time (REALTIME, MONOTONIC and their RAW, COARSE and BOOTTIME
-/// forms), answered here as the server would: the kernel's clock, and for REALTIME the boot epoch it gave the server
-/// (`boot-epoch`). A Go program without a vDSO asks for the time on every scheduling decision and packet: 530k calls
-/// in 5 s of a tailnet receive, each a trip to unixd and back. None sends the call on, as do the CPU-time clocks.
-fn clock(p: &crate::process::Process, frame: &Frame, number: u64) -> Option<u64> {
-    #[cfg(target_arch = "x86_64")]
-    const CLOCK_GETTIME: u64 = 228;
-    #[cfg(not(target_arch = "x86_64"))]
-    const CLOCK_GETTIME: u64 = 113;
-    let [clock, at, ..] = frame.syscall_args();
-    if number != CLOCK_GETTIME {
-        return None;
-    }
-    let ns = match clock {
-        1 | 4 | 6 | 7 => crate::time::now_ns(),
-        0 | 5 => crate::time::now_ns().saturating_add(crate::time::boot_epoch().saturating_mul(1_000_000_000)),
-        _ => return None,
-    };
-    let mut timespec = [0u8; 16];
-    timespec[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
-    timespec[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
-    // SAFETY: with_user checked the range is mapped writable while the lock is held. A page the server must bring in
-    // first goes to it.
-    p.aspace
-        .with_user(at, 16, true, |dst| unsafe { core::ptr::copy_nonoverlapping(timespec.as_ptr(), dst, 16) })
-        .ok()
-        .map(|()| 0)
+    })
 }
 fn forward(
     p: &Arc<crate::process::Process>,
@@ -294,94 +269,6 @@ fn forward(
     }
 }
 
-/// Move executable interpretation to the native personality. Root resources and
-/// ambient kernel pointers never enter this request.
-pub fn spawn_remote(
-    image: Arc<crate::memory::Memory>,
-    argv: &[u8],
-    envp: &[u8],
-    boot: Option<Entry>,
-    account: Option<Arc<crate::account::Account>>,
-    endpoint: Arc<ChannelEnd>,
-) -> Result<Entry, dross_abi::Error> {
-    use dross_abi::{Error, rights};
-    let account = match account {
-        Some(account) => account,
-        None => crate::account::Account::inherited()?,
-    };
-    let (mine, theirs) = ChannelEnd::try_pair()?;
-    let packed = argv
-        .len()
-        .checked_add(envp.len())
-        .ok_or(Error::InvalidArgs)?;
-    let large = packed + wire::REQUEST_BYTES > dross_abi::MSG_BYTES;
-    let request = wire::Request {
-        number: wire::SPAWN,
-        pid: 0,
-        tid: 0,
-        args: [argv.len() as u64, envp.len() as u64, large as u64, 0, 0, 0],
-    };
-    let mut bytes = request.encode().to_vec();
-    let mut handles = alloc::vec![
-        Entry::new(Object::Channel(theirs)),
-        Entry::with_rights(
-            Object::Memory(image),
-            rights::READ | rights::MAP | rights::TRANSFER
-        ),
-        Entry::with_rights(
-            Object::Account(account.clone()),
-            rights::WRITE | rights::TRANSFER
-        ),
-        Entry::with_rights(
-            Object::Channel(endpoint.clone()),
-            rights::READ | rights::WRITE | rights::TRANSFER
-        )
-    ];
-    if large {
-        let arguments = crate::memory::Memory::anonymous_in(
-            (packed as u64).next_multiple_of(4096),
-            false,
-            false,
-            account,
-        )?;
-        arguments.write(0, argv)?;
-        arguments.write(argv.len() as u64, envp)?;
-        handles.push(Entry::with_rights(
-            Object::Memory(Arc::new(arguments)),
-            rights::READ | rights::MAP | rights::TRANSFER,
-        ));
-    } else {
-        bytes.extend_from_slice(argv);
-        bytes.extend_from_slice(envp);
-    }
-    if let Some(boot) = boot {
-        handles.push(boot);
-    }
-    endpoint
-        .write(Message::new(bytes, handles))
-        .map_err(|(e, _)| e)?;
-    let deadline = crate::time::ticks_at_ns(crate::time::now_ns().saturating_add(30_000_000_000));
-    let mut reply = mine.read(8, 1, deadline).map_err(|_| Error::PeerClosed)?;
-    let status = i64::from_le_bytes(
-        reply
-            .bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::InvalidArgs)?,
-    );
-    if status != 0 {
-        return Err(Error::from_status(status).unwrap_or(Error::InvalidArgs));
-    }
-    match reply.handles.pop() {
-        Some(entry)
-            if matches!(entry.object, Object::Process(_)) && entry.rights & rights::WAIT != 0 =>
-        {
-            Ok(entry)
-        }
-        _ => Err(Error::WrongType),
-    }
-}
-
 /// Generic supervisor upcall; Unix signal selection and frame construction are
 /// performed by the server using the same stopped-context transport.
 pub fn user_return(frame: &mut Frame) {
@@ -392,7 +279,7 @@ pub fn user_return(frame: &mut Frame) {
         return;
     }
     let p = sched::current_process();
-    let endpoint = p.supervisor.lock().clone();
+    let endpoint = p.supervisor_endpoint();
     let Some(endpoint) = endpoint else {
         return;
     };
@@ -404,74 +291,68 @@ pub fn user_return(frame: &mut Frame) {
     }
 }
 
-static SERVICE: spin::Mutex<Option<Arc<ChannelEnd>>> = spin::Mutex::new(None);
-static SYSTEM: spin::Mutex<Option<Arc<crate::resource::Resource>>> = spin::Mutex::new(None);
-static TABLES: spin::Mutex<Vec<(alloc::string::String, Arc<crate::memory::Memory>, u64)>> =
-    spin::Mutex::new(Vec::new());
-pub fn remember_table(signature: &str, bytes: &[u8]) {
-    if let Ok(memory) = crate::memory::Memory::anonymous(
-        (bytes.len() as u64).next_multiple_of(4096).max(4096),
-        false,
-        false,
-    ) {
-        if memory.write(0, bytes).is_ok() {
-            TABLES.lock().push((
-                alloc::format!("/sys/firmware/acpi/tables/{signature}"),
-                Arc::new(memory),
-                bytes.len() as u64,
-            ));
-        }
+pub fn borrow(
+    caller: &Arc<Process>,
+    operation: u64,
+    entry: Entry,
+) -> Result<u64, dross_abi::Error> {
+    use dross_abi::Error;
+    let endpoint = caller.supervisor_endpoint().ok_or(Error::WrongType)?;
+    // These objects can be lent to the enrolled supervisor even when the
+    // caller's handle lacks TRANSFER. The source slot and its rights stay intact.
+    if !matches!(entry.object, Object::Memory(_) | Object::Notification(_) | Object::Channel(_)) {
+        return Err(Error::WrongType);
     }
+    let thread = sched::current();
+    let request = wire::Request {
+        number: wire::BORROW,
+        pid: caller.pid() as u64,
+        tid: thread.tid as u64,
+        args: [operation, 0, 0, 0, 0, 0],
+    };
+    let reply = request_reply(&endpoint, request, &[], alloc::vec![entry], MessageOrigin::Borrowed, None)?;
+    if reply.bytes.len() != 8 || !reply.handles.is_empty() {
+        return Err(Error::InvalidArgs);
+    }
+    let status = reply_status(&reply)?;
+    u64::try_from(status).map_err(|_| match Error::from_status(status) {
+        // Only kernel dispatch can authorize a retry on an older API.
+        Some(Error::BadSyscall) => Error::NotSupported,
+        Some(error) => error,
+        None => Error::InvalidArgs,
+    })
 }
-pub fn service() -> Option<Arc<ChannelEnd>> {
-    SERVICE.lock().clone()
-}
-pub fn adapter(
+
+fn request_reply(
     endpoint: &ChannelEnd,
-    number: u64,
-    args: [u64; 6],
+    request: wire::Request,
     body: &[u8],
     mut handles: Vec<Entry>,
+    origin: MessageOrigin,
+    deadline_ns: Option<u64>,
 ) -> Result<Message, dross_abi::Error> {
     use dross_abi::Error;
     let (mine, theirs) = ChannelEnd::try_pair()?;
-    let caller = sched::current_process();
-    let (pid, tid) = if number == wire::HANDLE_FD {
-        (caller.pid() as u64, sched::current().tid as u64)
-    } else {
-        (0, 0)
-    };
-    let request = wire::Request {
-        number,
-        pid,
-        tid,
-        args,
-    };
     let mut bytes = request.encode().to_vec();
     bytes.extend_from_slice(body);
     if bytes.len() > dross_abi::MSG_BYTES {
         return Err(Error::InvalidArgs);
     }
-    if matches!(
-        number,
-        wire::NET_REGISTER | wire::MOUNT | wire::IMAGE | wire::PUBLISH | wire::UNMOUNT
-    ) {
-        let system = SYSTEM.lock().clone().ok_or(Error::AccessDenied)?;
-        handles.push(Entry::with_rights(
-            Object::Resource(system),
-            dross_abi::rights::WRITE | dross_abi::rights::TRANSFER,
-        ));
-    }
     handles.insert(0, Entry::new(Object::Channel(theirs)));
-    endpoint
-        .write(Message::new(bytes, handles))
-        .map_err(|(e, _)| e)?;
-    let deadline = crate::time::ticks_at_ns(crate::time::now_ns().saturating_add(30_000_000_000));
-    // The status, and for IMAGE the file's length after it.
-    mine.read(16, 1, deadline).map_err(|_| Error::PeerClosed)
+    let mut message = Message::new(bytes, handles);
+    message.origin = origin;
+    endpoint.write(message).map_err(|(e, _)| e)?;
+    let deadline = crate::time::ticks_at_ns(
+        deadline_ns.unwrap_or_else(|| crate::time::now_ns().saturating_add(30_000_000_000)),
+    );
+    mine.read(16, 1, deadline).map_err(|error| match error {
+        ReadError::Wait(WaitError::TimedOut) => Error::TimedOut,
+        ReadError::TooSmall(..) => Error::BufferTooSmall,
+        _ => Error::PeerClosed,
+    })
 }
-/// The status that starts every reply; some replies carry more after it (UNIX_IMAGE: the file's length).
-pub fn adapter_status(reply: &Message) -> Result<i64, dross_abi::Error> {
+/// Read the status from the first eight bytes of a supervisor reply.
+pub(crate) fn reply_status(reply: &Message) -> Result<i64, dross_abi::Error> {
     Ok(i64::from_le_bytes(
         reply
             .bytes
@@ -480,54 +361,10 @@ pub fn adapter_status(reply: &Message) -> Result<i64, dross_abi::Error> {
             .ok_or(dross_abi::Error::InvalidArgs)?,
     ))
 }
-/// Before the machine resets: the Unix server's disks finish, so nothing needs replaying at the next boot. An adapter
-/// call is bounded, so a server or a disk that doesn't answer leaves what a power cut leaves.
-pub fn unmount() {
-    if let Some(endpoint) = service() {
-        let _ = adapter(&endpoint, wire::UNMOUNT, [0; 6], &[], Vec::new());
-    }
-}
-pub fn register(
-    endpoint: Arc<ChannelEnd>,
-    system: Arc<crate::resource::Resource>,
-) -> Result<(), dross_abi::Error> {
-    {
-        let mut service = SERVICE.lock();
-        if service.as_ref().is_some_and(|s| !s.peer_closed()) {
-            return Err(dross_abi::Error::Busy);
-        }
-        // Only the registration that succeeds replaces the system resource.
-        *SYSTEM.lock() = Some(system);
-        *service = Some(endpoint.clone());
-    }
-    let tables = TABLES.lock().clone();
-    for (path, memory, length) in tables {
-        let reply = adapter(
-            &endpoint,
-            wire::PUBLISH,
-            [path.len() as u64, length, 0, 0, 0, 0],
-            path.as_bytes(),
-            alloc::vec![Entry::with_rights(
-                Object::Memory(memory),
-                dross_abi::rights::READ
-                    | dross_abi::rights::MAP
-                    | dross_abi::rights::TRANSFER
-                    | dross_abi::rights::DUPLICATE
-            )],
-        )?;
-        let status = adapter_status(&reply)?;
-        if status != 0 {
-            return Err(
-                dross_abi::Error::from_status(status).unwrap_or(dross_abi::Error::InvalidArgs)
-            );
-        }
-    }
-    Ok(())
-}
 /// Architectural exceptions are reported as generic stopped-context events.
 pub fn fault(frame: &mut Frame, address: u64) -> bool {
     let p = sched::current_process();
-    let endpoint = p.supervisor.lock().clone();
+    let endpoint = p.supervisor_endpoint();
     let Some(endpoint) = endpoint else {
         return false;
     };

@@ -5,6 +5,7 @@
 //! integers private to a process, each carrying rights. Handle 0 is never valid.
 #![no_std]
 pub mod personality;
+pub mod storage_shutdown;
 pub mod pm;
 pub mod task;
 pub mod io;
@@ -18,6 +19,8 @@ pub mod secure_firmware;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
+
+pub mod adsp_playback;
 
 pub mod sys {
     pub const SIO_ADMAC_GUARD:u64=123;
@@ -113,6 +116,9 @@ pub mod sys {
     /// counters instead: bits 15:0 overrun, 31:16 framing, 47:32 break, 55:48
     /// parity, 62:56 cancelled transmits (saturating), bit 63 port poisoned.
     pub const UART_RECV: u64 = 140;
+    /// (exact Bluetooth UART resource WRITE, profile 8 lease WRITE, operation, 0, 0, 0) -> result.
+    /// See `bt_uart` for the fixed maps and clock selectors.
+    pub const BT_UART_CONTROL: u64 = 166;
     // 141-143 are held for the Wi-Fi path's own calls (scan, association).
     /// (AdspRunning READ,0,0,0,0,0) -> 0. Once per Running, after ADSP_CORE_STATE:
     /// one fixed 5 s, 1 kHz speaker test tone over the open APR channel
@@ -121,10 +127,7 @@ pub mod sys {
     /// amplifier off. Needs this process's Apps/UFS DMA domain
     /// for the ADSP's SMMU bank. No sample, gain, route or timing operand.
     pub const ADSP_SPEAKER_TONE: u64 = 144;
-    /// (AdspRunning READ,0,0,0,0,0) -> REVISIONNUMBER. Once per Running, after ADSP_CORE_STATE, on the OnePlus 6T:
-    /// the TFA9894's reset pulse and one read of its revision register over the speaker bus, then the amplifier held
-    /// in reset. Nothing is written to the amplifier. NotSupported on a board without an admitted TFA9894.
-    pub const ADSP_SPEAKER_PROBE: u64 = 155;
+    // 155 was ADSP_SPEAKER_PROBE, the unused TFA9894-only qualification syscall. Reserved.
     /// (process SIGNAL): the account the process is charged to, as a handle. A process started without one is charged
     /// to a child of its creator's, so the account's subtree is the process and everything it started in turn: a job.
     /// Refused (AccessDenied) unless that account is strictly below the caller's own. Account handles carry SIGNAL
@@ -146,19 +149,18 @@ pub mod sys {
     /// NotSupported without a session, and in normal images, which have none. No operand: nothing a caller says can
     /// count as progress.
     pub const USB_SESSION_STEP: u64 = 147;
-    /// (exact PmicRead resource READ, operation, a, b, 0, 0) -> value; operations in `pmic`.
-    /// Read-only SPMI PMIC access through the kernel-held arbiter, only inside the resource's flat
-    /// address range and the kernel's fixed read table.
-    pub const PMIC: u64 = 145;
-    /// (exact PmicControl resource WRITE, operation, a, b, 0, 0) -> value; operations in `pmic::control`.
-    /// Named PMIC and pin control (key interrupts, vibration); no register address or value operand.
-    pub const PMIC_CONTROL: u64 = 146;
+    // 145 and 146 (PMIC, PMIC_CONTROL) are retired.
+    /// (QcomKeyWait resource WRITE, all other operands zero) -> 0.
+    /// One bounded KeyWait watchdog step in the finite Qualcomm qualification image.
+    pub const QCOM_KEY_WAIT: u64 = 167;
     /// (SecureFirmware resource or session, operation, a, b, c, d) -> value; operations in `secure_firmware`.
     /// A remote processor's TrustZone assignments, clocks and reset, for the service that boots and serves it.
     pub const SECURE_FIRMWARE: u64 = 162;
     /// (QcomIpc resource WRITE, operation, a, 0, 0, 0) -> value; operations in `secure_firmware::ipc`.
     /// The SoC-global parts of Qualcomm IPC: ring the shared doorbell, allocate an SMEM item under the hardware lock.
     pub const QCOM_IPC: u64 = 163;
+    /// Fixed process-bound SDM845 muted playback FIFO and PCM aperture. See `adsp_playback`.
+    pub const ADSP_PLAYBACK: u64 = 164;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.
@@ -212,11 +214,19 @@ pub mod sys {
     pub const THREAD_INFO: u64 = 87;
     pub const PROCESS_PARK: u64 = 88;
     pub const PROCESS_WAKE: u64 = 89;
+    /// Legacy log presentation. Same System READ authority and cursor as LOG_READ_RECORD.
     pub const LOG_READ: u64 = 90;
+    /// (System READ, &mut cursor, output, capacity, 0, 0) -> bytes of a log_record::Record.
+    /// Cursor 0 starts at the oldest retained record. Reuse only a returned cursor from this boot.
+    /// ShouldWait means no record yet. OutOfRange means the buffer is too short. Both leave the cursor unchanged.
+    pub const LOG_READ_RECORD: u64 = 165;
     pub const SYSTEM_INFO: u64 = 91;
     /// (thread, selector, value): 0 TLS, 1 clear-tid, 3 set CPU mask (WRITE), 4 get CPU mask (READ).
     /// A mask is intersected with online CPUs and must remain nonempty. Changes migrate a running thread at its next scheduling boundary.
     pub const THREAD_SETTINGS: u64 = 92;
+    /// (system WRITE, launch channel, optional admin channel). Admin receives
+    /// the remaining legacy control adapters without a machine proof. Zero
+    /// selects the old single endpoint and System-proof wire format.
     pub const PERSONALITY_REGISTER: u64 = 93;
 
     /// (source process READ|WRITE|MAP, destination WRITE|MAP, mode 0 private/1 shared): clone mappings.
@@ -281,6 +291,9 @@ pub mod sys {
     pub const DMA_MAP: u64 = 25;
     pub const DMA_UNMAP: u64 = 26;
     pub const CPU_COUNT: u64 = 27;
+    /// (cpu_features architecture,0,0,0,0,0): instruction features common to all
+    /// admitted CPUs. Does not grant device access or expose physical IDs.
+    pub const CPU_FEATURES: u64 = 169;
     /// All the RAM there is, in bytes.
     pub const MEMORY_TOTAL: u64 = 111;
     pub const MEM_SIZE: u64 = 28;
@@ -294,6 +307,9 @@ pub mod sys {
     /// (handle) from a Linux process: an fd for the object. A notification's polls readable while bits are pending;
     /// a memory object's can be mapped with `mmap` (a BAR handed to a client, for example).
     /// With the Unix feature, a read/write channel becomes a duplex byte-stream fd.
+    /// (operation, handle, 0, 0, 0, 0): borrow a Memory, Notification or
+    /// Channel to the calling process's enrolled supervisor, with held rights.
+    pub const SUPERVISOR_BORROW: u64 = 168;
     pub const HANDLE_FD: u64 = 32;
     /// Opt-in Unix IP service registration: (system resource, channel). Supervisor only.
     pub const UNIX_NET_REGISTER: u64 = 33;
@@ -386,6 +402,31 @@ pub mod sys {
 /// Set in the syscall-number register for a native dross call from a Linux process (whose plain numbers are Linux's).
 pub const NATIVE: u64 = 0x4000_0000;
 
+/// Instruction sets whose optional user instructions the kernel can report.
+pub mod cpu_features {
+    pub const AARCH64: u64 = 1;
+    pub mod aarch64 {
+        pub const NEON: u64 = 1 << 0;
+        pub const LSE: u64 = 1 << 1;
+        pub const RDM: u64 = 1 << 2;
+    }
+}
+
+/// SDM845 Bluetooth's fixed SE6 operations. The maps return addresses in the caller only.
+pub mod bt_uart {
+    pub const BEGIN: u64 = 0;
+    pub const MAP_ENGINE: u64 = 1;
+    pub const MAP_PINS: u64 = 2;
+    pub const MAP_WRAPPER: u64 = 3;
+    pub const CLOCK_INIT: u64 = 4;
+    pub const CLOCK_RUN: u64 = 5;
+    pub const QUIESCED: u64 = 6;
+    pub const IRQ: u32 = 607 + 32;
+    pub const ENGINE_BYTES: u64 = 4096;
+    pub const PINS_BYTES: u64 = 4 * 4096;
+    pub const WRAPPER_BYTES: u64 = 4096;
+}
+
 /// Negative status codes.
 #[repr(i64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,6 +449,7 @@ pub enum Error {
     /// This machine has no hardware for the call: port I/O off x86, wired interrupts or physical DMA buffers on
     /// x86. Every call exists on every architecture; this is how one says it can't be done here.
     NotSupported = -16,
+    Io = -17,
 }
 
 impl Error {
@@ -430,6 +472,7 @@ impl Error {
             -14 => NotFound,
             -15 => NoResources,
             -16 => NotSupported,
+            -17 => Io,
             _ => return None,
         })
     }
@@ -442,6 +485,8 @@ pub mod restart {
     /// Stop in the bootloader (on a phone, its fastboot screen), as Linux's `reboot bootloader`.
     pub const BOOTLOADER: u64 = 1;
 }
+
+pub mod log_record;
 
 /// `LOG` flags.
 pub mod log {
