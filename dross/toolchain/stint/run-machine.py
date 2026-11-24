@@ -137,6 +137,33 @@ def validate_workspace(root):
                 raise ValueError(f'Unsupported workspace entry type: {path}')
 
 
+def e2fsprogs():
+    return Path(os.environ.get('E2FSPROGS',
+                '/opt/homebrew/opt/e2fsprogs/sbin' if sys.platform == 'darwin' else '/usr/sbin'))
+
+
+GUEST_PROGRAMS = [('oscar-sh', 'sh'), ('stint', 'stint')]
+
+
+def update_programs(disk):
+    """Put the programs of this build on an existing data disk.
+
+    A new disk gets them in create_disk. Without this, a rebuilt machine kept
+    the programs of its first boot: the boot image changed, /bin/stint did not.
+    The caller holds the state lock, so no guest uses the disk.
+    """
+    e2fs = e2fsprogs()
+    for source, name in GUEST_PROGRAMS:
+        path = f'/guest/bin/{name}'
+        subprocess.run([e2fs / 'debugfs', '-w', '-R', f'rm {path}', disk],
+                       check=True, capture_output=True)
+        commands = '\n'.join([f'write {BUILD / source} {path}', f'sif {path} mode 0100755',
+                               f'sif {path} uid 0', f'sif {path} gid 0']) + '\n'
+        subprocess.run([e2fs / 'debugfs', '-w', '-f', '-', disk], input=commands.encode(),
+                       check=True, capture_output=True)
+    subprocess.run([e2fs / 'e2fsck', '-fn', disk], check=True, capture_output=True)
+
+
 def create_disk(disk, args, ca_name):
     disk.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.oscar-disk-', dir=disk.parent) as temp:
@@ -152,7 +179,7 @@ def create_disk(disk, args, ca_name):
         guest = tree / 'guest'
         (guest / 'bin').mkdir(parents=True)
         (guest / 'sessions').mkdir()
-        for source, name in [('oscar-sh', 'sh'), ('stint', 'stint')]:
+        for source, name in GUEST_PROGRAMS:
             shutil.copyfile(BUILD / source, guest / 'bin' / name)
             (guest / 'bin' / name).chmod(0o755)
         if args.workspace:
@@ -161,8 +188,7 @@ def create_disk(disk, args, ca_name):
         else:
             (guest / 'workspace').mkdir()
         image = temp / 'disk.img'
-        e2fs = Path(os.environ.get('E2FSPROGS',
-                    '/opt/homebrew/opt/e2fsprogs/sbin' if sys.platform == 'darwin' else '/usr/sbin'))
+        e2fs = e2fsprogs()
         with image.open('xb') as stream:
             stream.truncate(args.disk_mib * 1024 * 1024)
         subprocess.run([e2fs / 'mke2fs', '-q', '-F', '-t', 'ext4', '-b', '4096',
@@ -292,6 +318,8 @@ def main():
                 pending.replace(settings)
             if first:
                 create_disk(disk, args, ca_name)
+            elif not args.no_build:
+                update_programs(disk)
         log = args.log or state / f'console-{time.time_ns()}.log'
         devices = ['-device', 'qemu-xhci,id=xhci', '-drive',
                    f'if=none,id=stick,format=raw,file={str(disk).replace(",", ",,")}',
