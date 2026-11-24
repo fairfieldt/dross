@@ -61,3 +61,18 @@ int usleep(unsigned microseconds) {
   struct timespec t = {microseconds / 1000000, (microseconds % 1000000) * 1000};
   return nanosleep(&t, NULL);
 }
+struct tm *gmtime(const time_t *value) {
+  static _Thread_local struct tm result;
+  return gmtime_r(value, &result);
+}
+double difftime(time_t end, time_t start) {
+  return (double)end - (double)start;
+}
+/* Processor time of the process, when the native clock gives it; ISO C's
+ * (clock_t)-1 when it does not. */
+clock_t clock(void) {
+  struct timespec t;
+  if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t))
+    return (clock_t)-1;
+  return (clock_t)(t.tv_sec * CLOCKS_PER_SEC + t.tv_nsec / (1000000000 / CLOCKS_PER_SEC));
+}

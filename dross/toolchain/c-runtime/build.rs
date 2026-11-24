@@ -80,7 +80,8 @@ fn main() {
         sources.push(musl.join(format!("src/setjmp/{arch}/{name}.{suffix}")));
     }
     for name in [
-        "isalnum", "isblank", "isdigit", "isxdigit", "isspace", "islower", "isascii", "toupper",
+        "isalnum", "isblank", "isdigit", "isxdigit", "isspace", "islower", "isascii", "toupper", "iscntrl",
+        "ispunct",
     ] {
         sources.push(musl.join(format!("src/ctype/{name}.c")));
     }

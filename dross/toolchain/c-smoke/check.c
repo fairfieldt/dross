@@ -1,4 +1,7 @@
+#include <ctype.h>
 #include <errno.h>
+#include <limits.h>
+#include <locale.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdatomic.h>
@@ -210,5 +213,28 @@ int c_runtime_check(void) {
   if (fread(text, 1, 8, mem) != 3 || !feof(mem) || memcmp(text, "abc", 3))
     return 19;
   fclose(mem);
+  /* The C-locale, time and process functions that Lua (Stint's run_lua) links. */
+  if (strcoll("apple", "banana") >= 0 || strcoll("b", "b") != 0)
+    return 40;
+  if (strcmp(localeconv()->decimal_point, ".") || localeconv()->int_frac_digits != CHAR_MAX)
+    return 41;
+  if (strcmp(setlocale(LC_ALL, NULL), "C") || strcmp(setlocale(LC_NUMERIC, ""), "C") ||
+      setlocale(LC_ALL, "fr_FR.UTF-8") != NULL)
+    return 42;
+  time_t start = 0;
+  struct tm *start_utc = gmtime(&start);
+  if (!start_utc || start_utc->tm_year != 70 || start_utc->tm_mday != 1 || start_utc->tm_hour != 0)
+    return 43;
+  if (difftime(5, 2) != 3.0)
+    return 44;
+  if (system(NULL) != 0 || system("true") != -1 || errno != ENOSYS)
+    return 45;
+  if (tmpnam(NULL) != NULL)
+    return 46;
+  if (!iscntrl('\n') || iscntrl('a') || !ispunct('!') || ispunct('a') || ispunct(' '))
+    return 47;
+  clock_t ticks = clock();
+  if (ticks != (clock_t)-1 && ticks < 0)
+    return 48;
   return 0;
 }

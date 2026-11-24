@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <langinfo.h>
+#include <limits.h>
 #include <locale.h>
 #include <nl_types.h>
 #include <stdio.h>
@@ -169,3 +170,42 @@ char *catgets(nl_catd catalog, int set, int message, const char *fallback) {
   return (char *)fallback;
 }
 int catclose(nl_catd catalog) { (void)catalog; errno = EBADF; return -1; }
+/* The C locale is the only locale: setlocale accepts "C", "POSIX" and the
+ * empty name (which also gives the C locale here) and refuses others. */
+char *setlocale(int category, const char *name) {
+  if (category < LC_CTYPE || category > LC_ALL) {
+    errno = EINVAL;
+    return NULL;
+  }
+  if (name && *name && strcmp(name, "C") && strcmp(name, "POSIX"))
+    return NULL;
+  return "C";
+}
+struct lconv *localeconv(void) {
+  static struct lconv c = {
+      .decimal_point = ".",      .thousands_sep = "",     .grouping = "",
+      .int_curr_symbol = "",     .currency_symbol = "",   .mon_decimal_point = "",
+      .mon_thousands_sep = "",   .mon_grouping = "",      .positive_sign = "",
+      .negative_sign = "",       .int_frac_digits = CHAR_MAX, .frac_digits = CHAR_MAX,
+      .p_cs_precedes = CHAR_MAX, .p_sep_by_space = CHAR_MAX, .n_cs_precedes = CHAR_MAX,
+      .n_sep_by_space = CHAR_MAX, .p_sign_posn = CHAR_MAX, .n_sign_posn = CHAR_MAX,
+      .int_p_cs_precedes = CHAR_MAX, .int_p_sep_by_space = CHAR_MAX,
+      .int_n_cs_precedes = CHAR_MAX, .int_n_sep_by_space = CHAR_MAX,
+      .int_p_sign_posn = CHAR_MAX, .int_n_sign_posn = CHAR_MAX,
+  };
+  return &c;
+}
+/* Collation in the C locale is byte order. */
+int strcoll(const char *a, const char *b) { return strcmp(a, b); }
+/* Native processes have no command processor and no temporary-name space. */
+int system(const char *command) {
+  if (!command)
+    return 0;
+  errno = ENOSYS;
+  return -1;
+}
+char *tmpnam(char *out) {
+  (void)out;
+  errno = ENOTSUP;
+  return NULL;
+}

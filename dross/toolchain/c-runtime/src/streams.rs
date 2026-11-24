@@ -257,6 +257,28 @@ pub unsafe extern "C" fn remove(path: *const c_char) -> c_int {
         }
     }
 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
+    let from = std::ffi::OsStr::from_encoded_bytes_unchecked(CStr::from_ptr(from).to_bytes());
+    let to = std::ffi::OsStr::from_encoded_bytes_unchecked(CStr::from_ptr(to).to_bytes());
+    match std::fs::rename(from, to) {
+        Ok(()) => 0,
+        Err(error) => {
+            crate::error(error);
+            -1
+        }
+    }
+}
+/// Reopening a stream is unsupported. As ISO C requires, the stream is
+/// closed first; the call then fails with ENOTSUP and returns NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn freopen(_path: *const c_char, _mode: *const c_char, stream: *mut c_void) -> *mut c_void {
+    if !stream.is_null() {
+        fclose(stream);
+    }
+    crate::error(io::Error::from(io::ErrorKind::Unsupported));
+    std::ptr::null_mut()
+}
 
 // File and memory Data perform direct I/O. Console output is explicitly flushed
 // after each write below, so only unbuffered mode is accepted. stdin currently
