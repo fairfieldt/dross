@@ -150,6 +150,11 @@ pub fn battery_value_allowed(address: u16, value: u8) -> bool {
     match address {
         0x1061 => value <= 78,
         0x1370 => value <= 72,
+        // USBIN_CMD_IL: only USBIN_SUSPEND (bit 0), the input suspend/resume R11 smblib_set_usb_suspend
+        // writes; BAT_2_SYS_FET_DIS (bit 1) never.
+        0x1340 => value <= 1,
+        // WDOG_RST: its one bit, a command (R11 smb-reg.h:900-901).
+        0x1640 => value == 1,
         0x1651 => value <= 1,
         0x1653 => matches!(value, 0x0f | 0x83),
         0x1643 => value == 1,
@@ -163,8 +168,51 @@ pub const BATTERY_WRITE_PPIDS: [u16; 3] = [0x210, 0x213, 0x216];
 
 /// Whether the owner compares a battery write with what the register then reads.
 pub fn battery_write_reads_back(address: u16) -> bool {
-    address != 0x1643
+    !matches!(address, 0x1643 | 0x1640)
 }
+
+/// spmid's own dead-man for the charge watchdog. Once the battery client has armed the charger's
+/// watchdog (WD_CFG = 1), it must keep asking; if it sends nothing for `CHARGE_GUARD_NS` (it died,
+/// hung, or its image is ending without a planned stop) spmid zeroes FCC and puts the inherited
+/// watchdog back itself, so a bite can't leave the charger disabled into the next boot. Only a reset
+/// with no software at all (a hardware watchdog) gets past it; powerd recovers that case at start.
+pub const CHARGE_GUARD_NS: u64 = 3_000_000_000;
+#[derive(Default)]
+pub struct ChargeGuard {
+    armed: bool,
+    last: u64,
+}
+impl ChargeGuard {
+    /// At spmid's start: whatever an earlier run (or owner) left armed is watched from now.
+    pub fn new(armed: bool, now: u64) -> Self {
+        Self { armed, last: now }
+    }
+    /// Every battery request, after it ran: the time, and an arm or disarm write.
+    pub fn note(&mut self, op: &Operation, ok: bool, now: u64) {
+        self.last = now;
+        if let (Operation::BatteryWrite(0x1651, value), true) = (op, ok) {
+            self.armed = *value == 1;
+        }
+    }
+    pub fn armed(&self) -> bool {
+        self.armed
+    }
+    /// When spmid must act, if armed.
+    pub fn deadline(&self) -> Option<u64> {
+        self.armed.then(|| self.last.saturating_add(CHARGE_GUARD_NS))
+    }
+    pub fn due(&self, now: u64) -> bool {
+        self.deadline().is_some_and(|at| now >= at)
+    }
+    /// spmid zeroed and disarmed (or found it disarmed).
+    pub fn disarmed(&mut self) {
+        self.armed = false;
+    }
+}
+
+/// What spmid writes when the guard is due or spmid stops with it armed: FCC zero first, then the
+/// inherited watchdog (timer off, then 0x0f), each read back. The same order as the owner's stop.
+pub const GUARD_WRITES: [(u16, u8); 3] = [(0x1061, 0), (0x1651, 0), (0x1653, 0x0f)];
 
 fn key_ppid(a: u64) -> Result<u16, Error> {
     let ppid = a as u16;
@@ -274,10 +322,10 @@ mod tests {
     #[test]
     fn battery_writes_are_four_registers_and_their_owner_values_only() {
         let w = |address: u64, value: u64| ask(Client::Battery, pmic::WRITE, (1 << 32) | 0x2_0000 | address, value);
-        for (address, value) in [(0x1061, 0), (0x1061, 65), (0x1061, 78), (0x1370, 20), (0x1370, 60), (0x1370, 72), (0x1651, 0), (0x1651, 1), (0x1653, 0x0f), (0x1653, 0x83), (0x1643, 1)] {
+        for (address, value) in [(0x1061, 0), (0x1061, 65), (0x1061, 78), (0x1370, 20), (0x1370, 60), (0x1370, 72), (0x1340, 0), (0x1340, 1), (0x1640, 1), (0x1651, 0), (0x1651, 1), (0x1653, 0x0f), (0x1653, 0x83), (0x1643, 1)] {
             assert_eq!(w(address, value), Ok(Operation::BatteryWrite(address as u16, value as u8)));
         }
-        for (address, value) in [(0x1061, 79), (0x1061, 0xff), (0x1370, 73), (0x1651, 2), (0x1653, 0), (0x1653, 0x80), (0x1643, 0), (0x1060, 0), (0x1070, 0), (0x1366, 0), (0x1380, 0)] {
+        for (address, value) in [(0x1061, 79), (0x1061, 0xff), (0x1370, 73), (0x1340, 2), (0x1340, 3), (0x1640, 0), (0x1651, 2), (0x1653, 0), (0x1653, 0x80), (0x1643, 0), (0x1060, 0), (0x1070, 0), (0x1366, 0), (0x1380, 0)] {
             assert_eq!(w(address, value), Err(Error::AccessDenied), "{address:#x}={value:#x}");
         }
         // Another slave, stray high address bits or a multi-byte write.
@@ -288,11 +336,35 @@ mod tests {
         for client in [Client::Keys, Client::Vibra, Client::Inventory, Client::Reset] {
             assert_eq!(ask(client, pmic::WRITE, (1 << 32) | 0x2_1061, 0), Err(Error::AccessDenied));
         }
-        assert!(battery_write_reads_back(0x1061) && !battery_write_reads_back(0x1643));
+        assert!(battery_write_reads_back(0x1061) && !battery_write_reads_back(0x1643) && !battery_write_reads_back(0x1640));
         // Every admitted write lands in a peripheral whose channel spmid maps writable.
-        for address in [0x1061u16, 0x1370, 0x1643, 0x1651, 0x1653] {
+        for address in [0x1061u16, 0x1340, 0x1370, 0x1640, 0x1643, 0x1651, 0x1653] {
             assert!(BATTERY_WRITE_PPIDS.contains(&qcom_spmi::ppid(2, address)), "{address:#x}");
         }
+    }
+
+    #[test]
+    fn the_charge_guard_acts_only_after_an_armed_client_goes_quiet() {
+        let s = 1_000_000_000;
+        let arm = Operation::BatteryWrite(0x1651, 1);
+        let mut g = ChargeGuard::new(false, 0);
+        assert!(!g.due(100 * s), "nothing armed, nothing to do");
+        g.note(&arm, false, s);
+        assert!(!g.armed(), "a refused arm write arms nothing");
+        g.note(&arm, true, s);
+        assert!(g.armed() && !g.due(3 * s) && g.due(4 * s));
+        // Polls keep it from acting.
+        for t in 2..20 {
+            g.note(&Operation::Read(2, 0x1006, 1), true, t * s);
+            assert!(!g.due(t * s + 2 * s));
+        }
+        g.note(&Operation::BatteryWrite(0x1651, 0), true, 20 * s);
+        assert!(!g.armed() && !g.due(100 * s), "the owner's own disarm");
+        // An earlier run left it armed: watched from spmid's start.
+        let g = ChargeGuard::new(true, 50 * s);
+        assert!(!g.due(52 * s) && g.due(53 * s));
+        assert!(GUARD_WRITES.iter().all(|&(a, v)| battery_value_allowed(a, v)));
+        assert_eq!(GUARD_WRITES[0], (0x1061, 0), "zero current before the watchdog");
     }
 
     #[test]

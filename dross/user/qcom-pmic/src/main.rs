@@ -245,6 +245,7 @@ struct Owner {
     pulse: Option<Pulse>,
     last_failure: u64,
     retained: bool,
+    charge: policy::ChargeGuard,
 }
 
 impl Owner {
@@ -283,12 +284,17 @@ impl Owner {
             pulse: None,
             last_failure: 0,
             retained: false,
+            charge: policy::ChargeGuard::default(),
         };
         if let Err(error) = owner.bus.regs().recover() {
             println!("spmid: previous command status ({error:?})");
             owner.retain("previous command completion could not be confirmed");
         } else if owner.clean_actuators() {
             println!("spmid: SDM845 arbiter {:#010x}", owner.bus.version());
+            // A charge watchdog an earlier owner left armed is watched from now (policy::ChargeGuard).
+            let mut wd = [0u8; 1];
+            let armed = owner.bus.read(2, 0x1651, &mut wd).is_ok() && wd[0] & 1 != 0;
+            owner.charge = policy::ChargeGuard::new(armed, sys::clock());
         } else {
             owner.retain("previous actuator cleanup could not be confirmed");
         }
@@ -511,7 +517,13 @@ impl Owner {
                     self.start_pulse(reply, request.deadline, sample, ms)
                 }
                 Operation::Bootloader => reply.send(self.bootloader(&reply, request.deadline)),
-                _ => reply.send(self.dispatch(op)),
+                _ => {
+                    let result = self.dispatch(op);
+                    if client == Client::Battery {
+                        self.charge.note(&op, result.is_ok(), sys::clock());
+                    }
+                    reply.send(result)
+                }
             },
             Ok(Operation::LastFailure) => reply.send(Ok(self.last_failure)),
             Ok(_) => reply.send(Err(Error::Busy)),
@@ -537,7 +549,28 @@ impl Owner {
         true
     }
 
+    /// The charge guard: zero current, then the inherited watchdog, each read back (policy::ChargeGuard).
+    fn charge_safe(&mut self, why: &str) {
+        let mut done = true;
+        for (address, value) in policy::GUARD_WRITES {
+            let wrote = self.bus.write(2, address, &[value]);
+            let mut back = [0u8; 1];
+            let read = self.bus.read(2, address, &mut back);
+            if wrote.is_err() || read.is_err() || back[0] != value {
+                done = false;
+                break;
+            }
+        }
+        println!("spmid: charge guard ({why}): zeroed and watchdog restored: {done}");
+        if done {
+            self.charge.disarmed();
+        }
+    }
+
     fn stop(&mut self) -> bool {
+        if self.charge.armed() && !self.retained {
+            self.charge_safe("spmid stopping");
+        }
         self.finish_pulse();
         let clean = self.clean_actuators();
         if let Some(irq) = self.irq.take() {
@@ -641,7 +674,11 @@ fn serve(bootstrap: Handle) -> Result<(), Error> {
                 Err(e) => return Err(e),
             }
         }
+        if owner.charge.due(sys::clock()) && !owner.retained {
+            owner.charge_safe("the battery client went quiet with the watchdog armed");
+        }
         let next = owner.pulse.as_ref().map_or(abi::FOREVER, |pulse| pulse.end);
+        let next = owner.charge.deadline().map_or(next, |at| next.min(at));
         wake = sys::notify_wait(notify, if progress { 0 } else { next }).unwrap_or(0);
     }
 }

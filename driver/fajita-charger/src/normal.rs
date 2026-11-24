@@ -158,6 +158,24 @@ pub fn restore_icl<A: Access>(a: &mut A, raw: u8) -> Result<(), Refusal> {
     put(a, regs::USBIN_CURRENT_LIMIT_CFG, raw)
 }
 
+/// A bitten charger stays disabled until the input goes away and comes back. R11 has no code that
+/// clears it (stock never sets bite-disables-charging, qpnp-smb2.c:2157-2163, and pets on every
+/// bark). Two writes to try, in this order, before asking for a cable reconnect: the watchdog's
+/// reset command (WDOG_RST, MISC 0x40 bit 0, named in R11 smb-reg.h:900-901 and otherwise unused),
+/// then the input suspend and resume the stock driver uses for its USB votes (USBIN_CMD_IL bit 0,
+/// smb-lib.c:480 smblib_set_usb_suspend), the software form of a detach and reattach.
+pub fn watchdog_reset<A: Access>(a: &mut A) -> Result<(), Refusal> {
+    a.write(regs::MISC_BASE + 0x40, &[1]).map_err(|_| Refusal::Readback)
+}
+pub fn input_suspend<A: Access>(a: &mut A, on: bool) -> Result<(), Refusal> {
+    put(a, regs::USBIN_CMD_IL, u8::from(on))
+}
+/// How long the input stays suspended, and how long each try waits to see the charger enabled.
+pub const SUSPEND_MS: u64 = 1500;
+pub const SETTLE_AFTER_TRY_MS: u64 = 3000;
+/// Below this the pack doesn't carry the phone through a suspended input.
+pub const SUSPEND_MIN_MV: u16 = 3500;
+
 /// Feed the watchdog after its bark (WDOG_STATUS bit 0 clear), as R11's bark handler does.
 pub fn barked(s: &Summary) -> bool {
     s.charger.wdog_status & regs::BARK_BITE_STATUS_BIT == 0
