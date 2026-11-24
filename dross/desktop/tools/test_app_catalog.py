@@ -75,6 +75,8 @@ class Catalog(unittest.TestCase):
         body = source[source.index('fn desktop_image'):]
         body = body[:body.index('\n}\n')]
         named = set(re.findall(r'"([a-z0-9-]+)"', body.split('match o.platform')[1])) - {'--check', '--bench', '--s3-cycles'}
+        # five-vm is Five's graph on QEMU and carries Five's catalog (xtask's image check maps it to five).
+        named = {'five' if name == 'five-vm' else name for name in named}
         platforms = app_catalog.load()['platforms']
         self.assertEqual(named, set(platforms))
 
