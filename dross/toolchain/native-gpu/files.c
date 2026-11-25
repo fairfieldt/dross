@@ -34,7 +34,8 @@ int getpwuid_r(uid_t uid, struct passwd *entry, char *buffer, size_t bytes, stru
 { (void)uid; (void)entry; (void)buffer; (void)bytes; *out = NULL; return ENOENT; }
 uid_t getuid(void) { return 0; }
 struct dirent *readdir(DIR *directory) { (void)directory; errno = EBADF; return NULL; }
-int rename(const char *from, const char *to) { (void)from; (void)to; errno = EACCES; return -1; }
+/* Weak: the native C runtime defines rename (f1ad88aa4), and a program linking both keeps that one. */
+__attribute__((weak)) int rename(const char *from, const char *to) { (void)from; (void)to; errno = EACCES; return -1; }
 void rewind(FILE *stream) { (void)stream; }
 void rewinddir(DIR *directory) { (void)directory; }
 int rmdir(const char *path) { (void)path; errno = EACCES; return -1; }
