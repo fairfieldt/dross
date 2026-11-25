@@ -37,6 +37,21 @@ pub fn print(a: fmt::Arguments) {
     let _ = writeln!(Serial { screen: screen.as_mut() }, "{}", a);
     crate::log_ring::add(crate::time::now_ns()/1000,a);
 }
+/// For crash and lockup reports (`crash`, `watch`): `print`, except that while another CPU holds the console the line
+/// goes only into the ring, which logd and /dev/kmsg readers take. A CPU stuck holding the console must not also stop
+/// the report that it is stuck.
+pub fn print_nowait(a: fmt::Arguments) {
+    let us = crate::time::now_ns() / 1000;
+    if crate::log_ring::queue_kernel_line(us, a) {
+        crate::log_ring::add(us, a);
+        return;
+    }
+    if let Some(mut screen) = SCREEN.try_lock() {
+        crate::log_ring::before_kernel_line(&mut |_, text, _, end| piece(screen.as_mut(), text, end));
+        let _ = writeln!(Serial { screen: screen.as_mut() }, "{}", a);
+    }
+    crate::log_ring::add(us, a);
+}
 /// Queued program lines, which `f` writes in pieces through the writer it is given, all under one hold of the
 /// console.
 /// Unless `wait`, says None, writing nothing, while another CPU holds the console, rather than waiting out its writing

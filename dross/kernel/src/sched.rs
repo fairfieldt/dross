@@ -796,13 +796,13 @@ pub fn dump_blocked() {
 fn dump_blocked_inner() {
     let now = time::now_ns();
     let Some(processes) = crate::process::snapshot() else {
-        crate::println!("threads: the process list is locked; nothing to show");
+        crate::report!("threads: the process list is locked; nothing to show");
         return;
     };
     let (mut running, mut shown) = (0u32, 0u32);
     for p in &processes {
         let Some(threads) = p.threads_snapshot() else {
-            crate::println!("threads: pid {} {}: its thread list is locked", p.pid(), p.name);
+            crate::report!("threads: pid {} {}: its thread list is locked", p.pid(), p.name);
             continue;
         };
         for t in threads {
@@ -811,7 +811,7 @@ fn dump_blocked_inner() {
                 running += 1;
                 // Which CPU's queue holds it and whether it is on that CPU: a thread runnable for long and never run
                 // is a scheduling fault.
-                crate::println!("threads: pid {} {} tid {} {:?} on cpu{} (on the cpu: {}, preempted: {})", p.pid(), p.name, t.tid,
+                crate::report!("threads: pid {} {} tid {} {:?} on cpu{} (on the cpu: {}, preempted: {})", p.pid(), p.name, t.tid,
                     state, t.cpu_index(), t.on_cpu.load(Ordering::Relaxed), t.preempted.load(Ordering::Relaxed));
                 continue;
             }
@@ -828,11 +828,11 @@ fn dump_blocked_inner() {
             let native = if raw != call { "n" } else { "" };
             let since = now.saturating_sub(t.wait_since.load(Ordering::Acquire)) / 1_000_000;
             match (call, at) {
-                (0, Some(at)) => crate::println!("threads: pid {} {} tid {} {:?} in the kernel at {}:{} for {} ms",
+                (0, Some(at)) => crate::report!("threads: pid {} {} tid {} {:?} in the kernel at {}:{} for {} ms",
                     p.pid(), p.name, t.tid, state, at.file(), at.line(), since),
-                (n, Some(at)) => crate::println!("threads: pid {} {} tid {} {:?} in system call {native}{} ({:#x}) at {}:{} for {} ms",
+                (n, Some(at)) => crate::report!("threads: pid {} {} tid {} {:?} in system call {native}{} ({:#x}) at {}:{} for {} ms",
                     p.pid(), p.name, t.tid, state, n - 1, t.syscall_arg.load(Ordering::Relaxed), at.file(), at.line(), since),
-                (n, None) => crate::println!("threads: pid {} {} tid {} {:?} in system call {native}{} ({:#x})",
+                (n, None) => crate::report!("threads: pid {} {} tid {} {:?} in system call {native}{} ({:#x})",
                     p.pid(), p.name, t.tid, state, n.wrapping_sub(1), t.syscall_arg.load(Ordering::Relaxed)),
             }
             // Where the program was: its pc, then the words on its stack that point into code it has mapped, the return
@@ -847,11 +847,11 @@ fn dump_blocked_inner() {
                         found += 1;
                     }
                 }
-                crate::println!("threads:   tid {} pc {pc:#x} sp {sp:#x}; code on its stack ({found}):{line}", t.tid);
+                crate::report!("threads:   tid {} pc {pc:#x} sp {sp:#x}; code on its stack ({found}):{line}", t.tid);
             }
         }
     }
-    crate::println!("threads: {shown} waiting, {running} running or runnable, in {} processes", processes.len());
+    crate::report!("threads: {shown} waiting, {running} running or runnable, in {} processes", processes.len());
 }
 
 impl Thread {

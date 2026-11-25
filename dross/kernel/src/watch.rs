@@ -54,7 +54,7 @@ fn recovered(i: usize) {
     let since = STUCK[i].swap(0, Ordering::AcqRel);
     if since != 0 {
         SHOWN[i].store(false, Ordering::Relaxed);
-        crate::println!("lockup: cpu{i} reached a safe point again after {:.0} ms without one", time::ms_since(since));
+        crate::report!("lockup: cpu{i} reached a safe point again after {:.0} ms without one", time::ms_since(since));
     }
 }
 
@@ -125,12 +125,12 @@ pub fn check() {
             continue;
         }
         if STUCK[i].compare_exchange(0, beat, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            crate::println!(
+            crate::report!(
                 "lockup: cpu{i} has had no safe point for {} ms and took no interrupt in the {} ms since one was sent",
                 age / 1_000_000,
                 age_ns(now, probed) / 1_000_000
             );
-            crate::sched::describe_cpu(i, &mut |line| crate::println!("lockup: cpu{i} {line}"));
+            crate::sched::describe_cpu(i, &mut |line| crate::report!("lockup: cpu{i} {line}"));
             crate::sched::dump_blocked();
         } else if age >= SCREEN_NS && !SHOWN[i].swap(true, Ordering::Relaxed) {
             // A frozen desktop draws nothing more: put it where it can be read.
@@ -164,7 +164,7 @@ fn vitals(now: u64) {
     let free = crate::mem::try_free_bytes().map_or(alloc::string::String::from("?"), |b| alloc::format!("{}", mib(b)));
     let heap = crate::heap::try_stats()
         .map_or(alloc::string::String::from("?"), |(committed, used)| alloc::format!("{}/{}", mib(used), mib(committed)));
-    crate::println!(
+    crate::report!(
         "vitals: up {} s; free memory {free} MiB; kernel heap {heap} MiB used/committed; {} threads; cpus busy{busy}",
         time::now_ns() / 1_000_000_000,
         crate::sched::thread_count()
@@ -182,7 +182,7 @@ const LOCKUP_TEST_NS: u64 = 8_000_000_000;
 
 #[cfg(feature = "audit-test")]
 pub fn arm_lockup_test() {
-    crate::println!("lockup test: armed");
+    crate::report!("lockup test: armed");
     VITALS_EVERY.store(5_000_000_000, Ordering::Relaxed);
     LOCKUP_TEST.store(true, Ordering::Release);
 }
@@ -196,10 +196,10 @@ pub fn lockup_test_point() {
     {
         return;
     }
-    crate::println!("lockup test: cpu{last} spinning with interrupts off");
+    crate::report!("lockup test: cpu{last} spinning with interrupts off");
     let end = time::now_ns() + LOCKUP_TEST_NS;
     while time::now_ns() < end {
         core::hint::spin_loop();
     }
-    crate::println!("lockup test: cpu{last} done spinning");
+    crate::report!("lockup test: cpu{last} done spinning");
 }

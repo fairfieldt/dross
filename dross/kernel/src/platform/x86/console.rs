@@ -125,6 +125,23 @@ pub fn print(args: fmt::Arguments) {
     });
 }
 
+/// For crash and lockup reports (`crash`, `watch`): `print`, except that while another CPU holds the port the line goes
+/// only into the ring, which logd and /dev/kmsg readers take.
+pub fn print_nowait(args: fmt::Arguments) {
+    let us = crate::time::now_ns() / 1000;
+    if crate::log_ring::queue_kernel_line(us, args) {
+        crate::log_ring::add(us, args);
+        return;
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| match SERIAL.try_lock() {
+        Some(mut s) => {
+            crate::log_ring::before_kernel_line(&mut |us, text, start, end| piece(&mut s, us, text, start, end));
+            line(&mut s, args)
+        }
+        None => crate::log_ring::add(us, args),
+    });
+}
+
 /// Last display mapping is gone. Clear stale application pixels before the
 /// console resumes; fbcon serializes this with acquisition by another owner.
 pub fn resume_framebuffer() {

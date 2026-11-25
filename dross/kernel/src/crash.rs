@@ -11,6 +11,12 @@ use core::fmt::Write;
 use crate::interrupts::Frame;
 use crate::trap::UserFrame;
 
+/// A report line: `println`, but never waiting on a console another CPU may hold forever (`log::print_nowait`).
+#[macro_export]
+macro_rules! report {
+    ($($t:tt)*) => { $crate::log::print_nowait(format_args!($($t)*)) };
+}
+
 /// Return addresses followed through frame records.
 const FRAMES: usize = 24;
 /// Words from the stack pointer searched for code addresses, and how many of those shown.
@@ -23,7 +29,7 @@ pub fn user_fault(f: &Frame, address: u64, what: &str, outcome: &str) {
     let me = crate::sched::current();
     let Some(p) = me.process.as_ref() else { return };
     let (pc, sp) = f.user_pc_sp();
-    crate::println!(
+    crate::report!(
         "crash: pid {} {} tid {}: {what} at pc {pc:#x}, address {address:#x}; {outcome}",
         p.pid(),
         p.name,
@@ -35,12 +41,12 @@ pub fn user_fault(f: &Frame, address: u64, what: &str, outcome: &str) {
         let _ = write!(line, " {name} {value:#x}");
         count += 1;
         if count % 8 == 0 {
-            crate::println!("crash:   registers{line}");
+            crate::report!("crash:   registers{line}");
             line.clear();
         }
     });
     if !line.is_empty() {
-        crate::println!("crash:   registers{line}");
+        crate::report!("crash:   registers{line}");
     }
     // Frame records: x86 and AArch64 keep [previous frame pointer, return address] at the frame pointer; RISC-V
     // keeps them just below it.
@@ -64,18 +70,18 @@ pub fn user_fault(f: &Frame, address: u64, what: &str, outcome: &str) {
         }
         fp = previous;
     }
-    crate::println!("crash:   frames:{line}");
+    crate::report!("crash:   frames:{line}");
     line.clear();
     let words = p.aspace.peek_code_words(sp & !7, STACK_WORDS, STACK_CODE);
     for w in words.iter().flatten() {
         let _ = write!(line, " {w:#x}");
     }
-    crate::println!("crash:   code on its stack ({}):{line}", words.as_ref().map_or(0, |w| w.len()));
+    crate::report!("crash:   code on its stack ({}):{line}", words.as_ref().map_or(0, |w| w.len()));
     line.clear();
     for (start, len, offset) in p.aspace.code_mappings(MAPPINGS).iter().flatten() {
         let _ = write!(line, " {start:#x}-{:#x}@{offset:#x}", start + len);
     }
-    crate::println!("crash:   code mapped:{line}");
+    crate::report!("crash:   code mapped:{line}");
 }
 
 /// The fault a user frame took, as words, from its architecture's number for it (`UserFrame::fault_number`).
