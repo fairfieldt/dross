@@ -79,11 +79,3 @@ pub unsafe extern "C" fn oq_fs_mkdir(at: *const c_char) -> c_int {
     // SAFETY: the caller's.
     std::fs::create_dir(unsafe { path(at) }).map_or_else(errno, |()| 0)
 }
-
-/// # Safety
-/// Both are C strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn oq_fs_rename(from: *const c_char, to: *const c_char) -> c_int {
-    // SAFETY: the caller's.
-    std::fs::rename(unsafe { path(from) }, unsafe { path(to) }).map_or_else(errno, |()| 0)
-}

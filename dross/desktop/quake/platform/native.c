@@ -2,8 +2,9 @@
  * What vkQuake needs of a C library that the native runtime doesn't give, for the native build (__dross__).
  *
  * - Files: the player's data, saves and config.cfg are in the folder the launcher grants as `files` (folder:Quake),
- *   which the runtime's streams and Rust's std::fs reach. stat, directories, mkdir and rename go to std::fs through
- *   main.rs (oq_fs_*); the stream calls the runtime lacks are made of the ones it has.
+ *   which the runtime's streams and Rust's std::fs reach. stat, directories and mkdir go to std::fs through main.rs
+ *   (oq_fs_*); rename, fgets, freopen, setenv and gmtime are the runtime's; the stream calls it lacks are made of the
+ *   ones it has.
  * - Semaphores, which sdl.c's SDL_sem is made of.
  * - Network, processes and users: there are none here. The engine runs with -noudp; these fail as on a machine without.
  * - Vulkan: the engine calls vk* functions directly, as against a loader. There's no loader: each is a jump through a
@@ -38,7 +39,6 @@
 extern int oq_fs_stat (const char *path, uint64_t *size, int *kind);
 extern int oq_fs_list (const char *path, void *context, void (*emit) (void *context, const char *name, size_t length, int kind));
 extern int oq_fs_mkdir (const char *path);
-extern int oq_fs_rename (const char *from, const char *to);
 
 static int failed (int error)
 {
@@ -78,12 +78,6 @@ int mkdir (const char *path, mode_t mode)
 {
 	(void)mode;
 	int error = oq_fs_mkdir (path);
-	return error ? failed (error) : 0;
-}
-
-int rename (const char *from, const char *to)
-{
-	int error = oq_fs_rename (from, to);
 	return error ? failed (error) : 0;
 }
 
@@ -163,26 +157,6 @@ ssize_t readlink (const char *path, char *out, size_t size)
 }
 
 /* The stream calls the runtime doesn't have, made of fgetc and ungetc. */
-char *fgets (char *out, int size, FILE *f)
-{
-	if (size <= 0)
-		return NULL;
-	int n = 0;
-	while (n < size - 1)
-	{
-		int c = fgetc (f);
-		if (c == EOF)
-			break;
-		out[n++] = (char)c;
-		if (c == '\n')
-			break;
-	}
-	if (!n)
-		return NULL;
-	out[n] = 0;
-	return out;
-}
-
 ssize_t getline (char **line, size_t *capacity, FILE *f)
 {
 	size_t n = 0;
@@ -305,15 +279,6 @@ int fscanf (FILE *f, const char *format, ...)
 	}
 	va_end (ap);
 	return assigned;
-}
-
-FILE *freopen (const char *path, const char *mode, FILE *stream)
-{
-	(void)path;
-	(void)mode;
-	(void)stream;
-	errno = ENOSYS;
-	return NULL;
 }
 
 /* The console's input (sys_sdl_unix.c reads stdin for a dedicated server); there is none. */
@@ -557,13 +522,6 @@ struct passwd *getpwuid (uid_t uid)
 	(void)uid;
 	return NULL;
 }
-int setenv (const char *name, const char *value, int overwrite)
-{
-	(void)name;
-	(void)value;
-	(void)overwrite;
-	return 0;
-}
 int putenv (char *text)
 {
 	(void)text;
@@ -579,12 +537,6 @@ double atof (const char *text)
 {
 	return strtod (text, NULL);
 }
-struct tm *gmtime (const time_t *t)
-{
-	static struct tm out;
-	return gmtime_r (t, &out);
-}
-
 /* ---- Vulkan without a loader ---- */
 
 extern PFN_vkVoidFunction dross_native_vkGetInstanceProcAddr (VkInstance instance, const char *name);
