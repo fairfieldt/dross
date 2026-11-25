@@ -94,6 +94,13 @@ pub fn check() {
     }
     let me = crate::cpu::index() as usize;
     BEAT[me].store(now, Ordering::Relaxed);
+    if crate::pm::cpus_parked() {
+        // Parked for a sleep state, interrupts off on purpose. After the wake each CPU gets a fresh probe.
+        for probed in &PROBED {
+            probed.store(0, Ordering::Relaxed);
+        }
+        return;
+    }
     for i in 0..(crate::smp::online() as usize).min(MAX_CPUS) {
         let beat = BEAT[i].load(Ordering::Relaxed);
         if i == me || beat == 0 {

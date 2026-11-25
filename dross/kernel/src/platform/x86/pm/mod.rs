@@ -261,6 +261,12 @@ pub fn park_ipi(from_user: bool) {
         idle_safe_point();
     }
 }
+/// Other CPUs are parked, or being parked, for a sleep state: they spin with interrupts off on purpose, which
+/// `watch::check` must not report as a lockup.
+pub fn cpus_parked() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+}
+
 pub fn idle_safe_point() {
     let index = cpu::index() as usize;
     if index == 0
