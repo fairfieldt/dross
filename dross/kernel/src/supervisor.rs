@@ -95,6 +95,13 @@ fn forward(
                 if address > 1 || length != 0 || reply.bytes.len() != wire::HEADER_BYTES {
                     return Err(());
                 }
+                // A native supervisor ending a program for its fault: the registers are still the fault's. (A Unix
+                // supervisor answers a fault with a signal, and reports a fatal one itself: unixd's crash.rs.)
+                if number == wire::FAULT {
+                    let address = arguments.map_or(0, |a| a[2]);
+                    let what = crate::crash::fault_name(frame);
+                    crate::crash::user_fault(frame, address, what, "ended by its supervisor");
+                }
                 if address == 0 && p.live_threads() > 1 {
                     me.kill();
                 } else {
@@ -376,7 +383,13 @@ pub fn fault(frame: &mut Frame, address: u64) -> bool {
         Some([frame.fault_number(), frame.fault_error(), address, 0, 0, 0]),
     ) {
         Ok(_) => {}
-        _ => p.kill(-1000 - frame.fault_number() as i64),
+        _ => {
+            // Unless the supervisor ended it meanwhile (unixd for a fatal signal, with its own report).
+            if !p.is_dying() && !sched::current().killed() {
+                crate::crash::user_fault(frame, address, crate::crash::fault_name(frame), "its supervisor did not answer; killed");
+            }
+            p.kill(-1000 - frame.fault_number() as i64)
+        }
     }
     true
 }

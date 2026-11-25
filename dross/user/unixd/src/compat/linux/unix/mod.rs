@@ -15,6 +15,7 @@ pub(crate) mod procfs;
 pub mod pty;
 mod ramfs_quota;
 pub mod signals;
+pub mod crash;
 pub mod timerfd;
 pub mod tun;
 pub mod vfs;

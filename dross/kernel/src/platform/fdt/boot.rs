@@ -129,6 +129,9 @@ extern "C" fn boot_cpu<H: Hooks>(state: u64) -> ! {
                 "SIO empty custody fixture is QEMU virt only");
             crate::board::sio_admac_deny::audit_empty_custody();
         }
+        if fdt.chosen().bootargs().is_some_and(|args| args.split(' ').any(|arg| arg == "dross.lockup-test")) {
+            crate::watch::arm_lockup_test();
+        }
         let test = fdt.chosen().bootargs().and_then(|args| {
             args.split(' ').find_map(|arg| match arg {
                 "dross.overflow-test" => Some("fresh"),

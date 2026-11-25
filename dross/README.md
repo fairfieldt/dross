@@ -14,6 +14,9 @@ platform's gaps and the migration plan.
 See [Stability plan and validation](STABILITY.md) for the test matrix, failure and
 retry checks, evidence format, and remaining milestones.
 
+See [Crash and freeze diagnostics](DIAGNOSTICS.md) for what the log says when a program crashes, the kernel panics
+or a CPU stops, where hallow keeps that log, and how to symbolize it.
+
 See [Native program interfaces](API.md) for handles, memory objects, messages,
 object-wait subscriptions and deadlines, and [Memory ownership and allocation](MEMORY.md)
 for reclamation and allocation budgets.

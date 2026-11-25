@@ -232,6 +232,11 @@ pub fn free_bytes() -> u64 {
         .map_or(0, |f| f.free_frames() * FRAME)
 }
 
+/// `free_bytes`, unless another CPU holds the frames (`watch`'s vitals never wait).
+pub fn try_free_bytes() -> Option<u64> {
+    Some(FRAMES.try_lock()?.as_ref().map_or(0, |f| f.free_frames() * FRAME))
+}
+
 /// Physical frames: `pages` contiguous, aligned to `align` bytes, below `ceiling`.
 pub fn alloc_phys(pages: usize, align: u64, ceiling: u64) -> Option<u64> {
     #[cfg(feature = "audit-test")]

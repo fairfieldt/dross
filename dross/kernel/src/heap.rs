@@ -146,6 +146,14 @@ pub fn stats() -> (u64, u64, bool) {
         || DIRTY_TABLES.load(Ordering::Acquire);
     (committed, used, pending)
 }
+/// Committed and used bytes (blocks the size classes keep count as used), unless another CPU holds the heap: for
+/// `watch`'s vitals, which never wait.
+pub fn try_stats() -> Option<(u64, u64)> {
+    let segments = HEAP.0.try_lock()?;
+    let committed = segments.iter().map(|s| s.bytes as u64).sum::<u64>() + crate::mem::heap_table_bytes();
+    let used = segments.iter().filter(|s| s.bytes != 0).map(|s| s.heap.used() as u64).sum();
+    Some((committed, used))
+}
 /// Must be called without another kernel lock: shootdown may wait for CPUs
 /// that are finishing unrelated kernel operations. No allocator lock spans it.
 pub fn reap_deferred() {

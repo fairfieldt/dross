@@ -157,6 +157,17 @@ impl crate::trap::UserFrame for Frame {
     fn user_pc_sp(&self) -> (u64, u64) {
         (self.rip, self.rsp)
     }
+    fn frame_link(&self) -> (u64, u64) {
+        (self.rbp, 0)
+    }
+    fn general_registers(&self, each: &mut dyn FnMut(&'static str, u64)) {
+        for (name, value) in [("rax", self.rax), ("rbx", self.rbx), ("rcx", self.rcx), ("rdx", self.rdx),
+            ("rsi", self.rsi), ("rdi", self.rdi), ("rbp", self.rbp), ("rsp", self.rsp), ("r8", self.r8), ("r9", self.r9),
+            ("r10", self.r10), ("r11", self.r11), ("r12", self.r12), ("r13", self.r13), ("r14", self.r14),
+            ("r15", self.r15), ("rflags", self.rflags), ("error", self.error)] {
+            each(name, value);
+        }
+    }
     fn set_native_result(&mut self, status: u64, value: u64) {
         self.rax = status;
         self.rdx = value;
@@ -330,6 +341,7 @@ fn user_fault(f: &mut Frame, name: &str) {
         "{}: {} (vector {}, error {:#x}) at {:#x}, cr2 {:#x}, rsp {:#x}: process killed",
         p.name, name, f.vector, f.error, f.rip, cr2, f.rsp
     );
+    crate::crash::user_fault(f, cr2, name, "process killed");
     p.kill(-(f.vector as i64) - 1000);
 }
 

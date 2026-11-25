@@ -593,6 +593,7 @@ impl Pool {
                     .lookup(request.args[2])
                     .is_some_and(|(memory, _)| memory.is_paged()),
             );
+            thread.linux_signals.lock().fault = Some((signal, request.args[2], request.args[0]));
             linux::unix::signals::send_thread(&process, &thread, signal);
         } else if request.number != wire::UPCALL {
             frame.set_syscall_number(request.number);

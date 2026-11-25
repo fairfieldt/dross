@@ -13,6 +13,11 @@ pub trait UserFrame {
     fn syscall_args(&self) -> [u64; 6];
     /// Where the user was: its program counter and stack pointer.
     fn user_pc_sp(&self) -> (u64, u64);
+    /// The frame pointer and the link register (0 on x86, which keeps return addresses on the stack), for a crash
+    /// report's frame-pointer walk (`crash::user_fault`).
+    fn frame_link(&self) -> (u64, u64);
+    /// Every general register by its architectural name, for a crash report.
+    fn general_registers(&self, each: &mut dyn FnMut(&'static str, u64));
     /// A native call's two result registers: status (0 or a negative `Error`), then value.
     fn set_native_result(&mut self, status: u64, value: u64);
     /// A forwarded call's one result register.
@@ -69,6 +74,7 @@ pub fn handle_syscall(f: &mut Frame) {
 
 /// Everything between a trap from user mode and going back there.
 pub fn return_to_user(f: &mut Frame) {
+    crate::watch::beat();
     crate::supervisor::user_return(f);
     crate::syscall::complete();
     f.return_tls();

@@ -1473,17 +1473,42 @@ impl AddressSpace {
     /// None if the lock is held (never waits) or `sp` isn't in mapped RAM.
     pub fn peek_code_words(&self, sp: u64, words: usize, most: usize) -> Option<Vec<u64>> {
         let inner = self.inner.try_lock()?;
-        let (&start, m) = inner.mappings.range(..=sp).next_back()?;
-        if sp >= start + m.len {
+        let all = Self::peek_locked(&inner, sp, words)?;
+        Some(all.into_iter().filter(|&w| Self::is_code(&inner, w)).take(most).collect())
+    }
+
+    /// Up to `words` 8-byte words from user address `at` (8-aligned), within the one mapping holding it, read as
+    /// `peek_code_words` reads: never waiting on the lock or on a pager. For a crash report's frame-pointer walk.
+    pub fn peek_words(&self, at: u64, words: usize) -> Option<Vec<u64>> {
+        Self::peek_locked(&*self.inner.try_lock()?, at, words)
+    }
+
+    /// The executable mappings, lowest first, as (start, length, offset in their backing), at most `most` of them:
+    /// with a crash report's addresses, they say which loaded object an address is in and where.
+    pub fn code_mappings(&self, most: usize) -> Option<Vec<(u64, u64, u64)>> {
+        let inner = self.inner.try_lock()?;
+        Some(inner.mappings.iter().filter(|(_, m)| m.flags & vm::EXECUTE != 0)
+            .map(|(&s, m)| (s, m.len, m.offset)).take(most).collect())
+    }
+
+    fn is_code(inner: &Inner, w: u64) -> bool {
+        inner.mappings.range(..=w).next_back().is_some_and(|(&s, c)| w < s + c.len && c.flags & vm::EXECUTE != 0)
+    }
+
+    fn peek_locked(inner: &Inner, at: u64, words: usize) -> Option<Vec<u64>> {
+        if at % 8 != 0 {
+            return None;
+        }
+        let (&start, m) = inner.mappings.range(..=at).next_back()?;
+        if at >= start + m.len {
             return None;
         }
         // Never memory a pager fills: reading it could wait for that pager, and this runs on an idle CPU.
         let mem = m.mem.as_ref().filter(|mem| mem.is_ram() && !mem.has_pager())?;
-        let len = (((start + m.len - sp) / 8).min(words as u64)) * 8;
+        let len = (((start + m.len - at) / 8).min(words as u64)) * 8;
         let mut bytes = alloc::vec![0u8; len as usize];
-        mem.read(m.offset + (sp - start), &mut bytes).ok()?;
-        let code = |w: u64| inner.mappings.range(..=w).next_back().is_some_and(|(&s, c)| w < s + c.len && c.flags & vm::EXECUTE != 0);
-        Some(bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).filter(|&w| code(w)).take(most).collect())
+        mem.read(m.offset + (at - start), &mut bytes).ok()?;
+        Some(bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
     }
 
     /// Runs `f` on user memory [ptr, ptr+len) if mappings cover all of it with the needed access. The lock

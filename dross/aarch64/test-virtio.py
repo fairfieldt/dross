@@ -2646,6 +2646,97 @@ def shipped_age(work, accel):
           flush=True)
 
 
+def crash_reports(work, accel):
+    """Crash and lockup reports (kernel/src/crash.rs, kernel/src/watch.rs, unixd's compat/linux/unix/crash.rs). A native
+    program's fault (user/service-check crash-check), a Unix program's SIGSEGV from a fault and its SIGABRT
+    (unix/probe/crash.c, built with frame pointers) are each logged with who, the signal or fault, the address, every
+    register, the frame chain and the code addresses on the stack. Booted with dross.lockup-test, the last CPU spins
+    8 s with interrupts off 10 s after boot: the lockup report names it and what it runs and dumps blocked threads,
+    once, and it says when the CPU is back; no other CPU is reported. Vitals lines come every 5 s."""
+    home = work / 'disk-root'
+    home.mkdir(parents=True)
+    tool = home / 'crash-probe'
+    subprocess.run([str(ROOT / 'unix/cc'), '-O1', '-static', '-fno-omit-frame-pointer', str(ROOT / 'unix/probe/crash.c'),
+                    '-o', str(tool)], env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    tool.chmod(0o755)
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True,
+                   stdout=subprocess.DEVNULL)
+    conf = ('channel disk\n' + DISK_READY + 'mount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+            + served('native fsd @disk=block @root=service')
+            + 'native-check crash-check -1 @module/crash-check=image\n'
+            'check /disk/crash-probe 139 segv\n'
+            'check /disk/crash-probe 134 abort\n'
+            'sleep 30000\nreboot\n')
+    guest = Guest(work, conf, disk=image, accel=accel, modules=[('crash-check', NATIVE / 'crash-check')],
+                  arguments=['-append', 'dross.lockup-test'])
+    try:
+        guest.wait_for(b'lockup test: armed', 60)
+        guest.wait_for(b'/disk/crash-probe abort exited with', 90)
+        guest.wait_for(b'reached a safe point again after', 60)
+        guest.wait_for(b'vitals: up', 30)
+        guest.finish(60)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
+    text = bytes(guest.output).replace(b'\r', b'')
+    lines = [line for line in text.decode(errors='replace').split('\n')]
+    def report(first):
+        """The report starting at the first line containing `first`: that line and the `crash:   ` lines after it."""
+        start = next((i for i, line in enumerate(lines) if first in line), None)
+        if start is None:
+            raise RuntimeError(f'crash-reports: no report with {first!r}; see {work / "serial.log"}')
+        block = [lines[start]]
+        for line in lines[start + 1:]:
+            if 'crash:   ' not in line:
+                break
+            block.append(line)
+        for line in block:
+            print(line, flush=True)
+        for part in ['crash:   registers', 'crash:   frames:', 'crash:   code on its stack']:
+            if not any(part in line for line in block):
+                raise RuntimeError(f'crash-reports: {first!r} has no {part!r}; see {work / "serial.log"}')
+        return block
+    native = report('crash: pid ', )
+    if ' crash-check tid ' not in native[0]:
+        raise RuntimeError(f'crash-reports: the first report is not crash-check\'s: {native[0]}')
+    # One report per crash: the kernel leaves a Unix program's to unixd.
+    if text.count(b'crash: pid ') != 3:
+        raise RuntimeError(f'crash-reports: {text.count(b"crash: pid ")} reports for three crashes')
+    if '0xdead0000' not in native[0] or not any('crash:   code mapped: 0x' in line for line in native):
+        raise RuntimeError('crash-reports: the native report lacks the address or the code mappings')
+    segv = report('SIGSEGV ended the program')
+    if 'address 0xdead0000' not in segv[0]:
+        raise RuntimeError('crash-reports: the SIGSEGV report lacks the fault address')
+    frames = next(line for line in segv if 'crash:   frames:' in line).split('frames:')[1].split()
+    # The link register (into outer), then outer's and main's return addresses through the frame records; libc's own
+    # frames past main may lack frame records.
+    if len(frames) < 3 or not all('(+0x' in f for f in frames[:3]):
+        raise RuntimeError(f'crash-reports: the SIGSEGV frame walk found {frames}')
+    report('SIGABRT ended the program')
+    for line in [b'crash-check exited with Ok(-1)', b'/disk/crash-probe segv exited with Ok(139)',
+                 b'/disk/crash-probe abort exited with Ok(134)']:
+        if line not in text:
+            raise RuntimeError(f'crash-reports: no {line.decode()!r}')
+    lockups = [line for line in lines if 'lockup: ' in line]
+    for line in lockups:
+        print(line, flush=True)
+    stuck = [line for line in lockups if 'has had no safe point' in line]
+    spinning = re.search(r'lockup test: (cpu\d+) spinning', text.decode(errors='replace'))
+    if not spinning or len(stuck) != 1 or f'lockup: {spinning[1]} has had' not in stuck[0]:
+        raise RuntimeError(f'crash-reports: expected one lockup report, for the spinning CPU; got {stuck}')
+    if any(not line.split('lockup: ', 1)[1].startswith(spinning[1] + ' ') for line in lockups):
+        raise RuntimeError('crash-reports: a CPU other than the spinning one was reported')
+    if not any(f'lockup: {spinning[1]} runs ' in line for line in lockups):
+        raise RuntimeError('crash-reports: the lockup report does not say what the CPU runs')
+    if not re.search(rb'threads: \d+ waiting, \d+ running or runnable', text):
+        raise RuntimeError('crash-reports: no dump of blocked threads after the lockup')
+    vitals = [line for line in lines if 'vitals: up' in line]
+    print(vitals[-1], flush=True)
+    print(f'ok crash-reports: native, SIGSEGV and SIGABRT reports; {spinning[1]} reported stuck and back; '
+          f'{len(vitals)} vitals lines', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--accel')
@@ -2661,7 +2752,7 @@ def main():
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'disk-check': disk_check, 'lwext4-check': lwext4_check, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
-             'late-wired': late_wired, 'offline-adapters': offline_adapters, 'two-links': two_links, 'wifi-only': wifi_only, 'silent-wired': lambda w, a: wifi_only(w, a, silent_first=True), 'wired-no-router': wired_no_router, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-wifi': shell_wifi, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
+             'late-wired': late_wired, 'offline-adapters': offline_adapters, 'two-links': two_links, 'wifi-only': wifi_only, 'silent-wired': lambda w, a: wifi_only(w, a, silent_first=True), 'wired-no-router': wired_no_router, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-wifi': shell_wifi, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'crash-reports': crash_reports, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
              'seat-restart': seat_restart, 'native-providers': lambda w, a: provider_boundaries(w, a, False),
              'mixed-providers': lambda w, a: provider_boundaries(w, a, True)}[name](work, args.accel)
     print('PASS: virtiod', flush=True)

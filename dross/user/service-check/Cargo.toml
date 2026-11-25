@@ -79,3 +79,8 @@ test = false
 name = "pci-restart-fixture"
 path = "src/bin/pci-restart-fixture.rs"
 test = false
+[[bin]]
+name = "crash-check"
+path = "src/bin/crash-check.rs"
+test = false
+bench = false

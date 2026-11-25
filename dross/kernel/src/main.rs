@@ -76,6 +76,8 @@ mod supervisor;
 #[path = "platform/x86/console.rs"]
 mod log;
 mod log_ring;
+mod crash;
+mod watch;
 #[path = "mem/guarded.rs"]
 mod mem;
 mod memory;
@@ -341,6 +343,11 @@ fn panic(p: &core::panic::PanicInfo) -> ! {
     #[cfg(feature = "apple-restart-qualification")]
     log::retained_emergency(format_args!("panic on cpu {}: {}", cpu::index(), p));
     #[cfg(not(feature = "apple-restart-qualification"))]
-    log::emergency(format_args!("panic on cpu {}: {}", cpu::index(), p));
+    {
+        log::emergency(format_args!("panic on cpu {}: {}", cpu::index(), p));
+        // Where it was, for tools/symbolize.py with this kernel's ELF.
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        crash::kernel_stack(&mut |line| log::emergency(line));
+    }
     power::off(false);
 }

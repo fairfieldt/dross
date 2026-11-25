@@ -28,7 +28,7 @@ NATIVE_PROGRAMS = {
     'serviced': ['-p', 'dross-serviced'],
     'job-test': ['-p', 'job-test'],
     **{name: ['-p', 'service-check'] for name in ['service-check', 'eth-relay', 'audio-fake', 'audio-check',
-                                                  'location-check', 'zero-check', 'hung-fs', 'initctl-fixture',
+                                                  'location-check', 'zero-check', 'hung-fs', 'initctl-fixture', 'crash-check',
                                                   'seat-relay', 'files-check', 'native-provider-check']},
     'virtiod': ['-p', 'virtiod', '--features', 'native'],
     'ramdiskd': ['-p', 'ramdiskd', '--features', 'native'],

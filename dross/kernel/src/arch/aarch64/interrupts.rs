@@ -78,6 +78,7 @@ extern "C" fn a64_trap(f: &mut Frame, kind: u64) {
                 f.pc,
                 value
             );
+            crate::crash::user_fault(f, value, crate::crash::describe_esr(f.cause), "process killed");
             crate::sched::current_process().kill(-1);
         }
         _ => {
@@ -124,6 +125,20 @@ impl crate::trap::UserFrame for Frame {
     }
     fn user_pc_sp(&self) -> (u64, u64) {
         (self.pc, self.sp)
+    }
+    fn frame_link(&self) -> (u64, u64) {
+        (self.x[29], self.x[30])
+    }
+    fn general_registers(&self, each: &mut dyn FnMut(&'static str, u64)) {
+        const NAMES: [&str; 31] = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+            "x13", "x14", "x15", "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27",
+            "x28", "fp", "lr"];
+        for (name, &value) in NAMES.iter().zip(&self.x) {
+            each(name, value);
+        }
+        each("sp", self.sp);
+        each("pstate", self.pstate);
+        each("tpidr", self.tls);
     }
     fn set_native_result(&mut self, status: u64, value: u64) {
         self.x[0] = status;

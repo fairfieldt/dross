@@ -901,6 +901,7 @@ pub fn exit_current() -> ! {
 /// a thread here, which only sets the flag again; leaving with it set would let the current thread run on in user mode,
 /// with no slice timer armed if the queue was empty when it was picked. Says whether it switched.
 pub fn preempt_point() -> bool {
+    crate::watch::beat();
     #[cfg(target_arch="aarch64")]
     crate::irq::drain_deferred_fiq();
     let mut switched = false;
@@ -936,6 +937,7 @@ pub fn request_resched() {
 /// The timer fired: wake expired sleepers; the time slice may be over.
 pub fn timer_interrupt() {
     platform::cpu_tick();
+    crate::watch::check();
     let pc = cpu::this();
     let now = platform::ticks();
     // Bound each interrupt and allocate no temporary expiry list. Remaining due
@@ -1224,6 +1226,9 @@ pub fn preemption_window() {
 /// The idle loop of a CPU: halt until an interrupt leaves something to run.
 pub fn idle() -> ! {
     loop {
+        crate::watch::beat();
+        #[cfg(feature = "audit-test")]
+        crate::watch::lockup_test_point();
         if DUMP_REQUESTED.swap(false, Ordering::AcqRel) {
             dump_blocked();
         }
@@ -1266,6 +1271,10 @@ pub fn idle() -> ! {
         for due in [collection, partial, splash].into_iter().flatten() {
             crate::platform::timer::arm_by(crate::time::ticks_at_ns(due));
         }
+        // While another CPU runs, one halted CPU wakes for the lockup check.
+        if let Some(due) = crate::watch::idle_due(HALTED.load(Ordering::Acquire), cpu::this().index) {
+            crate::platform::timer::arm_by(due);
+        }
         // A cluster performance state may drop after its CPUs stay halted for a while: wake to do it.
         if let Some(due) = crate::platform::cpu_idle_enter() {
             crate::platform::timer::arm_by(due);
@@ -1278,6 +1287,64 @@ pub fn idle() -> ! {
 
 /// CPUs halted in `idle`.
 static HALTED: AtomicU64 = AtomicU64::new(0);
+
+/// CPU `index` is halted in `idle` (`watch::check` leaves it be).
+pub fn halted(index: usize) -> bool {
+    HALTED.load(Ordering::Relaxed) & (1 << index) != 0
+}
+
+/// User threads on all CPUs.
+pub fn thread_count() -> u32 {
+    THREADS.iter().map(|n| n.load(Ordering::Relaxed)).sum()
+}
+
+/// For a lockup report (`watch::check`): what CPU `index` runs, from what it published, taking no lock that it may
+/// hold. The thread's system call and wait site are its last ones; while it runs they may be stale.
+pub fn describe_cpu(index: usize, emit: &mut dyn FnMut(core::fmt::Arguments)) {
+    let Some(pc) = cpu::get(index) else { return };
+    let last = pc.sched.last_syscall.load(Ordering::Relaxed);
+    let asked = pc.sched.resched_at.load(Ordering::Relaxed);
+    let native = if last & dross_abi::NATIVE != 0 { "n" } else { "" };
+    let last_short = last & !dross_abi::NATIVE;
+    let asked = if asked == 0 { alloc::string::String::from("none") } else { alloc::format!("{:.0} ms ago", time::ms_since(asked)) };
+    let Some(rq) = pc.sched.rq.try_lock() else {
+        emit(format_args!("holds its run queue (last system call {native}{last_short}, reschedule asked {asked})"));
+        return;
+    };
+    let Some(t) = rq.current.clone() else {
+        drop(rq);
+        emit(format_args!("runs no thread"));
+        return;
+    };
+    drop(rq);
+    let Some(process) = t.process.as_ref() else {
+        emit(format_args!("runs its idle thread (in the kernel's idle loop); last system call on the cpu {native}{last_short}; \
+            reschedule asked {asked}"));
+        return;
+    };
+    let (pid, name) = (process.pid(), process.name.as_str());
+    let raw = t.syscall.load(Ordering::Acquire);
+    let call = if raw != 0 && (raw - 1) & dross_abi::NATIVE != 0 { raw & !dross_abi::NATIVE } else { raw };
+    let at = t.wait_at.load(Ordering::Acquire);
+    // SAFETY: only `Location::caller()` values, which are 'static, are stored.
+    let at = (!at.is_null()).then(|| unsafe { &*at });
+    let (file, line) = at.map_or(("none", 0), |at| (at.file(), at.line()));
+    if call == 0 {
+        emit(format_args!("runs pid {pid} {name} tid {} {:?}, in no system call; last waited at {file}:{line}; \
+            last system call on the cpu {native}{last_short}; reschedule asked {asked}", t.tid, t.state()));
+        return;
+    }
+    emit(format_args!("runs pid {pid} {name} tid {} {:?}, in system call {} ({:#x}); last waited at {file}:{line}; \
+        reschedule asked {asked}", t.tid, t.state(), call - 1, t.syscall_arg.load(Ordering::Relaxed)));
+    if let Some(p) = &t.process {
+        let (upc, sp) = (t.syscall_pc.load(Ordering::Relaxed), t.syscall_sp.load(Ordering::Relaxed));
+        let mut words = alloc::string::String::new();
+        for w in p.aspace.peek_code_words(sp, 512, 16).iter().flatten() {
+            let _ = core::fmt::write(&mut words, format_args!(" {w:#x}"));
+        }
+        emit(format_args!("  tid {} called from pc {upc:#x} sp {sp:#x}; code on its stack:{words}", t.tid));
+    }
+}
 /// Threads queued with their slice run out (`Thread::preempted`), that an idle CPU may take: while there are none, as
 /// when threads only hand the CPU to each other, an idle CPU looks no further than this.
 static STEALABLE: AtomicU32 = AtomicU32::new(0);

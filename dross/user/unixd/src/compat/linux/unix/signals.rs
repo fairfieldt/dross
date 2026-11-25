@@ -49,6 +49,9 @@ pub struct ThreadSignals {
     /// The mask to go back to once a wait with its own mask is over, after any handler it let through.
     restore_mask: Option<u64>,
     saved: Vec<Saved>,
+    /// The last fault sent to this thread as a signal: the signal, the address and the architecture's cause, for a
+    /// crash report if the signal ends the program (`crash::report`).
+    pub fault: Option<(u32, u64, u64)>,
 }
 impl ThreadSignals {
     pub const fn new(mask: u64) -> Self {
@@ -60,6 +63,7 @@ impl ThreadSignals {
             alt_flags: SS_DISABLE,
             restore_mask: None,
             saved: Vec::new(),
+            fault: None,
         }
     }
     /// A forked child's copy: what a thread keeps across fork but a new thread doesn't get.
@@ -328,6 +332,15 @@ pub fn deliverable(p: &Process, me: &Arc<Thread>) -> u64 {
         _ => shared,
     };
     (own | shared_here) & !mask
+}
+
+/// The fault that raised `sig` on this thread, if one did (and the record of it is taken).
+fn fault_of(me: &Thread, sig: u32) -> Option<(u64, u64)> {
+    let mut signals = me.linux_signals.lock();
+    match signals.fault.take() {
+        Some((raised, address, cause)) if raised == sig => Some((address, cause)),
+        _ => None,
+    }
 }
 
 /// Takes one signal from those in `wanted`: its number and how it was sent.
@@ -720,6 +733,9 @@ pub fn user_return(f: &mut Frame) {
             continue;
         }
         if action[0] == 0 {
+            if super::crash::dumps_core(sig) {
+                super::crash::report(&p, &me, f, sig, fault_of(&me, sig), "ended the program");
+            }
             state(&p).term_signal.store(sig, Ordering::Relaxed);
             p.kill(128 + sig as i64);
             return;
@@ -731,6 +747,7 @@ pub fn user_return(f: &mut Frame) {
         #[cfg(target_arch = "aarch64")]
         let bad_restorer = action[0] & 3 != 0;
         if action[0] < 4096 || action[0] >= dross_abi::USER_TOP || bad_restorer {
+            super::crash::report(&p, &me, f, sig, fault_of(&me, sig), "had a handler it can't run, which ended the program");
             p.kill(139);
             return;
         }
@@ -787,6 +804,7 @@ pub fn user_return(f: &mut Frame) {
                 }
             }
             _ => {
+                super::crash::report(&p, &me, f, sig, fault_of(&me, sig), "had no room for its handler's frame, which ended the program");
                 p.kill(139);
                 return;
             }
@@ -830,6 +848,7 @@ pub fn user_return(f: &mut Frame) {
             Ok(())
         })();
         if wrote.is_err() {
+            super::crash::report(&p, &me, f, sig, fault_of(&me, sig), "could not have its handler's frame written, which ended the program");
             p.kill(139);
             return;
         }
@@ -837,6 +856,7 @@ pub fn user_return(f: &mut Frame) {
             let mut signals = me.linux_signals.lock();
             if signals.saved.len() == MAX_NESTED {
                 drop(signals);
+                super::crash::report(&p, &me, f, sig, fault_of(&me, sig), "nested too deep in handlers, which ended the program");
                 p.kill(139);
                 return;
             }
