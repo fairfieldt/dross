@@ -34,6 +34,9 @@ Limits:
 - It cannot say where a stuck CPU is, only what thread it runs and that thread's last system call and wait site.
   That would need an NMI (x86) or a FIQ (Apple) to the stuck CPU. On Apple the FIQ path is a qualified audio-cutoff
   path (`irq::urgent_fiq_context`) and is not touched.
+- A freeze can leave enough running to keep the watchdog fed. On 2026-11-24 every log line on hallow stopped at the
+  same record in both the host's copy and logd's, while the open session's watchdog kept hallow from resetting for over
+  20 minutes (`results/crash-telemetry-20261124/hallow-freeze-1e7e0558/`).
 - If every CPU stops at once with interrupts off, nobody checks. The hardware watchdog is then the only way out, and
   an installed hallow start doesn't arm it (`user/apple-watchdog`).
 - A user-space deadlock (compositor and GPU service waiting on each other, say) is not a lockup: every CPU keeps
