@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Windows 11 dev VMs on the Hyper-V host red. See README.md next to this file.
+#
+#   winvm new NAME [--cpus N] [--memory GB] [--template V]   clone the dev template; ready in ~2 min
+#   winvm rm NAME                     delete a VM that winvm made (refuses others)
+#   winvm list                        every VM on red, templates, free memory
+#   winvm start|stop|status|ip NAME
+#   winvm ssh NAME [COMMAND...]       cmd.exe in the guest (non-GUI work: git, cargo, tests)
+#   winvm cp NAME SRC... DEST         scp; prefix guest paths with ':' e.g. :C:/Users/lab/x
+#   winvm run NAME [opts] EXE [ARGS]  start a GUI program in the signed-in desktop
+#   winvm shot NAME OUT.png [--console]
+#   winvm input NAME STEP...          keys, text, clicks in the desktop session
+#   winvm scale NAME 100|125|150|175 [--live] | --show
+#   winvm capture NAME VERSION        (maintainers) make template vVERSION from a set-up VM
+#   winvm build NAME                  (maintainers) set up a VM from the bare Windows 11 image
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+cmd=${1:-}; [ -n "$cmd" ] || usage; shift
+if [ "$cmd" = list ]; then
+    WINVM_NAME=- . "$here/common.sh"; winvm_ps_on -o BatchMode=yes "$WINVM_HOST" -- "$WINVM_PS/host-list.ps1" | tr -d '\r'; exit
+fi
+[ "$#" -ge 1 ] || usage
+export WINVM_NAME=$1; shift
+. "$here/common.sh"
+pubkeys() {
+    local k found=0
+    for k in ~/.ssh/id_ed25519.pub ~/.ssh/id_ecdsa.pub ~/.ssh/id_rsa.pub; do
+        [ -f "$k" ] && { cat "$k"; found=1; }
+    done
+    [ "$found" = 1 ] || winvm_die "no ssh public key in ~/.ssh"
+}
+case "$cmd" in
+new)
+    cpus=8; mem=16; ver=
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+        --cpus) cpus=$2; shift 2 ;; --memory) mem=$2; shift 2 ;; --template) ver=$2; shift 2 ;;
+        *) winvm_die "unknown option $1" ;;
+        esac
+    done
+    keys=$(pubkeys | python3 -I -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
+    winvm_host_ps host-new.ps1 cpus "$cpus" memoryGB "$mem" version "$ver" pubkeys "json:$keys" \
+        by "$(whoami)@$(hostname -s)" | tr -d '\r' | grep -v '^$'
+    # Record the new host key under the VM's alias (a clone of the same name gets new keys).
+    ssh-keygen -R "$WINVM_NAME" >/dev/null 2>&1 || true
+    "$here/ssh.sh" 'echo ssh ok: %COMPUTERNAME%' | tr -d '\r'
+    ;;
+rm) winvm_host_ps host-rm.ps1 | tr -d '\r'; ssh-keygen -R "$WINVM_NAME" >/dev/null 2>&1 || true ;;
+start|stop|status) winvm_host_ps host-vm.ps1 action "$cmd" | tr -d '\r' ;;
+ip) winvm_ip ;;
+ssh) exec "$here/ssh.sh" "$@" ;;
+cp)
+    [ "$#" -ge 2 ] || usage
+    winvm_guest
+    dest="${WINVM_SSH[${#WINVM_SSH[@]}-1]}"
+    args=(); for x in "$@"; do case "$x" in :*) args+=("$dest$x") ;; *) args+=("$x") ;; esac; done
+    exec scp -q -r "${WINVM_SSH[@]:0:${#WINVM_SSH[@]}-1}" "${args[@]}"
+    ;;
+run) exec "$here/run.sh" "$@" ;;
+shot)
+    out=; console=
+    for x in "$@"; do [ "$x" = --console ] && console=--console || out=$x; done
+    exec "$here/shot.sh" $console "$out"
+    ;;
+input) exec "$here/input.sh" "$@" ;;
+scale) exec "$here/set-scale.sh" "$@" ;;
+capture)
+    [ "$#" -eq 1 ] || usage
+    winvm_host_ps host-capture.ps1 version "$1" | tr -d '\r' | grep -v '^$'
+    ;;
+build) exec "$here/vm.sh" build ;;
+*) usage ;;
+esac
