@@ -9,16 +9,19 @@ use dross_rt::{
     Handle,
     bootstrap::Bootstrap,
     deadline::{Deadline, Duration},
-    owned::OwnedHandle,
     println,
     protocol::filesystem::{Directory, FileError, open_flags},
     sys,
 };
 use oscar_intl::Intl;
-use oscar_scrawl::{Failure, HEIGHT, MAX_FILE, MIN_HEIGHT, MIN_WIDTH, Request, Scrawl, WIDTH, WORDS_FILE, autosave_path, m, spell::Dictionary};
+use oscar_scrawl::{
+    Failure, HEIGHT, MIN_HEIGHT, MIN_WIDTH, Scrawl, WIDTH, m,
+    shell::{self, Files, saving_name},
+    spell::Dictionary,
+};
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{AnyWindow, Event, FileEntry, Ui, UiOptions};
+use oscar_ui::{FileEntry, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
 fn soon() -> Deadline {
@@ -36,143 +39,70 @@ fn failure(intl: &Intl, error: FileError) -> Failure {
     })
 }
 
-fn relative(path: &str) -> &str {
-    path.trim_start_matches('/')
-}
+/// The directory the launcher gave, if it did.
+struct DrossFiles(Option<Directory>);
 
-fn read_bytes(files: &mut Option<Directory>, path: &str, most: usize) -> Result<Vec<u8>, FileError> {
-    let files = files.as_mut().ok_or(FileError::Denied)?;
-    let mut file = files.open(relative(path), open_flags::READ, soon())?;
-    file.read_to_end(most, soon())
-}
-
-fn read(files: &mut Option<Directory>, path: &str, intl: &Intl) -> Result<String, Failure> {
-    let bytes = read_bytes(files, path, MAX_FILE).map_err(|e| failure(intl, e))?;
-    String::from_utf8(bytes).map_err(|_| Failure::NotText)
-}
-
-fn read_text(files: &mut Option<Directory>, path: &str) -> Option<String> {
-    String::from_utf8(read_bytes(files, path, MAX_FILE).ok()?).ok()
-}
-
-/// Replaces the file only once the new bytes are on the disk, so that a crash leaves one or the other.
-fn write_bytes(files: &mut Option<Directory>, path: &str, content: &[u8]) -> Result<(), FileError> {
-    let files = files.as_mut().ok_or(FileError::Denied)?;
-    let path = relative(path);
-    let writing = match path.rsplit_once('/') {
-        Some((above, name)) => format!("{above}/.{name}.saving"),
-        None => format!(".{path}.saving"),
-    };
-    let saved = (|| {
-        let flags = open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE;
-        let mut file = files.open(&writing, flags, soon())?;
-        file.write_all(0, content, soon())?;
-        file.sync(soon())?;
-        drop(file);
-        files.rename(&writing, path, soon())?;
-        files.sync(soon())
-    })();
-    saved.inspect_err(|_| {
-        let _ = files.remove(&writing, soon());
-    })
-}
-
-/// What's in a directory, "" being the top.
-fn list_files(files: &mut Option<Directory>, folder: &str) -> Result<Vec<FileEntry>, FileError> {
-    let top = files.as_mut().ok_or(FileError::Denied)?;
-    let mut below;
-    let directory = if folder.is_empty() {
-        top
-    } else {
-        below = top.open_directory(folder, false, soon())?;
-        &mut below
-    };
-    let (mut listed, mut cursor) = (Vec::new(), 0);
-    loop {
-        let (entries, next) = directory.list(cursor, soon())?;
-        for entry in entries {
-            listed.push(FileEntry { is_directory: entry.mode & 0o170000 == 0o040000, name: entry.name });
-        }
-        if next == 0 {
-            return Ok(listed);
-        }
-        cursor = next;
+impl DrossFiles {
+    fn top(&mut self) -> Result<&mut Directory, FileError> {
+        self.0.as_mut().ok_or(FileError::Denied)
     }
 }
 
-fn make_parent(files: &mut Option<Directory>, path: &str) {
-    if let (Some(files), Some((above, _))) = (files.as_mut(), relative(path).rsplit_once('/')) {
-        let _ = files.create_directory(above, soon());
+impl Files for DrossFiles {
+    type Error = FileError;
+    fn read(&mut self, path: &str, most: usize) -> Result<Vec<u8>, FileError> {
+        let mut file = self.top()?.open(path, open_flags::READ, soon())?;
+        file.read_to_end(most, soon())
     }
-}
-
-fn serve(
-    app: &mut Scrawl,
-    ui: &mut Ui<WindowBackend>,
-    tool: &mut Option<Ui<WindowBackend>>,
-    files: &mut Option<Directory>,
-    messages: &Intl,
-) -> bool {
-    let requests = app.take_requests();
-    let any = !requests.is_empty();
-    for request in requests {
-        match request {
-            Request::OpenTool(chosen) => {
-                // Its pixels go back to the window server's budget first.
-                *tool = None;
-                *tool = app.open_tool(ui, chosen);
+    fn write(&mut self, path: &str, content: &[u8]) -> Result<(), FileError> {
+        let files = self.top()?;
+        let writing = saving_name(path);
+        let saved = (|| {
+            let flags = open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE;
+            let mut file = files.open(&writing, flags, soon())?;
+            file.write_all(0, content, soon())?;
+            file.sync(soon())?;
+            drop(file);
+            files.rename(&writing, path, soon())?;
+            files.sync(soon())
+        })();
+        saved.inspect_err(|_| {
+            let _ = files.remove(&writing, soon());
+        })
+    }
+    fn list(&mut self, folder: &str) -> Result<Vec<FileEntry>, FileError> {
+        let top = self.top()?;
+        let mut below;
+        let directory = if folder.is_empty() {
+            top
+        } else {
+            below = top.open_directory(folder, false, soon())?;
+            &mut below
+        };
+        let (mut listed, mut cursor) = (Vec::new(), 0);
+        loop {
+            let (entries, next) = directory.list(cursor, soon())?;
+            for entry in entries {
+                listed.push(FileEntry { is_directory: entry.mode & 0o170000 == 0o040000, name: entry.name });
             }
-            Request::ListFiles(folder) => {
-                if let Some(window) = tool {
-                    let entries = list_files(files, &folder).unwrap_or_default();
-                    app.files_listed(window, &folder, entries);
-                }
+            if next == 0 {
+                return Ok(listed);
             }
-            Request::Open(path) => match read(files, &path, messages) {
-                Ok(content) => {
-                    let autosave = read_text(files, &autosave_path(Some(&path)));
-                    app.opened(ui, &path, &content, autosave);
-                }
-                Err(failure) => app.open_failed(ui, &path, &failure),
-            },
-            Request::Save { path, text, backup } => {
-                if let Some((backup, previous)) = backup {
-                    let _ = write_bytes(files, &backup, previous.as_bytes());
-                }
-                match write_bytes(files, &path, text.as_bytes()) {
-                    Ok(()) => app.saved(ui, &path, &text),
-                    Err(error) => app.save_failed(ui, &path, &failure(messages, error)),
-                }
-            }
-            Request::Autosave { path, text } => {
-                if let Err(error) = write_bytes(files, &path, text.as_bytes()) {
-                    println!("autosave: {error:?}");
-                }
-            }
-            Request::DropAutosave(path) => {
-                if let Some(files) = files.as_mut() {
-                    let _ = files.remove(relative(&path), soon());
-                }
-            }
-            Request::ReadPicture(path) => {
-                let bytes = read_bytes(files, &path, oscar_image::MAX_FILE).ok();
-                app.picture_read(ui, &path, bytes.as_deref());
-            }
-            Request::CopyPicture { from, to } => {
-                let bytes = read_bytes(files, &from, oscar_image::MAX_FILE).ok();
-                let good = bytes.as_deref().is_some_and(|b| oscar_image::decode(b, 1, 1).is_some());
-                make_parent(files, &to);
-                let copied = good && bytes.as_deref().is_some_and(|b| write_bytes(files, &to, b).is_ok());
-                app.picture_copied(ui, copied.then_some(to.as_str()), &from);
-            }
-            Request::SaveWords(text) => {
-                if let Err(error) = write_bytes(files, WORDS_FILE, text.as_bytes()) {
-                    println!("own words: {error:?}");
-                }
-            }
+            cursor = next;
         }
     }
-    any
+    fn remove(&mut self, path: &str) -> Result<(), FileError> {
+        self.top()?.remove(path, soon())
+    }
+    fn create_directory(&mut self, path: &str) -> Result<(), FileError> {
+        self.top()?.create_directory(path, soon())
+    }
+    fn failure(&self, intl: &Intl, error: FileError) -> Failure {
+        failure(intl, error)
+    }
+    fn log(&self, line: &str) {
+        println!("{line}");
+    }
 }
 
 dross_rt::main!(main);
@@ -192,7 +122,7 @@ fn main(bootstrap: Handle) -> i32 {
     }
     let words = oscar_resources::client::bytes(&b, oscar_resources::EN_WORDS).unwrap_or(&[]);
     // It connects again through the launcher's files-view when fsd restarts.
-    let mut files = Directory::from_bootstrap(&b, "files");
+    let mut files = DrossFiles(Directory::from_bootstrap(&b, "files"));
     let intl = Intl::new(&tags);
     let messages = Intl::new(&tags);
     let title = intl.format(&m::title());
@@ -213,60 +143,6 @@ fn main(bootstrap: Handle) -> i32 {
     let mut app = Scrawl::build(&mut ui, Dictionary::new(words));
     // The server refuses a minimum over the window's own size.
     let _ = ui.set_resizable(MIN_WIDTH.min(width), MIN_HEIGHT.min(height));
-    if let Some(own) = read_text(&mut files, WORDS_FILE) {
-        app.set_own_words(&mut ui, &own);
-    }
-    match b.value("args") {
-        Some(path) => match read(&mut files, path, &messages) {
-            Ok(content) => {
-                let autosave = read_text(&mut files, &autosave_path(Some(path)));
-                app.opened(&mut ui, path, &content, autosave);
-            }
-            Err(failure) => app.open_failed(&mut ui, path, &failure),
-        },
-        None => {
-            let autosave = read_text(&mut files, &autosave_path(None));
-            app.started(&mut ui, autosave);
-        }
-    }
-    let mut tool: Option<Ui<WindowBackend>> = None;
-    let mut retitle = true;
-    let mut waiter = AnyWindow::new();
-    // Requests served may have changed something to answer at once.
-    let mut deadline = sys::clock();
-    loop {
-        if let Some(window) = &mut tool {
-            app.sync_tool(&ui, window);
-        }
-        let mut open: Vec<&mut Ui<WindowBackend>> = Vec::with_capacity(2);
-        open.push(&mut ui);
-        open.extend(tool.as_mut());
-        let (from, event) = match waiter.wait(&mut open, deadline) {
-            Ok(answer) => answer,
-            // A tool window that's gone is one the user closed.
-            Err((1, _)) => (1, Event::CloseRequested),
-            Err((_, e)) => {
-                println!("lost the window server: {e:?}");
-                return 1;
-            }
-        };
-        drop(open);
-        match (from, &mut tool) {
-            (1, Some(window)) => app.handle_tool(&mut ui, window, event),
-            _ => retitle |= app.handle(&mut ui, event),
-        }
-        if !app.tool_open() {
-            tool = None;
-        }
-        let served = serve(&mut app, &mut ui, &mut tool, &mut files, &messages);
-        if retitle || served {
-            retitle = false;
-            let title = ui.intl().format(&app.title());
-            let _ = ui.set_title(&title);
-        }
-        if app.closed {
-            return 0;
-        }
-        deadline = if served { sys::clock() } else { app.deadline() };
-    }
+    shell::start(&mut app, &mut ui, &mut files, &messages, b.value("args"));
+    shell::run(&mut app, &mut ui, &mut files, &messages)
 }
