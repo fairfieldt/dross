@@ -447,6 +447,17 @@ impl Model {
             self.commit(next, before, before, false);
             return self.selection_at(landed);
         }
+        // Enter on an empty line of a quote ends the quote there, as on an empty list item.
+        if !hard && block.quote > 0 && block.runs.is_empty() && block.marker.is_none() {
+            let line_start = self.source[..block.inline.start].rfind('\n').map_or(0, |n| n + 1);
+            // The lone ">" line that Enter wrote before it goes too, leaving one blank line.
+            let above = self.source[..line_start.saturating_sub(1)].rfind('\n').map_or(0, |n| n + 1);
+            let lone = line_start > 0 && self.source[above..line_start - 1].trim() == ">".repeat(block.quote as usize).as_str();
+            let (start, piece) = if lone { (above, "\n") } else { (line_start, "") };
+            let next = applied(&self.source, vec![(start..block.inline.start, String::from(piece))]);
+            self.commit(next, before, before, false);
+            return self.selection_at(start + piece.len());
+        }
         let separator = if hard {
             String::from("\\\n")
         } else if block.footnote.is_some() {

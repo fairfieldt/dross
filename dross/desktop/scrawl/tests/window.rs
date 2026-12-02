@@ -1812,3 +1812,21 @@ fn an_alignment_chosen_on_an_empty_line_takes_what_is_typed() {
     assert_eq!(world.app.text(), "first\n\n::: {align=right}\nr\n:::");
     assert_eq!(world.ui.find(Role::Button, "Align Right").unwrap().value, "on");
 }
+#[test]
+fn enter_in_a_quote_continues_it_and_twice_ends_it() {
+    let quoted = |world: &World| -> Vec<(u32, String)> { parse(world.app.text()).blocks.iter().map(|b| (b.quote, b.text())).collect() };
+    let mut world = World::new();
+    world.open("q.md", "> quoted\n\nafter\n");
+    world.press(Key::End, 0);
+    world.type_text("\nmore");
+    assert_eq!(world.app.text(), "> quoted\n>\n> more\n\nafter\n");
+    assert_eq!(quoted(&world), [(1, "quoted".into()), (1, "more".into()), (0, "after".into())]);
+    world.type_text("\n\nout");
+    assert_eq!(quoted(&world), [(1, "quoted".into()), (1, "more".into()), (0, "out".into()), (0, "after".into())]);
+    // At the end of the file too.
+    let mut world = World::new();
+    world.open("q.md", "> quoted\n");
+    world.press(Key::End, 0);
+    world.type_text("\n\nout");
+    assert_eq!(quoted(&world), [(1, "quoted".into()), (0, "out".into())]);
+}

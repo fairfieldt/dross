@@ -993,6 +993,38 @@ fn empty(at: usize) -> Block {
     }
 }
 
+/// An empty paragraph on a line of its own, inside quotes if the line starts with them: typing goes
+/// after the "> ", where it stays in the quote.
+fn quoted_empty(source: &str, at: usize) -> Block {
+    let line_end = source[at..].find('\n').map_or(source.len(), |n| at + n);
+    let line = &source[at..line_end];
+    let mut quote = 0;
+    let mut inside = 0;
+    let bytes = line.as_bytes();
+    loop {
+        let mut next = inside;
+        while next < bytes.len() && next - inside < 3 && bytes[next] == b' ' {
+            next += 1;
+        }
+        if bytes.get(next) != Some(&b'>') {
+            break;
+        }
+        next += 1;
+        if bytes.get(next) == Some(&b' ') {
+            next += 1;
+        }
+        quote += 1;
+        inside = next;
+    }
+    let mut block = empty(at);
+    if quote > 0 && line[inside..].trim().is_empty() {
+        block.quote = quote;
+        block.source = at..line_end;
+        block.inline = at + inside..at + inside;
+    }
+    block
+}
+
 /// Markdown has no empty paragraphs, but pressing Enter twice means one. Every second blank line
 /// counts as one. `first` is true before anything else in the file, and `last` after everything.
 /// `last` is also true before a div's closing fence, whose own line ends the gap; `file_end` only at
@@ -1011,7 +1043,7 @@ fn gap_blocks(source: &str, gap: Range<usize>, first: bool, last: bool, file_end
     for (index, start) in starts.iter().enumerate() {
         let chosen = if first { index % 2 == 0 } else { index % 2 == 1 };
         if chosen && (last || index + 1 < count) {
-            out.push(empty(*start));
+            out.push(quoted_empty(source, *start));
         }
     }
 }
