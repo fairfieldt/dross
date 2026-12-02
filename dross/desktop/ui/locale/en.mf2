@@ -15,5 +15,7 @@ ok = {{OK}}
 cancel = {{Cancel}}
 shortcut = {{Cmd+{$key}}}
 shortcut_shift = {{Cmd+Shift+{$key}}}
+shortcut_ctrl = {{Ctrl+{$key}}}
+shortcut_ctrl_shift = {{Ctrl+Shift+{$key}}}
 left_margin = {{Left margin}}
 right_margin = {{Right margin}}

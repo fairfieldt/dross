@@ -25,7 +25,7 @@ pub mod widgets;
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
-pub use backend::{Backend, BackendError, BackendEvent, Headless, HeadlessPopup, Relation};
+pub use backend::{Backend, BackendError, BackendEvent, Headless, HeadlessPopup, Relation, ShortcutKey};
 pub use dialog::{Alert, Answer, Dialog, OpenDialog};
 pub use file_dialog::{FileChoice, FileDialog, FileEntry};
 pub use oscar_desktop::canvas::Rect;

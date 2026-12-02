@@ -292,10 +292,12 @@ impl<B: Backend> Ui<B> {
         let (root, _) = tree.insert(Box::new(Column::new().background(theme.face)), None);
         let (width, height) = (scale.window(options.width), scale.window(options.height));
         let opened_at = backend.now();
+        let shortcut_key = backend.shortcut_key();
         let mut ui = Self {
             backend,
             tree,
             shared: Shared {
+                shortcut_key,
                 text: options.text,
                 intl: options.intl,
                 theme,

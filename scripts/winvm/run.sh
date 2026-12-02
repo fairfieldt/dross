@@ -27,4 +27,4 @@ envs = sys.argv[6:6 + int(nenv)]
 args = sys.argv[6 + int(nenv):]
 print(json.dumps({"exe": exe, "args": args, "wait": int(wait), "cwd": cwd, "log": log,
                   "env": dict(e.split("=", 1) for e in envs)}))' "$1" "$wait" "$cwd" "$log" "${#envs[@]}" "${envs[@]+"${envs[@]}"}" "${@:2}")
-winvm_in_session session-run.ps1 "$spec" $((wait + 120)) | tr -d '\r'
+winvm_in_session session-run.ps1 "$spec" $((wait + 120)) | LC_ALL=C tr -d '\r'

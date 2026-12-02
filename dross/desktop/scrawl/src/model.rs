@@ -305,9 +305,10 @@ impl Model {
                 // The bytes themselves, if that's still what it says afterward.
                 let selected = &shown[from.byte..to.byte];
                 if style.is_none() && self.source.get(start..end) == Some(selected) {
-                    let needs_space = block.marker.is_some()
+                    // An empty list item or heading may have lost the space after its marker.
+                    let needs_space = (block.marker.is_some() || matches!(block.kind, Kind::Heading(_)))
                         && block.runs.is_empty()
-                        && !self.source[..start].ends_with(' ');
+                        && !self.source[..start].ends_with([' ', '\t']);
                     let mut next = self.source.clone();
                     let piece = if needs_space { format!(" {text}") } else { String::from(text) };
                     next.replace_range(start..end, &piece);
@@ -410,6 +411,10 @@ impl Model {
                 }
             }
         }
+        // Nothing to take away, as for Backspace just after a picture or a line: only the caret moves.
+        if edits.is_empty() && text.is_empty() {
+            return (from, from);
+        }
         let start = edits.iter().map(|e| e.0.start).min().unwrap_or(0);
         let mut next = applied(&self.source, edits);
         if !text.is_empty() {
@@ -422,7 +427,11 @@ impl Model {
     /// Makes a block a plain paragraph, leaving its text and the caret at its start.
     fn strip_prefix(&mut self, index: usize, before: Selection) -> Selection {
         let block = &self.doc.blocks[index];
-        let mut edits = vec![(block.source.start..block.inline.start, String::new())];
+        let mut edits = if block.marker.is_some() {
+            self.unlist(&[index])
+        } else {
+            vec![(block.source.start..block.inline.start, String::new())]
+        };
         if matches!(block.kind, Kind::Heading(_)) && block.source.end > block.inline.end {
             edits.push((block.inline.end..block.source.end, String::new()));
         }
@@ -618,6 +627,16 @@ impl Model {
                 return self.selection_at(landed);
             }
             Kind::Code | Kind::Raw => {
+                // Enter on an empty last line of fenced code leaves it, for a paragraph after it.
+                let fenced = self.source[block.source.clone()].trim_start().starts_with(['`', '~']);
+                if !hard && fenced && start.byte == block.len() && block.text().ends_with('\n') {
+                    let mut next = self.source.clone();
+                    next.insert_str(block.source.end, "\n\n");
+                    next.remove(at - 1);
+                    let after = caret(start.block + 1, 0);
+                    self.commit(next, before, after, false);
+                    return after;
+                }
                 let mut next = self.source.clone();
                 next.insert(at, '\n');
                 self.commit(next, before, before, false);
@@ -628,9 +647,33 @@ impl Model {
         // Enter on an empty list item ends the list.
         if !hard && block.marker.is_some() && block.runs.is_empty() {
             let landed = block.source.start + 1;
-            let next = applied(&self.source, vec![(block.source.start..block.inline.start, String::from("\n"))]);
+            // With more of the list on the next line, the empty paragraph needs a blank line on
+            // either side of its own to be one.
+            let rest = &self.source[block.inline.start..];
+            let more_below = rest.strip_prefix('\n').is_some_and(|r| !r.is_empty() && !r.starts_with('\n'));
+            let gap = if more_below { "\n\n" } else { "\n" };
+            let next = applied(&self.source, vec![(block.source.start..block.inline.start, String::from(gap))]);
             self.commit(next, before, before, false);
             return self.selection_at(landed);
+        }
+        // Enter at the start of a heading opens an empty line above it: the heading stays a heading.
+        if !hard && start.byte == 0 && matches!(block.kind, Kind::Heading(_)) && !block.runs.is_empty() {
+            let mut next = self.source.clone();
+            next.insert_str(block.source.start, "\n\n");
+            let after = caret(start.block + 1, 0);
+            self.commit(next, before, after, false);
+            return after;
+        }
+        // Enter on an empty line of a quote ends the quote there, as on an empty list item.
+        if !hard && block.quote > 0 && block.runs.is_empty() && block.marker.is_none() {
+            let line_start = self.source[..block.inline.start].rfind('\n').map_or(0, |n| n + 1);
+            // The lone ">" line that Enter wrote before it goes too, leaving one blank line.
+            let above = self.source[..line_start.saturating_sub(1)].rfind('\n').map_or(0, |n| n + 1);
+            let lone = line_start > 0 && self.source[above..line_start - 1].trim() == ">".repeat(block.quote as usize).as_str();
+            let (start, piece) = if lone { (above, "\n") } else { (line_start, "") };
+            let next = applied(&self.source, vec![(start..block.inline.start, String::from(piece))]);
+            self.commit(next, before, before, false);
+            return self.selection_at(start + piece.len());
         }
         let separator = if hard {
             String::from("\\\n")
@@ -739,7 +782,7 @@ impl Model {
             let Some(block) = self.doc.blocks.get(index) else {
                 continue;
             };
-            if !block.is_inline() || block.marker.is_some() || block.quote > 0 || block.footnote.is_some() {
+            if !block.is_inline() || block.footnote.is_some() {
                 continue;
             }
             let prefix = match level {
@@ -752,10 +795,43 @@ impl Model {
             let single_line = level != Level::Body;
             let text = write(&normalized(block.runs.clone()), single_line, false);
             let end = block.source.end.max(block.inline.end);
-            edits.push((block.source.start..end, format!("{prefix}{text}")));
+            // In a list item or a quote the marks go after its bullet or "> ", replacing any it has.
+            let start = if block.marker.is_some() || block.quote > 0 {
+                let before = &self.source[..block.inline.start];
+                if matches!(block.kind, Kind::Heading(_)) {
+                    before.trim_end_matches([' ', '\t']).trim_end_matches('#').len()
+                } else {
+                    block.inline.start
+                }
+            } else {
+                block.source.start
+            };
+            // A paragraph over several lines in a quote needs its "> " on each; leave those as they are.
+            if block.quote > 0 && text.contains('\n') {
+                continue;
+            }
+            edits.push((start..end, format!("{prefix}{text}")));
         }
         let next = applied(&self.source, edits);
         self.commit(next, (from, to), (from, to), false);
+    }
+    /// What takes these list items' markers away. Each becomes a paragraph of its own: a line right
+    /// above or below one would otherwise run into it, as Markdown joins lines without a blank one.
+    fn unlist(&self, indices: &[usize]) -> Vec<Edit> {
+        let bytes = self.source.as_bytes();
+        let mut edits = Vec::new();
+        for &index in indices {
+            let block = &self.doc.blocks[index];
+            let start = block.source.start;
+            let above = start >= 2 && bytes[start - 1] == b'\n' && bytes[start - 2] != b'\n';
+            edits.push((start..block.inline.start, String::from(if above { "\n" } else { "" })));
+            let end = block.source.end;
+            let below = bytes.get(end) == Some(&b'\n') && bytes.get(end + 1).is_some_and(|b| *b != b'\n');
+            if below && !indices.contains(&(index + 1)) {
+                edits.push((end..end, String::from("\n")));
+            }
+        }
+        edits
     }
     /// Makes selected paragraphs list items, or plain again if they're already that kind.
     pub fn toggle_list(&mut self, from: Place, to: Place, numbered: bool) {
@@ -768,14 +844,17 @@ impl Model {
         let all_on = selected().all(|b| chosen(&b.marker));
         let mut number = 0;
         let mut edits = Vec::new();
-        for block in selected() {
-            number += 1;
-            let prefix = match (all_on, numbered) {
-                (true, _) => String::new(),
-                (false, true) => format!("{number}. "),
-                (false, false) => String::from("- "),
-            };
-            edits.push((block.source.start..block.inline.start, prefix));
+        if all_on {
+            let indices: Vec<usize> = (from.block..=to.block)
+                .filter(|i| self.doc.blocks.get(*i).is_some_and(|b| b.is_inline() && b.footnote.is_none()))
+                .collect();
+            edits = self.unlist(&indices);
+        } else {
+            for block in selected() {
+                number += 1;
+                let prefix = if numbered { format!("{number}. ") } else { String::from("- ") };
+                edits.push((block.source.start..block.inline.start, prefix));
+            }
         }
         let next = applied(&self.source, edits);
         self.commit(next, (from, to), (from, to), false);

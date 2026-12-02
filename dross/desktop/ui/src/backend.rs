@@ -53,6 +53,17 @@ pub enum Relation {
     Beside,
 }
 
+/// The key a program's shortcuts are written with, which is the one people press for them where it runs. Either works
+/// for a shortcut (`Mods::shortcut`); this is only what menus and tooltips call it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShortcutKey {
+    /// Command, as on dross and macOS: "Cmd+S".
+    #[default]
+    Command,
+    /// Control, as on Windows and Linux: "Ctrl+S".
+    Control,
+}
+
 pub trait Backend {
     fn show_input_panel(&mut self, _visible: bool) -> Result<(), BackendError> {
         Ok(())
@@ -71,6 +82,10 @@ pub trait Backend {
         _reply: oscar_desktop::input::TextReply,
     ) -> Result<(), BackendError> {
         Ok(())
+    }
+    /// What to call the key the program's shortcuts are pressed with.
+    fn shortcut_key(&self) -> ShortcutKey {
+        ShortcutKey::Command
     }
     /// The next pending event, without waiting.
     fn poll(&mut self) -> Result<Option<BackendEvent>, BackendError>;
@@ -206,6 +221,8 @@ pub struct Headless {
     pub rtl: bool,
     /// The title to report it was opened for.
     pub initial_title: Option<String>,
+    /// What it says shortcuts are pressed with.
+    pub shortcut_key: ShortcutKey,
     /// Everything `set_text_state` was told, in order.
     pub text_states: Vec<TextState>,
     /// What it is to the window that opened it, if one did, and the title it asked for.
@@ -234,6 +251,9 @@ impl Headless {
     }
 }
 impl Backend for Headless {
+    fn shortcut_key(&self) -> ShortcutKey {
+        self.shortcut_key
+    }
     fn set_text_input(
         &mut self,
         state: Option<oscar_desktop::input::TextState>,

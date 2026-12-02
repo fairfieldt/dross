@@ -3,7 +3,7 @@ use super::label::Text;
 use super::select::Select;
 use super::type_ahead::TypeAhead;
 use crate::{
-    Action, AnyId, Cx, Dir, Event, Handled, InputEvent, Item, Key, Msg, PaintCx, Proposal, Rect, Role,
+    Action, AnyId, Cx, Dir, Event, Handled, InputEvent, Item, Key, Msg, PaintCx, Proposal, Rect, Role, ShortcutKey,
     Semantics, Size, State, Widget, m, widget::union,
 };
 use alloc::{string::String, vec::Vec};
@@ -91,6 +91,17 @@ impl MenuItem {
     }
 }
 
+/// `message` with the primary modifier written as `key` says, if it's one of [`primary_shortcut`]'s.
+fn primary_words(key: ShortcutKey, message: &Msg) -> Msg {
+    let probe = "";
+    match key {
+        ShortcutKey::Command => message.clone(),
+        ShortcutKey::Control if message.is(&m::shortcut(probe)) => message.reworded(&m::shortcut_ctrl(probe)),
+        ShortcutKey::Control if message.is(&m::shortcut_shift(probe)) => message.reworded(&m::shortcut_ctrl_shift(probe)),
+        ShortcutKey::Control => message.clone(),
+    }
+}
+
 /// How to write the primary modifier and this key, for a menu item or a tooltip.
 pub fn primary_shortcut(key: &str) -> Msg {
     m::shortcut(key)
@@ -100,10 +111,11 @@ pub fn primary_shift_shortcut(key: &str) -> Msg {
     m::shortcut_shift(key)
 }
 
-/// A shortcut's words. The marks that isolate a value aren't needed, since it reads left to right alone.
+/// A shortcut's words. The marks that isolate a value aren't needed, since it reads left to right alone. A shortcut
+/// from [`primary_shortcut`] names the key the window system says shortcuts are pressed with.
 pub(super) fn shortcut_words(cx: &Cx, shortcut: &Text) -> String {
     let words = match shortcut {
-        Text::Message(message) => cx.format(message),
+        Text::Message(message) => cx.format(&primary_words(cx.shortcut_key(), message)),
         Text::Plain(text) => String::from(clean::display(text)),
     };
     words.replace(['\u{2068}', '\u{2069}'], "")

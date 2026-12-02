@@ -14,4 +14,4 @@ delay=40
 [ "${1:-}" = "--delay" ] && { delay=$2; shift 2; }
 [ "$#" -ge 1 ] || { sed -n '2,10p' "$0" >&2; exit 2; }
 spec=$(python3 -I -c 'import json, sys; print(json.dumps({"ops": sys.argv[2:], "delay": int(sys.argv[1])}))' "$delay" "$@")
-winvm_in_session session-input.ps1 "$spec" | tr -d '\r' | grep -v '^$'
+winvm_in_session session-input.ps1 "$spec" | LC_ALL=C tr -d '\r' | grep -v '^$'

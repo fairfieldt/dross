@@ -1,6 +1,6 @@
 //! The window, driven as a user would, with a pretend disk.
 use oscar_intl::Intl;
-use oscar_scrawl::{HEIGHT, Request, Scrawl, WIDTH, spell::Dictionary};
+use oscar_scrawl::{HEIGHT, Request, Scrawl, WIDTH, doc::{Kind, parse}, spell::Dictionary};
 use oscar_text::TextSystem;
 use oscar_ui::{Event, FileEntry, Headless, Input, Key, Mods, Relation, Role, Scale, Ui, UiOptions, BackendEvent};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -1754,4 +1754,204 @@ fn menu_letters_work_by_where_their_latin_letter_is_on_arabic() {
     assert!(world.ui.describe().iter().any(|i| i.role == Role::Menu), "still open");
     world.press(Key::Escape, 0);
     assert_eq!(world.app.text(), "word");
+}
+
+// Block-level editing as a user does it: choosing a style, a list or an alignment, then typing.
+
+fn choose_style(world: &mut World, index: usize) {
+    let id = world.ui.find(Role::Select, "Style").unwrap().id;
+    world.ui.invoke(id, oscar_ui::Action::Choose(index));
+    world.settle();
+}
+fn kinds(world: &World) -> Vec<(Kind, String)> {
+    parse(world.app.text()).blocks.iter().map(|b| (b.kind.clone(), b.text())).collect()
+}
+
+#[test]
+fn a_heading_chosen_on_an_empty_line_takes_what_is_typed() {
+    for (index, marks) in [(1, "#"), (2, "##"), (3, "###")] {
+        let mut world = World::new();
+        choose_style(&mut world, index);
+        world.type_text("Title");
+        assert_eq!(world.app.text(), format!("{marks} Title"));
+        assert_eq!(kinds(&world), [(Kind::Heading(index as u8), "Title".into())]);
+        assert_eq!(world.ui.find(Role::Select, "Style").unwrap().value, format!("Heading {index}"));
+        world.press(Key::Enter, 0);
+        world.type_text("body");
+        assert_eq!(world.app.text(), format!("{marks} Title\n\nbody"));
+        assert_eq!(world.ui.find(Role::Select, "Style").unwrap().value, "Body");
+    }
+    // After a paragraph, and with its space gone from the file.
+    let mut world = World::new();
+    world.type_text("first\n");
+    choose_style(&mut world, 1);
+    world.type_text("Head");
+    assert_eq!(world.app.text(), "first\n\n# Head");
+    let mut world = World::new();
+    world.open("h.md", "#\n");
+    world.type_text("Head");
+    assert_eq!(world.app.text(), "# Head\n");
+}
+#[test]
+fn an_alignment_chosen_on_an_empty_line_takes_what_is_typed() {
+    let mut world = World::new();
+    world.click_named(Role::Button, "Center");
+    world.type_text("mid");
+    assert_eq!(world.app.text(), "::: {align=center}\nmid\n:::");
+    assert_eq!(world.ui.find(Role::Button, "Center").unwrap().value, "on");
+    world.type_text("\nnext");
+    assert_eq!(world.app.text(), "::: {align=center}\nmid\n\nnext\n:::");
+    assert_eq!(kinds(&world), [(Kind::Paragraph, "mid".into()), (Kind::Paragraph, "next".into())]);
+    world.click_named(Role::Button, "Align Left");
+    assert_eq!(world.app.text(), "::: {align=center}\nmid\n:::\n\nnext");
+    // On the empty line after a paragraph, what's typed goes there, not into the paragraph.
+    let mut world = World::new();
+    world.type_text("first\n");
+    world.click_named(Role::Button, "Align Right");
+    world.type_text("r");
+    assert_eq!(world.app.text(), "first\n\n::: {align=right}\nr\n:::");
+    assert_eq!(world.ui.find(Role::Button, "Align Right").unwrap().value, "on");
+}
+#[test]
+fn enter_in_a_quote_continues_it_and_twice_ends_it() {
+    let quoted = |world: &World| -> Vec<(u32, String)> { parse(world.app.text()).blocks.iter().map(|b| (b.quote, b.text())).collect() };
+    let mut world = World::new();
+    world.open("q.md", "> quoted\n\nafter\n");
+    world.press(Key::End, 0);
+    world.type_text("\nmore");
+    assert_eq!(world.app.text(), "> quoted\n>\n> more\n\nafter\n");
+    assert_eq!(quoted(&world), [(1, "quoted".into()), (1, "more".into()), (0, "after".into())]);
+    world.type_text("\n\nout");
+    assert_eq!(quoted(&world), [(1, "quoted".into()), (1, "more".into()), (0, "out".into()), (0, "after".into())]);
+    // At the end of the file too.
+    let mut world = World::new();
+    world.open("q.md", "> quoted\n");
+    world.press(Key::End, 0);
+    world.type_text("\n\nout");
+    assert_eq!(quoted(&world), [(1, "quoted".into()), (0, "out".into())]);
+}
+#[test]
+fn backspace_at_the_start_of_a_list_item_makes_it_a_paragraph_of_its_own() {
+    for (marker, next) in [("-", "-"), ("1.", "2.")] {
+        let mut world = World::new();
+        world.open("l.md", &format!("{marker} a\n{next} b\n\nafter\n"));
+        world.press(Key::Down, 0);
+        world.press(Key::Home, 0);
+        world.press(Key::Backspace, 0);
+        assert_eq!(world.app.text(), format!("{marker} a\n\nb\n\nafter\n"));
+        assert_eq!(kinds(&world).len(), 3);
+        assert_eq!(selection(&world), (place(1, 0), place(1, 0)));
+        world.type_text("x");
+        assert_eq!(parse(world.app.text()).blocks[1].text(), "xb");
+    }
+}
+#[test]
+fn taking_a_list_away_leaves_each_item_a_paragraph() {
+    // All of a list made with Enter, which writes its items on lines next to each other.
+    let mut world = World::new();
+    world.click_named(Role::Button, "Bullets");
+    world.type_text("a\nb\nc");
+    world.shortcut('a');
+    world.click_named(Role::Button, "Bullets");
+    assert_eq!(world.app.text(), "a\n\nb\n\nc");
+    assert_eq!(kinds(&world).len(), 3);
+    // One item out of the middle.
+    for (first, second, third) in [("-", "-", "-"), ("1.", "2.", "3.")] {
+        let mut world = World::new();
+        world.open("l.md", &format!("{first} a\n{second} b\n{third} c\n"));
+        world.press(Key::Down, 0);
+        let button = if first == "-" { "Bullets" } else { "Numbers" };
+        world.click_named(Role::Button, button);
+        let blocks = parse(world.app.text()).blocks;
+        let shown: Vec<_> = blocks.iter().map(|b| (b.marker.is_some(), b.text())).collect();
+        assert_eq!(shown, [(true, "a".into()), (false, "b".into()), (true, "c".into())], "{:?}", world.app.text());
+    }
+}
+
+#[test]
+fn enter_at_the_start_of_a_heading_opens_a_line_above_it() {
+    let mut world = World::new();
+    world.open("h.md", "# Title\n");
+    world.press(Key::Enter, 0);
+    assert_eq!(kinds(&world), [(Kind::Paragraph, "".into()), (Kind::Heading(1), "Title".into())]);
+    assert_eq!(selection(&world), (place(1, 0), place(1, 0)));
+    world.press(Key::Up, 0);
+    world.type_text("above");
+    assert_eq!(kinds(&world), [(Kind::Paragraph, "above".into()), (Kind::Heading(1), "Title".into())]);
+}
+
+#[test]
+fn backspace_just_after_a_line_goes_to_the_end_of_the_paragraph_above() {
+    let mut world = World::new();
+    world.open("r.md", "above\n\n---\n\nbelow\n");
+    world.press(Key::Down, 0);
+    world.press(Key::Home, 0);
+    world.press(Key::Backspace, 0);
+    assert_eq!(world.app.text(), "above\n\n---\n\nbelow\n");
+    assert_eq!(selection(&world), (place(0, 5), place(0, 5)));
+}
+#[test]
+fn a_list_item_or_a_quote_can_be_a_heading() {
+    for (source, heading, body) in [("- item\n", "- # item\n", "- item\n"), ("> quoted\n", "> ## quoted\n", "> quoted\n")] {
+        let mut world = World::new();
+        world.open("x.md", source);
+        let level = if source.starts_with('-') { 1 } else { 2 };
+        choose_style(&mut world, level);
+        assert_eq!(world.app.text(), heading);
+        assert_eq!(world.ui.find(Role::Select, "Style").unwrap().value, format!("Heading {level}"));
+        choose_style(&mut world, 0);
+        assert_eq!(world.app.text(), body);
+    }
+    // An empty item, then typing.
+    let mut world = World::new();
+    world.click_named(Role::Button, "Bullets");
+    choose_style(&mut world, 2);
+    world.type_text("Point");
+    assert_eq!(world.app.text(), "- ## Point");
+    assert_eq!(kinds(&world), [(Kind::Heading(2), "Point".into())]);
+}
+
+#[test]
+fn enter_at_the_end_of_a_footnote_starts_another_paragraph_of_it() {
+    let mut world = World::new();
+    world.open("f.md", "one[^1]\n\n[^1]: note\n");
+    world.ui.input(Input::press(Key::End, Mods(Mods::CTRL)));
+    world.settle();
+    world.type_text("\nmore");
+    assert_eq!(world.app.text(), "one[^1]\n\n[^1]: note\n\n    more\n");
+    let blocks = parse(world.app.text()).blocks;
+    assert_eq!(blocks.iter().map(|b| (b.footnote, b.text())).collect::<Vec<_>>(), [(None, "one\u{b9}".into()), (Some(1), "note".into()), (Some(0), "more".into())]);
+}
+#[test]
+fn enter_on_an_empty_item_inside_a_list_leaves_an_empty_line_there() {
+    let mut world = World::new();
+    world.open("l.md", "- a\n- b\n");
+    world.press(Key::End, 0);
+    world.type_text("\n\nbetween");
+    let shown: Vec<_> = parse(world.app.text()).blocks.iter().map(|b| (b.marker.is_some(), b.text())).collect();
+    assert_eq!(shown, [(true, "a".into()), (false, "between".into()), (true, "b".into())], "{:?}", world.app.text());
+}
+
+#[test]
+fn a_line_break_at_the_end_of_a_paragraph_is_a_new_line_to_type_on() {
+    let mut world = World::new();
+    world.type_text("abc");
+    world.press(Key::Enter, Mods::SHIFT);
+    assert_eq!(world.ui.find(Role::TextField, "Page").unwrap().value, "abc\n");
+    world.type_text("d");
+    assert_eq!(world.app.text(), "abc\\\nd");
+    assert_eq!(kinds(&world), [(Kind::Paragraph, "abc\nd".into())]);
+}
+
+#[test]
+fn enter_on_the_empty_last_line_of_code_leaves_it() {
+    for source in ["```\ncode\n```\n", "```\ncode\n```\n\nnext\n"] {
+        let mut world = World::new();
+        world.open("c.md", source);
+        world.press(Key::End, 0);
+        world.type_text("\n\nout");
+        let blocks = kinds(&world);
+        assert_eq!(blocks[0], (Kind::Code, "code".into()), "{:?}", world.app.text());
+        assert_eq!(blocks[1], (Kind::Paragraph, "out".into()), "{:?}", world.app.text());
+    }
 }
