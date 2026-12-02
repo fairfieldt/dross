@@ -160,6 +160,30 @@ pub const SCENES: &[Scene] = &[
         run: filled,
     },
     Scene {
+        name: "en-1.25x",
+        locale: "en",
+        scale: Scale::from_120ths(150),
+        run: filled,
+    },
+    Scene {
+        name: "en-1.5x",
+        locale: "en",
+        scale: Scale::from_120ths(180),
+        run: filled,
+    },
+    Scene {
+        name: "en-1.75x",
+        locale: "en",
+        scale: Scale::from_120ths(210),
+        run: filled,
+    },
+    Scene {
+        name: "ar-1.5x",
+        locale: "ar",
+        scale: Scale::from_120ths(180),
+        run: filled,
+    },
+    Scene {
         name: "ar",
         locale: "ar",
         scale: Scale::ONE,

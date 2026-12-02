@@ -107,7 +107,8 @@ impl Widget for ToolButton {
         let ink = cx.ink();
         let shift = i32::from(down);
         let (left, top) = ((w as i32 - 16) / 2 + shift, (h as i32 - 16) / 2 + shift);
-        let room = Rect::new(1, 1, w.saturating_sub(2), h.saturating_sub(2));
+        // Pressed, the room moves with the icon, so that it's drawn the same size.
+        let room = Rect::new(1 + shift, 1 + shift, w.saturating_sub(2), h.saturating_sub(2));
         draw_icon(cx, &self.icon, left, top, room, ink, self.mirrors && self.rtl);
     }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {

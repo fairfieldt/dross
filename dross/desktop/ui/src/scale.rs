@@ -62,7 +62,7 @@ impl Scale {
         self.0 as f64 / SCALE_UNIT as f64
     }
     pub const fn is_whole(self) -> bool {
-        self.0 % SCALE_UNIT == 0
+        self.0.is_multiple_of(SCALE_UNIT)
     }
     /// The whole scale at or below this one, and at least 1: what pixel art that can't be drawn at any size is drawn
     /// at.

@@ -8,12 +8,14 @@
 //! add it to `CONTROLS` with a size, run the command above and look at the pictures: `en-XA` shows
 //! what's hardcoded or cut off, and `ar-XB` what doesn't mirror. A scene's words must come from the
 //! catalog (`s.say(m::...)` where a control takes plain text), or the pseudo-locales can't reach them.
-//! Pictures of the first scale are kept in `golden/controls`; the manifest there covers both. A scene that opens an
+//! Each control is also drawn in `en` at the fractional scales of `FRACTIONS`, as Windows' 125%, 150% and 175%.
+//! Pictures of the first scale are kept in `golden/controls`; the manifest there covers all. A scene that opens an
 //! alert or a dialog draws what's in that window, as `Ui::dialog_window` gives it, whatever size it took.
 use oscar_intl::{Intl, Msg};
 use oscar_text::{Align as TextAlign, Span, Truncate};
 use oscar_ui::{
-    Alert, AnyId, Dialog, FileDialog, FileEntry, Headless, Id, Input, Key, Mods, TextSystem, Ui, UiOptions,
+    Alert, AnyId, Dialog, FileDialog, FileEntry, Headless, Id, Input, Key, Mods, SCALE_UNIT, Scale, TextSystem, Ui,
+    UiOptions,
     widgets::{
         Align, Block, BlockRow, Button, Cell, Checkbox, Column, Document, Frame, Grid, IconView, Image, Label, List,
         ListRow, Mark, MenuBar, MenuButton, MenuEntry, MenuItem, NumberField, Picture, Place, ProgressBar, RadioGroup, RichBlock,
@@ -135,6 +137,8 @@ struct Control {
 
 const LOCALES: &[&str] = &["en", "en-XA", "ar-XB"];
 const SCALES: &[u32] = &[1, 2];
+/// 125%, 150% and 175%, in 120ths.
+const FRACTIONS: &[u32] = &[150, 180, 210];
 const CONTROLS: &[Control] = &[
     Control { name: "label", width: 300, height: 270, build: label },
     Control { name: "button", width: 420, height: 80, build: button },
@@ -196,7 +200,7 @@ const CONTROLS: &[Control] = &[
 /// A scene's window, and what a user can do to it.
 struct Stage {
     ui: Ui<Headless>,
-    scale: i32,
+    scale: Scale,
 }
 impl Stage {
     /// A control's text in this window's language, for those that take text rather than a message.
@@ -210,7 +214,8 @@ impl Stage {
         (info.rect.x + info.rect.w as i32 / 2, info.rect.y + info.rect.h as i32 / 2)
     }
     fn pointer(&mut self, (x, y): (i32, i32), down: bool) {
-        self.ui.input(Input::Pointer { x: x * self.scale, y: y * self.scale, down });
+        let (x, y) = (self.scale.position(x), self.scale.position(y));
+        self.ui.input(Input::Pointer { x, y, down });
     }
     /// Presses on a control and holds it there.
     fn press(&mut self, id: impl Into<AnyId>) {
@@ -1007,16 +1012,22 @@ struct Drawn {
     pixels: Vec<u32>,
 }
 
-fn draw(control: &Control, locale: &str, scale: u32, actual: &Path) -> Drawn {
-    let name = format!("{}-{locale}-{scale}x", control.name);
+/// How a scale reads in a picture's name: `2` for twice, `1.25` for 125%.
+fn scale_name(scale: Scale) -> String {
+    let (whole, part) = (scale.in_120ths() / SCALE_UNIT, scale.in_120ths() % SCALE_UNIT);
+    if part == 0 { format!("{whole}") } else { format!("{whole}.{}", part * 100 / SCALE_UNIT).trim_end_matches('0').to_string() }
+}
+
+fn draw(control: &Control, locale: &str, scale: Scale, actual: &Path) -> Drawn {
+    let name = format!("{}-{locale}-{}x", control.name, scale_name(scale));
     let options = UiOptions {
-        width: control.width * scale,
-        height: control.height * scale,
-        scale: scale.into(),
+        width: scale.size(control.width),
+        height: scale.size(control.height),
+        scale,
         text: control_text(),
         intl: Intl::new(&[locale]),
     };
-    let mut stage = Stage { ui: Ui::open(Headless::default(), options).unwrap(), scale: scale as i32 };
+    let mut stage = Stage { ui: Ui::open(Headless::default(), options).unwrap(), scale };
     stage.ui.frame().unwrap();
     (control.build)(&mut stage);
     stage.ui.frame().unwrap();
@@ -1043,10 +1054,11 @@ fn controls_match_goldens() {
     let actual = desktop().join("target/ui-actual/controls");
     fs::create_dir_all(&actual).unwrap();
     let expected = fs::read_to_string(golden.join("manifest.txt")).unwrap_or_default();
-    let scenes: Vec<(&Control, &str, u32)> = CONTROLS
+    let whole = CONTROLS
         .iter()
-        .flat_map(|c| LOCALES.iter().flat_map(move |l| SCALES.iter().map(move |s| (c, *l, *s))))
-        .collect();
+        .flat_map(|c| LOCALES.iter().flat_map(move |l| SCALES.iter().map(move |s| (c, *l, Scale::whole(*s)))));
+    let fractional = CONTROLS.iter().flat_map(|c| FRACTIONS.iter().map(move |n| (c, "en", Scale::from_120ths(*n))));
+    let scenes: Vec<(&Control, &str, Scale)> = whole.chain(fractional).collect();
     // Shaping in a debug build is slow, and there are many of these.
     let next = AtomicUsize::new(0);
     let drawn = Mutex::new(vec![None; scenes.len()]);
