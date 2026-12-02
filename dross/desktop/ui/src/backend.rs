@@ -27,6 +27,9 @@ pub enum BackendEvent {
     Ready(u32),
     /// The user chose this size for the window, in physical pixels. The next frame must cover it.
     Resize { width: u32, height: u32 },
+    /// The window is at another scale, as when it moves to a screen of another density or the user changes the
+    /// display's scale, and has this size in physical pixels. The next frame must cover it.
+    Rescale { scale: crate::Scale, width: u32, height: u32 },
     /// The answer to `request_clipboard`, from `take_clipboard`.
     Clipboard,
     /// The popup asked for is on the screen at `placed`, and a popup can go in `room`, in physical pixels relative to

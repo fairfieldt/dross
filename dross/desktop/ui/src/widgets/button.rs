@@ -111,6 +111,10 @@ impl Button {
     }
 }
 impl Widget for Button {
+    fn rescale(&mut self, _cx: &mut Cx) {
+        self.layout = None;
+        self.cut = None;
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         self.ensure_layout(cx);
         let layout = self.layout.as_ref().unwrap();

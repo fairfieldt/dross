@@ -251,6 +251,10 @@ pub trait Widget: Any {
     fn baseline(&self, _scale: Scale) -> Option<i32> {
         None
     }
+    /// The window's scale changed (see [`Ui::set_scale`](crate::Ui::set_scale)): drop whatever was shaped, measured or
+    /// drawn in physical pixels, so that the next layout makes it again at the new scale. What the user made, such as
+    /// text, a selection or how far it's scrolled, stays. A control that keeps nothing physical needs nothing here.
+    fn rescale(&mut self, _cx: &mut Cx) {}
     /// A timer set with [`Cx::set_timer`] expired.
     fn timer(&mut self, _cx: &mut Cx) {}
     fn semantics(&self) -> Semantics {

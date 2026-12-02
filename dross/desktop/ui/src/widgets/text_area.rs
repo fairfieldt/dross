@@ -936,6 +936,30 @@ fn fit(text: &str, room: usize, multi_line: bool) -> alloc::borrow::Cow<'_, str>
 }
 
 impl Widget for TextArea {
+    fn rescale(&mut self, cx: &mut Cx) {
+        let old = self.scale;
+        self.commit_composing(cx);
+        let Some(editor) = self.editor.take() else {
+            return;
+        };
+        // A new editor at the new size, with the same text and selection. A secret's masks come from the secret.
+        let (anchor, focus) = editor.selection_ends();
+        if self.secret.is_none() {
+            self.initial = editor.raw_text().into();
+        }
+        self.placeholder_layout = None;
+        self.placed_wrap = None;
+        self.ensure_editor(cx);
+        if let Some(editor) = &mut self.editor {
+            editor.refresh(&mut cx.shared.text);
+            editor.select_bytes(&mut cx.shared.text, anchor, focus);
+        }
+        // How far it's scrolled stays the same in logical pixels, to the nearest physical one.
+        let new = cx.scale();
+        self.scroll_x = old.rescale(self.scroll_x, new);
+        self.scroll_y = old.rescale(self.scroll_y, new);
+        self.scale = new;
+    }
     fn edit_text_input(
         &mut self,
         cx: &mut Cx,

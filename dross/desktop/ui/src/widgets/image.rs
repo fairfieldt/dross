@@ -116,6 +116,10 @@ impl Image {
     }
 }
 impl Widget for Image {
+    fn rescale(&mut self, _cx: &mut Cx) {
+        self.layout = None;
+        self.scaled = None;
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         let room = (
             proposal.width.unwrap_or(u32::MAX).min(self.limit.0),

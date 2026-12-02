@@ -151,3 +151,35 @@ fn text_is_set_at_the_scale_and_fits_its_control() {
         assert!(physical.abs_diff(logical * n / 120) <= 2, "at {n}: {physical} physical pixels tall");
     }
 }
+
+/// After a change of scale the input method hears where the caret is now, as from a window opened at that scale.
+#[test]
+fn the_input_method_hears_where_the_caret_moved() {
+    let make = |scale: Scale| {
+        let mut ui = open(scale, scale.size(400), scale.size(120));
+        let root = ui.root();
+        let field = ui.add(root, oscar_ui::widgets::TextArea::field());
+        ui.focus(field);
+        ui.frame().unwrap();
+        ui.type_text("where the caret is");
+        drain(&mut ui);
+        ui.frame().unwrap();
+        ui
+    };
+    let carets = |ui: &Ui<Headless>| {
+        let backend = ui.backend();
+        (backend.text_states.last().map(|s| s.caret_rect), backend.text_input.as_ref().map(|s| s.caret))
+    };
+    let mut ui = make(Scale::ONE);
+    for n in [180, 120] {
+        let scale = Scale::from_120ths(n);
+        ui.set_scale(scale, scale.size(400), scale.size(120)).unwrap();
+        ui.frame().unwrap();
+        drain(&mut ui);
+        let fresh = make(scale);
+        let (state, input) = carets(&ui);
+        assert!(state.is_some_and(|r| r.h > 0) && input.is_some_and(|r| r.h > 0), "at {n}: no caret {state:?} {input:?}");
+        assert_eq!((state, input), carets(&fresh), "at {n}");
+        assert_eq!(ui.canvas().pixels(), fresh.canvas().pixels(), "at {n}");
+    }
+}

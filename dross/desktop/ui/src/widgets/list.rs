@@ -1065,6 +1065,18 @@ fn pill(cx: &mut PaintCx, rect: Rect, color: u32) {
 }
 
 impl Widget for List {
+    fn rescale(&mut self, _cx: &mut Cx) {
+        // `prepare` measures the lines again, and each row is shaped again as it shows.
+        self.ellipsis = None;
+        self.small_ellipsis = None;
+        for laid in &mut self.rows {
+            laid.title = None;
+            laid.detail = None;
+            laid.trailing = None;
+            laid.badge = None;
+            laid.fitted = 0;
+        }
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         self.prepare(cx);
         let width = proposal.width.unwrap_or(self.width.max(160));

@@ -155,6 +155,11 @@ impl Default for TabBar {
     }
 }
 impl Widget for TabBar {
+    fn rescale(&mut self, _cx: &mut Cx) {
+        for tab in &mut self.tabs {
+            tab.layout = None;
+        }
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         let line = cx.theme().text_size + 11;
         self.height = line;

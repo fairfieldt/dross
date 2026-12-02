@@ -418,6 +418,40 @@ fn the_letter_at_fractional_scales() {
     }
 }
 
+/// A window that changes scale, as one moved to another screen does, looks as one opened at that scale would, with the
+/// same document, selection and Markdown pane, and as it did when it changes back.
+#[test]
+fn a_change_of_scale_looks_like_a_window_opened_at_it() {
+    let make = |scale: Scale| {
+        let mut world = World::at(scale);
+        world.open("letter.md", LETTER);
+        world.shortcut('m');
+        world.press(Key::Down, 0);
+        world.press(Key::Down, 0);
+        for _ in 0..12 {
+            world.press(Key::Right, Mods::SHIFT);
+        }
+        world.ui.frame().unwrap();
+        world
+    };
+    let pixels = |world: &mut World| {
+        world.settle();
+        world.ui.frame().unwrap();
+        assert_eq!(world.ui.backend().pixels, world.ui.canvas().pixels(), "stale pixels");
+        world.ui.canvas().pixels().to_vec()
+    };
+    let mut world = make(Scale::ONE);
+    for (n, name) in [(180, "150"), (120, "100")] {
+        let scale = Scale::from_120ths(n);
+        world.ui.set_scale(scale, scale.size(WIDTH), scale.size(HEIGHT)).unwrap();
+        let changed = pixels(&mut world);
+        world.screenshot(&format!("rescaled-{name}pc"));
+        let mut fresh = make(scale);
+        fresh.screenshot(&format!("fresh-{name}pc"));
+        assert!(changed == pixels(&mut fresh), "at {name}%: compare rescaled-{name}pc.png with fresh-{name}pc.png");
+    }
+}
+
 fn write_png(ui: &Ui<Headless>, name: &str) {
     let canvas = ui.canvas();
     let (width, height) = (canvas.width(), canvas.height());

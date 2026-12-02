@@ -117,6 +117,9 @@ impl Ruler {
     }
 }
 impl Widget for Ruler {
+    fn rescale(&mut self, _cx: &mut Cx) {
+        self.numbers.clear();
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         if self.name.is_empty() {
             self.name = cx.format(&self.label);

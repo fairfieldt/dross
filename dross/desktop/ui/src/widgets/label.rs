@@ -173,6 +173,10 @@ impl Label {
     }
 }
 impl Widget for Label {
+    fn rescale(&mut self, _cx: &mut Cx) {
+        self.layout = None;
+        self.laid_out_width = None;
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         self.lay_out(cx, proposal.width);
         if let (Some(tip), true) = (&self.tip, self.tip_words.is_empty()) {

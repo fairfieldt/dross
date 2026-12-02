@@ -1018,8 +1018,8 @@ fn scale_name(scale: Scale) -> String {
     if part == 0 { format!("{whole}") } else { format!("{whole}.{}", part * 100 / SCALE_UNIT).trim_end_matches('0').to_string() }
 }
 
-fn draw(control: &Control, locale: &str, scale: Scale, actual: &Path) -> Drawn {
-    let name = format!("{}-{locale}-{}x", control.name, scale_name(scale));
+/// A control's scene, built at this scale.
+fn staged(control: &Control, locale: &str, scale: Scale) -> Stage {
     let options = UiOptions {
         width: scale.size(control.width),
         height: scale.size(control.height),
@@ -1031,6 +1031,17 @@ fn draw(control: &Control, locale: &str, scale: Scale, actual: &Path) -> Drawn {
     stage.ui.frame().unwrap();
     (control.build)(&mut stage);
     stage.ui.frame().unwrap();
+    stage
+}
+
+fn draw(control: &Control, locale: &str, scale: Scale, actual: &Path) -> Drawn {
+    let name = format!("{}-{locale}-{}x", control.name, scale_name(scale));
+    let mut stage = staged(control, locale, scale);
+    shown(&mut stage, name, actual)
+}
+
+/// What a stage shows: its dialog's window if it has one open.
+fn shown(stage: &mut Stage, name: String, actual: &Path) -> Drawn {
     // A dialog is the point of a scene that opens one, and it's in a window of its own.
     let window = match stage.ui.dialog_window() {
         Some(dialog) => {
@@ -1045,6 +1056,68 @@ fn draw(control: &Control, locale: &str, scale: Scale, actual: &Path) -> Drawn {
     let line = manifest_line(&name, width, height, canvas.pixels());
     write_png(&actual.join(format!("{name}.png")), width, height, canvas.pixels());
     Drawn { name, line, width, height, pixels: canvas.pixels().to_vec() }
+}
+
+/// Puts a stage's windows at another scale, as a window system does when a window moves to another screen, each
+/// keeping its logical size.
+fn rescale(stage: &mut Stage, control: &Control, scale: Scale) {
+    if let Some(dialog) = stage.ui.dialog_window() {
+        let (width, height) = dialog.logical_size();
+        dialog.set_scale(scale, scale.size(width), scale.size(height)).unwrap();
+        dialog.frame().unwrap();
+    }
+    stage.ui.set_scale(scale, scale.size(control.width), scale.size(control.height)).unwrap();
+    stage.ui.frame().unwrap();
+    stage.scale = scale;
+}
+
+/// Scenes whose point is an open popup or tooltip, which a change of scale closes.
+const CLOSE_ON_RESCALE: &[&str] = &[
+    "tooltip", "select-open", "select-disabled", "menu-button", "menu-open", "menu-keyboard", "menu-marks", "menu-submenu",
+    "menu-tall",
+];
+/// Scenes that look different when opened at the new scale for reasons of their own, so that only the way back is
+/// compared: a dialog or alert takes the size its words want when it opens and keeps it, as a window does, and a
+/// selection dragged out at another scale's text can end a letter away.
+const OPENED_DIFFERENTLY: &[&str] = &["alert-detail", "alert-other", "dialog", "document"];
+
+/// A window that changes scale looks as one opened at the new scale does, and as it did when it changes back.
+#[test]
+fn controls_look_the_same_after_a_change_of_scale() {
+    let actual = desktop().join("target/ui-actual/rescaled");
+    fs::create_dir_all(&actual).unwrap();
+    let next = AtomicUsize::new(0);
+    let failures = Mutex::new(Vec::new());
+    let fraction = Scale::from_120ths(180);
+    thread::scope(|scope| {
+        for _ in 0..thread::available_parallelism().map_or(4, |n| n.get()) {
+            scope.spawn(|| {
+                loop {
+                    let Some(control) = CONTROLS.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        return;
+                    };
+                    if CLOSE_ON_RESCALE.contains(&control.name) {
+                        continue;
+                    }
+                    let mut stage = staged(control, "en", Scale::ONE);
+                    for scale in [fraction, Scale::ONE] {
+                        rescale(&mut stage, control, scale);
+                        if scale != Scale::ONE && OPENED_DIFFERENTLY.contains(&control.name) {
+                            continue;
+                        }
+                        let name = format!("{}-en-{}x", control.name, scale_name(scale));
+                        let changed = shown(&mut stage, format!("{name}-rescaled"), &actual);
+                        let fresh = draw(control, "en", scale, &actual);
+                        if (changed.width, changed.height, &changed.pixels) != (fresh.width, fresh.height, &fresh.pixels) {
+                            failures.lock().unwrap().push(name);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().unwrap();
+    assert!(failures.is_empty(), "differ from a fresh window: {failures:?}; compare *-rescaled.png in {}", actual.display());
 }
 
 #[test]

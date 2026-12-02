@@ -1203,6 +1203,16 @@ impl Default for Document {
 }
 
 impl Widget for Document {
+    fn rescale(&mut self, _cx: &mut Cx) {
+        self.copy_label = None;
+        self.copied_label = None;
+        self.ellipsis = None;
+        for laid in self.sections.iter_mut().flat_map(|section| section.blocks.iter_mut()) {
+            laid.layout = None;
+            laid.marker = None;
+            laid.scaled = None;
+        }
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         let width = proposal.width.unwrap_or(self.width.max(160));
         self.lay_out(cx, width);

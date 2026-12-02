@@ -5,6 +5,7 @@ use crate::{
     Widget,
 };
 use alloc::string::String;
+use oscar_text::Bounds;
 
 const SIZE: u32 = 22;
 
@@ -12,10 +13,30 @@ const SIZE: u32 = 22;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Icon(pub [u16; 16]);
 
+/// Whether an icon pixel is set, `x` from the left.
+fn icon_pixel(icon: &Icon, x: i32, y: i32, mirrored: bool) -> bool {
+    if !(0..16).contains(&x) || !(0..16).contains(&y) {
+        return false;
+    }
+    let row = if mirrored { icon.0[y as usize].reverse_bits() } else { icon.0[y as usize] };
+    row & (0x8000 >> x) != 0
+}
+
 /// Draws an icon with its corner at a logical position, turned around if `mirrored`, within `room`, a logical
-/// rectangle: at a fractional scale it's drawn at a whole one, as [`PaintCx::art`] says.
+/// rectangle. At a whole scale, or a fractional one whose next whole scale up fits in `room` (2x at 175%), its pixels
+/// are that many physical pixels square. Otherwise it's drawn at its exact size: each pixel an edge-snapped rectangle
+/// whose edges are a line wide, reaching the next pixel where that's set and joined to a diagonal neighbour by
+/// line-wide steps, so that strokes keep the weight of a bevel's edge and the gaps take the slack.
 pub(super) fn draw_icon(cx: &mut PaintCx, icon: &Icon, left: i32, top: i32, room: Rect, color: u32, mirrored: bool) {
-    let art = cx.art(left, top, 16, 16, room);
+    let scale = cx.scale();
+    let art = if scale.is_whole() {
+        Some(cx.art(left, top, 16, 16, room))
+    } else {
+        cx.art_fitting(left, top, 16, 16, room, scale.whole_part() + 1)
+    };
+    let Some(art) = art else {
+        return draw_icon_snapped(cx, icon, left, top, color, mirrored);
+    };
     for (y, row) in icon.0.iter().enumerate() {
         let mut bits = if mirrored { row.reverse_bits() } else { *row };
         let mut x = 0;
@@ -27,6 +48,39 @@ pub(super) fn draw_icon(cx: &mut PaintCx, icon: &Icon, left: i32, top: i32, room
             cx.fill_art(art, Rect::new(x, y as i32, run, 1), color);
             bits = bits.checked_shl(run).unwrap_or(0);
             x += run as i32;
+        }
+    }
+}
+
+/// An icon at its exact size at a fractional scale, as [`draw_icon`] says.
+fn draw_icon_snapped(cx: &mut PaintCx, icon: &Icon, left: i32, top: i32, color: u32, mirrored: bool) {
+    let line = cx.scale().line() as i32;
+    let set = |x: i32, y: i32| icon_pixel(icon, x, y, mirrored);
+    for y in 0..16 {
+        for x in 0..16 {
+            if !set(x, y) {
+                continue;
+            }
+            let cell = cx.physical_rect(Rect::new(left + x, top + y, 1, 1));
+            // Reaches the next pixel when that's set too, so that what's solid stays solid.
+            let right = if set(x + 1, y) { cell.w } else { line as u32 };
+            let down = if set(x, y + 1) { cell.h } else { line as u32 };
+            cx.fill_physical(0, 0, Bounds { x: cell.x, y: cell.y, width: right, height: down }, color);
+            // A diagonal neighbour with nothing beside them both: steps of line-wide pixels between them.
+            for side in [-1, 1] {
+                let (nx, ny) = (x + side, y + 1);
+                if !set(nx, ny) || set(nx, y) || set(x, ny) {
+                    continue;
+                }
+                let next = cx.physical_rect(Rect::new(left + nx, top + ny, 1, 1));
+                let (dx, dy) = (next.x - cell.x, next.y - cell.y);
+                let steps = dx.abs().max(dy.abs()) / line;
+                for step in 1..steps {
+                    let at = |d: i32| (d * step * 2 + steps).div_euclid(steps * 2);
+                    let square = Bounds { x: cell.x + at(dx), y: cell.y + at(dy), width: line as u32, height: line as u32 };
+                    cx.fill_physical(0, 0, square, color);
+                }
+            }
         }
     }
 }
