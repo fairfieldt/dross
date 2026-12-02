@@ -638,6 +638,26 @@ impl Builder<'_> {
         if core::mem::take(&mut self.after_picture) && block.runs.is_empty() {
             return;
         }
+        // A line break at the very end, as Shift-Enter there writes, is a backslash the paragraph
+        // ends on. It's still the break, with an empty line after it to type in.
+        if block.kind == Kind::Paragraph
+            && let Some(last) = block.runs.last_mut()
+            && last.kind == RunKind::Text
+            && last.text.ends_with('\\')
+            && !last.text.ends_with("\\\\")
+            && self.source.as_bytes().get(last.source.end) == Some(&b'\n')
+            && self.source.as_bytes().get(last.source.end.wrapping_sub(1)) == Some(&b'\\')
+        {
+            let at = last.source.end - 1;
+            last.text.pop();
+            last.source.end = at;
+            let style = last.style.clone();
+            if last.text.is_empty() {
+                block.runs.pop();
+            }
+            block.runs.push(Run { text: String::from("\n"), style, kind: RunKind::Hard, source: at..at + 2 });
+            block.inline.end = at + 2;
+        }
         if matches!(block.kind, Kind::Paragraph | Kind::Heading(_)) {
             apply_spans(&mut block.runs, self.source);
             // What ends a line isn't shown, but typing a space must still move the caret.

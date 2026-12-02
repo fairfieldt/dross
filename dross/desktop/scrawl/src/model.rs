@@ -441,6 +441,16 @@ impl Model {
                 return self.selection_at(landed);
             }
             Kind::Code | Kind::Raw => {
+                // Enter on an empty last line of fenced code leaves it, for a paragraph after it.
+                let fenced = self.source[block.source.clone()].trim_start().starts_with(['`', '~']);
+                if !hard && fenced && start.byte == block.len() && block.text().ends_with('\n') {
+                    let mut next = self.source.clone();
+                    next.insert_str(block.source.end, "\n\n");
+                    next.remove(at - 1);
+                    let after = caret(start.block + 1, 0);
+                    self.commit(next, before, after, false);
+                    return after;
+                }
                 let mut next = self.source.clone();
                 next.insert(at, '\n');
                 self.commit(next, before, before, false);
@@ -451,7 +461,12 @@ impl Model {
         // Enter on an empty list item ends the list.
         if !hard && block.marker.is_some() && block.runs.is_empty() {
             let landed = block.source.start + 1;
-            let next = applied(&self.source, vec![(block.source.start..block.inline.start, String::from("\n"))]);
+            // With more of the list on the next line, the empty paragraph needs a blank line on
+            // either side of its own to be one.
+            let rest = &self.source[block.inline.start..];
+            let more_below = rest.strip_prefix('\n').is_some_and(|r| !r.is_empty() && !r.starts_with('\n'));
+            let gap = if more_below { "\n\n" } else { "\n" };
+            let next = applied(&self.source, vec![(block.source.start..block.inline.start, String::from(gap))]);
             self.commit(next, before, before, false);
             return self.selection_at(landed);
         }

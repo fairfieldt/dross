@@ -1922,3 +1922,36 @@ fn enter_at_the_end_of_a_footnote_starts_another_paragraph_of_it() {
     let blocks = parse(world.app.text()).blocks;
     assert_eq!(blocks.iter().map(|b| (b.footnote, b.text())).collect::<Vec<_>>(), [(None, "one\u{b9}".into()), (Some(1), "note".into()), (Some(0), "more".into())]);
 }
+#[test]
+fn enter_on_an_empty_item_inside_a_list_leaves_an_empty_line_there() {
+    let mut world = World::new();
+    world.open("l.md", "- a\n- b\n");
+    world.press(Key::End, 0);
+    world.type_text("\n\nbetween");
+    let shown: Vec<_> = parse(world.app.text()).blocks.iter().map(|b| (b.marker.is_some(), b.text())).collect();
+    assert_eq!(shown, [(true, "a".into()), (false, "between".into()), (true, "b".into())], "{:?}", world.app.text());
+}
+
+#[test]
+fn a_line_break_at_the_end_of_a_paragraph_is_a_new_line_to_type_on() {
+    let mut world = World::new();
+    world.type_text("abc");
+    world.press(Key::Enter, Mods::SHIFT);
+    assert_eq!(world.ui.find(Role::TextField, "Page").unwrap().value, "abc\n");
+    world.type_text("d");
+    assert_eq!(world.app.text(), "abc\\\nd");
+    assert_eq!(kinds(&world), [(Kind::Paragraph, "abc\nd".into())]);
+}
+
+#[test]
+fn enter_on_the_empty_last_line_of_code_leaves_it() {
+    for source in ["```\ncode\n```\n", "```\ncode\n```\n\nnext\n"] {
+        let mut world = World::new();
+        world.open("c.md", source);
+        world.press(Key::End, 0);
+        world.type_text("\n\nout");
+        let blocks = kinds(&world);
+        assert_eq!(blocks[0], (Kind::Code, "code".into()), "{:?}", world.app.text());
+        assert_eq!(blocks[1], (Kind::Paragraph, "out".into()), "{:?}", world.app.text());
+    }
+}
