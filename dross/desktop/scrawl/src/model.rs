@@ -565,7 +565,7 @@ impl Model {
             let Some(block) = self.doc.blocks.get(index) else {
                 continue;
             };
-            if !block.is_inline() || block.marker.is_some() || block.quote > 0 || block.footnote.is_some() {
+            if !block.is_inline() || block.footnote.is_some() {
                 continue;
             }
             let prefix = match level {
@@ -578,7 +578,22 @@ impl Model {
             let single_line = level != Level::Body;
             let text = write(&normalized(block.runs.clone()), single_line, false);
             let end = block.source.end.max(block.inline.end);
-            edits.push((block.source.start..end, format!("{prefix}{text}")));
+            // In a list item or a quote the marks go after its bullet or "> ", replacing any it has.
+            let start = if block.marker.is_some() || block.quote > 0 {
+                let before = &self.source[..block.inline.start];
+                if matches!(block.kind, Kind::Heading(_)) {
+                    before.trim_end_matches([' ', '\t']).trim_end_matches('#').len()
+                } else {
+                    block.inline.start
+                }
+            } else {
+                block.source.start
+            };
+            // A paragraph over several lines in a quote needs its "> " on each; leave those as they are.
+            if block.quote > 0 && text.contains('\n') {
+                continue;
+            }
+            edits.push((start..end, format!("{prefix}{text}")));
         }
         let next = applied(&self.source, edits);
         self.commit(next, (from, to), (from, to), false);

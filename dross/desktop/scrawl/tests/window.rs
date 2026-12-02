@@ -1890,3 +1890,35 @@ fn backspace_just_after_a_line_goes_to_the_end_of_the_paragraph_above() {
     assert_eq!(world.app.text(), "above\n\n---\n\nbelow\n");
     assert_eq!(selection(&world), (place(0, 5), place(0, 5)));
 }
+#[test]
+fn a_list_item_or_a_quote_can_be_a_heading() {
+    for (source, heading, body) in [("- item\n", "- # item\n", "- item\n"), ("> quoted\n", "> ## quoted\n", "> quoted\n")] {
+        let mut world = World::new();
+        world.open("x.md", source);
+        let level = if source.starts_with('-') { 1 } else { 2 };
+        choose_style(&mut world, level);
+        assert_eq!(world.app.text(), heading);
+        assert_eq!(world.ui.find(Role::Select, "Style").unwrap().value, format!("Heading {level}"));
+        choose_style(&mut world, 0);
+        assert_eq!(world.app.text(), body);
+    }
+    // An empty item, then typing.
+    let mut world = World::new();
+    world.click_named(Role::Button, "Bullets");
+    choose_style(&mut world, 2);
+    world.type_text("Point");
+    assert_eq!(world.app.text(), "- ## Point");
+    assert_eq!(kinds(&world), [(Kind::Heading(2), "Point".into())]);
+}
+
+#[test]
+fn enter_at_the_end_of_a_footnote_starts_another_paragraph_of_it() {
+    let mut world = World::new();
+    world.open("f.md", "one[^1]\n\n[^1]: note\n");
+    world.ui.input(Input::press(Key::End, Mods(Mods::CTRL)));
+    world.settle();
+    world.type_text("\nmore");
+    assert_eq!(world.app.text(), "one[^1]\n\n[^1]: note\n\n    more\n");
+    let blocks = parse(world.app.text()).blocks;
+    assert_eq!(blocks.iter().map(|b| (b.footnote, b.text())).collect::<Vec<_>>(), [(None, "one\u{b9}".into()), (Some(1), "note".into()), (Some(0), "more".into())]);
+}

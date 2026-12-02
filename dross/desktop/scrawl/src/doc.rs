@@ -964,6 +964,22 @@ impl Builder<'_> {
                         let mut block = empty(at);
                         block.source = range.start..at;
                         blocks.push(block);
+                    } else if let Some(last) = blocks.last() {
+                        // Enter at the end of a footnote writes a blank line and an indented empty
+                        // one: a paragraph of the footnote, empty so far, to type in.
+                        let end = last.source.end.max(last.inline.end);
+                        let rest = &self.source[end..];
+                        if let Some(line) = rest.strip_prefix("\n\n") {
+                            let width = line.find('\n').unwrap_or(line.len());
+                            let indent = line[..width].len() - line[..width].trim_start_matches(' ').len();
+                            if indent >= 4 && indent == width {
+                                let at = end + 2 + indent;
+                                let mut block = empty(at);
+                                block.source = end + 2..at;
+                                block.quote = last.quote;
+                                blocks.push(block);
+                            }
+                        }
                     }
                     self.footnotes.push((label, blocks));
                 }
