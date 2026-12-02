@@ -48,6 +48,37 @@ fn caret(block: usize, byte: usize) -> Selection {
 }
 
 /// Applies replacements that don't overlap.
+/// The numbered items after block `index` in the same list (numbered items following it as deep in lists), written
+/// with the numbers the page shows them with: the file keeps whatever digits it had, so splitting an item would
+/// leave two items with one number.
+fn renumbered_after(source: &str, index: usize) -> String {
+    let doc = parse(source);
+    let Some(depth) = doc.blocks.get(index).filter(|b| matches!(b.marker, Some(Marker::Number(_)))).map(|b| b.depth) else {
+        return String::from(source);
+    };
+    let mut edits = Vec::new();
+    for block in &doc.blocks[index + 1..] {
+        if block.depth != depth {
+            break;
+        }
+        let Some(Marker::Number(shown)) = block.marker else {
+            break;
+        };
+        let prefix = &source[block.source.start..block.inline.start];
+        let Some(first) = prefix.find(|c: char| c.is_ascii_digit()) else {
+            break;
+        };
+        let len = prefix[first..].find(|c: char| !c.is_ascii_digit()).unwrap_or(prefix.len() - first);
+        let written = &prefix[first..first + len];
+        let wanted = format!("{shown}");
+        if written != wanted {
+            let at = block.source.start + first;
+            edits.push((at..at + len, wanted));
+        }
+    }
+    applied(source, edits)
+}
+
 fn applied(source: &str, mut edits: Vec<Edit>) -> String {
     edits.sort_by_key(|(range, _)| range.start);
     let mut out = String::with_capacity(source.len());
@@ -793,10 +824,12 @@ impl Model {
             String::from("\n\n")
         };
         // Inside emphasis, the markers must close before the break and open again after it.
+        let numbered = matches!(block.marker, Some(Marker::Number(_))) && !hard;
+        let renumber = |next: String| if numbered { renumbered_after(&next, start.block + 1) } else { next };
         if self.at_plain_boundary(&block, start.byte) {
             let mut next = self.source.clone();
             next.insert_str(at, &separator);
-            self.commit(next, before, before, false);
+            self.commit(renumber(next), before, before, false);
             return self.selection_at(at + separator.len());
         }
         let (left, right) = split_runs(&block.runs, start.byte);
@@ -806,7 +839,7 @@ impl Model {
         let written = format!("{left_text}{separator}{right_text}");
         let landed = block.inline.start + left_text.len() + separator.len();
         let next = applied(&self.source, vec![(block.inline.clone(), written)]);
-        self.commit(next, before, before, false);
+        self.commit(renumber(next), before, before, false);
         self.selection_at(landed)
     }
     /// Whether a place has only unstyled text around it, so that bytes can go there as they are.

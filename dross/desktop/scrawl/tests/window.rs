@@ -2227,3 +2227,15 @@ fn delete_at_a_paragraphs_end_joins_the_heading_or_item_after_it() {
     world.press(Key::Backspace, 0);
     assert_eq!(world.app.text(), "para\n\nHead\n");
 }
+#[test]
+fn splitting_a_numbered_item_renumbers_the_ones_after_it() {
+    let mut world = World::new();
+    world.open("n.md", "1. one\n2. twotwo\n3. three\n");
+    world.press(Key::Down, 0);
+    world.press(Key::Home, 0);
+    for _ in 0..3 {
+        world.press(Key::Right, 0);
+    }
+    world.press(Key::Enter, 0);
+    assert_eq!(world.app.text(), "1. one\n2. two\n3. two\n4. three\n");
+}
