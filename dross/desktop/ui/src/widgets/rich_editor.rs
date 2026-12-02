@@ -1196,6 +1196,11 @@ impl Widget for RichEditor {
                         self.focus = Place { block: place.block, byte: end };
                         self.upstream = false;
                     }
+                    // Shift and a press extend the selection to there, and a drag goes on from it.
+                    None if cx.shift_held() => {
+                        self.focus = place;
+                        self.upstream = upstream;
+                    }
                     None => {
                         self.anchor = place;
                         self.focus = place;

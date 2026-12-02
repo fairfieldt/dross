@@ -1888,3 +1888,39 @@ fn page_keys_keep_the_column() {
     world.press(Key::PageUp, 0);
     assert_eq!(selection(&world), (place(0, 10), place(0, 10)));
 }
+fn shift(world: &mut World, state: oscar_ui::KeyState) {
+    let mods = Mods(if state == oscar_ui::KeyState::Release { 0 } else { Mods::SHIFT });
+    world.ui.input(Input::Key { usage: 0xe1, logical: Key::Shift, state, mods });
+    world.settle();
+}
+
+#[test]
+fn shift_and_a_click_extend_the_selection() {
+    let mut world = World::new();
+    world.open("a.md", NAV);
+    let (ax, ay) = caret_at(&mut world, 0, 2);
+    let (bx, by) = caret_at(&mut world, 3, 4);
+    world.press(Key::Home, Mods::CTRL);
+    world.click(ax, ay);
+    world.after(1_000_000_000);
+    shift(&mut world, oscar_ui::KeyState::Press);
+    world.click(bx, by);
+    shift(&mut world, oscar_ui::KeyState::Release);
+    assert_eq!(selection(&world), (place(0, 2), place(3, 4)));
+    // Back up the page, the same anchor.
+    world.after(1_000_000_000);
+    let (cx, cy) = caret_at(&mut world, 1, 5);
+    world.press(Key::Home, Mods::CTRL);
+    world.click(ax, ay);
+    world.after(1_000_000_000);
+    shift(&mut world, oscar_ui::KeyState::Press);
+    world.click(cx, cy);
+    world.after(1_000_000_000);
+    world.click(bx, by);
+    assert_eq!(world.app.page_selection_for_tests(&world.ui), (place(0, 2), place(3, 4)));
+    shift(&mut world, oscar_ui::KeyState::Release);
+    // Without Shift a click just puts the caret there.
+    world.after(1_000_000_000);
+    world.click(cx, cy);
+    assert_eq!(selection(&world), (place(1, 5), place(1, 5)));
+}
