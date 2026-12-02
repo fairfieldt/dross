@@ -1089,9 +1089,12 @@ impl Scrawl {
     fn undo<B: Backend>(&mut self, ui: &mut Ui<B>, redo: bool) {
         let selection = if redo { self.model.redo() } else { self.model.undo() };
         if let Some(selection) = selection {
-            self.in_pane = false;
+            // The selection undo gives back is the page's, so it goes from there to the pane; the
+            // keyboard stays where it is.
+            let in_pane = core::mem::replace(&mut self.in_pane, false);
             self.pending = None;
             self.changed_text(ui, selection);
+            self.in_pane = in_pane;
         }
     }
     fn copy<B: Backend>(&mut self, ui: &mut Ui<B>) {

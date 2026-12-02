@@ -19,6 +19,8 @@ use oscar_text::{Align, Bounds, Caret, Family, RichLayout, Span, Style, TextLayo
 mod input;
 const PAD: u32 = 6;
 const BLINK: u64 = 530_000_000;
+/// How often a selection being dragged past the view scrolls on by itself.
+const DRAG_SCROLL: u64 = 50_000_000;
 /// How many times it turns on or off before staying on, about ten seconds with nothing happening, as
 /// on other desktops. A window left alone with a caret in it then does no work.
 const BLINKS: u32 = 19;
@@ -220,6 +222,8 @@ pub struct RichEditor {
     /// How many more times it turns on or off.
     blinks: u32,
     selecting: bool,
+    /// While selecting with the pointer outside the view: its x, and whether it's below.
+    drag_scroll: Option<(i32, bool)>,
     /// The pointer is beside the sheet of paper, with no text there.
     off_sheet: bool,
     scale: Scale,
@@ -251,6 +255,7 @@ impl RichEditor {
             caret_on: true,
             blinks: BLINKS,
             selecting: false,
+            drag_scroll: None,
             off_sheet: false,
             scale: Scale::ONE,
             highlight: None,
@@ -750,16 +755,23 @@ impl RichEditor {
             }
         }
     }
+    /// The column Up, Down and the page keys keep, in physical pixels across the control.
+    fn goal(&self, scale: Scale) -> Option<i32> {
+        let slot = self.slots.get(self.focus.block)?;
+        Some(self.goal.unwrap_or_else(|| {
+            let x = slot.layout.as_ref().map_or(0, |l| l.caret_bounds(self.caret()).x);
+            scale.physical_signed(self.text_x(slot)) + x
+        }))
+    }
     fn vertical(&mut self, cx: &mut Cx, down: bool, extend: bool) {
         let block = self.focus.block;
         let Some(slot) = self.slots.get(block) else {
             return;
         };
         let scale = cx.scale();
-        let goal = self.goal.unwrap_or_else(|| {
-            let x = slot.layout.as_ref().map_or(0, |l| l.caret_bounds(self.caret()).x);
-            scale.physical_signed(self.text_x(slot)) + x
-        });
+        let Some(goal) = self.goal(scale) else {
+            return;
+        };
         let line = slot.layout.as_ref().map_or(0, |l| l.caret_line(self.caret()));
         let lines = slot.lines.len().max(1);
         let (target, line) = if down && line + 1 < lines {
@@ -825,13 +837,24 @@ impl RichEditor {
         self.go(cx, place, false, extend);
     }
     fn page(&mut self, cx: &mut Cx, down: bool, extend: bool) {
-        let Some(rect) = self.caret_rect() else {
+        let (Some(rect), Some(goal)) = (self.caret_rect(), self.goal(cx.scale())) else {
             return;
         };
         let view = cx.view_rect().map_or(400, |v| v.h as i32);
         let y = rect.y + if down { view } else { -view };
         let (place, upstream) = self.hit(rect.x, y);
+        // On the line found, the column Up and Down keep, so a short line on the way doesn't lose it.
+        let slot = &self.slots[place.block];
+        let (place, upstream) = match &slot.layout {
+            Some(layout) => {
+                let line = layout.caret_line(Caret { byte: place.byte, upstream });
+                let caret = layout.caret_on_line(line, goal - cx.scale().physical_signed(self.text_x(slot)));
+                (Place { block: place.block, byte: caret.byte.min(slot.len()) }, caret.upstream)
+            }
+            None => (place, upstream),
+        };
         self.go(cx, place, upstream, extend);
+        self.goal = Some(goal);
     }
     fn delete(&mut self, cx: &mut Cx, forward: bool, word: bool) {
         let (from, to) = self.ordered();
@@ -1178,6 +1201,11 @@ impl Widget for RichEditor {
                         self.focus = Place { block: place.block, byte: end };
                         self.upstream = false;
                     }
+                    // Shift and a press extend the selection to there, and a drag goes on from it.
+                    None if cx.shift_held() => {
+                        self.focus = place;
+                        self.upstream = upstream;
+                    }
                     None => {
                         self.anchor = place;
                         self.focus = place;
@@ -1194,9 +1222,19 @@ impl Widget for RichEditor {
                 if place != self.focus {
                     self.go(cx, place, upstream, true);
                 }
+                // Held past the top or bottom of the view, the selection goes on scrolling that way.
+                let outside = cx.view_rect().and_then(|view| {
+                    (y < view.y).then_some(false).or((y >= view.y + view.h as i32).then_some(true))
+                });
+                self.drag_scroll = outside.map(|below| (x, below));
+                if self.drag_scroll.is_some() {
+                    // After `go`, whose blink timer this replaces until the drag ends.
+                    cx.set_timer(DRAG_SCROLL);
+                }
                 Handled::Yes
             }
             InputEvent::PointerUp { .. } | InputEvent::PointerCancel => {
+                self.drag_scroll = None;
                 self.selecting = false;
                 cx.release_pointer();
                 Handled::Yes
@@ -1265,6 +1303,13 @@ impl Widget for RichEditor {
         true
     }
     fn timer(&mut self, cx: &mut Cx) {
+        if let (true, Some((x, below))) = (self.selecting, self.drag_scroll) {
+            // A line further that way, at the pointer's column, which scrolls it into view.
+            self.goal = Some(cx.scale().physical_signed(x));
+            self.vertical(cx, below, true);
+            cx.set_timer(DRAG_SCROLL);
+            return;
+        }
         if cx.is_focused() && cx.window_focused() {
             self.blinks = self.blinks.saturating_sub(1);
             self.caret_on = self.blinks == 0 || !self.caret_on;

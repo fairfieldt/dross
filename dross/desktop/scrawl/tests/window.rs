@@ -1955,3 +1955,254 @@ fn enter_on_the_empty_last_line_of_code_leaves_it() {
         assert_eq!(blocks[1], (Kind::Paragraph, "out".into()), "{:?}", world.app.text());
     }
 }
+
+// Helpers for driving the page by where things are drawn.
+fn caret_rect(world: &World) -> oscar_ui::Rect {
+    world.ui.backend().text_input.as_ref().map(|t| t.caret).unwrap_or_default()
+}
+fn page_value(world: &mut World) -> String {
+    world.ui.find(Role::TextField, "Page").unwrap().value
+}
+const NAV: &str = "# Heading one\n\nFirst paragraph is here and it is long enough to wrap onto a second line when the page is narrow enough to need it, which it should be by now surely.\n\n\n\n- item one\n- item two\n\nlast[^1] line\n\n[^1]: A note.\n";
+fn caret_at(w: &mut World, block: usize, byte: usize) -> (i32, i32) {
+    // Put the caret there by keys from the top, and read where it's drawn.
+    w.press(Key::Home, Mods::CTRL);
+    for _ in 0..block { w.press(Key::Down, 0); w.press(Key::Home, 0); }
+    while selection(w).1.block < block { w.press(Key::Down, 0); }
+    w.press(Key::Home, 0);
+    for _ in 0..200 { if selection(w).1.byte >= byte || selection(w).1.block != block { break; } w.press(Key::Right, 0); }
+    let r = caret_rect(w);
+    (r.x, r.y + r.h as i32 / 2)
+}
+fn pointer(w: &mut World, x: i32, y: i32, down: bool) { w.ui.input(Input::Pointer { x, y, down }); }
+fn open_menu(w: &mut World, menu: &str) {
+    let r = w.ui.describe().into_iter().find(|i| i.role == Role::MenuBar).unwrap().items.into_iter().find(|i| i.name == menu).unwrap().rect;
+    w.click(r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
+}
+fn menu_items(w: &mut World, menu: &str) -> Vec<String> {
+    open_menu(w, menu);
+    let mut out = Vec::new();
+    for i in w.ui.describe() {
+        if i.role == Role::Menu {
+            for it in i.items { out.push(format!("{}{}{}", it.name, if it.state.checked {" [x]"} else {""}, if it.enabled {""} else {" (off)"})); }
+        }
+    }
+    w.press(Key::Escape, 0);
+    out
+}
+
+#[test]
+fn select_all_and_typing_replaces_everything() {
+    let mut world = World::new();
+    world.open("a.md", NAV);
+    world.shortcut('a');
+    world.type_text("X");
+    assert_eq!(world.app.text(), "X\n");
+    assert_eq!(page_value(&mut world), "X");
+    assert_eq!(selection(&world), (place(0, 1), place(0, 1)));
+    world.shortcut('z');
+    assert_eq!(world.app.text(), NAV);
+}
+
+#[test]
+fn select_all_and_delete_leaves_an_empty_document_to_type_in() {
+    let mut world = World::new();
+    world.open("a.md", "---\nfont: TeX Gyre Heros 12\n---\n\n# Title\n\n- one\n- two\n\n```\ncode\n```\n\nend[^1]\n\n[^1]: Note.\n");
+    world.shortcut('a');
+    world.press(Key::Backspace, 0);
+    // The page setup stays: it isn't text that was selected.
+    assert_eq!(world.app.text(), "---\nfont: TeX Gyre Heros 12\n---\n\n");
+    assert_eq!(page_value(&mut world), "");
+    world.type_text("new");
+    assert_eq!(world.app.text(), "---\nfont: TeX Gyre Heros 12\n---\n\nnew");
+    assert_eq!(page_value(&mut world), "new");
+}
+
+#[test]
+fn deleting_into_the_footnotes_takes_the_notes_selected() {
+    let mut world = World::new();
+    world.open("a.md", "keep\n\ngo[^1] away\n\n[^1]: The note.\n");
+    world.press(Key::Down, 0);
+    world.press(Key::End, Mods::CTRL | Mods::SHIFT);
+    assert_eq!(selection(&world), (place(1, 0), place(2, 9)));
+    world.press(Key::Delete, 0);
+    assert_eq!(page_value(&mut world), "keep\n");
+    // An empty paragraph where the caret is, as after deleting any paragraph's text.
+    assert_eq!(world.app.text(), "keep\n\n\n");
+}
+
+#[test]
+fn deleting_from_code_through_a_list_takes_the_items_away() {
+    let mut world = World::new();
+    world.open("a.md", "```\ncode\n```\n\n- a\n- b\n\nend\n");
+    world.press(Key::Right, 0);
+    world.press(Key::Right, 0);
+    world.press(Key::Down, Mods::SHIFT);
+    world.press(Key::Down, Mods::SHIFT);
+    world.press(Key::Down, Mods::SHIFT);
+    assert_eq!(selection(&world).1.block, 3);
+    world.press(Key::Delete, 0);
+    let shown = page_value(&mut world);
+    assert!(!shown.contains('a') && !shown.contains('b'), "{shown:?} / {:?}", world.app.text());
+    assert!(!world.app.text().contains("- "), "{:?}", world.app.text());
+}
+
+#[test]
+fn after_undo_in_the_markdown_pane_the_keyboard_stays_with_it() {
+    let mut world = World::new();
+    world.open("a.md", "# Title\n\nSome text.\n");
+    world.shortcut('m');
+    let pane = world.ui.find(Role::TextField, "Markdown Source").unwrap().rect;
+    world.click(pane.x + 30, pane.y + 8);
+    world.type_text("Z");
+    assert_eq!(world.app.text(), "# TZitle\n\nSome text.\n");
+    world.shortcut('z');
+    assert_eq!(world.app.text(), "# Title\n\nSome text.\n");
+    // Hiding the pane gives the page the keyboard, at the same place.
+    world.shortcut('m');
+    assert!(!world.app.pane_shown());
+    world.type_text("Q");
+    assert_eq!(world.app.text(), "# TQitle\n\nSome text.\n");
+}
+#[test]
+fn page_keys_keep_the_column() {
+    // A long line, then short ones a page goes through, as Up and Down go through them.
+    let mut world = World::new();
+    let text: String = core::iter::once(String::from("WWWWWWWWWWWW\n\n")).chain((0..60).map(|_| String::from("ab\n\n"))).collect();
+    world.open("a.md", &text);
+    for _ in 0..10 {
+        world.press(Key::Right, 0);
+    }
+    world.press(Key::PageDown, 0);
+    assert_eq!(selection(&world).1.byte, 2);
+    world.press(Key::PageUp, 0);
+    assert_eq!(selection(&world), (place(0, 10), place(0, 10)));
+    world.press(Key::PageDown, 0);
+    world.press(Key::Down, 0);
+    world.press(Key::Home, Mods::CTRL);
+    world.press(Key::End, 0);
+    world.press(Key::Left, 0);
+    world.press(Key::Left, 0);
+    world.press(Key::PageDown, 0);
+    world.press(Key::Up, 0);
+    world.press(Key::PageUp, 0);
+    assert_eq!(selection(&world), (place(0, 10), place(0, 10)));
+}
+fn shift(world: &mut World, state: oscar_ui::KeyState) {
+    let mods = Mods(if state == oscar_ui::KeyState::Release { 0 } else { Mods::SHIFT });
+    world.ui.input(Input::Key { usage: 0xe1, logical: Key::Shift, state, mods });
+    world.settle();
+}
+
+#[test]
+fn shift_and_a_click_extend_the_selection() {
+    let mut world = World::new();
+    world.open("a.md", NAV);
+    let (ax, ay) = caret_at(&mut world, 0, 2);
+    let (bx, by) = caret_at(&mut world, 3, 4);
+    world.press(Key::Home, Mods::CTRL);
+    world.click(ax, ay);
+    world.after(1_000_000_000);
+    shift(&mut world, oscar_ui::KeyState::Press);
+    world.click(bx, by);
+    shift(&mut world, oscar_ui::KeyState::Release);
+    assert_eq!(selection(&world), (place(0, 2), place(3, 4)));
+    // Back up the page, the same anchor.
+    world.after(1_000_000_000);
+    let (cx, cy) = caret_at(&mut world, 1, 5);
+    world.press(Key::Home, Mods::CTRL);
+    world.click(ax, ay);
+    world.after(1_000_000_000);
+    shift(&mut world, oscar_ui::KeyState::Press);
+    world.click(cx, cy);
+    world.after(1_000_000_000);
+    world.click(bx, by);
+    assert_eq!(world.app.page_selection_for_tests(&world.ui), (place(0, 2), place(3, 4)));
+    shift(&mut world, oscar_ui::KeyState::Release);
+    // Without Shift a click just puts the caret there.
+    world.after(1_000_000_000);
+    world.click(cx, cy);
+    assert_eq!(selection(&world), (place(1, 5), place(1, 5)));
+}
+/// Lets time pass in steps of 50 ms, as it does for a held mouse button.
+fn hold(world: &mut World, steps: u32) {
+    for _ in 0..steps {
+        world.after(50_000_000);
+    }
+}
+
+#[test]
+fn a_selection_dragged_past_the_page_keeps_scrolling() {
+    let mut world = World::new();
+    let text: String = (0..60).map(|i| format!("line {i} with some words\n\n")).collect();
+    world.open("a.md", &text);
+    let (x, y) = caret_at(&mut world, 0, 2);
+    world.press(Key::Home, Mods::CTRL);
+    pointer(&mut world, x, y, true);
+    pointer(&mut world, x, 640, true);
+    world.settle();
+    let first = selection(&world).1.block;
+    hold(&mut world, 10);
+    let later = selection(&world).1.block;
+    assert!(later > first + 5, "{first} then {later}");
+    assert_eq!(selection(&world).0, place(0, 2));
+    let page = world.ui.find(Role::TextField, "Page").unwrap().rect;
+    assert!(page.y < 0, "scrolled: {page:?}");
+    // Back inside, it stops; so does letting go.
+    pointer(&mut world, x, 300, true);
+    world.settle();
+    let inside = selection(&world).1.block;
+    hold(&mut world, 10);
+    assert_eq!(selection(&world).1.block, inside);
+    // Above the page, it goes back up.
+    pointer(&mut world, x, 40, true);
+    world.settle();
+    hold(&mut world, 6);
+    assert!(selection(&world).1.block < inside);
+    pointer(&mut world, x, 40, false);
+    world.settle();
+    let done = selection(&world);
+    hold(&mut world, 10);
+    assert_eq!(selection(&world), done);
+}
+fn click_menu_item(w: &mut World, name: &str) {
+    let item = w.ui.describe().into_iter().filter(|i| i.role == Role::Menu).flat_map(|i| i.items).find(|it| it.name == name).unwrap_or_else(|| panic!("no item {name}"));
+    let r = item.rect;
+    w.click(r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
+}
+
+fn submenu_items(w: &mut World, menu: &str, item: &str) -> Vec<String> {
+    open_menu(w, menu);
+    click_menu_item(w, item);
+    let mut out = Vec::new();
+    for i in w.ui.describe() {
+        if i.role == Role::Menu {
+            for it in i.items { if it.state.checked { out.push(format!("{} [x]", it.name)); } }
+        }
+    }
+    w.press(Key::Escape, 0); w.press(Key::Escape, 0);
+    out
+}
+
+#[test]
+fn the_menus_say_what_can_be_done_and_what_is_on() {
+    let mut world = World::new();
+    assert_eq!(menu_items(&mut world, "Edit"), ["Undo (off)", "Redo (off)", "Cut (off)", "Copy (off)", "Paste", "Select All"]);
+    world.open("a.md", "## Sub **bold** head\n\n- *item* one\n\n::: {align=right}\nright [big]{size=18 font=\"TeX Gyre Heros\"}\n:::\n");
+    caret_at(&mut world, 0, 5);
+    let on = |items: Vec<String>| items.into_iter().filter(|i| i.ends_with("[x]")).collect::<Vec<_>>();
+    assert_eq!(on(menu_items(&mut world, "Format")), ["Bold [x]", "Align Left [x]"]);
+    assert!(submenu_items(&mut world, "Format", "Style").contains(&"Heading 2 [x]".to_string()));
+    caret_at(&mut world, 1, 2);
+    assert_eq!(on(menu_items(&mut world, "Format")), ["Italic [x]", "Bullets [x]", "Align Left [x]"]);
+    caret_at(&mut world, 2, 8);
+    assert_eq!(on(menu_items(&mut world, "Format")), ["Align Right [x]"]);
+    assert!(submenu_items(&mut world, "Format", "Font").contains(&"TeX Gyre Heros [x]".to_string()));
+    assert!(submenu_items(&mut world, "Format", "Size").contains(&"18 [x]".to_string()));
+    world.press(Key::Left, Mods::SHIFT);
+    world.type_text("x");
+    world.press(Key::Left, Mods::SHIFT);
+    assert_eq!(menu_items(&mut world, "Edit"), ["Undo", "Redo (off)", "Cut", "Copy", "Paste", "Select All"]);
+    world.shortcut('z');
+    assert_eq!(menu_items(&mut world, "Edit")[1], "Redo");
+}

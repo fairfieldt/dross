@@ -321,6 +321,8 @@ pub(crate) struct Shared {
     pub focus: Option<u32>,
     pub capture: Option<u32>,
     pub window_focused: bool,
+    /// Shift is held, as the keyboard last said, so that a press can extend a selection.
+    pub shift_held: bool,
     pub now: u64,
     pub language: String,
     pub clipboard: String,
@@ -659,6 +661,10 @@ impl Cx<'_> {
     /// do once, such as sending a message.
     pub fn key_repeat(&self) -> bool {
         self.shared.key_repeat
+    }
+    /// Whether Shift is held now, for a pointer press that extends a selection.
+    pub fn shift_held(&self) -> bool {
+        self.shared.shift_held
     }
     /// Says this control has dealt with what was being composed by itself, as when focus leaves it.
     pub fn end_composition(&mut self) {

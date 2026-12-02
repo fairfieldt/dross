@@ -308,6 +308,7 @@ impl<B: Backend> Ui<B> {
                 focus: None,
                 capture: None,
                 window_focused: true,
+                shift_held: false,
                 now: 0,
                 language,
                 clipboard: String::new(),
@@ -990,6 +991,8 @@ impl<B: Backend> Ui<B> {
                 BackendEvent::Focus(focused) => {
                     if !focused {
                         self.cancel_pointer();
+                        // Its release may go to another window.
+                        self.shared.shift_held = false;
                     }
                     self.quiet_tip();
                     self.shared.window_focused = focused;
@@ -2160,6 +2163,8 @@ impl<B: Backend> Ui<B> {
     }
 
     fn key(&mut self, usage: u8, key: Key, state: KeyState, mods: Mods) {
+        // Shift's own key says whether it's down; any other says so in its modifiers.
+        self.shared.shift_held = if key == Key::Shift { state != KeyState::Release } else { mods.has(Mods::SHIFT) };
         // Nothing here listens for a key coming up.
         if state == KeyState::Release {
             return;

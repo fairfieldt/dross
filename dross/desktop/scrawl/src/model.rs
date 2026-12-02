@@ -364,6 +364,47 @@ impl Model {
         if joining && (last.marker.is_some() || matches!(last.kind, Kind::Heading(_)) || last.quote > 0) {
             return self.strip_prefix(to.block, before);
         }
+        // All of it: what was typed is the whole text. The page setup isn't text, so it stays.
+        let last_block = self.doc.blocks.len() - 1;
+        if from == Place::default() && to.block == last_block && to.byte >= last.len() {
+            let mut body = self.doc.front.as_ref().map_or(0, |f| f.range.end);
+            body += self.source[body..].len() - self.source[body..].trim_start_matches('\n').len();
+            let mut next = String::from(&self.source[..body]);
+            if !text.is_empty() {
+                next.push_str(&write(&[new_run(text, style_at(&first, 0))], false, false));
+                if self.source.ends_with('\n') {
+                    next.push('\n');
+                }
+            }
+            let after = caret(0, text.len());
+            self.commit(next, before, after, false);
+            return after;
+        }
+        // A selection running into the footnotes: the notes it covers go, apart from the body's part.
+        let notes = self.doc.blocks.iter().position(|b| b.footnote.is_some()).unwrap_or(self.doc.blocks.len());
+        let mut note_edits = Vec::new();
+        let (to, last) = if from.block < notes && to.block >= notes {
+            note_edits = self.note_removals(notes, to);
+            let end = notes - 1;
+            let block = self.doc.blocks[end].clone();
+            (Place { block: end, byte: block.len() }, block)
+        } else {
+            (to, last)
+        };
+        if from.block == to.block {
+            // Only the end of one block and some notes.
+            let block = &self.doc.blocks[from.block];
+            let mut edits = note_edits;
+            let (mut runs, _) = split_runs(&block.runs, from.byte);
+            if !text.is_empty() {
+                runs.push(new_run(text, style_at(block, from.byte)));
+            }
+            edits.push(self.rewrite_checked(from.block, normalized(runs)));
+            let next = applied(&self.source, edits);
+            let after = caret(from.block, from.byte + text.len());
+            self.commit(next, before, after, false);
+            return after;
+        }
         let mergeable = (from.block..=to.block).all(|index| {
             let block = &self.doc.blocks[index];
             block.footnote.is_none()
@@ -384,18 +425,25 @@ impl Model {
                 last.inline.end
             };
             let written = write(&runs, single_line, false);
-            let next = applied(&self.source, vec![(first.inline.start..end, written)]);
+            let mut edits = note_edits;
+            edits.push((first.inline.start..end, written));
+            let next = applied(&self.source, edits);
             let after = caret(from.block, from.byte + text.len());
             self.commit(next, before, after, false);
             return after;
         }
-        // Blocks that can't run together, such as code: each loses what was selected of it.
-        let mut edits = Vec::new();
+        // Blocks that can't run together, such as code: the ends lose what was selected of them,
+        // and what's wholly between goes.
+        let mut edits = note_edits;
         for index in from.block..=to.block {
             let block = &self.doc.blocks[index];
             let start = if index == from.block { from.byte } else { 0 };
             let end = if index == to.block { to.byte } else { block.len() };
             if start == end {
+                continue;
+            }
+            if index != from.block && index != to.block && block.footnote.is_none() {
+                edits.push(self.removal(block));
                 continue;
             }
             match block.kind {
@@ -415,13 +463,55 @@ impl Model {
         if edits.is_empty() && text.is_empty() {
             return (from, from);
         }
-        let start = edits.iter().map(|e| e.0.start).min().unwrap_or(0);
+        let start = edits.iter().filter(|e| e.0.start >= first.source.start).map(|e| e.0.start).min().unwrap_or(0);
         let mut next = applied(&self.source, edits);
         if !text.is_empty() {
             next.insert_str(start, text);
         }
         self.commit(next, before, before, false);
         self.selection_at(start + text.len())
+    }
+
+    /// Edits that take away the footnotes from block `notes` (the first note) to `to`: those
+    /// wholly selected go with their labels, and the note `to` ends in loses its start.
+    fn note_removals(&self, notes: usize, to: Place) -> Vec<Edit> {
+        let blocks = &self.doc.blocks;
+        let mut edits = Vec::new();
+        let mut index = notes;
+        while index < blocks.len() && index <= to.block {
+            // A note is its first block and the `Some(0)` blocks after it.
+            let mut end = index + 1;
+            while end < blocks.len() && blocks[end].footnote == Some(0) {
+                end += 1;
+            }
+            let whole = end - 1 < to.block || (end - 1 == to.block && to.byte >= blocks[to.block].len());
+            if whole {
+                let first = &blocks[index];
+                let line = self.source[..first.source.start].rfind('\n').map_or(0, |at| at + 1);
+                let start = if self.source[line..].starts_with("[^") { line } else { first.source.start };
+                let mut stop = blocks[end - 1].source.end.max(blocks[end - 1].inline.end);
+                stop += self.source[stop..].len() - self.source[stop..].trim_start_matches('\n').len();
+                let mut start = start;
+                if stop == self.source.len() {
+                    // The last thing in the file: the blank line before it goes too.
+                    start -= self.source[..start].len() - self.source[..start].trim_end_matches('\n').len();
+                    if self.source.ends_with('\n') && start < stop {
+                        edits.push((start..stop, String::from("\n")));
+                        index = end;
+                        continue;
+                    }
+                }
+                edits.push((start..stop, String::new()));
+            } else {
+                for (part, block) in blocks.iter().enumerate().take(to.block.min(end - 1) + 1).skip(index) {
+                    let cut = if part == to.block { to.byte } else { block.len() };
+                    let (_, right) = split_runs(&block.runs, cut);
+                    edits.push(self.rewrite_checked(part, right));
+                }
+            }
+            index = end;
+        }
+        edits
     }
 
     /// Makes a block a plain paragraph, leaving its text and the caret at its start.
