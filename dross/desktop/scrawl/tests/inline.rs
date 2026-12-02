@@ -150,3 +150,20 @@ fn each_line_pasted_from_another_program_is_a_paragraph() {
     world.shortcut('v');
     assert_eq!(page(&mut world), "**not bold** # and *this*");
 }
+
+#[test]
+fn one_copied_character_pastes_with_its_formatting() {
+    for system in [false, true] {
+        let mut world = if system { World::with_clipboard() } else { World::new() };
+        world.open("a.md", "a **b** c\n");
+        select_from_start(&mut world, 2, 1);
+        world.shortcut('c');
+        world.press(Key::End, 0);
+        world.shortcut('v');
+        assert_eq!(runs(&world), "Paragraph:\"a \"+\"b\"[B]+\" c\"+\"b\"[B]", "system clipboard: {system}");
+        // Typing that character isn't a paste.
+        world.shortcut('b');
+        world.type_text("b");
+        assert_eq!(runs(&world), "Paragraph:\"a \"+\"b\"[B]+\" c\"+\"b\"[B]+\"b\"", "system clipboard: {system}");
+    }
+}

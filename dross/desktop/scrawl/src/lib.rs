@@ -263,6 +263,8 @@ pub struct Scrawl {
     pending: Option<Style>,
     /// What was last copied, plain and as Markdown, so pasting it here keeps its formatting.
     copied: Option<(String, String)>,
+    /// Paste was chosen, and what it brings hasn't arrived yet: an edit then is the paste, not typing.
+    pasting: bool,
     /// The misspelled word a context menu is about, and what it offered.
     context: Option<(Place, Place, String, Vec<String>)>,
     autosave_at: Option<u64>,
@@ -518,6 +520,7 @@ impl Scrawl {
             line_starts: vec![0],
             pending: None,
             copied: None,
+            pasting: false,
             context: None,
             autosave_at: None,
             autosaved: false,
@@ -1003,9 +1006,12 @@ impl Scrawl {
     }
     fn replace_text(&mut self, from: Place, to: Place, text: &str) -> Selection {
         // What Scrawl itself copied goes back with its formatting.
+        // Typing one character that happens to be what was copied isn't a paste, hence the length, unless Paste
+        // was chosen.
+        let pasting = core::mem::take(&mut self.pasting);
         if let Some((plain, markdown)) = &self.copied
             && text == plain
-            && text.len() > 1
+            && (text.len() > 1 || pasting)
         {
             let markdown = markdown.clone();
             return self.model.paste_markdown(from, to, &markdown);
@@ -1379,6 +1385,7 @@ impl Scrawl {
             }
             COPY => self.copy(ui),
             PASTE => {
+                self.pasting = !self.in_pane;
                 let target = if self.in_pane { self.pane } else { self.page };
                 ui.update(target, |editor, cx| editor.paste(cx));
             }
