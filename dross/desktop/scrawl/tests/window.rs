@@ -1924,3 +1924,44 @@ fn shift_and_a_click_extend_the_selection() {
     world.click(cx, cy);
     assert_eq!(selection(&world), (place(1, 5), place(1, 5)));
 }
+/// Lets time pass in steps of 50 ms, as it does for a held mouse button.
+fn hold(world: &mut World, steps: u32) {
+    for _ in 0..steps {
+        world.after(50_000_000);
+    }
+}
+
+#[test]
+fn a_selection_dragged_past_the_page_keeps_scrolling() {
+    let mut world = World::new();
+    let text: String = (0..60).map(|i| format!("line {i} with some words\n\n")).collect();
+    world.open("a.md", &text);
+    let (x, y) = caret_at(&mut world, 0, 2);
+    world.press(Key::Home, Mods::CTRL);
+    pointer(&mut world, x, y, true);
+    pointer(&mut world, x, 640, true);
+    world.settle();
+    let first = selection(&world).1.block;
+    hold(&mut world, 10);
+    let later = selection(&world).1.block;
+    assert!(later > first + 5, "{first} then {later}");
+    assert_eq!(selection(&world).0, place(0, 2));
+    let page = world.ui.find(Role::TextField, "Page").unwrap().rect;
+    assert!(page.y < 0, "scrolled: {page:?}");
+    // Back inside, it stops; so does letting go.
+    pointer(&mut world, x, 300, true);
+    world.settle();
+    let inside = selection(&world).1.block;
+    hold(&mut world, 10);
+    assert_eq!(selection(&world).1.block, inside);
+    // Above the page, it goes back up.
+    pointer(&mut world, x, 40, true);
+    world.settle();
+    hold(&mut world, 6);
+    assert!(selection(&world).1.block < inside);
+    pointer(&mut world, x, 40, false);
+    world.settle();
+    let done = selection(&world);
+    hold(&mut world, 10);
+    assert_eq!(selection(&world), done);
+}

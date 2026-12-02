@@ -19,6 +19,8 @@ use oscar_text::{Align, Bounds, Caret, Family, RichLayout, Span, Style, TextLayo
 mod input;
 const PAD: u32 = 6;
 const BLINK: u64 = 530_000_000;
+/// How often a selection being dragged past the view scrolls on by itself.
+const DRAG_SCROLL: u64 = 50_000_000;
 /// How many times it turns on or off before staying on, about ten seconds with nothing happening, as
 /// on other desktops. A window left alone with a caret in it then does no work.
 const BLINKS: u32 = 19;
@@ -220,6 +222,8 @@ pub struct RichEditor {
     /// How many more times it turns on or off.
     blinks: u32,
     selecting: bool,
+    /// While selecting with the pointer outside the view: its x, and whether it's below.
+    drag_scroll: Option<(i32, bool)>,
     /// The pointer is beside the sheet of paper, with no text there.
     off_sheet: bool,
     scale: Scale,
@@ -251,6 +255,7 @@ impl RichEditor {
             caret_on: true,
             blinks: BLINKS,
             selecting: false,
+            drag_scroll: None,
             off_sheet: false,
             scale: Scale::ONE,
             highlight: None,
@@ -1217,9 +1222,19 @@ impl Widget for RichEditor {
                 if place != self.focus {
                     self.go(cx, place, upstream, true);
                 }
+                // Held past the top or bottom of the view, the selection goes on scrolling that way.
+                let outside = cx.view_rect().and_then(|view| {
+                    (y < view.y).then_some(false).or((y >= view.y + view.h as i32).then_some(true))
+                });
+                self.drag_scroll = outside.map(|below| (x, below));
+                if self.drag_scroll.is_some() {
+                    // After `go`, whose blink timer this replaces until the drag ends.
+                    cx.set_timer(DRAG_SCROLL);
+                }
                 Handled::Yes
             }
             InputEvent::PointerUp { .. } | InputEvent::PointerCancel => {
+                self.drag_scroll = None;
                 self.selecting = false;
                 cx.release_pointer();
                 Handled::Yes
@@ -1288,6 +1303,13 @@ impl Widget for RichEditor {
         true
     }
     fn timer(&mut self, cx: &mut Cx) {
+        if let (true, Some((x, below))) = (self.selecting, self.drag_scroll) {
+            // A line further that way, at the pointer's column, which scrolls it into view.
+            self.goal = Some(cx.scale().physical_signed(x));
+            self.vertical(cx, below, true);
+            cx.set_timer(DRAG_SCROLL);
+            return;
+        }
         if cx.is_focused() && cx.window_focused() {
             self.blinks = self.blinks.saturating_sub(1);
             self.caret_on = self.blinks == 0 || !self.caret_on;
