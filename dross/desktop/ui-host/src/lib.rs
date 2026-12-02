@@ -33,7 +33,7 @@ use winit::{
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::ModifiersState,
     platform::pump_events::EventLoopExtPumpEvents,
-    window::{CursorIcon, Window, WindowAttributes, WindowId},
+    window::{CursorIcon, Window, WindowAttributes, WindowButtons, WindowId},
 };
 
 /// The toolkit's scale for an OS scale factor (1.25 for 125%).
@@ -214,6 +214,16 @@ impl Win {
                 if size.width > 0 && size.height > 0 {
                     self.push(BackendEvent::Resize { width: size.width, height: size.height });
                 }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, mut inner_size_writer } => {
+                // The window keeps its logical size at the new scale, as the OS's own windows do.
+                let scale = toolkit_scale(scale_factor);
+                let now = self.window.inner_size();
+                let width = scale.physical(self.scale.logical(now.width)).max(1);
+                let height = scale.physical(self.scale.logical(now.height)).max(1);
+                let _ = inner_size_writer.request_inner_size(PhysicalSize::new(width, height));
+                self.scale = scale;
+                self.push(BackendEvent::Rescale { scale, width, height });
             }
             WindowEvent::CloseRequested => self.push(BackendEvent::CloseRequested),
             WindowEvent::Focused(focused) => self.push(BackendEvent::Focus(focused)),
@@ -456,9 +466,10 @@ pub struct HostWindow {
 }
 
 impl HostWindow {
-    /// The toolkit's scale for this window, for `UiOptions::scale`.
+    /// The toolkit's scale for this window, for `UiOptions::scale`. It changes when the window moves to a screen of
+    /// another density or the user changes the display's scale, which the toolkit hears as `BackendEvent::Rescale`.
     pub fn scale(&self) -> Scale {
-        self.scale
+        self.with(|win| win.scale).unwrap_or(self.scale)
     }
 
     pub fn waker(&self) -> Waker {
@@ -588,10 +599,12 @@ impl Backend for HostWindow {
     fn open_child(&self, width: u32, height: u32, title: &str, relation: Relation) -> Result<(Self, u32, u32), BackendError> {
         let parent = self.window();
         let size = PhysicalSize::new(width, height);
+        // A tool window is a fixed size and comes and goes with its parent: no minimizing or maximizing it.
         let mut attributes = Window::default_attributes()
             .with_title(title)
             .with_inner_size(size)
             .with_resizable(false)
+            .with_enabled_buttons(WindowButtons::CLOSE)
             .with_visible(false);
         if let Some(at) = place(&parent, size, relation) {
             attributes = attributes.with_position(at);
