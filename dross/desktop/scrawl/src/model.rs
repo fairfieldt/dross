@@ -706,22 +706,6 @@ impl Model {
         self.commit(next, before, before, false);
         self.selection_at(landed)
     }
-    /// A line break and then text, at the end of a paragraph: Shift+Enter there waits for what's typed after it.
-    pub fn line_break_then(&mut self, at: Place, text: &str, style: Option<Style>) -> Selection {
-        let Some(block) = self.doc.blocks.get(at.block).filter(|b| b.is_inline()).cloned() else {
-            return self.replace(at, at, text, style);
-        };
-        let style = style.unwrap_or_else(|| style_at(&block, at.byte));
-        let (mut runs, right) = split_runs(&block.runs, at.byte);
-        runs.push(Run { text: String::from("\n"), style: Style::default(), kind: RunKind::Hard, source: 0..0 });
-        runs.push(new_run(text, style));
-        runs.extend(right);
-        let edit = self.rewrite_checked(at.block, runs);
-        let next = applied(&self.source, vec![edit]);
-        let after = caret(at.block, at.byte + 1 + text.len());
-        self.commit(next, (at, at), after, false);
-        after
-    }
     /// Whether a place has only unstyled text around it, so that bytes can go there as they are.
     fn at_plain_boundary(&self, block: &Block, byte: usize) -> bool {
         let (left, right) = split_runs(&block.runs, byte);

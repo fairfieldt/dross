@@ -191,23 +191,14 @@ fn formatting_carries_on_after_enter() {
 }
 
 #[test]
-fn a_line_break_at_the_end_of_a_paragraph_waits_for_what_follows() {
+fn a_line_break_at_the_end_of_a_paragraph_keeps_what_follows_on_the_new_line() {
     let mut world = World::new();
     world.type_text("one");
     world.press(Key::Enter, Mods::SHIFT);
-    // Markdown has no line break with nothing after it, so the file doesn't change yet.
-    assert_eq!(world.app.text(), "one");
     world.type_text("two");
     assert_eq!(world.app.text(), "one\\\ntwo");
     assert_eq!(page(&mut world), "one\ntwo");
     assert_eq!(selection(&world), (place(0, 7), place(0, 7)));
-    // Moving away first forgets it.
-    let mut world = World::new();
-    world.type_text("one two");
-    world.press(Key::Enter, Mods::SHIFT);
-    world.press(Key::Home, 0);
-    world.type_text("X");
-    assert_eq!(world.app.text(), "Xone two");
 }
 
 #[test]

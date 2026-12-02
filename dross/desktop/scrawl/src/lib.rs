@@ -265,9 +265,6 @@ pub struct Scrawl {
     copied: Option<(String, String)>,
     /// Paste was chosen, and what it brings hasn't arrived yet: an edit then is the paste, not typing.
     pasting: bool,
-    /// Shift+Enter at the end of a paragraph, waiting for what's typed on the new line: Markdown has no line break
-    /// with nothing after it.
-    line_break: bool,
     /// The misspelled word a context menu is about, and what it offered.
     context: Option<(Place, Place, String, Vec<String>)>,
     autosave_at: Option<u64>,
@@ -524,7 +521,6 @@ impl Scrawl {
             pending: None,
             copied: None,
             pasting: false,
-            line_break: false,
             context: None,
             autosave_at: None,
             autosaved: false,
@@ -1003,14 +999,6 @@ impl Scrawl {
                 RichEdit::Break { from, to, hard } => {
                     // What's typed on the new line looks like what was typed before it, as in any word processor.
                     let style = self.pending.take().unwrap_or_else(|| self.model.style_of(from));
-                    let at_end = self.model.doc().blocks.get(from.block).is_some_and(|b| b.is_inline() && to.block == from.block && to.byte == b.len());
-                    if hard && at_end {
-                        self.line_break = true;
-                        self.pending = (style != Style::default()).then_some(style);
-                        self.sync_status(ui);
-                        continue;
-                    }
-                    self.line_break = false;
                     let selection = self.model.break_at(from, to, hard);
                     let empty = self.model.doc().blocks.get(selection.1.block).is_some_and(|b| b.len() == 0);
                     if (empty || hard) && style != Style::default() {
@@ -1027,10 +1015,6 @@ impl Scrawl {
         // Typing one character that happens to be what was copied isn't a paste, hence the length, unless Paste
         // was chosen.
         let pasting = core::mem::take(&mut self.pasting);
-        if core::mem::take(&mut self.line_break) && from == to && !text.is_empty() && !text.contains('\n') {
-            let style = self.pending.take();
-            return self.model.line_break_then(from, text, style);
-        }
         if let Some((plain, markdown)) = &self.copied
             && text == plain
             && (text.len() > 1 || pasting)
@@ -1557,7 +1541,6 @@ impl Scrawl {
             Event::Selected(id) if id == self.page => {
                 self.in_pane = false;
                 self.pending = None;
-                self.line_break = false;
                 self.sync_selection(ui);
                 self.sync_status(ui);
             }
