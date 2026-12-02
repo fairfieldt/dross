@@ -51,7 +51,7 @@ winvm_host_ps() {
 # Current IPv4 address of the guest (Default Switch hands out new ones).
 winvm_ip() {
     local ip
-    ip=$(winvm_host_ps host-ip.ps1 | tr -d '\r')
+    ip=$(winvm_host_ps host-ip.ps1 | LC_ALL=C tr -d '\r')
     [ -n "$ip" ] || winvm_die "no IPv4 address for $WINVM_NAME on $WINVM_HOST (is it running?)"
     echo "$ip"
 }

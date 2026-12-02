@@ -638,6 +638,26 @@ impl Builder<'_> {
         if core::mem::take(&mut self.after_picture) && block.runs.is_empty() {
             return;
         }
+        // A line break at the very end, as Shift-Enter there writes, is a backslash the paragraph
+        // ends on. It's still the break, with an empty line after it to type in.
+        if block.kind == Kind::Paragraph
+            && let Some(last) = block.runs.last_mut()
+            && last.kind == RunKind::Text
+            && last.text.ends_with('\\')
+            && !last.text.ends_with("\\\\")
+            && self.source.as_bytes().get(last.source.end) == Some(&b'\n')
+            && self.source.as_bytes().get(last.source.end.wrapping_sub(1)) == Some(&b'\\')
+        {
+            let at = last.source.end - 1;
+            last.text.pop();
+            last.source.end = at;
+            let style = last.style.clone();
+            if last.text.is_empty() {
+                block.runs.pop();
+            }
+            block.runs.push(Run { text: String::from("\n"), style, kind: RunKind::Hard, source: at..at + 2 });
+            block.inline.end = at + 2;
+        }
         if matches!(block.kind, Kind::Paragraph | Kind::Heading(_)) {
             apply_spans(&mut block.runs, self.source);
             // What ends a line isn't shown, but typing a space must still move the caret.
@@ -766,7 +786,20 @@ impl Builder<'_> {
                     HeadingLevel::H5 => 5,
                     HeadingLevel::H6 => 6,
                 };
-                self.begin(Kind::Heading(level), range);
+                self.begin(Kind::Heading(level), range.clone());
+                // Typing in an empty heading goes after its marks, not before them: "# " is a heading,
+                // "Title# " isn't.
+                let line = &self.source[range.clone()];
+                let indent = line.len() - line.trim_start_matches(' ').len();
+                let marks = line[indent..].len() - line[indent..].trim_start_matches('#').len();
+                if marks > 0 {
+                    let rest = &line[indent + marks..];
+                    let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+                    let at = range.start + indent + marks + spaces;
+                    if let Some(block) = &mut self.current {
+                        block.inline = at..at;
+                    }
+                }
             }
             Tag::BlockQuote(_) => {
                 self.finish();
@@ -951,6 +984,22 @@ impl Builder<'_> {
                         let mut block = empty(at);
                         block.source = range.start..at;
                         blocks.push(block);
+                    } else if let Some(last) = blocks.last() {
+                        // Enter at the end of a footnote writes a blank line and an indented empty
+                        // one: a paragraph of the footnote, empty so far, to type in.
+                        let end = last.source.end.max(last.inline.end);
+                        let rest = &self.source[end..];
+                        if let Some(line) = rest.strip_prefix("\n\n") {
+                            let width = line.find('\n').unwrap_or(line.len());
+                            let indent = line[..width].len() - line[..width].trim_start_matches(' ').len();
+                            if indent >= 4 && indent == width {
+                                let at = end + 2 + indent;
+                                let mut block = empty(at);
+                                block.source = end + 2..at;
+                                block.quote = last.quote;
+                                blocks.push(block);
+                            }
+                        }
                     }
                     self.footnotes.push((label, blocks));
                 }
@@ -980,23 +1029,57 @@ fn empty(at: usize) -> Block {
     }
 }
 
+/// An empty paragraph on a line of its own, inside quotes if the line starts with them: typing goes
+/// after the "> ", where it stays in the quote.
+fn quoted_empty(source: &str, at: usize) -> Block {
+    let line_end = source[at..].find('\n').map_or(source.len(), |n| at + n);
+    let line = &source[at..line_end];
+    let mut quote = 0;
+    let mut inside = 0;
+    let bytes = line.as_bytes();
+    loop {
+        let mut next = inside;
+        while next < bytes.len() && next - inside < 3 && bytes[next] == b' ' {
+            next += 1;
+        }
+        if bytes.get(next) != Some(&b'>') {
+            break;
+        }
+        next += 1;
+        if bytes.get(next) == Some(&b' ') {
+            next += 1;
+        }
+        quote += 1;
+        inside = next;
+    }
+    let mut block = empty(at);
+    if quote > 0 && line[inside..].trim().is_empty() {
+        block.quote = quote;
+        block.source = at..line_end;
+        block.inline = at + inside..at + inside;
+    }
+    block
+}
+
 /// Markdown has no empty paragraphs, but pressing Enter twice means one. Every second blank line
 /// counts as one. `first` is true before anything else in the file, and `last` after everything.
-fn gap_blocks(source: &str, gap: Range<usize>, first: bool, last: bool, out: &mut Vec<Block>) {
+/// `last` is also true before a div's closing fence, whose own line ends the gap; `file_end` only at
+/// the end of the file, where a final newline or nothing at all leaves room for one more.
+fn gap_blocks(source: &str, gap: Range<usize>, first: bool, last: bool, file_end: bool, out: &mut Vec<Block>) {
     let mut starts = Vec::new();
     let mut at = gap.start;
     while at < gap.end {
         starts.push(at);
         at = source[at..gap.end].find('\n').map_or(gap.end, |n| at + n + 1);
     }
-    if last && (source.is_empty() || source.ends_with('\n') || starts.is_empty()) {
+    if file_end && (source.is_empty() || source.ends_with('\n') || starts.is_empty()) {
         starts.push(source.len());
     }
     let count = starts.len();
     for (index, start) in starts.iter().enumerate() {
         let chosen = if first { index % 2 == 0 } else { index % 2 == 1 };
         if chosen && (last || index + 1 < count) {
-            out.push(empty(*start));
+            out.push(quoted_empty(source, *start));
         }
     }
 }
@@ -1105,6 +1188,11 @@ pub fn parse(source: &str) -> Doc {
         covered.extend(div.close.clone());
     }
     covered.sort_by_key(|r| r.start);
+    // Inside a div, the blank lines after its opening fence count as at the start of a file, and
+    // those before its closing fence as at the end: aligning an empty line, or Enter at the end of
+    // a div's last paragraph, makes an empty paragraph there to type in.
+    let opens: Vec<usize> = divs.iter().map(|d| d.open.end).collect();
+    let closes: Vec<usize> = divs.iter().filter_map(|d| d.close.as_ref().map(|c| c.start)).collect();
     let mut blocks: Vec<Block> = Vec::with_capacity(body.len());
     let mut body = body.into_iter().peekable();
     let mut at = 0;
@@ -1113,7 +1201,9 @@ pub fn parse(source: &str) -> Doc {
         // A stretch inside the last one, such as a block in a list item, has no gap before it.
         if range.start > at {
             let gap = skip_newline(source, at, range.start);
-            gap_blocks(source, gap, first, false, &mut blocks);
+            let after_open = opens.contains(&at);
+            let before_close = closes.contains(&range.start);
+            gap_blocks(source, gap, first || after_open, before_close, false, &mut blocks);
         }
         at = at.max(range.end);
         first = false;
@@ -1123,7 +1213,7 @@ pub fn parse(source: &str) -> Doc {
     }
     blocks.extend(body);
     let gap = skip_newline(source, at, source.len());
-    gap_blocks(source, gap, first, true, &mut blocks);
+    gap_blocks(source, gap, first, true, true, &mut blocks);
     if blocks.is_empty() {
         blocks.push(empty(source.len()));
     }
