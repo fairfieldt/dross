@@ -959,6 +959,16 @@ impl Slot {
     }
 }
 impl Widget for RichEditor {
+    fn rescale(&mut self, _cx: &mut Cx) {
+        for slot in &mut self.slots {
+            slot.layout = None;
+            slot.marker = None;
+            slot.name = None;
+            slot.image = None;
+            slot.laid = u32::MAX;
+        }
+        self.goal = None;
+    }
     fn edit_text_input(
         &mut self,
         cx: &mut Cx,

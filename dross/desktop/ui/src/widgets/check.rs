@@ -57,6 +57,11 @@ impl Words {
         self.layout = Some(text.layout(&self.shown, &style, width));
         self.width = width;
     }
+    /// Shaped again at the next layout.
+    fn forget(&mut self) {
+        self.layout = None;
+        self.width = None;
+    }
     fn height(&self, scale: Scale) -> u32 {
         self.layout.as_ref().map_or(0, |l| scale.logical(l.height()))
     }
@@ -188,6 +193,12 @@ impl Checkbox {
     }
 }
 impl Widget for Checkbox {
+    fn rescale(&mut self, _cx: &mut Cx) {
+        self.label.forget();
+        if let Some(detail) = &mut self.detail {
+            detail.forget();
+        }
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         self.rtl = cx.direction() == Dir::Rtl;
         self.lay_out(cx, proposal.width);
@@ -438,6 +449,11 @@ impl RadioGroup {
     }
 }
 impl Widget for RadioGroup {
+    fn rescale(&mut self, _cx: &mut Cx) {
+        for words in self.options.iter_mut().chain(self.details.iter_mut().flatten()) {
+            words.forget();
+        }
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         self.rtl = cx.direction() == Dir::Rtl;
         if self.name.is_empty() {

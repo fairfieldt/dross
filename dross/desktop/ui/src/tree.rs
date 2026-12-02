@@ -180,6 +180,14 @@ impl Tree {
         }
     }
 
+    /// Forgets every measurement, so the next layout visits every control, as after the scale changes.
+    pub fn forget_measures(&mut self) {
+        for node in &mut self.nodes {
+            node.measures = [None, None];
+            node.needs_arrange = true;
+        }
+    }
+
     /// Forgets measurements from here to the root, so the next layout visits this path.
     pub fn invalidate(&mut self, mut index: u32) {
         loop {

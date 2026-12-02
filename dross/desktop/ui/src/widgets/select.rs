@@ -148,6 +148,10 @@ impl Select {
     }
 }
 impl Widget for Select {
+    fn rescale(&mut self, _cx: &mut Cx) {
+        self.laid_out = false;
+        self.cut = None;
+    }
     fn measure(&mut self, cx: &mut Cx, _proposal: Proposal) -> Size {
         if let (Some(tip), true) = (&self.tip, self.tip_words.is_empty()) {
             self.tip_words = tip.words(cx);

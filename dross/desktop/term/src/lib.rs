@@ -251,6 +251,16 @@ impl Default for TerminalView {
     }
 }
 impl Widget for TerminalView {
+    fn rescale(&mut self, cx: &mut Cx) {
+        // Every glyph is shaped again at the new size, and everything shown repaints.
+        self.glyphs.clear();
+        self.reach = Reach::default();
+        let shown: Vec<char> = self.shown.cells.iter().map(|cell| cell.ch).collect();
+        for ch in shown {
+            self.shape(cx, ch);
+        }
+        cx.repaint();
+    }
     fn edit_text_input(
         &mut self,
         cx: &mut Cx,

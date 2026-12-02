@@ -114,6 +114,9 @@ fn changed(cx: &mut Cx) {
     cx.emit(Event::Changed(id));
 }
 impl Widget for Screen {
+    fn rescale(&mut self, cx: &mut Cx) {
+        self.view.rescale(cx);
+    }
     fn text_snapshot(&self) -> Option<oscar_desktop::input::TextState> {
         self.view.text_snapshot()
     }

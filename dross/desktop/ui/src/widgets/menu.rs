@@ -296,6 +296,11 @@ impl Default for MenuBar {
     }
 }
 impl Widget for MenuBar {
+    fn rescale(&mut self, _cx: &mut Cx) {
+        for title in &mut self.titles {
+            title.layout = None;
+        }
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         let size = cx.theme().text_size;
         let mut height = 0;

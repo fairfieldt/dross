@@ -1142,6 +1142,19 @@ fn select_row(row: &mut Row, selection: Option<(VisualKind, Pos, Pos, bool)>, ta
 }
 
 impl Widget for CodeEditor {
+    fn rescale(&mut self, cx: &mut Cx) {
+        // The painter measures again at the new scale, and every row is made again at the program's next sync.
+        self.stale = true;
+        for row in &mut self.rows {
+            row.stale = true;
+        }
+        self.caret = None;
+        self.left = self.scale.rescale(self.left, cx.scale());
+        self.scale = cx.scale();
+        self.resized = true;
+        let id = cx.id();
+        cx.emit(Event::Changed(id));
+    }
     fn text_snapshot(&self) -> Option<oscar_ui::input::TextState> {
         let caret = self.caret_rect(Scale::ONE);
         Some(oscar_ui::input::TextState {
@@ -1352,6 +1365,13 @@ impl Default for Ruler {
 }
 
 impl Widget for Ruler {
+    fn rescale(&mut self, cx: &mut Cx) {
+        let scale = cx.scale();
+        self.painter.measure(cx.text_system(), scale);
+        let cells = self.cells.saturating_sub(self.text.len());
+        self.painter.prepare(cx.text_system(), scale, self.text.as_bytes(), cells);
+        cx.repaint();
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         let scale = cx.scale();
         self.painter.measure(cx.text_system(), scale);

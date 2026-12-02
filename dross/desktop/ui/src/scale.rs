@@ -146,6 +146,11 @@ impl Scale {
     pub fn logical_toward_zero(self, physical: i32) -> i32 {
         clamp_i32(physical as i64 * SCALE_UNIT as i64 / self.0 as i64)
     }
+    /// A physical distance at this scale, as at another: the nearest. Going up a scale and back gives what it was.
+    pub fn rescale(self, physical: i32, to: Scale) -> i32 {
+        let scaled = physical as i64 * to.0 as i64 * 2 + self.0 as i64;
+        clamp_i32(scaled.div_euclid(self.0 as i64 * 2))
+    }
     /// A font size in physical pixels for one in logical pixels: the nearest whole size.
     pub fn text_size(self, logical: u32) -> u32 {
         clamp_u32((logical as u64 * self.0 as u64 + (SCALE_UNIT / 2) as u64) / SCALE_UNIT as u64)
@@ -156,7 +161,9 @@ impl Scale {
         if self.is_whole() {
             physical / self.whole_part()
         } else {
-            self.logical(physical)
+            // The least whose last edge lands at or past the window's: `position(l) >= p` while `l * n >= 120 p - 60`.
+            let least = (physical as u64 * SCALE_UNIT as u64).saturating_sub((SCALE_UNIT / 2) as u64);
+            clamp_u32(least.div_ceil(self.0 as u64))
         }
     }
     /// A size in physical pixels, as a window's, for a logical one: the nearest.
@@ -243,6 +250,32 @@ mod tests {
                 assert!(s.physical(s.logical(p)) >= p, "scale {n}: {p} doesn't fit");
             }
         }
+    }
+
+    #[test]
+    fn a_window_covers_its_pixels_and_keeps_its_logical_size() {
+        for n in FRACTIONS {
+            let s = Scale::from_120ths(n);
+            for p in 1..300u32 {
+                let l = s.window(p);
+                assert!(s.position(l as i32) >= p as i32, "scale {n}: {p} isn't covered by {l}");
+                assert!(s.position(l as i32 - 1) < p as i32, "scale {n}: {l} is more than covers {p}");
+            }
+            for l in 1..200u32 {
+                assert_eq!(s.window(s.size(l)), l, "scale {n}: {l} logical pixels");
+            }
+        }
+    }
+
+    #[test]
+    fn a_distance_comes_back_from_a_larger_scale() {
+        for n in FRACTIONS {
+            let (one, other) = (Scale::ONE, Scale::from_120ths(n));
+            for p in -100..100 {
+                assert_eq!(other.rescale(one.rescale(p, other), one), p, "scale {n}, {p}");
+            }
+        }
+        assert_eq!(Scale::ONE.rescale(10, Scale::whole(2)), 20);
     }
 
     #[test]

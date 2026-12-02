@@ -431,6 +431,10 @@ impl<B: Backend> Ui<B> {
     pub fn scale(&self) -> Scale {
         self.shared.scale
     }
+    /// The window's size in logical pixels.
+    pub fn logical_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
 
     /// Whether a control has the focus, even if the window doesn't.
     pub(crate) fn has_focus(&self) -> bool {
@@ -999,6 +1003,11 @@ impl<B: Backend> Ui<B> {
                 }
                 BackendEvent::CloseRequested => self.shared.events.push_back(Event::CloseRequested),
                 BackendEvent::Resize { width, height } => self.resize(width, height)?,
+                BackendEvent::Rescale {
+                    scale,
+                    width,
+                    height,
+                } => self.set_scale(scale, width, height)?,
                 BackendEvent::Clipboard => self.paste_arrived(),
                 BackendEvent::PopupPlaced { placed, room } => self.popup_placed(placed, room),
                 BackendEvent::PopupRefused => self.popup_refused(),
@@ -1295,6 +1304,42 @@ impl<B: Backend> Ui<B> {
             self.send_title()?;
         }
         Ok(())
+    }
+
+    /// Puts the window at another scale, with this size in physical pixels, as when it moves to a screen of another
+    /// density or the user changes the display's scale. A backend says so with `BackendEvent::Rescale`, which comes here.
+    /// Everything is shaped, laid out and painted again at the new scale, so the window looks as one opened at it would;
+    /// what the user made, such as text, a selection or how far a view is scrolled, stays. An open popup or tooltip
+    /// closes, and what's being composed is kept as typed. The program hears `Event::Resized` with the logical size.
+    pub fn set_scale(&mut self, scale: Scale, width: u32, height: u32) -> Result<(), BackendError> {
+        if scale == self.shared.scale {
+            return self.resize(width, height);
+        }
+        self.close_overlay();
+        self.tip = None;
+        self.tip_at = None;
+        self.shared.scale = scale;
+        for index in 0..self.tree.nodes.len() {
+            if !self.tree.nodes[index].live {
+                continue;
+            }
+            let Some(mut widget) = self.tree.nodes[index].widget.take() else {
+                continue;
+            };
+            let mut cx = Cx {
+                tree: &mut self.tree,
+                shared: &mut self.shared,
+                node: index as u32,
+            };
+            widget.rescale(&mut cx);
+            self.tree.nodes[index].widget = Some(widget);
+        }
+        // The input method hears about the caret again, at its new place.
+        self.edit_state = None;
+        self.text_state = TextState::default();
+        // Every control gets measured again, at the new scale, not from what was measured at the old.
+        self.tree.forget_measures();
+        self.resize(width, height)
     }
 
     /// Lets the user resize the window, down to this logical size. Fixed until a program says this.

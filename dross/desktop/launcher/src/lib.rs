@@ -505,6 +505,12 @@ impl Results {
     }
 }
 impl Widget for Results {
+    fn rescale(&mut self, cx: &mut Cx) {
+        let (names, highlighted) = (core::mem::take(&mut self.names), self.highlighted);
+        let matching: Vec<usize> = self.rows.iter().map(|row| row.index).collect();
+        self.show(cx, &names, &matching);
+        self.highlighted = highlighted;
+    }
     fn measure(&mut self, _cx: &mut Cx, proposal: Proposal) -> Size {
         Size {
             width: proposal.width.unwrap_or(0),

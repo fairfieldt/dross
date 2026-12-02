@@ -153,6 +153,9 @@ impl NumberField {
     }
 }
 impl Widget for NumberField {
+    fn rescale(&mut self, cx: &mut Cx) {
+        self.field.rescale(cx);
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         self.prepare(cx);
         self.field.measure(cx, proposal)

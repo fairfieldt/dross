@@ -129,6 +129,10 @@ impl TileBoard {
     }
 }
 impl Widget for TileBoard {
+    fn rescale(&mut self, _cx: &mut Cx) {
+        self.column_labels.clear();
+        self.row_labels.clear();
+    }
     fn measure(&mut self, cx: &mut Cx, p: Proposal) -> Size {
         if let Some((columns, rows)) = &self.axes {
             if self.column_labels.is_empty() {
