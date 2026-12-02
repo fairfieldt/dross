@@ -1,0 +1,19 @@
+[package]
+name = "oscar-scrawl-host"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Scrawl, the word processor whose files are Markdown, on Windows, macOS and Linux"
+
+[[bin]]
+name = "scrawl"
+path = "src/main.rs"
+
+[dependencies]
+oscar-scrawl = { path = "../scrawl" }
+oscar-ui = { path = "../ui" }
+oscar-ui-host = { path = "../ui-host" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+sys-locale = "0.3"
+dirs = "6"
