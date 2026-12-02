@@ -450,8 +450,7 @@ impl Model {
                 }
                 edits.push((start..stop, String::new()));
             } else {
-                for part in index..=to.block.min(end - 1) {
-                    let block = &blocks[part];
+                for (part, block) in blocks.iter().enumerate().take(to.block.min(end - 1) + 1).skip(index) {
                     let cut = if part == to.block { to.byte } else { block.len() };
                     let (_, right) = split_runs(&block.runs, cut);
                     edits.push(self.rewrite_checked(part, right));
