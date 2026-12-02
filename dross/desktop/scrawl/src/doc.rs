@@ -1409,29 +1409,41 @@ fn attributes_of(style: &Style, spans_only: bool) -> String {
 /// Runs as Markdown. With `spans_only`, emphasis is written as span attributes too, for the odd case
 /// where CommonMark's rules about what may touch a `*` would turn it into plain asterisks.
 pub fn write(runs: &[Run], single_line: bool, spans_only: bool) -> String {
+    write_spanning(runs, single_line, &|_| spans_only)
+}
+
+/// As `write`, with emphasis written as span attributes only for the runs `span` picks, by their index: the rest
+/// keep `*` and `~~`, which every Markdown reader understands.
+pub fn write_spanning(runs: &[Run], single_line: bool, span: &dyn Fn(usize) -> bool) -> String {
     let mut out = String::new();
+    // Every run handed to these closures is an element of `runs`.
+    let index = |run: &Run| (core::ptr::from_ref(run) as usize - runs.as_ptr() as usize) / core::mem::size_of::<Run>();
+    let spanned = |run: &Run| {
+        let style = &run.style;
+        span(index(run)) && (style.bold || style.italic || style.strike)
+    };
     let key = |run: &Run| {
         let (a, b, c, d) = run.style.span_key();
-        let extra = if spans_only {
-            (run.style.bold, run.style.italic, run.style.strike)
+        let extra = if spanned(run) {
+            (true, run.style.bold, run.style.italic, run.style.strike)
         } else {
-            (false, false, false)
+            (false, false, false, false)
         };
         (a, b.clone(), c, d.to_vec(), extra)
     };
     let groups = stretches(runs, key);
-    for (index, group) in groups.iter().enumerate() {
-        let next = groups.get(index + 1).and_then(|g| first_char(g));
+    for (at, group) in groups.iter().enumerate() {
+        let next = groups.get(at + 1).and_then(|g| first_char(g));
         let style = &group[0].style;
-        let spanned = style.has_span() || (spans_only && (style.bold || style.italic || style.strike));
-        if spanned {
+        let as_span = spanned(&group[0]);
+        if style.has_span() || as_span {
             out.push('[');
-            write_link(group, Some(']'), single_line, spans_only, &mut out);
+            write_link(group, Some(']'), single_line, as_span, &mut out);
             out.push_str("]{");
-            out.push_str(&attributes_of(style, spans_only));
+            out.push_str(&attributes_of(style, as_span));
             out.push('}');
         } else {
-            write_link(group, next, single_line, spans_only, &mut out);
+            write_link(group, next, single_line, false, &mut out);
         }
     }
     out

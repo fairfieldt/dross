@@ -208,17 +208,35 @@ impl Model {
         let runs = normalized(runs);
         ((target.inline.clone(), write(&runs, single_line, false)), runs)
     }
-    /// As `rewrite`, trying the plainer spelling of emphasis if CommonMark misreads the usual one.
+    /// As `rewrite`, giving emphasis the span spelling where CommonMark misreads the usual one: only on the runs
+    /// that need it, so that the rest of the paragraph keeps `**` and `*`, which every Markdown reader shows.
     fn rewrite_checked(&self, block: usize, runs: Vec<Run>) -> Edit {
         let (edit, runs) = self.rewrite(block, runs);
-        let expected: String = runs.iter().map(|r| r.text.as_str()).collect();
-        let next = applied(&self.source, vec![edit.clone()]);
-        let good = parse(&next);
-        let fine = good.blocks.get(block).is_some_and(|b| b.text() == expected && same_styles(&b.runs, &runs));
-        if fine {
+        let single_line = matches!(self.doc.blocks[block].kind, Kind::Heading(_));
+        let wrongness = |written: &str| -> usize {
+            let next = applied(&self.source, vec![(edit.0.clone(), String::from(written))]);
+            parse(&next).blocks.get(block).map_or(usize::MAX, |b| misread(&runs, &b.runs))
+        };
+        let mut best = (wrongness(&edit.1), edit.1.clone());
+        if best.0 == 0 {
             return edit;
         }
-        let single_line = matches!(self.doc.blocks[block].kind, Kind::Heading(_));
+        // Each emphasised run in turn takes the span spelling, kept if it reads better.
+        let mut spanned = vec![false; runs.len()];
+        let emphasised = runs.iter().enumerate().filter(|(_, r)| r.style.bold || r.style.italic || r.style.strike);
+        for (at, _) in emphasised.take(16) {
+            spanned[at] = true;
+            let written = doc::write_spanning(&runs, single_line, &|i| spanned[i]);
+            let wrong = wrongness(&written);
+            if wrong == 0 {
+                return (edit.0, written);
+            }
+            if wrong < best.0 {
+                best = (wrong, written);
+            } else {
+                spanned[at] = false;
+            }
+        }
         (edit.0, write(&runs, single_line, true))
     }
 
@@ -969,15 +987,20 @@ impl Model {
     }
 }
 
-/// Whether two sets of runs show the same text alike. A space between words can go either way.
-fn same_styles(a: &[Run], b: &[Run]) -> bool {
-    let visible = |runs: &[Run]| -> Vec<(char, Style)> {
+/// How far `parsed` is from showing `runs`: how many letters it shows in another style, or far more if it shows
+/// other text, such as asterisks that were meant as emphasis.
+fn misread(runs: &[Run], parsed: &[Run]) -> usize {
+    let letters = |runs: &[Run]| -> Vec<(char, Style)> {
         runs.iter()
             .flat_map(|run| run.text.chars().map(move |c| (c, run.style.clone())))
             .filter(|(c, _)| !c.is_whitespace())
             .collect()
     };
-    visible(a) == visible(b)
+    let (want, got) = (letters(runs), letters(parsed));
+    if want.len() != got.len() || want.iter().zip(&got).any(|(a, b)| a.0 != b.0) {
+        return 1000 + want.len().abs_diff(got.len());
+    }
+    want.iter().zip(&got).filter(|(a, b)| a.1 != b.1).count()
 }
 
 fn fence_open(alignment: Alignment) -> String {

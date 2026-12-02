@@ -244,3 +244,15 @@ fn a_word_typed_in_bold_undoes_at_once() {
     assert_eq!(world.app.text(), "hello **world** ");
     assert_eq!(selection(&world), (place(0, 12), place(0, 12)));
 }
+
+#[test]
+fn formatting_one_spot_leaves_the_rest_of_the_markdown_alone() {
+    let mut world = World::new();
+    world.open("a.md", "**Hello,** world!\n");
+    world.press(Key::End, 0);
+    world.press(Key::Left, Mods::SHIFT);
+    world.shortcut('i');
+    // CommonMark can't read *!* after a letter, so that one takes the span spelling; the bold keeps its **.
+    assert_eq!(world.app.text(), "**Hello,** world[!]{.italic}\n");
+    assert_eq!(runs(&world), "Paragraph:\"Hello,\"[B]+\" world\"+\"!\"[I]");
+}
