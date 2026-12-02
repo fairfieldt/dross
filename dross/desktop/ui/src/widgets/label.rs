@@ -1,4 +1,4 @@
-use crate::{Cx, Msg, PaintCx, Proposal, Role, Semantics, Size, Widget};
+use crate::{Cx, Msg, PaintCx, Proposal, Role, Scale, Semantics, Size, Widget};
 use alloc::string::String;
 use oscar_text::{Align as TextAlign, TextLayout, Truncate, clean};
 
@@ -194,8 +194,8 @@ impl Widget for Label {
             cx.text(layout, 0, 0, color);
         }
     }
-    fn baseline(&self, scale: u32) -> Option<i32> {
-        self.layout.as_ref().map(|l| l.baseline().div_euclid(scale as i32))
+    fn baseline(&self, scale: Scale) -> Option<i32> {
+        self.layout.as_ref().map(|l| scale.logical_floor(l.baseline()))
     }
     fn tooltip(&self) -> Option<&str> {
         (!self.tip_words.is_empty()).then_some(&self.tip_words)

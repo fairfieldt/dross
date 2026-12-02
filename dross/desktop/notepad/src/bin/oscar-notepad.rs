@@ -12,7 +12,7 @@ use oscar_intl::Intl;
 use oscar_notepad::{HEIGHT, Notepad, Request, WIDTH, m};
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{Ui, UiOptions};
+use oscar_ui::{Scale, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
 #[path = "../files.rs"]
@@ -51,7 +51,7 @@ fn main(bootstrap: Handle) -> i32 {
         UiOptions {
             width,
             height,
-            scale: 1,
+            scale: Scale::ONE,
             text,
             intl,
         },

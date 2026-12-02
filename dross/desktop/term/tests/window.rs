@@ -2,7 +2,7 @@ use oscar_desktop::protocol::{Input, Key, KeyState, Mods};
 use oscar_intl::Intl;
 use oscar_term::{Request, Tabs};
 use oscar_text::TextSystem;
-use oscar_ui::{Backend, BackendEvent, Event, Headless, Role, Ui, UiOptions};
+use oscar_ui::{Backend, BackendEvent, Event, Headless, Role, Scale, Ui, UiOptions};
 use std::{fs, path::Path};
 
 fn text() -> TextSystem {
@@ -22,7 +22,7 @@ fn opened() -> (Ui<Headless>, Tabs) {
     let options = UiOptions {
         width: 640,
         height: 400,
-        scale: 1,
+        scale: Scale::ONE,
         text: text(),
         intl: Intl::new(&["en"]),
     };
@@ -72,7 +72,7 @@ fn output_arriving_before_the_first_layout_is_kept() {
     let options = UiOptions {
         width: 640,
         height: 400,
-        scale: 1,
+        scale: Scale::ONE,
         text: text(),
         intl: Intl::new(&["en"]),
     };
@@ -310,7 +310,7 @@ fn paste_and_the_wheel_reach_the_terminal() {
     let options = UiOptions {
         width: 640,
         height: 400,
-        scale: 1,
+        scale: Scale::ONE,
         text: text(),
         intl: Intl::new(&["en"]),
     };

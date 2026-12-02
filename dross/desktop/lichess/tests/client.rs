@@ -5,7 +5,7 @@ use oscar_lichess::{
     game::Game,
     net::{Client, Command, News},
 };
-use oscar_ui::{Action, Event, Headless, Input, Role, Ui, UiOptions};
+use oscar_ui::{Action, Event, Headless, Input, Role, Scale, Ui, UiOptions};
 use serde_json::json;
 use std::{
     collections::VecDeque,
@@ -192,7 +192,7 @@ fn ui() -> Ui<Headless> {
         UiOptions {
             width: 720,
             height: 800,
-            scale: 1,
+            scale: Scale::ONE,
             text,
             intl: oscar_intl::Intl::new(&["en"]),
         },

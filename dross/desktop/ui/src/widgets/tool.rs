@@ -12,8 +12,10 @@ const SIZE: u32 = 22;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Icon(pub [u16; 16]);
 
-/// Draws an icon with its corner at a logical position, turned around if `mirrored`.
-pub(super) fn draw_icon(cx: &mut PaintCx, icon: &Icon, left: i32, top: i32, color: u32, mirrored: bool) {
+/// Draws an icon with its corner at a logical position, turned around if `mirrored`, within `room`, a logical
+/// rectangle: at a fractional scale it's drawn at a whole one, as [`PaintCx::art`] says.
+pub(super) fn draw_icon(cx: &mut PaintCx, icon: &Icon, left: i32, top: i32, room: Rect, color: u32, mirrored: bool) {
+    let art = cx.art(left, top, 16, 16, room);
     for (y, row) in icon.0.iter().enumerate() {
         let mut bits = if mirrored { row.reverse_bits() } else { *row };
         let mut x = 0;
@@ -22,7 +24,7 @@ pub(super) fn draw_icon(cx: &mut PaintCx, icon: &Icon, left: i32, top: i32, colo
             bits <<= skip;
             x += skip;
             let run = bits.leading_ones();
-            cx.fill(Rect::new(left + x, top + y as i32, run, 1), color);
+            cx.fill_art(art, Rect::new(x, y as i32, run, 1), color);
             bits = bits.checked_shl(run).unwrap_or(0);
             x += run as i32;
         }
@@ -105,7 +107,9 @@ impl Widget for ToolButton {
         let ink = cx.ink();
         let shift = i32::from(down);
         let (left, top) = ((w as i32 - 16) / 2 + shift, (h as i32 - 16) / 2 + shift);
-        draw_icon(cx, &self.icon, left, top, ink, self.mirrors && self.rtl);
+        // Pressed, the room moves with the icon, so that it's drawn the same size.
+        let room = Rect::new(1 + shift, 1 + shift, w.saturating_sub(2), h.saturating_sub(2));
+        draw_icon(cx, &self.icon, left, top, room, ink, self.mirrors && self.rtl);
     }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         let size = cx.size();
@@ -182,7 +186,11 @@ impl Widget for Separator {
     fn paint(&self, cx: &mut PaintCx) {
         let h = cx.height();
         let (shadow, light) = (cx.theme().shadow, cx.theme().light);
-        cx.fill(Rect::new(0, 0, 1, h), shadow);
-        cx.fill(Rect::new(1, 0, 1, h), light);
+        // Each side as wide as a line, whatever the scale.
+        let r = cx.physical_rect(Rect::new(0, 0, 2, h));
+        let line = cx.scale().line().min(r.w);
+        let side = |x: i32| oscar_text::Bounds { x, y: r.y, width: line, height: r.h };
+        cx.fill_physical(0, 0, side(r.x), shadow);
+        cx.fill_physical(0, 0, side(r.x + r.w as i32 - line as i32), light);
     }
 }

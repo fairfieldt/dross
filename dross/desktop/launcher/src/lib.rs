@@ -289,7 +289,8 @@ impl Widget for PowerIcon {
         Size { width: POWER_ICON, height: POWER_ICON }
     }
     fn paint(&self, cx: &mut PaintCx) {
-        let side = (POWER_ICON * cx.scale()) as usize;
+        let drawn = cx.physical_rect(Rect::new(0, 0, POWER_ICON, POWER_ICON));
+        let side = drawn.w.min(drawn.h) as usize;
         let mut disc = Vec::with_capacity(side * side);
         let mut mark = Vec::with_capacity(side * side);
         for y in 0..side {

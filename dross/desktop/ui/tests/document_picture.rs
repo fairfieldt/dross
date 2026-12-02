@@ -2,7 +2,7 @@
 //! laid out with; a program whose pictures are the content asks for more room.
 
 use oscar_ui::{
-    Headless, Intl, TextSystem, Ui, UiOptions,
+    Headless, Intl, Scale, TextSystem, Ui, UiOptions,
     widgets::{Block, Document, Picture, Scroll, Section},
 };
 use std::sync::Arc;
@@ -11,7 +11,7 @@ fn open(width: u32) -> Ui<Headless> {
     let mut text = TextSystem::new(1 << 20);
     let font = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../fonts/NotoSans-Regular.ttf")).unwrap();
     text.register(Box::leak(font.into_boxed_slice()));
-    Ui::open(Headless::default(), UiOptions { width, height: 600, scale: 1, text, intl: Intl::new(&["en"]) }).unwrap()
+    Ui::open(Headless::default(), UiOptions { width, height: 600, scale: Scale::ONE, text, intl: Intl::new(&["en"]) }).unwrap()
 }
 
 /// A flat picture of the size a post said it was.

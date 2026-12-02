@@ -30,7 +30,7 @@ use oscar_tls::{MaybeTls, TlsConnector};
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{AnyWindow, Event, FileEntry, Ui, UiOptions};
+use oscar_ui::{AnyWindow, Event, FileEntry, Scale, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, Waker, preferences};
 use oscar_webb3::{App, Disk, FileProblem, Files, HEIGHT, Net, News, ServerList, Store, WIDTH, endpoints::{Answer, Api}, files::{DiskError, SaveDisk, SaveFile, Stamp}, http::Client, m, route::Route, servers::origin_of};
 
@@ -391,7 +391,7 @@ fn main(bootstrap: Handle) -> i32 {
         }
     };
     let waker = backend.waker();
-    let mut ui = match Ui::open(backend, UiOptions { width, height, scale: 1, text, intl }) {
+    let mut ui = match Ui::open(backend, UiOptions { width, height, scale: Scale::ONE, text, intl }) {
         Ok(ui) => ui,
         Err(e) => {
             println!("can't open the window: {e:?}");

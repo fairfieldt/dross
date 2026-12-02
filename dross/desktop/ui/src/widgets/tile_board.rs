@@ -199,7 +199,7 @@ impl Widget for TileBoard {
                 } else {
                     index
                 };
-                let width = label.width().div_ceil(scale) as i32;
+                let width = scale.logical(label.width()) as i32;
                 cx.text(
                     label,
                     top_left.x + shown as i32 * side + (side - width) / 2,
@@ -213,8 +213,8 @@ impl Widget for TileBoard {
                 } else {
                     index
                 };
-                let width = label.width().div_ceil(scale) as i32;
-                let height = label.height().div_ceil(scale) as i32;
+                let width = scale.logical(label.width()) as i32;
+                let height = scale.logical(label.height()) as i32;
                 cx.text(
                     label,
                     top_left.x - 7 - width,

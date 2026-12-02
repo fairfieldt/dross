@@ -1,7 +1,7 @@
 //! The message box and New task, driven through what the window reports, and the rules behind them.
 use oscar_intl::{Intl, Msg};
 use oscar_text::TextSystem;
-use oscar_ui::{Action, Event, FileEntry, Headless, Input, Key, KeyState, Mods, Role, Ui, UiOptions};
+use oscar_ui::{Action, Event, FileEntry, Headless, Input, Key, KeyState, Mods, Role, Scale, Ui, UiOptions};
 use oscar_webb3::{
     App, Attached, Disk, FileProblem, HEIGHT, News, Request, Store, WIDTH, m,
     api::{AgentModels, Command, InboxItem, Machine, Permission, Session, WebbStatus},
@@ -32,7 +32,7 @@ fn opened() -> (Ui<Headless>, App) {
     opened_in("en", WIDTH, HEIGHT)
 }
 fn opened_in(locale: &str, width: u32, height: u32) -> (Ui<Headless>, App) {
-    let options = UiOptions { width, height, scale: 1, text: text(), intl: Intl::new(&[locale]) };
+    let options = UiOptions { width, height, scale: Scale::ONE, text: text(), intl: Intl::new(&[locale]) };
     let mut backend = Headless::default();
     backend.system_clipboard = Some(String::new());
     let mut ui = Ui::open(backend, options).unwrap();

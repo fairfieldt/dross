@@ -16,14 +16,14 @@ use oscar_settingsd::{
     wire::{self, Described, Message, op, status},
 };
 use oscar_text::TextSystem;
-use oscar_ui::{Action, Event, Headless, Info, Input, Key, Mods, Role, Ui, UiOptions};
+use oscar_ui::{Action, Event, Headless, Info, Input, Key, Mods, Role, Scale, Ui, UiOptions};
 use std::{fs, path::Path};
 
 fn window(width: u32, height: u32) -> Ui<Headless> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut text = TextSystem::new(1 << 20);
     text.register(Box::leak(fs::read(dir.join("fonts/NotoSans-Regular.ttf")).unwrap().into_boxed_slice()));
-    let options = UiOptions { width, height, scale: 1, text, intl: Intl::new(&["en"]) };
+    let options = UiOptions { width, height, scale: Scale::ONE, text, intl: Intl::new(&["en"]) };
     Ui::open(Headless::default(), options).unwrap()
 }
 fn opened(width: u32, height: u32, given: Given) -> (Ui<Headless>, Settings) {

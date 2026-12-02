@@ -10,7 +10,7 @@ use oscar_desktop::protocol::{
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::widgets::{Button, Column, Icon, Label, Row, Scroll, TabBar, TextArea, ToolButton};
-use oscar_ui::{AnyId, BackendError, BackendEvent, Event as UiEvent, Id, Rect, Ui, UiOptions};
+use oscar_ui::{AnyId, BackendError, BackendEvent, Event as UiEvent, Id, Rect, Scale, Ui, UiOptions};
 
 use crate::pixels::{PixelError, RowOrder, rgba_to_xrgb};
 use backend::CanvasBackend;
@@ -288,7 +288,7 @@ impl Chrome {
             UiOptions {
                 width: 800,
                 height: CHROME_HEIGHT,
-                scale: 1,
+                scale: Scale::ONE,
                 text,
                 intl,
             },

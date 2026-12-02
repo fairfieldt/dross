@@ -23,7 +23,7 @@ use oscar_rag::{
 use oscar_text::TextSystem;
 use oscar_ui::{
     Action, AnyId, BackendEvent, Event, Headless, Id, Info, Input, Item, Key, KeyState, Mods, Role,
-    Ui, UiOptions, widgets::TextArea,
+    Scale, Ui, UiOptions, widgets::TextArea,
 };
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
@@ -71,7 +71,7 @@ fn opened_in(width: u32, height: u32, language: &str) -> (Ui<Headless>, App) {
         UiOptions {
             width,
             height,
-            scale: 1,
+            scale: Scale::ONE,
             text: text(),
             intl: Intl::new(&[language]),
         },

@@ -14,7 +14,7 @@ fn opened_at(width: u32, height: u32, scale: u32) -> (Ui<Headless>, PowerDialog)
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut text = TextSystem::new(1 << 20);
     text.register(Box::leak(fs::read(dir.join("fonts/NotoSans-Regular.ttf")).unwrap().into_boxed_slice()));
-    let options = UiOptions { width, height, scale, text, intl: Intl::new(&["en"]) };
+    let options = UiOptions { width, height, scale: scale.into(), text, intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let dialog = PowerDialog::build(&mut ui);
     ui.frame().unwrap();

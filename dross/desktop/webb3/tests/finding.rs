@@ -3,7 +3,7 @@
 mod harness;
 use harness::*;
 use oscar_intl::Intl;
-use oscar_ui::{Action, Event, Headless, Info, Input, Key, Mods, Role, Ui, UiOptions};
+use oscar_ui::{Action, Event, Headless, Info, Input, Key, Mods, Role, Scale, Ui, UiOptions};
 use oscar_webb3::{
     App, Request, News, HEIGHT, WIDTH,
     api::{InboxItem, SearchHit},
@@ -393,7 +393,7 @@ fn f5_asks_again_what_is_being_searched_for() {
 // The keyboard: each with the keyboard in a list and in a text box.
 
 fn opened_in(locale: &str, width: u32, height: u32) -> (Ui<Headless>, App) {
-    let options = UiOptions { width, height, scale: 1, text: all_text(), intl: Intl::new(&[locale]) };
+    let options = UiOptions { width, height, scale: Scale::ONE, text: all_text(), intl: Intl::new(&[locale]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let mut app = App::build(&mut ui, random);
     app.set_clock(clock_now);

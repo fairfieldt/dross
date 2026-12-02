@@ -10,7 +10,7 @@ use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
     Backend, BackendError, BackendEvent, Cursor, Cx, Event, Handled, Headless, Info, Input, InputEvent, Key, KeyState, Mods, Proposal, Rect,
-    Relation, Role, Size, Widget,
+    Relation, Role, Scale, Size, Widget,
     Ui, UiOptions,
     widgets::{
         Block, Button, Column, Document, Frame, MenuBar, MenuEntry, MenuItem, RichEditor, Ruler, Scroll, Section, Select, Sheet,
@@ -41,7 +41,7 @@ fn text() -> TextSystem {
     system
 }
 fn open<B: Backend>(backend: B, locale: &str) -> Ui<B> {
-    let options = UiOptions { width: W, height: H, scale: 1, text: text(), intl: Intl::new(&[locale]) };
+    let options = UiOptions { width: W, height: H, scale: Scale::ONE, text: text(), intl: Intl::new(&[locale]) };
     Ui::open(backend, options).unwrap()
 }
 /// A popup on its own surface, on a big screen.
@@ -1329,7 +1329,7 @@ mod on_a_real_window_server {
     fn a_modal_dialog_has_its_own_popups_and_its_parent_can_not_get_in_the_way() {
         let desktop = Desktop::new(1280, 800);
         // Big enough to show past the dialog and its menu, which opens centered over it.
-        let options = UiOptions { width: 900, height: 600, scale: 1, text: text(), intl: Intl::new(&["en"]) };
+        let options = UiOptions { width: 900, height: 600, scale: Scale::ONE, text: text(), intl: Intl::new(&["en"]) };
         let mut parent = Ui::open(Served::open(&desktop, 1, (900, 600), "Parent"), options).unwrap();
         menu_bar(&mut parent, lines(3));
         drain(&mut parent);

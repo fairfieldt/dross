@@ -1,5 +1,5 @@
 //! What a control is, and what it may ask of the toolkit.
-use crate::{AnyId, ContentType, Cursor, Event, Key, Mods, PaintCx, Preedit, Rect, Theme, tree::Tree, widgets::Scroll};
+use crate::{AnyId, ContentType, Cursor, Event, Key, Mods, PaintCx, Preedit, Rect, Scale, Theme, tree::Tree, widgets::Scroll};
 use alloc::{string::String, vec::Vec};
 use core::any::Any;
 use oscar_intl::{Dir, Intl, Msg};
@@ -248,7 +248,7 @@ pub trait Widget: Any {
     }
     /// The first text baseline from the control's top, in logical pixels, for aligning along a row. Text measures
     /// itself in physical pixels, `scale` of them to a logical one: a logical pixel is all a row can move a control.
-    fn baseline(&self, _scale: u32) -> Option<i32> {
+    fn baseline(&self, _scale: Scale) -> Option<i32> {
         None
     }
     /// A timer set with [`Cx::set_timer`] expired.
@@ -308,7 +308,7 @@ pub(crate) struct Shared {
     pub text: TextSystem,
     pub intl: Intl,
     pub theme: Theme,
-    pub scale: u32,
+    pub scale: Scale,
     pub events: alloc::collections::VecDeque<Event>,
     pub needs_layout: bool,
     pub damage: Vec<Rect>,
@@ -385,7 +385,7 @@ impl Cx<'_> {
     pub fn theme(&self) -> &Theme {
         &self.shared.theme
     }
-    pub fn scale(&self) -> u32 {
+    pub fn scale(&self) -> Scale {
         self.shared.scale
     }
     pub fn direction(&self) -> Dir {
@@ -416,7 +416,7 @@ impl Cx<'_> {
     fn text_styled(&mut self, size: u32, direction: Direction) -> (&mut TextSystem, Style<'_>) {
         let shared = &mut *self.shared;
         let style = Style {
-            size: size.saturating_mul(shared.scale),
+            size: shared.scale.text_size(size),
             locale: Some(&shared.language),
             direction,
             ..Style::default()
@@ -425,10 +425,11 @@ impl Cx<'_> {
     }
     /// Physical pixels to logical, rounding up so that contents always fit.
     pub fn to_logical(&self, physical: u32) -> u32 {
-        physical.div_ceil(self.shared.scale)
+        self.shared.scale.logical(physical)
     }
+    /// Logical pixels to physical, rounding down so that what's laid out to them fits wherever they are.
     pub fn to_physical(&self, logical: u32) -> u32 {
-        logical.saturating_mul(self.shared.scale)
+        self.shared.scale.physical(logical)
     }
 
     pub fn children(&self) -> &[u32] {

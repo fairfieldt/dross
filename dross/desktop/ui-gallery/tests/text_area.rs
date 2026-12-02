@@ -2,7 +2,7 @@
 mod harness;
 use harness::{center, click, drain, key, key_with, open, type_text};
 use oscar_ui::{
-    Action, BackendEvent, Event, Headless, Id, Key, Mods, Role, Ui,
+    Action, BackendEvent, Event, Headless, Id, Key, Mods, Role, Scale, Ui,
     widgets::{Button, Column, Label, TextArea},
 };
 use oscar_ui_gallery::m;
@@ -275,7 +275,7 @@ fn a_paste_from_another_program_goes_to_the_program_too() {
     let options = oscar_ui::UiOptions {
         width: 300,
         height: 100,
-        scale: 1,
+        scale: Scale::ONE,
         text: harness::text(),
         intl: oscar_intl::Intl::new(&["en"]),
     };

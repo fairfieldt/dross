@@ -18,7 +18,7 @@ use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_ui::{
-    BackendError, Event, Id, Ui, UiOptions,
+    BackendError, Event, Id, Scale, Ui, UiOptions,
     widgets::{Button, Column, Label, Row},
 };
 use oscar_ui_native::WindowBackend;
@@ -212,7 +212,7 @@ fn run(boot: &Bootstrap) -> Result<(), BackendError> {
         UiOptions {
             width: WIDTH,
             height: HEIGHT,
-            scale: 1,
+            scale: Scale::ONE,
             text,
             intl: Intl::new(&["en"]),
         },

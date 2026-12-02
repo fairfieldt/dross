@@ -1,8 +1,8 @@
 //! A field for a whole number, in the user's own digits.
 use super::TextArea;
 use crate::{
-    Action, ContentType, Cx, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Role, Semantics, Size, TextInput,
-    Widget,
+    Action, ContentType, Cx, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Role, Scale, Semantics, Size, TextInput,
+    Widget
 };
 use alloc::{format, string::String};
 
@@ -194,7 +194,7 @@ impl Widget for NumberField {
     fn focusable(&self) -> bool {
         true
     }
-    fn baseline(&self, scale: u32) -> Option<i32> {
+    fn baseline(&self, scale: Scale) -> Option<i32> {
         self.field.baseline(scale)
     }
     fn timer(&mut self, cx: &mut Cx) {

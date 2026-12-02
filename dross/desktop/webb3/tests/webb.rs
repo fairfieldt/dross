@@ -3,7 +3,7 @@
 mod harness;
 use harness::*;
 use oscar_intl::Intl;
-use oscar_ui::{Action, Event, Headless, Input, Key, Mods, Role, Ui, UiOptions};
+use oscar_ui::{Action, Event, Headless, Input, Key, Mods, Role, Scale, Ui, UiOptions};
 use oscar_webb3::{
     App, Disk, HEIGHT, News, Request, Store, WIDTH, m,
     api::{Item, Note, Page, Scout, Session, WebbDisplay, WebbStatus, WebbUnread},
@@ -1349,7 +1349,7 @@ fn opened_in(locale: &str) -> (Ui<Headless>, App) {
     for font in ["fonts/NotoSansArabic-Regular.ttf", "fonts/NotoSansHebrew-Regular.ttf"] {
         text.register(Box::leak(fs::read(desktop.join(font)).unwrap().into_boxed_slice()));
     }
-    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: 1, text, intl: Intl::new(&[locale]) };
+    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: Scale::ONE, text, intl: Intl::new(&[locale]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let app = App::build(&mut ui, random);
     ui.frame().unwrap();

@@ -3,7 +3,9 @@
 //! whatever the layout types with it), and a key held down is already matched that way;
 //! these are the same path, taken through typing instead.
 
-use oscar_ui::{Event, Headless, Input, Intl, Key, KeyState, Mods, TextSystem, Ui, UiOptions};
+use oscar_ui::{
+    Event, Headless, Input, Intl, Key, KeyState, Mods, Scale, TextSystem, Ui, UiOptions,
+};
 
 /// The USB HID usage of the key that types `j` on a Latin layout.
 const J: u8 = 0x0d;
@@ -21,7 +23,7 @@ fn open() -> Ui<Headless> {
         UiOptions {
             width: 300,
             height: 300,
-            scale: 1,
+            scale: Scale::ONE,
             text,
             intl: Intl::new(&["en"]),
         },

@@ -21,7 +21,7 @@ use oscar_scrawl::{
 };
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{FileEntry, Ui, UiOptions};
+use oscar_ui::{FileEntry, Scale, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
 fn soon() -> Deadline {
@@ -133,7 +133,7 @@ fn main(bootstrap: Handle) -> i32 {
             return 1;
         }
     };
-    let mut ui = match Ui::open(backend, UiOptions { width, height, scale: 1, text, intl }) {
+    let mut ui = match Ui::open(backend, UiOptions { width, height, scale: Scale::ONE, text, intl }) {
         Ok(ui) => ui,
         Err(e) => {
             println!("can't open the window: {e:?}");

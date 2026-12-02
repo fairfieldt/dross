@@ -4,7 +4,7 @@
 //!
 //! To ask the user something, see [`Alert`] and [`Dialog`].
 //!
-//! All coordinates in the API are logical pixels, physical pixels divided by an integer scale.
+//! All coordinates in the API are logical pixels: physical pixels divided by a [`Scale`], which may be fractional.
 //! Text is never passed as a bare string that came from the program: `Label::new` takes a [`Msg`],
 //! and `Label::plain` is for content that isn't the program's own words.
 #![no_std]
@@ -16,6 +16,7 @@ pub mod backend;
 mod dialog;
 mod file_dialog;
 mod paint;
+mod scale;
 mod theme;
 mod tree;
 mod ui;
@@ -31,7 +32,8 @@ pub use oscar_desktop::canvas::Rect;
 pub use oscar_desktop::protocol::{ContentType, Cursor, Input, Key, KeyState, Mods, Preedit, PreeditSegment, TextState};
 pub use oscar_intl::{Dir, Intl, Msg};
 pub use oscar_text::TextSystem;
-pub use paint::PaintCx;
+pub use paint::{Art, PaintCx};
+pub use scale::{SCALE_UNIT, Scale};
 pub use theme::Theme;
 pub use tree::{AnyId, Id};
 pub use ui::{AnyWindow, Event, Info, Ui, UiOptions};

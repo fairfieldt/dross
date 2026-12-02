@@ -42,7 +42,7 @@ use oscar_rag::{
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_tls::{MaybeTls, TlsConnector};
-use oscar_ui::{AnyWindow, Event, Ui, UiOptions};
+use oscar_ui::{AnyWindow, Event, Scale, Ui, UiOptions};
 use oscar_ui_native::{Waker, WindowBackend, preferences};
 
 /// The program's own files (2.6). What it remembers goes in them; with no `files` grant
@@ -193,7 +193,7 @@ fn main(bootstrap: Handle) -> i32 {
         UiOptions {
             width,
             height,
-            scale: 1,
+            scale: Scale::ONE,
             text,
             intl,
         },

@@ -12,7 +12,10 @@
 //! the windows from 1 in the order they opened, for checks with nobody watching the screen.
 mod keys;
 
-use oscar_ui::{Backend, BackendError, BackendEvent, Cursor, Input, Key, KeyState, Mods, Preedit, PreeditSegment, Rect, Relation, TextState};
+use oscar_ui::{
+    Backend, BackendError, BackendEvent, Cursor, Input, Key, KeyState, Mods, Preedit, PreeditSegment, Rect, Relation, Scale,
+    TextState,
+};
 use softbuffer::{Context, Surface};
 use std::{
     cell::RefCell,
@@ -33,11 +36,9 @@ use winit::{
     window::{CursorIcon, Window, WindowAttributes, WindowId},
 };
 
-/// The toolkit's scale for an OS scale factor (1.25 for 125%). The toolkit only draws at whole scales for now, so
-/// this rounds; the window is still the size the OS asks for, so at 125% a program looks a little small and at 150% a
-/// little large. The one place that changes when the toolkit takes fractional scales.
-pub fn toolkit_scale(factor: f64) -> u32 {
-    factor.round().max(1.0) as u32
+/// The toolkit's scale for an OS scale factor (1.25 for 125%).
+pub fn toolkit_scale(factor: f64) -> Scale {
+    Scale::from_factor(factor)
 }
 
 /// How far a touchpad moves, in physical pixels at scale 1, for one notch of a wheel: what a notch scrolls.
@@ -68,7 +69,7 @@ struct Win {
     mods: ModifiersState,
     /// Wheel movement short of a notch.
     wheel: f64,
-    scale: u32,
+    scale: Scale,
     parent: Option<WindowId>,
     modal: bool,
     /// Where to write each frame, for checks with nobody watching (`OSCAR_UI_HOST_FRAMES`).
@@ -273,7 +274,7 @@ impl Win {
             WindowEvent::MouseWheel { delta, .. } => {
                 self.wheel += match delta {
                     MouseScrollDelta::LineDelta(_, lines) => f64::from(lines),
-                    MouseScrollDelta::PixelDelta(moved) => moved.y / (PIXELS_PER_NOTCH * f64::from(self.scale)),
+                    MouseScrollDelta::PixelDelta(moved) => moved.y / (PIXELS_PER_NOTCH * self.scale.factor()),
                 };
                 let notches = self.wheel.trunc();
                 if notches != 0.0 {
@@ -393,7 +394,7 @@ impl Desktop {
             .with_visible(false);
         let window = self.make(attributes, None, false)?;
         let scale = window.scale;
-        let _ = window.window().request_inner_size(PhysicalSize::new(width * scale, height * scale));
+        let _ = window.window().request_inner_size(PhysicalSize::new(scale.physical(width), scale.physical(height)));
         Ok(window)
     }
 
@@ -447,7 +448,7 @@ impl Waker {
 pub struct HostWindow {
     desktop: Desktop,
     id: WindowId,
-    scale: u32,
+    scale: Scale,
     clipboard: Option<arboard::Clipboard>,
     pasted: String,
     /// What the input method was last told: whether it's on, and where the caret is.
@@ -456,7 +457,7 @@ pub struct HostWindow {
 
 impl HostWindow {
     /// The toolkit's scale for this window, for `UiOptions::scale`.
-    pub fn scale(&self) -> u32 {
+    pub fn scale(&self) -> Scale {
         self.scale
     }
 

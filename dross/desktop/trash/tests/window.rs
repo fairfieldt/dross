@@ -9,7 +9,7 @@ use oscar_desktop::{
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_trash::{HEIGHT, MIN_HEIGHT, MIN_WIDTH, Trash, WIDTH, local::LocalWindow, m};
-use oscar_ui::{Action, Backend, BackendEvent, Event, Headless, Info, Rect, Role, Ui, UiOptions};
+use oscar_ui::{Action, Backend, BackendEvent, Event, Headless, Info, Rect, Role, Scale, Ui, UiOptions};
 use std::{fs, path::Path};
 
 struct Files;
@@ -42,7 +42,7 @@ fn options(width: u32, height: u32, language: &str) -> UiOptions {
     UiOptions {
         width,
         height,
-        scale: 1,
+        scale: Scale::ONE,
         text,
         intl: Intl::new(&[language]),
     }
@@ -681,7 +681,7 @@ fn random_keys_and_bytes_show_what_a_full_repaint_shows() {
     };
     for scale in [1, 2] {
         for peer in [false, true] {
-            let mut ui = Ui::open(Headless::default(), UiOptions { scale, ..options(WIDTH, HEIGHT, "en") }).unwrap();
+            let mut ui = Ui::open(Headless::default(), UiOptions { scale: scale.into(), ..options(WIDTH, HEIGHT, "en") }).unwrap();
             let mut app = if peer { Trash::terminal(&mut ui) } else { Trash::shell(&mut ui) };
             settle(&mut ui, &mut app);
             for round in 0..rounds {

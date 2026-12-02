@@ -1,6 +1,6 @@
 use oscar_ui::{
-    BackendEvent, Event, Headless, Input, Intl, Key, Mods, TextSystem, Ui, UiOptions, input::*,
-    widgets::TextArea,
+    BackendEvent, Event, Headless, Input, Intl, Key, Mods, Scale, TextSystem, Ui, UiOptions,
+    input::*, widgets::TextArea,
 };
 fn open() -> Ui<Headless> {
     let mut text = TextSystem::new(1 << 20);
@@ -15,7 +15,7 @@ fn open() -> Ui<Headless> {
         UiOptions {
             width: 360,
             height: 500,
-            scale: 1,
+            scale: Scale::ONE,
             text,
             intl: Intl::new(&["en"]),
         },

@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_ui::{Action, Event, Headless, Role, Ui, UiOptions};
+use oscar_ui::{Action, Event, Headless, Role, Scale, Ui, UiOptions};
 use oscar_webb3::{
     App, HEIGHT, News, Request, WIDTH,
     api::{InboxItem, Item, Machine, Page, Permission, Session},
@@ -26,7 +26,7 @@ pub fn random() -> [u8; 16] {
     [NEXT.fetch_add(1, Ordering::Relaxed); 16]
 }
 pub fn opened() -> (Ui<Headless>, App) {
-    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: 1, text: text(), intl: Intl::new(&["en"]) };
+    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: Scale::ONE, text: text(), intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let app = App::build(&mut ui, random);
     ui.frame().unwrap();

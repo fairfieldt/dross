@@ -2,7 +2,7 @@
 use oscar_intl::Intl;
 use oscar_scrawl::{HEIGHT, Request, Scrawl, WIDTH, spell::Dictionary};
 use oscar_text::TextSystem;
-use oscar_ui::{Event, FileEntry, Headless, Input, Key, Mods, Relation, Role, Ui, UiOptions, BackendEvent};
+use oscar_ui::{Event, FileEntry, Headless, Input, Key, Mods, Relation, Role, Scale, Ui, UiOptions, BackendEvent};
 use std::{collections::BTreeMap, fs, path::Path};
 
 const FONTS: &[&str] = &[
@@ -59,10 +59,14 @@ fn press_named(window: &mut Ui<Headless>, name: &str) {
 
 impl World {
     fn new() -> Self {
+        Self::at(Scale::ONE)
+    }
+    /// The window at this scale, its logical size the same as at any other.
+    fn at(scale: Scale) -> Self {
         let options = UiOptions {
-            width: WIDTH,
-            height: HEIGHT,
-            scale: 1,
+            width: scale.size(WIDTH),
+            height: scale.size(HEIGHT),
+            scale,
             text: text_system(),
             intl: Intl::new(&["en"]),
         };
@@ -381,6 +385,37 @@ fn saving_writes_the_file_and_keeps_the_last_version() {
     assert_eq!(world.disk["a.md"], b"new first\n");
     assert_eq!(world.disk[".a.md.bak"], b"first\n");
     assert!(!world.app.is_changed());
+}
+
+/// Windows' 125%, 150% and 175%: the letter, the Markdown beside it and a menu, drawn crisply, and a press on a
+/// toolbar button where it's drawn works it.
+#[test]
+fn the_letter_at_fractional_scales() {
+    for (n, name) in [(150, "125"), (180, "150"), (210, "175")] {
+        let scale = Scale::from_120ths(n);
+        let mut world = World::at(scale);
+        world.open("letter.md", LETTER);
+        assert!(world.status().contains("Page 1 of 1"), "at {name}%: {}", world.status());
+        world.screenshot(&format!("{name}pc-01-main"));
+        assert_eq!(world.ui.backend().pixels, world.ui.canvas().pixels(), "at {name}%: stale pixels");
+        // Select everything and press Bold where it's drawn: its physical middle.
+        world.shortcut('a');
+        let bold = world.ui.find(Role::Button, "Bold").unwrap();
+        let drawn = scale.rect(bold.rect);
+        let (x, y) = (drawn.x + drawn.w as i32 / 2, drawn.y + drawn.h as i32 / 2);
+        world.click(x, y);
+        assert_eq!(world.ui.find(Role::Button, "Bold").unwrap().value, "on", "at {name}%");
+        world.shortcut('z');
+        world.shortcut('m');
+        assert!(world.app.pane_shown());
+        world.screenshot(&format!("{name}pc-02-markdown"));
+        world.shortcut('m');
+        world.ui.input(Input::press(Key::Character('o'), Mods(Mods::ALT)));
+        world.settle();
+        world.screenshot(&format!("{name}pc-03-format-menu"));
+        assert_eq!(world.ui.backend().pixels, world.ui.canvas().pixels(), "at {name}%: stale pixels");
+        world.press(Key::Escape, 0);
+    }
 }
 
 fn write_png(ui: &Ui<Headless>, name: &str) {

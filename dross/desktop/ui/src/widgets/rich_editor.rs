@@ -3,7 +3,7 @@
 //! arrives as edits, and the program answers with new blocks, so it can keep the text in any form.
 use super::picture::{Picture, scale_into};
 use crate::{
-    Cursor, Cx, Event, Handled, InputEvent, Key, Mods, Msg, PaintCx, Preedit, Proposal, Rect, Role, Semantics,
+    Cursor, Cx, Event, Handled, InputEvent, Key, Mods, Msg, PaintCx, Preedit, Proposal, Rect, Role, Scale, Semantics,
     Size, TextInput, Widget,
 };
 use alloc::{
@@ -222,7 +222,7 @@ pub struct RichEditor {
     selecting: bool,
     /// The pointer is beside the sheet of paper, with no text there.
     off_sheet: bool,
-    scale: u32,
+    scale: Scale,
     highlight: Option<(usize, u32)>,
     /// What's being composed. It's drawn in the text at the start of the selection and isn't part of the blocks.
     composing: Option<Preedit>,
@@ -252,7 +252,7 @@ impl RichEditor {
             blinks: BLINKS,
             selecting: false,
             off_sheet: false,
-            scale: 1,
+            scale: Scale::ONE,
             highlight: None,
             composing: None,
         }
@@ -475,13 +475,13 @@ impl RichEditor {
         let x = self.text_x(slot);
         match &slot.layout {
             Some(layout) => {
-                let scale = self.scale.max(1);
+                let scale = self.scale;
                 let bounds = layout.caret_bounds(self.caret());
                 Some(Rect::new(
-                    x + bounds.x.div_euclid(scale as i32),
-                    slot.y as i32 + bounds.y.div_euclid(scale as i32),
-                    bounds.width.div_ceil(scale).max(1),
-                    bounds.height.div_ceil(scale).max(1),
+                    x + scale.logical_floor(bounds.x),
+                    slot.y as i32 + scale.logical_floor(bounds.y),
+                    scale.logical(bounds.width).max(1),
+                    scale.logical(bounds.height).max(1),
                 ))
             }
             None => {
@@ -507,8 +507,8 @@ impl RichEditor {
         let (tx, ty) = (x - self.text_x(slot), y - slot.y as i32);
         match &slot.layout {
             Some(layout) => {
-                let scale = self.scale.max(1) as i32;
-                let caret = layout.caret_at(tx * scale, ty * scale);
+                let scale = self.scale;
+                let caret = layout.caret_at(scale.physical_signed(tx), scale.physical_signed(ty));
                 let byte = caret.byte.min(slot.len());
                 (Place { block, byte }, caret.upstream)
             }
@@ -544,12 +544,12 @@ impl RichEditor {
         let mut y = self.top;
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let width = shape.saturating_sub(slot.block.indent);
-            let physical = width.saturating_mul(scale);
+            let physical = scale.physical(width);
             y += slot.block.above;
             match &slot.block.content {
                 RichContent::Text { text, spans } => {
                     let style = Style {
-                        size: slot.block.size.saturating_mul(scale),
+                        size: scale.text_size(slot.block.size),
                         family: if slot.block.mono { Family::Mono } else { Family::Sans },
                         locale: Some(&language),
                         align: slot.block.align,
@@ -583,7 +583,7 @@ impl RichEditor {
                             let scaled: Vec<Span> = base
                                 .into_iter()
                                 .chain(spans.iter().map(|span| Span {
-                                    size: span.size.map(|s| s.saturating_mul(scale)),
+                                    size: span.size.map(|s| scale.text_size(s)),
                                     range: if preedit.is_none() {
                                         span.range.clone()
                                     } else if span.range.start >= composed.byte {
@@ -606,11 +606,11 @@ impl RichEditor {
                         slot.marker = Some(cx.shared.text.layout(marker, &style, None));
                     }
                     let layout = slot.layout.as_ref().unwrap();
-                    slot.height = layout.height().div_ceil(scale);
+                    slot.height = scale.logical(layout.height());
                     slot.lines = layout
                         .line_extents()
                         .into_iter()
-                        .map(|(top, bottom)| (top / scale, bottom.div_ceil(scale)))
+                        .map(|(top, bottom)| (scale.logical_down(top), scale.logical(bottom)))
                         .collect();
                 }
                 RichContent::Picture {
@@ -625,14 +625,14 @@ impl RichEditor {
                     if slot.laid != physical {
                         slot.laid = physical;
                         slot.image = picture.as_ref().and_then(|picture| {
-                            let (w, h) = (shown_w * scale, shown_h * scale);
+                            let (w, h) = (scale.physical(shown_w), scale.physical(shown_h));
                             let mut canvas = Canvas::new(w, h).ok()?;
                             scale_into(picture, w, h, canvas.pixels_mut());
                             Some(canvas)
                         });
                         if slot.image.is_none() {
                             let style = Style {
-                                size: cx.shared.theme.text_size.saturating_mul(scale),
+                                size: scale.text_size(cx.shared.theme.text_size),
                                 locale: Some(&language),
                                 ..Style::default()
                             };
@@ -755,10 +755,10 @@ impl RichEditor {
         let Some(slot) = self.slots.get(block) else {
             return;
         };
-        let scale = cx.scale() as i32;
+        let scale = cx.scale();
         let goal = self.goal.unwrap_or_else(|| {
             let x = slot.layout.as_ref().map_or(0, |l| l.caret_bounds(self.caret()).x);
-            self.text_x(slot) * scale + x
+            scale.physical_signed(self.text_x(slot)) + x
         });
         let line = slot.layout.as_ref().map_or(0, |l| l.caret_line(self.caret()));
         let lines = slot.lines.len().max(1);
@@ -780,7 +780,7 @@ impl RichEditor {
                 let slot = &self.slots[target];
                 match &slot.layout {
                     Some(layout) => {
-                        let caret = layout.caret_on_line(line, goal - self.text_x(slot) * scale);
+                        let caret = layout.caret_on_line(line, goal - scale.physical_signed(self.text_x(slot)));
                         (
                             Place {
                                 block: target,
@@ -1054,7 +1054,7 @@ impl Widget for RichEditor {
                         cx.fill_physical(x, y, *rect, selection);
                     }
                     if let Some(marker) = &slot.marker {
-                        let width = marker.width().div_ceil(scale) as i32;
+                        let width = scale.logical(marker.width()) as i32;
                         let marker_x = if slot.is_rtl() { far + 6 } else { x - width - 6 };
                         cx.text(marker, marker_x, y, colors.ink);
                     }
@@ -1073,11 +1073,11 @@ impl Widget for RichEditor {
                         let mut at = from.byte;
                         for segment in &preedit.segments {
                             let end = at + segment.len as usize;
-                            let thick = scale * if segment.emphasis { 2 } else { 1 };
+                            let thick = scale.line() * if segment.emphasis { 2 } else { 1 };
                             for rect in layout.rects(at..end) {
                                 let line = Bounds {
                                     y: rect.y + rect.height as i32 - thick as i32,
-                                    width: rect.width.saturating_sub(scale),
+                                    width: rect.width.saturating_sub(scale.line()),
                                     height: thick,
                                     ..rect
                                 };
@@ -1120,7 +1120,7 @@ impl Widget for RichEditor {
                 Some((slot, layout)) => {
                     let bounds = layout.caret_bounds(self.caret());
                     let bar = Bounds {
-                        width: colors.caret_width * scale,
+                        width: colors.caret_width * scale.line(),
                         ..bounds
                     };
                     cx.fill_physical(self.text_x(slot), slot.y as i32, bar, colors.caret);

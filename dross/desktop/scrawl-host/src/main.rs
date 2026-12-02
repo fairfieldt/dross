@@ -215,7 +215,7 @@ fn main() -> ExitCode {
         }
     };
     let scale = backend.scale();
-    let (width, height) = (WIDTH * scale, HEIGHT * scale);
+    let (width, height) = (scale.physical(WIDTH), scale.physical(HEIGHT));
     let mut ui = match Ui::open(backend, UiOptions { width, height, scale, text, intl }) {
         Ok(ui) => ui,
         Err(e) => {

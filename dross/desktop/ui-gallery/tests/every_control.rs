@@ -1,7 +1,7 @@
 //! The window with every control, driven through semantics as a program or a user would.
 mod harness;
 use harness::{center, key, key_with, later, text, type_text};
-use oscar_ui::{Action, AnyId, Headless, Info, Input, Key, Mods, Role, Ui, UiOptions};
+use oscar_ui::{Action, AnyId, Headless, Info, Input, Key, Mods, Role, Scale, Ui, UiOptions};
 use oscar_intl::Intl;
 use oscar_ui_gallery::controls::{CONTROLS_HEIGHT, CONTROLS_WIDTH, Controls};
 
@@ -11,7 +11,7 @@ struct World {
 }
 impl World {
     fn open(locale: &str) -> Self {
-        let options = UiOptions { width: CONTROLS_WIDTH, height: CONTROLS_HEIGHT, scale: 1, text: text(), intl: Intl::new(&[locale]) };
+        let options = UiOptions { width: CONTROLS_WIDTH, height: CONTROLS_HEIGHT, scale: Scale::ONE, text: text(), intl: Intl::new(&[locale]) };
         let mut ui = Ui::open(Headless::default(), options).unwrap();
         let controls = Controls::build(&mut ui);
         let mut world = Self { ui, controls };

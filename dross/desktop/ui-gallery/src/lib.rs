@@ -7,7 +7,7 @@ use alloc::{string::String, vec::Vec};
 use oscar_intl::Intl;
 use oscar_text::Truncate;
 use oscar_ui::{
-    Backend, BackendError, Id, Input, Key, Mods, Ui, UiOptions,
+    Backend, BackendError, Id, Input, Key, Mods, Scale, Ui, UiOptions,
     widgets::{Align, Button, Column, Frame, Label, Row, Scroll, TextArea},
 };
 
@@ -97,7 +97,7 @@ pub fn type_text<B: Backend>(ui: &mut Ui<B>, text: &str) {
 pub struct Scene {
     pub name: &'static str,
     pub locale: &'static str,
-    pub scale: u32,
+    pub scale: Scale,
     pub run: fn(&mut Script),
 }
 
@@ -132,73 +132,97 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "en",
         locale: "en",
-        scale: 1,
+        scale: Scale::ONE,
         run: nothing,
     },
     Scene {
         name: "en-filled",
         locale: "en",
-        scale: 1,
+        scale: Scale::ONE,
         run: filled,
     },
     Scene {
         name: "en-scrolled",
         locale: "en",
-        scale: 1,
+        scale: Scale::ONE,
         run: scrolled,
     },
     Scene {
         name: "en-button",
         locale: "en",
-        scale: 1,
+        scale: Scale::ONE,
         run: focus_button,
     },
     Scene {
         name: "en-2x",
         locale: "en",
-        scale: 2,
+        scale: Scale::whole(2),
+        run: filled,
+    },
+    Scene {
+        name: "en-1.25x",
+        locale: "en",
+        scale: Scale::from_120ths(150),
+        run: filled,
+    },
+    Scene {
+        name: "en-1.5x",
+        locale: "en",
+        scale: Scale::from_120ths(180),
+        run: filled,
+    },
+    Scene {
+        name: "en-1.75x",
+        locale: "en",
+        scale: Scale::from_120ths(210),
+        run: filled,
+    },
+    Scene {
+        name: "ar-1.5x",
+        locale: "ar",
+        scale: Scale::from_120ths(180),
         run: filled,
     },
     Scene {
         name: "ar",
         locale: "ar",
-        scale: 1,
+        scale: Scale::ONE,
         run: nothing,
     },
     Scene {
         name: "ar-filled",
         locale: "ar",
-        scale: 1,
+        scale: Scale::ONE,
         run: filled,
     },
     Scene {
         name: "ar-scrolled",
         locale: "ar",
-        scale: 1,
+        scale: Scale::ONE,
         run: scrolled,
     },
     Scene {
         name: "en-XA",
         locale: "en-XA",
-        scale: 1,
+        scale: Scale::ONE,
         run: filled,
     },
     Scene {
         name: "ar-XB",
         locale: "ar-XB",
-        scale: 1,
+        scale: Scale::ONE,
         run: filled,
     },
     Scene {
         name: "ja",
         locale: "ja",
-        scale: 1,
+        scale: Scale::ONE,
         run: nothing,
     },
     Scene {
         name: "ja-filled",
         locale: "ja",
-        scale: 1,
+        scale: Scale::ONE,
         run: filled,
     },
 ];
@@ -210,8 +234,8 @@ pub fn play<B: Backend>(
     scene: &Scene,
 ) -> Result<(Ui<B>, Form), BackendError> {
     let options = UiOptions {
-        width: WIDTH * scene.scale,
-        height: HEIGHT * scene.scale,
+        width: scene.scale.size(WIDTH),
+        height: scene.scale.size(HEIGHT),
         scale: scene.scale,
         text,
         intl: Intl::new(&[scene.locale]),

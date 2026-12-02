@@ -11,7 +11,7 @@ use oscar_desktop::{
 };
 use oscar_text::{Family, Style, TextLayout};
 use oscar_ui::{
-    Backend, Cx, Event, Handled, Id, InputEvent, PaintCx, Proposal, Rect, Role, Semantics,
+    Backend, Cx, Event, Handled, Id, InputEvent, PaintCx, Proposal, Rect, Role, Scale, Semantics,
     Size, Ui, Widget,
     widgets::{Stack, TabBar},
 };
@@ -231,13 +231,13 @@ impl TerminalView {
         self.glyphs.insert(ch, layout);
     }
     /// The logical rectangle these cells can draw on, with what their glyphs reach. Both pairs are first and last.
-    fn area(&self, scale: u32, columns: (usize, usize), rows: (usize, usize)) -> Rect {
+    fn area(&self, scale: Scale, columns: (usize, usize), rows: (usize, usize)) -> Rect {
         let (cell_w, cell_h) = (self.cell.0 as i32, self.cell.1 as i32);
-        let (scale, reach, pad) = (scale as i32, self.reach, PAD as i32);
-        let left = (columns.0 as i32 * cell_w - reach.left).div_euclid(scale);
-        let top = (rows.0 as i32 * cell_h - reach.up).div_euclid(scale);
-        let right = ((columns.1 as i32 + 1) * cell_w + reach.right + scale - 1).div_euclid(scale);
-        let bottom = ((rows.1 as i32 + 1) * cell_h + reach.down + scale - 1).div_euclid(scale);
+        let (reach, pad) = (self.reach, PAD as i32);
+        let left = scale.logical_floor(columns.0 as i32 * cell_w - reach.left);
+        let top = scale.logical_floor(rows.0 as i32 * cell_h - reach.up);
+        let right = scale.logical_ceil((columns.1 as i32 + 1) * cell_w + reach.right);
+        let bottom = scale.logical_ceil((rows.1 as i32 + 1) * cell_h + reach.down);
         Rect::new(pad + left, pad + top, (right - left) as u32, (bottom - top) as u32)
     }
     fn repaint_cells(&self, cx: &mut Cx, columns: (usize, usize), rows: (usize, usize)) {
@@ -333,7 +333,7 @@ impl Widget for TerminalView {
         // Only the cells that can draw on what's being drawn.
         let reach = self.reach;
         let cells_at = |shown: core::ops::Range<i32>, start: i32, size: u32, before: i32, after: i32| {
-            let (from, to) = ((shown.start - start) * scale as i32, (shown.end - start) * scale as i32);
+            let (from, to) = (scale.physical_signed(shown.start - start), scale.physical_signed(shown.end - start));
             let first = (from - after).div_euclid(size as i32).max(0) as usize;
             (first, ((to + before - 1).div_euclid(size as i32) + 1).max(0) as usize)
         };
@@ -363,8 +363,8 @@ impl Widget for TerminalView {
                 if cell.ch != ' '
                     && let Some(layout) = self.glyphs.get(&cell.ch)
                 {
-                    let x = left + (column as u32 * cell_w / scale) as i32;
-                    cx.text(layout, x, top + (y / scale) as i32, cell.fg);
+                    let x = left + scale.logical_down(column as u32 * cell_w) as i32;
+                    cx.text(layout, x, top + scale.logical_down(y) as i32, cell.fg);
                 }
             }
         }
@@ -379,11 +379,11 @@ impl Widget for TerminalView {
                 cx.fill_physical(left, top, bounds, CURSOR);
                 let at = row * cols + column;
                 if let Some(layout) = cells.get(at).and_then(|c| self.glyphs.get(&c.ch)) {
-                    let x = left + (column as u32 * cell_w / scale) as i32;
+                    let x = left + scale.logical_down(column as u32 * cell_w) as i32;
                     cx.text(
                         layout,
                         x,
-                        top + (row as u32 * cell_h / scale) as i32,
+                        top + scale.logical_down(row as u32 * cell_h) as i32,
                         CURSOR_INK,
                     );
                 }

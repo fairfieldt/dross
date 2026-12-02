@@ -3,7 +3,7 @@ use super::label::Text;
 use super::menu::MenuPopup;
 use super::type_ahead::TypeAhead;
 use crate::{
-    Action, AnyId, Cx, Event, Handled, InputEvent, Item, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
+    Action, AnyId, Cx, Event, Handled, InputEvent, Item, Key, Msg, PaintCx, Proposal, Rect, Role, Scale, Semantics, Size,
     State, Widget,
 };
 use alloc::{string::String, vec::Vec};
@@ -217,7 +217,7 @@ impl Widget for Select {
         };
         if let Some(layout) = self.cut.as_ref().or(shows) {
             let x = if self.rtl {
-                w as i32 - PAD_X as i32 - layout.width().div_ceil(cx.scale()) as i32
+                w as i32 - PAD_X as i32 - cx.scale().logical(layout.width()) as i32
             } else {
                 PAD_X as i32
             };
@@ -227,11 +227,9 @@ impl Widget for Select {
         cx.bevel(Rect::new(x, 1, ARROW - 1, h.saturating_sub(2)), face, false);
         let middle = x + ARROW as i32 / 2 - 1;
         let top = h as i32 / 2 - 2;
+        let art = cx.art(middle - 3, top, 7, 4, Rect::new(x + 1, 2, ARROW.saturating_sub(3), h.saturating_sub(4)));
         for row in 0..4 {
-            cx.fill(
-                Rect::new(middle - 3 + row, top + row, (7 - row * 2) as u32, 1),
-                ink,
-            );
+            cx.fill_art(art, Rect::new(row, row, (7 - row * 2) as u32, 1), ink);
         }
         if cx.focused() && w >= 6 && h >= 6 {
             let x = if self.rtl { ARROW as i32 + 2 } else { 2 };
@@ -273,10 +271,10 @@ impl Widget for Select {
     fn tooltip(&self) -> Option<&str> {
         (!self.tip_words.is_empty()).then_some(&self.tip_words)
     }
-    fn baseline(&self, scale: u32) -> Option<i32> {
+    fn baseline(&self, scale: Scale) -> Option<i32> {
         // What shows, which can be in a script with another baseline from the rest.
         let shows = self.chosen.and_then(|chosen| self.layouts.get(chosen)).or(self.placeholder_layout.as_ref()).or(self.layouts.first());
-        shows.map(|l| l.baseline().div_euclid(scale as i32) + PAD_Y as i32)
+        shows.map(|l| scale.logical_floor(l.baseline()) + PAD_Y as i32)
     }
     fn semantics(&self) -> Semantics {
         Semantics {

@@ -3,7 +3,9 @@
 //! screen (rag 1.13) can't check its own work: the form's controls aren't in its window's
 //! tree, so until now there was no way to say where they ended up.
 
-use oscar_ui::{Dialog, Headless, Intl, Rect, Role, TextSystem, Ui, UiOptions, widgets::Label};
+use oscar_ui::{
+    Dialog, Headless, Intl, Rect, Role, Scale, TextSystem, Ui, UiOptions, widgets::Label,
+};
 
 fn window(width: u32, height: u32) -> Ui<Headless> {
     let mut text = TextSystem::new(1 << 20);
@@ -18,7 +20,7 @@ fn window(width: u32, height: u32) -> Ui<Headless> {
         UiOptions {
             width,
             height,
-            scale: 1,
+            scale: Scale::ONE,
             text,
             intl: Intl::new(&["en"]),
         },

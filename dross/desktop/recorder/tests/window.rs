@@ -1,14 +1,14 @@
 use oscar_intl::Intl;
 use oscar_recorder::{METER_STEPS, Recorder, Request, Why, clock, file_name, meter_steps, mix, wav_header};
 use oscar_text::TextSystem;
-use oscar_ui::{Action, BackendEvent, Event, Headless, Role, Ui, UiOptions};
+use oscar_ui::{Action, BackendEvent, Event, Headless, Role, Scale, Ui, UiOptions};
 use std::{fs, path::Path};
 
 fn opened(microphone: bool, files: bool) -> (Ui<Headless>, Recorder) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut text = TextSystem::new(1 << 20);
     text.register(Box::leak(fs::read(dir.join("fonts/NotoSans-Regular.ttf")).unwrap().into_boxed_slice()));
-    let options = UiOptions { width: 320, height: 132, scale: 1, text, intl: Intl::new(&["en"]) };
+    let options = UiOptions { width: 320, height: 132, scale: Scale::ONE, text, intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let app = Recorder::build(&mut ui, microphone, files);
     ui.frame().unwrap();

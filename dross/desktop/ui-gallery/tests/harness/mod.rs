@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_ui::{Event, Headless, Input, Key, Mods, Ui, UiOptions};
+use oscar_ui::{Event, Headless, Input, Key, Mods, Scale, Ui, UiOptions};
 use oscar_ui_gallery::{HEIGHT, WIDTH};
 use std::{fs, path::Path, sync::OnceLock};
 
@@ -30,7 +30,7 @@ pub fn text() -> TextSystem {
     system
 }
 pub fn open(locale: &str) -> Ui<Headless> {
-    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: 1, text: text(), intl: Intl::new(&[locale]) };
+    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: Scale::ONE, text: text(), intl: Intl::new(&[locale]) };
     Ui::open(Headless::default(), options).unwrap()
 }
 pub fn key(ui: &mut Ui<Headless>, key: Key) {

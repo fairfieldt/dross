@@ -12,7 +12,7 @@ use oscar_intl::Intl;
 use oscar_term::{Request, Tabs};
 use oscar_text::TextSystem;
 use oscar_trash::Trash;
-use oscar_ui::{Backend, Event, Headless, Ui, UiOptions};
+use oscar_ui::{Backend, Event, Headless, Scale, Ui, UiOptions};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -59,7 +59,7 @@ fn opened(width: u32, height: u32) -> Ui<Headless> {
         let bytes = fs::read(fonts.join(format!("{font}.ttf"))).unwrap();
         text.register(Box::leak(bytes.into_boxed_slice()));
     }
-    Ui::open(Headless::default(), UiOptions { width, height, scale: 1, text, intl: Intl::new(&["en"]) }).unwrap()
+    Ui::open(Headless::default(), UiOptions { width, height, scale: Scale::ONE, text, intl: Intl::new(&["en"]) }).unwrap()
 }
 
 #[derive(Default)]

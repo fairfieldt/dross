@@ -2,7 +2,7 @@
 //! PARITY.md sections 2.6 and 2.7, and what's shown in each language, as pictures to look at.
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_ui::{Action, Event, Headless, Id, Info, Input, Item, Key, Mods, Role, Ui, UiOptions, widgets::{List, ListRow, Mark, Picture, RowKind}};
+use oscar_ui::{Action, Event, Headless, Id, Info, Input, Item, Key, Mods, Role, Scale, Ui, UiOptions, widgets::{List, ListRow, Mark, Picture, RowKind}};
 use oscar_webb3::{
     App, Disk, HEIGHT, News, Request, Store, WIDTH,
     api::{InboxItem, InboxPage, Machine, Permission, ProposalRun, Session, TodoItem, TodoList},
@@ -37,7 +37,7 @@ fn clock() -> i64 {
     NOW + LATER.get()
 }
 fn opened_in(locale: &str, width: u32, height: u32) -> (Ui<Headless>, App) {
-    let options = UiOptions { width, height, scale: 1, text: text(), intl: Intl::new(&[locale]) };
+    let options = UiOptions { width, height, scale: Scale::ONE, text: text(), intl: Intl::new(&[locale]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let mut app = App::build(&mut ui, random);
     app.set_clock(clock);

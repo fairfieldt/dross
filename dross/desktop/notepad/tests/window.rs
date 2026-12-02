@@ -1,7 +1,7 @@
 use oscar_intl::Intl;
 use oscar_notepad::{Failure, Notepad, Request, m};
 use oscar_text::TextSystem;
-use oscar_ui::{BackendEvent, Event, Headless, Input, Key, Mods, Role, Ui, UiOptions};
+use oscar_ui::{BackendEvent, Event, Headless, Input, Key, Mods, Role, Scale, Ui, UiOptions};
 use std::{fs, path::Path};
 
 fn text() -> TextSystem {
@@ -18,7 +18,7 @@ fn opened() -> (Ui<Headless>, Notepad) {
     let options = UiOptions {
         width: 640,
         height: 480,
-        scale: 1,
+        scale: Scale::ONE,
         text: text(),
         intl: Intl::new(&["en"]),
     };

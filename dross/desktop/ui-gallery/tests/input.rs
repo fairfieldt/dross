@@ -8,7 +8,7 @@ use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
     Action, AnyId, BackendEvent, ContentType, Event, Headless, Id, Key, Mods, Preedit, PreeditSegment, Rect,
-    Role, Ui, UiOptions,
+    Role, Scale, Ui, UiOptions,
     widgets::{Button, Column, NumberField, Place, RichBlock, RichEdit, RichEditor, TextArea},
 };
 use oscar_ui_gallery::{HEIGHT, WIDTH, m};
@@ -83,7 +83,7 @@ impl World {
         let options = UiOptions {
             width: WIDTH,
             height: HEIGHT,
-            scale: 1,
+            scale: Scale::ONE,
             text: text(),
             intl: Intl::new(&["en"]),
         };
@@ -807,7 +807,7 @@ mod composing {
         let options = UiOptions {
             width: WIDTH * 2,
             height: HEIGHT * 2,
-            scale: 2,
+            scale: Scale::whole(2),
             text: text(),
             intl: Intl::new(&["en"]),
         };

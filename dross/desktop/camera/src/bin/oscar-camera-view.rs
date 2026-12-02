@@ -11,7 +11,7 @@ use oscar_camera_view::{HEIGHT, PREVIEW, WIDTH, m, preview};
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{BackendError, Event, Ui, UiOptions, widgets::{Checkbox, Image, Label, Picture, Row, Select}};
+use oscar_ui::{BackendError, Event, Scale, Ui, UiOptions, widgets::{Checkbox, Image, Label, Picture, Row, Select}};
 use oscar_ui_native::{WindowBackend, preferences};
 
 fn soon() -> Deadline {
@@ -47,7 +47,7 @@ fn run(b: &Bootstrap) -> Result<(), BackendError> {
     let backend = WindowBackend::open(channel, WIDTH, HEIGHT, &title).map_err(|_| BackendError::Disconnected)?;
     let mut text = TextSystem::new(4 << 20);
     let _ = register_fonts(&mut text, b);
-    let mut ui = Ui::open(backend, UiOptions { width: WIDTH, height: HEIGHT, scale: 1, text, intl })?;
+    let mut ui = Ui::open(backend, UiOptions { width: WIDTH, height: HEIGHT, scale: Scale::ONE, text, intl })?;
     let root = ui.root();
     let image = ui.add(root, Image::new(m::preview()).fixed_size(PREVIEW.0, PREVIEW.1));
     let bar = ui.add(root, Row::new().gap(12).padding(4));

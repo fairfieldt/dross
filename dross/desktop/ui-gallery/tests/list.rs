@@ -2,7 +2,7 @@
 mod harness;
 use harness::{center, click, drain, key, key_with, later, open, type_text};
 use oscar_ui::{
-    Action, BackendEvent, Event, Headless, Id, Input, Item, Key, Mods, Role, Ui,
+    Action, BackendEvent, Event, Headless, Id, Input, Item, Key, Mods, Role, Scale, Ui,
     widgets::{Column, Icon, List, ListRow, Mark, RichLine, Scroll},
 };
 use oscar_ui_gallery::{HEIGHT, WIDTH, m};
@@ -978,7 +978,7 @@ fn a_list_works_at_double_scale() {
     let options = oscar_ui::UiOptions {
         width: WIDTH * 2,
         height: HEIGHT * 2,
-        scale: 2,
+        scale: Scale::whole(2),
         text: harness::text(),
         intl: oscar_intl::Intl::new(&["en"]),
     };

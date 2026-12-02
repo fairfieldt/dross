@@ -2,7 +2,7 @@
 use crate::{
     Action, AnyId, Backend, BackendError, BackendEvent, Container, Cursor, Handled, Headless, Id,
     Input, InputEvent, Item, Key, KeyState, Mods, PaintCx, Preedit, Proposal, Rect, Relation, Role,
-    Size, State, TextState, Theme, Widget,
+    Scale, Size, State, TextState, Theme, Widget,
     dialog::Held,
     tree::{self, Tree},
     widget::{Cx, DefaultRole, Shared, merge_damage},
@@ -85,7 +85,8 @@ pub struct UiOptions {
     /// In physical pixels.
     pub width: u32,
     pub height: u32,
-    pub scale: u32,
+    /// Physical pixels to a logical one: `Scale::ONE`, `Scale::whole(2)`, or a fraction, as `Scale::from_factor(1.25)`.
+    pub scale: Scale,
     pub text: TextSystem,
     pub intl: Intl,
 }
@@ -281,7 +282,7 @@ impl<B: Backend> Ui<B> {
             options.width = w;
             options.height = h;
         }
-        let scale = options.scale.max(1);
+        let scale = options.scale;
         let canvas =
             Canvas::new(options.width, options.height).map_err(|_| BackendError::Protocol)?;
         let language = String::from(options.intl.language());
@@ -289,7 +290,7 @@ impl<B: Backend> Ui<B> {
         let theme = Theme::default();
         // The root's background is what damaged areas are repainted over.
         let (root, _) = tree.insert(Box::new(Column::new().background(theme.face)), None);
-        let (width, height) = (options.width / scale, options.height / scale);
+        let (width, height) = (scale.window(options.width), scale.window(options.height));
         let opened_at = backend.now();
         let mut ui = Self {
             backend,
@@ -371,7 +372,7 @@ impl<B: Backend> Ui<B> {
         let title = self.title_of(title);
         let (backend, width, height) =
             self.backend
-                .open_child(width * scale, height * scale, &title, relation)?;
+                .open_child(scale.size(width), scale.size(height), &title, relation)?;
         let text = self.shared.text.another(CHILD_GLYPHS);
         let intl = self.shared.intl.another();
         Ui::open(
@@ -400,8 +401,8 @@ impl<B: Backend> Ui<B> {
         Ui::open(
             Headless::default(),
             UiOptions {
-                width: width * scale,
-                height: height * scale,
+                width: scale.size(width),
+                height: scale.size(height),
                 scale,
                 text,
                 intl,
@@ -427,7 +428,7 @@ impl<B: Backend> Ui<B> {
         measure_node(&mut self.tree, &mut self.shared, self.root, wrapped).height
     }
 
-    pub(crate) fn scale(&self) -> u32 {
+    pub fn scale(&self) -> Scale {
         self.shared.scale
     }
 
@@ -806,11 +807,13 @@ impl<B: Backend> Ui<B> {
         state.widget = ((node.generation as u64) << 32) | (index as u64 + 1);
         state.revision = 0;
         let (x, y) = self.tree.origin(index);
-        let scale = self.shared.scale;
-        state.caret.x = state.caret.x.saturating_add(x).saturating_mul(scale as i32);
-        state.caret.y = state.caret.y.saturating_add(y).saturating_mul(scale as i32);
-        state.caret.w = state.caret.w.saturating_mul(scale);
-        state.caret.h = state.caret.h.saturating_mul(scale);
+        let caret = state.caret;
+        state.caret = self.shared.scale.rect(Rect::new(
+            caret.x.saturating_add(x),
+            caret.y.saturating_add(y),
+            caret.w,
+            caret.h,
+        ));
         Some(state)
     }
     fn sync_text_input(&mut self) -> Result<(), BackendError> {
@@ -1105,7 +1108,7 @@ impl<B: Backend> Ui<B> {
         let scale = self.shared.scale;
         let rtl = self.shared.intl.direction() == oscar_intl::Dir::Rtl;
         let style = oscar_text::Style {
-            size: self.shared.theme.text_size.saturating_mul(scale),
+            size: scale.text_size(self.shared.theme.text_size),
             locale: Some(&self.shared.language),
             direction: if rtl {
                 oscar_text::Direction::Rtl
@@ -1115,8 +1118,8 @@ impl<B: Backend> Ui<B> {
             ..oscar_text::Style::default()
         };
         let layout = self.shared.text.layout(&text, &style, None);
-        let width = layout.width().div_ceil(scale) + TIP_PAD_X * 2;
-        let height = layout.height().div_ceil(scale) + TIP_PAD_Y * 2;
+        let width = scale.logical(layout.width()) + TIP_PAD_X * 2;
+        let height = scale.logical(layout.height()) + TIP_PAD_Y * 2;
         // Below the control or the part of it, and from its starting side, kept on screen.
         let (x, y) = self.tree.origin(hover.id.index);
         let (x, y) = (x + hover.part.x, y + hover.part.y);
@@ -1149,8 +1152,7 @@ impl<B: Backend> Ui<B> {
             return;
         };
         let scale = self.shared.scale;
-        let origin = (tip.rect.x * scale as i32, tip.rect.y * scale as i32);
-        let area = Rect::new(origin.0, origin.1, tip.rect.w * scale, tip.rect.h * scale);
+        let area = scale.rect(tip.rect);
         let clip = clip.intersect(area);
         if clip.w == 0 || clip.h == 0 {
             return;
@@ -1161,7 +1163,8 @@ impl<B: Backend> Ui<B> {
             text: &mut self.shared.text,
             theme: &self.shared.theme,
             scale,
-            origin,
+            at: (tip.rect.x, tip.rect.y),
+            offset: (0, 0),
             clip,
             width: w,
             height: h,
@@ -1172,10 +1175,7 @@ impl<B: Backend> Ui<B> {
         };
         let (fill, ink) = (cx.theme().tooltip, cx.theme().ink);
         cx.fill(Rect::new(0, 0, w, h), fill);
-        cx.fill(Rect::new(0, 0, w, 1), ink);
-        cx.fill(Rect::new(0, h as i32 - 1, w, 1), ink);
-        cx.fill(Rect::new(0, 0, 1, h), ink);
-        cx.fill(Rect::new(w as i32 - 1, 0, 1, h), ink);
+        cx.outline(Rect::new(0, 0, w, h), ink);
         cx.text(&tip.layout, TIP_PAD_X as i32, TIP_PAD_Y as i32, ink);
     }
 
@@ -1278,7 +1278,7 @@ impl<B: Backend> Ui<B> {
     fn resize(&mut self, width: u32, height: u32) -> Result<(), BackendError> {
         self.canvas = Canvas::new(width, height).map_err(|_| BackendError::Protocol)?;
         let scale = self.shared.scale;
-        (self.width, self.height) = (width / scale, height / scale);
+        (self.width, self.height) = (scale.window(width), scale.window(height));
         self.tip = None;
         self.tip_at = None;
         self.shared.close_overlay = self.shared.overlay.is_some();
@@ -1301,7 +1301,7 @@ impl<B: Backend> Ui<B> {
     pub fn set_resizable(&mut self, min_width: u32, min_height: u32) -> Result<(), BackendError> {
         let scale = self.shared.scale;
         self.backend
-            .set_resizable(min_width * scale, min_height * scale)
+            .set_resizable(scale.size(min_width), scale.size(min_height))
     }
 
     /// Lays out and paints what changed, if the previous frame was taken. Changes wait and
@@ -1342,16 +1342,12 @@ impl<B: Backend> Ui<B> {
         let scale = self.shared.scale;
         let mut physical = Vec::with_capacity(damage.len());
         for rect in &damage {
-            let clip = Rect::new(
-                rect.x * scale as i32,
-                rect.y * scale as i32,
-                rect.w * scale,
-                rect.h * scale,
-            );
+            // A fractional scale's last logical pixel can reach past the window's edge.
+            let clip = scale.rect(*rect).intersect(self.canvas.bounds());
             physical.push(clip);
-            self.paint_node(self.root, (0, 0), clip, true);
+            self.paint_node(self.root, (0, 0), (0, 0), clip, true);
             if let Some(overlay) = self.shared.overlay.filter(|_| self.popup.is_none()) {
-                self.paint_node(overlay, (0, 0), clip, true);
+                self.paint_node(overlay, (0, 0), (0, 0), clip, true);
             }
             self.paint_tip(clip);
         }
@@ -1391,25 +1387,22 @@ impl<B: Backend> Ui<B> {
         };
         let scale = self.shared.scale;
         let rect = self.tree.nodes[overlay as usize].rect;
-        let origin = (-(rect.x * scale as i32), -(rect.y * scale as i32));
+        let origin = (-scale.position(rect.x), -scale.position(rect.y));
         let face = self.shared.theme.face;
         // Painting goes to `self.canvas`, so the popup's takes its place for now.
         core::mem::swap(&mut self.canvas, &mut canvas);
         let window = &canvas;
         let mut physical = Vec::with_capacity(damage.len());
         for part in &damage {
-            let clip = Rect::new(
-                (part.x - rect.x) * scale as i32,
-                (part.y - rect.y) * scale as i32,
-                part.w * scale,
-                part.h * scale,
-            );
+            let placed = scale.rect(*part);
+            let clip = Rect::new(placed.x + origin.0, placed.y + origin.1, placed.w, placed.h)
+                .intersect(self.canvas.bounds());
             physical.push(clip);
             // What a popup leaves out of its rectangle, as between a menu and its submenu, looks like it isn't there:
             // the window, as far as the window goes.
             self.canvas.fill(clip, face);
             copy_from_window(&mut self.canvas, window, origin, clip);
-            self.paint_node(overlay, origin, clip, true);
+            self.paint_node(overlay, (0, 0), origin, clip, true);
         }
         core::mem::swap(&mut self.canvas, &mut canvas);
         let result = self
@@ -1435,17 +1428,16 @@ impl<B: Backend> Ui<B> {
         });
         let state = wanted.map_or(TextState::default(), |(focus, input)| {
             let (x, y) = self.tree.origin(focus);
-            let scale = self.shared.scale;
             let caret = input.caret;
             TextState {
                 enabled: true,
                 content_type: input.content_type,
-                caret_rect: Rect::new(
-                    x.saturating_add(caret.x).saturating_mul(scale as i32),
-                    y.saturating_add(caret.y).saturating_mul(scale as i32),
-                    caret.w.saturating_mul(scale),
-                    caret.h.saturating_mul(scale),
-                ),
+                caret_rect: self.shared.scale.rect(Rect::new(
+                    x.saturating_add(caret.x),
+                    y.saturating_add(caret.y),
+                    caret.w,
+                    caret.h,
+                )),
             }
         });
         // Off and on again ends what the input method thinks is being composed.
@@ -1513,26 +1505,25 @@ impl<B: Backend> Ui<B> {
         }
     }
 
-    /// Paints a control and its children, in physical pixels, parents first. A control is enabled
-    /// only if everything around it is.
+    /// Paints a control and its children, parents first, within `clip` in physical pixels. `parent` is the logical
+    /// corner of what holds it, and `offset` is added to every physical position, as a popup's canvas needs. A control
+    /// is enabled only if everything around it is.
     fn paint_node(
         &mut self,
         index: u32,
-        parent_origin: (i32, i32),
+        parent: (i32, i32),
+        offset: (i32, i32),
         clip: Rect,
         around_enabled: bool,
     ) {
         let node = &self.tree.nodes[index as usize];
         let scale = self.shared.scale;
-        let origin = (
-            parent_origin
-                .0
-                .saturating_add(node.rect.x.saturating_mul(scale as i32)),
-            parent_origin
-                .1
-                .saturating_add(node.rect.y.saturating_mul(scale as i32)),
+        let at = (
+            parent.0.saturating_add(node.rect.x),
+            parent.1.saturating_add(node.rect.y),
         );
-        let area = Rect::new(origin.0, origin.1, node.rect.w * scale, node.rect.h * scale);
+        let placed = scale.rect(Rect::new(at.0, at.1, node.rect.w, node.rect.h));
+        let area = Rect::new(placed.x + offset.0, placed.y + offset.1, placed.w, placed.h);
         let clip = clip.intersect(area);
         if clip.w == 0 || clip.h == 0 {
             return;
@@ -1546,7 +1537,8 @@ impl<B: Backend> Ui<B> {
             text: &mut self.shared.text,
             theme: &self.shared.theme,
             scale,
-            origin,
+            at,
+            offset,
             clip,
             width: node.rect.w,
             height: node.rect.h,
@@ -1564,9 +1556,9 @@ impl<B: Backend> Ui<B> {
                 .get_or_insert(now.saturating_add(after));
         }
         let count = self.tree.nodes[index as usize].children.len();
-        for at in 0..count {
-            let child = self.tree.nodes[index as usize].children[at];
-            self.paint_node(child, origin, clip, enabled);
+        for nth in 0..count {
+            let child = self.tree.nodes[index as usize].children[nth];
+            self.paint_node(child, at, offset, clip, enabled);
         }
     }
 
@@ -1756,16 +1748,11 @@ impl<B: Backend> Ui<B> {
 
     fn ask_backend(&mut self, anchor: Rect, size: Size) -> bool {
         let scale = self.shared.scale;
-        let physical = Rect::new(
-            anchor.x.saturating_mul(scale as i32),
-            anchor.y.saturating_mul(scale as i32),
-            anchor.w.saturating_mul(scale),
-            anchor.h.saturating_mul(scale),
-        );
+        let physical = scale.rect(anchor);
         // The window server cuts it down to the screen anyway, and it scrolls what's cut.
         let most = oscar_desktop::protocol::MAX_DIMENSION;
-        let width = size.width.saturating_mul(scale).clamp(1, most);
-        let height = size.height.saturating_mul(scale).clamp(1, most);
+        let width = scale.size(size.width).clamp(1, most);
+        let height = scale.size(size.height).clamp(1, most);
         matches!(self.backend.open_popup(physical, width, height), Ok(true))
     }
 
@@ -1777,10 +1764,10 @@ impl<B: Backend> Ui<B> {
         let scale = self.shared.scale;
         let logical = |r: Rect| {
             Rect::new(
-                r.x.div_euclid(scale as i32),
-                r.y.div_euclid(scale as i32),
-                r.w / scale,
-                r.h / scale,
+                scale.point(r.x),
+                scale.point(r.y),
+                scale.window(r.w),
+                scale.window(r.h),
             )
         };
         let rect = logical(placed);
@@ -1947,8 +1934,8 @@ impl<B: Backend> Ui<B> {
     }
 
     fn route_pointer(&mut self, x: i32, y: i32, down: bool) {
-        let scale = self.shared.scale as i32;
-        let (x, y) = (x.div_euclid(scale), y.div_euclid(scale));
+        let scale = self.shared.scale;
+        let (x, y) = (scale.point(x), scale.point(y));
         let was_down = core::mem::replace(&mut self.pointer_down, down);
         let moved = self.pointer != (x, y);
         self.pointer = (x, y);
@@ -2037,8 +2024,8 @@ impl<B: Backend> Ui<B> {
     /// Offers the wheel to what the pointer is over, then what's around it.
     fn wheel(&mut self, x: i32, y: i32, delta: i32) {
         self.quiet_tip();
-        let scale = self.shared.scale as i32;
-        let (x, y) = (x.div_euclid(scale), y.div_euclid(scale));
+        let scale = self.shared.scale;
+        let (x, y) = (scale.point(x), scale.point(y));
         // An open popup takes the wheel, or lets it go nowhere if the pointer's outside it.
         if let Some(overlay) = self.shared.overlay {
             if self.tree.nodes[overlay as usize].rect.contains(x, y) {
@@ -2074,8 +2061,8 @@ impl<B: Backend> Ui<B> {
         if self.shared.needs_layout {
             self.layout();
         }
-        let scale = self.shared.scale as i32;
-        let (x, y) = (x.div_euclid(scale), y.div_euclid(scale));
+        let scale = self.shared.scale;
+        let (x, y) = (scale.point(x), scale.point(y));
         let mut at = hit(&self.tree, self.root, x, y);
         if let Some(target) = at {
             let focus = focus_ancestor(&self.tree, target);

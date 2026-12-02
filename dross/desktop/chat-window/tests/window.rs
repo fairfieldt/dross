@@ -1,7 +1,7 @@
 use oscar_chat_window::{ChatWindow, Failure, HEIGHT, Request, WIDTH, m, sample_conversation};
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_ui::{Event, Headless, Input, Key, Mods, Role, Ui, UiOptions};
+use oscar_ui::{Event, Headless, Input, Key, Mods, Role, Scale, Ui, UiOptions};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -34,7 +34,7 @@ fn opened() -> (Ui<Headless>, ChatWindow) {
     let options = UiOptions {
         width: WIDTH,
         height: HEIGHT,
-        scale: 1,
+        scale: Scale::ONE,
         text: text(),
         intl: Intl::new(&["en"]),
     };

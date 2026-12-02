@@ -2,7 +2,7 @@
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
-    Action, AnyId, Event, Headless, Info, Input, Key, Mods, Rect, Role, Ui, UiOptions,
+    Action, AnyId, Event, Headless, Info, Input, Key, Mods, Rect, Role, Scale, Ui, UiOptions,
     widgets::{
         Button, Checkbox, Column, Grid, Icon, IconView, Image, Label, MenuBar, MenuButton, MenuEntry, MenuItem, NumberField, Picture, Row,
         ProgressBar, RadioGroup, Ruler, Scroll, Select, Slider, Split, Stack, TextArea, ToolButton, primary_shift_shortcut, primary_shortcut,
@@ -41,7 +41,7 @@ fn open(locale: &str) -> Ui<Headless> {
     let options = UiOptions {
         width: WIDTH,
         height: HEIGHT,
-        scale: 1,
+        scale: Scale::ONE,
         text: text(),
         intl: Intl::new(&[locale]),
     };
@@ -946,7 +946,7 @@ fn a_clickable_image_is_a_control() {
 
 #[test]
 fn an_image_scales_with_the_window() {
-    let options = UiOptions { width: WIDTH * 2, height: HEIGHT * 2, scale: 2, text: text(), intl: Intl::new(&["en"]) };
+    let options = UiOptions { width: WIDTH * 2, height: HEIGHT * 2, scale: Scale::whole(2), text: text(), intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let root = ui.root();
     let row = ui.add(root, Row::new());
@@ -1978,7 +1978,7 @@ fn a_row_shares_a_baseline_at_every_scale() {
         let options = UiOptions {
             width: 600 * scale,
             height: 100 * scale,
-            scale,
+            scale: scale.into(),
             text: text(),
             intl: Intl::new(&["en"]),
         };

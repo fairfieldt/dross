@@ -8,7 +8,7 @@
 use super::{Icon, document::chevron, tool::draw_icon, type_ahead::TypeAhead};
 use crate::{
     Action, Anchor, Cx, Dir, Event, Handled, InputEvent, Item, Key, Mods, Msg, PaintCx, Proposal, Rect,
-    Role, Semantics, Size, State, Widget, m,
+    Role, Scale, Semantics, Size, State, Widget, m,
 };
 use alloc::{string::String, vec, vec::Vec};
 use core::ops::Range;
@@ -300,7 +300,7 @@ pub struct List {
     width: u32,
     height: u32,
     rtl: bool,
-    scale: u32,
+    scale: Scale,
     /// The least height of a line of title and of detail, which is what's guessed.
     line: u32,
     small_line: u32,
@@ -331,7 +331,7 @@ impl List {
             width: 0,
             height: 0,
             rtl: false,
-            scale: 1,
+            scale: Scale::ONE,
             line: 0,
             small_line: 0,
             row_least: 0,
@@ -540,7 +540,7 @@ impl List {
         let scale = self.scale;
         let rtl = self.rtl;
         let (line_height, small_line, baselines) = (self.line, self.small_line, self.baselines);
-        let wide = |layout: &Option<TextLayout>| layout.as_ref().map_or(0, TextLayout::width).div_ceil(scale);
+        let wide = |layout: &Option<TextLayout>| scale.logical(layout.as_ref().map_or(0, TextLayout::width));
         let (ellipsis, small_ellipsis) = (wide(&self.ellipsis), wide(&self.small_ellipsis));
         let laid = &mut self.rows[at];
         if laid.fitted == width && laid.title.is_some() {
@@ -561,13 +561,13 @@ impl List {
         let room = width.saturating_sub(row.lead() + PAD_X);
         // Each part at the far end takes its width and a gap.
         let tail = laid.badge.as_ref().map_or(0, |badge| badge_width(badge, scale) + TAIL_GAP)
-            + laid.trailing.as_ref().map_or(0, |trailing| trailing.width().div_ceil(scale) + TAIL_GAP);
+            + laid.trailing.as_ref().map_or(0, |trailing| scale.logical(trailing.width()) + TAIL_GAP);
         // A single line is cut where it's drawn, so a new width costs it nothing and it shows all that
         // fits. Lines that wrap keep room for an ellipsis on their last, if they have a limit.
         let keep = |lines: u8, ellipsis: u32| if lines > 1 { ellipsis } else { 0 };
         let title_room = room.saturating_sub(tail + keep(row.title_lines, ellipsis)).max(8);
         let detail_room = room.saturating_sub(keep(row.detail_lines, small_ellipsis)).max(8);
-        let wrap = |lines: u8, room: u32| (lines != 1).then_some(room * scale);
+        let wrap = |lines: u8, room: u32| (lines != 1).then_some(scale.physical(room));
         let (title_wrap, detail_wrap) = (wrap(row.title_lines, title_room), wrap(row.detail_lines, detail_room));
         if laid.title.is_none() {
             let title = clean::display(&row.title);
@@ -605,10 +605,10 @@ impl List {
                 0 => title.height(),
                 most => title.height_of(most as usize),
             };
-            (lift(baselines.0, title.baseline(), scale) as u32 + lines.div_ceil(scale)).max(line_height)
+            (lift(baselines.0, title.baseline(), scale) as u32 + scale.logical(lines)).max(line_height)
         });
         for (line, shown) in detail_shown(row, laid.detail.as_deref().unwrap_or(&[])) {
-            text += (lift(baselines.1, line.baseline(), scale) as u32 + line.height_of(shown).div_ceil(scale)).max(small_line);
+            text += (lift(baselines.1, line.baseline(), scale) as u32 + scale.logical(line.height_of(shown))).max(small_line);
         }
         let least = if matches!(row.mark, Some(Mark::Icon(..))) { ICON } else { 0 };
         let height = (text.max(least) + PAD_Y * 2).max(self.row_least);
@@ -812,7 +812,7 @@ impl List {
         let over = |color: u32| if lit { theme.selection_ink } else { color };
         let top = y + PAD_Y as i32;
         let text_y = top + lift(self.baselines.0, title.baseline(), scale);
-        let line = title.height_of(1).div_ceil(scale) as i32;
+        let line = scale.logical(title.height_of(1)) as i32;
         let middle = text_y + line / 2;
         if let RowKind::Disclosure { open, .. } = row.kind {
             let at = self.mirror(row.indent(), CHEVRON);
@@ -827,7 +827,9 @@ impl List {
             }
             Some(Mark::Icon(icon, color)) => {
                 let x = self.mirror(row.indent() + chevron_room, ICON);
-                draw_icon(cx, &icon, x, (middle - ICON as i32 / 2).max(y + PAD_Y as i32), over(color), false);
+                let top = (middle - ICON as i32 / 2).max(y + PAD_Y as i32);
+                let room = Rect::new(x - MARK_GAP as i32 / 2, top, ICON + MARK_GAP, ICON);
+                draw_icon(cx, &icon, x, top, room, over(color), false);
             }
             Some(Mark::NoDot) | None => {}
         }
@@ -835,18 +837,19 @@ impl List {
         let mut end = PAD_X;
         if let Some(badge) = &laid.badge {
             let wide = badge_width(badge, scale);
-            let high = badge.height().div_ceil(scale);
+            let high = scale.logical(badge.height());
             let x = self.at_far_end(end, wide);
             let (fill, ink) = if lit { (theme.selection_ink, theme.selection) } else { (theme.accent, theme.ink) };
             pill(cx, Rect::new(x, middle - high as i32 / 2, wide, high), fill);
-            let inset = (wide - badge.width().div_ceil(scale)) as i32 / 2;
+            let inset = (wide - scale.logical(badge.width())) as i32 / 2;
             cx.text(badge, x + inset, middle - high as i32 / 2, ink);
             end += wide + TAIL_GAP;
         }
         if let Some(trailing) = &laid.trailing {
-            let wide = trailing.width().div_ceil(scale);
+            let wide = scale.logical(trailing.width());
             let x = self.at_far_end(end, wide);
-            let baseline = text_y + title.baseline() / scale as i32 - trailing.baseline() / scale as i32;
+            let baseline =
+                text_y + scale.logical_toward_zero(title.baseline()) - scale.logical_toward_zero(trailing.baseline());
             cx.text(trailing, x, baseline, over(theme.disabled_ink));
         }
         let ink = match row.kind {
@@ -898,19 +901,14 @@ impl List {
         let (lead, room) = place;
         let scale = cx.scale();
         let (offset, advance) = layout.line_span(0);
-        let wide = advance.div_ceil(scale);
-        let height = layout.height_of(1).div_ceil(scale);
+        let wide = scale.logical(advance);
+        let height = scale.logical(layout.height_of(1));
         let left = self.mirror(lead, room);
-        let inset = offset / scale as i32;
+        let inset = scale.logical_toward_zero(offset);
         let draw = |cx: &mut PaintCx, x: i32, area: Rect| {
             if forced {
                 // All of it takes the one color, as a selected row needs.
-                let only = oscar_text::Bounds {
-                    x: (area.x - x) * scale as i32,
-                    y: 0,
-                    width: area.w * scale,
-                    height: area.h * scale,
-                };
+                let only = cx.text_bounds(x, area.y, area);
                 cx.rich_text(layout, x, y, color, Some(1), Some(only));
             } else {
                 cx.rich_text_within(layout, x, y, color, Some(1), area);
@@ -921,7 +919,7 @@ impl List {
             draw(cx, at - inset, Rect::new(at, y, wide, height));
             return y + height as i32;
         }
-        let dots = ellipsis.width().div_ceil(scale);
+        let dots = scale.logical(ellipsis.width());
         let kept = room.saturating_sub(dots).min(wide);
         if layout.is_rtl() {
             // It reads from its right end, so that's the part to keep.
@@ -952,7 +950,7 @@ impl List {
         let (lead, room) = place;
         let (lines, cut) = shown;
         let scale = cx.scale();
-        let wide = ellipsis.width().div_ceil(scale) as i32;
+        let wide = scale.logical(ellipsis.width()) as i32;
         let para_rtl = layout.is_rtl();
         // Text that reads against the list still starts at the list's start, ellipsis and all.
         let shift = match (cut && para_rtl != self.rtl, self.rtl) {
@@ -961,16 +959,16 @@ impl List {
             (true, false) => wide,
         };
         let x = self.mirror(lead, room) + shift;
-        let height = layout.height_of(lines).div_ceil(scale);
+        let height = scale.logical(layout.height_of(lines));
         // With `only`, all of it takes the one color, as a selected row needs.
-        let only = forced.then_some(oscar_text::Bounds { x: 0, y: 0, width: room * scale, height: height * scale });
+        let only = forced.then(|| cx.text_bounds(x, y, Rect::new(x, y, room, height)));
         cx.rich_text(layout, x, y, color, Some(lines), only);
         if cut {
             let (offset, advance) = layout.line_span(lines - 1);
-            let line_left = x + offset / scale as i32;
-            let at = if para_rtl { line_left - wide } else { line_left + advance.div_ceil(scale) as i32 };
+            let line_left = x + scale.logical_toward_zero(offset);
+            let at = if para_rtl { line_left - wide } else { line_left + scale.logical(advance) as i32 };
             let last_line = layout.height_of(lines) - layout.height_of(lines - 1);
-            let line_y = y + (height - last_line.div_ceil(scale)) as i32;
+            let line_y = y + (height - scale.logical(last_line)) as i32;
             cx.text(ellipsis, at, line_y, color);
         }
         y + height as i32
@@ -997,9 +995,8 @@ fn strut_for(language: &str) -> &'static str {
 
 /// How far text sits below the top of its line, to keep to the line's baseline, in logical pixels. A baseline higher
 /// than the line's has nothing to do. Both are in physical pixels.
-fn lift(line: i32, text: i32, scale: u32) -> i32 {
-    let scale = scale as i32;
-    (line.div_euclid(scale) - text.div_euclid(scale)).max(0)
+fn lift(line: i32, text: i32, scale: Scale) -> i32 {
+    (scale.logical_floor(line) - scale.logical_floor(text)).max(0)
 }
 
 /// How text of one direction should sit in a list of another: at the start of the list, not its own.
@@ -1021,8 +1018,8 @@ fn detail_shown<'a>(row: &ListRow, lines: &'a [RichLayout]) -> impl Iterator<Ite
 }
 
 /// A pill grows with its digits, and is never narrower than it's tall.
-fn badge_width(badge: &TextLayout, scale: u32) -> u32 {
-    (badge.width().div_ceil(scale) + BADGE_PAD * 2).max(badge.height().div_ceil(scale))
+fn badge_width(badge: &TextLayout, scale: Scale) -> u32 {
+    (scale.logical(badge.width()) + BADGE_PAD * 2).max(scale.logical(badge.height()))
 }
 
 /// A waiting event about a row follows it, and goes if it went.
@@ -1045,6 +1042,9 @@ fn follow_events(cx: &mut Cx, moved: &[Option<usize>]) {
 }
 
 fn dot(cx: &mut PaintCx, x: i32, y: i32, color: u32) {
+    if !cx.scale().is_whole() {
+        return cx.disc(Rect::new(x, y, DOT, DOT), color, 0, color, color);
+    }
     for (row, inset) in [2, 1, 0, 0, 0, 0, 1, 2].into_iter().enumerate() {
         cx.fill(Rect::new(x + inset, y + row as i32, DOT - inset as u32 * 2, 1), color);
     }

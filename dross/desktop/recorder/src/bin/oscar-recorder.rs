@@ -19,7 +19,7 @@ use oscar_intl::Intl;
 use oscar_recorder::{HEIGHT, MAX_FRAMES, Recorder, Request, WAV_HEADER, WIDTH, Why, file_name, m, mix, wav_header};
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{Ui, UiOptions};
+use oscar_ui::{Scale, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
 fn soon() -> Deadline {
@@ -142,7 +142,7 @@ fn main(bootstrap: Handle) -> i32 {
         println!("the window server refused the window");
         return 1;
     };
-    let Ok(mut ui) = Ui::open(backend, UiOptions { width: WIDTH, height: HEIGHT, scale: 1, text, intl }) else {
+    let Ok(mut ui) = Ui::open(backend, UiOptions { width: WIDTH, height: HEIGHT, scale: Scale::ONE, text, intl }) else {
         println!("can't open the window");
         return 1;
     };

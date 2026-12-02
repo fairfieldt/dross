@@ -11,7 +11,7 @@ use crate::{
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use oscar_text::{Bounds, Caret, Direction, Family, RichLayout, Span, Style, TextLayout, TextSystem};
 use oscar_ui::{
-    ContentType, Cursor, Cx, Event, Handled, InputEvent, Key as UiKey, Mods, PaintCx, Preedit, Proposal, Rect, Role, Semantics, Size, TextInput,
+    ContentType, Cursor, Cx, Event, Handled, InputEvent, Key as UiKey, Mods, PaintCx, Preedit, Proposal, Rect, Role, Scale, Semantics, Size, TextInput,
     Widget,
 };
 use ropey::Rope;
@@ -88,7 +88,7 @@ pub struct AsciiPainter {
     pub baseline: i32,
     /// How far text sits below a row's top.
     pub raise: i32,
-    measured_for: u32,
+    measured_for: Option<Scale>,
 }
 
 impl AsciiPainter {
@@ -100,27 +100,27 @@ impl AsciiPainter {
             line_height: 18,
             baseline: 14,
             raise: 0,
-            measured_for: 0,
+            measured_for: None,
         }
     }
 
-    pub fn style(scale: u32) -> Style<'static> {
-        Style { size: FONT_SIZE * scale, family: Family::Mono, direction: Direction::Ltr, ..Style::default() }
+    pub fn style(scale: Scale) -> Style<'static> {
+        Style { size: scale.text_size(FONT_SIZE), family: Family::Mono, direction: Direction::Ltr, ..Style::default() }
     }
 
     /// Measures the face at this scale, once.
-    pub fn measure(&mut self, text: &mut TextSystem, scale: u32) {
-        if self.measured_for == scale {
+    pub fn measure(&mut self, text: &mut TextSystem, scale: Scale) {
+        if self.measured_for == Some(scale) {
             return;
         }
-        self.measured_for = scale;
+        self.measured_for = Some(scale);
         let style = Self::style(scale);
         let long = "M".repeat(1000);
         let width = text.layout(&long, &style, None).width();
         self.advance = (width as u64 * 1024 / 1000) as u32;
         let one = text.layout("M", &style, None);
         // Room for what's a little taller, such as Han, which comes out a pixel more at this size.
-        self.line_height = one.height() as i32 + scale as i32;
+        self.line_height = one.height() as i32 + scale.physical(1) as i32;
         self.baseline = one.baseline();
         self.raise = 0;
         for slot in &mut self.masks {
@@ -153,7 +153,7 @@ impl AsciiPainter {
     }
 
     /// Makes sure each of these has its mask for where a digit of a line number falls.
-    fn prepare_digits(&mut self, text: &mut TextSystem, scale: u32, cell: usize) {
+    fn prepare_digits(&mut self, text: &mut TextSystem, scale: Scale, cell: usize) {
         let quarter = (self.quarters(cell) & 3) as usize;
         for b in b'0'..=b'9' {
             if self.masks[b as usize][quarter].is_none() {
@@ -163,7 +163,7 @@ impl AsciiPainter {
     }
 
     /// Makes sure every byte of this text has its mask for where it falls, starting at this cell.
-    fn prepare(&mut self, text: &mut TextSystem, scale: u32, bytes: &[u8], first_cell: usize) {
+    fn prepare(&mut self, text: &mut TextSystem, scale: Scale, bytes: &[u8], first_cell: usize) {
         for (at, &b) in bytes.iter().enumerate() {
             if !(0x21..0x7f).contains(&b) {
                 continue;
@@ -175,7 +175,7 @@ impl AsciiPainter {
         }
     }
 
-    fn make(&mut self, text: &mut TextSystem, scale: u32, byte: u8, quarter: usize) {
+    fn make(&mut self, text: &mut TextSystem, scale: Scale, byte: u8, quarter: usize) {
         if self.layouts[byte as usize].is_none() {
             let one = [byte];
             let glyph = core::str::from_utf8(&one).unwrap_or("?");
@@ -334,7 +334,7 @@ fn long_window(buffer: &Buffer, line: usize, col: usize) -> usize {
 /// Everything about how lines are drawn that doesn't change with the line.
 struct RowContext<'a> {
     tabstop: usize,
-    scale: u32,
+    scale: Scale,
     pattern: Option<&'a Pattern>,
 }
 
@@ -383,7 +383,7 @@ fn make_row(text_system: &mut TextSystem, painter: &mut AsciiPainter, buffer: &m
     row
 }
 
-fn shape(text_system: &mut TextSystem, text: &str, inks: &[u8], composing: Option<(u32, u32)>, scale: u32) -> RichLayout {
+fn shape(text_system: &mut TextSystem, text: &str, inks: &[u8], composing: Option<(u32, u32)>, scale: Scale) -> RichLayout {
     let mut spans = Vec::new();
     let mut at = 0;
     while at < inks.len() {
@@ -468,7 +468,7 @@ pub struct CodeEditor {
     fit: usize,
     /// Physical pixels from the corner to where text begins.
     gutter: i32,
-    scale: u32,
+    scale: Scale,
     gutter_cells: usize,
     /// How far along the lines the view is, in physical pixels.
     left: i32,
@@ -503,7 +503,7 @@ impl CodeEditor {
             rows: Vec::new(),
             fit: 0,
             gutter: 0,
-            scale: 1,
+            scale: Scale::ONE,
             gutter_cells: 0,
             left: 0,
             top: 0,
@@ -540,7 +540,7 @@ impl CodeEditor {
 
     /// How many cells fit across, past the gutter.
     pub fn cols(&self) -> usize {
-        let across = (self.width as i32 * self.scale as i32 - self.gutter).max(0) as u64;
+        let across = (self.scale.physical_signed(self.width as i32) - self.gutter).max(0) as u64;
         (across * 1024 / self.painter.advance.max(1) as u64) as usize
     }
 
@@ -564,12 +564,12 @@ impl CodeEditor {
         self.rows.iter().find(|row| row.line == line).map(|row| row.text.as_str())
     }
 
-    fn row_top(&self, row: usize, scale: u32) -> i32 {
-        row as i32 * self.painter.line_height / scale as i32
+    fn row_top(&self, row: usize, scale: Scale) -> i32 {
+        scale.logical_toward_zero(row as i32 * self.painter.line_height)
     }
 
-    fn row_height_logical(&self, scale: u32) -> u32 {
-        (self.painter.line_height as u32).div_ceil(scale)
+    fn row_height_logical(&self, scale: Scale) -> u32 {
+        scale.logical(self.painter.line_height as u32)
     }
 
     fn repaint_row(&self, cx: &mut Cx, row: usize) {
@@ -580,21 +580,21 @@ impl CodeEditor {
 
     /// Repaints part of a row's text, in physical pixels from the text's corner, with a pixel to spare for what overhangs.
     fn repaint_span(&self, cx: &mut Cx, row: usize, x: i32, width: u32) {
-        let scale = cx.scale() as i32;
-        let height = self.row_height_logical(scale as u32);
+        let scale = cx.scale();
+        let height = self.row_height_logical(scale);
         let left = (self.gutter + x - self.left - 1).max(self.gutter);
         let right = self.gutter + x - self.left + width as i32 + 1;
         if right <= left {
             return;
         }
-        let logical_left = left.div_euclid(scale);
-        let logical_right = (right + scale - 1).div_euclid(scale);
-        cx.repaint_rect(Rect::new(logical_left, self.row_top(row, scale as u32), (logical_right - logical_left) as u32, height));
+        let logical_left = scale.logical_floor(left);
+        let logical_right = scale.logical_ceil(right);
+        cx.repaint_rect(Rect::new(logical_left, self.row_top(row, scale), (logical_right - logical_left) as u32, height));
     }
 
     fn repaint_gutter(&self, cx: &mut Cx, row: usize) {
         let scale = cx.scale();
-        let width = (self.gutter as u32).div_ceil(scale);
+        let width = scale.logical(self.gutter as u32);
         cx.repaint_rect(Rect::new(0, self.row_top(row, scale), width, self.row_height_logical(scale)));
     }
 
@@ -646,8 +646,9 @@ impl CodeEditor {
         } else {
             0
         };
-        let new_gutter = if number_cells > 0 { self.painter.cells_width(number_cells) as i32 } else { 4 * scale as i32 };
-        let new_gutter = (new_gutter + scale as i32 - 1) / scale as i32 * scale as i32;
+        let new_gutter = if number_cells > 0 { self.painter.cells_width(number_cells) as i32 } else { scale.physical_signed(4) };
+        // Whole logical pixels, so that the text starts where a logical position lands.
+        let new_gutter = scale.physical_signed(scale.logical_ceil(new_gutter));
         if number_cells != self.gutter_cells || new_gutter != self.gutter || number != self.number || relative != self.relative {
             for cell in 0..number_cells {
                 self.painter.prepare_digits(cx.text_system(), scale, cell);
@@ -843,8 +844,8 @@ impl CodeEditor {
         let Some(caret) = self.caret else {
             return false;
         };
-        let scale = cx.scale() as i32;
-        let room = self.width as i32 * scale - self.gutter;
+        let scale = cx.scale();
+        let room = scale.physical_signed(self.width as i32) - self.gutter;
         if room <= 0 {
             return false;
         }
@@ -856,7 +857,7 @@ impl CodeEditor {
             0
         } else {
             let middle = (caret.x - room / 2).max(0);
-            middle / scale * scale
+            scale.physical_signed(scale.logical_toward_zero(middle))
         };
         if wanted == self.left {
             return false;
@@ -867,10 +868,10 @@ impl CodeEditor {
 
     /// The buffer place at this point in the control.
     fn place_at(&self, x: i32, y: i32, cx: &Cx) -> Option<Pos> {
-        let scale = cx.scale() as i32;
-        let row_index = (y * scale / self.painter.line_height.max(1)).max(0) as usize;
+        let scale = cx.scale();
+        let row_index = (scale.physical_signed(y) / self.painter.line_height.max(1)).max(0) as usize;
         let row = self.rows.get(row_index).or(self.rows.last())?;
-        let along = x * scale - self.gutter + self.left;
+        let along = scale.physical_signed(x) - self.gutter + self.left;
         let display = if let Some(layout) = &row.layout {
             layout.hit(along, 0)
         } else {
@@ -885,7 +886,7 @@ impl CodeEditor {
     fn fits(&mut self, cx: &mut Cx, size: Size) {
         let scale = cx.scale();
         self.painter.measure(cx.text_system(), scale);
-        let fit = (size.height as i32 * scale as i32 / self.painter.line_height.max(1)).max(0) as usize;
+        let fit = (scale.physical_signed(size.height as i32) / self.painter.line_height.max(1)).max(0) as usize;
         let wider = size.width != self.width;
         self.width = size.width;
         self.scale = scale;
@@ -899,11 +900,11 @@ impl CodeEditor {
     }
 
     /// The caret rectangle for the input method.
-    fn caret_rect(&self, scale: u32) -> Rect {
+    fn caret_rect(&self, scale: Scale) -> Rect {
         let Some(caret) = self.caret else {
             return Rect::default();
         };
-        let x = (self.gutter + caret.x - self.left) / scale as i32;
+        let x = scale.logical_toward_zero(self.gutter + caret.x - self.left);
         Rect::new(x, self.row_top(caret.row, scale), 2, self.row_height_logical(scale))
     }
 
@@ -915,7 +916,7 @@ impl CodeEditor {
     }
 
     fn paint_row(&self, cx: &mut PaintCx, at: usize, row: &Row, widths: core::ops::Range<i32>) {
-        let scale = cx.scale() as i32;
+        let scale = cx.scale();
         let line_height = self.painter.line_height;
         let top = at as i32 * line_height;
         let origin_x = self.gutter - self.left;
@@ -933,8 +934,8 @@ impl CodeEditor {
                 cx.fill_physical(0, 0, band(x_of(start), (x_of(end) - x_of(start)) as u32), selection);
             }
             // Only the bytes that show. A glyph's overhang is a pixel or so.
-            let first = (widths.start * scale - origin_x - self.painter.cells_width(1) as i32).max(0);
-            let last = widths.end * scale - origin_x + self.painter.cells_width(1) as i32;
+            let first = (scale.physical_signed(widths.start) - origin_x - self.painter.cells_width(1) as i32).max(0);
+            let last = scale.physical_signed(widths.end) - origin_x + self.painter.cells_width(1) as i32;
             let (first_cell, _) = self.painter.cell_at(first);
             let (last_cell, _) = self.painter.cell_at(last.max(0));
             let bytes = row.text.as_bytes();
@@ -960,9 +961,15 @@ impl CodeEditor {
         for rect in &row.selected_rects {
             cx.fill_physical(0, 0, band(rect.x, rect.width), selection);
         }
-        let logical_x = origin_x / scale;
-        let logical_y = (top + offset).div_euclid(scale);
-        let clip = Rect::new(self.gutter / scale, top / scale, self.width.saturating_sub((self.gutter / scale) as u32), (line_height / scale) as u32);
+        let logical_x = scale.logical_toward_zero(origin_x);
+        let logical_y = scale.logical_floor(top + offset);
+        let gutter = scale.logical_toward_zero(self.gutter);
+        let clip = Rect::new(
+            gutter,
+            scale.logical_toward_zero(top),
+            self.width.saturating_sub(gutter as u32),
+            scale.logical_toward_zero(line_height) as u32,
+        );
         cx.rich_text_within(layout, logical_x, logical_y, theme_ink, None, clip);
         for rect in &row.selected_rects {
             cx.rich_text(layout, logical_x, logical_y, selection_ink, None, Some(*rect));
@@ -970,11 +977,12 @@ impl CodeEditor {
     }
 
     fn paint_gutter(&self, cx: &mut PaintCx, rows: core::ops::Range<usize>, cursor_line: usize) {
-        let scale = cx.scale() as i32;
+        let scale = cx.scale();
         let line_height = self.painter.line_height;
-        let heights = (rows.start as i32 * line_height) / scale..(rows.end as i32 * line_height + scale - 1) / scale;
+        let heights = scale.logical_toward_zero(rows.start as i32 * line_height)..scale.logical_ceil(rows.end as i32 * line_height);
         let face = GUTTER;
-        cx.fill(Rect::new(0, heights.start, (self.gutter / scale) as u32, (heights.end - heights.start) as u32), face);
+        let gutter = scale.logical_toward_zero(self.gutter) as u32;
+        cx.fill(Rect::new(0, heights.start, gutter, (heights.end - heights.start) as u32), face);
         if self.gutter_cells == 0 {
             return;
         }
@@ -989,7 +997,7 @@ impl CodeEditor {
             let top = at as i32 * line_height;
             if let Some(severity) = row.mark {
                 let color = if severity == 1 { MARK_ERROR } else { MARK_OTHER };
-                cx.fill_physical(0, 0, Bounds { x: 0, y: top, width: 3 * scale as u32, height: line_height as u32 }, color);
+                cx.fill_physical(0, 0, Bounds { x: 0, y: top, width: scale.physical(3), height: line_height as u32 }, color);
             }
             let mut cell = self.gutter_cells.saturating_sub(2);
             loop {
@@ -1039,10 +1047,11 @@ impl CodeEditor {
                 }
             }
             Some(layout) => {
-                let scale = cx.scale() as i32;
+                let scale = cx.scale();
                 let offset = self.painter.baseline - layout.baseline();
                 let only = Bounds { x: caret.x, y: -line_height, width: caret.width, height: line_height as u32 * 3 };
-                cx.rich_text(layout, origin_x / scale, (top + offset).div_euclid(scale), paper, None, Some(only));
+                let (x, y) = (scale.logical_toward_zero(origin_x), scale.logical_floor(top + offset));
+                cx.rich_text(layout, x, y, paper, None, Some(only));
             }
         }
     }
@@ -1062,7 +1071,7 @@ fn differing_cells(old: &Row, new: &Row) -> Option<(usize, usize)> {
 }
 
 /// Puts what's being composed into a line's display copy at the cursor, underlined, and shapes it as it must be.
-fn splice_composition(text_system: &mut TextSystem, row: &mut Row, col: usize, preedit: Option<&Preedit>, scale: u32) {
+fn splice_composition(text_system: &mut TextSystem, row: &mut Row, col: usize, preedit: Option<&Preedit>, scale: Scale) {
     let Some(preedit) = preedit else { return };
     let at = row.display_of(col);
     row.text.insert_str(at, &preedit.utf8);
@@ -1134,7 +1143,7 @@ fn select_row(row: &mut Row, selection: Option<(VisualKind, Pos, Pos, bool)>, ta
 
 impl Widget for CodeEditor {
     fn text_snapshot(&self) -> Option<oscar_ui::input::TextState> {
-        let caret = self.caret_rect(1);
+        let caret = self.caret_rect(Scale::ONE);
         Some(oscar_ui::input::TextState {
             widget: 0,
             revision: 0,
@@ -1171,19 +1180,19 @@ impl Widget for CodeEditor {
         self.fits(cx, size);
     }
     fn paint(&self, cx: &mut PaintCx) {
-        let scale = cx.scale() as i32;
+        let scale = cx.scale();
         let line_height = self.painter.line_height.max(1);
         let heights = cx.visible_heights();
         let widths = cx.visible_widths();
-        let first = (heights.start * scale / line_height).max(0) as usize;
-        let last = ((heights.end * scale + line_height - 1) / line_height).max(0) as usize;
+        let first = (scale.physical_signed(heights.start) / line_height).max(0) as usize;
+        let last = ((scale.physical_signed(heights.end) + line_height - 1) / line_height).max(0) as usize;
         let last = last.min(self.fit + 1);
         let paper = cx.theme().paper;
         cx.fill(Rect::new(widths.start, heights.start, (widths.end - widths.start) as u32, (heights.end - heights.start) as u32), paper);
         for at in first..last.min(self.rows.len()) {
             self.paint_row(cx, at, &self.rows[at], widths.clone());
         }
-        if widths.start * scale < self.gutter {
+        if scale.physical_signed(widths.start) < self.gutter {
             self.paint_gutter(cx, first..last, self.cursor_line);
         }
         if let Some(caret) = self.caret
@@ -1203,7 +1212,7 @@ impl Widget for CodeEditor {
     }
     fn text_input(&self) -> Option<TextInput> {
         // Composition belongs to typing. In Normal mode a key is a command.
-        self.insert.then(|| TextInput { content_type: ContentType::Text, caret: self.caret_rect(1) })
+        self.insert.then(|| TextInput { content_type: ContentType::Text, caret: self.caret_rect(Scale::ONE) })
     }
     fn semantics(&self) -> Semantics {
         Semantics { role: Role::TextField, name: self.name.clone(), value: String::from(&self.rope), ..Semantics::default() }
@@ -1329,8 +1338,8 @@ impl Ruler {
         if let (Some(last), Some(first)) = (changed_from, first_right) {
             let height = cx.size().height;
             let total = self.cells;
-            let left = self.painter.cell_x(total.saturating_sub(last + 1)) / scale as i32;
-            let right = self.painter.cell_x(total - first) / scale as i32 + 1;
+            let left = scale.logical_toward_zero(self.painter.cell_x(total.saturating_sub(last + 1)));
+            let right = scale.logical_toward_zero(self.painter.cell_x(total - first)) + 1;
             cx.repaint_rect(Rect::new(left, 0, (right - left) as u32, height));
         }
     }

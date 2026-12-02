@@ -30,7 +30,7 @@ fn page_with(scroll: Scroll) -> Page {
     page_at(scroll, 1)
 }
 fn page_at(scroll: Scroll, scale: u32) -> Page {
-    let options = UiOptions { width: W * scale, height: H * scale, scale, text: text(), intl: Intl::new(&["en"]) };
+    let options = UiOptions { width: W * scale, height: H * scale, scale: scale.into(), text: text(), intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let root = ui.root();
     let row = ui.add(root, Row::new().gap(0).align(Align::Stretch));
