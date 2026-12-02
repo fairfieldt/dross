@@ -596,6 +596,7 @@ fn words_of(block: &mut RichBlock) -> &mut String {
 fn apply_edit(blocks: &mut Vec<RichBlock>, edit: RichEdit) -> Place {
     let (from, to, typed) = match edit {
         RichEdit::Replace { from, to, text } => (from, to, Some(text)),
+        RichEdit::Delete { from, to, .. } => (from, to, Some(String::new())),
         RichEdit::Break { from, to, .. } => (from, to, None),
     };
     let last = blocks.len().saturating_sub(1);

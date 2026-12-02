@@ -143,12 +143,16 @@ pub struct Place {
 /// the program last gave them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RichEdit {
-    /// Replace this stretch with this text: typing, pasting and deleting.
+    /// Replace this stretch with this text: typing and pasting.
     Replace {
         from: Place,
         to: Place,
         text: String,
     },
+    /// Backspace (`forward` false) or Delete took this stretch away: a selection, or what the key reaches from the
+    /// caret. Which key it was matters where blocks meet, as Delete at a paragraph's end and Backspace at the next
+    /// one's start take the same stretch.
+    Delete { from: Place, to: Place, forward: bool },
     /// Enter, or with `hard` Shift-Enter, over this stretch.
     Break { from: Place, to: Place, hard: bool },
 }
@@ -859,7 +863,7 @@ impl RichEditor {
     fn delete(&mut self, cx: &mut Cx, forward: bool, word: bool) {
         let (from, to) = self.ordered();
         if from != to {
-            self.edit(cx, RichEdit::Replace { from, to, text: String::new() });
+            self.edit(cx, RichEdit::Delete { from, to, forward });
             return;
         }
         let Place { block, byte } = from;
@@ -903,7 +907,7 @@ impl RichEditor {
         } else {
             (Place { block, byte: 0 }, Place { block, byte: 1 })
         };
-        self.edit(cx, RichEdit::Replace { from, to, text: String::new() });
+        self.edit(cx, RichEdit::Delete { from, to, forward });
     }
     fn key(&mut self, cx: &mut Cx, key: Key, mods: Mods) -> Handled {
         // Alt with these is the program's, as Back and Forward are in a browser. Ctrl moves by words.

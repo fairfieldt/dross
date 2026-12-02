@@ -2206,3 +2206,24 @@ fn the_menus_say_what_can_be_done_and_what_is_on() {
     world.shortcut('z');
     assert_eq!(menu_items(&mut world, "Edit")[1], "Redo");
 }
+
+// What the audit left open.
+
+#[test]
+fn delete_at_a_paragraphs_end_joins_the_heading_or_item_after_it() {
+    for (source, joined) in [("para\n\n# Head\n", "paraHead\n"), ("para\n\n- item\n", "paraitem\n"), ("para\n\n> quoted\n", "paraquoted\n")] {
+        let mut world = World::new();
+        world.open("j.md", source);
+        world.press(Key::End, 0);
+        world.press(Key::Delete, 0);
+        assert_eq!(world.app.text(), joined, "{source:?}");
+        assert_eq!(selection(&world), (place(0, 4), place(0, 4)), "{source:?}");
+    }
+    // Backspace at the heading's start still takes its mark away first.
+    let mut world = World::new();
+    world.open("j.md", "para\n\n# Head\n");
+    world.press(Key::Down, 0);
+    world.press(Key::Home, 0);
+    world.press(Key::Backspace, 0);
+    assert_eq!(world.app.text(), "para\n\nHead\n");
+}

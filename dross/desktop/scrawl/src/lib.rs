@@ -996,6 +996,10 @@ impl Scrawl {
             self.in_pane = false;
             let selection = match edit {
                 RichEdit::Replace { from, to, text } => self.replace_text(from, to, &text),
+                RichEdit::Delete { from, to, forward } => {
+                    self.pending = None;
+                    self.model.delete(from, to, forward)
+                }
                 RichEdit::Break { from, to, hard } => {
                     // What's typed on the new line looks like what was typed before it, as in any word processor.
                     let style = self.pending.take().unwrap_or_else(|| self.model.style_of(from));
@@ -1047,6 +1051,7 @@ impl Scrawl {
             self.in_pane = true;
             let (from, to, text) = match edit {
                 RichEdit::Replace { from, to, text } => (from, to, text),
+                RichEdit::Delete { from, to, .. } => (from, to, String::new()),
                 RichEdit::Break { from, to, .. } => (from, to, String::from("\n")),
             };
             let range = self.line_offset(from)..self.line_offset(to);

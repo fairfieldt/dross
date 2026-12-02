@@ -253,6 +253,15 @@ impl Model {
             self.replace_across(from, to, text, before)
         }
     }
+    /// Backspace (`forward` false) or Delete took this stretch away. They differ only where two blocks meet: Backspace
+    /// at the start of a heading, list item or quote takes its mark away first, while Delete at the end of the
+    /// paragraph before it brings its text up into that paragraph.
+    pub fn delete(&mut self, from: Place, to: Place, forward: bool) -> Selection {
+        if forward && from.block != to.block {
+            return self.replace_across_marks(from, to, "", (from, to), false);
+        }
+        self.replace(from, to, "", None)
+    }
 
     fn replace_in_block(&mut self, from: Place, to: Place, text: &str, style: Option<Style>, before: Selection) -> Selection {
         let Some(block) = self.doc.blocks.get(from.block).cloned() else {
@@ -350,6 +359,10 @@ impl Model {
     }
 
     fn replace_across(&mut self, from: Place, to: Place, text: &str, before: Selection) -> Selection {
+        self.replace_across_marks(from, to, text, before, true)
+    }
+    /// With `marks_first`, a join at the start of a heading, list item or quote takes its mark away instead.
+    fn replace_across_marks(&mut self, from: Place, to: Place, text: &str, before: Selection, marks_first: bool) -> Selection {
         let (Some(first), Some(last)) = (
             self.doc.blocks.get(from.block).cloned(),
             self.doc.blocks.get(to.block).cloned(),
@@ -361,7 +374,7 @@ impl Model {
             && to.block == from.block + 1
             && to.byte == 0
             && from.byte == first.len();
-        if joining && (last.marker.is_some() || matches!(last.kind, Kind::Heading(_)) || last.quote > 0) {
+        if marks_first && joining && (last.marker.is_some() || matches!(last.kind, Kind::Heading(_)) || last.quote > 0) {
             return self.strip_prefix(to.block, before);
         }
         // All of it: what was typed is the whole text. The page setup isn't text, so it stays.
