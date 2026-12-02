@@ -21,6 +21,8 @@ struct Change {
     before: Selection,
     after: Selection,
     typing: bool,
+    /// Typing that ended with a space, which ends the word: what's typed next is another step.
+    ended_word: bool,
 }
 
 /// Which heading a paragraph is, if any.
@@ -62,6 +64,21 @@ fn applied(source: &str, mut edits: Vec<Edit>) -> String {
     out
 }
 
+/// Where two texts differ: the first byte, what the first has there and what the second has instead.
+fn difference(old: &str, new: &str) -> (usize, String, String) {
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let mut start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    while !old.is_char_boundary(start) || !new.is_char_boundary(start) {
+        start -= 1;
+    }
+    let room = a.len().min(b.len()) - start;
+    let mut tail = a.iter().rev().zip(b.iter().rev()).take(room).take_while(|(x, y)| x == y).count();
+    while !old.is_char_boundary(a.len() - tail) || !new.is_char_boundary(b.len() - tail) {
+        tail -= 1;
+    }
+    (start, String::from(&old[start..a.len() - tail]), String::from(&new[start..b.len() - tail]))
+}
+
 impl Model {
     pub fn new(source: &str) -> Self {
         Self {
@@ -88,34 +105,41 @@ impl Model {
         self.commit_parsed(next, doc, before, after, typing);
     }
     fn commit_parsed(&mut self, next: String, doc: Doc, before: Selection, after: Selection, typing: bool) {
-        let (old, new) = (self.source.as_bytes(), next.as_bytes());
-        let mut start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-        while !self.source.is_char_boundary(start) || !next.is_char_boundary(start) {
-            start -= 1;
+        let ended_word = typing
+            && doc
+                .blocks
+                .get(after.1.block)
+                .and_then(|b| b.text().get(..after.1.byte).and_then(|t| t.chars().last()))
+                .is_some_and(char::is_whitespace);
+        // A word typed undoes as one step; a space ends the word. Typing inside emphasis goes between its markers,
+        // not after what was typed last, so it's the caret carrying on from where the last letter left it that
+        // makes it the same word.
+        let mut earlier = None;
+        if typing
+            && let Some(last) = self.undo.last()
+            && last.typing
+            && !last.ended_word
+            && last.after == before
+        {
+            let mut text = self.source.clone();
+            text.replace_range(last.at..last.at + last.inserted.len(), &last.removed);
+            earlier = Some(text);
         }
-        let room = old.len().min(new.len()) - start;
-        let mut tail = old.iter().rev().zip(new.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
-        while !self.source.is_char_boundary(old.len() - tail) || !next.is_char_boundary(new.len() - tail) {
-            tail -= 1;
-        }
-        let removed = String::from(&self.source[start..old.len() - tail]);
-        let inserted = String::from(&next[start..new.len() - tail]);
+        let merging = earlier.is_some();
+        let base = earlier.unwrap_or_else(|| self.source.clone());
+        let (start, removed, inserted) = difference(&base, &next);
         self.source = next;
         self.doc = doc;
-        if removed.is_empty() && inserted.is_empty() {
+        if !merging && removed.is_empty() && inserted.is_empty() {
             return;
         }
         self.redo.clear();
-        // A word typed undoes as one step; a space ends the word.
-        if typing
-            && removed.is_empty()
-            && let Some(last) = self.undo.last_mut()
-            && last.typing
-            && last.at + last.inserted.len() == start
-            && !last.inserted.ends_with(char::is_whitespace)
-        {
-            last.inserted.push_str(&inserted);
+        if merging && let Some(last) = self.undo.last_mut() {
+            last.at = start;
+            last.removed = removed;
+            last.inserted = inserted;
             last.after = after;
+            last.ended_word = ended_word;
             return;
         }
         self.undo.push(Change {
@@ -125,6 +149,7 @@ impl Model {
             before,
             after,
             typing,
+            ended_word,
         });
         let mut bytes: usize = self.undo.iter().map(|c| c.removed.len() + c.inserted.len()).sum();
         while self.undo.len() > UNDO_STEPS || (bytes > UNDO_BYTES && self.undo.len() > 1) {

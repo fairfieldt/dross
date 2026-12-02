@@ -226,3 +226,21 @@ fn a_phrase_typed_in_bold_stays_bold() {
     world.type_text(" two");
     assert_eq!(world.app.text(), "**one two**\n");
 }
+#[test]
+fn a_word_typed_in_bold_undoes_at_once() {
+    let mut world = World::new();
+    world.type_text("hello ");
+    world.shortcut('b');
+    world.type_text("world wide");
+    let mut steps = vec![world.app.text().to_string()];
+    for _ in 0..3 {
+        world.shortcut('z');
+        steps.push(world.app.text().to_string());
+    }
+    assert_eq!(steps, ["hello **world wide**", "hello **world** ", "hello ", ""]);
+    world.shortcut('y');
+    assert_eq!(world.app.text(), "hello ");
+    world.shortcut('y');
+    assert_eq!(world.app.text(), "hello **world** ");
+    assert_eq!(selection(&world), (place(0, 12), place(0, 12)));
+}
