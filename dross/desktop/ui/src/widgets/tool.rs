@@ -12,9 +12,128 @@ const SIZE: u32 = 22;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Icon(pub [u16; 16]);
 
+/// Ways of drawing an icon at a fractional scale, to compare them. Not for programs: only a comparison sheet sets this.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconArt {
+    /// At the whole scale below, centered (the default).
+    Whole = 0,
+    /// Nearest-neighbour to the exact size.
+    Nearest = 1,
+    /// Each pixel of the exact size covered as much as the icon covers it, smoothed.
+    Coverage = 2,
+    /// Each icon pixel an edge-snapped rectangle, its edges a line wide and the gaps taking the slack.
+    Snapped = 3,
+    /// The same, with diagonal steps joined by a line-wide pixel, so that a slanted stroke has no gaps.
+    SnappedJoined = 4,
+}
+
+static ICON_ART: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(IconArt::Whole as u8);
+
+/// Draws every icon from now on this way, at fractional scales. Only for the comparison sheet.
+#[doc(hidden)]
+pub fn compare_icon_art(art: IconArt) {
+    ICON_ART.store(art as u8, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether an icon pixel is set, `x` from the left.
+fn icon_pixel(icon: &Icon, x: i32, y: i32, mirrored: bool) -> bool {
+    if !(0..16).contains(&x) || !(0..16).contains(&y) {
+        return false;
+    }
+    let row = icon.0[y as usize];
+    let row = if mirrored { row.reverse_bits() } else { row };
+    row & (0x8000 >> x) != 0
+}
+
+/// The fractional-scale ways of drawing an icon other than the default, over its 16 logical pixels' exact size.
+fn draw_icon_exact(cx: &mut PaintCx, icon: &Icon, left: i32, top: i32, color: u32, mirrored: bool, art: IconArt) {
+    let at = cx.physical_rect(Rect::new(left, top, 16, 16));
+    let (w, h) = (at.w as i32, at.h as i32);
+    match art {
+        IconArt::Nearest | IconArt::Coverage => {
+            let mut mask = alloc::vec![0u8; (w * h).max(0) as usize];
+            const SAMPLES: i32 = 8;
+            for ty in 0..h {
+                for tx in 0..w {
+                    let cover = if art == IconArt::Nearest {
+                        let (sx, sy) = ((tx * 2 + 1) * 16 / (w * 2), (ty * 2 + 1) * 16 / (h * 2));
+                        if icon_pixel(icon, sx, sy, mirrored) { 255 } else { 0 }
+                    } else {
+                        let mut hits = 0;
+                        for my in 0..SAMPLES {
+                            for mx in 0..SAMPLES {
+                                let sx = (tx * SAMPLES + mx) * 16 / (w * SAMPLES);
+                                let sy = (ty * SAMPLES + my) * 16 / (h * SAMPLES);
+                                hits += i32::from(icon_pixel(icon, sx, sy, mirrored));
+                            }
+                        }
+                        hits * 255 / (SAMPLES * SAMPLES)
+                    };
+                    mask[(ty * w + tx) as usize] = cover as u8;
+                }
+            }
+            cx.mask(at.x, at.y, at.w, at.h, &mask, color);
+        }
+        IconArt::Snapped | IconArt::SnappedJoined => {
+            let line = cx.scale().line() as i32;
+            for y in 0..16 {
+                for x in 0..16 {
+                    if !icon_pixel(icon, x, y, mirrored) {
+                        continue;
+                    }
+                    let cell = cx.physical_rect(Rect::new(left + x, top + y, 1, 1));
+                    // Reaches the next pixel when that's set too, so that what's solid stays solid.
+                    let right = if icon_pixel(icon, x + 1, y, mirrored) { cell.w as i32 } else { line };
+                    let down = if icon_pixel(icon, x, y + 1, mirrored) { cell.h as i32 } else { line };
+                    let bounds = oscar_text::Bounds { x: cell.x, y: cell.y, width: right as u32, height: down as u32 };
+                    cx.fill_physical(0, 0, bounds, color);
+                    if art != IconArt::SnappedJoined {
+                        continue;
+                    }
+                    // A diagonal neighbour with nothing beside them both: steps of line-wide pixels between them.
+                    for side in [-1, 1] {
+                        let (nx, ny) = (x + side, y + 1);
+                        if !icon_pixel(icon, nx, ny, mirrored)
+                            || icon_pixel(icon, nx, y, mirrored)
+                            || icon_pixel(icon, x, ny, mirrored)
+                        {
+                            continue;
+                        }
+                        let next = cx.physical_rect(Rect::new(left + nx, top + ny, 1, 1));
+                        let (dx, dy) = (next.x - cell.x, next.y - cell.y);
+                        let steps = dx.abs().max(dy.abs()) / line;
+                        for step in 1..steps {
+                            let at = |d: i32| (d * step * 2 + steps).div_euclid(steps * 2);
+                            let bounds = oscar_text::Bounds {
+                                x: cell.x + at(dx),
+                                y: cell.y + at(dy),
+                                width: line as u32,
+                                height: line as u32,
+                            };
+                            cx.fill_physical(0, 0, bounds, color);
+                        }
+                    }
+                }
+            }
+        }
+        IconArt::Whole => {}
+    }
+}
+
 /// Draws an icon with its corner at a logical position, turned around if `mirrored`, within `room`, a logical
 /// rectangle: at a fractional scale it's drawn at a whole one, as [`PaintCx::art`] says.
 pub(super) fn draw_icon(cx: &mut PaintCx, icon: &Icon, left: i32, top: i32, room: Rect, color: u32, mirrored: bool) {
+    let chosen = match ICON_ART.load(core::sync::atomic::Ordering::Relaxed) {
+        1 => IconArt::Nearest,
+        2 => IconArt::Coverage,
+        3 => IconArt::Snapped,
+        4 => IconArt::SnappedJoined,
+        _ => IconArt::Whole,
+    };
+    if chosen != IconArt::Whole && !cx.scale().is_whole() {
+        return draw_icon_exact(cx, icon, left, top, color, mirrored, chosen);
+    }
     let art = cx.art(left, top, 16, 16, room);
     for (y, row) in icon.0.iter().enumerate() {
         let mut bits = if mirrored { row.reverse_bits() } else { *row };
