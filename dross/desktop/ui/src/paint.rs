@@ -209,27 +209,32 @@ impl PaintCx<'_> {
     /// instead, centered where it would be: the nearest whole scale if it fits in `room`, a logical rectangle, and the
     /// one below otherwise.
     pub fn art(&self, x: i32, y: i32, width: u32, height: u32, room: Rect) -> Art {
-        let at = self.physical(Rect::new(x, y, width, height));
         if self.scale.is_whole() {
-            return Art { x: at.x, y: at.y, unit: self.scale.whole_part() };
+            return self.art_at(x, y, width, height, self.scale.whole_part());
         }
-        let room = self.physical(room);
-        let place = |unit: u32| {
-            let x = at.x + (at.w as i32 - (width * unit) as i32).div_euclid(2);
-            let y = at.y + (at.h as i32 - (height * unit) as i32).div_euclid(2);
-            Art { x, y, unit }
-        };
         let nearest = self.scale.text_size(1).max(1);
-        let art = place(nearest);
+        match self.art_fitting(x, y, width, height, room, nearest) {
+            Some(art) => art,
+            None => self.art_at(x, y, width, height, self.scale.whole_part()),
+        }
+    }
+    /// Pixel art placed as [`PaintCx::art`] places it, at `unit` physical pixels to each of its pixels, if it fits in
+    /// `room` there.
+    pub fn art_fitting(&self, x: i32, y: i32, width: u32, height: u32, room: Rect, unit: u32) -> Option<Art> {
+        let art = self.art_at(x, y, width, height, unit);
+        let room = self.physical(room);
         let fits = art.x >= room.x
             && art.y >= room.y
-            && art.x + (width * nearest) as i32 <= room.x + room.w as i32
-            && art.y + (height * nearest) as i32 <= room.y + room.h as i32;
-        if fits || nearest == self.scale.whole_part() {
-            art
-        } else {
-            place(self.scale.whole_part())
-        }
+            && art.x + (width * unit) as i32 <= room.x + room.w as i32
+            && art.y + (height * unit) as i32 <= room.y + room.h as i32;
+        fits.then_some(art)
+    }
+    /// Pixel art at `unit` physical pixels to each of its pixels, centered where it is at a whole scale.
+    fn art_at(&self, x: i32, y: i32, width: u32, height: u32, unit: u32) -> Art {
+        let at = self.physical(Rect::new(x, y, width, height));
+        let x = at.x + (at.w as i32 - (width * unit) as i32).div_euclid(2);
+        let y = at.y + (at.h as i32 - (height * unit) as i32).div_euclid(2);
+        Art { x, y, unit }
     }
     /// Fills a rectangle of pixel art's logical pixels.
     pub fn fill_art(&mut self, art: Art, rect: Rect, color: u32) {

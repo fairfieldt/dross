@@ -51,4 +51,4 @@ pub use split::Split;
 pub use stack::Stack;
 pub use tab_bar::TabBar;
 pub use text_area::TextArea;
-pub use tool::{Icon, IconArt, Separator, ToolButton, compare_icon_art};
+pub use tool::{Icon, Separator, ToolButton};
