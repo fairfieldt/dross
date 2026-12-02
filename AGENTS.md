@@ -113,6 +113,14 @@ each rebuildable source/build folder and generated image with `--drop`; run it w
 with a record of what was dropped. A merge, a passing summary or a request to clean up doesn't make a log disposable: another task may
 need it later, to compare a run or to explain a failure. To remove a log, ask the user.
 
+# Windows VMs
+
+To build or test anything on Windows, make your own Windows 11 VM on `red` with
+`scripts/winvm/winvm new NAME` (about a minute; SSH, Git, Rust MSVC and the VS C++ Build Tools are
+installed, and the desktop is signed in for GUI runs, input, screenshots and display scales). Remove it
+with `winvm rm NAME` when your task ends. Read `scripts/winvm/README.md` first; never touch VMs that
+`winvm list` marks as not winvm's, or any template.
+
 # Push what you commit
 
 Push every branch you commit to, as you go, not just at the end: integration branches, child/agent branches,
