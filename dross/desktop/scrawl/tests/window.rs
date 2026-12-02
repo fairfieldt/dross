@@ -1755,3 +1755,94 @@ fn menu_letters_work_by_where_their_latin_letter_is_on_arabic() {
     world.press(Key::Escape, 0);
     assert_eq!(world.app.text(), "word");
 }
+
+// Helpers for driving the page by where things are drawn.
+fn caret_rect(world: &World) -> oscar_ui::Rect {
+    world.ui.backend().text_input.as_ref().map(|t| t.caret).unwrap_or_default()
+}
+fn page_value(world: &mut World) -> String {
+    world.ui.find(Role::TextField, "Page").unwrap().value
+}
+const NAV: &str = "# Heading one\n\nFirst paragraph is here and it is long enough to wrap onto a second line when the page is narrow enough to need it, which it should be by now surely.\n\n\n\n- item one\n- item two\n\nlast[^1] line\n\n[^1]: A note.\n";
+fn caret_at(w: &mut World, block: usize, byte: usize) -> (i32, i32) {
+    // Put the caret there by keys from the top, and read where it's drawn.
+    w.press(Key::Home, Mods::CTRL);
+    for _ in 0..block { w.press(Key::Down, 0); w.press(Key::Home, 0); }
+    while selection(w).1.block < block { w.press(Key::Down, 0); }
+    w.press(Key::Home, 0);
+    for _ in 0..200 { if selection(w).1.byte >= byte || selection(w).1.block != block { break; } w.press(Key::Right, 0); }
+    let r = caret_rect(w);
+    (r.x, r.y + r.h as i32 / 2)
+}
+fn pointer(w: &mut World, x: i32, y: i32, down: bool) { w.ui.input(Input::Pointer { x, y, down }); }
+fn open_menu(w: &mut World, menu: &str) {
+    let r = w.ui.describe().into_iter().find(|i| i.role == Role::MenuBar).unwrap().items.into_iter().find(|i| i.name == menu).unwrap().rect;
+    w.click(r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
+}
+fn menu_items(w: &mut World, menu: &str) -> Vec<String> {
+    open_menu(w, menu);
+    let mut out = Vec::new();
+    for i in w.ui.describe() {
+        if i.role == Role::Menu {
+            for it in i.items { out.push(format!("{}{}{}", it.name, if it.state.checked {" [x]"} else {""}, if it.enabled {""} else {" (off)"})); }
+        }
+    }
+    w.press(Key::Escape, 0);
+    out
+}
+
+#[test]
+fn select_all_and_typing_replaces_everything() {
+    let mut world = World::new();
+    world.open("a.md", NAV);
+    world.shortcut('a');
+    world.type_text("X");
+    assert_eq!(world.app.text(), "X\n");
+    assert_eq!(page_value(&mut world), "X");
+    assert_eq!(selection(&world), (place(0, 1), place(0, 1)));
+    world.shortcut('z');
+    assert_eq!(world.app.text(), NAV);
+}
+
+#[test]
+fn select_all_and_delete_leaves_an_empty_document_to_type_in() {
+    let mut world = World::new();
+    world.open("a.md", "---\nfont: TeX Gyre Heros 12\n---\n\n# Title\n\n- one\n- two\n\n```\ncode\n```\n\nend[^1]\n\n[^1]: Note.\n");
+    world.shortcut('a');
+    world.press(Key::Backspace, 0);
+    // The page setup stays: it isn't text that was selected.
+    assert_eq!(world.app.text(), "---\nfont: TeX Gyre Heros 12\n---\n\n");
+    assert_eq!(page_value(&mut world), "");
+    world.type_text("new");
+    assert_eq!(world.app.text(), "---\nfont: TeX Gyre Heros 12\n---\n\nnew");
+    assert_eq!(page_value(&mut world), "new");
+}
+
+#[test]
+fn deleting_into_the_footnotes_takes_the_notes_selected() {
+    let mut world = World::new();
+    world.open("a.md", "keep\n\ngo[^1] away\n\n[^1]: The note.\n");
+    world.press(Key::Down, 0);
+    world.press(Key::End, Mods::CTRL | Mods::SHIFT);
+    assert_eq!(selection(&world), (place(1, 0), place(2, 9)));
+    world.press(Key::Delete, 0);
+    assert_eq!(page_value(&mut world), "keep\n");
+    // An empty paragraph where the caret is, as after deleting any paragraph's text.
+    assert_eq!(world.app.text(), "keep\n\n\n");
+}
+
+#[test]
+fn deleting_from_code_through_a_list_takes_the_items_away() {
+    let mut world = World::new();
+    world.open("a.md", "```\ncode\n```\n\n- a\n- b\n\nend\n");
+    world.press(Key::Right, 0);
+    world.press(Key::Right, 0);
+    world.press(Key::Down, Mods::SHIFT);
+    world.press(Key::Down, Mods::SHIFT);
+    world.press(Key::Down, Mods::SHIFT);
+    assert_eq!(selection(&world).1.block, 3);
+    world.press(Key::Delete, 0);
+    let shown = page_value(&mut world);
+    assert!(!shown.contains('a') && !shown.contains('b'), "{shown:?} / {:?}", world.app.text());
+    assert!(!world.app.text().contains("- "), "{:?}", world.app.text());
+}
