@@ -216,6 +216,11 @@ impl Model {
             return before;
         };
         let index = from.block;
+        // What's typed over a selection looks like what it replaces: its first character.
+        let style = style.or_else(|| {
+            let first = block.text().get(from.byte..to.byte)?.chars().next()?;
+            (!text.is_empty()).then(|| style_at(&block, from.byte + first.len_utf8()))
+        });
         match block.kind {
             Kind::Picture { .. } | Kind::Rule => {
                 if from.byte != to.byte {

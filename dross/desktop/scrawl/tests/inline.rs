@@ -24,3 +24,23 @@ fn a_format_chosen_before_a_space_carries_on_after_it() {
     world.type_text(" bee");
     assert_eq!(world.app.text(), "# Title *it*\n\n- item **bee**\n");
 }
+
+#[test]
+fn typing_over_a_selection_keeps_its_formatting() {
+    let mut world = World::new();
+    world.open("a.md", "a ***bold*** c\n");
+    world.press(Key::Home, 0);
+    world.press(Key::Right, 0);
+    world.press(Key::Right, 0);
+    for _ in 0..4 {
+        world.press(Key::Right, Mods::SHIFT);
+    }
+    world.type_text("strong");
+    assert_eq!(world.app.text(), "a ***strong*** c\n");
+    assert_eq!(selection(&world), (place(0, 8), place(0, 8)));
+    // Plain text selected stays plain.
+    world.press(Key::End, 0);
+    world.press(Key::Left, Mods::SHIFT);
+    world.type_text("d");
+    assert_eq!(world.app.text(), "a ***strong*** d\n");
+}
