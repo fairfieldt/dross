@@ -1,7 +1,7 @@
 //! The document: its Markdown text, what that parses to, and every way of changing it. Each change
 //! rewrites only the bytes it has to, and one undo history covers them all.
 use crate::doc::{
-    self, Alignment, Attr, Block, Doc, Kind, Marker, Run, Style, from_source, new_run, normalized,
+    self, Alignment, Attr, Block, Doc, Kind, Marker, Run, RunKind, Style, from_source, new_run, normalized,
     parse, split_runs, style_at, to_source, write,
 };
 use alloc::{format, string::String, vec, vec::Vec};
@@ -389,24 +389,162 @@ impl Model {
         after
     }
 
-    /// Text with line breaks in it: each line escaped on its own, a blank line making a paragraph.
+    /// Text with line breaks in it, as pasted from another program: each line a paragraph, as each line of a
+    /// plain text file is one, however many blank lines are between them.
     fn replace_lines(&mut self, from: Place, to: Place, text: &str) -> Selection {
+        let mark = self.undo.len();
         let start = self.replace(from, to, "", None).1;
         let code = self
             .doc
             .blocks
             .get(start.block)
             .is_some_and(|b| matches!(b.kind, Kind::Code | Kind::Raw));
-        let piece = if code {
-            String::from(text)
-        } else {
-            let lines: Vec<String> = text
-                .split('\n')
-                .map(|line| write(&[new_run(line, Style::default())], false, false))
-                .collect();
-            lines.join("\n")
+        if code {
+            let after = self.insert_markdown(start, text);
+            self.squash(mark, (from, to));
+            return after;
+        }
+        let lines: Vec<String> = text
+            .split('\n')
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| write(&[new_run(line, Style::default())], false, false))
+            .collect();
+        // Into a list item, each line after the first is an item of that list.
+        let marker = self.doc.blocks.get(start.block).and_then(|b| b.marker.clone());
+        let markdown = match marker {
+            Some(mut marker) => {
+                // The first as an item too, as an ordered list can't interrupt a paragraph unless it starts at 1.
+                let mut out = match &marker {
+                    Marker::Bullet => String::from("- "),
+                    Marker::Number(n) => format!("{n}. "),
+                };
+                for (at, line) in lines.iter().enumerate() {
+                    if at > 0 {
+                        out.push('\n');
+                        out.push_str(&doc::next_marker(&marker));
+                        if let Marker::Number(n) = &mut marker {
+                            *n += 1;
+                        }
+                    }
+                    out.push_str(line);
+                }
+                out
+            }
+            None => lines.join("\n\n"),
         };
-        self.insert_markdown(start, &piece)
+        let after = self.paste_markdown(start, start, &markdown);
+        self.squash(mark, (from, to));
+        after
+    }
+
+    /// Pastes Markdown that Scrawl copied, keeping its formatting. The first and last of what's pasted join the
+    /// paragraph it lands in, on either side of the caret, and the paragraphs between go in whole. Written out
+    /// from runs, so that markup in what's pasted and around the caret can't run together.
+    pub fn paste_markdown(&mut self, from: Place, to: Place, markdown: &str) -> Selection {
+        let mark = self.undo.len();
+        let start = if from == to { from } else { self.replace(from, to, "", None).1 };
+        let after = self.paste_at(start, markdown);
+        self.squash(mark, (from, to));
+        after
+    }
+    fn paste_at(&mut self, start: Place, markdown: &str) -> Selection {
+        let before = (start, start);
+        // A space escaped only because it began a line is plain text once it joins one.
+        let joined = |runs: &[Run]| -> Vec<Run> {
+            runs.iter()
+                .cloned()
+                .map(|mut run| {
+                    if matches!(run.kind, RunKind::Atom(_)) && run.text.chars().all(|c| c == ' ' || c == '\t') {
+                        run.kind = RunKind::Text;
+                    }
+                    run
+                })
+                .collect()
+        };
+        let pasted = parse(markdown);
+        let blocks = &pasted.blocks;
+        let (Some(target), Some(first), Some(last)) =
+            (self.doc.blocks.get(start.block).cloned(), blocks.first(), blocks.last())
+        else {
+            return self.insert_markdown(start, markdown);
+        };
+        if !target.is_inline() || target.footnote.is_some() {
+            return self.insert_markdown(start, markdown);
+        }
+        let (left, right) = split_runs(&target.runs, start.byte);
+        let heading = matches!(target.kind, Kind::Heading(_));
+        if blocks.len() == 1 && first.is_inline() {
+            let landed = start.byte + first.len();
+            let mut runs = left;
+            runs.extend(joined(&first.runs));
+            runs.extend(right);
+            let edit = self.rewrite_checked(start.block, runs);
+            let next = applied(&self.source, vec![edit]);
+            let after = caret(start.block, landed);
+            self.commit(next, before, after, false);
+            return after;
+        }
+        let own_prefix = &self.source[target.source.start..target.inline.start];
+        // Pasted at the start of a plain paragraph, the first paragraph pasted keeps what made it a heading.
+        let takes_first = start.byte == 0 && own_prefix.is_empty() && first.is_inline();
+        let (head, middle_from) = if first.is_inline() {
+            let (prefix, single_line) = if takes_first {
+                (&markdown[first.source.start..first.inline.start], matches!(first.kind, Kind::Heading(_)))
+            } else {
+                (own_prefix, heading)
+            };
+            let mut runs = left;
+            runs.extend(joined(&first.runs));
+            (format!("{prefix}{}", write(&normalized(runs), single_line, false)), first.source.end.max(first.inline.end))
+        } else if left.is_empty() {
+            (String::new(), first.source.start)
+        } else {
+            (format!("{own_prefix}{}\n\n", write(&normalized(left), heading, false)), first.source.start)
+        };
+        let joins_last = blocks.len() > 1 && last.is_inline();
+        let (tail, middle_to) = if joins_last {
+            let prefix = &markdown[last.source.start..last.inline.start];
+            let mut runs = joined(&last.runs);
+            runs.extend(right.iter().cloned());
+            let written = write(&normalized(runs), matches!(last.kind, Kind::Heading(_)), false);
+            (format!("{prefix}{written}"), last.source.start)
+        } else if right.is_empty() {
+            (String::new(), markdown.trim_end_matches('\n').len())
+        } else {
+            (format!("\n\n{}", write(&normalized(right.clone()), false, false)), markdown.trim_end_matches('\n').len())
+        };
+        let middle = markdown.get(middle_from..middle_to.max(middle_from)).unwrap_or("");
+        let written = format!("{head}{middle}{tail}");
+        let end = target.source.end.max(target.inline.end);
+        let next = applied(&self.source, vec![(target.source.start..end, written)]);
+        let count = self.doc.blocks.len();
+        let doc = parse(&next);
+        let index = (start.block + doc.blocks.len()).saturating_sub(count);
+        let byte = if joins_last {
+            last.len()
+        } else if !right.is_empty() {
+            0
+        } else {
+            doc.blocks.get(index).map_or(0, Block::len)
+        };
+        let after = caret(index, byte);
+        self.commit_parsed(next, doc, before, after, false);
+        after
+    }
+
+    /// Makes what was committed since the history was `mark` long one step, undone at once.
+    fn squash(&mut self, mark: usize, before: Selection) {
+        if self.undo.len() <= mark + 1 {
+            return;
+        }
+        let mut earlier = self.source.clone();
+        for change in self.undo[mark..].iter().rev() {
+            earlier.replace_range(change.at..change.at + change.inserted.len(), &change.removed);
+        }
+        let after = self.undo.last().map_or(before, |c| c.after);
+        self.undo.truncate(mark);
+        let now = core::mem::replace(&mut self.source, earlier);
+        self.commit(now, before, after, false);
     }
 
     /// Inserts Markdown as it is, as a paste of what Scrawl itself copied is.
@@ -754,8 +892,31 @@ impl Model {
             let (middle, _) = split_runs(&rest, to.byte - from.byte);
             return write(&normalized(middle), false, false);
         }
-        let (start, end) = (self.offset_of(from), self.offset_of(to));
-        String::from(self.source.get(start..end.max(start)).unwrap_or(""))
+        let (Some(first), Some(last)) = (self.doc.blocks.get(from.block), self.doc.blocks.get(to.block)) else {
+            return String::new();
+        };
+        // Whole blocks go as they are in the file. Where the selection starts or ends inside one, that part is
+        // written out on its own, so that no emphasis is left open; a block taken from its start keeps what makes
+        // it a heading or a list item.
+        let head = if first.is_inline() {
+            let prefix = if from.byte == 0 { &self.source[first.source.start..first.inline.start] } else { "" };
+            let (_, rest) = split_runs(&first.runs, from.byte);
+            format!("{prefix}{}", write(&normalized(rest), matches!(first.kind, Kind::Heading(_)), false))
+        } else {
+            String::from(self.source.get(to_source(first, from.byte)..first.source.end).unwrap_or(""))
+        };
+        let between = self.source.get(first.source.end.max(first.inline.end)..last.source.start).unwrap_or("");
+        if to.byte == 0 {
+            return format!("{head}{}", between.trim_end_matches('\n'));
+        }
+        let tail = if last.is_inline() {
+            let (left, _) = split_runs(&last.runs, to.byte);
+            let prefix = &self.source[last.source.start..last.inline.start];
+            format!("{prefix}{}", write(&normalized(left), matches!(last.kind, Kind::Heading(_)), false))
+        } else {
+            String::from(self.source.get(last.source.start..to_source(last, to.byte)).unwrap_or(""))
+        };
+        format!("{head}{between}{tail}")
     }
     /// What the toolbar shows for the caret.
     pub fn style_of(&self, place: Place) -> Style {

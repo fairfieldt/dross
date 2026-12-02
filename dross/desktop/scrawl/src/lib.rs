@@ -1008,8 +1008,7 @@ impl Scrawl {
             && text.len() > 1
         {
             let markdown = markdown.clone();
-            let start = self.model.replace(from, to, "", None).1;
-            return self.model.insert_markdown(start, &markdown);
+            return self.model.paste_markdown(from, to, &markdown);
         }
         // Emphasis can't start with a space, so a style chosen ahead of typing waits for what follows it: Ctrl+B
         // and then " word" makes the word bold.
