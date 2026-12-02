@@ -18,7 +18,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 cmd=${1:-}; [ -n "$cmd" ] || usage; shift
 if [ "$cmd" = list ]; then
-    WINVM_NAME=- . "$here/common.sh"; winvm_ps_on -o BatchMode=yes "$WINVM_HOST" -- "$WINVM_PS/host-list.ps1" | tr -d '\r'; exit
+    WINVM_NAME=- . "$here/common.sh"; winvm_ps_on -o BatchMode=yes "$WINVM_HOST" -- "$WINVM_PS/host-list.ps1" | LC_ALL=C tr -d '\r'; exit
 fi
 [ "$#" -ge 1 ] || usage
 export WINVM_NAME=$1; shift
@@ -41,13 +41,13 @@ new)
     done
     keys=$(pubkeys | python3 -I -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
     winvm_host_ps host-new.ps1 cpus "$cpus" memoryGB "$mem" version "$ver" pubkeys "json:$keys" \
-        by "$(whoami)@$(hostname -s)" | tr -d '\r' | grep -v '^$'
+        by "$(whoami)@$(hostname -s)" | LC_ALL=C tr -d '\r' | grep -v '^$'
     # Record the new host key under the VM's alias (a clone of the same name gets new keys).
     ssh-keygen -R "$WINVM_NAME" >/dev/null 2>&1 || true
-    "$here/ssh.sh" 'echo ssh ok: %COMPUTERNAME%' | tr -d '\r'
+    "$here/ssh.sh" 'echo ssh ok: %COMPUTERNAME%' | LC_ALL=C tr -d '\r'
     ;;
-rm) winvm_host_ps host-rm.ps1 | tr -d '\r'; ssh-keygen -R "$WINVM_NAME" >/dev/null 2>&1 || true ;;
-start|stop|status) winvm_host_ps host-vm.ps1 action "$cmd" | tr -d '\r' ;;
+rm) winvm_host_ps host-rm.ps1 | LC_ALL=C tr -d '\r'; ssh-keygen -R "$WINVM_NAME" >/dev/null 2>&1 || true ;;
+start|stop|status) winvm_host_ps host-vm.ps1 action "$cmd" | LC_ALL=C tr -d '\r' ;;
 ip) winvm_ip ;;
 ssh) exec "$here/ssh.sh" "$@" ;;
 cp)
@@ -67,7 +67,7 @@ input) exec "$here/input.sh" "$@" ;;
 scale) exec "$here/set-scale.sh" "$@" ;;
 capture)
     [ "$#" -eq 1 ] || usage
-    winvm_host_ps host-capture.ps1 version "$1" | tr -d '\r' | grep -v '^$'
+    winvm_host_ps host-capture.ps1 version "$1" | LC_ALL=C tr -d '\r' | grep -v '^$'
     ;;
 build) exec "$here/vm.sh" build ;;
 *) usage ;;

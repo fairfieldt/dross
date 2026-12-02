@@ -10,14 +10,14 @@
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 case "${1:-}" in
---show) winvm_in_session session-scale.ps1 '{}' | tr -d '\r' | grep -v '^$'; exit 0 ;;
+--show) winvm_in_session session-scale.ps1 '{}' | LC_ALL=C tr -d '\r' | grep -v '^$'; exit 0 ;;
 100|125|150|175|200|225) percent=$1 ;;
 *) sed -n '2,9p' "$0" >&2; exit 2 ;;
 esac
-winvm_in_session session-scale.ps1 "{\"percent\": $percent}" | tr -d '\r' | grep -v '^$'
+winvm_in_session session-scale.ps1 "{\"percent\": $percent}" | LC_ALL=C tr -d '\r' | grep -v '^$'
 if [ "${2:-}" != "--live" ]; then
     echo "signing lab out; auto-logon signs back in"
-    winvm_guest_ps guest-relogon.ps1 | tr -d '\r' | grep -v '^$'
+    winvm_guest_ps guest-relogon.ps1 | LC_ALL=C tr -d '\r' | grep -v '^$'
     echo "after sign-in:"
-    winvm_in_session session-scale.ps1 '{}' | tr -d '\r' | grep -v '^$'
+    winvm_in_session session-scale.ps1 '{}' | LC_ALL=C tr -d '\r' | grep -v '^$'
 fi
