@@ -15,7 +15,9 @@ function Quote([string]$s) {
 }
 $exe = $Spec.exe
 $line = (@($exe) + @($Spec.args | Where-Object { $_ -ne $null })) | ForEach-Object { Quote $_ }
-$line = '"' + ($line -join ' ') + '"'
+# cmd /s strips only the quotes added around the whole command below, so the
+# program and its arguments stay separate words.
+$line = $line -join ' '
 $log = if ($Spec.log) { $Spec.log } else { 'C:\winvm\out\' + [IO.Path]::GetFileNameWithoutExtension($exe) + '.log' }
 $psi = New-Object Diagnostics.ProcessStartInfo
 $psi.FileName = "$env:windir\System32\cmd.exe"

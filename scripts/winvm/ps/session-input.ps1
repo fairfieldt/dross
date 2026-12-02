@@ -132,7 +132,9 @@ public static class WinVmInput {
         IntPtr found = IntPtr.Zero;
         var re = regex == null ? null : new System.Text.RegularExpressions.Regex(regex);
         EnumWindows((h, l) => {
-            if (!IsWindowVisible(h) || GetWindow(h, 4) != IntPtr.Zero) return true;  // skip owned windows
+            if (!IsWindowVisible(h)) return true;
+            // By process: its main window, not one it owns. By title: any window, owned ones (dialogs, tool windows) too.
+            if (re == null && GetWindow(h, 4) != IntPtr.Zero) return true;
             uint p; GetWindowThreadProcessId(h, out p);
             var sb = new StringBuilder(512); GetWindowText(h, sb, 512);
             if ((re == null && p == pid) || (re != null && re.IsMatch(sb.ToString()))) { found = h; return false; }
