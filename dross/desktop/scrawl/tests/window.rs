@@ -2279,3 +2279,58 @@ fn typing_after_deleting_a_bold_word_stays_bold() {
     world.type_text("x");
     assert_eq!(world.app.text(), "a x c\n");
 }
+
+#[test]
+fn down_at_the_end_of_code_that_ends_the_file_leaves_it() {
+    let mut world = World::new();
+    world.open("c.md", "```\ncode\n```\n");
+    world.press(Key::End, 0);
+    world.press(Key::Down, 0);
+    world.type_text("after");
+    assert_eq!(world.app.text(), "```\ncode\n```\n\nafter\n");
+    assert_eq!(kinds(&world).last().unwrap(), &(Kind::Paragraph, "after".into()));
+    // From the middle of its last line too, and a second Down stays there.
+    let mut world = World::new();
+    world.open("c.md", "```\ncode\n```\n");
+    world.press(Key::Right, 0);
+    world.press(Key::Down, 0);
+    world.press(Key::Down, 0);
+    world.type_text("x");
+    assert_eq!(world.app.text(), "```\ncode\n```\n\nx\n");
+    // Undo takes the paragraph away again.
+    world.press(Key::Character('z'), Mods::CTRL);
+    world.press(Key::Character('z'), Mods::CTRL);
+    assert_eq!(world.app.text(), "```\ncode\n```\n");
+}
+
+
+#[test]
+fn the_paragraph_after_closing_code_is_only_written_when_typed_in() {
+    // Ctrl+End reaches it too, and nothing is written by going there.
+    let mut world = World::new();
+    world.open("c.md", "text\n\n```\ncode\n```\n");
+    world.press(Key::End, Mods::CTRL);
+    assert_eq!(world.app.text(), "text\n\n```\ncode\n```\n");
+    world.type_text("end");
+    assert_eq!(world.app.text(), "text\n\n```\ncode\n```\n\nend\n");
+    // Backspace there changes nothing in the file.
+    let mut world = World::new();
+    world.open("c.md", "```\ncode\n```\n");
+    world.press(Key::End, Mods::CTRL);
+    world.press(Key::Backspace, 0);
+    assert_eq!(world.app.text(), "```\ncode\n```\n");
+    // Select All runs into it, and what's typed replaces the file's text.
+    let mut world = World::new();
+    world.open("c.md", "a\n\n```\ncode\n```\n");
+    world.press(Key::Character('a'), Mods::CTRL);
+    world.type_text("new");
+    assert_eq!(kinds(&world), [(Kind::Paragraph, "new".into())], "{:?}", world.app.text());
+    // After a line and a picture at the end too.
+    for source in ["text\n\n---\n", "![a](b.png)\n"] {
+        let mut world = World::new();
+        world.open("p.md", source);
+        world.press(Key::End, Mods::CTRL);
+        world.type_text("after");
+        assert_eq!(kinds(&world).last().unwrap(), &(Kind::Paragraph, "after".into()), "{source:?}: {:?}", world.app.text());
+    }
+}

@@ -284,6 +284,23 @@ impl Model {
             self.replace_across(from, to, text, before)
         }
     }
+    /// Whether the last block is one that can't be typed after (code, a picture or a line), so that the page shows an
+    /// empty paragraph after it to go to, which the file gets when something is typed there.
+    pub fn ends_closed(&self) -> bool {
+        self.doc.blocks.last().is_some_and(|b| !b.is_inline())
+    }
+    /// Writes the empty paragraph `ends_closed` shows, after the last block, and returns the caret in it.
+    pub fn open_end(&mut self) -> Selection {
+        let Some(last) = self.doc.blocks.last().filter(|b| !b.is_inline()) else {
+            return self.selection_at(self.source.len());
+        };
+        let index = self.doc.blocks.len();
+        let before = caret(index, 0);
+        let mut next = String::from(&self.source[..last.source.end]);
+        next.push_str("\n\n\n");
+        self.commit(next, before, before, false);
+        before
+    }
     /// Backspace (`forward` false) or Delete took this stretch away. They differ only where two blocks meet: Backspace
     /// at the start of a heading, list item or quote takes its mark away first, while Delete at the end of the
     /// paragraph before it brings its text up into that paragraph.

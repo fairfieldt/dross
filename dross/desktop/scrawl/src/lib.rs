@@ -588,6 +588,13 @@ impl Scrawl {
             }
             blocks.push(laid);
         }
+        // After code, a picture or a line at the end, a paragraph to go to, written when it's typed in.
+        if self.model.ends_closed()
+            && let Some(mut empty) = doc::parse("x").blocks.into_iter().next()
+        {
+            empty.runs.clear();
+            blocks.push(self.page_block(&empty, base_font.as_deref(), base_size, width, &mut wanted));
+        }
         for path in wanted {
             if !self.pictures.contains_key(&path) {
                 self.pictures.insert(path.clone(), PictureState::Waiting);
@@ -811,7 +818,39 @@ impl Scrawl {
     }
     /// The page's selection, in the file.
     fn page_selection<B: Backend>(&self, ui: &Ui<B>) -> Selection {
-        ui.get(self.page).map_or((Place::default(), Place::default()), RichEditor::ordered)
+        let (from, to) = ui.get(self.page).map_or((Place::default(), Place::default()), RichEditor::ordered);
+        (self.in_file(from), self.in_file(to))
+    }
+    /// A place on the page as a place in the file: the empty paragraph shown after a closing block isn't in it yet,
+    /// so it's the end of the file's last block.
+    fn in_file(&self, place: Place) -> Place {
+        let blocks = &self.model.doc().blocks;
+        match blocks.last() {
+            Some(last) if place.block >= blocks.len() => Place { block: blocks.len() - 1, byte: last.len() },
+            _ => place,
+        }
+    }
+    /// An edit on the page, in the file: one that starts in the paragraph shown after a closing block writes that
+    /// paragraph first; one that only runs into it stops at the file's end.
+    fn edit_in_file(&mut self, edit: RichEdit) -> RichEdit {
+        let len = self.model.doc().blocks.len();
+        let (from, to) = match &edit {
+            RichEdit::Replace { from, to, .. } | RichEdit::Delete { from, to, .. } | RichEdit::Break { from, to, .. } => (*from, *to),
+        };
+        if len > 0 && from.block >= len {
+            if matches!(edit, RichEdit::Delete { .. }) {
+                // Backspace there goes back into the block above, as there's nothing to take away.
+                return RichEdit::Delete { from: self.in_file(from), to: self.in_file(from), forward: false };
+            }
+            self.model.open_end();
+            return edit;
+        }
+        let to = self.in_file(to);
+        match edit {
+            RichEdit::Replace { from, text, .. } => RichEdit::Replace { from, to, text },
+            RichEdit::Delete { from, forward, .. } => RichEdit::Delete { from, to, forward },
+            RichEdit::Break { from, hard, .. } => RichEdit::Break { from, to, hard },
+        }
     }
     /// Shows the page's selection in the pane, or the pane's on the page.
     fn sync_selection<B: Backend>(&mut self, ui: &mut Ui<B>) {
@@ -994,6 +1033,7 @@ impl Scrawl {
         let edits = ui.update(self.page, |page, _| page.take_edits()).unwrap_or_default();
         for edit in edits {
             self.in_pane = false;
+            let edit = self.edit_in_file(edit);
             let selection = match edit {
                 RichEdit::Replace { from, to, text } => self.replace_text(from, to, &text),
                 RichEdit::Delete { from, to, forward } => {
