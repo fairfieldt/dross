@@ -167,3 +167,45 @@ fn one_copied_character_pastes_with_its_formatting() {
         assert_eq!(runs(&world), "Paragraph:\"a \"+\"b\"[B]+\" c\"+\"b\"[B]+\"b\"", "system clipboard: {system}");
     }
 }
+
+#[test]
+fn formatting_carries_on_after_enter() {
+    let mut world = World::new();
+    world.shortcut('b');
+    world.type_text("bold\nnext");
+    assert_eq!(world.app.text(), "**bold**\n\n**next**");
+    // And after a line break inside the paragraph.
+    let mut world = World::new();
+    world.shortcut('i');
+    world.type_text("one");
+    world.press(Key::Enter, Mods::SHIFT);
+    world.type_text("two");
+    assert_eq!(runs(&world), "Paragraph:\"one\"[I]+\"\\n\"+\"two\"[I]");
+    assert_eq!(world.app.text(), "*one*\\\n*two*");
+    // Plain text stays plain.
+    let mut world = World::new();
+    world.open("a.md", "a **b** c\n");
+    world.press(Key::End, 0);
+    world.type_text("\nd");
+    assert_eq!(world.app.text(), "a **b** c\n\nd\n");
+}
+
+#[test]
+fn a_line_break_at_the_end_of_a_paragraph_waits_for_what_follows() {
+    let mut world = World::new();
+    world.type_text("one");
+    world.press(Key::Enter, Mods::SHIFT);
+    // Markdown has no line break with nothing after it, so the file doesn't change yet.
+    assert_eq!(world.app.text(), "one");
+    world.type_text("two");
+    assert_eq!(world.app.text(), "one\\\ntwo");
+    assert_eq!(page(&mut world), "one\ntwo");
+    assert_eq!(selection(&world), (place(0, 7), place(0, 7)));
+    // Moving away first forgets it.
+    let mut world = World::new();
+    world.type_text("one two");
+    world.press(Key::Enter, Mods::SHIFT);
+    world.press(Key::Home, 0);
+    world.type_text("X");
+    assert_eq!(world.app.text(), "Xone two");
+}
