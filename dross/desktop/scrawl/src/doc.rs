@@ -766,7 +766,20 @@ impl Builder<'_> {
                     HeadingLevel::H5 => 5,
                     HeadingLevel::H6 => 6,
                 };
-                self.begin(Kind::Heading(level), range);
+                self.begin(Kind::Heading(level), range.clone());
+                // Typing in an empty heading goes after its marks, not before them: "# " is a heading,
+                // "Title# " isn't.
+                let line = &self.source[range.clone()];
+                let indent = line.len() - line.trim_start_matches(' ').len();
+                let marks = line[indent..].len() - line[indent..].trim_start_matches('#').len();
+                if marks > 0 {
+                    let rest = &line[indent + marks..];
+                    let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+                    let at = range.start + indent + marks + spaces;
+                    if let Some(block) = &mut self.current {
+                        block.inline = at..at;
+                    }
+                }
             }
             Tag::BlockQuote(_) => {
                 self.finish();

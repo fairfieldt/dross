@@ -1,6 +1,6 @@
 //! The window, driven as a user would, with a pretend disk.
 use oscar_intl::Intl;
-use oscar_scrawl::{HEIGHT, Request, Scrawl, WIDTH, spell::Dictionary};
+use oscar_scrawl::{HEIGHT, Request, Scrawl, WIDTH, doc::{Kind, parse}, spell::Dictionary};
 use oscar_text::TextSystem;
 use oscar_ui::{Event, FileEntry, Headless, Input, Key, Mods, Relation, Role, Scale, Ui, UiOptions, BackendEvent};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -1754,4 +1754,41 @@ fn menu_letters_work_by_where_their_latin_letter_is_on_arabic() {
     assert!(world.ui.describe().iter().any(|i| i.role == Role::Menu), "still open");
     world.press(Key::Escape, 0);
     assert_eq!(world.app.text(), "word");
+}
+
+// Block-level editing as a user does it: choosing a style, a list or an alignment, then typing.
+
+fn choose_style(world: &mut World, index: usize) {
+    let id = world.ui.find(Role::Select, "Style").unwrap().id;
+    world.ui.invoke(id, oscar_ui::Action::Choose(index));
+    world.settle();
+}
+fn kinds(world: &World) -> Vec<(Kind, String)> {
+    parse(world.app.text()).blocks.iter().map(|b| (b.kind.clone(), b.text())).collect()
+}
+
+#[test]
+fn a_heading_chosen_on_an_empty_line_takes_what_is_typed() {
+    for (index, marks) in [(1, "#"), (2, "##"), (3, "###")] {
+        let mut world = World::new();
+        choose_style(&mut world, index);
+        world.type_text("Title");
+        assert_eq!(world.app.text(), format!("{marks} Title"));
+        assert_eq!(kinds(&world), [(Kind::Heading(index as u8), "Title".into())]);
+        assert_eq!(world.ui.find(Role::Select, "Style").unwrap().value, format!("Heading {index}"));
+        world.press(Key::Enter, 0);
+        world.type_text("body");
+        assert_eq!(world.app.text(), format!("{marks} Title\n\nbody"));
+        assert_eq!(world.ui.find(Role::Select, "Style").unwrap().value, "Body");
+    }
+    // After a paragraph, and with its space gone from the file.
+    let mut world = World::new();
+    world.type_text("first\n");
+    choose_style(&mut world, 1);
+    world.type_text("Head");
+    assert_eq!(world.app.text(), "first\n\n# Head");
+    let mut world = World::new();
+    world.open("h.md", "#\n");
+    world.type_text("Head");
+    assert_eq!(world.app.text(), "# Head\n");
 }

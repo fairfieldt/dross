@@ -257,9 +257,10 @@ impl Model {
                 // The bytes themselves, if that's still what it says afterward.
                 let selected = &shown[from.byte..to.byte];
                 if style.is_none() && self.source.get(start..end) == Some(selected) {
-                    let needs_space = block.marker.is_some()
+                    // An empty list item or heading may have lost the space after its marker.
+                    let needs_space = (block.marker.is_some() || matches!(block.kind, Kind::Heading(_)))
                         && block.runs.is_empty()
-                        && !self.source[..start].ends_with(' ');
+                        && !self.source[..start].ends_with([' ', '\t']);
                     let mut next = self.source.clone();
                     let piece = if needs_space { format!(" {text}") } else { String::from(text) };
                     next.replace_range(start..end, &piece);
