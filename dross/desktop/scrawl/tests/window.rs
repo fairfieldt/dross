@@ -1846,3 +1846,21 @@ fn deleting_from_code_through_a_list_takes_the_items_away() {
     assert!(!shown.contains('a') && !shown.contains('b'), "{shown:?} / {:?}", world.app.text());
     assert!(!world.app.text().contains("- "), "{:?}", world.app.text());
 }
+
+#[test]
+fn after_undo_in_the_markdown_pane_the_keyboard_stays_with_it() {
+    let mut world = World::new();
+    world.open("a.md", "# Title\n\nSome text.\n");
+    world.shortcut('m');
+    let pane = world.ui.find(Role::TextField, "Markdown Source").unwrap().rect;
+    world.click(pane.x + 30, pane.y + 8);
+    world.type_text("Z");
+    assert_eq!(world.app.text(), "# TZitle\n\nSome text.\n");
+    world.shortcut('z');
+    assert_eq!(world.app.text(), "# Title\n\nSome text.\n");
+    // Hiding the pane gives the page the keyboard, at the same place.
+    world.shortcut('m');
+    assert!(!world.app.pane_shown());
+    world.type_text("Q");
+    assert_eq!(world.app.text(), "# TQitle\n\nSome text.\n");
+}
