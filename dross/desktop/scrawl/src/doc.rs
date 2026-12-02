@@ -995,14 +995,16 @@ fn empty(at: usize) -> Block {
 
 /// Markdown has no empty paragraphs, but pressing Enter twice means one. Every second blank line
 /// counts as one. `first` is true before anything else in the file, and `last` after everything.
-fn gap_blocks(source: &str, gap: Range<usize>, first: bool, last: bool, out: &mut Vec<Block>) {
+/// `last` is also true before a div's closing fence, whose own line ends the gap; `file_end` only at
+/// the end of the file, where a final newline or nothing at all leaves room for one more.
+fn gap_blocks(source: &str, gap: Range<usize>, first: bool, last: bool, file_end: bool, out: &mut Vec<Block>) {
     let mut starts = Vec::new();
     let mut at = gap.start;
     while at < gap.end {
         starts.push(at);
         at = source[at..gap.end].find('\n').map_or(gap.end, |n| at + n + 1);
     }
-    if last && (source.is_empty() || source.ends_with('\n') || starts.is_empty()) {
+    if file_end && (source.is_empty() || source.ends_with('\n') || starts.is_empty()) {
         starts.push(source.len());
     }
     let count = starts.len();
@@ -1118,6 +1120,11 @@ pub fn parse(source: &str) -> Doc {
         covered.extend(div.close.clone());
     }
     covered.sort_by_key(|r| r.start);
+    // Inside a div, the blank lines after its opening fence count as at the start of a file, and
+    // those before its closing fence as at the end: aligning an empty line, or Enter at the end of
+    // a div's last paragraph, makes an empty paragraph there to type in.
+    let opens: Vec<usize> = divs.iter().map(|d| d.open.end).collect();
+    let closes: Vec<usize> = divs.iter().filter_map(|d| d.close.as_ref().map(|c| c.start)).collect();
     let mut blocks: Vec<Block> = Vec::with_capacity(body.len());
     let mut body = body.into_iter().peekable();
     let mut at = 0;
@@ -1126,7 +1133,9 @@ pub fn parse(source: &str) -> Doc {
         // A stretch inside the last one, such as a block in a list item, has no gap before it.
         if range.start > at {
             let gap = skip_newline(source, at, range.start);
-            gap_blocks(source, gap, first, false, &mut blocks);
+            let after_open = opens.contains(&at);
+            let before_close = closes.contains(&range.start);
+            gap_blocks(source, gap, first || after_open, before_close, false, &mut blocks);
         }
         at = at.max(range.end);
         first = false;
@@ -1136,7 +1145,7 @@ pub fn parse(source: &str) -> Doc {
     }
     blocks.extend(body);
     let gap = skip_newline(source, at, source.len());
-    gap_blocks(source, gap, first, true, &mut blocks);
+    gap_blocks(source, gap, first, true, true, &mut blocks);
     if blocks.is_empty() {
         blocks.push(empty(source.len()));
     }

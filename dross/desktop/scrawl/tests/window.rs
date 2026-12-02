@@ -1792,3 +1792,23 @@ fn a_heading_chosen_on_an_empty_line_takes_what_is_typed() {
     world.type_text("Head");
     assert_eq!(world.app.text(), "# Head\n");
 }
+#[test]
+fn an_alignment_chosen_on_an_empty_line_takes_what_is_typed() {
+    let mut world = World::new();
+    world.click_named(Role::Button, "Center");
+    world.type_text("mid");
+    assert_eq!(world.app.text(), "::: {align=center}\nmid\n:::");
+    assert_eq!(world.ui.find(Role::Button, "Center").unwrap().value, "on");
+    world.type_text("\nnext");
+    assert_eq!(world.app.text(), "::: {align=center}\nmid\n\nnext\n:::");
+    assert_eq!(kinds(&world), [(Kind::Paragraph, "mid".into()), (Kind::Paragraph, "next".into())]);
+    world.click_named(Role::Button, "Align Left");
+    assert_eq!(world.app.text(), "::: {align=center}\nmid\n:::\n\nnext");
+    // On the empty line after a paragraph, what's typed goes there, not into the paragraph.
+    let mut world = World::new();
+    world.type_text("first\n");
+    world.click_named(Role::Button, "Align Right");
+    world.type_text("r");
+    assert_eq!(world.app.text(), "first\n\n::: {align=right}\nr\n:::");
+    assert_eq!(world.ui.find(Role::Button, "Align Right").unwrap().value, "on");
+}
