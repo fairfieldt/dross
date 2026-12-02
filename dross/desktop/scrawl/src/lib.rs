@@ -1038,13 +1038,23 @@ impl Scrawl {
             let markdown = markdown.clone();
             return self.model.paste_markdown(from, to, &markdown);
         }
-        // Emphasis can't start with a space, so a style chosen ahead of typing waits for what follows it: Ctrl+B
-        // and then " word" makes the word bold.
-        let style = if !text.is_empty() && text.chars().all(char::is_whitespace) {
-            self.pending.clone()
-        } else {
-            self.pending.take().filter(|_| !text.is_empty())
-        };
+        // Emphasis can't start or end with a space, so a space typed in bold is written outside it, and what's
+        // typed after it would be plain. So the style a space is typed in carries on to what follows: Ctrl+B and
+        // " word", or bold "world wide", are bold words.
+        if !text.is_empty() && text.chars().all(char::is_whitespace) {
+            let first = if from == to {
+                from
+            } else {
+                let block = self.model.doc().blocks.get(from.block).map(Block::text).unwrap_or_default();
+                let step = block.get(from.byte..).and_then(|t| t.chars().next()).map_or(0, char::len_utf8);
+                Place { byte: from.byte + step, ..from }
+            };
+            let carried = self.pending.clone().unwrap_or_else(|| self.model.style_of(first));
+            let selection = self.model.replace(from, to, text, self.pending.clone());
+            self.pending = (carried != Style::default()).then_some(carried);
+            return selection;
+        }
+        let style = self.pending.take().filter(|_| !text.is_empty());
         self.model.replace(from, to, text, style)
     }
     fn apply_pane_edits<B: Backend>(&mut self, ui: &mut Ui<B>) {

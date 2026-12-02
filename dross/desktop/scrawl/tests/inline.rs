@@ -209,3 +209,20 @@ fn a_line_break_at_the_end_of_a_paragraph_waits_for_what_follows() {
     world.type_text("X");
     assert_eq!(world.app.text(), "Xone two");
 }
+
+#[test]
+fn a_phrase_typed_in_bold_stays_bold() {
+    let mut world = World::new();
+    world.shortcut('b');
+    world.type_text("Important note here");
+    world.shortcut('b');
+    world.type_text(" after");
+    assert_eq!(world.app.text(), "**Important note here** after");
+    assert!(!on(&mut world, "Bold"));
+    // Carrying on after existing bold text, as in any word processor.
+    let mut world = World::new();
+    world.open("a.md", "**one**\n");
+    world.press(Key::End, 0);
+    world.type_text(" two");
+    assert_eq!(world.app.text(), "**one two**\n");
+}
