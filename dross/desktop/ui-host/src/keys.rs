@@ -144,9 +144,13 @@ pub fn usage(key: PhysicalKey) -> u8 {
     }
 }
 
-/// What the key means on the user's layout, at the modifier level it was pressed at.
-pub fn logical(key: &WinitKey) -> Key {
+/// What the key means on the user's layout, at the modifier level it was pressed at. A key Windows can't name but
+/// that types, as text sent with SendInput or from an on-screen keyboard is, is what it types: on dross a key that
+/// types is always a `Character`, and the toolkit treats any other key as a command.
+pub fn logical(key: &WinitKey, text: Option<&str>) -> Key {
+    let typed = text.and_then(|t| t.chars().next()).filter(|c| !c.is_control());
     match key {
+        WinitKey::Unidentified(_) if let Some(c) = typed => Key::Character(c),
         WinitKey::Character(text) => text.chars().next().map_or(Key::Unidentified, Key::Character),
         WinitKey::Dead(_) => Key::Dead,
         WinitKey::Named(named) => match named {
@@ -249,9 +253,18 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_keys_that_type_are_characters() {
+        use winit::keyboard::NativeKey;
+        let packet = WinitKey::Unidentified(NativeKey::Windows(0xe7));
+        assert_eq!(logical(&packet, Some(" ")), Key::Character(' '));
+        assert_eq!(logical(&packet, Some("é")), Key::Character('é'));
+        assert_eq!(logical(&packet, None), Key::Unidentified);
+    }
+
+    #[test]
     fn function_keys() {
-        assert_eq!(logical(&WinitKey::Named(NamedKey::F5)), Key::Function(5));
-        assert_eq!(logical(&WinitKey::Named(NamedKey::F24)), Key::Function(24));
+        assert_eq!(logical(&WinitKey::Named(NamedKey::F5), None), Key::Function(5));
+        assert_eq!(logical(&WinitKey::Named(NamedKey::F24), None), Key::Function(24));
         assert_eq!(usage(PhysicalKey::Code(KeyCode::KeyA)), 0x04);
         assert_eq!(usage(PhysicalKey::Code(KeyCode::NumpadEnter)), 0x58);
     }

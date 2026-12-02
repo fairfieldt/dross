@@ -230,7 +230,7 @@ impl Win {
                     (ElementState::Pressed, false) => KeyState::Press,
                 };
                 let usage = keys::usage(event.physical_key);
-                let logical = keys::logical(&event.logical_key);
+                let logical = keys::logical(&event.logical_key, event.text.as_deref());
                 let (text, mods) = keys::typed(event.text.as_deref(), self.mods, state);
                 self.push(BackendEvent::Input(Input::Key { usage, logical, state, mods }));
                 if let Some(text) = text {
