@@ -1010,7 +1010,13 @@ impl Scrawl {
             let start = self.model.replace(from, to, "", None).1;
             return self.model.insert_markdown(start, &markdown);
         }
-        let style = self.pending.take().filter(|_| !text.is_empty());
+        // Emphasis can't start with a space, so a style chosen ahead of typing waits for what follows it: Ctrl+B
+        // and then " word" makes the word bold.
+        let style = if !text.is_empty() && text.chars().all(char::is_whitespace) {
+            self.pending.clone()
+        } else {
+            self.pending.take().filter(|_| !text.is_empty())
+        };
         self.model.replace(from, to, text, style)
     }
     fn apply_pane_edits<B: Backend>(&mut self, ui: &mut Ui<B>) {
