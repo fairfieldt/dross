@@ -2239,3 +2239,43 @@ fn splitting_a_numbered_item_renumbers_the_ones_after_it() {
     world.press(Key::Enter, 0);
     assert_eq!(world.app.text(), "1. one\n2. two\n3. two\n4. three\n");
 }
+
+#[test]
+fn typing_after_deleting_a_bold_word_stays_bold() {
+    // The selection deleted with Backspace, and with Delete.
+    for key in [Key::Backspace, Key::Delete] {
+        let mut world = World::new();
+        world.open("b.md", "a **bold** c\n");
+        world.press(Key::Home, 0);
+        world.press(Key::Right, 0);
+        world.press(Key::Right, 0);
+        for _ in 0..4 {
+            world.press(Key::Right, Mods::SHIFT);
+        }
+        world.press(key, 0);
+        world.type_text("new");
+        assert_eq!(world.app.text(), "a **new** c\n", "{key:?}");
+    }
+    // Backspacing a bold word to nothing, one letter at a time.
+    let mut world = World::new();
+    world.open("b.md", "a **bo**\n");
+    world.press(Key::End, 0);
+    world.press(Key::Backspace, 0);
+    world.press(Key::Backspace, 0);
+    world.type_text("it");
+    assert_eq!(world.app.text(), "a **it**\n");
+    // Moving the caret first forgets it.
+    let mut world = World::new();
+    world.open("b.md", "a **bold** c\n");
+    world.press(Key::Home, 0);
+    world.press(Key::Right, 0);
+    world.press(Key::Right, 0);
+    for _ in 0..4 {
+        world.press(Key::Right, Mods::SHIFT);
+    }
+    world.press(Key::Delete, 0);
+    world.press(Key::Right, 0);
+    world.press(Key::Left, 0);
+    world.type_text("x");
+    assert_eq!(world.app.text(), "a x c\n");
+}

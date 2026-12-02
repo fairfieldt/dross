@@ -997,8 +997,17 @@ impl Scrawl {
             let selection = match edit {
                 RichEdit::Replace { from, to, text } => self.replace_text(from, to, &text),
                 RichEdit::Delete { from, to, forward } => {
-                    self.pending = None;
-                    self.model.delete(from, to, forward)
+                    // What's typed straight after deleting styled text looks like it, as in any word processor: the
+                    // whole of a bold word deleted and typed again stays bold. Moving the caret forgets it.
+                    let deleted = self.model.doc().blocks.get(from.block).and_then(|block| {
+                        let text = block.text();
+                        let first = text.get(from.byte..)?.chars().next()?;
+                        (from.block != to.block || from.byte + first.len_utf8() <= to.byte)
+                            .then(|| self.model.style_of(Place { byte: from.byte + first.len_utf8(), ..from }))
+                    });
+                    let selection = self.model.delete(from, to, forward);
+                    self.pending = deleted.filter(|style| *style != Style::default() && *style != self.model.style_of(selection.1));
+                    selection
                 }
                 RichEdit::Break { from, to, hard } => {
                     // What's typed on the new line looks like what was typed before it, as in any word processor.
