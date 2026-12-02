@@ -1864,3 +1864,27 @@ fn after_undo_in_the_markdown_pane_the_keyboard_stays_with_it() {
     world.type_text("Q");
     assert_eq!(world.app.text(), "# TQitle\n\nSome text.\n");
 }
+#[test]
+fn page_keys_keep_the_column() {
+    // A long line, then short ones a page goes through, as Up and Down go through them.
+    let mut world = World::new();
+    let text: String = core::iter::once(String::from("WWWWWWWWWWWW\n\n")).chain((0..60).map(|_| String::from("ab\n\n"))).collect();
+    world.open("a.md", &text);
+    for _ in 0..10 {
+        world.press(Key::Right, 0);
+    }
+    world.press(Key::PageDown, 0);
+    assert_eq!(selection(&world).1.byte, 2);
+    world.press(Key::PageUp, 0);
+    assert_eq!(selection(&world), (place(0, 10), place(0, 10)));
+    world.press(Key::PageDown, 0);
+    world.press(Key::Down, 0);
+    world.press(Key::Home, Mods::CTRL);
+    world.press(Key::End, 0);
+    world.press(Key::Left, 0);
+    world.press(Key::Left, 0);
+    world.press(Key::PageDown, 0);
+    world.press(Key::Up, 0);
+    world.press(Key::PageUp, 0);
+    assert_eq!(selection(&world), (place(0, 10), place(0, 10)));
+}

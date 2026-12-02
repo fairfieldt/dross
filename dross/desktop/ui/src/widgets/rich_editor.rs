@@ -750,16 +750,23 @@ impl RichEditor {
             }
         }
     }
+    /// The column Up, Down and the page keys keep, in physical pixels across the control.
+    fn goal(&self, scale: Scale) -> Option<i32> {
+        let slot = self.slots.get(self.focus.block)?;
+        Some(self.goal.unwrap_or_else(|| {
+            let x = slot.layout.as_ref().map_or(0, |l| l.caret_bounds(self.caret()).x);
+            scale.physical_signed(self.text_x(slot)) + x
+        }))
+    }
     fn vertical(&mut self, cx: &mut Cx, down: bool, extend: bool) {
         let block = self.focus.block;
         let Some(slot) = self.slots.get(block) else {
             return;
         };
         let scale = cx.scale();
-        let goal = self.goal.unwrap_or_else(|| {
-            let x = slot.layout.as_ref().map_or(0, |l| l.caret_bounds(self.caret()).x);
-            scale.physical_signed(self.text_x(slot)) + x
-        });
+        let Some(goal) = self.goal(scale) else {
+            return;
+        };
         let line = slot.layout.as_ref().map_or(0, |l| l.caret_line(self.caret()));
         let lines = slot.lines.len().max(1);
         let (target, line) = if down && line + 1 < lines {
@@ -825,13 +832,24 @@ impl RichEditor {
         self.go(cx, place, false, extend);
     }
     fn page(&mut self, cx: &mut Cx, down: bool, extend: bool) {
-        let Some(rect) = self.caret_rect() else {
+        let (Some(rect), Some(goal)) = (self.caret_rect(), self.goal(cx.scale())) else {
             return;
         };
         let view = cx.view_rect().map_or(400, |v| v.h as i32);
         let y = rect.y + if down { view } else { -view };
         let (place, upstream) = self.hit(rect.x, y);
+        // On the line found, the column Up and Down keep, so a short line on the way doesn't lose it.
+        let slot = &self.slots[place.block];
+        let (place, upstream) = match &slot.layout {
+            Some(layout) => {
+                let line = layout.caret_line(Caret { byte: place.byte, upstream });
+                let caret = layout.caret_on_line(line, goal - cx.scale().physical_signed(self.text_x(slot)));
+                (Place { block: place.block, byte: caret.byte.min(slot.len()) }, caret.upstream)
+            }
+            None => (place, upstream),
+        };
         self.go(cx, place, upstream, extend);
+        self.goal = Some(goal);
     }
     fn delete(&mut self, cx: &mut Cx, forward: bool, word: bool) {
         let (from, to) = self.ordered();
