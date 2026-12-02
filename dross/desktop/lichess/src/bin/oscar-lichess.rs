@@ -11,7 +11,7 @@ use oscar_lichess::{
     net::{Client, Command, News},
 };
 use oscar_tls::TlsConnector;
-use oscar_ui::{Event, Ui, UiOptions};
+use oscar_ui::{Event, Scale, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 #[path = "../credentials.rs"]
 mod credentials;
@@ -44,7 +44,7 @@ fn main(bootstrap: Handle) -> i32 {
         UiOptions {
             width,
             height,
-            scale: 1,
+            scale: Scale::ONE,
             text,
             intl,
         },

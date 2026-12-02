@@ -7,7 +7,7 @@ use oscar_intl::Intl;
 use oscar_term::{Request, Tabs, m};
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{Event, Ui, UiOptions};
+use oscar_ui::{Event, Scale, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 use std::{
     collections::BTreeMap,
@@ -123,7 +123,7 @@ fn main() {
         UiOptions {
             width,
             height,
-            scale: 1,
+            scale: Scale::ONE,
             text,
             intl,
         },

@@ -9,7 +9,7 @@ use oscar_chat_window::{ChatWindow, sample_conversation};
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_text_native::map_font;
-use oscar_ui::{BackendError, Event, Headless, Role, Ui, UiOptions};
+use oscar_ui::{BackendError, Event, Headless, Role, Scale, Ui, UiOptions};
 use oscar_ui_gallery as gallery;
 use oscar_ui_native::WindowBackend;
 
@@ -58,7 +58,7 @@ fn check_chat(fonts: &[&'static [u8]]) -> usize {
     let options = UiOptions {
         width: oscar_chat_window::WIDTH,
         height: oscar_chat_window::HEIGHT,
-        scale: 1,
+        scale: Scale::ONE,
         text: text(fonts),
         intl: Intl::new(&["en"]),
     };
@@ -100,7 +100,7 @@ fn windows(b: &Bootstrap, fonts: &[&'static [u8]], channel: Handle) -> Result<()
     let options = UiOptions {
         width: oscar_chat_window::WIDTH,
         height: oscar_chat_window::HEIGHT,
-        scale: 1,
+        scale: Scale::ONE,
         text: text(fonts),
         intl,
     };
@@ -118,7 +118,7 @@ fn windows(b: &Bootstrap, fonts: &[&'static [u8]], channel: Handle) -> Result<()
         let options = UiOptions {
             width: gallery::WIDTH,
             height: gallery::HEIGHT,
-            scale: 1,
+            scale: Scale::ONE,
             text: text(fonts),
             intl,
         };

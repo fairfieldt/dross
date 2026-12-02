@@ -2,7 +2,7 @@
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
-    Action, BackendEvent, Event, Headless, Input, Key, Mods, Role, Ui, UiOptions,
+    Action, BackendEvent, Event, Headless, Input, Key, Mods, Role, Scale, Ui, UiOptions,
     widgets::{Button, Column, Label, List, ListRow, Scroll, TextArea},
 };
 use oscar_ui_gallery::{Form, HEIGHT, WIDTH, form, m, type_text};
@@ -34,7 +34,7 @@ fn open(locale: &str) -> Ui<Headless> {
     let options = UiOptions {
         width: WIDTH,
         height: HEIGHT,
-        scale: 1,
+        scale: Scale::ONE,
         text: text(),
         intl: Intl::new(&[locale]),
     };
@@ -698,7 +698,7 @@ fn scale_two_doubles_the_window_and_keeps_logical_sizes() {
     let options = UiOptions {
         width: WIDTH * 2,
         height: HEIGHT * 2,
-        scale: 2,
+        scale: Scale::whole(2),
         text: text(),
         intl: Intl::new(&["en"]),
     };
@@ -1232,7 +1232,7 @@ fn with_clipboard() -> Ui<Headless> {
     let options = UiOptions {
         width: WIDTH,
         height: HEIGHT,
-        scale: 1,
+        scale: Scale::ONE,
         text: text(),
         intl: Intl::new(&["en"]),
     };

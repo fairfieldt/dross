@@ -192,11 +192,11 @@ fn access(intl: &Intl, text: &str) -> (String, Option<(char, Range<usize>)>) {
 
 /// The line under an access letter, with the text's corner at a logical position.
 fn underline(cx: &mut PaintCx, layout: &TextLayout, range: &Range<usize>, x: i32, y: i32, color: u32) {
-    let scale = cx.scale() as i32;
+    let line = cx.scale().line();
     for rect in layout.rects(range.clone()) {
         let bar = oscar_text::Bounds {
-            y: (layout.baseline() + scale).max(rect.y),
-            height: scale as u32,
+            y: (layout.baseline() + line as i32).max(rect.y),
+            height: line,
             ..rect
         };
         cx.fill_physical(x, y, bar, color);
@@ -321,8 +321,7 @@ impl Widget for MenuBar {
             let width = title
                 .layout
                 .as_ref()
-                .map_or(0, |l| l.width())
-                .div_ceil(cx.shared.scale)
+                .map_or(0, |l| cx.shared.scale.logical(l.width()))
                 + PAD_X * 2;
             let at = if rtl {
                 size.width as i32 - x - width as i32
@@ -450,8 +449,9 @@ impl Widget for MenuButton {
         cx.bevel(Rect::new(0, 0, w, h), face, self.pressed);
         let ink = cx.ink();
         let (middle, y) = (w as i32 / 2 - 1, h as i32 / 2 - 1);
-        for x in [middle - 5, middle, middle + 5] {
-            cx.fill(Rect::new(x, y, 3, 3), ink);
+        let art = cx.art(middle - 5, y, 13, 3, Rect::new(1, 1, w.saturating_sub(2), h.saturating_sub(2)));
+        for x in [0, 5, 10] {
+            cx.fill_art(art, Rect::new(x, 0, 3, 3), ink);
         }
         if cx.focused() && w >= 6 && h >= 6 {
             cx.focus_ring(Rect::new(2, 2, w - 4, h - 4));
@@ -606,7 +606,7 @@ impl Pane {
             let (text, style) = cx.interface_text(size);
             let layout = text.layout(&line.text, &style, None);
             labels = labels.max(layout.width());
-            line.height = layout.height().div_ceil(scale) + PAD_Y * 2;
+            line.height = scale.logical(layout.height()) + PAD_Y * 2;
             line.layout = Some(layout);
             if !line.shortcut_text.is_empty() {
                 // Keys read the same way whatever the language around them.
@@ -619,16 +619,16 @@ impl Pane {
                 line.shortcut = Some(layout);
             }
             if line.submenu().is_some() {
-                keys = keys.max(ARROW * scale);
+                keys = keys.max(scale.physical(ARROW));
             }
             y += line.height as i32;
         }
         let extra = if keys == 0 {
             0
         } else {
-            SHORTCUT_GAP + keys.div_ceil(scale)
+            SHORTCUT_GAP + scale.logical(keys)
         };
-        self.lines_width = (labels.div_ceil(scale) + extra + PAD_X * 2 + self.gutter).max(least_width);
+        self.lines_width = (scale.logical(labels) + extra + PAD_X * 2 + self.gutter).max(least_width);
         self.content = self
             .lines
             .last()
@@ -720,7 +720,7 @@ impl Pane {
         );
         let (ink, disabled_ink) = (cx.theme().ink, cx.theme().disabled_ink);
         cx.fill(self.rect, face);
-        let scale = cx.scale() as i32;
+        let scale = cx.scale();
         let scrolls = self.scrolls();
         // The lines keep clear of the scrollbar and the menu's edge.
         let room = w.saturating_sub(if scrolls { BAR } else { 0 });
@@ -755,7 +755,7 @@ impl Pane {
             if let Some(layout) = &line.layout {
                 let inset = (PAD_X + self.gutter) as i32;
                 let text_x = if rtl {
-                    end - inset - layout.width().div_ceil(scale as u32) as i32
+                    end - inset - scale.logical(layout.width()) as i32
                 } else {
                     start + inset
                 };
@@ -770,17 +770,18 @@ impl Pane {
                 } else {
                     start + MARK_INSET as i32
                 };
+                let room = Rect::new(x - MARK_INSET as i32, y, MARK_INSET * 2 + MARK_WIDTH, line.height);
                 if item.radio {
-                    draw_dot(cx, x + 1, middle - 2, color);
+                    draw_dot(cx, x + 1, middle - 2, room, color);
                 } else {
-                    draw_check(cx, x, middle - 3, color);
+                    draw_check(cx, x, middle - 3, room, color);
                 }
             }
             if let Some(layout) = &line.shortcut {
                 let x = if rtl {
                     start + PAD_X as i32
                 } else {
-                    end - PAD_X as i32 - layout.width() as i32 / scale
+                    end - PAD_X as i32 - scale.logical_toward_zero(layout.width() as i32)
                 };
                 cx.text_clipped(layout, x, text_y, color, inside);
             }
@@ -790,9 +791,11 @@ impl Pane {
                 } else {
                     end - (PAD_X + ARROW) as i32
                 };
+                let room = Rect::new(x - PAD_X as i32 / 2, y, ARROW + PAD_X, line.height);
+                let art = cx.art(x, middle - 3, ARROW, 7, room);
                 for step in 0..ARROW as i32 {
-                    let column = if rtl { x + ARROW as i32 - 1 - step } else { x + step };
-                    cx.fill(Rect::new(column, middle - 3 + step, 1, (7 - step * 2) as u32), color);
+                    let column = if rtl { ARROW as i32 - 1 - step } else { step };
+                    cx.fill_art(art, Rect::new(column, step, 1, (7 - step * 2) as u32), color);
                 }
             }
         }

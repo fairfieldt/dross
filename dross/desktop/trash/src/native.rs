@@ -8,7 +8,7 @@ use oscar_desktop_native::{idle, read};
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{Backend, BackendError, Event, Ui, UiOptions};
+use oscar_ui::{Backend, BackendError, Event, Scale, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
 use crate::{HEIGHT, MIN_HEIGHT, MIN_WIDTH, Trash, WIDTH};
@@ -100,7 +100,7 @@ pub fn client_main(bootstrap: Handle, terminal: bool) -> i32 {
             return 1;
         }
     };
-    let mut ui = match Ui::open(backend, UiOptions { width, height, scale: 1, text, intl }) {
+    let mut ui = match Ui::open(backend, UiOptions { width, height, scale: Scale::ONE, text, intl }) {
         Ok(ui) => ui,
         Err(e) => {
             println!("can't open the window: {e:?}");

@@ -1,5 +1,5 @@
 //! Drawing for controls: logical coordinates relative to the control, clipped to it.
-use crate::{Rect, Theme};
+use crate::{Rect, Scale, Theme};
 use oscar_desktop::canvas::Canvas;
 use oscar_text::{Bounds, Editor, Mark, RichLayout, TextLayout, TextSystem};
 
@@ -7,9 +7,12 @@ pub struct PaintCx<'a> {
     pub(crate) canvas: &'a mut Canvas,
     pub(crate) text: &'a mut TextSystem,
     pub(crate) theme: &'a Theme,
-    pub(crate) scale: u32,
-    /// The control's corner in the window, in physical pixels.
-    pub(crate) origin: (i32, i32),
+    pub(crate) scale: Scale,
+    /// The control's corner, in logical pixels of the window or popup being drawn.
+    pub(crate) at: (i32, i32),
+    /// Added to every physical position: where the surface being drawn has its corner, as a popup's own canvas
+    /// starts at the popup.
+    pub(crate) offset: (i32, i32),
     /// In physical pixels.
     pub(crate) clip: Rect,
     pub(crate) width: u32,
@@ -24,7 +27,7 @@ impl PaintCx<'_> {
     pub fn theme(&self) -> &Theme {
         self.theme
     }
-    pub fn scale(&self) -> u32 {
+    pub fn scale(&self) -> Scale {
         self.scale
     }
     /// The control's size.
@@ -48,18 +51,45 @@ impl PaintCx<'_> {
             self.theme.disabled_ink
         }
     }
+    /// A logical rectangle of this control in physical pixels of the surface, each edge on the pixel it lands on.
     fn physical(&self, rect: Rect) -> Rect {
-        let s = self.scale;
+        let placed = self.scale.rect(Rect::new(
+            self.at.0.saturating_add(rect.x),
+            self.at.1.saturating_add(rect.y),
+            rect.w,
+            rect.h,
+        ));
         Rect::new(
-            self.origin
-                .0
-                .saturating_add(rect.x.saturating_mul(s as i32)),
-            self.origin
-                .1
-                .saturating_add(rect.y.saturating_mul(s as i32)),
-            rect.w.saturating_mul(s),
-            rect.h.saturating_mul(s),
+            placed.x.saturating_add(self.offset.0),
+            placed.y.saturating_add(self.offset.1),
+            placed.w,
+            placed.h,
         )
+    }
+    /// The physical pixel of the surface a logical position of this control lands on.
+    fn point(&self, x: i32, y: i32) -> (i32, i32) {
+        (
+            self.offset.0.saturating_add(self.scale.position(self.at.0.saturating_add(x))),
+            self.offset.1.saturating_add(self.scale.position(self.at.1.saturating_add(y))),
+        )
+    }
+    /// A logical rectangle of this control as text geometry is given: in physical pixels from where text with its corner
+    /// at the logical position `x`, `y` starts.
+    pub fn text_bounds(&self, x: i32, y: i32, area: Rect) -> Bounds {
+        let origin = self.point(x, y);
+        let placed = self.physical(area);
+        Bounds { x: placed.x - origin.0, y: placed.y - origin.1, width: placed.w, height: placed.h }
+    }
+    /// This control's corner in physical pixels of the surface.
+    fn corner(&self) -> (i32, i32) {
+        self.point(0, 0)
+    }
+    /// Where a logical rectangle of this control is, in physical pixels from the control's corner, as text geometry
+    /// is given: for controls that place glyph masks or text geometry of their own.
+    pub fn physical_rect(&self, rect: Rect) -> Rect {
+        let (x, y) = self.corner();
+        let placed = self.physical(rect);
+        Rect::new(placed.x - x, placed.y - y, placed.w, placed.h)
     }
     /// Whether any of this logical rectangle shows, so that long content can skip what doesn't.
     pub fn visible(&self, rect: Rect) -> bool {
@@ -69,16 +99,14 @@ impl PaintCx<'_> {
     /// The logical heights of this control that are being drawn, so that long content can start
     /// at the right place.
     pub fn visible_heights(&self) -> core::ops::Range<i32> {
-        let scale = self.scale as i32;
-        let top = (self.clip.y - self.origin.1).div_euclid(scale);
-        let bottom = (self.clip.y + self.clip.h as i32 - self.origin.1 + scale - 1).div_euclid(scale);
+        let top = self.scale.point(self.clip.y - self.offset.1) - self.at.1;
+        let bottom = self.scale.point(self.clip.y + self.clip.h as i32 - 1 - self.offset.1) + 1 - self.at.1;
         top..bottom
     }
     /// The same for widths.
     pub fn visible_widths(&self) -> core::ops::Range<i32> {
-        let scale = self.scale as i32;
-        let left = (self.clip.x - self.origin.0).div_euclid(scale);
-        let right = (self.clip.x + self.clip.w as i32 - self.origin.0 + scale - 1).div_euclid(scale);
+        let left = self.scale.point(self.clip.x - self.offset.0) - self.at.0;
+        let right = self.scale.point(self.clip.x + self.clip.w as i32 - 1 - self.offset.0) + 1 - self.at.0;
         left..right
     }
     /// Calls the control's `timer` after this many nanoseconds, for something that moves. Asking from
@@ -91,7 +119,8 @@ impl PaintCx<'_> {
         let visible = self.physical(rect).intersect(self.clip);
         self.canvas.fill(visible, color);
     }
-    /// A filled panel with a one-pixel edge, raised or pressed in.
+    /// A filled panel with a one-pixel edge, raised or pressed in. Each edge is [`Scale::line`] wide, inside the
+    /// panel's own edges.
     pub fn bevel(&mut self, rect: Rect, face: u32, pressed: bool) {
         self.fill(rect, face);
         let (top, bottom) = if pressed {
@@ -102,21 +131,35 @@ impl PaintCx<'_> {
         if rect.w < 2 || rect.h < 2 {
             return;
         }
-        self.fill(Rect::new(rect.x, rect.y, rect.w, 1), top);
-        self.fill(Rect::new(rect.x, rect.y, 1, rect.h), top);
-        self.fill(
-            Rect::new(rect.x, rect.y + rect.h as i32 - 1, rect.w, 1),
-            bottom,
-        );
-        self.fill(
-            Rect::new(rect.x + rect.w as i32 - 1, rect.y, 1, rect.h),
-            bottom,
-        );
+        self.edges(rect, top, bottom);
+    }
+    /// A one-pixel line around the inside of a rectangle, [`Scale::line`] wide wherever it is.
+    pub fn outline(&mut self, rect: Rect, color: u32) {
+        if rect.w == 0 || rect.h == 0 {
+            return;
+        }
+        self.edges(rect, color, color);
+    }
+    /// The edges of a rectangle: its top and left in one color and its bottom and right in another.
+    fn edges(&mut self, rect: Rect, top_left: u32, bottom_right: u32) {
+        let r = self.physical(rect);
+        let line = self.scale.line();
+        let (wide, high) = (line.min(r.w), line.min(r.h));
+        let (right, bottom) = (r.x + r.w as i32 - wide as i32, r.y + r.h as i32 - high as i32);
+        let clip = self.clip;
+        let canvas = &mut *self.canvas;
+        canvas.fill(Rect::new(r.x, r.y, r.w, high).intersect(clip), top_left);
+        canvas.fill(Rect::new(r.x, r.y, wide, r.h).intersect(clip), top_left);
+        canvas.fill(Rect::new(r.x, bottom, r.w, high).intersect(clip), bottom_right);
+        canvas.fill(Rect::new(right, r.y, wide, r.h).intersect(clip), bottom_right);
     }
     /// The dotted line around whatever has keyboard focus.
     pub fn focus_ring(&mut self, rect: Rect) {
         if rect.w < 2 || rect.h < 2 {
             return;
+        }
+        if !self.scale.is_whole() {
+            return self.fine_focus_ring(rect);
         }
         let ink = self.theme.ink;
         let (right, bottom) = (rect.x + rect.w as i32 - 1, rect.y + rect.h as i32 - 1);
@@ -131,6 +174,122 @@ impl PaintCx<'_> {
             self.fill(Rect::new(rect.x, y, 1, 1), ink);
             self.fill(Rect::new(right, y, 1, 1), ink);
         }
+    }
+    /// The focus ring at a fractional scale: dots and gaps of [`Scale::line`] physical pixels each, along the inside of
+    /// the rectangle's edges, so that they're even all the way round.
+    fn fine_focus_ring(&mut self, rect: Rect) {
+        let ink = self.theme.ink;
+        let r = self.physical(rect);
+        let line = self.scale.line() as i32;
+        let (right, bottom) = (r.x + r.w as i32 - line, r.y + r.h as i32 - line);
+        let clip = self.clip;
+        // Only what's being drawn, since a long list's ring is far taller than its view.
+        let rows = clip.y.max(r.y)..(clip.y + clip.h as i32).min(r.y + r.h as i32);
+        let columns = clip.x.max(r.x)..(clip.x + clip.w as i32).min(r.x + r.w as i32);
+        let canvas = &mut *self.canvas;
+        let step = line * 2;
+        let mut dot = |x: i32, y: i32| canvas.fill(Rect::new(x, y, line as u32, line as u32).intersect(clip), ink);
+        if !columns.is_empty() {
+            let first = r.x + (columns.start - r.x) / step * step;
+            for x in (first..columns.end.min(right + 1)).step_by(step as usize) {
+                dot(x, r.y);
+                dot(x, bottom);
+            }
+        }
+        if !rows.is_empty() {
+            let first = r.y + (rows.start - r.y) / step * step;
+            for y in (first..rows.end.min(bottom + 1)).step_by(step as usize) {
+                dot(r.x, y);
+                dot(right, y);
+            }
+        }
+    }
+    /// Pixel art made of logical pixels, `width` by `height` of them, which at a whole scale has its corner at a logical
+    /// position. At a fractional scale its pixels stay square and the same size, so it's drawn at a whole scale
+    /// instead, centered where it would be: the nearest whole scale if it fits in `room`, a logical rectangle, and the
+    /// one below otherwise.
+    pub fn art(&self, x: i32, y: i32, width: u32, height: u32, room: Rect) -> Art {
+        let at = self.physical(Rect::new(x, y, width, height));
+        if self.scale.is_whole() {
+            return Art { x: at.x, y: at.y, unit: self.scale.whole_part() };
+        }
+        let room = self.physical(room);
+        let place = |unit: u32| {
+            let x = at.x + (at.w as i32 - (width * unit) as i32).div_euclid(2);
+            let y = at.y + (at.h as i32 - (height * unit) as i32).div_euclid(2);
+            Art { x, y, unit }
+        };
+        let nearest = self.scale.text_size(1).max(1);
+        let art = place(nearest);
+        let fits = art.x >= room.x
+            && art.y >= room.y
+            && art.x + (width * nearest) as i32 <= room.x + room.w as i32
+            && art.y + (height * nearest) as i32 <= room.y + room.h as i32;
+        if fits || nearest == self.scale.whole_part() {
+            art
+        } else {
+            place(self.scale.whole_part())
+        }
+    }
+    /// Fills a rectangle of pixel art's logical pixels.
+    pub fn fill_art(&mut self, art: Art, rect: Rect, color: u32) {
+        let unit = art.unit as i32;
+        let target = Rect::new(
+            art.x.saturating_add(rect.x.saturating_mul(unit)),
+            art.y.saturating_add(rect.y.saturating_mul(unit)),
+            rect.w.saturating_mul(art.unit),
+            rect.h.saturating_mul(art.unit),
+        );
+        self.canvas.fill(target.intersect(self.clip), color);
+    }
+    /// Fills a disc in a logical rectangle, smoothing its edge, and a ring of it, `ring` physical pixels deep, in
+    /// `top_left` and `bottom_right` halves, as a bevel's edges are lit. For round things at a fractional scale, where
+    /// their pixel art won't do.
+    pub fn disc(&mut self, rect: Rect, inside: u32, ring: u32, top_left: u32, bottom_right: u32) {
+        let r = self.physical(rect);
+        let size = r.w.min(r.h);
+        if size == 0 {
+            return;
+        }
+        let (x0, y0) = (r.x + (r.w - size) as i32 / 2, r.y + (r.h - size) as i32 / 2);
+        let radius = size as f32 / 2.0;
+        let inner = (radius - ring as f32).max(0.0);
+        let mut outer_light = alloc::vec![0u8; (size * size) as usize];
+        let mut outer_dark = alloc::vec![0u8; (size * size) as usize];
+        let mut middle = alloc::vec![0u8; (size * size) as usize];
+        const SAMPLES: i32 = 4;
+        for row in 0..size as i32 {
+            for column in 0..size as i32 {
+                let (mut disc, mut core) = (0, 0);
+                for sy in 0..SAMPLES {
+                    for sx in 0..SAMPLES {
+                        let dx = column as f32 + (sx as f32 + 0.5) / SAMPLES as f32 - radius;
+                        let dy = row as f32 + (sy as f32 + 0.5) / SAMPLES as f32 - radius;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 <= radius * radius {
+                            disc += 1;
+                            if d2 <= inner * inner {
+                                core += 1;
+                            }
+                        }
+                    }
+                }
+                let full = (SAMPLES * SAMPLES) as u32;
+                let at = (row as u32 * size + column as u32) as usize;
+                let edge = (disc - core) as u32 * 255 / full;
+                // Above the diagonal from the bottom left to the top right is lit as the top and left are.
+                if column + row < size as i32 {
+                    outer_light[at] = edge as u8;
+                } else {
+                    outer_dark[at] = edge as u8;
+                }
+                middle[at] = (core as u32 * 255 / full) as u8;
+            }
+        }
+        let clip = self.clip;
+        self.canvas.mask(x0, y0, size, size, &middle, inside, clip);
+        self.canvas.mask(x0, y0, size, size, &outer_light, top_left, clip);
+        self.canvas.mask(x0, y0, size, size, &outer_dark, bottom_right, clip);
     }
     /// Draws laid-out text with its corner at a logical position.
     pub fn text(&mut self, layout: &TextLayout, x: i32, y: i32, color: u32) {
@@ -246,7 +405,8 @@ impl PaintCx<'_> {
     /// Draws a mask of coverage, a byte to each pixel, in `color`. `x` and `y` are in physical pixels from the control's corner,
     /// for a control that keeps glyph masks of its own and places them itself, as a code view does.
     pub fn mask(&mut self, x: i32, y: i32, width: u32, height: u32, coverage: &[u8], color: u32) {
-        let (px, py) = (self.origin.0.saturating_add(x), self.origin.1.saturating_add(y));
+        let corner = self.corner();
+        let (px, py) = (corner.0.saturating_add(x), corner.1.saturating_add(y));
         self.canvas.mask(px, py, width, height, coverage, color, self.clip);
     }
     /// Draws transparent pixels into a logical rectangle, clipped and scaled for this display.
@@ -277,10 +437,16 @@ impl PaintCx<'_> {
         self.canvas.fill(target.intersect(self.clip), color);
     }
     fn text_origin(&self, x: i32, y: i32) -> (i32, i32) {
-        let s = self.scale as i32;
-        (
-            self.origin.0.saturating_add(x.saturating_mul(s)),
-            self.origin.1.saturating_add(y.saturating_mul(s)),
-        )
+        self.point(x, y)
     }
+}
+
+/// Where [`PaintCx::art`] draws pixel art, and how big its pixels are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Art {
+    /// The art's corner in physical pixels of the surface.
+    pub x: i32,
+    pub y: i32,
+    /// Physical pixels to each of its pixels, across and down.
+    pub unit: u32,
 }

@@ -22,7 +22,7 @@ fn text() -> TextSystem {
     text
 }
 fn opened(scale: u32) -> (Ui<Headless>, Tabs) {
-    let options = UiOptions { width: WIDTH, height: HEIGHT, scale, text: text(), intl: Intl::new(&["en"]) };
+    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: scale.into(), text: text(), intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let mut tabs = Tabs::build(&mut ui);
     settle(&mut ui, &mut tabs);

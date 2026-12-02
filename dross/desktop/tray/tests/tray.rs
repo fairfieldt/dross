@@ -6,7 +6,7 @@ use oscar_tray::{
     panel::{BatteryPanel, NetworkPanel, Outcome, VolumePanel, Wifi, WifiPanel, ZonePanel},
     volume::Volume,
 };
-use oscar_ui::{Action, Event, Headless, Role, Ui, UiOptions};
+use oscar_ui::{Action, Event, Headless, Role, Scale, Ui, UiOptions};
 use oscar_wifi_control::{
     Bss, Link, Radio, Result, ScanState, Security, Ssid, Status, capability,
     fake::Fake,
@@ -191,7 +191,7 @@ fn window(width: u32, height: u32) -> Ui<Headless> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut text = TextSystem::new(1 << 20);
     text.register(Box::leak(fs::read(dir.join("fonts/NotoSans-Regular.ttf")).unwrap().into_boxed_slice()));
-    Ui::open(Headless::default(), UiOptions { width, height, scale: 1, text, intl: Intl::new(&["en"]) }).unwrap()
+    Ui::open(Headless::default(), UiOptions { width, height, scale: Scale::ONE, text, intl: Intl::new(&["en"]) }).unwrap()
 }
 struct Opened {
     ui: Ui<Headless>,

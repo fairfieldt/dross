@@ -1,7 +1,7 @@
 //! Settings, driven as the user would through semantics, with the server's answers made up. PARITY.md section 4.
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_ui::{Action, Event, Headless, Info, Input, Key, Mods, Role, Ui, UiOptions};
+use oscar_ui::{Action, Event, Headless, Info, Input, Key, Mods, Role, Scale, Ui, UiOptions};
 use oscar_webb3::{
     App, Disk, HEIGHT, MIN_HEIGHT, MIN_WIDTH, News, Request, ServerList, Store, WIDTH,
     api::{AuthKeys, CallSettings, DeviceList, InboxItem, Item, Machine, MachineRequest, McpInfo, NotifySettings, Page, Permission, Session, WebbDisplay},
@@ -39,7 +39,7 @@ fn clock() -> i64 {
     NOW
 }
 fn opened_in(locale: &str, origin: &str) -> (Ui<Headless>, App) {
-    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: 1, text: text(), intl: Intl::new(&[locale]) };
+    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: Scale::ONE, text: text(), intl: Intl::new(&[locale]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let mut app = App::build(&mut ui, random);
     app.set_clock(clock);
@@ -327,7 +327,7 @@ fn pictures_of_other_states() {
 /// As narrow as the window goes.
 #[test]
 fn pictures_at_the_smallest_size() {
-    let options = UiOptions { width: MIN_WIDTH, height: MIN_HEIGHT, scale: 1, text: text(), intl: Intl::new(&["en"]) };
+    let options = UiOptions { width: MIN_WIDTH, height: MIN_HEIGHT, scale: Scale::ONE, text: text(), intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let mut app = App::build(&mut ui, random);
     app.set_clock(clock);
@@ -1465,7 +1465,7 @@ fn keys_removing_asks_first() {
 fn keys_with_clipboard(text: &str) -> (Ui<Headless>, App) {
     let mut backend = Headless::default();
     backend.system_clipboard = Some(text.to_string());
-    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: 1, text: self::text(), intl: Intl::new(&["en"]) };
+    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: Scale::ONE, text: self::text(), intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(backend, options).unwrap();
     let mut app = App::build(&mut ui, random);
     app.set_origin(ORIGIN.to_string());

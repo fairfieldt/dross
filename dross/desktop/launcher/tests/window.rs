@@ -1,7 +1,7 @@
 use oscar_intl::Intl;
 use oscar_launcher::{Launcher, MenuAction, Outcome, Program, matches, menu_actions};
 use oscar_text::TextSystem;
-use oscar_ui::{BackendEvent, Event, Headless, Input, Key, Mods, Role, Ui, UiOptions};
+use oscar_ui::{BackendEvent, Event, Headless, Input, Key, Mods, Role, Scale, Ui, UiOptions};
 use std::{fs, path::Path};
 
 fn programs() -> Vec<Program> {
@@ -38,7 +38,7 @@ fn open_programs(programs: &[Program]) -> (Ui<Headless>, Launcher) {
     let options = UiOptions {
         width: 420,
         height: 190,
-        scale: 1,
+        scale: Scale::ONE,
         text,
         intl: Intl::new(&["en"]),
     };
@@ -272,7 +272,7 @@ fn a_shell_program_is_asked_what_it_may_do_and_where_it_came_from_with_once_firs
     assert_eq!(reach_word("files,microphone"), None);
     assert_eq!(reach_word("-"), None);
     let open = || {
-        let options = UiOptions { width: 420, height: PERMISSION_HEIGHT, scale: 1, text: fonts(), intl: Intl::new(&["en"]) };
+        let options = UiOptions { width: 420, height: PERMISSION_HEIGHT, scale: Scale::ONE, text: fonts(), intl: Intl::new(&["en"]) };
         let mut ui = Ui::open(Headless::default(), options).unwrap();
         let origin = Origin::parse("ssh 192.168.0.12 mic-level,sh,dropbear").unwrap();
         let prompt = Permission::build(&mut ui, &Reach::Microphone, "mic-level", Some(&origin)).unwrap();
@@ -306,7 +306,7 @@ fn a_shell_program_is_asked_what_it_may_do_and_where_it_came_from_with_once_firs
     assert!(once.x < ui.find(Role::Button, "Always Allow").unwrap().rect.x, "Allow Once is first");
     for (origin, said) in [("terminal - wifi,sh,unix-terminal-bridge", Some("Started in Terminal: wifi \u{2190} sh \u{2190} unix-terminal-bridge")),
                            ("other - wifi,init", Some("Started by: wifi \u{2190} init")), ("", None)] {
-        let options = UiOptions { width: 420, height: PERMISSION_HEIGHT, scale: 1, text: fonts(), intl: Intl::new(&["en"]) };
+        let options = UiOptions { width: 420, height: PERMISSION_HEIGHT, scale: Scale::ONE, text: fonts(), intl: Intl::new(&["en"]) };
         let mut ui = Ui::open(Headless::default(), options).unwrap();
         assert!(Permission::build(&mut ui, &Reach::Wifi, "wifi", Origin::parse(origin).as_ref()).is_some());
         ui.frame().unwrap();
@@ -343,7 +343,7 @@ fn a_shell_program_is_asked_what_it_may_do_and_where_it_came_from_with_once_firs
     ui.backend_mut().pending.push_back(BackendEvent::CloseRequested);
     assert_eq!(decide(&mut ui, &prompt), Some(Decision::Deny));
     // There is no question to put for a reach a shell can't ask for.
-    let options = UiOptions { width: 420, height: PERMISSION_HEIGHT, scale: 1, text: fonts(), intl: Intl::new(&["en"]) };
+    let options = UiOptions { width: 420, height: PERMISSION_HEIGHT, scale: Scale::ONE, text: fonts(), intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     assert!(Permission::build(&mut ui, &Reach::Files, "x", None).is_none());
 }

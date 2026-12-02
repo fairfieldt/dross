@@ -43,7 +43,7 @@ use oscar_tray::{
 };
 use oscar_settingsd::client as settings;
 use oscar_desktop::{server::CLOCK_PRESS, timezone};
-use oscar_ui::{BackendError, Event, Ui, UiOptions};
+use oscar_ui::{BackendError, Event, Scale, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 use oscar_wifi_control::{Status, client, wire::{Reply, Request}};
 
@@ -421,7 +421,7 @@ impl Tray {
         for font in &self.fonts {
             text.register(font);
         }
-        Ui::open(backend, UiOptions { width, height, scale: 1, text, intl })
+        Ui::open(backend, UiOptions { width, height, scale: Scale::ONE, text, intl })
     }
 
     /// A press on an icon opens its panel, closes it if it's the one open, and otherwise changes panels.

@@ -5,7 +5,7 @@ mod harness;
 use harness::*;
 use oscar_http::host::HostNetwork;
 use oscar_intl::Intl;
-use oscar_ui::{Action, Event, FileEntry, Headless, Input, Key, Mods, Role, Ui, UiOptions};
+use oscar_ui::{Action, Event, FileEntry, Headless, Input, Key, Mods, Role, Scale, Ui, UiOptions};
 use oscar_webb3::{
     App, HEIGHT, Net, News, Request, WIDTH, m,
     api::{SharedFile, SharedFileList},
@@ -1561,7 +1561,7 @@ fn fonts() -> oscar_text::TextSystem {
     system
 }
 fn opened_in(locale: &str, width: u32, height: u32) -> (Ui<Headless>, App) {
-    let options = UiOptions { width, height, scale: 1, text: fonts(), intl: Intl::new(&[locale]) };
+    let options = UiOptions { width, height, scale: Scale::ONE, text: fonts(), intl: Intl::new(&[locale]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let mut app = App::build(&mut ui, random);
     app.set_clock(clock_now);

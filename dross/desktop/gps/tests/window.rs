@@ -8,7 +8,7 @@ use oscar_location_control::{
     wire::Request as Wire,
 };
 use oscar_text::TextSystem;
-use oscar_ui::{Event, Headless, Input, Role, Ui, UiOptions};
+use oscar_ui::{Event, Headless, Input, Role, Scale, Ui, UiOptions};
 use std::{fs, path::Path};
 
 const SECOND: u64 = 1_000_000_000;
@@ -17,7 +17,7 @@ fn opened(width: u32, height: u32) -> (Ui<Headless>, Gps) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut text = TextSystem::new(1 << 20);
     text.register(Box::leak(fs::read(dir.join("fonts/NotoSans-Regular.ttf")).unwrap().into_boxed_slice()));
-    let options = UiOptions { width, height, scale: 1, text, intl: Intl::new(&["en"]) };
+    let options = UiOptions { width, height, scale: Scale::ONE, text, intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let gps = Gps::build(&mut ui);
     ui.frame().unwrap();

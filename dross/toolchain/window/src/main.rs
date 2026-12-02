@@ -2,7 +2,7 @@
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
-    Event, Ui, UiOptions,
+    Event, Scale, Ui, UiOptions,
     widgets::{Button, Column, Label},
 };
 use oscar_ui_native::WindowBackend;
@@ -23,7 +23,7 @@ fn main() {
         UiOptions {
             width: 320,
             height: 160,
-            scale: 1,
+            scale: Scale::ONE,
             text,
             intl: Intl::new(&["en"]),
         },

@@ -49,7 +49,7 @@ use oscar_launcher::{Decision, HEIGHT, Launcher, MenuAction, Outcome, PERMISSION
 use oscar_launcher::routing::{CheckedExits, Connections, Driver, Graphics, Provider, reap_children};
 use oscar_text::TextSystem;
 use oscar_text_native::{map_font, packed_fonts};
-use oscar_ui::{BackendError, Event, Ui, UiOptions};
+use oscar_ui::{BackendError, Event, Scale, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
 // Builder holds borrowed numeric slots. Keep each new capability owned until
@@ -2115,7 +2115,7 @@ impl Desktop<'_> {
         let title = intl.format(&m::permission_title());
         let (width, height) = self.fit((PERMISSION_WIDTH, PERMISSION_HEIGHT));
         let backend = WindowBackend::open_shared(ours, width, height, &title, notify).map_err(|_| BackendError::Disconnected)?;
-        let mut ui = Ui::open(backend, UiOptions { width, height, scale: 1, text: self.text(), intl })?;
+        let mut ui = Ui::open(backend, UiOptions { width, height, scale: Scale::ONE, text: self.text(), intl })?;
         let Some(prompt) = Permission::build(&mut ui, reach, command, origin) else { return Ok(Decision::Deny) };
         let until = sys::after_ms(shell_grant::ANSWER_MS - 2000);
         loop {
@@ -2147,7 +2147,7 @@ impl Desktop<'_> {
         let options = UiOptions {
             width,
             height,
-            scale: 1,
+            scale: Scale::ONE,
             text: self.text(),
             intl,
         };
@@ -2251,7 +2251,7 @@ impl Desktop<'_> {
             let touch = self.b.value("touch") == Some("1");
             let (width, height) = self.fit((POWER_WIDTH, if touch { POWER_TOUCH_HEIGHT } else { POWER_HEIGHT }));
             let backend = WindowBackend::open_shared(ours, width, height, &title, notify).map_err(|_| BackendError::Disconnected)?;
-            Ui::open(backend, UiOptions { width, height, scale: 1, text: self.text(), intl })
+            Ui::open(backend, UiOptions { width, height, scale: Scale::ONE, text: self.text(), intl })
         })();
         let mut ui = match opened {
             Ok(ui) => ui,

@@ -9,7 +9,7 @@ use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{BackendError, Ui, UiOptions};
+use oscar_ui::{BackendError, Scale, Ui, UiOptions};
 use oscar_ui_gallery::{
     controls::{CONTROLS_HEIGHT, CONTROLS_WIDTH, Controls},
     m,
@@ -28,7 +28,7 @@ fn run(b: &Bootstrap) -> Result<(), BackendError> {
     let backend = WindowBackend::open(channel, CONTROLS_WIDTH, CONTROLS_HEIGHT, &title).map_err(|_| BackendError::Disconnected)?;
     let mut text = TextSystem::new(4 << 20);
     let _ = register_fonts(&mut text, b);
-    let mut ui = Ui::open(backend, UiOptions { width: CONTROLS_WIDTH, height: CONTROLS_HEIGHT, scale: 1, text, intl })?;
+    let mut ui = Ui::open(backend, UiOptions { width: CONTROLS_WIDTH, height: CONTROLS_HEIGHT, scale: Scale::ONE, text, intl })?;
     let mut controls = Controls::build(&mut ui);
     ui.frame()?;
     println!("controls: open");

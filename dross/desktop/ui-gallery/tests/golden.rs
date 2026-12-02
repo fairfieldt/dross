@@ -1012,7 +1012,7 @@ fn draw(control: &Control, locale: &str, scale: u32, actual: &Path) -> Drawn {
     let options = UiOptions {
         width: control.width * scale,
         height: control.height * scale,
-        scale,
+        scale: scale.into(),
         text: control_text(),
         intl: Intl::new(&[locale]),
     };

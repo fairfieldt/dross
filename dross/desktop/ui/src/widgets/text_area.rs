@@ -1,6 +1,6 @@
 use crate::{
     Action, ContentType, Cursor, Cx, Event, Handled, InputEvent, Key, Mods, Msg, PaintCx, Preedit,
-    PreeditSegment, Proposal, Rect, Role, Semantics, Size, TextInput, Widget,
+    PreeditSegment, Proposal, Rect, Role, Scale, Semantics, Size, TextInput, Widget,
 };
 use alloc::{string::String, vec::Vec};
 use core::ops::Range;
@@ -87,7 +87,7 @@ pub struct TextArea {
     over_bar: bool,
     content_type: ContentType,
     composing: Option<Composing>,
-    scale: u32,
+    scale: Scale,
     /// Shows while there's no text.
     placeholder: Option<Msg>,
     placeholder_layout: Option<TextLayout>,
@@ -134,7 +134,7 @@ impl TextArea {
             over_bar: false,
             content_type: ContentType::Text,
             composing: None,
-            scale: 1,
+            scale: Scale::ONE,
             placeholder: None,
             placeholder_layout: None,
             secret: None,
@@ -444,8 +444,8 @@ impl TextArea {
     }
 
     /// The scrollbar's thumb in logical pixels: its top and height.
-    fn thumb(&self, scale: u32, view: u32) -> (i32, u32) {
-        let content = self.content_height().div_ceil(scale).max(1);
+    fn thumb(&self, scale: Scale, view: u32) -> (i32, u32) {
+        let content = scale.logical(self.content_height()).max(1);
         if content <= view || view == 0 {
             return (0, view);
         }
@@ -453,7 +453,7 @@ impl TextArea {
             .max(MIN_THUMB)
             .min(view);
         let travel = (view - height) as u64;
-        let top = (self.scroll_y.max(0) as u64 / scale as u64) * travel / (content - view) as u64;
+        let top = scale.logical_down(self.scroll_y.max(0) as u32) as u64 * travel / (content - view) as u64;
         (top as i32, height)
     }
 
@@ -531,8 +531,8 @@ impl TextArea {
     }
 
     fn to_strut_from(&self, baseline: i32) -> i32 {
-        let scale = self.scale.max(1) as i32;
-        (self.strut_baseline.div_euclid(scale) - baseline.div_euclid(scale)) * scale
+        let scale = self.scale;
+        scale.physical_signed(scale.logical_floor(self.strut_baseline) - scale.logical_floor(baseline))
     }
 
     /// How far the text sits below the top of its area, in physical pixels.
@@ -877,10 +877,10 @@ impl TextArea {
 
     /// A point in the control, as a point in the text's physical coordinates.
     fn to_text(&self, cx: &Cx, x: i32, y: i32) -> (f32, f32) {
-        let scale = cx.scale() as i32;
+        let scale = cx.scale();
         (
-            ((x - self.text_left()) * scale + self.scroll_x) as f32,
-            ((y - PAD as i32) * scale - self.text_shift()) as f32,
+            (scale.physical_signed(x - self.text_left()) + self.scroll_x) as f32,
+            (scale.physical_signed(y - PAD as i32) - self.text_shift()) as f32,
         )
     }
 }
@@ -1001,19 +1001,19 @@ impl Widget for TextArea {
             return;
         };
         // Text geometry is physical; shift by whole logical pixels plus the physical remainder.
-        let scale = cx.scale() as i32;
+        let scale = cx.scale();
         let (x, y) = (
-            self.text_left() - self.scroll_x.div_euclid(scale),
-            PAD as i32 + self.text_shift().div_euclid(scale),
+            self.text_left() - scale.logical_floor(self.scroll_x),
+            PAD as i32 + scale.logical_floor(self.text_shift()),
         );
         if let (Some(placeholder), true) = (&self.placeholder_layout, editor.raw_text().is_empty()) {
             let quiet = cx.theme().disabled_ink;
             let area = Rect::new(PAD as i32, PAD as i32, w.saturating_sub(PAD * 2), h.saturating_sub(PAD * 2));
             // A wrapped one sits in its width as its own direction says.
-            let wide = placeholder.width().div_ceil(cx.scale()) as i32;
+            let wide = cx.scale().logical(placeholder.width()) as i32;
             let start = if self.rtl && !self.multi_line { w as i32 - PAD as i32 - wide } else { self.text_left() };
             // On the same line as what's typed there will be, which sits on the strut.
-            let line = PAD as i32 + self.to_strut_from(placeholder.baseline()) / scale;
+            let line = PAD as i32 + scale.logical_toward_zero(self.to_strut_from(placeholder.baseline()));
             cx.text_clipped(placeholder, start, line, quiet, area);
         }
         let ink = cx.ink();
@@ -1023,11 +1023,11 @@ impl Widget for TextArea {
             let mut at = range.start;
             for segment in &composing.segments {
                 let end = at + segment.len as usize;
-                let thick = cx.scale() * if segment.emphasis { 2 } else { 1 };
+                let thick = cx.scale().line() * if segment.emphasis { 2 } else { 1 };
                 for rect in editor.rects(at..end) {
                     let line = oscar_text::Bounds {
                         y: rect.y + rect.height as i32 - thick as i32,
-                        width: rect.width.saturating_sub(cx.scale()),
+                        width: rect.width.saturating_sub(cx.scale().line()),
                         height: thick,
                         ..rect
                     };
@@ -1055,9 +1055,8 @@ impl Widget for TextArea {
             && let Some(caret) = editor.caret()
         {
             let color = cx.theme().caret;
-            let scale = cx.scale();
             let bar = oscar_text::Bounds {
-                width: scale,
+                width: cx.scale().line(),
                 ..caret
             };
             cx.fill_physical(x, y, bar, color);
@@ -1215,22 +1214,22 @@ impl Widget for TextArea {
         if self.read_only {
             return None;
         }
-        let scale = self.scale.max(1) as i32;
+        let scale = self.scale;
         let caret = self.editor.as_ref().and_then(|e| e.caret()).unwrap_or_default();
         Some(TextInput {
             content_type: self.content_type,
             caret: Rect::new(
-                self.text_left() + (caret.x - self.scroll_x).div_euclid(scale),
-                PAD as i32 + (caret.y + self.text_shift()).div_euclid(scale),
-                caret.width.div_ceil(scale as u32).max(1),
-                caret.height.div_ceil(scale as u32).max(1),
+                self.text_left() + scale.logical_floor(caret.x - self.scroll_x),
+                PAD as i32 + scale.logical_floor(caret.y + self.text_shift()),
+                scale.logical(caret.width).max(1),
+                scale.logical(caret.height).max(1),
             ),
         })
     }
-    fn baseline(&self, scale: u32) -> Option<i32> {
+    fn baseline(&self, scale: Scale) -> Option<i32> {
         self.editor
             .as_ref()
-            .map(|_| self.strut_baseline.div_euclid(scale as i32) + PAD as i32)
+            .map(|_| scale.logical_floor(self.strut_baseline) + PAD as i32)
     }
     fn timer(&mut self, cx: &mut Cx) {
         if cx.is_focused() && cx.window_focused() {
@@ -1240,10 +1239,10 @@ impl Widget for TextArea {
                 cx.set_timer(BLINK);
             }
             if let Some(caret) = self.editor.as_ref().and_then(|e| e.caret()) {
-                let scale = cx.scale() as i32;
-                let y = PAD as i32 + (caret.y + self.text_shift()) / scale;
-                let x = PAD as i32 + caret.x / scale;
-                let height = caret.height.div_ceil(cx.scale()) + 1;
+                let scale = cx.scale();
+                let y = PAD as i32 + scale.logical_toward_zero(caret.y + self.text_shift());
+                let x = PAD as i32 + scale.logical_toward_zero(caret.x);
+                let height = cx.scale().logical(caret.height) + 1;
                 cx.repaint_rect(Rect::new(x - 1, y, 3, height));
             }
         }

@@ -238,13 +238,15 @@ impl Dialog {
         let height = window.height_at(width).min(most.1).max(MIN_HEIGHT);
         let scale = window.scale();
         let title = parent.title_of(&title);
-        let (backend, width, height) =
-            parent
-                .backend()
-                .open_child(width * scale, height * scale, &title, Relation::Modal)?;
+        let (backend, width, height) = parent.backend().open_child(
+            scale.size(width),
+            scale.size(height),
+            &title,
+            Relation::Modal,
+        )?;
         let mut window = window.fitted(backend, width, height)?;
         // What the screen or the limit took off the bottom can be scrolled to.
-        if window.height_at(width / scale) > height / scale {
+        if window.height_at(scale.window(width)) > scale.window(height) {
             window.scroll_around(body.into());
         }
         if !window.has_focus() {

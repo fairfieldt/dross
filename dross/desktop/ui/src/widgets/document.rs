@@ -4,7 +4,7 @@
 use super::Picture;
 use crate::{
     Action, Anchor, Cursor, Cx, Event, Handled, InputEvent, Key, PaintCx, Proposal, Rect, Role,
-    Semantics, Size, Widget,
+    Scale, Semantics, Size, Widget,
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::ops::Range;
@@ -222,7 +222,7 @@ pub struct Document {
     copy_name: String,
     ellipsis: Option<TextLayout>,
     autoscrolling: bool,
-    scale: u32,
+    scale: Scale,
     /// The section under the pointer, whose Copy buttons show.
     hover: Option<usize>,
     /// What's under the pointer, for what it should look like.
@@ -258,7 +258,7 @@ impl Document {
             copy_name: String::new(),
             ellipsis: None,
             autoscrolling: false,
-            scale: 1,
+            scale: Scale::ONE,
             hover: None,
             pointer_shape: Cursor::Arrow,
             view_top: 0,
@@ -566,8 +566,8 @@ impl Document {
     fn picture_rect(&self, s: usize, b: usize) -> Option<Rect> {
         let laid = &self.sections[s].blocks[b];
         let canvas = laid.scaled.as_ref()?;
-        let scale = self.scale.max(1);
-        let (w, h) = (canvas.width().div_ceil(scale), canvas.height().div_ceil(scale));
+        let scale = self.scale;
+        let (w, h) = (scale.logical(canvas.width()), scale.logical(canvas.height()));
         Some(Rect::new(self.picture_x(laid, w), self.top_of(s, b) + 1, w, h))
     }
 
@@ -592,12 +592,12 @@ impl Document {
 
     /// Text geometry, which is physical and relative to a block's text, in this control's terms.
     fn logical(&self, x: i32, y: i32, r: Bounds) -> Rect {
-        let scale = self.scale.max(1);
+        let scale = self.scale;
         Rect::new(
-            x + r.x.div_euclid(scale as i32),
-            y + r.y.div_euclid(scale as i32),
-            r.width.div_ceil(scale),
-            r.height.div_ceil(scale),
+            x + scale.logical_floor(r.x),
+            y + scale.logical_floor(r.y),
+            scale.logical(r.width),
+            scale.logical(r.height),
         )
     }
 
@@ -651,14 +651,14 @@ impl Document {
 
     fn copy_size(&self) -> (u32, u32) {
         // As wide as its wider label, so saying it copied doesn't change or overflow it.
-        let scale = self.scale.max(1);
+        let scale = self.scale;
         let wide = [&self.copy_label, &self.copied_label]
             .iter()
             .filter_map(|l| l.as_ref().map(TextLayout::width))
             .max()
             .unwrap_or(0);
         let high = self.copy_label.as_ref().map_or(0, TextLayout::height);
-        (wide.div_ceil(scale) + BUTTON_PAD * 2, high.div_ceil(scale) + 2)
+        (scale.logical(wide) + BUTTON_PAD * 2, scale.logical(high) + 2)
     }
 
     fn copy_rect(&self, s: usize, b: usize) -> Rect {
@@ -693,9 +693,9 @@ impl Document {
         (from < to).then_some(from..to)
     }
 
-    fn style<'a>(block: &Block, scale: u32, theme_size: u32, locale: &'a str) -> Style<'a> {
+    fn style<'a>(block: &Block, scale: Scale, theme_size: u32, locale: &'a str) -> Style<'a> {
         Style {
-            size: block.size.unwrap_or(theme_size).saturating_mul(scale),
+            size: scale.text_size(block.size.unwrap_or(theme_size)),
             family: if block.mono { Family::Mono } else { Family::Sans },
             locale: Some(locale),
             align: block.align,
@@ -766,7 +766,7 @@ impl Document {
                     laid.box_width = w;
                     room = w.saturating_sub(CELL_PAD_X * 2 + 1).max(8);
                 }
-                let physical = room.saturating_mul(scale);
+                let physical = scale.physical(room);
                 let style = Self::style(block, scale, size, &cx.shared.language);
                 let text = &mut cx.shared.text;
                 match &mut laid.layout {
@@ -786,10 +786,10 @@ impl Document {
                 laid.text_x = if rtl { end } else { start } as i32;
                 laid.text_y = boxed_y + if block.copy.is_some() && block.mono { copy_h } else { 0 };
                 let text_height = if block.one_line { layout.height_of(1) } else { layout.height() };
-                let mut content = (text_height.div_ceil(scale)).max(if beside != 0 { copy_h } else { 0 });
+                let mut content = (scale.logical(text_height)).max(if beside != 0 { copy_h } else { 0 });
                 if let Some(picture) = &block.image {
                     let (w, h) = picture.fit(room.saturating_sub(2).clamp(1, picture_w), picture_h);
-                    let (pw, ph) = (w.saturating_mul(scale), h.saturating_mul(scale));
+                    let (pw, ph) = (scale.physical(w), scale.physical(h));
                     if laid.scaled.as_ref().is_none_or(|c| (c.width(), c.height()) != (pw, ph)) {
                         laid.scaled = scaled_canvas(picture, pw, ph);
                     }
@@ -849,9 +849,9 @@ impl Document {
             }
         }
         let laid = &section.blocks[b];
-        let scale = self.scale.max(1) as i32;
-        let lx = (x - laid.text_x).saturating_mul(scale);
-        let ly = (local as i32 - (laid.y + laid.text_y) as i32).saturating_mul(scale);
+        let scale = self.scale;
+        let lx = scale.physical_signed(x - laid.text_x);
+        let ly = scale.physical_signed(local as i32 - (laid.y + laid.text_y) as i32);
         Some((s, b, lx, ly))
     }
 
@@ -861,7 +861,7 @@ impl Document {
         let laid = &self.sections[section].blocks[block];
         // A picture is one thing: the upper half is before it, the lower half after.
         if laid.scaled.is_some() {
-            let after = ly > (laid.height.saturating_mul(self.scale) / 2) as i32;
+            let after = ly > (self.scale.physical(laid.height) / 2) as i32;
             let byte = if after { laid.block.text.len() } else { 0 };
             return Some(Pos { section, block, byte });
         }
@@ -1059,7 +1059,7 @@ impl Document {
         }
         let Some(layout) = &laid.layout else { return };
         let rtl = layout.is_rtl();
-        let scale = self.scale.max(1);
+        let scale = self.scale;
         let gutter = block.indent * INDENT + block.quote * QUOTE;
         if block.cell.is_some() {
             let line = cx.theme().shadow;
@@ -1081,18 +1081,18 @@ impl Document {
         }
         let (x, y) = (laid.text_x, top + laid.text_y as i32);
         if let Some(marker) = &laid.marker {
-            let wide = marker.width().div_ceil(scale) as i32;
+            let wide = scale.logical(marker.width()) as i32;
             let at = if rtl { x + laid.room as i32 + 4 } else { x - wide - 4 };
             cx.text(marker, at, y, block.color.unwrap_or(cx.ink()));
         }
         if let Some(open) = block.row.as_ref().and_then(|r| r.open) {
             let at = if rtl { x + laid.room as i32 + 3 } else { x - CHEVRON as i32 + 2 };
-            let line = layout.height_of(1).div_ceil(scale) as i32;
+            let line = scale.logical(layout.height_of(1)) as i32;
             let ink = cx.theme().disabled_ink;
             chevron(cx, at, y + line / 2, open, rtl, ink);
         }
         if let Some(canvas) = &laid.scaled {
-            let (w, h) = (canvas.width().div_ceil(scale), canvas.height().div_ceil(scale));
+            let (w, h) = (scale.logical(canvas.width()), scale.logical(canvas.height()));
             let at = self.picture_x(laid, w);
             cx.image(canvas, at, top + 1);
             // Its frame, which says so when it's selected.
@@ -1119,8 +1119,8 @@ impl Document {
             && layout.lines() > 1
             && let Some(ellipsis) = &self.ellipsis
         {
-            let reach = layout.width_of(1).div_ceil(scale) as i32;
-            let wide = ellipsis.width().div_ceil(scale) as i32;
+            let reach = scale.logical(layout.width_of(1)) as i32;
+            let wide = scale.logical(ellipsis.width()) as i32;
             let at = if rtl { x + laid.room as i32 - reach - wide } else { x + reach };
             cx.text(ellipsis, at, y, ink);
         }
@@ -1180,15 +1180,19 @@ fn reuse(previous: Laidout, into: &mut Laidout) {
 
 /// A small triangle, pointing along the line or, open, down.
 pub(super) fn chevron(cx: &mut PaintCx, x: i32, middle: i32, open: bool, rtl: bool, ink: u32) {
+    // Nine across and five down open, five across and nine down shut, in a box nine square either way.
+    let (top, wide, high) = if open { (middle - 2, 9, 5) } else { (middle - 4, 5, 9) };
+    let room = Rect::new(x - 2, middle - 6, 13, 13);
+    let art = cx.art(x, top, wide, high, room);
     for i in 0..5i32 {
         let rect = if open {
-            Rect::new(x + i, middle - 2 + i, (9 - i * 2) as u32, 1)
+            Rect::new(i, i, (9 - i * 2) as u32, 1)
         } else if rtl {
-            Rect::new(x + 4 - i, middle - 4 + i, 1, (9 - i * 2) as u32)
+            Rect::new(4 - i, i, 1, (9 - i * 2) as u32)
         } else {
-            Rect::new(x + i, middle - 4 + i, 1, (9 - i * 2) as u32)
+            Rect::new(i, i, 1, (9 - i * 2) as u32)
         };
-        cx.fill(rect, ink);
+        cx.fill_art(art, rect, ink);
     }
 }
 
@@ -1444,7 +1448,7 @@ impl Widget for Document {
             .layout
             .as_ref()
             .map_or(0, |l| l.line_top(anchor.byte as usize));
-        Some(section.y + laid.y + laid.text_y + line.div_ceil(self.scale.max(1)))
+        Some(section.y + laid.y + laid.text_y + self.scale.logical(line))
     }
     fn semantics(&self) -> Semantics {
         let mut value = String::new();

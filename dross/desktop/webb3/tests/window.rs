@@ -1,6 +1,6 @@
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_ui::{Action, BackendEvent, Event, Headless, Input, Key, Mods, Role, Ui, UiOptions};
+use oscar_ui::{Action, BackendEvent, Event, Headless, Input, Key, Mods, Role, Scale, Ui, UiOptions};
 use oscar_webb3::{
     App, Disk, HEIGHT, MIN_HEIGHT, MIN_WIDTH, News, Request, Store, WIDTH,
     api::{Command, InboxItem, Item, Machine, Page, Permission, Session},
@@ -25,7 +25,7 @@ fn random() -> [u8; 16] {
     [NEXT.fetch_add(1, Ordering::Relaxed); 16]
 }
 fn opened() -> (Ui<Headless>, App) {
-    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: 1, text: text(), intl: Intl::new(&["en"]) };
+    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: Scale::ONE, text: text(), intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let app = App::build(&mut ui, random);
     ui.frame().unwrap();

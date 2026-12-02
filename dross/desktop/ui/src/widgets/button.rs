@@ -1,5 +1,5 @@
 use crate::{
-    Action, Cx, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics,
+    Action, Cx, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Rect, Role, Scale, Semantics,
     Size, Widget, widget::DefaultRole,
 };
 use alloc::string::String;
@@ -97,13 +97,13 @@ impl Button {
     }
     fn paint_link(&self, cx: &mut PaintCx) {
         let (w, h) = (cx.width(), cx.height());
-        let scale = cx.scale() as i32;
+        let scale = cx.scale();
         let color = if cx.enabled() { cx.theme().link } else { cx.theme().disabled_ink };
         if let Some(layout) = self.cut.as_ref().or(self.layout.as_ref()) {
             let (x, y) = (LINK_PAD as i32, LINK_PAD as i32);
             cx.text(layout, x, y, color);
-            let under = y + layout.baseline() / scale + 2;
-            cx.fill(Rect::new(x, under, layout.width().div_ceil(scale as u32), 1), color);
+            let under = y + scale.logical_toward_zero(layout.baseline()) + 2;
+            cx.fill(Rect::new(x, under, scale.logical(layout.width()), 1), color);
         }
         if cx.focused() {
             cx.focus_ring(Rect::new(0, 0, w, h));
@@ -141,11 +141,11 @@ impl Widget for Button {
         let face = cx.theme().face;
         cx.bevel(Rect::new(0, 0, w, h), face, self.pressed);
         if let Some(layout) = self.cut.as_ref().or(self.layout.as_ref()) {
-            let scale = cx.scale() as i32;
+            let scale = cx.scale();
             let shift = i32::from(self.pressed);
             let ink = cx.ink();
-            let x = (w as i32 * scale - layout.width() as i32) / 2 / scale + shift;
-            let y = (h as i32 * scale - layout.height() as i32) / 2 / scale + shift;
+            let x = scale.logical_toward_zero((scale.physical_signed(w as i32) - layout.width() as i32) / 2) + shift;
+            let y = scale.logical_toward_zero((scale.physical_signed(h as i32) - layout.height() as i32) / 2) + shift;
             cx.text(layout, x, y, ink);
         }
         if cx.focused() && w >= 6 && h >= 6 {
@@ -204,9 +204,9 @@ impl Widget for Button {
     fn focusable(&self) -> bool {
         true
     }
-    fn baseline(&self, scale: u32) -> Option<i32> {
+    fn baseline(&self, scale: Scale) -> Option<i32> {
         let pad = if self.link { LINK_PAD } else { PAD_Y };
-        self.layout.as_ref().map(|l| l.baseline().div_euclid(scale as i32) + pad as i32)
+        self.layout.as_ref().map(|l| scale.logical_floor(l.baseline()) + pad as i32)
     }
     fn semantics(&self) -> Semantics {
         Semantics {

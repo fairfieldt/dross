@@ -11,7 +11,7 @@ use oscar_desktop::{
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_trash::{HEIGHT, Trash, WIDTH, local::LocalWindow};
-use oscar_ui::{Event, Ui, UiOptions};
+use oscar_ui::{Event, Scale, Ui, UiOptions};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::{
     fs,
@@ -167,7 +167,7 @@ fn open(external: bool) -> (Ui<LocalWindow>, Trash) {
     let options = UiOptions {
         width: WIDTH,
         height: HEIGHT,
-        scale: 1,
+        scale: Scale::ONE,
         text,
         intl,
     };

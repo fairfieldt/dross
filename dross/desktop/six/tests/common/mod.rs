@@ -3,7 +3,7 @@
 use oscar_intl::Intl;
 use oscar_six::{Failure, HEIGHT, Request, Six, WIDTH};
 use oscar_text::TextSystem;
-use oscar_ui::{Event, FileEntry, Headless, Input, Key, KeyState, Mods, Relation, Role, Ui, UiOptions};
+use oscar_ui::{Event, FileEntry, Headless, Input, Key, KeyState, Mods, Relation, Role, Scale, Ui, UiOptions};
 use std::{collections::BTreeMap, fs, path::Path};
 
 const FONTS: &[&str] = &[
@@ -48,7 +48,7 @@ impl World {
     }
 
     pub fn sized(width: u32, height: u32, language: &str) -> Self {
-        let options = UiOptions { width, height, scale: 1, text: text_system(), intl: Intl::new(&[language]) };
+        let options = UiOptions { width, height, scale: Scale::ONE, text: text_system(), intl: Intl::new(&[language]) };
         let mut ui = Ui::open(Headless::default(), options).unwrap();
         let app = Six::build(&mut ui, width, height);
         let mut world = Self { ui, app, dialog: None, disk: BTreeMap::new(), folders: Vec::new(), asked: Vec::new() };

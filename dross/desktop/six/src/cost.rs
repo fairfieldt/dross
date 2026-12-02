@@ -5,7 +5,7 @@ use crate::Six;
 use alloc::{format, string::String, vec::Vec};
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_ui::{Event, Headless, Input, Key, KeyState, Mods, Ui, UiOptions};
+use oscar_ui::{Event, Headless, Input, Key, KeyState, Mods, Scale, Ui, UiOptions};
 
 /// Real code, over and over, for 100,000 lines: what a large file on this project is made of.
 const SAMPLE: &str = include_str!("../../ui/src/ui.rs");
@@ -94,7 +94,7 @@ pub fn big_text(lines: usize) -> String {
 pub fn run(system: TextSystem, now: fn() -> u64, out: &mut dyn FnMut(&str)) {
     let source = big_text(LINES);
     let start = now();
-    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: 1, text: system, intl: Intl::new(&["en"]) };
+    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: Scale::ONE, text: system, intl: Intl::new(&["en"]) };
     let Ok(mut ui) = Ui::open(Headless::default(), options) else {
         out("no window\n");
         return;

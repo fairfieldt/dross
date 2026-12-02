@@ -178,7 +178,7 @@ impl Widget for TabBar {
         );
         let (w, h) = (cx.width(), cx.height());
         cx.fill(Rect::new(0, h as i32 - 1, w, 1), shadow);
-        let scale = cx.scale() as i32;
+        let scale = cx.scale();
         for (index, (tab, slot)) in self.tabs.iter().zip(&self.slots).enumerate() {
             let active = index == self.active;
             cx.bevel(*slot, if active { face } else { panel }, false);
@@ -190,24 +190,22 @@ impl Widget for TabBar {
                 );
             }
             if let Some(layout) = &tab.layout {
-                let text_w = layout.width() as i32 / scale;
+                let text_w = scale.logical_toward_zero(layout.width() as i32);
                 let x = if self.rtl {
                     slot.x + slot.w as i32 - PAD as i32 - text_w
                 } else {
                     slot.x + PAD as i32
                 };
-                let y = (h as i32 - layout.height() as i32 / scale) / 2;
+                let y = (h as i32 - scale.logical_toward_zero(layout.height() as i32)) / 2;
                 cx.text(layout, x, y, ink);
             }
             if self.closable {
                 let close = self.close_box(*slot);
                 // A cross, drawn so it needs no font.
+                let art = cx.art(close.x, close.y, close.w, close.h, close);
                 for step in 3..close.w as i32 - 3 {
-                    cx.fill(Rect::new(close.x + step, close.y + step, 1, 1), ink);
-                    cx.fill(
-                        Rect::new(close.x + close.w as i32 - 1 - step, close.y + step, 1, 1),
-                        ink,
-                    );
+                    cx.fill_art(art, Rect::new(step, step, 1, 1), ink);
+                    cx.fill_art(art, Rect::new(close.w as i32 - 1 - step, step, 1, 1), ink);
                 }
             }
         }
@@ -217,8 +215,9 @@ impl Widget for TabBar {
                 self.new_slot.x + self.new_slot.w as i32 / 2,
                 self.new_slot.y + self.new_slot.h as i32 / 2,
             );
-            cx.fill(Rect::new(cx0 - 4, cy0, 9, 1), ink);
-            cx.fill(Rect::new(cx0, cy0 - 4, 1, 9), ink);
+            let art = cx.art(cx0 - 4, cy0 - 4, 9, 9, self.new_slot);
+            cx.fill_art(art, Rect::new(0, 4, 9, 1), ink);
+            cx.fill_art(art, Rect::new(4, 0, 1, 9), ink);
         }
         if cx.focused()
             && let Some(slot) = self.slots.get(self.active)

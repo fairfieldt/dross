@@ -3,7 +3,7 @@
 mod harness;
 use harness::{drain, open};
 use oscar_ui::{
-    BackendEvent, Headless, Id, Ui, UiOptions,
+    BackendEvent, Headless, Id, Scale, Ui, UiOptions,
     widgets::{Block, Button, Checkbox, Column, Document, Frame, Label, List, ListRow, RadioGroup, RichBlock, RichEditor, Row, Scroll, Section, Split, Stack, TextArea},
 };
 use oscar_ui_gallery::{HEIGHT, m};
@@ -189,7 +189,7 @@ fn a_field_resized_while_away_lays_out_as_a_new_one_does() {
     ui.frame().unwrap();
     ui.update(pages, |pages, _| pages.show(0));
     ui.frame().unwrap();
-    let mut fresh = Ui::open(Headless::default(), UiOptions { width: 300, height: HEIGHT, scale: 1, text: harness::text(), intl: oscar_intl::Intl::new(&["en"]) }).unwrap();
+    let mut fresh = Ui::open(Headless::default(), UiOptions { width: 300, height: HEIGHT, scale: Scale::ONE, text: harness::text(), intl: oscar_intl::Intl::new(&["en"]) }).unwrap();
     let (_, page) = with_page(&mut fresh);
     let there = fresh.add(page, TextArea::lines(1, 6));
     fresh.update(there, |field, cx| field.set_text(cx, WORDS));

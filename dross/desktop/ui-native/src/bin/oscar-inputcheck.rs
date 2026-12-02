@@ -4,7 +4,7 @@
 extern crate alloc;
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use oscar_ui::{
-    Event, Intl, Role, TextSystem, Ui, UiOptions,
+    Event, Intl, Role, Scale, TextSystem, Ui, UiOptions,
     input::{EnterAction, InputOptions, Privacy},
     widgets::{Column, Label, TextArea},
 };
@@ -23,7 +23,7 @@ fn main(boot: Handle) -> i32 {
         UiOptions {
             width: 340,
             height: 400,
-            scale: 1,
+            scale: Scale::ONE,
             text,
             intl: Intl::new(&["en"]),
         },

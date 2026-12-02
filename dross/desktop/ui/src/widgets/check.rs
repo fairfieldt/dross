@@ -1,7 +1,7 @@
 //! Choices the user marks.
 use super::label::Text;
 use crate::{
-    Action, Cx, Dir, Event, Handled, InputEvent, Item, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
+    Action, Cx, Dir, Event, Handled, InputEvent, Item, Key, Msg, PaintCx, Proposal, Rect, Role, Scale, Semantics, Size,
     State, Widget,
 };
 use alloc::{string::String, vec, vec::Vec};
@@ -57,11 +57,11 @@ impl Words {
         self.layout = Some(text.layout(&self.shown, &style, width));
         self.width = width;
     }
-    fn height(&self, scale: u32) -> u32 {
-        self.layout.as_ref().map_or(0, |l| l.height().div_ceil(scale))
+    fn height(&self, scale: Scale) -> u32 {
+        self.layout.as_ref().map_or(0, |l| scale.logical(l.height()))
     }
-    fn width(&self, scale: u32) -> u32 {
-        self.layout.as_ref().map_or(0, |l| l.width().div_ceil(scale))
+    fn width(&self, scale: Scale) -> u32 {
+        self.layout.as_ref().map_or(0, |l| scale.logical(l.width()))
     }
     /// Draws them next to a mark, in `room` beginning at `x`. Words that read the other way from the
     /// window keep to the mark's side instead of the far end of their room.
@@ -69,7 +69,7 @@ impl Words {
         let Some(layout) = &self.layout else {
             return;
         };
-        let slack = room.saturating_sub(layout.width().div_ceil(cx.scale())) as i32;
+        let slack = room.saturating_sub(cx.scale().logical(layout.width())) as i32;
         let at = match (layout.is_rtl(), rtl) {
             (true, false) => x - slack,
             (false, true) => x + slack,
@@ -80,9 +80,9 @@ impl Words {
 }
 
 /// How far the mark sits below the top of its words, so that it stands on their first line.
-fn mark_drop(words: &Words, scale: u32) -> u32 {
+fn mark_drop(words: &Words, scale: Scale) -> u32 {
     let baseline = words.layout.as_ref().map_or(0, |l| l.baseline()).max(0) as u32;
-    (baseline.div_ceil(scale) + 2).saturating_sub(MARK)
+    (scale.logical(baseline) + 2).saturating_sub(MARK)
 }
 
 /// A square that can hold a check mark, or the line that says it's mixed.
@@ -94,24 +94,30 @@ fn draw_box(cx: &mut PaintCx, x: i32, y: i32, pressed: bool, check: Check) {
     };
     cx.bevel(Rect::new(x, y, MARK, MARK), ground, true);
     let ink = cx.ink();
+    let inside = Rect::new(x + 1, y + 1, MARK - 2, MARK - 2);
     match check {
         Check::Off => {}
         Check::Mixed => cx.fill(Rect::new(x + 3, y + 5, 7, 3), ink),
-        Check::On => draw_check(cx, x + 3, y + 3, ink),
+        Check::On => draw_check(cx, x + 3, y + 3, inside, ink),
     }
 }
 
-/// A check mark, seven pixels wide and six tall. A check mark doesn't mirror.
-pub(super) fn draw_check(cx: &mut PaintCx, x: i32, y: i32, color: u32) {
+/// A check mark, seven pixels wide and six tall, kept within `room`. A check mark doesn't mirror.
+pub(super) fn draw_check(cx: &mut PaintCx, x: i32, y: i32, room: Rect, color: u32) {
+    let art = cx.art(x, y, 7, 6, room);
     for (at, top) in [2, 3, 4, 3, 2, 1, 0].into_iter().enumerate() {
-        cx.fill(Rect::new(x + at as i32, y + top, 1, 2), color);
+        cx.fill_art(art, Rect::new(at as i32, top, 1, 2), color);
     }
 }
 
-/// The dot of a chosen radio button or menu item, five pixels across.
-pub(super) fn draw_dot(cx: &mut PaintCx, x: i32, y: i32, color: u32) {
+/// The dot of a chosen radio button or menu item, five pixels across, kept within `room`.
+pub(super) fn draw_dot(cx: &mut PaintCx, x: i32, y: i32, room: Rect, color: u32) {
+    if !cx.scale().is_whole() {
+        return cx.disc(Rect::new(x, y, 5, 5), color, 0, color, color);
+    }
+    let art = cx.art(x, y, 5, 5, room);
     for (row, inset) in [1, 0, 0, 0, 1].into_iter().enumerate() {
-        cx.fill(Rect::new(x + inset, y + row as i32, 5 - inset as u32 * 2, 1), color);
+        cx.fill_art(art, Rect::new(inset, row as i32, 5 - inset as u32 * 2, 1), color);
     }
 }
 
@@ -262,8 +268,8 @@ impl Widget for Checkbox {
     fn focusable(&self) -> bool {
         true
     }
-    fn baseline(&self, scale: u32) -> Option<i32> {
-        self.label.layout.as_ref().map(|l| l.baseline().div_euclid(scale as i32) + PAD as i32)
+    fn baseline(&self, scale: Scale) -> Option<i32> {
+        self.label.layout.as_ref().map(|l| scale.logical_floor(l.baseline()) + PAD as i32)
     }
     fn semantics(&self) -> Semantics {
         let items = match &self.detail {
@@ -310,6 +316,17 @@ fn draw_radio(cx: &mut PaintCx, x: i32, y: i32, pressed: bool, on: bool) {
     };
     let (shadow, light) = (cx.theme().shadow, cx.theme().light);
     let middle = x + MARK as i32 / 2;
+    let dot = Rect::new(middle - 2, y + MARK as i32 / 2 - 2, 5, 5);
+    if !cx.scale().is_whole() {
+        // Pixel art can't be round at this size: a smooth one, lit as a checkbox's box is.
+        let line = cx.scale().line();
+        cx.disc(Rect::new(x, y, MARK, MARK), ground, line, shadow, light);
+        if on {
+            let ink = cx.ink();
+            draw_dot(cx, dot.x, dot.y, dot, ink);
+        }
+        return;
+    }
     for (row, half) in RING.into_iter().enumerate() {
         let line = y + row as i32;
         cx.fill(Rect::new(middle - half, line, half as u32 * 2 + 1, 1), ground);
@@ -326,7 +343,7 @@ fn draw_radio(cx: &mut PaintCx, x: i32, y: i32, pressed: bool, on: bool) {
     }
     if on {
         let ink = cx.ink();
-        draw_dot(cx, middle - 2, y + MARK as i32 / 2 - 2, ink);
+        draw_dot(cx, dot.x, dot.y, dot, ink);
     }
 }
 
@@ -342,7 +359,7 @@ pub struct RadioGroup {
     /// The option a press is on.
     pressed: Option<usize>,
     rtl: bool,
-    scale: u32,
+    scale: Scale,
     width: u32,
 }
 impl RadioGroup {
@@ -357,7 +374,7 @@ impl RadioGroup {
             chosen: None,
             pressed: None,
             rtl: false,
-            scale: 1,
+            scale: Scale::ONE,
             width: 0,
         }
     }
@@ -402,13 +419,13 @@ impl RadioGroup {
         self.details.get(index)?.as_ref()
     }
     /// An option's height.
-    fn row(&self, index: usize, scale: u32) -> u32 {
+    fn row(&self, index: usize, scale: Scale) -> u32 {
         let words = &self.options[index];
         let detail = self.detail(index).map_or(0, |d| d.height(scale));
         (words.height(scale) + detail).max(mark_drop(words, scale) + MARK) + PAD * 2
     }
     /// Each option's top and height.
-    fn rows(&self, scale: u32) -> Vec<(i32, u32)> {
+    fn rows(&self, scale: Scale) -> Vec<(i32, u32)> {
         let mut y = 0;
         (0..self.options.len())
             .map(|index| {
@@ -528,9 +545,9 @@ impl Widget for RadioGroup {
     fn focusable(&self) -> bool {
         !self.options.is_empty()
     }
-    fn baseline(&self, scale: u32) -> Option<i32> {
+    fn baseline(&self, scale: Scale) -> Option<i32> {
         let layout = self.options.first()?.layout.as_ref()?;
-        Some(layout.baseline().div_euclid(scale as i32) + PAD as i32)
+        Some(scale.logical_floor(layout.baseline()) + PAD as i32)
     }
     fn semantics(&self) -> Semantics {
         let rows = self.rows(self.scale);

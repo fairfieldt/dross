@@ -1,7 +1,7 @@
 //! The sidebar and the task list, driven through semantics: PARITY.md sections 2.1, 2.2 and 5.
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_ui::{Action, BackendEvent, Event, Headless, Info, Input, Key, Mods, Role, Ui, UiOptions, widgets::{ListRow, Mark, RowKind}};
+use oscar_ui::{Action, BackendEvent, Event, Headless, Info, Input, Key, Mods, Role, Scale, Ui, UiOptions, widgets::{ListRow, Mark, RowKind}};
 use oscar_webb3::{
     App, Disk, HEIGHT, MIN_HEIGHT, MIN_WIDTH, News, Request, Store, WIDTH,
     api::{InboxItem, Machine, Session, WebbUnread},
@@ -24,7 +24,7 @@ fn text() -> TextSystem {
     system
 }
 fn opened_in(locale: &str, width: u32, height: u32) -> (Ui<Headless>, App) {
-    let options = UiOptions { width, height, scale: 1, text: text(), intl: Intl::new(&[locale]) };
+    let options = UiOptions { width, height, scale: Scale::ONE, text: text(), intl: Intl::new(&[locale]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let app = App::build(&mut ui, || [7; 16]);
     ui.frame().unwrap();

@@ -2,7 +2,7 @@
 use oscar_intl::Intl;
 use oscar_scrawl::{HEIGHT, Request, Scrawl, WIDTH, spell::Dictionary};
 use oscar_text::TextSystem;
-use oscar_ui::{Event, FileEntry, Headless, Input, Key, Mods, Relation, Role, Ui, UiOptions, BackendEvent};
+use oscar_ui::{Event, FileEntry, Headless, Input, Key, Mods, Relation, Role, Scale, Ui, UiOptions, BackendEvent};
 use std::{collections::BTreeMap, fs, path::Path};
 
 const FONTS: &[&str] = &[
@@ -62,7 +62,7 @@ impl World {
         let options = UiOptions {
             width: WIDTH,
             height: HEIGHT,
-            scale: 1,
+            scale: Scale::ONE,
             text: text_system(),
             intl: Intl::new(&["en"]),
         };

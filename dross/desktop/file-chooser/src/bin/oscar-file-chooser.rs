@@ -22,7 +22,7 @@ use oscar_file_chooser::{Answer, CANCELED, OK, chosen, extension, file_name};
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{Event, FileChoice, FileDialog, FileEntry, Ui, UiOptions, m};
+use oscar_ui::{Event, FileChoice, FileDialog, FileEntry, Scale, Ui, UiOptions, m};
 use oscar_ui_native::{WindowBackend, preferences};
 
 dross_rt::main!(main);
@@ -92,7 +92,7 @@ fn choose(b: &Bootstrap) -> Result<Option<String>, &'static str> {
     let intl = Intl::new(&tags);
     let title = intl.format(&if saving { m::save_file() } else { m::open_file() });
     let backend = WindowBackend::open(window, width, height, &title).map_err(|_| "the window server refused the window")?;
-    let mut ui = Ui::open(backend, UiOptions { width, height, scale: 1, text, intl }).map_err(|_| "no window")?;
+    let mut ui = Ui::open(backend, UiOptions { width, height, scale: Scale::ONE, text, intl }).map_err(|_| "no window")?;
     let mut dialog = if saving { FileDialog::save(&mut ui, name, None) } else { FileDialog::open(&mut ui) };
     if !extensions.is_empty() {
         dialog = dialog.only(extensions);

@@ -146,7 +146,7 @@ impl Widget for Image {
         let shift = i32::from(self.pressed);
         match (&self.scaled, &self.layout) {
             (Some(canvas), _) => {
-                let (sw, sh) = (canvas.width().div_ceil(scale), canvas.height().div_ceil(scale));
+                let (sw, sh) = (scale.logical(canvas.width()), scale.logical(canvas.height()));
                 let x = (w as i32 - sw as i32) / 2 + shift;
                 let y = (h as i32 - sh as i32) / 2 + shift;
                 cx.image(canvas, x, y);
@@ -159,7 +159,7 @@ impl Widget for Image {
             }
             (None, Some(layout)) => {
                 let quiet = cx.theme().disabled_ink;
-                let y = (h as i32 - layout.height().div_ceil(scale) as i32) / 2;
+                let y = (h as i32 - scale.logical(layout.height()) as i32) / 2;
                 cx.text(layout, shift, y.max(0) + shift, quiet);
             }
             (None, None) => {}
@@ -276,7 +276,8 @@ impl Widget for IconView {
         };
         let x = (cx.width() as i32 - 16) / 2;
         let y = (cx.height() as i32 - 16) / 2;
-        draw_icon(cx, &self.icon, x, y, color, self.mirrors && self.rtl);
+        let room = Rect::new(0, 0, cx.width(), cx.height());
+        draw_icon(cx, &self.icon, x, y, room, color, self.mirrors && self.rtl);
     }
     fn semantics(&self) -> Semantics {
         Semantics {

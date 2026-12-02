@@ -11,7 +11,7 @@ use oscar_chat_window::ChatWindow;
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_text_native::map_font;
-use oscar_ui::{BackendError, Event, Ui, UiOptions};
+use oscar_ui::{BackendError, Event, Scale, Ui, UiOptions};
 use oscar_ui_gallery as gallery;
 use oscar_ui_native::WindowBackend;
 
@@ -49,7 +49,7 @@ fn run(b: &Bootstrap, fonts: &[&'static [u8]], notify: Handle) -> Result<(), Bac
     let options = UiOptions {
         width,
         height,
-        scale: 1,
+        scale: Scale::ONE,
         text: text(fonts),
         intl,
     };
@@ -68,7 +68,7 @@ fn run(b: &Bootstrap, fonts: &[&'static [u8]], notify: Handle) -> Result<(), Bac
         let options = UiOptions {
             width,
             height,
-            scale: 1,
+            scale: Scale::ONE,
             text: text(fonts),
             intl,
         };

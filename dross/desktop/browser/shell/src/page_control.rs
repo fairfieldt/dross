@@ -68,7 +68,7 @@ mod shown {
     use oscar_intl::Intl;
     use oscar_text::TextSystem;
     use oscar_ui::widgets::{Button, Checkbox, Column, Label, List, ListRow, Row, Scroll, TextArea};
-    use oscar_ui::{Backend, BackendError, Event, Id, Ui, UiOptions};
+    use oscar_ui::{Backend, BackendError, Event, Id, Scale, Ui, UiOptions};
 
     use super::{Answer, Prompt, format_color, parse_color};
     use crate::chrome::m;
@@ -151,7 +151,7 @@ mod shown {
             for font in fonts {
                 text.register_owned(font.clone());
             }
-            let mut ui = Ui::open(backend, UiOptions { width, height, scale: 1, text, intl: Intl::new(&["en"]) })?;
+            let mut ui = Ui::open(backend, UiOptions { width, height, scale: Scale::ONE, text, intl: Intl::new(&["en"]) })?;
             let root = ui.root();
             let body = ui.add(root, Column::new().gap(8).padding(12));
             ui.set_flex(body, 1);

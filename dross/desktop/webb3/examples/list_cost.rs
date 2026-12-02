@@ -3,7 +3,7 @@
 //! median of many: a refresh, a live row that shows, one that doesn't, a burst, and scrolling.
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_ui::{Headless, Ui, UiOptions};
+use oscar_ui::{Headless, Scale, Ui, UiOptions};
 use oscar_webb3::{
     App, HEIGHT, News, WIDTH,
     api::{Machine, Session},
@@ -45,7 +45,7 @@ fn opened() -> (Ui<Headless>, App) {
         let bytes = fs::read(desktop.join(format!("fonts/{font}.ttf"))).unwrap();
         text.register(Box::leak(bytes.into_boxed_slice()));
     }
-    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: 1, text, intl: Intl::new(&["en"]) };
+    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: Scale::ONE, text, intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let mut app = App::build(&mut ui, || [7; 16]);
     app.set_clock(|| NOW);

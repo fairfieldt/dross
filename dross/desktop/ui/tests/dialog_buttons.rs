@@ -1,13 +1,13 @@
 //! The buttons a dialog is given beyond its two answers (2.9). A program that gives one of
 //! them a key of its own, or a test that wants to use one, has to know which it is.
 
-use oscar_ui::{Answer, Dialog, Event, Headless, Intl, TextSystem, Ui, UiOptions, widgets::Label};
+use oscar_ui::{Answer, Dialog, Event, Headless, Intl, Scale, TextSystem, Ui, UiOptions, widgets::Label};
 
 fn open() -> Ui<Headless> {
     let mut text = TextSystem::new(1 << 20);
     let font = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../fonts/NotoSans-Regular.ttf")).unwrap();
     text.register(Box::leak(font.into_boxed_slice()));
-    Ui::open(Headless::default(), UiOptions { width: 360, height: 500, scale: 1, text, intl: Intl::new(&["en"]) })
+    Ui::open(Headless::default(), UiOptions { width: 360, height: 500, scale: Scale::ONE, text, intl: Intl::new(&["en"]) })
         .unwrap()
 }
 

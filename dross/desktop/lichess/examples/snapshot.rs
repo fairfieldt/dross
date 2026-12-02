@@ -1,5 +1,5 @@
 //! Render the actual application through the toolkit's headless backend.
-use oscar_ui::{Headless, Ui, UiOptions};
+use oscar_ui::{Headless, Scale, Ui, UiOptions};
 use std::io::Write;
 fn main() {
     let mut text = oscar_text::TextSystem::new(4 << 20);
@@ -10,7 +10,7 @@ fn main() {
         UiOptions {
             width: 720,
             height: 800,
-            scale: 1,
+            scale: Scale::ONE,
             text,
             intl: oscar_intl::Intl::new(&["en"]),
         },

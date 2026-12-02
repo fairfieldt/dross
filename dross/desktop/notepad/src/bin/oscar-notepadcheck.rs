@@ -19,7 +19,7 @@ use dross_rt::{
 use oscar_intl::Intl;
 use oscar_notepad::{Notepad, Request};
 use oscar_text::TextSystem;
-use oscar_ui::{Headless, Ui, UiOptions};
+use oscar_ui::{Headless, Scale, Ui, UiOptions};
 dross_rt::main!(main);
 fn opened(font: &'static [u8]) -> (Ui<Headless>, Notepad) {
     let mut text = TextSystem::new(1 << 20);
@@ -29,7 +29,7 @@ fn opened(font: &'static [u8]) -> (Ui<Headless>, Notepad) {
         UiOptions {
             width: 640,
             height: 480,
-            scale: 1,
+            scale: Scale::ONE,
             text,
             intl: Intl::new(&["en"]),
         },

@@ -4,7 +4,7 @@ use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
     Alert, Answer, AnyWindow, BackendError, BackendEvent, Cx, Dialog, Event, Headless, Input, Key, Mods, OpenDialog,
-    PaintCx, Proposal, Relation, Role, Size, Ui, UiOptions, Widget,
+    PaintCx, Proposal, Relation, Role, Scale, Size, Ui, UiOptions, Widget,
     widgets::{Label, Select, TextArea},
 };
 use oscar_ui_gallery::m;
@@ -26,7 +26,7 @@ fn text() -> TextSystem {
     system
 }
 fn opened(locale: &str) -> Ui<Headless> {
-    let options = UiOptions { width: 640, height: 480, scale: 1, text: text(), intl: Intl::new(&[locale]) };
+    let options = UiOptions { width: 640, height: 480, scale: Scale::ONE, text: text(), intl: Intl::new(&[locale]) };
     Ui::open(Headless::default(), options).unwrap()
 }
 /// Runs the window and what's over it until nothing's left to do, and returns what the program heard.
@@ -590,7 +590,7 @@ fn a_dialog_whose_window_was_lost_is_cancelled() {
             Ok((Self(child, false), width, height))
         }
     }
-    let options = UiOptions { width: 640, height: 480, scale: 1, text: text(), intl: Intl::new(&["en"]) };
+    let options = UiOptions { width: 640, height: 480, scale: Scale::ONE, text: text(), intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Lost::default(), options).unwrap();
     let alert = Alert::new(m::say("Unsaved"), m::say("Discard?")).destructive(m::say("Discard")).open(&mut ui).unwrap();
     ui.dialog_window().unwrap().backend_mut().1 = true;

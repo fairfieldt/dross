@@ -21,7 +21,7 @@ use oscar_desktop_native::windowd::LAUNCHER_CONNECT_APP;
 use oscar_intl::Intl;
 use oscar_notepad::{Notepad, Request};
 use oscar_text::TextSystem;
-use oscar_ui::{Backend, Ui, UiOptions};
+use oscar_ui::{Backend, Scale, Ui, UiOptions};
 use oscar_ui_native::WindowBackend;
 dross_rt::main!(main);
 fn soon() -> Deadline {
@@ -48,7 +48,7 @@ fn app(b: &Bootstrap) {
         UiOptions {
             width: 640,
             height: 480,
-            scale: 1,
+            scale: Scale::ONE,
             text,
             intl: Intl::new(&["en"]),
         },
