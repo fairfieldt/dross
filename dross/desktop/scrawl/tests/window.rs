@@ -1965,3 +1965,44 @@ fn a_selection_dragged_past_the_page_keeps_scrolling() {
     hold(&mut world, 10);
     assert_eq!(selection(&world), done);
 }
+fn click_menu_item(w: &mut World, name: &str) {
+    let item = w.ui.describe().into_iter().filter(|i| i.role == Role::Menu).flat_map(|i| i.items).find(|it| it.name == name).unwrap_or_else(|| panic!("no item {name}"));
+    let r = item.rect;
+    w.click(r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
+}
+
+fn submenu_items(w: &mut World, menu: &str, item: &str) -> Vec<String> {
+    open_menu(w, menu);
+    click_menu_item(w, item);
+    let mut out = Vec::new();
+    for i in w.ui.describe() {
+        if i.role == Role::Menu {
+            for it in i.items { if it.state.checked { out.push(format!("{} [x]", it.name)); } }
+        }
+    }
+    w.press(Key::Escape, 0); w.press(Key::Escape, 0);
+    out
+}
+
+#[test]
+fn the_menus_say_what_can_be_done_and_what_is_on() {
+    let mut world = World::new();
+    assert_eq!(menu_items(&mut world, "Edit"), ["Undo (off)", "Redo (off)", "Cut (off)", "Copy (off)", "Paste", "Select All"]);
+    world.open("a.md", "## Sub **bold** head\n\n- *item* one\n\n::: {align=right}\nright [big]{size=18 font=\"TeX Gyre Heros\"}\n:::\n");
+    caret_at(&mut world, 0, 5);
+    let on = |items: Vec<String>| items.into_iter().filter(|i| i.ends_with("[x]")).collect::<Vec<_>>();
+    assert_eq!(on(menu_items(&mut world, "Format")), ["Bold [x]", "Align Left [x]"]);
+    assert!(submenu_items(&mut world, "Format", "Style").contains(&"Heading 2 [x]".to_string()));
+    caret_at(&mut world, 1, 2);
+    assert_eq!(on(menu_items(&mut world, "Format")), ["Italic [x]", "Bullets [x]", "Align Left [x]"]);
+    caret_at(&mut world, 2, 8);
+    assert_eq!(on(menu_items(&mut world, "Format")), ["Align Right [x]"]);
+    assert!(submenu_items(&mut world, "Format", "Font").contains(&"TeX Gyre Heros [x]".to_string()));
+    assert!(submenu_items(&mut world, "Format", "Size").contains(&"18 [x]".to_string()));
+    world.press(Key::Left, Mods::SHIFT);
+    world.type_text("x");
+    world.press(Key::Left, Mods::SHIFT);
+    assert_eq!(menu_items(&mut world, "Edit"), ["Undo", "Redo (off)", "Cut", "Copy", "Paste", "Select All"]);
+    world.shortcut('z');
+    assert_eq!(menu_items(&mut world, "Edit")[1], "Redo");
+}
