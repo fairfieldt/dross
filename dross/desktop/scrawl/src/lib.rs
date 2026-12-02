@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod doc;
 mod icons;
 pub mod model;
+pub mod shell;
 pub mod spell;
 mod tools;
 
