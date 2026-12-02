@@ -1830,3 +1830,18 @@ fn enter_in_a_quote_continues_it_and_twice_ends_it() {
     world.type_text("\n\nout");
     assert_eq!(quoted(&world), [(1, "quoted".into()), (0, "out".into())]);
 }
+#[test]
+fn backspace_at_the_start_of_a_list_item_makes_it_a_paragraph_of_its_own() {
+    for (marker, next) in [("-", "-"), ("1.", "2.")] {
+        let mut world = World::new();
+        world.open("l.md", &format!("{marker} a\n{next} b\n\nafter\n"));
+        world.press(Key::Down, 0);
+        world.press(Key::Home, 0);
+        world.press(Key::Backspace, 0);
+        assert_eq!(world.app.text(), format!("{marker} a\n\nb\n\nafter\n"));
+        assert_eq!(kinds(&world).len(), 3);
+        assert_eq!(selection(&world), (place(1, 0), place(1, 0)));
+        world.type_text("x");
+        assert_eq!(parse(world.app.text()).blocks[1].text(), "xb");
+    }
+}

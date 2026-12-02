@@ -375,7 +375,15 @@ impl Model {
     /// Makes a block a plain paragraph, leaving its text and the caret at its start.
     fn strip_prefix(&mut self, index: usize, before: Selection) -> Selection {
         let block = &self.doc.blocks[index];
-        let mut edits = vec![(block.source.start..block.inline.start, String::new())];
+        // A list item right under another line would join that line's paragraph without its marker,
+        // so it gets a blank line above it to stay a paragraph of its own.
+        let joins_above = block.marker.is_some()
+            && block.source.start > 0
+            && self.source[..block.source.start].ends_with('\n')
+            && !self.source[..block.source.start - 1].ends_with('\n')
+            && block.source.start > 1;
+        let lead = if joins_above { "\n" } else { "" };
+        let mut edits = vec![(block.source.start..block.inline.start, String::from(lead))];
         if matches!(block.kind, Kind::Heading(_)) && block.source.end > block.inline.end {
             edits.push((block.inline.end..block.source.end, String::new()));
         }
