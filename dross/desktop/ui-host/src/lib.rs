@@ -14,7 +14,7 @@ mod keys;
 
 use oscar_ui::{
     Backend, BackendError, BackendEvent, Cursor, Input, Key, KeyState, Mods, Preedit, PreeditSegment, Rect, Relation, Scale,
-    TextState,
+    ShortcutKey, TextState,
 };
 use softbuffer::{Context, Surface};
 use std::{
@@ -533,6 +533,11 @@ fn place(parent: &Window, size: PhysicalSize<u32>, relation: Relation) -> Option
 }
 
 impl Backend for HostWindow {
+    /// Command on a Mac, where it's the key shortcuts are pressed with (winit reports it as Super, which the toolkit
+    /// takes for shortcuts), and Control elsewhere.
+    fn shortcut_key(&self) -> ShortcutKey {
+        if cfg!(target_os = "macos") { ShortcutKey::Command } else { ShortcutKey::Control }
+    }
     fn dimensions(&self) -> Option<(u32, u32)> {
         let size = self.window().inner_size();
         Some((size.width, size.height))

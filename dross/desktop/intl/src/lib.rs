@@ -109,6 +109,14 @@ impl Msg {
     pub fn new(bundle: &'static Bundle, id: u32, args: Vec<Arg>) -> Self {
         Self { bundle, id, args }
     }
+    /// Whether this is the same message as `other`, whatever its values.
+    pub fn is(&self, other: &Msg) -> bool {
+        core::ptr::eq(self.bundle, other.bundle) && self.id == other.id
+    }
+    /// This message's values in `words`' message instead, which takes the same values.
+    pub fn reworded(&self, words: &Msg) -> Msg {
+        Msg { bundle: words.bundle, id: words.id, args: self.args.clone() }
+    }
 }
 
 /// Reading direction of a locale's interface.

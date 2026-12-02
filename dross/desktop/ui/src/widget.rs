@@ -309,6 +309,8 @@ pub trait Container: Widget {}
 
 /// State shared by every control in a window.
 pub(crate) struct Shared {
+    /// What the backend says shortcuts are pressed with.
+    pub shortcut_key: crate::ShortcutKey,
     pub text: TextSystem,
     pub intl: Intl,
     pub theme: Theme,
@@ -403,6 +405,10 @@ impl Cx<'_> {
     }
     pub fn format(&self, message: &Msg) -> String {
         self.shared.intl.format(message)
+    }
+    /// What the program's shortcuts are pressed with, as the window system calls it.
+    pub fn shortcut_key(&self) -> crate::ShortcutKey {
+        self.shared.shortcut_key
     }
     /// The text system and the style of the program's own words at this logical size: its language
     /// and reading direction. Change the style with `Style { family, ..style }`.

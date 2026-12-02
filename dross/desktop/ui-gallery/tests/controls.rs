@@ -2,7 +2,7 @@
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
-    Action, AnyId, Event, Headless, Info, Input, Key, Mods, Rect, Role, Scale, Ui, UiOptions,
+    Action, AnyId, Event, Headless, Info, Input, Key, Mods, Rect, Role, Scale, ShortcutKey, Ui, UiOptions,
     widgets::{
         Button, Checkbox, Column, Grid, Icon, IconView, Image, Label, MenuBar, MenuButton, MenuEntry, MenuItem, NumberField, Picture, Row,
         ProgressBar, RadioGroup, Ruler, Scroll, Select, Slider, Split, Stack, TextArea, ToolButton, primary_shift_shortcut, primary_shortcut,
@@ -491,6 +491,30 @@ fn shortcuts_can_come_from_anywhere() {
     assert_eq!(item(&info, "Open").value, "Ctrl+5");
     assert_eq!(item(&info, "Save").value, "Cmd+S");
     assert_eq!(item(&info, "Notes").value, "Cmd+Shift+S");
+}
+
+#[test]
+fn shortcuts_name_the_key_the_window_system_says() {
+    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: Scale::ONE, text: text(), intl: Intl::new(&["en"]) };
+    let mut backend = Headless::default();
+    backend.shortcut_key = ShortcutKey::Control;
+    let mut ui = Ui::open(backend, options).unwrap();
+    let root = ui.root();
+    let shortcuts = vec![
+        MenuEntry::Item(line(m::open(), 1).shortcut(format!("Alt+{}", 5))),
+        MenuEntry::Item(line(m::save(), 2).shortcut(primary_shortcut("S"))),
+        MenuEntry::Item(line(m::notes(), 3).shortcut(primary_shift_shortcut("S"))),
+    ];
+    ui.add(root, MenuBar::new().menu(m::file(), shortcuts));
+    let tool = ui.add(root, ToolButton::new(CORNER, m::save()).shortcut(primary_shortcut("S")));
+    ui.frame().unwrap();
+    open_title(&mut ui, 0);
+    let info = menu(&mut ui);
+    // What a program wrote itself stays as it wrote it.
+    assert_eq!(item(&info, "Open").value, "Alt+5");
+    assert_eq!(item(&info, "Save").value, "Ctrl+S");
+    assert_eq!(item(&info, "Notes").value, "Ctrl+Shift+S");
+    assert_eq!(oscar_ui::Widget::tooltip(ui.get(tool).unwrap()), Some("Save  Ctrl+S"));
 }
 
 #[test]
