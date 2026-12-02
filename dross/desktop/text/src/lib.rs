@@ -46,12 +46,16 @@ const FALLBACKS: &[(&[u8; 4], Option<&str>, &[&str])] = &[
     (b"Hebr", None, &["Noto Sans Hebrew"]),
     (b"Deva", None, &["Noto Sans Devanagari"]),
     (b"Thai", None, &["Noto Sans Thai"]),
-    (b"Hira", None, &[CJK_JP, CJK_SC]),
-    (b"Kana", None, &[CJK_JP, CJK_SC]),
+    (b"Hira", None, &[CJK_JP, CJK_SC, WINDOWS_JP, WINDOWS_SC]),
+    (b"Kana", None, &[CJK_JP, CJK_SC, WINDOWS_JP, WINDOWS_SC]),
     // Han unification: one code point can need different glyphs per language.
-    (b"Hani", Some("ja"), &[CJK_JP, CJK_SC]),
-    (b"Hani", None, &[CJK_SC, CJK_JP]),
+    (b"Hani", Some("ja"), &[CJK_JP, CJK_SC, WINDOWS_JP, WINDOWS_SC]),
+    (b"Hani", None, &[CJK_SC, CJK_JP, WINDOWS_SC, WINDOWS_JP]),
 ];
+/// What Windows has for Japanese and Chinese, which a program there registers from the system's fonts when it ships
+/// without Noto's: oscar-scrawl-host does.
+const WINDOWS_JP: &str = "Yu Gothic";
+const WINDOWS_SC: &str = "Microsoft YaHei";
 
 /// A registered font file's face, as reported for each run of text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

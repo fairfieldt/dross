@@ -1,0 +1,15 @@
+[package]
+name = "oscar-ui-host"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "oscar-ui in a window of a desktop OS: Windows, macOS or Linux"
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-desktop = { path = "../core" }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "wayland", "wayland-dlopen"] }
+arboard = { version = "3", default-features = false }
+# Frame dumps for unattended checks: OSCAR_UI_HOST_FRAMES.
+png = "0.17"
