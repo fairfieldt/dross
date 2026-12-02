@@ -1845,3 +1845,48 @@ fn backspace_at_the_start_of_a_list_item_makes_it_a_paragraph_of_its_own() {
         assert_eq!(parse(world.app.text()).blocks[1].text(), "xb");
     }
 }
+#[test]
+fn taking_a_list_away_leaves_each_item_a_paragraph() {
+    // All of a list made with Enter, which writes its items on lines next to each other.
+    let mut world = World::new();
+    world.click_named(Role::Button, "Bullets");
+    world.type_text("a\nb\nc");
+    world.shortcut('a');
+    world.click_named(Role::Button, "Bullets");
+    assert_eq!(world.app.text(), "a\n\nb\n\nc");
+    assert_eq!(kinds(&world).len(), 3);
+    // One item out of the middle.
+    for (first, second, third) in [("-", "-", "-"), ("1.", "2.", "3.")] {
+        let mut world = World::new();
+        world.open("l.md", &format!("{first} a\n{second} b\n{third} c\n"));
+        world.press(Key::Down, 0);
+        let button = if first == "-" { "Bullets" } else { "Numbers" };
+        world.click_named(Role::Button, button);
+        let blocks = parse(world.app.text()).blocks;
+        let shown: Vec<_> = blocks.iter().map(|b| (b.marker.is_some(), b.text())).collect();
+        assert_eq!(shown, [(true, "a".into()), (false, "b".into()), (true, "c".into())], "{:?}", world.app.text());
+    }
+}
+
+#[test]
+fn enter_at_the_start_of_a_heading_opens_a_line_above_it() {
+    let mut world = World::new();
+    world.open("h.md", "# Title\n");
+    world.press(Key::Enter, 0);
+    assert_eq!(kinds(&world), [(Kind::Paragraph, "".into()), (Kind::Heading(1), "Title".into())]);
+    assert_eq!(selection(&world), (place(1, 0), place(1, 0)));
+    world.press(Key::Up, 0);
+    world.type_text("above");
+    assert_eq!(kinds(&world), [(Kind::Paragraph, "above".into()), (Kind::Heading(1), "Title".into())]);
+}
+
+#[test]
+fn backspace_just_after_a_line_goes_to_the_end_of_the_paragraph_above() {
+    let mut world = World::new();
+    world.open("r.md", "above\n\n---\n\nbelow\n");
+    world.press(Key::Down, 0);
+    world.press(Key::Home, 0);
+    world.press(Key::Backspace, 0);
+    assert_eq!(world.app.text(), "above\n\n---\n\nbelow\n");
+    assert_eq!(selection(&world), (place(0, 5), place(0, 5)));
+}

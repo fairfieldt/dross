@@ -363,6 +363,10 @@ impl Model {
                 }
             }
         }
+        // Nothing to take away, as for Backspace just after a picture or a line: only the caret moves.
+        if edits.is_empty() && text.is_empty() {
+            return (from, from);
+        }
         let start = edits.iter().map(|e| e.0.start).min().unwrap_or(0);
         let mut next = applied(&self.source, edits);
         if !text.is_empty() {
@@ -375,15 +379,11 @@ impl Model {
     /// Makes a block a plain paragraph, leaving its text and the caret at its start.
     fn strip_prefix(&mut self, index: usize, before: Selection) -> Selection {
         let block = &self.doc.blocks[index];
-        // A list item right under another line would join that line's paragraph without its marker,
-        // so it gets a blank line above it to stay a paragraph of its own.
-        let joins_above = block.marker.is_some()
-            && block.source.start > 0
-            && self.source[..block.source.start].ends_with('\n')
-            && !self.source[..block.source.start - 1].ends_with('\n')
-            && block.source.start > 1;
-        let lead = if joins_above { "\n" } else { "" };
-        let mut edits = vec![(block.source.start..block.inline.start, String::from(lead))];
+        let mut edits = if block.marker.is_some() {
+            self.unlist(&[index])
+        } else {
+            vec![(block.source.start..block.inline.start, String::new())]
+        };
         if matches!(block.kind, Kind::Heading(_)) && block.source.end > block.inline.end {
             edits.push((block.inline.end..block.source.end, String::new()));
         }
@@ -454,6 +454,14 @@ impl Model {
             let next = applied(&self.source, vec![(block.source.start..block.inline.start, String::from("\n"))]);
             self.commit(next, before, before, false);
             return self.selection_at(landed);
+        }
+        // Enter at the start of a heading opens an empty line above it: the heading stays a heading.
+        if !hard && start.byte == 0 && matches!(block.kind, Kind::Heading(_)) && !block.runs.is_empty() {
+            let mut next = self.source.clone();
+            next.insert_str(block.source.start, "\n\n");
+            let after = caret(start.block + 1, 0);
+            self.commit(next, before, after, false);
+            return after;
         }
         // Enter on an empty line of a quote ends the quote there, as on an empty list item.
         if !hard && block.quote > 0 && block.runs.is_empty() && block.marker.is_none() {
@@ -575,6 +583,24 @@ impl Model {
         let next = applied(&self.source, edits);
         self.commit(next, (from, to), (from, to), false);
     }
+    /// What takes these list items' markers away. Each becomes a paragraph of its own: a line right
+    /// above or below one would otherwise run into it, as Markdown joins lines without a blank one.
+    fn unlist(&self, indices: &[usize]) -> Vec<Edit> {
+        let bytes = self.source.as_bytes();
+        let mut edits = Vec::new();
+        for &index in indices {
+            let block = &self.doc.blocks[index];
+            let start = block.source.start;
+            let above = start >= 2 && bytes[start - 1] == b'\n' && bytes[start - 2] != b'\n';
+            edits.push((start..block.inline.start, String::from(if above { "\n" } else { "" })));
+            let end = block.source.end;
+            let below = bytes.get(end) == Some(&b'\n') && bytes.get(end + 1).is_some_and(|b| *b != b'\n');
+            if below && !indices.contains(&(index + 1)) {
+                edits.push((end..end, String::from("\n")));
+            }
+        }
+        edits
+    }
     /// Makes selected paragraphs list items, or plain again if they're already that kind.
     pub fn toggle_list(&mut self, from: Place, to: Place, numbered: bool) {
         let chosen = |marker: &Option<Marker>| match marker {
@@ -586,14 +612,17 @@ impl Model {
         let all_on = selected().all(|b| chosen(&b.marker));
         let mut number = 0;
         let mut edits = Vec::new();
-        for block in selected() {
-            number += 1;
-            let prefix = match (all_on, numbered) {
-                (true, _) => String::new(),
-                (false, true) => format!("{number}. "),
-                (false, false) => String::from("- "),
-            };
-            edits.push((block.source.start..block.inline.start, prefix));
+        if all_on {
+            let indices: Vec<usize> = (from.block..=to.block)
+                .filter(|i| self.doc.blocks.get(*i).is_some_and(|b| b.is_inline() && b.footnote.is_none()))
+                .collect();
+            edits = self.unlist(&indices);
+        } else {
+            for block in selected() {
+                number += 1;
+                let prefix = if numbered { format!("{number}. ") } else { String::from("- ") };
+                edits.push((block.source.start..block.inline.start, prefix));
+            }
         }
         let next = applied(&self.source, edits);
         self.commit(next, (from, to), (from, to), false);
