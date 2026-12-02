@@ -226,8 +226,7 @@ fn main() -> ExitCode {
     let mut app = Scrawl::build(&mut ui, Dictionary::new(WORDS));
     let _ = ui.set_resizable(MIN_WIDTH.min(WIDTH), MIN_HEIGHT.min(HEIGHT));
     let mut files = Folder(folder);
-    shell::start(&mut app, &mut ui, &mut files, &messages, document.as_deref());
-    match shell::run(&mut app, &mut ui, &mut files, &messages) {
+    match shell::run(&mut app, &mut ui, &mut files, &messages, document.as_deref()) {
         0 => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,
     }

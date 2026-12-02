@@ -143,6 +143,5 @@ fn main(bootstrap: Handle) -> i32 {
     let mut app = Scrawl::build(&mut ui, Dictionary::new(words));
     // The server refuses a minimum over the window's own size.
     let _ = ui.set_resizable(MIN_WIDTH.min(width), MIN_HEIGHT.min(height));
-    shell::start(&mut app, &mut ui, &mut files, &messages, b.value("args"));
-    shell::run(&mut app, &mut ui, &mut files, &messages)
+    shell::run(&mut app, &mut ui, &mut files, &messages, b.value("args"))
 }

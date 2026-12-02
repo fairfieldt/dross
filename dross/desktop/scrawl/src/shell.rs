@@ -2,7 +2,7 @@
 //! the editor's requests from the files it was given, and runs the windows until the user closes Scrawl. A program
 //! brings its window system as an `oscar_ui::Backend` and its files as [`Files`].
 use crate::{Failure, MAX_FILE, Request, Scrawl, WORDS_FILE, autosave_path};
-use alloc::{format, string::String, vec::Vec};
+use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
 use oscar_intl::Intl;
 use oscar_ui::{AnyWindow, Backend, Event, FileEntry, Ui};
 
@@ -36,17 +36,51 @@ fn relative(path: &str) -> &str {
     path.trim_start_matches('/')
 }
 
+/// The documents whose files end their lines with CR LF, as Windows' programs often write them. The editor's text
+/// ends lines with LF only, so they're read that way and written back as they were.
+#[derive(Default)]
+struct LineEndings(BTreeSet<String>);
+
+impl LineEndings {
+    /// The text with LF line endings, noting if the file had CR LF.
+    fn read(&mut self, path: &str, text: String) -> String {
+        if text.contains("\r\n") {
+            self.0.insert(String::from(relative(path)));
+            text.replace("\r\n", "\n")
+        } else {
+            self.0.remove(relative(path));
+            text
+        }
+    }
+    /// The text as the file at `path` ends its lines.
+    fn write(&self, path: &str, text: &str) -> String {
+        if self.0.contains(relative(path)) { text.replace('\n', "\r\n") } else { String::from(text) }
+    }
+}
+
 fn read<F: Files>(files: &mut F, path: &str, intl: &Intl) -> Result<String, Failure> {
     let bytes = files.read(relative(path), MAX_FILE).map_err(|e| files.failure(intl, e))?;
     String::from_utf8(bytes).map_err(|_| Failure::NotText)
 }
 
 fn read_text<F: Files>(files: &mut F, path: &str) -> Option<String> {
-    String::from_utf8(files.read(relative(path), MAX_FILE).ok()?).ok()
+    String::from_utf8(files.read(relative(path), MAX_FILE).ok()?).ok().map(|text| text.replace("\r\n", "\n"))
 }
 
 fn write<F: Files>(files: &mut F, path: &str, content: &[u8]) -> Result<(), F::Error> {
     files.write(relative(path), content)
+}
+
+/// Reads the document at `path`, with what was autosaved for it, and gives both to the editor.
+fn open<B: Backend, F: Files>(app: &mut Scrawl, ui: &mut Ui<B>, files: &mut F, endings: &mut LineEndings, messages: &Intl, path: &str) {
+    match read(files, path, messages) {
+        Ok(content) => {
+            let content = endings.read(path, content);
+            let autosave = read_text(files, &autosave_path(Some(path)));
+            app.opened(ui, path, &content, autosave);
+        }
+        Err(failure) => app.open_failed(ui, path, &failure),
+    }
 }
 
 fn make_parent<F: Files>(files: &mut F, path: &str) {
@@ -57,18 +91,19 @@ fn make_parent<F: Files>(files: &mut F, path: &str) {
 
 /// Reads the user's own words, then opens `path` if there is one, else starts on an empty document, either with what
 /// was autosaved for it.
-pub fn start<B: Backend, F: Files>(app: &mut Scrawl, ui: &mut Ui<B>, files: &mut F, messages: &Intl, path: Option<&str>) {
+fn start<B: Backend, F: Files>(
+    app: &mut Scrawl,
+    ui: &mut Ui<B>,
+    files: &mut F,
+    endings: &mut LineEndings,
+    messages: &Intl,
+    path: Option<&str>,
+) {
     if let Some(own) = read_text(files, WORDS_FILE) {
         app.set_own_words(ui, &own);
     }
     match path {
-        Some(path) => match read(files, path, messages) {
-            Ok(content) => {
-                let autosave = read_text(files, &autosave_path(Some(path)));
-                app.opened(ui, path, &content, autosave);
-            }
-            Err(failure) => app.open_failed(ui, path, &failure),
-        },
+        Some(path) => open(app, ui, files, endings, messages, path),
         None => {
             let autosave = read_text(files, &autosave_path(None));
             app.started(ui, autosave);
@@ -77,11 +112,12 @@ pub fn start<B: Backend, F: Files>(app: &mut Scrawl, ui: &mut Ui<B>, files: &mut
 }
 
 /// Does what the editor asked for. True if it asked for anything.
-pub fn serve<B: Backend, F: Files>(
+fn serve<B: Backend, F: Files>(
     app: &mut Scrawl,
     ui: &mut Ui<B>,
     tool: &mut Option<Ui<B>>,
     files: &mut F,
+    endings: &mut LineEndings,
     messages: &Intl,
 ) -> bool {
     let requests = app.take_requests();
@@ -99,18 +135,12 @@ pub fn serve<B: Backend, F: Files>(
                     app.files_listed(window, &folder, entries);
                 }
             }
-            Request::Open(path) => match read(files, &path, messages) {
-                Ok(content) => {
-                    let autosave = read_text(files, &autosave_path(Some(&path)));
-                    app.opened(ui, &path, &content, autosave);
-                }
-                Err(failure) => app.open_failed(ui, &path, &failure),
-            },
+            Request::Open(path) => open(app, ui, files, endings, messages, &path),
             Request::Save { path, text, backup } => {
                 if let Some((backup, previous)) = backup {
-                    let _ = write(files, &backup, previous.as_bytes());
+                    let _ = write(files, &backup, endings.write(&path, &previous).as_bytes());
                 }
-                match write(files, &path, text.as_bytes()) {
+                match write(files, &path, endings.write(&path, &text).as_bytes()) {
                     Ok(()) => app.saved(ui, &path, &text),
                     Err(error) => {
                         let failure = files.failure(messages, error);
@@ -147,8 +177,11 @@ pub fn serve<B: Backend, F: Files>(
     any
 }
 
-/// Runs Scrawl's windows until the user closes it: 0, or 1 if the window system went away.
-pub fn run<B: Backend, F: Files>(app: &mut Scrawl, ui: &mut Ui<B>, files: &mut F, messages: &Intl) -> i32 {
+/// Opens `path` if there is one, else starts on an empty document, then runs Scrawl's windows until the user closes it:
+/// 0, or 1 if the window system went away.
+pub fn run<B: Backend, F: Files>(app: &mut Scrawl, ui: &mut Ui<B>, files: &mut F, messages: &Intl, path: Option<&str>) -> i32 {
+    let mut endings = LineEndings::default();
+    start(app, ui, files, &mut endings, messages, path);
     let mut tool: Option<Ui<B>> = None;
     let mut retitle = true;
     let mut waiter = AnyWindow::new();
@@ -178,7 +211,7 @@ pub fn run<B: Backend, F: Files>(app: &mut Scrawl, ui: &mut Ui<B>, files: &mut F
         if !app.tool_open() {
             tool = None;
         }
-        let served = serve(app, ui, &mut tool, files, messages);
+        let served = serve(app, ui, &mut tool, files, &mut endings, messages);
         if retitle || served {
             retitle = false;
             let title = ui.intl().format(&app.title());
@@ -188,5 +221,28 @@ pub fn run<B: Backend, F: Files>(app: &mut Scrawl, ui: &mut Ui<B>, files: &mut F
             return 0;
         }
         deadline = if served { ui.backend().now() } else { app.deadline() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LineEndings;
+
+    #[test]
+    fn crlf_documents_are_edited_with_lf_and_saved_with_crlf() {
+        let mut endings = LineEndings::default();
+        let text = endings.read("/notes/a.md", "# A\r\n\r\nSome **bold** text.\r\n".into());
+        assert_eq!(text, "# A\n\nSome **bold** text.\n");
+        assert_eq!(endings.write("notes/a.md", "# A\n\nSome **bold** text. More\n"), "# A\r\n\r\nSome **bold** text. More\r\n");
+        // Another file, or a new name, is written as the editor has it.
+        assert_eq!(endings.write("b.md", "x\n"), "x\n");
+    }
+
+    #[test]
+    fn a_file_read_again_with_lf_is_written_with_lf() {
+        let mut endings = LineEndings::default();
+        endings.read("a.md", "x\r\n".into());
+        assert_eq!(endings.read("a.md", "x\n".into()), "x\n");
+        assert_eq!(endings.write("a.md", "x\n"), "x\n");
     }
 }
