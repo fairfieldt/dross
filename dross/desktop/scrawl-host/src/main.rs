@@ -57,6 +57,18 @@ const FONTS: &[&[u8]] = fonts!(
 /// English words, one a line, sorted: the same list dross serves as `words/en.txt`.
 const WORDS: &[u8] = include_bytes!("../../scrawl/data/en-words.txt");
 
+/// Japanese and Chinese faces from the OS's own fonts, for programs that ship without Noto's CJK fonts (each is about
+/// 16 MB): the toolkit falls back to these after Noto's.
+fn system_cjk_fonts() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let fonts = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("Fonts");
+        ["YuGothR.ttc", "msyh.ttc"].iter().map(|name| fonts.join(name)).filter(|path| path.exists()).collect()
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
 /// The folder Scrawl works in, as an ordinary directory of the OS.
 struct Folder(PathBuf);
 
@@ -179,6 +191,11 @@ fn main() -> ExitCode {
     let mut text = TextSystem::new(4 << 20);
     for font in FONTS {
         text.register(font);
+    }
+    for path in system_cjk_fonts() {
+        if let Ok(bytes) = fs::read(&path) {
+            text.register_owned(bytes.into());
+        }
     }
     let intl = Intl::new(&tags);
     let messages = Intl::new(&tags);
