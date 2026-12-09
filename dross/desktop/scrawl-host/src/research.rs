@@ -321,6 +321,19 @@ mod tests {
         assert_eq!(parse_notes(&format!("Summary\n\n{note}")).unwrap().len(), 1);
     }
     #[test]
+    fn exact_and_ambiguous_anchors_are_checked_against_snapshot() {
+        let answer = r#"Research summary.
+SCRAWL_NOTES_V1
+{"notes":[{"id":"a","kind":"grammar","title":"Agreement","detail":"Fix the verb","anchor":{"quote":"are","before":"This example "},"suggestion":"is"},{"id":"b","kind":"grammar","title":"Ambiguous","detail":"Other span","anchor":{"quote":"aa"},"suggestion":"b"}]}"#;
+        let document = "This sentence are awkward. aaa";
+        let mut notes = parse_notes(answer).unwrap();
+        normalize_anchors(&mut notes, document);
+        assert_eq!(notes[0].anchor.as_ref().unwrap().before, "This sentence ");
+        assert_eq!(notes[0].suggestion.as_deref(), Some("is"));
+        assert!(notes[1].suggestion.is_none());
+        assert_eq!(document, "This sentence are awkward. aaa");
+    }
+    #[test]
     fn https_only_and_exact_snapshot_encoded_as_data() {
         let mut c = Connection { endpoint: "http://localhost".into(), machine: "test".into(), project: "/draft".into(),
             harness: "stint".into(), model: None, effort: None, brief: String::new(), device_key: "a".repeat(64) };
