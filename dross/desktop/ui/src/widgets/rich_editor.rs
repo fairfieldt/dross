@@ -198,6 +198,23 @@ impl Slot {
     }
 }
 
+/// An annotation, positioned using the same wrapped text layout as the caret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RichAnnotation {
+    pub index: usize,
+    pub selected: bool,
+    pub from: Place,
+    pub to: Place,
+    pub text: String,
+}
+struct AnnotationCard {
+    index: usize,
+    selected: bool,
+    anchor_y: i32,
+    y: i32,
+    layout: TextLayout,
+}
+
 /// Editable styled text in blocks. Put it in a `Scroll`. Emits `Event::Changed` when the user edits,
 /// for [`RichEditor::take_edits`]; `Event::Selected` when the caret moves; `Event::ContextMenu` for
 /// the mouse's other button. Other keys, such as shortcuts, go on to the program.
@@ -232,6 +249,9 @@ pub struct RichEditor {
     off_sheet: bool,
     scale: Scale,
     highlight: Option<(usize, u32)>,
+    annotations: Vec<RichAnnotation>,
+    cards: Vec<AnnotationCard>,
+    annotation_width: u32,
     /// What's being composed. It's drawn in the text at the start of the selection and isn't part of the blocks.
     composing: Option<Preedit>,
 }
@@ -263,6 +283,9 @@ impl RichEditor {
             off_sheet: false,
             scale: Scale::ONE,
             highlight: None,
+            annotations: Vec::new(),
+            cards: Vec::new(),
+            annotation_width: 0,
             composing: None,
         }
     }
@@ -277,6 +300,12 @@ impl RichEditor {
         self
     }
     /// Changes the sheet. Call through `Ui::update`.
+    pub fn annotation_positions(&self) -> Vec<(usize, i32, i32)> {
+        self.cards.iter().map(|card| (card.index, card.anchor_y, card.y)).collect()
+    }
+    pub fn set_annotations(&mut self, annotations: Vec<RichAnnotation>) {
+        self.annotations = annotations;
+    }
     pub fn set_sheet(&mut self, sheet: Sheet) {
         self.sheet = Some(sheet);
     }
@@ -542,6 +571,12 @@ impl RichEditor {
                 (self.top, self.bottom) = (PAD, PAD);
             }
         }
+        // Review view reserves a lane inside the scrolling editor; it is not a second scroll area.
+        self.annotation_width = if self.annotations.is_empty() { 0 } else { (width / 3).clamp(110, 240) };
+        if self.annotation_width != 0 {
+            self.left = PAD * 3;
+            self.text_width = width.saturating_sub(self.left + self.annotation_width + PAD * 2).max(1);
+        }
         self.scale = cx.scale();
         self.lay_out(cx);
     }
@@ -659,6 +694,24 @@ impl RichEditor {
             y += slot.height + slot.block.below;
         }
         self.height = y + self.bottom;
+        self.cards.clear();
+        if self.annotation_width != 0 {
+            let style = Style { size: scale.text_size(12), ..Style::default() };
+            let mut ordered: Vec<_> = self.annotations.iter().collect();
+            ordered.sort_by_key(|note| (note.from.block, note.from.byte));
+            let mut next_y = 0;
+            for note in ordered {
+                let Some(slot) = self.slots.get(note.from.block) else { continue; };
+                let anchor_y = slot.y as i32 + slot.layout.as_ref().map_or(0, |layout| {
+                    scale.logical_floor(layout.caret_bounds(Caret { byte: note.from.byte.min(slot.len()), upstream: false }).y)
+                });
+                let layout = cx.shared.text.layout(&note.text, &style, Some(scale.physical(self.annotation_width - PAD * 2)));
+                let y = anchor_y.max(next_y);
+                next_y = y + scale.logical(layout.height()) as i32 + 2 * PAD as i32;
+                self.cards.push(AnnotationCard { index: note.index, selected: note.selected, anchor_y, y, layout });
+            }
+            self.height = self.height.max(next_y.max(0) as u32 + self.bottom);
+        }
         self.breaks.clear();
         if let Some(sheet) = self.sheet {
             let page = sheet.height.saturating_sub(sheet.top + sheet.bottom).max(1);
@@ -1036,7 +1089,7 @@ impl Widget for RichEditor {
             caret: theme.caret,
             caret_width: 1,
         });
-        match self.sheet {
+        match self.sheet.filter(|_| self.annotation_width == 0) {
             Some(sheet) => self.paint_sheet(cx, sheet, colors.paper),
             None => cx.fill(Rect::new(0, 0, w, h), colors.paper),
         }
@@ -1099,6 +1152,15 @@ impl Widget for RichEditor {
                     for rect in &rects {
                         cx.rich_text(layout, x, y, colors.selection_ink, None, Some(*rect));
                     }
+                    for note in &self.annotations {
+                        if self.composing.is_some() || index < note.from.block || index > note.to.block { continue; }
+                        let start = if index == note.from.block { note.from.byte } else { 0 };
+                        let end = if index == note.to.block { note.to.byte } else { slot.len() };
+                        if start >= end { continue; }
+                        for rect in layout.rects(start.min(slot.len())..end.min(slot.len())) {
+                            cx.fill_physical(x, y, Bounds { y: rect.y + rect.height as i32 - scale.line() as i32, height: scale.line(), ..rect }, theme.accent);
+                        }
+                    }
                     for range in &slot.block.squiggles {
                         for rect in layout.rects(range.clone()) {
                             squiggle(cx, x, y, rect);
@@ -1147,6 +1209,17 @@ impl Widget for RichEditor {
                 }
             }
         }
+        if self.annotation_width != 0 {
+            let lane = w.saturating_sub(self.annotation_width) as i32;
+            for card in &self.cards {
+                let height = scale.logical(card.layout.height()) + PAD;
+                cx.fill(Rect::new(lane - 5, card.anchor_y, 5, 2), theme.accent);
+                cx.fill(Rect::new(lane - 5, card.anchor_y, 1, (card.y - card.anchor_y).max(1) as u32), theme.accent);
+                cx.fill(Rect::new(lane - 5, card.y, 5, 2), theme.accent);
+                cx.fill(Rect::new(lane, card.y, self.annotation_width, height), if card.selected { theme.selection } else { theme.panel });
+                cx.text(&card.layout, lane + PAD as i32, card.y + 3, if card.selected { theme.selection_ink } else { theme.ink });
+            }
+        }
         let caret_shows = match &self.composing {
             Some(preedit) => preedit.cursor.is_some(),
             None => from == to,
@@ -1189,6 +1262,13 @@ impl Widget for RichEditor {
             // A press ends what's being composed, which has the program change the text under it.
             InputEvent::PointerDown { .. } if self.composing.is_some() => {
                 self.commit_composing(cx);
+                Handled::Yes
+            }
+            InputEvent::PointerDown { x, y, .. }
+                if self.annotation_width != 0 && x >= self.width.saturating_sub(self.annotation_width) as i32 => {
+                if let Some(card) = self.cards.iter().find(|card| y >= card.y && y < card.y + self.scale.logical(card.layout.height()) as i32 + PAD as i32) {
+                    cx.emit(Event::RowChosen(cx.id(), card.index));
+                }
                 Handled::Yes
             }
             InputEvent::PointerDown { x, y, clicks } => {

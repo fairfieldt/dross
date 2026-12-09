@@ -27,7 +27,7 @@ use oscar_text::{Align as TextAlign, Span, Truncate, clean};
 use oscar_ui::{
     Alert, Answer, Backend, Event, FileDialog, Id, Key, Mods, Msg, OpenDialog, Ui,
     widgets::{
-        Align, Button, Column, Frame, Icon, Label, List, ListRow, MenuBar, MenuEntry, MenuItem, Picture, Place, RichBlock, RichLine,
+        Align, Button, Column, Frame, Icon, Label, List, ListRow, MenuBar, MenuEntry, MenuItem, Picture, Place, RichAnnotation, RichBlock, RichLine,
         RichColors, RichContent, RichEdit, RichEditor, Row, Ruler, Scroll, Select, Separator, Sheet,
         Split, Stack, TextArea, ToolButton, open_context_menu, primary_shift_shortcut, primary_shortcut,
     },
@@ -745,6 +745,7 @@ impl Scrawl {
         if self.pane_shown {
             self.refresh_pane(ui);
         }
+        self.sync_annotations(ui);
         let origin = ui.get(self.page).map_or(0, RichEditor::sheet_left);
         ui.update(self.ruler, |ruler, _| {
             ruler.set_page(origin, px(page_size.width), px(page_size.left), px(page_size.right));
@@ -1131,6 +1132,7 @@ impl Scrawl {
     fn changed_text<B: Backend>(&mut self, ui: &mut Ui<B>, selection: Selection) {
         self.note_change(ui);
         self.refresh(ui);
+        if self.notes.open { self.sync_notes(ui); }
         let (anchor, focus) = selection;
         ui.update(self.page, |page, _| page.set_selection(anchor, focus));
         self.show_after_edit(ui);
@@ -1259,6 +1261,7 @@ impl Scrawl {
     fn changed_text_from_pane<B: Backend>(&mut self, ui: &mut Ui<B>, landed: usize, place: Place) {
         self.note_change(ui);
         self.refresh(ui);
+        if self.notes.open { self.sync_notes(ui); }
         ui.update(self.page, |page, _| page.set_selection(place, place));
         let line = self.line_place(landed);
         ui.update(self.pane, |pane, _| {
@@ -1344,6 +1347,7 @@ impl Scrawl {
         ui.update(self.split, |split, _| split.show_lower(shown));
         if shown {
             self.refresh_pane(ui);
+            self.sync_annotations(ui);
         } else if self.in_pane {
             self.in_pane = false;
             ui.focus(self.page);
@@ -1375,11 +1379,36 @@ impl Scrawl {
         let _ = ui.frame();
         self.refresh(ui);
     }
+    fn sync_annotations<B: Backend>(&self, ui: &mut Ui<B>) {
+        let mut page = Vec::new();
+        let mut pane = Vec::new();
+        if self.notes.open {
+            for (index, note) in self.notes.list.iter().enumerate() {
+                let Some(range) = note.anchor.as_ref().and_then(|a| a.find(self.model.source()).ok()) else { continue; };
+                let text = format!("{}. {}: {}\n{}", index + 1, research::kind_label(note.kind), note.title, note.detail);
+                let from = self.model.place_of(range.start);
+                let to = self.model.place_of(range.end);
+                if from != to {
+                    page.push(RichAnnotation { index, selected: self.notes.selected.as_ref() == Some(&note.id), from, to, text: text.clone() });
+                }
+                if self.pane_shown {
+                    pane.push(RichAnnotation { index, selected: self.notes.selected.as_ref() == Some(&note.id), from: self.line_place(range.start), to: self.line_place(range.end), text });
+                }
+            }
+        }
+        ui.update(self.page, |editor, _| editor.set_annotations(page));
+        ui.update(self.pane, |editor, _| editor.set_annotations(pane));
+    }
     /// Brings the notes panel up to date with the notes and what they go with.
     fn sync_notes<B: Backend>(&mut self, ui: &mut Ui<B>) {
         let mut rows = Vec::with_capacity(self.notes.list.len());
-        for note in &self.notes.list {
-            let mut title = format!("{}: {}", research::kind_label(note.kind), note.title);
+        for (index, note) in self.notes.list.iter().enumerate() {
+            let mut title = format!("{}. {}: {}", index + 1, research::kind_label(note.kind), note.title);
+            if note.anchor.as_ref().is_some_and(|a| a.find(self.model.source()).is_err()) {
+                title.push_str(" — passage no longer found uniquely");
+            } else if note.anchor.is_none() {
+                title.push_str(" — whole document");
+            }
             if note.uncertain {
                 title.push_str(" (");
                 title.push_str(&ui.intl().format(&m::note_uncertain()));
@@ -1421,6 +1450,7 @@ impl Scrawl {
         ui.set_enabled(self.notes_apply, applicable);
         ui.set_enabled(self.notes_dismiss, self.notes.selected.is_some());
         ui.set_enabled(self.notes_copy_sources, !self.source_links().is_empty());
+        self.sync_annotations(ui);
     }
     /// What the panel says about where the notes are.
     fn notes_message<B: Backend>(&self, ui: &Ui<B>) -> String {
@@ -1479,7 +1509,7 @@ impl Scrawl {
         self.notes
             .list
             .iter()
-            .any(|note| &note.id == selected && note.applicable())
+            .any(|note| &note.id == selected && note.applicable() && note.anchor.as_ref().is_some_and(|a| a.find(self.model.source()).is_ok()))
     }
     /// Asks the driver to research the document as it is now. Nothing is rewritten.
     fn begin_research<B: Backend>(&mut self, ui: &mut Ui<B>) {
@@ -1655,6 +1685,25 @@ impl Scrawl {
     fn note_chosen<B: Backend>(&mut self, ui: &mut Ui<B>, index: usize) {
         self.notes.selected = self.notes.list.get(index).map(|note| note.id.clone());
         self.sync_notes(ui);
+        if let Some(range) = self.notes.list.get(index).and_then(|note| note.anchor.as_ref()).and_then(|a| a.find(self.model.source()).ok()) {
+            let from = self.model.place_of(range.start);
+            let to = self.model.place_of(range.end);
+            if from != to {
+                self.select_on_page(ui, to, from);
+                self.sync_selection(ui);
+                let _ = ui.frame();
+                if self.pane_shown { ui.update(self.pane, |pane, cx| pane.reveal(cx)); }
+            } else {
+                if !self.pane_shown { self.show_pane(ui, true); }
+                let a = self.line_place(range.start);
+                let b = self.line_place(range.end);
+                self.in_pane = true;
+                ui.update(self.pane, |pane, _| pane.set_selection(b, a));
+                ui.focus(self.pane);
+                let _ = ui.frame();
+                ui.update(self.pane, |pane, cx| pane.reveal(cx));
+            }
+        }
     }
     /// What the driver was configured with. The key itself stays with the driver: Scrawl never sees or keeps it.
     pub fn set_research_config<B: Backend>(
@@ -2103,7 +2152,7 @@ impl Scrawl {
                 self.sync_status(ui);
             }
             Event::ContextMenu { id, x, y, .. } if id == self.page => self.context_menu(ui, x, y),
-            Event::RowChosen(id, index) if id == self.notes_list => self.note_chosen(ui, index),
+            Event::RowChosen(id, index) if id == self.notes_list || id == self.page || id == self.pane => self.note_chosen(ui, index),
             Event::RowChosen(id, index) => self.chose(ui, id, index),
             Event::Activated(id) => {
                 if let Some(command) = self.tools.iter().find(|t| id == t.id).map(|t| t.command) {
@@ -2260,6 +2309,9 @@ impl Scrawl {
     /// For tests: what the pane shows.
     pub fn pane_shown(&self) -> bool {
         self.pane_shown
+    }
+    pub fn annotation_positions_for_tests<B: Backend>(&self, ui: &Ui<B>, markdown: bool) -> Vec<(usize, i32, i32)> {
+        ui.get(if markdown { self.pane } else { self.page }).map_or_else(Vec::new, RichEditor::annotation_positions)
     }
     /// For tests: whether the notes panel is shown.
     pub fn research_open(&self) -> bool {

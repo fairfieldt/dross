@@ -2743,3 +2743,33 @@ fn without_configuration_the_panel_says_where_it_goes() {
     world.settle();
     assert!(world.app.take_research().is_none());
 }
+
+#[test]
+fn review_cards_follow_wrapped_passages_and_do_not_overlap() {
+    let mut world = World::new();
+    let text = format!("# Draft\n\n{}\n\nThe second passage is here.\n\n{}\n\nThe last passage is here.\n", "A long first paragraph to make the line wrap. ".repeat(8), "An intervening paragraph. ".repeat(28));
+    world.open("review.md", &text);
+    world.app.set_research_config(&mut world.ui, Some(research_config()));
+    world.settle();
+    show_notes(&mut world);
+    let ask = ask_research(&mut world);
+    world.app.research_ready(&mut world.ui, reply(&ask, vec![
+        note("last", research::Kind::Fact, "Last", "Check the source.", "The last passage", "The final passage"),
+        note("first", research::Kind::Clarity, "First", "A longer explanation of the passage that has to wrap in the margin.", "The second passage is here.", "The second passage is clear."),
+        note("overlap", research::Kind::Grammar, "Overlap", "Another comment on overlapping text.", "second passage", "next passage"),
+    ]));
+    world.settle();
+    let positions = world.app.annotation_positions_for_tests(&world.ui, false);
+    assert_eq!(positions.iter().map(|p| p.0).collect::<Vec<_>>(), vec![1, 2, 0]);
+    assert_eq!(positions[0].1, positions[0].2);
+    assert!(positions[1].2 > positions[0].2);
+    assert!(positions[2].1 > positions[1].1);
+    click_note(&mut world, 1);
+    world.screenshot("review-aligned");
+    assert_eq!(world.app.note_selected_for_tests(), Some("first"));
+    assert_eq!(world.app.text(), text);
+    world.click_named(Role::Button, "Apply");
+    assert_eq!(world.app.text(), text.replace("The second passage is here.", "The second passage is clear."));
+    world.shortcut('z');
+    assert_eq!(world.app.text(), text);
+}

@@ -42,7 +42,7 @@ pub(crate) use menu::access_letter;
 pub use number_field::NumberField;
 pub use picture::{Picture, RgbaPicture, fit};
 pub use progress::ProgressBar;
-pub use rich_editor::{Place, RichBlock, RichColors, RichContent, RichEdit, RichEditor, Sheet};
+pub use rich_editor::{Place, RichAnnotation, RichBlock, RichColors, RichContent, RichEdit, RichEditor, Sheet};
 pub use ruler::Ruler;
 pub use scroll::Scroll;
 pub use select::Select;
