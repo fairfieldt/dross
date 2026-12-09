@@ -10,7 +10,7 @@ rustup target add wasm32-unknown-unknown
 python3 -m http.server 8765 --directory target/scrawl-web
 ```
 
-Visit `http://localhost:8765/index.html`. To deploy, serve all three files in `target/scrawl-web` together in any static directory (HTTPS recommended for clipboard). The URLs are relative; no SPA rewrite is required. The compiled asset includes fonts and the dictionary. The build strips debug info; HTTP gzip/Brotli is recommended.
+Visit `http://localhost:8765/index.html`. To deploy, serve `target/scrawl-web/index.html` and the content-addressed `oscar_scrawl_web-*.wasm` it names together in any static directory (HTTPS recommended for clipboard). The script is bundled into the HTML to work with the existing Webb3 downloads host’s MIME and `nosniff` rules. The WASM is immutable; replace the HTML only after publishing and verifying the named WASM. URLs are relative; no SPA rewrite is required. The compiled asset includes fonts and the dictionary. The build strips debug info; HTTP gzip/Brotli is recommended.
 
 - Open (Ctrl/Cmd+O) imports a local UTF-8 Markdown or text file using the browser's picker. Files cannot be read using their original paths. Unsaved changes are confirmed before replacing a document.
 - Save (Ctrl/Cmd+S) initiates a Markdown download; Save As asks for a filename and downloads a new copy. It does not overwrite the original file, and browsers may rename or block downloads. Reopen the downloaded file to continue editing later. The app considers the document saved once the download has started; check that it completed in the browser.
