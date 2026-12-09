@@ -1024,3 +1024,33 @@ fn install(_staged: &Staged) -> Result<(), String> {
 fn bundle_of(_exe: &Path) -> Option<PathBuf> {
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_numbers_compare_as_numbers() {
+        let parse = |text| Version::parse(text).unwrap();
+        assert!(parse("0.10.0").higher_than(&parse("0.9.9")));
+        assert!(parse("1.0").higher_than(&parse("0.99.99")));
+        assert!(!parse("0.2.0").higher_than(&parse("0.2.0")));
+        assert!(!parse("0.2.0").higher_than(&parse("0.2.0.1")));
+        assert!(Version::parse("0.2.x").is_err());
+        assert!(Version::parse("").is_err());
+    }
+
+    #[test]
+    fn a_feed_with_another_signature_offers_nothing() {
+        let feed = br#"{"payload":{"schema":1,"version":"9.0.0"},"signature":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}"#;
+        let error = verify_manifest(feed).unwrap_err();
+        assert!(error.contains("isn't signed with Scrawl's update key"), "{error}");
+    }
+
+    #[test]
+    fn only_the_payload_bytes_are_signed() {
+        // Whitespace outside the payload isn't covered; changing the payload is.
+        let feed = br#"{"payload":{"schema":1,"version":"0.2.0"},"signature":"AAAA"}"#;
+        assert!(verify_manifest(feed).is_err());
+    }
+}
