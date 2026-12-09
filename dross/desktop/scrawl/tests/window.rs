@@ -1,6 +1,6 @@
 //! The window, driven as a user would, with a pretend disk.
 use oscar_intl::Intl;
-use oscar_scrawl::{HEIGHT, Request, Scrawl, WIDTH, doc::{Kind, parse}, spell::Dictionary};
+use oscar_scrawl::{HEIGHT, Request, Scrawl, WIDTH, doc::{Kind, parse}, research, spell::Dictionary};
 use oscar_text::TextSystem;
 use oscar_ui::{Event, FileEntry, Headless, Input, Key, Mods, Relation, Role, Scale, Ui, UiOptions, BackendEvent};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -177,6 +177,13 @@ impl World {
             },
             Request::SaveWords(text) => {
                 self.disk.insert(oscar_scrawl::WORDS_FILE.into(), text.into_bytes());
+            }
+            Request::ReadNotes(path) => {
+                let text = self.disk.get(&path).cloned().map(|bytes| String::from_utf8(bytes).unwrap());
+                self.app.notes_read(&mut self.ui, &path, text);
+            }
+            Request::SaveNotes { path, text } => {
+                self.disk.insert(path, text.into_bytes());
             }
         }
     }
@@ -2333,4 +2340,402 @@ fn the_paragraph_after_closing_code_is_only_written_when_typed_in() {
         world.type_text("after");
         assert_eq!(kinds(&world).last().unwrap(), &(Kind::Paragraph, "after".into()), "{source:?}: {:?}", world.app.text());
     }
+}
+
+/// A configured backend, as a driver would pass one: everything the panel needs to know and nothing secret.
+fn research_config() -> research::Config {
+    research::Config {
+        endpoint: String::from("https://webb3.tdf.sh"),
+        machine: String::from("pinkerton"),
+        project: String::from("/Users/me/dev/dross"),
+        brief: String::from("A post about the trashcan repo"),
+        harness: String::from("stint"),
+        model: String::from("gpt"),
+        effort: String::from("high"),
+    }
+}
+
+fn show_notes(world: &mut World) {
+    world
+        .ui
+        .input(Input::press(Key::Character('v'), Mods(Mods::ALT)));
+    world.settle();
+    world.press(Key::Character('r'), 0);
+    assert!(world.app.research_open(), "the notes panel opened");
+}
+
+/// Clicks Research and gives back what the driver was asked.
+fn ask_research(world: &mut World) -> research::Ask {
+    world.click_named(Role::Button, "Research");
+    world.settle();
+    world
+        .app
+        .take_research()
+        .expect("the driver was asked to research")
+}
+
+fn note(
+    id: &str,
+    kind: research::Kind,
+    title: &str,
+    detail: &str,
+    quote: &str,
+    suggestion: &str,
+) -> research::Note {
+    research::Note {
+        id: String::from(id),
+        kind,
+        title: String::from(title),
+        detail: String::from(detail),
+        uncertain: false,
+        anchor: Some(research::Anchor {
+            quote: String::from(quote),
+            before: String::new(),
+            after: String::new(),
+        }),
+        suggestion: Some(String::from(suggestion)),
+        sources: vec![research::Source {
+            title: String::from("The trashcan repo"),
+            url: String::from("https://example.com/trashcan"),
+        }],
+    }
+}
+
+fn reply(ask: &research::Ask, notes: Vec<research::Note>) -> research::Reply {
+    research::Reply {
+        digest: ask.digest,
+        notes,
+        task: Some(String::from("test-task")),
+        link: Some(String::from("https://webb3.test/t/1")),
+    }
+}
+
+fn note_list(world: &mut World) -> oscar_ui::Rect {
+    world.ui.frame().unwrap();
+    world
+        .ui
+        .describe()
+        .into_iter()
+        .find(|info| info.role == Role::List && info.name == "Notes")
+        .expect("the notes list")
+        .items
+        .first()
+        .map(|item| item.rect)
+        .unwrap_or_default()
+}
+
+fn click_note(world: &mut World, row: usize) {
+    world.ui.frame().unwrap();
+    let list = world
+        .ui
+        .describe()
+        .into_iter()
+        .find(|info| info.role == Role::List && info.name == "Notes")
+        .expect("the notes list");
+    let rect = list.items[row].rect;
+    world.click(rect.x + 8, rect.y + rect.h as i32 / 2);
+}
+
+#[test]
+fn research_notes_open_beside_the_page_and_leave_it_editable() {
+    let mut world = World::new();
+    let text = "# The trashcan repo\n\nThe trashcan repo is a project.\n";
+    world.open("post.md", text);
+    world
+        .app
+        .set_research_config(&mut world.ui, Some(research_config()));
+    world.settle();
+    show_notes(&mut world);
+    let width = world.app.research_split_for_tests(&world.ui);
+    assert!(
+        width > 0 && width < WIDTH,
+        "the page keeps some room: {width}"
+    );
+    assert!(world.ui.find(Role::List, "Notes").is_some());
+    // The page still takes typing, and the notes don't change the file.
+    world.click(100, 300);
+    world.press(Key::End, Mods::CTRL);
+    world.type_text(" More.");
+    assert!(
+        world.app.text().ends_with("More.\n"),
+        "{:?}",
+        world.app.text()
+    );
+    // And closing the panel gives the page all the room back.
+    world
+        .ui
+        .input(Input::press(Key::Character('v'), Mods(Mods::ALT)));
+    world.settle();
+    world.press(Key::Character('r'), 0);
+    assert!(!world.app.research_open());
+}
+
+#[test]
+fn research_shows_notes_without_changing_the_prose_and_applies_only_the_chosen_one() {
+    let mut world = World::new();
+    let text =
+        "# The trashcan repo\n\nThe trashcan repo is a project.\n\nI recieve mail about it.\n";
+    world.open("post.md", text);
+    world
+        .app
+        .set_research_config(&mut world.ui, Some(research_config()));
+    world.settle();
+    show_notes(&mut world);
+    let ask = ask_research(&mut world);
+    assert_eq!(ask.document, text);
+    assert_eq!(ask.digest, research::digest(text));
+    assert_eq!(ask.brief, "A post about the trashcan repo");
+    let notes = vec![
+        note(
+            "g1",
+            research::Kind::Grammar,
+            "A misspelling",
+            "It should be receive.",
+            "recieve",
+            "receive",
+        ),
+        note(
+            "f1",
+            research::Kind::Fact,
+            "What it is",
+            "A source says so.",
+            "The trashcan repo is a project.",
+            "The trashcan repo is an idea.",
+        ),
+    ];
+    world.app.research_ready(&mut world.ui, reply(&ask, notes));
+    world.settle();
+    // Nothing was rewritten just because notes arrived.
+    assert_eq!(world.app.text(), text);
+    assert_eq!(world.app.notes_for_tests().len(), 2);
+    assert!(
+        world.ui.summary().contains("Notes for this draft"),
+        "{}",
+        world.ui.summary()
+    );
+    // Choosing the grammar note and applying it changes exactly its anchor.
+    click_note(&mut world, 0);
+    world.click_named(Role::Button, "Apply");
+    assert_eq!(world.app.text(), text.replace("recieve", "receive"));
+    assert_eq!(world.app.notes_for_tests().len(), 1);
+    assert_eq!(world.app.notes_for_tests()[0].id, "f1");
+    // The other note is still there, and still applies to its own anchor.
+    click_note(&mut world, 0);
+    world.click_named(Role::Button, "Apply");
+    assert_eq!(
+        world.app.text(),
+        text.replace("recieve", "receive").replace(
+            "The trashcan repo is a project.",
+            "The trashcan repo is an idea."
+        )
+    );
+    assert!(world.app.notes_for_tests().is_empty());
+    // The prose the notes never touched is byte for byte what the user wrote.
+    assert!(world.app.text().ends_with("I receive mail about it.\n"));
+}
+
+#[test]
+fn a_reply_for_another_snapshot_is_refused_as_stale() {
+    let mut world = World::new();
+    let text = "# Draft\n\nI recieve mail.\n";
+    world.open("post.md", text);
+    world
+        .app
+        .set_research_config(&mut world.ui, Some(research_config()));
+    world.settle();
+    show_notes(&mut world);
+    let ask = ask_research(&mut world);
+    let mut stale = reply(
+        &ask,
+        vec![note(
+            "g1",
+            research::Kind::Grammar,
+            "A misspelling",
+            "",
+            "recieve",
+            "receive",
+        )],
+    );
+    stale.digest = ask.digest.wrapping_add(1);
+    world.app.research_ready(&mut world.ui, stale);
+    world.settle();
+    assert!(
+        world.app.notes_for_tests().is_empty(),
+        "a reply for another document is not shown"
+    );
+    assert!(world.app.text() == text);
+    assert!(
+        world.ui.summary().contains("The document changed"),
+        "{}",
+        world.ui.summary()
+    );
+}
+
+#[test]
+fn an_anchor_that_is_gone_or_no_longer_unique_is_not_applied() {
+    let mut world = World::new();
+    let text = "# Draft\n\nI recieve mail.\n";
+    world.open("post.md", text);
+    world
+        .app
+        .set_research_config(&mut world.ui, Some(research_config()));
+    world.settle();
+    show_notes(&mut world);
+    let ask = ask_research(&mut world);
+    let notes = vec![note(
+        "g1",
+        research::Kind::Grammar,
+        "A misspelling",
+        "",
+        "recieve",
+        "receive",
+    )];
+    world.app.research_ready(&mut world.ui, reply(&ask, notes));
+    world.settle();
+    // The user edits the prose so that the same text is there twice.
+    world.click(100, 300);
+    world.press(Key::End, Mods::CTRL);
+    world.type_text(" I recieve more.");
+    let edited = String::from(world.app.text());
+    click_note(&mut world, 0);
+    world.click_named(Role::Button, "Apply");
+    assert_eq!(
+        world.app.text(),
+        edited,
+        "an ambiguous anchor applies nowhere"
+    );
+    assert_eq!(world.app.notes_for_tests().len(), 1);
+    assert!(
+        world.ui.summary().contains("The document changed"),
+        "{}",
+        world.ui.summary()
+    );
+    // Once the anchor is gone, it still changes nothing.
+    world.shortcut('a');
+    world.type_text("Nothing else.");
+    let replaced = String::from(world.app.text());
+    click_note(&mut world, 0);
+    world.click_named(Role::Button, "Apply");
+    assert_eq!(world.app.text(), replaced);
+}
+
+#[test]
+fn notes_scroll_and_the_divider_moves() {
+    let mut world = World::new();
+    let text = "# Draft\n\nA line.\n";
+    world.open("post.md", text);
+    world
+        .app
+        .set_research_config(&mut world.ui, Some(research_config()));
+    world.settle();
+    show_notes(&mut world);
+    let ask = ask_research(&mut world);
+    let mut notes = Vec::new();
+    for at in 0..24 {
+        notes.push(note(
+            &format!("n{at}"),
+            research::Kind::Clarity,
+            &format!("Clarity {at}"),
+            "A long explanation that wraps in the panel, over a few lines, to give the list something to scroll.",
+            "A line.",
+            "A better line.",
+        ));
+    }
+    world.app.research_ready(&mut world.ui, reply(&ask, notes));
+    world.settle();
+    let (offset, view) = world.app.notes_scroll_for_tests(&world.ui);
+    assert_eq!(offset, 0);
+    assert!(view > 0, "the notes have room: {view}");
+    let rect = note_list(&mut world);
+    world.ui.input(Input::Wheel {
+        x: rect.x + 8,
+        y: rect.y + 8,
+        delta: -4,
+    });
+    world.settle();
+    let (scrolled, _) = world.app.notes_scroll_for_tests(&world.ui);
+    assert!(scrolled > 0, "the wheel scrolls the notes: {scrolled}");
+    // The bar between the page and the notes moves, and the panel takes the room.
+    let bar = world
+        .ui
+        .find(Role::Splitter, "Notes")
+        .expect("the splitter")
+        .rect;
+    let before = world.app.research_split_for_tests(&world.ui);
+    let (x, y) = (bar.x + before as i32 + 3, bar.y + 40);
+    world.ui.input(Input::Pointer { x, y, down: true });
+    world.ui.input(Input::Pointer {
+        x: x - 60,
+        y,
+        down: true,
+    });
+    world.ui.input(Input::Pointer {
+        x: x - 60,
+        y,
+        down: false,
+    });
+    world.settle();
+    let after = world.app.research_split_for_tests(&world.ui);
+    assert_eq!(
+        after as i32,
+        before as i32 - 60,
+        "the divider moved the notes wider"
+    );
+    assert!(world.ui.find(Role::List, "Notes").is_some());
+}
+
+#[test]
+fn notes_are_kept_beside_the_document_but_not_the_document_or_any_key() {
+    let mut world = World::new();
+    let text = "# Draft\n\nI recieve mail.\n";
+    world.open("post.md", text);
+    world
+        .app
+        .set_research_config(&mut world.ui, Some(research_config()));
+    world.settle();
+    show_notes(&mut world);
+    let ask = ask_research(&mut world);
+    let notes = vec![note(
+        "g1",
+        research::Kind::Grammar,
+        "A misspelling",
+        "Use receive.",
+        "recieve",
+        "receive",
+    )];
+    world.app.research_ready(&mut world.ui, reply(&ask, notes));
+    world.settle();
+    let sidecar = String::from_utf8(world.disk[".post.md.scrawl-notes"].clone()).unwrap();
+    assert!(
+        sidecar.contains("A post about the trashcan repo"),
+        "the brief is kept"
+    );
+    assert!(
+        !sidecar.contains("I recieve mail."),
+        "the document itself isn't copied into the notes"
+    );
+    assert!(!sidecar.contains("device_key"), "no credentials");
+    // Opening the document again brings the notes back.
+    world.open("post.md", text);
+    assert_eq!(world.app.notes_for_tests().len(), 1);
+    assert_eq!(world.app.notes_for_tests()[0].id, "g1");
+    assert_eq!(
+        world.app.notes_digest_for_tests(),
+        Some(research::digest(text))
+    );
+}
+
+#[test]
+fn without_configuration_the_panel_says_where_it_goes() {
+    let mut world = World::new();
+    world.open("post.md", "# Draft\n");
+    show_notes(&mut world);
+    let summary = world.ui.summary();
+    assert!(summary.contains("Research isn't set up"), "{summary}");
+    assert!(summary.contains("webb3.json"), "{summary}");
+    assert!(summary.contains("device_key"), "{summary}");
+    // Research asks the driver for nothing when there is no backend.
+    world.click_named(Role::Button, "Research");
+    world.settle();
+    assert!(world.app.take_research().is_none());
 }
