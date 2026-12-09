@@ -108,6 +108,7 @@ struct Release {
     version: String,
     #[serde(default)]
     notes: String,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[serde(default)]
     macos: Option<Asset>,
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -437,6 +438,12 @@ impl oscar_scrawl::shell::Host for Updater {
             #[cfg(feature = "update-test-accept")]
             if std::env::var_os("SCRAWL_UPDATE_TEST_PASTE").is_some() {
                 self.paste_at = Some(Instant::now() + Duration::from_secs(2));
+                return;
+            }
+            #[cfg(feature = "update-test-accept")]
+            if let Some(seconds) = std::env::var("SCRAWL_UPDATE_TEST_DELAY").ok().and_then(|seconds| seconds.parse::<u64>().ok()) {
+                // A test that types before the update window opens.
+                self.next_check = Instant::now() + Duration::from_secs(seconds);
                 return;
             }
             self.check();
