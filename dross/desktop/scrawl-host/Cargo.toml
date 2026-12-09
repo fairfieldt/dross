@@ -5,6 +5,11 @@ edition = "2024"
 license = "MIT"
 description = "Scrawl, the word processor whose files are Markdown, on Windows, macOS and Linux"
 
+[features]
+# Test builds only: `SCRAWL_UPDATE_TEST_ACCEPT=1` answers the update's two questions as if the user had pressed their
+# buttons, so a machine with no input automation can still prove the whole old-to-new path. Release builds leave it off.
+update-test-accept = []
+
 [[bin]]
 name = "scrawl"
 path = "src/main.rs"
@@ -17,7 +22,12 @@ oscar-intl = { path = "../intl" }
 oscar-text = { path = "../text" }
 sys-locale = "0.3"
 dirs = "6"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1.0.145", features = ["raw_value"] }
 uuid = { version = "1", features = ["v4"] }
+ed25519-dalek = "2"
+sha2 = "0.10"
+base64 = "0.22"
+tempfile = "3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
