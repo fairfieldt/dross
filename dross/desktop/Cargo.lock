@@ -2441,6 +2441,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-scrawl-web"
+version = "0.1.0"
+dependencies = [
+ "oscar-intl",
+ "oscar-scrawl",
+ "oscar-text",
+ "oscar-ui",
+]
+
+[[package]]
 name = "oscar-settings"
 version = "0.1.0"
 dependencies = [
