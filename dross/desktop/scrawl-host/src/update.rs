@@ -289,9 +289,11 @@ impl Updater {
 
     fn show<B: Backend>(&mut self, ui: &mut Ui<B>, prompt: Prompt, alert: Alert) {
         self.close_prompt(ui);
-        let auto = cfg!(feature = "update-test-accept")
-            && std::env::var_os("SCRAWL_UPDATE_TEST_ACCEPT").is_some_and(|on| on == "1")
+        #[cfg(feature = "update-test-accept")]
+        let auto = std::env::var_os("SCRAWL_UPDATE_TEST_ACCEPT").is_some_and(|on| on == "1")
             && matches!(prompt, Prompt::Available(_) | Prompt::Ready(_));
+        #[cfg(not(feature = "update-test-accept"))]
+        let auto = false;
         match alert.open(ui) {
             Ok(dialog) => {
                 self.prompt = Some((dialog, prompt));
@@ -522,11 +524,14 @@ fn keep_unsaved<F: Files>(app: &Scrawl, files: &mut F) -> Result<(), F::Error> {
 }
 
 fn client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
+    #[cfg_attr(not(feature = "update-test-accept"), allow(unused_mut))]
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(timeout)
         .user_agent(format!("Scrawl/{VERSION}"));
-    // A test feed on a machine of one's own can name the CA that signed its certificate. Releases don't set this, and
-    // the feed's signature still has to verify, so it can't make an unsigned update installable.
+    // A test build on a machine of one's own can name the CA that signed its test server's certificate. Release
+    // builds don't compile this, and the feed's signature still has to verify, so it can't make an unsigned update
+    // installable.
+    #[cfg(feature = "update-test-accept")]
     if let Some(path) = std::env::var_os("SCRAWL_UPDATE_CA") {
         let pem = fs::read(&path).map_err(|e| format!("couldn't read the update CA: {e}"))?;
         let certificate = reqwest::Certificate::from_pem(&pem)
