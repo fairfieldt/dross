@@ -244,8 +244,8 @@ def publish(args):
     publisher = Path(args.publisher).expanduser().resolve()
     if not publisher.is_file():
         raise SystemExit(f"no publisher at {publisher}")
-    files = [feed] + sorted(p.name for p in out.glob("Scrawl-*.zip") if p.is_file()) + sorted(p.name for p in out.glob("scrawl-*.zip") if p.is_file())
-    run(publisher, "scrawl", out, "stable.json", *[f.name for f in files if f.name != "stable.json"])
+    files = sorted(p.name for p in out.glob("Scrawl-*.zip") if p.is_file()) + sorted(p.name for p in out.glob("scrawl-*.zip") if p.is_file())
+    run(publisher, "scrawl", out, "stable.json", *files)
 
 
 def new_key(args):
