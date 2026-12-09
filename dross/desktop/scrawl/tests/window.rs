@@ -2513,6 +2513,10 @@ fn research_shows_notes_without_changing_the_prose_and_applies_only_the_chosen_o
         "{}",
         world.ui.summary()
     );
+    // Sources and the actual task link can be copied without modifying the draft.
+    world.click_named(Role::Button, "Copy sources");
+    assert_eq!(world.ui.clipboard(), "https://webb3.test/t/1\nhttps://example.com/trashcan");
+    assert_eq!(world.app.text(), text);
     // Choosing the grammar note and applying it changes exactly its anchor.
     click_note(&mut world, 0);
     world.click_named(Role::Button, "Apply");

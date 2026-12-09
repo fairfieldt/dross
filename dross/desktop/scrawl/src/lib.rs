@@ -363,6 +363,7 @@ pub struct Scrawl {
     notes_list: Id<List>,
     notes_apply: Id<Button>,
     notes_dismiss: Id<Button>,
+    notes_copy_sources: Id<Button>,
     notes: Notes,
 }
 
@@ -581,6 +582,7 @@ impl Scrawl {
         let notes_buttons = ui.add(notes_panel, Row::new().gap(4));
         let notes_apply = ui.add(notes_buttons, Button::new(m::notes_apply()));
         let notes_dismiss = ui.add(notes_buttons, Button::new(m::notes_dismiss()));
+        let notes_copy_sources = ui.add(notes_buttons, Button::new(m::notes_copy_sources()));
 
 
 
@@ -658,6 +660,7 @@ impl Scrawl {
             notes_list,
             notes_apply,
             notes_dismiss,
+            notes_copy_sources,
             notes: Notes::default(),
         };
         // Where the page sits is known once it's laid out, and the ruler goes by that.
@@ -1417,6 +1420,7 @@ impl Scrawl {
         ui.update(self.notes_hint, |label, _| label.set_plain(hint));
         ui.set_enabled(self.notes_apply, applicable);
         ui.set_enabled(self.notes_dismiss, self.notes.selected.is_some());
+        ui.set_enabled(self.notes_copy_sources, !self.source_links().is_empty());
     }
     /// What the panel says about where the notes are.
     fn notes_message<B: Backend>(&self, ui: &Ui<B>) -> String {
@@ -1444,13 +1448,29 @@ impl Scrawl {
     }
     /// Where the driver says its configuration is, while it has none.
     fn notes_hint<B: Backend>(&self, ui: &Ui<B>) -> String {
-        if self.notes.config.is_some() {
-            return String::new();
+        if let Some(config) = &self.notes.config {
+            return ui.intl().format(&m::notes_destination(config.machine.as_str(), config.project.as_str()));
         }
         match &self.notes.hint {
             Some(hint) => hint.clone(),
             None => ui.intl().format(&m::notes_setup_hint()),
         }
+    }
+    /// Copy the selected note's sources, or all sources when no note is selected, along with the task URL.
+    fn source_links(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(link) = &self.notes.link { lines.push(link.clone()); }
+        for note in &self.notes.list {
+            if self.notes.selected.as_ref().is_some_and(|id| *id != note.id) { continue; }
+            for source in &note.sources {
+                if !lines.contains(&source.url) { lines.push(source.url.clone()); }
+            }
+        }
+        lines.join("\n")
+    }
+    fn copy_sources<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let links = self.source_links();
+        if !links.is_empty() { ui.update(self.notes_list, |_, cx| cx.set_clipboard(&links)); }
     }
     fn notes_apply_enabled(&self) -> bool {
         let Some(selected) = self.notes.selected.as_ref() else {
@@ -2094,6 +2114,8 @@ impl Scrawl {
                     self.apply_note(ui);
                 } else if id == self.notes_dismiss {
                     self.dismiss_note(ui);
+                } else if id == self.notes_copy_sources {
+                    self.copy_sources(ui);
                 } else if id == self.prompt_ok {
                     self.submit_prompt(ui);
                 } else if id == self.prompt_cancel {
