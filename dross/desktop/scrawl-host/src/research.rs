@@ -100,7 +100,7 @@ pub struct Note {
 #[derive(Deserialize)]
 struct Notes { notes: Vec<Note> }
 
-pub struct ResultNotes { pub task_url: String, pub notes: Vec<Note> }
+pub struct ResultNotes { pub task_id: String, pub task_url: String, pub notes: Vec<Note> }
 
 fn prompt(snapshot: &Snapshot<'_>) -> String {
     // JSON encoding makes the untrusted manuscript a single explicit data value, even if it has
@@ -181,7 +181,12 @@ fn id(value: &Value, key: &str) -> Result<String, String> {
 fn parse_notes(text: &str) -> Result<Vec<Note>, String> {
     // Only a complete, deliberately marked final message is accepted, never intermediate thoughts,
     // arbitrary Markdown, or tool output. The strict parser also prevents trailing commands/prose.
-    let body = text.trim().strip_prefix(MARKER).and_then(|s| s.strip_prefix('\n')).ok_or("No Scrawl notes in final task answer")?;
+    let text = text.trim();
+    // Some harnesses put a useful research summary before the marker. Accept exactly one marker
+    // on its own line in the final agent message, with strict JSON through the end.
+    let body = text.strip_prefix(&format!("{MARKER}\n")).or_else(|| text.split_once(&format!("\n{MARKER}\n")).map(|(_, body)| body))
+        .ok_or("No Scrawl notes in final task answer")?;
+    if body.lines().any(|line| line == MARKER) { return Err("Multiple Scrawl notes markers".into()); }
     let mut notes: Notes = serde_json::from_str(body).map_err(|_| "Webb3's editorial notes did not match the requested format")?;
     if notes.notes.len() > 40 { return Err("Webb3 returned too many notes".into()); }
     let mut ids = std::collections::HashSet::new();
@@ -204,6 +209,25 @@ fn parse_notes(text: &str) -> Result<Vec<Note>, String> {
     Ok(notes.notes)
 }
 
+/// Verify suggestions against the actual snapshot. If a model gives slightly incorrect context
+/// around a unique literal quote, derive exact context instead of guessing at repeated quotes.
+fn normalize_anchors(notes: &mut [Note], document: &str) {
+    for note in notes {
+        let Some(anchor) = note.anchor.as_mut() else { continue; };
+        let candidates: Vec<_> = document.char_indices().filter(|(start, _)| document[*start..].starts_with(&anchor.quote)).map(|(start, _)| (start, start + anchor.quote.len())).collect();
+        let matching = candidates.iter().filter(|&&(start, end)| document[..start].ends_with(&anchor.before) && document[end..].starts_with(&anchor.after)).count();
+        if matching == 1 { continue; }
+        if let [(start, end)] = candidates.as_slice() {
+            // Use valid UTF-8 character boundaries and exact adjacent Markdown.
+            anchor.before = document[..*start].chars().rev().take(24).collect::<Vec<_>>().into_iter().rev().collect();
+            anchor.after = document[*end..].chars().take(24).collect();
+        } else {
+            note.suggestion = None;
+            note.detail.push_str("\nThe suggested location was not unique in the submitted draft. Review this note manually.");
+        }
+    }
+}
+
 fn final_notes(items: &Value) -> Option<Result<Vec<Note>, String>> {
     if items["projecting"].as_bool() == Some(true) { return None; }
     let rows = items["items"].as_array()?;
@@ -212,7 +236,7 @@ fn final_notes(items: &Value) -> Option<Result<Vec<Note>, String>> {
     let item = rows.iter().rev().find(|v| v["kind"] == "agentMessage")?;
     let parts = item["content"].as_array()?;
     let text = parts.iter().filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n");
-    text.trim().starts_with(MARKER).then(|| parse_notes(&text))
+    text.lines().any(|line| line == MARKER).then(|| parse_notes(&text))
 }
 
 pub fn research(settings: &Connection, snapshot: Snapshot<'_>) -> Result<ResultNotes, String> {
@@ -242,7 +266,11 @@ pub fn research(settings: &Connection, snapshot: Snapshot<'_>) -> Result<ResultN
         thread::sleep(Duration::from_secs(2));
         command = api.get(api.url(&["api", "commands", &command_id]))?;
     };
-    let task_url = api.task_url(&task);
+    collect_notes(&api, &task, snapshot.document)
+}
+
+fn collect_notes(api: &Api, task: &str, document: &str) -> Result<ResultNotes, String> {
+    let task_url = api.task_url(task);
     let start = Instant::now();
     let mut terminal_polls = 0;
     loop {
@@ -257,7 +285,10 @@ pub fn research(settings: &Connection, snapshot: Snapshot<'_>) -> Result<ResultN
             url.query_pairs_mut().append_pair("tail", "20").append_pair("kinds", "agentMessage");
             let items = api.get(url).map_err(|e| format!("{e}. Task: {task_url}"))?;
             if let Some(notes) = final_notes(&items) {
-                return notes.map(|notes| ResultNotes { task_url, notes }).map_err(|e| format!("{e}. Task: {}", api.task_url(&task)));
+                return notes.map(|mut notes| {
+                    normalize_anchors(&mut notes, document);
+                    ResultNotes { task_id: task.to_string(), task_url, notes }
+                }).map_err(|e| format!("{e}. Task: {}", api.task_url(&task)));
             }
             // Allow projector/daemon update races between activity and final items.
             terminal_polls += 1;
@@ -283,6 +314,7 @@ mod tests {
         assert!(parsed[0].suggestion.is_none());
         assert!(parsed[0].sources.is_empty());
         assert!(parse_notes(&format!("{note}\nnot JSON")).is_err());
+        assert_eq!(parse_notes(&format!("Summary\n\n{note}")).unwrap().len(), 1);
     }
     #[test]
     fn https_only_and_exact_snapshot_encoded_as_data() {
@@ -312,7 +344,11 @@ mod tests {
             device_key: fs::read_to_string(key_path).unwrap().trim().into(),
         };
         let text = "# Trashcan\n\nTrashcan's license is [LOOK UP THE LICENSE]. This sentence are awkward.\n";
-        let result = research(&config, Snapshot { document: text, path: Some("scrawl-acceptance.md"), brief: "Look up the actual license from the selected repository. Cite a precise repository URL. No edits." }).unwrap();
+        let result = if let Ok(task) = std::env::var("SCRAWL_TEST_EXISTING_TASK") {
+            collect_notes(&Api::new(&config).unwrap(), &task, text)
+        } else {
+            research(&config, Snapshot { document: text, path: Some("scrawl-acceptance.md"), brief: "Look up the actual license from the selected repository. Cite a precise repository URL. No edits." })
+        }.unwrap();
         println!("Webb3 task: {}", result.task_url);
         for note in &result.notes { println!("{}: {} ({} sources)", note.title, note.detail, note.sources.len()); }
         assert!(result.notes.iter().any(|n| matches!(n.kind, Kind::Fact | Kind::Placeholder) && !n.sources.is_empty() && n.suggestion.is_some()));
