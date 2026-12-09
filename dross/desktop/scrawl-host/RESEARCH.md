@@ -53,7 +53,7 @@ The machine can be its Webb3 machine name or ID. The project is an absolute
 folder **on that Webb3 machine**, not necessarily on the computer running
 Scrawl. Optionally select a supported `harness` (default `stint`), `model` and
 `effort`. If not specified, Webb3 chooses the ordinary defaults. Restart Scrawl
-after changing the connection. The endpoint must be an HTTPS origin; Scrawl
+after changing the connection. For a separate profile, set `SCRAWL_WEBB3_CONFIG` to another private configuration file. The endpoint must be an HTTPS origin; Scrawl
 will not follow redirects carrying a credential. The standard homelab service
 requires the same network access you use for Webb3. Replace an expired device
 key rather than copying your browser cookie.

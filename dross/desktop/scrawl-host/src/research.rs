@@ -35,12 +35,16 @@ fn default_endpoint() -> String { DEFAULT_ENDPOINT.into() }
 fn default_harness() -> String { "stint".into() }
 impl Connection {
     pub fn config_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|p| p.join("Scrawl").join("webb3.json"))
+        std::env::var_os("SCRAWL_WEBB3_CONFIG").filter(|v| !v.is_empty()).map(PathBuf::from)
+            .or_else(|| dirs::config_dir().map(|p| p.join("Scrawl").join("webb3.json")))
     }
     pub fn load() -> Result<Self, String> {
         // A private, device-specific Webb3 key (never an agent/machine token).
         let path = Self::config_path().ok_or("No per-user configuration folder")?;
-        let mut file = fs::File::open(&path).map_err(|_| format!("Set up Webb3 research in {}", path.display()))?;
+        Self::load_from(&path)
+    }
+    fn load_from(path: &std::path::Path) -> Result<Self, String> {
+        let mut file = fs::File::open(path).map_err(|_| format!("Set up Webb3 research in {}", path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
