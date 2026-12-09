@@ -4,6 +4,7 @@
 //! document in the user's Documents/Scrawl. Pictures, autosaves and the user's own words go in that folder, as on
 //! dross. The fonts and the word list are part of the program.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod research;
 use oscar_intl::Intl;
 use oscar_scrawl::{
     Failure, HEIGHT, MIN_HEIGHT, MIN_WIDTH, Scrawl, WIDTH, m,
