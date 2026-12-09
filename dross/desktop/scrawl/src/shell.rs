@@ -177,9 +177,39 @@ fn serve<B: Backend, F: Files>(
     any
 }
 
+/// What a program around the editor does besides editing: an updater, say. The loop calls [`Host::tick`] after serving
+/// each event and [`Host::event`] before the editor handles one, so a host can offer its own windows over the page and
+/// take their answers. Everything it does through the editor's own requests still goes through [`Files`].
+pub trait Host {
+    /// Called after every served event. Opens windows, answers what came back from whatever it started.
+    fn tick<B: Backend, F: Files>(&mut self, _app: &mut Scrawl, _ui: &mut Ui<B>, _files: &mut F) {}
+    /// Called with each event of the main window before the editor sees it. True if the host took the event.
+    fn event<B: Backend, F: Files>(&mut self, _app: &mut Scrawl, _ui: &mut Ui<B>, _files: &mut F, _event: &Event) -> bool { false }
+    /// The next time the host wants the loop up, as `Backend::now` counts it, so work a thread finished is looked at
+    /// without an event. The editor's own next deadline still wins if it comes first.
+    fn deadline(&self, _now: u64) -> u64 { u64::MAX }
+}
+
+/// A host that wants nothing beyond the editor.
+pub struct Plain;
+
+impl Host for Plain {}
+
 /// Opens `path` if there is one, else starts on an empty document, then runs Scrawl's windows until the user closes it:
 /// 0, or 1 if the window system went away.
 pub fn run<B: Backend, F: Files>(app: &mut Scrawl, ui: &mut Ui<B>, files: &mut F, messages: &Intl, path: Option<&str>) -> i32 {
+    run_with(app, ui, files, messages, path, &mut Plain)
+}
+
+/// [`run`], with a host around the editor: where a program adds what only it has, such as updates.
+pub fn run_with<B: Backend, F: Files, H: Host>(
+    app: &mut Scrawl,
+    ui: &mut Ui<B>,
+    files: &mut F,
+    messages: &Intl,
+    path: Option<&str>,
+    host: &mut H,
+) -> i32 {
     let mut endings = LineEndings::default();
     start(app, ui, files, &mut endings, messages, path);
     let mut tool: Option<Ui<B>> = None;
@@ -206,12 +236,17 @@ pub fn run<B: Backend, F: Files>(app: &mut Scrawl, ui: &mut Ui<B>, files: &mut F
         drop(open);
         match (from, &mut tool) {
             (1, Some(window)) => app.handle_tool(ui, window, event),
-            _ => retitle |= app.handle(ui, event),
+            _ => {
+                if !host.event(app, ui, files, &event) {
+                    retitle |= app.handle(ui, event);
+                }
+            }
         }
         if !app.tool_open() {
             tool = None;
         }
         let served = serve(app, ui, &mut tool, files, &mut endings, messages);
+        host.tick(app, ui, files);
         if retitle || served {
             retitle = false;
             let title = ui.intl().format(&app.title());
@@ -220,7 +255,7 @@ pub fn run<B: Backend, F: Files>(app: &mut Scrawl, ui: &mut Ui<B>, files: &mut F
         if app.closed {
             return 0;
         }
-        deadline = if served { ui.backend().now() } else { app.deadline() };
+        deadline = if served { ui.backend().now() } else { app.deadline().min(host.deadline(ui.backend().now())) };
     }
 }
 

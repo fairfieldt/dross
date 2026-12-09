@@ -20,6 +20,8 @@ use std::{
     process::ExitCode,
 };
 
+mod update;
+
 macro_rules! fonts {
     ($($name:literal),* $(,)?) => {
         &[$(include_bytes!(concat!("../../fonts/", $name))),*]
@@ -179,6 +181,10 @@ fn place() -> Result<(PathBuf, Option<String>), String> {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
+        println!("Scrawl {}", update::VERSION);
+        return ExitCode::SUCCESS;
+    }
     let (folder, document) = match place() {
         Ok(place) => place,
         Err(e) => {
@@ -225,8 +231,11 @@ fn main() -> ExitCode {
     };
     let mut app = Scrawl::build(&mut ui, Dictionary::new(WORDS));
     let _ = ui.set_resizable(MIN_WIDTH.min(WIDTH), MIN_HEIGHT.min(HEIGHT));
+    // The window is up, so a version that an update started is one that works: the one before it can go.
+    update::Updater::tidy_after_update();
     let mut files = Folder(folder);
-    match shell::run(&mut app, &mut ui, &mut files, &messages, document.as_deref()) {
+    let mut updater = update::Updater::new();
+    match shell::run_with(&mut app, &mut ui, &mut files, &messages, document.as_deref(), &mut updater) {
         0 => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,
     }
