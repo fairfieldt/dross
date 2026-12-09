@@ -145,6 +145,7 @@ pub enum Request {
     SaveWords(String),
     /// Reads the notes saved beside a document, for [`Scrawl::notes_read`].
     ReadNotes(String),
+    ResearchContext { path: Option<String>, sign_in: bool },
     /// Writes the notes saved beside a document.
     SaveNotes {
         path: String,
@@ -235,6 +236,11 @@ enum PictureState {
 struct Notes {
     /// What the driver was configured with, less anything secret.
     config: Option<research::Config>,
+    managed: bool,
+    context_pending: bool,
+    needs_sign_in: bool,
+    targets: Vec<research::Config>,
+    context_error: Option<String>,
     /// Where the driver says its configuration file is, if it knows better than Scrawl does.
     hint: Option<String>,
     open: bool,
@@ -256,6 +262,11 @@ impl Default for Notes {
     fn default() -> Self {
         Self {
             config: None,
+            managed: false,
+            context_pending: false,
+            needs_sign_in: false,
+            targets: Vec::new(),
+            context_error: None,
             hint: None,
             open: false,
             list: Vec::new(),
@@ -359,6 +370,8 @@ pub struct Scrawl {
     notes_hint: Id<Label>,
     notes_brief: Id<TextArea>,
     notes_send: Id<Button>,
+    notes_target: Id<Select>,
+    notes_buttons: Id<Row>,
     notes_scroll: Id<Scroll>,
     notes_list: Id<List>,
     notes_apply: Id<Button>,
@@ -563,12 +576,12 @@ impl Scrawl {
 
         let notes_panel = ui.add(research_split, Column::new().padding(6).gap(4));
         let notes_head = ui.add(notes_panel, Row::new().gap(4).align(Align::Center));
-        let notes_title = ui.add(notes_head, Label::new(m::notes_title()));
+        let notes_title = ui.add(notes_head, Label::plain("").truncate(Truncate::End));
         ui.set_flex(notes_title, 1);
         let notes_send = ui.add(notes_head, Button::new(m::notes_research()));
-        let notes_status = ui.add(notes_panel, Label::plain(""));
-        let notes_hint = ui.add(notes_panel, Label::plain(""));
-        ui.add(notes_panel, Label::new(m::notes_brief()));
+        let notes_target = ui.add(notes_panel, Select::new(m::notes_target(), Vec::new()).placeholder(m::notes_target()));
+        let notes_status = ui.add(notes_panel, Label::plain("").truncate(Truncate::End));
+        let notes_hint = notes_title;
         let notes_brief = ui.add(
             notes_panel,
             TextArea::field()
@@ -656,6 +669,8 @@ impl Scrawl {
             notes_hint,
             notes_brief,
             notes_send,
+            notes_target,
+            notes_buttons,
             notes_scroll,
             notes_list,
             notes_apply,
@@ -692,7 +707,7 @@ impl Scrawl {
             NoteState::Waiting => self.notes.poll_at.unwrap_or(u64::MAX),
             _ => u64::MAX,
         };
-        autosave.min(research)
+        autosave.min(research).min(if self.notes.context_pending { self.notes.poll_at.unwrap_or(u64::MAX) } else { u64::MAX })
     }
     /// How many words the document has.
     pub fn word_count(&self) -> usize {
@@ -1156,7 +1171,8 @@ impl Scrawl {
         {
             self.notes.state = NoteState::Stale;
             let status = self.notes_message(ui);
-            ui.update(self.notes_status, |label, _| label.set_plain(status));
+            ui.set_visible(self.notes_status, !status.is_empty());
+            ui.update(self.notes_status, |label, _| { label.set_plain(status.clone()); label.set_tooltip(status); });
         }
     }
     fn show_after_edit<B: Backend>(&mut self, ui: &mut Ui<B>) {
@@ -1374,6 +1390,7 @@ impl Scrawl {
         if shown { self.size_research(ui); }
         ui.update(self.research_split, |split, _| split.show_lower(shown));
         if shown {
+            if self.notes.managed && self.notes.config.is_none() && !self.notes.context_pending && self.notes.targets.is_empty() { self.request_context(ui, false); }
             self.sync_notes(ui);
         } else {
             ui.focus(self.page);
@@ -1451,8 +1468,19 @@ impl Scrawl {
                 list.select_key(selected);
             }
         });
-        ui.update(self.notes_status, |label, _| label.set_plain(status));
-        ui.update(self.notes_hint, |label, _| label.set_plain(hint));
+        ui.set_visible(self.notes_status, !status.is_empty());
+        ui.update(self.notes_status, |label, _| { label.set_plain(status.clone()); label.set_tooltip(status); });
+        let target_tip = self.notes.config.as_ref().map(|c| format!("Research this draft in {}", c.project)).or_else(|| self.notes.hint.clone()).unwrap_or_else(|| ui.intl().format(&m::notes_setup_hint()));
+        ui.update(self.notes_hint, |label, _| { label.set_plain(hint); label.set_tooltip(target_tip); });
+        ui.set_visible(self.notes_brief, self.notes.config.is_some());
+        ui.set_visible(self.notes_target, self.notes.managed && !self.notes.targets.is_empty() && (self.notes.targets.len() > 1 || self.notes.config.is_none()));
+        let targets = self.notes.targets.iter().map(|target| target.label.clone()).collect();
+        let chosen = self.notes.targets.iter().position(|candidate| Some(candidate) == self.notes.config.as_ref());
+        ui.update(self.notes_target, |field, _| { field.set_options(targets); field.set_chosen(chosen); });
+        ui.set_enabled(self.notes_send, !self.notes.context_pending && (self.notes.config.is_some() || self.notes.managed && self.notes.targets.is_empty()) && !matches!(self.notes.state, NoteState::Waiting));
+        ui.update(self.notes_send, |button, _| button.set_message(if self.notes.context_pending { m::notes_connecting() } else if self.notes.managed && self.notes.config.is_none() && self.notes.needs_sign_in { m::notes_sign_in() } else if self.notes.managed && self.notes.config.is_none() && self.notes.targets.is_empty() { m::notes_retry() } else if matches!(self.notes.state, NoteState::Waiting) { m::notes_waiting() } else { m::notes_research() }));
+        ui.set_visible(self.notes_buttons, !self.notes.list.is_empty() || self.notes.link.is_some());
+        ui.set_enabled(self.notes_target, !matches!(self.notes.state, NoteState::Waiting));
         ui.set_enabled(self.notes_apply, applicable);
         ui.set_enabled(self.notes_dismiss, self.notes.selected.is_some());
         ui.set_enabled(self.notes_copy_sources, !self.source_links().is_empty());
@@ -1460,6 +1488,9 @@ impl Scrawl {
     }
     /// What the panel says about where the notes are.
     fn notes_message<B: Backend>(&self, ui: &Ui<B>) -> String {
+        if self.notes.context_pending { return String::new(); }
+        if let Some(why) = &self.notes.context_error { return why.clone(); }
+        if self.notes.managed && self.notes.config.is_none() && (self.notes.needs_sign_in || !self.notes.targets.is_empty()) { return String::new(); }
         if let NoteState::Failed(why) = &self.notes.state {
             return ui.intl().format(&m::notes_failed(why.as_str()));
         }
@@ -1467,16 +1498,16 @@ impl Scrawl {
             return ui.intl().format(&m::notes_not_set_up());
         }
         match self.notes.state {
-            NoteState::Waiting => ui.intl().format(&m::notes_waiting()),
+            NoteState::Waiting => String::new(),
             NoteState::Stale => ui.intl().format(&m::notes_stale()),
-            NoteState::Idle => ui.intl().format(&m::notes_idle()),
+            NoteState::Idle => String::new(),
             NoteState::Ready => {
                 if self.notes.digest != Some(research::digest(self.model.source())) {
                     ui.intl().format(&m::notes_stale())
                 } else if self.notes.list.is_empty() {
                     ui.intl().format(&m::notes_empty())
                 } else {
-                    ui.intl().format(&m::notes_ready())
+                    String::new()
                 }
             }
             NoteState::Failed(_) => String::new(),
@@ -1485,11 +1516,14 @@ impl Scrawl {
     /// Where the driver says its configuration is, while it has none.
     fn notes_hint<B: Backend>(&self, ui: &Ui<B>) -> String {
         if let Some(config) = &self.notes.config {
-            return ui.intl().format(&m::notes_destination(config.machine.as_str(), config.project.as_str()));
+            if !config.label.is_empty() { return config.label.clone(); }
+            let project = config.project.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("Project");
+            let machine = config.machine.as_str();
+            let uuid = machine.len() == 36 && machine.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+            return if uuid { format!("{} · Webb3", project) } else { format!("{} · {}", project, machine) };
         }
         match &self.notes.hint {
-            Some(hint) => hint.clone(),
-            None => ui.intl().format(&m::notes_setup_hint()),
+            Some(_) | None => ui.intl().format(&m::notes_title()),
         }
     }
     /// Copy the selected note's sources, or all sources when no note is selected, along with the task URL.
@@ -1523,6 +1557,7 @@ impl Scrawl {
             return;
         }
         if self.notes.config.is_none() {
+            if self.notes.managed { self.request_context(ui, self.notes.needs_sign_in); return; }
             self.notes.state = NoteState::Idle;
             self.sync_notes(ui);
             return;
@@ -1548,6 +1583,7 @@ impl Scrawl {
             digest,
             path: self.path.clone(),
             brief,
+            target: self.notes.config.clone(),
         });
         self.notes.state = NoteState::Waiting;
         self.notes.poll_at = Some(ui.backend().now().saturating_add(RESEARCH_POLL));
@@ -1593,6 +1629,7 @@ impl Scrawl {
     pub fn research_failed<B: Backend>(&mut self, ui: &mut Ui<B>, why: &str) {
         self.notes.poll_at = None;
         self.notes.state = NoteState::Failed(String::from(why));
+        if self.notes.managed && why.contains("sign-in expired") { self.notes.config = None; self.notes.targets.clear(); self.notes.needs_sign_in = true; }
         self.sync_notes(ui);
     }
     /// The notes saved beside a document, if what was read is still the document open.
@@ -1716,6 +1753,32 @@ impl Scrawl {
         }
     }
     /// What the driver was configured with. The key itself stays with the driver: Scrawl never sees or keeps it.
+    pub fn manage_research_context(&mut self) { self.notes.managed = true; }
+    fn request_context<B: Backend>(&mut self, ui: &mut Ui<B>, sign_in: bool) {
+        if self.notes.context_pending { return; }
+        self.notes.context_pending = true;
+        self.notes.context_error = None;
+        self.notes.poll_at = Some(ui.backend().now().saturating_add(RESEARCH_POLL));
+        self.requests.push(Request::ResearchContext { path: self.path.clone(), sign_in });
+        self.sync_notes(ui);
+    }
+    pub fn research_context_waiting(&self) -> bool { self.notes.context_pending }
+    pub fn research_context_ready<B: Backend>(&mut self, ui: &mut Ui<B>, path: Option<String>, answer: research::Context) {
+        if self.path != path || !self.notes.context_pending { return; }
+        self.notes.context_pending = false;
+        self.notes.poll_at = None;
+        match answer {
+            research::Context::SignIn => self.notes.needs_sign_in = true,
+            research::Context::Targets { choices: targets, automatic } => {
+                self.notes.needs_sign_in = false;
+                self.notes.config = if automatic && targets.len() == 1 { targets.first().cloned() } else { None };
+                self.notes.targets = targets;
+                if let Some(config) = &self.notes.config { let brief = config.brief.clone(); if ui.get(self.notes_brief).is_some_and(|field| field.text().is_empty()) { ui.update(self.notes_brief, |field, cx| field.set_text(cx, &brief)); } }
+            }
+            research::Context::Failed(why) => self.notes.context_error = Some(why),
+        }
+        self.sync_notes(ui);
+    }
     pub fn set_research_config<B: Backend>(
         &mut self,
         ui: &mut Ui<B>,
@@ -1906,6 +1969,7 @@ impl Scrawl {
                 self.drop_autosave();
                 self.path = None;
                 self.load(ui, "");
+                if self.notes.managed && self.notes.open { self.request_context(ui, false); }
                 self.say(ui, None);
                 ui.focus(self.page);
             }
@@ -1931,6 +1995,7 @@ impl Scrawl {
         self.notes.poll_at = None;
         self.notes.task = None;
         self.notes.link = None;
+        if self.notes.managed { self.notes.config = None; self.notes.targets.clear(); self.notes.context_error = None; self.notes.context_pending = false; self.notes.needs_sign_in = false; }
     }
     fn load<B: Backend>(&mut self, ui: &mut Ui<B>, text: &str) {
         self.clear_notes();
@@ -1944,6 +2009,7 @@ impl Scrawl {
         let start = Place::default();
         ui.update(self.page, |page, _| page.set_selection(start, start));
         self.show_after_edit(ui);
+        if self.notes.managed { ui.update(self.notes_brief, |field, cx| field.set_text(cx, "")); self.sync_notes(ui); }
     }
     fn save(&mut self) {
         match self.path.clone() {
@@ -2162,6 +2228,7 @@ impl Scrawl {
                 self.sync_status(ui);
             }
             Event::ContextMenu { id, x, y, .. } if id == self.page => self.context_menu(ui, x, y),
+            Event::RowChosen(id, index) if id == self.notes_target => { self.notes.config = self.notes.targets.get(index).cloned(); self.sync_notes(ui); }
             Event::RowChosen(id, index) if id == self.notes_list || id == self.page || id == self.pane => self.note_chosen(ui, index),
             Event::RowChosen(id, index) => self.chose(ui, id, index),
             Event::Activated(id) => {
@@ -2196,6 +2263,7 @@ impl Scrawl {
             }
             Event::Timeout => {
                 let now = ui.backend().now();
+                if self.notes.context_pending { self.notes.poll_at = Some(now.saturating_add(RESEARCH_POLL)); }
                 if self.autosave_at.is_some_and(|at| at <= now) {
                     self.autosave_at = None;
                     if self.changed {
@@ -2219,6 +2287,7 @@ impl Scrawl {
         self.pictures.clear();
         self.load(ui, text);
         self.requests.push(Request::ReadNotes(notes_path(path)));
+        if self.notes.managed && self.notes.open { self.request_context(ui, false); }
         self.say(ui, None);
         ui.focus(self.page);
         self.offer_restore(ui, autosave);
@@ -2255,6 +2324,7 @@ impl Scrawl {
     }
     /// The driver wrote a file.
     pub fn saved<B: Backend>(&mut self, ui: &mut Ui<B>, path: &str, text: &str) {
+        let context_changed = self.path.as_deref() != Some(path);
         let old_autosave = autosave_path(self.path.as_deref());
         self.path = Some(String::from(path));
         self.saved = String::from(text);
@@ -2263,6 +2333,7 @@ impl Scrawl {
         self.autosaved = false;
         self.requests.push(Request::DropAutosave(old_autosave));
         self.say(ui, Some(m::saved(path)));
+        if context_changed && self.notes.managed { self.notes.config = None; self.notes.targets.clear(); self.notes.context_pending = false; if self.notes.open { self.request_context(ui, false); } }
     }
     fn why(failure: &Failure, intl: &oscar_intl::Intl) -> String {
         match failure {

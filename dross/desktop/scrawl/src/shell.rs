@@ -28,6 +28,8 @@ pub trait Files {
         Err(String::from("Research isn't available in this program."))
     }
     /// The reply to the last [`Files::research_start`], if it's ready. `None` while the backend is still working.
+    fn research_context(&mut self, _path: Option<String>, _sign_in: bool) {}
+    fn context_poll(&mut self) -> Option<(Option<String>, research::Context)> { None }
     fn research_poll(&mut self) -> Option<Result<research::Reply, String>> {
         None
     }
@@ -181,6 +183,7 @@ fn serve<B: Backend, F: Files>(
                     files.log(&format!("own words: {error:?}"));
                 }
             }
+            Request::ResearchContext { path, sign_in } => files.research_context(path, sign_in),
             Request::ReadNotes(path) => {
                 let text = read_text(files, &path);
                 app.notes_read(ui, &path, text);
@@ -241,6 +244,7 @@ pub fn run_with<B: Backend, F: Files, H: Host>(
     // Requests served may have changed something to answer at once.
     let mut deadline = ui.backend().now();
     loop {
+        if app.research_context_waiting() && let Some((path, answer)) = files.context_poll() { app.research_context_ready(ui, path, answer); }
         if app.research_waiting()
             && let Some(answered) = files.research_poll()
         {

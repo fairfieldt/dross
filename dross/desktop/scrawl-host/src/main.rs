@@ -164,6 +164,8 @@ impl Files for Folder {
     fn research_start(&mut self, ask: oscar_scrawl::research::Ask) -> Result<(), String> {
         self.1.start(ask)
     }
+    fn research_context(&mut self, path: Option<String>, sign_in: bool) { let folder = path.as_deref().and_then(|p| self.at(p).ok()).and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| self.0.clone()); self.1.request_context(folder, path, sign_in); }
+    fn context_poll(&mut self) -> Option<(Option<String>, oscar_scrawl::research::Context)> { self.1.context_poll() }
     fn research_poll(&mut self) -> Option<Result<oscar_scrawl::research::Reply, String>> {
         self.1.poll()
     }
@@ -241,10 +243,7 @@ fn main() -> ExitCode {
     // The window is up, so a version that an update started is one that works.
     update::Updater::tidy_after_update();
     let worker = research::Worker::new();
-    match worker.config() {
-        Ok(config) => app.set_research_config(&mut ui, Some(config)),
-        Err(why) => app.set_research_hint(&mut ui, &why),
-    }
+    app.manage_research_context();
     let mut files = Folder(folder, worker);
     let mut updater = update::Updater::new();
     match shell::run_with(&mut app, &mut ui, &mut files, &messages, document.as_deref(), &mut updater) {

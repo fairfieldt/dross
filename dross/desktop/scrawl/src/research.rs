@@ -127,6 +127,7 @@ pub struct Ask {
     pub path: Option<String>,
     /// What the draft is for, in the user's words, so that facts are researched for this piece.
     pub brief: String,
+    pub target: Option<Config>,
 }
 
 /// What the backend found.
@@ -145,6 +146,8 @@ pub struct Reply {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub endpoint: String,
+    /// Human-readable project and machine, never internal IDs.
+    pub label: String,
     pub machine: String,
     /// The folder on that machine.
     pub project: String,
@@ -153,6 +156,14 @@ pub struct Config {
     pub harness: String,
     pub model: String,
     pub effort: String,
+}
+
+/// Result of finding a research destination for the current document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Context {
+    SignIn,
+    Targets { choices: Vec<Config>, automatic: bool },
+    Failed(String),
 }
 
 /// FNV-1a, 64 bits: a document's fingerprint, for telling one snapshot from another. Not a security hash.

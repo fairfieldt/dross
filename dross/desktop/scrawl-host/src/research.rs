@@ -40,6 +40,7 @@ impl Connection {
     }
     pub fn load() -> Result<Self, String> {
         // A private, device-specific Webb3 key (never an agent/machine token).
+        if let Some(path) = dirs::config_dir().map(|p| p.join("Scrawl").join("session.json")) && path.is_file() { return Self::load_from(&path); }
         let path = Self::config_path().ok_or("No per-user configuration folder")?;
         Self::load_from(&path)
     }
@@ -66,7 +67,7 @@ impl Connection {
         if self.device_key.len() != 64 || !self.device_key.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err("Invalid Webb3 device key".into());
         }
-        if self.machine.trim().is_empty() || self.project.trim().is_empty() || self.harness.trim().is_empty() {
+        if self.harness.trim().is_empty() {
             return Err("Choose a Webb3 machine, project folder and harness".into());
         }
         Ok(url)
@@ -304,19 +305,142 @@ fn collect_notes(api: &Api, task: &str, document: &str) -> Result<ResultNotes, S
 }
 
 /// The host's one in-flight review. The credentials remain on this side of the application boundary.
+fn save_session(settings: &Connection) -> Result<(), String> {
+    let path = dirs::config_dir().ok_or("No settings folder")?.join("Scrawl").join("session.json");
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent).map_err(|_| "Couldn't save sign-in")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|_| "Couldn't save sign-in")?;
+    use std::io::Write;
+    write!(tmp, "{}", json!({"endpoint":settings.endpoint,"device_key":settings.device_key,"machine":"","project":""})).map_err(|_| "Couldn't save sign-in")?;
+    tmp.as_file().sync_all().map_err(|_| "Couldn't save sign-in")?;
+    tmp.persist(path).map_err(|_| "Couldn't save sign-in")?;
+    Ok(())
+}
+
+fn sign_in() -> Result<Connection, String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(|_| "Couldn't start sign-in")?;
+    listener.set_nonblocking(true).map_err(|_| "Couldn't start sign-in")?;
+    let port = listener.local_addr().map_err(|_| "Couldn't start sign-in")?.port();
+    let verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let state = Uuid::new_v4().simple().to_string();
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let mut url = Url::parse(DEFAULT_ENDPOINT).unwrap().join("/auth/app").unwrap();
+    url.query_pairs_mut().append_pair("state", &state).append_pair("code_challenge", &challenge).append_pair("code_challenge_method", "S256").append_pair("loopback_port", &port.to_string());
+    #[cfg(target_os="macos")]
+    let launched = std::process::Command::new("open").arg(url.as_str()).spawn();
+    #[cfg(windows)]
+    let launched = std::process::Command::new("rundll32.exe").arg("url.dll,FileProtocolHandler").arg(url.as_str()).spawn();
+    #[cfg(not(any(target_os="macos",windows)))]
+    let launched = std::process::Command::new("xdg-open").arg(url.as_str()).spawn();
+    launched.map_err(|_| "Couldn't open your browser")?;
+    let start = Instant::now();
+    let code = loop {
+        if start.elapsed() > Duration::from_secs(15 * 60) { return Err("Sign-in timed out. Try again.".into()); }
+        let (mut stream, _) = match listener.accept() { Ok(v) => v, Err(e) if e.kind()==std::io::ErrorKind::WouldBlock => { thread::sleep(Duration::from_millis(100)); continue; }, Err(_) => return Err("Sign-in connection stopped".into()) };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut line = String::new();
+        if BufReader::new((&mut stream).take(8192)).read_line(&mut line).is_err() { continue; }
+        let mut parts = line.split_whitespace();
+        if parts.next()!=Some("GET") { continue; }
+        let Some(path) = parts.next() else { continue; };
+        if !path.starts_with("/scrawl/callback?") { continue; }
+        let Ok(callback) = Url::parse(&format!("http://127.0.0.1:{port}{path}")) else { continue; };
+        let fields: Vec<_> = callback.query_pairs().collect();
+        let states: Vec<_> = fields.iter().filter(|(k,_)| k=="state").collect();
+        if states.len()!=1 || states[0].1 != state { continue; }
+        let codes: Vec<_> = fields.iter().filter(|(k,_)| k=="code").collect();
+        if fields.iter().any(|(k,_)| k=="error") { let _=stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nSign-in cancelled. Return to Scrawl."); return Err("Sign-in cancelled".into()); }
+        if codes.len()!=1 || codes[0].1.is_empty() { continue; }
+        let _=stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nReturn to Scrawl to finish signing in.");
+        break codes[0].1.to_string();
+    };
+    let client=Client::builder().redirect(Policy::none()).timeout(Duration::from_secs(30)).build().map_err(|_| "Couldn't connect")?;
+    let response=client.post(format!("{DEFAULT_ENDPOINT}/auth/app/token")).json(&json!({"code":code,"code_verifier":verifier})).send().map_err(|_| "Couldn't finish sign-in")?;
+    if !response.status().is_success() { return Err("Sign-in expired. Try again.".into()); }
+    let value: Value=response.json().map_err(|_| "Couldn't finish sign-in")?;
+    let settings=Connection{endpoint:DEFAULT_ENDPOINT.into(),device_key:value["token"].as_str().ok_or("Couldn't finish sign-in")?.into(),machine:String::new(),project:String::new(),harness:default_harness(),model:None,effort:None,brief:String::new()};
+    settings.validate()?;
+    save_session(&settings)?;
+    Ok(settings)
+}
+
+fn repo_key(raw: &str) -> Option<String> {
+    let raw=raw.trim().trim_end_matches('/').trim_end_matches(".git");
+    let normalized=if raw.contains("://") { let url=Url::parse(raw).ok()?; format!("{}{}",url.host_str()?,url.path()) } else { let (host,path)=raw.split_once(':')?; format!("{}/{}",host.rsplit('@').next()?,path.trim_start_matches('/')) };
+    Some(normalized.to_ascii_lowercase())
+}
+fn local_repo(folder: &std::path::Path) -> Option<String> {
+    let out=std::process::Command::new("git").args(["-C"]).arg(folder).args(["remote","get-url","origin"]).output().ok()?;
+    if !out.status.success() { return None; }
+    repo_key(std::str::from_utf8(&out.stdout).ok()?)
+}
+fn targets(settings: &Connection, folder: &std::path::Path) -> Result<(Vec<oscar_scrawl::research::Config>, bool), String> {
+    let api=Api::new(settings)?;
+    let machines=api.get(api.url(&["api","machines"]))?;
+    let projects=api.get(api.url(&["api","projects"]))?;
+    let local=local_repo(folder);
+    select_targets(settings, local.as_deref(), &machines, &projects)
+}
+fn select_targets(settings: &Connection, local: Option<&str>, machines: &Value, projects: &Value) -> Result<(Vec<oscar_scrawl::research::Config>, bool), String> {
+    let mut all=Vec::new();
+    let mut matching=Vec::new();
+    for project in projects["projects"].as_array().ok_or("Couldn't read projects")? {
+        let Some(name)=project["name"].as_str() else { continue; };
+        let matched=local.is_some_and(|key| project["repository"].as_str().and_then(repo_key).as_deref()==Some(key) || project["mirrors"].as_array().is_some_and(|mirrors| mirrors.iter().any(|v| v.as_str().and_then(repo_key).as_deref()==Some(key))));
+        for f in project["folders"].as_array().into_iter().flatten() {
+            let (Some(machine),Some(path))=(f["machine"].as_str(), f["folder"].as_str()) else { continue; };
+            let Some(m)=machines["machines"].as_array().into_iter().flatten().find(|m| m["id"].as_str()==Some(machine) && m["connected"].as_bool()==Some(true) && m["vm"].is_null() && (m["harnesses"].is_null() || m["harnesses"].get(&settings.harness).is_some())) else { continue; };
+            let machine_name=m["label"].as_str().or_else(||m["name"].as_str()).unwrap_or("Computer");
+            let target=oscar_scrawl::research::Config {endpoint:settings.endpoint.clone(),label:format!("{name} · {machine_name}"),machine:machine.into(),project:path.into(),brief:settings.brief.clone(),harness:settings.harness.clone(),model:settings.model.clone().unwrap_or_default(),effort:settings.effort.clone().unwrap_or_default()};
+            if matched { matching.push(target.clone()); }
+            all.push(target);
+        }
+    }
+    let (mut choices, automatic) = if !matching.is_empty() { (matching, true) } else { (all, false) };
+    choices.sort_by(|a,b| (&a.label, &a.project).cmp(&(&b.label,&b.project)));
+    choices.dedup_by(|a,b| a.machine == b.machine && a.project == b.project);
+    let labels: Vec<_> = choices.iter().map(|c| c.label.clone()).collect();
+    for c in &mut choices {
+        if labels.iter().filter(|l| **l == c.label).count() > 1 {
+            let leaf = c.project.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+            c.label = format!("{} ({})",c.label,leaf);
+        }
+    }
+    Ok((choices, automatic))
+}
+
+
 pub struct Worker {
     connection: Result<Connection, String>,
     answer: Option<std::sync::mpsc::Receiver<Result<oscar_scrawl::research::Reply, String>>>,
+    context: Option<std::sync::mpsc::Receiver<(Option<String>, Option<Connection>, oscar_scrawl::research::Context)>>,
 }
 impl Worker {
-    pub fn new() -> Self { Self { connection: Connection::load(), answer: None } }
-    pub fn config(&self) -> Result<oscar_scrawl::research::Config, String> {
-        let c = self.connection.as_ref().map_err(Clone::clone)?;
-        Ok(oscar_scrawl::research::Config {
-            endpoint: c.endpoint.clone(), machine: c.machine.clone(), project: c.project.clone(),
-            brief: c.brief.clone(), harness: c.harness.clone(), model: c.model.clone().unwrap_or_default(),
-            effort: c.effort.clone().unwrap_or_default(),
-        })
+    pub fn new() -> Self { Self { connection: Connection::load(), answer: None, context: None } }
+    pub fn request_context(&mut self, folder: PathBuf, path: Option<String>, connect: bool) {
+        let settings=Connection::load().or_else(|_| self.connection.clone());
+        let (tx,rx)=std::sync::mpsc::channel();
+        self.context=Some(rx);
+        thread::spawn(move || {
+            use oscar_scrawl::research::Context;
+            let connection=if connect { sign_in() } else { settings };
+            let result=match &connection {
+                Ok(c)=>match targets(c,&folder) { Ok((t, _)) if t.is_empty()=>Context::Failed("No available research projects".into()), Ok((choices, automatic))=>Context::Targets { choices, automatic }, Err(e) if e.contains("sign-in expired")=>Context::SignIn, Err(e)=>Context::Failed(e) },
+                Err(e) if connect=>Context::Failed(e.clone()), Err(_)=>Context::SignIn,
+            };
+            let _=tx.send((path,connection.ok(),result));
+        });
+    }
+    pub fn context_poll(&mut self)->Option<(Option<String>,oscar_scrawl::research::Context)> {
+        let (path,settings,answer)=match self.context.as_ref()?.try_recv() { Ok(result)=>result, Err(std::sync::mpsc::TryRecvError::Empty)=>return None, Err(std::sync::mpsc::TryRecvError::Disconnected)=>{ self.context=None; return None; } };
+        self.context=None;
+        if let Some(settings)=settings { self.connection=Ok(settings); }
+        Some((path,answer))
     }
     pub fn start(&mut self, ask: oscar_scrawl::research::Ask) -> Result<(), String> {
         if let Some(rx) = &self.answer {
@@ -327,7 +451,11 @@ impl Worker {
             }
         }
         self.answer = None;
-        let settings = self.connection.as_ref().map_err(Clone::clone)?.clone();
+        let mut settings = self.connection.as_ref().map_err(Clone::clone)?.clone();
+        let target = ask.target.as_ref().ok_or("Choose a project first")?;
+        settings.machine = target.machine.clone(); settings.project = target.project.clone(); settings.harness = target.harness.clone();
+        settings.model = (!target.model.is_empty()).then(|| target.model.clone());
+        settings.effort = (!target.effort.is_empty()).then(|| target.effort.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         thread::Builder::new().name("scrawl-webb3".into()).spawn(move || {
             let result = research(&settings, Snapshot { document: &ask.document, path: ask.path.as_deref(), brief: &ask.brief })
@@ -375,6 +503,21 @@ fn into_reply(digest: u64, result: ResultNotes) -> oscar_scrawl::research::Reply
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn matching_repository_uses_only_available_matching_folders() {
+        let c = Connection { endpoint: DEFAULT_ENDPOINT.into(), machine: String::new(), project: String::new(), harness: default_harness(), model: None, effort: None, brief: String::new(), device_key: "0".repeat(64) };
+        let machines = json!({"machines":[{"id":"a","name":"Pinkerton","connected":true,"harnesses":{"stint":"1"}}, {"id":"b","name":"Offline","connected":false}]});
+        let projects = json!({"projects":[{"name":"Trashcan","repository":"https://git.tdf.sh/fairfieldt/trashcan.git","mirrors":["https://github.com/fairfieldt/trashcan"],"folders":[{"machine":"a","folder":"/dev/trashcan"},{"machine":"b","folder":"/offline/trashcan"}]},{"name":"Other","repository":"https://github.com/fairfieldt/other","folders":[{"machine":"a","folder":"/dev/other"}]}]});
+        let key = repo_key("git@github.com:Fairfieldt/Trashcan.git").unwrap();
+        let (choices, automatic) = select_targets(&c, Some(&key), &machines, &projects).unwrap();
+        assert!(automatic);
+        assert_eq!(choices.len(),1);
+        assert_eq!(choices[0].label,"Trashcan · Pinkerton");
+        assert_eq!(choices[0].project,"/dev/trashcan");
+        let (choices, automatic) = select_targets(&c, None, &machines, &projects).unwrap();
+        assert!(!automatic);
+        assert_eq!(choices.len(),2);
+    }
     #[test]
     fn only_marked_final_agent_answer_and_sourced_insertions() {
         let note = r#"SCRAWL_NOTES_V1

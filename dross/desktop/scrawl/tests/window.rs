@@ -182,6 +182,7 @@ impl World {
                 let text = self.disk.get(&path).cloned().map(|bytes| String::from_utf8(bytes).unwrap());
                 self.app.notes_read(&mut self.ui, &path, text);
             }
+            Request::ResearchContext { .. } => {},
             Request::SaveNotes { path, text } => {
                 self.disk.insert(path, text.into_bytes());
             }
@@ -2346,6 +2347,7 @@ fn the_paragraph_after_closing_code_is_only_written_when_typed_in() {
 fn research_config() -> research::Config {
     research::Config {
         endpoint: String::from("https://webb3.tdf.sh"),
+        label: String::new(),
         machine: String::from("pinkerton"),
         project: String::from("/Users/me/dev/dross"),
         brief: String::from("A post about the trashcan repo"),
@@ -2509,7 +2511,7 @@ fn research_shows_notes_without_changing_the_prose_and_applies_only_the_chosen_o
     assert_eq!(world.app.text(), text);
     assert_eq!(world.app.notes_for_tests().len(), 2);
     assert!(
-        world.ui.summary().contains("Notes for this draft"),
+        world.ui.summary().contains("dross · pinkerton"),
         "{}",
         world.ui.summary()
     );
@@ -2736,8 +2738,7 @@ fn without_configuration_the_panel_says_where_it_goes() {
     show_notes(&mut world);
     let summary = world.ui.summary();
     assert!(summary.contains("Research isn't set up"), "{summary}");
-    assert!(summary.contains("webb3.json"), "{summary}");
-    assert!(summary.contains("device_key"), "{summary}");
+    assert!(!summary.contains("webb3.json"), "{summary}");
     // Research asks the driver for nothing when there is no backend.
     world.click_named(Role::Button, "Research");
     world.settle();
@@ -2772,4 +2773,31 @@ fn review_cards_follow_wrapped_passages_and_do_not_overlap() {
     assert_eq!(world.app.text(), text.replace("The second passage is here.", "The second passage is clear."));
     world.shortcut('z');
     assert_eq!(world.app.text(), text);
+}
+
+#[test]
+fn managed_research_asks_for_sign_in_and_never_sends_before_project_choice() {
+    let mut world = World::new();
+    world.app.manage_research_context();
+    world.open("draft.md", "# Draft\n\nA passage.");
+    show_notes(&mut world);
+    assert!(world.app.research_context_waiting());
+    world.app.research_context_ready(&mut world.ui, Some("draft.md".into()), research::Context::SignIn);
+    world.settle();
+    assert!(world.ui.find(Role::Button, "Sign in").is_some());
+    assert!(!world.ui.summary().contains("webb3.json"));
+    world.click_named(Role::Button, "Sign in");
+    assert!(world.app.research_context_waiting());
+    let mut target = research_config();
+    target.label = "Trashcan · Pinkerton".into();
+    target.machine = "01a14193-61a9-7244-b962-3d433cb8e81c".into();
+    world.app.research_context_ready(&mut world.ui, Some("draft.md".into()), research::Context::Targets { choices: vec![target.clone()], automatic: false });
+    world.settle();
+    assert!(world.ui.find(Role::Select, "Choose project").is_some());
+    assert!(world.app.take_research().is_none());
+    world.app.research_context_ready(&mut world.ui, Some("other.md".into()), research::Context::Targets { choices: vec![target.clone()], automatic: true });
+    assert!(world.app.take_research().is_none());
+    assert!(!world.ui.summary().contains(&target.machine));
+    assert!(!world.ui.summary().contains(&target.project));
+    world.screenshot("research-choose-project");
 }

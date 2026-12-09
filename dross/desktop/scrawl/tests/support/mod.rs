@@ -201,6 +201,7 @@ impl World {
                 let text = self.disk.get(&path).cloned().map(|bytes| String::from_utf8(bytes).unwrap());
                 self.app.notes_read(&mut self.ui, &path, text);
             }
+            Request::ResearchContext { .. } => {},
             Request::SaveNotes { path, text } => {
                 self.disk.insert(path, text.into_bytes());
             }
