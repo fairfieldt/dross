@@ -317,6 +317,23 @@ fn save_session(settings: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Open the user's registered browser, reporting a missing association instead of waiting forever.
+#[cfg(windows)]
+fn open_browser(url: &Url) -> Result<(), String> {
+    #[link(name = "shell32")]
+    unsafe extern "system" { fn ShellExecuteW(window: isize, verb: *const u16, file: *const u16, args: *const u16, directory: *const u16, show: i32) -> isize; }
+    let file: Vec<u16> = url.as_str().encode_utf16().chain(Some(0)).collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+    let result = unsafe { ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+    if result > 32 { Ok(()) } else { Err("Couldn't open your browser. Choose a default browser and try again.".into()) }
+}
+#[cfg(not(windows))]
+fn open_browser(url: &Url) -> Result<(), String> {
+    let command = if cfg!(target_os="macos") { "open" } else { "xdg-open" };
+    let status = std::process::Command::new(command).arg(url.as_str()).status().map_err(|_| "Couldn't open your browser")?;
+    if status.success() { Ok(()) } else { Err("Couldn't open your browser".into()) }
+}
+
 fn sign_in() -> Result<Connection, String> {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
@@ -330,13 +347,7 @@ fn sign_in() -> Result<Connection, String> {
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let mut url = Url::parse(DEFAULT_ENDPOINT).unwrap().join("/auth/app").unwrap();
     url.query_pairs_mut().append_pair("state", &state).append_pair("code_challenge", &challenge).append_pair("code_challenge_method", "S256").append_pair("loopback_port", &port.to_string());
-    #[cfg(target_os="macos")]
-    let launched = std::process::Command::new("open").arg(url.as_str()).spawn();
-    #[cfg(windows)]
-    let launched = std::process::Command::new("rundll32.exe").arg("url.dll,FileProtocolHandler").arg(url.as_str()).spawn();
-    #[cfg(not(any(target_os="macos",windows)))]
-    let launched = std::process::Command::new("xdg-open").arg(url.as_str()).spawn();
-    launched.map_err(|_| "Couldn't open your browser")?;
+    open_browser(&url)?;
     let start = Instant::now();
     let code = loop {
         if start.elapsed() > Duration::from_secs(15 * 60) { return Err("Sign-in timed out. Try again.".into()); }
