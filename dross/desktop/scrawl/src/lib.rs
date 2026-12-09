@@ -72,7 +72,7 @@ const PANE_TEXT: u32 = 13;
 const NOTES_WIDTH: u32 = 250;
 const NOTES_FIRST: u32 = WIDTH - NOTES_WIDTH - 6;
 const NOTES_LEAST: u32 = 440;
-const NOTES_MOST: u32 = 1200;
+const NOTES_MOST: u32 = u32::MAX;
 /// How often the driver is asked whether research has finished, in nanoseconds.
 pub const RESEARCH_POLL: u64 = 100_000_000;
 
@@ -354,6 +354,7 @@ pub struct Scrawl {
     reveal: bool,
     /// The page and the Markdown pane, and the notes panel when it's shown.
     research_split: Id<Split>,
+    notes_width: Option<u32>,
     notes_status: Id<Label>,
     notes_hint: Id<Label>,
     notes_brief: Id<TextArea>,
@@ -648,6 +649,7 @@ impl Scrawl {
             words: 0,
             reveal: false,
             research_split,
+            notes_width: None,
             notes_status,
             notes_hint,
             notes_brief,
@@ -1349,9 +1351,18 @@ impl Scrawl {
         self.reveal_caret(ui);
         self.sync_status(ui);
     }
+    /// Keep the notes on the right at a useful width, independent of the window width. Once the user
+    /// has moved the divider, preserve that preferred width when the window resizes.
+    fn size_research<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let (width, _) = ui.logical_size();
+        let preferred = self.notes_width.unwrap_or_else(|| NOTES_WIDTH.max((width / 4).min(420)));
+        let first = width.saturating_sub(preferred + 6);
+        ui.update(self.research_split, |split, _| split.set_position(first));
+    }
     /// Shows or hides the notes panel. The page and the Markdown pane keep their editing behavior either way.
     fn show_research<B: Backend>(&mut self, ui: &mut Ui<B>, shown: bool) {
         self.notes.open = shown;
+        if shown { self.size_research(ui); }
         ui.update(self.research_split, |split, _| split.show_lower(shown));
         if shown {
             self.sync_notes(ui);
@@ -1359,6 +1370,7 @@ impl Scrawl {
             ui.focus(self.page);
         }
         let _ = ui.frame();
+        self.refresh(ui);
     }
     /// Brings the notes panel up to date with the notes and what they go with.
     fn sync_notes<B: Backend>(&mut self, ui: &mut Ui<B>) {
@@ -2043,6 +2055,14 @@ impl Scrawl {
             Event::Command(command) => self.command(ui, command),
             Event::Changed(id) if id == self.page => self.apply_page_edits(ui),
             Event::Changed(id) if id == self.pane => self.apply_pane_edits(ui),
+            Event::Changed(id) if id == self.research_split => {
+                let (width, _) = ui.logical_size();
+                if let Some(first) = ui.get(self.research_split).map(Split::position) {
+                    self.notes_width = Some(width.saturating_sub(first + 6));
+                }
+                let _ = ui.frame();
+                self.refresh(ui);
+            }
             Event::Changed(id) if id == self.ruler => {
                 if let Some((left, right)) = ui.get(self.ruler).map(Ruler::margins) {
                     let selection = self.page_selection(ui);
@@ -2089,6 +2109,7 @@ impl Scrawl {
                 key: Key::Escape, ..
             } if self.prompt.is_some() => self.back_to_document(ui),
             Event::Resized { .. } => {
+                if self.notes.open { self.size_research(ui); }
                 let _ = ui.frame();
                 self.refresh(ui);
             }
