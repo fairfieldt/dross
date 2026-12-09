@@ -172,6 +172,9 @@ impl App {
                     _ => {}
                 }
             }
+            if self.editor.take_research().is_some() {
+                self.editor.research_failed(&mut self.ui, "Webb3 research is available in desktop Scrawl; this browser editor does not send documents to a server.");
+            }
             retitle |= !empty;
             if retitle {
                 let title = self.ui.intl().format(&self.editor.title());
@@ -257,6 +260,7 @@ pub extern "C" fn init(w: u32, h: u32) {
         &mut ui,
         Dictionary::new(include_bytes!("../../scrawl/data/en-words.txt")),
     );
+    editor.set_research_hint(&mut ui, "Webb3 research is available in desktop Scrawl. This browser editor does not send your document to a server.");
     editor.started(&mut ui, None);
     let title = ui.intl().format(&editor.title());
     let _ = ui.set_title(&title);

@@ -71,7 +71,7 @@ fn system_cjk_fonts() -> Vec<PathBuf> {
 }
 
 /// The folder Scrawl works in, as an ordinary directory of the OS.
-struct Folder(PathBuf);
+struct Folder(PathBuf, research::Worker);
 
 impl Folder {
     fn at(&self, path: &str) -> Result<PathBuf, io::Error> {
@@ -159,6 +159,12 @@ impl Files for Folder {
     fn log(&self, line: &str) {
         eprintln!("{line}");
     }
+    fn research_start(&mut self, ask: oscar_scrawl::research::Ask) -> Result<(), String> {
+        self.1.start(ask)
+    }
+    fn research_poll(&mut self) -> Option<Result<oscar_scrawl::research::Reply, String>> {
+        self.1.poll()
+    }
 }
 
 /// The folder to work in and the document to open, from the command line.
@@ -226,7 +232,12 @@ fn main() -> ExitCode {
     };
     let mut app = Scrawl::build(&mut ui, Dictionary::new(WORDS));
     let _ = ui.set_resizable(MIN_WIDTH.min(WIDTH), MIN_HEIGHT.min(HEIGHT));
-    let mut files = Folder(folder);
+    let worker = research::Worker::new();
+    match worker.config() {
+        Ok(config) => app.set_research_config(&mut ui, Some(config)),
+        Err(why) => app.set_research_hint(&mut ui, &why),
+    }
+    let mut files = Folder(folder, worker);
     match shell::run(&mut app, &mut ui, &mut files, &messages, document.as_deref()) {
         0 => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,

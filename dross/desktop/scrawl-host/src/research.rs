@@ -303,6 +303,75 @@ fn collect_notes(api: &Api, task: &str, document: &str) -> Result<ResultNotes, S
     }
 }
 
+/// The host's one in-flight review. The credentials remain on this side of the application boundary.
+pub struct Worker {
+    connection: Result<Connection, String>,
+    answer: Option<std::sync::mpsc::Receiver<Result<oscar_scrawl::research::Reply, String>>>,
+}
+impl Worker {
+    pub fn new() -> Self { Self { connection: Connection::load(), answer: None } }
+    pub fn config(&self) -> Result<oscar_scrawl::research::Config, String> {
+        let c = self.connection.as_ref().map_err(Clone::clone)?;
+        Ok(oscar_scrawl::research::Config {
+            endpoint: c.endpoint.clone(), machine: c.machine.clone(), project: c.project.clone(),
+            brief: c.brief.clone(), harness: c.harness.clone(), model: c.model.clone().unwrap_or_default(),
+            effort: c.effort.clone().unwrap_or_default(),
+        })
+    }
+    pub fn start(&mut self, ask: oscar_scrawl::research::Ask) -> Result<(), String> {
+        if let Some(rx) = &self.answer {
+            // A previously abandoned document can have an outstanding review. Drain its completed
+            // answer, but do not start a second task while it is still running.
+            if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                return Err("A research task is still running in Webb3; wait for it to finish".into());
+            }
+        }
+        self.answer = None;
+        let settings = self.connection.as_ref().map_err(Clone::clone)?.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::Builder::new().name("scrawl-webb3".into()).spawn(move || {
+            let result = research(&settings, Snapshot { document: &ask.document, path: ask.path.as_deref(), brief: &ask.brief })
+                .map(|notes| into_reply(ask.digest, notes));
+            let _ = tx.send(result);
+        }).map_err(|_| "Could not start research worker")?;
+        self.answer = Some(rx);
+        Ok(())
+    }
+    pub fn poll(&mut self) -> Option<Result<oscar_scrawl::research::Reply, String>> {
+        let result = match self.answer.as_ref()?.try_recv() {
+            Ok(answer) => answer,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("Webb3 research worker stopped".into()),
+        };
+        self.answer = None;
+        Some(result)
+    }
+}
+
+fn into_reply(digest: u64, result: ResultNotes) -> oscar_scrawl::research::Reply {
+    use oscar_scrawl::research as core;
+    core::Reply {
+        digest,
+        task: Some(result.task_id), link: Some(result.task_url),
+        notes: result.notes.into_iter().map(|note| {
+            let uncertain = note.uncertainty.as_ref().is_some_and(|u| !u.trim().is_empty());
+            let mut detail = note.detail;
+            if let Some(why) = note.uncertainty.filter(|u| !u.trim().is_empty()) {
+                detail.push_str("\nUncertainty: "); detail.push_str(&why);
+            }
+            core::Note {
+                id: note.id, kind: match note.kind {
+                    Kind::Grammar => core::Kind::Grammar, Kind::Clarity => core::Kind::Clarity,
+                    Kind::Fact => core::Kind::Fact, Kind::Placeholder => core::Kind::Placeholder,
+                }, title: note.title, detail, uncertain,
+                anchor: note.anchor.map(|a| core::Anchor { quote: a.quote, before: a.before, after: a.after }),
+                suggestion: note.suggestion,
+                sources: note.sources.into_iter().map(|s| core::Source { title: s.title, url: s.url }).collect(),
+            }
+        }).collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
