@@ -1369,6 +1369,8 @@ impl Scrawl {
     /// Shows or hides the notes panel. The page and the Markdown pane keep their editing behavior either way.
     fn show_research<B: Backend>(&mut self, ui: &mut Ui<B>, shown: bool) {
         self.notes.open = shown;
+        // Review uses a responsive text column rather than the paper margin geometry.
+        ui.set_visible(self.ruler, !shown);
         if shown { self.size_research(ui); }
         ui.update(self.research_split, |split, _| split.show_lower(shown));
         if shown {
@@ -1385,7 +1387,11 @@ impl Scrawl {
         if self.notes.open {
             for (index, note) in self.notes.list.iter().enumerate() {
                 let Some(range) = note.anchor.as_ref().and_then(|a| a.find(self.model.source()).ok()) else { continue; };
-                let text = format!("{}. {}: {}\n{}", index + 1, research::kind_label(note.kind), note.title, note.detail);
+                // Long notes must not push all later cards far from their passages.
+                // The navigator retains the full details, suggestion and sources.
+                let mut detail = note.detail.chars().take(180).collect::<String>();
+                if detail.len() < note.detail.len() { detail.push_str("…"); }
+                let text = format!("{}. {}: {}\n{}", index + 1, research::kind_label(note.kind), note.title, detail);
                 let from = self.model.place_of(range.start);
                 let to = self.model.place_of(range.end);
                 if from != to {
@@ -1396,8 +1402,8 @@ impl Scrawl {
                 }
             }
         }
-        ui.update(self.page, |editor, _| editor.set_annotations(page));
-        ui.update(self.pane, |editor, _| editor.set_annotations(pane));
+        ui.update_in_place(self.page, |editor, cx| editor.set_annotations(cx, page));
+        ui.update_in_place(self.pane, |editor, cx| editor.set_annotations(cx, pane));
     }
     /// Brings the notes panel up to date with the notes and what they go with.
     fn sync_notes<B: Backend>(&mut self, ui: &mut Ui<B>) {
@@ -1685,6 +1691,10 @@ impl Scrawl {
     fn note_chosen<B: Backend>(&mut self, ui: &mut Ui<B>, index: usize) {
         self.notes.selected = self.notes.list.get(index).map(|note| note.id.clone());
         self.sync_notes(ui);
+        if let Some(selected) = self.notes.selected.clone() {
+            let _ = ui.frame();
+            ui.update(self.notes_list, |list, cx| list.ensure_visible(cx, &selected));
+        }
         if let Some(range) = self.notes.list.get(index).and_then(|note| note.anchor.as_ref()).and_then(|a| a.find(self.model.source()).ok()) {
             let from = self.model.place_of(range.start);
             let to = self.model.place_of(range.end);

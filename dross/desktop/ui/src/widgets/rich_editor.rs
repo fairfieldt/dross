@@ -303,8 +303,12 @@ impl RichEditor {
     pub fn annotation_positions(&self) -> Vec<(usize, i32, i32)> {
         self.cards.iter().map(|card| (card.index, card.anchor_y, card.y)).collect()
     }
-    pub fn set_annotations(&mut self, annotations: Vec<RichAnnotation>) {
-        self.annotations = annotations;
+    pub fn set_annotations(&mut self, cx: &mut Cx, annotations: Vec<RichAnnotation>) {
+        if self.annotations != annotations {
+            self.annotations = annotations;
+            cx.relayout();
+            cx.repaint();
+        }
     }
     pub fn set_sheet(&mut self, sheet: Sheet) {
         self.sheet = Some(sheet);
@@ -1157,8 +1161,9 @@ impl Widget for RichEditor {
                         let start = if index == note.from.block { note.from.byte } else { 0 };
                         let end = if index == note.to.block { note.to.byte } else { slot.len() };
                         if start >= end { continue; }
+                        let thick = scale.line() * if note.selected { 2 } else { 1 };
                         for rect in layout.rects(start.min(slot.len())..end.min(slot.len())) {
-                            cx.fill_physical(x, y, Bounds { y: rect.y + rect.height as i32 - scale.line() as i32, height: scale.line(), ..rect }, theme.accent);
+                            cx.fill_physical(x, y, Bounds { y: rect.y + rect.height as i32 - thick as i32, height: thick, ..rect }, theme.accent);
                         }
                     }
                     for range in &slot.block.squiggles {
@@ -1256,7 +1261,8 @@ impl Widget for RichEditor {
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         if let InputEvent::PointerMove { x, .. } = *event {
             let left = self.sheet_left();
-            self.off_sheet = self.sheet.is_some_and(|sheet| x < left || x >= left + sheet.width as i32);
+            self.off_sheet = self.sheet.is_some_and(|sheet| x < left || x >= left + sheet.width as i32)
+                || (self.annotation_width != 0 && x >= self.width.saturating_sub(self.annotation_width) as i32);
         }
         match *event {
             // A press ends what's being composed, which has the program change the text under it.
