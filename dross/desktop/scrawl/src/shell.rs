@@ -1,7 +1,7 @@
 //! What every Scrawl program does around the editor, whatever system it runs on: it opens the first document, serves
 //! the editor's requests from the files it was given, and runs the windows until the user closes Scrawl. A program
 //! brings its window system as an `oscar_ui::Backend` and its files as [`Files`].
-use crate::{Failure, MAX_FILE, Request, Scrawl, WORDS_FILE, autosave_path};
+use crate::{Failure, MAX_FILE, Request, Scrawl, WORDS_FILE, autosave_path, research};
 use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
 use oscar_intl::Intl;
 use oscar_ui::{AnyWindow, Backend, Event, FileEntry, Ui};
@@ -22,6 +22,15 @@ pub trait Files {
     fn failure(&self, intl: &Intl, error: Self::Error) -> Failure;
     /// A line for whoever reads the program's log.
     fn log(&self, line: &str);
+    /// Starts an editorial and research pass for the document in `ask`. The reply comes from `research_poll`, which the
+    /// shell asks for every [`crate::RESEARCH_POLL`] until it has one. A driver without research says so.
+    fn research_start(&mut self, _ask: research::Ask) -> Result<(), String> {
+        Err(String::from("Research isn't available in this program."))
+    }
+    /// The reply to the last [`Files::research_start`], if it's ready. `None` while the backend is still working.
+    fn research_poll(&mut self) -> Option<Result<research::Reply, String>> {
+        None
+    }
 }
 
 /// The temporary name a file is written under before it replaces the file: hidden, beside it.
@@ -172,7 +181,21 @@ fn serve<B: Backend, F: Files>(
                     files.log(&format!("own words: {error:?}"));
                 }
             }
+            Request::ReadNotes(path) => {
+                let text = read_text(files, &path);
+                app.notes_read(ui, &path, text);
+            }
+            Request::SaveNotes { path, text } => {
+                if let Err(error) = write(files, &path, text.as_bytes()) {
+                    files.log(&format!("notes: {error:?}"));
+                }
+            }
         }
+    }
+    if let Some(ask) = app.take_research()
+        && let Err(error) = files.research_start(ask)
+    {
+        app.research_failed(ui, &error);
     }
     any
 }
@@ -188,6 +211,14 @@ pub fn run<B: Backend, F: Files>(app: &mut Scrawl, ui: &mut Ui<B>, files: &mut F
     // Requests served may have changed something to answer at once.
     let mut deadline = ui.backend().now();
     loop {
+        if app.research_waiting()
+            && let Some(answered) = files.research_poll()
+        {
+            match answered {
+                Ok(reply) => app.research_ready(ui, reply),
+                Err(why) => app.research_failed(ui, &why),
+            }
+        }
         if let Some(window) = &mut tool {
             app.sync_tool(ui, window);
         }

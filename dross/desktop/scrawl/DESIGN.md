@@ -103,6 +103,22 @@ above it and leave it working: word count opens over the page, and spelling besi
 there. The app opens each for the driver, which holds it and waits on it with the page's. Only one tool window is open at a time.
 Questions, such as unsaved changes and restoring an autosave, are `Alert`s.
 
+- **Research notes:** View > Research Notes opens a panel on the right of the page and the Markdown pane. It scrolls, and
+  the bar between it and the page drags. The user writes what the draft is about in its brief and presses Research; the
+  document, its digest and the brief go to the driver as a `research::Ask`, and nothing is rewritten. What comes back
+  is a list of grammar and clarity notes, facts with their sources, and placeholders still to fill. Applying a note is
+  the user's explicit act, and only the note's own anchor changes: the exact text quoted from the file, with the words
+  around it, must still be there exactly once. A reply for another snapshot is refused as stale, and a note whose
+  anchor is gone or no longer unique applies nothing. Everything else in the file keeps its bytes. Notes and the brief
+  are kept in `.NAME.scrawl-notes` beside the document, with the digest they go with: never the document itself, and
+  never a credential.
+  Research is optional and needs a backend. Scrawl's own state holds only what the driver passes with
+  `Scrawl::set_research_config`: endpoint, machine, project, brief, harness, model and effort, never a key. The driver
+  implements `Files::research_start` and `Files::research_poll`; a driver without them says research isn't available and
+  the panel says where its `webb3.json` goes (macOS `~/Library/Application Support/Scrawl`, Windows
+  `%APPDATA%\Scrawl`; endpoint, machine, project and device_key, then restart Scrawl). `src/research.rs` is the whole
+  interface, with no platform or transport in it.
+
 ## What it added to the toolkit
 
 `ui/`: `RichEditor` (styled text in blocks that the user edits, with an optional sheet of paper), `Select`, `Split`,

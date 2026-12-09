@@ -197,6 +197,13 @@ impl World {
             Request::SaveWords(text) => {
                 self.disk.insert(oscar_scrawl::WORDS_FILE.into(), text.into_bytes());
             }
+            Request::ReadNotes(path) => {
+                let text = self.disk.get(&path).cloned().map(|bytes| String::from_utf8(bytes).unwrap());
+                self.app.notes_read(&mut self.ui, &path, text);
+            }
+            Request::SaveNotes { path, text } => {
+                self.disk.insert(path, text.into_bytes());
+            }
         }
     }
     pub fn type_text(&mut self, text: &str) {

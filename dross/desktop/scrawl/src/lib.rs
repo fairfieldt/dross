@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod doc;
 mod icons;
 pub mod model;
+pub mod research;
 pub mod shell;
 pub mod spell;
 mod tools;
@@ -26,7 +27,7 @@ use oscar_text::{Align as TextAlign, Span, Truncate, clean};
 use oscar_ui::{
     Alert, Answer, Backend, Event, FileDialog, Id, Key, Mods, Msg, OpenDialog, Ui,
     widgets::{
-        Align, Button, Column, Frame, Icon, Label, MenuBar, MenuEntry, MenuItem, Picture, Place, RichBlock,
+        Align, Button, Column, Frame, Icon, Label, List, ListRow, MenuBar, MenuEntry, MenuItem, Picture, Place, RichBlock, RichLine,
         RichColors, RichContent, RichEdit, RichEditor, Row, Ruler, Scroll, Select, Separator, Sheet,
         Split, Stack, TextArea, ToolButton, open_context_menu, primary_shift_shortcut, primary_shortcut,
     },
@@ -67,6 +68,13 @@ const CODE_GROUND: u32 = 0xdedfd8;
 const CURRENT_LINE: u32 = 0x2c3436;
 const PANE_HEIGHT: u32 = 200;
 const PANE_TEXT: u32 = 13;
+/// The notes panel's width until the user drags the bar. Its first child, the page, has the rest.
+const NOTES_WIDTH: u32 = 250;
+const NOTES_FIRST: u32 = WIDTH - NOTES_WIDTH - 6;
+const NOTES_LEAST: u32 = 440;
+const NOTES_MOST: u32 = 1200;
+/// How often the driver is asked whether research has finished, in nanoseconds.
+pub const RESEARCH_POLL: u64 = 100_000_000;
 
 const NEW: u32 = 1;
 const OPEN: u32 = 2;
@@ -98,6 +106,7 @@ const ADD_WORD: u32 = 27;
 const IGNORE_WORD: u32 = 28;
 const WORD_COUNT: u32 = 29;
 const SPELLING: u32 = 30;
+const RESEARCH: u32 = 31;
 /// A style's, a font's and a size's command in the Format menu are these plus which it is.
 const STYLE_FIRST: u32 = 40;
 const FONT_FIRST: u32 = 50;
@@ -134,6 +143,13 @@ pub enum Request {
         to: String,
     },
     SaveWords(String),
+    /// Reads the notes saved beside a document, for [`Scrawl::notes_read`].
+    ReadNotes(String),
+    /// Writes the notes saved beside a document.
+    SaveNotes {
+        path: String,
+        text: String,
+    },
 }
 
 /// Why a file operation failed: the system's words, or one of these.
@@ -145,6 +161,10 @@ pub enum Failure {
 }
 
 /// Where unsaved changes to a document are kept.
+/// The notes kept beside the document, as its autosave is: hidden, and never the document itself.
+pub fn notes_path(document: &str) -> String {
+    sibling(document, "scrawl-notes")
+}
 pub fn autosave_path(document: Option<&str>) -> String {
     sibling(document.unwrap_or("untitled"), "autosave")
 }
@@ -210,6 +230,58 @@ enum PictureState {
     Ready(Rc<Picture>),
     Unreadable,
 }
+
+/// What the notes panel shows, and what it's waiting for.
+struct Notes {
+    /// What the driver was configured with, less anything secret.
+    config: Option<research::Config>,
+    /// Where the driver says its configuration file is, if it knows better than Scrawl does.
+    hint: Option<String>,
+    open: bool,
+    list: Vec<research::Note>,
+    /// The document digest the notes were made from, or saved with.
+    digest: Option<u64>,
+    /// The id of the note the user chose.
+    selected: Option<String>,
+    state: NoteState,
+    /// The ask the driver hasn't taken yet.
+    pending: Option<research::Ask>,
+    /// When the driver should next be asked whether research has finished.
+    poll_at: Option<u64>,
+    /// The backend's task and where to find it.
+    task: Option<String>,
+    link: Option<String>,
+}
+impl Default for Notes {
+    fn default() -> Self {
+        Self {
+            config: None,
+            hint: None,
+            open: false,
+            list: Vec::new(),
+            digest: None,
+            selected: None,
+            state: NoteState::Idle,
+            pending: None,
+            poll_at: None,
+            task: None,
+            link: None,
+        }
+    }
+}
+
+/// Where research is, as the panel says it.
+enum NoteState {
+    /// Nothing asked yet.
+    Idle,
+    Waiting,
+    /// These notes are for the document as it is, or as it was when saved.
+    Ready,
+    /// The notes or the document moved on: the notes don't all go with it any more.
+    Stale,
+    Failed(String),
+}
+
 
 fn px(mils: u32) -> u32 {
     mils * PER_INCH / 1000
@@ -280,6 +352,17 @@ pub struct Scrawl {
     words: usize,
     /// Whether the caret needs bringing into view after the next layout.
     reveal: bool,
+    /// The page and the Markdown pane, and the notes panel when it's shown.
+    research_split: Id<Split>,
+    notes_status: Id<Label>,
+    notes_hint: Id<Label>,
+    notes_brief: Id<TextArea>,
+    notes_send: Id<Button>,
+    notes_scroll: Id<Scroll>,
+    notes_list: Id<List>,
+    notes_apply: Id<Button>,
+    notes_dismiss: Id<Button>,
+    notes: Notes,
 }
 
 /// An item whose shortcut is the primary modifier and this key, if it has one.
@@ -355,7 +438,10 @@ fn menus(fonts: &[String]) -> MenuBar {
                 item(m::select_all(), "A", SELECT_ALL),
             ],
         )
-        .menu(m::view(), vec![item(m::show_markdown(), "M", SHOW_MARKDOWN)])
+        .menu(
+            m::view(),
+            vec![item(m::show_markdown(), "M", SHOW_MARKDOWN), item(m::research_notes(), "R", RESEARCH)],
+        )
         .menu(
             m::insert(),
             vec![
@@ -448,8 +534,15 @@ impl Scrawl {
 
         let ruler = ui.add(root, Ruler::new(m::ruler(), PER_INCH));
 
-        let split = ui.add(root, Split::new(PANE_HEIGHT));
-        ui.set_flex(split, 1);
+        let research_split = ui.add(
+            root,
+            Split::side_by_side(NOTES_FIRST)
+                .limits(NOTES_LEAST, NOTES_MOST)
+                .label(m::notes_splitter()),
+        );
+        ui.set_flex(research_split, 1);
+        ui.update(research_split, |s, _| s.show_lower(false));
+        let split = ui.add(research_split, Split::new(PANE_HEIGHT));
         ui.update(split, |s, _| s.show_lower(false));
         let page_scroll = ui.add(split, Scroll::new().background(ui.theme().panel));
         let sheet = sheet_of(&Page::default());
@@ -465,6 +558,30 @@ impl Scrawl {
             caret_width: 2,
         };
         let pane = ui.add(pane_scroll, RichEditor::new(m::markdown()).colors(colors));
+
+        let notes_panel = ui.add(research_split, Column::new().padding(6).gap(4));
+        let notes_head = ui.add(notes_panel, Row::new().gap(4).align(Align::Center));
+        let notes_title = ui.add(notes_head, Label::new(m::notes_title()));
+        ui.set_flex(notes_title, 1);
+        let notes_send = ui.add(notes_head, Button::new(m::notes_research()));
+        let notes_status = ui.add(notes_panel, Label::plain(""));
+        let notes_hint = ui.add(notes_panel, Label::plain(""));
+        ui.add(notes_panel, Label::new(m::notes_brief()));
+        let notes_brief = ui.add(
+            notes_panel,
+            TextArea::field()
+                .label(m::notes_brief())
+                .placeholder(m::notes_brief_hint()),
+        );
+        let notes_frame = ui.add(notes_panel, Frame::sunken().padding(1));
+        ui.set_flex(notes_frame, 1);
+        let notes_scroll = ui.add(notes_frame, Scroll::new().report_scrolling());
+        let notes_list = ui.add(notes_scroll, List::new().label(m::notes_list()));
+        let notes_buttons = ui.add(notes_panel, Row::new().gap(4));
+        let notes_apply = ui.add(notes_buttons, Button::new(m::notes_apply()));
+        let notes_dismiss = ui.add(notes_buttons, Button::new(m::notes_dismiss()));
+
+
 
         let foot = ui.add(root, Stack::new());
         let page_row = ui.add(foot, Row::new().padding(3).gap(3).align(Align::Center).rule_top());
@@ -530,6 +647,16 @@ impl Scrawl {
             chosen: None,
             words: 0,
             reveal: false,
+            research_split,
+            notes_status,
+            notes_hint,
+            notes_brief,
+            notes_send,
+            notes_scroll,
+            notes_list,
+            notes_apply,
+            notes_dismiss,
+            notes: Notes::default(),
         };
         // Where the page sits is known once it's laid out, and the ruler goes by that.
         app.refresh(ui);
@@ -555,7 +682,12 @@ impl Scrawl {
     }
     /// When [`Ui::wait`] should next return, in the backend's clock.
     pub fn deadline(&self) -> u64 {
-        self.autosave_at.unwrap_or(u64::MAX)
+        let autosave = self.autosave_at.unwrap_or(u64::MAX);
+        let research = match self.notes.state {
+            NoteState::Waiting => self.notes.poll_at.unwrap_or(u64::MAX),
+            _ => u64::MAX,
+        };
+        autosave.min(research)
     }
     /// How many words the document has.
     pub fn word_count(&self) -> usize {
@@ -1010,6 +1142,15 @@ impl Scrawl {
         if !self.changed && self.autosaved {
             self.drop_autosave();
         }
+        if self.notes.open
+            && !self.notes.list.is_empty()
+            && self.notes.digest != Some(research::digest(self.model.source()))
+            && !matches!(self.notes.state, NoteState::Stale | NoteState::Waiting | NoteState::Failed(_))
+        {
+            self.notes.state = NoteState::Stale;
+            let status = self.notes_message(ui);
+            ui.update(self.notes_status, |label, _| label.set_plain(status));
+        }
     }
     fn show_after_edit<B: Backend>(&mut self, ui: &mut Ui<B>) {
         self.sync_selection(ui);
@@ -1208,6 +1349,304 @@ impl Scrawl {
         self.reveal_caret(ui);
         self.sync_status(ui);
     }
+    /// Shows or hides the notes panel. The page and the Markdown pane keep their editing behavior either way.
+    fn show_research<B: Backend>(&mut self, ui: &mut Ui<B>, shown: bool) {
+        self.notes.open = shown;
+        ui.update(self.research_split, |split, _| split.show_lower(shown));
+        if shown {
+            self.sync_notes(ui);
+        } else {
+            ui.focus(self.page);
+        }
+        let _ = ui.frame();
+    }
+    /// Brings the notes panel up to date with the notes and what they go with.
+    fn sync_notes<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let mut rows = Vec::with_capacity(self.notes.list.len());
+        for note in &self.notes.list {
+            let mut title = format!("{}: {}", research::kind_label(note.kind), note.title);
+            if note.uncertain {
+                title.push_str(" (");
+                title.push_str(&ui.intl().format(&m::note_uncertain()));
+                title.push(')');
+            }
+            let mut detail = Vec::new();
+            detail.push(RichLine::new().push(&note.detail, None));
+            if let Some(summary) = research::suggestion_summary(note) {
+                detail.push(RichLine::new().push(&summary, Some(DIM)));
+            }
+            for source in &note.sources {
+                let text = if source.title.is_empty() {
+                    format!("Source: {}", source.url)
+                } else {
+                    format!("Source: {} — {}", source.title, source.url)
+                };
+                detail.push(RichLine::new().push(&text, Some(LINK)));
+            }
+            let mut row = ListRow::item(note.id.clone(), title)
+                .detail_lines(0)
+                .tooltip(note.title.clone());
+            for line in detail {
+                row = row.detail(line);
+            }
+            rows.push(row);
+        }
+        let status = self.notes_message(ui);
+        let hint = self.notes_hint(ui);
+        let selected = self.notes.selected.clone();
+        let applicable = self.notes_apply_enabled();
+        ui.update(self.notes_list, |list, cx| {
+            list.set_rows(cx, rows);
+            if let Some(selected) = &selected {
+                list.select_key(selected);
+            }
+        });
+        ui.update(self.notes_status, |label, _| label.set_plain(status));
+        ui.update(self.notes_hint, |label, _| label.set_plain(hint));
+        ui.set_enabled(self.notes_apply, applicable);
+        ui.set_enabled(self.notes_dismiss, self.notes.selected.is_some());
+    }
+    /// What the panel says about where the notes are.
+    fn notes_message<B: Backend>(&self, ui: &Ui<B>) -> String {
+        if let NoteState::Failed(why) = &self.notes.state {
+            return ui.intl().format(&m::notes_failed(why.as_str()));
+        }
+        if self.notes.config.is_none() && self.notes.list.is_empty() {
+            return ui.intl().format(&m::notes_not_set_up());
+        }
+        match self.notes.state {
+            NoteState::Waiting => ui.intl().format(&m::notes_waiting()),
+            NoteState::Stale => ui.intl().format(&m::notes_stale()),
+            NoteState::Idle => ui.intl().format(&m::notes_idle()),
+            NoteState::Ready => {
+                if self.notes.digest != Some(research::digest(self.model.source())) {
+                    ui.intl().format(&m::notes_stale())
+                } else if self.notes.list.is_empty() {
+                    ui.intl().format(&m::notes_empty())
+                } else {
+                    ui.intl().format(&m::notes_ready())
+                }
+            }
+            NoteState::Failed(_) => String::new(),
+        }
+    }
+    /// Where the driver says its configuration is, while it has none.
+    fn notes_hint<B: Backend>(&self, ui: &Ui<B>) -> String {
+        if self.notes.config.is_some() {
+            return String::new();
+        }
+        match &self.notes.hint {
+            Some(hint) => hint.clone(),
+            None => ui.intl().format(&m::notes_setup_hint()),
+        }
+    }
+    fn notes_apply_enabled(&self) -> bool {
+        let Some(selected) = self.notes.selected.as_ref() else {
+            return false;
+        };
+        self.notes
+            .list
+            .iter()
+            .any(|note| &note.id == selected && note.applicable())
+    }
+    /// Asks the driver to research the document as it is now. Nothing is rewritten.
+    fn begin_research<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if matches!(self.notes.state, NoteState::Waiting) {
+            return;
+        }
+        if self.notes.config.is_none() {
+            self.notes.state = NoteState::Idle;
+            self.sync_notes(ui);
+            return;
+        }
+        let typed = ui
+            .get(self.notes_brief)
+            .map(|field| field.text())
+            .unwrap_or_default();
+        let typed = typed.trim();
+        let brief = if typed.is_empty() {
+            self.notes
+                .config
+                .as_ref()
+                .map(|config| config.brief.clone())
+                .unwrap_or_default()
+        } else {
+            String::from(typed)
+        };
+        let document = String::from(self.model.source());
+        let digest = research::digest(&document);
+        self.notes.pending = Some(research::Ask {
+            document,
+            digest,
+            path: self.path.clone(),
+            brief,
+        });
+        self.notes.state = NoteState::Waiting;
+        self.notes.poll_at = Some(ui.backend().now().saturating_add(RESEARCH_POLL));
+        self.notes.selected = None;
+        self.sync_notes(ui);
+    }
+    /// The ask the driver should start, if there is one. Called by the shell around this.
+    pub fn take_research(&mut self) -> Option<research::Ask> {
+        self.notes.pending.take()
+    }
+    /// Whether the driver is still being asked for notes.
+    pub fn research_waiting(&self) -> bool {
+        matches!(self.notes.state, NoteState::Waiting)
+    }
+    /// The driver has the backend's answer. A reply for another snapshot of the document is refused as stale.
+    pub fn research_ready<B: Backend>(&mut self, ui: &mut Ui<B>, reply: research::Reply) {
+        if !matches!(self.notes.state, NoteState::Waiting) {
+            return;
+        }
+        self.notes.poll_at = None;
+        self.notes.task = reply.task;
+        self.notes.link = reply.link;
+        let current = research::digest(self.model.source());
+        if reply.digest != current {
+            self.notes.digest = Some(reply.digest);
+            self.notes.selected = None;
+            self.notes.state = NoteState::Stale;
+        } else {
+            let mut seen = BTreeSet::new();
+            self.notes.list = reply
+                .notes
+                .into_iter()
+                .filter(|note| seen.insert(note.id.clone()))
+                .collect();
+            self.notes.digest = Some(current);
+            self.notes.selected = None;
+            self.notes.state = NoteState::Ready;
+            self.save_notes(ui);
+        }
+        self.sync_notes(ui);
+    }
+    /// The driver couldn't ask, or the backend failed.
+    pub fn research_failed<B: Backend>(&mut self, ui: &mut Ui<B>, why: &str) {
+        self.notes.poll_at = None;
+        self.notes.state = NoteState::Failed(String::from(why));
+        self.sync_notes(ui);
+    }
+    /// The notes saved beside a document, if what was read is still the document open.
+    pub fn notes_read<B: Backend>(&mut self, ui: &mut Ui<B>, path: &str, text: Option<String>) {
+        if self.path.as_deref().map(notes_path).as_deref() != Some(path) {
+            return;
+        }
+        if !self.notes.list.is_empty() || matches!(self.notes.state, NoteState::Waiting) {
+            return;
+        }
+        let Some(saved) = text.as_deref().and_then(research::saved_from_text) else {
+            return;
+        };
+        self.notes.list = saved.notes;
+        self.notes.digest = Some(saved.digest);
+        self.notes.task = saved.task;
+        self.notes.link = saved.link;
+        self.notes.selected = None;
+        let brief = saved.brief;
+        ui.update(self.notes_brief, |field, cx| field.set_text(cx, &brief));
+        self.notes.state = if saved.digest == research::digest(self.model.source()) {
+            NoteState::Ready
+        } else {
+            NoteState::Stale
+        };
+        self.sync_notes(ui);
+    }
+    /// Keeps the notes beside the document, so that they're there when it's opened again. Never the document, and
+    /// never anything secret.
+    fn save_notes<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let Some(digest) = self.notes.digest else {
+            return;
+        };
+        let brief = ui
+            .get(self.notes_brief)
+            .map(|field| field.text())
+            .unwrap_or_default();
+        let saved = research::Saved {
+            digest,
+            brief,
+            task: self.notes.task.clone(),
+            link: self.notes.link.clone(),
+            notes: self.notes.list.clone(),
+        };
+        self.requests.push(Request::SaveNotes {
+            path: notes_path(&path),
+            text: research::saved_to_text(&saved),
+        });
+    }
+    /// Applies the selected note's suggestion, and only that: the exact anchor, in place, if it is still unique.
+    fn apply_note<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let Some(id) = self.notes.selected.clone() else {
+            return;
+        };
+        let Some(note) = self.notes.list.iter().find(|note| note.id == id).cloned() else {
+            return;
+        };
+        let (Some(anchor), Some(suggestion)) = (note.anchor.clone(), note.suggestion.clone())
+        else {
+            return;
+        };
+        let text = String::from(self.model.source());
+        let range = match anchor.find(&text) {
+            Ok(range) => range,
+            Err(research::Missing::Gone) | Err(research::Missing::Ambiguous) => {
+                self.notes.state = NoteState::Stale;
+                self.sync_notes(ui);
+                return;
+            }
+        };
+        let from = self.model.place_of(range.start);
+        let to = self.model.place_of(range.end);
+        let landed = self.model.edit_source(range, &suggestion, (from, to));
+        let place = self.model.place_of(landed);
+        self.notes.list.retain(|note| note.id != id);
+        self.notes.selected = None;
+        self.notes.digest = Some(research::digest(self.model.source()));
+        self.notes.state = NoteState::Ready;
+        self.changed_text(ui, (place, place));
+        self.save_notes(ui);
+        self.sync_notes(ui);
+    }
+    /// Takes the selected note away. The document isn't touched.
+    fn dismiss_note<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let Some(id) = self.notes.selected.clone() else {
+            return;
+        };
+        self.notes.list.retain(|note| note.id != id);
+        self.notes.selected = None;
+        self.save_notes(ui);
+        self.sync_notes(ui);
+    }
+    fn note_chosen<B: Backend>(&mut self, ui: &mut Ui<B>, index: usize) {
+        self.notes.selected = self.notes.list.get(index).map(|note| note.id.clone());
+        self.sync_notes(ui);
+    }
+    /// What the driver was configured with. The key itself stays with the driver: Scrawl never sees or keeps it.
+    pub fn set_research_config<B: Backend>(
+        &mut self,
+        ui: &mut Ui<B>,
+        config: Option<research::Config>,
+    ) {
+        self.notes.config = config;
+        if let Some(config) = &self.notes.config {
+            let empty = ui
+                .get(self.notes_brief)
+                .is_none_or(|field| field.text().trim().is_empty());
+            if empty && !config.brief.is_empty() {
+                let brief = config.brief.clone();
+                ui.update(self.notes_brief, |field, cx| field.set_text(cx, &brief));
+            }
+        }
+        self.sync_notes(ui);
+    }
+    /// Where this program keeps its configuration, when the driver knows better than Scrawl's default.
+    pub fn set_research_hint<B: Backend>(&mut self, ui: &mut Ui<B>, hint: &str) {
+        self.notes.hint = Some(String::from(hint));
+        self.sync_notes(ui);
+    }
     /// Goes to the next misspelled word after the caret, and offers what it might be.
     fn next_misspelling<B: Backend>(&mut self, ui: &mut Ui<B>) {
         let (_, start) = self.page_selection(ui);
@@ -1391,7 +1830,19 @@ impl Scrawl {
             }
         }
     }
+    /// Forgets the notes of the document that was open.
+    fn clear_notes(&mut self) {
+        self.notes.list.clear();
+        self.notes.digest = None;
+        self.notes.selected = None;
+        self.notes.state = NoteState::Idle;
+        self.notes.pending = None;
+        self.notes.poll_at = None;
+        self.notes.task = None;
+        self.notes.link = None;
+    }
     fn load<B: Backend>(&mut self, ui: &mut Ui<B>, text: &str) {
+        self.clear_notes();
         self.model.load(text);
         self.saved = String::from(text);
         self.changed = false;
@@ -1474,6 +1925,10 @@ impl Scrawl {
             SHOW_MARKDOWN => {
                 let shown = !self.pane_shown;
                 self.show_pane(ui, shown);
+            }
+            RESEARCH => {
+                let shown = !self.notes.open;
+                self.show_research(ui, shown);
             }
             PICTURE => {
                 if self.path.is_some() {
@@ -1608,10 +2063,17 @@ impl Scrawl {
                 self.sync_status(ui);
             }
             Event::ContextMenu { id, x, y, .. } if id == self.page => self.context_menu(ui, x, y),
+            Event::RowChosen(id, index) if id == self.notes_list => self.note_chosen(ui, index),
             Event::RowChosen(id, index) => self.chose(ui, id, index),
             Event::Activated(id) => {
                 if let Some(command) = self.tools.iter().find(|t| id == t.id).map(|t| t.command) {
                     self.command(ui, command);
+                } else if id == self.notes_send {
+                    self.begin_research(ui);
+                } else if id == self.notes_apply {
+                    self.apply_note(ui);
+                } else if id == self.notes_dismiss {
+                    self.dismiss_note(ui);
                 } else if id == self.prompt_ok {
                     self.submit_prompt(ui);
                 } else if id == self.prompt_cancel {
@@ -1654,12 +2116,14 @@ impl Scrawl {
         self.path = Some(String::from(path));
         self.pictures.clear();
         self.load(ui, text);
+        self.requests.push(Request::ReadNotes(notes_path(path)));
         self.say(ui, None);
         ui.focus(self.page);
         self.offer_restore(ui, autosave);
     }
     /// At startup with no file: what was autosaved for an untitled document, if anything was.
     pub fn started<B: Backend>(&mut self, ui: &mut Ui<B>, autosave: Option<String>) {
+        self.clear_notes();
         self.offer_restore(ui, autosave);
     }
     fn offer_restore<B: Backend>(&mut self, ui: &mut Ui<B>, autosave: Option<String>) {
@@ -1753,6 +2217,31 @@ impl Scrawl {
     /// For tests: what the pane shows.
     pub fn pane_shown(&self) -> bool {
         self.pane_shown
+    }
+    /// For tests: whether the notes panel is shown.
+    pub fn research_open(&self) -> bool {
+        self.notes.open
+    }
+    /// For tests: the notes the panel has.
+    pub fn notes_for_tests(&self) -> &[research::Note] {
+        &self.notes.list
+    }
+    /// For tests: which note the user chose.
+    pub fn note_selected_for_tests(&self) -> Option<&str> {
+        self.notes.selected.as_deref()
+    }
+    /// For tests: the digest the notes were made from.
+    pub fn notes_digest_for_tests(&self) -> Option<u64> {
+        self.notes.digest
+    }
+    /// For tests: where the divider between the page and the notes is, which is the page's width.
+    pub fn research_split_for_tests<B: Backend>(&self, ui: &Ui<B>) -> u32 {
+        ui.get(self.research_split).map_or(0, Split::position)
+    }
+    /// For tests: how far the notes are scrolled, and how much room they have.
+    pub fn notes_scroll_for_tests<B: Backend>(&self, ui: &Ui<B>) -> (u32, u32) {
+        ui.get(self.notes_scroll)
+            .map_or((0, 0), |scroll| (scroll.offset(), scroll.view()))
     }
     /// For tests: what's marked misspelled.
     pub fn misspelled(&self) -> BTreeSet<String> {
