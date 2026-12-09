@@ -1,0 +1,14 @@
+[package]
+name = "oscar-scrawl-web"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+oscar-scrawl = { path = "../scrawl" }
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
