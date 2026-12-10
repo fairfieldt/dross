@@ -113,7 +113,9 @@ def zip_macos(app, out, version):
     target = out / asset_name("macos", version)
     if target.exists():
         target.unlink()
-    run("ditto", "-c", "-k", "--keepParent", app, target)
+    # Keep AppleDouble metadata out of the signed bundle's file tree. Generic ZIP
+    # extractors otherwise create ._ files inside Scrawl.app, invalidating its seal.
+    run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, target)
     return target
 
 
@@ -161,7 +163,7 @@ def package_macos(args):
         if not args.sign:
             raise SystemExit("--notarize needs --sign with a Developer ID")
         staging = out / (asset_name("macos", args.version) + ".notarize.zip")
-        run("ditto", "-c", "-k", "--keepParent", app, staging)
+        run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, staging)
         run(
             "xcrun", "notarytool", "submit", staging,
             "--key", key["private_key_path"], "--key-id", key["key_id"], "--issuer", key["issuer_id"],
@@ -171,6 +173,23 @@ def package_macos(args):
         run("xcrun", "stapler", "validate", app)
         staging.unlink()
     archive = zip_macos(app, out, args.version)
+    # Test the actual distributed archive, not only the bundle before packing.
+    # Both stock macOS extraction and ordinary independent ZIP readers must keep
+    # the signature valid; the former also restores the stapled ticket metadata.
+    with tempfile.TemporaryDirectory(prefix="scrawl-archive-check-") as check:
+        for extractor in ("ditto", "unzip"):
+            extracted = Path(check) / extractor
+            extracted.mkdir()
+            if extractor == "ditto":
+                run("ditto", "-x", "-k", archive, extracted)
+            else:
+                run("unzip", "-q", archive, "-d", extracted)
+            bundle = extracted / "Scrawl.app"
+            run("codesign", "--verify", "--deep", "--strict", "--verbose=2", bundle)
+            if args.notarize:
+                run("spctl", "--assess", "--type", "execute", "--verbose=2", bundle)
+                if extractor == "ditto":
+                    run("xcrun", "stapler", "validate", bundle)
     print(f"{archive.name}: {archive.stat().st_size} bytes {sha256(archive)}")
 
 
