@@ -83,6 +83,9 @@ keep each queue submission well under that, and never leave GPU work waiting on 
 On Voyage, source `~/claude-work/dross-tools/env.sh` before builds. Add
 `~/claude-work/dross-tools/gbin` to `PATH` for `glslc`; the login shell does not
 expose these tools by default. Use your own source/build tree under `/storage`.
+`scripts/builder-tools.sh` makes that folder from the pins in `.webb3/setup.sh`: run it on the
+builder if the folder is ever missing (it was from 2026-11-26 to 2026-12-11, and every Voyage
+target failed its nightly build in one second with `env.sh: No such file or directory`).
 
 Everything under a `target/` directory may be deleted at any time, so keep there only what a build can regenerate. Keys go in
 `~/.config/dross/`; unique fixtures and logs go in the primary checkout's `results/`. Keep images under test in the task's

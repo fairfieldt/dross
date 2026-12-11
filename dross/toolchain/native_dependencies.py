@@ -35,12 +35,22 @@ def _offline_cache_miss(text):
                 and "candidate versions found which didn't match" in text))
 
 
+def _host_triple(env):
+    for line in subprocess.check_output(['rustc', '-vV'], env=env, text=True).splitlines():
+        if line.startswith('host: '):
+            return line[len('host: '):].strip()
+    raise RuntimeError('rustc -vV names no host')
+
+
 def _fetch_locked(manifest, lock, target, env, evidence, timeout, *, build_std=True):
     before = lock.read_bytes()
     base_command = ['cargo', 'fetch', '--locked', '--manifest-path', str(manifest)]
     standard_lock = None
     if target is not None:
-        base_command += ['--target', str(target)]
+        # The offline build that follows also wants every package whose dependency is
+        # active on the build host, compiled or not (surfman's wayland-sys on Linux, say).
+        # Fetching for the target alone passes only while an older fetch left them cached.
+        base_command += ['--target', str(target), '--target', _host_triple(env)]
         if build_std:
             base_command += ['-Zjson-target-spec', '-Zbuild-std=std,panic_abort',
                              '-Zbuild-std-features=compiler-builtins-mem']
