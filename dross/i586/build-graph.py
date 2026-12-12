@@ -63,6 +63,8 @@ DRIVERS = {
         ('atad', '', 'atad'),
         # ACPI on QEMU's pc: the SCI and the power button.
         ('acpid', '', 'acpid'),
+        # QEMU's RV100 at the panel's 1280x600, in place of the firmware framebuffer, as on the machine.
+        ('radeond', '', 'radeond'),
         # The VAIO's audio service, which finds no ALi M5451 here and says so.
         ('audiod', 'native', 'audiod'),
     ],
