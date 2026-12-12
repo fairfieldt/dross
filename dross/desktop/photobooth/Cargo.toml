@@ -1,0 +1,34 @@
+[package]
+name = "oscar-photobooth"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Takes four pictures in a row with a countdown and saves them as a photo strip, on the toolkit"
+
+[features]
+# The program itself: native on dross, with the camera connection and the Photobooth folder the launcher gives it.
+app = ["dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native", "dep:oscar-camera"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+oscar-image = { path = "../image" }
+# The camera's NV12 colours, as the Camera app shows them.
+oscar-camera-view = { path = "../camera" }
+# Baseline JPEG in integer arithmetic: no floating point and no SIMD, so the same code runs on a Pentium.
+jpeg-encoder = { version = "0.7", default-features = false }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+oscar-ui-native = { path = "../ui-native", optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+oscar-camera = { path = "../../user/camera", optional = true }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "oscar-photobooth"
+path = "src/bin/oscar-photobooth.rs"
+required-features = ["app"]
+test = false
+bench = false
