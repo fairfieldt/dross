@@ -84,7 +84,7 @@ broker = "@audioadmin=admin/audio @micadmin=admin/microphone @seatinjectadmin=ad
 settingsd = "@audiocontrol=volume"
 launcher = "@powermenu=power-menu"
 # The window server reports input and sustained drawing to powerd on `activity`, as on the machine.
-session = "@scanout=scanout @activity=activity @engine=engine"
+session = "@scanout=scanout @activity=activity"
 # The data volume is partition 2 of the disk's MBR table (i586/disk.py), which fsd reads when given its number.
 fsd = "%partition=2"
 # The machine's RTL8139 is there (00:0b.0) with no cable, as the VAIO's is without its port replicator. netd
