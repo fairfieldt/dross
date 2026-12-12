@@ -65,6 +65,40 @@ The prior Linux logs identify INDITE's onboard controller as 00:1b.0 (8086:1d20)
 
 Remaining: audible CS4208 output and headphone switching, continuous queued streams with cancellation, volume/mixing policy, device change events, Doom sound integration, recording, resampling, hotplug and HDMI audio.
 
+## The ALi M5451 (Sony VAIO PCG-C1MSX)
+
+On i586 audiod is the VAIO's sound: the ALi M5451 (PCI 10b9:5451) and the AC'97 codec on its primary link, which drive the
+speakers, the headphone jack and the built-in microphone. It is the same service as on the other machines: it registers
+`audio` through the broker (`src/provider.rs`), so programs open streams as they do on hallow and five; `microphone` and
+`microphone/state` (`src/capture.rs`), which the Recorder and the tray use; and the `control` endpoint settingsd's volume
+uses (`volume`). The pieces:
+
+- `src/ac97.rs`: the AC'97 2.3 codec through any link: reset and the ready wait, the vendor ID (read, not assumed), the
+  master and headphone volumes' resolution, the volume curve applied in the codec in 1.5 dB steps (master first, the PCM
+  output for what it can't reach), mute, and the ADC and microphone powered only while something records.
+- `src/m5451.rs`: the controller behind a `Bus` (ports, configuration space, DMA memory): the AC-link reset, the codec's
+  command handshake, two looping rings (channel 0 plays, channel 31 records, 4,096 frames each at 48 kHz, an interrupt
+  every half ring), filling 64 ms ahead, silence where nothing was written, underruns found and restarted, and a stop
+  that turns every channel and bus mastering off and proves the rings still before the memory goes back.
+- `src/m5451/model.rs` and `tests.rs`: a register-level model of the controller and codec on the host: the link that only
+  comes up after the reset pulse, a busy codec, the stimer, rings that move by elapsed time, interrupts on the shared
+  line, a channel that won't stop. `cargo test -p audiod` runs them.
+- `src/m5451/service.rs`: the service loop (x86 only). pcid gives the function; the rings are physical memory
+  (`@resource/dma-physical`, below 2 GiB for the controller's 31 bits); the interrupt is the shared line 9. A stop request
+  ends with bus mastering off and proven; a restart (`initctl restart audiod`) hands over the volume and the microphone's
+  endpoints, so a recording program sees dropped frames, not a closed microphone.
+
+Without an M5451 (vaio-vm, QEMU's pc) audiod says `no ALi M5451`, closes `control` so settingsd has no volume to set, and
+waits for its stop: programs run silent and the Recorder reports no microphone.
+
+What only the machine can show: the codec's vendor ID and its volume steps, that the AC-link comes up without the
+south-bridge writes Linux makes on revision 02 (below), the speakers and the headphone jack switching, how loud the
+built-in microphone is with its +20 dB boost, and interrupts arriving on line 9.
+
+Linux also writes the M1533's register 0x7c (a pulse on bit 27) and 0x59 (bit 7), and the M7101's 0xb8 (bit 5), when it
+starts a revision-02 M5451. audiod doesn't: no driver writes the ISA bridge on the VAIO (`vaio/HARDWARE.md`). If the link
+never comes up on the machine, these are the first suspects; the log line after the reset gives SCTRL and link control.
+
 ## Protected Apple speaker interlock
 
 `protection` is a driver-side `no_std` policy foundation. It enables no hardware
