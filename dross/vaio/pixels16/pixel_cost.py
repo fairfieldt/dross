@@ -3,7 +3,7 @@
 as a kit (vaio/pixels16/pixel-cost.conf).
 
   pixel_cost.py build             the kit: target/i586/pixel-cost.{kernel,bundle}
-  pixel_cost.py vm [--host HOST]  the same kit under KVM on HOST (voyage.tdf.sh) in QEMU's Pentium with MMX and ATI
+  pixel_cost.py vm [--host HOST]  the same kit under KVM on HOST (voyage.tdf.sh) in QEMU's Pentium (with MMX) and ATI
                                   RV100; the log and tables go to ~/dev/dross/results/vaio-pixels16-SHA-pixel-cost-vm/
   pixel_cost.py parse LOG --out DIR   the tables from any log with pixel-cost: lines (the machine's, from xp.py)
 
@@ -90,7 +90,7 @@ def main():
     sub.add_parser('build')
     vm = sub.add_parser('vm')
     vm.add_argument('--host', default='voyage.tdf.sh')
-    vm.add_argument('--cpu', default='pentium,+mmx', help="QEMU's CPU (pentium alone has no MMX in its CPUID)")
+    vm.add_argument('--cpu', default='pentium', help="QEMU's CPU (its pentium has MMX in CPUID, as the TM5800 has)")
     vm.add_argument('--out', type=Path)
     pa = sub.add_parser('parse')
     pa.add_argument('log', type=Path)

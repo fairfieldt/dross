@@ -60,9 +60,10 @@ drivers = [
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
     "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @disk=block %writable=1 %stop-ms=15000 %end-stop=1",
     # QEMU's ATI RV100 (user/radeond): no panel and no flat-panel table in its video BIOS, so the mode is the graph's,
-    # the VAIO panel's 1280x600 (user/radeond/tests/qemu.conf), on a surface at the end of video memory.
+    # the VAIO panel's 1280x600 (user/radeond/tests/qemu.conf), on a surface at the end of video memory. %depth=18 is
+    # what the machine's LVDS_GEN_CNTL says of its panel: 16-bit pixels, and the session composing at 16 bits, as there.
     "physical vbios 0xc0000 0x10000",
-    "service radeond @scanout=scanout @boot-log=boot-log @vbios=vbios %width=1280 %height=600",
+    "service radeond @scanout=scanout @boot-log=boot-log @vbios=vbios %width=1280 %height=600 %depth=18",
     # The VAIO's audio line as it is (vaio.toml), so this graph and its memory are the machine's. QEMU has no ALi M5451:
     # audiod says so, gives settingsd no volume and waits for its stop; programs run silent and the Recorder says it
     # has no microphone.
