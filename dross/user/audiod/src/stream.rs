@@ -152,6 +152,9 @@ impl Stream {
 pub struct Mixer {
     streams: Vec<Stream>,
     pub volume: Volume,
+    /// The device applies `volume` itself (an AC'97 codec's attenuators, crate::ac97): `mix` sums at unity gain
+    /// and only reports the volume.
+    pub in_hardware: bool,
 }
 impl Default for Mixer {
     fn default() -> Self {
@@ -160,7 +163,7 @@ impl Default for Mixer {
 }
 impl Mixer {
     pub const fn new() -> Self {
-        Self { streams: Vec::new(), volume: Volume::DEFAULT }
+        Self { streams: Vec::new(), volume: Volume::DEFAULT, in_hardware: false }
     }
     pub fn open(&mut self, key: u64) -> Result<(), Error> {
         if self.streams.iter().any(|s| s.key == key) {
@@ -200,7 +203,7 @@ impl Mixer {
     }
     /// Fill `out` and return how many frames carried any stream data.
     pub fn mix(&mut self, out: &mut [[i32; 4]]) -> usize {
-        let gain = self.volume.gain_q16() as i64;
+        let gain = if self.in_hardware { 65_536 } else { self.volume.gain_q16() as i64 };
         let mut live = 0;
         for frame in out.iter_mut() {
             let (mut l, mut r, mut any) = (0i64, 0i64, false);
@@ -275,6 +278,12 @@ mod tests {
         m.write(1, &bytes(&[[8000, 8000]])).unwrap();
         m.mix(&mut out[..1]);
         assert_eq!(out[0], [0; 4]);
+        // A device that applies the volume itself gets the streams at unity.
+        m.in_hardware = true;
+        m.write(1, &bytes(&[[8000, -8000]])).unwrap();
+        m.mix(&mut out[..1]);
+        assert_eq!((out[0][0] >> 16, out[0][1] >> 16), (8000, -8000));
+        m.in_hardware = false;
         let half = vec![0u8; QUEUE_FRAMES * 4];
         assert_eq!(m.write(1, &half), Ok(QUEUE_FRAMES));
         assert_eq!(m.write(1, &[0; 4]), Err(Error::ShouldWait));
