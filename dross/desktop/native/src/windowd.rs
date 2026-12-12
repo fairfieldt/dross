@@ -573,7 +573,32 @@ fn connect(
     true
 }
 
-/// Tell the power coordinator of input (the display's idle policy), at most once a second.
+/// Sustained drawing, for the power coordinator's CPU policy (user/powerd/src/cpu_performance.rs): a frame less than
+/// `FRAME_GAP_NS` after the one before is an animation, a scroll or a game, reported as "drew" at most every
+/// `REPORT_NS`; a lone frame (a caret's blink every 530 ms, a clock's minute) isn't. Input is reported apart ("used").
+#[derive(Default)]
+struct Drawing {
+    last_frame: u64,
+    sent: u64,
+}
+impl Drawing {
+    const FRAME_GAP_NS: u64 = 100_000_000;
+    /// Within powerd's hold (1.5 s), with room for a late report.
+    const REPORT_NS: u64 = 250_000_000;
+    /// A frame drawn at `now`: whether to report it.
+    fn frame(&mut self, now: u64) -> bool {
+        let sustained = self.last_frame != 0 && now.saturating_sub(self.last_frame) < Self::FRAME_GAP_NS;
+        self.last_frame = now;
+        let due = self.sent == 0 || now.saturating_sub(self.sent) >= Self::REPORT_NS;
+        if sustained && due {
+            self.sent = now;
+        }
+        sustained && due
+    }
+}
+
+/// Tell the power coordinator of input (the display's idle policy, and the CPU's hold), at most once a second. Called
+/// before the input is handed on: a program woken later runs after the coordinator.
 fn report_activity(activity: Option<Handle>, sent: &mut u64) {
     let Some(channel) = activity else { return };
     let now = sys::clock();
@@ -1288,9 +1313,11 @@ fn run_common(
     // The seat's writers apart, so that one starting again lets go of what it held (without a seat thread).
     let mut writers = SeatWriters::default();
     let mut seat_open = true;
-    // The power coordinator's channel for the display's idle policy: "used" when input arrives, at most once a second.
+    // The power coordinator's channel for the display's idle policy and the CPU's hold: "used" when input arrives, at
+    // most once a second, and "drew" while frames come as an animation's do (`Drawing`).
     let activity = b.handle("activity");
     let mut activity_sent = 0u64;
+    let mut drawing = Drawing::default();
     let mut touch_latency = oscar_desktop::latency::Samples::default();
     loop {
         match read(control, &mut bytes, 0) {
@@ -1309,21 +1336,21 @@ fn run_common(
                 let Some(input) = thread.queue.lock().pop_front() else {
                     break;
                 };
+                report_activity(activity, &mut activity_sent);
                 note_touch(&mut touch_latency, &input);
                 if repeat.observe(&input, sys::clock()) {
                     seat.push(scale_input(input, scale), |input| {
                         queue(&mut connections, server.input(input))
                     });
                 }
-                report_activity(activity, &mut activity_sent);
             }
         } else if seat_open {
             let mut deliver = |input: Input| {
+                report_activity(activity, &mut activity_sent);
                 note_touch(&mut touch_latency, &input);
                 if repeat.observe(&input, sys::clock()) {
                     seat.push(scale_input(input, scale), |input| queue(&mut connections, server.input(input)));
                 }
-                report_activity(activity, &mut activity_sent);
             };
             let read = read_seat(input, &mut bytes, 0, SEAT_BATCH, &mut writers, &mut |m| pointer.input(m), &mut deliver);
             match read {
@@ -1342,8 +1369,8 @@ fn run_common(
         }
         server.tick(sys::clock());
         if let Some(input) = repeat.due(sys::clock()) {
-            seat.push(input, |input| queue(&mut connections, server.input(input)));
             report_activity(activity, &mut activity_sent);
+            seat.push(input, |input| queue(&mut connections, server.input(input)));
         }
         seat.flush(|input| queue(&mut connections, server.input(input)));
         if let Some(thread) = &seat_thread {
@@ -1442,10 +1469,10 @@ fn run_common(
         {
             let x = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
             let y = i32::from_le_bytes(bytes[8..12].try_into().unwrap());
+            report_activity(activity, &mut activity_sent);
             for down in [true, false] {
                 queue(&mut connections, server.input(Input::Pointer { x, y, down }));
             }
-            report_activity(activity, &mut activity_sent);
         }
         if let Some((channel, 4)) = asked
             && bytes[..4] == *SCREENSHOT
@@ -1810,6 +1837,9 @@ fn run_common(
             }
         }
         let first = server.is_dirty() && !presented;
+        if let Some(channel) = activity.filter(|_| server.is_dirty() && drawing.frame(sys::clock())) {
+            let _ = sys::channel_write(channel, b"drew", &[]);
+        }
         if render(&mut server, &mut display).is_err() {
             dross_rt::println!("windowd: a frame failed; ending");
             return 1;
@@ -1837,6 +1867,33 @@ mod pending_tests;
 
 #[path = "windowd_cost.rs"]
 pub mod cost;
+
+#[cfg(test)]
+mod drawing_tests {
+    use super::Drawing;
+    const MS: u64 = 1_000_000;
+
+    #[test]
+    fn a_blinking_caret_or_a_lone_frame_is_not_sustained_drawing() {
+        let mut drawing = Drawing::default();
+        // Frames 530 ms apart (the caret), and one long after.
+        assert!((1..20).all(|n| !drawing.frame(n * 530 * MS)));
+        assert!(!drawing.frame(60_000 * MS));
+    }
+
+    #[test]
+    fn an_animation_is_reported_at_most_every_250_ms() {
+        let mut drawing = Drawing::default();
+        let reported: alloc::vec::Vec<u64> = (0..61).map(|n| 1000 * MS + n * 16 * MS).filter(|&t| drawing.frame(t)).collect();
+        // The first frame has nothing before it; the second reports; then every 250 ms of 16 ms frames.
+        assert_eq!(reported.first(), Some(&(1016 * MS)));
+        assert!(reported.windows(2).all(|w| w[1] - w[0] >= 250 * MS && w[1] - w[0] < 270 * MS));
+        assert_eq!(reported.len(), 4);
+        // After a pause, the animation's second frame reports again at once.
+        assert!(!drawing.frame(5000 * MS));
+        assert!(drawing.frame(5016 * MS));
+    }
+}
 
 #[cfg(test)]
 mod budget_tests {

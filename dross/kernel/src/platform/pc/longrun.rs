@@ -229,3 +229,100 @@ pub fn boot_window(found: Window, counter: &Counter) -> Window {
         _ => Window::whole(found.performance),
     }
 }
+
+/// Speeds a residency report keeps apart: the table's, and any other the status leaf reports.
+pub const MAX_SEEN: usize = 8;
+
+/// Where the time went between two reports: at each speed, running and halted, as `cpufreq.rs` puts each span (at
+/// the speed it read for it). Then the window's share: the time it held the speed's floor above the slowest (powerd's hold while the machine is
+/// in use), and how many times it was set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Residency {
+    mhz: [u32; MAX_SEEN],
+    running: [u64; MAX_SEEN],
+    halted: [u64; MAX_SEEN],
+    seen: usize,
+    /// Time at speeds past `MAX_SEEN` others.
+    other: u64,
+    /// Looks that found another speed than the look before.
+    changes: u32,
+    last_mhz: u32,
+    /// Time with the window's low bound above 0, and the windows set.
+    floored: u64,
+    sets: u32,
+}
+
+impl Residency {
+    pub const fn new() -> Self {
+        Residency {
+            mhz: [0; MAX_SEEN],
+            running: [0; MAX_SEEN],
+            halted: [0; MAX_SEEN],
+            seen: 0,
+            other: 0,
+            changes: 0,
+            last_mhz: 0,
+            floored: 0,
+            sets: 0,
+        }
+    }
+
+    /// `ticks` spent at `mhz` (read at its end), halted or running.
+    pub fn span(&mut self, mhz: u32, ticks: u64, halted: bool) {
+        if self.last_mhz != 0 && mhz != self.last_mhz {
+            self.changes += 1;
+        }
+        self.last_mhz = mhz;
+        let at = match self.mhz[..self.seen].iter().position(|&m| m == mhz) {
+            Some(at) => at,
+            None if self.seen < MAX_SEEN => {
+                self.mhz[self.seen] = mhz;
+                self.seen += 1;
+                self.seen - 1
+            }
+            None => {
+                self.other += ticks;
+                return;
+            }
+        };
+        let slot = if halted { &mut self.halted[at] } else { &mut self.running[at] };
+        *slot += ticks;
+    }
+
+    /// `ticks` under a window with a floor above the slowest speed, or not; and a window set at its end.
+    pub fn window(&mut self, ticks: u64, floored: bool, set: bool) {
+        if floored {
+            self.floored += ticks;
+        }
+        self.sets += set as u32;
+    }
+
+    /// For the vitals line, over `total` ticks, then cleared for the next (keeping the last speed seen):
+    /// `; at MHz: 867 2.1% (busy 1.9%), 367 95.0% (busy 4.0%); 12 changes; floor held 2.3%, 8 sets`. Shares are to a
+    /// tenth of a percent of `total`.
+    pub fn report(&mut self, out: &mut impl core::fmt::Write, total: u64) {
+        let share = |ticks: u64| {
+            let tenths = (ticks as u128 * 1000 / total.max(1) as u128) as u64;
+            (tenths / 10, tenths % 10)
+        };
+        let mut order = [0usize; MAX_SEEN];
+        for (i, slot) in order.iter_mut().enumerate() {
+            *slot = i;
+        }
+        let order = &mut order[..self.seen];
+        order.sort_unstable_by(|&a, &b| self.mhz[b].cmp(&self.mhz[a]));
+        let _ = write!(out, "; at MHz:");
+        for (n, &i) in order.iter().enumerate() {
+            let (s, st) = share(self.running[i] + self.halted[i]);
+            let (b, bt) = share(self.running[i]);
+            let _ = write!(out, "{} {} {s}.{st}% (busy {b}.{bt}%)", if n == 0 { "" } else { "," }, self.mhz[i]);
+        }
+        if self.other != 0 {
+            let (s, st) = share(self.other);
+            let _ = write!(out, ", others {s}.{st}%");
+        }
+        let (f, ft) = share(self.floored);
+        let _ = write!(out, "; {} changes; floor held {f}.{ft}%, {} sets", self.changes, self.sets);
+        *self = Residency { last_mhz: self.last_mhz, ..Residency::new() };
+    }
+}

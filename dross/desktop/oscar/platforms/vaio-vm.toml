@@ -23,14 +23,15 @@ network-optional = true
 channels = ["channel seat 3", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
             "channel acpi-routed", "channel acpi-events", "channel audioadmin", "channel micadmin",
             "channel audiocontrol", "channel sessiondone", "channel powersystem", "channel powermenu",
-            "channel powerready", "channel scanout"]
+            "channel powerready", "channel scanout", "channel activity"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
     # (`@resource/system=system-reset`: ACPI's reset register and S5, i586/README.md). init's bounded drain before it
     # finishes the disks and stops the `%end-stop` services. A session end that doesn't finish in 60 s restarts anyway.
-    # `cpu-performance` is LongRun's window on the machine; QEMU's CPU has none, so powerd logs that and leaves it.
-    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpi-events=events @resource/cpu-performance=cpu-performance",
+    # `cpu-performance` is LongRun's window on the machine, which powerd holds at the top while the window server reports
+    # input or drawing on `activity`; QEMU's CPU has none, so powerd logs that once and leaves it.
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpi-events=events @resource/cpu-performance=cpu-performance @activity=activity",
     "require powerready 5000 7265616479",
     # ACPI on QEMU's pc (user/acpid, `pc.rs`; the ports and the HPET its FADT and DSDT name, as user/acpid/test-qemu.py
     # gives them): the SCI on line 9 and the power button, to powerd. QEMU has no EC, battery, lid or SPIC. Before the
@@ -73,7 +74,8 @@ tray-rules = "microphone/state:microphone"
 broker = "@audioadmin=admin/audio @micadmin=admin/microphone"
 settingsd = "@audiocontrol=volume"
 launcher = "@powermenu=power-menu"
-session = "@scanout=scanout"
+# The window server reports input and sustained drawing to powerd on `activity`, as on the machine.
+session = "@scanout=scanout @activity=activity"
 # The data volume is partition 2 of the disk's MBR table (i586/disk.py), which fsd reads when given its number.
 fsd = "%partition=2"
 # The machine's RTL8139 is there (00:0b.0) with no cable, as the VAIO's is without its port replicator; QEMU has no
