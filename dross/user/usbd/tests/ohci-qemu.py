@@ -11,9 +11,10 @@ QMP when usbd says `input ready`, plugs and pulls devices, and checks the guest'
 host holds what the guest wrote. What it checks is printed as `ok`/`FAIL` lines.
 
 Scenarios: devices (keyboard, mouse and stick on root ports), hub (the same behind a hub, and a keyboard behind two),
-hotplug (a keyboard and the stick pulled and plugged again, the stick during reads), restart (init restarts usbd twice
-with everything attached), shared (an edu device raising interrupts on the controller's line all the while), two (two
-controllers on one line, each with its own usbd).
+hotplug (a keyboard on a root port and the stick behind a hub pulled and plugged again, the stick during reads),
+restart (init restarts usbd twice with everything attached behind a hub), shared (an edu device raising interrupts on
+the controller's line all the while), two (two controllers on one line, each with its own usbd). All but devices put a
+hub between a root port and the stick or an input device.
 """
 import json, os, re, socket, subprocess, sys, time
 
@@ -36,22 +37,26 @@ def stick(port, bus='ohci.0'):
     return f'usb-storage,bus={bus},port={port},drive=stick,id=stick'
 
 
+# The VAIO's network adapter sits behind a hub on an OHCI port, so every scenario but `devices` (which checks devices
+# straight on root ports) has a hub between a root port and the stick or an input device.
+HUB1 = ['-device', 'usb-hub,bus=ohci.0,port=1,id=hub1']
 DEVICES = {
     'devices': OHCI + STICK + ['-device', 'usb-kbd,bus=ohci.0,port=1,id=kbd', '-device', 'usb-mouse,bus=ohci.0,port=2,id=mouse',
                                '-device', stick(3)],
-    'hub': OHCI + STICK + ['-device', 'usb-hub,bus=ohci.0,port=1,id=hub1', '-device', 'usb-kbd,bus=ohci.0,port=1.1,id=kbd',
-                           '-device', 'usb-mouse,bus=ohci.0,port=1.2,id=mouse', '-device', stick('1.3'),
-                           '-device', 'usb-hub,bus=ohci.0,port=2,id=hub2', '-device', 'usb-hub,bus=ohci.0,port=2.1,id=hub3',
-                           '-device', 'usb-kbd,bus=ohci.0,port=2.1.1,id=kbd2'],
-    'hotplug': OHCI + STICK + ['-device', 'usb-kbd,bus=ohci.0,port=1,id=kbd', '-device', 'usb-mouse,bus=ohci.0,port=2,id=mouse',
-                               '-device', stick(3)],
-    'restart': OHCI + STICK + ['-device', 'usb-kbd,bus=ohci.0,port=1,id=kbd', '-device', 'usb-mouse,bus=ohci.0,port=2,id=mouse',
-                               '-device', stick(3)],
-    'shared': OHCI + STICK + ['-device', 'edu,addr=8', '-device', 'usb-kbd,bus=ohci.0,port=1,id=kbd',
-                              '-device', 'usb-mouse,bus=ohci.0,port=2,id=mouse', '-device', stick(3)],
-    'two': OHCI + STICK + ['-device', 'pci-ohci,id=ohci2,addr=8', '-device', 'usb-kbd,bus=ohci.0,port=1,id=kbd',
-                           '-device', stick(2), '-device', 'usb-mouse,bus=ohci2.0,port=1,id=mouse',
-                           '-device', 'usb-kbd,bus=ohci2.0,port=2,id=kbd2'],
+    'hub': OHCI + STICK + HUB1 + ['-device', 'usb-kbd,bus=ohci.0,port=1.1,id=kbd',
+                                  '-device', 'usb-mouse,bus=ohci.0,port=1.2,id=mouse', '-device', stick('1.3'),
+                                  '-device', 'usb-hub,bus=ohci.0,port=2,id=hub2', '-device', 'usb-hub,bus=ohci.0,port=2.1,id=hub3',
+                                  '-device', 'usb-kbd,bus=ohci.0,port=2.1.1,id=kbd2'],
+    # The keyboard comes and goes on a root port, the stick on a hub's.
+    'hotplug': OHCI + STICK + ['-device', 'usb-kbd,bus=ohci.0,port=1,id=kbd', '-device', 'usb-hub,bus=ohci.0,port=2,id=hub2',
+                               '-device', 'usb-mouse,bus=ohci.0,port=2.1,id=mouse', '-device', stick('2.2')],
+    'restart': OHCI + STICK + HUB1 + ['-device', 'usb-kbd,bus=ohci.0,port=1.1,id=kbd',
+                                      '-device', 'usb-mouse,bus=ohci.0,port=1.2,id=mouse', '-device', stick('1.3')],
+    'shared': OHCI + STICK + HUB1 + ['-device', 'edu,addr=8', '-device', 'usb-kbd,bus=ohci.0,port=1.1,id=kbd',
+                                     '-device', 'usb-mouse,bus=ohci.0,port=1.2,id=mouse', '-device', stick('1.3')],
+    'two': OHCI + STICK + HUB1 + ['-device', 'pci-ohci,id=ohci2,addr=8', '-device', 'usb-kbd,bus=ohci.0,port=1.1,id=kbd',
+                                  '-device', stick('1.2'), '-device', 'usb-mouse,bus=ohci2.0,port=1,id=mouse',
+                                  '-device', 'usb-kbd,bus=ohci2.0,port=2,id=kbd2'],
 }
 
 failures = []
@@ -135,6 +140,11 @@ class Qmp:
         self.call('device_del', id=id)
 
 
+def settle():
+    """A keyboard's first 50 ms of reports are drained (Linux usbhid_open); QEMU's key could land in them."""
+    time.sleep(1)
+
+
 def enumerated(log, place, what, timeout=60):
     return log.wait(rf'usbd: ohci 00:0[48]\.0 port {re.escape(place)}: {what}', timeout=timeout)
 
@@ -157,6 +167,7 @@ def hub(log, q):
     enumerated(log, '1.2', 'mouse ready')
     enumerated(log, '1.3', r'address \d+, .*mass storage')
     enumerated(log, '2.1.1', 'keyboard ready')
+    settle()
     # The keyboard made last takes QEMU's keys: the one behind two hubs. Then it leaves, and the other has them.
     q.key('c')
     log.wait(r'usbd-check: seat 1: run \d+: key c', what='the keyboard behind two hubs typed c')
@@ -168,19 +179,22 @@ def hub(log, q):
 def hotplug(log, q):
     log.wait(r'usbd: input ready')
     enumerated(log, '1', 'keyboard ready')
+    enumerated(log, '2.1', 'mouse ready')
+    enumerated(log, '2.2', r'address \d+, .*mass storage')
     q.remove('kbd')
     enumerated(log, '1', r'address \d+ removed')
     q.add('usb-kbd', bus='ohci.0', port='1', id='kbd')
     log.wait(r'usbd: ohci 00:04\.0 port 1: keyboard ready', count=2, what='the keyboard came back')
+    settle()
     q.key('d')
     log.wait(r'usbd-check: unplug: reading', timeout=60)
     time.sleep(1.5)
     q.remove('stick')
     log.wait(r'usbd-check: unplug: a request failed with -?\d+ after \d+ ms', timeout=60)
     log.wait(r'usbd: (disk: removed during a transfer|.*left during a transfer)', what='the stick left with a transfer in flight')
-    enumerated(log, '3', r'address \d+ removed')
+    enumerated(log, '2.2', r'address \d+ removed')
     log.wait(r'usbd: disk: removed; its window is kept for its client')
-    q.add('usb-storage', bus='ohci.0', port='3', drive='stick', id='stick')
+    q.add('usb-storage', bus='ohci.0', port='2.2', drive='stick', id='stick')
     log.wait(r'usbd-check: unplug: the disk is back', timeout=60)
     q.key('a'); q.key('b'); q.point()
 
@@ -188,7 +202,8 @@ def hotplug(log, q):
 def restart(log, q):
     for run in range(1, 4):
         log.wait(r'usbd: input ready', count=run, timeout=180, what=f'run {run}: input ready')
-        enumerated(log, '1', 'keyboard ready')
+        enumerated(log, '1.1', 'keyboard ready')
+        settle()
         q.key('a')
         if run == 1:
             q.key('b'); q.point()
@@ -204,15 +219,17 @@ def shared(log, q):
     print(f'lines: {lines}')
     check('the controller and the edu device share one interrupt line',
           len({n for _, n in lines}) == 1 and {d for d, _ in lines} == {'4', '8'})
+    settle()
     q.key('a'); q.key('b'); q.point()
     log.wait(r'usbd-check: edu: (\d+) of \1 interrupts arrived', timeout=120)
 
 
 def two(log, q):
     log.wait(r'usbd: input ready', count=2)
-    log.wait(r'usbd: ohci 00:04\.0 port 1: keyboard ready')
+    log.wait(r'usbd: ohci 00:04\.0 port 1\.1: keyboard ready')
     log.wait(r'usbd: ohci 00:08\.0 port 2: keyboard ready')
     log.wait(r'usbd: ohci 00:08\.0 port 1: mouse ready')
+    settle()
     lines = re.findall(r'pcid: 00:0([48])\.0 interrupts on line (\d+)', log.text())
     print(f'lines: {lines}')
     check('the two controllers share one interrupt line', len({n for _, n in lines}) == 1 and len(lines) == 2)
