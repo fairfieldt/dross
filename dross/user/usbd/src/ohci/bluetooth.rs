@@ -2,7 +2,8 @@
 //! link v1 (`user/hci-link/PROTOCOL.md`): Info when the controller is set up, whole HCI packets both ways, Gone when it
 //! leaves (the client keeps the channel; the next controller on it sends Info), and Info or Gone for a Query. The
 //! shape is the Ethernet adapters' (`network.rs`): transfers kept queued on the controller's pipes, each one's end
-//! acted on wherever it is noticed, and nothing here ever waits.
+//! acted on wherever it is noticed, and nothing here waits but for the two frames taking back the ACL reads when the
+//! last link closes. The bulk IN endpoint is read only while an ACL link is open (`btusb::Links`).
 //!
 //! Memory, from the device's DMA group (given back with it), about 5 KiB: `EVENTS` interrupt and `ACL_IN` bulk
 //! transfers of one packet each, `COMMANDS` command slots (setup packet and command), `ACL_OUT` ACL slots of a whole
@@ -83,6 +84,8 @@ pub(super) struct Hci {
     /// Failed transfers in a row: events, ACL in, commands, ACL out.
     errors: [u32; 4],
     stats: Stats,
+    /// The controller's open ACL links: the bulk IN endpoint is read only while there is one.
+    links: btusb::Links,
 }
 
 #[derive(Default)]
@@ -188,7 +191,7 @@ impl Usb {
             event_rx: Reassembler::new(PacketKind::Event, 2 + 255),
             acl_rx: Reassembler::new(PacketKind::Acl, ACL_SLOT),
             to_host: VecDeque::new(), commands: VecDeque::new(), acl: VecDeque::new(), errors: [0; 4],
-            stats: Stats { since: sys::clock(), ..Stats::default() },
+            stats: Stats { since: sys::clock(), ..Stats::default() }, links: btusb::Links::default(),
         };
         hci.to_host.push_back(link::encode(Message::Info(info)).unwrap());
         let Some(b) = self.bluetooth.as_mut() else { return false };
@@ -211,7 +214,7 @@ impl Usb {
 
     fn bluetooth_take(&mut self, d: Done) {
         let Some(h) = self.bluetooth.as_mut().and_then(|b| b.hci.as_mut()) else { return };
-        let Hci { buffer, to_host, stats, event_rx, acl_rx, errors, .. } = h;
+        let Hci { buffer, to_host, stats, event_rx, acl_rx, errors, links, .. } = h;
         if d.ed == h.events || d.ed == h.acl_in {
             let events = d.ed == h.events;
             let (queued, at, i) = if events { (&mut h.events_queued, EVENTS_AT, 0) } else { (&mut h.acl_in_queued, ACL_IN_AT, 1) };
@@ -232,7 +235,12 @@ impl Usb {
             dma_acquire();
             let piece = &buffer.slice()[at + slot * PIECE..][..d.actual.min(PIECE)];
             let kind = if events { PacketKind::Event } else { PacketKind::Acl };
-            rx.push(piece, |p| Hci::deliver(to_host, stats, kind, p));
+            rx.push(piece, |p| {
+                if events {
+                    links.event(p);
+                }
+                Hci::deliver(to_host, stats, kind, p)
+            });
         } else if d.ed == h.acl_out {
             let Some(n) = h.acl_out_queued.iter().position(|&(x, _)| x == d.xfer) else { return };
             h.acl_out_queued.remove(n);
@@ -276,7 +284,8 @@ impl Usb {
             }
             let (len, count) = match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
                 Ok(got) => got,
-                Err(Error::ShouldWait) => break,
+                // Nothing there: a read that may not wait ends at once with TimedOut.
+                Err(Error::ShouldWait | Error::TimedOut) => break,
                 Err(e) => {
                     println!("bluetooth on hci: the client's channel failed ({e:?}); not serving it");
                     b.dead = true;
@@ -324,6 +333,7 @@ impl Usb {
         // Commands: the setup packet and the command in one slot, a control transfer on the default pipe.
         while h.commands_queued.len() < COMMANDS && h.errors[2] <= ERRORS && self.e.room_for(2) {
             let Some(command) = h.commands.pop_front() else { break };
+            h.links.command(&command);
             let slot = h.next[2];
             h.next[2] = (slot + 1) % COMMANDS;
             let at = COMMANDS_AT + slot * COMMAND_SLOT;
@@ -373,7 +383,13 @@ impl Usb {
                 }
             }
         }
-        while h.acl_in_queued.len() < ACL_IN && h.errors[1] <= ERRORS && room(h) {
+        // ACL data only while a link is open (`btusb::Links`): the last one closed, the reads waiting are taken back.
+        if !h.links.open() && !h.acl_in_queued.is_empty() {
+            let _ = self.e.cancel(h.acl_in, false);
+            h.acl_in_queued.clear();
+            h.acl_rx.clear();
+        }
+        while h.links.open() && h.acl_in_queued.len() < ACL_IN && h.errors[1] <= ERRORS && room(h) {
             let slot = h.next[1];
             h.next[1] = (slot + 1) % ACL_IN;
             match self.e.transfer(h.acl_in, iova + (ACL_IN_AT + slot * PIECE) as u32, h.acl_len) {

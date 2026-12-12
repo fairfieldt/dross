@@ -49,10 +49,97 @@ pub fn command_setup(len: usize) -> [u8; 8] {
 pub const MIN_COMMAND: usize = 3;
 pub const MAX_COMMAND: usize = 3 + 255;
 
+/// The controller's open ACL links, as the events passing through show them, so that the bulk IN endpoint is read
+/// only while one is open: ACL data comes on nothing else, and the controller holds what it has until it is read.
+/// An OHCI controller retries a bulk IN that is answered NAK all through every frame, so an idle radio kept read
+/// would keep it reading memory (and the machine out of C3) for nothing; QEMU's OHCI, which has one transfer in
+/// flight for the whole controller, would serve no other endpoint while one waits.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Links {
+    handles: alloc::vec::Vec<u16>,
+}
+
+impl Links {
+    /// More links than a controller of this kind can hold: past it, a handle isn't added (and reads go on).
+    const MOST: usize = 16;
+
+    pub fn open(&self) -> bool {
+        !self.handles.is_empty()
+    }
+
+    /// An event from the controller: Connection Complete (ACL) and LE Connection Complete (both forms) open a link,
+    /// Disconnection Complete closes it.
+    pub fn event(&mut self, packet: &[u8]) {
+        let handle = |at: usize| packet.get(at..at + 2).map(|h| u16::from_le_bytes([h[0], h[1]]) & 0x0fff);
+        let opened = match packet {
+            // Status, handle, address, link type 1 (ACL).
+            [0x03, _, 0, ..] if packet.get(11) == Some(&1) => handle(3),
+            // LE meta: subevent 0x01 or 0x0a (enhanced), status, handle.
+            [0x3e, _, 0x01 | 0x0a, 0, ..] => handle(4),
+            [0x05, _, 0, ..] => {
+                if let Some(h) = handle(3) {
+                    self.handles.retain(|&x| x != h);
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(h) = opened
+            && !self.handles.contains(&h)
+            && self.handles.len() < Self::MOST
+        {
+            self.handles.push(h);
+        }
+    }
+
+    /// A command to the controller: HCI_Reset ends every link.
+    pub fn command(&mut self, packet: &[u8]) {
+        if packet.starts_with(&[0x03, 0x0c]) {
+            self.handles.clear();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use oscar_hci_link::{Kind, Reassembler};
+
+    #[test]
+    fn acl_links_follow_the_events_and_reset() {
+        let mut l = Links::default();
+        assert!(!l.open());
+        // Connection Complete: a failed one, a SCO link, then an ACL link on handle 0x002a (flags bits ignored).
+        let complete = |status: u8, handle: u16, link: u8| {
+            alloc::vec![0x03, 11, status, handle as u8, (handle >> 8) as u8, 1, 2, 3, 4, 5, 6, link, 0]
+        };
+        l.event(&complete(0x04, 0x2a, 1));
+        l.event(&complete(0, 0x2b, 0));
+        assert!(!l.open());
+        l.event(&complete(0, 0x102a, 1));
+        assert!(l.open());
+        // LE Connection Complete and LE Enhanced Connection Complete.
+        l.event(&[0x3e, 19, 0x01, 0, 0x40, 0x00, 0, 0, 1, 2, 3, 4, 5, 6, 0x18, 0, 0, 0, 0x48, 0, 0]);
+        l.event(&[0x3e, 31, 0x0a, 0, 0x41, 0x00]);
+        // A failed disconnection leaves it; each success closes one.
+        l.event(&[0x05, 4, 0x0c, 0x2a, 0, 0x13]);
+        for h in [0x2a, 0x40, 0x41] {
+            assert!(l.open());
+            l.event(&[0x05, 4, 0, h, 0, 0x13]);
+        }
+        assert!(!l.open());
+        // A SCO handle's disconnection and short events change nothing.
+        l.event(&complete(0, 0x2c, 1));
+        l.event(&[0x05, 4, 0, 0x2b, 0, 0x13]);
+        l.event(&[0x03, 1, 0]);
+        l.event(&[0x05]);
+        assert!(l.open());
+        // HCI_Reset ends them; other commands don't.
+        l.command(&[0x01, 0x04, 5, 0x33, 0x8b, 0x9e, 8, 0]);
+        assert!(l.open());
+        l.command(&[0x03, 0x0c, 0]);
+        assert!(!l.open());
+    }
 
     /// A CSR BlueCore module as Linux's lsusb shows them: interface 0 with the interrupt IN (16 bytes, every 1 ms) and
     /// the bulk pair (64 bytes), interface 1 with two of its isochronous settings, and a DFU interface.
