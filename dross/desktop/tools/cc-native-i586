@@ -1,0 +1,8 @@
+#!/bin/sh
+# cc-native's counterpart for 32-bit x86 native programs: the instructions of i586/i586-unknown-none.json, a Pentium's.
+# Zig's own baseline for 32-bit x86 has SSE2, CMOV and the multi-byte NOP, which such a CPU faults on.
+for a in "$@"; do
+    shift
+    case "$a" in --target=*) ;; *) set -- "$@" "$a" ;; esac
+done
+exec zig cc -target x86-linux-musl -mcpu=pentium -ffreestanding -fno-stack-protector -fno-pic -fno-sanitize=undefined -DNDEBUG "$@"

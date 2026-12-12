@@ -48,6 +48,52 @@ Both run on the Linux machine: `disk.py` needs GRUB's `grub-mkimage` (GRUB 2.12)
 KVM, `sfdisk`, `fsck.fat` and `grub-fstest`. Of this tree they need only `i586/*.py` and `tools/pinned.py`, in
 those two directories, and a build.
 
+## Native programs
+
+Programs are built for `i586/i586-unknown-none.json`: a Pentium's instructions, with the x87 for floating point.
+A C compiler's default for 32-bit x86 is newer than that (Zig's has SSE2 and CMOV), and KVM runs whatever the
+host's CPU has, so a wrong instruction would show only on the machine. `check-instructions.py` reads programs,
+objects and archives and names every instruction a Pentium lacks:
+
+```sh
+./i586/check-instructions.py target/i586-unknown-none/release/fsd
+```
+
+Desktop programs build with the catalog's recipes (`desktop/tools/app_catalog.py`, architecture `i586`), which
+give cargo the target and its unstable flags and send C through `desktop/tools/cc-native-i586`.
+
+`test-native.py` builds, checks, boots and judges the native programs that need no device, on a machine with KVM
+from one without:
+
+```sh
+./i586/test-native.py HOST DIR [storage | services | text | ui]...
+ACCEL=tcg ./i586/test-native.py HOST DIR      # QEMU's own Pentium
+```
+
+`storage` is fsd on an ext4 image that ramdiskd serves from a boot module, written and verified across a restart
+of fsd. `services` adds powerd, the resource service and the settings service. `text` and `ui` render the text
+corpus and the toolkit's scenes on the x87 and compare them with the host's goldens.
+
+Memory a native program takes is pinned, and this machine has 112 MB for everything: a 32-bit program's heap grows
+2 MiB at a time (`user/rt/src/heap.rs`), and fsd keeps smaller caches (`user/fsd/README.md`). `memory-check`
+(`user/service-check`) logs the free memory at a point of a boot and fails below a floor; the cases above run it.
+
+## On the Sony VAIO
+
+The VAIO keeps Windows XP and its disk layout: Dross is files on C: that XP's loader reaches through one more line
+in `C:\boot.ini` (`C:\g2ldr.mbr="Dross"`, then GRUB's `g2ldr`, then `/dross/grub.cfg` with `disk.py`'s menu). XP
+stays the default. `vaio/xp.py` puts the files there and the line in, and takes them out again, over the direct
+cable through XP's telnet service (see its header for the login file and the one command XP's keyboard needs
+after each boot):
+
+```sh
+./vaio/xp.py status
+./vaio/xp.py install target/i586/NAME.kernel target/i586/NAME.bundle G2LDR G2LDR_MBR
+./vaio/xp.py uninstall
+```
+
+`vaio/test_xp.py` checks the boot.ini edits; the rest is proven only on the machine.
+
 ## What the kernel requires
 
 A 586 with an FPU, a time stamp counter, 4 MiB pages and CMPXCHG8B (`cpu::Features::require`); two 8259

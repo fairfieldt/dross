@@ -55,6 +55,11 @@ entries (results/dross/rwfs-20261103/tuning). Its allocation failures return err
 through the adapter. Other library
 metadata and journal allocations use fsd's existing bounded process heap.
 
+All of fsd's memory is pinned once taken, and a 32-bit machine has at most 512 MiB. A 32-bit build is sized
+for that: 1024 block cache entries (4 MiB), and the cache of what was read, below, takes its memory 8 MiB at a
+time rather than 64 MiB and holds at least that much rather than at least 64 MiB. The queue of a writable
+mount is 32 MiB on every machine.
+
 File data doesn't go through that cache: lwext4 reads it straight from the device. Below lwext4, every read and write
 of the disk passes through a second cache, of 1/32 of the machine's RAM up to 1 GiB, in 64 KiB chunks, taken as it is read and never given back
 (`src/cache.rs`). Writes update it, and nothing else writes to the volume, so it can't go stale. A compile's libraries are
