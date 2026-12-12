@@ -34,12 +34,23 @@ boots it there and brings the log back:
 ./i586/run-remote.sh HOST DIR selftest target/i586/selftest.serial.log [extra QEMU arguments]
 ```
 
+A disk image that a BIOS boots, for the machine's hard disk or a USB stick, and the test that boots it in QEMU:
+
+```sh
+./i586/disk.py target/i586/disk.img target/i586/dross target/i586/selftest.bundle [--data EXT4]
+./i586/test-disk.py target/i586/dross target/i586/selftest.bundle target/i586/disk-test
+```
+
+Both run on the Linux machine: `disk.py` needs GRUB's `grub-mkimage` (GRUB 2.12) and `test-disk.py` QEMU with
+KVM, `sfdisk`, `fsck.fat` and `grub-fstest`. Of this tree they need only `i586/*.py` and `tools/pinned.py`, in
+those two directories, and a build.
+
 ## What the kernel requires
 
 A 586 with an FPU, a time stamp counter, 4 MiB pages and CMPXCHG8B (`cpu::Features::require`); two 8259
 interrupt controllers; an 8254 timer; a Multiboot 1 loader. It uses, when they are there: a CMOS clock, COM1,
-VGA text or a 32-bit framebuffer the loader set, ACPI tables (for power off and reset, and handed to the ACPI
-service).
+VGA text or a 32-bit framebuffer the loader set (see "The screen"), ACPI tables (for power off and reset, and
+handed to the ACPI service).
 
 It never uses an APIC, an HPET, PAE, global pages, SYSENTER or SSE, whether or not the CPU has them.
 
@@ -48,6 +59,36 @@ It never uses an APIC, an HPET, PAE, global pages, SYSENTER or SSE, whether or n
 The image is a Multiboot 1 kernel (`kernel/i586.ld`): GRUB's `multiboot` and `module` commands load it from a
 disk, QEMU's `-kernel` and `-initrd` in a VM. The one module is a boot bundle in `rv64/pack.py`'s format
 (plain or deflated), holding init, its `init.conf`, and the programs it starts.
+
+### From a disk
+
+`i586/disk.py` lays the disk out as `grub-bios-setup` would: GRUB's `boot.img` and the partition table in the
+first sector, its core image in the megabyte before the first partition, and a FAT32 partition with
+`/boot/grub/grub.cfg`, `/dross/kernel` and `/dross/bundle`. `--data` adds an ext4 volume (`linux/mkroot.py`) as
+partition 2. GRUB's code for a BIOS is a pinned Debian package, and `i586/grub.py` links core images from it for
+any other way of starting GRUB as well. The tool's own description has the sectors and fields.
+
+The menu has three entries: Dross, Dross on the text console, and the list of modes the video BIOS offers.
+
+### The screen
+
+The kernel draws its log on the VGA text screen, or on a framebuffer the loader set: 32-bit pixels with a byte
+for each colour, which is also all the display service's plain scanout takes. The kernel's Multiboot header asks
+for text, because that is the one screen every PC has and the one QEMU's `-kernel` leaves. On a disk, `grub.cfg`
+replaces the request after `multiboot` has read it (`set gfxpayload=`) with a list, best first: 1280x600 (the
+C1MSX's panel), 1024x600, 800x600 and 640x480, all 32-bit. GRUB sets the first one the video BIOS (VBE) offers,
+and text mode when it offers none. A header could name only one mode, and GRUB would add `auto` to it, which can
+end in a 16-bit mode nothing here draws on.
+
+The text screen has the log from its first byte. A framebuffer is device memory the kernel can map only once it
+has its frame allocator, so the log's start is kept until then and drawn first (`platform/pc/framebuffer.rs`); a
+kernel that stops earlier leaves a framebuffer black, and the menu's text entry is for that.
+
+QEMU's video BIOS has neither 1280x600 nor 1024x600 on either card (`-vga std`, `-device ati-vga,model=rv100`),
+so there the kernel gets 800x600. What the C1MSX's own BIOS offers only that machine can say: the menu's third
+entry lists it.
+
+### In the kernel
 
 `_start` (`platform/pc/mod.rs`) maps the first 512 MiB twice with 4 MiB pages, at 0 and at 3 GiB, turns paging
 on and jumps to the kernel proper, which is linked at 3 GiB + 1 MiB. `pc_boot` then takes the memory map from
