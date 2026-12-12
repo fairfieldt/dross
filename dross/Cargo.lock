@@ -234,6 +234,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atad"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "audiod"
 version = "0.1.0"
 dependencies = [

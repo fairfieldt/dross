@@ -1,0 +1,25 @@
+[package]
+name = "atad"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "The disks of a parallel ATA (IDE) channel, on the block protocol fsd reads"
+
+[dependencies]
+dross-rt = { path = "../rt", default-features = false }
+
+# The programs' entry point, heap and panic handler. The library's tests run on the build machine, which has its own.
+[target.'cfg(target_os = "none")'.dependencies]
+dross-rt = { path = "../rt" }
+
+[[bin]]
+name = "atad"
+path = "src/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "ata-check"
+path = "src/bin/ata-check.rs"
+test = false
+bench = false
