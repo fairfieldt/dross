@@ -518,3 +518,19 @@ fn random_edits_cant_break_it() {
         }
     }
 }
+
+#[test]
+fn lengths_are_the_f32_product_cut_to_mils() {
+    assert_eq!(Length::parse("0.7in"), Some(Length::Mils(700)));
+    assert_eq!(Length::parse("2.54cm"), Some(Length::Mils(999)));
+    assert_eq!(Length::parse("0in"), Some(Length::Mils(0)));
+    assert_eq!(Length::parse("-0in"), Some(Length::Mils(0)));
+    let units = [("in", 1000.0f32), ("cm", 393.7), ("mm", 39.37), ("pt", 1000.0 / 72.0), ("px", 1000.0 / 96.0)];
+    for (unit, per_inch) in units {
+        for thousandths in (0..1_000_000).step_by(7) {
+            let number = format!("{}.{:03}", thousandths / 1000, thousandths % 1000);
+            let cut = (number.parse::<f32>().unwrap() * per_inch) as u32;
+            assert_eq!(Length::parse(&format!("{number}{unit}")), Some(Length::Mils(cut)), "{number}{unit}");
+        }
+    }
+}
