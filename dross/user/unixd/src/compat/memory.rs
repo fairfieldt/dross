@@ -54,6 +54,10 @@ impl Memory {
     pub fn is_paged(&self) -> bool {
         self.cap.info.flags & 2 != 0
     }
+    /// A boot module, or a slice or view of one: no handle anywhere can change it (OBJECT_INFO flag bit 3).
+    pub fn is_immutable(&self) -> bool {
+        self.cap.info.flags & 8 != 0
+    }
     /// A pager filled it and has gone (OBJECT_INFO flag bit 4): what is stored in it reaches no file any more.
     pub fn pager_gone(&self) -> bool {
         self.cap.info.flags & 16 != 0

@@ -28,7 +28,11 @@ impl Environment {
     pub fn rootfs(&mut self, handle: Handle) -> Result<(), Error> {
         let source = alloc::sync::Arc::new(memory::Memory::adopt(handle)?);
         let data = match source.readonly_bytes() {
-            Ok(bytes) => bytes,
+            Ok(bytes) => {
+                // The archive's own pages, for a program in it to be loaded from without a copy.
+                linux::unix::vfs::root_image(bytes.as_ptr() as usize, source.clone());
+                bytes
+            }
             Err(_) => {
                 let size = usize::try_from(source.size()).map_err(|_| Error::InvalidArgs)?;
                 let mut bytes = Vec::new();

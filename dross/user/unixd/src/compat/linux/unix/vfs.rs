@@ -391,7 +391,8 @@ impl Node {
             drop(CONTENT_CACHE.lock().forget(self.cache_key(r)));
         }
     }
-    /// A file's whole contents as memory, to load a program from.
+    /// A file's whole contents as memory, to load a program from: a root file's own pages where they can be
+    /// (`root_pages`), or else a copy.
     pub fn image(&self) -> Result<Arc<crate::memory::Memory>, Errno> {
         if let Some(m) = self.content()? {
             return Ok(m);
@@ -400,6 +401,11 @@ impl Node {
             return Ok(m);
         }
         let data = self.data.lock();
+        if let Cow::Borrowed(bytes) = &*data
+            && let Some(pages) = root_pages(bytes)
+        {
+            return Ok(pages);
+        }
         let m = crate::memory::Memory::anonymous(
             (data.len() as u64).next_multiple_of(4096).max(4096),
             false,
@@ -478,6 +484,50 @@ impl Node {
         Ok(data[from..from + len.min(data.len() - from)].to_vec())
     }
 }
+/// The root archive's memory and the address its bytes are mapped at, where it is immutable (a boot module): a file
+/// of the root that starts on one of its pages is handed to the program loader as those pages (`Node::image`).
+static ROOT_IMAGE: Mutex<Option<(usize, Arc<crate::memory::Memory>)>> = Mutex::new(None);
+
+/// Records the root archive's immutable memory, mapped at `base` (the bytes `archive` was given).
+pub fn root_image(base: usize, memory: Arc<crate::memory::Memory>) {
+    if memory.is_immutable() {
+        *ROOT_IMAGE.lock() = Some((base, memory));
+    }
+}
+
+/// The root archive's own pages holding `bytes` (a file's contents, borrowed from the archive), where they start on a
+/// page of it and the rest of their last page holds no other file's contents: only zeroes, tar headers and extended
+/// header records (i586/build-graph.py aligns the root's programs so).
+fn root_pages(bytes: &[u8]) -> Option<Arc<crate::memory::Memory>> {
+    const PAGE: usize = 4096;
+    let (base, memory) = ROOT_IMAGE.lock().clone()?;
+    let size = usize::try_from(memory.size()).ok()?;
+    let offset = (bytes.as_ptr() as usize).checked_sub(base)?;
+    let pages = bytes.len().max(1).div_ceil(PAGE) * PAGE;
+    if offset % PAGE != 0 || offset.checked_add(pages)? > size {
+        return None;
+    }
+    // SAFETY: the archive's memory stays mapped at `base` for the server's life (Environment::rootfs).
+    let archive = unsafe { core::slice::from_raw_parts(base as *const u8, size) };
+    let end = offset + pages;
+    let mut at = (offset + bytes.len()).next_multiple_of(512);
+    while at < end {
+        let header = &archive[at..at + 512];
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        let digits = &header[124..136];
+        let digits = &digits[..digits.iter().position(|&b| b == 0 || b == b' ').unwrap_or(digits.len())];
+        let length = usize::from_str_radix(core::str::from_utf8(digits).ok()?, 8).ok()?;
+        // A file's or a link's contents, or anything this doesn't know, in the page: not this file's to show.
+        if length != 0 && !matches!(header[156], b'x' | b'g') && at + 512 < end {
+            return None;
+        }
+        at = (at + 512).checked_add(length.next_multiple_of(512))?;
+    }
+    memory.slice(offset as u64, pages as u64).ok().flatten().map(Arc::new)
+}
+
 struct Tree {
     nodes: BTreeMap<String, Arc<Node>>,
     next: u64,
