@@ -5,7 +5,7 @@
   ACCEL=tcg test-native.py HOST DIR     QEMU's own Pentium, which faults on what KVM lets the host's CPU run
 
 Each case builds its programs for i586/i586-unknown-none.json, refuses any that holds an instruction a Pentium lacks
-(check-instructions.py), packs them with init's script (build.sh) and boots the bundle on HOST in 240 MB
+(check-instructions.py), packs them with init's script (build.sh) and boots the bundle on HOST in 112 MB, as the VAIO has
 (run-remote.sh: QEMU never runs on this machine). A case passes when the run ends as it should, the log has the case's
 lines in order and nothing in it marks a failure. Every run's log stays in target/i586/native/, named for the case,
 KVM or TCG, and the time.
@@ -48,6 +48,10 @@ CHECKS = {'oscar-textcheck': 'oscar-text-native', 'oscar-uicheck': 'oscar-ui-nat
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf', 'NotoSansArabic-Regular.ttf', 'NotoSansHebrew-Regular.ttf',
          'NotoSansDevanagari-Regular.ttf', 'NotoSansThai-Regular.ttf', 'NotoSansCJKjp-Regular.otf']
 FILE_FONTS = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+# The resource service copies each file it shares into memory of its own (desktop/resources), so the pack leaves out the
+# CJK font: 16 MiB twice over does not fit beside the services in 112 MB. The text check is given it as a module.
+CJK = FONTS[-1]
+PACKED = FONTS[:-1]
 EMOJI = '@module/NotoEmoji-Regular.ttf=emoji @module/NotoSansSymbols2-Regular.ttf=symbols'
 MEMORY = 'native-check memory-check 0 @boot-log=system'
 DISK = '''channel disk
@@ -64,13 +68,13 @@ initctl control
 broker @fsadmin=admin/files @first=view/first @second=view/second %rules/first=files:files %rules/second=files:files
 service fsd @disk=block @fsadmin=services @fsready=ready %writable=1 %check=1 %files-root=/docs %epoch=$boot-epoch
 wait fsready 30000
-{MEMORY} %at=mounted %least=64
+{MEMORY} %at=mounted %least=32
 native-check filetest 0 @first=files-view %phase=write
 {RESTART.format('control', 'fsd')}
 native-check filetest 0 @second=files-view %phase=verify
-{MEMORY} %at=verified %least=64
+{MEMORY} %at=verified %least=32
 reboot
-''', ['ramdiskd: .* 24 MiB: a new disk', 'fsd: check: clean', 'fsd: ext4 ready', 'filetest: 0 failed', 'fsd: stopping: unmounted clean',
+''', ['ramdiskd: .* 16 MiB: a new disk', 'fsd: check: clean', 'fsd: ext4 ready', 'filetest: 0 failed', 'fsd: stopping: unmounted clean',
       'init: service fsd: start 2', 'fsd: check: clean', 'fsd: ext4 ready', 'the large file lasted', 'filetest: 0 failed',
       'init: all checks passed']),
     'services': (DISK + f'''channel control
@@ -90,25 +94,25 @@ service fsd @disk=block @fsadmin=services @fsready=ready %writable=1 %check=1 %f
 wait fsready 30000
 service oscar-resourced @resourcesadmin=admin @module/fonts.pack=fonts-pack
 service oscar-settingsd @settingsadmin=admin @settingsview=services
-{MEMORY} %at=services %least=64
-native-check oscar-textcheck 0 @reader=resources {EMOJI} @module/NotoSans-Regular.ttf=file/NotoSans-Regular.ttf
-{MEMORY} %at=fonts-shared %least=48
+{MEMORY} %at=services %least=8
+native-check oscar-textcheck 0 @reader=resources {EMOJI} @module/NotoSans-Regular.ttf=file/NotoSans-Regular.ttf @module/{CJK}=file/{CJK}
+{MEMORY} %at=fonts-shared %least=6
 {RESTART.format('control', 'fsd')}
 {RESTART.format('again', 'oscar-settingsd')}
 sleep 3000
-{MEMORY} %at=restarted %least=48
+{MEMORY} %at=restarted %least=6
 reboot powersystem
 ''', ['require powerready 5000 7265616479: Ok\\("ready"\\)', 'fsd: ext4 ready', 'settingsd: store read',
-      "settingsd: imported the user's earlier settings", 'resourced: shares fonts/NotoSansCJKjp-Regular.otf', 'textcheck: ok',
+      "settingsd: imported the user's earlier settings", f'resourced: shares fonts/{PACKED[-1]}', 'textcheck: ok',
       'fsd: stopping: unmounted clean', 'init: service fsd: start 2', 'fsd: check: clean', 'fsd: ext4 ready', 'settingsd: store read',
       'settingsd: serving, run 2', 'init: all checks passed', 'powerd: Restart through the kernel']),
     'text': (f'''native-check oscar-textcheck 0 {EMOJI} {FILE_FONTS}
-{MEMORY} %at=rendered %least=64
+{MEMORY} %at=rendered %least=48
 reboot
 ''', ['textcheck: [0-9]+ faces in [0-9]+ us; rejected \\[\\]', 'textcheck: corpus cold: [0-9]+ cases', 'textcheck: corpus cached: [0-9]+ cases',
       'textcheck: emoji layout [0-9]+ us, missing 0,', 'textcheck: ok', 'init: all checks passed']),
     'ui': (f'''native-check oscar-uicheck 0 {FILE_FONTS}
-{MEMORY} %at=rendered %least=64
+{MEMORY} %at=rendered %least=48
 reboot
 ''', ['uicheck: 7 fonts', 'uicheck: ok', 'init: all checks passed']),
 }
@@ -148,7 +152,7 @@ def build(programs):
 
 
 def disk():
-    """The disk user/filetest expects (linux/rwfs/native-files-test.py), 24 MiB: its files under /docs, one outside,
+    """The disk user/filetest expects (linux/rwfs/native-files-test.py), 16 MiB: its files under /docs, one outside,
     and links that lead out, stay in and go up."""
     image = OUT / 'disk.ext4'
     image.unlink(missing_ok=True)
@@ -158,7 +162,7 @@ def disk():
         (tree / 'secret.txt').write_text('secret\n')
         (tree / 'docs/hello.txt').write_text('hello\n')
         (tree / 'docs/sub/note.txt').write_text('note\n')
-        run(sys.executable, 'linux/mkroot.py', image, 24, tree, stdout=subprocess.DEVNULL)
+        run(sys.executable, 'linux/mkroot.py', image, 16, tree, stdout=subprocess.DEVNULL)
     for link, target in [('/docs/link', '/secret.txt'), ('/docs/inside', 'hello.txt'), ('/docs/up', '/'), ('/docs/sub/back', '..')]:
         run(SBIN / 'debugfs', '-w', '-R', f'symlink {link} {target}', image, capture_output=True)
     return image
@@ -187,7 +191,7 @@ def bundle(case, conf):
             path = disk()
         elif name == 'fonts.pack':
             path = OUT / name
-            path.write_bytes(desktop_graph.pack({each: font(each).read_bytes() for each in FONTS}))
+            path.write_bytes(desktop_graph.pack({each: font(each).read_bytes() for each in PACKED}))
         else:
             path = font(name)
         items.append(f'{name}={path}')
