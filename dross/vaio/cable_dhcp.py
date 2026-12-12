@@ -121,7 +121,14 @@ def serve(stop, log=print, interface=INTERFACE):
             ciaddr = socket.inet_ntoa(request[12:16])
             # A renewal comes from an address the client has; everything else goes to the link's broadcast address.
             target = ciaddr if ciaddr != '0.0.0.0' else '255.255.255.255'
-            s.sendto(data, (target, 68))
+            try:
+                s.sendto(data, (target, 68))
+            except OSError as e:
+                # The link goes down and up as the machine switches off and on, and the adapter's driver starts: the
+                # client asks again.
+                seen.append((time.time(), mac(request), asked, None))
+                log(f'cable_dhcp: {asked} from {mac(request)}: {NAMES[kind]} not sent ({e})')
+                continue
             seen.append((time.time(), mac(request), asked, NAMES[kind]))
             log(f'cable_dhcp: {asked} from {mac(request)}: {NAMES[kind]} {CLIENT if kind != NAK else ""}'.rstrip())
     return seen

@@ -85,5 +85,42 @@ class CableDhcp(unittest.TestCase):
         self.assertIsNone(cable_dhcp.reply(request(cable_dhcp.DISCOVER)[:200]))
 
 
+class Serving(unittest.TestCase):
+    def test_a_send_that_fails_is_logged_and_serving_goes_on(self):
+        # Seen on the machine: the VAIO switching off takes en14's link down, and the OFFER's send fails with
+        # ENETUNREACH; the client asks again once its adapter's driver is up.
+        import threading
+        from unittest import mock
+        stop = threading.Event()
+        requests = [request(cable_dhcp.DISCOVER), request(cable_dhcp.DISCOVER)]
+        sent = []
+
+        class Socket:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                pass
+
+            def recvfrom(self, n):
+                if not requests:
+                    stop.set()
+                    raise socket.timeout()
+                return requests.pop(0), ('0.0.0.0', 68)
+
+            def sendto(self, data, target):
+                if not sent:
+                    sent.append(None)
+                    raise OSError(51, 'Network is unreachable')
+                sent.append(target)
+
+        lines = []
+        with mock.patch.object(cable_dhcp, 'open_socket', return_value=Socket()):
+            seen = cable_dhcp.serve(stop, lines.append)
+        self.assertEqual([s[3] for s in seen], [None, 'OFFER'])
+        self.assertIn('not sent', lines[0])
+        self.assertEqual(sent[1], ('255.255.255.255', 68))
+
+
 if __name__ == '__main__':
     unittest.main()
