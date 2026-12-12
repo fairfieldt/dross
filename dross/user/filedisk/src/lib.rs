@@ -33,7 +33,7 @@ pub use refusal::{Refusal, Refused};
 pub const SECTOR: usize = 512;
 /// The image's size must be a whole number of these: ext4's block.
 pub const IMAGE_BLOCK: u64 = 4096;
-/// The largest file `%copy` copies.
+/// The largest file a `copyN` copies.
 pub const COPY_LIMIT: u64 = 1 << 20;
 
 /// The whole disk, as filedisk's library reads it.
@@ -82,7 +82,7 @@ pub fn locate<D: Disk>(disk: &mut D, config: &Config, notes: &mut Vec<String>) -
     locate_as(disk, config, notes, false)
 }
 
-/// As `locate`, for a file only ever read and copied whole (`%copy`, such as a driver's microcode from Windows' own
+/// As `locate`, for a file only ever read and copied whole (a `copyN`, such as a driver's microcode from Windows' own
 /// folders): the same checks of the volume and the file, but any size up to `COPY_LIMIT`.
 pub fn locate_copy<D: Disk>(disk: &mut D, config: &Config, notes: &mut Vec<String>) -> Result<Found, Refused> {
     locate_as(disk, config, notes, true)

@@ -35,7 +35,7 @@ impl Map {
         Self::covering(pieces, size, inside)
     }
 
-    /// The map of a file to copy (`%copy`): any size from 1 to `COPY_LIMIT`, mapped to the end of its last sector (what
+    /// The map of a file to copy (a `copyN`): any size from 1 to `COPY_LIMIT`, mapped to the end of its last sector (what
     /// follows the file there is the cluster's, and the copy stops at the file's size).
     pub fn copy<I: IntoIterator<Item = (u64, u64)>>(pieces: I, size: u64, inside: core::ops::Range<u64>) -> Result<Map, Refusal> {
         if size == 0 || size > COPY_LIMIT {
@@ -99,6 +99,18 @@ impl Map {
         let index = self.by_disk.partition_point(|&(start, _)| start <= disk);
         length > 0 && index > 0 && end <= self.by_disk[index - 1].1
     }
+    /// Whether any byte of the disk is in both maps: two files served by one run must not share a cluster, or one
+    /// client's writes would land in the other's file.
+    pub fn overlaps(&self, other: &Map) -> bool {
+        let (mut a, mut b) = (self.by_disk.iter().peekable(), other.by_disk.iter().peekable());
+        while let (Some(&&(a_start, a_end)), Some(&&(b_start, b_end))) = (a.peek(), b.peek()) {
+            if a_start < b_end && b_start < a_end {
+                return true;
+            }
+            if a_end <= b_end { a.next(); } else { b.next(); }
+        }
+        false
+    }
 }
 
 /// `Map::translate`'s pieces.
@@ -152,6 +164,23 @@ mod tests {
             assert_eq!(pieces.iter().map(|p| p.1).sum::<u64>(), length);
             assert!(pieces.iter().all(|&(disk, length)| map.holds(disk, length)));
         }
+    }
+
+    #[test]
+    fn two_files_overlap_only_if_a_byte_is_in_both() {
+        let inside = 0..1 << 20;
+        let data = Map::new([(8192, 4096), (40960, 8192)], 12288, inside.clone()).unwrap();
+        let between = Map::new([(12288, 28672)], 28672, inside.clone()).unwrap();
+        let after = Map::new([(49152, 4096), (4096, 4096)], 8192, inside.clone()).unwrap();
+        assert!(!data.overlaps(&between) && !between.overlaps(&data), "touching ends share no byte");
+        assert!(!data.overlaps(&after) && !after.overlaps(&data));
+        assert!(data.overlaps(&data));
+        let tail = Map::new([(45056, 4096)], 4096, inside.clone()).unwrap();
+        assert!(data.overlaps(&tail) && tail.overlaps(&data), "inside the second piece");
+        let across = Map::new([(36864, 8192)], 8192, inside.clone()).unwrap();
+        assert!(data.overlaps(&across) && across.overlaps(&between), "across a boundary");
+        let last_sector = Map::new([(0, 4096), (12288 - 512, 4096)], 8192, inside).unwrap();
+        assert!(data.overlaps(&last_sector), "one sector in common");
     }
 
     #[test]

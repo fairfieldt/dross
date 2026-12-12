@@ -1,7 +1,7 @@
 # filedisk
 
-One file on a Windows partition, served as a block device: an ext4 image that Windows keeps as `C:\dross\data.img`,
-which fsd mounts. It is for a machine whose disk stays Windows' (the Sony VAIO PCG-C1MSX: XP on NTFS at sector 63,
+Files on a Windows partition, each served as a block device: an ext4 image that Windows keeps as `C:\dross\data.img`,
+which fsd mounts, and on the Sony VAIO the boot slots' FAT image `D:\dross\boot.img`, which boot-update writes. It is for a machine whose disk stays Windows' (the Sony VAIO PCG-C1MSX: XP on NTFS at sector 63,
 MBR and partition table never written), so that Dross gets a filesystem of its own without repartitioning.
 
 ```
@@ -32,36 +32,63 @@ service fsd @image=block ... %writable=1
   those types that holds another filesystem (exFAT also uses 0x07) is skipped.
 - `%writable=1`: serve writes. Without it every WRITE is refused (EROFS), and filedisk never writes the disk at all.
 
-A second file is a second line with its own two channels. Its disk server must give it a channel of its own; nothing
-in filedisk is shared between instances.
+More files of the same disk go on the same line, each with a channel and values of its own, numbered from 2 (up to
+4): `@slots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1`. A disk's server serves one client, so one run
+of filedisk serves every file of a disk, through one block client. The Sony VAIO's line serves D:'s data.img to fsd
+and D:'s boot.img to boot-update (desktop/oscar/platforms/vaio.toml). Each file is found, checked and refused on its
+own, and a refused one answers EIO while the others are served. No two `diskN` files may share a byte of the disk:
+one whose clusters meet those of a `diskN` before it on the line isn't served (`Shared`), so each client still
+writes only inside its own file. Read-only views (below) are exempt, because they are never written. A restart of the disk's server is noticed by whichever request meets it first, and every file
+is found again then; a stopping run hands every window to the next.
 
 The image must be a whole number of 4 KiB blocks (mke2fs with 4 KiB blocks makes one). Copy it to Windows as a plain
 file with Explorer, `copy` or `xcopy`. `fsutil file createnew` alone gives a file Windows hasn't written, which is
 refused (see Uninitialized).
 
-## A second file, copied: `%copy`
+## Read-only views: `viewN` and `copyN`
 
-A driver that needs a file from Windows' own folders (firmware Dross must not ship, such as the VAIO camera's
-microcode) gets it from the same filedisk line:
+A file of the line can be a read-only view, with `viewN` or `copyN` in place of `diskN`. Its `%fileN` and
+`%partitionN` work as any file's, and its partition may be another than the other files'. A view:
+
+- is never written. `%writableN` is ignored, and nothing about it needs atad's `%writable`;
+- may share clusters with any file of the line, a file served writable included. The same path twice, once as a
+  `diskN` and once as a `viewN`, is a view of the served file. Nothing is checked against a view, and it is checked
+  against nothing (`Shared` never applies to it);
+- is read at the time of each request, through the same block client as the other files. A write to the same
+  clusters through a writable file shows in the view at the view's next read, since filedisk keeps no cache. A
+  client that needs the bytes to stay put while it reads (a pager over the booted image, say) has to agree that with
+  the file's writer: the view does not freeze them;
+- is found again, with the others, when the disk's server restarts, and refused on its own (EIO) if it moved.
+
+The two forms differ only in how the client reads the view:
+
+- `viewN`: served as a block device, as a `diskN` without `%writableN`: 512-byte blocks, the file checked as a
+  served one is (a whole number of 4 KiB), every WRITE refused with EROFS, and FLUSH a no-op. Its window is handed
+  to the next run at a stop, as a `diskN`'s is. The log says `serving PATH as a read-only view: ...`.
+- `copyN`: the whole file in one piece of memory. This is for a driver that needs a file from Windows' own folders,
+  such as firmware Dross must not ship. The file may be any size from 1 byte to 1 MiB (`CopySize`), not only whole
+  4 KiB blocks.
+  - A request is `FCQ1` and four zero bytes. The answer is `FCA1`, an i32 status and the u32 size.
+  - With status 0 the answer carries one handle: new memory holding the file from its first byte. The driver can
+    read and map it but not write it. Anything after the file in that memory is zero.
+  - Status -5 (EIO) means the file was refused or couldn't be read, and -22 (EINVAL) means the request was malformed.
+  - The log says `copying PATH on request: ...` when the run starts and `copied PATH (N bytes, status S)` for each
+    answer.
+
+A refused view says `not serving PATH: REASON` (`viewN`) or `not copying PATH: REASON` (`copyN`), as any file does.
+
+The VAIO's desktop line serves D:'s two files and copies the camera's microcode from C: (partition 1):
 
 ```
 channel camera-microcode
-service filedisk @wholedisk=block @image=disk %file=/dross/data.img @camera-microcode=copy
-    %copy=/WINDOWS/system32/drivers/SONYMCAP.DAT
-service mb86393d @camera-microcode=microcode ...
+service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=5 %writable=1 @bootslots=disk2
+    %file2=/dross/boot.img %partition2=5 %writable2=1 @camera-microcode=copy3
+    %file3=/WINDOWS/system32/drivers/SONYMCAP.DAT %partition3=1
+service mb86393d @+camera-microcode=microcode ...
 ```
 
-- `%copy`: the file's path, matched as `%file` is: on `%partition` when it is given, else on the one NTFS or FAT32
-  partition that holds it.
-- `copy`: its channel. A request is `FCQ1` and four zero bytes. The answer is `FCA1`, an i32 status and the u32
-  size. With status 0 it carries one handle: new memory holding the file from its first byte, which the driver can
-  read and map but not write. Anything after the file in that memory is zero. Status -5 (EIO) means the file was
-  refused or couldn't be read, and -22 (EINVAL) means the request was malformed.
-
-The file is checked as `%file` is, except for size: it may be any size from 1 byte to 1 MiB (`CopySize`). It is
-found once per run, just after `%file`; the line still needs a `%file`, but the copy is served even when `%file` is
-refused. It is only read: `%copy` never needs `%writable`. The run's log says `copying PATH on request` or
-`not copying PATH: REASON`, and `copied PATH (N bytes, status S)` for each answer.
+A block view of the booted image, beside the writable boot slots, would be a fourth file:
+`@bootview=view4 %file4=/dross/boot.img %partition4=5`.
 
 ## When it won't serve
 
@@ -91,7 +118,7 @@ finish, which for the system drive happens at the next restart, then shut Window
 | `Overlap` | the file's clusters overlap `$MFT`, `$MFTMirr`, `$LogFile`, `$Bitmap`, `$Boot` or the boot sectors, or each other | CHKDSK |
 | `OutsidePartition` | the volume, a run, or the file reaches past its partition | CHKDSK |
 | `NotWholeBlocks` | the size isn't a whole number of 4 KiB | make the image a whole number of 4 KiB blocks |
-| `CopySize` | `%copy`'s file is empty or over 1 MiB | correct `%copy`: it names a small file a driver needs |
+| `CopySize` | a `copyN` view is empty or over 1 MiB | correct `%fileN`: a copy is a small file a driver needs |
 | `FatDirty` | FAT32: FAT[1]'s clean-shutdown bit clear, or the boot sector's dirty flag (fastfat's) set | Start Windows, then shut it down from the Start menu |
 | `FatErrors` | FAT32: FAT[1]'s no-hard-error bit clear | CHKDSK |
 | `ChainLength` | the cluster chain is not exactly as long as the size needs. This includes a chain that loops | CHKDSK |
@@ -105,6 +132,7 @@ finish, which for the system drive happens at the next restart, then shut Window
 | `NoTable`, `Gpt`, `BadTable`, `BlockSize` | no MBR, a GPT disk, an inconsistent table or EBR chain, or blocks that aren't 512 bytes | only an MBR disk of 512-byte sectors is served |
 | `NoDisk`, `Read` | the disk's server gave no disk, or refused a read | see the disk driver's log |
 | `Moved` | the disk's server restarted, and the file is no longer where it was | restart filedisk |
+| `Shared` | a `diskN` file's clusters meet those of a `diskN` before it on the same line (two names of one file) | give each `%file` its own image, or make the later one a read-only view (`viewN`) |
 
 ## Why writing through the map is safe
 
@@ -151,7 +179,10 @@ finish, which for the system drive happens at the next restart, then shut Window
   `tools/make-fixtures.py HOST DIR` makes the fixture again. It builds FAT32 here with mtools, NTFS on HOST with
   mkntfs and libntfs-3g, and needs no root. The manifest names the tool versions and the disk's SHA-256.
 - `test-qemu.py HOST DIR` builds and boots on the 32-bit kernel (KVM on HOST, or `ACCEL=tcg CPU=pentium`). The disk
-  is VAIO-shaped, with data.img in pieces. The cases are `serve`, `readonly` and `refuse`; see its header.
+  is VAIO-shaped, with data.img in pieces. The cases are `serve`, `readonly`, `refuse`, `two` (three files on one
+  line: data.img to fsd, D:'s boot.img to boot-update, and data.img again under another name, which is refused) and
+  `views` (the VAIO's line with a copy from C: and a block view of the writable boot.img, read as it is written);
+  see its header.
 
   The disk is the primary master of QEMU's PIIX IDE, driven by atad as the VAIO's will be, so filedisk is tested on
   the disk driver it will run on. Afterwards the host compares the image file with the one that went in, checks every

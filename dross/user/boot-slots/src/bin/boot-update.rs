@@ -211,7 +211,16 @@ impl Staging for Folder {
         Ok(piece.len())
     }
     fn write(&mut self, path: &str, text: &str) -> Outcome<()> {
-        let mut file = self.root.open(path, WRITE | CREATE | TRUNCATE, soon()).map_err(|e| format!("{path}: {e:?}"))?;
+        let mut file = match self.root.open(path, WRITE | CREATE | TRUNCATE, soon()) {
+            Ok(file) => file,
+            // A data disk no update has been staged on yet has no .dross-boot: its folders first, then again.
+            Err(_) => {
+                for (at, _) in path.match_indices('/') {
+                    let _ = self.root.create_directory(&path[..at], soon());
+                }
+                self.root.open(path, WRITE | CREATE | TRUNCATE, soon()).map_err(|e| format!("{path}: {e:?}"))?
+            }
+        };
         file.write_all(0, text.as_bytes(), soon()).map_err(|e| format!("{path}: {e:?}"))?;
         file.sync(soon()).map_err(|e| format!("{path}: {e:?}"))
     }

@@ -66,8 +66,9 @@ class BootIni(unittest.TestCase):
 
     def test_every_restart_on_the_machine_is_a_cycle(self):
         import disk
-        kernels = [line for line in xp.grub_cfg().splitlines() if line.strip().startswith('multiboot')]
-        self.assertEqual(len(kernels), disk.GRUB_CFG.count('multiboot /dross/kernel\n') + 1)   # and 'Dross, once'
+        kernels = [line for line in xp.grub_cfg().splitlines() if line.strip().startswith(('multiboot', 'if multiboot'))]
+        # And 'Dross, once', and the two images from D:'s slots.
+        self.assertEqual(len(kernels), disk.GRUB_CFG.count('multiboot /dross/kernel\n') + 3)
         self.assertTrue(all(' restart=cycle' in line for line in kernels), kernels)
 
     def test_acpi_tables_from_a_registry_export(self):
@@ -206,6 +207,183 @@ class Install(unittest.TestCase):
         self.assertEqual(sorted(Install.served), [f'{i}.0' for i in range(5)])
 
 
+class Patched:
+    """xp's module functions replaced for a test, put back after."""
+
+    def __init__(self, **functions):
+        self.functions = functions
+
+    def __enter__(self):
+        self.saved = {name: getattr(xp, name) for name in self.functions}
+        for name, function in self.functions.items():
+            setattr(xp, name, function)
+        return self
+
+    def __exit__(self, *arguments):
+        for name, function in self.saved.items():
+            setattr(xp, name, function)
+
+
+class FakeEnv(FakeXp):
+    """FakeXp with grubenv's bytes (get and put_bytes go to `env`), and what put() sent."""
+
+    def __init__(self, env=None, files=None):
+        super().__init__(files)
+        self.env = env
+        self.sent = {}
+        if env is not None:
+            self.files[xp.GRUBENV] = 1024
+
+    def close(self):
+        pass
+
+    def patched(self, **more):
+        def get(_, remote):
+            if remote == xp.GRUBENV:
+                return self.env
+            return xp.add_entry(XP).encode() if remote == xp.BOOT_INI else b''
+
+        def put_bytes(_, data, remote):
+            if remote == xp.GRUBENV:
+                self.env = data
+            else:
+                self.sent[remote] = data
+            self.files[remote] = len(data)
+
+        def put(_, files):
+            for local, remote in files.items():
+                self.sent[remote] = Path(local).read_bytes()
+                self.files[remote] = len(self.sent[remote])
+        return Patched(get=get, put_bytes=put_bytes, put=put, **more)
+
+
+class Kits(unittest.TestCase):
+    """`start` puts a kit beside the installed desktop in C:\\dross and names it in grubenv: the installed desktop and
+    D:'s slots stay."""
+
+    def start(self, remote, kernel, bundle, **kwargs):
+        setup = {xp.XPLDR: 1, xp.XP_INI: 1}
+        remote.files.update(setup)
+        with remote.patched(boot_ini=lambda _: xp.grub_default(xp.add_entry(XP)), link_up=lambda: False), \
+                contextlib.redirect_stdout(io.StringIO()):
+            xp.start(remote, kernel, bundle, restart_driver=None, **kwargs)
+        return xp.parse_grubenv(remote.env)
+
+    def test_a_kit_never_lands_on_the_installed_desktop(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            kernel, bundle = Path(scratch) / 'k', Path(scratch) / 'b'
+            kernel.write_bytes(b'kernel')
+            bundle.write_bytes(b'bundle')
+            remote = FakeEnv(xp.grubenv(dross_default='dross', dross_once=0, dross_tried='abc-3'))
+            env = self.start(remote, kernel, bundle, watchdog_minutes=0)
+        self.assertEqual(remote.sent[xp.KIT['kernel']], b'kernel')
+        self.assertEqual(remote.sent[xp.KIT['bundle']], b'bundle')
+        self.assertFalse(set(remote.sent) & {xp.FILES['kernel'], xp.FILES['bundle'], xp.SLOTS_IMG, xp.D_DATA})
+        self.assertEqual(env, {'dross_default': 'dross', 'dross_once': '1', 'dross_tried': 'abc-3', 'dross_next': 'xp',
+                               'dross_kernel': 'kit.kernel', 'dross_bundle': 'kit.bundle', 'dross_args': 'end=cycle',
+                               'dross_watchdog': ''})
+
+    def test_no_kit_runs_the_installed_desktop(self):
+        remote = FakeEnv()
+        env = self.start(remote, None, None)
+        self.assertEqual(set(remote.sent), {xp.FILES['grub.cfg']})
+        self.assertEqual((env['dross_kernel'], env['dross_bundle'], env['dross_default'], env['dross_watchdog']),
+                         ('kernel', 'bundle', 'xp', xp.watchdog_value(600)))
+
+    def test_half_a_kit_is_refused(self):
+        with self.assertRaises(ValueError):
+            xp.start(FakeEnv(), Path('k'), None, restart_driver=None)
+
+
+class Resident(unittest.TestCase):
+    """`resident`: D:\\dross set up once, the user's data disk copied, never anything of theirs touched."""
+
+    class Volume(FakeEnv):
+        def __init__(self, listing, files=None, fs='NTFS'):
+            super().__init__(xp.grubenv(dross_default='xp', dross_once=0), files)
+            self.listing, self.fs = listing, fs
+
+        def run(self, command, seconds=60):
+            if command.startswith('fsutil fsinfo volumeinfo'):
+                self.commands.append(command)
+                return f'Volume Name : \r\nFile System Name : {self.fs}\r\n', 0
+            if command.startswith('dir /a /b D:'):
+                self.commands.append(command)
+                return ''.join(f'{name}\r\n' for name in self.listing), 0
+            return super().run(command, seconds)
+
+        def check(self, command, seconds=60):
+            output = super().check(command, seconds)
+            if command.startswith('ren '):
+                old, new = command.split()[1:]
+                self.files[old.rsplit('\\', 1)[0] + '\\' + new] = self.files.pop(old)
+            elif command.startswith('copy /y /b ') and '+' not in command:
+                source, destination = command.split()[3:]
+                self.files[destination] = self.files[source]
+            return output
+
+    def resident(self, remote, data=None):
+        with tempfile.TemporaryDirectory() as scratch:
+            boot_bin, g2ldr, g2ldr_mbr = (Path(scratch) / name for name in ('boot.bin', 'g2ldr', 'g2ldr.mbr'))
+            for path in (boot_bin, g2ldr, g2ldr_mbr):
+                path.write_bytes(path.name.encode())
+
+            def slots_image(_, directory):
+                (Path(directory) / 'boot.img').write_bytes(b'\0' * (3 << 20) + b'fat')
+                return Path(directory) / 'boot.img'
+
+            def put_sparse(_, local, remote_path):
+                remote.files[remote_path] = Path(local).stat().st_size
+            with remote.patched(slots_image=slots_image, put_sparse=put_sparse, boot_ini=lambda _: XP,
+                                setup=lambda _, default=None: remote.commands.append(f'setup {default}'),
+                                patched_ntldr=lambda data: (data, 2)), contextlib.redirect_stdout(io.StringIO()):
+                xp.resident(remote, boot_bin, g2ldr, g2ldr_mbr, data)
+
+    def test_refuses_a_d_drive_with_the_users_files(self):
+        remote = self.Volume(['RECYCLER', 'System Volume Information', 'Photos'])
+        with self.assertRaises(RuntimeError) as refused:
+            self.resident(remote)
+        self.assertIn('Photos', str(refused.exception))
+        self.assertFalse([c for c in remote.commands if 'mkdir' in c or 'copy' in c])
+
+    def test_refuses_a_d_drive_that_is_not_ntfs(self):
+        with self.assertRaises(RuntimeError):
+            self.resident(self.Volume(['RECYCLER'], fs='FAT32'))
+
+    def test_first_time_copies_cs_data_disk_and_makes_the_slots(self):
+        remote = self.Volume(['RECYCLER', 'System Volume Information'], {xp.FILES['data.img']: 64 << 20})
+        self.resident(remote)
+        self.assertEqual(remote.files[xp.D_DATA], 64 << 20)
+        self.assertEqual(remote.files[xp.FILES['data.img']], 64 << 20)
+        self.assertEqual(remote.files[xp.SLOTS_IMG], (3 << 20) + 3)
+        self.assertIn(f'copy /y /b {xp.FILES["data.img"]} {xp.D_DATA}.new', remote.commands)
+        self.assertEqual(remote.commands[-1], 'setup dross')
+        self.assertEqual(set(remote.sent), {xp.FILES['g2ldr'], xp.FILES['g2ldr.mbr'], xp.FILES['grub.cfg'],
+                                            xp.SAVED_BOOT_INI})
+
+    def test_again_keeps_both_images_on_d(self):
+        remote = self.Volume(['RECYCLER', 'System Volume Information', 'dross'],
+                             {xp.FILES['data.img']: 64 << 20, xp.D_DATA: 80 << 20, xp.SLOTS_IMG: 256 << 20,
+                              xp.SAVED_BOOT_INI: len(XP)})
+        self.resident(remote)
+        self.assertEqual((remote.files[xp.D_DATA], remote.files[xp.SLOTS_IMG]), (80 << 20, 256 << 20))
+        self.assertFalse([c for c in remote.commands if 'D:\\dross\\' in c and ('copy' in c or 'ren ' in c)])
+
+    def test_sparse_put_sends_only_what_is_not_zeros(self):
+        data = b'\0' * (2 << 20) + b'x' * 10 + b'\0' * ((1 << 20) - 10) + b'\0' * (1 << 20)
+        self.assertEqual(xp.runs(data), [(0, 2 << 20, True), (2 << 20, 1 << 20, False), (3 << 20, 1 << 20, True)])
+        remote = FakeEnv()
+        remote.whole['D:\\x.img'] = len(data)
+        with tempfile.TemporaryDirectory() as scratch:
+            (Path(scratch) / 'x.img').write_bytes(data)
+            with remote.patched(), contextlib.redirect_stdout(io.StringIO()):
+                xp.put_sparse(remote, Path(scratch) / 'x.img', 'D:\\x.img')
+        self.assertEqual(set(remote.sent), {'D:\\x.img.1'})
+        self.assertEqual(len(remote.sent['D:\\x.img.1']), 1 << 20)
+        self.assertIn('fsutil file createnew D:\\x.img.0 2097152', remote.commands)
+        self.assertIn('fsutil file createnew D:\\x.img.2 1048576', remote.commands)
+        self.assertIn('copy /y /b D:\\x.img.0+D:\\x.img.1+D:\\x.img.2 D:\\x.img', remote.commands)
+
 
 class Unattended(unittest.TestCase):
     """setup's and boot's pieces: XP's menus, NTLDR's copy, GRUB's environment block and the watchdog's value."""
@@ -299,6 +477,38 @@ class Unattended(unittest.TestCase):
             xp.sc(Telnet(), 'start DrossRestart')
         self.assertIn('FAILED 2', xp.sc(Telnet(), 'start DrossRestart', allowed=(2,)))
 
+    def test_a_kit_goes_beside_the_installed_system(self):
+        # A kit's run puts its files at their own names and has GRUB start those; the installed kernel and bundle stay
+        # as `install` left them, for the next `cargo xtask run vaio` (which passes None) to start.
+        class Telnet:
+            def check(self, command, seconds=60):
+                self.restart = command
+
+            def close(self):
+                pass
+        put, sent = [], {}
+        saved = xp.put, xp.put_bytes, xp.boot_ini, xp.size, xp.link_up
+        xp.put = lambda telnet, files: put.append(dict(files))
+        xp.put_bytes = lambda telnet, data, remote: sent.__setitem__(remote, data)
+        xp.boot_ini = lambda telnet: f'[boot loader]\r\ndefault={xp.ENTRY.split("=", 1)[0]}\r\n'
+        xp.size = lambda telnet, remote: None if remote == xp.GRUBENV else 1
+        xp.link_up = lambda: False
+        try:
+            xp.start(Telnet(), Path('kit-kernel'), Path('kit-bundle'), watchdog_minutes=0, restart_driver=None)
+            self.assertEqual(put[0][Path('kit-kernel')], 'C:\\dross\\kit.kernel')
+            self.assertEqual(put[0][Path('kit-bundle')], 'C:\\dross\\kit.bundle')
+            self.assertNotIn(xp.FILES['kernel'], put[0].values())
+            self.assertNotIn(xp.FILES['bundle'], put[0].values())
+            env = sent[xp.GRUBENV].decode()
+            self.assertIn('\ndross_once=1\n', env)
+            self.assertIn('\ndross_kernel=kit.kernel\ndross_bundle=kit.bundle\n', env)
+
+            xp.start(Telnet(), None, None, watchdog_minutes=0, restart_driver=None)
+            self.assertEqual(list(put[1].values()), [xp.FILES['grub.cfg']])
+            self.assertIn('\ndross_kernel=kernel\ndross_bundle=bundle\n', sent[xp.GRUBENV].decode())
+        finally:
+            xp.put, xp.put_bytes, xp.boot_ini, xp.size, xp.link_up = saved
+
     def test_boot_wants_the_driver_built(self):
         with self.assertRaises(RuntimeError):
             xp.boot(None, Path('k'), Path('b'), restart_driver=Path('/nonexistent/drossrst.sys'))
@@ -320,9 +530,38 @@ class Unattended(unittest.TestCase):
 
     def test_menu_takes_one_run_then_xp(self):
         menu = xp.grub_cfg()
-        self.assertIn("menuentry 'Dross, once' --id once {\n    multiboot /dross/kernel end=reset restart=cycle font=large ${dross_args}", menu)
+        self.assertIn("menuentry 'Dross, once' --id once {\n    multiboot /dross/${dross_kernel} end=reset restart=cycle "
+                      "font=large ${dross_args}\n    module /dross/${dross_bundle}\n", menu)
+        # The installed files unless the environment block names a kit's, which it can only once they're set.
+        defaults = menu.index('set dross_kernel=kernel\nset dross_bundle=bundle\n')
+        self.assertLess(defaults, menu.index('load_env -f /dross/grubenv dross_once dross_args dross_watchdog '
+                                             'dross_default dross_next dross_kernel dross_bundle '))
         self.assertIn('save_env -f /dross/grubenv dross_once', menu)
         self.assertIn('ntldr /dross/xpldr', menu)
+
+    def test_trial_from_d_is_tried_once_then_the_previous_image(self):
+        menu = xp.grub_cfg()
+        self.assertIn('search --no-floppy --file --set=dross_slots /dross/boot.img', menu)
+        tried = menu.index('set dross_tried="${dross_trial}"')
+        # Tried and armed only once GRUB has the trial's kernel and bundle: one it can't load is neither.
+        self.assertLess(menu.index('if module (dross_image)/bundle; then'), tried)
+        self.assertLess(menu.index('if multiboot (dross_image)/kernel restart=cycle dross-boot-slot=${dross_slot}; then'),
+                        menu.index('if module (dross_image)/bundle; then'))
+        previous = menu[menu.index("--id dross-previous {"):]
+        self.assertLess(previous.index('setpci -d 10b9:7101 cc.l=0:020000ff'), previous.index('multiboot'))
+        self.assertLess(tried, menu.index('save_env -f /dross/grubenv dross_tried'))
+        self.assertLess(menu.index('save_env -f /dross/grubenv dross_tried'),
+                        menu.index('setpci -d 10b9:7101 cc.l=02000085:020000ff'))
+        self.assertEqual(xp.watchdog_value(xp.TRIAL_WATCHDOG_SECONDS), '02000085')
+        self.assertIn('if [ "${dross_tried}" = "${dross_trial}" ]; then', menu)
+        self.assertIn('multiboot (dross_image)/kernel restart=cycle dross-boot-slot=${dross_slot}', menu)
+        self.assertIn('set fallback=dross-previous', menu)
+        # Dross's request for XP once: a number GRUB hasn't acted on, saved before the start it gives.
+        self.assertIn('load_env -f (dross_slots)/dross/other-once dross_other', menu)
+        self.assertLess(menu.index('save_env -f /dross/grubenv dross_xp_seen'), menu.index('set dross_slot=boot'))
+        self.assertIn(' dross_xp_seen\n', menu[menu.index('load_env -f /dross/grubenv'):])
+        # A kit's run is followed by XP even where Dross from D: is the default.
+        self.assertLess(menu.index('if [ "${dross_next}" = "xp" ]'), menu.index('elif [ "${dross_default}" = "dross" ]'))
 
 
 if __name__ == '__main__':

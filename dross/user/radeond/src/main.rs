@@ -17,26 +17,37 @@
 //! the window server's lease to the next, and the run after a crash tells the window server its lease has ended.
 //! No interrupt is used, and the chip's are masked.
 //!
-//! init.conf, the window server's line taking the other end of `scanout`:
+//! The pointer (`cursor`, oscar-scanout's CURSOR): with the channel, the CRTC's hardware cursor shows the window
+//! server's pointer, which then neither draws it nor copies anything to move it. Every shape's 64x64 ARGB image is
+//! written once into video memory just below the surface; each message the window server sends as the pointer moves
+//! sets the shape and the position, in a thread of its own so that nothing else radeond does delays it. The cursor
+//! shows from the window server's first frame until it releases the display or closes the channel.
+//!
+//! init.conf, the window server's line taking the other ends of `scanout` and `cursor`:
 //!
 //! ```text
 //! physical vbios 0xc0000 0x10000
 //! channel scanout
-//! service radeond @scanout=scanout @boot-log=boot-log @vbios=vbios
+//! channel cursor
+//! service radeond @scanout=scanout @cursor=cursor @boot-log=boot-log @vbios=vbios
 //! ```
 //!
 //! and on a card with no panel, `%width=W %height=H` on the service line (user/radeond/tests/qemu.conf).
 #![no_std]
 #![no_main]
 extern crate alloc;
-use alloc::{format, string::String, vec::Vec};
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use bootinfo::{PixelFormat, splash::{Layout, Rotation}};
 use dross_abi::{rights, vm};
-use dross_rt::{Error, Handle, bootstrap::Bootstrap, deadline::Duration, pci::{Mmio, Pci}, println, service::Service, sys, thread};
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, deadline::Duration, pci::{Mmio, Pci}, println, service::Service, sync::Mutex,
+               sys, thread};
+use oscar_desktop::server::{CURSOR_SHAPES, cursor_image};
 use oscar_scanout::{self as scanout, Info, Session, Step};
-use radeond::{Mode, Surface, Timing, bios, centred, pll::{self, Dividers, Limits}, reg::*, stretched, unscaled};
+use radeond::{Mode, Surface, Timing, bios, centred, cursor, pll::{self, Dividers, Limits}, reg::*, stretched, unscaled};
 
-dross_rt::main!(main);
+// Its main thread reached at most 7.5 KiB of stack on vaio-vm at 1280x600 (the memory census): 128 KiB on 32-bit, as
+// the other drivers have, rather than the 1 MiB a program that states nothing gets (dross_rt::main!).
+dross_rt::main!(main, stack = 128 << 10);
 
 const VENDOR: u16 = 0x1002;
 const DEVICES: [u16; 4] = [0x4c59, 0x4c5a, 0x5159, 0x515a];
@@ -45,9 +56,10 @@ const VBIOS: u64 = 0xc0000;
 const VBIOS_BYTES: u64 = 0x10000;
 /// The M6's video memory, which its CONFIG_MEMSIZE reports as 0 (vaio/HARDWARE.md, quirk 3).
 const ASSUMED_VRAM: u64 = 8 << 20;
-/// Bits of CRTC_GEN_CNTL and CRTC_EXT_CNTL that radeond sets, and the timing registers' fields.
-const GEN_BITS: u32 = CRTC_DBL_SCAN_EN | CRTC_INTERLACE_EN | CRTC_CSYNC_EN | CRTC_PIX_WIDTH | CRTC_CUR_EN
-    | CRTC_EXT_DISP_EN | CRTC_EN | CRTC_DISP_REQ_EN_B;
+/// Bits of CRTC_GEN_CNTL and CRTC_EXT_CNTL that radeond sets for a mode, and the timing registers' fields. The cursor's
+/// enable and mode aren't the mode's: a later run finds them as the cursor left them (`Cursor`).
+const GEN_BITS: u32 = CRTC_DBL_SCAN_EN | CRTC_INTERLACE_EN | CRTC_CSYNC_EN | CRTC_PIX_WIDTH | CRTC_EXT_DISP_EN | CRTC_EN
+    | CRTC_DISP_REQ_EN_B;
 const BLANK: u32 = CRTC_DISPLAY_DIS | CRTC_HSYNC_DIS | CRTC_VSYNC_DIS;
 const EXT_BITS: u32 = VGA_ATI_LINEAR | XCRT_CNT_EN | BLANK;
 const H_TOTAL_DISP: u32 = 0x01ff_03ff;
@@ -55,7 +67,8 @@ const H_SYNC: u32 = 0x00bf_1fff;
 const V_TOTAL_DISP: u32 = 0x07ff_07ff;
 const V_SYNC: u32 = 0x009f_07ff;
 
-/// The chip's registers, and its PLL's through CLOCK_CNTL_INDEX and CLOCK_CNTL_DATA.
+/// The chip's registers, and its PLL's through CLOCK_CNTL_INDEX and CLOCK_CNTL_DATA. MM_INDEX and MM_DATA are the
+/// cursor's alone (`Cursor`).
 struct Chip(Mmio);
 
 impl Chip {
@@ -291,6 +304,153 @@ fn set_pll(chip: &Chip, plan: &Plan) {
              dividers.post, dividers.clock(plan.reference), read.reference, read.feedback, read.post);
 }
 
+/// The hardware cursor, which the cursor thread moves and the main loop shows and hides with the window server's
+/// lease. Its registers are written only with its lock held.
+struct Cursor {
+    chip: &'static Chip,
+    /// Where shape 0's image is in video memory; the others follow it.
+    images: u32,
+    hot_spots: Vec<(i32, i32)>,
+    /// Whether the window server's frames are on the screen: from its first PRESENT until it releases the display.
+    shown: bool,
+    enabled: bool,
+    /// The newest shape and hot-spot position the window server sent.
+    latest: Option<(u32, i32, i32)>,
+    /// For the one line that says how the first `STATS` moves went: messages read, moves set, and the time setting
+    /// them took in total and at most, in ns on the kernel's clock.
+    read: u64,
+    set: u64,
+    set_ns: u64,
+    set_most_ns: u64,
+}
+
+/// How many moves the cursor's one line of figures covers.
+const STATS: u64 = 1000;
+
+impl Cursor {
+    /// Writes every shape's image to video memory at `images` (`framebuffer` as for `start`). A first run starts it
+    /// hidden; a later run leaves the cursor as the last one did, until the window server says where it is.
+    fn start(chip: &'static Chip, framebuffer: (Handle, u64), images: u64, run: u64) -> Result<Cursor, String> {
+        let bytes = CURSOR_SHAPES as u64 * cursor::BYTES;
+        let memory = sys::mem_physical(framebuffer.0, framebuffer.1 + images, bytes)
+            .map_err(|error| format!("cursor memory: {error:?}"))?;
+        let mapped = sys::vm_map(memory, 0, bytes, 0, vm::READ | vm::WRITE);
+        let _ = sys::close(memory);
+        let mapped = mapped.map_err(|error| format!("cursor mapping: {error:?}"))? as *mut u32;
+        let mut image = vec![0u32; cursor::SIDE * cursor::SIDE];
+        let hot_spots = (0..CURSOR_SHAPES).map(|shape| {
+            let hot_spot = cursor_image(shape, cursor::SIDE, &mut image);
+            for (i, &pixel) in image.iter().enumerate() {
+                // SAFETY: the mapping holds CURSOR_SHAPES images, and nothing else writes it.
+                unsafe { mapped.add(shape as usize * image.len() + i).write_volatile(pixel) };
+            }
+            hot_spot
+        }).collect();
+        dross_rt::io::device_fence();
+        let _ = sys::vm_unmap(mapped as u64, bytes);
+        let enabled = chip.read(CRTC_GEN_CNTL) & CRTC_CUR_EN != 0;
+        let mut cursor = Cursor { chip, images: images as u32, hot_spots, shown: run > 1, enabled, latest: None, read: 0,
+                                  set: 0, set_ns: 0, set_most_ns: 0 };
+        if run == 1 {
+            cursor.hide();
+        }
+        Ok(cursor)
+    }
+
+    /// The window server's newest shape and hot-spot position, the newest of `read` messages.
+    fn moved(&mut self, shape: u32, x: i32, y: i32, read: u64) {
+        self.read += read;
+        if shape < CURSOR_SHAPES {
+            self.latest = Some((shape, x, y));
+            let start = sys::clock();
+            self.apply();
+            let took = sys::clock() - start;
+            self.set += 1;
+            self.set_ns += took;
+            self.set_most_ns = self.set_most_ns.max(took);
+            if self.set == STATS {
+                println!("radeond: cursor: the first {STATS} moves from {} messages, each set in {}.{:02} us on average, \
+                          {}.{:02} us at most", self.read, self.set_ns / STATS / 1000, self.set_ns / STATS / 10 % 100,
+                         self.set_most_ns / 1000, self.set_most_ns / 10 % 100);
+            }
+        }
+    }
+
+    /// Shows the newest shape at its position, in xf86-video-ati's order (radeon_cursor.c): the position
+    /// (`radeon_crtc_set_cursor_position`), then the cursor on in ARGB (`radeon_crtc_show_cursor`).
+    fn apply(&mut self) {
+        let Some((shape, x, y)) = self.latest.filter(|_| self.shown) else { return };
+        let (hot_x, hot_y) = self.hot_spots[shape as usize];
+        let registers = cursor::registers(self.images + shape * cursor::BYTES as u32, x - hot_x, y - hot_y);
+        let chip = self.chip;
+        chip.write(CUR_HORZ_VERT_OFF, registers.horz_vert_off);
+        chip.write(CUR_HORZ_VERT_POSN, registers.horz_vert_posn);
+        chip.write(CUR_OFFSET, registers.offset);
+        if !self.enabled {
+            self.set_enabled(true);
+        }
+    }
+
+    /// The window server's frames are on the screen: the cursor too, where it last said.
+    fn show(&mut self) {
+        if !self.shown {
+            self.shown = true;
+            self.apply();
+        }
+    }
+
+    fn hide(&mut self) {
+        self.shown = false;
+        if self.enabled {
+            self.set_enabled(false);
+        }
+    }
+
+    /// CRTC_GEN_CNTL's cursor bits through MM_INDEX and MM_DATA, as xf86-video-ati and Linux write them
+    /// (`radeon_crtc_show_cursor`, `radeon_crtc_hide_cursor`; Linux's `radeon_show_cursor`, `radeon_hide_cursor`).
+    fn set_enabled(&mut self, on: bool) {
+        let chip = self.chip;
+        chip.write(MM_INDEX, CRTC_GEN_CNTL as u32);
+        let control = chip.read(MM_DATA);
+        chip.write(MM_DATA, if on {
+            control & !(CRTC_CUR_EN | CRTC_CUR_MODE) | CRTC_CUR_EN | CRTC_CUR_MODE_ARGB
+        } else {
+            control & !CRTC_CUR_EN
+        });
+        self.enabled = on;
+    }
+}
+
+/// The cursor thread: the window server's newest message, whenever one comes. Its own thread, so that the pointer moves
+/// whatever the main loop is doing. The channel closing, or failing, hides the cursor and ends the thread.
+fn serve_cursor(channel: Handle, cursor: Arc<Mutex<Cursor>>) {
+    // Room for a longer message than any, which then decodes as none.
+    let mut bytes = [0u8; 64];
+    loop {
+        // Wait for a message, then take any others waiting: only the newest counts.
+        let mut deadline = dross_rt::FOREVER;
+        let (mut newest, mut read) = (None, 0);
+        loop {
+            match sys::channel_read(channel, &mut bytes, &mut [], deadline) {
+                Ok((n, _)) => {
+                    newest = scanout::cursor::decode(&bytes[..n]).or(newest);
+                    read += 1;
+                    deadline = 0;
+                }
+                Err(Error::ShouldWait | Error::TimedOut) => break,
+                Err(error) => {
+                    cursor.lock().hide();
+                    println!("radeond: the cursor's channel ended ({error:?}); the cursor is off");
+                    return;
+                }
+            }
+        }
+        if let Some((shape, x, y)) = newest {
+            cursor.lock().moved(shape, x, y, read);
+        }
+    }
+}
+
 /// The surface the window server draws into.
 struct Display {
     memory: Handle,
@@ -369,7 +529,7 @@ fn main(boot: Handle) -> i32 {
             return 1;
         }
     };
-    let chip = Chip(device.map_bar(2).expect("register BAR"));
+    let chip: &'static Chip = Box::leak(Box::new(Chip(device.map_bar(2).expect("register BAR"))));
     // No interrupt is used; the line (IRQ 9 on the VAIO) may be another device's too.
     chip.write(GEN_INT_CNTL, 0);
     let command = device.config_read(4, 2).expect("command");
@@ -381,14 +541,45 @@ fn main(boot: Handle) -> i32 {
         0 => ASSUMED_VRAM,
         bytes => bytes as u64,
     }.min(bar.size);
-    let display = device.bar_grant(0).map_err(|error| format!("framebuffer BAR: {error:?}"))
-        .and_then(|grant| start(&b, &chip, (grant, bar.phys), vram, run));
+    let framebuffer = device.bar_grant(0).map_err(|error| format!("framebuffer BAR: {error:?}"));
+    let display = framebuffer.clone().and_then(|grant| start(&b, chip, (grant, bar.phys), vram, run));
     let (display, mut splash) = match display {
         Ok((display, splash)) => (Some(display), splash),
         Err(why) => {
             println!("radeond: leaving the BIOS's mode: {why}");
             (None, None)
         }
+    };
+    // The hardware cursor, if the window server is given its channel and there is a mode to show it over.
+    let cursor = match (b.handle("cursor"), &display, framebuffer) {
+        (Some(channel), Some(display), Ok(grant)) => {
+            let started = display.surface.cursors(CURSOR_SHAPES).map_err(String::from)
+                .and_then(|images| Ok((images, Cursor::start(chip, (grant, bar.phys), images, run)?)));
+            match started {
+                Ok((images, cursor)) => {
+                    println!("radeond: cursor: {CURSOR_SHAPES} shapes at {images:#x}, {}", if cursor.shown {
+                        "as the last run left it" } else { "shown from the window server's first frame" });
+                    let cursor = Arc::new(Mutex::new(cursor));
+                    let serving = cursor.clone();
+                    let options = thread::Options { stack_bytes: 16 << 10, ..thread::Options::default() };
+                    match thread::spawn_with(options, move || serve_cursor(channel, serving)) {
+                        Ok(thread) => {
+                            let _ = sys::close(thread.detach());
+                            Some(cursor)
+                        }
+                        Err(error) => {
+                            println!("radeond: no cursor thread: {error:?}");
+                            None
+                        }
+                    }
+                }
+                Err(why) => {
+                    println!("radeond: no cursor: {why}");
+                    None
+                }
+            }
+        }
+        _ => None,
     };
     println!("radeond: {:04x}:{:04x} at {}, run {run}", VENDOR, device.info.device, dross_rt::pci::bdf_string(device.bdf()));
     let channel = b.handle("scanout").expect("scanout channel");
@@ -425,7 +616,12 @@ fn main(boot: Handle) -> i32 {
         loop {
             let n = match sys::channel_read(channel, &mut request, &mut [], 0) {
                 Ok((n, _)) => n,
-                Err(Error::PeerClosed) => return 0,
+                Err(Error::PeerClosed) => {
+                    if let Some(cursor) = &cursor {
+                        cursor.lock().hide();
+                    }
+                    return 0;
+                }
                 Err(_) => break,
             };
             let Some(decoded) = scanout::decode(&request[..n]) else {
@@ -452,10 +648,20 @@ fn main(boot: Handle) -> i32 {
                 }
                 // The window server draws into the scanned-out memory itself: nothing to copy or flip.
                 (Step::Present, _) => match session.presented(true) {
-                    Ok(frame) => sys::channel_write(channel, &scanout::present_reply(0, frame), &[]),
+                    Ok(frame) => {
+                        if let Some(cursor) = &cursor {
+                            cursor.lock().show();
+                        }
+                        sys::channel_write(channel, &scanout::present_reply(0, frame), &[])
+                    }
                     Err(status) => sys::channel_write(channel, &scanout::present_reply(status, session.frame()), &[]),
                 },
-                (Step::Release, _) => sys::channel_write(channel, &scanout::status_reply(session.released(true)), &[]),
+                (Step::Release, _) => {
+                    if let Some(cursor) = &cursor {
+                        cursor.lock().hide();
+                    }
+                    sys::channel_write(channel, &scanout::status_reply(session.released(true)), &[])
+                }
                 (Step::Released, _) => sys::channel_write(channel, &scanout::status_reply(0), &[]),
             };
         }

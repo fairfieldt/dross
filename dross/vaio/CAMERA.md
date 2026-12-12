@@ -5,13 +5,25 @@ The swivelling camera above the panel ("MOTION EYE") reaches the system through 
 camera service in the platform model that speaks the same interface as hallow's `apple-isp`
 (`user/camera/PROTOCOL.md`). So the catalog's Camera and Photobooth apps can use it unchanged.
 
-**State (2026-12-12): built, not yet run on the machine.**
+**State (2026-12-12): stage 1 passed on the machine; stage 2 is next.**
 - The library's model of the chip and its firmware passes 21 host tests (`cargo test -p mb86393`).
 - On QEMU's pc machine, which has no camera, the driver finds no chip and stops cleanly when asked:
   `user/mb86393/test-qemu.conf`, under KVM on voyage.
-- filedisk's `%copy`, which brings the microcode, works end to end in QEMU on a VAIO-shaped NTFS disk:
-  `user/filedisk/test-qemu.py HOST DIR copy`.
-- Nothing has touched the hardware yet. The kits below take it there in four steps.
+- filedisk's read-only views bring the microcode: a `copyN` copies it whole. That works end to end in QEMU on a
+  VAIO-shaped NTFS disk: `user/filedisk/test-qemu.py HOST DIR views`. One filedisk line serves D:'s boot.img and
+  copies from C:, across filedisk's and atad's restarts, as the VAIO's line will.
+- Stage 1 (`vaio/camera-1.conf`, built from e2c271ac2) passed on the VAIO; the screen recording is in
+  `~/dev/dross/results/vaio-c1msx-camera-20261212/camera-1-screen/`. What it showed:
+  - The chip at 00:0a.0 with the C1MSX's subsystem, ports 0x2000, window 0xe8200000, line 9. The BIOS leaves its
+    command register 0x0000. Power management is at 0x40, and the chip is in D0.
+  - Held in reset: status 0, enable 0, DMA 0x00000701, GPIO 0, inputs 0x000000fb.
+  - After the reset: GPIO 0xc8e7beba, the value XP writes, and DMA still 0x00000701. The aperture read 0xfd2aa3e5
+    (partly legible): memory nothing has written yet.
+  - 70 s on line 9: none of the line's wakes were the chip's (205 were other devices'). Line 9 was shut for
+    12.24 ms at most, by acpid's answer.
+  - The stop was clean: the chip held in reset, bus mastering off, and pcid released the function.
+- Stages 2 to 4 are built on the branch that has Dross on D: (filedisk serving D:'s files and the microcode from C:
+  on one line) and haven't run on the machine yet.
 
 ## Where the facts come from
 
@@ -160,8 +172,9 @@ Each step is XP's [X]. `user/mb86393` follows them and names the function in its
 - **What it is given:**
   - pcid's function, with a wired interrupt on line 9;
   - two 64 KB DMA chunks of physical memory (`@resource/dma-physical`; this machine has no IOMMU);
-  - `microcode`, a channel to filedisk's `%copy` of `/WINDOWS/system32/drivers/SONYMCAP.DAT`, read-only from XP's
-    partition (`user/filedisk/README.md`);
+  - `microcode`, a channel to a `copyN` on filedisk's line: a read-only view of
+    `/WINDOWS/system32/drivers/SONYMCAP.DAT` on XP's C: (partition 1), copied whole. It comes from the same filedisk
+    that serves Dross's own files of D: (`user/filedisk/README.md`, "Read-only views");
   - `spic`, a channel to acpid's `camera`;
   - `services`, the broker's admin connection, where it registers `camera` and `camera/status`.
 - **Nothing is powered until a client starts the camera.** Each session:
@@ -193,9 +206,10 @@ Each step is XP's [X]. `user/mb86393` follows them and names the function in its
 
 ## Measuring on the machine
 
-Each kit is a run of Dross with nobody at the machine (`vaio/xp.py boot`), read off the screen by the Mac's camera
-(`vaio/screen.py`). It ends whether or not it passes, and XP comes back by itself. Run them in order; each header
-says what to read and what each line means.
+Each kit is a run of Dross with nobody at the machine (`vaio/xp.py boot`, from XP; with Dross from D: running,
+`vaio/xp.py from-dross` gets there first), read off the screen by the Mac's camera (`vaio/screen.py`). A kit runs
+from C:\dross\kit.kernel and kit.bundle, beside the installed system. It ends whether or not it passes. Run them in
+order; each header says what to read and what each line means.
 
 ```
 cd ~/.local/state/dross/worktrees/vaio-camera/dross     # or main, once merged
@@ -208,7 +222,7 @@ cd ~/.local/state/dross/worktrees/vaio-camera/dross     # or main, once merged
    vaio/screen.py record ~/dev/dross/results/vaio-c1msx-camera-20261212/camera-1-screen --minutes 12 &
    vaio/xp.py boot target/i586/camera-1.kernel target/i586/camera-1.bundle --watchdog-minutes 6
    ```
-2. **Stage 2, the microcode and the decoder** (`vaio/camera-2.conf`): filedisk's read-only copy of `SONYMCAP.DAT`,
+2. **Stage 2, the microcode and the decoder** (`vaio/camera-2.conf`): filedisk's read-only view of `SONYMCAP.DAT`,
    the firmware started, the 21 input settings, the SAA7114's identity over the chip's I2C. The module stays off.
    ```
    FEATURES=filedisk/native i586/build.sh bundle camera-2 vaio/camera-2.conf pcid usbd acpid atad filedisk mb86393=mb86393d service-check=log-pages
@@ -232,15 +246,18 @@ cd ~/.local/state/dross/worktrees/vaio-camera/dross     # or main, once merged
 5. **The desktop.** Once stage 4 passes, the platform gets the lines below, and the Camera app is opened from the
    launcher on `cargo xtask install vaio` + `run vaio`.
 
-Stages 2 to 4 read `C:\WINDOWS\system32\drivers\SONYMCAP.DAT` through atad and filedisk without `%writable`.
-filedisk refuses to read anything from a volume Windows left hibernated or dirty, and says so.
+Stages 2 to 4 have filedisk's line as the desktop's will be: D:'s data.img and boot.img served (partition 5) and
+`C:\WINDOWS\system32\drivers\SONYMCAP.DAT` copied (partition 1), all through atad and filedisk without
+`%writable`, so nothing is written. filedisk refuses to read anything from a volume Windows left hibernated or dirty,
+and says so.
 
 ### What the desktop graph gets once stage 4 passes
 
 `desktop/oscar/platforms/vaio.toml`:
 - channels `acpi-camera`, `camera-microcode` and `camadmin`;
 - `@acpi-camera=camera` on acpid's line;
-- `@camera-microcode=copy %copy=/WINDOWS/system32/drivers/SONYMCAP.DAT` on filedisk's line;
+- `@camera-microcode=copy3 %file3=/WINDOWS/system32/drivers/SONYMCAP.DAT %partition3=1` on filedisk's line, after
+  D:'s two files;
 - `@camadmin=admin/camera` in `broker`, and `camera:camera,camera/status:camera` in `rules`;
 - the driver:
   `service mb86393d @camadmin=services @resource/dma-physical=resource/dma-physical @+camera-microcode=microcode

@@ -8,9 +8,9 @@
 //! physical memory (`@resource/dma-physical`).
 //!
 //! The chip runs microcode that is Sony's and never in Dross: each session reads it from the machine's own Windows
-//! partition through filedisk (`@...=microcode`, filedisk's `%copy` of `/WINDOWS/system32/drivers/SONYMCAP.DAT`) and
-//! loads it only if its SHA-256 is the one this driver was written against. The camera module's power goes through
-//! the SPIC, acpid's (`@...=spic`, acpid's `camera` channel).
+//! partition through filedisk (`@...=microcode`: a `copyN` on filedisk's line, a read-only view of
+//! `/WINDOWS/system32/drivers/SONYMCAP.DAT` on C:) and loads it only if its SHA-256 is the one this driver was written
+//! against. The camera module's power goes through the SPIC, acpid's (`@...=spic`, acpid's `camera` channel).
 //!
 //! Nothing is powered until a client starts the camera. A session reads and loads the microcode, starts it, sets
 //! the camera input up, turns the module on, starts a raw capture and turns the stream's YUY2 into NV12 in three
@@ -244,7 +244,7 @@ mod driver {
         }
     }
 
-    /// Asks filedisk for the microcode (its `%copy`).
+    /// Asks filedisk for the microcode (a `copyN` of its line).
     fn fetch(waits: &mut impl Waits, channel: Handle) -> Result<Microcode, String> {
         let mut reply = [0u8; 16];
         let mut handles = [Handle(0); 1];

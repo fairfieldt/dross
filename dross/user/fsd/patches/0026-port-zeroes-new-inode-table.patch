@@ -1,0 +1,31 @@
+--- a/include/ext4_blockdev.h
++++ b/include/ext4_blockdev.h
+@@ -169,6 +169,10 @@ void ext4_port_blocks_freed(uint64_t lba, uint32_t count);
+ /* The first block from `block` on that file data can go into without a commit or checkpoint first, as far as the port
+  * knows: not freed since the last commit, nor journaled since the last checkpoint. The allocator prefers those. */
+ uint64_t ext4_port_block_settled(uint64_t block);
++/* Blocks that nothing refers to yet (a new group's inode table) zeroed on the disk and in the cache, outside the
++ * journal, and durable before anything written after. EOK, an error, or -1 when the port can't: they then go through
++ * the journal. */
++int ext4_port_zero_blocks(struct ext4_blockdev *bdev, uint64_t block, uint32_t count);
+ 
+ int ext4_block_init(struct ext4_blockdev *bdev);
+ 
+--- a/src/ext4_fs.c
++++ b/src/ext4_fs.c
+@@ -447,6 +447,15 @@ static int ext4_fs_init_inode_table(struct ext4_block_group_ref *bg_ref)
+ 
+ 	ext4_fsblk_t last_block = first_block + table_blocks - 1;
+ 
++	/* Dross: the port zeroes the table on the disk itself, outside the
++	 * journal, when it can. Through the journal, the table (2 MiB for 8192
++	 * inodes) goes into one transaction, twice: as journal blocks and then
++	 * home. */
++	int zeroed = ext4_port_zero_blocks(bg_ref->fs->bdev, first_block,
++					   table_blocks);
++	if (zeroed >= 0)
++		return zeroed;
++
+ 	/* Initialization of all itable blocks */
+ 	for (fblock = first_block; fblock <= last_block; ++fblock) {
+ 		struct ext4_block b;

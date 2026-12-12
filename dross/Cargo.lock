@@ -39,6 +39,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ali-watchdog"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "apple-agx"
 version = "0.1.0"
 
@@ -752,6 +759,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
+ "oscar-scanout",
 ]
 
 [[package]]
@@ -1017,6 +1025,7 @@ dependencies = [
  "bootinfo",
  "dross-abi",
  "dross-rt",
+ "oscar-desktop",
  "oscar-scanout",
 ]
 
