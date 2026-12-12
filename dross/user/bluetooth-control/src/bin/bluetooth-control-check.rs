@@ -10,8 +10,9 @@
 //! `%cycles=N` runs it N times (each a power on and off), `%power-ms`,
 //! `%ready-ms` and `%discovery-ms` replace its bounds (`counts::Bounds`).
 //! Given `initctl` (init's control channel), it asks for the kernel's memory
-//! census after each discovery, while the radio is on, and after each cycle,
-//! with it off: the owner's resident size both ways.
+//! census in the first cycle, after the discovery, while the radio is on, and
+//! after the cycle, with it off: the owner's resident size both ways. Once is
+//! enough: a census is a line for every process, and a camera reads the log.
 //! The default mode also pairs, connects and forgets, against `bluetooth-fake`.
 //! Exit 0 if every step behaves.
 #![no_std]
@@ -131,7 +132,7 @@ fn run_counts(b: &Bootstrap) -> Result<(), &'static str> {
         for line in counts.lines() {
             println!("{line}");
         }
-        if let Some(control) = session.1 {
+        if let Some(control) = session.1.take() {
             census(control, "radio off");
         }
     }

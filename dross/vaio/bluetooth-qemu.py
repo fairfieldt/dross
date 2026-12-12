@@ -51,9 +51,10 @@ def check(what, ok):
 
 
 def text(path):
+    """The guest's log as its programs wrote it: without log-pages' second showing of it (vaio/bluetooth.conf's)."""
     try:
         with open(path, errors='replace') as f:
-            return f.read()
+            return ''.join(line for line in f if not line.startswith('log-pages: '))
     except OSError:
         return ''
 
