@@ -17,7 +17,8 @@ network 192.168.78.0/24 whose router is .1 and whose DHCP leases start at .10 (t
 - hub: at hub port 1.3, beside the keyboard and the mouse (the VAIO's Pi in the AX88179's hub).
 - root: on root port 2 (the Pi in the VAIO's one port, no cable).
 - two: the cable's stand-in at 1.3 on a network of its own (192.168.77.0/24, the guest's fixed .2, the host .1), then
-  the bridge's at 1.4: two adapters on one usbd, netd's links 1 and 2.
+  the bridge's at 1.4: two adapters on one usbd, netd's links 1 and 2; the bridge's is pulled and plugged again
+  while the cable's stays, which must still carry its connection after.
 
 Beside QEMU it serves what ecm-check reaches at 192.168.78.1 (and 192.168.77.1), QEMU's user network's way to this
 host's loopback: TCP on 47011 ('U' and a length: the bytes' FNV-1a back; 'D' and a length: a pattern) and a UDP echo
@@ -196,25 +197,21 @@ def scenario_run(name, log, q):
         plug(q, name, '1.3', 'cable', 'cable', '52:54:00:12:34:56')
         log.wait(r'usbd: ohci 00:04\.0 port 1\.3: CDC-ECM Ethernet on ethernet,', what='the cable stand-in is link 1')
         log.wait(r'netd: first NIC')
-        plug(q, name, '1.4', 'pi', 'pi', pi_mac)
-        log.wait(r'usbd: ohci 00:04\.0 port 1\.4: CDC-ECM Ethernet on ethernet2,', what='the bridge stand-in is link 2')
-        log.wait(r'netd: link 2 NIC')
-    else:
-        plug(q, name, PLACE[name], 'pi', 'pi', pi_mac)
-        place = re.escape(PLACE[name])
-        log.wait(rf'usbd: ohci 00:04\.0 port {place}: address \d+, [0-9a-f]{{4}}:[0-9a-f]{{4}}, full speed, 0 supported HID interface\(s\), '
-                 r'CDC-ECM Ethernet \(configuration 1\)', what=f'usb-net found late at {PLACE[name]}, its ECM configuration chosen')
-        log.wait(rf'usbd: ohci 00:04\.0 port {place}: CDC-ECM Ethernet on ethernet2,')
-        log.wait(r'netd: link 2 NIC')
-        log.wait(r'ecm-check: STEP pull', timeout=300)
-        q.call('device_del', id='pi')
-        print(f'{time.strftime("%H:%M:%S")} pulled pi', flush=True)
-        log.wait(r'usbd: cdc-ecm on ethernet2: removed', what='usbd let the adapter go')
-        log.wait(r'ecm-check: STEP plug', timeout=120)
-        time.sleep(1)
-        plug(q, name, PLACE[name], 'pi', 'pi', pi_mac)
-        log.wait(rf'usbd: ohci 00:04\.0 port {place}: CDC-ECM Ethernet on ethernet2,', count=2,
-                 what='the same adapter again on ethernet2')
+    place = re.escape(PLACE[name])
+    plug(q, name, PLACE[name], 'pi', 'pi', pi_mac)
+    log.wait(rf'usbd: ohci 00:04\.0 port {place}: address \d+, [0-9a-f]{{4}}:[0-9a-f]{{4}}, full speed, 0 supported HID interface\(s\), '
+             r'CDC-ECM Ethernet \(configuration 1\)', what=f'usb-net found late at {PLACE[name]}, its ECM configuration chosen')
+    log.wait(rf'usbd: ohci 00:04\.0 port {place}: CDC-ECM Ethernet on ethernet2,', what='the bridge stand-in is link 2')
+    log.wait(r'netd: link 2 NIC')
+    log.wait(r'ecm-check: STEP pull', timeout=300)
+    q.call('device_del', id='pi')
+    print(f'{time.strftime("%H:%M:%S")} pulled pi', flush=True)
+    log.wait(r'usbd: cdc-ecm on ethernet2: removed', what='usbd let the adapter go')
+    log.wait(r'ecm-check: STEP plug', timeout=120)
+    time.sleep(1)
+    plug(q, name, PLACE[name], 'pi', 'pi', pi_mac)
+    log.wait(rf'usbd: ohci 00:04\.0 port {place}: CDC-ECM Ethernet on ethernet2,', count=2,
+             what='the same adapter again on ethernet2')
     log.wait(r'ecm-check (PASS|FAIL)', timeout=600)
     time.sleep(2)
     q.key('a')

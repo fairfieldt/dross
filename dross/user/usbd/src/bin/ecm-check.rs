@@ -9,8 +9,8 @@
 //! - `udp`: `%udp`'s echo server gets datagrams whose frames are whole multiples of 64 bytes (from 64 to 1472, each
 //!   needing a zero-length packet after it on a full-speed bulk pipe) and some that aren't, `%rounds` of each; every
 //!   one must come back intact.
-//! - `wired`: a connection to `%wired-tcp` must leave from `%wired-from` (the other link's fixed address), and only
-//!   link 2 may carry the default route.
+//! - `wired`: a connection to `%wired-tcp` must leave from `%wired-from` (the other link's fixed address), and link 1
+//!   (no router) must not carry the default route.
 //! - `replug`: says `STEP pull`, waits for link `%link` to go down, says `STEP plug`, waits for it to come back with
 //!   its address, and runs `tcp` again.
 //! - `dns`: the network service's resolver (`@resolver`) looks up `%name` (A), through the DNS server the DHCP lease
@@ -393,9 +393,9 @@ fn main(handle: Handle) -> i32 {
                 tcp(&mut c, &mut net, t, wired, bytes / 4, "wired tcp");
                 match net.links(soon(5)) {
                     Ok(links) => {
-                        let default = |i: usize| links[i].is_some_and(|l| l.default_route);
-                        c.check(&format!("the default route leaves by link 2 only ({})", describe(&links)),
-                            default(1) && !default(0));
+                        // Link 2 may have no lease yet: `dns` checks that the default route leaves by it.
+                        c.check(&format!("link 1, with no router, carries no default route ({})", describe(&links)),
+                            !links[0].is_some_and(|l| l.default_route));
                     }
                     Err(e) => { c.check(&format!("links: {e:?}"), false); }
                 }

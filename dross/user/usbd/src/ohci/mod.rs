@@ -878,7 +878,6 @@ impl Usb {
         }
     }
 
-
     fn root_attach(&mut self, port: usize) {
         for attempt in 0..ATTACH_TRIES {
             match self.e.reset_port(port) {
