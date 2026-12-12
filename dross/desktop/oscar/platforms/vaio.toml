@@ -5,11 +5,9 @@
 #
 # pcid has no line: init starts it as the PCI root whenever the image carries it, on the configuration ports, and gives
 # each driver line its connection to it. The machine has no IOMMU: a driver doing DMA holds `resource/dma-physical` and
-# resets its device before it enables DMA (ARCHITECTURE.md 2.6). GRUB sets the panel's mode through the video BIOS
-# (i586/grub.py) and the session draws on that framebuffer. radeond (user/radeond) serves a scanout on QEMU's RV100, but
-# what decides a picture on the M6 (the PLL, the sync and blanking timing, the panel table and scaler) is what QEMU's
-# ati-vga ignores, and it has not run on this machine; once it takes the display the kernel's log no longer shows, and
-# nothing reports from the VAIO yet. So the session stays on GRUB's framebuffer until radeond has lit this panel.
+# resets its device before it enables DMA (ARCHITECTURE.md 2.6). GRUB sets 800x600 through the video BIOS, its only VBE
+# mode, which the M6 shows unscaled in the middle of the panel; radeond (user/radeond) then sets the panel's own
+# 1280x600 from the video BIOS's panel table and serves it to the session as its scanout (vaio/HARDWARE.md, "The panel").
 #
 # Memory: 112 MB, everything included (vaio/HARDWARE.md). The boot bundle stays in RAM for the whole session, and the
 # programs in it run from it: the kernel maps a boot module's read-only segments into each process that runs it, unixd

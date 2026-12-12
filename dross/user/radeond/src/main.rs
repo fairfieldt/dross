@@ -2,13 +2,14 @@
 //! and 4c5a, the Sony VAIO PCG-C1MSX's), serving the scanout protocol (SCANOUT, user/scanout) as vm-display does: the
 //! window server acquires a 32-bit surface in video memory and draws into it, so PRESENT only counts frames.
 //!
-//! The mode. With a flat panel lit (LVDS_GEN_CNTL's LVDS_ON), the panel's own timing from the video BIOS's
-//! flat-panel table, which must agree with the panel size the BIOS's registers drive; with no usable table, the
+//! The mode. With a flat panel lit (LVDS_GEN_CNTL's LVDS_ON), the panel's own timing from the video BIOS's flat-panel
+//! table, which must agree with the panel size the BIOS's registers drive, or with the panel's timing when the BIOS
+//! shows a smaller mode unscaled in its middle (the VAIO C1MSX's 800x600 on its 1280x600); with no usable table, the
 //! BIOS's own mode if it is the panel's, unscaled. With no panel, VESA CVT reduced blanking at the graph's `%width` x
 //! `%height` (QEMU's ati-vga, which has neither). The pixel clock keeps the PLL's dividers if they give it to within
 //! 0.5%, else takes the panel table's, else searches within the BIOS's PLL limits (lib.rs, bios.rs, pll.rs). The
-//! panel's LVDS power and backlight stay as the BIOS left them. A mode that can't be justified isn't set: radeond
-//! says why, leaves the BIOS's mode and the kernel's console on the screen, and refuses ACQUIRE with ENODEV.
+//! panel's LVDS power and backlight stay as the BIOS left them. A mode that can't be justified isn't set: radeond says
+//! why, leaves the BIOS's mode and the kernel's console on the screen, and refuses ACQUIRE with ENODEV.
 //!
 //! The surface sits at the end of video memory (8 MiB where CONFIG_MEMSIZE reads 0, as the M6's does), clear of the
 //! firmware's framebuffer at its start, where the kernel's console goes on drawing unseen. A run that finds the
