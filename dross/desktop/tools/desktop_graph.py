@@ -418,7 +418,9 @@ def linux_root(archive, name, arch, out):
     base = app_catalog.DROSS / f'unix/target/{arch}/esp/modules/rootfs.tar'
     if not base.is_file():
         raise ValueError(f'no Unix root at {base}: run python3 unix/build.py --arch {arch}')
-    loader = f'lib/ld-musl-{arch}.so.1'
+    # musl names its loader for its own name of the architecture (unix/architecture.py's `musl`): i386 for i586.
+    machine = {'i586': 'i386'}.get(arch, arch)
+    loader = f'lib/ld-musl-{machine}.so.1'
     tools = app_catalog.tool_root(name)
     replaced = set(tools[0]) | set(tools[1])
     with tarfile.open(base) as root:
@@ -450,7 +452,7 @@ def linux_root(archive, name, arch, out):
         add(path, (oscar / source).read_bytes(), mode)
     for path, built in unix_tools(arch, out).items():
         add(path, Path(built).read_bytes(), 0o755)
-    for alias in ['libc.so', f'libc.musl-{arch}.so.1']:
+    for alias in ['libc.so', f'libc.musl-{machine}.so.1']:
         link('lib/' + alias, '/' + loader)
     # The apps' data from this tree, which init copies into the user's files the first time (Doom's IWAD), and
     # Freedoom's notices.

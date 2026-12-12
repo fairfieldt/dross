@@ -310,10 +310,11 @@ disk = ["browser", "ladybird", "python", "linux-root", "webb3", "lichess", "rag"
 
 # The Sony VAIO PCG-C1MSX (cargo xtask image vaio, and its QEMU twin vaio-vm, which carries this list): a Transmeta
 # Crusoe TM5800 (32-bit, a Pentium's instructions, no SSE) with 112 MB, so every program is built for i586 and must pass
-# i586/check-instructions.py (i586/build-graph.py refuses one that doesn't). It provides nothing yet: each capability
-# comes with the lane of the port that brings its driver, which adds it here and removes the exceptions it ends:
-# `files` with the IDE disk (atad) and the disk in a file on C:, `network` with the AX88179 on OHCI, `linux` with unixd's
-# i386 personality and the i586 root (Terminal and Doom), `audio` with the ALi M5451.
+# i586/check-instructions.py (i586/build-graph.py refuses one that doesn't). It provides `linux`: unixd's i386
+# personality and the i586 root (unix/build.py --arch i586). Each other capability comes with the lane of the port that
+# brings its driver, which adds it here and removes the exceptions it ends: `files` with the disk in a file on C:
+# (vaio-vm has its data disk on atad already, but the machine has none until then), `network` once the AX88179 on OHCI
+# has carried the machine's traffic, `audio` with the ALi M5451.
 # 112 MB can't hold the apps' programs in the image (5 to 8 MB each for i586, and a program's image is copied again when
 # it starts): the image carries the desktop's own parts, and the apps are on the data disk, which i586/build-graph.py
 # makes with them in it (tools/ship.py --missing once the machine has SSH), the file chooser too: it chooses from the
@@ -321,15 +322,11 @@ disk = ["browser", "ladybird", "python", "linux-root", "webb3", "lichess", "rag"
 [platforms.vaio]
 arch = "i586"
 builder = "i586/build-graph.py"
-provides = []
-disk = ["notepad", "scrawl", "recorder", "six", "oscar-chat", "controls", "gps", "settings", "camera", "file-chooser"]
-ship-exception = "No SSH, and so no tools/ship.py, until unixd's i386 personality and the i586 root (Dropbear, BusyBox) are merged."
-
-[platforms.vaio.exceptions.terminal]
-reason = "A Linux program, and there is no Linux layer here yet: unixd's i386 personality and the i586 root are lanes of the port not yet merged."
-
-[platforms.vaio.exceptions.doom]
-reason = "A Linux program, and there is no Linux layer here yet: unixd's i386 personality and the i586 root are lanes of the port not yet merged."
+provides = ["linux"]
+# Terminal stays in the image: it is the app the session starts, and the machine has no data disk until the disk in a
+# file on C: is served.
+disk = ["notepad", "scrawl", "recorder", "six", "oscar-chat", "controls", "gps", "settings", "camera", "doom", "file-chooser"]
+ship-exception = "tools/ship.py knows x86_64, AArch64 and RISC-V machines, not 32-bit x86 (its ARCHITECTURES); and vaio-vm has no network a driver reaches for its SSH."
 
 [platforms.vaio.exceptions.lichess]
 reason = "Its TLS is rustls on ring, which needs SSE and SSE2 on 32-bit x86 (ring 0.17, src/cpu/intel.rs) and does not link for i586; the TM5800 has no SSE."

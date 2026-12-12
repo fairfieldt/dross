@@ -10,12 +10,17 @@ instruction a Pentium lacks (i586/check-instructions.py), the kernel included. T
 the bundle included, which stays in memory for the whole session: the builder refuses a bundle over its share of the
 budget in desktop/oscar/platforms/vaio.toml.
 
+The Linux layer is unix/build.py --arch i586's: unixd's i386 personality, netstack3's unix-netd and the root (BusyBox,
+Dropbear, musl's loader), to which desktop_graph.linux_root adds the desktop's own Linux programs and the catalog's
+tools, every one checked for a Pentium's instructions here as unix/stage.py checks its own.
+
 Writes OUT: kernel (Multiboot), desktop.bundle, init.conf, apps.conf, data.img (the data volume's first contents: the
 apps' data and the programs the catalog keeps on the disk) and manifest.json; for vaio-vm also disk.img (i586/disk.py:
 GRUB, the kernel and the bundle on a FAT32 boot partition, data.img as partition 2). disk.img needs GRUB's
 grub-mkimage, so vaio-vm builds on a Linux builder."""
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -23,13 +28,15 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / 'i586'), str(ROOT / 'rv64'), str(ROOT / 'desktop/tools')]
+sys.path[:0] = [str(ROOT / 'i586'), str(ROOT / 'rv64'), str(ROOT / 'desktop/tools'), str(ROOT / 'unix')]
 from pack import pack  # noqa: E402
 import app_catalog  # noqa: E402
 import desktop_graph  # noqa: E402
 import ship  # noqa: E402
+from architecture import ARCHITECTURES  # noqa: E402
 
 ARCH = 'i586'
 CATALOG = 'vaio'
@@ -37,6 +44,8 @@ CATALOG = 'vaio'
 KERNEL_TARGET = 'i586-unknown-none-softfloat'
 NATIVE = ROOT / 'target' / app_catalog.NATIVE_TARGET[ARCH] / 'release'
 DESKTOP = ROOT / 'desktop/target' / app_catalog.NATIVE_TARGET[ARCH] / 'release'
+# unix/build.py --arch i586's staged image: unixd, unix-netd and the base of the Linux root.
+UNIX_STAGE = ROOT / 'unix/target' / ARCH / 'esp/modules'
 # The drivers and services each platform's lines start, built here: (cargo package, features, binary). pcid is the PCI
 # root init starts by itself when the image carries it.
 SYSTEM = [('init', '', 'init'), ('dross-serviced', '', 'serviced'), ('pcid', '', 'pcid'), ('powerd', '', 'powerd'),
@@ -122,6 +131,50 @@ def module(path):
     return desktop_graph.packed_program(Path(path).read_bytes())
 
 
+class Root:
+    """The root as this machine keeps it: what desktop_graph.linux_root writes, less two things. The unix build's private
+    test keys stay out: the machine makes its own host key on its disk (`ssh-hostkey`), and root/.ssh/authorized_keys,
+    a public key, stays. And so does the apps' data for a data disk no builder filled (desktop_graph.USER_DATA): this
+    build fills the data volume itself, and unixd keeps the whole root in memory, where Doom's IWAD alone would take
+    28 MB of the machine's 112."""
+    def __init__(self, archive):
+        self.archive = archive
+
+    def addfile(self, member, data=None):
+        name = member.name.removeprefix('./')
+        if (name.startswith('etc/test-') and not name.endswith('.pub')) or name.startswith(desktop_graph.USER_DATA + '/'):
+            return
+        self.archive.addfile(member, data)
+
+
+def add(archive, name, data, mode=0o644):
+    entry = tarfile.TarInfo(name)
+    entry.size, entry.mode = len(data), mode
+    archive.addfile(entry, io.BytesIO(data))
+
+
+def root(out, platform):
+    """The Linux root: the desktop's own (desktop_graph.linux_root), where the host key is kept, and what this machine
+    is. The fonts and the resource pack stay boot modules rather than root files: a root file a line is given
+    (`@/PATH=`) is copied into memory of its own for each line that names it (unixd's Node::image), and a module is
+    shared."""
+    path = out / 'rootfs.tar'
+    with tarfile.open(path, 'w', format=tarfile.USTAR_FORMAT) as archive:
+        desktop_graph.linux_root(Root(archive), CATALOG, ARCH, out)
+        kind, folder = desktop_graph.ssh_hostkey(platform)
+        if kind == 'device':
+            entry = tarfile.TarInfo('etc/dropbear')
+            entry.type, entry.linkname, entry.mode = tarfile.SYMTYPE, folder, 0o777
+            archive.addfile(entry)
+        add(archive, 'etc/dross-platform', desktop_graph.record(platform))
+    # Every program in it holds only a Pentium's instructions (the base root's were checked when staged; these are
+    # the desktop's and the catalog's tools).
+    with tarfile.open(path) as archive:
+        programs = {m.name: archive.extractfile(m).read() for m in archive if m.isfile()}
+    ARCHITECTURES[ARCH].check_instructions({name: data for name, data in programs.items() if data[:4] == b'\x7fELF'})
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--platform', choices=sorted(DRIVERS), required=True)
@@ -139,24 +192,30 @@ def main():
     # Every program the platform ships, those it keeps on its data disk included, so that each build proves they all
     # still build for i586 and hold only a Pentium's instructions.
     built.update(app_catalog.build(CATALOG))
+    # The Linux layer (unix/build.py checks what it stages for a Pentium's instructions): unixd and netd run from the
+    # bundle, and the root's base is its rootfs.tar.
+    run([sys.executable, 'unix/build.py', '--arch', ARCH])
+    linux = {name: UNIX_STAGE / name for name in ('unixd', 'unix-netd')}
     image = kernel(out)
-    run([sys.executable, 'i586/check-instructions.py', *sorted(set(built.values()))], stdout=subprocess.DEVNULL)
+    run([sys.executable, 'i586/check-instructions.py', *sorted(set(built.values()) | set(linux.values()))],
+        stdout=subprocess.DEVNULL)
     check_kernel(image)
-    # There is no Linux layer yet: unixd's i386 personality and the i586 root (BusyBox, Dropbear, musl) are lanes of
-    # the port. Their merge adds module/unixd, unix-netd and rootfs.tar here, as rv64/build-graph.py does, and the
-    # fonts and resources then go in the root (desktop_graph.FONTS_PACK, RESOURCES_PACK).
+    rootfs = root(out, args.platform)
     fonts = out / FONTS_MODULE
     fonts.write_bytes(desktop_graph.pack({path.name: path.read_bytes() for path in FONTS}))
     resources = out / RESOURCES_MODULE
     resources.write_bytes(desktop_graph.resources_pack(CATALOG))
     # The terminal starts first where the platform ships it.
     start = 'terminal' if any(entry.id == 'terminal' for entry in shipped.entries) else ''
+    # No Tailscale: there is no tailscaled for 32-bit x86.
     conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog=CATALOG, packs=True, start=start,
-                                   fonts=f'@module/{FONTS_MODULE}=fonts-pack', resources=f'@module/{RESOURCES_MODULE}=pack')
+                                   fonts=f'@module/{FONTS_MODULE}=fonts-pack', resources=f'@module/{RESOURCES_MODULE}=pack',
+                                   tailscale=False)
     (out / 'init.conf').write_text(conf)
     (out / 'apps.conf').write_bytes(app_catalog.apps_conf(CATALOG))
     carried = {name: path for name, path in built.items() if name not in shipped.disk_programs}
-    modules = {name: module(path) for name, path in carried.items()}
+    modules = {name: module(path) for name, path in {**carried, **linux}.items()}
+    modules['rootfs.tar'] = rootfs.read_bytes()
     modules.update({name: Path(path).read_bytes() for name, path in shipped.grant_files.items()})
     modules.update({'init.conf': conf.encode(), 'apps.conf': app_catalog.apps_conf(CATALOG),
                     FONTS_MODULE: fonts.read_bytes(), RESOURCES_MODULE: resources.read_bytes()})
