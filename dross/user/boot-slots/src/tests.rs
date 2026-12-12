@@ -130,6 +130,32 @@ fn trial_confirm_and_revert() {
 }
 
 #[test]
+fn the_trial_marker_is_an_environment_block_naming_each_install() {
+    let fs = open(formatted(70000)).unwrap();
+    let old = image(200_000, 10);
+    let new = image(300_000, 11);
+    install(&fs, old.len() as u64, sha(&old), &mut feed(&old), false).unwrap();
+    let first = install(&fs, new.len() as u64, sha(&new), &mut feed(&new), true).unwrap();
+    let marker = contents(&fs, TRIAL);
+    // GRUB's own block: the signature line, then `#` to 1024 bytes; load_env reads `dross_trial` from it.
+    assert_eq!(marker.len(), TRIAL_BYTES);
+    assert!(marker.starts_with(b"# GRUB Environment Block\n") && marker.ends_with(b"#"));
+    let id = format!("{}-2", hex(&sha(&new)));
+    assert!(std::str::from_utf8(&marker).unwrap().contains(&format!("\ndross_trial={id}\n")));
+    assert_eq!(first.trial_id.as_deref(), Some(id.as_str()));
+    // It failed and was put back; the same image installed again is another trial, with another name.
+    revert(&fs).unwrap();
+    let again = install(&fs, new.len() as u64, sha(&new), &mut feed(&new), true).unwrap();
+    assert_eq!(again.trial_id, Some(format!("{}-3", hex(&sha(&new)))));
+    // Confirmed: no marker, and the count stays.
+    let s = confirm(&fs).unwrap();
+    assert_eq!((s.trial, s.trial_id), (false, None));
+    let text = String::from_utf8(contents(&fs, RECORD)).unwrap();
+    assert!(text.contains("\"installs\": 3,"), "{text}");
+    assert_eq!(record_number(&text, "installs"), Some(3));
+}
+
+#[test]
 fn rollback_marker_needs_a_previous_image() {
     let fs = open(formatted(70000)).unwrap();
     let one = image(100_000, 8);

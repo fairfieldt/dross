@@ -51,10 +51,11 @@ pub fn settle<IO: ReadWriteSeek>(fs: &FileSystem<IO>, start: &mut dyn Start) -> 
                     "trial not confirmed: init never reported booted OK; the next start goes back to the previous image\n",
                 )));
             }
-            confirm(fs)?;
+            let after = confirm(fs)?;
             start.confirmed();
             start.log("boot-update: trial confirmed");
-            Ok(Some(String::from("confirmed: the trial image booted OK and is now the current one\n")))
+            Ok(Some(format!("confirmed: the trial image booted OK and is now the current one (sha256 {})\n",
+                after.boot_sha256.as_deref().unwrap_or("unrecorded"))))
         }
         Some("previous") => {
             let after = revert(fs)?;

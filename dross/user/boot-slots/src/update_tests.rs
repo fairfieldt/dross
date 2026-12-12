@@ -114,6 +114,8 @@ fn a_trial_is_confirmed_on_booted_ok_and_the_watchdog_told() {
     assert_eq!(contents(&fs, BOOT), new);
     assert_eq!(contents(&fs, PREVIOUS), old);
     assert!(folder.result().starts_with("confirmed"), "{}", folder.result());
+    // The line names the image now current, for a controller checking which one it is.
+    assert!(folder.result().contains(&format!("(sha256 {})", hex(&sha(&new)))), "{}", folder.result());
 }
 
 #[test]
