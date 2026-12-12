@@ -21,8 +21,11 @@ use crate::process::Process;
 use crate::{platform, mem, time};
 
 /// Debug builds take a lot of stack in the system call paths: 64 KiB of it left a few hundred bytes to spare when
-/// mapping memory. Optimized builds use far less.
-const KSTACK_PAGES: usize = if cfg!(debug_assertions) { 20 } else { 16 };
+/// mapping memory. Optimized builds use far less: on 32-bit x86, whose words are half the size, the deepest of any
+/// thread was 7.5 KiB, through the selftest and through a desktop session with Lichess and webb3 opened and closed
+/// (the memory census), so its stacks are 32 KiB, four times that, and the VAIO's 61 threads hold 1.9 MiB less
+/// (results/vaio-c1msx-slim-20261212). A stack that overflows reaches its guard page.
+const KSTACK_PAGES: usize = if cfg!(debug_assertions) { 20 } else if cfg!(target_arch = "x86") { 8 } else { 16 };
 /// A thread's kernel stack, in frames of its own (the memory census's).
 pub const KSTACK_BYTES: u64 = KSTACK_PAGES as u64 * 4096;
 /// The most of its kernel stack any thread that has gone used (`Thread::kstack_depth`), on a 32-bit machine.
