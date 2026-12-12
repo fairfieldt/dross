@@ -17,3 +17,9 @@ name = "atad"
 path = "src/main.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "ata-check"
+path = "src/bin/ata-check.rs"
+test = false
+bench = false
