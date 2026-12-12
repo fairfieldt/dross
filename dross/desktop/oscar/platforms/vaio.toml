@@ -52,6 +52,8 @@
 # own); the fonts from their pack, 8.2; stacks as stated, not 1 MiB for every main thread and 256 KiB for every other,
 # 21.4; the root's programs stripped, 3.0.
 arch = "i586"
+# radeond (user/radeond) serves the session its scanout on the M6, at the panel's 1280x600.
+display = "scanout"
 # Made on its first connection, on its own disk: no private key goes into the image.
 ssh-hostkey = "device:/disk/.ssh"
 # The network is a USB Ethernet adapter in a body port (the RTL8139's jack is on the port replicator, which ours lacks),
@@ -65,7 +67,7 @@ channels = ["channel seat 4", "channel ethernet", "channel ata", "channel disk",
             "channel usb-14-taken", "channel bios-usb", "channel acpi-routed", "channel acpi-events",
             "channel acpi-battery", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
             "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
-            "channel powermenu", "channel powerready"]
+            "channel powermenu", "channel powerready", "channel scanout"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -112,7 +114,10 @@ drivers = [
     "service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=1 %writable=1",
     # Both controllers are taken from the BIOS: acpid may have the EC and ask for ACPI mode.
     "send bios-usb taken",
-    # TO FILL (video lane): radeond's scanout for the session (`display = "scanout"`), once it has lit this panel.
+    # The Mobility Radeon M6 and the panel (user/radeond): the panel's own timing from the video BIOS's table, on a
+    # surface at the end of video memory, served to the window server as its scanout.
+    "physical vbios 0xc0000 0x10000",
+    "service radeond @scanout=scanout @boot-log=boot-log @vbios=vbios",
     # The ALi M5451 and its AC'97 codec (user/audiod, `m5451`): the panel's speakers, the headphone jack and the built-in
     # microphone. audiod registers `audio` (`audioadmin`), which programs reach through the views the launcher has the
     # broker make, and `microphone` with `microphone/state` (`micadmin`); settingsd sets the volume, which the codec
@@ -130,4 +135,5 @@ settingsd = "@acpi-brightness=display-brightness @audiocontrol=volume"
 # netd is netstack3's unix-netd (unix/build.py --arch i586), on the AX88179 that usbd serves as `ethernet`.
 netd = "%dhcp=1 %hostname={hostname}"
 launcher = "@powermenu=power-menu"
+session = "@scanout=scanout"
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]

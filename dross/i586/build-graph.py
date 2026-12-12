@@ -77,7 +77,8 @@ DRIVERS = {
         ('filedisk', 'native', 'filedisk'),
         # ACPI: the EC, battery, lid, power button, backlight and Sony's SPIC.
         ('acpid', '', 'acpid'),
-        # TO FILL (video lane): the Mobility Radeon M6, in place of the firmware framebuffer.
+        # The Mobility Radeon M6 and the panel, in place of the firmware framebuffer.
+        ('radeond', '', 'radeond'),
         # The ALi M5451 and its AC'97 codec: `audio`, `microphone` and the volume.
         ('audiod', 'native', 'audiod'),
     ],
