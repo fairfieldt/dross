@@ -109,10 +109,11 @@ class Machine:
     def keys(self, *names, pause=0.25):
         """Each of `names` (QEMU key codes, or several joined by +) pressed and released."""
         for name in names:
-            self.qmp('send-key', keys=[{'type': 'qcode', 'data': key} for key in name.split('+')], **{'hold-time': 60})
+            self.qmp('send-key', keys=[{'type': 'qcode', 'data': key} for key in name.split('+')], **{'hold-time': 40})
             time.sleep(pause)
 
-    def type(self, text, pause=0.06):
+    def type(self, text, pause=0.12):
+        """Typed at the pace the VAIO's memory lane found safe: faster, keys overlap and the shell gets other text."""
         for c in text:
             if c.isascii() and c.isalnum():
                 name = f'shift+{c.lower()}' if c.isupper() else c
@@ -186,11 +187,12 @@ def judge(path):
 
 
 def memory(log):
-    """The shell's measurements: free KiB at each M tag, every process's resident KiB, and the Q samples."""
+    """The shell's measurements (unixd puts each console line in the log as `unixd: console: LINE`): free KiB at each
+    M tag, every process's resident KiB, and the Q samples."""
     marks, samples = {}, []
-    for tag, name, value in re.findall(r'^M (\S+) (\S+) (\d+)\r?$', log, re.M):
+    for tag, name, value in re.findall(r'console: M (\S+) (\S+) (\d+)\r?$', log, re.M):
         marks.setdefault(tag, {})[name] = int(value)
-    for index, free, name, rss in re.findall(r'^Q (\d+) free (\d+) (\S+) (\d+)\r?$', log, re.M):
+    for index, free, name, rss in re.findall(r'console: Q (\d+) free (\d+) (\S+) (\d+)\r?$', log, re.M):
         samples.append({'at': int(index), 'free': int(free), name: int(rss)})
     return marks, samples
 
@@ -221,6 +223,7 @@ def main():
         machine.type(MEASURE)
         time.sleep(1)
         machine.type(WITH_CAMERA if args.camera else WITHOUT_CAMERA)
+        machine.shot('0-typed')
         if not args.camera:
             machine.wait(r'photobooth: no camera', 60)
             machine.wait(r'M open end', 60)
