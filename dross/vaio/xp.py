@@ -105,10 +105,11 @@ def grub_cfg(halt=False):
     if halt:
         menu = menu.replace('multiboot /dross/kernel restart=cycle\n', 'multiboot /dross/kernel restart=cycle end=halt\n')
     return menu + f"""
-# One run for vaio/xp.py `boot`: the kernel restarts the machine when the run ends, passed or failed (end=reset), and
-# draws large letters for the camera (font=large); dross_args adds to that (`boot` gives end=cycle there, which wins).
+# One run for vaio/xp.py `start`: the kernel restarts the machine when the run ends, passed or failed (end=reset), by
+# switching it off for the clock's alarm (restart=cycle), and draws large letters for the camera (font=large);
+# dross_args adds to that (`start` gives end=cycle there, which wins).
 menuentry 'Dross, once' --id once {{
-    multiboot /dross/kernel end=reset font=large ${{dross_args}}
+    multiboot /dross/kernel end=reset restart=cycle font=large ${{dross_args}}
     module /dross/bundle
     set gfxpayload={','.join(disk.MODES)}
 }}

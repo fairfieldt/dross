@@ -56,8 +56,9 @@ class BootIni(unittest.TestCase):
 
     def test_every_restart_on_the_machine_is_a_cycle(self):
         import disk
-        self.assertNotIn('multiboot /dross/kernel\n', xp.grub_cfg())
-        self.assertEqual(xp.grub_cfg().count('restart=cycle'), disk.GRUB_CFG.count('multiboot /dross/kernel\n'))
+        kernels = [line for line in xp.grub_cfg().splitlines() if line.strip().startswith('multiboot')]
+        self.assertEqual(len(kernels), disk.GRUB_CFG.count('multiboot /dross/kernel\n') + 1)   # and 'Dross, once'
+        self.assertTrue(all(' restart=cycle' in line for line in kernels), kernels)
 
     def test_acpi_tables_from_a_registry_export(self):
         export = ('Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\HARDWARE\\ACPI]\r\n\r\n'
@@ -302,7 +303,7 @@ class Unattended(unittest.TestCase):
 
     def test_menu_takes_one_run_then_xp(self):
         menu = xp.grub_cfg()
-        self.assertIn("menuentry 'Dross, once' --id once {\n    multiboot /dross/kernel end=reset font=large ${dross_args}", menu)
+        self.assertIn("menuentry 'Dross, once' --id once {\n    multiboot /dross/kernel end=reset restart=cycle font=large ${dross_args}", menu)
         self.assertIn('save_env -f /dross/grubenv dross_once', menu)
         self.assertIn('ntldr /dross/xpldr', menu)
 

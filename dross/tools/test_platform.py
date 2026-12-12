@@ -403,7 +403,7 @@ VAIO_ARTIFACTS = {name: {'bytes': 1, 'sha256': str(n)*64} for n, name in enumera
 
 
 class Vaio(unittest.TestCase):
-    """The VAIO beside XP: install and run through vaio/xp.py over the cable, with a person at its keyboard."""
+    """The VAIO beside XP: install and run through vaio/xp.py over the cable, nobody at its keyboard."""
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.state = Path(self.dir.name)
@@ -469,30 +469,93 @@ class Vaio(unittest.TestCase):
         self.assertIn('cargo xtask install vaio', str(raised.exception))
         command.assert_not_called()
 
-    def test_run_restarts_xp_and_says_what_to_do(self):
+    def vaio_modules(self):
+        sys.path.insert(0, str(platform.VAIO))
+        import cable_dhcp
+        import xp
+        return xp, cable_dhcp
+
+    def test_run_starts_one_run_and_waits_for_dross_on_ssh(self):
         self.built(VAIO_ARTIFACTS)
         platform.save(self.state/'vaio/installed.json', {'source': SHA})
-        said = []
-        with mock.patch.object(platform, 'run') as command, mock.patch.object(platform, 'say', said.append), \
-                mock.patch.object(platform, 'xp_answers', side_effect=[True, False, False]), \
-                mock.patch.object(platform.time, 'sleep'):
-            platform.run_target('vaio', 60)
-        self.assertEqual(command.call_args.args[0][1:4], [platform.VAIO/'xp.py', 'run', 'shutdown'])
-        self.assertTrue(any('choose Dross' in line for line in said))
-        self.assertEqual(platform.active_session('vaio')['run'], 'vaio-xp')
-
-    def test_stop_says_how_and_ends_when_xp_answers(self):
-        out = self.state/'vaio/sessions/s'
-        platform.save(self.state/'vaio/session.json', {'out': str(out), 'source': SHA, 'run': 'vaio-xp',
-                                                       'started_utc': 'now'})
-        said = []
+        xp, cable_dhcp = self.vaio_modules()
+        said, server = [], mock.MagicMock(error=None)
+        server.__enter__.return_value = server
         with mock.patch.object(platform, 'say', said.append), mock.patch.object(platform.time, 'sleep'), \
-                mock.patch.object(platform, 'xp_answers', side_effect=[False, True, True]):
+                mock.patch.object(xp, 'connect') as connect, mock.patch.object(xp, 'start', return_value=0.0) as start, \
+                mock.patch.object(cable_dhcp, 'Server', return_value=server), \
+                mock.patch.object(platform.subprocess, 'check_output', return_value=b'KEY') as fetch, \
+                mock.patch.object(platform, 'vaio_answers', side_effect=[False, True]), \
+                mock.patch.object(platform, 'xp_answers', return_value=False), \
+                mock.patch.object(platform.time, 'monotonic', return_value=200.0), \
+                mock.patch.object(type(xp.RESTART_DRIVER_BUILT), 'is_file', return_value=True):
+            platform.run_target('vaio', 60)
+        # The build's own key, from beside its image; the kernel and bundle `install` put there; no watchdog.
+        self.assertEqual(fetch.call_args.args[0], ['ssh', 'voyage.tdf.sh', 'cat /b/x/ssh-client'])
+        self.assertEqual(start.call_args.args[1:3], (None, None))
+        self.assertEqual(start.call_args.kwargs['watchdog_minutes'], 0)
+        connect.return_value.close.assert_called_once()
+        session = platform.active_session('vaio')
+        self.assertEqual((session['run'], session['address'], session['ready_seconds']), ('vaio-xp', xp.HOST, 200))
+        key = Path(session['ssh_key'])
+        self.assertEqual((key.read_bytes(), key.stat().st_mode & 0o777), (b'KEY', 0o600))
+        self.assertTrue(any(line.startswith('vaio: ready') and 'ssh -i' in line for line in said))
+
+    def test_run_that_ends_in_xp_says_so_and_ends_the_session(self):
+        self.built(VAIO_ARTIFACTS)
+        platform.save(self.state/'vaio/installed.json', {'source': SHA})
+        xp, cable_dhcp = self.vaio_modules()
+        server = mock.MagicMock(error=None)
+        server.__enter__.return_value = server
+        with mock.patch.object(platform, 'say'), mock.patch.object(platform.time, 'sleep'), \
+                mock.patch.object(xp, 'connect'), mock.patch.object(xp, 'start', return_value=0.0), \
+                mock.patch.object(cable_dhcp, 'Server', return_value=server), \
+                mock.patch.object(platform.subprocess, 'check_output', return_value=b'KEY'), \
+                mock.patch.object(platform, 'vaio_answers', return_value=False), \
+                mock.patch.object(platform, 'xp_answers', return_value=True), \
+                mock.patch.object(type(xp.RESTART_DRIVER_BUILT), 'is_file', return_value=True), \
+                self.assertRaises(SystemExit) as raised:
+            platform.run_target('vaio', 60)
+        self.assertIn('XP answers on the cable again', str(raised.exception))
+        self.assertIsNone(platform.active_session('vaio'))
+
+    def session(self):
+        out = self.state/'vaio/sessions/s'
+        out.mkdir(parents=True)
+        platform.save(self.state/'vaio/session.json', {'out': str(out), 'source': SHA, 'run': 'vaio-xp',
+                                                       'started_utc': 'now', 'address': '192.168.77.2',
+                                                       'ssh_key': str(out/'ssh-client')})
+        return out
+
+    def test_stop_reboots_over_ssh_and_waits_for_xp(self):
+        out = self.session()
+        xp, _ = self.vaio_modules()
+        said = []
+        with mock.patch.object(platform, 'say', said.append), \
+                mock.patch.object(platform.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='', stderr='')) \
+                as ssh, mock.patch.object(xp, 'back', return_value=(True, 131.0)):
+            platform.stop('vaio')
+        command = ssh.call_args.args[0]
+        self.assertEqual((command[0], command[-2:]), ('ssh', ['root@192.168.77.2', 'reboot']))
+        self.assertIsNone(platform.active_session('vaio'))
+        result = json.loads((out/'result.json').read_text())
+        self.assertEqual((result['reboot_sent'], result['xp_answered'], result['xp_away_seconds']), (True, True, 131))
+        self.assertTrue(any('XP is back' in line for line in said))
+
+    def test_stop_without_ssh_says_how_at_the_machine(self):
+        out = self.session()
+        xp, _ = self.vaio_modules()
+        said = []
+        with mock.patch.object(platform, 'say', said.append), \
+                mock.patch.object(platform.subprocess, 'run', return_value=mock.Mock(returncode=255, stdout='',
+                                                                                     stderr='timed out')), \
+                mock.patch.object(xp, 'back', side_effect=RuntimeError('XP is not back after 10 minutes')), \
+                self.assertRaises(SystemExit) as raised:
             platform.stop('vaio')
         self.assertTrue(any('power menu' in line for line in said))
-        self.assertTrue(any("session is over" in line for line in said))
+        self.assertIn('XP is not back', str(raised.exception))
         self.assertIsNone(platform.active_session('vaio'))
-        self.assertTrue(json.loads((out/'result.json').read_text())['xp_answered'])
+        self.assertFalse(json.loads((out/'result.json').read_text())['xp_answered'])
 
 
 class HallowSession(unittest.TestCase):

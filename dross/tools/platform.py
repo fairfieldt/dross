@@ -470,25 +470,46 @@ def install(name):
 
 
 # ---- the Sony VAIO: beside Windows XP, reached over the direct cable (vaio/xp.py) ------------------------------
-# The VAIO has no gpuq lease (a person presses its power button) and no link from Dross back to this machine until the
-# network lane's driver: what a program can do is put the build on C: through XP, restart XP so its boot menu shows, and
-# see XP answer on the cable again once Dross's session has ended. The rest is for a person at the VAIO.
+# The VAIO has no gpuq lease and nobody need be at it: `install` puts the build on C: through XP's telnet; `run` sets up
+# one run in GRUB's menu (vaio/xp.py start: dross_once, and XP's restart switched off and on by the clock's alarm
+# through DrossRestart, as a warm restart after USB stops at "0211: Keyboard error"), answers the cable's DHCP from
+# here (vaio/cable_dhcp.py) and waits for Dross on SSH with the build's own key; `stop` sends a shell's reboot over
+# SSH (the kernel's restart=cycle: off, the clock's alarm, GRUB, XP) and waits for XP on the cable again.
 
 VAIO = DROSS/'vaio'
 # What `install` puts on C: from the build: the kernel and bundle, and GRUB's loader for XP's boot menu; and the data
 # disk, which xp.py puts only where there is none yet (it holds the user's files from the first session on).
 VAIO_FILES = ('kernel', 'desktop.bundle', 'g2ldr', 'g2ldr.mbr')
 VAIO_DATA = 'data.img'
-VAIO_CHOOSE = ("At the VAIO, in Windows' boot menu (it waits 10 s, then starts XP): choose Dross with the arrow keys and "
-               "press Enter. GRUB starts Dross 3 s later.")
+# Seconds for Dross to answer on SSH after XP has gone down: its BIOS and GRUB take about 40, the desktop's start on
+# the TM5800 about 3 minutes; and for XP to be back after the reboot (switched off, 10 s, the BIOS, XP: about 2).
+VAIO_START_LIMIT = 900
+VAIO_BACK_LIMIT = 600
 VAIO_END = ("At the VAIO: choose Restart in the launcher's power menu (a press of the power button opens it too, or type "
-            "reboot in the Terminal) to come back to XP's boot menu, which starts XP after 10 s, or Shut Down. If the "
-            "keyboard and stick don't answer, hold the power button for 4 s, then press it again to start XP.")
+            "reboot in the Terminal): it switches off, the clock's alarm switches it on again 10 s later, and GRUB "
+            "starts XP. If the keyboard and stick don't answer, hold the power button for 4 s, then press it again.")
+
+
+def vaio_ssh(session, *command, timeout=10):
+    """ssh to the session's Dross as root with the build's client key (the image's root authorized_keys)."""
+    out = Path(session['out'])
+    return ['ssh', '-i', session['ssh_key'], '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={timeout}',
+            '-o', 'StrictHostKeyChecking=no', '-o', f'UserKnownHostsFile={out}/known_hosts', f'root@{session["address"]}',
+            *command]
+
+
+def vaio_answers(session):
+    """Whether Dross answers on SSH and runs a command."""
+    try:
+        return subprocess.run(vaio_ssh(session, 'true'), stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=30).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def xp_answers(timeout=3):
     """Whether Windows XP is up on the cable: its TCP stack answers on telnet's port, with the service started (a
-    connection) or not (refused). Dross has no driver for the cable's adapter yet, so nothing answers while it runs."""
+    connection) or not (refused). Dross answers on SSH's port at the same address, never on telnet's."""
     import socket
     sys.path.insert(0, str(VAIO))
     import xp
@@ -538,42 +559,91 @@ def install_vaio(name, built, dry=False):
 
 
 def run_vaio(name, built, seconds):
-    """Restarts XP so its boot menu shows, and says what to do at the VAIO."""
+    """One session of the installed build with nobody at the VAIO; returns once Dross answers on SSH. SECONDS is
+    recorded only: nothing ends a session on the VAIO but `stop` (the chipset's watchdog is a warm restart)."""
     installed = installed_record(name)
     if not installed or installed.get('source') != built['source']:
         raise SystemExit(f'{name}: the last build ({built["source"][:12]}) is not installed; run: cargo xtask install {name}')
-    say(f'{name}: restarting XP so its boot menu shows')
-    run([sys.executable, VAIO/'xp.py', 'run', 'shutdown', '-r', '-f', '-t', '5'])
-    deadline = time.monotonic()+120
-    while xp_answers() and time.monotonic() < deadline:
-        time.sleep(2)
-    if xp_answers():
-        raise SystemExit(f'{name}: XP still answers on the cable 2 minutes after its restart was asked; see the VAIO')
+    sys.path.insert(0, str(VAIO))
+    import cable_dhcp
+    import xp
+    if not xp.RESTART_DRIVER_BUILT.is_file():
+        run(['sh', VAIO/'xp-restart/build.sh'])
     out = session_dir(name)/stamp()
     out.mkdir(parents=True)
-    save(STATE/name/'session.json', {'out': str(out), 'source': built['source'], 'started_utc': stamp(),
-                                     'seconds': seconds, 'run': 'vaio-xp'})
-    say(f'{name}: XP is restarting. {VAIO_CHOOSE}')
-    say(f'{name}: Dross has no link back to this machine yet (the network lane), so nothing here can see it start: '
-        f'the screen shows the kernel\'s log, then the desktop. End it with: cargo xtask stop {name}')
+    host, path = built['directory'].split(':', 1)
+    key = out/'ssh-client'
+    key.write_bytes(Path(path, 'ssh-client').read_bytes() if local(host) else
+                    subprocess.check_output(['ssh', host, f'cat {shlex.quote(path)}/ssh-client']))
+    key.chmod(0o600)
+    session = {'out': str(out), 'source': built['source'], 'started_utc': stamp(), 'seconds': seconds, 'run': 'vaio-xp',
+               'address': xp.HOST, 'ssh_key': str(key)}
+    say(f'{name}: one run of {built["source"][:12]} in GRUB\'s menu, and XP restarting for it ({out})')
+    conn = xp.connect(xp.HOST)
+    try:
+        started = xp.start(conn, None, None, watchdog_minutes=0)
+    finally:
+        conn.close()
+    save(STATE/name/'session.json', session)
+    say(f'{name}: XP is down; answering DHCP on the cable ({cable_dhcp.INTERFACE}) and waiting up to '
+        f'{VAIO_START_LIMIT // 60} minutes for Dross on SSH at {xp.HOST}')
+    lines = []
+    with cable_dhcp.Server(log=lambda line: (lines.append(line), say(f'{name}: {line}'))) as dhcp:
+        while not vaio_answers(session):
+            if dhcp.error:
+                raise SystemExit(f'{name}: cannot answer DHCP on {cable_dhcp.INTERFACE} ({dhcp.error}); Dross has no '
+                                 f'address. End it with: cargo xtask stop {name}')
+            if xp_answers():
+                save(out/'result.json', {'phase': 'finished', 'error': 'XP came back instead', 'dhcp': lines})
+                (STATE/name/'session.json').unlink(missing_ok=True)
+                raise SystemExit(f'{name}: XP answers on the cable again and Dross never did: GRUB did not take the run, '
+                                 'or Dross ended (restart=cycle) before its SSH server started')
+            if time.monotonic()-started > VAIO_START_LIMIT:
+                (out/'dhcp.log').write_text(''.join(line+'\n' for line in lines))
+                raise SystemExit(f'{name}: Dross has not answered on SSH {VAIO_START_LIMIT // 60} minutes after XP went '
+                                 f'down ({"no DHCP request seen" if not lines else "DHCP: "+lines[-1]}). The session '
+                                 f'stays recorded; see the VAIO, then: cargo xtask stop {name}')
+            time.sleep(5)
+    (out/'dhcp.log').write_text(''.join(line+'\n' for line in lines))
+    session['ready_seconds'] = round(time.monotonic()-started)
+    save(STATE/name/'session.json', session)
+    say(f'{name}: ready, running {built["source"][:12]}, {session["ready_seconds"]} s after XP went down. '
+        f'ssh: {shlex.join(vaio_ssh(session))}. End it with: cargo xtask stop {name}')
 
 
-def stop_vaio(name, session, seconds=300):
-    """Says how to end Dross at the VAIO, and waits for XP to answer on the cable again: the session is over."""
-    say(f'{name}: {VAIO_END}')
-    say(f'{name}: waiting up to {seconds // 60} minutes for XP to answer on the cable')
-    deadline = time.monotonic()+seconds
-    while not xp_answers() and time.monotonic() < deadline:
-        time.sleep(5)
-    back = xp_answers()
-    save(Path(session['out'])/'result.json', {'phase': 'finished', 'xp_answered': back, 'finished_utc': stamp()})
+def stop_vaio(name, session):
+    """A shell's reboot over SSH, as a user would (powerd ends the session; restart=cycle switches the machine off
+    and the clock's alarm on), then waits for XP on the cable: GRUB's one run is spent, so XP starts."""
+    sys.path.insert(0, str(VAIO))
+    import xp
+    out = Path(session['out'])
+    sent = None
+    if session.get('address') and session.get('ssh_key'):
+        command = vaio_ssh(session, 'reboot')
+        try:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            sent = result.returncode == 0
+            (out/'end-request.log').write_text(shlex.join(command)+'\n'+result.stdout+result.stderr+
+                                               f'exit {result.returncode}\n')
+        except subprocess.TimeoutExpired:
+            sent = False
+    started = time.monotonic()
+    if sent:
+        say(f'{name}: reboot sent over SSH; waiting up to {VAIO_BACK_LIMIT // 60} minutes for XP on the cable')
+    else:
+        say(f'{name}: Dross did not take a reboot over SSH. {VAIO_END}')
+    try:
+        took, away = xp.back(started, VAIO_BACK_LIMIT)
+        back, error = True, None
+    except RuntimeError as e:
+        took, away, back, error = None, None, False, str(e)
+    save(out/'result.json', {'phase': 'finished', 'reboot_sent': sent, 'xp_answered': back, 'grub_took_run': took,
+                             'xp_away_seconds': away and round(away), 'error': error, 'finished_utc': stamp()})
     (STATE/name/'session.json').unlink(missing_ok=True)
     if back:
-        say(f'{name}: XP answers on the cable: Dross\'s session is over. (`net start TlntSvr` at its keyboard before '
-            f'the next install or run.)')
+        say(f'{name}: stopped; XP is back on the cable {away:.0f} s after the reboot')
     else:
-        say(f'{name}: XP has not answered in {seconds // 60} minutes: the VAIO is off, or still in Dross or GRUB. '
-            f'The session is recorded as ended; look at the VAIO.')
+        raise SystemExit(f'{name}: {error}. The session is recorded as ended.')
 
 
 def session_ssh(name):
@@ -912,7 +982,11 @@ def status(names):
             if up:
                 running += '\n'+vm().where(name, session)
         elif session and session.get('run') == 'vaio-xp':
-            running = f'started {session["source"][:12]} at {session["started_utc"]} (nothing reports from the VAIO)'
+            ready = session.get('ready_seconds')
+            running = (f'running {session["source"][:12]} since {session["started_utc"]}' if ready is not None else
+                       f'starting {session["source"][:12]} since {session["started_utc"]}')
+            if ready is not None:
+                running += f'\nssh: {shlex.join(vaio_ssh(session))}'
         elif session:
             ready, _ = session_files(session)
             running = ('running ' if ready.exists() else 'starting ')+session['source'][:12]
