@@ -122,5 +122,37 @@ class Serving(unittest.TestCase):
         self.assertEqual(sent[1], ('255.255.255.255', 68))
 
 
+    def test_only_the_vaios_adapter_is_answered(self):
+        import threading
+        from unittest import mock
+        stop, sent = threading.Event(), []
+        stranger = bytearray(request(cable_dhcp.DISCOVER))
+        stranger[28:34] = bytes.fromhex('2e44e625268f')
+        requests = [bytes(stranger), bytes(stranger), request(cable_dhcp.DISCOVER)]
+
+        class Socket:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                pass
+
+            def recvfrom(self, n):
+                if not requests:
+                    stop.set()
+                    raise socket.timeout()
+                return requests.pop(0), ('0.0.0.0', 68)
+
+            def sendto(self, data, target):
+                sent.append(data[28:34])
+
+        lines = []
+        with mock.patch.object(cable_dhcp, 'open_socket', return_value=Socket()):
+            seen = cable_dhcp.serve(stop, lines.append, clients={MAC.hex(':')})
+        self.assertEqual(sent, [MAC])
+        self.assertEqual([s[3] for s in seen], [None, None, 'OFFER'])
+        self.assertEqual(sum('not the VAIO' in line for line in lines), 1)   # said once per stranger
+
+
 if __name__ == '__main__':
     unittest.main()

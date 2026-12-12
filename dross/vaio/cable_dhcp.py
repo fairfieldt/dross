@@ -5,7 +5,8 @@ Dross's netd takes its address by DHCP (`dhcp 1`), as on any network, but the ca
 VAIO's USB Ethernet adapter has no server on it: XP has its address there set by hand (HOST, 192.168.77.2), and
 en14 is 192.168.77.1/24, also by hand. While `cargo xtask run vaio` waits for Dross to answer on SSH, this answers the
 adapter's DHCP with XP's address, so Dross is at the same place XP is: OFFER and ACK, broadcast on en14 only
-(IP_BOUND_IF), no router and no DNS. The lease is a day, longer than a session, so netd keeps the address after this
+(IP_BOUND_IF), no router and no DNS, and only to that adapter's MAC (`run` reads it from XP's ipconfig): other
+clients ask on en14 too (a virtual machine's interface on the controller, 2e:44:e6:...). The lease is a day, longer than a session, so netd keeps the address after this
 has stopped answering (it renews at half the lease and gives the address up only when the lease ends).
 
 An unprivileged process binds port 67 on macOS (since 10.14). Nothing else here serves DHCP: on another server
@@ -101,18 +102,25 @@ NAMES = {DISCOVER: 'DISCOVER', OFFER: 'OFFER', REQUEST: 'REQUEST', DECLINE: 'DEC
          RELEASE: 'RELEASE'}
 
 
-def serve(stop, log=print, interface=INTERFACE):
-    """Answers on INTERFACE until the threading.Event STOP is set. Returns the list of (time, MAC, what was asked,
-    what was answered) it saw."""
-    seen = []
+def serve(stop, log=print, interface=INTERFACE, clients=None):
+    """Answers on INTERFACE until the threading.Event STOP is set, only the MACs in CLIENTS if it is given (others on
+    the link, such as a virtual machine's interface on the controller, are left alone). Returns the list of (time,
+    MAC, what was asked, what was answered) it saw."""
+    seen, strangers = [], set()
     with open_socket(interface) as s:
         while not stop.is_set():
             try:
                 request, _ = s.recvfrom(1500)
             except socket.timeout:
                 continue
-            answered = reply(request)
             asked = NAMES.get(options(request).get(53, b'\0')[0], '?')
+            if clients is not None and mac(request) not in clients:
+                if mac(request) not in strangers:
+                    strangers.add(mac(request))
+                    log(f'cable_dhcp: {asked} from {mac(request)}: not the VAIO\'s adapter; left to others')
+                seen.append((time.time(), mac(request), asked, None))
+                continue
+            answered = reply(request)
             if answered is None:
                 seen.append((time.time(), mac(request), asked, None))
                 log(f'cable_dhcp: {asked} from {mac(request)}: not answered')
@@ -136,13 +144,13 @@ def serve(stop, log=print, interface=INTERFACE):
 
 class Server:
     """`serve` on a thread, for as long as a `with` block lasts."""
-    def __init__(self, log=print, interface=INTERFACE):
+    def __init__(self, log=print, interface=INTERFACE, clients=None):
         self.stop, self.seen, self.error = threading.Event(), [], None
-        self.log, self.interface = log, interface
+        self.log, self.interface, self.clients = log, interface, clients
 
     def _run(self):
         try:
-            self.seen = serve(self.stop, self.log, self.interface)
+            self.seen = serve(self.stop, self.log, self.interface, self.clients)
         except OSError as e:
             self.error = e
             self.log(f'cable_dhcp: not answering DHCP on {self.interface}: {e}')
@@ -161,8 +169,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--seconds', type=int, default=600, help='how long to answer (default 600)')
     parser.add_argument('--interface', default=INTERFACE)
+    parser.add_argument('--client', action='append', help='answer only this MAC (aa:bb:cc:dd:ee:ff); repeatable')
     args = parser.parse_args()
-    with Server(interface=args.interface) as server:
+    clients = {c.lower() for c in args.client} if args.client else None
+    with Server(interface=args.interface, clients=clients) as server:
         deadline = time.monotonic() + args.seconds
         while time.monotonic() < deadline and server.thread.is_alive():
             time.sleep(1)

@@ -402,6 +402,24 @@ HALLOW_LOG = '''6,182,438642,-;fsd: ext4 ready
 VAIO_ARTIFACTS = {name: {'bytes': 1, 'sha256': str(n)*64} for n, name in enumerate((*platform.VAIO_FILES, platform.VAIO_DATA))}
 
 
+# What XP's `ipconfig /all` says on the VAIO (abridged): the RTL8139 with no cable, the USB adapter on the cable.
+IPCONFIG = '''Windows IP Configuration\r
+\r
+        Host Name . . . . . . . . . . . . : vaio\r
+\r
+Ethernet adapter Local Area Connection:\r
+\r
+        Media State . . . . . . . . . . . : Media disconnected\r
+        Physical Address. . . . . . . . . : 08-00-46-47-38-DD\r
+\r
+Ethernet adapter Local Area Connection 5:\r
+\r
+        Description . . . . . . . . . . . : ASIX AX88179 USB 3.0 to Gigabit Ethernet Adapter #2\r
+        Physical Address. . . . . . . . . : F8-E4-3B-EA-49-BB\r
+        IP Address. . . . . . . . . . . . : 192.168.77.2\r
+'''
+
+
 class Vaio(unittest.TestCase):
     """The VAIO beside XP: install and run through vaio/xp.py over the cable, nobody at its keyboard."""
     def setUp(self):
@@ -483,13 +501,16 @@ class Vaio(unittest.TestCase):
         server.__enter__.return_value = server
         with mock.patch.object(platform, 'say', said.append), mock.patch.object(platform.time, 'sleep'), \
                 mock.patch.object(xp, 'connect') as connect, mock.patch.object(xp, 'start', return_value=0.0) as start, \
-                mock.patch.object(cable_dhcp, 'Server', return_value=server), \
+                mock.patch.object(cable_dhcp, 'Server', return_value=server) as serving, \
                 mock.patch.object(platform.subprocess, 'check_output', return_value=b'KEY') as fetch, \
                 mock.patch.object(platform, 'vaio_answers', side_effect=[False, True]), \
                 mock.patch.object(platform, 'xp_answers', return_value=False), \
                 mock.patch.object(platform.time, 'monotonic', return_value=200.0), \
                 mock.patch.object(type(xp.RESTART_DRIVER_BUILT), 'is_file', return_value=True):
+            connect.return_value.run.return_value = (IPCONFIG, 0)
             platform.run_target('vaio', 60)
+        # DHCP for the cable's adapter alone, its MAC from XP's ipconfig.
+        self.assertEqual(serving.call_args.kwargs['clients'], {'f8:e4:3b:ea:49:bb'})
         # The build's own key, from beside its image; the kernel and bundle `install` put there; no watchdog.
         self.assertEqual(fetch.call_args.args[0], ['ssh', 'voyage.tdf.sh', 'cat /b/x/ssh-client'])
         self.assertEqual(start.call_args.args[1:3], (None, None))
@@ -508,7 +529,8 @@ class Vaio(unittest.TestCase):
         server = mock.MagicMock(error=None)
         server.__enter__.return_value = server
         with mock.patch.object(platform, 'say'), mock.patch.object(platform.time, 'sleep'), \
-                mock.patch.object(xp, 'connect'), mock.patch.object(xp, 'start', return_value=0.0), \
+                mock.patch.object(xp, 'connect', return_value=mock.Mock(run=mock.Mock(return_value=(IPCONFIG, 0)))), \
+                mock.patch.object(xp, 'start', return_value=0.0), \
                 mock.patch.object(cable_dhcp, 'Server', return_value=server), \
                 mock.patch.object(platform.subprocess, 'check_output', return_value=b'KEY'), \
                 mock.patch.object(platform, 'vaio_answers', return_value=False), \

@@ -581,6 +581,8 @@ def run_vaio(name, built, seconds):
     say(f'{name}: one run of {built["source"][:12]} in GRUB\'s menu, and XP restarting for it ({out})')
     conn = xp.connect(xp.HOST)
     try:
+        adapter = xp.adapter_mac(conn.run('ipconfig /all')[0])
+        session['adapter'] = adapter
         started = xp.start(conn, None, None, watchdog_minutes=0)
     finally:
         conn.close()
@@ -588,7 +590,10 @@ def run_vaio(name, built, seconds):
     say(f'{name}: XP is down; answering DHCP on the cable ({cable_dhcp.INTERFACE}) and waiting up to '
         f'{VAIO_START_LIMIT // 60} minutes for Dross on SSH at {xp.HOST}')
     lines = []
-    with cable_dhcp.Server(log=lambda line: (lines.append(line), say(f'{name}: {line}'))) as dhcp:
+    if not adapter:
+        say(f'{name}: XP has no adapter at {xp.HOST}; answering DHCP from any client on {cable_dhcp.INTERFACE}')
+    with cable_dhcp.Server(log=lambda line: (lines.append(line), say(f'{name}: {line}')),
+                           clients={adapter} if adapter else None) as dhcp:
         while not vaio_answers(session):
             if dhcp.error:
                 raise SystemExit(f'{name}: cannot answer DHCP on {cable_dhcp.INTERFACE} ({dhcp.error}); Dross has no '

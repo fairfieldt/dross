@@ -54,6 +54,16 @@ class BootIni(unittest.TestCase):
         self.assertNotIn('multiboot /dross/kernel\n', cfg)
         self.assertEqual(cfg.count('multiboot /dross/kernel restart=cycle end=halt\n'), entries)
 
+    def test_the_cables_adapter_from_ipconfig(self):
+        ipconfig = ('Windows IP Configuration\r\n\r\nEthernet adapter Local Area Connection:\r\n\r\n'
+                    '        Physical Address. . . . . . . . . : 08-00-46-47-38-DD\r\n\r\n'
+                    'Ethernet adapter Local Area Connection 5:\r\n\r\n'
+                    '        Physical Address. . . . . . . . . : F8-E4-3B-EA-49-BB\r\n'
+                    '        Dhcp Enabled. . . . . . . . . . . : No\r\n'
+                    '        IP Address. . . . . . . . . . . . : 192.168.77.2\r\n')
+        self.assertEqual(xp.adapter_mac(ipconfig), 'f8:e4:3b:ea:49:bb')
+        self.assertIsNone(xp.adapter_mac(ipconfig, '192.168.77.20'))
+
     def test_every_restart_on_the_machine_is_a_cycle(self):
         import disk
         kernels = [line for line in xp.grub_cfg().splitlines() if line.strip().startswith('multiboot')]

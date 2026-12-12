@@ -633,6 +633,17 @@ def link_up():
         return False
 
 
+def adapter_mac(ipconfig, address=HOST):
+    """The MAC address, as aa:bb:cc:dd:ee:ff, of the adapter `ipconfig /all` says has ADDRESS (the cable's USB
+    Ethernet adapter, which Dross drives as well); None if no adapter has it."""
+    for block in re.split(r'\r?\n(?=\S)', ipconfig):
+        if re.search(r'IP Address[ .]*: ' + re.escape(address) + r'\b', block):
+            found = re.search(r'Physical Address[ .]*: ([0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5})', block)
+            if found:
+                return found.group(1).replace('-', ':').lower()
+    return None
+
+
 def sc(xp, words, allowed=()):
     """One `sc` command; its output. XP's sc.exe ends with status 0 whatever happened, so its failure is read from
     what it prints ("[SC] OpenService FAILED 1060: ..."): an error unless its code is in ALLOWED."""
