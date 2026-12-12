@@ -1,0 +1,605 @@
+//! acpid on a PC whose kernel has wired interrupt lines and no ECAM (`kernel/src/platform/pc`, the 32-bit kernel):
+//! QEMU's `pc` machine (`%machine=pc`) and the Sony VAIO PCG-C1MSX (`%machine=sony-c1msx`).
+//!
+//! A start loads the namespace, which binds the SCI's line from the `sci` grant (level-triggered, shared: on the VAIO
+//! every PCI function is on it too), and only then asks the firmware for ACPI mode, so that every SCI from then on
+//! has an owner that answers it. Then it takes the embedded controller (PNP0C09, at the ports and GPE its `_CRS` and
+//! `_GPE` name), runs `_REG`/`_STA`/`_INI`, and serves:
+//!
+//! - the power button, fixed or a control method's Notify: `DPW1` records on `events` (powerd's);
+//! - the lid (PNP0C0D): `_LID` after each Notify, as powerd's `E 3` record on `events`;
+//! - the battery (PNP0C0A) and the AC adapter (ACPI0003): powerd's battery snapshot on `battery`, which powerd takes
+//!   as its `smc` channel (`SPQ1` asks, `SPA1` answers; `battery.rs`);
+//! - on the VAIO, the panel's backlight (EC register 0x96, under the firmware's global lock) on `brightness`
+//!   (`DBQ1`/`DBS1`), and Sony's SPIC (SNY6001; `spic.rs`): its Fn keys and jog dial to the seat (`seat`), and
+//!   Bluetooth's power, off unless `%bluetooth=on`, switched on `bluetooth` (`BTQ1`/`BTS1`).
+//!
+//! On the VAIO the BIOS's USB keyboard emulation and the EC collide until USB is taken from the BIOS (vaio/HARDWARE.md,
+//! quirk 2): nothing here touches the EC, nor asks for ACPI mode, before a message arrives on `bios-usb`.
+//!
+//! A stop turns every GPE and fixed event off and clears them, takes the SPIC's window down (its `_DIS`), lets the
+//! line go and leaves ACPI mode on; the next run asks for nothing the firmware has not already done, and runs
+//! `_REG` and `_INI` again (on QEMU's tables and the VAIO's that changes nothing a run depends on).
+//!
+//! `%link=PATH:LINE[,...]` sets PCI interrupt links (PNP0C0F) through their `_SRS` before anything is served: QEMU's
+//! tests put a PCI device on the SCI's line with it, as the VAIO's BIOS has every function.
+use crate::platform::{Platform, SCI_BIT};
+use acpi_runtime::{Arg, Host, INVALID_ARGUMENT, Result, Runtime, Value, resources};
+use acpid::{battery, spic, wire};
+use alloc::{boxed::Box, ffi::CString, format, string::String, vec::Vec};
+use core::ffi::CStr;
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, pci::Pci, println, seat::Seat, service::Service, sys};
+use powerd::platform::Event;
+
+const STOP: u64 = 1 << 0;
+const _: () = assert!(SCI_BIT == 1 << 1);
+const BATTERY: u64 = 1 << 2;
+const BRIGHTNESS: u64 = 1 << 3;
+const BLUETOOTH: u64 = 1 << 4;
+const SPIC: u64 = 1 << 5;
+const BIOS_USB: u64 = 1 << 6;
+/// How long a start may take, once it no longer waits for USB.
+const STARTUP_MS: u64 = 30_000;
+/// How often the loop looks for an ACPI event without an interrupt: a line another owner keeps as an edge, or QEMU's
+/// line 9, which is the last of its sources to change rather than their OR, can lose one.
+const LOOK_MS: u64 = 1000;
+/// How long the firmware's global lock is waited for.
+const LOCK_MS: u16 = 500;
+const SPIC_BASE: u16 = 0x1080;
+const SPIC_LINE: u8 = 11;
+// Watched devices' tokens.
+const LID: u32 = 1;
+const BATTERY_DEVICE: u32 = 2;
+const ADAPTER: u32 = 3;
+const THERMAL: u32 = 4;
+
+fn path(device: &CStr, name: &str) -> CString {
+    CString::new(format!("{}.{name}", device.to_str().unwrap_or("?"))).expect("ACPI path")
+}
+fn integer(runtime: &mut Runtime, device: &CStr, name: &str) -> Result<u64> {
+    runtime.evaluate(&path(device, name), &[])?.integer()
+}
+fn integers(value: &Value) -> Vec<u64> {
+    value.package().map(|p| p.iter().filter_map(|v| v.integer().ok()).collect()).unwrap_or_default()
+}
+fn first(runtime: &mut Runtime, id: &CStr) -> Option<CString> {
+    runtime.find_devices(id).ok().and_then(|found| found.into_iter().next())
+}
+fn resources_of(runtime: &mut Runtime, device: &CStr, name: &str) -> Option<Vec<resources::Resource>> {
+    resources::parse(runtime.evaluate(&path(device, name), &[]).ok()?.bytes().ok()?)
+}
+fn show(p: &CStr) -> &str {
+    p.to_str().unwrap_or("?")
+}
+
+/// The battery and the adapter, as powerd's snapshot.
+struct Power {
+    battery: Option<CString>,
+    adapter: Option<CString>,
+    info: Option<battery::Info>,
+    /// Bumped on each Notify on either, so powerd sees a change; never repeated across runs.
+    changes: u32,
+}
+impl Power {
+    fn read(&mut self, runtime: &mut Runtime, service: &Service) -> powerd::battery::Snapshot {
+        let started = sys::clock();
+        let mut battery = None;
+        if let Some(device) = &self.battery {
+            let present = integer(runtime, device, "_STA").map_or(true, |status| status & 0x10 != 0);
+            if !present {
+                self.info = None;
+            } else {
+                if self.info.is_none() {
+                    self.info = runtime.evaluate(&path(device, "_BIF"), &[]).ok().and_then(|v| battery::Info::from_bif(&integers(&v)));
+                }
+                let status = runtime.evaluate(&path(device, "_BST"), &[]).ok().and_then(|v| battery::Status::from_bst(&integers(&v)));
+                battery = self.info.zip(status);
+            }
+        }
+        let adapter = self.adapter.as_ref().and_then(|device| integer(runtime, device, "_PSR").ok()).map(|v| v != 0);
+        battery::snapshot(battery, adapter, started, sys::clock(), service.generation(self.changes))
+    }
+}
+
+/// Sony's SPIC window, once set up: its ports and its line.
+struct Spic {
+    device: CString,
+    irq: Handle,
+    seat: Option<Seat>,
+    bluetooth: bool,
+    /// The key the last event pressed, and whether the jog dial's button is down.
+    held: Option<u8>,
+    middle: bool,
+    logged: u32,
+}
+struct Window<'a>(&'a Platform);
+impl spic::Io for Window<'_> {
+    fn read(&mut self, offset: u16) -> u8 {
+        self.0.io_read(SPIC_BASE + offset, 1).unwrap_or(0xff) as u8
+    }
+    fn write(&mut self, offset: u16, value: u8) {
+        let _ = self.0.io_write(SPIC_BASE + offset, 1, value as u32);
+    }
+    fn delay_us(&mut self, us: u32) {
+        self.0.stall_us(us.min(255) as u8);
+    }
+}
+impl Spic {
+    /// Sets the window at 0x1080 on line 11 through the device's `_SRS` unless `_CRS` already has it there, binds the
+    /// line, turns its events on and Bluetooth's power as asked.
+    fn start(runtime: &mut Runtime, host: &Platform, b: &Bootstrap, run: u64) -> Option<Self> {
+        let device = first(runtime, c"SNY6001")?;
+        let (Some(grant), true) = (b.handle("spic-irq"), host.has_ports(SPIC_BASE, spic::WINDOW)) else {
+            println!("acpid: SPIC {} found, but no `spic-irq` grant or no ports 0x1080/0x20: left alone", show(&device));
+            return None;
+        };
+        let placed = |current: &[resources::Resource]| {
+            let base = current.iter().find_map(|r| match *r {
+                resources::Resource::Io { minimum, .. } => Some(minimum),
+                _ => None,
+            });
+            let line = current.iter().find_map(|r| match *r {
+                resources::Resource::Irq { mask, flags } => Some((mask, flags)),
+                _ => None,
+            });
+            (base, line)
+        };
+        let (base, line) = placed(&resources_of(runtime, &device, "_CRS").unwrap_or_default());
+        if base != Some(SPIC_BASE) || line.map(|(mask, _)| mask) != Some(1 << SPIC_LINE) {
+            let template = resources::io_and_irq(SPIC_BASE, spic::WINDOW as u8, SPIC_LINE);
+            if let Err(status) = runtime.evaluate(&path(&device, "_SRS"), &[Arg::Buffer(&template)]) {
+                println!("acpid: SPIC _SRS failed {status}");
+                return None;
+            }
+        }
+        let (base, line) = placed(&resources_of(runtime, &device, "_CRS").unwrap_or_default());
+        let Some((mask, flags)) = line.filter(|_| base == Some(SPIC_BASE)) else {
+            println!("acpid: SPIC's _CRS has no window at 0x1080 after its _SRS: left alone");
+            return None;
+        };
+        if mask != 1 << SPIC_LINE {
+            println!("acpid: SPIC's _CRS has lines {mask:#x}, not line 11: left alone");
+            return None;
+        }
+        // IRQNoFlags is an edge, active high; otherwise bit 0 of the flags says edge.
+        use dross_rt::abi::irq::{GIVEN, LEVEL};
+        let level = flags.is_some_and(|f| f & 1 == 0);
+        let irq = match sys::irq_bind_flags(grant, SPIC_LINE as u32, host.wake(), SPIC, 0, GIVEN | if level { LEVEL } else { 0 }) {
+            Ok(irq) => irq,
+            Err(error) => {
+                println!("acpid: SPIC line 11 not bound: {error:?}");
+                return None;
+            }
+        };
+        let bluetooth = b.value("bluetooth") == Some("on");
+        let mut window = Window(host);
+        let result = spic::enable(&mut window).and_then(|()| spic::bluetooth(&mut window, bluetooth));
+        if result.is_err() {
+            println!("acpid: SPIC stayed busy; left alone");
+            let _ = sys::close(irq);
+            return None;
+        }
+        println!(
+            "acpid: SPIC {} at 0x1080 on line 11 ({}); Bluetooth {}",
+            show(&device),
+            if level { "level" } else { "edge" },
+            if bluetooth { "on, as asked" } else { "off" }
+        );
+        let seat = b.handle("seat").map(|seat| Seat::new(seat, "sony-spic", run));
+        Some(Self { device, irq, seat, bluetooth, held: None, middle: false, logged: 0 })
+    }
+    fn interrupt(&mut self, host: &Platform) {
+        let mut window = Window(host);
+        let code = spic::Io::read(&mut window, 0);
+        let kind = spic::Io::read(&mut window, spic::KIND);
+        let event = spic::decode(code, kind);
+        if self.logged < 64 {
+            self.logged += 1;
+            println!("acpid: SPIC {code:#04x} kind {kind:#04x}: {event:?}");
+        }
+        if let (Some(event), Some(seat)) = (event, &mut self.seat) {
+            let mut report = [0u8; 8];
+            match spic::input(event) {
+                spic::Input::Key(usage) => {
+                    let last = [0u8; 8];
+                    report[2] = usage;
+                    seat.keyboard(&report, &last);
+                    self.held = Some(usage);
+                }
+                spic::Input::Release => {
+                    if let Some(usage) = self.held.take() {
+                        let mut last = [0u8; 8];
+                        last[2] = usage;
+                        seat.keyboard(&report, &last);
+                    }
+                    if core::mem::take(&mut self.middle) {
+                        seat.mouse(0, 0, 0, 0);
+                    }
+                }
+                spic::Input::Wheel { steps, middle } => {
+                    self.middle = middle;
+                    seat.mouse(if middle { 4 } else { 0 }, 0, 0, steps as i32);
+                }
+                spic::Input::Middle => {
+                    self.middle = true;
+                    seat.mouse(4, 0, 0, 0);
+                }
+                spic::Input::Nothing => {}
+            }
+        }
+        let _ = sys::irq_ack(self.irq);
+    }
+    fn switch_bluetooth(&mut self, host: &Platform, on: bool) -> i32 {
+        match spic::bluetooth(&mut Window(host), on) {
+            Ok(()) => {
+                self.bluetooth = on;
+                println!("acpid: Bluetooth {}", if on { "on" } else { "off" });
+                wire::DONE
+            }
+            Err(spic::Busy) => wire::EIO,
+        }
+    }
+    fn stop(mut self, runtime: &mut Runtime, host: &Platform) {
+        let quiet = spic::disable(&mut Window(host)).is_ok();
+        let _ = sys::close(self.irq);
+        let taken_down = runtime.evaluate(&path(&self.device, "_DIS"), &[]).is_ok();
+        if let Some(seat) = &mut self.seat {
+            let _ = seat.release_reset_hid(true, true, sys::after_ms(100));
+        }
+        println!(
+            "acpid: SPIC {}; window {}",
+            if quiet { "events off" } else { "stayed busy" },
+            if taken_down { "taken down (_DIS)" } else { "left (no _DIS)" }
+        );
+    }
+}
+
+/// What a run serves once started.
+struct Started {
+    lid: Option<CString>,
+    power: Power,
+    thermal: Option<&'static CStr>,
+    ec: bool,
+    spic: Option<Spic>,
+}
+
+/// The EC that `_CRS` puts at 0x62/0x66 (the only ports `Platform`'s EC uses), at its `_GPE`.
+fn take_ec(runtime: &mut Runtime) -> Result<bool> {
+    let Some(device) = first(runtime, c"PNP0C09") else {
+        println!("acpid: no embedded controller (PNP0C09)");
+        return Ok(false);
+    };
+    let gpe = integer(runtime, &device, "_GPE")?;
+    let ports: Vec<u16> = resources_of(runtime, &device, "_CRS")
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| match *r {
+            resources::Resource::Io { minimum, .. } => Some(minimum),
+            resources::Resource::FixedIo { base, .. } => Some(base),
+            _ => None,
+        })
+        .collect();
+    if ports.get(..2) != Some(&[0x62, 0x66][..]) || gpe > 0xff {
+        println!("acpid: EC {} has ports {ports:x?} and GPE {gpe}, not 0x62/0x66: not taken", show(&device));
+        return Ok(false);
+    }
+    runtime.install_ec(&device, gpe as u16)?;
+    println!("acpid: EC {} owned: ports 0x62/0x66, GPE {gpe}", show(&device));
+    Ok(true)
+}
+
+/// `%link=PATH:LINE`: the link's `_SRS` with the kind of descriptor its `_PRS` uses, then what its `_CRS` says.
+fn set_link(runtime: &mut Runtime, link: &str, line: u8) -> Result<()> {
+    let device = CString::new(link).map_err(|_| INVALID_ARGUMENT)?;
+    let possible = resources_of(runtime, &device, "_PRS").ok_or(INVALID_ARGUMENT)?;
+    // Only a short IRQ descriptor's lines are all kept by the parser.
+    let listed = possible.iter().find_map(|r| match *r {
+        resources::Resource::Irq { mask, .. } => Some(mask & 1 << line != 0),
+        _ => None,
+    });
+    let template = resources::link_template(&possible, line).ok_or(INVALID_ARGUMENT)?;
+    runtime.evaluate(&path(&device, "_SRS"), &[Arg::Buffer(&template)])?;
+    let now = resources_of(runtime, &device, "_CRS").unwrap_or_default();
+    println!("acpid: link {link} set to line {line} through its _SRS{}; its _CRS now {now:x?}",
+        if listed == Some(false) { " (not among the lines its _PRS lists)" } else { "" });
+    Ok(())
+}
+
+fn start(runtime: &mut Runtime, host: &Platform, b: &Bootstrap, sony: bool, service: &Service) -> Result<Started> {
+    // The SCI's line has its owner (load_namespace bound it): the firmware may raise it from here on.
+    let entered = runtime.enter_acpi_mode()?;
+    println!("acpid: ACPI mode {}", if entered { "entered through the FADT's SMI command" } else { "was already on" });
+    let ec = take_ec(runtime)?;
+    runtime.initialize_namespace()?;
+    println!("acpid: device namespace initialized");
+    runtime.install_power_button()?;
+    if let Some(links) = b.value("link") {
+        for item in links.split(',') {
+            let parsed = item.rsplit_once(':').and_then(|(link, line)| Some((link, line.parse::<u8>().ok().filter(|l| *l < 16)?)));
+            match parsed.map(|(link, line)| (link, set_link(runtime, link, line))) {
+                Some((_, Ok(()))) => {}
+                Some((link, Err(status))) => println!("acpid: link {link} not set: {status}"),
+                None => println!("acpid: %link item {item:?} is not PATH:LINE"),
+            }
+        }
+    }
+    let lid = first(runtime, c"PNP0C0D");
+    let mut power = Power { battery: first(runtime, c"PNP0C0A"), adapter: first(runtime, c"ACPI0003"), info: None, changes: 0 };
+    // The VAIO's one thermal zone; QEMU's tables have none.
+    let thermal = sony.then_some(c"\\_TZ.ATF0").filter(|zone| runtime.evaluate(&path(zone, "_TMP"), &[]).is_ok());
+    for (device, token) in [(&lid, LID), (&power.battery, BATTERY_DEVICE), (&power.adapter, ADAPTER)] {
+        if let Some(device) = device {
+            runtime.watch(device, token)?;
+        }
+    }
+    if let Some(zone) = thermal {
+        runtime.watch(zone, THERMAL)?;
+    }
+    if let Some(device) = &lid {
+        println!("acpid: lid {}: {}", show(device), lid_text(integer(runtime, device, "_LID")));
+    }
+    let snapshot = power.read(runtime, service);
+    println!(
+        "acpid: battery {} adapter {}: {snapshot:?}",
+        power.battery.as_deref().map_or("none", show),
+        power.adapter.as_deref().map_or("none", show)
+    );
+    if let Some(zone) = thermal {
+        log_thermal(runtime, zone);
+    }
+    let spic = if sony { Spic::start(runtime, host, b, service.start()) } else { None };
+    Ok(Started { lid, power, thermal, ec, spic })
+}
+
+fn lid_text(value: Result<u64>) -> String {
+    match value {
+        Ok(0) => "closed".into(),
+        Ok(_) => "open".into(),
+        Err(status) => format!("_LID failed {status}"),
+    }
+}
+fn log_thermal(runtime: &mut Runtime, zone: &CStr) {
+    let celsius = |name: &str, runtime: &mut Runtime| {
+        integer(runtime, zone, name).map_or(String::from("?"), |dk| format!("{}.{} C", (dk as i64 - 2732) / 10, (dk as i64 - 2732).rem_euclid(10)))
+    };
+    let (now, critical) = (celsius("_TMP", runtime), celsius("_CRT", runtime));
+    println!("acpid: thermal zone {}: {now} (critical {critical})", show(zone));
+}
+
+/// On the VAIO: until USB is taken from the BIOS, the EC is the BIOS's emulation's too. False if a stop came first.
+fn wait_for_usb(channel: Handle, host: &Platform, service: &Service) -> bool {
+    let wake = host.wake();
+    let _ = sys::channel_bind(channel, wake, BIOS_USB);
+    let started = sys::clock();
+    let mut said = started;
+    println!("acpid: waiting for bios-usb before touching the EC or asking for ACPI mode (vaio/HARDWARE.md quirk 2)");
+    loop {
+        let mut bytes = [0u8; 64];
+        match sys::channel_read(channel, &mut bytes, &mut [], 0) {
+            Ok((length, _)) => {
+                println!(
+                    "acpid: bios-usb said {:?} after {} ms: USB is the USB drivers', the EC is safe to use",
+                    core::str::from_utf8(&bytes[..length]).unwrap_or("(bytes)"),
+                    (sys::clock() - started) / 1_000_000
+                );
+                return true;
+            }
+            Err(Error::ShouldWait | Error::TimedOut) => {}
+            Err(error) => {
+                println!("acpid: bios-usb ended ({error:?}) before USB was taken from the BIOS; still waiting for a stop");
+                loop {
+                    if service.stop_requested() {
+                        return false;
+                    }
+                    let _ = sys::notify_wait(wake, sys::after_ms(LOOK_MS));
+                }
+            }
+        }
+        if service.stop_requested() {
+            return false;
+        }
+        if sys::clock() - said >= 10_000_000_000 {
+            said = sys::clock();
+            println!("acpid: still waiting for bios-usb ({} s)", (said - started) / 1_000_000_000);
+        }
+        let _ = sys::notify_wait(wake, sys::after_ms(LOOK_MS));
+    }
+}
+
+/// A private request/reply channel: each request answered on the same channel; a channel whose peer has gone is
+/// forgotten.
+fn serve(channel: &mut Option<Handle>, mut answer: impl FnMut(&[u8], usize) -> Option<Vec<u8>>) {
+    let Some(handle) = *channel else { return };
+    let mut bytes = [0u8; 32];
+    loop {
+        match sys::channel_read(handle, &mut bytes, &mut [], 0) {
+            Ok((length, handles)) => match answer(&bytes[..length], handles) {
+                Some(reply) => {
+                    let _ = sys::channel_write(handle, &reply, &[]);
+                }
+                None => println!("acpid: a request of {length} bytes nobody knows"),
+            },
+            Err(Error::ShouldWait | Error::TimedOut) => return,
+            Err(error) => {
+                println!("acpid: a client channel ended: {error:?}");
+                *channel = None;
+                return;
+            }
+        }
+    }
+}
+
+pub fn run(b: &Bootstrap, pci: &Pci, machine: &str) -> i32 {
+    let sony = machine == "sony-c1msx";
+    let identity: [(u16, u16, u16, &str); 2] = if sony {
+        [(0x1279, 0x0395, 0x0000, "Transmeta northbridge at 00:00.0"), (0x10b9, 0x1533, 0x0038, "ALi M1533 at 00:07.0")]
+    } else {
+        [(0x8086, 0x1237, 0x0000, "i440FX at 00:00.0"), (0x8086, 0x7000, 0x0008, "PIIX3 at 00:01.0")]
+    };
+    for (vendor, device, bdf, what) in identity {
+        if pci.find(vendor, device, 0) != Ok(bdf) {
+            println!("acpid: not a {machine}: no {what}");
+            crate::ready(b, INVALID_ARGUMENT, false, false);
+            return 1;
+        }
+    }
+    let service = Service::from(b);
+    let run = service.start();
+    let host: &'static Platform = Box::leak(Box::new(Platform::from_bootstrap(b)));
+    let wake = host.wake();
+    if let Some(stop) = service.stop_channel() {
+        let _ = sys::channel_bind(stop, wake, STOP);
+    }
+    host.begin_startup(STARTUP_MS);
+    let mut runtime = match Runtime::new(host, false) {
+        Ok(runtime) => runtime,
+        Err(status) => {
+            println!("acpid: interpreter initialization failed {status}");
+            crate::ready(b, status, false, false);
+            return 1;
+        }
+    };
+    if let Err(status) = runtime.load_namespace() {
+        println!("acpid: namespace load failed {status}");
+        crate::ready(b, status, false, false);
+        return 1;
+    }
+    for state in [3, 4, 5] {
+        println!("acpid: S{state} sleep types {:?}", runtime.sleep_types(state));
+    }
+    if sony {
+        let Some(channel) = b.handle("bios-usb") else {
+            println!("acpid: no bios-usb channel: the EC is not touched until USB is taken from the BIOS (quirk 2)");
+            crate::ready(b, INVALID_ARGUMENT, true, false);
+            return 1;
+        };
+        if !wait_for_usb(channel, host, &service) {
+            println!("acpid: stopped (run {run}) before USB was taken from the BIOS; nothing started");
+            return 0;
+        }
+        host.begin_startup(STARTUP_MS);
+    }
+    let mut started = match start(&mut runtime, host, b, sony, &service) {
+        Ok(started) => started,
+        Err(status) => {
+            println!("acpid: firmware initialization failed {status}");
+            crate::ready(b, status, true, runtime.namespace_initialized());
+            let _ = runtime.quiesce();
+            return 1;
+        }
+    };
+    host.startup_complete();
+    let (reads, writes) = host.pci_counts();
+    println!("acpid: firmware ready (run {run}): {reads} PCI configuration reads and {writes} writes so far, all through pcid");
+    crate::ready(b, 0, true, true);
+
+    let events = b.handle("events");
+    let mut battery_channel = b.handle("battery");
+    let mut brightness = b.handle("brightness").filter(|_| sony && started.ec);
+    let mut bluetooth = b.handle("bluetooth").filter(|_| started.spic.is_some());
+    for (channel, bit) in [(battery_channel, BATTERY), (brightness, BRIGHTNESS), (bluetooth, BLUETOOTH)] {
+        if let Some(channel) = channel {
+            let _ = sys::channel_bind(channel, wake, bit);
+        }
+    }
+    let mut look = sys::after_ms(LOOK_MS);
+    let mut unannounced = 0u64;
+    loop {
+        let bits = sys::notify_wait(wake, look).unwrap_or(0);
+        if service.stop_requested() {
+            stop(runtime, host, started, run);
+            return 0;
+        }
+        let interrupt = bits & SCI_BIT != 0;
+        if interrupt || sys::clock() >= look {
+            if host.service_sci(interrupt) && !interrupt {
+                unannounced += 1;
+                if unannounced.is_power_of_two() {
+                    println!("acpid: an ACPI event found without an interrupt ({unannounced} so far)");
+                }
+            }
+            look = sys::after_ms(LOOK_MS);
+        }
+        runtime.drain_work();
+        for (token, value) in host.take_notices() {
+            match token {
+                LID => {
+                    let state = started.lid.as_ref().map(|device| integer(&mut runtime, device, "_LID"));
+                    println!("acpid: lid Notify {value:#x}: {}", state.map_or(String::from("?"), lid_text));
+                    if let (Some(Ok(open)), Some(events)) = (state, events) {
+                        let record = Event::Lid { closed: open == 0 }.encode();
+                        if let Err(error) = sys::channel_write(events, &record, &[]) {
+                            println!("acpid: lid event delivery failed {error:?}");
+                        }
+                    }
+                }
+                BATTERY_DEVICE | ADAPTER => {
+                    started.power.changes = started.power.changes.wrapping_add(1);
+                    if token == BATTERY_DEVICE && value != 0x80 {
+                        started.power.info = None;
+                    }
+                    if token == ADAPTER {
+                        let online = started.power.adapter.as_ref().map(|device| integer(&mut runtime, device, "_PSR"));
+                        println!("acpid: adapter Notify {value:#x}: _PSR {online:?}");
+                    } else {
+                        println!("acpid: battery Notify {value:#x}");
+                    }
+                }
+                THERMAL => {
+                    if let Some(zone) = started.thermal {
+                        log_thermal(&mut runtime, zone);
+                    }
+                }
+                _ => {}
+            }
+        }
+        serve(&mut battery_channel, |bytes, handles| {
+            let sequence = powerd::smc::parse_request(bytes, handles)?;
+            Some(powerd::smc::reply(sequence, started.power.read(&mut runtime, &service)).to_vec())
+        });
+        serve(&mut brightness, |bytes, handles| {
+            let request = wire::brightness_request(bytes, handles)?;
+            let result = runtime.with_global_lock(LOCK_MS, || match request {
+                wire::Request::Query => host.ec_read(0x96).map(wire::backlight_percent),
+                wire::Request::Set(percent) => host.ec_write(0x96, wire::backlight(percent)).map(|()| percent),
+            });
+            Some(match result {
+                Ok(Ok(percent)) => wire::brightness_reply(wire::DONE, percent).to_vec(),
+                _ => wire::brightness_reply(wire::EIO, 0).to_vec(),
+            })
+        });
+        if let Some(spic) = &mut started.spic {
+            if bits & SPIC != 0 {
+                spic.interrupt(host);
+            }
+            if let Some(seat) = &mut spic.seat {
+                let _ = seat.flush();
+            }
+            serve(&mut bluetooth, |bytes, handles| {
+                Some(match wire::bluetooth_request(bytes, handles)? {
+                    wire::Request::Query => wire::bluetooth_reply(wire::DONE, spic.bluetooth),
+                    wire::Request::Set(on) => {
+                        let status = spic.switch_bluetooth(host, on == 1);
+                        wire::bluetooth_reply(status, spic.bluetooth)
+                    }
+                }
+                .to_vec())
+            });
+        }
+    }
+}
+
+/// Nothing left asking on the line: every GPE and fixed event off and clear, the SPIC quiet, then the line let go
+/// (the runtime's drop). ACPI mode stays on.
+fn stop(mut runtime: Runtime, host: &Platform, started: Started, run: u64) {
+    let quiet = runtime.quiesce();
+    if let Some(spic) = started.spic {
+        spic.stop(&mut runtime, host);
+    }
+    let (reads, writes) = host.pci_counts();
+    drop(runtime);
+    println!(
+        "acpid: stopped (run {run}): GPEs and fixed events {}, ACPI mode left on; {reads} PCI configuration reads and {writes} writes, all through pcid",
+        if quiet.is_ok() { "off and clear" } else { "NOT all off" }
+    );
+}

@@ -126,7 +126,12 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use deck_power::{Ec, EcError, EcIo};
-use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, pci::Pci, println, sys};
+
+/// The bit of `Platform::wake` the SCI's line signals, when the line is bound (a `sci` grant).
+pub const SCI_BIT: u64 = 1 << 1;
+/// How long a run waits for the SCI's line while the last run still holds it.
+const BIND_MS: u64 = 2000;
 
 struct Region {
     base: u64,
@@ -166,6 +171,21 @@ pub struct Platform {
     startup_deadline: AtomicU64,
     sleep_timer: Handle,
     events: Option<Handle>,
+    /// With no ECAM (a PC's configuration ports are pcid's): every PCI configuration access of the AML goes to pcid
+    /// as the firmware's client (`%pci=firmware`), counted here.
+    pci: Option<Pci>,
+    pci_reads: AtomicU64,
+    pci_writes: AtomicU64,
+    /// The `sci` grant (`gsi NAME 9 1`): the SCI is taken on its wired line, shared with whatever else is on it.
+    sci_grant: Option<Handle>,
+    sci_irq: spin::Mutex<Option<(u32, Handle)>>,
+    /// What the line wakes, at `SCI_BIT`; the service's loop waits on it for everything else too.
+    wake: Handle,
+    /// The line's interrupts, and those of them that uACPI found an event in.
+    sci_interrupts: AtomicU64,
+    sci_claimed: AtomicU64,
+    /// Notify values on watched devices (`Runtime::watch`), for the loop to act on after `drain_work`.
+    notices: spin::Mutex<Vec<(u32, u64)>>,
 }
 fn number(value: &str) -> Option<u64> {
     match value.strip_prefix("0x") {
@@ -178,6 +198,7 @@ fn fields(value: &str) -> Vec<u64> {
 }
 impl Platform {
     pub fn from_bootstrap(b: &Bootstrap) -> Self {
+        let rsdp = b.value_u64("rsdp").expect("RSDP physical address");
         let mut regions = Vec::new();
         let mut ports = Vec::new();
         for (name, handle) in &b.handles {
@@ -222,7 +243,12 @@ impl Platform {
                 let at = sys::vm_map(*handle, 0, size, 0, if writable { 3 } else { 1 })
                     .expect("ACPI firmware mapping");
                 let _ = sys::close(*handle);
-                for (exact, len) in exacts {
+                for (exact, mut len) in exacts {
+                    // uACPI reads 36 bytes at the RSDP whatever its revision; a revision 0 one is 20, and the kernel
+                    // hands exactly that. The 16 bytes after it are the BIOS's, in the same read-only mapping.
+                    if exact == rsdp && len == 20 && exact + 36 <= end {
+                        len = 36;
+                    }
                     regions.push(Region {
                         base: exact,
                         len,
@@ -279,9 +305,10 @@ impl Platform {
             regions.len(),
             ports.len()
         );
+        let ecam = b.value_u64("ecam").unwrap_or(0);
         Self {
-            rsdp: b.value_u64("rsdp").expect("RSDP physical address"),
-            ecam: b.value_u64("ecam").unwrap_or(0),
+            rsdp,
+            ecam,
             regions,
             ports,
             ec: spin::Mutex::new(Ec::new(Ports, 50_000)),
@@ -293,7 +320,123 @@ impl Platform {
             startup_deadline: AtomicU64::new(sys::after_ms(10_000)),
             sleep_timer: sys::notify_create().expect("ACPI sleep timer"),
             events: b.handle("events"),
+            pci: if ecam == 0 { b.handle("pci").map(Pci::new) } else { None },
+            pci_reads: AtomicU64::new(0),
+            pci_writes: AtomicU64::new(0),
+            sci_grant: b.handle("sci"),
+            sci_irq: spin::Mutex::new(None),
+            wake: sys::notify_create().expect("ACPI wake"),
+            sci_interrupts: AtomicU64::new(0),
+            sci_claimed: AtomicU64::new(0),
+            notices: spin::Mutex::new(Vec::new()),
         }
+    }
+    /// What the service's loop waits on; the SCI's line signals `SCI_BIT` of it.
+    pub fn wake(&self) -> Handle {
+        self.wake
+    }
+    /// A new startup bound, from now: for a start that waited for something else first.
+    pub fn begin_startup(&self, ms: u64) {
+        self.startup_deadline.store(sys::after_ms(ms), Ordering::Release);
+    }
+    /// PCI configuration reads and writes the AML made through pcid.
+    pub fn pci_counts(&self) -> (u64, u64) {
+        (self.pci_reads.load(Ordering::Relaxed), self.pci_writes.load(Ordering::Relaxed))
+    }
+    /// The SCI's interrupts so far, and how many of them uACPI found an event in.
+    pub fn sci_counts(&self) -> (u64, u64) {
+        (self.sci_interrupts.load(Ordering::Relaxed), self.sci_claimed.load(Ordering::Relaxed))
+    }
+    /// Notifies on watched devices since the last call.
+    pub fn take_notices(&self) -> Vec<(u32, u64)> {
+        core::mem::take(&mut *self.notices.lock())
+    }
+    /// The SCI's line fired (`interrupt`), or the loop looks without one: runs uACPI's handler, which clears what
+    /// it found, then answers the kernel so the line opens again for its other owners. True if it found an event.
+    pub fn service_sci(&self, interrupt: bool) -> bool {
+        let mut claimed = false;
+        if !self.irq_masked.load(Ordering::Acquire) && self.irq_depth.load(Ordering::Acquire) == 0 {
+            let mut callbacks = [None; 8];
+            for (out, irq) in callbacks.iter_mut().zip(self.irqs.lock().iter()) {
+                *out = Some((irq.handler, irq.context));
+            }
+            self.irq_depth.fetch_add(1, Ordering::AcqRel);
+            for (handler, context) in callbacks.into_iter().flatten() {
+                claimed |= unsafe { handler(context as *mut c_void) } & 1 != 0;
+            }
+            self.irq_depth.fetch_sub(1, Ordering::AcqRel);
+        }
+        if interrupt {
+            self.sci_interrupts.fetch_add(1, Ordering::Relaxed);
+            if claimed {
+                self.sci_claimed.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some((_, irq)) = *self.sci_irq.lock() {
+                let _ = sys::irq_ack(irq);
+            }
+        }
+        claimed
+    }
+    /// The SCI on its line: level-triggered and shared, as ACPI has it. A line another owner already took as an edge
+    /// keeps that trigger (the kernel refuses to change it under them), which loses an SCI that comes while another
+    /// is being answered: said in the log, and the loop's look without an interrupt finds it.
+    fn bind_sci(&self, grant: Handle, line: u32) -> Result<Handle> {
+        use dross_rt::abi::irq::{ACTIVE_LOW, GIVEN, LEVEL};
+        let end = sys::after_ms(BIND_MS);
+        let mut flags = GIVEN | LEVEL | ACTIVE_LOW;
+        loop {
+            match sys::irq_bind_flags(grant, line, self.wake, SCI_BIT, 0, flags) {
+                Ok(irq) => {
+                    println!(
+                        "acpid: SCI on line {line}, {}, shared with whatever else is on it",
+                        if flags != 0 { "level-triggered" } else { "as its other owners bound it" }
+                    );
+                    return Ok(irq);
+                }
+                Err(Error::Busy) if sys::clock() < end => sys::yield_now(),
+                Err(Error::InvalidArgs) if flags != 0 => {
+                    println!("acpid: line {line} is already an edge for its other owners; the SCI takes it so");
+                    flags = 0;
+                }
+                Err(error) => {
+                    println!("acpid: SCI line {line} not bound: {error:?}");
+                    return Err(acpi_runtime::DENIED);
+                }
+            }
+        }
+    }
+    fn firmware_pci(&self, address: PciAddress, offset: usize, width: u8, value: Option<u32>) -> Result<u32> {
+        let Some(pci) = &self.pci else {
+            return Err(INVALID_ARGUMENT);
+        };
+        if !matches!(width, 1 | 2 | 4)
+            || address.segment != 0
+            || address.device > 31
+            || address.function > 7
+            || offset % width as usize != 0
+            || offset + width as usize > 256
+        {
+            return Err(INVALID_ARGUMENT);
+        }
+        let bdf = (address.bus as u16) << 8 | (address.device as u16) << 3 | address.function as u16;
+        let result = match value {
+            None => {
+                self.pci_reads.fetch_add(1, Ordering::Relaxed);
+                pci.firmware_config_read(bdf, offset as u16, width)
+            }
+            Some(value) => {
+                self.pci_writes.fetch_add(1, Ordering::Relaxed);
+                pci.firmware_config_write(bdf, offset as u16, width, value).map(|()| 0)
+            }
+        };
+        result.map_err(|error| {
+            println!(
+                "acpid: pcid refused the firmware's {} {}/{offset:#x}/{width}: {error:?}",
+                if value.is_some() { "write" } else { "read" },
+                dross_rt::pci::bdf_string(bdf)
+            );
+            acpi_runtime::DENIED
+        })
     }
     pub fn startup_budget(&self) -> Result<()> {
         let deadline = self.startup_deadline.load(Ordering::Acquire);
@@ -318,6 +461,10 @@ impl Platform {
     }
     pub fn has_rtc_ports(&self) -> bool {
         self.io_allowed(0x70, 1) && self.io_allowed(0x71, 1)
+    }
+    /// Whether the line granted ports `base` to `base + length`.
+    pub fn has_ports(&self, base: u16, length: u16) -> bool {
+        self.ports.iter().any(|&(start, len)| base >= start && base as u32 + length as u32 <= start as u32 + len)
     }
     fn io_allowed(&self, port: u16, width: u8) -> bool {
         self.ports
@@ -461,6 +608,9 @@ unsafe impl Host for Platform {
     }
     fn pci_read(&self, address: PciAddress, offset: usize, width: u8) -> Result<u32> {
         self.startup_budget()?;
+        if self.ecam == 0 {
+            return self.firmware_pci(address, offset, width, None);
+        }
         let at = self.pci_pointer(address, offset, width, false)?;
         unsafe {
             match width {
@@ -473,6 +623,9 @@ unsafe impl Host for Platform {
     }
     fn pci_write(&self, address: PciAddress, offset: usize, width: u8, value: u32) -> Result<()> {
         self.startup_budget()?;
+        if self.ecam == 0 {
+            return self.firmware_pci(address, offset, width, Some(value)).map(drop);
+        }
         let at = self.pci_pointer(address, offset, width, true)?;
         unsafe {
             match width {
@@ -542,20 +695,28 @@ unsafe impl Host for Platform {
         handler: InterruptHandler,
         context: *mut c_void,
     ) -> Result<*mut c_void> {
-        if irq != 9 {
+        if self.sci_grant.is_none() && irq != 9 {
             return Err(acpi_runtime::UNIMPLEMENTED);
         }
-        let mut irqs = self.irqs.lock();
-        if irqs.len() >= 8 {
+        if self.irqs.lock().len() >= 8 {
             return Err(acpi_runtime::OUT_OF_MEMORY);
         }
+        let bound = match self.sci_grant {
+            Some(grant) if self.sci_irq.lock().is_none() => Some(self.bind_sci(grant, irq)?),
+            Some(_) => return Err(acpi_runtime::ALREADY_EXISTS),
+            None => None,
+        };
+        let mut irqs = self.irqs.lock();
         let mut item = Box::new(Irq {
             handler,
             context: context as usize,
         });
         let handle = (&mut *item as *mut Irq).cast();
         irqs.push(item);
-        println!("acpid: SCI {irq} retained for serialized polling; IOAPIC masked");
+        match bound {
+            Some(line) => *self.sci_irq.lock() = Some((irq, line)),
+            None => println!("acpid: SCI {irq} retained for serialized polling; IOAPIC masked"),
+        }
         Ok(handle)
     }
     unsafe fn uninstall_irq(&self, handler: InterruptHandler, handle: *mut c_void) -> Result<()> {
@@ -567,6 +728,11 @@ unsafe impl Host for Platform {
             })
             .ok_or(NOT_FOUND)?;
         irqs.remove(index);
+        if let Some((line, irq)) = self.sci_irq.lock().take() {
+            let _ = sys::close(irq);
+            let (interrupts, claimed) = self.sci_counts();
+            println!("acpid: SCI line {line} let go after {interrupts} interrupts, {claimed} of them with an ACPI event");
+        }
         Ok(())
     }
     fn wait_for_irqs(&self) -> Result<()> {
@@ -578,6 +744,12 @@ unsafe impl Host for Platform {
     }
     fn cancellation_error(&self) -> Option<Status> {
         self.startup_budget().err()
+    }
+    fn notify(&self, token: u32, value: u64) {
+        let mut notices = self.notices.lock();
+        if notices.len() < 64 {
+            notices.push((token, value));
+        }
     }
     fn power_button(&self) {
         println!("acpid: power button");
