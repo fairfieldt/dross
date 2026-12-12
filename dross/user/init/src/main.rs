@@ -100,9 +100,9 @@ fn config_pci_clients(
 
 fn main(boot: Handle) -> i32 {
     // Its threads (one supervising each service, the control and power-request servers: 20 on the VAIO) reached at
-    // most 3.0 KiB of stack there (the memory census, 2026-12-12): 32 KiB each on 32-bit, where the 256 KiB they had
-    // adds up.
-    dross_rt::thread::state_stack(32 << 10);
+    // most 3.1 KiB of stack there (the memory census, 2026-12-12, with 32 KiB each): 16 KiB each on 32-bit, the
+    // least a stack is given, where the 256 KiB they had added up.
+    dross_rt::thread::state_stack(16 << 10);
     let mut b = Bootstrap::read(boot).expect("bootstrap");
     platform::expand(&mut b).expect("platform bootstrap collection");
     let names: alloc::vec::Vec<_> = b.handles.iter().map(|(n, _)| n.as_str()).collect();

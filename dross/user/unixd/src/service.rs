@@ -27,8 +27,14 @@ struct Envelope<'a> {
 }
 #[repr(align(64))]
 struct Idle(AtomicUsize);
+/// The most workers that wait on one CPU. Every call blocked in the kernel (a shell's read, a server's poll) holds a
+/// worker, a 64 KiB stack and the kernel's for the thread, and the pool kept its peak for the session: the 112 MB
+/// VAIO's unixd had 26 threads after its boot, 2.5 MiB of stacks. Two waiting means one call at a time never starts a
+/// thread (taking the last waiting one starts another); a burst of blocking calls does, and gives them back after.
+const SPARE: usize = 2;
 /// Workers wait on the service channel themselves, since a call runs fastest on the caller's CPU, which the caller
-/// leaves to its worker when it blocks. Each CPU keeps one waiting, however many are in blocking calls.
+/// leaves to its worker when it blocks. Each CPU keeps one waiting, however many are in blocking calls, and no more
+/// than `SPARE`: a worker that finishes a call when that many already wait ends.
 struct Pool {
     service: Owned,
     idle: Vec<Idle>,
@@ -52,7 +58,7 @@ impl Pool {
         }
     }
     fn worker(self: Arc<Self>, cpu: usize) {
-        sched::register_worker();
+        let slot = sched::register_worker();
         // Room for a request: most are a call's few dozen bytes, and the rare long one (a spawn's arguments) has
         // MSG_BYTES only while it is served, rather than every worker keeping that much.
         let mut bytes = alloc::vec![0; sys::FIRST_READ_BYTES];
@@ -96,7 +102,17 @@ impl Pool {
                 bytes.truncate(sys::FIRST_READ_BYTES);
                 bytes.shrink_to_fit();
             }
-            self.idle[cpu].0.fetch_add(1, Ordering::AcqRel);
+            let wait = self.idle[cpu].0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < SPARE).then_some(n + 1));
+            if wait.is_err() {
+                // Enough wait already: finish the call as PERSONALITY_NEXT would (the reply, then the channel closed)
+                // and end.
+                if let Some((reply, value)) = finish.take() {
+                    let _ = sys::channel_write(reply, &wire::header(wire::COMPLETE, value, 0, 0), &[]);
+                    let _ = sys::close(reply);
+                }
+                sched::unregister_worker(slot);
+                return;
+            }
         }
     }
     fn dispatch(&self, bytes: &[u8], handles: &[Handle], origin: u64) -> Option<(Handle, u64)> {
