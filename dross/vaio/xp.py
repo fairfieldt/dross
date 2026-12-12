@@ -45,11 +45,13 @@ FILES = {'kernel': DIR + '\\kernel', 'bundle': DIR + '\\bundle', 'grub.cfg': DIR
          'g2ldr': 'C:\\g2ldr', 'g2ldr.mbr': 'C:\\g2ldr.mbr'}
 
 
-def grub_cfg():
+def grub_cfg(halt=False):
     """disk.py's menu, which finds the kernel and bundle at /dross on the partition GRUB booted from, and an entry
-    for going back to XP from GRUB."""
+    for going back to XP from GRUB. HALT gives the kernel `end=halt`: a run that passes stops with its log on the
+    screen instead of switching the machine off, for a test with someone (or a camera) watching."""
     import disk
-    return disk.GRUB_CFG + """
+    menu = disk.GRUB_CFG.replace('multiboot /dross/kernel\n', 'multiboot /dross/kernel end=halt\n') if halt else disk.GRUB_CFG
+    return menu + """
 menuentry 'Windows XP' {
     ntldr /ntldr
 }
@@ -333,10 +335,10 @@ def write_boot_ini(xp, text):
                            f'{SAVED_BOOT_INI} has the original')
 
 
-def install(xp, kernel, bundle, g2ldr, g2ldr_mbr):
+def install(xp, kernel, bundle, g2ldr, g2ldr_mbr, halt=False):
     with tempfile.TemporaryDirectory() as scratch:
         cfg = Path(scratch) / 'grub.cfg'
-        cfg.write_text(grub_cfg())
+        cfg.write_text(grub_cfg(halt))
         put(xp, {kernel: FILES['kernel'], bundle: FILES['bundle'], cfg: FILES['grub.cfg'], g2ldr: FILES['g2ldr'],
                  g2ldr_mbr: FILES['g2ldr.mbr']})
     current = boot_ini(xp)
@@ -377,6 +379,7 @@ def main():
     i = commands.add_parser('install')
     for name in ('kernel', 'bundle', 'g2ldr', 'g2ldr_mbr'):
         i.add_argument(name, type=Path)
+    i.add_argument('--end-halt', action='store_true', help='a run that passes halts with its log on the screen')
     commands.add_parser('uninstall')
     r = commands.add_parser('run')
     r.add_argument('words', nargs='+')
@@ -389,7 +392,7 @@ def main():
             output, _ = xp.run(f'dir C:\\g2ldr* {DIR}')
             print(output)
         elif args.command == 'install':
-            install(xp, args.kernel, args.bundle, args.g2ldr, args.g2ldr_mbr)
+            install(xp, args.kernel, args.bundle, args.g2ldr, args.g2ldr_mbr, args.end_halt)
         elif args.command == 'uninstall':
             uninstall(xp)
         elif args.command == 'run':

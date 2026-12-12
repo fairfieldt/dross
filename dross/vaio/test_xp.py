@@ -44,6 +44,11 @@ class BootIni(unittest.TestCase):
         with self.assertRaises(ValueError):
             xp.add_entry('[boot loader]\r\ntimeout=30\r\n')
 
+    def test_end_halt_reaches_every_dross_entry(self):
+        cfg = xp.grub_cfg(halt=True)
+        self.assertNotIn('multiboot /dross/kernel\n', cfg)
+        self.assertEqual(cfg.count('multiboot /dross/kernel end=halt\n'), xp.grub_cfg().count('multiboot /dross/kernel\n'))
+
     def test_grub_cfg_has_dross_and_a_way_back(self):
         cfg = xp.grub_cfg()
         self.assertIn('multiboot /dross/kernel', cfg)
