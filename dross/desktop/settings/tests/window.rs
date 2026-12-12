@@ -356,6 +356,9 @@ fn about_shows_what_is_known_and_copies_it() {
     // Only what's known.
     let (mut ui, _) = opened(720, 480, Given { machine: Machine { processors: Some(4), ..Machine::default() }, ..Given::default() });
     assert_eq!(words(&mut ui), ["About", "Processors", "4", "Copy"]);
+    // Less than a gigabyte, in megabytes.
+    let (mut ui, _) = opened(720, 480, Given { machine: Machine { memory: Some(112 << 20), ..Machine::default() }, ..Given::default() });
+    assert_eq!(words(&mut ui), ["About", "Memory", "112 MB", "Copy"]);
 }
 
 #[test]

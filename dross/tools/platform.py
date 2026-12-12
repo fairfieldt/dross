@@ -460,7 +460,107 @@ def install(name):
             return
         leased_install(name, built)
         return
+    if t['install'] == 'vaio-xp':
+        install_vaio(name, built)
+        return
     raise SystemExit(f'{name}: install method {t["install"]!r} is not implemented')
+
+
+# ---- the Sony VAIO: beside Windows XP, reached over the direct cable (vaio/xp.py) ------------------------------
+# The VAIO has no gpuq lease (a person presses its power button) and no link from Dross back to this machine until the
+# network lane's driver: what a program can do is put the build on C: through XP, restart XP so its boot menu shows, and
+# see XP answer on the cable again once Dross's session has ended. The rest is for a person at the VAIO.
+
+VAIO = DROSS/'vaio'
+# What `install` puts on C: from the build: the kernel and bundle, and GRUB's loader for XP's boot menu.
+VAIO_FILES = ('kernel', 'desktop.bundle', 'g2ldr', 'g2ldr.mbr')
+VAIO_CHOOSE = ("At the VAIO, in Windows' boot menu (it waits 10 s, then starts XP): choose Dross with the arrow keys and "
+               "press Enter. GRUB starts Dross 3 s later.")
+VAIO_END = ("At the VAIO: choose Restart in the launcher's power menu to come back to XP's boot menu, which starts XP "
+            "after 10 s, or Shut Down. Until the PS/2 and USB lanes give Dross a keyboard and pointer, end it by holding "
+            "the power button for 4 s, then press it again to start XP.")
+
+
+def xp_answers(timeout=3):
+    """Whether Windows XP is up on the cable: its TCP stack answers on telnet's port, with the service started (a
+    connection) or not (refused). Dross has no driver for the cable's adapter yet, so nothing answers while it runs."""
+    import socket
+    sys.path.insert(0, str(VAIO))
+    import xp
+    try:
+        with socket.create_connection((xp.HOST, 23), timeout=timeout):
+            return True
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
+
+
+def install_vaio(name, built):
+    """vaio/xp.py install with the last build: the kernel, bundle and GRUB's loader onto C:, Dross in XP's boot menu."""
+    artifacts = built['image']['artifacts']
+    missing = [f for f in VAIO_FILES if f not in artifacts]
+    if missing:
+        raise SystemExit(f'{name}: the build of {built["source"][:12]} has no {" or ".join(missing)}. XP\'s boot menu '
+                         'starts GRUB from C:\\g2ldr.mbr and C:\\g2ldr, which i586/grub.py does not make yet (the video '
+                         'lane adds them, and i586/build-graph.py then puts them in the build). Nothing on the VAIO '
+                         'was changed.')
+    if active_session(name):
+        raise SystemExit(f'{name} is running Dross; cargo xtask stop {name} first (XP installs it)')
+    out = STATE/name/'installs'/stamp()
+    out.mkdir(parents=True)
+    host, directory = built['directory'].split(':', 1)
+    sys.path.insert(0, str(DROSS/'tools'))
+    import pinned
+    for file in VAIO_FILES:
+        source = f'{directory}/{file}' if local(host) else f'{host}:{directory}/{file}'
+        run(['cp' if local(host) else 'scp', *([] if local(host) else ['-q']), source, out/file])
+        if pinned.file_sha256(out/file) != artifacts[file]['sha256']:
+            raise SystemExit(f'{name}: {file} from {host} is not what the build recorded; nothing was installed')
+    say(f'{name}: installing {built["source"][:12]} on C: through XP over the cable ({out})')
+    run([sys.executable, VAIO/'xp.py', 'install', *(out/f for f in VAIO_FILES)])
+    save(STATE/name/'installed.json', {'source': built['source'], 'out': str(out), 'installed_utc': stamp(),
+                                        'bundle_sha256': artifacts['desktop.bundle']['sha256']})
+    say(f'{name}: installed {built["source"][:12]}; Dross is in XP\'s boot menu. Start it with: cargo xtask run {name}')
+
+
+def run_vaio(name, built, seconds):
+    """Restarts XP so its boot menu shows, and says what to do at the VAIO."""
+    installed = installed_record(name)
+    if not installed or installed.get('source') != built['source']:
+        raise SystemExit(f'{name}: the last build ({built["source"][:12]}) is not installed; run: cargo xtask install {name}')
+    say(f'{name}: restarting XP so its boot menu shows')
+    run([sys.executable, VAIO/'xp.py', 'run', 'shutdown', '-r', '-f', '-t', '5'])
+    deadline = time.monotonic()+120
+    while xp_answers() and time.monotonic() < deadline:
+        time.sleep(2)
+    if xp_answers():
+        raise SystemExit(f'{name}: XP still answers on the cable 2 minutes after its restart was asked; see the VAIO')
+    out = session_dir(name)/stamp()
+    out.mkdir(parents=True)
+    save(STATE/name/'session.json', {'out': str(out), 'source': built['source'], 'started_utc': stamp(),
+                                     'seconds': seconds, 'run': 'vaio-xp'})
+    say(f'{name}: XP is restarting. {VAIO_CHOOSE}')
+    say(f'{name}: Dross has no link back to this machine yet (the network lane), so nothing here can see it start: '
+        f'the screen shows the kernel\'s log, then the desktop. End it with: cargo xtask stop {name}')
+
+
+def stop_vaio(name, session, seconds=300):
+    """Says how to end Dross at the VAIO, and waits for XP to answer on the cable again: the session is over."""
+    say(f'{name}: {VAIO_END}')
+    say(f'{name}: waiting up to {seconds // 60} minutes for XP to answer on the cable')
+    deadline = time.monotonic()+seconds
+    while not xp_answers() and time.monotonic() < deadline:
+        time.sleep(5)
+    back = xp_answers()
+    save(Path(session['out'])/'result.json', {'phase': 'finished', 'xp_answered': back, 'finished_utc': stamp()})
+    (STATE/name/'session.json').unlink(missing_ok=True)
+    if back:
+        say(f'{name}: XP answers on the cable: Dross\'s session is over. (`net start TlntSvr` at its keyboard before '
+            f'the next install or run.)')
+    else:
+        say(f'{name}: XP has not answered in {seconds // 60} minutes: the VAIO is off, or still in Dross or GRUB. '
+            f'The session is recorded as ended; look at the VAIO.')
 
 
 def session_ssh(name):
@@ -631,6 +731,9 @@ def active_session(name):
     session = json.loads(path.read_text())
     if session.get('run') == 'vm':
         return session if vm().alive(session) else None
+    if session.get('run') == 'vaio-xp':
+        # Nothing reports from the VAIO: the session is what `run` started and `stop` hasn't ended.
+        return session
     out = Path(session['out'])
     _, result = session_files(session)
     if result.exists():
@@ -676,6 +779,8 @@ def run_target(name, seconds):
         raise SystemExit(f'{name} is already running; cargo xtask status {name}, or cargo xtask stop {name}')
     if t['run'] == 'vm':
         return run_vm(name, t, built, seconds)
+    if t['run'] == 'vaio-xp':
+        return run_vaio(name, built, seconds)
     if t['run'] not in SESSION_FILES:
         raise SystemExit(f'{name}: run method {t["run"]!r} is not implemented')
     out = session_dir(name)/stamp()
@@ -755,6 +860,9 @@ def stop(name):
         say(f'{name}: not running')
         return
     out = Path(session['out'])
+    if session.get('run') == 'vaio-xp':
+        stop_vaio(name, session)
+        return
     if session.get('run') == 'vm':
         state = vm().stop(name, session, say)
         say(f'{name}: stopped ({state.get("status")}; clean end through powerd: {state.get("clean_end")}; '
@@ -790,6 +898,8 @@ def status(names):
             running = ('running ' if up else 'starting ')+session['source'][:12]+f' on {session["host"]}'
             if up:
                 running += '\n'+vm().where(name, session)
+        elif session and session.get('run') == 'vaio-xp':
+            running = f'started {session["source"][:12]} at {session["started_utc"]} (nothing reports from the VAIO)'
         elif session:
             ready, _ = session_files(session)
             running = ('running ' if ready.exists() else 'starting ')+session['source'][:12]

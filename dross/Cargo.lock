@@ -234,6 +234,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atad"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "audiod"
 version = "0.1.0"
 dependencies = [
@@ -990,6 +997,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
+]
+
+[[package]]
+name = "radeond"
+version = "0.1.0"
+dependencies = [
+ "bootinfo",
+ "dross-abi",
+ "dross-rt",
+ "oscar-scanout",
 ]
 
 [[package]]

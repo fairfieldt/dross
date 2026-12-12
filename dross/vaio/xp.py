@@ -138,9 +138,11 @@ class Telnet:
         return bytes(out)
 
     def read_until(self, marker, seconds):
+        """Reads until MARKER (bytes, any case, or a compiled pattern) has arrived; returns all that was read."""
+        found = marker.search if isinstance(marker, re.Pattern) else lambda seen: marker.lower() in seen.lower()
         seen = b''
         deadline = time.monotonic() + seconds
-        while marker.lower() not in seen.lower():
+        while not found(seen):
             if time.monotonic() > deadline:
                 raise TimeoutError(f'no {marker!r} from the VAIO in {seconds} s; got {seen[-300:]!r}')
             self.socket.settimeout(max(0.1, deadline - time.monotonic()))
@@ -165,8 +167,7 @@ class Telnet:
         split = marker[:5] + '^' + marker[5:]
         line = f'cd . & {command} & if errorlevel 1 (echo {split} 1) else (echo {split} 0)'
         self.socket.sendall(line.encode('latin-1') + b'\r\n')
-        text = self.read_until(marker.encode() + b' ', seconds)
-        text += self.read_until(b'\n', 10)
+        text = self.read_until(re.compile(re.escape(marker.encode()) + rb' [01]\r?\n'), seconds)
         text = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', text.decode('latin-1')).replace('\r', '')
         body, _, status = text.rpartition(marker)
         # The echoed command line comes first; the output is what follows it.
@@ -344,9 +345,13 @@ def install(xp, kernel, bundle, g2ldr, g2ldr_mbr, halt=False):
         put(xp, {kernel: FILES['kernel'], bundle: FILES['bundle'], cfg: FILES['grub.cfg'], g2ldr: FILES['g2ldr'],
                  g2ldr_mbr: FILES['g2ldr.mbr']})
     current = boot_ini(xp)
-    # The first install keeps boot.ini as XP had it, for uninstall.
+    # The first install keeps boot.ini as XP had it, for uninstall: the bytes just read, sent back, because `copy`
+    # doesn't see a hidden system file.
     if size(xp, SAVED_BOOT_INI) is None:
-        xp.check(f'copy {BOOT_INI} {SAVED_BOOT_INI}')
+        with tempfile.TemporaryDirectory() as scratch:
+            saved = Path(scratch) / 'boot.ini'
+            saved.write_bytes(current.encode('latin-1'))
+            put(xp, {saved: SAVED_BOOT_INI})
     wanted = add_entry(current)
     if wanted != current:
         write_boot_ini(xp, wanted)
@@ -378,7 +383,9 @@ def acpi(xp, directory):
     that key and writes each table to DIRECTORY/NAME.aml, with the export itself beside them."""
     directory.mkdir(parents=True, exist_ok=True)
     xp.check(f'(if not exist {DIR} mkdir {DIR})')
-    xp.check(f'reg export HKLM\\HARDWARE\\ACPI {DIR}\\acpi.reg /y', 120)
+    # XP's reg has no /y: an export over an existing file would ask.
+    xp.check(f'(if exist {DIR}\\acpi.reg del {DIR}\\acpi.reg)')
+    xp.check(f'reg export HKLM\\HARDWARE\\ACPI {DIR}\\acpi.reg', 120)
     exported = get(xp, DIR + '\\acpi.reg')
     xp.check(f'del {DIR}\\acpi.reg')
     (directory / 'acpi.reg').write_bytes(exported)

@@ -19,8 +19,8 @@ spec = importlib.util.spec_from_file_location('platform_tool', HERE/'platform.py
 platform = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(platform)
 
-INSTALL = {'none', 'hallow-drossboot', 'disk-tools', 'indite-grub', 'deck-sd'}
-RUN = {'five-desktop', 'hallow-ram', 'indite-installed', 'deck-sd', 'vm'}
+INSTALL = {'none', 'hallow-drossboot', 'disk-tools', 'indite-grub', 'deck-sd', 'vaio-xp'}
+RUN = {'five-desktop', 'hallow-ram', 'indite-installed', 'deck-sd', 'vm', 'vaio-xp'}
 
 
 class Config(unittest.TestCase):
@@ -70,8 +70,9 @@ class Config(unittest.TestCase):
             self.assertNotIn(gone, args)
 
     def test_every_run_method_reports_ready(self):
-        # A VM's session reports on its host, through tools/vm_session.py, not through files here.
-        self.assertEqual(set(platform.SESSION_FILES), RUN - {'vm'})
+        # A VM's session reports on its host, through tools/vm_session.py, not through files here; nothing reports
+        # from the VAIO yet (no link back until its network lane), so its run and stop say what to do there.
+        self.assertEqual(set(platform.SESSION_FILES), RUN - {'vm', 'vaio-xp'})
 
     def test_x86_targets_take_every_input_from_the_store(self):
         # The firmware, keys, Quake, the pi runtime and the Deck's boot target are pinned inputs: no builder paths.
@@ -398,6 +399,88 @@ HALLOW_LOG = '''6,182,438642,-;fsd: ext4 ready
 '''
 
 
+VAIO_ARTIFACTS = {name: {'bytes': 1, 'sha256': str(n)*64} for n, name in enumerate(platform.VAIO_FILES)}
+
+
+class Vaio(unittest.TestCase):
+    """The VAIO beside XP: install and run through vaio/xp.py over the cable, with a person at its keyboard."""
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.state = Path(self.dir.name)
+        self.patch = mock.patch.object(platform, 'STATE', self.state)
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.dir.cleanup()
+
+    def built(self, artifacts):
+        platform.save(self.state/'vaio/build.json', {'source': SHA, 'directory': 'voyage.tdf.sh:/b/x',
+                                                     'image': {'artifacts': artifacts}})
+
+    def test_install_without_grubs_loader_says_what_is_missing_and_changes_nothing(self):
+        self.built({k: v for k, v in VAIO_ARTIFACTS.items() if not k.startswith('g2ldr')})
+        with mock.patch.object(platform, 'run') as command, self.assertRaises(SystemExit) as raised:
+            platform.install('vaio')
+        self.assertIn('g2ldr or g2ldr.mbr', str(raised.exception))
+        self.assertIn('i586/grub.py', str(raised.exception))
+        self.assertIn('Nothing on the VAIO was changed', str(raised.exception))
+        command.assert_not_called()
+        self.assertFalse((self.state/'vaio/installed.json').exists())
+
+    def test_install_checks_each_file_then_runs_xp_install(self):
+        self.built(VAIO_ARTIFACTS)
+        digests = iter(v['sha256'] for v in VAIO_ARTIFACTS.values())
+        with mock.patch.object(platform, 'run') as command, \
+                mock.patch('pinned.file_sha256', side_effect=lambda path: next(digests)):
+            platform.install('vaio')
+        calls = [c.args[0] for c in command.call_args_list]
+        self.assertEqual([c[0] for c in calls[:4]], ['scp']*4)
+        self.assertEqual(calls[4][1:3], [platform.VAIO/'xp.py', 'install'])
+        self.assertEqual([Path(f).name for f in calls[4][3:]], list(platform.VAIO_FILES))
+        self.assertEqual(json.loads((self.state/'vaio/installed.json').read_text())['source'], SHA)
+
+    def test_install_refuses_a_file_the_build_did_not_record(self):
+        self.built(VAIO_ARTIFACTS)
+        with mock.patch.object(platform, 'run') as command, mock.patch('pinned.file_sha256', return_value='f'*64), \
+                self.assertRaises(SystemExit) as raised:
+            platform.install('vaio')
+        self.assertIn('nothing was installed', str(raised.exception))
+        self.assertEqual(len(command.call_args_list), 1)
+
+    def test_run_needs_this_build_installed(self):
+        self.built(VAIO_ARTIFACTS)
+        with mock.patch.object(platform, 'run') as command, self.assertRaises(SystemExit) as raised:
+            platform.run_target('vaio', 60)
+        self.assertIn('cargo xtask install vaio', str(raised.exception))
+        command.assert_not_called()
+
+    def test_run_restarts_xp_and_says_what_to_do(self):
+        self.built(VAIO_ARTIFACTS)
+        platform.save(self.state/'vaio/installed.json', {'source': SHA})
+        said = []
+        with mock.patch.object(platform, 'run') as command, mock.patch.object(platform, 'say', said.append), \
+                mock.patch.object(platform, 'xp_answers', side_effect=[True, False, False]), \
+                mock.patch.object(platform.time, 'sleep'):
+            platform.run_target('vaio', 60)
+        self.assertEqual(command.call_args.args[0][1:4], [platform.VAIO/'xp.py', 'run', 'shutdown'])
+        self.assertTrue(any('choose Dross' in line for line in said))
+        self.assertEqual(platform.active_session('vaio')['run'], 'vaio-xp')
+
+    def test_stop_says_how_and_ends_when_xp_answers(self):
+        out = self.state/'vaio/sessions/s'
+        platform.save(self.state/'vaio/session.json', {'out': str(out), 'source': SHA, 'run': 'vaio-xp',
+                                                       'started_utc': 'now'})
+        said = []
+        with mock.patch.object(platform, 'say', said.append), mock.patch.object(platform.time, 'sleep'), \
+                mock.patch.object(platform, 'xp_answers', side_effect=[False, True, True]):
+            platform.stop('vaio')
+        self.assertTrue(any('power menu' in line for line in said))
+        self.assertTrue(any("session is over" in line for line in said))
+        self.assertIsNone(platform.active_session('vaio'))
+        self.assertTrue(json.loads((out/'result.json').read_text())['xp_answered'])
+
+
 class HallowSession(unittest.TestCase):
     SHA = '4f2c3671993368f94f1571b3e7f1a3249606af4a'
 
@@ -457,8 +540,8 @@ class VirtualMachines(unittest.TestCase):
                 self.assertTrue(runner.exists(), runner)
 
     def test_x86_and_riscv_never_run_on_the_mac(self):
-        # KVM for x86-vm, TCG for five-vm: on an x86_64 host, never under TCG on pinkerton.
-        for name in ('x86-vm', 'five-vm'):
+        # KVM for x86-vm and vaio-vm, TCG for five-vm: on an x86_64 host, never under TCG on pinkerton.
+        for name in ('x86-vm', 'five-vm', 'vaio-vm'):
             self.assertNotEqual(platform.TARGETS[name]['vm']['host'], 'pinkerton', name)
         self.assertEqual(platform.TARGETS['aarch64']['vm']['host'], 'pinkerton')
 
@@ -482,6 +565,19 @@ class VirtualMachines(unittest.TestCase):
     def test_the_cpu_browser_is_not_an_error_in_a_vm(self):
         line = 'oscar-launcher: launcher: browser has no GPU (NotFound); rendering on the CPU'
         self.assertEqual(vm_session.problems(line), [])
+
+    def test_runners_that_take_a_log_write_it_in_the_run(self):
+        run = Path('/runs/x')
+        self.assertEqual(vm_session.serial_path(run, vm_session.KINDS['vaio-vm']), run/'serial.log')
+        self.assertEqual(vm_session.serial_path(run, vm_session.KINDS['five-vm']), run/'serial.log')
+
+    def test_an_echo_that_could_not_run_is_not_the_commit(self):
+        # vaio-vm's first run: no Unix layer yet, and init names the echo it couldn't start.
+        text = VM_LOG.replace(f'unixd: busybox: DROSS_SOURCE_SHA={VM_SHA}',
+                              f'init: /bin/busybox echo DROSS_SOURCE_SHA={VM_SHA}: no Unix launch endpoint')
+        apps = VM_LOG.split('launcher: lists ')[1].split('\n')[0].split()
+        self.assertEqual(vm_session.readiness(text, VM_SHA, apps), (False, ['missing: DROSS_SOURCE_SHA='+VM_SHA]))
+        self.assertEqual(vm_session.readiness(VM_LOG.replace('\n', '\r\n'), VM_SHA, apps), (True, []))
 
     def test_another_build_is_not_ready(self):
         ready, problems = vm_session.readiness(VM_LOG, '0'*40)

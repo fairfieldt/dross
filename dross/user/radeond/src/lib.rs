@@ -1,0 +1,356 @@
+//! The arithmetic of radeond (main.rs), apart from the chip: the legacy video BIOS's tables (`bios`), the pixel
+//! PLL's dividers (`pll`), display modes and their CRTC register encodings, and where the scanned-out surface sits in
+//! video memory. Register names, offsets and fields are those of X.org's xf86-video-ati 6.14.6 (PROVENANCE.md).
+#![no_std]
+#[cfg(test)]
+extern crate std;
+
+pub mod bios;
+pub mod pll;
+
+/// What makes a table, a mode or a set of dividers unusable, for the log.
+pub type Error = &'static str;
+
+/// What XFree86 logged on a PCG-C1 with this chip: `rf=2700 rd=60 min=12000 max=35000` in 10 kHz units
+/// (vaio/HARDWARE.md, quirk 3), with xf86-video-ati's input range for a PLL block of revision 9 or less.
+#[cfg(test)]
+const VAIO: pll::Limits = pll::Limits {
+    reference: 27_000, reference_divider: 60, vco_min: 120_000, vco_max: 350_000, input_min: 400, input_max: 5_000,
+};
+
+/// Register offsets in the MMIO BAR (BAR 2), their fields, and the PLL's indexes (radeon_reg.h).
+pub mod reg {
+    pub const CLOCK_CNTL_INDEX: usize = 0x08;
+    pub const PLL_WR_EN: u8 = 1 << 7;
+    /// In CLOCK_CNTL_INDEX's second byte: which PPLL_DIV_n the pixel clock uses.
+    pub const PLL_DIV_SEL: u32 = 3 << 8;
+    pub const CLOCK_CNTL_DATA: usize = 0x0c;
+    pub const GEN_INT_CNTL: usize = 0x40;
+    pub const CRTC_GEN_CNTL: usize = 0x50;
+    pub const CRTC_DBL_SCAN_EN: u32 = 1 << 0;
+    pub const CRTC_INTERLACE_EN: u32 = 1 << 1;
+    pub const CRTC_CSYNC_EN: u32 = 1 << 4;
+    pub const CRTC_PIX_WIDTH: u32 = 0xf << 8;
+    /// CRTC_PIX_WIDTH's value for 32 bits per pixel, xRGB.
+    pub const CRTC_PIX_WIDTH_32BPP: u32 = 6 << 8;
+    pub const CRTC_CUR_EN: u32 = 1 << 16;
+    pub const CRTC_EXT_DISP_EN: u32 = 1 << 24;
+    pub const CRTC_EN: u32 = 1 << 25;
+    pub const CRTC_DISP_REQ_EN_B: u32 = 1 << 26;
+    pub const CRTC_EXT_CNTL: usize = 0x54;
+    pub const VGA_ATI_LINEAR: u32 = 1 << 3;
+    pub const XCRT_CNT_EN: u32 = 1 << 6;
+    pub const CRTC_HSYNC_DIS: u32 = 1 << 8;
+    pub const CRTC_VSYNC_DIS: u32 = 1 << 9;
+    pub const CRTC_DISPLAY_DIS: u32 = 1 << 10;
+    pub const CRTC_CRT_ON: u32 = 1 << 15;
+    pub const DAC_CNTL: usize = 0x58;
+    pub const DAC_8BIT_EN: u32 = 1 << 8;
+    pub const DAC_MASK_ALL: u32 = 0xff << 24;
+    pub const DAC_CNTL2: usize = 0x7c;
+    pub const DAC2_PALETTE_ACC_CTL: u32 = 1 << 5;
+    pub const PALETTE_INDEX: usize = 0xb0;
+    pub const PALETTE_30_DATA: usize = 0xb8;
+    pub const CONFIG_MEMSIZE: usize = 0xf8;
+    pub const CRTC_H_TOTAL_DISP: usize = 0x200;
+    pub const CRTC_H_SYNC_STRT_WID: usize = 0x204;
+    pub const CRTC_V_TOTAL_DISP: usize = 0x208;
+    pub const CRTC_V_SYNC_STRT_WID: usize = 0x20c;
+    pub const CRTC_OFFSET: usize = 0x224;
+    pub const CRTC_OFFSET_CNTL: usize = 0x228;
+    pub const CRTC_PITCH: usize = 0x22c;
+    pub const FP_CRTC_H_TOTAL_DISP: usize = 0x250;
+    pub const FP_CRTC_V_TOTAL_DISP: usize = 0x254;
+    pub const FP_HORZ_VERT_ACTIVE: usize = 0x278;
+    pub const CRTC_MORE_CNTL: usize = 0x27c;
+    pub const FP_HORZ_STRETCH: usize = 0x28c;
+    pub const HORZ_PANEL_SIZE: u32 = 0x1ff << 16;
+    pub const HORZ_STRETCH_ENABLE: u32 = 1 << 25;
+    pub const HORZ_FP_LOOP_STRETCH: u32 = 7 << 28;
+    pub const HORZ_AUTO_RATIO_INC: u32 = 1 << 31;
+    pub const FP_VERT_STRETCH: usize = 0x290;
+    pub const VERT_PANEL_SIZE: u32 = 0xfff << 12;
+    pub const VERT_STRETCH_ENABLE: u32 = 1 << 25;
+    pub const VERT_STRETCH_RESERVED: u32 = 0x7100_0000;
+    pub const VERT_AUTO_RATIO_INC: u32 = 1 << 31;
+    pub const FP_H_SYNC_STRT_WID: usize = 0x2c4;
+    pub const FP_V_SYNC_STRT_WID: usize = 0x2c8;
+    pub const LVDS_GEN_CNTL: usize = 0x2d0;
+    pub const LVDS_ON: u32 = 1 << 0;
+    pub const LVDS_SEL_CRTC2: u32 = 1 << 23;
+    pub const DISP_MERGE_CNTL: usize = 0xd60;
+    pub const DISP_RGB_OFFSET_EN: u32 = 1 << 8;
+
+    /// PLL registers, reached through CLOCK_CNTL_INDEX and CLOCK_CNTL_DATA.
+    pub const PPLL_CNTL: u8 = 0x02;
+    pub const PPLL_RESET: u32 = 1 << 0;
+    pub const PPLL_SLEEP: u32 = 1 << 1;
+    pub const PPLL_PVG: u32 = 7 << 11;
+    pub const PPLL_ATOMIC_UPDATE_EN: u32 = 1 << 16;
+    pub const PPLL_VGA_ATOMIC_UPDATE_EN: u32 = 1 << 17;
+    pub const PPLL_REF_DIV: u8 = 0x03;
+    pub const PPLL_REF_DIV_MASK: u32 = 0x3ff;
+    /// Written to start an update of the dividers; reads as set until the PLL has taken them.
+    pub const PPLL_ATOMIC_UPDATE: u32 = 1 << 15;
+    pub const PPLL_DIV_0: u8 = 0x04;
+    pub const PPLL_DIV_3: u8 = 0x07;
+    pub const PPLL_FB_DIV: u32 = 0x7ff;
+    pub const PPLL_POST_DIV: u32 = 7 << 16;
+    pub const VCLK_ECP_CNTL: u8 = 0x08;
+    pub const VCLK_SRC_SEL: u32 = 3;
+    pub const VCLK_SRC_SEL_CPUCLK: u32 = 0;
+    pub const VCLK_SRC_SEL_PPLLCLK: u32 = 3;
+    pub const HTOTAL_CNTL: u8 = 0x09;
+}
+
+/// A display mode: pixels, lines and the pixel clock in kHz. Syncs are active high unless marked negative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mode {
+    pub clock: u32,
+    pub width: u32,
+    pub h_sync_start: u32,
+    pub h_sync_end: u32,
+    pub h_total: u32,
+    pub height: u32,
+    pub v_sync_start: u32,
+    pub v_sync_end: u32,
+    pub v_total: u32,
+    pub h_sync_negative: bool,
+    pub v_sync_negative: bool,
+}
+
+impl Mode {
+    /// The refresh rate in millihertz.
+    pub fn refresh(&self) -> u64 {
+        self.clock as u64 * 1_000_000 / (self.h_total as u64 * self.v_total as u64).max(1)
+    }
+
+    /// Checks that the mode is one: syncs inside the blanking, every value one the CRTC's fields hold exactly
+    /// (horizontal values in characters of 8 pixels), and a refresh rate from 30 to 120 Hz.
+    pub fn check(&self) -> Result<(), Error> {
+        let horizontal = self.width < self.h_total && self.width <= self.h_sync_start && self.h_sync_end <= self.h_total;
+        let vertical = self.height < self.v_total && self.height <= self.v_sync_start && self.v_sync_end <= self.v_total;
+        if self.width == 0 || self.height == 0 || !horizontal || !vertical {
+            return Err("the syncs are not inside the blanking");
+        }
+        let h_sync = self.h_sync_end.saturating_sub(self.h_sync_start);
+        if self.width % 8 != 0 || self.h_total % 8 != 0 || h_sync % 8 != 0 {
+            return Err("the width, horizontal total or horizontal sync is not whole characters of 8 pixels");
+        }
+        if self.width > 4096 || self.h_total > 8192 || !(8..=0x3f * 8).contains(&h_sync) {
+            return Err("a horizontal value is outside the CRTC's fields");
+        }
+        let v_sync = self.v_sync_end.saturating_sub(self.v_sync_start);
+        if self.v_total > 0x800 || self.v_sync_start > 0x800 || !(1..=0x1f).contains(&v_sync) {
+            return Err("a vertical value is outside the CRTC's fields");
+        }
+        if !(30_000..=120_000).contains(&self.refresh()) {
+            return Err("the refresh rate is outside 30-120 Hz");
+        }
+        Ok(())
+    }
+
+    /// VESA CVT's reduced blanking (version 1) at 60 Hz, for a monitor with nothing to say about its timing: a
+    /// blanking interval of 160 pixels and at least 460 us, the clock a multiple of 250 kHz below the exact one.
+    pub fn reduced_blanking(width: u32, height: u32) -> Result<Mode, Error> {
+        const FRAME_NS: u64 = 1_000_000_000 / 60;
+        const MIN_V_BLANK_NS: u64 = 460_000;
+        if width == 0 || height == 0 || width % 8 != 0 || height > 0x800 {
+            return Err("the size is not a multiple of 8 pixels wide and at most 2048 lines");
+        }
+        // The vertical sync's width says the aspect ratio: 4:3, 16:9, 16:10, 5:4 and 15:9, any other is 10.
+        let v_sync = match (width, height) {
+            (w, h) if w * 3 == h * 4 => 4,
+            (w, h) if w * 9 == h * 16 => 5,
+            (w, h) if w * 10 == h * 16 => 6,
+            (w, h) if w * 4 == h * 5 || w * 9 == h * 15 => 7,
+            _ => 10,
+        };
+        let line_ns = (FRAME_NS - MIN_V_BLANK_NS) / height as u64;
+        // Front porch 3 lines, back porch at least 6.
+        let v_blank = (MIN_V_BLANK_NS / line_ns + 1).max(3 + v_sync + 6) as u32;
+        let (h_total, v_total) = (width + 160, height + v_blank);
+        let clock = (60 * h_total as u64 * v_total as u64 / 1000 / 250 * 250) as u32;
+        let mode = Mode {
+            clock,
+            width,
+            h_sync_start: width + 48,
+            h_sync_end: width + 80,
+            h_total,
+            height,
+            v_sync_start: height + 3,
+            v_sync_end: height + 3 + v_sync as u32,
+            v_total,
+            h_sync_negative: false,
+            v_sync_negative: true,
+        };
+        mode.check().map(|()| mode)
+    }
+}
+
+/// The four timing registers of the CRTC for a mode (CRTC_H_TOTAL_DISP, CRTC_H_SYNC_STRT_WID, CRTC_V_TOTAL_DISP and
+/// CRTC_V_SYNC_STRT_WID), which the panel's FP_ copies take too (legacy_crtc.c, RADEONInitCrtcRegisters).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timing {
+    pub h_total_disp: u32,
+    pub h_sync_strt_wid: u32,
+    pub v_total_disp: u32,
+    pub v_sync_strt_wid: u32,
+}
+
+const SYNC_POL: u32 = 1 << 23;
+
+impl Timing {
+    /// A checked mode's registers.
+    pub fn of(mode: &Mode) -> Timing {
+        Timing {
+            h_total_disp: (mode.h_total / 8 - 1) | (mode.width / 8 - 1) << 16,
+            h_sync_strt_wid: (mode.h_sync_start - 8)
+                | (mode.h_sync_end - mode.h_sync_start) / 8 << 16
+                | if mode.h_sync_negative { SYNC_POL } else { 0 },
+            v_total_disp: (mode.v_total - 1) | (mode.height - 1) << 16,
+            v_sync_strt_wid: (mode.v_sync_start - 1)
+                | (mode.v_sync_end - mode.v_sync_start) << 16
+                | if mode.v_sync_negative { SYNC_POL } else { 0 },
+        }
+    }
+
+    /// The mode these registers describe, at `clock`.
+    pub fn mode(&self, clock: u32) -> Mode {
+        let h_sync_start = (self.h_sync_strt_wid & 0x1fff) + 8;
+        let v_sync_start = (self.v_sync_strt_wid & 0x7ff) + 1;
+        Mode {
+            clock,
+            width: ((self.h_total_disp >> 16 & 0x1ff) + 1) * 8,
+            h_sync_start,
+            h_sync_end: h_sync_start + (self.h_sync_strt_wid >> 16 & 0x3f) * 8,
+            h_total: ((self.h_total_disp & 0x3ff) + 1) * 8,
+            height: (self.v_total_disp >> 16 & 0x7ff) + 1,
+            v_sync_start,
+            v_sync_end: v_sync_start + (self.v_sync_strt_wid >> 16 & 0x1f),
+            v_total: (self.v_total_disp & 0x7ff) + 1,
+            h_sync_negative: self.h_sync_strt_wid & SYNC_POL != 0,
+            v_sync_negative: self.v_sync_strt_wid & SYNC_POL != 0,
+        }
+    }
+}
+
+/// The panel scaler's registers for a mode at the panel's own size: no stretching, the panel's size in the size
+/// fields, and of the BIOS's values only the bits xf86-video-ati keeps (legacy_output.c, RADEONInitRMXRegisters).
+pub fn unscaled(horizontal: u32, vertical: u32, mode: &Mode) -> (u32, u32) {
+    use reg::*;
+    (horizontal & (HORZ_FP_LOOP_STRETCH | HORZ_AUTO_RATIO_INC) | (mode.width / 8 - 1) << 16,
+     vertical & (VERT_STRETCH_RESERVED | VERT_AUTO_RATIO_INC) | (mode.height - 1) << 12)
+}
+
+/// The panel size the scaler's registers hold while it stretches (xf86-video-ati's RADEONGetPanelInfoFromReg).
+pub fn stretched(horizontal: u32, vertical: u32) -> Option<(u32, u32)> {
+    use reg::*;
+    (horizontal & HORZ_STRETCH_ENABLE != 0 && vertical & VERT_STRETCH_ENABLE != 0).then(||
+        (((horizontal & HORZ_PANEL_SIZE) >> 16) * 8 + 8, ((vertical & VERT_PANEL_SIZE) >> 12) + 1))
+}
+
+/// Where the scanned-out surface sits in video memory, 32 bits a pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Surface {
+    /// From the start of video memory.
+    pub offset: u64,
+    /// Pixels a line, a whole number of the CRTC's 8-pixel units.
+    pub pitch: u32,
+    /// Whole pages.
+    pub bytes: u64,
+}
+
+impl Surface {
+    /// At the end of `vram` bytes, at a page that starts a line, so that the firmware's framebuffer at the start,
+    /// where the kernel's console goes on drawing, stays clear of it if no larger than the surface.
+    pub fn place(vram: u64, width: u32, height: u32) -> Result<Surface, Error> {
+        let pitch = width.div_ceil(8) * 8;
+        let line = pitch as u64 * 4;
+        let bytes = (line * height as u64).next_multiple_of(4096);
+        let (mut a, mut b) = (line, 4096);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let align = line / a * 4096;
+        let offset = vram.checked_sub(bytes).ok_or("the surface is larger than video memory")? / align * align;
+        if offset < bytes {
+            return Err("video memory has no room for the surface beside a firmware framebuffer of its size");
+        }
+        Ok(Surface { offset, pitch, bytes })
+    }
+
+    /// CRTC_PITCH: the pitch in 8-pixel units, in both of its fields as xf86-video-ati writes it.
+    pub fn pitch_register(&self) -> u32 {
+        (self.pitch / 8) | (self.pitch / 8) << 16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reduced_blanking_matches_cvt() {
+        // VESA's published CVT-RB timings: 1024x768R at 56.00 MHz, 1184 x 790; 1280x800R at 71.00 MHz, 1440 x 823.
+        let mode = Mode::reduced_blanking(1024, 768).unwrap();
+        assert_eq!((mode.clock, mode.h_total, mode.v_total, mode.v_sync_end - mode.v_sync_start), (56_000, 1184, 790, 4));
+        let mode = Mode::reduced_blanking(1280, 800).unwrap();
+        assert_eq!((mode.clock, mode.h_total, mode.v_total, mode.v_sync_end - mode.v_sync_start), (71_000, 1440, 823, 6));
+        // The VAIO's size, given as graph values where there is no panel: no standard ratio, so a 10-line sync.
+        let mode = Mode::reduced_blanking(1280, 600).unwrap();
+        assert_eq!((mode.clock, mode.h_total, mode.v_total, mode.v_sync_start, mode.v_sync_end), (53_250, 1440, 619, 603, 613));
+        assert_eq!(mode.refresh() / 1000, 59);
+        assert!(Mode::reduced_blanking(1366, 768).is_err());
+        assert!(Mode::reduced_blanking(1280, 0).is_err());
+    }
+
+    #[test]
+    fn timing_registers_hold_the_mode() {
+        let mode = Mode::reduced_blanking(1280, 600).unwrap();
+        let timing = Timing::of(&mode);
+        // (1440 / 8 - 1) | (1280 / 8 - 1) << 16, the sync from pixel 1328 (written less 8) for 4 characters, and so on.
+        assert_eq!(timing, Timing { h_total_disp: 0x009f_00b3, h_sync_strt_wid: 0x0004_0528, v_total_disp: 0x0257_026a,
+                                    v_sync_strt_wid: 0x008a_025a });
+        assert_eq!(timing.mode(mode.clock), mode);
+    }
+
+    #[test]
+    fn checks_refuse_impossible_modes() {
+        let good = Mode::reduced_blanking(1024, 768).unwrap();
+        assert!(good.check().is_ok());
+        for bad in [Mode { h_sync_start: 1000, ..good }, Mode { v_sync_end: 800, ..good }, Mode { width: 1020, ..good },
+                    Mode { clock: 20_000, ..good }, Mode { v_total: 3000, ..good },
+                    Mode { h_sync_end: good.h_sync_start, ..good }] {
+            assert!(bad.check().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn scaler_registers() {
+        use reg::*;
+        let mode = Mode::reduced_blanking(1280, 600).unwrap();
+        // The BIOS stretching 800x600 onto the panel: size fields 1280 / 8 - 1 and 600 - 1, both enabled.
+        let (horizontal, vertical) = (HORZ_AUTO_RATIO_INC | HORZ_STRETCH_ENABLE | 159 << 16 | 0xa00,
+                                      VERT_STRETCH_ENABLE | 599 << 12 | 0x3ff);
+        assert_eq!(stretched(horizontal, vertical), Some((1280, 600)));
+        assert_eq!(stretched(horizontal & !HORZ_STRETCH_ENABLE, vertical), None);
+        assert_eq!(unscaled(horizontal, vertical | 0x7100_0000, &mode),
+                   (HORZ_AUTO_RATIO_INC | 159 << 16, 0x7100_0000 | 599 << 12));
+    }
+
+    #[test]
+    fn surface_sits_at_the_end_of_video_memory() {
+        // 1280 pixels of 4 bytes are 5120 a line; lines and pages meet every 20480 bytes.
+        let surface = Surface::place(8 << 20, 1280, 600).unwrap();
+        assert_eq!(surface, Surface { offset: 259 * 20480, pitch: 1280, bytes: 3_072_000 });
+        assert_eq!(surface.pitch_register(), 160 | 160 << 16);
+        assert!(surface.offset % 5120 == 0 && surface.offset % 4096 == 0 && surface.offset + surface.bytes <= 8 << 20);
+        // QEMU's RV100 has 16 MiB; the VBE offset it derives is a whole number of lines.
+        assert_eq!(Surface::place(16 << 20, 1280, 600).unwrap().offset, 669 * 20480);
+        // A width that isn't a multiple of 8 gets a pitch that is.
+        assert_eq!(Surface::place(8 << 20, 1020, 600).unwrap().pitch, 1024);
+        assert!(Surface::place(4 << 20, 1280, 600).is_err());
+        assert!(Surface::place(2 << 20, 1280, 600).is_err());
+    }
+}

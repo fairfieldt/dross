@@ -1396,7 +1396,11 @@ fn key_name(k: u8, mods: u8) -> String {
 }
 
 pub fn run(boot: Handle) -> i32 {
-    let b = Bootstrap::read(boot).expect("bootstrap");
+    run_bootstrap(Bootstrap::read(boot).expect("bootstrap"))
+}
+
+/// `run`, with the bootstrap already read (`crate::entry` reads it to choose the engine).
+pub fn run_bootstrap(b: Bootstrap) -> i32 {
     let pci = Pci::new(b.handle("pci").expect("pci"));
     let bdf = if b.value("controller").is_some() {
         let bdf = u16::try_from(b.value_u64("controller").expect("controller must be a PCI BDF number")).expect("PCI BDF range");

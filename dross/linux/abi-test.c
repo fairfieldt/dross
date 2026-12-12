@@ -1,4 +1,4 @@
-/* Build and run against each target's own Linux/musl headers. */
+/* Build and run against each target's own Linux/musl headers: the 64-bit ABIs' and i386's. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -26,6 +26,22 @@
 #include <termios.h>
 #include <unistd.h>
 #define AT(t,m,n) _Static_assert(offsetof(t,m)==(n),#t "." #m)
+#if defined(__i386__)
+/* ILP32 with 64-bit file offsets, inode numbers and times: the kernel's stat64 with musl's times after it, statfs64,
+   and flock64 with the fcntl commands that take it. Sockets have no padding around their 32-bit lengths. */
+_Static_assert(sizeof(long)==4,"ILP32");
+_Static_assert(sizeof(struct stat)==144 && sizeof(((struct stat*)0)->st_nlink)==4 && sizeof(((struct stat*)0)->st_blksize)==4,"i386 stat");
+AT(struct stat,st_dev,0);AT(struct stat,st_mode,16);AT(struct stat,st_nlink,20);AT(struct stat,st_uid,24);AT(struct stat,st_gid,28);AT(struct stat,st_rdev,32);
+AT(struct stat,st_size,44);AT(struct stat,st_blksize,52);AT(struct stat,st_blocks,56);AT(struct stat,st_ino,88);
+AT(struct stat,st_atim,96);AT(struct stat,st_mtim,112);AT(struct stat,st_ctim,128);
+_Static_assert(sizeof(struct epoll_event)==12,"i386 epoll");AT(struct epoll_event,data,4);
+_Static_assert(sizeof(struct statfs)==84,"statfs");AT(struct statfs,f_fsid,48);AT(struct statfs,f_namelen,56);AT(struct statfs,f_flags,64);
+_Static_assert(sizeof(struct msghdr)==28,"msghdr");AT(struct msghdr,msg_name,0);AT(struct msghdr,msg_namelen,4);AT(struct msghdr,msg_iov,8);
+AT(struct msghdr,msg_iovlen,12);AT(struct msghdr,msg_control,16);AT(struct msghdr,msg_controllen,20);AT(struct msghdr,msg_flags,24);
+_Static_assert(sizeof(struct cmsghdr)==12 && CMSG_LEN(4)==16 && CMSG_SPACE(4)==16,"cmsg");AT(struct cmsghdr,cmsg_len,0);AT(struct cmsghdr,cmsg_level,4);AT(struct cmsghdr,cmsg_type,8);
+_Static_assert(sizeof(struct flock)==24,"flock");AT(struct flock,l_start,4);AT(struct flock,l_len,12);AT(struct flock,l_pid,20);
+_Static_assert(F_GETLK==12 && F_SETLK==13 && F_SETLKW==14 && F_OFD_GETLK==36,"fcntl");
+#else
 _Static_assert(sizeof(long)==8,"LP64");
 #if (defined(__riscv) && __riscv_xlen == 64) || defined(__aarch64__)
 _Static_assert(sizeof(struct stat)==128 && sizeof(((struct stat*)0)->st_nlink)==4 && sizeof(((struct stat*)0)->st_blksize)==4,"generic stat");
@@ -40,16 +56,17 @@ _Static_assert(sizeof(struct epoll_event)==12,"packed x86 epoll");AT(struct epol
 #endif
 AT(struct stat,st_dev,0);AT(struct stat,st_ino,8);AT(struct stat,st_size,48);AT(struct stat,st_blksize,56);AT(struct stat,st_blocks,64);
 AT(struct stat,st_atim,72);AT(struct stat,st_mtim,88);AT(struct stat,st_ctim,104);
-_Static_assert(sizeof(struct statx)==256,"statx");AT(struct statx,stx_mode,28);AT(struct statx,stx_ino,32);AT(struct statx,stx_size,40);
 _Static_assert(sizeof(struct statfs)==120,"statfs");AT(struct statfs,f_fsid,56);AT(struct statfs,f_namelen,64);AT(struct statfs,f_flags,80);
-AT(struct dirent,d_ino,0);AT(struct dirent,d_off,8);AT(struct dirent,d_reclen,16);AT(struct dirent,d_type,18);AT(struct dirent,d_name,19);
 _Static_assert(sizeof(struct msghdr)==56,"msghdr");AT(struct msghdr,msg_name,0);AT(struct msghdr,msg_namelen,8);AT(struct msghdr,msg_iov,16);
 AT(struct msghdr,msg_iovlen,24);AT(struct msghdr,msg_control,32);AT(struct msghdr,msg_controllen,40);AT(struct msghdr,msg_flags,48);
 _Static_assert(sizeof(struct cmsghdr)==16 && CMSG_LEN(4)==20 && CMSG_SPACE(4)==24,"cmsg");AT(struct cmsghdr,cmsg_len,0);AT(struct cmsghdr,cmsg_level,8);AT(struct cmsghdr,cmsg_type,12);
-_Static_assert(sizeof(struct sockaddr_in)==16 && sizeof(struct sockaddr_in6)==28 && sizeof(struct sockaddr_un)==110,"sockaddr");
-AT(struct sockaddr_in,sin_addr,4);AT(struct sockaddr_in6,sin6_addr,8);AT(struct sockaddr_in6,sin6_scope_id,24);AT(struct sockaddr_un,sun_path,2);
 _Static_assert(sizeof(struct flock)==32,"flock");AT(struct flock,l_start,8);AT(struct flock,l_len,16);AT(struct flock,l_pid,24);
 _Static_assert(F_GETLK==5 && F_SETLK==6 && F_SETLKW==7 && F_OFD_GETLK==36,"fcntl");
+#endif
+_Static_assert(sizeof(struct statx)==256,"statx");AT(struct statx,stx_mode,28);AT(struct statx,stx_ino,32);AT(struct statx,stx_size,40);
+AT(struct dirent,d_ino,0);AT(struct dirent,d_off,8);AT(struct dirent,d_reclen,16);AT(struct dirent,d_type,18);AT(struct dirent,d_name,19);
+_Static_assert(sizeof(struct sockaddr_in)==16 && sizeof(struct sockaddr_in6)==28 && sizeof(struct sockaddr_un)==110,"sockaddr");
+AT(struct sockaddr_in,sin_addr,4);AT(struct sockaddr_in6,sin6_addr,8);AT(struct sockaddr_in6,sin6_scope_id,24);AT(struct sockaddr_un,sun_path,2);
 #ifdef __aarch64__
 _Static_assert(O_CLOEXEC==0x80000 && O_NONBLOCK==0x800 && O_NOFOLLOW==0x8000 && O_DIRECTORY==0x4000,"open flags");
 #else
@@ -69,8 +86,13 @@ static int files(void){
  struct {struct stat st;unsigned char guard[16];} box;memset(&box,0xa5,sizeof box);
  CHECK("fstat size fields boundary",fstat(fd,&box.st)==0 && filled(box.guard,16,0xa5) && box.st.st_size==5 && (box.st.st_mode&0777)==0640 && box.st.st_nlink==1 && box.st.st_blksize==4096 && box.st.st_uid==getuid());
  memset(&box,0xa5,sizeof box);
-#ifdef SYS_newfstatat
+#ifdef __i386__
+ /* The kernel's stat64 isn't musl's stat here: i386-test.c checks the raw call. */
+ long stat_result=fstatat(AT_FDCWD,path,&box.st,0);
+#elif defined(SYS_newfstatat)
  long stat_result=syscall(SYS_newfstatat,AT_FDCWD,path,&box.st,0);
+#elif defined(SYS_fstatat64)
+ long stat_result=syscall(SYS_fstatat64,AT_FDCWD,path,&box.st,0);
 #else
  long stat_result=syscall(SYS_fstatat,AT_FDCWD,path,&box.st,0);
 #endif
@@ -78,7 +100,7 @@ static int files(void){
  struct stat st;CHECK("fstatat inode",fstatat(AT_FDCWD,path,&st,0)==0 && st.st_ino==box.st.st_ino && st.st_dev==box.st.st_dev);
  struct {struct statx st;unsigned char guard[16];} ext;memset(&ext,0xa5,sizeof ext);
  int sx=statx(AT_FDCWD,path,0,STATX_BASIC_STATS,&ext.st);
- CHECK("statx agrees with path stat",sx==0 && filled(ext.guard,16,0xa5) && ext.st.stx_mask==STATX_BASIC_STATS && ext.st.stx_mode==st.st_mode && ext.st.stx_uid==st.st_uid && ext.st.stx_gid==st.st_gid && ext.st.stx_nlink==st.st_nlink && ext.st.stx_ino==st.st_ino && ext.st.stx_size==(uint64_t)st.st_size && ext.st.stx_blksize==(unsigned)st.st_blksize && ext.st.stx_mtime.tv_sec==st.st_mtim.tv_sec && ext.st.stx_mtime.tv_nsec==st.st_mtim.tv_nsec);
+ CHECK("statx agrees with path stat",sx==0 && filled(ext.guard,16,0xa5) && ext.st.stx_mask==STATX_BASIC_STATS && ext.st.stx_mode==st.st_mode && ext.st.stx_uid==st.st_uid && ext.st.stx_gid==st.st_gid && ext.st.stx_nlink==st.st_nlink && ext.st.stx_ino==st.st_ino && ext.st.stx_size==(uint64_t)st.st_size && ext.st.stx_blksize==(unsigned)st.st_blksize && ext.st.stx_mtime.tv_sec==st.st_mtim.tv_sec && ext.st.stx_mtime.tv_nsec==(uint32_t)st.st_mtim.tv_nsec);
  memset(&ext,0xa5,sizeof ext);sx=statx(fd,"",AT_EMPTY_PATH,STATX_BASIC_STATS,&ext.st);
  CHECK("statx descriptor metadata and boundary",sx==0 && filled(ext.guard,16,0xa5) && ext.st.stx_ino==st.st_ino && ext.st.stx_mode==st.st_mode && ext.st.stx_size==(uint64_t)st.st_size);
 
@@ -122,6 +144,9 @@ int main(void){setbuf(stdout,0);int fd=files();epoll_checks();if(fd>=0)rights(fd
  CHECK("symlink",symlink(target,"/tmp/linux-abi-link")==0);errno=0;CHECK("O_NOFOLLOW refuses a symlink",open("/tmp/linux-abi-link",O_RDONLY|O_NOFOLLOW)==-1 && errno==ELOOP);
  int getfl=open(target,O_RDONLY|O_NOFOLLOW);CHECK("F_GETFL reports this ABI's flags",getfl>=0 && (fcntl(getfl,F_GETFL)&O_NOFOLLOW));if(getfl>=0)close(getfl);
  CHECK("renameat",renameat(AT_FDCWD,target,AT_FDCWD,"/tmp/linux-abi-renamed")==0 && access("/tmp/linux-abi-renamed",F_OK)==0);unlink("/tmp/linux-abi-link");unlink("/tmp/linux-abi-renamed");
+#elif defined(__i386__)
+ /* Linux names the CPU's family there: i586 on a Pentium, i686 on what came after. */
+ CHECK("uname machine",ok && strlen(uts.machine)==4 && uts.machine[0]=='i' && !strcmp(uts.machine+2,"86"));
 #else
  CHECK("uname machine",ok && !strcmp(uts.machine,"x86_64"));
 #endif

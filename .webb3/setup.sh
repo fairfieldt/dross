@@ -66,7 +66,7 @@ if ! command -v rustup >/dev/null; then
 fi
 rustup toolchain install --profile minimal "$RUST_STABLE" \
     --component rust-src,llvm-tools,rustfmt,clippy \
-    --target x86_64-unknown-none,x86_64-unknown-uefi,x86_64-unknown-linux-musl,aarch64-unknown-none,aarch64-unknown-none-softfloat,aarch64-unknown-linux-musl,riscv64gc-unknown-none-elf,riscv64gc-unknown-linux-musl
+    --target x86_64-unknown-none,x86_64-unknown-uefi,x86_64-unknown-linux-musl,aarch64-unknown-none,aarch64-unknown-none-softfloat,aarch64-unknown-linux-musl,riscv64gc-unknown-none-elf,riscv64gc-unknown-linux-musl,i586-unknown-linux-musl
 rustup default "$RUST_STABLE"
 rustup toolchain install --profile minimal "$RUST_NIGHTLY" \
     --target x86_64-unknown-none,aarch64-unknown-none,aarch64-unknown-none-softfloat,riscv64gc-unknown-none-elf,riscv64gc-unknown-linux-musl

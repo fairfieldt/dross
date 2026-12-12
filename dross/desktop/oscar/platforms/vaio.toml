@@ -1,0 +1,62 @@
+# vaio: the Sony VAIO PCG-C1MSX (Transmeta TM5800, 32-bit x86 with Pentium instructions only, 112 MB visible, ATI
+# Mobility Radeon M6, 1280x600 panel), booted by GRUB from Windows XP's boot menu (i586/build-graph.py --platform vaio;
+# vaio/xp.py install; vaio/HARDWARE.md). What this platform adds to the one desktop graph
+# (desktop/tools/desktop_graph.py): only devices and their services. vaio-vm.toml is the same graph in QEMU.
+#
+# pcid has no line: init starts it as the PCI root whenever the image carries it, on the configuration ports, and gives
+# each driver line its connection to it. The machine has no IOMMU: a driver doing DMA holds `resource/dma-physical` and
+# resets its device before it enables DMA (ARCHITECTURE.md 2.6). GRUB sets the panel's mode through the video BIOS
+# (i586/grub.py) and the session draws on that framebuffer until a Radeon driver serves a scanout.
+#
+# Memory: 112 MB, everything included (vaio/HARDWARE.md). The boot bundle stays in RAM for the whole session, and a
+# program that starts is copied again into memory of its own, so the bundle carries only the system, the session and
+# the launcher; the apps (5 to 8 MB each) and the file chooser are on the data disk (catalog.toml's [platforms.vaio]
+# `disk`), read only when they start. i586/build-graph.py refuses a bundle over its share (BUNDLE_BUDGET, 24 MiB).
+# Measured on vaio-vm at 112 MB under KVM with memory-check between the graph's stages (59683f057; the logs are in
+# results/vaio-c1msx-target-mem-20261212 of the port's worktree). Of the 110 MiB the kernel manages:
+#   kernel, its 4 MiB heap and the 22.4 MiB bundle    29 MiB   (its "boot ok" line: 81 MiB free)
+#   init, pcid, serviced                              13
+#   powerd                                            <1
+#   fsd, with no disk to mount                         4
+#   resource service and settings service             8
+#   session and window server at 800x600              8
+#   launcher                                           9
+#   tray                                               9
+#   left for apps                                     30       (the session's "vitals" line)
+# One app at a time: Notepad opened its window and left about 1 MiB (measured with its program in the bundle too);
+# Scrawl and Six, measured the same way, got no memory for their canvases and exited. TO FILL (IDE and disk-in-a-file
+# lanes): fsd's writable mount takes up to 44 MiB more (its 32 MiB write queue, 4 MiB of block cache and its read cache
+# 8 MiB at a time, user/fsd/README.md), more than is left, so the data disk needs fsd sized for this machine or less of
+# the desktop resident.
+arch = "i586"
+# Made on its first connection, on its own disk: no private key goes into the image.
+ssh-hostkey = "device:/disk/.ssh"
+# The network is a USB Ethernet adapter in a body port (the RTL8139's jack is on the port replicator, which ours lacks),
+# not always plugged in: the boot doesn't wait for a link.
+network-optional = true
+
+[base]
+channels = ["channel seat", "channel ethernet", "channel disk", "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready"]
+drivers = [
+    # powerd ends the session from the launcher's Restart and Shut Down and from a shell's reboot and poweroff, as on every
+    # platform; with no platform owner the kernel restarts or powers off (`@resource/system=system-reset`: ACPI's reset
+    # register and S5, i586/README.md). init's bounded drain before it finishes the disks and stops the `%end-stop`
+    # services. A session end that doesn't finish in 60 s restarts anyway.
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl",
+    "require powerready 5000 7265616479",
+    # TO FILL (IDE lane): atad on the ALi M5229 (PIO), a `service` line serving the Toshiba drive's blocks on ISA lines 14
+    # and 15, asking pcid only for the bus-master BAR (i586/README.md, PCI). XP's NTFS stays as it is.
+    # TO FILL (disk-in-a-file lane): the data disk is a file on C: (an ext4 image XP's installer made), served as `disk`
+    # by a `service` line over atad's blocks; fsd mounts it as /disk. Until then fsd has no disk and the boot waits
+    # 60 s for it (desktop_graph.READY), then goes on without the user's files and the apps kept there.
+    # TO FILL (PS/2 lane): i8042d, a `service` line writing `@seat=seat` for the keyboard and the stick (the seat then
+    # has two writers with the OHCI line: `channel seat 2`).
+    # TO FILL (USB lane): usbd on the two ALi M5237 OHCI controllers (00:0f.0, 00:14.0), `service usbd @seat=seat
+    # @ethernet=ethernet @resource/dma-physical=resource/dma-physical`, with the AX88179 adapter as `ethernet`.
+    # TO FILL (video lane): the Radeon M6, once it has a driver of its own (a scanout and the panel's backlight).
+    # TO FILL (audio lane): the ALi M5451, `service audiod`, with `channel audio`.
+]
+# TO FILL (network lane): netd is native unix-netd (netstack3), which has no i586 build yet (netstack3/build-netd.py).
+netd = "%dhcp=1 %hostname={hostname}"
+launcher = "@powermenu=power-menu"
+end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]

@@ -2,6 +2,7 @@
 pub mod account;
 pub mod control;
 pub mod cpu;
+pub mod elf;
 pub mod events;
 pub mod interrupts;
 pub mod ipc;

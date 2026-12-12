@@ -30,6 +30,8 @@ HERE = Path(__file__).resolve()
 
 # What each kind of machine runs: its runner (relative to dross/), the build's files it needs (relative to the build
 # directory; they land in RUN/image), its catalog platform, how a session is ended, and how long a boot may take.
+# `log`: the runner writes the serial log to RUN/serial.log and boots RUN/image's own disk (--log, --hold, --keep-disk);
+# other runners make a run directory of their own (RUN_DIRECTORY in their output).
 KINDS = {
     'x86-vm': {'runner': 'desktop/tools/run-x86-vm.py', 'catalog': 'x86-vm', 'end': 'ssh', 'ready_seconds': 300,
                'files': ['DROSS.EFI', 'esp.img', 'data.img', 'init.conf', 'manifest.json']},
@@ -37,7 +39,10 @@ KINDS = {
                 'files': ['image/kernel.Image', 'image/desktop.bundle', 'image/data.img', 'image/manifest.json']},
     # TCG: boots take minutes, and QEMU runs at low priority beside the host's other work.
     'five-vm': {'runner': 'rv64/run-graph.py', 'catalog': 'five', 'end': 'type', 'ready_seconds': 1800,
-                'files': ['kernel.Image', 'desktop.bundle', 'data.img', 'manifest.json'], 'nice': 10},
+                'files': ['kernel.Image', 'desktop.bundle', 'data.img', 'manifest.json'], 'nice': 10, 'log': True},
+    # The VAIO PCG-C1MSX's graph on QEMU's pc machine under KVM. No network card a driver here reaches: the end is typed.
+    'vaio-vm': {'runner': 'i586/run-vm.py', 'catalog': 'vaio', 'end': 'type', 'ready_seconds': 300,
+                'files': ['disk.img', 'init.conf', 'manifest.json'], 'log': True},
 }
 # What a finished session keeps of RUN/image (its copy of the build and the runner's files): the records.
 KEEP_SUFFIXES = {'.log', '.json', '.conf'}
@@ -120,7 +125,11 @@ def readiness(text, source, catalog_apps=None):
     """(ready, problems) for a serial log: ready once the build's commit, the launcher's list (exactly the catalog's
     apps, when given) and the terminal's start are there and nothing failed."""
     found = problems(text)
-    missing = [m for m in [f'DROSS_SOURCE_SHA={source}', 'launcher: lists ', *READY] if m not in text]
+    missing = [m for m in ['launcher: lists ', *READY] if m not in text]
+    # The commit as BusyBox's echo prints it: the line ends there. init's report of an echo that couldn't run names
+    # it too, with the reason after it.
+    if not re.search(f'DROSS_SOURCE_SHA={re.escape(source)}\\s*$', text, re.MULTILINE):
+        missing.insert(0, f'DROSS_SOURCE_SHA={source}')
     lists = LISTS.findall(text)
     if catalog_apps is not None and lists and lists[-1].split() != catalog_apps:
         found.append(f'failed: the launcher listed {lists[-1]}; the catalog has {" ".join(catalog_apps)}')
@@ -153,7 +162,7 @@ def serve(run):
     runner = Path(config['runner'])
     command = [sys.executable, runner, image, '--vnc', f'127.0.0.1:{vnc_port-5900}', '--qmp', qmp_socket]
     ssh_port = None
-    if config['kind'] == 'five-vm':
+    if kind.get('log'):
         command += ['--log', run/'serial.log', '--hold', '--keep-disk']
     else:
         ssh_port = free_port()
@@ -179,11 +188,7 @@ def serve(run):
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
     def serial():
-        if config['kind'] == 'five-vm':
-            path = run/'serial.log'
-        else:
-            found = re.findall(r'RUN_DIRECTORY=(\S+)', (run/'runner.log').read_text(errors='replace'))
-            path = Path(found[-1])/'serial.log' if found else None
+        path = serial_path(run, kind)
         return path.read_text(errors='replace') if path and path.exists() else ''
 
     password_set = False
@@ -290,14 +295,18 @@ def request_end(run, kind, vm, config):
         return f'no end request: {error}'
 
 
+def serial_path(run, kind):
+    """Where a session's serial log is: RUN's own, or in the run directory the runner made."""
+    if kind.get('log'):
+        return run/'serial.log'
+    found = re.findall(r'RUN_DIRECTORY=(\S+)', (run/'runner.log').read_text(errors='replace'))
+    return Path(found[-1])/'serial.log' if found else None
+
+
 def wait_for(run, pattern, seconds, config):
     end = time.monotonic()+seconds
     while time.monotonic() < end:
-        if config['kind'] == 'five-vm':
-            path = run/'serial.log'
-        else:
-            found = re.findall(r'RUN_DIRECTORY=(\S+)', (run/'runner.log').read_text(errors='replace'))
-            path = Path(found[-1])/'serial.log' if found else None
+        path = serial_path(run, KINDS[config['kind']])
         if path and path.exists() and pattern.search(path.read_text(errors='replace')):
             return True
         time.sleep(1)

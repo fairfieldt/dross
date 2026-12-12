@@ -1847,8 +1847,8 @@ fn handle_as(req: &[u8], readonly: bool, mapped: &mut [Mapped], unix: bool) -> R
         }
         5 => {
             let length = u32at(12)? as usize;
-            let p = path(req.get(16..16 + length).ok_or(-22)?)?;
-            let data = req.get(16 + length..).ok_or(-22)?;
+            let (p, data) = req.get(16..).and_then(|rest| rest.split_at_checked(length)).ok_or(-22)?;
+            let p = path(p)?;
             let mut n = 0;
             let offset = if u64at(4)? == u64::MAX {
                 stat(&p)?.size
@@ -1867,14 +1867,15 @@ fn handle_as(req: &[u8], readonly: bool, mapped: &mut [Mapped], unix: bool) -> R
         }
         7 => {
             let length = u32at(8)? as usize;
-            let a = path(req.get(12..12 + length).ok_or(-22)?)?;
-            let b = path(req.get(12 + length..).ok_or(-22)?)?;
+            let (a, b) = req.get(12..).and_then(|rest| rest.split_at_checked(length)).ok_or(-22)?;
+            let (a, b) = (path(a)?, path(b)?);
             check(unsafe { lwext4::oscar_rename(a.as_ptr(), b.as_ptr(), u32at(4)? as i32) })?;
         }
         8 => {
             let length = u32at(4)? as usize;
-            let p = path(req.get(8..8 + length).ok_or(-22)?)?;
-            let target = CString::new(req.get(8 + length..).ok_or(-22)?).map_err(|_| -22)?;
+            let (p, target) = req.get(8..).and_then(|rest| rest.split_at_checked(length)).ok_or(-22)?;
+            let p = path(p)?;
+            let target = CString::new(target).map_err(|_| -22)?;
             check(unsafe { lwext4::oscar_symlink(p.as_ptr(), target.as_ptr()) })?;
         }
         9 => sync_all(mapped)?,
@@ -1926,8 +1927,8 @@ fn handle_as(req: &[u8], readonly: bool, mapped: &mut [Mapped], unix: bool) -> R
         }
         16 => {
             let length = u32at(4)? as usize;
-            let a = path(req.get(8..8 + length).ok_or(-22)?)?;
-            let b = path(req.get(8 + length..).ok_or(-22)?)?;
+            let (a, b) = req.get(8..).and_then(|rest| rest.split_at_checked(length)).ok_or(-22)?;
+            let (a, b) = (path(a)?, path(b)?);
             check(unsafe { lwext4::oscar_link(a.as_ptr(), b.as_ptr()) })?;
         }
         _ => return Err(-22),

@@ -265,6 +265,11 @@ fn a_language_server_that_makes_no_sense_cant_hurt() {
     let mut last = vec![b'x'];
     last.extend(diagnostics("file:///after"));
     assert_eq!(client.feed(&last).0.len(), 1);
+    // So is one longer than a 32-bit address reaches: what follows its head is its body, not a message.
+    let mut client = lsp::Client::new();
+    let mut bytes = b"Content-Length: 4294967296\r\n\r\n".to_vec();
+    bytes.extend(diagnostics("file:///inside"));
+    assert!(client.feed(&bytes).0.is_empty());
     // Junk among the messages costs only itself.
     let mut client = lsp::Client::new();
     let mut bytes = diagnostics("file:///one");

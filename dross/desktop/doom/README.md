@@ -40,7 +40,8 @@ Build:
 
     ./build-musl.sh
 
-This creates `../target/x86_64-unknown-linux-musl/release/oscar-doom` and fetches
+This creates `../target/x86_64-unknown-linux-musl/release/oscar-doom` (`DROSS_LINUX_ARCH` picks another
+architecture: `riscv64`, `aarch64` or `i586`, as the catalog's recipe sets it) and fetches
 Freedoom 0.13.0 into ignored `../target/freedoom/`. The archive is checked against
 the upstream SHA-256. Copyright/redistribution notices are kept alongside the WAD.
 The DoomGeneric revision and engine license are in PROVENANCE.md. No proprietary

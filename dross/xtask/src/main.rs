@@ -26,6 +26,10 @@ const USAGE: &str = "usage: cargo xtask build|install|run|stop|status TARGET   (
            rv64/build-graph.py --platform five. --quake-data DIR (pak0.pak); ARGS go to rv64/build-graph.py
   five-vm  Five's desktop graph on QEMU virt (rv64/build-graph.py --platform five-vm): kernel.Image, desktop.bundle and
            data.img, for rv64/run-graph.py (TCG on an x86_64 host, never the Mac). --quake-data DIR
+  vaio     Sony VAIO PCG-C1MSX desktop (32-bit x86, a Pentium's instructions, 112 MB), the one desktop graph: kernel
+           (Multiboot), desktop.bundle and data.img from i586/build-graph.py --platform vaio, for vaio/xp.py install
+  vaio-vm  The VAIO's graph on QEMU's pc machine (i586/build-graph.py --platform vaio-vm): also disk.img, which a BIOS
+           boots (GRUB), for i586/run-vm.py (KVM on an x86_64 Linux host, never the Mac)
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS; builds its Mesa once per tree
            (MESA names another)
   phone    OnePlus 6 or 6T touch shell, DIR/image/dross-BOARD.img: phone/shell_image.py with ARGS (--stock DTB
@@ -274,6 +278,8 @@ fn run(args: &[String]) -> Result<()> {
         "deck" => deck(&mut b)?,
         "five" => five(&mut b, "five")?,
         "five-vm" => five(&mut b, "five-vm")?,
+        "vaio" => vaio(&mut b, "vaio")?,
+        "vaio-vm" => vaio(&mut b, "vaio-vm")?,
         "aarch64" => aarch64(&mut b)?,
         "x86-vm" => x86_vm(&mut b)?,
         "hallow" => hallow(&mut b)?,
@@ -287,8 +293,12 @@ fn run(args: &[String]) -> Result<()> {
     // Every desktop carries the one app catalog's apps (desktop/oscar/catalog.toml), no more and no fewer, except
     // where the catalog records why.
     if desktop_image(&b.o) {
-        // five-vm is Five's graph on QEMU virt and carries Five's catalog (rv64/build-graph.py).
-        let platform = if b.o.platform == "five-vm" { "five".to_string() } else { b.o.platform.clone() };
+        // five-vm is Five's graph on QEMU virt and carries Five's catalog (rv64/build-graph.py); vaio-vm the VAIO's.
+        let platform = match b.o.platform.as_str() {
+            "five-vm" => "five".to_string(),
+            "vaio-vm" => "vaio".to_string(),
+            other => other.to_string(),
+        };
         b.run("python3", &["desktop/tools/app_catalog.py", "check", &platform, &out], &[])?;
     }
     let mut files = BTreeMap::new();
@@ -308,7 +318,7 @@ fn desktop_image(o: &Options) -> bool {
     let checks = ["--check", "--bench", "--s3-cycles"];
     match o.platform.as_str() {
         "indite" | "deck" => !o.rest.iter().any(|a| checks.contains(&a.as_str())),
-        "five" | "five-vm" | "aarch64" | "hallow" | "phone" | "x86-vm" => true,
+        "five" | "five-vm" | "aarch64" | "hallow" | "phone" | "x86-vm" | "vaio" | "vaio-vm" => true,
         _ => false,
     }
 }
@@ -411,6 +421,34 @@ fn five(b: &mut Build, platform: &str) -> Result<(Value, Vec<PathBuf>)> {
         fs::copy(graph.join(name), b.o.out.join(name)).map_err(|e| format!("{name}: {e}"))?;
     }
     Ok((json!(if platform == "five-vm" { "five-vm" } else { "five-boot" }), artifacts))
+}
+
+/// The Sony VAIO PCG-C1MSX's desktop graph (`vaio`), or its QEMU pc twin (`vaio-vm`, which also gets the disk a BIOS
+/// boots). i586/build-graph.py builds every program for i586 and refuses one with an instruction a Pentium lacks.
+fn vaio(b: &mut Build, platform: &str) -> Result<(Value, Vec<PathBuf>)> {
+    if b.o.test {
+        return Err("--test is gone: the VAIO has one desktop, the graph's".into());
+    }
+    let graph = b.o.out.join("graph");
+    let (source, graph_dir) = (b.o.source.clone(), graph.display().to_string());
+    let mut args = vec!["i586/build-graph.py".to_string(), "--platform".into(), platform.into(), "--out".into(), graph_dir,
+                        "--source-sha".into(), source.clone()];
+    args.extend(b.o.rest.iter().cloned());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    b.run("python3", &args, &[("DROSS_SOURCE_SHA", source.as_str())])?;
+    let disk: &[&str] = if platform == "vaio-vm" { &["disk.img"] } else { &[] };
+    // GRUB's loader for XP's boot menu, once i586/grub.py makes it (the video lane): `install` needs both.
+    let loader: Vec<&str> = ["g2ldr", "g2ldr.mbr"].into_iter().filter(|name| graph.join(name).exists()).collect();
+    let mut artifacts = Vec::new();
+    for name in ["kernel", "desktop.bundle", "data.img"].iter().chain(disk).chain(loader.iter()) {
+        let dest = b.o.out.join(name);
+        fs::copy(graph.join(name), &dest).map_err(|e| format!("{name}: {e}"))?;
+        artifacts.push(dest);
+    }
+    for name in ["init.conf", "apps.conf", "manifest.json"] {
+        fs::copy(graph.join(name), b.o.out.join(name)).map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok((json!(platform), artifacts))
 }
 
 /// Every image carries the browser (desktop/tools/browser_input.py): --browser ELF, by default where

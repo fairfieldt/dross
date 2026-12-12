@@ -311,6 +311,7 @@ pub enum Operation {
     Fchmodat2 = 452,
     RiscvFlushIcache = 65536,
 }
+#[cfg(not(target_arch = "x86"))]
 pub fn decode(number: u64, arguments: [u64; 6]) -> Option<(u64, [u64; 6])> {
     #[cfg(target_arch = "x86_64")]
     {
@@ -669,6 +670,17 @@ pub fn riscv64(number: u64, mut arguments: [u64; 6]) -> Option<(u64, [u64; 6])> 
 }
 pub fn restartable(operation: u64) -> bool {
     matches!(operation, 0 | 1 | 19 | 20 | 43 | 61 | 288)
+}
+/// Whether the program's call `number` starts again when a handler with SA_RESTART interrupted it.
+pub fn restarts(number: u64, arguments: [u64; 6]) -> bool {
+    #[cfg(target_arch = "x86")]
+    {
+        super::i386::restarts(number, arguments)
+    }
+    #[cfg(not(target_arch = "x86"))]
+    {
+        decode(number, arguments).is_some_and(|(operation, _)| restartable(operation))
+    }
 }
 #[cfg(test)]
 mod tests {

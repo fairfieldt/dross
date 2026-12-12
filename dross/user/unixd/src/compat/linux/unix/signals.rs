@@ -35,7 +35,7 @@ const UCONTEXT_BYTES: usize = 936;
 const UCONTEXT_BYTES: usize = 960;
 #[cfg(target_arch = "aarch64")]
 const UCONTEXT_BYTES: usize = 4560;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86"))]
 const SA_RESTORER: u64 = 0x0400_0000;
 const MAX_NESTED: usize = 8;
 
@@ -625,6 +625,7 @@ fn encode_action(action: [u64; 4]) -> Vec<u8> {
 /// Linux 6.12 arch/riscv/{include/uapi/asm/{ptrace,ucontext,sigcontext}.h,kernel/signal.c}:
 /// siginfo is 128 bytes; ucontext is 960 bytes with mcontext at 176.
 /// https://github.com/torvalds/linux/blob/v6.12/arch/riscv/include/uapi/asm/ucontext.h
+#[cfg(not(target_arch = "x86"))]
 fn ucontext(
     regs: &[u64; dross_abi::task::REGISTER_WORDS],
     mask: u64,
@@ -691,6 +692,30 @@ fn write_riscv_context(bytes: &mut [u8], pc: u64, x: &[u64; 32], mask: u64, fp: 
     // The Q-sized union's reserved word and END extension header remain zero.
 }
 
+/// Where a handler's frame starts below `top`, with a siginfo and ucontext if `info`; `None` if it doesn't fit above
+/// the first page.
+fn frame_stack(top: u64, info: bool) -> Option<u64> {
+    #[cfg(target_arch = "x86")]
+    {
+        super::super::i386::signal::place(top, info).map(|(sp, _)| sp)
+    }
+    #[cfg(not(target_arch = "x86"))]
+    {
+        let room = if info { SIGINFO_BYTES + UCONTEXT_BYTES } else { 0 } as u64;
+        #[cfg(target_arch = "x86_64")]
+        let room = room + 24;
+        let value = top.checked_sub(room).filter(|&value| value >= 4096)?;
+        #[cfg(target_arch = "x86_64")]
+        {
+            Some((value & !15) - 8)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Some(value & !15)
+        }
+    }
+}
+
 pub fn user_return(f: &mut Frame) {
     let p = sched::current_process();
     if p.linux.is_none() {
@@ -746,6 +771,8 @@ pub fn user_return(f: &mut Frame) {
         let bad_restorer = action[0] & 1 != 0;
         #[cfg(target_arch = "aarch64")]
         let bad_restorer = action[0] & 3 != 0;
+        #[cfg(target_arch = "x86")]
+        let bad_restorer = action[1] & SA_RESTORER != 0 && (action[2] == 0 || action[2] >= dross_abi::USER_TOP);
         if action[0] < 4096 || action[0] >= dross_abi::USER_TOP || bad_restorer {
             super::crash::report(&p, &me, f, sig, fault_of(&me, sig), "had a handler it can't run, which ended the program");
             p.kill(139);
@@ -756,8 +783,7 @@ pub fn user_return(f: &mut Frame) {
         let mut resume = *f;
         if action[1] & SA_RESTART != 0
             && f.return_value() as i64 == -EINTR
-            && super::super::syscall::decode(request.number, request.args)
-                .is_some_and(|(operation, _)| super::super::syscall::restartable(operation))
+            && super::super::syscall::restarts(request.number, request.args)
         {
             resume.restart(request.number, request.args);
         }
@@ -784,26 +810,10 @@ pub fn user_return(f: &mut Frame) {
         let top = alt_top.unwrap_or_else(|| f.sp().saturating_sub(128));
         #[cfg(not(target_arch = "x86_64"))]
         let top = alt_top.unwrap_or_else(|| f.sp());
-        let info = !cfg!(target_arch = "x86_64") || action[1] & SA_SIGINFO != 0;
-        let room = if info {
-            SIGINFO_BYTES + UCONTEXT_BYTES
-        } else {
-            0
-        } as u64;
-        #[cfg(target_arch = "x86_64")]
-        let room = room + 24;
-        let sp = match top.checked_sub(room) {
-            Some(value) if value >= 4096 => {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    (value & !15) - 8
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    value & !15
-                }
-            }
-            _ => {
+        let info = !cfg!(any(target_arch = "x86_64", target_arch = "x86")) || action[1] & SA_SIGINFO != 0;
+        let sp = match frame_stack(top, info) {
+            Some(sp) => sp,
+            None => {
                 super::crash::report(&p, &me, f, sig, fault_of(&me, sig), "had no room for its handler's frame, which ended the program");
                 p.kill(139);
                 return;
@@ -819,6 +829,15 @@ pub fn user_return(f: &mut Frame) {
             sp,
             if action[1] & SA_RESTORER != 0 { action[2] } else { crate::cpu::SIGRETURN_ADDRESS },
         );
+        #[cfg(target_arch = "x86")]
+        let (frame_info, restorer) = (
+            sp + super::super::i386::signal::RT_INFO,
+            if action[1] & SA_RESTORER != 0 {
+                action[2]
+            } else {
+                crate::cpu::SIGRETURN_ADDRESS + if info { crate::cpu::SIGRETURN_RT } else { 0 }
+            },
+        );
         let frame_context = frame_info + SIGINFO_BYTES as u64;
         let fpu = match call.execution() {
             Ok(image) => image,
@@ -833,9 +852,20 @@ pub fn user_return(f: &mut Frame) {
         let mut fp = [0; 264];
         #[cfg(target_arch = "aarch64")]
         let mut fp = [0; 528];
+        #[cfg(target_arch = "x86")]
+        let mut fp = [0; super::super::i386::signal::FNSAVE_BYTES];
         let wrote = (|| -> Result<(), Errno> {
             #[cfg(target_arch = "x86_64")]
             write_u64(&p, sp, restorer)?;
+            #[cfg(target_arch = "x86")]
+            {
+                use super::super::i386::signal;
+                fpu.read_state(&mut fp).map_err(|_| EFAULT)?;
+                let interrupted = signal::Interrupted { registers: &regs, mask, stack: alt, fpu: &fp };
+                let place = signal::place(top, info).ok_or(EFAULT)?;
+                write_user(&p, sp, &signal::frame(place, info, sig, code, restorer, &interrupted))?;
+            }
+            #[cfg(not(target_arch = "x86"))]
             if info {
                 fpu.read_state(&mut fp).map_err(|_| EFAULT)?;
                 write_siginfo(&p, frame_info, sig, code)?;

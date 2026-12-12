@@ -4,7 +4,7 @@ bundle (i586/build.sh), and optionally a data partition. The image is what goes 
 stick (`dd if=IMAGE of=/dev/DISK bs=1M conv=fsync`), and what QEMU boots (`-drive file=IMAGE,if=ide,format=raw`).
 
   usage: i586/disk.py IMAGE KERNEL BUNDLE [--data EXT4]
-         e.g. i586/disk.py target/i586/disk.img target/i586/dross target/i586/selftest.bundle
+         e.g. i586/disk.py target/i586/disk.img target/i586/selftest.kernel target/i586/selftest.bundle
 
 It runs on a Linux builder that has GRUB's `grub-mkimage`; GRUB itself is the pinned package i586/grub.py fetches.
 

@@ -4,12 +4,14 @@ sftp through Dropbear), and a BusyBox of network applets only (nslookup, ping, p
 the architecture's musl target. The root's own BusyBox, its shell, is left alone. tools/ship.py --net-tools puts them
 on a running machine.
 
-  usage: linux/nettools/build.py --arch aarch64|x86_64|riscv64  -> target/nettools/ARCH/bin/{curl,iperf3,netbox,sftp-server}"""
+  usage: linux/nettools/build.py --arch aarch64|x86_64|riscv64|i586  -> target/nettools/ARCH/bin/{curl,iperf3,netbox,sftp-server}"""
 import argparse, hashlib, os, re, shutil, subprocess, sys, tarfile, urllib.request
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
 dross = here.parents[1]
+sys.path.insert(0, str(dross / 'unix'))
+from architecture import ARCHITECTURES
 SOURCES = {
     # Checked against the published iperf-3.22.tar.gz.sha256.
     'iperf': ('3.22', 'https://downloads.es.net/pub/iperf/iperf-3.22.tar.gz',
@@ -44,17 +46,21 @@ CA_SOURCE = ('https://curl.se/ca/cacert-2026-11-05.pem',
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--arch', choices=['aarch64', 'x86_64', 'riscv64'], required=True)
+    parser.add_argument('--arch', choices=['aarch64', 'x86_64', 'riscv64', 'i586'], required=True)
     args = parser.parse_args()
     arch = args.arch
+    architecture = ARCHITECTURES[arch]
     top = dross / 'target/nettools'
     cache, out = top / 'vendor-cache', top / arch
     src, prefix, bin_dir = out / 'src', out / 'prefix', out / 'bin'
     for d in (cache, src, prefix, bin_dir):
         d.mkdir(parents=True, exist_ok=True)
     jobs = str(min(os.cpu_count() or 2, 8))
-    cc = f'zig cc -target {arch}-linux-musl'
-    env = {**os.environ, 'CC': cc, 'AR': 'zig ar', 'RANLIB': 'zig ranlib', 'CFLAGS': '-O2', 'LDFLAGS': '-static'}
+    # unix/cc: zig cc for the architecture's CPU, without the GNU ld options BusyBox's link asks for and zig lacks,
+    # and without a package's options that CPU cannot take.
+    cc = str(dross / 'unix/cc')
+    env = {**os.environ, 'CC': cc, 'DROSS_LINUX_ARCH': arch, 'AR': 'zig ar', 'RANLIB': 'zig ranlib', 'CFLAGS': '-O2',
+           'LDFLAGS': '-static'}
     host = f'{arch}-linux-musl'
 
     def run(command, cwd, log):
@@ -93,6 +99,12 @@ def main():
 
     # mbedTLS: its own makefiles build the three static libraries; curl links them from the prefix.
     tls = trees['mbedtls']
+    if architecture.instruction_check:
+        # AES-NI and VIA's PadLock, which mbedTLS chooses by CPUID, are instructions the architecture's oldest
+        # machines lack, and its check refuses any in the program.
+        header = tls / 'include/mbedtls/mbedtls_config.h'
+        header.write_text(re.sub(r'^#define (MBEDTLS_AESNI_C|MBEDTLS_PADLOCK_C)$', r'//#define \1', header.read_text(),
+                                 flags=re.M))
     run(['make', '-j', jobs, 'lib', f'CC={cc}', 'AR=zig ar', 'CFLAGS=-O2'], tls, 'mbedtls.log')
     (prefix / 'lib').mkdir(exist_ok=True)
     for lib in ['libmbedtls.a', 'libmbedx509.a', 'libmbedcrypto.a']:
@@ -118,19 +130,19 @@ def main():
     box = trees['busybox']
     run(['make', 'allnoconfig', 'HOSTCC=cc'], box, 'netbox-config-base.log')
     config = (box / '.config').read_text()
-    for line in NETBOX_CONFIG:
+    # A 32-bit BusyBox must be told that musl's off_t is 64 bits wide, as unix/build.py tells the root's.
+    wanted = NETBOX_CONFIG + (['CONFIG_LFS=y'] if architecture.bits == 32 else [])
+    for line in wanted:
         key = line.split('=', 1)[0]
         config = re.sub(rf'^(?:{key}=.*|# {key} is not set)$', line, config, flags=re.M)
     (box / '.config').write_text(config)
     subprocess.run(['make', 'oldconfig', 'HOSTCC=cc'], cwd=box, env=env, input='\n' * 10000, text=True, check=True,
                    stdout=subprocess.DEVNULL)
     enabled = (box / '.config').read_text()
-    missing = [line for line in NETBOX_CONFIG if not re.search(rf'^{re.escape(line)}$', enabled, re.M)]
+    missing = [line for line in wanted if not re.search(rf'^{re.escape(line)}$', enabled, re.M)]
     if missing:
         sys.exit(f'BusyBox dropped {missing}')
-    # unix/cc: zig cc for the architecture, without the GNU ld options BusyBox's link asks for and zig lacks.
-    env['DROSS_LINUX_ARCH'] = arch
-    run(['make', '-j', jobs, 'HOSTCC=cc', f'CC={dross / "unix/cc"}', f'ARCH={arch}', 'AR=zig ar', 'SKIP_STRIP=y'], box,
+    run(['make', '-j', jobs, 'HOSTCC=cc', f'CC={cc}', f'ARCH={arch}', 'AR=zig ar', 'SKIP_STRIP=y'], box,
         'netbox-build.log')
     shutil.copy2(box / 'busybox', bin_dir / 'netbox')
 
@@ -143,22 +155,30 @@ def main():
 
     sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
     objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
-    for name in ['curl', 'iperf3', 'netbox', 'sftp-server']:
+    names = ['curl', 'iperf3', 'netbox', 'sftp-server']
+    # Before stripping, so that a report names the function.
+    architecture.check_instructions({name: (bin_dir / name).read_bytes() for name in names})
+    for name in names:
         path = bin_dir / name
         subprocess.run([objcopy, '--strip-all', path], check=True)
         data = path.read_bytes()
+        architecture.check_elf(data, str(path))
         if not static_elf(data):
             sys.exit(f'{path}: not a static ELF')
         print(f'{path}: {len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()}')
 
 
 def static_elf(data):
-    """An ELF64 with no interpreter: it runs on a root with nothing but itself."""
+    """An ELF with no interpreter: it runs on a root with nothing but itself."""
     import struct
-    if data[:6] != b'\x7fELF\x02\x01':
+    if data[:4] != b'\x7fELF' or data[4] not in (1, 2):
         return False
-    phoff, = struct.unpack_from('<Q', data, 32)
-    phentsize, phnum = struct.unpack_from('<HH', data, 54)
+    if data[4] == 2:
+        phoff, = struct.unpack_from('<Q', data, 32)
+        phentsize, phnum = struct.unpack_from('<HH', data, 54)
+    else:
+        phoff, = struct.unpack_from('<I', data, 28)
+        phentsize, phnum = struct.unpack_from('<HH', data, 42)
     return all(struct.unpack_from('<I', data, phoff + i * phentsize)[0] != 3 for i in range(phnum))
 
 

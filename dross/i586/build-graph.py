@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""The Sony VAIO PCG-C1MSX's desktop from the one desktop graph (desktop/tools/desktop_graph.py): the 32-bit kernel and
+one boot bundle (rv64/pack.py's format) holding user/init with the platform's driver and service lines from
+desktop/oscar/platforms/PLATFORM.toml, the desktop, and the catalog's apps for `vaio`. --platform vaio is the machine's
+(vaio/xp.py puts it on C: beside Windows XP); --platform vaio-vm is the same graph in QEMU's pc machine (i586/run-vm.py
+boots it), and also gets the disk a BIOS boots.
+
+Every program is built for i586/i586-unknown-none.json (i586/README.md) and the image is refused if one holds an
+instruction a Pentium lacks (i586/check-instructions.py), the kernel included. The machine has 112 MB for everything,
+the bundle included, which stays in memory for the whole session: the builder refuses a bundle over its share of the
+budget in desktop/oscar/platforms/vaio.toml.
+
+Writes OUT: kernel (Multiboot), desktop.bundle, init.conf, apps.conf, data.img (the data volume's first contents: the
+apps' data and the programs the catalog keeps on the disk) and manifest.json; for vaio-vm also disk.img (i586/disk.py:
+GRUB, the kernel and the bundle on a FAT32 boot partition, data.img as partition 2). disk.img needs GRUB's
+grub-mkimage, so vaio-vm builds on a Linux builder."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / 'i586'), str(ROOT / 'rv64'), str(ROOT / 'desktop/tools')]
+from pack import pack  # noqa: E402
+import app_catalog  # noqa: E402
+import desktop_graph  # noqa: E402
+import ship  # noqa: E402
+
+ARCH = 'i586'
+CATALOG = 'vaio'
+# The kernel never touches the x87; programs do (i586/build.sh).
+KERNEL_TARGET = 'i586-unknown-none-softfloat'
+NATIVE = ROOT / 'target' / app_catalog.NATIVE_TARGET[ARCH] / 'release'
+DESKTOP = ROOT / 'desktop/target' / app_catalog.NATIVE_TARGET[ARCH] / 'release'
+# The drivers and services each platform's lines start, built here: (cargo package, features, binary). pcid is the PCI
+# root init starts by itself when the image carries it.
+SYSTEM = [('init', '', 'init'), ('dross-serviced', '', 'serviced'), ('pcid', '', 'pcid'), ('powerd', '', 'powerd'),
+          ('fsd', '', 'fsd')]
+# The drivers the port's lanes are writing, one place each: a lane's merge adds its program here and its line to
+# desktop/oscar/platforms/vaio.toml and vaio-vm.toml.
+DRIVERS = {
+    'vaio-vm': [
+        # TO FILL (IDE lane): atad, the primary master on QEMU's PIIX.
+        # TO FILL (PS/2 lane): i8042d, keyboard and mouse.
+        # TO FILL (USB lane): usbd with OHCI, the two controllers' keyboard and mouse (usbd drives xHCI only today).
+    ],
+    'vaio': [
+        # TO FILL (IDE lane): atad, the ALi M5229's primary master, programmed I/O.
+        # TO FILL (disk-in-a-file lane): the data disk, a file on C:, over atad's blocks.
+        # TO FILL (PS/2 lane): i8042d, keyboard and stick.
+        # TO FILL (USB lane): usbd with OHCI, the ALi M5237s' keyboard, mouse and storage, and the AX88179's Ethernet.
+        # TO FILL (video lane): the Mobility Radeon M6, in place of the firmware framebuffer.
+        # TO FILL (audio lane): audiod on the ALi M5451.
+    ],
+}
+DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar-desktop-native', 'native', 'oscar-windowd'),
+                    ('oscar-launcher', 'native', 'oscar-launcher')]
+# The fonts the image carries: every font in the tree, but not the two CJK faces desktop/fonts/fetch.sh downloads
+# (16 MB each), which alone would be more than a quarter of the machine's memory.
+FONTS = [path for path in ship.FONTS if path.parent.name != 'cjk']
+FONTS_MODULE, RESOURCES_MODULE = 'fonts.pack', 'resources.pack'
+# The bundle's share of the 112 MB (desktop/oscar/platforms/vaio.toml, "Memory").
+BUNDLE_BUDGET = 24 << 20
+# Where the image's data volume and the VM's disk get their sizes: the boot partition is disk.py's own.
+DATA_MIB = 256
+
+
+def run(command, **kwargs):
+    subprocess.run([str(word) for word in command], cwd=ROOT, check=True, **kwargs)
+
+
+def cargo(package, features, binary, desktop=False):
+    command = ['cargo', 'build', '--locked', '--release', *app_catalog.native_target(ARCH), '-p', package, '--bin', binary]
+    if desktop:
+        command[2:2] = ['--manifest-path', 'desktop/Cargo.toml']
+    if features:
+        command += ['--features', features]
+    run(command, env=dict(os.environ, **app_catalog.native_environment(ARCH)))
+    return (DESKTOP if desktop else NATIVE) / binary
+
+
+def kernel(out):
+    """The kernel as i586/build.sh builds it for a plain bundle: no features (the self-tests' audits are its own)."""
+    target = app_catalog.native_target(ARCH)
+    target[target.index('--target') + 1] = str(ROOT / f'i586/{KERNEL_TARGET}.json')
+    run(['cargo', 'build', '--locked', '--release', *target, '-p', 'dross'], env=dict(os.environ, RUSTC_BOOTSTRAP='1'))
+    path = out / 'kernel'
+    shutil.copyfile(ROOT / 'target' / KERNEL_TARGET / 'release/dross', path)
+    return path
+
+
+def check_kernel(image):
+    """The kernel holds only a Pentium's instructions but one: RDRAND, which kernel/src/random.rs runs only where CPUID
+    reports it (a virtual machine on a newer CPU)."""
+    result = subprocess.run([sys.executable, 'i586/check-instructions.py', str(image)], cwd=ROOT, capture_output=True,
+                            text=True)
+    found = [line for line in result.stdout.splitlines() if ' in ' in line and '(opcode' in line]
+    other = [line for line in found if not ('6random8hardware' in line and ': rdrand' in line)]
+    if other or (result.returncode and not found):
+        raise SystemExit(f'{image}: instructions a Pentium lacks:\n' + '\n'.join(other or [result.stdout + result.stderr]))
+
+
+def artifact(path):
+    with Path(path).open('rb') as source:
+        return {'bytes': Path(path).stat().st_size, 'sha256': hashlib.file_digest(source, 'sha256').hexdigest()}
+
+
+def module(path):
+    """A program as the bundle carries it (stripped and cut to what it loads, as i586/build.sh's modules are); any other
+    file as it is."""
+    return desktop_graph.packed_program(Path(path).read_bytes())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--platform', choices=sorted(DRIVERS), required=True)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--source-sha', required=True)
+    args = parser.parse_args()
+    if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
+        parser.error('--source-sha must be a full lowercase Git SHA')
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    print(f'SOURCE_SHA={args.source_sha}', flush=True)
+    shipped = app_catalog.platform(CATALOG)
+    built = {binary: cargo(package, features, binary) for package, features, binary in SYSTEM + DRIVERS[args.platform]}
+    built.update({binary: cargo(package, features, binary, desktop=True) for package, features, binary in DESKTOP_PROGRAMS})
+    # Every program the platform ships, those it keeps on its data disk included, so that each build proves they all
+    # still build for i586 and hold only a Pentium's instructions.
+    built.update(app_catalog.build(CATALOG))
+    image = kernel(out)
+    run([sys.executable, 'i586/check-instructions.py', *sorted(set(built.values()))], stdout=subprocess.DEVNULL)
+    check_kernel(image)
+    # There is no Linux layer yet: unixd's i386 personality and the i586 root (BusyBox, Dropbear, musl) are lanes of
+    # the port. Their merge adds module/unixd, unix-netd and rootfs.tar here, as rv64/build-graph.py does, and the
+    # fonts and resources then go in the root (desktop_graph.FONTS_PACK, RESOURCES_PACK).
+    fonts = out / FONTS_MODULE
+    fonts.write_bytes(desktop_graph.pack({path.name: path.read_bytes() for path in FONTS}))
+    resources = out / RESOURCES_MODULE
+    resources.write_bytes(desktop_graph.resources_pack(CATALOG))
+    # The terminal starts first where the platform ships it.
+    start = 'terminal' if any(entry.id == 'terminal' for entry in shipped.entries) else ''
+    conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog=CATALOG, packs=True, start=start,
+                                   fonts=f'@module/{FONTS_MODULE}=fonts-pack', resources=f'@module/{RESOURCES_MODULE}=pack')
+    (out / 'init.conf').write_text(conf)
+    (out / 'apps.conf').write_bytes(app_catalog.apps_conf(CATALOG))
+    carried = {name: path for name, path in built.items() if name not in shipped.disk_programs}
+    modules = {name: module(path) for name, path in carried.items()}
+    modules.update({name: Path(path).read_bytes() for name, path in shipped.grant_files.items()})
+    modules.update({'init.conf': conf.encode(), 'apps.conf': app_catalog.apps_conf(CATALOG),
+                    FONTS_MODULE: fonts.read_bytes(), RESOURCES_MODULE: resources.read_bytes()})
+    packed = desktop_graph.launcher_packs(args.platform, modules, catalog=CATALOG)
+    staged = out / 'modules'
+    shutil.rmtree(staged, ignore_errors=True)
+    staged.mkdir()
+    for name, data in packed.items():
+        (staged / name).write_bytes(data)
+    bundle = out / 'desktop.bundle'
+    # No hardware entropy on these CPUs: the bundle carries the seed, and the kernel mixes in the boot's clock
+    # readings (i586/README.md).
+    pack(bundle, [(name, staged / name) for name in sorted(packed)], include_entropy=True)
+    size = bundle.stat().st_size
+    print(f'desktop.bundle: {size / (1 << 20):.1f} MiB of its {BUNDLE_BUDGET >> 20} MiB share of the 112 MB', flush=True)
+    if size > BUNDLE_BUDGET:
+        biggest = sorted(((len(data), name) for name, data in packed.items()), reverse=True)[:5]
+        raise SystemExit(f'desktop.bundle is {size} bytes, more than its {BUNDLE_BUDGET >> 20} MiB share of the 112 MB '
+                         f'(desktop/oscar/platforms/vaio.toml); the largest modules: '
+                         + ', '.join(f'{name} {length >> 10} KiB' for length, name in biggest))
+    files = ['kernel', 'desktop.bundle', 'init.conf', 'apps.conf', 'data.img']
+    # The data volume's first contents: the user's files with the apps' data from this tree, and the programs the
+    # platform keeps on its disk where the launcher looks for them, each with the record tools/ship.py writes beside
+    # what it ships (NAME.source). Made anew each build: a session boots a copy.
+    data = out / 'data.img'
+    tree = out / 'initial-data'
+    shutil.rmtree(tree, ignore_errors=True)
+    (tree / 'home').mkdir(parents=True)
+    app_catalog.install_data(CATALOG, tree / 'home', {})
+    programs = tree / 'oscar/bin' / app_catalog.protocol_version()
+    programs.mkdir(parents=True)
+    for name in sorted(shipped.disk_programs):
+        (programs / name).write_bytes(module(built[name]))
+        (programs / f'{name}.source').write_text(f'{args.source_sha} {desktop_graph.build_time()}\n')
+    data.unlink(missing_ok=True)
+    run([sys.executable, 'linux/mkroot.py', data, DATA_MIB, tree])
+    if args.platform == 'vaio-vm':
+        # The disk the VM's BIOS boots: GRUB, the kernel and the bundle on partition 1, the data volume as partition 2,
+        # which the IDE lane's driver serves to fsd.
+        import disk
+        disk.build(out / 'disk.img', image, bundle, data)
+        files.append('disk.img')
+    # vaio: the data volume becomes the disk in a file on C: (the disk-in-a-file lane); GRUB's g2ldr and g2ldr.mbr,
+    # which XP's loader starts from C: (vaio/xp.py install), come here once i586/grub.py makes them (the video lane).
+    # `cargo xtask install vaio` refuses a build without them.
+    manifest = {'source_sha': args.source_sha, 'platform': args.platform, 'catalog': CATALOG, 'architecture': ARCH,
+                'modules': {name: artifact(staged / name) for name in sorted(packed)},
+                'disk_programs': {name: artifact(path) for name, path in sorted(built.items()) if name in shipped.disk_programs},
+                'files': {name: artifact(out / name) for name in files},
+                'bundle_budget': BUNDLE_BUDGET}
+    (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    print(out, flush=True)
+
+
+if __name__ == '__main__':
+    main()
