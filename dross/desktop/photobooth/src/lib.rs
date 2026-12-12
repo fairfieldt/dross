@@ -9,6 +9,11 @@
 //! the only large thing it keeps, and only while one is being taken: 352 x 1056 pixels (1.5 MiB). The preview is
 //! 432 x 324 (0.5 MiB, and as much again in the toolkit's copy at the size it shows), the strip beside it is shown from
 //! a 108 x 324 copy, and nothing else holds a frame.
+//!
+//! Measured on vaio-vm (112 MB, the test camera at 640 x 480, desktop/photobooth/test-vm.py): opening it takes 9.3 MiB
+//! of free memory, 6.1 MiB of that its own (the 2.6 MB program and a heap of 2.2 MiB), the rest the camera service's
+//! frames and the window's surfaces. Taking a strip takes at most 2 MiB more (the heap peaks at 4.0 MiB while one with
+//! its four pictures is saved), and the strip's memory goes back once it is saved. Closing it gives everything back.
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 
@@ -42,7 +47,8 @@ pub const COUNT_NS: u64 = 1_000_000_000;
 pub const BETWEEN_NS: u64 = 2_000_000_000;
 /// How long the preview flashes white as a picture is taken.
 pub const FLASH_NS: u64 = 150_000_000;
-/// JPEG quality: a strip is 60 to 120 KB at this, a single picture about 20.
+/// JPEG quality. With the test camera's smooth pattern a strip came to 29 KB at this and a picture on its own to 7 KB;
+/// a camera's pictures, with more in them, make larger files.
 pub const QUALITY: u8 = 85;
 /// The most of a strip file read back.
 pub const MAX_STRIP_FILE: usize = 4 << 20;
@@ -206,7 +212,7 @@ impl Strip {
         let middle = (last + CELL.1 + STRIP.1) / 2;
         for (index, &color) in DOTS.iter().enumerate() {
             let x = STRIP.0 / 2 - 20 + 20 * index as u32;
-            disc(&mut pixels, STRIP.0, STRIP.1, x as i32, middle as i32, 5, color);
+            ring(&mut pixels, STRIP.0, STRIP.1, (x as i32, middle as i32), -1, 5, color);
         }
         Self { pixels }
     }
@@ -301,10 +307,12 @@ pub fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// A filled circle of `color`, clipped to the picture.
-fn disc(pixels: &mut [u32], width: u32, height: u32, cx: i32, cy: i32, radius: i32, color: u32) {
+/// The pixels within `radius` of (cx, cy) and further than `hole` from it.
+fn ring(pixels: &mut [u32], width: u32, height: u32, (cx, cy): (i32, i32), hole: i32, radius: i32, color: u32) {
     for y in (cy - radius).max(0)..(cy + radius + 1).min(height as i32) {
         for x in (cx - radius).max(0)..(cx + radius + 1).min(width as i32) {
-            if (x - cx) * (x - cx) + (y - cy) * (y - cy) <= radius * radius {
+            let d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+            if d <= radius * radius && d > hole * hole {
                 pixels[(y as u32 * width + x as u32) as usize] = color;
             }
         }
@@ -342,16 +350,15 @@ pub fn draw_count(pixels: &mut [u32], width: u32, height: u32, count: u32) {
     }
 }
 
-/// Four dots along the foot of the picture: one filled for each picture taken.
+/// Four dots along the foot of the picture: a white one for each picture taken, a ring for each still to come.
 pub fn draw_progress(pixels: &mut [u32], width: u32, height: u32, taken: usize) {
     let y = height as i32 - 18;
     for index in 0..SHOTS as i32 {
         let x = width as i32 / 2 + (2 * index - (SHOTS as i32 - 1)) * 14;
-        disc(pixels, width, height, x, y, 8, SHADOW);
-        disc(pixels, width, height, x, y, 6, WHITE);
-        if index as usize >= taken {
-            disc(pixels, width, height, x, y, 4, SHADOW);
-        }
+        // A ring has the shadow on both sides, so it shows on a white picture too.
+        let (shadow, white) = if (index as usize) < taken { (-1, -1) } else { (3, 4) };
+        ring(pixels, width, height, (x, y), shadow, 8, SHADOW);
+        ring(pixels, width, height, (x, y), white, 6, WHITE);
     }
 }
 
