@@ -67,6 +67,10 @@ objects and archives and names every instruction a Pentium lacks:
 ./i586/check-instructions.py target/i586-unknown-none/release/fsd
 ```
 
+One exception: MMX, in functions whose symbol has an `mmx` path component (desktop/core's `pixels::mmx`, the window
+server's pixel loops), which run only after CPUID reports MMX. The VAIO's TM5800 has it, and so does QEMU's
+`pentium`; SSE's additions to the MMX registers are refused there as anywhere.
+
 Desktop programs build with the catalog's recipes (`desktop/tools/app_catalog.py`, architecture `i586`), which
 give cargo the target and its unstable flags and send C through `desktop/tools/cc-native-i586`.
 

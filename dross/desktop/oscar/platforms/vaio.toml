@@ -70,7 +70,9 @@
 # 45.4 MiB free with the Terminal open, 32.7 with Lichess on its first screen, 30.3 with webb3; closed, they give back
 # all but the 128 KiB arena the launcher kept from the first. fsd's cache slots grow with use, by at most 4.3 MiB.
 arch = "i586"
-# radeond (user/radeond) serves the session its scanout on the M6, at the panel's 1280x600.
+# radeond (user/radeond) serves the session its scanout on the M6, at the panel's 1280x600, in RGB565: the panel shows
+# 18 bits (LVDS_GEN_CNTL's frame modulation, vaio/HARDWARE.md "The panel's colours"), and the window server composes
+# at 16 bits for it.
 display = "scanout"
 # Made on its first connection, on its own disk: no private key goes into the image.
 ssh-hostkey = "device:/disk/.ssh"

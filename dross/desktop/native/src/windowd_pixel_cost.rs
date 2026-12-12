@@ -50,6 +50,45 @@ fn picture(width: u32, height: u32) -> Vec<u32> {
         .collect()
 }
 
+/// Whether every MMX loop gives what the scalar one does, bit for bit, on rows of many lengths and alignments: the
+/// machine's own answer (desktop/core's tests ask an x86-64 CPU). The first difference, if any.
+pub fn agree() -> Result<(), String> {
+    if !Engine::Mmx.available() {
+        return Ok(());
+    }
+    let wide = picture(331, 1);
+    let narrow: Vec<u16> = wide.iter().enumerate().map(|(i, &c)| pixels::rgb565(c, i, 0)).collect();
+    for offset in 0..4 {
+        for n in [1, 3, 7, 8, 9, 15, 16, 17, 31, 64, 100, 327] {
+            let mut out = [const { Vec::new() }; 2];
+            for (engine, out) in [Engine::Scalar, Engine::Mmx].into_iter().zip(&mut out) {
+                let mut row16 = vec![0x5a5au16; 336];
+                let mut row32 = vec![0x5a5a_5a5au32; 336];
+                // SAFETY: `n` pixels from `offset` are inside both rows and both sources.
+                unsafe {
+                    pixels::convert::<Device>(engine, wide.as_ptr(), row16[offset..].as_mut_ptr(), n, offset + 3, 5);
+                    out.extend(row16.iter().map(|&p| u32::from(p)));
+                    pixels::copy16::<Device>(engine, narrow.as_ptr(), row16[offset..].as_mut_ptr(), n);
+                    out.extend(row16.iter().map(|&p| u32::from(p)));
+                    pixels::copy32::<Device>(engine, wide.as_ptr(), row32[offset..].as_mut_ptr(), n);
+                    out.extend_from_slice(&row32);
+                }
+                pixels::fill16(engine, &mut row16[offset..offset + n], 0x8a7b6c, offset + 1, 2);
+                out.extend(row16.iter().map(|&p| u32::from(p)));
+                pixels::fill32(engine, &mut row32[offset..offset + n], 0x8a7b6c);
+                out.extend_from_slice(&row32);
+            }
+            if let Some(at) = (0..out[0].len()).find(|&i| out[0][i] != out[1][i]) {
+                return Err(format!(
+                    "{} of {n} pixels from {offset}: word {at} is {:#x} with MMX, {:#x} scalar",
+                    ["convert", "copy16", "copy32", "fill16", "fill32"][at / 336], out[1][at], out[0][at]
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Times each row loop into `at` (room for a whole screen of 32-bit pixels, a screen's width apart) as `target` (a
 /// device's memory: volatile stores, as windowd's copy into the display; or ordinary memory), for `rounds` cells,
 /// a tenth as many text lines and a fiftieth as many screens.
@@ -263,6 +302,7 @@ fn every_loop_and_frame_says_its_cost() {
     extern crate std;
     let start = std::time::Instant::now();
     let clock = || start.elapsed().as_nanos() as u64;
+    assert_eq!(agree(), Ok(()));
     let mut screen = vec![0u32; SCREEN.0 as usize * SCREEN.1 as usize];
     let mut lines = Vec::new();
     // SAFETY: a whole screen of this test's own.

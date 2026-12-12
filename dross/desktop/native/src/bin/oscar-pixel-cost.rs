@@ -52,6 +52,12 @@ fn main(bootstrap: Handle) -> i32 {
     let rounds = b.value_u64("rounds").unwrap_or(300) as u32;
     println!("pixel-cost: engines {:?}, best {}, {rounds} rounds",
              pixel_cost::engines().iter().map(|e| e.name()).collect::<Vec<_>>(), Engine::best().name());
+    // MMX's loops give what the scalar ones do, here on this CPU, or the numbers mean nothing.
+    let agreed = pixel_cost::agree();
+    match &agreed {
+        Ok(()) => println!("pixel-cost: MMX and scalar agree bit for bit"),
+        Err(why) => println!("pixel-cost: MMX and scalar differ: {why}"),
+    }
     let mut lines = Vec::new();
     let mut say = |line: &str| {
         println!("{line}");
@@ -76,5 +82,5 @@ fn main(bootstrap: Handle) -> i32 {
         println!("{line}");
     }
     println!("pixel-cost: finished");
-    0
+    if agreed.is_ok() { 0 } else { 1 }
 }
