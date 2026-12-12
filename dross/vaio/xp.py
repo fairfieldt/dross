@@ -25,7 +25,8 @@ from this machine, fetched there by a small VBScript; the server listens only wh
   xp.py uninstall [--remove-data]
   xp.py setup                 (once, after install: for `boot`)
   xp.py boot KERNEL BUNDLE [--args WORDS] [--end cycle|reset] [--watchdog-minutes N] [--xp-restart]
-                              (one run of a kit with nobody there; back in XP after)
+                              (one run of a kit with nobody there, from kit.kernel and kit.bundle beside the
+                              installed system, which stays; back in XP after)
   xp.py run COMMAND...        (one cmd.exe command line, for looking around)
   xp.py fetch REMOTE LOCAL    (a file from the VAIO, byte for byte)
   xp.py acpi DIRECTORY        (the machine's ACPI tables as XP keeps them, from its registry)
@@ -57,6 +58,10 @@ SAVED_BOOT_INI = DIR + '\\boot.ini.before-dross'
 ENTRY = 'C:\\g2ldr.mbr="Dross"'
 FILES = {'kernel': DIR + '\\kernel', 'bundle': DIR + '\\bundle', 'grub.cfg': DIR + '\\grub.cfg',
          'g2ldr': 'C:\\g2ldr', 'g2ldr.mbr': 'C:\\g2ldr.mbr', 'data.img': DIR + '\\data.img'}
+# Where `boot` puts a kit's kernel and bundle, beside those `install` put there and not over them: a kit run leaves the
+# installed system as it was, so the next `cargo xtask run vaio` starts what `install` put there. GRUB's once-entry
+# takes the names from the environment block (dross_kernel, dross_bundle), which `start` sets for every run.
+KIT = {'kernel': DIR + '\\kit.kernel', 'bundle': DIR + '\\kit.bundle'}
 # The most one fetch brings: XMLHTTP holds a whole reply in memory, and the VAIO has 112 MB. A bigger file (the data
 # disk) comes in pieces of this size, each appended to it in place.
 PIECE = 16 << 20
@@ -107,10 +112,11 @@ def grub_cfg(halt=False):
     return menu + f"""
 # One run for vaio/xp.py `start`: the kernel restarts the machine when the run ends, passed or failed (end=reset), by
 # switching it off for the clock's alarm (restart=cycle), and draws large letters for the camera (font=large);
-# dross_args adds to that (`start` gives end=cycle there, which wins).
+# dross_args adds to that (`start` gives end=cycle there, which wins). dross_kernel and dross_bundle name the files in
+# /dross: the installed ones, or a kit's (KIT), which `start` puts beside them.
 menuentry 'Dross, once' --id once {{
-    multiboot /dross/kernel end=reset restart=cycle font=large ${{dross_args}}
-    module /dross/bundle
+    multiboot /dross/${{dross_kernel}} end=reset restart=cycle font=large ${{dross_args}}
+    module /dross/${{dross_bundle}}
     set gfxpayload={','.join(disk.MODES)}
 }}
 
@@ -122,7 +128,10 @@ menuentry 'Windows XP, through its own boot menu' {{
     ntldr /ntldr
 }}
 
-load_env -f /dross/grubenv dross_once dross_args dross_watchdog dross_default
+# What `install` put there, unless the environment block names a kit's files.
+set dross_kernel=kernel
+set dross_bundle=bundle
+load_env -f /dross/grubenv dross_once dross_args dross_watchdog dross_default dross_kernel dross_bundle
 if [ "${{dross_once}}" = "1" ]; then
     set dross_once=0
     save_env -f /dross/grubenv dross_once
@@ -687,9 +696,9 @@ def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST, resta
 
 def start(xp, kernel, bundle, arguments='', watchdog_minutes=10, restart_driver=RESTART_DRIVER_BUILT, end='cycle'):
     """Starts one run of Dross and returns once XP has gone down for it (time.monotonic() at the restart): puts
-    KERNEL and BUNDLE on C: (None: those `install` put there stay) with this grub.cfg, sets dross_once=1 (and the
-    watchdog, unless 0 minutes), and restarts XP (switched off and on by RESTART_DRIVER; None: XP's own restart).
-    Closes XP."""
+    KERNEL and BUNDLE on C: at KIT's names, beside those `install` put there (None: the installed one runs), with this
+    grub.cfg, sets dross_once=1 and which files run (and the watchdog, unless 0 minutes), and restarts XP (switched
+    off and on by RESTART_DRIVER; None: XP's own restart). Closes XP."""
     if restart_driver is not None and not Path(restart_driver).is_file():
         raise RuntimeError(f'{restart_driver} is missing: build it with vaio/xp-restart/build.sh (or --xp-restart)')
     if 'default=' + ENTRY.split('=', 1)[0].lower() not in boot_ini(xp).lower().replace(' ', ''):
@@ -700,14 +709,16 @@ def start(xp, kernel, bundle, arguments='', watchdog_minutes=10, restart_driver=
         cfg = Path(scratch) / 'grub.cfg'
         cfg.write_text(grub_cfg())
         files = {cfg: FILES['grub.cfg']}
-        if kernel is not None:
-            files[kernel] = FILES['kernel']
-        if bundle is not None:
-            files[bundle] = FILES['bundle']
+        # GRUB's names for the two in /dross: a kit's, or the installed ones.
+        names = {}
+        for what, local in (('kernel', kernel), ('bundle', bundle)):
+            if local is not None:
+                files[local] = KIT[what]
+            names[f'dross_{what}'] = (KIT if local is not None else FILES)[what].rsplit('\\', 1)[1]
         put(xp, files)
     # How the run ends: `cycle`, the machine switched off and on again by the clock's alarm (a warm restart after a
     # system has set up the USB devices stops in the BIOS at "0211: Keyboard error" as it does after XP), or `reset`.
-    values = {'dross_default': 'xp', 'dross_once': 1, 'dross_args': f'end={end} {arguments}'.strip()}
+    values = {'dross_default': 'xp', 'dross_once': 1, 'dross_args': f'end={end} {arguments}'.strip(), **names}
     if watchdog_minutes:
         values['dross_watchdog'] = watchdog_value(watchdog_minutes * 60)
     if restart_driver is not None:

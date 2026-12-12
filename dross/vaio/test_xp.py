@@ -299,6 +299,38 @@ class Unattended(unittest.TestCase):
             xp.sc(Telnet(), 'start DrossRestart')
         self.assertIn('FAILED 2', xp.sc(Telnet(), 'start DrossRestart', allowed=(2,)))
 
+    def test_a_kit_goes_beside_the_installed_system(self):
+        # A kit's run puts its files at their own names and has GRUB start those; the installed kernel and bundle stay
+        # as `install` left them, for the next `cargo xtask run vaio` (which passes None) to start.
+        class Telnet:
+            def check(self, command, seconds=60):
+                self.restart = command
+
+            def close(self):
+                pass
+        put, sent = [], {}
+        saved = xp.put, xp.put_bytes, xp.boot_ini, xp.size, xp.link_up
+        xp.put = lambda telnet, files: put.append(dict(files))
+        xp.put_bytes = lambda telnet, data, remote: sent.__setitem__(remote, data)
+        xp.boot_ini = lambda telnet: f'[boot loader]\r\ndefault={xp.ENTRY.split("=", 1)[0]}\r\n'
+        xp.size = lambda telnet, remote: 1
+        xp.link_up = lambda: False
+        try:
+            xp.start(Telnet(), Path('kit-kernel'), Path('kit-bundle'), watchdog_minutes=0, restart_driver=None)
+            self.assertEqual(put[0][Path('kit-kernel')], 'C:\\dross\\kit.kernel')
+            self.assertEqual(put[0][Path('kit-bundle')], 'C:\\dross\\kit.bundle')
+            self.assertNotIn(xp.FILES['kernel'], put[0].values())
+            self.assertNotIn(xp.FILES['bundle'], put[0].values())
+            env = sent[xp.GRUBENV].decode()
+            self.assertIn('\ndross_once=1\n', env)
+            self.assertIn('\ndross_kernel=kit.kernel\ndross_bundle=kit.bundle\n', env)
+
+            xp.start(Telnet(), None, None, watchdog_minutes=0, restart_driver=None)
+            self.assertEqual(list(put[1].values()), [xp.FILES['grub.cfg']])
+            self.assertIn('\ndross_kernel=kernel\ndross_bundle=bundle\n', sent[xp.GRUBENV].decode())
+        finally:
+            xp.put, xp.put_bytes, xp.boot_ini, xp.size, xp.link_up = saved
+
     def test_boot_wants_the_driver_built(self):
         with self.assertRaises(RuntimeError):
             xp.boot(None, Path('k'), Path('b'), restart_driver=Path('/nonexistent/drossrst.sys'))
@@ -320,7 +352,12 @@ class Unattended(unittest.TestCase):
 
     def test_menu_takes_one_run_then_xp(self):
         menu = xp.grub_cfg()
-        self.assertIn("menuentry 'Dross, once' --id once {\n    multiboot /dross/kernel end=reset restart=cycle font=large ${dross_args}", menu)
+        self.assertIn("menuentry 'Dross, once' --id once {\n    multiboot /dross/${dross_kernel} end=reset restart=cycle "
+                      "font=large ${dross_args}\n    module /dross/${dross_bundle}\n", menu)
+        # The installed files unless the environment block names a kit's, which it can only once they're set.
+        defaults = menu.index('set dross_kernel=kernel\nset dross_bundle=bundle\n')
+        self.assertLess(defaults, menu.index('load_env -f /dross/grubenv dross_once dross_args dross_watchdog '
+                                             'dross_default dross_kernel dross_bundle\n'))
         self.assertIn('save_env -f /dross/grubenv dross_once', menu)
         self.assertIn('ntldr /dross/xpldr', menu)
 
