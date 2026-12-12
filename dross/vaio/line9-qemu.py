@@ -98,6 +98,8 @@ def main():
     except Exception as e:  # the log decides; a QMP that went away is reported with the rest
         check(f'the presses ran ({type(e).__name__}: {e})', False)
     status = process.wait()
+    if os.path.exists(qmp_path):
+        os.unlink(qmp_path)
     check(f'run-qemu.sh exited {status}', status == 0)
     t = text(log)
     check('line 9 made level-triggered for the SCI', re.search(r'irq: line 9, ACPI.s event interrupt, made level', t) is not None)
