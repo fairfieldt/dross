@@ -6,7 +6,10 @@
 # pcid has no line: init starts it as the PCI root whenever the image carries it, on the configuration ports, and gives
 # each driver line its connection to it. The machine has no IOMMU: a driver doing DMA holds `resource/dma-physical` and
 # resets its device before it enables DMA (ARCHITECTURE.md 2.6). GRUB sets the panel's mode through the video BIOS
-# (i586/grub.py) and the session draws on that framebuffer until a Radeon driver serves a scanout.
+# (i586/grub.py) and the session draws on that framebuffer. radeond (user/radeond) serves a scanout on QEMU's RV100, but
+# what decides a picture on the M6 (the PLL, the sync and blanking timing, the panel table and scaler) is what QEMU's
+# ati-vga ignores, and it has not run on this machine; once it takes the display the kernel's log no longer shows, and
+# nothing reports from the VAIO yet. So the session stays on GRUB's framebuffer until radeond has lit this panel.
 #
 # Memory: 112 MB, everything included (vaio/HARDWARE.md). The boot bundle stays in RAM for the whole session, and a
 # program that starts is copied again into memory of its own, so the bundle carries only the system, the session and
@@ -36,7 +39,8 @@ ssh-hostkey = "device:/disk/.ssh"
 network-optional = true
 
 [base]
-channels = ["channel seat", "channel ethernet", "channel disk", "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready"]
+# Three writers on the seat: the two OHCI controllers' usbd and i8042d. `ata` is the IDE disk's whole-disk channel.
+channels = ["channel seat 3", "channel ethernet", "channel ata", "channel disk", "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down and from a shell's reboot and poweroff, as on every
     # platform; with no platform owner the kernel restarts or powers off (`@resource/system=system-reset`: ACPI's reset
@@ -44,19 +48,30 @@ drivers = [
     # services. A session end that doesn't finish in 60 s restarts anyway.
     "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl",
     "require powerready 5000 7265616479",
-    # TO FILL (IDE lane): atad on the ALi M5229 (PIO), a `service` line serving the Toshiba drive's blocks on ISA lines 14
-    # and 15, asking pcid only for the bus-master BAR (i586/README.md, PCI). XP's NTFS stays as it is.
+    # The two ALi M5237 OHCI controllers, one usbd each (`%controller=BDF`: 0x78 is 00:0f.0, 0xa0 00:14.0), before
+    # i8042d: taking them from the BIOS ends its USB keyboard emulation, which otherwise answers on the i8042's ports
+    # (vaio/HARDWARE.md, quirk 2). Only one may hold `ethernet`, the AX88179 adapter's; which body port's controller it
+    # is on isn't known yet, so it is 00:0f.0's until the machine says otherwise. Neither holds a `block`: the data disk
+    # is the file on C:, and a USB stick or the Memory Stick reader has no second fsd to serve it.
+    "service usbd %service=usbd-0f %controller=0x78 @seat=seat @ethernet=ethernet @resource/dma-physical=resource/dma-physical",
+    "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @resource/dma-physical=resource/dma-physical",
+    # The keyboard and the stick, on the embedded controller's i8042 interface (user/i8042d). Ports 0x62 and 0x66, the
+    # EC's own, are not granted.
+    "ioport i8042-data 0x60 1", "ioport i8042-command 0x64 1", "gsi i8042-keyboard 1 1", "gsi i8042-pointer 12 1",
+    "service i8042d @i8042-data=data @i8042-command=command @i8042-keyboard=keyboard-irq @i8042-pointer=pointer-irq @seat=seat",
+    # The Toshiba drive on the ALi M5229's primary channel, in programmed I/O (user/atad; the machine's DMA is a separate,
+    # guarded step), read-only: without %writable=1 atad refuses every write before the disk sees it, so XP's disk is
+    # never written. It serves the whole disk on `ata`.
+    "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
+    "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @ata=block %stop-ms=15000 %end-stop=1",
     # TO FILL (disk-in-a-file lane): the data disk is a file on C: (an ext4 image XP's installer made), served as `disk`
-    # by a `service` line over atad's blocks; fsd mounts it as /disk. Until then fsd has no disk and the boot waits
-    # 60 s for it (desktop_graph.READY), then goes on without the user's files and the apps kept there.
-    # TO FILL (PS/2 lane): i8042d, a `service` line writing `@seat=seat` for the keyboard and the stick (the seat then
-    # has two writers with the OHCI line: `channel seat 2`).
-    # TO FILL (USB lane): usbd on the two ALi M5237 OHCI controllers (00:0f.0, 00:14.0), `service usbd @seat=seat
-    # @ethernet=ethernet @resource/dma-physical=resource/dma-physical`, with the AX88179 adapter as `ethernet`.
-    # TO FILL (video lane): the Radeon M6, once it has a driver of its own (a scanout and the panel's backlight).
+    # by a `service` line over atad's blocks (user/filedisk: `@ata=block @disk=disk`, with %writable=1 there and on
+    # atad); fsd mounts it as /disk. Until then fsd has no disk and the boot waits 60 s for it (desktop_graph.READY),
+    # then goes on without the user's files and the apps kept there.
+    # TO FILL (video lane): radeond's scanout for the session (`display = "scanout"`), once it has lit this panel.
     # TO FILL (audio lane): the ALi M5451, `service audiod`, with `channel audio`.
 ]
-# TO FILL (network lane): netd is native unix-netd (netstack3), which has no i586 build yet (netstack3/build-netd.py).
+# netd is netstack3's unix-netd (netstack3/build-netd.py --arch i586), on the AX88179 that usbd serves as `ethernet`.
 netd = "%dhcp=1 %hostname={hostname}"
 launcher = "@powermenu=power-menu"
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]

@@ -45,15 +45,21 @@ SYSTEM = [('init', '', 'init'), ('dross-serviced', '', 'serviced'), ('pcid', '',
 # desktop/oscar/platforms/vaio.toml and vaio-vm.toml.
 DRIVERS = {
     'vaio-vm': [
-        # TO FILL (IDE lane): atad, the primary master on QEMU's PIIX.
-        # TO FILL (PS/2 lane): i8042d, keyboard and mouse.
-        # TO FILL (USB lane): usbd with OHCI, the two controllers' keyboard and mouse (usbd drives xHCI only today).
+        # usbd's OHCI engine on the two controllers' keyboard and mouse, one run each.
+        ('usbd', '', 'usbd'),
+        # The PS/2 keyboard and mouse.
+        ('i8042d', '', 'i8042d'),
+        # The primary master on QEMU's PIIX.
+        ('atad', '', 'atad'),
     ],
     'vaio': [
-        # TO FILL (IDE lane): atad, the ALi M5229's primary master, programmed I/O.
+        # usbd's OHCI engine on the ALi M5237s: keyboard, mouse and the AX88179's Ethernet.
+        ('usbd', '', 'usbd'),
+        # The keyboard and stick.
+        ('i8042d', '', 'i8042d'),
+        # The ALi M5229's primary master, programmed I/O, read-only.
+        ('atad', '', 'atad'),
         # TO FILL (disk-in-a-file lane): the data disk, a file on C:, over atad's blocks.
-        # TO FILL (PS/2 lane): i8042d, keyboard and stick.
-        # TO FILL (USB lane): usbd with OHCI, the ALi M5237s' keyboard, mouse and storage, and the AX88179's Ethernet.
         # TO FILL (video lane): the Mobility Radeon M6, in place of the firmware framebuffer.
         # TO FILL (audio lane): audiod on the ALi M5451.
     ],
@@ -189,7 +195,7 @@ def main():
     run([sys.executable, 'linux/mkroot.py', data, DATA_MIB, tree])
     if args.platform == 'vaio-vm':
         # The disk the VM's BIOS boots: GRUB, the kernel and the bundle on partition 1, the data volume as partition 2,
-        # which the IDE lane's driver serves to fsd.
+        # which fsd takes from atad's whole disk with %partition=2 (vaio-vm.toml).
         import disk
         disk.build(out / 'disk.img', image, bundle, data)
         files.append('disk.img')

@@ -16,7 +16,8 @@ ssh-hostkey = "device:/disk/.ssh"
 network-optional = true
 
 [base]
-channels = ["channel seat", "channel ethernet", "channel disk", "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready"]
+# Three writers on the seat: the two OHCI controllers' usbd and i8042d.
+channels = ["channel seat 3", "channel ethernet", "channel disk", "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down and from a shell's reboot and poweroff, as on every
     # platform; with no platform owner the kernel restarts or powers off (`@resource/system=system-reset`: ACPI's reset
@@ -24,16 +25,26 @@ drivers = [
     # services. A session end that doesn't finish in 60 s restarts anyway.
     "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl",
     "require powerready 5000 7265616479",
-    # TO FILL (IDE lane): atad, a `service` line serving `@disk=block` from the primary master, on ISA lines 14 and 15 and the
-    # task-file ports from its own words, asking pcid only for the bus-master BAR (i586/README.md, PCI). The data volume
-    # is the disk's partition 2 (disk.py --data), in an MBR table: fsd reads GPT only, so the driver or fsd must pick it.
-    # TO FILL (PS/2 lane): i8042d, a `service` line writing `@seat=seat`; with the OHCI line both write the
-    # seat, so the channel becomes `channel seat 2`.
-    # TO FILL (USB lane): a `service usbd @seat=seat @resource/dma-physical=resource/dma-physical` line for the two
-    # controllers' keyboard and mouse.
+    # The two OHCI controllers where the VAIO has its ALi M5237s, one usbd each (`%controller=BDF`: 0x78 is 00:0f.0, 0xa0
+    # 00:14.0), before i8042d as on the machine, where taking them from the BIOS ends its keyboard emulation on the
+    # i8042's ports. QEMU's usb-kbd is on the first and its usb-mouse on the second. Only one may hold `ethernet`: the
+    # first, as on the machine, though QEMU has no AX88179 for it to find. Neither holds a `block`: the data disk is
+    # atad's.
+    "service usbd %service=usbd-0f %controller=0x78 @seat=seat @ethernet=ethernet @resource/dma-physical=resource/dma-physical",
+    "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @resource/dma-physical=resource/dma-physical",
+    # The pc machine's PS/2 keyboard and mouse, where the VAIO's keyboard and stick are (user/i8042d).
+    "ioport i8042-data 0x60 1", "ioport i8042-command 0x64 1", "gsi i8042-keyboard 1 1", "gsi i8042-pointer 12 1",
+    "service i8042d @i8042-data=data @i8042-command=command @i8042-keyboard=keyboard-irq @i8042-pointer=pointer-irq @seat=seat",
+    # The primary master on QEMU's PIIX: atad serves the whole disk (GRUB, the boot partition, and the data volume as
+    # partition 2 of disk.py's MBR table, which fsd picks with %partition=2 below) in programmed I/O, as on the VAIO,
+    # where atad starts without DMA (user/atad). Writable: the disk is a fresh copy of the build's for each run.
+    "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
+    "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @disk=block %writable=1 %stop-ms=15000 %end-stop=1",
 ]
 launcher = "@powermenu=power-menu"
+# The data volume is partition 2 of the disk's MBR table (i586/disk.py), which fsd reads when given its number.
+fsd = "%partition=2"
 # The machine's RTL8139 is there (00:0b.0) with no cable, as the VAIO's is without its port replicator; QEMU has no
-# AX88179, the USB adapter the VAIO's network goes through. TO FILL (network lane): netd is native unix-netd
-# (netstack3), which has no i586 build yet.
+# AX88179, the USB adapter the VAIO's network goes through. So netd (netstack3's unix-netd) runs with no link, and SSH
+# with it: `stop` types the shell's reboot into the Terminal.
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
