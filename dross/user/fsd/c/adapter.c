@@ -35,8 +35,13 @@ void oscar_flush_failed(int e){if(!io_error)io_error=e;}
 static int dev_open(struct ext4_blockdev *b) { (void)b; return 0; }
 /* A read-only mount of a filesystem whose journal needs recovery replays it here, as Linux does for a read-only
  * mount: the mount sees the recovered filesystem and the disk is not written. Replayed device blocks, sorted;
- * bounded, and past the bound the mount is refused as it was before. */
+ * bounded, and past the bound the mount is refused as it was before. A 32-bit machine may have 112 MB in all (the Sony
+ * VAIO C1MSX), and the bound is held twice over while the table grows. */
+#if UINTPTR_MAX == 0xffffffffu
+#define OV_MAX_BYTES (16u<<20)
+#else
 #define OV_MAX_BYTES (64u<<20)
+#endif
 static uint64_t *ov_lba;static unsigned char *ov_data;static uint32_t ov_count,ov_cap,ov_block;static int ov_on;
 static uint32_t ov_at(uint64_t lba){uint32_t lo=0,hi=ov_count;while(lo<hi){uint32_t mid=lo+(hi-lo)/2;if(ov_lba[mid]<lba)lo=mid+1;else hi=mid;}return lo;}
 static int ov_put(uint64_t lba,const unsigned char *src){
@@ -77,7 +82,14 @@ static struct ext4_blockdev device={.bdif=&iface};
  *   - into a block freed since the last commit: a crash before that commit would show it in the file that held the block;
  *   - into a block journaled since the last checkpoint: replay could write the old metadata over it. */
 extern void *fsd_queue_memory(size_t bytes);
+/* The queue is pinned for the mount's life. A 32-bit machine's is a quarter the size, and so is the free quarter that
+ * oscar_maintain keeps for a commit's journal blocks: its transactions also end before they need more than half that
+ * (q_transaction_most), leaving the rest for the request that passes the bound. */
+#if UINTPTR_MAX == 0xffffffffu
+#define QUEUE_BYTES (8u<<20)
+#else
 #define QUEUE_BYTES (32u<<20)
+#endif
 #define QUEUE_FREED 256
 static unsigned char *q_data,*q_run;
 static uint64_t *q_lba;
@@ -280,6 +292,15 @@ static uint32_t q_journal_size(void){
     return jbd_get32(&j->jbd_fs->sb,maxlen)-jbd_get32(&j->jbd_fs->sb,first);
 }
 static int q_journal_half_used(void){return q_journal/q_units>q_journal_size()/2;}
+/* The metadata blocks a run's transaction may hold before the run ends: an eighth of the journal, and on a 32-bit machine
+ * no more than half of what the queue keeps free. */
+static uint32_t q_transaction_most(void){
+    uint32_t most=q_journal_size()/8;
+#if UINTPTR_MAX == 0xffffffffu
+    uint32_t room=(q_slots-q_limit)/q_units/2;if(room<most)most=room;
+#endif
+    return most;
+}
 static int run_open;
 static int q_make_room(uint32_t n){
     /* A checkpoint in flight frees its part of the journal and queue when it lands. */
@@ -293,7 +314,7 @@ static int q_make_room(uint32_t n){
 int oscar_maintain(void){
     struct ext4_mountpoint *mp=ext4_get_mount("/");
     if(!q_on || !mp || !mp->fs.jbd_journal)return io_error;
-    if(run_open && ((mp->fs.curr_trans && mp->fs.curr_trans->data_cnt>q_journal_size()/8) || q_count>q_limit || q_journal_half_used())){int e=oscar_end_run();if(e)return e;}
+    if(run_open && ((mp->fs.curr_trans && mp->fs.curr_trans->data_cnt>q_transaction_most()) || q_count>q_limit || q_journal_half_used())){int e=oscar_end_run();if(e)return e;}
     if(mp->fs.curr_trans)return io_error;
     return q_make_room(1);
 }
