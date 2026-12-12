@@ -26,7 +26,8 @@
 //! Storing a page. Its translation is already gone (it aged unmapped), so under the space's lock reclaim marks it
 //! EVICTING, and then, with no lock, copies it, compresses it, puts the block in the store and swaps the page's state
 //! to STORED, freeing the frame. A touch meanwhile takes the frame back (`restore`), and reclaim drops its copy. A page
-//! of zeroes takes no room in the store; one that doesn't compress to half a page stays where it is.
+//! of zeroes takes no room in the store; one that doesn't compress to four fifths of a page stays where it is, marked
+//! so that it isn't tried again before it is touched.
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
