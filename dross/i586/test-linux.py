@@ -14,13 +14,16 @@ failure. Every run's log stays in target/i586/linux/, named for the case, KVM or
   static    linux/i386-test.c, the i386 forms of the calls (socketcall, _llseek, stat64, 16-bit IDs, the old select,
             mmap, sigaction and lock), signals on both frames, threads and their TLS, the time64 calls; and
             linux/abi-test.c, as it runs on the 64-bit ABIs
+  busybox   BusyBox 1.37.0 from unix/build.py's pinned source, its shell running linux/i386-busybox.sh's applets
 """
+import hashlib
 import os
 import re
 import subprocess
 import sys
 import tarfile
 import time
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -28,6 +31,9 @@ DROSS = HERE.parent
 OUT = DROSS / 'target/i586/linux'
 ZIG = ['zig', 'cc', '-target', 'x86-linux-musl', '-mcpu=pentium']
 WARNINGS = ['-Wall', '-Wextra', '-Werror']
+# unix/build.py's BusyBox, and its configuration.
+BUSYBOX = ('busybox-1.37.0', 'https://busybox.net/downloads/busybox-1.37.0.tar.bz2',
+           '3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4')
 CASES = {
     'static': ('''check i386-test 0
 check linux-abi 0
@@ -35,13 +41,17 @@ reboot
 ''', ['i386-test: identity', 'i386-test: files', 'i386-test: time', 'i386-test: multiplexing', 'i386-test: memory',
       'i386-test: sockets', 'i386-test: signals', 'i386-test: threads', 'i386-test: PASSED failures=0',
       'linux-abi: PASSED failures=0', 'init: all checks passed']),
+    'busybox': ('''check busybox 0 sh /i386-busybox.sh
+reboot
+''', ['i386-busybox: shell', 'i386-busybox: pipes', 'i386-busybox: files', 'i386-busybox: processes',
+      'i386-busybox: PASSED', 'init: all checks passed']),
 }
 # What a log never has when all went well.
 FAILURES = re.compile('panic|FAIL|crash|ended the program')
 
 
 def run(*command, **arguments):
-    return subprocess.run([str(word) for word in command], cwd=DROSS, check=True, **arguments)
+    return subprocess.run([str(word) for word in command], **{'cwd': DROSS, 'check': True, **arguments})
 
 
 def static(name, *sources):
@@ -51,30 +61,82 @@ def static(name, *sources):
     return output
 
 
-def rootfs(case, programs):
-    """The root filesystem unixd serves: /etc as on the other ABIs, and what the case's programs need of it."""
+def busybox():
+    """BusyBox for a Pentium, static, with unix/busybox.config's applets; and the paths of its applets' links."""
+    name, url, digest = BUSYBOX
+    archive = OUT / f'{name}.tar.bz2'
+    if not archive.exists():
+        urllib.request.urlretrieve(url, archive.with_suffix('.download'))
+        archive.with_suffix('.download').replace(archive)
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
+        raise SystemExit(f'checksum mismatch: {archive}')
+    source = OUT / name
+    if not source.exists():
+        with tarfile.open(archive) as tar:
+            tar.extractall(OUT, filter='data')
+    # Zig's linker lacks GNU ld's diagnostic-only options, which BusyBox's link passes.
+    cc = OUT / 'busybox-cc'
+    cc.write_text('#!/bin/sh\nfor arg in "$@"; do\n    shift\n    case "$arg" in -Wl,--verbose|-Wl,--warn-common|-Wl,-Map,*) ;;'
+                  ' *) set -- "$@" "$arg" ;; esac\ndone\nexec ' + ' '.join(ZIG) + ' "$@"\n')
+    cc.chmod(0o755)
+    make = ['make', 'HOSTCC=cc', f'CC={cc}', 'ARCH=i386', 'AR=zig ar', 'SKIP_STRIP=y']
+    if not (source / 'busybox').exists():
+        run('make', 'allnoconfig', 'HOSTCC=cc', cwd=source, stdout=subprocess.DEVNULL)
+        config = (source / '.config').read_text()
+        # musl's off_t is 64 bits on i386 too, which BusyBox believes only of a build with large files.
+        for line in (DROSS / 'unix/busybox.config').read_text().splitlines() + ['CONFIG_LFS=y']:
+            if '=' in line:
+                key = line.split('=', 1)[0]
+                config = re.sub(rf'^(?:{key}=.*|# {key} is not set)$', line, config, flags=re.M)
+        for key in ['CONFIG_SH_IS_NONE', 'CONFIG_BASH_IS_ASH', 'CONFIG_BASH_IS_HUSH']:
+            config = re.sub(rf'^{key}=y$', f'# {key} is not set', config, flags=re.M)
+        (source / '.config').write_text(config)
+        run('make', 'oldconfig', 'HOSTCC=cc', cwd=source, input='\n' * 10000, text=True, stdout=subprocess.DEVNULL)
+        with open(OUT / 'busybox-build.log', 'w') as log:
+            run(*make, f'-j{os.cpu_count() or 2}', cwd=source, stdout=log, stderr=subprocess.STDOUT)
+            run(*make, 'busybox.links', cwd=source, stdout=log, stderr=subprocess.STDOUT)
+    return source / 'busybox', (source / 'busybox.links').read_text().split()
+
+
+def rootfs(case, programs, links):
+    """The root filesystem unixd serves: /etc as on the other ABIs, what the case's programs need of it, and `links`,
+    paths that are symbolic links to /bin/busybox."""
     path = OUT / f'{case}-rootfs.tar'
+    files = [name[1:] for name in programs if name.startswith('/')]
     with tarfile.open(path, 'w', format=tarfile.USTAR_FORMAT) as archive:
         archive.add(DROSS / 'linux/rootfs/etc', arcname='etc')
-        for name, file in programs.items():
-            if name.startswith('/'):
-                archive.add(file, arcname=name[1:])
+        for directory in sorted({str(Path(name).parent) for name in files + [link[1:] for link in links]} - {'.'}):
+            entry = tarfile.TarInfo(directory)
+            entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+            archive.addfile(entry)
+        for name in files:
+            archive.add(programs['/' + name], arcname=name)
+        for name in links:
+            if name != '/bin/busybox':
+                entry = tarfile.TarInfo(name[1:])
+                entry.type, entry.linkname = tarfile.SYMTYPE, '/bin/busybox'
+                archive.addfile(entry)
     return path
 
 
 def build(case):
-    """The case's programs: boot modules by name, and files of the root filesystem by path."""
+    """The case's programs, boot modules by name and files of the root filesystem by path; and the paths of the root
+    filesystem that link to BusyBox."""
     OUT.mkdir(parents=True, exist_ok=True)
-    return {'i386-test': static('i386-test', 'linux/i386-test.c'), 'linux-abi': static('linux-abi', 'linux/abi-test.c')}
+    if case == 'static':
+        return {'i386-test': static('i386-test', 'linux/i386-test.c'),
+                'linux-abi': static('linux-abi', 'linux/abi-test.c')}, []
+    built, links = busybox()
+    return {'busybox': built, '/bin/busybox': built, '/i386-busybox.sh': DROSS / 'linux/i386-busybox.sh'}, links
 
 
 def bundle(case, conf):
     """Builds target/i586/linux-CASE.bundle with its kernel."""
-    programs = build(case)
+    programs, links = build(case)
     run(sys.executable, 'i586/check-instructions.py', *sorted({str(path) for name, path in programs.items()
                                                                 if not name.endswith('.sh')}), stdout=subprocess.DEVNULL)
     items = [f'{name}={path}' for name, path in programs.items() if not name.startswith('/')]
-    items.append(f'rootfs.tar={rootfs(case, programs)}')
+    items.append(f'rootfs.tar={rootfs(case, programs, links)}')
     script = OUT / f'{case}.conf'
     script.write_text(conf)
     run('i586/build.sh', 'bundle', f'linux-{case}', script, 'dross-unixd=unixd', *items, stdout=subprocess.DEVNULL)
