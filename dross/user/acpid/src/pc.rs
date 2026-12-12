@@ -483,6 +483,12 @@ fn log_thermal(runtime: &mut Runtime, zone: &CStr) {
 }
 
 /// On the VAIO: until USB is taken from the BIOS, the EC is the BIOS's emulation's too. False if a stop came first.
+///
+/// The SCI's line is bound by now, and on the VAIO the USB controllers starting meanwhile share it. Every wake here
+/// answers it at once: ACPI mode is not on yet, so the firmware raises no SCI and the interrupt was another device's.
+/// This wait takes the SCI's bit off the notification, so the loop after it never sees that interrupt; unanswered,
+/// it kept line 9 shut for the whole session (vaio-c1msx desktop-1, 2026-12-12: 0.0 interrupts/s on line 9, usbd on
+/// its timer).
 fn wait_for_usb(channel: Handle, host: &Platform, service: &Service) -> bool {
     let wake = host.wake();
     let _ = sys::channel_bind(channel, wake, BIOS_USB);
@@ -508,6 +514,7 @@ fn wait_for_usb(channel: Handle, host: &Platform, service: &Service) -> bool {
                         return false;
                     }
                     let _ = sys::notify_wait(wake, sys::after_ms(LOOK_MS));
+                    host.answer_sci();
                 }
             }
         }
@@ -519,6 +526,7 @@ fn wait_for_usb(channel: Handle, host: &Platform, service: &Service) -> bool {
             println!("acpid: still waiting for bios-usb ({} s)", (said - started) / 1_000_000_000);
         }
         let _ = sys::notify_wait(wake, sys::after_ms(LOOK_MS));
+        host.answer_sci();
     }
 }
 

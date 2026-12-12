@@ -353,6 +353,11 @@ impl Platform {
     }
     /// The SCI's line fired (`interrupt`), or the loop looks without one: runs uACPI's handler, which clears what
     /// it found, then answers the kernel so the line opens again for its other owners. True if it found an event.
+    ///
+    /// A look answers too. The line's interrupt may have come while some other wait of acpid's had the notification
+    /// (the start's wait for USB, which takes the same bits): its bit is gone, but the kernel holds the line shut,
+    /// for the SCI and every PCI function on the VAIO's line 9 alike, until this owner answers. The look then answers
+    /// what nothing else did, within `LOOK_MS`. An answer the kernel isn't owed changes nothing.
     pub fn service_sci(&self, interrupt: bool) -> bool {
         let mut claimed = false;
         if !self.irq_masked.load(Ordering::Acquire) && self.irq_depth.load(Ordering::Acquire) == 0 {
@@ -371,11 +376,15 @@ impl Platform {
             if claimed {
                 self.sci_claimed.fetch_add(1, Ordering::Relaxed);
             }
-            if let Some((_, irq)) = *self.sci_irq.lock() {
-                let _ = sys::irq_ack(irq);
-            }
         }
+        self.answer_sci();
         claimed
+    }
+    /// Answers the SCI's line, if it is bound: whatever raised it has been served, or wasn't the SCI.
+    pub fn answer_sci(&self) {
+        if let Some((_, irq)) = *self.sci_irq.lock() {
+            let _ = sys::irq_ack(irq);
+        }
     }
     /// The SCI on its line: level-triggered and shared, as ACPI has it. A line another owner already took as an edge
     /// keeps that trigger (the kernel refuses to change it under them), which loses an SCI that comes while another
