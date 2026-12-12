@@ -15,22 +15,24 @@
 # program that starts is copied again into memory of its own, so the bundle carries only the system, the session and
 # the launcher; the apps (5 to 8 MB each) and the file chooser are on the data disk (catalog.toml's [platforms.vaio]
 # `disk`), read only when they start. i586/build-graph.py refuses a bundle over its share (BUNDLE_BUDGET, 24 MiB).
-# Measured on vaio-vm at 112 MB under KVM with memory-check between the graph's stages (59683f057; the logs are in
-# results/vaio-c1msx-target-mem-20261212 of the port's worktree). Of the 110 MiB the kernel manages:
-#   kernel, its 4 MiB heap and the 22.4 MiB bundle    29 MiB   (its "boot ok" line: 81 MiB free)
-#   init, pcid, serviced                              13
-#   powerd                                            <1
-#   fsd, with no disk to mount                         4
-#   resource service and settings service             8
-#   session and window server at 800x600              8
-#   launcher                                           9
-#   tray                                               9
-#   left for apps                                     30       (the session's "vitals" line)
-# One app at a time: Notepad opened its window and left about 1 MiB (measured with its program in the bundle too);
-# Scrawl and Six, measured the same way, got no memory for their canvases and exited. TO FILL (IDE and disk-in-a-file
-# lanes): fsd's writable mount takes up to 44 MiB more (its 32 MiB write queue, 4 MiB of block cache and its read cache
-# 8 MiB at a time, user/fsd/README.md), more than is left, so the data disk needs fsd sized for this machine or less of
-# the desktop resident.
+# Measured on vaio-vm at 112 MB under KVM with memory-check between the graph's stages, with this graph's drivers and
+# fsd's writable mount of the data disk (8b1a9b6b7, 2026-12-12; vaio-vm has no filedisk). Of the 110 MiB the kernel
+# manages:
+#   kernel, its 4 MiB heap and the 23.1 MiB bundle    30 MiB   (its "boot ok" line: 80 MiB free)
+#   init, pcid, serviced, powerd                       8
+#   usbd (two runs), i8042d, atad, acpid              10
+#   fsd, before its mount                              3
+#   fsd's writable mount of the data disk             16       (32-bit sizes: 4 MiB block cache, 8 MiB write queue)
+#   resource service and settings service              4
+#   session and window server at 800x600               7
+#   launcher and tray                                 12
+#   left for apps                                     20       (the session's "vitals" line)
+# The Linux layer doesn't fit: unixd, unix-netd and the i586 root add 18.3 MiB to the bundle (rootfs.tar 9.1, the
+# Terminal's oscar-term 5.8, unix-netd 2.6, unixd 0.8), and running them takes more: Dropbear 8.7 MiB, logd 8.4,
+# unix-netd 4.8, unixd 3 beyond its root. With it, at 112 MB the launcher and tray got NoMemory with 0 MiB free after
+# the services; at 192 MB the session was ready with the Terminal open using about 148 MiB of what the kernel manages,
+# 38 more than this machine has, and Doom then took about 34 more. Until something gives that room, the image has no
+# Linux layer (catalog.toml's Terminal and Doom exceptions).
 arch = "i586"
 # Made on its first connection, on its own disk: no private key goes into the image.
 ssh-hostkey = "device:/disk/.ssh"
