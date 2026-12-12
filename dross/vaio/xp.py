@@ -99,7 +99,11 @@ def grub_cfg(halt=False):
     button) brings the machine back to XP. Otherwise the default is XP once `setup` has set dross_default=xp, and
     Dross before that, with 3 seconds to choose another."""
     import disk
-    menu = disk.GRUB_CFG.replace('multiboot /dross/kernel\n', 'multiboot /dross/kernel end=halt\n') if halt else disk.GRUB_CFG
+    # Every restart on the machine is a switch-off and the clock's alarm (restart=cycle): a warm one after USB drivers
+    # have run stops in the BIOS at "0211: Keyboard error" until F1 (HARDWARE.md, "Restarts").
+    menu = disk.GRUB_CFG.replace('multiboot /dross/kernel\n', 'multiboot /dross/kernel restart=cycle\n')
+    if halt:
+        menu = menu.replace('multiboot /dross/kernel restart=cycle\n', 'multiboot /dross/kernel restart=cycle end=halt\n')
     return menu + f"""
 # One run for vaio/xp.py `boot`: the kernel restarts the machine when the run ends, passed or failed (end=reset), and
 # draws large letters for the camera (font=large); dross_args adds to that (`boot` gives end=cycle there, which wins).

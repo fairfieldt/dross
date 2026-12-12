@@ -49,8 +49,15 @@ class BootIni(unittest.TestCase):
 
     def test_end_halt_reaches_every_dross_entry(self):
         cfg = xp.grub_cfg(halt=True)
+        entries = xp.grub_cfg().count('multiboot /dross/kernel restart=cycle\n')
+        self.assertGreater(entries, 0)
         self.assertNotIn('multiboot /dross/kernel\n', cfg)
-        self.assertEqual(cfg.count('multiboot /dross/kernel end=halt\n'), xp.grub_cfg().count('multiboot /dross/kernel\n'))
+        self.assertEqual(cfg.count('multiboot /dross/kernel restart=cycle end=halt\n'), entries)
+
+    def test_every_restart_on_the_machine_is_a_cycle(self):
+        import disk
+        self.assertNotIn('multiboot /dross/kernel\n', xp.grub_cfg())
+        self.assertEqual(xp.grub_cfg().count('restart=cycle'), disk.GRUB_CFG.count('multiboot /dross/kernel\n'))
 
     def test_acpi_tables_from_a_registry_export(self):
         export = ('Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\HARDWARE\\ACPI]\r\n\r\n'

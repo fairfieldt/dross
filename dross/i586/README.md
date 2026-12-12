@@ -139,7 +139,8 @@ deliver.
 
 A run nobody attends ends as its command line says: `end=halt` halts with the log on the screen, `end=reset`
 restarts the machine and `end=cycle` switches it off and on again (each after `end-hold=` seconds, 20 by default).
-The cycle sets the battery clock's alarm 10 s ahead and enables it as a wake event (PM1 RTC_EN), then enters ACPI
+`restart=cycle` makes every restart the cycle, a shell's reboot and the launcher's Restart too; the VAIO's GRUB
+entries give it (`vaio/xp.py`), and `end=cycle` is `end=reset` with it. The cycle sets the battery clock's alarm 10 s ahead and enables it as a wake event (PM1 RTC_EN), then enters ACPI
 S4 where the FADT says the alarm wakes the machine from it (its RTC_S4 flag), else S5; if the machine is still
 running 3 s later it restarts instead. Where the FADT names day-of-month and month alarm registers (DAY_ALRM,
 MON_ALRM) they are set too: the VAIO's BIOS leaves day 13 in its, and an alarm on the time alone never fires. A

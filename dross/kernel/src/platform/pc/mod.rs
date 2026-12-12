@@ -242,8 +242,23 @@ pub mod power {
         }
     }
 
-    /// Restarts the machine (a shell's reboot, the launcher's Restart).
+    /// The command line's `restart=cycle` (or `end=cycle`): every restart is `cycle`, the machine switched off and
+    /// on again by the clock's alarm, not a warm restart.
+    static CYCLE_ON_RESTART: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    pub fn set_cycle_on_restart() {
+        CYCLE_ON_RESTART.store(true, Ordering::Relaxed);
+    }
+
+    /// Restarts the machine (a shell's reboot, the launcher's Restart): warm, or with `restart=cycle` by `cycle`.
     pub fn reset() -> ! {
+        if CYCLE_ON_RESTART.load(Ordering::Relaxed) {
+            cycle()
+        }
+        warm_reset()
+    }
+
+    fn warm_reset() -> ! {
         crate::log_ring::finish();
         crate::arch::disable_interrupts();
         // SAFETY: each of these is a reset request on a PC; the first that works ends everything. The firmware's
@@ -354,7 +369,7 @@ pub mod power {
         let (writes, wake) = (CYCLE_SLEEP.load(Ordering::Relaxed), CYCLE_WAKE.load(Ordering::Relaxed));
         if writes == 0 || wake == 0 {
             crate::println!("pc: no ACPI sleep state the clock can wake described; restarting instead");
-            reset()
+            warm_reset()
         }
         let (event, length) = (wake as u16, (wake >> 16) as u8);
         let (day_register, month_register, state) = ((wake >> 24) as u8, (wake >> 32) as u8, (wake >> 40) as u8);
@@ -400,7 +415,7 @@ pub mod power {
         sleep(writes);
         crate::time::delay_us(3_000_000);
         crate::println!("pc: still running 3 s after ACPI S{state}; restarting instead");
-        reset()
+        warm_reset()
     }
 
     /// The command line's `end=halt`: every run ends halted with its log on the screen, a passed one too.
@@ -420,13 +435,7 @@ pub mod power {
         RESET_AT_END.store(hold_seconds.min(3600), Ordering::Relaxed);
     }
 
-    /// The command line's `end=cycle`: as `end=reset`, but the machine is switched off and on again (`cycle`).
-    static CYCLE_AT_END: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-    pub fn set_cycle_at_end(hold_seconds: u64) {
-        set_reset_at_end(hold_seconds);
-        CYCLE_AT_END.store(true, Ordering::Relaxed);
-    }
 
     /// Ends the run, which passed if `ok`. On the machine a passed run powers off, and a failed one halts with its
     /// last lines on the screen, the only place this machine can show them (`end=halt`: a passed one too;
@@ -436,14 +445,10 @@ pub mod power {
         debug_exit(ok);
         let hold = RESET_AT_END.load(Ordering::Relaxed);
         if hold != u64::MAX {
-            let cycling = CYCLE_AT_END.load(Ordering::Relaxed);
-            let next = if cycling { "switching off and on again" } else { "restarting" };
+            let next = if CYCLE_ON_RESTART.load(Ordering::Relaxed) { "switching off and on again" } else { "restarting" };
             crate::println!("pc: the run {}; {next} in {hold} s", if ok { "passed" } else { "failed" });
             for _ in 0..hold {
                 crate::time::delay_us(1_000_000);
-            }
-            if cycling {
-                cycle()
             }
             reset()
         }
@@ -493,14 +498,17 @@ extern "C" fn pc_boot(magic: u32, info: u32) -> ! {
     for word in info.command_line().split_whitespace() {
         match word {
             "end=halt" => power::set_halt_at_end(),
+            // end=cycle is end=reset with restart=cycle.
             "end=reset" | "end=cycle" => {
                 let hold = info.command_line().split_whitespace().find_map(|w| w.strip_prefix("end-hold=")?.parse().ok());
+                power::set_reset_at_end(hold.unwrap_or(20));
                 if word == "end=cycle" {
-                    power::set_cycle_at_end(hold.unwrap_or(20))
-                } else {
-                    power::set_reset_at_end(hold.unwrap_or(20))
+                    power::set_cycle_on_restart()
                 }
             }
+            // Every restart a switch-off and the clock's alarm (power::cycle): the VAIO's GRUB entries give it, for
+            // the BIOS's "0211: Keyboard error" after a warm one (vaio/HARDWARE.md, "Restarts").
+            "restart=cycle" => power::set_cycle_on_restart(),
             // The console's large letters on any screen: for a camera reading a small panel (the VAIO's 1280x600
             // gives 80 columns and 18 rows).
             "font=large" => crate::fbcon::use_large_font(),
