@@ -18,7 +18,8 @@ network-optional = true
 [base]
 # Three writers on the seat: the two OHCI controllers' usbd and i8042d (QEMU has no SPIC for acpid to add).
 channels = ["channel seat 3", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
-            "channel acpi-events", "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready"]
+            "channel acpi-events", "channel audioadmin", "channel micadmin", "channel audiocontrol", "channel sessiondone",
+            "channel powersystem", "channel powermenu", "channel powerready"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -50,7 +51,15 @@ drivers = [
     "ioport acpi-pm 0x600 0x40", "ioport acpi-gpe 0xafe0 4", "ioport acpi-smi 0xb2 1", "ioport acpi-cpuhp 0xaf00 0x0c",
     "physical acpi-hpet 0xfed00000 0x1000", "gsi acpi-sci 9 1",
     "service acpid @acpi=firmware @acpi-pm=ports/0x600/0x40 @acpi-gpe=ports/0xafe0/4 @acpi-smi=ports/0xb2/1 @acpi-cpuhp=ports/0xaf00/0x0c @acpi-hpet=region/0xfed00000/0x1000 @acpi-sci=sci @acpi-events=events %machine=pc %pci=firmware",
+    # The VAIO's audio line as it is (vaio.toml), so this graph and its memory are the machine's. QEMU has no ALi M5451:
+    # audiod says so, gives settingsd no volume and waits for its stop; programs run silent and the Recorder says it
+    # has no microphone.
+    "service audiod @audioadmin=services @micadmin=microphone @audiocontrol=control @resource/dma-physical=resource/dma-physical",
 ]
+rules = "audio:audio,microphone:microphone,microphone/state:microphone"
+tray-rules = "microphone/state:microphone"
+broker = "@audioadmin=admin/audio @micadmin=admin/microphone"
+settingsd = "@audiocontrol=volume"
 launcher = "@powermenu=power-menu"
 # The data volume is partition 2 of the disk's MBR table (i586/disk.py), which fsd reads when given its number.
 fsd = "%partition=2"

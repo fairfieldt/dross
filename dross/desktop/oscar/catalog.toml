@@ -314,7 +314,8 @@ disk = ["browser", "ladybird", "python", "linux-root", "webb3", "lichess", "rag"
 # partition on vaio-vm and the disk in a file on C: (filedisk) on the machine. Each other capability comes with the lane
 # of the port that brings it, which adds it here and removes the exceptions it ends: `network` with the AX88179 on
 # OHCI, `linux` once unixd's i386 personality and the i586 root (which build and run: Terminal and Doom) fit in the
-# 112 MB with the desktop (vaio.toml, Memory), `audio` with the ALi M5451.
+# 112 MB with the desktop (vaio.toml, Memory). `audio` and `microphone` are the ALi M5451's (user/audiod, `m5451`); on
+# vaio-vm, which has none, programs run silent and the Recorder says it has no microphone.
 # 112 MB can't hold the apps' programs in the image (5 to 8 MB each for i586, and a program's image is copied again when
 # it starts): the image carries the desktop's own parts, and the apps are on the data disk, which i586/build-graph.py
 # makes with them in it (tools/ship.py --missing once the machine has SSH), the file chooser too: it chooses from the
@@ -322,7 +323,7 @@ disk = ["browser", "ladybird", "python", "linux-root", "webb3", "lichess", "rag"
 [platforms.vaio]
 arch = "i586"
 builder = "i586/build-graph.py"
-provides = ["files"]
+provides = ["files", "audio", "microphone"]
 disk = ["notepad", "scrawl", "recorder", "six", "oscar-chat", "controls", "gps", "settings", "camera", "file-chooser"]
 ship-exception = "No SSH: Dropbear is in the Linux layer, which doesn't fit in the 112 MB with the desktop yet (vaio.toml, Memory); and tools/ship.py knows x86_64, AArch64 and RISC-V machines, not 32-bit x86."
 
