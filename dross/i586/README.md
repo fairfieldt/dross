@@ -222,6 +222,19 @@ names the line (`irq: line 9 still asked after its owners answered ...`).
 The clock is the time stamp counter, measured against the 8254 at boot. The 8254's channel 0 gives the
 scheduler its one-shot timer (`platform/pc/pit.rs`).
 
+With nothing to run the CPU halts (`HLT`) until an interrupt. The kernel has no periodic tick: the 8254 counts
+only to the next sleeper's deadline, and a deadline further off than one count covers (about 51 ms) takes
+several. The vitals line says what woke the CPU (`platform/pc/wakes.rs`): `idle: N wakes/s from halt;
+interrupts/s: timer T (stretches S), line L n`, where stretches are the timer's interrupts before a deadline.
+
+On a Transmeta CPU with LongRun the kernel holds its registers (`platform/pc/longrun.rs`, `cpufreq.rs`): at boot it
+lets LongRun choose the speed from the whole range with the firmware's leaning, after checking that the time stamp
+counter keeps one rate at the slowest speed and the fastest (if not, the speed stays at the top). powerd, holding
+`resource/cpu-performance`, moves the window with `CPU_PERFORMANCE` (`dross_abi::cpu_performance`): leaning to
+performance on the charger and to economy on battery. The log has `longrun:` lines and the vitals line the speed,
+voltage and window. On any other CPU none of this runs and `CPU_PERFORMANCE` says NotSupported.
+`kernel/tools/longrun-check` checks the register protocol against a model of the CPU.
+
 ## Devices
 
 Drivers are user programs, as everywhere (ARCHITECTURE.md). The kernel keeps ports 0x20-0x21, 0x40-0x43,

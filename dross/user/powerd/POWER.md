@@ -259,6 +259,18 @@ require the baseline operations and accept extra bits. The previously retained
 statecheck ELF hardcoded mask3 and must be rebuilt before pairing with this
 new powerd; its old artifact identity is not changed or silently reused.
 
+## CPU performance window
+
+Where the graph grants `cpu-performance` (the VAIO's `resource/cpu-performance`),
+powerd reads the CPU's state once with `CPU_PERFORMANCE` and logs it, then sets
+the window on each change of the adapter state its source reports
+(`cpu_performance.rs`): the whole range, leaning to performance on the charger
+and to economy on battery. The hardware chooses the speed inside it. Until the
+adapter state is known the kernel's boot window stays. NotSupported (a CPU whose
+speed the kernel doesn't govern, such as QEMU's) ends the policy; a refused
+window is not retried until the source changes. The kernel owns the registers
+and checks every window (`dross_abi::cpu_performance`).
+
 ## Current lid state
 
 The optional private `lid` channel connects only `powerd` and the existing sole
