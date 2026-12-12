@@ -6,9 +6,9 @@ Pentium lacks.
 
   usage: i586/test-disk.py KERNEL BUNDLE OUT [--accel kvm|tcg]
 
-KERNEL and BUNDLE are i586/build.sh's self-test build. OUT gets the image, each boot's serial log and a picture of
-its last screen (PNG). The image has a data partition too, and every boot is of that one image as the IDE disk of a
-240 MB Pentium PC:
+KERNEL and BUNDLE are i586/build.sh's self-test build. OUT gets the images, each boot's serial log and a picture of
+its last screen (PNG). The image has a data partition too, and every boot but the last is of that one image as the
+IDE disk of a 112 MB Pentium PC, the memory the VAIO shows:
 
   layout       No boot: the image as other programs read it. sfdisk reads the partition table, dosfstools' fsck.fat
                checks the boot partition, GRUB's own filesystem code (grub-fstest) compares the kernel and the bundle
@@ -22,11 +22,22 @@ its last screen (PNG). The image has a data partition too, and every boot is of 
                hold the end of the log, cell for cell.
   no-mode      A standard VGA with too little memory for any 32-bit mode: GRUB falls back to text, and the kernel's
                log is on the text screen.
-  text-entry   The menu's second entry: the text screen on a card that has the modes."""
+  text-entry   The menu's second entry: the text screen on a card that has the modes.
+  ntldr        The way the VAIO starts Dross beside Windows XP (vaio/xp.py, i586/grub.py), on the RV100: a disk
+               like the VAIO's, with one NTFS partition at sector 63 that has g2ldr and g2ldr.mbr in its root and
+               /dross/grub.cfg (disk.py's menu), /dross/kernel and /dross/bundle. mkntfs formats it as XP formats
+               such a disk (4 KiB clusters, 255 heads and 63 sectors a track), and wimlib fills it without
+               mounting it. QEMU can't run NTLDR, so the disk's first sector does NTLDR's part for a boot.ini line
+               naming a file: it loads g2ldr.mbr, from sectors 1-16 rather than from C:, whole at 0000:7C00 and
+               jumps there. From there on it is the machine's chain: g2ldr.mbr finds g2ldr on the NTFS partition,
+               g2ldr's embedded configuration finds /dross/grub.cfg, and the default entry boots as on the disk.
+               Not tested: NTLDR and boot.ini, and an NTFS volume that XP made and used (fragmented or compressed
+               files, a root directory of many index blocks)."""
 import argparse
 import json
 from pathlib import Path
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -37,6 +48,7 @@ import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import disk  # noqa: E402
+import grub  # noqa: E402
 
 CARDS = {'std': ['-vga', 'std'], 'rv100': ['-vga', 'none', '-device', 'ati-vga,model=rv100']}
 PASSED = ['selftest: 126 passed, 0 failed', 'init: all checks passed']
@@ -49,6 +61,39 @@ CELL = (7, 16)
 SBIN = Path('/usr/sbin')
 # What GRUB's pager says under a screenful, until a key.
 MORE = '--MORE--'
+
+# Sector 0 of the ntldr disk: what NTLDR does for a boot.ini line naming a file, from sectors 1-16. It moves itself
+# out of the way, reads the 16 sectors to 0000:7C00 with the BIOS's extended read, and jumps there, DL still the
+# drive the BIOS booted.
+NTLDR = bytes([
+    0xfa,                           # 7c00  cli
+    0x31, 0xc0,                     #       xor ax, ax
+    0x8e, 0xd0,                     #       mov ss, ax
+    0xbc, 0x00, 0x7c,               #       mov sp, 0x7c00
+    0x8e, 0xd8,                     #       mov ds, ax
+    0x8e, 0xc0,                     #       mov es, ax
+    0xfb,                           #       sti
+    0xfc,                           #       cld
+    0xbe, 0x00, 0x7c,               #       mov si, 0x7c00
+    0xbf, 0x00, 0x06,               #       mov di, 0x0600
+    0xb9, 0x00, 0x01,               #       mov cx, 256
+    0xf3, 0xa5,                     #       rep movsw
+    0xea, 0x1e, 0x06, 0x00, 0x00,   #       jmp 0000:061e, the next line, moved
+    0xbe, 0x30, 0x06,               # 061e  mov si, 0x0630, the packet, moved
+    0xb4, 0x42,                     #       mov ah, 0x42
+    0xcd, 0x13,                     #       int 0x13
+    0x72, 0x05,                     #       jc 062c
+    0xea, 0x00, 0x7c, 0x00, 0x00,   #       jmp 0000:7c00
+    0xf4,                           # 062c  hlt
+    0xeb, 0xfd,                     #       jmp 062c
+    0x90,                           #       nop
+    0x10, 0x00, 0x10, 0x00,         # 0630  a 16-byte packet: 16 sectors
+    0x00, 0x7c, 0x00, 0x00,         #       to 0000:7c00
+    1, 0, 0, 0, 0, 0, 0, 0,         #       from sector 1
+])
+# Where XP puts its one partition, and its type: NTFS.
+WINDOWS_FIRST = 63
+NTFS = 0x07
 
 
 class Failure(Exception):
@@ -66,7 +111,7 @@ class Machine:
         # -no-shutdown: the machine stays, stopped, when the guest powers off, so its last screen can be read.
         # snapshot=on: whatever the guest writes, the image stays as it was made.
         self.process = subprocess.Popen(
-            ['qemu-system-i386', '-machine', f'pc,accel={accel}', '-cpu', 'pentium', '-m', '240', '-display', 'none',
+            ['qemu-system-i386', '-machine', f'pc,accel={accel}', '-cpu', 'pentium', '-m', '112', '-display', 'none',
              '-serial', f'file:{self.log}', '-no-reboot', '-no-shutdown',
              '-qmp', f'unix:{self.monitor},server=on,wait=off',
              '-drive', f'file={image},if=ide,format=raw,snapshot=on'] + display)
@@ -311,6 +356,38 @@ def modes(image, out, card, accel):
     return offered
 
 
+def windows(image, kernel, bundle):
+    """The ntldr disk (see the description above)."""
+    with tempfile.TemporaryDirectory() as scratch:
+        scratch = Path(scratch)
+        loader, mbr = grub.g2ldr(grub.directory(scratch / 'grub'), disk.MODULES)
+        files = {'g2ldr': loader, 'g2ldr.mbr': mbr, 'dross/grub.cfg': disk.GRUB_CFG.encode(),
+                 'dross/kernel': Path(kernel).read_bytes(), 'dross/bundle': Path(bundle).read_bytes()}
+        for path, content in files.items():
+            (scratch / 'c' / path).parent.mkdir(parents=True, exist_ok=True)
+            (scratch / 'c' / path).write_bytes(content)
+        volume = scratch / 'c.img'
+        with volume.open('wb') as made:
+            made.truncate(max(64 * disk.MIB, -(-(sum(map(len, files.values())) + 32 * disk.MIB) // disk.MIB) * disk.MIB))
+        for command in ([SBIN / 'mkntfs', '-F', '-Q', '-q', '-s', '512', '-c', '4096', '-p', str(WINDOWS_FIRST),
+                         '-H', '255', '-S', '63', '-L', 'WINXP', volume],
+                        ['wimcapture', scratch / 'c', scratch / 'c.wim', '--no-acls', '--compress=none'],
+                        ['wimapply', scratch / 'c.wim', volume]):
+            made = subprocess.run(command, capture_output=True, text=True)
+            if made.returncode:
+                raise Failure(f'ntldr: {Path(command[0]).name}:\n{made.stdout}{made.stderr}')
+        sectors = volume.stat().st_size // disk.SECTOR
+        first = bytearray(disk.SECTOR)
+        first[:len(NTLDR)] = NTLDR
+        first[0x1be:0x1fe] = disk.partition_table([(NTFS, WINDOWS_FIRST, sectors)])
+        first[510:] = b'\x55\xaa'
+        with Path(image).open('wb') as out, volume.open('rb') as source:
+            out.write(first + mbr)
+            out.seek(WINDOWS_FIRST * disk.SECTOR)
+            shutil.copyfileobj(source, out, disk.MIB)
+    return files
+
+
 def main():
     parser = argparse.ArgumentParser(description='Checks the i586 disk image and boots it in QEMU.')
     parser.add_argument('kernel')
@@ -327,14 +404,19 @@ def main():
     asked = [tuple(map(int, mode.split('x')[:2])) for mode in disk.MODES]
     try:
         layout(image, partitions, arguments.kernel, arguments.bundle, data)
+        chosen = {}
         for card, display in CARDS.items():
             offered = modes(image, out, card, arguments.accel)
-            expected = next((mode for mode in asked if mode in offered), None)
-            if expected is None:
+            chosen[card] = next((mode for mode in asked if mode in offered), None)
+            if chosen[card] is None:
                 raise Failure(f'{card}: its BIOS has none of {disk.MODES}')
-            framebuffer(image, out, card, arguments.accel, display, expected)
+            framebuffer(image, out, card, arguments.accel, display, chosen[card])
         text_console(image, out, 'no-mode', arguments.accel, ['-vga', 'none', '-device', 'VGA,vgamem_mb=1'])
         text_console(image, out, 'text-entry', arguments.accel, CARDS['std'], entry=1)
+        files = windows(out / 'ntldr.img', arguments.kernel, arguments.bundle)
+        print(f'ntldr: g2ldr {len(files["g2ldr"])} bytes and g2ldr.mbr on an NTFS partition at sector '
+              f'{WINDOWS_FIRST}, with /dross/grub.cfg, /dross/kernel and /dross/bundle')
+        framebuffer(out / 'ntldr.img', out, 'ntldr', arguments.accel, CARDS['rv100'], chosen['rv100'])
     except Failure as failure:
         raise SystemExit(f'test-disk.py: {failure}')
     print('test-disk.py: passed')

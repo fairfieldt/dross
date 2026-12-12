@@ -40,13 +40,21 @@ boots it there and brings the log back:
 A disk image that a BIOS boots, for the machine's hard disk or a USB stick, and the test that boots it in QEMU:
 
 ```sh
-./i586/disk.py target/i586/disk.img target/i586/dross target/i586/selftest.bundle [--data EXT4]
-./i586/test-disk.py target/i586/dross target/i586/selftest.bundle target/i586/disk-test
+./i586/disk.py target/i586/disk.img target/i586/selftest.kernel target/i586/selftest.bundle [--data EXT4]
+./i586/test-disk.py target/i586/selftest.kernel target/i586/selftest.bundle target/i586/disk-test
 ```
 
-Both run on the Linux machine: `disk.py` needs GRUB's `grub-mkimage` (GRUB 2.12) and `test-disk.py` QEMU with
-KVM, `sfdisk`, `fsck.fat` and `grub-fstest`. Of this tree they need only `i586/*.py` and `tools/pinned.py`, in
-those two directories, and a build.
+GRUB's two files for starting Dross from Windows XP's loader (see "On the Sony VAIO"):
+
+```sh
+./i586/grub.py g2ldr target/i586/g2ldr        # target/i586/g2ldr/g2ldr and target/i586/g2ldr/g2ldr.mbr
+```
+
+All three run on the Linux machine: `disk.py` and `grub.py` need GRUB's `grub-mkimage` (GRUB 2.12), and
+`test-disk.py` QEMU with KVM, `sfdisk`, `fsck.fat`, `grub-fstest`, `mkntfs` (ntfs-3g) and wimlib's
+`wimcapture` and `wimapply`. Of this tree they need only `i586/*.py` and `tools/pinned.py`, in those two
+directories, and a build. `test-disk.py` also boots the XP chain from `g2ldr.mbr` on, on an NTFS disk like the
+VAIO's; its description says what it stands in for.
 
 ## Native programs
 
@@ -91,6 +99,10 @@ after each boot):
 ./vaio/xp.py install target/i586/NAME.kernel target/i586/NAME.bundle G2LDR G2LDR_MBR
 ./vaio/xp.py uninstall
 ```
+
+G2LDR and G2LDR_MBR are what `./i586/grub.py g2ldr DIR` writes on the Linux machine: `g2ldr.mbr` as the pinned
+GRUB package has it, and `g2ldr`, GRUB with every module the menu needs and a configuration that finds
+`/dross/grub.cfg` on any partition (`grub.py` describes both).
 
 `vaio/test_xp.py` checks the boot.ini edits; the rest is proven only on the machine.
 
