@@ -365,23 +365,26 @@ impl Usb {
             Ended::Failed
         })?;
         match self.wait_for(x, end, Some(s.address)) {
-            Some(d) if d.cc == 0 => Ok(d.actual),
-            Some(d) if d.cc == cc::STALL => Err(Ended::Stalled),
-            Some(d) => {
+            Ok(d) if d.cc == 0 => Ok(d.actual),
+            Ok(d) if d.cc == cc::STALL => Err(Ended::Stalled),
+            Ok(d) => {
                 println!("disk: {} transfer of {len} bytes ended with {} ({}) after {} bytes", if input { "in" } else { "out" },
                     crate::ohci_hw::cc_name(d.cc), d.cc, d.actual);
                 Err(Ended::Failed)
             }
-            None => {
+            Err(why) => {
                 self.abandon(ed);
-                if let Some(why) = self.e.dead {
-                    println!("disk: the controller failed during a transfer ({why})");
-                    Err(Ended::Failed)
-                } else if self.gone(s.address) {
-                    println!("disk: removed during a transfer");
-                    Err(Ended::Failed)
-                } else {
-                    Err(Ended::TimedOut)
+                match why {
+                    Unfinished::Dead => {
+                        println!("disk: the controller failed during a transfer ({})", self.e.dead.unwrap_or("?"));
+                        Err(Ended::Failed)
+                    }
+                    // Failed, not timed out: a disk that left gets no reset.
+                    Unfinished::Left => {
+                        println!("disk: removed during a transfer");
+                        Err(Ended::Failed)
+                    }
+                    Unfinished::Late => Err(Ended::TimedOut),
                 }
             }
         }

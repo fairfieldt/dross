@@ -45,6 +45,14 @@ const INPUTS: usize = 4;
 const DATA: usize = 512;
 const DATA_MAX: usize = 4096 - DATA;
 
+/// Why a wait ended without its transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unfinished {
+    Late,
+    Dead,
+    Left,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hid {
     Keyboard,
@@ -130,9 +138,9 @@ impl Usb {
         }
     }
 
-    /// Waits for transfer `xfer` until `end`, serving the controller meanwhile; None if the time ran out, the
+    /// Waits for transfer `xfer` until `end`, serving the controller meanwhile; Err if the time ran out, the
     /// controller died, or the device at `watch` left. The transfer is then still queued: `abandon` its endpoint.
-    fn wait_for(&mut self, xfer: u32, end: u64, watch: Option<u8>) -> Option<Done> {
+    fn wait_for(&mut self, xfer: u32, end: u64, watch: Option<u8>) -> Result<Done, Unfinished> {
         loop {
             self.e.service();
             // A wait further in (a hub port looked at by `gone`, say) may have set this transfer's end aside.
@@ -147,15 +155,18 @@ impl Usb {
                     self.dispatch(d, true);
                 }
             }
-            if found.is_some() {
-                return found;
+            if let Some(done) = found {
+                return Ok(done);
             }
-            if self.e.dead.is_some() || sys::clock() >= end {
-                return None;
+            if self.e.dead.is_some() {
+                return Err(Unfinished::Dead);
+            }
+            if sys::clock() >= end {
+                return Err(Unfinished::Late);
             }
             if let Some(address) = watch && self.gone(address) {
                 println!("{}: left during a transfer", self.at(address));
-                return None;
+                return Err(Unfinished::Left);
             }
             let _ = self.e.irq.wait(end.min(sys::after_ms(20)));
         }
@@ -234,12 +245,12 @@ impl Usb {
         let data = (len > 0).then_some((page + DATA as u32, len, setup[0] & 0x80 != 0));
         let Ok(x) = self.e.control(ed, page + SETUP as u32, data) else { return Err(cc::NOT_ACCESSED) };
         match self.wait_for(x, sys::after_ms(ms), None) {
-            Some(done) if done.cc == 0 => {
+            Ok(done) if done.cc == 0 => {
                 dma_acquire();
                 Ok(done.actual.saturating_sub(8))
             }
-            Some(done) => Err(done.cc),
-            None => {
+            Ok(done) => Err(done.cc),
+            Err(_) => {
                 self.abandon(ed);
                 Err(cc::NOT_ACCESSED)
             }
