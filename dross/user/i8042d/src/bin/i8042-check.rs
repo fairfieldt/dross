@@ -19,6 +19,9 @@
 //!
 //! Bootstrap: `seat` (the other end of i8042d's channel), `initctl` (the operator's end of init's control channel)
 //! and `serial` (ioport 0x2f8 8).
+//!
+//! On a machine with no second serial port (the Sony VAIO has none), give it `seat` alone and `%seconds=N`: it logs
+//! what is typed and moved for N seconds, then ends, which passes.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -80,10 +83,51 @@ fn order(initctl: Handle, op: Op) -> Result<Handle, Error> {
     Ok(client)
 }
 
+/// Logs the seat's records for `seconds`, then ends: for a person typing at a machine with no way to send orders.
+fn watch(seat: Handle, seconds: u64) -> i32 {
+    let wake = sys::notify_create().expect("notification");
+    sys::channel_bind(seat, wake, SEAT).expect("seat channel");
+    let mut writers = SeatWriters::default();
+    let mut bytes = [0u8; 1024];
+    let end = sys::after_ms(seconds * 1000);
+    println!("ready: type and move the stick; every record is shown for {seconds} s");
+    loop {
+        loop {
+            match sys::channel_read(seat, &mut bytes, &mut [], 0) {
+                Ok((length, _)) => match Packet::decode(&bytes[..length]) {
+                    Ok(packet) => {
+                        let mut messages = Vec::new();
+                        if let Some(reset) = writers.take(packet, |message| messages.push(message)) {
+                            println!("reset run {} released {}", reset.run, reset.released);
+                        }
+                        for message in &messages {
+                            println!("{}", show(message));
+                        }
+                    }
+                    Err(fault) => println!("a record the window server would refuse: {fault:?}"),
+                },
+                Err(Error::ShouldWait | Error::TimedOut) => break,
+                Err(error) => {
+                    println!("the seat is gone: {error:?}");
+                    return 1;
+                }
+            }
+        }
+        if sys::clock() >= end {
+            println!("done after {seconds} s");
+            return 0;
+        }
+        let _ = sys::notify_wait(wake, end);
+    }
+}
+
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("i8042-check bootstrap");
+    if let (Some(seat), None, Some(seconds)) = (b.handle("seat"), b.handle("serial"), b.value_u64("seconds")) {
+        return watch(seat, seconds);
+    }
     let (Some(seat), Some(initctl), Some(serial)) = (b.handle("seat"), b.handle("initctl"), b.handle("serial")) else {
-        println!("needs @seat, @initctl and @serial");
+        println!("needs @seat, @initctl and @serial, or @seat and %seconds");
         return 1;
     };
     let serial = Ports::claim(serial, SERIAL, 8).expect("the second serial port");
