@@ -12,6 +12,9 @@ fn main() {
         _ => None,
     };
     let freestanding = zig.is_some();
+    // lwext4's block cache, in blocks of up to 4 KiB (src/lwext4.rs keeps their memory, by the same count): 32 MiB,
+    // or 4 MiB on a 32-bit machine.
+    let cache = if env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap() == "32" { 1024 } else { 8192 };
     let mut objects = Vec::new();
     let mut sources: Vec<_> = fs::read_dir("vendor/lwext4/src")
         .unwrap()
@@ -42,7 +45,7 @@ fn main() {
             "-DCONFIG_HAVE_OWN_ERRNO=1",
             "-DCONFIG_DEBUG_PRINTF=0",
             "-DCONFIG_DEBUG_ASSERT=0",
-            "-DCONFIG_BLOCK_DEV_CACHE_SIZE=8192",
+            &format!("-DCONFIG_BLOCK_DEV_CACHE_SIZE={cache}"),
             "-DCONFIG_MAX_TRUNCATE_SIZE=1048576",
             "-Ivendor/lwext4/include",
             "-Ic/include",
