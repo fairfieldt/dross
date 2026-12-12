@@ -94,7 +94,8 @@ impl ConfigSpace for Host {
     fn wired(&self) -> bool {
         true
     }
-    /// The line the BIOS routed the function's pin to, as its Interrupt Line register says, and as the BIOS set it.
+    /// The line the function's pin is routed to, as its Interrupt Line register says: as the BIOS set it, or acpid
+    /// after it routed a pin the BIOS left off (acpi_runtime::links), and only if the BIOS made the line level-triggered.
     fn bind_line(&mut self, bdf: u16, notification: Handle, bits: u64) -> Result<Handle, Error> {
         let name = pci::bdf_string(bdf);
         let line = match line(self.read32(bdf, 8) >> 8, self.read32(bdf, 0x3c), self.level) {
