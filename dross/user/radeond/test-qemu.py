@@ -8,10 +8,10 @@ faults on any instruction a Pentium lacks.
   i586/build.sh bundle radeond user/radeond/tests/qemu.conf pcid radeond radeond=radeond-check
   user/radeond/test-qemu.py target/i586/radeond.kernel target/i586/radeond.bundle OUT [--accel kvm|tcg]
 
-The run passes when the eight screendumps (after the first PRESENT; with the hardware cursor at three places; with
-the 2D engine's black rectangle and copied tile; after init restarts radeond; after init kills it; after the check
-releases the display) are the pattern, with the engine's changes where the check made them and the cursor where it says
-it is, the log has radeond's and the check's lines in order and no failure, and the guest ends through the debug exit
+The run passes when the nine screendumps (after the first PRESENT; with the hardware cursor at three places; with
+the 2D engine's black rectangle and copied tile; with the check's panel of numbers for the machine's camera, at the top
+right; after init restarts radeond; after init kills it; after the check releases the display) are the pattern, with
+the engine's changes where the check made them, the panel in its colours and the cursor where it says it is, the log has radeond's and the check's lines in order and no failure, and the guest ends through the debug exit
 port with the kernel's "ok". OUT gets the kernel's log and the screendumps as PNGs.
 
 The engine's results on the screen show only because radeond rewrites a word of each page the engine wrote there:
@@ -60,6 +60,8 @@ EXPECTED = [
     "radeond-check: shown: the pattern, the engine's black 200x100 at 300,200 and the top left tile copied to 768,300, "
     "cursor at 1000,500",
     "radeond-check: engine: a 640x480 copy from the heap took ",
+    "radeond-check: shown: the pattern and the numbers, cursor at 1000,500",
+    "radeond-check: gart: no staging memory (QEMU has no GART",
     "radeond: stopping, handing over the lease: Ok(())",
     "radeond: the registers already hold 1280x600 at 0xd11000; run 2 keeps the picture",
     "radeond: cursor: 7 shapes at 0xcf5000, as the last run left it",
@@ -102,6 +104,32 @@ def engine_picture(plain):
     for y in range(200, 300):
         picture[(y * WIDTH + 300) * 3:(y * WIDTH + 500) * 3] = bytes(200 * 3)
     return bytes(picture)
+
+
+# The check's panel of numbers (radeond-check's `panel`) on QEMU: three rows at the top right, in black, white and the
+# rows' colours (yellow, grey).
+PANEL = (WIDTH - 560, 0, WIDTH, 20 + 3 * 70)
+PANEL_COLOURS = {bytes.fromhex(c) for c in ('000000', 'ffffff', 'ffff00', '808080')}
+
+
+def panel(pixels):
+    """Why the panel isn't there in a screendump, or None."""
+    left, top, right, bottom = PANEL
+    seen = {pixels[(y * WIDTH + x) * 3:(y * WIDTH + x) * 3 + 3] for y in range(top, bottom) for x in range(left, right)}
+    if seen - PANEL_COLOURS:
+        return f'the panel has colours it doesn\'t draw: {sorted(c.hex() for c in seen - PANEL_COLOURS)[:4]}'
+    if seen != PANEL_COLOURS:
+        return f'the panel lacks {sorted(c.hex() for c in PANEL_COLOURS - seen)}'
+    return None
+
+
+def masked(expected, pixels):
+    """The pattern with the panel's pixels as the screendump has them."""
+    out = bytearray(expected)
+    left, top, right, bottom = PANEL
+    for y in range(top, bottom):
+        out[(y * WIDTH + left) * 3:(y * WIDTH + right) * 3] = pixels[(y * WIDTH + left) * 3:(y * WIDTH + right) * 3]
+    return bytes(out)
 
 
 def cursor_square(what):
@@ -228,7 +256,10 @@ def main():
                 what = marks[shown - 1].split('radeond-check: shown: ', 1)[1]
                 if (width, height) != (WIDTH, HEIGHT):
                     problems.append(f'{picture.name} ({what}) is {width}x{height}')
-                elif problem := compare(pixels, engine if "the engine's" in what else expected, what):
+                elif 'the numbers' in what and (problem := panel(pixels)):
+                    problems.append(f'{picture.name} ({what}): {problem}')
+                elif problem := compare(pixels, engine if "the engine's" in what
+                                        else masked(expected, pixels) if 'the numbers' in what else expected, what):
                     problems.append(f'{picture.name} ({what}): {problem}')
                 else:
                     print(f'test-qemu.py: {picture.name} ({what}): the pattern'
@@ -252,8 +283,8 @@ def main():
             break
         at = found + len(line)
     problems += [f'the log has "{mark}"' for mark in FAILURES if mark in text]
-    if shown != 8:
-        problems.append(f'{shown} screendumps, not 8')
+    if shown != 9:
+        problems.append(f'{shown} screendumps, not 9')
     for problem in problems:
         print(f'test-qemu.py: {problem}', file=sys.stderr)
     print(f'test-qemu.py: {"failed" if problems else "passed"} ({log})')

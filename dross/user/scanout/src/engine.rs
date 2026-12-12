@@ -4,7 +4,12 @@
 //! heap of video memory the driver lends the window server for surfaces of its own (window pixels it keeps there, a
 //! tile of the desktop's pattern), which it writes with the CPU through the memory HELLO hands it.
 //!
-//! Requests start with an op u32. HELLO (nothing more) is answered with `Heap` and the heap's memory. RUN is followed
+//! A driver that can have the engine read system memory (radeond through the RV100's PCI GART, as a bus master) also
+//! lends staging memory: ordinary cacheable memory the window server writes at memory speed, which ops may copy from
+//! (`Target::staging`), so that what the CPU drew reaches video memory without the CPU writing across the bus.
+//!
+//! Requests start with an op u32. HELLO (nothing more) is answered with `Heap`, the heap's memory and, if
+//! `Heap::staging` isn't zero, the staging memory. RUN is followed
 //! by a count u32 and that many 32-byte `Op`s, which the driver checks first (all or none run), then runs in order and
 //! waits for: the reply (`Done`) comes once the engine has finished writing, so what the CPU writes or reads in video
 //! memory after it can't race the engine. The scanout keeps its own channel; this one is optional beside it.
@@ -22,6 +27,8 @@ pub const OP: usize = 32;
 pub const MAX_OPS: usize = 2000;
 /// `Target::offset` for the scanout surface rather than the heap.
 pub const SCANOUT: u32 = u32::MAX;
+/// Set in `Target::offset` for the staging memory rather than the heap; a copy's source only.
+pub const STAGING: u32 = 1 << 31;
 /// The largest width, height or coordinate an op may give.
 pub const MAX_COORDINATE: u32 = 8191;
 
@@ -29,7 +36,8 @@ pub const EINVAL: i32 = -22;
 pub const ENODEV: i32 = -19;
 pub const EIO: i32 = -5;
 
-/// Where an op draws or reads: the scanout, or a surface in the heap `offset` bytes in, `pitch` bytes a line.
+/// Where an op draws or reads: the scanout, or a surface in the heap `offset` bytes in, `pitch` bytes a line, or one in
+/// the staging memory (`STAGING` set in the offset).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
     pub offset: u32,
@@ -39,6 +47,12 @@ impl Target {
     pub const SCANOUT: Target = Target { offset: SCANOUT, pitch: 0 };
     pub fn is_scanout(self) -> bool {
         self.offset == SCANOUT
+    }
+    pub fn staging(offset: u32, pitch: u32) -> Target {
+        Target { offset: STAGING | offset, pitch }
+    }
+    pub fn is_staging(self) -> bool {
+        !self.is_scanout() && self.offset & STAGING != 0
     }
 }
 
@@ -114,15 +128,18 @@ pub struct Heap {
     pub height: u32,
     /// Bytes a pixel, the scanout's, which surfaces in the heap share: the engine copies without converting.
     pub pixel_bytes: u32,
-    /// What a surface's offset and pitch must be multiples of.
+    /// What a surface's offset and pitch must be multiples of, in the heap and in the staging memory.
     pub offset_align: u32,
     pub pitch_align: u32,
+    /// Bytes of staging memory, whose handle follows the heap's; 0 for none.
+    pub staging: u32,
 }
 impl Heap {
-    pub const REPLY: usize = 4 + 6 * 4;
+    pub const REPLY: usize = 4 + 7 * 4;
     pub fn encode(&self) -> [u8; Self::REPLY] {
         let mut out = [0; Self::REPLY];
-        let words = [0, self.bytes, self.width, self.height, self.pixel_bytes, self.offset_align, self.pitch_align];
+        let words =
+            [0, self.bytes, self.width, self.height, self.pixel_bytes, self.offset_align, self.pitch_align, self.staging];
         for (i, word) in words.into_iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
         }
@@ -146,17 +163,25 @@ impl Heap {
             pixel_bytes: word(16),
             offset_align: word(20),
             pitch_align: word(24),
+            staging: word(28),
         };
         let power = |n: u32| n != 0 && n.is_power_of_two();
         let sane = power(heap.offset_align) && power(heap.pitch_align) && matches!(heap.pixel_bytes, 2 | 4);
         if sane { Ok(heap) } else { Err(EIO) }
     }
-    /// Whether every pixel `op` touches lies in the scanout or the heap, at the alignment the engine needs.
+    /// Whether every pixel `op` touches lies in the scanout, the heap or (read) the staging memory, at the alignment
+    /// the engine needs.
     pub fn allows(&self, op: &Op) -> bool {
         let (targets, area): (&[(Target, u16, u16)], Area) = match op {
             Op::Fill { to, area, .. } => (&[(*to, area.x, area.y)], *area),
             Op::Copy { from, at, to, area } => (&[(*from, at.0, at.1), (*to, area.x, area.y)], *area),
         };
+        let written = match op {
+            Op::Fill { to, .. } | Op::Copy { to, .. } => *to,
+        };
+        if written.is_staging() {
+            return false;
+        }
         if area.w == 0 || area.h == 0 || area.w as u32 > MAX_COORDINATE || area.h as u32 > MAX_COORDINATE {
             return false;
         }
@@ -168,13 +193,15 @@ impl Heap {
             if target.is_scanout() {
                 return target.pitch == 0 && right <= self.width && bottom <= self.height;
             }
+            let (offset, bytes) =
+                if target.is_staging() { (target.offset & !STAGING, self.staging) } else { (target.offset, self.bytes) };
             let line = right as u64 * self.pixel_bytes as u64;
-            let end = target.offset as u64 + (bottom as u64 - 1) * target.pitch as u64 + line;
-            target.offset.is_multiple_of(self.offset_align)
+            let end = offset as u64 + (bottom as u64 - 1) * target.pitch as u64 + line;
+            offset.is_multiple_of(self.offset_align)
                 && target.pitch != 0
                 && target.pitch.is_multiple_of(self.pitch_align)
                 && line <= target.pitch as u64
-                && end <= self.bytes as u64
+                && end <= bytes as u64
         })
     }
 }
@@ -238,7 +265,8 @@ impl Done {
 mod tests {
     use super::*;
 
-    const HEAP: Heap = Heap { bytes: 0x10000, width: 1280, height: 600, pixel_bytes: 4, offset_align: 1024, pitch_align: 64 };
+    const HEAP: Heap =
+        Heap { bytes: 0x10000, width: 1280, height: 600, pixel_bytes: 4, offset_align: 1024, pitch_align: 64, staging: 0x8000 };
 
     #[test]
     fn ops_round_trip_and_odd_bytes_are_refused() {
@@ -281,6 +309,23 @@ mod tests {
         assert!(!HEAP.allows(&copy));
         let copy = Op::Copy { from: surface, at: (0, rows - 2), to: Target::SCANOUT, area: area(0, 0, 64, 2) };
         assert!(HEAP.allows(&copy));
+    }
+
+    #[test]
+    fn staging_memory_is_only_read_and_within_its_size() {
+        let area = |x, y, w, h| Area { x, y, w, h };
+        let staged = Target::staging(1024, 256);
+        assert!(staged.is_staging() && !Target::SCANOUT.is_staging() && !Target { offset: 1024, pitch: 256 }.is_staging());
+        let rows = ((HEAP.staging - 1024) / 256) as u16;
+        let copy = |from, at, to| Op::Copy { from, at, to, area: area(0, 0, 64, rows) };
+        assert!(HEAP.allows(&copy(staged, (0, 0), Target::SCANOUT)));
+        assert!(HEAP.allows(&copy(staged, (0, 0), Target { offset: 1024, pitch: 256 })));
+        assert!(!HEAP.allows(&copy(staged, (0, 1), Target::SCANOUT)));
+        assert!(!HEAP.allows(&copy(Target::staging(1000, 256), (0, 0), Target::SCANOUT)));
+        assert!(!HEAP.allows(&copy(Target { offset: 1024, pitch: 256 }, (0, 0), staged)));
+        assert!(!HEAP.allows(&Op::Fill { to: staged, area: area(0, 0, 1, 1), color: 0 }));
+        let none = Heap { staging: 0, ..HEAP };
+        assert!(!none.allows(&copy(Target::staging(0, 256), (0, 0), Target::SCANOUT)));
     }
 
     #[test]

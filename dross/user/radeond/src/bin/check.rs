@@ -15,6 +15,11 @@
 //! (`shown`: test-qemu.py expects them), and the time a 640x480 copy from the heap and a whole-screen fill take, beside
 //! the CPU writing the same 640x480; and after the restart and the crash, the next run's engine at work.
 //!
+//! Where radeond lends staging memory (the PCI GART, on the machine: QEMU has none), the engine copying from it: a
+//! 640x480 picture the CPU wrote there copied into the heap and onto the screen, read back and compared, and timed; then
+//! a panel of the numbers for a camera to read (`panel`), and after the restart and the crash the next run's staging
+//! memory at work.
+//!
 //! `native-check radeond-check 0 @scanout=scanout @cursor=cursor @engine=engine @ctl=initctl %width=W %height=H`, with
 //! `channel ctl` and `initctl ctl` before it.
 #![no_std]
@@ -77,7 +82,7 @@ fn present(channel: Handle) -> u32 {
     u32::from_le_bytes(reply[8..12].try_into().unwrap())
 }
 
-/// Asks init to do `op` to radeond and waits for its last record.
+/// Asks init to do `op` to radeond (or, for the census, to the machine) and waits for its last record.
 fn initctl(b: &Bootstrap, op: initctl::Op) {
     let (client, server) = sys::channel_create().expect("initctl connection");
     let mut connect = [0; 8];
@@ -87,7 +92,9 @@ fn initctl(b: &Bootstrap, op: initctl::Op) {
     let mut request = [0; REQUEST_BYTES];
     request[..4].copy_from_slice(REQUEST);
     request[4..8].copy_from_slice(&(op as u32).to_le_bytes());
-    request[16..23].copy_from_slice(b"radeond");
+    if op != initctl::Op::Memory {
+        request[16..23].copy_from_slice(b"radeond");
+    }
     sys::channel_write(client, &request, &[]).expect("initctl request");
     let mut reply = [0; REPLY_BYTES];
     let (n, _) = sys::channel_read(client, &mut reply, &mut [], sys::after_ms(90_000)).expect("initctl reply");
@@ -126,21 +133,118 @@ fn draw(surface: &Surface) {
     }
 }
 
-/// The heap the engine lends, mapped.
+/// The heap the engine lends, mapped, and the staging memory, if it lends that too.
 struct Heap {
     pixels: *mut u32,
     heap: scanout::engine::Heap,
+    staging: Option<*mut u32>,
+}
+
+/// A picture for the staging memory, unlike the screen's: its red, green and blue are the pattern's green, blue, red.
+fn turned(x: u32, y: u32) -> u32 {
+    let p = pattern(x, y);
+    (p & 0xffff) << 8 | p >> 16
+}
+
+/// How many of `area` of the surface differ from `expected(x, y)` (in the area's own coordinates).
+fn differing(surface: &Surface, area: Area, expected: impl Fn(u32, u32) -> u32) -> usize {
+    (0..area.h as u32).flat_map(|y| (0..area.w as u32).map(move |x| (x, y))).filter(|&(x, y)| {
+        let at = (area.y as u32 + y) * surface.pitch + area.x as u32 + x;
+        // SAFETY: the area is within the surface.
+        let found = unsafe { surface.pixels.add(at as usize).read_volatile() };
+        found & 0xff_ffff != expected(x, y)
+    }).count()
+}
+
+/// The engine copying from the staging memory: 640x480 of `turned` written there by the CPU, copied into the heap and
+/// onto the screen's top left, each read back. Returns how many pixels were wrong in each, the copy's time onto the
+/// screen (the fastest of three) and the CPU's time writing the staging memory, in nanoseconds.
+fn staged(engine: Handle, heap: &Heap, surface: &Surface, staging: *mut u32) -> (usize, usize, u32, u64) {
+    let (width, height, pitch) = (640u32, 480u32, 640u32 * 4);
+    assert!(pitch * height <= heap.heap.staging && pitch * height <= heap.heap.bytes, "room for 640x480");
+    let start = sys::clock();
+    for y in 0..height {
+        for x in 0..width {
+            // SAFETY: within the staging memory's mapping (asserted above).
+            unsafe { staging.add((y * width + x) as usize).write(turned(x, y)) };
+        }
+    }
+    let written = sys::clock() - start;
+    // The engine reads it as a bus master: what the CPU wrote must be in memory, not only in its caches' view of it.
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let from = Target::staging(0, pitch);
+    let block = Block { offset: 0, pitch, width, height };
+    ran(engine, &[Op::Copy { from, at: (0, 0), to: block.target(), area: area(0, 0, width, height) }]);
+    let expected: alloc::vec::Vec<u32> = (0..width * height).map(|i| turned(i % width, i / width)).collect();
+    let in_heap = block.read(heap).iter().zip(&expected).filter(|(a, b)| *a & 0xff_ffff != **b).count();
+    let mut fastest = u32::MAX;
+    for _ in 0..3 {
+        let ns = ran(engine, &[Op::Copy { from, at: (0, 0), to: Target::SCANOUT, area: area(0, 0, width, height) }]);
+        fastest = fastest.min(ns);
+    }
+    let on_screen = differing(surface, area(0, 0, width, height), turned);
+    (in_heap, on_screen, fastest, written)
+}
+
+/// Digits 5 wide and 7 high, a row a byte (bit 4 the left).
+const DIGITS: [[u8; 7]; 10] = [
+    [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+    [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+    [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
+    [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e],
+    [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+    [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+    [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
+    [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+    [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+    [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+];
+
+fn fill(surface: &Surface, x: u32, y: u32, w: u32, h: u32, color: u32) {
+    for row in y..(y + h).min(surface.height) {
+        for column in x..(x + w).min(surface.width) {
+            // SAFETY: clipped to the surface.
+            unsafe { surface.pixels.add((row * surface.pitch + column) as usize).write_volatile(color) };
+        }
+    }
+}
+
+/// Numbers for a camera to read off the panel, on black at the right of the screen: a row each, a square of its colour
+/// then the number in digits 42 pixels high.
+fn panel(surface: &Surface, rows: &[(u32, u64)]) {
+    const SCALE: u32 = 6;
+    let left = surface.width.saturating_sub(560);
+    fill(surface, left, 0, 560, 20 + rows.len() as u32 * 70, 0);
+    for (i, &(color, value)) in rows.iter().enumerate() {
+        let top = 20 + i as u32 * 70;
+        fill(surface, left + 20, top, 42, 42, color);
+        let text = alloc::format!("{value}");
+        for (n, digit) in text.bytes().enumerate() {
+            let glyph = DIGITS[(digit - b'0') as usize];
+            let x = left + 90 + n as u32 * 6 * SCALE;
+            for (dy, bits) in glyph.iter().enumerate() {
+                for dx in 0..5 {
+                    if bits >> (4 - dx) & 1 != 0 {
+                        fill(surface, x + dx * SCALE, top + dy as u32 * SCALE, SCALE, SCALE, 0xffffff);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn hello(engine: Handle) -> Heap {
     sys::channel_write(engine, &scanout::engine::HELLO.to_le_bytes(), &[]).expect("HELLO");
-    let (mut reply, mut handles) = ([0u8; 64], [Handle(0); 1]);
+    let (mut reply, mut handles) = ([0u8; 64], [Handle(0); 2]);
     let (n, attached) = sys::channel_read(engine, &mut reply, &mut handles, sys::after_ms(30_000)).expect("HELLO reply");
     let heap = scanout::engine::Heap::decode(&reply[..n]).expect("HELLO's heap");
-    assert_eq!(attached, 1, "HELLO's memory");
+    assert_eq!(attached, if heap.staging == 0 { 1 } else { 2 }, "HELLO's memory");
     assert_eq!(heap.pixel_bytes, 4, "the heap's pixels");
     let address = sys::vm_map(handles[0], 0, heap.bytes as u64, 0, vm::READ | vm::WRITE).expect("map the heap");
-    Heap { pixels: address as *mut u32, heap }
+    let staging = (heap.staging != 0).then(|| {
+        sys::vm_map(handles[1], 0, heap.staging as u64, 0, vm::READ | vm::WRITE).expect("map the staging memory") as *mut u32
+    });
+    Heap { pixels: address as *mut u32, heap, staging }
 }
 
 /// Has the engine run `ops`, and says how it ended and how long the engine took.
@@ -231,6 +335,17 @@ fn exercise(engine: Handle, heap: &Heap) {
     assert!(a.read(heap) == model, "nothing ran of a refused RUN");
 }
 
+/// After a restart or a crash: the new run's staging memory, from a new HELLO, at work; the pattern drawn again.
+fn again(engine: Handle, surface: &Surface, after: &str) {
+    let heap = hello(engine);
+    if let Some(staging) = heap.staging {
+        let (in_heap, on_screen, ..) = staged(engine, &heap, surface, staging);
+        assert_eq!((in_heap, on_screen), (0, 0), "pixels copied wrong from system memory after the {after}");
+        println!("radeond-check: gart: at work after the {after}");
+        draw(surface);
+    }
+}
+
 fn release(channel: Handle) {
     send(channel, scanout::RELEASE, 0);
     let (mut reply, mut handles) = ([0u8; 48], [Handle(0); 1]);
@@ -316,12 +431,42 @@ fn main(boot: Handle) -> i32 {
         println!("radeond-check: engine: a 640x480 copy from the heap took {} us, a {}x{} fill {} us; the CPU writing \
                   640x480 took {} us", nanoseconds[0] / 1000, surface.width, surface.height, nanoseconds[1] / 1000, cpu / 1000);
         draw(&surface);
+        // The numbers for a camera: white, the CPU writing 640x480 on the screen; yellow, the engine copying 640x480
+        // from the heap; grey, the engine filling the screen (microseconds).
+        let mut rows = alloc::vec![(0xffffff, cpu / 1000), (0xffff00, nanoseconds[0] as u64 / 1000),
+                                   (0x808080, nanoseconds[1] as u64 / 1000)];
+        panel(&surface, &rows);
+        shown(&alloc::format!("the pattern and the numbers, {placed}"));
+        draw(&surface);
+        match heap.staging {
+            None => println!("radeond-check: gart: no staging memory (QEMU has no GART; on the machine radeond needs \
+                              resource/dma-physical)"),
+            Some(staging) => {
+                let (in_heap, on_screen, copy, written) = staged(engine, heap, &surface, staging);
+                println!("radeond-check: gart: a 640x480 copy from system memory took {} us; the CPU wrote it there in {} \
+                          us; pixels wrong in the heap {in_heap}, on the screen {on_screen}", copy / 1000, written / 1000);
+                // Then cyan, the engine copying 640x480 from system memory; magenta, the CPU writing it there; green
+                // or red, the pixels the engine got wrong from it (none or some).
+                let right = in_heap == 0 && on_screen == 0;
+                rows.extend([(0x00ffff, copy as u64 / 1000), (0xff00ff, written / 1000),
+                             (if right { 0x00ff00 } else { 0xff0000 }, (in_heap + on_screen) as u64)]);
+                panel(&surface, &rows);
+                shown(&alloc::format!("the engine's copy from system memory at the top left, and the numbers, {placed}"));
+                assert!(right, "pixels the engine copied wrong from system memory: {in_heap} in the heap, {on_screen} on the screen");
+                draw(&surface);
+            }
+        }
     }
+
+    // radeond's own memory and threads with the scanout, the cursor and the engine all at work, in the kernel's log
+    // ("memory: census: ... radeond: private N KiB, ... (T threads)").
+    initctl(&b, initctl::Op::Memory);
 
     initctl(&b, initctl::Op::Restart);
     if let Some((engine, heap)) = &engine {
         exercise(*engine, heap);
         println!("radeond-check: engine: at work after the restart");
+        again(*engine, &surface, "restart");
     }
     let resumed = present(channel);
     assert_eq!(resumed, frame + 1, "PRESENT after a restart");
@@ -343,6 +488,7 @@ fn main(boot: Handle) -> i32 {
     if let Some((engine, heap)) = &engine {
         exercise(*engine, heap);
         println!("radeond-check: engine: at work after the crash");
+        again(*engine, &surface, "crash");
     }
     let frame = present(channel);
     println!("radeond-check: after a crash, the lease ended and a new one holds the same pattern, frame {frame}");

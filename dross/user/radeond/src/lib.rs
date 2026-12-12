@@ -7,6 +7,7 @@ extern crate std;
 
 pub mod bios;
 pub mod engine;
+pub mod gart;
 pub mod pll;
 
 /// What makes a table, a mode or a set of dividers unusable, for the log.
