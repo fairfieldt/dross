@@ -1,7 +1,8 @@
 //! Stand-ins for user/init/tools/test-initctl-vm.py. `%role=smc`: the SMC owner's restart route to powerd; it
 //! acknowledges a restart or power-off and does nothing, so init's kernel fallback must follow. `%role=park`: a
 //! program that runs until it is ended and never answers a stop (as `oscar-session`, the graphics owner whose drain
-//! never comes, it wedges init's session end).
+//! never comes, it wedges init's session end). `%role=restart %target=NAME`: asks init to restart service NAME and
+//! waits for it to be done; `%op=stop` stops it instead, and `%op=kill` ends its run as a crash would.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -90,7 +91,12 @@ fn restart(b: &Bootstrap) -> i32 {
     sys::channel_write(initctl, &connect, &[server]).expect("connect to initctl");
     let mut request = [0; REQUEST_BYTES];
     request[..4].copy_from_slice(REQUEST);
-    request[4..8].copy_from_slice(&(Op::Restart as u32).to_le_bytes());
+    let op = match b.value("op") {
+        Some("stop") => Op::Stop,
+        Some("kill") => Op::Kill,
+        _ => Op::Restart,
+    };
+    request[4..8].copy_from_slice(&(op as u32).to_le_bytes());
     request[16..16 + target.len()].copy_from_slice(target);
     sys::channel_write(client, &request, &[]).expect("send restart request");
     let mut reply = [0; REPLY_BYTES];
