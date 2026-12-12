@@ -3706,6 +3706,14 @@ static uacpi_status handle_match(struct execution_context *ctx)
     for (i = start_idx; i < pkg->count; ++i) {
         uacpi_object *obj = pkg->objects[i];
 
+        /*
+         * dross: an element that an Index has reached is stored as an internal
+         * PKG_INDEX reference to itself (see handle_index); match its value.
+         */
+        if (obj->type == UACPI_OBJECT_REFERENCE &&
+            obj->flags == UACPI_REFERENCE_KIND_PKG_INDEX)
+            obj = obj->inner_object;
+
         if (obj->type != UACPI_OBJECT_INTEGER)
             continue;
 

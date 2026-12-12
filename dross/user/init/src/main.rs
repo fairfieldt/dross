@@ -74,12 +74,22 @@ fn config_pci_clients(
     lines: &[&alloc::vec::Vec<&str>],
     ends: &mut alloc::vec::Vec<Option<Handle>>,
 ) -> Builder {
+    let mut firmware = false;
     for (index, line) in lines.iter().enumerate() {
         if line.contains(&"%pci=none") {
             ends.push(None);
         } else {
             let (client, driver) = sys::channel_create().expect("PCI client channel");
             platform = platform.handle(&alloc::format!("client/conf{index}"), client);
+            // `%pci=firmware`: the ACPI service, whose AML reaches every function's configuration through pcid
+            // (dross_rt::pci::op::FIRMWARE_CONFIG_READ). One line at most.
+            if line.contains(&"%pci=firmware") {
+                if core::mem::replace(&mut firmware, true) {
+                    println!("init.conf: a second %pci=firmware line ({}) gets an ordinary PCI connection", line.get(1).unwrap_or(&"?"));
+                } else {
+                    platform = platform.value("firmware-client", &alloc::format!("conf{index}"));
+                }
+            }
             ends.push(Some(driver));
         }
     }

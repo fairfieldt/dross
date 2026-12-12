@@ -8,8 +8,10 @@
 #include <uacpi/utilities.h>
 #include <uacpi/tables.h>
 #include <uacpi/acpi.h>
+#include <uacpi/registers.h>
 #include <uacpi/internal/io.h>
 #include <uacpi/internal/types.h>
+#include <uacpi/internal/event.h>
 
 extern uacpi_status dross_acpi_ec_access(uacpi_u64, uacpi_u8, uacpi_bool, uacpi_u64*);
 extern uacpi_status dross_acpi_ec_query(uacpi_u8*);
@@ -179,8 +181,88 @@ void dross_acpi_remove_ec(void)
     ec.work = UACPI_NULL;
     ec.enabled = ec.gpe_installed = ec.region_installed = UACPI_FALSE;
 }
+// Devices a host watches: each Notify on one reaches the host with its token,
+// from deferred work like every other Notify.
+extern void dross_acpi_device_notify(uacpi_u32 token, uacpi_u64 value);
+struct watch {uacpi_namespace_node *node; struct watch *next;};
+static struct watch *watches;
+
+static uacpi_status device_notify(uacpi_handle context, uacpi_namespace_node *node, uacpi_u64 value)
+{
+    (void)node;
+    dross_acpi_device_notify((uacpi_u32)(uacpi_uintptr)context, value);
+    return UACPI_STATUS_OK;
+}
+uacpi_status dross_acpi_watch(const char *path, uacpi_u32 token)
+{
+    struct watch *entry;
+    uacpi_namespace_node *node;
+    uacpi_status ret = uacpi_namespace_node_find(UACPI_NULL, path, &node);
+    if (ret != UACPI_STATUS_OK)
+        return ret;
+    entry = uacpi_kernel_alloc(sizeof(*entry));
+    if (!entry)
+        return UACPI_STATUS_OUT_OF_MEMORY;
+    ret = uacpi_install_notify_handler(node, device_notify, (uacpi_handle)(uacpi_uintptr)token);
+    if (ret != UACPI_STATUS_OK) {
+        uacpi_kernel_free(entry);
+        return ret;
+    }
+    entry->node = node;
+    entry->next = watches;
+    watches = entry;
+    return UACPI_STATUS_OK;
+}
+static void remove_watches(void)
+{
+    while (watches) {
+        struct watch *next = watches->next;
+        uacpi_uninstall_notify_handler(watches->node, device_notify);
+        uacpi_kernel_free(watches);
+        watches = next;
+    }
+}
+
+// Present devices with this _HID or _CID, by absolute path.
+extern void dross_acpi_found_device(void *user, const char *path);
+struct found {void *user; uacpi_status status;};
+static uacpi_iteration_decision found_device(void *user, uacpi_namespace_node *node, uacpi_u32 depth)
+{
+    struct found *found = user;
+    const char *path = uacpi_namespace_node_generate_absolute_path(node);
+    (void)depth;
+    if (!path) {
+        found->status = UACPI_STATUS_OUT_OF_MEMORY;
+        return UACPI_ITERATION_DECISION_BREAK;
+    }
+    dross_acpi_found_device(found->user, path);
+    uacpi_free_absolute_path(path);
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+uacpi_status dross_acpi_find_devices(const char *hid, void *user)
+{
+    struct found found = {user, UACPI_STATUS_OK};
+    uacpi_status ret = uacpi_find_devices(hid, found_device, &found);
+    return ret != UACPI_STATUS_OK ? ret : found.status;
+}
+
+// Before a service stops: no GPE or fixed event may keep the SCI asserted
+// once its handlers are gone, and nothing already latched may raise it again.
+uacpi_status dross_acpi_quiesce(void)
+{
+    uacpi_status ret = uacpi_disable_all_gpes();
+    uacpi_status clear;
+    if (power_button_installed) {
+        uacpi_uninstall_fixed_event_handler(UACPI_FIXED_EVENT_POWER_BUTTON);
+        power_button_installed = UACPI_FALSE;
+    }
+    clear = uacpi_clear_all_events();
+    return ret != UACPI_STATUS_OK ? ret : clear;
+}
+
 void dross_acpi_remove_handlers(void)
 {
+    remove_watches();
     if (power_button_installed) {
         uacpi_uninstall_fixed_event_handler(UACPI_FIXED_EVENT_POWER_BUTTON);
         power_button_installed = UACPI_FALSE;
@@ -274,4 +356,99 @@ uacpi_status dross_acpi_read_integer(const char *path, uacpi_u64 *value)
     }
     uacpi_object_unref(object);
     return ret;
+}
+
+// Evaluate with plain integer/buffer arguments; the result reaches the host as
+// a walk of plain values, so no uACPI object crosses into Rust.
+struct dross_arg {uacpi_u32 kind; uacpi_u64 integer; const uacpi_u8 *bytes; uacpi_size length;};
+extern void dross_acpi_value_integer(void *user, uacpi_u64 value);
+extern void dross_acpi_value_bytes(void *user, uacpi_u32 type, const uacpi_u8 *bytes, uacpi_size length);
+extern void dross_acpi_value_package(void *user, uacpi_size count);
+extern void dross_acpi_value_other(void *user, uacpi_u32 type);
+
+static uacpi_status walk_value(uacpi_object *object, void *user, unsigned depth)
+{
+    uacpi_object_type type;
+    if (!object) {
+        dross_acpi_value_other(user, UACPI_OBJECT_UNINITIALIZED);
+        return UACPI_STATUS_OK;
+    }
+    type = uacpi_object_get_type(object);
+    switch (type) {
+    case UACPI_OBJECT_INTEGER: {
+        uacpi_u64 value;
+        uacpi_status ret = uacpi_object_get_integer(object, &value);
+        if (ret != UACPI_STATUS_OK)
+            return ret;
+        dross_acpi_value_integer(user, value);
+        return UACPI_STATUS_OK;
+    }
+    case UACPI_OBJECT_STRING:
+    case UACPI_OBJECT_BUFFER: {
+        uacpi_data_view view;
+        uacpi_status ret = uacpi_object_get_string_or_buffer(object, &view);
+        if (ret != UACPI_STATUS_OK)
+            return ret;
+        dross_acpi_value_bytes(user, type, view.const_bytes, view.length);
+        return UACPI_STATUS_OK;
+    }
+    case UACPI_OBJECT_PACKAGE: {
+        uacpi_object_array package;
+        uacpi_size i;
+        uacpi_status ret = uacpi_object_get_package(object, &package);
+        if (ret != UACPI_STATUS_OK)
+            return ret;
+        if (depth >= 8)
+            return UACPI_STATUS_AML_CALL_STACK_DEPTH_LIMIT;
+        dross_acpi_value_package(user, package.count);
+        for (i = 0; i < package.count; ++i) {
+            ret = walk_value(package.objects[i], user, depth + 1);
+            if (ret != UACPI_STATUS_OK)
+                return ret;
+        }
+        return UACPI_STATUS_OK;
+    }
+    default:
+        dross_acpi_value_other(user, type);
+        return UACPI_STATUS_OK;
+    }
+}
+
+uacpi_status dross_acpi_evaluate(const char *path, const struct dross_arg *args, uacpi_size count, void *user)
+{
+    uacpi_object *objects[7] = {0};
+    uacpi_object_array array = {objects, count};
+    uacpi_object *result = UACPI_NULL;
+    uacpi_status ret = UACPI_STATUS_OK;
+    uacpi_size i;
+    if (count > 7)
+        return UACPI_STATUS_INVALID_ARGUMENT;
+    for (i = 0; i < count && ret == UACPI_STATUS_OK; ++i) {
+        if (args[i].kind == 0) {
+            objects[i] = uacpi_object_create_integer(args[i].integer);
+        } else {
+            uacpi_data_view view;
+            view.const_bytes = args[i].bytes;
+            view.length = args[i].length;
+            objects[i] = uacpi_object_create_buffer(view);
+        }
+        if (!objects[i])
+            ret = UACPI_STATUS_OUT_OF_MEMORY;
+    }
+    if (ret == UACPI_STATUS_OK)
+        ret = uacpi_eval(UACPI_NULL, path, count ? &array : UACPI_NULL, &result);
+    if (ret == UACPI_STATUS_OK)
+        ret = walk_value(result, user, 0);
+    if (result)
+        uacpi_object_unref(result);
+    for (i = 0; i < count; ++i)
+        if (objects[i])
+            uacpi_object_unref(objects[i]);
+    return ret;
+}
+
+uacpi_bool dross_acpi_sci_enabled(void)
+{
+    uacpi_u64 value = 0;
+    return uacpi_read_register_field(UACPI_REGISTER_FIELD_SCI_EN, &value) == UACPI_STATUS_OK && value;
 }

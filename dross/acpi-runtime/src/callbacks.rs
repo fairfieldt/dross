@@ -407,6 +407,10 @@ extern "C" fn dross_acpi_power_button() {
     host().power_button();
 }
 #[unsafe(no_mangle)]
+extern "C" fn dross_acpi_device_notify(token: u32, value: u64) {
+    host().notify(token, value);
+}
+#[unsafe(no_mangle)]
 extern "C" fn dross_acpi_flush_cpu_cache() {
     host().flush_cpu_cache();
 }

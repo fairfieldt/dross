@@ -34,6 +34,14 @@ pub mod op {
     pub const RELEASE_FOR_RESTART: u32 = 12;
     /// Same request fields as MSI. Prefer MSI-X for indexed requests even at index 0.
     pub const MSI_VECTOR: u32 = 13;
+    /// The firmware's own configuration access, for the ACPI service's AML (PCI_Config regions, the PCI routing
+    /// links): any function's register, opened or not, on the one connection init marks as the firmware's
+    /// (`%pci=firmware`), where the host has no ECAM the service could map instead. bdf, a: offset, b: width
+    /// (1, 2 or 4, aligned); the value is the reply's. Every other connection is refused.
+    pub const FIRMWARE_CONFIG_READ: u32 = 14;
+    /// As FIRMWARE_CONFIG_READ, writing c. pcid refuses the IDs, the BARs, the expansion ROM and, on a function a
+    /// driver has opened, the command and status registers (`function::firmware_write_allowed`).
+    pub const FIRMWARE_CONFIG_WRITE: u32 = 15;
     pub const QUARANTINED: u64 = 0x5155_4152 << 32;
     /// MSI's and MSI_VECTOR's reply value where a function's interrupt is a wired line and not a message (a PC
     /// with no APIC): the handle is the line's binding, which other functions on the line have too, and the
@@ -276,6 +284,44 @@ impl Pci {
             let status = i64::from_le_bytes(bytes[..8].try_into().unwrap());
             if status == 0 { Ok(()) } else { Err(Error::from_status(status).unwrap_or(Error::BadSyscall)) }
         })
+    }
+
+    /// A register of any function, as the firmware reads it (`op::FIRMWARE_CONFIG_READ`): only on the connection init
+    /// marks as the firmware's.
+    pub fn firmware_config_read(&self, bdf: u16, offset: u16, width: u8) -> sys::Result<u32> {
+        let request = Request { op: op::FIRMWARE_CONFIG_READ, bdf: bdf as u32, a: offset as u64, b: width as u64, c: 0 };
+        self.call_value(request).map(|value| value as u32)
+    }
+
+    /// A firmware write (`op::FIRMWARE_CONFIG_WRITE`), filtered by pcid.
+    pub fn firmware_config_write(&self, bdf: u16, offset: u16, width: u8, value: u32) -> sys::Result<()> {
+        let request = Request { op: op::FIRMWARE_CONFIG_WRITE, bdf: bdf as u32, a: offset as u64, b: width as u64, c: value as u64 };
+        self.call_value(request).map(|_| ())
+    }
+
+    /// A request whose reply is a status and a value alone, read without `call`'s large buffer: AML can make many.
+    fn call_value(&self, r: Request) -> sys::Result<u64> {
+        let mut reply = [0u8; 16];
+        let mut handles = [Handle(0); 4];
+        let (n, nh) = self.ch.with(|slot| {
+            let ch = (*slot).ok_or(Error::PeerClosed)?;
+            sys::channel_write(ch, &r.encode(), &[])?;
+            let deadline = self.timeout_ms.map_or(crate::FOREVER, sys::after_ms);
+            let result = sys::channel_read(ch, &mut reply, &mut handles, deadline);
+            if result == Err(Error::TimedOut) {
+                *slot = None;
+                let _ = sys::close(ch);
+            }
+            result
+        })?;
+        for &handle in &handles[..nh] { let _ = sys::close(handle); }
+        if n != 16 {
+            return Err(Error::InvalidArgs);
+        }
+        match i64::from_le_bytes(reply[..8].try_into().unwrap()) {
+            0 => Ok(Self::value(&reply)),
+            status => Err(Error::from_status(status).unwrap_or(Error::BadSyscall)),
+        }
     }
 
     /// Takes ownership of a function: nobody else can open it until this connection closes.
