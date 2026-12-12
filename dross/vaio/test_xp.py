@@ -176,5 +176,53 @@ class Install(unittest.TestCase):
         self.assertEqual(sorted(Install.served), [f'{i}.0' for i in range(5)])
 
 
+
+class Unattended(unittest.TestCase):
+    """setup's and boot's pieces: XP's menus, NTLDR's copy, GRUB's environment block and the watchdog's value."""
+
+    def test_xp_menu_is_the_default_entry_alone_at_once(self):
+        self.assertEqual(xp.xp_ini(XP), '[boot loader]\r\ntimeout=0\r\ndefault=multi(0)disk(0)rdisk(0)partition(1)'
+                         '\\WINDOWS\r\n[operating systems]\r\nmulti(0)disk(0)rdisk(0)partition(1)\\WINDOWS='
+                         '"Microsoft Windows XP Professional" /noexecute=optin /fastdetect\r\n')
+
+    def test_grub_becomes_the_default_and_the_rest_stays(self):
+        changed = xp.grub_default(xp.add_entry(XP))
+        self.assertIn('\r\ndefault=C:\\g2ldr.mbr\r\n', changed)
+        self.assertIn('\r\ntimeout=3\r\n', changed)
+        self.assertIn('\\WINDOWS="Microsoft Windows XP Professional" /noexecute=optin /fastdetect\r\n', changed)
+        self.assertEqual(xp.grub_default(changed), changed)
+
+    def test_ntldr_reads_another_menu_name_of_the_same_length(self):
+        loader = b'\0\0BOOT.INI\0..boot.ini\0'
+        patched, count = xp.patched_ntldr(loader)
+        self.assertEqual((patched, count), (b'\0\0BOOT.XPI\0..boot.xpi\0', 2))
+
+    def test_an_unknown_loader_is_not_patched(self):
+        for loader in (b'no menu name here', b'b\0o\0o\0t\0.\0i\0n\0i\0 boot.ini', b'boot.ini' * 5):
+            with self.assertRaises(RuntimeError):
+                xp.patched_ntldr(loader)
+
+    def test_environment_block_is_grubs_size(self):
+        block = xp.grubenv(dross_default='xp', dross_once=1, dross_args='end-hold=2')
+        self.assertEqual(len(block), 1024)
+        self.assertTrue(block.startswith(b'# GRUB Environment Block\ndross_default=xp\ndross_once=1\n'))
+        with self.assertRaises(ValueError):
+            xp.grubenv(dross_args='two\nlines')
+
+    def test_watchdog_units_as_linux_sets_them(self):
+        self.assertEqual(xp.watchdog_value(30), '0200005e')    # 30 seconds
+        self.assertEqual(xp.watchdog_value(600), '0200008a')   # 10 minutes
+        self.assertEqual(xp.watchdog_value(7200), '020000d8')  # 24 five-minute units
+        for seconds in (0, 18000):
+            with self.assertRaises(ValueError):
+                xp.watchdog_value(seconds)
+
+    def test_menu_takes_one_run_then_xp(self):
+        menu = xp.grub_cfg()
+        self.assertIn("menuentry 'Dross, once' --id once {\n    multiboot /dross/kernel end=reset font=large ${dross_args}", menu)
+        self.assertIn('save_env -f /dross/grubenv dross_once', menu)
+        self.assertIn('ntldr /dross/xpldr', menu)
+
+
 if __name__ == '__main__':
     unittest.main()

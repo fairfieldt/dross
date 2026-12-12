@@ -5,18 +5,24 @@ The user's rule for this machine: XP and the disk's layout stay as they are, so 
 partition table are never written. XP's own loader (NTLDR) gets one more line in C:\\boot.ini, which loads GRUB from
 files (C:\\g2ldr.mbr, then C:\\g2ldr), and GRUB loads the kernel and the boot bundle from C:\\dross with
 i586/disk.py's menu. XP stays the default, so a machine left alone boots XP; choosing Dross takes the arrow keys.
+`setup` makes runs nobody attends possible (`boot`): XP then starts its telnet service at every boot, and GRUB is the
+default in XP's boot menu, which starts XP (through a copy of NTLDR with a menu of its own) unless `boot` has asked
+it for one run of Dross; that run ends by restarting the machine, or the chipset's watchdog restarts it (grub_cfg).
 `--data` puts the data disk at C:\\dross\\data.img (filedisk serves it to fsd) on the first install only: it holds the
 user's files from then on, and a later install keeps it unless given --replace-data.
 `uninstall` puts boot.ini back as it was and removes the files, but keeps the data disk unless `--remove-data`.
 
 The VAIO is reached through XP's telnet service on the cable (XP at 192.168.77.2, this machine at 192.168.77.1).
-After every XP boot someone at its keyboard starts that service once: `net start TlntSvr`. The login is read from
+Until `setup`, after every XP boot someone at its keyboard starts that service once: `net start TlntSvr`. The login is read from
 ~/.config/dross/vaio-telnet (two lines: user, password), never from the command line. Files go to the VAIO over HTTP
 from this machine, fetched there by a small VBScript; the server listens only while a command runs.
 
   xp.py status
   xp.py install KERNEL BUNDLE G2LDR G2LDR_MBR [--data DATA_IMG [--replace-data]]
   xp.py uninstall [--remove-data]
+  xp.py setup                 (once, after install: for `boot`)
+  xp.py boot KERNEL BUNDLE [--args WORDS] [--watchdog-minutes N]
+                              (one run of a kit with nobody there; back in XP after)
   xp.py run COMMAND...        (one cmd.exe command line, for looking around)
   xp.py fetch REMOTE LOCAL    (a file from the VAIO, byte for byte)
   xp.py acpi DIRECTORY        (the machine's ACPI tables as XP keeps them, from its registry)
@@ -259,8 +265,11 @@ class Telnet:
         return output
 
     def close(self):
+        """Logs out; nothing if the connection is gone already (XP restarting)."""
         try:
             self.socket.sendall(b'exit\r\n')
+        except OSError:
+            pass
         finally:
             self.socket.close()
 
@@ -468,7 +477,7 @@ def remove_entry(text):
 def removals(remove_data):
     """The commands that take Dross's files off C: once boot.ini is back. The data disk holds the user's files, so it
     stays (with C:\\dross around it) unless asked for."""
-    commands = [f'del /q {remote}' for remote in ('C:\\g2ldr', 'C:\\g2ldr.mbr')]
+    commands = [f'del /q {remote}' for remote in ('C:\\g2ldr', 'C:\\g2ldr.mbr', XP_INI)]
     if remove_data:
         return commands + [f'rmdir /s /q {DIR}']
     name = FILES['data.img'].rsplit('\\', 1)[1]
@@ -489,6 +498,159 @@ def uninstall(xp, remove_data=False):
         print(f'xp.py: kept {FILES["data.img"]}, the data disk with the user\'s files (--remove-data removes it)')
     print('xp.py: removed; boot.ini now reads:')
     print(boot_ini(xp))
+
+
+def patched_ntldr(data):
+    """NTLDR's bytes with the name of its menu file, boot.ini, changed to boot.xpi wherever it is written (in ASCII,
+    either case): the copy GRUB starts XP with reads C:\\boot.xpi and so never shows NTLDR's menu, whose default is
+    GRUB once `setup` has run. Refuses a loader that doesn't have the name, or has it more often than XP SP2's."""
+    hits = [m.start() for m in re.finditer(rb'(?i)boot\.ini', data)]
+    wide = len(re.findall(rb'(?i)b\x00o\x00o\x00t\x00\.\x00i\x00n\x00i\x00', data))
+    if not 1 <= len(hits) <= 4 or wide:
+        raise RuntimeError(f'NTLDR names boot.ini {len(hits)} times in ASCII and {wide} in UTF-16: not the loader '
+                           'this was made for; not patching it')
+    out = bytearray(data)
+    for at in hits:
+        out[at + 5:at + 8] = b'XPI' if data[at + 5:at + 8].isupper() else b'xpi'
+    return bytes(out), len(hits)
+
+
+def boot_ini_values(text):
+    """boot.ini's [boot loader] values and its [operating systems] lines."""
+    values, systems, section = {}, [], None
+    for line in text.replace('\r\n', '\n').split('\n'):
+        stripped = line.strip()
+        if stripped.startswith('['):
+            section = stripped.lower()
+        elif section == '[boot loader]' and '=' in stripped:
+            name, value = stripped.split('=', 1)
+            values[name.strip().lower()] = value.strip()
+        elif section == '[operating systems]' and stripped:
+            systems.append(stripped)
+    return values, systems
+
+
+def xp_ini(original):
+    """C:\\boot.xpi: the original boot.ini's default Windows entry alone, started at once."""
+    values, systems = boot_ini_values(original)
+    default = values.get('default', '')
+    entry = next((line for line in systems if line.split('=', 1)[0].strip().lower() == default.lower()), None)
+    if not default.lower().startswith('multi(') or entry is None:
+        raise RuntimeError(f'boot.ini\'s default {default!r} is not a Windows entry this knows; not making boot.xpi')
+    return f'[boot loader]\r\ntimeout=0\r\ndefault={default}\r\n[operating systems]\r\n{entry}\r\n'
+
+
+def grub_default(text):
+    """boot.ini with GRUB's line (ENTRY) as the default, 3 seconds to choose another, and the rest as it was."""
+    newline = '\r\n' if '\r\n' in text else '\n'
+    lines, section = text.split(newline), None
+    for i, line in enumerate(lines):
+        stripped = line.strip().lower()
+        if stripped.startswith('['):
+            section = stripped
+        elif section == '[boot loader]' and stripped.replace(' ', '').startswith('default='):
+            lines[i] = 'default=' + ENTRY.split('=', 1)[0]
+        elif section == '[boot loader]' and stripped.replace(' ', '').startswith('timeout='):
+            lines[i] = 'timeout=3'
+    return newline.join(lines)
+
+
+def put_bytes(xp, data, remote):
+    with tempfile.TemporaryDirectory() as scratch:
+        local = Path(scratch) / 'file'
+        local.write_bytes(data)
+        put(xp, {local: remote})
+    if get(xp, remote) != data:
+        raise RuntimeError(f'{remote} on the VAIO does not read back as written')
+
+
+def setup(xp):
+    """What runs nobody attends need, once, after `install`: XP starts its telnet service at every boot; XP's loader
+    copy and its own menu (XPLDR, XP_INI) for GRUB to start XP through; grubenv saying XP is GRUB's default; and
+    then GRUB as the default in XP's boot menu, with 3 seconds to choose XP's own entry there. A machine left
+    alone still ends up in XP, through GRUB. `uninstall` undoes all but the telnet service's start."""
+    if size(xp, FILES['g2ldr']) is None or size(xp, FILES['grub.cfg']) is None:
+        raise RuntimeError('install first: GRUB is not on C:')
+    xp.check('sc config TlntSvr start= auto')
+    print('xp.py: XP starts its telnet service at every boot')
+    original = get(xp, SAVED_BOOT_INI).decode('latin-1') if size(xp, SAVED_BOOT_INI) is not None else boot_ini(xp)
+    loader, count = patched_ntldr(get(xp, 'C:\\ntldr'))
+    put_bytes(xp, loader, XPLDR)
+    print(f'xp.py: {XPLDR}: NTLDR reading {XP_INI} ({count} names changed)')
+    put_bytes(xp, xp_ini(original).encode('latin-1'), XP_INI)
+    print(f'xp.py: {XP_INI}: {xp_ini(original).splitlines()[-1]}')
+    with tempfile.TemporaryDirectory() as scratch:
+        cfg = Path(scratch) / 'grub.cfg'
+        cfg.write_text(grub_cfg())
+        put(xp, {cfg: FILES['grub.cfg']})
+    put_bytes(xp, grubenv(dross_default='xp', dross_once=0), GRUBENV)
+    current = boot_ini(xp)
+    wanted = grub_default(add_entry(current))
+    if wanted != current:
+        write_boot_ini(xp, wanted)
+    print('xp.py: set up; boot.ini now reads:')
+    print(boot_ini(xp))
+
+
+def link_up():
+    """Whether XP's telnet port answers on the cable."""
+    try:
+        socket.create_connection((HOST, 23), timeout=3).close()
+        return True
+    except OSError:
+        return False
+
+
+def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST):
+    """One run of KERNEL and BUNDLE with nobody there: puts them on C:, sets dross_once=1 (and the watchdog, unless
+    0 minutes), restarts XP, and waits for XP's telnet to answer again. Returns whether GRUB took the run (it
+    leaves dross_once=0) and the seconds XP was away."""
+    if 'default=' + ENTRY.split('=', 1)[0].lower() not in boot_ini(xp).lower().replace(' ', ''):
+        raise RuntimeError('XP\'s boot menu does not default to GRUB: run `setup` first')
+    if size(xp, XPLDR) is None or size(xp, XP_INI) is None:
+        raise RuntimeError(f'{XPLDR} or {XP_INI} is missing: run `setup` first')
+    with tempfile.TemporaryDirectory() as scratch:
+        cfg = Path(scratch) / 'grub.cfg'
+        cfg.write_text(grub_cfg())
+        put(xp, {kernel: FILES['kernel'], bundle: FILES['bundle'], cfg: FILES['grub.cfg']})
+    values = {'dross_default': 'xp', 'dross_once': 1, 'dross_args': arguments}
+    if watchdog_minutes:
+        values['dross_watchdog'] = watchdog_value(watchdog_minutes * 60)
+    put_bytes(xp, grubenv(**values), GRUBENV)
+    print(f'xp.py: one run set up ({values}); restarting XP')
+    try:
+        xp.run('shutdown -r -f -t 0', 30)
+    except (OSError, RuntimeError):
+        pass  # XP may close the connection before the command's end marker comes back
+    xp.close()
+    started = time.monotonic()
+    while link_up():
+        if time.monotonic() - started > 120:
+            raise RuntimeError('XP did not go down within 2 minutes of being restarted')
+        time.sleep(2)
+    print(f'xp.py: XP down after {time.monotonic() - started:.0f} s; waiting for the run and XP')
+    limit = (watchdog_minutes or 30) * 60 + 600
+    while not link_up():
+        if time.monotonic() - started > limit:
+            raise RuntimeError(f'XP is not back after {limit // 60} minutes: someone has to look at the machine')
+        time.sleep(5)
+    away = time.monotonic() - started
+    # The telnet service answers before XP has finished starting; a login can take a while longer.
+    for _ in range(30):
+        try:
+            again = connect(host)
+            break
+        except SystemExit:
+            time.sleep(10)
+    else:
+        raise RuntimeError('XP\'s telnet answers but won\'t log in')
+    try:
+        env = get(again, GRUBENV).decode(errors='replace')
+    finally:
+        again.close()
+    took = 'dross_once=0' in env
+    print(f'xp.py: XP back after {away:.0f} s; GRUB {"took" if took else "did NOT take"} the run')
+    return took, away
 
 
 def acpi(xp, directory):
@@ -540,6 +702,13 @@ def main():
     f.add_argument('local', type=Path)
     a = commands.add_parser('acpi')
     a.add_argument('directory', type=Path)
+    commands.add_parser('setup')
+    b = commands.add_parser('boot')
+    b.add_argument('kernel', type=Path)
+    b.add_argument('bundle', type=Path)
+    b.add_argument('--args', default='', help='more of the kernel\'s command line (end=reset font=large are given)')
+    b.add_argument('--watchdog-minutes', type=int, default=10, help='restart the machine after this long whatever '
+                   'happens (the chipset\'s watchdog; 0: not armed)')
     args = parser.parse_args()
     xp = connect(args.host)
     try:
@@ -557,6 +726,11 @@ def main():
             print(f'xp.py: {args.local}: {args.local.stat().st_size} bytes')
         elif args.command == 'acpi':
             acpi(xp, args.directory)
+        elif args.command == 'setup':
+            setup(xp)
+        elif args.command == 'boot':
+            took, _ = boot(xp, args.kernel, args.bundle, args.args, args.watchdog_minutes, args.host)
+            sys.exit(0 if took else 1)
         elif args.command == 'run':
             output, status = xp.run(' '.join(args.words), 600)
             print(output)
