@@ -106,3 +106,110 @@ fn present_cost() {
         |line| std::println!("{line}"),
     );
 }
+
+/// One damage shape for `copy`: its name and its rectangle on a `width` x `height` screen.
+fn shapes(width: u32, height: u32) -> [(&'static str, Rect); 4] {
+    let middle = (height / 2) as i32;
+    [
+        ("full", Rect::new(0, 0, width, height)),
+        // A text line of the Terminal's font, the whole width: what typing at the end of a long line changes.
+        ("line", Rect::new(0, middle, width, CELL.1.min(height))),
+        ("row", Rect::new(0, middle, width, 1)),
+        ("cell", Rect::new(width as i32 / 2, middle, CELL.0.min(width), CELL.1.min(height))),
+    ]
+}
+
+fn spread(values: &mut [u64]) -> (u64, u64, u64) {
+    values.sort_unstable();
+    (values[0], values[values.len() / 2], values[values.len() - 1])
+}
+
+/// What windowd's copy into the display costs: `Display::present_damage`, the loop every frame of the CPU compositor
+/// ends with, from a composed canvas into `at` (the display's memory as windowd maps it: a scanout surface in video
+/// memory, or the firmware's framebuffer), for a whole screen, one text line, one row of pixels and one cell. The
+/// same into ordinary memory, and the rows copied with `copy_nonoverlapping` in place of the pixel loop, tell the
+/// memory's cost apart from the loop's. `clock` is in nanoseconds. Each line says, for one target and shape, the
+/// first round's time (cold: the TM5800 translates code the first times it runs) and the min, median and max of the
+/// rest, as `copy-cost:` key=value pairs (vaio/perf/README.md).
+pub fn copy(at: *mut u32, width: u32, height: u32, stride: u32, rounds: u32, clock: impl Fn() -> u64, mut say: impl FnMut(&str)) {
+    let mut canvas = Canvas::new(width, height).expect("canvas");
+    // Not one value: a frame of a desktop.
+    for (i, pixel) in canvas.pixels_mut().iter_mut().enumerate() {
+        *pixel = (i as u32).wrapping_mul(2_654_435_761) >> 8;
+    }
+    let mut memory = vec![0u32; stride as usize * height as usize];
+    let bytes = (stride as u64 * height as u64 * 4).next_multiple_of(4096);
+    let display = |at: *mut u32| Display {
+        notify: Handle(0),
+        frames: HeldFrames::default(),
+        present: None,
+        scanout: None,
+        offset: 0,
+        bytes,
+        at,
+        stride: stride as usize,
+        format: bootinfo::PixelFormat::Bgr,
+        width,
+        height,
+        scale: 1,
+    };
+    let targets: [(&str, *mut u32); 2] = [("display", at), ("memory", memory.as_mut_ptr())];
+    for (target, at) in targets {
+        for (shape, rect) in shapes(width, height) {
+            for method in ["windowd", "rows"] {
+                let mut display = display(at);
+                let pixels = rect.w as u64 * rect.h as u64;
+                // A whole screen takes long on a slow bus: fewer rounds of it.
+                let rounds = if shape == "full" { rounds.div_ceil(10).max(5) } else { rounds };
+                let mut times = Vec::with_capacity(rounds as usize);
+                for _ in 0..=rounds {
+                    let start = clock();
+                    if method == "windowd" {
+                        display.present_damage(&canvas, &[rect]);
+                    } else {
+                        dross_rt::io::device_fence();
+                        let source = canvas.pixels();
+                        for y in rect.y as usize..rect.y as usize + rect.h as usize {
+                            let from = &source[y * width as usize + rect.x as usize..][..rect.w as usize];
+                            // SAFETY: the row is inside the mapping, as present_damage's own writes are.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(from.as_ptr(), at.add(y * stride as usize + rect.x as usize),
+                                                               rect.w as usize);
+                            }
+                        }
+                        dross_rt::io::device_fence();
+                    }
+                    times.push(clock() - start);
+                }
+                let cold = times.remove(0);
+                let (min, median, max) = spread(&mut times);
+                let per_pixel = median * 1000 / pixels.max(1);
+                let rate = pixels * 4 * 1000 / median.max(1);
+                say(&format!(
+                    "copy-cost: target={target} method={method} shape={shape} w={} h={} pixels={pixels} rounds={rounds} \
+                     cold_ns={cold} min_ns={min} median_ns={median} max_ns={max} ps_per_pixel={per_pixel} mb_per_s={rate}",
+                    rect.w, rect.h
+                ));
+            }
+        }
+    }
+    say("copy-cost: done");
+}
+
+#[test]
+fn copy_cost_lines_cover_every_target_shape_and_method() {
+    extern crate std;
+    let (width, height, stride) = (64, 48, 72);
+    let mut screen = vec![0u32; stride as usize * height as usize];
+    let start = std::time::Instant::now();
+    let mut lines = Vec::new();
+    copy(screen.as_mut_ptr(), width, height, stride, 3, || start.elapsed().as_nanos() as u64, |line| {
+        lines.push(alloc::string::String::from(line))
+    });
+    assert_eq!(lines.len(), 2 * 4 * 2 + 1);
+    assert!(lines.iter().any(|l| l.contains("target=display method=windowd shape=full w=64 h=48 pixels=3072")));
+    assert_eq!(lines.last().unwrap(), "copy-cost: done");
+    // The copy reached the screen, row by row within its stride.
+    assert_ne!(screen[47 * 72 + 63], 0);
+    assert_eq!(screen[47 * 72 + 64], 0);
+}

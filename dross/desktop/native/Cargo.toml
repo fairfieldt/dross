@@ -72,3 +72,9 @@ name = "oscar-screenshot"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "oscar-copy-cost"
+required-features = ["native"]
+test = false
+bench = false
