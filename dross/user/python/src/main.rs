@@ -1,6 +1,7 @@
 //! oscar-python: MicroPython as a native program. Bootstrap: `console` (a channel of raw bytes, such as `oscar-terminal`'s;
 //! without one, output goes to the log and input ends at once), `files` (a directory capability, for scripts, import and
-//! module `oscar`), values `args` (a script to run instead of the prompt). A script's exit code is the program's.
+//! module `oscar`; or `files-view`, a broker view that reaches one, or both), values `args` (a script to run instead of
+//! the prompt). A script's exit code is the program's.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -13,13 +14,19 @@ use dross_rt::{
     Error, FOREVER, Handle,
     bootstrap::Bootstrap,
     deadline::{Deadline, Duration},
-    owned::OwnedHandle,
     protocol::filesystem::{Directory, FileError, open_flags},
     sys,
     thread,
 };
 
+/// MicroPython's heap: all of it from the start, or on a 32-bit machine (the VAIO's 112 MB) where it starts, growing by
+/// areas up to HEAP_MOST in all as programs need (mpconfigport.h).
+#[cfg(target_pointer_width = "64")]
 const HEAP: usize = 32 << 20;
+#[cfg(target_pointer_width = "32")]
+const HEAP: usize = 1 << 20;
+#[cfg(target_pointer_width = "32")]
+const HEAP_MOST: usize = 16 << 20;
 const MAX_FILE: usize = 16 << 20;
 
 unsafe extern "C" {
@@ -33,6 +40,9 @@ struct State {
     input: Vec<u8>,
     input_at: usize,
     output_line: String,
+    /// The areas the heap has grown by, and each one's size.
+    #[cfg(target_pointer_width = "32")]
+    areas: Vec<(usize, usize)>,
 }
 struct Global(UnsafeCell<Option<State>>);
 // SAFETY: only the program's one thread uses it.
@@ -261,12 +271,45 @@ extern "C" fn oscar_list(
     listed
 }
 
+#[cfg(target_pointer_width = "32")]
+const AREA_ALIGN: usize = 16;
+
+#[cfg(target_pointer_width = "32")]
+#[unsafe(no_mangle)]
+extern "C" fn oscar_heap_room() -> usize {
+    (HEAP_MOST - HEAP).saturating_sub(state().areas.iter().map(|&(_, bytes)| bytes).sum())
+}
+
+#[cfg(target_pointer_width = "32")]
+#[unsafe(no_mangle)]
+extern "C" fn oscar_heap_grow(bytes: usize) -> *mut u8 {
+    let Ok(layout) = core::alloc::Layout::from_size_align(bytes, AREA_ALIGN) else { return core::ptr::null_mut() };
+    // SAFETY: a layout of nonzero size; null when the program's memory has no room, which MicroPython reports.
+    let area = unsafe { alloc::alloc::alloc(layout) };
+    if !area.is_null() {
+        state().areas.push((area as usize, bytes));
+    }
+    area
+}
+
+#[cfg(target_pointer_width = "32")]
+#[unsafe(no_mangle)]
+extern "C" fn oscar_heap_shrink(area: *mut u8) {
+    let areas = &mut state().areas;
+    let Some(at) = areas.iter().position(|&(start, _)| start == area as usize) else {
+        oscar_fatal(c"freed a heap area it never had".as_ptr())
+    };
+    let (_, bytes) = areas.swap_remove(at);
+    // SAFETY: oscar_heap_grow allocated it with this layout, and MicroPython uses it no longer.
+    unsafe { alloc::alloc::dealloc(area, core::alloc::Layout::from_size_align_unchecked(bytes, AREA_ALIGN)) };
+}
+
 dross_rt::main!(main);
 fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("python bootstrap");
     let _ = sys::close(bootstrap);
-    // SAFETY: the bootstrap gave this one handle to this program.
-    let files = b.handle("files").and_then(|handle| Directory::new(unsafe { OwnedHandle::from_raw(handle) }).ok());
+    // With `files-view` too, as the launcher gives it, it connects again when the file service restarts.
+    let files = Directory::from_bootstrap(&b, "files");
     // SAFETY: nothing else is running yet.
     unsafe {
         *STATE.0.get() = Some(State {
@@ -275,6 +318,8 @@ fn main(bootstrap: Handle) -> i32 {
             input: Vec::new(),
             input_at: 0,
             output_line: String::new(),
+            #[cfg(target_pointer_width = "32")]
+            areas: Vec::new(),
         });
     }
     let mut heap = vec![0u8; HEAP];

@@ -19,6 +19,25 @@
 // Below the 1 MiB main stack, room for what the interpreter's check leaves to C and a signal of its own.
 #define STACK_LIMIT (896 * 1024)
 
+#if MICROPY_GC_SPLIT_HEAP_AUTO
+size_t gc_get_max_new_split(void) {
+    return oscar_heap_room();
+}
+#endif
+
+#if defined(__i386__)
+// The x87 rounds each result to a 64-bit significand, and a double rounded twice (there, then to 53 bits when it is
+// stored) is now and then a different double, which breaks the libm below: it is written for every result rounded once
+// to its type, as SSE2 does it (build.py has clang assume so). Rounding to 53 bits in the x87 makes it so. The exponent
+// keeps the x87's range, so only a result too large or too small for a double can still differ from SSE2's.
+static void x87_round_to_double(void) {
+    uint16_t control;
+    __asm__ volatile("fnstcw %0" : "=m"(control));
+    control = (control & ~0x300) | 0x200;
+    __asm__ volatile("fldcw %0" : : "m"(control));
+}
+#endif
+
 void gc_collect(void) {
     gc_collect_start();
     gc_helper_collect_regs_and_stack();
@@ -27,6 +46,9 @@ void gc_collect(void) {
 
 // Runs the file, or the prompt until Ctrl-D. Returns the program's exit code.
 int oscar_python_main(char *heap, size_t heap_bytes, const char *script) {
+    #if defined(__i386__)
+    x87_round_to_double();
+    #endif
     mp_stack_ctrl_init();
     mp_stack_set_limit(STACK_LIMIT);
     gc_init(heap, heap + heap_bytes);

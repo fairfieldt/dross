@@ -1,4 +1,5 @@
 // MicroPython on Oscar: the language and a useful part of its library. Files and time come through module `oscar`.
+#include <stddef.h>
 #include <stdint.h>
 
 // A freestanding compiler's limits.h doesn't have this one.
@@ -61,10 +62,24 @@
 #define MICROPY_HW_MCU_NAME "riscv64"
 #elif defined(__x86_64__)
 #define MICROPY_HW_MCU_NAME "x86-64"
+#elif defined(__i386__)
+#define MICROPY_HW_MCU_NAME "i586"
 #else
 #error Unsupported MicroPython target
 #endif
 #define MICROPY_PY_SYS_PLATFORM "oscar"
+
+// On a 32-bit machine (the VAIO's 112 MB) the heap starts at 1 MiB and grows when a collection leaves too little: the
+// collector adds an area as large as the heap already is, up to what oscar_heap_room allows, and gives back an area left
+// empty. Elsewhere it is one area, all of it from the start (main.rs's HEAP).
+#if UINTPTR_MAX == 0xffffffff
+#define MICROPY_GC_SPLIT_HEAP (1)
+#define MICROPY_GC_SPLIT_HEAP_AUTO (1)
+#define MP_PLAT_ALLOC_HEAP(bytes) oscar_heap_grow(bytes)
+#define MP_PLAT_FREE_HEAP(area) oscar_heap_shrink(area)
+void *oscar_heap_grow(size_t bytes);
+void oscar_heap_shrink(void *area);
+#endif
 
 #define MICROPY_MAKE_POINTER_CALLABLE(p) ((void *)((mp_uint_t)(p)))
 typedef long mp_off_t;

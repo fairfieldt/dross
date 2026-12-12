@@ -18,6 +18,9 @@ KVM or TCG, and the time.
   text      the text corpus against the host's goldens (desktop/text/golden): shaping and rasterising on the x87
   network   the network service's own checks with no link: loopback TCP and UDP, an absent driver, a down link
   ui        the toolkit's scenes and the chat window against the host's goldens, with no display
+  python    oscar-python (user/python/build.py) runs check.py from the disk, through fsd: the language, big integers,
+            exceptions, floats on the x87, the collector growing its heap and freeing it, files, and import; then a
+            script that raises and one that exits with a code, each judged by its exit code
 """
 import os
 import re
@@ -119,6 +122,23 @@ reboot
 {MEMORY} %at=stopped %least=64
 reboot
 ''', ['loopback-net-test: ALL PASSED', 'init: all checks passed']),
+    'python': ('''channel disk
+channel fsadmin
+channel fsready
+channel check
+channel fails
+channel exits
+service ramdiskd @disk=disk @module/python.ext4=image
+broker @fsadmin=admin/files @check=view/check @fails=view/fails @exits=view/exits %rules/check=files:files %rules/fails=files:files %rules/exits=files:files
+service fsd @disk=block @fsadmin=services @fsready=ready %writable=1 %check=1 %files-root=/docs %epoch=$boot-epoch
+wait fsready 30000
+native-check oscar-python 0 check.py @check=files-view
+native-check oscar-python 1 fails.py @fails=files-view
+native-check oscar-python 7 exits.py @exits=files-view
+''' + f'''{MEMORY} %at=python %least=32
+reboot
+''', ['fsd: ext4 ready', 'python check: ok', 'oscar-python check.py.* exited with Ok\\(0\\)', 'ValueError: on purpose',
+      'oscar-python fails.py.* exited with Ok\\(1\\)', 'oscar-python exits.py.* exited with Ok\\(7\\)', 'init: all checks passed']),
     'ui': (f'''native-check oscar-uicheck 0 {FILE_FONTS}
 {MEMORY} %at=rendered %least=48
 reboot
@@ -162,10 +182,10 @@ def build(programs):
     return built
 
 
-def disk():
+def disk(name='disk.ext4'):
     """The disk user/filetest expects (linux/rwfs/native-files-test.py), 16 MiB: its files under /docs, one outside,
-    and links that lead out, stay in and go up."""
-    image = OUT / 'disk.ext4'
+    and links that lead out, stay in and go up. `python.ext4` adds Python's checks and their scripts to /docs."""
+    image = OUT / name
     image.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory() as tree:
         tree = Path(tree)
@@ -173,6 +193,11 @@ def disk():
         (tree / 'secret.txt').write_text('secret\n')
         (tree / 'docs/hello.txt').write_text('hello\n')
         (tree / 'docs/sub/note.txt').write_text('note\n')
+        if name == 'python.ext4':
+            for script in ('check.py', 'helper.py'):
+                (tree / 'docs' / script).write_bytes((DROSS / 'user/python' / script).read_bytes())
+            (tree / 'docs/fails.py').write_text('raise ValueError("on purpose")\n')
+            (tree / 'docs/exits.py').write_text('import sys\nsys.exit(7)\n')
         run(sys.executable, 'linux/mkroot.py', image, 16, tree, stdout=subprocess.DEVNULL)
     for link, target in [('/docs/link', '/secret.txt'), ('/docs/inside', 'hello.txt'), ('/docs/up', '/'), ('/docs/sub/back', '..')]:
         run(SBIN / 'debugfs', '-w', '-R', f'symlink {link} {target}', image, capture_output=True)
@@ -198,8 +223,8 @@ def bundle(case, conf):
         (modules / name).write_bytes(compact(elf.read_bytes()))
         items.append(f'{name}={modules / name}')
     for name in (name for name in granted if name not in built):
-        if name == 'disk.ext4':
-            path = disk()
+        if name in ('disk.ext4', 'python.ext4'):
+            path = disk(name)
         elif name == 'fonts.pack':
             path = OUT / name
             path.write_bytes(desktop_graph.pack({each: font(each).read_bytes() for each in PACKED}))

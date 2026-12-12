@@ -24,4 +24,8 @@ int oscar_make_directory(const char *path);
 int oscar_list(const char *path, void (*entry)(void *context, const char *name, size_t length, int is_directory), void *context);
 const char *oscar_error_text(int error);
 
+// How many more bytes the heap may grow by (a 32-bit machine's; mpconfigport.h). oscar_heap_grow gives an area or NULL,
+// and oscar_heap_shrink takes back one it gave.
+size_t oscar_heap_room(void);
+
 #endif
