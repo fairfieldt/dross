@@ -13,9 +13,12 @@
  * restart. XP then shuts down as always, with its disks flushed and file systems closed; at the last-chance shutdown
  * notification, after all that, this takes the machine with interrupts off: stops the stick's reports and resets
  * the keyboard (as the second version did), sets the clock's alarm a few seconds ahead, enables the alarm as a wake
- * event (PM1 RTC_EN; the FADT says the clock can wake the machine), lights the three lock lights for a camera to see
- * and switches the machine off (ACPI S5). The lights say how far it got: Caps Lock that this ran, Num Lock that the
- * alarm took, Scroll Lock that the wake event took. If the machine is still running 3 seconds after the switch-off,
+ * event (PM1 RTC_EN), lights the three lock lights for a camera to see and switches the machine off into ACPI S4.
+ * S4, not S5: the FADT says the clock can wake the machine from S4 (its RTC_S4 flag), and from S5 it didn't (the
+ * fourth version: the machine went off with the alarm and the wake event set, and stayed off). With no hibernation
+ * image anywhere, a wake from S4 is a cold start like any other. The lights say how far it got: Caps Lock that this
+ * ran, Num Lock that the alarm took, Scroll Lock that the wake event took. If the machine is still running 3 seconds
+ * after the switch-off,
  * the watchdog restarts it (the first version's way); if that hasn't acted within 30 seconds, it is stopped again and
  * XP's own restart goes ahead.
  *
@@ -48,7 +51,7 @@
 #define SLEEP_TYPE_SHIFT 10
 #define SLEEP_TYPE_MASK (7u << SLEEP_TYPE_SHIFT)
 #define SLEEP_ENABLE (1u << 13)
-#define S5_TYPE 5 /* the DSDT's _S5 */
+#define S4_TYPE 4 /* the DSDT's _S4 */
 #define WAKE_AFTER_SECONDS 10
 
 static PDEVICE_OBJECT device;
@@ -246,8 +249,8 @@ static int wake_on_alarm(void) {
 
 static void switch_off(void) {
     USHORT kept = inw(PM1_CONTROL) & ~(SLEEP_TYPE_MASK | SLEEP_ENABLE);
-    outw(PM1_CONTROL, kept | S5_TYPE << SLEEP_TYPE_SHIFT);
-    outw(PM1_CONTROL, kept | S5_TYPE << SLEEP_TYPE_SHIFT | SLEEP_ENABLE);
+    outw(PM1_CONTROL, kept | S4_TYPE << SLEEP_TYPE_SHIFT);
+    outw(PM1_CONTROL, kept | S4_TYPE << SLEEP_TYPE_SHIFT | SLEEP_ENABLE);
 }
 
 static NTSTATUS NTAPI last_chance(PDEVICE_OBJECT object, PIRP irp) {
