@@ -45,19 +45,17 @@ mod runtime {
     #[global_allocator]
     static HEAP: ProgramHeap = ProgramHeap::new();
 
-    unsafe extern "Rust" {
-        fn __dross_main(bootstrap: Handle) -> i32;
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn _start(bootstrap: u64) -> ! {
+    /// The program's start, from the entry point `main!` puts in the program: its heap, then `main`. The entry is
+    /// the program's own rather than this crate's so that nothing here refers to the program, which the shared
+    /// toolkit (desktop/tools/toolkit.py), linked once for every program, can't.
+    #[doc(hidden)]
+    pub fn start(bootstrap: u64, main: fn(Handle) -> i32) -> ! {
         // A program without room for its heap is out of its budget, which isn't a bug in the program.
         if !HEAP.add_first_arena() {
             sys::log("out of memory for program heap");
             sys::exit(-1);
         }
-        // SAFETY: defined by the program through `main!`.
-        let code = unsafe { __dross_main(Handle(bootstrap as u32)) };
+        let code = main(Handle(bootstrap as u32));
         sys::exit(code as i64)
     }
 
@@ -92,15 +90,16 @@ mod runtime {
 }
 
 #[cfg(feature = "runtime")]
-pub use runtime::heap_used;
+pub use runtime::{heap_used, start};
 
 /// Names the program's main function: `fn main(bootstrap: Handle) -> i32`.
 #[macro_export]
 macro_rules! main {
     ($f:path) => {
+        // The entry point the kernel starts the first thread at, with the bootstrap handle.
         #[unsafe(no_mangle)]
-        fn __dross_main(h: $crate::Handle) -> i32 {
-            $f(h)
+        extern "C" fn _start(bootstrap: u64) -> ! {
+            $crate::start(bootstrap, $f)
         }
     };
     // The program states the most its main thread's stack needs, in bytes: on a 32-bit machine (the VAIO's 112 MB,
