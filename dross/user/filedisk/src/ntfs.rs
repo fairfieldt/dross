@@ -500,7 +500,8 @@ impl Ntfs {
                 return Err(corrupt("a read past a file's runs"));
             }
             let into = offset - run.vcn * self.cluster;
-            let n = ((run.length * self.cluster - into) as usize).min(buf.len());
+            // In u64 before narrowing: a run can be longer than a 32-bit usize counts.
+            let n = (run.length * self.cluster - into).min(buf.len() as u64) as usize;
             let (now, rest) = buf.split_at_mut(n);
             match run.lcn {
                 Some(lcn) => self.read(disk, lcn * self.cluster + into, now)?,

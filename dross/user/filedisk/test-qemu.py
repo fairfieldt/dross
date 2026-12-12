@@ -108,7 +108,9 @@ reboot
       SERVING.format(1, DATA, 'writable', DATA_MIB << 20, 'a new window'),
       'fsd: check: clean', 'fsd: ext4 ready', 'filetest: 0 failed',
       'init: service filedisk: start 2', SERVING.format(2, DATA, 'writable', DATA_MIB << 20, "the last run's window"),
-      'fsd: stopping: unmounted clean', 'init: service fsd: start 2', 'fsd: check: clean', 'fsd: ext4 ready',
+      'fsd: stopping: unmounted clean', 'init: service fsd: start 2',
+      # init counts a restart done when the new run starts: fsd's second mount may finish after filedisk's kill
+      # (it did under TCG), so its lines are counted below rather than placed.
       'init: service filedisk: start 3', SERVING.format(3, DATA, 'writable', DATA_MIB << 20, 'a new window'),
       'init: service filedisk: start 4', SERVING.format(4, DATA, 'writable', DATA_MIB << 20, "the last run's window"),
       'the large file lasted', 'filetest: 0 failed', 'fsd: stopping: unmounted clean', DUMPED,
@@ -131,6 +133,9 @@ reboot
 ''', [r'filedisk: not serving /dross/data\.img: partition 1: Windows is hibernated \(hiberfil\.sys holds a saved session\)\. '
       r'Start Windows \(it resumes\), then shut it down from the Start menu', 'init: all checks passed']),
 }
+# Lines each case's log must have at least so many of, wherever they fall.
+COUNTS = {'serve': {'fsd: check: clean': 2, 'fsd: ext4 ready': 2, 'fsd: stopping: unmounted clean': 2,
+                    "fsd: the disk's provider restarted: the same disk, and what its last run lost is sent again": 1}}
 FAILURES = re.compile('panic|FAIL|MISMATCH|STALE|not serving|stray answer')
 EXPECTED_FAILURES = {'refuse': re.compile('not serving')}
 PASSED = 'run-qemu.sh: passed'
@@ -291,6 +296,9 @@ def judge(case, wanted, said, log):
     allowed = EXPECTED_FAILURES.get(case)
     problems += [f'the log has `{line.strip()[:200]}`' for line in text.splitlines()
                  if FAILURES.search(line) and not (allowed and allowed.search(line))]
+    for line, least in COUNTS.get(case, {}).items():
+        if text.count(line) < least:
+            problems.append(f'the log has `{line}` {text.count(line)} times, not {least}')
     at = 0
     for pattern in wanted:
         found = re.compile(pattern).search(text, at)
