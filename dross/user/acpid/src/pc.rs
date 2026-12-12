@@ -15,7 +15,9 @@
 //!   Bluetooth's power, off unless `%bluetooth=on`, switched on `bluetooth` (`BTQ1`/`BTS1`).
 //!
 //! On the VAIO the BIOS's USB keyboard emulation and the EC collide until USB is taken from the BIOS (vaio/HARDWARE.md,
-//! quirk 2): nothing here touches the EC, nor asks for ACPI mode, before a message arrives on `bios-usb`.
+//! quirk 2): nothing here touches the EC, nor asks for ACPI mode, before a message arrives on `bios-usb`. QEMU's `pc`
+//! waits the same way when it is given `bios-usb` (vaio/line9-qemu.conf: the VAIO's start, with the SCI and both USB
+//! controllers on line 9).
 //!
 //! A stop turns every GPE and fixed event off and clears them, takes the SPIC's window down (its `_DIS`), lets the
 //! line go and leaves ACPI mode on; the next run asks for nothing the firmware has not already done, and runs
@@ -582,17 +584,20 @@ pub fn run(b: &Bootstrap, pci: &Pci, machine: &str) -> i32 {
         println!("acpid: S{state} sleep types {:?}", runtime.sleep_types(state));
     }
     route_pci(&mut runtime, b);
-    if sony {
-        let Some(channel) = b.handle("bios-usb") else {
+    match b.handle("bios-usb") {
+        Some(channel) => {
+            if !wait_for_usb(channel, host, &service) {
+                println!("acpid: stopped (run {run}) before USB was taken from the BIOS; nothing started");
+                return 0;
+            }
+            host.begin_startup(STARTUP_MS);
+        }
+        None if sony => {
             println!("acpid: no bios-usb channel: the EC is not touched until USB is taken from the BIOS (quirk 2)");
             crate::ready(b, INVALID_ARGUMENT, true, false);
             return 1;
-        };
-        if !wait_for_usb(channel, host, &service) {
-            println!("acpid: stopped (run {run}) before USB was taken from the BIOS; nothing started");
-            return 0;
         }
-        host.begin_startup(STARTUP_MS);
+        None => {}
     }
     let mut started = match start(&mut runtime, host, b, sony, &service) {
         Ok(started) => started,
