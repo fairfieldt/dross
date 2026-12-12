@@ -136,7 +136,7 @@ impl Vim {
                     break;
                 }
                 let line = number.unwrap_or(here as i64);
-                if line < 0 || line as usize > lines {
+                if line < 0 || line as u64 > lines as u64 {
                     self.fail_note(m::bad_range());
                     return Err(());
                 }
@@ -873,7 +873,7 @@ impl Vim {
     fn address(&mut self, text: &str) -> Option<usize> {
         let mut at = 0;
         let number = self.line_number(text, &mut at).ok()??;
-        if number < 0 || number as usize > self.line_count() || !text[at..].trim().is_empty() {
+        if number < 0 || number as u64 > self.line_count() as u64 || !text[at..].trim().is_empty() {
             self.fail_note(m::bad_range());
             return None;
         }
