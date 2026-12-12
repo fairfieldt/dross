@@ -12,6 +12,7 @@ pub mod ohci_handoff;
 pub mod usb_config;
 pub mod msc;
 pub mod hid_boot;
+pub mod ax88179;
 #[cfg(test)]
 mod ecm_tests;
 
