@@ -5,7 +5,8 @@
 //! The surface's pixels. 16-bit RGB565 for a display that shows 18 bits or fewer, 32-bit XRGB8888 otherwise
 //! (`radeond::format_for`), and ACQUIRE's reply says which. A panel's depth is what the BIOS left in LVDS_GEN_CNTL:
 //! frame modulation on means a panel of six bits a channel (`radeond::panel_depth`; the VAIO's, vaio/HARDWARE.md).
-//! With no panel, `%depth=BITS` gives it (the graph's, as for the size), and 24 without.
+//! With no panel, `%depth=BITS` gives it (the graph's, as for the size), and 24 without; given with a panel, it wins
+//! (to compare the two on the machine).
 //!
 //! The mode. With a flat panel lit (LVDS_GEN_CNTL's LVDS_ON), the panel's own timing from the video BIOS's flat-panel
 //! table, which must agree with the panel size the BIOS's registers drive, or with the panel's timing when the BIOS
@@ -225,7 +226,11 @@ fn plan(chip: &Chip, rom: Option<&[u8]>, graph: Option<(u32, u32)>, graph_depth:
                  modulation(lvds >> 4), lvds >> 3 & 1, table_setup.map_or(String::new(), |setup| format!(
                      "; the panel table's setup word {setup:#010x}: frame modulation {}, panel format {}",
                      modulation(setup >> 8), setup & 1)));
-        panel_depth(lvds)
+        // The graph's %depth over the panel's, to compare one with the other on the machine.
+        if let Some(depth) = graph_depth.filter(|&depth| depth != panel_depth(lvds)) {
+            println!("radeond: the graph's %depth={depth} over the panel's");
+        }
+        graph_depth.unwrap_or(panel_depth(lvds))
     } else {
         graph_depth.unwrap_or(24)
     };
