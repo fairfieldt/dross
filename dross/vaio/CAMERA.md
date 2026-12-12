@@ -213,6 +213,7 @@ order; each header says what to read and what each line means.
 
 ```
 cd ~/.local/state/dross/worktrees/vaio-camera/dross     # or main, once merged
+sh vaio/xp-restart/build.sh     # once per tree: `xp.py boot` loads target/i586/xp-restart/drossrst.sys
 ```
 
 1. **Stage 1, the chip on the line** (`vaio/camera-1.conf`): find, power state, decoding, the reset, 70 s on line 9
