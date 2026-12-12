@@ -15,7 +15,7 @@
 #![cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
     all(target_arch = "arm", target_endian = "little"),
-    target_arch = "x86",
+    all(target_arch = "x86", not(target_os = "none")),
     target_arch = "x86_64"
 ))]
 
@@ -28,7 +28,7 @@ use crate::{cpu, error};
 ))]
 type RequiredCpuFeatures = cpu::arm::Neon;
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(all(target_arch = "x86", not(target_os = "none")), target_arch = "x86_64"))]
 pub(in super::super) type RequiredCpuFeatures = cpu::intel::Ssse3;
 
 #[derive(Clone)]
@@ -118,7 +118,7 @@ impl EncryptCtr32 for Key {
     }
 }
 
-#[cfg(target_arch = "x86")]
+#[cfg(all(target_arch = "x86", not(target_os = "none")))]
 impl EncryptBlock for Key {
     fn encrypt_block(&self, block: Block) -> Block {
         unsafe { encrypt_block!(vpaes_encrypt, block, &self.inner) }
@@ -129,7 +129,7 @@ impl EncryptBlock for Key {
     }
 }
 
-#[cfg(target_arch = "x86")]
+#[cfg(all(target_arch = "x86", not(target_os = "none")))]
 impl EncryptCtr32 for Key {
     fn ctr32_encrypt_within(&self, in_out: Overlapping<'_>, ctr: &mut Counter) {
         super::super::shift::shift_full_blocks(in_out, |input| {

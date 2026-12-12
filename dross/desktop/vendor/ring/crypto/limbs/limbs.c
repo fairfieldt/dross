@@ -42,7 +42,7 @@ Limb LIMBS_are_zero(const Limb a[], size_t num_limbs) {
 Limb LIMBS_equal(const Limb a[], const Limb b[], size_t num_limbs) {
   Limb eq = CONSTTIME_TRUE_W;
   for (size_t i = 0; i < num_limbs; ++i) {
-    eq = constant_time_select_w(eq, constant_time_eq_w(a[i], b[i]), eq);
+    eq = constant_time_select_w(eq, RING_NO_CMOV_BARRIER_W(constant_time_eq_w(a[i], b[i])), eq);
   }
   return eq;
 }
@@ -84,9 +84,9 @@ void LIMBS_reduce_once(Limb r[], const Limb m[], size_t num_limbs) {
 
 void LIMBS_add_mod(Limb r[], const Limb a[], const Limb b[], const Limb m[],
                    size_t num_limbs) {
-  Limb overflow1 =
-      constant_time_is_nonzero_w(limbs_add(r, a, b, num_limbs));
-  Limb overflow2 = ~LIMBS_less_than(r, m, num_limbs);
+  Limb overflow1 = RING_NO_CMOV_BARRIER_W(
+      constant_time_is_nonzero_w(limbs_add(r, a, b, num_limbs)));
+  Limb overflow2 = RING_NO_CMOV_BARRIER_W(~LIMBS_less_than(r, m, num_limbs));
   Limb overflow = overflow1 | overflow2;
   Carry borrow = limb_sub(&r[0], r[0], m[0] & overflow);
   for (size_t i = 1; i < num_limbs; ++i) {

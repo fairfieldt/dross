@@ -325,17 +325,9 @@ arch = "i586"
 builder = "i586/build-graph.py"
 provides = ["files", "linux", "audio", "microphone"]
 # Terminal stays in the image: it is the app the session starts.
-disk = ["notepad", "scrawl", "recorder", "six", "oscar-chat", "controls", "gps", "settings", "camera", "doom", "file-chooser"]
+disk = ["notepad", "scrawl", "recorder", "six", "oscar-chat", "controls", "gps", "settings", "camera", "doom", "file-chooser",
+        "lichess", "webb3", "rag"]
 ship-exception = "tools/ship.py knows x86_64, AArch64 and RISC-V machines, not 32-bit x86 (its ARCHITECTURES); and vaio-vm has no network a driver reaches for its SSH."
-
-[platforms.vaio.exceptions.lichess]
-reason = "Its TLS is rustls on ring, which needs SSE and SSE2 on 32-bit x86 (ring 0.17, src/cpu/intel.rs) and does not link for i586; the TM5800 has no SSE."
-
-[platforms.vaio.exceptions.webb3]
-reason = "Its TLS is rustls on ring, which needs SSE and SSE2 on 32-bit x86 (ring 0.17, src/cpu/intel.rs) and does not link for i586; the TM5800 has no SSE."
-
-[platforms.vaio.exceptions.rag]
-reason = "Its TLS is rustls on ring, which needs SSE and SSE2 on 32-bit x86 (ring 0.17, src/cpu/intel.rs) and does not link for i586; the TM5800 has no SSE."
 
 [platforms.vaio.exceptions.python]
 reason = "Not built for i586 yet: user/python/build.py makes MicroPython for x86_64, riscv64 and aarch64 only."

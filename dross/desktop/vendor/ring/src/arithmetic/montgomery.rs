@@ -152,7 +152,7 @@ pub(super) fn limbs_mul_mont(
             bn_mul_mont_ffi!(in_out, n, n0, (), unsafe {
                 (MIN_LIMBS, MOD_FALLBACK, ()) => bn_mul_mont_nohw
             })
-        } else if #[cfg(target_arch = "x86")] {
+        } else if #[cfg(all(target_arch = "x86", not(target_os = "none")))] {
             use crate::{cpu::GetFeature as _, cpu::intel::Sse2};
             // The X86 implementation of `bn_mul_mont` has a minimum of 4.
             const _MIN_LIMBS_AT_LEAST_4: () = assert!(MIN_LIMBS >= 4);
@@ -196,7 +196,7 @@ cfg_if! {
             target_arch = "x86_64")))] {
 
         // TODO: Stop calling this from C and un-export it.
-        #[cfg(not(target_arch = "x86"))]
+        #[cfg(not(all(target_arch = "x86", not(target_os = "none"))))]
         prefixed_export! {
             unsafe extern "C" fn bn_mul_mont(
                 r: *mut Limb,
@@ -210,8 +210,8 @@ cfg_if! {
             }
         }
 
-        #[cfg_attr(target_arch = "x86", cold)]
-        #[cfg_attr(target_arch = "x86", inline(never))]
+        #[cfg_attr(all(target_arch = "x86", not(target_os = "none")), cold)]
+        #[cfg_attr(all(target_arch = "x86", not(target_os = "none")), inline(never))]
         unsafe extern "C" fn bn_mul_mont_fallback(
             r: *mut Limb,
             a: *const Limb,

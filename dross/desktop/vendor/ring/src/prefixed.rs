@@ -85,7 +85,7 @@ macro_rules! prefixed_extern {
 #[cfg(not(any(
     all(target_arch = "aarch64", target_endian = "little"),
     all(target_arch = "arm", target_endian = "little"),
-    target_arch = "x86",
+    all(target_arch = "x86", not(target_os = "none")),
     target_arch = "x86_64"
 )))]
 macro_rules! prefixed_export {

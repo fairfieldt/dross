@@ -28,7 +28,7 @@ use core::ops::RangeFrom;
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
     all(target_arch = "arm", target_endian = "little"),
-    target_arch = "x86",
+    all(target_arch = "x86", not(target_os = "none")),
     target_arch = "x86_64"
 ))]
 use cpu::GetFeature as _;
@@ -59,7 +59,7 @@ enum DynKey {
 
     #[cfg(any(
         all(target_arch = "aarch64", target_endian = "little"),
-        target_arch = "x86",
+        all(target_arch = "x86", not(target_os = "none")),
         target_arch = "x86_64"
     ))]
     AesHwClMul(Combo<aes::hw::Key, gcm::clmul::Key>),
@@ -70,7 +70,7 @@ enum DynKey {
     ))]
     Simd(Combo<aes::vp::Key, gcm::neon::Key>),
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(all(target_arch = "x86", not(target_os = "none")), target_arch = "x86_64"))]
     Simd(Combo<aes::vp::Key, gcm::fallback::Key>),
 
     Fallback(Combo<aes::fallback::Key, gcm::fallback::Key>),
@@ -101,7 +101,7 @@ impl DynKey {
         // x86_64 is handled above.
         #[cfg(any(
             all(target_arch = "aarch64", target_endian = "little"),
-            target_arch = "x86"
+            all(target_arch = "x86", not(target_os = "none"))
         ))]
         if let (Some(aes), Some(gcm)) = (cpu.get_feature(), cpu.get_feature()) {
             let aes_key = aes::hw::Key::new(key, aes, cpu.get_feature())?;
@@ -118,7 +118,7 @@ impl DynKey {
             return Self::new_neon(key, cpu);
         }
 
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(any(all(target_arch = "x86", not(target_os = "none")), target_arch = "x86_64"))]
         if let Some(cpu) = cpu.get_feature() {
             return Self::new_ssse3(key, cpu);
         }
@@ -139,7 +139,7 @@ impl DynKey {
         Ok(Self::Simd(Combo { aes_key, gcm_key }))
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(all(target_arch = "x86", not(target_os = "none")), target_arch = "x86_64"))]
     #[inline(never)]
     fn new_ssse3(
         key: aes::KeyBytes,
@@ -155,7 +155,7 @@ impl DynKey {
         any(
             all(target_arch = "aarch64", target_endian = "little"),
             all(target_arch = "arm", target_endian = "little"),
-            target_arch = "x86",
+            all(target_arch = "x86", not(target_os = "none")),
             target_arch = "x86_64",
         ),
         inline(never)
@@ -205,14 +205,14 @@ pub(super) fn seal(
             aeshwclmulmovbe::seal(aes_key, gcm_key, ctr, tag_iv, aad, in_out)
         }
 
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "x86", not(target_os = "none"))))]
         DynKey::AesHwClMul(c) => seal_strided(c, aad, in_out, ctr, tag_iv),
 
         #[cfg(any(
             all(target_arch = "aarch64", target_endian = "little"),
             all(target_arch = "arm", target_endian = "little"),
             target_arch = "x86_64",
-            target_arch = "x86"
+            all(target_arch = "x86", not(target_os = "none"))
         ))]
         DynKey::Simd(c) => seal_strided(c, aad, in_out, ctr, tag_iv),
 
@@ -244,7 +244,7 @@ fn seal_whole_partial<A: aes::EncryptBlock, G: gcm::UpdateBlock>(
     any(
         all(target_arch = "aarch64", target_endian = "little"),
         all(target_arch = "arm", target_endian = "little"),
-        target_arch = "x86",
+        all(target_arch = "x86", not(target_os = "none")),
         target_arch = "x86_64"
     ),
     inline(never)
@@ -333,14 +333,14 @@ pub(super) fn open(
             aeshwclmulmovbe::open(aes_key, gcm_key, ctr, tag_iv, aad, in_out_slice, src)
         }
 
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "x86", not(target_os = "none"))))]
         DynKey::AesHwClMul(c) => open_strided(c, aad, in_out_slice, src, ctr, tag_iv),
 
         #[cfg(any(
             all(target_arch = "aarch64", target_endian = "little"),
             all(target_arch = "arm", target_endian = "little"),
             target_arch = "x86_64",
-            target_arch = "x86"
+            all(target_arch = "x86", not(target_os = "none"))
         ))]
         DynKey::Simd(c) => open_strided(c, aad, in_out_slice, src, ctr, tag_iv),
 
@@ -391,7 +391,7 @@ fn open_whole_partial<A: aes::EncryptBlock, G: gcm::UpdateBlock>(
             target_feature = "neon"
         ),
         all(
-            any(target_arch = "x86", target_arch = "x86_64"),
+            any(all(target_arch = "x86", not(target_os = "none")), target_arch = "x86_64"),
             target_feature = "sse"
         )
     ),
