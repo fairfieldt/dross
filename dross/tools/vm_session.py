@@ -125,7 +125,11 @@ def readiness(text, source, catalog_apps=None):
     """(ready, problems) for a serial log: ready once the build's commit, the launcher's list (exactly the catalog's
     apps, when given) and the terminal's start are there and nothing failed."""
     found = problems(text)
-    missing = [m for m in [f'DROSS_SOURCE_SHA={source}', 'launcher: lists ', *READY] if m not in text]
+    missing = [m for m in ['launcher: lists ', *READY] if m not in text]
+    # The commit as BusyBox's echo prints it: the line ends there. init's report of an echo that couldn't run names
+    # it too, with the reason after it.
+    if not re.search(f'DROSS_SOURCE_SHA={re.escape(source)}\\s*$', text, re.MULTILINE):
+        missing.insert(0, f'DROSS_SOURCE_SHA={source}')
     lists = LISTS.findall(text)
     if catalog_apps is not None and lists and lists[-1].split() != catalog_apps:
         found.append(f'failed: the launcher listed {lists[-1]}; the catalog has {" ".join(catalog_apps)}')

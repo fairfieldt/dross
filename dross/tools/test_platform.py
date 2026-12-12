@@ -571,6 +571,14 @@ class VirtualMachines(unittest.TestCase):
         self.assertEqual(vm_session.serial_path(run, vm_session.KINDS['vaio-vm']), run/'serial.log')
         self.assertEqual(vm_session.serial_path(run, vm_session.KINDS['five-vm']), run/'serial.log')
 
+    def test_an_echo_that_could_not_run_is_not_the_commit(self):
+        # vaio-vm's first run: no Unix layer yet, and init names the echo it couldn't start.
+        text = VM_LOG.replace(f'unixd: busybox: DROSS_SOURCE_SHA={VM_SHA}',
+                              f'init: /bin/busybox echo DROSS_SOURCE_SHA={VM_SHA}: no Unix launch endpoint')
+        apps = VM_LOG.split('launcher: lists ')[1].split('\n')[0].split()
+        self.assertEqual(vm_session.readiness(text, VM_SHA, apps), (False, ['missing: DROSS_SOURCE_SHA='+VM_SHA]))
+        self.assertEqual(vm_session.readiness(VM_LOG.replace('\n', '\r\n'), VM_SHA, apps), (True, []))
+
     def test_another_build_is_not_ready(self):
         ready, problems = vm_session.readiness(VM_LOG, '0'*40)
         self.assertEqual((ready, problems), (False, ['missing: DROSS_SOURCE_SHA='+'0'*40]))
