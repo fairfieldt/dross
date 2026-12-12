@@ -15,6 +15,13 @@ test = false
 bench = false
 required-features = ["native"]
 
+# QEMU's far end of acpid's events and a second owner of the SCI's line (test-qemu.py).
+[[bin]]
+name = "acpi-check"
+test = false
+bench = false
+required-features = ["native"]
+
 [dependencies]
 dross-rt = { path = "../rt", default-features = false }
 deck-power = { path = "../deck-power" }
