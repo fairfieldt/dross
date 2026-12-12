@@ -1038,7 +1038,14 @@ pub fn run(
     b: Bootstrap,
     render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
 ) -> i32 {
-    run_with(b, oscar_desktop::server::TOTAL_PIXELS, render)
+    run_with(b, total_pixels(sys::memory_total()), render)
+}
+/// The window pixels a machine of `memory` bytes allows: the usual budget, or on a machine of less than 384 MiB (the
+/// Sony VAIO C1MSX has 112 MB) what a quarter of its memory holds. Each pixel is pinned three times, in this server's
+/// copy, the shared surface and the program's own canvas, at 4 bytes each.
+fn total_pixels(memory: u64) -> usize {
+    let most = memory / 4 / (3 * 4);
+    oscar_desktop::server::TOTAL_PIXELS.min(usize::try_from(most).unwrap_or(usize::MAX))
 }
 /// Like `run`, with a budget for window pixels in total.
 pub fn run_with(
@@ -1830,6 +1837,20 @@ mod pending_tests;
 
 #[path = "windowd_cost.rs"]
 pub mod cost;
+
+#[cfg(test)]
+mod budget_tests {
+    #[test]
+    fn only_a_small_machine_has_fewer_window_pixels() {
+        use super::total_pixels;
+        use oscar_desktop::server::TOTAL_PIXELS;
+        assert_eq!(total_pixels(16 << 30), TOTAL_PIXELS);
+        assert_eq!(total_pixels(384 << 20), TOTAL_PIXELS);
+        // The VAIO's 112 MB, of which the kernel reports 110 MiB: more than four windows the size of its 1024x480 panel.
+        assert_eq!(total_pixels(110 << 20), 2_402_986);
+        assert!(total_pixels(110 << 20) > 4 * 1024 * 480);
+    }
+}
 
 #[cfg(test)]
 mod seat_tests {

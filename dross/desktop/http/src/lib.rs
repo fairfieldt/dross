@@ -164,9 +164,10 @@ fn head(address: &str, request: &Request, kept: bool) -> Vec<u8> {
     bytes
 }
 
+/// What is left of a body or a chunk is counted in u64: a length of 4 GiB or more is as good on a 32-bit machine.
 enum Framing {
-    Chunked { left: usize, done: bool },
-    Sized { left: usize },
+    Chunked { left: u64, done: bool },
+    Sized { left: u64 },
     UntilClose,
 }
 
@@ -190,7 +191,7 @@ pub struct Response<T> {
     head_done: bool,
     head_lines: usize,
     chunked: bool,
-    length: Option<usize>,
+    length: Option<u64>,
     /// The start of a line `read_line_cut` is still reading.
     line: Vec<u8>,
     /// Bytes sent and received so far.
@@ -346,7 +347,7 @@ impl<T: Transport> Response<T> {
     }
 
     /// How long the body is, if its head says, once `advance` has read that.
-    pub fn content_length(&self) -> Option<usize> {
+    pub fn content_length(&self) -> Option<u64> {
         if self.chunked { None } else { self.length }
     }
 
@@ -409,12 +410,12 @@ impl<T: Transport> Response<T> {
                 if left == 0 {
                     return Ok(false);
                 }
-                let piece = self.raw_read(left.min(READ_SIZE))?.to_vec();
+                let piece = self.raw_read(left.min(READ_SIZE as u64) as usize)?.to_vec();
                 if piece.is_empty() {
                     return Err(Error::Protocol("short HTTP body"));
                 }
                 self.framing = Framing::Sized {
-                    left: left - piece.len(),
+                    left: left - piece.len() as u64,
                 };
                 self.body = piece;
             }
@@ -441,7 +442,7 @@ impl<T: Transport> Response<T> {
                     }
                     let line = String::from_utf8_lossy(&line);
                     let size = line.split(';').next().unwrap_or("").trim();
-                    left = usize::from_str_radix(size, 16)
+                    left = u64::from_str_radix(size, 16)
                         .map_err(|_| Error::Protocol("bad chunk size"))?;
                     if left == 0 {
                         self.framing = Framing::Chunked {
@@ -453,12 +454,12 @@ impl<T: Transport> Response<T> {
                     // The size line is gone now, whatever becomes of the read below.
                     self.framing = Framing::Chunked { left, done: false };
                 }
-                let piece = self.raw_read(left.min(READ_SIZE))?.to_vec();
+                let piece = self.raw_read(left.min(READ_SIZE as u64) as usize)?.to_vec();
                 if piece.is_empty() {
                     return Err(Error::Protocol("short HTTP chunk"));
                 }
                 self.framing = Framing::Chunked {
-                    left: left - piece.len(),
+                    left: left - piece.len() as u64,
                     done: false,
                 };
                 self.body = piece;
@@ -639,6 +640,19 @@ mod tests {
                 b"to the end"
             );
         }
+    }
+
+    #[test]
+    fn lengths_past_4_gib_are_read_as_they_are() {
+        let mut sized = response(b"HTTP/1.1 200 OK\r\nContent-Length: 4294967301\r\n\r\nabcd", 100);
+        assert_eq!(sized.status(), 200);
+        assert_eq!(sized.content_length(), Some(4_294_967_301));
+        let mut piece = [0; 8];
+        assert_eq!(sized.read(&mut piece).unwrap(), 4);
+        let chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n100000005\r\nabcd";
+        let mut chunked = response(chunk, 100);
+        assert_eq!(chunked.read(&mut piece).unwrap(), 4);
+        assert!(matches!(chunked.read(&mut piece), Err(Error::Protocol(_))));
     }
 
     #[test]

@@ -38,8 +38,12 @@ pub const HEIGHT: u32 = 640;
 /// The smallest size the user can make the window.
 pub const MIN_WIDTH: u32 = 320;
 pub const MIN_HEIGHT: u32 = 160;
-/// Largest file it opens, in bytes.
+/// Largest file it opens, in bytes. A file is read whole and its text kept a second time, so a 32-bit machine, which
+/// may have 112 MB in all, opens less.
+#[cfg(target_pointer_width = "64")]
 pub const MAX_FILE: usize = 512 << 20;
+#[cfg(target_pointer_width = "32")]
+pub const MAX_FILE: usize = 32 << 20;
 
 const NEW_TAB: u32 = 1;
 const OPEN: u32 = 2;

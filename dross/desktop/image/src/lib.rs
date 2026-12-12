@@ -10,9 +10,13 @@ use zune_core::{bit_depth::BitDepth, bytestream::ZCursor, colorspace::ColorSpace
 use zune_jpeg::JpegDecoder;
 use zune_png::PngDecoder;
 
-/// The most memory one decode may use: a 5000x5000 PNG, a 7000x7000 JPEG or a 4400x4400 progressive one.
-/// One picture is decoded at a time, so this is also what all of them can use together.
+/// The most memory one decode may use: a 5000x5000 PNG, a 7000x7000 JPEG or a 4400x4400 progressive one. On a 32-bit
+/// machine, which may have 112 MB in all (the Sony VAIO C1MSX), a 2500x2500 PNG, a phone's 12-megapixel JPEG or a
+/// 2200x2200 progressive one. One picture is decoded at a time, so this is also what all of them can use together.
+#[cfg(target_pointer_width = "64")]
 pub const MAX_DECODED: usize = 192 << 20;
+#[cfg(target_pointer_width = "32")]
+pub const MAX_DECODED: usize = 48 << 20;
 /// The largest encoded file read.
 pub const MAX_FILE: usize = 16 << 20;
 
