@@ -182,6 +182,9 @@ PROTOCOL STORAGE_SURVEY 0x59565253 1
 # ufsd's boot slot mark (user/ufsd/src/phone.rs): the booted slot's successful bit, asked for by boot-slots; its own
 # framing.
 PROTOCOL BOOT_SLOT 0x544f4c53 1
+# The test injector (desktop/native/src/bin/oscar-seat-inject.rs; vaio/perf): scripted keys and pointer onto the seat
+# for a root shell's /dev/seat-inject, 32-byte records; its own framing.
+PROTOCOL SEAT_INJECT 0x4a4e4953 1
 # Shared power policy; platform backends retain raw hardware ownership.
 PROTOCOL POWER 0x5257504f 1
 ORDINAL POWER DESCRIBE 0

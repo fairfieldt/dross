@@ -266,6 +266,13 @@ fn release_held(
 fn queue(connections: &mut [Connection], out: Vec<Delivery>) {
     queue_with(connections, out, &mut sys::channel_write);
 }
+/// What a seat input caused, numbered with it (crate::trace).
+fn queue_input(connections: &mut [Connection], mut out: Vec<Delivery>, input: u32) {
+    for delivery in &mut out {
+        crate::trace::number(&mut delivery.packet, input);
+    }
+    queue(connections, out);
+}
 fn queue_with(
     connections: &mut [Connection],
     out: Vec<Delivery>,
@@ -378,6 +385,7 @@ fn flush_with(
         let handles = pending.memory.as_slice();
         match send(connection.channel, &encoded, handles) {
             Ok(()) => {
+                crate::trace::delivered(&pending.packet, connection.id);
                 let mut sent = connection.pending.pop_front().unwrap();
                 sent.memory = None;
             }
@@ -958,6 +966,7 @@ impl Display {
         if !composed {
             self.write_rects(canvas, damage);
         }
+        crate::trace::copied(damage, canvas.bounds());
         self.show();
         if self.present.is_some() {
             let damage: Vec<_> = damage
@@ -1377,6 +1386,8 @@ fn run_common(
     let mut activity_sent = 0u64;
     let mut drawing = Drawing::default();
     let mut touch_latency = oscar_desktop::latency::Samples::default();
+    // The newest seat input's number (crate::trace), which what it causes carries to the client.
+    let mut seat_number = 0u32;
     loop {
         match read(control, &mut bytes, 0) {
             Err(e) if idle(e) => {}
@@ -1396,9 +1407,10 @@ fn run_common(
                 };
                 report_activity(activity, &mut activity_sent);
                 note_touch(&mut touch_latency, &input);
+                seat_number = crate::trace::seat(&input);
                 if repeat.observe(&input, sys::clock()) {
                     seat.push(scale_input(input, scale), |input| {
-                        queue(&mut connections, server.input(input))
+                        queue_input(&mut connections, server.input(input), seat_number)
                     });
                 }
             }
@@ -1406,8 +1418,9 @@ fn run_common(
             let mut deliver = |input: Input| {
                 report_activity(activity, &mut activity_sent);
                 note_touch(&mut touch_latency, &input);
+                seat_number = crate::trace::seat(&input);
                 if repeat.observe(&input, sys::clock()) {
-                    seat.push(scale_input(input, scale), |input| queue(&mut connections, server.input(input)));
+                    seat.push(scale_input(input, scale), |input| queue_input(&mut connections, server.input(input), seat_number));
                 }
             };
             let read = read_seat(input, &mut bytes, 0, SEAT_BATCH, &mut writers, &mut |m| pointer.input(m), &mut deliver);
@@ -1430,7 +1443,7 @@ fn run_common(
             report_activity(activity, &mut activity_sent);
             seat.push(input, |input| queue(&mut connections, server.input(input)));
         }
-        seat.flush(|input| queue(&mut connections, server.input(input)));
+        seat.flush(|input| queue_input(&mut connections, server.input(input), seat_number));
         if let Some(thread) = &seat_thread {
             thread.set_shape(server.cursor_state().0);
         }
@@ -1643,6 +1656,7 @@ fn run_common(
                             let surfaces = &mut connections[i].surfaces;
                             let out = match p.message {
                                 Message::PresentShared { damage } => {
+                                    crate::trace::present(id, p.serial);
                                     // The oldest, as a newer one waits for the client to take it.
                                     let result = surfaces
                                         .iter()
@@ -1679,6 +1693,7 @@ fn run_common(
                                     }
                                 }
                                 Message::PresentSurface { index, damage } => {
+                                    crate::trace::present(id, p.serial);
                                     // As PresentShared, from that surface of the oldest generation; then, as the copy
                                     // is done, the surface is the client's again.
                                     let oldest = surfaces.iter().filter(|s| s.window == p.window).map(|s| s.generation).min();

@@ -133,6 +133,19 @@ pub fn clock() -> u64 {
     syscall(n::CLOCK, [0; 6]).unwrap_or(0)
 }
 
+/// One record in the kernel's trace ring (dross_abi::trace), stamped with the kernel's clock. Never fails the caller:
+/// a kernel without the ring ignores it.
+#[inline]
+pub fn trace_mark(stage: u32, id: u32, arg: u32, arg2: u32) {
+    let _ = syscall(n::TRACE_MARK, [stage as u64, id as u64, arg as u64, arg2 as u64, 0, 0]);
+}
+
+/// Whole trace records (dross_abi::trace::RECORD_BYTES each) from record number `*cursor` on, into `buffer`;
+/// `*cursor` moves past them. Empty: nothing newer. Needs the System handle.
+pub fn trace_read<'a>(system: Handle, cursor: &mut u64, buffer: &'a mut [u8]) -> Result<&'a [u8]> {
+    read_log(n::TRACE_READ, system, cursor, buffer)
+}
+
 pub fn cpu_count() -> u32 {
     syscall(n::CPU_COUNT, [0; 6]).unwrap_or(1) as u32
 }

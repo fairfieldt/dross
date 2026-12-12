@@ -6,6 +6,7 @@ pub mod scanout;
 pub mod present;
 pub mod session_check;
 pub mod session_finish;
+pub mod trace;
 pub mod window;
 pub mod windowd;
 

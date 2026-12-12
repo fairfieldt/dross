@@ -22,7 +22,11 @@ fn main(bootstrap: Handle) -> i32 {
             }
         }
         if let Some(accelerated) = engine.as_mut() {
-            if accelerated.render(server, display).is_some() {
+            oscar_desktop_native::trace::compose();
+            if let Some(damage) = accelerated.render(server, display) {
+                // Composed and copied are one step on this path: the engine's batch, then the CPU's rectangles.
+                oscar_desktop_native::trace::composed(&damage);
+                oscar_desktop_native::trace::copied(&damage, oscar_desktop::canvas::Rect::new(0, 0, 4096, 4096));
                 return Ok(());
             }
             dross_rt::println!("windowd: engine: failed; the CPU draws from now on");
@@ -30,7 +34,9 @@ fn main(bootstrap: Handle) -> i32 {
             server.damage_everything();
         }
         let start = sys::clock();
+        oscar_desktop_native::trace::compose();
         let (canvas, damage) = server.render_damage();
+        oscar_desktop_native::trace::composed(&damage);
         display.present_damage(canvas, &damage);
         cpu.cpu_frame(sys::clock().saturating_sub(start), &damage);
         Ok(())

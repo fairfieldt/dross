@@ -95,7 +95,9 @@ DRIVERS = {
     ],
 }
 DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar-desktop-native', 'native', 'oscar-windowd'),
-                    ('oscar-launcher', 'native', 'oscar-launcher')]
+                    ('oscar-launcher', 'native', 'oscar-launcher'),
+                    # The test injector (vaio/perf), root's through /dev/seat-inject.
+                    ('oscar-desktop-native', 'native', 'oscar-seat-inject')]
 # Feature groups of the platform's file that only tests enable, and the programs their lines start.
 TEST_FEATURES = {'camera-fake': [('oscar-camera', 'native', 'camera-fake')]}
 # The fonts the image carries: every font in the tree, but not the two CJK faces desktop/fonts/fetch.sh downloads

@@ -29,6 +29,8 @@ pub(super) fn dispatch(
         && !(105..=107).contains(&n)
         && !(156..=158).contains(&n)
         && n != sys::LOG_READ_RECORD
+        && n != sys::TRACE_MARK
+        && n != sys::TRACE_READ
     {
         return None;
     }
@@ -582,6 +584,25 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 crate::park::ParkError::Fault => Error::OutOfRange,
                 crate::park::ParkError::NoMemory => Error::NoMemory,
             })
+        }
+        sys::TRACE_MARK => {
+            let word = |v: u64| u32::try_from(v).map_err(|_| Error::InvalidArgs);
+            crate::trace_ring::mark(p.pid(), word(a[0])?, word(a[1])?, word(a[2])?, word(a[3])?);
+            Ok(0)
+        }
+        sys::TRACE_READ => {
+            let system = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Resource,
+                rights::READ
+            )?;
+            system.check(Kind::System, 0, 1)?;
+            let mut cursor = words(p, a[1], 1)?[0];
+            let bytes = crate::trace_ring::read(&mut cursor, a[3] as usize);
+            copy_out(p, a[2], &bytes)?;
+            output(p, a[1], &[cursor])?;
+            Ok(bytes.len() as u64)
         }
         sys::LOG_READ | sys::LOG_READ_RECORD | sys::SYSTEM_INFO => {
             let system = get_obj!(

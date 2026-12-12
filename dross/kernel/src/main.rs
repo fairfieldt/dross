@@ -89,6 +89,7 @@ mod supervisor;
 #[path = "platform/x86/console.rs"]
 mod log;
 mod log_ring;
+mod trace_ring;
 mod crash;
 mod watch;
 #[path = "mem/guarded.rs"]

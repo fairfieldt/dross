@@ -5,7 +5,9 @@
 # and mouse, two OHCI controllers where the VAIO has its ALi M5237s (00:0f.0 and 00:14.0) with a USB keyboard and
 # mouse, and an ATI RV100 with its VBE BIOS, the nearest QEMU has to the Mobility Radeon M6. GRUB sets 800x600 (QEMU's
 # video BIOS has no 1280x600), and radeond then sets the panel's 1280x600 and serves it to the session as its scanout,
-# as on the machine, so the session's surfaces and memory are the machine's.
+# as on the machine, so the session's surfaces and memory are the machine's, and the window server copies into
+# uncached video memory as there (vaio/perf/README.md). A USB network adapter (QEMU's usb-net, CDC-ECM) on the first
+# OHCI controller carries SSH when i586/run-vm.py is given --ssh.
 #
 # pcid has no line: init starts it as the PCI root whenever the image carries it, on the configuration ports, and gives
 # each driver line its connection to it. There is no IOMMU: a driver doing DMA holds `resource/dma-physical` and resets
@@ -19,11 +21,12 @@ ssh-hostkey = "device:/disk/.ssh"
 network-optional = true
 
 [base]
-# Three writers on the seat: the two OHCI controllers' usbd and i8042d (QEMU has no SPIC for acpid to add).
-channels = ["channel seat 3", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
+# Four writers on the seat: the two OHCI controllers' usbd, i8042d (QEMU has no SPIC for acpid to add) and the test
+# injector (vaio/perf).
+channels = ["channel seat 4", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
             "channel acpi-routed", "channel acpi-events", "channel audioadmin", "channel micadmin",
             "channel audiocontrol", "channel sessiondone", "channel powersystem", "channel powermenu",
-            "channel powerready", "channel scanout", "channel activity", "channel engine"]
+            "channel powerready", "channel scanout", "channel activity", "channel seatinjectadmin", "channel engine"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -71,19 +74,23 @@ drivers = [
     # audiod says so, gives settingsd no volume and waits for its stop; programs run silent and the Recorder says it
     # has no microphone.
     "service audiod @audioadmin=services @micadmin=microphone @audiocontrol=control @resource/dma-physical=resource/dma-physical",
+    # The test injector (vaio/perf): scripted keys and pointer onto the seat for a root shell's /dev/seat-inject, which
+    # reaches it through the broker's view for unixd. Root's alone; it writes nothing unless a script asks.
+    "service oscar-seat-inject @seat=seat @seatinjectadmin=services",
 ]
 rules = "audio:audio,microphone:microphone,microphone/state:microphone"
 tray-rules = "microphone/state:microphone"
-broker = "@audioadmin=admin/audio @micadmin=admin/microphone"
+broker = "@audioadmin=admin/audio @micadmin=admin/microphone @seatinjectadmin=admin/seat-inject @unix-storage=view/unix-storage %rules/unix-storage=seat/inject:seat-inject"
 settingsd = "@audiocontrol=volume"
 launcher = "@powermenu=power-menu"
 # The window server reports input and sustained drawing to powerd on `activity`, as on the machine.
 session = "@scanout=scanout @activity=activity @engine=engine"
 # The data volume is partition 2 of the disk's MBR table (i586/disk.py), which fsd reads when given its number.
 fsd = "%partition=2"
-# The machine's RTL8139 is there (00:0b.0) with no cable, as the VAIO's is without its port replicator; QEMU has no
-# AX88179, the USB adapter the VAIO's network goes through. So netd (netstack3's unix-netd) runs with no link, and SSH
-# with it: `stop` types the shell's reboot into the Terminal.
+# The machine's RTL8139 is there (00:0b.0) with no cable, as the VAIO's is without its port replicator. netd
+# (netstack3's unix-netd) takes the first usbd's `ethernet`: QEMU's usb-net when i586/run-vm.py has --ssh (a session
+# does), at QEMU's user network's 10.0.2.15 with its router at 10.0.2.2, netd's own defaults; with none, no link, and
+# `stop` types the shell's reboot into the Terminal.
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
 
 # Tests only, and never on the machine: camera-fake (user/camera) serves `camera` and `camera/status` with its moving
