@@ -23,7 +23,8 @@
 #   needs     capabilities it can't run without
 #   uses      capabilities it uses when the platform has them, and what it does without
 #   data      its folder in the user's files: { folder = NAME, from = SOURCE, into = PATH in the folder }. SOURCE is a
-#             file or directory in this repository, or `quake-data` for the player's own id1 directory (--quake-data)
+#             file or directory in this repository, or `quake-data` for the player's own id1 directory (--quake-data).
+#             { folder = NAME } alone is a folder for what the app makes, with nothing put in it
 #   grants    transitional: files it gets as boot-image Memory, grant/PROGRAM/NAME: NAME = { module, file }
 #   values    launcher values it needs, given to the launcher on every platform
 #   listed    false for a desktop part that ships with the apps but isn't listed (the tray and settingsd, which init runs
@@ -153,6 +154,17 @@ runs = "native"
 size = "640x400"
 reach = ["camera", "resources"]
 uses = { camera = "says there is no camera" }
+
+# A 3-2-1 countdown, then four pictures a couple of seconds apart, kept as a photo strip (Strip N.jpg) in its folder of
+# the user's files, which the launcher makes (desktop/photobooth).
+[apps.photobooth]
+name = "Photobooth"
+program = "oscar-photobooth"
+runs = "native"
+size = "576x420"
+reach = ["camera", "folder", "resources"]
+uses = { camera = "says there is no camera", files = "shows the strip without keeping it" }
+data = { folder = "Photobooth" }
 
 [apps.doom]
 name = "Doom"
@@ -305,7 +317,8 @@ provides = ["location", "files", "touch", "linux", "phone"]
 # install after the first boot from flash, puts them on the disk. What the image keeps is what reaches the shell, the
 # disk and the USB console, and the small apps. `linux-root`: the Linux root, at /disk/linux, and with it the Linux
 # programs (Terminal, Doom, Six's six-run). The network apps and Six are the largest native programs (7-10 MB each).
-disk = ["browser", "ladybird", "python", "linux-root", "webb3", "lichess", "rag", "six"]
+# Photobooth came after the 6T's image was within 3.4 MiB of the partition's size, so it starts on the disk.
+disk = ["browser", "ladybird", "python", "linux-root", "webb3", "lichess", "rag", "six", "photobooth"]
 
 
 # The Sony VAIO PCG-C1MSX (cargo xtask image vaio, and its QEMU twin vaio-vm, which carries this list): a Transmeta
@@ -325,8 +338,8 @@ arch = "i586"
 builder = "i586/build-graph.py"
 provides = ["files", "linux", "audio", "microphone", "bluetooth"]
 # Terminal stays in the image: it is the app the session starts.
-disk = ["notepad", "scrawl", "recorder", "six", "oscar-chat", "controls", "gps", "settings", "camera", "doom", "python",
-        "file-chooser", "lichess", "webb3", "rag"]
+disk = ["notepad", "scrawl", "recorder", "six", "oscar-chat", "controls", "gps", "settings", "camera", "photobooth", "doom",
+        "python", "file-chooser", "lichess", "webb3", "rag"]
 ship-exception = "tools/ship.py knows x86_64, AArch64 and RISC-V machines, not 32-bit x86 (its ARCHITECTURES); and vaio-vm has no network a driver reaches for its SSH."
 
 [platforms.vaio.exceptions.quake]

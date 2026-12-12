@@ -33,6 +33,8 @@ pub struct Identity {
     pub udma_modes: u8,
     /// The Ultra DMA mode the device is set to (SET FEATURES), if it is set to one.
     pub udma_now: Option<u8>,
+    /// Words 49, 53, 63, 88 and 93 as read (DMA, its modes, and the cable as the device sees it), for a survey.
+    pub dma_words: [u16; 5],
 }
 
 impl Identity {
@@ -74,6 +76,7 @@ impl Identity {
                 set if word(53) & 1 << 2 != 0 && set != 0 => Some(set.ilog2() as u8),
                 _ => None,
             },
+            dma_words: [49, 53, 63, 88, 93].map(word),
         })
     }
 

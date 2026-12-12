@@ -23,14 +23,16 @@ network-optional = true
 channels = ["channel seat 3", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
             "channel acpi-routed", "channel acpi-events", "channel audioadmin", "channel micadmin",
             "channel audiocontrol", "channel sessiondone", "channel powersystem", "channel powermenu",
-            "channel powerready", "channel scanout", "channel hci", "channel btadmin", "channel acpi-bluetooth"]
+            "channel powerready", "channel scanout", "channel activity", "channel hci", "channel btadmin",
+            "channel acpi-bluetooth"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
     # (`@resource/system=system-reset`: ACPI's reset register and S5, i586/README.md). init's bounded drain before it
     # finishes the disks and stops the `%end-stop` services. A session end that doesn't finish in 60 s restarts anyway.
-    # `cpu-performance` is LongRun's window on the machine; QEMU's CPU has none, so powerd logs that and leaves it.
-    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpi-events=events @resource/cpu-performance=cpu-performance",
+    # `cpu-performance` is LongRun's window on the machine, which powerd holds at the top while the window server reports
+    # input or drawing on `activity`; QEMU's CPU has none, so powerd logs that once and leaves it.
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpi-events=events @resource/cpu-performance=cpu-performance @activity=activity",
     "require powerready 5000 7265616479",
     # ACPI on QEMU's pc (user/acpid, `pc.rs`; the ports and the HPET its FADT and DSDT name, as user/acpid/test-qemu.py
     # gives them): the SCI on line 9 and the power button, to powerd. QEMU has no EC, battery, lid or SPIC. Before the
@@ -65,9 +67,10 @@ drivers = [
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
     "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @disk=block %writable=1 %stop-ms=15000 %end-stop=1",
     # QEMU's ATI RV100 (user/radeond): no panel and no flat-panel table in its video BIOS, so the mode is the graph's,
-    # the VAIO panel's 1280x600 (user/radeond/tests/qemu.conf), on a surface at the end of video memory.
+    # the VAIO panel's 1280x600 (user/radeond/tests/qemu.conf), on a surface at the end of video memory. %depth=18 is
+    # what the machine's LVDS_GEN_CNTL says of its panel: 16-bit pixels, and the session composing at 16 bits, as there.
     "physical vbios 0xc0000 0x10000",
-    "service radeond @scanout=scanout @boot-log=boot-log @vbios=vbios %width=1280 %height=600",
+    "service radeond @scanout=scanout @boot-log=boot-log @vbios=vbios %width=1280 %height=600 %depth=18",
     # The VAIO's audio line as it is (vaio.toml), so this graph and its memory are the machine's. QEMU has no ALi M5451:
     # audiod says so, gives settingsd no volume and waits for its stop; programs run silent and the Recorder says it
     # has no microphone.
@@ -78,10 +81,22 @@ tray-rules = "microphone/state:microphone"
 broker = "@audioadmin=admin/audio @micadmin=admin/microphone @btadmin=admin/bluetooth"
 settingsd = "@audiocontrol=volume"
 launcher = "@powermenu=power-menu"
-session = "@scanout=scanout"
+# The window server reports input and sustained drawing to powerd on `activity`, as on the machine.
+session = "@scanout=scanout @activity=activity"
 # The data volume is partition 2 of the disk's MBR table (i586/disk.py), which fsd reads when given its number.
 fsd = "%partition=2"
 # The machine's RTL8139 is there (00:0b.0) with no cable, as the VAIO's is without its port replicator; QEMU has no
 # AX88179, the USB adapter the VAIO's network goes through. So netd (netstack3's unix-netd) runs with no link, and SSH
 # with it: `stop` types the shell's reboot into the Terminal.
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
+
+# Tests only, and never on the machine: camera-fake (user/camera) serves `camera` and `camera/status` with its moving
+# test pattern, as a camera's owner would, so that the camera's apps run here as they do where there is a camera (the
+# launcher hands `camera` to apps with camera reach; the tray shows when it streams). `cargo xtask build vaio-vm` never
+# enables it: i586/build-graph.py --camera-fake does, for desktop/photobooth/test-vm.py.
+[features.camera-fake]
+channels = ["channel camadmin"]
+rules = "camera:camera,camera/status:camera"
+tray-rules = "camera/status:camera"
+broker = "@camadmin=admin/camera"
+late = ["service camera-fake @camadmin=services"]

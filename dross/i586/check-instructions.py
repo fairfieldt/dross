@@ -12,7 +12,11 @@ QEMU's `-cpu pentium` under TCG faults on the same instructions, but only on the
 One later instruction passes where the code asks the CPU first: musl's fenv on 32-bit x86 reads and writes the SSE
 control register (LDMXCSR, STMXCSR) only after `testl $0x2000000, MEMORY` of AT_HWCAP's SSE bit and the `jz` that
 skips them, so every libc.so and every program that sets the rounding mode has them. They pass between such a `jz`
-and its target, up to a return."""
+and its target, up to a return.
+
+MMX passes in functions whose symbol has an `mmx` path component (desktop/core/src/pixels.rs's `mmx` module, which
+runs only after CPUID reports MMX, as the VAIO's Crusoe and every Pentium MMX do): the Pentium MMX's instructions
+alone, with no 66, F2 or F3 prefix, which would make them SSE's."""
 import re
 import subprocess
 import sys
@@ -28,6 +32,19 @@ TWO_BYTE = ({0x00, 0x01, 0x02, 0x03, 0x06, 0x08, 0x09, 0x0b, 0x20, 0x21, 0x22, 0
              0xc1, 0xc7}
             | set(range(0x80, 0xa6)) | set(range(0xa8, 0xae)) | set(range(0xb0, 0xb8)) | set(range(0xba, 0xc0))
             | set(range(0xc8, 0xd0)))
+# After 0F, the Pentium MMX's instructions: unpacks and packs (60-6B), MOVD and MOVQ (6E, 6F, 7E, 7F), the shifts by
+# an immediate (71-73, by register below), the compares (74-76), EMMS (77) and the arithmetic, logic and shifts by
+# register (D1-FE). SSE added PSHUFW (70), PMULHUW (E4), PAVG (E0, E3), PMIN and PMAX (DA, DE, EA, EE), PSADBW (F6),
+# MASKMOVQ (F7), MOVNTQ (E7) and the 64-bit PADDQ, PSUBQ, PMULUDQ (D4, FB, F4) to the same registers: none is here.
+MMX = ({0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6e, 0x6f, 0x74, 0x75, 0x76, 0x77,
+        0x7e, 0x7f, 0xd1, 0xd2, 0xd3, 0xd5, 0xd8, 0xd9, 0xdb, 0xdc, 0xdd, 0xdf, 0xe1, 0xe2, 0xe5, 0xe8, 0xe9, 0xeb, 0xec,
+        0xed, 0xef, 0xf1, 0xf2, 0xf3, 0xf5, 0xf8, 0xf9, 0xfa, 0xfc, 0xfd, 0xfe})
+# The shifts by an immediate, by their ModRM's register field: PSRL (2), PSRA (4), PSLL (6); 66 0F 73 /3 and /7 are
+# SSE2's whole-register byte shifts.
+MMX_SHIFTS = {0x71: {2, 4, 6}, 0x72: {2, 4, 6}, 0x73: {2, 6}}
+# A symbol with `mmx` as one component of its path, mangled (`..6pixels3mmx7convert..`, legacy or v0) or not. A
+# component before it that ends in a digit hides it, which only refuses more.
+MMX_SYMBOL = re.compile(r'(?<!\d)3mmx(?=\d)|::mmx::')
 # llvm-objdump's line for an instruction, up to the tab before its name: the address and the bytes.
 LINE = re.compile(r'^\s*([0-9a-f]+):((?: [0-9a-f]{2})+)\s*$')
 MXCSR = 'LDMXCSR or STMXCSR (SSE) with no test of the CPU before it'
@@ -80,6 +97,19 @@ def lacking(code):
     return None
 
 
+def mmx(code):
+    """Whether the instruction with these bytes is one of the Pentium MMX's."""
+    at = 0
+    while at < len(code) and code[at] in PREFIXES:
+        at += 1
+    if set(code[:at]) & {0x66, 0xf2, 0xf3} or code[at:at + 1] != b'\x0f' or len(code) < at + 2:
+        return False
+    second = code[at + 1]
+    if second in MMX_SHIFTS:
+        return len(code) > at + 2 and code[at + 2] >= 0xc0 and (code[at + 2] >> 3) & 7 in MMX_SHIFTS[second]
+    return second in MMX
+
+
 def judge(instructions):
     """[(place, instruction, reason)] for what a Pentium lacks among `instructions`, each (address, bytes, text,
     symbol) in the order of the code. LDMXCSR and STMXCSR pass where a test of the SSE bit and its `jz` skip them."""
@@ -91,6 +121,8 @@ def judge(instructions):
         symbol, end = name, address + len(code)
         reason = lacking(code)
         if reason is MXCSR and address < guarded:
+            reason = None
+        elif reason and name and MMX_SYMBOL.search(name) and mmx(code):
             reason = None
         if reason:
             found.append((f'{address:x} in {name}' if name else f'{address:x}', text, reason))

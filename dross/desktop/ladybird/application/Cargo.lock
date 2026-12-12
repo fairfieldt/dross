@@ -1509,6 +1509,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
+ "oscar-scanout",
 ]
 
 [[package]]
@@ -1568,6 +1569,14 @@ dependencies = [
 [[package]]
 name = "oscar-msgc"
 version = "0.1.0"
+
+[[package]]
+name = "oscar-scanout"
+version = "0.1.0"
+dependencies = [
+ "bootinfo",
+ "dross-rt",
+]
 
 [[package]]
 name = "oscar-text"

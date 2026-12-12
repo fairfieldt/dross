@@ -62,6 +62,8 @@ pub struct Entry {
 #[derive(Debug)]
 pub struct Image {
     pub map: Map,
+    /// The file's size in bytes (a copy's map runs on to its last sector's end).
+    pub size: u64,
     pub fragments: usize,
 }
 
@@ -312,11 +314,19 @@ impl Fat {
 
     /// The file `entry` names, checked as an image filedisk may write inside, and its map.
     pub fn image<D: Disk>(&self, disk: &mut D, entry: &Entry) -> Result<Image, Refusal> {
+        self.file_map(disk, entry, false)
+    }
+
+    /// As `image`, or with `copy` for a file only read and copied whole: then any size up to `COPY_LIMIT`.
+    pub fn file_map<D: Disk>(&self, disk: &mut D, entry: &Entry, copy: bool) -> Result<Image, Refusal> {
         if entry.attributes & ATTR_DIRECTORY != 0 {
             return Err(Refusal::NotAFile);
         }
         let size = entry.size as u64;
-        if size == 0 || !size.is_multiple_of(crate::IMAGE_BLOCK) {
+        if copy && (size == 0 || size > crate::COPY_LIMIT) {
+            return Err(Refusal::CopySize { size, limit: crate::COPY_LIMIT });
+        }
+        if !copy && (size == 0 || !size.is_multiple_of(crate::IMAGE_BLOCK)) {
             return Err(Refusal::NotWholeBlocks { size });
         }
         let needed = size.div_ceil(self.cluster);
@@ -355,7 +365,8 @@ impl Fat {
         let volume = self.start + self.data_at..self.cluster_at(self.clusters + 2);
         let inside = volume.start.max(self.partition.start)..volume.end.min(self.partition.end);
         let fragments = 1 + chain.windows(2).filter(|pair| pair[1] != pair[0] + 1).count();
-        Ok(Image { map: Map::new(pieces, size, inside)?, fragments })
+        let map = if copy { Map::copy(pieces, size, inside)? } else { Map::new(pieces, size, inside)? };
+        Ok(Image { map, size, fragments })
     }
 
     /// With mirroring on, every copy of the FAT says the same of the chain.

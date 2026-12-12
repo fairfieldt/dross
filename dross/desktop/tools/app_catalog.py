@@ -185,10 +185,14 @@ def validate(catalog):
                 problems.append(f'{app}: value {key} needs a plain name and a value without spaces')
         data = spec.get('data')
         if data is not None:
-            if (set(data) != {'folder', 'from', 'into'} or not re.fullmatch(r'[A-Z][A-Za-z0-9 ]*', data['folder'])
-                    or data['into'].startswith('/') or '..' in data['into'].split('/')
-                    or not (data['from'] in DATA_INPUTS or (DROSS / data['from']).exists() or data['from'].startswith('desktop/target/'))):
-                problems.append(f'{app}: data is {{ folder = Name, from = a repository path or {", ".join(DATA_INPUTS)}, into = a relative path }}')
+            # A folder with something put in it, or one alone, for what the app makes (Photobooth's strips).
+            seeded = set(data) == {'folder', 'from', 'into'}
+            if (not (seeded or set(data) == {'folder'}) or not re.fullmatch(r'[A-Z][A-Za-z0-9 ]*', str(data['folder']))
+                    or seeded and (data['into'].startswith('/') or '..' in data['into'].split('/')
+                                   or not (data['from'] in DATA_INPUTS or (DROSS / data['from']).exists()
+                                           or data['from'].startswith('desktop/target/')))):
+                problems.append(f'{app}: data is {{ folder = Name }}, or {{ folder = Name, from = a repository path or '
+                                f'{", ".join(DATA_INPUTS)}, into = a relative path }}')
         for reach in [spec.get('reach', []), *[o.get('reach', []) for o in spec.get('on', {}).values()]]:
             if 'folder' in reach and ('files' in reach or not data):
                 problems.append(f'{app}: folder is its data folder, and goes without files')
@@ -286,7 +290,7 @@ def tree_data(name, catalog=None):
     found = {}
     for entry in platform(name, catalog=catalog).entries:
         data = catalog['apps'][entry.id].get('data')
-        if not data or data['from'] in DATA_INPUTS:
+        if not data or 'from' not in data or data['from'] in DATA_INPUTS:
             continue
         source = DROSS / data['from']
         target = Path(data['folder']) / data['into']
@@ -307,7 +311,7 @@ def install_data(name, files, inputs, catalog=None):
     done = set()
     for entry in platform(name, catalog=catalog).entries:
         data = catalog['apps'][entry.id].get('data')
-        if not data or (data['folder'], data['into']) in done:
+        if not data or 'from' not in data or (data['folder'], data['into']) in done:
             continue
         done.add((data['folder'], data['into']))
         source = inputs.get(data['from']) if data['from'] in DATA_INPUTS else DROSS / data['from']
@@ -416,6 +420,7 @@ NATIVE_CARGO = {
     'oscar-native-supervisor': ['-p', 'oscar-native-supervisor', '--features', 'native', '--bin', 'oscar-native-supervisor'],
     'oscar-gps': ['-p', 'oscar-gps', '--features', 'app', '--bin', 'oscar-gps'],
     'oscar-camera-view': ['-p', 'oscar-camera-view', '--features', 'app', '--bin', 'oscar-camera-view'],
+    'oscar-photobooth': ['-p', 'oscar-photobooth', '--features', 'app', '--bin', 'oscar-photobooth'],
     'oscar-settings': ['-p', 'oscar-settings', '--features', 'app', '--bins'],
     'oscar-recorder': ['-p', 'oscar-recorder', '--features', 'app', '--bin', 'oscar-recorder'],
     'oscar-rag': ['-p', 'oscar-rag', '--no-default-features', '--features', 'app', '--bin', 'oscar-rag'],
