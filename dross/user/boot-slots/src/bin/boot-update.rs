@@ -16,7 +16,10 @@
 //!                          confirms it once this start has run TRIAL_OK_SECONDS (the line comes late in the graph,
 //!                          after the desktop); `previous` with the trial marker still set means the trial failed
 //!                          and stage 1 fell back, so the slots are put back (the failed image kept as failed.bin);
-//!                          a confirmation is also sent on `@watchdog`, so apple-watchdog stops the trial's timer
+//!                          a confirmation is also sent on `@watchdog`, so apple-watchdog stops the trial's timer;
+//!                          a trial start init never reported booted OK asks powerd on `@restart` (power-menu/NAME)
+//!                          for a restart once the slots are written, so stage 1 loads the previous image without
+//!                          waiting for its watchdog
 //! Files come from `@files` (an fsd directory: on hallow, the internal dross-data partition's, so updates need no USB
 //! data disk) or `@view` (a broker view with `files:files`).
 //! Run from a `service` line it stays up after its command, idle, until init asks it to stop: init restarts a
@@ -282,11 +285,13 @@ const TRIAL_OK_SECONDS: u64 = 30;
 /// Inside apple-watchdog's 180 s trial window, so a confirmation is never late for it.
 const BOOTED_WAIT_SECONDS: u64 = 150;
 
-/// Settles a trial, then installs a staged image if one is pending (boot_slots::update).
-fn apply(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<Status> {
+/// Settles a trial, then installs a staged image if one is pending (boot_slots::update). Sets FAILED_TRIAL when this
+/// start was a trial init never reported booted OK.
+fn apply(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>, failed_trial: &mut bool) -> Outcome<Status> {
     let mut start = ThisStart { boot };
     // Settle before waiting on the staging files: they may never come.
     let settled = update::settle(fs, &mut start)?;
+    *failed_trial = update::not_confirmed(settled.as_deref());
     let mut folder = files(boot).map(|root| Folder { root, open: None });
     let staging: Outcome<&mut dyn Staging> = match &mut folder {
         Ok(folder) => Ok(folder),
@@ -295,7 +300,7 @@ fn apply(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) ->
     update::apply_settled(fs, &mut start, settled, staging)
 }
 
-fn run(boot: &Bootstrap) -> Outcome<Status> {
+fn run(boot: &Bootstrap, failed_trial: &mut bool) -> Outcome<Status> {
     let block = boot.handle("block").ok_or("no @block")?;
     let channel = Channel::open(block)?;
     println!("boot-update: partition of {} blocks of {} bytes", channel.blocks, channel.block_bytes);
@@ -308,16 +313,39 @@ fn run(boot: &Bootstrap) -> Outcome<Status> {
         "rollback" => boot_slots::rollback(&fs),
         "clear" => boot_slots::clear(&fs),
         "check-write" => boot_slots::check_write(&fs),
-        "apply" => apply(boot, &fs),
+        "apply" => apply(boot, &fs, failed_trial),
         other => Err(format!("unknown %command={other}")),
     };
     fs.unmount().map_err(|e| format!("unmount: {e:?}"))?;
     result
 }
 
+/// A trial that never booted OK, with the slots written and unmounted: asks powerd on `@restart` (a
+/// `power-menu/NAME` route, as unixd's reboot has) to end the session with a restart, the kernel's own (on the VAIO
+/// `restart=cycle`: S4 or S5 and the clock's alarm, never the warm reset that stops in its BIOS after USB). Stage 1
+/// then finds the trial tried and loads the previous image, whose boot-update puts the slots back. Without the route,
+/// or without powerd's answer, the stage 1 watchdog ends the trial.
+fn restart_for_previous(boot: &Bootstrap) {
+    let Some(power) = boot.handle("restart") else {
+        println!("boot-update: no @restart route: the watchdog ends the trial");
+        return;
+    };
+    println!("boot-update: restarting the machine, so that stage 1 starts the previous image");
+    if let Err(error) = sys::channel_write(power, b"rest", &[]) {
+        println!("boot-update: the restart request failed ({error:?}): the watchdog ends the trial");
+        return;
+    }
+    let mut reply = [0u8; 8];
+    match sys::channel_read(power, &mut reply, &mut [], sys::after_ms(30_000)) {
+        Ok((2, 0)) if &reply[..2] == b"ok" => println!("boot-update: powerd is ending the session for the restart"),
+        other => println!("boot-update: no answer from powerd ({other:?}): the watchdog ends the trial"),
+    }
+}
+
 fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("boot-update bootstrap");
-    let code = match run(&boot) {
+    let mut failed_trial = false;
+    let code = match run(&boot, &mut failed_trial) {
         Ok(status) => {
             println!("boot-update: ok {status:?}");
             0
@@ -327,6 +355,9 @@ fn main(handle: Handle) -> i32 {
             1
         }
     };
+    if failed_trial {
+        restart_for_previous(&boot);
+    }
     // As a service, wait for init's stop. The block channel stays open, so the storage driver keeps serving.
     let service = dross_rt::service::Service::from(&boot);
     if let Some(stop) = service.stop_channel() {

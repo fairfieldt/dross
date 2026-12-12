@@ -955,20 +955,27 @@ def run_vaio_dross(name, built, seconds):
     save(STATE/name/'session.json', session)
     say(f'{name}: restarting the VAIO into {built["source"][:12]}'+(' (its trial start)' if slots['trial'] else '')+f' ({out})')
     state, seconds_to_ssh = vaio_restart(name, out, before)
-    started = time.monotonic()
+    started, gone = time.monotonic(), False
     while state['slots']['slot'] == 'trial' and state['slots']['trial'] and 'not confirmed' not in state['result']:
         if time.monotonic()-started > VAIO_CONFIRM_LIMIT:
             break
         time.sleep(5)
-        state = vaio_state(name) or state
+        now = vaio_state(name)
+        if now is None:
+            # Going down unconfirmed: boot-update's restart after a trial that never booted OK, or the watchdog's.
+            gone = True
+            break
+        state = now
     slots = state['slots']
     save(out/'slots.json', slots)
     ok = slots['slot'] in ('trial', 'boot') and not slots['trial'] and slots['boot'] and slots['boot'][1] == want
     if not ok and slots['slot'] == 'trial':
-        # Init never reported booted OK: GRUB's watchdog restarts the machine, and GRUB starts the previous image.
-        say(f'{name}: the trial never booted OK ({state["result"]}); waiting for the watchdog\'s restart into the '
-            'previous image')
-        vaio_logs(name, out)
+        # Init never reported booted OK: boot-update restarts the machine (the watchdog, if the trial hangs), and GRUB
+        # starts the previous image.
+        say(f'{name}: the trial never booted OK ({state["result"] or "Dross went away unconfirmed"}); waiting for its '
+            'restart into the previous image')
+        if not gone:
+            vaio_logs(name, out)
         state, _ = vaio_restart_by_watchdog(name, out, state)
         slots = state['slots']
     if not ok:
@@ -987,8 +994,9 @@ def run_vaio_dross(name, built, seconds):
 
 
 def vaio_restart_by_watchdog(name, out, before):
-    """Waits for the machine to start again by itself (the watchdog GRUB armed for the trial) and Dross to answer."""
-    forget_report(name)
+    """Waits for the machine to start again by itself after a trial that never booted OK (boot-update's restart, or the
+    watchdog GRUB armed for the trial) and Dross to answer. The restart may already be over: the new start is the one
+    up for less than BEFORE (the trial's last reading), and its report isn't removed first."""
     return vaio_new_start(name, before, VAIO_TRIAL_LIMIT, 'the trial never booted OK and the machine has not come back '
                           f'on the previous image (logs: {out}).', every=10)
 

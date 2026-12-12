@@ -23,16 +23,18 @@ image is g2ldr's: the same modules and the same search for /dross/grub.cfg) and 
 menu, and grubenv as `xp.py resident` leaves it (Dross from D: the default). D:\\dross holds data.img (BASE's) and
 boot.img, a boot-slots FAT of xp.SLOTS_MIB with image A in its boot slot, as `xp.py resident` makes it.
 
-The images A, B and C are the VAIO's graph as far as QEMU goes (resident_platform): vaio-vm's drivers with vaio.toml's
-storage, boot slots, watchdog, fixed address and after-session lines, and unix-nic on the e1000 where the machine has
-its USB adapter; this tree's kernel, filedisk, boot-update, ali-watchdog and unix-nic, the rest BASE's. C never boots
-OK: a check that fails comes before init's booted-OK word.
+The images A, B, C and D are the VAIO's graph as far as QEMU goes (resident_platform): vaio-vm's drivers with
+vaio.toml's storage, boot slots, watchdog, boot-update's restart route to powerd, fixed address and after-session lines,
+and unix-nic on the e1000 where the machine has its USB adapter; this tree's kernel, filedisk, boot-update,
+ali-watchdog and unix-nic, the rest BASE's. C and D never boot OK: a check that fails comes before init's booted-OK
+word. D also lacks boot-update's restart route, as a trial that hangs would: only the watchdog ends it.
 
 The flow goes through tools/platform.py's own install, run and stop (its address and ports pointed at QEMU's): A boots
 from the boot slot; `install` sends B over SSH as a trial (ship_boot, boot-update); `run` restarts into it and is ready
 once boot-update has confirmed it; `stop` restarts into B; `install` sends C; `run` restarts into C, which never boots
-OK, and reports that once the watchdog's restart has GRUB load the previous image, B, and boot-update has put the
-slots back; one more restart comes up on B from the boot slot; and Dross asks for XP once (platform's vaio_to_xp,
+OK: boot-update asks powerd for a restart (the kernel's cycle), GRUB finds the trial tried and loads the previous
+image, B, and boot-update there puts the slots back, which `run` reports; one more restart comes up on B from the boot
+slot; then D the same way, but ended by the watchdog's reset; and Dross asks for XP once (platform's vaio_to_xp,
 boot-slots' other_once), so GRUB's next start goes to XP's entry, whose loader isn't on this disk: its error on the
 serial line is the sign (as vaio/test-once.py has it). QEMU's pc has no ALi M7101, so a watchdog stands in for
 it: armed when a kernel starts with dross-boot-slot=trial, stopped when ali-watchdog logs the confirmation, and
@@ -71,14 +73,16 @@ OUT = ROOT / 'target/vaio-resident'
 TREE = ['vaio/test-resident.py', 'vaio/xp.py', 'i586/grub.py', 'i586/disk.py', 'tools/pinned.py', 'tools/platform.py',
         'platforms.toml', 'desktop/tools/ship_boot.py', 'desktop/oscar/platforms/vaio.toml',
         'user/filedisk/tools/make-fixtures.py']
-IMAGES = 'ABC'
+IMAGES = 'ABCD'
 # This tree's programs in the images: (cargo package, features, binary, manifest).
 PROGRAMS = [('filedisk', 'native', 'filedisk', None), ('boot-slots', 'native', 'boot-update', None),
             ('ali-watchdog', 'native', 'ali-watchdog', None), ('unix-nic', '', 'unix-nic', 'unix/Cargo.toml')]
 # The machine's USB adapter, as far as QEMU goes: an e1000 on the cable's network.
 NIC = 'service unix-nic @ethernet=ethernet @resource/dma-physical=resource/dma-physical'
 # vaio.toml's lines for D:'s two files, the boot slots and the watchdog.
-VAIO_CHANNELS = ('ata', 'bootslots', 'bootfiles', 'trialok', 'trialbooted')
+VAIO_CHANNELS = ('ata', 'bootslots', 'bootfiles', 'trialok', 'trialbooted', 'trialrestart')
+# boot-update's route to powerd for the restart after a trial that never boots OK (vaio.toml's powerd line).
+RESTART_ROUTE = '@trialrestart=power-menu/boot-update'
 VAIO_DRIVERS = ('service atad ', 'service filedisk ', 'service ali-watchdog ')
 NEVER_OK = 'check /bin/busybox 0 false'
 BOOTED_WORD = 'send trialbooted ok'
@@ -125,11 +129,12 @@ def toml(data, prefix=''):
     return '\n'.join(lines)
 
 
-def resident_platform(never_ok=False):
+def resident_platform(never_ok=False, restart=True):
     """vaio-vm.toml with vaio.toml's lines for Dross at home on D:: atad's whole disk to filedisk alone, D:'s data disk
-    and boot slots, ali-watchdog, fsd's files channel for boot-update, the fixed address, the boot-staging folder and
-    the after-session lines; and unix-nic's e1000 holding `ethernet` in place of usbd's adapter. NEVER_OK: a check
-    that fails before init's booted-OK word."""
+    and boot slots, ali-watchdog, fsd's files channel for boot-update, boot-update's restart route to powerd, the fixed
+    address, the boot-staging folder and the after-session lines; and unix-nic's e1000 holding `ethernet` in place of
+    usbd's adapter. NEVER_OK: a check that fails before init's booted-OK word. RESTART=False: no restart route, so a
+    trial that never boots OK waits for the watchdog, as one that hangs would."""
     platforms = ROOT / 'desktop/oscar/platforms'
     vm = tomllib.loads((platforms / 'vaio-vm.toml').read_text())
     vaio = tomllib.loads((platforms / 'vaio.toml').read_text())
@@ -139,10 +144,14 @@ def resident_platform(never_ok=False):
         assert len(found) == 1, (prefix, found)
         return found[0]
     base = vm['base']
-    base['channels'] = base['channels'] + [c for c in vaio['base']['channels'] if c.split()[1] in VAIO_CHANNELS]
+    wanted = [c for c in VAIO_CHANNELS if restart or c != 'trialrestart']
+    base['channels'] = base['channels'] + [c for c in vaio['base']['channels'] if c.split()[1] in wanted]
+    assert one('service powerd ').count(RESTART_ROUTE) == 1, 'vaio.toml\'s powerd has no route for boot-update'
     drivers, replaced = [], 0
     for line in base['drivers']:
-        if line.startswith('service atad '):
+        if line.startswith('service powerd ') and restart:
+            drivers.append(f'{line} {RESTART_ROUTE}')
+        elif line.startswith('service atad '):
             drivers += [one(prefix) for prefix in VAIO_DRIVERS]
             replaced += 1
         elif line.startswith('service usbd '):
@@ -159,6 +168,9 @@ def resident_platform(never_ok=False):
     base['netd'] = vaio['base']['netd'].replace(' @ethernet2=ethernet2 %dhcp2=1', '')
     assert 'ethernet2' not in base['netd'], base['netd']
     after = list(vaio['base']['after-session'])
+    if not restart:
+        after = [line.replace(' @trialrestart=restart', '') for line in after]
+        assert not any('trialrestart' in line for line in after), after
     if never_ok:
         after.insert(after.index(BOOTED_WORD), NEVER_OK)
     base['after-session'] = base.get('after-session', []) + after
@@ -166,7 +178,7 @@ def resident_platform(never_ok=False):
     return vm
 
 
-def init_conf(source_sha, never_ok=False):
+def init_conf(source_sha, never_ok=False, restart=True):
     """init.conf of resident_platform, as i586/build-graph.py makes the vaio image's."""
     sys.path[:0] = [str(ROOT / 'desktop/tools')]
     import app_catalog
@@ -174,7 +186,7 @@ def init_conf(source_sha, never_ok=False):
     with tempfile.TemporaryDirectory() as folder:
         for path in desktop_graph.PLATFORMS.glob('*.toml'):
             shutil.copy(path, folder)
-        Path(folder, 'vaio-resident.toml').write_text(toml(resident_platform(never_ok)) + '\n')
+        Path(folder, 'vaio-resident.toml').write_text(toml(resident_platform(never_ok, restart)) + '\n')
         saved, desktop_graph.PLATFORMS = desktop_graph.PLATFORMS, Path(folder)
         try:
             shipped = app_catalog.platform('vaio')
@@ -232,7 +244,7 @@ def prepare(host, base):
                if name not in ('entropy.seed', 'boot-epoch', 'init.conf')}
     modules.update({name: graph.module(path) for name, path in built.items()})
     for image in IMAGES:
-        conf = init_conf(source_sha, never_ok=image == 'C')
+        conf = init_conf(source_sha, never_ok=image in 'CD', restart=image != 'D')
         (OUT / f'init-{image}.conf').write_text(conf)
         missing = named(conf) - set(modules)
         if missing:
@@ -390,7 +402,7 @@ class Machine:
 
     def __init__(self, command, qmp_path, log):
         self.log, self.final, self.lock = log, False, threading.Lock()
-        self.replies = []
+        self.replies, self.watchdog_resets = [], 0
         self.process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for _ in range(100):
             try:
@@ -469,6 +481,7 @@ def watchdog(machine, serial, log, done):
         if armed and time.monotonic() - armed > xp.TRIAL_WATCHDOG_SECONDS:
             armed = None
             log('watchdog stand-in: the trial was not confirmed in time: resetting the machine')
+            machine.watchdog_resets += 1
             machine.reset()
         time.sleep(1)
 
@@ -626,26 +639,41 @@ def run_there(directory, base):
         step('install C as a trial over SSH', slots['trial'] and slots['trial'].startswith(sha['C'])
              and slots['previous'][1] == sha['B'], f'{time.monotonic() - t:.0f} s; {state["result"]}')
 
-        t = time.monotonic()
-        try:
-            plat.run_vaio_dross('vaio', images['C'], 600)
-            failure = None
-        except SystemExit as stopped:
-            failure = str(stopped)
-        state, slots = slots_now()
-        step('run C: never boots OK; the watchdog, then GRUB loads B, and boot-update puts the slots back',
-             failure and 'did not boot OK' in failure and slots['slot'] == 'previous' and slots['boot'][1] == sha['B']
-             and not slots['trial'] and state['result'].startswith('trial failed'),
-             f'{time.monotonic() - t:.0f} s; run said: {failure}; {state["result"]}')
+        def failing_trial(image, how, restarted):
+            t, resets, mark = time.monotonic(), machine.watchdog_resets, serial.stat().st_size
+            try:
+                plat.run_vaio_dross('vaio', images[image], 600)
+                failure = None
+            except SystemExit as stopped:
+                failure = str(stopped)
+            state, slots = slots_now()
+            said = serial.read_bytes()[mark:].decode(errors='replace')
+            by_boot_update = 'boot-update: restarting the machine' in said and 'powerd is ending the session' in said
+            step(f'run {image}: never boots OK; {how}, then GRUB loads B, and boot-update puts the slots back',
+                 failure and 'did not boot OK' in failure and slots['slot'] == 'previous'
+                 and slots['boot'][1] == sha['B'] and not slots['trial'] and state['result'].startswith('trial failed')
+                 and by_boot_update == restarted and (machine.watchdog_resets - resets) == (0 if restarted else 1),
+                 f'{time.monotonic() - t:.0f} s; boot-update restarted it: {by_boot_update}; watchdog resets: '
+                 f'{machine.watchdog_resets - resets}; run said: {failure}; {state["result"]}')
+            t = time.monotonic()
+            restart_out = out / f'after-{image}'
+            restart_out.mkdir()
+            state, _ = plat.vaio_restart('vaio', restart_out, state)
+            slots = state['slots']
+            step('the next start: B from the boot slot', slots['slot'] == 'boot' and slots['boot'][1] == sha['B']
+                 and not slots['trial'], f'{time.monotonic() - t:.0f} s; {slots}')
+            plat.vaio_logs('vaio', restart_out)
+            return state
+
+        state = failing_trial('C', "boot-update's restart (the kernel's cycle)", True)
 
         t = time.monotonic()
-        restart_out = out / 'last-restart'
-        restart_out.mkdir()
-        state, _ = plat.vaio_restart('vaio', restart_out, state)
-        slots = state['slots']
-        step('the next start: B from the boot slot', slots['slot'] == 'boot' and slots['boot'][1] == sha['B']
-             and not slots['trial'], f'{time.monotonic() - t:.0f} s; {slots}')
-        plat.vaio_logs('vaio', restart_out)
+        plat.install_vaio_dross('vaio', images['D'])
+        state, slots = slots_now()
+        step('install D (no restart route: the watchdog\'s case) as a trial over SSH',
+             slots['trial'] and slots['trial'].startswith(sha['D']) and slots['previous'][1] == sha['B'],
+             f'{time.monotonic() - t:.0f} s; {state["result"]}')
+        state = failing_trial('D', "the watchdog's reset", False)
 
         # XP's entry, once: its loader isn't on this disk, so GRUB's error naming it is the sign it was chosen.
         t, mark = time.monotonic(), serial.stat().st_size
@@ -720,7 +748,7 @@ def run_there(directory, base):
         start, length = layout['allowed']['grubenv'][0]
         disk.seek(start)
         env = xp.parse_grubenv(disk.read(1024))
-    step('grubenv on C: as GRUB left it', env.get('dross_tried', '').startswith(sha['C']) and env.get('dross_default') == 'dross'
+    step('grubenv on C: as GRUB left it', env.get('dross_tried', '').startswith(sha['D']) and env.get('dross_default') == 'dross'
          and env.get('dross_xp_seen') == '1' and not env.get('dross_next'), json.dumps(env))
     text = serial.read_text(errors='replace')
     starts_seen = re.findall(r'command line (?:Some\()?"([^"]*)"', text)
@@ -770,8 +798,10 @@ def never_ok_image(boot_bin, path):
 def never_ok(boot_bin):
     """On the VAIO itself, Dross from D: running and no session: a trial that never boots OK, and the way back. Sends
     never_ok_image(BOOT_BIN) to the running Dross as a trial over SSH (ship_boot, boot-update), restarts into it, waits
-    for boot-update to say it was not confirmed, then for the M7101's reset and GRUB's previous image, whose
-    boot-update puts the slots back, and restarts once more to see the boot image again. installed.json stays as
+    for boot-update to say it was not confirmed and restart the machine (powerd, the kernel's cycle: not the M7101's
+    warm reset, which stops in the BIOS after USB), then for GRUB's previous image, whose boot-update puts the slots
+    back, and restarts once more to see the boot image again. The kernel log of the trial's start must show
+    boot-update's restart. installed.json stays as
     `cargo xtask install vaio` left it: BOOT_BIN should be the installed build's
     (~/.local/state/dross/platforms/vaio/installs/STAMP/boot.bin), so that the boot image is it again at the end."""
     sys.path[:0] = [str(ROOT / 'desktop/tools')]
@@ -816,19 +846,29 @@ def never_ok(boot_bin):
         log(f'STEP {what}: {"ok" if ok else "FAILED"} {detail}')
     state, seconds = plat.vaio_restart(name, out, plat.vaio_state(name) or state)
     step('the trial starts', state['slots']['slot'] == 'trial', f'{seconds:.0f} s after the reboot; {state["slots"]}')
-    # boot-update waits for init's word for a while, then says so; a trial it confirms would be this tool's failure.
-    t = time.monotonic()
+    # boot-update waits for init's word for a while, says so and restarts the machine; a trial it confirms would be
+    # this tool's failure.
+    t, gone = time.monotonic(), False
     while state['slots']['trial'] and 'not confirmed' not in state['result'] and time.monotonic() - t < 600:
-        time.sleep(10)
-        state = plat.vaio_state(name) or state
-    step('boot-update: not confirmed', 'not confirmed' in state['result'], state['result'])
-    plat.vaio_logs(name, out)
+        time.sleep(5)
+        now = plat.vaio_state(name)
+        if now is None:
+            gone = True
+            break
+        state = now
+    step('boot-update: not confirmed (or Dross already going down for its restart)',
+         gone or 'not confirmed' in state['result'], f'{time.monotonic() - t:.0f} s; {state["result"]}')
     t = time.monotonic()
     state, _ = plat.vaio_restart_by_watchdog(name, out, state)
     slots = state['slots']
-    step('the watchdog, then GRUB loads the previous image and boot-update puts the slots back',
+    step('the restart, then GRUB loads the previous image and boot-update puts the slots back',
          slots['slot'] == 'previous' and not slots['trial'] and state['result'].startswith('trial failed'),
          f'{time.monotonic() - t:.0f} s; {slots}; {state["result"]}')
+    plat.vaio_logs(name, out)
+    trial_log = (out / 'kernel.1.log').read_text(errors='replace') if (out / 'kernel.1.log').exists() else ''
+    step("the trial's start ended by boot-update's restart, not the watchdog",
+         'boot-update: restarting the machine' in trial_log and 'powerd is ending the session' in trial_log,
+         f'kernel.1.log: {[line.split(";", 1)[-1] for line in trial_log.splitlines() if "boot-update: " in line][-3:]}')
     again = out / 'next-start'
     again.mkdir()
     state, seconds = plat.vaio_restart(name, again, state)

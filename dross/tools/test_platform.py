@@ -762,6 +762,7 @@ class VaioDross(unittest.TestCase):
                 mock.patch.object(platform, 'vaio_port', return_value='silent'), \
                 mock.patch.object(platform.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='', stderr='')) \
                 as ssh:
+            self.ssh, self.command = ssh, command
             platform.run_target('vaio', 60)
         return ssh, command
 
@@ -796,6 +797,25 @@ class VaioDross(unittest.TestCase):
         out = next((self.state/'vaio/sessions').iterdir())
         self.assertEqual((out/'kernel.1.log').read_text(), 'log\n')
         self.assertEqual(json.loads((out/'result.json').read_text())['error'], 'trial failed')
+
+    def test_a_trial_that_restarts_itself_unconfirmed_is_followed_to_the_previous_image(self):
+        # boot-update's restart after "not confirmed" can come between two readings: Dross is gone, then the previous
+        # image answers, already up. The new start is told by its uptime below the trial's last; no report is removed.
+        self.installed()
+        before = state(500, slots('boot', BOOT, OLD, f'{BOOT}-2'))
+        starting = state(40, slots('trial', BOOT, OLD, f'{BOOT}-2'), 'a trial start; confirming when init reports booted OK')
+        reverted = state(30, slots('previous', OLD, None), 'trial failed: stage 1 went back to the previous image')
+        unconfirmed = state(160, slots('trial', BOOT, OLD, f'{BOOT}-2'), 'trial not confirmed: init never reported booted OK')
+        for readings in ([before, None, starting, None, reverted, reverted], [before, None, starting, unconfirmed, reverted]):
+            for session in (self.state/'vaio/sessions').glob('*'):
+                session.rename(session.with_name(session.name + '-earlier'))
+            with self.assertRaises(SystemExit) as raised:
+                self.run_vaio(readings)
+            self.assertIn('did not boot OK: the VAIO is back on its previous image', str(raised.exception))
+            # Only the reboot's own removal, before the trial start: one after "not confirmed" could take the previous
+            # image's report, written as it started.
+            removals = [c for c in self.command.call_args_list if 'rm -f' in c.args[1]]
+            self.assertEqual(len(removals), 1)
 
     def test_to_xp_marks_the_slots_then_restarts_and_waits_for_xp(self):
         commands = []
