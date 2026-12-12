@@ -874,6 +874,10 @@ fn audit_toolkit(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
     let program = module(&file(0x400000, &note(TOOLKIT_NOTE, &one)));
     let plain = module(&file(0x400000, &[]));
     let toolkit = module(&file(TOOLKIT_BASE, &note(TOOLKIT_ID_NOTE, &one)));
+    // The same toolkit in memory that isn't a module's: its segment is copied, and the copy charged.
+    let copied = Memory::anonymous(4096, false, false).unwrap();
+    copied.write(0, &file(TOOLKIT_BASE, &note(TOOLKIT_ID_NOTE, &one))).unwrap();
+    let copied = Arc::new(copied);
     let another = module(&file(TOOLKIT_BASE, &note(TOOLKIT_ID_NOTE, &other)));
     let misplaced = module(&file(TOOLKIT_BASE - 0x10000, &note(TOOLKIT_ID_NOTE, &one)));
     let launch = |image: &Arc<Memory>, toolkit: Option<&Arc<Memory>>| {
@@ -885,13 +889,14 @@ fn audit_toolkit(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
     assert!(matches!(launch(&program, Some(&misplaced)), Err(Error::BadElf)), "a toolkit lies where toolkits do");
     assert_eq!(account.stats()[0], 0);
     let before = account.stats()[0];
-    let alone = launch(&plain, None).unwrap();
-    let charged = account.stats()[0] - before;
-    drop(alone);
+    let p = launch(&program, Some(&copied)).unwrap();
+    let copy = account.stats()[0] - before;
+    drop(p);
     let p = launch(&program, Some(&toolkit)).unwrap();
     let (backing, offset) = p.aspace.lookup(TOOLKIT_BASE).unwrap();
     assert!(Arc::ptr_eq(&backing, &toolkit) && offset == 0, "the toolkit's read-only segment is the module's page");
-    assert_eq!(account.stats()[0] - before, charged, "a shared toolkit is charged to no one");
+    // Mapping it costs the process its page tables either way; only a copy costs its page.
+    assert_eq!(copy - (account.stats()[0] - before), 4096, "a shared toolkit's page is charged to no one");
     assert!(p.aspace.protect(TOOLKIT_BASE, 4096, vm::READ | vm::WRITE).is_err(), "and never becomes writable");
     drop(p);
     let p = launch(&plain, Some(&toolkit)).unwrap();
