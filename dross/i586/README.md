@@ -92,6 +92,12 @@ several owners, because a PC of this age routes all its PCI devices to one or tw
 masked, every owner is told, and it opens again when all of them have answered with `IRQ_ACK`
 (`platform/pc/irq.rs`). There are no message-signalled interrupts.
 
+A level-triggered line fires again the moment it opens while any device on it still asks: one whose driver has
+gone or never came. Before the kernel opens a line it reads the controller's request register, and a line found
+still asking 1024 times running is held shut for a millisecond after each further interrupt, until it is once
+found quiet. The other devices on the line are served a little late, and the machine keeps running. The log
+names the line (`irq: line 9 still asked after its owners answered ...`).
+
 The clock is the time stamp counter, measured against the 8254 at boot. The 8254's channel 0 gives the
 scheduler its one-shot timer (`platform/pc/pit.rs`).
 
