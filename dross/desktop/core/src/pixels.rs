@@ -87,6 +87,15 @@ impl Engine {
             }
         }
     }
+    /// Makes `best` give this engine from now on, in this whole program, where the CPU has it (and says whether it
+    /// does): for measuring one against the other (desktop/native's pixel-cost).
+    pub fn choose(self) -> bool {
+        let available = self.available();
+        if available {
+            BEST.store(if self == Engine::Mmx { 2 } else { 1 }, Ordering::Relaxed);
+        }
+        available
+    }
     /// Whether this CPU runs this engine.
     pub fn available(self) -> bool {
         match self {

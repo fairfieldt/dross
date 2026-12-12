@@ -1891,6 +1891,8 @@ mod pending_tests;
 
 #[path = "windowd_cost.rs"]
 pub mod cost;
+#[path = "windowd_pixel_cost.rs"]
+pub mod pixel_cost;
 
 #[cfg(test)]
 mod budget_tests {
