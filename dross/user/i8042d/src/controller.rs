@@ -247,6 +247,12 @@ impl<B: Bus> Controller<B> {
         }
     }
 
+    /// Whether the start found a keyboard that answers and a pointing device: what every laptop has. Less may be the
+    /// BIOS answering in the controller's place (`crate`, "Before the USB driver").
+    pub fn whole(&self) -> bool {
+        self.keyboard == KeyboardFound::Answers && matches!(self.pointer(), PointerFound::Plain | PointerFound::Wheel)
+    }
+
     /// Whether the controller holds a byte to read.
     pub fn pending(&mut self) -> bool {
         self.bus.status() & OUTPUT_FULL != 0
@@ -842,6 +848,27 @@ mod tests {
         });
         run(&wire, &mut controller, &mut seen, 20);
         assert_eq!(seen.packets, [Packet { buttons: 1, ..MOVED }, MOVED]);
+    }
+
+    #[test]
+    fn a_start_after_the_bios_lets_go_finds_what_it_answered_for() {
+        // The BIOS's stand-in answers for a keyboard and has no second port; the controller behind it has the stick.
+        let (wire, mut controller, mut seen) = started(Machine { pointer_port: false, mouse: None, ..Machine::pc() });
+        assert_eq!(controller.pointer(), PointerFound::NoPort);
+        assert!(!controller.whole());
+        assert!(controller.stop(&mut seen));
+        let mut machine = wire.take();
+        (machine.pointer_port, machine.mouse) = (true, Machine::pc().mouse);
+        let (wire, mut controller, mut seen) = started(machine);
+        assert!(controller.whole());
+        wire.with(|machine| {
+            assert_eq!(machine.configuration & 0x73, 0x43);
+            machine.moves(at(1), 0, 3, 2, 0);
+        });
+        run(&wire, &mut controller, &mut seen, 20);
+        assert_eq!(seen.packets, [MOVED]);
+        // A keyboard that answers nothing is not whole either.
+        assert!(!started(Machine::pc().mute_keyboard()).1.whole());
     }
 
     #[test]

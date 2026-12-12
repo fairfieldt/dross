@@ -18,8 +18,19 @@
 //! Both interrupts are edges, and each line stays shut from when it fires until this driver has read what the
 //! controller held and said so (`IRQ_ACK`).
 //!
-//! On a machine whose BIOS emulates a PS/2 keyboard for USB ones, the BIOS watches these ports from system management
-//! mode until the USB controllers are taken from it: start this driver after that handoff (HARDWARE.md, quirk 2).
+//! # Before the USB driver
+//!
+//! A BIOS that makes USB keyboards look like PS/2 ones does it from system management mode, which takes every access
+//! to these two ports until an operating system takes the USB controllers from it (HARDWARE.md, quirk 2). Until then
+//! what answers here is the BIOS's code: it passes commands on to the real controller, or answers for a keyboard
+//! alone, or does not answer as a controller should. So a start that finds less than a keyboard that answers and a
+//! pointing device (`controller::Controller::whole`), or no controller, is followed by another, after 1 s and then
+//! after twice as long each time, five times; each says why in the log. What the last start finds is kept, and a run
+//! that never found a controller waits for its stop rather than exit, so as not to be restarted in a loop. Started
+//! before the handoff, this driver therefore depends on two things: that the handoff happens within that half minute
+//! if the BIOS's code answers for less than the whole controller, and that the BIOS, when it does pass commands on,
+//! leaves the controller and its devices as they were set up when it lets go. Started after the handoff, it depends
+//! on neither.
 //!
 //! # Scan codes: set 1, translated
 //!

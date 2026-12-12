@@ -3,7 +3,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use dross_rt::{FOREVER, Handle, bootstrap::Bootstrap, deadline::Duration, port::Ports, println, seat::Seat, service::Service, sys, thread};
+use dross_rt::{Error, FOREVER, Handle, bootstrap::Bootstrap, deadline::Duration, port::Ports, println, seat::Seat, service::Service, sys, thread};
 use i8042d::controller::{Bus, Controller, Fault, KeyboardFound, PointerFound, Sink};
 use i8042d::pointer::Packet;
 dross_rt::main!(main);
@@ -18,7 +18,14 @@ const POINTER: u64 = 1 << 1;
 const STOP: u64 = 1 << 2;
 /// How long a release waits for room on the seat's channel.
 const RELEASE_MS: u64 = 50;
+/// How long a run tries again to bind a line the last run's binding still holds while the kernel retires it.
+const BIND_MS: u64 = 2000;
+/// After a start that found less than `Controller::whole`, or no controller, the time until the next start; after
+/// the last, what was found is kept. Half a minute in all, for the USB driver to take the USB controllers from the
+/// BIOS (lib.rs, "Before the USB driver").
+const AGAIN_MS: [u64; 5] = [1000, 2000, 4000, 8000, 16000];
 
+#[derive(Clone, Copy)]
 struct Ports8042 {
     data: Ports,
     command: Ports,
@@ -66,6 +73,16 @@ impl Sink for Input {
     }
 }
 
+fn bind(grant: Handle, line: u32, wake: Handle, bit: u64) -> Result<Handle, Error> {
+    let end = sys::after_ms(BIND_MS);
+    loop {
+        match sys::irq_bind(grant, line, wake, bit, 0) {
+            Err(Error::Busy) if sys::clock() < end => thread::sleep(Duration::from_millis(10)),
+            bound => return bound,
+        }
+    }
+}
+
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("i8042d bootstrap");
     let service = Service::from(&b);
@@ -81,11 +98,12 @@ fn main(boot: Handle) -> i32 {
         return 1;
     };
     let Ok(wake) = sys::notify_create() else { return 1 };
-    let (Ok(keyboard_irq), Ok(pointer_irq)) =
-        (sys::irq_bind(keyboard, KEYBOARD_LINE, wake, KEYBOARD, 0), sys::irq_bind(pointer, POINTER_LINE, wake, POINTER, 0))
-    else {
-        println!("its grants do not cover interrupt lines {KEYBOARD_LINE} and {POINTER_LINE}");
-        return 1;
+    let (keyboard_irq, pointer_irq) = match (bind(keyboard, KEYBOARD_LINE, wake, KEYBOARD), bind(pointer, POINTER_LINE, wake, POINTER)) {
+        (Ok(keyboard), Ok(pointer)) => (keyboard, pointer),
+        failed => {
+            println!("interrupt lines {KEYBOARD_LINE} and {POINTER_LINE} not bound: {failed:?}");
+            return 1;
+        }
     };
     if let Some(stop) = service.stop_channel() {
         let _ = sys::channel_bind(stop, wake, STOP);
@@ -93,39 +111,63 @@ fn main(boot: Handle) -> i32 {
     // Before the controller is touched: a run that died with a key down left it repeating in the window server.
     let mut input = Input(Seat::new(seat, "i8042d", run));
     input.released(true, true);
-    let mut controller = match Controller::start(Ports8042 { data, command }, &mut input) {
-        Ok(controller) => controller,
-        Err(Fault::Absent) => {
-            println!("no keyboard controller at ports {DATA:#x} and {COMMAND:#x}");
-            return 1;
-        }
-        Err(Fault::Stuck) => {
-            println!("the keyboard controller does not answer");
-            return 1;
-        }
-    };
-    let keyboard = match controller.keyboard() {
-        KeyboardFound::Answers => "keyboard",
-        KeyboardFound::Silent => "no keyboard answers",
-        KeyboardFound::Untranslated => "keyboard not served",
-    };
-    let pointer = match controller.pointer() {
-        PointerFound::NoPort => "no pointing device port",
-        PointerFound::NoDevice => "no pointing device answers",
-        PointerFound::Plain => "pointing device",
-        PointerFound::Wheel => "pointing device with a wheel",
-    };
-    println!("ready: run {run}, {keyboard}, {pointer}");
 
-    // Either line may have fired while the devices were set up by polling, and is shut until answered.
-    let mut fired = KEYBOARD | POINTER;
+    let ports = Ports8042 { data, command };
+    let mut controller: Option<Controller<Ports8042>> = None;
+    let mut starts = 0;
+    // When the controller is next started: at once, then as `AGAIN_MS` says while a start finds less than it should.
+    let mut again = Some(0);
+    // The lines that fired and are shut until answered.
+    let mut fired = 0;
     loop {
         if service.stop_requested() {
-            let quiet = controller.stop(&mut input);
+            let quiet = controller.as_mut().is_none_or(|controller| controller.stop(&mut input));
             println!("stopped: run {run}{}", if quiet { "" } else { "; the controller may still interrupt" });
             return 0;
         }
-        let emptied = controller.serve(&mut input);
+        if again.is_some_and(|at| sys::clock() >= at) {
+            if let Some(mut last) = controller.take() {
+                last.stop(&mut input);
+            }
+            let next = AGAIN_MS.get(starts).copied();
+            starts += 1;
+            match Controller::start(ports, &mut input) {
+                Ok(started) => {
+                    let next = next.filter(|_| !started.whole());
+                    let keyboard = match started.keyboard() {
+                        KeyboardFound::Answers => "keyboard",
+                        KeyboardFound::Silent => "no keyboard answers",
+                        KeyboardFound::Untranslated => "keyboard not served",
+                    };
+                    let pointer = match started.pointer() {
+                        PointerFound::NoPort => "no pointing device port",
+                        PointerFound::NoDevice => "no pointing device answers",
+                        PointerFound::Plain => "pointing device",
+                        PointerFound::Wheel => "pointing device with a wheel",
+                    };
+                    match next {
+                        Some(ms) => println!("ready: run {run}, {keyboard}, {pointer}; started again in {ms} ms, as the BIOS may be answering for the controller"),
+                        None => println!("ready: run {run}, {keyboard}, {pointer}"),
+                    }
+                    again = next.map(sys::after_ms);
+                    controller = Some(started);
+                }
+                Err(fault) => {
+                    let fault = match fault {
+                        Fault::Absent => "no keyboard controller at ports 0x60 and 0x64",
+                        Fault::Stuck => "the keyboard controller does not answer",
+                    };
+                    match next {
+                        Some(ms) => println!("{fault}; started again in {ms} ms"),
+                        None => println!("{fault}; not started again until i8042d is restarted"),
+                    }
+                    again = next.map(sys::after_ms);
+                }
+            }
+            // Either line may have fired while the devices were set up by polling.
+            fired = KEYBOARD | POINTER;
+        }
+        let emptied = controller.as_mut().is_none_or(|controller| controller.serve(&mut input));
         if fired & KEYBOARD != 0 {
             let _ = sys::irq_ack(keyboard_irq);
         }
@@ -136,10 +178,10 @@ fn main(boot: Handle) -> i32 {
         // A byte that came while its line was shut raised the line then. A controller that holds the line up until
         // the byte is read interrupts now that the line is open; one that only pulses it has had its say, so the
         // output buffer is looked at once more before waiting.
-        if !emptied || controller.pending() {
+        if !emptied || controller.as_mut().is_some_and(|controller| controller.pending()) {
             continue;
         }
-        let until = input.0.flush().unwrap_or(FOREVER);
+        let until = input.0.flush().unwrap_or(FOREVER).min(again.unwrap_or(FOREVER));
         fired = sys::notify_wait(wake, until).unwrap_or(0);
     }
 }
