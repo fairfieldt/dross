@@ -1,12 +1,14 @@
 //! usbd's OHCI engine: a USB 1.1 host controller (class 0c0310), such as the Sony VAIO PCG-C1MSX's two ALi M5237s,
 //! with what usbd's xHCI engine offers on it: root and hub ports with devices coming and going, HID boot keyboards
 //! and mice delivered to the seat, and bulk-only (or the Memory Stick reader's UFI over control/bulk) disks served on
-//! the block protocol. One usbd runs per controller (`%controller=BDF`).
+//! the block protocol, and the AX88179 Ethernet adapter on the `ethernet` channel (unproven: no QEMU model). One usbd
+//! runs per controller (`%controller=BDF`).
 //!
 //! Devices are set up one at a time, and every wait for a transfer serves the controller: keyboard and mouse reports
 //! are delivered where they arrive, while hub reports and root port changes wait for the main loop. `engine.rs` is
 //! the controller; this file is the bus.
 pub mod engine;
+mod network;
 mod storage;
 
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
@@ -113,6 +115,9 @@ pub struct Usb {
     storage_kept: Option<(DmaBuffer, Option<storage::Identity>)>,
     storage_generation: u32,
     block: dross_rt::protocol::block::Handshake,
+    /// The client of an Ethernet adapter (OETH), and the adapter (`network.rs`).
+    ethernet: Option<Handle>,
+    network: Option<network::Network>,
     seen: (bool, bool, bool, bool),
     name: String,
 }
@@ -188,6 +193,10 @@ impl Usb {
     /// anything else is set aside: a hub's report for the main loop, any other transfer for the wait further out
     /// that is for it. In the main loop, a hub's report is acted on, and anything else was abandoned.
     fn dispatch(&mut self, d: Done, inline: bool) {
+        if self.network.as_ref().is_some_and(|n| n.owns(d.ed)) {
+            self.network_done(d);
+            return;
+        }
         if let Some(i) = self.inputs.iter().position(|p| p.ed == d.ed) {
             if self.inputs[i].xfer == d.xfer {
                 self.input_done(i, d);
@@ -365,6 +374,17 @@ impl Usb {
             })
             .take(INPUTS)
             .collect();
+        // The AX88179's vendor interface, if there is a client for an adapter and none is served yet.
+        let ethernet = if self.network.is_none() && self.ethernet.is_some() {
+            config.defaults().find_map(|i| {
+                if !crate::ax88179::matches(vendor, product, i.class, i.subclass, i.protocol) {
+                    return None;
+                }
+                Some((i.bulk(true)?, i.bulk(false)?, i.interrupt_in()?))
+            })
+        } else {
+            None
+        };
         let disk = if self.storage.is_none() {
             config.defaults().find_map(|i| {
                 let transport = crate::msc::transport(vendor, product, i.class, i.subclass, i.protocol)?;
@@ -373,13 +393,13 @@ impl Usb {
         } else {
             None
         };
-        println!("{place}: address {address}, {vendor:04x}:{product:04x}, {speed} speed, {} supported HID interface(s){}",
+        println!("{place}: address {address}, {vendor:04x}:{product:04x}, {speed} speed, {} supported HID interface(s){}{}",
             hids.len(), match disk.map(|d| d.0) {
                 Some(crate::msc::Transport::BulkOnly) => ", mass storage",
                 Some(crate::msc::Transport::ControlBulkUfi) => ", mass storage (UFI over control/bulk)",
                 None => "",
-            });
-        if hids.is_empty() && disk.is_none() {
+            }, if ethernet.is_some() { ", AX88179 Ethernet" } else { "" });
+        if hids.is_empty() && disk.is_none() && ethernet.is_none() {
             return;
         }
         if !self.set_configuration(address, config.value) {
@@ -390,6 +410,9 @@ impl Usb {
         }
         if let Some((transport, iface, bulk_in, bulk_out)) = disk {
             self.storage = self.storage_start(address, transport, iface, bulk_in, bulk_out);
+        }
+        if let Some((bulk_in, bulk_out, status)) = ethernet {
+            self.network_start(address, place, bulk_in, bulk_out, status);
         }
     }
 
@@ -769,6 +792,9 @@ impl Usb {
             self.e.close(hub.ed);
         }
         self.hubs.retain(|h| h.address != address);
+        if self.network.as_ref().is_some_and(|n| n.address() == address) {
+            self.network_removed();
+        }
         if self.storage.as_ref().is_some_and(|s| s.address() == address) {
             let s = self.storage.take().unwrap();
             self.e.close(s.endpoints().0);
@@ -875,6 +901,8 @@ pub fn run(b: Bootstrap, pci: Pci, info: Info) -> i32 {
         storage_kept: None,
         storage_generation: 0,
         block: dross_rt::protocol::block::Handshake::of_run(supervisor.start()),
+        ethernet: b.handle("ethernet"),
+        network: None,
         seen: (false, false, false, false),
         name,
     };
@@ -897,6 +925,9 @@ impl Usb {
         if let Some(stop) = supervisor.stop_channel() {
             let _ = sys::channel_bind(stop, notification, STOP_EVENT);
         }
+        if let Some(ch) = self.ethernet {
+            let _ = sys::channel_bind(ch, notification, network::ETHERNET_EVENT);
+        }
         self.e.enable_interrupts();
         self.root_ports(true);
         println!("input ready");
@@ -904,6 +935,7 @@ impl Usb {
         loop {
             if supervisor.supervised() && supervisor.stop_requested() {
                 println!("USB: stopping (run {})", supervisor.start());
+                self.network_stop();
                 self.flush_disk_for_stop();
                 self.shut_down();
                 return 0;
@@ -926,6 +958,7 @@ impl Usb {
                 let _ = sys::close(r);
                 reported = true;
             }
+            self.network_poll();
             if let Some(ch) = block && let Err(e) = self.storage_serve(ch) {
                 println!("block: {e:?}; closing");
                 block = None;
