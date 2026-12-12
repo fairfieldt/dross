@@ -186,7 +186,10 @@ fn main(boot: Handle) -> i32 {
             seed = seed.handle("storage-view", theirs);
         }
         if let Some(rootfs) = b.handle("module/rootfs.tar") {
-            let grant = sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs");
+            // EXECUTE and DUPLICATE: unixd hands out a root program as the root's own pages (a slice), which a
+            // service line starts and unixd maps executable without copying it (unixd's exec.rs).
+            let grant = sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE | rights::EXECUTE)
+                .expect("rootfs");
             terminal_observed::note_special_grant("unixd", "rootfs", grant);
             seed = seed.handle("rootfs", grant);
         }

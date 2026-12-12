@@ -57,9 +57,13 @@ pub(super) fn clock(p: &Process, frame: &Frame, number: u64) -> Option<u64> {
 }
 
 /// Move executable interpretation to the native personality. Root resources and
-/// ambient kernel pointers never enter this request.
+/// ambient kernel pointers never enter this request. The supervisor gets the image
+/// to read and map, and to map executable (`execute`) only if the caller's handle
+/// allowed that: it then maps an immutable image's read-only segments rather than
+/// copying them (unixd's exec.rs).
 pub fn spawn_remote(
     image: Arc<crate::memory::Memory>,
+    execute: bool,
     argv: &[u8],
     envp: &[u8],
     boot: Option<Entry>,
@@ -88,7 +92,7 @@ pub fn spawn_remote(
         Entry::new(Object::Channel(theirs)),
         Entry::with_rights(
             Object::Memory(image),
-            rights::READ | rights::MAP | rights::TRANSFER
+            rights::READ | rights::MAP | rights::TRANSFER | if execute { rights::EXECUTE } else { 0 }
         ),
         Entry::with_rights(
             Object::Account(account.clone()),
