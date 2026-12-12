@@ -39,6 +39,30 @@ The image must be a whole number of 4 KiB blocks (mke2fs with 4 KiB blocks makes
 file with Explorer, `copy` or `xcopy`. `fsutil file createnew` alone gives a file Windows hasn't written, which is
 refused (see Uninitialized).
 
+## A second file, copied: `%copy`
+
+A driver that needs a file from Windows' own folders (firmware Dross must not ship, such as the VAIO camera's
+microcode) gets it from the same filedisk line:
+
+```
+channel camera-microcode
+service filedisk @wholedisk=block @image=disk %file=/dross/data.img @camera-microcode=copy
+    %copy=/WINDOWS/system32/drivers/SONYMCAP.DAT
+service mb86393d @camera-microcode=microcode ...
+```
+
+- `%copy`: the file's path, matched as `%file` is: on `%partition` when it is given, else on the one NTFS or FAT32
+  partition that holds it.
+- `copy`: its channel. A request is `FCQ1` and four zero bytes. The answer is `FCA1`, an i32 status and the u32
+  size. With status 0 it carries one handle: new memory holding the file from its first byte, which the driver can
+  read and map but not write. Anything after the file in that memory is zero. Status -5 (EIO) means the file was
+  refused or couldn't be read, and -22 (EINVAL) means the request was malformed.
+
+The file is checked as `%file` is, except for size: it may be any size from 1 byte to 1 MiB (`CopySize`). It is
+found once per run, just after `%file`; the line still needs a `%file`, but the copy is served even when `%file` is
+refused. It is only read: `%copy` never needs `%writable`. The run's log says `copying PATH on request` or
+`not copying PATH: REASON`, and `copied PATH (N bytes, status S)` for each answer.
+
 ## When it won't serve
 
 Every run checks everything below and writes one line saying what is wrong and what to do, mostly from Windows:
@@ -67,6 +91,7 @@ finish, which for the system drive happens at the next restart, then shut Window
 | `Overlap` | the file's clusters overlap `$MFT`, `$MFTMirr`, `$LogFile`, `$Bitmap`, `$Boot` or the boot sectors, or each other | CHKDSK |
 | `OutsidePartition` | the volume, a run, or the file reaches past its partition | CHKDSK |
 | `NotWholeBlocks` | the size isn't a whole number of 4 KiB | make the image a whole number of 4 KiB blocks |
+| `CopySize` | `%copy`'s file is empty or over 1 MiB | correct `%copy`: it names a small file a driver needs |
 | `FatDirty` | FAT32: FAT[1]'s clean-shutdown bit clear, or the boot sector's dirty flag (fastfat's) set | Start Windows, then shut it down from the Start menu |
 | `FatErrors` | FAT32: FAT[1]'s no-hard-error bit clear | CHKDSK |
 | `ChainLength` | the cluster chain is not exactly as long as the size needs. This includes a chain that loops | CHKDSK |
