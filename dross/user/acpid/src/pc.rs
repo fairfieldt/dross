@@ -12,7 +12,8 @@
 //!   as its `smc` channel (`SPQ1` asks, `SPA1` answers; `battery.rs`);
 //! - on the VAIO, the panel's backlight (EC register 0x96, under the firmware's global lock) on `brightness`
 //!   (`DBQ1`/`DBS1`), and Sony's SPIC (SNY6001; `spic.rs`): its Fn keys and jog dial to the seat (`seat`), and
-//!   Bluetooth's power, off unless `%bluetooth=on`, switched on `bluetooth` (`BTQ1`/`BTS1`).
+//!   Bluetooth's power, off unless `%bluetooth=on`, switched on `bluetooth` (`BTQ1`/`BTS1`), and the camera module's
+//!   power and registers for its driver on `camera` (`CMQ1`, `spic::camera`'s commands only).
 //!
 //! On the VAIO the BIOS's USB keyboard emulation and the EC collide until USB is taken from the BIOS (vaio/HARDWARE.md,
 //! quirk 2): nothing here touches the EC, nor asks for ACPI mode, before a message arrives on `bios-usb`. QEMU's `pc`
@@ -57,7 +58,7 @@
 //! service acpid @acpi=firmware @acpi-smi=ports/0xb1/1 @acpi-pm=ports/0x8000/0x40 @acpi-pm1=ports/0x8084/4
 //!     @acpi-ec-data=ports/0x62/1 @acpi-ec-command=ports/0x66/1 @acpi-exca=ports/0x3e0/2 @acpi-spic=ports/0x1080/0x20
 //!     @acpi-sci=sci @acpi-spic-irq=spic-irq @acpi-events=events @acpi-battery=battery @acpi-brightness=brightness
-//!     @acpi-bluetooth=bluetooth @seat=seat @bios-usb=bios-usb @acpi-routed=pci-routed %machine=sony-c1msx
+//!     @acpi-bluetooth=bluetooth @acpi-camera=camera @seat=seat @bios-usb=bios-usb @acpi-routed=pci-routed %machine=sony-c1msx
 //!     %pci=firmware
 //! ```
 //!
@@ -84,6 +85,7 @@ const BRIGHTNESS: u64 = 1 << 3;
 const BLUETOOTH: u64 = 1 << 4;
 const SPIC: u64 = 1 << 5;
 const BIOS_USB: u64 = 1 << 6;
+const CAMERA: u64 = 1 << 7;
 /// How long a start may take, once it no longer waits for USB.
 const STARTUP_MS: u64 = 30_000;
 /// How often the loop looks for an ACPI event without an interrupt: a line another owner keeps as an edge, or QEMU's
@@ -625,7 +627,8 @@ pub fn run(b: &Bootstrap, pci: &Pci, machine: &str) -> i32 {
     let mut battery_channel = b.handle("battery");
     let mut brightness = b.handle("brightness").filter(|_| sony && started.ec);
     let mut bluetooth = b.handle("bluetooth").filter(|_| started.spic.is_some());
-    for (channel, bit) in [(battery_channel, BATTERY), (brightness, BRIGHTNESS), (bluetooth, BLUETOOTH)] {
+    let mut camera = b.handle("camera").filter(|_| started.spic.is_some());
+    for (channel, bit) in [(battery_channel, BATTERY), (brightness, BRIGHTNESS), (bluetooth, BLUETOOTH), (camera, CAMERA)] {
         if let Some(channel) = channel {
             let _ = sys::channel_bind(channel, wake, bit);
         }
@@ -710,6 +713,15 @@ pub fn run(b: &Bootstrap, pci: &Pci, machine: &str) -> i32 {
                         let status = spic.switch_bluetooth(host, on == 1);
                         wire::bluetooth_reply(status, spic.bluetooth)
                     }
+                }
+                .to_vec())
+            });
+            serve(&mut camera, |bytes, handles| {
+                let call = wire::camera_request(bytes, handles)?;
+                Some(match spic::camera(&mut Window(host), call.command, call.argument, call.value) {
+                    Some(Ok(answer)) => wire::camera_reply(wire::DONE, answer),
+                    Some(Err(spic::Busy)) => wire::camera_reply(wire::EIO, 0),
+                    None => wire::camera_reply(wire::EINVAL, 0),
                 }
                 .to_vec())
             });
