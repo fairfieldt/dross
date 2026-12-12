@@ -90,6 +90,7 @@ FONTS = [path for path in ship.FONTS if path.parent.name != 'cjk']
 FONTS_MODULE, RESOURCES_MODULE = 'fonts.pack', 'resources.pack'
 # The bundle's share of the 112 MB (desktop/oscar/platforms/vaio.toml, "Memory").
 BUNDLE_BUDGET = 24 << 20
+PAGE = 4096
 # Where the image's data volume and the VM's disk get their sizes: the boot partition is disk.py's own.
 DATA_MIB = 256
 
@@ -145,7 +146,12 @@ class Root:
     test keys stay out: the machine makes its own host key on its disk (`ssh-hostkey`), and root/.ssh/authorized_keys,
     a public key, stays. And so does the apps' data for a data disk no builder filled (desktop_graph.USER_DATA): this
     build fills the data volume itself, and unixd keeps the whole root in memory, where Doom's IWAD alone would take
-    28 MB of the machine's 112."""
+    28 MB of the machine's 112.
+
+    Its programs are as the machine loads them: without symbols or debug sections (ship.stripped; 3 MB of the root's
+    9 were the desktop's Rust tools' debug information, in memory for the whole session), and each on pages of its
+    own in the archive (`align`), so unixd maps their read-only segments from the root's own pages rather than copying
+    them into each process that runs them (unixd's Node::image)."""
     def __init__(self, archive):
         self.archive = archive
 
@@ -153,7 +159,34 @@ class Root:
         name = member.name.removeprefix('./')
         if (name.startswith('etc/test-') and not name.endswith('.pub')) or name.startswith(desktop_graph.USER_DATA + '/'):
             return
-        self.archive.addfile(member, data)
+        content = data.read() if member.isfile() and data is not None else None
+        if content is None or content[:4] != b'\x7fELF':
+            self.archive.addfile(member, None if content is None else io.BytesIO(content))
+            return
+        content = min(content, ship.stripped(content), key=len)
+        member.size = len(content)
+        # The program's first byte on a page, and the next entry's header on the page after its last: the rest of
+        # its last page is zeroes and a padding header, nothing of another file (unixd shares only such pages).
+        self.align(self.archive.offset + tarfile.BLOCKSIZE)
+        self.archive.addfile(member, io.BytesIO(content))
+        self.align(self.archive.offset)
+
+    def align(self, at):
+        """Pads the archive so that what would be at `at` is on a page boundary: with an extended header (pax, type
+        'x') that says only a `comment`, which every tar reader skips, unixd's included."""
+        length = -at % PAGE
+        if not length:
+            return
+        if length < 2 * tarfile.BLOCKSIZE:
+            length += PAGE
+        records = length - tarfile.BLOCKSIZE
+        size = len(str(records))
+        record = f'{records} comment='.encode()
+        record += b'x' * (records - len(record) - 1) + b'\n'
+        assert len(record) == records and len(str(records)) == size
+        entry = tarfile.TarInfo('pax-padding')
+        entry.type, entry.size = tarfile.XHDTYPE, records
+        self.archive.addfile(entry, io.BytesIO(record))
 
 
 def add(archive, name, data, mode=0o644):
@@ -211,9 +244,11 @@ def main():
     check_kernel(image)
     rootfs = root(out, args.platform)
     fonts = out / FONTS_MODULE
-    fonts.write_bytes(desktop_graph.pack({path.name: path.read_bytes() for path in FONTS}))
+    # The packs with their files page-aligned: the resource service hands out a font, and the launcher a program, as
+    # the module's own pages rather than a copy (desktop_graph.pack's `align`).
+    fonts.write_bytes(desktop_graph.pack({path.name: path.read_bytes() for path in FONTS}, PAGE))
     resources = out / RESOURCES_MODULE
-    resources.write_bytes(desktop_graph.resources_pack(CATALOG))
+    resources.write_bytes(desktop_graph.resources_pack(CATALOG, PAGE))
     # The terminal starts first where the platform ships it.
     start = 'terminal' if any(entry.id == 'terminal' for entry in shipped.entries) else ''
     # No Tailscale: there is no tailscaled for 32-bit x86.
@@ -228,7 +263,7 @@ def main():
     modules.update({name: Path(path).read_bytes() for name, path in shipped.grant_files.items()})
     modules.update({'init.conf': conf.encode(), 'apps.conf': app_catalog.apps_conf(CATALOG),
                     FONTS_MODULE: fonts.read_bytes(), RESOURCES_MODULE: resources.read_bytes()})
-    packed = desktop_graph.launcher_packs(args.platform, modules, catalog=CATALOG)
+    packed = desktop_graph.launcher_packs(args.platform, modules, catalog=CATALOG, align=PAGE)
     staged = out / 'modules'
     shutil.rmtree(staged, ignore_errors=True)
     staged.mkdir()
