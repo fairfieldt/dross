@@ -21,7 +21,12 @@ the block protocol. A Bluetooth function is the same shape:
   its run holds an `hci` channel. It sets the configuration and leaves interface 1 (SCO,
   isochronous) at alternate 0. Commands go out as the class request on the default pipe, ACL data
   on the bulk OUT pipe. Events come in on the interrupt IN pipe and ACL data on the bulk IN pipe,
-  each reassembled from packet-sized transfers.
+  each reassembled from packet-sized transfers. The bulk IN pipe is read only while an ACL link is
+  open (`btusb::Links`, from the events passing through): an OHCI controller retries a NAKed bulk
+  IN all through every frame, which keeps it reading memory for an idle radio, and QEMU's OHCI,
+  with one transfer in flight for the whole controller, served nothing else while one waited.
+- Only usbd's OHCI engine serves `hci`. Its xHCI engine (the Deck, x86-vm) does not yet: a USB
+  Bluetooth controller there is the same `btusb::find` and the same link, on other glue.
 - The channel speaks HCI link v1 (`user/hci-link/PROTOCOL.md`, registered as `HCI_LINK`): Info when
   a controller is set up, whole HCI packets each way, Gone when it leaves, Query from a restarted
   btd.
@@ -40,7 +45,11 @@ end as `power`. The service's SetPower ends there:
 - **off**: the host is dropped, then `BTS1 0`. Status says Off once usbd says Gone. After 5 s
   without that, it says Off from acpid's answer, and the log notes that the device did not leave.
 - At start btd asks `BTQ1` and Query, so a restarted btd, or an image with `%bluetooth=on`, reports
-  the truth. The default stays off, as acpid's is.
+  the truth. acpid answers only once its firmware is up, after init has handed USB over, so the
+  first answer gets a minute (`switched::ASK_NS`); Status says the power is changing meanwhile, and
+  a SetPower then waits for it. The default stays off, as acpid's is. The BIOS may leave the module
+  on (XP's last state); acpid switches it off as it starts, and btd sees it arrive and leave
+  without starting a host.
 
 A machine without a switch (a dongle on a powered port) gives no `power`. SetPower then only starts
 or resets the host.
@@ -63,24 +72,47 @@ controller has no LE, no secure simple pairing and no extended inquiry response.
 | HID is HID-over-GATT (`hid.rs`) | HID over L2CAP | boot-protocol reports: keyboard report ID 1, mouse 2 |
 | Paired devices come back by an LE accept-list connect | a classic HID device pages the host | page scan on while a paired HID device exists, its link key from the store (`links.rs`) |
 
+The first five rows are on this branch (start-up, event masks, discovery, names, features). The
+last four, pairing and HID, are the next step: until then BTCT offers only Power and Discover for
+this controller, and refuses Pair and Connect as Unsupported.
+
 ## Memory
 
 Every MiB counts on this machine (desktop/oscar/platforms/vaio.toml has the budget).
 
 - btd runs all session, because Settings needs `bluetooth/control` to show "Off" and "Turn on".
   While Bluetooth is off it holds no host state: the broker registration, the two channels and its
-  stated stack. bt-host's state exists only while the module is powered and present. The resident
-  size in vaio-vm is measured and reported in its commit and below.
-- usbd allocates the function's transfer buffers (a few KiB, in the device's DMA group) only while
-  the module is on the bus. It frees them with the device.
+  stated stack. bt-host's state exists only while the module is powered and present.
+- Measured (the kernel's memory census, vaio/bluetooth-qemu.conf on QEMU, 2026-12-12): btd 132 KiB
+  private, the same with the radio on after a discovery and off after it, of which 64 KiB is its
+  main stack (8.8 KiB of it ever used) and 64 KiB its heap, which keeps its pages when the host is
+  dropped; 120 KiB of text from the bundle; 16 KiB of page tables and a 32 KiB kernel stack.
+- usbd allocates the function's transfer buffers (5.3 KiB, in the device's DMA group) only while
+  the module is on the bus. It frees them with the device: usbd-0f was 712 KiB private with the
+  module there and 700 KiB without.
 - The bundle carries btd's text once, shared, as every boot module's.
 
 ## Tests without hardware
 
 - Host: bt-host's start-up and discovery against a scripted CSR 1.1 controller, with the answers a
-  BlueCore gives; usbd's function matching and reassembly; the HCI link codec; the power sequence
-  through the service with a fake switch and a fake transport.
-- vaio-vm under KVM on voyage: QEMU has no Bluetooth device, so `tests/usbredir-csr.py` plays a CSR
-  module over QEMU's `usb-redir`. It enumerates on usbd's OHCI as the real one would, answers HCI
-  and comes and goes as `bluetooth-switch-fake` (acpid's `BTQ1`/`BTS1`, which QEMU's pc has no SPIC
-  for) switches it.
+  BlueCore gives (`driver/bt-host/tests/bredr.rs`); usbd's function matching, reassembly and link
+  tracking (`src/btusb.rs`); the HCI link codec; the power sequence through the service with a fake
+  switch and a fake transport (`bluetooth-control`'s `switched` tests, this crate's).
+- QEMU under KVM on voyage: QEMU has no Bluetooth device, so `vaio/bluetooth-qemu.py` plays a CSR
+  1.1 module (USB 044e:3001) over QEMU's `usb-redir`, on 00:0f.0's root port 2. It enumerates on
+  usbd's OHCI as the real one would, answers HCI, finds two made-up devices, and comes and goes as
+  `bluetooth-switch-fake` (acpid's `BTQ1`/`BTS1`, which QEMU's pc has no SPIC for) switches it.
+  `vaio/bluetooth-qemu.conf` is the hardware kit's run there (below); the script judges its log.
+  The vaio-vm desktop image starts btd and the fake switch the same way.
+
+## On the machine
+
+`vaio/bluetooth.conf` is the unattended kit: acpid, both usbd, btd and
+`bluetooth-control-check %mode=counts %cycles=2`, which powers the module on through the broker
+as Settings does, runs one discovery (an inquiry, no names: `%names=0`), powers it off, twice. Its
+header lists the lines to read. It prints counts only, never an address but the module's own OUI,
+or a name.
+
+Pairing a keyboard or a mouse needs the next step (legacy PIN pairing and the HID host) and then a
+person: the device in pairing mode beside the machine, Settings' Bluetooth page, and for a
+keyboard the PIN Settings shows typed on it.
