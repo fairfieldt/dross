@@ -16,8 +16,9 @@ tools, every one checked for a Pentium's instructions here as unix/stage.py chec
 
 Writes OUT: kernel (Multiboot), desktop.bundle, init.conf, apps.conf, data.img (the data volume's first contents: the
 apps' data and the programs the catalog keeps on the disk) and manifest.json; for vaio-vm also disk.img (i586/disk.py:
-GRUB, the kernel and the bundle on a FAT32 boot partition, data.img as partition 2), for vaio g2ldr and g2ldr.mbr
-(i586/grub.py: GRUB as Windows XP's loader starts it, from C:). Both need GRUB's grub-mkimage, so these targets build
+GRUB, the kernel and the bundle on a FAT32 boot partition, data.img as partition 2), for vaio boot.bin, g2ldr and
+g2ldr.mbr: the image for the VAIO's boot slots (a tar of the kernel and the bundle, which GRUB opens with `loopback`:
+BOOT_IMAGE), and GRUB as Windows XP's loader starts it, from C: (i586/grub.py). Both need GRUB's grub-mkimage, so these targets build
 on a Linux builder.
 
 --camera-fake, for vaio-vm and for tests only, adds vaio-vm.toml's [features.camera-fake]: camera-fake's test pattern as
@@ -66,6 +67,8 @@ DRIVERS = {
         ('atad', '', 'atad'),
         # ACPI on QEMU's pc: the SCI and the power button.
         ('acpid', '', 'acpid'),
+        # QEMU's RV100 at the panel's 1280x600, in place of the firmware framebuffer, as on the machine.
+        ('radeond', '', 'radeond'),
         # The VAIO's audio service, which finds no ALi M5451 here and says so.
         ('audiod', 'native', 'audiod'),
     ],
@@ -76,8 +79,13 @@ DRIVERS = {
         ('i8042d', '', 'i8042d'),
         # The ALi M5229's primary master, programmed I/O, for filedisk alone.
         ('atad', '', 'atad'),
-        # The data disk, C:\dross\data.img, over atad's blocks.
+        # D:'s two files over atad's blocks: the data disk, D:\dross\data.img, and the boot slots, D:\dross\boot.img.
         ('filedisk', 'native', 'filedisk'),
+        # The boot slots (user/boot-slots): installs a staged image as a trial, confirms it once it has booted OK, and
+        # puts the slots back after a trial that failed.
+        ('boot-slots', 'native', 'boot-update'),
+        # The ALi M7101's watchdog, which GRUB arms for a trial: stopped once boot-update confirms the trial.
+        ('ali-watchdog', 'native', 'ali-watchdog'),
         # ACPI: the EC, battery, lid, power button, backlight and Sony's SPIC.
         ('acpid', '', 'acpid'),
         # The Mobility Radeon M6 and the panel, in place of the firmware framebuffer.
@@ -100,6 +108,20 @@ BUNDLE_BUDGET = 40 << 20
 PAGE = 4096
 # Where the image's data volume and the VM's disk get their sizes: the boot partition is disk.py's own.
 DATA_MIB = 256
+# The VAIO's boot image, what a boot slot holds (D:\dross\boot.img's dross/boot.bin; vaio/xp.py's grub.cfg): a POSIX
+# tar of these two, which GRUB's `tar` module reads through `loopback`. Its bytes depend on theirs alone.
+BOOT_IMAGE = ('kernel', 'bundle')
+
+
+def boot_image(path, kernel, bundle):
+    """The VAIO's boot.bin: KERNEL and BUNDLE as BOOT_IMAGE's two members of a ustar archive, owned by nobody, dated
+    1970, so the same build makes the same bytes."""
+    with tarfile.open(path, 'w', format=tarfile.USTAR_FORMAT) as archive:
+        for name, source in zip(BOOT_IMAGE, (kernel, bundle)):
+            data = Path(source).read_bytes()
+            member = tarfile.TarInfo(name)
+            member.size, member.mode, member.mtime = len(data), 0o644, 0
+            archive.addfile(member, io.BytesIO(data))
 
 
 def run(command, **kwargs):
@@ -321,7 +343,9 @@ def main():
         # the pinned grub-pc-bin with the builder's grub-mkimage. data.img goes to C:\dross\data.img, the file
         # filedisk serves to fsd (vaio.toml).
         run([sys.executable, 'i586/grub.py', 'g2ldr', out])
-        files += ['g2ldr', 'g2ldr.mbr']
+        # What `cargo xtask install vaio` hands the running Dross for its boot slots (desktop/tools/ship_boot.py).
+        boot_image(out / 'boot.bin', image, bundle)
+        files += ['boot.bin', 'g2ldr', 'g2ldr.mbr']
     manifest = {'source_sha': args.source_sha, 'platform': args.platform, 'catalog': CATALOG, 'architecture': ARCH,
                 'features': sorted(features),
                 'modules': {name: artifact(staged / name) for name in sorted(packed)},

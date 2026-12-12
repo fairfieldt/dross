@@ -15,6 +15,12 @@ name = "usbd-check"
 test = false
 bench = false
 
+# A USB Ethernet adapter through the network service, for tests/ohci-qemu.py's ecm scenarios.
+[[bin]]
+name = "ecm-check"
+test = false
+bench = false
+
 [dependencies]
 dross-rt = { path = "../rt" }
 dross-abi = { path = "../../abi" }

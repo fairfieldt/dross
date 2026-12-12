@@ -6,7 +6,13 @@
 //!   dross/previous.bin  the image before it
 //!   dross/rollback      if present, stage 1 loads previous.bin (set by hand)
 //!   dross/trial         boot.bin has not yet booted OK; a start that ends in a watchdog reset loads previous.bin
-//!   dross/slots.json    hashes of both, for people and tools
+//!   dross/slots.json    hashes of both and how many installs there have been, for people and tools
+//!
+//! The trial marker is a GRUB environment block (`trial_marker`): its `dross_trial` names this trial, by the image's
+//! SHA-256 and the install's number. A stage 1 that can't write the slots but can record elsewhere what it started
+//! (GRUB on the Sony VAIO, in its grubenv on C:) tells the second start of one trial from the first start of the
+//! next, even when both install the same image. A stage 1 that only asks whether the marker is there (hallow's m1n1)
+//! needn't read it.
 //!
 //! An install writes next.bin and checks its SHA-256 before anything else changes, then renames: previous.bin goes,
 //! boot.bin becomes previous.bin, next.bin becomes boot.bin. An interruption leaves an image stage 1 can load: it
@@ -32,7 +38,12 @@ pub const FAILED: &str = "dross/failed.bin";
 pub const ROLLBACK: &str = "dross/rollback";
 pub const TRIAL: &str = "dross/trial";
 pub const RECORD: &str = "dross/slots.json";
+/// One start of the machine's other system, for stage 1 (other_once).
+pub const OTHER_ONCE: &str = "dross/other-once";
 const CHUNK: usize = 1 << 20;
+/// The trial marker's size: GRUB's environment block, as grub-editenv makes one.
+pub const TRIAL_BYTES: usize = 1024;
+const ENVIRONMENT_BLOCK: &str = "# GRUB Environment Block\n";
 
 /// A partition, addressed in its own blocks from 0.
 pub trait BlockDevice {
@@ -194,6 +205,8 @@ pub struct Status {
     pub trial: bool,
     pub boot_sha256: Option<String>,
     pub previous_sha256: Option<String>,
+    /// The trial marker's `dross_trial` (`trial_marker`), while there is one.
+    pub trial_id: Option<String>,
 }
 
 pub type Outcome<T> = core::result::Result<T, String>;
@@ -256,19 +269,67 @@ fn record_value(record: &str, key: &str) -> Option<String> {
     value.bytes().all(|b| b.is_ascii_hexdigit()).then(|| value.to_string())
 }
 
+/// The decimal value of `"key": N` in slots.json.
+fn record_number(record: &str, key: &str) -> Option<u64> {
+    let at = record.find(&format!("\"{key}\": "))? + key.len() + 4;
+    let digits = record.get(at..)?.bytes().take_while(u8::is_ascii_digit).count();
+    record.get(at..at + digits)?.parse().ok()
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn record<IO: ReadWriteSeek>(fs: &FileSystem<IO>, boot: Option<&str>, previous: Option<&str>) -> Outcome<()> {
+/// slots.json. `installs` counts every install; the trial marker's name for a trial carries it.
+fn record<IO: ReadWriteSeek>(fs: &FileSystem<IO>, boot: Option<&str>, previous: Option<&str>, installs: u64) -> Outcome<()> {
     let mut text = String::from("{\n");
     for (key, value) in [("boot", boot), ("previous", previous)] {
         if let Some(value) = value {
             text.push_str(&format!("  \"{key}\": \"{value}\",\n"));
         }
     }
-    text.push_str(&format!("  \"rollback\": {},\n  \"trial\": {}\n}}\n", exists(fs, ROLLBACK), exists(fs, TRIAL)));
+    text.push_str(&format!("  \"installs\": {installs},\n  \"rollback\": {},\n  \"trial\": {}\n}}\n",
+        exists(fs, ROLLBACK), exists(fs, TRIAL)));
     write_text(fs, RECORD, &text)
+}
+
+/// The trial marker for the `install`th install, of the image whose SHA-256 is `sha256` (hex): a GRUB environment
+/// block of TRIAL_BYTES, `#` to its end as grub-editenv writes one, whose `dross_trial` is `SHA256-INSTALL`.
+pub fn trial_marker(sha256: &str, install: u64) -> String {
+    let mut text = String::from(ENVIRONMENT_BLOCK);
+    text.push_str("# boot.bin has not yet booted OK; a start that ends in a watchdog reset loads previous.bin.\n");
+    text.push_str(&format!("dross_trial={sha256}-{install}\n"));
+    while text.len() < TRIAL_BYTES {
+        text.push('#');
+    }
+    text
+}
+
+/// Asks stage 1 for one start of the machine's other system (the VAIO's Windows XP: vaio/xp.py's grub.cfg) by
+/// writing OTHER_ONCE, a GRUB environment block of TRIAL_BYTES whose `dross_other` is one more than the last request's.
+/// Stage 1 keeps the last one it acted on in its own environment block, so each request is one start, and a stage 1
+/// that can't write here needn't. Returns the request's number.
+pub fn other_once<IO: ReadWriteSeek>(fs: &FileSystem<IO>) -> Outcome<u64> {
+    let last = read_text(fs, OTHER_ONCE)
+        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("dross_other=")).and_then(|n| n.parse().ok()))
+        .unwrap_or(0u64);
+    let mut text = String::from(ENVIRONMENT_BLOCK);
+    text.push_str("# The other system once: stage 1 starts it when dross_other is not the last it acted on.\n");
+    text.push_str(&format!("dross_other={}\n", last + 1));
+    while text.len() < TRIAL_BYTES {
+        text.push('#');
+    }
+    let _ = fs.root_dir().create_dir(DIR);
+    write_text(fs, OTHER_ONCE, &text)?;
+    Ok(last + 1)
+}
+
+/// `dross_trial` from a trial marker that is an environment block with one.
+fn trial_id(marker: &str) -> Option<String> {
+    if !marker.starts_with(ENVIRONMENT_BLOCK) {
+        return None;
+    }
+    marker.lines().find_map(|line| line.strip_prefix("dross_trial=")).map(String::from)
 }
 
 pub fn status<IO: ReadWriteSeek>(fs: &FileSystem<IO>) -> Status {
@@ -281,6 +342,7 @@ pub fn status<IO: ReadWriteSeek>(fs: &FileSystem<IO>) -> Status {
         trial: exists(fs, TRIAL),
         boot_sha256: record_value(&record, "boot"),
         previous_sha256: record_value(&record, "previous"),
+        trial_id: read_text(fs, TRIAL).as_deref().and_then(trial_id),
     }
 }
 
@@ -350,6 +412,7 @@ pub fn install<IO: ReadWriteSeek>(
     }
     let record_before = read_text(fs, RECORD).unwrap_or_default();
     let previous_hash = record_value(&record_before, "boot");
+    let installs = record_number(&record_before, "installs").unwrap_or(0) + 1;
     remove_if(fs, PREVIOUS)?;
     if exists(fs, BOOT) {
         root.rename(BOOT, &root, PREVIOUS).map_err(fail("boot.bin to previous.bin"))?;
@@ -357,11 +420,11 @@ pub fn install<IO: ReadWriteSeek>(
     root.rename(NEXT, &root, BOOT).map_err(fail("next.bin to boot.bin"))?;
     remove_if(fs, ROLLBACK)?;
     if trial {
-        write_text(fs, TRIAL, "boot.bin has not booted OK yet; a start ending in a watchdog reset loads previous.bin.\n")?;
+        write_text(fs, TRIAL, &trial_marker(&hex(&sha256), installs))?;
     } else {
         remove_if(fs, TRIAL)?;
     }
-    record(fs, Some(&hex(&sha256)), previous_hash.as_deref())?;
+    record(fs, Some(&hex(&sha256)), previous_hash.as_deref(), installs)?;
     Ok(status(fs))
 }
 
@@ -369,7 +432,8 @@ pub fn install<IO: ReadWriteSeek>(
 pub fn confirm<IO: ReadWriteSeek>(fs: &FileSystem<IO>) -> Outcome<Status> {
     remove_if(fs, TRIAL)?;
     let before = read_text(fs, RECORD).unwrap_or_default();
-    record(fs, record_value(&before, "boot").as_deref(), record_value(&before, "previous").as_deref())?;
+    record(fs, record_value(&before, "boot").as_deref(), record_value(&before, "previous").as_deref(),
+        record_number(&before, "installs").unwrap_or(0))?;
     Ok(status(fs))
 }
 
@@ -388,7 +452,7 @@ pub fn revert<IO: ReadWriteSeek>(fs: &FileSystem<IO>) -> Outcome<Status> {
     root.rename(PREVIOUS, &root, BOOT).map_err(fail("previous.bin to boot.bin"))?;
     remove_if(fs, TRIAL)?;
     remove_if(fs, ROLLBACK)?;
-    record(fs, record_value(&before, "previous").as_deref(), None)?;
+    record(fs, record_value(&before, "previous").as_deref(), None, record_number(&before, "installs").unwrap_or(0))?;
     Ok(status(fs))
 }
 

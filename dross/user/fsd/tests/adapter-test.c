@@ -27,6 +27,11 @@ int fsd_blocks(int write,uint64_t at,uint32_t count,void *buf) {
 }
 void fsd_integrity(const char *file,unsigned line){fprintf(stderr,"metadata checksum failed at %s:%u\n",file,line);}
 void *fsd_queue_memory(size_t bytes) {return calloc(1,bytes);}
+/* fsd's is from the machine's memory; QUEUE_BYTES gives a small machine's (2 MiB on the 112 MB VAIO). */
+size_t fsd_queue_bytes(void) {const char *s=getenv("QUEUE_BYTES");return s?strtoul(s,0,0):32u<<20;}
+/* CACHE_BYTES gives a small machine's metadata cache (fsd_cache_bytes: 1.75 MiB on the 112 MB VAIO); otherwise all of
+ * CONFIG_BLOCK_DEV_CACHE_SIZE. */
+size_t fsd_cache_bytes(void) {const char *s=getenv("CACHE_BYTES");return s?strtoul(s,0,0):(size_t)-1;}
 uint64_t fsd_now_ns(void) {return 1793750000000000000ULL;}
 extern void ext4_dmask_set(uint32_t);
 extern int oscar_error(void);
@@ -376,7 +381,8 @@ int main(int argc,char **argv){
         }
         long during=flushes-before;
         ok(oscar_sync());ok(oscar_read("/settings",0,back,sizeof back,&n));assert(n==sizeof back && !memcmp(back,data,sizeof data));
-        printf("reuse: %ld flushes in 16 replacements\n",during);assert(during==0);
+        /* With a smaller queue, it fills and commits now and then; a commit forced by each replacement would be 16. */
+        printf("reuse: %ld flushes in 16 replacements\n",during);assert(fsd_queue_bytes()>=32u<<20?during==0:during<=4);
     }else if(!strcmp(argv[2],"flight-verify")){
         unsigned char data[40000],back[40000];size_t n;
         for(unsigned round=0;round<12;round++){

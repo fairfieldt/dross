@@ -20,8 +20,12 @@ Measured under Windows XP on 2026-12-11:
   XP's own disk driver, so they don't show that DMA can't work, but a driver must start with programmed I/O and
   treat DMA as a separate, guarded step.
 - **Layout:** MBR partition 1 NTFS (Windows XP Professional SP2, `C:`, bootable) at LBA 63, 0x4A89182 sectors;
-  partition 2 an extended partition up to sector 0x950E4C0. The user's rule: the MBR and partition table are never
-  changed; Dross boots from files on `C:` beside XP.
+  partition 2 an extended partition up to sector 0x950E4C0, holding one logical NTFS volume, `D:` (partition 5 to
+  Dross; 40,007,729,152 bytes, empty but for `RECYCLER` and `System Volume Information` before Dross). The user's
+  rule: the MBR, the extended partition's tables and the partition types are never changed and `D:` is not
+  reformatted; GRUB's loader and menu are files on `C:` beside XP, and Dross's boot slots and data disk
+  (`D:\dross\boot.img`, `data.img`, from `vaio/xp.py resident`) are files XP made on `D:`, written only inside
+  their clusters (user/filedisk).
 - **No port replicator.** So the RTL8139's jack and the replicator's USB port are absent; the network is a USB
   Ethernet adapter with a hub (ASIX AX88179) in one of the two body USB ports, both on the left edge.
 - **Clock:** the RTC's battery is dead; the clock reads 2000-01-01 after power-up.
@@ -92,6 +96,48 @@ Measured under Windows XP on 2026-12-11:
   surface at the end of video memory (0x50f000). The window server drew 1280x600, its first frame 3.7 s after the
   kernel started, and the camera showed the desktop filling the panel edge to edge. The first try, which refused any
   running mode smaller than the table's, kept 800x600 (`radeond-desktop-1`).
+- **The EC's speed** (2026-12-12): in two desktop starts at f7e83c0ea757 one EC transaction missed the shared EC
+  driver's 50 ms limit (SPIC._STA during namespace initialization, which ended acpid's run, and BAT1._STA at 3.4 s).
+  The driver then refused every later transaction on the late answer's unread byte, so 209 battery and adapter reads
+  failed in 74 s and the lid and power button went too. With ff2c8567f37c (the unread byte read away, the status
+  looked at before the deadline, 500 ms a transaction as Linux allows) acpid logged the slow ones: reads of 0x96,
+  0xa4 and 0xa5 took 48.7, 52.4 and 31.8 ms during the start, none after, and nothing failed in the session. A
+  restarted acpid waited for `bios-usb`, which init sends once (`initctl restart acpid` at ff2c8: run 2 still waiting
+  after 20 s); since f4a773259 a later run that finds ACPI mode on goes on (at 42c9fa4e2: run 2 owned the EC, read
+  the battery and was ready 0.3 s after the restart). In that session's first minute line 9 was shut
+  once for 1013 ms on acpid's answer, during its start; 13.75 ms (usbd-14) the minute after. atad's "longest shut"
+  (5.8 s) is the gap between disk commands: it answers its last interrupt when it next waits, by design, and line 14
+  is edge-triggered and only its own.
+- **Dross resident on D:** (2026-12-12, build 42c9fa4e2ba9; logs in
+  `results/vaio-c1msx-resident-20261212/`). `vaio/xp.py resident` from XP laid out `D:\dross\boot.img` and
+  `data.img` (boot.img in 2 pieces on the disk, which filedisk serves) and made GRUB's default Dross from D:; after
+  `xp.py restart` Dross answered SSH with 38.6 s of uptime. From then on `cargo xtask install vaio` found the build in
+  the boot slot ("already the VAIO's boot image") and `cargo xtask run vaio` restarted it over SSH, ready 53 s after
+  the reboot, with no XP: GRUB's command line `restart=cycle dross-boot-slot=boot`, ali-watchdog left the M7101
+  stopped (not a trial), boot-update "nothing pending". The vitals at 60 s: 15 MiB free (21 at f7e83, which had no
+  filedisk for D:, boot-update, ali-watchdog or the bridge's driver), 76 threads, 34% busy, the CPU at 367 MHz.
+- **The Raspberry Pi bridge** (same run): a Pi Zero 2 W as a USB CDC-ECM gadget (1d6b:0104) in the AX88179's hub at
+  port 1.4. usbd-14 set it up in 45 ms on `ethernet2` beside the AX88179 on `ethernet`; the gadget said 12 Mb/s; netd
+  had DHCP 192.168.78.28/24 from the Pi 8.7 s after the kernel started, with its DNS. From the VAIO: the Pi 31 ms
+  (4/4), 1.1.1.1 70 ms through the Pi's Wi-Fi, example.com resolved and fetched with wget, the cable to pinkerton
+  26 ms at the same time; no bad or dropped frames in the driver's 5 s counts.
+- **The hardware cursor** (2026-12-12, port/vaio-radeon-accel's kit at f2b8f752f, merged a602bebaa; camera frames in
+  `results/vaio-radeon-accel-20261212/cursor-1*`): radeond's cursor shapes in ARGB at the end of video memory showed
+  the arrow at (200,100), the resize arrows cut off at the top-left corner (the hotspot clipping), the arrow at
+  (1000,500), the same arrow still there after radeond's restart and after its crash, and no pointer after the
+  release, in that order, with no black square or jumble (so the image is read in the right mode).
+- **The camera chip** (2026-12-12, port/vaio-camera's stage 1 kit; camera frames in
+  `results/vaio-c1msx-camera-20261212/camera-1*`): the MB86393 at 00:0a.0 (10cf:2011) answered in D0 on line 9, its
+  GPIO read 0xc8e7beba after the reset, and in 70 s on the shared line it raised none of the line's 205 wakes (all
+  other devices'), so a camera driver that answers line 9 doesn't steal or lose anyone's interrupt. Every check
+  passed. Capture is stages 2-4.
+- **Bluetooth** (2026-12-12, the installed desktop after XP with the machine's Bluetooth slider at ON;
+  `results/vaio-c1msx-resident-20261212/kmsg-bt-switch-on.log`): the module (044e:3001) is on **OHCI 00:0f.0 root
+  port 2**, beside the Memory Stick reader on port 1, as XP's registry also says (its root hub's parent is PCI device
+  15, function 0). Powered at the start, it enumerated 2.1 s after the kernel started: full speed, class e0/01/01,
+  interfaces e0/01/01 (HCI), e0/01/01 (SCO) and fe/01/00 (DFU, a CSR BlueCore's). usbd had no driver for it; 0.11 s
+  later acpid's SPIC start switched Bluetooth off (its default, `%bluetooth=on` to change), and usbd-0f saw the port
+  drop and removed the device. Driver work is port/vaio-bluetooth.
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
@@ -201,7 +247,8 @@ BARs are whatever the BIOS assigned and differ between siblings: read them from 
    Brightness is EC register 0x96, the battery EC 0xa0-0xb2.
 6. **Memory Stick reader** needs UFI over control/bulk and single LUN.
 7. **Camera.** The owner traced camera, SAA7114 and MB86393 over I2C and GPIO [S3] and no driver came of it. The
-   BIOS leaves the device with I/O and memory decoding off [S5].
+   BIOS leaves the device with I/O and memory decoding off [S5]. What the chip needs, from Sony's XP driver, and
+   Dross's driver for it (`user/mb86393`) are in `vaio/CAMERA.md`.
 8. **Suspend.** ACPI offers S3, S4 and S5 [S12]. S3 resume worked on Linux 2.6.10 apart from the Radeon re-POST
    [S8] and failed on FreeBSD [S15].
 
@@ -248,11 +295,11 @@ flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
 - INT 13h extensions, PXE on this model, and USB boot beyond Sony's floppy drive.
 - The battery's methods and the SPIC's resources as the DSDT's methods return them (the tables are in hand; this
   needs the AML run).
-- Which OHCI port the Bluetooth module is on. The Memory Stick reader (054c:0069) is on 00:0f.0, alone there. On
-  2026-12-12 (`vaio/bluetooth-power.conf`, `results/vaio-c1msx-unattended-20261212/bt-power-1*`) acpid switched
-  the module on through the SPIC ("SPIC ... at 0x1080 on line 11 (edge); Bluetooth on, as asked", then an SPIC
-  event 0x2f kind 0x05) only after both usbd had enumerated their ports, and neither showed a new device in the
-  20 s after: usbd's OHCI backend has no late enumeration yet (port/vaio-ecm adds it).
+- Whether the Bluetooth module, switched on through the SPIC after usbd has enumerated, arrives on 00:0f.0 port 2
+  (its port; above, "Bluetooth"). On 2026-12-12 (`vaio/bluetooth-power.conf`,
+  `results/vaio-c1msx-unattended-20261212/bt-power-1*`, and later the ecm-bridge kit with hot-plug) acpid logged
+  "SPIC ... at 0x1080 on line 11 (edge); Bluetooth on, as asked" after usbd had enumerated and no new device showed
+  in the frames read; the first run had no late enumeration, and the slider's position then is not known.
 - The TV tuner in the port replicator and the bundled wireless LAN card (this machine has neither).
 
 ## Sources

@@ -447,6 +447,15 @@ static int ext4_fs_init_inode_table(struct ext4_block_group_ref *bg_ref)
 
 	ext4_fsblk_t last_block = first_block + table_blocks - 1;
 
+	/* Dross: the port zeroes the table on the disk itself, outside the
+	 * journal, when it can. Through the journal, the table (2 MiB for 8192
+	 * inodes) goes into one transaction, twice: as journal blocks and then
+	 * home. */
+	int zeroed = ext4_port_zero_blocks(bg_ref->fs->bdev, first_block,
+					   table_blocks);
+	if (zeroed >= 0)
+		return zeroed;
+
 	/* Initialization of all itable blocks */
 	for (fblock = first_block; fblock <= last_block; ++fblock) {
 		struct ext4_block b;

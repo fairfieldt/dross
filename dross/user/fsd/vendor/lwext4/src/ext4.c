@@ -408,7 +408,9 @@ int ext4_mount(const char *dev_name, const char *mount_point,
 	ext4_block_set_lb_size(bd, bsize);
 	bc = &mp->bc;
 
-	r = ext4_bcache_init_dynamic(bc, CONFIG_BLOCK_DEV_CACHE_SIZE, bsize);
+	/* Dross: the port says how many blocks the cache keeps, from the
+	 * machine's memory, CONFIG_BLOCK_DEV_CACHE_SIZE at most. */
+	r = ext4_bcache_init_dynamic(bc, ext4_port_cache_blocks(bsize), bsize);
 	if (r != EOK) {
 		ext4_block_fini(bd);
 		return r;

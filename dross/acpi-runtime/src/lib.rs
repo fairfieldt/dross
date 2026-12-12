@@ -282,6 +282,14 @@ impl Runtime {
     pub fn namespace_initialized(&self) -> bool {
         self.initialized
     }
+    /// Whether the machine is in ACPI mode (PM1 control's SCI_EN), read and
+    /// nothing changed.
+    pub fn acpi_mode_on(&self) -> Result<bool> {
+        if !self.loaded {
+            return Err(INVALID_ARGUMENT);
+        }
+        Ok(unsafe { dross_acpi_sci_enabled() })
+    }
     /// Ask the firmware for ACPI mode (the FADT's SMI command) unless SCI_EN is
     /// already set. Returns whether this call changed the mode. Call it after
     /// load_namespace, so the SCI's handler exists before the firmware can

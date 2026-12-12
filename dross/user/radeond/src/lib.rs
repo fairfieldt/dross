@@ -20,6 +20,10 @@ const VAIO: pll::Limits = pll::Limits {
 
 /// Register offsets in the MMIO BAR (BAR 2), their fields, and the PLL's indexes (radeon_reg.h).
 pub mod reg {
+    /// An index into the registers (or video memory, with bit 31) and the data there: how xf86-video-ati and Linux
+    /// switch the cursor on and off in CRTC_GEN_CNTL (radeon_cursor.c).
+    pub const MM_INDEX: usize = 0x00;
+    pub const MM_DATA: usize = 0x04;
     pub const CLOCK_CNTL_INDEX: usize = 0x08;
     pub const PLL_WR_EN: u8 = 1 << 7;
     /// In CLOCK_CNTL_INDEX's second byte: which PPLL_DIV_n the pixel clock uses.
@@ -34,6 +38,10 @@ pub mod reg {
     /// CRTC_PIX_WIDTH's value for 32 bits per pixel, xRGB.
     pub const CRTC_PIX_WIDTH_32BPP: u32 = 6 << 8;
     pub const CRTC_CUR_EN: u32 = 1 << 16;
+    pub const CRTC_CUR_MODE: u32 = 7 << 20;
+    /// CRTC_CUR_MODE's value for a 32-bit ARGB image, the only mode xf86-video-ati (`2 << 20`) and Linux
+    /// (RADEON_CRTC_CUR_MODE_24BPP) use on these chips: "The cursor bits are always 32bpp" (radeon_cursor.c).
+    pub const CRTC_CUR_MODE_ARGB: u32 = 2 << 20;
     pub const CRTC_EXT_DISP_EN: u32 = 1 << 24;
     pub const CRTC_EN: u32 = 1 << 25;
     pub const CRTC_DISP_REQ_EN_B: u32 = 1 << 26;
@@ -59,6 +67,13 @@ pub mod reg {
     pub const CRTC_OFFSET: usize = 0x224;
     pub const CRTC_OFFSET_CNTL: usize = 0x228;
     pub const CRTC_PITCH: usize = 0x22c;
+    /// The cursor image's offset in video memory; bit 31 holds the cursor's registers until it is written clear.
+    pub const CUR_OFFSET: usize = 0x260;
+    pub const CUR_LOCK: u32 = 1 << 31;
+    /// The image's top left corner on the screen, x << 16 | y.
+    pub const CUR_HORZ_VERT_POSN: usize = 0x264;
+    /// How far into the image it starts, x << 16 | y, for an image off the screen's left or top edge.
+    pub const CUR_HORZ_VERT_OFF: usize = 0x268;
     pub const FP_CRTC_H_TOTAL_DISP: usize = 0x250;
     pub const FP_CRTC_V_TOTAL_DISP: usize = 0x254;
     pub const FP_HORZ_VERT_ACTIVE: usize = 0x278;
@@ -262,6 +277,45 @@ pub fn stretched(horizontal: u32, vertical: u32) -> Option<(u32, u32)> {
         (((horizontal & HORZ_PANEL_SIZE) >> 16) * 8 + 8, ((vertical & VERT_PANEL_SIZE) >> 12) + 1))
 }
 
+/// The hardware cursor: a 64x64 image of 32-bit ARGB pixels in video memory, 256 bytes a line, which the CRTC shows
+/// over the picture with its top left corner at a place on the screen (radeon_cursor.c: CURSOR_WIDTH, CURSOR_HEIGHT,
+/// the stride of 256 in `radeon_crtc_set_cursor_position`, ARGB in `radeon_crtc_show_cursor`).
+pub mod cursor {
+    use super::reg::CUR_LOCK;
+
+    /// Pixels a side.
+    pub const SIDE: usize = 64;
+    /// Bytes a line.
+    pub const LINE: u32 = SIDE as u32 * 4;
+    /// Bytes an image.
+    pub const BYTES: u64 = LINE as u64 * SIDE as u64;
+
+    /// The cursor's three registers for the image at `offset` in video memory with its top left corner at (x, y).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Registers {
+        pub horz_vert_off: u32,
+        pub horz_vert_posn: u32,
+        /// Written last and without CUR_LOCK, so that the CRTC takes all three at once.
+        pub offset: u32,
+    }
+
+    /// Off the screen's left or top edge, the image starts that far in: CUR_HORZ_VERT_OFF says how far, the position
+    /// is 0, and CUR_OFFSET starts as many lines further in. Linux's `radeon_cursor_move_locked`, whose origin is the
+    /// distance off the edge (xf86-video-ati's `radeon_crtc_set_cursor_position` adds one to it); both write OFF and
+    /// POSN with CUR_LOCK and then CUR_OFFSET.
+    pub fn registers(offset: u32, x: i32, y: i32) -> Registers {
+        let most = SIDE as i32 - 1;
+        let (x_origin, y_origin) = ((-x).clamp(0, most) as u32, (-y).clamp(0, most) as u32);
+        // The position's fields: 14 bits of x, 12 of y (QEMU's ati-vga keeps those of CUR_HORZ_VERT_POSN).
+        let (x, y) = (x.clamp(0, 0x3fff) as u32, y.clamp(0, 0xfff) as u32);
+        Registers {
+            horz_vert_off: CUR_LOCK | x_origin << 16 | y_origin,
+            horz_vert_posn: CUR_LOCK | x << 16 | y,
+            offset: offset + y_origin * LINE,
+        }
+    }
+}
+
 /// Where the scanned-out surface sits in video memory, 32 bits a pixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Surface {
@@ -295,6 +349,16 @@ impl Surface {
     /// CRTC_PITCH: the pitch in 8-pixel units, in both of its fields as xf86-video-ati writes it.
     pub fn pitch_register(&self) -> u32 {
         (self.pitch / 8) | (self.pitch / 8) << 16
+    }
+
+    /// Where `shapes` cursor images go: just below the surface, on a page, leaving below them at least the surface's
+    /// size for the firmware's framebuffer (`place`).
+    pub fn cursors(&self, shapes: u32) -> Result<u64, Error> {
+        let offset = self.offset.checked_sub(shapes as u64 * cursor::BYTES).ok_or("no room for the cursor")? / 4096 * 4096;
+        if offset < self.bytes {
+            return Err("no room for the cursor beside a firmware framebuffer of the surface's size");
+        }
+        Ok(offset)
     }
 }
 
@@ -363,6 +427,33 @@ mod tests {
         assert_eq!(stretched(horizontal & !HORZ_STRETCH_ENABLE, vertical), None);
         assert_eq!(unscaled(horizontal, vertical | 0x7100_0000, &mode),
                    (HORZ_AUTO_RATIO_INC | 159 << 16, 0x7100_0000 | 599 << 12));
+    }
+
+    #[test]
+    fn the_cursor_moves_into_its_image_off_the_left_and_top() {
+        use reg::CUR_LOCK;
+        let image = 0x4f3000;
+        // On the screen: the position as it is, no origin, the image's own offset.
+        assert_eq!(cursor::registers(image, 640, 300), cursor::Registers {
+            horz_vert_off: CUR_LOCK, horz_vert_posn: CUR_LOCK | 640 << 16 | 300, offset: image });
+        // 5 off the left and 7 off the top: position 0, origin (5, 7), and the image from its eighth line.
+        assert_eq!(cursor::registers(image, -5, -7), cursor::Registers {
+            horz_vert_off: CUR_LOCK | 5 << 16 | 7, horz_vert_posn: CUR_LOCK, offset: image + 7 * 256 });
+        // Never more than the image's last line and column in.
+        assert_eq!(cursor::registers(image, -100, 10), cursor::Registers {
+            horz_vert_off: CUR_LOCK | 63 << 16, horz_vert_posn: CUR_LOCK | 10, offset: image });
+        assert_eq!(cursor::registers(image, 0, -64).offset, image + 63 * 256);
+    }
+
+    #[test]
+    fn cursor_images_sit_just_below_the_surface() {
+        // The VAIO: the surface at 0x50f000 of 8 MiB, seven 16 KiB images below it on a page.
+        let surface = Surface::place(8 << 20, 1280, 600).unwrap();
+        assert_eq!(surface.cursors(7), Ok(0x50f000 - 7 * 16384));
+        // A surface with no room under it for a firmware framebuffer of its size and the images is refused.
+        let tight = Surface { offset: 3_072_000 + 4096, pitch: 1280, bytes: 3_072_000 };
+        assert!(tight.cursors(1).is_err());
+        assert!(Surface { offset: 0, pitch: 1280, bytes: 4096 }.cursors(1).is_err());
     }
 
     #[test]

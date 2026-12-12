@@ -61,6 +61,27 @@ pub fn call2<I: Io>(io: &mut I, command: u8, argument: u8) -> Result<u8, Busy> {
     io.write(0, argument);
     Ok(io.read(0))
 }
+/// A command with two arguments; the answer.
+pub fn call3<I: Io>(io: &mut I, command: u8, argument: u8, value: u8) -> Result<u8, Busy> {
+    wait(io)?;
+    io.write(COMMAND, command);
+    wait(io)?;
+    io.write(0, argument);
+    wait(io)?;
+    io.write(0, value);
+    Ok(io.read(0))
+}
+/// The camera module's commands, which its driver (mb86393) sends through acpid's `camera` channel: its power
+/// (0x91, argument 1 on, 0 off), whether it is on (0x92, argument 0), a module register read (0x8f, the register) and
+/// written (0x90, the register and the value). Sony's XP driver and Linux's sonypi use these; nothing else is let
+/// through. Returns None for a command that isn't one of them.
+pub fn camera<I: Io>(io: &mut I, command: u8, argument: u8, value: u8) -> Option<Result<u8, Busy>> {
+    match (command, argument, value) {
+        (0x91, 0 | 1, 0) | (0x92, 0, 0) | (0x8f, 0..=0x10, 0) => Some(call2(io, command, argument)),
+        (0x90, 0..=0x10, _) => Some(call3(io, command, argument, value)),
+        _ => None,
+    }
+}
 /// After the window is set up: events on.
 pub fn enable<I: Io>(io: &mut I) -> Result<(), Busy> {
     call1(io, 0x82)?;
@@ -283,6 +304,23 @@ mod tests {
         let mut io = fake(0);
         io.answers.extend([0x5a]);
         assert_eq!(call2(&mut io, 0x8f, 0x10), Ok(0x5a));
+    }
+    #[test]
+    fn camera_commands_are_sonypis_and_only_those() {
+        let mut io = fake(0);
+        io.answers.extend([0, 1, 0x02, 0]);
+        assert_eq!(camera(&mut io, 0x91, 1, 0), Some(Ok(0)));
+        assert_eq!(camera(&mut io, 0x92, 0, 0), Some(Ok(1)));
+        assert_eq!(camera(&mut io, 0x8f, 7, 0), Some(Ok(0x02)));
+        assert_eq!(camera(&mut io, 0x90, 0x10, 0x5a), Some(Ok(0)));
+        assert_eq!(io.writes, [(4, 0x91), (0, 1), (4, 0x92), (0, 0), (4, 0x8f), (0, 7), (4, 0x90), (0, 0x10), (0, 0x5a)]);
+        let mut io = fake(0);
+        assert_eq!(camera(&mut io, 0x96, 1, 0), None, "Bluetooth's power is not the camera's");
+        assert_eq!(camera(&mut io, 0x91, 2, 0), None);
+        assert_eq!(camera(&mut io, 0x8f, 0x11, 0), None);
+        assert_eq!(camera(&mut io, 0x90, 0x20, 1), None);
+        assert_eq!(camera(&mut io, 0x8f, 7, 1), None, "a read has no value");
+        assert!(io.writes.is_empty());
     }
     #[test]
     fn events_decode_by_kind_then_code() {

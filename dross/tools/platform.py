@@ -396,6 +396,9 @@ def dry_run(name, command, seconds=43200):
     if t['install'] == 'vaio-xp' and command == 'install':
         install_vaio(name, last_build(name), dry=True)
         return
+    if t['install'] == 'vaio-dross' and command == 'install':
+        install_vaio_dross(name, last_build(name), dry=True)
+        return
     if t['install'] not in ('indite-grub', 'deck-sd'):
         raise SystemExit(f'{name}: --dry-run is for the targets that install an image (indite, deck, and install vaio)')
     sys.path.insert(0, str(STABILITY))
@@ -466,6 +469,9 @@ def install(name):
     if t['install'] == 'vaio-xp':
         install_vaio(name, built)
         return
+    if t['install'] == 'vaio-dross':
+        install_vaio_dross(name, built)
+        return
     raise SystemExit(f'{name}: install method {t["install"]!r} is not implemented')
 
 
@@ -507,9 +513,11 @@ def vaio_answers(session):
         return False
 
 
-def xp_answers(timeout=3):
+def xp_answers(timeout=3, refused=True):
     """Whether Windows XP is up on the cable: its TCP stack answers on telnet's port, with the service started (a
-    connection) or not (refused). Dross answers on SSH's port at the same address, never on telnet's."""
+    connection) or not (refused). Dross answers on SSH's port at the same address, never on telnet's. `refused=False`:
+    only a connection counts, as XP's stack refuses telnet's port through a long shutdown too (2026-12-12: 75 s of
+    "Windows is shutting down" after a USB device XP has no driver for was plugged in, while the run waited)."""
     import socket
     sys.path.insert(0, str(VAIO))
     import xp
@@ -517,7 +525,7 @@ def xp_answers(timeout=3):
         with socket.create_connection((xp.HOST, 23), timeout=timeout):
             return True
     except ConnectionRefusedError:
-        return True
+        return refused
     except OSError:
         return False
 
@@ -581,6 +589,15 @@ def run_vaio(name, built, seconds):
     say(f'{name}: one run of {built["source"][:12]} in GRUB\'s menu, and XP restarting for it ({out})')
     conn = xp.connect(xp.HOST)
     try:
+        # GRUB's run loads C:\\dross\\kernel and bundle: refuse if they aren't the installed build's (a kit or an
+        # older xp.py's `boot` may have put others there).
+        artifacts = built['image']['artifacts']
+        for remote, file in ((xp.FILES['kernel'], 'kernel'), (xp.FILES['bundle'], 'desktop.bundle')):
+            want = artifacts.get(file, {}).get('bytes')
+            got = xp.size(conn, remote)
+            if want is not None and got != want:
+                raise SystemExit(f'{name}: {remote} has {got} bytes, not the {want} of {built["source"][:12]}\'s '
+                                 f'{file}: something else was put there since the install. Run: cargo xtask install {name}')
         adapter = xp.adapter_mac(conn.run('ipconfig /all')[0])
         session['adapter'] = adapter
         started = xp.start(conn, None, None, watchdog_minutes=0)
@@ -598,7 +615,7 @@ def run_vaio(name, built, seconds):
             if dhcp.error:
                 raise SystemExit(f'{name}: cannot answer DHCP on {cable_dhcp.INTERFACE} ({dhcp.error}); Dross has no '
                                  f'address. End it with: cargo xtask stop {name}')
-            if xp_answers():
+            if xp_answers(refused=False):
                 save(out/'result.json', {'phase': 'finished', 'error': 'XP came back instead', 'dhcp': lines})
                 (STATE/name/'session.json').unlink(missing_ok=True)
                 raise SystemExit(f'{name}: XP answers on the cable again and Dross never did: GRUB did not take the run, '
@@ -651,6 +668,402 @@ def stop_vaio(name, session):
         say(f'{name}: stopped; XP is back on the cable {away:.0f} s after the reboot')
     else:
         raise SystemExit(f'{name}: {error}. The session is recorded as ended.')
+
+
+# ---- the Sony VAIO with Dross at home on D: (vaio/xp.py resident) -------------------------------------------
+# Dross is the machine's own system: XP's boot menu starts GRUB, which starts the image boot-slots chose from
+# D:\\dross\\boot.img, and Dross answers SSH on the cable at its fixed address (vaio.toml). `install` stages the
+# build's boot.bin over SSH and boot-update installs it as a trial (desktop/tools/ship_boot.py); `run` restarts the
+# machine into it and is ready once the trial has booted OK and boot-update has confirmed it. A trial that never boots
+# OK is restarted by the chipset's watchdog and GRUB starts the previous image, which boot-update puts back: `run` says
+# so, with the trial's kernel log. `stop` restarts into the installed build. boot-update reports the slots at every
+# start (.dross-boot/slots); `install`, `run` and `stop` read that, never what's on C:. XP is needed only for the
+# one-time `xp.py resident` and for kits (vaio/xp.py boot, which go to C:\\dross\\kit.kernel and kit.bundle and never touch D:).
+
+VAIO_ADDRESS = '192.168.77.2'
+# What `install` takes from the build: the image for the slots, and GRUB's loader for `xp.py resident`'s first time.
+VAIO_DROSS_FILES = ('boot.bin', 'g2ldr', 'g2ldr.mbr')
+# boot-update's wait for booted OK (BOOTED_WAIT_SECONDS), and a minute for the report after it.
+VAIO_CONFIRM_LIMIT = 210
+# GRUB arms the watchdog for a trial's start (xp.TRIAL_WATCHDOG_SECONDS), then the machine's restart and the previous
+# image's start.
+VAIO_TRIAL_LIMIT = 300 + VAIO_START_LIMIT
+
+
+def vaio_staging():
+    sys.path.insert(0, str(DROSS/'desktop/tools'))
+    import ship_boot
+    return ship_boot.staging('vaio')
+
+
+def vaio_keys(name):
+    """The client keys that may reach the VAIO's Dross, newest first: each install keeps its build's (the image
+    authorizes its builder tree's key), and the running build may be an older one's."""
+    return sorted((STATE/name/'keys').glob('*.key'), key=lambda path: path.stat().st_mtime, reverse=True)
+
+
+def keep_vaio_key(name, data):
+    import hashlib
+    keys = STATE/name/'keys'
+    keys.mkdir(parents=True, exist_ok=True)
+    path = keys/(hashlib.sha256(data).hexdigest()[:16]+'.key')
+    if not path.exists():
+        path.write_bytes(data)
+        path.chmod(0o600)
+    os.utime(path)
+    return path
+
+
+def dross_ssh(name, *command, timeout=10):
+    """ssh to the VAIO's Dross as root, offering every kept key."""
+    return ['ssh', *[option for key in vaio_keys(name) for option in ('-i', str(key))], '-o', 'IdentitiesOnly=yes',
+            '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={timeout}', '-o', 'StrictHostKeyChecking=no', '-o',
+            'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR', f'root@{VAIO_ADDRESS}', *command]
+
+
+def dross_command(name, command, timeout=60):
+    """(exit status, output) of a shell line on the VAIO's Dross, or None if it doesn't answer on SSH."""
+    try:
+        result = subprocess.run(dross_ssh(name, command), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    return None if result.returncode == 255 else (result.returncode, result.stdout)
+
+
+def parse_slots(text):
+    """boot-update's report (boot_slots::update::report) as {'slot', 'boot', 'previous', 'trial', 'rollback'}: each
+    image (bytes, sha256) or None, the trial's id or None."""
+    lines = dict(line.split(' ', 1) for line in text.strip().splitlines() if ' ' in line)
+    if not {'slot', 'boot', 'previous', 'trial', 'rollback'} <= set(lines):
+        raise ValueError(f'not a slots report: {text!r}')
+
+    def image(value):
+        if value == 'none':
+            return None
+        size, sha = value.split()
+        return int(size), sha
+    return {'slot': lines['slot'], 'boot': image(lines['boot']), 'previous': image(lines['previous']),
+            'trial': None if lines['trial'] == 'none' else lines['trial'], 'rollback': lines['rollback'] == 'yes'}
+
+
+def vaio_state(name):
+    """{'uptime': seconds, 'slots': parse_slots or None, 'result': boot-update's last line} from the running Dross, or
+    None if it doesn't answer."""
+    staging = vaio_staging()
+    answer = dross_command(name, f'cut -d" " -f1 /proc/uptime; echo --; cat {staging}/.dross-boot/slots 2>/dev/null; '
+                                 f'echo --; cat {staging}/.dross-boot/update/result 2>/dev/null; true')
+    if answer is None or answer[0] != 0:
+        return None
+    uptime, slots, result = (answer[1].split('--\n') + ['', ''])[:3]
+    try:
+        report = parse_slots(slots) if slots.strip() else None
+    except ValueError:
+        report = None
+    return {'uptime': float(uptime.strip() or 0), 'slots': report, 'result': result.strip()}
+
+
+def next_image(slots):
+    """The SHA-256 of what the next start loads: previous.bin under the rollback marker, boot.bin otherwise (a trial
+    still marked is that one start of boot.bin)."""
+    image = slots['previous'] if slots['rollback'] else slots['boot']
+    return image and image[1]
+
+
+def vaio_port(port, timeout=3):
+    """`open`, `refused` (a TCP stack is up at the VAIO's address, nothing listens) or `silent` (nothing answers)."""
+    import socket
+    try:
+        with socket.create_connection((VAIO_ADDRESS, port), timeout=timeout):
+            return 'open'
+    except ConnectionRefusedError:
+        return 'refused'
+    except OSError:
+        return 'silent'
+
+
+def xp_telnet_answers(timeout=3):
+    """Whether XP is up with its telnet service (started at every boot since `xp.py setup`). As with
+    xp_answers(refused=False), a refused connection doesn't count: Dross's network refuses telnet's port too."""
+    return vaio_port(23, timeout) == 'open'
+
+
+def vaio_unreachable(name, files=None):
+    """What to say when the VAIO's Dross doesn't answer on SSH: by what does answer there."""
+    if vaio_port(22) == 'open':
+        return (f'{name}: Dross answers on SSH at {VAIO_ADDRESS} but takes none of the keys kept in {STATE/name/"keys"} '
+                '(each install keeps its build\'s), or the command failed there.')
+    if xp_telnet_answers():
+        where = f' (this build\'s are in {files})' if files else ''
+        return (f'{name}: Dross does not answer on SSH at {VAIO_ADDRESS}, and XP is up on the cable. If D: has never been '
+                f'set up for Dross, once: python3 vaio/xp.py resident BOOT_BIN G2LDR G2LDR_MBR with the build\'s boot.bin, '
+                f'g2ldr and g2ldr.mbr{where}, then python3 vaio/xp.py restart. If it has been: python3 vaio/xp.py restart '
+                'starts GRUB\'s default, Dross from D:. Kits still go through XP: python3 vaio/xp.py boot KERNEL BUNDLE.')
+    if vaio_port(23) == 'refused':
+        return (f'{name}: something at {VAIO_ADDRESS} refuses both SSH and telnet: Dross still starting (its SSH server '
+                'comes last), or XP without its telnet service (python3 vaio/xp.py setup starts it at every boot).')
+    return (f'{name}: neither Dross (SSH) nor XP (telnet) answers at {VAIO_ADDRESS}: see the machine. It may be off, '
+            'in a menu, or stopped in the BIOS at "0211: Keyboard error" waiting for F1 (a warm restart after USB does '
+            'that), or the USB Ethernet adapter may need replugging.')
+
+
+def install_vaio_dross(name, built, dry=False):
+    """The build's boot.bin into the VAIO's boot slots as a trial, over SSH to the running Dross (ship_boot, SHA-256
+    checked there and by boot-update). `dry`: the build's files fetched and checked, the slots read, nothing sent."""
+    artifacts = built['image']['artifacts']
+    missing = [f for f in VAIO_DROSS_FILES if f not in artifacts]
+    if missing:
+        raise SystemExit(f'{name}: the build of {built["source"][:12]} has no {" or ".join(missing)}: it is from before '
+                         f'Dross lived on D:. Build again: cargo xtask build {name}. Nothing on the VAIO was changed.')
+    if active_session(name):
+        raise SystemExit(f'{name} is running a session; cargo xtask stop {name} first')
+    out = STATE/name/'installs'/stamp()
+    out.mkdir(parents=True)
+    host, directory = built['directory'].split(':', 1)
+    sys.path.insert(0, str(DROSS/'tools'))
+    import pinned
+    for file in VAIO_DROSS_FILES:
+        source = f'{directory}/{file}' if local(host) else f'{host}:{directory}/{file}'
+        run(['cp' if local(host) else 'scp', *([] if local(host) else ['-q']), source, out/file])
+        if pinned.file_sha256(out/file) != artifacts[file]['sha256']:
+            raise SystemExit(f'{name}: {file} from {host} is not what the build recorded; nothing was installed')
+    key = keep_vaio_key(name, Path(directory, 'ssh-client').read_bytes() if local(host) else
+                        subprocess.check_output(['ssh', host, f'cat {shlex.quote(directory)}/ssh-client']))
+    sha = artifacts['boot.bin']['sha256']
+    if dry:
+        say(f'{name}: build {built["source"][:12]}: {", ".join(VAIO_DROSS_FILES)} fetched to {out} and checked against '
+            'its record')
+        say(f'{name}: would read the slots from the running Dross at {VAIO_ADDRESS}, then send boot.bin '
+            f'({artifacts["boot.bin"]["bytes"] >> 20} MiB, {sha[:12]}) there over SSH as a trial '
+            '(desktop/tools/ship_boot.py), which boot-update installs')
+        return
+    state = vaio_state(name)
+    if state is None:
+        raise SystemExit(vaio_unreachable(name, out))
+    slots = state['slots']
+    if slots is None:
+        raise SystemExit(f'{name}: Dross answers but has no slots report ({vaio_staging()}/.dross-boot/slots): it is not '
+                         f'running from D:\'s boot slots. Is this a kit? Restart it into GRUB\'s default, or set D: up '
+                         f'once from XP (python3 vaio/xp.py resident ...). Nothing was installed.')
+    if slots['slot'] == 'trial' and slots['trial']:
+        raise SystemExit(f'{name}: the running start is a trial boot-update has not confirmed ({state["result"]}); a new '
+                         f'image now would be confirmed without its own booted OK. Restart it (cargo xtask stop {name}) '
+                         'and install then. Nothing was installed.')
+    record = {'source': built['source'], 'out': str(out), 'installed_utc': stamp(), 'method': 'vaio-dross',
+              'boot_sha256': sha, 'ssh_key': str(key)}
+    if slots['boot'] and slots['boot'][1] == sha and not slots['rollback']:
+        say(f'{name}: {built["source"][:12]} is already the VAIO\'s boot image')
+        save(STATE/name/'installed.json', dict(record, trial=slots['trial']))
+        return
+    sys.path.insert(0, str(DROSS/'desktop/tools'))
+    import ship_boot
+    say(f'{name}: sending {built["source"][:12]}\'s boot.bin ({artifacts["boot.bin"]["bytes"] >> 20} MiB) to the '
+        f'running Dross as a trial ({out})')
+    started = time.monotonic()
+    try:
+        result = ship_boot.ship_boot(f'root@{VAIO_ADDRESS}', 'vaio', out/'boot.bin', trial=True, restart=True,
+                                     restart_after=False, key=vaio_keys(name), stream=True, result_wait=600,
+                                     log=lambda line: say(f'{name}: {line}'))
+    except Exception as error:
+        raise SystemExit(f'{name}: install failed: {error}. The VAIO still boots what it did.')
+    (out/'boot-update-result').write_text(result+'\n')
+    state = vaio_state(name)
+    slots = state and state['slots']
+    if not result.startswith(f'installed {sha} trial') or not slots or slots['boot'][1] != sha or not slots['trial']:
+        raise SystemExit(f'{name}: boot-update did not report this trial: {result!r}, slots {slots}')
+    save(STATE/name/'installed.json', dict(record, trial=slots['trial']))
+    say(f'{name}: installed {built["source"][:12]} as trial {slots["trial"][:12]}…-{slots["trial"].rsplit("-", 1)[-1]} in '
+        f'{time.monotonic() - started:.0f} s; the next start tries it once. Start it with: cargo xtask run {name}')
+
+
+def vaio_new_start(name, before, limit, message, every=5, since=None):
+    """Waits for Dross to answer from a new start, with boot-update's report written: SSH gone and back, or an uptime
+    smaller than BEFORE's or than the seconds since SINCE (time.monotonic() before the restart was asked for, or this
+    call; the session BEFORE was read from has been up longer than that, and a start after it less). Returns that state
+    and the seconds it took; SystemExit with MESSAGE after LIMIT seconds, or if XP answers instead."""
+    started, gone = time.monotonic(), False
+    since = started if since is None else since
+    while True:
+        time.sleep(every)
+        state = vaio_state(name)
+        gone = gone or state is None
+        if state is not None and state['slots'] is not None and (
+                gone or state['uptime'] < before['uptime'] or state['uptime'] < time.monotonic()-since):
+            return state, time.monotonic()-started
+        if state is None and xp_telnet_answers(timeout=1):
+            raise SystemExit(f'{name}: XP answers on the cable, not Dross: GRUB started XP. '+vaio_unreachable(name))
+        if time.monotonic()-started > limit:
+            raise SystemExit(f'{name}: {message} {vaio_unreachable(name)}')
+
+
+def forget_report(name):
+    """Removes boot-update's report of this start, so that the next start's is the one read."""
+    dross_command(name, f'rm -f {vaio_staging()}/.dross-boot/slots && sync')
+
+
+def vaio_restart(name, out, before):
+    """Sends a shell's reboot over SSH (restart=cycle: off, the clock's alarm, on), then waits for Dross to answer
+    again from a new start with boot-update's report written (vaio_new_start): returns that state and the seconds since
+    the reboot was sent (the SSH session that sent it may not end before the machine is off). Raises SystemExit if XP
+    answers instead or nothing does within the limit."""
+    forget_report(name)
+    command = dross_ssh(name, 'reboot')
+    sent = time.monotonic()
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        said = result.stdout+result.stderr+f'exit {result.returncode}'
+    except subprocess.TimeoutExpired:
+        said = 'no end in 30 s (the machine switches off before Dropbear closes the connection)'
+    (out/'end-request.log').write_text(shlex.join(command)+'\n'+said+'\n')
+    limit = VAIO_TRIAL_LIMIT+VAIO_CONFIRM_LIMIT
+    state, _ = vaio_new_start(name, before, limit, f'Dross is not back {limit // 60} minutes after the reboot.',
+                              since=sent)
+    return state, time.monotonic()-sent
+
+
+def vaio_logs(name, out):
+    """The last two starts' kernel logs (logd's, on the data disk) and boot-update's files, into OUT."""
+    staging = vaio_staging()
+    for remote, local_name in ((f'{staging}/log/kernel.log', 'kernel.log'), (f'{staging}/log/kernel.1.log', 'kernel.1.log'),
+                               (f'{staging}/.dross-boot/slots', 'slots'),
+                               (f'{staging}/.dross-boot/update/result', 'boot-update-result')):
+        answer = dross_command(name, f'cat {remote}', timeout=120)
+        if answer is not None and answer[0] == 0:
+            (out/local_name).write_text(answer[1])
+
+
+def run_vaio_dross(name, built, seconds):
+    """Restarts the VAIO into the installed build and returns once it has booted OK and boot-update has confirmed it
+    (a trial) or reports it as the boot image. Refuses unless the next start loads the installed build. SECONDS is
+    recorded only."""
+    installed = installed_record(name)
+    if not installed or installed.get('source') != built['source'] or installed.get('method') != 'vaio-dross':
+        raise SystemExit(f'{name}: the last build ({built["source"][:12]}) is not installed; run: cargo xtask install {name}')
+    out = session_dir(name)/stamp()
+    out.mkdir(parents=True)
+    before = vaio_state(name)
+    if before is None:
+        raise SystemExit(vaio_unreachable(name, installed.get('out')))
+    slots = before['slots']
+    want = installed['boot_sha256']
+    if slots is None or next_image(slots) != want:
+        found = 'no slots report (a kit, or not from D:)' if slots is None else f'{(next_image(slots) or "nothing")[:12]}'
+        raise SystemExit(f'{name}: the next start would load {found}, not the installed {built["source"][:12]} '
+                         f'(boot.bin {want[:12]}): something else was installed since. Run: cargo xtask install {name}')
+    session = {'out': str(out), 'source': built['source'], 'started_utc': stamp(), 'seconds': seconds,
+               'run': 'vaio-dross', 'address': VAIO_ADDRESS, 'boot_sha256': want, 'trial': slots['trial']}
+    save(STATE/name/'session.json', session)
+    say(f'{name}: restarting the VAIO into {built["source"][:12]}'+(' (its trial start)' if slots['trial'] else '')+f' ({out})')
+    state, seconds_to_ssh = vaio_restart(name, out, before)
+    started = time.monotonic()
+    while state['slots']['slot'] == 'trial' and state['slots']['trial'] and 'not confirmed' not in state['result']:
+        if time.monotonic()-started > VAIO_CONFIRM_LIMIT:
+            break
+        time.sleep(5)
+        state = vaio_state(name) or state
+    slots = state['slots']
+    save(out/'slots.json', slots)
+    ok = slots['slot'] in ('trial', 'boot') and not slots['trial'] and slots['boot'] and slots['boot'][1] == want
+    if not ok and slots['slot'] == 'trial':
+        # Init never reported booted OK: GRUB's watchdog restarts the machine, and GRUB starts the previous image.
+        say(f'{name}: the trial never booted OK ({state["result"]}); waiting for the watchdog\'s restart into the '
+            'previous image')
+        vaio_logs(name, out)
+        state, _ = vaio_restart_by_watchdog(name, out, state)
+        slots = state['slots']
+    if not ok:
+        vaio_logs(name, out)
+        save(out/'result.json', {'phase': 'finished', 'error': 'trial failed', 'slots': slots, 'result': state['result'],
+                                 'finished_utc': stamp()})
+        (STATE/name/'session.json').unlink(missing_ok=True)
+        raise SystemExit(f'{name}: {built["source"][:12]} did not boot OK: the VAIO is back on its {slots["slot"]} image '
+                         f'({(next_image(slots) or "none")[:12]}). boot-update: {state["result"]}. Logs, the failed '
+                         f'start\'s kernel log among them (kernel.1.log): {out}')
+    session['ready_seconds'] = round(seconds_to_ssh + time.monotonic()-started)
+    save(STATE/name/'session.json', session)
+    say(f'{name}: ready, running {built["source"][:12]} ({state["result"] or "the boot image"}), '
+        f'{session["ready_seconds"]} s after the reboot. ssh: {shlex.join(dross_ssh(name))}. End it with: '
+        f'cargo xtask stop {name}')
+
+
+def vaio_restart_by_watchdog(name, out, before):
+    """Waits for the machine to start again by itself (the watchdog GRUB armed for the trial) and Dross to answer."""
+    forget_report(name)
+    return vaio_new_start(name, before, VAIO_TRIAL_LIMIT, 'the trial never booted OK and the machine has not come back '
+                          f'on the previous image (logs: {out}).', every=10)
+
+
+def stop_vaio_dross(name, session):
+    """A shell's reboot over SSH, then waits for Dross to come back from the installed build (boot-update's report)."""
+    out = Path(session['out'])
+    before = vaio_state(name)
+    if before is None:
+        save(out/'result.json', {'phase': 'finished', 'reboot_sent': False, 'error': 'Dross did not answer on SSH',
+                                 'finished_utc': stamp()})
+        (STATE/name/'session.json').unlink(missing_ok=True)
+        raise SystemExit(vaio_unreachable(name)+' The session is recorded as ended.')
+    say(f'{name}: reboot sent over SSH; waiting for Dross from the installed build')
+    try:
+        state, away = vaio_restart(name, out, before)
+        error = None
+    except SystemExit as stopped:
+        state, away, error = None, None, str(stopped)
+    slots = state and state['slots']
+    if slots and (slots['slot'] == 'previous' or not slots['boot'] or slots['boot'][1] != session['boot_sha256']):
+        error = (f'the VAIO came back on its {slots["slot"]} image, {(slots["boot"] or (0, "none"))[1][:12]}, not the '
+                 f'installed {session["boot_sha256"][:12]}')
+    save(out/'result.json', {'phase': 'finished', 'reboot_sent': True, 'dross_answered': state is not None,
+                             'slots': slots, 'away_seconds': away and round(away), 'error': error,
+                             'finished_utc': stamp()})
+    (STATE/name/'session.json').unlink(missing_ok=True)
+    if error:
+        raise SystemExit(f'{name}: {error}. The session is recorded as ended.')
+    say(f'{name}: stopped; Dross is back from the installed build ({slots["slot"]} image) {away:.0f} s after the reboot')
+
+
+def vaio_to_xp(name):
+    """Restarts the VAIO from its Dross into Windows XP once, for a kit (vaio/xp.py boot) or anything else XP does:
+    boot-update marks the slots for it (boot-slots' other_once), GRUB's next start is XP's entry, and every start
+    after that GRUB's default again (`xp.py restart` from XP, or a kit's run, comes back). Returns once XP answers."""
+    if active_session(name):
+        raise SystemExit(f'{name} is running a session; cargo xtask stop {name} first')
+    state = vaio_state(name)
+    if state is None:
+        raise SystemExit(vaio_unreachable(name))
+    slots = state['slots']
+    if slots is None:
+        raise SystemExit(f'{name}: Dross answers but is not running from D:\'s boot slots (a kit?); choose XP in GRUB\'s '
+                         'menu at the machine')
+    if slots['slot'] == 'trial' and slots['trial']:
+        raise SystemExit(f'{name}: the running start is a trial boot-update has not confirmed; restarting boot-update '
+                         'now would confirm it without its own booted OK. Wait for it to settle.')
+    update = f'{vaio_staging()}/.dross-boot/update'
+    answer = dross_command(name, f'mkdir -p {update} && rm -f {update}/result && echo xp > {update}/other-once && sync '
+                                 '&& initctl restart boot-update')
+    if answer is None or answer[0] != 0:
+        raise SystemExit(f'{name}: could not ask boot-update for XP once: {answer}')
+    started, result = time.monotonic(), ''
+    while not result.startswith(('other once', 'failed other once')):
+        if time.monotonic()-started > 120:
+            raise SystemExit(f'{name}: boot-update did not mark the slots for XP within 2 minutes ({result!r})')
+        time.sleep(3)
+        answer = dross_command(name, f'cat {update}/result 2>/dev/null; true')
+        result = answer[1].strip() if answer else ''
+    if not result.startswith('other once'):
+        raise SystemExit(f'{name}: boot-update: {result}')
+    say(f'{name}: boot-update: {result}; restarting')
+    # Timed from the reboot sent: its SSH session may not end before the machine is off.
+    started = time.monotonic()
+    try:
+        subprocess.run(dross_ssh(name, 'reboot'), stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        pass
+    while not xp_telnet_answers():
+        if time.monotonic()-started > VAIO_BACK_LIMIT:
+            raise SystemExit(f'{name}: XP does not answer {VAIO_BACK_LIMIT // 60} minutes after the restart. '
+                             + vaio_unreachable(name))
+        time.sleep(5)
+    say(f'{name}: XP answers on the cable, {time.monotonic()-started:.0f} s after the restart')
 
 
 def session_ssh(name):
@@ -821,7 +1234,7 @@ def active_session(name):
     session = json.loads(path.read_text())
     if session.get('run') == 'vm':
         return session if vm().alive(session) else None
-    if session.get('run') == 'vaio-xp':
+    if session.get('run') in ('vaio-xp', 'vaio-dross'):
         # Nothing reports from the VAIO: the session is what `run` started and `stop` hasn't ended.
         return session
     out = Path(session['out'])
@@ -871,6 +1284,8 @@ def run_target(name, seconds):
         return run_vm(name, t, built, seconds)
     if t['run'] == 'vaio-xp':
         return run_vaio(name, built, seconds)
+    if t['run'] == 'vaio-dross':
+        return run_vaio_dross(name, built, seconds)
     if t['run'] not in SESSION_FILES:
         raise SystemExit(f'{name}: run method {t["run"]!r} is not implemented')
     out = session_dir(name)/stamp()
@@ -953,6 +1368,9 @@ def stop(name):
     if session.get('run') == 'vaio-xp':
         stop_vaio(name, session)
         return
+    if session.get('run') == 'vaio-dross':
+        stop_vaio_dross(name, session)
+        return
     if session.get('run') == 'vm':
         state = vm().stop(name, session, say)
         say(f'{name}: stopped ({state.get("status")}; clean end through powerd: {state.get("clean_end")}; '
@@ -994,6 +1412,9 @@ def status(names):
                        f'starting {session["source"][:12]} since {session["started_utc"]}')
             if ready is not None:
                 running += f'\nssh: {shlex.join(vaio_ssh(session))}'
+        elif session and session.get('run') == 'vaio-dross':
+            running = f'running {session["source"][:12]} since {session["started_utc"]}'
+            running += f'\nssh: {shlex.join(dross_ssh(name))}'
         elif session:
             ready, _ = session_files(session)
             running = ('running ' if ready.exists() else 'starting ')+session['source'][:12]

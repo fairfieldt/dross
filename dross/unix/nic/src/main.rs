@@ -11,7 +11,7 @@ fn main(bootstrap: Handle) -> i32 {
     let channel = b.handle("ethernet").expect("Ethernet channel");
     // `index`: which e1000, for a machine with more than one link.
     let index = b.value_u64("index").unwrap_or(0);
-    let mut nic = e1000::Nic::new(Pci::new(b.handle("pci").expect("PCI")), index);
+    let mut nic = e1000::Nic::new(Pci::new(b.handle("pci").expect("PCI")), index, b.handle("resource/dma-physical"));
     let mut link = nic.link();
     sys::channel_write(
         channel,

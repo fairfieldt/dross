@@ -5,6 +5,7 @@ mod storage_sense;
 pub mod topology;
 pub mod ecm;
 pub mod ecm_pm;
+pub mod nic;
 pub mod ep0;
 pub mod hid_pm;
 pub mod ohci_hw;

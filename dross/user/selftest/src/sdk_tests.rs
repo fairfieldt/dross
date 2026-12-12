@@ -16,7 +16,7 @@ pub fn exhaustion() -> i32 {
     queued.try_push_handle(memory.into_untyped()).unwrap();
     sender.try_send(queued).unwrap();
     let mut storage: Vec<Message> = Vec::new();
-    storage.try_reserve_exact(512).unwrap();
+    storage.try_reserve_exact(4096).unwrap();
     let mut exhausted = false;
     for _ in 0..512 {
         match Message::try_from_bytes(&maximum) {
@@ -28,10 +28,23 @@ pub fn exhaustion() -> i32 {
             Err(error) => panic!("SDK storage: {error:?}"),
         }
     }
+    // Then smaller ones, until not even a short message's room (sys::FIRST_READ_BYTES) is left.
+    let mut size = MSG_BYTES / 2;
+    while exhausted && size >= 16 {
+        while storage.len() < storage.capacity() {
+            match Message::try_from_bytes(&maximum[..size]) {
+                Ok(message) => storage.push(message),
+                Err(Error::NoMemory) => break,
+                Err(error) => panic!("SDK storage: {error:?}"),
+            }
+        }
+        size /= 2;
+    }
+    let room = storage.len() < storage.capacity();
     let result = peer.receive(Deadline::IMMEDIATE);
     // Return heap space before assertions or formatting can need it.
     drop(storage);
-    assert!(exhausted);
+    assert!(exhausted && room);
     assert_eq!(result.unwrap_err(), Error::NoMemory);
     let mut queued = peer.receive(Deadline::IMMEDIATE).unwrap();
     assert_eq!(queued.bytes(), b"still queued");
