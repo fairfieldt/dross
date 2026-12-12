@@ -28,6 +28,7 @@ from this machine, fetched there by a small VBScript; the server listens only wh
   xp.py run COMMAND...        (one cmd.exe command line, for looking around)
   xp.py fetch REMOTE LOCAL    (a file from the VAIO, byte for byte)
   xp.py acpi DIRECTORY        (the machine's ACPI tables as XP keeps them, from its registry)
+  xp.py probe DIRECTORY       (state a restart could carry into the BIOS, read by DrossProbe; nothing restarts)
 """
 import argparse
 import http.server
@@ -77,6 +78,12 @@ RESTART_DELAY = 10
 RESTART_DRIVER = DIR + '\\drossrst.sys'
 RESTART_SERVICE = 'DrossRestart'
 RESTART_DRIVER_BUILT = Path(__file__).resolve().parents[1] / 'target' / 'i586' / 'xp-restart' / 'drossrst.sys'
+# DrossProbe (vaio/xp-restart/drossprb.c): reads the state a restart could carry from XP into the BIOS (the clock's
+# CMOS bytes, PCI configuration, the USB controllers' registers, the ACPI tables XP's registry lacks) into its service
+# key, writing nothing else. `probe` loads it, exports the key and unloads it.
+PROBE_DRIVER = DIR + '\\drossprb.sys'
+PROBE_SERVICE = 'DrossProbe'
+PROBE_DRIVER_BUILT = RESTART_DRIVER_BUILT.with_name('drossprb.sys')
 
 
 def grub_cfg(halt=False):
@@ -489,7 +496,8 @@ def remove_entry(text):
 def removals(remove_data):
     """The commands that take Dross's files off C: once boot.ini is back. The data disk holds the user's files, so it
     stays (with C:\\dross around it) unless asked for."""
-    commands = [f'sc stop {RESTART_SERVICE}', f'sc delete {RESTART_SERVICE}']
+    commands = [f'sc stop {RESTART_SERVICE}', f'sc delete {RESTART_SERVICE}', f'sc stop {PROBE_SERVICE}',
+                f'sc delete {PROBE_SERVICE}']
     commands += [f'del /q {remote}' for remote in ('C:\\g2ldr', 'C:\\g2ldr.mbr', XP_INI)]
     if remove_data:
         return commands + [f'rmdir /s /q {DIR}']
@@ -627,23 +635,26 @@ def sc(xp, words, allowed=()):
     return output
 
 
-def load_restart_driver(xp, driver):
-    """Puts DRIVER (DrossRestart) at RESTART_DRIVER, as a kernel service started on demand, and starts it: XP's next
-    shutdown then ends with a restart through the watchdog."""
-    # A copy left loaded by a restart that didn't come is stopped first (1060: no such service yet; 1062: not
-    # started).
-    sc(xp, f'stop {RESTART_SERVICE}', allowed=(1060, 1062))
-    put(xp, {driver: RESTART_DRIVER})
+def load_driver(xp, driver, service, remote, display):
+    """Puts DRIVER at REMOTE, as the kernel service SERVICE started on demand (never at boot), and starts it."""
+    # A copy still loaded is stopped first (1060: no such service yet; 1062: not started).
+    sc(xp, f'stop {service}', allowed=(1060, 1062))
+    put(xp, {driver: remote})
     # XP's service manager makes the NT path (\??\C:\...) from the Win32 one itself; given an NT path it adds another.
-    if 'FAILED 1060' in sc(xp, f'query {RESTART_SERVICE}', allowed=(1060,)):
-        sc(xp, f'create {RESTART_SERVICE} type= kernel start= demand error= ignore binPath= {RESTART_DRIVER} '
-               'DisplayName= "Dross: restart through the watchdog"')
+    if 'FAILED 1060' in sc(xp, f'query {service}', allowed=(1060,)):
+        sc(xp, f'create {service} type= kernel start= demand error= ignore binPath= {remote} DisplayName= "{display}"')
     else:
-        sc(xp, f'config {RESTART_SERVICE} type= kernel start= demand error= ignore binPath= {RESTART_DRIVER}')
-    sc(xp, f'start {RESTART_SERVICE}')
-    state = sc(xp, f'query {RESTART_SERVICE}')
+        sc(xp, f'config {service} type= kernel start= demand error= ignore binPath= {remote}')
+    sc(xp, f'start {service}')
+    state = sc(xp, f'query {service}')
     if 'RUNNING' not in state:
-        raise RuntimeError(f'{RESTART_SERVICE} did not start:\n{state}')
+        raise RuntimeError(f'{service} did not start:\n{state}')
+
+
+def load_restart_driver(xp, driver):
+    """Loads DRIVER (DrossRestart) from RESTART_DRIVER: XP's next shutdown then ends with a restart through the
+    watchdog."""
+    load_driver(xp, driver, RESTART_SERVICE, RESTART_DRIVER, 'Dross: restart through the watchdog')
     print(f'xp.py: {RESTART_SERVICE} loaded: XP restarts through the watchdog')
 
 
@@ -740,6 +751,96 @@ def tables(export):
             yield key[3], value
 
 
+def probe(xp, directory, driver=PROBE_DRIVER_BUILT):
+    """Loads DrossProbe, exports what it recorded, unloads it, and writes each value to DIRECTORY/NAME.bin and what
+    they say to DIRECTORY/summary.txt (also printed). Nothing restarts."""
+    if not driver.is_file():
+        raise RuntimeError(f'no {driver}: build it with vaio/xp-restart/build.sh')
+    directory.mkdir(parents=True, exist_ok=True)
+    export = DIR + '\\probe.reg'
+    try:
+        load_driver(xp, driver, PROBE_SERVICE, PROBE_DRIVER, 'Dross: read-only probe')
+        xp.check(f'(if exist {export} del {export})')
+        xp.check(f'reg export HKLM\\SYSTEM\\CurrentControlSet\\Services\\{PROBE_SERVICE} {export}', 120)
+        exported = get(xp, export)
+        xp.check(f'del {export}')
+    finally:
+        sc(xp, f'stop {PROBE_SERVICE}', allowed=(1060, 1062))
+    (directory / 'probe.reg').write_bytes(exported)
+    values = probe_values(exported.decode('utf-16'))
+    for name, value in values.items():
+        (directory / f'{name}.bin').write_bytes(value)
+    summary = describe_probe(values)
+    (directory / 'summary.txt').write_text(summary)
+    print(summary, end='')
+
+
+def probe_values(export):
+    """{name: bytes} for each binary value in a `reg export` of one key."""
+    values = {}
+    for line in export.replace('\\\r\n  ', '').replace('\\\n  ', '').splitlines():
+        found = re.match(r'"([^"]+)"=hex:(.*)', line)
+        if found:
+            values[found.group(1)] = bytes(int(byte, 16) for byte in found.group(2).split(',') if byte.strip())
+    return values
+
+
+def le(data, offset, size=4):
+    return int.from_bytes(data[offset:offset + size], 'little')
+
+
+# The Simple Boot Flag register's bits (Microsoft's Simple Boot Flag specification 2.1).
+BOOT_FLAG_BITS = ((0, 'PNPOS'), (1, 'BOOTING'), (2, 'DIAG'), (3, 'SUPPRESSBOOTDISPLAY'), (7, 'PARITY'))
+OHCI_STATES = ('reset', 'resume', 'operational', 'suspend')
+
+
+def describe_probe(values):
+    lines = []
+    cmos = values.get('Cmos', b'')
+    ports = values.get('Ports', b'')
+    if len(ports) >= 23:
+        lines.append(f'keyboard controller status 0x{ports[0]:02x}; PM1 status 0x{le(ports, 1, 2):04x} enable '
+                     f'0x{le(ports, 3, 2):04x} control 0x{le(ports, 5, 2):04x}; GPE0 status {ports[7:15].hex(" ")} '
+                     f'enable {ports[15:23].hex(" ")}')
+    tables = values.get('Tables', b'')
+    at = 0
+    while at + 8 <= len(tables):
+        signature = tables[at:at + 4].decode('ascii', 'replace')
+        length = le(tables, at + 4)
+        kept = min(length, 64)
+        line = f'ACPI table {signature}: {length} bytes, OEM {tables[at + 10:at + 16]!r} {tables[at + 16:at + 24]!r}'
+        if signature == 'BOOT' and length >= 37:
+            index = tables[at + 36]
+            line += f'; the boot flag is CMOS byte 0x{index:02x}'
+            if index < len(cmos):
+                flag = cmos[index]
+                bits = [name for bit, name in BOOT_FLAG_BITS if flag >> bit & 1]
+                line += f', which reads 0x{flag:02x} ({" ".join(bits) or "no bits set"})'
+        lines.append(line)
+        at += kept
+    if cmos:
+        lines.append(f'CMOS ({len(cmos)} bytes):')
+        lines += [f'  {row:02x}: {cmos[row:row + 16].hex(" ")}' for row in range(0, len(cmos), 16)]
+    ohci = values.get('Ohci', b'')
+    for at in range(0, len(ohci) - 4 * 29 + 1, 4 * 29):
+        slot = le(ohci, at)
+        regs = [le(ohci, at + 4 + 4 * i) for i in range(28)]
+        control = regs[1]
+        lines.append(f'OHCI 00:{slot & 31:02x}.{slot >> 5 & 7}: revision 0x{regs[0]:x}, control 0x{control:x} '
+                     f'({OHCI_STATES[control >> 6 & 3]}, interrupt routing to {"SMI" if control & 0x100 else "the OS"}), '
+                     f'command status 0x{regs[2]:x}, interrupt status 0x{regs[3]:x} enable 0x{regs[4]:x}, '
+                     f'HCCA 0x{regs[6]:x}, frame interval 0x{regs[13]:x}, root hub A 0x{regs[18]:x} '
+                     f'status 0x{regs[20]:x}, ports {" ".join(f"0x{v:x}" for v in regs[21:24])}, '
+                     f'legacy 0x100-0x10c {" ".join(f"0x{v:x}" for v in regs[24:28])}')
+    pci = values.get('Pci', b'')
+    for at in range(0, len(pci) - 264 + 1, 264):
+        bus, slot = le(pci, at), le(pci, at + 4)
+        config = pci[at + 8:at + 264]
+        lines.append(f'PCI {bus:02x}:{slot & 31:02x}.{slot >> 5 & 7} {le(config, 0, 2):04x}:{le(config, 2, 2):04x} '
+                     f'command 0x{le(config, 4, 2):04x} status 0x{le(config, 6, 2):04x}')
+    return ''.join(line + '\n' for line in lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--host', default=HOST)
@@ -761,6 +862,9 @@ def main():
     a = commands.add_parser('acpi')
     a.add_argument('directory', type=Path)
     commands.add_parser('setup')
+    pr = commands.add_parser('probe')
+    pr.add_argument('directory', type=Path)
+    pr.add_argument('--driver', type=Path, default=PROBE_DRIVER_BUILT, help='the DrossProbe driver to load')
     b = commands.add_parser('boot')
     b.add_argument('kernel', type=Path)
     b.add_argument('bundle', type=Path)
@@ -789,6 +893,8 @@ def main():
             acpi(xp, args.directory)
         elif args.command == 'setup':
             setup(xp)
+        elif args.command == 'probe':
+            probe(xp, args.directory, args.driver)
         elif args.command == 'boot':
             took, _ = boot(xp, args.kernel, args.bundle, args.args, args.watchdog_minutes, args.host,
                            None if args.xp_restart else args.restart_driver)

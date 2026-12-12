@@ -277,6 +277,21 @@ class Unattended(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             xp.boot(None, Path('k'), Path('b'), restart_driver=Path('/nonexistent/drossrst.sys'))
 
+    def test_probe_values_and_what_they_say(self):
+        cmos = bytes(range(128))
+        boot = b'BOOT' + (40).to_bytes(4, 'little') + b'\x01\x00PTLTD $SBFTBL$' + bytes(12) + b'\x36\x00\x00\x00'
+        export = ('Windows Registry Editor Version 5.00\r\n\r\n'
+                  '[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\DrossProbe]\r\n'
+                  '"Type"=dword:00000001\r\n'
+                  f'"Cmos"=hex:{",".join(f"{b:02x}" for b in cmos[:40])},\\\r\n'
+                  f'  {",".join(f"{b:02x}" for b in cmos[40:])}\r\n'
+                  f'"Tables"=hex:{",".join(f"{b:02x}" for b in boot)}\r\n')
+        values = xp.probe_values(export)
+        self.assertEqual(values, {'Cmos': cmos, 'Tables': boot})
+        self.assertIn('ACPI table BOOT: 40 bytes', xp.describe_probe(values))
+        # CMOS byte 0x36 reads 0x36: BOOTING and DIAG, PNPOS clear.
+        self.assertIn('the boot flag is CMOS byte 0x36, which reads 0x36 (BOOTING DIAG)', xp.describe_probe(values))
+
     def test_menu_takes_one_run_then_xp(self):
         menu = xp.grub_cfg()
         self.assertIn("menuentry 'Dross, once' --id once {\n    multiboot /dross/kernel end=reset font=large ${dross_args}", menu)
