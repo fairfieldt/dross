@@ -95,8 +95,10 @@ pub struct Usb {
     devices: Vec<Option<Device>>,
     inputs: Vec<Input>,
     hubs: Vec<HubPipe>,
-    /// Hub reports that came while a transfer was being waited for.
+    /// Transfers that ended while another was being waited for: hub reports, and what outer waits are for.
     deferred: VecDeque<Done>,
+    /// Deferred hub reports `gone` has already looked at the port of.
+    looked: Vec<u32>,
     seat: Option<seat::Seat>,
     storage: Option<storage::Storage>,
     /// The window of a disk that left, for its client, and which disk it was.
@@ -133,7 +135,11 @@ impl Usb {
     fn wait_for(&mut self, xfer: u32, end: u64, watch: Option<u8>) -> Option<Done> {
         loop {
             self.e.service();
-            let mut found = None;
+            // A wait further in (a hub port looked at by `gone`, say) may have set this transfer's end aside.
+            let mut found = match self.deferred.iter().position(|d| xfer != 0 && d.xfer == xfer) {
+                Some(i) => self.deferred.remove(i),
+                None => None,
+            };
             while let Some(d) = self.e.done.pop_front() {
                 if d.xfer == xfer {
                     found = Some(d);
@@ -167,8 +173,9 @@ impl Usb {
         self.deferred.retain(|d| !ended.contains(&d.xfer));
     }
 
-    /// A finished transfer nobody was waiting for: an input report (delivered now), or a hub's (now, or later if
-    /// `inline`).
+    /// A finished transfer the current wait isn't for: an input report is delivered now. Inside a wait (`inline`),
+    /// anything else is set aside: a hub's report for the main loop, any other transfer for the wait further out
+    /// that is for it. In the main loop, a hub's report is acted on, and anything else was abandoned.
     fn dispatch(&mut self, d: Done, inline: bool) {
         if let Some(i) = self.inputs.iter().position(|p| p.ed == d.ed) {
             if self.inputs[i].xfer == d.xfer {
@@ -176,29 +183,41 @@ impl Usb {
             }
             return;
         }
-        if self.hubs.iter().any(|h| h.ed == d.ed && h.xfer == d.xfer) {
-            if inline { self.deferred.push_back(d) } else { self.hub_done(d) }
+        if inline {
+            self.deferred.push_back(d);
+        } else if self.hubs.iter().any(|h| h.ed == d.ed && h.xfer == d.xfer) {
+            self.hub_done(d);
         }
     }
 
-    /// Whether a device has left: its root port lost its connection (or changed it), or the hub it hangs from
-    /// reported its port and the port has nothing connected.
+    /// Whether a device has left: its root port lost its connection (or changed it), or a hub it hangs from (at any
+    /// depth) reported its port, and the port has nothing connected or had its connection change. Each such report
+    /// costs one look at the port, not one per wait.
     fn gone(&mut self, address: u8) -> bool {
         let Some(d) = self.device(address) else { return true };
-        let (root, parent) = (d.path.root as usize, d.parent);
+        let (root, mut parent) = (d.path.root as usize, d.parent);
         let p = self.e.port(root);
         if !p.connected || p.connect_changed {
             return true;
         }
-        let Some((hub, port)) = parent else { return false };
-        let named = self.deferred.iter().any(|x| {
-            self.hubs.iter().any(|h| h.address == hub && h.ed == x.ed && h.xfer == x.xfer
-                && self.device(hub).is_some_and(|d| {
-                    let bitmap = &d.page.slice()[HUB_REPORT..HUB_REPORT + x.actual.min(8)];
-                    changed_ports(bitmap, h.ports).any(|changed| changed == port)
-                }))
-        });
-        named && !self.hub_port_status(hub, port).is_some_and(|(status, _)| status & 1 != 0)
+        while let Some((hub, port)) = parent {
+            let named: Vec<u32> = self.deferred.iter().filter(|x| !self.looked.contains(&x.xfer)
+                && self.hubs.iter().any(|h| h.address == hub && h.ed == x.ed && h.xfer == x.xfer
+                    && self.device(hub).is_some_and(|d| {
+                        let bitmap = &d.page.slice()[HUB_REPORT..HUB_REPORT + x.actual.min(8)];
+                        changed_ports(bitmap, h.ports).any(|changed| changed == port)
+                    })))
+                .map(|x| x.xfer).collect();
+            if !named.is_empty() {
+                self.looked.extend(named);
+                match self.hub_port_status(hub, port) {
+                    Some((status, changes)) if status & 1 != 0 && changes & 1 == 0 => {}
+                    _ => return true,
+                }
+            }
+            parent = self.device(hub).and_then(|h| h.parent);
+        }
+        false
     }
 
     /// A control transfer on a device's default pipe, its data stage in the device's page at DATA (OUT data written
@@ -839,6 +858,7 @@ pub fn run(b: Bootstrap, pci: Pci, info: Info) -> i32 {
         inputs: Vec::new(),
         hubs: Vec::new(),
         deferred: VecDeque::new(),
+        looked: Vec::new(),
         seat: seat::Seat::from_bootstrap(&b, &writer),
         storage: None,
         storage_kept: None,
@@ -886,6 +906,7 @@ impl Usb {
             while let Some(d) = self.deferred.pop_front().or_else(|| self.e.done.pop_front()) {
                 self.dispatch(d, false);
             }
+            self.looked.clear();
             if self.e.root_changed {
                 self.root_ports(false);
             }
