@@ -443,6 +443,31 @@ pub fn channel_read(ch: Handle, bytes: &mut [u8], handles: &mut [Handle], deadli
         .map(|v| ((v & 0xffff_ffff) as usize, (v >> 32) as usize))
 }
 
+/// What `channel_read_sized` first offers a message's bytes. Most messages are requests of a few dozen bytes, and room
+/// for MSG_BYTES (64 KiB) for every read, zeroed each time, was a quarter of a small service's memory on the 112 MB
+/// VAIO: its bootstrap's and first request's buffers took a second heap arena.
+pub const FIRST_READ_BYTES: usize = 4096;
+
+/// `channel_read` into `bytes`, made FIRST_READ_BYTES long, or MSG_BYTES for a message longer than that, which stays
+/// queued (BufferTooSmall) until there is room for it. `bytes` keeps that length; the bytes read are the first ones.
+/// NoMemory if there is no room for the buffer, with nothing read.
+pub fn channel_read_sized(
+    ch: Handle,
+    bytes: &mut alloc::vec::Vec<u8>,
+    handles: &mut [Handle],
+    deadline: u64,
+) -> Result<(usize, usize)> {
+    let mut room = FIRST_READ_BYTES.max(bytes.len()).min(dross_abi::MSG_BYTES);
+    loop {
+        bytes.try_reserve_exact(room.saturating_sub(bytes.len())).map_err(|_| Error::NoMemory)?;
+        bytes.resize(room, 0);
+        match channel_read(ch, bytes, handles, deadline) {
+            Err(Error::BufferTooSmall) if room < dross_abi::MSG_BYTES => room = dross_abi::MSG_BYTES,
+            result => return result,
+        }
+    }
+}
+
 /// Read a data-message prefix with a cursor shared by all endpoint readers.
 /// Handle-bearing messages are rejected without consumption. Empty messages
 /// return zero; PeerClosed means that all queued bytes have been consumed.

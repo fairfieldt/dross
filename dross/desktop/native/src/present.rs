@@ -94,20 +94,9 @@ pub fn damage_ranges(
 const STOP: u32 = u32::MAX;
 const FLIP: u32 = u32::MAX - 2;
 /// A one-way message on the cursor channel: a hardware cursor shape (below
-/// `oscar_desktop::server::CURSOR_SHAPES`) and hot-spot position.
-pub const CURSOR_MESSAGE: usize = 12;
-pub fn encode_cursor(shape: u32, x: i32, y: i32) -> [u8; CURSOR_MESSAGE] {
-    let mut out = [0; CURSOR_MESSAGE];
-    out[..4].copy_from_slice(&shape.to_le_bytes());
-    out[4..8].copy_from_slice(&x.to_le_bytes());
-    out[8..].copy_from_slice(&y.to_le_bytes());
-    out
-}
-pub fn decode_cursor(bytes: &[u8]) -> Option<(u32, i32, i32)> {
-    let bytes: &[u8; CURSOR_MESSAGE] = bytes.try_into().ok()?;
-    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    Some((word(0), word(4) as i32, word(8) as i32))
-}
+/// `oscar_desktop::server::CURSOR_SHAPES`) and hot-spot position. The display class's
+/// CURSOR protocol, whose codec is oscar-scanout's.
+pub use oscar_scanout::cursor::{MESSAGE as CURSOR_MESSAGE, decode as decode_cursor, encode as encode_cursor};
 pub fn encode(request: &Request, out: &mut [u8]) -> Result<usize, Error> {
     if let Request::Flip { buffer } = request {
         if out.len() < 12 {

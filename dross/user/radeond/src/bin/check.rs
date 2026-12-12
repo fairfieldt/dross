@@ -4,14 +4,20 @@
 //! step a `radeond-check: shown` line asks for a screendump, which the test compares with the pattern, and the
 //! check waits five seconds for it.
 //!
-//! `native-check radeond-check 0 @scanout=scanout @ctl=initctl %width=W %height=H`, with `channel ctl` and
-//! `initctl ctl` before it.
+//! With `@cursor`, it is also the window server moving the hardware cursor: no cursor before the first frame; an arrow,
+//! then a shape half off the screen's top left corner, then a burst of moves of which only the last counts; the cursor
+//! staying where it was across the restart and the crash; and none once the display is released. Each `shown` line says
+//! where the cursor's 64x64 image should be (`cursor at X,Y`) or that there is none.
+//!
+//! `native-check radeond-check 0 @scanout=scanout @cursor=cursor @ctl=initctl %width=W %height=H`, with `channel ctl`
+//! and `initctl ctl` before it.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use dross_abi::vm;
 use dross_rt::initctl::{CONNECT, Op, REPLY_BYTES, REQUEST, REQUEST_BYTES, Record};
 use dross_rt::{Handle, bootstrap::Bootstrap, deadline::Duration, println, sys, thread};
+use oscar_desktop::server::cursor_image;
 use oscar_scanout as scanout;
 
 dross_rt::main!(main);
@@ -120,29 +126,82 @@ fn shown(what: &str) {
     thread::sleep(Duration::from_secs(5));
 }
 
-fn main(boot: Handle) -> i32 {
-    let b = Bootstrap::read(boot).expect("radeond-check bootstrap");
-    let channel = b.handle("scanout").expect("scanout channel");
-    let size = (b.value_u64("width").expect("%width") as u32, b.value_u64("height").expect("%height") as u32);
+/// Moves the cursor: `shape`'s hot spot to (x, y). Returns where the image's top left corner goes.
+fn point(cursor: Handle, shape: u32, x: i32, y: i32) -> (i32, i32) {
+    sys::channel_write(cursor, &scanout::cursor::encode(shape, x, y), &[]).expect("cursor message");
+    let mut image = alloc::vec![0u32; 64 * 64];
+    let (hot_x, hot_y) = cursor_image(shape, 64, &mut image);
+    (x - hot_x, y - hot_y)
+}
 
-    let surface = acquire(channel);
-    assert_eq!((surface.width, surface.height), size, "the surface's size");
+/// The cursor's part of a `shown` line: where its image is, after a moment for radeond to move it.
+fn at((x, y): (i32, i32)) -> alloc::string::String {
+    thread::sleep(Duration::from_millis(200));
+    alloc::format!("cursor at {x},{y}")
+}
+
+/// Draws the pattern again, as a frame would. QEMU redraws only 63 of the 64 lines a moved cursor left
+/// (hw/display/ati.c, `ati_cursor_invalidate`), so a line where it drew the cursor between two moves stays until the
+/// memory under it is written; on the machine the CRTC draws the cursor afresh each frame.
+fn draw(surface: &Surface) {
     for y in 0..surface.height {
         for x in 0..surface.width {
             // SAFETY: (x, y) is inside the surface.
             unsafe { surface.write(x, y, surface.expected(x, y)) };
         }
     }
+}
+
+fn release(channel: Handle) {
+    send(channel, scanout::RELEASE, 0);
+    let (mut reply, mut handles) = ([0u8; 48], [Handle(0); 1]);
+    let (n, _) = receive(channel, &mut reply, &mut handles);
+    assert!(n == 8 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0, "RELEASE");
+}
+
+fn main(boot: Handle) -> i32 {
+    let b = Bootstrap::read(boot).expect("radeond-check bootstrap");
+    let channel = b.handle("scanout").expect("scanout channel");
+    let cursor = b.handle("cursor");
+    let size = (b.value_u64("width").expect("%width") as u32, b.value_u64("height").expect("%height") as u32);
+
+    let surface = acquire(channel);
+    assert_eq!((surface.width, surface.height), size, "the surface's size");
+    draw(&surface);
     let frame = present(channel);
     println!("radeond-check: drew the pattern on {}x{}, pitch {}, {} bits, frame {frame}", surface.width, surface.height,
              surface.pitch, surface.format.bytes() * 8);
-    shown("the pattern");
+    shown("the pattern, no cursor");
+
+    // Where the cursor is from here, for the `shown` lines: none without the channel.
+    let mut placed = alloc::string::String::from("no cursor");
+    if let Some(cursor) = cursor {
+        // The arrow, whose hot spot is its tip.
+        let arrow = at(point(cursor, 0, 200, 100));
+        draw(&surface);
+        shown(&alloc::format!("the pattern, {arrow}"));
+        // The east-west arrows, centred on their hot spot, a few pixels from the top left corner: half off the screen.
+        let corner = point(cursor, 1, 3, 2);
+        assert!(corner.0 < 0 && corner.1 < 0, "the shape's image starts off the screen");
+        let corner = at(corner);
+        draw(&surface);
+        shown(&alloc::format!("the pattern, {corner}"));
+        // A burst of moves, as a fast pointer sends them: the last is where it ends up. A full channel drops a move, as
+        // the window server's does; the last is sent again once the burst has drained.
+        for step in 0..200 {
+            let _ = sys::channel_write(cursor, &scanout::cursor::encode(step % 7, step as i32 * 5, step as i32 * 2), &[]);
+        }
+        thread::sleep(Duration::from_millis(100));
+        placed = at(point(cursor, 0, 1000, 500));
+        draw(&surface);
+        shown(&alloc::format!("the pattern, {placed}"));
+    }
 
     initctl(&b, Op::Restart);
     let resumed = present(channel);
     assert_eq!(resumed, frame + 1, "PRESENT after a restart");
     println!("radeond-check: the lease carried over the restart, frame {resumed}");
-    shown("the pattern after a restart");
+    shown(&alloc::format!("the pattern after a restart, {placed}"));
 
     initctl(&b, Op::Kill);
     let mut notice = [0u8; 48];
@@ -158,7 +217,11 @@ fn main(boot: Handle) -> i32 {
     assert_eq!(changed, 0, "pixels changed by the crash and restart");
     let frame = present(channel);
     println!("radeond-check: after a crash, the lease ended and a new one holds the same pattern, frame {frame}");
-    shown("the pattern after a crash");
+    shown(&alloc::format!("the pattern after a crash, {placed}"));
+
+    // Released, the display shows no cursor.
+    release(channel);
+    shown("the pattern after a release, no cursor");
     println!("radeond-check: passed");
     0
 }

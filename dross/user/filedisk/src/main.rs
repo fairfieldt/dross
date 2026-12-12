@@ -33,7 +33,9 @@ use dross_rt::{Error, FOREVER, Handle, bootstrap::Bootstrap, println, sys};
 use filedisk::io::{read_through, write_through};
 use filedisk::lower::{EIO, EROFS, Lower};
 use filedisk::{Config, Filesystem, Found, Map, Refusal, Refused, SECTOR, locate};
-dross_rt::main!(main);
+// Its main thread reached at most 6.7 KiB of stack on the VAIO, serving D:'s two files: 64 KiB on 32-bit, where the
+// 1 MiB every process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 64 << 10);
 
 /// The most files one run serves: `disk` and `%file`, then `disk2` and `%file2`, up to 4.
 const MOST: usize = 4;

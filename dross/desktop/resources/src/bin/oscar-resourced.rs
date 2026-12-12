@@ -23,9 +23,9 @@ use dross_rt::{
 use dross_abi::rights;
 use oscar_resources::{GET, LIST, MAX_LIST, Reply, Request, SERVICE};
 
-// Its main thread reached at most 4 KiB of stack on vaio-vm: 128 KiB on 32-bit, where the 1 MiB every
-// process had adds up (dross_rt::main!).
-dross_rt::main!(main, stack = 128 << 10);
+// Its main thread reached at most 1.7 KiB of stack on the VAIO (the memory census, 2026-12-12): 32 KiB on
+// 32-bit, where the 1 MiB every process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 32 << 10);
 
 const MAX_CLIENTS: usize = 60;
 const PROVIDER_BIT: u64 = 0;

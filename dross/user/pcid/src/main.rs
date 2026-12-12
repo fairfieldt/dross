@@ -19,9 +19,9 @@ use dross_rt::pci::{self, op, Bar, Info, Request};
 use dross_rt::{println, sys, Handle, FOREVER};
 use pcid::interrupts::{Caps, Config, Lease, Mode, MsixTable};
 
-// Its main thread reached at most 8 KiB of stack on vaio-vm: 128 KiB on 32-bit, where the 1 MiB every
-// process had adds up (dross_rt::main!).
-dross_rt::main!(main, stack = 128 << 10);
+// Its main thread reached at most 4.3 KiB of stack on the VAIO (the memory census, 2026-12-12): 64 KiB on
+// 32-bit, where the 1 MiB every process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 64 << 10);
 mod board;
 
 struct Function {

@@ -105,8 +105,9 @@ unsafe extern "C" {
     pub fn oscar_dir_tell() -> u64;
     pub fn oscar_dir_close() -> c_int;
 }
-/// Cache blocks live apart from the program's heap: the cache alone holds 32 MiB, or 4 MiB on a 32-bit machine, which
-/// has at most 512 MiB in all (build.rs gives lwext4 the same count). Their memory is pinned a chunk at a time as the
+/// Cache blocks live apart from the program's heap: the cache alone holds up to 32 MiB, or 4 MiB on a 32-bit machine,
+/// which has at most 512 MiB in all (build.rs gives lwext4 the same count), and on a smaller machine a 64th of its
+/// memory (fsd_cache_bytes). Their memory is pinned a chunk at a time as the
 /// cache fills, not all at the first: a desktop session on the 112 MB VAIO used 180 of the 1,280 slots, and pinned the
 /// other 4.3 MiB for nothing (results/vaio-c1msx-slim-20261212). A chunk that can't be had leaves the block to the heap,
 /// as a full set of slots does. The server calls this serially.

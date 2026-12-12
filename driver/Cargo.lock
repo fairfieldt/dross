@@ -402,6 +402,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
+ "oscar-scanout",
 ]
 
 [[package]]
