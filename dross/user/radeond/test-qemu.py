@@ -8,6 +8,13 @@ faults on any instruction a Pentium lacks.
   i586/build.sh bundle radeond user/radeond/tests/qemu.conf pcid radeond radeond=radeond-check
   user/radeond/test-qemu.py target/i586/radeond.kernel target/i586/radeond.bundle OUT [--accel kvm|tcg]
 
+With `--bits 16` it checks tests/qemu-16.conf's bundle instead, whose %depth=18 gives the 18-bit panel the VAIO has and
+so RGB565 scanout: the pattern as radeond-check writes it (each channel's top bits) and QEMU shows it (those bits
+repeated down).
+
+  i586/build.sh bundle radeond16 user/radeond/tests/qemu-16.conf pcid radeond radeond=radeond-check
+  user/radeond/test-qemu.py target/i586/radeond16.kernel target/i586/radeond16.bundle OUT --bits 16
+
 The run passes when the three screendumps (after the first PRESENT, after init restarts radeond, after init kills it)
 are the pattern, the log has radeond's and the check's lines in order and no failure, and the guest ends through the
 debug exit port with the kernel's "ok". OUT gets the kernel's log and the screendumps as PNGs.
@@ -27,36 +34,48 @@ import time
 import zlib
 
 WIDTH, HEIGHT = 1280, 600
-# The log's lines that must appear, in this order.
-EXPECTED = [
-    "radeond: BIOS PLL: ",
-    "radeond: no panel; CVT reduced blanking for the graph's size: 1280x600 at 53250 kHz",
-    "radeond: set 1280x600, 32 bits, pitch 1280, at 0xd11000 of 16777216 bytes of video memory",
-    "radeond: 1002:5159 at ",
-    "radeond-check: drew the pattern on 1280x600, pitch 1280, frame 1",
-    "radeond-check: shown: the pattern",
-    "radeond: stopping, handing over the lease: Ok(())",
-    "radeond: the registers already hold 1280x600 at 0xd11000; run 2 keeps the picture",
-    "radeond: resumed the scanout lease, held 1, frame 1",
-    "radeond-check: the lease carried over the restart, frame 2",
-    "radeond-check: shown: the pattern after a restart",
-    "radeond: the registers already hold 1280x600 at 0xd11000; run 3 keeps the picture",
-    "radeond-check: after a crash, the lease ended and a new one holds the same pattern, frame 1",
-    "radeond-check: shown: the pattern after a crash",
-    "radeond-check: passed",
-    "init: all checks passed",
-]
+# Where radeond puts the surface in QEMU's 16 MiB of video memory, by the pixels' bits: the end of it, in whole tiles.
+OFFSETS = {32: 0xd11000, 16: 0xe88000}
+
+
+def expected(bits):
+    """The log's lines that must appear, in this order."""
+    at = f'{OFFSETS[bits]:#x}'
+    return [
+        "radeond: BIOS PLL: ",
+        "radeond: no panel; CVT reduced blanking for the graph's size: 1280x600 at 53250 kHz",
+        f"radeond: set 1280x600, {bits} bits, pitch 1280, at {at} of 16777216 bytes of video memory",
+        "radeond: 1002:5159 at ",
+        f"radeond-check: drew the pattern on 1280x600, pitch 1280, {bits} bits, frame 1",
+        "radeond-check: shown: the pattern",
+        "radeond: stopping, handing over the lease: Ok(())",
+        f"radeond: the registers already hold 1280x600 at {at}; run 2 keeps the picture",
+        "radeond: resumed the scanout lease, held 1, frame 1",
+        "radeond-check: the lease carried over the restart, frame 2",
+        "radeond-check: shown: the pattern after a restart",
+        f"radeond: the registers already hold 1280x600 at {at}; run 3 keeps the picture",
+        "radeond-check: after a crash, the lease ended and a new one holds the same pattern, frame 1",
+        "radeond-check: shown: the pattern after a crash",
+        "radeond-check: passed",
+        "init: all checks passed",
+    ]
 FAILURES = ["panicked", "radeond: leaving the BIOS's mode", "radeond: no RV100", "check failed"]
 
 
-def pattern():
-    """radeond-check's picture as RGB bytes: x in red, y in green, which 256-pixel tile in blue."""
+def pattern(bits=32):
+    """radeond-check's picture as RGB bytes: x in red, y in green, which 256-pixel tile in blue. At 16 bits, what
+    QEMU's screendump shows of RGB565: each channel's top 5 or 6 bits, repeated down into the low ones."""
+    def level(value, keep):
+        if bits == 32:
+            return value & 0xff
+        top = (value & 0xff) >> (8 - keep)
+        return (top << (8 - keep) | top >> (2 * keep - 8)) & 0xff
     rows = []
     for y in range(HEIGHT):
         row = bytearray(WIDTH * 3)
-        row[0::3] = bytes(x & 0xff for x in range(WIDTH))
-        row[1::3] = bytes([y & 0xff]) * WIDTH
-        row[2::3] = bytes(((x >> 8) * 32 + (y >> 8) * 16) & 0xff for x in range(WIDTH))
+        row[0::3] = bytes(level(x, 5) for x in range(WIDTH))
+        row[1::3] = bytes([level(y, 6)]) * WIDTH
+        row[2::3] = bytes(level((x >> 8) * 32 + (y >> 8) * 16, 5) for x in range(WIDTH))
         rows.append(bytes(row))
     return b''.join(rows)
 
@@ -111,10 +130,12 @@ def main():
     parser.add_argument('bundle', type=Path)
     parser.add_argument('out', type=Path)
     parser.add_argument('--accel', choices=['kvm', 'tcg'], default='kvm')
+    parser.add_argument('--bits', type=int, choices=[32, 16], default=32,
+                        help="the scanout's pixels: 16 for tests/qemu-16.conf's bundle")
     arguments = parser.parse_args()
     out = arguments.out
     out.mkdir(parents=True, exist_ok=True)
-    log = out / f'radeond-{arguments.accel}.serial.log'
+    log = out / f'radeond-{arguments.bits}-{arguments.accel}.serial.log'
     log.write_bytes(b'')
     socket_path = out / 'qmp.sock'
     socket_path.unlink(missing_ok=True)
@@ -123,7 +144,7 @@ def main():
          '-vga', 'none', '-device', 'ati-vga,model=rv100', '-serial', f'file:{log}', '-no-reboot',
          '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-qmp', f'unix:{socket_path},server=on,wait=off',
          '-kernel', str(arguments.kernel), '-initrd', str(arguments.bundle)])
-    expected = pattern()
+    shows = pattern(arguments.bits)
     problems = []
     try:
         monitor = Monitor(socket_path)
@@ -137,7 +158,7 @@ def main():
             marks = [line for line in lines if 'radeond-check: shown: ' in line]
             if len(marks) > shown:
                 shown += 1
-                dump = out / f'shown-{shown}-{arguments.accel}.ppm'
+                dump = out / f'shown-{shown}-{arguments.bits}-{arguments.accel}.ppm'
                 monitor.command('screendump', filename=str(dump))
                 fields = re.match(rb'P6\s+(\d+)\s+(\d+)\s+255\s', data := dump.read_bytes())
                 width, height, pixels = int(fields[1]), int(fields[2]), data[fields.end():]
@@ -147,12 +168,12 @@ def main():
                 what = marks[shown - 1].split('radeond-check: shown: ', 1)[1]
                 if (width, height) != (WIDTH, HEIGHT):
                     problems.append(f'{picture.name} ({what}) is {width}x{height}')
-                elif pixels != expected:
-                    wrong = [i for i in range(WIDTH * HEIGHT) if pixels[i * 3:i * 3 + 3] != expected[i * 3:i * 3 + 3]]
+                elif pixels != shows:
+                    wrong = [i for i in range(WIDTH * HEIGHT) if pixels[i * 3:i * 3 + 3] != shows[i * 3:i * 3 + 3]]
                     first = wrong[0]
                     problems.append(f'{picture.name} ({what}): {len(wrong)} pixels differ, the first at '
                                     f'({first % WIDTH}, {first // WIDTH}): {pixels[first * 3:first * 3 + 3].hex()} '
-                                    f'for {expected[first * 3:first * 3 + 3].hex()}')
+                                    f'for {shows[first * 3:first * 3 + 3].hex()}')
                 else:
                     print(f'test-qemu.py: {picture.name} ({what}): all {WIDTH * HEIGHT} pixels are the pattern')
             time.sleep(0.1)
@@ -166,7 +187,7 @@ def main():
         problems.append(f'QEMU exited with {status}')
     text = log.read_bytes().decode(errors='replace')
     at = 0
-    for line in EXPECTED:
+    for line in expected(arguments.bits):
         found = text.find(line, at)
         if found < 0:
             problems.append(f'no "{line}" after the log\'s offset {at}')
