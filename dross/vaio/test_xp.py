@@ -67,6 +67,22 @@ class BootIni(unittest.TestCase):
         self.assertIn('ntldr /ntldr', cfg)
 
 
+class Uninstall(unittest.TestCase):
+    def test_keeps_the_data_disk_and_the_directory_around_it(self):
+        commands = xp.removals(False)
+        self.assertIn('del /q C:\\g2ldr', commands)
+        self.assertIn('del /q C:\\g2ldr.mbr', commands)
+        self.assertFalse(any('rmdir /s' in command for command in commands))
+        sweep = [command for command in commands if command.startswith('(for ')]
+        self.assertEqual(len(sweep), 1)
+        self.assertIn('if /i not "%~nxF"=="data.img" del /q /a "%F"', sweep[0])
+        self.assertTrue(sweep[0].endswith(')'))
+        self.assertEqual(commands[-1], 'rmdir C:\\dross')
+
+    def test_remove_data_takes_the_whole_directory(self):
+        self.assertEqual(xp.removals(True)[-1], 'rmdir /s /q C:\\dross')
+
+
 class FakeXp:
     """XP's telnet as install and put use it: each command recorded, the files on C: as {path: size}. A fetch makes
     its file as big as `whole` says it ends up (pieces included)."""

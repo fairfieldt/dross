@@ -45,8 +45,9 @@ network-optional = true
 # is the IDE disk's whole-disk channel, `disk` the data disk filedisk serves from the file on C:.
 channels = ["channel seat 4", "channel ethernet", "channel ata", "channel disk", "channel usb-0f-taken",
             "channel usb-14-taken", "channel bios-usb", "channel acpi-events", "channel acpi-battery",
-            "channel acpi-brightness", "channel acpi-bluetooth", "channel sessiondone", "channel powersystem",
-            "channel powermenu", "channel powerready"]
+            "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin", "channel micadmin",
+            "channel audiocontrol", "channel sessiondone", "channel powersystem", "channel powermenu",
+            "channel powerready"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -88,10 +89,20 @@ drivers = [
     "service acpid @acpi=firmware @acpi-smi=ports/0xb1/1 @acpi-pm=ports/0x8000/0x40 @acpi-pm1=ports/0x8084/4 @acpi-ec-data=ports/0x62/1 @acpi-ec-command=ports/0x66/1 @acpi-exca=ports/0x3e0/2 @acpi-spic=ports/0x1080/0x20 @acpi-sci=sci @acpi-spic-irq=spic-irq @acpi-events=events @acpi-battery=battery @acpi-brightness=brightness @acpi-bluetooth=bluetooth @seat=seat @bios-usb=bios-usb %machine=sony-c1msx %pci=firmware",
     "send bios-usb taken",
     # TO FILL (video lane): radeond's scanout for the session (`display = "scanout"`), once it has lit this panel.
-    # TO FILL (audio lane): the ALi M5451, `service audiod`, with `channel audio`.
+    # The ALi M5451 and its AC'97 codec (user/audiod, `m5451`): the panel's speakers, the headphone jack and the built-in
+    # microphone. audiod registers `audio` (`audioadmin`), which programs reach through the views the launcher has the
+    # broker make, and `microphone` with `microphone/state` (`micadmin`); settingsd sets the volume, which the codec
+    # applies (`audiocontrol`). No IOMMU: its two rings are physical memory, and each run resets the controller with bus
+    # mastering off before either ring runs. Its interrupt is line 9, with every other PCI function's and the SCI. It
+    # takes 1.3 MiB of what Memory leaves for apps (1,372 KiB mapped in QEMU, which has no M5451; the machine adds
+    # its 32 KiB of rings): user/audiod/test-m5451-qemu.py.
+    "service audiod @audioadmin=services @micadmin=microphone @audiocontrol=control @resource/dma-physical=resource/dma-physical",
 ]
-# The panel's backlight, through acpid (EC register 0x96).
-settingsd = "@acpi-brightness=display-brightness"
+rules = "audio:audio,microphone:microphone,microphone/state:microphone"
+tray-rules = "microphone/state:microphone"
+broker = "@audioadmin=admin/audio @micadmin=admin/microphone"
+# The panel's backlight, through acpid (EC register 0x96), and the volume, through audiod.
+settingsd = "@acpi-brightness=display-brightness @audiocontrol=volume"
 # netd is netstack3's unix-netd (unix/build.py --arch i586), on the AX88179 that usbd serves as `ethernet`.
 netd = "%dhcp=1 %hostname={hostname}"
 launcher = "@powermenu=power-menu"

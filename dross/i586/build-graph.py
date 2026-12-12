@@ -63,6 +63,8 @@ DRIVERS = {
         ('atad', '', 'atad'),
         # ACPI on QEMU's pc: the SCI and the power button.
         ('acpid', '', 'acpid'),
+        # The VAIO's audio service, which finds no ALi M5451 here and says so.
+        ('audiod', 'native', 'audiod'),
     ],
     'vaio': [
         # usbd's OHCI engine on the ALi M5237s: keyboard, mouse and the AX88179's Ethernet.
@@ -76,7 +78,8 @@ DRIVERS = {
         # ACPI: the EC, battery, lid, power button, backlight and Sony's SPIC.
         ('acpid', '', 'acpid'),
         # TO FILL (video lane): the Mobility Radeon M6, in place of the firmware framebuffer.
-        # TO FILL (audio lane): audiod on the ALi M5451.
+        # The ALi M5451 and its AC'97 codec: `audio`, `microphone` and the volume.
+        ('audiod', 'native', 'audiod'),
     ],
 }
 DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar-desktop-native', 'native', 'oscar-windowd'),

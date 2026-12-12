@@ -14,8 +14,13 @@ fn main(boot: Handle) -> i32 {
         }
     }
 }
+// On 32-bit x86 the M5451's service is the whole program; what follows is the other machines'.
+#[cfg_attr(target_arch = "x86", allow(unreachable_code))]
 fn run(boot: Handle) -> sys::Result<()> {
     let b = Bootstrap::read(boot)?;
+    // 32-bit x86 is the Sony VAIO: its ALi M5451.
+    #[cfg(target_arch = "x86")]
+    return audiod::m5451::service::run(&b);
     // An HDMI encoder's audio, with the display driver's side on `@hdmi`: Cedar's on five.
     #[cfg(target_arch = "riscv64")]
     if b.handle("hdmi").is_some() {

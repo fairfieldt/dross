@@ -24,3 +24,18 @@ facts were checked against [controllers/intel.c](https://github.com/torvalds/lin
 and [v6.12 hda_eld.c](https://github.com/torvalds/linux/blob/v6.12/sound/pci/hda/hda_eld.c).
 The initial RV64 probe does not configure a digital stream or Radeon AFMT and
 does not infer sink audio support from an unread EDID extension.
+
+The ALi M5451 engine (`src/m5451.rs`) and the AC'97 codec layer (`src/ac97.rs`) are new code. The M5451's register
+offsets, its AC-link reset through configuration register 0x44, the revision-02 command ports and bit 8 on writes, the
+codec handshake (busy bit 15 and the stimer at 0xc8), the channel registers (CSO/ALPHA/FMS, LBA, ESO/DELTA, the
+GVSEL/PAN/VOL/CTRL/EC word), channel 31 as PCM input with GLOBAL_CONTROL bit 31, the mid- and end-of-loop interrupt
+enables, the delta for 48 kHz and the 31-bit DMA mask were read in upstream Linux (GPL-2.0-or-later)
+[v6.12 sound/pci/ali5451/ali5451.c](https://github.com/torvalds/linux/blob/v6.12/sound/pci/ali5451/ali5451.c). No code was
+copied; the behaviour is described in audiod's own terms and checked against its own model. Linux's south-bridge writes for
+revision 02 (M1533 0x7c and 0x59, M7101 0xb8) are left out on purpose (README.md, The ALi M5451).
+
+The AC'97 registers follow Intel's Audio Codec '97 revision 2.3 specification. The volume resolution probe and the ready
+test through the record gain register follow the method of Linux's
+[v6.12 sound/pci/ac97/ac97_codec.c](https://github.com/torvalds/linux/blob/v6.12/sound/pci/ac97/ac97_codec.c)
+(check_volume_resolution, ac97_reset_wait), again without copying code. The Yamaha YMF753's ID (594d4803) is from
+Linux's codec table in the same file.

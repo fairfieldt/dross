@@ -2,11 +2,14 @@
 #![no_std]
 extern crate alloc;
 
+pub mod ac97;
 pub mod corb;
 pub mod hdmi;
 pub mod pcm;
 pub mod protection;
 pub mod capture;
+/// The ALi M5451 on the Sony VAIO PCG-C1MSX, with its AC'97 codec (`ac97`).
+pub mod m5451;
 pub mod wake;
 pub mod wake_pcm;
 #[cfg(any(feature = "client", feature = "native", test))]
