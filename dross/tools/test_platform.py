@@ -541,6 +541,15 @@ class Vaio(unittest.TestCase):
         self.assertIn('XP answers on the cable again', str(raised.exception))
         self.assertIsNone(platform.active_session('vaio'))
 
+    def test_a_refused_telnet_is_not_xp_back_from_the_run(self):
+        # XP's stack refuses telnet's port through a long shutdown: only a connection says XP came back.
+        self.vaio_modules()
+        with mock.patch('socket.create_connection', side_effect=ConnectionRefusedError):
+            self.assertTrue(platform.xp_answers())
+            self.assertFalse(platform.xp_answers(refused=False))
+        with mock.patch('socket.create_connection', side_effect=TimeoutError):
+            self.assertFalse(platform.xp_answers(refused=False))
+
     def session(self):
         out = self.state/'vaio/sessions/s'
         out.mkdir(parents=True)

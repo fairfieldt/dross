@@ -507,9 +507,11 @@ def vaio_answers(session):
         return False
 
 
-def xp_answers(timeout=3):
+def xp_answers(timeout=3, refused=True):
     """Whether Windows XP is up on the cable: its TCP stack answers on telnet's port, with the service started (a
-    connection) or not (refused). Dross answers on SSH's port at the same address, never on telnet's."""
+    connection) or not (refused). Dross answers on SSH's port at the same address, never on telnet's. `refused=False`:
+    only a connection counts, as XP's stack refuses telnet's port through a long shutdown too (2026-12-12: 75 s of
+    "Windows is shutting down" after a USB device XP has no driver for was plugged in, while the run waited)."""
     import socket
     sys.path.insert(0, str(VAIO))
     import xp
@@ -517,7 +519,7 @@ def xp_answers(timeout=3):
         with socket.create_connection((xp.HOST, 23), timeout=timeout):
             return True
     except ConnectionRefusedError:
-        return True
+        return refused
     except OSError:
         return False
 
@@ -598,7 +600,7 @@ def run_vaio(name, built, seconds):
             if dhcp.error:
                 raise SystemExit(f'{name}: cannot answer DHCP on {cable_dhcp.INTERFACE} ({dhcp.error}); Dross has no '
                                  f'address. End it with: cargo xtask stop {name}')
-            if xp_answers():
+            if xp_answers(refused=False):
                 save(out/'result.json', {'phase': 'finished', 'error': 'XP came back instead', 'dhcp': lines})
                 (STATE/name/'session.json').unlink(missing_ok=True)
                 raise SystemExit(f'{name}: XP answers on the cable again and Dross never did: GRUB did not take the run, '
