@@ -32,6 +32,8 @@ STEP_SEAT_KIND = {STEP_KEY: KIND_KEY, STEP_POINTER: KIND_POINTER, STEP_MOTION: K
 STAGE_NAMES = ['driver_to_seat', 'seat_to_app', 'app', 'app_to_server', 'server_wait', 'compose', 'copy', 'to_glass']
 # A burst of frames has settled after this long without one.
 QUIET_NS = 250_000_000
+# An app has finished starting once its window goes this long without a present.
+LAUNCH_QUIET_NS = 400_000_000
 
 
 class Mark:
@@ -370,8 +372,16 @@ def analyze(run):
                 'stages_ms': {name: stats([t[name] for t in times]) for name in
                               ['driver_to_seat', 'seat_to_app', 'app', 'app_to_server', 'server_wait', 'seat_to_compose',
                                'compose', 'copy', 'to_glass', 'input_to_copied', 'input_to_glass']}}
-            seat_numbers = {c.get('seat_number') for c in cs if 'seat' in c}
-            result['inputs'][key]['coalesced'] = sum('seat' in c for c in cs) - len(seat_numbers)
+            if key == 'pointer':
+                # Moves the window server read but drew no frame for before the next: a later frame shows them.
+                result['inputs'][key]['superseded'] = sum('seat' in c and 'glass' not in c for c in cs)
+            if scenario.get('bursts') and key in ('key press', 'modifier'):
+                # A key that opens or closes a window answers with a burst of frames (settled_ms), and the window it
+                # closes presents next when it opens again: a present is no answer to one key here.
+                for name in ('app', 'app_to_server', 'server_wait', 'compose', 'copy', 'to_glass', 'input_to_copied',
+                             'input_to_glass', 'seat_to_compose'):
+                    result['inputs'][key]['stages_ms'][name] = {'n': 0}
+                result['inputs'][key]['reached_glass'] = None
         active = None
         moving = [c for c in all_chains if c['kind'] in ('pointer', 'wheel') and 'seat' in c]
         if scenario.get('continuous') == 'inputs' and moving:
@@ -426,7 +436,8 @@ def launch_result(trace, launch):
     mine = [m for m in presents if m.arg == connection and m.time >= first.time and m.time < limit]
     last = mine[0]
     for m in mine[1:]:
-        if m.time - last.time > 1_000_000_000:
+        # A caret's blink (every half second or so) isn't the start still going.
+        if m.time - last.time > LAUNCH_QUIET_NS:
             break
         last = m
     frame = trace.frames.get((last.process, last.id))
@@ -502,8 +513,10 @@ def markdown(summary):
             t = s['settled_ms']
             lines.append(f'Settled (last frame of the burst) p50/p95/max: {t["p50"]}/{t["p95"]}/{t["max"]} ms over {t["n"]}.')
         for group, g in s.get('inputs', {}).items():
-            lines += ['', f'{group}: {g["injected"]} injected, {g["reached_seat"]} reached the seat, {g["reached_glass"]} '
-                      f'reached glass, {g["coalesced"]} coalesced with the next.', '',
+            glass = (f', {g["reached_glass"]} reached glass' if g['reached_glass'] is not None else
+                     ' (see settled for when the screen did)')
+            superseded = (f', {g["superseded"]} drew no frame of their own (a later frame shows a move; a click in place draws none)' if 'superseded' in g else '')
+            lines += ['', f'{group}: {g["injected"]} injected, {g["reached_seat"]} reached the seat{glass}{superseded}.', '',
                       '| stage | n | p50 ms | p95 ms | max ms |', '|---|---:|---:|---:|---:|']
             for stage, st in g['stages_ms'].items():
                 if st.get('n'):

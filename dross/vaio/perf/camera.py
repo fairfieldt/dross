@@ -18,7 +18,7 @@ for every flip (it hides in `a`).
 Video only: the camera is opened by name with no audio device (screen.py's `NAME:none`), and nothing here lists,
 opens or probes a microphone.
 
-  camera.py run [--camera NAME] [--seconds 150] [--region X,Y,W,H]    records, runs the scenario on the VAIO, analyzes
+  camera.py run [--camera NAME] [--slow 3] [--region X,Y,W,H]    records, runs the scenario on the VAIO, analyzes
   camera.py analyze VIDEO --run RUN_DIR [--region X,Y,W,H] [--out DIR]  the fit from a recording and a run
 
 `run` writes ~/dev/dross/results/vaio-perf-camera-STAMP/ with video.mkv, the run's directory beside it, luma.csv
@@ -37,6 +37,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 import marks  # noqa: E402
+import scenarios  # noqa: E402
 import screen  # noqa: E402  (vaio/screen.py: the camera by name, video only)
 
 RESULTS = Path.home()/'dev/dross/results'
@@ -185,7 +186,9 @@ def run(args):
     video = out/'video.mkv'
     if not screen.wait_for(args.camera, 0):
         raise SystemExit(f'the camera "{args.camera}" is not plugged in')
-    ffmpeg = record(args.camera, video, args.seconds)
+    # The scenario's length, and the boot of its script and the SSH round trips around it.
+    seconds = args.seconds or round(scenarios.camera(1, args.slow).seconds()) + 60
+    ffmpeg = record(args.camera, video, seconds)
     try:
         time.sleep(5)
         perf = subprocess.run([sys.executable, str(HERE/'perf.py'), 'run', '--target', args.target, '--scenarios',
@@ -205,7 +208,7 @@ def main():
     r = sub.add_parser('run')
     r.add_argument('--camera', default=screen.CAMERA)
     r.add_argument('--target', default='vaio')
-    r.add_argument('--seconds', type=int, default=150)
+    r.add_argument('--seconds', type=int, help='how long to record (default: the scenario and a minute)')
     r.add_argument('--slow', type=float, default=1.0)
     a = sub.add_parser('analyze')
     a.add_argument('video', type=Path)
