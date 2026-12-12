@@ -579,6 +579,9 @@ fn main(boot: Handle) -> i32 {
             && !source.pending();
         if idle {
             let charge_at = charging.as_ref().map_or(u64::MAX, |o| o.next_ms().saturating_mul(1_000_000));
+            // Without a battery source (a graph with none, or one lost) there is no next query: `query_at` stays where
+            // it was, 0 where there never was one, which made this a 5 ms turn (200 wakes a second on the VAIO's VM).
+            let query_at = if source.lost() { u64::MAX } else { query_at };
             let until = query_at.min(charge_at).min(watches.unwrap_or(u64::MAX)).max(sys::after_ms(5)).min(sys::after_ms(1000));
             let _ = sys::notify_wait(wake, prompt.deadline().map_or(until, |deadline| until.min(deadline)));
         } else {
