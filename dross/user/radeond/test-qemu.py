@@ -8,10 +8,15 @@ faults on any instruction a Pentium lacks.
   i586/build.sh bundle radeond user/radeond/tests/qemu.conf pcid radeond radeond=radeond-check
   user/radeond/test-qemu.py target/i586/radeond.kernel target/i586/radeond.bundle OUT [--accel kvm|tcg]
 
-The run passes when the seven screendumps (after the first PRESENT; with the hardware cursor at three places; after
-init restarts radeond; after init kills it; after the check releases the display) are the pattern with the cursor
-where the check says it is, the log has radeond's and the check's lines in order and no failure, and the guest ends
-through the debug exit port with the kernel's "ok". OUT gets the kernel's log and the screendumps as PNGs.
+The run passes when the eight screendumps (after the first PRESENT; with the hardware cursor at three places; with
+the 2D engine's black rectangle and copied tile; after init restarts radeond; after init kills it; after the check
+releases the display) are the pattern, with the engine's changes where the check made them and the cursor where it says
+it is, the log has radeond's and the check's lines in order and no failure, and the guest ends through the debug exit
+port with the kernel's "ok". OUT gets the kernel's log and the screendumps as PNGs.
+
+The engine's results on the screen show only because radeond rewrites a word of each page the engine wrote there:
+QEMU's ati-vga marks the wrong memory changed for a surface not at the start of video memory (ati_2d.c), so its
+display would keep the old picture. radeond-check reads every result back besides.
 
 What QEMU can't show: its ati-vga takes the mode from the CRTC's display sizes, pitch, offset and pixel format alone.
 It ignores the PLL (which reads as 0, so radeond programs it on every run), the sync and blanking timing, the panel
@@ -42,27 +47,37 @@ EXPECTED = [
     "radeond: no panel; CVT reduced blanking for the graph's size: 1280x600 at 53250 kHz",
     "radeond: set 1280x600, 32 bits, pitch 1280, at 0xd11000 of 16777216 bytes of video memory",
     "radeond: cursor: 7 shapes at 0xcf5000, shown from the window server's first frame",
+    "radeond: engine: a heap of 10268 KiB at 0x2ee000, below the cursor; video memory at 0x0 for the engine "
+    "(MC_FB_LOCATION 0x0); on QEMU, rewriting a word a page of what it writes on the surface",
     "radeond: 1002:5159 at ",
     "radeond-check: drew the pattern on 1280x600, pitch 1280, frame 1",
     "radeond-check: shown: the pattern, no cursor",
     "radeond-check: shown: the pattern, cursor at 200,100",
     "radeond-check: shown: the pattern, cursor at ",
     "radeond-check: shown: the pattern, cursor at 1000,500",
+    "radeond-check: engine: a heap of 10268 KiB, 4 bytes a pixel, offsets in 1024 and pitches in 64 bytes",
+    "radeond-check: engine: fills and copies in the heap as the CPU does them, and a fill past it refused",
+    "radeond-check: shown: the pattern, the engine's black 200x100 at 300,200 and the top left tile copied to 768,300, "
+    "cursor at 1000,500",
+    "radeond-check: engine: a 640x480 copy from the heap took ",
     "radeond: stopping, handing over the lease: Ok(())",
     "radeond: the registers already hold 1280x600 at 0xd11000; run 2 keeps the picture",
     "radeond: cursor: 7 shapes at 0xcf5000, as the last run left it",
     "radeond: resumed the scanout lease, held 1, frame 1",
+    "radeond-check: engine: at work after the restart",
     "radeond-check: the lease carried over the restart, frame 2",
     "radeond-check: shown: the pattern after a restart, cursor at 1000,500",
     "radeond: the registers already hold 1280x600 at 0xd11000; run 3 keeps the picture",
     "radeond: cursor: 7 shapes at 0xcf5000, as the last run left it",
+    "radeond-check: engine: at work after the crash",
     "radeond-check: after a crash, the lease ended and a new one holds the same pattern, frame 1",
     "radeond-check: shown: the pattern after a crash, cursor at 1000,500",
     "radeond-check: shown: the pattern after a release, no cursor",
     "radeond-check: passed",
     "init: all checks passed",
 ]
-FAILURES = ["panicked", "radeond: leaving the BIOS's mode", "radeond: no RV100", "check failed"]
+FAILURES = ["panicked", "radeond: leaving the BIOS's mode", "radeond: no RV100", "check failed", "radeond: no engine",
+            "radeond: engine: no progress"]
 
 
 def pattern():
@@ -75,6 +90,18 @@ def pattern():
         row[2::3] = bytes(((x >> 8) * 32 + (y >> 8) * 16) & 0xff for x in range(WIDTH))
         rows.append(bytes(row))
     return b''.join(rows)
+
+
+def engine_picture(plain):
+    """The pattern with the engine's changes radeond-check makes: the top left 256x256 tile copied to (768, 300), then
+    a black 200x100 rectangle at (300, 200)."""
+    picture = bytearray(plain)
+    for y in range(256):
+        start = ((300 + y) * WIDTH + 768) * 3
+        picture[start:start + 256 * 3] = plain[y * WIDTH * 3:(y * WIDTH + 256) * 3]
+    for y in range(200, 300):
+        picture[(y * WIDTH + 300) * 3:(y * WIDTH + 500) * 3] = bytes(200 * 3)
+    return bytes(picture)
 
 
 def cursor_square(what):
@@ -177,6 +204,7 @@ def main():
          '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-qmp', f'unix:{socket_path},server=on,wait=off',
          '-kernel', str(arguments.kernel), '-initrd', str(arguments.bundle)])
     expected = pattern()
+    engine = engine_picture(expected)
     problems = []
     try:
         monitor = Monitor(socket_path)
@@ -200,10 +228,11 @@ def main():
                 what = marks[shown - 1].split('radeond-check: shown: ', 1)[1]
                 if (width, height) != (WIDTH, HEIGHT):
                     problems.append(f'{picture.name} ({what}) is {width}x{height}')
-                elif problem := compare(pixels, expected, what):
+                elif problem := compare(pixels, engine if "the engine's" in what else expected, what):
                     problems.append(f'{picture.name} ({what}): {problem}')
                 else:
                     print(f'test-qemu.py: {picture.name} ({what}): the pattern'
+                          + (", with the engine's changes" if "the engine's" in what else '')
                           + (f', and the cursor drawn at {cursor_square(what)[:2]}' if cursor_square(what) else ''))
             time.sleep(0.1)
         status = qemu.wait(10)
@@ -223,8 +252,8 @@ def main():
             break
         at = found + len(line)
     problems += [f'the log has "{mark}"' for mark in FAILURES if mark in text]
-    if shown != 7:
-        problems.append(f'{shown} screendumps, not 7')
+    if shown != 8:
+        problems.append(f'{shown} screendumps, not 8')
     for problem in problems:
         print(f'test-qemu.py: {problem}', file=sys.stderr)
     print(f'test-qemu.py: {"failed" if problems else "passed"} ({log})')

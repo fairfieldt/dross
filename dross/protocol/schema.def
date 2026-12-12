@@ -244,6 +244,12 @@ ORDINAL SCANOUT VIEW 3
 # A display driver's hardware cursor, beside its scanout (crate oscar-scanout, `cursor`; gpud on Cedar and radeond
 # serve it): one-way 12-byte messages, a shape u32 and the hot spot's x and y as i32. No header, no reply.
 PROTOCOL CURSOR 0x53525543 1
+# A display driver's 2D engine, beside its scanout (crate oscar-scanout, `engine`; radeond serves it): requests start
+# with an op u32; HELLO answers the heap of video memory lent with it, RUN carries a count and 32-byte fill and copy ops
+# and is answered once the engine has finished them.
+PROTOCOL ENGINE 0x4e474e45 1
+ORDINAL ENGINE HELLO 1
+ORDINAL ENGINE RUN 2
 # Input on the window server's trusted seat channel (dross_rt::seat): desktop/core/src/protocol.rs's packets,
 # `OSCR` header, so major is that file's VERSION. Ordinals are its ops; a few share one and differ in length.
 # Several writers share the channel. The header's window field is the writer (an id it keeps on every run, 0 for one

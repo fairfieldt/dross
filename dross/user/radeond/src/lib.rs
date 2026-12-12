@@ -6,6 +6,7 @@
 extern crate std;
 
 pub mod bios;
+pub mod engine;
 pub mod pll;
 
 /// What makes a table, a mode or a set of dividers unusable, for the log.
@@ -321,7 +322,7 @@ pub mod cursor {
 pub struct Surface {
     /// From the start of video memory.
     pub offset: u64,
-    /// Pixels a line, a whole number of the CRTC's 8-pixel units.
+    /// Pixels a line: a whole number of the CRTC's 8-pixel units and of the 2D engine's 64 bytes (`engine`).
     pub pitch: u32,
     /// Whole pages.
     pub bytes: u64,
@@ -331,7 +332,7 @@ impl Surface {
     /// At the end of `vram` bytes, at a page that starts a line, so that the firmware's framebuffer at the start,
     /// where the kernel's console goes on drawing, stays clear of it if no larger than the surface.
     pub fn place(vram: u64, width: u32, height: u32) -> Result<Surface, Error> {
-        let pitch = width.div_ceil(8) * 8;
+        let pitch = width.div_ceil(16) * 16;
         let line = pitch as u64 * 4;
         let bytes = (line * height as u64).next_multiple_of(4096);
         let (mut a, mut b) = (line, 4096);
