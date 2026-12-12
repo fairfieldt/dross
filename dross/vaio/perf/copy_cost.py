@@ -57,15 +57,15 @@ def parse(text):
             continue
         row = dict(FIELD.findall(line[line.index('copy-cost: '):]))
         rows.append({k: (int(v) if v.isdigit() else v) for k, v in row.items()})
-    header = re.search(r'copy-cost: (firmware framebuffer|scanout surface) (\d+)x(\d+) stride (\d+)', text)
-    return {'display': header.group(1) if header else None,
-            'width': int(header.group(2)) if header else None, 'height': int(header.group(3)) if header else None,
-            'finished': 'copy-cost: finished' in text, 'rows': rows}
+    targets = {m.group(1): {'width': int(m.group(2)), 'height': int(m.group(3)), 'stride': int(m.group(4))}
+               for m in re.finditer(r'copy-cost: (\w+) (\d+)x(\d+) stride (\d+) px', text)}
+    return {'targets': targets, 'finished': 'copy-cost: finished' in text, 'rows': rows}
 
 
 def markdown(result, title):
-    out = [f'# {title}', '', f"{result['display']} {result['width']}x{result['height']}; times in ms, the median of "
-           'the rounds after the first (cold: the first round); MB/s from the median.', '',
+    geometry = ', '.join(f"{name} {t['width']}x{t['height']}" for name, t in result['targets'].items())
+    out = [f'# {title}', '', f"Targets: {geometry}. Times in ms: the median of the rounds after the first (cold: the "
+           'first round); MB/s from the median. vaio/perf/README.md says what each target is.', '',
            '| target | method | damage | pixels | rounds | cold ms | min ms | median ms | max ms | ns/pixel | MB/s |',
            '|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|']
     ms = lambda ns: f'{ns / 1e6:.3f}' if isinstance(ns, int) else '?'
