@@ -617,17 +617,31 @@ def link_up():
         return False
 
 
+def sc(xp, words, allowed=()):
+    """One `sc` command; its output. XP's sc.exe ends with status 0 whatever happened, so its failure is read from
+    what it prints ("[SC] OpenService FAILED 1060: ..."): an error unless its code is in ALLOWED."""
+    output, _ = xp.run(f'sc {words}')
+    failed = re.search(r'FAILED (\d+)', output)
+    if failed and int(failed.group(1)) not in allowed:
+        raise RuntimeError(f'on the VAIO, `sc {words}` failed:\n{output}')
+    return output
+
+
 def load_restart_driver(xp, driver):
     """Puts DRIVER (DrossRestart) at RESTART_DRIVER, as a kernel service started on demand, and starts it: XP's next
     shutdown then ends with a restart through the watchdog."""
-    xp.run(f'sc stop {RESTART_SERVICE}')  # a copy left loaded by a restart that didn't come
+    # A copy left loaded by a restart that didn't come is stopped first (1060: no such service yet; 1062: not
+    # started).
+    sc(xp, f'stop {RESTART_SERVICE}', allowed=(1060, 1062))
     put(xp, {driver: RESTART_DRIVER})
-    _, missing = xp.run(f'sc query {RESTART_SERVICE}')
-    if missing:
-        xp.check(f'sc create {RESTART_SERVICE} type= kernel start= demand error= ignore '
-                 f'binPath= \\??\\{RESTART_DRIVER} DisplayName= "Dross: restart through the watchdog"')
-    xp.check(f'sc start {RESTART_SERVICE}')
-    state = xp.check(f'sc query {RESTART_SERVICE}')
+    # XP's service manager makes the NT path (\??\C:\...) from the Win32 one itself; given an NT path it adds another.
+    if 'FAILED 1060' in sc(xp, f'query {RESTART_SERVICE}', allowed=(1060,)):
+        sc(xp, f'create {RESTART_SERVICE} type= kernel start= demand error= ignore binPath= {RESTART_DRIVER} '
+               'DisplayName= "Dross: restart through the watchdog"')
+    else:
+        sc(xp, f'config {RESTART_SERVICE} type= kernel start= demand error= ignore binPath= {RESTART_DRIVER}')
+    sc(xp, f'start {RESTART_SERVICE}')
+    state = sc(xp, f'query {RESTART_SERVICE}')
     if 'RUNNING' not in state:
         raise RuntimeError(f'{RESTART_SERVICE} did not start:\n{state}')
     print(f'xp.py: {RESTART_SERVICE} loaded: XP restarts through the watchdog')

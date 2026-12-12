@@ -229,35 +229,49 @@ class Unattended(unittest.TestCase):
                 xp.watchdog_value(seconds)
 
     def test_restart_driver_is_a_service_started_on_demand(self):
+        # XP's sc.exe ends with status 0 whatever happens; only its output says it failed.
         class Telnet:
-            def __init__(self, query):
-                self.commands, self.query = [], query
+            def __init__(self, installed):
+                self.commands, self.installed, self.running = [], installed, False
 
             def run(self, command, seconds=60):
                 self.commands.append(command)
-                return ('', 1060) if command.startswith('sc query') and not self.query else ('', 0)
-
-            def check(self, command, seconds=60):
-                self.commands.append(command)
-                if command.startswith('sc query'):
-                    self.query = True
-                    return 'SERVICE_NAME: DrossRestart\r\n        STATE              : 4  RUNNING\r\n'
-                return ''
+                if not self.installed and not command.startswith('sc create'):
+                    return '[SC] OpenService FAILED 1060:\r\n\r\nThe specified service does not exist.\r\n', 0
+                if command.startswith('sc create'):
+                    self.installed = True
+                    return '[SC] CreateService SUCCESS\r\n', 0
+                if command.startswith('sc stop'):
+                    return '[SC] ControlService FAILED 1062:\r\n\r\nThe service has not been started.\r\n', 0
+                if command.startswith('sc start'):
+                    self.running = True
+                return f'SERVICE_NAME: DrossRestart\r\n        STATE              : {4 if self.running else 1}  ' \
+                       f'{"RUNNING" if self.running else "STOPPED"}\r\n', 0
         saved = xp.put
         xp.put = lambda telnet, files: telnet.commands.append(('put', *files.values()))
         try:
-            fresh = Telnet(query=False)
+            fresh = Telnet(installed=False)
             xp.load_restart_driver(fresh, Path('drossrst.sys'))
             self.assertEqual(fresh.commands, [
                 'sc stop DrossRestart', ('put', 'C:\\dross\\drossrst.sys'), 'sc query DrossRestart',
-                'sc create DrossRestart type= kernel start= demand error= ignore binPath= \\??\\C:\\dross\\drossrst.sys '
+                'sc create DrossRestart type= kernel start= demand error= ignore binPath= C:\\dross\\drossrst.sys '
                 'DisplayName= "Dross: restart through the watchdog"',
                 'sc start DrossRestart', 'sc query DrossRestart'])
-            again = Telnet(query=True)
+            again = Telnet(installed=True)
             xp.load_restart_driver(again, Path('drossrst.sys'))
             self.assertFalse(any(isinstance(c, str) and c.startswith('sc create') for c in again.commands))
+            self.assertIn('sc config DrossRestart type= kernel start= demand error= ignore binPath= '
+                          'C:\\dross\\drossrst.sys', again.commands)
         finally:
             xp.put = saved
+
+    def test_sc_failure_is_read_from_its_output(self):
+        class Telnet:
+            def run(self, command, seconds=60):
+                return '[SC] StartService FAILED 2:\r\n\r\nThe system cannot find the file specified.\r\n', 0
+        with self.assertRaises(RuntimeError):
+            xp.sc(Telnet(), 'start DrossRestart')
+        self.assertIn('FAILED 2', xp.sc(Telnet(), 'start DrossRestart', allowed=(2,)))
 
     def test_boot_wants_the_driver_built(self):
         with self.assertRaises(RuntimeError):
