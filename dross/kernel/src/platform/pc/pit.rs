@@ -25,32 +25,34 @@ static PIT_PER_TICK: AtomicU64 = AtomicU64::new(0);
 /// Counter ticks in the longest stretch one count covers, less a margin.
 static STRETCH: AtomicU64 = AtomicU64::new(0);
 
-/// The time stamp counter's rate, measured over 20 ms of channel 2, three times: the median.
+/// The time stamp counter's rate, measured over 20 ms of channel 2, three times: the median, and the spread.
 pub fn calibrate() -> (u64, u64) {
-    const COUNT: u64 = HZ / 50;
-    let measure = || {
-        // SAFETY: the timer's and port B's fixed ports. Channel 2 is gated on with the speaker off, loaded in mode
-        // 0 (its output rises when the count runs out), and read back through port B.
-        unsafe {
-            outb(PORT_B, (inb(PORT_B) & !0x02) | 0x01);
-            outb(MODE, 0xb0);
-            outb(CHANNEL_2, COUNT as u8);
-            outb(CHANNEL_2, (COUNT >> 8) as u8);
-            let start = rdtsc();
-            let mut end = start;
-            // A machine whose channel 2 never finishes still boots: `init` refuses the rate this leaves.
-            for _ in 0..50_000_000u32 {
-                end = rdtsc();
-                if inb(PORT_B) & 0x20 != 0 {
-                    break;
-                }
-            }
-            (end - start) * HZ / COUNT
-        }
-    };
     let mut rates = [measure(), measure(), measure()];
     rates.sort_unstable();
     (rates[1], rates[2] - rates[0])
+}
+
+/// The time stamp counter's rate, over 20 ms of channel 2, which it spins for.
+pub fn measure() -> u64 {
+    const COUNT: u64 = HZ / 50;
+    // SAFETY: the timer's and port B's fixed ports. Channel 2 is gated on with the speaker off, loaded in mode
+    // 0 (its output rises when the count runs out), and read back through port B.
+    unsafe {
+        outb(PORT_B, (inb(PORT_B) & !0x02) | 0x01);
+        outb(MODE, 0xb0);
+        outb(CHANNEL_2, COUNT as u8);
+        outb(CHANNEL_2, (COUNT >> 8) as u8);
+        let start = rdtsc();
+        let mut end = start;
+        // A machine whose channel 2 never finishes still boots: `init` refuses the rate this leaves.
+        for _ in 0..50_000_000u32 {
+            end = rdtsc();
+            if inb(PORT_B) & 0x20 != 0 {
+                break;
+            }
+        }
+        (end - start) * HZ / COUNT
+    }
 }
 
 /// Channel 0 as a one-shot (mode 4: a strobe when the count written runs out), with nothing counting yet.

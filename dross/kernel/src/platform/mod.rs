@@ -85,12 +85,33 @@ pub fn cpu_idle_exit() {
     #[cfg(target_arch = "x86")]
     crate::board::wakes::halted();
 }
-/// What the platform adds to the vitals line (`watch`), at `now` (ticks): on a 32-bit PC, what woke the CPU.
+/// What the platform adds to the vitals line (`watch`), at `now` (ticks): on a 32-bit PC, LongRun's speed and window
+/// and what woke the CPU.
 pub fn vitals(line: &mut alloc::string::String, now: u64) {
     #[cfg(target_arch = "x86")]
-    crate::board::wakes::report(line, now);
+    {
+        crate::board::cpufreq::vitals(line);
+        crate::board::wakes::report(line, now);
+    }
     #[cfg(not(target_arch = "x86"))]
     let _ = (line, now);
+}
+/// `CPU_PERFORMANCE`'s READ: NotSupported where the kernel doesn't govern the CPU's speed through a window.
+pub fn cpu_performance() -> Result<dross_abi::cpu_performance::State, dross_abi::Error> {
+    #[cfg(target_arch = "x86")]
+    return crate::board::cpufreq::state();
+    #[cfg(not(target_arch = "x86"))]
+    Err(dross_abi::Error::NotSupported)
+}
+/// `CPU_PERFORMANCE`'s SET, its operands checked.
+pub fn set_cpu_performance(low: u8, high: u8, performance: bool) -> Result<(), dross_abi::Error> {
+    #[cfg(target_arch = "x86")]
+    return crate::board::cpufreq::set(low, high, performance);
+    #[cfg(not(target_arch = "x86"))]
+    {
+        let _ = (low, high, performance);
+        Err(dross_abi::Error::NotSupported)
+    }
 }
 /// The CPUs that do less work per clock (and use less energy for it), where light threads belong; zero where all CPUs
 /// are alike or the platform doesn't know.

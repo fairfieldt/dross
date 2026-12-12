@@ -7,6 +7,8 @@
 //! the loader brings is the boot bundle: init and everything it starts (`rv64/pack.py`).
 #[path = "../fdt/log.rs"]
 pub mod log;
+pub mod cpufreq;
+mod longrun;
 mod firmware;
 mod framebuffer;
 mod memory;
@@ -399,6 +401,9 @@ extern "C" fn boot_cpu(state: u64) -> ! {
     let (text_end, rodata_end) = (&raw const __text_end as u64, &raw const __rodata_end as u64);
     paging::init_kernel_space(boot.limit, DIRECT_MAP + (1 << 20), text_end, rodata_end);
     crate::irq::init();
+    // LongRun's window, before the clock is measured: the counter's rate at each end of its range decides where the
+    // speed may go (cpufreq.rs).
+    crate::board::cpufreq::init();
     let (hz, spread) = crate::pit::calibrate();
     crate::time::init(hz);
     crate::pit::init(hz);
@@ -517,6 +522,8 @@ fn start_init(boot: &Boot, acpi: Option<&firmware::Acpi>, display: Option<&multi
         // The interrupt controllers' sixteen lines.
         ("gsi", Kind::Gsi, crate::irq::LINE_COUNT),
         ("dma-physical", Kind::PhysicalDma, 1 << 32),
+        // The CPU's performance window (cpufreq.rs), for powerd: CPU_PERFORMANCE's SET, NotSupported without LongRun.
+        ("cpu-performance", Kind::CpuPerformance, 1),
     ] {
         add(&alloc::format!("resource/{name}"), Object::Resource(Arc::new(Resource::root(kind, size))), &mut text);
     }

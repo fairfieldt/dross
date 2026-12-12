@@ -1050,6 +1050,27 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch = "aarch64"))]
             { Err(Error::NotSupported) }
         }
+        sys::CPU_PERFORMANCE => {
+            use dross_abi::cpu_performance::{READ, SET, window};
+            match a[1] {
+                READ if a[0] == 0 && a[3..] == [0; 3] => {
+                    copy_out(&p, a[2], &crate::platform::cpu_performance()?.encode())?;
+                    Ok(0)
+                }
+                SET if a[5] == 0 => {
+                    let resource = get_obj!(
+                        p.handles.lock(),
+                        u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                        Resource,
+                        rights::WRITE
+                    )?;
+                    resource.check(Kind::CpuPerformance, 0, 1)?;
+                    let (low, high, performance) = window(a[2], a[3], a[4]).ok_or(Error::InvalidArgs)?;
+                    crate::platform::set_cpu_performance(low, high, performance).map(|()| 0)
+                }
+                _ => Err(Error::InvalidArgs),
+            }
+        }
         sys::MEMORY_TOTAL => Ok(crate::mem::total_bytes()),
         sys::HANDLE_CLOSE => close_handle(&p,a[0] as u32),
         sys::HANDLE_DUP => {
