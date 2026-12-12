@@ -873,6 +873,27 @@ class VaioDross(unittest.TestCase):
         self.assertTrue(commands[0].endswith('initctl restart boot-update'))
         self.assertEqual(ssh.call_args.args[0][-1], 'reboot')
 
+    def test_to_xp_ends_a_running_session_with_its_one_restart(self):
+        self.installed()
+        before = state(500, slots('boot', BOOT, OLD, f'{BOOT}-2'))
+        confirmed = state(80, slots('trial', BOOT, OLD), f'confirmed: ... (sha256 {BOOT})')
+        self.run_vaio([before, None, confirmed])
+        out = Path(platform.active_session('vaio')['out'])
+
+        def command(name, line, timeout=60):
+            return (0, 'other once: the next start is the other system\'s (request 3)\n' if line.startswith('cat') else '')
+        with mock.patch.object(platform, 'say'), mock.patch.object(platform.time, 'sleep'), \
+                mock.patch.object(platform, 'vaio_state', return_value=state(100, slots())), \
+                mock.patch.object(platform, 'dross_command', side_effect=command), \
+                mock.patch.object(platform, 'xp_telnet_answers', side_effect=[False, True]), \
+                mock.patch.object(platform.subprocess, 'run') as ssh:
+            platform.vaio_to_xp('vaio')
+        # One restart, and the session is over, recorded as gone to XP.
+        self.assertEqual([c.args[0][-1] for c in ssh.call_args_list], ['reboot'])
+        self.assertIsNone(platform.active_session('vaio'))
+        result = json.loads((out/'result.json').read_text())
+        self.assertEqual((result['phase'], result['went_to']), ('finished', 'xp'))
+
     def test_to_xp_refuses_during_an_unconfirmed_trial(self):
         with mock.patch.object(platform, 'vaio_state', return_value=state(100, slots('trial', BOOT, OLD, f'{BOOT}-2'))), \
                 mock.patch.object(platform, 'dross_command') as command, self.assertRaises(SystemExit):

@@ -144,7 +144,7 @@ list as `oscar-toolkit.ID`, beside the programs linked against it. A program `to
 
 Kits for one-off hardware checks still go through XP: `./vaio/xp.py from-dross` has the running Dross restart into XP
 once (boot-update writes `dross/other-once` in the slots, GRUB acts on each request once and remembers it in its own
-grubenv), then `./vaio/xp.py boot KERNEL BUNDLE` puts the kit in `C:\dross\kit.kernel` and `kit.bundle`, never where
+grubenv; a session `run` started ends with that restart, recorded as gone to XP, with no `stop` first), then `./vaio/xp.py boot KERNEL BUNDLE` puts the kit in `C:\dross\kit.kernel` and `kit.bundle`, never where
 the desktop or the slots are, and GRUB's one-run entry loads what grubenv's `dross_kernel` and `dross_bundle` name; XP
 comes back after the run whatever the default, and `./vaio/xp.py restart` returns to Dross. `./vaio/xp.py
 install|uninstall|status` remain for a machine not set up this way (the `vaio-xp` methods of `tools/platform.py`).

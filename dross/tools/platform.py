@@ -1244,8 +1244,10 @@ def stop_vaio_dross(name, session):
 def vaio_to_xp(name):
     """Restarts the VAIO from its Dross into Windows XP once, for a kit (vaio/xp.py boot) or anything else XP does:
     boot-update marks the slots for it (boot-slots' other_once), GRUB's next start is XP's entry, and every start
-    after that GRUB's default again (`xp.py restart` from XP, or a kit's run, comes back). Returns once XP answers."""
-    if active_session(name):
+    after that GRUB's default again (`xp.py restart` from XP, or a kit's run, comes back). Returns once XP answers.
+    A session `run` started on the resident Dross ends with that restart, recorded as gone to XP: no `stop` first."""
+    session = active_session(name)
+    if session and session.get('run') != 'vaio-dross':
         raise SystemExit(f'{name} is running a session; cargo xtask stop {name} first')
     state = vaio_state(name)
     if state is None:
@@ -1271,13 +1273,17 @@ def vaio_to_xp(name):
         result = answer[1].strip() if answer else ''
     if not result.startswith('other once'):
         raise SystemExit(f'{name}: boot-update: {result}')
-    say(f'{name}: boot-update: {result}; restarting')
+    say(f'{name}: boot-update: {result}; restarting' + (' (this ends the running session)' if session else ''))
     # Timed from the reboot sent: its SSH session may not end before the machine is off.
     started = time.monotonic()
     try:
         subprocess.run(dross_ssh(name, 'reboot'), stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     except subprocess.TimeoutExpired:
         pass
+    if session:
+        save(Path(session['out'])/'result.json', {'phase': 'finished', 'reboot_sent': True, 'ended_by': 'to XP once',
+                                                  'went_to': 'xp', 'boot_update': result, 'finished_utc': stamp()})
+        (STATE/name/'session.json').unlink(missing_ok=True)
     while not xp_telnet_answers():
         if time.monotonic()-started > VAIO_BACK_LIMIT:
             raise SystemExit(f'{name}: XP does not answer {VAIO_BACK_LIMIT // 60} minutes after the restart. '
