@@ -21,12 +21,44 @@ fn pattern(x: u32, y: u32) -> u32 {
     (x & 0xff) << 16 | (y & 0xff) << 8 | ((x >> 8) * 32 + (y >> 8) * 16) & 0xff
 }
 
-/// A surface: its pixels, mapped, and its size and pitch.
+/// A surface: its pixels, mapped, its size and pitch, and what its pixels are.
 struct Surface {
-    pixels: *mut u32,
+    pixels: *mut u8,
     width: u32,
     height: u32,
     pitch: u32,
+    format: scanout::Format,
+}
+impl Surface {
+    /// The pattern's pixel at (x, y) in this surface's format.
+    fn expected(&self, x: u32, y: u32) -> u32 {
+        self.format.encode(pattern(x, y))
+    }
+    fn at(&self, x: u32, y: u32) -> usize {
+        (y * self.pitch + x) as usize
+    }
+    /// # Safety
+    /// (x, y) is inside the surface.
+    unsafe fn write(&self, x: u32, y: u32, pixel: u32) {
+        // SAFETY: the surface is mapped for pitch x height pixels of its format.
+        unsafe {
+            match self.format {
+                scanout::Format::Xrgb8888 => (self.pixels as *mut u32).add(self.at(x, y)).write_volatile(pixel),
+                scanout::Format::Rgb565 => (self.pixels as *mut u16).add(self.at(x, y)).write_volatile(pixel as u16),
+            }
+        }
+    }
+    /// # Safety
+    /// As `write`.
+    unsafe fn read(&self, x: u32, y: u32) -> u32 {
+        // SAFETY: as `write`.
+        unsafe {
+            match self.format {
+                scanout::Format::Xrgb8888 => (self.pixels as *const u32).add(self.at(x, y)).read_volatile(),
+                scanout::Format::Rgb565 => (self.pixels as *const u16).add(self.at(x, y)).read_volatile() as u32,
+            }
+        }
+    }
 }
 
 fn send(channel: Handle, op: u32, argument: u32) {
@@ -49,10 +81,11 @@ fn acquire(channel: Handle) -> Surface {
     let word = |at: usize| u32::from_le_bytes(reply[at..at + 4].try_into().unwrap());
     let bytes = u64::from_le_bytes(reply[40..].try_into().unwrap());
     let (width, height, pitch) = (word(12), word(16), word(20));
-    assert!(pitch >= width && pitch as u64 * height as u64 * 4 <= bytes,
+    let format = scanout::Format::from_flags(word(36)).expect("ACQUIRE: a format this check knows");
+    assert!(pitch >= width && pitch as u64 * height as u64 * format.bytes() as u64 <= bytes,
             "ACQUIRE: {width}x{height}, pitch {pitch}, {bytes} bytes");
     let address = sys::vm_map(handles[0], 0, bytes, 0, vm::READ | vm::WRITE).expect("map the surface");
-    Surface { pixels: address as *mut u32, width, height, pitch }
+    Surface { pixels: address as *mut u8, width, height, pitch, format }
 }
 
 fn present(channel: Handle) -> u32 {
@@ -96,12 +129,13 @@ fn main(boot: Handle) -> i32 {
     assert_eq!((surface.width, surface.height), size, "the surface's size");
     for y in 0..surface.height {
         for x in 0..surface.width {
-            // SAFETY: (x, y) is inside the surface, which is mapped for pitch x height pixels.
-            unsafe { surface.pixels.add((y * surface.pitch + x) as usize).write_volatile(pattern(x, y)) };
+            // SAFETY: (x, y) is inside the surface.
+            unsafe { surface.write(x, y, surface.expected(x, y)) };
         }
     }
     let frame = present(channel);
-    println!("radeond-check: drew the pattern on {}x{}, pitch {}, frame {frame}", surface.width, surface.height, surface.pitch);
+    println!("radeond-check: drew the pattern on {}x{}, pitch {}, {} bits, frame {frame}", surface.width, surface.height,
+             surface.pitch, surface.format.bytes() * 8);
     shown("the pattern");
 
     initctl(&b, Op::Restart);
@@ -119,7 +153,7 @@ fn main(boot: Handle) -> i32 {
     let changed = (0..surface.height)
         .flat_map(|y| (0..surface.width).map(move |x| (x, y)))
         // SAFETY: as above, for the surface acquired again.
-        .filter(|&(x, y)| unsafe { surface.pixels.add((y * surface.pitch + x) as usize).read_volatile() } != pattern(x, y))
+        .filter(|&(x, y)| unsafe { surface.read(x, y) } != surface.expected(x, y))
         .count();
     assert_eq!(changed, 0, "pixels changed by the crash and restart");
     let frame = present(channel);
