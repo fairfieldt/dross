@@ -116,6 +116,8 @@ unsafe extern "C" {
     fn dross_acpi_find_devices(hid: *const c_char, user: *mut c_void) -> Status;
     fn dross_acpi_quiesce() -> Status;
     fn dross_acpi_sci_enabled() -> bool;
+    fn uacpi_acquire_global_lock(timeout: u16, seq: *mut u32) -> Status;
+    fn uacpi_release_global_lock(seq: u32) -> Status;
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -316,6 +318,20 @@ impl Runtime {
             return Err(INVALID_ARGUMENT);
         }
         unsafe { check(dross_acpi_watch(path.as_ptr(), token)) }
+    }
+    /// Run `f` holding the firmware's global lock (the FACS's, which SMM code
+    /// takes too), as AML does for a field declared with Lock: for the host's
+    /// own access to the EC registers such a field covers. Waits at most
+    /// `timeout_ms`.
+    pub fn with_global_lock<T>(&mut self, timeout_ms: u16, f: impl FnOnce() -> T) -> Result<T> {
+        if !self.initialized {
+            return Err(INVALID_ARGUMENT);
+        }
+        let mut seq = 0;
+        unsafe { check(uacpi_acquire_global_lock(timeout_ms, &mut seq))? };
+        let out = f();
+        unsafe { check(uacpi_release_global_lock(seq))? };
+        Ok(out)
     }
     /// Before a stop: disable every GPE and fixed event and clear what is
     /// latched, so nothing asserts the SCI once this owner's handlers go.

@@ -1,6 +1,7 @@
-//! The few ISA resource descriptors a legacy device's _CRS/_SRS carry (ACPI
-//! 6.5 section 6.4): IO ranges and IRQ masks. Everything else is kept by tag
-//! so a caller can tell it was there.
+//! The few resource descriptors a legacy device's or a PCI interrupt link's
+//! _CRS/_PRS/_SRS carry (ACPI 6.5 section 6.4): IO ranges, IRQ masks and
+//! extended interrupts. Everything else is kept by tag so a caller can tell it
+//! was there.
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +11,9 @@ pub enum Resource {
     FixedIo { base: u16, length: u8 },
     /// IRQ / IRQNoFlags: a mask of lines and, when present, the flags byte.
     Irq { mask: u16, flags: Option<u8> },
+    /// Extended Interrupt: its flags byte (bit 1 edge, bit 2 active-low, bit 3
+    /// shared) and its first line.
+    ExtendedIrq { flags: u8, first: u32 },
     /// Small descriptors by tag (bits 6:3), large ones by 0x80 | tag.
     Other(u8),
 }
@@ -47,8 +51,18 @@ pub fn parse(buffer: &[u8]) -> Option<Vec<Resource>> {
             at += 1 + len;
         } else {
             let len = u16::from_le_bytes([*buffer.get(at + 1)?, *buffer.get(at + 2)?]) as usize;
-            buffer.get(at + 3..at + 3 + len)?;
-            out.push(Resource::Other(head));
+            let body = buffer.get(at + 3..at + 3 + len)?;
+            if head == 0x89 {
+                if len < 6 || body[1] == 0 {
+                    return None;
+                }
+                out.push(Resource::ExtendedIrq {
+                    flags: body[0],
+                    first: u32::from_le_bytes(body[2..6].try_into().ok()?),
+                });
+            } else {
+                out.push(Resource::Other(head));
+            }
             at += 3 + len;
         }
     }
@@ -61,6 +75,29 @@ pub fn io_and_irq(base: u16, length: u8, irq: u8) -> [u8; 13] {
     let [lo, hi] = base.to_le_bytes();
     let [mlo, mhi] = (1u16 << (irq & 15)).to_le_bytes();
     [0x47, 0x01, lo, hi, lo, hi, 0x01, length, 0x22, mlo, mhi, 0x79, 0x00]
+}
+
+/// The template that sets a PCI interrupt link (PNP0C0F) to `line` through its
+/// _SRS: the kind of descriptor its _PRS offers, with that descriptor's flags.
+/// None when _PRS has no interrupt descriptor.
+pub fn link_template(possible: &[Resource], line: u8) -> Option<alloc::vec::Vec<u8>> {
+    possible.iter().find_map(|resource| match *resource {
+        Resource::Irq { flags: Some(flags), .. } => {
+            let [lo, hi] = (1u16 << (line & 15)).to_le_bytes();
+            Some(alloc::vec![0x23, lo, hi, flags, 0x79, 0x00])
+        }
+        Resource::Irq { flags: None, .. } => {
+            let [lo, hi] = (1u16 << (line & 15)).to_le_bytes();
+            Some(alloc::vec![0x22, lo, hi, 0x79, 0x00])
+        }
+        Resource::ExtendedIrq { flags, .. } => {
+            let mut out = alloc::vec![0x89, 0x06, 0x00, flags, 0x01];
+            out.extend_from_slice(&u32::from(line).to_le_bytes());
+            out.extend_from_slice(&[0x79, 0x00]);
+            Some(out)
+        }
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -89,6 +126,22 @@ mod tests {
             parse(&b),
             Some(alloc::vec![Resource::Other(0x86), Resource::Irq { mask: 0x200, flags: Some(0x18) }])
         );
+    }
+    #[test]
+    fn a_link_is_set_with_the_kind_of_descriptor_its_possible_settings_use() {
+        // QEMU's LNKA: Interrupt (ResourceConsumer, Level, ActiveHigh, Shared) {5, 10, 11}.
+        let prs = [0x89, 0x0e, 0x00, 0x09, 0x03, 5, 0, 0, 0, 10, 0, 0, 0, 11, 0, 0, 0, 0x79, 0x00];
+        let possible = parse(&prs).unwrap();
+        assert_eq!(possible, alloc::vec![Resource::ExtendedIrq { flags: 0x09, first: 5 }]);
+        let srs = link_template(&possible, 9).unwrap();
+        assert_eq!(srs, alloc::vec![0x89, 6, 0, 0x09, 1, 9, 0, 0, 0, 0x79, 0]);
+        // QEMU's _SRS takes the line as the dword at 5.
+        assert_eq!(u32::from_le_bytes(srs[5..9].try_into().unwrap()), 9);
+        assert_eq!(parse(&srs), Some(alloc::vec![Resource::ExtendedIrq { flags: 0x09, first: 9 }]));
+        // A PIIX-era BIOS's link: IRQ (Level, ActiveLow, Shared) {3,4,5,7,9,10,11,12,14,15}.
+        let possible = parse(&[0x23, 0xb8, 0xde, 0x18, 0x79, 0x00]).unwrap();
+        assert_eq!(link_template(&possible, 9).unwrap(), alloc::vec![0x23, 0x00, 0x02, 0x18, 0x79, 0x00]);
+        assert_eq!(link_template(&[Resource::Other(0x86)], 9), None);
     }
     #[test]
     fn a_template_without_its_end_tag_or_with_a_short_descriptor_is_refused() {
