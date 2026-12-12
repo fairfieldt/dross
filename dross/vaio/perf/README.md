@@ -75,12 +75,16 @@ when nobody reads it. A mark is one system call that takes no lock and allocates
 | COPIED | `Display::present_damage`, after the copy's fence | the damage is in video memory | the frame; pixels copied; first and last damaged rows |
 | SCANOUT | radeond, as it answers PRESENT | the display driver's answer, with the CRTC's current line (`CRTC_VLINE_CRNT_VLINE`) | radeond's frame; the line; the vertical total |
 | MODE | radeond, at start and every 1024 frames | pixel clock, size and totals | |
+| CURSOR | radeond's cursor thread, as it sets the M6's hardware cursor (`Cursor::moved`) | the pointer is on the display without a frame | the pointer's place, as SEAT's |
+| LINE | the kernel (`platform/pc/irq.rs`), as a driver reopens an interrupt line | the line was shut 4 ms or more (its microseconds); the process is the driver that answered | the line |
 | SCENARIO | the runner and the injector | a scenario's start (arg2 1), end (2), an app start (3) | the scenario's number |
 
 `vaio/perf/marks.py` follows each injected input along these ids: INJECTED, the injector's next INPUT, the SEAT read
 of the same key (or the same place and button), the client's APP_INPUT with that seat number, that client's next
 APP_PRESENT, the PRESENT with its serial, and that frame's COMPOSE, COMPOSED and COPIED. The pointer, which windowd
-draws itself, goes from SEAT to the first frame composed after it and before the next seat read. Glass is when the
+draws itself, goes from SEAT to the first frame composed after it and before the next seat read; with the VAIO's
+hardware cursor (vaio.toml's `cursor`; vaio-vm has none), also to the CURSOR mark at its place (`input_to_cursor`,
+which the pointer budget then uses), since windowd's seat thread moves the cursor before its main loop reads the input. Glass is when the
 scan reaches the frame's last damaged row, projected from SCANOUT's line and MODE's timing; where the driver reads no
 line (QEMU's RV100 always reads 0) it is the copy's end, and the report says which it used. Whether the line read on
 the M6 means what the projection assumes is what the camera check is for.
@@ -107,6 +111,7 @@ that disconnects leaves its script playing to its END. `vaio/perf/scenarios.py` 
 
 | scenario | what it does |
 |---|---|
+| `idle` | nothing for 30 s (`--slow 3`: 90 s): what the desktop does by itself; no sample in the middle, so the runner's SSH stays out of it |
 | `typing` | 200 characters into the Terminal at 10 a second (each key held 40 ms, Shift where needed), then Enter |
 | `output` | `seq 1 3000` in the Terminal: a long output scrolling by |
 | `scroll` | the wheel over the Terminal: 30 notches back and 30 forward at 12 a second |
@@ -120,11 +125,13 @@ that disconnects leaves its script playing to its END. `vaio/perf/scenarios.py` 
 launcher first opens it (title bar at y 52, x 80 to 842); a lane that moves it changes `scenarios.TEXT` and `TITLE`.
 
 Each run writes `~/dev/dross/results/vaio-perf-<sha>-<target>-<label>-<time>/`: `run.json` (what ran and the
-`/proc/stat` and `/proc/meminfo` samples before, halfway and after each scenario), `trace.bin` (every record read),
+`/proc/stat`, `/proc/meminfo` and `/proc/PID/stat` samples before, halfway and after each scenario), `trace.bin` (every record read),
 `summary.json` and `summary.md`: per scenario and input kind, each stage's p50, p95 and max; frames, their intervals
 and the refreshes missed while the input kept the display moving; compose and copy times; for the launcher the time
 to the last frame of the burst each key sets off; launch times (to the new window's first frame, and to its last
-present before 400 ms of quiet); CPU busy; free memory before, during and after. Percentiles are
+present before 400 ms of quiet); CPU busy, and the ten processes that used most of it (from `/proc/PID/stat` before and
+after, in 10 ms ticks) with the busy time no process was charged with; the interrupt lines shut 4 ms or more and which
+driver answered; free memory before, during and after; and the draft budgets (section 6) met or not. Percentiles are
 sorted[ceil(n p / 100) - 1], as the typing-latency branch's.
 
 ### An A/B for a lane, on vaio-vm
@@ -152,8 +159,22 @@ python3 vaio/perf/perf.py report RUN_DIR --compare BASE_RUN_DIR   # again, from 
 
 ## 5. On the machine
 
-Nobody needs to be at the VAIO for these (vaio/README.md: `cargo xtask` drives it through XP over the direct cable).
-From a checkout of this branch, or of a lane's branch with it merged:
+Every piece is in the normal image: the ring is the kernel's, `/dev/trace` and `/dev/seat-inject` are unixd's, and the
+injector is a line in vaio.toml. A VAIO image needs this branch merged into it, nothing more. Nobody needs to be at the
+machine.
+
+On Dross resident on the VAIO's disk, over SSH (the image's commit as `--source`; the run names its directory with it):
+
+```sh
+python3 vaio/perf/perf.py run --target vaio --ssh "ssh -i KEY root@ADDRESS" --source SHA --slow 3 \
+    --scenarios idle --label idle                                # who uses the idle desktop's CPU, and long line shuts
+python3 vaio/perf/perf.py run --target vaio --ssh "ssh -i KEY root@ADDRESS" --source SHA --slow 3 \
+    --apps all --label machine                                   # everything; the apps last
+```
+
+Run `idle` a few minutes after start-up: the first minute's start-up work is not the idle desktop. The typing, output
+and scroll scenarios click into the Terminal where it first opens (title bar at y 52, text at 460,330); start from the
+desktop as the boot leaves it. Through XP instead (vaio/README.md: `cargo xtask` drives it over the direct cable):
 
 ```sh
 cargo xtask build vaio && cargo xtask install vaio
@@ -162,11 +183,11 @@ python3 vaio/perf/perf.py run --target vaio --slow 3 --apps all --label machine
 cargo xtask stop vaio                                          # a shell's reboot, back to XP
 ```
 
-`--slow 3` triples the waits between scenarios and for the end marks, not the input's pace. The run writes
-`~/dev/dross/results/vaio-perf-<sha>-vaio-machine-<time>/`; `perf.py report RUN --compare VM_RUN` sets it beside a
-vaio-vm run. Where radeond reads a moving scan line from the M6 (not yet seen: the report's first line says whether
-it did), glass is the scan reaching the last damaged row; otherwise the copy's end, as on vaio-vm. The copy-cost kit
-(section 1) also prints what a trace mark costs there (`copy-cost summary: a trace mark N ns`).
+`--slow 3` triples the waits between scenarios, for the end marks and the idle scenario's length, not the input's
+pace. The run writes `~/dev/dross/results/vaio-perf-<sha>-vaio-<label>-<time>/`; `perf.py report RUN --compare VM_RUN`
+sets it beside a vaio-vm run. Where radeond reads a moving scan line from the M6 (not yet seen: the report's first line
+says whether it did), glass is the scan reaching the last damaged row; otherwise the copy's end, as on vaio-vm. The
+copy-cost kit (section 1) also prints what a trace mark costs there (`copy-cost summary: a trace mark N ns`).
 
 ## 7. Camera check (written, not yet run)
 

@@ -394,6 +394,10 @@ impl Cursor {
             let start = sys::clock();
             self.apply();
             let took = sys::clock() - start;
+            if self.shown {
+                // Where the pointer reaches the display (vaio/perf).
+                sys::trace_mark(dross_abi::trace::CURSOR, (x as u32) << 16 | (y as u32 & 0xffff), shape, read as u32);
+            }
             self.set += 1;
             self.set_ns += took;
             self.set_most_ns = self.set_most_ns.max(took);

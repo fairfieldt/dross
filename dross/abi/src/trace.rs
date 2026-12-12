@@ -45,6 +45,9 @@ pub const MODE: u32 = 12;
 /// microseconds; the record's process: the driver that answered.
 pub const LINE: u32 = 13;
 pub const LINE_MARK_US: u32 = 4000;
+/// A display driver set its hardware cursor's position: the pointer is where the scan next passes it, with no frame.
+/// id: the pointer's place, x << 16 | y (as SEAT's arg2); arg: the shape; arg2: the window server's messages it covers.
+pub const CURSOR: u32 = 14;
 /// A scenario's own mark (vaio/perf): id and the args are the scenario's. A root shell writes them to /dev/trace, and
 /// the injector marks its scripts' MARK and END steps as INJECTED's.
 pub const SCENARIO: u32 = 20;

@@ -20,7 +20,8 @@ from pathlib import Path
 
 RECORD = struct.Struct('<6IQ')
 STAGES = {1: 'INPUT', 2: 'INJECTED', 3: 'SEAT', 4: 'DELIVERED', 5: 'APP_INPUT', 6: 'APP_PRESENT', 7: 'PRESENT',
-          8: 'COMPOSE', 9: 'COMPOSED', 10: 'COPIED', 11: 'SCANOUT', 12: 'MODE', 13: 'LINE', 20: 'SCENARIO'}
+          8: 'COMPOSE', 9: 'COMPOSED', 10: 'COPIED', 11: 'SCANOUT', 12: 'MODE', 13: 'LINE', 14: 'CURSOR',
+          20: 'SCENARIO'}
 NUMBER = {name: number for number, name in STAGES.items()}
 KIND_KEY, KIND_MOTION, KIND_BUTTON, KIND_WHEEL, KIND_POINTER, KIND_OTHER = 1, 2, 3, 4, 5, 15
 RELEASE = 1 << 15
@@ -185,7 +186,9 @@ def chains(trace, start, end):
     Keys and wheel turns go the way a client answers them: SEAT's number is the serial of what the client takes
     (APP_INPUT), whose next present (APP_PRESENT, PRESENT by its serial) names the frame. The pointer, which the window
     server draws itself, and keys no client takes (the launcher's) go to the first frame composed after the seat read
-    and before the next one. A release, which nothing shows, stops at the client."""
+    and before the next one. Where the display driver has a hardware cursor (CURSOR marks), a pointer also goes to the
+    driver setting the cursor at its place: no frame carries a pointer that only moves. A release, which nothing shows,
+    stops at the client."""
     injected = [m for m in trace.by_stage[NUMBER['INJECTED']] if start <= m.time <= end]
     inputs = trace.by_stage[NUMBER['INPUT']]
     seats = trace.by_stage[NUMBER['SEAT']]
@@ -196,6 +199,7 @@ def chains(trace, start, end):
     for m in trace.by_stage[NUMBER['APP_PRESENT']]:
         app_presents[m.process].append(m)
     presents = trace.by_stage[NUMBER['PRESENT']]
+    cursors = trace.by_stage[NUMBER['CURSOR']]
     used_seats = set()
     out = []
     for inj in injected:
@@ -236,6 +240,11 @@ def chains(trace, start, end):
         used_seats.add(seat.number)
         c['seat'] = seat.time
         c['seat_number'] = seat.id
+        if kind == KIND_POINTER and cursors:
+            # windowd's seat thread moves the cursor before its main loop reads the input (SEAT): from the writer's mark.
+            moved = trace.after(cursors, c['input'], lambda m: m.id == seat.arg2)
+            if moved is not None and moved.time - c['input'] < 1_000_000_000:
+                c['cursor'] = moved.time
         taken = [m for m in app_inputs.get(seat.id, []) if m.time >= seat.time - 1_000_000]
         if taken:
             c['app_input'] = taken[0].time
@@ -271,7 +280,8 @@ def stage_times(c):
               'app_to_server': d('app_present', 'present'), 'server_wait': d('present', 'compose'),
               'seat_to_compose': d('seat', 'compose') if c.get('by') == 'next frame' else None,
               'compose': d('compose', 'composed'), 'copy': d('composed', 'copied'), 'to_glass': d('copied', 'glass'),
-              'input_to_copied': d('input', 'copied'), 'input_to_glass': d('input', 'glass')}
+              'input_to_copied': d('input', 'copied'), 'input_to_glass': d('input', 'glass'),
+              'input_to_cursor': d('input', 'cursor')}
     return stages
 
 
@@ -415,10 +425,11 @@ def analyze(run):
                 'reached_glass': sum('glass' in c for c in cs),
                 'stages_ms': {name: stats([t[name] for t in times]) for name in
                               ['driver_to_seat', 'seat_to_app', 'app', 'app_to_server', 'server_wait', 'seat_to_compose',
-                               'compose', 'copy', 'to_glass', 'input_to_copied', 'input_to_glass']}}
+                               'compose', 'copy', 'to_glass', 'input_to_copied', 'input_to_glass', 'input_to_cursor']}}
             if key == 'pointer':
                 # Moves the window server read but drew no frame for before the next: a later frame shows them.
-                result['inputs'][key]['superseded'] = sum('seat' in c and 'glass' not in c for c in cs)
+                result['inputs'][key]['superseded'] = sum('seat' in c and 'glass' not in c and 'cursor' not in c
+                                                          for c in cs)
             if scenario.get('bursts') and key in ('key press', 'modifier'):
                 # A key that opens or closes a window answers with a burst of frames (settled_ms), and the window it
                 # closes presents next when it opens again: a present is no answer to one key here.
@@ -542,7 +553,10 @@ def budget_rows(summary):
         s = summary['scenarios'].get(scenario, {})
         value = None
         if section == 'inputs':
-            value = s.get('inputs', {}).get(group, {}).get('stages_ms', {}).get(metric, {}).get(p)
+            stages = s.get('inputs', {}).get(group, {}).get('stages_ms', {})
+            if scenario == 'pointer' and (stages.get('input_to_cursor') or {}).get(p) is not None:
+                metric = 'input_to_cursor'   # a hardware cursor: the pointer moves without a frame
+            value = stages.get(metric, {}).get(p)
         elif section == 'settled_ms':
             value = s.get('settled_ms', {}).get(p)
         elif section == 'cpu':
