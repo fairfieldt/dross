@@ -103,6 +103,33 @@ macro_rules! main {
             $f(h)
         }
     };
+    // The program states the most its main thread's stack needs, in bytes: on a 32-bit machine (the VAIO's 112 MB,
+    // where every process's pinned 1 MiB adds up) the kernel gives it that much, whole pages and at least 16 KiB, rather
+    // than 1 MiB (kernel/src/process.rs). A note in the executable says so (StackNote); elsewhere it has no effect yet.
+    ($f:path, stack = $bytes:expr) => {
+        $crate::main!($f);
+        #[cfg(target_pointer_width = "32")]
+        #[used]
+        #[unsafe(link_section = ".note.dross")]
+        static __DROSS_STACK: $crate::StackNote = $crate::StackNote::new($bytes);
+    };
+}
+
+/// An ELF note (user/user.ld keeps `.note.dross` in a PT_NOTE) by which a program states the bytes its main thread's
+/// stack needs: owner `Dross`, type `STACK_NOTE`, a 32-bit little-endian byte count (dross_abi::layout::STACK_NOTE).
+#[repr(C, align(4))]
+pub struct StackNote {
+    name_bytes: u32,
+    description_bytes: u32,
+    kind: u32,
+    name: [u8; 8],
+    bytes: u32,
+}
+impl StackNote {
+    pub const fn new(bytes: usize) -> Self {
+        assert!(bytes > 0 && bytes <= u32::MAX as usize);
+        Self { name_bytes: 6, description_bytes: 4, kind: dross_abi::layout::STACK_NOTE, name: *b"Dross\0\0\0", bytes: bytes as u32 }
+    }
 }
 
 #[macro_export]

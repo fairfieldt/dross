@@ -24,6 +24,11 @@ pub const fn in_user_hole(start: u64, end: u64) -> bool {
     start < USER_HOLE.1 && end > USER_HOLE.0
 }
 pub const STACK_TOP: u64 = USER_TOP - 0x10000;
+/// The type of a `Dross` ELF note (in a PT_NOTE) stating the bytes a native program's main stack needs, a 32-bit
+/// little-endian count (dross_rt's `main!(f, stack = BYTES)`): the kernel gives it that much, in whole pages and at
+/// least MIN_MAIN_STACK, where that is less than its usual 1 MiB.
+pub const STACK_NOTE: u32 = 1;
+pub const MIN_MAIN_STACK: u64 = 16 << 10;
 #[cfg(target_arch = "riscv64")]
 pub const AUTO_BASE: u64 = 0x1000_0000;
 // 32-bit x86: a gigabyte for what a program places itself (its image is at 4 MiB), two for everything else.

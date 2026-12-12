@@ -1,7 +1,8 @@
 //! Processes: an address space, a handle table, threads. `spawn` loads a static ELF executable from a memory
 //! object and starts its first thread with one handle (a bootstrap channel) in rdi. A read-only segment of an image no
 //! one can write (a boot module) is mapped from the image's own pages, shared by every process running it; every
-//! other segment is copied into memory of the process's own (`prepare`).
+//! other segment is copied into memory of the process's own (`prepare`). The first thread's stack is pinned memory:
+//! 1 MiB, or less where the program states it needs less (`stated_stack`).
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -505,12 +506,43 @@ mod elf {
     }
 }
 
-fn start_native(prepared: (Arc<Process>, u64, u64), cpu: u32) -> Result<Arc<Process>, Error> {
-    let (p, entry, arg) = prepared;
+fn start_native(prepared: (Arc<Process>, u64, u64, u64), cpu: u32) -> Result<Arc<Process>, Error> {
+    let (p, entry, arg, stack) = prepared;
     // As if called: the return address slot keeps rsp 8 mod 16 at entry.
     sched::spawn_user_with_bounds(p.clone(), cpu, entry, crate::arch::entry_stack(STACK_TOP), arg,
-        crate::arch::StackBounds { limit: STACK_TOP - STACK_SIZE, top: STACK_TOP })?;
+        crate::arch::StackBounds { limit: STACK_TOP - stack, top: STACK_TOP })?;
     Ok(p)
+}
+
+/// The bytes of main stack a program states it needs, from the notes in its PT_NOTE segment at `offset`, `bytes` long:
+/// a note owned by `Dross` of type STACK_NOTE with a 32-bit count (dross_rt's `main!(f, stack = BYTES)`), in whole
+/// pages and at least MIN_MAIN_STACK, where that is less than STACK_SIZE. None for a program that states nothing, or
+/// more, or whose notes don't read as notes: it gets STACK_SIZE, as every program did.
+fn stated_stack(image: &Memory, offset: u64, bytes: u64) -> Option<u64> {
+    use dross_abi::layout::{MIN_MAIN_STACK, STACK_NOTE};
+    let end = offset.checked_add(bytes.min(4096))?;
+    let mut at = offset;
+    while at.checked_add(12)? <= end {
+        let mut head = [0u8; 12];
+        image.read(at, &mut head).ok()?;
+        let (name, description, kind) = (u32_at(&head, 0) as u64, u32_at(&head, 4) as u64, u32_at(&head, 8));
+        let named = at + 12;
+        let described = named.checked_add(name.next_multiple_of(4))?;
+        let next = described.checked_add(description.next_multiple_of(4))?;
+        if next > end {
+            return None;
+        }
+        if (name, description, kind) == (6, 4, STACK_NOTE) {
+            let mut note = [0u8; 12];
+            image.read(named, &mut note).ok()?;
+            let stated = u64::from(u32_at(&note, 8));
+            if &note[..6] == b"Dross\0" && stated != 0 {
+                return Some(stated.next_multiple_of(4096).max(MIN_MAIN_STACK)).filter(|&stack| stack < STACK_SIZE);
+            }
+        }
+        at = next;
+    }
+    None
 }
 
 #[cfg(feature = "audit-test")]
@@ -540,13 +572,14 @@ fn shares_segment(image: &Memory, flags: u32, offset: u64, vaddr: u64, filesz: u
         && (offset + filesz).div_ceil(PAGE) * PAGE <= image.size()
 }
 
-/// Preparation owns all resources locally until the first thread is published.
+/// Preparation owns all resources locally until the first thread is published. The entry point, its argument and the
+/// first thread's stack size come back with the process.
 fn prepare(
     name: &str,
     image: &Arc<Memory>,
     bootstrap: Option<Entry>,
     account: Option<Arc<crate::account::Account>>,
-) -> Result<(Arc<Process>, u64, u64), Error> {
+) -> Result<(Arc<Process>, u64, u64, u64), Error> {
     let mut hdr = [0u8; elf::HEADER];
     image.read(0, &mut hdr).map_err(|_| Error::BadElf)?;
     if &hdr[..4] != b"\x7fELF"
@@ -566,10 +599,17 @@ fn prepare(
         None => Process::new(name)?,
     };
     prepare_step(0)?;
+    let mut stack_size = STACK_SIZE;
     for i in 0..phnum {
         let mut ph = [0u8; elf::PROGRAM_HEADER];
         let phaddr = phoff.checked_add(i * phentsize).ok_or(Error::BadElf)?;
         image.read(phaddr, &mut ph).map_err(|_| Error::BadElf)?;
+        // PT_NOTE: what the program says of itself.
+        if u32_at(&ph, 0) == 4 {
+            let (_, offset, _, filesz, _) = elf::segment(&ph);
+            stack_size = stated_stack(image, offset, filesz).unwrap_or(stack_size);
+            continue;
+        }
         if u32_at(&ph, 0) != 1 {
             continue;
         }
@@ -608,12 +648,12 @@ fn prepare(
         }
         prepare_step(1)?;
     }
-    let stack = Arc::new(Memory::anonymous_in(STACK_SIZE, false, false, p.account.clone())?);
+    let stack = Arc::new(Memory::anonymous_in(stack_size, false, false, p.account.clone())?);
     p.aspace.map(
         stack.clone(),
         0,
-        STACK_SIZE,
-        STACK_TOP - STACK_SIZE,
+        stack_size,
+        STACK_TOP - stack_size,
         vm::READ | vm::WRITE,
     )?;
     prepare_step(2)?;
@@ -623,11 +663,11 @@ fn prepare(
     };
     // 32-bit x86 passes arguments on the stack: the entry function finds its one where a caller would have put it.
     #[cfg(target_arch = "x86")]
-    stack.write(STACK_SIZE - crate::arch::ENTRY_ARGUMENT, &arg.to_le_bytes())?;
+    stack.write(stack_size - crate::arch::ENTRY_ARGUMENT, &arg.to_le_bytes())?;
     #[cfg(not(target_arch = "x86"))]
     drop(stack);
     prepare_step(3)?;
-    Ok((p, entry, arg))
+    Ok((p, entry, arg, stack_size))
 }
 
 #[cfg(feature = "audit-test")]
@@ -672,13 +712,76 @@ pub fn audit_prepare() {
         ));
         FAIL_STEP.store(-1, Ordering::Relaxed);
         assert_eq!(account.stats()[0], 0);
-        let (p, entry, arg) = prepare("launch-retry", &image, None, Some(account.clone())).unwrap();
-        assert_eq!((entry, arg), (0x400000, 0));
+        let (p, entry, arg, stack) = prepare("launch-retry", &image, None, Some(account.clone())).unwrap();
+        assert_eq!((entry, arg, stack), (0x400000, 0, STACK_SIZE));
         drop(p);
         assert_eq!(account.stats()[0], 0);
     }
     crate::println!("recovery: all 4 partial ELF preparation failures reclaim account and retry");
     audit_shared_segments(&elf, &account);
+    audit_stated_stack(&elf, &account);
+}
+
+/// A program's stated main stack (a `Dross` STACK_NOTE) is what it gets, in whole pages and at least MIN_MAIN_STACK,
+/// where that is less than 1 MiB; a program stating nothing, more, or in notes that don't read as notes gets 1 MiB.
+#[cfg(feature = "audit-test")]
+fn audit_stated_stack(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
+    use dross_abi::layout::{MIN_MAIN_STACK, STACK_NOTE};
+    // The one-segment program with a second program header, PT_NOTE, over `notes` at 512 in the file: where the
+    // header keeps the count, where the second program header is, and its offset and size fields.
+    #[cfg(not(target_arch = "x86"))]
+    let (count_at, ph_at, offset_at, filesz_at, width) = (56, 64 + 56, 8, 32, 8);
+    #[cfg(target_arch = "x86")]
+    let (count_at, ph_at, offset_at, filesz_at, width) = (44, 52 + 32, 4, 16, 4);
+    let program = |notes: &[u8]| {
+        let mut file = [0u8; 1024];
+        file[..128].copy_from_slice(elf);
+        file[count_at..count_at + 2].copy_from_slice(&2u16.to_le_bytes());
+        file[ph_at..ph_at + 4].copy_from_slice(&4u32.to_le_bytes());
+        file[ph_at + offset_at..ph_at + offset_at + width].copy_from_slice(&512u64.to_le_bytes()[..width]);
+        file[ph_at + filesz_at..ph_at + filesz_at + width].copy_from_slice(&(notes.len() as u64).to_le_bytes()[..width]);
+        file[512..512 + notes.len()].copy_from_slice(notes);
+        let image = Memory::anonymous(4096, false, false).unwrap();
+        image.write(0, &file).unwrap();
+        Arc::new(image)
+    };
+    let note = |owner: &[u8; 8], kind: u32, bytes: u32| {
+        let mut n = [0u8; 24];
+        n[..4].copy_from_slice(&6u32.to_le_bytes());
+        n[4..8].copy_from_slice(&4u32.to_le_bytes());
+        n[8..12].copy_from_slice(&kind.to_le_bytes());
+        n[12..20].copy_from_slice(owner);
+        n[20..24].copy_from_slice(&bytes.to_le_bytes());
+        n
+    };
+    let dross = b"Dross\0\0\0";
+    let mut other_first = [0u8; 48];
+    other_first[..24].copy_from_slice(&note(b"GNU\0\0\0\0\0", 3, 64 << 10));
+    other_first[24..].copy_from_slice(&note(dross, STACK_NOTE, 96 << 10));
+    let mut overlong = note(dross, STACK_NOTE, 64 << 10);
+    overlong[..4].copy_from_slice(&4096u32.to_le_bytes());
+    let cases: [(&str, &[u8], u64); 8] = [
+        ("64 KiB", &note(dross, STACK_NOTE, 64 << 10), 64 << 10),
+        ("part of a page", &note(dross, STACK_NOTE, 5000), 8 << 10),
+        ("below the least", &note(dross, STACK_NOTE, 1), MIN_MAIN_STACK),
+        ("after another note", &other_first, 96 << 10),
+        ("more than 1 MiB", &note(dross, STACK_NOTE, 2 << 20), STACK_SIZE),
+        ("another owner", &note(b"Drosz\0\0\0", STACK_NOTE, 64 << 10), STACK_SIZE),
+        ("past its segment", &overlong, STACK_SIZE),
+        ("nothing", &[], STACK_SIZE),
+    ];
+    for (name, notes, expected) in cases {
+        let before = account.stats()[0];
+        let (p, _, _, stack) = prepare(name, &program(notes), None, Some(account.clone())).unwrap();
+        assert_eq!(stack, expected, "{name}");
+        let (backing, offset) = p.aspace.lookup(STACK_TOP - 4096).unwrap();
+        assert_eq!((backing.size(), offset), (expected, expected - 4096), "{name}: the stack mapping");
+        assert!(p.aspace.lookup(STACK_TOP - expected - 4096).is_none(), "{name}: nothing below the stack");
+        assert!(account.stats()[0] - before >= expected, "{name}: charged for its stack");
+        drop(p);
+    }
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("recovery: a program's stated main stack is what it gets, in pages, at least the least; 1 MiB otherwise");
 }
 
 /// A boot module's read-only segment is its own page in the process, charged to no one; a writable segment, one with
@@ -713,7 +816,7 @@ fn audit_shared_segments(elf: &[u8; 128], account: &Arc<crate::account::Account>
     set(&mut whole, memsz_at, 128);
     let image = module(&whole);
     let before = account.stats()[0];
-    let (p, entry, _) = prepare("shared-launch", &image, None, Some(account.clone())).unwrap();
+    let (p, entry, ..) = prepare("shared-launch", &image, None, Some(account.clone())).unwrap();
     assert_eq!(entry, 0x400000);
     let (backing, offset) = p.aspace.lookup(0x400000).unwrap();
     assert!(Arc::ptr_eq(&backing, &image) && offset == 0, "a module's read-only segment is mapped from the module");
