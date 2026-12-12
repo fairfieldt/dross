@@ -2,7 +2,9 @@
 //! its screen and a camera reading it. The VAIO has no serial port, and its video BIOS may leave the kernel the 80x25
 //! text screen, where a boot's first lines scroll away before anyone reads them. Lines are cut to `%columns`
 //! characters (66: with the `log-pages: ` the kernel puts before each, 77) into pages of `%rows` rows (22, under a
-//! header), each shown for `%seconds` (8). Bootstrap: `system`, the read-only one (`@boot-log=system`).
+//! header), each shown for `%seconds` (8). `%only=atad:,ata-check:` keeps only the lines that start with one of
+//! those words (each program's lines start with its name). Bootstrap: `system`, the read-only one
+//! (`@boot-log=system`).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -29,13 +31,17 @@ fn main(boot: Handle) -> i32 {
     let columns = b.value_u64("columns").unwrap_or(66).max(16) as usize;
     let height = b.value_u64("rows").unwrap_or(22).max(1) as usize;
     let seconds = b.value_u64("seconds").unwrap_or(8);
+    let only: Vec<&str> = b.value("only").map(|words| words.split(',').filter(|word| !word.is_empty()).collect()).unwrap_or_default();
     let mut buffer = alloc::vec![0; 4 << 10];
     let mut cursor = 0;
     let mut lines = Vec::new();
     loop {
         let fault = match sys::log_read_record(system, &mut cursor, &mut buffer) {
             Ok(record) => {
-                rows(String::from_utf8_lossy(record.text).trim_end(), columns, &mut lines);
+                let text = String::from_utf8_lossy(record.text);
+                if only.is_empty() || only.iter().any(|word| text.starts_with(word)) {
+                    rows(text.trim_end(), columns, &mut lines);
+                }
                 continue;
             }
             Err(fault) => fault,

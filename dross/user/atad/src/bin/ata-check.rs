@@ -11,7 +11,7 @@
 //! - `survey`: a disk with someone's data on it (the VAIO's, with Windows XP), only ever read; atad's line has no
 //!   `%writable=1` either. INFO (and `%sectors` when given), sector 0's partition table and disk signature (with
 //!   `%signature`, the one Windows recorded), the first sector of each partition, the last sector, and `%mib` MiB
-//!   (16) read from the start and timed.
+//!   (16) read from the start and timed; with `@boot-log=system`, with how busy the processors were meanwhile.
 //! - `restart`: writes in a loop, each 64 sectors stamped with its number, while a second thread has init restart
 //!   the service `%target` and then end a run of it as a crash would (`initctl`). After each the client does what
 //!   fsd does: on ESTALE it resynchronises (RESET, then INFO for the new run's window) and sends again the write
@@ -342,14 +342,36 @@ fn survey(boot: &Bootstrap, checks: &mut Checks) {
     checks.answer("a read past the last sector refused", disk.io(READ, blocks, 1), EINVAL);
     let mib = boot.value_u64("mib").unwrap_or(16);
     let sectors = ((mib << 20) / SECTOR as u64).min(blocks);
+    let system = boot.handle("system");
+    let busy = cpu_busy(system);
     let start = sys::clock();
     let read = (0..sectors).step_by(PER_WINDOW as usize).try_for_each(|lba| match disk.io(READ, lba, PER_WINDOW.min(sectors - lba) as u32) {
         0 => Ok(()),
         status => Err(format!("a read of up to {PER_WINDOW} sectors at {lba} answered {status}")),
     });
-    let micros = (sys::clock().saturating_sub(start) / 1000).max(1);
+    let took = sys::clock().saturating_sub(start).max(1);
+    let busy = match (busy, cpu_busy(system)) {
+        (Some(before), Some(after)) => format!(", processors {}% busy", (after - before) * 100 / took),
+        _ => String::new(),
+    };
+    let micros = (took / 1000).max(1);
     let rate = sectors * SECTOR as u64 * 1_000_000 / micros / 1000;
-    checks.check(&format!("{mib} MiB read from the start in {} ms: {rate} kB/s", micros / 1000), read);
+    checks.check(&format!("{mib} MiB read from the start in {} ms: {rate} kB/s{busy}", micros / 1000), read);
+}
+
+/// The time every processor has spent running something other than its idle loop, from the kernel's counts
+/// (`SYSTEM_CPU_TIME`, which the system resource reads), in ns; None without the resource.
+fn cpu_busy(system: Option<Handle>) -> Option<u64> {
+    let system = system?;
+    let mut total = 0;
+    for cpu in 0..64 {
+        match sys::raw(dross_rt::abi::sys::SYSTEM_CPU_TIME, [system.0 as u64, cpu, 0, 0, 0, 0]) {
+            Ok(value) => total += value,
+            Err(dross_rt::Error::OutOfRange) => return Some(total),
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn none(boot: &Bootstrap, checks: &mut Checks) {

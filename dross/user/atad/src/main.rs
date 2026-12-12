@@ -25,7 +25,7 @@
 //! can take seconds, and init ends a run that takes longer than its stop time. A run that started after one ended
 //! any other way trusts nothing that run left; its clients are told so (the block protocol's ESTALE) and ask again.
 //!
-//! DMA is asked for with `%dma=udma` and needs pcid in the bundle (init gives every line its `pci` connection) and the
+//! DMA is asked for with `%dma` and needs pcid in the bundle (init gives every line its `pci` connection) and the
 //! physical-DMA grant, so the primary channel's line becomes:
 //!
 //! ```text
@@ -36,16 +36,27 @@
 //! I/O decoding and bus mastering, and moves each transfer through a buffer of its own. On ALi's M5229 at revision C4
 //! (the C1MSX's) it sets the controller up as Linux's pata_ali does (ali.rs) and each disk to the fastest Ultra DMA
 //! mode both have; on any other controller it keeps the firmware's timing and drives a disk by DMA only in the Ultra
-//! DMA mode the disk says it is set to. Without `%dma=udma`, or with `%dma=0`, the run never touches PCI. A run whose
-//! DMA can't be set up says why and serves in programmed I/O, as does a run after a DMA command fails or doesn't end
-//! in its time (channel.rs). Before it exits the run stops the engine, turns bus mastering off and only then gives the
-//! buffers back. A run that ended any other way leaves its buffers pinned, and the engine for the next run to stop.
+//! DMA mode the disk says it is set to. Before any request goes by DMA, each disk's first `%dma-proof=N` sectors (1:
+//! sector 0) are read in programmed I/O and by DMA and must match byte for byte (channel.rs). Without `%dma`, or with
+//! `%dma=0`, the run never touches PCI. A run whose DMA can't be set up says why and serves in programmed I/O, as does
+//! a run after a proof differs or a DMA command fails or doesn't end in its time. Before it exits the run stops the
+//! engine, turns bus mastering off and only then gives the buffers back. A run that ended any other way leaves its
+//! buffers pinned, and the engine for the next run to stop.
+//!
+//! `%dma` takes the VAIO's DMA a stage at a time (vaio/HARDWARE.md, "IDE DMA"; vaio/ide-dma-*.conf):
+//!
+//! - `survey`: reads the controller's configuration and its engine's registers and says what the setup would write
+//!   and in which mode each disk would go; writes nothing to either (pcid, when the run ends, turns bus mastering off
+//!   in the command register as it does for every driver's function) and serves in programmed I/O. No grant needed.
+//! - `once`: the setup and the proof, and then programmed I/O for the rest of the run.
+//! - `reads`: reads by DMA after the proof; writes in programmed I/O.
+//! - `udma`: reads and writes by DMA after the proof.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 use atad::ali;
-use atad::channel::{BSY, Channel, DRQ, Hw, NAMES, Wait};
+use atad::channel::{BSY, Channel, DRQ, Drive, Hw, NAMES, Position, Reach, Wait};
 use atad::dma::{self, BusMaster, Modes};
 use atad::identify::SECTOR;
 use atad::service::View;
@@ -137,6 +148,9 @@ impl Hw for Pc {
     fn log(&mut self, line: fmt::Arguments<'_>) {
         println!("{line}");
     }
+    fn logged(&mut self) {
+        sys::log_written();
+    }
     type BusMaster = Engine;
     fn bus_master(&mut self) -> Option<&mut Engine> {
         self.engine.as_mut()
@@ -216,6 +230,9 @@ impl Engine {
                 was[at] = read(register, 1)? as u8;
             }
             let now = ali::chipset(was);
+            // On the screen before the first write that could stop the machine.
+            println!("DMA setup of {name} next: {} to {}", listed(&ali::CHIPSET, &was), listed(&ali::CHIPSET, &now));
+            sys::log_written();
             for (register, value) in ali::CHIPSET.into_iter().zip(now) {
                 write(register, 1, value as u32)?;
             }
@@ -372,21 +389,149 @@ unsafe fn give_back(space: &mut DmaSpace, physical: bool, memory: &DmaBuffer) ->
     unmapped & sys::vm_unmap(memory.ptr, memory.len as u64).is_ok() & sys::close(memory.mem).is_ok()
 }
 
-/// The run's bus-master engine, as `%dma` asks: None for programmed I/O.
-fn engine(boot: &Bootstrap, command: &Ports) -> Option<Engine> {
+/// What `%dma` asks of the run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    Pio,
+    Survey,
+    Dma(Reach),
+}
+
+fn plan(boot: &Bootstrap) -> Plan {
     match boot.value("dma") {
-        None | Some("0") => None,
-        Some("udma") => {
-            let claimed = match command.base() {
-                0x1f0 => Engine::claim(boot, 0),
-                0x170 => Engine::claim(boot, 1),
-                base => Err(format!("a channel at {base:#x} is not in compatibility mode")),
-            };
-            claimed.inspect_err(|why| println!("no DMA, programmed I/O: {why}")).ok()
-        }
+        None | Some("0") => Plan::Pio,
+        Some("survey") => Plan::Survey,
+        Some("once") => Plan::Dma(Reach::Proof),
+        Some("reads") => Plan::Dma(Reach::Reads),
+        Some("udma") => Plan::Dma(Reach::All),
         Some(other) => {
-            println!("%dma={other} is neither udma nor 0: programmed I/O");
-            None
+            println!("%dma={other} is none of survey, once, reads, udma and 0: programmed I/O");
+            Plan::Pio
+        }
+    }
+}
+
+/// The channel's number on a controller in compatibility mode, by its command block's ports: 0 primary, 1 secondary.
+fn compatibility_port(command: &Ports) -> Result<usize, String> {
+    match command.base() {
+        0x1f0 => Ok(0),
+        0x170 => Ok(1),
+        base => Err(format!("a channel at {base:#x} is not in compatibility mode")),
+    }
+}
+
+/// The run's bus-master engine, for a plan with DMA: None for programmed I/O.
+fn engine(boot: &Bootstrap, plan: Plan, command: &Ports) -> Option<Engine> {
+    let Plan::Dma(_) = plan else { return None };
+    compatibility_port(command).and_then(|port| Engine::claim(boot, port)).inspect_err(|why| println!("no DMA, programmed I/O: {why}")).ok()
+}
+
+/// What `%dma=survey` read: the controller's configuration up to 0x5f, for what the setup would write to each disk's
+/// timing once the channel has found its disks.
+struct Survey {
+    port: usize,
+    ali: bool,
+    config: [u8; 0x60],
+}
+
+impl Survey {
+    /// Reads, and says, what the controller with channel `port` in compatibility mode and its bus-master engine hold,
+    /// and what the setup would write to the controller. Writes to neither.
+    fn read(boot: &Bootstrap, port: usize) -> Result<Self, String> {
+        let pci = Pci::new(boot.handle("pci").ok_or("no `pci` connection: pcid is not in the bundle")?);
+        let functions = pci.list().map_err(|error| format!("pcid's list: {error:?}"))?;
+        let info = functions
+            .iter()
+            .find(|function| function.class >> 8 == 0x0101 && function.class >> (2 * port) & 1 == 0)
+            .ok_or("no IDE controller with this channel in compatibility mode")?;
+        let name = pci::bdf_string(info.bdf);
+        let function = pci.open(info.bdf).map_err(|error| format!("opening {name}: {error:?}"))?;
+        let mut config = [0u8; 0x60];
+        for at in (0..config.len()).step_by(4) {
+            let word = function.config_read(at as u16, 4).map_err(|error| format!("{name} register {at:#x}: {error:?}"))?;
+            config[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let half = |at: usize| u16::from_le_bytes([config[at], config[at + 1]]);
+        let word = |at: usize| u32::from_le_bytes([config[at], config[at + 1], config[at + 2], config[at + 3]]);
+        let (revision, interface, command) = (config[PCI_REVISION as usize], config[9], half(PCI_COMMAND as usize));
+        let on = |bit: u16| if command & bit != 0 { "on" } else { "off" };
+        println!("DMA survey, read and not written: {name} ({:04x}:{:04x} revision {revision:#04x}, interface {interface:#04x})", info.vendor, info.device);
+        println!(
+            "command {command:#06x} (I/O {}, bus mastering {}), status {:#06x}, BAR4 {:#010x}, line {} pin {}",
+            on(IO_DECODING as u16),
+            on(BUS_MASTER as u16),
+            half(6),
+            word(0x20),
+            config[0x3c],
+            config[0x3d]
+        );
+        for row in [0x40, 0x50] {
+            let mut line = format!("{row:#04x}:");
+            for byte in &config[row..row + 16] {
+                line += &format!(" {byte:02x}");
+            }
+            println!("{line}");
+        }
+        match function.io_bar(BUS_MASTER_BAR) {
+            Ok(ports) => {
+                let mut line = format!("bus master at {:#x}:", ports.base());
+                for (channel, label) in ["primary", "secondary"].into_iter().enumerate().filter(|&(channel, _)| ports.count() >= 8 * (channel as u16 + 1)) {
+                    let at = 8 * channel as u16;
+                    line += &format!(
+                        " {label} command {:#04x} status {:#04x} table {:#010x};",
+                        ports.read8(at + ENGINE_COMMAND),
+                        ports.read8(at + ENGINE_STATUS),
+                        ports.read32(at + ENGINE_TABLE)
+                    );
+                }
+                println!("{}", line.trim_end_matches(';'));
+            }
+            Err(error) => println!("bus-master ports: {error:?}"),
+        }
+        let ali = (info.vendor, info.device, revision) == (ali::VENDOR, ali::DEVICE, ali::C4);
+        if ali {
+            let was = ali::CHIPSET.map(|register| config[register as usize]);
+            let now = ali::chipset(was);
+            println!(
+                "%dma=udma would set {} to {}; 0x4a bit {port} reads {} now (pata_ali, after its setup: 1 for a 40-wire cable)",
+                listed(&ali::CHIPSET, &was),
+                listed(&ali::CHIPSET, &now),
+                was[0] >> port & 1
+            );
+        } else {
+            println!("%dma=udma would keep the controller's timing as the firmware left it");
+        }
+        Ok(Self { port, ali, config })
+    }
+
+    /// Says what each disk on the channel reports of its DMA and what the setup would do with it.
+    fn disks<H: Hw>(&self, channel: &Channel<H>) {
+        for (device, name) in NAMES.iter().enumerate() {
+            let Position::Disk(Drive { identity, .. }) = channel.position(device) else { continue };
+            let [w49, w53, w63, w88, w93] = identity.dma_words;
+            let cable = match w93 {
+                word if word & 0xc000 != 0x4000 => "no cable report",
+                word if word & 1 << 13 != 0 => "an 80-wire cable",
+                _ => "a 40-wire cable",
+            };
+            println!("{name}: words 49 {w49:#06x} 53 {w53:#06x} 63 {w63:#06x} 88 {w88:#06x} 93 {w93:#06x}: the disk sees {cable}");
+            if !self.ali {
+                match dma::mode(identity, Modes::AsLeft) {
+                    Ok(mode) => println!("{name}: %dma=udma would drive it in Ultra DMA {mode}, as it is set"),
+                    Err(why) => println!("{name}: %dma=udma would leave it in programmed I/O: {why}"),
+                }
+                continue;
+            }
+            let cable = ali::chipset(ali::CHIPSET.map(|register| self.config[register as usize]))[0];
+            match dma::mode(identity, Modes::Set(ali::most(ali::forty_wires(cable, self.port)))) {
+                Ok(mode) => {
+                    let registers = ali::timing_registers(self.port);
+                    let was = registers.map(|register| self.config[register as usize]);
+                    let now = ali::timing(was, device, Some(mode));
+                    println!("{name}: %dma=udma would set {} to {}, then the disk to Ultra DMA {mode}", listed(&registers, &was), listed(&registers, &now));
+                }
+                Err(why) => println!("{name}: %dma=udma would leave it in programmed I/O: {why}"),
+            }
         }
     }
 }
@@ -479,8 +624,17 @@ fn run(boot: &Bootstrap, run: &Service) -> Result<bool, String> {
     let irq = interrupt(boot)?;
     let wake = sys::notify_create().map_err(|error| format!("a notification: {error:?}"))?;
     let mut clients = clients(boot, run, wake)?;
-    let engine = engine(boot, &command);
+    let plan = plan(boot);
+    let survey = match plan {
+        Plan::Survey => compatibility_port(&command).and_then(|port| Survey::read(boot, port)).inspect_err(|why| println!("no DMA survey: {why}")).ok(),
+        _ => None,
+    };
+    let engine = engine(boot, plan, &command);
     let mut channel = Channel::new(Pc { command, control, irq, engine });
+    if let Plan::Dma(reach) = plan {
+        channel.reach = reach;
+        channel.proof_sectors = boot.value_u64("dma-proof").unwrap_or(1);
+    }
     channel.start();
     println!("run {}, channel at {:#x} and {:#x}, line {}", run.start(), command.base(), control.base(), boot.value("irq").unwrap_or("?"));
     if channel.status_before & (BSY | DRQ) != 0 {
@@ -488,6 +642,9 @@ fn run(boot: &Bootstrap, run: &Service) -> Result<bool, String> {
     }
     for (device, name) in NAMES.iter().enumerate() {
         println!("{name}: {}", channel.position(device));
+    }
+    if let Some(survey) = &survey {
+        survey.disks(&channel);
     }
     let served = serve(&mut channel, &mut clients, run, wake);
     let flush = [0, 1].map(|device| clients.iter().any(|client| client.view.device == device && client.view.writable));
