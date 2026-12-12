@@ -164,12 +164,32 @@ impl Start for ThisStart<'_> {
     fn log(&mut self, line: &str) {
         println!("{line}");
     }
+    fn serving(&mut self) -> Option<u64> {
+        serving(self.boot)
+    }
+}
+
+/// Where boot-image's image starts on the volume (`@boot-image`, dross_rt::protocol::boot_image INFO), if it serves one.
+fn serving(boot: &Bootstrap) -> Option<u64> {
+    let channel = boot.handle("boot-image")?;
+    // SAFETY: a bootstrap handle, borrowed here and kept by the bootstrap for the life of the program.
+    let channel = unsafe { dross_rt::owned::BorrowedHandle::<dross_rt::owned::Untyped>::from_raw(channel) };
+    let duplicate = channel.try_duplicate(dross_abi::rights::READ | dross_abi::rights::WRITE | dross_abi::rights::WAIT).ok()?;
+    let mut client = dross_rt::protocol::boot_image::Client::new(duplicate);
+    match client.info(Deadline::from_now(Duration::from_secs(10))) {
+        Ok(at) => Some(at),
+        Err(error) => {
+            println!("boot-update: boot-image did not say what it serves ({error:?})");
+            None
+        }
+    }
 }
 
 fn install(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<Status> {
     let path = boot.value("image").ok_or("install needs %image")?;
     let sha256 = boot.value("sha256").and_then(sha256_of).ok_or("install needs %sha256 (64 hex digits)")?;
     let mut folder = Folder { root: files(boot)?, open: None };
+    update::running_image_kept(fs, &mut ThisStart { boot })?;
     let started = sys::clock();
     let status = update::install_from(fs, &mut folder, path, sha256, boot.value("trial") == Some("1"))?;
     println!("boot-update: installed from {path} in {} ms", (sys::clock() - started) / 1_000_000);

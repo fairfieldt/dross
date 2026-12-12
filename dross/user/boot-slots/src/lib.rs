@@ -538,6 +538,13 @@ pub fn check_write<IO: ReadWriteSeek>(fs: &FileSystem<IO>) -> Outcome<Status> {
     Ok(status(fs))
 }
 
+/// Where `path` starts on the volume, in bytes (its first cluster), if it is there and holds anything.
+pub fn place<IO: ReadWriteSeek>(fs: &FileSystem<IO>, path: &str) -> Option<u64> {
+    let mut file = fs.root_dir().open_file(path).ok()?;
+    let first = file.extents().next()?.ok()?;
+    Some(first.offset)
+}
+
 /// Opens the FAT on a partition without touching access times.
 pub fn open<B: BlockDevice>(device: B) -> Outcome<FileSystem<Disk<B>>> {
     FileSystem::new(Disk::new(device), FsOptions::new().update_accessed_date(false)).map_err(fail("FAT"))
