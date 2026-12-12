@@ -16,6 +16,8 @@ from this machine, fetched there by a small VBScript; the server listens only wh
   xp.py install KERNEL BUNDLE G2LDR G2LDR_MBR
   xp.py uninstall
   xp.py run COMMAND...        (one cmd.exe command line, for looking around)
+  xp.py fetch REMOTE LOCAL    (a file from the VAIO, byte for byte)
+  xp.py acpi DIRECTORY        (the machine's ACPI tables as XP keeps them, from its registry)
 """
 import argparse
 import http.server
@@ -45,11 +47,13 @@ FILES = {'kernel': DIR + '\\kernel', 'bundle': DIR + '\\bundle', 'grub.cfg': DIR
          'g2ldr': 'C:\\g2ldr', 'g2ldr.mbr': 'C:\\g2ldr.mbr'}
 
 
-def grub_cfg():
+def grub_cfg(halt=False):
     """disk.py's menu, which finds the kernel and bundle at /dross on the partition GRUB booted from, and an entry
-    for going back to XP from GRUB."""
+    for going back to XP from GRUB. HALT gives the kernel `end=halt`: a run that passes stops with its log on the
+    screen instead of switching the machine off, for a test with someone (or a camera) watching."""
     import disk
-    return disk.GRUB_CFG + """
+    menu = disk.GRUB_CFG.replace('multiboot /dross/kernel\n', 'multiboot /dross/kernel end=halt\n') if halt else disk.GRUB_CFG
+    return menu + """
 menuentry 'Windows XP' {
     ntldr /ntldr
 }
@@ -134,9 +138,11 @@ class Telnet:
         return bytes(out)
 
     def read_until(self, marker, seconds):
+        """Reads until MARKER (bytes, any case, or a compiled pattern) has arrived; returns all that was read."""
+        found = marker.search if isinstance(marker, re.Pattern) else lambda seen: marker.lower() in seen.lower()
         seen = b''
         deadline = time.monotonic() + seconds
-        while marker.lower() not in seen.lower():
+        while not found(seen):
             if time.monotonic() > deadline:
                 raise TimeoutError(f'no {marker!r} from the VAIO in {seconds} s; got {seen[-300:]!r}')
             self.socket.settimeout(max(0.1, deadline - time.monotonic()))
@@ -161,8 +167,7 @@ class Telnet:
         split = marker[:5] + '^' + marker[5:]
         line = f'cd . & {command} & if errorlevel 1 (echo {split} 1) else (echo {split} 0)'
         self.socket.sendall(line.encode('latin-1') + b'\r\n')
-        text = self.read_until(marker.encode() + b' ', seconds)
-        text += self.read_until(b'\n', 10)
+        text = self.read_until(re.compile(re.escape(marker.encode()) + rb' [01]\r?\n'), seconds)
         text = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', text.decode('latin-1')).replace('\r', '')
         body, _, status = text.rpartition(marker)
         # The echoed command line comes first; the output is what follows it.
@@ -333,10 +338,10 @@ def write_boot_ini(xp, text):
                            f'{SAVED_BOOT_INI} has the original')
 
 
-def install(xp, kernel, bundle, g2ldr, g2ldr_mbr):
+def install(xp, kernel, bundle, g2ldr, g2ldr_mbr, halt=False):
     with tempfile.TemporaryDirectory() as scratch:
         cfg = Path(scratch) / 'grub.cfg'
-        cfg.write_text(grub_cfg())
+        cfg.write_text(grub_cfg(halt))
         put(xp, {kernel: FILES['kernel'], bundle: FILES['bundle'], cfg: FILES['grub.cfg'], g2ldr: FILES['g2ldr'],
                  g2ldr_mbr: FILES['g2ldr.mbr']})
     current = boot_ini(xp)
@@ -369,6 +374,35 @@ def uninstall(xp):
     print(boot_ini(xp))
 
 
+def acpi(xp, directory):
+    """XP keeps the firmware's DSDT, FADT (FACP) and RSDT under HKLM\\HARDWARE\\ACPI, each as one binary value. Exports
+    that key and writes each table to DIRECTORY/NAME.aml, with the export itself beside them."""
+    directory.mkdir(parents=True, exist_ok=True)
+    xp.check(f'(if not exist {DIR} mkdir {DIR})')
+    # XP's reg has no /y: an export over an existing file would ask.
+    xp.check(f'(if exist {DIR}\\acpi.reg del {DIR}\\acpi.reg)')
+    xp.check(f'reg export HKLM\\HARDWARE\\ACPI {DIR}\\acpi.reg', 120)
+    exported = get(xp, DIR + '\\acpi.reg')
+    xp.check(f'del {DIR}\\acpi.reg')
+    (directory / 'acpi.reg').write_bytes(exported)
+    for name, table in tables(exported.decode('utf-16')):
+        (directory / f'{name}.aml').write_bytes(table)
+        print(f'xp.py: {directory / name}.aml: {len(table)} bytes, signature {table[:4]!r}')
+
+
+def tables(export):
+    """(name, bytes) for each binary value in a `reg export` of HKLM\\HARDWARE\\ACPI: the key's first level under
+    ACPI is the table's signature."""
+    key = None
+    value = None
+    for line in export.replace('\\\r\n  ', '').replace('\\\n  ', '').splitlines():
+        if line.startswith('['):
+            key = line.strip('[]').split('\\')
+        elif '=hex:' in line and key and len(key) > 3:
+            value = bytes(int(byte, 16) for byte in line.split('=hex:', 1)[1].split(',') if byte.strip())
+            yield key[3], value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--host', default=HOST)
@@ -377,9 +411,15 @@ def main():
     i = commands.add_parser('install')
     for name in ('kernel', 'bundle', 'g2ldr', 'g2ldr_mbr'):
         i.add_argument(name, type=Path)
+    i.add_argument('--end-halt', action='store_true', help='a run that passes halts with its log on the screen')
     commands.add_parser('uninstall')
     r = commands.add_parser('run')
     r.add_argument('words', nargs='+')
+    f = commands.add_parser('fetch')
+    f.add_argument('remote')
+    f.add_argument('local', type=Path)
+    a = commands.add_parser('acpi')
+    a.add_argument('directory', type=Path)
     args = parser.parse_args()
     xp = connect(args.host)
     try:
@@ -389,9 +429,14 @@ def main():
             output, _ = xp.run(f'dir C:\\g2ldr* {DIR}')
             print(output)
         elif args.command == 'install':
-            install(xp, args.kernel, args.bundle, args.g2ldr, args.g2ldr_mbr)
+            install(xp, args.kernel, args.bundle, args.g2ldr, args.g2ldr_mbr, args.end_halt)
         elif args.command == 'uninstall':
             uninstall(xp)
+        elif args.command == 'fetch':
+            args.local.write_bytes(get(xp, args.remote))
+            print(f'xp.py: {args.local}: {args.local.stat().st_size} bytes')
+        elif args.command == 'acpi':
+            acpi(xp, args.directory)
         elif args.command == 'run':
             output, status = xp.run(' '.join(args.words), 600)
             print(output)

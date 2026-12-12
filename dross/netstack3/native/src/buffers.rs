@@ -22,8 +22,12 @@ pub const MAX_TCP_BYTES: usize = 1 << 20;
 /// Storage a ring starts with and shrinks back to.
 pub const START_BYTES: usize = 16 * 1024;
 /// All rings' storage together, beyond their starting size. Past it a ring offers only the space it already has, so a
-/// connection whose reader stops can't take the service's memory.
+/// connection whose reader stops can't take the service's memory. A 32-bit machine may have 112 MB in all (the Sony
+/// VAIO C1MSX), and its program heaps keep what they grow to: eight connections can grow to the most at once there.
+#[cfg(target_pointer_width = "64")]
 pub const BUDGET_BYTES: usize = 96 << 20;
+#[cfg(target_pointer_width = "32")]
+pub const BUDGET_BYTES: usize = 16 << 20;
 /// Storage beyond `START_BYTES` held by all rings now.
 static GROWN: AtomicUsize = AtomicUsize::new(0);
 

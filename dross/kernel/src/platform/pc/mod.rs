@@ -294,14 +294,22 @@ pub mod power {
         crate::cpu::halt_forever()
     }
 
+    /// The command line's `end=halt`: every run ends halted with its log on the screen, a passed one too.
+    static HALT_AT_END: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    pub fn set_halt_at_end() {
+        HALT_AT_END.store(true, Ordering::Relaxed);
+    }
+
     /// Ends the run, which passed if `ok`. On the machine a passed run powers off, and a failed one halts with its
-    /// last lines on the screen, the only place this machine can show them.
+    /// last lines on the screen, the only place this machine can show them (`end=halt`: a passed one too).
     pub fn off(ok: bool) -> ! {
         crate::log_ring::finish();
         debug_exit(ok);
-        if ok {
+        if ok && !HALT_AT_END.load(Ordering::Relaxed) {
             soft_off()
         }
+        crate::println!("pc: the run {}; halted (safe to switch off)", if ok { "passed" } else { "failed" });
         crate::cpu::halt_forever()
     }
 }
@@ -341,6 +349,9 @@ extern "C" fn pc_boot(magic: u32, info: u32) -> ! {
     );
     features.require();
     crate::println!("boot: loader {:?}, command line {:?}", info.loader(), info.command_line());
+    if info.command_line().split_whitespace().any(|word| word == "end=halt") {
+        power::set_halt_at_end();
+    }
     // SAFETY: linker symbols; only their addresses are used.
     let image = (1 << 20, &raw const __kernel_end as u64 - DIRECT_MAP);
     let limit = memory::init(&info, image);

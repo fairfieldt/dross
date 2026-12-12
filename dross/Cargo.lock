@@ -585,6 +585,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "i8042d"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-desktop",
+]
+
+[[package]]
 name = "init"
 version = "0.1.0"
 dependencies = [

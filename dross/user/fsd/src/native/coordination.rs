@@ -7,7 +7,11 @@ use dross_rt::protocol::filesystem::{
 };
 
 const MAX_LOCKS: usize = 4096;
+/// The pinned memory all shared-write regions may take, together. Less on a 32-bit machine, which may have 112 MB in all.
+#[cfg(target_pointer_width = "64")]
 const MAX_SHARED_BYTES: u64 = 64 << 20;
+#[cfg(target_pointer_width = "32")]
+const MAX_SHARED_BYTES: u64 = 8 << 20;
 struct Owner {
     id: i32,
     inode: u64,
