@@ -344,7 +344,7 @@ def ship_data(host, app, directory):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import app_catalog
     data = app_catalog.load()['apps'].get(app, {}).get('data')
-    if not data:
+    if not data or 'from' not in data:
         sys.exit(f'{app}: the catalog gives it no data')
     source = Path(directory).expanduser().resolve()
     files = sorted(p for p in source.rglob('*') if p.is_file() and not any(part.startswith('.') for part in p.relative_to(source).parts))

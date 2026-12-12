@@ -3,7 +3,9 @@
 //! text screen, where a boot's first lines scroll away before anyone reads them. Lines are cut to `%columns`
 //! characters (66: with the `log-pages: ` the kernel puts before each, 77) into pages of `%rows` rows (22, under a
 //! header), each shown for `%seconds` (8). `%match=A,B,...` keeps only the lines that contain one of those words
-//! (a kit's own lines, say, out of a boot's hundreds). Bootstrap: `system`, the read-only one (`@boot-log=system`).
+//! (a kit's own lines, say, out of a boot's hundreds); `%only=atad:,ata-check:` keeps only the lines that start with
+//! one of those words (each program's lines start with its name); with both, a line has to pass both. Bootstrap:
+//! `system`, the read-only one (`@boot-log=system`).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -31,6 +33,7 @@ fn main(boot: Handle) -> i32 {
     let height = b.value_u64("rows").unwrap_or(22).max(1) as usize;
     let seconds = b.value_u64("seconds").unwrap_or(8);
     let words: Vec<&str> = b.value("match").map_or(Vec::new(), |list| list.split(',').filter(|word| !word.is_empty()).collect());
+    let only: Vec<&str> = b.value("only").map(|words| words.split(',').filter(|word| !word.is_empty()).collect()).unwrap_or_default();
     let mut buffer = alloc::vec![0; 4 << 10];
     let mut cursor = 0;
     let mut lines = Vec::new();
@@ -38,7 +41,9 @@ fn main(boot: Handle) -> i32 {
         let fault = match sys::log_read_record(system, &mut cursor, &mut buffer) {
             Ok(record) => {
                 let text = String::from_utf8_lossy(record.text);
-                if words.is_empty() || words.iter().any(|word| text.contains(word)) {
+                if (words.is_empty() || words.iter().any(|word| text.contains(word)))
+                    && (only.is_empty() || only.iter().any(|word| text.starts_with(word)))
+                {
                     rows(text.trim_end(), columns, &mut lines);
                 }
                 continue;

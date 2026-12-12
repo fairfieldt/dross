@@ -92,6 +92,6 @@ MC_FB_LOCATION reads 0. It marks memory changed for its display from the display
 offset, and only when the destination's start passes its check against the display's start: for radeond's surface at
 the end of video memory the marking misses, and the display keeps the old picture. Measured: test-qemu.py at the
 engine's first commit with radeond's rewrite turned off found 84192 pixels of the old pattern where the engine had
-drawn (results/vaio-radeon-accel-20261212/qemu/engine-notouch.out), and with it, none. So radeond rewrites a word of
+drawn (results/vaio-radeon-accel-20261212/qemu/engine-notouch.out), and with it, none. So radeond rewrites a byte of
 each page the engine wrote on the surface, on QEMU only, which it knows by the PCI subsystem vendor 1af4 that QEMU
 gives devices that set none.

@@ -73,7 +73,8 @@ pub const PITCH_ALIGN: u32 = 64;
 /// The video memory the window server may use for surfaces of its own: between the firmware's framebuffer at the
 /// start, where the kernel's console goes on drawing, and the cursor images below the scanned-out surface.
 /// `console` is that framebuffer's size if the graph says it (`%console-stride` and `%console-height`, the kernel's
-/// display), else it is taken to be the surface's, as `Surface::place` does.
+/// display), else it is taken to be the surface's at 32 bits a pixel, as `Surface::place` does (the firmware's mode is
+/// 32-bit whatever the surface's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Heap {
     /// From the start of video memory.
@@ -82,7 +83,7 @@ pub struct Heap {
 }
 impl Heap {
     pub fn place(console: Option<u64>, surface: &Surface, cursors: u64) -> Result<Heap, Error> {
-        let start = console.unwrap_or(surface.bytes).next_multiple_of(4096);
+        let start = console.unwrap_or(surface.bytes * 4 / surface.pixel as u64).next_multiple_of(4096);
         let bytes = cursors.checked_sub(start).filter(|&n| n >= 4096).ok_or("no room for a heap below the cursor")?;
         Ok(Heap { offset: start, bytes: bytes.min(u32::MAX as u64 / 2) })
     }
@@ -210,13 +211,18 @@ impl Writes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oscar_scanout::Format;
 
-    fn vaio() -> Layout {
-        let surface = Surface::place(8 << 20, 1280, 600).unwrap();
+    fn vaio_in(format: Format) -> Layout {
+        let surface = Surface::place(8 << 20, 1280, 600, format).unwrap();
         let cursors = surface.cursors(7).unwrap();
         // The kernel's console: 800x600, 800 pixels a line (the VAIO's desktop log, `display: 800x600 (stride 800)`).
         let heap = Heap::place(Some(800 * 4 * 600), &surface, cursors).unwrap();
-        Layout { base: Layout::base_of(0xf7ff_f000), heap, surface, pixel_bytes: 4, staging: Some(0xefe0_0000) }
+        Layout { base: Layout::base_of(0xf7ff_f000), heap, surface, pixel_bytes: format.bytes(), staging: Some(0xefe0_0000) }
+    }
+
+    fn vaio() -> Layout {
+        vaio_in(Format::Xrgb8888)
     }
 
     #[test]
@@ -226,6 +232,8 @@ mod tests {
         // Without the console's size, the surface's is kept for it.
         let surface = layout.surface;
         assert_eq!(Heap::place(None, &surface, 0x4f3000).unwrap().offset, surface.bytes);
+        let narrow = vaio_in(Format::Rgb565).surface;
+        assert_eq!(Heap::place(None, &narrow, 0x4f3000).unwrap().offset, narrow.bytes * 2);
         assert!(Heap::place(Some(0x4f3000), &surface, 0x4f3000).is_err());
     }
 
@@ -263,5 +271,21 @@ mod tests {
         let other = layout.writes(&Op::Copy { from: Target { offset: 0, pitch: 256 }, at: (0, 0), to: Target::SCANOUT, area });
         assert_eq!(other.as_slice()[0], (DP_GUI_MASTER_CNTL, 0x12cc_36f3));
         assert_eq!(other.as_slice()[1], (DP_CNTL, 3));
+    }
+
+    #[test]
+    fn at_16_bits_the_engine_draws_rgb565_on_lines_of_half_the_bytes() {
+        let layout = vaio_in(Format::Rgb565);
+        let scanout = layout.place(Target::SCANOUT);
+        assert_eq!(scanout.pitch, 2560);
+        assert_eq!(scanout.pitch_offset() >> 22, 40);
+        let area = Area { x: 10, y: 20, w: 30, h: 40 };
+        let fill = layout.writes(&Op::Fill { to: Target::SCANOUT, area, color: 0xf800 });
+        // GMC_DST_DATATYPE 4, RGB565, where 32 bits are 6; the brush's colour is the pixel as given.
+        assert_eq!(fill.as_slice()[0].1 & 0xf00, GMC_DST_16BPP);
+        assert_eq!(fill.as_slice()[0].1 & !0xf00, 0x10f0_36d2 & !0xf00);
+        assert_eq!(fill.as_slice()[1], (DP_BRUSH_FRGD_CLR, 0xf800));
+        let copy = layout.writes(&Op::Copy { from: Target { offset: 0, pitch: 128 }, at: (0, 0), to: Target::SCANOUT, area });
+        assert_eq!(copy.as_slice()[0].1 & 0xf00, GMC_DST_16BPP);
     }
 }

@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sync::Mutex, sys};
 use oscar_desktop::{
     canvas::{Canvas, Rect},
+    pixels::{self, Device, Engine, Format},
     protocol::{Fault, Input, Key, KeyState, MAX_CLIPBOARD, MAX_PACKET, MAX_SURFACES, Message, Packet},
     seat::{KeyRepeat, NotInput, Reset, SeatPointer, SeatWriters},
     server::{Client, Delivery, MAX_WINDOWS, Server, home_apps},
@@ -573,7 +574,32 @@ fn connect(
     true
 }
 
-/// Tell the power coordinator of input (the display's idle policy), at most once a second.
+/// Sustained drawing, for the power coordinator's CPU policy (user/powerd/src/cpu_performance.rs): a frame less than
+/// `FRAME_GAP_NS` after the one before is an animation, a scroll or a game, reported as "drew" at most every
+/// `REPORT_NS`; a lone frame (a caret's blink every 530 ms, a clock's minute) isn't. Input is reported apart ("used").
+#[derive(Default)]
+struct Drawing {
+    last_frame: u64,
+    sent: u64,
+}
+impl Drawing {
+    const FRAME_GAP_NS: u64 = 100_000_000;
+    /// Within powerd's hold (1.5 s), with room for a late report.
+    const REPORT_NS: u64 = 250_000_000;
+    /// A frame drawn at `now`: whether to report it.
+    fn frame(&mut self, now: u64) -> bool {
+        let sustained = self.last_frame != 0 && now.saturating_sub(self.last_frame) < Self::FRAME_GAP_NS;
+        self.last_frame = now;
+        let due = self.sent == 0 || now.saturating_sub(self.sent) >= Self::REPORT_NS;
+        if sustained && due {
+            self.sent = now;
+        }
+        sustained && due
+    }
+}
+
+/// Tell the power coordinator of input (the display's idle policy, and the CPU's hold), at most once a second. Called
+/// before the input is handed on: a program woken later runs after the coordinator.
 fn report_activity(activity: Option<Handle>, sent: &mut u64) {
     let Some(channel) = activity else { return };
     let now = sys::clock();
@@ -897,6 +923,9 @@ pub struct Display {
     at: *mut u32,
     stride: usize,
     format: bootinfo::PixelFormat,
+    /// A display pixel's size: 32 bits in `format`'s order, or RGB565 (radeond on the VAIO's 18-bit panel), which `at`
+    /// then holds as 16-bit pixels, `stride` counting them.
+    pixel: Format,
     width: u32,
     height: u32,
     scale: u32,
@@ -905,7 +934,11 @@ impl Display {
     /// Where a compositor can draw directly: an uploaded staging surface, which is cached memory. A real
     /// framebuffer is uncached, so reading it to blend would cost more than the copy this saves.
     pub fn compose_memory(&self) -> Option<*mut u32> {
-        (self.present.is_some() && self.format == bootinfo::PixelFormat::Bgr && self.stride == self.width as usize).then_some(self.at)
+        (self.present.is_some()
+            && self.format == bootinfo::PixelFormat::Bgr
+            && self.pixel == Format::Xrgb8888
+            && self.stride == self.width as usize)
+            .then_some(self.at)
     }
     fn scanout_pixel(&self, pixel: u32) -> u32 {
         if self.format == bootinfo::PixelFormat::Bgr { return pixel; }
@@ -921,31 +954,22 @@ impl Display {
             (self.width, self.height)
         );
         let width = canvas.width() as usize;
-        let pixels = canvas.pixels();
         dross_rt::io::device_fence();
         // Composed in place (`compose_memory`): nothing to copy.
-        let composed = core::ptr::eq(pixels.as_ptr(), self.at as *const u32);
+        let composed = canvas.format() == Format::Xrgb8888 && core::ptr::eq(canvas.pixels().as_ptr(), self.at as *const u32);
         for rect in damage.iter().filter(|_| !composed) {
             let rect = rect.intersect(canvas.bounds());
+            let (x, w) = (rect.x as usize, rect.w as usize);
             for y in rect.y as usize..rect.y as usize + rect.h as usize {
-                let start = y * width + rect.x as usize;
-                for (i, &pixel) in pixels[start..start + rect.w as usize].iter().enumerate() {
-                    let pixel = self.scanout_pixel(pixel);
-                    let scale = self.scale as usize;
-                    for dy in 0..scale {
-                        for dx in 0..scale {
-                            // SAFETY: the canvas scaled by this integer exactly fits the validated display mapping.
-                            unsafe {
-                                self.at
-                                    .add(
-                                        (y * scale + dy) * self.stride
-                                            + (rect.x as usize + i) * scale
-                                            + dx,
-                                    )
-                                    .write_volatile(pixel);
-                            }
-                        }
-                    }
+                let start = y * width + x;
+                match (self.scale, self.pixel, canvas.pixels16()) {
+                    // SAFETY: the canvas is the display's size: the row is inside the validated display mapping.
+                    (1, Format::Rgb565, Some(pixels)) => unsafe {
+                        let row = &pixels[start..start + w];
+                        pixels::copy16::<Device>(Engine::best(), row.as_ptr(), self.at16().add(y * self.stride + x), w)
+                    },
+                    (1, _, None) => self.row(&canvas.pixels()[start..start + w], x, y),
+                    _ => self.row_scaled(canvas, x, y, w),
                 }
             }
         }
@@ -974,6 +998,56 @@ impl Display {
             )
             .expect("staging damage bounds");
             self.submit(ranges);
+        }
+    }
+    fn at16(&self) -> *mut u16 {
+        self.at as *mut u16
+    }
+    /// 32-bit pixels to the display's row `y` from `x`, one display pixel each: copied, converted to RGB565 (dithered
+    /// at their place on the screen) or to `format`'s order. With MMX where the CPU has it (pixels::Engine).
+    fn row(&self, row: &[u32], x: usize, y: usize) {
+        assert!(x + row.len() <= self.width as usize && y < self.height as usize);
+        let (engine, to) = (Engine::best(), y * self.stride + x);
+        // SAFETY: inside the display, whose stride, height and mapping main validated. This is the exclusive display
+        // capability; the loops write it with volatile stores.
+        unsafe {
+            match self.pixel {
+                Format::Rgb565 => pixels::convert::<Device>(engine, row.as_ptr(), self.at16().add(to), row.len(), x, y),
+                Format::Xrgb8888 if self.format == bootinfo::PixelFormat::Bgr => {
+                    pixels::copy32::<Device>(engine, row.as_ptr(), self.at.add(to), row.len())
+                }
+                Format::Xrgb8888 => {
+                    for (i, &pixel) in row.iter().enumerate() {
+                        self.at.add(to + i).write_volatile(self.scanout_pixel(pixel));
+                    }
+                }
+            }
+        }
+    }
+    /// The canvas's row `y` from `x`, `w` pixels, each `scale` by `scale` display pixels, one at a time.
+    fn row_scaled(&self, canvas: &Canvas, x: usize, y: usize, w: usize) {
+        let scale = self.scale as usize;
+        let start = y * canvas.width() as usize + x;
+        for i in 0..w {
+            let (color, narrow) = match canvas.pixels16() {
+                Some(pixels) => (pixels::expand(pixels[start + i]), Some(pixels[start + i])),
+                None => (canvas.pixels()[start + i], None),
+            };
+            for dy in 0..scale {
+                for dx in 0..scale {
+                    let (sx, sy) = ((x + i) * scale + dx, y * scale + dy);
+                    // SAFETY: the canvas scaled by this integer exactly fits the validated display mapping.
+                    unsafe {
+                        match self.pixel {
+                            Format::Rgb565 => self
+                                .at16()
+                                .add(sy * self.stride + sx)
+                                .write_volatile(narrow.unwrap_or_else(|| pixels::rgb565(color, sx, sy))),
+                            Format::Xrgb8888 => self.at.add(sy * self.stride + sx).write_volatile(self.scanout_pixel(color)),
+                        }
+                    }
+                }
+            }
         }
     }
     /// For a renderer on its own thread: a client hears FrameDone when the renderer takes a scene holding its
@@ -1009,14 +1083,7 @@ impl Display {
         assert_eq!(pixels.len(), self.width as usize * self.height as usize);
         dross_rt::io::device_fence();
         for (y, line) in pixels.chunks(width as usize).enumerate() {
-            for (x, &pixel) in line.iter().enumerate() {
-                let pixel = self.scanout_pixel(pixel);
-                // SAFETY: main validated stride, height and mapping size. This is
-                // the exclusive display capability; writes to MMIO are volatile.
-                unsafe {
-                    self.at.add(y * self.stride + x).write_volatile(pixel);
-                }
-            }
+            self.row(line, 0, y);
         }
         dross_rt::io::device_fence();
         self.show();
@@ -1163,9 +1230,11 @@ fn run_common(
         None => (sys::mem_size(b.handle("display").expect("exclusive display memory")).expect("framebuffer size"),
                  b.value_u64("offset").unwrap_or(0)),
     };
+    // A scanout says its pixels' format; a firmware framebuffer's are 32-bit.
+    let pixel = scanout.as_ref().map_or(Format::Xrgb8888, |s| s.format());
     let Some(required) = stride
         .checked_mul(height as u64)
-        .and_then(|n| n.checked_mul(4))
+        .and_then(|n| n.checked_mul(pixel.bytes() as u64))
         .and_then(|n| n.checked_add(offset))
     else {
         return 1;
@@ -1185,8 +1254,10 @@ fn run_common(
         .expect("map framebuffer"),
     };
     dross_rt::println!(
-        "windowd: display {width}x{height} stride {stride} px, offset {offset}, {} at {at:#x}, {len} bytes",
-        if scanout.is_some() { "scanout" } else { b.value("format").unwrap_or("?") }
+        "windowd: display {width}x{height} stride {stride} px, offset {offset}, {} at {at:#x}, {len} bytes, {} bits, {} copies",
+        if scanout.is_some() { "scanout" } else { b.value("format").unwrap_or("?") },
+        pixel.bytes() * 8,
+        Engine::best().name()
     );
     let notify = sys::notify_create().expect("seat notification");
     let mut display = Display {
@@ -1199,10 +1270,16 @@ fn run_common(
         at: (at + offset) as *mut u32,
         stride: stride as usize,
         format,
+        pixel,
         width,
         height,
         scale,
     };
+    // A 16-bit display gets a 16-bit screen and window copies from the CPU compositor: half their memory, and a frame's
+    // copy is the display's own pixels. A compositor of its own (`logical`, the GPU's) keeps 32 bits.
+    if pixel == Format::Rgb565 && logical.is_none() {
+        server.set_format(Format::Rgb565).expect("a 16-bit screen");
+    }
     if let Some(memory) = display.compose_memory() && (logical_width, logical_height) == (width, height) {
         // SAFETY: main validated stride, height and the mapping, which lasts as long as this program, and
         // the display writes it only through this canvas from here on.
@@ -1288,9 +1365,11 @@ fn run_common(
     // The seat's writers apart, so that one starting again lets go of what it held (without a seat thread).
     let mut writers = SeatWriters::default();
     let mut seat_open = true;
-    // The power coordinator's channel for the display's idle policy: "used" when input arrives, at most once a second.
+    // The power coordinator's channel for the display's idle policy and the CPU's hold: "used" when input arrives, at
+    // most once a second, and "drew" while frames come as an animation's do (`Drawing`).
     let activity = b.handle("activity");
     let mut activity_sent = 0u64;
+    let mut drawing = Drawing::default();
     let mut touch_latency = oscar_desktop::latency::Samples::default();
     loop {
         match read(control, &mut bytes, 0) {
@@ -1309,21 +1388,21 @@ fn run_common(
                 let Some(input) = thread.queue.lock().pop_front() else {
                     break;
                 };
+                report_activity(activity, &mut activity_sent);
                 note_touch(&mut touch_latency, &input);
                 if repeat.observe(&input, sys::clock()) {
                     seat.push(scale_input(input, scale), |input| {
                         queue(&mut connections, server.input(input))
                     });
                 }
-                report_activity(activity, &mut activity_sent);
             }
         } else if seat_open {
             let mut deliver = |input: Input| {
+                report_activity(activity, &mut activity_sent);
                 note_touch(&mut touch_latency, &input);
                 if repeat.observe(&input, sys::clock()) {
                     seat.push(scale_input(input, scale), |input| queue(&mut connections, server.input(input)));
                 }
-                report_activity(activity, &mut activity_sent);
             };
             let read = read_seat(input, &mut bytes, 0, SEAT_BATCH, &mut writers, &mut |m| pointer.input(m), &mut deliver);
             match read {
@@ -1342,8 +1421,8 @@ fn run_common(
         }
         server.tick(sys::clock());
         if let Some(input) = repeat.due(sys::clock()) {
-            seat.push(input, |input| queue(&mut connections, server.input(input)));
             report_activity(activity, &mut activity_sent);
+            seat.push(input, |input| queue(&mut connections, server.input(input)));
         }
         seat.flush(|input| queue(&mut connections, server.input(input)));
         if let Some(thread) = &seat_thread {
@@ -1442,10 +1521,10 @@ fn run_common(
         {
             let x = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
             let y = i32::from_le_bytes(bytes[8..12].try_into().unwrap());
+            report_activity(activity, &mut activity_sent);
             for down in [true, false] {
                 queue(&mut connections, server.input(Input::Pointer { x, y, down }));
             }
-            report_activity(activity, &mut activity_sent);
         }
         if let Some((channel, 4)) = asked
             && bytes[..4] == *SCREENSHOT
@@ -1625,12 +1704,14 @@ fn run_common(
                                         })
                                         .ok_or(Fault::Ownership)
                                         .and_then(|surface| {
-                                            server.present_configured(
+                                            // Row by row into a 16-bit window's copy, so no whole 32-bit frame
+                                            // is held to convert.
+                                            server.present_configured_at(
                                                 id,
                                                 p.window,
                                                 p.serial,
                                                 generation,
-                                                |pixels| surface.read(0, pixels),
+                                                |at, pixels| surface.read(at, pixels),
                                             )
                                         });
                                     match result {
@@ -1810,6 +1891,9 @@ fn run_common(
             }
         }
         let first = server.is_dirty() && !presented;
+        if let Some(channel) = activity.filter(|_| server.is_dirty() && drawing.frame(sys::clock())) {
+            let _ = sys::channel_write(channel, b"drew", &[]);
+        }
         if render(&mut server, &mut display).is_err() {
             dross_rt::println!("windowd: a frame failed; ending");
             return 1;
@@ -1839,6 +1923,35 @@ mod pending_tests;
 pub mod cost;
 #[path = "windowd_accel.rs"]
 pub mod accel;
+#[path = "windowd_pixel_cost.rs"]
+pub mod pixel_cost;
+
+#[cfg(test)]
+mod drawing_tests {
+    use super::Drawing;
+    const MS: u64 = 1_000_000;
+
+    #[test]
+    fn a_blinking_caret_or_a_lone_frame_is_not_sustained_drawing() {
+        let mut drawing = Drawing::default();
+        // Frames 530 ms apart (the caret), and one long after.
+        assert!((1..20).all(|n| !drawing.frame(n * 530 * MS)));
+        assert!(!drawing.frame(60_000 * MS));
+    }
+
+    #[test]
+    fn an_animation_is_reported_at_most_every_250_ms() {
+        let mut drawing = Drawing::default();
+        let reported: alloc::vec::Vec<u64> = (0..61).map(|n| 1000 * MS + n * 16 * MS).filter(|&t| drawing.frame(t)).collect();
+        // The first frame has nothing before it; the second reports; then every 250 ms of 16 ms frames.
+        assert_eq!(reported.first(), Some(&(1016 * MS)));
+        assert!(reported.windows(2).all(|w| w[1] - w[0] >= 250 * MS && w[1] - w[0] < 270 * MS));
+        assert_eq!(reported.len(), 4);
+        // After a pause, the animation's second frame reports again at once.
+        assert!(!drawing.frame(5000 * MS));
+        assert!(drawing.frame(5016 * MS));
+    }
+}
 
 #[cfg(test)]
 mod budget_tests {
@@ -1909,6 +2022,7 @@ mod seat_tests {
             at: pixels.as_mut_ptr(),
             stride: 8,
             format: bootinfo::PixelFormat::Rgb,
+            pixel: Format::Xrgb8888,
             width: 6,
             height: 6,
             scale: 3,
@@ -1934,10 +2048,60 @@ mod seat_tests {
         let mut display = Display {
             notify: Handle(0), frames: HeldFrames::default(), present: None, scanout: None,
             offset: 0, bytes: 16, at: pixels.as_mut_ptr(), stride: 4,
-            format: bootinfo::PixelFormat::Bgr10, width: 3, height: 1, scale: 1,
+            format: bootinfo::PixelFormat::Bgr10, pixel: Format::Xrgb8888, width: 3, height: 1, scale: 1,
         };
         display.present_pixels(&[0xff0000, 0x00ff00, 0x0000ff], 3);
         assert_eq!(pixels, [0x3ff00000, 0x000ffc00, 0x000003ff, 0xdead_beef]);
+    }
+
+    /// A display of 16-bit pixels, `width` by `height` with a stride of `width + 2`, over `pixels`.
+    fn narrow(pixels: &mut [u16], width: u32, height: u32, scale: u32) -> Display {
+        Display {
+            notify: Handle(0), frames: HeldFrames::default(), present: None, scanout: None,
+            offset: 0, bytes: pixels.len() as u64 * 2, at: pixels.as_mut_ptr() as *mut u32,
+            stride: width as usize + 2, format: bootinfo::PixelFormat::Bgr, pixel: Format::Rgb565, width, height, scale,
+        }
+    }
+
+    #[test]
+    fn a_16_bit_display_shows_either_canvas_dithered_at_its_place() {
+        use oscar_desktop::pixels::rgb565;
+        let (width, height) = (37, 5);
+        let colors = |x: usize, y: usize| (x as u32 * 0x070503 + y as u32 * 0x302010) & 0xffffff;
+        for format in [Format::Xrgb8888, Format::Rgb565] {
+            let mut canvas = Canvas::new_in(format, width, height).unwrap();
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    canvas.fill(Rect::new(x as i32, y as i32, 1, 1), colors(x, y));
+                }
+            }
+            let mut pixels = vec![0xdeadu16; (width as usize + 2) * height as usize];
+            let mut display = narrow(&mut pixels, width, height, 1);
+            display.present_damage(&canvas, &[Rect::new(3, 1, 30, 3)]);
+            for y in 0..height as usize {
+                for x in 0..width as usize + 2 {
+                    let inside = (3..33).contains(&x) && (1..4).contains(&y);
+                    // A 16-bit canvas dithered when it was drawn, at the same places.
+                    let want = if inside { rgb565(colors(x, y), x, y) } else { 0xdead };
+                    assert_eq!(pixels[y * (width as usize + 2) + x], want, "{format:?} {x},{y}");
+                }
+            }
+            // Scaled by 2: a 16-bit canvas's pixels repeat; a 32-bit one's dither at the display's places.
+            let mut pixels = vec![0xdeadu16; (2 * width as usize + 2) * 2 * height as usize];
+            let mut display = narrow(&mut pixels, 2 * width, 2 * height, 2);
+            display.present(&canvas);
+            for y in 0..2 * height as usize {
+                for x in 0..2 * width as usize {
+                    let color = colors(x / 2, y / 2);
+                    let want = match format {
+                        Format::Rgb565 => rgb565(color, x / 2, y / 2),
+                        Format::Xrgb8888 => rgb565(color, x, y),
+                    };
+                    let got = pixels[y * (2 * width as usize + 2) + x];
+                    assert_eq!(got, want, "{format:?} scaled {x},{y}");
+                }
+            }
+        }
     }
 
     use super::*;

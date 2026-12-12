@@ -39,12 +39,44 @@ fn pattern(x: u32, y: u32) -> u32 {
     (x & 0xff) << 16 | (y & 0xff) << 8 | ((x >> 8) * 32 + (y >> 8) * 16) & 0xff
 }
 
-/// A surface: its pixels, mapped, and its size and pitch.
+/// A surface: its pixels, mapped, its size and pitch, and what its pixels are.
 struct Surface {
-    pixels: *mut u32,
+    pixels: *mut u8,
     width: u32,
     height: u32,
     pitch: u32,
+    format: scanout::Format,
+}
+impl Surface {
+    /// The pattern's pixel at (x, y) in this surface's format.
+    fn expected(&self, x: u32, y: u32) -> u32 {
+        self.format.encode(pattern(x, y))
+    }
+    fn at(&self, x: u32, y: u32) -> usize {
+        (y * self.pitch + x) as usize
+    }
+    /// # Safety
+    /// (x, y) is inside the surface.
+    unsafe fn write(&self, x: u32, y: u32, pixel: u32) {
+        // SAFETY: the surface is mapped for pitch x height pixels of its format.
+        unsafe {
+            match self.format {
+                scanout::Format::Xrgb8888 => (self.pixels as *mut u32).add(self.at(x, y)).write_volatile(pixel),
+                scanout::Format::Rgb565 => (self.pixels as *mut u16).add(self.at(x, y)).write_volatile(pixel as u16),
+            }
+        }
+    }
+    /// # Safety
+    /// As `write`.
+    unsafe fn read(&self, x: u32, y: u32) -> u32 {
+        // SAFETY: as `write`.
+        unsafe {
+            match self.format {
+                scanout::Format::Xrgb8888 => (self.pixels as *const u32).add(self.at(x, y)).read_volatile(),
+                scanout::Format::Rgb565 => (self.pixels as *const u16).add(self.at(x, y)).read_volatile() as u32,
+            }
+        }
+    }
 }
 
 fn send(channel: Handle, op: u32, argument: u32) {
@@ -67,10 +99,11 @@ fn acquire(channel: Handle) -> Surface {
     let word = |at: usize| u32::from_le_bytes(reply[at..at + 4].try_into().unwrap());
     let bytes = u64::from_le_bytes(reply[40..].try_into().unwrap());
     let (width, height, pitch) = (word(12), word(16), word(20));
-    assert!(pitch >= width && pitch as u64 * height as u64 * 4 <= bytes,
+    let format = scanout::Format::from_flags(word(36)).expect("ACQUIRE: a format this check knows");
+    assert!(pitch >= width && pitch as u64 * height as u64 * format.bytes() as u64 <= bytes,
             "ACQUIRE: {width}x{height}, pitch {pitch}, {bytes} bytes");
     let address = sys::vm_map(handles[0], 0, bytes, 0, vm::READ | vm::WRITE).expect("map the surface");
-    Surface { pixels: address as *mut u32, width, height, pitch }
+    Surface { pixels: address as *mut u8, width, height, pitch, format }
 }
 
 fn present(channel: Handle) -> u32 {
@@ -127,17 +160,42 @@ fn at((x, y): (i32, i32)) -> alloc::string::String {
 fn draw(surface: &Surface) {
     for y in 0..surface.height {
         for x in 0..surface.width {
-            // SAFETY: (x, y) is inside the surface, which is mapped for pitch x height pixels.
-            unsafe { surface.pixels.add((y * surface.pitch + x) as usize).write_volatile(pattern(x, y)) };
+            // SAFETY: (x, y) is inside the surface.
+            unsafe { surface.write(x, y, surface.expected(x, y)) };
         }
     }
 }
 
-/// The heap the engine lends, mapped, and the staging memory, if it lends that too.
+/// The heap the engine lends, mapped, and the staging memory, if it lends that too; their pixels are the surface's.
 struct Heap {
-    pixels: *mut u32,
+    pixels: *mut u8,
     heap: scanout::engine::Heap,
-    staging: Option<*mut u32>,
+    format: scanout::Format,
+    staging: Option<*mut u8>,
+}
+
+/// # Safety
+/// Pixel `i` of `format`'s size from `base` is mapped.
+unsafe fn put(base: *mut u8, format: scanout::Format, i: usize, pixel: u32) {
+    // SAFETY: as the caller promises.
+    unsafe {
+        match format {
+            scanout::Format::Xrgb8888 => (base as *mut u32).add(i).write_volatile(pixel),
+            scanout::Format::Rgb565 => (base as *mut u16).add(i).write_volatile(pixel as u16),
+        }
+    }
+}
+
+/// # Safety
+/// As `put`.
+unsafe fn get(base: *mut u8, format: scanout::Format, i: usize) -> u32 {
+    // SAFETY: as the caller promises.
+    unsafe {
+        match format {
+            scanout::Format::Xrgb8888 => (base as *const u32).add(i).read_volatile(),
+            scanout::Format::Rgb565 => (base as *const u16).add(i).read_volatile() as u32,
+        }
+    }
 }
 
 /// A picture for the staging memory, unlike the screen's: its red, green and blue are the pattern's green, blue, red.
@@ -149,24 +207,23 @@ fn turned(x: u32, y: u32) -> u32 {
 /// How many of `area` of the surface differ from `expected(x, y)` (in the area's own coordinates).
 fn differing(surface: &Surface, area: Area, expected: impl Fn(u32, u32) -> u32) -> usize {
     (0..area.h as u32).flat_map(|y| (0..area.w as u32).map(move |x| (x, y))).filter(|&(x, y)| {
-        let at = (area.y as u32 + y) * surface.pitch + area.x as u32 + x;
         // SAFETY: the area is within the surface.
-        let found = unsafe { surface.pixels.add(at as usize).read_volatile() };
-        found & 0xff_ffff != expected(x, y)
+        let found = unsafe { surface.read(area.x as u32 + x, area.y as u32 + y) };
+        found & 0xff_ffff != surface.format.encode(expected(x, y))
     }).count()
 }
 
 /// The engine copying from the staging memory: 640x480 of `turned` written there by the CPU, copied into the heap and
 /// onto the screen's top left, each read back. Returns how many pixels were wrong in each, the copy's time onto the
 /// screen (the fastest of three) and the CPU's time writing the staging memory, in nanoseconds.
-fn staged(engine: Handle, heap: &Heap, surface: &Surface, staging: *mut u32) -> (usize, usize, u32, u64) {
-    let (width, height, pitch) = (640u32, 480u32, 640u32 * 4);
+fn staged(engine: Handle, heap: &Heap, surface: &Surface, staging: *mut u8) -> (usize, usize, u32, u64) {
+    let (width, height, pitch) = (640u32, 480u32, 640 * heap.format.bytes());
     assert!(pitch * height <= heap.heap.staging && pitch * height <= heap.heap.bytes, "room for 640x480");
     let start = sys::clock();
     for y in 0..height {
         for x in 0..width {
             // SAFETY: within the staging memory's mapping (asserted above).
-            unsafe { staging.add((y * width + x) as usize).write(turned(x, y)) };
+            unsafe { put(staging, heap.format, (y * width + x) as usize, heap.format.encode(turned(x, y))) };
         }
     }
     let written = sys::clock() - start;
@@ -175,7 +232,7 @@ fn staged(engine: Handle, heap: &Heap, surface: &Surface, staging: *mut u32) -> 
     let from = Target::staging(0, pitch);
     let block = Block { offset: 0, pitch, width, height };
     ran(engine, &[Op::Copy { from, at: (0, 0), to: block.target(), area: area(0, 0, width, height) }]);
-    let expected: alloc::vec::Vec<u32> = (0..width * height).map(|i| turned(i % width, i / width)).collect();
+    let expected: alloc::vec::Vec<u32> = (0..width * height).map(|i| heap.format.encode(turned(i % width, i / width))).collect();
     let in_heap = block.read(heap).iter().zip(&expected).filter(|(a, b)| *a & 0xff_ffff != **b).count();
     let mut fastest = u32::MAX;
     for _ in 0..3 {
@@ -204,7 +261,7 @@ fn fill(surface: &Surface, x: u32, y: u32, w: u32, h: u32, color: u32) {
     for row in y..(y + h).min(surface.height) {
         for column in x..(x + w).min(surface.width) {
             // SAFETY: clipped to the surface.
-            unsafe { surface.pixels.add((row * surface.pitch + column) as usize).write_volatile(color) };
+            unsafe { surface.write(column, row, surface.format.encode(color)) };
         }
     }
 }
@@ -239,12 +296,16 @@ fn hello(engine: Handle) -> Heap {
     let (n, attached) = sys::channel_read(engine, &mut reply, &mut handles, sys::after_ms(30_000)).expect("HELLO reply");
     let heap = scanout::engine::Heap::decode(&reply[..n]).expect("HELLO's heap");
     assert_eq!(attached, if heap.staging == 0 { 1 } else { 2 }, "HELLO's memory");
-    assert_eq!(heap.pixel_bytes, 4, "the heap's pixels");
+    let format = match heap.pixel_bytes {
+        4 => scanout::Format::Xrgb8888,
+        2 => scanout::Format::Rgb565,
+        other => panic!("the heap's pixels: {other} bytes"),
+    };
     let address = sys::vm_map(handles[0], 0, heap.bytes as u64, 0, vm::READ | vm::WRITE).expect("map the heap");
     let staging = (heap.staging != 0).then(|| {
-        sys::vm_map(handles[1], 0, heap.staging as u64, 0, vm::READ | vm::WRITE).expect("map the staging memory") as *mut u32
+        sys::vm_map(handles[1], 0, heap.staging as u64, 0, vm::READ | vm::WRITE).expect("map the staging memory") as *mut u8
     });
-    Heap { pixels: address as *mut u32, heap, staging }
+    Heap { pixels: address as *mut u8, heap, format, staging }
 }
 
 /// Has the engine run `ops`, and says how it ended and how long the engine took.
@@ -261,7 +322,7 @@ fn ran(engine: Handle, ops: &[Op]) -> u32 {
     done.ns
 }
 
-/// A surface in the heap, 4-byte pixels, as the CPU and the engine see it.
+/// A surface in the heap, of the heap's pixels, as the CPU and the engine see it.
 #[derive(Clone, Copy)]
 struct Block {
     offset: u32,
@@ -273,20 +334,20 @@ impl Block {
     fn target(self) -> Target {
         Target { offset: self.offset, pitch: self.pitch }
     }
-    fn at(self, heap: &Heap, x: u32, y: u32) -> *mut u32 {
-        // SAFETY: callers keep (x, y) within the block, which lies within the heap's mapping.
-        unsafe { heap.pixels.add(((self.offset + y * self.pitch) / 4 + x) as usize) }
+    /// The pixel number of (x, y) in the heap.
+    fn at(self, heap: &Heap, x: u32, y: u32) -> usize {
+        ((self.offset + y * self.pitch) / heap.format.bytes() + x) as usize
     }
     fn read(self, heap: &Heap) -> alloc::vec::Vec<u32> {
         (0..self.height).flat_map(|y| (0..self.width).map(move |x| (x, y)))
-            // SAFETY: within the block.
-            .map(|(x, y)| unsafe { self.at(heap, x, y).read_volatile() }).collect()
+            // SAFETY: within the block, which lies within the heap's mapping.
+            .map(|(x, y)| unsafe { get(heap.pixels, heap.format, self.at(heap, x, y)) }).collect()
     }
     fn write(self, heap: &Heap, pixels: &[u32]) {
         for y in 0..self.height {
             for x in 0..self.width {
                 // SAFETY: within the block.
-                unsafe { self.at(heap, x, y).write_volatile(pixels[(y * self.width + x) as usize]) };
+                unsafe { put(heap.pixels, heap.format, self.at(heap, x, y), pixels[(y * self.width + x) as usize]) };
             }
         }
     }
@@ -310,13 +371,16 @@ fn copied(pixels: &[u32], width: u32, at: (u32, u32), area: Area) -> alloc::vec:
 /// The engine at work in the heap: fills, copies between surfaces and overlapping ones, each compared with the CPU's;
 /// then a fill past the heap's end refused.
 fn exercise(engine: Handle, heap: &Heap) {
-    let a = Block { offset: 0, pitch: 320 * 4, width: 300, height: 200 };
+    // Pixels and colours in the heap's format: a fill's colour is a pixel of it.
+    let encode = |color: u32| heap.format.encode(color);
+    let a = Block { offset: 0, pitch: 320 * heap.format.bytes(), width: 300, height: 200 };
     let b = Block { offset: (a.pitch * a.height).next_multiple_of(heap.heap.offset_align), ..a };
-    let mut model: alloc::vec::Vec<u32> = (0..a.width * a.height).map(|i| pattern(i % a.width, i / a.width) ^ 0x5a5a5a).collect();
+    let mut model: alloc::vec::Vec<u32> =
+        (0..a.width * a.height).map(|i| encode(pattern(i % a.width, i / a.width) ^ 0x5a5a5a)).collect();
     a.write(heap, &model);
-    ran(engine, &[Op::Fill { to: a.target(), area: area(10, 20, 100, 50), color: 0x00c0ffee }]);
+    ran(engine, &[Op::Fill { to: a.target(), area: area(10, 20, 100, 50), color: encode(0x00c0ffee) }]);
     for y in 20..70 {
-        model[(y * a.width + 10) as usize..(y * a.width + 110) as usize].fill(0x00c0ffee);
+        model[(y * a.width + 10) as usize..(y * a.width + 110) as usize].fill(encode(0x00c0ffee));
     }
     assert!(a.read(heap) == model, "the engine's fill in the heap");
     ran(engine, &[Op::Copy { from: a.target(), at: (0, 0), to: b.target(), area: area(0, 0, a.width, a.height) }]);
@@ -363,7 +427,8 @@ fn main(boot: Handle) -> i32 {
     assert_eq!((surface.width, surface.height), size, "the surface's size");
     draw(&surface);
     let frame = present(channel);
-    println!("radeond-check: drew the pattern on {}x{}, pitch {}, frame {frame}", surface.width, surface.height, surface.pitch);
+    println!("radeond-check: drew the pattern on {}x{}, pitch {}, {} bits, frame {frame}", surface.width, surface.height,
+             surface.pitch, surface.format.bytes() * 8);
     shown("the pattern, no cursor");
 
     // Where the cursor is from here, for the `shown` lines: none without the channel.
@@ -393,6 +458,7 @@ fn main(boot: Handle) -> i32 {
     let engine = b.handle("engine").map(|engine| (engine, hello(engine)));
     if let Some((engine, heap)) = &engine {
         let (engine, h) = (*engine, &heap.heap);
+        assert_eq!(heap.format, surface.format, "the heap's pixels are the surface's");
         println!("radeond-check: engine: a heap of {} KiB, {} bytes a pixel, offsets in {} and pitches in {} bytes",
                  h.bytes / 1024, h.pixel_bytes, h.offset_align, h.pitch_align);
         exercise(engine, heap);
@@ -402,34 +468,36 @@ fn main(boot: Handle) -> i32 {
                       Op::Fill { to: Target::SCANOUT, area: area(300, 200, 200, 100), color: 0 }]);
         let wrong = (0..surface.height).flat_map(|y| (0..surface.width).map(move |x| (x, y))).filter(|&(x, y)| {
             let expected = if (300..500).contains(&x) && (200..300).contains(&y) { 0 }
-                else if (768..1024).contains(&x) && (300..556).contains(&y) { pattern(x - 768, y - 300) }
-                else { pattern(x, y) };
+                else if (768..1024).contains(&x) && (300..556).contains(&y) { surface.expected(x - 768, y - 300) }
+                else { surface.expected(x, y) };
             // SAFETY: within the surface.
-            let found = unsafe { surface.pixels.add((y * surface.pitch + x) as usize).read_volatile() };
+            let found = unsafe { surface.read(x, y) };
             found & 0xff_ffff != expected
         }).count();
         assert_eq!(wrong, 0, "pixels the engine got wrong on the screen");
         shown(&alloc::format!("the pattern, the engine's black 200x100 at 300,200 and the top left tile copied to 768,300, \
                                {placed}"));
         // Timing: 640x480 from the heap to the screen, the whole screen filled, and the CPU writing the same 640x480.
-        let block = Block { offset: 0, pitch: 640 * 4, width: 640, height: 480 };
+        let block = Block { offset: 0, pitch: 640 * heap.format.bytes(), width: 640, height: 480 };
         let mut nanoseconds = [0u32; 2];
         if (block.pitch * block.height) <= h.bytes {
-            block.write(heap, &(0..640 * 480).map(|i| pattern(i % 640, i / 640)).collect::<alloc::vec::Vec<_>>());
+            block.write(heap, &(0..640 * 480).map(|i| surface.expected(i % 640, i / 640)).collect::<alloc::vec::Vec<_>>());
             nanoseconds[0] = ran(engine, &[Op::Copy { from: block.target(), at: (0, 0), to: Target::SCANOUT, area: area(0, 0, 640, 480) }]);
         }
-        nanoseconds[1] = ran(engine, &[Op::Fill { to: Target::SCANOUT, area: area(0, 0, surface.width, surface.height), color: 0x303030 }]);
-        let source: alloc::vec::Vec<u32> = (0..640 * 480).map(|i| pattern(i % 640, i / 640)).collect();
+        nanoseconds[1] = ran(engine, &[Op::Fill { to: Target::SCANOUT, area: area(0, 0, surface.width, surface.height),
+                                                 color: surface.format.encode(0x303030) }]);
+        let source: alloc::vec::Vec<u32> = (0..640 * 480).map(|i| surface.expected(i % 640, i / 640)).collect();
         let start = sys::clock();
         for y in 0..480 {
             for x in 0..640 {
                 // SAFETY: within the surface.
-                unsafe { surface.pixels.add((y * surface.pitch + x) as usize).write_volatile(source[(y * 640 + x) as usize]) };
+                unsafe { surface.write(x, y, source[(y * 640 + x) as usize]) };
             }
         }
         let cpu = sys::clock() - start;
         println!("radeond-check: engine: a 640x480 copy from the heap took {} us, a {}x{} fill {} us; the CPU writing \
-                  640x480 took {} us", nanoseconds[0] / 1000, surface.width, surface.height, nanoseconds[1] / 1000, cpu / 1000);
+                  640x480 took {} us ({} bits)", nanoseconds[0] / 1000, surface.width, surface.height, nanoseconds[1] / 1000,
+                 cpu / 1000, surface.format.bytes() * 8);
         draw(&surface);
         // The numbers for a camera: white, the CPU writing 640x480 on the screen; yellow, the engine copying 640x480
         // from the heap; grey, the engine filling the screen (microseconds).
@@ -482,7 +550,7 @@ fn main(boot: Handle) -> i32 {
     let changed = (0..surface.height)
         .flat_map(|y| (0..surface.width).map(move |x| (x, y)))
         // SAFETY: as above, for the surface acquired again.
-        .filter(|&(x, y)| unsafe { surface.pixels.add((y * surface.pitch + x) as usize).read_volatile() } != pattern(x, y))
+        .filter(|&(x, y)| unsafe { surface.read(x, y) } != surface.expected(x, y))
         .count();
     assert_eq!(changed, 0, "pixels changed by the crash and restart");
     if let Some((engine, heap)) = &engine {

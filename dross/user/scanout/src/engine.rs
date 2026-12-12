@@ -67,7 +67,9 @@ pub struct Area {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
-    /// `area` of `to` set to `color` (0xRRGGBB, in the surface's format as the scanout's).
+    /// `area` of `to` set to `color`: a pixel of the scanout's format (`crate::Format`), 0xRRGGBB at 32 bits and RGB565
+    /// at 16. The engine fills with it as it is: a window server that dithers to 16 bits gives only colours that need
+    /// no dither, or draws the rest itself.
     Fill { to: Target, area: Area, color: u32 },
     /// `area` of `to` copied from the same size at `at` in `from`. The two may overlap: it copies as if through a
     /// buffer.
@@ -126,7 +128,8 @@ pub struct Heap {
     /// The scanout's size, which ops on it keep within.
     pub width: u32,
     pub height: u32,
-    /// Bytes a pixel, the scanout's, which surfaces in the heap share: the engine copies without converting.
+    /// Bytes a pixel, the scanout's (its `crate::Format`), which surfaces in the heap and the staging memory share:
+    /// the engine copies without converting.
     pub pixel_bytes: u32,
     /// What a surface's offset and pitch must be multiples of, in the heap and in the staging memory.
     pub offset_align: u32,

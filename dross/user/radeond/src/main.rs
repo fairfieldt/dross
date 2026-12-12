@@ -1,6 +1,12 @@
 //! radeond: the display driver for ATI's RV100, the Radeon 7000/VE (PCI 1002:5159 and 515a) and Mobility M6 (4c59
 //! and 4c5a, the Sony VAIO PCG-C1MSX's), serving the scanout protocol (SCANOUT, user/scanout) as vm-display does: the
-//! window server acquires a 32-bit surface in video memory and draws into it, so PRESENT only counts frames.
+//! window server acquires a surface in video memory and draws into it, so PRESENT only counts frames.
+//!
+//! The surface's pixels. 16-bit RGB565 for a display that shows 18 bits or fewer, 32-bit XRGB8888 otherwise
+//! (`radeond::format_for`), and ACQUIRE's reply says which. A panel's depth is what the BIOS left in LVDS_GEN_CNTL:
+//! frame modulation on means a panel of six bits a channel (`radeond::panel_depth`; the VAIO's, vaio/HARDWARE.md).
+//! With no panel, `%depth=BITS` gives it (the graph's, as for the size), and 24 without; given with a panel, it wins
+//! (to compare the two on the machine).
 //!
 //! The mode. With a flat panel lit (LVDS_GEN_CNTL's LVDS_ON), the panel's own timing from the video BIOS's flat-panel
 //! table, which must agree with the panel size the BIOS's registers drive, or with the panel's timing when the BIOS
@@ -46,8 +52,9 @@
 //! service radeond @scanout=scanout @cursor=cursor @engine=engine @boot-log=boot-log @vbios=vbios %console-stride=$display-stride %console-height=$display-height
 //! ```
 //!
-//! and on a card with no panel, `%width=W %height=H` on the service line (user/radeond/tests/qemu.conf). `%vram=BYTES`
-//! uses no more video memory than that (vaio-vm gives QEMU's 16 MiB card the VAIO's 8).
+//! and on a card with no panel, `%width=W %height=H` and maybe `%depth=18` on the service line
+//! (user/radeond/tests/qemu.conf, qemu-16.conf). `%vram=BYTES` uses no more video memory than that (vaio-vm gives
+//! QEMU's 16 MiB card the VAIO's 8).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -57,9 +64,9 @@ use dross_abi::{rights, vm};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, deadline::Duration, pci::{Mmio, Pci}, println, service::Service,
                sys, thread};
 use oscar_desktop::server::{CURSOR_SHAPES, cursor_image};
-use oscar_scanout::{self as scanout, Info, Session, Step};
-use radeond::{Mode, Surface, Timing, bios, centred, cursor, engine, gart, pll::{self, Dividers, Limits}, reg::*, stretched,
-              unscaled};
+use oscar_scanout::{self as scanout, Format, Info, Session, Step};
+use radeond::{Mode, Surface, Timing, bios, centred, cursor, engine, format_for, gart, palette, panel_depth,
+              pll::{self, Dividers, Limits}, reg::*, stretched, unscaled};
 
 // Its main thread reached at most 7.4 KiB of stack on the VAIO (the memory census, 2026-12-12): 64 KiB on
 // 32-bit, where the 1 MiB every process had adds up (dross_rt::main!).
@@ -129,12 +136,13 @@ impl Chip {
     }
 }
 
-/// What a run sets: the mode, its dividers, and whether it drives the panel.
+/// What a run sets: the mode, its dividers, whether it drives the panel, and the surface's pixels.
 struct Plan {
     mode: Mode,
     dividers: Dividers,
     reference: u32,
     panel: bool,
+    format: Format,
 }
 
 fn describe(mode: &Mode) -> String {
@@ -143,8 +151,9 @@ fn describe(mode: &Mode) -> String {
             mode.refresh() / 1000, mode.refresh() % 1000)
 }
 
-/// Decides the mode from the BIOS's tables, the BIOS's registers and the graph's size, logging what each says.
-fn plan(chip: &Chip, rom: Option<&[u8]>, graph: Option<(u32, u32)>) -> Result<Plan, String> {
+/// Decides the mode from the BIOS's tables, the BIOS's registers and the graph's size, logging what each says, and the
+/// pixels from the panel's depth or the graph's.
+fn plan(chip: &Chip, rom: Option<&[u8]>, graph: Option<(u32, u32)>, graph_depth: Option<u32>) -> Result<Plan, String> {
     let bios = match rom.map(bios::parse) {
         Some(Ok(bios)) => {
             println!("radeond: video BIOS for {VENDOR:04x}:{:04x}, {} KiB", bios.device, bios.bytes / 1024);
@@ -176,6 +185,7 @@ fn plan(chip: &Chip, rom: Option<&[u8]>, graph: Option<(u32, u32)>) -> Result<Pl
              current.reference, current.feedback, current.post, current.clock(limits.reference),
              running.as_ref().map_or(String::from("no extended mode"), describe));
     let mut table_dividers = None;
+    let mut table_setup = None;
     let mode = if lvds & LVDS_ON != 0 {
         if lvds & LVDS_SEL_CRTC2 != 0 {
             return Err("the panel is on the second CRTC, which radeond does not drive".into());
@@ -190,6 +200,7 @@ fn plan(chip: &Chip, rom: Option<&[u8]>, graph: Option<(u32, u32)>) -> Result<Pl
             let id = core::str::from_utf8(&panel.id).unwrap_or("?").trim_end();
             println!("radeond: panel table: \"{id}\", {}x{}, dividers {:?}", panel.width, panel.height, panel.dividers);
             table_dividers = panel.dividers;
+            table_setup = panel.setup;
             let mode = panel.mode?;
             if driven.is_some_and(|size| size != (panel.width, panel.height)) {
                 // Unscaled and smaller, in the table's own timing: the BIOS shows its mode in the middle of the panel.
@@ -224,6 +235,20 @@ fn plan(chip: &Chip, rom: Option<&[u8]>, graph: Option<(u32, u32)>) -> Result<Pl
         println!("radeond: no panel; CVT reduced blanking for the graph's size: {}", describe(&mode));
         mode
     };
+    let depth = if lvds & LVDS_ON != 0 {
+        let modulation = |bits: u32| ["none", "2 grey levels", "4 grey levels", "?"][(bits & 3) as usize];
+        println!("radeond: the panel shows {} bits: LVDS_GEN_CNTL's frame modulation {}, panel format {}{}", panel_depth(lvds),
+                 modulation(lvds >> 4), lvds >> 3 & 1, table_setup.map_or(String::new(), |setup| format!(
+                     "; the panel table's setup word {setup:#010x}: frame modulation {}, panel format {}",
+                     modulation(setup >> 8), setup & 1)));
+        // The graph's %depth over the panel's, to compare one with the other on the machine.
+        if let Some(depth) = graph_depth.filter(|&depth| depth != panel_depth(lvds)) {
+            println!("radeond: the graph's %depth={depth} over the panel's");
+        }
+        graph_depth.unwrap_or(panel_depth(lvds))
+    } else {
+        graph_depth.unwrap_or(24)
+    };
     let dividers = if current.check(&limits, mode.clock).is_ok() {
         current
     } else if let Some(dividers) = table_dividers.filter(|dividers| dividers.check(&limits, mode.clock).is_ok()) {
@@ -231,7 +256,7 @@ fn plan(chip: &Chip, rom: Option<&[u8]>, graph: Option<(u32, u32)>) -> Result<Pl
     } else {
         pll::search(&limits, mode.clock).map_err(|error| format!("PLL for {} kHz: {error}", mode.clock))?
     };
-    Ok(Plan { mode, dividers, reference: limits.reference, panel: lvds & LVDS_ON != 0 })
+    Ok(Plan { mode, dividers, reference: limits.reference, panel: lvds & LVDS_ON != 0, format: format_for(depth) })
 }
 
 /// The registers that hold a plan, as (register, value, the fields compared), in the order they are written.
@@ -260,7 +285,10 @@ fn registers(chip: &Chip, plan: &Plan, surface: &Surface) -> Vec<(usize, u32, u3
         ]);
     }
     state.extend([
-        (CRTC_GEN_CNTL, CRTC_EXT_DISP_EN | CRTC_EN | CRTC_PIX_WIDTH_32BPP, GEN_BITS),
+        (CRTC_GEN_CNTL, CRTC_EXT_DISP_EN | CRTC_EN | match plan.format {
+            Format::Xrgb8888 => CRTC_PIX_WIDTH_32BPP,
+            Format::Rgb565 => CRTC_PIX_WIDTH_16BPP,
+        }, GEN_BITS),
         (CRTC_EXT_CNTL, ext, EXT_BITS),
     ]);
     state
@@ -282,13 +310,13 @@ fn set(chip: &Chip, plan: &Plan, state: &[(usize, u32, u32)]) {
     if chip.dividers() != plan.dividers {
         set_pll(chip, plan);
     }
-    // 32-bit pixels go through the palette: an identity ramp of 10-bit levels in the first CRTC's palette.
+    // Every pixel goes through the first CRTC's palette: for 32 bits an identity ramp of 10-bit levels, for 16 each
+    // 5- or 6-bit level at the index it shifts to (radeond::palette).
     chip.modify(DAC_CNTL2, DAC2_PALETTE_ACC_CTL, 0);
     chip.modify(DAC_CNTL, 0, DAC_8BIT_EN | DAC_MASK_ALL);
-    for level in 0..256u32 {
-        chip.0.write8(PALETTE_INDEX, level as u8);
-        let level = level << 2 | level >> 6;
-        chip.write(PALETTE_30_DATA, level << 20 | level << 10 | level);
+    for index in 0..256u32 {
+        chip.0.write8(PALETTE_INDEX, index as u8);
+        chip.write(PALETTE_30_DATA, palette(plan.format, index));
     }
     chip.write(CRTC_GEN_CNTL, *control);
     chip.write(CRTC_EXT_CNTL, *ext);
@@ -476,7 +504,7 @@ struct Engine {
     /// The staging memory behind the PCI GART's window, if there is one.
     staging: Option<Handle>,
     /// The scanout surface, to touch what the engine wrote there on QEMU.
-    scanout: *mut u32,
+    scanout: *mut u8,
     qemu: bool,
     /// HOST_PATH_CNTL as found (Linux's `hdp_cntl`), for invalidating the host path's read buffer after each run.
     host_path: u32,
@@ -609,7 +637,7 @@ impl Engine {
     }
     /// QEMU's ati-vga (10.0) writes the engine's results into video memory but marks the wrong place changed when the
     /// scanned-out surface isn't at the start of video memory (ati_2d.c adds the display's start to the destination's
-    /// offset, in different units), so its display misses them. Rewriting a word of each page the engine wrote on
+    /// offset, in different units), so its display misses them. Rewriting a byte of each page the engine wrote on
     /// the surface marks it as the CPU's writes are.
     fn touch(&self, op: &scanout::engine::Op) {
         use scanout::engine::Op;
@@ -617,17 +645,17 @@ impl Engine {
         if !to.is_scanout() {
             return;
         }
-        let pitch = self.layout.surface.pitch as usize;
+        let (pixel, line) = (self.layout.pixel_bytes as usize, (self.layout.surface.pitch * self.layout.pixel_bytes) as usize);
         for y in area.y as usize..area.y as usize + area.h as usize {
-            let (start, end) = (y * pitch + area.x as usize, y * pitch + area.x as usize + area.w as usize);
+            let (start, end) = (y * line + area.x as usize * pixel, y * line + (area.x as usize + area.w as usize) * pixel);
             let mut at = start;
             while at < end {
                 // SAFETY: within the surface's mapping (the op was checked against the scanout's size).
                 unsafe {
-                    let word = self.scanout.add(at);
-                    word.write_volatile(word.read_volatile());
+                    let byte = self.scanout.add(at);
+                    byte.write_volatile(byte.read_volatile());
                 }
-                at = (at / 1024 + 1) * 1024;
+                at = (at / 4096 + 1) * 4096;
             }
         }
     }
@@ -738,10 +766,32 @@ fn engine_requests(channel: Handle, engine: &mut Engine, bytes: &mut Vec<u8>) ->
 /// The surface the window server draws into.
 struct Display {
     memory: Handle,
-    pixels: *mut u32,
+    pixels: *mut u8,
     width: u32,
     height: u32,
     surface: Surface,
+    format: Format,
+}
+impl Display {
+    /// Writes the pixel numbered `i` (pitch included), `color` as XRGB8888, in the surface's format.
+    /// # Safety
+    /// `i` is inside the surface, and no client holds it.
+    unsafe fn put(&self, i: usize, color: u32) {
+        let pixel = self.format.encode(color);
+        // SAFETY: as the caller promises; the mapping is the surface's whole size.
+        unsafe {
+            match self.format {
+                Format::Xrgb8888 => (self.pixels as *mut u32).add(i).write_volatile(pixel),
+                Format::Rgb565 => (self.pixels as *mut u16).add(i).write_volatile(pixel as u16),
+            }
+        }
+    }
+    /// The splash's layout over this surface. It counts 4 bytes a pixel, so a 16-bit surface's size is doubled.
+    fn layout(&self) -> Option<Layout> {
+        let bytes = self.surface.bytes * 4 / self.format.bytes() as u64;
+        Layout::new(self.width as usize, self.height as usize, self.surface.pitch as usize, bytes, PixelFormat::Bgr,
+                    Rotation::Normal)
+    }
 }
 
 type Splash = (Layout, scanout::boot::BootLog);
@@ -750,15 +800,14 @@ type Splash = (Layout, scanout::boot::BootLog);
 fn first_picture(b: &Bootstrap, display: &Display) -> Option<Splash> {
     let surface = display.surface;
     let splash = scanout::boot::BootLog::source(b).and_then(|source| {
-        let layout = Layout::new(display.width as usize, display.height as usize, surface.pitch as usize, surface.bytes,
-                                 PixelFormat::Bgr, Rotation::Normal)?;
+        let layout = display.layout()?;
         // SAFETY: the surface is mapped for its whole size, and nothing scans it out or holds it yet.
-        layout.draw(|i, color| unsafe { display.pixels.add(i).write_volatile(color) });
+        layout.draw(|i, color| unsafe { display.put(i, color) });
         Some((layout, scanout::boot::BootLog::new(source)))
     });
     if splash.is_none() {
         // SAFETY: as above.
-        (0..(surface.bytes / 4) as usize).for_each(|i| unsafe { display.pixels.add(i).write_volatile(0) });
+        (0..(surface.bytes / 4) as usize).for_each(|i| unsafe { (display.pixels as *mut u32).add(i).write_volatile(0) });
     }
     dross_rt::io::device_fence();
     splash
@@ -776,14 +825,15 @@ fn start(b: &Bootstrap, chip: &Chip, framebuffer: (Handle, u64), vram: u64, run:
     // SAFETY: the mapping is VBIOS_BYTES long and stays for the process's life; nothing writes the BIOS's image.
     let rom = rom.map(|address| unsafe { core::slice::from_raw_parts(address as *const u8, VBIOS_BYTES as usize) });
     let graph = b.value_u64("width").zip(b.value_u64("height")).map(|(w, h)| (w as u32, h as u32));
-    let plan = plan(chip, rom, graph)?;
+    let plan = plan(chip, rom, graph, b.value_u64("depth").map(|depth| depth as u32))?;
     let (width, height) = (plan.mode.width, plan.mode.height);
-    let surface = Surface::place(vram, width, height).map_err(|error| format!("{width}x{height} in {vram} bytes: {error}"))?;
+    let surface = Surface::place(vram, width, height, plan.format)
+        .map_err(|error| format!("{width}x{height} in {vram} bytes: {error}"))?;
     let memory = sys::mem_physical(framebuffer.0, framebuffer.1 + surface.offset, surface.bytes)
         .map_err(|error| format!("surface memory: {error:?}"))?;
     let pixels = sys::vm_map(memory, 0, surface.bytes, 0, vm::READ | vm::WRITE)
-        .map_err(|error| format!("surface mapping: {error:?}"))? as *mut u32;
-    let display = Display { memory, pixels, width, height, surface };
+        .map_err(|error| format!("surface mapping: {error:?}"))? as *mut u8;
+    let display = Display { memory, pixels, width, height, surface, format: plan.format };
     let state = registers(chip, &plan, &surface);
     if state.iter().all(|&(register, value, fields)| chip.read(register) & fields == value & fields) {
         println!("radeond: the registers already hold {width}x{height} at {:#x}; run {run} keeps the picture", surface.offset);
@@ -795,8 +845,8 @@ fn start(b: &Bootstrap, chip: &Chip, framebuffer: (Handle, u64), vram: u64, run:
     // A later run's surface holds what the window server drew, which the new mode shows as it was.
     let splash = if run == 1 { first_picture(b, &display) } else { None };
     set(chip, &plan, &state);
-    println!("radeond: set {width}x{height}, 32 bits, pitch {}, at {:#x} of {} bytes of video memory", surface.pitch,
-             surface.offset, vram);
+    println!("radeond: set {width}x{height}, {} bits, pitch {}, at {:#x} of {} bytes of video memory",
+             plan.format.bytes() * 8, surface.pitch, surface.offset, vram);
     Ok((display, splash))
 }
 
@@ -865,7 +915,8 @@ fn main(boot: Handle) -> i32 {
             Ok((heap, memory)) => {
                 let location = chip.read(engine::reg::MC_FB_LOCATION);
                 let base = engine::Layout::base_of(location);
-                let layout = engine::Layout { base, heap, surface: display.surface, pixel_bytes: 4, staging: None };
+                let layout = engine::Layout { base, heap, surface: display.surface, pixel_bytes: display.format.bytes(),
+                                              staging: None };
                 // QEMU's devices have its subsystem vendor, 1af4, unless they say otherwise; ati-vga doesn't.
                 let qemu = device.config_read(0x2c, 2).is_ok_and(|vendor| vendor == 0x1af4);
                 // Staging memory for the engine to copy from, through the PCI GART, where radeond may be a bus master.
@@ -896,7 +947,7 @@ fn main(boot: Handle) -> i32 {
                 let engine = Engine::start(chip, layout, memory, staging.as_ref(), display, qemu);
                 println!("radeond: engine: a heap of {} KiB at {:#x}, below the cursor; video memory at {base:#x} for the \
                           engine (MC_FB_LOCATION {location:#x}){}", heap.bytes / 1024, heap.offset,
-                         if qemu { "; on QEMU, rewriting a word a page of what it writes on the surface" } else { "" });
+                         if qemu { "; on QEMU, rewriting a byte a page of what it writes on the surface" } else { "" });
                 Some((channel, engine, Vec::new()))
             }
             Err(why) => {
@@ -979,7 +1030,7 @@ fn main(boot: Handle) -> i32 {
                             session.acquired();
                             let info = Info { width: display.width, height: display.height, pitch: display.surface.pitch,
                                               frame: session.frame(), bytes: display.surface.bytes };
-                            sys::channel_write(channel, &scanout::acquire_reply(&info), &[surface])
+                            sys::channel_write(channel, &scanout::acquire_reply_in(display.format, &info), &[surface])
                         }
                         Err(_) => sys::channel_write(channel, &scanout::status_reply(scanout::EIO), &[]),
                     }
@@ -1017,7 +1068,7 @@ fn main(boot: Handle) -> i32 {
             && let Some(log) = log.update(sys::clock())
         {
             // SAFETY: no client holds the surface while the splash is up.
-            layout.draw_log(log, |i, color| unsafe { display.pixels.add(i).write_volatile(color) });
+            layout.draw_log(log, |i, color| unsafe { display.put(i, color) });
             dross_rt::io::device_fence();
         }
     }

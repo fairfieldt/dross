@@ -36,3 +36,13 @@ launcher = "@powermenu=power-menu"
 [features.browser]
 # QEMU gives programs no GPU: the Servo browser renders on the CPU.
 launcher = "%gpu-software=1"
+
+# Tests only: camera-fake (user/camera) serves `camera` and `camera/status` with its moving test pattern, as a camera's
+# owner would, so that the camera's apps run here as they do where there is a camera. `cargo xtask build x86-vm` never
+# enables it: desktop/tools/build-x86-vm.py --camera-fake does, for desktop/photobooth/test-vm.py.
+[features.camera-fake]
+channels = ["channel camadmin"]
+rules = "camera:camera,camera/status:camera"
+tray-rules = "camera/status:camera"
+broker = "@camadmin=admin/camera"
+late = ["service camera-fake @camadmin=services"]

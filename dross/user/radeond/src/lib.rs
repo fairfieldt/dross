@@ -5,6 +5,8 @@
 #[cfg(test)]
 extern crate std;
 
+use oscar_scanout::Format;
+
 pub mod bios;
 pub mod engine;
 pub mod gart;
@@ -39,6 +41,8 @@ pub mod reg {
     pub const CRTC_PIX_WIDTH: u32 = 0xf << 8;
     /// CRTC_PIX_WIDTH's value for 32 bits per pixel, xRGB.
     pub const CRTC_PIX_WIDTH_32BPP: u32 = 6 << 8;
+    /// CRTC_PIX_WIDTH's value for 16 bits per pixel, RGB565.
+    pub const CRTC_PIX_WIDTH_16BPP: u32 = 4 << 8;
     pub const CRTC_CUR_EN: u32 = 1 << 16;
     pub const CRTC_CUR_MODE: u32 = 7 << 20;
     /// CRTC_CUR_MODE's value for a 32-bit ARGB image, the only mode xf86-video-ati (`2 << 20`) and Linux
@@ -94,6 +98,9 @@ pub mod reg {
     pub const FP_V_SYNC_STRT_WID: usize = 0x2c8;
     pub const LVDS_GEN_CNTL: usize = 0x2d0;
     pub const LVDS_ON: u32 = 1 << 0;
+    pub const LVDS_PANEL_FORMAT: u32 = 1 << 3;
+    /// Frame modulation: 0 none, 1 two grey levels (LVDS_2_GREY), 2 four (LVDS_4_GREY).
+    pub const LVDS_FRAME_MODULATION: u32 = 3 << 4;
     pub const LVDS_SEL_CRTC2: u32 = 1 << 23;
     pub const DISP_MERGE_CNTL: usize = 0xd60;
     pub const DISP_RGB_OFFSET_EN: u32 = 1 << 8;
@@ -279,6 +286,39 @@ pub fn stretched(horizontal: u32, vertical: u32) -> Option<(u32, u32)> {
         (((horizontal & HORZ_PANEL_SIZE) >> 16) * 8 + 8, ((vertical & VERT_PANEL_SIZE) >> 12) + 1))
 }
 
+/// The bits a pixel the panel shows: 18, six a channel, where the LVDS block frame-modulates the CRTC's eight bits a
+/// channel down to the panel's (LVDS_GEN_CNTL's LVDS_2_GREY or LVDS_4_GREY: frame-rate control, which exists only to
+/// show levels a panel lacks), else 24. A BIOS sets those bits from its panel table's setup word (`bios::Panel::setup`,
+/// whose bits 8-10 Linux's radeon_combios.c copies into them). The VAIO C1MSX's BIOS leaves LVDS_GEN_CNTL 0x083dffa1:
+/// four grey levels, an 18-bit panel (vaio/HARDWARE.md, "The panel's colours").
+pub fn panel_depth(lvds: u32) -> u32 {
+    if lvds & reg::LVDS_FRAME_MODULATION != 0 { 18 } else { 24 }
+}
+
+/// The surface's pixels for a display that shows `depth` bits a pixel: RGB565 for one of 18 or fewer, whose six bits
+/// a channel 32-bit pixels would carry two more of, at twice the bytes over the bus and in video memory (the window
+/// server dithers what it converts); XRGB8888 otherwise.
+pub fn format_for(depth: u32) -> Format {
+    if depth <= 18 { Format::Rgb565 } else { Format::Xrgb8888 }
+}
+
+/// The CRTC's palette entry `index` for `format`'s pixels, 10 bits a channel (red, green, blue from the top): every
+/// pixel goes through it, as a 32-bit pixel's channel indexes it by its 8 bits, and a 16-bit pixel's by its bits
+/// shifted to the top of 8 (red and blue at multiples of 8, green at multiples of 4), as xf86-video-ati loads it for
+/// depth 16. So each level of 5 or 6 bits shows as its bits repeated into the low ones: 0 and the top level are the
+/// panel's black and white.
+pub fn palette(format: Format, index: u32) -> u32 {
+    let ten = |level: u32, bits: u32| {
+        let eight = level << (8 - bits) | level >> (2 * bits - 8);
+        eight << 2 | eight >> 6
+    };
+    let (red, green, blue) = match format {
+        Format::Xrgb8888 => (ten(index, 8), ten(index, 8), ten(index, 8)),
+        Format::Rgb565 => (ten(index >> 3, 5), ten(index >> 2, 6), ten(index >> 3, 5)),
+    };
+    red << 20 | green << 10 | blue
+}
+
 /// The hardware cursor: a 64x64 image of 32-bit ARGB pixels in video memory, 256 bytes a line, which the CRTC shows
 /// over the picture with its top left corner at a place on the screen (radeon_cursor.c: CURSOR_WIDTH, CURSOR_HEIGHT,
 /// the stride of 256 in `radeon_crtc_set_cursor_position`, ARGB in `radeon_crtc_show_cursor`).
@@ -318,23 +358,27 @@ pub mod cursor {
     }
 }
 
-/// Where the scanned-out surface sits in video memory, 32 bits a pixel.
+/// Where the scanned-out surface sits in video memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Surface {
     /// From the start of video memory.
     pub offset: u64,
     /// Pixels a line: a whole number of the CRTC's 8-pixel units and of the 2D engine's 64 bytes (`engine`).
     pub pitch: u32,
+    /// Bytes a pixel: 4, or 2 for RGB565.
+    pub pixel: u32,
     /// Whole pages.
     pub bytes: u64,
 }
 
 impl Surface {
     /// At the end of `vram` bytes, at a page that starts a line, so that the firmware's framebuffer at the start,
-    /// where the kernel's console goes on drawing, stays clear of it if no larger than the surface.
-    pub fn place(vram: u64, width: u32, height: u32) -> Result<Surface, Error> {
-        let pitch = width.div_ceil(16) * 16;
-        let line = pitch as u64 * 4;
+    /// where the kernel's console goes on drawing, stays clear of it if no larger than the surface at 32 bits a pixel.
+    pub fn place(vram: u64, width: u32, height: u32, format: Format) -> Result<Surface, Error> {
+        // A line is a whole number of the engine's 64 bytes, which is also a whole number of the CRTC's 8 pixels.
+        let unit = 64 / format.bytes();
+        let pitch = width.div_ceil(unit) * unit;
+        let line = pitch as u64 * format.bytes() as u64;
         let bytes = (line * height as u64).next_multiple_of(4096);
         let (mut a, mut b) = (line, 4096);
         while b != 0 {
@@ -342,22 +386,30 @@ impl Surface {
         }
         let align = line / a * 4096;
         let offset = vram.checked_sub(bytes).ok_or("the surface is larger than video memory")? / align * align;
-        if offset < bytes {
+        let surface = Surface { offset, pitch, pixel: format.bytes(), bytes };
+        if offset < surface.firmware() {
             return Err("video memory has no room for the surface beside a firmware framebuffer of its size");
         }
-        Ok(Surface { offset, pitch, bytes })
+        Ok(surface)
     }
 
-    /// CRTC_PITCH: the pitch in 8-pixel units, in both of its fields as xf86-video-ati writes it.
+    /// The room left at the start of video memory for the firmware's framebuffer: the surface's size at 32 bits a
+    /// pixel, as a BIOS's or GRUB's is.
+    fn firmware(&self) -> u64 {
+        (self.bytes / self.pixel as u64 * 4).next_multiple_of(4096)
+    }
+
+    /// CRTC_PITCH: the pitch in 8-pixel units whatever the pixels' size, in both of its fields as xf86-video-ati
+    /// writes it.
     pub fn pitch_register(&self) -> u32 {
         (self.pitch / 8) | (self.pitch / 8) << 16
     }
 
-    /// Where `shapes` cursor images go: just below the surface, on a page, leaving below them at least the surface's
-    /// size for the firmware's framebuffer (`place`).
+    /// Where `shapes` cursor images go: just below the surface, on a page, leaving below them the firmware's
+    /// framebuffer's room (`place`).
     pub fn cursors(&self, shapes: u32) -> Result<u64, Error> {
         let offset = self.offset.checked_sub(shapes as u64 * cursor::BYTES).ok_or("no room for the cursor")? / 4096 * 4096;
-        if offset < self.bytes {
+        if offset < self.firmware() {
             return Err("no room for the cursor beside a firmware framebuffer of the surface's size");
         }
         Ok(offset)
@@ -449,27 +501,66 @@ mod tests {
 
     #[test]
     fn cursor_images_sit_just_below_the_surface() {
-        // The VAIO: the surface at 0x50f000 of 8 MiB, seven 16 KiB images below it on a page.
-        let surface = Surface::place(8 << 20, 1280, 600).unwrap();
+        // The VAIO at 32 bits: the surface at 0x50f000 of 8 MiB, seven 16 KiB images below it on a page.
+        let surface = Surface::place(8 << 20, 1280, 600, Format::Xrgb8888).unwrap();
         assert_eq!(surface.cursors(7), Ok(0x50f000 - 7 * 16384));
-        // A surface with no room under it for a firmware framebuffer of its size and the images is refused.
-        let tight = Surface { offset: 3_072_000 + 4096, pitch: 1280, bytes: 3_072_000 };
+        // At 16 bits, the surface at 334 tiles of 20480 bytes.
+        let surface = Surface::place(8 << 20, 1280, 600, Format::Rgb565).unwrap();
+        assert_eq!(surface.cursors(7), Ok(334 * 20480 - 7 * 16384));
+        // A surface with no room under it for a firmware framebuffer of its size at 32 bits and the images is refused.
+        let tight = Surface { offset: 3_072_000 + 4096, pitch: 1280, pixel: 4, bytes: 3_072_000 };
         assert!(tight.cursors(1).is_err());
-        assert!(Surface { offset: 0, pitch: 1280, bytes: 4096 }.cursors(1).is_err());
+        let tight = Surface { offset: 3_072_000 + 4096, pitch: 1280, pixel: 2, bytes: 1_536_000 };
+        assert!(tight.cursors(1).is_err());
+        assert!(Surface { offset: 0, pitch: 1280, pixel: 4, bytes: 4096 }.cursors(1).is_err());
     }
 
     #[test]
     fn surface_sits_at_the_end_of_video_memory() {
         // 1280 pixels of 4 bytes are 5120 a line; lines and pages meet every 20480 bytes.
-        let surface = Surface::place(8 << 20, 1280, 600).unwrap();
-        assert_eq!(surface, Surface { offset: 259 * 20480, pitch: 1280, bytes: 3_072_000 });
+        let surface = Surface::place(8 << 20, 1280, 600, Format::Xrgb8888).unwrap();
+        assert_eq!(surface, Surface { offset: 259 * 20480, pitch: 1280, pixel: 4, bytes: 3_072_000 });
         assert_eq!(surface.pitch_register(), 160 | 160 << 16);
         assert!(surface.offset % 5120 == 0 && surface.offset % 4096 == 0 && surface.offset + surface.bytes <= 8 << 20);
         // QEMU's RV100 has 16 MiB; the VBE offset it derives is a whole number of lines.
-        assert_eq!(Surface::place(16 << 20, 1280, 600).unwrap().offset, 669 * 20480);
+        assert_eq!(Surface::place(16 << 20, 1280, 600, Format::Xrgb8888).unwrap().offset, 669 * 20480);
         // A width that isn't a multiple of 8 gets a pitch that is.
-        assert_eq!(Surface::place(8 << 20, 1020, 600).unwrap().pitch, 1024);
-        assert!(Surface::place(4 << 20, 1280, 600).is_err());
-        assert!(Surface::place(2 << 20, 1280, 600).is_err());
+        assert_eq!(Surface::place(8 << 20, 1020, 600, Format::Xrgb8888).unwrap().pitch, 1024);
+        assert!(Surface::place(4 << 20, 1280, 600, Format::Xrgb8888).is_err());
+        assert!(Surface::place(2 << 20, 1280, 600, Format::Xrgb8888).is_err());
+        // 16 bits: 2560 bytes a line, which meets a page every 20480 bytes too; half the memory.
+        let surface = Surface::place(8 << 20, 1280, 600, Format::Rgb565).unwrap();
+        assert_eq!(surface, Surface { offset: 334 * 20480, pitch: 1280, pixel: 2, bytes: 1_536_000 });
+        assert_eq!(surface.pitch_register(), 160 | 160 << 16);
+        assert_eq!(Surface::place(16 << 20, 1280, 600, Format::Rgb565).unwrap().offset, 744 * 20480);
+        assert!(Surface::place(2 << 20, 1280, 600, Format::Rgb565).is_err());
+    }
+
+    #[test]
+    fn the_vaio_panel_is_18_bits_and_gets_16_bit_pixels() {
+        // What the VAIO's BIOS leaves (results/vaio-c1msx-desktop-20261212/radeond-desktop-2-kernel.log): LVDS on,
+        // LVDS_EN, four grey levels of frame modulation, the backlight at 255, FPDI.
+        assert_eq!(panel_depth(0x083d_ffa1), 18);
+        assert_eq!(format_for(panel_depth(0x083d_ffa1)), Format::Rgb565);
+        assert_eq!(panel_depth(0x083d_ffa1 & !reg::LVDS_FRAME_MODULATION), 24);
+        assert_eq!(panel_depth(0x083d_ff81 | 1 << 4), 18);
+        assert_eq!(format_for(24), Format::Xrgb8888);
+    }
+
+    #[test]
+    fn the_palette_repeats_each_levels_bits() {
+        let channels = |entry: u32| (entry >> 20, entry >> 10 & 0x3ff, entry & 0x3ff);
+        // 32 bits: the identity ramp, as before.
+        for index in 0..256 {
+            let ten = index << 2 | index >> 6;
+            assert_eq!(channels(palette(Format::Xrgb8888, index)), (ten, ten, ten));
+        }
+        // 16 bits: red and blue level 31 at index 248, green level 63 at 252, are white; 0 is black; 16 at 128 is
+        // 132 in 8 bits (16 << 3 | 16 >> 2).
+        assert_eq!(channels(palette(Format::Rgb565, 248)).0, 0x3ff);
+        assert_eq!(channels(palette(Format::Rgb565, 252)).1, 0x3ff);
+        assert_eq!(channels(palette(Format::Rgb565, 0)), (0, 0, 0));
+        assert_eq!(channels(palette(Format::Rgb565, 128)).0, 132 << 2 | 132 >> 6);
+        assert_eq!(channels(palette(Format::Rgb565, 128)).1, 130 << 2 | 130 >> 6);
     }
 }
