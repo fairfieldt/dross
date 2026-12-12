@@ -233,8 +233,9 @@ ORDINAL AUDIO STREAM_STATUS 5
 ORDINAL AUDIO VOLUME_GET 6
 ORDINAL AUDIO VOLUME_SET 7
 ORDINAL AUDIO STREAM_OPEN 8
-# The window server's exclusive scanout channel (crate oscar-scanout; gpud and apple-dcpd serve it).
+# The window server's exclusive scanout channel (crate oscar-scanout; gpud, apple-dcpd and radeond serve it).
 # 8-byte requests: op u32, argument u32. Replies start with an i64 status, zero or a negative errno. No version field.
+# ACQUIRE's flags word carries the pixel format in bits 8-15: 0 XRGB8888, 1 RGB565 (pitch counts pixels of that size).
 PROTOCOL SCANOUT 0x4e414353 1
 ORDINAL SCANOUT ACQUIRE 0
 ORDINAL SCANOUT PRESENT 1

@@ -14,6 +14,7 @@ pub use home::{HomeApp, HomeLayout, MAX_HOME_APPS, TOUCH, Target, home_apps, lab
 use crate::{
     canvas::{Canvas, Clipped, Painter, Rect},
     composer::{Composed, TestComposer},
+    pixels::{self, Engine, Format},
     keyboard::Keyboard,
     protocol::{
         self, Adjustment, ContentType, Fault, Input, Key, KeyState, MAX_DIMENSION, MAX_PRESENT_DAMAGE, Message, Mods, Packet,
@@ -118,6 +119,26 @@ impl Window {
     fn read_frame(&mut self, rects: impl Iterator<Item = Rect>, read: &mut impl FnMut(usize, &mut [u32])) {
         let width = self.front.width() as usize;
         let rects: Vec<Rect> = rects.collect();
+        // A 16-bit window (`Server::set_format`) takes each row through one row of 32-bit pixels, dithered as the
+        // window's own places say, so it moves with its pattern.
+        if let Some(front) = self.front.pixels16_mut_in(&rects) {
+            let engine = Engine::best();
+            let mut row = Vec::new();
+            for rect in rects {
+                row.resize(rect.w as usize, 0);
+                for y in rect.y as usize..rect.y as usize + rect.h as usize {
+                    let at = y * width + rect.x as usize;
+                    read(at, &mut row);
+                    let out = &mut front[at..at + row.len()];
+                    // SAFETY: both rows are `rect.w` pixels.
+                    unsafe {
+                        pixels::convert::<pixels::Memory>(engine, row.as_ptr(), out.as_mut_ptr(), row.len(),
+                                                          rect.x as usize, y);
+                    }
+                }
+            }
+            return;
+        }
         let front = self.front.pixels_mut_in(&rects);
         for rect in rects {
             // A rectangle as wide as the window is one run of pixels, so a whole frame is one read.
@@ -136,7 +157,7 @@ impl Window {
     /// The pixels this window may hold, counting a surface it's been offered.
     fn charged(&self) -> u64 {
         let offered = self.offered.map_or(0, |(_, w, h)| w as u64 * h as u64);
-        (self.front.pixels().len() as u64).max(offered)
+        (self.front.width() as u64 * self.front.height() as u64).max(offered)
     }
     /// The edges a press here would resize.
     fn edges_at(&self, x: i32, y: i32) -> Option<Edges> {
@@ -529,6 +550,8 @@ pub struct Server {
     /// The focused window has had a key or a press since it last opened a popup.
     may_popup: bool,
     total_pixels: usize,
+    /// How the screen and the windows' copies keep their pixels (`set_format`).
+    format: Format,
     /// What changed since the last render. Painting and scanout touch only this.
     damage: Vec<Rect>,
     /// Nothing has been painted yet, so there's something to do even with no damage.
@@ -575,6 +598,7 @@ impl Server {
             may_paste: false,
             may_popup: false,
             total_pixels: TOTAL_PIXELS,
+            format: Format::Xrgb8888,
             damage: Vec::new(),
             first_frame: true,
             screen_valid: false,
@@ -584,6 +608,26 @@ impl Server {
             composer: TestComposer::default(),
             taken: Vec::new(),
         })
+    }
+    /// Keeps the screen and the windows' copies of their clients' frames in `format` from now on: RGB565 for a display
+    /// that shows no more than 16 bits (crate::pixels), which halves this server's memory for them and what it copies.
+    /// Clients' surfaces stay 32-bit; each frame is converted as it is read. The screen is painted again whole.
+    pub fn set_format(&mut self, format: Format) -> Result<(), Fault> {
+        let (width, height) = self.dimensions();
+        self.screen = Canvas::new_in(format, width, height)?;
+        self.screen_valid = false;
+        for w in &mut self.windows {
+            if w.front.format() != format {
+                let mut front = Canvas::new_in(format, w.front.width(), w.front.height())?;
+                front.set_from(&w.front)?;
+                w.front = front;
+            }
+        }
+        self.format = format;
+        Ok(())
+    }
+    pub fn format(&self) -> Format {
+        self.format
     }
     /// Uses these keyboard layouts, named and separated by commas. Super-Shift-Space goes from one to the next.
     pub fn set_layouts(&mut self, names: &str) {
@@ -836,7 +880,7 @@ impl Server {
         } else {
             // Until its first frame it shows what it replaces, where that overlaps, so that a menu opening another
             // doesn't blink.
-            Canvas::new(placed.w, placed.h).map(|mut front| {
+            Canvas::new_in(self.format, placed.w, placed.h).map(|mut front| {
                 front.fill(front.bounds(), Theme::FACE);
                 if let Some(old) = old {
                     front.blit(&old.front, old.x - placed.x, old.y - placed.y);
@@ -1044,10 +1088,10 @@ impl Server {
             {
                 return Err(Fault::Limit);
             }
-            let mut front = Canvas::new(width, height)?;
+            let mut front = Canvas::new_in(self.format, width, height)?;
             // A dialog opens over something the user is looking at: no black, before its first frame comes.
             if child.is_some() {
-                front.pixels_mut().fill(Theme::FACE);
+                front.fill(front.bounds(), Theme::FACE);
             }
             let pending = if shared {
                 None
@@ -1222,9 +1266,7 @@ impl Server {
                 dest.copy_from_slice(&pixels);
             }
             Message::Present => {
-                w.front
-                    .pixels_mut()
-                    .copy_from_slice(w.pending.as_ref().ok_or(Fault::Unknown)?.pixels());
+                w.front.set_from(w.pending.as_ref().ok_or(Fault::Unknown)?)?;
                 out.push(Self::delivery(w, p.serial, Message::FrameDone));
                 let content = w.content();
                 self.add_damage(content);
@@ -1337,7 +1379,22 @@ impl Server {
         serial: u32,
         mut read: impl FnMut(&mut [u32]),
     ) -> Result<Delivery, Fault> {
-        self.present_damage(client, window, serial, &[], |_, pixels| read(pixels))
+        let size = self
+            .windows
+            .iter()
+            .find(|w| w.id == window && w.owner == client && w.front.format() == Format::Rgb565)
+            .map_or(0, |w| w.front.width() as usize * w.front.height() as usize);
+        if size == 0 {
+            return self.present_damage(client, window, serial, &[], |_, pixels| read(pixels));
+        }
+        // A 16-bit window reads row by row: the frame goes through 32-bit memory of its size once.
+        let mut frame = Vec::new();
+        frame.try_reserve_exact(size).map_err(|_| Fault::Limit)?;
+        frame.resize(size, 0);
+        read(&mut frame);
+        self.present_damage(client, window, serial, &[], |at, pixels| {
+            pixels.copy_from_slice(&frame[at..at + pixels.len()])
+        })
     }
     /// Like `present_shared` for a frame that differs from the last only in `damage`: `read(at, pixels)` copies into
     /// `pixels` what the client's surface holds from the pixel numbered `at`, counting across its rows, one row of a
@@ -1373,7 +1430,7 @@ impl Server {
         let whole = !w.presented
             || damage.is_empty()
             || damage.len() > MAX_PRESENT_DAMAGE
-            || named >= w.front.pixels().len() as u64;
+            || named >= w.front.width() as u64 * w.front.height() as u64;
         w.presented = true;
         let everything = [bounds];
         let rects = if whole { &everything[..] } else { damage };
@@ -1400,6 +1457,41 @@ impl Server {
         generation: u32,
         read: impl FnOnce(&mut [u32]),
     ) -> Result<Vec<Delivery>, Fault> {
+        if self.format == Format::Xrgb8888 {
+            let mut read = Some(read);
+            return self.present_configured_at(client, window, serial, generation, |_, pixels| {
+                if let Some(read) = read.take() {
+                    read(pixels)
+                }
+            });
+        }
+        // A 16-bit server reads row by row: the frame goes through 32-bit memory of its size once.
+        let size = self
+            .windows
+            .iter()
+            .find(|w| w.id == window && w.owner == client)
+            .and_then(|w| w.offered)
+            .filter(|offer| offer.0 == generation)
+            .map_or(0, |(_, width, height)| width as usize * height as usize);
+        let mut frame = Vec::new();
+        frame.try_reserve_exact(size).map_err(|_| Fault::Limit)?;
+        frame.resize(size, 0);
+        read(&mut frame);
+        self.present_configured_at(client, window, serial, generation, |at, pixels| {
+            pixels.copy_from_slice(&frame[at..at + pixels.len()])
+        })
+    }
+    /// As `present_configured`, with `read(at, pixels)` as `present_damage`'s: what the client's surface holds from
+    /// the pixel numbered `at`. A 32-bit window reads its frame in one run.
+    pub fn present_configured_at(
+        &mut self,
+        client: Client,
+        window: u32,
+        serial: u32,
+        generation: u32,
+        mut read: impl FnMut(usize, &mut [u32]),
+    ) -> Result<Vec<Delivery>, Fault> {
+        let format = self.format;
         let w = self
             .windows
             .iter_mut()
@@ -1409,8 +1501,14 @@ impl Server {
             .offered
             .filter(|offer| offer.0 == generation)
             .ok_or(Fault::Unknown)?;
-        let mut front = Canvas::new(width, height)?;
-        read(front.pixels_mut());
+        let mut front = Canvas::new_in(format, width, height)?;
+        if format == Format::Xrgb8888 {
+            read(0, front.pixels_mut());
+        } else {
+            let old = core::mem::replace(&mut w.front, front);
+            w.read_frame([Rect::new(0, 0, width, height)].into_iter(), &mut read);
+            front = core::mem::replace(&mut w.front, old);
+        }
         let before = w.area();
         w.front = front;
         w.presented = true;
