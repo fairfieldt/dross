@@ -63,6 +63,9 @@ pub struct Process {
     /// Time its threads have run (platform ticks), and when its first thread started.
     cpu_ticks: AtomicU64,
     started_ns: AtomicU64,
+    /// For reclaim (`memory/reclaim.rs`): `cpu_ticks` when it last looked, and since when (ns) they haven't changed.
+    pub(crate) reclaim_ticks: AtomicU64,
+    pub(crate) reclaim_idle_since: AtomicU64,
 }
 
 impl Process {
@@ -145,6 +148,8 @@ impl Process {
             live: AtomicU32::new(0),
             cpu_ticks: AtomicU64::new(0),
             started_ns: AtomicU64::new(0),
+            reclaim_ticks: AtomicU64::new(0),
+            reclaim_idle_since: AtomicU64::new(0),
             stopping: AtomicU32::new(0),
             account,
             exit: WaitCell::new(None),
@@ -414,6 +419,15 @@ pub fn within_account(account: &crate::account::Account) -> Result<Vec<Arc<Proce
     Ok(all.into_iter().filter(|p| p.exit.with(|code| code.is_none()) && p.account.within(account)).collect())
 }
 
+/// For reclaim's pass: the live process with the lowest pid above `after`.
+pub(crate) fn next_for_reclaim(after: u32) -> Option<Arc<Process>> {
+    let all = ALL.lock();
+    all.iter()
+        .filter_map(Weak::upgrade)
+        .filter(|p| p.pid() > after && p.live_threads() != 0)
+        .min_by_key(|p| p.pid())
+}
+
 /// Loads the ELF executable in `image` into a new process, gives it `bootstrap` as handle 1 and starts its
 /// first thread on `cpu`.
 /// Live task metadata only; callers do not gain authority over the selected task.
@@ -654,6 +668,7 @@ fn prepare(
             // The image's pages from the one holding the segment's first byte: `end - start` bytes, as a copy's.
             p.aspace.map(image.clone(), offset - (vaddr - start), end - start, start, f)?;
         } else {
+            crate::memory::reclaim::reserve(end - start);
             let seg = Memory::anonymous_in(end - start, false, false, p.account.clone())?;
             seg.copy_from(vaddr - start, image, offset, filesz)
                 .map_err(|_| Error::BadElf)?;
@@ -661,6 +676,7 @@ fn prepare(
         }
         prepare_step(1)?;
     }
+    crate::memory::reclaim::reserve(stack_size);
     let stack = Arc::new(Memory::anonymous_in(stack_size, false, false, p.account.clone())?);
     p.aspace.map(
         stack.clone(),

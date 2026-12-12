@@ -60,6 +60,8 @@ struct Tally {
     shared: u64,
     module: u64,
     device: u64,
+    /// Pages reclaim took into its compressed store (`memory/reclaim.rs`), as pages.
+    stored: u64,
     /// The three largest mappings by their private bytes: (private bytes, flags).
     largest: [(u64, u64); 3],
 }
@@ -83,7 +85,11 @@ fn walk(p: &crate::process::Process, frames: usize, mut visit: impl FnMut(usize,
         for i in 0..(len / PAGE) as usize {
             match memory.census_page(first + i) {
                 None => tally.device += PAGE,
-                Some((0, _)) => {}
+                Some((0, _)) => {
+                    if memory.reclaim_stored(first + i).is_some() {
+                        tally.stored += PAGE;
+                    }
+                }
                 Some((phys, module)) => {
                     let frame = (phys / PAGE) as usize;
                     if frame >= frames {
@@ -125,7 +131,20 @@ fn user_stack_depth(p: &crate::process::Process, bounds: crate::arch::StackBound
     let mut chunk = [0u8; 256];
     let mut at = 0;
     while at < len {
-        let n = (len - at).min(chunk.len() as u64) as usize;
+        // Not a page reclaim stored: reading it would bring it back. One of zeroes is zeroes; any other was written
+        // to, the deepest that could be.
+        let page = ((offset + at) / PAGE) as usize;
+        if memory.page_phys(page) == 0 {
+            match memory.reclaim_stored(page) {
+                Some(false) => return Some(len - at),
+                Some(true) => {
+                    at += PAGE - (offset + at) % PAGE;
+                    continue;
+                }
+                None => {}
+            }
+        }
+        let n = (len - at).min(chunk.len() as u64).min(PAGE - (offset + at) % PAGE) as usize;
         memory.read(offset + at, &mut chunk[..n]).ok()?;
         if let Some(i) = chunk[..n].iter().position(|&b| b != 0) {
             return Some(len - at - i as u64);
@@ -245,6 +264,9 @@ pub fn log() {
         if tally.device != 0 {
             let _ = write!(line, "; device {} KiB", kib(tally.device));
         }
+        if tally.stored != 0 {
+            let _ = write!(line, "; stored compressed {} KiB", kib(tally.stored));
+        }
         if user_count != 0 {
             let _ = write!(
                 line,
@@ -272,10 +294,13 @@ pub fn log() {
     let free = crate::mem::free_bytes();
     let (heap_committed, heap_used, _) = crate::heap::stats();
     let bundle = BOOT_MODULES.load(Ordering::Relaxed).next_multiple_of(PAGE).max(mapped_modules);
-    let known = free + bundle + private + shared + tables + stacks + heap_committed;
+    let (_, _, store) = crate::memory::store::stats();
+    let stored = crate::memory::reclaim::STATS.stored.load(Ordering::Relaxed) * PAGE;
+    let known = free + bundle + private + shared + tables + stacks + heap_committed + store;
     crate::println!(
         "memory: census: {} processes in {} KiB: free {}, boot bundle {} ({} mapped), private {}, shared {}, page tables {}, \
-         kernel stacks {}, kernel heap {} ({} used), the rest {} (the kernel's image and tables, memory no process maps)",
+         kernel stacks {}, kernel heap {} ({} used), compressed store {} (holding {} of pages), the rest {} (the kernel's \
+         image and tables, memory no process maps)",
         processes.len(),
         kib(total),
         kib(free),
@@ -287,6 +312,8 @@ pub fn log() {
         kib(stacks),
         kib(heap_committed),
         kib(heap_used),
+        kib(store),
+        kib(stored),
         kib(total.saturating_sub(known)),
     );
 }

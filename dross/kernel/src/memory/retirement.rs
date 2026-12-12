@@ -11,7 +11,8 @@ use spin::Mutex;
 const SLOTS_PER_BATCH: usize = 256;
 struct Node {
     next: AtomicPtr<Node>,
-    frames: Vec<u64>,
+    /// Page states (`memory::resident`): a frame each, or a page reclaim stored.
+    frames: Vec<core::sync::atomic::AtomicU64>,
     sequence: u64,
     initial_slots: usize,
     charge: Option<Charge>,
@@ -37,14 +38,14 @@ impl Reserve {
             Ok(Self(Box::from_raw(raw)))
         }
     }
-    pub(super) fn retire(mut self, frames: Vec<u64>, charge: Option<Charge>, metadata: Option<Charge>) {
+    pub(super) fn retire(mut self, frames: Vec<core::sync::atomic::AtomicU64>, charge: Option<Charge>, metadata: Option<Charge>) {
         self.0.frames = frames;
         self.0.charge = charge;
         self.0.metadata = metadata;
         // Before the first return-to-user boundary preserve boot/audit cleanup.
         // No actuator epoch can be owned by a user before this one-way phase.
         if !READY.load(Ordering::Acquire) {
-            for physical in self.0.frames.drain(..) { crate::mem::free_phys(physical, 1); }
+            for state in self.0.frames.drain(..) { super::reclaim::release(state.into_inner()); }
             drop(self.0.frames);
             drop(self.0.metadata);
             drop(self.0.charge);
@@ -145,11 +146,12 @@ fn reap_batch() -> u64 {
     let mut scanned = 0;
     let mut freed = 0;
     while scanned < SLOTS_PER_BATCH {
-        let physical = node.frames.pop();
-        let Some(physical) = physical else { break; };
+        let state = node.frames.pop();
+        let Some(state) = state else { break; };
         // Pages has no absent-slot sentinel: even physical address0, if owned,
         // follows the same release rule as the original eager frame vector.
-        crate::mem::free_phys(physical, 1);
+        // A page reclaim stored gives back its place in the store instead.
+        super::reclaim::release(state.into_inner());
         freed += 1;
         scanned += 1;
     }

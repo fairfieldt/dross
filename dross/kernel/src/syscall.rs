@@ -425,6 +425,7 @@ pub(crate) fn complete() {
     #[cfg(all(feature="cold-progress-fixture",target_arch="aarch64"))]
     crate::board::pcie_dma::progress_fixture::complete();
     crate::memory::retirement_start_runtime();
+    crate::memory::reclaim::start();
     loop {
         crate::ipc::reap_deferred();
         crate::mem::reap_stack_tables();
@@ -2210,6 +2211,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     println!("system: {} storage drain incomplete ({error:?}); forcing exit", p.name);
                 }
                 crate::log_ring::finish();
+                crate::memory::reclaim::vitals(&mut |line| println!("{line}"));
                 if a[2] == 2 {
                     println!("system: power off requested by {}", p.name);
                     crate::power::soft_off();

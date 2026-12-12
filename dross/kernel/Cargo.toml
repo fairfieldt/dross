@@ -15,6 +15,7 @@ bootinfo = { path = "../bootinfo" }
 qcom-platform = { path = "../user/qcom-platform", default-features = false }
 acpi-tables = { path = "../acpi" }
 pmm = { path = "../pmm" }
+pagecomp = { path = "../pagecomp" }
 spin = "0.10"
 linked_list_allocator = "0.10"
 dross-abi = { path = "../abi" }
@@ -28,6 +29,9 @@ rand_core = { version = "=0.6.4", default-features = false }
 [features]
 unix = [] # Compatibility spelling: all native mechanisms are unconditional.
 audit-test = []
+# Self-test soak only: reclaim ages, stores and restores all the time, whatever free memory says, so that SMP runs
+# race it against programs' faults. Never a normal image.
+reclaim-stress = []
 # Private CPU/SVC qualification only; exact QEMU board, never physical images.
 cold-progress-fixture = []
 # Physical qualification only: no kernel reset/off or Apple watchdog reprogramming.

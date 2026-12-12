@@ -7,6 +7,17 @@ use spin::Mutex;
 const EFI_CONVENTIONAL: u32 = 7;
 
 static FRAMES: Mutex<Option<Frames<'static>>> = Mutex::new(None);
+/// Free bytes as of the last change, for checks that mustn't take the lock (`free_bytes_relaxed`).
+static FREE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn note_free(frames: &Frames<'_>) {
+    FREE.store(frames.free_frames() * FRAME, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Free bytes as of the last allocation or free, without the allocator's lock: for a quick look at memory pressure.
+pub fn free_bytes_relaxed() -> u64 {
+    FREE.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 pub const fn virt(phys: u64) -> u64 {
     DIRECT_MAP + phys
@@ -66,6 +77,7 @@ pub fn init(info: &MemoryMap<'_>) {
         at,
         f.free_frames() * FRAME >> 20
     );
+    note_free(&f);
     *FRAMES.lock() = Some(f);
 }
 
@@ -82,6 +94,7 @@ pub fn reclaim_boot_services(info: &MemoryMap<'_>) {
         f.release(r.start, r.end());
     }
     f.reserve(0, 0x10_0000);
+    note_free(f);
     crate::println!(
         "memory: {} KiB of loader and boot services memory reclaimed",
         (f.free_frames() - before) * 4
@@ -218,11 +231,10 @@ pub fn zero_phys(phys: u64, pages: usize) {
 }
 
 pub fn free_phys(phys: u64, pages: usize) {
-    FRAMES
-        .lock()
-        .as_mut()
-        .expect("memory not initialized")
-        .free(phys, pages as u64);
+    let mut guard = FRAMES.lock();
+    let frames = guard.as_mut().expect("memory not initialized");
+    frames.free(phys, pages as u64);
+    note_free(frames);
 }
 
 /// Frees pages given by their direct-map address (from `alloc_zeroed`).
@@ -260,10 +272,13 @@ pub fn alloc_phys(pages: usize, align: u64, ceiling: u64) -> Option<u64> {
     #[cfg(not(target_arch = "x86_64"))]
     if ceiling > 1 << 32 {
         if let Some(address) = frames.alloc_from(pages as u64, align, 1 << 32, ceiling) {
+            note_free(frames);
             return Some(address);
         }
     }
-    frames.alloc(pages as u64, align, ceiling)
+    let address = frames.alloc(pages as u64, align, ceiling);
+    note_free(frames);
+    address
 }
 
 #[cfg(feature = "audit-test")]

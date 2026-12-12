@@ -1,0 +1,8 @@
+[package]
+name = "pagecomp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "LZ4 block compression of one 4 KiB page, for the kernel's compressed memory"
+
+[dependencies]

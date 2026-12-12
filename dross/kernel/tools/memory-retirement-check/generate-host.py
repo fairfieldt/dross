@@ -60,11 +60,14 @@ const WINDOW_PAGES:usize=512;
 struct Channel;
 impl Channel{fn release(&self){}}
 struct Paged{frames:Vec<AtomicU64>,pager:Arc<Channel>}
-enum Kind{Pages(Vec<u64>),Sealed(Vec<u64>),Contiguous(u64),ScanoutRam(u64),DmaNoncached(u64),FirmwareNoncached(u64),Paged(Paged),Slice(Arc<Memory>,u64),SharedPages(()),Module(u64),Borrowed(u64),Device(u64),Display(u64),View(Vec<Arc<Memory>>)}
+enum Kind{Pages(Vec<AtomicU64>),Sealed(Vec<AtomicU64>),Contiguous(u64),ScanoutRam(u64),DmaNoncached(u64),FirmwareNoncached(u64),Paged(Paged),Slice(Arc<Memory>,u64),SharedPages(()),Module(u64),Borrowed(u64),Device(u64),Display(u64),View(Vec<Arc<Memory>>)}
 // The Normal-NC pool is never created by this model; reaching its release fails loudly.
 mod dma_noncached{pub fn release(_:u64,_:u64){unreachable!("Normal-NC memory in the retirement model")}}
-struct Memory{paged:bool,depth:u8,_metadata:Option<Charge>,retirement:Option<retirement::Reserve>,_lease:Option<Arc<Channel>>,size:u64,kind:Kind,writable:bool,_charge:Option<Charge>}
+struct Memory{paged:bool,reclaimed:AtomicBool,depth:u8,_metadata:Option<Charge>,retirement:Option<retirement::Reserve>,_lease:Option<Arc<Channel>>,size:u64,kind:Kind,writable:bool,_charge:Option<Charge>}
 mod heap{pub fn drain_classes(){}}
+// Reclaim never stores a page in this model: a page's state is its frame.
+mod reclaim{pub fn reserve(_:u64){}pub fn release(state:u64){assert_eq!(state%4096,0,"a stored page in the retirement model");crate::mem::free_phys(state,1)}}
+fn states(frames:Vec<u64>)->Vec<AtomicU64>{frames.into_iter().map(AtomicU64::new).collect()}
 mod ipc{pub fn collect_cycles()->usize{0}}
 @ACTUAL_MEMORY_FRAGMENTS@
 
@@ -96,7 +99,7 @@ fn partial_native_allocation_failure_retains_full_reservation_and_exact_backing(
 
 #[test]
 fn a_boot_cleanup_preserves_synchronous_credit_before_first_user_phase(){
- let a=account::Account::new(4096);let f=mem::frames(1);let p=f[0];let r=retirement::Reserve::new().unwrap();r.retire(f,Some(a.reserve(4096).unwrap()),None);
+ let a=account::Account::new(4096);let f=mem::frames(1);let p=f[0];let r=retirement::Reserve::new().unwrap();r.retire(states(f),Some(a.reserve(4096).unwrap()),None);
  assert_eq!(a.stats()[0],0);assert!(!mem::live(p));assert_eq!(retirement::stats().pending_nodes,0);
 }
 #[test]
@@ -105,7 +108,7 @@ fn header_allocation_failure_returns_no_memory_without_acquiring_frames(){
 }
 #[test]
 fn zero_owned_physical_frame_is_not_an_absent_pager_slot(){
- retirement::start_runtime();retirement::finish();mem::own_zero();let a=account::Account::new(4096);retirement::Reserve::new().unwrap().retire(vec![0],Some(a.reserve(4096).unwrap()),None);retirement::finish();assert!(!mem::live(0));assert_eq!(a.stats()[0],0);
+ retirement::start_runtime();retirement::finish();mem::own_zero();let a=account::Account::new(4096);retirement::Reserve::new().unwrap().retire(states(vec![0]),Some(a.reserve(4096).unwrap()),None);retirement::finish();assert!(!mem::live(0));assert_eq!(a.stats()[0],0);
 }
 #[test]
 fn publication_and_drain_survive_allocator_oom_without_new_allocations(){
@@ -113,7 +116,7 @@ fn publication_and_drain_survive_allocator_oom_without_new_allocations(){
  let a=account::Account::new(4<<20);let frames=mem::frames(1024);assert_eq!(frames.len(),1024);
  let reserve=retirement::Reserve::new().unwrap();let charge=a.reserve(4<<20).unwrap();
  let before=ALLOCATIONS.load(Ordering::Relaxed);FAIL.store(true,Ordering::Release);
- reserve.retire(frames,Some(charge),None);let published=ALLOCATIONS.load(Ordering::Relaxed);
+ reserve.retire(states(frames),Some(charge),None);let published=ALLOCATIONS.load(Ordering::Relaxed);
  FAIL.store(false,Ordering::Release);assert_eq!(before,published);assert_eq!(a.stats()[0],4<<20);
  let before=ALLOCATIONS.load(Ordering::Relaxed);retirement::finish();assert_eq!(ALLOCATIONS.load(Ordering::Relaxed),before);assert_eq!(a.stats()[0],0);
 }
@@ -122,8 +125,8 @@ fn fixed_watermark_preserves_later_backing_and_concurrent_producer_progress(){
  retirement::start_runtime();retirement::finish();
  let a=account::Account::new(8<<20);let retained=mem::frames(32);let first=mem::frames(512);let second=mem::frames(1024);
  let r1=retirement::Reserve::new().unwrap();let r2=retirement::Reserve::new().unwrap();let c1=a.reserve(2<<20).unwrap();let c2=a.reserve(4<<20).unwrap();
- let before=retirement::stats();r1.retire(first,Some(c1),None);
- *sched::HOOK.lock()=Some(Box::new(move||r2.retire(second,Some(c2),None)));
+ let before=retirement::stats();r1.retire(states(first),Some(c1),None);
+ *sched::HOOK.lock()=Some(Box::new(move||r2.retire(states(second),Some(c2),None)));
  retirement::finish();let s=retirement::stats();
  assert_eq!(s.completed,before.completed+1);assert_eq!(s.pending_nodes,1);assert_eq!(s.pending_slots,1024);assert_eq!(a.stats()[0],4<<20);
  assert!(retained.iter().all(|&p|mem::live(p)));retirement::finish();assert_eq!(a.stats()[0],0);assert_eq!(retirement::stats().freed,before.freed+1536);
@@ -132,7 +135,7 @@ fn fixed_watermark_preserves_later_backing_and_concurrent_producer_progress(){
 #[test]
 fn charge_survives_actual_frame_vector_destruction_and_pressure_reuse_is_exact(){
  retirement::start_runtime();retirement::finish();let a=account::Account::new(2<<20);let f=mem::frames(512);let r=retirement::Reserve::new().unwrap();let c=a.reserve(2<<20).unwrap();
- let before=retirement::stats();r.retire(f,Some(c),None);assert!(a.reserve(1).is_err());
+ let before=retirement::stats();r.retire(states(f),Some(c),None);assert!(a.reserve(1).is_err());
  WATCH_COUNT.store(0,Ordering::Relaxed);WATCH.store(alloc::sync::Arc::as_ptr(&a)as*mut _,Ordering::Release);
  let windows=WINDOWS.load(Ordering::Relaxed);retirement::pressure_finish();WATCH.store(core::ptr::null_mut(),Ordering::Release);
  assert_eq!(WINDOWS.load(Ordering::Relaxed),windows);assert_eq!(FIRST_CREDIT.load(Ordering::Relaxed),2<<20,"full credit must remain at vector deallocation");
@@ -141,7 +144,7 @@ fn charge_survives_actual_frame_vector_destruction_and_pressure_reuse_is_exact()
 }
 #[test]
 fn each_safe_point_bounds_physical_work_and_empty_nodes_make_progress(){
- retirement::start_runtime();retirement::finish();let a=account::Account::new(4<<20);let f=mem::frames(1024);let r=retirement::Reserve::new().unwrap();r.retire(f,Some(a.reserve(4<<20).unwrap()),None);
+ retirement::start_runtime();retirement::finish();let a=account::Account::new(4<<20);let f=mem::frames(1024);let r=retirement::Reserve::new().unwrap();r.retire(states(f),Some(a.reserve(4<<20).unwrap()),None);
  let s=retirement::stats();retirement::safe_point();let t=retirement::stats();assert_eq!(t.scanned-s.scanned,256);assert_eq!(t.freed-s.freed,256);assert_eq!(t.pending_slots,768);assert_eq!(a.stats()[0],4<<20);
  retirement::finish();assert_eq!(a.stats()[0],0);
  for _ in 0..4{retirement::Reserve::new().unwrap().retire(Vec::new(),None,None)}

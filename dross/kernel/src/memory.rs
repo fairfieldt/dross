@@ -14,6 +14,10 @@ use crate::mem;
 
 #[path = "memory/retirement.rs"]
 mod retirement;
+#[path = "memory/store.rs"]
+pub(crate) mod store;
+#[path = "memory/reclaim.rs"]
+pub(crate) mod reclaim;
 #[cfg(feature="memory-retirement-fixture")]
 #[path="memory/fixture.rs"]
 pub(crate) mod fixture;
@@ -36,8 +40,8 @@ pub(crate) fn fork_checkpoint() -> Result<(), Error> {
 }
 
 enum Kind {
-    /// Owned frames, one per page.
-    Pages(Vec<u64>),
+    /// Owned frames, one per page: each a page's state (`resident`), as reclaim may store a page and a touch restore it.
+    Pages(Vec<AtomicU64>),
     Slice(Arc<Memory>, u64),
     /// Linux anonymous ranges and fork copies: a range of a shared page array. Views of other ranges are O(1),
     /// and a page goes when no view covers it, so unmapping part of a range frees that part.
@@ -55,7 +59,7 @@ enum Kind {
     Module(u64),
     /// Owned frames holding a pinned firmware file copied in by MEM_SEAL_FIRMWARE: no writable alias exists or can
     /// be made, so it is trusted as a boot module is (`is_immutable`).
-    Sealed(Vec<u64>),
+    Sealed(Vec<AtomicU64>),
     /// Firmware frames that the kernel does not own.
     Borrowed(u64),
     /// A device's registers or other non-RAM range.
@@ -190,11 +194,28 @@ enum PageKey {
     Untouched,
 }
 
-/// A frame's state beside its page-aligned address. INHERITED: a fork's child got it from its parent and hasn't paid
-/// for it. COW: it may be shared, copy-on-write, with frames of other processes: `sharers` says how many.
+/// A page's state beside its frame's page-aligned address, in a `FrameSet` frame or a `Pages` slot. INHERITED: a fork's
+/// child got it from its parent and hasn't paid for it. COW: it may be shared, copy-on-write, with frames of other
+/// processes: `sharers` says how many.
 const INHERITED: u64 = 1;
 const COW: u64 = 2;
+/// Reclaim has stored the page's contents (`reclaim`): the address bits are its handle in the compressed store
+/// (`store`), 0 for a page of zeroes, which takes no room there. It has no frame and keeps its charge; a touch restores
+/// it into a fresh one (`reclaim::restore`). Never with INHERITED or COW.
+const STORED: u64 = 4;
+/// Reclaim is storing this resident frame: no translation reaches it now, and a touch takes it back, unstored.
+const EVICTING: u64 = 8;
+/// How many of reclaim's passes the page has stayed unmapped through (0 to 3).
+const AGE_SHIFT: u32 = 4;
+const AGE: u64 = 3 << AGE_SHIFT;
+/// Reclaim found the page doesn't compress: it isn't tried again until it is touched.
+const DENSE: u64 = 1 << 6;
 const ADDRESS: u64 = !(PAGE - 1);
+
+/// The frame a page's state holds: 0 for none, as for a page never touched, one stored, or one being stored.
+fn resident(state: u64) -> u64 {
+    if state & (STORED | EVICTING) != 0 { 0 } else { state & ADDRESS }
+}
 /// For each physical frame, how many frames besides one hold it, copy-on-write: a table of counts per GiB of physical
 /// memory, made when a fork first shares a frame in it (512 KiB each) and kept. A frame leaves the count by being
 /// freed or by being written, which gives the writer a copy; the last holder finds the count 0 and keeps the frame.
@@ -305,7 +326,11 @@ impl FrameSet {
 
 impl PageRef {
     fn phys(&self) -> u64 {
-        self.set.frames[self.index as usize].phys.load(Ordering::Acquire) & ADDRESS
+        resident(self.set.frames[self.index as usize].phys.load(Ordering::Acquire))
+    }
+    /// Its state word, for reclaim.
+    fn state(&self) -> &AtomicU64 {
+        &self.set.frames[self.index as usize].phys
     }
     /// Whether the frame may be shared copy-on-write, so that a write must first make it private.
     fn cow(&self) -> bool {
@@ -336,7 +361,7 @@ impl PageRef {
         }
         loop {
             let state = frame.phys.load(Ordering::Acquire);
-            let phys = state & ADDRESS;
+            let phys = resident(state);
             if phys == 0 {
                 return None;
             }
@@ -414,15 +439,26 @@ impl PageRef {
     }
 
     fn key(&self) -> PageKey {
-        match self.phys() {
+        let state = self.state().load(Ordering::Acquire);
+        // A page reclaim holds has contents but no frame: its caller restores it first (`Memory::restore_all`). Frame
+        // 0 is what a pager's page with no frame gives, which callers refuse.
+        if state & EVICTING != 0 || state & STORED != 0 && state & ADDRESS != 0 {
+            return PageKey::Frame(0);
+        }
+        match resident(state) {
             0 => PageKey::Zero(Arc::as_ptr(&self.set) as usize, self.index),
             phys => PageKey::Frame(phys),
         }
     }
-    /// The frame, allocated, zeroed and charged now if the page has none. Holds no lock but the charge's.
+    /// The frame, allocated, zeroed and charged now if the page has none, or restored if reclaim stored it. Holds no
+    /// lock but the charge's.
     fn fill(&self) -> Result<u64, Error> {
         let frame = &self.set.frames[self.index as usize];
-        let phys = frame.phys.load(Ordering::Acquire) & ADDRESS;
+        let state = frame.phys.load(Ordering::Acquire);
+        if state & (STORED | EVICTING) != 0 {
+            return reclaim::restore(&frame.phys);
+        }
+        let phys = state & ADDRESS;
         if phys != 0 {
             return Ok(phys);
         }
@@ -753,6 +789,13 @@ impl Drop for PageRef {
         let frame = &self.set.frames[self.index as usize];
         if frame.references.fetch_sub(1, Ordering::AcqRel) == 1 {
             let state = frame.phys.load(Ordering::Acquire);
+            if state & STORED != 0 {
+                reclaim::forget(state);
+                // Stored pages keep their charge, and are never inherited.
+                drop(self.set.charge.lock().split(PAGE));
+                return;
+            }
+            // A page being stored is held by reclaim's reference to its memory: its frame is still the page's.
             let phys = state & ADDRESS;
             if phys != 0 {
                 if state & COW == 0 || !release_shared(phys) {
@@ -769,6 +812,9 @@ impl Drop for PageRef {
 
 pub struct Memory {
     paged: bool,
+    /// Reclaim may have stored some of its pages: like demand-zero memory, a page may have no frame until touched
+    /// (`is_paged`). Set, under the only mapping's address-space lock, before the first page leaves; never cleared.
+    reclaimed: core::sync::atomic::AtomicBool,
     depth: u8,
     _metadata: Option<Charge>,
     retirement: Option<retirement::Reserve>,
@@ -819,7 +865,7 @@ impl Memory {
         if bytes == 0 || bytes % PAGE != 0 || bytes > crate::dma_noncached::BYTES { return Err(Error::InvalidArgs); }
         let charge = account.reserve(bytes)?;
         let physical = crate::dma_noncached::allocate(bytes)?;
-        Ok(Memory { paged:false,depth:0,_metadata:None,_lease:None,size:bytes,
+        Ok(Memory { reclaimed: Default::default(), paged:false,depth:0,_metadata:None,_lease:None,size:bytes,
             kind:Kind::DmaNoncached(physical),writable:true,_charge:Some(charge),retirement:None })
     }
     /// Only the owned private pool kind, never borrowed firmware, display memory, or a caller flag.
@@ -842,7 +888,7 @@ impl Memory {
         #[cfg(not(target_arch = "aarch64"))]
         return Err(Error::NotSupported);
         #[cfg(target_arch = "aarch64")]
-        Ok(Memory { paged:false,depth:0,_metadata:None,_lease:None,size:bytes,
+        Ok(Memory { reclaimed: Default::default(), paged:false,depth:0,_metadata:None,_lease:None,size:bytes,
             kind:Kind::FirmwareNoncached(physical),writable:false,_charge:None,retirement:None })
     }
     /// As `firmware_noncached`, writable when asked: SMEM's pair partition, which its service writes.
@@ -897,6 +943,9 @@ impl Memory {
         };
         // Reserve cleanup custody before acquiring any frame.
         let mut retirement = if contiguous { None } else { Some(retirement::Reserve::new()?) };
+        if preemptible {
+            reclaim::reserve(size);
+        }
         ensure_free(size)?;
         let pages = (size / PAGE) as usize;
         let ceiling = if below_4g { 1 << 32 } else { u64::MAX };
@@ -928,7 +977,7 @@ impl Memory {
                 match allocate(1, PAGE, ceiling) {
                     Some(p) => {
                         mem::zero_phys(p, 1);
-                        v.push(p);
+                        v.push(AtomicU64::new(p));
                     }
                     None => {
                         // No scan, allocation or interrupt window under an
@@ -943,6 +992,7 @@ impl Memory {
             Kind::Pages(v)
         };
         Ok(Memory {
+            reclaimed: Default::default(),
             paged: false,
             depth: 0,
             _metadata: None,
@@ -971,6 +1021,7 @@ impl Memory {
         let count = (size / PAGE) as usize;
         let metadata = account.reserve(VIEW_METADATA + count.div_ceil(CHUNK) as u64 * 8)?;
         Ok(Memory {
+            reclaimed: Default::default(),
             paged: true,
             depth: 0,
             _metadata: Some(metadata),
@@ -1009,6 +1060,11 @@ impl Memory {
         }
         let first = (offset / PAGE) as usize;
         let count = (len / PAGE) as usize;
+        // Pages reclaim stored come back first: a copy is of contents, which they have only in the store. The fork
+        // holds this memory, so reclaim can't take them again meanwhile.
+        if self.reclaimed_any() {
+            self.fault_in_with(offset, len, false)?;
+        }
         // The pages not copied yet, once each: frees what it holds if a later step fails.
         struct Fresh(Vec<(u64, u64)>);
         impl Drop for Fresh {
@@ -1068,7 +1124,7 @@ impl Memory {
                 let key = self.page_key(index, &copies.1)?;
                 match key {
                     // Published frames never change, so this is a pager that answered without one.
-                    PageKey::Frame(0) if self.paged => return Err(Error::PeerClosed),
+                    PageKey::Frame(0) if self.is_paged() => return Err(Error::PeerClosed),
                     PageKey::Frame(source) => {
                         if !copies.0.contains_key(&key) && seen.insert(key) {
                             match self.page_ref(index).filter(|_| share).and_then(PageRef::share) {
@@ -1202,6 +1258,7 @@ impl Memory {
             pages.array.shares.store(1, Ordering::Release);
         }
         Ok(Memory {
+            reclaimed: Default::default(),
             paged: demand_zero,
             depth: 0,
             _metadata: None,
@@ -1309,6 +1366,7 @@ impl Memory {
         // Its frames are shared with this one's.
         array.array.shares.store(1, Ordering::Release);
         Ok(Memory {
+            reclaimed: Default::default(),
             paged: demand_zero,
             depth: 0,
             _metadata: None,
@@ -1350,6 +1408,8 @@ impl Memory {
         };
         let metadata = account.reserve(VIEW_METADATA)?;
         Ok(Some(Memory {
+            // A view of pages reclaim stored has them too.
+            reclaimed: core::sync::atomic::AtomicBool::new(self.reclaimed_any()),
             paged: self.paged,
             depth: 0,
             _metadata: Some(metadata),
@@ -1393,6 +1453,7 @@ impl Memory {
             answered: crate::sched::WaitCell::new(()),
         };
         Ok(Memory {
+            reclaimed: Default::default(),
             paged: true,
             depth: 0,
             _metadata: None,
@@ -1407,7 +1468,17 @@ impl Memory {
 
     /// Whether any of it may still have no frame.
     pub fn is_paged(&self) -> bool {
-        self.paged
+        self.paged || self.reclaimed.load(Ordering::Acquire)
+    }
+
+    /// Whether reclaim may have stored any page this reaches.
+    pub fn reclaimed_any(&self) -> bool {
+        self.reclaimed.load(Ordering::Acquire)
+            || match &self.kind {
+                Kind::Slice(source, _) => source.reclaimed_any(),
+                Kind::View(parts) => parts.iter().any(|part| part.reclaimed_any()),
+                _ => false,
+            }
     }
 
     /// Makes sure [offset, offset+len) has frames, waiting for the pager if not, and allocating demand-zero ones.
@@ -1452,6 +1523,21 @@ impl Memory {
                 }
                 Ok(())
             }
+            // Stored pages come back whether or not untouched ones get frames.
+            Kind::SharedPages(pages) if self.reclaimed.load(Ordering::Acquire) => {
+                for page in (offset / PAGE) as usize..end.div_ceil(PAGE) as usize {
+                    if let Some(page) = pages.page(page) {
+                        reclaim::restore(page.state())?;
+                    }
+                }
+                Ok(())
+            }
+            Kind::Pages(frames) if self.reclaimed.load(Ordering::Acquire) => {
+                for page in (offset / PAGE) as usize..end.div_ceil(PAGE) as usize {
+                    reclaim::restore(&frames[page])?;
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -1466,7 +1552,7 @@ impl Memory {
         let mut page = (offset / PAGE) as usize;
         while (page as u64) * PAGE < end {
             if self.page_phys(page) == 0 {
-                if !matches!(self.page_key(page, &alloc::collections::BTreeSet::new())?, PageKey::Zero(..) | PageKey::Untouched) {
+                if self.needs_pager(page) {
                     return Err(Error::WrongType);
                 }
                 self.fill_page(page)?;
@@ -1476,11 +1562,32 @@ impl Memory {
         Ok(())
     }
 
-    /// Allocates the demand-zero frame of page `i`.
+    /// Whether page `i` has no frame until a pager supplies one.
+    fn needs_pager(&self, i: usize) -> bool {
+        match &self.kind {
+            Kind::Paged(paged) => paged.frames[i].load(Ordering::Acquire) == 0,
+            Kind::Slice(source, offset) => source.needs_pager(i + (*offset / PAGE) as usize),
+            Kind::View(parts) => {
+                let mut i = i;
+                for part in parts {
+                    let pages = (part.size / PAGE) as usize;
+                    if i < pages {
+                        return part.needs_pager(i);
+                    }
+                    i -= pages;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Allocates the demand-zero frame of page `i`, or restores it if reclaim stored it. Never waits.
     fn fill_page(&self, i: usize) -> Result<u64, Error> {
         match &self.kind {
             Kind::Slice(source, offset) => source.fill_page(i + (*offset / PAGE) as usize),
             Kind::SharedPages(pages) => pages.fill(i),
+            Kind::Pages(frames) => reclaim::restore(&frames[i]),
             Kind::View(parts) => {
                 let mut i = i;
                 for part in parts {
@@ -1660,6 +1767,7 @@ impl Memory {
     /// A boot module: read-only, its frames stay where the loader put them.
     pub fn module(phys: u64, size: u64) -> Memory {
         Memory {
+            reclaimed: Default::default(),
             paged: false,
             depth: 0,
             _metadata: None,
@@ -1688,6 +1796,7 @@ impl Memory {
     pub fn firmware(phys: u64, size: u64, writable: bool) -> Memory {
         assert!(phys.is_multiple_of(PAGE) && size.is_multiple_of(PAGE));
         Memory {
+            reclaimed: Default::default(),
             paged: false,
             depth: 0,
             _metadata: None,
@@ -1702,6 +1811,7 @@ impl Memory {
 
     pub fn device(phys: u64, size: u64) -> Memory {
         Memory {
+            reclaimed: Default::default(),
             paged: false,
             depth: 0,
             _metadata: None,
@@ -1716,6 +1826,7 @@ impl Memory {
 
     pub fn display(phys: u64, size: u64) -> Memory {
         Memory {
+            reclaimed: Default::default(),
             paged: false,
             depth: 0,
             _metadata: None,
@@ -1810,6 +1921,7 @@ impl Memory {
         {
             return Err(Error::InvalidArgs);
         }
+        self.fault_in(offset & !(PAGE - 1), (offset + len).next_multiple_of(PAGE) - (offset & !(PAGE - 1)))?;
         let mut at = offset;
         while at < offset + len {
             let bytes = (PAGE - at % PAGE).min(offset + len - at);
@@ -1828,7 +1940,7 @@ impl Memory {
     pub fn page_phys(&self, i: usize) -> u64 {
         match &self.kind {
             Kind::Slice(source, offset) => source.page_phys(i + (*offset / PAGE) as usize),
-            Kind::Pages(v) | Kind::Sealed(v) => v[i],
+            Kind::Pages(v) | Kind::Sealed(v) => resident(v[i].load(Ordering::Acquire)),
             Kind::SharedPages(v) => v.phys(i),
             Kind::Contiguous(p)
             | Kind::ScanoutRam(p)
@@ -1966,7 +2078,7 @@ impl Memory {
             let in_page = (PAGE - at % PAGE) as usize;
             let n = in_page.min(buf.len() - done);
             let phys = self.page_phys((at / PAGE) as usize);
-            let zero = phys == 0 && self.paged;
+            let zero = phys == 0 && self.is_paged();
             let dst = &mut buf[done..done + n];
             // Chosen before the window opens, as in `write`: only the leaf copy runs inside it.
             let src = if zero { core::ptr::null() }
@@ -2121,6 +2233,7 @@ impl Memory {
             .ok_or(Error::NoResources)?;
         let metadata = crate::account::current().reserve(VIEW_METADATA)?;
         Ok(Memory {
+            reclaimed: Default::default(),
             paged,
             depth,
             _metadata: Some(metadata),
@@ -2152,6 +2265,7 @@ impl Memory {
             return Err(Error::OutOfRange);
         }
         Ok(Arc::new(Memory {
+            reclaimed: Default::default(),
             paged: false,
             depth: 0,
             _metadata: None,
@@ -2193,6 +2307,7 @@ impl Memory {
         )?;
         let writable = parts.iter().all(|p| p.writable());
         Ok(Memory {
+            reclaimed: Default::default(),
             paged,
             depth,
             _metadata: Some(metadata),
@@ -2522,4 +2637,5 @@ pub fn audit_test() {
     crate::println!("memory: copy-on-write fork shares, copies on write, charges the writer and gives everything back");
     crate::println!("memory: fork copies the mapped window and charges before it allocates");
     crate::println!("memory: charged bounded views and RAM range confinement passed");
+    store::audit_test();
 }
