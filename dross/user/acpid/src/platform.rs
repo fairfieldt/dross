@@ -311,7 +311,7 @@ impl Platform {
             ecam,
             regions,
             ports,
-            ec: spin::Mutex::new(Ec::new(Ports, 50_000)),
+            ec: spin::Mutex::new(Ec::new(Ports, EC_TIMEOUT_US)),
             irqs: spin::Mutex::new(Vec::new()),
             irq_masked: AtomicBool::new(false),
             polling: AtomicBool::new(false),
@@ -533,6 +533,48 @@ impl Platform {
         self.irq_depth.fetch_sub(1, Ordering::AcqRel);
     }
 }
+/// How long one EC transaction may take, as Linux's EC driver allows (`ACPI_EC_DELAY`, 500 ms). The VAIO's EC missed
+/// 50 ms twice during the desktop's start (2026-12-12), which cost the transaction's AML method its answer.
+const EC_TIMEOUT_US: u64 = 500_000;
+/// A transaction this slow is logged, with any that fails, up to EC_LOGGED lines a run.
+const EC_SLOW_NS: u64 = 20_000_000;
+const EC_LOGGED: u32 = 20;
+static EC_LOGGED_SO_FAR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+impl Platform {
+    /// One EC transaction under the lock, timed: slow or failed ones, and bytes read away that an earlier timed-out
+    /// transaction left (deck_power::Ec::drained), are logged so the EC's timing on a machine is measured, not guessed.
+    fn ec_transaction<T>(
+        &self,
+        what: &str,
+        address: u8,
+        transaction: impl FnOnce(&mut Ec<Ports>) -> core::result::Result<T, EcError>,
+    ) -> Result<T> {
+        let mut ec = self.ec.lock();
+        let drained = ec.drained();
+        let start = sys::clock();
+        let result = transaction(&mut ec);
+        let took = sys::clock().wrapping_sub(start);
+        let drained = ec.drained() - drained;
+        drop(ec);
+        if (drained != 0 || took >= EC_SLOW_NS || result.is_err())
+            && EC_LOGGED_SO_FAR.fetch_add(1, Ordering::Relaxed) < EC_LOGGED
+        {
+            let outcome = match &result {
+                Ok(_) => alloc::string::String::from("answered"),
+                Err(error) => alloc::format!("{error:?}"),
+            };
+            let away = match drained {
+                0 => alloc::string::String::new(),
+                n => alloc::format!(", after reading away {n} unread byte(s) an earlier transaction left"),
+            };
+            let (ms, us) = (took / 1_000_000, took / 1_000 % 1_000);
+            println!("acpid: EC {what} {address:#04x}: {outcome} in {ms}.{us:03} ms{away}");
+        }
+        result.map_err(ec_status)
+    }
+}
+
 fn ec_status(error: EcError) -> Status {
     match error {
         EcError::InputBusy | EcError::OutputEmpty => TIMEOUT,
@@ -651,21 +693,21 @@ unsafe impl Host for Platform {
         if !self.io_allowed(0x62, 1) || !self.io_allowed(0x66, 1) {
             return Err(acpi_runtime::DENIED);
         }
-        self.ec.lock().read(address).map_err(ec_status)
+        self.ec_transaction("read", address, |ec| ec.read(address))
     }
     fn ec_write(&self, address: u8, value: u8) -> Result<()> {
         self.startup_budget()?;
         if !self.io_allowed(0x62, 1) || !self.io_allowed(0x66, 1) {
             return Err(acpi_runtime::DENIED);
         }
-        self.ec.lock().write(address, value).map_err(ec_status)
+        self.ec_transaction("write", address, |ec| ec.write(address, value))
     }
     fn ec_query(&self) -> Result<Option<u8>> {
         self.startup_budget()?;
         if !self.io_allowed(0x62, 1) || !self.io_allowed(0x66, 1) {
             return Err(acpi_runtime::DENIED);
         }
-        self.ec.lock().query().map_err(ec_status)
+        self.ec_transaction("query", 0, |ec| ec.query())
     }
     fn now_ns(&self) -> u64 {
         sys::clock()

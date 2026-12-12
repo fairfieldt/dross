@@ -565,6 +565,15 @@ class Vaio(unittest.TestCase):
         start.assert_not_called()
         self.assertIsNone(platform.active_session('vaio'))
 
+    def test_a_refused_telnet_is_not_xp_back_from_the_run(self):
+        # XP's stack refuses telnet's port through a long shutdown: only a connection says XP came back.
+        self.vaio_modules()
+        with mock.patch('socket.create_connection', side_effect=ConnectionRefusedError):
+            self.assertTrue(platform.xp_answers())
+            self.assertFalse(platform.xp_answers(refused=False))
+        with mock.patch('socket.create_connection', side_effect=TimeoutError):
+            self.assertFalse(platform.xp_answers(refused=False))
+
     def session(self):
         out = self.state/'vaio/sessions/s'
         out.mkdir(parents=True)
@@ -717,7 +726,7 @@ class VaioDross(unittest.TestCase):
         self.assertIn('trial boot-update has not confirmed', str(raised.exception))
 
     def test_install_refuses_a_start_not_from_the_slots(self):
-        # A kit (vaio/xp.py boot) runs from C:\\dross\\kit: boot-update writes no report there.
+        # A kit (vaio/xp.py boot) runs from C:\\dross\\kit.kernel: boot-update writes no report there.
         with self.assertRaises(SystemExit) as raised:
             self.install([state(100, None)])
         self.assertIn('not running from D:', str(raised.exception))

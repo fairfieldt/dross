@@ -72,6 +72,18 @@ Measured under Windows XP on 2026-12-11:
   `line 14 9.0`), so both usbd ran on their 100 ms poll and acpid found its events "without an interrupt". Line 9
   has four owners here (acpid's SCI, both usbd, audiod), and the kernel opens a shared line only when every owner
   has answered.
+  - The owner that never answered was acpid: while it waited on `bios-usb` it took the SCI's first interrupt and
+    didn't answer, so the line stayed shut all session (QEMU reproduction and fix on `port/vaio-irq9`, 9ea475142;
+    acpid now answers on every wake and on its 1 s look). On the machine (2026-12-12, `vaio/line9.conf`, logs and
+    frames in `results/vaio-c1msx-irq9-20261212/line9-hw-1*`): 64 one-block reads from the flash drive behind
+    00:14.0 took a median 5992 us (min 4300, 90th percentile 8375, one of 278 ms) where the poll gave about 100 ms;
+    vitals at 60 s: `line 9 6.3`, `line 9 longest shut 142.40 ms (acpid's answer)`, `line 11 longest shut 29.46 ms
+    (acpid's answer)`, nothing unanswered, no undriven function holding the line. The desktop with both fixes
+    (build f7e83c0ea757, `results/vaio-c1msx-desktop-20261212/*-f7e83*`): 1280x600, first frame at 3.8 s, SSH 104 s
+    after XP went down; ping 10.7 ms average over 20 (6.2-19.3), where it was 107; vitals at 60 s: `line 9 8.7`,
+    `line 9 longest shut 36.39 ms (usbd-14's answer)`, 21 MiB free of 110, 62 threads, 38% busy. Still to explain, from the
+    same vitals: `line 14 longest shut 4239.09 ms (atad's answer)`, `line 1 longest shut 313.28 ms` and `line 12
+    longest shut 244.87 ms (i8042d's answer)`; the figures cover the whole session, the start included.
 - **The panel** (2026-12-12, build 6f088fb42698, `cargo xtask install|run vaio`; logs and a camera frame in
   `results/vaio-c1msx-desktop-20261212/radeond-desktop-2*`): the BIOS drives the LVDS panel at its own timing (PLL
   8/77/4, 64969 kHz, 1688 x 640 total, 60.14 Hz) with an 800x600 picture in the middle (FP_HORZ_STRETCH and
@@ -80,6 +92,16 @@ Measured under Windows XP on 2026-12-11:
   surface at the end of video memory (0x50f000). The window server drew 1280x600, its first frame 3.7 s after the
   kernel started, and the camera showed the desktop filling the panel edge to edge. The first try, which refused any
   running mode smaller than the table's, kept 800x600 (`radeond-desktop-1`).
+- **The EC's speed** (2026-12-12): in two desktop starts at f7e83c0ea757 one EC transaction missed the shared EC
+  driver's 50 ms limit (SPIC._STA during namespace initialization, which ended acpid's run, and BAT1._STA at 3.4 s).
+  The driver then refused every later transaction on the late answer's unread byte, so 209 battery and adapter reads
+  failed in 74 s and the lid and power button went too. With ff2c8567f37c (the unread byte read away, the status
+  looked at before the deadline, 500 ms a transaction as Linux allows) acpid logged the slow ones: reads of 0x96,
+  0xa4 and 0xa5 took 48.7, 52.4 and 31.8 ms during the start, none after, and nothing failed in the session. Still
+  open: a restarted acpid waits for `bios-usb`, which init sends once. In that session's first minute line 9 was shut
+  once for 1013 ms on acpid's answer, during its start; 13.75 ms (usbd-14) the minute after. atad's "longest shut"
+  (5.8 s) is the gap between disk commands: it answers its last interrupt when it next waits, by design, and line 14
+  is edge-triggered and only its own.
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
@@ -236,7 +258,11 @@ flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
 - INT 13h extensions, PXE on this model, and USB boot beyond Sony's floppy drive.
 - The battery's methods and the SPIC's resources as the DSDT's methods return them (the tables are in hand; this
   needs the AML run).
-- Which OHCI port the Bluetooth module and the Memory Stick reader are on.
+- Which OHCI port the Bluetooth module is on. The Memory Stick reader (054c:0069) is on 00:0f.0, alone there. On
+  2026-12-12 (`vaio/bluetooth-power.conf`, `results/vaio-c1msx-unattended-20261212/bt-power-1*`) acpid switched
+  the module on through the SPIC ("SPIC ... at 0x1080 on line 11 (edge); Bluetooth on, as asked", then an SPIC
+  event 0x2f kind 0x05) only after both usbd had enumerated their ports, and neither showed a new device in the
+  20 s after: usbd's OHCI backend has no late enumeration yet (port/vaio-ecm adds it).
 - The TV tuner in the port replicator and the bundled wireless LAN card (this machine has neither).
 
 ## Sources
