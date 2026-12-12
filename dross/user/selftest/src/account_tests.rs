@@ -1,5 +1,7 @@
 use super::*;
 const APP_LIMIT: u64 = 32 << 20;
+/// What every program holds from its start, whatever it then uses.
+const ARENA: u64 = dross_rt::heap::FIRST_ARENA as u64;
 fn empty_account(account: Handle) {
     let deadline = sys::after_ms(2000);
     while sys::account_info(account).unwrap()[0] != 0 && sys::clock() < deadline { sys::yield_now(); }
@@ -9,6 +11,11 @@ pub fn probe(boot: &Bootstrap) -> i32 {
     assert_eq!(sys::account_info(Handle(0)).unwrap()[2], APP_LIMIT);
     assert_eq!(sys::mem_create(APP_LIMIT, 0), Err(Error::NoMemory));
     assert!(sys::account_create(Handle(0), u64::MAX).is_err());
+    // What is left of the budget must be less than a child's first heap arena, whatever this program's own start
+    // took: a 32-bit program's first arena is small enough that two programs fit in APP_LIMIT. (Charges are in bytes,
+    // memory in pages.)
+    let left = APP_LIMIT - sys::account_info(Handle(0)).unwrap()[0];
+    let held = (left >= ARENA).then(|| sys::mem_create(((left - ARENA) & !4095) + 4096, 0).unwrap());
     let image = boot.handle("module/selftest").unwrap();
     let nested = bootstrap::spawn(image, "budget-nested", Builder::default().value("mode", "exit42"), u64::MAX);
     match nested {
@@ -22,6 +29,9 @@ pub fn probe(boot: &Bootstrap) -> i32 {
         result => panic!("budget spawn: {result:?}"),
     }
     assert_eq!(sys::mem_create(APP_LIMIT, 0), Err(Error::NoMemory));
+    if let Some(held) = held {
+        sys::close(held).unwrap();
+    }
     0
 }
 /// Demand-zero memory past what its account allows, touched a page at a time: the first fault the account can't pay
@@ -177,7 +187,7 @@ pub fn run(t: &mut Tally, boot: &Bootstrap) {
         sys::channel_read(control, &mut [0; 5], &mut [], sys::after_ms(5000)).unwrap();
         children.push((child, control));
     }
-    let shared = sys::account_info(account).unwrap()[0]; assert!(shared >= 32 << 20);
+    let shared = sys::account_info(account).unwrap()[0]; assert!(shared >= 2 * ARENA);
     for &(_, control) in &children {
         sys::channel_write(control, &[], &[]).unwrap(); let mut bytes = [0u8; 8];
         sys::channel_read(control, &mut bytes, &mut [], sys::after_ms(5000)).unwrap();

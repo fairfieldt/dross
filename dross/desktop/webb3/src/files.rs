@@ -34,7 +34,7 @@ pub fn preview_of(file: &SharedFile) -> Preview {
     }
     let extension = extension(&file.name).to_ascii_lowercase();
     if image::readable(&file.media_type) || matches!(extension.as_str(), "png" | "jpg" | "jpeg") {
-        return if file.bytes as usize <= image::MAX_FILE { Preview::Picture } else { Preview::None };
+        return if file.bytes as u64 <= image::MAX_FILE as u64 { Preview::Picture } else { Preview::None };
     }
     if file.media_type == "text/markdown" || matches!(extension.as_str(), "md" | "markdown") {
         return Preview::Markdown;

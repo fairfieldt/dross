@@ -1287,8 +1287,12 @@ const CHUNK: u64 = 64 << 10;
 /// Growing by more than the need leaves room for the next growth, so a file growing a bit at a time stays a few parts.
 const GROW_MIN: u64 = 1 << 20;
 const GROW_MAX: u64 = 64 << 20;
-/// How far ahead of a program reading along to read.
+/// How far ahead of a program reading along to read. What is read ahead stays until the file's last unmap, so a 32-bit
+/// machine, which may have 112 MB in all (the Sony VAIO C1MSX), reads less of it.
+#[cfg(target_pointer_width = "64")]
 const READ_AHEAD: u64 = 32 << 20;
+#[cfg(target_pointer_width = "32")]
+const READ_AHEAD: u64 = 2 << 20;
 fn chunk_hash(at: *const u8, bytes: usize) -> u64 {
     let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ bytes as u64;
     let mut i = 0;

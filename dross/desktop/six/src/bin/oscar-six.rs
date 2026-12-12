@@ -34,8 +34,12 @@ use oscar_ui_native::{WindowBackend, preferences};
 const WORKER_STACK: u64 = 256 << 10;
 /// How many threads read files to search them, each with its own connection to the filesystem service.
 const SEARCHERS: usize = 3;
-/// Files past this aren't searched: they're not what's being looked for.
+/// Files past this aren't searched: they're not what's being looked for. Each searcher reads a file whole, so a 32-bit
+/// machine, which may have 112 MB in all, searches smaller ones.
+#[cfg(target_pointer_width = "64")]
 const MOST_SEARCHED: usize = 16 << 20;
+#[cfg(target_pointer_width = "32")]
+const MOST_SEARCHED: usize = 2 << 20;
 /// Hits from one file, and how many a search goes on to.
 const MOST_IN_A_FILE: usize = 200;
 const MOST_FILES: usize = 200_000;

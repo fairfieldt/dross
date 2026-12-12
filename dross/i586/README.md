@@ -74,17 +74,20 @@ give cargo the target and its unstable flags and send C through `desktop/tools/c
 from one without:
 
 ```sh
-./i586/test-native.py HOST DIR [storage | services | text | ui]...
+./i586/test-native.py HOST DIR [storage | services | text | ui | network]...
 ACCEL=tcg ./i586/test-native.py HOST DIR      # QEMU's own Pentium
 ```
 
 `storage` is fsd on an ext4 image that ramdiskd serves from a boot module, written and verified across a restart
 of fsd. `services` adds powerd, the resource service and the settings service. `text` and `ui` render the text
-corpus and the toolkit's scenes on the x87 and compare them with the host's goldens.
+corpus and the toolkit's scenes on the x87 and compare them with the host's goldens. `network` runs netd
+(`netstack3/build-netd.py --arch i586`) and its loopback test.
 
-Memory a native program takes is pinned, and this machine has 112 MB for everything: a 32-bit program's heap grows
-2 MiB at a time (`user/rt/src/heap.rs`), and fsd keeps smaller caches (`user/fsd/README.md`). `memory-check`
-(`user/service-check`) logs the free memory at a point of a boot and fails below a floor; the cases above run it.
+Memory a native program takes is pinned, and this machine has 112 MB for everything: a 32-bit program's heap starts
+at 256 KiB and doubles, 2 MiB at a time at most (`user/rt/src/heap.rs`), and fsd keeps smaller caches
+(`user/fsd/README.md`). `memory-check` (`user/service-check`) logs the free memory at a point of a boot and what
+each running program maps, and fails below a floor; the cases above run it. The smallest program holds 1.3 MiB: the
+kernel's 1 MiB main stack, its first arena and its image.
 
 ## On the Sony VAIO
 
