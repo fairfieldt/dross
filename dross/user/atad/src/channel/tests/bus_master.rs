@@ -290,7 +290,7 @@ fn a_proof_whose_dma_read_fails_or_never_ends_resets_the_channel_and_ends_dma() 
     engine.fails = 1;
     let channel = with_engine([Some(disk(mk8026gax())), Some(disk(mk8026gax()))], engine);
     assert_eq!((drive(&channel, 0).udma, drive(&channel, 1).udma), (None, None));
-    assert_eq!(channel.hw.log[1], "master: the proof's READ DMA of 1 sectors at 0: the bus-master engine failed a transfer, its status 0x03");
+    assert_eq!(channel.hw.log[1], "master: the proof's READ DMA of 1 sector at 0: the bus-master engine failed a transfer, its status 0x03");
     assert!(channel.hw.log[2].starts_with("DMA ends for this run (bus master status "), "{}", channel.hw.log[2]);
     assert_eq!(channel.hw.log[3], "slave: programmed I/O: the channel was reset during this run");
     assert_eq!((channel.counts.resets, channel.counts.dma), (1, 0));
@@ -299,7 +299,7 @@ fn a_proof_whose_dma_read_fails_or_never_ends_resets_the_channel_and_ends_dma() 
     device.hangs.push((READ_DMA, 1));
     let mut channel = with_engine([Some(device), None], ali(5));
     assert_eq!(drive(&channel, 0).udma, None);
-    assert_eq!(channel.hw.log[1], "master: the proof's READ DMA of 1 sectors at 0: not ended in time, status 0xd0 (BSY DRDY DSC)");
+    assert_eq!(channel.hw.log[1], "master: the proof's READ DMA of 1 sector at 0: not ended in time, status 0xd0 (BSY DRDY DSC)");
     assert_eq!(channel.read(0, 0, &mut [0u8; SECTOR]), Ok(()));
     ended_well(&channel);
 }

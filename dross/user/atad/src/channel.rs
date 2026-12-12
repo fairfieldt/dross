@@ -690,7 +690,7 @@ impl<H: Hw> Channel<H> {
             let read = self.data_in(device, &task, &mut pio[..bytes], block * SECTOR, IO_NS);
             pio_ns += self.hw.now_ns() - started;
             if let Err(error) = read {
-                self.hw.log(format_args!("{name}: the proof's {} of {count} sectors at {lba}: {error}", task::name(task.command)));
+                self.hw.log(format_args!("{name}: the proof's {} of {} at {lba}: {error}", task::name(task.command), Count(count as u64)));
                 return self.recover();
             }
             for (to, from) in self.engine().buffer()[..bytes].iter_mut().zip(&pio[..bytes]) {
@@ -702,7 +702,7 @@ impl<H: Hw> Channel<H> {
             let read = self.dma(device, &task, bytes, true);
             dma_ns += self.hw.now_ns() - started;
             if let Err(error) = read {
-                self.hw.log(format_args!("{name}: the proof's {} of {count} sectors at {lba}: {error}", task::name(task.command)));
+                self.hw.log(format_args!("{name}: the proof's {} of {} at {lba}: {error}", task::name(task.command), Count(count as u64)));
                 return self.recover();
             }
             let found = &self.engine().buffer()[..bytes];
