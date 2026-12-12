@@ -541,15 +541,18 @@ fn main(boot: Handle) -> i32 {
         if service.source_failed() {
             source.retire();
         }
-        // Public/provider/SMC loss never implies driver quiescence or exit.
+        // Public/provider/SMC loss never implies driver quiescence or exit. Clients' watches (the tray keeps one
+        // outstanding) end on a new observation, which only this loop's source turn makes, or at their own time:
+        // the loop waits for those as for nothing pending, not in 5 ms turns (200 wakes a second at an idle desktop).
+        let watches = if service.idle() { Some(u64::MAX) } else { service.watches_due() };
         let idle = restart.is_none()
             && retained.is_none()
-            && service.idle()
+            && watches.is_some()
             && provider.as_ref().is_none_or(|p| p.idle())
             && !source.pending();
         if idle {
             let charge_at = charging.as_ref().map_or(u64::MAX, |o| o.next_ms().saturating_mul(1_000_000));
-            let until = query_at.min(charge_at).max(sys::after_ms(5)).min(sys::after_ms(1000));
+            let until = query_at.min(charge_at).min(watches.unwrap_or(u64::MAX)).max(sys::after_ms(5)).min(sys::after_ms(1000));
             let _ = sys::notify_wait(wake, prompt.deadline().map_or(until, |deadline| until.min(deadline)));
         } else {
             dross_rt::thread::sleep(Duration::from_millis(5));
