@@ -7,7 +7,7 @@ files (C:\\g2ldr.mbr, then C:\\g2ldr), and GRUB loads the kernel and the boot bu
 i586/disk.py's menu. XP stays the default, so a machine left alone boots XP; choosing Dross takes the arrow keys.
 `--data` puts the data disk at C:\\dross\\data.img (filedisk serves it to fsd) on the first install only: it holds the
 user's files from then on, and a later install keeps it unless given --replace-data.
-`uninstall` puts boot.ini back as it was and removes the files.
+`uninstall` puts boot.ini back as it was and removes the files, but keeps the data disk unless `--remove-data`.
 
 The VAIO is reached through XP's telnet service on the cable (XP at 192.168.77.2, this machine at 192.168.77.1).
 After every XP boot someone at its keyboard starts that service once: `net start TlntSvr`. The login is read from
@@ -16,7 +16,7 @@ from this machine, fetched there by a small VBScript; the server listens only wh
 
   xp.py status
   xp.py install KERNEL BUNDLE G2LDR G2LDR_MBR [--data DATA_IMG [--replace-data]]
-  xp.py uninstall
+  xp.py uninstall [--remove-data]
   xp.py run COMMAND...        (one cmd.exe command line, for looking around)
   xp.py fetch REMOTE LOCAL    (a file from the VAIO, byte for byte)
   xp.py acpi DIRECTORY        (the machine's ACPI tables as XP keeps them, from its registry)
@@ -392,16 +392,28 @@ def remove_entry(text):
     return newline.join(line for line in text.split(newline) if not is_entry(line))
 
 
-def uninstall(xp):
+def removals(remove_data):
+    """The commands that take Dross's files off C: once boot.ini is back. The data disk holds the user's files, so it
+    stays (with C:\\dross around it) unless asked for."""
+    commands = [f'del /q {remote}' for remote in ('C:\\g2ldr', 'C:\\g2ldr.mbr')]
+    if remove_data:
+        return commands + [f'rmdir /s /q {DIR}']
+    name = FILES['data.img'].rsplit('\\', 1)[1]
+    # `for` takes the rest of the line, so it is in parentheses: xp.run adds its status check after it.
+    return commands + [f'(for %F in ({DIR}\\*) do @if /i not "%~nxF"=="{name}" del /q /a "%F")', f'rmdir {DIR}']
+
+
+def uninstall(xp, remove_data=False):
     if size(xp, SAVED_BOOT_INI) is not None:
         replace_boot_ini(xp, SAVED_BOOT_INI)
     else:
         current = boot_ini(xp)
         if remove_entry(current) != current:
             write_boot_ini(xp, remove_entry(current))
-    for remote in ('C:\\g2ldr', 'C:\\g2ldr.mbr'):
-        xp.run(f'del /q {remote}')
-    xp.run(f'rmdir /s /q {DIR}')
+    for command in removals(remove_data):
+        xp.run(command)
+    if not remove_data and size(xp, FILES['data.img']) is not None:
+        print(f'xp.py: kept {FILES["data.img"]}, the data disk with the user\'s files (--remove-data removes it)')
     print('xp.py: removed; boot.ini now reads:')
     print(boot_ini(xp))
 
@@ -446,7 +458,8 @@ def main():
     i.add_argument('--end-halt', action='store_true', help='a run that passes halts with its log on the screen')
     i.add_argument('--data', type=Path, help='the data disk, for C:\\dross\\data.img if it is not there yet')
     i.add_argument('--replace-data', action='store_true', help="put --data in place of the one there, the user's files and all")
-    commands.add_parser('uninstall')
+    u = commands.add_parser('uninstall')
+    u.add_argument('--remove-data', action='store_true', help='remove C:\\dross\\data.img too, and the files on it')
     r = commands.add_parser('run')
     r.add_argument('words', nargs='+')
     f = commands.add_parser('fetch')
@@ -465,7 +478,7 @@ def main():
         elif args.command == 'install':
             install(xp, args.kernel, args.bundle, args.g2ldr, args.g2ldr_mbr, args.end_halt, args.data, args.replace_data)
         elif args.command == 'uninstall':
-            uninstall(xp)
+            uninstall(xp, args.remove_data)
         elif args.command == 'fetch':
             args.local.write_bytes(get(xp, args.remote))
             print(f'xp.py: {args.local}: {args.local.stat().st_size} bytes')
