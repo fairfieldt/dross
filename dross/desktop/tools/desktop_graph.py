@@ -176,13 +176,18 @@ def user_data(name, inputs=()):
             **{f'{USER_DATA}/{path}': source.read_bytes() for path, source in app_catalog.tree_data(name).items()}}
 
 
-def resources_pack():
-    """The resource service's files (RESOURCES) as one pack, for RESOURCES_PACK."""
-    # Verify the pinned upstream and rebuild the deterministic bundle before
-    # packaging, including when the browser programs come from the data disk.
-    subprocess.run([sys.executable, str(app_catalog.DESKTOP / 'ladybird/resources/pack.py')],
-                   cwd=app_catalog.DROSS, check=True, stdout=subprocess.DEVNULL)
-    return pack({name: (app_catalog.DROSS / path).read_bytes() for name, path in RESOURCES.items()})
+def resources_pack(catalog=None):
+    """The resource service's files (RESOURCES) as one pack, for RESOURCES_PACK. With `catalog`, a platform's: Ladybird's
+    resources (its upstream's, and the CJK faces it pins) only where the platform ships Ladybird."""
+    resources = dict(RESOURCES)
+    if catalog and 'ladybird' in app_catalog.platform(catalog).excluded:
+        del resources['ladybird/resources']
+    else:
+        # Verify the pinned upstream and rebuild the deterministic bundle before
+        # packaging, including when the browser programs come from the data disk.
+        subprocess.run([sys.executable, str(app_catalog.DESKTOP / 'ladybird/resources/pack.py')],
+                       cwd=app_catalog.DROSS, check=True, stdout=subprocess.DEVNULL)
+    return pack({name: (app_catalog.DROSS / path).read_bytes() for name, path in resources.items()})
 
 
 def fonts_pack():
