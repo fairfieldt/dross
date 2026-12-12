@@ -849,12 +849,27 @@ impl Usb {
 
 pub fn run(b: Bootstrap, pci: Pci, info: Info) -> i32 {
     let name = format!("ohci {}", dross_rt::pci::bdf_string(info.bdf));
-    let dev = pci.open(info.bdf).expect("open the controller");
+    let dev = match pci.open(info.bdf) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("{name}: not opened: {e:?}");
+            return 1;
+        }
+    };
     // Memory decoding on; bus mastering as the BIOS left it until the handoff, as Linux's early quirk leaves it: a
     // BIOS still running its schedule when asked to let go would otherwise see its controller fail mid-frame.
     let command = dev.config_read(4, 2).expect("PCI command");
     dev.config_write(4, 2, command | 2).expect("memory decoding");
-    let m = dev.map_bar(0).expect("BAR 0");
+    // The VAIO's BIOS parks one controller's registers at 0xe0000, below 1 MiB and in no memory map entry
+    // (vaio/HARDWARE.md): if they can't be mapped, say where they were.
+    let m = match dev.map_bar(0) {
+        Ok(m) => m,
+        Err(e) => {
+            let bar = dev.config_read(0x10, 4).unwrap_or(0);
+            println!("{name}: registers at {bar:#x} not mapped: {e:?}");
+            return 1;
+        }
+    };
     println!("{name}: {:04x}:{:04x}, registers {:#x} bytes, command was {command:#x}", info.vendor, info.device, m.len());
     let physical = b.handle("resource/dma-physical");
     let started = unsafe {

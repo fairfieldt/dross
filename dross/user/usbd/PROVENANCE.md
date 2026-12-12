@@ -120,3 +120,32 @@ POWER.md.
 The driver exposes the existing OETH v1 channel protocol described in
 `../../unix/ethernet/PROTOCOL.md`. It is one Ethernet-port capability; clients
 receive no USB controller, interrupt or DMA authority.
+
+## OHCI engine, the AX88179 and the Memory Stick reader
+
+The OHCI engine (`src/ohci/`, `src/ohci_hw.rs`, `src/ohci_handoff.rs`), its bulk-only and UFI-over-CB disks
+(`src/msc.rs`) and the AX88179 (`src/ax88179.rs`, `src/ohci/network.rs`) are new MIT-licensed code written against
+the OpenHCI 1.0a specification, with these files of Linux commit `5619b098e2fbf3a23bf13d91897056a1fe238c6d` read as
+references (none is compiled or copied):
+
+| Source | Followed for | SHA-256 |
+|---|---|---|
+| `drivers/usb/host/pci-quirks.c` | `quirk_usb_handoff_ohci`: ownership change, the 5 s wait, forcing it, legacy emulation off, the ALi M5237 (10b9:5237) whose FMINTERVAL is never written there | `490a44a2447031469c30f734380580fe45facf03d19a7c03e075434338c8de64` |
+| `drivers/usb/host/ohci-hcd.c` | `ohci_run`'s order (reset, FMINTERVAL, PERIODICSTART, lists, RH_A, LPSC, power-good wait), `ohci_irq` | `11d2e0f8d97cf007fec98466459582b94e7d6d7e3ffafa400537b0c27598a518` |
+| `drivers/usb/host/ohci-q.c` | TD fill (rounding only on the last IN TD, 4 KiB pieces), `ed_halted` (drop the rest of a halted transfer, keep the toggle carry), done-queue reversal, unlinking after a frame | `ae72253915658e02f3f24b078b7850e5851d300632b049c8531d80109bb430cc` |
+| `drivers/usb/host/ohci-hub.c` | port reset as 10 ms pulses up to 50 ms, change bits, RHSC masked until the ports are read | `550a8e1c25282078356efb05e4144d3632e5936805313f86b7561d4be0e50147` |
+| `drivers/usb/host/ohci.h`, `ohci-mem.c`, `ohci-pci.c` | register and descriptor layouts | `d77851bd9d32c2e29fbeb1ca5f527856be82c0cb7642673e8f7157c577cf7900`, `5483c5aa6e5cc9c5a97075b45980065589a7d5f651c1127d40de866fbb96082a`, `661abe43435e15a286a2345c959b80429a33846d1fe1d750cf6564e5a7f7e387` |
+| `drivers/usb/storage/transport.c` | bulk-only stall handling and reset recovery; CB transport and its auto-sense | `d0f3e12e12db2b9912252c54eea9673183aa3a1095a18b3e96e2bdd2680210e9` |
+| `drivers/usb/storage/protocol.c`, `unusual_devs.h`, `usb.c` | UFI's 12-byte commands and fixed lengths; 054c:0069 as UFI over CB with one LUN | `214ffe1b443e66f35d5345ae6651bd32d165115d706f24f130636d458c2908ff`, `7b1a19e507e421fa6c79320ba46dc5c6b9908b48bb8c0097d2ec14ec76142fc6`, `dccfb9444fc576f1d5389901ec7db003b374b62d0b0b2e8a20d2e83405aa6c82` |
+| `drivers/net/usb/ax88179_178a.c` | `ax88179_reset`, `ax88179_link_reset` (AX88179_BULKIN_SIZE's last row at full speed), `ax88179_rx_fixup`, `ax88179_tx_fixup`, `ax88179_status`, `ax88179_stop`/`unbind`, `ax88179_set_multicast`, `ax88179_set_features` | `c31c397ebf534e372afafc4181df82f7c2fd3b7cbf0cbdc4eab79508a9983411` |
+
+QEMU stable-10.0's `hw/usb/hcd-ohci.c` (SHA-256 `0ebe80978ac3067806e603c894054b9281224dd8f75504b8ad8bf67722a714ca`)
+explains two things the tests met: it services an OUT TD once per packet and stops with an unrecoverable error when one
+endpoint is serviced more than 33 times in a frame (`ED_LINK_LIMIT`), so disk writes go in 32-packet transfers; and a
+transfer to a device that left is never retired, so waits watch the device's port. `hw/usb/dev-hub.c`
+(`26b979addcbd861348d1effc3a8270fcea0a75cc2698ee93399df736cb237ec9`) and `hw/input/hid.c`
+(`93cd188f44c159a6f57261c7d23b4085cf214f26da69f3f313342c32e2480a58`) explain which keyboard takes QMP's keys (the one
+made last). None of the QEMU code is in usbd.
+
+Not proven on hardware: the BIOS handoff (unit tests only: QEMU's OHCI has no SMM owner), low-speed devices (QEMU's
+are all full speed), the AX88179 (no QEMU model) and the Memory Stick reader (no UFI device in QEMU).
