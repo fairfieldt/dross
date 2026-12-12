@@ -86,7 +86,9 @@ Every MiB counts on this machine (desktop/oscar/platforms/vaio.toml has the budg
 - Measured (the kernel's memory census, vaio/bluetooth-qemu.conf on QEMU, 2026-12-12): btd 132 KiB
   private, the same with the radio on after a discovery and off after it, of which 64 KiB is its
   main stack (8.8 KiB of it ever used) and 64 KiB its heap, which keeps its pages when the host is
-  dropped; 120 KiB of text from the bundle; 16 KiB of page tables and a 32 KiB kernel stack.
+  dropped; 120 KiB of text from the bundle; 16 KiB of page tables and a 32 KiB kernel stack. In
+  the vaio-vm desktop (`initctl memory` in its terminal, Bluetooth off): the same 132 KiB, 188 KiB
+  charged with its kernel share; bluetooth-switch-fake, QEMU's stand-in for acpid's switch, 84 KiB.
 - usbd allocates the function's transfer buffers (5.3 KiB, in the device's DMA group) only while
   the module is on the bus. It frees them with the device: usbd-0f was 712 KiB private with the
   module there and 700 KiB without.
