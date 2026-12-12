@@ -68,6 +68,9 @@ DRIVERS = {
         ('radeond', '', 'radeond'),
         # The VAIO's audio service, which finds no ALi M5451 here and says so.
         ('audiod', 'native', 'audiod'),
+        # Bluetooth: btd over usbd's HCI link, and acpid's BTQ1/BTS1 where QEMU has no SPIC.
+        ('btd', '', 'btd'),
+        ('btd', '', 'bluetooth-switch-fake'),
     ],
     'vaio': [
         # usbd's OHCI engine on the ALi M5237s: keyboard, mouse and the AX88179's Ethernet.
@@ -89,6 +92,8 @@ DRIVERS = {
         ('radeond', '', 'radeond'),
         # The ALi M5451 and its AC'97 codec: `audio`, `microphone` and the volume.
         ('audiod', 'native', 'audiod'),
+        # Bluetooth: the shared host and control service over usbd's HCI link, powered through acpid's SPIC.
+        ('btd', '', 'btd'),
     ],
 }
 DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar-desktop-native', 'native', 'oscar-windowd'),

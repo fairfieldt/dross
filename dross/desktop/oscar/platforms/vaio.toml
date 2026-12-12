@@ -91,7 +91,8 @@ channels = ["channel seat 4", "channel ethernet", "channel ethernet2", "channel 
             "channel usb-14-taken", "channel bios-usb", "channel acpi-routed", "channel acpi-events",
             "channel acpi-battery", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
             "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
-            "channel powermenu", "channel powerready", "channel scanout", "channel cursor"]
+            "channel powermenu", "channel powerready", "channel scanout", "channel cursor", "channel hci",
+            "channel btadmin"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -103,7 +104,7 @@ drivers = [
     "require powerready 5000 7265616479",
     # ACPI (user/acpid, `pc.rs`): the SCI on line 9, which every PCI function shares; the EC (ports 0x62 and 0x66) with
     # the battery, the adapter, the lid, the power button and the panel's backlight (`brightness`, the settings
-    # service's); Sony's SPIC on line 11, its keys to the seat; Bluetooth's power, which nothing switches yet. Exactly
+    # service's); Sony's SPIC on line 11, its keys to the seat; Bluetooth's power, which btd switches. Exactly
     # the ports the FADT and DSDT name. It starts before the USB drivers: once its tables are loaded it gives a line to
     # every PCI function the BIOS left without one, through the links' _SRS on the ISA bridge's routing registers (never
     # the EC), and says so on `pci-routed`; after a cold start that is 00:0f.0, whose link (LNK5) the BIOS leaves off.
@@ -122,10 +123,16 @@ drivers = [
     # machine showed it on (behind the adapter's own hub; vaio/HARDWARE.md, "Restarts"). The same usbd holds
     # `ethernet2`, the Raspberry Pi bridge's (CDC-ECM), in the adapter's hub beside it or alone in the port: each
     # channel names the adapters it takes. Neither holds a `block`: the data disk is
-    # the file on C:, and a USB stick or the Memory Stick reader has no second fsd to serve it.
-    "service usbd %service=usbd-0f %controller=0x78 @seat=seat @resource/dma-physical=resource/dma-physical @usb-0f-taken=bios-usb",
+    # the file on C:, and a USB stick or the Memory Stick reader has no second fsd to serve it. 00:0f.0's holds `hci`:
+    # the Bluetooth module comes up on its root port 2 once acpid powers it (vaio/HARDWARE.md), and usbd serves its HCI
+    # function there to btd.
+    "service usbd %service=usbd-0f %controller=0x78 @seat=seat @hci=hci @resource/dma-physical=resource/dma-physical @usb-0f-taken=bios-usb",
     "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @ethernet=ethernet @ethernet2=ethernet2 %ethernet-adapters=ax88179 %ethernet2-adapters=cdc-ecm @resource/dma-physical=resource/dma-physical @usb-14-taken=bios-usb",
     "wait usb-0f-taken 10000", "wait usb-14-taken 10000",
+    # Bluetooth (user/btd): the shared host over usbd's `hci`, its power through acpid's SPIC switch (`power`), serving
+    # `bluetooth/control` (`btadmin`), which Settings reaches. Off at boot, as acpid leaves it; Settings' switch turns it
+    # on. While off it holds no host state (user/btd/README.md, "Memory").
+    "service btd @hci=hci @acpi-bluetooth=power @btadmin=services",
     # The keyboard and the stick, on the embedded controller's i8042 interface (user/i8042d).
     "ioport i8042-data 0x60 1", "ioport i8042-command 0x64 1", "gsi i8042-keyboard 1 1", "gsi i8042-pointer 12 1",
     "service i8042d @i8042-data=data @i8042-command=command @i8042-keyboard=keyboard-irq @i8042-pointer=pointer-irq @seat=seat",
@@ -159,9 +166,9 @@ drivers = [
     # its 32 KiB of rings): user/audiod/test-m5451-qemu.py.
     "service audiod @audioadmin=services @micadmin=microphone @audiocontrol=control @resource/dma-physical=resource/dma-physical",
 ]
-rules = "audio:audio,microphone:microphone,microphone/state:microphone"
+rules = "audio:audio,microphone:microphone,microphone/state:microphone,bluetooth/control:bluetooth"
 tray-rules = "microphone/state:microphone"
-broker = "@audioadmin=admin/audio @micadmin=admin/microphone"
+broker = "@audioadmin=admin/audio @micadmin=admin/microphone @btadmin=admin/bluetooth"
 # The panel's backlight, through acpid (EC register 0x96), and the volume, through audiod.
 settingsd = "@acpi-brightness=display-brightness @audiocontrol=volume"
 # boot-update's staging files: the data disk's root (boot-staging).

@@ -323,7 +323,7 @@ disk = ["browser", "ladybird", "python", "linux-root", "webb3", "lichess", "rag"
 [platforms.vaio]
 arch = "i586"
 builder = "i586/build-graph.py"
-provides = ["files", "linux", "audio", "microphone"]
+provides = ["files", "linux", "audio", "microphone", "bluetooth"]
 # Terminal stays in the image: it is the app the session starts.
 disk = ["notepad", "scrawl", "recorder", "six", "oscar-chat", "controls", "gps", "settings", "camera", "doom", "python",
         "file-chooser", "lichess", "webb3", "rag"]
