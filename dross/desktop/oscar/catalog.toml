@@ -308,6 +308,50 @@ provides = ["location", "files", "touch", "linux", "phone"]
 disk = ["browser", "ladybird", "python", "linux-root", "webb3", "lichess", "rag", "six"]
 
 
+# The Sony VAIO PCG-C1MSX (cargo xtask image vaio, and its QEMU twin vaio-vm, which carries this list): a Transmeta
+# Crusoe TM5800 (32-bit, a Pentium's instructions, no SSE) with 112 MB, so every program is built for i586 and must pass
+# i586/check-instructions.py (i586/build-graph.py refuses one that doesn't). It provides nothing yet: each capability
+# comes with the lane of the port that brings its driver, which adds it here and removes the exceptions it ends:
+# `files` with the IDE disk (atad) and the disk in a file on C:, `network` with the AX88179 on OHCI, `linux` with unixd's
+# i386 personality and the i586 root (Terminal and Doom), `audio` with the ALi M5451.
+# 112 MB can't hold the apps' programs in the image (5 to 8 MB each for i586, and a program's image is copied again when
+# it starts): the image carries the desktop's own parts, and the apps are on the data disk, which i586/build-graph.py
+# makes with them in it (tools/ship.py --missing once the machine has SSH), the file chooser too: it chooses from the
+# user's files, on the same disk (desktop/oscar/platforms/vaio.toml has the memory budget).
+[platforms.vaio]
+arch = "i586"
+builder = "i586/build-graph.py"
+provides = []
+disk = ["notepad", "scrawl", "recorder", "six", "oscar-chat", "controls", "gps", "settings", "camera", "file-chooser"]
+ship-exception = "No SSH, and so no tools/ship.py, until unixd's i386 personality and the i586 root (Dropbear, BusyBox) are merged."
+
+[platforms.vaio.exceptions.terminal]
+reason = "A Linux program, and there is no Linux layer here yet: unixd's i386 personality and the i586 root are lanes of the port not yet merged."
+
+[platforms.vaio.exceptions.doom]
+reason = "A Linux program, and there is no Linux layer here yet: unixd's i386 personality and the i586 root are lanes of the port not yet merged."
+
+[platforms.vaio.exceptions.lichess]
+reason = "Its TLS is rustls on ring, which needs SSE and SSE2 on 32-bit x86 (ring 0.17, src/cpu/intel.rs) and does not link for i586; the TM5800 has no SSE."
+
+[platforms.vaio.exceptions.webb3]
+reason = "Its TLS is rustls on ring, which needs SSE and SSE2 on 32-bit x86 (ring 0.17, src/cpu/intel.rs) and does not link for i586; the TM5800 has no SSE."
+
+[platforms.vaio.exceptions.rag]
+reason = "Its TLS is rustls on ring, which needs SSE and SSE2 on 32-bit x86 (ring 0.17, src/cpu/intel.rs) and does not link for i586; the TM5800 has no SSE."
+
+[platforms.vaio.exceptions.python]
+reason = "Not built for i586 yet: user/python/build.py makes MicroPython for x86_64, riscv64 and aarch64 only."
+
+[platforms.vaio.exceptions.quake]
+reason = "Needs a Vulkan driver: the Mobility Radeon M6 (an R100) has none, and no CPU Vulkan driver is built for 32-bit x86."
+
+[platforms.vaio.exceptions.browser]
+reason = "Servo needs SSE2, which the TM5800 lacks: its JavaScript engine, SpiderMonkey, requires it on 32-bit x86."
+
+[platforms.vaio.exceptions.ladybird]
+reason = "Ladybird needs SSE2, which the TM5800 lacks: its renderer, Skia, requires it on x86, and it builds for 64-bit machines only."
+
 # Quake: one engine, oscar-quake (vkQuake), on each platform's Vulkan driver module.
 [platforms.five.exceptions.quake]
 reason = "No Vulkan driver here yet: Cedar (TeraScale 2) has none, and the pinned RISC-V Mesa has no lavapipe."

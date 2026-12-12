@@ -97,32 +97,35 @@ From `tools/app_catalog.py table`. The platforms are `cargo xtask image`'s: `dec
 (x86 QEMU, with no GPU for programs), `hallow` (M2 MacBook Air); and `phone`, the
 OnePlus touch shell (`phone/shell_image.py`, `aarch64/phone.py`), whose image carries native programs only: its Linux
 root and Linux programs, the browser and Python are on its disk (the catalog's `disk`, put there by `tools/ship.py
---missing`). A cell says how the app runs there: as a Dross program (`native`) or a Linux program (`linux`).
+--missing`); and `vaio` (Sony VAIO PCG-C1MSX, 32-bit x86 with a Pentium's instructions and 112 MB, and its QEMU twin
+`vaio-vm`, `i586/build-graph.py`), whose image carries the desktop's own parts: its apps are on the data disk the builder
+makes, and what it can't run yet says why in the catalog. A cell says how the app runs there: as a Dross program
+(`native`) or a Linux program (`linux`).
 
-| App | deck | indite | five | aarch64 | x86-vm | hallow | phone |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Terminal (`oscar-term`) | linux | linux | linux | linux | linux | linux | linux |
-| Notepad (`oscar-notepad`) | native | native | native | native | native | native | native |
-| Scrawl (`oscar-scrawl`) | native | native | native | native | native | native | native |
-| Recorder (`oscar-recorder`) | native | native | native | native | native | native | native |
-| Six (`oscar-six`) | native | native | native | native | native | native | native |
-| Oscar (`oscar-chat-gui`) | native | native | native | native | native | native | native |
-| Lichess (`oscar-lichess`) | native | native | native | native | native | native | native |
-| webb3 (`oscar-webb3`) | native | native | native | native | native | native | native |
-| Rag (`oscar-rag`) | native | native | native | native | native | native | native |
-| Python (`oscar-python`) | native | native | native | native | native | native | native |
-| Every Control (`oscar-controls`) | native | native | native | native | native | native | native |
-| GPS (`oscar-gps`) | native | native | native | native | native | native | native |
-| Settings (`oscar-settings`) | native | native | native | native | native | native | native |
-| Camera (`oscar-camera-view`) | native | native | native | native | native | native | native |
-| Doom (`oscar-doom`) | linux | linux | linux | linux | linux | linux | linux |
-| Quake (`oscar-quake`) | native | native | no | no | no | native | no |
-| Browser (`oscar-browser-window`) | native | native | native | native | native | native | native |
-| Ladybird (`oscar-ladybird`) | native | native | native | native | native | native | native |
-| Tray (`oscar-tray`) | native | native | no | native | native | native | native |
-| Resource service (`oscar-resourced`) | native | native | native | native | native | native | native |
-| File chooser (`oscar-file-chooser`) | native | native | native | native | native | native | native |
-| Settings service (`oscar-settingsd`) | native | native | native | native | native | native | native |
+| App | deck | indite | five | aarch64 | x86-vm | hallow | phone | vaio |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Terminal (`oscar-term`) | linux | linux | linux | linux | linux | linux | linux | no |
+| Notepad (`oscar-notepad`) | native | native | native | native | native | native | native | native |
+| Scrawl (`oscar-scrawl`) | native | native | native | native | native | native | native | native |
+| Recorder (`oscar-recorder`) | native | native | native | native | native | native | native | native |
+| Six (`oscar-six`) | native | native | native | native | native | native | native | native |
+| Oscar (`oscar-chat-gui`) | native | native | native | native | native | native | native | native |
+| Lichess (`oscar-lichess`) | native | native | native | native | native | native | native | no |
+| webb3 (`oscar-webb3`) | native | native | native | native | native | native | native | no |
+| Rag (`oscar-rag`) | native | native | native | native | native | native | native | no |
+| Python (`oscar-python`) | native | native | native | native | native | native | native | no |
+| Every Control (`oscar-controls`) | native | native | native | native | native | native | native | native |
+| GPS (`oscar-gps`) | native | native | native | native | native | native | native | native |
+| Settings (`oscar-settings`) | native | native | native | native | native | native | native | native |
+| Camera (`oscar-camera-view`) | native | native | native | native | native | native | native | native |
+| Doom (`oscar-doom`) | linux | linux | linux | linux | linux | linux | linux | no |
+| Quake (`oscar-quake`) | native | native | no | no | no | native | no | no |
+| Browser (`oscar-browser-window`) | native | native | native | native | native | native | native | no |
+| Ladybird (`oscar-ladybird`) | native | native | native | native | native | native | native | no |
+| Tray (`oscar-tray`) | native | native | no | native | native | native | native | native |
+| Resource service (`oscar-resourced`) | native | native | native | native | native | native | native | native |
+| File chooser (`oscar-file-chooser`) | native | native | native | native | native | native | native | native |
+| Settings service (`oscar-settingsd`) | native | native | native | native | native | native | native | native |
 
 ## Before the catalog
 

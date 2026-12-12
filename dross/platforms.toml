@@ -177,6 +177,18 @@ controller_inputs = ["deck-boot-target"]
 install = "deck-sd"       # stability/deck_install.py: the card's EFI image, from SteamOS, inside the controller's lease
 run = "deck-sd"           # stability/deck_boot_target.py: lease, one boot of the card, READY, held until stop
 
+# The Sony VAIO PCG-C1MSX (vaio): 32-bit x86 with a Pentium's instructions and 112 MB, beside its Windows XP, which
+# stays as it is. `install` puts the kernel, the bundle and GRUB's loader on C: and Dross in XP's boot menu
+# (vaio/xp.py, over the direct cable from the controller); `run` restarts XP so the menu shows, where a person chooses
+# Dross; `stop` says how to end it there and waits for XP to answer on the cable again. No gpuq lease: a person
+# presses its power button. Nothing reports from Dross until the network lane's driver: run and stop say what to do.
+[targets.vaio]
+tree = "vaio"           # one i586 tree for the VAIO and vaio-vm
+description = "Sony VAIO PCG-C1MSX (vaio): the desktop graph on a Crusoe TM5800 with 112 MB, from XP's boot menu over the direct cable"
+image = "vaio"
+install = "vaio-xp"       # vaio/xp.py install: C:\dross and GRUB's loader through XP; needs g2ldr and g2ldr.mbr in the build
+run = "vaio-xp"           # vaio/xp.py: XP restarts; a person chooses Dross in its boot menu
+
 # The virtual machines. run = "vm": tools/vm_session.py boots the build under QEMU on vm.host and leaves it running,
 # ready once the launcher has listed the catalog's apps and started the terminal; `stop` ends it as a shell's reboot
 # would (through powerd), and QEMU exits at the reset. There is nothing to install: the image is the build, and each
@@ -214,3 +226,11 @@ env = { DROSS_LINUX_ARCH = "riscv64", CC_riscv64gc_unknown_none_elf = "/usr/bin/
 install = "none"
 run = "vm"
 vm = { host = "voyage.tdf.sh", kind = "five-vm" }  # no network card: stop types `reboot` into its terminal
+
+[targets.vaio-vm]
+description = "The VAIO's desktop graph on QEMU pc (Pentium, 112 MB, PIIX IDE, ATI RV100, PS/2, two OHCI) under KVM on voyage, never TCG on the Mac"
+image = "vaio-vm"
+tree = "vaio"           # one i586 tree for the VAIO and vaio-vm
+install = "none"
+run = "vm"
+vm = { host = "voyage.tdf.sh", kind = "vaio-vm" }  # KVM; no network card a driver reaches: stop types `reboot`
