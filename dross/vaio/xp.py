@@ -8,6 +8,8 @@ i586/disk.py's menu. XP stays the default, so a machine left alone boots XP; cho
 `setup` makes runs nobody attends possible (`boot`): XP then starts its telnet service at every boot, and GRUB is the
 default in XP's boot menu, which starts XP (through a copy of NTLDR with a menu of its own) unless `boot` has asked
 it for one run of Dross; that run ends by restarting the machine, or the chipset's watchdog restarts it (grub_cfg).
+XP's own restarts stop in the BIOS at "0211: Keyboard error", so `boot` has XP restart through the watchdog instead:
+it loads DrossRestart (vaio/xp-restart, built by its build.sh), a driver that does that at the end of XP's shutdown.
 `--data` puts the data disk at C:\\dross\\data.img (filedisk serves it to fsd) on the first install only: it holds the
 user's files from then on, and a later install keeps it unless given --replace-data.
 `uninstall` puts boot.ini back as it was and removes the files, but keeps the data disk unless `--remove-data`.
@@ -21,7 +23,7 @@ from this machine, fetched there by a small VBScript; the server listens only wh
   xp.py install KERNEL BUNDLE G2LDR G2LDR_MBR [--data DATA_IMG [--replace-data]]
   xp.py uninstall [--remove-data]
   xp.py setup                 (once, after install: for `boot`)
-  xp.py boot KERNEL BUNDLE [--args WORDS] [--watchdog-minutes N]
+  xp.py boot KERNEL BUNDLE [--args WORDS] [--watchdog-minutes N] [--xp-restart]
                               (one run of a kit with nobody there; back in XP after)
   xp.py run COMMAND...        (one cmd.exe command line, for looking around)
   xp.py fetch REMOTE LOCAL    (a file from the VAIO, byte for byte)
@@ -67,6 +69,14 @@ XPLDR = DIR + '\\xpldr'
 XP_INI = 'C:\\boot.xpi'
 # Seconds between asking XP to restart (`boot`) and its restart, time to close the telnet session first.
 RESTART_DELAY = 10
+# DrossRestart (vaio/xp-restart/drossrst.c): at the end of XP's shutdown it restarts the machine through the chipset's
+# watchdog. Every restart XP made itself stopped in the BIOS at "0211: Keyboard error, press <F1> to resume", with
+# nothing on the keyboard, also with the telnet session closed and the network quiet (four of four, 2026-12-12);
+# restarts by Dross and by the watchdog never did. A kernel service started on demand, by `boot` only, seconds before
+# the restart it asks for; `uninstall` deletes it.
+RESTART_DRIVER = DIR + '\\drossrst.sys'
+RESTART_SERVICE = 'DrossRestart'
+RESTART_DRIVER_BUILT = Path(__file__).resolve().parents[1] / 'target' / 'i586' / 'xp-restart' / 'drossrst.sys'
 
 
 def grub_cfg(halt=False):
@@ -479,7 +489,8 @@ def remove_entry(text):
 def removals(remove_data):
     """The commands that take Dross's files off C: once boot.ini is back. The data disk holds the user's files, so it
     stays (with C:\\dross around it) unless asked for."""
-    commands = [f'del /q {remote}' for remote in ('C:\\g2ldr', 'C:\\g2ldr.mbr', XP_INI)]
+    commands = [f'sc stop {RESTART_SERVICE}', f'sc delete {RESTART_SERVICE}']
+    commands += [f'del /q {remote}' for remote in ('C:\\g2ldr', 'C:\\g2ldr.mbr', XP_INI)]
     if remove_data:
         return commands + [f'rmdir /s /q {DIR}']
     name = FILES['data.img'].rsplit('\\', 1)[1]
@@ -606,10 +617,29 @@ def link_up():
         return False
 
 
-def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST):
+def load_restart_driver(xp, driver):
+    """Puts DRIVER (DrossRestart) at RESTART_DRIVER, as a kernel service started on demand, and starts it: XP's next
+    shutdown then ends with a restart through the watchdog."""
+    xp.run(f'sc stop {RESTART_SERVICE}')  # a copy left loaded by a restart that didn't come
+    put(xp, {driver: RESTART_DRIVER})
+    _, missing = xp.run(f'sc query {RESTART_SERVICE}')
+    if missing:
+        xp.check(f'sc create {RESTART_SERVICE} type= kernel start= demand error= ignore '
+                 f'binPath= \\??\\{RESTART_DRIVER} DisplayName= "Dross: restart through the watchdog"')
+    xp.check(f'sc start {RESTART_SERVICE}')
+    state = xp.check(f'sc query {RESTART_SERVICE}')
+    if 'RUNNING' not in state:
+        raise RuntimeError(f'{RESTART_SERVICE} did not start:\n{state}')
+    print(f'xp.py: {RESTART_SERVICE} loaded: XP restarts through the watchdog')
+
+
+def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST, restart_driver=RESTART_DRIVER_BUILT):
     """One run of KERNEL and BUNDLE with nobody there: puts them on C:, sets dross_once=1 (and the watchdog, unless
-    0 minutes), restarts XP, and waits for XP's telnet to answer again. Returns whether GRUB took the run (it
-    leaves dross_once=0) and the seconds XP was away."""
+    0 minutes), restarts XP (through the watchdog, with RESTART_DRIVER; None: XP's own restart), and waits for XP's
+    telnet to answer again. Returns whether GRUB took the run (it leaves dross_once=0) and the seconds XP was
+    away."""
+    if restart_driver is not None and not Path(restart_driver).is_file():
+        raise RuntimeError(f'{restart_driver} is missing: build it with vaio/xp-restart/build.sh (or --xp-restart)')
     if 'default=' + ENTRY.split('=', 1)[0].lower() not in boot_ini(xp).lower().replace(' ', ''):
         raise RuntimeError('XP\'s boot menu does not default to GRUB: run `setup` first')
     if size(xp, XPLDR) is None or size(xp, XP_INI) is None:
@@ -621,12 +651,16 @@ def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST):
     values = {'dross_default': 'xp', 'dross_once': 1, 'dross_args': arguments}
     if watchdog_minutes:
         values['dross_watchdog'] = watchdog_value(watchdog_minutes * 60)
-    put_bytes(xp, grubenv(**values), GRUBENV)
-    print(f'xp.py: one run set up ({values}); restarting XP in {RESTART_DELAY} s, with the telnet session closed')
-    # The restart is set for a few seconds on and this connection closed before it comes, so that nothing is going
-    # over the USB Ethernet adapter when XP resets the machine. Both restarts XP made at once, mid-session, stopped
-    # in the BIOS at "0211: Keyboard error" (2026-12-12); Dross's own restart and one from XP's Start menu didn't.
-    xp.check(f'shutdown -r -f -t {RESTART_DELAY}', 30)
+    if restart_driver is not None:
+        load_restart_driver(xp, restart_driver)
+    try:
+        put_bytes(xp, grubenv(**values), GRUBENV)
+        print(f'xp.py: one run set up ({values}); restarting XP in {RESTART_DELAY} s, with the telnet session closed')
+        xp.check(f'shutdown -r -f -t {RESTART_DELAY}', 30)
+    except BaseException:
+        if restart_driver is not None:
+            xp.run(f'sc stop {RESTART_SERVICE}')
+        raise
     xp.close()
     started = time.monotonic()
     while link_up():
@@ -719,6 +753,9 @@ def main():
     b.add_argument('--args', default='', help='more of the kernel\'s command line (end=reset font=large are given)')
     b.add_argument('--watchdog-minutes', type=int, default=10, help='restart the machine after this long whatever '
                    'happens (the chipset\'s watchdog; 0: not armed)')
+    b.add_argument('--xp-restart', action='store_true', help='XP restarts the machine itself, not through the '
+                   'watchdog (its restarts stop in the BIOS at "0211: Keyboard error" until F1 is pressed)')
+    b.add_argument('--restart-driver', type=Path, default=RESTART_DRIVER_BUILT, help='the DrossRestart driver to load')
     args = parser.parse_args()
     xp = connect(args.host)
     try:
@@ -739,7 +776,8 @@ def main():
         elif args.command == 'setup':
             setup(xp)
         elif args.command == 'boot':
-            took, _ = boot(xp, args.kernel, args.bundle, args.args, args.watchdog_minutes, args.host)
+            took, _ = boot(xp, args.kernel, args.bundle, args.args, args.watchdog_minutes, args.host,
+                           None if args.xp_restart else args.restart_driver)
             sys.exit(0 if took else 1)
         elif args.command == 'run':
             output, status = xp.run(' '.join(args.words), 600)

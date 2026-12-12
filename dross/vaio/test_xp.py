@@ -82,6 +82,11 @@ class Uninstall(unittest.TestCase):
     def test_remove_data_takes_the_whole_directory(self):
         self.assertEqual(xp.removals(True)[-1], 'rmdir /s /q C:\\dross')
 
+    def test_the_restart_driver_goes_before_its_file(self):
+        for remove_data in (False, True):
+            commands = xp.removals(remove_data)
+            self.assertEqual(commands[:2], ['sc stop DrossRestart', 'sc delete DrossRestart'])
+
 
 class FakeXp:
     """XP's telnet as install and put use it: each command recorded, the files on C: as {path: size}. A fetch makes
@@ -222,6 +227,41 @@ class Unattended(unittest.TestCase):
         for seconds in (0, 18000):
             with self.assertRaises(ValueError):
                 xp.watchdog_value(seconds)
+
+    def test_restart_driver_is_a_service_started_on_demand(self):
+        class Telnet:
+            def __init__(self, query):
+                self.commands, self.query = [], query
+
+            def run(self, command, seconds=60):
+                self.commands.append(command)
+                return ('', 1060) if command.startswith('sc query') and not self.query else ('', 0)
+
+            def check(self, command, seconds=60):
+                self.commands.append(command)
+                if command.startswith('sc query'):
+                    self.query = True
+                    return 'SERVICE_NAME: DrossRestart\r\n        STATE              : 4  RUNNING\r\n'
+                return ''
+        saved = xp.put
+        xp.put = lambda telnet, files: telnet.commands.append(('put', *files.values()))
+        try:
+            fresh = Telnet(query=False)
+            xp.load_restart_driver(fresh, Path('drossrst.sys'))
+            self.assertEqual(fresh.commands, [
+                'sc stop DrossRestart', ('put', 'C:\\dross\\drossrst.sys'), 'sc query DrossRestart',
+                'sc create DrossRestart type= kernel start= demand error= ignore binPath= \\??\\C:\\dross\\drossrst.sys '
+                'DisplayName= "Dross: restart through the watchdog"',
+                'sc start DrossRestart', 'sc query DrossRestart'])
+            again = Telnet(query=True)
+            xp.load_restart_driver(again, Path('drossrst.sys'))
+            self.assertFalse(any(isinstance(c, str) and c.startswith('sc create') for c in again.commands))
+        finally:
+            xp.put = saved
+
+    def test_boot_wants_the_driver_built(self):
+        with self.assertRaises(RuntimeError):
+            xp.boot(None, Path('k'), Path('b'), restart_driver=Path('/nonexistent/drossrst.sys'))
 
     def test_menu_takes_one_run_then_xp(self):
         menu = xp.grub_cfg()
