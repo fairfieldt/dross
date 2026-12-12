@@ -43,7 +43,9 @@ use oscar_scanout::{self as scanout, Format, Info, Session, Step};
 use radeond::{Mode, Surface, Timing, bios, centred, format_for, palette, panel_depth, pll::{self, Dividers, Limits}, reg::*,
               stretched, unscaled};
 
-dross_rt::main!(main);
+// Its main thread reached at most 7.5 KiB of stack on vaio-vm at 1280x600 (the memory census): 128 KiB on 32-bit, as
+// the other drivers have, rather than the 1 MiB a program that states nothing gets (dross_rt::main!).
+dross_rt::main!(main, stack = 128 << 10);
 
 const VENDOR: u16 = 0x1002;
 const DEVICES: [u16; 4] = [0x4c59, 0x4c5a, 0x5159, 0x515a];

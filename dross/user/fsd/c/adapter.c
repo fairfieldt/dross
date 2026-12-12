@@ -82,14 +82,14 @@ static struct ext4_blockdev device={.bdif=&iface};
  *   - into a block freed since the last commit: a crash before that commit would show it in the file that held the block;
  *   - into a block journaled since the last checkpoint: replay could write the old metadata over it. */
 extern void *fsd_queue_memory(size_t bytes);
-/* The queue is pinned for the mount's life. A 32-bit machine's is a quarter the size, and so is the free quarter that
- * oscar_maintain keeps for a commit's journal blocks: its transactions also end before they need more than half that
- * (q_transaction_most), leaving the rest for the request that passes the bound. */
-#if UINTPTR_MAX == 0xffffffffu
-#define QUEUE_BYTES (8u<<20)
-#else
-#define QUEUE_BYTES (32u<<20)
-#endif
+/* The queue is pinned for the mount's life: QUEUE_FULL, or less on a machine with less than 1 GiB (fsd_queue_bytes, a
+ * 32nd of the memory: 2 MiB on the 112 MB VAIO). A smaller queue has a smaller free quarter that oscar_maintain keeps
+ * for a commit's journal blocks: its transactions also end before they need more than half that (q_transaction_most),
+ * leaving the rest for the request that passes the bound. A new group's inode table goes around it
+ * (ext4_port_zero_blocks). */
+extern size_t fsd_queue_bytes(void);
+#define QUEUE_FULL (32u<<20)
+static size_t queue_bytes,q_run_bytes;
 #define QUEUE_FREED 256
 static unsigned char *q_data,*q_run;
 static uint64_t *q_lba;
@@ -100,6 +100,7 @@ static uint32_t q_slots,q_limit,q_mask,q_count,q_block,q_journal;
 static int q_on,q_draining,q_uncommitted;
 static struct {uint64_t start,count;} q_freed[QUEUE_FREED];
 static uint32_t q_freed_count,q_freed_lost,q_units;
+/* The most written in one command: a run of neighbouring blocks, copied together. An eighth of the queue up to this. */
 #define Q_RUN (1u<<20)
 /* Blocks journaled since the last checkpoint. */
 #define Q_JOURNALED 32768u
@@ -107,15 +108,17 @@ static uint64_t *q_journaled;
 static uint32_t q_journaled_count;
 static int q_journaled_lost;
 static int queue_init(uint32_t block){
-    q_block=block;q_slots=QUEUE_BYTES/block;q_limit=q_slots/4*3;
+    /* Sized once: the memory is kept for every later mount. */
+    if(!queue_bytes){queue_bytes=fsd_queue_bytes();if(queue_bytes>QUEUE_FULL)queue_bytes=QUEUE_FULL;q_run_bytes=queue_bytes/8<Q_RUN?queue_bytes/8:Q_RUN;}
+    q_block=block;q_slots=queue_bytes/block;q_limit=q_slots/4*3;
     uint32_t table=4;while(table<q_slots*2)table*=2;q_mask=table-1;
-    size_t bytes=QUEUE_BYTES+Q_RUN+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4+1+1)+table*(size_t)4;
+    size_t bytes=queue_bytes+q_run_bytes+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4+1+1)+table*(size_t)4;
     static unsigned char *memory;
     if(!memory)memory=fsd_queue_memory(bytes);
     unsigned char *m=memory;if(!m)return ENOMEM;
     q_count=0;q_journal=0;q_uncommitted=0;q_draining=0;q_freed_count=0;q_freed_lost=0;q_journaled_count=0;q_journaled_lost=0;q_flight=0;q_side_count=0;
-    memset(m+QUEUE_BYTES+Q_RUN+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4),0,table*(size_t)4+q_slots*(size_t)2);
-    q_data=m;m+=QUEUE_BYTES;q_run=m;m+=Q_RUN;q_journaled=(void*)m;m+=Q_JOURNALED*(size_t)8;q_lba=(void*)m;m+=q_slots*(size_t)8;q_at=(void*)m;m+=q_slots*(size_t)4;
+    memset(m+queue_bytes+q_run_bytes+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4),0,table*(size_t)4+q_slots*(size_t)2);
+    q_data=m;m+=queue_bytes;q_run=m;m+=q_run_bytes;q_journaled=(void*)m;m+=Q_JOURNALED*(size_t)8;q_lba=(void*)m;m+=q_slots*(size_t)8;q_at=(void*)m;m+=q_slots*(size_t)4;
     q_order=(void*)m;m+=q_slots*(size_t)4;q_hash=(void*)m;m+=table*(size_t)4;q_class=m;m+=q_slots;q_inflight=m;
     return 0;
 }
@@ -136,7 +139,7 @@ static void q_sift(uint32_t *o,uint32_t at,uint32_t n){
 /* Writes one stage's blocks from `from`, joining neighbours; returns where the next stage starts. */
 static uint32_t q_order_end;
 static uint32_t q_write_stage(uint32_t from,int stage){
-    uint32_t i=from,per_run=Q_RUN/q_block;
+    uint32_t i=from,per_run=q_run_bytes/q_block;
     while(i<q_order_end && q_stage(q_order[i])==stage && !io_error){
         uint64_t first=q_lba[q_order[i]];uint32_t n=0;
         while(i+n<q_order_end && n<per_run && q_stage(q_order[i+n])==stage && q_lba[q_order[i+n]]==first+n){memcpy(q_run+n*(size_t)q_block,q_data+q_order[i+n]*(size_t)q_block,q_block);n++;}
@@ -292,13 +295,11 @@ static uint32_t q_journal_size(void){
     return jbd_get32(&j->jbd_fs->sb,maxlen)-jbd_get32(&j->jbd_fs->sb,first);
 }
 static int q_journal_half_used(void){return q_journal/q_units>q_journal_size()/2;}
-/* The metadata blocks a run's transaction may hold before the run ends: an eighth of the journal, and on a 32-bit machine
- * no more than half of what the queue keeps free. */
+/* The metadata blocks a run's transaction may hold before the run ends: an eighth of the journal, and with a queue
+ * smaller than QUEUE_FULL no more than half of what the queue keeps free. */
 static uint32_t q_transaction_most(void){
     uint32_t most=q_journal_size()/8;
-#if UINTPTR_MAX == 0xffffffffu
-    uint32_t room=(q_slots-q_limit)/q_units/2;if(room<most)most=room;
-#endif
+    if(queue_bytes<QUEUE_FULL){uint32_t room=(q_slots-q_limit)/q_units/2;if(room<most)most=room;}
     return most;
 }
 static int run_open;
@@ -404,6 +405,26 @@ static int dev_write(struct ext4_blockdev *b,const void *buf,uint64_t at,uint32_
     if(device_readonly)return EROFS;if(io_error)return io_error;
     if(q_on)return q_write(at,n,buf);
     int e=fsd_blocks(1,at,n,(void*)buf);if(e)io_error=e;return e?e:formatting?0:flush_device();
+}
+/* A new group's inode table, zeroed straight on the disk from the run buffer: nothing reads it until the transaction
+ * that marks it zeroed commits, and the flush here puts the zeroes on the disk before that commit's first write. A
+ * table journaled instead takes the queue twice over (journal, then home) in one transaction, more than a small queue
+ * holds. Cached copies, read before the group was used, are zeroed too. */
+int ext4_port_zero_blocks(struct ext4_blockdev *bdev,uint64_t block,uint32_t count){
+    if(!q_on || ov_on || discarding || formatting || bdev->bdif->ph_bsize!=q_block)return -1;
+    if(device_readonly)return EROFS;if(io_error)return io_error;
+    uint64_t at=(block*bdev->lg_bsize+bdev->part_offset)/q_block;uint32_t n=count*(bdev->lg_bsize/q_block);
+    for(uint32_t i=0;i<n;i++)if(q_find(at+i)>=0)return -1;
+    for(uint32_t t=0;t<q_side_count;t++)if(q_side_lba[t]>=at && q_side_lba[t]<at+n)return -1;
+    if(q_flight){int e=q_land();if(e)return e;}
+    uint32_t per=q_run_bytes/q_block;memset(q_run,0,q_run_bytes);
+    for(uint32_t done=0;done<n;){uint32_t w=n-done<per?n-done:per;int e=fsd_blocks(1,at+done,w,q_run);if(e)return io_error=e;done+=w;}
+    int e=flush_device();if(e)return e;
+    for(uint32_t i=0;i<count;i++){
+        struct ext4_block b;
+        if(ext4_bcache_find_get(bdev->bc,&b,block+i)){memset(b.data,0,bdev->lg_bsize);ext4_bcache_set_flag(b.buf,BC_UPTODATE);ext4_bcache_free(bdev->bc,&b);}
+    }
+    return 0;
 }
 static int q_covers(uint64_t at,uint32_t n){
     if(!q_on || !q_count)return 0;

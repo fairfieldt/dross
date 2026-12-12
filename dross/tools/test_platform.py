@@ -670,6 +670,24 @@ class VaioDross(unittest.TestCase):
         with self.assertRaises(ValueError):
             platform.parse_slots('slot boot\n')
 
+    def test_the_vaio_build_exports_what_install_takes(self):
+        # 2026-12-12, on the machine: xtask copied only g2ldr and g2ldr.mbr out of build-graph.py's directory, so the
+        # build had no boot.bin and `install` nothing to send. Every file either install method fetches must be one of
+        # the image's artifacts as xtask's vaio() exports them for the machine (not vaio-vm).
+        import re
+        source = (platform.DROSS/'xtask/src/main.rs').read_text()
+        body = source[source.index('fn vaio(b: &mut Build'):]
+        body = body[:body.index('\n}\n')]
+        machine = re.search(r'if platform == "vaio-vm" \{ &\[[^\]]*\] \} else \{ &\[([^\]]*)\] \}', body)
+        common = re.search(r'for name in \[([^\]]*)\]\.iter\(\)\.chain\(disk\)', body)
+        self.assertTrue(machine and common, "xtask's vaio() no longer reads as this test expects: update the test")
+        exported = set(re.findall(r'"([^"]+)"', common.group(1) + machine.group(1)))
+        for method, files in (('vaio-dross', platform.VAIO_DROSS_FILES),
+                              ('vaio-xp', (*platform.VAIO_FILES, platform.VAIO_DATA))):
+            self.assertLessEqual(set(files), exported, f'{method} takes files the vaio build does not export')
+        # And the record install checks against: the build's artifacts by name, from those exported paths.
+        self.assertIn('artifacts.push(dest)', body)
+
     def test_the_report_format_is_boot_updates(self):
         source = (platform.DROSS/'user/boot-slots/src/update.rs').read_text()
         self.assertIn('"slot {}\\nboot {}\\nprevious {}\\ntrial {}\\nrollback {}\\n"', source)
