@@ -1,0 +1,27 @@
+[package]
+name = "filedisk"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "One file of a Windows partition (NTFS or FAT32) served as a block device: an ext4 image kept beside Windows"
+
+[dependencies]
+dross-rt = { path = "../rt", default-features = false }
+
+[dev-dependencies]
+# The fixtures are gzip files; the tests inflate them.
+miniz_oxide = { version = "0.8.9" }
+# The manifest pins the inflated disk by SHA-256.
+sha2 = "0.10"
+
+
+[features]
+# The service: everything that makes a system call (src/lower.rs, src/main.rs).
+native = ["dross-rt/runtime"]
+
+[[bin]]
+name = "filedisk"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false
