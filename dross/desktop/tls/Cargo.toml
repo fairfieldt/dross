@@ -32,3 +32,11 @@ path = "src/bin/tls-download-check.rs"
 required-features = ["check"]
 test = false
 bench = false
+
+# Known answers and an in-process handshake for every default suite, group and kind of key, with no network.
+[[bin]]
+name = "tls-suites-check"
+path = "src/bin/tls-suites-check.rs"
+required-features = ["check"]
+test = false
+bench = false

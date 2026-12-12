@@ -67,7 +67,8 @@ typedef __uint128_t uint128_t;
 // GCC-like compilers indicate SSE2 with |__SSE2__|. MSVC leaves the caller to
 // know that x86_64 has SSE2, and uses _M_IX86_FP to indicate SSE2 on x86.
 // https://learn.microsoft.com/en-us/cpp/preprocessor/predefined-macros?view=msvc-170
-#if defined(OPENSSL_X86) || defined(OPENSSL_X86_64)
+// Oscar: 32-bit x86 without assembly needs no SSE2 (see PROVENANCE.md).
+#if defined(OPENSSL_X86_64) || (defined(OPENSSL_X86) && !defined(OPENSSL_NO_ASM))
 # if defined(_MSC_VER) && !defined(__clang__)
 #  if defined(_M_AMD64) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #   define OPENSSL_SSE2
@@ -178,6 +179,16 @@ static inline uint32_t value_barrier_u32(uint32_t a) {
 
 // |value_barrier_u8| could be defined as above, but compilers other than
 // clang seem to still materialize 0x00..00MM instead of reusing 0x??..??MM.
+
+// Oscar: 32-bit x86 without assembly is built for CPUs without CMOV, where a
+// select the compiler makes of a mask is a branch. The masks that became one
+// on a secret (limbs.c) pass through this barrier there, and only there (see
+// PROVENANCE.md).
+#if defined(OPENSSL_X86) && defined(OPENSSL_NO_ASM)
+#define RING_NO_CMOV_BARRIER_W(a) value_barrier_w(a)
+#else
+#define RING_NO_CMOV_BARRIER_W(a) (a)
+#endif
 
 // constant_time_msb_w returns the given value with the MSB copied to all the
 // other bits.

@@ -22,6 +22,8 @@ KVM or TCG, and the time.
             exceptions, floats on the x87, the collector growing its heap and freeing it, files, and import; then a
             script that raises and one that exits with a code, each judged by its exit code. memory-check first
             reports what a Python waiting in a script holds
+  tls       ring's known answers, and the apps' TLS client against a rustls server in one process for every default
+            cipher suite, key-exchange group and kind of server key, timing each handshake (desktop/tls, tls-suites-check)
 """
 import os
 import re
@@ -47,8 +49,9 @@ SBIN = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
 SYSTEM = {'ramdiskd': 'ramdiskd', 'fsd': 'fsd', 'filetest': 'filetest', 'powerd': 'powerd', 'initctl-fixture': 'service-check',
           'memory-check': 'service-check'}
 FEATURES = {'ramdiskd': 'ramdiskd/native'}
-# The desktop's check programs, which the catalog has no recipe for.
-CHECKS = {'oscar-textcheck': 'oscar-text-native', 'oscar-uicheck': 'oscar-ui-native'}
+# The desktop's check programs, which the catalog has no recipe for: their package and the feature that builds them.
+CHECKS = {'oscar-textcheck': ('oscar-text-native', 'native'), 'oscar-uicheck': ('oscar-ui-native', 'native'),
+          'tls-suites-check': ('oscar-tls', 'check')}
 # The network service and its check, which netstack3/build-netd.py builds with that workspace's own toolchain.
 NETWORK = ('unix-netd', 'loopback-net-test')
 NETWORK_RELEASE = DROSS / 'netstack3/target/service-build' / ARCH / app_catalog.NATIVE_TARGET[ARCH] / 'release'
@@ -148,6 +151,12 @@ reboot
 {MEMORY} %at=rendered %least=48
 reboot
 ''', ['uicheck: 7 fonts', 'uicheck: ok', 'init: all checks passed']),
+    'tls': (f'''native-check tls-suites-check 0
+{MEMORY} %at=handshakes %least=64
+reboot
+''', ['tls-suites-check: aes-128-gcm: ok', 'tls-suites-check: ecdsa p-256 sha-256: ok',
+      'tls-suites-check: 3 cipher suites, 3 key-exchange groups, 4 kinds of server key',
+      'tls-suites-check: 36 of 36 handshakes: ok', 'tls-suites-check: ALL PASSED', 'init: all checks passed']),
 }
 # What a log never has when all went well; the settings service imports the old files once, before its store has them.
 FAILURES = re.compile('panic|FAIL|MISMATCH|STALE')
@@ -178,7 +187,8 @@ def build(programs):
         built.update({name: NETWORK_RELEASE / name for name in NETWORK})
     for name in programs - built.keys():
         if name in CHECKS:
-            cargo('--manifest-path', 'desktop/Cargo.toml', '-p', CHECKS[name], '--features', 'native', '--bin', name)
+            package, feature = CHECKS[name]
+            cargo('--manifest-path', 'desktop/Cargo.toml', '-p', package, '--features', feature, '--bin', name)
             built[name] = DESKTOP / RELEASE / name
         else:
             recipe = app_catalog.recipe(name, ARCH)

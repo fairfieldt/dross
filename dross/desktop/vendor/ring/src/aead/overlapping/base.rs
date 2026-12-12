@@ -39,7 +39,7 @@ impl<'o, T> Overlapping<'o, T> {
 
     #[cfg(any(
         all(target_arch = "arm", target_endian = "little"),
-        target_arch = "x86"
+        all(target_arch = "x86", not(target_os = "none"))
     ))]
     pub fn copy_within(self) -> &'o mut [T]
     where
@@ -56,7 +56,7 @@ impl<'o, T> Overlapping<'o, T> {
 
     #[cfg(any(
         all(target_arch = "arm", target_endian = "little"),
-        target_arch = "x86"
+        all(target_arch = "x86", not(target_os = "none"))
     ))]
     pub fn into_slice_src_mut(self) -> (&'o mut [T], RangeFrom<usize>) {
         (self.in_out, self.src)

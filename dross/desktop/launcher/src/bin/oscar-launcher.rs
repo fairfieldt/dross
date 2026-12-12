@@ -776,25 +776,67 @@ impl Desktop<'_> {
     fn shipped(&mut self, program: &str) -> Option<Handle> {
         let own = self.has_module(program);
         self.shipped_source = None;
-        let bytes = self.current_shipped(&format!("bin/{VERSION}/{program}"), own)?;
-        let size = (bytes.len() as u64).next_multiple_of(4096);
-        let memory = sys::mem_create(size, 0).ok()?;
-        let at = sys::vm_map(
-            memory,
-            0,
-            size,
-            0,
-            dross_abi::vm::READ | dross_abi::vm::WRITE,
-        )
-        .ok();
-        let Some(at) = at else {
+        let path = format!("bin/{VERSION}/{program}");
+        let (memory, length) = self.read_shipped_image(&path)?;
+        if self.is_current(&path, own, length) {
+            Some(memory)
+        } else {
             let _ = sys::close(memory);
-            return None;
-        };
-        // SAFETY: the mapping just made holds at least this many bytes, and nothing else has it yet.
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
-        let _ = sys::vm_unmap(at, size);
-        Some(memory)
+            None
+        }
+    }
+
+    /// A shipped program, read straight into memory of its own size. Read into a growing buffer first and then copied,
+    /// a program of 9 MB peaked at 25 MiB in the launcher (16 MiB of buffer beside the copy), more than the VAIO's
+    /// 112 MB leave for apps (desktop/oscar/platforms/vaio.toml); this way it is its own size until the process is made.
+    fn read_shipped_image(&mut self, path: &str) -> Option<(Handle, usize)> {
+        let until = || Deadline::from_now(Duration::from_secs(35));
+        let connection = self
+            .services
+            .as_mut()?
+            .connect("programs", PROTOCOL_FILES, ENDPOINT_RIGHTS, until())
+            .ok()?;
+        let mut programs = Directory::new(connection.endpoint).ok()?;
+        programs
+            .open(path, open_flags::READ, until())
+            .and_then(|mut file| {
+                let deadline = until();
+                let length = usize::try_from(file.info(deadline)?.size).map_err(|_| FileError::TooLarge)?;
+                if length == 0 {
+                    return Err(FileError::Invalid);
+                }
+                if length > MAX_PROGRAM {
+                    return Err(FileError::TooLarge);
+                }
+                let size = (length as u64).next_multiple_of(4096);
+                let memory = sys::mem_create(size, 0).map_err(|_| FileError::TooLarge)?;
+                let Ok(at) = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) else {
+                    let _ = sys::close(memory);
+                    return Err(FileError::TooLarge);
+                };
+                // SAFETY: the mapping just made holds `size` >= `length` bytes, and nothing else has it yet; the slice
+                // is gone before the unmap.
+                let read = file.read_exact_at(0, unsafe { core::slice::from_raw_parts_mut(at as *mut u8, length) }, deadline);
+                let _ = sys::vm_unmap(at, size);
+                // The whole file: nothing after the length it gave.
+                let read = read.and_then(|()| match file.read(length as u64, 1, deadline)?.is_empty() {
+                    true => Ok(()),
+                    false => Err(FileError::Failed),
+                });
+                match read {
+                    Ok(()) => Ok((memory, length)),
+                    Err(error) => {
+                        let _ = sys::close(memory);
+                        Err(error)
+                    }
+                }
+            })
+            .inspect_err(|error| {
+                if !matches!(error, FileError::NotFound) {
+                    println!("launcher: {path}: {error:?}");
+                }
+            })
+            .ok()
     }
 
     /// The Vulkan driver module for a GPU program it starts, without write access: one shipped as
@@ -889,6 +931,11 @@ impl Desktop<'_> {
     /// record, or an older one, is retired, and the log says so once.
     fn current_shipped(&mut self, path: &str, own: bool) -> Option<Vec<u8>> {
         let bytes = self.read_shipped(path)?;
+        self.is_current(path, own, bytes.len()).then_some(bytes)
+    }
+
+    /// Whether the shipped file at `path`, of `length` bytes, is the one to use (`current_shipped`).
+    fn is_current(&mut self, path: &str, own: bool, length: usize) -> bool {
         let record = self.read_shipped(&format!("{path}.source")).and_then(|bytes| String::from_utf8(bytes).ok()).and_then(|text| {
             let (sha, time) = text.trim().split_once(' ')?;
             Some((String::from(sha), time.parse::<u64>().ok()?))
@@ -896,26 +943,26 @@ impl Desktop<'_> {
         // What the log says it ran: the record ship.py wrote beside it, and the size of the bytes that ran, as the two
         // could disagree.
         let source = match &record {
-            Some((sha, time)) => format!("{sha}, shipped at {time}, {} bytes", bytes.len()),
-            None => format!("no record, {} bytes", bytes.len()),
+            Some((sha, time)) => format!("{sha}, shipped at {time}, {length} bytes"),
+            None => format!("no record, {length} bytes"),
         };
         let Some(image) = self.b.value("image-time").and_then(|time| time.parse::<u64>().ok()).filter(|_| own) else {
             self.shipped_source = Some(source);
-            return Some(bytes);
+            return true;
         };
         let why = match record {
             None => String::from("no record of what it was built from"),
             Some((sha, time)) if time < image => format!("from {sha}, shipped before this image was built"),
             Some(_) => {
                 self.shipped_source = Some(source);
-                return Some(bytes);
+                return true;
             }
         };
         if !self.retired.iter().any(|retired| retired == path) {
             println!("launcher: the shipped {path} ({why}) is retired; using the image's");
             self.retired.push(String::from(path));
         }
-        None
+        false
     }
 
     /// A file from the `programs` service, if it's there.

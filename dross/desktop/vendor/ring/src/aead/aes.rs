@@ -48,14 +48,14 @@ pub(super) enum Key {
     #[cfg(any(
         all(target_arch = "aarch64", target_endian = "little"),
         target_arch = "x86_64",
-        target_arch = "x86"
+        all(target_arch = "x86", not(target_os = "none"))
     ))]
     Hw(hw::Key),
 
     #[cfg(any(
         all(target_arch = "aarch64", target_endian = "little"),
         all(target_arch = "arm", target_endian = "little"),
-        target_arch = "x86",
+        all(target_arch = "x86", not(target_os = "none")),
         target_arch = "x86_64"
     ))]
     Vp(vp::Key),
@@ -71,7 +71,7 @@ impl Key {
     ) -> Result<Self, error::Unspecified> {
         #[cfg(any(
             all(target_arch = "aarch64", target_endian = "little"),
-            target_arch = "x86",
+            all(target_arch = "x86", not(target_os = "none")),
             target_arch = "x86_64"
         ))]
         if let Some(hw_features) = cpu_features.get_feature() {
@@ -86,7 +86,7 @@ impl Key {
             all(target_arch = "aarch64", target_endian = "little"),
             all(target_arch = "arm", target_endian = "little"),
             target_arch = "x86_64",
-            target_arch = "x86"
+            all(target_arch = "x86", not(target_os = "none"))
         ))]
         if let Some(vp_features) = cpu_features.get_feature() {
             return Ok(Self::Vp(vp::Key::new(bytes, vp_features)?));
@@ -103,14 +103,14 @@ impl Key {
             #[cfg(any(
                 all(target_arch = "aarch64", target_endian = "little"),
                 target_arch = "x86_64",
-                target_arch = "x86"
+                all(target_arch = "x86", not(target_os = "none"))
             ))]
             Key::Hw(inner) => inner.encrypt_block(a),
 
             #[cfg(any(
                 all(target_arch = "aarch64", target_endian = "little"),
                 all(target_arch = "arm", target_endian = "little"),
-                target_arch = "x86",
+                all(target_arch = "x86", not(target_os = "none")),
                 target_arch = "x86_64"
             ))]
             Key::Vp(inner) => inner.encrypt_block(a),

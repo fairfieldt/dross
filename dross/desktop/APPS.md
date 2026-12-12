@@ -110,9 +110,9 @@ builder makes, and what it can't run yet says why in the catalog. A cell says ho
 | Recorder (`oscar-recorder`) | native | native | native | native | native | native | native | native |
 | Six (`oscar-six`) | native | native | native | native | native | native | native | native |
 | Oscar (`oscar-chat-gui`) | native | native | native | native | native | native | native | native |
-| Lichess (`oscar-lichess`) | native | native | native | native | native | native | native | no |
-| webb3 (`oscar-webb3`) | native | native | native | native | native | native | native | no |
-| Rag (`oscar-rag`) | native | native | native | native | native | native | native | no |
+| Lichess (`oscar-lichess`) | native | native | native | native | native | native | native | native |
+| webb3 (`oscar-webb3`) | native | native | native | native | native | native | native | native |
+| Rag (`oscar-rag`) | native | native | native | native | native | native | native | native |
 | Python (`oscar-python`) | native | native | native | native | native | native | native | native |
 | Every Control (`oscar-controls`) | native | native | native | native | native | native | native | native |
 | GPS (`oscar-gps`) | native | native | native | native | native | native | native | native |

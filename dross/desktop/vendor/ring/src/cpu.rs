@@ -64,7 +64,7 @@ macro_rules! impl_get_feature {
 
             #[cfg(any(all(target_arch = "aarch64", target_endian = "little"),
                      all(target_arch = "arm", target_endian = "little"),
-                     target_arch = "x86", target_arch = "x86_64"))]
+                     all(target_arch = "x86", not(target_os = "none")), target_arch = "x86_64"))]
             // Synthesized to ensure the dynamic flag set is always non-zero.
             //
             // Keep this at the end as it is never checked except during init.
@@ -148,7 +148,7 @@ mod features {
 
     cfg_if::cfg_if! {
         if #[cfg(any(all(target_arch = "aarch64", target_endian = "little"), all(target_arch = "arm", target_endian = "little"),
-                     target_arch = "x86", target_arch = "x86_64"))] {
+                     all(target_arch = "x86", not(target_os = "none")), target_arch = "x86_64"))] {
             impl Features {
                 // SAFETY: This must only be called after CPU features have been written
                 // and synchronized.
@@ -189,7 +189,7 @@ cfg_if::cfg_if! {
     if #[cfg(any(all(target_arch = "aarch64", target_endian = "little"), all(target_arch = "arm", target_endian = "little")))] {
         pub mod arm;
         use arm::featureflags;
-    } else if #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] {
+    } else if #[cfg(any(all(target_arch = "x86", not(target_os = "none")), target_arch = "x86_64"))] {
         pub mod intel;
         use intel::featureflags;
     } else {

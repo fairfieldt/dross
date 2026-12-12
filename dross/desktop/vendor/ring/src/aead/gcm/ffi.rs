@@ -24,7 +24,7 @@ pub(super) const ZERO_BLOCK: Block = [0u8; BLOCK_LEN];
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
     all(target_arch = "arm", target_endian = "little"),
-    target_arch = "x86",
+    all(target_arch = "x86", not(target_os = "none")),
     target_arch = "x86_64"
 ))]
 macro_rules! htable_new {
@@ -43,7 +43,7 @@ macro_rules! htable_new {
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
     all(target_arch = "arm", target_endian = "little"),
-    target_arch = "x86",
+    all(target_arch = "x86", not(target_os = "none")),
     target_arch = "x86_64"
 ))]
 macro_rules! ghash {
@@ -80,7 +80,7 @@ impl KeyValue {
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
     all(target_arch = "arm", target_endian = "little"),
-    target_arch = "x86",
+    all(target_arch = "x86", not(target_os = "none")),
     target_arch = "x86_64"
 ))]
 impl HTable {

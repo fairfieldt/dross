@@ -326,17 +326,8 @@ builder = "i586/build-graph.py"
 provides = ["files", "linux", "audio", "microphone"]
 # Terminal stays in the image: it is the app the session starts.
 disk = ["notepad", "scrawl", "recorder", "six", "oscar-chat", "controls", "gps", "settings", "camera", "doom", "python",
-        "file-chooser"]
+        "file-chooser", "lichess", "webb3", "rag"]
 ship-exception = "tools/ship.py knows x86_64, AArch64 and RISC-V machines, not 32-bit x86 (its ARCHITECTURES); and vaio-vm has no network a driver reaches for its SSH."
-
-[platforms.vaio.exceptions.lichess]
-reason = "Its TLS is rustls on ring, which needs SSE and SSE2 on 32-bit x86 (ring 0.17, src/cpu/intel.rs) and does not link for i586; the TM5800 has no SSE."
-
-[platforms.vaio.exceptions.webb3]
-reason = "Its TLS is rustls on ring, which needs SSE and SSE2 on 32-bit x86 (ring 0.17, src/cpu/intel.rs) and does not link for i586; the TM5800 has no SSE."
-
-[platforms.vaio.exceptions.rag]
-reason = "Its TLS is rustls on ring, which needs SSE and SSE2 on 32-bit x86 (ring 0.17, src/cpu/intel.rs) and does not link for i586; the TM5800 has no SSE."
 
 [platforms.vaio.exceptions.quake]
 reason = "Needs a Vulkan driver: the Mobility Radeon M6 (an R100) has none, and no CPU Vulkan driver is built for 32-bit x86."

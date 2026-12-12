@@ -14,7 +14,7 @@
 
 #![cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
-    target_arch = "x86",
+    all(target_arch = "x86", not(target_os = "none")),
     target_arch = "x86_64"
 ))]
 
@@ -26,7 +26,7 @@ cfg_if! {
     if #[cfg(all(target_arch = "aarch64", target_endian = "little"))] {
         pub(in super::super) type RequiredCpuFeatures = cpu::arm::Aes;
         pub(in super::super) type OptionalCpuFeatures = ();
-    } else if #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] {
+    } else if #[cfg(any(all(target_arch = "x86", not(target_os = "none")), target_arch = "x86_64"))] {
         use cpu::intel::{Aes, Avx, Ssse3};
         // Some functions seem to have been written to require only SSE/SSE2
         // but there seem to be no SSSE3-less CPUs with AES-NI, and we don't
@@ -52,7 +52,7 @@ impl Key {
         Ok(Self { inner })
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(all(target_arch = "x86", not(target_os = "none")), target_arch = "x86_64"))]
     pub(in super::super) fn new(
         bytes: KeyBytes<'_>,
         (Aes { .. }, Ssse3 { .. }): RequiredCpuFeatures,

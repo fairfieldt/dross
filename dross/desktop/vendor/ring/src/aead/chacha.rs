@@ -21,12 +21,12 @@ cfg_if! {
     if #[cfg(any(
                 all(target_arch = "aarch64", target_endian = "little"),
                 all(target_arch = "arm", target_endian = "little"),
-                target_arch = "x86",
+                all(target_arch = "x86", not(target_os = "none")),
                 target_arch = "x86_64"
             ))] {
         #[macro_use]
         mod ffi;
-        #[cfg(any(target_arch = "x86", test))]
+        #[cfg(any(all(target_arch = "x86", not(target_os = "none")), test))]
         mod fallback;
     } else {
         mod fallback;
@@ -112,7 +112,7 @@ impl Key {
                         unsafe { (1, (), &mut [u8]) => ChaCha20_ctr32_nohw },
                         self, counter, in_out.copy_within(), ())
                 }
-            } else if #[cfg(target_arch = "x86")] {
+            } else if #[cfg(all(target_arch = "x86", not(target_os = "none")))] {
                 use cpu::{GetFeature as _, intel::Ssse3};
                 if in_out.len() >= 1 {
                     if let Some(cpu) = cpu.get_feature() {
@@ -219,7 +219,7 @@ mod tests {
         let max_offset = if cfg!(any(
             all(target_arch = "aarch64", target_endian = "little"),
             all(target_arch = "arm", target_endian = "little"),
-            target_arch = "x86",
+            all(target_arch = "x86", not(target_os = "none")),
             target_arch = "x86_64"
         )) {
             MAX_ALIGNMENT_AND_OFFSET

@@ -74,14 +74,17 @@ give cargo the target and its unstable flags and send C through `desktop/tools/c
 from one without:
 
 ```sh
-./i586/test-native.py HOST DIR [storage | services | text | ui | network]...
+./i586/test-native.py HOST DIR [storage | services | text | ui | network | tls]...
 ACCEL=tcg ./i586/test-native.py HOST DIR      # QEMU's own Pentium
 ```
 
 `storage` is fsd on an ext4 image that ramdiskd serves from a boot module, written and verified across a restart
 of fsd. `services` adds powerd, the resource service and the settings service. `text` and `ui` render the text
 corpus and the toolkit's scenes on the x87 and compare them with the host's goldens. `network` runs netd
-(`netstack3/build-netd.py --arch i586`) and its loopback test.
+(`netstack3/build-netd.py --arch i586`) and its loopback test. `tls` runs `tls-suites-check` (`desktop/tls`): ring's
+known answers, then the apps' TLS client against a rustls server in one process, a handshake and an exchange for each
+default cipher suite, key-exchange group and kind of server key, each timed. ring, under rustls, has no assembly and
+no SSE2 for this target: its portable C and Rust (`desktop/vendor/ring/PROVENANCE.md`).
 
 Memory a native program takes is pinned, and this machine has 112 MB for everything: a 32-bit program's heap starts
 at 256 KiB and doubles, 2 MiB at a time at most (`user/rt/src/heap.rs`), and fsd keeps smaller caches
