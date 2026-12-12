@@ -5,11 +5,18 @@
 //! them, and nothing can route them apart), so a line has several owners: each is told, and the line opens again
 //! when all of them have answered. An owner whose device it wasn't has nothing to do but answer.
 //!
+//! A level-triggered line fires again the moment it opens for as long as some device on it keeps asking: one whose
+//! driver has gone, or never came, or that nothing here drives at all. Its owners would then do nothing but answer.
+//! So a line about to open is first looked at (the controller's request register shows a masked line's level too),
+//! and one found still asking `ASKING_LIMIT` times running is held shut for `HOLD_NS` after each further interrupt:
+//! the devices that share it are served a little late and the rest of the machine runs, until the line is once
+//! found quiet. Nothing here is timed, so a slow machine and an emulated one decide the same way.
+//!
 //! Lines 0 (the timer, `pit.rs`) and 2 (the second controller) are the kernel's.
-use crate::cpu::{inb, outb};
+use crate::cpu::{inb, outb, rdtsc};
 use crate::ipc::Notification;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use dross_abi::Error;
 use spin::Mutex;
 
@@ -25,6 +32,12 @@ const EDGE_ONLY: u16 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 8 | 1 << 13;
 /// Owners one line can have. The machine this is for (`dross/vaio/HARDWARE.md`) has every PCI function on one line
 /// with the ACPI event interrupt: eleven of them.
 const SHARERS: usize = 16;
+/// A line found still asking this many times running, each time after all its owners answered, is held. A busy
+/// device can ask again before its line opens, but not this often without a gap unless its driver is so far behind
+/// that fewer, fuller interrupts serve it better anyway.
+const ASKING_LIMIT: u32 = 1024;
+/// How long a held line stays shut after each interrupt.
+const HOLD_NS: u64 = 1_000_000;
 
 struct Binding {
     id: u32,
@@ -34,36 +47,117 @@ struct Binding {
     pending: bool,
 }
 
-struct State {
-    lines: [[Option<Binding>; SHARERS]; LINES],
-    /// The controllers' mask registers: a set bit keeps a line out.
-    mask: u16,
+struct Line {
+    owners: [Option<Binding>; SHARERS],
+    /// When the line last fired (time stamp counter).
+    fired: u64,
+    /// Times in a row the line was still asking when its owners had all answered.
+    asking: u32,
+    /// The line stays shut until this time, whatever its owners answer; 0 when it isn't held.
+    held: u64,
+    /// The log was told of the hold the line is under, and will be told when it ends.
+    told: bool,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { lines: [const { [const { None }; SHARERS] }; LINES], mask: 0xffff });
+struct State {
+    lines: [Line; LINES],
+    /// The controllers' mask registers: a set bit keeps a line out.
+    mask: u16,
+    /// The level-triggered lines, as the edge/level registers have them. Only these can be held: an edge-triggered
+    /// line fires once for each edge its device makes, however soon after it opens.
+    level: u16,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    lines: [const { Line { owners: [const { None }; SHARERS], fired: 0, asking: 0, held: 0, told: false } }; LINES],
+    mask: 0xffff,
+    level: 0,
+});
+/// The lines with a hold running, for the timer's interrupt to look at without the lock when there are none.
+static HELD: AtomicU16 = AtomicU16::new(0);
+/// Holds begun, to tell the log of them less and less often.
+static HOLDS: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 static UNOWNED: AtomicU64 = AtomicU64::new(0);
 static SPURIOUS: AtomicU64 = AtomicU64::new(0);
 
 impl State {
-    fn write_mask(&self) {
+    /// Writes the mask register of the controller `line` is on.
+    fn write_mask(&self, line: u8) {
         // SAFETY: the controllers' mask registers.
         unsafe {
-            outb(MASTER + 1, self.mask as u8);
-            outb(SLAVE + 1, (self.mask >> 8) as u8);
+            if line < 8 {
+                outb(MASTER + 1, self.mask as u8);
+            } else {
+                outb(SLAVE + 1, (self.mask >> 8) as u8);
+            }
         }
     }
     fn close(&mut self, line: u8) {
         self.mask |= 1 << line;
-        self.write_mask();
+        self.write_mask(line);
     }
-    /// Lets `line` in if it has owners and none of them owes an answer.
+    /// Lets `line` in if it is shut, has owners, none of them owes an answer, and it isn't being held. A line found
+    /// still asking for the `ASKING_LIMIT`th time running, or any time after that, waits out its hold first.
     fn open_if_quiet(&mut self, line: u8) {
-        let owners = &self.lines[line as usize];
-        if owners.iter().flatten().next().is_some() && !owners.iter().flatten().any(|binding| binding.pending) {
-            self.mask &= !(1 << line);
-            self.write_mask();
+        let level = self.level >> line & 1 != 0;
+        let state = &mut self.lines[line as usize];
+        if self.mask >> line & 1 == 0
+            || state.held != 0
+            || state.owners.iter().flatten().next().is_none()
+            || state.owners.iter().flatten().any(|binding| binding.pending)
+        {
+            return;
         }
+        // An edge-triggered line's request is the edge its device made since, which is news; only a level says
+        // that nothing quieted the device.
+        if level && requested(line) {
+            state.asking = state.asking.saturating_add(1);
+            if state.asking == ASKING_LIMIT {
+                let holds = HOLDS.fetch_add(1, Ordering::Relaxed) + 1;
+                state.told = holds.is_power_of_two();
+                if state.told {
+                    crate::println!(
+                        "irq: line {line} still asked after its owners answered, {ASKING_LIMIT} times running (a device nothing quiets); held to one interrupt in {} us ({holds} such so far)",
+                        HOLD_NS / 1000
+                    );
+                }
+            }
+            if state.asking >= ASKING_LIMIT {
+                let until = state.fired + crate::time::ns_to_ticks(HOLD_NS);
+                if until > rdtsc() {
+                    state.held = until;
+                    HELD.fetch_or(1 << line, Ordering::Relaxed);
+                    crate::pit::hold_by(until);
+                    return;
+                }
+            }
+        } else {
+            if state.asking >= ASKING_LIMIT && state.told {
+                crate::println!("irq: line {line} went quiet; no longer held");
+            }
+            state.asking = 0;
+        }
+        self.mask &= !(1 << line);
+        self.write_mask(line);
+    }
+    /// Opens the held lines whose time has come, and has the timer fire for the next.
+    fn release_held(&mut self, now: u64) {
+        let mut next = u64::MAX;
+        for line in 0..LINES as u8 {
+            let held = self.lines[line as usize].held;
+            if held == 0 {
+                continue;
+            }
+            if held > now {
+                next = next.min(held);
+                continue;
+            }
+            self.lines[line as usize].held = 0;
+            HELD.fetch_and(!(1 << line), Ordering::Relaxed);
+            self.open_if_quiet(line);
+        }
+        crate::pit::hold_until(next);
     }
 }
 
@@ -81,17 +175,23 @@ pub fn init() {
     }
     let mut state = STATE.lock();
     state.mask = 0xffff & !(1 << CASCADE);
-    state.write_mask();
+    state.write_mask(0);
+    state.write_mask(8);
+    state.level = level_lines();
+    crate::println!("irq: two 8259s at vectors {:#x}..{:#x}; level-triggered lines {:#06x}", crate::interrupts::IRQ_BASE, crate::interrupts::IRQ_BASE + 15, state.level);
+}
+
+/// The lines that are level-triggered: at boot, those the BIOS routed PCI pins to.
+pub fn level_lines() -> u16 {
     // SAFETY: reading the two edge/level registers.
-    let level = unsafe { inb(ELCR) as u16 | (inb(ELCR + 1) as u16) << 8 };
-    crate::println!("irq: two 8259s at vectors {:#x}..{:#x}; level-triggered lines {level:#06x}", crate::interrupts::IRQ_BASE, crate::interrupts::IRQ_BASE + 15);
+    unsafe { inb(ELCR) as u16 | (inb(ELCR + 1) as u16) << 8 }
 }
 
 /// Lets the timer's line in, once `pit::init` has left it quiet.
 pub fn enable_timer() {
     let mut state = STATE.lock();
     state.mask &= !(1 << TIMER);
-    state.write_mask();
+    state.write_mask(TIMER);
 }
 
 /// The controller's in-service register: which of its lines the CPU has taken and not yet finished.
@@ -100,6 +200,18 @@ fn in_service(port: u16) -> u8 {
     unsafe {
         outb(port, 0x0b);
         inb(port)
+    }
+}
+
+/// Whether `line` is asking now, by its controller's request register. For a level-triggered line that is the
+/// line's level, masked or not; the register is selected each time, since firmware that runs behind the kernel's
+/// back reads these registers too.
+fn requested(line: u8) -> bool {
+    let (port, bit) = if line < 8 { (MASTER, line) } else { (SLAVE, line - 8) };
+    // SAFETY: OCW3 selects the register the next read of the command port gives; reading changes nothing.
+    unsafe {
+        outb(port, 0x0a);
+        inb(port) >> bit & 1 != 0
     }
 }
 
@@ -155,23 +267,23 @@ impl Interrupt {
         let mut state = STATE.lock();
         if flags & GIVEN != 0 {
             let level = flags & LEVEL != 0;
-            // SAFETY: the two edge/level registers.
-            let now = unsafe { inb(ELCR) as u16 | (inb(ELCR + 1) as u16) << 8 };
+            let now = level_lines();
             if (now >> line & 1 != 0) != level {
                 // The clock, the keyboard and the coprocessor are edges by their wiring; a line others already
                 // own keeps the trigger they bound it with.
-                if level && EDGE_ONLY & 1 << line != 0 || state.lines[line as usize].iter().flatten().next().is_some() {
+                if level && EDGE_ONLY & 1 << line != 0 || state.lines[line as usize].owners.iter().flatten().next().is_some() {
                     return Err(Error::InvalidArgs);
                 }
                 let next = if level { now | 1 << line } else { now & !(1 << line) };
-                // SAFETY: as above; the line is masked, having no owner.
+                // SAFETY: the two edge/level registers; the line is masked, having no owner.
                 unsafe {
                     outb(ELCR, next as u8);
                     outb(ELCR + 1, (next >> 8) as u8);
                 }
+                state.level = next;
             }
         }
-        let slot = state.lines[line as usize].iter_mut().find(|slot| slot.is_none()).ok_or(Error::Busy)?;
+        let slot = state.lines[line as usize].owners.iter_mut().find(|slot| slot.is_none()).ok_or(Error::Busy)?;
         *slot = Some(Binding { id, notification, bits, pending: false });
         state.open_if_quiet(line);
         Ok(Self { msi_address: 0, msi_data: 0, line, id })
@@ -179,7 +291,7 @@ impl Interrupt {
     /// The owner has quieted its device, or found the interrupt wasn't its device's.
     pub fn ack(&self) {
         let mut state = STATE.lock();
-        if let Some(binding) = state.lines[self.line as usize].iter_mut().flatten().find(|binding| binding.id == self.id) {
+        if let Some(binding) = state.lines[self.line as usize].owners.iter_mut().flatten().find(|binding| binding.id == self.id) {
             binding.pending = false;
         }
         state.open_if_quiet(self.line);
@@ -188,14 +300,14 @@ impl Interrupt {
 impl Drop for Interrupt {
     fn drop(&mut self) {
         let mut state = STATE.lock();
-        for slot in state.lines[self.line as usize].iter_mut() {
+        for slot in state.lines[self.line as usize].owners.iter_mut() {
             if slot.as_ref().is_some_and(|binding| binding.id == self.id) {
                 *slot = None;
             }
         }
         // With no owner left nobody would quiet the device: the line stays shut. Otherwise the others' answers
         // decide, without the one this owner will never give.
-        if state.lines[self.line as usize].iter().flatten().next().is_none() {
+        if state.lines[self.line as usize].owners.iter().flatten().next().is_none() {
             state.close(self.line);
         } else {
             state.open_if_quiet(self.line);
@@ -216,6 +328,9 @@ pub fn dispatch(line: u8) {
     }
     if line == TIMER {
         end_of_interrupt(TIMER);
+        if HELD.load(Ordering::Relaxed) != 0 {
+            STATE.lock().release_held(rdtsc());
+        }
         if crate::pit::fired() {
             crate::sched::timer_interrupt();
         }
@@ -231,7 +346,8 @@ pub fn dispatch(line: u8) {
         let mut state = STATE.lock();
         state.close(line);
         end_of_interrupt(line);
-        for (slot, owner) in state.lines[line as usize].iter_mut().zip(owners.iter_mut()) {
+        state.lines[line as usize].fired = rdtsc();
+        for (slot, owner) in state.lines[line as usize].owners.iter_mut().zip(owners.iter_mut()) {
             if let Some(binding) = slot {
                 binding.pending = true;
                 *owner = Some((binding.notification.clone(), binding.bits));

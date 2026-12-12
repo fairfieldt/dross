@@ -17,6 +17,13 @@ pub mod assign;
 pub mod enumeration;
 pub mod function;
 pub mod interrupts;
+/// A PC's BIOS-configured PCI, reached through I/O ports.
+#[cfg(all(feature = "native", any(target_arch = "x86", target_arch = "x86_64")))]
+pub mod pc;
+/// What that host decides, apart from its ports and system calls (pc.rs).
+#[path = "pc/rules.rs"]
+#[allow(dead_code)]
+pub(crate) mod pc_rules;
 pub mod port;
 pub mod power;
 

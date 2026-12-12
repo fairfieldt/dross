@@ -563,8 +563,9 @@ fn class_name(class: u32) -> &'static str {
 
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
-    // A device-tree board's host, as its kernel describes it (kernel/src/platform/rv64/devices.rs).
-    if matches!(b.value("platform"), Some("fu740-pcie" | "pci-ecam")) {
+    // A host with no IOMMU, as its kernel describes it: a device-tree board (kernel/src/platform/rv64/devices.rs) or a
+    // PC with configuration ports and wired interrupts (kernel/src/platform/pc).
+    if matches!(b.value("platform"), Some("fu740-pcie" | "pci-ecam" | "pc")) {
         return board::main(b);
     }
     let ecam_res = b.handle("resource/ecam").expect("ecam");
