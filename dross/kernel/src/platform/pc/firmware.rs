@@ -111,7 +111,16 @@ impl Acpi {
             Names(&acpi.tables)
         );
         acpi.power();
+        acpi.sci();
         Some(acpi)
+    }
+
+    /// The FADT's event interrupt (SCI_INT), on its line as ACPI has it: shared and level-triggered.
+    fn sci(&self) {
+        let Some(f) = self.table(b"FACP").and_then(|t| Fadt::parse(&t).ok()) else { return };
+        if let Ok(line) = u8::try_from(f.sci_irq) {
+            crate::irq::acpi_sci(line);
+        }
     }
 
     /// Every table found, with its physical address.

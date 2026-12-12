@@ -202,6 +202,30 @@ pub fn level_lines() -> u16 {
     unsafe { inb(ELCR) as u16 | (inb(ELCR + 1) as u16) << 8 }
 }
 
+/// ACPI's event interrupt (the SCI) is a shared, level-triggered one on the 8259s, whatever its line was (ACPI 5.2.9,
+/// SCI_INT): its line is made level-triggered at boot, as Linux does where the BIOS left it an edge
+/// (`acpi_pic_sci_set_trigger`). The C1MSX's BIOS has line 9 level already; QEMU's leaves it an edge until acpid binds
+/// it. Done before init starts, so the lines init passes on (`irq-level-lines`) have it: PCI functions acpid routes to
+/// the SCI's line (`%link`) find it a PCI line, as pcid requires.
+pub fn acpi_sci(line: u8) {
+    if line as usize >= LINES || EDGE_ONLY & 1 << line != 0 || line == CASCADE {
+        return;
+    }
+    let mut state = STATE.lock();
+    let was = level_lines();
+    if was >> line & 1 != 0 || state.lines[line as usize].owners.iter().flatten().next().is_some() {
+        return;
+    }
+    let next = was | 1 << line;
+    // SAFETY: the two edge/level registers; the line is masked, having no owner.
+    unsafe {
+        outb(ELCR, next as u8);
+        outb(ELCR + 1, (next >> 8) as u8);
+    }
+    state.level = next;
+    crate::println!("irq: line {line}, ACPI's event interrupt, made level-triggered as ACPI has it; level-triggered lines now {next:#06x}");
+}
+
 /// Lets the timer's line in, once `pit::init` has left it quiet.
 pub fn enable_timer() {
     let mut state = STATE.lock();
