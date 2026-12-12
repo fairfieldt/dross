@@ -857,6 +857,18 @@ class VaioDross(unittest.TestCase):
             removals = [c for c in self.command.call_args_list if 'rm -f' in c.args[1]]
             self.assertEqual(len(removals), 1)
 
+    def test_a_reading_across_the_restart_with_the_trials_report_is_not_the_previous_images(self):
+        # boot-update restarted the machine quickly: a reading taken across it came from the next start, its report
+        # and result still the trial's. Only that start's own report, once written, ends the wait.
+        self.installed()
+        before = state(500, slots('boot', BOOT, OLD, f'{BOOT}-2'))
+        starting = state(150, slots('trial', BOOT, OLD, f'{BOOT}-2'), 'a trial start; confirming when init reports booted OK')
+        stale = state(30, slots('trial', BOOT, OLD, f'{BOOT}-2'), 'trial not confirmed: init never reported booted OK')
+        reverted = state(41, slots('previous', OLD, None), 'trial failed: stage 1 went back to the previous image')
+        with self.assertRaises(SystemExit) as raised:
+            self.run_vaio([before, None, starting, stale, stale, reverted, reverted])
+        self.assertIn('did not boot OK: the VAIO is back on its previous image', str(raised.exception))
+
     def test_to_xp_marks_the_slots_then_restarts_and_waits_for_xp(self):
         commands = []
 
@@ -872,6 +884,27 @@ class VaioDross(unittest.TestCase):
         self.assertIn('echo xp > /disk/.dross-boot/update/other-once', commands[0])
         self.assertTrue(commands[0].endswith('initctl restart boot-update'))
         self.assertEqual(ssh.call_args.args[0][-1], 'reboot')
+
+    def test_to_xp_ends_a_running_session_with_its_one_restart(self):
+        self.installed()
+        before = state(500, slots('boot', BOOT, OLD, f'{BOOT}-2'))
+        confirmed = state(80, slots('trial', BOOT, OLD), f'confirmed: ... (sha256 {BOOT})')
+        self.run_vaio([before, None, confirmed])
+        out = Path(platform.active_session('vaio')['out'])
+
+        def command(name, line, timeout=60):
+            return (0, 'other once: the next start is the other system\'s (request 3)\n' if line.startswith('cat') else '')
+        with mock.patch.object(platform, 'say'), mock.patch.object(platform.time, 'sleep'), \
+                mock.patch.object(platform, 'vaio_state', return_value=state(100, slots())), \
+                mock.patch.object(platform, 'dross_command', side_effect=command), \
+                mock.patch.object(platform, 'xp_telnet_answers', side_effect=[False, True]), \
+                mock.patch.object(platform.subprocess, 'run') as ssh:
+            platform.vaio_to_xp('vaio')
+        # One restart, and the session is over, recorded as gone to XP.
+        self.assertEqual([c.args[0][-1] for c in ssh.call_args_list], ['reboot'])
+        self.assertIsNone(platform.active_session('vaio'))
+        result = json.loads((out/'result.json').read_text())
+        self.assertEqual((result['phase'], result['went_to']), ('finished', 'xp'))
 
     def test_to_xp_refuses_during_an_unconfirmed_trial(self):
         with mock.patch.object(platform, 'vaio_state', return_value=state(100, slots('trial', BOOT, OLD, f'{BOOT}-2'))), \
@@ -1000,10 +1033,10 @@ class VaioDiskPrograms(unittest.TestCase):
         self.assertEqual((self.disk/f'oscar/images/{third}/boot-images').read_text(), 'z'*64 + '\n')
         self.assertEqual((self.disk/f'oscar/images/{third}/programs').read_bytes(),
                          f'oscar-notepad {digest(b"notepad 3")}\noscar-six {digest(b"six")}\n'.encode())
-        # The user's files stay. Both images kept list their programs: the first data.img's copies of them go, the rest
-        # of that folder stays.
+        # The user's files stay, and so does the first data.img's program folder: nothing was short of room.
         self.assertEqual((self.disk/'home/letter.txt').read_text(), 'the user\'s')
-        self.assertEqual(sorted(file.name for file in (self.disk/'oscar/bin/3').iterdir()), ['oscar-other'])
+        self.assertEqual(sorted(file.name for file in (self.disk/'oscar/bin/3').iterdir()),
+                         ['oscar-notepad', 'oscar-notepad.source', 'oscar-other'])
 
     def test_the_first_install_keeps_a_new_data_disks_programs_for_going_back(self):
         # A data.img fresh from the build (vaio/xp.py resident's first time) holds its image's programs, listed as used
@@ -1034,8 +1067,8 @@ class VaioDiskPrograms(unittest.TestCase):
                 stack.enter_context(patch)
             image, path = self.tar({'oscar-notepad': b'notepad 1'})
             platform.ship_disk_programs('vaio', path, 'x'*64)
-            # x's previous image, w, came before the lists: it runs bin/3's copies.
-            platform.prune_disk_programs('vaio', {'x'*64, 'w'*64})
+            # x's previous image, w, came before the lists: it runs bin/3's copies, short of room or not.
+            platform.prune_disk_programs('vaio', {'x'*64, 'w'*64}, older=True)
         self.assertEqual((self.disk/'oscar/bin/3/oscar-notepad').read_bytes(), b'from the first data.img')
 
     def test_without_room_the_previous_images_programs_go_first(self):
@@ -1052,6 +1085,23 @@ class VaioDiskPrograms(unittest.TestCase):
             third, path = self.tar({'oscar-notepad': b'o'*(4 << 20)})
             platform.ship_disk_programs('vaio', path, 'z'*64, room=2 << 20, running='y'*64)
         self.assertEqual({d.name for d in (self.disk/'oscar/images').iterdir()}, {second, third})
+        self.assertTrue((self.disk/'oscar/bin/3/oscar-notepad').exists())
+
+    def test_still_short_of_room_the_first_data_disks_copies_go_next(self):
+        (self.disk/'oscar/bin/3/oscar-notepad').write_bytes(b'f'*(4 << 20))
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for patch in self.patched():
+                stack.enter_context(patch)
+            first, path = self.tar({'oscar-notepad': b'n'*(4 << 20)})
+            platform.ship_disk_programs('vaio', path, 'x'*64)
+            # x runs and has no previous image; the next needs 4 MiB of programs and a 2 MiB boot.bin, and only the
+            # first data.img's 4 MiB copy of its notepad can make room.
+            self.leave((platform.VAIO_DISK_SPARE + (2 << 20)) >> 10)
+            second, path = self.tar({'oscar-notepad': b'm'*(4 << 20)})
+            platform.ship_disk_programs('vaio', path, 'y'*64, room=2 << 20, running='x'*64)
+        self.assertEqual({d.name for d in (self.disk/'oscar/images').iterdir()}, {first, second})
+        self.assertEqual(sorted(file.name for file in (self.disk/'oscar/bin/3').iterdir()), ['oscar-other'])
 
     def test_without_room_even_so_nothing_is_sent(self):
         import contextlib

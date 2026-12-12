@@ -783,8 +783,9 @@ def ship_disk_programs(name, path, boot_sha256, room=0, running=None):
     boot images that use that list. Only VAIO_DISK_STORE and VAIO_DISK_IMAGES are written; the user's files aren't.
     ROOM is what else the install will write there (the staged boot.bin). Where the disk lacks room for the two and
     VAIO_DISK_SPARE, only the programs of RUNNING (the running image's boot.bin SHA-256) are kept from then on: the
-    install takes the previous image out of the slots anyway. Without room even so, nothing is sent. Returns the image's
-    id for its programs."""
+    install takes the previous image out of the slots anyway; then, if still short and RUNNING has its own list, the
+    copies of its programs in VAIO_DISK_OLD go. Without room even so, nothing is sent. Returns the image's id for its
+    programs."""
     image, store, listing = read_disk_programs(path)
     disk = vaio_staging()
     root, lists = f'{disk}/{VAIO_DISK_STORE}', f'{disk}/{VAIO_DISK_IMAGES}/{image}'
@@ -794,10 +795,14 @@ def ship_disk_programs(name, path, boot_sha256, room=0, running=None):
         return missing, sum(len(store[sha]) for sha in missing) + room + VAIO_DISK_SPARE
     have, free = disk_room(name, root)
     missing, need = needed(have)
-    if free < need and running:
-        say(f'{name}: the data disk has {free >> 20} MiB free and this install needs {need >> 20} MiB; first removing '
-            'the disk programs of every image but the running one (the install takes the previous one out of the slots)')
-        prune_disk_programs(name, {running})
+    for older in (False, True):
+        if free >= need or not running:
+            break
+        say(f'{name}: the data disk has {free >> 20} MiB free and this install needs {need >> 20} MiB; removing '
+            + ('the copies of the running image\'s programs from before the lists' if older else
+               'the disk programs of every image but the running one (the install takes the previous one out of the '
+               'slots)'))
+        prune_disk_programs(name, {running}, older=older)
         have, free = disk_room(name, root)
         missing, need = needed(have)
     if free < need:
@@ -810,18 +815,20 @@ def ship_disk_programs(name, path, boot_sha256, room=0, running=None):
     started, sent = time.monotonic(), 0
     for sha in missing:
         data = store[sha]
-        # Checked as it arrives, by what Dross received: reading 55 MB of files back through unixd takes the 112 MB
-        # machine's memory (fsd pages them in for the reader and keeps them), which a 2026-12-12 QEMU run ran out of.
+        # SSH's own checks cover the bytes on the way, and cat's status their writing; the size is checked without
+        # reading the file back. Reading 55 MB of programs back through unixd (sha256sum) takes the 112 MB machine's
+        # memory: fsd pages them in for the reader and keeps them, and a 2026-12-12 QEMU run ran out. Hashing them as
+        # they arrive (tee into sha256sum) went at a few KB/s, as tee writes 1 KiB at a time.
         try:
-            copy = subprocess.run(dross_ssh(name, f'tee {root}/{sha}.part | sha256sum'), input=data, capture_output=True,
-                                  timeout=max(600, len(data) // 50000))
+            copy = subprocess.run(dross_ssh(name, f'cat > {root}/{sha}.part && ls -ln {root}/{sha}.part'), input=data,
+                                  capture_output=True, timeout=max(600, len(data) // 50000))
         except subprocess.TimeoutExpired:
             raise SystemExit(f'{name}: sending a disk program ({sha[:12]}) took too long; nothing else was changed')
-        received = copy.stdout.decode(errors='replace').split()
-        if copy.returncode != 0 or received[:1] != [sha]:
-            raise SystemExit(f'{name}: a disk program ({sha[:12]}) arrived damaged or not at all ({copy.returncode}, '
-                             f'{" ".join(received)[:80]!r}, {copy.stderr.decode(errors="replace").strip()!r}); the '
-                             'image\'s list was not written')
+        listed = copy.stdout.decode(errors='replace').split()
+        if copy.returncode != 0 or len(listed) < 5 or listed[4] != str(len(data)):
+            raise SystemExit(f'{name}: a disk program ({sha[:12]}, {len(data)} bytes) arrived damaged or not at all '
+                             f'({copy.returncode}, {" ".join(listed)[:120]!r}, '
+                             f'{copy.stderr.decode(errors="replace").strip()!r}); the image\'s list was not written')
         sent += len(data)
     if missing:
         command = f'cd {root} && ' + ' && '.join(f'mv {sha}.part {sha}' for sha in missing)
@@ -848,11 +855,12 @@ def ship_disk_programs(name, path, boot_sha256, room=0, running=None):
     return image
 
 
-def prune_disk_programs(name, keep):
+def prune_disk_programs(name, keep, older=False):
     """Removes the disk programs of images the slots no longer hold: every list in VAIO_DISK_IMAGES whose boot-images
     names none of KEEP (boot.bin SHA-256s: the boot and previous images), then every file in the store no list kept
-    names, and parts a broken send left. Once every image of KEEP has a list, the copies of their programs in
-    VAIO_DISK_OLD go too: only an image from before the lists ran those. Nothing else is touched."""
+    names, and parts a broken send left. With OLDER (an install short of room), and only once every image of KEEP has
+    a list, also the copies of their programs in VAIO_DISK_OLD (and their records): those images run such a copy only
+    where tools/ship.py put one there after they were built. Nothing else is touched."""
     disk = vaio_staging()
     images, root, old = f'{disk}/{VAIO_DISK_IMAGES}', f'{disk}/{VAIO_DISK_STORE}', f'{disk}/{VAIO_DISK_OLD}'
     answer = dross_command(name, f'cd {images} 2>/dev/null && for d in *; do [ -d "$d" ] || continue; echo "image $d";'
@@ -862,7 +870,7 @@ def prune_disk_programs(name, keep):
         say(f'{name}: could not read the disk programs to tidy them; left as they are')
         return
     table, _, rest = answer[1].partition('--\n')
-    stored, _, older = rest.partition('--\n')
+    stored, _, copies = rest.partition('--\n')
     lists, current = {}, None
     for line in table.splitlines():
         word, _, rest = line.partition(' ')
@@ -887,8 +895,8 @@ def prune_disk_programs(name, keep):
     # Every image kept brings its own programs: the copies from before the lists serve none of them.
     listed = set().union(*(lists[image]['boot'] for image in kept))
     names = set().union(*(lists[image]['names'] for image in kept))
-    retired = sorted(file for file in older.split() if keep <= listed and (file in names or file.removesuffix('.source')
-                                                                           in names))
+    retired = sorted(file for file in copies.split() if older and keep <= listed
+                     and (file in names or file.removesuffix('.source') in names))
     if gone or stale or retired:
         command = ' && '.join([*(f'rm -r {images}/{image}' for image in gone), *(f'rm {root}/{file}' for file in stale),
                                *(f'rm {old}/{file}' for file in retired), 'sync'])
@@ -1080,18 +1088,19 @@ def install_vaio_dross(name, built, dry=False):
         f'{time.monotonic() - started:.0f} s; the next start tries it once. Start it with: cargo xtask run {name}')
 
 
-def vaio_new_start(name, before, limit, message, every=5, since=None):
+def vaio_new_start(name, before, limit, message, every=5, since=None, stale=None):
     """Waits for Dross to answer from a new start, with boot-update's report written: SSH gone and back, or an uptime
     smaller than BEFORE's or than the seconds since SINCE (time.monotonic() before the restart was asked for, or this
-    call; the session BEFORE was read from has been up longer than that, and a start after it less). Returns that state
-    and the seconds it took; SystemExit with MESSAGE after LIMIT seconds, or if XP answers instead."""
+    call; the session BEFORE was read from has been up longer than that, and a start after it less). A report equal to
+    STALE (the last start's, where nothing removed it) is not this start's yet. Returns that state and the seconds it
+    took; SystemExit with MESSAGE after LIMIT seconds, or if XP answers instead."""
     started, gone = time.monotonic(), False
     since = started if since is None else since
     while True:
         time.sleep(every)
         state = vaio_state(name)
         gone = gone or state is None
-        if state is not None and state['slots'] is not None and (
+        if state is not None and state['slots'] is not None and (stale is None or state['slots'] != stale) and (
                 gone or state['uptime'] < before['uptime'] or state['uptime'] < time.monotonic()-since):
             return state, time.monotonic()-started
         if state is None and xp_telnet_answers(timeout=1):
@@ -1165,8 +1174,10 @@ def run_vaio_dross(name, built, seconds):
             break
         time.sleep(5)
         now = vaio_state(name)
-        if now is None:
-            # Going down unconfirmed: boot-update's restart after a trial that never booted OK, or the watchdog's.
+        if now is None or now['uptime'] < state['uptime']:
+            # Going down unconfirmed: boot-update's restart after a trial that never booted OK, or the watchdog's. A
+            # reading taken across the restart can come from the next start before its boot-update has rewritten the
+            # report and result, still the trial's: STATE stays the trial's own last reading.
             gone = True
             break
         state = now
@@ -1200,9 +1211,11 @@ def run_vaio_dross(name, built, seconds):
 def vaio_restart_by_watchdog(name, out, before):
     """Waits for the machine to start again by itself after a trial that never booted OK (boot-update's restart, or the
     watchdog GRUB armed for the trial) and Dross to answer. The restart may already be over: the new start is the one
-    up for less than BEFORE (the trial's last reading), and its report isn't removed first."""
+    up for less than BEFORE (the trial's last reading), and its report isn't removed first (one removed after "not
+    confirmed" could be the next start's, written as it started); until that start's boot-update rewrites it, it is
+    still the trial's, which isn't taken."""
     return vaio_new_start(name, before, VAIO_TRIAL_LIMIT, 'the trial never booted OK and the machine has not come back '
-                          f'on the previous image (logs: {out}).', every=10)
+                          f'on the previous image (logs: {out}).', every=10, stale=before['slots'])
 
 
 def stop_vaio_dross(name, session):
@@ -1236,8 +1249,10 @@ def stop_vaio_dross(name, session):
 def vaio_to_xp(name):
     """Restarts the VAIO from its Dross into Windows XP once, for a kit (vaio/xp.py boot) or anything else XP does:
     boot-update marks the slots for it (boot-slots' other_once), GRUB's next start is XP's entry, and every start
-    after that GRUB's default again (`xp.py restart` from XP, or a kit's run, comes back). Returns once XP answers."""
-    if active_session(name):
+    after that GRUB's default again (`xp.py restart` from XP, or a kit's run, comes back). Returns once XP answers.
+    A session `run` started on the resident Dross ends with that restart, recorded as gone to XP: no `stop` first."""
+    session = active_session(name)
+    if session and session.get('run') != 'vaio-dross':
         raise SystemExit(f'{name} is running a session; cargo xtask stop {name} first')
     state = vaio_state(name)
     if state is None:
@@ -1263,13 +1278,17 @@ def vaio_to_xp(name):
         result = answer[1].strip() if answer else ''
     if not result.startswith('other once'):
         raise SystemExit(f'{name}: boot-update: {result}')
-    say(f'{name}: boot-update: {result}; restarting')
+    say(f'{name}: boot-update: {result}; restarting' + (' (this ends the running session)' if session else ''))
     # Timed from the reboot sent: its SSH session may not end before the machine is off.
     started = time.monotonic()
     try:
         subprocess.run(dross_ssh(name, 'reboot'), stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     except subprocess.TimeoutExpired:
         pass
+    if session:
+        save(Path(session['out'])/'result.json', {'phase': 'finished', 'reboot_sent': True, 'ended_by': 'to XP once',
+                                                  'went_to': 'xp', 'boot_update': result, 'finished_utc': stamp()})
+        (STATE/name/'session.json').unlink(missing_ok=True)
     while not xp_telnet_answers():
         if time.monotonic()-started > VAIO_BACK_LIMIT:
             raise SystemExit(f'{name}: XP does not answer {VAIO_BACK_LIMIT // 60} minutes after the restart. '

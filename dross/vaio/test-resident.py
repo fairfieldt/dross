@@ -28,7 +28,8 @@ vaio.toml's storage, boot slots, watchdog, boot-update's restart route to powerd
 and unix-nic on the e1000 where the machine has its USB adapter; this tree's kernel, filedisk, boot-update,
 ali-watchdog, unix-nic and launcher, the rest BASE's. Each has its disk programs (`cargo xtask install` puts them on the
 data disk beside its boot.bin): BASE's, with oscar-notepad changed in B, C and D, so the launcher's line for it says
-whose copy ran. C and D never boot OK: a check that fails comes before init's booted-OK
+whose copy ran. The data disk starts as BASE's data.img, its programs in /oscar/bin/VERSION, with a user's file added
+(USER_FILE); both must be as they were after the installs. C and D never boot OK: a check that fails comes before init's booted-OK
 word. D also lacks boot-update's restart route, as a trial that hangs would: only the watchdog ends it.
 
 The flow goes through tools/platform.py's own install, run and stop (its address and ports pointed at QEMU's): A boots
@@ -93,6 +94,8 @@ NEVER_OK = 'check /bin/busybox 0 false'
 # which image's copy the launcher runs.
 MARKED, MARKED_APP = 'oscar-notepad', 'notepad'
 BOOTED_WORD = 'send trialbooted ok'
+# A user's file, put in BASE's data.img before the machine first starts, as the VAIO's own data disk has them.
+USER_FILE, USER_TEXT = 'home/resident-proof.txt', 'the user\'s, from before any install\n'
 SECTOR = 512
 C_MIB, D_MIB = 64, 640
 CLUSTER = 4096
@@ -380,7 +383,14 @@ def make_disk(directory, base):
     ext_start = first + c_sectors
     p5 = ext_start + first
     total = p5 + d_sectors + first
-    data = (Path(base) / 'data.img').read_bytes()
+    # BASE's data.img with a user's file in /home, beside its own /oscar/bin/VERSION programs.
+    start = directory / 'data-start.img'
+    shutil.copyfile(Path(base) / 'data.img', start)
+    (directory / 'user-file').write_text(USER_TEXT)
+    (directory / 'debugfs-user').write_text(f'cd /{Path(USER_FILE).parent}\nwrite {directory / "user-file"} '
+                                            f'{Path(USER_FILE).name}\n')
+    subprocess.run(['/sbin/debugfs', '-w', '-f', directory / 'debugfs-user', start], check=True, capture_output=True)
+    data = start.read_bytes()
     with gzip.open(directory / 'boot.img.gz') as packed:
         slots = packed.read()
     c, d = directory / 'c.ntfs', directory / 'd.ntfs'
@@ -661,7 +671,10 @@ def run_there(directory, base):
         lists, _, rest = (answer[1] if answer else '----').partition('--')
         store, _, older = rest.partition('--')
         return set(lists.split()), set(store.split()), set(older.split())
-    USER_FILE, USER_TEXT = '/disk/home/resident-proof.txt', 'the user\'s, from before any install'
+
+    def user_file_there():
+        answer = plat.dross_command('vaio', f'cat /disk/{USER_FILE}')
+        return answer and answer[1] == USER_TEXT, repr(answer)
     try:
         log(f'QEMU started (pid {machine.process.pid}); SSH forwarded from 127.0.0.1:{port}')
         deadline = time.monotonic() + 900
@@ -671,7 +684,10 @@ def run_there(directory, base):
             state, slots = slots_now()
         step('A boots from the boot slot', slots and slots['slot'] == 'boot' and slots['boot'][1] == sha['A'],
              f'{slots} {state and state["result"]}')
-        plat.dross_command('vaio', f'echo "{USER_TEXT}" > {USER_FILE} && sync')
+        lists, store, first_copies = disk_programs_there()
+        step("A's data disk: the first data.img's programs in its program folder, a user's file, no store yet",
+             MARKED in first_copies and f'{MARKED}.source' in first_copies and not lists and not store
+             and user_file_there()[0], f'{sorted(first_copies)}; {user_file_there()[1]}')
         line = started_app()
         step("A, its programs' list not on this disk yet: the launcher runs bin/VERSION's copy",
              f'started {MARKED} from disk (' in line and 'store/' not in line, line)
@@ -684,9 +700,10 @@ def run_there(directory, base):
              and slots['boot'][1] == sha['B'] and slots['previous'][1] == sha['A'],
              f'{time.monotonic() - t:.0f} s; {state["result"]}; {slots}')
         lists, store, older = disk_programs_there()
-        step("install B put B's disk programs on the data disk; A's (the first data.img's) stay for going back to A",
-             lists == {programs['B'][0]} and store == set(programs['B'][1]) and MARKED in older,
+        step("install B filled the store with B's disk programs, left the first data.img's program folder as it was",
+             lists == {programs['B'][0]} and store == set(programs['B'][1]) and older == first_copies,
              f'lists {sorted(lists)}; {len(store)} files in the store; {len(older)} in {plat.VAIO_DISK_OLD}')
+        step("install B left the user's file as it was", *user_file_there())
 
         t = time.monotonic()
         plat.run_vaio_dross('vaio', images['B'], 600)
@@ -712,10 +729,11 @@ def run_there(directory, base):
         step('install C as a trial over SSH', slots['trial'] and slots['trial'].startswith(sha['C'])
              and slots['previous'][1] == sha['B'], f'{time.monotonic() - t:.0f} s; {state["result"]}')
         lists, store, older = disk_programs_there()
-        step("install C sent C's changed program only and kept B's programs; A's went with A",
+        step("install C sent C's changed program only and kept B's programs; the first data.img's folder is as it was "
+             "(there was room)",
              lists == {programs['B'][0], programs['C'][0]} and store == set(programs['B'][1]) | set(programs['C'][1])
-             and MARKED not in older and f'{MARKED}.source' not in older,
-             f'lists {sorted(lists)}; {len(store)} files; {sorted(older)} in {plat.VAIO_DISK_OLD}')
+             and older == first_copies,
+             f'lists {sorted(lists)}; {len(store)} files; {len(older)} in {plat.VAIO_DISK_OLD}')
 
         def failing_trial(image, how, restarted):
             t, resets, mark = time.monotonic(), machine.watchdog_resets, serial.stat().st_size
@@ -758,9 +776,10 @@ def run_there(directory, base):
              lists == {programs['B'][0], programs['D'][0]} and store == set(programs['B'][1]) | set(programs['D'][1]),
              f'lists {sorted(lists)}; {len(store)} files')
         state = failing_trial('D', "the watchdog's reset", False)
-        answer = plat.dross_command('vaio', f'cat {USER_FILE}')
-        step("the user's file from before the installs is as it was", answer and answer[1].strip() == USER_TEXT,
-             repr(answer))
+        lists, store, older = disk_programs_there()
+        step("after the installs, the first data.img's program folder and the user's file are as they were",
+             older == first_copies and user_file_there()[0],
+             f'{len(older)} in {plat.VAIO_DISK_OLD}; {user_file_there()[1]}')
 
         # XP's entry, once: its loader isn't on this disk, so GRUB's error naming it is the sign it was chosen.
         t, mark = time.monotonic(), serial.stat().st_size
