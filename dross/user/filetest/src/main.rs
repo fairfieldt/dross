@@ -1,6 +1,8 @@
 //! Checks fsd's directory and file capabilities from a native program with nothing else: what a directory reaches, what
 //! it can't, and that files keep what is written. `%phase=write` makes changes; `%phase=verify`, on the next boot, checks
-//! they lasted. linux/rwfs/native-files-test.py sets up the disk: /docs is what this program is given.
+//! they lasted. linux/rwfs/native-files-test.py sets up the disk: /docs is what this program is given, as `files` or
+//! through a broker's `files-view`. Where no disk outlasts a boot (i586/test-native.py), the two phases run in one
+//! boot with a restart of fsd between them, each through a view of its own.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -9,7 +11,6 @@ use dross_rt::{
     Handle,
     bootstrap::Bootstrap,
     deadline::{Deadline, Duration},
-    owned::OwnedHandle,
     println,
     protocol::filesystem::{Directory, FileError, open_flags::{CREATE, EXCLUSIVE, READ, TRUNCATE, WRITE}},
     sys,
@@ -298,9 +299,7 @@ fn hotplug(docs: &mut Directory) -> i32 {
 fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("bootstrap");
     let _ = sys::close(bootstrap);
-    let files = b.handle("files").expect("files capability");
-    // SAFETY: the bootstrap gave this one handle to this program.
-    let mut docs = Directory::new(unsafe { OwnedHandle::from_raw(files) }).expect("directory");
+    let mut docs = Directory::from_bootstrap(&b, "files").expect("files capability");
     if b.value("phase") == Some("hotplug") {
         return hotplug(&mut docs);
     }
