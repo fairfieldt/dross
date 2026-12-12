@@ -14,3 +14,21 @@ miniz_oxide = { version = "0.8.9" }
 # The manifest pins the inflated disk by SHA-256.
 sha2 = "0.10"
 
+
+[features]
+# The service and its test relay: everything that makes a system call (src/lower.rs, src/main.rs, src/bin/).
+native = ["dross-rt/runtime"]
+
+[[bin]]
+name = "filedisk"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "filedisk-export"
+path = "src/bin/filedisk-export.rs"
+required-features = ["native"]
+test = false
+bench = false

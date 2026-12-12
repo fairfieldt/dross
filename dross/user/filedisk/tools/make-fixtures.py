@@ -202,17 +202,20 @@ class Ntfs3g:
         ni = self.inode(path)
         na = self.lib.ntfs_attr_open(ni, 0x80, self.unnamed, 0)
         assert na, path
-        step = step or len(data)
-        for at in range(0, len(data), step):
-            piece = data[at:at + step]
-            if solid and self.lib.ntfs_attr_truncate_solid(na, offset + at + len(piece)):
-                raise OSError(ctypes.get_errno(), f'allocate {path}')
-            if self.lib.ntfs_attr_pwrite(na, offset + at, len(piece), piece) != len(piece):
-                raise OSError(ctypes.get_errno(), f'write {path}')
-        if size is not None and self.lib.ntfs_attr_truncate(na, size):
-            raise OSError(ctypes.get_errno(), f'truncate {path}')
-        self.lib.ntfs_attr_close(na)
-        self.lib.ntfs_inode_close(ni)
+        try:
+            step = step or max(len(data), 1)
+            for at in range(0, len(data), step):
+                piece = data[at:at + step]
+                if solid and self.lib.ntfs_attr_truncate_solid(na, offset + at + len(piece)):
+                    raise OSError(ctypes.get_errno(), f'allocate {path}')
+                if self.lib.ntfs_attr_pwrite(na, offset + at, len(piece), piece) != len(piece):
+                    raise OSError(ctypes.get_errno(), f'write {path}')
+            if size is not None and self.lib.ntfs_attr_truncate(na, size):
+                raise OSError(ctypes.get_errno(), f'truncate {path}')
+        finally:
+            # Closed whatever happened, so a failed write leaves a file that can be deleted.
+            self.lib.ntfs_attr_close(na)
+            self.lib.ntfs_inode_close(ni)
 
     def delete(self, path):
         parent, name = path.rsplit('/', 1)

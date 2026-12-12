@@ -10,6 +10,10 @@ pub enum Refusal {
     BadPath(&'static str),
     /// The disk's driver answered a read with an error.
     Read { sector: u64, status: i64 },
+    /// The disk's driver gave no disk: its answer to INFO.
+    NoDisk(i64),
+    /// While served, the disk's driver came back and the file is no longer where it was.
+    Moved,
     /// The disk's driver serves blocks of another size than 512 bytes.
     BlockSize(u32),
     /// Sector 0 holds no MBR partition table.
@@ -94,6 +98,8 @@ impl Refusal {
         match self {
             BadPath(why) => alloc::format!("the %file path {why}"),
             Read { sector, status } => alloc::format!("the disk's driver refused to read sector {sector} (status {status})"),
+            NoDisk(status) => alloc::format!("the disk's driver has no disk to give (status {status})"),
+            Moved => "the disk's driver restarted, and the file is no longer where it was when serving began".into(),
             BlockSize(size) => alloc::format!("the disk's driver serves {size}-byte blocks; filedisk reads 512-byte-sector disks only"),
             NoTable => "sector 0 holds no MBR partition table".into(),
             Gpt => "the disk has a GPT partition table, which filedisk does not read".into(),
@@ -139,7 +145,8 @@ impl Refusal {
         use Refusal::*;
         match self {
             BadPath(_) => "Give %file as the path from the partition's root, ASCII, such as %file=/dross/data.img",
-            Read { .. } => "See the disk driver's log; filedisk tries again when it is restarted",
+            Read { .. } | NoDisk(_) => "See the disk driver's log; filedisk tries again when it is restarted",
+            Moved => "Nothing more is read or written; restart filedisk (initctl restart) to find the file again",
             BlockSize(_) | NoTable | Gpt | BadTable(_) => "Dross serves files only from an MBR disk of 512-byte sectors, and changes no partition table",
             NoPartition { .. } => "Drop %partition, or give the number of the NTFS or FAT32 partition that holds the image",
             NotFound => "From Windows, put the image at the path %file names (such as C:\\dross\\data.img), or correct %file",

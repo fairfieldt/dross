@@ -22,6 +22,8 @@ pub mod mbr;
 pub mod name;
 pub mod ntfs;
 mod refusal;
+#[cfg(feature = "native")]
+pub mod lower;
 
 pub use map::{Extent, Map};
 pub use mbr::Partition;
