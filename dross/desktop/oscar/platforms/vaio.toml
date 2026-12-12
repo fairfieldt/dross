@@ -11,7 +11,23 @@
 # Memory: 112 MB, everything included (vaio/HARDWARE.md). The boot bundle stays in RAM for the whole session, and a
 # program that starts is copied again into memory of its own, so the bundle carries only the system, the session and
 # the launcher; the apps (5 to 8 MB each) and the file chooser are on the data disk (catalog.toml's [platforms.vaio]
-# `disk`), read only when they start. i586/build-graph.py refuses a bundle over its share (BUNDLE_BUDGET).
+# `disk`), read only when they start. i586/build-graph.py refuses a bundle over its share (BUNDLE_BUDGET, 24 MiB).
+# Measured on vaio-vm at 112 MB under KVM with memory-check between the graph's stages (59683f057; the logs are in
+# results/vaio-c1msx-target-mem-20261212 of the port's worktree). Of the 110 MiB the kernel manages:
+#   kernel, its 4 MiB heap and the 22.4 MiB bundle    29 MiB   (its "boot ok" line: 81 MiB free)
+#   init, pcid, serviced                              13
+#   powerd                                            <1
+#   fsd, with no disk to mount                         4
+#   resource service and settings service             8
+#   session and window server at 800x600              8
+#   launcher                                           9
+#   tray                                               9
+#   left for apps                                     30       (the session's "vitals" line)
+# One app at a time: Notepad opened its window and left about 1 MiB (measured with its program in the bundle too);
+# Scrawl and Six, measured the same way, got no memory for their canvases and exited. TO FILL (IDE and disk-in-a-file
+# lanes): fsd's writable mount takes up to 44 MiB more (its 32 MiB write queue, 4 MiB of block cache and its read cache
+# 8 MiB at a time, user/fsd/README.md), more than is left, so the data disk needs fsd sized for this machine or less of
+# the desktop resident.
 arch = "i586"
 # Made on its first connection, on its own disk: no private key goes into the image.
 ssh-hostkey = "device:/disk/.ssh"
