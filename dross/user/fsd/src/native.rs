@@ -768,9 +768,8 @@ impl Objects {
             schema::FILES_SYMLINK => {
                 let dir = &self.directories[at];
                 dir.require_writable()?;
-                let name_end = 4 + u32_at(request, 0)? as usize;
-                let name = request.get(4..name_end).ok_or(code::INVALID)?;
-                let target = request.get(name_end..).ok_or(code::INVALID)?;
+                let length = u32_at(request, 0)? as usize;
+                let (name, target) = request.get(4..).and_then(|rest| rest.split_at_checked(length)).ok_or(code::INVALID)?;
                 if name.is_empty()
                     || target.is_empty()
                     || target.len() > 4096
@@ -813,8 +812,7 @@ impl Objects {
                 let dir = &self.directories[at];
                 dir.require_writable()?;
                 let length = u32_at(request, 0)? as usize;
-                let from = request.get(4..4 + length).ok_or(code::INVALID)?;
-                let to = request.get(4 + length..).ok_or(code::INVALID)?;
+                let (from, to) = request.get(4..).and_then(|rest| rest.split_at_checked(length)).ok_or(code::INVALID)?;
                 if from.is_empty() || to.is_empty() {
                     return Err(code::INVALID);
                 }

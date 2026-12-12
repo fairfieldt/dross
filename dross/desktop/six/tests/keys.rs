@@ -309,6 +309,19 @@ fn files_and_buffers_go_by_ex() {
 }
 
 #[test]
+fn an_ex_count_past_the_last_line_stops_there() {
+    let most = usize::MAX;
+    let mut world = World::new();
+    world.open("a.txt", "one\ntwo\nthree\n");
+    world.keys(&format!(":2y {most}<CR>Gp"));
+    assert_eq!(world.lines(), ["one", "two", "three", "two", "three"]);
+    world.keys(&format!(":2s/two/2/ {most}<CR>"));
+    assert_eq!(world.lines(), ["one", "2", "three", "2", "three"]);
+    world.keys(&format!(":1j {most}<CR>"));
+    assert_eq!(world.lines(), ["one 2 three 2 three"]);
+}
+
+#[test]
 fn saving_and_quitting_go_by_ex_and_by_zz() {
     let write_and_close = |keys: &str| {
         let mut world = World::new();

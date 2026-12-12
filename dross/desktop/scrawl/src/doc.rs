@@ -29,7 +29,7 @@ impl Length {
             .iter()
             .find_map(|(unit, per_inch)| text.strip_suffix(unit).map(|number| (number, *per_inch)))?;
         let number: f32 = number.trim().parse().ok()?;
-        (0.0..1000.0).contains(&number).then_some(Self::Mils((number * per_inch) as u32))
+        (0.0..1000.0).contains(&number).then_some(Self::Mils(whole_part(number * per_inch)))
     }
     pub fn write(self) -> String {
         match self {
@@ -41,6 +41,20 @@ impl Length {
 
 fn whole(text: &str) -> Option<u32> {
     text.trim().parse().ok()
+}
+
+/// The integer part of a non-negative f32 below 2^32, read from its bits, which are the rounded f32 on every target.
+/// An x87 holds a product at extended precision until it is stored, and `as u32` would cut that instead: 0.7 * 1000
+/// is 700 as an f32 but 699.99998... unrounded.
+fn whole_part(value: f32) -> u32 {
+    let bits = value.to_bits();
+    let mantissa = bits & 0x7f_ffff | 0x80_0000;
+    // The value is the mantissa times 2 to this.
+    match (bits >> 23 & 0xff) as i32 - 150 {
+        ..=-24 => 0,
+        shift @ ..=-1 => mantissa >> -shift,
+        shift => mantissa << shift,
+    }
 }
 
 /// Thousandths of an inch as the shortest decimal.

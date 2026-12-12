@@ -59,6 +59,7 @@ chip = {{Chip}}
 processors = {{Processors}}
 memory = {{Memory}}
 memory_gb = {{{$n :number} GB}}
+memory_mb = {{{$n :number} MB}}
 copy = {{Copy}}
 
 # A setting's own name, for a control that edits it.

@@ -49,8 +49,10 @@ pub const MAX_FILE: usize = 512 * 1024;
 pub const AUTOSAVE_AFTER: u64 = 5_000_000_000;
 /// The file of the user's own words, in the directory it's given.
 pub const WORDS_FILE: &str = ".scrawl-words";
-/// How large a picture is kept in memory.
-const MAX_PICTURE: u32 = 1600;
+/// How large a picture is kept in memory, each side: every one in the document is held decoded at up to this. On a
+/// 32-bit machine, of a few hundred megabytes at most, a page's width (`PER_INCH`, 714 pixels for Letter) and a little
+/// more, so each takes 2.5 MB rather than 10.
+const MAX_PICTURE: u32 = if cfg!(target_pointer_width = "32") { 800 } else { 1600 };
 
 /// Logical pixels to an inch. A page fits an 800-pixel window with its scrollbar, and twelve-point
 /// text comes out at fourteen pixels.
