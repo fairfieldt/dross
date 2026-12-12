@@ -34,12 +34,19 @@
 #include <stdatomic.h>
 extern char **environ;
 static int failures;
+/* mmap with its six arguments: on 32-bit x86 SYS_mmap is the first one, which takes them in a structure. */
+#ifdef SYS_mmap2
+#define MMAP SYS_mmap2
+#else
+#define MMAP SYS_mmap
+#endif
 static int auxv_matches_stack(void) {
- uint64_t words[64];int fd=open("/proc/self/auxv",O_RDONLY);if(fd<0)return 0;
- ssize_t n=read(fd,words,sizeof words);close(fd);
- if(n<16||n%16)return 0;
- for(size_t i=0;i<(size_t)n/8;i+=2){
-  if(!words[i])return i==(size_t)n/8-2&&words[i+1]==0;
+ /* Each entry is two words of the architecture's size. */
+ unsigned long words[64];int fd=open("/proc/self/auxv",O_RDONLY);if(fd<0)return 0;
+ ssize_t n=read(fd,words,sizeof words);close(fd);size_t count=(size_t)n/sizeof *words;
+ if(n<(ssize_t)(2*sizeof *words)||n%(2*sizeof *words))return 0;
+ for(size_t i=0;i<count;i+=2){
+  if(!words[i])return i==count-2&&words[i+1]==0;
   if(getauxval(words[i])!=words[i+1])return 0;
  }
  return 0;
@@ -272,7 +279,7 @@ static void network_checks(void) {
   int a=good?accept(l,0,0):-1;char buf[8]={0};
   struct iovec bad_iov[2]={{0,SIZE_MAX},{0,1}};struct msghdr bad_msg={.msg_iov=bad_iov,.msg_iovlen=2};
   check("TCP recvmsg iovec overflow rejected",a>=0&&recvmsg(a,&bad_msg,MSG_DONTWAIT)==-1&&errno==EINVAL);
-  bad_iov[0].iov_len=INT64_MAX;
+  bad_iov[0].iov_len=SIZE_MAX/2;
   check("TCP recvmsg iovec above ssize_t rejected",a>=0&&recvmsg(a,&bad_msg,MSG_DONTWAIT)==-1&&errno==EINVAL);
   struct iovec iov[3]={{0,0},{buf,2},{buf+2,2}};struct msghdr msg={.msg_iov=iov,.msg_iovlen=3};
   good=a>=0&&write(c,"ping",4)==4&&recvmsg(a,&msg,0)==4&&!memcmp(buf,"ping",4)&&write(a,"pong",4)==4&&read(c,buf,4)==4&&!memcmp(buf,"pong",4);
@@ -450,11 +457,11 @@ int main(int argc,char **argv) {
  check("dup2 preserves cloexec on same fd",dup2(fd,fd)==fd&&(fcntl(fd,F_GETFD)&FD_CLOEXEC));
  check("large fd rejected",dup2(fd,1000000)==-1&&errno==EBADF);
  check("zero-length null read and write",syscall(SYS_read,fd,0,0)==0&&syscall(SYS_write,fd,0,0)==0);
- check("oversized mmap rejected",syscall(SYS_mmap,0,SIZE_MAX,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0)==-1);
+ check("oversized mmap rejected",syscall(MMAP,0,SIZE_MAX,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0)==-1);
  check("oversized munmap rejected",syscall(SYS_munmap,4096,SIZE_MAX)==-1);
  check("oversized mprotect rejected",syscall(SYS_mprotect,4096,SIZE_MAX,PROT_READ)==-1);
  check("unaligned mprotect rejected",syscall(SYS_mprotect,4097,4096,PROT_READ)==-1&&errno==EINVAL);
- check("fixed null mmap rejected",syscall(SYS_mmap,0,4096,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0)==-1);
+ check("fixed null mmap rejected",syscall(MMAP,0,4096,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0)==-1);
  void *after_bad=mmap(0,4096,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
  check("mmap works after rejected lengths",after_bad!=MAP_FAILED);if(after_bad!=MAP_FAILED)munmap(after_bad,4096);
  write(fd,"A",1);child=fork();if(!child){write(fd,"B",1);_exit(0);}waitpid(child,&status,0);write(fd,"C",1);lseek(fd,0,SEEK_SET);char shared_offset[4]={0};read(fd,shared_offset,3);check("fork shares open file descriptions",!strcmp(shared_offset,"ABC"));
@@ -471,11 +478,16 @@ int main(int argc,char **argv) {
  int stopped=waitpid(child,&status,WUNTRACED)==child&&WIFSTOPPED(status);kill(child,SIGUSR1);usleep(10000);int stayed=waitpid(child,&status,WNOHANG)==0;kill(child,SIGCONT);waitpid(child,&status,0);
  check("stopped signals wait for ignored SIGCONT",stopped&&stayed&&WIFEXITED(status)&&WEXITSTATUS(status)==42);
  check("dynamically linked program and dlopen",run("/usr/bin/dyntest")==0);
+#if !defined(__i386__)
+ /* Not on 32-bit x86: Alpine builds that for a 686 with SSE2, which the root there does without. */
  check("Alpine's dynamically linked BusyBox",run("test \"$(/opt/alpine/bin/busybox sh -c 'x=$(/opt/alpine/bin/busybox echo 6); echo $((x*7))')\" = 42")==0);
+#endif
 #if defined(__riscv)
  check("dynamic linker as a command",run("/lib/ld-musl-riscv64.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
 #elif defined(__aarch64__)
  check("dynamic linker as a command",run("/lib/ld-musl-aarch64.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
+#elif defined(__i386__)
+ check("dynamic linker as a command",run("/lib/ld-musl-i386.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
 #else
  check("dynamic linker as a command",run("/lib/ld-musl-x86_64.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
 #endif
