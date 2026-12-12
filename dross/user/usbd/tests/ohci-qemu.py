@@ -111,15 +111,31 @@ class Qmp:
         self.call('qmp_capabilities')
 
     def call(self, command, **arguments):
-        self.f.write(json.dumps({'execute': command, 'arguments': arguments}) + '\n')
-        self.f.flush()
-        while True:
-            reply = json.loads(self.f.readline())
-            if 'return' in reply:
-                return reply['return']
-            if 'error' in reply:
-                check(f'QMP {command} {arguments}: {reply["error"]}', False)
-                return None
+        if self.f is None:
+            return None
+        try:
+            self.f.write(json.dumps({'execute': command, 'arguments': arguments}) + '\n')
+            self.f.flush()
+            while True:
+                line = self.f.readline()
+                if not line:
+                    raise ConnectionResetError('QMP closed')
+                reply = json.loads(line)
+                if 'return' in reply:
+                    return reply['return']
+                if 'error' in reply:
+                    check(f'QMP {command} {arguments}: {reply["error"]}', False)
+                    return None
+        except (BrokenPipeError, ConnectionResetError) as e:
+            # The guest ends its run, and QEMU, as soon as it has seen what it waits for, which can come before the
+            # last command (a button's release, say). What the log shows decides, as for every other check.
+            print(f'QMP {command}: QEMU has gone ({e})', flush=True)
+            try:
+                self.f.close()
+            except OSError:
+                pass
+            self.f = None
+            return None
 
     def key(self, name):
         self.call('send-key', keys=[{'type': 'qcode', 'data': name}], **{'hold-time': 50})
