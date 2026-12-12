@@ -1,0 +1,22 @@
+[package]
+name = "i8042d"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "The PC keyboard controller's keyboard and pointing device, as a writer on the seat"
+
+[[bin]]
+name = "i8042d"
+test = false
+bench = false
+
+# The seat's far end for test-qemu.py.
+[[bin]]
+name = "i8042-check"
+path = "src/bin/i8042-check.rs"
+test = false
+bench = false
+
+[dependencies]
+dross-rt = { path = "../rt" }
+oscar-desktop = { path = "../../desktop/core" }
