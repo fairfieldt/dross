@@ -1000,10 +1000,10 @@ class VaioDiskPrograms(unittest.TestCase):
         self.assertEqual((self.disk/f'oscar/images/{third}/boot-images').read_text(), 'z'*64 + '\n')
         self.assertEqual((self.disk/f'oscar/images/{third}/programs').read_bytes(),
                          f'oscar-notepad {digest(b"notepad 3")}\noscar-six {digest(b"six")}\n'.encode())
-        # The user's files stay. Both images kept list their programs: the first data.img's copies of them go, the rest
-        # of that folder stays.
+        # The user's files stay, and so does the first data.img's program folder: nothing was short of room.
         self.assertEqual((self.disk/'home/letter.txt').read_text(), 'the user\'s')
-        self.assertEqual(sorted(file.name for file in (self.disk/'oscar/bin/3').iterdir()), ['oscar-other'])
+        self.assertEqual(sorted(file.name for file in (self.disk/'oscar/bin/3').iterdir()),
+                         ['oscar-notepad', 'oscar-notepad.source', 'oscar-other'])
 
     def test_the_first_install_keeps_a_new_data_disks_programs_for_going_back(self):
         # A data.img fresh from the build (vaio/xp.py resident's first time) holds its image's programs, listed as used
@@ -1034,8 +1034,8 @@ class VaioDiskPrograms(unittest.TestCase):
                 stack.enter_context(patch)
             image, path = self.tar({'oscar-notepad': b'notepad 1'})
             platform.ship_disk_programs('vaio', path, 'x'*64)
-            # x's previous image, w, came before the lists: it runs bin/3's copies.
-            platform.prune_disk_programs('vaio', {'x'*64, 'w'*64})
+            # x's previous image, w, came before the lists: it runs bin/3's copies, short of room or not.
+            platform.prune_disk_programs('vaio', {'x'*64, 'w'*64}, older=True)
         self.assertEqual((self.disk/'oscar/bin/3/oscar-notepad').read_bytes(), b'from the first data.img')
 
     def test_without_room_the_previous_images_programs_go_first(self):
@@ -1052,6 +1052,23 @@ class VaioDiskPrograms(unittest.TestCase):
             third, path = self.tar({'oscar-notepad': b'o'*(4 << 20)})
             platform.ship_disk_programs('vaio', path, 'z'*64, room=2 << 20, running='y'*64)
         self.assertEqual({d.name for d in (self.disk/'oscar/images').iterdir()}, {second, third})
+        self.assertTrue((self.disk/'oscar/bin/3/oscar-notepad').exists())
+
+    def test_still_short_of_room_the_first_data_disks_copies_go_next(self):
+        (self.disk/'oscar/bin/3/oscar-notepad').write_bytes(b'f'*(4 << 20))
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for patch in self.patched():
+                stack.enter_context(patch)
+            first, path = self.tar({'oscar-notepad': b'n'*(4 << 20)})
+            platform.ship_disk_programs('vaio', path, 'x'*64)
+            # x runs and has no previous image; the next needs 4 MiB of programs and a 2 MiB boot.bin, and only the
+            # first data.img's 4 MiB copy of its notepad can make room.
+            self.leave((platform.VAIO_DISK_SPARE + (2 << 20)) >> 10)
+            second, path = self.tar({'oscar-notepad': b'm'*(4 << 20)})
+            platform.ship_disk_programs('vaio', path, 'y'*64, room=2 << 20, running='x'*64)
+        self.assertEqual({d.name for d in (self.disk/'oscar/images').iterdir()}, {first, second})
+        self.assertEqual(sorted(file.name for file in (self.disk/'oscar/bin/3').iterdir()), ['oscar-other'])
 
     def test_without_room_even_so_nothing_is_sent(self):
         import contextlib

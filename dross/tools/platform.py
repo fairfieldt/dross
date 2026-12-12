@@ -783,8 +783,9 @@ def ship_disk_programs(name, path, boot_sha256, room=0, running=None):
     boot images that use that list. Only VAIO_DISK_STORE and VAIO_DISK_IMAGES are written; the user's files aren't.
     ROOM is what else the install will write there (the staged boot.bin). Where the disk lacks room for the two and
     VAIO_DISK_SPARE, only the programs of RUNNING (the running image's boot.bin SHA-256) are kept from then on: the
-    install takes the previous image out of the slots anyway. Without room even so, nothing is sent. Returns the image's
-    id for its programs."""
+    install takes the previous image out of the slots anyway; then, if still short and RUNNING has its own list, the
+    copies of its programs in VAIO_DISK_OLD go. Without room even so, nothing is sent. Returns the image's id for its
+    programs."""
     image, store, listing = read_disk_programs(path)
     disk = vaio_staging()
     root, lists = f'{disk}/{VAIO_DISK_STORE}', f'{disk}/{VAIO_DISK_IMAGES}/{image}'
@@ -794,10 +795,14 @@ def ship_disk_programs(name, path, boot_sha256, room=0, running=None):
         return missing, sum(len(store[sha]) for sha in missing) + room + VAIO_DISK_SPARE
     have, free = disk_room(name, root)
     missing, need = needed(have)
-    if free < need and running:
-        say(f'{name}: the data disk has {free >> 20} MiB free and this install needs {need >> 20} MiB; first removing '
-            'the disk programs of every image but the running one (the install takes the previous one out of the slots)')
-        prune_disk_programs(name, {running})
+    for older in (False, True):
+        if free >= need or not running:
+            break
+        say(f'{name}: the data disk has {free >> 20} MiB free and this install needs {need >> 20} MiB; removing '
+            + ('the copies of the running image\'s programs from before the lists' if older else
+               'the disk programs of every image but the running one (the install takes the previous one out of the '
+               'slots)'))
+        prune_disk_programs(name, {running}, older=older)
         have, free = disk_room(name, root)
         missing, need = needed(have)
     if free < need:
@@ -810,18 +815,20 @@ def ship_disk_programs(name, path, boot_sha256, room=0, running=None):
     started, sent = time.monotonic(), 0
     for sha in missing:
         data = store[sha]
-        # Checked as it arrives, by what Dross received: reading 55 MB of files back through unixd takes the 112 MB
-        # machine's memory (fsd pages them in for the reader and keeps them), which a 2026-12-12 QEMU run ran out of.
+        # SSH's own checks cover the bytes on the way, and cat's status their writing; the size is checked without
+        # reading the file back. Reading 55 MB of programs back through unixd (sha256sum) takes the 112 MB machine's
+        # memory: fsd pages them in for the reader and keeps them, and a 2026-12-12 QEMU run ran out. Hashing them as
+        # they arrive (tee into sha256sum) went at a few KB/s, as tee writes 1 KiB at a time.
         try:
-            copy = subprocess.run(dross_ssh(name, f'tee {root}/{sha}.part | sha256sum'), input=data, capture_output=True,
-                                  timeout=max(600, len(data) // 50000))
+            copy = subprocess.run(dross_ssh(name, f'cat > {root}/{sha}.part && ls -ln {root}/{sha}.part'), input=data,
+                                  capture_output=True, timeout=max(600, len(data) // 50000))
         except subprocess.TimeoutExpired:
             raise SystemExit(f'{name}: sending a disk program ({sha[:12]}) took too long; nothing else was changed')
-        received = copy.stdout.decode(errors='replace').split()
-        if copy.returncode != 0 or received[:1] != [sha]:
-            raise SystemExit(f'{name}: a disk program ({sha[:12]}) arrived damaged or not at all ({copy.returncode}, '
-                             f'{" ".join(received)[:80]!r}, {copy.stderr.decode(errors="replace").strip()!r}); the '
-                             'image\'s list was not written')
+        listed = copy.stdout.decode(errors='replace').split()
+        if copy.returncode != 0 or len(listed) < 5 or listed[4] != str(len(data)):
+            raise SystemExit(f'{name}: a disk program ({sha[:12]}, {len(data)} bytes) arrived damaged or not at all '
+                             f'({copy.returncode}, {" ".join(listed)[:120]!r}, '
+                             f'{copy.stderr.decode(errors="replace").strip()!r}); the image\'s list was not written')
         sent += len(data)
     if missing:
         command = f'cd {root} && ' + ' && '.join(f'mv {sha}.part {sha}' for sha in missing)
@@ -848,11 +855,12 @@ def ship_disk_programs(name, path, boot_sha256, room=0, running=None):
     return image
 
 
-def prune_disk_programs(name, keep):
+def prune_disk_programs(name, keep, older=False):
     """Removes the disk programs of images the slots no longer hold: every list in VAIO_DISK_IMAGES whose boot-images
     names none of KEEP (boot.bin SHA-256s: the boot and previous images), then every file in the store no list kept
-    names, and parts a broken send left. Once every image of KEEP has a list, the copies of their programs in
-    VAIO_DISK_OLD go too: only an image from before the lists ran those. Nothing else is touched."""
+    names, and parts a broken send left. With OLDER (an install short of room), and only once every image of KEEP has
+    a list, also the copies of their programs in VAIO_DISK_OLD (and their records): those images run such a copy only
+    where tools/ship.py put one there after they were built. Nothing else is touched."""
     disk = vaio_staging()
     images, root, old = f'{disk}/{VAIO_DISK_IMAGES}', f'{disk}/{VAIO_DISK_STORE}', f'{disk}/{VAIO_DISK_OLD}'
     answer = dross_command(name, f'cd {images} 2>/dev/null && for d in *; do [ -d "$d" ] || continue; echo "image $d";'
@@ -862,7 +870,7 @@ def prune_disk_programs(name, keep):
         say(f'{name}: could not read the disk programs to tidy them; left as they are')
         return
     table, _, rest = answer[1].partition('--\n')
-    stored, _, older = rest.partition('--\n')
+    stored, _, copies = rest.partition('--\n')
     lists, current = {}, None
     for line in table.splitlines():
         word, _, rest = line.partition(' ')
@@ -887,8 +895,8 @@ def prune_disk_programs(name, keep):
     # Every image kept brings its own programs: the copies from before the lists serve none of them.
     listed = set().union(*(lists[image]['boot'] for image in kept))
     names = set().union(*(lists[image]['names'] for image in kept))
-    retired = sorted(file for file in older.split() if keep <= listed and (file in names or file.removesuffix('.source')
-                                                                           in names))
+    retired = sorted(file for file in copies.split() if older and keep <= listed
+                     and (file in names or file.removesuffix('.source') in names))
     if gone or stale or retired:
         command = ' && '.join([*(f'rm -r {images}/{image}' for image in gone), *(f'rm {root}/{file}' for file in stale),
                                *(f'rm {old}/{file}' for file in retired), 'sync'])
