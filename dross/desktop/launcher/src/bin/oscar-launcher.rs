@@ -1030,6 +1030,8 @@ impl Desktop<'_> {
     fn start(&mut self, entry: &App) -> Result<(), Error> {
         let before = self.running.len();
         let result = self.start_app(entry);
+        // What it started holds its own image: the next program asked for at start can use the memory.
+        self.pack.forget();
         if let Some(channel) = self.new_picker.take() {
             let leader = self.running.get(before).filter(|_| result.is_ok()).and_then(|process| sys::dup(*process, rights::ALL).ok());
             match leader {
@@ -2358,9 +2360,9 @@ fn view(broker: &mut Client, service: &str, protocol: u32, until: Deadline) -> O
 }
 
 /// A pack the image gives the launcher (desktop_graph.launcher_packs), mapped for the launcher's life: its files by name,
-/// and a memory of its own for each one asked for, kept until the launcher next waits (`forget`). A program the kernel
-/// started has its own copy of its image, and a program given one has its own handle, so a copy kept for the
-/// launcher's life would pin every program's image a second time once it had started, on a machine of 112 MB too.
+/// and a memory of its own for each one asked for, kept until the launcher has started a program or next waits
+/// (`forget`). A program the kernel started has its own copy of its image, and a program given one has its own
+/// handle, so a copy kept any longer would pin every program's image a second time, on a machine of 112 MB too.
 struct ProgramPack {
     at: u64,
     index: Vec<(String, usize, usize)>,
