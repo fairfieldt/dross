@@ -3,7 +3,7 @@
 //! calls `serve` when `notify` fires (or every few milliseconds) and takes mixed frames with `mix_s16` as its device
 //! consumes them.
 use crate::factory::Registration;
-use crate::stream::{self as st, Endpoint, Mixer, Request};
+use crate::stream::{self as st, Endpoint, Mixer, Request, Volume};
 use alloc::vec::Vec;
 use dross_abi::{Error, vm};
 use dross_rt::{Handle, sys};
@@ -63,6 +63,40 @@ impl Provider {
             bytes[2..].copy_from_slice(&((frame[1] >> 16) as i16).to_le_bytes());
         }
         live
+    }
+
+    /// Answers the system volume's owner on `channel`, a `control` endpoint (settingsd's `volume`): VOLUME_GET, and
+    /// VOLUME_SET, which `apply` puts on the device (a codec's attenuators, with `mixer.in_hardware`; or nothing, for
+    /// the mixer's own gain) before the mixer reports it. Never waits. False once the channel has closed.
+    pub fn control(&mut self, channel: Handle, mut apply: impl FnMut(Volume) -> Result<(), Error>) -> bool {
+        let mut bytes = [0u8; 64];
+        let mut handles = [Handle(0); 1];
+        loop {
+            let (n, count) = match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                Ok(read) => read,
+                Err(Error::ShouldWait | Error::TimedOut) => return true,
+                Err(_) => return false,
+            };
+            for handle in &handles[..count] {
+                let _ = sys::close(*handle);
+            }
+            let id = if n >= 16 { u64::from_le_bytes(bytes[8..16].try_into().unwrap()) } else { 0 };
+            let status = match Request::check(&bytes[..n], count, Endpoint::Control, sys::clock()) {
+                Ok(r) if r.op == st::VOLUME_SET => {
+                    let volume = Volume { level: r.value as u8, muted: r.flag == 1 };
+                    match apply(volume) {
+                        Ok(()) => {
+                            self.mixer.volume = volume;
+                            0
+                        }
+                        Err(error) => error as i32,
+                    }
+                }
+                Ok(_) => 0,
+                Err(error) => error as i32,
+            };
+            let _ = sys::channel_write(channel, &st::reply(id, status, 0, self.mixer.volume), &[]);
+        }
     }
 
     /// False once the program has gone.

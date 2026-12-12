@@ -52,3 +52,11 @@ path = "src/bin/audio-restart-client.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+# The AC'97 codec layer against QEMU's AC97 device on 32-bit x86 (test-m5451-qemu.py).
+[[bin]]
+name = "ac97-check"
+path = "src/bin/ac97-check.rs"
+required-features = ["native"]
+test = false
+bench = false

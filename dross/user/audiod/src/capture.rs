@@ -228,6 +228,11 @@ impl Captures {
             session.queue.clear();
         }
     }
+    /// When the earliest held CAPTURE_WATCH is due an answer even if nothing changes: for an owner that sleeps until
+    /// something happens.
+    pub fn next_watch(&self) -> Option<u64> {
+        self.sessions.iter().filter_map(|s| s.watch.map(|w| w.deadline)).min()
+    }
     /// Replies now due to held CAPTURE_WATCH requests, by endpoint key.
     pub fn watches(&mut self, now: u64) -> Vec<(u64, Vec<u8>)> {
         let capturing = self.capturing();
@@ -324,6 +329,8 @@ pub mod server {
         clients: Vec<(u64, OwnedHandle)>,
         pub captures: Captures,
         next: u64,
+        /// Where offers and requests are signalled (`bind`), for an owner that waits rather than polls.
+        notify: Option<(Handle, u64)>,
     }
     impl Server {
         /// Registers both names on the broker admin connection `admin`, which this takes.
@@ -342,7 +349,7 @@ pub mod server {
             }
             // The admin connection stays open for as long as the services exist.
             core::mem::forget(admin);
-            Ok(Self { providers, clients: Vec::new(), captures: Captures::new(channels), next: 1 })
+            Ok(Self { providers, clients: Vec::new(), captures: Captures::new(channels), next: 1, notify: None })
         }
         /// For the owner's restart: the provider channels and every open endpoint go to the next run, so no
         /// program's connection closes and none has to connect again. Queued audio and a held watch do not go:
@@ -378,7 +385,19 @@ pub mod server {
                 captures.restore(key, endpoint, capturing).ok()?;
                 clients.push((key, handle));
             }
-            Some(Self { providers, clients, captures, next })
+            Some(Self { providers, clients, captures, next, notify: None })
+        }
+        /// Signals `bits` on `notify` for every offer and request from now on, this server's endpoints and those it
+        /// accepts later, so the owner can wait on `notify` (and `Captures::next_watch`) instead of polling.
+        pub fn bind(&mut self, notify: Handle, bits: u64) -> Result<(), Error> {
+            for (provider, _) in &self.providers {
+                sys::channel_bind(provider.as_handle().as_raw(), notify, bits)?;
+            }
+            for (_, endpoint) in &self.clients {
+                sys::channel_bind(endpoint.as_handle().as_raw(), notify, bits)?;
+            }
+            self.notify = Some((notify, bits));
+            Ok(())
         }
         /// Accepts offered endpoints and answers every pending request.
         pub fn poll(&mut self) {
@@ -389,6 +408,9 @@ pub mod server {
                     let status = match self.captures.open(key, *kind) {
                         Ok(()) => {
                             self.next += 1;
+                            if let Some((notify, bits)) = self.notify {
+                                let _ = sys::channel_bind(offer.endpoint.as_handle().as_raw(), notify, bits);
+                            }
                             self.clients.push((key, offer.endpoint));
                             0
                         }
@@ -590,13 +612,15 @@ mod tests {
         captures.open(9, Endpoint::Monitor).unwrap();
         assert!(Request::check(&request(CAPTURE_WATCH, 0).encode(), 0, Endpoint::Monitor, NOW).is_ok());
         assert_eq!(Request::check(&request(CAPTURE_WATCH, 0).encode(), 0, Endpoint::Capture, NOW), Err(Error::InvalidArgs));
+        assert_eq!(captures.next_watch(), None);
         assert!(captures.handle(9, request(CAPTURE_WATCH, 0)).is_none());
+        assert_eq!(captures.next_watch(), Some(NOW + 1_000_000));
         assert!(captures.watches(NOW).is_empty());
         let busy = captures.handle(9, request(CAPTURE_WATCH, 0)).unwrap();
         assert_eq!(Reply::decode(&busy).unwrap().0.status, Error::Busy as i32);
         captures.handle(1, request(CAPTURE_START, 0));
         let due = captures.watches(NOW);
-        assert_eq!(due.len(), 1);
+        assert_eq!((due.len(), captures.next_watch()), (1, None));
         let (reply, samples) = Reply::decode(&due[0].1).unwrap();
         assert_eq!((due[0].0, reply.id, reply.capturing, samples.len()), (9, 7, 1, 0));
         // Seen 1, still 1: held until the deadline.
