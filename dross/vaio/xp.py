@@ -635,7 +635,12 @@ def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST):
     limit = (watchdog_minutes or 30) * 60 + 600
     while not link_up():
         if time.monotonic() - started > limit:
-            raise RuntimeError(f'XP is not back after {limit // 60} minutes: someone has to look at the machine')
+            # Seen on the machine: now and then a warm restart stops in the BIOS at "0211: Keyboard error, press
+            # <F1> to resume" (nothing on the keyboard); and the USB Ethernet adapter may need replugging before the
+            # cable links.
+            raise RuntimeError(f'XP is not back after {limit // 60} minutes: someone has to look at the machine (the '
+                               'BIOS may be waiting for F1 after "0211: Keyboard error", or the USB Ethernet adapter '
+                               'may need replugging)')
         time.sleep(5)
     away = time.monotonic() - started
     # The telnet service answers before XP has finished starting; a login can take a while longer.
