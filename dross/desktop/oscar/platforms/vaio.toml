@@ -1,7 +1,15 @@
 # vaio: the Sony VAIO PCG-C1MSX (Transmeta TM5800, 32-bit x86 with Pentium instructions only, 112 MB visible, ATI
 # Mobility Radeon M6, 1280x600 panel), booted by GRUB from Windows XP's boot menu (i586/build-graph.py --platform vaio;
-# vaio/xp.py install; vaio/HARDWARE.md). What this platform adds to the one desktop graph
-# (desktop/tools/desktop_graph.py): only devices and their services. vaio-vm.toml is the same graph in QEMU.
+# vaio/HARDWARE.md). What this platform adds to the one desktop graph (desktop/tools/desktop_graph.py): only devices and
+# their services. vaio-vm.toml is the same graph in QEMU.
+#
+# Dross lives on the second partition, D: (vaio/xp.py `resident`, once): its boot image slots are the FAT image
+# D:\dross\boot.img and its data disk D:\dross\data.img, both plain NTFS files XP made, which filedisk serves from
+# atad's whole disk and writes only inside. GRUB, from XP's boot menu, loads the image in the slot boot-slots' markers
+# choose (vaio/xp.py's grub.cfg) and names it on the kernel's command line; `cargo xtask install vaio` hands the
+# running Dross a new image over SSH, which boot-update installs as a trial (`boot-staging`), and the trial counts once
+# it has booted OK. GRUB arms the chipset's watchdog for a trial; one that never boots OK is reset, and GRUB starts the
+# previous image, whose boot-update puts the slots back.
 #
 # pcid has no line: init starts it as the PCI root whenever the image carries it, on the configuration ports, and gives
 # each driver line its connection to it. The machine has no IOMMU: a driver doing DMA holds `resource/dma-physical` and
@@ -57,11 +65,17 @@ ssh-hostkey = "device:/disk/.ssh"
 # The network is a USB Ethernet adapter in a body port (the RTL8139's jack is on the port replicator, which ours lacks),
 # not always plugged in: the boot doesn't wait for a link.
 network-optional = true
+# Where ship_boot.py stages a new boot image for boot-update: the data disk, whose root fsd also gives boot-update
+# (`bootfiles`). A staged image is removed once installed.
+boot-staging = "/disk"
 
 [base]
 # Four writers on the seat: the two OHCI controllers' usbd, i8042d and acpid (the SPIC's Fn keys and jog dial). `ata`
-# is the IDE disk's whole-disk channel, `disk` the data disk filedisk serves from the file on C:.
-channels = ["channel seat 4", "channel ethernet", "channel ata", "channel disk", "channel usb-0f-taken",
+# is the IDE disk's whole-disk channel, `disk` the data disk and `bootslots` the boot slots, which filedisk serves from
+# the files on D:. `bootfiles` is the data disk's root for boot-update, `trialok` its word to ali-watchdog, and
+# `trialbooted` init's to it.
+channels = ["channel seat 4", "channel ethernet", "channel ata", "channel disk", "channel bootslots", "channel bootfiles",
+            "channel trialok", "channel trialbooted", "channel usb-0f-taken",
             "channel usb-14-taken", "channel bios-usb", "channel acpi-routed", "channel acpi-events",
             "channel acpi-battery", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
             "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
@@ -102,14 +116,19 @@ drivers = [
     "ioport i8042-data 0x60 1", "ioport i8042-command 0x64 1", "gsi i8042-keyboard 1 1", "gsi i8042-pointer 12 1",
     "service i8042d @i8042-data=data @i8042-command=command @i8042-keyboard=keyboard-irq @i8042-pointer=pointer-irq @seat=seat",
     # The Toshiba drive on the ALi M5229's primary channel, in programmed I/O (user/atad; the machine's DMA is a separate,
-    # guarded step), serving the whole disk on `ata`, and the data disk, C:\dross\data.img (an ext4 image that
-    # `cargo xtask install vaio` copies there), served from it on `disk` by filedisk (user/filedisk), which fsd mounts
-    # as /disk. atad is writable only because filedisk is its sole client: `ata` goes to filedisk and nothing else, and
-    # filedisk writes only inside the file's own clusters, after checking its map, and serves nothing while Windows is
-    # hibernated or its volume dirty. Nothing else may be given `ata` while atad has %writable=1.
+    # guarded step), serving the whole disk on `ata`; and from it, by filedisk (user/filedisk), two files of D: (the
+    # logical partition, 5): the data disk, D:\dross\data.img (an ext4 image, copied there from C:'s once by
+    # vaio/xp.py `resident`), on `disk`, which fsd mounts as /disk, and the boot slots, D:\dross\boot.img (a FAT
+    # image), on `bootslots`, for boot-update. atad is writable only because filedisk is its sole client: `ata` goes to
+    # filedisk and nothing else, and filedisk writes only inside its files' own clusters, after checking their maps,
+    # and serves nothing while Windows is hibernated or a volume dirty. Nothing else may be given `ata` while atad has
+    # %writable=1.
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
     "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @ata=block %writable=1 %stop-ms=15000 %end-stop=1",
-    "service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=1 %writable=1",
+    "service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=5 %writable=1 @bootslots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1",
+    # The chipset's watchdog, which GRUB arms before it starts a trial image: on a trial start (the kernel's
+    # dross-boot-slot, from GRUB) ali-watchdog stops it once boot-update confirms the trial; otherwise it leaves it.
+    "service ali-watchdog %slot=$dross-boot-slot @trialok=trial",
     # Both controllers are taken from the BIOS: acpid may have the EC and ask for ACPI mode.
     "send bios-usb taken",
     # The Mobility Radeon M6 and the panel (user/radeond): the panel's own timing from the video BIOS's table, on a
@@ -130,8 +149,20 @@ tray-rules = "microphone/state:microphone"
 broker = "@audioadmin=admin/audio @micadmin=admin/microphone"
 # The panel's backlight, through acpid (EC register 0x96), and the volume, through audiod.
 settingsd = "@acpi-brightness=display-brightness @audiocontrol=volume"
-# netd is netstack3's unix-netd (unix/build.py --arch i586), on the AX88179 that usbd serves as `ethernet`.
-netd = "%dhcp=1 %hostname={hostname}"
+# boot-update's staging files: the data disk's root (boot-staging).
+fsd = "@bootfiles=files %files-channel-root=/"
+# netd is netstack3's unix-netd (unix/build.py --arch i586), on the AX88179 that usbd serves as `ethernet`, at the
+# cable's fixed address: the controller is 192.168.77.1/24 on its end (vaio/xp.py's SELF), and XP has 192.168.77.2 too.
+netd = "%ip=192.168.77.2 %prefix=24 %hostname={hostname}"
 launcher = "@powermenu=power-menu"
 session = "@scanout=scanout"
+# The boot slots, once the session is up: boot-update installs an image ship_boot.py staged on the data disk, as a trial,
+# and on a trial start (dross-boot-slot) confirms it once init says it booted OK, or puts the slots back on the start
+# after one that failed (slot `previous` with the trial marker still there). Booted OK: every line before passed and
+# the launcher and SSH are up (/etc/booted-ok.sh). Nothing staged and no trial: it only reads and reports.
+after-session = [
+    "service boot-update @+bootslots=block @+bootfiles=files %command=apply %slot=$dross-boot-slot @trialok=watchdog @trialbooted=booted",
+    "check /bin/busybox 0 sh /etc/booted-ok.sh",
+    "send trialbooted ok",
+]
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
