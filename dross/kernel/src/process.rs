@@ -557,14 +557,17 @@ fn prepare_step(step: isize) -> Result<(), Error> {
 }
 
 /// Whether a loadable segment can be mapped from `image`'s own pages rather than copied: the image is RAM no one can
-/// write (a boot module, or a slice of one: `Memory::is_immutable`), the segment is read-only (text or read-only
-/// data; W^X stands, as the image can't be mapped writable), its file offset and address agree within a page, and it
-/// holds nothing the file doesn't (no zero fill). The pages it shares may show bytes of the file before and after the
-/// segment, as Linux's mappings do. `image.size()` is a whole number of pages, so the last page is the image's own.
+/// write (a boot module, or a slice of one: `Memory::is_immutable`) and starts on a page (a loader's modules do; a
+/// program built into the kernel, as RV64's and AArch64's first program is, needn't), the segment is read-only (text or
+/// read-only data; W^X stands, as the image can't be mapped writable), its file offset and address agree within a
+/// page, and it holds nothing the file doesn't (no zero fill). The pages it shares may show bytes of the file before
+/// and after the segment, as Linux's mappings do. `image.size()` is a whole number of pages, so the last page is the
+/// image's own.
 fn shares_segment(image: &Memory, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64) -> bool {
     const PAGE: u64 = 4096;
     image.is_immutable()
         && image.is_ram()
+        && image.page_phys(0) % PAGE == 0
         && !image.writable()
         && flags & 2 == 0
         && filesz == memsz
@@ -785,8 +788,8 @@ fn audit_stated_stack(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
 }
 
 /// A boot module's read-only segment is its own page in the process, charged to no one; a writable segment, one with
-/// zero fill, one whose offset and address disagree within a page, and any segment of an image someone can write are
-/// copied, as before.
+/// zero fill, one whose offset and address disagree within a page, any segment of a module that doesn't start on a
+/// page and any segment of an image someone can write are copied, as before.
 #[cfg(feature = "audit-test")]
 fn audit_shared_segments(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
     // Where the one program header keeps its flags, offset, address and sizes.
@@ -832,11 +835,17 @@ fn audit_shared_segments(elf: &[u8; 128], account: &Arc<crate::account::Account>
     set(&mut misaligned, vaddr_at, 0x400000);
     let anonymous = Memory::anonymous(4096, false, false).unwrap();
     anonymous.write(0, &whole).unwrap();
-    let cases: [(&str, Arc<Memory>); 4] = [
+    // A module that starts part way into a page, as a program built into the kernel may: a page of it would show
+    // the bytes before it.
+    let unaligned_frames = Memory::anonymous(8192, true, false).unwrap();
+    unaligned_frames.write(8, &whole).unwrap();
+    let unaligned = Arc::new(Memory::module(unaligned_frames.page_phys(0) + 8, 4096));
+    let cases: [(&str, Arc<Memory>); 5] = [
         ("writable", module(&writable)),
         ("zero-fill", module(elf)),
         ("misaligned", module(&misaligned)),
         ("anonymous", Arc::new(anonymous)),
+        ("off a page", unaligned),
     ];
     for (name, image) in cases {
         let (p, ..) = prepare(name, &image, None, Some(account.clone())).unwrap();
@@ -845,7 +854,7 @@ fn audit_shared_segments(elf: &[u8; 128], account: &Arc<crate::account::Account>
         drop(p);
     }
     assert_eq!(account.stats()[0], 0);
-    crate::println!("recovery: a boot module's read-only segment is shared; writable, zero-filled, misaligned and writable-image segments are copied");
+    crate::println!("recovery: a boot module's read-only segment is shared; writable, zero-filled, misaligned, off-page and writable-image segments are copied");
 }
 
 pub struct Construction<'a>(&'a WaitCell<bool>);
