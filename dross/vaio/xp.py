@@ -345,9 +345,13 @@ def install(xp, kernel, bundle, g2ldr, g2ldr_mbr, halt=False):
         put(xp, {kernel: FILES['kernel'], bundle: FILES['bundle'], cfg: FILES['grub.cfg'], g2ldr: FILES['g2ldr'],
                  g2ldr_mbr: FILES['g2ldr.mbr']})
     current = boot_ini(xp)
-    # The first install keeps boot.ini as XP had it, for uninstall.
+    # The first install keeps boot.ini as XP had it, for uninstall: the bytes just read, sent back, because `copy`
+    # doesn't see a hidden system file.
     if size(xp, SAVED_BOOT_INI) is None:
-        xp.check(f'copy {BOOT_INI} {SAVED_BOOT_INI}')
+        with tempfile.TemporaryDirectory() as scratch:
+            saved = Path(scratch) / 'boot.ini'
+            saved.write_bytes(current.encode('latin-1'))
+            put(xp, {saved: SAVED_BOOT_INI})
     wanted = add_entry(current)
     if wanted != current:
         write_boot_ini(xp, wanted)
