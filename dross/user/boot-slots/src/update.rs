@@ -13,6 +13,9 @@ use fatfs::{FileSystem, ReadWriteSeek};
 pub const PENDING: &str = ".dross-boot/update/pending";
 pub const STAGED: &str = ".dross-boot/update/boot.bin";
 pub const RESULT: &str = ".dross-boot/update/result";
+/// The slots as each start (and each install) leaves them (`report`): what a controller checks before restarting the
+/// machine into them (tools/platform.py), since only boot-update reads the boot partition.
+pub const SLOTS: &str = ".dross-boot/slots";
 
 /// Where ship.py --boot stages an image and reads the result.
 pub trait Staging {
@@ -118,7 +121,27 @@ pub fn apply<IO: ReadWriteSeek>(
     apply_settled(fs, start, settled, staging)
 }
 
-/// The rest of apply once `settle` has run: the program settles first, then waits for the staging files.
+/// SLOTS' text: one `name value...` line each for the slot this start loaded (`none` if stage 1 didn't say), boot.bin
+/// and previous.bin (bytes and SHA-256, or `none`), the trial marker's id (or `none`) and the rollback marker. The
+/// next start loads boot.bin unless rollback says `yes` (stage 1 then loads previous.bin), and with a trial id it is
+/// that trial's one start.
+pub fn report(status: &Status, slot: Option<&str>) -> String {
+    let image = |bytes: Option<u64>, sha256: &Option<String>| match bytes {
+        Some(bytes) => format!("{bytes} {}", sha256.as_deref().unwrap_or("unrecorded")),
+        None => String::from("none"),
+    };
+    format!(
+        "slot {}\nboot {}\nprevious {}\ntrial {}\nrollback {}\n",
+        slot.unwrap_or("none"),
+        image(status.boot, &status.boot_sha256),
+        image(status.previous, &status.previous_sha256),
+        if status.trial { status.trial_id.as_deref().unwrap_or("unnamed") } else { "none" },
+        if status.rollback { "yes" } else { "no" },
+    )
+}
+
+/// The rest of apply once `settle` has run: the program settles first, then waits for the staging files. Writes
+/// SLOTS at the end, whatever happened.
 pub fn apply_settled<IO: ReadWriteSeek>(
     fs: &FileSystem<IO>,
     start: &mut dyn Start,
@@ -132,6 +155,21 @@ pub fn apply_settled<IO: ReadWriteSeek>(
             return Ok(status(fs));
         }
     };
+    let outcome = settled_then_pending(fs, start, settled, staging);
+    let text = report(&status(fs), start.slot());
+    if staging.write(SLOTS, &text).is_err() {
+        start.log("boot-update: could not write the slots' report");
+    }
+    staging.sync();
+    outcome
+}
+
+fn settled_then_pending<IO: ReadWriteSeek>(
+    fs: &FileSystem<IO>,
+    start: &mut dyn Start,
+    settled: Option<String>,
+    staging: &mut dyn Staging,
+) -> Outcome<Status> {
     if let Some(text) = settled {
         let _ = staging.write(RESULT, &text);
         staging.sync();

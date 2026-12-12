@@ -1,7 +1,7 @@
 //! boot-update's apply mode end to end, against a FAT partition in memory and a staging folder in a map: what
 //! ship.py --boot stages, what boot-update installs, and how the next starts settle a trial.
 use super::tests::{contents, formatted, image, sha};
-use super::update::{PENDING, RESULT, STAGED, Staging, Start, apply};
+use super::update::{PENDING, RESULT, SLOTS, STAGED, Staging, Start, apply};
 use super::*;
 use std::collections::BTreeMap;
 use std::string::String as StdString;
@@ -182,4 +182,37 @@ fn a_pending_line_without_a_hash_is_refused() {
     folder.files.insert(PENDING.into(), b"not-a-hash\n".to_vec());
     assert!(run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).is_err());
     assert_eq!(status(&fs).boot, None);
+}
+
+#[test]
+fn every_start_reports_what_the_next_one_loads() {
+    let fs = open(formatted(70000)).unwrap();
+    let mut folder = Folder::default();
+    let report = |folder: &Folder| StdString::from_utf8(folder.files[SLOTS].clone()).unwrap();
+    // Nothing installed yet: a start still says so.
+    run(&fs, &mut Boot::new(None, true), &mut folder).unwrap();
+    assert_eq!(report(&folder), "slot none\nboot none\nprevious none\ntrial none\nrollback no\n");
+    let (old, new) = (image(2_000_000, 4), image(2_100_000, 5));
+    folder.stage(&old, false);
+    run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).unwrap();
+    assert_eq!(report(&folder), format!("slot boot\nboot 2000000 {}\nprevious none\ntrial none\nrollback no\n", hex(&sha(&old))));
+    // A trial install: the report written after it names the trial, the start before it and both images.
+    folder.stage(&new, true);
+    run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).unwrap();
+    assert_eq!(
+        report(&folder),
+        format!(
+            "slot boot\nboot 2100000 {}\nprevious 2000000 {}\ntrial {}-2\nrollback no\n",
+            hex(&sha(&new)),
+            hex(&sha(&old)),
+            hex(&sha(&new))
+        )
+    );
+    // Its start never reports booted OK, so the watchdog ends it, and stage 1 loads the previous image: put back.
+    run(&fs, &mut Boot::new(Some("trial"), false), &mut folder).unwrap();
+    assert!(report(&folder).contains(&format!("trial {}-2\n", hex(&sha(&new)))));
+    run(&fs, &mut Boot::new(Some("previous"), true), &mut folder).unwrap();
+    assert!(folder.result().starts_with("trial failed"), "{}", folder.result());
+    assert!(report(&folder).starts_with(&format!("slot previous\nboot 2000000 {}\n", hex(&sha(&old)))), "{}", report(&folder));
+    assert!(report(&folder).ends_with("trial none\nrollback no\n"), "{}", report(&folder));
 }
