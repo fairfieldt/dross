@@ -61,15 +61,20 @@ DRIVERS = {
         ('i8042d', '', 'i8042d'),
         # The primary master on QEMU's PIIX.
         ('atad', '', 'atad'),
+        # ACPI on QEMU's pc: the SCI and the power button.
+        ('acpid', '', 'acpid'),
     ],
     'vaio': [
         # usbd's OHCI engine on the ALi M5237s: keyboard, mouse and the AX88179's Ethernet.
         ('usbd', '', 'usbd'),
         # The keyboard and stick.
         ('i8042d', '', 'i8042d'),
-        # The ALi M5229's primary master, programmed I/O, read-only.
+        # The ALi M5229's primary master, programmed I/O, for filedisk alone.
         ('atad', '', 'atad'),
-        # TO FILL (disk-in-a-file lane): the data disk, a file on C:, over atad's blocks.
+        # The data disk, C:\dross\data.img, over atad's blocks.
+        ('filedisk', 'native', 'filedisk'),
+        # ACPI: the EC, battery, lid, power button, backlight and Sony's SPIC.
+        ('acpid', '', 'acpid'),
         # TO FILL (video lane): the Mobility Radeon M6, in place of the firmware framebuffer.
         # TO FILL (audio lane): audiod on the ALi M5451.
     ],
@@ -262,8 +267,8 @@ def main():
     else:
         # GRUB as Windows XP's loader starts it from the root of C: (C:\g2ldr.mbr, then C:\g2ldr), which
         # `cargo xtask install vaio` puts there with the kernel and the bundle (vaio/xp.py install): i586/grub.py, from
-        # the pinned grub-pc-bin with the builder's grub-mkimage. The data volume becomes the disk in a file on C: (the
-        # disk-in-a-file lane).
+        # the pinned grub-pc-bin with the builder's grub-mkimage. data.img goes to C:\dross\data.img, the file
+        # filedisk serves to fsd (vaio.toml).
         run([sys.executable, 'i586/grub.py', 'g2ldr', out])
         files += ['g2ldr', 'g2ldr.mbr']
     manifest = {'source_sha': args.source_sha, 'platform': args.platform, 'catalog': CATALOG, 'architecture': ARCH,

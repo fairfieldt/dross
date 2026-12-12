@@ -16,30 +16,40 @@ ssh-hostkey = "device:/disk/.ssh"
 network-optional = true
 
 [base]
-# Three writers on the seat: the two OHCI controllers' usbd and i8042d.
-channels = ["channel seat 3", "channel ethernet", "channel disk", "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready"]
+# Three writers on the seat: the two OHCI controllers' usbd and i8042d (QEMU has no SPIC for acpid to add).
+channels = ["channel seat 3", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
+            "channel acpi-events", "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready"]
 drivers = [
-    # powerd ends the session from the launcher's Restart and Shut Down and from a shell's reboot and poweroff, as on every
-    # platform; with no platform owner the kernel restarts or powers off (`@resource/system=system-reset`: ACPI's reset
-    # register and S5, i586/README.md). init's bounded drain before it finishes the disks and stops the `%end-stop`
-    # services. A session end that doesn't finish in 60 s restarts anyway.
-    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl",
+    # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
+    # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
+    # (`@resource/system=system-reset`: ACPI's reset register and S5, i586/README.md). init's bounded drain before it
+    # finishes the disks and stops the `%end-stop` services. A session end that doesn't finish in 60 s restarts anyway.
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpi-events=events",
     "require powerready 5000 7265616479",
     # The two OHCI controllers where the VAIO has its ALi M5237s, one usbd each (`%controller=BDF`: 0x78 is 00:0f.0, 0xa0
-    # 00:14.0), before i8042d as on the machine, where taking them from the BIOS ends its keyboard emulation on the
-    # i8042's ports. QEMU's usb-kbd is on the first and its usb-mouse on the second. Only one may hold `ethernet`: the
-    # first, as on the machine, though QEMU has no AX88179 for it to find. Neither holds a `block`: the data disk is
-    # atad's.
-    "service usbd %service=usbd-0f %controller=0x78 @seat=seat @ethernet=ethernet @resource/dma-physical=resource/dma-physical",
-    "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @resource/dma-physical=resource/dma-physical",
+    # 00:14.0), and init waiting for each to be taken from the BIOS before i8042d, as on the machine (QEMU's BIOS
+    # owns neither, so each says so as it starts). QEMU's usb-kbd is on the first and its usb-mouse on the second. Only
+    # one may hold `ethernet`: the first, as on the machine, though QEMU has no AX88179 for it to find. Neither holds a
+    # `block`: the data disk is atad's.
+    "service usbd %service=usbd-0f %controller=0x78 @seat=seat @ethernet=ethernet @resource/dma-physical=resource/dma-physical @usb-0f-taken=bios-usb",
+    "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @resource/dma-physical=resource/dma-physical @usb-14-taken=bios-usb",
+    "wait usb-0f-taken 10000", "wait usb-14-taken 10000",
     # The pc machine's PS/2 keyboard and mouse, where the VAIO's keyboard and stick are (user/i8042d).
     "ioport i8042-data 0x60 1", "ioport i8042-command 0x64 1", "gsi i8042-keyboard 1 1", "gsi i8042-pointer 12 1",
     "service i8042d @i8042-data=data @i8042-command=command @i8042-keyboard=keyboard-irq @i8042-pointer=pointer-irq @seat=seat",
     # The primary master on QEMU's PIIX: atad serves the whole disk (GRUB, the boot partition, and the data volume as
     # partition 2 of disk.py's MBR table, which fsd picks with %partition=2 below) in programmed I/O, as on the VAIO,
-    # where atad starts without DMA (user/atad). Writable: the disk is a fresh copy of the build's for each run.
+    # where atad starts without DMA (user/atad). Writable: the disk is a fresh copy of the build's for each run. The
+    # VAIO's data disk is a file on XP's C: served by filedisk; this disk keeps the volume as a partition, which needs
+    # no NTFS on the builder and leaves GRUB's boot as i586/test-disk.py proves it. filedisk on a VAIO-shaped NTFS
+    # disk under atad is user/filedisk/test-qemu.py's.
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
     "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @disk=block %writable=1 %stop-ms=15000 %end-stop=1",
+    # ACPI on QEMU's pc (user/acpid, `pc.rs`; the ports and the HPET its FADT and DSDT name, as user/acpid/test-qemu.py
+    # gives them): the SCI on line 9 and the power button, to powerd. QEMU has no EC, battery, lid or SPIC.
+    "ioport acpi-pm 0x600 0x40", "ioport acpi-gpe 0xafe0 4", "ioport acpi-smi 0xb2 1", "ioport acpi-cpuhp 0xaf00 0x0c",
+    "physical acpi-hpet 0xfed00000 0x1000", "gsi acpi-sci 9 1",
+    "service acpid @acpi=firmware @acpi-pm=ports/0x600/0x40 @acpi-gpe=ports/0xafe0/4 @acpi-smi=ports/0xb2/1 @acpi-cpuhp=ports/0xaf00/0x0c @acpi-hpet=region/0xfed00000/0x1000 @acpi-sci=sci @acpi-events=events %machine=pc %pci=firmware",
 ]
 launcher = "@powermenu=power-menu"
 # The data volume is partition 2 of the disk's MBR table (i586/disk.py), which fsd reads when given its number.
