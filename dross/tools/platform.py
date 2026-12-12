@@ -874,13 +874,33 @@ def install_vaio_dross(name, built, dry=False):
         f'{time.monotonic() - started:.0f} s; the next start tries it once. Start it with: cargo xtask run {name}')
 
 
+def vaio_new_start(name, before, limit, message, every=5):
+    """Waits for Dross to answer from a new start, with boot-update's report written: SSH gone and back, or a smaller
+    uptime than BEFORE's. Returns that state and the seconds it took; SystemExit with MESSAGE after LIMIT seconds, or
+    if XP answers instead."""
+    started, gone = time.monotonic(), False
+    while True:
+        time.sleep(every)
+        state = vaio_state(name)
+        gone = gone or state is None
+        if state is not None and state['slots'] is not None and (gone or state['uptime'] < before['uptime']):
+            return state, time.monotonic()-started
+        if state is None and xp_telnet_answers(timeout=1):
+            raise SystemExit(f'{name}: XP answers on the cable, not Dross: GRUB started XP. '+vaio_unreachable(name))
+        if time.monotonic()-started > limit:
+            raise SystemExit(f'{name}: {message} {vaio_unreachable(name)}')
+
+
+def forget_report(name):
+    """Removes boot-update's report of this start, so that the next start's is the one read."""
+    dross_command(name, f'rm -f {vaio_staging()}/.dross-boot/slots && sync')
+
+
 def vaio_restart(name, out, before):
     """Sends a shell's reboot over SSH (restart=cycle: off, the clock's alarm, on), then waits for Dross to answer
-    again from a new start (a smaller uptime than BEFORE's) with boot-update's report written: returns that state.
-    Raises SystemExit if XP answers instead or nothing does within the limit."""
-    staging = vaio_staging()
-    # The report the coming start writes, not this one's.
-    dross_command(name, f'rm -f {staging}/.dross-boot/slots && sync')
+    again from a new start with boot-update's report written (vaio_new_start): returns that state. Raises SystemExit
+    if XP answers instead or nothing does within the limit."""
+    forget_report(name)
     command = dross_ssh(name, 'reboot')
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
@@ -888,17 +908,8 @@ def vaio_restart(name, out, before):
     except subprocess.TimeoutExpired:
         said = 'no end in 30 s (the machine switches off before Dropbear closes the connection)'
     (out/'end-request.log').write_text(shlex.join(command)+'\n'+said+'\n')
-    started = time.monotonic()
-    while True:
-        time.sleep(5)
-        state = vaio_state(name)
-        if state is not None and state['uptime'] < before['uptime'] and state['slots'] is not None:
-            return state, time.monotonic()-started
-        if state is None and xp_telnet_answers(timeout=1):
-            raise SystemExit(f'{name}: XP answers on the cable, not Dross: GRUB started XP. '+vaio_unreachable(name))
-        if time.monotonic()-started > VAIO_TRIAL_LIMIT+VAIO_CONFIRM_LIMIT:
-            raise SystemExit(f'{name}: Dross is not back {(VAIO_TRIAL_LIMIT+VAIO_CONFIRM_LIMIT) // 60} minutes after the '
-                             'reboot. '+vaio_unreachable(name))
+    limit = VAIO_TRIAL_LIMIT+VAIO_CONFIRM_LIMIT
+    return vaio_new_start(name, before, limit, f'Dross is not back {limit // 60} minutes after the reboot.')
 
 
 def vaio_logs(name, out):
@@ -968,15 +979,9 @@ def run_vaio_dross(name, built, seconds):
 
 def vaio_restart_by_watchdog(name, out, before):
     """Waits for the machine to start again by itself (the watchdog GRUB armed for the trial) and Dross to answer."""
-    started = time.monotonic()
-    while True:
-        time.sleep(10)
-        state = vaio_state(name)
-        if state is not None and state['uptime'] < before['uptime'] and state['slots'] is not None:
-            return state, time.monotonic()-started
-        if time.monotonic()-started > VAIO_TRIAL_LIMIT:
-            raise SystemExit(f'{name}: the trial never booted OK and the machine has not come back on the previous '
-                             f'image. {vaio_unreachable(name)} Logs: {out}')
+    forget_report(name)
+    return vaio_new_start(name, before, VAIO_TRIAL_LIMIT, 'the trial never booted OK and the machine has not come back '
+                          f'on the previous image (logs: {out}).', every=10)
 
 
 def stop_vaio_dross(name, session):
