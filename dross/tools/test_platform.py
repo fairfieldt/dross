@@ -857,6 +857,18 @@ class VaioDross(unittest.TestCase):
             removals = [c for c in self.command.call_args_list if 'rm -f' in c.args[1]]
             self.assertEqual(len(removals), 1)
 
+    def test_a_reading_across_the_restart_with_the_trials_report_is_not_the_previous_images(self):
+        # boot-update restarted the machine quickly: a reading taken across it came from the next start, its report
+        # and result still the trial's. Only that start's own report, once written, ends the wait.
+        self.installed()
+        before = state(500, slots('boot', BOOT, OLD, f'{BOOT}-2'))
+        starting = state(150, slots('trial', BOOT, OLD, f'{BOOT}-2'), 'a trial start; confirming when init reports booted OK')
+        stale = state(30, slots('trial', BOOT, OLD, f'{BOOT}-2'), 'trial not confirmed: init never reported booted OK')
+        reverted = state(41, slots('previous', OLD, None), 'trial failed: stage 1 went back to the previous image')
+        with self.assertRaises(SystemExit) as raised:
+            self.run_vaio([before, None, starting, stale, stale, reverted, reverted])
+        self.assertIn('did not boot OK: the VAIO is back on its previous image', str(raised.exception))
+
     def test_to_xp_marks_the_slots_then_restarts_and_waits_for_xp(self):
         commands = []
 

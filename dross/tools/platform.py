@@ -1088,18 +1088,19 @@ def install_vaio_dross(name, built, dry=False):
         f'{time.monotonic() - started:.0f} s; the next start tries it once. Start it with: cargo xtask run {name}')
 
 
-def vaio_new_start(name, before, limit, message, every=5, since=None):
+def vaio_new_start(name, before, limit, message, every=5, since=None, stale=None):
     """Waits for Dross to answer from a new start, with boot-update's report written: SSH gone and back, or an uptime
     smaller than BEFORE's or than the seconds since SINCE (time.monotonic() before the restart was asked for, or this
-    call; the session BEFORE was read from has been up longer than that, and a start after it less). Returns that state
-    and the seconds it took; SystemExit with MESSAGE after LIMIT seconds, or if XP answers instead."""
+    call; the session BEFORE was read from has been up longer than that, and a start after it less). A report equal to
+    STALE (the last start's, where nothing removed it) is not this start's yet. Returns that state and the seconds it
+    took; SystemExit with MESSAGE after LIMIT seconds, or if XP answers instead."""
     started, gone = time.monotonic(), False
     since = started if since is None else since
     while True:
         time.sleep(every)
         state = vaio_state(name)
         gone = gone or state is None
-        if state is not None and state['slots'] is not None and (
+        if state is not None and state['slots'] is not None and (stale is None or state['slots'] != stale) and (
                 gone or state['uptime'] < before['uptime'] or state['uptime'] < time.monotonic()-since):
             return state, time.monotonic()-started
         if state is None and xp_telnet_answers(timeout=1):
@@ -1173,8 +1174,10 @@ def run_vaio_dross(name, built, seconds):
             break
         time.sleep(5)
         now = vaio_state(name)
-        if now is None:
-            # Going down unconfirmed: boot-update's restart after a trial that never booted OK, or the watchdog's.
+        if now is None or now['uptime'] < state['uptime']:
+            # Going down unconfirmed: boot-update's restart after a trial that never booted OK, or the watchdog's. A
+            # reading taken across the restart can come from the next start before its boot-update has rewritten the
+            # report and result, still the trial's: STATE stays the trial's own last reading.
             gone = True
             break
         state = now
@@ -1208,9 +1211,11 @@ def run_vaio_dross(name, built, seconds):
 def vaio_restart_by_watchdog(name, out, before):
     """Waits for the machine to start again by itself after a trial that never booted OK (boot-update's restart, or the
     watchdog GRUB armed for the trial) and Dross to answer. The restart may already be over: the new start is the one
-    up for less than BEFORE (the trial's last reading), and its report isn't removed first."""
+    up for less than BEFORE (the trial's last reading), and its report isn't removed first (one removed after "not
+    confirmed" could be the next start's, written as it started); until that start's boot-update rewrites it, it is
+    still the trial's, which isn't taken."""
     return vaio_new_start(name, before, VAIO_TRIAL_LIMIT, 'the trial never booted OK and the machine has not come back '
-                          f'on the previous image (logs: {out}).', every=10)
+                          f'on the previous image (logs: {out}).', every=10, stale=before['slots'])
 
 
 def stop_vaio_dross(name, session):
