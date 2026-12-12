@@ -233,9 +233,8 @@ pub fn boot_window(found: Window, counter: &Counter) -> Window {
 /// Speeds a residency report keeps apart: the table's, and any other the status leaf reports.
 pub const MAX_SEEN: usize = 8;
 
-/// Where the time went between two reports: at each speed, running and halted, as the idle loop sees it when it
-/// halts and when it wakes (`cpufreq.rs`). Each span is put at the speed read at its end; nothing here wakes the CPU.
-/// Then the window's share: the time it held the speed's floor above the slowest (powerd's hold while the machine is
+/// Where the time went between two reports: at each speed, running and halted, as `cpufreq.rs` puts each span (at
+/// the speed it read for it). Then the window's share: the time it held the speed's floor above the slowest (powerd's hold while the machine is
 /// in use), and how many times it was set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Residency {

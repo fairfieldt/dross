@@ -75,9 +75,9 @@ pub fn device_translation_invalidate(scope: u64) -> Result<(), dross_abi::Error>
 pub fn cpu_idle_enter() -> Option<u64> {
     #[cfg(target_arch = "aarch64")]
     return crate::board::cpufreq::idle_enter();
-    // LongRun's residency: the span before this was running.
+    // LongRun's residency since the last halt.
     #[cfg(target_arch = "x86")]
-    crate::board::cpufreq::look(false);
+    crate::board::cpufreq::look();
     #[cfg(not(target_arch = "aarch64"))]
     None
 }
@@ -86,10 +86,7 @@ pub fn cpu_idle_exit() {
     #[cfg(target_arch = "aarch64")]
     crate::board::cpufreq::idle_exit();
     #[cfg(target_arch = "x86")]
-    {
-        crate::board::wakes::halted();
-        crate::board::cpufreq::look(true);
-    }
+    crate::board::wakes::halted();
 }
 /// What the platform adds to the vitals line (`watch`), at `now` (ticks): on a 32-bit PC, LongRun's speed and window,
 /// what woke the CPU, and any interrupt line kept shut by an owner that hasn't answered.

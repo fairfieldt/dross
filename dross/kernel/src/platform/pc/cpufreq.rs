@@ -19,8 +19,11 @@
 //! powerd holds the speed at the top while the machine is in use and lets it go after (user/powerd/src/
 //! cpu_performance.rs), so the window changes with every burst of input: a change is counted for the vitals line,
 //! not logged; a refusal is logged. The vitals line also says where the time went since the line before: at each
-//! speed, and how much of it running, from a look at the speed whenever the idle loop halts and wakes
-//! (`longrun::Residency`; a CPUID each, nothing that wakes the CPU), and the share of it under a window with a floor.
+//! speed, and how much of it running, and the share of it under a window with a floor (`longrun::Residency`). The
+//! idle loop looks at the speed each time it is about to halt (a CPUID; nothing here wakes the CPU). Since the look
+//! before, the CPU halted (at the speed that look read) and then ran threads for what the scheduler counted
+//! (`sched::busy_ticks`, at the speed read now): a wake switches from the halted idle thread straight to the woken
+//! one (arch/i586/interrupts.rs), so the idle loop's own wake hook runs only once the threads are done.
 use super::longrun::{self, Counter, Registers, Residency, Table, Window};
 #[cfg(not(feature = "longrun-model"))]
 use {super::longrun::Status, crate::cpu};
@@ -65,22 +68,23 @@ use model::{Cpu, found};
 /// `longrun-model`, for QEMU only: LongRun in software, with the C1MSX's five speeds (vaio/HARDWARE.md), so that
 /// powerd's hold, the window, the vitals line's residency and cpu-speed-check run end to end without the machine.
 /// Off on a CPU not under a hypervisor. Its speed moves a step every `STEP_NS` toward the window's floor when that is
-/// above it, toward the top while the CPU runs and toward the bottom while it is halted (what `look` reports): a
-/// shape to exercise the code, not a claim about the Crusoe's own timing.
+/// above it, else toward the top over a step without a halt and toward the bottom over one with a halt: a shape to
+/// exercise the code, not a claim about the Crusoe's own timing.
 #[cfg(feature = "longrun-model")]
 mod model {
     use super::longrun::{self, Registers, Status};
-    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     /// Fastest first: MHz, mV, percent of the range.
     const SPEEDS: [(u32, u32, u32); 5] = [(867, 1300, 100), (800, 1250, 86), (667, 1200, 60), (533, 1100, 33), (367, 950, 0)];
     const STEP_NS: u64 = 10_000_000;
     static CTRL: AtomicU64 = AtomicU64::new(100 << 32);
     static FLAGS: AtomicU64 = AtomicU64::new(1);
     static READOUT: AtomicU64 = AtomicU64::new(4 << 32);
-    /// Index into SPEEDS, when it was last moved, and whether the CPU has been halted since then.
+    /// Index into SPEEDS; when it was last moved; the idle loop's halts so far, and at that move.
     static LEVEL: AtomicUsize = AtomicUsize::new(0);
     static MOVED: AtomicU64 = AtomicU64::new(0);
-    static HALTED: AtomicBool = AtomicBool::new(false);
+    static ENTERED: AtomicU64 = AtomicU64::new(0);
+    static ENTERED_AT_MOVE: AtomicU64 = AtomicU64::new(0);
 
     pub fn found() -> Option<(u32, u32)> {
         if !crate::cpu::Features::detect().hypervisor {
@@ -91,14 +95,14 @@ mod model {
         Some((867, 1 << 1 | 1 << 3))
     }
 
-    /// The CPU was halted (or ran) up to now, and does the other from now.
-    pub fn span(halted: bool) {
-        HALTED.store(halted, Ordering::Relaxed);
+    /// The idle loop is about to halt.
+    pub fn entered() {
         settle();
-        HALTED.store(!halted, Ordering::Relaxed);
+        ENTERED.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The speed's steps since it last moved, from the window and what the CPU did.
+    /// The speed's steps since it last moved, from the window and what the CPU did: it ran throughout if the idle loop
+    /// didn't halt in between, else it halted.
     fn settle() {
         let now = crate::time::now_ns();
         let steps = now.saturating_sub(MOVED.load(Ordering::Relaxed)) / STEP_NS;
@@ -106,6 +110,8 @@ mod model {
             return;
         }
         MOVED.store(now, Ordering::Relaxed);
+        let entered = ENTERED.load(Ordering::Relaxed);
+        let halted = ENTERED_AT_MOVE.swap(entered, Ordering::Relaxed) != entered;
         let ctrl = CTRL.load(Ordering::Relaxed);
         let (low, high) = ((ctrl & 0x7f) as u32, (ctrl >> 32 & 0x7f) as u32);
         // Indices of the slowest speed at or above the floor and the fastest at or below the top.
@@ -113,7 +119,7 @@ mod model {
         let ceiling = SPEEDS.iter().position(|s| s.2 <= high).unwrap_or(SPEEDS.len() - 1);
         let mut level = LEVEL.load(Ordering::Relaxed);
         for _ in 0..steps.min(SPEEDS.len() as u64) {
-            level = if level > floor || !HALTED.load(Ordering::Relaxed) { level.saturating_sub(1) } else { level + 1 };
+            level = if level > floor || !halted { level.saturating_sub(1) } else { level + 1 };
             level = level.clamp(ceiling, floor.max(ceiling));
         }
         LEVEL.store(level, Ordering::Relaxed);
@@ -166,16 +172,26 @@ struct Owner {
 }
 static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
 
-/// The residency since the last vitals line, and the ticks of the last look, the last window change and the line.
+/// The residency since the last vitals line; at the last look its ticks, the scheduler's busy ticks and the speed;
+/// the ticks of the last window change and of the line.
 struct Looks {
     residency: Residency,
     looked: u64,
+    busy: u64,
+    mhz: u32,
     window_since: u64,
     floored: bool,
     reported: u64,
 }
-static LOOKS: Mutex<Looks> =
-    Mutex::new(Looks { residency: Residency::new(), looked: 0, window_since: 0, floored: false, reported: 0 });
+static LOOKS: Mutex<Looks> = Mutex::new(Looks {
+    residency: Residency::new(),
+    looked: 0,
+    busy: 0,
+    mhz: 0,
+    window_since: 0,
+    floored: false,
+    reported: 0,
+});
 /// The kernel holds the window: the idle loop looks at the speed.
 static PRESENT: AtomicBool = AtomicBool::new(false);
 
@@ -236,24 +252,36 @@ pub fn init() {
     );
     *OWNER.lock() = Some(Owner { table, window, held });
     let now = crate::platform::ticks();
-    *LOOKS.lock() = Looks { residency: Residency::new(), looked: now, window_since: now, floored: window.low > 0, reported: now };
+    *LOOKS.lock() = Looks {
+        residency: Residency::new(),
+        looked: now,
+        busy: crate::sched::busy_ticks(0),
+        mhz: Cpu.status().mhz,
+        window_since: now,
+        floored: window.low > 0,
+        reported: now,
+    };
     PRESENT.store(true, Ordering::Release);
 }
 
-/// The idle loop is about to halt (`halted` false: the span before was running) or has woken (true: it was halted).
-/// Interrupts are off. Nothing on a CPU without LongRun.
-pub fn look(halted: bool) {
+/// The idle loop is about to halt, interrupts off: the span since the last look, halted and then running. One CPU (the
+/// 32-bit kernel starts no other). Nothing on a CPU without LongRun.
+pub fn look() {
     if !PRESENT.load(Ordering::Acquire) {
         return;
     }
     let Some(mut looks) = LOOKS.try_lock() else { return };
     #[cfg(feature = "longrun-model")]
-    model::span(halted);
+    model::entered();
     let now = crate::platform::ticks();
+    let busy = crate::sched::busy_ticks(0);
     let mhz = Cpu.status().mhz;
     let span = now.saturating_sub(looks.looked);
-    looks.looked = now;
-    looks.residency.span(mhz, span, halted);
+    let ran = busy.saturating_sub(looks.busy).min(span);
+    let halted_at = looks.mhz;
+    looks.residency.span(halted_at, span - ran, true);
+    looks.residency.span(mhz, ran, false);
+    (looks.looked, looks.busy, looks.mhz) = (now, busy, mhz);
 }
 
 /// The window changed to `window` (or, with `set` false, the span up to a report).

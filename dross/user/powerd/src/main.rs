@@ -62,8 +62,8 @@ fn steer_cpu(
         power.map_or(alloc::string::String::from("power source not known"), |p| alloc::format!("on {p:?}"))
     };
     match (result, sys::cpu_performance()) {
-        (Ok(()), Ok(s)) => println!("powerd: cpu window {low}-{high}% {leaning} {reason}; {} MHz {} mV", s.mhz, s.millivolts),
-        (result, state) => println!("powerd: cpu window {low}-{high}% {leaning} {reason}: {result:?}; now {state:?}"),
+        (Ok(()), Ok(s)) => println!("powerd: cpu window {low}-{high}% {leaning}, {reason}; {} MHz {} mV", s.mhz, s.millivolts),
+        (result, state) => println!("powerd: cpu window {low}-{high}% {leaning}, {reason}: {result:?}; now {state:?}"),
     }
 }
 
