@@ -128,13 +128,13 @@ finish, which for the system drive happens at the next restart, then shut Window
 - `test-qemu.py HOST DIR` builds and boots on the 32-bit kernel (KVM on HOST, or `ACCEL=tcg CPU=pentium`). The disk
   is VAIO-shaped, with data.img in pieces. The cases are `serve`, `readonly` and `refuse`; see its header.
 
-  `filedisk-export`, a relay only the test uses, writes the changed sectors and a hash of the whole disk out of
-  isa-debugcon. The host then checks every changed byte against data.img's clusters, runs e2fsck, and reads what
-  filetest wrote.
+  The disk is the primary master of QEMU's PIIX IDE, driven by atad as the VAIO's will be, so filedisk is tested on
+  the disk driver it will run on. Afterwards the host compares the image file with the one that went in, checks every
+  changed byte is inside data.img's clusters, runs e2fsck, and reads what filetest wrote.
 
 ## Not yet proven
 
 - **XP's own NTFS.** Every volume in the tests was made by mkntfs and written by libntfs-3g, not by Windows.
 - **Real journal and hibernation states.** The `$LogFile` restart pages and `hiberfil.sys` contents XP leaves are
   modelled on ntfs-3g's checks, not taken from a machine.
-- **The VAIO's disk server.** atad, the IDE driver, is not used here; ramdiskd stands in.
+- **The VAIO's disk controller.** atad was driven only on QEMU's PIIX IDE, not the VAIO's own controller.

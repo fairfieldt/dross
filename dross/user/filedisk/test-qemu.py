@@ -2,27 +2,29 @@
 """Tests filedisk on the 32-bit x86 kernel in QEMU, on a disk shaped like the VAIO's, and checks the disk afterwards.
 
   test-qemu.py HOST DIR [CASE...]       from this machine: builds, makes the disk on HOST (which has mkntfs and
-                                        libntfs-3g), boots each case there (i586/run-remote.sh) and checks what comes back
+                                        libntfs-3g), boots each case there (i586/run-remote.sh) and checks the disk
+                                        image QEMU wrote
   ACCEL=tcg CPU=pentium test-qemu.py HOST DIR    the same on QEMU's own Pentium, which faults on what KVM lets through
   test-qemu.py disk DIR                 on HOST, in DIR: makes vaio.disk around DIR/data.img (what the line above runs)
 
 The disk: an MBR with partition 1 NTFS at sector 63 (XP's C:: boot.ini, pagefile.sys, a clean hiberfil.sys, Windows'
 folders and \\dross with the kernel and bundle beside data.img), and an extended partition holding a small NTFS D:.
 data.img is an ext4 image (linux/mkroot.py, the files user/filetest expects), copied in by libntfs-3g after the free
-space was cut into holes, so that it lies in pieces. ramdiskd serves the disk from a boot module; filedisk-export, a
-test relay, passes it on and, when init asks, writes the whole disk out of QEMU's isa-debugcon into a file on HOST.
+space was cut into holes, so that it lies in pieces. It is the primary master of QEMU's PIIX IDE, which atad drives
+as it will the VAIO's disk; after the run the image file is the disk as the guest left it.
 
-  serve     filedisk serves data.img writable to fsd. filetest writes through it; filedisk is restarted, fsd is
-            restarted (unmounts clean through the new run, checks and mounts again), filedisk is killed (a crash:
-            init starts it again) and restarted once more; filetest finds everything it wrote; fsd stops clean. The
-            disk comes back, and every byte that changed must be inside data.img's clusters; data.img must pass
+  serve     filedisk serves data.img writable to fsd. filetest writes through it. Then, each time with fsd restarted
+            after it so that its unmount and mount go through what changed: filedisk restarted, filedisk killed (a
+            crash: init starts it again) and restarted, atad restarted and atad killed under filedisk (filedisk
+            reconnects, finds the file again and sends the request again). filetest finds everything it wrote; fsd
+            stops clean. Every byte of the disk that changed must be inside data.img's clusters; data.img must pass
             e2fsck and hold what filetest wrote.
-  readonly  the same file as \\DROSS\\DATA.IMG pinned to partition 1, without %writable: fsd checks and mounts it read
-            only. The disk that comes back must be the disk that went in, byte for byte.
+  readonly  the same file as \\DROSS\\DATA.IMG pinned to partition 1, without %writable (atad's line has it): fsd
+            checks and mounts it read only. The disk must be the disk that went in, byte for byte.
   refuse    the same disk with hiberfil.sys saying Windows is hibernated: filedisk logs why it won't serve and what to
             do from Windows.
 
-Logs and dumps land in target/filedisk/qemu/, named for the case, KVM or TCG and the time.
+Logs and disks land in target/filedisk/qemu/, named for the case, KVM or TCG and the time.
 """
 import hashlib
 import importlib.util
@@ -47,95 +49,81 @@ else:
     SBIN = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
 
 # The disk's partitions, in sectors and MiB.
-# Small, as the guest has 112 MB and the disk is there twice: the boot module, and ramdiskd's copy.
 P1_START, P1_MIB, D_MIB, EBR_GAP, TAIL = 63, 19, 2, 63, 64
 DATA_MIB = 12
 FILLER = 64 << 10
 # Programs by package, and the features their programs need.
-PACKAGES = {'ramdiskd': 'ramdiskd', 'filedisk': 'filedisk', 'filedisk-export': 'filedisk', 'fsd': 'fsd', 'filetest': 'filetest',
-            'initctl-fixture': 'service-check', 'memory-check': 'service-check'}
-FEATURES = ['ramdiskd/native', 'filedisk/native']
+PACKAGES = {'atad': 'atad', 'filedisk': 'filedisk', 'fsd': 'fsd', 'filetest': 'filetest', 'initctl-fixture': 'service-check',
+            'memory-check': 'service-check'}
+FEATURES = ['filedisk/native']
 
-COMMON = '''channel disk
-channel raw
+COMMON = '''ioport ata-command 0x1f0 8
+ioport ata-control 0x3f6 1
+gsi ata-irq 14 1
+channel disk
 channel file
-channel export
-channel exported
 channel fsadmin
 channel fsready
-ioport debugcon 0xe9 1
-service ramdiskd @disk=disk @module/vaio.disk=image
-service filedisk-export @disk=block @raw=disk @export=export @exported=exported @debugcon=port @module/vaio.disk=original
+service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @disk=block %writable=1 %stop-ms=15000 %end-stop=1
 '''
-MEMORY = 'native-check memory-check 0 @boot-log=system %at={0} %least=8'
+MEMORY = 'native-check memory-check 0 @boot-log=system %at={0} %least=16'
 FSD = 'service fsd @file=block @fsadmin=services @fsready=ready %check=1 %epoch=$boot-epoch'
-CONTROL = 'native-check initctl-fixture 0 @{0}=initctl %role=restart %target={1}'
-DUMP = '''send export dump
-require exported 600000 646f6e65
-'''
+CONTROL = 'native-check initctl-fixture 0 @c{0}=initctl %role=restart %target={1}'
 DATA = r'/dross/data\.img'
 SERVING = r'filedisk: run {0}, generation 0x[0-9a-f]+: serving {1} {2}: partition 1 \(NTFS 3\.1, 4096-byte clusters, MFT record [0-9]+\): {3} bytes in [0-9]+ pieces, [0-9]+ on the disk; {4}'
-DUMPED = r'filedisk-export: dumped [0-9]+ sectors \([0-9]+ changed\) in [0-9]+ ms, fnv1a64 [0-9a-f]{16}'
-CASES = {
-    'serve': (COMMON + f'''channel first
+SIZE = DATA_MIB << 20
+# Restarts in the serve case, in order: (target, op). fsd's restart after each one makes its unmount (writes) and
+# mount (reads) go through what was restarted.
+STEPS = [('filedisk', ''), ('fsd', ''), ('filedisk', ' %op=kill'), ('fsd', ''), ('filedisk', ''), ('fsd', ''),
+         ('atad', ''), ('fsd', ''), ('atad', ' %op=kill'), ('fsd', '')]
+SERVE_CONF = COMMON + ''.join(f'channel c{i}\ninitctl c{i}\n' for i in range(len(STEPS) + 1)) + f'''channel first
 channel second
-channel c1
-channel c2
-channel c3
-channel c4
-channel c5
-initctl c1
-initctl c2
-initctl c3
-initctl c4
-initctl c5
-service filedisk @raw=block @file=disk %file=/dross/data.img %writable=1
+service filedisk @disk=block @file=disk %file=/dross/data.img %writable=1
 broker @fsadmin=admin/files @first=view/first @second=view/second %rules/first=files:files %rules/second=files:files
 {FSD} %writable=1 %files-root=/docs
 wait fsready 30000
 {MEMORY.format('mounted')}
 native-check filetest 0 @first=files-view %phase=write
-{CONTROL.format('c1', 'filedisk')}
-{CONTROL.format('c2', 'fsd')}
-{CONTROL.format('c3', 'filedisk')} %op=kill
-{CONTROL.format('c4', 'filedisk')}
-native-check filetest 0 @second=files-view %phase=verify
-{CONTROL.format('c5', 'fsd')} %op=stop
-{DUMP}{MEMORY.format('dumped')}
+''' + ''.join(CONTROL.format(i, target) + op + '\n' for i, (target, op) in enumerate(STEPS)) + f'''native-check filetest 0 @second=files-view %phase=verify
+{CONTROL.format(len(STEPS), 'fsd')} %op=stop
+{MEMORY.format('stopped')}
 reboot
-''', [r'filedisk-export: run 1: passing [0-9]+ sectors through',
-      r'filedisk: partition 1: NTFS, holds /dross/data\.img', r'filedisk: partition 5: NTFS, no /dross/data\.img',
-      SERVING.format(1, DATA, 'writable', DATA_MIB << 20, 'a new window'),
-      'fsd: check: clean', 'fsd: ext4 ready', 'filetest: 0 failed',
-      'init: service filedisk: start 2', SERVING.format(2, DATA, 'writable', DATA_MIB << 20, "the last run's window"),
-      'fsd: stopping: unmounted clean', 'init: service fsd: start 2',
-      # init counts a restart done when the new run starts: fsd's second mount may finish after filedisk's kill
-      # (it did under TCG), so its lines are counted below rather than placed.
-      'init: service filedisk: start 3', SERVING.format(3, DATA, 'writable', DATA_MIB << 20, 'a new window'),
-      'init: service filedisk: start 4', SERVING.format(4, DATA, 'writable', DATA_MIB << 20, "the last run's window"),
-      'the large file lasted', 'filetest: 0 failed', 'fsd: stopping: unmounted clean', DUMPED,
-      r'require exported 600000 646f6e65: Ok\("done"\)', 'init: all checks passed']),
-    'readonly': (COMMON + f'''service filedisk @raw=block @file=disk %file=\\DROSS\\DATA.IMG %partition=1
+'''
+CASES = {
+    # init calls a restart done once the new run starts, so what a run does after its start may come after init's
+    # next step (fsd's mount finished after filedisk's kill under TCG): only init's own steps are placed in order, and
+    # the rest are counted (COUNTS).
+    'serve': (SERVE_CONF, [
+        r'filedisk: partition 1: NTFS, holds /dross/data\.img', r'filedisk: partition 5: NTFS, no /dross/data\.img',
+        SERVING.format(1, DATA, 'writable', SIZE, 'a new window'), 'filetest: 0 failed',
+        'init: service filedisk: start 2', SERVING.format(2, DATA, 'writable', SIZE, "the last run's window"),
+        'init: service fsd: start 2',
+        'init: service filedisk: start 3', SERVING.format(3, DATA, 'writable', SIZE, 'a new window'),
+        'init: service fsd: start 3',
+        'init: service filedisk: start 4', SERVING.format(4, DATA, 'writable', SIZE, "the last run's window"),
+        'init: service fsd: start 4', 'init: service atad: start 2', 'init: service fsd: start 5',
+        'init: service atad: start 3', 'init: service fsd: start 6',
+        'the large file lasted', 'filetest: 0 failed', 'init: initctl: Stop fsd: done', 'init: all checks passed']),
+    'readonly': (COMMON + f'''service filedisk @disk=block @file=disk %file=\\DROSS\\DATA.IMG %partition=1
 broker @fsadmin=admin/files
 {FSD}
 wait fsready 30000
-{DUMP}reboot
+reboot
 ''', [r'filedisk: partition 1: NTFS, holds \\DROSS\\DATA\.IMG',
-      SERVING.format(1, r'\\DROSS\\DATA\.IMG', 'read-only', DATA_MIB << 20, 'a new window'),
-      'fsd: check: clean', 'fsd: ext4 ready', DUMPED, r'require exported 600000 646f6e65: Ok\("done"\)',
-      'init: all checks passed']),
-    'refuse': ('''channel disk
-channel file
-service ramdiskd @disk=disk @module/vaio.disk=image
-service filedisk @disk=block @file=disk %file=/dross/data.img %writable=1
+      SERVING.format(1, r'\\DROSS\\DATA\.IMG', 'read-only', SIZE, 'a new window'),
+      'fsd: check: clean', 'fsd: ext4 ready', 'init: all checks passed']),
+    'refuse': (COMMON + '''service filedisk @disk=block @file=disk %file=/dross/data.img %writable=1
 sleep 3000
 reboot
 ''', [r'filedisk: not serving /dross/data\.img: partition 1: Windows is hibernated \(hiberfil\.sys holds a saved session\)\. '
       r'Start Windows \(it resumes\), then shut it down from the Start menu', 'init: all checks passed']),
 }
 # Lines each case's log must have at least so many of, wherever they fall.
-COUNTS = {'serve': {'fsd: check: clean': 2, 'fsd: ext4 ready': 2, 'fsd: stopping: unmounted clean': 2,
-                    "fsd: the disk's provider restarted: the same disk, and what its last run lost is sent again": 1}}
+COUNTS = {'serve': {'fsd: check: clean': 6, 'fsd: ext4 ready': 6, 'fsd: stopping: unmounted clean': 6,
+                    # filedisk's kill, as fsd sees it: the unasked ESTALE, then the same disk.
+                    "fsd: the disk's provider restarted: the same disk, and what its last run lost is sent again": 1,
+                    # atad's restart and kill, as filedisk sees them.
+                    "the disk's server restarted; the file is where it was (the same disk): sending again": 2}}
 FAILURES = re.compile('panic|FAIL|MISMATCH|STALE|not serving|stray answer')
 EXPECTED_FAILURES = {'refuse': re.compile('not serving')}
 PASSED = 'run-qemu.sh: passed'
@@ -152,8 +140,8 @@ def make_disk(directory):
     ext_start = P1_START + p1_sectors
     p5 = ext_start + EBR_GAP
     ext_end = p5 + d_sectors
-    # A whole number of pages: ramdiskd's disk is its module's memory, which is.
-    total = ext_end + TAIL + (-(ext_end + TAIL)) % 8
+    # Not a whole number of 4 KiB blocks, as a real disk's size need not be.
+    total = ext_end + TAIL
 
     c = directory / 'c.ntfs'
     mf.mkntfs(c, P1_MIB, 4096, P1_START, 'VAIOXP')
@@ -247,7 +235,7 @@ def build():
     modules.mkdir(parents=True, exist_ok=True)
     for name in PACKAGES:
         (modules / name).write_bytes(compact((release / name).read_bytes()))
-    return modules, release
+    return modules
 
 
 def data_image():
@@ -280,9 +268,9 @@ def remote_disk(host, directory):
     return disk, info
 
 
-def bundle(case, conf, modules, disk_path):
+def bundle(case, conf, modules):
     programs = {words[1] for words in (line.split() for line in conf.splitlines()) if words and words[0] in ('service', 'native-check')}
-    items = [f'{name}={modules / name}' for name in sorted(programs)] + [f'vaio.disk={disk_path}']
+    items = [f'{name}={modules / name}' for name in sorted(programs)]
     script = OUT / f'{case}.conf'
     script.write_text(conf)
     run('i586/build.sh', 'bundle', f'filedisk-{case}', script, *items, stdout=subprocess.DEVNULL)
@@ -309,38 +297,8 @@ def judge(case, wanted, said, log):
     return problems, text
 
 
-def fnv(data):
-    value = 0xcbf29ce484222325
-    for byte in data:
-        value = ((value ^ byte) * 0x100000001b3) & 0xffffffffffffffff
-    return value
-
-
-def unpack(dump_path, disk):
-    """The guest's disk: `disk` with the dump's changed sectors put in, its framing checked; and the hash the guest
-    gave all of it. ramdiskd's disk is whole pages: any sectors past `disk` start as zeros."""
-    raw = dump_path.read_bytes()
-    head = re.match(rb'FILEDISK-DUMP ([0-9]+) changed\n', raw)
-    if not head or int(head.group(1)) * SECTOR < len(disk):
-        raise ValueError(f'the dump starts {raw[:40]!r}')
-    after = bytearray(disk) + bytes(int(head.group(1)) * SECTOR - len(disk))
-    at = head.end()
-    record = re.compile(rb'@([0-9]+) ([0-9]+)\n')
-    while found := record.match(raw, at):
-        lba, count = int(found.group(1)), int(found.group(2))
-        data = raw[found.end():found.end() + count * SECTOR]
-        if len(data) != count * SECTOR or (lba + count) * SECTOR > len(after):
-            raise ValueError(f'a record of sectors {lba}+{count} is cut short or past the disk')
-        after[lba * SECTOR:(lba + count) * SECTOR] = data
-        at = found.end() + len(data)
-    end = re.fullmatch(rb'\nFILEDISK-END ([0-9a-f]{16})\n', raw[at:])
-    if not end:
-        raise ValueError(f'the dump ends {raw[at:at + 40]!r} at byte {at} of {len(raw)}')
-    return bytes(after), end.group(1).decode()
-
-
 def changed_ranges(before, after):
-    """(start, length) of every run of bytes that differ, by 512-byte sectors and then exactly."""
+    """[start, length] of every run of bytes that differ, found by 512-byte sectors and then exactly."""
     out = []
     for sector in range(len(before) // SECTOR):
         a, b = before[sector * SECTOR:(sector + 1) * SECTOR], after[sector * SECTOR:(sector + 1) * SECTOR]
@@ -360,47 +318,37 @@ def filetest_pattern(length):
     return bytes((at ^ (at >> 8) ^ (at >> 16)) & 0xff for at in range(length))
 
 
-def check_disk(case, disk, info, dump_path, text):
-    """What is wrong with the disk that came back."""
+def check_disk(case, disk, info, after_path):
+    """What is wrong with the disk image QEMU wrote, and a line saying what it holds."""
     problems = []
-    try:
-        after, said = unpack(dump_path, disk)
-    except (OSError, ValueError) as error:
-        return [f'the dump: {error}'], ''
-    logged = re.findall(r'filedisk-export: dumped [0-9]+ sectors \([0-9]+ changed\) in [0-9]+ ms, fnv1a64 ([0-9a-f]{16})', text)
-    if not logged or logged[-1] != said or f'{fnv(after):016x}' != said:
-        problems.append(f'the dump\'s hash {said} is not the log\'s {logged[-1:]} or its bytes\' {fnv(after):016x}')
-    if after[len(disk):].strip(b'\0'):
-        problems.append('the sectors past the disk image (ramdiskd\'s page padding) changed')
-    after = after[:len(disk)]
+    after = after_path.read_bytes() if after_path.exists() else b''
+    if len(after) != len(disk):
+        return [f'the disk that came back is {len(after)} bytes, not {len(disk)}'], ''
     changes = changed_ranges(disk, after)
-    inside = [(start, length) for start, length in info['data']]
+    inside = info['data']
     outside = [(s, n) for s, n in changes if not any(s >= a and s + n <= a + m for a, m in inside)]
-    changed = sum(n for _, n in changes)
-    report = f'{changed} bytes changed in {len(changes)} runs, {sum(n for _, n in outside)} of them outside data.img'
+    report = f'{sum(n for _, n in changes)} bytes changed in {len(changes)} runs, {sum(n for _, n in outside)} of them outside data.img'
     if outside:
         problems.append(f'bytes outside data.img changed: {outside[:8]}')
     if case == 'readonly' and changes:
         problems.append(f'a read-only run changed the disk: {changes[:8]}')
     if case == 'serve':
-        image = b''.join(after[start:start + length] for start, length in info['data'])
-        extracted = OUT / f'{dump_path.stem}.data.img'
-        extracted.write_bytes(image)
+        extracted = OUT / f'{after_path.stem}.data.img'
+        extracted.write_bytes(b''.join(after[start:start + length] for start, length in inside))
         fsck = subprocess.run([SBIN / 'e2fsck', '-fn', extracted], capture_output=True, text=True)
         report += f'; e2fsck -fn: exit {fsck.returncode}'
         if fsck.returncode != 0:
             problems.append(f'e2fsck: {fsck.stdout.strip()[-400:]} {fsck.stderr.strip()[-200:]}')
 
-        def cat(path):
-            return subprocess.run([SBIN / 'debugfs', '-R', f'cat {path}', extracted], capture_output=True).stdout
-        large = cat('/docs/large.bin')
-        stat = subprocess.run([SBIN / 'debugfs', '-R', 'stat /docs/made/script', extracted], capture_output=True, text=True).stdout
-        listing = subprocess.run([SBIN / 'debugfs', '-R', 'ls /docs', extracted], capture_output=True, text=True).stdout
+        def debugfs(request, text=False):
+            return subprocess.run([SBIN / 'debugfs', '-R', request, extracted], capture_output=True, text=text).stdout
+        listing = debugfs('ls /docs', True)
         found = {
-            'large.bin is filetest\'s 3 MiB pattern': large == filetest_pattern(3 << 20),
-            'made/second.txt is "repl"': cat('/docs/made/second.txt') == b'repl',
-            'made/script is "#!/bin/sh" with mode 0755': cat('/docs/made/script') == b'#!/bin/sh\n' and 'Mode:  0755' in stat,
-            'hello.txt is as it was': cat('/docs/hello.txt') == b'hello\n',
+            "large.bin is filetest's 3 MiB pattern": debugfs('cat /docs/large.bin') == filetest_pattern(3 << 20),
+            'made/second.txt is "repl"': debugfs('cat /docs/made/second.txt') == b'repl',
+            'made/script is "#!/bin/sh" with mode 0755': debugfs('cat /docs/made/script') == b'#!/bin/sh\n'
+                and 'Mode:  0755' in debugfs('stat /docs/made/script', True),
+            'hello.txt is as it was': debugfs('cat /docs/hello.txt') == b'hello\n',
             'gone.txt and many/ are gone': ' gone.txt ' not in listing and ' many ' not in listing,
         }
         report += '; ' + ', '.join(f'{what}: {"yes" if ok else "NO"}' for what, ok in found.items())
@@ -417,7 +365,7 @@ def main():
     accel = os.environ.get('ACCEL', 'kvm')
     stamp = time.strftime('%Y%m%d-%H%M%S')
     OUT.mkdir(parents=True, exist_ok=True)
-    modules, _ = build()
+    modules = build()
     disk, info = remote_disk(host, directory)
     print(f'vaio.disk: {info["sectors"]} sectors; data.img in {len(info["data"])} pieces on the disk')
     hibernated = bytearray(disk)
@@ -426,19 +374,21 @@ def main():
     failed = []
     for case in cases:
         conf, wanted = CASES[case]
-        bundle(case, conf, modules, OUT / ('hibernated.disk' if case == 'refuse' else 'vaio.disk'))
+        bundle(case, conf, modules)
         name = f'{case}-{accel}-{stamp}'
-        log, dump = OUT / f'{name}.log', OUT / f'{name}.dump'
-        extra = [] if case == 'refuse' else ['-chardev', f'file,id=dump,path={case}.dump', '-device', 'isa-debugcon,iobase=0xe9,chardev=dump']
-        said = subprocess.run([DROSS / 'i586/run-remote.sh', host, directory, f'filedisk-{case}', log, *extra],
-                              stderr=subprocess.PIPE, text=True, env={'TIMEOUT': '900' if accel == 'tcg' else '300', **os.environ}).stderr
+        log = OUT / f'{name}.log'
+        image = 'hibernated.disk' if case == 'refuse' else 'vaio.disk'
+        said = subprocess.run([DROSS / 'i586/run-remote.sh', host, directory, f'filedisk-{case}', log,
+                               '-drive', f'file={image},if=ide,index=0,format=raw'], stderr=subprocess.PIPE, text=True,
+                              env={**os.environ, 'FILES': str(OUT / image), 'TIMEOUT': '900' if accel == 'tcg' else '300'}).stderr
         problems, text = judge(case, wanted, said, log)
         report = ''
         if case != 'refuse':
-            subprocess.run(['scp', '-q', f'{host}:{directory}/{case}.dump', dump], check=False)
-            subprocess.run(['ssh', '-o', 'BatchMode=yes', host, f'rm -f {directory}/{case}.dump'], check=False)
-            more, report = check_disk(case, disk, info, dump, text)
+            after = OUT / f'{name}.disk'
+            subprocess.run(['scp', '-q', f'{host}:{directory}/{image}', after], check=False)
+            more, report = check_disk(case, disk, info, after)
             problems += more
+        subprocess.run(['ssh', '-o', 'BatchMode=yes', host, f'rm -f {directory}/{image}'], check=False)
         memory = re.findall(r'memory-check: (\S+: [0-9]+ MiB free of [0-9]+)', text)
         print(f'{case}: {"FAILED" if problems else "passed"}; {report}; {"; ".join(memory)}; {log.relative_to(DROSS)}')
         for problem in problems:

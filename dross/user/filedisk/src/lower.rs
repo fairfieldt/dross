@@ -1,4 +1,4 @@
-//! filedisk's block client: the whole disk, from the block server below it (atad on the VAIO, ramdiskd in tests), on
+//! filedisk's block client: the whole disk, from the block server below it (atad, the IDE driver), on
 //! the block channel (dross_rt::protocol::block). The one part of the library that makes system calls.
 //!
 //! One request is outstanding at a time, and each is answered before the next is sent. A run starts by sending RESET

@@ -2,7 +2,7 @@
 //! C:\dross\data.img, which fsd mounts. See README.md.
 //!
 //! Bootstrap:
-//!   `block`        the whole disk: a channel to its block server (atad; ramdiskd in tests), as fsd's `block` is
+//!   `block`        the whole disk: a channel to its block server (atad), as fsd's `block` is
 //!   `disk`         the channel this serves the file on (fsd's `@...=block`)
 //!   `%file`        the file's path from the partition's root, `/` or `\`, without case: `%file=/dross/data.img`
 //!   `%partition=N` only this partition (1-4 primary, 5 on logical); without it, the one NTFS or FAT32 partition
