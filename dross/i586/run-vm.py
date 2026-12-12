@@ -56,7 +56,7 @@ def command(disk, log, monitor, accel, cpu, memory, vnc):
             *[word for n, addr in enumerate(OHCI) for word in ('-device', f'pci-ohci,id=ohci{n},addr={addr}')],
             '-device', 'usb-kbd,bus=ohci0.0', '-device', 'usb-mouse,bus=ohci1.0',
             '-nic', 'none', '-device', f'rtl8139,addr={RTL8139}',
-            '-serial', f'file:{log}', '-monitor', 'none', '-qmp', f'unix:{monitor},server=on,wait=off',
+            '-audio', 'none', '-serial', f'file:{log}', '-monitor', 'none', '-qmp', f'unix:{monitor},server=on,wait=off',
             '-no-reboot', *(['-vnc', f'{vnc},password=on'] if vnc else ['-display', 'none'])]
 
 
