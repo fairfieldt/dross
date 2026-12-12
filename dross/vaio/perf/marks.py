@@ -20,7 +20,7 @@ from pathlib import Path
 
 RECORD = struct.Struct('<6IQ')
 STAGES = {1: 'INPUT', 2: 'INJECTED', 3: 'SEAT', 4: 'DELIVERED', 5: 'APP_INPUT', 6: 'APP_PRESENT', 7: 'PRESENT',
-          8: 'COMPOSE', 9: 'COMPOSED', 10: 'COPIED', 11: 'SCANOUT', 12: 'MODE', 20: 'SCENARIO'}
+          8: 'COMPOSE', 9: 'COMPOSED', 10: 'COPIED', 11: 'SCANOUT', 12: 'MODE', 13: 'LINE', 20: 'SCENARIO'}
 NUMBER = {name: number for number, name in STAGES.items()}
 KIND_KEY, KIND_MOTION, KIND_BUTTON, KIND_WHEEL, KIND_POINTER, KIND_OTHER = 1, 2, 3, 4, 5, 15
 RELEASE = 1 << 15
@@ -320,17 +320,26 @@ def memory(sample):
     return {k: m.get(k) for k in ('MemFree', 'MemAvailable', 'MemTotal') if k in m}
 
 
-def scenario_marks(trace):
+def scenario_marks(trace, first=0):
     """The scenarios' start and end marks: {scenario: {'start': t, 'end': t}}, from the injector's MARK and END steps
-    and the runner's writes to /dev/trace (SCENARIO, id the scenario's number, arg2 1 at its start and 2 at its end)."""
+    and the runner's writes to /dev/trace (SCENARIO, id the scenario's number, arg2 1 at its start and 2 at its end),
+    among records from number `first` on (an earlier run in the same session has the same numbers)."""
     out = defaultdict(dict)
     for m in trace.by_stage[NUMBER['SCENARIO']]:
         phase = {1: 'start', 2: 'end'}.get(m.arg2)
-        if phase:
+        if phase and m.number >= first:
             out[m.id].setdefault(phase, m.time)
-            if phase == 'end':
-                out[m.id]['end'] = m.time
     return out
+
+
+def first_record(trace, meta):
+    """Where this run's records start: run.json says, or (a run from before it did) the latest start of its first
+    scenario."""
+    if meta.get('first_record') is not None:
+        return meta['first_record']
+    number = meta['scenarios'][0]['number'] if meta.get('scenarios') else 1
+    starts = [m.number for m in trace.by_stage[NUMBER['SCENARIO']] if m.id == number and m.arg2 == 1]
+    return starts[-1] if starts else 0
 
 
 def analyze(run):
@@ -339,7 +348,8 @@ def analyze(run):
     run = Path(run)
     meta = json.loads((run/'run.json').read_text())
     trace = Trace(decode((run/'trace.bin').read_bytes()))
-    marks = scenario_marks(trace)
+    first = first_record(trace, meta)
+    marks = scenario_marks(trace, first)
     summary = {'source': meta.get('source'), 'target': meta.get('target'), 'label': meta.get('label'),
                'mode': trace.mode, 'scan_line_read': trace.lines,
                'glass': ('the scan reaching the last damaged row (SCANOUT line and MODE)' if trace.lines else
@@ -378,9 +388,9 @@ def analyze(run):
             if scenario.get('bursts') and key in ('key press', 'modifier'):
                 # A key that opens or closes a window answers with a burst of frames (settled_ms), and the window it
                 # closes presents next when it opens again: a present is no answer to one key here.
-                for name in ('app', 'app_to_server', 'server_wait', 'compose', 'copy', 'to_glass', 'input_to_copied',
-                             'input_to_glass', 'seat_to_compose'):
-                    result['inputs'][key]['stages_ms'][name] = {'n': 0}
+                for stage in ('app', 'app_to_server', 'server_wait', 'compose', 'copy', 'to_glass', 'input_to_copied',
+                              'input_to_glass', 'seat_to_compose'):
+                    result['inputs'][key]['stages_ms'][stage] = {'n': 0}
                 result['inputs'][key]['reached_glass'] = None
         active = None
         moving = [c for c in all_chains if c['kind'] in ('pointer', 'wheel') and 'seat' in c]
@@ -403,18 +413,34 @@ def analyze(run):
                     bursts.append(last['glass'] - c['input'])
         if bursts:
             result['settled_ms'] = stats(bursts)
+        result['lines_shut'] = lines_shut(trace, start, end)
         launches = scenario.get('launches')
         if launches:
-            result['launches'] = [launch_result(trace, l) for l in launches]
+            result['launches'] = [launch_result(trace, l, first) for l in launches]
         summary['scenarios'][name] = result
     return summary
 
 
-def launch_result(trace, launch):
+def lines_shut(trace, start, end):
+    """The interrupt lines the kernel marked shut 4 ms or more (LINE) between start and end: per line, how many times,
+    the longest, and which processes answered (their ids)."""
+    out = {}
+    for m in trace.by_stage[NUMBER['LINE']]:
+        if start <= m.time <= end:
+            line = out.setdefault(str(m.id), {'count': 0, 'longest_ms': 0.0, 'answered_by': []})
+            line['count'] += 1
+            line['longest_ms'] = max(line['longest_ms'], round(m.arg / 1000, 2))
+            if m.process not in line['answered_by']:
+                line['answered_by'].append(m.process)
+    return out
+
+
+def launch_result(trace, launch, first=0):
     """An app's start: from the runner's mark (just before `open APP`) to the first frame with a present from a
     connection newer than any the window server had before it, and to the last frame of that connection's first
     burst."""
-    mark = next((m for m in trace.by_stage[NUMBER['SCENARIO']] if m.id == launch['mark'] and m.arg2 == 3), None)
+    mark = next((m for m in trace.by_stage[NUMBER['SCENARIO']]
+                 if m.id == launch['mark'] and m.arg2 == 3 and m.number >= first), None)
     out = {'app': launch['app'], 'pass': launch['pass']}
     if mark is None:
         out['error'] = 'no mark'
@@ -507,6 +533,12 @@ def markdown(summary):
                          + f'compose p50/p95 {f["compose"].get("p50")}/{f["compose"].get("p95")} ms; '
                          f'copy p50/p95/max {f["copy"].get("p50")}/{f["copy"].get("p95")}/{f["copy"].get("max")} ms; '
                          f'pixels copied p50/max {f["pixels"].get("p50")}/{f["pixels"].get("max")}.')
+        if s.get('lines_shut'):
+            lines.append('Interrupt lines shut 4 ms or more: ' + '; '.join(
+                f'line {n} {l["count"]} times, longest {l["longest_ms"]} ms (answered by process {", ".join(map(str, l["answered_by"]))})'
+                for n, l in sorted(s['lines_shut'].items(), key=lambda kv: int(kv[0]))) + '.')
+        elif 'lines_shut' in s:
+            lines.append('No interrupt line shut 4 ms or more.')
         if s.get('burst_ms') is not None:
             lines.append(f'From the last key to the last frame it set off: {s["burst_ms"]} ms.')
         if s.get('settled_ms'):
@@ -553,6 +585,8 @@ def flatten(summary):
                 out[f'{name}: settled {p}'] = s['settled_ms'][p]
         if s.get('cpu_busy_percent') is not None:
             out[f'{name}: CPU busy %'] = s['cpu_busy_percent']
+        for n, l in (s.get('lines_shut') or {}).items():
+            out[f'{name}: line {n} longest shut ms'] = l['longest_ms']
         after = (s.get('memory_kb', {}).get('after') or {}).get('MemFree')
         if after is not None:
             out[f'{name}: free KiB after'] = after

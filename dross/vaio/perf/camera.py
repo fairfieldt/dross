@@ -118,7 +118,7 @@ def trace_flips(run):
     meta = json.loads((run/'run.json').read_text())
     trace = marks.Trace(marks.decode((run/'trace.bin').read_bytes()))
     scenario = next(s for s in meta['scenarios'] if s['name'] == 'camera')
-    span = marks.scenario_marks(trace)[scenario['number']]
+    span = marks.scenario_marks(trace, marks.first_record(trace, meta))[scenario['number']]
     out = []
     for c in marks.chains(trace, span['start'], span['end']):
         if c['kind'] == 'key' and not c.get('release') and c.get('usage') in (0x1a, 0x05):  # w, b

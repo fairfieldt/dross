@@ -356,6 +356,11 @@ impl Interrupt {
             at.longest = shut;
             at.longest_by = Arc::downgrade(&answering);
         }
+        // A long shut goes in the trace too (dross_abi::trace::LINE), so a run sees when, not only the longest.
+        let shut_us = crate::time::ticks_to_ns(shut) / 1000;
+        if opened && shut_us >= dross_abi::trace::LINE_MARK_US as u64 {
+            crate::trace_ring::mark(answering.pid(), dross_abi::trace::LINE, self.line as u32, shut_us.min(u32::MAX as u64) as u32, 0);
+        }
     }
 }
 impl Drop for Interrupt {

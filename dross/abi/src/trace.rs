@@ -40,6 +40,11 @@ pub const SCANOUT: u32 = 11;
 /// A display driver's mode. id: the pixel clock in kHz; arg: width << 16 | height; arg2: horizontal total << 16 |
 /// vertical total. Marked when it starts and again from time to time, so a ring that wrapped still has one.
 pub const MODE: u32 = 12;
+/// A device's interrupt line stayed shut (masked) LINE_MARK_US or more, from its interrupt to its driver's answer
+/// (the PC's 8259s: kernel/src/platform/pc/irq.rs). Marked at the answer. id: the line; arg: how long, in
+/// microseconds; the record's process: the driver that answered.
+pub const LINE: u32 = 13;
+pub const LINE_MARK_US: u32 = 4000;
 /// A scenario's own mark (vaio/perf): id and the args are the scenario's. A root shell writes them to /dev/trace, and
 /// the injector marks its scripts' MARK and END steps as INJECTED's.
 pub const SCENARIO: u32 = 20;

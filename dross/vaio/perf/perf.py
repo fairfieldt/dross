@@ -162,7 +162,7 @@ def launches(shell, reader, number, apps, slow):
                 time.sleep(2)
                 reader.read()
                 trace = marks.Trace(marks.decode(bytes(reader.data)))
-                result = marks.launch_result(trace, {'mark': mark, 'app': app, 'pass': which, 'limit_s': limit})
+                result = marks.launch_result(trace, {'mark': mark, 'app': app, 'pass': which, 'limit_s': limit}, before)
                 if 'first_frame_ms' in result:
                     if seen == result.get('presents'):
                         break
@@ -213,8 +213,10 @@ def run(args):
     reader = Reader(shell)
     reader.read()
     records = []
+    # What an earlier run in this session left in the ring stays readable, for the windows it opened, but its marks
+    # aren't this run's.
     meta = {'source': source, 'target': args.target, 'label': args.label, 'started_utc': stamp(), 'ssh': argv,
-            'slow': args.slow, 'scenarios': records}
+            'slow': args.slow, 'first_record': reader.next, 'scenarios': records}
     try:
         for number, name in enumerate(names, 1):
             if name == 'apps':

@@ -216,11 +216,18 @@ def camera(number, slow=1.0):
     return s.finish(1.0 * slow)
 
 
+def idle(number, slow=1.0):
+    """Nothing for 30 s: what the desktop does by itself (frames, CPU busy, interrupt lines shut long)."""
+    s = Script(number)
+    s.wait(30.0 * slow)
+    return s.finish(0.0)
+
+
 # name -> (script, what the analysis does with it).
-SCENARIOS = {'typing': (typing, {}), 'output': (output, {'continuous': 'burst'}), 'scroll': (scroll, {}),
+SCENARIOS = {'idle': (idle, {}), 'typing': (typing, {}), 'output': (output, {'continuous': 'burst'}), 'scroll': (scroll, {}),
              'clear': (clear, {'skip': True}), 'drag': (drag, {'continuous': 'inputs'}),
              'pointer': (pointer, {'continuous': 'inputs'}), 'launcher': (launcher, {'bursts': True}),
              # Not in a default run: the camera check's (camera.py), with flip.sh copied to /tmp first.
              'camera': (camera, {'setup': {'/tmp/flip.sh': 'flip.sh'}})}
 # The order a run takes them in: the apps last, as they change what has the focus.
-DEFAULT = ['typing', 'output', 'scroll', 'clear', 'drag', 'pointer', 'launcher', 'apps']
+DEFAULT = ['idle', 'typing', 'output', 'scroll', 'clear', 'drag', 'pointer', 'launcher', 'apps']
