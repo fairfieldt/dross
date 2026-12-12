@@ -1,0 +1,279 @@
+# The camera on the Sony VAIO PCG-C1MSX
+
+The swivelling camera above the panel ("MOTION EYE") reaches the system through Fujitsu's MB86393, which Sony calls the
+"MPEG2 R-Engine": PCI 00:0a.0, 10cf:2011, subsystem 104d:80ec. Dross drives it with `mb86393d` (`user/mb86393`), a
+camera service in the platform model that speaks the same interface as hallow's `apple-isp`
+(`user/camera/PROTOCOL.md`). So the catalog's Camera and Photobooth apps can use it unchanged.
+
+**State (2026-12-12): built, not yet run on the machine.**
+- The library's model of the chip and its firmware passes 21 host tests (`cargo test -p mb86393`).
+- On QEMU's pc machine, which has no camera, the driver finds no chip and stops cleanly when asked:
+  `user/mb86393/test-qemu.conf`, under KVM on voyage.
+- filedisk's `%copy`, which brings the microcode, works end to end in QEMU on a VAIO-shaped NTFS disk:
+  `user/filedisk/test-qemu.py HOST DIR copy`.
+- Nothing has touched the hardware yet. The kits below take it there in four steps.
+
+## Where the facts come from
+
+Nobody published the chip's registers. Fujitsu gave them out only under NDA [R1][K1], and the r-engine project
+stopped before it got a picture [R2]. Almost everything below comes from reading Sony's own Windows XP driver as it
+is installed on this machine. Function addresses are SONYMCAP.sys virtual addresses (image base 0x10000). The driver
+files are Sony's and stay out of the repository.
+
+- **[X]** `SONYMCAP.sys` 2.1.9.4181, Sony's XP driver, from `C:\WINDOWS\system32\drivers` on this machine. Read with
+  Ghidra; notes and decompiler output are in `results/vaio-c1msx-camera-20261212/re/` on pinkerton.
+- **[XD]** `SONYMCAP.DAT`, the same folder: the chip's microcode, 171,392 bytes, SHA-256
+  `89ef299a…7cefa3ae` (in full in `user/mb86393/src/lib.rs`).
+- **[XI]** `oem8.inf`, the machine's installed INF for that driver (DriverVer 04/18/2002, 2.1.9.04181). It installs
+  `SONYMCAP.DAT` beside the driver and registers Windows' UYVY and YUY2 decoders (`msyuv.dll`).
+- **[XP]** `SonyPI.sys`, Sony's SPIC driver. SONYMCAP.sys sends it the camera module's commands as IOCTLs.
+- **[I]** Sony's earlier `SonyMCap.inf` (capture 1.0.11) for the same IDs: default module settings Brightness,
+  Contrast, Hue, Color, Sharpness 32, MutePictureExposureWhitebalance 48, AGCShutter 0.
+  https://contents.driverguide.com/content.php?id=652110&path=capture1.0.11.0202010%2FSonyMCap.inf
+- **[L1]** Linux `drivers/char/sonypi.c` and `drivers/platform/x86/sony-laptop.c` (v5.10): the SPIC's call1, call2
+  and call3 port protocol, and the camera commands 0x8f to 0x93.
+- **[L2]** Linux `drivers/media/i2c/saa7115.c` (v6.6): the chip-ID method for SAA711x (write register 0, read it
+  back), the same one XP uses.
+- **[D]** Philips SAA7114 datasheet (Rev 03): pin RTCO strapped low gives I2C address 42h/43h, high gives 40h/41h.
+  https://docs.ampnuts.ru/nxp.com.datasheet/SAA7114.pdf
+- **[R1]** The r-engine project's list, from 2003 to 2005, https://sourceforge.net/p/r-engine/mailman/r-engine-developers/ :
+  - 142088: the NDA.
+  - 142243 and its attachment: owners' PCI configuration dumps.
+  - 142092: BAR 1 reads all ones.
+  - 142094, 142228, 142247: the GPIO and I2C attempts.
+  - forum threads 64f43b98 (the microcode is `SONYMCAP.DAT`; a SAA7114H in a C1MT) and 135cddfe (the decoder
+    can't be reached through the chip's GPIO pins).
+- **[R2]** The same project's pages: "Planning" status, no releases. https://sourceforge.net/p/r-engine/
+- **[F]** Fujitsu's press release, 2001-11-20 (https://pr.fujitsu.com/jp/news/2001/11/20.html). The MB86393 is an
+  MPEG-2 encoder with PCI, a 32-bit RISC controller and 64 Mbit of FCRAM in one 288-pin FLGA package. It takes video
+  over an 8-bit "D1" parallel input and is controlled "through serial or PCI".
+- **[K1]** Linux `Documentation/media/v4l-drivers/meye.rst`: the C1M camera (10cf:2011) "is not supported", and its
+  specs are under NDA.
+- **[H]** `vaio/HARDWARE.md`: the inventory, 00:0a.0 on LNK3 and line 9 (given by acpid after a cold start), and
+  quirk 7 (the BIOS leaves its decoding off).
+
+## What the hardware is
+
+- **The chip.** 00:0a.0, class 0480, I/O BAR 0 at 0x2000 (256 bytes), memory BAR 1 at 0xe8200000 (1 MB), pin A
+  [H][R1 142243].
+  - The BIOS leaves both decodings off [H].
+  - Under Windows the command register reads 0x0007 [R1 142243].
+  - The owners' dumps show PCI power management, version 2, at 0x40 [R1 142243].
+  - Its interrupt is line 9, shared with the SCI, both OHCI controllers, audio, the modem and CardBus [H].
+- **Inside the chip** [F]: a 32-bit RISC core that runs the microcode, 8 MB of FCRAM, an MPEG-2 encoder and a DMA
+  engine that writes to host memory. The microcode isn't in the chip. Every driver start loads it from
+  `SONYMCAP.DAT` through the memory window [X 0x13bd0][R1 64f43b98].
+- **The camera module** is a separate part. Its power and its picture settings (brightness, contrast, hue, colour,
+  sharpness, exposure and AGC) go through Sony's SPIC, not through the chip [X 0x1d78a][XP][L1]. Its video goes to
+  the chip's video input. On this model the decoder isn't in that path (below).
+- **The video decoder**, a Philips SAA7114, sits on the chip's own I2C bus at 0x42. The chip's firmware reaches it
+  for the host with a command [X 0x219aa, 0x21ac0]. Its outputs aren't the camera's:
+  - XP programs it only for input 1, which looks like external video. For that input on this subsystem (0x80ec),
+    XP first waits for the camera module to be off [X 0x1d28a].
+  - The camera is input 0. XP's path for it never writes the decoder [X 0x1ca64, 0x1cb68, 0x1d2f2].
+  - XP still reads the decoder's identity once at start, with its power on [X 0x14325].
+  - r-engine found that bit-banging the chip's GPIO pins doesn't reach it [R1 135cddfe]. Through the firmware's
+    command, it should.
+
+## What a driver has to do, in order
+
+Each step is XP's [X]. `user/mb86393` follows them and names the function in its comments.
+
+1. **PCI.** Set the function to D0 if it isn't (Windows does that for XP's driver), and turn I/O and memory
+   decoding on. Leave bus mastering off until the chip has been reset.
+2. **Reset** [X 0x13e36, 0x1dede].
+   - Interrupt enable (I/O 0x04) to 0.
+   - GPIO (I/O 0x80) through 0x00ff0100, 0x08ff0100, 0x48ff0100 and 0xc8ff01ff, a millisecond after the second and
+     third. The top byte holds the chip's resets.
+   - Twice: 0x80000000 to I/O 0x14, and the status error bits (0xc0) written back.
+   - DMA control (I/O 0x40) to 0, 8, then 0x709.
+   - The outputs' first state: `GPIO = (GPIO >> 16 & 0xffe7) << 16 | 0xbeba`, which turns off the decoder's power
+     (bit 2) and the tuner's (bit 7 set means off).
+   - An earlier owner's "magic 0xC8FFFFCF" [R1 142094] has the same top byte.
+3. **The window.** BAR 1 holds three things:
+   - a 256 KB aperture at 0x80000 onto the chip's address space, moved by a base register at 0xd0000;
+   - the command (0x80100), answer (0x80200) and debug (0x80500) mailboxes;
+   - the doorbells: 0xe0820 from the firmware, 0xe0840 to it, and 0xe0880 busy.
+
+   Every window access is followed by a status read. Bit 6 set means it failed: write 0x40 back and retry, up to
+   five times [X 0x18b50, 0x18ba8]. Under r-engine's code the whole window read all ones [R1 142092]. XP never
+   reads it while the chip is held in reset, and neither does the driver.
+4. **Load the microcode** [X 0x13bd0, 0x13fa7].
+   - For each 32-bit word at byte offset i: set the base to 0x08000000 + i, then write the word big-endian at
+     `0x80000 | (0x08000000 + i) & 0x3ffff`.
+   - The first word must read back "MB86" (0x4d423836). Up to five tries, each with a fresh reset.
+   - Then base 0, ring 0xe0840 = 1, and wait up to 10 s, every 100 ms, for the first word to turn into its
+     complement (0xb2bdc7c9).
+   - Clear whatever was raised meanwhile. Enable interrupts 0x11: message (bit 0) and DMA done (bit 4).
+5. **Interrupts** [X 0x15dc2]. `pending = status & enable`.
+   - DMA done: OR 8 into I/O 0x40.
+   - Message: read 0xe0820, then write it zero.
+   - Errors 0xc0: write them back.
+6. **Commands** [X 0x166d0, 0x17300, 0x16b8f, 0x16e5a].
+   - A packet is bytes written as big-endian dwords: kind, sub, has-body, sequence. A body adds the sequence again,
+     a 16-bit length and the bytes.
+   - To send: wait for busy (0xe0880) to read zero, every 10 ms for up to 3 s. Write the packet. Ring 0xe0840.
+   - Allow 1 s for the answer; read it again up to ten times, 300 µs apart, while its kind reads 0. Write busy back
+     to zero after each answer, and after a timeout too.
+   - Kinds 0x01, 0x11-0x13, 0x16, 0x21, 0x31 and 0xf1 answer the command. 0xf2 refuses it, with a 16-bit error.
+   - 0x14, 0x15, 0x22 and 0x32 come unasked and are acknowledged with `[f1 00]` and their sequence number.
+   - The commands the driver uses:
+     - `[01 01]`: idle.
+     - `[04 00]` with `[name16, value32]`: set a parameter.
+     - `[03 00]` with `[00 66 42 reg]`: read an I2C register (device 0x42).
+     - `[04 00]` with `[00 66 42 reg val]`: write one.
+     - `[90 00]`: start a raw capture.
+7. **The decoder's identity** [X 0x1e054]. With the decoder's power on (GPIO bit 2, then 10 ms), for i = 0 to 8:
+   write register 0 = i and read register 0's low nibble. 0x1f7114d0e is a SAA7114; 0x1f7115d0e is a SAA7115
+   (the C1MHP's photos show one [R1 142244]). The same method is in Linux [L2].
+8. **The camera input** [X 0x14173, 0x1d2f2, 0x1ca64]. After an idle command, 21 parameters in XP's order (the table
+   in `user/mb86393/src/capture.rs`):
+   - input 0 and its picture size of 640x480 (0x0227, 0x0228);
+   - the MPEG rates XP sets (0x0621, 0x061f), and the rest of 0x1ca64's common settings.
+9. **The camera module** [X 0x1d78a, 0x1d3ca, 0x1c0c6, 0x1c682][XP][L1].
+   - SPIC call2(0x91, 1) powers it. Poll call2(0x92, 0) bit 0 every 100 ms, up to 50 times; XP carries on anyway.
+   - Ready means call2(0x8f, 7) & 0xfa == 2. Poll up to 400 times, 25 ms apart, then wait 25 ms more.
+   - call3(0x90, 0x10, 0x5a), retried while it answers 1.
+   - Then the settings, each retried up to three times 25 ms apart: registers 0-4 = 32, 5 = 48 & 0xbf, and 6 =
+     (current & 0xc0) | (0 & 0x37). XP takes these values from the registry; these are the INF's defaults [I].
+   - Off: call2(0x91, 0) [X 0x1d3fc].
+   - Linux powers it differently: call2(0x91, 1) until it answers 0, then call1(0x93) [L1].
+   - acpid sends exactly these commands and no others (`spic::camera`, user/acpid).
+10. **A raw capture** [X 0x1d959, 0x1ccf1, 0x17a65, 0x17d2b].
+    - Five parameters: 0x040b = raw mode (5 is 320x240, 4 is 640x480), 0x0151 = 1, 0x0116 = 0xf2, 0x022d = 4 and
+      0x0117 = 0x750. Then `[90 00]`.
+    - XP keeps one 64 KB DMA transfer running: address at I/O 0x44, length at 0x48, then 0x30701 and 0x30703 to
+      0x40. Each one ends with a DMA-done interrupt; 5 s without one is a failure.
+    - The stream is 4:2:2, two bytes a pixel, frames back to back from the first byte. XP copies frames of
+      width x height x 2 out of it and hands them on unchanged as YUY2. Its INF also installs Windows' UYVY decoder
+      [XI].
+    - XP waits at least 0.5 s after a stop before the next start.
+11. **Stop** [X 0x206c7, 0x1502c].
+    - Idle. Reset the DMA engine: 0, 4, 8, then 0x700 to I/O 0x40 (bits 0 and 1 clear means stopped).
+    - Turn the module off.
+    - Power down: the reset's quiet steps, then the GPIO's top byte cleared, which holds the chip in reset.
+
+## The driver
+
+`mb86393d` is one process.
+
+- **What it is given:**
+  - pcid's function, with a wired interrupt on line 9;
+  - two 64 KB DMA chunks of physical memory (`@resource/dma-physical`; this machine has no IOMMU);
+  - `microcode`, a channel to filedisk's `%copy` of `/WINDOWS/system32/drivers/SONYMCAP.DAT`, read-only from XP's
+    partition (`user/filedisk/README.md`);
+  - `spic`, a channel to acpid's `camera`;
+  - `services`, the broker's admin connection, where it registers `camera` and `camera/status`.
+- **Nothing is powered until a client starts the camera.** Each session:
+  1. Reads the microcode and checks its SHA-256. A different file isn't loaded; its hash is logged.
+  2. Boots the chip and sets the camera input up.
+  3. Powers the module.
+  4. Starts the capture.
+  5. Turns the stream into NV12 in three frame buffers that the client maps read-only.
+
+  Stopping reverses this. The DMA memory goes back only after the chip is held in reset and bus mastering reads
+  back off.
+- **The shared line.** Every wait in the driver is `Chip::wait_once`: wake, handle the chip's status, answer the
+  line. So line 9 is never kept shut while the driver waits for the firmware, the SPIC or filedisk.
+- **Modes:** 320x240 (index 0) and 640x480 (index 1), NV12, nominally 30 Hz. The Camera app picks index 0, since
+  there's no 16:9 mode. The Photobooth app picks the smallest mode that is big enough.
+- **Controls:** none. `CONTROLS` answers the defaults and `SET_CONTROLS` answers `UNSUPPORTED`, as PROTOCOL.md
+  allows. The module's AGC and shutter bits could become `low_light` once their meaning is measured.
+- **Memory.**
+  - Idle: the 113 KB program, a 64 KB stack and a few pages.
+  - A 320x240 session adds 348 KB of frames and 128 KB of DMA.
+  - A 640x480 session adds 1.3 MiB of frames and 128 KB of DMA.
+  - The microcode copy (168 KB) is held only while it loads.
+- **Kits.** Without `services` it runs as a kit and prints what it found.
+  - `%stage=0`: the microcode only.
+  - `%stage=1`: the chip found, reset and on the line.
+  - `%stage=2`: adds the firmware, the input settings and the decoder's identity.
+  - `%stage=3`: adds `%frames` frames at `%size`, with each byte lane's statistics and the last frame drawn in
+    characters.
+
+## Measuring on the machine
+
+Each kit is a run of Dross with nobody at the machine (`vaio/xp.py boot`), read off the screen by the Mac's camera
+(`vaio/screen.py`). It ends whether or not it passes, and XP comes back by itself. Run them in order; each header
+says what to read and what each line means.
+
+```
+cd ~/.local/state/dross/worktrees/vaio-camera/dross     # or main, once merged
+```
+
+1. **Stage 1, the chip on the line** (`vaio/camera-1.conf`): find, power state, decoding, the reset, 70 s on line 9
+   with the SCI and both USB controllers.
+   ```
+   i586/build.sh bundle camera-1 vaio/camera-1.conf pcid usbd acpid mb86393=mb86393d service-check=log-pages
+   vaio/screen.py record ~/dev/dross/results/vaio-c1msx-camera-20261212/camera-1-screen --minutes 12 &
+   vaio/xp.py boot target/i586/camera-1.kernel target/i586/camera-1.bundle --watchdog-minutes 6
+   ```
+2. **Stage 2, the microcode and the decoder** (`vaio/camera-2.conf`): filedisk's read-only copy of `SONYMCAP.DAT`,
+   the firmware started, the 21 input settings, the SAA7114's identity over the chip's I2C. The module stays off.
+   ```
+   FEATURES=filedisk/native i586/build.sh bundle camera-2 vaio/camera-2.conf pcid usbd acpid atad filedisk mb86393=mb86393d service-check=log-pages
+   vaio/screen.py record ~/dev/dross/results/vaio-c1msx-camera-20261212/camera-2-screen --minutes 12 &
+   vaio/xp.py boot target/i586/camera-2.kernel target/i586/camera-2.bundle --watchdog-minutes 6
+   ```
+3. **Stage 3, frames** (`vaio/camera-3.conf`): the module on, 30 frames at 320x240 and 30 at 640x480, with the
+   picture drawn in characters. Point the camera at something with light and dark parts.
+   ```
+   FEATURES=filedisk/native i586/build.sh bundle camera-3 vaio/camera-3.conf pcid usbd acpid atad filedisk mb86393=mb86393d service-check=log-pages
+   vaio/screen.py record ~/dev/dross/results/vaio-c1msx-camera-20261212/camera-3-screen --minutes 14 &
+   vaio/xp.py boot target/i586/camera-3.kernel target/i586/camera-3.bundle --watchdog-minutes 8
+   ```
+4. **Stage 4, the camera service** (`vaio/camera-4.conf`): mb86393d behind the broker, checked by camera-check as
+   the fake camera is in `user/camera/test-service.py`, at both sizes.
+   ```
+   FEATURES="filedisk/native oscar-camera/native" i586/build.sh bundle camera-4 vaio/camera-4.conf pcid usbd acpid atad filedisk mb86393=mb86393d oscar-camera=camera-check service-check=log-pages
+   vaio/screen.py record ~/dev/dross/results/vaio-c1msx-camera-20261212/camera-4-screen --minutes 14 &
+   vaio/xp.py boot target/i586/camera-4.kernel target/i586/camera-4.bundle --watchdog-minutes 8
+   ```
+5. **The desktop.** Once stage 4 passes, the platform gets the lines below, and the Camera app is opened from the
+   launcher on `cargo xtask install vaio` + `run vaio`.
+
+Stages 2 to 4 read `C:\WINDOWS\system32\drivers\SONYMCAP.DAT` through atad and filedisk without `%writable`.
+filedisk refuses to read anything from a volume Windows left hibernated or dirty, and says so.
+
+### What the desktop graph gets once stage 4 passes
+
+`desktop/oscar/platforms/vaio.toml`:
+- channels `acpi-camera`, `camera-microcode` and `camadmin`;
+- `@acpi-camera=camera` on acpid's line;
+- `@camera-microcode=copy %copy=/WINDOWS/system32/drivers/SONYMCAP.DAT` on filedisk's line;
+- `@camadmin=admin/camera` in `broker`, and `camera:camera,camera/status:camera` in `rules`;
+- the driver:
+  `service mb86393d @camadmin=services @resource/dma-physical=resource/dma-physical @+camera-microcode=microcode
+  @+acpi-camera=spic %stop-ms=5000 %end-stop=1`.
+
+The catalog's `[platforms.vaio]` then provides "camera".
+
+## Risks and what isn't known
+
+- **Never run on the hardware.** Every register value is XP's, but the order of the driver's own waits and its
+  reading of XP's code could be wrong somewhere. The kits go one step at a time for that reason.
+- **The byte order** (YUY2 or UYVY) isn't proven. Stage 3 measures each byte lane and says which looks like luma;
+  `%order=uyvy` swaps them.
+- **Rate and size.** 30 Hz is nominal. The raw modes' sizes (320x240 and 640x480) come from XP's tables, not from a
+  stream.
+- **Line 9 load.** At 30 frames a second, a 320x240 capture finishes a 64 KB transfer about 70 times a second, and
+  640x480 about 280 times a second. Each is an interrupt on the line every PCI function shares. The 640x480
+  conversion to NV12 costs the TM5800 time too. Stage 3 and the vitals line measure both.
+- **The DMA engine's bits.** XP's values are copied exactly; what each bit means is a guess. Like XP, the driver
+  keeps one transfer under way at a time, but it alternates two chunks so that one is converted while the other
+  fills.
+- **The busy flag (0xe0880)** is handled as XP handles it, including a failed read counting as zero. Its exact
+  meaning is a reading of XP's code.
+- **The module.** It may be slow to say ready (XP allows 10 s). The Camera app gives a start 8 s, and the whole start
+  (microcode, firmware, module) is measured in stage 3 (`capturing ... after N ms`).
+- **The microcode** is pinned by SHA-256 to 2.1.9.4181's. Another driver version's file is refused, and its hash is
+  logged.
+- **The disk.** filedisk must find XP's volume clean. A hibernated or dirty C: means no camera until Windows has
+  been shut down properly, and filedisk's line says so.
+- **A warm start from XP.** XP's driver may leave the chip running. Every run of mb86393d first holds it in reset
+  with bus mastering off.
+- **The decoder's address** could be 0x40 if RTCO is strapped high [D][R1 142247]. Stage 2 says whether 0x42
+  answers. The camera path doesn't need the decoder.
+- **Not measured from XP.** A read-only DrossProbe pass over the chip's registers while XP streams was considered
+  and left out: reading the status register may clear it under XP's own driver. The kits measure the same things
+  from Dross.

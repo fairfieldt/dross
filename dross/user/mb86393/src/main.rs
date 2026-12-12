@@ -18,7 +18,8 @@
 //! bus mastering off (read back) and only then gives the DMA memory back.
 //!
 //! With a `services` handle (a broker admin connection) it serves `camera` and `camera/status` until init asks it
-//! to stop. Without one it is a hardware kit (vaio/camera.conf): `%stage=1` finds the chip, resets it and counts
+//! to stop. Without one it is a hardware kit (vaio/camera-1.conf to camera-3.conf): `%stage=0` only asks filedisk for
+//! the microcode and checks it (no chip needed); `%stage=1` finds the chip, resets it and counts
 //! interrupts for `%seconds`; `%stage=2` also loads and starts the microcode, sets the camera input up and reads the
 //! video decoder's identity over the chip's I2C bus; `%stage=3` (the default) also captures `%frames` frames at
 //! `%size` (0: 320x240, 1: 640x480) and draws the last one's luma on the screen. `%order=uyvy` takes the stream's
@@ -134,23 +135,58 @@ mod driver {
         }
     }
 
+    /// How a request waits for its reply: with the chip, handling it and the line on every wake; or, before there
+    /// is a chip (`%stage=0`), on the notification alone.
+    trait Waits {
+        fn now_us(&mut self) -> u64;
+        fn stopping(&mut self) -> bool;
+        fn wait_until(&mut self, until_us: u64);
+    }
+
+    impl Waits for Chip<Hardware> {
+        fn now_us(&mut self) -> u64 {
+            self.bus.now_us()
+        }
+        fn stopping(&mut self) -> bool {
+            self.bus.stopping()
+        }
+        fn wait_until(&mut self, until_us: u64) {
+            self.wait_once(until_us);
+        }
+    }
+
+    /// A notification the reply channel is bound to.
+    struct Plain(Handle);
+
+    impl Waits for Plain {
+        fn now_us(&mut self) -> u64 {
+            sys::clock() / 1_000
+        }
+        fn stopping(&mut self) -> bool {
+            false
+        }
+        fn wait_until(&mut self, until_us: u64) {
+            let _ = sys::notify_wait(self.0, until_us.saturating_mul(1_000));
+        }
+    }
+
     /// Sends `request` on `channel` and waits up to `ms` for the reply, handling the chip and the line meanwhile.
-    fn call(chip: &mut Chip<Hardware>, channel: Handle, request: &[u8], ms: u64, reply: &mut [u8], handles: &mut [Handle]) -> Result<(usize, usize), String> {
+    fn call(waits: &mut impl Waits, channel: Handle, request: &[u8], ms: u64, reply: &mut [u8], handles: &mut [Handle]) -> Result<(usize, usize), String> {
         sys::channel_write(channel, request, &[]).map_err(|error| format!("{error:?}"))?;
-        let until = chip.bus.now_us() + ms * 1_000;
+        let until = waits.now_us() + ms * 1_000;
         loop {
             match sys::channel_read(channel, reply, handles, 0) {
                 Ok(got) => return Ok(got),
                 Err(Error::ShouldWait | Error::TimedOut) => {}
                 Err(error) => return Err(format!("{error:?}")),
             }
-            if chip.bus.now_us() >= until {
+            if waits.now_us() >= until {
                 return Err(format!("no answer in {ms} ms"));
             }
-            if chip.bus.stopping() {
+            if waits.stopping() {
                 return Err(String::from("stopping"));
             }
-            chip.wait_once(until);
+            waits.wait_until(until);
         }
     }
 
@@ -209,10 +245,10 @@ mod driver {
     }
 
     /// Asks filedisk for the microcode (its `%copy`).
-    fn fetch(chip: &mut Chip<Hardware>, channel: Handle) -> Result<Microcode, String> {
+    fn fetch(waits: &mut impl Waits, channel: Handle) -> Result<Microcode, String> {
         let mut reply = [0u8; 16];
         let mut handles = [Handle(0); 1];
-        let got = call(chip, channel, b"FCQ1\0\0\0\0", 30_000, &mut reply, &mut handles)
+        let got = call(waits, channel, b"FCQ1\0\0\0\0", 30_000, &mut reply, &mut handles)
             .map_err(|line| format!("filedisk's copy of the microcode: {line}"))?;
         let status = i32::from_le_bytes(reply[4..8].try_into().unwrap());
         let size = u32::from_le_bytes(reply[8..12].try_into().unwrap()) as usize;
@@ -301,9 +337,17 @@ mod driver {
     }
 
     impl Camera {
+        /// Loads and starts the microcode, with the DMA chunks in place and bus mastering on, then sets the camera
+        /// input up: the chip ready for a capture. Returns how long the firmware took to start.
+        fn bring_up(&mut self) -> Result<u32, String> {
+            let took = self.start_firmware()?;
+            capture::prepare(&mut self.chip, &mut self.mailbox).map_err(|fault| format!("the camera input's settings: {fault:?}"))?;
+            Ok(took)
+        }
+
         /// Loads and starts the microcode, with the DMA chunks in place and bus mastering on: the chip ready for
         /// commands. Returns how long the firmware took to start.
-        fn bring_up(&mut self) -> Result<u32, String> {
+        fn start_firmware(&mut self) -> Result<u32, String> {
             let channel = self.microcode.ok_or("no `microcode` channel (filedisk's `copy`): nothing to load")?;
             let code = fetch(&mut self.chip, channel)?;
             let (known, digest) = microcode_known(code.bytes());
@@ -325,7 +369,6 @@ mod driver {
             if !self.chip.bus.bus_master(true) {
                 return Err(String::from("bus mastering did not turn on"));
             }
-            capture::prepare(&mut self.chip, &mut self.mailbox).map_err(|fault| format!("the camera input's settings: {fault:?}"))?;
             Ok(took)
         }
 
@@ -501,31 +544,50 @@ mod driver {
         (0, String::from("mb86393: stopping as asked"))
     }
 
-    fn registers(chip: &mut Chip<Hardware>) -> String {
+    /// The control registers, and the window's words once the chip is out of reset (`aperture`) and once the
+    /// firmware runs (`firmware`). The window is never read while the chip is held in reset: XP never does, and
+    /// what the chip does then with a read isn't known.
+    fn registers(chip: &mut Chip<Hardware>, aperture: bool, firmware: bool) -> String {
         let bus = &mut chip.bus;
-        format!("status {:#010x} enable {:#010x} DMA {:#010x} GPIO {:#010x} inputs {:#010x}; window {:#010x}, doorbell {:#x}, busy {:#x}",
+        let mut line = format!("status {:#010x} enable {:#010x} DMA {:#010x} GPIO {:#010x} inputs {:#010x}",
             bus.control_read(control::STATUS), bus.control_read(control::ENABLE), bus.control_read(control::DMA_CONTROL),
-            bus.control_read(control::GPIO), bus.control_read(control::GPIO_IN), bus.window_read(window::APERTURE),
-            bus.window_read(window::TO_HOST), bus.window_read(window::BUSY))
+            bus.control_read(control::GPIO), bus.control_read(control::GPIO_IN));
+        if aperture {
+            line.push_str(&format!("; aperture {:#010x}", chip.read(window::APERTURE)));
+        }
+        if firmware {
+            line.push_str(&format!(", doorbell {:#x}, busy {:#x}", chip.read(window::TO_HOST), chip.read(window::BUSY)));
+        }
+        line
     }
 
-    /// The hardware kit's run (vaio/camera.conf): each stage what the one before did, and one step more.
+    /// The last frame's luma drawn in characters: columns and rows, which with the `mb86393: |` before each row fit
+    /// log-pages' 66 columns, and two of its 8-row pages in the large letters (`font=large`) that a camera on the
+    /// Mac reads the VAIO's screen through.
+    const SKETCH: (usize, usize) = (48, 16);
+
+    /// The hardware kit's run (vaio/camera-N.conf): each stage what the one before did, and one step more.
     fn kit(camera: &mut Camera, boot: &Bootstrap) -> (i32, String) {
         let stage = boot.value_u64("stage").unwrap_or(3);
         let seconds = boot.value_u64("seconds").unwrap_or(10).min(600);
-        println!("mb86393: stage {stage}: before the reset: {}", registers(&mut camera.chip));
+        println!("mb86393: stage {stage}: held in reset: {}", registers(&mut camera.chip, false, false));
         camera.chip.reset();
-        println!("mb86393: after the reset: {}", registers(&mut camera.chip));
+        println!("mb86393: after the reset: {}", registers(&mut camera.chip, true, false));
         if stage == 1 {
             camera.chip.pause(seconds * 1_000_000);
-            camera.shut();
+            let clean = camera.shut();
             let (ours, others) = camera.chip.interrupts;
-            return (0, format!("mb86393: stage 1 done: {seconds} s on the line, {ours} wakes the chip's, {others} other devices'; \
-                                chip held in reset, bus mastering off"));
+            let line = format!("{seconds} s on the line, {ours} wakes the chip's, {others} other devices'; chip held in reset, \
+                                bus mastering {}", if clean { "off" } else { "NOT off" });
+            return if clean { (0, format!("mb86393: stage 1 done: {line}")) } else { (1, format!("mb86393: stage 1 failed: {line}")) };
         }
         if stage == 2 {
-            let result = camera.bring_up().and_then(|took| {
-                println!("mb86393: microcode started in {took} ms; camera input set up: {}", registers(&mut camera.chip));
+            // In the order of XP's start (XP 0x14325, 0x14173): the firmware, the camera input's settings (XP
+            // 0x1ca64), then the decoder's identity with its power on. Each is reported whatever the one before did.
+            let result = camera.start_firmware().and_then(|took| {
+                println!("mb86393: microcode started in {took} ms: {}", registers(&mut camera.chip, true, true));
+                let input = capture::prepare(&mut camera.chip, &mut camera.mailbox);
+                println!("mb86393: camera input settings: {input:?}");
                 camera.chip.decoder_power(true);
                 let identity = mailbox::decoder_identity(&mut camera.mailbox, &mut camera.chip);
                 camera.chip.decoder_power(false);
@@ -535,13 +597,18 @@ mod driver {
                     Ok(_) => "neither SAA7114 nor SAA7115",
                     Err(_) => "no answer",
                 };
-                Ok(format!("decoder at {:#04x}: {identity:x?} ({name}); {} unasked messages, {} window retries",
-                    mailbox::DECODER, camera.mailbox.unasked, camera.chip.window_errors))
+                println!("mb86393: decoder at {:#04x}: {identity:x?} ({name})", mailbox::DECODER);
+                let passed = input.is_ok() && matches!(identity, Ok(mailbox::SAA7114 | mailbox::SAA7115));
+                Ok((passed, format!("decoder {name}; camera input settings {}; {} unasked messages, {} window retries",
+                    match input { Ok(()) => String::from("taken"), Err(fault) => format!("{fault:?}") },
+                    camera.mailbox.unasked, camera.chip.window_errors)))
             });
             let clean = camera.shut();
+            let stopped = if clean { "clean" } else { "NOT clean" };
             return match result {
-                Ok(line) => (0, format!("mb86393: stage 2 done: {line}; stopped {}", if clean { "clean" } else { "NOT clean" })),
-                Err(line) => (1, format!("mb86393: stage 2 failed: {line}")),
+                Ok((true, line)) if clean => (0, format!("mb86393: stage 2 done: {line}; stopped {stopped}")),
+                Ok((_, line)) => (1, format!("mb86393: stage 2 failed: {line}; stopped {stopped}")),
+                Err(line) => (1, format!("mb86393: stage 2 failed: {line}; stopped {stopped}")),
             };
         }
         let mode = boot.value_u64("size").unwrap_or(0).min(SIZES.len() as u64 - 1) as usize;
@@ -575,7 +642,7 @@ mod driver {
                         s.luma_mean, s.luma_min, s.luma_max, s.cb_mean, s.cr_mean);
                 }
                 if seen == count {
-                    sketch = frame::sketch(frame, width, height, 56, 21);
+                    sketch = frame::sketch(frame, width, height, SKETCH.0, SKETCH.1);
                 }
                 camera.release(info.buffer);
             }
@@ -593,7 +660,7 @@ mod driver {
             lanes.min, lanes.max, [0, 1, 2, 3].map(|lane| lanes.mean(lane)), lanes.suggests());
         if !sketch.is_empty() {
             for row in sketch.lines() {
-                println!("|{row}|");
+                println!("mb86393: |{row}|");
             }
         }
         let rate = if seen > 1 { (seen - 1) * 1_000_000_000_000 / (last - first).max(1) } else { 0 };
@@ -604,7 +671,58 @@ mod driver {
         }
     }
 
+    /// The function's power state. Owners' configuration dumps show PCI power management (version 2) at 0x40
+    /// (vaio/CAMERA.md); a function found in D1-D3 is put in D0 (10 ms, as PCI's D3hot to D0 needs) before its
+    /// registers are touched. Says what it found.
+    fn full_power(device: &Device) -> String {
+        const CAPABILITIES: u32 = 1 << 4;
+        const POWER_MANAGEMENT: u32 = 1;
+        if device.config_read(6, 2).unwrap_or(0) & CAPABILITIES == 0 {
+            return String::from("no capabilities");
+        }
+        let mut at = device.config_read(0x34, 1).unwrap_or(0) & 0xfc;
+        for _ in 0..48 {
+            if at < 0x40 {
+                break;
+            }
+            let header = device.config_read(at as u16, 2).unwrap_or(0);
+            if header & 0xff == POWER_MANAGEMENT {
+                let control = device.config_read(at as u16 + 4, 2).unwrap_or(0);
+                if control & 3 == 0 {
+                    return format!("power management at {at:#x}, in D0");
+                }
+                let _ = device.config_write(at as u16 + 4, 2, control & !3);
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10));
+                let now = device.config_read(at as u16 + 4, 2).unwrap_or(0xffff);
+                return format!("power management at {at:#x}: D{} put in D{}", control & 3, now & 3);
+            }
+            at = (header >> 8) & 0xfc;
+        }
+        String::from("capabilities, but no power management")
+    }
+
+    /// `%stage=0`: only the microcode, asked of filedisk and checked, before anything looks for the chip (filedisk's
+    /// test-qemu.py `copy`, on a machine with no camera).
+    fn fetch_only(boot: &Bootstrap) -> (i32, String) {
+        let Some(channel) = boot.handle("microcode") else { return (1, String::from("mb86393: stage 0: no `microcode` channel")) };
+        let Ok(notify) = sys::notify_create() else { return (1, String::from("mb86393: no notification")) };
+        if sys::channel_bind(channel, notify, REPLY).is_err() {
+            return (1, String::from("mb86393: stage 0: could not watch the `microcode` channel"));
+        }
+        match fetch(&mut Plain(notify), channel) {
+            Ok(code) => {
+                let (known, digest) = microcode_known(code.bytes());
+                (0, format!("mb86393: stage 0: filedisk copied {} bytes, SHA-256 {}: {}", code.size, hex(&digest),
+                    if known { "the microcode this driver knows" } else { "not the microcode this driver knows" }))
+            }
+            Err(line) => (1, format!("mb86393: stage 0 failed: {line}")),
+        }
+    }
+
     fn run(boot: &Bootstrap) -> (i32, String) {
+        if boot.handle("services").is_none() && boot.value_u64("stage") == Some(0) {
+            return fetch_only(boot);
+        }
         let stop = dross_rt::service::Service::from(boot).stop_channel();
         let Some(pci) = boot.handle("pci") else { return (1, String::from("mb86393: no `pci` connection")) };
         let pci = Pci::with_timeout(pci, 5_000);
@@ -621,6 +739,7 @@ mod driver {
         };
         let subsystem = device.config_read(0x2c, 4).unwrap_or(0);
         let line = device.config_read(0x3c, 1).unwrap_or(0xff);
+        let power = full_power(&device);
         // I/O and memory decoding on (the BIOS leaves both off); bus mastering waits for the chip's reset.
         let command = device.config_read(4, 2).unwrap_or(0);
         let _ = device.config_write(4, 2, (command | IO_SPACE | MEMORY_SPACE) & !BUS_MASTER);
@@ -653,7 +772,7 @@ mod driver {
             let _ = sys::channel_bind(channel, notify, REPLY);
         }
         println!("mb86393: MB86393 at {} (subsystem {subsystem:08x}{}), ports {:#x}, window {:#x}, line {line}; command {command:#06x} \
-                  from the BIOS", bdf_string(bdf), if subsystem == SUBSYSTEM { ", the C1MSX's" } else { ", not the C1MSX's" },
+                  from the BIOS; {power}", bdf_string(bdf), if subsystem == SUBSYSTEM { ", the C1MSX's" } else { ", not the C1MSX's" },
                  ports.base(), device.info.bars[1].phys);
         let hardware = Hardware { ports, window: mmio, device, chunks: Vec::new(), notify, irq, stop, stopping: false };
         let order = if boot.value("order") == Some("uyvy") { Order::Uyvy } else { Order::Yuyv };
