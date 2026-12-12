@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! A camera with no hardware: a moving gradient at 30 frames a second, for machines without a camera
+//! A camera with no hardware: a moving pattern in colour at 30 frames a second, for machines without a camera
 //! and for tests of the service, its clients and the indicator.
 use crate::{Controls, Error, FrameInfo, Mode, Result, server::Backend};
 use alloc::{vec, vec::Vec};
@@ -26,15 +26,22 @@ impl Fake {
     pub fn streaming(&self) -> bool {
         !self.buffers.is_empty()
     }
-    /// Luma: a horizontal ramp that moves four steps a frame. Chroma: neutral.
+    /// Luma: a horizontal ramp that moves four steps a frame. Chroma: blue to yellow down the frame and green to red
+    /// across it, so that a program's colours (and their order, and a mirror) show in what it makes of the frames.
     pub fn fill(mode: &Mode, sequence: u64, frame: &mut [u8]) {
-        let (stride, height) = (mode.stride as usize, mode.height as usize);
+        let (stride, height, width) = (mode.stride as usize, mode.height as usize, mode.width.max(1) as usize);
         for row in 0..height {
             for (column, value) in frame[row * stride..(row + 1) * stride].iter_mut().enumerate() {
                 *value = (column as u64 + sequence * 4) as u8;
             }
         }
-        frame[stride * height..].fill(128);
+        let rows = (height / 2).max(1);
+        for (row, line) in frame[stride * height..].chunks_mut(stride).enumerate() {
+            let cb = 176 - (row * 96 / rows) as u8;
+            for (pair, chroma) in line.chunks_exact_mut(2).enumerate() {
+                chroma.copy_from_slice(&[cb, 80 + ((pair * 2).min(width) * 96 / width) as u8]);
+            }
+        }
     }
 }
 impl Default for Fake {
@@ -102,12 +109,16 @@ impl Backend for Fake {
 mod tests {
     use super::*;
     #[test]
-    fn frames_are_a_moving_ramp_with_neutral_chroma() {
+    fn frames_are_a_moving_ramp_on_a_colour_gradient() {
         let mode = Mode::nv12(16, 4, 16, 30_000);
         let mut frame = vec![0u8; mode.frame_bytes as usize];
         Fake::fill(&mode, 2, &mut frame);
         assert_eq!(&frame[..4], &[8, 9, 10, 11]);
         assert_eq!(frame[16 * 3 + 15], 23);
-        assert!(frame[64..].iter().all(|&b| b == 128));
+        // Two chroma rows: Cb falls down the frame, Cr rises across it.
+        let (top, bottom) = (&frame[64..80], &frame[80..96]);
+        assert_eq!((top[0], top[1]), (176, 80));
+        assert_eq!(bottom[0], 128);
+        assert!(top[15] > top[1] && top.chunks(2).all(|pair| pair[0] == 176));
     }
 }

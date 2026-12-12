@@ -8,9 +8,9 @@ use dross_rt::{
     bootstrap::{self, Bootstrap, Builder},
     sys,
 };
-// Its main thread reached at most 4 KiB of stack on vaio-vm: 128 KiB on 32-bit, where the 1 MiB every
-// process had adds up (dross_rt::main!).
-dross_rt::main!(main, stack = 128 << 10);
+// Its main thread reached at most 1 KiB of stack on the VAIO (the memory census, 2026-12-12): 32 KiB on
+// 32-bit, where the 1 MiB every process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 32 << 10);
 
 fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("session bootstrap");

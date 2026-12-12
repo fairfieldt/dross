@@ -118,6 +118,7 @@ builder makes, and what it can't run yet says why in the catalog. A cell says ho
 | GPS (`oscar-gps`) | native | native | native | native | native | native | native | native |
 | Settings (`oscar-settings`) | native | native | native | native | native | native | native | native |
 | Camera (`oscar-camera-view`) | native | native | native | native | native | native | native | native |
+| Photobooth (`oscar-photobooth`) | native | native | native | native | native | native | native | native |
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | linux | linux | linux |
 | Quake (`oscar-quake`) | native | native | no | no | no | native | no | no |
 | Browser (`oscar-browser-window`) | native | native | native | native | native | native | native | no |

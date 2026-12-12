@@ -67,6 +67,10 @@ objects and archives and names every instruction a Pentium lacks:
 ./i586/check-instructions.py target/i586-unknown-none/release/fsd
 ```
 
+One exception: MMX, in functions whose symbol has an `mmx` path component (desktop/core's `pixels::mmx`, the window
+server's pixel loops), which run only after CPUID reports MMX. The VAIO's TM5800 has it, and so does QEMU's
+`pentium`; SSE's additions to the MMX registers are refused there as anywhere.
+
 Desktop programs build with the catalog's recipes (`desktop/tools/app_catalog.py`, architecture `i586`), which
 give cargo the target and its unstable flags and send C through `desktop/tools/cc-native-i586`.
 
@@ -297,10 +301,16 @@ interrupts/s: timer T (stretches S), line L n`, where stretches are the timer's 
 On a Transmeta CPU with LongRun the kernel holds its registers (`platform/pc/longrun.rs`, `cpufreq.rs`): at boot it
 lets LongRun choose the speed from the whole range with the firmware's leaning, after checking that the time stamp
 counter keeps one rate at the slowest speed and the fastest (if not, the speed stays at the top). powerd, holding
-`resource/cpu-performance`, moves the window with `CPU_PERFORMANCE` (`dross_abi::cpu_performance`): leaning to
-performance on the charger and to economy on battery. The log has `longrun:` lines and the vitals line the speed,
-voltage and window. On any other CPU none of this runs and `CPU_PERFORMANCE` says NotSupported.
-`kernel/tools/longrun-check` checks the register protocol against a model of the CPU.
+`resource/cpu-performance`, moves the window with `CPU_PERFORMANCE` (`dross_abi::cpu_performance`): held at the
+fastest speed for 1.5 s after each input or report of sustained drawing from the window server (`activity`), and
+otherwise the whole range leaning to performance on the charger and to economy on battery
+(`user/powerd/src/cpu_performance.rs`). The log has `longrun:` lines at boot and for a refused window; the vitals line
+has the speed, voltage and window, then where the time went since the line before: `at MHz: 867 2.1% (busy 1.9%), ...,
+367 95.0% (busy 4.0%); 12 changes; floor held 2.3%, 8 sets` (the share at each speed and of it running, from a look
+at the speed each time the idle loop halts; the share under a window with a floor, which is powerd's hold, and the
+windows set). On any other CPU none of this runs and `CPU_PERFORMANCE` says NotSupported. `kernel/tools/longrun-check`
+checks the register protocol and the residency against a model of the CPU; `vaio/longrun.conf` measures the machine
+(`cpu-speed-check`); a kernel built with `longrun-model` (QEMU only) runs LongRun in software for that kit.
 
 ## Devices
 

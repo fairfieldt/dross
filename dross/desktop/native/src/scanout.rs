@@ -1,6 +1,7 @@
 //! Provisional exclusive current-mode display channel. The capability is provided
 //! by the supervisor; application/window channels cannot reach it.
 use dross_rt::{Error, Handle, sys};
+use oscar_desktop::pixels::Format;
 
 fn finish_release(
     released: &mut bool,
@@ -33,6 +34,8 @@ pub struct Scanout {
     width: u32,
     height: u32,
     pitch: u32,
+    /// The pixels' size and layout: 32-bit XRGB, or RGB565 (radeond on an 18-bit panel).
+    format: Format,
     pub frame: u32,
     pub presents: u64,
     pub index: u32,
@@ -57,23 +60,29 @@ fn reply(channel: Handle, bytes: &mut [u8; ACQUIRED], handles: &mut [Handle; 64]
 }
 /// gpud's answer to ACQUIRE while its service stops (Linux errno).
 const ESHUTDOWN: i64 = 108;
-/// A successful ACQUIRE reply's CRTC, width, height, pitch, frame and memory size.
-fn parse(reply: &[u8; ACQUIRED], n: usize) -> Result<(u32, u32, u32, u32, u32, u64), Error> {
+/// A successful ACQUIRE reply's CRTC, width, height, pitch, frame, memory size and pixel format (the flags word's bits
+/// 8-15, oscar-scanout's `Format`: 0 XRGB8888, 1 RGB565; any other is refused).
+fn parse(reply: &[u8; ACQUIRED], n: usize) -> Result<(u32, u32, u32, u32, u32, u64, Format), Error> {
     let word = |at| u32::from_le_bytes(reply[at..at + 4].try_into().unwrap());
     let (index, width, height, pitch, frame) = (word(8), word(12), word(16), word(20), word(32));
     let bytes = u64::from_le_bytes(reply[40..48].try_into().unwrap());
+    let format = match (word(36) >> 8) & 0xff {
+        0 => Format::Xrgb8888,
+        1 => Format::Rgb565,
+        _ => return Err(Error::InvalidArgs),
+    };
     if n != ACQUIRED
         || width == 0
         || height == 0
         || pitch < width
         || width > 4096
         || height > 4096
-        || bytes < pitch as u64 * height as u64 * 4
+        || bytes < pitch as u64 * height as u64 * format.bytes() as u64
         || bytes > 64 << 20
     {
         return Err(Error::InvalidArgs);
     }
-    Ok((index, width, height, pitch, frame, bytes))
+    Ok((index, width, height, pitch, frame, bytes, format))
 }
 impl Scanout {
     pub fn acquire(channel: Handle) -> Result<Self, Error> {
@@ -103,7 +112,7 @@ impl Scanout {
             }
             return Err(Error::NoResources);
         }
-        let (index, width, height, pitch, frame, bytes) = match parse(&reply, n) {
+        let (index, width, height, pitch, frame, bytes, format) = match parse(&reply, n) {
             Ok(lease) => lease,
             Err(error) => {
                 let _ = sys::close(handles[0]);
@@ -126,6 +135,7 @@ impl Scanout {
             width,
             height,
             pitch,
+            format,
             frame,
             index,
             released: false,
@@ -183,8 +193,8 @@ impl Scanout {
             };
             let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
             if let Some(memory) = lease.filter(|_| status == 0) {
-                let (index, width, height, pitch, frame, bytes) = parse(&reply, n).inspect_err(|_| { let _ = sys::close(memory); })?;
-                if (width, height) != self.dimensions() {
+                let (index, width, height, pitch, frame, bytes, format) = parse(&reply, n).inspect_err(|_| { let _ = sys::close(memory); })?;
+                if (width, height) != self.dimensions() || format != self.format {
                     let _ = sys::close(memory);
                     return Err(Error::InvalidArgs);
                 }
@@ -232,6 +242,9 @@ impl Scanout {
     }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+    pub fn format(&self) -> Format {
+        self.format
     }
     /// Export only this owner's process mapping to a native-memory GPU import.
     /// The server retains the allocation until copy and scanout completion.
@@ -312,6 +325,23 @@ mod tests {
     use super::*;
     use core::cell::Cell;
 
+    #[test]
+    fn the_reply_says_the_pixels_format() {
+        let reply = |format: u32, bytes: u64| {
+            let mut reply = [0u8; ACQUIRED];
+            for (at, word) in [(12, 1280), (16, 600), (20, 1280), (32, 1), (36, 3 | format << 8)] {
+                reply[at..at + 4].copy_from_slice(&u32::to_le_bytes(word));
+            }
+            reply[40..].copy_from_slice(&bytes.to_le_bytes());
+            reply
+        };
+        let narrow = 1280 * 600 * 2;
+        assert_eq!(parse(&reply(0, narrow * 2), ACQUIRED).map(|r| r.6), Ok(Format::Xrgb8888));
+        assert_eq!(parse(&reply(1, narrow), ACQUIRED).map(|r| r.6), Ok(Format::Rgb565));
+        // Too little memory for 32-bit pixels, a format this server doesn't know.
+        assert_eq!(parse(&reply(0, narrow), ACQUIRED), Err(Error::InvalidArgs));
+        assert_eq!(parse(&reply(2, narrow * 2), ACQUIRED), Err(Error::InvalidArgs));
+    }
     #[test]
     fn release_timeout_retry_waits_for_original_acknowledgement() {
         let mut released = false;

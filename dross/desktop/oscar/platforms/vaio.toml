@@ -69,8 +69,13 @@
 # (1 MiB), 2.0; a 32-bit program's first heap arena is 64 KiB, 1.6; radeond states 128 KiB of stack, 0.9. At 242bbf0af:
 # 45.4 MiB free with the Terminal open, 32.7 with Lichess on its first screen, 30.3 with webb3; closed, they give back
 # all but the 128 KiB arena the launcher kept from the first. fsd's cache slots grow with use, by at most 4.3 MiB.
+# At 16 bits (vaio-vm with radeond's %depth=18, c7cbe92ab beside de63ba632 at 32, results/vaio-pixels16-20261212): the
+# window server 4.8 to 2.6 MiB with the Terminal open (the screen 2.9 to 1.5, its copy of the Terminal's window 1.5 to
+# 0.7), and 47.6 MiB free where there were 45.4. The Terminal's own surface it shares stays 32-bit, 1.5.
 arch = "i586"
-# radeond (user/radeond) serves the session its scanout on the M6, at the panel's 1280x600.
+# radeond (user/radeond) serves the session its scanout on the M6, at the panel's 1280x600, in RGB565: the panel shows
+# 18 bits (LVDS_GEN_CNTL's frame modulation, vaio/HARDWARE.md "The panel's colours"), and the window server composes
+# at 16 bits for it.
 display = "scanout"
 # Made on its first connection, on its own disk: no private key goes into the image.
 ssh-hostkey = "device:/disk/.ssh"
@@ -92,15 +97,18 @@ channels = ["channel seat 4", "channel ethernet", "channel ethernet2", "channel 
             "channel usb-14-taken", "channel bios-usb", "channel acpi-routed", "channel acpi-events",
             "channel acpi-battery", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
             "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
-            "channel powermenu", "channel powerready", "channel scanout", "channel cursor"]
+            "channel powermenu", "channel powerready", "channel scanout", "channel cursor",
+            "channel activity"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
     # (`@resource/system=system-reset`: ACPI's reset register and S5, i586/README.md). init's bounded drain before it
     # finishes the disks and stops the `%end-stop` services. A session end that doesn't finish in 60 s restarts anyway.
-    # The battery and the adapter are acpid's (`battery`, which powerd reads as `smc`). By the adapter powerd leans
-    # LongRun's window (`cpu-performance`, the whole range) to performance on the charger, economy on battery.
-    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @trialrestart=power-menu/boot-update @initctl-power=system/initctl @acpi-events=events @acpi-battery=smc @resource/cpu-performance=cpu-performance",
+    # The battery and the adapter are acpid's (`battery`, which powerd reads as `smc`). powerd holds LongRun's window
+    # (`cpu-performance`) at the top for 1.5 s after each input or report of sustained drawing from the window server
+    # (`activity`), and otherwise has the whole range leaning to performance on the charger, economy on battery
+    # (user/powerd/src/cpu_performance.rs).
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @trialrestart=power-menu/boot-update @initctl-power=system/initctl @acpi-events=events @acpi-battery=smc @resource/cpu-performance=cpu-performance @activity=activity",
     "require powerready 5000 7265616479",
     # ACPI (user/acpid, `pc.rs`): the SCI on line 9, which every PCI function shares; the EC (ports 0x62 and 0x66) with
     # the battery, the adapter, the lid, the power button and the panel's backlight (`brightness`, the settings
@@ -173,8 +181,9 @@ fsd = "@bootfiles=files %files-channel-root=/"
 # `ethernet2`, by DHCP. The default route and DNS are link 2's lease.
 netd = "%ip=192.168.77.2 %prefix=24 %hostname={hostname} @ethernet2=ethernet2 %dhcp2=1"
 launcher = "@powermenu=power-menu"
-# The scanout, and the M6's hardware cursor: the pointer moves without a frame.
-session = "@scanout=scanout @cursor=cursor"
+# The scanout, and the M6's hardware cursor: the pointer moves without a frame. The window server reports input and
+# sustained drawing to powerd on `activity` (the CPU's hold).
+session = "@scanout=scanout @cursor=cursor @activity=activity"
 # The boot slots, once the session is up: boot-update installs an image ship_boot.py staged on the data disk, as a trial,
 # and on a trial start (dross-boot-slot) confirms it once init says it booted OK, or puts the slots back on the start
 # after one that failed (slot `previous` with the trial marker still there). Booted OK: every line before passed and

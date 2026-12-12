@@ -146,6 +146,26 @@ class Judge(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual([reason for _, _, reason in checker.judge(guard + after)], [checker.MXCSR])
 
+    def test_mmx_passes_in_an_mmx_module_alone(self):
+        # desktop/core/src/pixels.rs's loops: MOVQ, the shifts by an immediate, PADDUSB, PMADDWD, PACKSSDW, EMMS.
+        loop = ['0f 6f 06', '0f 71 d0 03', '0f dc c7', '0f f5 c6', '0f 72 f0 0b', '0f 72 e0 10', '0f 6b c1',
+                '0f 7f 07', '0f 77']
+        for symbol in ('_ZN13oscar_desktop6pixels3mmx7convert17h0123456789abcdefE',
+                       '_RNvNtNtCs1234_13oscar_desktop6pixels3mmx4fill', 'oscar_desktop::pixels::mmx::copy'):
+            with self.subTest(symbol):
+                self.assertEqual(self.places(*loop, symbol=symbol), [])
+        for symbol in ('_ZN13oscar_desktop6pixels7convert17h0123456789abcdefE', '_ZN3foo8from_mmx4copyE',
+                       '_ZN3foo4mmxs4copyE', 'mmx'):
+            with self.subTest(symbol):
+                self.assertEqual(len(self.places(*loop, symbol=symbol)), len(loop))
+
+    def test_mmx_modules_get_no_sse(self):
+        mmx = '_ZN13oscar_desktop6pixels3mmx4fill17h0123456789abcdefE'
+        for text in ('66 0f ef c0', 'f3 0f 7e 04 24', '0f 70 c1 00', '0f e7 07', '0f d4 c1', '0f f6 c1', '0f e0 c1',
+                     '0f 73 d8 04', '66 0f 73 f8 04', '0f 72 c8 04', '0f 71 10 04', '0f 28 c1', '0f 44 c1', 'db e9'):
+            with self.subTest(text):
+                self.assertEqual(len(self.places(text, symbol=mmx)), 1)
+
     def test_names_the_place_and_the_instruction(self):
         found = checker.judge(walk('55', '0f 44 c1', symbol='choose'))
         self.assertEqual(found, [('1001 in choose', '0f 44 c1', 'opcode 0F 44')])

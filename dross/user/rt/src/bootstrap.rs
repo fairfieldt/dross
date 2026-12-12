@@ -13,9 +13,9 @@ pub struct Bootstrap {
 
 impl Bootstrap {
     pub fn read(ch: Handle) -> sys::Result<Bootstrap> {
-        let mut bytes = alloc::vec![0u8; dross_abi::MSG_BYTES];
+        let mut bytes = Vec::new();
         let mut hs = alloc::vec![Handle(0); dross_abi::MSG_HANDLES];
-        let (nb, nh) = sys::channel_read(ch, &mut bytes, &mut hs, crate::FOREVER)?;
+        let (nb, nh) = sys::channel_read_sized(ch, &mut bytes, &mut hs, crate::FOREVER)?;
         let b = Self::parse(&bytes[..nb], &hs[..nh]);
         #[cfg(target_os = "linux")]
         if ch == Handle(1) {
