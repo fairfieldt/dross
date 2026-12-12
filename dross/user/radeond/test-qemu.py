@@ -8,13 +8,21 @@ faults on any instruction a Pentium lacks.
   i586/build.sh bundle radeond user/radeond/tests/qemu.conf pcid radeond radeond=radeond-check
   user/radeond/test-qemu.py target/i586/radeond.kernel target/i586/radeond.bundle OUT [--accel kvm|tcg]
 
-The run passes when the three screendumps (after the first PRESENT, after init restarts radeond, after init kills it)
-are the pattern, the log has radeond's and the check's lines in order and no failure, and the guest ends through the
-debug exit port with the kernel's "ok". OUT gets the kernel's log and the screendumps as PNGs.
+The run passes when the seven screendumps (after the first PRESENT; with the hardware cursor at three places; after
+init restarts radeond; after init kills it; after the check releases the display) are the pattern with the cursor
+where the check says it is, the log has radeond's and the check's lines in order and no failure, and the guest ends
+through the debug exit port with the kernel's "ok". OUT gets the kernel's log and the screendumps as PNGs.
 
 What QEMU can't show: its ati-vga takes the mode from the CRTC's display sizes, pitch, offset and pixel format alone.
 It ignores the PLL (which reads as 0, so radeond programs it on every run), the sync and blanking timing, the panel
-scaler and the palette, has no flat panel, and its video BIOS has none of the tables an ATI BIOS has."""
+scaler and the palette, has no flat panel, and its video BIOS has none of the tables an ATI BIOS has.
+
+Nor the cursor's picture: QEMU's cursor is only the 2-bit AND/XOR one (hw/display/ati.c, `ati_cursor_draw_line`), and
+radeond sets the 32-bit ARGB one that xf86-video-ati and Linux use. With `guest_hwcursor=true` QEMU draws what it
+reads at the cursor's offset as 2-bit pixels, most of them opaque black, in a 64x64 square at the cursor's position,
+and starts that square at 0 where radeond moves the image's origin off the left or top edge (it reads CUR_HORZ_VERT_OFF
+only to shift its offset). So the test checks where the square is and that it is drawn, which shows the position,
+the enable bit and the image's offset, and that every pixel outside it is the pattern; not the shapes' pixels."""
 import argparse
 import json
 from pathlib import Path
@@ -27,22 +35,30 @@ import time
 import zlib
 
 WIDTH, HEIGHT = 1280, 600
+CURSOR = 64
 # The log's lines that must appear, in this order.
 EXPECTED = [
     "radeond: BIOS PLL: ",
     "radeond: no panel; CVT reduced blanking for the graph's size: 1280x600 at 53250 kHz",
     "radeond: set 1280x600, 32 bits, pitch 1280, at 0xd11000 of 16777216 bytes of video memory",
+    "radeond: cursor: 7 shapes at 0xcf5000, shown from the window server's first frame",
     "radeond: 1002:5159 at ",
     "radeond-check: drew the pattern on 1280x600, pitch 1280, frame 1",
-    "radeond-check: shown: the pattern",
+    "radeond-check: shown: the pattern, no cursor",
+    "radeond-check: shown: the pattern, cursor at 200,100",
+    "radeond-check: shown: the pattern, cursor at ",
+    "radeond-check: shown: the pattern, cursor at 1000,500",
     "radeond: stopping, handing over the lease: Ok(())",
     "radeond: the registers already hold 1280x600 at 0xd11000; run 2 keeps the picture",
+    "radeond: cursor: 7 shapes at 0xcf5000, as the last run left it",
     "radeond: resumed the scanout lease, held 1, frame 1",
     "radeond-check: the lease carried over the restart, frame 2",
-    "radeond-check: shown: the pattern after a restart",
+    "radeond-check: shown: the pattern after a restart, cursor at 1000,500",
     "radeond: the registers already hold 1280x600 at 0xd11000; run 3 keeps the picture",
+    "radeond: cursor: 7 shapes at 0xcf5000, as the last run left it",
     "radeond-check: after a crash, the lease ended and a new one holds the same pattern, frame 1",
-    "radeond-check: shown: the pattern after a crash",
+    "radeond-check: shown: the pattern after a crash, cursor at 1000,500",
+    "radeond-check: shown: the pattern after a release, no cursor",
     "radeond-check: passed",
     "init: all checks passed",
 ]
@@ -59,6 +75,43 @@ def pattern():
         row[2::3] = bytes(((x >> 8) * 32 + (y >> 8) * 16) & 0xff for x in range(WIDTH))
         rows.append(bytes(row))
     return b''.join(rows)
+
+
+def cursor_square(what):
+    """Where QEMU draws the cursor for a `shown` line, clipped to the screen, as (left, top, right, bottom); or None."""
+    found = re.search(r'cursor at (-?\d+),(-?\d+)', what)
+    if not found:
+        return None
+    # QEMU starts the square at 0 where the image's origin moves off the edge (the docstring).
+    left, top = max(int(found[1]), 0), max(int(found[2]), 0)
+    return left, top, min(left + CURSOR, WIDTH), min(top + CURSOR, HEIGHT)
+
+
+def compare(pixels, expected, what):
+    """What differs between a screendump and the pattern with the cursor's square where `what` says: nothing, or why."""
+    square = cursor_square(what)
+    inside = lambda i: square and square[0] <= i % WIDTH < square[2] and square[1] <= i // WIDTH < square[3]
+    changed = [i for i in range(WIDTH * HEIGHT) if pixels[i * 3:i * 3 + 3] != expected[i * 3:i * 3 + 3]]
+    outside = [i for i in changed if not inside(i)]
+    if outside:
+        first = outside[0]
+        return (f'{len(outside)} pixels outside the cursor differ from the pattern, the first at '
+                f'({first % WIDTH}, {first // WIDTH}): {pixels[first * 3:first * 3 + 3].hex()} for '
+                f'{expected[first * 3:first * 3 + 3].hex()}')
+    if not square:
+        return None
+    left, top, right, bottom = square
+    drawn = {(i % WIDTH, i // WIDTH) for i in changed}
+    area = (right - left) * (bottom - top)
+    if len(drawn) * 2 < area:
+        return f'the cursor drew {len(drawn)} of the {area} pixels of its square at ({left}, {top})'
+    # The square's own edges: something drawn in its first and last row and column.
+    edges = {'top': any((x, top) in drawn for x in range(left, right)),
+             'bottom': any((x, bottom - 1) in drawn for x in range(left, right)),
+             'left': any((left, y) in drawn for y in range(top, bottom)),
+             'right': any((right - 1, y) in drawn for y in range(top, bottom))}
+    missing = [edge for edge, seen in edges.items() if not seen]
+    return f'nothing drawn on the {", ".join(missing)} edge of the cursor at ({left}, {top})' if missing else None
 
 
 def png(path, width, height, pixels):
@@ -120,7 +173,7 @@ def main():
     socket_path.unlink(missing_ok=True)
     qemu = subprocess.Popen(
         ['qemu-system-i386', '-machine', f'pc,accel={arguments.accel}', '-cpu', 'pentium', '-m', '112', '-display', 'none',
-         '-vga', 'none', '-device', 'ati-vga,model=rv100', '-serial', f'file:{log}', '-no-reboot',
+         '-vga', 'none', '-device', 'ati-vga,model=rv100,guest_hwcursor=true', '-serial', f'file:{log}', '-no-reboot',
          '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-qmp', f'unix:{socket_path},server=on,wait=off',
          '-kernel', str(arguments.kernel), '-initrd', str(arguments.bundle)])
     expected = pattern()
@@ -147,14 +200,11 @@ def main():
                 what = marks[shown - 1].split('radeond-check: shown: ', 1)[1]
                 if (width, height) != (WIDTH, HEIGHT):
                     problems.append(f'{picture.name} ({what}) is {width}x{height}')
-                elif pixels != expected:
-                    wrong = [i for i in range(WIDTH * HEIGHT) if pixels[i * 3:i * 3 + 3] != expected[i * 3:i * 3 + 3]]
-                    first = wrong[0]
-                    problems.append(f'{picture.name} ({what}): {len(wrong)} pixels differ, the first at '
-                                    f'({first % WIDTH}, {first // WIDTH}): {pixels[first * 3:first * 3 + 3].hex()} '
-                                    f'for {expected[first * 3:first * 3 + 3].hex()}')
+                elif problem := compare(pixels, expected, what):
+                    problems.append(f'{picture.name} ({what}): {problem}')
                 else:
-                    print(f'test-qemu.py: {picture.name} ({what}): all {WIDTH * HEIGHT} pixels are the pattern')
+                    print(f'test-qemu.py: {picture.name} ({what}): the pattern'
+                          + (f', and the cursor drawn at {cursor_square(what)[:2]}' if cursor_square(what) else ''))
             time.sleep(0.1)
         status = qemu.wait(10)
     finally:
@@ -173,8 +223,8 @@ def main():
             break
         at = found + len(line)
     problems += [f'the log has "{mark}"' for mark in FAILURES if mark in text]
-    if shown != 3:
-        problems.append(f'{shown} screendumps, not 3')
+    if shown != 7:
+        problems.append(f'{shown} screendumps, not 7')
     for problem in problems:
         print(f'test-qemu.py: {problem}', file=sys.stderr)
     print(f'test-qemu.py: {"failed" if problems else "passed"} ({log})')

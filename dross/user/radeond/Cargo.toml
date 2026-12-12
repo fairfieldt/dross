@@ -26,3 +26,5 @@ bootinfo = { path = "../../bootinfo" }
 dross-rt = { path = "../rt", default-features = false }
 dross-abi = { path = "../../abi" }
 oscar-scanout = { path = "../scanout" }
+# The desktop's pointer shapes, which the hardware cursor shows (server::cursor_image).
+oscar-desktop = { path = "../../desktop/core" }
