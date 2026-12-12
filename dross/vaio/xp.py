@@ -15,6 +15,18 @@ a driver that does that at the end of XP's shutdown.
 user's files from then on, and a later install keeps it unless given --replace-data.
 `uninstall` puts boot.ini back as it was and removes the files, but keeps the data disk unless `--remove-data`.
 
+`resident`, once, makes Dross the machine's own system on the second partition, D: (partition 5 to Dross): it lays out
+D:\\dross with the boot slots (boot.img, a FAT image of boot-slots', made here with the build's boot.bin in its boot
+slot) and the data disk (data.img, copied from C:'s, which stays), puts GRUB's loader and menu on C:, and makes GRUB, and
+in it Dross from D:, the default; XP stays one choice away in both menus. From then on `cargo xtask install|run|stop
+vaio` work with the running Dross over SSH (tools/platform.py), and XP is needed only for this and for kits. The MBR,
+the extended partition's tables and the partition types are never written and D: is not formatted: the two files are
+plain NTFS files XP makes, and Dross writes only inside them (user/filedisk). It refuses a D: that holds anything but
+RECYCLER, System Volume Information and \\dross, and can be run again: what is on D: already stays.
+
+A kit (`boot`, `start`) goes to C:\\dross\\kit, which GRUB's one-run entry loads (grubenv's dross_kit), never over the
+desktop `install` put in C:\\dross or the boot slots on D:.
+
 The VAIO is reached through XP's telnet service on the cable (XP at 192.168.77.2, this machine at 192.168.77.1).
 Until `setup`, after every XP boot someone at its keyboard starts that service once: `net start TlntSvr`. The login is read from
 ~/.config/dross/vaio-telnet (two lines: user, password), never from the command line. Files go to the VAIO over HTTP
@@ -24,6 +36,8 @@ from this machine, fetched there by a small VBScript; the server listens only wh
   xp.py install KERNEL BUNDLE G2LDR G2LDR_MBR [--data DATA_IMG [--replace-data]]
   xp.py uninstall [--remove-data]
   xp.py setup                 (once, after install: for `boot`)
+  xp.py resident BOOT_BIN G2LDR G2LDR_MBR [--data DATA_IMG]
+                              (once: Dross at home on D:, the default at every start; see above)
   xp.py boot KERNEL BUNDLE [--args WORDS] [--end cycle|reset] [--watchdog-minutes N] [--xp-restart]
                               (one run of a kit with nobody there; back in XP after)
   xp.py run COMMAND...        (one cmd.exe command line, for looking around)
@@ -32,11 +46,13 @@ from this machine, fetched there by a small VBScript; the server listens only wh
   xp.py probe DIRECTORY       (state a restart could carry into the BIOS, read by DrossProbe; nothing restarts)
 """
 import argparse
+import hashlib
 import http.server
 import os
 from pathlib import Path
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -60,6 +76,30 @@ FILES = {'kernel': DIR + '\\kernel', 'bundle': DIR + '\\bundle', 'grub.cfg': DIR
 # The most one fetch brings: XMLHTTP holds a whole reply in memory, and the VAIO has 112 MB. A bigger file (the data
 # disk) comes in pieces of this size, each appended to it in place.
 PIECE = 16 << 20
+# Where a kit goes (`boot`, `start`): a directory of its own, so that a kit never replaces the desktop `install` put
+# in C:\\dross. GRUB's one-run entry loads what grubenv's dross_kit names: this one in GRUB's terms, or /dross for the
+# installed desktop (`start` with no kit).
+KIT_DIR = DIR + '\\kit'
+KIT = {'kernel': KIT_DIR + '\\kernel', 'bundle': KIT_DIR + '\\bundle'}
+KIT_GRUB = '/dross/kit'
+
+# Dross at home on D: (`resident`): the boot slots and the data disk, two plain NTFS files XP makes once, which
+# filedisk serves from partition 5 (desktop/oscar/platforms/vaio.toml).
+D_DIR = 'D:\\dross'
+SLOTS_IMG = D_DIR + '\\boot.img'
+D_DATA = D_DIR + '\\data.img'
+# The boot slots' size: boot.bin, previous.bin, a new image while it is copied in (next.bin) and a failed trial
+# (failed.bin), each up to the bundle's 40 MiB budget and the kernel's 6.
+SLOTS_MIB = 256
+# What D: may hold besides \\dross for `resident` to go on: what XP keeps on every NTFS volume (lower case).
+D_ALLOWED = {'recycler', 'system volume information', 'dross'}
+# The program that makes and reads the boot slots' FAT here (user/boot-slots), built on demand.
+ROOT = Path(__file__).resolve().parents[1]
+SLOTS_HOST = ROOT / 'target' / 'debug' / 'boot-slots-host'
+# How long GRUB's watchdog gives a trial image from the slots to boot OK before it restarts the machine, so that GRUB
+# starts the previous one. The desktop answered SSH about 100 s after XP went down (HARDWARE.md, "The desktop"), and
+# boot-update waits up to 150 s after its start for init's booted OK; ali-watchdog stops the count once it has.
+TRIAL_WATCHDOG_SECONDS = 300
 
 
 # GRUB's environment block for runs nobody attends (`boot`): GRUB reads it on every start and writes it in place.
@@ -89,29 +129,42 @@ PROBE_DRIVER_BUILT = RESTART_DRIVER_BUILT.with_name('drossprb.sys')
 
 def grub_cfg(halt=False):
     """disk.py's menu, which finds the kernel and bundle at /dross on the partition GRUB booted from, entries for
-    going back to XP, and what makes a run nobody attends possible. HALT gives the kernel `end=halt`: a run that
-    passes stops with its log on the screen instead of switching the machine off, for a test with someone (or a
-    camera) watching.
+    going back to XP, Dross from the boot slots on D:, and what makes a run nobody attends possible. HALT gives the
+    kernel `end=halt`: a run that passes stops with its log on the screen instead of switching the machine off, for a
+    test with someone (or a camera) watching.
 
     Once `setup` has made GRUB the default in XP's boot menu, every start of the machine comes here. GRUB reads
-    C:\\dross\\grubenv: `boot` sets dross_once=1 there before restarting XP, and GRUB puts it back to 0 before it
-    starts that one run of Dross, so whatever ends the run (Dross restarting the machine, the watchdog, the power
-    button) brings the machine back to XP. Otherwise the default is XP once `setup` has set dross_default=xp, and
-    Dross before that, with 3 seconds to choose another."""
+    C:\\dross\\grubenv: `boot` sets dross_once=1 there (and dross_kit, the kit's directory) before restarting XP, and
+    GRUB puts it back to 0 before it starts that one run of Dross; dross_next=xp then brings the next start to XP,
+    whatever ended the run (Dross restarting the machine, the watchdog, the power button). Otherwise the default is
+    dross_default's: `xp` once `setup` has run, `dross` once `resident` has (Dross from D:'s slots, when GRUB finds
+    them), and C:'s Dross before either, with 3 seconds to choose another.
+
+    The slots (user/boot-slots) are D:\\dross\\boot.img, a FAT image whose images are tar archives of a kernel and a
+    bundle (i586/build-graph.py's boot.bin). As boot-slots' markers say: the rollback marker, or no boot.bin, loads
+    previous.bin; a trial marker (an environment block naming the trial) loads boot.bin once, with the chipset's
+    watchdog armed, and its name kept in grubenv as dross_tried; a start that finds that trial still unconfirmed loads
+    previous.bin, and boot-update there puts the slots back. The kernel is told the slot (dross-boot-slot)."""
     import disk
     # Every restart on the machine is a switch-off and the clock's alarm (restart=cycle): a warm one after USB drivers
     # have run stops in the BIOS at "0211: Keyboard error" until F1 (HARDWARE.md, "Restarts").
     menu = disk.GRUB_CFG.replace('multiboot /dross/kernel\n', 'multiboot /dross/kernel restart=cycle\n')
     if halt:
         menu = menu.replace('multiboot /dross/kernel restart=cycle\n', 'multiboot /dross/kernel restart=cycle end=halt\n')
+    modes = ','.join(disk.MODES)
+    trial = watchdog_value(TRIAL_WATCHDOG_SECONDS)
     return menu + f"""
-# One run for vaio/xp.py `start`: the kernel restarts the machine when the run ends, passed or failed (end=reset), by
-# switching it off for the clock's alarm (restart=cycle), and draws large letters for the camera (font=large);
-# dross_args adds to that (`start` gives end=cycle there, which wins).
+# /dross: what an older xp.py's `boot` left there, for a grubenv without dross_kit.
+set dross_kit=/dross
+load_env -f /dross/grubenv dross_once dross_args dross_watchdog dross_default dross_next dross_kit dross_tried
+
+# One run for vaio/xp.py `start`, of the kit in dross_kit ({KIT_GRUB} for a kit): the kernel restarts the machine when the
+# run ends, passed or failed (end=reset), by switching it off for the clock's alarm (restart=cycle), and draws large
+# letters for the camera (font=large); dross_args adds to that (`start` gives end=cycle there, which wins).
 menuentry 'Dross, once' --id once {{
-    multiboot /dross/kernel end=reset restart=cycle font=large ${{dross_args}}
-    module /dross/bundle
-    set gfxpayload={','.join(disk.MODES)}
+    multiboot ${{dross_kit}}/kernel end=reset restart=cycle font=large ${{dross_args}}
+    module ${{dross_kit}}/bundle
+    set gfxpayload={modes}
 }}
 
 menuentry 'Windows XP' --id xp {{
@@ -122,7 +175,56 @@ menuentry 'Windows XP, through its own boot menu' {{
     ntldr /ntldr
 }}
 
-load_env -f /dross/grubenv dross_once dross_args dross_watchdog dross_default
+# Dross at home on D: (vaio/xp.py `resident`): the image boot-slots' markers choose, from D:\\dross\\boot.img.
+set dross_slots=
+set dross_resident=
+search --no-floppy --file --set=dross_slots /dross/boot.img
+if [ -n "${{dross_slots}}" ]; then
+    loopback dross_slots (${{dross_slots}})/dross/boot.img
+    set dross_slot=boot
+    if [ -f (dross_slots)/dross/rollback ]; then
+        set dross_slot=previous
+    elif [ ! -f (dross_slots)/dross/boot.bin ]; then
+        set dross_slot=previous
+    elif [ -f (dross_slots)/dross/trial ]; then
+        set dross_trial=unnamed
+        load_env -f (dross_slots)/dross/trial dross_trial
+        if [ "${{dross_tried}}" = "${{dross_trial}}" ]; then
+            # This trial has had its start and was never confirmed: the watchdog, or a hand, ended it.
+            set dross_slot=previous
+        else
+            set dross_slot=trial
+        fi
+    fi
+    set dross_image=/dross/boot.bin
+    if [ "${{dross_slot}}" = "previous" ]; then
+        set dross_image=/dross/previous.bin
+    fi
+    if [ -f (dross_slots)${{dross_image}} ]; then
+        set dross_resident=1
+    fi
+    menuentry "Dross, the ${{dross_slot}} image from D:" --id dross {{
+        if [ "${{dross_slot}}" = "trial" ]; then
+            # The trial's one start; the chipset's watchdog restarts a trial that never boots OK, and ali-watchdog
+            # stops it once boot-update has confirmed it.
+            set dross_tried="${{dross_trial}}"
+            save_env -f /dross/grubenv dross_tried
+            setpci -d 10b9:7101 cc.l={trial}:020000ff
+        fi
+        loopback dross_image (dross_slots)${{dross_image}}
+        multiboot (dross_image)/kernel restart=cycle dross-boot-slot=${{dross_slot}}
+        module (dross_image)/bundle
+        set gfxpayload={modes}
+    }}
+    menuentry 'Dross, the previous image from D:' --id dross-previous {{
+        loopback -d dross_image
+        loopback dross_image (dross_slots)/dross/previous.bin
+        multiboot (dross_image)/kernel restart=cycle dross-boot-slot=previous
+        module (dross_image)/bundle
+        set gfxpayload={modes}
+    }}
+fi
+
 if [ "${{dross_once}}" = "1" ]; then
     set dross_once=0
     save_env -f /dross/grubenv dross_once
@@ -134,11 +236,24 @@ if [ "${{dross_once}}" = "1" ]; then
     set default=once
     set timeout=0
 else
-    # Stopped on every other way through: a warm restart may leave it counting, and XP knows nothing of it.
+    # Stopped on every other way through: a warm restart may leave it counting, and XP knows nothing of it. A trial
+    # from D: arms it again as it starts.
     setpci -d 10b9:7101 cc.l=0:020000ff
-    # After `setup` every start comes here, so XP is the default; before it, only someone choosing Dross does.
-    if [ "${{dross_default}}" = "xp" ]; then
+    if [ "${{dross_next}}" = "xp" ]; then
+        # XP once, after a kit, whatever the default: `start` asks for it, so that `back` finds XP.
+        set dross_next=
+        save_env -f /dross/grubenv dross_next
         set default=xp
+    elif [ "${{dross_default}}" = "xp" ]; then
+        set default=xp
+    elif [ "${{dross_default}}" = "dross" ]; then
+        if [ -n "${{dross_resident}}" ]; then
+            set default=dross
+            set fallback=dross-previous
+        else
+            # No image on D: to start: XP, rather than a menu that waits for a hand.
+            set default=xp
+        fi
     fi
 fi
 """
@@ -150,6 +265,25 @@ def grubenv(**values):
     if len(text) > 1024 or any('\n' in str(v) or '\\' in str(v) for v in values.values()):
         raise ValueError('too much, or a value GRUB would read differently, for an environment block')
     return (text + '#' * (1024 - len(text))).encode()
+
+
+def parse_grubenv(data):
+    """{name: value} of an environment block, its comments and padding skipped, as GRUB reads it."""
+    text = data.decode('latin-1')
+    if not text.startswith('# GRUB Environment Block\n'):
+        raise ValueError('not a GRUB environment block')
+    return dict(line.split('=', 1) for line in text.split('\n')[1:] if '=' in line and not line.startswith('#'))
+
+
+def update_grubenv(xp, defaults=None, **values):
+    """Sets VALUES in C:\\dross\\grubenv, and DEFAULTS where it has none, keeping everything else there: GRUB's own
+    dross_tried (the boot slots' last trial started) among them."""
+    current = parse_grubenv(get(xp, GRUBENV)) if size(xp, GRUBENV) is not None else {}
+    for name, value in (defaults or {}).items():
+        current.setdefault(name, str(value))
+    current.update({name: str(value) for name, value in values.items()})
+    put_bytes(xp, grubenv(**current), GRUBENV)
+    return current
 
 
 def watchdog_value(seconds):
@@ -507,6 +641,8 @@ def removals(remove_data):
     commands = [f'sc stop {RESTART_SERVICE}', f'sc delete {RESTART_SERVICE}', f'sc stop {PROBE_SERVICE}',
                 f'sc delete {PROBE_SERVICE}']
     commands += [f'del /q {remote}' for remote in ('C:\\g2ldr', 'C:\\g2ldr.mbr', XP_INI)]
+    # A kit's directory, file by file (only kits put anything there).
+    commands += [f'(if exist {KIT_DIR} del /q /a {KIT_DIR}\\*)', f'(if exist {KIT_DIR} rmdir {KIT_DIR})']
     if remove_data:
         return commands + [f'rmdir /s /q {DIR}']
     name = FILES['data.img'].rsplit('\\', 1)[1]
@@ -525,6 +661,8 @@ def uninstall(xp, remove_data=False):
         xp.run(command)
     if not remove_data and size(xp, FILES['data.img']) is not None:
         print(f'xp.py: kept {FILES["data.img"]}, the data disk with the user\'s files (--remove-data removes it)')
+    if size(xp, SLOTS_IMG) is not None:
+        print(f'xp.py: kept {D_DIR} (Dross\'s boot slots and data disk on D:): XP can delete the folder itself')
     print('xp.py: removed; boot.ini now reads:')
     print(boot_ini(xp))
 
@@ -596,11 +734,12 @@ def put_bytes(xp, data, remote):
         raise RuntimeError(f'{remote} on the VAIO does not read back as written')
 
 
-def setup(xp):
+def setup(xp, default=None):
     """What runs nobody attends need, once, after `install`: XP starts its telnet service at every boot; XP's loader
-    copy and its own menu (XPLDR, XP_INI) for GRUB to start XP through; grubenv saying XP is GRUB's default; and
-    then GRUB as the default in XP's boot menu, with 3 seconds to choose XP's own entry there. A machine left
-    alone still ends up in XP, through GRUB. `uninstall` undoes all but the telnet service's start."""
+    copy and its own menu (XPLDR, XP_INI) for GRUB to start XP through; grubenv saying what GRUB's default is (DEFAULT;
+    without it, what grubenv says already, and XP if nothing); and then GRUB as the default in XP's boot menu, with 3
+    seconds to choose XP's own entry there. A machine left alone still ends up in XP, through GRUB, until `resident`
+    makes Dross from D: the default. `uninstall` undoes all but the telnet service's start."""
     if size(xp, FILES['g2ldr']) is None or size(xp, FILES['grub.cfg']) is None:
         raise RuntimeError('install first: GRUB is not on C:')
     xp.check('sc config TlntSvr start= auto')
@@ -615,13 +754,125 @@ def setup(xp):
         cfg = Path(scratch) / 'grub.cfg'
         cfg.write_text(grub_cfg())
         put(xp, {cfg: FILES['grub.cfg']})
-    put_bytes(xp, grubenv(dross_default='xp', dross_once=0), GRUBENV)
+    values = {'dross_once': 0, **({'dross_default': default} if default else {})}
+    env = update_grubenv(xp, defaults={'dross_default': 'xp'}, **values)
+    print(f'xp.py: {GRUBENV}: GRUB\'s default is {env["dross_default"]}')
     current = boot_ini(xp)
     wanted = grub_default(add_entry(current))
     if wanted != current:
         write_boot_ini(xp, wanted)
     print('xp.py: set up; boot.ini now reads:')
     print(boot_ini(xp))
+
+
+def runs(data, unit=1 << 20):
+    """(offset, length, zero) for DATA in pieces of UNIT bytes, neighbours of one kind joined; zero: all zero bytes."""
+    out = []
+    for at in range(0, len(data), unit):
+        piece = data[at:at + unit]
+        zero = not piece.strip(b'\0')
+        if out and out[-1][2] == zero:
+            out[-1][1] += len(piece)
+        else:
+            out.append([at, len(piece), zero])
+    return [tuple(run) for run in out]
+
+
+def put_sparse(xp, local, remote):
+    """LOCAL to REMOTE, sending only what isn't zeros (the boot slots' image is mostly free space): each run of zeros
+    is made there by `fsutil file createnew`, the rest fetched, and the pieces joined by `copy /b`, which writes every
+    byte, so the file is one NTFS keeps whole and written to its end, as filedisk wants it."""
+    data = Path(local).read_bytes()
+    parts, sends = [], {}
+    with tempfile.TemporaryDirectory() as scratch:
+        for k, (offset, length, zero) in enumerate(runs(data)):
+            part = f'{remote}.{k}'
+            parts.append(part)
+            if zero:
+                xp.check(f'(if exist {part} del {part})')
+                xp.check(f'fsutil file createnew {part} {length}')
+            else:
+                piece = Path(scratch) / str(k)
+                piece.write_bytes(data[offset:offset + length])
+                sends[piece] = part
+        put(xp, sends)
+    xp.check(f'copy /y /b {"+".join(parts)} {remote}', 1800)
+    xp.check(f'del {" ".join(parts)}')
+    got = size(xp, remote)
+    if got != len(data):
+        raise RuntimeError(f'{remote} on the VAIO has {got} bytes, not {len(data)}')
+    print(f'xp.py: {remote}: {len(data)} bytes, {sum(n for _, n, zero in runs(data) if not zero)} of them sent')
+
+
+def slots_image(boot_bin, directory):
+    """D:\\dross\\boot.img as `resident` makes it: a new FAT of SLOTS_MIB (boot-slots-host `format`) with BOOT_BIN in
+    its boot slot, no trial. In DIRECTORY."""
+    subprocess.run(['cargo', 'build', '--locked', '-q', '-p', 'boot-slots', '--features', 'host', '--bin',
+                    'boot-slots-host'], cwd=ROOT, check=True)
+    image = Path(directory) / 'boot.img'
+    blocks = str(SLOTS_MIB << 8)   # 4096-byte blocks
+    for command in (['format'], ['install', str(boot_bin)]):
+        subprocess.run([str(SLOTS_HOST), str(image), '0', blocks, *command], check=True, stdout=subprocess.DEVNULL)
+    status = subprocess.run([str(SLOTS_HOST), str(image), '0', blocks, 'status'], check=True, capture_output=True,
+                            text=True).stdout
+    sha256 = hashlib.sha256(Path(boot_bin).read_bytes()).hexdigest()
+    if f'boot_sha256: Some("{sha256}")' not in status or 'trial: false' not in status:
+        raise RuntimeError(f'the new boot slots do not hold {boot_bin}: {status}')
+    return image
+
+
+def d_drive(xp):
+    """Refuses a D: that isn't NTFS or holds anything of the user's: what XP keeps on every volume and \\dross only."""
+    info, _ = xp.run('fsutil fsinfo volumeinfo D:\\')
+    if not re.search(r'File System Name\s*:\s*NTFS', info):
+        raise RuntimeError(f'D: is not an NTFS volume, as the second partition is: {info.strip()[:300]}')
+    listing, status = xp.run('dir /a /b D:\\')
+    names = [line.strip() for line in listing.splitlines() if line.strip()]
+    others = [name for name in names if name.lower() not in D_ALLOWED]
+    if status != 0 or others:
+        raise RuntimeError(f'D: holds {others or listing.strip()[:200]} besides RECYCLER, System Volume Information and '
+                           '\\dross: not touching it. Move those elsewhere first, or say otherwise')
+    return names
+
+
+def resident(xp, boot_bin, g2ldr, g2ldr_mbr, data=None):
+    """Dross at home on D:, once (see the module's description): the boot slots and the data disk in D:\\dross, GRUB's
+    loader and menu on C:, then `setup` with Dross from D: as GRUB's default. Each file goes in under a new name and is
+    renamed only once whole; what is on D: already (the slots, the user's data disk) stays, so it can be run again.
+    The data disk is a copy of C:'s, which stays, or DATA when C: has none."""
+    names = d_drive(xp)
+    print(f'xp.py: D: holds {", ".join(names) or "nothing"}: going on')
+    xp.check(f'(if not exist {D_DIR} mkdir {D_DIR})')
+    if size(xp, D_DATA) is not None:
+        print(f'xp.py: {D_DATA} is there already, with the user\'s files: kept')
+    else:
+        if size(xp, FILES['data.img']) is not None:
+            xp.check(f'copy /y /b {FILES["data.img"]} {D_DATA}.new', 1800)
+            want = size(xp, FILES['data.img'])
+        elif data is not None:
+            put(xp, {data: D_DATA + '.new'})
+            want = Path(data).stat().st_size
+        else:
+            raise RuntimeError(f'no {FILES["data.img"]} to copy to D:: give --data (the build\'s data.img)')
+        if size(xp, D_DATA + '.new') != want:
+            raise RuntimeError(f'{D_DATA}.new is not {want} bytes')
+        xp.check(f'ren {D_DATA}.new data.img')
+        print(f'xp.py: {D_DATA}: {want} bytes, the data disk')
+    if size(xp, SLOTS_IMG) is not None:
+        print(f'xp.py: {SLOTS_IMG} is there already: kept (cargo xtask install vaio puts new images in it)')
+    else:
+        with tempfile.TemporaryDirectory() as scratch:
+            put_sparse(xp, slots_image(boot_bin, scratch), SLOTS_IMG + '.new')
+        xp.check(f'ren {SLOTS_IMG}.new boot.img')
+    with tempfile.TemporaryDirectory() as scratch:
+        cfg = Path(scratch) / 'grub.cfg'
+        cfg.write_text(grub_cfg())
+        put(xp, {g2ldr: FILES['g2ldr'], g2ldr_mbr: FILES['g2ldr.mbr'], cfg: FILES['grub.cfg']})
+    # The original boot.ini, before GRUB's line, for `uninstall`; `install` keeps one too.
+    if size(xp, SAVED_BOOT_INI) is None:
+        put_bytes(xp, boot_ini(xp).encode('latin-1'), SAVED_BOOT_INI)
+    setup(xp, default='dross')
+    print('xp.py: Dross from D: is the default at every start; XP is one choice away in both menus')
 
 
 def link_up():
@@ -687,9 +938,12 @@ def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST, resta
 
 def start(xp, kernel, bundle, arguments='', watchdog_minutes=10, restart_driver=RESTART_DRIVER_BUILT, end='cycle'):
     """Starts one run of Dross and returns once XP has gone down for it (time.monotonic() at the restart): puts
-    KERNEL and BUNDLE on C: (None: those `install` put there stay) with this grub.cfg, sets dross_once=1 (and the
-    watchdog, unless 0 minutes), and restarts XP (switched off and on by RESTART_DRIVER; None: XP's own restart).
-    Closes XP."""
+    KERNEL and BUNDLE in C:\\dross\\kit (None for both: the desktop `install` put in C:\\dross runs) with this
+    grub.cfg, sets dross_once=1, dross_kit, dross_next=xp (XP again after the run, even on a machine whose default is
+    Dross from D:) and the watchdog (unless 0 minutes) in grubenv, keeping the rest, and restarts XP (switched off and
+    on by RESTART_DRIVER; None: XP's own restart). Closes XP."""
+    if (kernel is None) != (bundle is None):
+        raise ValueError('a kit is a kernel and its bundle: give both, or neither for the installed desktop')
     if restart_driver is not None and not Path(restart_driver).is_file():
         raise RuntimeError(f'{restart_driver} is missing: build it with vaio/xp-restart/build.sh (or --xp-restart)')
     if 'default=' + ENTRY.split('=', 1)[0].lower() not in boot_ini(xp).lower().replace(' ', ''):
@@ -701,19 +955,20 @@ def start(xp, kernel, bundle, arguments='', watchdog_minutes=10, restart_driver=
         cfg.write_text(grub_cfg())
         files = {cfg: FILES['grub.cfg']}
         if kernel is not None:
-            files[kernel] = FILES['kernel']
-        if bundle is not None:
-            files[bundle] = FILES['bundle']
+            # The kit's own directory: never the installed desktop's files or D:'s slots.
+            xp.check(f'(if not exist {DIR} mkdir {DIR})')
+            xp.check(f'(if not exist {KIT_DIR} mkdir {KIT_DIR})')
+            files.update({kernel: KIT['kernel'], bundle: KIT['bundle']})
         put(xp, files)
     # How the run ends: `cycle`, the machine switched off and on again by the clock's alarm (a warm restart after a
     # system has set up the USB devices stops in the BIOS at "0211: Keyboard error" as it does after XP), or `reset`.
-    values = {'dross_default': 'xp', 'dross_once': 1, 'dross_args': f'end={end} {arguments}'.strip()}
-    if watchdog_minutes:
-        values['dross_watchdog'] = watchdog_value(watchdog_minutes * 60)
+    values = {'dross_once': 1, 'dross_next': 'xp', 'dross_kit': KIT_GRUB if kernel is not None else '/dross',
+              'dross_args': f'end={end} {arguments}'.strip(),
+              'dross_watchdog': watchdog_value(watchdog_minutes * 60) if watchdog_minutes else ''}
     if restart_driver is not None:
         load_restart_driver(xp, restart_driver)
     try:
-        put_bytes(xp, grubenv(**values), GRUBENV)
+        values = update_grubenv(xp, defaults={'dross_default': 'xp'}, **values)
         print(f'xp.py: one run set up ({values}); restarting XP in {RESTART_DELAY} s, with the telnet session closed')
         xp.check(f'shutdown -r -f -t {RESTART_DELAY}', 30)
     except BaseException:
@@ -909,6 +1164,11 @@ def main():
     a = commands.add_parser('acpi')
     a.add_argument('directory', type=Path)
     commands.add_parser('setup')
+    rs = commands.add_parser('resident')
+    rs.add_argument('boot_bin', type=Path, help="the build's boot.bin, for the boot slots' first image")
+    rs.add_argument('g2ldr', type=Path)
+    rs.add_argument('g2ldr_mbr', type=Path)
+    rs.add_argument('--data', type=Path, help="the build's data.img, only if C: has no data disk to copy")
     pr = commands.add_parser('probe')
     pr.add_argument('directory', type=Path)
     pr.add_argument('--driver', type=Path, default=PROBE_DRIVER_BUILT, help='the DrossProbe driver to load')
@@ -932,6 +1192,10 @@ def main():
             print(boot_ini(xp))
             output, _ = xp.run(f'dir C:\\g2ldr* {DIR}')
             print(output)
+            output, _ = xp.run(f'dir {D_DIR}')
+            print(output)
+            if size(xp, GRUBENV) is not None:
+                print(f'grubenv: {parse_grubenv(get(xp, GRUBENV))}')
         elif args.command == 'install':
             install(xp, args.kernel, args.bundle, args.g2ldr, args.g2ldr_mbr, args.end_halt, args.data, args.replace_data)
         elif args.command == 'uninstall':
@@ -943,6 +1207,8 @@ def main():
             acpi(xp, args.directory)
         elif args.command == 'setup':
             setup(xp)
+        elif args.command == 'resident':
+            resident(xp, args.boot_bin, args.g2ldr, args.g2ldr_mbr, args.data)
         elif args.command == 'probe':
             probe(xp, args.directory, args.driver)
         elif args.command == 'boot':
