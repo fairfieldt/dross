@@ -378,6 +378,20 @@ fn main(boot: Handle) -> i32 {
     }
     pb = config_pci_clients(pb, &lines, &mut conf_ends);
     bootstrap::spawn(pcid, "pcid", pb, u64::MAX).expect("spawn pcid");
+    } else if let (Some(pcid), Some("ports")) = (b.handle("module/pcid"), b.value("pci-config")) {
+    // A PC with no APIC and no IOMMU (kernel/src/platform/pc): pcid gets the configuration ports, the I/O space above
+    // the ISA devices' fixed ports for I/O BARs, physical memory for memory BARs (the kernel refuses any over RAM)
+    // and the interrupt lines a BIOS routes PCI pins to (pcid/src/pc.rs). Drivers' physical DMA is on their own lines.
+    let ports = ioport.expect("PCI configuration ports");
+    let mut pb = Builder::default()
+        .handle("resource/pci-config", sys::resource_sub(ports, 0xcf8, 8).expect("PCI configuration ports"))
+        .handle("resource/ioport", sys::resource_sub(ports, 0x1000, 0xf000).expect("PCI I/O space"))
+        .handle("resource/physical", sys::dup(b.handle("resource/physical").expect("physical memory"), rights::ALL).expect("PCI memory"))
+        .handle("resource/gsi", sys::resource_sub(b.handle("resource/gsi").expect("interrupt lines"), 3, 13).expect("PCI interrupt lines"))
+        .value("platform", "pc")
+        .value("irq-level-lines", b.value("irq-level-lines").expect("the BIOS's level-triggered lines"));
+    pb = config_pci_clients(pb, &lines, &mut conf_ends);
+    bootstrap::spawn(pcid, "pcid", pb, u64::MAX).expect("spawn pcid");
     } else {
         conf_ends.resize(lines.len(), None);
     }

@@ -499,10 +499,11 @@ fn start_init(boot: &Boot, acpi: Option<&firmware::Acpi>, display: Option<&multi
     }
     let features = cpu::Features::detect();
     text.push_str(&alloc::format!(
-        "platform pc\ncpus 1\ncpu-vendor {}\nhypervisor {}\nboot-epoch {epoch}\npci-config ports\ndevice-memory-floor {:#x}\n",
+        "platform pc\ncpus 1\ncpu-vendor {}\nhypervisor {}\nboot-epoch {epoch}\npci-config ports\ndevice-memory-floor {:#x}\nirq-level-lines {:#x}\n",
         features.brand(),
         features.hypervisor as u8,
-        device_memory_floor()
+        device_memory_floor(),
+        crate::irq::level_lines()
     ));
     let command_line = boot.info.command_line();
     if !command_line.is_empty() && !command_line.contains('\n') {

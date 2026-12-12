@@ -108,6 +108,35 @@ Drivers are user programs, as everywhere (ARCHITECTURE.md). The kernel keeps por
 a driver that does DMA holds `resource/dma-physical` (`dma coherent-physical`), which gives it pinned memory and
 its physical address, as on the HiFive Unmatched.
 
+### PCI
+
+pcid owns PCI here as everywhere, through the configuration ports 0xCF8 and 0xCFC (`user/pcid/src/pc.rs`), and
+drivers use it with the same calls (`dross_rt::pci`). What differs from a machine with ECAM and an IOMMU:
+
+- Everything is where the BIOS put it. pcid moves no BAR and routes no interrupt; a BAR the BIOS left unassigned
+  is not offered.
+- An I/O BAR is a range of ports: `Device::io_bar(n)` gives a `dross_rt::port::Ports`.
+- A function's interrupt is the wired line the BIOS routed its pin to. `Device::enable_msi` returns it
+  (`IrqEvent::is_wired`), and other functions are usually on the same line, so a driver gets interrupts that
+  aren't its device's and must answer each one once its own device is quiet: `IrqEvent::wait` does, and
+  `IrqEvent::ack` is for a driver with a wait of its own.
+- An IDE controller in compatibility mode interrupts on ISA lines 14 and 15, not through its pin: its driver
+  has those lines and the task-file ports from its `init.conf` line, and asks pcid only for the bus-master BAR.
+- A stopped function has bus mastering off and its pin held off the line (PCI 2.3's bit, where it exists);
+  memory and port decoding are left as they were.
+- pcid never writes register 0x79 of ALi's M1533 bridge, which hangs a Sony C1.
+
+The check for all of this is `pcid-pccheck`, against QEMU's `edu` devices, RTL8139 and IDE controller:
+
+```sh
+./i586/build.sh bundle pccheck user/pcid/tests/pc.conf pcid pcid=pcid-pccheck
+./i586/run-remote.sh HOST DIR pccheck target/i586/pccheck.serial.log \
+    -nic none -device edu,addr=4 -device edu,addr=8 -device rtl8139,addr=5
+```
+
+The two `edu` devices are four slots apart so that QEMU routes them to one line; the check leaves one asking to
+see the line held.
+
 On a Crusoe the Code Morphing Software keeps the top of installed RAM for itself and leaves it out of the
 BIOS's memory map. The kernel refuses that range as device memory and tells pcid where device memory may start
 (`device-memory-floor`).
