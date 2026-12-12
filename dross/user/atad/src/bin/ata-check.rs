@@ -8,6 +8,10 @@
 //!   sectors or larger than the window are refused, and a flush succeeds. With `%writable=0` every write is refused
 //!   and the disk is left as it was.
 //! - `none`: INFO says there is no disk at the position.
+//! - `survey`: a disk with someone's data on it (the VAIO's, with Windows XP), only ever read; atad's line has no
+//!   `%writable=1` either. INFO (and `%sectors` when given), sector 0's partition table and disk signature (with
+//!   `%signature`, the one Windows recorded), the first sector of each partition, the last sector, and `%mib` MiB
+//!   (16) read from the start and timed.
 //! - `restart`: writes in a loop, each 64 sectors stamped with its number, while a second thread has init restart
 //!   the service `%target` and then end a run of it as a crash would (`initctl`). After each the client does what
 //!   fsd does: on ESTALE it resynchronises (RESET, then INFO for the new run's window) and sends again the write
@@ -267,6 +271,87 @@ fn disk(boot: &Bootstrap, checks: &mut Checks) {
     checks.answer("a flush", disk.flush(), 0);
 }
 
+/// What a partition's first sector says: an NTFS boot sector's geometry, an extended partition's first entry, or its
+/// first bytes.
+fn first_sector(kind: u8, bytes: &[u8]) -> String {
+    let word = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    if &bytes[3..11] == b"NTFS    " {
+        let sectors = u64::from_le_bytes(bytes[0x28..0x30].try_into().unwrap());
+        return format!("NTFS, {} bytes a sector, {} sectors a cluster, {sectors} sectors", word(0x0b), bytes[0x0d]);
+    }
+    if matches!(kind, 0x05 | 0x0f | 0x85) && bytes[510..512] == [0x55, 0xaa] {
+        let entry = &bytes[446..462];
+        let first = u32::from_le_bytes(entry[8..12].try_into().unwrap());
+        let count = u32::from_le_bytes(entry[12..16].try_into().unwrap());
+        return format!("extended; its first entry type {:#04x}, {count} sectors from {first} on", entry[4]);
+    }
+    format!("begins {:02x?}", &bytes[..16])
+}
+
+fn survey(boot: &Bootstrap, checks: &mut Checks) {
+    let Some(channel) = boot.handle("block") else {
+        return checks.check("the block channel", Err(String::from("no `block` handle")));
+    };
+    let disk = match Disk::open(channel) {
+        Ok(disk) => disk,
+        Err(status) => return checks.check("INFO and the window", Err(format!("answered {status}"))),
+    };
+    let blocks = disk.blocks;
+    let size = format!("INFO: {blocks} sectors of {SECTOR} bytes ({} MB)", blocks * SECTOR as u64 / 1_000_000);
+    match boot.value_u64("sectors") {
+        Some(want) => checks.check(&size, if blocks == want { Ok(()) } else { Err(format!("not {want}")) }),
+        None => println!("{size}"),
+    }
+    let mut partitions = Vec::new();
+    let table = match disk.io(READ, 0, 1) {
+        0 if disk.window[510..512] == [0x55, 0xaa] => {
+            let mbr = &disk.window[..SECTOR];
+            let signature = u32::from_le_bytes(mbr[440..444].try_into().unwrap());
+            println!("sector 0: disk signature {signature:#010x}");
+            for (index, entry) in mbr[446..510].chunks_exact(16).enumerate().filter(|(_, entry)| entry[4] != 0) {
+                let first = u64::from(u32::from_le_bytes(entry[8..12].try_into().unwrap()));
+                let count = u64::from(u32::from_le_bytes(entry[12..16].try_into().unwrap()));
+                let active = if entry[0] & 0x80 != 0 { ", active" } else { "" };
+                println!("partition {}: type {:#04x}{active}, sectors {first} to {}", index + 1, entry[4], (first + count).saturating_sub(1));
+                partitions.push((index + 1, entry[4], first, count));
+            }
+            match boot.value_u64("signature") {
+                Some(want) if u64::from(signature) != want => Err(format!("disk signature {signature:#010x}, not {want:#010x}")),
+                _ => Ok(()),
+            }
+        }
+        0 => Err(format!("it ends {:02x?}, not 55 aa", &disk.window[510..512])),
+        status => Err(format!("answered {status}")),
+    };
+    checks.check("sector 0 holds a partition table", table);
+    for &(number, kind, first, count) in &partitions {
+        if first + count > blocks || first == 0 {
+            checks.check(&format!("partition {number}"), Err(format!("sectors {first} and {count} more don't fit {blocks}")));
+            continue;
+        }
+        let read = match disk.io(READ, first, 1) {
+            0 => {
+                println!("partition {number}: {}", first_sector(kind, &disk.window[..SECTOR]));
+                Ok(())
+            }
+            status => Err(format!("answered {status}")),
+        };
+        checks.check(&format!("partition {number}'s first sector read"), read);
+    }
+    checks.answer("the last sector read", disk.io(READ, blocks - 1, 1), 0);
+    checks.answer("a read past the last sector refused", disk.io(READ, blocks, 1), EINVAL);
+    let mib = boot.value_u64("mib").unwrap_or(16);
+    let sectors = ((mib << 20) / SECTOR as u64).min(blocks);
+    let start = sys::clock();
+    let read = (0..sectors).step_by(PER_WINDOW as usize).try_for_each(|lba| match disk.io(READ, lba, PER_WINDOW.min(sectors - lba) as u32) {
+        0 => Ok(()),
+        status => Err(format!("a read of up to {PER_WINDOW} sectors at {lba} answered {status}")),
+    });
+    let micros = (sys::clock().saturating_sub(start) / 1000).max(1);
+    let rate = sectors * SECTOR as u64 * 1_000_000 / micros / 1000;
+    checks.check(&format!("{mib} MiB read from the start in {} ms: {rate} kB/s", micros / 1000), read);
+}
+
 fn none(boot: &Bootstrap, checks: &mut Checks) {
     let Some(channel) = boot.handle("block") else {
         return checks.check("the block channel", Err(String::from("no `block` handle")));
@@ -402,6 +487,7 @@ fn main(handle: Handle) -> i32 {
     match mode {
         "disk" => disk(&boot, &mut checks),
         "none" => none(&boot, &mut checks),
+        "survey" => survey(&boot, &mut checks),
         "restart" => restart(&boot, &mut checks),
         _ => checks.check("the mode", Err(format!("unknown mode {mode:?}"))),
     }
