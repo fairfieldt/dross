@@ -183,14 +183,22 @@ with no failure (stability/desktop_ready.py); indite also waits for trashcan's m
 machine to its own OS and releases the lease (stability/mac_installed.py, stability/deck_boot_target.py). A run is
 bounded to 20 hours (`--seconds`).
 
+The Sony VAIO PCG-C1MSX (`vaio`) builds on voyage (i586/build-graph.py) and keeps Dross beside its Windows XP, which
+stays as it is. Its commands go through XP over the direct cable from pinkerton (vaio/xp.py; someone at its keyboard
+runs `net start TlntSvr` after each XP boot), and it has no gpuq lease: a person presses its power button. `install`
+puts the kernel, the bundle and GRUB's loader on C: and Dross in XP's boot menu; it refuses a build without the loader
+(`g2ldr`, `g2ldr.mbr`), which i586/grub.py doesn't make yet. `run` restarts XP and says what to do at the VAIO: choose
+Dross in XP's boot menu within its 10 s. Nothing reports from Dross until its network driver, so `run` can't see the
+desktop; `stop` says how to end the session there and waits for XP to answer on the cable again.
+
 The virtual machines are targets too: `x86-vm` (q35 under KVM on voyage), `aarch64` (QEMU virt under HVF on pinkerton,
-built there in hallow's tree) and `five-vm` (Five's desktop graph on QEMU virt riscv64, TCG on voyage, never on the
-Mac). `install` does nothing for them: the build is the image. `run` copies the build to the VM's host and boots it
+built there in hallow's tree), `five-vm` (Five's desktop graph on QEMU virt riscv64, TCG on voyage, never on the
+Mac) and `vaio-vm` (the VAIO's graph on QEMU pc, a Pentium with 112 MB, under KVM on voyage). `install` does nothing for them: the build is the image. `run` copies the build to the VM's host and boots it
 headless there ([tools/vm_session.py](tools/vm_session.py)), and returns once the launcher has listed exactly the
 catalog's apps and started the terminal, with nothing panicked or without its fonts. It prints how to reach the VM: an
-SSH line (x86-vm and aarch64; five-vm has no network card) and a VNC address with its password, both on the host's
+SSH line (x86-vm and aarch64; five-vm and vaio-vm have no network card) and a VNC address with its password, both on the host's
 127.0.0.1 (through an `ssh -L` tunnel for voyage). The VM stays up until `stop`, which ends it as a shell's `reboot`
-would, through powerd (over SSH, or typed into five-vm's terminal); QEMU exits at the reset. Each run boots a fresh
+would, through powerd (over SSH, or typed into five-vm's and vaio-vm's terminal); QEMU exits at the reset. Each run boots a fresh
 copy of the build, data disk included, so files saved in a VM go with its session. The host keeps each session's
 records (serial log, READY.json and the screen at readiness, result.json) under its builder root's `runs/`.
 
