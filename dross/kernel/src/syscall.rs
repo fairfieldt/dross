@@ -425,6 +425,7 @@ pub(crate) fn complete() {
     #[cfg(all(feature="cold-progress-fixture",target_arch="aarch64"))]
     crate::board::pcie_dma::progress_fixture::complete();
     crate::memory::retirement_start_runtime();
+    crate::memory::reclaim::start();
     loop {
         crate::ipc::reap_deferred();
         crate::mem::reap_stack_tables();

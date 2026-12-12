@@ -171,6 +171,7 @@ fn vitals(now: u64) {
         time::now_ns() / 1_000_000_000,
         crate::sched::thread_count()
     );
+    crate::memory::reclaim::vitals(&mut |line| crate::report!("{line}"));
 }
 
 /// Audit only (`dross.lockup-test`): the last CPU stops taking interrupts for `LOCKUP_TEST_NS`, once, after

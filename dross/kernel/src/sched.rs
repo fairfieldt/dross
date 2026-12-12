@@ -41,16 +41,16 @@ enum State {
 
 struct UserStack {
     process: alloc::sync::Weak<Process>,
-    memory: Arc<crate::memory::Memory>,
+    /// Weak: the mapping holds it, so that reclaim may take its idle pages (`memory/reclaim.rs`). Gone once the
+    /// program has unmapped it.
+    memory: alloc::sync::Weak<crate::memory::Memory>,
     base: u64,
     len: u64,
 }
 impl Drop for UserStack {
     fn drop(&mut self) {
-        if let Some(process) = self.process.upgrade() {
-            process
-                .aspace
-                .release_stack(self.base, self.len, &self.memory);
+        if let (Some(process), Some(memory)) = (self.process.upgrade(), self.memory.upgrade()) {
+            process.aspace.release_stack(self.base, self.len, &memory);
         }
     }
 }
@@ -468,7 +468,7 @@ pub fn spawn_owned(
     )?;
     let stack = UserStack {
         process: Arc::downgrade(&process),
-        memory,
+        memory: Arc::downgrade(&memory),
         base,
         len: size,
     };
@@ -1244,6 +1244,8 @@ pub fn idle() -> ! {
         // this CPU after schedule selected idle. Run it before halting.
         crate::ipc::collect_idle();
         crate::memory::retirement_idle_point();
+        // Reclaim's work under memory pressure, a few pages at a time while nothing else wants the CPU.
+        crate::memory::reclaim::idle_point();
         crate::mem::reap_stack_tables();
         crate::heap::reap_deferred();
         // Programs' log lines, a slice at a time so that a woken thread runs between them.
@@ -1256,6 +1258,7 @@ pub fn idle() -> ! {
             || partial.is_some_and(|due| crate::time::now_ns() >= due)
             || crate::log_ring::pending()
             || crate::memory::retirement_pending()
+            || crate::memory::reclaim::pending()
             || crate::heap::has_retired()
             || crate::mem::stack_reclaim_pending()
             || !cpu::this().sched.rq.lock().queue.is_empty()
@@ -1270,8 +1273,8 @@ pub fn idle() -> ! {
             HALTED.fetch_and(!bit, Ordering::AcqRel);
             continue;
         }
-        // Wake when the collection may run, and when a program's unfinished log line is due.
-        for due in [collection, partial, splash].into_iter().flatten() {
+        // Wake when the collection may run, when a program's unfinished log line is due, and for reclaim's next pass.
+        for due in [collection, partial, splash, crate::memory::reclaim::due()].into_iter().flatten() {
             crate::platform::timer::arm_by(crate::time::ticks_at_ns(due));
         }
         // While another CPU runs, one halted CPU wakes for the lockup check.

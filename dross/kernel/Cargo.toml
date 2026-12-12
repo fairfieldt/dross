@@ -15,6 +15,7 @@ bootinfo = { path = "../bootinfo" }
 qcom-platform = { path = "../user/qcom-platform", default-features = false }
 acpi-tables = { path = "../acpi" }
 pmm = { path = "../pmm" }
+pagecomp = { path = "../pagecomp" }
 spin = "0.10"
 linked_list_allocator = "0.10"
 dross-abi = { path = "../abi" }

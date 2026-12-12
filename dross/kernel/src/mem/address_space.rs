@@ -775,6 +775,12 @@ impl AddressSpace {
                 }
                 let offset = m.offset + (at - s);
                 if mem.page_phys((offset / PAGE) as usize) != 0 {
+                    // Memory reclaim looks through was unmapped a page at a time to see what is touched: this page
+                    // alone comes back.
+                    if mem.reclaimed_any() && !mem.has_pager() {
+                        crate::memory::reclaim::STATS.remapped.fetch_add(1, Ordering::Relaxed);
+                        return self.install_pages(s, m, (at - s) / PAGE, 1).is_ok();
+                    }
                     // With its neighbours, so that a run through the file doesn't fault on every page.
                     let first = at.max(s).saturating_sub(at & (WINDOW - 1)).max(s);
                     let stop = (first + WINDOW).min(s + m.len);
@@ -784,6 +790,8 @@ impl AddressSpace {
                 }
                 (mem, offset)
             };
+            // A page to bring in needs a frame: below reclaim's mark, this thread stores others' pages first.
+            crate::memory::reclaim::reserve(PAGE);
             if let Err(_error) = mem.fault_in(offset, PAGE) {
                 // Death interrupts pager waits. Complete that cancellation at
                 // the trap return, rather than report a spurious access fault.
@@ -1877,6 +1885,95 @@ impl AddressSpace {
         })
     }
 
+    /// One step of reclaim's pass through this space (`memory/reclaim.rs`): from address `at`, looks at up to `budget`
+    /// pages of the mappings reclaim may take pages from, unmapping those touched since the last aging pass when
+    /// `aging`, and marking up to `most` to store in `victims` (those aged `store` or more; 0: none). Leaves `at` where
+    /// the next step goes on; true once the pass is through the space. A space that maps device memory or the display
+    /// is passed over whole: its process keeps its pages.
+    pub(crate) fn reclaim_step(
+        &self,
+        at: &mut u64,
+        budget: usize,
+        aging: bool,
+        store: u8,
+        most: usize,
+        victims: &mut Vec<crate::memory::reclaim::Victim>,
+    ) -> Option<bool> {
+        use crate::memory::reclaim::Visit;
+        let inner = self.inner.lock();
+        if inner.mappings.values().any(|m| m.mem.as_ref().is_some_and(|mem| !mem.is_ram() || mem.claims_display())) {
+            return Some(true);
+        }
+        // Page arrays whose views are all mapped here, each held by its mapping alone: the views it has here.
+        let mut views: Vec<(usize, usize)> = Vec::new();
+        for memory in inner.mappings.values().filter_map(|m| m.mem.as_ref()) {
+            if Arc::strong_count(memory) != 1 {
+                continue;
+            }
+            if let Some(Some((array, _))) = memory.reclaim_kind() {
+                match views.iter_mut().find(|(a, _)| *a == array) {
+                    Some((_, count)) => *count += 1,
+                    None => {
+                        views.try_reserve(1).ok()?;
+                        views.push((array, 1));
+                    }
+                }
+            }
+        }
+        let first = inner
+            .mappings
+            .range(..=*at)
+            .next_back()
+            .filter(|(start, m)| *at < **start + m.len)
+            .map_or(*at, |(start, _)| *start);
+        let (mut seen, mut cleared, mut finished) = (0, false, true);
+        'mappings: for (&start, m) in inner.mappings.range(first..) {
+            let Some(memory) = &m.mem else { continue };
+            if Arc::strong_count(memory) != 1 {
+                continue;
+            }
+            match memory.reclaim_kind() {
+                None => continue,
+                Some(Some((array, all))) if !views.iter().any(|&(a, here)| a == array && here == all) => continue,
+                Some(_) => {}
+            }
+            let pages = m.len / PAGE;
+            let mut k = if *at > start { (*at - start) / PAGE } else { 0 };
+            while k < pages {
+                if seen >= budget || victims.len() >= most {
+                    *at = start + k * PAGE;
+                    finished = false;
+                    break 'mappings;
+                }
+                seen += 1;
+                let index = ((m.offset / PAGE) + k) as usize;
+                if let Some(next) = memory.reclaim_skip(index) {
+                    k += (next - index) as u64;
+                    continue;
+                }
+                let va = start + k * PAGE;
+                let leaf = leaf_slot(self.root, va, || Err(Error::NotFound)).ok();
+                // SAFETY: a leaf of this space's tables, under its lock.
+                let used = leaf.is_some_and(|slot| unsafe { is_valid(*slot) });
+                match Memory::reclaim_visit(memory, index, used, aging, store) {
+                    Visit::Leave => {}
+                    Visit::Unmap => {
+                        // SAFETY: as above; every CPU's translation goes in the shootdown below, before this returns.
+                        unsafe { *leaf.unwrap() = 0 };
+                        cleared = true;
+                    }
+                    Visit::Store(victim) => victims.push(victim),
+                }
+                k += 1;
+            }
+        }
+        drop(inner);
+        if cleared {
+            shootdown(self.cached_on());
+        }
+        Some(finished)
+    }
+
     /// The memory object and offset behind a user address (for futexes keyed by memory, and checks).
     pub fn lookup(&self, addr: u64) -> Option<(Arc<Memory>, u64)> {
         self.lookup_mapping(addr).map(|(m, off, ..)| (m, off))
@@ -1972,6 +2069,7 @@ pub fn audit_test() {
     audit_policy();
     audit_cow_protect();
     audit_resident_copy();
+    audit_reclaim();
     audit_injection();
     audit_accounting();
 }
@@ -2276,6 +2374,159 @@ fn audit_resident_copy() {
     }
     assert_eq!(account.stats()[0], 0);
     crate::println!("paging: resident copy offsets, permissions, no partial writes and pager fallback passed");
+}
+
+/// One whole reclaim pass over `space`, a few pages a step: the pages it marked to store.
+#[cfg(feature = "audit-test")]
+fn reclaim_pass(space: &AddressSpace, aging: bool, store: u8) -> Vec<crate::memory::reclaim::Victim> {
+    let (mut at, mut victims) = (0, Vec::new());
+    while space.reclaim_step(&mut at, 3, aging, store, 64, &mut victims) == Some(false) {
+        assert!(at != 0);
+    }
+    victims
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_reclaim() {
+    use crate::memory::{reclaim, reclaim::STATS, store};
+    use crate::paging::{FAULT_READ, FAULT_WRITE};
+    const BASE: u64 = 0x400000;
+    const PAGES: usize = 8;
+    let page = PAGE as usize;
+    let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    // Pages of zeroes, of words, of noise (which doesn't compress) and of a ramp, twice over.
+    let mut expect = alloc::vec![0u8; PAGES * page];
+    let mut seed = 0x2545_f491u32;
+    for (i, contents) in expect.chunks_mut(page).enumerate() {
+        for (j, byte) in contents.iter_mut().enumerate() {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            *byte = match i % 4 {
+                0 => 0,
+                1 => b"idle pages go to the store "[j % 27],
+                2 => (seed >> 24) as u8,
+                _ => (j / 64 + i) as u8,
+            };
+        }
+    }
+    let read = |space: &AddressSpace, pages: usize| {
+        let mut bytes = alloc::vec![0u8; pages * page];
+        space.copy_remote(BASE, &mut bytes, false).unwrap();
+        bytes
+    };
+    let account = crate::account::Account::new(16 << 20);
+    let (stored, blocks) = (count(&STATS.stored), store::stats());
+    {
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let memory = Arc::new(Memory::anonymous_in((PAGES * page) as u64, false, false, account.clone()).unwrap());
+        memory.write(0, &expect).unwrap();
+        space.map(memory, 0, (PAGES * page) as u64, BASE, vm::READ | vm::WRITE).unwrap();
+        let charged = account.stats()[0];
+        // The first pass takes every translation away and stores nothing; a touch maps its page again.
+        let unmapped = count(&STATS.unmapped);
+        assert!(reclaim_pass(&space, true, 1).is_empty());
+        assert_eq!(count(&STATS.unmapped), unmapped + PAGES as u64);
+        assert!((0..PAGES).all(|i| space.leaf(BASE + (i * page) as u64).is_none()));
+        let remapped = count(&STATS.remapped);
+        assert!(space.fault(BASE + 3 * PAGE, FAULT_READ));
+        assert!(space.leaf(BASE + 3 * PAGE).is_some());
+        assert_eq!(count(&STATS.remapped), remapped + 1);
+        // The second marks the pages untouched since; of those, all but noise are stored, zeroes taking no room.
+        let (zeroes, incompressible) = (count(&STATS.zeroes), count(&STATS.incompressible));
+        let victims = reclaim_pass(&space, true, 1);
+        assert_eq!(victims.len(), PAGES - 1);
+        assert_eq!(reclaim::audit_store(victims), 5);
+        assert_eq!(count(&STATS.stored), stored + 5);
+        assert_eq!(count(&STATS.zeroes), zeroes + 2);
+        assert_eq!(count(&STATS.incompressible), incompressible + 2);
+        assert_eq!(store::stats().0, blocks.0 + 3);
+        {
+            let (memory, _) = space.lookup(BASE).unwrap();
+            assert!(memory.is_paged());
+            assert_eq!((0..PAGES).filter(|&i| memory.page_phys(i) == 0).count(), 5);
+            // Held by more than its mapping: reclaim leaves it, translations and all.
+            assert!(space.fault(BASE + 3 * PAGE, FAULT_READ));
+            assert!(reclaim_pass(&space, true, 1).is_empty());
+            assert!(space.leaf(BASE + 3 * PAGE).is_some());
+        }
+        assert_eq!(account.stats()[0], charged);
+        // A fault restores its page and maps it; a kernel copy restores the rest.
+        let restored = count(&STATS.restored);
+        assert!(space.fault(BASE + PAGE, FAULT_READ));
+        assert!(space.fault(BASE + 5 * PAGE, FAULT_WRITE));
+        assert!(space.leaf(BASE + PAGE).is_some() && space.leaf(BASE + 5 * PAGE).is_some());
+        assert_eq!(count(&STATS.restored), restored + 2);
+        assert!(read(&space, PAGES) == expect);
+        assert_eq!(count(&STATS.restored), restored + 5);
+        assert_eq!((count(&STATS.stored), store::stats()), (stored, blocks));
+        // A page touched while it is being stored is taken back, and stays as it was.
+        reclaim_pass(&space, true, 0);
+        let victims = reclaim_pass(&space, true, 1);
+        assert!(!victims.is_empty());
+        let taken = count(&STATS.taken_back);
+        assert!(space.fault(BASE + 7 * PAGE, FAULT_WRITE));
+        assert_eq!(count(&STATS.taken_back), taken + 1);
+        reclaim::audit_store(victims);
+        assert!(space.leaf(BASE + 7 * PAGE).is_some());
+        let (memory, _) = space.lookup(BASE).unwrap();
+        assert_ne!(memory.page_phys(7), 0);
+        drop(memory);
+        assert!(read(&space, PAGES) == expect);
+        // Written through the kernel after a store, and dropped with pages stored.
+        reclaim_pass(&space, true, 0);
+        reclaim::audit_store(reclaim_pass(&space, true, 1));
+        assert!(count(&STATS.stored) > stored);
+        space.copy_remote(BASE + 4 * PAGE, &mut expect[page..2 * page].to_vec(), true).unwrap();
+        let mut back = alloc::vec![0u8; page];
+        space.copy_remote(BASE + 4 * PAGE, &mut back, false).unwrap();
+        assert!(back[..] == expect[page..2 * page]);
+        reclaim_pass(&space, true, 0);
+        reclaim::audit_store(reclaim_pass(&space, true, 1));
+        assert!(count(&STATS.stored) > stored);
+    }
+    assert_eq!((count(&STATS.stored), store::stats()), (stored, blocks));
+    assert_eq!(account.stats()[0], 0);
+    {
+        // Linux memory: a page array's view. Its untouched pages have no frames, and stay so.
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let memory = Arc::new(Memory::anonymous_paged_in(4 * PAGE, account.clone()).unwrap());
+        memory.write(0, &expect[page..2 * page]).unwrap();
+        memory.write(PAGE, &expect[3 * page..4 * page]).unwrap();
+        space.map(memory, 0, 4 * PAGE, BASE, vm::READ | vm::WRITE).unwrap();
+        let mut want = alloc::vec![0u8; 4 * page];
+        want[..page].copy_from_slice(&expect[page..2 * page]);
+        want[page..2 * page].copy_from_slice(&expect[3 * page..4 * page]);
+        assert!(reclaim_pass(&space, true, 1).is_empty());
+        assert_eq!(reclaim::audit_store(reclaim_pass(&space, true, 1)), 2);
+        assert_eq!(count(&STATS.stored), stored + 2);
+        // A fork copies the contents back from the store; pages shared with it stay.
+        let child = AddressSpace::new_in(account.clone()).unwrap();
+        space.copy_into(&child, account.clone(), false).unwrap();
+        assert_eq!(count(&STATS.stored), stored);
+        assert!(read(&space, 4) == want && read(&child, 4) == want);
+        for _ in 0..3 {
+            assert!(reclaim_pass(&space, true, 1).is_empty());
+        }
+        // The fork gone, they are this array's alone again, stored and written.
+        drop(child);
+        let mut taken = 0;
+        for _ in 0..3 {
+            taken += reclaim::audit_store(reclaim_pass(&space, true, 1));
+        }
+        assert_eq!(taken, 2);
+        space.copy_remote(BASE + PAGE, &mut want[page..2 * page].to_vec(), true).unwrap();
+        want[..page].fill(0x5a);
+        space.copy_remote(BASE, &mut want[..page].to_vec(), true).unwrap();
+        assert!(read(&space, 4) == want);
+        assert_eq!(count(&STATS.stored), stored);
+        let (memory, _) = space.lookup(BASE).unwrap();
+        assert_eq!((memory.page_phys(2), memory.page_phys(3)), (0, 0));
+    }
+    assert_eq!((count(&STATS.stored), store::stats()), (stored, blocks));
+    assert_eq!(account.stats()[0], 0);
+    crate::println!(
+        "paging: reclaim ages, stores, restores, takes back and leaves held and forked pages ({} us per restore)",
+        reclaim::restore_percentile(500) / 1000
+    );
 }
 
 #[cfg(feature = "audit-test")]
