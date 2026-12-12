@@ -1,11 +1,14 @@
 //! ramdiskd: a block device in memory. Bootstrap: `disk`, the channel its client (fsd, as `@CHANNEL=block`) asks on;
 //! `%megabytes`, its size (default 64, at most 1024). It starts as zeros, so fsd's `%format=1` makes a filesystem on
-//! it at every boot, and what is stored goes when the machine restarts. For tests of what sits on a block device,
-//! and for a machine whose own disk has no driver that writes yet.
+//! it at every boot, and what is stored goes when the machine restarts. With `image` (a boot module holding a disk
+//! image, `@module/NAME=image`) it is the image's size and starts as a copy of it instead: a prepared filesystem,
+//! the same at every boot. For tests of what sits on a block device, and for a machine whose own disk has no driver
+//! that writes yet.
 //!
 //! As an init `service`, a stopping run hands its disk and its window to the next run (Service::stopped), which serves
 //! the client at once under a new generation: what was stored outlasts a restart, though not a crash or a reboot. A run
-//! that starts without a handoff has a new, empty disk and a new window, so its client gets ESTALE until it asks INFO.
+//! that starts without a handoff has a new disk (empty, or the image again) and a new window, so its client gets ESTALE
+//! until it asks INFO.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -20,6 +23,22 @@ fn mapped(memory: Handle) -> Result<&'static mut [u8], Error> {
     let at = sys::vm_map(memory, 0, size, 0, vm::READ | vm::WRITE)?;
     // SAFETY: a mapping of this program's own, kept for its life.
     Ok(unsafe { core::slice::from_raw_parts_mut(at as *mut u8, size as usize) })
+}
+
+/// A new disk: a copy of the bootstrap's `image` at its size, or `%megabytes` of zeros.
+fn new_disk(boot: &Bootstrap) -> Result<Handle, Error> {
+    let Some(image) = boot.handle("image") else {
+        return sys::mem_create(boot.value_u64("megabytes").unwrap_or(64).clamp(1, 1024) << 20, 0);
+    };
+    let size = sys::mem_size(image)?;
+    let disk = sys::mem_create(size, 0)?;
+    let from = sys::vm_map(image, 0, size, 0, vm::READ)?;
+    let to = sys::vm_map(disk, 0, size, 0, vm::READ | vm::WRITE)?;
+    // SAFETY: two mappings of `size` bytes made here, which nothing else knows of yet.
+    unsafe { core::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, size as usize) };
+    sys::vm_unmap(from, size)?;
+    sys::vm_unmap(to, size)?;
+    Ok(disk)
 }
 
 /// The disk and window the last run left: its size, both handles, then the block server's handoff state (whether the
@@ -37,19 +56,18 @@ fn adopt(handoff: &Handoff) -> Option<(Handle, Window, [u8; 8])> {
 
 fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(), Error> {
     let channel = boot.handle("disk").ok_or(Error::BadHandle)?;
-    let megabytes = boot.value_u64("megabytes").unwrap_or(64).clamp(1, 1024);
     let adopted = left.as_ref().and_then(adopt);
     if let (Some(left), None) = (&left, &adopted) {
-        println!("ramdiskd: the last run's handoff is unusable; starting with a new empty disk");
+        println!("ramdiskd: the last run's handoff is unusable; starting with a new disk");
         left.handles.iter().for_each(|&h| { let _ = sys::close(h); });
     }
     let handed_over = adopted.is_some();
     let (disk_memory, mut server) = match adopted {
         Some((disk, window, state)) => (disk, Server::resumed(window, service, &state)),
-        None => (sys::mem_create(megabytes << 20, 0)?, Server::new(Window::new(WINDOW)?, service)),
+        None => (new_disk(boot)?, Server::new(Window::new(WINDOW)?, service)),
     };
     let bytes = mapped(disk_memory)?;
-    // A run with nothing handed over has a new, empty disk: GENERATION says so, so no client takes it for the last.
+    // A run with nothing handed over has a new disk: GENERATION says so, so no client takes it for the last.
     if !handed_over && service.start() > 1 {
         server.disk_changed();
     }
