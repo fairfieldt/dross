@@ -90,7 +90,8 @@ drivers = [
 ]
 # The panel's backlight, through acpid (EC register 0x96).
 settingsd = "@acpi-brightness=display-brightness"
-# netd is netstack3's unix-netd (netstack3/build-netd.py --arch i586), on the AX88179 that usbd serves as `ethernet`.
+# netd is netstack3's unix-netd, on the AX88179 that usbd serves as `ethernet`: it builds for i586 (unix/build.py), but
+# comes with the Linux layer, which doesn't fit in the 112 MB with the desktop yet (Memory, above).
 netd = "%dhcp=1 %hostname={hostname}"
 launcher = "@powermenu=power-menu"
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]

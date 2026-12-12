@@ -55,6 +55,7 @@ launcher = "@powermenu=power-menu"
 # The data volume is partition 2 of the disk's MBR table (i586/disk.py), which fsd reads when given its number.
 fsd = "%partition=2"
 # The machine's RTL8139 is there (00:0b.0) with no cable, as the VAIO's is without its port replicator; QEMU has no
-# AX88179, the USB adapter the VAIO's network goes through. So netd (netstack3's unix-netd) runs with no link, and SSH
-# with it: `stop` types the shell's reboot into the Terminal.
+# AX88179, the USB adapter the VAIO's network goes through. netd (netstack3's unix-netd), SSH and the Terminal `stop`
+# types the shell's reboot into are the Linux layer's, which doesn't fit in the 112 MB with the desktop yet
+# (vaio.toml, Memory).
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]

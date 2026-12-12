@@ -481,9 +481,9 @@ VAIO_FILES = ('kernel', 'desktop.bundle', 'g2ldr', 'g2ldr.mbr')
 VAIO_DATA = 'data.img'
 VAIO_CHOOSE = ("At the VAIO, in Windows' boot menu (it waits 10 s, then starts XP): choose Dross with the arrow keys and "
                "press Enter. GRUB starts Dross 3 s later.")
-VAIO_END = ("At the VAIO: choose Restart in the launcher's power menu (or type reboot in the Terminal) to come back to "
-            "XP's boot menu, which starts XP after 10 s, or Shut Down. If the keyboard and stick don't answer, hold the "
-            "power button for 4 s, then press it again to start XP.")
+VAIO_END = ("At the VAIO: choose Restart in the launcher's power menu (a press of the power button opens it too) to come "
+            "back to XP's boot menu, which starts XP after 10 s, or Shut Down. If the keyboard and stick don't answer, "
+            "hold the power button for 4 s, then press it again to start XP.")
 
 
 def xp_answers(timeout=3):
