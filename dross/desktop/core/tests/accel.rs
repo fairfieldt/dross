@@ -1,10 +1,14 @@
-//! The window server's frames through a 2D engine (accel) against the CPU's, as windows open, move, change and close.
+//! The window server's frames through a 2D engine (accel) against the CPU's, as windows open, move, change and close;
+//! at 32 bits and on a 16-bit screen (RGB565, dithered by the CPU).
 use oscar_desktop::{
     accel::{Accel, Counts, Engine, Software},
     canvas::{Canvas, Rect},
+    pixels::Format,
     protocol::*,
     server::Server,
 };
+
+const FORMATS: [Format; 2] = [Format::Xrgb8888, Format::Rgb565];
 
 const SIZE: (u32, u32) = (640, 480);
 
@@ -28,11 +32,23 @@ fn popup(s: &mut Server, client: u32, parent: u32, anchor: Rect, width: u32, hei
 fn frame(s: &mut Server, accel: &mut Accel, engine: &mut Software) -> Counts {
     let (counts, _) = s.render_damage_accelerated(accel, engine);
     let counts = counts.expect("the engine ran");
-    let mut expected = Canvas::new(SIZE.0, SIZE.1).unwrap();
+    let mut expected = Canvas::new_in(s.format(), SIZE.0, SIZE.1).unwrap();
     s.paint_reference(&mut expected);
-    let differ = engine.screen.pixels().iter().zip(expected.pixels()).filter(|(a, b)| a != b).count();
+    let differ = pixels(&engine.screen).iter().zip(pixels(&expected)).filter(|(a, b)| *a != b).count();
     assert_eq!(differ, 0, "pixels on the screen that differ from the CPU's ({counts:?})");
     counts
+}
+/// A canvas's pixels as they are kept, 16-bit ones widened.
+fn pixels(canvas: &Canvas) -> Vec<u32> {
+    match canvas.pixels16() {
+        Some(pixels) => pixels.iter().map(|&p| p as u32).collect(),
+        None => canvas.pixels().to_vec(),
+    }
+}
+fn server(format: Format) -> Server {
+    let mut s = Server::new(SIZE.0, SIZE.1).unwrap();
+    s.set_format(format).unwrap();
+    s
 }
 fn title(s: &Server, id: u32) -> (i32, i32) {
     let (x, y, ..) = s.window_rect(id).unwrap();
@@ -48,8 +64,13 @@ fn pattern(seed: u32) -> impl FnMut(usize, &mut [u32]) {
 
 #[test]
 fn the_engine_shows_what_the_cpu_paints_and_moves_windows_without_uploading_them() {
-    let mut s = Server::new(SIZE.0, SIZE.1).unwrap();
-    let mut engine = Software::new(SIZE.0, SIZE.1, 2 << 20);
+    for format in FORMATS {
+        moves_without_uploading(format);
+    }
+}
+fn moves_without_uploading(format: Format) {
+    let mut s = server(format);
+    let mut engine = Software::new_in(format, SIZE.0, SIZE.1, 2 << 20);
     let mut accel = Accel::new(engine.heap());
     let first = shared(&mut s, 1, 200, 150);
     s.present_damage(1, first, 1, &[], pattern(1)).unwrap();
@@ -115,14 +136,14 @@ fn any_walk_through_the_engine_shows_what_the_cpu_paints() {
             }
         }
     }
-    for heap in [4 << 20, 300 << 10] {
-        let mut s = Server::new(SIZE.0, SIZE.1).unwrap();
+    for (format, heap) in FORMATS.into_iter().flat_map(|f| [(f, 4 << 20), (f, 300 << 10)]) {
+        let mut s = server(format);
         let ids: Vec<u32> = [(300, 200), (200, 150), (120, 90), (260, 220)]
             .iter()
             .map(|&(width, height)| shared(&mut s, 1, width, height))
             .collect();
         popup(&mut s, 1, ids[3], Rect::new(10, 10, 20, 20), 90, 60);
-        let mut engine = Software::new(SIZE.0, SIZE.1, heap);
+        let mut engine = Software::new_in(format, SIZE.0, SIZE.1, heap);
         let mut accel = Accel::new(engine.heap());
         let mut total = Counts::default();
         for n in 0..1000 {

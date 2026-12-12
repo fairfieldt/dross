@@ -14,7 +14,14 @@
 //! first, in one batch at the end of the frame, then the CPU's rectangles, less any part a later engine op covered.
 //! Whatever the server paints in a damaged rectangle starts with something opaque over all of it (the desktop, or the
 //! window on top), so nothing older under it is ever read.
+//!
+//! A 16-bit screen (RGB565, `Server::set_format`) is drawn the same way, the heap's pixels being the screen's. The CPU
+//! dithers what it converts to 16 bits by each pixel's place (crate::pixels), so the engine copies only what is
+//! already 16-bit and in place: the windows' copies, dithered as their own places say, which move with their pattern;
+//! and the desktop's tile, dithered as the screen's places say, copied to lines a multiple of 4 from where it was
+//! drawn. It fills only with colours that need no dither (`flat`); the CPU fills with the rest.
 use crate::canvas::{CHAR_H, Canvas, Clipped, Painter, Rect, Screen, char_w};
+use crate::pixels::{self, Format};
 use alloc::{vec, vec::Vec};
 
 /// A display driver's 2D engine as `Frame` uses it: ops on the screen recorded, then run together.
@@ -24,7 +31,8 @@ pub trait Engine {
     /// Writes `rect` of `source` (in its own coordinates) into the surface `to` at the same place, with the CPU. No
     /// recorded op reads `to` (`Accel` runs them first).
     fn upload(&mut self, to: Surface, source: &Canvas, rect: Rect);
-    /// Records `rect` of the screen filled with `color`.
+    /// Records `rect` of the screen filled with `color` (XRGB8888), which the screen's format shows as it is: on a
+    /// 16-bit screen one that needs no dither (`flat`), the same pixel everywhere.
     fn fill(&mut self, rect: Rect, color: u32);
     /// Records `to`, on the screen, copied from the surface `from`, starting at `at` in it.
     fn copy(&mut self, from: Surface, at: (u32, u32), to: Rect);
@@ -37,7 +45,8 @@ pub trait Engine {
     fn show(&mut self, screen: &Canvas, rects: &[Rect]);
 }
 
-/// The engine's heap: bytes, the size of its pixels, and what a surface's offset and pitch are multiples of.
+/// The engine's heap: bytes, the size of its pixels (the screen's: 4, or 2 for RGB565), and what a surface's offset
+/// and pitch are multiples of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Heap {
     pub bytes: u32,
@@ -60,7 +69,7 @@ impl Surface {
     }
 }
 
-/// Lines of the desktop's pattern kept in the heap, a whole number of its 8-line period.
+/// Lines of the desktop's pattern kept in the heap, a whole number of its 8-line period and of the dither's 4.
 const TILE_LINES: u32 = 32;
 /// How many rectangles a frame keeps of each kind before it runs what it has and starts again.
 const MOST_RECTS: usize = 256;
@@ -165,6 +174,13 @@ pub struct Frame<'a, E: Engine> {
     recorded: bool,
     failed: bool,
     counts: Counts,
+}
+
+/// Whether a screen of `format` shows `color` as one pixel at every place, so that the engine can fill with it: always at
+/// 32 bits; at 16, a colour some RGB565 pixel expands to (crate::pixels).
+pub fn flat(format: Format, color: u32) -> bool {
+    let color = color & 0xff_ffff;
+    format == Format::Xrgb8888 || pixels::expand(pixels::rgb565(color, 0, 0)) == color
 }
 
 fn area(rect: Rect) -> u64 {
@@ -355,7 +371,7 @@ impl<E: Engine> Frame<'_, E> {
                 self.accel.alloc(width, TILE_LINES)?
             }
         };
-        let mut pattern = Canvas::new(width, TILE_LINES).ok()?;
+        let mut pattern = Canvas::new_in(self.screen.format(), width, TILE_LINES).ok()?;
         let bounds = pattern.bounds();
         Clipped { canvas: &mut pattern, clip: bounds }.desktop(color);
         self.counts.uploaded += area(bounds);
@@ -382,9 +398,16 @@ impl<E: Engine> Painter for Frame<'_, E> {
     }
     fn fill(&mut self, rect: Rect, color: u32) {
         let rect = rect.intersect(self.clip).intersect(self.screen.bounds());
-        if !empty(rect) {
+        if empty(rect) {
+            return;
+        }
+        if flat(self.screen.format(), color) {
             self.engine.fill(rect, color & 0xff_ffff);
             self.engine_wrote(rect, Behind::Fill(color & 0xff_ffff));
+        } else {
+            // Dithered: the CPU's.
+            self.screen.fill(rect, color);
+            self.cpu_wrote(rect);
         }
     }
     fn desktop(&mut self, color: u32) {
@@ -414,7 +437,9 @@ impl<E: Engine> Painter for Frame<'_, E> {
         if empty(rect) {
             return;
         }
-        match self.window(source) {
+        // A window of other pixels than the screen's is converted (and at 16 bits dithered) where it lands: the CPU's.
+        let cached = if source.format() == self.screen.format() { self.window(source) } else { None };
+        match cached {
             Some(surface) => {
                 self.engine.copy(surface, ((rect.x - x) as u32, (rect.y - y) as u32), rect);
                 self.engine_wrote(rect, Behind::Engine);
@@ -454,10 +479,11 @@ impl<E: Engine> Painter for Frame<'_, E> {
     }
 }
 
-/// An engine in memory, for tests: the screen and the heap as plain 32-bit pixels, ops done in order when it runs,
-/// as a driver does them, and its rules checked as a driver checks them.
+/// An engine in memory, for tests: the screen and the heap as plain pixels of the screen's format, ops done in order
+/// when it runs, as a driver does them, and its rules checked as a driver checks them.
 pub struct Software {
     pub screen: Canvas,
+    /// The heap, a pixel to an entry, 32 or 16 bits in each.
     pub heap: Vec<u32>,
     recorded: Vec<Op>,
     pub runs: u32,
@@ -468,29 +494,44 @@ enum Op {
 }
 impl Software {
     pub fn new(width: u32, height: u32, bytes: u32) -> Software {
-        let mut screen = Canvas::new(width, height).unwrap();
+        Software::new_in(Format::Xrgb8888, width, height, bytes)
+    }
+    pub fn new_in(format: Format, width: u32, height: u32, bytes: u32) -> Software {
+        let mut screen = Canvas::new_in(format, width, height).unwrap();
         screen.fill(screen.bounds(), 0x0b0b0b);
-        Software { screen, heap: vec![0xdead; bytes as usize / 4], recorded: Vec::new(), runs: 0 }
+        Software { screen, heap: vec![0xdead; bytes as usize / format.bytes()], recorded: Vec::new(), runs: 0 }
+    }
+    fn pixel_bytes(&self) -> u32 {
+        self.screen.format().bytes() as u32
     }
 }
 impl Engine for Software {
     fn heap(&self) -> Heap {
-        Heap { bytes: self.heap.len() as u32 * 4, pixel_bytes: 4, offset_align: 1024, pitch_align: 64 }
+        let pixel_bytes = self.pixel_bytes();
+        Heap { bytes: self.heap.len() as u32 * pixel_bytes, pixel_bytes, offset_align: 1024, pitch_align: 64 }
     }
     fn upload(&mut self, to: Surface, source: &Canvas, rect: Rect) {
         let overlaps = |a: Surface| a.offset < to.offset + to.bytes() && to.offset < a.offset + a.bytes();
         assert!(self.recorded.iter().all(|op| !matches!(op, Op::Copy(from, ..) if overlaps(*from))),
                 "an upload to memory a recorded op reads");
-        assert!(to.offset.is_multiple_of(1024) && to.pitch.is_multiple_of(64) && to.offset + to.bytes() <= self.heap.len() as u32 * 4);
+        let bytes = self.pixel_bytes();
+        assert!(to.offset.is_multiple_of(1024) && to.pitch.is_multiple_of(64)
+                && to.offset + to.bytes() <= self.heap.len() as u32 * bytes);
+        assert_eq!(source.format(), self.screen.format(), "an upload of the screen's pixels");
         for y in rect.y..rect.y + rect.h as i32 {
             for x in rect.x..rect.x + rect.w as i32 {
-                let at = (to.offset + y as u32 * to.pitch) as usize / 4 + x as usize;
-                self.heap[at] = source.pixels()[y as usize * source.width() as usize + x as usize];
+                let at = ((to.offset + y as u32 * to.pitch) / bytes) as usize + x as usize;
+                let from = y as usize * source.width() as usize + x as usize;
+                self.heap[at] = match source.pixels16() {
+                    Some(pixels) => pixels[from] as u32,
+                    None => source.pixels()[from],
+                };
             }
         }
     }
     fn fill(&mut self, rect: Rect, color: u32) {
         assert!(self.screen.bounds().intersect(rect) == rect, "a fill within the screen");
+        assert!(flat(self.screen.format(), color), "a fill in a colour the screen shows as it is");
         self.recorded.push(Op::Fill(rect, color));
     }
     fn copy(&mut self, from: Surface, at: (u32, u32), to: Rect) {
@@ -504,11 +545,16 @@ impl Engine for Software {
             match op {
                 Op::Fill(rect, color) => self.screen.fill(rect, color),
                 Op::Copy(from, at, to) => {
+                    let (bytes, width) = (self.pixel_bytes(), self.screen.width() as usize);
                     for y in 0..to.h {
                         for x in 0..to.w {
-                            let source = ((from.offset + (at.1 + y) * from.pitch) / 4 + at.0 + x) as usize;
+                            let source = ((from.offset + (at.1 + y) * from.pitch) / bytes + at.0 + x) as usize;
                             let pixel = self.heap[source];
-                            self.screen.pixel(to.x + x as i32, to.y + y as i32, pixel);
+                            let at = (to.y as usize + y as usize) * width + to.x as usize + x as usize;
+                            match self.screen.pixels16_mut_in(&[to]) {
+                                Some(pixels) => pixels[at] = pixel as u16,
+                                None => self.screen.pixels_mut_in(&[to])[at] = pixel,
+                            }
                         }
                     }
                 }
@@ -544,8 +590,49 @@ mod tests {
         for clip in clips {
             paint(&mut Clipped { canvas: reference, clip: *clip });
         }
-        let differ = (0..reference.pixels().len()).filter(|&i| engine.screen.pixels()[i] != reference.pixels()[i]).count();
+        let differ = match (engine.screen.pixels16(), reference.pixels16()) {
+            (Some(a), Some(b)) => a.iter().zip(b).filter(|(a, b)| a != b).count(),
+            _ => engine.screen.pixels().iter().zip(reference.pixels()).filter(|(a, b)| a != b).count(),
+        };
         assert_eq!(differ, 0, "pixels differing from the CPU's");
+    }
+
+    #[test]
+    fn at_16_bits_the_engine_fills_flat_colours_copies_16_bit_windows_and_leaves_the_rest_to_the_cpu() {
+        let (width, height) = (320, 200);
+        let mut engine = Software::new_in(Format::Rgb565, width, height, 160 << 10);
+        let mut accel = Accel::new(engine.heap());
+        let mut screen = Canvas::new_in(Format::Rgb565, width, height).unwrap();
+        let mut reference = Canvas::new_in(Format::Rgb565, width, height).unwrap();
+        reference.fill(reference.bounds(), 0x0b0b0b);
+        // A window's 16-bit copy, dithered as its own places say, and a 32-bit canvas, which the CPU converts where it
+        // lands.
+        let mut window = Canvas::new_in(Format::Rgb565, 90, 60).unwrap();
+        let mut wide = Canvas::new(40, 30).unwrap();
+        for (i, pixel) in wide.pixels_mut().iter_mut().enumerate() {
+            *pixel = (i as u32).wrapping_mul(0x9e3779b9) & 0xff_ffff;
+        }
+        window.blit(&wide, 0, 0);
+        window.blit(&wide, 45, 25);
+        let flat_grey = pixels::expand(pixels::rgb565(0x202020, 0, 0));
+        assert!(flat(Format::Rgb565, flat_grey) && !flat(Format::Rgb565, 0x202020));
+        let scene = |at: (i32, i32)| {
+            let (window, wide) = (window.share(), wide.share());
+            move |p: &mut dyn Painter| {
+                p.desktop(0x405060);
+                p.fill(Rect::new(at.0 - 2, at.1 - 20, 94, 82), flat_grey);
+                p.fill(Rect::new(at.0 + 100, at.1, 30, 20), 0x202020);
+                p.blit(&window, at.0, at.1);
+                p.blit(&wide, at.0 + 100, at.1 + 30);
+                p.text(at.0 + 4, at.1 - 18, "Title", 0xffffff, Rect::new(at.0, at.1 - 20, 60, 18));
+            }
+        };
+        let everything = [Rect::new(0, 0, width, height)];
+        same(&mut engine, &mut accel, &mut screen, &mut reference, &everything, &mut scene((40, 50)));
+        // Moved by an odd number of pixels: the window's copy moves with its pattern; the 32-bit one is dithered anew.
+        let moved = [Rect::new(30, 25, 240, 110), Rect::new(70, 60, 240, 110)];
+        same(&mut engine, &mut accel, &mut screen, &mut reference, &moved, &mut scene((77, 83)));
+        assert_eq!(accel.cached.len(), 1, "only the 16-bit window goes into the heap");
     }
 
     #[test]

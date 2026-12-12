@@ -953,27 +953,11 @@ impl Display {
             (canvas.width() * self.scale, canvas.height() * self.scale),
             (self.width, self.height)
         );
-        let width = canvas.width() as usize;
-        dross_rt::io::device_fence();
         // Composed in place (`compose_memory`): nothing to copy.
         let composed = canvas.format() == Format::Xrgb8888 && core::ptr::eq(canvas.pixels().as_ptr(), self.at as *const u32);
-        for rect in damage.iter().filter(|_| !composed) {
-            let rect = rect.intersect(canvas.bounds());
-            let (x, w) = (rect.x as usize, rect.w as usize);
-            for y in rect.y as usize..rect.y as usize + rect.h as usize {
-                let start = y * width + x;
-                match (self.scale, self.pixel, canvas.pixels16()) {
-                    // SAFETY: the canvas is the display's size: the row is inside the validated display mapping.
-                    (1, Format::Rgb565, Some(pixels)) => unsafe {
-                        let row = &pixels[start..start + w];
-                        pixels::copy16::<Device>(Engine::best(), row.as_ptr(), self.at16().add(y * self.stride + x), w)
-                    },
-                    (1, _, None) => self.row(&canvas.pixels()[start..start + w], x, y),
-                    _ => self.row_scaled(canvas, x, y, w),
-                }
-            }
+        if !composed {
+            self.write_rects(canvas, damage);
         }
-        dross_rt::io::device_fence();
         self.show();
         if self.present.is_some() {
             let damage: Vec<_> = damage
@@ -999,6 +983,28 @@ impl Display {
             .expect("staging damage bounds");
             self.submit(ranges);
         }
+    }
+    /// Writes these rectangles of `canvas`, the display's size, to the display.
+    fn write_rects(&self, canvas: &Canvas, rects: &[Rect]) {
+        let width = canvas.width() as usize;
+        dross_rt::io::device_fence();
+        for rect in rects {
+            let rect = rect.intersect(canvas.bounds());
+            let (x, w) = (rect.x as usize, rect.w as usize);
+            for y in rect.y as usize..rect.y as usize + rect.h as usize {
+                let start = y * width + x;
+                match (self.scale, self.pixel, canvas.pixels16()) {
+                    // SAFETY: the canvas is the display's size: the row is inside the validated display mapping.
+                    (1, Format::Rgb565, Some(pixels)) => unsafe {
+                        let row = &pixels[start..start + w];
+                        pixels::copy16::<Device>(Engine::best(), row.as_ptr(), self.at16().add(y * self.stride + x), w)
+                    },
+                    (1, _, None) => self.row(&canvas.pixels()[start..start + w], x, y),
+                    _ => self.row_scaled(canvas, x, y, w),
+                }
+            }
+        }
+        dross_rt::io::device_fence();
     }
     fn at16(&self) -> *mut u16 {
         self.at as *mut u16

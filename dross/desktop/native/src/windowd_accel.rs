@@ -9,6 +9,7 @@ use dross_rt::{Handle, sys};
 use oscar_desktop::{
     accel::{self, Accel, Counts, Surface},
     canvas::{Canvas, Rect},
+    pixels::{self, Engine, Format},
     server::Server,
 };
 use oscar_scanout::engine::{self as wire, Area, Op, Target};
@@ -22,7 +23,7 @@ const RUN_MS: u64 = 2000;
 struct Driver {
     channel: Handle,
     heap: wire::Heap,
-    at: *mut u32,
+    at: *mut u8,
     ops: Vec<Op>,
     /// An early RUN of this frame (a full batch) failed.
     failed: bool,
@@ -37,8 +38,8 @@ pub struct Accelerated {
 }
 
 impl Accelerated {
-    /// Asks the driver on `channel` for its heap and maps it, for a display it suits: the scanout it serves, at 32 bits
-    /// and its own size.
+    /// Asks the driver on `channel` for its heap and maps it, for a display it suits: the scanout it serves, its own
+    /// size, and the heap's pixels the display's and the server's (32 bits, or RGB565 at 16).
     pub fn start(channel: Handle, display: &Display, server: &Server) -> Result<Self, String> {
         sys::channel_write(channel, &wire::HELLO.to_le_bytes(), &[]).map_err(|e| format!("HELLO: {e:?}"))?;
         let mut reply = [0u8; wire::Heap::REPLY];
@@ -64,20 +65,23 @@ impl Accelerated {
         let suits = display.scanout.is_some()
             && display.scale == 1
             && display.format == bootinfo::PixelFormat::Bgr
-            && heap.pixel_bytes == 4
+            && heap.pixel_bytes as usize == display.pixel.bytes()
+            && server.format() == display.pixel
             && (heap.width, heap.height) == (display.width, display.height)
             && server.dimensions() == (display.width, display.height);
         if !suits {
             let _ = sys::close(memory);
             return Err(format!(
-                "a heap for {}x{} at {} bits, and a display of {}x{} at scale {}, {:?}",
+                "a heap for {}x{} at {} bits, and a display of {}x{} at scale {}, {:?}, {:?}, the server's {:?}",
                 heap.width,
                 heap.height,
                 heap.pixel_bytes * 8,
                 display.width,
                 display.height,
                 display.scale,
-                display.format
+                display.format,
+                display.pixel,
+                server.format()
             ));
         }
         let size = sys::mem_size(memory).map_err(|e| format!("heap memory: {e:?}"))?;
@@ -95,13 +99,14 @@ impl Accelerated {
             pitch_align: heap.pitch_align,
         });
         dross_rt::println!(
-            "windowd: engine: a heap of {} KiB, surfaces at multiples of {} bytes, pitches of {}",
+            "windowd: engine: a heap of {} KiB at {} bits, surfaces at multiples of {} bytes, pitches of {}",
             heap.bytes >> 10,
+            heap.pixel_bytes * 8,
             heap.offset_align,
             heap.pitch_align
         );
         Ok(Self {
-            driver: Driver { channel, heap, at: at as *mut u32, ops: Vec::new(), failed: false, engine_ns: 0 },
+            driver: Driver { channel, heap, at: at as *mut u8, ops: Vec::new(), failed: false, engine_ns: 0 },
             accel,
             times: Times::new("engine"),
         })
@@ -112,7 +117,7 @@ impl Accelerated {
         let start = sys::clock();
         self.driver.engine_ns = 0;
         self.driver.failed = false;
-        let mut device = Device { driver: &mut self.driver, display };
+        let mut device = Hardware { driver: &mut self.driver, display };
         let (result, damage) = server.render_damage_accelerated(&mut self.accel, &mut device);
         display.show();
         let ok = result.is_ok() && !self.driver.failed;
@@ -123,7 +128,7 @@ impl Accelerated {
 }
 
 /// The engine and the display together, for a frame.
-struct Device<'a> {
+struct Hardware<'a> {
     driver: &'a mut Driver,
     display: &'a mut Display,
 }
@@ -165,25 +170,38 @@ impl Driver {
         }
     }
 }
-impl accel::Engine for Device<'_> {
+impl accel::Engine for Hardware<'_> {
     fn heap(&self) -> accel::Heap {
         let heap = &self.driver.heap;
         accel::Heap { bytes: heap.bytes, pixel_bytes: heap.pixel_bytes, offset_align: heap.offset_align, pitch_align: heap.pitch_align }
     }
     fn upload(&mut self, to: Surface, source: &Canvas, rect: Rect) {
         let rect = rect.intersect(source.bounds()).intersect(Rect::new(0, 0, to.width, to.height));
-        let width = source.width() as usize;
-        let pixels = source.pixels();
+        let (width, (x, w), engine) = (source.width() as usize, (rect.x as usize, rect.w as usize), Engine::best());
         for y in rect.y as usize..rect.y as usize + rect.h as usize {
-            let row = &pixels[y * width + rect.x as usize..][..rect.w as usize];
-            let line = (to.offset + y as u32 * to.pitch) as usize / 4 + rect.x as usize;
-            for (i, &pixel) in row.iter().enumerate() {
-                // SAFETY: Accel placed the surface inside the heap (Accel::alloc), whose mapping holds `heap.bytes`.
-                unsafe { self.driver.at.add(line + i).write_volatile(pixel) };
+            let (start, line) = (y * width + x, (to.offset + y as u32 * to.pitch) as usize);
+            // SAFETY: Accel placed the surface inside the heap (Accel::alloc), whose mapping holds `heap.bytes`, and the
+            // source's pixels are the heap's (Accel copies no other): the row fits the surface's line.
+            unsafe {
+                match source.pixels16() {
+                    Some(pixels) => {
+                        let to = self.driver.at.add(line) as *mut u16;
+                        pixels::copy16::<pixels::Device>(engine, pixels[start..start + w].as_ptr(), to.add(x), w)
+                    }
+                    None => {
+                        let to = self.driver.at.add(line) as *mut u32;
+                        pixels::copy32::<pixels::Device>(engine, source.pixels()[start..start + w].as_ptr(), to.add(x), w)
+                    }
+                }
             }
         }
     }
     fn fill(&mut self, rect: Rect, color: u32) {
+        // A colour the display shows as it is (accel::flat): at 16 bits, its pixel is the same at every place.
+        let color = match self.display.pixel {
+            Format::Rgb565 => pixels::rgb565(color, 0, 0) as u32,
+            Format::Xrgb8888 => color,
+        };
         self.driver.record(Op::Fill { to: Target::SCANOUT, area: area(rect), color });
     }
     fn copy(&mut self, from: Surface, at: (u32, u32), to: Rect) {
@@ -200,30 +218,27 @@ impl accel::Engine for Device<'_> {
         let rect = rect.intersect(into.bounds());
         let width = into.width() as usize;
         let (at, stride) = (self.display.at, self.display.stride);
-        let pixels = into.pixels_mut();
-        for y in rect.y as usize..rect.y as usize + rect.h as usize {
-            for x in rect.x as usize..rect.x as usize + rect.w as usize {
-                // SAFETY: the canvas is the display's size (Accelerated::start), inside its validated mapping.
-                pixels[y * width + x] = unsafe { at.add(y * stride + x).read_volatile() } & 0xff_ffff;
+        let rows = rect.y as usize..rect.y as usize + rect.h as usize;
+        let columns = rect.x as usize..rect.x as usize + rect.w as usize;
+        // SAFETY (both): the canvas is the display's size and format (Accelerated::start), inside its validated mapping.
+        if let Some(pixels) = into.pixels16_mut_in(&[rect]) {
+            let at = at as *const u16;
+            for y in rows {
+                for x in columns.clone() {
+                    pixels[y * width + x] = unsafe { at.add(y * stride + x).read_volatile() };
+                }
+            }
+        } else {
+            let pixels = into.pixels_mut_in(&[rect]);
+            for y in rows {
+                for x in columns.clone() {
+                    pixels[y * width + x] = unsafe { at.add(y * stride + x).read_volatile() } & 0xff_ffff;
+                }
             }
         }
     }
     fn show(&mut self, screen: &Canvas, rects: &[Rect]) {
-        let width = screen.width() as usize;
-        let pixels = screen.pixels();
-        let (at, stride) = (self.display.at, self.display.stride);
-        dross_rt::io::device_fence();
-        for rect in rects {
-            let rect = rect.intersect(screen.bounds());
-            for y in rect.y as usize..rect.y as usize + rect.h as usize {
-                let row = &pixels[y * width + rect.x as usize..][..rect.w as usize];
-                for (i, &pixel) in row.iter().enumerate() {
-                    // SAFETY: as in `read`.
-                    unsafe { at.add(y * stride + rect.x as usize + i).write_volatile(pixel) };
-                }
-            }
-        }
-        dross_rt::io::device_fence();
+        self.display.write_rects(screen, rects);
     }
 }
 
