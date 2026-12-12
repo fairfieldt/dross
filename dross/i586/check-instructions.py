@@ -21,9 +21,11 @@ from pathlib import Path
 PREFIXES = {0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3}
 # After 0F: system tables and control (00-03, 06, 08, 09, 20-23), UD2 (0B), WRMSR, RDTSC and RDMSR (30-32),
 # Jcc and SETcc (80-9F), FS and GS stack moves, CPUID, BT, SHLD (A0-A5), the same for GS with RSM, BTS, SHRD (A8-AD),
-# IMUL (AF), CMPXCHG, LSS, BTR, LFS, LGS, MOVZX (B0-B7), the bit group, BTC, BSF, BSR, MOVSX (BA-BF), XADD (C0, C1),
-# CMPXCHG8B (C7, checked below) and BSWAP (C8-CF).
-TWO_BYTE = ({0x00, 0x01, 0x02, 0x03, 0x06, 0x08, 0x09, 0x0b, 0x20, 0x21, 0x22, 0x23, 0x30, 0x31, 0x32, 0xaf, 0xc0, 0xc1, 0xc7}
+# IMUL (AF), CMPXCHG, LSS, BTR, LFS, LGS, MOVZX (B0-B7), UD1 (B9), the bit group, BTC, BSF, BSR, MOVSX (BA-BF),
+# XADD (C0, C1), CMPXCHG8B (C7, checked below) and BSWAP (C8-CF). UD2 and UD1 fault on every CPU, which is what they
+# are for: LLVM's traps for -ftrapv and the sanitizers are UD1.
+TWO_BYTE = ({0x00, 0x01, 0x02, 0x03, 0x06, 0x08, 0x09, 0x0b, 0x20, 0x21, 0x22, 0x23, 0x30, 0x31, 0x32, 0xaf, 0xb9, 0xc0,
+             0xc1, 0xc7}
             | set(range(0x80, 0xa6)) | set(range(0xa8, 0xae)) | set(range(0xb0, 0xb8)) | set(range(0xba, 0xc0))
             | set(range(0xc8, 0xd0)))
 # llvm-objdump's line for an instruction, up to the tab before its name: the address and the bytes.

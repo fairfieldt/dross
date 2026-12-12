@@ -30,8 +30,8 @@ PASSED = [
     '0f aa', '0f 06', '0f 09', '0f 94 c0', '0f a0', 'd9 e8', 'd9 c9', 'd9 fa', 'dc 0c 24', 'dd 5c 24 08', 'db 2c 24',
     'db 3c 24', 'df 2c 24', 'df e0', 'da e9', 'dd e1', 'de d9', 'db e3', 'd9 3c 24', 'd9 2c 24', '9b', 'f3 a5',
     'f2 ae',
-    # The newer ones a Pentium runs as something older, and UD2.
-    'f3 90', 'f3 c3', 'f3 0f bc c1', '0f 0b',
+    # The newer ones a Pentium runs as something older, and UD2 and UD1, which fault everywhere.
+    'f3 90', 'f3 c3', 'f3 0f bc c1', '0f 0b', '0f b9 00', '0f b9 40 15',
 ]
 # Each an instruction no Pentium has, and a word of the reason.
 REFUSED = [
