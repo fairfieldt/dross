@@ -223,19 +223,24 @@ if [ -n "${{dross_slots}}" ]; then
         set dross_resident=1
     fi
     menuentry "Dross, the ${{dross_slot}} image from D:" --id dross {{
-        if [ "${{dross_slot}}" = "trial" ]; then
-            # The trial's one start; the chipset's watchdog restarts a trial that never boots OK, and ali-watchdog
-            # stops it once boot-update has confirmed it.
-            set dross_tried="${{dross_trial}}"
-            save_env -f /dross/grubenv dross_tried
-            setpci -d 10b9:7101 cc.l={trial}:020000ff
-        fi
         loopback dross_image (dross_slots)${{dross_image}}
-        multiboot (dross_image)/kernel restart=cycle dross-boot-slot=${{dross_slot}}
-        module (dross_image)/bundle
+        if multiboot (dross_image)/kernel restart=cycle dross-boot-slot=${{dross_slot}}; then
+            if module (dross_image)/bundle; then
+                if [ "${{dross_slot}}" = "trial" ]; then
+                    # The trial's one start, once GRUB has it loaded (one it can't load falls back to the previous
+                    # image, untried and unarmed): the chipset's watchdog restarts a trial that never boots OK, and
+                    # ali-watchdog stops it once boot-update has confirmed it.
+                    set dross_tried="${{dross_trial}}"
+                    save_env -f /dross/grubenv dross_tried
+                    setpci -d 10b9:7101 cc.l={trial}:020000ff
+                fi
+            fi
+        fi
         set gfxpayload={modes}
     }}
     menuentry 'Dross, the previous image from D:' --id dross-previous {{
+        # Never a trial: the watchdog stays stopped.
+        setpci -d 10b9:7101 cc.l=0:020000ff
         loopback -d dross_image
         loopback dross_image (dross_slots)/dross/previous.bin
         multiboot (dross_image)/kernel restart=cycle dross-boot-slot=previous

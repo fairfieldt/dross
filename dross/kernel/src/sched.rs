@@ -21,8 +21,15 @@ use crate::process::Process;
 use crate::{platform, mem, time};
 
 /// Debug builds take a lot of stack in the system call paths: 64 KiB of it left a few hundred bytes to spare when
-/// mapping memory. Optimized builds use far less.
-const KSTACK_PAGES: usize = if cfg!(debug_assertions) { 20 } else { 16 };
+/// mapping memory. Optimized builds use far less: on 32-bit x86, whose words are half the size, the deepest of any
+/// thread was 7.5 KiB, through the selftest and through a desktop session with Lichess and webb3 opened and closed
+/// (the memory census), so its stacks are 32 KiB, four times that, and the VAIO's 61 threads hold 1.9 MiB less
+/// (results/vaio-c1msx-slim-20261212). A stack that overflows reaches its guard page.
+const KSTACK_PAGES: usize = if cfg!(debug_assertions) { 20 } else if cfg!(target_arch = "x86") { 8 } else { 16 };
+/// A thread's kernel stack, in frames of its own (the memory census's).
+pub const KSTACK_BYTES: u64 = KSTACK_PAGES as u64 * 4096;
+/// The most of its kernel stack any thread that has gone used (`Thread::kstack_depth`), on a 32-bit machine.
+pub static DEEPEST_KSTACK: AtomicU64 = AtomicU64::new(0);
 /// Time slice when other threads wait for the CPU.
 const SLICE_NS: u64 = 10_000_000;
 
@@ -136,6 +143,20 @@ impl Thread {
         self.kstack.load(Ordering::Relaxed) + (KSTACK_PAGES * 4096) as u64
     }
 
+    /// The most of its kernel stack it has used, in bytes: the stack starts zeroed, so this is from the lowest word
+    /// no longer zero to the top (the memory census's). Only while the stack can't go: the thread itself, or one
+    /// that can't exit meanwhile (a machine with one CPU, in a system call).
+    pub fn kstack_depth(&self) -> u64 {
+        let base = self.kstack.load(Ordering::Relaxed);
+        if base == 0 {
+            return 0;
+        }
+        let words = KSTACK_BYTES as usize / core::mem::size_of::<usize>();
+        // SAFETY: the thread's own stack pages, mapped until `release_execution_resources`.
+        let stack = unsafe { core::slice::from_raw_parts(base as *const usize, words) };
+        stack.iter().position(|&word| word != 0).map_or(0, |i| KSTACK_BYTES - (i * core::mem::size_of::<usize>()) as u64)
+    }
+
     pub fn stack_bounds(&self) -> Result<arch::StackBounds, Error> {
         self.stack_bounds.ok_or(Error::NotSupported)
     }
@@ -163,6 +184,9 @@ impl Thread {
     /// Called only after this thread has stopped executing on its stack. Handles
     /// may retain the thread's identity without retaining its execution storage.
     fn release_execution_resources(&self) {
+        // A 32-bit machine's kernel stacks are the most RAM's worth (the memory census): how deep any went.
+        #[cfg(target_arch = "x86")]
+        DEEPEST_KSTACK.fetch_max(self.kstack_depth(), Ordering::Relaxed);
         let stack = self.kstack.swap(0, Ordering::Relaxed);
         if stack != 0 {
             mem::free_stack(stack, KSTACK_PAGES);

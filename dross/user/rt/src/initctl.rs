@@ -4,8 +4,9 @@
 //! open sends init CONNECT and the opener's pid (u32), with one channel end attached: the connection. On it the
 //! opener writes one request, and init answers with records until the last.
 //!
-//! Request, 64 bytes: `ICQ1`, op (u32: 1 list, 2 stop, 3 restart, 4 start, 5 reset), flags (u32: bit 0 power off,
-//! for reset only), 4 zero bytes, a name of up to 48 bytes padded with zeros (empty for list and reset). A name is a
+//! Request, 64 bytes: `ICQ1`, op (u32: 1 list, 2 stop, 3 restart, 4 start, 5 reset, 6 kill, 7 threads, 8 memory),
+//! flags (u32: bit 0 power off, for reset only), 4 zero bytes, a name of up to 48 bytes padded with zeros (empty for
+//! list, reset, threads and memory). A name is a
 //! program as `list` shows it, or its number there.
 //!
 //! Record, 96 bytes: `ICP1`, status (i32: 0 or a STATUS_*), record (u8: 1 a program, 2 the last), kind (u8:
@@ -55,6 +56,8 @@ pub enum Op {
     Kill = 6,
     /// The kernel logs every thread that isn't running and what it waits on (SYSTEM_THREADS).
     Threads = 7,
+    /// The kernel logs its memory census: each process's frames and what it holds for each (SYSTEM_THREADS).
+    Memory = 8,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,6 +81,7 @@ impl Request {
             5 => Op::Reset,
             6 => Op::Kill,
             7 => Op::Threads,
+            8 => Op::Memory,
             _ => return None,
         };
         let flags = word(8);
@@ -163,6 +167,9 @@ mod tests {
         assert_eq!(Request::decode(&request(6, 0, b"")), None);
         assert_eq!(Request::decode(&request(6, 0, b"dwc3d")).map(|r| r.op), Some(Op::Kill));
         assert_eq!(Request::decode(&request(7, 0, b"dwc3d")), None);
+        assert_eq!(Request::decode(&request(8, 0, b"")).map(|r| r.op), Some(Op::Memory));
+        assert_eq!(Request::decode(&request(8, 0, b"fsd")), None);
+        assert_eq!(Request::decode(&request(9, 0, b"")), None);
         assert_eq!(Request::decode(&request(1, 0, b"")[..63]), None);
         let mut magic = request(1, 0, b"");
         magic[0] = b'X';

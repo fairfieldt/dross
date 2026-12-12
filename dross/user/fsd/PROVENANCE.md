@@ -87,6 +87,13 @@ that revision. Local changes are recorded in `patches/`:
   them with copies nobody reads), and zeroes bitmap blocks only for the groups mkfs initializes. With the adapter no
   longer flushing after each write while formatting, the 6T's 229 GiB userdata formats in 1822 writes and 2 flushes
   instead of 32785 writes each followed by a flush (18.2 s on the phone).
+- `0026-port-zeroes-new-inode-table.patch` lets the adapter zero a group's inode table when the group is first used
+  (`ext4_port_zero_blocks`): straight on the disk from its run buffer, flushed before the transaction that marks the
+  table zeroed can commit, and in any cached copy. Through the journal, 8192 inodes' table (2 MiB) went into one
+  transaction twice, as journal blocks and then home, and the 32-bit queue of 8 MiB, with what it already held,
+  overflowed: `lazy-fill` failed with EIO at 8 MiB and at 2 MiB, and passes at both now. The table is written once
+  rather than twice. The journaled path stays for when the adapter can't (no queue, a read-only overlay,
+  formatting).
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with

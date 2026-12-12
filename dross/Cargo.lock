@@ -749,6 +749,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
+ "oscar-scanout",
 ]
 
 [[package]]
@@ -1014,6 +1015,7 @@ dependencies = [
  "bootinfo",
  "dross-abi",
  "dross-rt",
+ "oscar-desktop",
  "oscar-scanout",
 ]
 
