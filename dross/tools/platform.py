@@ -900,10 +900,12 @@ def forget_report(name):
 
 def vaio_restart(name, out, before):
     """Sends a shell's reboot over SSH (restart=cycle: off, the clock's alarm, on), then waits for Dross to answer
-    again from a new start with boot-update's report written (vaio_new_start): returns that state. Raises SystemExit
-    if XP answers instead or nothing does within the limit."""
+    again from a new start with boot-update's report written (vaio_new_start): returns that state and the seconds since
+    the reboot was sent (the SSH session that sent it may not end before the machine is off). Raises SystemExit if XP
+    answers instead or nothing does within the limit."""
     forget_report(name)
     command = dross_ssh(name, 'reboot')
+    sent = time.monotonic()
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
         said = result.stdout+result.stderr+f'exit {result.returncode}'
@@ -911,7 +913,8 @@ def vaio_restart(name, out, before):
         said = 'no end in 30 s (the machine switches off before Dropbear closes the connection)'
     (out/'end-request.log').write_text(shlex.join(command)+'\n'+said+'\n')
     limit = VAIO_TRIAL_LIMIT+VAIO_CONFIRM_LIMIT
-    return vaio_new_start(name, before, limit, f'Dross is not back {limit // 60} minutes after the reboot.')
+    state, _ = vaio_new_start(name, before, limit, f'Dross is not back {limit // 60} minutes after the reboot.')
+    return state, time.monotonic()-sent
 
 
 def vaio_logs(name, out):
