@@ -19,10 +19,40 @@
 //!
 //! A stop turns every GPE and fixed event off and clears them, takes the SPIC's window down (its `_DIS`), lets the
 //! line go and leaves ACPI mode on; the next run asks for nothing the firmware has not already done, and runs
-//! `_REG` and `_INI` again (on QEMU's tables and the VAIO's that changes nothing a run depends on).
+//! `_REG` and `_INI` again (on QEMU's tables and the VAIO's that changes nothing a run depends on: the VAIO's `_INI`s
+//! write the same PCI registers again and set ECOK, OSTP and CKOS to what they were). DRIVER-RESTART.md counts
+//! `_INI`/`_REG` among the firmware one-shots that restart only by handover; on these two machines they are not.
 //!
 //! `%link=PATH:LINE[,...]` sets PCI interrupt links (PNP0C0F) through their `_SRS` before anything is served: QEMU's
 //! tests put a PCI device on the SCI's line with it, as the VAIO's BIOS has every function.
+//!
+//! The VAIO's line gives the AML exactly the ports its FADT and DSDT name (the PM1 event block, timer, GPE0 and PM2
+//! at 0x8000-0x803f; the SMI port at 0x8084 beside PM1 control at 0x8086; the SMI command 0xb1; the EC; CardBus's
+//! ExCA index at 0x3e0) and the SPIC's window and line:
+//!
+//! ```text
+//! ioport acpi-smi 0xb1 1
+//! ioport acpi-pm 0x8000 0x40
+//! ioport acpi-pm1 0x8084 4
+//! ioport acpi-ec-data 0x62 1
+//! ioport acpi-ec-command 0x66 1
+//! ioport acpi-exca 0x3e0 2
+//! ioport acpi-spic 0x1080 0x20
+//! gsi acpi-sci 9 1
+//! gsi acpi-spic-irq 11 1
+//! service acpid @acpi=firmware @acpi-smi=ports/0xb1/1 @acpi-pm=ports/0x8000/0x40 @acpi-pm1=ports/0x8084/4
+//!     @acpi-ec-data=ports/0x62/1 @acpi-ec-command=ports/0x66/1 @acpi-exca=ports/0x3e0/2 @acpi-spic=ports/0x1080/0x20
+//!     @acpi-sci=sci @acpi-spic-irq=spic-irq @acpi-events=events @acpi-battery=battery @acpi-brightness=brightness
+//!     @acpi-bluetooth=bluetooth @seat=seat @bios-usb=bios-usb %machine=sony-c1msx %pci=firmware
+//! ```
+//!
+//! (one line in init.conf), with powerd given the other ends as `@acpi-events=events @acpi-battery=smc`, settingsd
+//! `display-brightness` the brightness channel's, and the USB driver that takes both controllers from the BIOS the
+//! other end of `bios-usb`, on which it writes one message (any) once it has. The AML's own mailbox to the BIOS's SMI
+//! handler (`SMI0`, memory at 0x06efcb38, the FACS's page) is not among the tables the kernel hands over; nothing
+//! acpid does needs it once the EC is owned (the host test on the VAIO's tables, `acpi-runtime/tests/vaio_c1msx.rs`,
+//! checks that no SMI is made), but `physical acpi-smi0 0x06efc000 0x1000` with `@acpi-smi0=region/0x06efc000/0x1000`
+//! gives it, if the kernel grants that page. QEMU's lines are in `test-qemu.py`.
 use crate::platform::{Platform, SCI_BIT};
 use acpi_runtime::{Arg, Host, INVALID_ARGUMENT, Result, Runtime, Value, resources};
 use acpid::{battery, spic, wire};
