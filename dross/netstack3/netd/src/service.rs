@@ -324,7 +324,8 @@ pub struct Provider {
 }
 pub struct Daemon {
     pub engine: Engine,
-    /// The first link has a wired driver behind it, rather than being loopback alone.
+    /// The first link has had a wired driver behind it, rather than being loopback alone: from the first adapter's
+    /// attach, which can come after netd started (an adapter plugged in later), and on after it leaves (link down).
     pub wired: bool,
     pub connections: Connections,
     /// Slots of those with a connection deadline.
@@ -701,6 +702,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         let mut more = false;
         if full {
             more |= nic.service(&mut daemon.engine, &mut manager)?;
+            daemon.wired |= matches!(&nic, Transport::Ethernet(_));
             if let Some(second) = &mut second {
                 more |= second.service(&mut daemon.engine);
             }
@@ -813,6 +815,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 more |= resolver.pump(sys::clock(), &mut daemon.engine);
             }
             more |= nic.service(&mut daemon.engine, &mut manager)?;
+            daemon.wired |= matches!(&nic, Transport::Ethernet(_));
             if let Some(second) = &mut second {
                 more |= second.service(&mut daemon.engine);
             }

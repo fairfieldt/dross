@@ -61,7 +61,7 @@ network-optional = true
 [base]
 # Four writers on the seat: the two OHCI controllers' usbd, i8042d and acpid (the SPIC's Fn keys and jog dial). `ata`
 # is the IDE disk's whole-disk channel, `disk` the data disk filedisk serves from the file on C:.
-channels = ["channel seat 4", "channel ethernet", "channel ata", "channel disk", "channel usb-0f-taken",
+channels = ["channel seat 4", "channel ethernet", "channel ethernet2", "channel ata", "channel disk", "channel usb-0f-taken",
             "channel usb-14-taken", "channel bios-usb", "channel acpi-routed", "channel acpi-events",
             "channel acpi-battery", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
             "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
@@ -93,10 +93,12 @@ drivers = [
     # (vaio/HARDWARE.md, quirk 2), so each says when it has (`bios-usb`), and init waits for both before i8042d and
     # acpid's EC. If either never says (a controller that fails to start), the `send` below is skipped and acpid
     # never touches the EC. Only one may hold `ethernet`, the AX88179 adapter's: 00:14.0's, the controller the
-    # machine showed it on (behind the adapter's own hub; vaio/HARDWARE.md, "Restarts"). Neither holds a `block`: the data disk is
+    # machine showed it on (behind the adapter's own hub; vaio/HARDWARE.md, "Restarts"). The same usbd holds
+    # `ethernet2`, the Raspberry Pi bridge's (CDC-ECM), in the adapter's hub beside it or alone in the port: each
+    # channel names the adapters it takes. Neither holds a `block`: the data disk is
     # the file on C:, and a USB stick or the Memory Stick reader has no second fsd to serve it.
     "service usbd %service=usbd-0f %controller=0x78 @seat=seat @resource/dma-physical=resource/dma-physical @usb-0f-taken=bios-usb",
-    "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @ethernet=ethernet @resource/dma-physical=resource/dma-physical @usb-14-taken=bios-usb",
+    "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @ethernet=ethernet @ethernet2=ethernet2 %ethernet-adapters=ax88179 %ethernet2-adapters=cdc-ecm @resource/dma-physical=resource/dma-physical @usb-14-taken=bios-usb",
     "wait usb-0f-taken 10000", "wait usb-14-taken 10000",
     # The keyboard and the stick, on the embedded controller's i8042 interface (user/i8042d).
     "ioport i8042-data 0x60 1", "ioport i8042-command 0x64 1", "gsi i8042-keyboard 1 1", "gsi i8042-pointer 12 1",
@@ -130,8 +132,9 @@ tray-rules = "microphone/state:microphone"
 broker = "@audioadmin=admin/audio @micadmin=admin/microphone"
 # The panel's backlight, through acpid (EC register 0x96), and the volume, through audiod.
 settingsd = "@acpi-brightness=display-brightness @audiocontrol=volume"
-# netd is netstack3's unix-netd (unix/build.py --arch i586), on the AX88179 that usbd serves as `ethernet`.
-netd = "%dhcp=1 %hostname={hostname}"
+# netd is netstack3's unix-netd (unix/build.py --arch i586): link 1 on the AX88179 that usbd serves as `ethernet`,
+# link 2 on the bridge's `ethernet2`, by DHCP. The default route and DNS are the first link up with a router's.
+netd = "%dhcp=1 %hostname={hostname} @ethernet2=ethernet2 %dhcp2=1"
 launcher = "@powermenu=power-menu"
 session = "@scanout=scanout"
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
