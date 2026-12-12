@@ -370,6 +370,13 @@ sdhcid, ramdiskd and block-relay answer RESET. A provider that doesn't leaves th
 gets EIO until the machine restarts. A run that can't serve the disk for any other reason does the same, rather than
 exit into a restart loop with programs waiting.
 
+A provider's restart before the mount is not taken up: fsd's own reads before lwext4 mounts (the partition table,
+`%check=1`'s walk, the superblock) don't ask the new run for its window, and `recover` has no superblock to compare
+until lwext4 has read one, so it takes the new run for a different disk. The mount fails with ESTALE, the run exits 1,
+and init starts fsd again, which mounts clean (filedisk's QEMU test with filedisk killed during the check,
+2026-12-12). Taking the new run there would need GENERATION asked before the first read and the superblock recorded
+from fsd's own read of it.
+
 Native programs that hold a `files` directory from the launcher (`filesystem::Directory::from_bootstrap`) get a
 `files-view` beside it, and connect again through it to the new run: a call whose request never went is sent again,
 one whose answer was lost fails once. Files they opened through the run that went are gone; they open them again.
