@@ -2,9 +2,19 @@ use std::{env, fs, path::PathBuf, process::Command};
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let target = env::var("TARGET").unwrap();
-    let rv64 = target == "riscv64gc-unknown-none-elf";
-    let aarch64 = target == "aarch64-unknown-none";
-    let freestanding = target == "x86_64-unknown-none" || rv64 || aarch64;
+    // A native target's C: Zig's target for it, and what holds the code to the instructions and ABI its Rust has.
+    // 32-bit x86 is the Pentium of i586/i586-unknown-none.json; Zig's own baseline there has SSE2 and CMOV.
+    let zig: Option<(&str, &[&str])> = match target.as_str() {
+        "x86_64-unknown-none" => Some(("x86_64-linux-musl", &["-mno-red-zone"])),
+        "riscv64gc-unknown-none-elf" => Some(("riscv64-linux-musl", &["-mcpu=generic_rv64+m+a+f+d+c", "-mabi=lp64d"])),
+        "aarch64-unknown-none" => Some(("aarch64-linux-musl", &[])),
+        "i586-unknown-none" => Some(("x86-linux-musl", &["-mcpu=pentium"])),
+        _ => None,
+    };
+    let freestanding = zig.is_some();
+    // lwext4's block cache, in blocks of up to 4 KiB (src/lwext4.rs keeps their memory, by the same count): 32 MiB,
+    // or 4 MiB on a 32-bit machine.
+    let cache = if env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap() == "32" { 1024 } else { 8192 };
     let mut objects = Vec::new();
     let mut sources: Vec<_> = fs::read_dir("vendor/lwext4/src")
         .unwrap()
@@ -25,16 +35,8 @@ fn main() {
     for src in sources {
         let object = out.join(src.file_stem().unwrap()).with_extension("o");
         let mut cmd = Command::new(if freestanding { "zig" } else { "cc" });
-        if freestanding {
-            cmd.args([
-                "cc", "-target", if rv64 { "riscv64-linux-musl" } else if aarch64 { "aarch64-linux-musl" } else { "x86_64-linux-musl" },
-                "-ffreestanding", "-fno-stack-protector", "-fno-pic",
-            ]);
-            if rv64 {
-                cmd.args(["-mcpu=generic_rv64+m+a+f+d+c", "-mabi=lp64d"]);
-            } else if !aarch64 {
-                cmd.arg("-mno-red-zone");
-            }
+        if let Some((zig_target, flags)) = zig {
+            cmd.args(["cc", "-target", zig_target, "-ffreestanding", "-fno-stack-protector", "-fno-pic"]).args(flags);
         }
         cmd.args([
             "-O2",
@@ -43,7 +45,7 @@ fn main() {
             "-DCONFIG_HAVE_OWN_ERRNO=1",
             "-DCONFIG_DEBUG_PRINTF=0",
             "-DCONFIG_DEBUG_ASSERT=0",
-            "-DCONFIG_BLOCK_DEV_CACHE_SIZE=8192",
+            &format!("-DCONFIG_BLOCK_DEV_CACHE_SIZE={cache}"),
             "-DCONFIG_MAX_TRUNCATE_SIZE=1048576",
             "-Ivendor/lwext4/include",
             "-Ic/include",

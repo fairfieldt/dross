@@ -23,7 +23,7 @@ import tomllib
 DESKTOP = Path(__file__).resolve().parents[1]
 DROSS = DESKTOP.parent
 CATALOG = DESKTOP / 'oscar/catalog.toml'
-ARCHES = ('x86_64', 'aarch64', 'riscv64')
+ARCHES = ('x86_64', 'aarch64', 'riscv64', 'i586')
 # `folder` is the app's own data folder, written `folder:NAME` with NAME its data folder (a launcher from task #2056).
 REACH = ('files', 'source', 'network', 'gpu', 'linux', 'audio', 'location', 'microphone', 'camera', 'bluetooth', 'wifi',
          'settings', 'resources', 'picker', 'folder')
@@ -31,8 +31,10 @@ REACH = ('files', 'source', 'network', 'gpu', 'linux', 'audio', 'location', 'mic
 DATA_INPUTS = ('quake-data',)
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'bluetooth', 'linux', 'touch',
                 'phone')
-NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
-LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl'}
+NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf',
+                 'i586': 'i586-unknown-none'}
+LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl',
+                'i586': 'i586-unknown-linux-musl'}
 # The one `disk` entry that is not an app: the platform's Linux root (desktop_graph.linux_root) goes on its data disk at
 # /disk/linux, with every Linux program it ships, rather than in its image.
 LINUX_ROOT = 'linux-root'
@@ -422,7 +424,7 @@ LINUX_CARGO = {
     'oscar-term': ['-p', 'oscar-term', '--features', 'oscar-term/app', '--bin', 'oscar-term'],
     'six-run': ['-p', 'six-run', '--features', 'app', '--bin', 'six-run'],
 }
-CC = {'aarch64': 'cc-native-aarch64', 'riscv64': 'cc-native-rv64'}
+CC = {'aarch64': 'cc-native-aarch64', 'riscv64': 'cc-native-rv64', 'i586': 'cc-native-i586'}
 
 
 def linux_directory(arch):
@@ -439,11 +441,22 @@ def linux_environment(arch):
     return environment
 
 
+def native_target(arch):
+    """cargo's arguments that choose `arch`'s native target; what is built lands in target/NATIVE_TARGET[arch].
+    Rust has no 32-bit x86 target without an operating system: i586's is i586/i586-unknown-none.json (i586/README.md),
+    and cargo builds core and alloc for it with the programs, which takes native_environment's RUSTC_BOOTSTRAP."""
+    if arch == 'i586':
+        return ['-Zjson-target-spec', '-Zbuild-std=core,alloc,compiler_builtins', '-Zbuild-std-features=compiler-builtins-mem',
+                '--target', str(DROSS / 'i586/i586-unknown-none.json')]
+    return ['--target', NATIVE_TARGET[arch]]
+
+
 def native_environment(arch):
+    unstable = {'RUSTC_BOOTSTRAP': '1'} if arch == 'i586' else {}
     if arch not in CC:
-        return {}  # x86_64's are in dross/.cargo/config.toml.
+        return unstable  # x86_64's compiler is in dross/.cargo/config.toml.
     target = NATIVE_TARGET[arch].replace('-', '_')
-    return {f'CC_{target}': str(DESKTOP / 'tools' / CC[arch]), f'AR_{target}': str(DESKTOP / 'tools/ar-native')}
+    return {**unstable, f'CC_{target}': str(DESKTOP / 'tools' / CC[arch]), f'AR_{target}': str(DESKTOP / 'tools/ar-native')}
 
 
 @dataclass
@@ -463,7 +476,7 @@ def recipe(program, arch):
     cargo = ['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release']
     debug = ['--config', 'profile.release.debug=0'] if arch == 'riscv64' else []
     if program in NATIVE_CARGO:
-        return Recipe(cargo + debug + ['--target', NATIVE_TARGET[arch], *NATIVE_CARGO[program]], native_environment(arch),
+        return Recipe(cargo + debug + [*native_target(arch), *NATIVE_CARGO[program]], native_environment(arch),
                       DESKTOP / 'target' / NATIVE_TARGET[arch] / 'release' / program)
     if program in LINUX_CARGO:
         return Recipe(cargo + ['--target', LINUX_TARGET[arch], *LINUX_CARGO[program]], linux_environment(arch),
@@ -495,7 +508,7 @@ def recipe(program, arch):
                       DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/{program}')
     if program == 'audio-check':
         # A test program of the system's own workspace (user/service-check).
-        return Recipe(['cargo', 'build', '--locked', '--release', *debug, '--target', NATIVE_TARGET[arch], '-p', 'service-check',
+        return Recipe(['cargo', 'build', '--locked', '--release', *debug, *native_target(arch), '-p', 'service-check',
                        '--bin', program], native_environment(arch), DROSS / 'target' / NATIVE_TARGET[arch] / 'release' / program)
     raise ValueError(f'no recipe builds {program} for {arch}')
 

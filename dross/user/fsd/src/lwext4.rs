@@ -105,9 +105,11 @@ unsafe extern "C" {
     pub fn oscar_dir_tell() -> u64;
     pub fn oscar_dir_close() -> c_int;
 }
-/// Cache blocks live apart from the program's heap: the cache alone holds 32 MiB. The server calls this serially.
+/// Cache blocks live apart from the program's heap: the cache alone holds 32 MiB, or 4 MiB on a 32-bit machine, which
+/// has at most 512 MiB in all (build.rs gives lwext4 the same count). The server calls this serially.
 const SLOT: usize = 4096;
-const SLOTS: usize = 8192 + 256;
+const CACHE_BLOCKS: usize = if cfg!(target_pointer_width = "32") { 1024 } else { 8192 };
+const SLOTS: usize = CACHE_BLOCKS + 256;
 static mut SLOTS_AT: usize = 0;
 static mut FREE_SLOT: *mut c_void = core::ptr::null_mut();
 static mut NEXT_SLOT: usize = 0;
