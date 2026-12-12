@@ -640,6 +640,7 @@ fn start_init(boot: &Boot, acpi: Option<&firmware::Acpi>, display: Option<&multi
         Ok(directory) => directory,
         Err(e) => panic!("boot bundle: {e:?}"),
     };
+    crate::census::note_boot_modules(bytes.len() as u64);
     let module = |m: &boot_bundle::directory::Module| Memory::module(start + m.offset as u64, m.size as u64);
     let init = directory.find("init").expect("boot bundle: no init module");
     let seed = directory.find("entropy.seed").map(|m| {

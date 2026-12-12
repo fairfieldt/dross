@@ -23,6 +23,8 @@ use crate::{platform, mem, time};
 /// Debug builds take a lot of stack in the system call paths: 64 KiB of it left a few hundred bytes to spare when
 /// mapping memory. Optimized builds use far less.
 const KSTACK_PAGES: usize = if cfg!(debug_assertions) { 20 } else { 16 };
+/// A thread's kernel stack, in frames of its own (the memory census's).
+pub const KSTACK_BYTES: u64 = KSTACK_PAGES as u64 * 4096;
 /// Time slice when other threads wait for the CPU.
 const SLICE_NS: u64 = 10_000_000;
 
