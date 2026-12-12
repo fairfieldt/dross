@@ -6,6 +6,10 @@ KVM on an x86_64 Linux machine (voyage; never TCG on the Mac).
                                          DIR on HOST, runs the proof there and brings its logs back to
                                          target/vaio-resident/out
   vaio/test-resident.py run DIR BASE     on HOST (what the line above runs there)
+  vaio/test-resident.py never-ok BOOT_BIN
+                                         on the VAIO itself, from the controller, Dross from D: running and no
+                                         session: BOOT_BIN with an init that never reports booted OK, as a trial,
+                                         then the watchdog's way back to the boot image (never_ok)
 
 BASE is a `--platform vaio` build directory on HOST (i586/build-graph.py: desktop.bundle, data.img, g2ldr, g2ldr.mbr,
 ssh-client) of this tree's base: its bundle gives every program this tree doesn't change, its data.img the data disk
@@ -225,7 +229,7 @@ def prepare(host, base):
         built[binary] = target / 'release' / binary
     run(sys.executable, 'i586/check-instructions.py', *built.values(), stdout=subprocess.DEVNULL)
     modules = {name: data for name, data in pack.unpack((fetched / 'desktop.bundle').read_bytes()).items()
-               if name not in ('entropy.seed', 'boot-epoch', 'init.conf', 'radeond')}
+               if name not in ('entropy.seed', 'boot-epoch', 'init.conf')}
     modules.update({name: graph.module(path) for name, path in built.items()})
     for image in IMAGES:
         conf = init_conf(source_sha, never_ok=image == 'C')
@@ -741,9 +745,109 @@ def probe(port, timeout):
         return 'silent'
 
 
+def never_ok_image(boot_bin, path):
+    """BOOT_BIN (a vaio build's boot.bin) as PATH, with an init that never reports booted OK: NEVER_OK before
+    BOOTED_WORD in its init.conf, and a seed of its own."""
+    sys.path[:0] = [str(ROOT / 'desktop/tools'), str(ROOT / 'rv64')]
+    import pack
+    graph = load('build_graph', ROOT / 'i586/build-graph.py')
+    with tarfile.open(boot_bin) as archive:
+        kernel, bundle = (archive.extractfile(name).read() for name in graph.BOOT_IMAGE)
+    modules = dict(pack.unpack(bundle))
+    lines = modules['init.conf'].decode().split('\n')
+    if lines.count(BOOTED_WORD) != 1:
+        raise SystemExit(f'{boot_bin}: its init.conf has no one "{BOOTED_WORD}" line: not a resident vaio build')
+    lines.insert(lines.index(BOOTED_WORD), NEVER_OK)
+    modules['init.conf'] = '\n'.join(lines).encode()
+    entries = [*sorted((name, data) for name, data in modules.items() if name not in ('entropy.seed', 'boot-epoch')),
+               ('entropy.seed', os.urandom(32)), ('boot-epoch', str(int(time.time())).encode())]
+    with tempfile.TemporaryDirectory() as scratch:
+        Path(scratch, 'kernel').write_bytes(kernel)
+        Path(scratch, 'bundle').write_bytes(pack.encode(entries))
+        graph.boot_image(path, Path(scratch, 'kernel'), Path(scratch, 'bundle'))
+
+
+def never_ok(boot_bin):
+    """On the VAIO itself, Dross from D: running and no session: a trial that never boots OK, and the way back. Sends
+    never_ok_image(BOOT_BIN) to the running Dross as a trial over SSH (ship_boot, boot-update), restarts into it, waits
+    for boot-update to say it was not confirmed, then for the M7101's reset and GRUB's previous image, whose
+    boot-update puts the slots back, and restarts once more to see the boot image again. installed.json stays as
+    `cargo xtask install vaio` left it: BOOT_BIN should be the installed build's
+    (~/.local/state/dross/platforms/vaio/installs/STAMP/boot.bin), so that the boot image is it again at the end."""
+    sys.path[:0] = [str(ROOT / 'desktop/tools')]
+    import ship_boot
+    plat = load('platform_tool', ROOT / 'tools/platform.py')
+    name = 'vaio'
+    out = plat.STATE / name / 'never-ok' / time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    out.mkdir(parents=True)
+    events = out / 'events.log'
+    started = time.monotonic()
+
+    def log(line):
+        text = f'[{time.monotonic() - started:7.1f}] {line}'
+        print(text, flush=True)
+        with open(events, 'a') as f:
+            f.write(text + '\n')
+    plat.say = lambda text: log(f'platform: {text}')
+    if plat.active_session(name):
+        raise SystemExit(f'{name} is running a session; cargo xtask stop {name} first')
+    state = plat.vaio_state(name)
+    if state is None:
+        raise SystemExit(plat.vaio_unreachable(name))
+    slots = state['slots']
+    if slots is None or (slots['slot'] == 'trial' and slots['trial']) or not slots['boot']:
+        raise SystemExit(f'{name}: not settled on D:\'s boot image ({slots}, {state["result"]!r}): nothing sent')
+    installed = plat.installed_record(name) or {}
+    image = out / 'boot.bin'
+    never_ok_image(boot_bin, image)
+    sha = sha256(image)
+    log(f'never-OK image of {boot_bin}: {image.stat().st_size} bytes, sha256 {sha}; boot image now '
+        f'{slots["boot"][1][:12]}, installed {str(installed.get("boot_sha256"))[:12]}')
+    result = ship_boot.ship_boot(f'root@{plat.VAIO_ADDRESS}', name, image, trial=True, restart=True,
+                                 restart_after=False, key=plat.vaio_keys(name), stream=True, result_wait=600,
+                                 log=lambda line: log(f'ship_boot: {line}'))
+    log(f'boot-update: {result}')
+    if not result.startswith(f'installed {sha} trial'):
+        raise SystemExit(f'{name}: boot-update did not install the never-OK image as a trial: {result!r}')
+    steps = []
+
+    def step(what, ok, detail):
+        steps.append({'step': what, 'ok': bool(ok), 'detail': detail})
+        log(f'STEP {what}: {"ok" if ok else "FAILED"} {detail}')
+    state, seconds = plat.vaio_restart(name, out, plat.vaio_state(name) or state)
+    step('the trial starts', state['slots']['slot'] == 'trial', f'{seconds:.0f} s after the reboot; {state["slots"]}')
+    # boot-update waits for init's word for a while, then says so; a trial it confirms would be this tool's failure.
+    t = time.monotonic()
+    while state['slots']['trial'] and 'not confirmed' not in state['result'] and time.monotonic() - t < 600:
+        time.sleep(10)
+        state = plat.vaio_state(name) or state
+    step('boot-update: not confirmed', 'not confirmed' in state['result'], state['result'])
+    plat.vaio_logs(name, out)
+    t = time.monotonic()
+    state, _ = plat.vaio_restart_by_watchdog(name, out, state)
+    slots = state['slots']
+    step('the watchdog, then GRUB loads the previous image and boot-update puts the slots back',
+         slots['slot'] == 'previous' and not slots['trial'] and state['result'].startswith('trial failed'),
+         f'{time.monotonic() - t:.0f} s; {slots}; {state["result"]}')
+    again = out / 'next-start'
+    again.mkdir()
+    state, seconds = plat.vaio_restart(name, again, state)
+    slots = state['slots']
+    step('the next start: the boot image, the installed build', slots['slot'] == 'boot' and not slots['trial']
+         and slots['boot'][1] == installed.get('boot_sha256'), f'{seconds:.0f} s after the reboot; {slots}')
+    plat.vaio_logs(name, again)
+    passed = all(s['ok'] for s in steps)
+    (out / 'summary.json').write_text(json.dumps({'passed': passed, 'steps': steps, 'image_sha256': sha}, indent=2)
+                                      + '\n')
+    log(f'never-ok: {"passed" if passed else "FAILED"}; logs in {out}')
+    return 0 if passed else 1
+
+
 def main():
     if sys.argv[1:2] == ['run'] and len(sys.argv) == 4:
         return run_there(sys.argv[2], sys.argv[3])
+    if sys.argv[1:2] == ['never-ok'] and len(sys.argv) == 3:
+        return never_ok(Path(sys.argv[2]))
     if len(sys.argv) != 4:
         raise SystemExit(__doc__)
     return remote(*sys.argv[1:])

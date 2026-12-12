@@ -143,7 +143,8 @@ image (`i586/build-graph.py`, on voyage), and `boot.bin`.
 `vaio/test_xp.py` checks the menus and what `resident`, `boot` and `install` send; `vaio/test-once.py` GRUB's one-run
 entry on NTFS in QEMU; `vaio/test-resident.py` the whole of it in QEMU on a disk shaped like the VAIO's (install,
 trial, confirmation, a trial that fails and the watchdog's way back, and that nothing outside the three files
-changed).
+changed); `never-ok BOOT_BIN` runs the failing trial on the machine itself, from the installed
+build's boot.bin).
 
 ## What the kernel requires
 
