@@ -83,6 +83,8 @@ DRIVERS = {
         # The boot slots (user/boot-slots): installs a staged image as a trial, confirms it once it has booted OK, and
         # puts the slots back after a trial that failed.
         ('boot-slots', 'native', 'boot-update'),
+        # The booted image's paged files (the fonts the bundle doesn't hold), through filedisk's view of the slots.
+        ('boot-slots', 'native', 'boot-image'),
         # The ALi M7101's watchdog, which GRUB arms for a trial: stopped once boot-update confirms the trial.
         ('ali-watchdog', 'native', 'ali-watchdog'),
         # ACPI: the EC, battery, lid, power button, backlight and Sony's SPIC.
@@ -101,7 +103,7 @@ FONTS = [path for path in ship.FONTS if path.parent.name != 'cjk']
 # Platforms whose graph runs boot-image (dross_rt::protocol::boot_image): their boot.bin carries every font but these
 # as `paged/fonts/NAME` members past the two GRUB loads, read from the disk as they are touched, and the bundle only
 # these, which the desktop draws from its start and which stay if boot-image can't serve.
-PAGED_PLATFORMS = {'vaio-vm'}
+PAGED_PLATFORMS = {'vaio', 'vaio-vm'}
 RESIDENT_FONTS = {'NotoSans-Regular.ttf', 'NotoSans-Bold.ttf', 'NotoSansMono-Regular.ttf', 'NotoSansMono-Bold.ttf'}
 FONTS_MODULE, RESOURCES_MODULE = 'fonts.pack', 'resources.pack'
 # The bundle's share of the 112 MB (desktop/oscar/platforms/vaio.toml, "Memory"), its programs' text and read-only data
@@ -301,8 +303,9 @@ def main():
     start = 'terminal' if any(entry.id == 'terminal' for entry in shipped.entries) else ''
     # No Tailscale: there is no tailscaled for 32-bit x86.
     conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog=CATALOG, packs=True, start=start,
-                                   fonts=f'@module/{FONTS_MODULE}=fonts-pack' + (' @bootimage=boot-image' if paged else ''),
-                                   resources=f'@module/{RESOURCES_MODULE}=pack',
+                                   fonts=f'@module/{FONTS_MODULE}=fonts-pack',
+                                   # The resource service alone asks boot-image for the paged fonts.
+                                   resources=f'@module/{RESOURCES_MODULE}=pack' + (' @bootimage=boot-image' if paged else ''),
                                    tailscale=False)
     (out / 'init.conf').write_text(conf)
     (out / 'apps.conf').write_bytes(app_catalog.apps_conf(CATALOG))
