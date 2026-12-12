@@ -2,11 +2,14 @@
 //! syscall/scheduler safe points, after cross-CPU translation invalidation.
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use linked_list_allocator::Heap;
 use spin::Mutex;
-const INITIAL_BYTES: usize = 4 << 20;
-const GROW_BYTES: usize = 4 << 20;
+/// The first segment, which is all the heap there is until paging is up, and the least each later one adds: a 64th of
+/// the memory free at boot, in whole MiB from 1 to 4. From 256 MiB up that is 4 MiB, as it always was; the 112 MB VAIO's
+/// is 1 MiB, where a desktop session used 1.1 MiB of a 4 MiB reserve (results/vaio-c1msx-slim-20261212).
+static SEGMENT_BYTES: AtomicUsize = AtomicUsize::new(4 << 20);
+fn segment_bytes(free: u64) -> usize { ((free / 64) >> 20).clamp(1, 4) as usize * (1 << 20) }
 const SEGMENTS: usize = 256;
 struct Segment { heap: Heap, base: u64, bytes: usize, extent: usize, retired: bool, reaping: bool }
 impl Segment { const fn empty() -> Self { Self { heap: Heap::empty(), base: 0, bytes: 0, extent: 0, retired: false, reaping: false } } }
@@ -91,7 +94,7 @@ impl KernelHeap {
         }
         if !crate::paging::ready() { return core::ptr::null_mut(); }
         let Some(bytes) = layout.size().checked_add(layout.align()).and_then(|n| n.checked_add(4095)).map(|n| n & !4095) else { return core::ptr::null_mut() };
-        let bytes = bytes.max(GROW_BYTES);
+        let bytes = bytes.max(SEGMENT_BYTES.load(Ordering::Relaxed));
         if bytes as u64 > crate::mem::free_bytes() { return core::ptr::null_mut(); }
         let index = segments.iter().enumerate().skip(1).find(|(_, s)| s.bytes == 0 && !s.reaping && s.extent >= bytes).map(|(i, _)| i)
             .or_else(|| segments.iter().enumerate().skip(1).find(|(_, s)| s.bytes == 0 && !s.reaping).map(|(i, _)| i));
@@ -124,13 +127,15 @@ impl KernelHeap {
     }
 }
 pub fn init() {
-    let base = crate::mem::alloc_zeroed(INITIAL_BYTES / 4096, 2 << 20);
+    let initial = segment_bytes(crate::mem::free_bytes());
+    SEGMENT_BYTES.store(initial, Ordering::Relaxed);
+    let base = crate::mem::alloc_zeroed(initial / 4096, 2 << 20);
     let mut segments = HEAP.0.lock();
     // SAFETY: fresh direct-mapped boot pages, kept as the initial allocator reserve.
-    unsafe { segments[0].heap.init(base as *mut u8, INITIAL_BYTES); }
-    segments[0].base = base; segments[0].bytes = INITIAL_BYTES; segments[0].extent = INITIAL_BYTES;
+    unsafe { segments[0].heap.init(base as *mut u8, initial); }
+    segments[0].base = base; segments[0].bytes = initial; segments[0].extent = initial;
     drop(segments);
-    crate::println!("heap: {} MiB initial reserve", INITIAL_BYTES >> 20);
+    crate::println!("heap: {} MiB initial reserve, growing by at least that", initial >> 20);
 }
 pub fn has_retired() -> bool { RETIRED.load(Ordering::Acquire) }
 /// Committed bytes (segment frames and the tables mapping them: the heap's whole physical footprint), occupied
