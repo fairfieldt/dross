@@ -976,6 +976,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "radeond"
+version = "0.1.0"
+dependencies = [
+ "bootinfo",
+ "dross-abi",
+ "dross-rt",
+ "oscar-scanout",
+]
+
+[[package]]
 name = "ramdiskd"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,28 @@
+[package]
+name = "radeond"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+default = ["native"]
+native = ["dross-rt/runtime"]
+
+[[bin]]
+name = "radeond"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "radeond-check"
+path = "src/bin/check.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[dependencies]
+bootinfo = { path = "../../bootinfo" }
+dross-rt = { path = "../rt", default-features = false }
+dross-abi = { path = "../../abi" }
+oscar-scanout = { path = "../scanout" }
