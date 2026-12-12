@@ -66,10 +66,10 @@ def markdown(result, title):
     for r in (r for r in result['rows'] if r['kind'] == 'loop'):
         out.append(f"| {r['target']} | {r['loop']} | {r['engine']} | {r['shape']} {r['w']}x{r['h']} | {r['rounds']} | "
                    f"{ms(r['cold_ns'])} | {ms(r['min_ns'])} | {ms(r['median_ns'])} | {r['mb_per_s']} |")
-    out += ['', '## Frames', '', '| target | bits | engine | damage | rounds | receive | compose | copy | total | cold | '
-            'screen + window held |', '|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|']
+    out += ['', '## Frames', '', '| target | composed | display | engine | damage | rounds | receive | compose | copy | '
+            'total | cold | screen + window held |', '|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|']
     for r in (r for r in result['rows'] if r['kind'] == 'frame'):
-        out.append(f"| {r['target']} | {r['bits']} | {r['engine']} | {r['shape']} | {r['rounds']} | "
+        out.append(f"| {r['target']} | {r['bits']} | {r['display']} | {r['engine']} | {r['shape']} | {r['rounds']} | "
                    f"{ms(r['receive_ns'])} | {ms(r['compose_ns'])} | {ms(r['copy_ns'])} | {ms(r['total_ns'])} | "
                    f"{ms(r['cold_ns'])} | {r['held_bytes'] / 1048576:.2f} MiB |")
     return '\n'.join(out) + '\n'

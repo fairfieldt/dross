@@ -4,9 +4,10 @@
 //!
 //! `loops`: each row loop on its own, for a whole 1280x600 screen, a text line (1280x16) and a cell (8x16), beside the
 //! loop windowd had before them (a 32-bit pixel at a time, `old32`). `frames`: one window server and display as
-//! windowd has them, in each format and engine, timing a typed cell, a whole window and a whole screen from the
-//! client's surface to the display: receive (the client's pixels into the server's copy, converted for a 16-bit one),
-//! compose and copy.
+//! windowd has them, composing at 32 bits for a 32-bit display, at 32 for a 16-bit one (converting on the copy), and at
+//! 16 for a 16-bit one, with each engine, timing a typed cell, a whole window and a whole screen from the client's
+//! surface to the display: receive (the client's pixels into the server's copy, converted for a 16-bit one), compose
+//! and copy.
 use super::*;
 use alloc::{format, string::String};
 use core::mem::ManuallyDrop;
@@ -118,7 +119,7 @@ pub unsafe fn loops(target: &str, at: *mut u8, device: bool, rounds: u32, clock:
     }
 }
 
-/// Times a window server and display as windowd has them, composing at each format with each engine, its display
+/// Times a window server and display as windowd has them, at each pair of formats and with each engine, its display
 /// `at` (room for a whole screen of 32-bit pixels, as `loops`): a cell typed `rounds` times, the whole window and the
 /// whole screen a tenth as often. Leaves the best engine chosen.
 ///
@@ -126,7 +127,9 @@ pub unsafe fn loops(target: &str, at: *mut u8, device: bool, rounds: u32, clock:
 /// As `loops`.
 pub unsafe fn frames(target: &str, at: *mut u8, rounds: u32, clock: impl Fn() -> u64, mut say: impl FnMut(&str)) {
     let best = Engine::best();
-    for format in [Format::Xrgb8888, Format::Rgb565] {
+    // (what the server composes in, the display's pixels): 32 bits throughout; composed at 32 and converted on the way
+    // to a 16-bit display; 16 bits throughout, as windowd does on one.
+    for (format, pixel) in [(Format::Xrgb8888, Format::Xrgb8888), (Format::Xrgb8888, Format::Rgb565), (Format::Rgb565, Format::Rgb565)] {
         for engine in engines() {
             engine.choose();
             let mut server = Server::new(SCREEN.0, SCREEN.1).expect("screen");
@@ -156,7 +159,7 @@ pub unsafe fn frames(target: &str, at: *mut u8, rounds: u32, clock: impl Fn() ->
                 at: at as *mut u32,
                 stride: SCREEN.0 as usize,
                 format: bootinfo::PixelFormat::Bgr,
-                pixel: format,
+                pixel,
                 width: SCREEN.0,
                 height: SCREEN.1,
                 scale: 1,
@@ -164,7 +167,7 @@ pub unsafe fn frames(target: &str, at: *mut u8, rounds: u32, clock: impl Fn() ->
             server.present_shared(2, id, 1, |pixels| surface.read(0, pixels)).expect("first frame");
             let (canvas, damage) = server.render_damage();
             display.present_damage(canvas, &damage);
-            let bits = format.bytes() * 8;
+            let (bits, shown) = (format.bytes() * 8, pixel.bytes() * 8);
             let held = (SCREEN.0 * SCREEN.1 + WINDOW.0 * WINDOW.1) as usize * format.bytes();
             for (shape, count) in [("cell", rounds.max(3)), ("window", (rounds / 10).max(3)), ("screen", (rounds / 10).max(3))] {
                 let mut stages = [const { Vec::new() }; 4];
@@ -202,7 +205,7 @@ pub unsafe fn frames(target: &str, at: *mut u8, rounds: u32, clock: impl Fn() ->
                     (cold, stage[stage.len() / 2])
                 });
                 say(&format!(
-                    "pixel-cost: kind=frame target={target} bits={bits} engine={} shape={shape} rounds={count} \
+                    "pixel-cost: kind=frame target={target} bits={bits} display={shown} engine={} shape={shape} rounds={count} \
                      receive_ns={} compose_ns={} copy_ns={} total_ns={} cold_ns={} held_bytes={held}",
                     engine.name(), receive.1, compose.1, copy.1, total.1, total.0
                 ));
@@ -240,16 +243,16 @@ pub fn summary(lines: &[String]) -> Vec<String> {
             }
         }
     }
-    for bits in ["32", "16"] {
+    for (bits, display) in [("32", "32"), ("32", "16"), ("16", "16")] {
         for shape in ["cell", "window", "screen"] {
             let of = |engine: &'static str| {
                 move |line: &str| {
-                    field(line, "kind") == "frame" && field(line, "bits") == bits && field(line, "shape") == shape
-                        && field(line, "engine") == engine
+                    field(line, "kind") == "frame" && field(line, "bits") == bits && field(line, "display") == display
+                        && field(line, "shape") == shape && field(line, "engine") == engine
                 }
             };
             let (scalar, mmx) = (find(&of("scalar"), "total_ns"), find(&of("mmx"), "total_ns"));
-            out.push(format!("frame{bits} {shape:6} total {scalar:>9} {mmx:>9}"));
+            out.push(format!("frame{bits}>{display} {shape:6} {scalar:>9} {mmx:>9}"));
         }
     }
     out
@@ -270,12 +273,12 @@ fn every_loop_and_frame_says_its_cost() {
     let engines = engines().len();
     // Per shape: old32, then copy32, copy16, convert, fill32 and fill16 for each engine.
     assert_eq!(lines.iter().filter(|line| field(line, "kind") == "loop").count(), 3 * (1 + 5 * engines));
-    assert_eq!(lines.iter().filter(|line| field(line, "kind") == "frame").count(), 2 * 3 * engines);
+    assert_eq!(lines.iter().filter(|line| field(line, "kind") == "frame").count(), 3 * 3 * engines);
     assert!(lines.iter().all(|line| field(line, "median_ns") != "?" || field(line, "total_ns") != "?"));
     let held = |bits| lines.iter().find(|line| field(line, "bits") == bits).map(|line| field(line, "held_bytes"));
     assert_eq!(held("32"), Some("4644864"));
     assert_eq!(held("16"), Some("2322432"));
     let summary = summary(&lines);
     assert!(summary.iter().all(|line| line.len() < 80), "{summary:#?}");
-    assert!(summary.iter().any(|line| line.starts_with("frame16 cell")));
+    assert!(summary.iter().any(|line| line.starts_with("frame16>16 cell")));
 }
