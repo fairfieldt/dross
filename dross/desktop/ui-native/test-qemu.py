@@ -1438,7 +1438,11 @@ def services():
         (Path(tree) / 'home').mkdir()
         shipped = Path(tree) / 'oscar/bin' / version
         shipped.mkdir(parents=True)
-        shutil.copy2(native / 'oscar-notepad', shipped / 'oscar-notepad')
+        # Stripped, as ship.py and disk_desktop ship it: with its debug information it is about 29 MB, which the 32 MiB
+        # disk can't hold.
+        sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
+        objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
+        run(objcopy, '--strip-all', native / 'oscar-notepad', shipped / 'oscar-notepad')
         # Made for another window server: it mustn't be run.
         other = Path(tree) / 'oscar/bin' / str(int(version) + 1)
         other.mkdir()

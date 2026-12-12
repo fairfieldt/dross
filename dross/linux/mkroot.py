@@ -35,7 +35,7 @@ class Root:
         script.write_text('\n'.join(self.commands) + '\n')
         r = subprocess.run([sbin / 'debugfs', '-w', '-f', str(script), str(self.image)], capture_output=True, text=True)
         # `rm` before each file is for one an earlier source put there: usually there is none.
-        problems = [l for l in r.stdout.splitlines() + r.stderr.splitlines() if not l.startswith(('debugfs', 'rm: File not found')) and any(w in l for w in ('error', 'Error', 'could not', 'not found', 'No space', 'File not'))]
+        problems = [l for l in r.stdout.splitlines() + r.stderr.splitlines() if not l.startswith(('debugfs', 'rm: File not found')) and any(w in l for w in ('error', 'Error', 'could not', 'Could not', 'not found', 'No space', 'File not'))]
         if r.returncode or problems:
             raise SystemExit(f'debugfs: {problems[:5]}')
         self.commands = []
