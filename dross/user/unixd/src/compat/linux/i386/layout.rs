@@ -15,6 +15,8 @@ pub enum Kind {
     Signed,
     /// An unsigned integer that has to fit: narrowing one that doesn't fails with EOVERFLOW.
     Exact,
+    /// A signed integer that has to fit.
+    SignedExact,
     /// Bytes that are the same in both.
     Bytes,
 }
@@ -96,9 +98,9 @@ impl Layout {
                 output[to.0..to.0 + to.1].copy_from_slice(&input[from.0..from.0 + from.1]);
                 continue;
             }
-            let signed = field.kind == Kind::Signed;
+            let signed = matches!(field.kind, Kind::Signed | Kind::SignedExact);
             let fit = store(&mut output, to, signed, load(input, from, signed));
-            exact &= fit || field.kind != Kind::Exact;
+            exact &= fit || matches!(field.kind, Kind::Unsigned | Kind::Signed);
         }
         (output, exact)
     }
@@ -281,8 +283,9 @@ pub const SIGACTION: Layout =
 pub const OLD_SIGACTION: Layout =
     Layout { guest: 16, shared: 32, fields: &[word(0, 0), bytes(4, 24, 4), word(8, 8), word(12, 16)] };
 pub const STACK: Layout = Layout { guest: 12, shared: 24, fields: &[word(0, 0), bytes(4, 8, 4), word(8, 16)] };
-/// The `siginfo` `waitid` fills in: a child's process, user, status and times follow the three common fields.
-pub const CHILD_INFO: Layout = Layout {
+/// A `siginfo` as the shared handlers fill it in: after the three common fields, the sender's process and user, then
+/// a child's status (or the low half of a queued value) and its times.
+pub const SIGINFO: Layout = Layout {
     guest: 128,
     shared: 128,
     fields: &[
@@ -297,10 +300,17 @@ pub const CHILD_INFO: Layout = Layout {
     ],
 };
 pub const IOVEC: Layout = Layout { guest: 8, shared: 16, fields: &[word(0, 0), word(4, 8)] };
+/// `flock` with 32-bit offsets. Linux refuses a lock that starts past them, and cuts its length short.
 pub const FLOCK: Layout = Layout {
     guest: 16,
     shared: 32,
-    fields: &[bytes(0, 0, 2), bytes(2, 2, 2), long(4, 8), long(8, 16), bytes(12, 24, 4)],
+    fields: &[
+        bytes(0, 0, 2),
+        bytes(2, 2, 2),
+        field(Kind::SignedExact, (4, 4), (8, 8)),
+        long(8, 16),
+        bytes(12, 24, 4),
+    ],
 };
 pub const FLOCK64: Layout = Layout {
     guest: 24,
@@ -315,8 +325,12 @@ pub const MSGHDR: Layout = Layout {
 };
 /// `ifreq`: the name, then what the request is about. No request served here uses more of that than a program has.
 pub const IFREQ: Layout = Layout { guest: 32, shared: 40, fields: &[bytes(0, 0, 16), bytes(16, 16, 16)] };
-/// A file offset passed by reference as a `long`, as `sendfile`'s is.
-pub const OFFSET: Layout = Layout { guest: 4, shared: 8, fields: &[long(0, 0)] };
+/// A `long` passed by reference: `sendfile`'s offset, and the time `time` stores.
+pub const LONG: Layout = Layout { guest: 4, shared: 8, fields: &[long(0, 0)] };
+/// The signal set of the calls before the real-time signals: the first 32 of the whole set.
+pub const SIGSET32: Layout = Layout { guest: 4, shared: 8, fields: &[bytes(0, 0, 4)] };
+/// `pselect6`'s last argument: where the mask is, and its size.
+pub const SIGMASK: Layout = Layout { guest: 8, shared: 16, fields: &[word(0, 0), word(4, 8)] };
 
 /// Control messages: for a program a 32-bit length, the level and the type before the data, each message starting
 /// on a 4-byte boundary; a 64-bit length and 8-byte boundaries in the shared form.
@@ -374,6 +388,12 @@ pub(super) mod tests {
         sizes: BTreeMap<String, usize>,
         fields: BTreeMap<(String, String), (usize, Option<usize>)>,
         pub numbers: BTreeMap<String, u64>,
+    }
+    impl Stated {
+        /// Where `field` is stated to be in `name`.
+        pub fn offset(&self, name: &str, field: &str) -> usize {
+            self.fields.get(&(name.into(), field.into())).unwrap_or_else(|| panic!("{name}.{field} is not stated")).0
+        }
     }
     pub struct Header {
         pub guest: Stated,
@@ -605,12 +625,17 @@ pub(super) mod tests {
             &header,
             &OLD_SIGACTION,
             ("struct sigaction", "struct sigaction"),
-            &[("sa_handler", "sa_handler"), ("sa_mask", "~sa_mask"), ("sa_flags", "sa_flags"), ("sa_restorer", "sa_restorer")],
+            &[
+                ("sa_handler", "sa_handler"),
+                ("sa_mask", "~sa_mask"),
+                ("sa_flags", "sa_flags"),
+                ("sa_restorer", "sa_restorer"),
+            ],
         );
         check(&header, &STACK, ("stack_t", "stack_t"), &same(&["ss_sp", "ss_flags", "ss_size"]));
         check(
             &header,
-            &CHILD_INFO,
+            &SIGINFO,
             ("siginfo_t", "siginfo_t"),
             &same(&["si_signo", "si_errno", "si_code", "si_pid", "si_uid", "si_status", "si_utime", "si_stime"]),
         );

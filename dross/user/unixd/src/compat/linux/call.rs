@@ -31,6 +31,10 @@ pub struct Call {
     state: Mutex<State>,
     finished: AtomicBool,
     replacement_committed: AtomicBool,
+    /// What the 32-bit x86 conversion gives the shared handlers in place of a program's structures
+    /// (`linux::i386::shadow`).
+    #[cfg(any(target_arch = "x86", test))]
+    pub shadow: Mutex<super::i386::shadow::Area>,
 }
 impl Call {
     pub fn new(reply: Handle, request: wire::Request) -> Self {
@@ -43,6 +47,8 @@ impl Call {
             }),
             finished: AtomicBool::new(false),
             replacement_committed: AtomicBool::new(false),
+            #[cfg(any(target_arch = "x86", test))]
+            shadow: Mutex::new(Default::default()),
         }
     }
     fn reply(&self) -> Handle {
