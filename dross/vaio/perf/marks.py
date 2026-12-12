@@ -526,9 +526,12 @@ BUDGETS = [
      'an idle desktop costs the caret and the clock, not a steady load: 5% at LongRun\'s lowest 367 MHz is about 18 MHz, '
      'and every wake keeps the TM5800 out of its deep halt (the machine showed 13-14% after start-up)'),
 ]
-# For every scenario: no interrupt line shut longer than one refresh, or the key, stick or disk behind it waits that long.
-LINE_BUDGET_MS = (16.7, 'an interrupt line held shut longer than a refresh holds the key, stick or disk input behind it '
-                        'at least as long (the shared line 9 carries USB and ACPI on the VAIO)')
+# For every scenario: no line an input driver answers shut longer than one refresh. The disk's own line (answered by
+# atad alone) stays shut as long as a command takes, which delays only the disk; the report lists it, unbudgeted.
+LINE_BUDGET_MS = (16.7, 'an interrupt line held shut longer than a refresh holds the key or stick behind it at least as '
+                        'long (on the VAIO the shared line 9 carries USB and ACPI); the disk\'s own line, answered by '
+                        'atad alone, is left out')
+DISK_DRIVERS = ('atad',)
 LAUNCH_BUDGETS = {'warm': (500, 'a warm start of the Terminal within 0.5 s'),
                   'cold': (2000, 'a cold start within 2 s, which the user sees as a wait but not a hang')}
 
@@ -547,9 +550,10 @@ def budget_rows(summary):
         name = f'{scenario}: {group + " " if group else ""}{metric or section}{" " + p if p else ""}'
         rows.append((name, value, limit, why))
     shut = [(l['longest_ms'], f'{scenario}: line {n}') for scenario, s in summary['scenarios'].items()
-            for n, l in (s.get('lines_shut') or {}).items()]
+            for n, l in (s.get('lines_shut') or {}).items()
+            if not all(a.split(' ')[0] in DISK_DRIVERS for a in l['answered_by'])]
     if summary['scenarios']:
-        longest = max(shut, default=(0.0, 'any scenario: any line'))
+        longest = max(shut, default=(0.0, 'any scenario: input lines'))
         rows.append((f'{longest[1]} longest shut (ms)', longest[0], LINE_BUDGET_MS[0], LINE_BUDGET_MS[1]))
     for launch in summary['scenarios'].get('apps', {}).get('launches', []):
         if launch['app'] == 'terminal' and launch['pass'] in LAUNCH_BUDGETS:
