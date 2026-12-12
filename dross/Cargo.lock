@@ -39,6 +39,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ali-watchdog"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "apple-agx"
 version = "0.1.0"
 
