@@ -307,12 +307,12 @@ pub fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// A filled circle of `color`, clipped to the picture.
-/// The pixels within `radius` of (cx, cy) and further than `hole` from it.
+/// The pixels within `radius` of (cx, cy) and further than `hole` from it: a disc when `hole` is negative.
 fn ring(pixels: &mut [u32], width: u32, height: u32, (cx, cy): (i32, i32), hole: i32, radius: i32, color: u32) {
     for y in (cy - radius).max(0)..(cy + radius + 1).min(height as i32) {
         for x in (cx - radius).max(0)..(cx + radius + 1).min(width as i32) {
             let d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
-            if d <= radius * radius && d > hole * hole {
+            if d <= radius * radius && (hole < 0 || d > hole * hole) {
                 pixels[(y as u32 * width + x as u32) as usize] = color;
             }
         }
@@ -764,6 +764,13 @@ mod tests {
         }
         draw_progress(&mut pixels, w, h, 2);
         assert!(pixels.contains(&WHITE));
+        // The middles of the dots: white for the two taken, the picture through the rings of the two to come.
+        let mut plain = vec![0x123456; (w * h) as usize];
+        draw_progress(&mut plain, w, h, 2);
+        let middles: Vec<u32> = (0..SHOTS as i32)
+            .map(|i| plain[((h as i32 - 18) * w as i32 + w as i32 / 2 + (2 * i - (SHOTS as i32 - 1)) * 14) as usize])
+            .collect();
+        assert_eq!(middles, [WHITE, WHITE, 0x123456, 0x123456]);
         assert_eq!(pixels[0], 0x123456);
         // A tiny picture takes them without a fault.
         let mut tiny = vec![0; 4];
