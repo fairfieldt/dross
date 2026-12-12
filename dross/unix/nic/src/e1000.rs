@@ -22,11 +22,20 @@ pub struct Nic {
     _space: DmaSpace,
 }
 impl Nic {
-    pub fn new(pci: Pci, index: u64) -> Self {
+    /// `physical`: init's `resource/dma-physical`, for a machine with no IOMMU (the 32-bit PCs, in QEMU's pc): the
+    /// rings and buffers are then physical memory. The NIC is reset below before any ring is given to it, and its
+    /// receive, transmit and bus mastering are off again before the memory goes (`Drop`).
+    pub fn new(pci: Pci, index: u64, physical: Option<dross_rt::Handle>) -> Self {
         let bdf = pci.find(0x8086, 0x100e, index).expect("QEMU e1000");
         let device = pci.open(bdf).expect("claim e1000");
         let mmio = device.map_bar(0).expect("e1000 BAR");
-        let mut space = device.dma_space().expect("e1000 DMA domain");
+        let mut space = match physical {
+            #[cfg(target_arch = "x86")]
+            // SAFETY: only this run drives the function's bus mastering, and the space lives as long as the NIC,
+            // which stops receiving, transmitting and mastering the bus when it drops.
+            Some(authority) => unsafe { DmaSpace::trusted_physical(authority) },
+            _ => device.dma_space().expect("e1000 DMA domain"),
+        };
         device.enable().expect("bus master");
         mmio.write32(0xd8, u32::MAX);
         mmio.write32(0x100, 0);
