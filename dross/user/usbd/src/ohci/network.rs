@@ -189,9 +189,15 @@ impl Usb {
         true
     }
 
-    /// A finished transfer on one of the adapter's pipes, wherever it is noticed. Only bytes move here: link changes
-    /// wait for the main loop, which can make control transfers.
+    /// A finished transfer on one of the adapter's pipes, wherever it is noticed (inside a wait too, as input
+    /// reports are): its bytes moved on, and the pipes kept busy. Link changes wait for the main loop, which can make
+    /// control transfers.
     pub(super) fn network_done(&mut self, d: Done) {
+        self.network_take(d);
+        self.network_pump();
+    }
+
+    fn network_take(&mut self, d: Done) {
         let Some(n) = self.network.as_mut() else { return };
         if d.ed == n.inp {
             let Some(i) = n.rx_queued.iter().position(|&(x, _)| x == d.xfer) else { return };
@@ -248,13 +254,28 @@ impl Usb {
         }
     }
 
-    /// The main loop's turn: a link change acted on, records to the client, frames from it to the adapter, and every
-    /// pipe kept reading.
+    /// The main loop's turn: a link change acted on, then `network_pump`, and the traffic counted.
     pub(super) fn network_poll(&mut self) {
-        let Some(channel) = self.ethernet else { return };
         if let Some(up) = self.network.as_mut().and_then(|n| n.link_pending.take()) {
             self.network_link(up);
         }
+        self.network_pump();
+        let Some(n) = self.network.as_mut() else { return };
+        let now = sys::clock();
+        let s = &mut n.stats;
+        if now - s.since >= REPORT_NS {
+            if s.rx + s.tx + s.bad + s.dropped != 0 {
+                println!("ax88179: {} ms: rx {} tx {} bad {} dropped {}", (now - s.since) / 1_000_000, s.rx, s.tx, s.bad,
+                    s.dropped);
+            }
+            *s = Stats { since: now, ..Stats::default() };
+        }
+    }
+
+    /// Records to the client, frames from it to the adapter, and every pipe kept reading. Nothing here waits, so it
+    /// runs wherever a transfer ends.
+    fn network_pump(&mut self) {
+        let Some(channel) = self.ethernet else { return };
         let Some(n) = self.network.as_mut() else { return };
         while let Some(packet) = n.received.front() {
             match sys::channel_write(channel, packet, &[]) {
@@ -321,15 +342,6 @@ impl Usb {
                 Ok(x) => n.status_xfer = Some(x),
                 Err(e) => println!("ax88179: status report not queued: {e:?}"),
             }
-        }
-        let now = sys::clock();
-        let s = &mut n.stats;
-        if now - s.since >= REPORT_NS {
-            if s.rx + s.tx + s.bad + s.dropped != 0 {
-                println!("ax88179: {} ms: rx {} tx {} bad {} dropped {}", (now - s.since) / 1_000_000, s.rx, s.tx, s.bad,
-                    s.dropped);
-            }
-            *s = Stats { since: now, ..Stats::default() };
         }
     }
 
