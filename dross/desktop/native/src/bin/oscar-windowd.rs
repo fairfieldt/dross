@@ -2,7 +2,9 @@
 #![no_main]
 extern crate alloc;
 use dross_rt::{Handle, bootstrap::Bootstrap, sys};
-dross_rt::main!(main);
+// Its main thread reached at most 8 KiB of stack on vaio-vm: 256 KiB on 32-bit, where the 1 MiB every
+// process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 256 << 10);
 fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("windowd bootstrap");
     let _ = sys::close(bootstrap);

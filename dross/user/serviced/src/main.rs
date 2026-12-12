@@ -7,7 +7,9 @@ use dross_rt::{
     owned::{self, OwnedHandle},
     protocol::{bootstrap::BootstrapV2, directory::Server},
 };
-dross_rt::main!(main);
+// Its main thread reached at most 4 KiB of stack on vaio-vm: 128 KiB on 32-bit, where the 1 MiB every
+// process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 128 << 10);
 fn main(boot: Handle) -> i32 {
     // Entry transfers the process's unique bootstrap slot to this owner.
     let boot = unsafe { OwnedHandle::from_raw(boot) };

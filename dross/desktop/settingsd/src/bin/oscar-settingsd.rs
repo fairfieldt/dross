@@ -36,7 +36,9 @@ use oscar_settingsd::{
 };
 use oscar_wifi_control::client as wifi;
 
-dross_rt::main!(main);
+// Its main thread reached at most 4 KiB of stack on vaio-vm: 128 KiB on 32-bit, where the 1 MiB every
+// process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 128 << 10);
 
 /// How long a store or an owner has to answer; owners answer within a frame or two.
 const STORE_MS: u64 = 3000;

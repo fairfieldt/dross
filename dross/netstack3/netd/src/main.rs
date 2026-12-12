@@ -21,7 +21,9 @@ mod seed;
 mod service;
 mod wait;
 use dross_rt::Handle;
-dross_rt::main!(main);
+// Its main thread reached at most 48 KiB of stack on vaio-vm: 256 KiB on 32-bit, where the 1 MiB every
+// process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 256 << 10);
 fn main(boot: Handle) -> i32 {
     match service::run(boot) {
         Ok(()) => 0,

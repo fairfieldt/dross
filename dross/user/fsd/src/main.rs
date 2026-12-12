@@ -21,7 +21,9 @@ use alloc::string::String;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use lwext4::Stat;
 
-dross_rt::main!(main);
+// Its main thread reached at most 20 KiB of stack on vaio-vm: 256 KiB on 32-bit, where the 1 MiB every
+// process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 256 << 10);
 
 /// GPT's Linux filesystem data partition type, as stored on disk.
 const LINUX_FS: [u8; 16] = [

@@ -190,7 +190,11 @@ struct Context {
 /// The call each worker thread is in, by the top of its stack: asking the kernel which thread this is, several times
 /// a call, took a good share of a fast call. Other threads' stacks are never inside a worker's.
 static CONTEXTS: Mutex<BTreeMap<u64, Option<Context>>> = Mutex::new(BTreeMap::new());
-const WORKER_STACK: u64 = dross_rt::thread::DEFAULT_STACK;
+/// A worker's stack: what unixd states its threads need (main.rs, dross_rt::thread::state_stack), set before the
+/// first starts.
+fn worker_stack() -> u64 {
+    dross_rt::thread::default_stack()
+}
 #[inline]
 fn stack_pointer() -> u64 {
     let here = 0u8;
@@ -204,7 +208,7 @@ fn with_context<R>(f: impl FnOnce(&mut Option<Context>) -> R) -> Option<R> {
     let at = stack_pointer();
     let mut contexts = CONTEXTS.lock();
     let (&top, slot) = contexts.range_mut(at..).next()?;
-    (top - at < WORKER_STACK).then(|| f(slot))
+    (top - at < worker_stack()).then(|| f(slot))
 }
 pub struct ContextGuard {
     _private: (),

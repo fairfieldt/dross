@@ -2433,7 +2433,9 @@ impl ProgramPack {
     }
 }
 
-dross_rt::main!(main);
+// Its main thread reached at most 20 KiB of stack on vaio-vm: 256 KiB on 32-bit, where the 1 MiB every
+// process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 256 << 10);
 fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("bootstrap");
     let _ = sys::close(bootstrap);

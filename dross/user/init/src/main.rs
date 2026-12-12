@@ -20,7 +20,9 @@ use dross_abi::rights;
 use dross_rt::bootstrap::{self, Bootstrap, Builder};
 use dross_rt::{println, sys, unix_admin, Handle};
 
-dross_rt::main!(main);
+// Its main thread reached at most 4 KiB of stack on vaio-vm: 128 KiB on 32-bit, where the 1 MiB every
+// process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 128 << 10);
 // Private controls are held by init, never delegated to applications.
 static UNIX_ADMIN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 pub(crate) fn unix_admin_endpoint() -> Option<Handle> {
@@ -97,6 +99,9 @@ fn config_pci_clients(
 }
 
 fn main(boot: Handle) -> i32 {
+    // Its threads (one supervising each service, the control and power-request servers) reached at most 4 KiB of
+    // stack on vaio-vm: 64 KiB each on 32-bit, where the 256 KiB they had adds up.
+    dross_rt::thread::state_stack(64 << 10);
     let mut b = Bootstrap::read(boot).expect("bootstrap");
     platform::expand(&mut b).expect("platform bootstrap collection");
     let names: alloc::vec::Vec<_> = b.handles.iter().map(|(n, _)| n.as_str()).collect();
