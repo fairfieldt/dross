@@ -726,6 +726,14 @@ class VaioDross(unittest.TestCase):
         self.assertEqual((installed['source'], installed['method'], installed['boot_sha256'], installed['trial']),
                          (SHA, 'vaio-dross', BOOT, f'{BOOT}-2'))
 
+    def test_install_waits_for_the_slots_report_that_follows_the_result(self):
+        # boot-update's result comes before its report: the first read still shows the slots as they were.
+        with mock.patch.object(platform.time, 'sleep'):
+            self.install([state(100, slots()), state(120, slots()), state(125, slots()),
+                          state(130, slots('boot', BOOT, OLD, f'{BOOT}-2'))])
+        installed = json.loads((self.state/'vaio/installed.json').read_text())
+        self.assertEqual(installed['trial'], f'{BOOT}-2')
+
     def test_install_stops_at_boot_updates_refusal_and_says_why(self):
         # The slim image pager's refusal: a second install in one start would remove the image being paged from.
         why = ('this start already installed an image, and another install would remove the running one from the slots.'
@@ -958,7 +966,7 @@ class VaioDiskPrograms(unittest.TestCase):
 
     def patched(self):
         def ssh(name, command, timeout=10):
-            if 'cat > ' in command:
+            if 'cat > ' in command or 'tee ' in command:
                 self.sent.append(command)
             return ['env', f'PATH={self.env["PATH"]}', 'sh', '-c', command]
 

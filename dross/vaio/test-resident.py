@@ -926,12 +926,15 @@ def never_ok(boot_bin):
     log(f'boot-update: {result}')
     if not result.startswith(f'installed {sha} trial'):
         raise SystemExit(f'{name}: boot-update did not install the never-OK image as a trial: {result!r}')
+    reported = plat.vaio_trial_reported(name, sha)
+    if not plat.trial_reported(reported and reported['slots'], sha):
+        raise SystemExit(f'{name}: the slots\' report never showed the never-OK trial: {reported}')
     steps = []
 
     def step(what, ok, detail):
         steps.append({'step': what, 'ok': bool(ok), 'detail': detail})
         log(f'STEP {what}: {"ok" if ok else "FAILED"} {detail}')
-    state, seconds = plat.vaio_restart(name, out, plat.vaio_state(name) or state)
+    state, seconds = plat.vaio_restart(name, out, reported)
     step('the trial starts', state['slots']['slot'] == 'trial', f'{seconds:.0f} s after the reboot; {state["slots"]}')
     # boot-update waits for init's word for a while, says so and restarts the machine; a trial it confirms would be
     # this tool's failure.
