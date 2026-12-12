@@ -713,6 +713,8 @@ class VaioDross(unittest.TestCase):
         self.assertEqual([c.args[0][0] for c in command.call_args_list], ['scp']*4)
         # The image's disk programs before its boot.bin; afterwards only the trial's and the previous image's stay.
         self.assertEqual(self.programs.call_args.args[2], BOOT)
+        # Room for the boot.bin beside them; under pressure the running image's programs are the ones kept.
+        self.assertEqual(self.programs.call_args.kwargs, {'room': VAIO_DROSS['boot.bin']['bytes'], 'running': OLD})
         self.prune.assert_called_once_with('vaio', {BOOT, OLD})
         args, kwargs = ship.call_args
         self.assertEqual((args[0], args[1], Path(args[2]).name), ('root@192.168.77.2', 'vaio', 'boot.bin'))
@@ -723,6 +725,14 @@ class VaioDross(unittest.TestCase):
         installed = json.loads((self.state/'vaio/installed.json').read_text())
         self.assertEqual((installed['source'], installed['method'], installed['boot_sha256'], installed['trial']),
                          (SHA, 'vaio-dross', BOOT, f'{BOOT}-2'))
+
+    def test_install_waits_for_the_slots_report_that_follows_the_result(self):
+        # boot-update's result comes before its report: the first read still shows the slots as they were.
+        with mock.patch.object(platform.time, 'sleep'):
+            self.install([state(100, slots()), state(120, slots()), state(125, slots()),
+                          state(130, slots('boot', BOOT, OLD, f'{BOOT}-2'))])
+        installed = json.loads((self.state/'vaio/installed.json').read_text())
+        self.assertEqual(installed['trial'], f'{BOOT}-2')
 
     def test_install_stops_at_boot_updates_refusal_and_says_why(self):
         # The slim image pager's refusal: a second install in one start would remove the image being paged from.
@@ -916,8 +926,11 @@ class VaioDiskPrograms(unittest.TestCase):
         self.disk = Path(self.dir.name)/'disk'
         (self.disk/'home').mkdir(parents=True)
         (self.disk/'home/letter.txt').write_text('the user\'s')
+        # The data disk's first programs, from before images listed their own, and one that isn't a disk program.
         (self.disk/'oscar/bin/3').mkdir(parents=True)
-        (self.disk/'oscar/bin/3/oscar-notepad').write_bytes(b'shipped by hand')
+        (self.disk/'oscar/bin/3/oscar-notepad').write_bytes(b'from the first data.img')
+        (self.disk/'oscar/bin/3/oscar-notepad.source').write_text('1113b8c15c16 1797110492\n')
+        (self.disk/'oscar/bin/3/oscar-other').write_bytes(b'not a disk program')
         tools = Path(self.dir.name)/'bin'
         tools.mkdir()
         if not shutil.which('sha256sum'):
@@ -926,6 +939,13 @@ class VaioDiskPrograms(unittest.TestCase):
         # The machine's whole-disk sync stands for the data disk's; here it would flush every disk this one has.
         (tools/'sync').write_text('#!/bin/sh\n')
         (tools/'sync').chmod(0o755)
+        # BusyBox df -k as fsd answers it, for a disk of SIZE KiB (1 GiB unless a test says otherwise).
+        self.size = Path(self.dir.name)/'size'
+        self.size.write_text(str(1 << 20))
+        (tools/'df').write_text(f'#!/bin/sh\nused=$(du -sk {self.disk} | cut -f1)\n'
+                                'echo "Filesystem 1K-blocks Used Available Use% Mounted on"\n'
+                                f'echo "fsd2 $(cat {self.size}) $used $(($(cat {self.size}) - used)) 0% /disk"\n')
+        (tools/'df').chmod(0o755)
         self.env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}')
         self.sent = []
 
@@ -946,7 +966,7 @@ class VaioDiskPrograms(unittest.TestCase):
 
     def patched(self):
         def ssh(name, command, timeout=10):
-            if 'cat > ' in command:
+            if 'cat > ' in command or 'tee ' in command:
                 self.sent.append(command)
             return ['env', f'PATH={self.env["PATH"]}', 'sh', '-c', command]
 
@@ -980,9 +1000,10 @@ class VaioDiskPrograms(unittest.TestCase):
         self.assertEqual((self.disk/f'oscar/images/{third}/boot-images').read_text(), 'z'*64 + '\n')
         self.assertEqual((self.disk/f'oscar/images/{third}/programs').read_bytes(),
                          f'oscar-notepad {digest(b"notepad 3")}\noscar-six {digest(b"six")}\n'.encode())
-        # The user's files and what was shipped by hand stay.
+        # The user's files stay. Both images kept list their programs: the first data.img's copies of them go, the rest
+        # of that folder stays.
         self.assertEqual((self.disk/'home/letter.txt').read_text(), 'the user\'s')
-        self.assertEqual((self.disk/'oscar/bin/3/oscar-notepad').read_bytes(), b'shipped by hand')
+        self.assertEqual(sorted(file.name for file in (self.disk/'oscar/bin/3').iterdir()), ['oscar-other'])
 
     def test_the_first_install_keeps_a_new_data_disks_programs_for_going_back(self):
         # A data.img fresh from the build (vaio/xp.py resident's first time) holds its image's programs, listed as used
@@ -1000,6 +1021,54 @@ class VaioDiskPrograms(unittest.TestCase):
             platform.prune_disk_programs('vaio', {'y'*64, 'x'*64})
         self.assertEqual({d.name for d in (self.disk/'oscar/images').iterdir()}, {image, second})
         self.assertIn(hashlib.sha256(b'notepad 1').hexdigest(), {file.name for file in (self.disk/'oscar/store').iterdir()})
+
+    def leave(self, kib):
+        """Makes the stand-in disk's size what it holds now and KIB more."""
+        used = int(subprocess.run(['du', '-sk', self.disk], capture_output=True, text=True).stdout.split()[0])
+        self.size.write_text(str(used + kib))
+
+    def test_the_first_data_disks_copies_stay_while_an_image_in_the_slots_runs_them(self):
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for patch in self.patched():
+                stack.enter_context(patch)
+            image, path = self.tar({'oscar-notepad': b'notepad 1'})
+            platform.ship_disk_programs('vaio', path, 'x'*64)
+            # x's previous image, w, came before the lists: it runs bin/3's copies.
+            platform.prune_disk_programs('vaio', {'x'*64, 'w'*64})
+        self.assertEqual((self.disk/'oscar/bin/3/oscar-notepad').read_bytes(), b'from the first data.img')
+
+    def test_without_room_the_previous_images_programs_go_first(self):
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for patch in self.patched():
+                stack.enter_context(patch)
+            first, path = self.tar({'oscar-notepad': b'n'*(4 << 20)})
+            platform.ship_disk_programs('vaio', path, 'x'*64)
+            second, path = self.tar({'oscar-notepad': b'm'*(4 << 20)})
+            platform.ship_disk_programs('vaio', path, 'y'*64)
+            # y runs, x is its previous image; the next needs 4 MiB of programs and a 2 MiB boot.bin.
+            self.leave((platform.VAIO_DISK_SPARE + (4 << 20)) >> 10)
+            third, path = self.tar({'oscar-notepad': b'o'*(4 << 20)})
+            platform.ship_disk_programs('vaio', path, 'z'*64, room=2 << 20, running='y'*64)
+        self.assertEqual({d.name for d in (self.disk/'oscar/images').iterdir()}, {second, third})
+
+    def test_without_room_even_so_nothing_is_sent(self):
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for patch in self.patched():
+                stack.enter_context(patch)
+            first, path = self.tar({'oscar-notepad': b'n'*(4 << 20)})
+            platform.ship_disk_programs('vaio', path, 'x'*64)
+            self.sent.clear()
+            self.leave((platform.VAIO_DISK_SPARE + (4 << 20)) >> 10)
+            second, path = self.tar({'oscar-notepad': b'm'*(4 << 20)})
+            with self.assertRaises(SystemExit) as raised:
+                platform.ship_disk_programs('vaio', path, 'y'*64, room=2 << 20, running='x'*64)
+        self.assertIn('Nothing was installed', str(raised.exception))
+        self.assertEqual(self.sent, [])
+        self.assertFalse((self.disk/f'oscar/images/{second}').exists())
+        self.assertTrue((self.disk/f'oscar/images/{first}/programs').exists())
 
     def test_prune_with_no_listed_image_removes_nothing(self):
         import contextlib

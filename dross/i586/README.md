@@ -135,7 +135,10 @@ its SHA-256 in `/disk/oscar/store`, so images that share a program share its fil
 own SHA-256), and `boot-images` beside it the `boot.bin` SHA-256s that use it. The image names its ID on the launcher's
 line (`%disk-programs`), and the launcher starts the programs its list names, so a trial that fails takes its apps
 back with it. After each install only the lists of the slots' two images (the trial and the previous one) stay, with
-the store's files they name; nothing else on the disk is touched. A shared toolkit file goes into the same store and
+the store's files they name, and the copies an older data.img has in `/disk/oscar/bin/3` go once no image in the slots
+runs them; nothing else on the disk is touched. The data disk is 256 MiB: an install without room for the programs it
+sends, its `boot.bin` and 16 MiB to spare first drops the previous image's programs (the install takes that image out
+of the slots anyway), and if that isn't enough sends nothing and says so. A shared toolkit file goes into the same store and
 list as `oscar-toolkit.ID`, beside the programs linked against it. A program `tools/ship.py` put in
 `/disk/oscar/bin/VERSION` since the image was built still comes first.
 

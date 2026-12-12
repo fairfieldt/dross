@@ -654,10 +654,13 @@ def run_there(directory, base):
         return line or 'no line'
 
     def disk_programs_there():
-        """({image ids listed}, {store files}) on the running Dross's data disk."""
-        answer = plat.dross_command('vaio', 'ls /disk/oscar/images; echo --; ls /disk/oscar/store', timeout=60)
-        lists, _, store = (answer[1] if answer else '--').partition('--')
-        return set(lists.split()), set(store.split())
+        """({image ids listed}, {store files}, {files in the first data.img's program folder}) on the running Dross's data
+        disk."""
+        answer = plat.dross_command('vaio', 'ls /disk/oscar/images; echo --; ls /disk/oscar/store; echo --; '
+                                    f'ls /disk/{plat.VAIO_DISK_OLD}', timeout=60)
+        lists, _, rest = (answer[1] if answer else '----').partition('--')
+        store, _, older = rest.partition('--')
+        return set(lists.split()), set(store.split()), set(older.split())
     USER_FILE, USER_TEXT = '/disk/home/resident-proof.txt', 'the user\'s, from before any install'
     try:
         log(f'QEMU started (pid {machine.process.pid}); SSH forwarded from 127.0.0.1:{port}')
@@ -680,9 +683,10 @@ def run_there(directory, base):
         step('install B as a trial over SSH', installed['trial'] and installed['trial'].startswith(sha['B'])
              and slots['boot'][1] == sha['B'] and slots['previous'][1] == sha['A'],
              f'{time.monotonic() - t:.0f} s; {state["result"]}; {slots}')
-        lists, store = disk_programs_there()
-        step("install B put B's disk programs on the data disk", lists == {programs['B'][0]}
-             and store == set(programs['B'][1]), f'lists {sorted(lists)}; {len(store)} files in the store')
+        lists, store, older = disk_programs_there()
+        step("install B put B's disk programs on the data disk; A's (the first data.img's) stay for going back to A",
+             lists == {programs['B'][0]} and store == set(programs['B'][1]) and MARKED in older,
+             f'lists {sorted(lists)}; {len(store)} files in the store; {len(older)} in {plat.VAIO_DISK_OLD}')
 
         t = time.monotonic()
         plat.run_vaio_dross('vaio', images['B'], 600)
@@ -707,9 +711,11 @@ def run_there(directory, base):
         state, slots = slots_now()
         step('install C as a trial over SSH', slots['trial'] and slots['trial'].startswith(sha['C'])
              and slots['previous'][1] == sha['B'], f'{time.monotonic() - t:.0f} s; {state["result"]}')
-        lists, store = disk_programs_there()
-        step("install C sent C's changed program only and kept B's programs", lists == {programs['B'][0], programs['C'][0]}
-             and store == set(programs['B'][1]) | set(programs['C'][1]), f'lists {sorted(lists)}; {len(store)} files')
+        lists, store, older = disk_programs_there()
+        step("install C sent C's changed program only and kept B's programs; A's went with A",
+             lists == {programs['B'][0], programs['C'][0]} and store == set(programs['B'][1]) | set(programs['C'][1])
+             and MARKED not in older and f'{MARKED}.source' not in older,
+             f'lists {sorted(lists)}; {len(store)} files; {sorted(older)} in {plat.VAIO_DISK_OLD}')
 
         def failing_trial(image, how, restarted):
             t, resets, mark = time.monotonic(), machine.watchdog_resets, serial.stat().st_size
@@ -747,7 +753,7 @@ def run_there(directory, base):
         step('install D (no restart route: the watchdog\'s case) as a trial over SSH',
              slots['trial'] and slots['trial'].startswith(sha['D']) and slots['previous'][1] == sha['B'],
              f'{time.monotonic() - t:.0f} s; {state["result"]}')
-        lists, store = disk_programs_there()
+        lists, store, older = disk_programs_there()
         step("install D kept the programs of D and B (the previous image) and removed C's",
              lists == {programs['B'][0], programs['D'][0]} and store == set(programs['B'][1]) | set(programs['D'][1]),
              f'lists {sorted(lists)}; {len(store)} files')
@@ -920,12 +926,15 @@ def never_ok(boot_bin):
     log(f'boot-update: {result}')
     if not result.startswith(f'installed {sha} trial'):
         raise SystemExit(f'{name}: boot-update did not install the never-OK image as a trial: {result!r}')
+    reported = plat.vaio_trial_reported(name, sha)
+    if not plat.trial_reported(reported and reported['slots'], sha):
+        raise SystemExit(f'{name}: the slots\' report never showed the never-OK trial: {reported}')
     steps = []
 
     def step(what, ok, detail):
         steps.append({'step': what, 'ok': bool(ok), 'detail': detail})
         log(f'STEP {what}: {"ok" if ok else "FAILED"} {detail}')
-    state, seconds = plat.vaio_restart(name, out, plat.vaio_state(name) or state)
+    state, seconds = plat.vaio_restart(name, out, reported)
     step('the trial starts', state['slots']['slot'] == 'trial', f'{seconds:.0f} s after the reboot; {state["slots"]}')
     # boot-update waits for init's word for a while, says so and restarts the machine; a trial it confirms would be
     # this tool's failure.
