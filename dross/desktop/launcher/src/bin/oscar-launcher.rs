@@ -436,7 +436,7 @@ struct Desktop<'a> {
     open_argument: Option<String>,
     /// When (sys::clock) the browser was last started again after it lost its GPU, if it was.
     browser_gpu_restart: Option<u64>,
-    /// The image's programs, as one pack: each copied into a memory of its own the first time it starts.
+    /// The image's programs, as one pack: each copied into a memory of its own when it starts.
     pack: ProgramPack,
     managed: Vec<(Handle, Handle)>,
     graphics_owned: Vec<Handle>,
@@ -2358,7 +2358,9 @@ fn view(broker: &mut Client, service: &str, protocol: u32, until: Deadline) -> O
 }
 
 /// A pack the image gives the launcher (desktop_graph.launcher_packs), mapped for the launcher's life: its files by name,
-/// and a memory of its own for each one asked for, made once.
+/// and a memory of its own for each one asked for, kept until the launcher next waits (`forget`). A program the kernel
+/// started has its own copy of its image, and a program given one has its own handle, so a copy kept for the
+/// launcher's life would pin every program's image a second time once it had started, on a machine of 112 MB too.
 struct ProgramPack {
     at: u64,
     index: Vec<(String, usize, usize)>,
@@ -2399,7 +2401,13 @@ impl ProgramPack {
         let _ = sys::vm_unmap(to, size);
         Some(memory)
     }
-    /// The memory for program `name`, made the first time it is asked for.
+    /// Gives up the memories made since the last time: what was started from them holds its own.
+    fn forget(&mut self) {
+        for (_, memory) in self.made.drain(..) {
+            let _ = sys::close(memory);
+        }
+    }
+    /// The memory for program `name`, made the first time it is asked for since `forget`.
     fn module(&mut self, name: &str) -> Option<Handle> {
         if let Some((_, memory)) = self.made.iter().find(|(n, _)| n == name) {
             return Some(*memory);
@@ -2498,6 +2506,7 @@ fn main(bootstrap: Handle) -> i32 {
         if desktop.stop_requested() {
             break 0;
         }
+        desktop.pack.forget();
         match sys::notify_wait(notify, sys::after_ms(1000)) {
             Ok(_) | Err(Error::TimedOut | Error::ShouldWait) => {}
             Err(_) => break 1,
