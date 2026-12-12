@@ -269,7 +269,7 @@ fn dirents(p: &Process, fd: i32, ptr: u64, size: u64) -> R {
         *entries = listing;
     }
     let mut bytes = Vec::new();
-    while let Some((name, fixed)) = entries.get(*offset as usize) {
+    while let Some((name, fixed)) = usize::try_from(*offset).ok().and_then(|at| entries.get(at)) {
         let Some(node) = fixed.clone().or_else(|| vfs::entry(path, name)) else {
             *offset += 1;
             continue;
@@ -291,7 +291,7 @@ fn dirents(p: &Process, fd: i32, ptr: u64, size: u64) -> R {
         bytes.extend(entry);
         *offset += 1;
     }
-    if bytes.is_empty() && (*offset as usize) < entries.len() {
+    if bytes.is_empty() && usize::try_from(*offset).is_ok_and(|at| at < entries.len()) {
         return Err(EINVAL);
     }
     write_user(p, ptr, &bytes)?;
