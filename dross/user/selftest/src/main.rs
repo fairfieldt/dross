@@ -601,6 +601,21 @@ fn run_all(b: &Bootstrap) -> i32 {
     t.check("channel", &buf[..nb] == b"hello" && nh == 1 && bits == 1 << 5 && gone, "");
     sys::close(x).unwrap();
     t.check("peer closed", sys::channel_read(y, &mut buf, &mut hs, FOREVER) == Err(Error::PeerClosed), "");
+    // A read offers FIRST_READ_BYTES, then room for a longer message, which waits for it rather than being lost.
+    {
+        let (x, y) = sys::channel_create().unwrap();
+        let long = alloc::vec![7u8; sys::FIRST_READ_BYTES + 1];
+        sys::channel_write(x, b"short", &[]).unwrap();
+        sys::channel_write(x, &long, &[]).unwrap();
+        let mut bytes = alloc::vec::Vec::new();
+        let short = sys::channel_read_sized(y, &mut bytes, &mut hs, 0) == Ok((5, 0))
+            && &bytes[..5] == b"short" && bytes.len() == sys::FIRST_READ_BYTES;
+        let grown = sys::channel_read_sized(y, &mut bytes, &mut hs, 0) == Ok((long.len(), 0))
+            && bytes[..long.len()] == long[..] && bytes.len() == dross_abi::MSG_BYTES;
+        t.check("sized channel read", short && grown, "");
+        sys::close(x).unwrap();
+        sys::close(y).unwrap();
+    }
     let first = sys::notify_create().unwrap();
     let second = sys::notify_create().unwrap();
     let failed = sys::channel_write(y, b"", &[second, first]) == Err(Error::PeerClosed);
