@@ -390,9 +390,13 @@ pub mod sys {
     /// (&mut [low, high]): exact current native main/THREAD_START stack bounds, high exclusive.
     /// Caller-supplied stacks without registered bounds return NotSupported.
     pub const THREAD_STACK_BOUNDS: u64 = 120;
-    /// (&task::NativeSpawn,80): native ELF launch with supervisor installed before its first thread runs.
-    /// Bootstrap moves only on success; image/account/endpoint are borrowed.
+    /// (&task::NativeSpawn,80): native ELF launch with supervisor (if any) installed before its first thread runs
+    /// and the shared toolkit (if any) mapped. Bootstrap moves only on success; image/account/endpoint/toolkit are
+    /// borrowed.
     pub const SPAWN_NATIVE_SUPERVISED: u64 = 121;
+    /// (&task::NativeSpawn,80): the same native ELF launch, where the supervisor may be none (zero: unsupervised, as
+    /// SPAWN); the launch that lends a program the shared toolkit it needs (NativeSpawn::toolkit).
+    pub const SPAWN_NATIVE: u64 = 171;
     /// (IRQ resource, source, notification, bits, CPU): bind a platform wired interrupt.
     /// Controllers without per-CPU routing accept CPU 0 for the controller's default routing.
     pub const IRQ_BIND: u64 = 102;

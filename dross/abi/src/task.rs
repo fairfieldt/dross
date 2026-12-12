@@ -25,10 +25,13 @@ pub const SYNC_EXECUTION: u64 = 5;
 pub const SUPERVISOR_LINUX: u64 = 1;
 
 /// Native ELF constructor request. All handle fields must fit u32; zero is
-/// allowed only for bootstrap/account. Unknown versions, sizes and reserved
-/// fields are rejected before ownership changes. Endpoint stays kernel-only
-/// unless the trusted caller separately delegates it to the child.
-/// A nonzero bootstrap handle must differ from image/account/endpoint.
+/// allowed for bootstrap, account and toolkit, and for supervisor through
+/// sys::SPAWN_NATIVE alone (an unsupervised launch, as SPAWN). Unknown versions and sizes are rejected before
+/// ownership changes. Endpoint stays kernel-only unless the trusted caller
+/// separately delegates it to the child. `toolkit` lends the shared toolkit
+/// (layout::TOOLKIT_NOTE) a program may need, a Memory with READ; a program
+/// that names none ignores it. A nonzero bootstrap handle must differ from
+/// image/account/endpoint/toolkit.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct NativeSpawn {
@@ -41,7 +44,7 @@ pub struct NativeSpawn {
     pub cpu: u64,
     pub account: u64,
     pub supervisor: u64,
-    pub reserved: u64,
+    pub toolkit: u64,
 }
 impl NativeSpawn {
     pub const VERSION: u64 = 1;

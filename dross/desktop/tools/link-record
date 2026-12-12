@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""The linker for native programs: rust-lld as rustc asks for it, and, with DROSS_LINK_RECORDS set to a directory, a
+record of the link that desktop/tools/toolkit.py can make again against the shared toolkit (TOOLKIT.md, "Sharing").
+
+rustc deletes a program's own objects once it is linked, and cargo links a program only when something in it
+changed, so the record keeps copies of them: DIR/NAME/ holds the objects and link.json, with the arguments (the
+objects' paths pointing at the copies) and the SHA-256 of what this link wrote, by which toolkit.py knows the record
+is the one for the program cargo has now. Without DROSS_LINK_RECORDS this only runs rust-lld."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+def main():
+    args = sys.argv[1:]
+    # rustc puts its own rust-lld's directory first on PATH for the linker.
+    code = subprocess.run(['rust-lld', *args]).returncode
+    records = os.environ.get('DROSS_LINK_RECORDS')
+    if code or not records or '-o' not in args:
+        return code
+    output = Path(args[args.index('-o') + 1])
+    record = Path(records) / output.name
+    staging = record.with_name(record.name + '.new')
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True)
+    kept = []
+    for word in args:
+        path = Path(word)
+        if word.endswith('.o') and path.is_file():
+            copy = staging / f'{len(kept)}-{path.name}'
+            shutil.copyfile(path, copy)
+            kept.append(str(record / copy.name))
+        else:
+            kept.append(word)
+    with output.open('rb') as written:
+        digest = hashlib.file_digest(written, 'sha256').hexdigest()
+    (staging / 'link.json').write_text(json.dumps({'args': kept, 'output': str(output), 'sha256': digest}, indent=1))
+    shutil.rmtree(record, ignore_errors=True)
+    staging.rename(record)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
