@@ -2376,12 +2376,14 @@ fn audit_resident_copy() {
     crate::println!("paging: resident copy offsets, permissions, no partial writes and pager fallback passed");
 }
 
-/// One whole reclaim pass over `space`, a few pages a step: the pages it marked to store.
+/// One whole reclaim pass over `space`: the pages it marked to store. Without storing, a few pages a step, as the idle
+/// loop's steps go; storing, in one step, as the victims' references would keep the next step off the memory.
 #[cfg(feature = "audit-test")]
 fn reclaim_pass(space: &AddressSpace, aging: bool, store: u8) -> Vec<crate::memory::reclaim::Victim> {
     let (mut at, mut victims) = (0, Vec::new());
-    while space.reclaim_step(&mut at, 3, aging, store, 64, &mut victims) == Some(false) {
-        assert!(at != 0);
+    let budget = if store == 0 { 3 } else { 4096 };
+    while space.reclaim_step(&mut at, budget, aging, store, 64, &mut victims) == Some(false) {
+        assert!(at != 0 && store == 0);
     }
     victims
 }
@@ -2423,7 +2425,7 @@ fn audit_reclaim() {
         let charged = account.stats()[0];
         // The first pass takes every translation away and stores nothing; a touch maps its page again.
         let unmapped = count(&STATS.unmapped);
-        assert!(reclaim_pass(&space, true, 1).is_empty());
+        assert!(reclaim_pass(&space, true, 0).is_empty());
         assert_eq!(count(&STATS.unmapped), unmapped + PAGES as u64);
         assert!((0..PAGES).all(|i| space.leaf(BASE + (i * page) as u64).is_none()));
         let remapped = count(&STATS.remapped);
@@ -2498,28 +2500,28 @@ fn audit_reclaim() {
         assert!(reclaim_pass(&space, true, 1).is_empty());
         assert_eq!(reclaim::audit_store(reclaim_pass(&space, true, 1)), 2);
         assert_eq!(count(&STATS.stored), stored + 2);
-        // A fork copies the contents back from the store; pages shared with it stay.
+        // A fork copies the contents back from the store; pages shared with it stay. (Reading the untouched pages
+        // gave them frames, of zeroes: those go.)
         let child = AddressSpace::new_in(account.clone()).unwrap();
         space.copy_into(&child, account.clone(), false).unwrap();
         assert_eq!(count(&STATS.stored), stored);
         assert!(read(&space, 4) == want && read(&child, 4) == want);
-        for _ in 0..3 {
-            assert!(reclaim_pass(&space, true, 1).is_empty());
+        let passes = |space: &AddressSpace| (0..3).map(|_| reclaim::audit_store(reclaim_pass(space, true, 1))).sum::<u64>();
+        assert_eq!(passes(&space), 2);
+        {
+            let (memory, _) = space.lookup(BASE).unwrap();
+            assert!(memory.page_shared(0) && memory.page_shared(1));
+            assert_eq!((memory.page_phys(2), memory.page_phys(3)), (0, 0));
         }
-        // The fork gone, they are this array's alone again, stored and written.
+        // The fork gone, they are this array's alone again, stored, and written.
         drop(child);
-        let mut taken = 0;
-        for _ in 0..3 {
-            taken += reclaim::audit_store(reclaim_pass(&space, true, 1));
-        }
-        assert_eq!(taken, 2);
+        assert_eq!(passes(&space), 2);
+        assert_eq!(count(&STATS.stored), stored + 4);
         space.copy_remote(BASE + PAGE, &mut want[page..2 * page].to_vec(), true).unwrap();
         want[..page].fill(0x5a);
         space.copy_remote(BASE, &mut want[..page].to_vec(), true).unwrap();
         assert!(read(&space, 4) == want);
         assert_eq!(count(&STATS.stored), stored);
-        let (memory, _) = space.lookup(BASE).unwrap();
-        assert_eq!((memory.page_phys(2), memory.page_phys(3)), (0, 0));
     }
     assert_eq!((count(&STATS.stored), store::stats()), (stored, blocks));
     assert_eq!(account.stats()[0], 0);

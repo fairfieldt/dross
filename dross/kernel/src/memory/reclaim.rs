@@ -141,12 +141,24 @@ fn scratch() -> Box<Scratch> {
     }
 }
 
-/// A page marked EVICTING in a step, to store once the space's lock is gone.
+/// A page marked EVICTING in a step, to store once the space's lock is gone. Dropped unstored, it is as it was.
 pub(crate) struct Victim {
     /// Holds the page's state word in place (never read: it is there to be dropped last).
     _memory: Arc<Memory>,
     state: *const AtomicU64,
     marked: u64,
+}
+impl Victim {
+    fn state(&self) -> &AtomicU64 {
+        // SAFETY: the victim's memory holds the word in place.
+        unsafe { &*self.state }
+    }
+}
+impl Drop for Victim {
+    fn drop(&mut self) {
+        // Unless it was stored, or taken back already.
+        let _ = self.state().compare_exchange(self.marked, self.marked & ADDRESS, Ordering::AcqRel, Ordering::Relaxed);
+    }
 }
 
 /// Counters, for the vitals line and the self-tests.
@@ -375,8 +387,6 @@ enum Stored {
 /// Stores a victim: copies it, compresses it, and swaps its state to STORED unless it was taken back meanwhile.
 fn store_victim(victim: Victim, scratch: &mut Scratch) -> Stored {
     let started = crate::time::now_ns();
-    // SAFETY: the victim's memory holds the word in place.
-    let state = unsafe { &*victim.state };
     let phys = victim.marked & ADDRESS;
     // A copy, as the frame may be taken back and written while it is compressed: the copy is then dropped.
     // SAFETY: a frame the page still holds (it is only freed below), in the direct map.
@@ -387,21 +397,18 @@ fn store_victim(victim: Victim, scratch: &mut Scratch) -> Stored {
     STATS.compress_ns.fetch_add(crate::time::now_ns().saturating_sub(started), Ordering::Relaxed);
     let handle = match block {
         Some(0) => 0,
+        // The store is full: dropped, the victim is as it was.
         Some(length) => match store::put(&scratch.block[..length]) {
             Some(handle) => handle,
-            None => {
-                let _ = state.compare_exchange(victim.marked, phys, Ordering::AcqRel, Ordering::Relaxed);
-                return Stored::No;
-            }
+            None => return Stored::No,
         },
         None => {
             STATS.incompressible.fetch_add(1, Ordering::Relaxed);
-            let _ = state.compare_exchange(victim.marked, phys, Ordering::AcqRel, Ordering::Relaxed);
             return Stored::No;
         }
     };
     let stored = STORED | handle << 12;
-    if state.compare_exchange(victim.marked, stored, Ordering::AcqRel, Ordering::Acquire).is_err() {
+    if victim.state().compare_exchange(victim.marked, stored, Ordering::AcqRel, Ordering::Acquire).is_err() {
         // Taken back by a touch.
         if handle != 0 {
             store::free(handle);
