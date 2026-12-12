@@ -448,6 +448,10 @@ def analyze(run):
         if bursts:
             result['settled_ms'] = stats(bursts)
         result['lines_shut'] = lines_shut(trace, start, end)
+        names = {**(samples.get('before') or {}).get('processes', {}), **(samples.get('after') or {}).get('processes', {})}
+        for line in result['lines_shut'].values():
+            line['answered_by'] = [f'{names[str(p)]["name"]} ({p})' if str(p) in names else str(p)
+                                   for p in line['answered_by']]
         launches = scenario.get('launches')
         if launches:
             result['launches'] = [launch_result(trace, l, first) for l in launches]
@@ -518,7 +522,13 @@ BUDGETS = [
     ('pointer', 'inputs', 'pointer', 'input_to_glass', 'p95', 33, 'the pointer within two refreshes of the hand'),
     ('scroll', 'inputs', 'wheel', 'input_to_glass', 'p95', 50, 'a wheel notch scrolls within 50 ms, as a key types'),
     ('launcher', 'settled_ms', None, None, 'p95', 300, 'the launcher fully open or closed within 300 ms of the key'),
+    ('idle', 'cpu', None, 'CPU busy %', None, 5,
+     'an idle desktop costs the caret and the clock, not a steady load: 5% at LongRun\'s lowest 367 MHz is about 18 MHz, '
+     'and every wake keeps the TM5800 out of its deep halt (the machine showed 13-14% after start-up)'),
 ]
+# For every scenario: no interrupt line shut longer than one refresh, or the key, stick or disk behind it waits that long.
+LINE_BUDGET_MS = (16.7, 'an interrupt line held shut longer than a refresh holds the key, stick or disk input behind it '
+                        'at least as long (the shared line 9 carries USB and ACPI on the VAIO)')
 LAUNCH_BUDGETS = {'warm': (500, 'a warm start of the Terminal within 0.5 s'),
                   'cold': (2000, 'a cold start within 2 s, which the user sees as a wait but not a hang')}
 
@@ -532,8 +542,15 @@ def budget_rows(summary):
             value = s.get('inputs', {}).get(group, {}).get('stages_ms', {}).get(metric, {}).get(p)
         elif section == 'settled_ms':
             value = s.get('settled_ms', {}).get(p)
-        name = f'{scenario}: {group + " " if group else ""}{metric or section} {p}'
+        elif section == 'cpu':
+            value = s.get('cpu_busy_percent')
+        name = f'{scenario}: {group + " " if group else ""}{metric or section}{" " + p if p else ""}'
         rows.append((name, value, limit, why))
+    shut = [(l['longest_ms'], f'{scenario}: line {n}') for scenario, s in summary['scenarios'].items()
+            for n, l in (s.get('lines_shut') or {}).items()]
+    if summary['scenarios']:
+        longest = max(shut, default=(0.0, 'any scenario: any line'))
+        rows.append((f'{longest[1]} longest shut (ms)', longest[0], LINE_BUDGET_MS[0], LINE_BUDGET_MS[1]))
     for launch in summary['scenarios'].get('apps', {}).get('launches', []):
         if launch['app'] == 'terminal' and launch['pass'] in LAUNCH_BUDGETS:
             limit, why = LAUNCH_BUDGETS[launch['pass']]
@@ -548,7 +565,7 @@ def markdown(summary):
         lines.append(f'Display {mode["width"]}x{mode["height"]} at {mode["refresh_hz"]} Hz. Glass: {summary["glass"]}.')
     lines.append(f'{summary["records"]} trace records; {summary["records_lost"]} lost.')
     lines.append('')
-    lines += ['## Budgets (draft)', '', '| metric | measured ms | budget ms | | why |', '|---|---:|---:|---|---|']
+    lines += ['## Budgets (draft)', '', '| metric | measured | budget | | why |', '|---|---:|---:|---|---|']
     for name, value, limit, why in budget_rows(summary):
         verdict = '' if value is None else ('ok' if value <= limit else 'over')
         lines.append(f'| {name} | {"" if value is None else value} | {limit} | {verdict} | {why} |')
@@ -573,7 +590,7 @@ def markdown(summary):
                                                for r in s['cpu_by_process']) + '.')
         if s.get('lines_shut'):
             lines.append('Interrupt lines shut 4 ms or more: ' + '; '.join(
-                f'line {n} {l["count"]} times, longest {l["longest_ms"]} ms (answered by process {", ".join(map(str, l["answered_by"]))})'
+                f'line {n} {l["count"]} times, longest {l["longest_ms"]} ms (answered by {", ".join(l["answered_by"])})'
                 for n, l in sorted(s['lines_shut'].items(), key=lambda kv: int(kv[0]))) + '.')
         elif 'lines_shut' in s:
             lines.append('No interrupt line shut 4 ms or more.')
