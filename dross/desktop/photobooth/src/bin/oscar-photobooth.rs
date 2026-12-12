@@ -36,6 +36,10 @@ fn files_soon() -> Deadline {
 fn ms_since(at: u64) -> u64 {
     (sys::clock() - at) / 1_000_000
 }
+/// What this program's heap holds now, in KiB, for the log.
+fn heap() -> usize {
+    dross_rt::heap_used() >> 10
+}
 
 /// The smallest mode whose middle (4:3) is at least as large as the preview: the strip's pictures are smaller still,
 /// and a larger frame is only more to read. With none that large, the largest.
@@ -96,6 +100,7 @@ fn save(files: &mut Directory, strip: &Strip, keep: bool) -> Result<String, Why>
     let name = strip_name(number);
     let bytes = strip.jpeg().ok_or_else(|| Why::Other(String::from("Encoding")))?;
     let encoded = ms_since(started);
+    let held = heap();
     write(files, &name, &bytes).map_err(why)?;
     let mut photos = 0;
     if keep {
@@ -106,8 +111,8 @@ fn save(files: &mut Directory, strip: &Strip, keep: bool) -> Result<String, Why>
         }
     }
     files.sync(files_soon()).map_err(why)?;
-    println!("photobooth: saved {name}, {} bytes ({}x{}), encoded in {encoded} ms, written in {} ms{}", bytes.len(), STRIP.0,
-             STRIP.1, ms_since(started) - encoded, if keep { format!("; and its {SHOTS} pictures, {photos} bytes") } else { String::new() });
+    println!("photobooth: saved {name}, {} bytes ({}x{}), encoded in {encoded} ms (heap {held} KiB), written in {} ms{}", bytes.len(),
+             STRIP.0, STRIP.1, ms_since(started) - encoded, if keep { format!("; and its {SHOTS} pictures, {photos} bytes") } else { String::new() });
     Ok(name)
 }
 
@@ -120,8 +125,8 @@ fn read_back(files: &mut Directory, name: &str) -> Option<Picture> {
     let size = jpeg_size(&bytes);
     let picture = oscar_image::decode(&bytes, THUMBNAIL.0, THUMBNAIL.1);
     match (&picture, size) {
-        (Some(shown), Some((width, height))) => println!("photobooth: read back {name}: {} bytes, {width}x{height}, shown at {}x{} in {} ms",
-                                                         bytes.len(), shown.width(), shown.height(), ms_since(started)),
+        (Some(shown), Some((width, height))) => println!("photobooth: read back {name}: {} bytes, {width}x{height}, shown at {}x{} in {} ms (heap {} KiB)",
+                                                         bytes.len(), shown.width(), shown.height(), ms_since(started), heap()),
         _ => println!("photobooth: read back {name}: {} bytes, which don't decode", bytes.len()),
     }
     picture
@@ -192,7 +197,8 @@ fn run(b: &Bootstrap) -> Result<(), BackendError> {
                         if strip.capture(index, frame, effect) {
                             taken += 1;
                             flash_until = sys::clock() + FLASH_NS;
-                            println!("photobooth: picture {} of {SHOTS} taken at {} ms, frame {}", index + 1, ms_since(began), info.sequence);
+                            println!("photobooth: picture {} of {SHOTS} taken at {} ms, frame {} (heap {} KiB)", index + 1, ms_since(began),
+                                     info.sequence, heap());
                         }
                     }
                     if let Some(mut pixels) = frame.and_then(|frame| preview(&frame, PREVIEW.0, PREVIEW.1, effect)) {
@@ -208,7 +214,7 @@ fn run(b: &Bootstrap) -> Result<(), BackendError> {
                             booth.show_preview(&mut ui, picture);
                             if shown == 0 {
                                 booth.camera(&mut ui, Shown::Streaming);
-                                println!("photobooth: first frame shown after {} ms", ms_since(started));
+                                println!("photobooth: first frame shown after {} ms (heap {} KiB)", ms_since(started), heap());
                             }
                             shown += 1;
                         }
