@@ -2,13 +2,17 @@
  * DrossRestart: a Windows XP kernel driver for the VAIO PCG-C1MSX that restarts the machine through the chipset's
  * watchdog at the very end of XP's shutdown, in place of XP's own restart.
  *
- * Every restart XP made itself stopped in the BIOS at "0211: Keyboard error, press <F1> to resume" (three of three,
+ * Every restart XP made itself stopped in the BIOS at "0211: Keyboard error, press <F1> to resume" (four of four,
  * 2026-12-12), which leaves a run nobody attends waiting for a hand at the keyboard. Restarts by Dross and by the ALi
- * M7101's watchdog never did. So vaio/xp.py `boot` loads this driver (a service started on demand, never at boot)
- * just before it asks XP to restart. XP then shuts down as always, with its disks flushed and file systems closed;
- * at the last-chance shutdown notification, after all that, this arms the watchdog for a few seconds and waits for
- * it to reset the machine. If the watchdog hasn't acted within 30 seconds, it is stopped again and XP's own restart
- * goes ahead.
+ * M7101's watchdog never did, but a watchdog restart from XP's shutdown did too (this driver's first version): what
+ * the BIOS trips on is the state XP's keyboard driver leaves the keyboard and the stick in. So vaio/xp.py `boot`
+ * loads this driver (a service started on demand, never at boot) just before it asks XP to restart. XP then shuts
+ * down as always, with its disks flushed and file systems closed; at the last-chance shutdown notification, after
+ * all that, this takes the keyboard controller with interrupts off, stops the stick's reports, resets the keyboard
+ * as the BIOS does at power-on, lights the three lock lights for a camera to see, arms the watchdog for a few
+ * seconds and waits for it to reset the machine. The lights say how far it got: Caps Lock that this ran, Num Lock
+ * that the keyboard's reset passed (0xaa), Scroll Lock that the stick acknowledged its stop. If the watchdog hasn't
+ * acted within 30 seconds, it is stopped again and XP's own restart goes ahead.
  *
  * The driver does the same at any shutdown while it is loaded, a power-off too: only `boot` loads it, seconds
  * before the restart it asks for. Unloading it (`sc stop DrossRestart`) withdraws the notification.
@@ -38,21 +42,126 @@ static ULONG pmu_read(ULONG offset) {
     return value;
 }
 
-static void pmu_write(ULONG offset, ULONG value) {
-    HalSetBusDataByOffset(PCIConfiguration, 0, pmu_slot, &value, offset, sizeof value);
+/* With interrupts off at the end of shutdown, the ports themselves: no HAL lock or IRQL change in between. */
+static inline UCHAR inb(USHORT port) {
+    UCHAR value;
+    __asm__ volatile("inb %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static inline void outb(USHORT port, UCHAR value) {
+    __asm__ volatile("outb %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static inline ULONG inl(USHORT port) {
+    ULONG value;
+    __asm__ volatile("inl %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static inline void outl(USHORT port, ULONG value) {
+    __asm__ volatile("outl %0, %1" : : "a"(value), "Nd"(port));
+}
+
+/* Configuration mechanism 1's address of the PMU's register OFFSET (bus 0). */
+static ULONG pmu_address(ULONG offset) {
+    PCI_SLOT_NUMBER slot;
+    slot.u.AsULONG = pmu_slot;
+    return 0x80000000u | slot.u.bits.DeviceNumber << 11 | slot.u.bits.FunctionNumber << 8 | (offset & 0xfc);
+}
+
+#define KBC_DATA 0x60
+#define KBC_STATUS 0x64
+#define OUTPUT_FULL 1
+#define INPUT_FULL 2
+#define ACK 0xfa
+
+static int kbc_writable(void) {
+    for (ULONG i = 0; i < 20000; i++) { /* 200 ms */
+        if (!(inb(KBC_STATUS) & INPUT_FULL))
+            return 1;
+        KeStallExecutionProcessor(10);
+    }
+    return 0;
+}
+
+static int kbc_read(UCHAR *byte, ULONG ms) {
+    for (ULONG i = 0; i < ms * 100; i++) {
+        if (inb(KBC_STATUS) & OUTPUT_FULL) {
+            *byte = inb(KBC_DATA);
+            return 1;
+        }
+        KeStallExecutionProcessor(10);
+    }
+    return 0;
+}
+
+/* Reads and drops whatever is waiting, until 20 ms pass with nothing. */
+static void kbc_drain(void) {
+    UCHAR byte;
+    for (ULONG i = 0; i < 64 && kbc_read(&byte, 20); i++) {
+    }
+}
+
+/* Sends BYTE to the keyboard, or with STICK to the stick (the controller's 0xd4 first), and waits for its
+ * acknowledgement past any report bytes still arriving. */
+static int send(int stick, UCHAR byte) {
+    if (stick) {
+        if (!kbc_writable())
+            return 0;
+        outb(KBC_STATUS, 0xd4);
+    }
+    if (!kbc_writable())
+        return 0;
+    outb(KBC_DATA, byte);
+    UCHAR answer;
+    for (ULONG i = 0; i < 16; i++) {
+        if (!kbc_read(&answer, 100))
+            return 0;
+        if (answer == ACK)
+            return 1;
+        if (answer == 0xfe || answer == 0xfc)
+            return 0;
+    }
+    return 0;
+}
+
+/* The keyboard and stick as the BIOS finds them at power-on, as far as a command can put them there. Returns the
+ * lock lights that report it (Caps: ran; Num: the keyboard's self-test passed; Scroll: the stick stopped). */
+static UCHAR quiet_keyboard_and_stick(void) {
+    UCHAR lights = 4;
+    kbc_drain();
+    if (send(1, 0xf5))
+        lights |= 1;
+    kbc_drain();
+    UCHAR passed = 0;
+    if (send(0, 0xff) && kbc_read(&passed, 1000) && passed == 0xaa)
+        lights |= 2;
+    kbc_drain();
+    if (send(0, 0xed))
+        send(0, lights);
+    return lights;
 }
 
 static NTSTATUS NTAPI last_chance(PDEVICE_OBJECT object, PIRP irp) {
     (void)object;
-    ULONG before = pmu_read(WATCHDOG);
+    __asm__ volatile("cli");
+    UCHAR lights = quiet_keyboard_and_stick();
+    for (ULONG ms = 0; ms < 1500; ms++) /* the lights, long enough for a camera at 2 frames a second */
+        KeStallExecutionProcessor(1000);
+    outl(0xcf8, pmu_address(WATCHDOG));
+    ULONG before = inl(0xcfc);
     ULONG armed = (before & ~(COUNT_AND_UNIT | RESET_ENABLE)) | RESET_ENABLE | SECONDS | DELAY_SECONDS;
-    DbgPrint("DrossRestart: watchdog 0x%08lx -> 0x%08lx; restarting through it\n", before, armed);
-    pmu_write(WATCHDOG, armed);
+    outl(0xcf8, pmu_address(WATCHDOG));
+    outl(0xcfc, armed);
     for (ULONG ms = 0; ms < WAIT_SECONDS * 1000; ms++)
         KeStallExecutionProcessor(1000);
     /* Still here: the watchdog didn't reset the machine. Stop it, and let XP restart the machine itself. */
-    pmu_write(WATCHDOG, armed & ~(COUNT_AND_UNIT | RESET_ENABLE));
-    DbgPrint("DrossRestart: the watchdog didn't act in %u s; XP restarts the machine\n", WAIT_SECONDS);
+    outl(0xcf8, pmu_address(WATCHDOG));
+    outl(0xcfc, armed & ~(COUNT_AND_UNIT | RESET_ENABLE));
+    __asm__ volatile("sti");
+    DbgPrint("DrossRestart: lights %u; the watchdog didn't act in %u s; XP restarts the machine\n", lights,
+             WAIT_SECONDS);
     irp->IoStatus.Status = STATUS_SUCCESS;
     irp->IoStatus.Information = 0;
     IoCompleteRequest(irp, IO_NO_INCREMENT);
