@@ -21,6 +21,19 @@ cd dross
 Mac. It boots the kernel with a Pentium CPU model and 240 MB and exits 0 when init reports that every check
 passed: the kernel's own audits (`audit-test`) and the native self-tests (`user/selftest`).
 
+A bundle of other programs, with an `init.conf` to start them, for a driver's test:
+
+```sh
+./i586/build.sh bundle NAME path/to/init.conf PACKAGE[=BINARY]... [MODULE=path/to/file]...
+```
+
+From a machine with no KVM, `run-remote.sh` copies a build to a directory of the caller's own on one that has it,
+boots it there and brings the log back:
+
+```sh
+./i586/run-remote.sh HOST DIR selftest target/i586/selftest.serial.log [extra QEMU arguments]
+```
+
 ## What the kernel requires
 
 A 586 with an FPU, a time stamp counter, 4 MiB pages and CMPXCHG8B (`cpu::Features::require`); two 8259
