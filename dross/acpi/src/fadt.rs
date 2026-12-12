@@ -6,6 +6,10 @@ use crate::{u8_at, u16_at, u32_at, u64_at, Error, Gas, Sdt};
 pub struct Fadt {
     pub dsdt: u64,
     pub sci_irq: u16,
+    /// The port a system writes `acpi_enable` to, to take power management from the firmware: 0 where the machine
+    /// is always in ACPI mode.
+    pub smi_command: u32,
+    pub acpi_enable: u8,
     pub pm1a_event: u32,
     pub pm1a_control: u32,
     pub pm1b_control: u32,
@@ -32,6 +36,8 @@ impl Fadt {
         Ok(Fadt {
             dsdt: if x_dsdt != 0 { x_dsdt } else { u32_at(b, 40)? as u64 },
             sci_irq: u16_at(b, 46)?,
+            smi_command: u32_at(b, 48)?,
+            acpi_enable: u8_at(b, 52)?,
             pm1a_event: u32_at(b, 56)?,
             pm1a_control: u32_at(b, 64)?,
             pm1b_control: u32_at(b, 68)?,

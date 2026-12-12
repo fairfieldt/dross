@@ -1,6 +1,6 @@
 #!/bin/sh
 # Boots a 32-bit x86 kernel and bundle (i586/build.sh) in QEMU shaped like the Sony VAIO PCG-C1MSX as far as QEMU
-# goes: one CPU without SSE, 240 MB, two 8259s and the 8254 doing the work (no APIC or HPET in use), PIIX IDE.
+# goes: one CPU without SSE, 112 MB (what ours shows: 128 MB less the 16 MB the CPU keeps), two 8259s and the 8254 doing the work (no APIC or HPET in use), PIIX IDE.
 # The kernel's log (COM1) goes to LOG; QEMU exits through the debug exit port: 0 when the run reports success.
 #   run-qemu.sh KERNEL BUNDLE [LOG] [extra QEMU arguments]
 # KVM only (never TCG on the Mac): run it on an x86_64 Linux machine. ACCEL=tcg is for checking, on such a machine,
@@ -17,7 +17,7 @@ if [ "$accel" = kvm ] && [ ! -w /dev/kvm ]; then
 fi
 : > "$log"
 status=0
-timeout "${TIMEOUT:-120}" qemu-system-i386 -machine "pc,accel=$accel" -cpu "${CPU:-pentium}" -m "${MEM:-240}" \
+timeout "${TIMEOUT:-120}" qemu-system-i386 -machine "pc,accel=$accel" -cpu "${CPU:-pentium}" -m "${MEM:-112}" \
     -display none -serial "file:$log" -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -kernel "$kernel" -initrd "$bundle" "$@" || status=$?
 # The debug exit port gives (value << 1) | 1: 33 for the kernel's "ok" (0x10), 35 for a failure (0x11).

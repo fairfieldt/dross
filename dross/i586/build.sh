@@ -1,7 +1,9 @@
 #!/bin/sh
 # Builds the 32-bit x86 kernel (a Multiboot image) and a boot bundle of native programs for it:
-#   target/i586/dross          the kernel, for GRUB's `multiboot` or QEMU's -kernel
+#   target/i586/NAME.kernel    the kernel, for GRUB's `multiboot` or QEMU's -kernel
 #   target/i586/NAME.bundle    its one module (rv64/pack.py's format), for `module` or -initrd
+#   target/i586/dross          the kernel of whichever bundle was built last
+# A bundle goes with its own kernel: the self-tests' has audits a plain bundle's kernel is built without.
 # usage: build.sh [selftest]
 #        build.sh bundle NAME INIT_CONF [PACKAGE[=BINARY] | MODULE=FILE]...
 #   selftest  init and the native self-tests, on a kernel with its own audits (the default)
@@ -65,6 +67,7 @@ case "$mode" in
 esac
 # shellcheck disable=SC2086
 cargo build --release --target "i586/$kernel_target.json" $std -p dross ${kernel_features:+--features "$kernel_features"}
-cp "target/$kernel_target/release/dross" "$out/dross"
+cp "target/$kernel_target/release/dross" "$out/$bundle.kernel"
+cp "$out/$bundle.kernel" "$out/dross"
 python3 rv64/pack.py "$out/$bundle.bundle" "$@"
-echo "$out/dross $out/$bundle.bundle"
+echo "$out/$bundle.kernel $out/$bundle.bundle"

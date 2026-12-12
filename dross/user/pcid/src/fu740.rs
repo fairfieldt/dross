@@ -344,18 +344,23 @@ impl crate::function::ConfigSpace for MsiConfig {
     }
 }
 
-/// Configuration as a process on a FDT board reaches it: the FU740's DesignWare host (with its MSI receiver), or QEMU
-/// virt's ECAM, which has no MSI receiver and whose BARs nothing has placed.
+/// Configuration as pcid's board variant reaches it: the FU740's DesignWare host (with its MSI receiver), QEMU virt's
+/// ECAM, which has no MSI receiver and whose BARs nothing has placed, or a PC's configuration ports, whose BIOS has
+/// placed everything and whose interrupts are wired lines.
 pub enum Bus {
     Fu740(MsiConfig),
     Ecam(crate::function::Ecam),
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Pc(crate::pc::Host),
 }
 impl Bus {
-    /// The bootstrap's host: `platform fu740-pcie` or `pci-ecam`, as the kernel describes it.
+    /// The bootstrap's host: `platform fu740-pcie`, `pci-ecam` or `pc`, as the kernel describes it.
     pub fn claim(boot: &Bootstrap) -> Result<Self, &'static str> {
         match boot.value("platform") {
             Some("pci-ecam") => Ok(Self::Ecam(crate::function::claim_ecam(boot).ok_or("no ECAM")?)),
             Some("fu740-pcie") => Ok(Self::Fu740(MsiConfig::claim(boot))),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Some("pc") => Ok(Self::Pc(crate::pc::Host::claim(boot)?)),
             _ => Err("no PCIe host"),
         }
     }
@@ -365,29 +370,62 @@ impl Bus {
             Self::Fu740(config) => Self::Fu740(MsiConfig { broker: config.broker.clone(), boot: Bootstrap {
                 handles: config.boot.handles.clone(), values: config.boot.values.clone() }, vector: None }),
             Self::Ecam(ecam) => Self::Ecam(*ecam),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Self::Pc(host) => Self::Pc(*host),
         }
     }
 }
+/// Each host's own answer to one `ConfigSpace` method.
+macro_rules! each_host {
+    ($self:ident, $host:ident => $call:expr) => {
+        match $self {
+            Self::Fu740($host) => $call,
+            Self::Ecam($host) => $call,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Self::Pc($host) => $call,
+        }
+    };
+}
 impl crate::function::ConfigSpace for Bus {
     fn read32(&mut self, bdf: u16, at: u16) -> u32 {
-        match self { Self::Fu740(c) => c.read32(bdf, at & !3), Self::Ecam(c) => c.read32(bdf, at) }
+        // The FU740's aperture reads whole registers.
+        let at = if matches!(self, Self::Fu740(_)) { at & !3 } else { at };
+        each_host!(self, c => c.read32(bdf, at))
     }
     fn write32(&mut self, bdf: u16, at: u16, value: u32) {
-        match self { Self::Fu740(c) => c.write32(bdf, at, value), Self::Ecam(c) => c.write32(bdf, at, value) }
+        each_host!(self, c => c.write32(bdf, at, value))
     }
     fn write16(&mut self, bdf: u16, at: u16, value: u16) {
-        match self { Self::Fu740(c) => c.write16(bdf, at, value), Self::Ecam(c) => c.write16(bdf, at, value) }
+        each_host!(self, c => c.write16(bdf, at, value))
     }
     fn write8(&mut self, bdf: u16, at: u16, value: u8) {
-        match self { Self::Fu740(c) => c.write8(bdf, at, value), Self::Ecam(c) => c.write8(bdf, at, value) }
+        each_host!(self, c => c.write8(bdf, at, value))
     }
     fn allocate_msi(&mut self, notification: Handle, bits: u64) -> sys::Result<(u64, u16)> {
-        match self { Self::Fu740(c) => c.allocate_msi(notification, bits), Self::Ecam(_) => Err(dross_rt::Error::NotFound) }
+        each_host!(self, c => c.allocate_msi(notification, bits))
     }
     fn release_msi(&mut self) -> sys::Result<()> {
-        match self { Self::Fu740(c) => c.release_msi(), Self::Ecam(_) => Ok(()) }
+        each_host!(self, c => c.release_msi())
     }
     fn unassigned(&self) -> bool {
-        matches!(self, Self::Ecam(_))
+        each_host!(self, c => c.unassigned())
+    }
+    fn wired(&self) -> bool {
+        each_host!(self, c => c.wired())
+    }
+    fn bind_line(&mut self, bdf: u16, notification: Handle, bits: u64) -> sys::Result<Handle> {
+        each_host!(self, c => c.bind_line(bdf, notification, bits))
+    }
+    fn stopped(&mut self, bdf: u16, command: u32) -> u32 {
+        each_host!(self, c => c.stopped(bdf, command))
+    }
+    fn driver_bits(&self) -> u32 {
+        each_host!(self, c => c.driver_bits())
+    }
+    fn io_space(&self) -> Option<Handle> {
+        each_host!(self, c => c.io_space())
+    }
+    fn sizes_decoding(&self) -> bool {
+        each_host!(self, c => c.sizes_decoding())
     }
 }

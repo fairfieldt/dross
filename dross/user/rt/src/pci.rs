@@ -35,6 +35,10 @@ pub mod op {
     /// Same request fields as MSI. Prefer MSI-X for indexed requests even at index 0.
     pub const MSI_VECTOR: u32 = 13;
     pub const QUARANTINED: u64 = 0x5155_4152 << 32;
+    /// MSI's and MSI_VECTOR's reply value where a function's interrupt is a wired line and not a message (a PC
+    /// with no APIC): the handle is the line's binding, which other functions on the line have too, and the
+    /// driver answers each interrupt (`IrqEvent::ack`) once its device is quiet. Only index 0.
+    pub const WIRED: u64 = 1;
 }
 
 /// A pcid receipt for all functions owned by one connection.
@@ -323,6 +327,21 @@ impl Device {
         hs.first().copied().ok_or(Error::InvalidArgs)
     }
 
+    /// I/O BAR `n`'s ports, enabled for this process (a PC's pcid; other brokers have no I/O space to give).
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    pub fn io_bar(&self, n: usize) -> sys::Result<crate::port::Ports> {
+        let bar = self.info.bars.get(n).copied().ok_or(Error::InvalidArgs)?;
+        if bar.flags & Bar::IO == 0 || bar.size == 0 || bar.phys + bar.size > 0x10000 {
+            return Err(Error::InvalidArgs);
+        }
+        let (_, hs) = self.pci.call(Request { op: op::MAP_BAR, bdf: self.info.bdf as u32, a: n as u64, ..Default::default() }, &[])?;
+        let grant = *hs.first().ok_or(Error::InvalidArgs)?;
+        let ports = crate::port::Ports::claim(grant, bar.phys as u16, bar.size as u16);
+        // The ports stay this process's; the grant has done its work.
+        let _ = sys::close(grant);
+        ports
+    }
+
     pub fn map_bar(&self, n: usize) -> sys::Result<Mmio> {
         let bar = self.info.bars.get(n).copied().ok_or(Error::InvalidArgs)?;
         let (_, hs) = self.pci.call(Request { op: op::MAP_BAR, bdf: self.info.bdf as u32, a: n as u64, ..Default::default() }, &[])?;
@@ -339,7 +358,9 @@ impl Device {
     }
 
     /// Programs the device's MSI (or MSI-X vector 0) to signal `bits` on `notification` (which stays the
-    /// driver's).
+    /// driver's). Where interrupts are wired lines (`op::WIRED`) this is the function's line, which it may share:
+    /// the driver must tolerate interrupts that aren't its device's, and answer every one (`IrqEvent::wait` does,
+    /// and `IrqEvent::ack` for a driver with a wait of its own).
     pub fn enable_msi(&self, notification: Handle, bits: u64) -> sys::Result<IrqEvent> {
         self.request_irq(op::MSI, notification, bits, 0)
     }
@@ -353,12 +374,12 @@ impl Device {
 
     fn request_irq(&self, op: u32, notification: Handle, bits: u64, index: u32) -> sys::Result<IrqEvent> {
         let n = sys::dup(notification, dross_abi::rights::ALL)?;
-        let (_, hs) = self.pci.call(Request { op, bdf: self.info.bdf as u32, a: bits, b: u64::MAX, c: index as u64 }, &[n])?;
+        let (r, hs) = self.pci.call(Request { op, bdf: self.info.bdf as u32, a: bits, b: u64::MAX, c: index as u64 }, &[n])?;
         let [irq] = hs.as_slice() else {
             for handle in hs { let _ = sys::close(handle); }
             return Err(Error::InvalidArgs);
         };
-        Ok(IrqEvent { notification, bits, irq: *irq, wired: false })
+        Ok(IrqEvent { notification, bits, irq: *irq, wired: Pci::value(&r) == op::WIRED })
     }
 
     /// Turns MSI and MSI-X off. pcid keeps its routes and returns Busy if it cannot confirm disable.
@@ -692,13 +713,26 @@ impl IrqEvent {
         Ok(Self {irq:sys::irq_bind(resource,source,notification,bits,cpu)?,notification,bits,wired:true})
     }
 
+    /// Whether this is a wired line, which stays masked from each interrupt until its owners have answered.
+    pub fn is_wired(&self) -> bool {
+        self.wired
+    }
+
+    /// Answers a wired line's interrupt: the driver has quieted its device, or found the interrupt wasn't its
+    /// device's (a shared line). Nothing to do for a message-signalled interrupt. `wait` does this itself; a
+    /// driver that waits on its notification some other way calls this before each wait.
+    pub fn ack(&self) -> sys::Result<()> {
+        if self.wired {
+            sys::irq_ack(self.irq)?;
+        }
+        Ok(())
+    }
+
     /// Waits for this interrupt (other bits that arrive meanwhile are returned too).
     pub fn wait(&self, deadline: u64) -> sys::Result<u64> {
         // The driver drains events and clears device pending state before
         // waiting. Complete the masked PLIC claim only after that deassertion.
-        if self.wired {
-            sys::irq_ack(self.irq)?;
-        }
+        self.ack()?;
         sys::notify_wait(self.notification, deadline)
     }
 }

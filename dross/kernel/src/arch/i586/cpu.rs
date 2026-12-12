@@ -8,7 +8,7 @@
 use core::arch::asm;
 use core::arch::x86::__cpuid_count;
 use core::fmt;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 pub const MAX_CPUS: usize = 1;
 
@@ -30,22 +30,181 @@ pub fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
     (r.eax, r.ebx, r.ecx, r.edx)
 }
 
-pub fn rdmsr(msr: u32) -> u64 {
-    let (lo, hi): (u32, u32);
-    // SAFETY: callers name MSRs the CPU has (`Features::msr`, and the vendor's own leaves say which).
-    unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack)) };
-    (hi as u64) << 32 | lo as u64
+/// A kernel instruction that may fault, while it is being tried: its address, and where to go on from if it does.
+/// Zeros otherwise. The address is checked, so a fault anywhere else stays fatal.
+static TRYING: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// For the exception handler: where to resume if the instruction at `eip` is the one being tried.
+pub fn recover(eip: u32) -> Option<u32> {
+    let tried = TRYING[0].load(Ordering::Relaxed);
+    (tried != 0 && tried == eip).then(|| {
+        TRYING[0].store(0, Ordering::Relaxed);
+        TRYING[1].load(Ordering::Relaxed)
+    })
 }
 
+/// Reads a model-specific register the CPU may not have: `None` if it refuses (a general protection fault, or an
+/// invalid opcode from a CPU with none at all).
+pub fn try_rdmsr(msr: u32) -> Option<u64> {
+    let (lo, hi, ok): (u32, u32, u32);
+    // SAFETY: reading a register changes nothing; a fault at 2 resumes at 3 (`recover`), once the IDT is loaded.
+    unsafe {
+        asm!(
+            "movl $2f, {trying}",
+            "movl $3f, {trying}+4",
+            "2: rdmsr",
+            "movl $1, {ok}",
+            "jmp 4f",
+            "3: xorl {ok}, {ok}",
+            "4: movl $0, {trying}",
+            trying = sym TRYING,
+            ok = out(reg) ok,
+            in("ecx") msr,
+            out("eax") lo,
+            out("edx") hi,
+            options(att_syntax, nostack),
+        );
+    }
+    (ok != 0).then_some((hi as u64) << 32 | lo as u64)
+}
+
+/// Writes a model-specific register the CPU may not have, or may not take this value for: false if it refuses.
 /// # Safety
-/// The MSR must exist and the value must be valid for it.
-pub unsafe fn wrmsr(msr: u32, v: u64) {
-    unsafe { asm!("wrmsr", in("ecx") msr, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nostack)) };
+/// The value must be one the register, if it exists, is safe to hold.
+pub unsafe fn try_wrmsr(msr: u32, value: u64) -> bool {
+    let ok: u32;
+    // SAFETY: the caller's, for the write; a fault at 2 resumes at 3 (`recover`), once the IDT is loaded.
+    unsafe {
+        asm!(
+            "movl $2f, {trying}",
+            "movl $3f, {trying}+4",
+            "2: wrmsr",
+            "movl $1, {ok}",
+            "jmp 4f",
+            "3: xorl {ok}, {ok}",
+            "4: movl $0, {trying}",
+            trying = sym TRYING,
+            ok = out(reg) ok,
+            in("ecx") msr,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
+            options(att_syntax, nostack),
+        );
+    }
+    ok != 0
+}
+
+/// Whether CMPXCHG8B runs and does what it should, whatever CPUID says of it.
+pub fn works_cmpxchg8b() -> bool {
+    let mut value = 0u64;
+    let ok: u32;
+    // SAFETY: an exchange on this function's own variable; a fault at 2 resumes at 3 (`recover`), once the IDT is
+    // loaded.
+    unsafe {
+        asm!(
+            "movl $2f, {trying}",
+            "movl $3f, {trying}+4",
+            "2: lock cmpxchg8b ({value})",
+            "movl $1, {ok}",
+            "jmp 4f",
+            "3: xorl {ok}, {ok}",
+            "4: movl $0, {trying}",
+            trying = sym TRYING,
+            value = in(reg) &raw mut value,
+            ok = out(reg) ok,
+            inout("eax") 0u32 => _,
+            inout("edx") 0u32 => _,
+            in("ebx") 0x1234_5678u32,
+            in("ecx") 0x9abc_def0u32,
+            options(att_syntax, nostack),
+        );
+    }
+    ok != 0 && value == 0x9abc_def0_1234_5678
+}
+
+/// Transmeta's register of the feature flags CPUID leaf 1 shows in EDX: a clear bit hides a flag the CPU has.
+const TRANSMETA_FLAG_MASK: u32 = 0x8086_0004;
+/// The flags a Transmeta CPU has with none hidden, once `unhide_features` has read them; 0 before, and elsewhere.
+static UNHIDDEN: AtomicU32 = AtomicU32::new(0);
+
+/// A Transmeta CPU's BIOS can hide feature flags from CPUID, for systems that mistook them on a vendor they didn't
+/// know (CMPXCHG8B's, for one, which this kernel needs). Reads the flags once with nothing hidden and puts the
+/// BIOS's mask back, so programs go on seeing what the BIOS chose, as Linux does it (arch/x86/kernel/cpu/
+/// transmeta.c, `init_transmeta`). Returns the flags that were hidden. Needs the IDT: the register is tried.
+pub fn unhide_features() -> u32 {
+    let (.., shown) = cpuid(1, 0);
+    if !Features::detect().transmeta() {
+        return 0;
+    }
+    let Some(mask) = try_rdmsr(TRANSMETA_FLAG_MASK) else { return 0 };
+    // SAFETY: every flag shown is the register's most permissive value, and the BIOS's own goes back.
+    let all = unsafe {
+        if !try_wrmsr(TRANSMETA_FLAG_MASK, u64::MAX) {
+            return 0;
+        }
+        let (.., all) = cpuid(1, 0);
+        try_wrmsr(TRANSMETA_FLAG_MASK, mask);
+        all
+    };
+    UNHIDDEN.store(all, Ordering::Relaxed);
+    all & !shown
 }
 
 pub fn rdtsc() -> u64 {
     // SAFETY: `Features::require` refuses a CPU without the counter.
     unsafe { core::arch::x86::_rdtsc() }
+}
+
+/// Makes the CPU reset itself: an exception with no interrupt table to deliver it becomes a double fault, which
+/// can't be delivered either, and the CPU shuts down, which a PC's chipset answers with a reset.
+/// # Safety
+/// Ends everything, if the machine is built as PCs are; returns if not.
+pub unsafe fn fault_without_handlers() {
+    let empty = [0u16; 3];
+    // SAFETY: the caller's.
+    unsafe { asm!("lidt [{0}]", "int3", in(reg) &raw const empty, options(nostack)) };
+}
+
+/// The tried instructions resume where they should, and report what happened.
+#[cfg(feature = "audit-test")]
+pub fn audit_test() {
+    /// Runs one instruction that must fault: true if it did, and the fault resumed after it.
+    macro_rules! faults {
+        ($instruction:literal) => {{
+            let ok: u32;
+            // SAFETY: the instruction changes nothing when it faults, as it must; a fault at 2 resumes at 3.
+            unsafe {
+                asm!(
+                    "movl $2f, {trying}",
+                    "movl $3f, {trying}+4",
+                    "movl $0xfff8, %eax",
+                    concat!("2: ", $instruction),
+                    "movl $1, {ok}",
+                    "jmp 4f",
+                    "3: xorl {ok}, {ok}",
+                    "4: movl $0, {trying}",
+                    trying = sym TRYING,
+                    ok = out(reg) ok,
+                    out("eax") _,
+                    options(att_syntax, nostack),
+                );
+            }
+            ok == 0
+        }};
+    }
+    assert!(faults!("ud2"), "an undefined instruction ran");
+    // A selector far past the end of the descriptor table: a general protection fault, and GS as it was.
+    assert!(faults!("movw %ax, %gs"), "a segment register took a selector outside the table");
+    assert!(TRYING[0].load(Ordering::Relaxed) == 0, "a tried instruction was left armed");
+    // The counter's own register, which every CPU with the counter has. (Its value isn't checked: QEMU's own CPU
+    // reads it as 0, and reads a register no CPU has as 0 too, where a real CPU and KVM fault.)
+    let counter = try_rdmsr(0x10).expect("the time stamp counter's register");
+    assert!(works_cmpxchg8b(), "CMPXCHG8B didn't exchange");
+    crate::println!(
+        "cpu: tried instructions recover; the counter's register reads {counter:#x} at {:#x}, one no CPU has {:x?}",
+        rdtsc(),
+        try_rdmsr(0x7fff_fff0)
+    );
 }
 
 pub fn halt_forever() -> ! {
@@ -71,13 +230,6 @@ pub unsafe fn inb(port: u16) -> u8 {
 /// As `outb`.
 pub unsafe fn outl(port: u16, value: u32) {
     unsafe { asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags)) };
-}
-/// # Safety
-/// As `inb`.
-pub unsafe fn inl(port: u16) -> u32 {
-    let value: u32;
-    unsafe { asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack, preserves_flags)) };
-    value
 }
 /// # Safety
 /// As `outb`.
@@ -124,6 +276,7 @@ impl Features {
         vendor[4..8].copy_from_slice(&d.to_le_bytes());
         vendor[8..12].copy_from_slice(&c.to_le_bytes());
         let (a1, _, c1, d1) = if max >= 1 { cpuid(1, 0) } else { (0, 0, 0, 0) };
+        let d1 = d1 | UNHIDDEN.load(Ordering::Relaxed);
         let family = (a1 >> 8 & 0xf) + if a1 >> 8 & 0xf == 0xf { a1 >> 20 & 0xff } else { 0 };
         let model = (a1 >> 4 & 0xf) | if family >= 6 { (a1 >> 16 & 0xf) << 4 } else { 0 };
         let (transmeta_max, ..) = cpuid(0x8086_0000, 0);
@@ -153,13 +306,27 @@ impl Features {
         }
     }
 
-    /// What the kernel can't run without: Pentium features, all present on a Crusoe TM5800. Atomics here are
-    /// CMPXCHG8B, the direct map is 4 MiB pages, and time is the time stamp counter.
+    /// What the kernel can't run without: Pentium features, all present on a Crusoe TM5800. The direct map is
+    /// 4 MiB pages and time is the time stamp counter. Atomics are CMPXCHG8B: refused here where CPUID says the
+    /// CPU has none, except on a vendor whose BIOS may hide the flag, where `require_atomics` settles it once the
+    /// IDT is there to try the instruction with.
     pub fn require(&self) {
         assert!(self.fpu, "the kernel needs an x87 FPU");
         assert!(self.tsc, "the kernel needs the time stamp counter");
-        assert!(self.cx8, "the kernel needs CMPXCHG8B");
         assert!(self.pse, "the kernel needs 4 MiB pages");
+        assert!(self.cx8 || self.transmeta(), "the kernel needs CMPXCHG8B");
+    }
+
+    fn transmeta(&self) -> bool {
+        matches!(self.brand(), "GenuineTMx86" | "TransmetaCPU")
+    }
+
+    /// CMPXCHG8B, by its flag or, where a BIOS hides the flag and won't show it, by running it.
+    pub fn require_atomics(&self) {
+        if !self.cx8 {
+            assert!(works_cmpxchg8b(), "the kernel needs CMPXCHG8B");
+            crate::println!("cpu: CMPXCHG8B works, though CPUID doesn't say so");
+        }
     }
 
     pub fn brand(&self) -> &str {
@@ -170,6 +337,7 @@ impl Features {
 impl fmt::Display for Features {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         for (on, name) in [
+            (self.cx8, "cx8"),
             (self.pse, "pse"),
             (self.msr, "msr"),
             (self.apic, "apic"),

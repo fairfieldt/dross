@@ -1,10 +1,11 @@
-//! pcid on a device-tree board (riscv64): the FU740's DesignWare host on the Unmatched, or QEMU virt's ECAM. The kernel
-//! describes the host to init (`platform fu740-pcie` or `pci-ecam`, the config grants, the memory windows, the MSI
-//! receiver's PLIC source and physical DMA), and init hands that here. Each client opens functions as on x86, with the
-//! same protocol, and gets their configuration (filtered as pcid filters it), every memory BAR and an MSI-X vector routed
-//! through the host's receiver. These boards have no IOMMU: there are no domains, and drivers use physical DMA, which
-//! init grants them itself. When a client goes, or init releases a run that ended, its functions stop mastering the bus
-//! and their vectors are freed before another run can open them.
+//! pcid on a host with no IOMMU: the FU740's DesignWare host on the Unmatched, QEMU virt's ECAM, or a PC that has only
+//! configuration ports and wired interrupt lines (pc.rs). The kernel describes the host to init (`platform fu740-pcie`,
+//! `pci-ecam` or `pc`, the config grants, the memory windows, the MSI receiver's PLIC source and physical DMA), and init
+//! hands that here. Each client opens functions as on x86_64, with the same protocol, and gets their configuration
+//! (filtered as pcid filters it), every memory BAR, on a PC every I/O BAR, and an interrupt: an MSI-X vector routed
+//! through the host's receiver, or on a PC the wired line the function's pin is on. There are no domains, and drivers
+//! use physical DMA, which init grants them itself. When a client goes, or init releases a run that ended, its functions
+//! stop mastering the bus and their interrupts are turned off before another run can open them.
 use alloc::{format, string::String, vec::Vec};
 use dross_abi::Error;
 use dross_rt::bootstrap::Bootstrap;
@@ -59,7 +60,23 @@ fn enumerate(bus: &mut Bus, windows: &[Window]) -> Vec<Function> {
                         rom = windows.iter().find_map(|w| Some((designware::translate(w.bus, w.cpu, w.bytes, address, bytes)?, bytes, w.resource)));
                     }
                     for (i, bar) in size_bars(bus, bdf).into_iter().enumerate() {
-                        if bar.size == 0 || bar.flags & Bar::IO != 0 {
+                        if bar.size == 0 {
+                            continue;
+                        }
+                        if bar.flags & Bar::IO != 0 {
+                            // Ports, where the host has I/O space, wherever its firmware put them.
+                            match bus.io_space() {
+                                Some(resource) if bar.phys != 0 && bar.phys + bar.size <= 0x1_0000 => {
+                                    bars[i] = bar;
+                                    resources[i] = resource;
+                                }
+                                Some(_) => println!("pcid: {} BAR {i} has no I/O ports assigned", pci::bdf_string(bdf)),
+                                None => {}
+                            }
+                            continue;
+                        }
+                        if bar.phys == 0 {
+                            println!("pcid: {} BAR {i} ({:#x} bytes) has no address assigned", pci::bdf_string(bdf), bar.size);
                             continue;
                         }
                         match windows.iter().find_map(|w| Some((designware::translate(w.bus, w.cpu, w.bytes, bar.phys, bar.size)?, w.resource))) {
@@ -225,7 +242,11 @@ impl Pcid {
 
 pub fn main(b: Bootstrap) -> i32 {
     let mut bus = Bus::claim(&b).expect("pcid: the board's PCIe host");
-    let windows = windows(&b);
+    let windows = match &bus {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Bus::Pc(_) => pcid::pc::Host::windows(&b),
+        _ => windows(&b),
+    };
     // The FU740's owner assigns what U-Boot left unassigned when it claims the host. QEMU's ECAM has nothing assigned.
     if let Bus::Ecam(ecam) = &mut bus {
         let spans: Vec<(u64, u64)> = windows.iter().map(|w| (w.bus, w.bytes)).collect();
@@ -240,7 +261,7 @@ pub fn main(b: Bootstrap) -> i32 {
     for f in &p.functions {
         let mut bars = String::new();
         for (i, bar) in f.info.bars.iter().enumerate().filter(|(_, b)| b.size != 0) {
-            bars.push_str(&format!(" bar{i} {:#x}+{:#x}", bar.phys, bar.size));
+            bars.push_str(&format!(" bar{i} {}{:#x}+{:#x}", if bar.flags & Bar::IO != 0 { "io " } else { "" }, bar.phys, bar.size));
         }
         println!("pcid: {} {:04x}:{:04x} class {:06x}{bars}", pci::bdf_string(f.info.bdf), f.info.vendor, f.info.device, f.info.class);
     }

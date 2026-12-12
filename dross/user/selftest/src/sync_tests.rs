@@ -177,12 +177,16 @@ fn heap(t: &mut Tally) {
     let released = dross_rt::heap_used() <= before + MIB;
     t.check("heap grows past one arena", grew && intact && released, "");
 
-    // A large block's memory goes back to the program's account when freed.
+    // A large block's memory goes back to the program's account when freed. Smaller on a 32-bit machine, which may
+    // have 112 MB in all (the Sony VAIO C1MSX).
+    const LARGE: usize = if cfg!(target_pointer_width = "32") { 16 * MIB } else { 64 * MIB };
     let charged_before = charged();
     let mut large: Vec<u8> = Vec::new();
-    let reserved = large.try_reserve_exact(64 * MIB).is_ok();
-    large.resize(64 * MIB, 3);
-    let held = charged() >= charged_before + 64 * MIB as u64;
+    let reserved = large.try_reserve_exact(LARGE).is_ok();
+    if reserved {
+        large.resize(LARGE, 3);
+    }
+    let held = charged() >= charged_before + LARGE as u64;
     let kept = large.iter().all(|&byte| byte == 3);
     drop(large);
     let returned = charged() <= charged_before + MIB as u64;

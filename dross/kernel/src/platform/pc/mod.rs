@@ -8,6 +8,7 @@
 #[path = "../fdt/log.rs"]
 pub mod log;
 mod firmware;
+mod framebuffer;
 mod memory;
 mod multiboot;
 mod serial;
@@ -110,10 +111,12 @@ unsafe extern "C" {
     static BOOT_ROOT: u8;
 }
 
-/// One byte of the log, to the serial port if there is one and to the text screen while it is the kernel's.
+/// One byte of the log, to the serial port if there is one and to the text screen while it is the kernel's. The
+/// loader's framebuffer gets it through its console (`log`), and until that starts, from `framebuffer`.
 pub fn uart_put(b: u8) {
     serial::put(b);
     vga::put(b, log::in_emergency());
+    framebuffer::put(b);
 }
 
 #[macro_export]
@@ -169,8 +172,9 @@ pub mod pm {
 
 pub mod power {
     //! Ending a run. Under QEMU, its debug-exit device. On the machine: ACPI S5 to power off, and to restart the
-    //! FADT's reset register if it has one, then the keyboard controller's reset line, then port 0xcf9.
-    use core::sync::atomic::{AtomicU64, Ordering};
+    //! FADT's reset register if it has one, then the keyboard controller's reset line, then port 0xcf9, then a
+    //! fault the CPU can't deliver.
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     use crate::cpu::{inb, inw, outb, outl, outw};
 
@@ -179,6 +183,10 @@ pub mod power {
     /// S5's PM1 control writes: PM1a port in bits 0-15, PM1b port (0 for none) in 16-31, SLP_TYPa in 32-39, SLP_TYPb
     /// in 40-47, and bit 63 set.
     static SOFT_OFF: AtomicU64 = AtomicU64::new(0);
+    /// How the firmware is told to hand over power management: bit 31, the command port << 8 | the value to write.
+    static ACPI_ENABLE: AtomicU32 = AtomicU32::new(0);
+    /// PM1 control's bit that says the hand-over is done.
+    const SCI_EN: u16 = 1;
     const SLP_TYP_SHIFT: u16 = 10;
     const SLP_TYP_MASK: u16 = 7 << SLP_TYP_SHIFT;
     const SLP_EN: u16 = 1 << 13;
@@ -191,6 +199,9 @@ pub mod power {
             let value = 1 << 63 | (type_b as u64) << 40 | (type_a as u64) << 32 | (pm1b as u64) << 16 | pm1a as u64;
             SOFT_OFF.store(value, Ordering::Relaxed);
         }
+    }
+    pub fn set_acpi_enable(port: u16, value: u8) {
+        ACPI_ENABLE.store(1 << 31 | (port as u32) << 8 | value as u32, Ordering::Relaxed);
     }
     /// The reason the firmware gets with the next `reset` (`dross_abi::restart`): nothing here can carry one.
     pub fn set_restart_reason(reason: u64) -> Result<(), dross_abi::Error> {
@@ -229,6 +240,9 @@ pub mod power {
             outb(0xcf9, 0x02);
             outb(0xcf9, 0x06);
             crate::time::delay_us(100_000);
+            // Last, what every PC answers by resetting: an exception with no table to deliver it or the double
+            // fault after it.
+            crate::cpu::fault_without_handlers();
         }
         crate::println!("pc: restart unavailable: no reset request worked; halted");
         crate::cpu::halt_forever()
@@ -242,6 +256,26 @@ pub mod power {
         let s5 = SOFT_OFF.load(Ordering::Relaxed);
         if s5 != 0 {
             let ports = [(s5 as u16, (s5 >> 32) as u8), ((s5 >> 16) as u16, (s5 >> 40) as u8)];
+            // A BIOS that still has power management to itself (no ACPI service has taken it) needn't act on the
+            // sleep registers. Take it first, as ACPI says to, and give the BIOS three seconds to say it is done;
+            // then try the sleep either way.
+            let enable = ACPI_ENABLE.load(Ordering::Relaxed);
+            // SAFETY: PM1a control, and the firmware's own command port with the value it names for this.
+            unsafe {
+                if enable != 0 && inw(s5 as u16) & SCI_EN == 0 {
+                    outb((enable >> 8) as u16, enable as u8);
+                    let mut waited = 0;
+                    while inw(s5 as u16) & SCI_EN == 0 && waited < 300 {
+                        crate::time::delay_us(10_000);
+                        waited += 1;
+                    }
+                    if inw(s5 as u16) & SCI_EN != 0 {
+                        crate::println!("pc: the firmware handed over power management for the power-off");
+                    } else {
+                        crate::println!("pc: the firmware kept power management for 3 s after being asked for it");
+                    }
+                }
+            }
             // SAFETY: the PM1 control ports and sleep types the firmware describes; this ends everything. SLP_TYP is
             // set first, then SLP_EN with it, as ACPI orders the writes; PM1b (if any) with PM1a.
             unsafe {
@@ -260,14 +294,22 @@ pub mod power {
         crate::cpu::halt_forever()
     }
 
+    /// The command line's `end=halt`: every run ends halted with its log on the screen, a passed one too.
+    static HALT_AT_END: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    pub fn set_halt_at_end() {
+        HALT_AT_END.store(true, Ordering::Relaxed);
+    }
+
     /// Ends the run, which passed if `ok`. On the machine a passed run powers off, and a failed one halts with its
-    /// last lines on the screen, the only place this machine can show them.
+    /// last lines on the screen, the only place this machine can show them (`end=halt`: a passed one too).
     pub fn off(ok: bool) -> ! {
         crate::log_ring::finish();
         debug_exit(ok);
-        if ok {
+        if ok && !HALT_AT_END.load(Ordering::Relaxed) {
             soft_off()
         }
+        crate::println!("pc: the run {}; halted (safe to switch off)", if ok { "passed" } else { "failed" });
         crate::cpu::halt_forever()
     }
 }
@@ -289,7 +331,10 @@ extern "C" fn pc_boot(magic: u32, info: u32) -> ! {
     }
     // SAFETY: the loader's structure, with the direct map `_start` made.
     let info = unsafe { multiboot::Info::at(info) };
-    if !info.graphics() {
+    let display = info.framebuffer();
+    if display.is_some() {
+        framebuffer::expect();
+    } else if !info.graphics() {
         vga::init();
     }
     crate::println!("dross {} (32-bit x86)", env!("CARGO_PKG_VERSION"));
@@ -304,6 +349,9 @@ extern "C" fn pc_boot(magic: u32, info: u32) -> ! {
     );
     features.require();
     crate::println!("boot: loader {:?}, command line {:?}", info.loader(), info.command_line());
+    if info.command_line().split_whitespace().any(|word| word == "end=halt") {
+        power::set_halt_at_end();
+    }
     // SAFETY: linker symbols; only their addresses are used.
     let image = (1 << 20, &raw const __kernel_end as u64 - DIRECT_MAP);
     let limit = memory::init(&info, image);
@@ -319,6 +367,11 @@ extern "C" fn pc_boot(magic: u32, info: u32) -> ! {
     }
     // SAFETY: as above.
     paging::init(&raw const BOOT_ROOT as u64 - DIRECT_MAP);
+    if let Some(fb) = &display {
+        framebuffer::start(fb);
+    } else if info.graphics() {
+        crate::println!("display: the loader left a graphics mode the console cannot draw on; the log has no screen");
+    }
     // The image's boot stack has nothing unmapped below it. Go on, and later idle, on a guarded one like every other
     // kernel stack. This frame stays where it is, as nothing returns to it.
     let base = mem::alloc_stack(STACK_PAGES);
@@ -333,6 +386,14 @@ extern "C" fn boot_cpu(state: u64) -> ! {
     // SAFETY: `pc_boot` passed its frame's state, which stays put.
     let boot = unsafe { &*(state as *const Boot) };
     cpu::init();
+    // With the IDT loaded, what CPUID alone couldn't settle.
+    let hidden = cpu::unhide_features();
+    if hidden != 0 {
+        crate::println!("cpu: the BIOS hides feature flags {hidden:#010x}; now {}", cpu::Features::detect());
+    }
+    cpu::Features::detect().require_atomics();
+    #[cfg(feature = "audit-test")]
+    cpu::audit_test();
     // SAFETY: linker symbols; only their addresses are used.
     let (text_end, rodata_end) = (&raw const __text_end as u64, &raw const __rodata_end as u64);
     paging::init_kernel_space(boot.limit, DIRECT_MAP + (1 << 20), text_end, rodata_end);
@@ -351,13 +412,6 @@ extern "C" fn boot_cpu(state: u64) -> ! {
     sched::init_cpu();
     crate::irq::enable_timer();
     crate::smp::set_online(1);
-    let display = boot.info.framebuffer();
-    if let Some(fb) = &display {
-        let address = mem::map_mmio(fb.base, fb.size);
-        if let Some(console) = crate::fbcon::Console::at(fb, address) {
-            log::init_framebuffer(console);
-        }
-    }
     let acpi = firmware::Acpi::find();
     if acpi.is_none() {
         crate::println!("acpi: no tables found; power off will halt");
@@ -382,7 +436,7 @@ extern "C" fn boot_cpu(state: u64) -> ! {
         mem::total_bytes() >> 20,
         crate::time::now_ns() as f64 / 1e6
     );
-    start_init(boot, acpi.as_ref(), display.as_ref());
+    start_init(boot, acpi.as_ref(), boot.info.framebuffer().as_ref());
     sched::idle()
 }
 
@@ -499,10 +553,11 @@ fn start_init(boot: &Boot, acpi: Option<&firmware::Acpi>, display: Option<&multi
     }
     let features = cpu::Features::detect();
     text.push_str(&alloc::format!(
-        "platform pc\ncpus 1\ncpu-vendor {}\nhypervisor {}\nboot-epoch {epoch}\npci-config ports\ndevice-memory-floor {:#x}\n",
+        "platform pc\ncpus 1\ncpu-vendor {}\nhypervisor {}\nboot-epoch {epoch}\npci-config ports\ndevice-memory-floor {:#x}\nirq-level-lines {:#x}\n",
         features.brand(),
         features.hypervisor as u8,
-        device_memory_floor()
+        device_memory_floor(),
+        crate::irq::level_lines()
     ));
     let command_line = boot.info.command_line();
     if !command_line.is_empty() && !command_line.contains('\n') {
