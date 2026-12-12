@@ -8,6 +8,7 @@ pub mod apple;
 pub mod battery;
 pub mod client;
 pub mod coordinator;
+pub mod cpu_performance;
 #[cfg(all(target_arch = "x86_64", feature = "native"))]
 pub mod deck;
 #[cfg(any(test, all(target_arch = "x86_64", feature = "native")))]

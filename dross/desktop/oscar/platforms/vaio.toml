@@ -52,8 +52,9 @@ drivers = [
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
     # (`@resource/system=system-reset`: ACPI's reset register and S5, i586/README.md). init's bounded drain before it
     # finishes the disks and stops the `%end-stop` services. A session end that doesn't finish in 60 s restarts anyway.
-    # The battery and the adapter are acpid's (`battery`, which powerd reads as `smc`).
-    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpi-events=events @acpi-battery=smc",
+    # The battery and the adapter are acpid's (`battery`, which powerd reads as `smc`). By the adapter powerd leans
+    # LongRun's window (`cpu-performance`, the whole range) to performance on the charger, economy on battery.
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpi-events=events @acpi-battery=smc @resource/cpu-performance=cpu-performance",
     "require powerready 5000 7265616479",
     # The two ALi M5237 OHCI controllers, one usbd each (`%controller=BDF`: 0x78 is 00:0f.0, 0xa0 00:14.0). Until both
     # are taken from the BIOS its USB keyboard emulation answers on the i8042's ports and collides with the EC

@@ -282,6 +282,21 @@ fn main(boot: Handle) -> i32 {
     let mut reported = None;
     let mut query_at = 0;
     println!("powerd: {source_name}; suspend unsupported");
+    // The CPU's performance window by power source (cpu_performance.rs), where the graph grants it.
+    let cpu_performance = b.handle("cpu-performance");
+    let mut cpu_policy = powerd::cpu_performance::Policy::new();
+    if cpu_performance.is_some() {
+        let state = sys::cpu_performance();
+        cpu_policy.done(None, state.map(|_| ()));
+        match state {
+            Ok(s) => println!(
+                "powerd: cpu {} MHz {} mV ({}%) in {}-{}% {}, {} speeds from {} to {} MHz",
+                s.mhz, s.millivolts, s.percent, s.low, s.high, if s.performance { "performance" } else { "economy" },
+                s.levels, s.lowest_mhz, s.highest_mhz
+            ),
+            Err(e) => println!("powerd: the CPU's speed isn't the kernel's to set here ({e:?})"),
+        }
+    }
     if let Some(ready) = b.handle("ready") {
         sys::channel_write(ready, b"ready", &[]).expect("power ready");
     }
@@ -525,6 +540,18 @@ fn main(boot: Handle) -> i32 {
                     Err(Error::ShouldWait) => query_at = sys::after_ms(20),
                     Err(_) => query_at = sys::after_ms(1000),
                 }
+            }
+        }
+        let power = snapshot.as_ref().and_then(powerd::cpu_performance::Power::of);
+        if let (Some(resource), Some((power, window))) = (cpu_performance, cpu_policy.due(power)) {
+            let result = sys::set_cpu_performance(resource, window.low, window.high, window.preference);
+            cpu_policy.done(Some(power), result);
+            match (result, sys::cpu_performance()) {
+                (Ok(()), Ok(s)) => println!(
+                    "powerd: cpu window {}-{}% {} on {:?}; {} MHz {} mV",
+                    s.low, s.high, if s.performance { "performance" } else { "economy" }, power, s.mhz, s.millivolts
+                ),
+                (result, state) => println!("powerd: cpu window {window:?} on {power:?}: {result:?}; now {state:?}"),
             }
         }
         if let Some(owner) = &mut charging {

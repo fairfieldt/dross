@@ -24,7 +24,8 @@ drivers = [
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
     # (`@resource/system=system-reset`: ACPI's reset register and S5, i586/README.md). init's bounded drain before it
     # finishes the disks and stops the `%end-stop` services. A session end that doesn't finish in 60 s restarts anyway.
-    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpi-events=events",
+    # `cpu-performance` is LongRun's window on the machine; QEMU's CPU has none, so powerd logs that and leaves it.
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpi-events=events @resource/cpu-performance=cpu-performance",
     "require powerready 5000 7265616479",
     # The two OHCI controllers where the VAIO has its ALi M5237s, one usbd each (`%controller=BDF`: 0x78 is 00:0f.0, 0xa0
     # 00:14.0), and init waiting for each to be taken from the BIOS before i8042d, as on the machine (QEMU's BIOS
