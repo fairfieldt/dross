@@ -809,7 +809,7 @@ impl Vim {
         let mut result = range;
         if let Ok(count) = rest.parse::<usize>() {
             result.first = range.last;
-            result.last = (range.last + count.max(1) - 1).min(self.line_count());
+            result.last = range.last.saturating_add(count.max(1) - 1).min(self.line_count());
         }
         (result, register)
     }
@@ -841,7 +841,7 @@ impl Vim {
         let mut last = range.last.max(1) - 1;
         if let Ok(count) = args.parse::<usize>() {
             first = last;
-            last = first + count.max(1) - 1;
+            last = first.saturating_add(count.max(1) - 1);
         } else if range.given < 2 {
             last = first + 1;
         }
@@ -1213,7 +1213,7 @@ impl Vim {
             && count > 0
         {
             first = last;
-            last = (first + count - 1).min(self.line_count() - 1);
+            last = first.saturating_add(count - 1).min(self.line_count() - 1);
         }
         let mut keep_flags = String::new();
         if all != self.options.gdefault {
