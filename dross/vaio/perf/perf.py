@@ -77,7 +77,7 @@ class Shell:
         return self.run(command, **kw).decode(errors='replace')
 
     def sample(self):
-        return marks.parse_proc(self.text('cat /proc/stat /proc/meminfo'))
+        return marks.parse_proc(self.text('cat /proc/stat /proc/meminfo /proc/[0-9]*/stat 2>/dev/null', check=False))
 
     def mark(self, id, arg2, then=''):
         """A scenario mark on the kernel's clock, then a command in the same breath."""
@@ -122,13 +122,14 @@ def play(shell, reader, number, name, slow):
     script = build(number, slow)
     record = {'number': number, 'name': name, 'steps': len(script.steps), 'script_seconds': round(script.seconds(), 3),
               **{k: v for k, v in options.items() if k != 'setup'}}
-    for path, name in options.get('setup', {}).items():
-        shell.run(f'cat > {path}', data=(HERE/name).read_bytes())
+    for path, file in options.get('setup', {}).items():
+        shell.run(f'cat > {path}', data=(HERE/file).read_bytes())
     samples = {'before': shell.sample()}
     reader.read()
     shell.run('cat > /dev/seat-inject', data=script.bytes())
     time.sleep(script.seconds() / 2)
-    samples['during'] = shell.sample()
+    if not options.get('quiet'):
+        samples['during'] = shell.sample()
     time.sleep(max(0.0, script.seconds() / 2))
     record['ended'] = wait_for_end(reader, number, 60 * slow)
     samples['after'] = shell.sample()

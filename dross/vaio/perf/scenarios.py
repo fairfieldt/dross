@@ -224,7 +224,7 @@ def idle(number, slow=1.0):
 
 
 # name -> (script, what the analysis does with it).
-SCENARIOS = {'idle': (idle, {}), 'typing': (typing, {}), 'output': (output, {'continuous': 'burst'}), 'scroll': (scroll, {}),
+SCENARIOS = {'idle': (idle, {'quiet': True}), 'typing': (typing, {}), 'output': (output, {'continuous': 'burst'}), 'scroll': (scroll, {}),
              'clear': (clear, {'skip': True}), 'drag': (drag, {'continuous': 'inputs'}),
              'pointer': (pointer, {'continuous': 'inputs'}), 'launcher': (launcher, {'bursts': True}),
              # Not in a default run: the camera check's (camera.py), with flip.sh copied to /tmp first.

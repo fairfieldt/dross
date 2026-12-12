@@ -304,14 +304,47 @@ def cpu_busy(before, after):
 
 
 def parse_proc(text):
-    """A sample of /proc/stat's cpu line and /proc/meminfo, as `cat /proc/stat /proc/meminfo` prints them."""
-    out = {'cpu': None, 'memory_kb': {}}
+    """A sample of /proc/stat's cpu line, /proc/meminfo and each process's /proc/PID/stat (its CPU time in 10 ms
+    ticks: user and system), as `cat /proc/stat /proc/meminfo /proc/[0-9]*/stat` prints them."""
+    out = {'cpu': None, 'memory_kb': {}, 'processes': {}}
     for line in text.splitlines():
         words = line.split()
-        if words and words[0] == 'cpu':
+        if ') ' in line and words and words[0].isdigit():
+            pid, rest = line.split(' (', 1)
+            name, fields = rest.rsplit(') ', 1)
+            fields = fields.split()
+            if len(fields) > 12 and fields[11].isdigit() and fields[12].isdigit():
+                out['processes'][pid] = {'name': name, 'ticks': int(fields[11]) + int(fields[12])}
+        elif words and words[0] == 'cpu':
             out['cpu'] = [int(w) for w in words[1:]]
         elif len(words) >= 2 and words[0].endswith(':') and words[1].isdigit():
             out['memory_kb'][words[0][:-1]] = int(words[1])
+    return out
+
+
+def cpu_by_process(before, after, top=10):
+    """Each process's CPU time between two samples (ms, and as a share of all CPUs' time between them, which /proc/stat's
+    cpu line counts), most first; a process that started meanwhile counts from 0. /proc's ticks are 10 ms, so a share
+    under 0.1% over 30 s is noise."""
+    if not before or not after or 'processes' not in after or not before.get('cpu') or not after.get('cpu'):
+        return None
+    wall_ms = (sum(after['cpu']) - sum(before['cpu'])) * 10
+    rows = []
+    for pid, p in after['processes'].items():
+        was = before.get('processes', {}).get(pid)
+        used = p['ticks'] - (was['ticks'] if was and was['name'] == p['name'] else 0)
+        if used > 0:
+            rows.append({'pid': int(pid), 'name': p['name'], 'ms': used * 10,
+                         'percent': round(used * 10 / wall_ms * 100, 2) if wall_ms > 0 else None})
+    rows.sort(key=lambda r: -r['ms'])
+    busy_ms = ((after['cpu'][0] - before['cpu'][0]) + (after['cpu'][2] - before['cpu'][2])) * 10
+    rest = busy_ms - sum(r['ms'] for r in rows)
+    out = rows[:top]
+    if rest > 0:
+        # Busy time no process was charged with: the kernel's own (interrupts, switches) plus each process's tick
+        # rounding, up to 10 ms each.
+        out.append({'pid': None, 'name': 'no process', 'ms': rest,
+                    'percent': round(rest / wall_ms * 100, 2) if wall_ms > 0 else None})
     return out
 
 
@@ -368,6 +401,7 @@ def analyze(run):
         result['cpu_busy_percent'] = cpu_busy(samples.get('before'), samples.get('after'))
         result['memory_kb'] = {when: memory(samples.get(when)) for when in ('before', 'during', 'after')}
         result['seconds'] = round((end - start) / 1e9, 3)
+        result['cpu_by_process'] = cpu_by_process(samples.get('before'), samples.get('after'))
         all_chains = chains(trace, start, end)
         groups = defaultdict(list)
         for c in all_chains:
@@ -533,6 +567,10 @@ def markdown(summary):
                          + f'compose p50/p95 {f["compose"].get("p50")}/{f["compose"].get("p95")} ms; '
                          f'copy p50/p95/max {f["copy"].get("p50")}/{f["copy"].get("p95")}/{f["copy"].get("max")} ms; '
                          f'pixels copied p50/max {f["pixels"].get("p50")}/{f["pixels"].get("max")}.')
+        if s.get('cpu_by_process'):
+            lines.append('CPU by process (ms, and % of the time between the samples around the scenario; the samples '
+                         'themselves count for dropbear and unixd): ' + ', '.join(r['name'] + (f' ({r["pid"]})' if r['pid'] is not None else '') + f' {r["ms"]} ms {r["percent"]}%'
+                                               for r in s['cpu_by_process']) + '.')
         if s.get('lines_shut'):
             lines.append('Interrupt lines shut 4 ms or more: ' + '; '.join(
                 f'line {n} {l["count"]} times, longest {l["longest_ms"]} ms (answered by process {", ".join(map(str, l["answered_by"]))})'
@@ -585,6 +623,8 @@ def flatten(summary):
                 out[f'{name}: settled {p}'] = s['settled_ms'][p]
         if s.get('cpu_busy_percent') is not None:
             out[f'{name}: CPU busy %'] = s['cpu_busy_percent']
+        for r in s.get('cpu_by_process') or []:
+            out[f'{name}: CPU ms {r["name"]}'] = r['ms']
         for n, l in (s.get('lines_shut') or {}).items():
             out[f'{name}: line {n} longest shut ms'] = l['longest_ms']
         after = (s.get('memory_kb', {}).get('after') or {}).get('MemFree')
