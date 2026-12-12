@@ -52,17 +52,90 @@ FILES = {'kernel': DIR + '\\kernel', 'bundle': DIR + '\\bundle', 'grub.cfg': DIR
 PIECE = 16 << 20
 
 
+# GRUB's environment block for runs nobody attends (`boot`): GRUB reads it on every start and writes it in place.
+GRUBENV = DIR + '\\grubenv'
+# XP's own loader, copied from C:\\ntldr with the name of its menu file changed (XP_INI), and that menu: XP alone,
+# no waiting. GRUB starts XP through them, so that NTLDR's default (GRUB, once `setup` has made it that) doesn't
+# bring the machine straight back to GRUB.
+XPLDR = DIR + '\\xpldr'
+XP_INI = 'C:\\boot.xpi'
+
+
 def grub_cfg(halt=False):
-    """disk.py's menu, which finds the kernel and bundle at /dross on the partition GRUB booted from, and an entry
-    for going back to XP from GRUB. HALT gives the kernel `end=halt`: a run that passes stops with its log on the
-    screen instead of switching the machine off, for a test with someone (or a camera) watching."""
+    """disk.py's menu, which finds the kernel and bundle at /dross on the partition GRUB booted from, entries for
+    going back to XP, and what makes a run nobody attends possible. HALT gives the kernel `end=halt`: a run that
+    passes stops with its log on the screen instead of switching the machine off, for a test with someone (or a
+    camera) watching.
+
+    Once `setup` has made GRUB the default in XP's boot menu, every start of the machine comes here. GRUB reads
+    C:\\dross\\grubenv: `boot` sets dross_once=1 there before restarting XP, and GRUB puts it back to 0 before it
+    starts that one run of Dross, so whatever ends the run (Dross restarting the machine, the watchdog, the power
+    button) brings the machine back to XP. Otherwise the default is XP once `setup` has set dross_default=xp, and
+    Dross before that, with 3 seconds to choose another."""
     import disk
     menu = disk.GRUB_CFG.replace('multiboot /dross/kernel\n', 'multiboot /dross/kernel end=halt\n') if halt else disk.GRUB_CFG
-    return menu + """
-menuentry 'Windows XP' {
+    return menu + f"""
+# One run for vaio/xp.py `boot`: the kernel restarts the machine when the run ends, passed or failed (end=reset), and
+# draws large letters for the camera (font=large); dross_args adds to that.
+menuentry 'Dross, once' --id once {{
+    multiboot /dross/kernel end=reset font=large ${{dross_args}}
+    module /dross/bundle
+    set gfxpayload={','.join(disk.MODES)}
+}}
+
+menuentry 'Windows XP' --id xp {{
+    ntldr /dross/xpldr
+}}
+
+menuentry 'Windows XP, through its own boot menu' {{
     ntldr /ntldr
-}
+}}
+
+load_env -f /dross/grubenv dross_once dross_args dross_watchdog dross_default
+if [ "${{dross_once}}" = "1" ]; then
+    set dross_once=0
+    save_env -f /dross/grubenv dross_once
+    # The chipset's watchdog (the ALi M7101 power management unit's register 0xcc, which Linux's alim1535_wdt drives):
+    # dross_watchdog's count, unit and reset bit restart the machine if the run outlasts it.
+    if [ -n "${{dross_watchdog}}" ]; then
+        setpci -d 10b9:7101 cc.l=${{dross_watchdog}}:020000ff
+    fi
+    set default=once
+    set timeout=0
+else
+    # Stopped on every other way through: a warm restart may leave it counting, and XP knows nothing of it.
+    setpci -d 10b9:7101 cc.l=0:020000ff
+    # After `setup` every start comes here, so XP is the default; before it, only someone choosing Dross does.
+    if [ "${{dross_default}}" = "xp" ]; then
+        set default=xp
+    fi
+fi
 """
+
+
+def grubenv(**values):
+    """GRUB's 1024-byte environment block with VALUES, as grub-editenv writes one."""
+    text = '# GRUB Environment Block\n' + ''.join(f'{name}={value}\n' for name, value in values.items())
+    if len(text) > 1024 or any('\n' in str(v) or '\\' in str(v) for v in values.values()):
+        raise ValueError('too much, or a value GRUB would read differently, for an environment block')
+    return (text + '#' * (1024 - len(text))).encode()
+
+
+def watchdog_value(seconds):
+    """Register 0xcc's low byte and reset bit for the ALi watchdog to restart the machine after SECONDS, as Linux's
+    alim1535_wdt sets them: the count in bits 0-5, its unit in bits 6-7 (seconds, minutes, five minutes), and bit 25
+    to restart. Hex digits for GRUB's setpci."""
+    if seconds < 1:
+        raise ValueError('the watchdog needs at least a second')
+    if seconds < 60:
+        bits = seconds | 1 << 6
+    elif seconds < 3600:
+        bits = seconds // 60 | 1 << 7
+    elif seconds < 18000:
+        bits = seconds // 300 | 1 << 6 | 1 << 7
+    else:
+        raise ValueError('the watchdog counts up to 5 hours')
+    return f'{1 << 25 | bits:08x}'
 
 
 def is_entry(line):

@@ -57,8 +57,9 @@ PACKAGE = Path(__file__).resolve().parents[1] / 'target/i586/grub-pc-bin.deb'
 
 SECTOR = 512
 # What g2ldr has besides the menu's modules: the filesystems Dross's directory may be on, the configuration's
-# commands, `loopback` for a filesystem in a file, and `ntldr` for going back to Windows from the menu.
-G2LDR_MODULES = ['ntfs', 'ext2', 'fat', 'part_msdos', 'search', 'configfile', 'loopback', 'ntldr']
+# commands, `loopback` for a filesystem in a file, `ntldr` for going back to Windows from the menu, and for runs nobody
+# attends (vaio/xp.py `boot`) the environment block, `if`'s tests and `setpci` for the chipset's watchdog.
+G2LDR_MODULES = ['ntfs', 'ext2', 'fat', 'part_msdos', 'search', 'configfile', 'loopback', 'ntldr', 'loadenv', 'test', 'setpci']
 # The first partition, on any of the BIOS's hard disks, that has /dross/grub.cfg; floppies are left alone, because
 # a BIOS takes seconds to find a drive empty. If configfile returns (Escape at the menu), GRUB's normal mode reads
 # grub.cfg from the prefix, which is the same file.
