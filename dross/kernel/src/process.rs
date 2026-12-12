@@ -1,5 +1,7 @@
 //! Processes: an address space, a handle table, threads. `spawn` loads a static ELF executable from a memory
-//! object and starts its first thread with one handle (a bootstrap channel) in rdi.
+//! object and starts its first thread with one handle (a bootstrap channel) in rdi. A read-only segment of an image no
+//! one can write (a boot module) is mapped from the image's own pages, shared by every process running it; every
+//! other segment is copied into memory of the process's own (`prepare`).
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -436,7 +438,7 @@ pub fn snapshot_after(after: u64) -> Option<dross_abi::task::Snapshot> {
 
 pub fn spawn(
     name: &str,
-    image: &Memory,
+    image: &Arc<Memory>,
     cpu: u32,
     bootstrap: Option<Entry>,
 ) -> Result<Arc<Process>, Error> {
@@ -444,7 +446,7 @@ pub fn spawn(
 }
 pub fn spawn_in(
     name: &str,
-    image: &Memory,
+    image: &Arc<Memory>,
     cpu: u32,
     bootstrap: Option<Entry>,
     account: Option<Arc<crate::account::Account>>,
@@ -454,7 +456,7 @@ pub fn spawn_in(
 
 /// The same native ELF loader with supervision installed before publication.
 pub fn spawn_supervised_in(
-    name: &str, image: &Memory, cpu: u32, bootstrap: Option<Entry>,
+    name: &str, image: &Arc<Memory>, cpu: u32, bootstrap: Option<Entry>,
     account: Option<Arc<crate::account::Account>>, endpoint: Arc<crate::ipc::ChannelEnd>,
     service_budget: Arc<crate::account::Account>,
 ) -> Result<Arc<Process>, Error> {
@@ -522,10 +524,26 @@ fn prepare_step(step: isize) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether a loadable segment can be mapped from `image`'s own pages rather than copied: the image is RAM no one can
+/// write (a boot module, or a slice of one: `Memory::is_immutable`), the segment is read-only (text or read-only
+/// data; W^X stands, as the image can't be mapped writable), its file offset and address agree within a page, and it
+/// holds nothing the file doesn't (no zero fill). The pages it shares may show bytes of the file before and after the
+/// segment, as Linux's mappings do. `image.size()` is a whole number of pages, so the last page is the image's own.
+fn shares_segment(image: &Memory, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64) -> bool {
+    const PAGE: u64 = 4096;
+    image.is_immutable()
+        && image.is_ram()
+        && !image.writable()
+        && flags & 2 == 0
+        && filesz == memsz
+        && offset % PAGE == vaddr % PAGE
+        && (offset + filesz).div_ceil(PAGE) * PAGE <= image.size()
+}
+
 /// Preparation owns all resources locally until the first thread is published.
 fn prepare(
     name: &str,
-    image: &Memory,
+    image: &Arc<Memory>,
     bootstrap: Option<Entry>,
     account: Option<Arc<crate::account::Account>>,
 ) -> Result<(Arc<Process>, u64, u64), Error> {
@@ -572,9 +590,6 @@ fn prepare(
         {
             return Err(Error::BadElf);
         }
-        let seg = Memory::anonymous_in(end - start, false, false, p.account.clone())?;
-        seg.copy_from(vaddr - start, image, offset, filesz)
-            .map_err(|_| Error::BadElf)?;
         let mut f = vm::READ;
         if flags & 2 != 0 {
             f |= vm::WRITE;
@@ -582,7 +597,15 @@ fn prepare(
         if flags & 1 != 0 {
             f |= vm::EXECUTE;
         }
-        p.aspace.map(Arc::new(seg), 0, end - start, start, f)?;
+        if shares_segment(image, flags, offset, vaddr, filesz, memsz) {
+            // The image's pages from the one holding the segment's first byte: `end - start` bytes, as a copy's.
+            p.aspace.map(image.clone(), offset - (vaddr - start), end - start, start, f)?;
+        } else {
+            let seg = Memory::anonymous_in(end - start, false, false, p.account.clone())?;
+            seg.copy_from(vaddr - start, image, offset, filesz)
+                .map_err(|_| Error::BadElf)?;
+            p.aspace.map(Arc::new(seg), 0, end - start, start, f)?;
+        }
         prepare_step(1)?;
     }
     let stack = Arc::new(Memory::anonymous_in(STACK_SIZE, false, false, p.account.clone())?);
@@ -609,7 +632,7 @@ fn prepare(
 
 #[cfg(feature = "audit-test")]
 pub fn audit_prepare() {
-    let image = Memory::anonymous(4096, false, false).unwrap();
+    let image = Arc::new(Memory::anonymous(4096, false, false).unwrap());
     let mut elf = [0u8; 128];
     elf[..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', elf::CLASS, 1]);
     elf[16..18].copy_from_slice(&2u16.to_le_bytes());
@@ -655,6 +678,71 @@ pub fn audit_prepare() {
         assert_eq!(account.stats()[0], 0);
     }
     crate::println!("recovery: all 4 partial ELF preparation failures reclaim account and retry");
+    audit_shared_segments(&elf, &account);
+}
+
+/// A boot module's read-only segment is its own page in the process, charged to no one; a writable segment, one with
+/// zero fill, one whose offset and address disagree within a page, and any segment of an image someone can write are
+/// copied, as before.
+#[cfg(feature = "audit-test")]
+fn audit_shared_segments(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
+    // Where the one program header keeps its flags, offset, address and sizes.
+    #[cfg(not(target_arch = "x86"))]
+    let (flags_at, offset_at, vaddr_at, filesz_at, memsz_at, width) = (68, 72, 80, 96, 104, 8);
+    #[cfg(target_arch = "x86")]
+    let (flags_at, offset_at, vaddr_at, filesz_at, memsz_at, width) = (76, 56, 60, 68, 72, 4);
+    let set = |elf: &mut [u8; 128], at: usize, value: u64| elf[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+    // Each module names frames of its own, kept for the test's length.
+    let mut frames = Vec::new();
+    let mut module = |elf: &[u8; 128]| {
+        let backing = Memory::anonymous(4096, true, false).unwrap();
+        backing.write(0, elf).unwrap();
+        let image = Arc::new(Memory::module(backing.page_phys(0), 4096));
+        frames.push(backing);
+        image
+    };
+    // What a process with a copied one-page segment is charged, less that page.
+    let rest = {
+        let before = account.stats()[0];
+        let (p, ..) = prepare("copied-launch", &module(elf), None, Some(account.clone())).unwrap();
+        let charged = account.stats()[0] - before;
+        drop(p);
+        charged - 4096
+    };
+    let mut whole = *elf;
+    set(&mut whole, memsz_at, 128);
+    let image = module(&whole);
+    let before = account.stats()[0];
+    let (p, entry, _) = prepare("shared-launch", &image, None, Some(account.clone())).unwrap();
+    assert_eq!(entry, 0x400000);
+    let (backing, offset) = p.aspace.lookup(0x400000).unwrap();
+    assert!(Arc::ptr_eq(&backing, &image) && offset == 0, "a module's read-only segment is mapped from the module");
+    assert_eq!(account.stats()[0] - before, rest, "a shared segment is charged to no one");
+    assert!(p.aspace.protect(0x400000, 4096, vm::READ | vm::WRITE).is_err(), "a module's page never becomes writable");
+    drop(p);
+    let mut writable = whole;
+    writable[flags_at..flags_at + 4].copy_from_slice(&6u32.to_le_bytes());
+    let mut misaligned = whole;
+    set(&mut misaligned, offset_at, 16);
+    set(&mut misaligned, filesz_at, 64);
+    set(&mut misaligned, memsz_at, 64);
+    set(&mut misaligned, vaddr_at, 0x400000);
+    let anonymous = Memory::anonymous(4096, false, false).unwrap();
+    anonymous.write(0, &whole).unwrap();
+    let cases: [(&str, Arc<Memory>); 4] = [
+        ("writable", module(&writable)),
+        ("zero-fill", module(elf)),
+        ("misaligned", module(&misaligned)),
+        ("anonymous", Arc::new(anonymous)),
+    ];
+    for (name, image) in cases {
+        let (p, ..) = prepare(name, &image, None, Some(account.clone())).unwrap();
+        let (backing, _) = p.aspace.lookup(0x400000).unwrap();
+        assert!(!Arc::ptr_eq(&backing, &image), "{name}: copied");
+        drop(p);
+    }
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("recovery: a boot module's read-only segment is shared; writable, zero-filled, misaligned and writable-image segments are copied");
 }
 
 pub struct Construction<'a>(&'a WaitCell<bool>);
