@@ -24,7 +24,7 @@ pub trait EcIo {
 pub enum EcError {
     InputBusy,
     OutputEmpty,
-    /// An earlier transaction has an unread response; do not misassociate it.
+    /// The EC still offers output after a transaction read away `DRAIN` unread bytes; none is taken for an answer.
     StaleOutput,
     AddressRange,
 }
@@ -35,22 +35,35 @@ pub enum EcError {
 pub struct Ec<I> {
     io: I,
     timeout_us: u64,
+    drained: u32,
 }
+
+/// The most unread bytes a transaction reads away before it starts; an EC still offering more is refused.
+const DRAIN: u32 = 4;
 
 impl<I: EcIo> Ec<I> {
     pub fn new(io: I, timeout_us: u64) -> Self {
-        Self { io, timeout_us }
+        Self {
+            io,
+            timeout_us,
+            drained: 0,
+        }
     }
 
     pub fn into_inner(self) -> I {
         self.io
     }
 
+    /// Unread bytes dropped so far: answers to transactions that gave up waiting for them (their callers had the
+    /// error), read away before a later transaction so it can't take one for its own answer.
+    pub fn drained(&self) -> u32 {
+        self.drained
+    }
+
+    /// The status is looked at before the deadline is: an owner that ran late (descheduled, or `relax` slept past the
+    /// deadline) still sees an EC that has answered meanwhile.
     fn wait(&mut self, start: u64, mask: u8, wanted: u8, error: EcError) -> Result<u8, EcError> {
         loop {
-            if self.io.now_us().wrapping_sub(start) >= self.timeout_us {
-                return Err(error);
-            }
             let status = self.io.status();
             if status & mask == wanted {
                 return Ok(status);
@@ -62,15 +75,31 @@ impl<I: EcIo> Ec<I> {
         }
     }
 
+    /// Before a transaction: an output byte nobody read is the late answer of one that timed out, whose caller already
+    /// had its error. It is read away (the ACPI spec's host reads OBF's byte; Linux's EC driver drops it the same way)
+    /// rather than refused, which left the EC refusing every later transaction until a restart. `StaleOutput` only if
+    /// the EC keeps offering bytes.
+    fn drain(&mut self, mut status: u8) -> Result<(), EcError> {
+        let mut read = 0;
+        while status & 1 != 0 {
+            if read == DRAIN {
+                return Err(EcError::StaleOutput);
+            }
+            let _ = self.io.read_data();
+            read += 1;
+            self.drained = self.drained.saturating_add(1);
+            status = self.io.status();
+        }
+        Ok(())
+    }
+
     pub fn read(&mut self, address: u8) -> Result<u8, EcError> {
         let start = self.io.now_us();
         self.read_at(address, start)
     }
     fn read_at(&mut self, address: u8, start: u64) -> Result<u8, EcError> {
         let status = self.wait(start, 2, 0, EcError::InputBusy)?;
-        if status & 1 != 0 {
-            return Err(EcError::StaleOutput);
-        }
+        self.drain(status)?;
         self.io.write_command(0x80);
         self.wait(start, 2, 0, EcError::InputBusy)?;
         self.io.write_data(address);
@@ -93,9 +122,7 @@ impl<I: EcIo> Ec<I> {
     pub fn write(&mut self, address: u8, value: u8) -> Result<(), EcError> {
         let start = self.io.now_us();
         let status = self.wait(start, 2, 0, EcError::InputBusy)?;
-        if status & 1 != 0 {
-            return Err(EcError::StaleOutput);
-        }
+        self.drain(status)?;
         self.io.write_command(0x81);
         self.wait(start, 2, 0, EcError::InputBusy)?;
         self.io.write_data(address);
@@ -112,9 +139,7 @@ impl<I: EcIo> Ec<I> {
         if status & 0x20 == 0 {
             return Ok(None);
         }
-        if status & 1 != 0 {
-            return Err(EcError::StaleOutput);
-        }
+        self.drain(status)?;
         self.io.write_command(0x84);
         self.wait(start, 1, 1, EcError::OutputEmpty)?;
         let query = self.io.read_data();
@@ -291,7 +316,51 @@ mod tests {
         assert_eq!(ec.read(0), Err(EcError::OutputEmpty));
         let mut ec = Ec::new(Io::new(&[1]), 3);
         assert_eq!(ec.read(0), Err(EcError::StaleOutput));
+        assert_eq!(ec.drained(), DRAIN);
         assert!(ec.into_inner().writes.is_empty());
+    }
+    #[test]
+    fn ec_reads_away_an_answer_left_by_a_timed_out_transaction() {
+        // The VAIO C1MSX, 2026-12-12: one read gave up after its 50 ms, the EC answered after, and every later
+        // transaction refused on the unread byte, so the battery, the adapter and the lid were gone for the session.
+        let mut ec = Ec::new(Io::new(&[1, 0, 0, 0, 1]), 10);
+        assert_eq!(ec.read(0x40), Ok(0xa5));
+        assert_eq!(ec.drained(), 1);
+        assert_eq!(ec.into_inner().writes, [(true, 0x80), (false, 0x40)]);
+        let mut ec = Ec::new(Io::new(&[1, 0, 0, 0, 0]), 10);
+        assert_eq!(ec.write(0x42, 0x13), Ok(()));
+        assert_eq!(ec.drained(), 1);
+        let mut ec = Ec::new(Io::new(&[0x21, 0x20, 0x20, 0x21]), 10);
+        assert_eq!(ec.query(), Ok(Some(0xa5)));
+        assert_eq!(ec.drained(), 1);
+        assert_eq!(ec.into_inner().writes, [(true, 0x84)]);
+    }
+    #[test]
+    fn ec_answer_seen_after_a_late_wake_is_taken() {
+        // An owner that wakes after the deadline still looks at the status once.
+        struct Late(Io);
+        impl EcIo for Late {
+            fn status(&mut self) -> u8 {
+                self.0.status()
+            }
+            fn read_data(&mut self) -> u8 {
+                self.0.read_data()
+            }
+            fn write_command(&mut self, v: u8) {
+                self.0.write_command(v)
+            }
+            fn write_data(&mut self, v: u8) {
+                self.0.write_data(v)
+            }
+            fn now_us(&mut self) -> u64 {
+                self.0.now_us()
+            }
+            fn relax(&mut self) {
+                self.0.now += 1000
+            }
+        }
+        let mut ec = Ec::new(Late(Io::new(&[0, 0, 0, 1])), 10);
+        assert_eq!(ec.read(0x40), Ok(0xa5));
     }
     #[test]
     fn ec_block_does_not_wrap_address() {
