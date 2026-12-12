@@ -344,7 +344,7 @@ pub fn spawn_with_actions(
 }
 pub fn copy_fpu_to(_: &Thread) {} // spawn_with installed the sealed snapshot before publication.
 pub fn set_fs_base(value: u64) -> Result<(), Error> {
-    if cfg!(target_arch = "x86_64") && value >= dross_abi::USER_TOP {
+    if cfg!(any(target_arch = "x86_64", target_arch = "x86")) && value >= dross_abi::USER_TOP {
         return Err(Error::InvalidArgs);
     }
     current().fs_base.store(value, Ordering::Release);

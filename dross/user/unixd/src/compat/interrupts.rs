@@ -28,6 +28,31 @@ pub struct Frame {
     pub rsp: u64,
     pub ss: u64,
 }
+/// 32-bit x86: the kernel's register words (dross/i586/README.md), each a 32-bit value. A forwarded call's `error`
+/// is the number it was made with.
+#[cfg(target_arch = "x86")]
+#[derive(Clone, Copy, Default, Debug)]
+#[repr(C)]
+pub struct Frame {
+    pub gs: u64,
+    pub fs: u64,
+    pub es: u64,
+    pub ds: u64,
+    pub edi: u64,
+    pub esi: u64,
+    pub ebp: u64,
+    pub ebx: u64,
+    pub edx: u64,
+    pub ecx: u64,
+    pub eax: u64,
+    pub vector: u64,
+    pub error: u64,
+    pub eip: u64,
+    pub cs: u64,
+    pub eflags: u64,
+    pub esp: u64,
+    pub ss: u64,
+}
 #[cfg(target_arch = "riscv64")]
 #[derive(Clone, Copy, Default, Debug)]
 #[repr(C)]
@@ -83,6 +108,10 @@ impl Frame {
         {
             frame.rflags = 0x202;
         }
+        #[cfg(target_arch = "x86")]
+        {
+            frame.eflags = 0x202;
+        }
         #[cfg(target_arch = "riscv64")]
         {
             frame.status = (1 << 5) | (3 << 13);
@@ -93,6 +122,10 @@ impl Frame {
         #[cfg(target_arch = "x86_64")]
         {
             self.rip
+        }
+        #[cfg(target_arch = "x86")]
+        {
+            self.eip
         }
         #[cfg(target_arch = "riscv64")]
         {
@@ -108,6 +141,10 @@ impl Frame {
         {
             self.rip = value;
         }
+        #[cfg(target_arch = "x86")]
+        {
+            self.eip = value & 0xffff_ffff;
+        }
         #[cfg(target_arch = "riscv64")]
         {
             self.pc = value;
@@ -121,6 +158,10 @@ impl Frame {
         #[cfg(target_arch = "x86_64")]
         {
             self.rsp
+        }
+        #[cfg(target_arch = "x86")]
+        {
+            self.esp
         }
         #[cfg(target_arch = "riscv64")]
         {
@@ -136,6 +177,10 @@ impl Frame {
         {
             self.rsp = value;
         }
+        #[cfg(target_arch = "x86")]
+        {
+            self.esp = value & 0xffff_ffff;
+        }
         #[cfg(target_arch = "riscv64")]
         {
             self.x[2] = value;
@@ -146,7 +191,7 @@ impl Frame {
         }
     }
     pub fn set_tls(&mut self, value: u64) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         {
             let _ = value;
         }
@@ -164,6 +209,11 @@ impl Frame {
         {
             self.rax
         }
+        #[cfg(target_arch = "x86")]
+        {
+            // A result is a signed 32-bit value: an error reads as one here.
+            self.eax as u32 as i32 as u64
+        }
         #[cfg(target_arch = "riscv64")]
         {
             self.x[10]
@@ -177,6 +227,10 @@ impl Frame {
         #[cfg(target_arch = "x86_64")]
         {
             self.rax = value;
+        }
+        #[cfg(target_arch = "x86")]
+        {
+            self.eax = value & 0xffff_ffff;
         }
         #[cfg(target_arch = "riscv64")]
         {
@@ -192,6 +246,10 @@ impl Frame {
         {
             self.rax
         }
+        #[cfg(target_arch = "x86")]
+        {
+            self.eax
+        }
         #[cfg(target_arch = "riscv64")]
         {
             self.x[17]
@@ -205,6 +263,10 @@ impl Frame {
         #[cfg(target_arch = "x86_64")]
         {
             self.rax = value;
+        }
+        #[cfg(target_arch = "x86")]
+        {
+            self.eax = value & 0xffff_ffff;
         }
         #[cfg(target_arch = "riscv64")]
         {
@@ -220,6 +282,10 @@ impl Frame {
         {
             [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
         }
+        #[cfg(target_arch = "x86")]
+        {
+            [self.ebx, self.ecx, self.edx, self.esi, self.edi, self.ebp]
+        }
         #[cfg(target_arch = "riscv64")]
         {
             self.x[10..16].try_into().unwrap()
@@ -233,6 +299,10 @@ impl Frame {
         #[cfg(target_arch = "x86_64")]
         {
             [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9] = a;
+        }
+        #[cfg(target_arch = "x86")]
+        {
+            [self.ebx, self.ecx, self.edx, self.esi, self.edi, self.ebp] = a.map(|word| word & 0xffff_ffff);
         }
         #[cfg(target_arch = "riscv64")]
         {
@@ -260,6 +330,11 @@ impl Frame {
         {
             self.rip = self.rip.saturating_sub(2);
         }
+        #[cfg(target_arch = "x86")]
+        {
+            // Back over `int $0x80`.
+            self.eip = self.eip.saturating_sub(2);
+        }
         #[cfg(target_arch = "riscv64")]
         {
             self.pc = self.pc.saturating_sub(4);
@@ -285,6 +360,16 @@ impl Frame {
             self.rdi = sig as u64;
             self.rsi = info;
             self.rdx = context;
+            let _ = restorer;
+        }
+        #[cfg(target_arch = "x86")]
+        {
+            // The handler's arguments are in the frame on its stack, with the restorer as its return address
+            // (linux::i386::signal). Linux also gives them in registers, and clears the direction and trap flags.
+            self.eax = sig as u64;
+            self.edx = info;
+            self.ecx = context;
+            self.eflags &= !0x500;
             let _ = restorer;
         }
         #[cfg(target_arch = "riscv64")]
@@ -324,7 +409,7 @@ mod tests {
         assert_eq!(frame.syscall_args(), args);
         assert_eq!(
             frame.pc(),
-            0x1234 - if cfg!(target_arch = "x86_64") { 2 } else { 4 }
+            0x1234 - if cfg!(any(target_arch = "x86_64", target_arch = "x86")) { 2 } else { 4 }
         );
     }
 }

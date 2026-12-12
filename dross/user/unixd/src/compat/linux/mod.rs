@@ -5,6 +5,8 @@ pub mod abi;
 pub mod call;
 pub mod exec;
 pub mod fs;
+#[cfg(any(target_arch = "x86", test))]
+pub mod i386;
 pub mod sock;
 pub mod syscall;
 
@@ -461,7 +463,7 @@ fn clone(p: &Arc<Process>, f: &Frame, flags: u64, stack: u64, ptid: u64, ctid: u
             .fs_base
             .load(core::sync::atomic::Ordering::Relaxed)
     };
-    if cfg!(target_arch = "x86_64") && fs >= dross_abi::USER_TOP {
+    if cfg!(any(target_arch = "x86_64", target_arch = "x86")) && fs >= dross_abi::USER_TOP {
         return Err(EINVAL);
     }
     let regs = f.child(stack, fs).words();

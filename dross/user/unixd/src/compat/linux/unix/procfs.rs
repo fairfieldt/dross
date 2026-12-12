@@ -325,6 +325,44 @@ fn cpuinfo_text() -> String {
     }
     out
 }
+/// What Linux reports of a 32-bit x86 processor that programs read: its identification, the model name where the
+/// CPU has one (a Pentium has no brand string) and the feature flags `hwcap` offers.
+#[cfg(target_arch = "x86")]
+fn cpuinfo_text() -> String {
+    let vendor = cpu::cpuid(0, 0);
+    let vendor: Vec<u8> = [vendor.1, vendor.3, vendor.2].into_iter().flat_map(u32::to_le_bytes).collect();
+    let signature = cpu::cpuid(1, 0).0;
+    let (mut family, mut model, stepping) = (signature >> 8 & 15, signature >> 4 & 15, signature & 15);
+    if family == 15 {
+        family += signature >> 20 & 0xff;
+    }
+    if family >= 6 {
+        model |= (signature >> 16 & 15) << 4;
+    }
+    let mut brand = Vec::new();
+    if cpu::cpuid(0x8000_0000, 0).0 >= 0x8000_0004 {
+        for leaf in 0x8000_0002u32..=0x8000_0004 {
+            let r = cpu::cpuid(leaf, 0);
+            brand.extend([r.0, r.1, r.2, r.3].into_iter().flat_map(u32::to_le_bytes));
+        }
+    }
+    let text = |bytes: &[u8]| String::from(String::from_utf8_lossy(bytes).trim_matches(|c: char| c == '\0' || c == ' '));
+    let name = if brand.is_empty() { alloc::format!("{} family {family} model {model}", text(&vendor)) } else { text(&brand) };
+    let flags: Vec<&str> = [(0, "fpu"), (4, "tsc"), (8, "cx8"), (15, "cmov"), (23, "mmx")]
+        .into_iter()
+        .filter(|(bit, _)| cpu::hwcap() >> bit & 1 != 0)
+        .map(|(_, name)| name)
+        .collect();
+    let mut out = String::new();
+    for processor in 0..crate::smp::online() {
+        out.push_str(&alloc::format!(
+            "processor\t: {processor}\nvendor_id\t: {}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {name}\nstepping\t: {stepping}\nflags\t\t: {}\n\n",
+            text(&vendor),
+            flags.join(" "),
+        ));
+    }
+    out
+}
 /// `sysinfo(2)`, which `free` and `uptime` use.
 pub fn dispatch(p: &Arc<Process>, n: u64, a: [u64; 6]) -> Option<R> {
     if n != 99 {
