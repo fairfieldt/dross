@@ -13,6 +13,8 @@ for arg in "$@"; do
         -Wl,--verbose|-Wl,--warn-common|-Wl,-Map,*) ;;
         # Zig takes -march and -mtune as the CPU to build for, so a package's own would replace the one named here.
         -march=*|-mtune=*) [ -n "$cpu" ] || set -- "$@" "$arg" ;;
+        # LLVM's retpoline thunks hold LFENCE, which that CPU lacks (OpenSSH's configure asks for them).
+        -mretpoline) [ -n "$cpu" ] || set -- "$@" "$arg" ;;
         *) set -- "$@" "$arg" ;;
     esac
 done
