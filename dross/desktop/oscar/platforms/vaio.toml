@@ -142,11 +142,11 @@ drivers = [
     # %writable=1.
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
     "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @ata=block %writable=1 %stop-ms=15000 %end-stop=1",
-    "service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=5 %writable=1 @bootslots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1 @bootview=view4 %file4=/dross/boot.img %partition4=5",
+    "service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=5 %writable=1 @bootslots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1 @bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536",
     # The booted image's paged files: boot.bin's `paged/` members, which GRUB never loads (the fonts but NotoSans and
-    # NotoSansMono, Regular and Bold), read through filedisk's read-only view of the slots (`view4`) as they are
-    # touched (dross_rt::protocol::boot_image), for the resource service (`bootimage`) and boot-update
-    # (`bootimage2`), which refuses an install that would remove the clusters it reads.
+    # NotoSansMono, Regular and Bold), read through filedisk's read-only view of the slots (`view4`, with a 64 KiB
+    # window: a fault reads no more) as they are touched (dross_rt::protocol::boot_image), for the resource service
+    # (`bootimage`) and boot-update (`bootimage2`), which refuses an install that would remove the clusters it reads.
     "service boot-image @bootview=image @bootimage=serve @bootimage2=serve2 %slot=$dross-boot-slot",
     # The chipset's watchdog, which GRUB arms before it starts a trial image: on a trial start (the kernel's
     # dross-boot-slot, from GRUB) ali-watchdog stops it once boot-update confirms the trial; otherwise it leaves it.
