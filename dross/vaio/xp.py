@@ -5,6 +5,8 @@ The user's rule for this machine: XP and the disk's layout stay as they are, so 
 partition table are never written. XP's own loader (NTLDR) gets one more line in C:\\boot.ini, which loads GRUB from
 files (C:\\g2ldr.mbr, then C:\\g2ldr), and GRUB loads the kernel and the boot bundle from C:\\dross with
 i586/disk.py's menu. XP stays the default, so a machine left alone boots XP; choosing Dross takes the arrow keys.
+`--data` puts the data disk at C:\\dross\\data.img (filedisk serves it to fsd) on the first install only: it holds the
+user's files from then on, and a later install keeps it unless given --replace-data.
 `uninstall` puts boot.ini back as it was and removes the files.
 
 The VAIO is reached through XP's telnet service on the cable (XP at 192.168.77.2, this machine at 192.168.77.1).
@@ -13,7 +15,7 @@ After every XP boot someone at its keyboard starts that service once: `net start
 from this machine, fetched there by a small VBScript; the server listens only while a command runs.
 
   xp.py status
-  xp.py install KERNEL BUNDLE G2LDR G2LDR_MBR
+  xp.py install KERNEL BUNDLE G2LDR G2LDR_MBR [--data DATA_IMG [--replace-data]]
   xp.py uninstall
   xp.py run COMMAND...        (one cmd.exe command line, for looking around)
   xp.py fetch REMOTE LOCAL    (a file from the VAIO, byte for byte)
@@ -44,7 +46,10 @@ BOOT_INI = 'C:\\boot.ini'
 SAVED_BOOT_INI = DIR + '\\boot.ini.before-dross'
 ENTRY = 'C:\\g2ldr.mbr="Dross"'
 FILES = {'kernel': DIR + '\\kernel', 'bundle': DIR + '\\bundle', 'grub.cfg': DIR + '\\grub.cfg',
-         'g2ldr': 'C:\\g2ldr', 'g2ldr.mbr': 'C:\\g2ldr.mbr'}
+         'g2ldr': 'C:\\g2ldr', 'g2ldr.mbr': 'C:\\g2ldr.mbr', 'data.img': DIR + '\\data.img'}
+# The most one fetch brings: XMLHTTP holds a whole reply in memory, and the VAIO has 112 MB. A bigger file (the data
+# disk) comes in pieces of this size, each appended to it in place.
+PIECE = 16 << 20
 
 
 def grub_cfg(halt=False):
@@ -210,11 +215,14 @@ class Served:
                 self.end_headers()
 
             def do_GET(self):
-                path = files.get(self.path.lstrip('/'))
-                if path is None:
+                piece = files.get(self.path.lstrip('/'))
+                if piece is None:
                     self.send_error(404)
                     return
-                data = Path(path).read_bytes()
+                path, offset, length = piece
+                with open(path, 'rb') as file:
+                    file.seek(offset)
+                    data = file.read(length)
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/octet-stream')
                 self.send_header('Content-Length', str(len(data)))
@@ -289,15 +297,28 @@ def scripts(xp):
             xp.check(f'>>{DIR}\\{name} echo {line}')
 
 
+def pieces(length):
+    """(offset, length) of each fetch for a file of LENGTH bytes: one for an empty file."""
+    return [(offset, min(PIECE, length - offset)) for offset in range(0, length, PIECE)] or [(0, 0)]
+
+
 def put(xp, files):
-    """Copies {local path: path on the VAIO} there, checking each size."""
+    """Copies {local path: path on the VAIO} there, checking each size. A file over PIECE comes in pieces: the first
+    fetched as the file, each next one beside it and appended with `copy /y /b FILE+PIECE` (no destination: the first
+    file is appended to)."""
     scripts(xp)
-    named = {f'{i}': local for i, local in enumerate(files)}
+    named = {f'{i}.{k}': (local, *piece) for i, local in enumerate(files)
+             for k, piece in enumerate(pieces(Path(local).stat().st_size))}
     with Served(named):
-        for name, local in named.items():
+        for i, local in enumerate(files):
             remote = files[local]
-            xp.check(f'cscript //nologo {DIR}\\fetch.vbs http://{SELF}:{PORT}/{name} {remote}', 600)
             want = Path(local).stat().st_size
+            for k in range(len(pieces(want))):
+                target = remote if k == 0 else remote + '.piece'
+                xp.check(f'cscript //nologo {DIR}\\fetch.vbs http://{SELF}:{PORT}/{i}.{k} {target}', 600)
+                if k:
+                    xp.check(f'copy /y /b {remote}+{target}', 600)
+                    xp.check(f'del {target}')
             got = size(xp, remote)
             if got != want:
                 raise RuntimeError(f'{remote} on the VAIO has {got} bytes, not {want}')
@@ -338,12 +359,19 @@ def write_boot_ini(xp, text):
                            f'{SAVED_BOOT_INI} has the original')
 
 
-def install(xp, kernel, bundle, g2ldr, g2ldr_mbr, halt=False):
+def install(xp, kernel, bundle, g2ldr, g2ldr_mbr, halt=False, data=None, replace_data=False):
     with tempfile.TemporaryDirectory() as scratch:
         cfg = Path(scratch) / 'grub.cfg'
         cfg.write_text(grub_cfg(halt))
-        put(xp, {kernel: FILES['kernel'], bundle: FILES['bundle'], cfg: FILES['grub.cfg'], g2ldr: FILES['g2ldr'],
-                 g2ldr_mbr: FILES['g2ldr.mbr']})
+        files = {kernel: FILES['kernel'], bundle: FILES['bundle'], cfg: FILES['grub.cfg'], g2ldr: FILES['g2ldr'],
+                 g2ldr_mbr: FILES['g2ldr.mbr']}
+        # The data disk holds the user's files once Dross has run: only the first install puts it.
+        if data and not replace_data and size(xp, FILES['data.img']) is not None:
+            print(f'xp.py: {FILES["data.img"]} is there already, with the user\'s files: kept (--replace-data puts '
+                  'this build\'s in its place)')
+        elif data:
+            files[data] = FILES['data.img']
+        put(xp, files)
     current = boot_ini(xp)
     # The first install keeps boot.ini as XP had it, for uninstall: the bytes just read, sent back, because `copy`
     # doesn't see a hidden system file.
@@ -416,6 +444,8 @@ def main():
     for name in ('kernel', 'bundle', 'g2ldr', 'g2ldr_mbr'):
         i.add_argument(name, type=Path)
     i.add_argument('--end-halt', action='store_true', help='a run that passes halts with its log on the screen')
+    i.add_argument('--data', type=Path, help='the data disk, for C:\\dross\\data.img if it is not there yet')
+    i.add_argument('--replace-data', action='store_true', help="put --data in place of the one there, the user's files and all")
     commands.add_parser('uninstall')
     r = commands.add_parser('run')
     r.add_argument('words', nargs='+')
@@ -433,7 +463,7 @@ def main():
             output, _ = xp.run(f'dir C:\\g2ldr* {DIR}')
             print(output)
         elif args.command == 'install':
-            install(xp, args.kernel, args.bundle, args.g2ldr, args.g2ldr_mbr, args.end_halt)
+            install(xp, args.kernel, args.bundle, args.g2ldr, args.g2ldr_mbr, args.end_halt, args.data, args.replace_data)
         elif args.command == 'uninstall':
             uninstall(xp)
         elif args.command == 'fetch':

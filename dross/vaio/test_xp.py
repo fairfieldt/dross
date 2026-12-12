@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """xp.py's boot.ini edits, which must leave every byte of XP's file but Dross's one line as it was."""
+import contextlib
+import io
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -62,6 +65,99 @@ class BootIni(unittest.TestCase):
         self.assertIn('multiboot /dross/kernel', cfg)
         self.assertIn('module /dross/bundle', cfg)
         self.assertIn('ntldr /ntldr', cfg)
+
+
+class FakeXp:
+    """XP's telnet as install and put use it: each command recorded, the files on C: as {path: size}. A fetch makes
+    its file as big as `whole` says it ends up (pieces included)."""
+
+    def __init__(self, files=None):
+        self.commands = []
+        self.files = dict(files or {})
+        self.whole = {}
+
+    def check(self, command, seconds=60):
+        self.commands.append(command)
+        if 'fetch.vbs http' in command:
+            remote = command.rsplit(' ', 1)[1]
+            self.files[remote] = self.whole.get(remote, 0)
+        return ''
+
+    def run(self, command, seconds=60):
+        self.commands.append(command)
+        for remote, length in self.files.items():
+            if f'"{remote}"' in command:
+                return f'{length}\r\n', 0
+        return 'File Not Found\r\n', 1
+
+
+class Install(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.dir = Path(self.scratch.name)
+        self.saved = xp.Served, xp.PIECE, xp.boot_ini, xp.write_boot_ini
+
+        class Served:
+            def __init__(self, files):
+                Install.served = files
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *arguments):
+                pass
+        xp.Served = Served
+        xp.boot_ini = lambda remote: xp.add_entry(XP)
+        xp.write_boot_ini = lambda remote, text: None
+        self.local = {}
+        for name, length in [('kernel', 5), ('bundle', 9), ('g2ldr', 3), ('g2ldr.mbr', 2), ('data.img', 10)]:
+            (self.dir / name).write_bytes(bytes(range(length)))
+            self.local[name] = self.dir / name
+
+    def tearDown(self):
+        xp.Served, xp.PIECE, xp.boot_ini, xp.write_boot_ini = self.saved
+        self.scratch.cleanup()
+
+    def install(self, remote, **kwargs):
+        # What the VAIO has once each fetch and append is done: the sizes put() checks.
+        remote.whole.update({xp.FILES[name]: path.stat().st_size for name, path in self.local.items()})
+        remote.whole[xp.FILES['grub.cfg']] = len(xp.grub_cfg())
+        remote.files[xp.SAVED_BOOT_INI] = len(XP)
+        with contextlib.redirect_stdout(io.StringIO()):
+            xp.install(remote, self.local['kernel'], self.local['bundle'], self.local['g2ldr'], self.local['g2ldr.mbr'],
+                       **kwargs)
+
+    def test_first_install_puts_the_data_disk_in_pieces(self):
+        xp.PIECE = 4
+        remote = FakeXp()
+        self.install(remote, data=self.local['data.img'])
+        image = xp.FILES['data.img']
+        fetches = [c for c in remote.commands if 'fetch.vbs http' in c and c.endswith(('data.img', 'data.img.piece'))]
+        self.assertEqual([c.rsplit(' ', 1)[1] for c in fetches], [image, image + '.piece', image + '.piece'])
+        self.assertEqual([c for c in remote.commands if c.startswith(f'copy /y /b {image}')],
+                         [f'copy /y /b {image}+{image}.piece'] * 2)
+        self.assertEqual(remote.commands.count(f'del {image}.piece'), 2)
+        served = sorted(piece[1:] for piece in Install.served.values() if piece[0] == self.local['data.img'])
+        self.assertEqual(served, [(0, 4), (4, 4), (8, 2)])
+
+    def test_a_later_install_keeps_the_users_data_disk(self):
+        image = xp.FILES['data.img']
+        remote = FakeXp({image: 10})
+        self.install(remote, data=self.local['data.img'])
+        self.assertFalse([c for c in remote.commands if 'fetch.vbs' in c and image in c])
+        self.assertNotIn(self.local['data.img'], [piece[0] for piece in Install.served.values()])
+
+    def test_replace_data_puts_it_over_the_users(self):
+        image = xp.FILES['data.img']
+        remote = FakeXp({image: 10})
+        self.install(remote, data=self.local['data.img'], replace_data=True)
+        self.assertTrue([c for c in remote.commands if 'fetch.vbs' in c and c.endswith(image)])
+
+    def test_small_files_come_whole(self):
+        remote = FakeXp()
+        self.install(remote)
+        self.assertFalse([c for c in remote.commands if c.startswith('copy /y /b')])
+        self.assertEqual(sorted(Install.served), [f'{i}.0' for i in range(5)])
 
 
 if __name__ == '__main__':

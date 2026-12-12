@@ -475,8 +475,10 @@ def install(name):
 # see XP answer on the cable again once Dross's session has ended. The rest is for a person at the VAIO.
 
 VAIO = DROSS/'vaio'
-# What `install` puts on C: from the build: the kernel and bundle, and GRUB's loader for XP's boot menu.
+# What `install` puts on C: from the build: the kernel and bundle, and GRUB's loader for XP's boot menu; and the data
+# disk, which xp.py puts only where there is none yet (it holds the user's files from the first session on).
 VAIO_FILES = ('kernel', 'desktop.bundle', 'g2ldr', 'g2ldr.mbr')
+VAIO_DATA = 'data.img'
 VAIO_CHOOSE = ("At the VAIO, in Windows' boot menu (it waits 10 s, then starts XP): choose Dross with the arrow keys and "
                "press Enter. GRUB starts Dross 3 s later.")
 VAIO_END = ("At the VAIO: choose Restart in the launcher's power menu (or type reboot in the Terminal) to come back to "
@@ -500,11 +502,11 @@ def xp_answers(timeout=3):
 
 
 def install_vaio(name, built, dry=False):
-    """vaio/xp.py install with the last build: the kernel, bundle and GRUB's loader onto C:, Dross in XP's boot menu.
-    `dry`: everything up to the cable (the build's files fetched and checked against its record), then says what it
-    would run."""
+    """vaio/xp.py install with the last build: the kernel, bundle and GRUB's loader onto C:, Dross in XP's boot menu,
+    and the data disk if C: has none. `dry`: everything up to the cable (the build's files fetched and checked against
+    its record), then says what it would run."""
     artifacts = built['image']['artifacts']
-    missing = [f for f in VAIO_FILES if f not in artifacts]
+    missing = [f for f in (*VAIO_FILES, VAIO_DATA) if f not in artifacts]
     if missing:
         raise SystemExit(f'{name}: the build of {built["source"][:12]} has no {" or ".join(missing)}. XP\'s boot menu '
                          'starts GRUB from C:\\g2ldr.mbr and C:\\g2ldr, which i586/build-graph.py makes with '
@@ -517,19 +519,19 @@ def install_vaio(name, built, dry=False):
     host, directory = built['directory'].split(':', 1)
     sys.path.insert(0, str(DROSS/'tools'))
     import pinned
-    for file in VAIO_FILES:
+    for file in (*VAIO_FILES, VAIO_DATA):
         source = f'{directory}/{file}' if local(host) else f'{host}:{directory}/{file}'
         run(['cp' if local(host) else 'scp', *([] if local(host) else ['-q']), source, out/file])
         if pinned.file_sha256(out/file) != artifacts[file]['sha256']:
             raise SystemExit(f'{name}: {file} from {host} is not what the build recorded; nothing was installed')
+    command = [sys.executable, VAIO/'xp.py', 'install', *(out/f for f in VAIO_FILES), '--data', out/VAIO_DATA]
     if dry:
-        say(f'{name}: build {built["source"][:12]}: {", ".join(VAIO_FILES)} fetched to {out} and checked against its '
-            f'record')
-        say(f'{name}: would run, over the cable to XP at the VAIO: '
-            f'{shlex.join(map(str, [sys.executable, VAIO/"xp.py", "install", *(out/f for f in VAIO_FILES)]))}')
+        say(f'{name}: build {built["source"][:12]}: {", ".join((*VAIO_FILES, VAIO_DATA))} fetched to {out} and checked '
+            f'against its record')
+        say(f'{name}: would run, over the cable to XP at the VAIO: {shlex.join(map(str, command))}')
         return
     say(f'{name}: installing {built["source"][:12]} on C: through XP over the cable ({out})')
-    run([sys.executable, VAIO/'xp.py', 'install', *(out/f for f in VAIO_FILES)])
+    run(command)
     save(STATE/name/'installed.json', {'source': built['source'], 'out': str(out), 'installed_utc': stamp(),
                                         'bundle_sha256': artifacts['desktop.bundle']['sha256']})
     say(f'{name}: installed {built["source"][:12]}; Dross is in XP\'s boot menu. Start it with: cargo xtask run {name}')

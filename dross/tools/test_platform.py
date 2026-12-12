@@ -399,7 +399,7 @@ HALLOW_LOG = '''6,182,438642,-;fsd: ext4 ready
 '''
 
 
-VAIO_ARTIFACTS = {name: {'bytes': 1, 'sha256': str(n)*64} for n, name in enumerate(platform.VAIO_FILES)}
+VAIO_ARTIFACTS = {name: {'bytes': 1, 'sha256': str(n)*64} for n, name in enumerate((*platform.VAIO_FILES, platform.VAIO_DATA))}
 
 
 class Vaio(unittest.TestCase):
@@ -435,9 +435,12 @@ class Vaio(unittest.TestCase):
                 mock.patch('pinned.file_sha256', side_effect=lambda path: next(digests)):
             platform.install('vaio')
         calls = [c.args[0] for c in command.call_args_list]
-        self.assertEqual([c[0] for c in calls[:4]], ['scp']*4)
-        self.assertEqual(calls[4][1:3], [platform.VAIO/'xp.py', 'install'])
-        self.assertEqual([Path(f).name for f in calls[4][3:]], list(platform.VAIO_FILES))
+        self.assertEqual([c[0] for c in calls[:5]], ['scp']*5)
+        self.assertEqual(calls[5][1:3], [platform.VAIO/'xp.py', 'install'])
+        self.assertEqual([Path(f).name for f in calls[5][3:7]], list(platform.VAIO_FILES))
+        # The data disk, which xp.py puts only where C: has none.
+        self.assertEqual(calls[5][7], '--data')
+        self.assertEqual(Path(calls[5][8]).name, 'data.img')
         self.assertEqual(json.loads((self.state/'vaio/installed.json').read_text())['source'], SHA)
 
     def test_install_dry_run_checks_each_file_and_sends_nothing_over_the_cable(self):
@@ -447,7 +450,7 @@ class Vaio(unittest.TestCase):
         with mock.patch.object(platform, 'run') as command, mock.patch.object(platform, 'say', said.append), \
                 mock.patch('pinned.file_sha256', side_effect=lambda path: next(digests)):
             platform.main(['install', 'vaio', '--dry-run'])
-        self.assertEqual([c.args[0][0] for c in command.call_args_list], ['scp']*4)
+        self.assertEqual([c.args[0][0] for c in command.call_args_list], ['scp']*5)
         self.assertTrue(any('would run' in line and 'xp.py install' in line for line in said))
         self.assertFalse((self.state/'vaio/installed.json').exists())
 
