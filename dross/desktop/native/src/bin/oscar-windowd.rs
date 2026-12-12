@@ -22,7 +22,7 @@ fn main(bootstrap: Handle) -> i32 {
             }
         }
         if let Some(accelerated) = engine.as_mut() {
-            if accelerated.render(server, display) {
+            if accelerated.render(server, display).is_some() {
                 return Ok(());
             }
             dross_rt::println!("windowd: engine: failed; the CPU draws from now on");

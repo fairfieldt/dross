@@ -101,17 +101,19 @@ impl Accelerated {
             times: Times::new("engine"),
         })
     }
-    /// Draws what changed and shows it. False if the engine failed: what's on the screen is then unknown.
-    pub fn render(&mut self, server: &mut Server, display: &mut Display) -> bool {
+    /// Draws what changed and shows it: the rectangles redrawn, or None if the engine failed, when what's on the screen
+    /// is unknown.
+    pub fn render(&mut self, server: &mut Server, display: &mut Display) -> Option<Vec<Rect>> {
         let start = sys::clock();
         self.driver.engine_ns = 0;
+        self.driver.failed = false;
         let mut device = Device { driver: &mut self.driver, display };
-        let (result, _) = server.render_damage_accelerated(&mut self.accel, &mut device);
+        let (result, damage) = server.render_damage_accelerated(&mut self.accel, &mut device);
         display.show();
         let ok = result.is_ok() && !self.driver.failed;
         let counts = result.unwrap_or_else(|counts| counts);
         self.times.frame(sys::clock().saturating_sub(start), self.driver.engine_ns, counts, self.accel.used_bytes());
-        ok
+        ok.then_some(damage)
     }
 }
 
