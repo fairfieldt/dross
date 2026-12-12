@@ -25,18 +25,28 @@ def run(args,cwd=here,env=None,log=None,input=None):
   with open(out/log,'w') as f:subprocess.run(list(map(str,args)),cwd=cwd,env=env,stdout=f,stderr=subprocess.STDOUT,input=input,text=isinstance(input,str),check=True)
  else:subprocess.run(list(map(str,args)),cwd=cwd,env=env,check=True)
 # Alpine's minirootfs: musl's dynamic linker and Alpine's dynamically linked BusyBox, which stage.py copies out as
-# guest data (never run on the host).
-alpine=('alpine-minirootfs','3.24.3',f'https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/{arch.name}/alpine-minirootfs-3.24.3-{arch.name}.tar.gz',arch.alpine_sha256)
+# guest data (never run on the host). Where Alpine's programs are for a newer CPU (architecture.py), the musl release
+# Alpine has, as source, for the dynamic linker built below.
+libc=('alpine-minirootfs','3.24.3',f'https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/{arch.name}/alpine-minirootfs-3.24.3-{arch.name}.tar.gz',arch.alpine_sha256)
+if not arch.alpine_sha256:libc=('musl','1.2.6','https://musl.libc.org/releases/musl-1.2.6.tar.gz','d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a')
 def fetch(url,sha):
  archive=cache/url.rsplit('/',1)[1]
  if not archive.exists():
   temporary=archive.with_suffix('.download');urllib.request.urlretrieve(url,temporary);temporary.replace(archive)
  if hashlib.sha256(archive.read_bytes()).hexdigest()!=sha:raise SystemExit(f'Checksum mismatch: {archive}')
-fetch(*alpine[2:])
+fetch(*libc[2:])
 for source,name in [('probe/main.c','unix-probe'),('probe/sigwait.c','sigwait-check'),('probe/teardown.c','teardown-check'),('probe/initctl.c','initctl'),('../linux/abi-test.c','linux-abi')]:
  run([here/'cc','-O2','-static',here/source,'-o',out/name])
-run(['zig','cc','-target',f'{arch.name}-linux-musl','-O2','-shared','-fPIC',dross/'linux/dyntest/lib.c','-o',out/'libdrosstest.so'])
-run(['zig','build-exe','-target',f'{arch.name}-linux-musl','-dynamic','-lc','-O','ReleaseSmall',dross/'linux/dyntest/main.c',f'-femit-bin={out}/dyntest'])
+run(['zig','cc',*arch.zig,'-O2','-shared','-fPIC',dross/'linux/dyntest/lib.c','-o',out/'libdrosstest.so'])
+run(['zig','build-exe',*arch.zig,'-dynamic','-lc','-O','ReleaseSmall',dross/'linux/dyntest/main.c',f'-femit-bin={out}/dyntest'])
+if not arch.alpine_sha256:
+ # musl's dynamic linker: configured and compiled as musl's Makefile has it, and linked by musl-loader.mk.
+ source=sources/'musl-1.2.6'
+ if not source.exists():
+  with tarfile.open(cache/'musl-1.2.6.tar.gz') as tar:tar.extractall(sources,filter='data')
+ env=os.environ.copy();env['CC']=str(here/'cc')
+ run(['./configure',f'--target={arch.name}-linux-musl','--disable-static'],source,env,log='musl-config.log')
+ run(['make',f'-j{jobs}','-f','Makefile','-f',here/'musl-loader.mk',f'LOADER={out/arch.loader}','ZIG_TARGET='+' '.join(arch.zig),out/arch.loader],source,log='musl-build.log')
 
 # Go, for linux/gocheck, which checks what Go programs need of the Linux interface. Nothing else here uses it.
 if arch.name == 'x86_64':
@@ -72,7 +82,10 @@ if 'LINUX_REBOOT_CMD_RESTART2' not in text:
 (source/'allno.config').unlink(missing_ok=True)
 run(['make','allnoconfig','HOSTCC=cc'],source,log='busybox-config-base.log')
 config=(source/'.config').read_text()
-for line in (here/'busybox.config').read_text().splitlines():
+lines=(here/'busybox.config').read_text().splitlines()
+# What a 64-bit long gives the other architectures: file offsets as wide as musl's are everywhere, and expr's numbers.
+if arch.bits == 32:lines+=['CONFIG_LFS=y','CONFIG_EXPR_MATH_SUPPORT_64=y']
+for line in lines:
  if '=' not in line:continue
  key,value=line.split('=',1);pattern=re.compile(r'^(?:'+key+r'=.*|# '+key+r' is not set)$',re.M)
  if pattern.search(config):config=pattern.sub(line,config)
@@ -87,6 +100,8 @@ env=os.environ.copy();env.update(CC=str(here/'cc'),AR='zig ar',RANLIB='zig ar s'
 run(['./configure',f'--host={arch.name}-linux-musl','--disable-zlib','--disable-syslog','--disable-lastlog','--disable-utmp','--disable-utmpx','--disable-wtmp','--disable-wtmpx','--enable-static'],source,env,log='dropbear-config.log')
 run(['make',f'-j{jobs}','PROGRAMS=dropbear dropbearkey dropbearconvert dbclient','AR=zig ar','RANLIB=zig ar s'],source,env,log='dropbear-build.log')
 env=os.environ.copy();env['CARGO_TARGET_DIR']=str(out/'kernel')
+# Cargo builds for this tree's own target specifications only where it allows what is not yet stable.
+if arch.target_specs:env['RUSTC_BOOTSTRAP']='1'
 if arch.name == 'riscv64':
  run(['cargo','build','--locked','-p','init','--target',arch.native,'--release'],dross,env)
  env['DROSS_RV_INIT']=str(out/'kernel'/arch.native/'release/init')
@@ -94,11 +109,13 @@ if arch.name == 'aarch64':
  run(['cargo','build','--locked','-p','init','--target',arch.native,'--release'],dross,env)
  env['DROSS_A64_INIT']=str(out/'kernel'/arch.native/'release/init')
  run(['cargo','build','--locked','-p','dross','--target',arch.kernel,'--release'],dross,env)
-run(['cargo','build','--locked']+([] if arch.name == 'aarch64' else ['-p','dross'])+['-p','pcid','-p','dross-serviced','-p','dross-unixd','--target',arch.native,'--release'],dross,env)
+if arch.name == 'i586':
+ run(['cargo','build','--locked','-p','dross',*arch.cargo_target(arch.kernel),'--release'],dross,env)
+run(['cargo','build','--locked']+([] if arch.kernel_target else ['-p','dross'])+['-p','pcid','-p','dross-serviced','-p','dross-unixd',*arch.cargo_target(arch.native),'--release'],dross,env)
 if arch.name == 'x86_64':
  run(['cargo','build','--locked','-p','dross-boot','--target','x86_64-unknown-uefi','--release'],dross,env)
 env['CARGO_TARGET_DIR']=str(out/'native')
-run(['cargo','build','--locked','--manifest-path',here/'Cargo.toml','-p','unix-init','-p','unix-nic','--target',arch.native,'--release'],dross,env)
+run(['cargo','build','--locked','--manifest-path',here/'Cargo.toml','-p','unix-init','-p','unix-nic',*arch.cargo_target(arch.native),'--release'],dross,env)
 run(['python3',dross/'netstack3/build-netd.py','--arch',arch.name])
 key=arch.linux.upper().replace('-','_')
 env[f'CARGO_TARGET_{key}_LINKER']='rust-lld';env[f'CARGO_TARGET_{key}_RUSTFLAGS']='-C link-self-contained=yes'
@@ -115,6 +132,6 @@ except json.JSONDecodeError:
  if not match:raise SystemExit('zig env did not report lib_dir')
  zig_lib=json.loads(match[1])
 (out/'musl-COPYRIGHT').write_bytes((Path(zig_lib)/'libc/musl/COPYRIGHT').read_bytes())
-manifest={'architecture':arch.name,'native_target':arch.native,'linux_target':arch.linux,'packages':[{'name':name,'version':version,'url':url,'sha256':sha}for name,version,url,sha in packages+[alpine]]}
+manifest={'architecture':arch.name,'native_target':arch.native,'linux_target':arch.linux,'packages':[{'name':name,'version':version,'url':url,'sha256':sha}for name,version,url,sha in packages+[libc]]}
 (out/'build-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
 run(['python3',here/'stage.py','--arch',arch.name])

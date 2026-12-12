@@ -198,3 +198,10 @@ BIOS's memory map. The kernel refuses that range as device memory and tells pcid
 
 There is no hardware entropy on these CPUs: the bundle carries the seed (`entropy.seed`), and the kernel mixes
 in the boot's clock readings so that two boots of one bundle differ.
+
+## Linux programs
+
+The Linux root for this architecture, BusyBox, Dropbear and the Unix personality's test programs, is
+`unix/build.py --arch i586` ([unix/README.md](../unix/README.md#32-bit-x86)). Its programs are for a Pentium too:
+C through Zig's `x86-linux-musl` with `-mcpu=pentium`, Rust through `i586-unknown-linux-musl`. Staging checks every
+one with `check-instructions.py`.

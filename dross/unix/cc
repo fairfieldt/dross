@@ -1,9 +1,19 @@
 #!/bin/sh
-# Zig's ELF linker does not implement GNU ld's diagnostic-only --warn-common.
+arch=${DROSS_LINUX_ARCH:-x86_64}
+case "$arch" in
+    x86_64|riscv64|aarch64) target=$arch-linux-musl; cpu= ;;
+    # Zig's name for 32-bit x86, which it builds for a Pentium 4 unless told. This root is for any 586 (i586/README.md).
+    i586) target=x86-linux-musl; cpu=-mcpu=pentium ;;
+    *) echo "unsupported Linux architecture: $arch" >&2; exit 2 ;;
+esac
 for arg in "$@"; do
     shift
-    case "$arg" in -Wl,--verbose|-Wl,--warn-common|-Wl,-Map,*) ;; *) set -- "$@" "$arg" ;; esac
+    case "$arg" in
+        # Zig's ELF linker does not implement GNU ld's diagnostic-only --warn-common.
+        -Wl,--verbose|-Wl,--warn-common|-Wl,-Map,*) ;;
+        # Zig takes -march and -mtune as the CPU to build for, so a package's own would replace the one named here.
+        -march=*|-mtune=*) [ -n "$cpu" ] || set -- "$@" "$arg" ;;
+        *) set -- "$@" "$arg" ;;
+    esac
 done
-arch=${DROSS_LINUX_ARCH:-x86_64}
-case "$arch" in x86_64|riscv64|aarch64) ;; *) echo "unsupported Linux architecture: $arch" >&2; exit 2 ;; esac
-exec zig cc -target "$arch-linux-musl" "$@"
+exec zig cc -target "$target" $cpu "$@"
