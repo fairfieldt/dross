@@ -167,6 +167,32 @@ def live_toolkit_symbols(record, crates, globals_, work):
     return symbols, out
 
 
+# The toolkit script's loaded output sections.
+LOADED = ('.text', '.rodata', '.data', '.init_array', '.bss')
+
+
+def crate_bytes(map_path):
+    """{crate: bytes} of what a link map puts in the output's sections, by the crate each input section came from
+    (`(own)` for objects of no crate's rlib, `(linker)` for what the linker made)."""
+    found, output = {}, None
+    for line in Path(map_path).read_text(errors='replace').splitlines():
+        m = MAP_LINE.match(line)
+        if not m:
+            continue
+        text = m.group(5)
+        if not text.startswith(' '):
+            output = text.strip().split()[0]
+            continue
+        text = text.strip()
+        if output not in LOADED or ':(' not in text or not text.endswith(')'):
+            continue
+        origin = text.rsplit(':(', 1)[0]
+        rlib = re.search(r'([^/]+\.rlib)\(', origin)
+        crate = crate_of(rlib.group(1)) if rlib else ('(linker)' if origin == '<internal>' else '(own)')
+        found[crate] = found.get(crate, 0) + int(m.group(3), 16)
+    return dict(sorted(found.items(), key=lambda item: -item[1]))
+
+
 def note(kind, descriptor):
     """A `Dross` ELF note (dross_rt::StackNote's layout)."""
     name = b'Dross\0'
@@ -360,7 +386,7 @@ def link(arch, release, out, programs):
         (work / 'roots').write_text(''.join(f'-u\n{name}\n' for name in sorted(roots)))
         toolkit = out / 'oscar-toolkit'
         lld(['--gc-sections', '-O1', '-z', 'noexecstack', '-z', 'max-page-size=4096', '--no-undefined', '--entry=0',
-             '-T', work / 'toolkit.ld',
+             f'-Map={out / "oscar-toolkit.map"}', '-T', work / 'toolkit.ld',
              '-o', toolkit, f'@{work / "roots"}', work / 'id.o', *([shim] if shim else []), '--start-group',
              *sorted(rlibs.values()), '--end-group'])
         # Nothing runs a toolkit's constructors, and its statics are each process's plain data: a crate that needs
@@ -382,7 +408,7 @@ def link(arch, release, out, programs):
         note_object(work / 'needs.o', arch, TOOLKIT_NOTE, identity)
         top = min(address for address, _, _ in segments(toolkit))
         summary = {'arch': arch, 'base': TOOLKIT_BASE, 'id': identity.hex(), 'crates': sorted(crates),
-                   'toolkit': segments(toolkit), 'programs': {}}
+                   'toolkit': segments(toolkit), 'crate_bytes': crate_bytes(out / 'oscar-toolkit.map'), 'programs': {}}
         for program, record in records.items():
             path = out / program
             lld([*record.without(crates), '-o', path, work / 'needs.o', imports])
