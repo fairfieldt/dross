@@ -1,7 +1,7 @@
 # filedisk
 
-One file on a Windows partition, served as a block device: an ext4 image that Windows keeps as `C:\dross\data.img`,
-which fsd mounts. It is for a machine whose disk stays Windows' (the Sony VAIO PCG-C1MSX: XP on NTFS at sector 63,
+Files on a Windows partition, each served as a block device: an ext4 image that Windows keeps as `C:\dross\data.img`,
+which fsd mounts, and on the Sony VAIO the boot slots' FAT image `D:\dross\boot.img`, which boot-update writes. It is for a machine whose disk stays Windows' (the Sony VAIO PCG-C1MSX: XP on NTFS at sector 63,
 MBR and partition table never written), so that Dross gets a filesystem of its own without repartitioning.
 
 ```
@@ -32,8 +32,14 @@ service fsd @image=block ... %writable=1
   those types that holds another filesystem (exFAT also uses 0x07) is skipped.
 - `%writable=1`: serve writes. Without it every WRITE is refused (EROFS), and filedisk never writes the disk at all.
 
-A second file is a second line with its own two channels. Its disk server must give it a channel of its own; nothing
-in filedisk is shared between instances.
+More files of the same disk go on the same line, each with a channel and values of its own, numbered from 2 (up to
+4): `@slots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1`. A disk's server serves one client, so one run
+of filedisk serves every file of a disk, through one block client. The Sony VAIO's line serves D:'s data.img to fsd
+and D:'s boot.img to boot-update (desktop/oscar/platforms/vaio.toml). Each file is found, checked and refused on its
+own, and a refused one answers EIO while the others are served. No two files may share a byte of the disk: a file
+whose clusters meet those of a file before it on the line isn't served (`Shared`), so each client still writes only
+inside its own file. A restart of the disk's server is noticed by whichever request meets it first, and every file
+is found again then; a stopping run hands every window to the next.
 
 The image must be a whole number of 4 KiB blocks (mke2fs with 4 KiB blocks makes one). Copy it to Windows as a plain
 file with Explorer, `copy` or `xcopy`. `fsutil file createnew` alone gives a file Windows hasn't written, which is
@@ -80,6 +86,7 @@ finish, which for the system drive happens at the next restart, then shut Window
 | `NoTable`, `Gpt`, `BadTable`, `BlockSize` | no MBR, a GPT disk, an inconsistent table or EBR chain, or blocks that aren't 512 bytes | only an MBR disk of 512-byte sectors is served |
 | `NoDisk`, `Read` | the disk's server gave no disk, or refused a read | see the disk driver's log |
 | `Moved` | the disk's server restarted, and the file is no longer where it was | restart filedisk |
+| `Shared` | the file's clusters meet those of a file before it on the same line (two names of one file) | give each `%file` its own image |
 
 ## Why writing through the map is safe
 
@@ -126,7 +133,9 @@ finish, which for the system drive happens at the next restart, then shut Window
   `tools/make-fixtures.py HOST DIR` makes the fixture again. It builds FAT32 here with mtools, NTFS on HOST with
   mkntfs and libntfs-3g, and needs no root. The manifest names the tool versions and the disk's SHA-256.
 - `test-qemu.py HOST DIR` builds and boots on the 32-bit kernel (KVM on HOST, or `ACCEL=tcg CPU=pentium`). The disk
-  is VAIO-shaped, with data.img in pieces. The cases are `serve`, `readonly` and `refuse`; see its header.
+  is VAIO-shaped, with data.img in pieces. The cases are `serve`, `readonly`, `refuse` and `two` (three files on one
+  line: data.img to fsd, D:'s boot.img to boot-update, and data.img again under another name, which is refused);
+  see its header.
 
   The disk is the primary master of QEMU's PIIX IDE, driven by atad as the VAIO's will be, so filedisk is tested on
   the disk driver it will run on. Afterwards the host compares the image file with the one that went in, checks every
