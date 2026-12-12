@@ -8,12 +8,19 @@ use dross_rt::sys;
 
 /// Runs of this length are read and kept together, so small reads along a file share one command.
 pub const CHUNK: u64 = 64 << 10;
+/// The cache's memory is taken an arena at a time as it fills, and pinned from then on. A 32-bit machine has at most
+/// 512 MiB (the kernel's direct map), and the first such machine 112 MB, whose share below is 3.5 MiB: its arenas are
+/// 2 MiB.
+#[cfg(target_pointer_width = "64")]
 const ARENA: u64 = 64 << 20;
+#[cfg(target_pointer_width = "32")]
+const ARENA: u64 = 2 << 20;
 /// The most this holds, once read: nothing asks for it back, so a share of the machine that a program won't miss.
 /// A kernel build reads 590 MiB (results/selfhost-perf/lad5), the toolchain's libraries most of it; results/selfhost-perf/cap
 /// has what less costs it.
 const MACHINE_SHARE: u64 = 32;
-const SMALLEST: u64 = 64 << 20;
+/// At least one arena, whatever the share comes to.
+const SMALLEST: u64 = ARENA;
 const LARGEST: u64 = 1 << 30;
 const NONE: u32 = u32::MAX;
 

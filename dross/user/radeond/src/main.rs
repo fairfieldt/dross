@@ -1,0 +1,457 @@
+//! radeond: the display driver for ATI's RV100, the Radeon 7000/VE (PCI 1002:5159 and 515a) and Mobility M6 (4c59
+//! and 4c5a, the Sony VAIO PCG-C1MSX's), serving the scanout protocol (SCANOUT, user/scanout) as vm-display does: the
+//! window server acquires a 32-bit surface in video memory and draws into it, so PRESENT only counts frames.
+//!
+//! The mode. With a flat panel lit (LVDS_GEN_CNTL's LVDS_ON), the panel's own timing from the video BIOS's
+//! flat-panel table, which must agree with the panel size the BIOS's registers drive; with no usable table, the
+//! BIOS's own mode if it is the panel's, unscaled. With no panel, VESA CVT reduced blanking at the graph's `%width` x
+//! `%height` (QEMU's ati-vga, which has neither). The pixel clock keeps the PLL's dividers if they give it to within
+//! 0.5%, else takes the panel table's, else searches within the BIOS's PLL limits (lib.rs, bios.rs, pll.rs). The
+//! panel's LVDS power and backlight stay as the BIOS left them. A mode that can't be justified isn't set: radeond
+//! says why, leaves the BIOS's mode and the kernel's console on the screen, and refuses ACQUIRE with ENODEV.
+//!
+//! The surface sits at the end of video memory (8 MiB where CONFIG_MEMSIZE reads 0, as the M6's does), clear of the
+//! firmware's framebuffer at its start, where the kernel's console goes on drawing unseen. A run that finds the
+//! registers already holding its mode writes none of them, so a restart keeps the picture; a run init stopped hands
+//! the window server's lease to the next, and the run after a crash tells the window server its lease has ended.
+//! No interrupt is used, and the chip's are masked.
+//!
+//! init.conf, the window server's line taking the other end of `scanout`:
+//!
+//! ```text
+//! physical vbios 0xc0000 0x10000
+//! channel scanout
+//! service radeond @scanout=scanout @boot-log=boot-log @vbios=vbios
+//! ```
+//!
+//! and on a card with no panel, `%width=W %height=H` on the service line (user/radeond/tests/qemu.conf).
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::{format, string::String, vec::Vec};
+use bootinfo::{PixelFormat, splash::{Layout, Rotation}};
+use dross_abi::{rights, vm};
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, deadline::Duration, pci::{Mmio, Pci}, println, service::Service, sys, thread};
+use oscar_scanout::{self as scanout, Info, Session, Step};
+use radeond::{Mode, Surface, Timing, bios, pll::{self, Dividers, Limits}, reg::*, stretched, unscaled};
+
+dross_rt::main!(main);
+
+const VENDOR: u16 = 0x1002;
+const DEVICES: [u16; 4] = [0x4c59, 0x4c5a, 0x5159, 0x515a];
+/// The video BIOS's window, which init.conf's `physical vbios` line grants.
+const VBIOS: u64 = 0xc0000;
+const VBIOS_BYTES: u64 = 0x10000;
+/// The M6's video memory, which its CONFIG_MEMSIZE reports as 0 (vaio/HARDWARE.md, quirk 3).
+const ASSUMED_VRAM: u64 = 8 << 20;
+/// Bits of CRTC_GEN_CNTL and CRTC_EXT_CNTL that radeond sets, and the timing registers' fields.
+const GEN_BITS: u32 = CRTC_DBL_SCAN_EN | CRTC_INTERLACE_EN | CRTC_CSYNC_EN | CRTC_PIX_WIDTH | CRTC_CUR_EN
+    | CRTC_EXT_DISP_EN | CRTC_EN | CRTC_DISP_REQ_EN_B;
+const BLANK: u32 = CRTC_DISPLAY_DIS | CRTC_HSYNC_DIS | CRTC_VSYNC_DIS;
+const EXT_BITS: u32 = VGA_ATI_LINEAR | XCRT_CNT_EN | BLANK;
+const H_TOTAL_DISP: u32 = 0x01ff_03ff;
+const H_SYNC: u32 = 0x00bf_1fff;
+const V_TOTAL_DISP: u32 = 0x07ff_07ff;
+const V_SYNC: u32 = 0x009f_07ff;
+
+/// The chip's registers, and its PLL's through CLOCK_CNTL_INDEX and CLOCK_CNTL_DATA.
+struct Chip(Mmio);
+
+impl Chip {
+    fn read(&self, register: usize) -> u32 {
+        self.0.read32(register)
+    }
+    fn write(&self, register: usize, value: u32) {
+        self.0.write32(register, value)
+    }
+    fn modify(&self, register: usize, clear: u32, set: u32) {
+        self.write(register, self.read(register) & !clear | set)
+    }
+    /// An RV100 needs 5 ms after each PLL data access, or a later access can hang it (radeon_driver.c,
+    /// CHIP_ERRATA_PLL_DELAY).
+    fn pll(&self, index: u8) -> u32 {
+        self.0.write8(CLOCK_CNTL_INDEX, index & 0x3f);
+        let value = self.read(CLOCK_CNTL_DATA);
+        thread::sleep(Duration::from_millis(5));
+        value
+    }
+    fn set_pll(&self, index: u8, value: u32) {
+        self.0.write8(CLOCK_CNTL_INDEX, index & 0x3f | PLL_WR_EN);
+        self.write(CLOCK_CNTL_DATA, value);
+        thread::sleep(Duration::from_millis(5));
+    }
+    fn modify_pll(&self, index: u8, clear: u32, set: u32) {
+        let value = self.pll(index);
+        self.set_pll(index, value & !clear | set)
+    }
+    /// The pixel clock's dividers as they are: PPLL_REF_DIV and the PPLL_DIV_n that CLOCK_CNTL_INDEX selects.
+    fn dividers(&self) -> Dividers {
+        let selected = self.0.read8(CLOCK_CNTL_INDEX + 1) & 3;
+        Dividers::read(self.pll(PPLL_REF_DIV), self.pll(PPLL_DIV_0 + selected))
+    }
+    fn timing(&self) -> Timing {
+        Timing {
+            h_total_disp: self.read(CRTC_H_TOTAL_DISP),
+            h_sync_strt_wid: self.read(CRTC_H_SYNC_STRT_WID),
+            v_total_disp: self.read(CRTC_V_TOTAL_DISP),
+            v_sync_strt_wid: self.read(CRTC_V_SYNC_STRT_WID),
+        }
+    }
+}
+
+/// What a run sets: the mode, its dividers, and whether it drives the panel.
+struct Plan {
+    mode: Mode,
+    dividers: Dividers,
+    reference: u32,
+    panel: bool,
+}
+
+fn describe(mode: &Mode) -> String {
+    format!("{}x{} at {} kHz, {} x {}, syncs {}-{} and {}-{}, {}.{:03} Hz", mode.width, mode.height, mode.clock,
+            mode.h_total, mode.v_total, mode.h_sync_start, mode.h_sync_end, mode.v_sync_start, mode.v_sync_end,
+            mode.refresh() / 1000, mode.refresh() % 1000)
+}
+
+/// Decides the mode from the BIOS's tables, the BIOS's registers and the graph's size, logging what each says.
+fn plan(chip: &Chip, rom: Option<&[u8]>, graph: Option<(u32, u32)>) -> Result<Plan, String> {
+    let bios = match rom.map(bios::parse) {
+        Some(Ok(bios)) => {
+            println!("radeond: video BIOS for {VENDOR:04x}:{:04x}, {} KiB", bios.device, bios.bytes / 1024);
+            Some(bios)
+        }
+        Some(Err(error)) => {
+            println!("radeond: video BIOS: {error}");
+            None
+        }
+        None => None,
+    };
+    let limits = match bios.as_ref().map(|bios| bios.limits) {
+        Some(Ok(limits)) => {
+            println!("radeond: BIOS PLL: reference {} kHz, divider {}, VCO {}-{} kHz, input {}-{} kHz", limits.reference,
+                     limits.reference_divider, limits.vco_min, limits.vco_max, limits.input_min, limits.input_max);
+            limits
+        }
+        other => {
+            println!("radeond: BIOS PLL: {}; using xf86-video-ati's defaults", other.map_or("no video BIOS", |r| r.unwrap_err()));
+            Limits::DEFAULT
+        }
+    };
+    let (lvds, control) = (chip.read(LVDS_GEN_CNTL), chip.read(CRTC_GEN_CNTL));
+    let current = chip.dividers();
+    // The extended CRTC's registers describe the BIOS's mode only while it scans out from them.
+    let running = (control & (CRTC_EXT_DISP_EN | CRTC_EN) == CRTC_EXT_DISP_EN | CRTC_EN)
+        .then(|| chip.timing().mode(current.clock(limits.reference)));
+    println!("radeond: BIOS left LVDS_GEN_CNTL {lvds:#010x}, CRTC_GEN_CNTL {control:#010x}, PLL dividers {}/{}/{} ({} kHz), {}",
+             current.reference, current.feedback, current.post, current.clock(limits.reference),
+             running.as_ref().map_or(String::from("no extended mode"), describe));
+    let mut table_dividers = None;
+    let mode = if lvds & LVDS_ON != 0 {
+        if lvds & LVDS_SEL_CRTC2 != 0 {
+            return Err("the panel is on the second CRTC, which radeond does not drive".into());
+        }
+        let driven = stretched(chip.read(FP_HORZ_STRETCH), chip.read(FP_VERT_STRETCH))
+            .or(running.map(|mode| (mode.width, mode.height)));
+        let panel = bios.map(|bios| bios.panel).unwrap_or(Err("no video BIOS"));
+        let table = panel.as_ref().map_err(|error| *error).and_then(|panel| {
+            let id = core::str::from_utf8(&panel.id).unwrap_or("?").trim_end();
+            println!("radeond: panel table: \"{id}\", {}x{}, dividers {:?}", panel.width, panel.height, panel.dividers);
+            table_dividers = panel.dividers;
+            if driven.is_some_and(|size| size != (panel.width, panel.height)) {
+                return Err("its size is not the one the BIOS drives");
+            }
+            panel.mode
+        });
+        match (table, running) {
+            (Ok(mode), _) => {
+                println!("radeond: panel mode from the table: {}", describe(&mode));
+                if running.is_some_and(|running| Timing::of(&running) != Timing::of(&mode)) {
+                    println!("radeond: the BIOS's mode differs from the table's");
+                }
+                mode
+            }
+            (Err(error), Some(running)) if driven == Some((running.width, running.height)) && running.check().is_ok() => {
+                println!("radeond: panel table: {error}; keeping the BIOS's own mode, which is the panel's size");
+                running
+            }
+            (Err(error), _) => return Err(format!("panel table: {error}, and the BIOS's mode is not the panel's own")),
+        }
+    } else {
+        let (width, height) = graph.ok_or("no panel is lit and the graph gives no %width and %height")?;
+        let mode = Mode::reduced_blanking(width, height).map_err(|error| format!("{width}x{height}: {error}"))?;
+        println!("radeond: no panel; CVT reduced blanking for the graph's size: {}", describe(&mode));
+        mode
+    };
+    let dividers = if current.check(&limits, mode.clock).is_ok() {
+        current
+    } else if let Some(dividers) = table_dividers.filter(|dividers| dividers.check(&limits, mode.clock).is_ok()) {
+        dividers
+    } else {
+        pll::search(&limits, mode.clock).map_err(|error| format!("PLL for {} kHz: {error}", mode.clock))?
+    };
+    Ok(Plan { mode, dividers, reference: limits.reference, panel: lvds & LVDS_ON != 0 })
+}
+
+/// The registers that hold a plan, as (register, value, the fields compared), in the order they are written.
+fn registers(chip: &Chip, plan: &Plan, surface: &Surface) -> Vec<(usize, u32, u32)> {
+    let timing = Timing::of(&plan.mode);
+    let ext = chip.read(CRTC_EXT_CNTL) & CRTC_CRT_ON | VGA_ATI_LINEAR | XCRT_CNT_EN;
+    let mut state = alloc::vec![
+        (CRTC_H_TOTAL_DISP, timing.h_total_disp, H_TOTAL_DISP),
+        (CRTC_H_SYNC_STRT_WID, timing.h_sync_strt_wid, H_SYNC),
+        (CRTC_V_TOTAL_DISP, timing.v_total_disp, V_TOTAL_DISP),
+        (CRTC_V_SYNC_STRT_WID, timing.v_sync_strt_wid, V_SYNC),
+        (CRTC_OFFSET, surface.offset as u32, 0x07ff_ffff),
+        (CRTC_PITCH, surface.pitch_register(), 0x7ff),
+    ];
+    if plan.panel {
+        let (horizontal, vertical) = unscaled(chip.read(FP_HORZ_STRETCH), chip.read(FP_VERT_STRETCH), &plan.mode);
+        state.extend([
+            (FP_HORZ_STRETCH, horizontal, !0),
+            (FP_VERT_STRETCH, vertical, !0),
+            (CRTC_MORE_CNTL, 0, !0),
+            (FP_HORZ_VERT_ACTIVE, 0, !0),
+            (FP_CRTC_H_TOTAL_DISP, timing.h_total_disp, H_TOTAL_DISP),
+            (FP_H_SYNC_STRT_WID, timing.h_sync_strt_wid, H_SYNC),
+            (FP_CRTC_V_TOTAL_DISP, timing.v_total_disp, V_TOTAL_DISP),
+            (FP_V_SYNC_STRT_WID, timing.v_sync_strt_wid, V_SYNC),
+        ]);
+    }
+    state.extend([
+        (CRTC_GEN_CNTL, CRTC_EXT_DISP_EN | CRTC_EN | CRTC_PIX_WIDTH_32BPP, GEN_BITS),
+        (CRTC_EXT_CNTL, ext, EXT_BITS),
+    ]);
+    state
+}
+
+/// Sets the plan in xf86-video-ati's order (legacy_crtc.c: RADEONRestoreCrtcRegisters, RADEONRestoreRMXRegisters,
+/// RADEONRestorePLLRegisters, then the CRTC's DPMS on): the CRTC stopped and blanked while its registers change.
+fn set(chip: &Chip, plan: &Plan, state: &[(usize, u32, u32)]) {
+    let [rest @ .., (_, control, _), (_, ext, _)] = state else { unreachable!() };
+    let off = control & !CRTC_EN;
+    chip.write(CRTC_GEN_CNTL, off | CRTC_DISP_REQ_EN_B);
+    chip.write(CRTC_EXT_CNTL, ext | BLANK);
+    chip.write(CRTC_OFFSET_CNTL, 0);
+    for &(register, value, _) in rest {
+        chip.write(register, value);
+    }
+    chip.modify(DISP_MERGE_CNTL, DISP_RGB_OFFSET_EN, 0);
+    chip.write(CRTC_GEN_CNTL, off);
+    if chip.dividers() != plan.dividers {
+        set_pll(chip, plan);
+    }
+    // 32-bit pixels go through the palette: an identity ramp of 10-bit levels in the first CRTC's palette.
+    chip.modify(DAC_CNTL2, DAC2_PALETTE_ACC_CTL, 0);
+    chip.modify(DAC_CNTL, 0, DAC_8BIT_EN | DAC_MASK_ALL);
+    for level in 0..256u32 {
+        chip.0.write8(PALETTE_INDEX, level as u8);
+        let level = level << 2 | level >> 6;
+        chip.write(PALETTE_30_DATA, level << 20 | level << 10 | level);
+    }
+    chip.write(CRTC_GEN_CNTL, *control);
+    chip.write(CRTC_EXT_CNTL, *ext);
+}
+
+/// Programs PPLL_DIV_3 and selects it (legacy_crtc.c, RADEONRestorePLLRegisters): the pixel clock runs from the
+/// CPU clock while the PLL is held in reset and takes the dividers in an atomic update.
+fn set_pll(chip: &Chip, plan: &Plan) {
+    let dividers = plan.dividers;
+    let updating = PPLL_RESET | PPLL_ATOMIC_UPDATE_EN | PPLL_VGA_ATOMIC_UPDATE_EN;
+    chip.modify_pll(VCLK_ECP_CNTL, VCLK_SRC_SEL, VCLK_SRC_SEL_CPUCLK);
+    chip.modify_pll(PPLL_CNTL, updating | PPLL_PVG, updating | dividers.gain(plan.reference) << 11);
+    chip.modify(CLOCK_CNTL_INDEX, 0, PLL_DIV_SEL);
+    chip.modify_pll(PPLL_REF_DIV, PPLL_REF_DIV_MASK, dividers.reference);
+    chip.modify_pll(PPLL_DIV_3, PPLL_FB_DIV | PPLL_POST_DIV, dividers.register());
+    // The update bit reads as set until the PLL has taken the dividers.
+    let settled = || (0..100).any(|_| chip.pll(PPLL_REF_DIV) & PPLL_ATOMIC_UPDATE == 0);
+    let before = settled();
+    chip.modify_pll(PPLL_REF_DIV, 0, PPLL_ATOMIC_UPDATE);
+    if !(before && settled()) {
+        println!("radeond: the PLL's divider update never finished");
+    }
+    chip.set_pll(HTOTAL_CNTL, 0);
+    chip.modify_pll(PPLL_CNTL, updating | PPLL_SLEEP, 0);
+    thread::sleep(Duration::from_millis(50));
+    chip.modify_pll(VCLK_ECP_CNTL, VCLK_SRC_SEL, VCLK_SRC_SEL_PPLLCLK);
+    let read = chip.dividers();
+    println!("radeond: PLL set to {}/{}/{} ({} kHz); it reads back {}/{}/{}", dividers.reference, dividers.feedback,
+             dividers.post, dividers.clock(plan.reference), read.reference, read.feedback, read.post);
+}
+
+/// The surface the window server draws into.
+struct Display {
+    memory: Handle,
+    pixels: *mut u32,
+    width: u32,
+    height: u32,
+    surface: Surface,
+}
+
+type Splash = (Layout, scanout::boot::BootLog);
+
+/// The first run's picture, drawn before the mode shows it: the boot log's splash, or black.
+fn first_picture(b: &Bootstrap, display: &Display) -> Option<Splash> {
+    let surface = display.surface;
+    let splash = scanout::boot::BootLog::source(b).and_then(|source| {
+        let layout = Layout::new(display.width as usize, display.height as usize, surface.pitch as usize, surface.bytes,
+                                 PixelFormat::Bgr, Rotation::Normal)?;
+        // SAFETY: the surface is mapped for its whole size, and nothing scans it out or holds it yet.
+        layout.draw(|i, color| unsafe { display.pixels.add(i).write_volatile(color) });
+        Some((layout, scanout::boot::BootLog::new(source)))
+    });
+    if splash.is_none() {
+        // SAFETY: as above.
+        (0..(surface.bytes / 4) as usize).for_each(|i| unsafe { display.pixels.add(i).write_volatile(0) });
+    }
+    dross_rt::io::device_fence();
+    splash
+}
+
+/// Plans, places the surface, draws the first run's picture and sets the mode: the display and the splash, or why
+/// there is no display. `framebuffer` is the video memory BAR's grant and its physical address.
+fn start(b: &Bootstrap, chip: &Chip, framebuffer: (Handle, u64), vram: u64, run: u64)
+    -> Result<(Display, Option<Splash>), String> {
+    let rom = b.handle("vbios").and_then(|grant| {
+        let mapped = sys::mem_physical(grant, VBIOS, VBIOS_BYTES)
+            .and_then(|memory| sys::vm_map(memory, 0, VBIOS_BYTES, 0, vm::READ));
+        mapped.map_err(|error| println!("radeond: video BIOS window: {error:?}")).ok()
+    });
+    // SAFETY: the mapping is VBIOS_BYTES long and stays for the process's life; nothing writes the BIOS's image.
+    let rom = rom.map(|address| unsafe { core::slice::from_raw_parts(address as *const u8, VBIOS_BYTES as usize) });
+    let graph = b.value_u64("width").zip(b.value_u64("height")).map(|(w, h)| (w as u32, h as u32));
+    let plan = plan(chip, rom, graph)?;
+    let (width, height) = (plan.mode.width, plan.mode.height);
+    let surface = Surface::place(vram, width, height).map_err(|error| format!("{width}x{height} in {vram} bytes: {error}"))?;
+    let memory = sys::mem_physical(framebuffer.0, framebuffer.1 + surface.offset, surface.bytes)
+        .map_err(|error| format!("surface memory: {error:?}"))?;
+    let pixels = sys::vm_map(memory, 0, surface.bytes, 0, vm::READ | vm::WRITE)
+        .map_err(|error| format!("surface mapping: {error:?}"))? as *mut u32;
+    let display = Display { memory, pixels, width, height, surface };
+    let state = registers(chip, &plan, &surface);
+    if state.iter().all(|&(register, value, fields)| chip.read(register) & fields == value & fields) {
+        println!("radeond: the registers already hold {width}x{height} at {:#x}; run {run} keeps the picture", surface.offset);
+        if chip.dividers() != plan.dividers {
+            set_pll(chip, &plan);
+        }
+        return Ok((display, None));
+    }
+    // A later run's surface holds what the window server drew, which the new mode shows as it was.
+    let splash = if run == 1 { first_picture(b, &display) } else { None };
+    set(chip, &plan, &state);
+    println!("radeond: set {width}x{height}, 32 bits, pitch {}, at {:#x} of {} bytes of video memory", surface.pitch,
+             surface.offset, vram);
+    Ok((display, splash))
+}
+
+fn main(boot: Handle) -> i32 {
+    let b = Bootstrap::read(boot).expect("radeond bootstrap");
+    let mut service = Service::from(&b);
+    let run = service.start();
+    let pci = Pci::with_timeout(b.handle("pci").expect("pcid connection"), 2000);
+    let found = DEVICES.iter().find_map(|&id| pci.find(VENDOR, id, 0).ok()).ok_or(Error::NotFound);
+    let device = match found.and_then(|bdf| pci.open(bdf)) {
+        Ok(device) => device,
+        Err(error) => {
+            println!("radeond: no RV100: {error:?}");
+            return 1;
+        }
+    };
+    let chip = Chip(device.map_bar(2).expect("register BAR"));
+    // No interrupt is used; the line (IRQ 9 on the VAIO) may be another device's too.
+    chip.write(GEN_INT_CNTL, 0);
+    let command = device.config_read(4, 2).expect("command");
+    if command & 2 == 0 {
+        device.config_write(4, 2, command | 2).expect("memory decoding");
+    }
+    let bar = device.info.bars[0];
+    let vram = match chip.read(CONFIG_MEMSIZE) {
+        0 => ASSUMED_VRAM,
+        bytes => bytes as u64,
+    }.min(bar.size);
+    let display = device.bar_grant(0).map_err(|error| format!("framebuffer BAR: {error:?}"))
+        .and_then(|grant| start(&b, &chip, (grant, bar.phys), vram, run));
+    let (display, mut splash) = match display {
+        Ok((display, splash)) => (Some(display), splash),
+        Err(why) => {
+            println!("radeond: leaving the BIOS's mode: {why}");
+            (None, None)
+        }
+    };
+    println!("radeond: {:04x}:{:04x} at {}, run {run}", VENDOR, device.info.device, dross_rt::pci::bdf_string(device.bdf()));
+    let channel = b.handle("scanout").expect("scanout channel");
+    let notify = sys::notify_create().unwrap();
+    sys::channel_bind(channel, notify, 1).unwrap();
+    if let Some(stop) = service.stop_channel() {
+        sys::channel_bind(stop, notify, 2).unwrap();
+    }
+    // A run init stopped hands the window server's lease to the next, which carries on with it; after a crash, any
+    // lease an earlier run gave is over.
+    let mut session = match service.handoff() {
+        Some(handoff) if handoff.bytes.len() == 5 => {
+            let frame = u32::from_le_bytes(handoff.bytes[1..5].try_into().unwrap());
+            println!("radeond: resumed the scanout lease, held {}, frame {frame}", handoff.bytes[0]);
+            Session::resumed(handoff.bytes[0] != 0, frame)
+        }
+        _ => {
+            if run > 1 {
+                let _ = sys::channel_write(channel, &scanout::LEASE_ENDED, &[]);
+            }
+            Session::default()
+        }
+    };
+    let mut request = [0u8; 8];
+    loop {
+        let deadline = splash.as_ref().map_or(dross_rt::FOREVER, |(_, log)| log.deadline());
+        let bits = sys::notify_wait(notify, deadline).unwrap_or(0);
+        if bits & 2 != 0 && service.stop_requested() {
+            let mut state = [session.held() as u8, 0, 0, 0, 0];
+            state[1..].copy_from_slice(&session.frame().to_le_bytes());
+            println!("radeond: stopping, handing over the lease: {:?}", service.stopped(&state, &[]));
+            return 0;
+        }
+        loop {
+            let n = match sys::channel_read(channel, &mut request, &mut [], 0) {
+                Ok((n, _)) => n,
+                Err(Error::PeerClosed) => return 0,
+                Err(_) => break,
+            };
+            let Some(decoded) = scanout::decode(&request[..n]) else {
+                let _ = sys::channel_write(channel, &scanout::status_reply(scanout::EINVAL), &[]);
+                continue;
+            };
+            let _ = match (session.step(decoded), &display) {
+                (Step::Refuse(status), _) if matches!(decoded, scanout::Request::Present) =>
+                    sys::channel_write(channel, &scanout::present_reply(status, session.frame()), &[]),
+                (Step::Refuse(status), _) => sys::channel_write(channel, &scanout::status_reply(status), &[]),
+                (Step::Acquire, None) => sys::channel_write(channel, &scanout::status_reply(scanout::ENODEV), &[]),
+                (Step::Acquire, Some(display)) => {
+                    match sys::dup(display.memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER) {
+                        Ok(surface) => {
+                            // ACQUIRE hands over the shown surface, so stop drawing before replying.
+                            splash = None;
+                            session.acquired();
+                            let info = Info { width: display.width, height: display.height, pitch: display.surface.pitch,
+                                              frame: session.frame(), bytes: display.surface.bytes };
+                            sys::channel_write(channel, &scanout::acquire_reply(&info), &[surface])
+                        }
+                        Err(_) => sys::channel_write(channel, &scanout::status_reply(scanout::EIO), &[]),
+                    }
+                }
+                // The window server draws into the scanned-out memory itself: nothing to copy or flip.
+                (Step::Present, _) => match session.presented(true) {
+                    Ok(frame) => sys::channel_write(channel, &scanout::present_reply(0, frame), &[]),
+                    Err(status) => sys::channel_write(channel, &scanout::present_reply(status, session.frame()), &[]),
+                },
+                (Step::Release, _) => sys::channel_write(channel, &scanout::status_reply(session.released(true)), &[]),
+                (Step::Released, _) => sys::channel_write(channel, &scanout::status_reply(0), &[]),
+            };
+        }
+        if let (Some((layout, log)), Some(display)) = (&mut splash, &display)
+            && let Some(log) = log.update(sys::clock())
+        {
+            // SAFETY: no client holds the surface while the splash is up.
+            layout.draw_log(log, |i, color| unsafe { display.pixels.add(i).write_volatile(color) });
+            dross_rt::io::device_fence();
+        }
+    }
+}

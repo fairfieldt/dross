@@ -19,6 +19,18 @@ cd dross/unix
 SMP=1 ./run-qemu.sh
 ```
 
+### 32-bit x86
+
+`./build.py --arch i586` builds the same root for the 32-bit x86 port ([../i586/README.md](../i586/README.md)), in
+`target/i586/`, with nothing in it that needs more than a Pentium: C through `cc` (Zig's `x86-linux-musl` with
+`-mcpu=pentium`, and a package's own `-march` dropped), Rust through `i586-unknown-linux-musl`. Alpine's x86 is
+built for a later CPU (its musl has FUCOMI, its BusyBox SSE2), so the build compiles musl 1.2.6's dynamic linker,
+`/lib/ld-musl-i386.so.1`, from the pinned source (`musl-loader.mk`), and this root has no Alpine BusyBox.
+`stage.py` checks every program it stages but the kernel with `../i586/check-instructions.py` and puts the root's
+programs in without symbols or debug sections, because the machine has 112 MB: the root is about 3.6 MB. The Go
+check (`gocheck`) is x86-64 only. musl's `fenv` uses the SSE control register only where `AT_HWCAP` has SSE, so
+the personality must give 32-bit programs the CPU's own CPUID bits there.
+
 Regenerable build output and downloaded source stay under this workspace's
 `target/` or ignored `vendor-cache/`. Retain keys in `~/.config/dross/` and copy
 images, manifests and test evidence needed later to private `results/` storage. In particular, this does not

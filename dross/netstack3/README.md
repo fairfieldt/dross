@@ -25,7 +25,9 @@ python3 build-netd.py
 
 The script prepares pinned sources, uses this directory's toolchain and release
 profile, and stages `unix-netd` and `native-net-test` under the Unix workspace's
-native output directory. `../unix/build.sh` calls it automatically. The normal
+native output directory. `../unix/build.sh` calls it automatically. `--arch`
+chooses `x86_64` (the default), `aarch64`, `riscv64` or `i586`; the last builds
+core and alloc with the service from the toolchain's `rust-src`. The normal
 Unix/QEMU test image runs native capability tests before the Linux and SSH tests.
 Native UDP, IPv6 and DNS are implemented. The Linux adapter also has IPv4 ICMP
 echo sockets, which ping uses; ICMPv6 echo (ping6) is not done. With `dhcp 1` the service keeps an IPv4

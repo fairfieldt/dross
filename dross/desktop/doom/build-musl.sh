@@ -6,8 +6,11 @@ arch=${DROSS_LINUX_ARCH:-x86_64}
 case "$arch" in
     riscv64) rust_target=riscv64gc-unknown-linux-musl; static=' -C target-feature=+crt-static' ;;
     aarch64) rust_target=aarch64-unknown-linux-musl; static=' -C target-feature=+crt-static' ;;
+    # Zig calls 32-bit x86 "x86" and would otherwise pick a CPU newer than a Pentium.
+    i586) rust_target=i586-unknown-linux-musl; static=' -C target-feature=+crt-static'; zig_target='x86-linux-musl -mcpu=pentium' ;;
     *) rust_target=$arch-unknown-linux-musl; static= ;;
 esac
+zig_target=${zig_target:-$arch-linux-musl}
 tools=target/doom-tools/$arch
 mkdir -p "$tools"
 cat > "$tools/cc" <<CC
@@ -16,7 +19,7 @@ for arg in "\$@"; do
     shift
     case "\$arg" in --target=*) ;; *) set -- "\$@" "\$arg" ;; esac
 done
-exec zig cc -target $arch-linux-musl "\$@"
+exec zig cc -target $zig_target "\$@"
 CC
 cat > "$tools/ar" <<'AR'
 #!/bin/sh
@@ -30,6 +33,11 @@ export "AR_$name=$PWD/$tools/ar"
 export "CARGO_TARGET_${key}_LINKER=rust-lld"
 export "CARGO_TARGET_${key}_RUSTFLAGS=-C link-self-contained=yes$static"
 cargo build --release --target "$rust_target" -p oscar-doom --bins ${DOOM_FEATURES:+--features "$DOOM_FEATURES"}
+# The build fails if a program holds an instruction a Pentium lacks (i586/README.md).
+if [ "$arch" = i586 ]; then
+    release=target/$rust_target/release
+    python3 -B ../i586/check-instructions.py "$release/oscar-doom" "$release/oscar-scanoutcheck" "$release/oscar-windowcheck"
+fi
 python3 - <<'PY'
 from pathlib import Path
 import hashlib,urllib.request,zipfile

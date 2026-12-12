@@ -1,0 +1,218 @@
+//! The channel with a bus-master engine: which disks go by DMA and in which mode, how transfers are cut and moved,
+//! and how a DMA command that fails or never ends hands the run to programmed I/O.
+use super::*;
+
+/// QEMU's PIIX3 as the firmware left it: commands of 256 sectors, EXT ones too.
+fn as_left() -> Engine {
+    engine(Modes::AsLeft, true, task::MOST)
+}
+
+/// The C1MSX's ALi M5229 at revision C4: modes the driver sets, up to Ultra DMA 5 (2 on a 40-wire cable), 255
+/// sectors a command, EXT commands in programmed I/O.
+fn ali(most: u8) -> Engine {
+    engine(Modes::Set(most), false, 255)
+}
+
+fn with_engine(devices: [Option<Device>; 2], engine: Engine) -> Channel<Fake> {
+    let mut hw = fake(devices);
+    hw.engine = Some(engine);
+    let mut channel = Channel::new(hw);
+    channel.start();
+    channel
+}
+
+fn timings(channel: &Channel<Fake>) -> &[(usize, Option<u8>)] {
+    &channel.hw.engine.as_ref().unwrap().timings
+}
+
+#[test]
+fn a_disk_on_a_controller_as_the_firmware_left_it_goes_by_dma_in_the_mode_it_is_set_to() {
+    let mut channel = with_engine([Some(disk(modern(1 << 20))), Some(cdrom())], as_left());
+    assert_eq!(drive(&channel, 0).udma, Some(5));
+    assert!(matches!(channel.position(1), Position::Refused(Refusal::Atapi(_))));
+    assert!(channel.position(0).to_string().ends_with("write cache on, Ultra DMA 5"), "{}", channel.position(0));
+    assert!(channel.hw.commands.iter().all(|&(_, command, ..)| command != SET_FEATURES), "the disk's mode is kept");
+    assert!(timings(&channel).is_empty(), "and the controller's");
+    let (before, interrupts) = (channel.hw.commands.len(), channel.counts.interrupts);
+    let mut read = vec![0u8; 600 * SECTOR];
+    assert_eq!(channel.read(0, 100, &mut read), Ok(()));
+    assert_eq!(read, expected(100, 600));
+    let data = expected(9, 300);
+    assert_eq!(channel.write(0, 2000, &data), Ok(()));
+    assert_eq!(channel.read(0, 2000, &mut read[..300 * SECTOR]), Ok(()));
+    assert_eq!(read[..300 * SECTOR], data[..]);
+    let given: Vec<_> = channel.hw.commands[before..].iter().map(|&(_, command, lba, count)| (command, lba, count)).collect();
+    assert_eq!(given, [
+        (READ_DMA, 100, 256),
+        (READ_DMA, 356, 256),
+        (READ_DMA, 612, 88),
+        (WRITE_DMA, 2000, 256),
+        (WRITE_DMA, 2256, 44),
+        (READ_DMA, 2000, 256),
+        (READ_DMA, 2256, 44),
+    ]);
+    assert_eq!((channel.counts.dma, channel.counts.interrupts - interrupts, channel.counts.unsignalled), (7, 7, 0));
+    assert!(channel.hw.log.is_empty(), "{:?}", channel.hw.log);
+    ended_well(&channel);
+}
+
+#[test]
+fn our_disk_on_the_ali_is_set_to_the_fastest_mode_its_cable_carries_controller_first() {
+    for (most, mode) in [(5, 5), (2, 2)] {
+        let mut channel = with_engine([Some(disk(mk8026gax())), None], ali(most));
+        assert_eq!(drive(&channel, 0).udma, Some(mode));
+        assert_eq!(channel.hw.given(0), [(0, IDENTIFY_DEVICE), (0, SET_MULTIPLE_MODE), (0, IDENTIFY_DEVICE), (0, SET_FEATURES), (0, IDENTIFY_DEVICE)]);
+        assert_eq!(channel.hw.commands[3].3, 0x40 | mode as usize, "Ultra DMA in SET FEATURES' count");
+        assert_eq!(timings(&channel), [(0, Some(mode))]);
+        assert_eq!(channel.hw.device(0).udma, Some(mode));
+        // 255 sectors to a command, all 28-bit on a disk without 48-bit addresses, to its last sector.
+        let before = channel.hw.commands.len();
+        let mut read = vec![0u8; 600 * SECTOR];
+        assert_eq!(channel.read(0, MK8026GAX_SECTORS - 600, &mut read), Ok(()));
+        assert_eq!(read, expected(MK8026GAX_SECTORS - 600, 600));
+        let last = MK8026GAX_SECTORS - 1;
+        assert_eq!(channel.write(0, last, &expected(3, 1)), Ok(()));
+        let given: Vec<_> = channel.hw.commands[before..].iter().map(|&(_, command, lba, count)| (command, lba, count)).collect();
+        let first = MK8026GAX_SECTORS - 600;
+        assert_eq!(given, [(READ_DMA, first, 255), (READ_DMA, first + 255, 255), (READ_DMA, first + 510, 90), (WRITE_DMA, last, 1)]);
+        assert_eq!(channel.hw.device(0).sector(last)[..], expected(3, 1)[..]);
+        ended_well(&channel);
+    }
+}
+
+#[test]
+fn ext_transfers_go_by_dma_only_where_the_controller_carries_them() {
+    // 255 or 256 sectors below sector 2^28, then the rest past it.
+    let start = 0x0fff_fef0;
+    for (engine, last) in [(ali(5), READ_MULTIPLE_EXT), (as_left(), READ_DMA_EXT)] {
+        let mut channel = with_engine([Some(disk(modern(300_000_000))), None], engine);
+        let before = channel.hw.commands.len();
+        let mut read = vec![0u8; 400 * SECTOR];
+        assert_eq!(channel.read(0, start, &mut read), Ok(()));
+        assert_eq!(read, expected(start, 400));
+        let given: Vec<_> = channel.hw.given(before).into_iter().map(|(_, command)| command).collect();
+        assert_eq!(given, [READ_DMA, last], "below sector 2^28 by DMA either way");
+        ended_well(&channel);
+    }
+}
+
+#[test]
+fn a_dma_command_that_never_ends_hands_the_rest_of_the_run_to_programmed_io() {
+    for engine in [ali(5), as_left()] {
+        let set = engine.modes != Modes::AsLeft;
+        let mut device = disk(if set { mk8026gax() } else { modern(1 << 20) });
+        device.hangs.push((READ_DMA, 1));
+        let mut channel = with_engine([Some(device), None], engine);
+        let (before, clock) = (channel.hw.commands.len(), channel.hw.clock.get());
+        let mut read = vec![0u8; 300 * SECTOR];
+        assert_eq!(channel.read(0, 1000, &mut read), Ok(()));
+        assert_eq!(read, expected(1000, 300));
+        assert!(channel.hw.clock.get() - clock >= IO_NS, "the command had its whole time");
+        let count = if set { 255 } else { 256 };
+        assert_eq!(channel.hw.log[0], format!("master: READ DMA of {count} sectors at 1000: not ended in time, status 0xd0 (BSY DRDY DSC); attempt 1, sending it again"));
+        assert!(channel.hw.log[1].starts_with("DMA ends for this run (bus master status 0x0"), "{}", channel.hw.log[1]);
+        assert!(channel.hw.log[1].ends_with("the channel is reset, and its disks are driven in programmed I/O from now on"));
+        // The reset, the disk set up again, the command sent again in programmed I/O and the rest of the request after it.
+        let given: Vec<_> = channel.hw.given(before).into_iter().map(|(_, command)| command).collect();
+        assert_eq!(given, [READ_DMA, SET_MULTIPLE_MODE, IDENTIFY_DEVICE, READ_MULTIPLE, READ_MULTIPLE]);
+        assert_eq!((channel.counts.resets, channel.counts.retries, channel.counts.dma), (1, 1, 0));
+        assert_eq!(drive(&channel, 0).udma, None);
+        assert_eq!(timings(&channel), if set { &[(0, Some(5)), (0, None)][..] } else { &[] });
+        // And so it stays.
+        let before = channel.hw.commands.len();
+        assert_eq!(channel.write(0, 0, &expected(5, 300)), Ok(()));
+        assert_eq!(channel.hw.given(before), [(0, WRITE_MULTIPLE), (0, WRITE_MULTIPLE)]);
+        assert_eq!(channel.stop([true, false]), Stopped { flushed: true, parked: true, quiet: true });
+        ended_well(&channel);
+    }
+}
+
+#[test]
+fn a_failed_bus_transfer_or_a_bad_sector_by_dma_ends_dma_too() {
+    let mut engine = as_left();
+    engine.fails = 1;
+    let mut channel = with_engine([Some(disk(modern(1 << 20))), None], engine);
+    assert_eq!(channel.write(0, 64, &expected(1, 16)), Ok(()));
+    assert_eq!(channel.hw.device(0).sector(79)[..], expected(16, 1)[..]);
+    assert_eq!(channel.hw.log[0], "master: WRITE DMA of 16 sectors at 64: the bus-master engine failed a transfer, its status 0x03; attempt 1, sending it again");
+    assert_eq!(channel.hw.commands.last().unwrap().1, WRITE_MULTIPLE);
+    ended_well(&channel);
+    // A sector the disk can't read the first time: the error is in the log with the address, and the read is done
+    // again in programmed I/O.
+    let mut device = disk(modern(1 << 20));
+    device.bad.push((70, 0x40, 1));
+    let mut channel = with_engine([Some(device), None], as_left());
+    let mut read = vec![0u8; 16 * SECTOR];
+    assert_eq!(channel.read(0, 64, &mut read), Ok(()));
+    assert_eq!(read, expected(64, 16));
+    assert_eq!(
+        channel.hw.log[0],
+        "master: READ DMA of 16 sectors at 64: status 0x51 (DRDY DSC ERR), error 0x40 (UNC), the device's address 70; attempt 1, sending it again"
+    );
+    assert!(channel.hw.log[1].starts_with("DMA ends for this run"));
+    assert_eq!(channel.hw.commands.last().unwrap().1, READ_MULTIPLE);
+    ended_well(&channel);
+}
+
+#[test]
+fn a_disk_that_does_not_take_the_mode_stays_in_programmed_io() {
+    let mut device = disk(mk8026gax());
+    device.refuses.push(SET_FEATURES);
+    let mut channel = with_engine([Some(device), None], ali(5));
+    assert_eq!(drive(&channel, 0).udma, None);
+    assert_eq!(timings(&channel), [(0, Some(5)), (0, None)], "the controller back to programmed I/O");
+    assert_eq!(channel.hw.log, ["master: Ultra DMA 5 not taken (status 0x51 (DRDY DSC ERR), error 0x04 (ABRT)); programmed I/O"]);
+    assert_eq!(channel.counts.resets, 0, "a refusal needs no reset");
+    let before = channel.hw.commands.len();
+    assert_eq!(channel.read(0, 0, &mut [0u8; SECTOR]), Ok(()));
+    assert_eq!(channel.hw.given(before), [(0, READ_MULTIPLE)]);
+    ended_well(&channel);
+    // One that doesn't end SET FEATURES is reset and stays in programmed I/O, and after that reset neither disk
+    // is driven by DMA.
+    let mut device = disk(mk8026gax());
+    device.hangs.push((SET_FEATURES, 1));
+    let channel = with_engine([Some(device), Some(disk(mk8026gax()))], ali(5));
+    assert_eq!((drive(&channel, 0).udma, drive(&channel, 1).udma), (None, None));
+    assert_eq!(timings(&channel), [(0, Some(5)), (0, None)]);
+    assert_eq!(channel.hw.log[0], "master: Ultra DMA 5 not taken (not ended in time, status 0xd0 (BSY DRDY DSC)); programmed I/O");
+    assert_eq!(channel.hw.log[1], "slave: programmed I/O: the channel was reset during this run");
+    assert_eq!(channel.counts.resets, 1);
+    ended_well(&channel);
+    // A disk with fewer modes is set to the fastest it has.
+    let mut words = mk8026gax();
+    words[88] = 0x0007;
+    let channel = with_engine([Some(disk(words)), None], ali(5));
+    assert_eq!(drive(&channel, 0).udma, Some(2));
+    // A disk set to no mode where the firmware's timing stands is not driven by DMA.
+    let mut channel = with_engine([Some(disk(mk8026gax())), None], as_left());
+    assert_eq!(drive(&channel, 0).udma, None);
+    assert_eq!(channel.hw.log, ["master: programmed I/O: the disk is set to no Ultra DMA mode, and the firmware's controller timing is kept"]);
+    assert_eq!(channel.read(0, 0, &mut [0u8; SECTOR]), Ok(()));
+    ended_well(&channel);
+}
+
+#[test]
+fn a_start_stops_an_engine_an_earlier_run_left_running_before_its_reset() {
+    let mut engine = as_left();
+    (engine.command, engine.status, engine.described) = (START | TO_MEMORY, 0x60 | ACTIVE | FAILED | INTERRUPT, Some(SECTOR));
+    let mut hw = fake([Some(disk(modern(1 << 20))), None]);
+    hw.engine = Some(engine);
+    let mut channel = Channel::new(hw);
+    channel.start();
+    let engine = channel.hw.engine.as_ref().unwrap();
+    assert_eq!((engine.command, engine.status), (0, 0x60), "stopped, latches cleared, the capable bits kept");
+    assert_eq!(drive(&channel, 0).udma, Some(5));
+    ended_well(&channel);
+}
+
+#[test]
+fn a_stop_leaves_the_engine_stopped() {
+    let mut channel = with_engine([Some(disk(modern(1 << 20))), Some(disk(mk8026gax()))], as_left());
+    assert_eq!((drive(&channel, 0).udma, drive(&channel, 1).udma), (Some(5), None));
+    assert_eq!(channel.write(0, 0, &expected(0, 8)), Ok(()));
+    assert_eq!(channel.write(1, 0, &expected(0, 8)), Ok(()));
+    assert_eq!(channel.hw.given(channel.hw.commands.len() - 2), [(0, WRITE_DMA), (1, WRITE_MULTIPLE)], "each disk as it is set");
+    assert_eq!(channel.stop([true, true]), Stopped { flushed: true, parked: true, quiet: true });
+    assert_eq!(channel.hw.engine.as_ref().unwrap().command & START, 0);
+    ended_well(&channel);
+}

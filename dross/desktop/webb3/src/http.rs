@@ -149,7 +149,7 @@ impl<T: Transport> Exchange<T> {
     }
     /// How long the body will be, if its head has come and says.
     pub fn body_length(&self) -> Option<u64> {
-        self.response.content_length().map(|length| length as u64)
+        self.response.content_length()
     }
     /// Whoever's reading this had to stop for a while, which is no fault of the server's.
     pub fn resume(&mut self) {
