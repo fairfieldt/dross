@@ -635,8 +635,15 @@ def main(profile="deck"):
         if profile == 'deck':
             run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-keyboard',
                  '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
+        # A desktop image's own programs and the catalog's native ones are linked against one shared toolkit
+        # (desktop/tools/toolkit.py), a module of its own; the programs hold all of them, and oscar-toolkit.
+        own = [('oscar-desktop-native', 'oscar-session'), ('oscar-desktop-native', 'oscar-windowd'),
+               ('oscar-launcher', 'oscar-launcher'), *([('oscar-keyboard', 'oscar-keyboard')] if profile == 'deck' else [])]
+        shared = dict(toolkit=OUT / 'toolkit',
+                      desktop={name: ['-p', crate, '--features', 'native', '--bin', name] for crate, name in own})
         args.programs = package_apps.build(OUT, source_sha=args.source_sha, platform=profile,
-                                          musl_libc=mesa / 'lib/ld-musl-x86_64.so.1', browser=args.browser)
+                                          musl_libc=mesa / 'lib/ld-musl-x86_64.so.1', browser=args.browser,
+                                          **(shared if is_desktop(args) else {}))
         package_apps.data_tree(OUT, quake=args.quake_data,
                                source=args.source_tree or ROOT.parent, tools=args.six,
                                musl_libc=mesa / 'lib/ld-musl-x86_64.so.1', pi=args.pi, platform=profile)
@@ -705,7 +712,8 @@ def desktop_conf(args):
                                           browser_input.launcher_words()] if word)
     conf = desktop_graph.init_conf(args.profile, source_sha=args.source_sha, start=start,
                                    features=features, values=values, launcher_extra=launcher,
-                                   grant_prefix='@/usr/share/dross/apps/', packs=True)
+                                   grant_prefix='@/usr/share/dross/apps/', packs=True,
+                                   toolkit=app_catalog.TOOLKIT in getattr(args, 'programs', {}))
     return conf.splitlines()
 
 
@@ -835,10 +843,10 @@ def stage(args, mesa, target):
     if quake_check(args):
         files.update(quake_files(args, binaries))
     else:
-        files['oscar-launcher'] = (desktop / 'target/x86_64-unknown-none/release/oscar-launcher').read_bytes()
-        files['oscar-windowd'] = (desktop / 'target/x86_64-unknown-none/release/oscar-windowd').read_bytes()
+        for name in ['oscar-launcher', 'oscar-windowd', 'oscar-keyboard']:
+            files[name] = (desktop / 'target/x86_64-unknown-none/release' / name).read_bytes()
+        # The catalog's programs; a desktop image's, and its own above, linked against its toolkit (main).
         files.update(args.programs)
-        files['oscar-keyboard'] = (desktop / 'target/x86_64-unknown-none/release/oscar-keyboard').read_bytes()
     files['busybox'] = (busybox / 'busybox').read_bytes()
     wifi = getattr(args, 'wifi_credentials', None) is not None
     if wifi:
@@ -897,10 +905,11 @@ def stage_mac(args, mesa, target):
         for name in FONTS:
             files[name] = (desktop / 'fonts' / name).read_bytes()
     else:
-        files.update(args.programs)
-        files['apps.conf'] = app_catalog.apps_conf(args.profile)
         for name in ['oscar-session', 'oscar-launcher', 'oscar-windowd']:
             files[name] = (native / name).read_bytes()
+        # The catalog's programs; a desktop image's, and its own above, linked against its toolkit (main).
+        files.update(args.programs)
+        files['apps.conf'] = app_catalog.apps_conf(args.profile)
     graphics = dict(LD_LIBRARY_PATH='/usr/lib:/lib', LD_PRELOAD='/usr/lib/libgpud_drm.so',
                     VK_DRIVER_FILES='/usr/share/vulkan/icd.d/radeon_icd.x86_64.json')
     values = ' '.join(f'%{key}={value}' for key, value in graphics.items())

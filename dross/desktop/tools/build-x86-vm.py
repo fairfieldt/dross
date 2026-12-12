@@ -29,9 +29,11 @@ PLATFORM = 'x86-vm'
 WORK = ROOT / 'target/x86-vm'
 UNIX = ROOT / 'unix/target'
 NATIVE = ROOT / 'target/x86_64-unknown-none/release'
-DESKTOP = ROOT / 'desktop/target/x86_64-unknown-none/release'
 # Programs init starts from the graph, and pcid, which init starts itself as the PCI root.
 DRIVERS = ['init', 'pcid', 'usbd', 'fsd', 'nvmed', 'audiod', 'powerd']
+# The desktop's own programs: (cargo package, program).
+DESKTOP_PROGRAMS = [('oscar-desktop-native', 'oscar-session'), ('oscar-desktop-native', 'oscar-windowd'),
+                    ('oscar-launcher', 'oscar-launcher')]
 
 
 def run(command, **kwargs):
@@ -97,15 +99,16 @@ def main():
     run(['cargo', 'build', '--locked', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '-p', 'fsd', '-p', 'powerd', *release])
     for driver in ['nvmed', 'audiod']:
         run(['cargo', 'build', '--locked', '-p', driver, '--features', 'native', '--bin', driver, *release])
-    for package_name in ['oscar-desktop-native', 'oscar-launcher']:
-        run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '-p', package_name,
-             '--features', 'native', '--bins', *release])
     run(['sh', 'desktop/fonts/fetch.sh'])
     loader = WORK / 'ld-musl-x86_64.so.1'
     with tarfile.open(UNIX / 'esp/modules/rootfs.tar') as base:
         loader.write_bytes(base.extractfile('lib/ld-musl-x86_64.so.1').read())
+    # The desktop's own programs and the catalog's native ones, linked against one shared toolkit
+    # (desktop/tools/toolkit.py), a module of its own; apps holds all of them, and oscar-toolkit.
     apps = app_catalog.build(PLATFORM, dict(DROSS_MUSL_LIBC=str(loader), MUSL=str(loader)),
-                             {'oscar-browser-window': args.browser})
+                             {'oscar-browser-window': args.browser}, toolkit=WORK / 'toolkit',
+                             desktop={name: ['-p', crate, '--features', 'native', '--bin', name]
+                                      for crate, name in DESKTOP_PROGRAMS})
     shipped = app_catalog.platform(PLATFORM)
     spec = importlib.util.spec_from_file_location('tailnet_fetch', ROOT / 'linux/tailnet/fetch.py')
     tailnet_fetch = importlib.util.module_from_spec(spec)
@@ -114,14 +117,13 @@ def main():
 
     # The one desktop graph, with this platform's devices.
     conf = desktop_graph.init_conf(PLATFORM, source_sha=args.source_sha, packs=True, features={'browser'},
-                                   launcher_extra=browser_input.launcher_words())
+                                   launcher_extra=browser_input.launcher_words(), toolkit=True)
     (out / 'init.conf').write_text(conf)
     rootfs = WORK / 'rootfs.tar'
     root_archive(rootfs, tailnet)
     files = {'dross.elf': (UNIX / 'esp/dross.elf').read_bytes()}
     files.update({name: (NATIVE / name).read_bytes() for name in DRIVERS})
     files.update({name: (UNIX / 'esp/modules' / name).read_bytes() for name in ['unixd', 'serviced', 'unix-netd', 'unix-nic']})
-    files.update({name: (DESKTOP / name).read_bytes() for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher']})
     files.update({name: Path(binary).read_bytes() for name, binary in sorted(apps.items())})
     files.update({name: Path(source).read_bytes() for name, source in sorted(shipped.grant_files.items())})
     files.update({'rootfs.tar': rootfs.read_bytes(), 'init.conf': conf.encode(), 'apps.conf': app_catalog.apps_conf(PLATFORM)})
