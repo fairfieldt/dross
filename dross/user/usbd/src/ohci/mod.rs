@@ -4,6 +4,10 @@
 //! the block protocol, and the AX88179 Ethernet adapter on the `ethernet` channel (unproven: no QEMU model). One usbd
 //! runs per controller (`%controller=BDF`).
 //!
+//! `bios-usb`, if given, gets one message (`taken`) once the controller is taken from the BIOS and its keyboard
+//! emulation is off: on the VAIO, init waits for it from both runs before i8042d and acpid touch the keyboard
+//! controller and the EC (vaio/HARDWARE.md, quirk 2).
+//!
 //! Devices are set up one at a time, and every wait for a transfer serves the controller: keyboard and mouse reports
 //! are delivered where they arrive, while hub reports and root port changes wait for the main loop. `engine.rs` is
 //! the controller; this file is the bus.
@@ -896,6 +900,9 @@ pub fn run(b: Bootstrap, pci: Pci, info: Info) -> i32 {
             return 1;
         }
     };
+    if let Some(taken) = b.handle("bios-usb") {
+        let _ = sys::channel_write(taken, b"taken", &[]);
+    }
     let program = b.value("program").unwrap_or("usbd");
     // Each controller's run is its own writer on the seat.
     let writer = match b.value("controller") {
