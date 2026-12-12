@@ -9,6 +9,7 @@ use crate::Fault;
 use crate::chip::{Bus, CHUNKS, Chip};
 use crate::frame::Assembler;
 use crate::mailbox::{Mailbox, command};
+use alloc::vec::Vec;
 
 /// A size the firmware captures at, and its raw mode (parameter 0x040b; XP 0x1ccf1 for the camera input).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +63,21 @@ pub fn prepare<B: Bus>(chip: &mut Chip<B>, mailbox: &mut Mailbox) -> Result<(), 
         mailbox.set(chip, name, value)?;
     }
     Ok(())
+}
+
+/// As `prepare`, but each command sent whatever the one before did, as XP sends them (its senders don't look at the
+/// outcome): the idle command (named 0 here), then each setting, with what it did. A kit's view; it stops after three
+/// busy timeouts in a row, since the rest would only wait out theirs.
+pub fn prepare_each<B: Bus>(chip: &mut Chip<B>, mailbox: &mut Mailbox) -> Vec<(u16, Result<(), Fault>)> {
+    let mut results = Vec::new();
+    results.push((0, mailbox.command(chip, command::IDLE).map(|_| ())));
+    for (name, value) in CAMERA_INPUT {
+        if results.iter().rev().take_while(|(_, result)| *result == Err(Fault::MailboxBusy)).count() >= 3 {
+            break;
+        }
+        results.push((name, mailbox.set(chip, name, value)));
+    }
+    results
 }
 
 /// XP waits half a second after a capture stops before the next one starts.

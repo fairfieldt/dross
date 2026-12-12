@@ -37,6 +37,8 @@ pub struct Model {
     held: Option<Packet>,
     /// Set by a test: the next command's answer is preceded by this message.
     pub unasked: Option<Packet>,
+    /// `busy` was set for a message the firmware sent by itself, and clears when the host acknowledges it.
+    busy_until_acknowledged: bool,
     /// Set by a test: commands of this kind are refused with this error.
     pub refuse: Option<(u8, u16)>,
     /// Set by a test: the firmware never answers.
@@ -127,6 +129,9 @@ impl Model {
             if let Some(answer) = self.held.take() {
                 self.due.push((self.now + 500, answer));
             }
+            if core::mem::take(&mut self.busy_until_acknowledged) {
+                self.busy = 0;
+            }
             return;
         }
         if self.busy != 0 {
@@ -198,6 +203,14 @@ impl Model {
         self.stream_at += self.dma_length as u64;
         self.dma_control &= !3;
         self.status |= control::DMA_DONE;
+    }
+
+    /// A message the firmware sends by itself `after_us` from now, holding `busy` set until the host acknowledges it:
+    /// one way a firmware could keep the mailbox to itself (a test's guess, not something XP's driver shows).
+    pub fn message_holding_busy(&mut self, message: Packet, after_us: u64) {
+        self.due.push((self.now + after_us, message));
+        self.busy = 1;
+        self.busy_until_acknowledged = true;
     }
 
     /// Runs the firmware up to `until`. One message at a time: the next waits until the host has taken this one.

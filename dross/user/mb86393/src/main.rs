@@ -21,7 +21,9 @@
 //! to stop. Without one it is a hardware kit (vaio/camera-1.conf to camera-3.conf): `%stage=0` only asks filedisk for
 //! the microcode and checks it (no chip needed); `%stage=1` finds the chip, resets it and counts
 //! interrupts for `%seconds`; `%stage=2` also loads and starts the microcode, sets the camera input up and reads the
-//! video decoder's identity over the chip's I2C bus; `%stage=3` (the default) also captures `%frames` frames at
+//! video decoder's identity over the chip's I2C bus (with `%trace=1`, every command sent whatever the one before did,
+//! as XP sends them, `%watch-ms` of watching the mailbox before the first, and each exchange's events and register
+//! changes printed: vaio/camera-2b.conf); `%stage=3` (the default) also captures `%frames` frames at
 //! `%size` (0: 320x240, 1: 640x480) and draws the last one's luma on the screen. `%order=uyvy` takes the stream's
 //! bytes as UYVY rather than YUY2.
 #![cfg_attr(target_os = "none", no_std, no_main)]
@@ -54,7 +56,7 @@ mod driver {
         capture::{self, Frames, SIZES, Session},
         chip::{Bus, CHUNK_BYTES, CHUNKS, Chip, control, window},
         frame::{self, Assembler, Lanes, Order},
-        mailbox::{self, Mailbox},
+        mailbox::{self, Event, Mailbox, Record, Trace},
         microcode_known,
         module::{self, Spic},
     };
@@ -561,6 +563,40 @@ mod driver {
         line
     }
 
+    /// One event of a mailbox trace in a line that fits log-pages' row after `mb86393d: mb86393: `.
+    fn trace_line(record: &Record) -> String {
+        let what = match record.event {
+            Event::Seen(seen) => format!("busy={:x}{} bell={:x} st={:02x} ans={:08x} m{}", seen.busy,
+                if seen.failed { "!" } else { "" }, seen.bell, seen.status, seen.answer, seen.messages),
+            Event::Sent(word) => format!("sent {word:08x}"),
+            Event::Answer(word) => format!("answer {word:08x}"),
+            Event::Unasked(word) => format!("unasked {word:08x}, acknowledged"),
+            Event::Stray(word) => format!("stray {word:08x}"),
+            Event::BusyTimeout => String::from("busy for 3 s: dropped"),
+            Event::NoAnswer => String::from("no answer in 1 s"),
+            Event::Released(after) => format!("busy:=0, reads {after:x}"),
+        };
+        format!("+{}.{} #{} {what}", record.us / 1_000, record.us % 1_000 / 100, record.exchange)
+    }
+
+    /// A kit's mailbox trace (`%trace=1`): how to read it, each event, and the counts over every exchange.
+    fn print_trace(mailbox: &Mailbox) {
+        let Some(trace) = mailbox.trace.as_ref() else { return };
+        println!("mb86393: trace: +ms since the start, #exchange (0: the watch), busy (! a failed read), bell, \
+                  status, answer's first word, m: messages rung so far");
+        for record in &trace.records {
+            println!("mb86393: {}", trace_line(record));
+        }
+        if trace.dropped > 0 {
+            println!("mb86393: trace: {} more ordinary events not kept", trace.dropped);
+        }
+        let counts = mailbox.counts;
+        println!("mb86393: mailbox: {} exchanges, {} answered in {}-{} ms, {} busy timeouts, {} unanswered, {} unasked, {} \
+                  strays; busy waited at most {} ms", counts.exchanges, counts.answered, counts.answer_us.0 / 1_000,
+                 counts.answer_us.1 / 1_000, counts.busy_timeouts, counts.no_answers, mailbox.unasked, mailbox.strays,
+                 counts.busy_us / 1_000);
+    }
+
     /// The last frame's luma drawn in characters: columns and rows, which with the `mb86393: |` before each row fit
     /// log-pages' 66 columns, and two of its 8-row pages in the large letters (`font=large`) that a camera on the
     /// Mac reads the VAIO's screen through.
@@ -584,9 +620,27 @@ mod driver {
         if stage == 2 {
             // In the order of XP's start (XP 0x14325, 0x14173): the firmware, the camera input's settings (XP
             // 0x1ca64), then the decoder's identity with its power on. Each is reported whatever the one before did.
+            let tracing = boot.value_u64("trace") == Some(1);
+            let watch_ms = boot.value_u64("watch-ms").unwrap_or(0).min(5_000);
             let result = camera.start_firmware().and_then(|took| {
                 println!("mb86393: microcode started in {took} ms: {}", registers(&mut camera.chip, true, true));
-                let input = capture::prepare(&mut camera.chip, &mut camera.mailbox);
+                let input = if tracing {
+                    camera.mailbox.trace = Some(Trace::new(camera.chip.bus.now_us()));
+                    camera.mailbox.watch(&mut camera.chip, watch_ms * 1_000);
+                    let each = capture::prepare_each(&mut camera.chip, &mut camera.mailbox);
+                    let taken = each.iter().filter(|(_, result)| result.is_ok()).count();
+                    let failed: Vec<String> = each.iter().filter_map(|(name, result)| result.err().map(|fault| format!("{}: {fault:?}",
+                        if *name == 0 { String::from("idle") } else { format!("{name:#06x}") }))).take(3).collect();
+                    println!("mb86393: camera input: {taken} of {} sent taken (idle and {} settings){}{}", each.len(),
+                        capture::CAMERA_INPUT.len(), if failed.is_empty() { "" } else { "; " }, failed.join(", "));
+                    match each.iter().find_map(|(_, result)| result.err()) {
+                        Some(fault) => Err(fault),
+                        None if each.len() == capture::CAMERA_INPUT.len() + 1 => Ok(()),
+                        None => Err(Fault::MailboxBusy),
+                    }
+                } else {
+                    capture::prepare(&mut camera.chip, &mut camera.mailbox)
+                };
                 println!("mb86393: camera input settings: {input:?}");
                 camera.chip.decoder_power(true);
                 let identity = mailbox::decoder_identity(&mut camera.mailbox, &mut camera.chip);
@@ -598,6 +652,9 @@ mod driver {
                     Err(_) => "no answer",
                 };
                 println!("mb86393: decoder at {:#04x}: {identity:x?} ({name})", mailbox::DECODER);
+                if tracing {
+                    print_trace(&camera.mailbox);
+                }
                 let passed = input.is_ok() && matches!(identity, Ok(mailbox::SAA7114 | mailbox::SAA7115));
                 Ok((passed, format!("decoder {name}; camera input settings {}; {} unasked messages, {} window retries",
                     match input { Ok(()) => String::from("taken"), Err(fault) => format!("{fault:?}") },

@@ -118,6 +118,8 @@ pub struct Chip<B: Bus> {
     pub window_errors: u32,
     /// Interrupts the chip raised, and wakes that were other devices' (the line is shared).
     pub interrupts: (u64, u64),
+    /// Messages the firmware rang for (its doorbell read nonzero in `service`), for a kit's trace.
+    pub messages: u32,
     /// Status kept by `service` for whoever waits on it.
     dma_done: bool,
     message: bool,
@@ -127,7 +129,7 @@ pub struct Chip<B: Bus> {
 
 impl<B: Bus> Chip<B> {
     pub fn new(bus: B) -> Self {
-        Self { bus, window_errors: 0, interrupts: (0, 0), dma_done: false, message: false, enabled: 0 }
+        Self { bus, window_errors: 0, interrupts: (0, 0), messages: 0, dma_done: false, message: false, enabled: 0 }
     }
 
     /// A window dword, read again while the status register says the read failed (XP 0x18ba8). A failed read of
@@ -209,6 +211,7 @@ impl<B: Bus> Chip<B> {
         if pending & control::MESSAGE != 0 {
             found.message = self.read(window::TO_HOST) != 0;
             self.write(window::TO_HOST, 0);
+            self.messages += found.message as u32;
         }
         let errors = pending & (control::WINDOW_ERROR | control::ERROR);
         if errors != 0 {
@@ -231,6 +234,7 @@ impl<B: Bus> Chip<B> {
             return false;
         }
         self.write(window::TO_HOST, 0);
+        self.messages += 1;
         true
     }
 

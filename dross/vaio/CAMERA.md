@@ -5,7 +5,8 @@ The swivelling camera above the panel ("MOTION EYE") reaches the system through 
 camera service in the platform model that speaks the same interface as hallow's `apple-isp`
 (`user/camera/PROTOCOL.md`). So the catalog's Camera and Photobooth apps can use it unchanged.
 
-**State (2026-12-12): stage 1 passed on the machine; stage 2 is next.**
+**State (2026-12-12): stage 1 passed on the machine; stage 2 started the firmware, but its commands found the
+mailbox busy. Stage 2b traces the mailbox.**
 - The library's model of the chip and its firmware passes 21 host tests (`cargo test -p mb86393`).
 - On QEMU's pc machine, which has no camera, the driver finds no chip and stops cleanly when asked:
   `user/mb86393/test-qemu.conf`, under KVM on voyage.
@@ -22,8 +23,18 @@ camera service in the platform model that speaks the same interface as hallow's 
   - 70 s on line 9: none of the line's wakes were the chip's (205 were other devices'). Line 9 was shut for
     12.24 ms at most, by acpid's answer.
   - The stop was clean: the chip held in reset, bus mastering off, and pcid released the function.
-- Stages 2 to 4 are built on the branch that has Dross on D: (filedisk serving D:'s files and the microcode from C:
-  on one line) and haven't run on the machine yet.
+- Stage 2 (`vaio/camera-2.conf`, fee855b07) ran on the VAIO:
+  - The microcode came from C: through filedisk while D:'s data.img (256 MiB, one piece) was served.
+  - The firmware started within 100 ms: the aperture read 0xb2bdc7c9, the doorbell and busy read 0, and enable was
+    0x11.
+  - The first command, idle or a setting, found busy (0xe0880) set for 3 s, and so did the decoder's: "camera input
+    settings: Err(MailboxBusy)", "decoder at 0x42: Err(MailboxBusy)". 0 messages unasked, 1 window retry. The stop
+    was clean.
+  - XP differs from that driver in two places. Its message DPC (0x17300) takes and acknowledges a message whenever
+    one comes, while a command waits for busy too. And when its command timer ends (0x16af1) it writes busy zero
+    and sends the next command (0x16a75); its senders never look at the outcome. The driver now does both.
+    `vaio/camera-2b.conf` traces the mailbox to show which of these, if either, is what stage 2 met.
+- Stages 3 and 4 are built on the branch that has Dross on D: and haven't run on the machine yet.
 
 ## Where the facts come from
 
@@ -124,7 +135,9 @@ Each step is XP's [X]. `user/mb86393` follows them and names the function in its
 6. **Commands** [X 0x166d0, 0x17300, 0x16b8f, 0x16e5a].
    - A packet is bytes written as big-endian dwords: kind, sub, has-body, sequence. A body adds the sequence again,
      a 16-bit length and the bytes.
-   - To send: wait for busy (0xe0880) to read zero, every 10 ms for up to 3 s. Write the packet. Ring 0xe0840.
+   - To send: wait for busy (0xe0880) to read zero, every 10 ms for up to 3 s. Write the packet. Ring 0xe0840. If
+     busy stays set, XP drops the command, writes busy zero and sends the next [X 0x16b8f, 0x16af1, 0x16a75].
+   - Messages are taken whenever they come, while a command waits for busy too [X 0x15dc2, 0x17300].
    - Allow 1 s for the answer; read it again up to ten times, 300 µs apart, while its kind reads 0. Write busy back
      to zero after each answer, and after a timeout too.
    - Kinds 0x01, 0x11-0x13, 0x16, 0x21, 0x31 and 0xf1 answer the command. 0xf2 refuses it, with a 16-bit error.
@@ -229,6 +242,15 @@ sh vaio/xp-restart/build.sh     # once per tree: `xp.py boot` loads target/i586/
    FEATURES=filedisk/native i586/build.sh bundle camera-2 vaio/camera-2.conf pcid usbd acpid atad filedisk mb86393=mb86393d service-check=log-pages
    vaio/screen.py record ~/dev/dross/results/vaio-c1msx-camera-20261212/camera-2-screen --minutes 12 &
    vaio/xp.py boot target/i586/camera-2.kernel target/i586/camera-2.bundle --watchdog-minutes 6
+   ```
+   **Stage 2b, the mailbox traced** (`vaio/camera-2b.conf`): stage 2 with `%trace=1 %watch-ms=300`. It watches the
+   mailbox for 300 ms after the start without sending, then sends idle, the 21 settings and the decoder's commands
+   whatever each before did, as XP does. It prints every exchange's events and every change of busy, the doorbell,
+   the status and the answer word, with times. Its header says how to read the trace.
+   ```
+   FEATURES=filedisk/native i586/build.sh bundle camera-2b vaio/camera-2b.conf pcid usbd acpid atad filedisk mb86393=mb86393d service-check=log-pages
+   vaio/screen.py record ~/dev/dross/results/vaio-c1msx-camera-20261212/camera-2b-screen --minutes 14 &
+   vaio/xp.py boot target/i586/camera-2b.kernel target/i586/camera-2b.bundle --watchdog-minutes 8
    ```
 3. **Stage 3, frames** (`vaio/camera-3.conf`): the module on, 30 frames at 320x240 and 30 at 640x480, with the
    picture drawn in characters. Point the camera at something with light and dark parts.
