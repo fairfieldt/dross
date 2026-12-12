@@ -94,28 +94,56 @@ kernel's 1 MiB main stack, its first arena and its image.
 
 ## On the Sony VAIO
 
-The VAIO keeps Windows XP and its disk layout: Dross is files on C: that XP's loader reaches through one more line
-in `C:\boot.ini` (`C:\g2ldr.mbr="Dross"`, then GRUB's `g2ldr`, then `/dross/grub.cfg` with `disk.py`'s menu). XP
-stays the default. `vaio/xp.py` puts the files there and the line in, and takes them out again, over the direct
-cable through XP's telnet service (see its header for the login file and the one command XP's keyboard needs
-after each boot):
+The VAIO keeps Windows XP and its disk's layout: the MBR, the extended partition's tables and the partition types are
+never written, and no volume is formatted. Dross lives on the second partition, D: (partition 5 to Dross: the NTFS
+logical drive in the extended partition, which XP had left empty), as two ordinary NTFS files XP makes once:
+`D:\dross\boot.img`, the boot slots (a FAT image of `user/boot-slots`'), and `D:\dross\data.img`, the data disk (ext4,
+a copy of the one XP-era sessions used on C:). Dross writes only inside their clusters, through filedisk, which is
+atad's sole client (`desktop/oscar/platforms/vaio.toml`). XP's loader reaches GRUB through one more line in
+`C:\boot.ini` (`C:\g2ldr.mbr="Dross"`, then GRUB's `g2ldr`, then `C:\dross\grub.cfg`, `vaio/xp.py`'s menu), and GRUB
+starts the image the slots choose from D: by default; XP is one choice away in both menus.
+
+GRUB opens `boot.img` and the slot's image (`boot.bin`, a tar of the kernel and the bundle) with `loopback` and passes
+the slot it loaded on the command line (`dross-boot-slot=boot|trial|previous`), which init gives boot-update and
+ali-watchdog. A trial gets one start: GRUB records it in its environment block on C: (`dross_tried`, from the slots'
+`dross/trial` marker) and arms the ALi M7101's watchdog (5 minutes) before loading it; boot-update confirms it once
+init reports booted OK (`/etc/booted-ok.sh`), and ali-watchdog then stops the watchdog. A trial that never boots OK is
+reset by the watchdog, GRUB finds it tried and loads `previous.bin`, and boot-update puts the slots back (the failed
+image kept as `failed.bin`). Every start, boot-update writes what the next one loads to `/disk/.dross-boot/slots`.
+
+Once, from XP, over the direct cable through XP's telnet service (see `vaio/xp.py`'s header for the login file):
 
 ```sh
-./vaio/xp.py status
-./vaio/xp.py install target/i586/NAME.kernel target/i586/NAME.bundle G2LDR G2LDR_MBR
-./vaio/xp.py uninstall
+cargo xtask build vaio
+cargo xtask install vaio        # fetches and checks the build; Dross doesn't answer yet, so it prints the next line
+./vaio/xp.py resident BOOT_BIN G2LDR G2LDR_MBR   # D:\dross, GRUB on C:, Dross from D: the default
+./vaio/xp.py restart            # XP switches the machine off; the clock's alarm starts it, and GRUB Dross
 ```
+
+`resident` refuses a D: holding anything but `RECYCLER`, `System Volume Information` and `\dross`, copies
+`C:\dross\data.img` to D: (C:'s stays), makes `boot.img` with the build's image in its boot slot, puts GRUB's loader
+and menu on C:, and runs `setup`. Each file goes in under a new name and is renamed once whole; run again, it keeps
+what D: has. From then on XP is out of the loop: `cargo xtask install vaio` sends the build's `boot.bin` to the running
+Dross over SSH (`desktop/tools/ship_boot.py`; boot-update installs it as a trial, SHA-256 checked end to end), `run`
+restarts into it and is ready once boot-update has confirmed it (it refuses if the next start wouldn't load the
+installed build, and reports a trial that failed with its kernel log), and `stop` restarts into the installed build.
+
+Kits for one-off hardware checks still go through XP: `./vaio/xp.py from-dross` has the running Dross restart into XP
+once (boot-update writes `dross/other-once` in the slots, GRUB acts on each request once and remembers it in its own
+grubenv), then `./vaio/xp.py boot KERNEL BUNDLE` puts the kit in `C:\dross\kit.kernel` and `kit.bundle`, never where
+the desktop or the slots are, and GRUB's one-run entry loads what grubenv's `dross_kernel` and `dross_bundle` name; XP
+comes back after the run whatever the default, and `./vaio/xp.py restart` returns to Dross. `./vaio/xp.py
+install|uninstall|status` remain for a machine not set up this way (the `vaio-xp` methods of `tools/platform.py`).
 
 G2LDR and G2LDR_MBR are what `./i586/grub.py g2ldr DIR` writes on the Linux machine: `g2ldr.mbr` as the pinned
 GRUB package has it, and `g2ldr`, GRUB with every module the menu needs and a configuration that finds
 `/dross/grub.cfg` on any partition (`grub.py` describes both). `cargo xtask build vaio` makes them with the rest of the
-image (`i586/build-graph.py`, on voyage), and `cargo xtask install vaio` runs `xp.py install` with that build,
-its data disk included (`--data`: `C:\dross\data.img`, which filedisk serves to fsd; put only where there is none
-yet, since it holds the user's files from the first session on, unless `--replace-data`);
-`cargo xtask install vaio --dry-run` fetches and checks the build's files and stops before the cable. A file over
-16 MiB goes in pieces, each appended to it on the VAIO, since XP's fetch holds a whole reply in memory.
+image (`i586/build-graph.py`, on voyage), and `boot.bin`.
 
-`vaio/test_xp.py` checks the boot.ini edits and what install sends; the rest is proven only on the machine.
+`vaio/test_xp.py` checks the menus and what `resident`, `boot` and `install` send; `vaio/test-once.py` GRUB's one-run
+entry on NTFS in QEMU; `vaio/test-resident.py` the whole of it in QEMU on a disk shaped like the VAIO's (install,
+trial, confirmation, a trial that fails and the watchdog's way back, and that nothing outside the three files
+changed).
 
 ## What the kernel requires
 
