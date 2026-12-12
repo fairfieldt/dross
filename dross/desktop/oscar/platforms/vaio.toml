@@ -73,9 +73,9 @@ boot-staging = "/disk"
 # Four writers on the seat: the two OHCI controllers' usbd, i8042d and acpid (the SPIC's Fn keys and jog dial). `ata`
 # is the IDE disk's whole-disk channel, `disk` the data disk and `bootslots` the boot slots, which filedisk serves from
 # the files on D:. `bootfiles` is the data disk's root for boot-update, `trialok` its word to ali-watchdog, and
-# `trialbooted` init's to it.
-channels = ["channel seat 4", "channel ethernet", "channel ata", "channel disk", "channel bootslots", "channel bootfiles",
-            "channel trialok", "channel trialbooted", "channel usb-0f-taken",
+# `trialbooted` init's to it. `ethernet2` is the bridge's link (usbd's CDC-ECM).
+channels = ["channel seat 4", "channel ethernet", "channel ethernet2", "channel ata", "channel disk", "channel bootslots",
+            "channel bootfiles", "channel trialok", "channel trialbooted", "channel usb-0f-taken",
             "channel usb-14-taken", "channel bios-usb", "channel acpi-routed", "channel acpi-events",
             "channel acpi-battery", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
             "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
@@ -107,10 +107,12 @@ drivers = [
     # (vaio/HARDWARE.md, quirk 2), so each says when it has (`bios-usb`), and init waits for both before i8042d and
     # acpid's EC. If either never says (a controller that fails to start), the `send` below is skipped and acpid
     # never touches the EC. Only one may hold `ethernet`, the AX88179 adapter's: 00:14.0's, the controller the
-    # machine showed it on (behind the adapter's own hub; vaio/HARDWARE.md, "Restarts"). Neither holds a `block`: the data disk is
+    # machine showed it on (behind the adapter's own hub; vaio/HARDWARE.md, "Restarts"). The same usbd holds
+    # `ethernet2`, the Raspberry Pi bridge's (CDC-ECM), in the adapter's hub beside it or alone in the port: each
+    # channel names the adapters it takes. Neither holds a `block`: the data disk is
     # the file on C:, and a USB stick or the Memory Stick reader has no second fsd to serve it.
     "service usbd %service=usbd-0f %controller=0x78 @seat=seat @resource/dma-physical=resource/dma-physical @usb-0f-taken=bios-usb",
-    "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @ethernet=ethernet @resource/dma-physical=resource/dma-physical @usb-14-taken=bios-usb",
+    "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @ethernet=ethernet @ethernet2=ethernet2 %ethernet-adapters=ax88179 %ethernet2-adapters=cdc-ecm @resource/dma-physical=resource/dma-physical @usb-14-taken=bios-usb",
     "wait usb-0f-taken 10000", "wait usb-14-taken 10000",
     # The keyboard and the stick, on the embedded controller's i8042 interface (user/i8042d).
     "ioport i8042-data 0x60 1", "ioport i8042-command 0x64 1", "gsi i8042-keyboard 1 1", "gsi i8042-pointer 12 1",
@@ -151,9 +153,11 @@ broker = "@audioadmin=admin/audio @micadmin=admin/microphone"
 settingsd = "@acpi-brightness=display-brightness @audiocontrol=volume"
 # boot-update's staging files: the data disk's root (boot-staging).
 fsd = "@bootfiles=files %files-channel-root=/"
-# netd is netstack3's unix-netd (unix/build.py --arch i586), on the AX88179 that usbd serves as `ethernet`, at the
-# cable's fixed address: the controller is 192.168.77.1/24 on its end (vaio/xp.py's SELF), and XP has 192.168.77.2 too.
-netd = "%ip=192.168.77.2 %prefix=24 %hostname={hostname}"
+# netd is netstack3's unix-netd (unix/build.py --arch i586): link 1 on the AX88179 that usbd serves as `ethernet`, at
+# the cable's fixed address (the controller is 192.168.77.1/24 on its end, vaio/xp.py's SELF, and XP has 192.168.77.2
+# too), so `cargo xtask install|run|stop vaio` find Dross with no DHCP server on the cable; link 2 on the bridge's
+# `ethernet2`, by DHCP. The default route and DNS are link 2's lease.
+netd = "%ip=192.168.77.2 %prefix=24 %hostname={hostname} @ethernet2=ethernet2 %dhcp2=1"
 launcher = "@powermenu=power-menu"
 session = "@scanout=scanout"
 # The boot slots, once the session is up: boot-update installs an image ship_boot.py staged on the data disk, as a trial,

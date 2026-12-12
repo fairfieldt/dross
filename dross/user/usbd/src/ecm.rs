@@ -184,3 +184,54 @@ pub fn mac_string(bytes: &[u8]) -> Option<[u8; 6]> {
     }
     Some(mac)
 }
+
+/// What a CDC notification on the ECM function's interrupt endpoint says (CDC 1.2 6.3.3 and 6.3.7; ECM 1.2 6.3):
+/// NETWORK_CONNECTION's wValue, or CONNECTION_SPEED_CHANGE's two bit rates (downstream, then upstream).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    Connection(bool),
+    Speed { down: u32, up: u32 },
+}
+
+/// A notification from the function whose interfaces are `control` and `data` (QEMU's usb-net names the data
+/// interface, Linux's f_ecm the control one), or None for anything else: another function's, a split speed change
+/// (its rates in the next packet, which Linux's usbnet also ignores), or not a CDC notification at all.
+pub fn notice(b: &[u8], control: u8, data: u8) -> Option<Notice> {
+    if b.len() < 8 || b[0] != 0xa1 {
+        return None;
+    }
+    let interface = u16::from_le_bytes([b[4], b[5]]);
+    if interface != control as u16 && interface != data as u16 {
+        return None;
+    }
+    match b[1] {
+        0x00 => match u16::from_le_bytes([b[2], b[3]]) {
+            0 => Some(Notice::Connection(false)),
+            1 => Some(Notice::Connection(true)),
+            _ => None,
+        },
+        0x2a if b.len() >= 16 => Some(Notice::Speed {
+            down: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            up: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+        }),
+        _ => None,
+    }
+}
+
+/// SET_ETHERNET_PACKET_FILTER for the control interface (ECM 1.2 6.2.4): directed, broadcast and all multicast frames,
+/// as Linux's usbnet_cdc_update_filter sets for an interface with IPv6's multicast addresses.
+pub fn packet_filter(control: u8) -> [u8; 8] {
+    [0x21, 0x43, 0x0e, 0, control, 0, 0, 0]
+}
+
+/// The smallest frame put on the wire (60 bytes before the FCS), as the xHCI engine pads.
+pub const MIN_FRAME: usize = 60;
+/// The largest frame without its FCS (ETH_FRAME_LEN).
+pub const MAX_FRAME: usize = 1514;
+
+/// Whether a frame of `len` bytes needs a zero-length packet after it on a bulk OUT endpoint of `max_packet` bytes:
+/// it ends on a packet boundary, so without one the device can't tell where it ends (ECM 1.2 3.3.1; Linux usbnet
+/// sends one unless the driver pads instead).
+pub fn needs_zlp(len: usize, max_packet: u16) -> bool {
+    max_packet != 0 && len != 0 && len.is_multiple_of(max_packet as usize)
+}
