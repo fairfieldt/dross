@@ -41,6 +41,10 @@ fn main(bootstrap: Handle) -> i32 {
     if let Some(cursor) = b.handle("cursor") {
         wb = wb.handle("cursor", cursor);
     }
+    // A display driver's 2D engine (radeond's ENGINE), which the window server draws through.
+    if let Some(engine) = b.handle("engine") {
+        wb = wb.handle("engine", engine);
+    }
     // The launcher's private channel to the window server.
     if let Some(launcher) = b.handle("launcher") {
         wb = wb.handle("launcher", launcher);

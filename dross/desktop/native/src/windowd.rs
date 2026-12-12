@@ -1837,6 +1837,8 @@ mod pending_tests;
 
 #[path = "windowd_cost.rs"]
 pub mod cost;
+#[path = "windowd_accel.rs"]
+pub mod accel;
 
 #[cfg(test)]
 mod budget_tests {

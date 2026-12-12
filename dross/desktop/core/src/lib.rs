@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+pub mod accel;
 pub mod canvas;
 pub mod composer;
 pub mod hid;

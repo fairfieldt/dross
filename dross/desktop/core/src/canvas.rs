@@ -435,6 +435,52 @@ impl Painter for Clipped<'_> {
     }
 }
 
+/// A painter through a reference: what paints for the window server one damaged rectangle at a time (`Screen`)
+/// can hand itself out.
+impl<P: Painter + ?Sized> Painter for &mut P {
+    fn bounds(&self) -> Rect {
+        (**self).bounds()
+    }
+    fn fill(&mut self, rect: Rect, color: u32) {
+        (**self).fill(rect, color);
+    }
+    fn text(&mut self, x: i32, y: i32, text: &str, color: u32, clip: Rect) {
+        (**self).text(x, y, text, color, clip);
+    }
+    fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
+        (**self).blit(source, x, y);
+    }
+    fn mask(&mut self, x: i32, y: i32, width: u32, height: u32, coverage: &[u8], color: u32, clip: Rect) {
+        (**self).mask(x, y, width, height, coverage, color, clip);
+    }
+    fn pixel(&mut self, x: i32, y: i32, color: u32) {
+        (**self).pixel(x, y, color);
+    }
+    fn desktop(&mut self, color: u32) {
+        (**self).desktop(color);
+    }
+}
+
+/// What the window server paints its damage on, a rectangle at a time: a canvas (through `Clipped`), or a renderer
+/// that records what it's given (accel::Frame).
+pub trait Screen {
+    type Painter<'a>: Painter
+    where
+        Self: 'a;
+    fn bounds(&self) -> Rect;
+    /// A painter for what's inside `clip` and nothing else.
+    fn clipped(&mut self, clip: Rect) -> Self::Painter<'_>;
+}
+impl Screen for Canvas {
+    type Painter<'a> = Clipped<'a>;
+    fn bounds(&self) -> Rect {
+        Canvas::bounds(self)
+    }
+    fn clipped(&mut self, clip: Rect) -> Clipped<'_> {
+        Clipped { canvas: self, clip }
+    }
+}
+
 impl Painter for Canvas {
     fn bounds(&self) -> Rect {
         self.bounds()
