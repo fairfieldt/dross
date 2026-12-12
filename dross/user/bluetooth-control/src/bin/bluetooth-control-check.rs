@@ -7,6 +7,8 @@
 //! backend that cannot pair or connect. It prints counts and signal strength
 //! only, never an address or a name, in lines without this program's name
 //! (the console's prefix names it), then `PASS` or `FAIL at STEP`.
+//! `%cycles=N` runs it N times (each a power on and off), `%power-ms`,
+//! `%ready-ms` and `%discovery-ms` replace its bounds (`counts::Bounds`).
 //! The default mode also pairs, connects and forgets, against `bluetooth-fake`.
 //! Exit 0 if every step behaves.
 #![no_std]
@@ -86,9 +88,21 @@ fn connect(b: &Bootstrap, tries: u32) -> Result<Client, &'static str> {
 fn run_counts(b: &Bootstrap) -> Result<(), &'static str> {
     // The owner may register after this program starts: wait up to 10 s.
     let mut session = Live(connect(b, 50)?);
-    let counts = counts::run(&mut session)?;
-    for line in counts.lines() {
-        println!("{line}");
+    let d = counts::Bounds::DEFAULT;
+    let bounds = counts::Bounds {
+        ready_ms: b.value_u64("ready-ms").unwrap_or(d.ready_ms),
+        power_ms: b.value_u64("power-ms").unwrap_or(d.power_ms),
+        discovery_ms: b.value_u64("discovery-ms").unwrap_or(d.discovery_ms),
+    };
+    let cycles = b.value_u64("cycles").unwrap_or(1).clamp(1, 100);
+    for cycle in 1..=cycles {
+        if cycles > 1 {
+            println!("cycle {cycle} of {cycles}");
+        }
+        let counts = counts::run_with(&mut session, bounds)?;
+        for line in counts.lines() {
+            println!("{line}");
+        }
     }
     Ok(())
 }

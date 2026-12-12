@@ -1,5 +1,6 @@
 //! A session that only receives, for real hardware where the radio may not transmit: Describe
-//! until ready, Status, SetPower(true), one Discover read to its end, SetPower(false). A backend
+//! until ready, Status, SetPower(true), Describe again (what works now that it is on), one Discover
+//! read to its end, SetPower(false). A backend
 //! whose description says it cannot pair or connect is also asked to pair with and connect to a
 //! made-up device, and must refuse both. What it keeps is counts and signal strength: the pages'
 //! addresses and names are dropped as they are read, and [`Counts`] holds none.
@@ -24,6 +25,19 @@ pub const READY_MS: u64 = 8000;
 pub const POWER_MS: u64 = 2000;
 /// For a discovery to complete: an LE scan and an inquiry of about 5 s each, and slack.
 pub const DISCOVERY_MS: u64 = 15_000;
+
+/// How long each step may take. A controller whose supply is switched and which then comes onto a
+/// bus (the VAIO's USB module) needs longer for power than one that is always there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    pub ready_ms: u64,
+    pub power_ms: u64,
+    pub discovery_ms: u64,
+}
+
+impl Bounds {
+    pub const DEFAULT: Bounds = Bounds { ready_ms: READY_MS, power_ms: POWER_MS, discovery_ms: DISCOVERY_MS };
+}
 
 /// Asked to pair with and connect to: no device has this address.
 pub const MADE_UP: DeviceId = DeviceId { transport: Transport::Le, address_type: 1, address: [0; 6] };
@@ -78,37 +92,42 @@ impl Counts {
     }
 }
 
-/// Status until its power is `want`, within [`POWER_MS`]; the time it took.
-fn power<S: Session>(s: &mut S, want: Power, since: u64) -> core::result::Result<u64, &'static str> {
+/// Status until its power is `want`, within `bound` ms; the time it took.
+fn power<S: Session>(s: &mut S, want: Power, since: u64, bound: u64) -> core::result::Result<u64, &'static str> {
     loop {
         let Ok(Reply::Status(status)) = s.call(Request::Status) else { return Err("status") };
         let now = s.now_ms();
         if status.power == want {
             return Ok(now - since);
         }
-        if now - since > POWER_MS {
+        if now - since > bound {
             return Err(if want == Power::On { "power on time" } else { "power off time" });
         }
         s.pause(20);
     }
 }
 
-/// Runs the session. Err names the step that failed.
+/// Runs the session with the default bounds. Err names the step that failed.
 pub fn run<S: Session>(s: &mut S) -> core::result::Result<Counts, &'static str> {
+    run_with(s, Bounds::DEFAULT)
+}
+
+/// Runs the session. Err names the step that failed.
+pub fn run_with<S: Session>(s: &mut S, bounds: Bounds) -> core::result::Result<Counts, &'static str> {
     let start = s.now_ms();
     let description = loop {
         let Ok(Reply::Describe(d)) = s.call(Request::Describe) else { return Err("describe") };
         if d.readiness == Readiness::Ready {
             break d;
         }
-        if s.now_ms() - start > READY_MS {
+        if s.now_ms() - start > bounds.ready_ms {
             return Err("not ready");
         }
         s.pause(50);
     };
-    let wanted = operation::DISCOVER | operation::POWER;
-    if description.operations & wanted != wanted {
-        return Err("cannot discover or power");
+    // A radio that is off may offer only its switch: what else works is asked once it is on.
+    if description.operations & operation::POWER == 0 {
+        return Err("cannot power");
     }
     let Ok(Reply::Status(status)) = s.call(Request::Status) else { return Err("status") };
     let power_before = status.power;
@@ -117,7 +136,11 @@ pub fn run<S: Session>(s: &mut S) -> core::result::Result<Counts, &'static str> 
     if !matches!(s.call(Request::SetPower(true)), Ok(Reply::Status(_))) {
         return Err("power on");
     }
-    let power_on_ms = power(s, Power::On, at)?;
+    let power_on_ms = power(s, Power::On, at, bounds.power_ms)?;
+    let Ok(Reply::Describe(description)) = s.call(Request::Describe) else { return Err("describe") };
+    if description.operations & operation::DISCOVER == 0 {
+        return Err("cannot discover");
+    }
 
     let since = s.now_ms();
     let Ok(Reply::Discover(first)) = s.call(Request::Discover(DiscoverRequest { generation: 0, cursor: 0 })) else {
@@ -145,7 +168,7 @@ pub fn run<S: Session>(s: &mut S) -> core::result::Result<Counts, &'static str> 
         };
         match state {
             DiscoveryState::Complete => break (le, classic, rssi, no_rssi),
-            DiscoveryState::Running if s.now_ms() - since <= DISCOVERY_MS => s.pause(200),
+            DiscoveryState::Running if s.now_ms() - since <= bounds.discovery_ms => s.pause(200),
             DiscoveryState::Running => return Err("discovery time"),
             _ => return Err("discovery failed"),
         }
@@ -173,7 +196,7 @@ pub fn run<S: Session>(s: &mut S) -> core::result::Result<Counts, &'static str> 
     if !matches!(s.call(Request::SetPower(false)), Ok(Reply::Status(_))) {
         return Err("power off");
     }
-    let power_off_ms = power(s, Power::Off, at)?;
+    let power_off_ms = power(s, Power::Off, at, bounds.power_ms)?;
     Ok(Counts {
         backend: description.backend,
         operations: description.operations,
