@@ -243,6 +243,18 @@ pub fn unscaled(horizontal: u32, vertical: u32, mode: &Mode) -> (u32, u32) {
      vertical & (VERT_STRETCH_RESERVED | VERT_AUTO_RATIO_INC) | (mode.height - 1) << 12)
 }
 
+/// Whether `running`, the BIOS's mode, is a smaller picture shown unscaled in the middle of `panel`'s timing: the same
+/// totals and, to within 0.5%, the same pixel clock, with fewer pixels displayed. The VAIO PCG-C1MSX's BIOS runs its
+/// 1280x600 panel's 1688 x 640 at 64969 kHz and displays 800x600 of it, centred, with the scaler off; its registers
+/// then say nothing of the panel's size, and the timing is what shows the table is the panel's.
+pub fn centred(running: &Mode, panel: &Mode) -> bool {
+    running.h_total == panel.h_total
+        && running.v_total == panel.v_total
+        && running.clock.abs_diff(panel.clock) as u64 * 200 <= panel.clock as u64
+        && running.width < panel.width
+        && running.height <= panel.height
+}
+
 /// The panel size the scaler's registers hold while it stretches (xf86-video-ati's RADEONGetPanelInfoFromReg).
 pub fn stretched(horizontal: u32, vertical: u32) -> Option<(u32, u32)> {
     use reg::*;
@@ -288,6 +300,20 @@ impl Surface {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_smaller_mode_in_the_panels_timing_is_centred() {
+        // The VAIO's BIOS (desktop run radeond-desktop-1): 800x600 displayed in 1688 x 640 at 64969 kHz.
+        let running = Mode { clock: 64_969, width: 800, h_sync_start: 1200, h_sync_end: 1312, h_total: 1688, height: 600,
+                             v_sync_start: 604, v_sync_end: 610, v_total: 640, h_sync_negative: false, v_sync_negative: false };
+        let panel = Mode { width: 1280, h_sync_start: 1328, h_sync_end: 1440, ..running };
+        assert!(centred(&running, &panel));
+        assert!(centred(&Mode { clock: 65_200, ..running }, &panel));
+        assert!(!centred(&Mode { clock: 66_000, ..running }, &panel));
+        assert!(!centred(&Mode { h_total: 1056, ..running }, &panel));
+        assert!(!centred(&Mode { v_total: 628, ..running }, &panel));
+        assert!(!centred(&panel, &panel));
+    }
+
     use super::*;
 
     #[test]

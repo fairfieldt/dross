@@ -33,7 +33,7 @@ use bootinfo::{PixelFormat, splash::{Layout, Rotation}};
 use dross_abi::{rights, vm};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, deadline::Duration, pci::{Mmio, Pci}, println, service::Service, sys, thread};
 use oscar_scanout::{self as scanout, Info, Session, Step};
-use radeond::{Mode, Surface, Timing, bios, pll::{self, Dividers, Limits}, reg::*, stretched, unscaled};
+use radeond::{Mode, Surface, Timing, bios, centred, pll::{self, Dividers, Limits}, reg::*, stretched, unscaled};
 
 dross_rt::main!(main);
 
@@ -150,17 +150,29 @@ fn plan(chip: &Chip, rom: Option<&[u8]>, graph: Option<(u32, u32)>) -> Result<Pl
         if lvds & LVDS_SEL_CRTC2 != 0 {
             return Err("the panel is on the second CRTC, which radeond does not drive".into());
         }
-        let driven = stretched(chip.read(FP_HORZ_STRETCH), chip.read(FP_VERT_STRETCH))
-            .or(running.map(|mode| (mode.width, mode.height)));
+        let (horizontal, vertical) = (chip.read(FP_HORZ_STRETCH), chip.read(FP_VERT_STRETCH));
+        let scaler = stretched(horizontal, vertical);
+        println!("radeond: BIOS left FP_HORZ_STRETCH {horizontal:#010x}, FP_VERT_STRETCH {vertical:#010x}: {}",
+                 scaler.map_or(String::from("not stretching"), |(w, h)| format!("stretching to {w}x{h}")));
+        let driven = scaler.or(running.map(|mode| (mode.width, mode.height)));
         let panel = bios.map(|bios| bios.panel).unwrap_or(Err("no video BIOS"));
         let table = panel.as_ref().map_err(|error| *error).and_then(|panel| {
             let id = core::str::from_utf8(&panel.id).unwrap_or("?").trim_end();
             println!("radeond: panel table: \"{id}\", {}x{}, dividers {:?}", panel.width, panel.height, panel.dividers);
             table_dividers = panel.dividers;
+            let mode = panel.mode?;
             if driven.is_some_and(|size| size != (panel.width, panel.height)) {
-                return Err("its size is not the one the BIOS drives");
+                // Unscaled and smaller, in the table's own timing: the BIOS shows its mode in the middle of the panel.
+                match running.filter(|running| scaler.is_none() && centred(running, &mode)) {
+                    Some(running) => println!("radeond: the BIOS shows {}x{} unscaled in the middle of the table's timing",
+                                              running.width, running.height),
+                    None => {
+                        println!("radeond: panel table's timing: {}", describe(&mode));
+                        return Err("its size is not the one the BIOS drives");
+                    }
+                }
             }
-            panel.mode
+            Ok(mode)
         });
         match (table, running) {
             (Ok(mode), _) => {
