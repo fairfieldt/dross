@@ -55,7 +55,7 @@ def parse(text):
     summary = text[start:text.find('pixel-cost: finished', start)].strip().splitlines() if start >= 0 else []
     engines = re.search(r'pixel-cost: engines (.*)', text)
     return {'engines': engines[1].strip() if engines else None, 'finished': 'pixel-cost: finished' in text,
-            'rows': rows, 'summary': [line.split('oscar-pixel-cost: ', 1)[-1].rstrip() for line in summary]}
+            'rows': rows, 'summary': [kept for line in summary if (kept := line.split('oscar-pixel-cost:', 1)[-1].strip())]}
 
 
 def markdown(result, title):
