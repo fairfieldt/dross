@@ -16,6 +16,10 @@
 //! read at each start. They take the place of what's built in. An optional `apps` memory object is a complete image's list
 //! (desktop/oscar/catalog.toml), used where nothing was shipped. Of either list, only the programs that are here to start
 //! are offered: an image that came with the boot, or one shipped to `bin/VERSION`.
+//! `disk-programs`, the image's id for the programs it keeps on the disk rather than in its bundle (i586/build-graph.py):
+//! `images/ID/programs` lists them as `NAME SHA256`, each in `store/SHA256`, put there with the image (`cargo xtask
+//! install`), so each image starts its own and one rolled back to starts its own again. A program shipped to
+//! `bin/VERSION` since the image was built comes first, as it does before a module.
 //! See `tools/ship.py`.
 #![no_std]
 #![no_main]
@@ -450,6 +454,10 @@ struct Desktop<'a> {
     retired: Vec<String>,
     /// What the last shipped program read from disk was: its record and size, for the `started` line.
     shipped_source: Option<String>,
+    /// The image's disk programs (`disk-programs`): (NAME, SHA256) from `images/ID/programs`, once it was read, and
+    /// when it was last looked for while it wasn't there.
+    image_programs: Option<Vec<(String, String)>>,
+    image_programs_looked: Option<u64>,
     notify: Handle,
     /// Each running app with `picker` reach: its channel, closed when its job ends.
     pickers: Vec<PickerClient>,
@@ -783,15 +791,16 @@ impl Desktop<'_> {
     }
 
     /// The shared toolkit to lend a native program started from `image` (dross_rt::toolkit): the image's own, granted
-    /// as `toolkit`, or, for a program linked against another (shipped from another build), that toolkit as shipped
-    /// beside it, `bin/VERSION/oscar-toolkit.ID`, read once and kept. A program linked against none is lent the
-    /// image's, which it ignores.
+    /// as `toolkit`, or, for a program linked against another (shipped from another build), that toolkit as kept
+    /// beside it: in the image's disk programs (`disk-programs`), else shipped to `bin/VERSION/oscar-toolkit.ID`, read
+    /// once and kept. A program linked against none is lent the image's, which it ignores.
     fn toolkit_for(&mut self, image: Handle) -> Option<Handle> {
         let Some(needed) = dross_rt::toolkit::needed(image) else { return self.toolkit };
         if let Some((_, toolkit)) = self.toolkits.iter().find(|(identity, _)| *identity == needed) {
             return Some(*toolkit);
         }
-        let path = format!("bin/{VERSION}/oscar-toolkit.{}", dross_rt::toolkit::hex(&needed));
+        let name = format!("oscar-toolkit.{}", dross_rt::toolkit::hex(&needed));
+        let path = self.image_program(&name).unwrap_or_else(|| format!("bin/{VERSION}/{name}"));
         match self.read_shipped_image(&path) {
             Some((memory, _)) if dross_rt::toolkit::identity(memory) == Some(needed) => {
                 println!("launcher: the shipped {path}");
@@ -808,18 +817,51 @@ impl Desktop<'_> {
         }
     }
 
-    /// The shipped version of a program, as memory, if there is one. Anything wrong with it leaves the built-in one.
+    /// The shipped version of a program, as memory, if there is one: one shipped to `bin/VERSION` (unless it is older
+    /// than this image's own), else the image's own on the disk (`disk-programs`). Anything wrong with it leaves the
+    /// built-in one.
     fn shipped(&mut self, program: &str) -> Option<Handle> {
-        let own = self.has_module(program);
+        let store = self.image_program(program);
+        let own = self.has_module(program) || store.is_some();
         self.shipped_source = None;
         let path = format!("bin/{VERSION}/{program}");
-        let (memory, length) = self.read_shipped_image(&path)?;
-        if self.is_current(&path, own, length) {
-            Some(memory)
-        } else {
+        if let Some((memory, length)) = self.read_shipped_image(&path) {
+            if self.is_current(&path, own, length) {
+                return Some(memory);
+            }
             let _ = sys::close(memory);
-            None
         }
+        let store = store?;
+        let (memory, length) = self.read_shipped_image(&store)?;
+        self.shipped_source = Some(format!("the image's own, {store}, {length} bytes"));
+        Some(memory)
+    }
+
+    /// Where this image keeps `program` on the disk (`store/SHA256`), if its list (`images/ID/programs`) names it.
+    /// The list is read once it's there, and looked for at most every 30 s until then; an image with no
+    /// `disk-programs`, or whose list isn't on this disk, has none.
+    fn image_program(&mut self, program: &str) -> Option<String> {
+        if self.image_programs.is_none() {
+            let id = String::from(self.b.value("disk-programs")?);
+            let now = sys::clock();
+            if self.image_programs_looked.is_some_and(|then| now.saturating_sub(then) < 30_000_000_000) {
+                return None;
+            }
+            self.image_programs_looked = Some(now);
+            let text = String::from_utf8(self.read_shipped(&format!("images/{id}/programs"))?).ok()?;
+            let list: Vec<(String, String)> = text
+                .lines()
+                .filter_map(|line| {
+                    let (name, sha) = line.split_once(' ')?;
+                    (sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+                        .then(|| (String::from(name), String::from(sha)))
+                })
+                .collect();
+            println!("launcher: the image's disk programs: images/{id}/programs, {} programs", list.len());
+            self.image_programs = Some(list);
+        }
+        let list = self.image_programs.as_ref()?;
+        list.iter().find(|(name, _)| name == program).map(|(_, sha)| format!("store/{sha}"))
     }
 
     /// A shipped program, read straight into memory of its own size. Read into a growing buffer first and then copied,
@@ -1024,6 +1066,7 @@ impl Desktop<'_> {
     /// Which of these programs can be started here: its image came with the boot, or is on the disk where
     /// tools/ship.py puts it. One look at the disk for all of them.
     fn present(&mut self, programs: &[String]) -> Vec<bool> {
+        let stored: Vec<bool> = programs.iter().map(|program| self.image_program(program).is_some()).collect();
         let until = || Deadline::from_now(Duration::from_secs(35));
         let mut shipped = self
             .services
@@ -1032,8 +1075,10 @@ impl Desktop<'_> {
             .and_then(|connection| Directory::new(connection.endpoint).ok());
         programs
             .iter()
-            .map(|program| {
+            .zip(stored)
+            .map(|(program, stored)| {
                 self.has_module(program)
+                    || stored
                     || shipped.as_mut().is_some_and(|directory| {
                         directory.open(&format!("bin/{VERSION}/{program}"), open_flags::READ, until()).is_ok()
                     })
@@ -2583,6 +2628,8 @@ fn main(bootstrap: Handle) -> i32 {
         restarting: false,
         retired: Vec::new(),
         shipped_source: None,
+        image_programs: None,
+        image_programs_looked: None,
         notify,
         pickers: Vec::new(),
         new_picker: None,

@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -678,8 +679,8 @@ class VaioDross(unittest.TestCase):
         source = (platform.DROSS/'xtask/src/main.rs').read_text()
         body = source[source.index('fn vaio(b: &mut Build'):]
         body = body[:body.index('\n}\n')]
-        machine = re.search(r'if platform == "vaio-vm" \{ &\[[^\]]*\] \} else \{ &\[([^\]]*)\] \}', body)
-        common = re.search(r'for name in \[([^\]]*)\]\.iter\(\)\.chain\(disk\)', body)
+        machine = re.search(r'if platform == "vaio-vm" \{ &\[[^\]]*\] \} else \{ &\[([^\]]*)\] \}', ' '.join(body.split()))
+        common = re.search(r'for name in \[([^\]]*)\]\.iter\(\)\.chain\(disk\)', ' '.join(body.split()))
         self.assertTrue(machine and common, "xtask's vaio() no longer reads as this test expects: update the test")
         exported = set(re.findall(r'"([^"]+)"', common.group(1) + machine.group(1)))
         for method, files in (('vaio-dross', platform.VAIO_DROSS_FILES),
@@ -698,14 +699,23 @@ class VaioDross(unittest.TestCase):
                 mock.patch('pinned.file_sha256', side_effect=lambda path: next(digests)), \
                 mock.patch.object(platform.subprocess, 'check_output', return_value=b'KEY'), \
                 mock.patch.object(platform, 'vaio_state', side_effect=states), \
-                mock.patch.object(self.ship_boot, 'ship_boot', return_value=f'installed {BOOT} trial: Status {{}}') \
-                as ship, mock.patch.object(platform, 'vaio_port', side_effect=patches.get('ports', ['silent']*3)):
+                mock.patch.object(self.ship_boot, 'ship_boot', return_value=f'installed {BOOT} trial: Status {{}}',
+                                  side_effect=patches.get('ship')) \
+                as ship, mock.patch.object(platform, 'vaio_port', side_effect=patches.get('ports', ['silent']*3)), \
+                mock.patch.object(platform, 'ship_disk_programs', return_value='9'*32) as programs, \
+                mock.patch.object(platform, 'prune_disk_programs') as prune:
+            self.programs, self.prune, self.ship = programs, prune, ship
             platform.install('vaio')
         return command, ship
 
     def test_install_sends_boot_bin_as_a_trial_over_ssh(self):
         command, ship = self.install([state(100, slots()), state(130, slots('boot', BOOT, OLD, f'{BOOT}-2'))])
-        self.assertEqual([c.args[0][0] for c in command.call_args_list], ['scp']*3)
+        self.assertEqual([c.args[0][0] for c in command.call_args_list], ['scp']*4)
+        # The image's disk programs before its boot.bin; afterwards only the trial's and the previous image's stay.
+        self.assertEqual(self.programs.call_args.args[2], BOOT)
+        # Room for the boot.bin beside them; under pressure the running image's programs are the ones kept.
+        self.assertEqual(self.programs.call_args.kwargs, {'room': VAIO_DROSS['boot.bin']['bytes'], 'running': OLD})
+        self.prune.assert_called_once_with('vaio', {BOOT, OLD})
         args, kwargs = ship.call_args
         self.assertEqual((args[0], args[1], Path(args[2]).name), ('root@192.168.77.2', 'vaio', 'boot.bin'))
         self.assertTrue(kwargs['trial'] and kwargs['stream'] and not kwargs['restart_after'])
@@ -716,6 +726,33 @@ class VaioDross(unittest.TestCase):
         self.assertEqual((installed['source'], installed['method'], installed['boot_sha256'], installed['trial']),
                          (SHA, 'vaio-dross', BOOT, f'{BOOT}-2'))
 
+    def test_install_waits_for_the_slots_report_that_follows_the_result(self):
+        # boot-update's result comes before its report: the first read still shows the slots as they were.
+        with mock.patch.object(platform.time, 'sleep'):
+            self.install([state(100, slots()), state(120, slots()), state(125, slots()),
+                          state(130, slots('boot', BOOT, OLD, f'{BOOT}-2'))])
+        installed = json.loads((self.state/'vaio/installed.json').read_text())
+        self.assertEqual(installed['trial'], f'{BOOT}-2')
+
+    def test_install_stops_at_boot_updates_refusal_and_says_why(self):
+        # The slim image pager's refusal: a second install in one start would remove the image being paged from.
+        why = ('this start already installed an image, and another install would remove the running one from the slots.'
+               ' Run the installed trial first: cargo xtask run vaio')
+        refused = self.ship_boot.NotInstalled(f'failed {BOOT} trial: not installed: {why}')
+        with mock.patch.object(platform, 'vaio_restart') as restart, mock.patch.object(platform, 'dross_command') as remote, \
+                self.assertRaises(SystemExit) as raised:
+            # This start (the boot image, OLD) already installed c… as a trial.
+            self.install([state(100, slots('boot', 'c'*64, OLD, f'{"c"*64}-2'), f'installed {"c"*64} trial: ...')],
+                         ship=refused)
+        self.assertEqual(str(raised.exception), f'vaio: {why}')
+        self.assertEqual(raised.exception.code, f'vaio: {why}')
+        # Once, and no restart: the machine stays as it was.
+        self.assertEqual(self.ship.call_count, 1)
+        restart.assert_not_called()
+        remote.assert_not_called()
+        self.prune.assert_not_called()
+        self.assertFalse((self.state/'vaio/installed.json').exists())
+
     def test_install_dry_run_checks_the_files_and_touches_nothing_on_the_vaio(self):
         said = []
         digests = iter(v['sha256'] for v in VAIO_DROSS.values())
@@ -723,9 +760,12 @@ class VaioDross(unittest.TestCase):
                 mock.patch('pinned.file_sha256', side_effect=lambda path: next(digests)), \
                 mock.patch.object(platform.subprocess, 'check_output', return_value=b'KEY'), \
                 mock.patch.object(platform, 'vaio_state') as reads, \
+                mock.patch.object(platform, 'read_disk_programs', return_value=('9'*32, {'8'*64: b'x'}, b'')), \
+                mock.patch.object(platform, 'dross_command') as remote, \
                 mock.patch.object(self.ship_boot, 'ship_boot') as ship:
             platform.main(['install', 'vaio', '--dry-run'])
-        self.assertEqual([c.args[0][0] for c in command.call_args_list], ['scp']*3)
+        self.assertEqual([c.args[0][0] for c in command.call_args_list], ['scp']*4)
+        remote.assert_not_called()
         reads.assert_not_called()
         ship.assert_not_called()
         self.assertTrue(any('would read the slots' in line for line in said))
@@ -762,6 +802,7 @@ class VaioDross(unittest.TestCase):
                 mock.patch.object(platform, 'vaio_port', return_value='silent'), \
                 mock.patch.object(platform.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='', stderr='')) \
                 as ssh:
+            self.ssh, self.command = ssh, command
             platform.run_target('vaio', 60)
         return ssh, command
 
@@ -796,6 +837,25 @@ class VaioDross(unittest.TestCase):
         out = next((self.state/'vaio/sessions').iterdir())
         self.assertEqual((out/'kernel.1.log').read_text(), 'log\n')
         self.assertEqual(json.loads((out/'result.json').read_text())['error'], 'trial failed')
+
+    def test_a_trial_that_restarts_itself_unconfirmed_is_followed_to_the_previous_image(self):
+        # boot-update's restart after "not confirmed" can come between two readings: Dross is gone, then the previous
+        # image answers, already up. The new start is told by its uptime below the trial's last; no report is removed.
+        self.installed()
+        before = state(500, slots('boot', BOOT, OLD, f'{BOOT}-2'))
+        starting = state(40, slots('trial', BOOT, OLD, f'{BOOT}-2'), 'a trial start; confirming when init reports booted OK')
+        reverted = state(30, slots('previous', OLD, None), 'trial failed: stage 1 went back to the previous image')
+        unconfirmed = state(160, slots('trial', BOOT, OLD, f'{BOOT}-2'), 'trial not confirmed: init never reported booted OK')
+        for readings in ([before, None, starting, None, reverted, reverted], [before, None, starting, unconfirmed, reverted]):
+            for session in (self.state/'vaio/sessions').glob('*'):
+                session.rename(session.with_name(session.name + '-earlier'))
+            with self.assertRaises(SystemExit) as raised:
+                self.run_vaio(readings)
+            self.assertIn('did not boot OK: the VAIO is back on its previous image', str(raised.exception))
+            # Only the reboot's own removal, before the trial start: one after "not confirmed" could take the previous
+            # image's report, written as it started.
+            removals = [c for c in self.command.call_args_list if 'rm -f' in c.args[1]]
+            self.assertEqual(len(removals), 1)
 
     def test_to_xp_marks_the_slots_then_restarts_and_waits_for_xp(self):
         commands = []
@@ -855,6 +915,194 @@ class VaioDross(unittest.TestCase):
         self.assertEqual((found['uptime'], found['slots']['slot']), (40, 'boot'))
         self.assertGreater(seconds, 75)
         self.assertIn('no end in 30 s', (out/'end-request.log').read_text())
+
+
+
+class VaioDiskPrograms(unittest.TestCase):
+    """An image's disk programs on the VAIO's data disk: shipped beside its boot.bin, pruned with the slots. The shell
+    lines run here, in a folder standing in for the data disk."""
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.disk = Path(self.dir.name)/'disk'
+        (self.disk/'home').mkdir(parents=True)
+        (self.disk/'home/letter.txt').write_text('the user\'s')
+        # The data disk's first programs, from before images listed their own, and one that isn't a disk program.
+        (self.disk/'oscar/bin/3').mkdir(parents=True)
+        (self.disk/'oscar/bin/3/oscar-notepad').write_bytes(b'from the first data.img')
+        (self.disk/'oscar/bin/3/oscar-notepad.source').write_text('1113b8c15c16 1797110492\n')
+        (self.disk/'oscar/bin/3/oscar-other').write_bytes(b'not a disk program')
+        tools = Path(self.dir.name)/'bin'
+        tools.mkdir()
+        if not shutil.which('sha256sum'):
+            (tools/'sha256sum').write_text('#!/bin/sh\nexec shasum -a 256 "$@"\n')
+            (tools/'sha256sum').chmod(0o755)
+        # The machine's whole-disk sync stands for the data disk's; here it would flush every disk this one has.
+        (tools/'sync').write_text('#!/bin/sh\n')
+        (tools/'sync').chmod(0o755)
+        # BusyBox df -k as fsd answers it, for a disk of SIZE KiB (1 GiB unless a test says otherwise).
+        self.size = Path(self.dir.name)/'size'
+        self.size.write_text(str(1 << 20))
+        (tools/'df').write_text(f'#!/bin/sh\nused=$(du -sk {self.disk} | cut -f1)\n'
+                                'echo "Filesystem 1K-blocks Used Available Use% Mounted on"\n'
+                                f'echo "fsd2 $(cat {self.size}) $used $(($(cat {self.size}) - used)) 0% /disk"\n')
+        (tools/'df').chmod(0o755)
+        self.env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}')
+        self.sent = []
+
+    @classmethod
+    def setUpClass(cls):
+        graph = importlib.util.spec_from_file_location('build_graph_for_test', HERE.parent/'i586/build-graph.py')
+        cls.graph = importlib.util.module_from_spec(graph)
+        graph.loader.exec_module(cls.graph)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def tar(self, programs):
+        image, files = self.graph.disk_programs(programs)
+        path = Path(self.dir.name)/f'{image}.tar'
+        self.graph.write_tar(path, files)
+        return image, path
+
+    def patched(self):
+        def ssh(name, command, timeout=10):
+            if 'cat > ' in command or 'tee ' in command:
+                self.sent.append(command)
+            return ['env', f'PATH={self.env["PATH"]}', 'sh', '-c', command]
+
+        def command(name, line, timeout=60):
+            result = subprocess.run(['sh', '-c', line], capture_output=True, text=True, env=self.env)
+            return result.returncode, result.stdout
+        return [mock.patch.object(platform, 'vaio_staging', return_value=str(self.disk)),
+                mock.patch.object(platform, 'dross_ssh', side_effect=lambda name, command, timeout=10: ssh(name, command)),
+                mock.patch.object(platform, 'dross_command', side_effect=command),
+                mock.patch.object(platform, 'say')]
+
+    def test_ship_sends_what_the_store_lacks_and_prune_keeps_the_slots_images(self):
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for patch in self.patched():
+                stack.enter_context(patch)
+            first, path = self.tar({'oscar-notepad': b'notepad 1', 'oscar-six': b'six'})
+            self.assertEqual(platform.ship_disk_programs('vaio', path, 'x'*64), first)
+            second, path = self.tar({'oscar-notepad': b'notepad 2', 'oscar-six': b'six'})
+            platform.ship_disk_programs('vaio', path, 'y'*64)
+            third, path = self.tar({'oscar-notepad': b'notepad 3', 'oscar-six': b'six'})
+            platform.ship_disk_programs('vaio', path, 'z'*64)
+            # Once more, the same image: nothing to send, its boot image named once.
+            platform.ship_disk_programs('vaio', path, 'z'*64)
+            platform.prune_disk_programs('vaio', {'z'*64, 'y'*64})
+        self.assertEqual(len(self.sent), 2 + 1 + 1 + 3 + 1)  # each program its store lacked, then each list
+        store = {file.name for file in (self.disk/'oscar/store').iterdir()}
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        self.assertEqual(store, {digest(b'notepad 2'), digest(b'notepad 3'), digest(b'six')})
+        self.assertEqual({d.name for d in (self.disk/'oscar/images').iterdir()}, {second, third})
+        self.assertEqual((self.disk/f'oscar/images/{third}/boot-images').read_text(), 'z'*64 + '\n')
+        self.assertEqual((self.disk/f'oscar/images/{third}/programs').read_bytes(),
+                         f'oscar-notepad {digest(b"notepad 3")}\noscar-six {digest(b"six")}\n'.encode())
+        # The user's files stay. Both images kept list their programs: the first data.img's copies of them go, the rest
+        # of that folder stays.
+        self.assertEqual((self.disk/'home/letter.txt').read_text(), 'the user\'s')
+        self.assertEqual(sorted(file.name for file in (self.disk/'oscar/bin/3').iterdir()), ['oscar-other'])
+
+    def test_the_first_install_keeps_a_new_data_disks_programs_for_going_back(self):
+        # A data.img fresh from the build (vaio/xp.py resident's first time) holds its image's programs, listed as used
+        # by that image's boot.bin; the first install's trial falls back to it.
+        image, files = self.graph.disk_programs({'oscar-notepad': b'notepad 1', 'oscar-six': b'six'})
+        for name, data in self.graph.first_disk_programs(image, files, 'x'*64).items():
+            (self.disk/name).parent.mkdir(parents=True, exist_ok=True)
+            (self.disk/name).write_bytes(data)
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for patch in self.patched():
+                stack.enter_context(patch)
+            second, path = self.tar({'oscar-notepad': b'notepad 2', 'oscar-six': b'six'})
+            platform.ship_disk_programs('vaio', path, 'y'*64)
+            platform.prune_disk_programs('vaio', {'y'*64, 'x'*64})
+        self.assertEqual({d.name for d in (self.disk/'oscar/images').iterdir()}, {image, second})
+        self.assertIn(hashlib.sha256(b'notepad 1').hexdigest(), {file.name for file in (self.disk/'oscar/store').iterdir()})
+
+    def leave(self, kib):
+        """Makes the stand-in disk's size what it holds now and KIB more."""
+        used = int(subprocess.run(['du', '-sk', self.disk], capture_output=True, text=True).stdout.split()[0])
+        self.size.write_text(str(used + kib))
+
+    def test_the_first_data_disks_copies_stay_while_an_image_in_the_slots_runs_them(self):
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for patch in self.patched():
+                stack.enter_context(patch)
+            image, path = self.tar({'oscar-notepad': b'notepad 1'})
+            platform.ship_disk_programs('vaio', path, 'x'*64)
+            # x's previous image, w, came before the lists: it runs bin/3's copies.
+            platform.prune_disk_programs('vaio', {'x'*64, 'w'*64})
+        self.assertEqual((self.disk/'oscar/bin/3/oscar-notepad').read_bytes(), b'from the first data.img')
+
+    def test_without_room_the_previous_images_programs_go_first(self):
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for patch in self.patched():
+                stack.enter_context(patch)
+            first, path = self.tar({'oscar-notepad': b'n'*(4 << 20)})
+            platform.ship_disk_programs('vaio', path, 'x'*64)
+            second, path = self.tar({'oscar-notepad': b'm'*(4 << 20)})
+            platform.ship_disk_programs('vaio', path, 'y'*64)
+            # y runs, x is its previous image; the next needs 4 MiB of programs and a 2 MiB boot.bin.
+            self.leave((platform.VAIO_DISK_SPARE + (4 << 20)) >> 10)
+            third, path = self.tar({'oscar-notepad': b'o'*(4 << 20)})
+            platform.ship_disk_programs('vaio', path, 'z'*64, room=2 << 20, running='y'*64)
+        self.assertEqual({d.name for d in (self.disk/'oscar/images').iterdir()}, {second, third})
+
+    def test_without_room_even_so_nothing_is_sent(self):
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for patch in self.patched():
+                stack.enter_context(patch)
+            first, path = self.tar({'oscar-notepad': b'n'*(4 << 20)})
+            platform.ship_disk_programs('vaio', path, 'x'*64)
+            self.sent.clear()
+            self.leave((platform.VAIO_DISK_SPARE + (4 << 20)) >> 10)
+            second, path = self.tar({'oscar-notepad': b'm'*(4 << 20)})
+            with self.assertRaises(SystemExit) as raised:
+                platform.ship_disk_programs('vaio', path, 'y'*64, room=2 << 20, running='x'*64)
+        self.assertIn('Nothing was installed', str(raised.exception))
+        self.assertEqual(self.sent, [])
+        self.assertFalse((self.disk/f'oscar/images/{second}').exists())
+        self.assertTrue((self.disk/f'oscar/images/{first}/programs').exists())
+
+    def test_prune_with_no_listed_image_removes_nothing(self):
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for patch in self.patched():
+                stack.enter_context(patch)
+            image, path = self.tar({'oscar-notepad': b'notepad 1'})
+            platform.ship_disk_programs('vaio', path, 'x'*64)
+            platform.prune_disk_programs('vaio', {'q'*64})
+        self.assertTrue((self.disk/f'oscar/images/{image}/programs').exists())
+
+    def test_a_damaged_send_writes_no_list(self):
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for patch in self.patched():
+                stack.enter_context(patch)
+            image, path = self.tar({'oscar-notepad': b'notepad 1'})
+            real = platform.subprocess.run
+
+            def damaging(argv, **kwargs):
+                if 'input' in kwargs and b'notepad' in kwargs['input']:
+                    kwargs['input'] = b'damaged'
+                return real(argv, **kwargs)
+            stack.enter_context(mock.patch.object(platform.subprocess, 'run', side_effect=damaging))
+            with self.assertRaises(SystemExit) as raised:
+                platform.ship_disk_programs('vaio', path, 'x'*64)
+        self.assertIn('damaged', str(raised.exception))
+        self.assertFalse((self.disk/f'oscar/images/{image}/programs').exists())
+
+    def test_the_build_writes_what_install_reads(self):
+        image, path = self.tar({'oscar-notepad': b'notepad', 'six-run': b'run'})
+        read, store, listing = platform.read_disk_programs(path)
+        self.assertEqual((read, len(store)), (image, 2))
+        self.assertEqual(image, hashlib.sha256(listing).hexdigest()[:32])
 
 
 class HallowSession(unittest.TestCase):

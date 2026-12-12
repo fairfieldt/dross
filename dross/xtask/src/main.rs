@@ -437,9 +437,11 @@ fn vaio(b: &mut Build, platform: &str) -> Result<(Value, Vec<PathBuf>)> {
     args.extend(b.o.rest.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     b.run("python3", &args, &[("DROSS_SOURCE_SHA", source.as_str())])?;
-    // The VM's disk a BIOS boots; the machine's GRUB loader for XP's boot menu (i586/grub.py) and the boot slots'
-    // image (boot.bin), which `install` sends to the running Dross or `vaio/xp.py resident` puts on D: first.
-    let disk: &[&str] = if platform == "vaio-vm" { &["disk.img"] } else { &["g2ldr", "g2ldr.mbr", "boot.bin"] };
+    // The VM's disk a BIOS boots; the machine's GRUB loader for XP's boot menu (i586/grub.py), the boot slots'
+    // image (boot.bin), which `install` sends to the running Dross or `vaio/xp.py resident` puts on D: first, and the
+    // image's disk programs (disk-programs.tar), which `install` puts on its data disk beside it.
+    let disk: &[&str] =
+        if platform == "vaio-vm" { &["disk.img"] } else { &["g2ldr", "g2ldr.mbr", "boot.bin", "disk-programs.tar"] };
     let mut artifacts = Vec::new();
     for name in ["kernel", "desktop.bundle", "data.img"].iter().chain(disk) {
         let dest = b.o.out.join(name);
