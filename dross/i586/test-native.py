@@ -16,6 +16,7 @@ KVM or TCG, and the time.
   services  on the same disk: the resource service hands the text corpus its fonts from a pack, the settings service
             writes its store and reads it back through restarts of fsd and of itself, and powerd restarts the machine
   text      the text corpus against the host's goldens (desktop/text/golden): shaping and rasterising on the x87
+  network   the network service's own checks with no link: loopback TCP and UDP, an absent driver, a down link
   ui        the toolkit's scenes and the chat window against the host's goldens, with no display
 """
 import os
@@ -44,6 +45,9 @@ SYSTEM = {'ramdiskd': 'ramdiskd', 'fsd': 'fsd', 'filetest': 'filetest', 'powerd'
 FEATURES = {'ramdiskd': 'ramdiskd/native'}
 # The desktop's check programs, which the catalog has no recipe for.
 CHECKS = {'oscar-textcheck': 'oscar-text-native', 'oscar-uicheck': 'oscar-ui-native'}
+# The network service and its check, which netstack3/build-netd.py builds with that workspace's own toolchain.
+NETWORK = ('unix-netd', 'loopback-net-test')
+NETWORK_RELEASE = DROSS / 'netstack3/target/service-build' / ARCH / app_catalog.NATIVE_TARGET[ARCH] / 'release'
 # The fonts the checks take, in the order desktop/text-native/qemu-init.conf and desktop/ui-native/qemu-init.conf give them.
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf', 'NotoSansArabic-Regular.ttf', 'NotoSansHebrew-Regular.ttf',
          'NotoSansDevanagari-Regular.ttf', 'NotoSansThai-Regular.ttf', 'NotoSansCJKjp-Regular.otf']
@@ -111,6 +115,10 @@ reboot powersystem
 reboot
 ''', ['textcheck: [0-9]+ faces in [0-9]+ us; rejected \\[\\]', 'textcheck: corpus cold: [0-9]+ cases', 'textcheck: corpus cached: [0-9]+ cases',
       'textcheck: emoji layout [0-9]+ us, missing 0,', 'textcheck: ok', 'init: all checks passed']),
+    'network': (f'''native-check loopback-net-test 0 @module/unix-netd=netd-image
+{MEMORY} %at=stopped %least=64
+reboot
+''', ['loopback-net-test: ALL PASSED', 'init: all checks passed']),
     'ui': (f'''native-check oscar-uicheck 0 {FILE_FONTS}
 {MEMORY} %at=rendered %least=48
 reboot
@@ -140,6 +148,9 @@ def build(programs):
         features = [FEATURES[package] for package in system if package in FEATURES]
         cargo(*[word for package in system for word in ('-p', package)], *(['--features', ','.join(features)] if features else []))
     built = {name: DROSS / RELEASE / name for name in programs if name in SYSTEM}
+    if programs & set(NETWORK):
+        run(sys.executable, 'netstack3/build-netd.py', '--arch', ARCH)
+        built.update({name: NETWORK_RELEASE / name for name in NETWORK})
     for name in programs - built.keys():
         if name in CHECKS:
             cargo('--manifest-path', 'desktop/Cargo.toml', '-p', CHECKS[name], '--features', 'native', '--bin', name)
@@ -176,8 +187,8 @@ def bundle(case, conf):
     """Builds the case's bundle, target/i586/native-CASE.bundle: the programs its script starts and the modules it
     grants, by name."""
     lines = [line.split() for line in conf.splitlines()]
-    programs = {words[1] for words in lines if words[0] in ('service', 'native', 'native-check')}
     granted = sorted(set(re.findall(r'@module/(\S+?)=', conf)))
+    programs = {words[1] for words in lines if words[0] in ('service', 'native', 'native-check')} | set(NETWORK).intersection(granted)
     built = build(programs)
     run(sys.executable, 'i586/check-instructions.py', *built.values(), stdout=subprocess.DEVNULL)
     modules = OUT / 'modules'
@@ -186,7 +197,7 @@ def bundle(case, conf):
     for name, elf in sorted(built.items()):
         (modules / name).write_bytes(compact(elf.read_bytes()))
         items.append(f'{name}={modules / name}')
-    for name in granted:
+    for name in (name for name in granted if name not in built):
         if name == 'disk.ext4':
             path = disk()
         elif name == 'fonts.pack':
