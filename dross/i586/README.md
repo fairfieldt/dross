@@ -1,7 +1,7 @@
 # 32-bit x86 (i586)
 
 The kernel and native programs for PCs the 64-bit kernel can't run on: one CPU, no APIC, no SSE, a BIOS. The
-first such machine is the Sony VAIO PCG-C1MSX, a Transmeta Crusoe TM5800 with 240 MB
+first such machine is the Sony VAIO PCG-C1MSX, a Transmeta Crusoe TM5800 with 112 MB
 ([hardware survey](../vaio/HARDWARE.md)).
 
 Rust calls the architecture `x86`; here it is `i586`, after the instruction set the code is built for
@@ -18,7 +18,7 @@ cd dross
 
 `build.sh` needs a nightly-capable Rust (it builds `core` and `alloc` for the two targets) and Python 3.
 `run-qemu.sh` needs `qemu-system-i386` and KVM, so it runs on an x86_64 Linux machine, never under TCG on the
-Mac. It boots the kernel with a Pentium CPU model and 240 MB and exits 0 when init reports that every check
+Mac. It boots the kernel with a Pentium CPU model and 112 MB and exits 0 when init reports that every check
 passed: the kernel's own audits (`audit-test`) and the native self-tests (`user/selftest`).
 
 A bundle of other programs, with an `init.conf` to start them, for a driver's test:
