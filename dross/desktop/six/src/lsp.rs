@@ -229,7 +229,7 @@ pub enum Heard {
 #[derive(Default)]
 pub struct Client {
     /// How much more of a message too long to hold is still to come.
-    skipping: usize,
+    skipping: u64,
     incoming: Vec<u8>,
     next_id: i64,
     /// `initialize` has been answered.
@@ -340,26 +340,28 @@ impl Client {
     /// hold is let go as it arrives, so that what follows it is still read.
     fn next_message(&mut self) -> Option<Box<[u8]>> {
         if self.skipping > 0 {
-            let gone = self.skipping.min(self.incoming.len());
+            let gone = self.skipping.min(self.incoming.len() as u64) as usize;
             self.incoming.drain(..gone);
-            self.skipping -= gone;
+            self.skipping -= gone as u64;
         }
         loop {
             let end = memchr::memmem::find(&self.incoming, b"\r\n\r\n")?;
             let head = String::from_utf8_lossy(&self.incoming[..end]).to_ascii_lowercase();
-            let length = head.rfind("content-length:").and_then(|at| head[at + 15..].split("\r\n").next()?.trim().parse::<usize>().ok());
+            let length = head.rfind("content-length:").and_then(|at| head[at + 15..].split("\r\n").next()?.trim().parse::<u64>().ok());
             let start = end + 4;
             let Some(length) = length else {
                 self.incoming.drain(..start);
                 continue;
             };
-            let whole = start.saturating_add(length);
-            if length > MOST_MESSAGE {
-                let gone = whole.min(self.incoming.len());
+            // A length counted in u64, so that one past what this machine's addresses reach is passed over too.
+            let whole = (start as u64).saturating_add(length);
+            if length > MOST_MESSAGE as u64 {
+                let gone = whole.min(self.incoming.len() as u64) as usize;
                 self.incoming.drain(..gone);
-                self.skipping = whole - gone;
+                self.skipping = whole - gone as u64;
                 continue;
             }
+            let whole = whole as usize;
             if self.incoming.len() < whole {
                 return None;
             }
