@@ -65,17 +65,24 @@ struct Counts {
 fn open(boot: &Bootstrap, pager: Handle) -> Result<Image, String> {
     let path = if boot.value("slot") == Some("previous") { boot_slots::PREVIOUS } else { boot_slots::BOOT };
     let mut channel = Channel::open(boot.handle("image").ok_or("no `image` channel")?)?;
-    let extents = {
+    let runs = {
         let fs = boot_slots::open(&mut channel)?;
         let mut file = fs.root_dir().open_file(path).map_err(|e| format!("{path}: {e:?}"))?;
-        let mut extents = Vec::new();
-        for extent in file.extents() {
-            let extent = extent.map_err(|e| format!("{path}'s clusters: {e:?}"))?;
-            extents.push((extent.offset, u64::from(extent.size)));
+        // Joined into runs as they come: the clusters one by one (36 MiB is 9,000 of 4 KiB) held 256 KiB at once,
+        // which stayed in this program's heap.
+        let mut failed = None;
+        let runs = image::runs(file.extents().map_while(|extent| match extent {
+            Ok(extent) => Some((extent.offset, u64::from(extent.size))),
+            Err(error) => {
+                failed = Some(error);
+                None
+            }
+        }));
+        if let Some(error) = failed {
+            return Err(format!("{path}'s clusters: {error:?}"));
         }
-        extents
+        runs
     };
-    let runs = image::runs(extents);
     let size = runs.iter().map(|run| run.bytes).sum::<u64>();
     let start = runs.first().map_or(0, |run| run.volume);
     let mut found = image::members(size, MEMBER_PREFIX, |at, header| read_file(&mut channel, &runs, at, header))
