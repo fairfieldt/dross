@@ -9,6 +9,12 @@ name = "usbd"
 test = false
 bench = false
 
+# The OHCI engine's QEMU checks (tests/ohci-qemu.py), as usbd's clients.
+[[bin]]
+name = "usbd-check"
+test = false
+bench = false
+
 [dependencies]
 dross-rt = { path = "../rt" }
 dross-abi = { path = "../../abi" }
