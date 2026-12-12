@@ -31,6 +31,12 @@ use raster::Rasterizer;
 /// Largest font size in pixels. Bounds the size of one glyph's mask.
 pub const MAX_SIZE: u32 = 256;
 
+/// Whether this build breaks lines in Thai, Lao, Khmer and Burmese, and finds words in those and in Chinese and
+/// Japanese, by dictionary: 2.9 MiB of data in every program that draws text. Not on a 32-bit Dross machine (the VAIO's
+/// 112 MB): there lines in those four break only where the Unicode rules alone allow (at spaces and punctuation), and
+/// words in all six are found by those rules alone. Lines of Chinese and Japanese break the same either way.
+pub const COMPLEX_SCRIPTS: bool = cfg!(any(target_pointer_width = "64", target_family = "wasm"));
+
 const SANS: &str = "Noto Sans";
 const MONO: &str = "Noto Sans Mono";
 const SERIF: &str = "TeX Gyre Termes";

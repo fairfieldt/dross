@@ -9,8 +9,8 @@ use dross_rt::sys;
 /// Runs of this length are read and kept together, so small reads along a file share one command.
 pub const CHUNK: u64 = 64 << 10;
 /// The cache's memory is taken an arena at a time as it fills, and pinned from then on. A 32-bit machine has at most
-/// 512 MiB (the kernel's direct map), and the first such machine 112 MB, whose share below is 3.5 MiB: its arenas are
-/// 2 MiB.
+/// 512 MiB (the kernel's direct map), and the first such machine 112 MB: its arenas are 2 MiB, and it has one
+/// (`LARGEST`).
 #[cfg(target_pointer_width = "64")]
 const ARENA: u64 = 64 << 20;
 #[cfg(target_pointer_width = "32")]
@@ -21,7 +21,14 @@ const ARENA: u64 = 2 << 20;
 const MACHINE_SHARE: u64 = 32;
 /// At least one arena, whatever the share comes to.
 const SMALLEST: u64 = ARENA;
+/// At most: on a 32-bit machine, one arena. The 112 MB VAIO's share was 3.5 MiB, in two arenas, and the first program
+/// read from the disk after the boot (Python's 5 MB terminal on vaio-vm) pinned the second for the session: 2 MiB less
+/// for apps, for a cache that a program larger than it, read from its start, goes through without finding its own
+/// first chunks again (results/vaio-c1msx-memfit-20261212).
+#[cfg(target_pointer_width = "64")]
 const LARGEST: u64 = 1 << 30;
+#[cfg(target_pointer_width = "32")]
+const LARGEST: u64 = ARENA;
 const NONE: u32 = u32::MAX;
 
 struct Slot {

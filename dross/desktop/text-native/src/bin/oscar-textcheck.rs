@@ -105,6 +105,12 @@ fn check(system: &mut TextSystem) -> usize {
     for pass in ["cold", "cached"] {
         let start = sys::clock();
         for case in corpus::CASES {
+            if case.dictionary && !oscar_text::COMPLEX_SCRIPTS {
+                if pass == "cold" {
+                    println!("textcheck: {}: this build breaks no lines by dictionary", case.name);
+                }
+                continue;
+            }
             let image = corpus::render(system, case);
             let line = corpus::manifest_line(case.name, &image);
             if !MANIFEST.lines().any(|l| l == line.trim_end()) {

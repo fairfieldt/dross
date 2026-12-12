@@ -1,5 +1,5 @@
-//! The program heap. Small allocations come from arenas that are added as needed and kept. A large one is a memory
-//! object of its own, returned to the kernel when freed. Running out of the program's memory account fails the
+//! The program heap. Small allocations come from arenas that are added as needed and kept. A large one (`LARGE`) is a
+//! memory object of its own, returned to the kernel when freed. Running out of the program's memory account fails the
 //! allocation, so `try_reserve` reports it.
 use crate::{Lock, sys};
 use core::{
@@ -24,7 +24,14 @@ pub const FIRST_ARENA: usize = ARENA;
 #[cfg(target_pointer_width = "32")]
 pub const FIRST_ARENA: usize = 256 << 10;
 const MAX_ARENAS: usize = 64;
+/// A block this large is memory of its own, which goes back to the kernel when freed; anything smaller stays in the
+/// arenas, which keep it. On a 32-bit machine that is from 256 KiB: a window's pixels (640x400 is 1,000 KiB) went to
+/// an arena, and the server's and the app's arenas kept them after the window closed, the window server's 1 MiB more
+/// with each of the first two Python windows on vaio-vm (results/vaio-c1msx-memfit-20261212).
+#[cfg(target_pointer_width = "64")]
 const LARGE: usize = 1 << 20;
+#[cfg(target_pointer_width = "32")]
+const LARGE: usize = 256 << 10;
 const PAGE: usize = 4096;
 
 struct Arenas {

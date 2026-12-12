@@ -13,6 +13,8 @@ pub struct Case {
     pub truncate: Option<Truncate>,
     pub family: Family,
     pub align: Align,
+    /// Its lines break by dictionary: a build without them (`COMPLEX_SCRIPTS`) draws it otherwise.
+    pub dictionary: bool,
 }
 const BASE: Case = Case {
     name: "",
@@ -24,6 +26,7 @@ const BASE: Case = Case {
     truncate: None,
     family: Family::Sans,
     align: Align::Start,
+    dictionary: false,
 };
 
 pub const CASES: &[Case] = &[
@@ -119,6 +122,7 @@ pub const CASES: &[Case] = &[
         text: "สวัสดีชาวโลกนี่คือการทดสอบการตัดคำภาษาไทย",
         locale: Some("th"),
         width: Some(120),
+        dictionary: true,
         ..BASE
     },
     Case {

@@ -6,10 +6,16 @@ license = "MIT"
 
 [dependencies]
 # Parley's own features only: `std` and `system` would change float math and pull in platform font APIs.
-parley = { version = "0.12", default-features = false, features = ["libm", "complex-scripts"] }
+parley = { version = "0.12", default-features = false, features = ["libm"] }
 skrifa = { version = "0.44", default-features = false, features = ["libm", "autohint_shaping"] }
 zeno = { version = "0.3", default-features = false, features = ["eval", "libm"] }
 icu_segmenter = { version = "2", default-features = false, features = ["compiled_data"] }
 
 [dev-dependencies]
 png = "0.17"
+
+# Lines in Thai, Lao, Khmer and Burmese broken, and words found in those and in Chinese and Japanese, by dictionary:
+# 2.9 MiB of data in every program that draws text. Everywhere but a 32-bit Dross machine (the VAIO's 112 MB, where
+# the launcher, the tray and the Terminal alone carried 8.7 MiB of it all session); COMPLEX_SCRIPTS says which.
+[target.'cfg(any(target_pointer_width = "64", target_family = "wasm"))'.dependencies]
+parley = { version = "0.12", default-features = false, features = ["libm", "complex-scripts"] }

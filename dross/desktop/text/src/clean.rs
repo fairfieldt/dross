@@ -67,9 +67,14 @@ pub fn isolate(value: &str) -> String {
     out
 }
 
-/// Where the words are, by the segmenter's rules: numbers count, spaces and punctuation don't.
+/// Where the words are, by the segmenter's rules: numbers count, spaces and punctuation don't. By dictionary in
+/// Chinese, Japanese, Thai, Lao, Khmer and Burmese where the build has them (`COMPLEX_SCRIPTS`).
 pub fn words(text: &str) -> Vec<Range<usize>> {
-    let mut breaks = WordSegmenter::new_dictionary(Default::default()).segment_str(text);
+    #[cfg(any(target_pointer_width = "64", target_family = "wasm"))]
+    let segmenter = WordSegmenter::new_dictionary(Default::default());
+    #[cfg(not(any(target_pointer_width = "64", target_family = "wasm")))]
+    let segmenter = WordSegmenter::new_for_non_complex_scripts(Default::default());
+    let mut breaks = segmenter.segment_str(text);
     let mut out = Vec::new();
     let mut start = 0;
     while let Some(end) = breaks.next() {
