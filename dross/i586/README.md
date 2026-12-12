@@ -250,4 +250,5 @@ in the boot's clock readings so that two boots of one bundle differ.
 The Linux root for this architecture, BusyBox, Dropbear and the Unix personality's test programs, is
 `unix/build.py --arch i586` ([unix/README.md](../unix/README.md#32-bit-x86)). Its programs are for a Pentium too:
 C through Zig's `x86-linux-musl` with `-mcpu=pentium`, Rust through `i586-unknown-linux-musl`. Staging checks every
-one with `check-instructions.py`.
+one with `check-instructions.py`. The network tools (`linux/nettools/build.py --arch i586`) and Doom
+(`DROSS_LINUX_ARCH=i586 desktop/doom/build-musl.sh`) build the same way and check what they build.
