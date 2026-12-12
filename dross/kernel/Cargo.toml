@@ -61,6 +61,9 @@ enchilada-wake-peer = ["enchilada-bottom-meter"]
 enchilada-wake-browser = ["enchilada-wake-peer"]
 # CPU qualification only; inherits Apple-board refusal and RAM cutoff.
 memory-retirement-fixture = ["audio-cutoff-fixture"]
+# QEMU only (refused off a hypervisor): LongRun in software behind CPU_PERFORMANCE, the C1MSX's five speeds
+# (platform/pc/cpufreq.rs `model`), for vaio/longrun.conf without the machine.
+longrun-model = []
 pm-probe = []
 pm-s3-test = ["audit-test","dep:acpi-runtime"]
 pm-platform-test = ["audit-test","dep:acpi-runtime","dep:deck-power"]
