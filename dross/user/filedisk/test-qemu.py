@@ -16,8 +16,8 @@ as it will the VAIO's disk; after the run the image file is the disk as the gues
   serve     filedisk serves data.img writable to fsd. filetest writes through it. Then, each time with fsd restarted
             after it so that its unmount and mount go through what changed: filedisk restarted, filedisk killed (a
             crash: init starts it again) and restarted, atad restarted and atad killed under filedisk (filedisk
-            reconnects, finds the file again and sends the request again). filetest finds everything it wrote; fsd
-            stops clean. Every byte of the disk that changed must be inside data.img's clusters; data.img must pass
+            reconnects, finds the file again and sends the request again). After each fsd restart filetest finds
+            everything it wrote; fsd stops clean. Every byte of the disk that changed must be inside data.img's clusters; data.img must pass
             e2fsck and hold what filetest wrote.
   readonly  the same file as \\DROSS\\DATA.IMG pinned to partition 1, without %writable (atad's line has it): fsd
             checks and mounts it read only. The disk must be the disk that went in, byte for byte.
@@ -73,37 +73,46 @@ DATA = r'/dross/data\.img'
 SERVING = r'filedisk: run {0}, generation 0x[0-9a-f]+: serving {1} {2}: partition 1 \(NTFS 3\.1, 4096-byte clusters, MFT record [0-9]+\): {3} bytes in [0-9]+ pieces, [0-9]+ on the disk; {4}'
 SIZE = DATA_MIB << 20
 # Restarts in the serve case, in order: (target, op). fsd's restart after each one makes its unmount (writes) and
-# mount (reads) go through what was restarted.
+# mount (reads) go through what was restarted. filetest's verify after each fsd restart reads everything it wrote, and
+# waits for fsd's mount to do so, so that the next restart or kill below fsd comes under a mounted file system (init
+# calls a restart done once the new run starts). It only reads.
 STEPS = [('filedisk', ''), ('fsd', ''), ('filedisk', ' %op=kill'), ('fsd', ''), ('filedisk', ''), ('fsd', ''),
          ('atad', ''), ('fsd', ''), ('atad', ' %op=kill'), ('fsd', '')]
-SERVE_CONF = COMMON + ''.join(f'channel c{i}\ninitctl c{i}\n' for i in range(len(STEPS) + 1)) + f'''channel first
-channel second
-service filedisk @disk=block @file=disk %file=/dross/data.img %writable=1
-broker @fsadmin=admin/files @first=view/first @second=view/second %rules/first=files:files %rules/second=files:files
+VERIFY = 'native-check filetest 0 @{0}=files-view %phase=verify'
+VIEWS = ['first'] + [f'v{i}' for i, (target, _) in enumerate(STEPS) if target == 'fsd']
+SERVE_CONF = COMMON + ''.join(f'channel c{i}\ninitctl c{i}\n' for i in range(len(STEPS) + 1)) + ''.join(
+    f'channel {view}\n' for view in VIEWS) + f'''service filedisk @disk=block @file=disk %file=/dross/data.img %writable=1
+broker @fsadmin=admin/files {' '.join(f'@{view}=view/{view}' for view in VIEWS)} {' '.join(f'%rules/{view}=files:files' for view in VIEWS)}
 {FSD} %writable=1 %files-root=/docs
 wait fsready 30000
 {MEMORY.format('mounted')}
 native-check filetest 0 @first=files-view %phase=write
-''' + ''.join(CONTROL.format(i, target) + op + '\n' for i, (target, op) in enumerate(STEPS)) + f'''native-check filetest 0 @second=files-view %phase=verify
-{CONTROL.format(len(STEPS), 'fsd')} %op=stop
+''' + ''.join(CONTROL.format(i, target) + op + '\n' + (VERIFY.format(f'v{i}') + '\n' if target == 'fsd' else '')
+             for i, (target, op) in enumerate(STEPS)) + f'''{CONTROL.format(len(STEPS), 'fsd')} %op=stop
 {MEMORY.format('stopped')}
 reboot
 '''
+# filetest's verify, after each fsd restart.
+LASTED = ['the large file lasted', 'filetest: 0 failed']
+# filedisk's kill, as fsd sees it at its unmount: the unasked ESTALE, then the same disk.
+FSD_SAME = "fsd: the disk's provider restarted: the same disk, and what its last run lost is sent again"
+# atad's restart and kill, as filedisk sees them: fsd's unmount is the first request after each.
+SENDING_AGAIN = r"filedisk: /dross/data\.img: the disk's server restarted; the file is where it was \(the same disk\): sending again"
 CASES = {
     # init calls a restart done once the new run starts, so what a run does after its start may come after init's
-    # next step (fsd's mount finished after filedisk's kill under TCG): only init's own steps are placed in order, and
-    # the rest are counted (COUNTS).
+    # next step: only what must come before the next step is placed in order, and the rest is counted (COUNTS).
     'serve': (SERVE_CONF, [
         r'filedisk: partition 1: NTFS, holds /dross/data\.img', r'filedisk: partition 5: NTFS, no /dross/data\.img',
         SERVING.format(1, DATA, 'writable', SIZE, 'a new window'), 'filetest: 0 failed',
         'init: service filedisk: start 2', SERVING.format(2, DATA, 'writable', SIZE, "the last run's window"),
-        'init: service fsd: start 2',
-        'init: service filedisk: start 3', SERVING.format(3, DATA, 'writable', SIZE, 'a new window'),
-        'init: service fsd: start 3',
+        'init: service fsd: start 2', *LASTED,
+        'init: service filedisk: start 3', SERVING.format(3, DATA, 'writable', SIZE, 'a new window'), FSD_SAME,
+        'init: service fsd: start 3', *LASTED,
         'init: service filedisk: start 4', SERVING.format(4, DATA, 'writable', SIZE, "the last run's window"),
-        'init: service fsd: start 4', 'init: service atad: start 2', 'init: service fsd: start 5',
-        'init: service atad: start 3', 'init: service fsd: start 6',
-        'the large file lasted', 'filetest: 0 failed', 'init: initctl: Stop fsd: done', 'init: all checks passed']),
+        'init: service fsd: start 4', *LASTED,
+        'init: service atad: start 2', SENDING_AGAIN, 'init: service fsd: start 5', *LASTED,
+        'init: service atad: start 3', SENDING_AGAIN, 'init: service fsd: start 6', *LASTED,
+        'init: initctl: Stop fsd: done', 'init: all checks passed']),
     'readonly': (COMMON + f'''service filedisk @disk=block @file=disk %file=\\DROSS\\DATA.IMG %partition=1
 broker @fsadmin=admin/files
 {FSD}
@@ -120,11 +129,9 @@ reboot
 }
 # Lines each case's log must have at least so many of, wherever they fall.
 COUNTS = {'serve': {'fsd: check: clean': 6, 'fsd: ext4 ready': 6, 'fsd: stopping: unmounted clean': 6,
-                    # filedisk's kill, as fsd sees it: the unasked ESTALE, then the same disk.
-                    "fsd: the disk's provider restarted: the same disk, and what its last run lost is sent again": 1,
-                    # atad's restart and kill, as filedisk sees them.
-                    "the disk's server restarted; the file is where it was (the same disk): sending again": 2}}
-FAILURES = re.compile('panic|FAIL|MISMATCH|STALE|not serving|stray answer')
+                    'filetest: 0 failed': 6}}
+# A program that ended with an error, other than a kill the test asked for, is a failure too.
+FAILURES = re.compile(r'panic|FAIL|MISMATCH|STALE|PROBLEMS|not serving|stray answer|exited with (?!(0|Ok\(0\)|-9)\s*$)')
 EXPECTED_FAILURES = {'refuse': re.compile('not serving')}
 PASSED = 'run-qemu.sh: passed'
 
