@@ -542,6 +542,20 @@ class Vaio(unittest.TestCase):
         self.assertEqual((result['reboot_sent'], result['xp_answered'], result['xp_away_seconds']), (True, True, 131))
         self.assertTrue(any('XP is back' in line for line in said))
 
+    def test_stop_counts_a_connection_cut_by_the_switch_off_as_the_reboot(self):
+        out = self.session()
+        xp, _ = self.vaio_modules()
+        said = []
+        with mock.patch.object(platform, 'say', said.append), \
+                mock.patch.object(platform.subprocess, 'run',
+                                  side_effect=platform.subprocess.TimeoutExpired(['ssh'], 30)), \
+                mock.patch.object(platform, 'vaio_answers', return_value=False), \
+                mock.patch.object(xp, 'back', return_value=(True, 140.0)):
+            platform.stop('vaio')
+        self.assertTrue(any('reboot sent' in line for line in said))
+        self.assertTrue(json.loads((out/'result.json').read_text())['reboot_sent'])
+        self.assertIn('the reboot was taken', (out/'end-request.log').read_text())
+
     def test_stop_without_ssh_says_how_at_the_machine(self):
         out = self.session()
         xp, _ = self.vaio_modules()
@@ -549,6 +563,7 @@ class Vaio(unittest.TestCase):
         with mock.patch.object(platform, 'say', said.append), \
                 mock.patch.object(platform.subprocess, 'run', return_value=mock.Mock(returncode=255, stdout='',
                                                                                      stderr='timed out')), \
+                mock.patch.object(platform, 'vaio_answers', return_value=True), \
                 mock.patch.object(xp, 'back', side_effect=RuntimeError('XP is not back after 10 minutes')), \
                 self.assertRaises(SystemExit) as raised:
             platform.stop('vaio')

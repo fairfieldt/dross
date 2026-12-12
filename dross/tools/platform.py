@@ -617,17 +617,19 @@ def stop_vaio(name, session):
     sys.path.insert(0, str(VAIO))
     import xp
     out = Path(session['out'])
-    sent = None
+    sent, started = None, time.monotonic()
     if session.get('address') and session.get('ssh_key'):
         command = vaio_ssh(session, 'reboot')
         try:
-            result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-            sent = result.returncode == 0
-            (out/'end-request.log').write_text(shlex.join(command)+'\n'+result.stdout+result.stderr+
-                                               f'exit {result.returncode}\n')
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+            sent, said = result.returncode == 0, result.stdout+result.stderr+f'exit {result.returncode}'
         except subprocess.TimeoutExpired:
-            sent = False
-    started = time.monotonic()
+            sent, said = False, 'no end in 30 s'
+        # Seen on the machine (desktop-1): the session ends and the machine switches off within seconds, before
+        # Dropbear has closed the connection, which then waits for nothing. Dross gone from SSH is the reboot taken.
+        if not sent and not vaio_answers(session):
+            sent, said = True, said+'; Dross no longer answers on SSH: the reboot was taken'
+        (out/'end-request.log').write_text(shlex.join(command)+'\n'+said+'\n')
     if sent:
         say(f'{name}: reboot sent over SSH; waiting up to {VAIO_BACK_LIMIT // 60} minutes for XP on the cable')
     else:
