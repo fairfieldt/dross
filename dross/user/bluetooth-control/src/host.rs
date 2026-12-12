@@ -630,7 +630,8 @@ impl<L: Link> Backend for HostBackend<L> {
         if self.power != Power::On || self.link_failed {
             return Err(Error::BadState);
         }
-        if id.transport != Transport::Le {
+        // BR/EDR pairing (legacy PIN or simple pairing for input devices) is not here yet; nor anything LE without LE.
+        if id.transport != Transport::Le || self.le == Some(false) {
             return Err(Error::Unsupported);
         }
         if self.procedure.is_some() || self.queued.is_some() || self.connected.is_some() || !(self.host.state() == State::Ready || self.returning) {
@@ -670,6 +671,9 @@ impl<L: Link> Backend for HostBackend<L> {
     fn connect(&mut self, id: DeviceId, now: u64) -> Result<()> {
         if self.power != Power::On || self.link_failed {
             return Err(Error::BadState);
+        }
+        if self.le == Some(false) {
+            return Err(Error::Unsupported);
         }
         if !self.bonds.iter().any(|(d, _)| d.id == id) {
             return Err(Error::BadState);

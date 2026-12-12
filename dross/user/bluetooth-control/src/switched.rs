@@ -146,7 +146,8 @@ impl<T: Removable, S: Switch> Switched<T, S> {
         }
     }
 
-    fn transport(&mut self) -> Option<&mut T> {
+    /// The transport, wherever it is now (with the host or idle).
+    pub fn transport(&mut self) -> Option<&mut T> {
         match &mut self.body {
             Body::Idle(t) => Some(t),
             Body::Host(h) => Some(h.link()),

@@ -1,0 +1,134 @@
+//! btd: the Bluetooth owner (README.md). Bootstrap:
+//! - `hci`: usbd's HCI link to the controller's USB function (user/hci-link/PROTOCOL.md);
+//! - `power`: acpid's `bluetooth` channel (BTQ1/BTS1), where the platform switches the module's supply; without it
+//!   the controller is on whenever it is there;
+//! - `services`: the broker's admin connection, on which it registers `bluetooth/control`.
+//!
+//! Nothing is switched at start: the supply stays as acpid has it (off unless `%bluetooth=on`), and Settings' switch
+//! (BTCT SetPower) turns it on and off. The log says what the controller is and how it came and went; never an
+//! address but its OUI, a name or a key.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use btd::{AcpiSwitch, Channel, UsbLink, lines};
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, deadline::Duration, owned::OwnedHandle, println, service::Service, sys};
+use oscar_bluetooth_control::{
+    BackendKind, Power,
+    server::Server,
+    service::{Backend, Controller},
+    switched::Switched,
+};
+use bt_host::host::DiscoveryConfig;
+
+// Its deepest path is a discovery's reply through the server: a few KiB. Stated for the 32-bit machines' sake.
+dross_rt::main!(main, stack = 64 << 10);
+
+/// A channel end from the bootstrap.
+struct Datagrams {
+    handle: Handle,
+    failed: bool,
+}
+
+impl Channel for Datagrams {
+    fn send(&mut self, bytes: &[u8]) -> bool {
+        match sys::channel_write(self.handle, bytes, &[]) {
+            Ok(()) => true,
+            Err(Error::ShouldWait) => false,
+            Err(_) => {
+                self.failed = true;
+                false
+            }
+        }
+    }
+    fn recv(&mut self, buf: &mut [u8]) -> Option<usize> {
+        let mut handles = [Handle(0); 4];
+        match sys::channel_read(self.handle, buf, &mut handles, 0) {
+            Ok((n, count)) => {
+                for h in &handles[..count] {
+                    let _ = sys::close(*h);
+                }
+                Some(n)
+            }
+            Err(Error::ShouldWait | Error::TimedOut) => None,
+            Err(_) => {
+                self.failed = true;
+                None
+            }
+        }
+    }
+    fn failed(&self) -> bool {
+        self.failed
+    }
+    fn random(&mut self, out: &mut [u8]) {
+        let _ = sys::random(out);
+    }
+}
+
+type Owner = Controller<Switched<UsbLink<Datagrams>, AcpiSwitch<Datagrams>>>;
+
+fn main(boot: Handle) -> i32 {
+    let b = Bootstrap::read(boot).expect("btd bootstrap");
+    let _ = sys::close(boot);
+    let Some(hci) = b.handle("hci") else {
+        println!("btd: no hci channel");
+        return 1;
+    };
+    let Some(services) = b.handle("services") else {
+        println!("btd: no services connection");
+        return 1;
+    };
+    let supervisor = Service::from(&b);
+    // SAFETY: the bootstrap's handle, used only here.
+    let services = unsafe { OwnedHandle::from_raw(services) };
+    let registered = if supervisor.start() > 1 { Server::resume(services) } else { Server::register(services) };
+    let mut server = match registered {
+        Ok(s) => s,
+        Err(e) => {
+            println!("btd: register {e:?}");
+            return 1;
+        }
+    };
+    let switch = b.handle("power").map(|handle| AcpiSwitch::new(Datagrams { handle, failed: false }));
+    let has_switch = switch.is_some();
+    let link = UsbLink::new(Datagrams { handle: hci, failed: false });
+    // Names by Remote_Name_Request: a controller before 2.1 sends no extended inquiry response.
+    let discovery = DiscoveryConfig { names: true, ..DiscoveryConfig::new() };
+    let backend = Switched::new(link, switch, BackendKind::UsbHci, sys::clock()).with_discovery(discovery);
+    let mut owner: Owner = Controller::new(backend);
+    println!("btd: serving bluetooth/control (run {}); power {}", supervisor.start(),
+        if has_switch { "through acpid's switch" } else { "on while a controller is there (no switch)" });
+    let mut power = None;
+    loop {
+        if supervisor.supervised() && supervisor.stop_requested() {
+            println!("btd: stopping");
+            return 0;
+        }
+        let now = sys::clock();
+        owner.backend().poll(now);
+        let notes = owner.backend().notes();
+        if !notes.is_empty() {
+            let arrived = owner.backend().transport().and_then(|l| l.info());
+            let address = owner.backend().address();
+            for note in &notes {
+                for line in lines(note, arrived, address) {
+                    println!("{line}");
+                }
+            }
+        }
+        let now_power = owner.backend().power();
+        if power != Some(now_power) {
+            power = Some(now_power);
+            println!("btd: status: power {}", match now_power {
+                Power::On => "on",
+                Power::Off => "off",
+                Power::Unknown => "changing",
+            });
+        }
+        let served = server.poll(&mut owner).requests;
+        let busy = owner.backend().busy();
+        // Nothing waits on a notification here: the pace is the backend's. A procedure (start-up, a discovery, a
+        // switch) is polled every 5 ms; an idle radio every 20 ms, so Settings sees answers at once; off, 50 ms.
+        let ms = if busy || served > 0 { 5 } else if now_power == Power::On { 20 } else { 50 };
+        dross_rt::thread::sleep(Duration::from_millis(ms));
+    }
+}
