@@ -10,6 +10,10 @@
 //!   deliver a key on the seat.
 //! `edu`: an edu device on the same interrupt line as the controller raises 400 interrupts, 10 ms apart, each of which
 //!   must arrive; then writes `done` on `edu-done`. `await-edu` waits for that.
+//! `latency`: `%reads` one-block reads (64 by default) from the start of the disk, one at a time, each timed from the
+//!   request to its answer; only reads, so it may be pointed at anyone's stick. A driver woken by its controller's
+//!   interrupt answers in a few milliseconds; one left to its own timer (usbd's is 100 ms) in about that. With
+//!   `%median-ms` the median must be below it.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -189,6 +193,28 @@ fn disk_step(c: &mut Check, disk: &mut Disk) {
     let wrote = disk.io(block::WRITE, HOST_LBA, HOST_BLOCKS, Some(&data), end);
     let flushed = disk.ask(&[block::FLUSH], None, end);
     c.check(&format!("the host's pattern written at {HOST_LBA} and flushed ({wrote}, {flushed})"), wrote == 0 && flushed == 0);
+}
+
+fn latency_step(c: &mut Check, b: &Bootstrap, disk: &mut Disk) {
+    let reads = b.value_u64("reads").unwrap_or(64).clamp(1, 4096).min(disk.blocks) as usize;
+    let end = sys::after_ms(120_000);
+    let mut took: Vec<u64> = Vec::with_capacity(reads);
+    let mut failed = 0;
+    for lba in 0..reads as u64 {
+        let started = sys::clock();
+        let status = disk.io(block::READ, lba, 1, None, end);
+        took.push(sys::clock() - started);
+        failed += u32::from(status != 0);
+    }
+    took.sort_unstable();
+    let us = |ns: u64| ns / 1000;
+    let at = |fraction: usize| us(took[(took.len() - 1) * fraction / 100]);
+    println!("latency: {reads} one-block reads: min {} us, median {} us, 90th percentile {} us, max {} us, total {} ms",
+        at(0), at(50), at(90), at(100), took.iter().sum::<u64>() / 1_000_000);
+    c.check(&format!("{reads} one-block reads answered ({failed} failed)"), failed == 0);
+    if let Some(limit) = b.value_u64("median-ms") {
+        c.check(&format!("the median read under {limit} ms ({} us)", at(50)), at(50) < limit * 1000);
+    }
 }
 
 fn unplug_step(c: &mut Check, disk: &mut Disk) {
@@ -444,7 +470,7 @@ fn main(handle: Handle) -> i32 {
     let steps = b.value("steps").unwrap_or("disk");
     for step in steps.split(',') {
         let failed = c.failed;
-        let needs_disk = matches!(step, "disk" | "unplug");
+        let needs_disk = matches!(step, "disk" | "unplug" | "latency");
         if (needs_disk || step == "restart") && disk.is_none() {
             disk = b.handle("block").and_then(Disk::open);
             if needs_disk && !c.check("the disk answered INFO", disk.is_some()) {
@@ -456,6 +482,7 @@ fn main(handle: Handle) -> i32 {
             "input" => input_step(&mut c, &b, &seats, &mut seen),
             "disk" => disk_step(&mut c, disk.as_mut().unwrap()),
             "unplug" => unplug_step(&mut c, disk.as_mut().unwrap()),
+            "latency" => latency_step(&mut c, &b, disk.as_mut().unwrap()),
             "restart" => restart_step(&mut c, &b, &mut disk, &seats, &mut seen),
             "edu" => edu_step(&mut c, &b),
             "await-edu" => {
