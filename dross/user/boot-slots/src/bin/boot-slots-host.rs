@@ -1,5 +1,8 @@
 //! boot-slots on a disk image, for tests: the partition is BLOCKS 4 KiB blocks at byte OFFSET of IMAGE.
-//! Usage: boot-slots-host IMAGE OFFSET BLOCKS (install FILE [--trial] | confirm | revert | rollback | clear | status)
+//! Usage: boot-slots-host IMAGE OFFSET BLOCKS (format | install FILE [--trial] | confirm | revert | rollback | clear |
+//!        check-write | status)
+//! `format` makes a new FAT there (IMAGE is made, or grown to hold it), in 512-byte sectors as GRUB and a disk of
+//! 512-byte blocks read it, labelled DROSSBOOT: the Sony VAIO's D:\dross\boot.img is one (vaio/xp.py setup).
 use boot_slots::{BlockDevice, Outcome};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
@@ -42,8 +45,24 @@ impl BlockDevice for Partition {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     assert!(args.len() >= 5, "usage: boot-slots-host IMAGE OFFSET BLOCKS COMMAND [ARGS]");
+    let (offset, blocks): (u64, u64) = (args[2].parse().unwrap(), args[3].parse().unwrap());
+    if args[4] == "format" {
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&args[1]).unwrap();
+        let end = offset + blocks * BLOCK as u64;
+        if file.metadata().unwrap().len() < end {
+            file.set_len(end).unwrap();
+        }
+        let mut disk = boot_slots::Disk::new(Partition { file, offset, blocks });
+        let options = fatfs::FormatVolumeOptions::new().bytes_per_sector(512).volume_label(*b"DROSSBOOT  ");
+        fatfs::format_volume(&mut disk, options).unwrap();
+        let fs = boot_slots::open(disk.into_inner()).unwrap();
+        println!("formatted: {:?}, {} bytes per cluster, {} clusters free", fs.fat_type(), fs.cluster_size(),
+            fs.stats().unwrap().free_clusters());
+        fs.unmount().unwrap();
+        return;
+    }
     let file = OpenOptions::new().read(true).write(true).open(&args[1]).unwrap();
-    let partition = Partition { file, offset: args[2].parse().unwrap(), blocks: args[3].parse().unwrap() };
+    let partition = Partition { file, offset, blocks };
     let fs = boot_slots::open(partition).unwrap();
     let result: Outcome<boot_slots::Status> = match args[4].as_str() {
         "install" => {

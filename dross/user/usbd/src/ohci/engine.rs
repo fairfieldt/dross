@@ -26,6 +26,11 @@ use crate::ohci_hw::{self, EdDirection, Pid, Toggle, cc, command, control, hcca,
 /// a disk and a network adapter need at once, in 32 KiB.
 const SLOTS: usize = 1024;
 const SLOT: usize = 32;
+/// QEMU's OHCI (pci-ohci, which has Apple KeyLargo's IDs, 106b:003f) stops with an unrecoverable error when one walk
+/// of a list goes more than 33 times round one endpoint's TDs (hw/usb/hcd-ohci.c, `ohci_service_ed_list`: "Too many
+/// endpoint descriptors in loop", in the 10.0.13 that voyage runs), and it goes round once for each packet of an OUT
+/// TD. So there no more OUT packets than this wait on one endpoint. Other controllers have no such limit.
+const QEMU_OUT_PACKETS: usize = 32;
 
 pub type EdId = u16;
 
@@ -131,6 +136,8 @@ pub struct Engine {
     pub dead: Option<&'static str>,
     pub stats: Stats,
     pub name: alloc::string::String,
+    /// The most OUT packets queued on one endpoint at once, if the controller has a limit (`QEMU_OUT_PACKETS`).
+    out_packets: Option<usize>,
 }
 
 /// The hardware's registers for the handoff.
@@ -231,7 +238,11 @@ impl Engine {
             load: [0; hcca::ENTRIES],
             hc_control: 0, enabled: 0, next_xfer: 1, ports: 0,
             done: VecDeque::new(), root_changed: false, dead: None, stats: Stats::default(), name,
+            out_packets: ((vendor, device) == (0x106b, 0x003f)).then_some(QEMU_OUT_PACKETS),
         };
+        if let Some(most) = e.out_packets {
+            println!("{}: QEMU's OHCI: at most {most} packets wait on an OUT endpoint", e.name);
+        }
         e.build_schedule()?;
         enable_bus_master();
         e.run()?;
@@ -530,6 +541,21 @@ impl Engine {
         let x = self.next_xfer;
         self.next_xfer = self.next_xfer.wrapping_add(1).max(1);
         x
+    }
+
+    /// Whether `transfers` single-TD transfers (up to 4 KiB each) can be queued now.
+    pub fn room_for(&self, transfers: usize) -> bool {
+        self.free.len() >= 2 * transfers
+    }
+
+    /// Whether `len` more bytes may be queued on OUT endpoint `ed` now, under the controller's limit on the packets
+    /// waiting on one endpoint (only QEMU's has one). One transfer alone always may.
+    pub fn out_fits(&self, ed: EdId, len: usize) -> bool {
+        let (Some(most), Some(e)) = (self.out_packets, self.eds[ed as usize].as_ref()) else { return true };
+        let mps = (e.spec.max_packet as usize).max(1);
+        let packets = |n: usize| n.div_ceil(mps).max(1);
+        let queued: usize = e.queue.iter().map(|&t| packets(self.tds[t as usize].len as usize)).sum();
+        queued == 0 || queued + packets(len) <= most
     }
 
     fn reserve(&self, tds: usize) -> Result<(), Error> {

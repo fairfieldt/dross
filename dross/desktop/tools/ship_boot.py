@@ -9,6 +9,8 @@ platform's boot-update service and its slot backend do the platform part (hallow
    and writes .dross-boot/update/result. A machine without initctl installs it at its next start instead.
 4. Reads the result and, if it installed, restarts dross once into the new image.
 boot-staging comes from the platform's graph data (desktop/oscar/platforms/PLATFORM.toml).
+A machine whose root has no scp (the VAIO's) gets the image streamed through `cat` instead (stream=True), and KEY may
+be several keys, tried in turn (each build's image authorizes its own builder's key).
 Usage: ship_boot.py [--host root@HOST] --platform hallow IMAGE [--trial] [--no-restart]
 On hallow, --host defaults to root at the name aarch64/apple/hallow_host.py finds.
 """
@@ -25,8 +27,16 @@ DESKTOP = Path(__file__).resolve().parents[1]
 KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
 
 
+def keys(key):
+    return [key] if isinstance(key, (str, Path)) else list(key)
+
+
+def identities(key):
+    return [option for one in keys(key) for option in ('-i', str(one))]
+
+
 def ssh_argv(host, key, timeout=8):
-    return ['/usr/bin/ssh', '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={timeout}',
+    return ['/usr/bin/ssh', *identities(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={timeout}',
             '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR', host]
 
 
@@ -66,16 +76,24 @@ def restart_and_wait(host, key, log, timeout=300):
     raise RuntimeError(f'{host} did not come back within {timeout} s')
 
 
-def ship_boot(host, platform, image, trial=False, restart=True, key=KEY, log=print, restart_after=True):
+def ship_boot(host, platform, image, trial=False, restart=True, key=KEY, log=print, restart_after=True, stream=False,
+              result_wait=180):
     image = Path(image)
     data = image.read_bytes()
     sha = hashlib.sha256(data).hexdigest()
     update = staging(platform) + '/.dross-boot/update'
     run(host, key, f'mkdir -p {shlex.quote(update)} && rm -f {shlex.quote(update)}/pending {shlex.quote(update)}/result')
     log(f'copying {image.name} ({len(data) >> 20} MiB, sha256 {sha[:12]}) to {host}:{update}')
-    copy = subprocess.run(['/usr/bin/scp', '-q', '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
-                           '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
-                           str(image), f'{host}:{update}/boot.bin.part'], capture_output=True, text=True)
+    if stream:
+        # At 100 KB/s at worst (USB 1.1 under a busy desktop), and never less than 10 minutes.
+        with image.open('rb') as source:
+            copy = subprocess.run(ssh_argv(host, key) + [f'cat > {shlex.quote(update)}/boot.bin.part'], stdin=source,
+                                  capture_output=True, text=True, timeout=max(600, len(data) // 100_000))
+    else:
+        copy = subprocess.run(['/usr/bin/scp', '-q', *identities(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
+                               '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o',
+                               'LogLevel=ERROR', str(image), f'{host}:{update}/boot.bin.part'],
+                              capture_output=True, text=True)
     if copy.returncode != 0:
         raise RuntimeError('copy failed: ' + copy.stderr.strip())
     there = run(host, key, f'sha256sum {shlex.quote(update)}/boot.bin.part', timeout=300).split()[0]
@@ -92,7 +110,8 @@ def ship_boot(host, platform, image, trial=False, restart=True, key=KEY, log=pri
     else:
         restart_and_wait(host, key, log)
     result = ''
-    for _ in range(60):
+    deadline = time.monotonic() + result_wait
+    while time.monotonic() < deadline:
         result = run(host, key, f'cat {shlex.quote(update)}/result 2>/dev/null', check=False).strip()
         if result:
             break

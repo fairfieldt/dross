@@ -592,7 +592,15 @@ pub fn run(b: &Bootstrap, pci: &Pci, machine: &str) -> i32 {
         println!("acpid: S{state} sleep types {:?}", runtime.sleep_types(state));
     }
     route_pci(&mut runtime, b);
+    // init sends on `bios-usb` once a boot, and this run reads it; a restart waiting for it waited for good (vaio-c1msx
+    // desktop-f7e83-3, 2026-12-12: battery and AC gone for the session). A run asks for ACPI mode only after the
+    // message, and a stop leaves the mode on, so a later run that finds it on knows USB was taken from the BIOS. The
+    // first run waits whatever the mode says: the VAIO's BIOS starts without it (every boot logs "entered").
+    let taken_before = run > 1 && runtime.acpi_mode_on() == Ok(true);
     match b.handle("bios-usb") {
+        Some(_) if taken_before => {
+            println!("acpid: run {run}, and ACPI mode is on: an earlier run had bios-usb, so this one does not wait for it");
+        }
         Some(channel) => {
             if !wait_for_usb(channel, host, &service) {
                 println!("acpid: stopped (run {run}) before USB was taken from the BIOS; nothing started");

@@ -46,6 +46,23 @@ which took up to 15 s on loaded voyage (`results/usb-disk-flush-20261109`). Pull
 command in flight within a second instead (`linux/usb-hotplug-test.py --disk`: first error after 0.2 to 0.8 s in 10
 cycles, 5.0 to 5.6 s in 7 of 10 before); behind a hub, the limit still applies.
 
+## OHCI
+
+The OHCI engine (the VAIO's ALi M5237s) follows the same rule: a root port's change comes through the root hub's
+interrupt (RHSC), a hub port's through its status change endpoint. It also reads the root ports on every pass of its
+loop: a change the interrupt hasn't reported within 200 ms is acted on as if it had, and logged as found by looking.
+Each root port's raw status is logged at the start and at each change (16 a port), since the VAIO's Bluetooth module
+never showed up through the interrupt.
+
+A usbd holds `ethernet` and, if given, `ethernet2`: netd's two links. `%NAME-adapters=` (`ax88179`, `cdc-ecm`) says
+which adapters a channel takes; unsaid, it takes any. An adapter that arrives takes the first free channel that takes it,
+and one that leaves says link down and frees its channel for the next. On the VAIO usbd-14 holds both: the AX88179 on
+`ethernet` and the Raspberry Pi bridge (CDC-ECM) on `ethernet2`, in the adapter's own hub or alone in the port. The xHCI
+engine still serves one adapter, on `ethernet`.
+
+QEMU's OHCI stops with an unrecoverable error past 33 passes over one endpoint's TDs in a list walk, and an OUT TD takes
+one a packet: there, no more than 32 OUT packets wait on an Ethernet adapter's endpoint (`engine::QEMU_OUT_PACKETS`).
+
 ## Tests
 
 `cargo test -p usbd --lib` covers the plan, the hub descriptor and the change bitmap. `user/fsd/tests/run-adapter.sh` covers
@@ -60,3 +77,8 @@ the desktop. The FU740 board's xHCI root ports have no power switches (HCCPARAMS
 port is behind its on-board ASMedia hubs, so those hub ports are what it switches.
 
 Results are in `results/rv64-usb-hotplug-20261106`.
+
+`user/usbd/tests/ohci-qemu.py` covers the OHCI engine's root and hub ports (`hotplug`), and `ohci-ecm-qemu.py` its
+Ethernet: QEMU's usb-net plugged after usbd started, behind a hub beside a keyboard and a mouse (`hub`), on a root port
+(`root`), or as the second of two adapters (`two`), with DHCP, DNS, TCP both ways, UDP frames of whole packets, and a
+pull and a replug (`results/vaio-c1msx-ecm-20261212`).

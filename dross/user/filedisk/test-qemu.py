@@ -23,6 +23,12 @@ as it will the VAIO's disk; after the run the image file is the disk as the gues
             checks and mounts it read only. The disk must be the disk that went in, byte for byte.
   refuse    the same disk with hiberfil.sys saying Windows is hibernated: filedisk logs why it won't serve and what to
             do from Windows.
+  two       one filedisk serves three files of the disk, as on the VAIO: data.img on C: to fsd, D:'s \\dross\\boot.img
+            (a boot-slots FAT image, made with boot-slots-host) to boot-update, and \\DROSS\\DATA.IMG again, which
+            shares data.img's clusters and so isn't served. boot-update writes and reads back through it before and
+            after filedisk's restart (its three windows handed over), atad's (every file found again) and fsd's. Bytes
+            may change only inside data.img's and boot.img's clusters; data.img must pass e2fsck and boot.img still
+            hold its slot.
 
 Logs and disks land in target/filedisk/qemu/, named for the case, KVM or TCG and the time.
 """
@@ -46,16 +52,19 @@ else:
     DROSS = HERE.parents[1]
     sys.path[:0] = [str(DROSS / 'desktop/tools'), str(DROSS / 'rv64')]
     OUT = DROSS / 'target/filedisk/qemu'
+    BOOT_SLOTS_HOST = DROSS / 'target/debug/boot-slots-host'
     SBIN = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
 
 # The disk's partitions, in sectors and MiB.
-P1_START, P1_MIB, D_MIB, EBR_GAP, TAIL = 63, 19, 2, 63, 64
+P1_START, P1_MIB, D_MIB, EBR_GAP, TAIL = 63, 19, 8, 63, 64
 DATA_MIB = 12
+# D:'s \dross\boot.img: a FAT of 4 KiB blocks, with one image in its boot slot.
+BOOT_BLOCKS, BOOT_IMAGE = 1024, 300 << 10
 FILLER = 64 << 10
 # Programs by package, and the features their programs need.
 PACKAGES = {'atad': 'atad', 'filedisk': 'filedisk', 'fsd': 'fsd', 'filetest': 'filetest', 'initctl-fixture': 'service-check',
-            'memory-check': 'service-check'}
-FEATURES = ['filedisk/native']
+            'memory-check': 'service-check', 'boot-update': 'boot-slots'}
+FEATURES = ['filedisk/native', 'boot-slots/native']
 
 COMMON = '''ioport ata-command 0x1f0 8
 ioport ata-control 0x3f6 1
@@ -98,6 +107,20 @@ LASTED = ['the large file lasted', 'filetest: 0 failed']
 FSD_SAME = "fsd: the disk's provider restarted: the same disk, and what its last run lost is sent again"
 # atad's restart and kill, as filedisk sees them: fsd's unmount is the first request after each.
 SENDING_AGAIN = r"filedisk: /dross/data\.img: the disk's server restarted; the file is where it was \(the same disk\): sending again"
+# boot-update's check through filedisk, and the slots it reports after it.
+CHECK_WRITE = 'native-check boot-update 0 @+boot=block %command=check-write'
+BOOT_STATUS = r'boot-update: ok Status \{{ boot: Some\({0}\), previous: None, next: None, rollback: false, trial: false'
+TWO_STEPS = [('filedisk', ''), ('atad', ''), ('fsd', '')]
+TWO_CONF = COMMON + 'channel boot\nchannel same\n' + ''.join(f'channel c{i}\ninitctl c{i}\n' for i in range(len(TWO_STEPS) + 1)) + \
+    f'''service filedisk @disk=block @file=disk %file=/dross/data.img %writable=1 @boot=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1 @same=disk3 %file3=\\DROSS\\DATA.IMG %partition3=1
+broker @fsadmin=admin/files
+{FSD} %writable=1
+wait fsready 30000
+{CHECK_WRITE}
+''' + ''.join(CONTROL.format(i, target) + op + '\n' + CHECK_WRITE + '\n' for i, (target, op) in enumerate(TWO_STEPS)) + \
+    f'''{CONTROL.format(len(TWO_STEPS), 'fsd')} %op=stop
+reboot
+'''
 CASES = {
     # init calls a restart done once the new run starts, so what a run does after its start may come after init's
     # next step: only what must come before the next step is placed in order, and the rest is counted (COUNTS).
@@ -112,6 +135,21 @@ CASES = {
         'init: service fsd: start 4', *LASTED,
         'init: service atad: start 2', SENDING_AGAIN, 'init: service fsd: start 5', *LASTED,
         'init: service atad: start 3', SENDING_AGAIN, 'init: service fsd: start 6', *LASTED,
+        'init: initctl: Stop fsd: done', 'init: all checks passed']),
+    'two': (TWO_CONF, [
+        r'filedisk: partition 1: NTFS, holds /dross/data\.img', SERVING.format(1, DATA, 'writable', SIZE, 'a new window'),
+        r'filedisk: partition 5: NTFS, holds /dross/boot\.img',
+        r'filedisk: run 1, generation 0x[0-9a-f]+: serving /dross/boot\.img writable: partition 5 \(NTFS 3\.1, 512-byte clusters, '
+        rf'MFT record [0-9]+\): {BOOT_BLOCKS * 4096} bytes in [0-9]+ pieces, [0-9]+ on the disk; a new window',
+        r"filedisk: not serving \\DROSS\\DATA\.IMG: partition 1: the file's clusters are also /dross/data\.img's",
+        BOOT_STATUS.format(BOOT_IMAGE),
+        'init: service filedisk: start 2', SERVING.format(2, DATA, 'writable', SIZE, "the last run's window"),
+        r"filedisk: run 2, generation 0x[0-9a-f]+: serving /dross/boot\.img writable: .*; the last run's window",
+        BOOT_STATUS.format(BOOT_IMAGE),
+        'init: service atad: start 2',
+        r"filedisk: /dross/boot\.img: the disk's server restarted; the file is where it was \(the same disk\): sending again",
+        BOOT_STATUS.format(BOOT_IMAGE),
+        'init: service fsd: start 2', BOOT_STATUS.format(BOOT_IMAGE),
         'init: initctl: Stop fsd: done', 'init: all checks passed']),
     'readonly': (COMMON + f'''service filedisk @disk=block @file=disk %file=\\DROSS\\DATA.IMG %partition=1
 broker @fsadmin=admin/files
@@ -129,10 +167,13 @@ reboot
 }
 # Lines each case's log must have at least so many of, wherever they fall.
 COUNTS = {'serve': {'fsd: check: clean': 6, 'fsd: ext4 ready': 6, 'fsd: stopping: unmounted clean': 6,
-                    'filetest: 0 failed': 6}}
+                    'filetest: 0 failed': 6},
+          'two': {'fsd: check: clean': 2, 'fsd: stopping: unmounted clean': 2, 'boot-update: ok Status': 4,
+                  "the disk's server restarted; the file is where it was": 2}}
 # A program that ended with an error, other than a kill the test asked for, is a failure too.
 FAILURES = re.compile(r'panic|FAIL|MISMATCH|STALE|PROBLEMS|not serving|stray answer|exited with (?!(0|Ok\(0\)|-9)\s*$)')
-EXPECTED_FAILURES = {'refuse': re.compile('not serving')}
+EXPECTED_FAILURES = {'refuse': re.compile('not serving'),
+                     'two': re.compile(r"not serving \\DROSS\\DATA\.IMG: partition 1: the file's clusters are also /dross/data\.img's")}
 PASSED = 'run-qemu.sh: passed'
 
 
@@ -204,7 +245,12 @@ def make_disk(directory):
     mf.mkntfs(d, D_MIB, 512, p5, 'VAIOD')
     v = mf.Ntfs3g(d)
     v.create('/readme.txt')
-    v.write('/readme.txt', 0, b'D: holds no image\r\n')
+    v.write('/readme.txt', 0, b'D: holds a boot image\r\n')
+    boot = (directory / 'boot.img').read_bytes()
+    v.create('/dross', directory=True, short='DROSS')
+    v.create('/dross/boot.img', short='BOOT.IMG')
+    v.write('/dross/boot.img', 0, boot, step=FILLER)
+    boot_lcns = v.lcns('/dross/boot.img', len(boot) // 512)
     v.close()
 
     disk = bytearray(total * SECTOR)
@@ -214,9 +260,10 @@ def make_disk(directory):
     disk[P1_START * SECTOR:(P1_START + p1_sectors) * SECTOR] = c.read_bytes()
     disk[p5 * SECTOR:(p5 + d_sectors) * SECTOR] = d.read_bytes()
     ranges = mf.merge([(P1_START * SECTOR + lcn * 4096, 4096) for lcn in lcns])
+    boot_ranges = mf.merge([(p5 * SECTOR + lcn * 512, 512) for lcn in boot_lcns])
     (directory / 'vaio.disk').write_bytes(disk)
     (directory / 'vaio.json').write_text(json.dumps({
-        'sectors': total, 'sha256': hashlib.sha256(disk).hexdigest(), 'data': ranges,
+        'sectors': total, 'sha256': hashlib.sha256(disk).hexdigest(), 'data': ranges, 'boot': boot_ranges,
         'hiberfil': P1_START * SECTOR + hiber * 4096, 'fillers': len(fillers), 'kept': len(fillers) - len(gone)}))
     for scratch in (c, d):
         scratch.unlink()
@@ -261,14 +308,26 @@ def data_image():
     return image
 
 
+def boot_image():
+    """D:'s boot.img: a boot-slots FAT with one image in its boot slot, made by boot-slots-host."""
+    image, slot = OUT / 'boot.img', OUT / 'boot.bin'
+    image.unlink(missing_ok=True)
+    slot.write_bytes(filetest_pattern(BOOT_IMAGE))
+    run('cargo', 'build', '--locked', '-q', '-p', 'boot-slots', '--features', 'host', '--bin', 'boot-slots-host')
+    run(BOOT_SLOTS_HOST, image, 0, BOOT_BLOCKS, 'format', stdout=subprocess.DEVNULL)
+    run(BOOT_SLOTS_HOST, image, 0, BOOT_BLOCKS, 'install', slot, stdout=subprocess.DEVNULL)
+    return image
+
+
 def remote_disk(host, directory):
     """vaio.disk and vaio.json, made on HOST."""
     image = data_image()
+    boot = boot_image()
     run('ssh', '-o', 'BatchMode=yes', host, f'mkdir -p {directory}')
-    run('scp', '-q', HERE / 'tools/make-fixtures.py', Path(__file__), image, f'{host}:{directory}/')
+    run('scp', '-q', HERE / 'tools/make-fixtures.py', Path(__file__), image, boot, f'{host}:{directory}/')
     run('ssh', '-o', 'BatchMode=yes', host, f'cd {directory} && python3 test-qemu.py disk .')
     run('scp', '-q', f'{host}:{directory}/vaio.disk', f'{host}:{directory}/vaio.json', OUT)
-    run('ssh', '-o', 'BatchMode=yes', host, f'cd {directory} && rm -f vaio.disk vaio.json data.img')
+    run('ssh', '-o', 'BatchMode=yes', host, f'cd {directory} && rm -f vaio.disk vaio.json data.img boot.img')
     info = json.loads((OUT / 'vaio.json').read_text())
     disk = (OUT / 'vaio.disk').read_bytes()
     assert hashlib.sha256(disk).hexdigest() == info['sha256'], 'vaio.disk did not arrive whole'
@@ -333,12 +392,27 @@ def check_disk(case, disk, info, after_path):
         return [f'the disk that came back is {len(after)} bytes, not {len(disk)}'], ''
     changes = changed_ranges(disk, after)
     inside = info['data']
-    outside = [(s, n) for s, n in changes if not any(s >= a and s + n <= a + m for a, m in inside)]
-    report = f'{sum(n for _, n in changes)} bytes changed in {len(changes)} runs, {sum(n for _, n in outside)} of them outside data.img'
+    # The two case's boot-update writes boot.img too.
+    allowed = inside + info['boot'] if case == 'two' else inside
+    outside = [(s, n) for s, n in changes if not any(s >= a and s + n <= a + m for a, m in allowed)]
+    files = 'data.img and boot.img' if case == 'two' else 'data.img'
+    report = f'{sum(n for _, n in changes)} bytes changed in {len(changes)} runs, {sum(n for _, n in outside)} of them outside {files}'
     if outside:
-        problems.append(f'bytes outside data.img changed: {outside[:8]}')
+        problems.append(f'bytes outside {files} changed: {outside[:8]}')
     if case == 'readonly' and changes:
         problems.append(f'a read-only run changed the disk: {changes[:8]}')
+    if case == 'two':
+        data, boot = OUT / f'{after_path.stem}.data.img', OUT / f'{after_path.stem}.boot.img'
+        data.write_bytes(b''.join(after[start:start + length] for start, length in inside))
+        boot.write_bytes(b''.join(after[start:start + length] for start, length in info['boot']))
+        status = subprocess.run([BOOT_SLOTS_HOST, boot, '0', str(BOOT_BLOCKS), 'status'], capture_output=True, text=True).stdout
+        fsck = subprocess.run([SBIN / 'e2fsck', '-fn', data], capture_output=True, text=True)
+        held = f'boot: Some({BOOT_IMAGE})' in status and 'trial: false' in status
+        report += f'; boot.img holds its slot: {"yes" if held else "NO"}; data.img e2fsck -fn: exit {fsck.returncode}'
+        if not held:
+            problems.append(f'boot.img after the run: {status.strip()[:300]}')
+        if fsck.returncode != 0:
+            problems.append(f'e2fsck: {fsck.stdout.strip()[-400:]}')
     if case == 'serve':
         extracted = OUT / f'{after_path.stem}.data.img'
         extracted.write_bytes(b''.join(after[start:start + length] for start, length in inside))

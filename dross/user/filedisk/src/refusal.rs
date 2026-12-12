@@ -46,6 +46,8 @@ pub enum Refusal {
     OutsidePartition(&'static str),
     /// The file's clusters overlap each other or the filesystem's own: what.
     Overlap(&'static str),
+    /// The file shares clusters with another file this run serves (its path): the later one in the line isn't served.
+    Shared(String),
     /// NTFS: a version filedisk has not been tested on.
     NtfsVersion { major: u8, minor: u8 },
     /// NTFS: the volume is marked dirty, or chkdsk did not finish (`$Volume` flags).
@@ -117,6 +119,7 @@ impl Refusal {
             NotWholeBlocks { size } => alloc::format!("the file is {size} bytes, not a whole number of 4 KiB blocks"),
             OutsidePartition(what) => alloc::format!("{what} reaches outside its partition"),
             Overlap(what) => alloc::format!("the file's clusters overlap {what}"),
+            Shared(path) => alloc::format!("the file's clusters are also {path}'s, which this filedisk serves too"),
             NtfsVersion { major, minor } => alloc::format!("the volume is NTFS {major}.{minor}; filedisk is tested on NTFS 3.1 only"),
             VolumeDirty { flags } => alloc::format!("Windows has marked the volume for checking ($Volume flags {flags:#06x})"),
             LogNotClean => "Windows did not shut down cleanly: its NTFS journal ($LogFile) holds unfinished changes".into(),
@@ -147,6 +150,7 @@ impl Refusal {
             BadPath(_) => "Give %file as the path from the partition's root, ASCII, such as %file=/dross/data.img",
             Read { .. } | NoDisk(_) => "See the disk driver's log; filedisk tries again when it is restarted",
             Moved => "Nothing more is read or written; restart filedisk (initctl restart) to find the file again",
+            Shared(_) => "Give each %file of filedisk's line a different image (two names of one file, or a hard link, share its clusters)",
             BlockSize(_) | NoTable | Gpt | BadTable(_) => "Dross serves files only from an MBR disk of 512-byte sectors, and changes no partition table",
             NoPartition { .. } => "Drop %partition, or give the number of the NTFS or FAT32 partition that holds the image",
             NotFound => "From Windows, put the image at the path %file names (such as C:\\dross\\data.img), or correct %file",
