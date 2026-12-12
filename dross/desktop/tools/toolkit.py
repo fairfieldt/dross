@@ -43,6 +43,9 @@ TOOLKIT_NOTE, TOOLKIT_ID_NOTE = 2, 3
 ID_BYTES = 16
 OBJCOPY_FORMAT = {'i586': 'elf32-i386', 'x86_64': 'elf64-x86-64', 'aarch64': 'elf64-littleaarch64',
                   'riscv64': 'elf64-littleriscv'}
+# The ELF header flags a note object needs to link with the compiler's objects: RISC-V's linker refuses to mix float
+# ABIs, and objcopy's object from raw bytes has none (riscv64gc-unknown-none-elf: RVC, double-float lp64d).
+OBJECT_FLAGS = {'riscv64': 0x5}
 
 
 def tool(name):
@@ -207,6 +210,10 @@ def note_object(path, arch, kind, descriptor):
     run([tool('llvm-objcopy'), '-I', 'binary', '-O', OBJCOPY_FORMAT[arch], '--rename-section',
          '.data=.note.dross,alloc,load,readonly,data,contents', '--set-section-alignment', '.note.dross=4',
          '--strip-all', raw, path])
+    if arch in OBJECT_FLAGS:
+        data = bytearray(path.read_bytes())
+        struct.pack_into('<I', data, 48 if data[4] == 2 else 36, OBJECT_FLAGS[arch])
+        path.write_bytes(data)
 
 
 def toolkit_script(path):
