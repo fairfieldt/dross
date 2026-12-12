@@ -665,10 +665,17 @@ def load_restart_driver(xp, driver):
 
 def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST, restart_driver=RESTART_DRIVER_BUILT,
          end='cycle'):
-    """One run of KERNEL and BUNDLE with nobody there: puts them on C:, sets dross_once=1 (and the watchdog, unless
-    0 minutes), restarts XP (switched off and on by RESTART_DRIVER; None: XP's own restart), and waits for XP's
-    telnet to answer again. Returns whether GRUB took the run (it leaves dross_once=0) and the seconds XP was
-    away."""
+    """One run of KERNEL and BUNDLE with nobody there: `start`, then `back`. Returns whether GRUB took the run (it
+    leaves dross_once=0) and the seconds XP was away."""
+    started = start(xp, kernel, bundle, arguments, watchdog_minutes, restart_driver, end)
+    return back(started, (watchdog_minutes or 30) * 60 + 600, host)
+
+
+def start(xp, kernel, bundle, arguments='', watchdog_minutes=10, restart_driver=RESTART_DRIVER_BUILT, end='cycle'):
+    """Starts one run of Dross and returns once XP has gone down for it (time.monotonic() at the restart): puts
+    KERNEL and BUNDLE on C: (None: those `install` put there stay) with this grub.cfg, sets dross_once=1 (and the
+    watchdog, unless 0 minutes), and restarts XP (switched off and on by RESTART_DRIVER; None: XP's own restart).
+    Closes XP."""
     if restart_driver is not None and not Path(restart_driver).is_file():
         raise RuntimeError(f'{restart_driver} is missing: build it with vaio/xp-restart/build.sh (or --xp-restart)')
     if 'default=' + ENTRY.split('=', 1)[0].lower() not in boot_ini(xp).lower().replace(' ', ''):
@@ -678,7 +685,12 @@ def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST, resta
     with tempfile.TemporaryDirectory() as scratch:
         cfg = Path(scratch) / 'grub.cfg'
         cfg.write_text(grub_cfg())
-        put(xp, {kernel: FILES['kernel'], bundle: FILES['bundle'], cfg: FILES['grub.cfg']})
+        files = {cfg: FILES['grub.cfg']}
+        if kernel is not None:
+            files[kernel] = FILES['kernel']
+        if bundle is not None:
+            files[bundle] = FILES['bundle']
+        put(xp, files)
     # How the run ends: `cycle`, the machine switched off and on again by the clock's alarm (a warm restart after a
     # system has set up the USB devices stops in the BIOS at "0211: Keyboard error" as it does after XP), or `reset`.
     values = {'dross_default': 'xp', 'dross_once': 1, 'dross_args': f'end={end} {arguments}'.strip()}
@@ -700,8 +712,14 @@ def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST, resta
         if time.monotonic() - started > 120:
             raise RuntimeError('XP did not go down within 2 minutes of being restarted')
         time.sleep(2)
-    print(f'xp.py: XP down after {time.monotonic() - started:.0f} s; waiting for the run and XP')
-    limit = (watchdog_minutes or 30) * 60 + 600
+    print(f'xp.py: XP down after {time.monotonic() - started:.0f} s')
+    return started
+
+
+def back(started, limit, host=HOST):
+    """Waits up to LIMIT seconds after STARTED (`start`'s time) for XP to answer on the cable again and log in.
+    Returns whether GRUB took the run (it leaves dross_once=0) and the seconds XP was away."""
+    print(f'xp.py: waiting for the run and XP')
     while not link_up():
         if time.monotonic() - started > limit:
             # Seen on the machine: a warm restart after XP stops in the BIOS at "0211: Keyboard error, press <F1>
