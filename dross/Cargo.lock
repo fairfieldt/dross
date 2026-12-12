@@ -1407,6 +1407,7 @@ dependencies = [
  "dross-rt",
  "oscar-desktop",
  "oscar-ethernet",
+ "oscar-hci-link",
 ]
 
 [[package]]
