@@ -6,13 +6,14 @@
 extern crate alloc;
 
 mod control;
+mod pc;
 mod platform;
 use acpi_runtime::Runtime;
 use alloc::boxed::Box;
 use dross_rt::{Handle, bootstrap::Bootstrap, pci::Pci, println, sys};
 dross_rt::main!(main);
 
-fn ready(b: &Bootstrap, status: i32, loaded: bool, initialized: bool) {
+pub(crate) fn ready(b: &Bootstrap, status: i32, loaded: bool, initialized: bool) {
     if let Some(channel) = b.handle("ready") {
         let mut packet = [0u8; 16];
         packet[..4].copy_from_slice(b"ACP1");
@@ -33,6 +34,10 @@ fn main(handle: Handle) -> i32 {
     // its embedded controller's namespace path and GPE.
     let pci = Pci::new(b.handle("pci").expect("ACPI platform identity"));
     let machine = b.value("machine").unwrap_or("deck");
+    // A PC with wired lines and its configuration ports pcid's: QEMU's `pc` and the Sony VAIO PCG-C1MSX (pc.rs).
+    if matches!(machine, "pc" | "sony-c1msx") {
+        return pc::run(&b, &pci, machine);
+    }
     let ec: Option<(&core::ffi::CStr, u16)> = match machine {
         "deck" => {
             assert_eq!(pci.find(0x1002, 0x163f, 0), Ok(0x0400), "not the LCD Deck GPU");

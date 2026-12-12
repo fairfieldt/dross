@@ -111,7 +111,18 @@ fn enumerate(bus: &mut Bus, windows: &[Window]) -> Vec<Function> {
 struct Pcid {
     bus: Bus,
     functions: Vec<Function>,
+    /// The client init marked as the firmware's (`%pci=firmware`, the ACPI service): its AML reads and writes any
+    /// function's registers through here, as pcid owns the configuration ports.
+    firmware: Option<usize>,
+    /// The firmware's reads and writes so far, and its writes refused.
+    firmware_reads: u64,
+    firmware_writes: u64,
+    firmware_refused: u64,
 }
+
+/// How many of the firmware's writes are logged one by one: AML writes configuration rarely, and on a machine being
+/// brought up each is worth seeing.
+const FIRMWARE_WRITES_LOGGED: u64 = 32;
 
 /// The bridges between the root and `bdf`, nearest the root first.
 fn ancestors(functions: &[Function], bus: &mut Bus, bdf: u16) -> Vec<u16> {
@@ -159,9 +170,46 @@ impl Pcid {
         }
         (released, retained)
     }
+    /// The firmware's access to any function's register (`op::FIRMWARE_CONFIG_READ` and `WRITE`).
+    fn firmware(&mut self, client: usize, r: Request) -> Result<u64, Error> {
+        if self.firmware != Some(client) {
+            return Err(Error::AccessDenied);
+        }
+        let (bdf, offset, width) = (u16::try_from(r.bdf).map_err(|_| Error::InvalidArgs)?, r.a, r.b);
+        if ![1, 2, 4].contains(&width) || offset % width != 0 || offset + width > 0x100 {
+            return Err(Error::InvalidArgs);
+        }
+        let offset = offset as u16;
+        if r.op == op::FIRMWARE_CONFIG_READ {
+            self.firmware_reads += 1;
+            let word = self.bus.read32(bdf, offset & !3) >> ((offset & 3) * 8);
+            return Ok(u64::from(if width == 4 { word } else { word & ((1 << (width * 8)) - 1) }));
+        }
+        let opened = self.functions.iter().any(|f| f.info.bdf == bdf && f.owner.is_some());
+        if !pcid::function::firmware_write_allowed(offset, width as u16, opened) {
+            self.firmware_refused += 1;
+            println!("pcid: firmware write to {} {offset:#x}/{width} = {:#x} refused", pci::bdf_string(bdf), r.c);
+            return Err(Error::AccessDenied);
+        }
+        self.firmware_writes += 1;
+        if self.firmware_writes <= FIRMWARE_WRITES_LOGGED {
+            println!("pcid: firmware writes {} {offset:#x}/{width} = {:#x} ({} reads so far)", pci::bdf_string(bdf), r.c,
+                self.firmware_reads);
+        }
+        match width {
+            1 => self.bus.write8(bdf, offset, r.c as u8),
+            2 => self.bus.write16(bdf, offset, r.c as u16),
+            _ => self.bus.write32(bdf, offset, r.c as u32),
+        }
+        Ok(0)
+    }
     fn handle(&mut self, client: usize, r: Request, sent: &[Handle]) -> (Result<u64, Error>, Vec<u8>, Option<Handle>) {
         let close = |sent: &[Handle]| for &h in sent { let _ = sys::close(h); };
         match r.op {
+            op::FIRMWARE_CONFIG_READ | op::FIRMWARE_CONFIG_WRITE => {
+                close(sent);
+                (self.firmware(client, r), Vec::new(), None)
+            }
             op::LIST => {
                 close(sent);
                 (Ok(self.functions.len() as u64), self.functions.iter().flat_map(|f| f.info.encode()).collect(), None)
@@ -256,7 +304,8 @@ pub fn main(b: Bootstrap) -> i32 {
         }
     }
     let t0 = sys::clock();
-    let mut p = Pcid { functions: enumerate(&mut bus, &windows), bus };
+    let mut p = Pcid { functions: enumerate(&mut bus, &windows), bus, firmware: None, firmware_reads: 0, firmware_writes: 0,
+        firmware_refused: 0 };
     println!("pcid: {} functions on {} in {} us", p.functions.len(), b.value("platform").unwrap_or("?"), (sys::clock() - t0) / 1000);
     for f in &p.functions {
         let mut bars = String::new();
@@ -265,8 +314,16 @@ pub fn main(b: Bootstrap) -> i32 {
         }
         println!("pcid: {} {:04x}:{:04x} class {:06x}{bars}", pci::bdf_string(f.info.bdf), f.info.vendor, f.info.device, f.info.class);
     }
-    let clients: Vec<Handle> = b.handles.iter().filter(|(n, _)| n.starts_with("client/")).map(|(_, h)| *h).collect();
+    let named: Vec<(&str, Handle)> = b.handles.iter().filter(|(n, _)| n.starts_with("client/")).map(|(n, h)| (&n[7..], *h)).collect();
+    let clients: Vec<Handle> = named.iter().map(|&(_, h)| h).collect();
     assert!(clients.len() <= 64, "pcid client notification bits");
+    if let Some(name) = b.value("firmware-client") {
+        p.firmware = named.iter().position(|&(n, _)| n == name);
+        match p.firmware {
+            Some(_) => println!("pcid: client {name} is the firmware's: its AML reaches every function's configuration through pcid"),
+            None => println!("pcid: no client {name} for the firmware"),
+        }
+    }
     let n = sys::notify_create().unwrap();
     for (i, &c) in clients.iter().enumerate() {
         sys::channel_bind(c, n, 1 << i).unwrap();
