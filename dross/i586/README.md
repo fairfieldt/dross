@@ -37,12 +37,69 @@ boots it there and brings the log back:
 ./i586/run-remote.sh HOST DIR selftest target/i586/selftest.serial.log [extra QEMU arguments]
 ```
 
+A disk image that a BIOS boots, for the machine's hard disk or a USB stick, and the test that boots it in QEMU:
+
+```sh
+./i586/disk.py target/i586/disk.img target/i586/dross target/i586/selftest.bundle [--data EXT4]
+./i586/test-disk.py target/i586/dross target/i586/selftest.bundle target/i586/disk-test
+```
+
+Both run on the Linux machine: `disk.py` needs GRUB's `grub-mkimage` (GRUB 2.12) and `test-disk.py` QEMU with
+KVM, `sfdisk`, `fsck.fat` and `grub-fstest`. Of this tree they need only `i586/*.py` and `tools/pinned.py`, in
+those two directories, and a build.
+
+## Native programs
+
+Programs are built for `i586/i586-unknown-none.json`: a Pentium's instructions, with the x87 for floating point.
+A C compiler's default for 32-bit x86 is newer than that (Zig's has SSE2 and CMOV), and KVM runs whatever the
+host's CPU has, so a wrong instruction would show only on the machine. `check-instructions.py` reads programs,
+objects and archives and names every instruction a Pentium lacks:
+
+```sh
+./i586/check-instructions.py target/i586-unknown-none/release/fsd
+```
+
+Desktop programs build with the catalog's recipes (`desktop/tools/app_catalog.py`, architecture `i586`), which
+give cargo the target and its unstable flags and send C through `desktop/tools/cc-native-i586`.
+
+`test-native.py` builds, checks, boots and judges the native programs that need no device, on a machine with KVM
+from one without:
+
+```sh
+./i586/test-native.py HOST DIR [storage | services | text | ui]...
+ACCEL=tcg ./i586/test-native.py HOST DIR      # QEMU's own Pentium
+```
+
+`storage` is fsd on an ext4 image that ramdiskd serves from a boot module, written and verified across a restart
+of fsd. `services` adds powerd, the resource service and the settings service. `text` and `ui` render the text
+corpus and the toolkit's scenes on the x87 and compare them with the host's goldens.
+
+Memory a native program takes is pinned, and this machine has 112 MB for everything: a 32-bit program's heap grows
+2 MiB at a time (`user/rt/src/heap.rs`), and fsd keeps smaller caches (`user/fsd/README.md`). `memory-check`
+(`user/service-check`) logs the free memory at a point of a boot and fails below a floor; the cases above run it.
+
+## On the Sony VAIO
+
+The VAIO keeps Windows XP and its disk layout: Dross is files on C: that XP's loader reaches through one more line
+in `C:\boot.ini` (`C:\g2ldr.mbr="Dross"`, then GRUB's `g2ldr`, then `/dross/grub.cfg` with `disk.py`'s menu). XP
+stays the default. `vaio/xp.py` puts the files there and the line in, and takes them out again, over the direct
+cable through XP's telnet service (see its header for the login file and the one command XP's keyboard needs
+after each boot):
+
+```sh
+./vaio/xp.py status
+./vaio/xp.py install target/i586/NAME.kernel target/i586/NAME.bundle G2LDR G2LDR_MBR
+./vaio/xp.py uninstall
+```
+
+`vaio/test_xp.py` checks the boot.ini edits; the rest is proven only on the machine.
+
 ## What the kernel requires
 
 A 586 with an FPU, a time stamp counter, 4 MiB pages and CMPXCHG8B (`cpu::Features::require`); two 8259
 interrupt controllers; an 8254 timer; a Multiboot 1 loader. It uses, when they are there: a CMOS clock, COM1,
-VGA text or a 32-bit framebuffer the loader set, ACPI tables (for power off and reset, and handed to the ACPI
-service).
+VGA text or a 32-bit framebuffer the loader set (see "The screen"), ACPI tables (for power off and reset, and
+handed to the ACPI service).
 
 It never uses an APIC, an HPET, PAE, global pages, SYSENTER or SSE, whether or not the CPU has them.
 
@@ -62,6 +119,36 @@ deliver.
 The image is a Multiboot 1 kernel (`kernel/i586.ld`): GRUB's `multiboot` and `module` commands load it from a
 disk, QEMU's `-kernel` and `-initrd` in a VM. The one module is a boot bundle in `rv64/pack.py`'s format
 (plain or deflated), holding init, its `init.conf`, and the programs it starts.
+
+### From a disk
+
+`i586/disk.py` lays the disk out as `grub-bios-setup` would: GRUB's `boot.img` and the partition table in the
+first sector, its core image in the megabyte before the first partition, and a FAT32 partition with
+`/boot/grub/grub.cfg`, `/dross/kernel` and `/dross/bundle`. `--data` adds an ext4 volume (`linux/mkroot.py`) as
+partition 2. GRUB's code for a BIOS is a pinned Debian package, and `i586/grub.py` links core images from it for
+any other way of starting GRUB as well. The tool's own description has the sectors and fields.
+
+The menu has three entries: Dross, Dross on the text console, and the list of modes the video BIOS offers.
+
+### The screen
+
+The kernel draws its log on the VGA text screen, or on a framebuffer the loader set: 32-bit pixels with a byte
+for each colour, which is also all the display service's plain scanout takes. The kernel's Multiboot header asks
+for text, because that is the one screen every PC has and the one QEMU's `-kernel` leaves. On a disk, `grub.cfg`
+replaces the request after `multiboot` has read it (`set gfxpayload=`) with a list, best first: 1280x600 (the
+C1MSX's panel), 1024x600, 800x600 and 640x480, all 32-bit. GRUB sets the first one the video BIOS (VBE) offers,
+and text mode when it offers none. A header could name only one mode, and GRUB would add `auto` to it, which can
+end in a 16-bit mode nothing here draws on.
+
+The text screen has the log from its first byte. A framebuffer is device memory the kernel can map only once it
+has its frame allocator, so the log's start is kept until then and drawn first (`platform/pc/framebuffer.rs`); a
+kernel that stops earlier leaves a framebuffer black, and the menu's text entry is for that.
+
+QEMU's video BIOS has neither 1280x600 nor 1024x600 on either card (`-vga std`, `-device ati-vga,model=rv100`),
+so there the kernel gets 800x600. What the C1MSX's own BIOS offers only that machine can say: the menu's third
+entry lists it.
+
+### In the kernel
 
 `_start` (`platform/pc/mod.rs`) maps the first 512 MiB twice with 4 MiB pages, at 0 and at 3 GiB, turns paging
 on and jumps to the kernel proper, which is linked at 3 GiB + 1 MiB. `pc_boot` then takes the memory map from

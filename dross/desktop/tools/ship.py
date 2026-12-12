@@ -40,7 +40,7 @@ def tables(arch):
     """The program table for an architecture, from the catalog: the same programs, built for its targets."""
     none = app_catalog.NATIVE_TARGET[arch]
     native = desktop / f'target/{none}/release'
-    NONE = ('--target', none)
+    NONE = tuple(app_catalog.native_target(arch))
     environment = {**app_catalog.linux_environment(arch), **app_catalog.native_environment(arch)}
     programs, unbuilt = app_catalog.ship_programs(arch)
     DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE)
@@ -83,8 +83,9 @@ def native_programs(arch):
     """The programs of the table that are one native ELF built by cargo: what a boot image can carry for a machine with
     no root to ship to yet. Linux programs need unixd and a root."""
     programs, _, _, unbuilt = tables(arch)
+    target = app_catalog.native_target(arch)[-1]
     return {name: recipe for name, recipe in programs.items()
-            if name not in unbuilt and isinstance(recipe[0], tuple) and app_catalog.NATIVE_TARGET[arch] in recipe[0]}
+            if name not in unbuilt and isinstance(recipe[0], tuple) and target in recipe[0]}
 
 
 # Programs an image builder takes as an input rather than building with cargo: the browser (desktop/tools/browser_input.py).
@@ -109,7 +110,7 @@ def image_apps(name):
     listing.parent.mkdir(parents=True, exist_ok=True)
     listing.write_bytes(app_catalog.apps_conf(name))
     grants['apps.conf'] = (listing, 'apps')
-    environment = {key: value for key, value in tables(arch)[2].items() if key.startswith(('CC_', 'AR_'))}
+    environment = app_catalog.native_environment(arch)
     return listed, {n: programs[n] for n in carried if n not in BUILT_OUTSIDE}, grants, environment
 
 use_architecture('x86_64')
@@ -199,7 +200,7 @@ def built(name, build, directory, *, env=None):
     elif build:
         subprocess.run(['cargo', 'build', '--manifest-path', str(desktop / 'Cargo.toml'), '--release', *build], cwd=dross,
                        env={**(os.environ if env is None else env), **{key: value for key, value in MUSL_ENV.items()
-                                                                        if key.startswith(('CC_', 'AR_')) or build[-1].endswith('musl')}},
+                                                                        if not key.startswith('CARGO_TARGET_') or build[-1].endswith('musl')}},
                        check=True, stderr=subprocess.DEVNULL)
     return stripped((directory / name).read_bytes(), env=env)
 

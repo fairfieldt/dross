@@ -8,6 +8,7 @@
 #[path = "../fdt/log.rs"]
 pub mod log;
 mod firmware;
+mod framebuffer;
 mod memory;
 mod multiboot;
 mod serial;
@@ -110,10 +111,12 @@ unsafe extern "C" {
     static BOOT_ROOT: u8;
 }
 
-/// One byte of the log, to the serial port if there is one and to the text screen while it is the kernel's.
+/// One byte of the log, to the serial port if there is one and to the text screen while it is the kernel's. The
+/// loader's framebuffer gets it through its console (`log`), and until that starts, from `framebuffer`.
 pub fn uart_put(b: u8) {
     serial::put(b);
     vga::put(b, log::in_emergency());
+    framebuffer::put(b);
 }
 
 #[macro_export]
@@ -291,14 +294,22 @@ pub mod power {
         crate::cpu::halt_forever()
     }
 
+    /// The command line's `end=halt`: every run ends halted with its log on the screen, a passed one too.
+    static HALT_AT_END: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    pub fn set_halt_at_end() {
+        HALT_AT_END.store(true, Ordering::Relaxed);
+    }
+
     /// Ends the run, which passed if `ok`. On the machine a passed run powers off, and a failed one halts with its
-    /// last lines on the screen, the only place this machine can show them.
+    /// last lines on the screen, the only place this machine can show them (`end=halt`: a passed one too).
     pub fn off(ok: bool) -> ! {
         crate::log_ring::finish();
         debug_exit(ok);
-        if ok {
+        if ok && !HALT_AT_END.load(Ordering::Relaxed) {
             soft_off()
         }
+        crate::println!("pc: the run {}; halted (safe to switch off)", if ok { "passed" } else { "failed" });
         crate::cpu::halt_forever()
     }
 }
@@ -320,7 +331,10 @@ extern "C" fn pc_boot(magic: u32, info: u32) -> ! {
     }
     // SAFETY: the loader's structure, with the direct map `_start` made.
     let info = unsafe { multiboot::Info::at(info) };
-    if !info.graphics() {
+    let display = info.framebuffer();
+    if display.is_some() {
+        framebuffer::expect();
+    } else if !info.graphics() {
         vga::init();
     }
     crate::println!("dross {} (32-bit x86)", env!("CARGO_PKG_VERSION"));
@@ -335,6 +349,9 @@ extern "C" fn pc_boot(magic: u32, info: u32) -> ! {
     );
     features.require();
     crate::println!("boot: loader {:?}, command line {:?}", info.loader(), info.command_line());
+    if info.command_line().split_whitespace().any(|word| word == "end=halt") {
+        power::set_halt_at_end();
+    }
     // SAFETY: linker symbols; only their addresses are used.
     let image = (1 << 20, &raw const __kernel_end as u64 - DIRECT_MAP);
     let limit = memory::init(&info, image);
@@ -350,6 +367,11 @@ extern "C" fn pc_boot(magic: u32, info: u32) -> ! {
     }
     // SAFETY: as above.
     paging::init(&raw const BOOT_ROOT as u64 - DIRECT_MAP);
+    if let Some(fb) = &display {
+        framebuffer::start(fb);
+    } else if info.graphics() {
+        crate::println!("display: the loader left a graphics mode the console cannot draw on; the log has no screen");
+    }
     // The image's boot stack has nothing unmapped below it. Go on, and later idle, on a guarded one like every other
     // kernel stack. This frame stays where it is, as nothing returns to it.
     let base = mem::alloc_stack(STACK_PAGES);
@@ -390,13 +412,6 @@ extern "C" fn boot_cpu(state: u64) -> ! {
     sched::init_cpu();
     crate::irq::enable_timer();
     crate::smp::set_online(1);
-    let display = boot.info.framebuffer();
-    if let Some(fb) = &display {
-        let address = mem::map_mmio(fb.base, fb.size);
-        if let Some(console) = crate::fbcon::Console::at(fb, address) {
-            log::init_framebuffer(console);
-        }
-    }
     let acpi = firmware::Acpi::find();
     if acpi.is_none() {
         crate::println!("acpi: no tables found; power off will halt");
@@ -421,7 +436,7 @@ extern "C" fn boot_cpu(state: u64) -> ! {
         mem::total_bytes() >> 20,
         crate::time::now_ns() as f64 / 1e6
     );
-    start_init(boot, acpi.as_ref(), display.as_ref());
+    start_init(boot, acpi.as_ref(), boot.info.framebuffer().as_ref());
     sched::idle()
 }
 
