@@ -1403,9 +1403,10 @@ def typed_keys(text):
 
 
 def services():
-    """A desktop on the service broker. Two Pythons share a file, and the first ends with Ctrl-D, leaving the desktop;
-    Notepad opens, from its shipped copy on the disk; two chat windows each reach the server. Before this, a program's
-    second start had no connection."""
+    """A desktop on the service broker. Python writes a file and ends with Ctrl-D, leaving the desktop; Python's second
+    start reads it, through a connection of its own (before this, a program's second start had none); Notepad opens,
+    from its shipped copy on the disk; a chat window reaches the server. The launcher brings a running program's window
+    forward rather than start it again, so the second Python starts after the first has ended."""
     sys.path.insert(0, str(here))
     import fake_trashcan
     destination = desktop / 'target/ui-services'
@@ -1415,13 +1416,15 @@ def services():
     build_trash()
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-notepad', '--features', 'app',
         '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
-    for package in ['oscar-desktop-native', 'oscar-launcher']:
+    # The resource service gives the programs their fonts, as on a real desktop.
+    for package in ['oscar-desktop-native', 'oscar-launcher', 'oscar-resources']:
         run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
             '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     native = desktop / 'target/x86_64-unknown-none/release'
     unix = Path(os.environ['OSCAR_UNIX_MODULES'])
-    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-terminal', 'oscar-launcher', 'oscar-notepad', 'oscar-chat-gui']]
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-terminal', 'oscar-launcher', 'oscar-notepad', 'oscar-chat-gui',
+                                         'oscar-resourced']]
     modules += [(n, unix / n) for n in ['unix-nic', 'unix-netd']]
     modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
     modules.append(('oscar-python', dross / 'target/micropython/cargo/x86_64-unknown-none/release/oscar-python'))
@@ -1465,20 +1468,25 @@ def services():
     with socket.socket(socket.AF_UNIX) as connection:
         connection.connect(str(machine.monitor))
         def open_program(typed, name, count):
+            activated = log().count(f'launcher: activated {name}')
             machine.press(connection, 'meta_l-spc')
             time.sleep(1)
             machine.press(connection, *typed, 'ret')
-            machine.until(f'{name} {count}', lambda: started(name) == count)
+            machine.until(f'{name} {count}', lambda: started(name) == count or log().count(f'launcher: activated {name}') > activated)
+            if started(name) != count:
+                raise SystemExit(f'services failed: {name} was still running, and came forward; see {machine.log}')
             time.sleep(3)
         for line in ['import oscar\n', 'oscar.write("one.txt", "from the first")\n']:
             machine.press(connection, *typed_keys(line))
             time.sleep(1)
+        machine.press(connection, 'ctrl-d')
+        time.sleep(4)
         open_program('py', 'oscar-python', 2)
         for line in ['import oscar\n', 'oscar.write("two.txt", oscar.read("one.txt") + b" and the second")\n']:
             machine.press(connection, *typed_keys(line))
             time.sleep(1)
         time.sleep(1)
-        machine.shot(connection, 'pythons')
+        machine.shot(connection, 'python')
         machine.press(connection, 'ctrl-d')
         time.sleep(3)
         open_program('no', 'oscar-notepad', 1)
@@ -1486,12 +1494,11 @@ def services():
             raise SystemExit(f'services failed: Notepad did not come from the disk; see {machine.log}')
         if 'launcher: started oscar-python from disk' in log():
             raise SystemExit(f'services failed: a program for another window server ran; see {machine.log}')
-        for count in [1, 2]:
-            open_program('osc', 'oscar-chat-gui', count)
-            machine.press(connection, *'hi')
-            machine.press(connection, 'ret')
-            machine.until(f'message {count}', lambda: len(server.seen('POST', '/v1/responses')) == count)
-            time.sleep(1)
+        open_program('osc', 'oscar-chat-gui', 1)
+        machine.press(connection, *'hi')
+        machine.press(connection, 'ret')
+        machine.until('the message', lambda: len(server.seen('POST', '/v1/responses')) == 1)
+        time.sleep(1)
         machine.shot(connection, 'desktop')
         connection.sendall(b'quit\n')
     machine.qemu.wait(timeout=30)
