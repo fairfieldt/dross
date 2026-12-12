@@ -96,10 +96,11 @@ def configuration(base, start, writable_root=None, filesystem_uuid=None, browser
                   mic_check=None, mic_restart=False, quake_demo=None, wifi_netd='shared', soak_minutes=30,
                   lid_suspend=True, tailscale=False, camera_check=None, camera_settings='',
                   boot_update=False, source_sha=None, read_only=False, format_replace=None, chosen_out=None,
-                  bluetooth_check=False, hostname='hallow'):
+                  bluetooth_check=False, hostname='hallow', toolkit=False):
     """Hallow's init.conf: the one desktop graph (desktop/tools/desktop_graph.py) with this machine's devices. `base` is
     the AArch64 build's init.conf, read only for its browser grants and source; the graph is not edited from it. The
-    features it chose are added to `chosen_out`, if given. `hostname` is the name its DHCP requests carry."""
+    features it chose are added to `chosen_out`, if given. `hostname` is the name its DHCP requests carry. `toolkit`: the
+    base carries the shared toolkit (desktop_graph.init_conf)."""
     if filesystem_uuid or format_replace:
         raise ValueError('Hallow uses its internal DROSSSYSTEM filesystem; USB disk selectors are unsupported')
     if writable_root not in (None, desktop_graph.FILES_ROOT):
@@ -119,7 +120,7 @@ def configuration(base, start, writable_root=None, filesystem_uuid=None, browser
     return desktop_graph.init_conf('hallow', source_sha=sha, features=chosen, packs=True,
                                    inputs={'agx', 'browser'},
                                    values=values, start=start, tailscale=tailscale, launcher_extra=extra,
-                                   read_only=read_only)
+                                   read_only=read_only, toolkit=toolkit)
 
 
 def main():
@@ -329,7 +330,7 @@ def main():
                    bluetooth_check=args.bluetooth_check)
     chosen = set()
     base_conf = (inputs / 'init.conf').read_text()
-    rendered = configuration(base_conf, chosen_out=chosen, **options)
+    rendered = configuration(base_conf, chosen_out=chosen, toolkit=desktop_graph.TOOLKIT_MODULE in modules, **options)
     # The internal SSD's owner comes with any feature that serves it (system-disk, which wifi and boot-update both
     # require), not only with --boot-update: an image without it never mounts /system (#279).
     if any(line.split()[:2] == ['service', 'apple-ans'] for line in rendered.splitlines()) and 'apple-ans' not in services:
@@ -457,7 +458,8 @@ def main():
             entry.mode, entry.size = 0o444, len(bluetooth_firmware)
             archive.addfile(entry, io.BytesIO(bluetooth_firmware))
     conf = out / 'init.conf'
-    conf.write_text(configuration(base_conf, source_sha=manifest['source_sha'], **options))
+    conf.write_text(configuration(base_conf, source_sha=manifest['source_sha'],
+                                  toolkit=desktop_graph.TOOLKIT_MODULE in modules, **options))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # The launcher's programs (this image's own among them) as one pack, in place of a module each. The fonts are one
     # pack in the root (aarch64/build-desktop.py).
