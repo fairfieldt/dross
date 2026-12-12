@@ -21,6 +21,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -28,6 +29,7 @@ import sys
 import time
 
 DROSS = Path(__file__).resolve().parents[2]
+DEBUGFS = shutil.which('debugfs') or '/sbin/debugfs'
 RUNNERS = {'vaio-vm': 'i586/run-vm.py', 'x86-vm': 'desktop/tools/run-x86-vm.py'}
 
 SHIFTED = {'!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0',
@@ -158,12 +160,12 @@ def read_disk(machine, out):
             for _ in range(sectors * 512 >> 20):
                 target.write(source.read(1 << 20))
             target.write(source.read(sectors * 512 & ((1 << 20) - 1)))
-    listing = subprocess.run(['debugfs', '-R', 'ls -p /home/Photobooth', volume], capture_output=True, text=True, check=True)
+    listing = subprocess.run([DEBUGFS, '-R', 'ls -p /home/Photobooth', volume], capture_output=True, text=True, check=True)
     names = sorted(fields[5] for fields in (line.split('/') for line in listing.stdout.splitlines())
                    if len(fields) > 6 and fields[5] not in ('', '.', '..'))
     out.mkdir()
     for name in names:
-        subprocess.run(['debugfs', '-R', f'dump "/home/Photobooth/{name}" "{out / name}"', volume], capture_output=True,
+        subprocess.run([DEBUGFS, '-R', f'dump "/home/Photobooth/{name}" "{out / name}"', volume], capture_output=True,
                        check=True)
     if machine.kind == 'vaio-vm':
         volume.unlink()
