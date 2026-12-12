@@ -27,7 +27,8 @@ const USAGE: &str = "usage: cargo xtask build|install|run|stop|status TARGET   (
   five-vm  Five's desktop graph on QEMU virt (rv64/build-graph.py --platform five-vm): kernel.Image, desktop.bundle and
            data.img, for rv64/run-graph.py (TCG on an x86_64 host, never the Mac). --quake-data DIR
   vaio     Sony VAIO PCG-C1MSX desktop (32-bit x86, a Pentium's instructions, 112 MB), the one desktop graph: kernel
-           (Multiboot), desktop.bundle and data.img from i586/build-graph.py --platform vaio, for vaio/xp.py install
+           (Multiboot), desktop.bundle, data.img and GRUB's g2ldr and g2ldr.mbr from i586/build-graph.py --platform vaio,
+           for vaio/xp.py install
   vaio-vm  The VAIO's graph on QEMU's pc machine (i586/build-graph.py --platform vaio-vm): also disk.img, which a BIOS
            boots (GRUB), for i586/run-vm.py (KVM on an x86_64 Linux host, never the Mac)
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS; builds its Mesa once per tree
@@ -436,11 +437,10 @@ fn vaio(b: &mut Build, platform: &str) -> Result<(Value, Vec<PathBuf>)> {
     args.extend(b.o.rest.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     b.run("python3", &args, &[("DROSS_SOURCE_SHA", source.as_str())])?;
-    let disk: &[&str] = if platform == "vaio-vm" { &["disk.img"] } else { &[] };
-    // GRUB's loader for XP's boot menu, once i586/grub.py makes it (the video lane): `install` needs both.
-    let loader: Vec<&str> = ["g2ldr", "g2ldr.mbr"].into_iter().filter(|name| graph.join(name).exists()).collect();
+    // The VM's disk a BIOS boots; the machine's GRUB loader for XP's boot menu (i586/grub.py), which `install` needs.
+    let disk: &[&str] = if platform == "vaio-vm" { &["disk.img"] } else { &["g2ldr", "g2ldr.mbr"] };
     let mut artifacts = Vec::new();
-    for name in ["kernel", "desktop.bundle", "data.img"].iter().chain(disk).chain(loader.iter()) {
+    for name in ["kernel", "desktop.bundle", "data.img"].iter().chain(disk) {
         let dest = b.o.out.join(name);
         fs::copy(graph.join(name), &dest).map_err(|e| format!("{name}: {e}"))?;
         artifacts.push(dest);

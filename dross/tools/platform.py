@@ -393,8 +393,11 @@ def dry_run(name, command, seconds=43200):
     image carries, names the card's ESP and makes a session config deck_boot_target.py accepts; the programs install
     would send to SteamOS compile. Prints what the command would then run."""
     t = target_config(name)
+    if t['install'] == 'vaio-xp' and command == 'install':
+        install_vaio(name, last_build(name), dry=True)
+        return
     if t['install'] not in ('indite-grub', 'deck-sd'):
-        raise SystemExit(f'{name}: --dry-run is for the targets that install an image (indite, deck)')
+        raise SystemExit(f'{name}: --dry-run is for the targets that install an image (indite, deck, and install vaio)')
     sys.path.insert(0, str(STABILITY))
     import run_manifest
     built = last_build(name)
@@ -476,9 +479,9 @@ VAIO = DROSS/'vaio'
 VAIO_FILES = ('kernel', 'desktop.bundle', 'g2ldr', 'g2ldr.mbr')
 VAIO_CHOOSE = ("At the VAIO, in Windows' boot menu (it waits 10 s, then starts XP): choose Dross with the arrow keys and "
                "press Enter. GRUB starts Dross 3 s later.")
-VAIO_END = ("At the VAIO: choose Restart in the launcher's power menu to come back to XP's boot menu, which starts XP "
-            "after 10 s, or Shut Down. Until the PS/2 and USB lanes give Dross a keyboard and pointer, end it by holding "
-            "the power button for 4 s, then press it again to start XP.")
+VAIO_END = ("At the VAIO: choose Restart in the launcher's power menu (or type reboot in the Terminal) to come back to "
+            "XP's boot menu, which starts XP after 10 s, or Shut Down. If the keyboard and stick don't answer, hold the "
+            "power button for 4 s, then press it again to start XP.")
 
 
 def xp_answers(timeout=3):
@@ -496,15 +499,17 @@ def xp_answers(timeout=3):
         return False
 
 
-def install_vaio(name, built):
-    """vaio/xp.py install with the last build: the kernel, bundle and GRUB's loader onto C:, Dross in XP's boot menu."""
+def install_vaio(name, built, dry=False):
+    """vaio/xp.py install with the last build: the kernel, bundle and GRUB's loader onto C:, Dross in XP's boot menu.
+    `dry`: everything up to the cable (the build's files fetched and checked against its record), then says what it
+    would run."""
     artifacts = built['image']['artifacts']
     missing = [f for f in VAIO_FILES if f not in artifacts]
     if missing:
         raise SystemExit(f'{name}: the build of {built["source"][:12]} has no {" or ".join(missing)}. XP\'s boot menu '
-                         'starts GRUB from C:\\g2ldr.mbr and C:\\g2ldr, which i586/grub.py does not make yet (the video '
-                         'lane adds them, and i586/build-graph.py then puts them in the build). Nothing on the VAIO '
-                         'was changed.')
+                         'starts GRUB from C:\\g2ldr.mbr and C:\\g2ldr, which i586/build-graph.py makes with '
+                         'i586/grub.py; this build is from before it did. Build again: cargo xtask build vaio. Nothing on '
+                         'the VAIO was changed.')
     if active_session(name):
         raise SystemExit(f'{name} is running Dross; cargo xtask stop {name} first (XP installs it)')
     out = STATE/name/'installs'/stamp()
@@ -517,6 +522,12 @@ def install_vaio(name, built):
         run(['cp' if local(host) else 'scp', *([] if local(host) else ['-q']), source, out/file])
         if pinned.file_sha256(out/file) != artifacts[file]['sha256']:
             raise SystemExit(f'{name}: {file} from {host} is not what the build recorded; nothing was installed')
+    if dry:
+        say(f'{name}: build {built["source"][:12]}: {", ".join(VAIO_FILES)} fetched to {out} and checked against its '
+            f'record')
+        say(f'{name}: would run, over the cable to XP at the VAIO: '
+            f'{shlex.join(map(str, [sys.executable, VAIO/"xp.py", "install", *(out/f for f in VAIO_FILES)]))}')
+        return
     say(f'{name}: installing {built["source"][:12]} on C: through XP over the cable ({out})')
     run([sys.executable, VAIO/'xp.py', 'install', *(out/f for f in VAIO_FILES)])
     save(STATE/name/'installed.json', {'source': built['source'], 'out': str(out), 'installed_utc': stamp(),
@@ -912,7 +923,7 @@ def main(argv):
     commands = parser.add_subparsers(dest='command', required=True)
     p = commands.add_parser('build'); p.add_argument('target'); p.add_argument('--source', default='HEAD')
     p = commands.add_parser('install'); p.add_argument('target')
-    p.add_argument('--dry-run', action='store_true', help='indite, deck: check all that needs no machine; change nothing')
+    p.add_argument('--dry-run', action='store_true', help='indite, deck, vaio: check all that needs no machine; change nothing')
     p = commands.add_parser('run'); p.add_argument('target'); p.add_argument('--seconds', type=int, default=43200)
     p.add_argument('--dry-run', action='store_true', help='indite, deck: check all that needs no machine; start nothing')
     commands.add_parser('stop').add_argument('target')

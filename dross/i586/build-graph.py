@@ -16,8 +16,9 @@ tools, every one checked for a Pentium's instructions here as unix/stage.py chec
 
 Writes OUT: kernel (Multiboot), desktop.bundle, init.conf, apps.conf, data.img (the data volume's first contents: the
 apps' data and the programs the catalog keeps on the disk) and manifest.json; for vaio-vm also disk.img (i586/disk.py:
-GRUB, the kernel and the bundle on a FAT32 boot partition, data.img as partition 2). disk.img needs GRUB's
-grub-mkimage, so vaio-vm builds on a Linux builder."""
+GRUB, the kernel and the bundle on a FAT32 boot partition, data.img as partition 2), for vaio g2ldr and g2ldr.mbr
+(i586/grub.py: GRUB as Windows XP's loader starts it, from C:). Both need GRUB's grub-mkimage, so these targets build
+on a Linux builder."""
 import argparse
 import hashlib
 import io
@@ -258,9 +259,13 @@ def main():
         import disk
         disk.build(out / 'disk.img', image, bundle, data)
         files.append('disk.img')
-    # vaio: the data volume becomes the disk in a file on C: (the disk-in-a-file lane); GRUB's g2ldr and g2ldr.mbr,
-    # which XP's loader starts from C: (vaio/xp.py install), come here once i586/grub.py makes them (the video lane).
-    # `cargo xtask install vaio` refuses a build without them.
+    else:
+        # GRUB as Windows XP's loader starts it from the root of C: (C:\g2ldr.mbr, then C:\g2ldr), which
+        # `cargo xtask install vaio` puts there with the kernel and the bundle (vaio/xp.py install): i586/grub.py, from
+        # the pinned grub-pc-bin with the builder's grub-mkimage. The data volume becomes the disk in a file on C: (the
+        # disk-in-a-file lane).
+        run([sys.executable, 'i586/grub.py', 'g2ldr', out])
+        files += ['g2ldr', 'g2ldr.mbr']
     manifest = {'source_sha': args.source_sha, 'platform': args.platform, 'catalog': CATALOG, 'architecture': ARCH,
                 'modules': {name: artifact(staged / name) for name in sorted(packed)},
                 'disk_programs': {name: artifact(path) for name, path in sorted(built.items()) if name in shipped.disk_programs},

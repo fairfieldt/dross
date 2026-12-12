@@ -440,6 +440,17 @@ class Vaio(unittest.TestCase):
         self.assertEqual([Path(f).name for f in calls[4][3:]], list(platform.VAIO_FILES))
         self.assertEqual(json.loads((self.state/'vaio/installed.json').read_text())['source'], SHA)
 
+    def test_install_dry_run_checks_each_file_and_sends_nothing_over_the_cable(self):
+        self.built(VAIO_ARTIFACTS)
+        digests = iter(v['sha256'] for v in VAIO_ARTIFACTS.values())
+        said = []
+        with mock.patch.object(platform, 'run') as command, mock.patch.object(platform, 'say', said.append), \
+                mock.patch('pinned.file_sha256', side_effect=lambda path: next(digests)):
+            platform.main(['install', 'vaio', '--dry-run'])
+        self.assertEqual([c.args[0][0] for c in command.call_args_list], ['scp']*4)
+        self.assertTrue(any('would run' in line and 'xp.py install' in line for line in said))
+        self.assertFalse((self.state/'vaio/installed.json').exists())
+
     def test_install_refuses_a_file_the_build_did_not_record(self):
         self.built(VAIO_ARTIFACTS)
         with mock.patch.object(platform, 'run') as command, mock.patch('pinned.file_sha256', return_value='f'*64), \

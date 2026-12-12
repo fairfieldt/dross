@@ -105,7 +105,9 @@ after each boot):
 
 G2LDR and G2LDR_MBR are what `./i586/grub.py g2ldr DIR` writes on the Linux machine: `g2ldr.mbr` as the pinned
 GRUB package has it, and `g2ldr`, GRUB with every module the menu needs and a configuration that finds
-`/dross/grub.cfg` on any partition (`grub.py` describes both).
+`/dross/grub.cfg` on any partition (`grub.py` describes both). `cargo xtask build vaio` makes them with the rest of the
+image (`i586/build-graph.py`, on voyage), and `cargo xtask install vaio` runs `xp.py install` with that build;
+`cargo xtask install vaio --dry-run` fetches and checks the build's files and stops before the cable.
 
 `vaio/test_xp.py` checks the boot.ini edits; the rest is proven only on the machine.
 
