@@ -14,8 +14,10 @@ native fsd @disk=block @root=service %writable=1
 ```
 
 The first Linux-filesystem GPT partition is selected, or `%partition=N` selects a
-partition by number. Without GPT, the whole device is used. The partition must be
-within the device and aligned to its physical blocks. Only the given block
+partition by number. Without GPT, the whole device is used, unless `%partition=N`
+names one of the four primary entries of the disk's MBR (a PC's disk, as
+`i586/disk.py` makes for the 32-bit x86 VM, whose data volume is entry 2). The
+partition must be within the device and aligned to its physical blocks. Only the given block
 capability grants device access; fsd receives no PCI or system resource.
 
 ## Filesystem profile

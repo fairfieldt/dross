@@ -349,8 +349,13 @@ impl Disk {
         let mut header = alloc::vec![0u8; 92];
         self.read_disk(self.block_size, &mut header)?;
         if &header[..8] != b"EFI PART" {
-            println!("no GPT: the filesystem is the whole disk");
-            return Ok(());
+            return match want {
+                Some(n) => self.mbr_partition(n, want_guid),
+                None => {
+                    println!("no GPT: the filesystem is the whole disk");
+                    Ok(())
+                }
+            };
         }
         let entries = u64::from_le_bytes(header[72..80].try_into().unwrap());
         let count = u32::from_le_bytes(header[80..84].try_into().unwrap()) as u64;
@@ -387,6 +392,30 @@ impl Disk {
             }
         }
         Err(-2)
+    }
+    /// `%partition=N` on a disk with no GPT: primary entry N (1-4) of its MBR, as a PC's disk has it (i586/disk.py's
+    /// data volume is entry 2). An empty or extended entry is refused, and so is a `%partition-guid`, which an MBR
+    /// has no field for.
+    fn mbr_partition(&mut self, n: u64, want_guid: Option<&str>) -> Result<(), i64> {
+        let mut mbr = [0u8; 512];
+        self.read_disk(0, &mut mbr)?;
+        if mbr[510..] != [0x55, 0xaa] || !(1..=4).contains(&n) || want_guid.is_some() {
+            println!("partition {n}: no GPT, and no MBR entry {n} to take{}",
+                if want_guid.is_some() { " with a GUID (an MBR has none)" } else { "" });
+            return Err(-2);
+        }
+        let e = &mbr[446 + 16 * (n as usize - 1)..][..16];
+        let kind = e[4];
+        let first = u32::from_le_bytes(e[8..12].try_into().unwrap()) as u64;
+        let count = u32::from_le_bytes(e[12..16].try_into().unwrap()) as u64;
+        if kind == 0 || matches!(kind, 0x05 | 0x0f | 0x85) || count == 0 || first + count > self.blocks {
+            println!("partition {n}: MBR entry of type {kind:#04x}, sectors {first}+{count}: not a volume on this disk");
+            return Err(-22);
+        }
+        self.start = first.checked_mul(self.block_size).ok_or(-22)?;
+        self.len = count.checked_mul(self.block_size).ok_or(-22)?;
+        println!("partition {n}: {} MiB, MBR type {kind:#04x}, no GPT", self.len >> 20);
+        Ok(())
     }
 }
 
