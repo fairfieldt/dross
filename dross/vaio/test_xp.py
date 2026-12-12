@@ -192,13 +192,19 @@ class Unattended(unittest.TestCase):
         self.assertIn('\\WINDOWS="Microsoft Windows XP Professional" /noexecute=optin /fastdetect\r\n', changed)
         self.assertEqual(xp.grub_default(changed), changed)
 
-    def test_ntldr_reads_another_menu_name_of_the_same_length(self):
-        loader = b'\0\0BOOT.INI\0..boot.ini\0'
-        patched, count = xp.patched_ntldr(loader)
-        self.assertEqual((patched, count), (b'\0\0BOOT.XPI\0..boot.xpi\0', 2))
+    # As in XP SP2's NTLDR: the two file names side by side, and messages in capitals.
+    LOADER = (b'osloader=\0\0\0\\boot.ini\0\0\0boot.ini\0\0\0\0/fastdetect\0'
+              b'NTLDR: BOOT.INI file not found.\r\n\0Invalid BOOT.INI file\r\n\0')
+
+    def test_ntldr_opens_another_menu_name_of_the_same_length(self):
+        patched, count = xp.patched_ntldr(self.LOADER)
+        self.assertEqual(count, 2)
+        self.assertEqual(patched, self.LOADER.replace(b'\\boot.ini\0', b'\\boot.xpi\0').replace(b'\0boot.ini\0', b'\0boot.xpi\0'))
+        self.assertIn(b'NTLDR: BOOT.INI file not found.', patched)
 
     def test_an_unknown_loader_is_not_patched(self):
-        for loader in (b'no menu name here', b'b\0o\0o\0t\0.\0i\0n\0i\0 boot.ini', b'boot.ini' * 5):
+        for loader in (b'no menu name here', self.LOADER + b'b\0o\0o\0t\0.\0i\0n\0i\0',
+                       self.LOADER + b'\0boot.ini\0', b'\0\\boot.ini\0'):
             with self.assertRaises(RuntimeError):
                 xp.patched_ntldr(loader)
 

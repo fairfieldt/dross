@@ -501,18 +501,21 @@ def uninstall(xp, remove_data=False):
 
 
 def patched_ntldr(data):
-    """NTLDR's bytes with the name of its menu file, boot.ini, changed to boot.xpi wherever it is written (in ASCII,
-    either case): the copy GRUB starts XP with reads C:\\boot.xpi and so never shows NTLDR's menu, whose default is
-    GRUB once `setup` has run. Refuses a loader that doesn't have the name, or has it more often than XP SP2's."""
-    hits = [m.start() for m in re.finditer(rb'(?i)boot\.ini', data)]
+    """NTLDR's bytes with the name of its menu file changed from boot.ini to boot.xpi where it opens it: the copy GRUB
+    starts XP with reads C:\\boot.xpi and so never shows NTLDR's menu, whose default is GRUB once `setup` has run.
+    XP SP2's NTLDR (250,032 bytes on the VAIO) has the name as a file twice, side by side, NUL-ended: `\\boot.ini` and
+    `boot.ini`; its messages say BOOT.INI in capitals, and stay as they are. Refuses a loader without exactly those
+    two names, or with the name in UTF-16."""
+    names = [m.start() for m in re.finditer(rb'(?<=\x00)\\?boot\.ini(?=\x00)', data)]
     wide = len(re.findall(rb'(?i)b\x00o\x00o\x00t\x00\.\x00i\x00n\x00i\x00', data))
-    if not 1 <= len(hits) <= 4 or wide:
-        raise RuntimeError(f'NTLDR names boot.ini {len(hits)} times in ASCII and {wide} in UTF-16: not the loader '
-                           'this was made for; not patching it')
+    if len(names) != 2 or wide:
+        raise RuntimeError(f'NTLDR names the file boot.ini {len(names)} times in ASCII and {wide} in UTF-16: not the '
+                           'loader this was made for; not patching it')
     out = bytearray(data)
-    for at in hits:
-        out[at + 5:at + 8] = b'XPI' if data[at + 5:at + 8].isupper() else b'xpi'
-    return bytes(out), len(hits)
+    for at in names:
+        at = data.index(b'boot.ini', at)
+        out[at + 5:at + 8] = b'xpi'
+    return bytes(out), len(names)
 
 
 def boot_ini_values(text):
