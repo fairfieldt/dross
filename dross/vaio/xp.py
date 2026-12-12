@@ -38,6 +38,8 @@ from this machine, fetched there by a small VBScript; the server listens only wh
   xp.py setup                 (once, after install: for `boot`)
   xp.py resident BOOT_BIN G2LDR G2LDR_MBR [--data DATA_IMG]
                               (once: Dross at home on D:, the default at every start; see above)
+  xp.py restart [--xp-restart]
+                              (leaves XP for GRUB's default: Dross from D: once `resident` has run)
   xp.py boot KERNEL BUNDLE [--args WORDS] [--end cycle|reset] [--watchdog-minutes N] [--xp-restart]
                               (one run of a kit with nobody there; back in XP after)
   xp.py run COMMAND...        (one cmd.exe command line, for looking around)
@@ -875,6 +877,18 @@ def resident(xp, boot_bin, g2ldr, g2ldr_mbr, data=None):
     print('xp.py: Dross from D: is the default at every start; XP is one choice away in both menus')
 
 
+def restart(xp, restart_driver=RESTART_DRIVER_BUILT):
+    """Leaves XP for GRUB's default (Dross from D: once `resident` has run): no one-run entry pending, no XP-once after
+    a kit; XP's restart switched off and on by RESTART_DRIVER, as `start` has it (None: XP's own restart)."""
+    if restart_driver is not None and not Path(restart_driver).is_file():
+        raise RuntimeError(f'{restart_driver} is missing: build it with vaio/xp-restart/build.sh (or --xp-restart)')
+    env = update_grubenv(xp, defaults={'dross_default': 'xp'}, dross_once=0, dross_next='')
+    if restart_driver is not None:
+        load_restart_driver(xp, restart_driver)
+    print(f'xp.py: GRUB\'s default is {env["dross_default"]}; restarting XP in {RESTART_DELAY} s')
+    xp.check(f'shutdown -r -f -t {RESTART_DELAY}', 30)
+
+
 def link_up():
     """Whether XP's telnet port answers on the cable."""
     try:
@@ -1169,6 +1183,10 @@ def main():
     rs.add_argument('g2ldr', type=Path)
     rs.add_argument('g2ldr_mbr', type=Path)
     rs.add_argument('--data', type=Path, help="the build's data.img, only if C: has no data disk to copy")
+    rr = commands.add_parser('restart')
+    rr.add_argument('--xp-restart', action='store_true', help='XP restarts the machine itself (the BIOS then stops '
+                    'at "0211: Keyboard error" until F1 is pressed)')
+    rr.add_argument('--restart-driver', type=Path, default=RESTART_DRIVER_BUILT, help='the DrossRestart driver to load')
     pr = commands.add_parser('probe')
     pr.add_argument('directory', type=Path)
     pr.add_argument('--driver', type=Path, default=PROBE_DRIVER_BUILT, help='the DrossProbe driver to load')
@@ -1209,6 +1227,8 @@ def main():
             setup(xp)
         elif args.command == 'resident':
             resident(xp, args.boot_bin, args.g2ldr, args.g2ldr_mbr, args.data)
+        elif args.command == 'restart':
+            restart(xp, None if args.xp_restart else args.restart_driver)
         elif args.command == 'probe':
             probe(xp, args.directory, args.driver)
         elif args.command == 'boot':
