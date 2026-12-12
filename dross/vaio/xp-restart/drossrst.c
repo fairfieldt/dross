@@ -1,28 +1,31 @@
 /*
- * DrossRestart: a Windows XP kernel driver for the VAIO PCG-C1MSX that restarts the machine through the chipset's
- * watchdog at the very end of XP's shutdown, in place of XP's own restart.
+ * DrossRestart: a Windows XP kernel driver for the VAIO PCG-C1MSX that ends XP's shutdown with a cold start, the
+ * machine switched off and on again by its clock's alarm, in place of XP's own restart.
  *
  * Every restart XP made itself stopped in the BIOS at "0211: Keyboard error, press <F1> to resume" (four of four,
- * 2026-12-12), which leaves a run nobody attends waiting for a hand at the keyboard. Restarts by Dross and by the ALi
- * M7101's watchdog never did. A watchdog restart from XP's shutdown did too (this driver's first version), and so
- * did one after the keyboard had been reset and the stick stopped (the second: its lights showed both done). What
- * XP leaves and Dross doesn't is ACPI mode: XP takes power management from the BIOS (ACPI_ENABLE to the SMI command
- * port) and a restart doesn't give it back, so the BIOS's POST runs with SCI_EN still set; Dross never asks for it.
+ * 2026-12-12), which leaves a run nobody attends waiting for a hand at the keyboard. Restarts by Dross (the keyboard
+ * controller's reset line) and by the ALi M7101's watchdog never did. But from XP's shutdown a watchdog restart
+ * stopped there too, also after the keyboard had been reset and the stick stopped (this driver's second version), and
+ * also after ACPI mode had been handed back to the BIOS (the third: its lights showed XP had left ACPI mode on, and
+ * that it was off after). Whatever XP leaves that the BIOS trips on survives every warm restart; power-on clears it.
+ *
  * So vaio/xp.py `boot` loads this driver (a service started on demand, never at boot) just before it asks XP to
  * restart. XP then shuts down as always, with its disks flushed and file systems closed; at the last-chance shutdown
- * notification, after all that, this takes the keyboard controller with interrupts off, stops the stick's reports,
- * resets the keyboard as the BIOS does at power-on, hands power management back to the BIOS (ACPI_DISABLE, as the
- * FADT gives it), lights the three lock lights for a camera to see, arms the watchdog for a few seconds and waits
- * for it to reset the machine. The lights say what it found: Caps Lock that this ran, Num Lock that SCI_EN was set
- * (XP had ACPI mode), Scroll Lock that it was clear after the hand-back. If the watchdog hasn't acted within 30
- * seconds, it is stopped again and XP's own restart goes ahead.
+ * notification, after all that, this takes the machine with interrupts off: stops the stick's reports and resets
+ * the keyboard (as the second version did), sets the clock's alarm a few seconds ahead, enables the alarm as a wake
+ * event (PM1 RTC_EN; the FADT says the clock can wake the machine), lights the three lock lights for a camera to see
+ * and switches the machine off (ACPI S5). The lights say how far it got: Caps Lock that this ran, Num Lock that the
+ * alarm took, Scroll Lock that the wake event took. If the machine is still running 3 seconds after the switch-off,
+ * the watchdog restarts it (the first version's way); if that hasn't acted within 30 seconds, it is stopped again and
+ * XP's own restart goes ahead.
  *
  * The driver does the same at any shutdown while it is loaded, a power-off too: only `boot` loads it, seconds
  * before the restart it asks for. Unloading it (`sc stop DrossRestart`) withdraws the notification.
  *
  * The watchdog is register 0xcc of the M7101 PMU (PCI 10b9:7101) as Linux's alim1535_wdt drives it: bits 0-5 the
  * count, bit 6 counting in seconds, bit 7 in minutes, bit 25 a reset when it runs out. GRUB arms and stops it
- * through the same register (vaio/xp.py's grub.cfg).
+ * through the same register (vaio/xp.py's grub.cfg). The ACPI registers are the VAIO's FADT's and DSDT's
+ * (acpi/tests/vaio-c1msx).
  *
  * Build: vaio/xp-restart/build.sh (mingw-w64's i686 compiler and its DDK headers).
  */
@@ -34,13 +37,19 @@
 #define SECONDS (1u << 6)
 #define RESET_ENABLE (1u << 25)
 #define DELAY_SECONDS 3
-/* From the VAIO's FADT (acpi/tests/vaio-c1msx/FACP): the SMI command port, its value that hands ACPI mode back, and
- * PM1a control, whose bit 0 (SCI_EN) says ACPI mode is on. */
-#define SMI_COMMAND 0xb1
-#define ACPI_DISABLE 0xf1
-#define PM1A_CONTROL 0x8086
-#define SCI_EN 1
 #define WAIT_SECONDS 30
+
+/* ACPI's fixed registers on the VAIO: PM1a status and enable (the event block, 0x8000, 4 bytes) and PM1a control. */
+#define PM1_STATUS 0x8000
+#define PM1_ENABLE 0x8002
+#define PM1_CONTROL 0x8086
+#define RTC_EVENT (1u << 10) /* RTC_STS in status, RTC_EN in enable */
+#define WAKE_STATUS (1u << 15)
+#define SLEEP_TYPE_SHIFT 10
+#define SLEEP_TYPE_MASK (7u << SLEEP_TYPE_SHIFT)
+#define SLEEP_ENABLE (1u << 13)
+#define S5_TYPE 5 /* the DSDT's _S5 */
+#define WAKE_AFTER_SECONDS 10
 
 static PDEVICE_OBJECT device;
 static ULONG pmu_slot;
@@ -64,18 +73,27 @@ static inline USHORT inw(USHORT port) {
     return value;
 }
 
-static inline void outb(USHORT port, UCHAR value) {
-    __asm__ volatile("outb %0, %1" : : "a"(value), "Nd"(port));
-}
-
 static inline ULONG inl(USHORT port) {
     ULONG value;
     __asm__ volatile("inl %1, %0" : "=a"(value) : "Nd"(port));
     return value;
 }
 
+static inline void outb(USHORT port, UCHAR value) {
+    __asm__ volatile("outb %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static inline void outw(USHORT port, USHORT value) {
+    __asm__ volatile("outw %0, %1" : : "a"(value), "Nd"(port));
+}
+
 static inline void outl(USHORT port, ULONG value) {
     __asm__ volatile("outl %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static void stall_ms(ULONG ms) {
+    for (ULONG i = 0; i < ms; i++)
+        KeStallExecutionProcessor(1000);
 }
 
 /* Configuration mechanism 1's address of the PMU's register OFFSET (bus 0). */
@@ -84,6 +102,8 @@ static ULONG pmu_address(ULONG offset) {
     slot.u.AsULONG = pmu_slot;
     return 0x80000000u | slot.u.bits.DeviceNumber << 11 | slot.u.bits.FunctionNumber << 8 | (offset & 0xfc);
 }
+
+/* --- The keyboard controller --- */
 
 #define KBC_DATA 0x60
 #define KBC_STATUS 0x64
@@ -152,43 +172,106 @@ static void quiet_keyboard_and_stick(void) {
     kbc_drain();
 }
 
-/* Gives power management back to the BIOS, as ACPI says an OS leaving ACPI mode does, waiting up to 3 s for SCI_EN
- * to clear. Returns the lock lights that report it (Num: SCI_EN was set; Scroll: it is clear now). */
-static UCHAR leave_acpi_mode(void) {
-    UCHAR lights = 0;
-    if (inw(PM1A_CONTROL) & SCI_EN) {
-        lights |= 2;
-        outb(SMI_COMMAND, ACPI_DISABLE);
-        for (ULONG ms = 0; ms < 3000 && (inw(PM1A_CONTROL) & SCI_EN); ms++)
-            KeStallExecutionProcessor(1000);
-    }
-    if (!(inw(PM1A_CONTROL) & SCI_EN))
-        lights |= 1;
-    return lights;
+static void lights(UCHAR which) {
+    if (send(0, 0xed))
+        send(0, which);
+}
+
+/* --- The clock --- */
+
+#define CMOS_INDEX 0x70
+#define CMOS_DATA 0x71
+#define UPDATING 0x80 /* register A */
+#define ALARM_ON 0x20 /* register B: alarm interrupt enable */
+#define BINARY 0x04   /* register B: binary, not BCD */
+#define HOURS_24 0x02 /* register B: 24-hour */
+#define PM 0x80       /* in a 12-hour clock's hour */
+
+static UCHAR cmos_read(UCHAR reg) {
+    outb(CMOS_INDEX, reg);
+    return inb(CMOS_DATA);
+}
+
+static void cmos_write(UCHAR reg, UCHAR value) {
+    outb(CMOS_INDEX, reg);
+    outb(CMOS_DATA, value);
+}
+
+static ULONG decode(UCHAR value, int binary) {
+    return binary ? value : (value >> 4) * 10u + (value & 15);
+}
+
+static UCHAR encode(ULONG value, int binary) {
+    return (UCHAR)(binary ? value : (value / 10) << 4 | value % 10);
+}
+
+/* Sets the clock's alarm SECONDS ahead of its time, in the clock's own format, and turns the alarm on. Returns
+ * whether register B reads back with it on. */
+static int set_alarm(ULONG seconds) {
+    for (ULONG i = 0; i < 1000 && (cmos_read(0x0a) & UPDATING); i++)
+        KeStallExecutionProcessor(10);
+    UCHAR format = cmos_read(0x0b);
+    int binary = format & BINARY;
+    ULONG second = decode(cmos_read(0x00), binary), minute = decode(cmos_read(0x02), binary);
+    UCHAR hour_reg = cmos_read(0x04);
+    ULONG hour;
+    if (format & HOURS_24)
+        hour = decode(hour_reg, binary);
+    else
+        hour = decode(hour_reg & ~PM, binary) % 12 + (hour_reg & PM ? 12 : 0);
+    ULONG at = (hour * 3600 + minute * 60 + second + seconds) % 86400;
+    ULONG alarm_hour = at / 3600;
+    UCHAR hour_out;
+    if (format & HOURS_24)
+        hour_out = encode(alarm_hour, binary);
+    else
+        hour_out = encode(alarm_hour % 12 == 0 ? 12 : alarm_hour % 12, binary) | (alarm_hour >= 12 ? PM : 0);
+    cmos_write(0x01, encode(at % 60, binary));
+    cmos_write(0x03, encode(at / 60 % 60, binary));
+    cmos_write(0x05, hour_out);
+    cmos_read(0x0c); /* clears the flags already raised */
+    cmos_write(0x0b, format | ALARM_ON);
+    return (cmos_read(0x0b) & ALARM_ON) != 0;
+}
+
+/* --- The end of shutdown --- */
+
+/* The clock's alarm as the wake event, written in ACPI's order: its status cleared, then enabled. Returns whether
+ * the enable reads back. */
+static int wake_on_alarm(void) {
+    outw(PM1_STATUS, RTC_EVENT | WAKE_STATUS); /* write 1 to clear */
+    outw(PM1_ENABLE, inw(PM1_ENABLE) | RTC_EVENT);
+    return (inw(PM1_ENABLE) & RTC_EVENT) != 0;
+}
+
+static void switch_off(void) {
+    USHORT kept = inw(PM1_CONTROL) & ~(SLEEP_TYPE_MASK | SLEEP_ENABLE);
+    outw(PM1_CONTROL, kept | S5_TYPE << SLEEP_TYPE_SHIFT);
+    outw(PM1_CONTROL, kept | S5_TYPE << SLEEP_TYPE_SHIFT | SLEEP_ENABLE);
 }
 
 static NTSTATUS NTAPI last_chance(PDEVICE_OBJECT object, PIRP irp) {
     (void)object;
     __asm__ volatile("cli");
     quiet_keyboard_and_stick();
-    UCHAR lights = 4 | leave_acpi_mode();
-    if (send(0, 0xed))
-        send(0, lights);
-    for (ULONG ms = 0; ms < 1500; ms++) /* the lights, long enough for a camera at 2 frames a second */
-        KeStallExecutionProcessor(1000);
+    int alarm = set_alarm(WAKE_AFTER_SECONDS);
+    int wake = wake_on_alarm();
+    lights(4 | (alarm ? 2 : 0) | (wake ? 1 : 0));
+    stall_ms(1500); /* the lights, long enough for a camera at 2 frames a second */
+    switch_off();
+    stall_ms(3000);
+    /* Still running: the switch-off didn't take. The watchdog restarts the machine instead. */
     outl(0xcf8, pmu_address(WATCHDOG));
     ULONG before = inl(0xcfc);
     ULONG armed = (before & ~(COUNT_AND_UNIT | RESET_ENABLE)) | RESET_ENABLE | SECONDS | DELAY_SECONDS;
     outl(0xcf8, pmu_address(WATCHDOG));
     outl(0xcfc, armed);
-    for (ULONG ms = 0; ms < WAIT_SECONDS * 1000; ms++)
-        KeStallExecutionProcessor(1000);
+    stall_ms(WAIT_SECONDS * 1000);
     /* Still here: the watchdog didn't reset the machine. Stop it, and let XP restart the machine itself. */
     outl(0xcf8, pmu_address(WATCHDOG));
     outl(0xcfc, armed & ~(COUNT_AND_UNIT | RESET_ENABLE));
     __asm__ volatile("sti");
-    DbgPrint("DrossRestart: lights %u; the watchdog didn't act in %u s; XP restarts the machine\n", lights,
-             WAIT_SECONDS);
+    DbgPrint("DrossRestart: neither the switch-off nor the watchdog acted; XP restarts the machine\n");
     irp->IoStatus.Status = STATUS_SUCCESS;
     irp->IoStatus.Information = 0;
     IoCompleteRequest(irp, IO_NO_INCREMENT);
