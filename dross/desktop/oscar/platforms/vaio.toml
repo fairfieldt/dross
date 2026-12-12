@@ -79,7 +79,7 @@ channels = ["channel seat 4", "channel ethernet", "channel ethernet2", "channel 
             "channel usb-14-taken", "channel bios-usb", "channel acpi-routed", "channel acpi-events",
             "channel acpi-battery", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
             "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
-            "channel powermenu", "channel powerready", "channel scanout"]
+            "channel powermenu", "channel powerready", "channel scanout", "channel cursor"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -134,9 +134,10 @@ drivers = [
     # Both controllers are taken from the BIOS: acpid may have the EC and ask for ACPI mode.
     "send bios-usb taken",
     # The Mobility Radeon M6 and the panel (user/radeond): the panel's own timing from the video BIOS's table, on a
-    # surface at the end of video memory, served to the window server as its scanout.
+    # surface at the end of video memory, served to the window server as its scanout; and the CRTC's hardware cursor,
+    # which shows the window server's pointer (`cursor`), so that moving it composes and copies nothing.
     "physical vbios 0xc0000 0x10000",
-    "service radeond @scanout=scanout @boot-log=boot-log @vbios=vbios",
+    "service radeond @scanout=scanout @cursor=cursor @boot-log=boot-log @vbios=vbios",
     # The ALi M5451 and its AC'97 codec (user/audiod, `m5451`): the panel's speakers, the headphone jack and the built-in
     # microphone. audiod registers `audio` (`audioadmin`), which programs reach through the views the launcher has the
     # broker make, and `microphone` with `microphone/state` (`micadmin`); settingsd sets the volume, which the codec
@@ -159,7 +160,8 @@ fsd = "@bootfiles=files %files-channel-root=/"
 # `ethernet2`, by DHCP. The default route and DNS are link 2's lease.
 netd = "%ip=192.168.77.2 %prefix=24 %hostname={hostname} @ethernet2=ethernet2 %dhcp2=1"
 launcher = "@powermenu=power-menu"
-session = "@scanout=scanout"
+# The scanout, and the M6's hardware cursor: the pointer moves without a frame.
+session = "@scanout=scanout @cursor=cursor"
 # The boot slots, once the session is up: boot-update installs an image ship_boot.py staged on the data disk, as a trial,
 # and on a trial start (dross-boot-slot) confirms it once init says it booted OK, or puts the slots back on the start
 # after one that failed (slot `previous` with the trial marker still there). Booted OK: every line before passed and
