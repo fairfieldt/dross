@@ -460,6 +460,15 @@ pub mod power {
     }
 }
 
+/// Which boot image slot the loader started (`dross-boot-slot=` on the command line: `boot`, `previous` or `trial`),
+/// for init's $dross-boot-slot, as the aarch64 kernel has it from the device tree: boot-update confirms a trial or puts
+/// back a failed one by it. On the Sony VAIO GRUB names it when it loads an image from the slots on D: (vaio/xp.py's
+/// grub.cfg); `none` for anything else.
+fn boot_slot(command_line: &str) -> &str {
+    command_line.split_whitespace().filter_map(|word| word.strip_prefix("dross-boot-slot="))
+        .find(|slot| matches!(*slot, "boot" | "previous" | "trial")).unwrap_or("none")
+}
+
 /// What `pc_boot` leaves for `boot_cpu`.
 struct Boot {
     info: multiboot::Info,
@@ -731,6 +740,7 @@ fn start_init(boot: &Boot, acpi: Option<&firmware::Acpi>, display: Option<&multi
     if !command_line.is_empty() && !command_line.contains('\n') {
         text.push_str(&alloc::format!("command-line {command_line}\n"));
     }
+    text.push_str(&alloc::format!("dross-boot-slot {}\n", boot_slot(command_line)));
     let (mine, theirs) = ChannelEnd::pair();
     if let Err((e, _)) = mine.write(Message::new(text.into_bytes(), handles)) {
         panic!("init bootstrap: {e:?}");
