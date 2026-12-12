@@ -59,7 +59,9 @@ def parse(text):
         rows.append({k: (int(v) if v.isdigit() else v) for k, v in row.items()})
     targets = {m.group(1): {'width': int(m.group(2)), 'height': int(m.group(3)), 'stride': int(m.group(4))}
                for m in re.finditer(r'copy-cost: (\w+) (\d+)x(\d+) stride (\d+) px', text)}
-    return {'targets': targets, 'finished': 'copy-cost: finished' in text, 'rows': rows}
+    trace = re.search(r'copy-cost: trace mark_ns=(\d+) clock_call_ns=(\d+)', text)
+    return {'targets': targets, 'finished': 'copy-cost: finished' in text, 'rows': rows,
+            'trace_mark_ns': int(trace.group(1)) if trace else None, 'clock_call_ns': int(trace.group(2)) if trace else None}
 
 
 def markdown(result, title):
@@ -77,6 +79,9 @@ def markdown(result, title):
         out.append(f"| {r['target']} | {r['method']} | {r['shape']} {r['w']}x{r['h']} | {r['pixels']} | {r['rounds']} | "
                    f"{ms(r['cold_ns'])} | {ms(r['min_ns'])} | {ms(r['median_ns'])} | {ms(r['max_ns'])} | "
                    f"{r['ps_per_pixel'] / 1000:.2f} | {r['mb_per_s']} |")
+    if result.get('trace_mark_ns') is not None:
+        out += ['', f"A trace mark: {result['trace_mark_ns']} ns; a clock system call: {result['clock_call_ns']} ns "
+                '(the median batch of 64).']
     return '\n'.join(out) + '\n'
 
 

@@ -6,12 +6,13 @@
 
 pub const RECORD_BYTES: usize = 32;
 
-/// A driver read an input from its device. id: the driver's count of its inputs; arg: KIND_* << 16 | code (a key's
-/// HID usage, with bit 15 set for a release); arg2: the seat writer's id.
+/// A driver is handing an input to the seat (marked just before the write, which can run the window server at once).
+/// id: the writer's count of its inputs; arg: KIND_* << 16 | code (a key's HID usage, with bit 15 set for a release, or
+/// a pointer's button); arg2: the seat writer's id.
 pub const INPUT: u32 = 1;
 /// The test injector (oscar-seat-inject) is about to write a scripted input on the seat, skipping every driver; the
-/// seat's INPUT mark follows. id: the script step's id; arg: the step's kind << 16 | flags << 8 | HID usage; arg2: the
-/// step's arg.
+/// seat's INPUT mark follows. id: the script step's id; arg: the step's kind << 16 | flags << 8 | HID usage; arg2: a
+/// pointer's x << 16 | y (as SEAT's), or the step's arg.
 pub const INJECTED: u32 = 2;
 /// The window server read an input off the seat. id: its count of seat inputs; arg as INPUT's; arg2: a pointer's
 /// x << 16 | y.

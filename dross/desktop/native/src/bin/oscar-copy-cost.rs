@@ -121,8 +121,25 @@ fn main(bootstrap: Handle) -> i32 {
         println!("copy-cost: target=scanout method=present shape=none cold_ns={cold} min_ns={} median_ns={} max_ns={}",
                  times[0], times[times.len() / 2], times[times.len() - 1]);
     }
+    // What a trace mark costs (vaio/perf): batches of 64 marks, against the same number of the cheapest system call,
+    // the clock, which every mark also reads. Nanoseconds a call, the median batch's.
+    let per_call = |call: &dyn Fn()| {
+        let mut batches: Vec<u64> = (0..64).map(|_| {
+            let start = sys::clock();
+            for _ in 0..64 {
+                call();
+            }
+            (sys::clock() - start) / 64
+        }).collect();
+        batches.sort_unstable();
+        batches[batches.len() / 2]
+    };
+    let mark_ns = per_call(&|| sys::trace_mark(dross_abi::trace::SCENARIO, 0, 0, 0));
+    let clock_ns = per_call(&|| { core::hint::black_box(sys::clock()); });
+    println!("copy-cost: trace mark_ns={mark_ns} clock_call_ns={clock_ns}");
     // The summary, under 80 columns a line, one a target and shape: whole screens and text lines, each method's
     // median, the windowd loop's rate and its first round.
+    println!("copy-cost summary: a trace mark {mark_ns} ns, a clock call {clock_ns} ns");
     println!("copy-cost summary, ms: target damage, windowd's loop, row copies, MB/s, first round");
     let ms = |line: &str, key| field(line, key).parse::<u64>()
         .map_or(String::from("?"), |ns| alloc::format!("{}.{:03}", ns / 1_000_000, ns / 1000 % 1000));

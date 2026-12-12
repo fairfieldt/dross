@@ -272,13 +272,14 @@ impl Seat {
         if !self.reset() {
             return Err(Error::ShouldWait);
         }
-        sys::channel_write(self.ch, &bytes, &[])?;
-        // The input's start on the kernel's trace clock (vaio/perf): as the driver hands it on. A keyboard's whole
-        // state goes beside each of its keys and isn't marked again.
+        // The input's start on the kernel's trace clock (vaio/perf): as the driver hands it on, before the write, which
+        // may run the window server at once. A keyboard's whole state goes beside each of its keys and isn't marked
+        // again; a record a full channel refuses is marked all the same.
         if !matches!(record, Record::KeyboardState { .. }) {
             self.written = self.written.wrapping_add(1);
             sys::trace_mark(dross_abi::trace::INPUT, self.written, trace_code(record), self.writer);
         }
+        sys::channel_write(self.ch, &bytes, &[])?;
         Ok(())
     }
 

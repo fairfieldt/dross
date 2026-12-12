@@ -113,6 +113,9 @@ fn play(seat: &mut Seat, keys: &mut Keys, step: &Step) {
     let what = (step.kind as u32) << 16 | (step.flags as u32) << 8 | step.usage as u32;
     if matches!(step.kind, MARK | END) {
         sys::trace_mark(trace::SCENARIO, step.id, what, step.arg);
+    } else if step.kind == POINTER {
+        // Where it points, as the window server's SEAT mark says it, so the two pair exactly.
+        sys::trace_mark(trace::INJECTED, step.id, what, (step.x as u32) << 16 | (step.y as u32 & 0xffff));
     } else {
         sys::trace_mark(trace::INJECTED, step.id, what, step.arg);
     }
