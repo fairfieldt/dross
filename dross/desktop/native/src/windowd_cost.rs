@@ -48,6 +48,7 @@ pub fn run(sizes: &[(u32, u32)], clock: impl Fn() -> u64, mut say: impl FnMut(&s
                 at: framebuffer.as_mut_ptr(),
                 stride: SCREEN.0 as usize,
                 format: bootinfo::PixelFormat::Bgr,
+                pixel: Format::Xrgb8888,
                 width: SCREEN.0,
                 height: SCREEN.1,
                 scale: 1,
@@ -151,6 +152,8 @@ pub fn copy(target: &str, at: *mut u32, width: u32, height: u32, stride: u32, ro
                 at,
                 stride: stride as usize,
                 format: bootinfo::PixelFormat::Bgr,
+                // 32-bit pixels, as before the 16-bit desktop: vaio/pixels16's pixel_cost times RGB565 frames.
+                pixel: Format::Xrgb8888,
                 width,
                 height,
                 scale: 1,

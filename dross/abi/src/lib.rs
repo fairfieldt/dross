@@ -141,8 +141,9 @@ pub mod sys {
     pub const ACCOUNT_TERMINATE: u64 = 157;
     /// (account READ): how many processes, started or not, that haven't exited are charged to the account or one below it.
     pub const ACCOUNT_PROCESSES: u64 = 158;
-    /// (system resource with READ): logs every thread not running, the system call it is in and where in the kernel it
-    /// waits (a machine that stopped making progress; `initctl threads`). Also on an NMI from outside.
+    /// (system resource with READ, what): what 0 logs every thread not running, the system call it is in and where in
+    /// the kernel it waits (a machine that stopped making progress; `initctl threads`; also on an NMI from outside);
+    /// what 1 logs the memory census, each process's frames and the kernel's for it (`initctl memory`).
     pub const SYSTEM_THREADS: u64 = 160;
     /// (0,0,0,0,0,0) -> live | DSTS << 32. One step of a USB session, by the process holding the USB power lease, after a
     /// completed poll pass. The kernel reads the controller's DSTS itself and feeds the probe watchdog only if the core runs,
@@ -190,7 +191,8 @@ pub mod sys {
     pub const PERSONALITY_WRITE: u64 = 109;
     /// (service READ, reply channel WRITE or 0, value, &mut bytes, max bytes | max handles << 32, &mut handles): finish
     /// a forwarded call with a value and close its channel, then take the next message; that accepts a forwarded call.
-    /// Returns bytes | handles << 32 | personality::NEXT_FORWARDED.
+    /// Returns bytes | handles << 32 | personality::NEXT_FORWARDED. A message longer than max bytes (less than
+    /// MSG_BYTES) stays queued: BufferTooSmall, with the call finished. One with more than max handles is dropped.
     pub const PERSONALITY_NEXT: u64 = 110;
     /// (System READ, after identity, &mut task::Snapshot): next live task identity, or 0.
     pub const TASK_NEXT: u64 = 101;

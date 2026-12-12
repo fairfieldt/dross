@@ -7,7 +7,8 @@ machine's would from its own; GRUB sets a VBE mode on the card and loads the ker
 
   pentium, 112 MB    what the TM5800 offers and what ours shows (vaio/HARDWARE.md): no SSE, no CMOV
   PIIX IDE           disk.img as the primary master: GRUB and the boot partition, the data volume as partition 2
-  ATI RV100          QEMU's nearest to the Mobility Radeon M6, with its VBE BIOS (800x600 here: no 1280x600)
+  ATI RV100          QEMU's nearest to the Mobility Radeon M6: GRUB's 800x600 (its VBE BIOS has no 1280x600), then
+                     radeond's 1280x600, the panel's
   PS/2               the pc machine's own keyboard and mouse, where the VAIO's keyboard and stick are
   two OHCI           at 00:0f.0 and 00:14.0, where the VAIO's ALi M5237s are, a USB keyboard on one, a mouse on the other
   RTL8139            at 00:0b.0 with no network behind it, as the VAIO's is without its port replicator

@@ -37,7 +37,9 @@ use dross_rt::{
     protocol::{directory, filesystem::{Directory, File, FileError, open_flags::{CREATE, READ, TRUNCATE, WRITE}}, schema},
     sys,
 };
-dross_rt::main!(main);
+// Its main thread reached at most 4.1 KiB of stack on the VAIO, confirming a trial: 64 KiB on 32-bit, where the 1 MiB
+// every process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 64 << 10);
 
 /// The block protocol's client side (user/fsd/README.md, "Block channel").
 struct Channel {
@@ -211,7 +213,16 @@ impl Staging for Folder {
         Ok(piece.len())
     }
     fn write(&mut self, path: &str, text: &str) -> Outcome<()> {
-        let mut file = self.root.open(path, WRITE | CREATE | TRUNCATE, soon()).map_err(|e| format!("{path}: {e:?}"))?;
+        let mut file = match self.root.open(path, WRITE | CREATE | TRUNCATE, soon()) {
+            Ok(file) => file,
+            // A data disk no update has been staged on yet has no .dross-boot: its folders first, then again.
+            Err(_) => {
+                for (at, _) in path.match_indices('/') {
+                    let _ = self.root.create_directory(&path[..at], soon());
+                }
+                self.root.open(path, WRITE | CREATE | TRUNCATE, soon()).map_err(|e| format!("{path}: {e:?}"))?
+            }
+        };
         file.write_all(0, text.as_bytes(), soon()).map_err(|e| format!("{path}: {e:?}"))?;
         file.sync(soon()).map_err(|e| format!("{path}: {e:?}"))
     }

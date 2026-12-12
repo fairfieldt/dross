@@ -101,6 +101,15 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
+ "oscar-scanout",
+]
+
+[[package]]
+name = "oscar-scanout"
+version = "0.1.0"
+dependencies = [
+ "bootinfo",
+ "dross-rt",
 ]
 
 [[package]]

@@ -12,6 +12,7 @@ oscar-desktop = { path = "../core" }
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi" }
 bootinfo = { path = "../../bootinfo" }
+oscar-scanout = { path = "../../user/scanout" }
 
 [[bin]]
 name = "oscar-windowd"
@@ -81,6 +82,12 @@ bench = false
 
 [[bin]]
 name = "oscar-seat-inject"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "oscar-pixel-cost"
 required-features = ["native"]
 test = false
 bench = false

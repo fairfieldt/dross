@@ -15,7 +15,8 @@ ports and line 14, as the VAIO's ALi M5229 is in compatibility mode. Each case b
            image afterwards
   tcg      `disk` under TCG with a Pentium CPU model, which faults on any instruction a Pentium lacks
 
-The same by bus-master DMA (`%dma=udma`, with pcid in the bundle), on QEMU's PIIX3 as the firmware left it:
+The same by bus-master DMA (`%dma=udma`, with pcid in the bundle), on QEMU's PIIX3 as the firmware left it, each
+disk's sector 0 read both ways and matched before anything goes by DMA:
   dma          `disk` with a CD drive as the slave, which stays in programmed I/O
   dma-lba48    `lba48`, in READ and WRITE DMA EXT past sector 2^28
   dma-restart  `restart`
@@ -23,6 +24,11 @@ The same by bus-master DMA (`%dma=udma`, with pcid in the bundle), on QEMU's PII
                seconds: atad resets the channel and goes on in programmed I/O, and once it says so the throttle is
                lifted (through QEMU's monitor) and the run must end as `disk` does
   dma-tcg      `dma` under TCG
+And the VAIO's stages (vaio/ide-dma-*.conf) on the PIIX3:
+  dma-survey   `atapi` with `%dma=survey`: the controller's registers and the engine's read and said, what the
+               setup would do, and nothing by DMA; no physical-DMA grant
+  dma-once     `atapi` with `%dma=once`: the proof's one DMA read, and then programmed I/O
+  dma-reads    `disk` with `%dma=reads %dma-proof=4096`: 2 MiB proven, reads by DMA, writes in programmed I/O
 
 From the Mac (never QEMU here): build, copy to a KVM host, run there and bring the logs to target/atad-logs:
   user/atad/test-qemu.py remote voyage.tdf.sh /storage/scratch/vaio-c1msx-pata [CASE...]
@@ -53,18 +59,25 @@ gsi ata-irq 14 1
 '''
 ATAD = ('service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 '
         '{clients} {writable}%stop-ms=15000 %end-stop=1{dma}\n')
-DMA = ' %dma=udma @resource/dma-physical=resource/dma-physical'
+GRANT = ' @resource/dma-physical=resource/dma-physical'
 # What the stalled DMA case throttles its image to, in bytes a second: one command of 128 KiB takes a minute.
 STALL_BPS = 2048
 
 
 class Case:
-    def __init__(self, name, master=None, slave=None, writable=True, mode='disk', accel='kvm', timeout=120, dma=False,
-                 stall=False):
-        """`master` and `slave`: a disk's size in sectors, 'cdrom', or None for nothing at the position. `dma`: atad
-        asks for DMA; `stall`: the master's image is throttled until atad says DMA has ended."""
+    def __init__(self, name, master=None, slave=None, writable=True, mode='disk', accel='kvm', timeout=120, dma=None,
+                 stall=False, proof=None):
+        """`master` and `slave`: a disk's size in sectors, 'cdrom', or None for nothing at the position. `dma`: atad's
+        `%dma` (udma, reads, once or survey), or None; `proof`: its `%dma-proof`; `stall`: the master's image is
+        throttled until atad says DMA has ended."""
         self.name, self.master, self.slave, self.writable, self.mode = name, master, slave, writable, mode
-        self.accel, self.timeout, self.dma, self.stall = accel, timeout, dma, stall
+        self.accel, self.timeout, self.dma, self.stall, self.proof = accel, timeout, dma, stall, proof
+
+    def dma_words(self):
+        if self.dma is None:
+            return ''
+        words = f' %dma={self.dma}' + (f' %dma-proof={self.proof}' if self.proof else '')
+        return words + ('' if self.dma == 'survey' else GRANT)
 
     def drives(self):
         return [(index, drive) for index, drive in enumerate([self.master, self.slave]) if drive is not None]
@@ -82,7 +95,7 @@ class Case:
         lines += [f'channel disk{index}' for index in self.positions()]
         if self.mode == 'restart':
             lines += ['channel control', 'initctl control']
-        lines.append(ATAD.format(clients=clients, writable='%writable=1 ' if self.writable else '', dma=DMA if self.dma else '').rstrip('\n'))
+        lines.append(ATAD.format(clients=clients, writable='%writable=1 ' if self.writable else '', dma=self.dma_words()).rstrip('\n'))
         for index in self.positions():
             drive = [self.master, self.slave][index]
             if self.mode == 'restart':
@@ -103,11 +116,14 @@ CASES = [
     Case('empty'),
     Case('restart', master=64 * MIB // SECTOR, mode='restart'),
     Case('tcg', master=64 * MIB // SECTOR, accel='tcg', timeout=900),
-    Case('dma', master=64 * MIB // SECTOR, slave='cdrom', dma=True),
-    Case('dma-lba48', master=200 * 1024 * MIB // SECTOR, dma=True),
-    Case('dma-restart', master=64 * MIB // SECTOR, mode='restart', dma=True),
-    Case('dma-stall', master=64 * MIB // SECTOR, dma=True, stall=True, timeout=240),
-    Case('dma-tcg', master=64 * MIB // SECTOR, slave='cdrom', dma=True, accel='tcg', timeout=900),
+    Case('dma', master=64 * MIB // SECTOR, slave='cdrom', dma='udma'),
+    Case('dma-lba48', master=200 * 1024 * MIB // SECTOR, dma='udma'),
+    Case('dma-restart', master=64 * MIB // SECTOR, mode='restart', dma='udma'),
+    Case('dma-stall', master=64 * MIB // SECTOR, dma='udma', stall=True, timeout=240),
+    Case('dma-tcg', master=64 * MIB // SECTOR, slave='cdrom', dma='udma', accel='tcg', timeout=900),
+    Case('dma-survey', master=64 * MIB // SECTOR, slave='cdrom', writable=False, dma='survey'),
+    Case('dma-once', master=64 * MIB // SECTOR, slave='cdrom', writable=False, dma='once'),
+    Case('dma-reads', master=64 * MIB // SECTOR, dma='reads', proof=4096),
 ]
 
 BASE = bytes(at * 31 & 255 for at in range(SECTOR))
@@ -145,7 +161,7 @@ def build(out):
         conf = out / f'{case.name}.conf'
         conf.write_text(case.conf())
         bundle = f'atad-{case.name}'
-        packages = ['pcid'] * case.dma + ['atad', 'atad=ata-check']
+        packages = ['pcid'] * (case.dma is not None) + ['atad', 'atad=ata-check']
         run(DROSS / 'i586/build.sh', 'bundle', bundle, conf, *packages, cwd=DROSS)
         for suffix in ('kernel', 'bundle'):
             shutil.copy(DROSS / f'target/i586/{bundle}.{suffix}', out / f'{bundle}.{suffix}')
@@ -218,10 +234,12 @@ def check_image(case, directory, text, before):
 def check_log(case, text):
     names = ['master', 'slave']
     for index, drive in enumerate([case.master, case.slave]):
-        line = re.search(rf'atad: {names[index]}: (.*)', text)
-        if line is None:
+        # The position's own line, among the DMA setup's and the survey's lines about the same disk.
+        lines = [found for found in re.findall(rf'atad: {names[index]}: (.*)', text)
+                 if not found.startswith(('Ultra DMA', 'words ', '%dma=', 'the proof', 'controller timing', 'sector '))]
+        if not lines:
             return f'atad did not say what the {names[index]} is'
-        found = line.group(1)
+        found = lines[0]
         if isinstance(drive, int) and not (found.startswith('QEMU HARDDISK') and f': {drive} sectors of 512 bytes' in found):
             return f'the {names[index]} is "{found}", not a disk of {drive} sectors'
         if drive == 'cdrom' and not found.startswith('ATAPI device QEMU DVD-ROM: not a disk, not served'):
@@ -252,13 +270,28 @@ def check_dma(case, text, stops):
     """None if DMA went as the case has it: never asked for, or set up on the PIIX3 with the master in Ultra DMA 5,
     the last run's data moved by DMA and its memory given back, and DMA ended only where the case stalls it."""
     by_dma, after = int(stops[-1][6]), stops[-1][7]
-    if not case.dma:
+    if case.dma in (None, 'survey'):
         if 'DMA on' in text or by_dma != 0 or after:
             return 'DMA where none was asked for'
+        if case.dma == 'survey':
+            return check_survey(case, text)
         return None
     if not re.search(r'atad: DMA on 00:01\.1 \(8086:7010 revision 0x[0-9a-f]{2}\), bus-master ports 0x[0-9a-f]+: the '
                      r'controller\'s timing as the firmware left it', text):
         return 'atad did not set DMA up on the PIIX3'
+    proof = case.proof or 1
+    sectors = '1 sector' if proof == 1 else f'{proof} sectors'
+    if not re.search(rf'atad: master: Ultra DMA 5 proven: {sectors} by DMA match programmed I/O byte for byte; DMA \d+ us '
+                     r'\(\d+ kB/s\), programmed I/O \d+ us \(\d+ kB/s\)', text):
+        return f'no proof of DMA over {sectors}'
+    if case.dma == 'once':
+        if not re.search(r'atad: DMA ends for this run after its proof, as asked \(%dma=once\): programmed I/O from now on', text):
+            return 'DMA did not end after its proof'
+        if re.search(r'atad: master: .*, Ultra DMA', text) or by_dma != 1:
+            return f'the master is driven by DMA after the proof ({by_dma} commands by DMA)'
+        if after != '; bus mastering off, DMA memory given back':
+            return f'the run ended with "{after}"'
+        return None
     if not re.search(r'atad: master: .*, Ultra DMA 5$', text, re.MULTILINE):
         return 'the master is not driven in Ultra DMA 5'
     if case.slave is not None and re.search(r'atad: slave: .*Ultra DMA', text):
@@ -273,6 +306,24 @@ def check_dma(case, text, stops):
             return 'no DMA command stalled and handed the run to programmed I/O'
     elif ended:
         return 'DMA ended where nothing stalled it'
+    return None
+
+
+def check_survey(case, text):
+    """None if `%dma=survey` said what the PIIX3 and its engine hold and what the setup would do with the master."""
+    wanted = [
+        r'atad: DMA survey, read and not written: 00:01\.1 \(8086:7010 revision 0x[0-9a-f]{2}, interface 0x[0-9a-f]{2}\)',
+        r'atad: command 0x[0-9a-f]{4} \(I/O on, bus mastering (on|off)\), status 0x[0-9a-f]{4}, latency \d+, BAR4 0x[0-9a-f]{8}',
+        r'atad: 0x40:( [0-9a-f]{2}){16}',
+        r'atad: 0x50:( [0-9a-f]{2}){16}',
+        r'atad: bus master at 0x[0-9a-f]+: primary command 0x00 status 0x[0-9a-f]{2} table 0x[0-9a-f]{8}; secondary',
+        r'atad: %dma=udma would keep the controller\'s timing as the firmware left it',
+        r'atad: master: words 49 0x[0-9a-f]{4} 53 0x[0-9a-f]{4} 63 0x[0-9a-f]{4} 88 0x[0-9a-f]{4} 93 0x[0-9a-f]{4}: the disk sees',
+        r'atad: master: %dma=udma would drive it in Ultra DMA 5, as it is set',
+    ]
+    for pattern in wanted:
+        if not re.search(pattern, text):
+            return f'the survey has no line like {pattern}'
     return None
 
 

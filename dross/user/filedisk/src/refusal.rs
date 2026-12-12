@@ -42,10 +42,15 @@ pub enum Refusal {
     NotAFile,
     /// The file's size is not a whole number of 4 KiB blocks, or nothing.
     NotWholeBlocks { size: u64 },
+    /// A read-only view copied whole (a `copyN`) that is empty or larger than filedisk copies.
+    CopySize { size: u64, limit: u64 },
     /// The file's clusters reach outside its partition or volume: where.
     OutsidePartition(&'static str),
     /// The file's clusters overlap each other or the filesystem's own: what.
     Overlap(&'static str),
+    /// The file shares clusters with another file this run serves as a `diskN` (its path): the later one in the line
+    /// isn't served. A read-only view (`viewN`, `copyN`) is never refused for this.
+    Shared(String),
     /// NTFS: a version filedisk has not been tested on.
     NtfsVersion { major: u8, minor: u8 },
     /// NTFS: the volume is marked dirty, or chkdsk did not finish (`$Volume` flags).
@@ -115,8 +120,10 @@ impl Refusal {
             NotADirectory => "a name in the path before the last is a file, not a folder".into(),
             NotAFile => "the path names a folder".into(),
             NotWholeBlocks { size } => alloc::format!("the file is {size} bytes, not a whole number of 4 KiB blocks"),
+            CopySize { size, limit } => alloc::format!("the file to copy is {size} bytes: filedisk copies from 1 to {limit}"),
             OutsidePartition(what) => alloc::format!("{what} reaches outside its partition"),
             Overlap(what) => alloc::format!("the file's clusters overlap {what}"),
+            Shared(path) => alloc::format!("the file's clusters are also {path}'s, which this filedisk serves too"),
             NtfsVersion { major, minor } => alloc::format!("the volume is NTFS {major}.{minor}; filedisk is tested on NTFS 3.1 only"),
             VolumeDirty { flags } => alloc::format!("Windows has marked the volume for checking ($Volume flags {flags:#06x})"),
             LogNotClean => "Windows did not shut down cleanly: its NTFS journal ($LogFile) holds unfinished changes".into(),
@@ -147,6 +154,7 @@ impl Refusal {
             BadPath(_) => "Give %file as the path from the partition's root, ASCII, such as %file=/dross/data.img",
             Read { .. } | NoDisk(_) => "See the disk driver's log; filedisk tries again when it is restarted",
             Moved => "Nothing more is read or written; restart filedisk (initctl restart) to find the file again",
+            Shared(_) => "Give each %file of filedisk's line a different image (two names of one file, or a hard link, share its clusters), or make the later one a read-only view (`viewN` for its `diskN`)",
             BlockSize(_) | NoTable | Gpt | BadTable(_) => "Dross serves files only from an MBR disk of 512-byte sectors, and changes no partition table",
             NoPartition { .. } => "Drop %partition, or give the number of the NTFS or FAT32 partition that holds the image",
             NotFound => "From Windows, put the image at the path %file names (such as C:\\dross\\data.img), or correct %file",
@@ -158,6 +166,7 @@ impl Refusal {
             AmbiguousName => "Rename one of the two (they can only have been made outside Windows), so that one name is left",
             NotADirectory | NotAFile => "Correct %file: it must name the image file, through folders",
             NotWholeBlocks { .. } => "Make the image a whole number of 4 KiB blocks, as mke2fs does with 4 KiB blocks, and copy it again",
+            CopySize { .. } => "Correct the copied file's %file: a copy is a small file a driver needs (such as its microcode), not an image",
             LogNotClean | FatDirty => "Start Windows, let it finish starting, then shut it down from the Start menu (Turn Off Computer, Turn Off)",
             LogCached | Hibernated => "Start Windows (it resumes), then shut it down from the Start menu (Turn Off Computer, Turn Off), not Hibernate or Stand By",
             Compressed => "In Windows, Properties of the file, Advanced: clear \"Compress contents to save disk space\" (or run `compact /u` on it)",

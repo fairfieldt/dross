@@ -162,11 +162,11 @@ class Catalog(unittest.TestCase):
 
     def test_phone_keeps_the_browser_on_its_disk(self):
         phone = app_catalog.platform('phone')
-        # The browser and the helper only it uses, Python and its terminal, the large network apps and Six, and with
-        # the Linux root on the disk every Linux program; its image lists the apps but carries none of them.
+        # The browser and the helper only it uses, Python and its terminal, the large network apps and Six, Photobooth,
+        # and with the Linux root on the disk every Linux program; its image lists the apps but carries none of them.
         self.assertEqual(phone.disk_programs, {'oscar-browser-window', 'oscar-native-supervisor', 'oscar-python',
                                                'oscar-terminal', 'oscar-term', 'oscar-doom', 'six-run',
-                                               'oscar-webb3', 'oscar-lichess', 'oscar-rag', 'oscar-six',
+                                               'oscar-webb3', 'oscar-lichess', 'oscar-rag', 'oscar-six', 'oscar-photobooth',
                                                *app_catalog.LADYBIRD_PROGRAMS})
         self.assertTrue(phone.linux_on_disk)
         self.assertNotIn('oscar-six', app_catalog.image_apps('phone')[1])
@@ -343,6 +343,22 @@ class Data(unittest.TestCase):
         catalog = copy.deepcopy(app_catalog.load())
         catalog['apps']['quake']['data'] = {'folder': 'quake', 'from': 'quake-data', 'into': '../x'}
         self.assertTrue(any('data is' in p for p in app_catalog.validate(catalog)))
+        for bad in [{'folder': 'Quake', 'from': 'quake-data'}, {'folder': 'Quake', 'into': 'id1'}, {'folder': 'my quake'}, {}]:
+            catalog['apps']['quake']['data'] = bad
+            self.assertTrue(any('data is' in p for p in app_catalog.validate(catalog)), bad)
+
+    def test_a_folder_alone_is_made_with_nothing_in_it(self):
+        # Photobooth's: the launcher makes the folder, and no builder puts anything in it.
+        self.assertEqual(app_catalog.load()['apps']['photobooth']['data'], {'folder': 'Photobooth'})
+        line = app_catalog.apps_conf('vaio').decode()
+        self.assertIn('photobooth oscar-photobooth native 576x420 camera,folder:Photobooth,resources Photobooth\n', line)
+        self.assertFalse(any(path.startswith('Photobooth') for path in app_catalog.tree_data('hallow')))
+        catalog = copy.deepcopy(app_catalog.load())
+        catalog['apps']['doom']['data']['from'] = 'desktop/tools/app_catalog.py'
+        with tempfile.TemporaryDirectory() as directory:
+            written = app_catalog.install_data('x86-vm', Path(directory), {}, catalog)
+            self.assertIn('Doom/freedoom1.wad', written)
+            self.assertFalse(any(path.startswith('Photobooth') for path in written))
 
 
 def granting():

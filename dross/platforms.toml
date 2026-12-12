@@ -177,18 +177,22 @@ controller_inputs = ["deck-boot-target"]
 install = "deck-sd"       # stability/deck_install.py: the card's EFI image, from SteamOS, inside the controller's lease
 run = "deck-sd"           # stability/deck_boot_target.py: lease, one boot of the card, READY, held until stop
 
-# The Sony VAIO PCG-C1MSX (vaio): 32-bit x86 with a Pentium's instructions and 112 MB, beside its Windows XP, which
-# stays as it is, reached over the direct cable from the controller (vaio/xp.py, XP's telnet). `install` puts the
-# kernel, the bundle and GRUB's loader on C: and GRUB in XP's boot menu; `run` sets up one run of Dross there and
-# restarts XP, answers the cable's DHCP and waits for Dross on SSH; `stop` sends a shell's reboot and waits for XP.
-# Every restart on the machine switches it off and lets the clock's alarm switch it on (restart=cycle): a warm one
-# after USB stops in the BIOS at "0211: Keyboard error". No gpuq lease and nobody at the machine.
+# The Sony VAIO PCG-C1MSX (vaio): 32-bit x86 with a Pentium's instructions and 112 MB. Dross is its resident system on
+# the second partition, D: (set up once from XP: vaio/xp.py resident, HARDWARE.md), reached over the direct cable at
+# 192.168.77.2 by SSH; XP stays on C:, one choice away in the boot menus, and is needed only for that setup and kits.
+# `install` sends the build's boot.bin to the running Dross, and boot-update installs it as a trial in D:'s boot
+# slots; `run` restarts into it and is ready once it has booted OK and been confirmed (a trial that never boots OK is
+# restarted by the chipset's watchdog into the previous image, which `run` reports with the trial's log); `stop`
+# restarts into the installed build. Every restart switches the machine off and lets the clock's alarm switch it on
+# (restart=cycle): a warm one after USB stops in the BIOS at "0211: Keyboard error". No gpuq lease and nobody at the
+# machine. "vaio-xp" is the older way, through XP's telnet for every install and run (C:\dross), kept for a machine
+# not yet set up.
 [targets.vaio]
 tree = "vaio"           # one i586 tree for the VAIO and vaio-vm
-description = "Sony VAIO PCG-C1MSX (vaio): the desktop graph on a Crusoe TM5800 with 112 MB, from XP's boot menu over the direct cable"
+description = "Sony VAIO PCG-C1MSX (vaio): the desktop graph on a Crusoe TM5800 with 112 MB, resident on D:, over the direct cable"
 image = "vaio"
-install = "vaio-xp"       # vaio/xp.py install: C:\dross and GRUB's loader through XP; needs g2ldr and g2ldr.mbr in the build
-run = "vaio-xp"           # vaio/xp.py start, vaio/cable_dhcp.py, then SSH; stop: a shell's reboot, then XP
+install = "vaio-dross"    # boot.bin over SSH into D:'s boot slots as a trial (desktop/tools/ship_boot.py, boot-update)
+run = "vaio-dross"        # a shell's reboot into it; ready once boot-update has confirmed it; stop: reboot, the installed build
 ssh_key = "unix/target/i586/test-client"   # unix/build.py's test client: the image's root authorized_keys
 
 # The virtual machines. run = "vm": tools/vm_session.py boots the build under QEMU on vm.host and leaves it running,

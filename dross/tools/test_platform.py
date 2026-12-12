@@ -19,8 +19,8 @@ spec = importlib.util.spec_from_file_location('platform_tool', HERE/'platform.py
 platform = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(platform)
 
-INSTALL = {'none', 'hallow-drossboot', 'disk-tools', 'indite-grub', 'deck-sd', 'vaio-xp'}
-RUN = {'five-desktop', 'hallow-ram', 'indite-installed', 'deck-sd', 'vm', 'vaio-xp'}
+INSTALL = {'none', 'hallow-drossboot', 'disk-tools', 'indite-grub', 'deck-sd', 'vaio-xp', 'vaio-dross'}
+RUN = {'five-desktop', 'hallow-ram', 'indite-installed', 'deck-sd', 'vm', 'vaio-xp', 'vaio-dross'}
 
 
 class Config(unittest.TestCase):
@@ -72,7 +72,7 @@ class Config(unittest.TestCase):
     def test_every_run_method_reports_ready(self):
         # A VM's session reports on its host, through tools/vm_session.py, not through files here; nothing reports
         # from the VAIO yet (no link back until its network lane), so its run and stop say what to do there.
-        self.assertEqual(set(platform.SESSION_FILES), RUN - {'vm', 'vaio-xp'})
+        self.assertEqual(set(platform.SESSION_FILES), RUN - {'vm', 'vaio-xp', 'vaio-dross'})
 
     def test_x86_targets_take_every_input_from_the_store(self):
         # The firmware, keys, Quake, the pi runtime and the Deck's boot target are pinned inputs: no builder paths.
@@ -421,14 +421,17 @@ Ethernet adapter Local Area Connection 5:\r
 
 
 class Vaio(unittest.TestCase):
-    """The VAIO beside XP: install and run through vaio/xp.py over the cable, nobody at its keyboard."""
+    """The VAIO beside XP (install and run "vaio-xp"): through vaio/xp.py over the cable, nobody at its keyboard."""
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.state = Path(self.dir.name)
         self.patch = mock.patch.object(platform, 'STATE', self.state)
         self.patch.start()
+        self.method = mock.patch.dict(platform.TARGETS['vaio'], {'install': 'vaio-xp', 'run': 'vaio-xp'})
+        self.method.start()
 
     def tearDown(self):
+        self.method.stop()
         self.patch.stop()
         self.dir.cleanup()
 
@@ -506,9 +509,12 @@ class Vaio(unittest.TestCase):
                 mock.patch.object(platform, 'vaio_answers', side_effect=[False, True]), \
                 mock.patch.object(platform, 'xp_answers', return_value=False), \
                 mock.patch.object(platform.time, 'monotonic', return_value=200.0), \
+                mock.patch.object(xp, 'size', return_value=1) as size, \
                 mock.patch.object(type(xp.RESTART_DRIVER_BUILT), 'is_file', return_value=True):
             connect.return_value.run.return_value = (IPCONFIG, 0)
             platform.run_target('vaio', 60)
+        # C:'s kernel and bundle checked against the build's before GRUB is asked for the run.
+        self.assertEqual([c.args[1] for c in size.call_args_list], [xp.FILES['kernel'], xp.FILES['bundle']])
         # DHCP for the cable's adapter alone, its MAC from XP's ipconfig.
         self.assertEqual(serving.call_args.kwargs['clients'], {'f8:e4:3b:ea:49:bb'})
         # The build's own key, from beside its image; the kernel and bundle `install` put there; no watchdog.
@@ -535,10 +541,28 @@ class Vaio(unittest.TestCase):
                 mock.patch.object(platform.subprocess, 'check_output', return_value=b'KEY'), \
                 mock.patch.object(platform, 'vaio_answers', return_value=False), \
                 mock.patch.object(platform, 'xp_answers', return_value=True), \
+                mock.patch.object(xp, 'size', return_value=1), \
                 mock.patch.object(type(xp.RESTART_DRIVER_BUILT), 'is_file', return_value=True), \
                 self.assertRaises(SystemExit) as raised:
             platform.run_target('vaio', 60)
         self.assertIn('XP answers on the cable again', str(raised.exception))
+        self.assertIsNone(platform.active_session('vaio'))
+
+    def test_run_refuses_when_c_holds_another_kernel(self):
+        # A kit put by an older xp.py `boot` over the installed desktop: GRUB's run would start the kit.
+        self.built(VAIO_ARTIFACTS)
+        platform.save(self.state/'vaio/installed.json', {'source': SHA})
+        xp, _ = self.vaio_modules()
+        with mock.patch.object(platform, 'say'), \
+                mock.patch.object(xp, 'connect', return_value=mock.Mock(run=mock.Mock(return_value=(IPCONFIG, 0)))), \
+                mock.patch.object(xp, 'start') as start, \
+                mock.patch.object(platform.subprocess, 'check_output', return_value=b'KEY'), \
+                mock.patch.object(xp, 'size', side_effect=[1, 5_000_000]), \
+                mock.patch.object(type(xp.RESTART_DRIVER_BUILT), 'is_file', return_value=True), \
+                self.assertRaises(SystemExit) as raised:
+            platform.run_target('vaio', 60)
+        self.assertIn('C:\\dross\\bundle has 5000000 bytes', str(raised.exception))
+        start.assert_not_called()
         self.assertIsNone(platform.active_session('vaio'))
 
     def test_a_refused_telnet_is_not_xp_back_from_the_run(self):
@@ -602,6 +626,235 @@ class Vaio(unittest.TestCase):
         self.assertIn('XP is not back', str(raised.exception))
         self.assertIsNone(platform.active_session('vaio'))
         self.assertFalse(json.loads((out/'result.json').read_text())['xp_answered'])
+
+
+VAIO_DROSS = {name: {'bytes': 1 << 20, 'sha256': str(n)*64} for n, name in enumerate(platform.VAIO_DROSS_FILES)}
+BOOT = VAIO_DROSS['boot.bin']['sha256']
+OLD = 'a'*64
+
+
+def slots(slot='boot', boot=OLD, previous=None, trial=None, rollback=False):
+    """boot-update's report, as boot_slots::update::report writes it."""
+    image = lambda sha: f'{1 << 20} {sha}' if sha else 'none'
+    return (f'slot {slot}\nboot {image(boot)}\nprevious {image(previous)}\ntrial {trial or "none"}\n'
+            f'rollback {"yes" if rollback else "no"}\n')
+
+
+def state(uptime, report, result=''):
+    return {'uptime': uptime, 'slots': platform.parse_slots(report) if report else None, 'result': result}
+
+
+class VaioDross(unittest.TestCase):
+    """The VAIO with Dross resident on D: (install and run "vaio-dross"): boot slots over SSH, XP out of the loop."""
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.state = Path(self.dir.name)
+        self.patch = mock.patch.object(platform, 'STATE', self.state)
+        self.patch.start()
+        platform.save(self.state/'vaio/build.json', {'source': SHA, 'directory': 'voyage.tdf.sh:/b/x',
+                                                     'image': {'artifacts': VAIO_DROSS}})
+        sys.path.insert(0, str(platform.DROSS/'desktop/tools'))
+        import ship_boot
+        self.ship_boot = ship_boot
+
+    def tearDown(self):
+        self.patch.stop()
+        self.dir.cleanup()
+
+    def test_slots_report_reads_as_boot_update_writes_it(self):
+        report = platform.parse_slots(slots('trial', BOOT, OLD, f'{BOOT}-7'))
+        self.assertEqual(report, {'slot': 'trial', 'boot': (1 << 20, BOOT), 'previous': (1 << 20, OLD),
+                                  'trial': f'{BOOT}-7', 'rollback': False})
+        self.assertEqual(platform.next_image(report), BOOT)
+        self.assertEqual(platform.next_image(platform.parse_slots(slots(boot=BOOT, previous=OLD, rollback=True))), OLD)
+        with self.assertRaises(ValueError):
+            platform.parse_slots('slot boot\n')
+
+    def test_the_vaio_build_exports_what_install_takes(self):
+        # 2026-12-12, on the machine: xtask copied only g2ldr and g2ldr.mbr out of build-graph.py's directory, so the
+        # build had no boot.bin and `install` nothing to send. Every file either install method fetches must be one of
+        # the image's artifacts as xtask's vaio() exports them for the machine (not vaio-vm).
+        import re
+        source = (platform.DROSS/'xtask/src/main.rs').read_text()
+        body = source[source.index('fn vaio(b: &mut Build'):]
+        body = body[:body.index('\n}\n')]
+        machine = re.search(r'if platform == "vaio-vm" \{ &\[[^\]]*\] \} else \{ &\[([^\]]*)\] \}', body)
+        common = re.search(r'for name in \[([^\]]*)\]\.iter\(\)\.chain\(disk\)', body)
+        self.assertTrue(machine and common, "xtask's vaio() no longer reads as this test expects: update the test")
+        exported = set(re.findall(r'"([^"]+)"', common.group(1) + machine.group(1)))
+        for method, files in (('vaio-dross', platform.VAIO_DROSS_FILES),
+                              ('vaio-xp', (*platform.VAIO_FILES, platform.VAIO_DATA))):
+            self.assertLessEqual(set(files), exported, f'{method} takes files the vaio build does not export')
+        # And the record install checks against: the build's artifacts by name, from those exported paths.
+        self.assertIn('artifacts.push(dest)', body)
+
+    def test_the_report_format_is_boot_updates(self):
+        source = (platform.DROSS/'user/boot-slots/src/update.rs').read_text()
+        self.assertIn('"slot {}\\nboot {}\\nprevious {}\\ntrial {}\\nrollback {}\\n"', source)
+
+    def install(self, states, **patches):
+        digests = iter(v['sha256'] for v in VAIO_DROSS.values())
+        with mock.patch.object(platform, 'run') as command, mock.patch.object(platform, 'say'), \
+                mock.patch('pinned.file_sha256', side_effect=lambda path: next(digests)), \
+                mock.patch.object(platform.subprocess, 'check_output', return_value=b'KEY'), \
+                mock.patch.object(platform, 'vaio_state', side_effect=states), \
+                mock.patch.object(self.ship_boot, 'ship_boot', return_value=f'installed {BOOT} trial: Status {{}}') \
+                as ship, mock.patch.object(platform, 'vaio_port', side_effect=patches.get('ports', ['silent']*3)):
+            platform.install('vaio')
+        return command, ship
+
+    def test_install_sends_boot_bin_as_a_trial_over_ssh(self):
+        command, ship = self.install([state(100, slots()), state(130, slots('boot', BOOT, OLD, f'{BOOT}-2'))])
+        self.assertEqual([c.args[0][0] for c in command.call_args_list], ['scp']*3)
+        args, kwargs = ship.call_args
+        self.assertEqual((args[0], args[1], Path(args[2]).name), ('root@192.168.77.2', 'vaio', 'boot.bin'))
+        self.assertTrue(kwargs['trial'] and kwargs['stream'] and not kwargs['restart_after'])
+        # The build's key, kept beside the earlier ones: the running image may be an older build's.
+        key = kwargs['key'][0]
+        self.assertEqual((key.read_bytes(), key.stat().st_mode & 0o777, key.parent), (b'KEY', 0o600, self.state/'vaio/keys'))
+        installed = json.loads((self.state/'vaio/installed.json').read_text())
+        self.assertEqual((installed['source'], installed['method'], installed['boot_sha256'], installed['trial']),
+                         (SHA, 'vaio-dross', BOOT, f'{BOOT}-2'))
+
+    def test_install_dry_run_checks_the_files_and_touches_nothing_on_the_vaio(self):
+        said = []
+        digests = iter(v['sha256'] for v in VAIO_DROSS.values())
+        with mock.patch.object(platform, 'run') as command, mock.patch.object(platform, 'say', said.append), \
+                mock.patch('pinned.file_sha256', side_effect=lambda path: next(digests)), \
+                mock.patch.object(platform.subprocess, 'check_output', return_value=b'KEY'), \
+                mock.patch.object(platform, 'vaio_state') as reads, \
+                mock.patch.object(self.ship_boot, 'ship_boot') as ship:
+            platform.main(['install', 'vaio', '--dry-run'])
+        self.assertEqual([c.args[0][0] for c in command.call_args_list], ['scp']*3)
+        reads.assert_not_called()
+        ship.assert_not_called()
+        self.assertTrue(any('would read the slots' in line for line in said))
+        self.assertFalse((self.state/'vaio/installed.json').exists())
+
+    def test_install_with_only_xp_answering_says_how_to_set_d_up(self):
+        with self.assertRaises(SystemExit) as raised:
+            self.install([None], ports=['refused', 'open'])
+        self.assertIn('python3 vaio/xp.py resident', str(raised.exception))
+        self.assertIn('python3 vaio/xp.py restart', str(raised.exception))
+        self.assertFalse((self.state/'vaio/installed.json').exists())
+
+    def test_install_refuses_during_an_unconfirmed_trial(self):
+        with self.assertRaises(SystemExit) as raised:
+            self.install([state(100, slots('trial', OLD, 'b'*64, f'{OLD}-1'), 'trial not confirmed: ...')])
+        self.assertIn('trial boot-update has not confirmed', str(raised.exception))
+
+    def test_install_refuses_a_start_not_from_the_slots(self):
+        # A kit (vaio/xp.py boot) runs from C:\\dross\\kit.kernel: boot-update writes no report there.
+        with self.assertRaises(SystemExit) as raised:
+            self.install([state(100, None)])
+        self.assertIn('not running from D:', str(raised.exception))
+
+    def installed(self, trial=f'{BOOT}-2'):
+        platform.save(self.state/'vaio/installed.json', {'source': SHA, 'method': 'vaio-dross', 'boot_sha256': BOOT,
+                                                         'trial': trial})
+
+    def run_vaio(self, states, commands=None):
+        clock = iter(range(0, 100000, 7))
+        with mock.patch.object(platform, 'say'), mock.patch.object(platform.time, 'sleep'), \
+                mock.patch.object(platform.time, 'monotonic', side_effect=lambda: next(clock)), \
+                mock.patch.object(platform, 'vaio_state', side_effect=states), \
+                mock.patch.object(platform, 'dross_command', return_value=(0, 'log\n')) as command, \
+                mock.patch.object(platform, 'vaio_port', return_value='silent'), \
+                mock.patch.object(platform.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='', stderr='')) \
+                as ssh:
+            platform.run_target('vaio', 60)
+        return ssh, command
+
+    def test_run_is_ready_once_the_trial_is_confirmed(self):
+        self.installed()
+        before = state(500, slots('boot', BOOT, OLD, f'{BOOT}-2'))
+        confirmed = state(80, slots('trial', BOOT, OLD), f'confirmed: ... (sha256 {BOOT})')
+        ssh, _ = self.run_vaio([before, None, confirmed])
+        self.assertEqual(ssh.call_args.args[0][-1], 'reboot')
+        session = platform.active_session('vaio')
+        self.assertEqual((session['run'], session['boot_sha256']), ('vaio-dross', BOOT))
+        self.assertIn('ready_seconds', session)
+
+    def test_run_refuses_when_the_next_start_is_not_the_installed_build(self):
+        # Something else was installed since (another controller, or by hand): the slots name another image.
+        self.installed()
+        with self.assertRaises(SystemExit) as raised:
+            self.run_vaio([state(500, slots('boot', 'c'*64, BOOT, 'c'*64+'-3'))])
+        self.assertIn('not the installed', str(raised.exception))
+        self.assertIsNone(platform.active_session('vaio'))
+
+    def test_run_of_a_trial_that_never_boots_ok_reports_the_previous_image_and_logs(self):
+        self.installed()
+        before = state(500, slots('boot', BOOT, OLD, f'{BOOT}-2'))
+        unconfirmed = state(160, slots('trial', BOOT, OLD, f'{BOOT}-2'), 'trial not confirmed: init never reported booted OK')
+        reverted = state(90, slots('previous', OLD, None), 'trial failed: stage 1 went back to the previous image')
+        with self.assertRaises(SystemExit) as raised:
+            _, command = self.run_vaio([before, unconfirmed, reverted])
+        self.assertIn('did not boot OK', str(raised.exception))
+        self.assertIn('previous image', str(raised.exception))
+        self.assertIsNone(platform.active_session('vaio'))
+        out = next((self.state/'vaio/sessions').iterdir())
+        self.assertEqual((out/'kernel.1.log').read_text(), 'log\n')
+        self.assertEqual(json.loads((out/'result.json').read_text())['error'], 'trial failed')
+
+    def test_to_xp_marks_the_slots_then_restarts_and_waits_for_xp(self):
+        commands = []
+
+        def command(name, line, timeout=60):
+            commands.append(line)
+            return (0, 'other once: the next start is the other system\'s (request 3)\n' if line.startswith('cat') else '')
+        with mock.patch.object(platform, 'say'), mock.patch.object(platform.time, 'sleep'), \
+                mock.patch.object(platform, 'vaio_state', return_value=state(100, slots())), \
+                mock.patch.object(platform, 'dross_command', side_effect=command), \
+                mock.patch.object(platform, 'xp_telnet_answers', side_effect=[False, True]), \
+                mock.patch.object(platform.subprocess, 'run') as ssh:
+            platform.vaio_to_xp('vaio')
+        self.assertIn('echo xp > /disk/.dross-boot/update/other-once', commands[0])
+        self.assertTrue(commands[0].endswith('initctl restart boot-update'))
+        self.assertEqual(ssh.call_args.args[0][-1], 'reboot')
+
+    def test_to_xp_refuses_during_an_unconfirmed_trial(self):
+        with mock.patch.object(platform, 'vaio_state', return_value=state(100, slots('trial', BOOT, OLD, f'{BOOT}-2'))), \
+                mock.patch.object(platform, 'dross_command') as command, self.assertRaises(SystemExit):
+            platform.vaio_to_xp('vaio')
+        command.assert_not_called()
+
+    def test_stop_restarts_into_the_installed_build(self):
+        self.installed()
+        out = self.state/'vaio/sessions/s'
+        out.mkdir(parents=True)
+        platform.save(self.state/'vaio/session.json', {'out': str(out), 'source': SHA, 'run': 'vaio-dross',
+                                                       'started_utc': 'now', 'boot_sha256': BOOT})
+        clock = iter(range(0, 100000, 7))
+        with mock.patch.object(platform, 'say'), mock.patch.object(platform.time, 'sleep'), \
+                mock.patch.object(platform.time, 'monotonic', side_effect=lambda: next(clock)), \
+                mock.patch.object(platform, 'vaio_state', side_effect=[state(900, slots('trial', BOOT, OLD)),
+                                                                       state(70, slots('boot', BOOT, OLD))]), \
+                mock.patch.object(platform, 'dross_command', return_value=(0, '')), \
+                mock.patch.object(platform.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='', stderr='')):
+            platform.stop('vaio')
+        result = json.loads((out/'result.json').read_text())
+        self.assertEqual((result['error'], result['slots']['slot']), (None, 'boot'))
+        self.assertIsNone(platform.active_session('vaio'))
+
+
+    def test_a_new_start_is_seen_after_a_young_session_without_ssh_gone(self):
+        # QEMU, 2026-12-12: stop 30 s into a trial's session; the reboot's SSH session hung until the machine was back,
+        # so SSH was never seen gone, and the new start's uptime (40 s, then 45) was above the old one's at the reboot.
+        out = self.state/'out'
+        out.mkdir()
+        clock = iter(range(0, 100000, 25))
+        # Read 50 s after the reboot was sent: the old session still (80 s up); 75 s after: the new start, 40 s up.
+        reads = [state(80, slots('trial', BOOT, OLD)), state(40, slots('boot', BOOT, OLD))]
+        with mock.patch.object(platform, 'say'), mock.patch.object(platform.time, 'sleep'), \
+                mock.patch.object(platform.time, 'monotonic', side_effect=lambda: next(clock)), \
+                mock.patch.object(platform, 'vaio_state', side_effect=reads), \
+                mock.patch.object(platform, 'dross_command', return_value=(0, '')), \
+                mock.patch.object(platform.subprocess, 'run', side_effect=platform.subprocess.TimeoutExpired('ssh', 30)):
+            found, seconds = platform.vaio_restart('vaio', out, state(30, slots('trial', BOOT, OLD)))
+        self.assertEqual((found['uptime'], found['slots']['slot']), (40, 'boot'))
+        self.assertGreater(seconds, 75)
+        self.assertIn('no end in 30 s', (out/'end-request.log').read_text())
 
 
 class HallowSession(unittest.TestCase):

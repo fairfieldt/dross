@@ -9,6 +9,11 @@
 //! `bluetooth`, for whoever brings Bluetooth up (the USB driver, whose bus the radio is on once it has power):
 //! - `BTQ1` and 4 zero bytes: whether its power is on; `BTS1` and a u32, 1 on or 0 off: switch it.
 //! - Reply `BTV1`, an i32 status as above, and the u32 state in force (1 on, 0 off).
+//!
+//! `camera`, for the camera's driver (mb86393), which waits between commands itself:
+//! - `CMQ1`, then the SPIC command, its argument, a value and a zero byte: one of `spic::camera`'s (power, power
+//!   state, a module register read or written).
+//! - Reply `CMV1`, an i32 status as above, and the u32 answer byte.
 
 pub const REQUEST: usize = 8;
 pub const REPLY: usize = 12;
@@ -54,6 +59,23 @@ pub fn bluetooth_reply(status: i32, on: bool) -> [u8; REPLY] {
     reply(b"BTV1", status, on as u32)
 }
 
+/// A camera command: the SPIC command, its argument and value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CameraCall {
+    pub command: u8,
+    pub argument: u8,
+    pub value: u8,
+}
+pub fn camera_request(bytes: &[u8], handles: usize) -> Option<CameraCall> {
+    if handles != 0 || bytes.len() != REQUEST || &bytes[..4] != b"CMQ1" || bytes[7] != 0 {
+        return None;
+    }
+    Some(CameraCall { command: bytes[4], argument: bytes[5], value: bytes[6] })
+}
+pub fn camera_reply(status: i32, answer: u8) -> [u8; REPLY] {
+    reply(b"CMV1", status, answer as u32)
+}
+
 /// The panel's backlight on the VAIO C1 series is the EC's register 0x96, 0 to 255 (Linux's sonypi gets and sets
 /// it there). Percent 1 is the lowest value that is not 0, 100 is 255.
 pub fn backlight(percent: u32) -> u8 {
@@ -81,6 +103,14 @@ mod tests {
         assert_eq!(bluetooth_request(b"DBQ1\0\0\0\0", 0), None);
         assert_eq!(&bluetooth_reply(DONE, true), b"BTV1\0\0\0\0\x01\0\0\0");
         assert_eq!(&brightness_reply(EIO, 7)[..8], b"DBV1\xfb\xff\xff\xff");
+    }
+    #[test]
+    fn camera_requests_carry_three_bytes() {
+        assert_eq!(camera_request(b"CMQ1\x90\x10\x5a\0", 0), Some(CameraCall { command: 0x90, argument: 0x10, value: 0x5a }));
+        assert_eq!(camera_request(b"CMQ1\x90\x10\x5a\x01", 0), None);
+        assert_eq!(camera_request(b"CMQ1\x91\x01\0\0", 1), None);
+        assert_eq!(camera_request(b"BTQ1\0\0\0\0", 0), None);
+        assert_eq!(&camera_reply(DONE, 0x02), b"CMV1\0\0\0\0\x02\0\0\0");
     }
     #[test]
     fn percent_and_backlight_go_both_ways() {

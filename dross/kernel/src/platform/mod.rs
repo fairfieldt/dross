@@ -75,6 +75,9 @@ pub fn device_translation_invalidate(scope: u64) -> Result<(), dross_abi::Error>
 pub fn cpu_idle_enter() -> Option<u64> {
     #[cfg(target_arch = "aarch64")]
     return crate::board::cpufreq::idle_enter();
+    // LongRun's residency since the last halt.
+    #[cfg(target_arch = "x86")]
+    crate::board::cpufreq::look();
     #[cfg(not(target_arch = "aarch64"))]
     None
 }
@@ -90,7 +93,7 @@ pub fn cpu_idle_exit() {
 pub fn vitals(line: &mut alloc::string::String, now: u64) {
     #[cfg(target_arch = "x86")]
     {
-        crate::board::cpufreq::vitals(line);
+        crate::board::cpufreq::vitals(line, now);
         crate::board::wakes::report(line, now);
         crate::irq::vitals(line, now);
     }
