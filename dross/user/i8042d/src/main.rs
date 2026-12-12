@@ -3,6 +3,8 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+use alloc::format;
+use core::fmt::Write;
 use dross_rt::{Error, FOREVER, Handle, bootstrap::Bootstrap, deadline::Duration, port::Ports, println, seat::Seat, service::Service, sys, thread};
 use i8042d::controller::{Bus, Controller, Fault, KeyboardFound, PointerFound, Sink};
 use i8042d::pointer::Packet;
@@ -145,10 +147,14 @@ fn main(boot: Handle) -> i32 {
                         PointerFound::Plain => "pointing device",
                         PointerFound::Wheel => "pointing device with a wheel",
                     };
-                    match next {
-                        Some(ms) => println!("ready: run {run}, {keyboard}, {pointer}; started again in {ms} ms, as the BIOS may be answering for the controller"),
-                        None => println!("ready: run {run}, {keyboard}, {pointer}"),
+                    let mut line = format!("ready: run {run}, {keyboard}, {pointer}");
+                    if started.discarded() != 0 {
+                        let _ = write!(line, "; {} bytes sent before the devices were set up thrown away", started.discarded());
                     }
+                    if let Some(ms) = next {
+                        let _ = write!(line, "; started again in {ms} ms, as the BIOS may be answering for the controller");
+                    }
+                    println!("{line}");
                     again = next.map(sys::after_ms);
                     controller = Some(started);
                 }

@@ -179,6 +179,8 @@ pub struct Controller<B: Bus> {
     stream: Stream,
     pointer_port: bool,
     overruns: u32,
+    /// Bytes read and thrown away because no device was set up to send them.
+    discarded: usize,
 }
 
 impl<B: Bus> Controller<B> {
@@ -193,6 +195,7 @@ impl<B: Bus> Controller<B> {
             stream: Stream::idle(),
             pointer_port: false,
             overruns: 0,
+            discarded: 0,
         };
         if !this.drain() {
             return Err(Fault::Absent);
@@ -251,6 +254,12 @@ impl<B: Bus> Controller<B> {
     /// BIOS answering in the controller's place (`crate`, "Before the USB driver").
     pub fn whole(&self) -> bool {
         self.keyboard == KeyboardFound::Answers && matches!(self.pointer(), PointerFound::Plain | PointerFound::Wheel)
+    }
+
+    /// How many bytes the devices sent that were thrown away, unread, while they were set up: what was on its way
+    /// when the start began, and what came before a device acknowledged that it was told to stop.
+    pub fn discarded(&self) -> usize {
+        self.discarded
     }
 
     /// Whether the controller holds a byte to read.
@@ -439,13 +448,9 @@ impl<B: Bus> Controller<B> {
             if status & OUTPUT_FULL != 0 {
                 let byte = self.bus.read();
                 match Device::sent(status) {
-                    device if device == from => {
-                        if wanted(byte) {
-                            return Some(byte);
-                        }
-                    }
-                    Device::Keyboard => self.key(byte, sink),
-                    Device::Pointer => {}
+                    device if device == from && wanted(byte) => return Some(byte),
+                    Device::Keyboard if from == Device::Pointer => self.key(byte, sink),
+                    _ => self.discarded += 1,
                 }
             } else {
                 self.bus.pause(POLL_NS);
@@ -519,6 +524,7 @@ impl<B: Bus> Controller<B> {
                 return true;
             }
             self.bus.read();
+            self.discarded += 1;
             self.bus.pause(POLL_NS);
         }
         self.bus.status() & OUTPUT_FULL == 0
@@ -579,6 +585,7 @@ mod tests {
     fn a_start_sets_up_both_devices_and_lets_them_interrupt() {
         let (wire, mut controller, mut seen) = started(Machine::pc());
         assert_eq!((controller.keyboard(), controller.pointer()), (KeyboardFound::Answers, PointerFound::Wheel));
+        assert_eq!(controller.discarded(), 0, "nothing was on its way");
         wire.with(|machine| {
             assert_eq!(machine.configuration & 0x73, 0x43, "both interrupts on, both ports on, translating");
             let keyboard = machine.keyboard.as_ref().unwrap();
@@ -719,8 +726,9 @@ mod tests {
                 // The reset was heard as a reset, not as the sample rate the mouse was waiting for.
                 assert_eq!(mouse.resets, 1, "{wanting:?}");
             });
-            // None of what was left unread was taken for a key or a movement.
+            // None of what was left unread was taken for a key or a movement: it was thrown away.
             assert!(seen.reports.is_empty() && seen.packets.is_empty(), "{wanting:?}: {:?} {:?}", seen.reports, seen.packets);
+            assert!(controller.discarded() >= 4, "{wanting:?}: {}", controller.discarded());
             wire.with(|machine| {
                 machine.keys(at(1), &[0xe0, 0x48]);
                 machine.moves(at(2), 0, 3, 2, 0);
