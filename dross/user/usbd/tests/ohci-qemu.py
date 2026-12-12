@@ -26,6 +26,9 @@ STICK = ['-blockdev', f'driver=file,node-name=stickfile,filename={IMAGE}',
 # usbd-check's host pattern and round-trip shapes (src/bin/usbd-check.rs).
 HOST_LBA, HOST_BLOCKS, HOST_SEED = 4096, 64, 0xa5
 SHAPES = [1, 8, 24, 240, 241, 2048]
+# The unplug step's round trip after the stick came back, and the last restart's (two runs before it).
+UNPLUG = (36864, 8, 0x3c)
+RESTART = (40960, 64, 0x42 + 2)
 BLOCK = 512
 
 
@@ -218,7 +221,7 @@ def hotplug(log, q):
 def restart(log, q):
     for run in range(1, 4):
         log.wait(r'usbd: input ready', count=run, timeout=180, what=f'run {run}: input ready')
-        enumerated(log, '1.1', 'keyboard ready')
+        log.wait(r'usbd: ohci 00:04\.0 port 1\.1: keyboard ready', count=run, what=f'run {run}: the keyboard is ready')
         settle()
         q.key('a')
         if run == 1:
@@ -295,6 +298,10 @@ def main():
             lba = 8192 + 4096 * i
             check(f'the image holds the round trip of {count} blocks at {lba}',
                   image[lba * BLOCK:(lba + count) * BLOCK] == pattern(count * BLOCK, i + 1))
+    for name, (lba, count, seed) in {'hotplug': UNPLUG, 'restart': RESTART}.items():
+        if scenario == name:
+            check(f'the image holds the {name} round trip of {count} blocks at {lba}',
+                  image[lba * BLOCK:(lba + count) * BLOCK] == pattern(count * BLOCK, seed))
     check(f'the image holds the host pattern at {HOST_LBA}',
           image[HOST_LBA * BLOCK:(HOST_LBA + HOST_BLOCKS) * BLOCK] == pattern(HOST_BLOCKS * BLOCK, HOST_SEED))
     halts = re.findall(r'usbd: (ohci .*halted.*)', text)

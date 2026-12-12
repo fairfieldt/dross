@@ -22,6 +22,10 @@ dross_rt::main!(main);
 const HOST_LBA: u64 = 4096;
 const HOST_BLOCKS: u32 = 64;
 const HOST_SEED: u8 = 0xa5;
+/// The `unplug` and `restart` steps' round trips, past the `disk` step's shapes (8192 + 4096 * i, i < 6) so the host
+/// can check each in the image: 8 blocks with seed 0x3c, and 64 with seed 0x42 plus the runs before the restart.
+const UNPLUG_LBA: u64 = 36864;
+const RESTART_LBA: u64 = 40960;
 const ESTALE: i64 = -116;
 const EINVAL: i64 = -22;
 
@@ -226,7 +230,7 @@ fn unplug_step(c: &mut Check, disk: &mut Disk) {
         println!("unplug: the disk is back");
     }
     c.check("the disk came back and the host's pattern reads true", same);
-    disk.round_trip(c, 12288, 8, 0x3c);
+    disk.round_trip(c, UNPLUG_LBA, 8, 0x3c);
 }
 
 /// What the seats delivered: keys pressed (usages), whether something moved, and whether the main button went down,
@@ -375,7 +379,7 @@ fn restart_step(c: &mut Check, b: &Bootstrap, disk: &mut Option<Disk>, seats: &[
     c.check(&format!("the new run (after run {before}) delivered a key on the seat"), key(seen));
     if let Some(disk) = disk {
         let resyncs = disk.resyncs;
-        let ok = disk.round_trip(c, 16384, 64, 0x42 + before as u8);
+        let ok = disk.round_trip(c, RESTART_LBA, 64, 0x42 + before as u8);
         c.check(&format!("the disk serves the new run's window ({} resyncs)", disk.resyncs - resyncs), ok && disk.resyncs > resyncs);
     }
 }
