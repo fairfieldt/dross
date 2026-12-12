@@ -42,6 +42,8 @@ pub enum Refusal {
     NotAFile,
     /// The file's size is not a whole number of 4 KiB blocks, or nothing.
     NotWholeBlocks { size: u64 },
+    /// A file to copy (`%copy`) that is empty or larger than filedisk copies.
+    CopySize { size: u64, limit: u64 },
     /// The file's clusters reach outside its partition or volume: where.
     OutsidePartition(&'static str),
     /// The file's clusters overlap each other or the filesystem's own: what.
@@ -115,6 +117,7 @@ impl Refusal {
             NotADirectory => "a name in the path before the last is a file, not a folder".into(),
             NotAFile => "the path names a folder".into(),
             NotWholeBlocks { size } => alloc::format!("the file is {size} bytes, not a whole number of 4 KiB blocks"),
+            CopySize { size, limit } => alloc::format!("the file to copy is {size} bytes: filedisk copies from 1 to {limit}"),
             OutsidePartition(what) => alloc::format!("{what} reaches outside its partition"),
             Overlap(what) => alloc::format!("the file's clusters overlap {what}"),
             NtfsVersion { major, minor } => alloc::format!("the volume is NTFS {major}.{minor}; filedisk is tested on NTFS 3.1 only"),
@@ -158,6 +161,7 @@ impl Refusal {
             AmbiguousName => "Rename one of the two (they can only have been made outside Windows), so that one name is left",
             NotADirectory | NotAFile => "Correct %file: it must name the image file, through folders",
             NotWholeBlocks { .. } => "Make the image a whole number of 4 KiB blocks, as mke2fs does with 4 KiB blocks, and copy it again",
+            CopySize { .. } => "Correct %copy: it names a small file a driver needs (such as its microcode), not an image",
             LogNotClean | FatDirty => "Start Windows, let it finish starting, then shut it down from the Start menu (Turn Off Computer, Turn Off)",
             LogCached | Hibernated => "Start Windows (it resumes), then shut it down from the Start menu (Turn Off Computer, Turn Off), not Hibernate or Stand By",
             Compressed => "In Windows, Properties of the file, Advanced: clear \"Compress contents to save disk space\" (or run `compact /u` on it)",

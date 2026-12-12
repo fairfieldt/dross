@@ -110,6 +110,8 @@ pub enum Stream {
 #[derive(Debug)]
 pub struct Image {
     pub map: Map,
+    /// The file's size in bytes (a copy's map runs on to its last sector's end).
+    pub size: u64,
     pub fragments: usize,
     /// Its data's runs continue in other MFT records.
     pub attribute_list: bool,
@@ -962,6 +964,11 @@ impl Ntfs {
 
     /// The file at `reference`, checked as an image filedisk may write inside, and its map.
     pub fn image<D: Disk>(&self, disk: &mut D, reference: u64) -> Result<Image, Refusal> {
+        self.file_map(disk, reference, false)
+    }
+
+    /// As `image`, or with `copy` for a file only read and copied whole: then any size up to `COPY_LIMIT`.
+    pub fn file_map<D: Disk>(&self, disk: &mut D, reference: u64, copy: bool) -> Result<Image, Refusal> {
         let file = self.file(disk, reference)?;
         if file.flags & IS_DIRECTORY != 0 {
             return Err(Refusal::NotAFile);
@@ -996,7 +1003,10 @@ impl Ntfs {
         if runs.iter().any(|r| r.lcn.is_none()) {
             return Err(Refusal::Holes);
         }
-        if size == 0 || !size.is_multiple_of(crate::IMAGE_BLOCK) {
+        if copy && (size == 0 || size > crate::COPY_LIMIT) {
+            return Err(Refusal::CopySize { size, limit: crate::COPY_LIMIT });
+        }
+        if !copy && (size == 0 || !size.is_multiple_of(crate::IMAGE_BLOCK)) {
             return Err(Refusal::NotWholeBlocks { size });
         }
         if initialized != size {
@@ -1007,9 +1017,10 @@ impl Ntfs {
         }
         let volume = self.start..self.start + self.clusters * self.cluster;
         let inside = volume.start.max(self.partition.start)..volume.end.min(self.partition.end);
-        let map = Map::new(runs.iter().map(|r| (self.start + r.lcn.unwrap() * self.cluster, r.length * self.cluster)), size, inside)?;
+        let pieces = runs.iter().map(|r| (self.start + r.lcn.unwrap() * self.cluster, r.length * self.cluster));
+        let map = if copy { Map::copy(pieces, size, inside)? } else { Map::new(pieces, size, inside)? };
         self.check_clusters(disk, &runs)?;
-        Ok(Image { map, fragments: runs.len(), attribute_list: extents > 1 })
+        Ok(Image { map, size, fragments: runs.len(), attribute_list: extents > 1 })
     }
 
     /// The image's clusters are none of NTFS's own (the boot sectors, `$MFT`, `$MFTMirr`, `$LogFile`, `$Bitmap`,

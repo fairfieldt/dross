@@ -8,6 +8,11 @@
 //!   `%partition=N` only this partition (1-4 primary, 5 on logical); without it, the one NTFS or FAT32 partition
 //!                  that holds the path
 //!   `%writable=1`  serve writes; without it every WRITE is refused (EROFS) and nothing is ever written
+//!   `%copy`        another file on the same partition, copied whole for whoever holds `copy` (a driver's microcode
+//!                  from Windows' own folders, such as the VAIO camera's `/WINDOWS/system32/drivers/SONYMCAP.DAT`)
+//!   `copy`         its channel: each `FCQ1` and four zero bytes is answered `FCA1`, an i32 status (0, or -5 when the
+//!                  file was refused or couldn't be read) and the u32 size, with one handle on success: new memory
+//!                  holding the file from its first byte, readable and mappable, not writable
 //!
 //! Every run finds the file again (the MBR, the volume, the file) and checks everything the library checks; refused,
 //! it says why and what to do from Windows in one line, and answers every request with EIO, so the client fails
@@ -27,7 +32,7 @@ use dross_rt::service::{Handoff, Reader, Service, Writer, stop_message};
 use dross_rt::{Error, FOREVER, Handle, bootstrap::Bootstrap, println, sys};
 use filedisk::io::{read_through, write_through};
 use filedisk::lower::{EIO, EROFS, Lower};
-use filedisk::{Config, Filesystem, Found, Map, Refusal, Refused, SECTOR, locate};
+use filedisk::{Config, Filesystem, Found, Map, Refusal, Refused, SECTOR, locate, locate_copy};
 dross_rt::main!(main);
 
 /// The file being served, or the reason it isn't.
@@ -137,7 +142,80 @@ fn describe(found: &Found) -> String {
         Filesystem::Fat32 { cluster } => alloc::format!("FAT32, {cluster}-byte clusters, first cluster {}", found.record),
     };
     alloc::format!("partition {} ({filesystem}): {} bytes in {} pieces, {} on the disk", found.partition.number,
-        found.map.size(), found.fragments, found.map.extents().len())
+        found.size, found.fragments, found.map.extents().len())
+}
+
+/// `%copy`'s file: where it is (None: refused), and its channel.
+struct Copy<'a> {
+    path: &'a str,
+    found: Option<(Map, u64)>,
+    channel: Option<Handle>,
+}
+
+impl Copy<'_> {
+    /// The file read whole into new memory: the handle to send, readable and mappable only.
+    fn read(&self, lower: &mut Lower) -> Result<(Handle, u64), i64> {
+        use dross_rt::abi::{rights, vm};
+        let (map, size) = self.found.as_ref().ok_or(EIO)?;
+        let bytes = map.size();
+        let pages = bytes.next_multiple_of(4096);
+        let memory = sys::mem_create(pages, 0).map_err(|_| EIO)?;
+        let read = sys::vm_map(memory, 0, pages, 0, vm::READ | vm::WRITE).map_err(|_| EIO).and_then(|at| {
+            // SAFETY: this run's own new mapping of `pages` bytes, unmapped below.
+            let buffer = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, bytes as usize) };
+            let read = read_through(map, lower, 0, buffer);
+            // What follows the file in its last sector is the cluster's, not the file's.
+            buffer[*size as usize..].fill(0);
+            let _ = sys::vm_unmap(at, pages);
+            read
+        });
+        let shared = read.and_then(|()| sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER).map_err(|_| EIO));
+        let _ = sys::close(memory);
+        shared.map(|handle| (handle, *size))
+    }
+
+    /// Answers every request waiting on `copy`. A channel whose peer has gone is forgotten.
+    fn serve(&mut self, lower: Option<&mut Lower>) {
+        let Some(channel) = self.channel else { return };
+        let mut lower = lower;
+        let mut request = [0u8; 16];
+        loop {
+            let count = match sys::channel_read(channel, &mut request, &mut [], 0) {
+                Ok((length, handles)) => (length, handles),
+                Err(Error::ShouldWait | Error::TimedOut) => return,
+                Err(_) => {
+                    self.channel = None;
+                    return;
+                }
+            };
+            let asked = count == (8, 0) && &request[..4] == b"FCQ1" && request[4..8] == [0; 4];
+            let result = match lower.as_deref_mut() {
+                Some(lower) if asked => self.read(lower),
+                _ if asked => Err(EIO),
+                _ => Err(-22),
+            };
+            let mut reply = [0u8; 12];
+            reply[..4].copy_from_slice(b"FCA1");
+            let (status, size, handles) = match result {
+                Ok((handle, size)) => (0i32, size as u32, Some(handle)),
+                Err(status) => (status as i32, 0, None),
+            };
+            reply[4..8].copy_from_slice(&status.to_le_bytes());
+            reply[8..].copy_from_slice(&size.to_le_bytes());
+            let attached: &[Handle] = match &handles {
+                Some(handle) => core::slice::from_ref(handle),
+                None => &[],
+            };
+            match sys::channel_write(channel, &reply, attached) {
+                Ok(()) => println!("filedisk: copied {} ({size} bytes, status {status})", self.path),
+                Err(_) => {
+                    if let Some(handle) = handles {
+                        let _ = sys::close(handle);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The window and handshake state the last run handed over.
@@ -159,6 +237,7 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
     let writable = boot.value("writable") == Some("1");
     let mut file = File { config: Config { path, partition }, lower: None, map: None, writable, changed: false,
         unconfirmed_logged: false };
+    let mut copy = Copy { path: boot.value("copy").unwrap_or(""), found: None, channel: boot.handle("copy") };
 
     let adopted = left.as_ref().and_then(adopt);
     if let (Some(left), None) = (&left, &adopted) {
@@ -197,6 +276,16 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
                     }
                     Err(refused) => file.refuse(refused),
                 }
+                if copy.channel.is_some() {
+                    let config = Config { path: copy.path, partition };
+                    match locate_copy(&mut lower, &config, &mut Vec::new()) {
+                        Ok(found) => {
+                            println!("filedisk: copying {} on request: {}", copy.path, describe(&found));
+                            copy.found = Some((found.map, found.size));
+                        }
+                        Err(refused) => println!("filedisk: not copying {}: {refused}", copy.path),
+                    }
+                }
                 file.lower = Some(lower);
             }
         }
@@ -208,10 +297,14 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
     if let Some(stop) = stop {
         sys::channel_bind(stop, wake, 2)?;
     }
+    if let Some(channel) = copy.channel {
+        sys::channel_bind(channel, wake, 4)?;
+    }
     loop {
         if stop.is_some_and(stop_message) {
             break;
         }
+        copy.serve(file.lower.as_mut());
         if !server.answer_next(&mut file, channel)? {
             sys::notify_wait(wake, FOREVER)?;
         }

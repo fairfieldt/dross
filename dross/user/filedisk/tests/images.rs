@@ -9,7 +9,7 @@
 //! Then random and truncated metadata: never a panic, never a read loop without end, and never an extent outside the
 //! partition.
 use filedisk::io::{Lower, read_through, write_through};
-use filedisk::{Config, Disk, Found, Refusal, Refused, SECTOR, locate};
+use filedisk::{COPY_LIMIT, Config, Disk, Found, Refusal, Refused, SECTOR, locate, locate_copy};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -275,6 +275,27 @@ fn good_files_map_to_their_clusters_and_writes_stay_inside_them() {
         assert!(write_through(&found.map, &mut disk, end - 1, &[0xAA; 2 * SECTOR]).is_err());
         assert!(disk.bytes == before);
     }
+}
+
+#[test]
+fn a_copy_takes_any_size_to_its_limit_and_reads_to_its_last_sector() {
+    let fixture = fixture();
+    for (path, tag) in [("/dross/odd.img", "ODDODD"), ("/fatdross/odd.img", "FATODD")] {
+        let mut disk = Memory::new(&fixture.disk);
+        let found = locate_copy(&mut disk, &Config { path, partition: None }, &mut Vec::new()).unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert_eq!((found.size, found.map.size()), (5000, 5120), "{path}");
+        let contents = read_all(&found, &mut disk, 3);
+        assert!(contents[..5000] == pattern(tag, 5000)[..], "{path}: contents");
+        let refused = locate(&mut disk, &Config { path, partition: None }, &mut Vec::new()).map(|_| ()).unwrap_err();
+        assert_eq!(refused.refusal, Refusal::NotWholeBlocks { size: 5000 }, "{path}: still no image");
+    }
+    let mut disk = Memory::new(&fixture.disk);
+    let found = locate_copy(&mut disk, &Config { path: "/dross/data.img", partition: None }, &mut Vec::new()).unwrap();
+    assert_eq!((found.size, found.map.size()), (COPY_LIMIT, COPY_LIMIT));
+    let refused = locate_copy(&mut disk, &Config { path: "/dross/frag.img", partition: None }, &mut Vec::new()).map(|_| ()).unwrap_err();
+    assert_eq!(refused.refusal, Refusal::CopySize { size: 1_433_600, limit: COPY_LIMIT });
+    let refused = locate_copy(&mut disk, &Config { path: "/dross/small.img", partition: None }, &mut Vec::new()).map(|_| ()).unwrap_err();
+    assert_eq!(refused.refusal, Refusal::Resident, "a file in its MFT record has no clusters to read");
 }
 
 /// The variant's name, as the manifest names refusals.

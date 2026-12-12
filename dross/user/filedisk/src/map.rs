@@ -4,7 +4,7 @@
 //! from its first byte to its last with nothing missing, each lies inside the partition, no two share a byte, and all
 //! are whole sectors. `translate` splits a request into pieces that each lie inside one range, and `holds` is the
 //! check the service makes again on every piece before it writes: a write the map doesn't hold is never sent.
-use crate::{IMAGE_BLOCK, Refusal, SECTOR};
+use crate::{COPY_LIMIT, IMAGE_BLOCK, Refusal, SECTOR};
 use alloc::vec::Vec;
 
 /// `length` bytes of the file from byte `file`, at byte `disk` of the disk.
@@ -29,10 +29,23 @@ impl Map {
     /// `size` (a last cluster not wholly used): the map stops at `size`. Every byte of every piece must lie in `inside`
     /// (the partition, as disk bytes).
     pub fn new<I: IntoIterator<Item = (u64, u64)>>(pieces: I, size: u64, inside: core::ops::Range<u64>) -> Result<Map, Refusal> {
-        let sector = SECTOR as u64;
         if size == 0 || !size.is_multiple_of(IMAGE_BLOCK) {
             return Err(Refusal::NotWholeBlocks { size });
         }
+        Self::covering(pieces, size, inside)
+    }
+
+    /// The map of a file to copy (`%copy`): any size from 1 to `COPY_LIMIT`, mapped to the end of its last sector (what
+    /// follows the file there is the cluster's, and the copy stops at the file's size).
+    pub fn copy<I: IntoIterator<Item = (u64, u64)>>(pieces: I, size: u64, inside: core::ops::Range<u64>) -> Result<Map, Refusal> {
+        if size == 0 || size > COPY_LIMIT {
+            return Err(Refusal::CopySize { size, limit: COPY_LIMIT });
+        }
+        Self::covering(pieces, size.next_multiple_of(SECTOR as u64), inside)
+    }
+
+    fn covering<I: IntoIterator<Item = (u64, u64)>>(pieces: I, size: u64, inside: core::ops::Range<u64>) -> Result<Map, Refusal> {
+        let sector = SECTOR as u64;
         let mut extents: Vec<Extent> = Vec::new();
         let mut file = 0u64;
         for (disk, length) in pieces {
@@ -146,6 +159,10 @@ mod tests {
         let inside = 4096..1 << 20;
         assert_eq!(Map::new([(8192, 4096)], 4097, inside.clone()), Err(Refusal::NotWholeBlocks { size: 4097 }));
         assert_eq!(Map::new([(8192, 4096)], 0, inside.clone()), Err(Refusal::NotWholeBlocks { size: 0 }));
+        let copy = Map::copy([(8192, 4096)], 1000, inside.clone()).unwrap();
+        assert_eq!(copy.size(), 1024, "a copy is mapped to its last sector's end");
+        assert_eq!(Map::copy([(8192, 4096)], 0, inside.clone()), Err(Refusal::CopySize { size: 0, limit: COPY_LIMIT }));
+        assert_eq!(Map::copy([(8192, 4096)], 4097, inside.clone()), Err(Refusal::Corrupt("the file's ranges end before its size")));
         assert!(matches!(Map::new([(8192, 4096)], 8192, inside.clone()), Err(Refusal::Corrupt(_))), "short");
         assert!(matches!(Map::new([(0, 4096)], 4096, inside.clone()), Err(Refusal::OutsidePartition(_))));
         assert!(matches!(Map::new([((1 << 20) - 2048, 4096)], 4096, inside.clone()), Err(Refusal::OutsidePartition(_))));

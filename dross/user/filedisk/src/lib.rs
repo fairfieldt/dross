@@ -33,6 +33,8 @@ pub use refusal::{Refusal, Refused};
 pub const SECTOR: usize = 512;
 /// The image's size must be a whole number of these: ext4's block.
 pub const IMAGE_BLOCK: u64 = 4096;
+/// The largest file `%copy` copies.
+pub const COPY_LIMIT: u64 = 1 << 20;
 
 /// The whole disk, as filedisk's library reads it.
 pub trait Disk {
@@ -64,6 +66,8 @@ pub struct Found {
     pub partition: Partition,
     pub filesystem: Filesystem,
     pub map: Map,
+    /// The file's size in bytes: the map's, but for a copy, whose map ends at its last sector's end.
+    pub size: u64,
     /// NTFS: the file's MFT record. FAT32: its first cluster.
     pub record: u64,
     /// Runs or chain pieces the filesystem keeps the file in (before `map` joins neighbours on disk).
@@ -75,6 +79,16 @@ pub struct Found {
 /// Finds `config.path` on `disk`, checks that the volume and the file are safe to write through, and maps the file.
 /// `notes` gets a line for each partition looked at, for the log.
 pub fn locate<D: Disk>(disk: &mut D, config: &Config, notes: &mut Vec<String>) -> Result<Found, Refused> {
+    locate_as(disk, config, notes, false)
+}
+
+/// As `locate`, for a file only ever read and copied whole (`%copy`, such as a driver's microcode from Windows' own
+/// folders): the same checks of the volume and the file, but any size up to `COPY_LIMIT`.
+pub fn locate_copy<D: Disk>(disk: &mut D, config: &Config, notes: &mut Vec<String>) -> Result<Found, Refused> {
+    locate_as(disk, config, notes, true)
+}
+
+fn locate_as<D: Disk>(disk: &mut D, config: &Config, notes: &mut Vec<String>, copy: bool) -> Result<Found, Refused> {
     let path = name::parse(config.path).map_err(Refused::disk)?;
     let partitions = mbr::partitions(disk).map_err(Refused::disk)?;
     let candidates: Vec<Partition> = match config.partition {
@@ -116,11 +130,12 @@ pub fn locate<D: Disk>(disk: &mut D, config: &Config, notes: &mut Vec<String>) -
             let volume = ntfs::Ntfs::open(disk, &partition).map_err(refused)?;
             volume.check(disk).map_err(refused)?;
             let record = volume.lookup(disk, &path).map_err(refused)?.ok_or(refused(Refusal::NotFound))?;
-            let file = volume.image(disk, record).map_err(refused)?;
+            let file = volume.file_map(disk, record, copy).map_err(refused)?;
             Ok(Found {
                 partition,
                 filesystem: Filesystem::Ntfs { major: volume.version.0, minor: volume.version.1, cluster: volume.cluster },
                 map: file.map,
+                size: file.size,
                 record: record & ntfs::RECORD_MASK,
                 fragments: file.fragments,
                 attribute_list: file.attribute_list,
@@ -130,11 +145,12 @@ pub fn locate<D: Disk>(disk: &mut D, config: &Config, notes: &mut Vec<String>) -
             let volume = fat::Fat::open(disk, &partition).map_err(refused)?;
             volume.check(disk).map_err(refused)?;
             let entry = volume.lookup(disk, &path).map_err(refused)?.ok_or(refused(Refusal::NotFound))?;
-            let file = volume.image(disk, &entry).map_err(refused)?;
+            let file = volume.file_map(disk, &entry, copy).map_err(refused)?;
             Ok(Found {
                 partition,
                 filesystem: Filesystem::Fat32 { cluster: volume.cluster },
                 map: file.map,
+                size: file.size,
                 record: entry.first_cluster as u64,
                 fragments: file.fragments,
                 attribute_list: false,
