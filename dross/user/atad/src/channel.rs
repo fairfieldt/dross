@@ -1,0 +1,685 @@
+//! One parallel ATA channel: the reset every run starts with, what is at its two positions, and the commands its disks
+//! are driven with in PIO, one at a time.
+//!
+//! Nothing is taken from an earlier run. `start` resets both devices (a run ended in the middle of a command leaves a
+//! device waiting for data, which only a reset ends), reads each position's signature and identity, and sets what
+//! later commands rely on itself.
+//!
+//! A command's steps follow the device's interrupt. The device raises it when a data block is ready to be read, when
+//! it has taken a block written to it, and when a command without data is done. The driver then reads Alternate
+//! Status, which doesn't answer the interrupt, and once BSY is clear the Status register, which does. A wait that the
+//! interrupt doesn't end is ended by time (`Hw::pause`): a line that never signals costs speed and no data, and
+//! `Counts::unsignalled` says how often. Where the device raises none (after a reset, while it takes a command,
+//! before the first block of a write) the driver polls.
+//!
+//! A command the device ends with an error is tried again, `ATTEMPTS` times in all. One it doesn't end, or ends out
+//! of step, is followed by a reset, after which each disk's settings are put back and its identity read again; a disk
+//! that doesn't come back is given up for the run, and the other position goes on.
+use crate::identify::{self, BYTES, Identity, SECTOR};
+use crate::task::{self, Address, Task};
+use alloc::format;
+use core::fmt::{self, Write};
+
+/// Command block registers, by their offset. Register 0 is the data register (`Hw::read_data`, `Hw::write_data`).
+const ERROR: u8 = 1;
+const COUNT: u8 = 2;
+const LBA_LOW: u8 = 3;
+const LBA_MID: u8 = 4;
+const LBA_HIGH: u8 = 5;
+const DEVICE: u8 = 6;
+const STATUS: u8 = 7;
+const COMMAND: u8 = 7;
+
+pub const BSY: u8 = 0x80;
+pub const DF: u8 = 0x20;
+pub const DRQ: u8 = 0x08;
+pub const ERR: u8 = 0x01;
+/// The Error register's bit for a command the device doesn't have, or refuses.
+pub const ABRT: u8 = 0x04;
+const STATUS_BITS: [&str; 8] = ["ERR", "IDX", "CORR", "DRQ", "DSC", "DF", "DRDY", "BSY"];
+const ERROR_BITS: [&str; 8] = ["AMNF", "TK0NF", "ABRT", "MCR", "IDNF", "MC", "UNC", "ICRC"];
+
+/// Device Control. nIEN keeps both devices off the interrupt line, SRST holds both in reset, and HOB has the count
+/// and address registers read the bytes an EXT command wrote first.
+pub const NIEN: u8 = 0x02;
+pub const SRST: u8 = 0x04;
+pub const HOB: u8 = 0x80;
+
+/// The address registers of an ATAPI device after a reset, where a disk has zeros.
+const ATAPI_SIGNATURE: (u8, u8) = (0x14, 0xeb);
+
+const MS: u64 = 1_000_000;
+/// How long after a write that changes Status the register is not to be believed.
+const SETTLE_NS: u64 = 400;
+/// How long SRST is held. The standard asks for 5 us.
+const RESET_PULSE_NS: u64 = 20_000;
+/// How long after SRST is released before Status is read. The standard asks for 2 ms; ATAPI drives have been seen to
+/// need more, and Linux allows every device 150 ms.
+const AFTER_RESET_NS: u64 = 150 * MS;
+/// What a device may take to clear BSY after a reset: a disk spinning up.
+const RESET_NS: u64 = 31_000 * MS;
+/// For IDENTIFY DEVICE and SET MULTIPLE MODE, which a device answers without its platters.
+const SETUP_NS: u64 = 10_000 * MS;
+/// For a transfer, a flush or a spin-down. A disk that had spun down by itself spins up first.
+pub const IO_NS: u64 = 30_000 * MS;
+/// How many times a command is sent before its failure is the request's.
+pub const ATTEMPTS: u32 = 3;
+
+pub const NAMES: [&str; 2] = ["master", "slave"];
+
+/// What a wait is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// The device raises its interrupt at the change waited for.
+    Interrupt,
+    /// It raises none.
+    Poll,
+}
+
+/// What the channel needs from the system.
+pub trait Hw {
+    /// A command block register, 1 to 7.
+    fn read(&mut self, register: u8) -> u8;
+    fn write(&mut self, register: u8, value: u8);
+    /// Status, read without answering the device's interrupt.
+    fn alternate_status(&mut self) -> u8;
+    /// Device Control.
+    fn control(&mut self, value: u8);
+    /// Fills `data` from the data register, two bytes to a word, low byte first.
+    fn read_data(&mut self, data: &mut [u8]);
+    fn write_data(&mut self, data: &[u8]);
+    fn now_ns(&self) -> u64;
+    /// Returns at the channel's interrupt (true) or soon anyway, for `Wait::Interrupt`; after a short time for
+    /// `Wait::Poll`. `waited_ns` so far on this wait.
+    fn pause(&mut self, wait: Wait, waited_ns: u64) -> bool;
+    /// A line for the log.
+    fn log(&mut self, line: fmt::Arguments<'_>);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The device ended the command with ERR or DF: its Status and Error registers.
+    Device { status: u8, error: u8 },
+    /// BSY stayed set for all the time the command had: the last Status.
+    Timeout { status: u8 },
+    /// The device left the command's protocol: it asked for no data where some was due, or for more than there was.
+    Protocol { status: u8 },
+    /// The device no longer describes itself as the disk this run found.
+    Changed,
+    /// No disk is at the position.
+    Absent,
+    /// The disk didn't come back from a reset earlier in this run.
+    GivenUp,
+}
+
+struct Bits(u8, &'static [&'static str; 8]);
+
+impl fmt::Display for Bits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for bit in (0..8).rev().filter(|bit| self.0 >> bit & 1 != 0) {
+            write!(f, "{}{}", if first { "" } else { " " }, self.1[bit])?;
+            first = false;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Error::Device { status, error } => {
+                write!(f, "status {status:#04x} ({}), error {error:#04x} ({})", Bits(status, &STATUS_BITS), Bits(error, &ERROR_BITS))
+            }
+            Error::Timeout { status } => write!(f, "not ended in time, status {status:#04x} ({})", Bits(status, &STATUS_BITS)),
+            Error::Protocol { status } => write!(f, "out of step, status {status:#04x} ({})", Bits(status, &STATUS_BITS)),
+            Error::Changed => write!(f, "the device's identity changed"),
+            Error::Absent => write!(f, "no disk"),
+            Error::GivenUp => write!(f, "the disk was given up earlier"),
+        }
+    }
+}
+
+/// A disk this run drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Drive {
+    pub identity: Identity,
+    /// Sectors to a data block of READ MULTIPLE and WRITE MULTIPLE, as this run set the device and read back; 0 for
+    /// READ SECTORS and WRITE SECTORS, a sector to a block.
+    pub multiple: u8,
+    /// It didn't come back from a reset: every request fails from then on.
+    pub given_up: bool,
+}
+
+/// Why a device is not driven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// An ATAPI device (a CD or DVD drive, a tape), with its model if it gave one.
+    Atapi(Option<[u8; 40]>),
+    /// Neither a disk's signature nor an ATAPI device's, from the LBA Mid and LBA High registers after the reset.
+    Signature(u8, u8),
+    /// It didn't come out of the reset, or didn't answer when asked what it is.
+    Silent(Error),
+    /// A disk outside what this driver does.
+    Unsupported(&'static str),
+}
+
+/// What `start` found at one of the channel's two positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Position {
+    Empty,
+    Disk(Drive),
+    Refused(Refusal),
+}
+
+impl fmt::Display for Position {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Position::Empty => write!(f, "no device"),
+            Position::Disk(Drive { identity, multiple, given_up }) => {
+                let (model, serial, firmware) = (identify::text(&identity.model), identify::text(&identity.serial), identify::text(&identity.firmware));
+                write!(f, "{model} {serial} firmware {firmware}: {} sectors of {SECTOR} bytes, ", identity.sectors)?;
+                write!(f, "{}-bit addresses, {} to a data block, ", if identity.lba48 { 48 } else { 28 }, Sectors(*multiple))?;
+                write!(f, "write cache {}{}", if identity.write_cache { "on" } else { "off" }, if *given_up { ", given up" } else { "" })
+            }
+            Position::Refused(Refusal::Atapi(Some(model))) => write!(f, "ATAPI device {}: not a disk, not served", identify::text(model)),
+            Position::Refused(Refusal::Atapi(None)) => write!(f, "ATAPI device that gave no identity: not a disk, not served"),
+            Position::Refused(Refusal::Signature(mid, high)) => {
+                write!(f, "device with signature {mid:#04x} {high:#04x}, neither a disk's nor an ATAPI device's: not served")
+            }
+            Position::Refused(Refusal::Silent(error)) => write!(f, "device that gave no answer ({error}): not served"),
+            Position::Refused(Refusal::Unsupported(why)) => write!(f, "disk outside what this driver drives ({why}): not served"),
+        }
+    }
+}
+
+struct Sectors(u8);
+
+impl fmt::Display for Sectors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            0 | 1 => write!(f, "1 sector"),
+            sectors => write!(f, "{sectors} sectors"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub commands: u64,
+    /// Waits the device's interrupt ended.
+    pub interrupts: u64,
+    /// Waits that time ended and found the device done: an interrupt that never came.
+    pub unsignalled: u64,
+    /// Commands sent again after a failure.
+    pub retries: u64,
+    /// Resets after `start`'s own.
+    pub resets: u64,
+}
+
+/// How the channel was left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stopped {
+    /// Every disk that was to be flushed has written out its cache.
+    pub flushed: bool,
+    /// Every disk has stopped its platters with its heads parked: power can go.
+    pub parked: bool,
+    /// No disk is busy or waiting for data, and neither device can raise the interrupt.
+    pub quiet: bool,
+}
+
+/// What a position's signature says is there.
+#[derive(Clone, Copy)]
+enum Kind {
+    Disk,
+    Atapi,
+}
+
+/// One command's data, or what it does instead.
+enum Work<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+    Flush,
+    Park,
+}
+
+pub struct Channel<H: Hw> {
+    pub hw: H,
+    positions: [Position; 2],
+    /// Status as `start` found it before its reset: BSY or DRQ here is a command an earlier run left unfinished.
+    pub status_before: u8,
+    pub counts: Counts,
+}
+
+impl<H: Hw> Channel<H> {
+    pub fn new(hw: H) -> Self {
+        Self { hw, positions: [Position::Empty; 2], status_before: 0, counts: Counts::default() }
+    }
+
+    pub fn position(&self, device: usize) -> &Position {
+        &self.positions[device]
+    }
+
+    /// Resets the channel, finds what is at both positions and readies each disk.
+    pub fn start(&mut self) {
+        self.status_before = self.hw.alternate_status();
+        self.reset();
+        // Both signatures are read before any command is given: what a command writes to the registers reaches both
+        // devices, and an ATAPI device at the other position would be left with a disk's zeros for a signature.
+        let found = [0, 1].map(|device| self.find(device));
+        for (device, found) in found.into_iter().enumerate() {
+            self.positions[device] = match found {
+                Ok(Kind::Disk) => self.disk(device),
+                Ok(Kind::Atapi) => self.atapi(device),
+                Err(position) => position,
+            };
+        }
+        for device in 0..2 {
+            self.configure(device);
+        }
+    }
+
+    pub fn read(&mut self, device: usize, lba: u64, data: &mut [u8]) -> Result<(), Error> {
+        let mut lba = lba;
+        for part in data.chunks_mut(task::MOST * SECTOR) {
+            let sectors = (part.len() / SECTOR) as u64;
+            self.command(device, lba, Work::Read(part))?;
+            lba += sectors;
+        }
+        Ok(())
+    }
+
+    pub fn write(&mut self, device: usize, lba: u64, data: &[u8]) -> Result<(), Error> {
+        let mut lba = lba;
+        for part in data.chunks(task::MOST * SECTOR) {
+            self.command(device, lba, Work::Write(part))?;
+            lba += (part.len() / SECTOR) as u64;
+        }
+        Ok(())
+    }
+
+    /// Has the disk write out its cache. Without a write cache what was written has already landed.
+    pub fn flush(&mut self, device: usize) -> Result<(), Error> {
+        if !self.drive(device)?.identity.write_cache {
+            return Ok(());
+        }
+        self.command(device, 0, Work::Flush)
+    }
+
+    /// Leaves the channel so that the machine can lose power or another run can take it: each disk in `flush`
+    /// writes out its cache, every disk spins down, and neither device can raise the interrupt any more.
+    pub fn stop(&mut self, flush: [bool; 2]) -> Stopped {
+        let mut stopped = Stopped { flushed: true, parked: true, quiet: true };
+        for device in 0..2 {
+            let Position::Disk(drive) = self.positions[device] else { continue };
+            if drive.given_up {
+                stopped.flushed &= !flush[device];
+                stopped.parked = false;
+            } else {
+                stopped.flushed &= !flush[device] || self.flush(device).is_ok();
+                stopped.parked &= self.command(device, 0, Work::Park).is_ok();
+            }
+            self.select(device);
+            stopped.quiet &= self.hw.alternate_status() & (BSY | DRQ) == 0;
+        }
+        // Both devices take Device Control, whichever is selected.
+        self.hw.control(NIEN);
+        stopped
+    }
+
+    fn drive(&self, device: usize) -> Result<Drive, Error> {
+        match self.positions[device] {
+            Position::Disk(drive) if drive.given_up => Err(Error::GivenUp),
+            Position::Disk(drive) => Ok(drive),
+            _ => Err(Error::Absent),
+        }
+    }
+
+    /// One command, sent again if it fails. A flush the device ends with an error isn't: the device has dropped what
+    /// it couldn't write, and a second flush would succeed without it. Nor is anything after a device fault, which
+    /// only power clears.
+    fn command(&mut self, device: usize, lba: u64, mut work: Work<'_>) -> Result<(), Error> {
+        let mut last = Error::Absent;
+        for attempt in 1..=ATTEMPTS {
+            let drive = self.drive(device)?;
+            let (task, block) = match &work {
+                Work::Read(data) => task::transfer(&drive.identity, drive.multiple, false, lba, data.len() / SECTOR),
+                Work::Write(data) => task::transfer(&drive.identity, drive.multiple, true, lba, data.len() / SECTOR),
+                Work::Flush => (task::flush(&drive.identity), 0),
+                Work::Park => (Task::plain(task::STANDBY_IMMEDIATE), 0),
+            };
+            self.counts.commands += 1;
+            self.counts.retries += (attempt > 1) as u64;
+            let result = match &mut work {
+                Work::Read(data) => self.data_in(device, &task, data, block * SECTOR, IO_NS),
+                Work::Write(data) => self.data_out(device, &task, data, block * SECTOR, IO_NS),
+                Work::Flush | Work::Park => self.no_data(device, &task, IO_NS),
+            };
+            let name = task::name(task.command);
+            let Err(error) = result else {
+                if attempt > 1 {
+                    self.hw.log(format_args!("{}: {name} succeeded on attempt {attempt}", NAMES[device]));
+                }
+                return Ok(());
+            };
+            let transfer = matches!(work, Work::Read(_) | Work::Write(_));
+            let ended = matches!(error, Error::Device { status, .. } if status & (BSY | DRQ) == 0);
+            let again = attempt < ATTEMPTS && (!ended || transfer && !matches!(error, Error::Device { status, .. } if status & DF != 0));
+            let mut line = format!("{}: {name}", NAMES[device]);
+            if transfer {
+                let _ = write!(line, " of {} sectors at {lba}", task.count);
+            }
+            let _ = write!(line, ": {error}");
+            if transfer && ended {
+                let _ = write!(line, ", the device's address {}", self.address(&task));
+            }
+            self.hw.log(format_args!("{line}; attempt {attempt}, {}", if again { "sending it again" } else { "the request fails" }));
+            last = error;
+            if !ended {
+                self.recover();
+            }
+            if !again {
+                break;
+            }
+        }
+        Err(last)
+    }
+
+    /// The address in the device's registers: after an error, the first sector it couldn't transfer.
+    fn address(&mut self, task: &Task) -> u64 {
+        let low = [LBA_LOW, LBA_MID, LBA_HIGH].map(|register| self.hw.read(register) as u64);
+        let low = low[0] | low[1] << 8 | low[2] << 16;
+        if task.address == Address::Lba48 {
+            self.hw.control(HOB);
+            let high = [LBA_LOW, LBA_MID, LBA_HIGH].map(|register| self.hw.read(register) as u64);
+            self.hw.control(0);
+            low | high[0] << 24 | high[1] << 32 | high[2] << 40
+        } else {
+            low | (self.hw.read(DEVICE) as u64 & 0x0f) << 24
+        }
+    }
+
+    /// Holds both devices in reset, lets them go, and waits until Status can be read. Each then clears BSY in its own
+    /// time, with its signature in its registers; what it was set to before is not relied on.
+    fn reset(&mut self) {
+        self.hw.control(SRST);
+        self.delay(RESET_PULSE_NS);
+        self.hw.control(0);
+        self.delay(AFTER_RESET_NS);
+    }
+
+    /// What the registers of `device` show after a reset: the kind of device to ask for its identity, or what the
+    /// position is without asking.
+    fn find(&mut self, device: usize) -> Result<Kind, Position> {
+        self.select(device);
+        // A bus with nothing on it reads all ones.
+        if self.hw.alternate_status() == 0xff {
+            return Err(Position::Empty);
+        }
+        let deadline = self.hw.now_ns() + RESET_NS;
+        let status = self.polled(deadline).map_err(|error| Position::Refused(Refusal::Silent(error)))?;
+        if !self.keeps_registers() {
+            return Err(Position::Empty);
+        }
+        match (self.hw.read(LBA_MID), self.hw.read(LBA_HIGH)) {
+            ATAPI_SIGNATURE => Ok(Kind::Atapi),
+            // With no second device the first answers for it, with a Status of nothing. A first device with that
+            // Status is asked what it is: an ATAPI device can be slow to show its own signature.
+            (0, 0) if status == 0 && device == 1 => Err(Position::Empty),
+            (0, 0) => Ok(Kind::Disk),
+            // QEMU's empty position: registers that keep what is written, and all ones where a signature would be.
+            (0xff, 0xff) => Err(Position::Empty),
+            (mid, high) => Err(Position::Refused(Refusal::Signature(mid, high))),
+        }
+    }
+
+    /// Whether the selected device keeps what is written to its registers. A bus with nothing on it gives back the
+    /// last byte driven, so each register is read after the other was written.
+    fn keeps_registers(&mut self) -> bool {
+        [(0x55, 0xaa), (0xaa, 0x55)].into_iter().all(|(count, low)| {
+            self.hw.write(COUNT, count);
+            self.hw.write(LBA_LOW, low);
+            self.hw.read(COUNT) == count && self.hw.read(LBA_LOW) == low
+        })
+    }
+
+    fn atapi(&mut self, device: usize) -> Position {
+        let mut data = [0u8; BYTES];
+        let model = match self.data_in(device, &Task::plain(task::IDENTIFY_PACKET_DEVICE), &mut data, BYTES, SETUP_NS) {
+            Ok(()) => Some(identify::model(&data)),
+            Err(error) => {
+                self.unstick(error);
+                None
+            }
+        };
+        Position::Refused(Refusal::Atapi(model))
+    }
+
+    fn disk(&mut self, device: usize) -> Position {
+        match self.identify(device) {
+            Ok(Ok(identity)) => Position::Disk(Drive { identity, multiple: 0, given_up: false }),
+            Ok(Err(why)) => Position::Refused(Refusal::Unsupported(why)),
+            // Nothing took the command: the first device, showing its own registers for a second that isn't there.
+            Err(Error::Protocol { status }) if status & DRQ == 0 => Position::Empty,
+            // An ATAPI device refuses the command and shows its signature.
+            Err(Error::Device { error, .. }) if error & ABRT != 0 && (self.hw.read(LBA_MID), self.hw.read(LBA_HIGH)) == ATAPI_SIGNATURE => {
+                self.atapi(device)
+            }
+            Err(error) => {
+                self.unstick(error);
+                Position::Refused(Refusal::Silent(error))
+            }
+        }
+    }
+
+    /// While positions are being found: frees the bus of a device that didn't end a command, for the other position.
+    fn unstick(&mut self, error: Error) {
+        if !matches!(error, Error::Device { status, .. } if status & (BSY | DRQ) == 0) {
+            self.reset();
+        }
+    }
+
+    /// IDENTIFY DEVICE: the disk's identity, or why this driver doesn't serve it.
+    fn identify(&mut self, device: usize) -> Result<Result<Identity, &'static str>, Error> {
+        let mut data = [0u8; BYTES];
+        self.data_in(device, &Task::plain(task::IDENTIFY_DEVICE), &mut data, BYTES, SETUP_NS)?;
+        Ok(Identity::parse(&data))
+    }
+
+    /// Sets the disk at `device` to the largest data block it has, if it has READ MULTIPLE and WRITE MULTIPLE.
+    fn configure(&mut self, device: usize) {
+        let Position::Disk(drive) = self.positions[device] else { return };
+        let wanted = match drive.identity.multiple_most {
+            0 => return,
+            most => 1 << most.ilog2(),
+        };
+        match self.prepare(device, &drive.identity, wanted) {
+            Ok(multiple) => self.positions[device] = Position::Disk(Drive { multiple, ..drive }),
+            Err(error) => {
+                self.positions[device] = Position::Refused(Refusal::Silent(error));
+                self.recover();
+            }
+        }
+    }
+
+    /// Has the disk at `device` use data blocks of `wanted` sectors (0: leaves that alone) and reads its identity,
+    /// which must be `known`'s. The block size the device then reports is the one in force, whatever was asked: a
+    /// device may refuse, and reading with a block size it doesn't hold would take one sector for another.
+    fn prepare(&mut self, device: usize, known: &Identity, wanted: u8) -> Result<u8, Error> {
+        if wanted != 0 {
+            match self.no_data(device, &Task::set_multiple(wanted), SETUP_NS) {
+                Ok(()) | Err(Error::Device { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        match self.identify(device)? {
+            Ok(now) if now.same_disk(known) => Ok(if wanted != 0 && now.multiple_now == wanted { wanted } else { 0 }),
+            _ => Err(Error::Changed),
+        }
+    }
+
+    /// Resets the channel after a command that got no proper end, and puts each disk back as commands expect it.
+    fn recover(&mut self) {
+        self.counts.resets += 1;
+        self.reset();
+        for device in 0..2 {
+            let Position::Disk(mut drive) = self.positions[device] else { continue };
+            if drive.given_up {
+                continue;
+            }
+            self.select(device);
+            let deadline = self.hw.now_ns() + RESET_NS;
+            match self.polled(deadline).and_then(|_| self.prepare(device, &drive.identity, drive.multiple)) {
+                Ok(multiple) => drive.multiple = multiple,
+                Err(error) => {
+                    drive.given_up = true;
+                    self.hw.log(format_args!("{}: given up after a reset: {error}", NAMES[device]));
+                }
+            }
+            self.positions[device] = Position::Disk(drive);
+        }
+    }
+
+    fn select(&mut self, device: usize) {
+        self.hw.write(DEVICE, Task::plain(0).device(device));
+        self.settle();
+    }
+
+    /// Selects `device`, waits for it to be idle and gives it `task`. Returns when the command must have ended.
+    fn issue(&mut self, device: usize, task: &Task, limit_ns: u64) -> Result<u64, Error> {
+        let deadline = self.hw.now_ns() + limit_ns;
+        self.hw.write(DEVICE, task.device(device));
+        self.settle();
+        let status = self.polled(deadline)?;
+        if status & DRQ != 0 {
+            return Err(Error::Protocol { status });
+        }
+        let registers = [COUNT, LBA_LOW, LBA_MID, LBA_HIGH];
+        for bytes in task.previous().into_iter().chain([task.registers()]) {
+            for (register, byte) in registers.into_iter().zip(bytes) {
+                self.hw.write(register, byte);
+            }
+        }
+        self.hw.write(COMMAND, task.command);
+        self.settle();
+        Ok(deadline)
+    }
+
+    /// A command that reads `data`, in blocks of `block_bytes`: the device raises its interrupt for each.
+    fn data_in(&mut self, device: usize, task: &Task, data: &mut [u8], block_bytes: usize, limit_ns: u64) -> Result<(), Error> {
+        let deadline = self.issue(device, task, limit_ns)?;
+        for block in data.chunks_mut(block_bytes) {
+            let status = self.signalled(deadline)?;
+            self.ended_well(status)?;
+            if status & DRQ == 0 {
+                return Err(Error::Protocol { status });
+            }
+            self.hw.read_data(block);
+            self.settle();
+        }
+        let status = self.polled(deadline)?;
+        self.ended_well(status)?;
+        if status & DRQ != 0 {
+            return Err(Error::Protocol { status });
+        }
+        Ok(())
+    }
+
+    /// A command that writes `data`, in blocks of `block_bytes`. The device asks for the first without an interrupt
+    /// and raises one when it has taken each.
+    fn data_out(&mut self, device: usize, task: &Task, data: &[u8], block_bytes: usize, limit_ns: u64) -> Result<(), Error> {
+        let deadline = self.issue(device, task, limit_ns)?;
+        let mut status = self.polled(deadline)?;
+        for block in data.chunks(block_bytes) {
+            self.ended_well(status)?;
+            if status & DRQ == 0 {
+                return Err(Error::Protocol { status });
+            }
+            self.hw.write_data(block);
+            self.settle();
+            status = self.signalled(deadline)?;
+        }
+        self.ended_well(status)?;
+        if status & DRQ != 0 {
+            return Err(Error::Protocol { status });
+        }
+        Ok(())
+    }
+
+    /// A command without data, which the device ends with an interrupt.
+    fn no_data(&mut self, device: usize, task: &Task, limit_ns: u64) -> Result<(), Error> {
+        let deadline = self.issue(device, task, limit_ns)?;
+        let status = self.signalled(deadline)?;
+        self.ended_well(status)?;
+        if status & DRQ != 0 {
+            return Err(Error::Protocol { status });
+        }
+        Ok(())
+    }
+
+    fn ended_well(&mut self, status: u8) -> Result<(), Error> {
+        if status & (ERR | DF) == 0 {
+            return Ok(());
+        }
+        Err(Error::Device { status, error: self.hw.read(ERROR) })
+    }
+
+    /// Waits for the device's interrupt and for BSY to clear, and answers the interrupt by reading Status.
+    fn signalled(&mut self, deadline: u64) -> Result<u8, Error> {
+        let started = self.hw.now_ns();
+        loop {
+            let waited = self.hw.now_ns().saturating_sub(started);
+            let came = self.hw.pause(Wait::Interrupt, waited);
+            let status = self.hw.alternate_status();
+            if status & BSY == 0 {
+                if came {
+                    self.counts.interrupts += 1;
+                } else {
+                    self.counts.unsignalled += 1;
+                }
+                return Ok(self.hw.read(STATUS));
+            }
+            if self.hw.now_ns() >= deadline {
+                return Err(Error::Timeout { status });
+            }
+        }
+    }
+
+    /// Waits for BSY to clear where the device raises no interrupt. Status then.
+    fn polled(&mut self, deadline: u64) -> Result<u8, Error> {
+        let started = self.hw.now_ns();
+        loop {
+            let status = self.hw.alternate_status();
+            if status & BSY == 0 {
+                return Ok(self.hw.read(STATUS));
+            }
+            let now = self.hw.now_ns();
+            if now >= deadline {
+                return Err(Error::Timeout { status });
+            }
+            self.hw.pause(Wait::Poll, now - started);
+        }
+    }
+
+    /// After a write that changes Status: one read the device may answer with the old value, and the time the
+    /// standard gives it.
+    fn settle(&mut self) {
+        let started = self.hw.now_ns();
+        self.hw.alternate_status();
+        while self.hw.now_ns().saturating_sub(started) < SETTLE_NS {}
+    }
+
+    fn delay(&mut self, ns: u64) {
+        let started = self.hw.now_ns();
+        loop {
+            let waited = self.hw.now_ns().saturating_sub(started);
+            if waited >= ns {
+                return;
+            }
+            self.hw.pause(Wait::Poll, waited);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
