@@ -126,8 +126,8 @@ impl Info {
         map.chain(sizes).filter(|&(_, length, _)| length != 0)
     }
 
-    /// The loader's framebuffer, if it set a graphics mode of 32-bit pixels: the only kind the kernel's console and
-    /// the display service's plain scanout draw on.
+    /// The loader's framebuffer, if it set a graphics mode of 32-bit pixels with a byte for each colour: the only
+    /// kind the kernel's console and the display service's plain scanout draw on.
     pub fn framebuffer(&self) -> Option<Framebuffer> {
         if !self.has(FRAMEBUFFER) {
             return None;
@@ -135,14 +135,16 @@ impl Info {
         let base = self.word(88) as u64 | (self.word(92) as u64) << 32;
         let (pitch, width, height) = (self.word(96), self.word(100), self.word(104));
         let (depth, model) = ((self.word(108) & 0xff) as u8, (self.word(108) >> 8 & 0xff) as u8);
-        // Type 1 is direct colour; the six bytes after it are each channel's position and width.
-        let (red, blue) = ((self.word(110) & 0xff) as u8, (self.word(114) & 0xff) as u8);
         if model != 1 || depth != 32 || pitch % 4 != 0 || base == 0 || base % 4096 != 0 || base >= 1 << 32 {
             return None;
         }
-        let format = match (red, blue) {
-            (16, 0) => bootinfo::PixelFormat::Bgr,
-            (0, 16) => bootinfo::PixelFormat::Rgb,
+        // Type 1 is direct colour, with each channel's bit position and width in a byte pair. They start at 112:
+        // the specification's table says 110, but in its header file, which GRUB is built from, they are in a union
+        // with a 32-bit word, and the compiler aligns that.
+        let channel = |offset: u64| ((self.word(offset) & 0xff) as u8, (self.word(offset) >> 8 & 0xff) as u8);
+        let format = match (channel(112), channel(114), channel(116)) {
+            ((16, 8), (8, 8), (0, 8)) => bootinfo::PixelFormat::Bgr,
+            ((0, 8), (8, 8), (16, 8)) => bootinfo::PixelFormat::Rgb,
             _ => return None,
         };
         Some(Framebuffer { base, size: pitch as u64 * height as u64, width, height, stride: pitch / 4, format })
