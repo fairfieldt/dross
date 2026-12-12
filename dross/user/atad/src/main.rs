@@ -162,6 +162,10 @@ const PCI_COMMAND: u16 = 4;
 const IO_DECODING: u32 = 1;
 const BUS_MASTER: u32 = 4;
 const PCI_REVISION: u16 = 8;
+/// The latency timer, which Linux's `pci_set_master` raises to 64 when it is below 16 (`pcibios_set_master`).
+const PCI_LATENCY: u16 = 0x0d;
+const LATENCY_LEAST: u8 = 16;
+const LATENCY: u8 = 64;
 /// The BAR of an IDE controller's bus-master ports: eight for each channel, the primary's first.
 const BUS_MASTER_BAR: usize = 4;
 /// The ports of one channel's engine, by offset from its first.
@@ -254,6 +258,12 @@ impl Engine {
             let why = format!("DMA memory at {:#x}, which the engine can't reach", engine.memory.iova);
             engine.release();
             return Err(why);
+        }
+        if let Ok(latency) = engine.function.config_read(PCI_LATENCY, 1).map(|value| value as u8)
+            && latency < LATENCY_LEAST
+            && engine.function.config_write(PCI_LATENCY, 1, LATENCY as u32).is_ok()
+        {
+            line += &format!("latency timer {latency} set to {LATENCY}, as Linux's pci_set_master sets it; ");
         }
         if !engine.bus_mastering_on() {
             engine.release();
@@ -457,10 +467,11 @@ impl Survey {
         let on = |bit: u16| if command & bit != 0 { "on" } else { "off" };
         println!("DMA survey, read and not written: {name} ({:04x}:{:04x} revision {revision:#04x}, interface {interface:#04x})", info.vendor, info.device);
         println!(
-            "command {command:#06x} (I/O {}, bus mastering {}), status {:#06x}, BAR4 {:#010x}, line {} pin {}",
+            "command {command:#06x} (I/O {}, bus mastering {}), status {:#06x}, latency {}, BAR4 {:#010x}, line {} pin {}",
             on(IO_DECODING as u16),
             on(BUS_MASTER as u16),
             half(6),
+            config[PCI_LATENCY as usize],
             word(0x20),
             config[0x3c],
             config[0x3d]

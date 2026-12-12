@@ -313,7 +313,7 @@ def check_survey(case, text):
     """None if `%dma=survey` said what the PIIX3 and its engine hold and what the setup would do with the master."""
     wanted = [
         r'atad: DMA survey, read and not written: 00:01\.1 \(8086:7010 revision 0x[0-9a-f]{2}, interface 0x[0-9a-f]{2}\)',
-        r'atad: command 0x[0-9a-f]{4} \(I/O on, bus mastering (on|off)\), status 0x[0-9a-f]{4}, BAR4 0x[0-9a-f]{8}',
+        r'atad: command 0x[0-9a-f]{4} \(I/O on, bus mastering (on|off)\), status 0x[0-9a-f]{4}, latency \d+, BAR4 0x[0-9a-f]{8}',
         r'atad: 0x40:( [0-9a-f]{2}){16}',
         r'atad: 0x50:( [0-9a-f]{2}){16}',
         r'atad: bus master at 0x[0-9a-f]+: primary command 0x00 status 0x[0-9a-f]{2} table 0x[0-9a-f]{8}; secondary',
