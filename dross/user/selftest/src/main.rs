@@ -613,6 +613,19 @@ fn run_all(b: &Bootstrap) -> i32 {
         let grown = sys::channel_read_sized(y, &mut bytes, &mut hs, 0) == Ok((long.len(), 0))
             && bytes[..long.len()] == long[..] && bytes.len() == dross_abi::MSG_BYTES;
         t.check("sized channel read", short && grown, "");
+        // PERSONALITY_NEXT leaves a request longer than offered queued; one with more handles than offered goes.
+        let first = sys::notify_create().unwrap();
+        let second = sys::notify_create().unwrap();
+        sys::channel_write(x, &long, &[]).unwrap();
+        sys::channel_write(x, b"many", &[first, second]).unwrap();
+        sys::channel_write(x, b"after", &[]).unwrap();
+        let mut small = [0u8; 64];
+        let mut one = [Handle(0); 1];
+        let kept = sys::personality_next(y, None, &mut small, &mut one) == Err(Error::BufferTooSmall);
+        let mut room = alloc::vec![0u8; dross_abi::MSG_BYTES];
+        let taken = sys::personality_next(y, None, &mut room, &mut one) == Ok((long.len(), 0, false));
+        let skipped = sys::personality_next(y, None, &mut small, &mut one) == Ok((5, 0, false)) && &small[..5] == b"after";
+        t.check("personality next keeps a long request", kept && taken && skipped, "");
         sys::close(x).unwrap();
         sys::close(y).unwrap();
     }
