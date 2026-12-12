@@ -168,8 +168,8 @@ has its frame allocator, so the log's start is kept until then and drawn first (
 kernel that stops earlier leaves a framebuffer black, and the menu's text entry is for that.
 
 QEMU's video BIOS has neither 1280x600 nor 1024x600 on either card (`-vga std`, `-device ati-vga,model=rv100`),
-so there the kernel gets 800x600. What the C1MSX's own BIOS offers only that machine can say: the menu's third
-entry lists it.
+so there the kernel gets 800x600. The C1MSX's own BIOS gives 800x600 too (its first runs, 2026-12-12): neither
+of the panel-sized modes in 32-bit colour. The menu's third entry lists all it offers.
 
 ### In the kernel
 
