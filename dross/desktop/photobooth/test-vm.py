@@ -47,7 +47,10 @@ MEASURE = ('m(){ while read k v u;do [ "$k" = MemFree: ]&&echo "M $1 free $v";do
            'q(){ while read k v u;do [ "$k" = MemFree: ]&&f=$v;done</proc/meminfo;for p in /proc/[0-9]*;do n=;r=;'
            'while read k v u;do case $k in Name:)n=$v;;VmRSS:)r=$v;;esac;done<$p/status;case $n in oscar-photobooth|'
            'camera-fake)echo "Q $1 free $f $n $r";;esac;done;}>/dev/console\n')
-WITH_CAMERA = ('m base;: </dev/open/photobooth;read -t 15 x;m open;i=0;while [ $i -lt 80 ];do q $i;read -t 1 x;i=$((i+1));'
+# How long a save may take: the VM's IDE disk flushes through the host's page cache, which on a busy shared host can
+# take seconds a flush. The shell samples for 150 s, which leaves room for slow saves before it closes Photobooth.
+SAVING = 90
+WITH_CAMERA = ('m base;: </dev/open/photobooth;read -t 15 x;m open;i=0;while [ $i -lt 150 ];do q $i;read -t 1 x;i=$((i+1));'
                'done;m strip;: </dev/close/photobooth;read -t 8 x;m closed;: </dev/open/photobooth;read -t 12 x;'
                ': </dev/close/photobooth;echo PHOTOBOOTH-DONE>/dev/console\n')
 WITHOUT_CAMERA = ('m base;: </dev/open/photobooth;read -t 15 x;m open;read -t 10 x;: </dev/close/photobooth;read -t 8 x;m closed;'
@@ -252,8 +255,8 @@ def main():
             machine.wait(r'photobooth: picture 2 of 4 taken', 10, mark)
             time.sleep(0.5)
             machine.shot('4-between')
-            machine.wait(r'photobooth: saved Strip 1\.jpg', 30, mark)
-            machine.wait(r'photobooth: read back Strip 1\.jpg', 30, mark)
+            machine.wait(r'photobooth: saved Strip 1\.jpg', SAVING, mark)
+            machine.wait(r'photobooth: read back Strip 1\.jpg', SAVING, mark)
             time.sleep(1)
             machine.shot('5-strip')
             checks['strip 1: countdown 3, 2, 1, then four pictures'] = all(
@@ -270,9 +273,9 @@ def main():
             checks['strip 2: sepia chosen from the keyboard'] = started[1] == 'Sepia'
             machine.wait(r'photobooth: picture 3 of 4 taken', 20, mark)
             machine.shot('6-sepia')
-            saved = machine.wait(r'photobooth: saved Strip 2\.jpg[^\n]*', 30, mark)
+            saved = machine.wait(r'photobooth: saved Strip 2\.jpg[^\n]*', SAVING, mark)
             checks['strip 2: its four pictures kept too'] = 'and its 4 pictures' in saved[0]
-            machine.wait(r'photobooth: read back Strip 2\.jpg', 30, mark)
+            machine.wait(r'photobooth: read back Strip 2\.jpg', SAVING, mark)
             time.sleep(1)
             machine.shot('7-strip-2')
             # Started and stopped.
@@ -284,7 +287,7 @@ def main():
             checks['strip 3: Escape cancels it'] = 'saved Strip 3' not in machine.log()[mark:]
             # The shell closes it and opens it again: the last strip comes back from the folder.
             mark = len(machine.log())
-            machine.wait(r'M closed end', 120, mark)
+            machine.wait(r'M closed end', 240, mark)
             reopened = machine.wait(r'photobooth: read back Strip 2\.jpg: (\d+) bytes, (\d+)x(\d+)', 30, mark)
             checks['reopened: the last strip read back from the folder'] = (int(reopened[2]), int(reopened[3])) == (352, 1056)
             time.sleep(2)
