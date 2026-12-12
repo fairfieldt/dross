@@ -79,11 +79,11 @@ drivers = [
     # are taken from the BIOS its USB keyboard emulation answers on the i8042's ports and collides with the EC
     # (vaio/HARDWARE.md, quirk 2), so each says when it has (`bios-usb`), and init waits for both before i8042d and
     # acpid's EC. If either never says (a controller that fails to start), the `send` below is skipped and acpid
-    # never touches the EC. Only one may hold `ethernet`, the AX88179 adapter's; which body port's controller it is on
-    # isn't known yet, so it is 00:0f.0's until the machine says otherwise. Neither holds a `block`: the data disk is
+    # never touches the EC. Only one may hold `ethernet`, the AX88179 adapter's: 00:14.0's, the controller the
+    # machine showed it on (behind the adapter's own hub; vaio/HARDWARE.md, "Restarts"). Neither holds a `block`: the data disk is
     # the file on C:, and a USB stick or the Memory Stick reader has no second fsd to serve it.
-    "service usbd %service=usbd-0f %controller=0x78 @seat=seat @ethernet=ethernet @resource/dma-physical=resource/dma-physical @usb-0f-taken=bios-usb",
-    "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @resource/dma-physical=resource/dma-physical @usb-14-taken=bios-usb",
+    "service usbd %service=usbd-0f %controller=0x78 @seat=seat @resource/dma-physical=resource/dma-physical @usb-0f-taken=bios-usb",
+    "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @ethernet=ethernet @resource/dma-physical=resource/dma-physical @usb-14-taken=bios-usb",
     "wait usb-0f-taken 10000", "wait usb-14-taken 10000",
     # The keyboard and the stick, on the embedded controller's i8042 interface (user/i8042d).
     "ioport i8042-data 0x60 1", "ioport i8042-command 0x64 1", "gsi i8042-keyboard 1 1", "gsi i8042-pointer 12 1",

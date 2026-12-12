@@ -176,7 +176,9 @@ pub mod pm {
 pub mod power {
     //! Ending a run. Under QEMU, its debug-exit device. On the machine: ACPI S5 to power off, and to restart the
     //! FADT's reset register if it has one, then the keyboard controller's reset line, then port 0xcf9, then a
-    //! fault the CPU can't deliver.
+    //! fault the CPU can't deliver. `end=cycle` ends a run with the machine switched off and on again by the
+    //! clock's alarm instead: a cold start, for what a warm restart doesn't clear (on the VAIO, the BIOS's "0211:
+    //! Keyboard error" after a system has set up the USB devices; vaio/HARDWARE.md, "Restarts").
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     use crate::cpu::{inb, inw, outb, outl, outw};
@@ -188,6 +190,17 @@ pub mod power {
     static SOFT_OFF: AtomicU64 = AtomicU64::new(0);
     /// How the firmware is told to hand over power management: bit 31, the command port << 8 | the value to write.
     static ACPI_ENABLE: AtomicU32 = AtomicU32::new(0);
+    /// The cycle's switch-off (`end=cycle`): S4 where the FADT says the clock's alarm wakes the machine from it, else
+    /// S5, in SOFT_OFF's layout.
+    static CYCLE_SLEEP: AtomicU64 = AtomicU64::new(0);
+    /// What the cycle's wake needs: the PM1a event block's port in bits 0-15 and its length in 16-23, the FADT's
+    /// DAY_ALRM in 24-31 and MON_ALRM in 32-39, the sleep state (4 or 5) in 40-47, and bit 63 set.
+    static CYCLE_WAKE: AtomicU64 = AtomicU64::new(0);
+    /// Seconds from the switch-off to the alarm.
+    const CYCLE_SECONDS: u32 = 10;
+    /// PM1 status's and enable's bits: the clock's alarm (RTC_STS, RTC_EN) and the wake (WAK_STS).
+    const RTC_EVENT: u16 = 1 << 10;
+    const WAKE_STATUS: u16 = 1 << 15;
     /// PM1 control's bit that says the hand-over is done.
     const SCI_EN: u16 = 1;
     const SLP_TYP_SHIFT: u16 = 10;
@@ -201,6 +214,15 @@ pub mod power {
         if pm1a != 0 {
             let value = 1 << 63 | (type_b as u64) << 40 | (type_a as u64) << 32 | (pm1b as u64) << 16 | pm1a as u64;
             SOFT_OFF.store(value, Ordering::Relaxed);
+        }
+    }
+    /// The cycle's sleep state (4 or 5), its PM1 control writes as `set_soft_off`'s, and its wake's registers.
+    pub fn set_cycle(state: u8, pm1a: u16, pm1b: u16, type_a: u8, type_b: u8, event: u16, event_length: u8, day: u8, month: u8) {
+        if pm1a != 0 && event != 0 && event_length >= 4 {
+            let sleep = 1 << 63 | (type_b as u64) << 40 | (type_a as u64) << 32 | (pm1b as u64) << 16 | pm1a as u64;
+            CYCLE_SLEEP.store(sleep, Ordering::Relaxed);
+            let wake = 1 << 63 | (state as u64) << 40 | (month as u64) << 32 | (day as u64) << 24 | (event_length as u64) << 16 | event as u64;
+            CYCLE_WAKE.store(wake, Ordering::Relaxed);
         }
     }
     pub fn set_acpi_enable(port: u16, value: u8) {
@@ -220,8 +242,23 @@ pub mod power {
         }
     }
 
-    /// Restarts the machine (a shell's reboot, the launcher's Restart).
+    /// The command line's `restart=cycle` (or `end=cycle`): every restart is `cycle`, the machine switched off and
+    /// on again by the clock's alarm, not a warm restart.
+    static CYCLE_ON_RESTART: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    pub fn set_cycle_on_restart() {
+        CYCLE_ON_RESTART.store(true, Ordering::Relaxed);
+    }
+
+    /// Restarts the machine (a shell's reboot, the launcher's Restart): warm, or with `restart=cycle` by `cycle`.
     pub fn reset() -> ! {
+        if CYCLE_ON_RESTART.load(Ordering::Relaxed) {
+            cycle()
+        }
+        warm_reset()
+    }
+
+    fn warm_reset() -> ! {
         crate::log_ring::finish();
         crate::arch::disable_interrupts();
         // SAFETY: each of these is a reset request on a PC; the first that works ends everything. The firmware's
@@ -258,43 +295,127 @@ pub mod power {
         crate::arch::disable_interrupts();
         let s5 = SOFT_OFF.load(Ordering::Relaxed);
         if s5 != 0 {
-            let ports = [(s5 as u16, (s5 >> 32) as u8), ((s5 >> 16) as u16, (s5 >> 40) as u8)];
-            // A BIOS that still has power management to itself (no ACPI service has taken it) needn't act on the
-            // sleep registers. Take it first, as ACPI says to, and give the BIOS three seconds to say it is done;
-            // then try the sleep either way.
-            let enable = ACPI_ENABLE.load(Ordering::Relaxed);
-            // SAFETY: PM1a control, and the firmware's own command port with the value it names for this.
-            unsafe {
-                if enable != 0 && inw(s5 as u16) & SCI_EN == 0 {
-                    outb((enable >> 8) as u16, enable as u8);
-                    let mut waited = 0;
-                    while inw(s5 as u16) & SCI_EN == 0 && waited < 300 {
-                        crate::time::delay_us(10_000);
-                        waited += 1;
-                    }
-                    if inw(s5 as u16) & SCI_EN != 0 {
-                        crate::println!("pc: the firmware handed over power management for the power-off");
-                    } else {
-                        crate::println!("pc: the firmware kept power management for 3 s after being asked for it");
-                    }
-                }
-            }
-            // SAFETY: the PM1 control ports and sleep types the firmware describes; this ends everything. SLP_TYP is
-            // set first, then SLP_EN with it, as ACPI orders the writes; PM1b (if any) with PM1a.
-            unsafe {
-                for enable in [0, SLP_EN] {
-                    for (port, kind) in ports.into_iter().filter(|(port, _)| *port != 0) {
-                        let kept = inw(port) & !(SLP_TYP_MASK | SLP_EN);
-                        outw(port, kept | ((kind as u16) << SLP_TYP_SHIFT & SLP_TYP_MASK) | enable);
-                    }
-                }
-            }
+            take_power_management(s5 as u16, "power-off");
+            sleep(s5);
             crate::time::delay_us(1_000_000);
             crate::println!("pc: still running a second after ACPI S5; halted");
         } else {
             crate::println!("pc: no ACPI S5 described; halted (safe to switch off)");
         }
         crate::cpu::halt_forever()
+    }
+
+    /// A BIOS that still has power management to itself (no ACPI service has taken it) needn't act on the sleep
+    /// registers. Takes it first, as ACPI says to, and gives the BIOS three seconds to say it is done.
+    fn take_power_management(pm1a: u16, why: &str) {
+        let enable = ACPI_ENABLE.load(Ordering::Relaxed);
+        // SAFETY: PM1a control, and the firmware's own command port with the value it names for this.
+        unsafe {
+            if enable != 0 && inw(pm1a) & SCI_EN == 0 {
+                outb((enable >> 8) as u16, enable as u8);
+                let mut waited = 0;
+                while inw(pm1a) & SCI_EN == 0 && waited < 300 {
+                    crate::time::delay_us(10_000);
+                    waited += 1;
+                }
+                if inw(pm1a) & SCI_EN != 0 {
+                    crate::println!("pc: the firmware handed over power management for the {why}");
+                } else {
+                    crate::println!("pc: the firmware kept power management for 3 s after being asked for it");
+                }
+            }
+        }
+    }
+
+    /// Writes a sleep state's PM1 control values (SOFT_OFF's layout): SLP_TYP first, then SLP_EN with it, as ACPI
+    /// orders the writes; PM1b (if any) with PM1a.
+    fn sleep(writes: u64) {
+        let ports = [(writes as u16, (writes >> 32) as u8), ((writes >> 16) as u16, (writes >> 40) as u8)];
+        // SAFETY: the PM1 control ports and sleep types the firmware describes; this ends everything.
+        unsafe {
+            for enable in [0, SLP_EN] {
+                for (port, kind) in ports.into_iter().filter(|(port, _)| *port != 0) {
+                    let kept = inw(port) & !(SLP_TYP_MASK | SLP_EN);
+                    outw(port, kept | ((kind as u16) << SLP_TYP_SHIFT & SLP_TYP_MASK) | enable);
+                }
+            }
+        }
+    }
+
+    fn cmos_read(register: u8) -> u8 {
+        // SAFETY: the CMOS index and data ports, with interrupts off; bit 7 clear keeps NMIs on.
+        unsafe {
+            outb(0x70, register);
+            inb(0x71)
+        }
+    }
+
+    fn cmos_write(register: u8, value: u8) {
+        // SAFETY: as cmos_read; the registers written are the clock's alarm and register B's alarm bit.
+        unsafe {
+            outb(0x70, register);
+            outb(0x71, value);
+        }
+    }
+
+    /// Switches the machine off with the clock's alarm set CYCLE_SECONDS ahead and enabled as a wake event, so it
+    /// comes on again by itself: ACPI S4 where the FADT says the alarm wakes from it, else S5. The day-of-month and
+    /// month alarms (the FADT's DAY_ALRM, MON_ALRM) are set too where the clock has them: left as the BIOS has them,
+    /// the alarm may never match (the VAIO's BIOS leaves day 13). Restarts warm if nothing describes that, or if the
+    /// machine is still running 3 seconds after.
+    pub fn cycle() -> ! {
+        crate::log_ring::finish();
+        crate::arch::disable_interrupts();
+        let (writes, wake) = (CYCLE_SLEEP.load(Ordering::Relaxed), CYCLE_WAKE.load(Ordering::Relaxed));
+        if writes == 0 || wake == 0 {
+            crate::println!("pc: no ACPI sleep state the clock can wake described; restarting instead");
+            warm_reset()
+        }
+        let (event, length) = (wake as u16, (wake >> 16) as u8);
+        let (day_register, month_register, state) = ((wake >> 24) as u8, (wake >> 32) as u8, (wake >> 40) as u8);
+        take_power_management(writes as u16, "switch-off");
+        for _ in 0..100_000 {
+            if cmos_read(0x0a) & 0x80 == 0 {
+                break;
+            }
+        }
+        let format = cmos_read(0x0b);
+        let now = acpi::rtc::Time {
+            second: cmos_read(0x00),
+            minute: cmos_read(0x02),
+            hour: cmos_read(0x04),
+            day: cmos_read(0x07),
+            month: cmos_read(0x08),
+        };
+        let at = acpi::rtc::alarm(now, format, CYCLE_SECONDS);
+        cmos_write(0x01, at.second);
+        cmos_write(0x03, at.minute);
+        cmos_write(0x05, at.hour);
+        if day_register != 0 {
+            // Register D (0x0d, the usual place) keeps its top two bits: VRT, read-only, and one reserved.
+            let kept = if day_register == 0x0d { cmos_read(0x0d) & 0xc0 } else { 0 };
+            cmos_write(day_register, kept | at.day);
+        }
+        if month_register != 0 {
+            cmos_write(month_register, at.month);
+        }
+        cmos_read(0x0c); // clears the flags already raised
+        cmos_write(0x0b, format | acpi::rtc::ALARM_ON);
+        // SAFETY: PM1a status (write 1 to clear) and enable, the second half of the event block.
+        unsafe {
+            outw(event, RTC_EVENT | WAKE_STATUS);
+            let enable = event + length as u16 / 2;
+            outw(enable, inw(enable) | RTC_EVENT);
+        }
+        crate::println!(
+            "pc: switching off (ACPI S{state}); the clock's alarm at {:02x}:{:02x}:{:02x} (day {:#x}) switches the machine on",
+            at.hour, at.minute, at.second, at.day
+        );
+        crate::time::delay_us(500_000);
+        sleep(writes);
+        crate::time::delay_us(3_000_000);
+        crate::println!("pc: still running 3 s after ACPI S{state}; restarting instead");
+        warm_reset()
     }
 
     /// The command line's `end=halt`: every run ends halted with its log on the screen, a passed one too.
@@ -314,15 +435,18 @@ pub mod power {
         RESET_AT_END.store(hold_seconds.min(3600), Ordering::Relaxed);
     }
 
+
+
     /// Ends the run, which passed if `ok`. On the machine a passed run powers off, and a failed one halts with its
     /// last lines on the screen, the only place this machine can show them (`end=halt`: a passed one too;
-    /// `end=reset`: either restarts the machine).
+    /// `end=reset`: either restarts the machine; `end=cycle`: either switches it off and on again).
     pub fn off(ok: bool) -> ! {
         crate::log_ring::finish();
         debug_exit(ok);
         let hold = RESET_AT_END.load(Ordering::Relaxed);
         if hold != u64::MAX {
-            crate::println!("pc: the run {}; restarting in {hold} s", if ok { "passed" } else { "failed" });
+            let next = if CYCLE_ON_RESTART.load(Ordering::Relaxed) { "switching off and on again" } else { "restarting" };
+            crate::println!("pc: the run {}; {next} in {hold} s", if ok { "passed" } else { "failed" });
             for _ in 0..hold {
                 crate::time::delay_us(1_000_000);
             }
@@ -374,8 +498,17 @@ extern "C" fn pc_boot(magic: u32, info: u32) -> ! {
     for word in info.command_line().split_whitespace() {
         match word {
             "end=halt" => power::set_halt_at_end(),
-            "end=reset" => power::set_reset_at_end(
-                info.command_line().split_whitespace().find_map(|w| w.strip_prefix("end-hold=")?.parse().ok()).unwrap_or(20)),
+            // end=cycle is end=reset with restart=cycle.
+            "end=reset" | "end=cycle" => {
+                let hold = info.command_line().split_whitespace().find_map(|w| w.strip_prefix("end-hold=")?.parse().ok());
+                power::set_reset_at_end(hold.unwrap_or(20));
+                if word == "end=cycle" {
+                    power::set_cycle_on_restart()
+                }
+            }
+            // Every restart a switch-off and the clock's alarm (power::cycle): the VAIO's GRUB entries give it, for
+            // the BIOS's "0211: Keyboard error" after a warm one (vaio/HARDWARE.md, "Restarts").
+            "restart=cycle" => power::set_cycle_on_restart(),
             // The console's large letters on any screen: for a camera reading a small panel (the VAIO's 1280x600
             // gives 80 columns and 18 rows).
             "font=large" => crate::fbcon::use_large_font(),

@@ -24,7 +24,7 @@ from this machine, fetched there by a small VBScript; the server listens only wh
   xp.py install KERNEL BUNDLE G2LDR G2LDR_MBR [--data DATA_IMG [--replace-data]]
   xp.py uninstall [--remove-data]
   xp.py setup                 (once, after install: for `boot`)
-  xp.py boot KERNEL BUNDLE [--args WORDS] [--watchdog-minutes N] [--xp-restart]
+  xp.py boot KERNEL BUNDLE [--args WORDS] [--end cycle|reset] [--watchdog-minutes N] [--xp-restart]
                               (one run of a kit with nobody there; back in XP after)
   xp.py run COMMAND...        (one cmd.exe command line, for looking around)
   xp.py fetch REMOTE LOCAL    (a file from the VAIO, byte for byte)
@@ -99,10 +99,14 @@ def grub_cfg(halt=False):
     button) brings the machine back to XP. Otherwise the default is XP once `setup` has set dross_default=xp, and
     Dross before that, with 3 seconds to choose another."""
     import disk
-    menu = disk.GRUB_CFG.replace('multiboot /dross/kernel\n', 'multiboot /dross/kernel end=halt\n') if halt else disk.GRUB_CFG
+    # Every restart on the machine is a switch-off and the clock's alarm (restart=cycle): a warm one after USB drivers
+    # have run stops in the BIOS at "0211: Keyboard error" until F1 (HARDWARE.md, "Restarts").
+    menu = disk.GRUB_CFG.replace('multiboot /dross/kernel\n', 'multiboot /dross/kernel restart=cycle\n')
+    if halt:
+        menu = menu.replace('multiboot /dross/kernel restart=cycle\n', 'multiboot /dross/kernel restart=cycle end=halt\n')
     return menu + f"""
 # One run for vaio/xp.py `boot`: the kernel restarts the machine when the run ends, passed or failed (end=reset), and
-# draws large letters for the camera (font=large); dross_args adds to that.
+# draws large letters for the camera (font=large); dross_args adds to that (`boot` gives end=cycle there, which wins).
 menuentry 'Dross, once' --id once {{
     multiboot /dross/kernel end=reset font=large ${{dross_args}}
     module /dross/bundle
@@ -659,7 +663,8 @@ def load_restart_driver(xp, driver):
     print(f"xp.py: {RESTART_SERVICE} loaded: XP's restart switches the machine off, the clock's alarm on again")
 
 
-def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST, restart_driver=RESTART_DRIVER_BUILT):
+def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST, restart_driver=RESTART_DRIVER_BUILT,
+         end='cycle'):
     """One run of KERNEL and BUNDLE with nobody there: puts them on C:, sets dross_once=1 (and the watchdog, unless
     0 minutes), restarts XP (switched off and on by RESTART_DRIVER; None: XP's own restart), and waits for XP's
     telnet to answer again. Returns whether GRUB took the run (it leaves dross_once=0) and the seconds XP was
@@ -674,7 +679,9 @@ def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST, resta
         cfg = Path(scratch) / 'grub.cfg'
         cfg.write_text(grub_cfg())
         put(xp, {kernel: FILES['kernel'], bundle: FILES['bundle'], cfg: FILES['grub.cfg']})
-    values = {'dross_default': 'xp', 'dross_once': 1, 'dross_args': arguments}
+    # How the run ends: `cycle`, the machine switched off and on again by the clock's alarm (a warm restart after a
+    # system has set up the USB devices stops in the BIOS at "0211: Keyboard error" as it does after XP), or `reset`.
+    values = {'dross_default': 'xp', 'dross_once': 1, 'dross_args': f'end={end} {arguments}'.strip()}
     if watchdog_minutes:
         values['dross_watchdog'] = watchdog_value(watchdog_minutes * 60)
     if restart_driver is not None:
@@ -877,6 +884,9 @@ def main():
     b.add_argument('kernel', type=Path)
     b.add_argument('bundle', type=Path)
     b.add_argument('--args', default='', help='more of the kernel\'s command line (end=reset font=large are given)')
+    b.add_argument('--end', choices=('cycle', 'reset'), default='cycle', help='how the run ends: the machine switched '
+                   'off and on again by the clock\'s alarm (cycle), or restarted (reset; after USB drivers have run '
+                   'the BIOS stops at "0211: Keyboard error" until F1)')
     b.add_argument('--watchdog-minutes', type=int, default=10, help='restart the machine after this long whatever '
                    'happens (the chipset\'s watchdog; 0: not armed)')
     b.add_argument('--xp-restart', action='store_true', help='XP restarts the machine itself, not by switching it '
@@ -905,7 +915,7 @@ def main():
             probe(xp, args.directory, args.driver)
         elif args.command == 'boot':
             took, _ = boot(xp, args.kernel, args.bundle, args.args, args.watchdog_minutes, args.host,
-                           None if args.xp_restart else args.restart_driver)
+                           None if args.xp_restart else args.restart_driver, args.end)
             sys.exit(0 if took else 1)
         elif args.command == 'run':
             output, status = xp.run(' '.join(args.words), 600)

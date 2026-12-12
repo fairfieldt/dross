@@ -3,7 +3,8 @@
 //! FADT's PM1 control, SMI command and reset register.
 
 use acpi::fadt::Fadt;
-use acpi::{s5_sleep_type, Gas, Sdt};
+use acpi::rtc::{self, Time};
+use acpi::{s5_sleep_type, sleep_type, Gas, Sdt};
 
 fn table(name: &str) -> Vec<u8> {
     std::fs::read(format!("{}/tests/vaio-c1msx/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -33,10 +34,33 @@ fn fadt() {
     assert_eq!((f.smi_command, f.acpi_enable), (0xb1, 0xf0));
     // Restart through the keyboard controller's reset line.
     assert_eq!(f.reset, Some((Gas { space: Gas::IO, bit_width: 8, bit_offset: 0, access_size: 0, address: 0x64 }, 0xfe)));
+    // PM1 status at 0x8000 and enable at 0x8002.
+    assert_eq!(f.pm1_event_length, 4);
+    // The clock's alarm wakes the machine from S4, and it has a day-of-month alarm: register D's bits 0-5, where the
+    // BIOS leaves 13 (vaio/HARDWARE.md, "Restarts").
+    assert_ne!(f.flags & Fadt::RTC_S4, 0);
+    assert_eq!((f.day_alarm, f.month_alarm), (0x0d, 0));
 }
 
 #[test]
 fn soft_off() {
     // Name (_S5_, Package (0x04) { 0x05, 0x05, 0x00, 0x00 }): SLP_TYP 5 in PM1a and PM1b.
     assert_eq!(s5_sleep_type(&table("DSDT")), Some((5, 5)));
+    // Name (_S4_, Package (0x04) { 0x04, 0x04, 0x00, 0x00 }): the cycle's switch-off (`end=cycle`).
+    assert_eq!(sleep_type(&table("DSDT"), b"_S4_"), Some((4, 4)));
+}
+
+#[test]
+fn alarm() {
+    let t = |second, minute, hour, day, month| Time { second, minute, hour, day, month };
+    // The VAIO's clock: BCD, 24-hour (register B 0x02).
+    assert_eq!(rtc::alarm(t(0x21, 0x12, 0x23, 0x01, 0x01), 0x02, 10), t(0x31, 0x12, 0x23, 0x01, 0x01));
+    assert_eq!(rtc::alarm(t(0x55, 0x59, 0x23, 0x01, 0x01), 0x02, 10), t(0x05, 0x00, 0x00, 0, 0));
+    assert_eq!(rtc::alarm(t(0x55, 0x59, 0x09, 0x31, 0x12), 0x02, 10), t(0x05, 0x00, 0x10, 0x31, 0x12));
+    // 12-hour BCD: 12:59:55 PM is 0x92, then 1 PM; 11:59:55 AM is 12 PM; 11:59:55 PM is past midnight, 12 AM.
+    assert_eq!(rtc::alarm(t(0x55, 0x59, 0x92, 7, 3), 0, 10), t(0x05, 0x00, 0x81, 7, 3));
+    assert_eq!(rtc::alarm(t(0x55, 0x59, 0x11, 7, 3), 0, 10), t(0x05, 0x00, 0x92, 7, 3));
+    assert_eq!(rtc::alarm(t(0x55, 0x59, 0x91, 7, 3), 0, 10), t(0x05, 0x00, 0x12, 0, 0));
+    // Binary, 24-hour.
+    assert_eq!(rtc::alarm(t(50, 30, 22, 13, 6), rtc::BINARY | rtc::HOURS_24, 10), t(0, 31, 22, 13, 6));
 }
