@@ -19,7 +19,7 @@ import app_catalog
 DROSS = app_catalog.DROSS
 # Every builder that makes a desktop image, and the shared tools they use.
 BUILDERS = ['deck/build-desktop.py', 'desktop/tools/build-mac-desktop.py', 'rv64/build-graph.py', 'aarch64/build-desktop.py',
-            'aarch64/apple/desktop.py', 'desktop/tools/package_apps.py', 'desktop/tools/ship.py']
+            'aarch64/apple/desktop.py', 'desktop/tools/package_apps.py', 'desktop/tools/ship.py', 'i586/build-graph.py']
 
 
 def bundle(modules):
@@ -68,15 +68,16 @@ class Catalog(unittest.TestCase):
     def test_it_loads_and_validates(self):
         catalog = app_catalog.load()
         self.assertGreaterEqual(len(catalog['apps']), 13)
-        self.assertEqual(set(catalog['platforms']), {'deck', 'indite', 'five', 'aarch64', 'x86-vm', 'hallow', 'phone'})
+        self.assertEqual(set(catalog['platforms']), {'deck', 'indite', 'five', 'aarch64', 'x86-vm', 'hallow', 'phone', 'vaio'})
 
     def test_every_xtask_desktop_is_a_catalog_platform(self):
         source = (DROSS / 'xtask/src/main.rs').read_text()
         body = source[source.index('fn desktop_image'):]
         body = body[:body.index('\n}\n')]
         named = set(re.findall(r'"([a-z0-9-]+)"', body.split('match o.platform')[1])) - {'--check', '--bench', '--s3-cycles'}
-        # five-vm is Five's graph on QEMU and carries Five's catalog (xtask's image check maps it to five).
-        named = {'five' if name == 'five-vm' else name for name in named}
+        # five-vm is Five's graph on QEMU and carries Five's catalog (xtask's image check maps it to five), as vaio-vm
+        # does the VAIO's.
+        named = {{'five-vm': 'five', 'vaio-vm': 'vaio'}.get(name, name) for name in named}
         platforms = app_catalog.load()['platforms']
         self.assertEqual(named, set(platforms))
 
