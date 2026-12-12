@@ -15,6 +15,15 @@ ports and line 14, as the VAIO's ALi M5229 is in compatibility mode. Each case b
            image afterwards
   tcg      `disk` under TCG with a Pentium CPU model, which faults on any instruction a Pentium lacks
 
+The same by bus-master DMA (`%dma=udma`, with pcid in the bundle), on QEMU's PIIX3 as the firmware left it:
+  dma          `disk` with a CD drive as the slave, which stays in programmed I/O
+  dma-lba48    `lba48`, in READ and WRITE DMA EXT past sector 2^28
+  dma-restart  `restart`
+  dma-stall    `disk` on an image QEMU throttles to 2 KiB/s, so that the second DMA command doesn't end in its 30
+               seconds: atad resets the channel and goes on in programmed I/O, and once it says so the throttle is
+               lifted (through QEMU's monitor) and the run must end as `disk` does
+  dma-tcg      `dma` under TCG
+
 From the Mac (never QEMU here): build, copy to a KVM host, run there and bring the logs to target/atad-logs:
   user/atad/test-qemu.py remote voyage.tdf.sh /storage/scratch/vaio-c1msx-pata [CASE...]
 Or by halves: `test-qemu.py build OUT` where the toolchain is, then `OUT/test-qemu.py run OUT [CASE...]` on the host.
@@ -25,6 +34,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -42,14 +52,19 @@ ioport ata-control 0x3f6 1
 gsi ata-irq 14 1
 '''
 ATAD = ('service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 '
-        '{clients} {writable}%stop-ms=15000 %end-stop=1\n')
+        '{clients} {writable}%stop-ms=15000 %end-stop=1{dma}\n')
+DMA = ' %dma=udma @resource/dma-physical=resource/dma-physical'
+# What the stalled DMA case throttles its image to, in bytes a second: one command of 128 KiB takes a minute.
+STALL_BPS = 2048
 
 
 class Case:
-    def __init__(self, name, master=None, slave=None, writable=True, mode='disk', accel='kvm', timeout=120):
-        """`master` and `slave`: a disk's size in sectors, 'cdrom', or None for nothing at the position."""
+    def __init__(self, name, master=None, slave=None, writable=True, mode='disk', accel='kvm', timeout=120, dma=False,
+                 stall=False):
+        """`master` and `slave`: a disk's size in sectors, 'cdrom', or None for nothing at the position. `dma`: atad
+        asks for DMA; `stall`: the master's image is throttled until atad says DMA has ended."""
         self.name, self.master, self.slave, self.writable, self.mode = name, master, slave, writable, mode
-        self.accel, self.timeout = accel, timeout
+        self.accel, self.timeout, self.dma, self.stall = accel, timeout, dma, stall
 
     def drives(self):
         return [(index, drive) for index, drive in enumerate([self.master, self.slave]) if drive is not None]
@@ -67,7 +82,7 @@ class Case:
         lines += [f'channel disk{index}' for index in self.positions()]
         if self.mode == 'restart':
             lines += ['channel control', 'initctl control']
-        lines.append(ATAD.format(clients=clients, writable='%writable=1 ' if self.writable else '').rstrip('\n'))
+        lines.append(ATAD.format(clients=clients, writable='%writable=1 ' if self.writable else '', dma=DMA if self.dma else '').rstrip('\n'))
         for index in self.positions():
             drive = [self.master, self.slave][index]
             if self.mode == 'restart':
@@ -88,6 +103,11 @@ CASES = [
     Case('empty'),
     Case('restart', master=64 * MIB // SECTOR, mode='restart'),
     Case('tcg', master=64 * MIB // SECTOR, accel='tcg', timeout=900),
+    Case('dma', master=64 * MIB // SECTOR, slave='cdrom', dma=True),
+    Case('dma-lba48', master=200 * 1024 * MIB // SECTOR, dma=True),
+    Case('dma-restart', master=64 * MIB // SECTOR, mode='restart', dma=True),
+    Case('dma-stall', master=64 * MIB // SECTOR, dma=True, stall=True, timeout=240),
+    Case('dma-tcg', master=64 * MIB // SECTOR, slave='cdrom', dma=True, accel='tcg', timeout=900),
 ]
 
 BASE = bytes(at * 31 & 255 for at in range(SECTOR))
@@ -125,7 +145,8 @@ def build(out):
         conf = out / f'{case.name}.conf'
         conf.write_text(case.conf())
         bundle = f'atad-{case.name}'
-        run(DROSS / 'i586/build.sh', 'bundle', bundle, conf, 'atad', 'atad=ata-check', cwd=DROSS)
+        packages = ['pcid'] * case.dma + ['atad', 'atad=ata-check']
+        run(DROSS / 'i586/build.sh', 'bundle', bundle, conf, *packages, cwd=DROSS)
         for suffix in ('kernel', 'bundle'):
             shutil.copy(DROSS / f'target/i586/{bundle}.{suffix}', out / f'{bundle}.{suffix}')
     shutil.copy(DROSS / 'i586/run-qemu.sh', out / 'run-qemu.sh')
@@ -207,11 +228,14 @@ def check_log(case, text):
             return f'the {names[index]} is "{found}", not the refused CD drive'
         if drive is None and found != 'no device':
             return f'the {names[index]} is "{found}" where there is none'
-    stops = re.findall(r'atad: run (\d+) stopped as asked: flushed=(\d) parked=(\d) quiet=(\d); (\d+) commands, (\d+) interrupts', text)
+    stops = re.findall(r'atad: run (\d+) stopped as asked: flushed=(\d) parked=(\d) quiet=(\d); (\d+) commands, (\d+) interrupts'
+                       r'.*, (\d+) by DMA(.*)', text)
     if not stops or stops[-1][1:4] != ('1', '1', '1'):
         return f'no clean stop at the end: {stops}'
     if any(isinstance(drive, int) for drive in (case.master, case.slave)) and int(stops[-1][5]) == 0:
         return 'no interrupt served'
+    if (wrong := check_dma(case, text, stops)) is not None:
+        return wrong
     checkers = re.findall(r'ata-check: (\w+): (\d+) passed, (\d+) failed', text)
     if len(checkers) != len(case.positions()) or any(failed != '0' for *_, failed in checkers):
         return f'ata-check: {checkers}'
@@ -224,6 +248,49 @@ def check_log(case, text):
     return None
 
 
+def check_dma(case, text, stops):
+    """None if DMA went as the case has it: never asked for, or set up on the PIIX3 with the master in Ultra DMA 5,
+    the last run's data moved by DMA and its memory given back, and DMA ended only where the case stalls it."""
+    by_dma, after = int(stops[-1][6]), stops[-1][7]
+    if not case.dma:
+        if 'DMA on' in text or by_dma != 0 or after:
+            return 'DMA where none was asked for'
+        return None
+    if not re.search(r'atad: DMA on 00:01\.1 \(8086:7010 revision 0x[0-9a-f]{2}\), bus-master ports 0x[0-9a-f]+: the '
+                     r'controller\'s timing as the firmware left it', text):
+        return 'atad did not set DMA up on the PIIX3'
+    if not re.search(r'atad: master: .*, Ultra DMA 5$', text, re.MULTILINE):
+        return 'the master is not driven in Ultra DMA 5'
+    if case.slave is not None and re.search(r'atad: slave: .*Ultra DMA', text):
+        return 'the slave is driven by DMA'
+    if by_dma == 0 or after != '; bus mastering off, DMA memory given back':
+        return f'the last run moved {by_dma} commands by DMA and ended with "{after}"'
+    ended = 'DMA ends for this run' in text
+    if case.stall:
+        stalled = re.search(r'atad: master: READ DMA of \d+ sectors at \d+: not ended in time, status 0x[0-9a-f]+ \([^)]*\); '
+                            r'attempt 1, sending it again', text)
+        if not (stalled and ended):
+            return 'no DMA command stalled and handed the run to programmed I/O'
+    elif ended:
+        return 'DMA ended where nothing stalled it'
+    return None
+
+
+def lift_throttle(monitor):
+    """Has QEMU's monitor at the socket `monitor` lift the master image's throttle; returns what it answered."""
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(10)
+        connection.connect(str(monitor))
+        answer = b''
+        for command in (None, b'block_set_io_throttle ide0-hd0 0 0 0 0 0 0\n'):
+            if command is not None:
+                connection.sendall(command)
+            while not answer.endswith(b'(qemu) '):
+                answer += connection.recv(4096)
+            answer += b'\n'
+    return answer.decode(errors='replace')
+
+
 def boot(case, directory, logs):
     started = time.monotonic()
     prepare(case, directory)
@@ -234,14 +301,35 @@ def boot(case, directory, logs):
         if drive == 'cdrom':
             arguments += ['-drive', f'if=ide,index={index},media=cdrom']
         else:
-            arguments += ['-drive', f'file={case.image(index)},if=ide,index={index},format=raw']
+            throttle = f',throttling.bps-total={STALL_BPS}' if case.stall and index == 0 else ''
+            arguments += ['-drive', f'file={case.image(index)},if=ide,index={index},format=raw{throttle}']
+    monitor = directory / f'{case.name}.monitor'
+    if case.stall:
+        monitor.unlink(missing_ok=True)
+        arguments += ['-monitor', f'unix:{monitor},server=on,wait=off']
     log = logs / f'{time.strftime("%Y%m%d-%H%M%S")}-{case.name}.log'
     environment = {**os.environ, 'ACCEL': case.accel, 'TIMEOUT': str(case.timeout)}
     bundle = f'atad-{case.name}'
-    result = subprocess.run(['sh', 'run-qemu.sh', f'{bundle}.kernel', f'{bundle}.bundle', str(log), *arguments],
-                            cwd=directory, env=environment, capture_output=True, text=True)
-    text = log.read_text(errors='replace')
-    failure = None if result.returncode == 0 else f'run-qemu.sh: {result.stderr.strip()}'
+    # Watched from the start: run-qemu.sh empties it only once QEMU's arguments are worked out.
+    log.write_text('')
+    qemu = subprocess.Popen(['sh', 'run-qemu.sh', f'{bundle}.kernel', f'{bundle}.bundle', str(log), *arguments],
+                            cwd=directory, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    lifted = None
+    if case.stall:
+        while qemu.poll() is None and 'DMA ends for this run' not in log.read_text(errors='replace'):
+            time.sleep(0.2)
+        if qemu.poll() is None:
+            lifted = lift_throttle(monitor)
+            print(f'{case.name}: throttle lifted after {time.monotonic() - started:.0f} s', flush=True)
+    _, errors = qemu.communicate()
+    monitor.unlink(missing_ok=True)
+    # The kernel's serial lines end in CR LF.
+    text = log.read_text(errors='replace').replace('\r\n', '\n')
+    failure = None if qemu.returncode == 0 else f'run-qemu.sh: {errors.strip()}'
+    if case.stall and lifted is None:
+        failure = failure or 'QEMU ended before atad ended DMA'
+    elif lifted is not None and 'Error' in lifted:
+        failure = failure or f'the monitor answered: {lifted.strip()}'
     failure = failure or check_log(case, text) or check_image(case, directory, text, before)
     print(f'{case.name}: {"PASS" if failure is None else "FAIL: " + failure} in {time.monotonic() - started:.0f} s; '
           f'log {log}', flush=True)
