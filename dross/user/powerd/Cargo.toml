@@ -25,6 +25,14 @@ test = false
 bench = false
 required-features = ["native"]
 
+# How fast the CPU's speed follows work and input under LongRun (vaio/longrun.conf).
+[[bin]]
+name = "cpu-speed-check"
+path = "src/bin/cpu-speed-check.rs"
+test = false
+bench = false
+required-features = ["native"]
+
 [dependencies]
 dross-rt = { path = "../rt", default-features = false }
 dross-abi = { path = "../../abi" }

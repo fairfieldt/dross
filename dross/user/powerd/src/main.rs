@@ -37,9 +37,35 @@ impl powerd::suspend::Participants for Participants {
         powerd::participant::Reply::decode(&bytes[..n], h, request)
     }
 }
-// Its main thread reached at most 8 KiB of stack on vaio-vm: 128 KiB on 32-bit, where the 1 MiB every
-// process had adds up (dross_rt::main!).
-dross_rt::main!(main, stack = 128 << 10);
+// Its main thread reached at most 6.1 KiB of stack on the VAIO (the memory census, 2026-12-12): 64 KiB on
+// 32-bit, where the 1 MiB every process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 64 << 10);
+
+/// Sets the CPU's window when the policy wants another (cpu_performance.rs).
+fn steer_cpu(
+    resource: Option<Handle>,
+    policy: &mut powerd::cpu_performance::Policy,
+    logged: &mut powerd::cpu_performance::Logged,
+    power: Option<powerd::cpu_performance::Power>,
+    now: u64,
+) {
+    let (Some(resource), Some(window)) = (resource, policy.due(power, now)) else { return };
+    let result = sys::set_cpu_performance(resource, window.low, window.high, window.preference);
+    policy.done(window, result);
+    if !logged.wanted(window, result) {
+        return;
+    }
+    let (low, high, leaning) = window.describe();
+    let reason = if window == powerd::cpu_performance::Window::INTERACTIVE {
+        "in use".into()
+    } else {
+        power.map_or(alloc::string::String::from("power source not known"), |p| alloc::format!("on {p:?}"))
+    };
+    match (result, sys::cpu_performance()) {
+        (Ok(()), Ok(s)) => println!("powerd: cpu window {low}-{high}% {leaning}, {reason}; {} MHz {} mV", s.mhz, s.millivolts),
+        (result, state) => println!("powerd: cpu window {low}-{high}% {leaning}, {reason}: {result:?}; now {state:?}"),
+    }
+}
 
 fn take(b: &mut Bootstrap, name: &str) -> Option<OwnedHandle> {
     let index = b.handles.iter().position(|(n, _)| n == name)?;
@@ -284,12 +310,16 @@ fn main(boot: Handle) -> i32 {
     let mut reported = None;
     let mut query_at = 0;
     println!("powerd: {source_name}; suspend unsupported");
-    // The CPU's performance window by power source (cpu_performance.rs), where the graph grants it.
+    // The CPU's performance window, held at the top while the machine is in use (`activity`) and otherwise by power
+    // source (cpu_performance.rs), where the graph grants it.
     let cpu_performance = b.handle("cpu-performance");
     let mut cpu_policy = powerd::cpu_performance::Policy::new();
+    let mut cpu_logged = powerd::cpu_performance::Logged::default();
+    // Input the display's idle policy hasn't seen yet: it looks only while the machine isn't suspended.
+    let mut display_used = false;
     if cpu_performance.is_some() {
         let state = sys::cpu_performance();
-        cpu_policy.done(None, state.map(|_| ()));
+        cpu_policy.started(state);
         match state {
             Ok(s) => println!(
                 "powerd: cpu {} MHz {} mV ({}%) in {}-{}% {}, {} speeds from {} to {} MHz",
@@ -333,6 +363,22 @@ fn main(boot: Handle) -> i32 {
                 Err(error) => println!("powerd: stopping for a restart; handoff refused {error:?}, clients reconnect"),
             }
             return 0;
+        }
+        // The window server's reports first, and the CPU's window with them, before anything slower this turn: the
+        // window server reports an input before it hands the input on, so this runs before the program it goes to.
+        if let Some(channel) = activity {
+            let mut bytes = [0u8; 5];
+            let mut used = false;
+            while let Ok((n, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
+                display_used |= &bytes[..n] == b"used";
+                used |= matches!(&bytes[..n], b"used" | b"drew");
+            }
+            if used {
+                let now = sys::clock();
+                cpu_policy.used(now);
+                let power = snapshot.as_ref().and_then(powerd::cpu_performance::Power::of);
+                steer_cpu(cpu_performance, &mut cpu_policy, &mut cpu_logged, power, now);
+            }
         }
         if let Some(retained) = &mut retained {
             retained.step();
@@ -479,11 +525,7 @@ fn main(boot: Handle) -> i32 {
             }
         }
         if let (Some(index), true) = (display, suspend.state() != powerd::suspend::State::Suspended) {
-            let mut used = false;
-            let mut bytes = [0u8; 5];
-            while let Some(Ok((n, 0))) = activity.map(|channel| sys::channel_read(channel, &mut bytes, &mut [], 0)) {
-                used |= &bytes[..n] == b"used";
-            }
+            let used = core::mem::take(&mut display_used);
             let on_battery = snapshot.is_some_and(|s| {
                 s.valid & powerd::battery::ADAPTER_ONLINE != 0 && s.flags & powerd::battery::ADAPTER_ONLINE == 0
             });
@@ -544,18 +586,9 @@ fn main(boot: Handle) -> i32 {
                 }
             }
         }
+        // A hold's end, or a new power source.
         let power = snapshot.as_ref().and_then(powerd::cpu_performance::Power::of);
-        if let (Some(resource), Some((power, window))) = (cpu_performance, cpu_policy.due(power)) {
-            let result = sys::set_cpu_performance(resource, window.low, window.high, window.preference);
-            cpu_policy.done(Some(power), result);
-            match (result, sys::cpu_performance()) {
-                (Ok(()), Ok(s)) => println!(
-                    "powerd: cpu window {}-{}% {} on {:?}; {} MHz {} mV",
-                    s.low, s.high, if s.performance { "performance" } else { "economy" }, power, s.mhz, s.millivolts
-                ),
-                (result, state) => println!("powerd: cpu window {window:?} on {power:?}: {result:?}; now {state:?}"),
-            }
-        }
+        steer_cpu(cpu_performance, &mut cpu_policy, &mut cpu_logged, power, sys::clock());
         if let Some(owner) = &mut charging {
             owner.poll();
         }
@@ -585,6 +618,8 @@ fn main(boot: Handle) -> i32 {
             // it was, 0 where there never was one, which made this a 5 ms turn (200 wakes a second on the VAIO's VM).
             let query_at = if source.lost() { u64::MAX } else { query_at };
             let until = query_at.min(charge_at).min(watches.unwrap_or(u64::MAX)).max(sys::after_ms(5)).min(sys::after_ms(1000));
+            // The end of the CPU's hold, when the window goes back.
+            let until = until.min(cpu_performance.and_then(|_| cpu_policy.deadline(sys::clock())).unwrap_or(u64::MAX));
             let _ = sys::notify_wait(wake, prompt.deadline().map_or(until, |deadline| until.min(deadline)));
         } else {
             dross_rt::thread::sleep(Duration::from_millis(5));

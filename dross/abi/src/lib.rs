@@ -190,7 +190,8 @@ pub mod sys {
     pub const PERSONALITY_WRITE: u64 = 109;
     /// (service READ, reply channel WRITE or 0, value, &mut bytes, max bytes | max handles << 32, &mut handles): finish
     /// a forwarded call with a value and close its channel, then take the next message; that accepts a forwarded call.
-    /// Returns bytes | handles << 32 | personality::NEXT_FORWARDED.
+    /// Returns bytes | handles << 32 | personality::NEXT_FORWARDED. A message longer than max bytes (less than
+    /// MSG_BYTES) stays queued: BufferTooSmall, with the call finished. One with more than max handles is dropped.
     pub const PERSONALITY_NEXT: u64 = 110;
     /// (System READ, after identity, &mut task::Snapshot): next live task identity, or 0.
     pub const TASK_NEXT: u64 = 101;

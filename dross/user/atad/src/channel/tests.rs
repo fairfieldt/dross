@@ -432,12 +432,14 @@ struct Engine {
     described: Option<usize>,
     /// Transfers on the bus it fails.
     fails: u32,
+    /// Reads whose byte 7 it moves wrong.
+    garbles: u32,
     /// The controller's timing as the driver set it, each time.
     timings: Vec<(usize, Option<u8>)>,
 }
 
 fn engine(modes: Modes, ext: bool, sectors: usize) -> Engine {
-    Engine { modes, ext, command: 0, status: 0, buffer: vec![0; sectors * SECTOR], described: None, fails: 0, timings: Vec::new() }
+    Engine { modes, ext, command: 0, status: 0, buffer: vec![0; sectors * SECTOR], described: None, fails: 0, garbles: 0, timings: Vec::new() }
 }
 
 struct Fake {
@@ -503,8 +505,18 @@ impl Fake {
     }
 }
 
+impl Fake {
+    /// The driver reads a device register: never while the engine runs, which libata never does either.
+    fn touched(&mut self) {
+        if self.engine.as_ref().is_some_and(|engine| engine.command & START != 0) {
+            self.broken.push(String::from("a device register read while the engine runs"));
+        }
+    }
+}
+
 impl Hw for Fake {
     fn read(&mut self, register: u8) -> u8 {
+        self.touched();
         let previous = (self.control & HOB != 0) as usize;
         let Some(device) = self.devices[self.selected].as_mut() else { return self.nobody(register) };
         match register {
@@ -551,6 +563,7 @@ impl Hw for Fake {
     }
 
     fn alternate_status(&mut self) -> u8 {
+        self.touched();
         match self.devices[self.selected].as_mut() {
             Some(device) => device.poll(),
             None => self.nobody(STATUS),
@@ -665,6 +678,10 @@ impl BusMaster for Fake {
             } else {
                 sector.copy_from_slice(&device.sector(lba + at as u64));
             }
+        }
+        if !write && engine.garbles != 0 {
+            engine.garbles -= 1;
+            engine.buffer[7] ^= 0x10;
         }
         engine.status |= INTERRUPT;
         match bad {
@@ -1083,7 +1100,7 @@ fn a_device_fault_is_not_tried_again() {
     let started = started([Some(device), None]);
     // The fake ends the command with ERR; the fault bit is added as a failing device would show it.
     let before = started.hw.commands.len();
-    let mut channel = Channel { hw: Faulting(started.hw), positions: started.positions, status_before: 0, counts: Counts::default() };
+    let mut channel = Channel { hw: Faulting(started.hw), positions: started.positions, status_before: 0, counts: Counts::default(), reach: Reach::All, proof_sectors: 1 };
     assert_eq!(channel.read(0, 8, &mut [0u8; 2 * SECTOR]), Err(Error::Device { status: IDLE | ERR | DF, error: ABRT }));
     assert_eq!(channel.hw.0.given(before), [(0, READ_MULTIPLE)]);
     assert!(channel.hw.0.log[0].ends_with("attempt 1, the request fails") && channel.hw.0.log[0].contains("(DRDY DF DSC ERR)"), "{}", channel.hw.0.log[0]);

@@ -17,6 +17,9 @@ pub struct Panel {
     pub dividers: Option<Dividers>,
     /// The panel's own timing: the first of the table's timing entries for the panel's size.
     pub mode: Result<Mode, Error>,
+    /// The table's setup word at 0x39, which Linux's radeon_combios.c reads into LVDS_GEN_CNTL: bit 0 its
+    /// LVDS_PANEL_FORMAT, bit 4 LVDS_PANEL_TYPE, bits 8-10 frame modulation (0 none, 1 two grey levels, 2 four).
+    pub setup: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +115,7 @@ fn panel(image: &Image, header: usize) -> Result<Panel, Error> {
         height,
         dividers: (reference != 0 && feedback > 3).then(|| Dividers::from_code(reference, feedback, code)).flatten(),
         mode: timing(image, table, width, height),
+        setup: image.u32(table + 0x39).ok(),
     })
 }
 
@@ -217,7 +221,12 @@ mod tests {
         let panel = bios.panel.unwrap();
         assert_eq!((&panel.id[..8], panel.width, panel.height, panel.dividers), (&b"1280x600"[..], 1280, 600, None));
         assert_eq!(panel.mode, Ok(MODE));
+        assert_eq!(panel.setup, Some(0));
         assert_eq!(MODE.refresh(), 59_985);
+        // The setup word at 0x39: four grey levels of frame modulation (bits 8-10), an 18-bit panel's.
+        let mut rom = image();
+        rom[0x300 + 0x39..0x300 + 0x3d].copy_from_slice(&0x0200u32.to_le_bytes());
+        assert_eq!(parse(&rom).unwrap().panel.unwrap().setup.map(|setup| setup >> 8 & 7), Some(2));
         // The PLL for that clock, from those limits: crate::pll's own test of the same numbers.
         assert_eq!(crate::pll::search(&VAIO, MODE.clock).unwrap().feedback, 289);
     }

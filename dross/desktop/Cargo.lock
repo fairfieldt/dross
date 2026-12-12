@@ -2510,6 +2510,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
+ "oscar-scanout",
 ]
 
 [[package]]
@@ -2694,6 +2695,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-photobooth"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "jpeg-encoder",
+ "oscar-camera",
+ "oscar-camera-view",
+ "oscar-image",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
+]
+
+[[package]]
 name = "oscar-quake"
 version = "0.1.0"
 dependencies = [
@@ -2751,6 +2769,14 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
+]
+
+[[package]]
+name = "oscar-scanout"
+version = "0.1.0"
+dependencies = [
+ "bootinfo",
+ "dross-rt",
 ]
 
 [[package]]

@@ -12,6 +12,19 @@
 //!   `disk2`, `%file2`, `%partition2`, `%writable2`, and so on to 4: another file of the same disk, on a channel of
 //!                  its own. The disk's server has one client, so every file of one disk is served by one run; no two
 //!                  of them may share a cluster (a later one that does isn't served).
+//!   `viewN`, `copyN` in place of `diskN`: file N is a read-only view. It is never written (`%writableN` is
+//!                  ignored) and so may share clusters with any file of the line, a file served writable included
+//!                  (the same path again is a view of that file). Every read is of what the disk holds then, so a
+//!                  view shows a writable file's writes as soon as they are made. Only the way it is read differs:
+//!                  `viewN`         served as a block device, as a `diskN` without `%writableN`: checked as one
+//!                                  (a whole number of 4 KiB), every WRITE refused (EROFS)
+//!                  `copyN`         copied whole, for whoever holds the channel: a driver's firmware from
+//!                                  Windows' own folders, such as the VAIO camera's microcode (`%file3=/WINDOWS/
+//!                                  system32/drivers/SONYMCAP.DAT %partition3=1`), any size from 1 byte to 1 MiB.
+//!                                  Each `FCQ1` and four zero bytes is answered `FCA1`, an i32 status (0, or -5 when
+//!                                  the file was refused or couldn't be read) and the u32 size, with one handle on
+//!                                  success: new memory holding the file from its first byte, readable and mappable,
+//!                                  not writable.
 //!
 //! Every run finds each file again (the MBR, the volume, the file) and checks everything the library checks; refused,
 //! it says why and what to do from Windows in one line, and answers every request for that file with EIO, so its
@@ -32,11 +45,16 @@ use dross_rt::service::{Handoff, Reader, Service, Writer, stop_message};
 use dross_rt::{Error, FOREVER, Handle, bootstrap::Bootstrap, println, sys};
 use filedisk::io::{read_through, write_through};
 use filedisk::lower::{EIO, EROFS, Lower};
-use filedisk::{Config, Filesystem, Found, Map, Refusal, Refused, SECTOR, locate};
-dross_rt::main!(main);
+use filedisk::{Config, Filesystem, Found, Map, Refusal, Refused, SECTOR, locate, locate_copy};
+// Its main thread reached at most 6.7 KiB of stack on the VAIO, serving D:'s two files: 64 KiB on 32-bit, where the
+// 1 MiB every process had adds up (dross_rt::main!). A copy is read into memory of its own, not the stack.
+dross_rt::main!(main, stack = 64 << 10);
 
-/// The most files one run serves: `disk` and `%file`, then `disk2` and `%file2`, up to 4.
+/// The most files one run serves: `disk` and `%file`, then `disk2` and `%file2`, up to 4 (each a `viewN` or `copyN`
+/// instead if it is a read-only view).
 const MOST: usize = 4;
+/// An i32 status for a malformed copy request.
+const EINVAL: i64 = -22;
 
 /// File `index`'s bootstrap name for `base`: `file`, then `file2`, `file3`.
 fn named(base: &str, index: usize) -> String {
@@ -51,6 +69,14 @@ struct File<'a> {
     /// None: refused, and every request answers EIO.
     map: Option<Map>,
     writable: bool,
+    /// A read-only view (`viewN` or `copyN`): never written, so it may share clusters with any file of the line.
+    view: bool,
+    /// A view only copied whole on request (`copyN`), not served as a block device.
+    copy: bool,
+    /// The file's size in bytes; a copy's map ends at its last sector's end.
+    size: u64,
+    /// A copy whose client has gone: its channel is closed.
+    gone: bool,
     /// The disk's server came back with another disk (GENERATION's low half changed) though the file is where it was:
     /// the client must be told its disk changed.
     changed: bool,
@@ -59,8 +85,12 @@ struct File<'a> {
 
 impl File<'_> {
     fn refuse(&mut self, refused: Refused) {
-        println!("filedisk: not serving {}: {refused}", self.config.path);
+        println!("filedisk: not {} {}: {refused}", if self.copy { "copying" } else { "serving" }, self.config.path);
         self.map = None;
+    }
+    /// Finds the file on the disk, by the rules for what it is.
+    fn find(&self, lower: &mut Lower, notes: &mut Vec<String>) -> Result<Found, Refused> {
+        if self.copy { locate_copy(lower, &self.config, notes) } else { locate(lower, &self.config, notes) }
     }
 }
 
@@ -90,7 +120,7 @@ impl Files<'_> {
         let changed = before.map(|g| g as u32) != after.map(|g| g as u32);
         for file in self.files.iter_mut().filter(|file| file.map.is_some()) {
             let mut notes = Vec::new();
-            match locate(lower, &file.config, &mut notes) {
+            match file.find(lower, &mut notes) {
                 Ok(found) if Some(&found.map) == file.map.as_ref() => {
                     println!("filedisk: {}: the disk's server restarted; the file is where it was ({}): sending again",
                         file.config.path, if changed { "a new disk generation: the client is told" } else { "the same disk" });
@@ -123,6 +153,72 @@ impl Files<'_> {
             }
         }
         EIO
+    }
+}
+
+impl Files<'_> {
+    /// Copy `index` read whole into new memory: the handle to send, readable and mappable only, and the size.
+    fn copy(&mut self, index: usize) -> Result<(Handle, u64), i64> {
+        use dross_rt::abi::{rights, vm};
+        let Some(bytes) = self.files[index].map.as_ref().map(Map::size) else { return Err(EIO) };
+        let size = self.files[index].size;
+        let pages = bytes.next_multiple_of(4096);
+        let memory = sys::mem_create(pages, 0).map_err(|_| EIO)?;
+        let read = sys::vm_map(memory, 0, pages, 0, vm::READ | vm::WRITE).map_err(|_| EIO).and_then(|at| {
+            // SAFETY: this run's own new mapping of `pages` bytes, unmapped below.
+            let buffer = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, pages as usize) };
+            let status = self.through(index, |map, lower| read_through(map, lower, 0, &mut buffer[..bytes as usize]));
+            // What follows the file in its last sector is the cluster's, not the file's.
+            buffer[size as usize..].fill(0);
+            let _ = sys::vm_unmap(at, pages);
+            if status == 0 { Ok(()) } else { Err(status) }
+        });
+        let shared = read.and_then(|()| sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER).map_err(|_| EIO));
+        let _ = sys::close(memory);
+        shared.map(|handle| (handle, size))
+    }
+
+    /// Answers every request waiting on copy `index`'s channel. True if any was answered. A channel whose client has
+    /// gone is closed.
+    fn answer_copies(&mut self, index: usize) -> bool {
+        let file = &self.files[index];
+        if file.gone {
+            return false;
+        }
+        let channel = file.channel;
+        let mut answered = false;
+        let mut request = [0u8; 16];
+        loop {
+            let count = match sys::channel_read(channel, &mut request, &mut [], 0) {
+                Ok(count) => count,
+                Err(Error::ShouldWait | Error::TimedOut) => return answered,
+                Err(_) => {
+                    let _ = sys::close(channel);
+                    self.files[index].gone = true;
+                    return answered;
+                }
+            };
+            answered = true;
+            let asked = count == (8, 0) && &request[..4] == b"FCQ1" && request[4..8] == [0; 4];
+            let result = if asked { self.copy(index) } else { Err(EINVAL) };
+            let (status, size, handle) = match result {
+                Ok((handle, size)) => (0i32, size as u32, Some(handle)),
+                Err(status) => (status as i32, 0, None),
+            };
+            let mut reply = [0u8; 12];
+            reply[..4].copy_from_slice(b"FCA1");
+            reply[4..8].copy_from_slice(&status.to_le_bytes());
+            reply[8..].copy_from_slice(&size.to_le_bytes());
+            let path = self.files[index].config.path;
+            match sys::channel_write(channel, &reply, handle.as_slice()) {
+                Ok(()) => println!("filedisk: copied {path} ({size} bytes, status {status})"),
+                Err(_) => {
+                    if let Some(handle) = handle {
+                        let _ = sys::close(handle);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -178,11 +274,11 @@ fn describe(found: &Found) -> String {
         Filesystem::Fat32 { cluster } => alloc::format!("FAT32, {cluster}-byte clusters, first cluster {}", found.record),
     };
     alloc::format!("partition {} ({filesystem}): {} bytes in {} pieces, {} on the disk", found.partition.number,
-        found.map.size(), found.fragments, found.map.extents().len())
+        found.size, found.fragments, found.map.extents().len())
 }
 
-/// The windows and handshake states the last run handed over, one for each of `files` files: none unless it served as
-/// many.
+/// The windows and handshake states the last run handed over, one for each of `files` files served as block devices:
+/// none unless it served as many.
 fn adopt(handoff: &Handoff, files: usize) -> Option<Vec<(Window, [u8; 8])>> {
     let mut reader = Reader::new(handoff);
     let mut left = Vec::new();
@@ -201,43 +297,61 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
     let below = boot.handle("block").ok_or(Error::BadHandle)?;
     let mut files = Files { lower: None, files: Vec::new() };
     for index in 0..MOST {
-        let Some(channel) = boot.handle(&named("disk", index)) else { break };
+        // (channel name, a view, copied whole)
+        let held: Vec<(Handle, bool, bool)> = [("disk", false, false), ("view", true, false), ("copy", true, true)].iter()
+            .filter_map(|&(name, view, copy)| Some((boot.handle(&named(name, index))?, view, copy))).collect();
+        let (channel, view, copy) = match held[..] {
+            [one] => one,
+            [] => break,
+            _ => {
+                println!("filedisk: file {} has more than one of `{}`, `{}` and `{}`: none of them is served", index + 1,
+                    named("disk", index), named("view", index), named("copy", index));
+                break;
+            }
+        };
         let path = boot.value(&named("file", index)).unwrap_or("");
         let partition = boot.value_u64(&named("partition", index)).map(|n| n.min(u32::MAX as u64) as u32);
         let writable = boot.value(&named("writable", index)) == Some("1");
-        files.files.push(File { config: Config { path, partition }, channel, map: None, writable, changed: false,
-            unconfirmed_logged: false });
+        if view && writable {
+            println!("filedisk: {path} is a read-only view: `{}` is ignored", named("%writable", index));
+        }
+        files.files.push(File { config: Config { path, partition }, channel, map: None, writable: writable && !view, view,
+            copy, size: 0, gone: false, changed: false, unconfirmed_logged: false });
     }
     if files.files.is_empty() {
         return Err(Error::BadHandle);
     }
-    if boot.handle(&named("disk", MOST)).is_some() {
+    if ["disk", "view", "copy"].iter().any(|name| boot.handle(&named(name, MOST)).is_some()) {
         println!("filedisk: serving the first {MOST} files of the line; the rest aren't served");
     }
+    let blocks = files.files.iter().filter(|file| !file.copy).count();
 
-    let adopted = left.as_ref().and_then(|left| adopt(left, files.files.len()));
+    let adopted = left.as_ref().and_then(|left| adopt(left, blocks));
     if let (Some(left), None) = (&left, &adopted) {
         println!("filedisk: the last run's handoff is unusable; starting with new windows");
         left.handles.iter().for_each(|&h| { let _ = sys::close(h); });
     }
-    let handed_over = adopted.is_some();
-    let mut servers = Vec::new();
-    match adopted {
-        Some(adopted) => {
-            for (window, state) in adopted {
-                servers.push(Server::resumed(window, service, &state));
-            }
-        }
-        None => {
-            for _ in &files.files {
-                servers.push(Server::new(Window::new(WINDOW)?, service));
-            }
-        }
+    // One block server for each file served as a block device, in the line's order; none for a copy. The last run
+    // handed its windows over in the same order, one for each block server, so a copy takes none: each client keeps
+    // the window it shares with its own file. `resumed` says which servers took one.
+    let mut adopted = adopted.map(Vec::into_iter);
+    let mut servers: Vec<Option<Server>> = Vec::new();
+    let mut resumed = Vec::new();
+    for file in &files.files {
+        let window = if file.copy { None } else { adopted.as_mut().and_then(Iterator::next) };
+        resumed.push(window.is_some());
+        servers.push(match (file.copy, window) {
+            (true, _) => None,
+            (false, Some((window, state))) => Some(Server::resumed(window, service, &state)),
+            (false, None) => Some(Server::new(Window::new(WINDOW)?, service)),
+        });
     }
     // After a crash: ESTALE unasked, for a client waiting on an answer the dead run never sent. The file is the same,
     // so the disk is not called changed: the client sends again what was lost.
     for (server, file) in servers.iter().zip(&files.files) {
-        server.announce(file.channel)?;
+        if let Some(server) = server {
+            server.announce(file.channel)?;
+        }
     }
 
     let mut lower = match Lower::open(below) {
@@ -257,7 +371,7 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
                 continue;
             }
             let mut notes = Vec::new();
-            let found = locate(lower, &file.config, &mut notes);
+            let found = file.find(lower, &mut notes);
             for note in &notes {
                 println!("filedisk: {note}");
             }
@@ -268,8 +382,16 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
                     continue;
                 }
             };
-            // Each client writes only inside its own file: one that shares a cluster with a file before it isn't served.
-            let earlier = files.files[..index].iter().find(|other| other.map.as_ref().is_some_and(|map| map.overlaps(&found.map)));
+            if file.copy {
+                println!("filedisk: copying {} on request: {}", file.config.path, describe(&found));
+                (file.map, file.size) = (Some(found.map), found.size);
+                continue;
+            }
+            // Each client writes only inside its own file: a `diskN` that shares a cluster with a `diskN` before it isn't
+            // served. A view is only read, so it may share clusters with anything, and nothing is checked against it.
+            let view = file.view;
+            let earlier = files.files[..index].iter()
+                .find(|other| !view && !other.view && other.map.as_ref().is_some_and(|map| map.overlaps(&found.map)));
             if let Some(earlier) = earlier {
                 let path = String::from(earlier.config.path);
                 files.files[index].refuse(Refused { partition: Some(found.partition.number), refusal: Refusal::Shared(path),
@@ -277,13 +399,18 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
                 continue;
             }
             let file = &mut files.files[index];
+            let Some(server) = server else { continue };
             println!("filedisk: run {}, generation {:#x}: serving {} {}: {}; {}", service.start(), server.generation(),
-                file.config.path, if file.writable { "writable" } else { "read-only" }, describe(&found),
-                if handed_over { "the last run's window" } else { "a new window" });
+                file.config.path, match (file.writable, file.view) {
+                    (true, _) => "writable",
+                    (false, false) => "read-only",
+                    (false, true) => "as a read-only view",
+                }, describe(&found),
+                if resumed[index] { "the last run's window" } else { "a new window" });
             if file.writable && lower.generation().is_none() {
                 println!("filedisk: the disk's server gave no GENERATION: nothing will be written");
             }
-            file.map = Some(found.map);
+            (file.map, file.size) = (Some(found.map), found.size);
         }
     }
     files.lower = lower;
@@ -302,11 +429,21 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
         }
         let mut answered = false;
         for (index, server) in servers.iter_mut().enumerate() {
-            let channel = files.files[index].channel;
-            answered |= server.answer_next(&mut Serving { files: &mut files, index }, channel)?;
+            match server {
+                Some(server) => {
+                    let channel = files.files[index].channel;
+                    answered |= server.answer_next(&mut Serving { files: &mut files, index }, channel)?;
+                }
+                None => answered |= files.answer_copies(index),
+            }
         }
         // A restart of the disk's server is found by whichever file's request met it, and every file is found again.
         for (server, file) in servers.iter_mut().zip(&mut files.files) {
+            // A copy is read whole each time: a new disk below changes nothing for its client.
+            let Some(server) = server else {
+                file.changed = false;
+                continue;
+            };
             if core::mem::take(&mut file.changed) {
                 // The disk below is another: the client's next request gets ESTALE, and after it resets, a new generation.
                 server.disk_changed();
@@ -325,7 +462,7 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
         println!("filedisk: the flush at the stop failed ({status})");
     }
     let mut writer = Writer::default();
-    for server in &servers {
+    for server in servers.iter().flatten() {
         writer.handle(server.window().memory).u64(u64::from_le_bytes(server.handoff_state()));
     }
     match service.stopped(&writer.bytes, &writer.handles) {
