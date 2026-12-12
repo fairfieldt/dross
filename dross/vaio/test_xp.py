@@ -66,7 +66,7 @@ class BootIni(unittest.TestCase):
 
     def test_every_restart_on_the_machine_is_a_cycle(self):
         import disk
-        kernels = [line for line in xp.grub_cfg().splitlines() if line.strip().startswith('multiboot')]
+        kernels = [line for line in xp.grub_cfg().splitlines() if line.strip().startswith(('multiboot', 'if multiboot'))]
         # And 'Dross, once', and the two images from D:'s slots.
         self.assertEqual(len(kernels), disk.GRUB_CFG.count('multiboot /dross/kernel\n') + 3)
         self.assertTrue(all(' restart=cycle' in line for line in kernels), kernels)
@@ -543,6 +543,12 @@ class Unattended(unittest.TestCase):
         menu = xp.grub_cfg()
         self.assertIn('search --no-floppy --file --set=dross_slots /dross/boot.img', menu)
         tried = menu.index('set dross_tried="${dross_trial}"')
+        # Tried and armed only once GRUB has the trial's kernel and bundle: one it can't load is neither.
+        self.assertLess(menu.index('if module (dross_image)/bundle; then'), tried)
+        self.assertLess(menu.index('if multiboot (dross_image)/kernel restart=cycle dross-boot-slot=${dross_slot}; then'),
+                        menu.index('if module (dross_image)/bundle; then'))
+        previous = menu[menu.index("--id dross-previous {"):]
+        self.assertLess(previous.index('setpci -d 10b9:7101 cc.l=0:020000ff'), previous.index('multiboot'))
         self.assertLess(tried, menu.index('save_env -f /dross/grubenv dross_tried'))
         self.assertLess(menu.index('save_env -f /dross/grubenv dross_tried'),
                         menu.index('setpci -d 10b9:7101 cc.l=02000085:020000ff'))

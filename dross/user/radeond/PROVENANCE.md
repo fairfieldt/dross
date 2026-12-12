@@ -27,6 +27,18 @@ SHA-256 `aa5286b3e4f0187d7df14785c06dd800255d9405205dbf061da5d77df86bec36`; MIT,
   dividers up to 12, the first closest), and the palette load (`radeon_crtc_load_lut`).
 - `src/radeon_macros.h` (`3b47e2b2e512b1a1231ad5056a083936dff3f1d51110e2578a6221b5b7a224f3`): what
   `OUTREGP`, `OUTPAL` and `PAL_SELECT` write.
+- `src/radeon_cursor.c` (`60e372dd84fda4b7257799c648987399503574f5c2fabed4a3f4a082a4975941`): the hardware cursor
+  (`Cursor` in `main.rs`, `cursor` in `lib.rs`): a 64x64 image, always 32 bits a pixel, 256 bytes a line, on a 256-byte
+  boundary in video memory (`RADEONCursorInit`); on the first CRTC, CUR_HORZ_VERT_OFF and CUR_HORZ_VERT_POSN written
+  with CUR_LOCK and then CUR_OFFSET, the image's origin moved in off the left and top edges with CUR_OFFSET that many
+  lines further on (`radeon_crtc_set_cursor_position`); CRTC_GEN_CNTL's CRTC_CUR_EN with mode `2 << 20` (ARGB) set, and
+  cleared to hide it, through MM_INDEX and MM_DATA (`radeon_crtc_show_cursor`, `radeon_crtc_hide_cursor`).
+
+Linux's radeon DRM (GPL), read for the same behaviour on the same chips and nothing copied, at
+[v6.12](https://github.com/torvalds/linux/tree/v6.12/drivers/gpu/drm/radeon): `radeon_cursor.c`
+(`28ccde298f2d5b72cbd6fd698cc82caa8139f21229c78c057acd5691927449ff`) shows and hides the legacy cursor the same way
+(`radeon_show_cursor`, `radeon_hide_cursor`, RADEON_CRTC_CUR_MODE_24BPP) and takes the origin off an edge as the
+distance off it, where xf86-video-ati adds one (`radeon_cursor_move_locked`); radeond takes Linux's.
 
 Linux's `radeonfb` (GPL) was read for its behaviour on a panel while deciding what to leave as the BIOS set it;
 nothing here comes from it.
@@ -47,4 +59,6 @@ What QEMU's `ati-vga` honours, which decides what `test-qemu.py` can prove, is f
 ([source](https://gitlab.com/qemu-project/qemu/-/tree/v10.0.13/hw/display); GPL, read only): the mode switches
 when `CRTC_GEN_CNTL`'s enables change or `CRTC_EXT_CNTL`'s display disable clears, and takes the display sizes,
 pixel format, pitch and offset; the PLL, the sync and blanking timing, the panel registers and the palette in 32-bit
-modes do nothing, and the PLL and panel registers read as 0.
+modes do nothing, and the PLL and panel registers read as 0. Its hardware cursor is only the 2-bit AND/XOR one
+(`ati_cursor_define`, `ati_cursor_draw_line`), with the origin taken only as a shift of the offset, and with
+`guest_hwcursor=true` it redraws 63 of the 64 lines a moved cursor leaves (`ati_cursor_invalidate`).

@@ -1,0 +1,23 @@
+[package]
+name = "mb86393"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "The Sony VAIO PCG-C1MSX's camera: Fujitsu's MB86393 (Sony's \"MPEG2 R-Engine\", PCI 10cf:2011) serving the camera service"
+
+[lib]
+name = "mb86393"
+
+[[bin]]
+name = "mb86393d"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sha2 = { version = "0.10.9", default-features = false }
+
+[target.'cfg(target_os = "none")'.dependencies]
+dross-rt = { path = "../rt" }
+dross-abi = { path = "../../abi" }
+oscar-camera = { path = "../camera" }
