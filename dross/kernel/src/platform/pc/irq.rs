@@ -15,7 +15,9 @@
 //! An owner that never answers keeps its line shut for every other owner, whose devices are then served only by their
 //! drivers' own timers. A line shut `SHUT_LONG_NS` or more with an answer still owed is named on the vitals line, with
 //! the owners that owe it (`vitals`): the process that last answered for each, or the one that bound it and when, if
-//! nothing ever has (pcid binds a PCI function's line for its driver).
+//! nothing ever has (pcid binds a PCI function's line for its driver). The vitals line also has, for each line an
+//! answer opened since the last, the longest it was shut from an interrupt to the answer that opened it, and whose
+//! answer that was: the slowest owner on a shared line.
 //!
 //! Lines 0 (the timer, `pit.rs`) and 2 (the second controller) are the kernel's.
 use crate::cpu::{inb, outb, rdtsc};
@@ -72,6 +74,10 @@ struct Line {
     held: u64,
     /// The log was told of the hold the line is under, and will be told when it ends.
     told: bool,
+    /// Since the last vitals line: the longest the line was shut from an interrupt to the answer that opened it
+    /// (time stamp counter ticks; 0 for none), and whose answer that was.
+    longest: u64,
+    longest_by: Weak<Process>,
 }
 
 struct State {
@@ -84,7 +90,9 @@ struct State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
-    lines: [const { Line { owners: [const { None }; SHARERS], fired: 0, asking: 0, held: 0, told: false } }; LINES],
+    lines: [const {
+        Line { owners: [const { None }; SHARERS], fired: 0, asking: 0, held: 0, told: false, longest: 0, longest_by: Weak::new() }
+    }; LINES],
     mask: 0xffff,
     level: 0,
 });
@@ -339,7 +347,15 @@ impl Interrupt {
                 binding.answered_by = Arc::downgrade(&answering);
             }
         }
+        let was_shut = state.mask >> self.line & 1 != 0;
         state.open_if_quiet(self.line);
+        let opened = was_shut && state.mask >> self.line & 1 == 0;
+        let at = &mut state.lines[self.line as usize];
+        let shut = rdtsc().saturating_sub(at.fired);
+        if opened && shut > at.longest {
+            at.longest = shut;
+            at.longest_by = Arc::downgrade(&answering);
+        }
     }
 }
 impl Drop for Interrupt {
@@ -416,7 +432,8 @@ pub fn dispatch(line: u8) {
 
 /// What the vitals line (`watch`) adds at `now` (time stamp counter): each line shut `SHUT_LONG_NS` or more since it
 /// last fired with an answer still owed, and who owes it: `; line 9 shut 58.2 s, unanswered by acpid (bound at 0.65
-/// s, never answered), usbd-14 (answered 58.2 s ago)`.
+/// s, never answered), usbd-14 (answered 58.2 s ago)`; then, for each line an answer opened since the last report,
+/// the longest it was shut before that answer and whose it was: `; line 9 longest shut 1.25 ms (usbd-14's answer)`.
 pub fn vitals(out: &mut alloc::string::String, now: u64) {
     use core::fmt::Write;
     let seconds = |ticks: u64| {
@@ -424,7 +441,15 @@ pub fn vitals(out: &mut alloc::string::String, now: u64) {
         (ms / 1000, ms % 1000 / 10)
     };
     let name = |process: &Weak<Process>| process.upgrade().map_or(alloc::string::String::from("(gone)"), |p| p.name.clone());
-    let state = STATE.lock();
+    let mut state = STATE.lock();
+    for line in 0..LINES {
+        let at = &mut state.lines[line];
+        if at.longest != 0 {
+            let hundredths = crate::time::ticks_to_ns(at.longest) / 10_000;
+            let _ = write!(out, "; line {line} longest shut {}.{:02} ms ({}'s answer)", hundredths / 100, hundredths % 100, name(&at.longest_by));
+            at.longest = 0;
+        }
+    }
     for (line, at) in state.lines.iter().enumerate() {
         let shut = now.saturating_sub(at.fired);
         if state.mask >> line & 1 == 0
