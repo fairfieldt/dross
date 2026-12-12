@@ -31,6 +31,9 @@ pub trait Removable: Link {
 
 /// From a switch request to its answer.
 pub const SWITCH_NS: u64 = 2_000_000_000;
+/// From the first question, at start, to its answer. A platform's switch may answer only once its
+/// firmware is up (the VAIO's acpid: after init hands USB over and ACPI mode is entered).
+pub const ASK_NS: u64 = 60_000_000_000;
 /// From the supply's answer to the controller arriving. USB needs power-up, debounce and
 /// enumeration; the C1MSX's module takes about a second.
 pub const ARRIVAL_NS: u64 = 10_000_000_000;
@@ -114,7 +117,7 @@ impl<T: Removable, S: Switch> Switched<T, S> {
         };
         if let Some(switch) = s.switch.as_mut() {
             switch.request(None);
-            s.phase = Phase::Asking { deadline: now.saturating_add(SWITCH_NS) };
+            s.phase = Phase::Asking { deadline: now.saturating_add(ASK_NS) };
         }
         s
     }

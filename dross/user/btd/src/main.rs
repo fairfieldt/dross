@@ -2,7 +2,8 @@
 //! - `hci`: usbd's HCI link to the controller's USB function (user/hci-link/PROTOCOL.md);
 //! - `power`: acpid's `bluetooth` channel (BTQ1/BTS1), where the platform switches the module's supply; without it
 //!   the controller is on whenever it is there;
-//! - `services`: the broker's admin connection, on which it registers `bluetooth/control`.
+//! - `services`: the broker's admin connection, on which it registers `bluetooth/control`;
+//! - `%names=0`: a discovery asks for no names, so it only inquires (an unattended run near other people's devices).
 //!
 //! Nothing is switched at start: the supply stays as acpid has it (off unless `%bluetooth=on`), and Settings' switch
 //! (BTCT SetPower) turns it on and off. The log says what the controller is and how it came and went; never an
@@ -20,7 +21,9 @@ use oscar_bluetooth_control::{
 };
 use bt_host::host::DiscoveryConfig;
 
-// Its deepest path is a discovery's reply through the server: a few KiB. Stated for the 32-bit machines' sake.
+// Its main thread reached at most 8.8 KiB of stack in vaio/bluetooth-qemu.conf's run (start-up, an inquiry and two
+// names, the memory census, 2026-12-12): 64 KiB on 32-bit, where the 1 MiB every process had adds up, and pairing
+// and HID are still to come.
 dross_rt::main!(main, stack = 64 << 10);
 
 /// A channel end from the bootstrap.
@@ -92,11 +95,13 @@ fn main(boot: Handle) -> i32 {
     let has_switch = switch.is_some();
     let link = UsbLink::new(Datagrams { handle: hci, failed: false });
     // Names by Remote_Name_Request: a controller before 2.1 sends no extended inquiry response.
-    let discovery = DiscoveryConfig { names: true, ..DiscoveryConfig::new() };
+    let names = b.value("names") != Some("0");
+    let discovery = DiscoveryConfig { names, ..DiscoveryConfig::new() };
     let backend = Switched::new(link, switch, BackendKind::UsbHci, sys::clock()).with_discovery(discovery);
     let mut owner: Owner = Controller::new(backend);
-    println!("btd: serving bluetooth/control (run {}); power {}", supervisor.start(),
-        if has_switch { "through acpid's switch" } else { "on while a controller is there (no switch)" });
+    println!("btd: serving bluetooth/control (run {}); power {}{}", supervisor.start(),
+        if has_switch { "through acpid's switch" } else { "on while a controller is there (no switch)" },
+        if names { "" } else { "; discoveries ask no names" });
     let mut power = None;
     loop {
         if supervisor.supervised() && supervisor.stop_requested() {

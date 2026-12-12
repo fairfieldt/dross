@@ -375,11 +375,38 @@ fn refusals_and_silence_from_the_switch_leave_it_off() {
     r.step(10_000);
     assert_eq!(r.spic().requests.len(), 2);
 
+    // The first question waits as long as the platform's firmware may take to come up.
     let mut r = Rig::new(Usb::default(), Spic { silent: true, ..Default::default() });
     assert_eq!(r.power(), Power::Unknown);
-    r.step(2000);
+    r.step(ASK_NS / MS - 1);
+    assert_eq!(r.notes(), []);
+    r.step(1);
     assert_eq!(r.notes(), [Note::SwitchFailed(None)]);
     assert_eq!(r.power(), Power::Off);
+    // A later request is bound as tightly as ever.
+    r.call(Request::SetPower(true)).unwrap();
+    r.step(1);
+    r.step(SWITCH_NS / MS);
+    assert_eq!(r.notes(), [Note::SwitchFailed(None)]);
+}
+
+#[test]
+fn a_switch_that_answers_late_at_start_is_heard_and_settings_waits_for_it() {
+    let mut r = Rig::new(Usb::default(), Spic { silent: true, ..Default::default() });
+    r.step(30_000);
+    r.call(Request::SetPower(true)).unwrap();
+    r.step(1);
+    assert_eq!(r.spic().requests, [None]);
+    r.spic().silent = false;
+    r.spic().answers.push_back(Ok(false));
+    r.step(1);
+    assert_eq!(r.notes(), [Note::Supply(false)]);
+    r.step(1);
+    assert_eq!(r.spic().requests, [None, Some(true)]);
+    r.bus();
+    r.settle();
+    assert!(ready_note(&r.notes()));
+    assert_eq!(r.power(), Power::On);
 }
 
 #[test]

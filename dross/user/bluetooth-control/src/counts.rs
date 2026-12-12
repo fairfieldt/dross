@@ -17,6 +17,9 @@ pub trait Session {
     fn now_ms(&mut self) -> u64;
     /// Wait about `ms` before asking again.
     fn pause(&mut self, ms: u64);
+    /// The discovery is done and the radio still on: the owner holds the most it will (a machine's
+    /// check may ask for a memory census here).
+    fn discovered(&mut self) {}
 }
 
 /// For the controller's start-up to finish.
@@ -174,6 +177,7 @@ pub fn run_with<S: Session>(s: &mut S, bounds: Bounds) -> core::result::Result<C
         }
     };
     let scan_ms = s.now_ms() - since;
+    s.discovered();
     rssi.sort_unstable();
     let rssi = (!rssi.is_empty()).then(|| (rssi[0], rssi[(rssi.len() - 1) / 2], rssi[rssi.len() - 1]));
 
