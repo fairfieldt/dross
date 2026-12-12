@@ -20,7 +20,8 @@ KVM or TCG, and the time.
   ui        the toolkit's scenes and the chat window against the host's goldens, with no display
   python    oscar-python (user/python/build.py) runs check.py from the disk, through fsd: the language, big integers,
             exceptions, floats on the x87, the collector growing its heap and freeing it, files, and import; then a
-            script that raises and one that exits with a code, each judged by its exit code
+            script that raises and one that exits with a code, each judged by its exit code. memory-check first
+            reports what a Python waiting in a script holds
 """
 import os
 import re
@@ -125,14 +126,18 @@ reboot
     'python': ('''channel disk
 channel fsadmin
 channel fsready
+channel waits
 channel check
 channel fails
 channel exits
 service ramdiskd @disk=disk @module/python.ext4=image
-broker @fsadmin=admin/files @check=view/check @fails=view/fails @exits=view/exits %rules/check=files:files %rules/fails=files:files %rules/exits=files:files
+broker @fsadmin=admin/files @waits=view/waits @check=view/check @fails=view/fails @exits=view/exits %rules/waits=files:files %rules/check=files:files %rules/fails=files:files %rules/exits=files:files
 service fsd @disk=block @fsadmin=services @fsready=ready %writable=1 %check=1 %files-root=/docs %epoch=$boot-epoch
 wait fsready 30000
-native-check oscar-python 0 check.py @check=files-view
+native oscar-python waits.py @waits=files-view
+sleep 3000
+''' + f'''{MEMORY} %at=python-waiting %least=32
+''' + '''native-check oscar-python 0 check.py @check=files-view
 native-check oscar-python 1 fails.py @fails=files-view
 native-check oscar-python 7 exits.py @exits=files-view
 ''' + f'''{MEMORY} %at=python %least=32
@@ -198,6 +203,8 @@ def disk(name='disk.ext4'):
                 (tree / 'docs' / script).write_bytes((DROSS / 'user/python' / script).read_bytes())
             (tree / 'docs/fails.py').write_text('raise ValueError("on purpose")\n')
             (tree / 'docs/exits.py').write_text('import sys\nsys.exit(7)\n')
+            # What Python holds at its start, measured while it waits: the modules check.py uses, imported.
+            (tree / 'docs/waits.py').write_text('import gc, json, math, re, struct, sys, oscar\noscar.sleep_ms(8000)\n')
         run(sys.executable, 'linux/mkroot.py', image, 16, tree, stdout=subprocess.DEVNULL)
     for link, target in [('/docs/link', '/secret.txt'), ('/docs/inside', 'hello.txt'), ('/docs/up', '/'), ('/docs/sub/back', '..')]:
         run(SBIN / 'debugfs', '-w', '-R', f'symlink {link} {target}', image, capture_output=True)
