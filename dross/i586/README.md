@@ -137,6 +137,16 @@ Power off is ACPI S5, after asking the firmware for power management if no ACPI 
 the ACPI reset register, the keyboard controller's reset line, port 0xCF9, and last a fault the CPU cannot
 deliver.
 
+A run nobody attends ends as its command line says: `end=halt` halts with the log on the screen, `end=reset`
+restarts the machine and `end=cycle` switches it off and on again (each after `end-hold=` seconds, 20 by default).
+The cycle sets the battery clock's alarm 10 s ahead and enables it as a wake event (PM1 RTC_EN), then enters ACPI
+S4 where the FADT says the alarm wakes the machine from it (its RTC_S4 flag), else S5; if the machine is still
+running 3 s later it restarts instead. Where the FADT names day-of-month and month alarm registers (DAY_ALRM,
+MON_ALRM) they are set too: the VAIO's BIOS leaves day 13 in its, and an alarm on the time alone never fires. A
+cold start is what a warm restart can't give: on the VAIO, after any system has set up the USB devices (XP, or
+Dross's usbd), the next warm restart stops in the BIOS at "0211: Keyboard error" until F1 is pressed
+(`vaio/HARDWARE.md`, "Restarts").
+
 ## Boot
 
 The image is a Multiboot 1 kernel (`kernel/i586.ld`): GRUB's `multiboot` and `module` commands load it from a

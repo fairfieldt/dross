@@ -10,6 +10,7 @@ pub mod hpet;
 pub mod ivrs;
 pub mod madt;
 pub mod mcfg;
+pub mod rtc;
 pub mod wdat;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,7 +175,13 @@ impl Gas {
 /// `NameOp "_S5_" PackageOp PkgLength NumElements (BytePrefix n | ZeroOp | OneOp)...`.
 /// Returns (SLP_TYPa, SLP_TYPb).
 pub fn s5_sleep_type(dsdt: &[u8]) -> Option<(u8, u8)> {
-    let at = dsdt.windows(4).position(|w| w == b"_S5_")?;
+    sleep_type(dsdt, b"_S5_")
+}
+
+/// The sleep type values of one sleep state's package (`_S1_` to `_S5_`) from the DSDT, found as `s5_sleep_type`
+/// finds S5's. Returns (SLP_TYPa, SLP_TYPb).
+pub fn sleep_type(dsdt: &[u8], name: &[u8; 4]) -> Option<(u8, u8)> {
+    let at = dsdt.windows(4).position(|w| w == name)?;
     let mut i = at + 4;
     if *dsdt.get(i)? != 0x12 {
         return None;

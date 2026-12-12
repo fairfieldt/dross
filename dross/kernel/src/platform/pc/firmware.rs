@@ -136,7 +136,14 @@ impl Acpi {
                 super::power::set_acpi_enable(f.smi_command as u16, f.acpi_enable);
             }
         }
-        crate::println!("acpi: sci {}, pm1a control {:#x}, s5 {:?}", f.sci_irq, f.pm1a_control, s5);
+        // The cycle's switch-off (`end=cycle`): S4 where the clock's alarm wakes the machine from it, else S5.
+        let dsdt = self.table(b"DSDT");
+        let s4 = dsdt.filter(|_| f.flags & Fadt::RTC_S4 != 0).and_then(|d| acpi::sleep_type(d.bytes, b"_S4_"));
+        if let Some((state, (a, b))) = s4.map(|t| (4, t)).or(s5.map(|t| (5, t))) {
+            super::power::set_cycle(state, f.pm1a_control as u16, f.pm1b_control as u16, a, b, f.pm1a_event as u16,
+                f.pm1_event_length, f.day_alarm, f.month_alarm);
+        }
+        crate::println!("acpi: sci {}, pm1a control {:#x}, s5 {:?}, s4 {:?}", f.sci_irq, f.pm1a_control, s5, s4);
     }
 }
 
