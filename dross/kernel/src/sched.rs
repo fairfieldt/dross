@@ -78,10 +78,10 @@ pub struct Thread {
     util_base: AtomicU64,
     /// User TLS base; RV64 live TP is observed at each user trap.
     pub tls: AtomicU64,
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     pending_tls: Mutex<Option<u64>>,
     /// `tls` changed while the thread may be running: load it before returning to user mode.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     tls_changed: AtomicBool,
     /// Optional user word zeroed and woken when the thread exits.
     pub clear_tid: AtomicU64,
@@ -371,9 +371,9 @@ pub fn prepare_cpu(pc: &cpu::PerCpu) {
         util_since: AtomicU64::new(0),
         util_base: AtomicU64::new(0),
         tls: AtomicU64::new(0),
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
         pending_tls: Mutex::new(None),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         tls_changed: AtomicBool::new(false),
         clear_tid: AtomicU64::new(0),
         process: None,
@@ -456,6 +456,9 @@ pub fn spawn_owned(
         false,
         process.account.clone(),
     )? });
+    // 32-bit x86 passes arguments on the stack: the entry function finds its one where a caller would have put it.
+    #[cfg(target_arch = "x86")]
+    memory.write(size - arch::ENTRY_ARGUMENT, &arg.to_le_bytes())?;
     let base = process.aspace.map(
         memory.clone(),
         0,
@@ -586,9 +589,9 @@ fn spawn_with_stack(
         util_since: AtomicU64::new(0),
         util_base: AtomicU64::new(0),
         tls: AtomicU64::new(tls),
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
         pending_tls: Mutex::new(None),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         tls_changed: AtomicBool::new(false),
         clear_tid: AtomicU64::new(actions.exit_word),
         process: Some(process.clone()),
@@ -654,7 +657,7 @@ pub fn set_tls(v: u64) {
 
 /// Request a TLS update even if the target is currently running in user mode.
 pub fn set_thread_tls(thread: &Arc<Thread>, value: u64) {
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     {
         // Serialize the requested value with trap observations: user TP can
         // change without a syscall and must not overwrite a pending update.
@@ -662,7 +665,7 @@ pub fn set_thread_tls(thread: &Arc<Thread>, value: u64) {
         *pending = Some(value);
         thread.tls.store(value, Ordering::Release);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
         thread.tls.store(value, Ordering::Release);
         if Arc::ptr_eq(thread, &current()) {
@@ -677,7 +680,7 @@ pub fn set_thread_tls(thread: &Arc<Thread>, value: u64) {
 
 /// Loads a TLS base another thread set while this one held its CPU. Called on the way to user mode.
 pub fn load_changed_tls() {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
         let me = current();
         if me.tls_changed.swap(false, Ordering::AcqRel) {
@@ -686,7 +689,7 @@ pub fn load_changed_tls() {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 pub fn observe_user_tls(observed: u64) {
     #[cfg(all(feature="cold-progress-fixture",target_arch="aarch64"))]
     crate::board::pcie_dma::progress_fixture::tls_in();
@@ -697,7 +700,7 @@ pub fn observe_user_tls(observed: u64) {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 pub fn return_user_tls(observed: u64) -> u64 {
     #[cfg(all(feature="cold-progress-fixture",target_arch="aarch64"))]
     crate::board::pcie_dma::progress_fixture::tls_out();

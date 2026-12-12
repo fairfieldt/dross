@@ -661,9 +661,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             if !bluetooth { resource.check(crate::irq::WIRED_KIND,a[1],1)?; }
             let (source,cpu)=(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?);
             // x86: a[5] says how the line signals (irq.rs FLAG_*); elsewhere it must be zero.
-            #[cfg(target_arch="x86_64")]
+            #[cfg(any(target_arch="x86_64",target_arch="x86"))]
             let irq=Interrupt::bind(source,cpu,notification,a[3],a[5])?;
-            #[cfg(not(target_arch="x86_64"))]
+            #[cfg(not(any(target_arch="x86_64",target_arch="x86")))]
             let irq={ if a[5]!=0 { return Err(Error::InvalidArgs); } Interrupt::bind(source,cpu,notification,a[3])? };
             let object=Object::Interrupt(Arc::new(irq));
             if bluetooth { incoming.one(Entry::with_rights(object,rights::WRITE)) }

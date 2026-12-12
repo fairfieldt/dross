@@ -30,13 +30,16 @@ mod cpu;
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64/cpu.rs"]
 mod cpu;
+#[cfg(target_arch = "x86")]
+#[path = "arch/i586/cpu.rs"]
+mod cpu;
 mod control;
 mod events;
 mod fbcon;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/acpi.rs"]
 mod firmware;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[path = "platform/x86/acpi_regions.rs"]
 mod firmware_regions;
 mod heap;
@@ -49,10 +52,13 @@ mod interrupts;
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64/interrupts.rs"]
 mod interrupts;
+#[cfg(target_arch = "x86")]
+#[path = "arch/i586/interrupts.rs"]
+mod interrupts;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/iommu.rs"]
 mod iommu;
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "x86"))]
 #[path = "platform/fdt/iommu.rs"]
 mod iommu;
 #[cfg(target_arch = "aarch64")]
@@ -71,6 +77,12 @@ mod irq;
 #[cfg(target_arch = "aarch64")]
 #[path = "platform/aarch64/irq.rs"]
 mod irq;
+#[cfg(target_arch = "x86")]
+#[path = "platform/pc/irq.rs"]
+mod irq;
+#[cfg(target_arch = "x86")]
+#[path = "platform/pc/pit.rs"]
+mod pit;
 mod supervisor;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/console.rs"]
@@ -95,6 +107,9 @@ mod paging;
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64/paging.rs"]
 mod paging;
+#[cfg(target_arch = "x86")]
+#[path = "arch/i586/paging.rs"]
+mod paging;
 mod park;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/pm/mod.rs"]
@@ -118,8 +133,11 @@ mod syscall;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/time.rs"]
 mod time;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
 #[path = "platform/fdt/time.rs"]
+mod time;
+#[cfg(target_arch = "x86")]
+#[path = "platform/pc/time.rs"]
 mod time;
 mod timer;
 mod trap;
@@ -130,6 +148,9 @@ mod platform;
 mod board;
 #[cfg(target_arch = "aarch64")]
 #[path = "platform/aarch64/mod.rs"]
+mod board;
+#[cfg(target_arch = "x86")]
+#[path = "platform/pc/mod.rs"]
 mod board;
 #[cfg(not(target_arch = "x86_64"))]
 use board::{log, pm, power};

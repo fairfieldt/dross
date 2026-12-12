@@ -20,6 +20,14 @@ struct State {
     since_ns: u64,
 }
 static RNG: Mutex<Option<State>> = Mutex::new(None);
+/// What a platform's clocks said at boot, for a machine with no entropy source whose stored seed may be the same
+/// two boots running: hashed into a module's seed so that the two differ. It is not entropy and never counts as
+/// any: without a seed the generator still refuses to start.
+static SALT: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+pub fn salt(bytes: &[u8]) {
+    use sha2::Digest;
+    *SALT.lock() = Some(sha2::Sha256::digest(bytes).into());
+}
 
 pub fn initialize(seed: Option<crate::memory::Memory>) {
     let mut bytes = [0; 32];
@@ -44,6 +52,14 @@ pub fn initialize(seed: Option<crate::memory::Memory>) {
         return;
     }
     assert!(present || seeded, "secure entropy seed unavailable");
+    if let Some(mut salt) = SALT.lock().take().filter(|_| seeded) {
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::new();
+        hash.update(bytes);
+        hash.update(salt);
+        bytes = hash.finalize().into();
+        erase(&mut salt);
+    }
     if present {
         for (dst, src) in bytes.iter_mut().zip(hardware) {
             *dst ^= src;
@@ -173,7 +189,35 @@ mod hardware {
             _ => "RNDR",
             #[cfg(target_arch = "riscv64")]
             _ => "Zkr seed",
+            #[cfg(target_arch = "x86")]
+            _ => "RDRAND",
         }
+    }
+
+    /// The CPUs a 32-bit kernel is for (Pentium to Crusoe) have no entropy instruction; a newer one's RDRAND is
+    /// used where a virtual machine shows it.
+    #[cfg(target_arch = "x86")]
+    fn detect() -> u8 {
+        u8::from(crate::cpu::cpuid(0, 0).0 >= 1 && crate::cpu::cpuid(1, 0).2 & (1 << 30) != 0)
+    }
+    #[cfg(target_arch = "x86")]
+    fn word(_: u8) -> Option<u64> {
+        let mut value = 0u64;
+        for _half in 0..2 {
+            let mut half = None;
+            for _ in 0..1024 {
+                let (bits, success): (u32, u8);
+                // SAFETY: CPUID reported the instruction. A failure (CF clear) is retried.
+                unsafe { core::arch::asm!("rdrand {}", "setc {}", out(reg) bits, out(reg_byte) success, options(nomem, nostack)) };
+                if success != 0 {
+                    half = Some(bits);
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            value = value << 32 | half? as u64;
+        }
+        Some(value)
     }
 
     #[cfg(target_arch = "x86_64")]

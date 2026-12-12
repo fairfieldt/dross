@@ -98,8 +98,14 @@ pub fn validate(context: &Context) -> Result<(), Error> {
     arch::validate_registers(&context.registers, context.tls)
 }
 pub fn encode(frame: &Frame, bytes: &mut alloc::vec::Vec<u8>) {
+    // 32-bit x86 keeps 32-bit registers in its frame: it widens them itself.
+    #[cfg(target_arch = "x86")]
+    let registers = frame.registers();
+    #[cfg(target_arch = "x86")]
+    let words = &registers[..];
     // SAFETY: the native frame begins with REGISTER_WORDS initialized integer words.
     // Private trap fields and FP state follow that prefix and are never serialized.
+    #[cfg(not(target_arch = "x86"))]
     let words = unsafe {
         core::slice::from_raw_parts(frame as *const Frame as *const u64, REGISTER_WORDS)
     };
@@ -111,6 +117,9 @@ pub fn encode(frame: &Frame, bytes: &mut alloc::vec::Vec<u8>) {
 pub fn apply(frame: &mut Frame, context: &Context) {
     let mut registers = context.registers;
     arch::sanitize_registers(&mut registers, context.tls);
+    #[cfg(target_arch = "x86")]
+    frame.set_registers(&registers);
+    #[cfg(not(target_arch = "x86"))]
     unsafe {
         core::ptr::copy_nonoverlapping(
             registers.as_ptr(),

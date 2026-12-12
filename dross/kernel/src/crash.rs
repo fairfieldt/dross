@@ -91,7 +91,7 @@ pub fn fault_name(f: &Frame) -> &'static str {
     return describe_esr(n);
     #[cfg(target_arch = "riscv64")]
     return describe_cause(n);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     return match n {
         0 => "divide error",
         3 => "breakpoint",

@@ -125,3 +125,58 @@ fn headers_are_checked_before_anything_unpacks() {
     assert_eq!(form(b"DROSSRV2"), Err(Error::Magic));
     assert_eq!(form(b"DROSS"), Err(Error::Magic));
 }
+
+/// A bundle with these modules, each a page of its index, as rv64/pack.py lays one out.
+fn packed(names: &[&str]) -> Vec<u8> {
+    let mut b = Vec::from(&PLAIN[..]);
+    b.extend((names.len() as u64).to_le_bytes());
+    for (index, name) in names.iter().enumerate() {
+        let mut entry = [0u8; 80];
+        entry[..name.len()].copy_from_slice(name.as_bytes());
+        entry[64..72].copy_from_slice(&(4096 * (index as u64 + 1)).to_le_bytes());
+        entry[72..80].copy_from_slice(&100u64.to_le_bytes());
+        b.extend(entry);
+    }
+    b.resize(4096 * (names.len() + 1), 0);
+    for index in 0..names.len() {
+        b[4096 * (index + 1)] = index as u8 + 1;
+    }
+    b
+}
+
+#[test]
+fn a_directory_lists_its_modules_in_order() {
+    use directory::{Directory, Module};
+    let bundle = packed(&["init", "entropy.seed", "oscar-session_2"]);
+    let directory = Directory::parse(&bundle).unwrap();
+    assert_eq!(directory.iter().map(|m| m.name).collect::<Vec<_>>(), ["init", "entropy.seed", "oscar-session_2"]);
+    assert_eq!(directory.find("entropy.seed"), Some(Module { name: "entropy.seed", offset: 8192, size: 100 }));
+    assert_eq!(directory.find("missing"), None);
+    assert_eq!(Directory::parse(&packed(&[])).unwrap().iter().count(), 0);
+}
+
+#[test]
+fn a_damaged_directory_is_refused() {
+    use directory::{Directory, DirectoryError};
+    let refused = |bundle: &[u8]| Directory::parse(bundle).err();
+    let good = packed(&["init", "second"]);
+    assert_eq!(refused(&good[..4095]), Some(DirectoryError::Magic));
+    let mut bad = good.clone();
+    bad[0] = b'X';
+    assert_eq!(refused(&bad), Some(DirectoryError::Magic));
+    let mut bad = good.clone();
+    bad[8] = 49;
+    assert_eq!(refused(&bad), Some(DirectoryError::Count(49)));
+    assert_eq!(refused(&packed(&["init", "init"])), Some(DirectoryError::Duplicate(1)));
+    assert_eq!(refused(&packed(&["init", "a/b"])), Some(DirectoryError::Name(1)));
+    assert_eq!(refused(&packed(&[""])), Some(DirectoryError::Name(0)));
+    // A name with no terminator in its 64 bytes.
+    let mut bad = good.clone();
+    bad[16..80].fill(b'a');
+    assert_eq!(refused(&bad), Some(DirectoryError::Name(0)));
+    for (field, value) in [(64, 0u64), (64, 4097), (64, 3 * 4096), (72, 0), (72, 2 * 4096 + 1), (72, u64::MAX)] {
+        let mut bad = good.clone();
+        bad[16 + 80 + field..16 + 80 + field + 8].copy_from_slice(&value.to_le_bytes());
+        assert_eq!(refused(&bad), Some(DirectoryError::Range(1)), "field {field} value {value}");
+    }
+}

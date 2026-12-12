@@ -5,6 +5,12 @@ use core::sync::atomic::{AtomicBool, Ordering};
 static SCREEN: spin::Mutex<Option<Console>> = spin::Mutex::new(None);
 /// Set by a panic or a fatal fault: the log goes back on the screen even if a program has it.
 static EMERGENCY: AtomicBool = AtomicBool::new(false);
+/// Whether a panic or fatal fault is being reported: a board's own text screen (the PC's) then shows the log
+/// whoever has the display.
+#[cfg(target_arch = "x86")]
+pub fn in_emergency() -> bool {
+    EMERGENCY.load(Ordering::Relaxed)
+}
 struct Serial<'a> {
     screen: Option<&'a mut Console>,
 }

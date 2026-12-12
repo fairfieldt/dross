@@ -197,7 +197,9 @@ pub fn audit_test() {
     large.resize(80 << 20, 0x5a);
     assert_eq!(large[0], 0x5a); assert_eq!(large[large.len() - 1], 0x5a);
     assert!(crate::mem::free_bytes() < before - (64 << 20));
-    // The new segment's tables are part of the footprint: free memory went exactly where committed did.
+    // The new segment's tables are part of the footprint: free memory went exactly where committed did. (32-bit x86
+    // has every kernel page table from the start, in every process's directory: nothing to add.)
+    #[cfg(not(target_arch = "x86"))]
     assert!(crate::mem::heap_table_bytes() > tables);
     assert_eq!(crate::mem::free_bytes() + stats().0, before + committed);
     drop(large);

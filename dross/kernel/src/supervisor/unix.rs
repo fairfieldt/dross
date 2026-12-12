@@ -17,9 +17,19 @@ use dross_abi::{personality as wire, rights};
 pub(super) fn clock(p: &Process, frame: &Frame, number: u64) -> Option<u64> {
     #[cfg(target_arch = "x86_64")]
     const CLOCK_GETTIME: u64 = 228;
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     const CLOCK_GETTIME: u64 = 113;
-    if number != CLOCK_GETTIME {
+    // 32-bit x86 has two: the one with 64-bit seconds, which a C library tries first, and the old one's two
+    // 32-bit words.
+    #[cfg(target_arch = "x86")]
+    const CLOCK_GETTIME: u64 = 403;
+    #[cfg(target_arch = "x86")]
+    const CLOCK_GETTIME_OLD: u64 = 265;
+    #[cfg(target_arch = "x86")]
+    let old = number == CLOCK_GETTIME_OLD;
+    #[cfg(not(target_arch = "x86"))]
+    let old = false;
+    if number != CLOCK_GETTIME && !old {
         return None;
     }
     let [clock, at, ..] = frame.syscall_args();
@@ -29,12 +39,19 @@ pub(super) fn clock(p: &Process, frame: &Frame, number: u64) -> Option<u64> {
         _ => return None,
     };
     let mut timespec = [0u8; 16];
-    timespec[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
-    timespec[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
+    let size = if old {
+        timespec[..4].copy_from_slice(&((ns / 1_000_000_000) as u32).to_le_bytes());
+        timespec[4..8].copy_from_slice(&((ns % 1_000_000_000) as u32).to_le_bytes());
+        8
+    } else {
+        timespec[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+        timespec[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
+        16
+    };
     // SAFETY: with_user checked the range is mapped writable while the lock is held. A page the server must bring in
     // first goes to it.
     p.aspace
-        .with_user(at, 16, true, |dst| unsafe { core::ptr::copy_nonoverlapping(timespec.as_ptr(), dst, 16) })
+        .with_user(at, size as u64, true, |dst| unsafe { core::ptr::copy_nonoverlapping(timespec.as_ptr(), dst, size) })
         .ok()
         .map(|()| 0)
 }

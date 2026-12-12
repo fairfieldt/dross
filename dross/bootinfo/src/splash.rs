@@ -33,7 +33,9 @@ const ISA: &[u8] = b"x86-64";
 const ISA: &[u8] = b"AArch64";
 #[cfg(target_arch = "riscv64")]
 const ISA: &[u8] = b"RISC-V";
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+#[cfg(target_arch = "x86")]
+const ISA: &[u8] = b"x86";
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86")))]
 const ISA: &[u8] = b"";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -362,6 +362,7 @@ fn u16_at(b: &[u8], o: usize) -> u16 {
 fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
+#[cfg(not(target_arch = "x86"))]
 fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
@@ -463,6 +464,45 @@ pub fn spawn_supervised_in(
     start_native(prepared, cpu)
 }
 
+/// Where an executable's header and program headers keep what `prepare` reads: ELF64, or ELF32 for 32-bit x86.
+mod elf {
+    use super::{u16_at, u32_at};
+    #[cfg(not(target_arch = "x86"))]
+    use super::u64_at;
+
+    #[cfg(not(target_arch = "x86"))]
+    pub const CLASS: u8 = 2;
+    #[cfg(not(target_arch = "x86"))]
+    pub const HEADER: usize = 64;
+    #[cfg(not(target_arch = "x86"))]
+    pub const PROGRAM_HEADER: usize = 56;
+    /// The entry point, the program headers' offset, and the size and number of them.
+    #[cfg(not(target_arch = "x86"))]
+    pub fn header(h: &[u8; HEADER]) -> (u64, u64, u64, u64) {
+        (u64_at(h, 24), u64_at(h, 32), u16_at(h, 54) as u64, u16_at(h, 56) as u64)
+    }
+    /// A program header's flags, file offset, address, size in the file and size in memory.
+    #[cfg(not(target_arch = "x86"))]
+    pub fn segment(ph: &[u8; PROGRAM_HEADER]) -> (u32, u64, u64, u64, u64) {
+        (u32_at(ph, 4), u64_at(ph, 8), u64_at(ph, 16), u64_at(ph, 32), u64_at(ph, 40))
+    }
+
+    #[cfg(target_arch = "x86")]
+    pub const CLASS: u8 = 1;
+    #[cfg(target_arch = "x86")]
+    pub const HEADER: usize = 52;
+    #[cfg(target_arch = "x86")]
+    pub const PROGRAM_HEADER: usize = 32;
+    #[cfg(target_arch = "x86")]
+    pub fn header(h: &[u8; HEADER]) -> (u64, u64, u64, u64) {
+        (u32_at(h, 24) as u64, u32_at(h, 28) as u64, u16_at(h, 42) as u64, u16_at(h, 44) as u64)
+    }
+    #[cfg(target_arch = "x86")]
+    pub fn segment(ph: &[u8; PROGRAM_HEADER]) -> (u32, u64, u64, u64, u64) {
+        (u32_at(ph, 24), u32_at(ph, 4) as u64, u32_at(ph, 8) as u64, u32_at(ph, 16) as u64, u32_at(ph, 20) as u64)
+    }
+}
+
 fn start_native(prepared: (Arc<Process>, u64, u64), cpu: u32) -> Result<Arc<Process>, Error> {
     let (p, entry, arg) = prepared;
     // As if called: the return address slot keeps rsp 8 mod 16 at entry.
@@ -489,23 +529,18 @@ fn prepare(
     bootstrap: Option<Entry>,
     account: Option<Arc<crate::account::Account>>,
 ) -> Result<(Arc<Process>, u64, u64), Error> {
-    let mut hdr = [0u8; 64];
+    let mut hdr = [0u8; elf::HEADER];
     image.read(0, &mut hdr).map_err(|_| Error::BadElf)?;
     if &hdr[..4] != b"\x7fELF"
-        || hdr[4] != 2
+        || hdr[4] != elf::CLASS
         || hdr[5] != 1
         || u16_at(&hdr, 16) != 2
         || u16_at(&hdr, 18) != crate::arch::ELF_MACHINE
     {
         return Err(Error::BadElf);
     }
-    let entry = u64_at(&hdr, 24);
-    let (phoff, phentsize, phnum) = (
-        u64_at(&hdr, 32),
-        u16_at(&hdr, 54) as u64,
-        u16_at(&hdr, 56) as u64,
-    );
-    if phentsize < 56 || phnum > 64 {
+    let (entry, phoff, phentsize, phnum) = elf::header(&hdr);
+    if phentsize < elf::PROGRAM_HEADER as u64 || phnum > 64 {
         return Err(Error::BadElf);
     }
     let p = match account {
@@ -514,19 +549,13 @@ fn prepare(
     };
     prepare_step(0)?;
     for i in 0..phnum {
-        let mut ph = [0u8; 56];
+        let mut ph = [0u8; elf::PROGRAM_HEADER];
         let phaddr = phoff.checked_add(i * phentsize).ok_or(Error::BadElf)?;
         image.read(phaddr, &mut ph).map_err(|_| Error::BadElf)?;
         if u32_at(&ph, 0) != 1 {
             continue;
         }
-        let (flags, offset, vaddr, filesz, memsz) = (
-            u32_at(&ph, 4),
-            u64_at(&ph, 8),
-            u64_at(&ph, 16),
-            u64_at(&ph, 32),
-            u64_at(&ph, 40),
-        );
+        let (flags, offset, vaddr, filesz, memsz) = elf::segment(&ph);
         let start = vaddr & !0xfff;
         let end = vaddr
             .checked_add(memsz)
@@ -556,9 +585,9 @@ fn prepare(
         p.aspace.map(Arc::new(seg), 0, end - start, start, f)?;
         prepare_step(1)?;
     }
-    let stack = Memory::anonymous_in(STACK_SIZE, false, false, p.account.clone())?;
+    let stack = Arc::new(Memory::anonymous_in(STACK_SIZE, false, false, p.account.clone())?);
     p.aspace.map(
-        Arc::new(stack),
+        stack.clone(),
         0,
         STACK_SIZE,
         STACK_TOP - STACK_SIZE,
@@ -569,6 +598,11 @@ fn prepare(
         Some(e) => p.handles.lock().insert(e)? as u64,
         None => 0,
     };
+    // 32-bit x86 passes arguments on the stack: the entry function finds its one where a caller would have put it.
+    #[cfg(target_arch = "x86")]
+    stack.write(STACK_SIZE - crate::arch::ENTRY_ARGUMENT, &arg.to_le_bytes())?;
+    #[cfg(not(target_arch = "x86"))]
+    drop(stack);
     prepare_step(3)?;
     Ok((p, entry, arg))
 }
@@ -577,18 +611,34 @@ fn prepare(
 pub fn audit_prepare() {
     let image = Memory::anonymous(4096, false, false).unwrap();
     let mut elf = [0u8; 128];
-    elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    elf[..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', elf::CLASS, 1]);
     elf[16..18].copy_from_slice(&2u16.to_le_bytes());
     elf[18..20].copy_from_slice(&crate::arch::ELF_MACHINE.to_le_bytes());
-    elf[24..32].copy_from_slice(&0x400000u64.to_le_bytes());
-    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
-    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
-    elf[56..58].copy_from_slice(&1u16.to_le_bytes());
-    elf[64..68].copy_from_slice(&1u32.to_le_bytes());
-    elf[68..72].copy_from_slice(&5u32.to_le_bytes());
-    elf[80..88].copy_from_slice(&0x400000u64.to_le_bytes());
-    elf[96..104].copy_from_slice(&128u64.to_le_bytes());
-    elf[104..112].copy_from_slice(&4096u64.to_le_bytes());
+    // One readable, executable segment: the file's first 128 bytes in a page at 4 MiB.
+    #[cfg(not(target_arch = "x86"))]
+    {
+        elf[24..32].copy_from_slice(&0x400000u64.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&5u32.to_le_bytes());
+        elf[80..88].copy_from_slice(&0x400000u64.to_le_bytes());
+        elf[96..104].copy_from_slice(&128u64.to_le_bytes());
+        elf[104..112].copy_from_slice(&4096u64.to_le_bytes());
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        elf[24..28].copy_from_slice(&0x400000u32.to_le_bytes());
+        elf[28..32].copy_from_slice(&52u32.to_le_bytes());
+        elf[42..44].copy_from_slice(&32u16.to_le_bytes());
+        elf[44..46].copy_from_slice(&1u16.to_le_bytes());
+        elf[52..56].copy_from_slice(&1u32.to_le_bytes());
+        elf[60..64].copy_from_slice(&0x400000u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&128u32.to_le_bytes());
+        elf[72..76].copy_from_slice(&4096u32.to_le_bytes());
+        elf[76..80].copy_from_slice(&5u32.to_le_bytes());
+    }
     image.write(0, &elf).unwrap();
     let account = crate::account::Account::new(8 << 20);
     for step in 0..4 {

@@ -12,6 +12,7 @@
 extern crate alloc;
 
 pub mod boot_profiles;
+pub mod directory;
 
 use core::fmt;
 use miniz_oxide::inflate::TINFLStatus;

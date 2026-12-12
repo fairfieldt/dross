@@ -1,0 +1,522 @@
+//! The PC as a platform for the 32-bit kernel: a BIOS machine with two 8259s, an 8254 and nothing newer, started by
+//! a Multiboot loader (GRUB from the machine's disk, or QEMU's `-kernel`). It exists for the Sony VAIO PCG-C1MSX
+//! (`dross/vaio/HARDWARE.md`), whose Transmeta Crusoe has no local APIC, no PAE and no SSE.
+//!
+//! The loader puts the image at 1 MiB with paging off. `_start` maps the first 512 MiB with 4 MiB pages, at their
+//! own addresses for the jump and at `DIRECT_MAP` for good, and the kernel runs there from then on. The one module
+//! the loader brings is the boot bundle: init and everything it starts (`rv64/pack.py`).
+#[path = "../fdt/log.rs"]
+pub mod log;
+mod firmware;
+mod memory;
+mod multiboot;
+mod serial;
+mod vga;
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::arch::global_asm;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::arch::StackBounds;
+use crate::ipc::{ChannelEnd, Message};
+use crate::memory::Memory;
+use crate::object::{Entry, Object};
+use crate::resource::{Kind, Resource};
+use crate::{cpu, mem, paging, process, sched};
+use dross_abi::layout::DIRECT_MAP;
+
+/// Bytes of the stack `_start` runs `pc_boot` on, until the boot CPU has a guarded one.
+const BOOT_STACK_BYTES: usize = 32 << 10;
+/// Pages of the boot CPU's stack, which becomes its idle thread's.
+const STACK_PAGES: usize = 16;
+
+global_asm!(
+    r#"
+    .section .boot, "ax"
+    .balign 4
+    // The Multiboot header: page-aligned modules, the memory map, and a say in the video mode. With an ELF image
+    // the five address words are unused. The mode asked for is text, 80 by 25, which is what a loader sets unless
+    // its configuration asks for graphics (GRUB's gfxpayload).
+    .long 0x1BADB002
+    .long 0x00000007
+    .long -(0x1BADB002 + 0x00000007)
+    .long 0, 0, 0, 0, 0
+    .long 1, 80, 25, 0
+    .global _start
+_start:
+    cli
+    cld
+    movl %eax, %esi
+    movl %ebx, %ebp
+    // A loader clears what the image has no bytes for, but nothing promises it.
+    movl $(__bss_start - {vma}), %edi
+    movl $(__bss_end - {vma}), %ecx
+    subl %edi, %ecx
+    shrl $2, %ecx
+    xorl %eax, %eax
+    rep stosl
+    // Present, writable 4 MiB pages.
+    movl $(BOOT_ROOT - {vma}), %edi
+    movl $0x83, %eax
+    xorl %ecx, %ecx
+1:  movl %eax, (%edi, %ecx, 4)
+    movl %eax, {direct}(%edi, %ecx, 4)
+    addl $0x400000, %eax
+    incl %ecx
+    cmpl ${pages}, %ecx
+    jb 1b
+    // 4 MiB pages on, then paging with write protection in the kernel too.
+    movl %cr4, %eax
+    orl $0x10, %eax
+    movl %eax, %cr4
+    movl %edi, %cr3
+    movl %cr0, %eax
+    orl $0x80010000, %eax
+    movl %eax, %cr0
+    movl $pc_start_high, %eax
+    jmp *%eax
+    .text
+pc_start_high:
+    movl $(BOOT_STACK + {stack}), %esp
+    subl $8, %esp
+    pushl %ebp
+    pushl %esi
+    xorl %ebp, %ebp
+    call pc_boot
+2:  hlt
+    jmp 2b
+    .bss
+    .balign 4096
+    .global BOOT_ROOT
+BOOT_ROOT:
+    .space 4096
+BOOT_STACK:
+    .space {stack}
+    .text
+"#,
+    vma = const DIRECT_MAP,
+    direct = const (DIRECT_MAP >> 22) * 4,
+    pages = const paging::DIRECT_BYTES >> 22,
+    stack = const BOOT_STACK_BYTES,
+    options(att_syntax)
+);
+
+unsafe extern "C" {
+    static __kernel_end: u8;
+    static __text_end: u8;
+    static __rodata_end: u8;
+    static BOOT_ROOT: u8;
+}
+
+/// One byte of the log, to the serial port if there is one and to the text screen while it is the kernel's.
+pub fn uart_put(b: u8) {
+    serial::put(b);
+    vga::put(b, log::in_emergency());
+}
+
+#[macro_export]
+#[cfg(target_arch = "x86")]
+macro_rules! println {($($a:tt)*)=>{$crate::log::print(format_args!($($a)*))};}
+
+/// No DMA-remapping hardware exists for these machines: a driver's DMA is explicit trust (`Kind::PhysicalDma`).
+pub fn physical_dma_supported() -> bool {
+    true
+}
+/// All of memory is below 4 GiB.
+pub fn physical_dma_below_4g() -> bool {
+    false
+}
+
+/// Where memory the BIOS's map doesn't mention may still be RAM: a Transmeta CPU's Code Morphing Software keeps
+/// the top of installed memory (16 MB of 256) and its BIOS leaves that out of the map rather than reserving it.
+static HIDDEN_RAM: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Device memory a program may map: anything these tables can name that isn't RAM, the map's or hidden.
+pub fn device_memory_allowed(pa: u64, len: u64) -> bool {
+    let Some(end) = pa.checked_add(len).filter(|&end| end <= 1 << 32) else { return false };
+    let (hidden, hidden_end) = (HIDDEN_RAM[0].load(Ordering::Relaxed), HIDDEN_RAM[1].load(Ordering::Relaxed));
+    !mem::overlaps_ram(pa, len) && !(pa < hidden_end && end > hidden)
+}
+
+/// The lowest address a PCI memory window may be given: past all RAM, the hidden part too.
+fn device_memory_floor() -> u64 {
+    HIDDEN_RAM[1].load(Ordering::Relaxed)
+}
+
+pub mod pm {
+    //! No sleep states yet, and no firmware-owned configuration space.
+    pub fn idle_safe_point() {}
+    /// No CPU is ever parked for a sleep state here (`watch::check`).
+    pub fn cpus_parked() -> bool {
+        false
+    }
+    pub fn configuration_mmio_owned(_: u64, _: u64) -> bool {
+        false
+    }
+    pub fn system_suspend_wire(_: &[u8]) -> Result<u64, dross_abi::Error> {
+        Err(dross_abi::Error::NotFound)
+    }
+    /// Ports the kernel drives itself, which no program gets: the two interrupt controllers, the timer (its
+    /// channel 0 is the scheduler's clock, and one mode port serves all three channels), and the interrupt
+    /// controllers' edge/level registers.
+    pub fn controller_io_owned(base: u64, count: u64) -> bool {
+        const OWNED: [(u64, u64); 4] = [(0x20, 2), (0x40, 4), (0xa0, 2), (0x4d0, 2)];
+        OWNED.iter().any(|&(first, ports)| base < first + ports && base + count > first)
+    }
+}
+
+pub mod power {
+    //! Ending a run. Under QEMU, its debug-exit device. On the machine: ACPI S5 to power off, and to restart the
+    //! FADT's reset register if it has one, then the keyboard controller's reset line, then port 0xcf9.
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::cpu::{inb, inw, outb, outl, outw};
+
+    /// The FADT reset register if it is an I/O port: bit 63, port << 8 | value.
+    static RESET: AtomicU64 = AtomicU64::new(0);
+    /// S5's PM1 control writes: PM1a port in bits 0-15, PM1b port (0 for none) in 16-31, SLP_TYPa in 32-39, SLP_TYPb
+    /// in 40-47, and bit 63 set.
+    static SOFT_OFF: AtomicU64 = AtomicU64::new(0);
+    const SLP_TYP_SHIFT: u16 = 10;
+    const SLP_TYP_MASK: u16 = 7 << SLP_TYP_SHIFT;
+    const SLP_EN: u16 = 1 << 13;
+
+    pub fn set_reset(port: u16, value: u8) {
+        RESET.store(1 << 63 | (port as u64) << 8 | value as u64, Ordering::Relaxed);
+    }
+    pub fn set_soft_off(pm1a: u16, pm1b: u16, type_a: u8, type_b: u8) {
+        if pm1a != 0 {
+            let value = 1 << 63 | (type_b as u64) << 40 | (type_a as u64) << 32 | (pm1b as u64) << 16 | pm1a as u64;
+            SOFT_OFF.store(value, Ordering::Relaxed);
+        }
+    }
+    /// The reason the firmware gets with the next `reset` (`dross_abi::restart`): nothing here can carry one.
+    pub fn set_restart_reason(reason: u64) -> Result<(), dross_abi::Error> {
+        if reason == dross_abi::restart::NORMAL { Ok(()) } else { Err(dross_abi::Error::NotSupported) }
+    }
+
+    /// QEMU's `isa-debug-exit` at port 0xf4 ends it with status 33 for success, 35 for failure. Only for a guest:
+    /// nothing on the machine is known to be at the port.
+    fn debug_exit(success: bool) {
+        if crate::cpu::Features::detect().hypervisor {
+            // SAFETY: the debug-exit port, which only a hypervisor has.
+            unsafe { outl(0xf4, if success { 0x10 } else { 0x11 }) };
+        }
+    }
+
+    /// Restarts the machine (a shell's reboot, the launcher's Restart).
+    pub fn reset() -> ! {
+        crate::log_ring::finish();
+        crate::arch::disable_interrupts();
+        // SAFETY: each of these is a reset request on a PC; the first that works ends everything. The firmware's
+        // own register comes first; then the keyboard controller's pulse of the reset line, once its input buffer
+        // is empty; then the reset control register many chipsets have.
+        unsafe {
+            let described = RESET.load(Ordering::Relaxed);
+            if described != 0 {
+                outb((described >> 8) as u16, described as u8);
+                crate::time::delay_us(100_000);
+            }
+            for _ in 0..100_000 {
+                if inb(0x64) & 2 == 0 {
+                    break;
+                }
+            }
+            outb(0x64, 0xfe);
+            crate::time::delay_us(100_000);
+            outb(0xcf9, 0x02);
+            outb(0xcf9, 0x06);
+            crate::time::delay_us(100_000);
+        }
+        crate::println!("pc: restart unavailable: no reset request worked; halted");
+        crate::cpu::halt_forever()
+    }
+
+    /// Powers the machine off (ACPI S5) once the log is out. Where the firmware doesn't describe S5, or the machine
+    /// is still running a second later, it halts: the screen keeps the log.
+    pub fn soft_off() -> ! {
+        crate::log_ring::finish();
+        crate::arch::disable_interrupts();
+        let s5 = SOFT_OFF.load(Ordering::Relaxed);
+        if s5 != 0 {
+            let ports = [(s5 as u16, (s5 >> 32) as u8), ((s5 >> 16) as u16, (s5 >> 40) as u8)];
+            // SAFETY: the PM1 control ports and sleep types the firmware describes; this ends everything. SLP_TYP is
+            // set first, then SLP_EN with it, as ACPI orders the writes; PM1b (if any) with PM1a.
+            unsafe {
+                for enable in [0, SLP_EN] {
+                    for (port, kind) in ports.into_iter().filter(|(port, _)| *port != 0) {
+                        let kept = inw(port) & !(SLP_TYP_MASK | SLP_EN);
+                        outw(port, kept | ((kind as u16) << SLP_TYP_SHIFT & SLP_TYP_MASK) | enable);
+                    }
+                }
+            }
+            crate::time::delay_us(1_000_000);
+            crate::println!("pc: still running a second after ACPI S5; halted");
+        } else {
+            crate::println!("pc: no ACPI S5 described; halted (safe to switch off)");
+        }
+        crate::cpu::halt_forever()
+    }
+
+    /// Ends the run, which passed if `ok`. On the machine a passed run powers off, and a failed one halts with its
+    /// last lines on the screen, the only place this machine can show them.
+    pub fn off(ok: bool) -> ! {
+        crate::log_ring::finish();
+        debug_exit(ok);
+        if ok {
+            soft_off()
+        }
+        crate::cpu::halt_forever()
+    }
+}
+
+/// What `pc_boot` leaves for `boot_cpu`.
+struct Boot {
+    info: multiboot::Info,
+    /// Where memory read through the direct map ends.
+    limit: u64,
+}
+
+/// From `_start`, on the image's boot stack, with interrupts off and the boot code's page directory.
+#[unsafe(no_mangle)]
+extern "C" fn pc_boot(magic: u32, info: u32) -> ! {
+    serial::init();
+    if magic != multiboot::MAGIC {
+        vga::init();
+        panic!("not started by a Multiboot loader (eax {magic:#x})");
+    }
+    // SAFETY: the loader's structure, with the direct map `_start` made.
+    let info = unsafe { multiboot::Info::at(info) };
+    if !info.graphics() {
+        vga::init();
+    }
+    crate::println!("dross {} (32-bit x86)", env!("CARGO_PKG_VERSION"));
+    let features = cpu::Features::detect();
+    crate::println!(
+        "cpu: {} family {} model {} stepping {}, {}",
+        features.brand(),
+        features.family,
+        features.model,
+        features.stepping,
+        features
+    );
+    features.require();
+    crate::println!("boot: loader {:?}, command line {:?}", info.loader(), info.command_line());
+    // SAFETY: linker symbols; only their addresses are used.
+    let image = (1 << 20, &raw const __kernel_end as u64 - DIRECT_MAP);
+    let limit = memory::init(&info, image);
+    if features.brand() == "GenuineTMx86" {
+        // Installed memory comes in 64 MB steps at least; what the map leaves out below the next one is the Code
+        // Morphing Software's.
+        HIDDEN_RAM[0].store(limit, Ordering::Relaxed);
+        HIDDEN_RAM[1].store(limit.next_multiple_of(64 << 20), Ordering::Relaxed);
+        crate::println!("memory: {:#x} to {:#x} is taken as the Code Morphing Software's", limit, limit.next_multiple_of(64 << 20));
+    } else {
+        HIDDEN_RAM[0].store(limit, Ordering::Relaxed);
+        HIDDEN_RAM[1].store(limit, Ordering::Relaxed);
+    }
+    // SAFETY: as above.
+    paging::init(&raw const BOOT_ROOT as u64 - DIRECT_MAP);
+    // The image's boot stack has nothing unmapped below it. Go on, and later idle, on a guarded one like every other
+    // kernel stack. This frame stays where it is, as nothing returns to it.
+    let base = mem::alloc_stack(STACK_PAGES);
+    let stack = StackBounds { limit: base, top: base + (STACK_PAGES * 4096) as u64 };
+    let state = Boot { info, limit };
+    // SAFETY: a fresh stack of its own.
+    unsafe { crate::arch::run_on_stack(core::ptr::null_mut(), stack, boot_cpu, &raw const state as u64) }
+}
+
+/// `pc_boot` on the boot CPU's own guarded stack. Ends as its idle thread.
+extern "C" fn boot_cpu(state: u64) -> ! {
+    // SAFETY: `pc_boot` passed its frame's state, which stays put.
+    let boot = unsafe { &*(state as *const Boot) };
+    cpu::init();
+    // SAFETY: linker symbols; only their addresses are used.
+    let (text_end, rodata_end) = (&raw const __text_end as u64, &raw const __rodata_end as u64);
+    paging::init_kernel_space(boot.limit, DIRECT_MAP + (1 << 20), text_end, rodata_end);
+    crate::irq::init();
+    let (hz, spread) = crate::pit::calibrate();
+    crate::time::init(hz);
+    crate::pit::init(hz);
+    crate::println!(
+        "time: time stamp counter {}.{:03} MHz against the 8254 (three 20 ms measurements within {} kHz)",
+        hz / 1_000_000,
+        hz / 1_000 % 1_000,
+        spread / 1_000
+    );
+    let epoch = crate::time::set_clock();
+    crate::println!("time: battery clock {}", if epoch == 0 { "unset or not a date" } else { "read" });
+    sched::init_cpu();
+    crate::irq::enable_timer();
+    crate::smp::set_online(1);
+    let display = boot.info.framebuffer();
+    if let Some(fb) = &display {
+        let address = mem::map_mmio(fb.base, fb.size);
+        if let Some(console) = crate::fbcon::Console::at(fb, address) {
+            log::init_framebuffer(console);
+        }
+    }
+    let acpi = firmware::Acpi::find();
+    if acpi.is_none() {
+        crate::println!("acpi: no tables found; power off will halt");
+    }
+    #[cfg(feature = "audit-test")]
+    {
+        crate::heap::audit_test();
+        crate::mem::audit_test();
+        crate::paging::audit_test();
+        crate::account::audit_test();
+        crate::process::audit_prepare();
+        crate::memory::audit_test();
+        crate::sched::audit_test();
+        crate::ipc::audit_collection_wait_storage();
+        crate::park::audit_test();
+        crate::object::audit_test();
+        crate::physical_dma::audit_test();
+    }
+    crate::println!(
+        "boot ok: 1 cpu, {} MiB free of {} MiB, {:.1} ms since the kernel's clock started",
+        mem::free_bytes() >> 20,
+        mem::total_bytes() >> 20,
+        crate::time::now_ns() as f64 / 1e6
+    );
+    start_init(boot, acpi.as_ref(), display.as_ref());
+    sched::idle()
+}
+
+/// Unpacks a deflated boot bundle into frames of its own, kept for the kernel's lifetime as the loader's range is.
+fn inflate_bundle(size: usize, stream: &[u8]) -> (u64, &'static [u8]) {
+    let began = crate::time::now_ns();
+    let phys = mem::alloc_phys(size / 4096, 4096, u64::MAX)
+        .unwrap_or_else(|| panic!("boot bundle: no {size} contiguous bytes to unpack it into"));
+    // SAFETY: frames just allocated, never freed, in the direct map.
+    let out = unsafe { core::slice::from_raw_parts_mut(mem::virt(phys) as *mut u8, size) };
+    if let Err(e) = boot_bundle::inflate(stream, out) {
+        panic!("boot bundle: {e}");
+    }
+    let us = crate::time::now_ns().saturating_sub(began) / 1000;
+    crate::println!("boot: bundle unpacked from {} to {size} bytes in {}.{:03} ms", stream.len(), us / 1000, us % 1000);
+    (phys, out)
+}
+
+/// Starts init from the boot bundle with its bootstrap message: one line per handle (`@kind/name`) in handle
+/// order, then `key value` lines, as on every platform.
+fn start_init(boot: &Boot, acpi: Option<&firmware::Acpi>, display: Option<&multiboot::Framebuffer>) {
+    let Some((start, end, _)) = boot.info.modules().next() else {
+        crate::println!("no boot bundle: the loader brought no module, so there is nothing to run");
+        power::off(false);
+    };
+    assert!(end > start && end <= paging::DIRECT_BYTES, "the boot bundle is past the direct map");
+    // SAFETY: the loader's module, kept from allocation and never written.
+    let handed = unsafe { core::slice::from_raw_parts(mem::virt(start) as *const u8, (end - start) as usize) };
+    let (start, bytes) = match boot_bundle::form(handed) {
+        Ok(boot_bundle::Form::Plain) => (start, handed),
+        Ok(boot_bundle::Form::Deflated { size, stream }) => inflate_bundle(size, stream),
+        Err(e) => panic!("boot bundle: {e}"),
+    };
+    let directory = match boot_bundle::directory::Directory::parse(bytes) {
+        Ok(directory) => directory,
+        Err(e) => panic!("boot bundle: {e:?}"),
+    };
+    let module = |m: &boot_bundle::directory::Module| Memory::module(start + m.offset as u64, m.size as u64);
+    let init = directory.find("init").expect("boot bundle: no init module");
+    let seed = directory.find("entropy.seed").map(|m| {
+        assert!(m.size >= 32, "short entropy seed");
+        module(&m)
+    });
+    // No entropy source exists on these CPUs: the generator runs on the bundle's seed. What the clocks say makes
+    // two boots of one bundle differ, and counts for nothing else.
+    let mut salt = [0u8; 24];
+    salt[..8].copy_from_slice(&crate::time::boot_epoch().to_le_bytes());
+    salt[8..16].copy_from_slice(&crate::platform::ticks().to_le_bytes());
+    salt[16..].copy_from_slice(&crate::time::tick_hz().to_le_bytes());
+    crate::random::salt(&salt);
+    crate::random::initialize(seed);
+    // A bundle packed for test runs says when; the machine's own clock is the better answer when it has one.
+    if crate::time::boot_epoch() == 0 {
+        if let Some(m) = directory.find("boot-epoch") {
+            let text = core::str::from_utf8(&bytes[m.offset..m.offset + m.size]).expect("boot epoch");
+            crate::time::set_boot_epoch(text.trim().parse().expect("boot epoch"));
+        }
+    }
+    let epoch = crate::time::boot_epoch();
+    let mut text = String::new();
+    let mut handles = Vec::new();
+    let mut add = |name: &str, object: Object, text: &mut String| {
+        text.push('@');
+        text.push_str(name);
+        text.push('\n');
+        handles.push(Entry::new(object));
+    };
+    for m in directory.iter().filter(|m| {
+        !matches!(m.name, "init" | "entropy.seed" | "boot-epoch" | boot_bundle::boot_profiles::MODULE | bootinfo::splash::MODULE)
+    }) {
+        add(&alloc::format!("module/{}", m.name), Object::Memory(Arc::new(module(&m))), &mut text);
+    }
+    for (name, kind, size) in [
+        ("system", Kind::System, 1u64),
+        ("physical", Kind::Physical, 1 << 32),
+        ("ioport", Kind::IoPort, 0x10000),
+        // The interrupt controllers' sixteen lines.
+        ("gsi", Kind::Gsi, crate::irq::LINE_COUNT),
+        ("dma-physical", Kind::PhysicalDma, 1 << 32),
+    ] {
+        add(&alloc::format!("resource/{name}"), Object::Resource(Arc::new(Resource::root(kind, size))), &mut text);
+    }
+    text.push_str("dma coherent-physical\n");
+    if let Some(acpi) = acpi {
+        // The ACPI service gets the firmware's own tables, in page-rounded memory with each table's exact range
+        // beside it, as on 64-bit PCs.
+        let maps = crate::firmware_regions::plan(&acpi.regions).expect("invalid ACPI backing range");
+        for (i, map) in maps.iter().enumerate() {
+            add(&alloc::format!("acpi/{i}"), Object::Memory(Arc::new(Memory::firmware(map.base, map.size, map.writable))), &mut text);
+            text.push_str(&alloc::format!("acpi-map/{i} {:#x} {:#x} {}\n", map.base, map.size, u8::from(map.writable)));
+        }
+        for (i, &(phys, len, writable)) in acpi.regions.iter().enumerate() {
+            let map = maps.iter().position(|m| m.contains(phys, len, writable)).expect("unmapped ACPI table");
+            text.push_str(&alloc::format!("acpi-region/{i} {map} {phys:#x} {len:#x}\n"));
+        }
+        for (physical, table) in acpi.tables().filter(|(_, table)| table.checksum_ok) {
+            let signature = core::str::from_utf8(&table.header.signature).unwrap_or("?");
+            text.push_str(&alloc::format!("acpi-table/{signature} {physical:#x} {}\n", table.bytes.len()));
+        }
+        text.push_str(&alloc::format!("rsdp {:#x}\n", acpi.rsdp));
+    }
+    if let Some(fb) = display {
+        let format = match fb.format {
+            bootinfo::PixelFormat::Rgb => "rgb",
+            bootinfo::PixelFormat::Bgr => "bgr",
+            bootinfo::PixelFormat::Bgr10 => "x2r10g10b10",
+        };
+        crate::println!("display: {}x{} (stride {}, {format}) at {:#x}", fb.width, fb.height, fb.stride, fb.base);
+        add("display", Object::Memory(Arc::new(Memory::display(fb.base, fb.size.next_multiple_of(4096)))), &mut text);
+        text.push_str(&alloc::format!(
+            "display-width {}\ndisplay-height {}\ndisplay-stride {}\ndisplay-format {format}\n",
+            fb.width, fb.height, fb.stride
+        ));
+    }
+    let features = cpu::Features::detect();
+    text.push_str(&alloc::format!(
+        "platform pc\ncpus 1\ncpu-vendor {}\nhypervisor {}\nboot-epoch {epoch}\npci-config ports\ndevice-memory-floor {:#x}\n",
+        features.brand(),
+        features.hypervisor as u8,
+        device_memory_floor()
+    ));
+    let command_line = boot.info.command_line();
+    if !command_line.is_empty() && !command_line.contains('\n') {
+        text.push_str(&alloc::format!("command-line {command_line}\n"));
+    }
+    let (mine, theirs) = ChannelEnd::pair();
+    if let Err((e, _)) = mine.write(Message::new(text.into_bytes(), handles)) {
+        panic!("init bootstrap: {e:?}");
+    }
+    let image = module(&init);
+    match process::spawn("init", &image, 0, Some(Entry::new(Object::Channel(theirs)))) {
+        Ok(_) => crate::println!("init started"),
+        Err(e) => panic!("init: {e:?}"),
+    }
+    // The kernel's end stays open so init can read the message.
+    core::mem::forget(mine);
+}
