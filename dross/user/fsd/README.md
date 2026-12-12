@@ -58,9 +58,11 @@ through the adapter. Other library
 metadata and journal allocations use fsd's existing bounded process heap.
 
 All of fsd's memory is pinned once taken, and a 32-bit machine has at most 512 MiB, the first of them 112 MB. A
-32-bit build is sized for that: 1024 block cache entries (4 MiB); the cache of what was read, below, takes its
+32-bit build is sized for that: 1024 block cache entries (4 MiB), pinned 256 KiB at a time as the cache fills (a
+desktop session on the 112 MB VAIO used 720 KiB of them); the cache of what was read, below, takes its
 memory 2 MiB at a time rather than 64 MiB and holds at least that much rather than at least 64 MiB; a writable
-mount's queue is 8 MiB rather than 32 MiB, and a run of writes ends its transaction before the transaction's
+mount's queue is a 32nd of the memory, from 2 MiB to 8 MiB rather than 32 MiB (2 MiB on the VAIO), and a run of
+writes ends its transaction before the transaction's
 journal blocks need more than half of the quarter of the queue kept free for them; a mapped file is read 2 MiB
 ahead rather than 32 MiB; shared-write regions take 8 MiB in all rather than 64 MiB; and a read-only mount
 replays at most 16 MiB of journal in memory rather than 64 MiB.
@@ -234,8 +236,8 @@ status and zero residue. A transport failure returns an error, and so does a
 rejected flush, unless the disk also reports no write cache (MODE SENSE, asked only
 after the rejection), which leaves nothing to flush. Some USB sticks do this.
 
-A writable mount queues device writes in 32 MiB of memory. A commit sends part of them,
-with a flush after each step:
+A writable mount queues device writes in 32 MiB of memory, or a 32nd of the machine's memory below 1 GiB, at least
+2 MiB. A commit sends part of them, with a flush after each step:
 
 1. file data and journal blocks, so a commit block never describes what isn't stable;
 2. commit blocks: if one is lost, replay stops there and ignores later transactions.

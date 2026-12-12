@@ -183,6 +183,10 @@ pub struct SystemMemoryInfo {
 pub fn system_threads(system: Handle) -> Result<()> {
     syscall(n::SYSTEM_THREADS, [system.0 as u64, 0, 0, 0, 0, 0]).map(|_| ())
 }
+/// The kernel logs its memory census: each process's frames and what it holds for each (System READ).
+pub fn system_memory_census(system: Handle) -> Result<()> {
+    syscall(n::SYSTEM_THREADS, [system.0 as u64, 1, 0, 0, 0, 0]).map(|_| ())
+}
 
 pub fn system_memory_info(system: Handle) -> Result<SystemMemoryInfo> {
     let mut values = [0u64; 5];
