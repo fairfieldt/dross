@@ -457,6 +457,10 @@ struct Desktop<'a> {
     new_picker: Option<Handle>,
     /// The one request the chooser is showing.
     picking: Option<Picking>,
+    /// The image's shared toolkit (`toolkit`), lent to every native program it starts (`toolkit_for`).
+    toolkit: Option<Handle>,
+    /// The toolkits read so far, by identity: the image's, and any shipped for a program built against another.
+    toolkits: Vec<(dross_rt::toolkit::Identity, Handle)>,
 }
 impl Desktop<'_> {
     fn stop_requested(&mut self) -> bool {
@@ -770,6 +774,38 @@ impl Desktop<'_> {
             }
         }
         Ok(boot)
+    }
+
+    /// Starts native program `name` from `image` (spawn::native), lent the toolkit it was linked against.
+    fn spawn_native(&mut self, image: Handle, name: &str, boot: Builder, owners: Vec<OwnedHandle>) -> Result<Handle, Error> {
+        let toolkit = self.toolkit_for(image);
+        spawn::native(image, name, toolkit, boot, owners)
+    }
+
+    /// The shared toolkit to lend a native program started from `image` (dross_rt::toolkit): the image's own, granted
+    /// as `toolkit`, or, for a program linked against another (shipped from another build), that toolkit as shipped
+    /// beside it, `bin/VERSION/oscar-toolkit.ID`, read once and kept. A program linked against none is lent the
+    /// image's, which it ignores.
+    fn toolkit_for(&mut self, image: Handle) -> Option<Handle> {
+        let Some(needed) = dross_rt::toolkit::needed(image) else { return self.toolkit };
+        if let Some((_, toolkit)) = self.toolkits.iter().find(|(identity, _)| *identity == needed) {
+            return Some(*toolkit);
+        }
+        let path = format!("bin/{VERSION}/oscar-toolkit.{}", dross_rt::toolkit::hex(&needed));
+        match self.read_shipped_image(&path) {
+            Some((memory, _)) if dross_rt::toolkit::identity(memory) == Some(needed) => {
+                println!("launcher: the shipped {path}");
+                self.toolkits.push((needed, memory));
+                Some(memory)
+            }
+            other => {
+                if let Some((memory, _)) = other {
+                    let _ = sys::close(memory);
+                }
+                println!("launcher: no toolkit {} here for the program to start", dross_rt::toolkit::hex(&needed));
+                self.toolkit
+            }
+        }
     }
 
     /// The shipped version of a program, as memory, if there is one. Anything wrong with it leaves the built-in one.
@@ -1606,7 +1642,7 @@ impl Desktop<'_> {
             boot = boot.handle(oscar_file_chooser::BOOTSTRAP, theirs);
             self.new_picker = Some(ours);
         }
-        let process = spawn::native(supervisor, "oscar-native-supervisor", boot, owners)?;
+        let process = self.spawn_native(supervisor, "oscar-native-supervisor", boot, owners)?;
         self.managed.push((process, control.into_raw()));self.running.push(process);
         println!("launcher: started oscar-browser-window supervised");
         Ok(())
@@ -1637,7 +1673,7 @@ impl Desktop<'_> {
             {
                 boot = retained_handle(boot, &mut owners, RESOURCES.0, view);
             }
-            let started = spawn::native(terminal, "oscar-terminal", boot, owners);
+            let started = self.spawn_native(terminal, "oscar-terminal", boot, owners);
             if let Some(memory) = shipped {
                 let _ = sys::close(memory);
             }
@@ -1645,7 +1681,8 @@ impl Desktop<'_> {
             let mut python_owners = Vec::new();
             let boot = retained_handle(Builder::default(), &mut python_owners, "console", console);
             let boot = self.connect(entry, boot, &mut python_owners)?;
-            self.running.push(spawn::native(image, program, boot, python_owners)?);
+            let started = self.spawn_native(image, program, boot, python_owners)?;
+            self.running.push(started);
             return Ok(());
         }
         let mut boot = self.connect(entry, boot, &mut owners)?;
@@ -1657,7 +1694,7 @@ impl Desktop<'_> {
             owners.push(directory);
         }
         if entry.environment == Environment::Native {
-            let process = spawn::native(image, program, boot, owners)?;
+            let process = self.spawn_native(image, program, boot, owners)?;
             if graphics.checked_close {
                 // CloseRequested and a normal exit are required before stopping the compositor.
                 self.graphics_owned.push(process);
@@ -1982,7 +2019,7 @@ impl Desktop<'_> {
                 }
             }
         }
-        match spawn::native(image, CHOOSER, boot, owners) {
+        match self.spawn_native(image, CHOOSER, boot, owners) {
             Ok(process) => {
                 let _ = sys::channel_bind(answer.as_handle().as_raw(), self.notify, 1 << PICKER_BIT);
                 Ok((process, answer.into_raw()))
@@ -2550,6 +2587,8 @@ fn main(bootstrap: Handle) -> i32 {
         pickers: Vec::new(),
         new_picker: None,
         picking: None,
+        toolkit: b.handle("toolkit"),
+        toolkits: b.handle("toolkit").and_then(|toolkit| Some((dross_rt::toolkit::identity(toolkit)?, toolkit))).into_iter().collect(),
     };
     desktop.take_over();
     desktop.refresh();

@@ -29,6 +29,8 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 DESKTOP = Path(__file__).resolve().parents[1]
 DROSS = DESKTOP.parent
 # Where the toolkit is linked and mapped, the same on every architecture (dross_abi::layout::TOOLKIT_BASE): above
@@ -234,6 +236,19 @@ def set_id(path, identity):
     Path(path).write_bytes(data)
 
 
+def sections(path):
+    """{name: size} of an ELF file's sections."""
+    out = subprocess.run([tool('llvm-readobj'), '--sections', str(path)], capture_output=True, text=True,
+                         check=True).stdout
+    found = {}
+    for block in out.split('Section {')[1:]:
+        name = re.search(r'Name: (\S+) \(', block)
+        size = re.search(r'Size: (\d+)', block)
+        if name and size:
+            found[name[1]] = found.get(name[1], 0) + int(size[1])
+    return found
+
+
 def segments(path):
     out = subprocess.run([tool('llvm-readobj'), '--program-headers', str(path)], capture_output=True, text=True,
                          check=True).stdout
@@ -246,6 +261,68 @@ def segments(path):
         memsz = int(re.search(r'MemSize: (\d+)', block)[1])
         found.append((address, filesz, memsz))
     return found
+
+
+def package_features(manifest=DESKTOP / 'Cargo.toml'):
+    """{package: its features} of the desktop's workspace."""
+    metadata = json.loads(subprocess.run(['cargo', 'metadata', '--format-version', '1', '--no-deps', '--manifest-path',
+                                          str(manifest)], capture_output=True, text=True, check=True).stdout)
+    return {package['name']: set(package['features']) for package in metadata['packages']}
+
+
+def cargo_command(arch, programs, features_of=None):
+    """The one cargo command that builds every program in `programs` ({program: the cargo arguments that build it on
+    its own: `-p PACKAGE [--no-default-features] [--features F,...] (--bin NAME | --bins)`}), each with the features it
+    asks for, so that cargo builds each crate once, with the union of those features: a toolkit holds one build of a
+    crate. A package's default features stay on unless its own arguments turn them off."""
+    import app_catalog
+    features_of = features_of if features_of is not None else package_features()
+    packages, features, bins, config = [], set(), [], []
+    for program, args in sorted(programs.items()):
+        package = args[args.index('-p') + 1]
+        if package not in packages:
+            packages.append(package)
+        if '--no-default-features' not in args and 'default' in features_of.get(package, ()):
+            features.add(f'{package}/default')
+        if '--features' in args:
+            features |= {f if '/' in f else f'{package}/{f}' for f in args[args.index('--features') + 1].split(',') if f}
+        # `--bins` builds the package's every program; the toolkit's build only the one asked for.
+        bins.append(program)
+    if arch == 'riscv64':
+        config = ['--config', 'profile.release.debug=0']
+    return ['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release', *config,
+            *app_catalog.native_target(arch), '--no-default-features', *[w for p in packages for w in ('-p', p)],
+            *(['--features', ','.join(sorted(features))] if features else []), *[w for b in bins for w in ('--bin', b)]]
+
+
+def release_directory(arch):
+    import app_catalog
+    return DESKTOP / 'target' / app_catalog.NATIVE_TARGET[arch] / 'release'
+
+
+def linker_environment(arch, release):
+    """What makes cargo link through link-record, keeping each link's record under RELEASE/link-records."""
+    import app_catalog
+    triple = Path(app_catalog.NATIVE_TARGET[arch]).name.upper().replace('-', '_')
+    return {f'CARGO_TARGET_{triple}_LINKER': str(DESKTOP / 'tools/link-record'),
+            'DROSS_LINK_RECORDS': str(release / 'link-records')}
+
+
+def build(arch, programs, out, environment=None, run_command=subprocess.run):
+    """Builds `programs` (as cargo_command takes them) in one cargo invocation and links them against one toolkit in
+    OUT; returns {program: its file in OUT}, with oscar-toolkit among them."""
+    import app_catalog
+    release = release_directory(arch)
+    command = cargo_command(arch, programs)
+    env = {**os.environ, **(environment or {}), **app_catalog.native_environment(arch), **linker_environment(arch, release)}
+    print('$', ' '.join(command), flush=True)
+    run_command(command, cwd=DROSS, check=True, env=env)
+    summary = link(arch, release, Path(out).resolve(), sorted(programs))
+    size = lambda segs: sum(filesz for address, filesz, memsz in segs if filesz)
+    print(f'oscar-toolkit {summary["id"]}: {size(summary["toolkit"]) >> 10} KiB, {len(summary["crates"])} crates; '
+          + ', '.join(f'{program} {size(entry["static"]) >> 10} -> {size(entry["segments"]) >> 10} KiB'
+                      for program, entry in sorted(summary['programs'].items())), flush=True)
+    return {name: Path(out).resolve() / name for name in [*programs, 'oscar-toolkit']}
 
 
 def link(arch, release, out, programs):
@@ -282,9 +359,17 @@ def link(arch, release, out, programs):
         note_object(work / 'id.o', arch, TOOLKIT_ID_NOTE, b'\0' * ID_BYTES)
         (work / 'roots').write_text(''.join(f'-u\n{name}\n' for name in sorted(roots)))
         toolkit = out / 'oscar-toolkit'
-        lld(['--gc-sections', '-O1', '-z', 'noexecstack', '--no-undefined', '--entry=0', '-T', work / 'toolkit.ld',
+        lld(['--gc-sections', '-O1', '-z', 'noexecstack', '-z', 'max-page-size=4096', '--no-undefined', '--entry=0',
+             '-T', work / 'toolkit.ld',
              '-o', toolkit, f'@{work / "roots"}', work / 'id.o', *([shim] if shim else []), '--start-group',
              *sorted(rlibs.values()), '--end-group'])
+        # Nothing runs a toolkit's constructors, and its statics are each process's plain data: a crate that needs
+        # either can't be in it.
+        unsupported = [name for name, size in sections(toolkit).items() if size and (
+            name.startswith(('.init_array', '.fini_array', '.ctors', '.dtors', '.tdata', '.tbss')))]
+        if unsupported:
+            raise SystemExit(f'{toolkit}: {", ".join(unsupported)}: constructors or thread-local data, which a toolkit '
+                             'cannot have')
         identity = loadable_digest(toolkit)
         set_id(toolkit, identity)
         exported = {name: addresses for name, addresses in nm_defined(toolkit).items() if name in globals_}

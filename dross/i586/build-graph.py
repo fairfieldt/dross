@@ -254,10 +254,13 @@ def main():
     print(f'SOURCE_SHA={args.source_sha}', flush=True)
     shipped = app_catalog.platform(CATALOG)
     built = {binary: cargo(package, features, binary) for package, features, binary in SYSTEM + DRIVERS[args.platform]}
-    built.update({binary: cargo(package, features, binary, desktop=True) for package, features, binary in DESKTOP_PROGRAMS})
     # Every program the platform ships, those it keeps on its data disk included, so that each build proves they all
-    # still build for i586 and hold only a Pentium's instructions.
-    built.update(app_catalog.build(CATALOG))
+    # still build for i586 and hold only a Pentium's instructions. The desktop's own programs and the catalog's native
+    # ones are linked against one shared toolkit (desktop/tools/toolkit.py), a module of its own that every one of them
+    # maps rather than carrying a copy.
+    desktop = {binary: ['-p', package, '--features', features, '--bin', binary] for package, features, binary in DESKTOP_PROGRAMS}
+    built.update(app_catalog.build(CATALOG, toolkit=out / 'toolkit', desktop=desktop))
+    identity = json.loads((out / 'toolkit/toolkit.json').read_text())['id']
     # The Linux layer (unix/build.py checks what it stages for a Pentium's instructions): unixd and netd run from the
     # bundle, and the root's base is its rootfs.tar.
     run([sys.executable, 'unix/build.py', '--arch', ARCH])
@@ -278,7 +281,7 @@ def main():
     # No Tailscale: there is no tailscaled for 32-bit x86.
     conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog=CATALOG, packs=True, start=start,
                                    fonts=f'@module/{FONTS_MODULE}=fonts-pack', resources=f'@module/{RESOURCES_MODULE}=pack',
-                                   tailscale=False)
+                                   tailscale=False, toolkit=True)
     (out / 'init.conf').write_text(conf)
     (out / 'apps.conf').write_bytes(app_catalog.apps_conf(CATALOG))
     carried = {name: path for name, path in built.items() if name not in shipped.disk_programs}
@@ -315,8 +318,12 @@ def main():
     app_catalog.install_data(CATALOG, tree / 'home', {})
     programs = tree / 'oscar/bin' / app_catalog.protocol_version()
     programs.mkdir(parents=True)
-    for name in sorted(shipped.disk_programs):
-        (programs / name).write_bytes(module(built[name]))
+    # And beside them the toolkit they were linked against, by its identity (oscar-toolkit.ID): the launcher lends a
+    # program the image's own, or, for one built against another, the one named so here.
+    on_disk = {**{name: built[name] for name in shipped.disk_programs},
+               f'{app_catalog.TOOLKIT}.{identity}': built[app_catalog.TOOLKIT]}
+    for name, path in sorted(on_disk.items()):
+        (programs / name).write_bytes(module(path))
         (programs / f'{name}.source').write_text(f'{args.source_sha} {desktop_graph.build_time()}\n')
     data.unlink(missing_ok=True)
     run([sys.executable, 'linux/mkroot.py', data, DATA_MIB, tree])
@@ -337,7 +344,8 @@ def main():
         files += ['boot.bin', 'g2ldr', 'g2ldr.mbr']
     manifest = {'source_sha': args.source_sha, 'platform': args.platform, 'catalog': CATALOG, 'architecture': ARCH,
                 'modules': {name: artifact(staged / name) for name in sorted(packed)},
-                'disk_programs': {name: artifact(path) for name, path in sorted(built.items()) if name in shipped.disk_programs},
+                'disk_programs': {name: artifact(path) for name, path in sorted(on_disk.items())},
+                'toolkit': json.loads((out / 'toolkit/toolkit.json').read_text()),
                 'files': {name: artifact(out / name) for name in files},
                 'bundle_budget': BUNDLE_BUDGET}
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')

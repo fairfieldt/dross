@@ -30,6 +30,7 @@ pub mod sys;
 pub mod unix_admin;
 pub mod unix_power;
 pub mod thread;
+pub mod toolkit;
 
 pub use dross_abi::{Error, FOREVER};
 pub use sys::Handle;
