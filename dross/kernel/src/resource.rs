@@ -68,6 +68,8 @@ pub enum Kind {
     QcomIpc,
     /// Reset, power off, ending a QEMU run.
     System,
+    /// The CPU's performance window: `CPU_PERFORMANCE`'s SET (size 1; `platform/pc/cpufreq.rs`).
+    CpuPerformance,
 }
 
 pub struct Resource {

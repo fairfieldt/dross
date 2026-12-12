@@ -282,6 +282,21 @@ fn main(boot: Handle) -> i32 {
     let mut reported = None;
     let mut query_at = 0;
     println!("powerd: {source_name}; suspend unsupported");
+    // The CPU's performance window by power source (cpu_performance.rs), where the graph grants it.
+    let cpu_performance = b.handle("cpu-performance");
+    let mut cpu_policy = powerd::cpu_performance::Policy::new();
+    if cpu_performance.is_some() {
+        let state = sys::cpu_performance();
+        cpu_policy.done(None, state.map(|_| ()));
+        match state {
+            Ok(s) => println!(
+                "powerd: cpu {} MHz {} mV ({}%) in {}-{}% {}, {} speeds from {} to {} MHz",
+                s.mhz, s.millivolts, s.percent, s.low, s.high, if s.performance { "performance" } else { "economy" },
+                s.levels, s.lowest_mhz, s.highest_mhz
+            ),
+            Err(e) => println!("powerd: the CPU's speed isn't the kernel's to set here ({e:?})"),
+        }
+    }
     if let Some(ready) = b.handle("ready") {
         sys::channel_write(ready, b"ready", &[]).expect("power ready");
     }
@@ -527,6 +542,18 @@ fn main(boot: Handle) -> i32 {
                 }
             }
         }
+        let power = snapshot.as_ref().and_then(powerd::cpu_performance::Power::of);
+        if let (Some(resource), Some((power, window))) = (cpu_performance, cpu_policy.due(power)) {
+            let result = sys::set_cpu_performance(resource, window.low, window.high, window.preference);
+            cpu_policy.done(Some(power), result);
+            match (result, sys::cpu_performance()) {
+                (Ok(()), Ok(s)) => println!(
+                    "powerd: cpu window {}-{}% {} on {:?}; {} MHz {} mV",
+                    s.low, s.high, if s.performance { "performance" } else { "economy" }, power, s.mhz, s.millivolts
+                ),
+                (result, state) => println!("powerd: cpu window {window:?} on {power:?}: {result:?}; now {state:?}"),
+            }
+        }
         if let Some(owner) = &mut charging {
             owner.poll();
         }
@@ -541,15 +568,21 @@ fn main(boot: Handle) -> i32 {
         if service.source_failed() {
             source.retire();
         }
-        // Public/provider/SMC loss never implies driver quiescence or exit.
+        // Public/provider/SMC loss never implies driver quiescence or exit. Clients' watches (the tray keeps one
+        // outstanding) end on a new observation, which only this loop's source turn makes, or at their own time:
+        // the loop waits for those as for nothing pending, not in 5 ms turns (200 wakes a second at an idle desktop).
+        let watches = if service.idle() { Some(u64::MAX) } else { service.watches_due() };
         let idle = restart.is_none()
             && retained.is_none()
-            && service.idle()
+            && watches.is_some()
             && provider.as_ref().is_none_or(|p| p.idle())
             && !source.pending();
         if idle {
             let charge_at = charging.as_ref().map_or(u64::MAX, |o| o.next_ms().saturating_mul(1_000_000));
-            let until = query_at.min(charge_at).max(sys::after_ms(5)).min(sys::after_ms(1000));
+            // Without a battery source (a graph with none, or one lost) there is no next query: `query_at` stays where
+            // it was, 0 where there never was one, which made this a 5 ms turn (200 wakes a second on the VAIO's VM).
+            let query_at = if source.lost() { u64::MAX } else { query_at };
+            let until = query_at.min(charge_at).min(watches.unwrap_or(u64::MAX)).max(sys::after_ms(5)).min(sys::after_ms(1000));
             let _ = sys::notify_wait(wake, prompt.deadline().map_or(until, |deadline| until.min(deadline)));
         } else {
             dross_rt::thread::sleep(Duration::from_millis(5));

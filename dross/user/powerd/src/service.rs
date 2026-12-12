@@ -93,6 +93,8 @@ struct Session {
     control: bool,
     active: bool,
     pending: Option<Pending>,
+    /// The pending reply is ready and the client's channel had no room for it: the next turn tries again.
+    blocked: bool,
 }
 impl Session {
     /// One pending send and at most one receive per turn. A stalled reader does
@@ -109,9 +111,13 @@ impl Session {
         };
         match sys::channel_write(self.endpoint.as_handle().as_raw(), reply.bytes(), &[]) {
             Ok(()) => self.pending = None,
-            Err(Error::ShouldWait) => (),
+            Err(Error::ShouldWait) => {
+                self.blocked = true;
+                return true;
+            }
             Err(_) => return false,
         }
+        self.blocked = false;
         true
     }
     fn step(&mut self, now: u64, event: Event, lid: bool) -> bool {
@@ -234,6 +240,7 @@ impl Service {
             control,
             active,
             pending: None,
+            blocked: false,
         });
         Ok(id)
     }
@@ -323,6 +330,28 @@ impl Service {
     /// Nothing waits on a deadline: no reply, watch or lid query is outstanding.
     pub fn idle(&self) -> bool {
         self.lid_inflight.is_none() && self.sessions.iter().flatten().all(|s| s.pending.is_none())
+    }
+    /// When only watches are outstanding, each waiting for a new observation until its own time: the earliest of
+    /// those times, by which the loop must take a turn even if nothing wakes it. A new observation comes from the
+    /// loop's own source turn, so a loop that waits for its wake notification until then misses nothing. None when
+    /// anything else is outstanding (a call or rejection whose reply didn't fit, a lid query, a watch's reply that
+    /// didn't fit), which the next turn must try again soon; and when nothing is.
+    pub fn watches_due(&self) -> Option<u64> {
+        if self.lid_inflight.is_some() {
+            return None;
+        }
+        let mut due = None::<u64>;
+        for session in self.sessions.iter().flatten() {
+            match &session.pending {
+                None => {}
+                Some(Pending::Watch(watch)) if !session.blocked => {
+                    let at = watch.wait_until.min(watch.request.deadline);
+                    due = Some(due.map_or(at, |due| due.min(at)));
+                }
+                Some(_) => return None,
+            }
+        }
+        due
     }
     pub fn count(&self) -> usize {
         self.sessions.iter().flatten().count()

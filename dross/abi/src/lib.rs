@@ -15,6 +15,7 @@ pub mod sio_admac_guard;
 pub mod pcie_cold_deny;
 pub mod pcie_dependent;
 pub mod pmic;
+pub mod cpu_performance;
 pub mod secure_firmware;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
@@ -294,6 +295,9 @@ pub mod sys {
     /// (cpu_features architecture,0,0,0,0,0): instruction features common to all
     /// admitted CPUs. Does not grant device access or expose physical IDs.
     pub const CPU_FEATURES: u64 = 169;
+    /// (0 or the cpu-performance resource, operation, a, b, c, 0): the CPU's performance window, and what it runs at
+    /// now. Operations in `cpu_performance`.
+    pub const CPU_PERFORMANCE: u64 = 170;
     /// All the RAM there is, in bytes.
     pub const MEMORY_TOTAL: u64 = 111;
     pub const MEM_SIZE: u64 = 28;

@@ -143,6 +143,22 @@ pub fn cpu_features(architecture: u64) -> Result<u64> {
     syscall(n::CPU_FEATURES, [architecture, 0, 0, 0, 0, 0])
 }
 
+/// What the CPU runs at now and the window its speed is chosen from (`dross_abi::cpu_performance`). NotSupported
+/// where the kernel doesn't govern the CPU's speed through a window.
+pub fn cpu_performance() -> Result<dross_abi::cpu_performance::State> {
+    use dross_abi::cpu_performance::{READ, STATE_BYTES, State};
+    let mut bytes = [0u8; STATE_BYTES];
+    syscall(n::CPU_PERFORMANCE, [0, READ, bytes.as_mut_ptr() as u64, 0, 0, 0])?;
+    State::decode(&bytes).ok_or(Error::Io)
+}
+
+/// With the cpu-performance resource: from now on the CPU's speed is chosen between `low` and `high` percent of its
+/// range, leaning to `preference` (`cpu_performance::ECONOMY` or `PERFORMANCE`).
+pub fn set_cpu_performance(resource: Handle, low: u8, high: u8, preference: u64) -> Result<()> {
+    let operands = [resource.0 as u64, dross_abi::cpu_performance::SET, low as u64, high as u64, preference, 0];
+    syscall(n::CPU_PERFORMANCE, operands).map(|_| ())
+}
+
 /// All the RAM there is, in bytes.
 pub fn memory_total() -> u64 {
     syscall(n::MEMORY_TOTAL, [0; 6]).unwrap_or(0)
