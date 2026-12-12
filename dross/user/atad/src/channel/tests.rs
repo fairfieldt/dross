@@ -1,7 +1,9 @@
 //! A channel of fake devices that keep the protocol's rules: BSY while a command runs, DRQ for each data block, the
-//! interrupt at each change a real device raises it for and at no other. What the driver does that a real device
-//! would not take is recorded in `Fake::broken`, which every test ends by checking.
+//! interrupt at each change a real device raises it for and at no other; and a bus-master engine that moves a DMA
+//! command's data when it is started. What the driver does that a real device would not take is recorded in
+//! `Fake::broken`, which every test ends by checking.
 use super::*;
+use crate::dma::{ACTIVE, FAILED, INTERRUPT, START, TO_MEMORY};
 use crate::identify::tests::{MK8026GAX_SECTORS, data, mk8026gax, modern};
 use crate::identify::text;
 use crate::task::*;
@@ -31,6 +33,13 @@ struct Transfer {
     at: usize,
 }
 
+/// A DMA command waiting for the engine.
+struct Dma {
+    write: bool,
+    lba: u64,
+    count: usize,
+}
+
 struct Device {
     atapi: bool,
     identify: [u16; 256],
@@ -39,6 +48,11 @@ struct Device {
     written: BTreeMap<u64, [u8; SECTOR]>,
     /// Count and the three address registers: the byte written last, and the one before.
     registers: [[u8; 2]; 4],
+    /// Features, the same way.
+    features: [u8; 2],
+    /// The Ultra DMA mode it is set to.
+    udma: Option<u8>,
+    dma: Option<Dma>,
     select: u8,
     status: u8,
     error: u8,
@@ -74,6 +88,10 @@ struct Device {
     hides_signature: bool,
 }
 
+fn ext(command: u8) -> bool {
+    matches!(command, READ_SECTORS_EXT | READ_MULTIPLE_EXT | WRITE_SECTORS_EXT | WRITE_MULTIPLE_EXT | READ_DMA_EXT | WRITE_DMA_EXT)
+}
+
 fn fill(lba: u64) -> [u8; SECTOR] {
     core::array::from_fn(|at| (lba as usize * 7 + at * 13 + (at >> 8) + (lba >> 8) as usize) as u8)
 }
@@ -90,6 +108,12 @@ fn disk(words: [u16; 256]) -> Device {
         sectors,
         written: BTreeMap::new(),
         registers: [[0; 2]; 4],
+        features: [0; 2],
+        udma: match words[88] >> 8 & 0x7f {
+            0 => None,
+            set => Some(set.ilog2() as u8),
+        },
+        dma: None,
         select: 0,
         status: IDLE,
         error: 0,
@@ -169,7 +193,7 @@ impl Device {
 
     fn reset(&mut self) {
         self.resets += 1;
-        (self.transfer, self.intrq, self.multiple, self.select) = (None, false, 0, 0);
+        (self.transfer, self.dma, self.intrq, self.multiple, self.select) = (None, None, false, 0, 0);
         self.signature();
         if self.dies_at_reset == Some(self.resets) {
             self.busy = Some((NEVER, Then { status: IDLE, error: 0, intrq: false }));
@@ -186,6 +210,7 @@ impl Device {
         let mut words = self.identify;
         let multiple = self.reports_multiple.unwrap_or(self.multiple);
         words[59] = if multiple == 0 { 0 } else { 0x100 | multiple as u16 };
+        words[88] = words[88] & 0x7f | self.udma.map_or(0, |mode| 1 << (8 + mode));
         data(&words).to_vec()
     }
 
@@ -245,9 +270,9 @@ impl Device {
         if self.refuses.contains(&command) {
             return self.abort();
         }
-        let extended = matches!(command, READ_SECTORS_EXT | READ_MULTIPLE_EXT | WRITE_SECTORS_EXT | WRITE_MULTIPLE_EXT);
+        let extended = ext(command);
         let multiple = matches!(command, READ_MULTIPLE | READ_MULTIPLE_EXT | WRITE_MULTIPLE | WRITE_MULTIPLE_EXT);
-        let write = matches!(command, WRITE_SECTORS | WRITE_SECTORS_EXT | WRITE_MULTIPLE | WRITE_MULTIPLE_EXT);
+        let write = matches!(command, WRITE_SECTORS | WRITE_SECTORS_EXT | WRITE_MULTIPLE | WRITE_MULTIPLE_EXT | WRITE_DMA | WRITE_DMA_EXT);
         match command {
             IDENTIFY_DEVICE if self.atapi => {
                 self.hides_signature = false;
@@ -257,6 +282,33 @@ impl Device {
             IDENTIFY_DEVICE | IDENTIFY_PACKET_DEVICE if self.atapi == (command == IDENTIFY_PACKET_DEVICE) => {
                 self.transfer = Some(Transfer { write: false, lba: 0, left: 1, per_block: 1, block: self.identify_data(), at: 0 });
                 self.after_busy(IDLE | DRQ, 0, true);
+            }
+            SET_FEATURES => {
+                let mode = self.registers[0][0];
+                // Transfer mode, Ultra DMA, a mode the device has.
+                if self.features[0] == 0x03 && mode >> 3 == 0x08 && self.identify[88] >> (mode & 7) & 1 != 0 {
+                    self.udma = Some(mode & 7);
+                    self.done();
+                } else {
+                    self.abort();
+                }
+            }
+            READ_DMA | READ_DMA_EXT | WRITE_DMA | WRITE_DMA_EXT => {
+                if self.atapi || extended && self.identify[83] & 1 << 10 == 0 {
+                    return self.abort();
+                }
+                if self.udma.is_none() {
+                    broken.push(format!("command {command:#04x} to a disk set to no Ultra DMA mode"));
+                }
+                if self.select & 0x40 == 0 {
+                    broken.push(format!("command {command:#04x} without the LBA bit"));
+                }
+                let (count, lba) = self.asked(extended);
+                if lba + count as u64 > self.sectors {
+                    return self.fail_at(lba.max(self.sectors), 0x10);
+                }
+                self.dma = Some(Dma { write, lba, count });
+                self.busy = Some((NEVER, Then { status: IDLE, error: 0, intrq: false }));
             }
             SET_MULTIPLE_MODE => {
                 let wanted = self.registers[0][0];
@@ -369,8 +421,28 @@ impl Device {
     }
 }
 
+/// A bus-master engine, and the controller it belongs to.
+struct Engine {
+    modes: Modes,
+    ext: bool,
+    command: u8,
+    status: u8,
+    buffer: Vec<u8>,
+    /// The bytes the PRD table describes, from the start of `buffer`.
+    described: Option<usize>,
+    /// Transfers on the bus it fails.
+    fails: u32,
+    /// The controller's timing as the driver set it, each time.
+    timings: Vec<(usize, Option<u8>)>,
+}
+
+fn engine(modes: Modes, ext: bool, sectors: usize) -> Engine {
+    Engine { modes, ext, command: 0, status: 0, buffer: vec![0; sectors * SECTOR], described: None, fails: 0, timings: Vec::new() }
+}
+
 struct Fake {
     devices: [Option<Device>; 2],
+    engine: Option<Engine>,
     selected: usize,
     control: u8,
     /// What a position with no device reads as: a bus nothing drives.
@@ -392,6 +464,7 @@ struct Fake {
 fn fake(devices: [Option<Device>; 2]) -> Fake {
     Fake {
         devices,
+        engine: None,
         selected: 0,
         control: 0,
         floating: 0xff,
@@ -457,15 +530,21 @@ impl Hw for Fake {
             self.broken.push(format!("register {register} written to a device that is busy or wants data"));
             return;
         }
-        if register != COMMAND {
+        if register == FEATURES {
+            for device in self.devices.iter_mut().flatten() {
+                device.features = [value, device.features[0]];
+            }
+        } else if register != COMMAND {
             // Both devices take what is written, whichever is selected.
             for device in self.devices.iter_mut().flatten() {
                 let kept = &mut device.registers[(register - COUNT) as usize];
                 *kept = [value, kept[0]];
             }
         } else if let Some(device) = self.devices[self.selected].as_mut() {
-            let extended = matches!(value, READ_SECTORS_EXT | READ_MULTIPLE_EXT | WRITE_SECTORS_EXT | WRITE_MULTIPLE_EXT);
-            let (count, lba) = device.asked(extended);
+            if self.engine.as_ref().is_some_and(|engine| engine.command & START != 0) {
+                self.broken.push(format!("command {value:#04x} given while the engine runs"));
+            }
+            let (count, lba) = device.asked(ext(value));
             self.commands.push((self.selected, value, lba, count));
             device.execute(value, &mut self.broken);
         }
@@ -480,6 +559,9 @@ impl Hw for Fake {
 
     fn control(&mut self, value: u8) {
         self.controls.push(value);
+        if value & SRST != 0 && self.engine.as_ref().is_some_and(|engine| engine.command & START != 0) {
+            self.broken.push(String::from("a reset while the engine runs"));
+        }
         if value & SRST != 0 && self.control & SRST == 0 {
             for device in self.devices.iter_mut().flatten() {
                 device.busy = Some((NEVER, Then { status: IDLE, error: 0, intrq: false }));
@@ -538,6 +620,90 @@ impl Hw for Fake {
 
     fn log(&mut self, line: fmt::Arguments<'_>) {
         self.log.push(line.to_string());
+    }
+    type BusMaster = Self;
+    fn bus_master(&mut self) -> Option<&mut Self> {
+        if self.engine.is_some() { Some(self) } else { None }
+    }
+}
+
+impl BusMaster for Fake {
+    fn command(&mut self, value: u8) {
+        let engine = self.engine.as_mut().unwrap();
+        let was = core::mem::replace(&mut engine.command, value);
+        if value & START == 0 {
+            engine.status &= !ACTIVE;
+            return;
+        }
+        if was & START != 0 {
+            return;
+        }
+        let Some(described) = engine.described else {
+            return self.broken.push(String::from("the engine started with no table"));
+        };
+        engine.status |= ACTIVE;
+        let Some(device) = self.devices[self.selected].as_mut() else { return };
+        // A device that took no DMA command, or hangs, moves nothing.
+        let Some(Dma { write, lba, count }) = device.dma.take() else { return };
+        if write == (value & TO_MEMORY != 0) {
+            self.broken.push(String::from("the engine runs the wrong way for the command"));
+        }
+        if described != count * SECTOR {
+            self.broken.push(format!("a table of {described} bytes for {count} sectors"));
+        }
+        if engine.fails != 0 {
+            engine.fails -= 1;
+            engine.status |= FAILED;
+            return;
+        }
+        let bad = device.bad_in(lba, count);
+        let good = bad.map_or(count, |(bad, _)| (bad - lba) as usize).min(described / SECTOR);
+        for at in 0..good {
+            let sector = &mut engine.buffer[at * SECTOR..(at + 1) * SECTOR];
+            if write {
+                device.written.insert(lba + at as u64, sector.try_into().unwrap());
+            } else {
+                sector.copy_from_slice(&device.sector(lba + at as u64));
+            }
+        }
+        engine.status |= INTERRUPT;
+        match bad {
+            Some((bad, error)) => device.fail_at(bad, error),
+            None => {
+                engine.status &= !ACTIVE;
+                device.done();
+            }
+        }
+    }
+    fn status(&mut self) -> u8 {
+        self.engine.as_ref().unwrap().status
+    }
+    fn set_status(&mut self, value: u8) {
+        let engine = self.engine.as_mut().unwrap();
+        engine.status = value & 0x60 | engine.status & ACTIVE | engine.status & !value & (FAILED | INTERRUPT);
+    }
+    fn buffer(&mut self) -> &mut [u8] {
+        &mut self.engine.as_mut().unwrap().buffer
+    }
+    fn describe(&mut self, bytes: usize) {
+        let engine = self.engine.as_mut().unwrap();
+        if engine.command & START != 0 || bytes > engine.buffer.len() {
+            self.broken.push(format!("a table of {bytes} bytes written while the engine runs or past its buffer"));
+        }
+        engine.described = Some(bytes);
+    }
+    fn modes(&self) -> Modes {
+        self.engine.as_ref().unwrap().modes
+    }
+    fn ext(&self) -> bool {
+        self.engine.as_ref().unwrap().ext
+    }
+    fn set_mode(&mut self, device: usize, mode: Option<u8>) {
+        let engine = self.engine.as_mut().unwrap();
+        if engine.modes == Modes::AsLeft {
+            self.broken.push(String::from("timing set on a controller as the firmware left it"));
+        }
+        engine.timings.push((device, mode));
     }
 }
 
@@ -650,6 +816,10 @@ impl Hw for Mirror {
     }
     fn log(&mut self, line: fmt::Arguments<'_>) {
         self.0.log(line);
+    }
+    type BusMaster = Fake;
+    fn bus_master(&mut self) -> Option<&mut Fake> {
+        self.0.bus_master()
     }
 }
 
@@ -953,6 +1123,10 @@ impl Hw for Faulting {
     fn log(&mut self, line: fmt::Arguments<'_>) {
         self.0.log(line);
     }
+    type BusMaster = Fake;
+    fn bus_master(&mut self) -> Option<&mut Fake> {
+        self.0.bus_master()
+    }
 }
 
 #[test]
@@ -1115,3 +1289,5 @@ fn a_run_that_was_ended_in_the_middle_of_a_write_leaves_nothing_the_next_start_t
     assert_eq!(read, expected(32, 16));
     ended_well(&channel);
 }
+
+mod bus_master;

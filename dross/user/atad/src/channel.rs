@@ -15,13 +15,22 @@
 //! A command the device ends with an error is tried again, `ATTEMPTS` times in all. One it doesn't end, or ends out
 //! of step, is followed by a reset, after which each disk's settings are put back and its identity read again; a disk
 //! that doesn't come back is given up for the run, and the other position goes on.
+//!
+//! With a bus-master engine (`Hw::bus_master`), `start` also sets each disk up for Ultra DMA as the engine's
+//! controller has it (`dma::Modes`), and transfers to such a disk go by DMA, each through the engine's buffer and
+//! bounded by the same time as any other. A DMA command that fails in any way, and any reset, ends DMA for the run:
+//! the engine is stopped, the channel reset, and from then on every disk is driven in programmed I/O, starting with
+//! the failed command's next attempt.
+use crate::dma::{self, BusMaster, Modes};
 use crate::identify::{self, BYTES, Identity, SECTOR};
 use crate::task::{self, Address, Task};
-use alloc::format;
+use alloc::{format, string::String};
 use core::fmt::{self, Write};
 
 /// Command block registers, by their offset. Register 0 is the data register (`Hw::read_data`, `Hw::write_data`).
+/// Error is read where Features is written.
 const ERROR: u8 = 1;
+const FEATURES: u8 = 1;
 const COUNT: u8 = 2;
 const LBA_LOW: u8 = 3;
 const LBA_MID: u8 = 4;
@@ -94,6 +103,9 @@ pub trait Hw {
     fn pause(&mut self, wait: Wait, waited_ns: u64) -> bool;
     /// A line for the log.
     fn log(&mut self, line: fmt::Arguments<'_>);
+    type BusMaster: BusMaster;
+    /// The channel's bus-master engine, for a run that drives disks by DMA.
+    fn bus_master(&mut self) -> Option<&mut Self::BusMaster>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,8 +114,11 @@ pub enum Error {
     Device { status: u8, error: u8 },
     /// BSY stayed set for all the time the command had: the last Status.
     Timeout { status: u8 },
-    /// The device left the command's protocol: it asked for no data where some was due, or for more than there was.
+    /// The device left the command's protocol: it asked for no data where some was due, or for more than there was,
+    /// or moved less by DMA than the command asked for.
     Protocol { status: u8 },
+    /// The bus-master engine failed a transfer on the PCI bus: its status.
+    Bus { status: u8 },
     /// The device no longer describes itself as the disk this run found.
     Changed,
     /// No disk is at the position.
@@ -133,6 +148,7 @@ impl fmt::Display for Error {
             }
             Error::Timeout { status } => write!(f, "not ended in time, status {status:#04x} ({})", Bits(status, &STATUS_BITS)),
             Error::Protocol { status } => write!(f, "out of step, status {status:#04x} ({})", Bits(status, &STATUS_BITS)),
+            Error::Bus { status } => write!(f, "the bus-master engine failed a transfer, its status {status:#04x}"),
             Error::Changed => write!(f, "the device's identity changed"),
             Error::Absent => write!(f, "no disk"),
             Error::GivenUp => write!(f, "the disk was given up earlier"),
@@ -149,6 +165,8 @@ pub struct Drive {
     pub multiple: u8,
     /// It didn't come back from a reset: every request fails from then on.
     pub given_up: bool,
+    /// The Ultra DMA mode its transfers go by DMA in; None for programmed I/O.
+    pub udma: Option<u8>,
 }
 
 /// Why a device is not driven.
@@ -176,11 +194,15 @@ impl fmt::Display for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Position::Empty => write!(f, "no device"),
-            Position::Disk(Drive { identity, multiple, given_up }) => {
+            Position::Disk(Drive { identity, multiple, given_up, udma }) => {
                 let (model, serial, firmware) = (identify::text(&identity.model), identify::text(&identity.serial), identify::text(&identity.firmware));
                 write!(f, "{model} {serial} firmware {firmware}: {} sectors of {SECTOR} bytes, ", identity.sectors)?;
                 write!(f, "{}-bit addresses, {} to a data block, ", if identity.lba48 { 48 } else { 28 }, Sectors(*multiple))?;
-                write!(f, "write cache {}{}", if identity.write_cache { "on" } else { "off" }, if *given_up { ", given up" } else { "" })
+                write!(f, "write cache {}{}", if identity.write_cache { "on" } else { "off" }, if *given_up { ", given up" } else { "" })?;
+                match udma {
+                    Some(mode) => write!(f, ", Ultra DMA {mode}"),
+                    None => Ok(()),
+                }
             }
             Position::Refused(Refusal::Atapi(Some(model))) => write!(f, "ATAPI device {}: not a disk, not served", identify::text(model)),
             Position::Refused(Refusal::Atapi(None)) => write!(f, "ATAPI device that gave no identity: not a disk, not served"),
@@ -215,6 +237,8 @@ pub struct Counts {
     pub retries: u64,
     /// Resets after `start`'s own.
     pub resets: u64,
+    /// Commands whose data the bus-master engine moved.
+    pub dma: u64,
 }
 
 /// How the channel was left.
@@ -243,6 +267,22 @@ enum Work<'a> {
     Park,
 }
 
+impl Work<'_> {
+    /// The sectors it moves: 0 for a command without data.
+    fn sectors(&self) -> usize {
+        match self {
+            Work::Read(data) => data.len() / SECTOR,
+            Work::Write(data) => data.len() / SECTOR,
+            Work::Flush | Work::Park => 0,
+        }
+    }
+}
+
+/// Whether the device ended the command that failed with `error`: it is neither busy nor waiting for data.
+fn ended(error: &Error) -> bool {
+    matches!(error, Error::Device { status, .. } if status & (BSY | DRQ) == 0)
+}
+
 pub struct Channel<H: Hw> {
     pub hw: H,
     positions: [Position; 2],
@@ -263,6 +303,12 @@ impl<H: Hw> Channel<H> {
     /// Resets the channel, finds what is at both positions and readies each disk.
     pub fn start(&mut self) {
         self.status_before = self.hw.alternate_status();
+        // An engine an earlier run left running is stopped before the reset, and what it latched is cleared.
+        if let Some(engine) = self.hw.bus_master() {
+            engine.command(0);
+            let status = engine.status();
+            engine.set_status(dma::cleared(status));
+        }
         self.reset();
         // Both signatures are read before any command is given: what a command writes to the registers reaches both
         // devices, and an ATAPI device at the other position would be left with a disk's zeros for a signature.
@@ -277,11 +323,15 @@ impl<H: Hw> Channel<H> {
         for device in 0..2 {
             self.configure(device);
         }
+        for device in 0..2 {
+            self.configure_dma(device);
+        }
     }
 
     pub fn read(&mut self, device: usize, lba: u64, data: &mut [u8]) -> Result<(), Error> {
+        let most = self.most(device);
         let mut lba = lba;
-        for part in data.chunks_mut(task::MOST * SECTOR) {
+        for part in data.chunks_mut(most * SECTOR) {
             let sectors = (part.len() / SECTOR) as u64;
             self.command(device, lba, Work::Read(part))?;
             lba += sectors;
@@ -290,8 +340,9 @@ impl<H: Hw> Channel<H> {
     }
 
     pub fn write(&mut self, device: usize, lba: u64, data: &[u8]) -> Result<(), Error> {
+        let most = self.most(device);
         let mut lba = lba;
-        for part in data.chunks(task::MOST * SECTOR) {
+        for part in data.chunks(most * SECTOR) {
             self.command(device, lba, Work::Write(part))?;
             lba += (part.len() / SECTOR) as u64;
         }
@@ -307,7 +358,8 @@ impl<H: Hw> Channel<H> {
     }
 
     /// Leaves the channel so that the machine can lose power or another run can take it: each disk in `flush`
-    /// writes out its cache, every disk spins down, and neither device can raise the interrupt any more.
+    /// writes out its cache, every disk spins down, neither device can raise the interrupt any more, and the
+    /// bus-master engine is stopped.
     pub fn stop(&mut self, flush: [bool; 2]) -> Stopped {
         let mut stopped = Stopped { flushed: true, parked: true, quiet: true };
         for device in 0..2 {
@@ -324,7 +376,24 @@ impl<H: Hw> Channel<H> {
         }
         // Both devices take Device Control, whichever is selected.
         self.hw.control(NIEN);
+        if let Some(engine) = self.hw.bus_master() {
+            engine.command(0);
+            stopped.quiet &= engine.status() & dma::ACTIVE == 0;
+        }
         stopped
+    }
+
+    /// The most sectors one command to `device` moves: what the engine's buffer holds, for a disk driven by DMA.
+    fn most(&mut self, device: usize) -> usize {
+        match self.positions[device] {
+            Position::Disk(Drive { udma: Some(_), .. }) => self.engine().buffer().len() / SECTOR,
+            _ => task::MOST,
+        }
+    }
+
+    /// The bus-master engine, which a run with a disk driven by DMA has.
+    fn engine(&mut self) -> &mut H::BusMaster {
+        self.hw.bus_master().expect("a channel with a disk driven by DMA has a bus-master engine")
     }
 
     fn drive(&self, device: usize) -> Result<Drive, Error> {
@@ -340,17 +409,30 @@ impl<H: Hw> Channel<H> {
     /// only power clears.
     fn command(&mut self, device: usize, lba: u64, mut work: Work<'_>) -> Result<(), Error> {
         let mut last = Error::Absent;
+        let sectors = work.sectors();
+        let transfer = sectors != 0;
         for attempt in 1..=ATTEMPTS {
             let drive = self.drive(device)?;
+            let by_dma = transfer && drive.udma.is_some() && (!task::needs_ext(lba, sectors) || self.engine().ext());
             let (task, block) = match &work {
-                Work::Read(data) => task::transfer(&drive.identity, drive.multiple, false, lba, data.len() / SECTOR),
-                Work::Write(data) => task::transfer(&drive.identity, drive.multiple, true, lba, data.len() / SECTOR),
+                Work::Read(_) if by_dma => (task::dma(&drive.identity, false, lba, sectors), 0),
+                Work::Write(_) if by_dma => (task::dma(&drive.identity, true, lba, sectors), 0),
+                Work::Read(_) => task::transfer(&drive.identity, drive.multiple, false, lba, sectors),
+                Work::Write(_) => task::transfer(&drive.identity, drive.multiple, true, lba, sectors),
                 Work::Flush => (task::flush(&drive.identity), 0),
                 Work::Park => (Task::plain(task::STANDBY_IMMEDIATE), 0),
             };
             self.counts.commands += 1;
             self.counts.retries += (attempt > 1) as u64;
             let result = match &mut work {
+                Work::Read(data) if by_dma => {
+                    let result = self.dma(device, &task, data.len(), true);
+                    result.map(|()| data.copy_from_slice(&self.engine().buffer()[..data.len()]))
+                }
+                Work::Write(data) if by_dma => {
+                    self.engine().buffer()[..data.len()].copy_from_slice(data);
+                    self.dma(device, &task, data.len(), false)
+                }
                 Work::Read(data) => self.data_in(device, &task, data, block * SECTOR, IO_NS),
                 Work::Write(data) => self.data_out(device, &task, data, block * SECTOR, IO_NS),
                 Work::Flush | Work::Park => self.no_data(device, &task, IO_NS),
@@ -362,8 +444,7 @@ impl<H: Hw> Channel<H> {
                 }
                 return Ok(());
             };
-            let transfer = matches!(work, Work::Read(_) | Work::Write(_));
-            let ended = matches!(error, Error::Device { status, .. } if status & (BSY | DRQ) == 0);
+            let ended = ended(&error);
             let again = attempt < ATTEMPTS && (!ended || transfer && !matches!(error, Error::Device { status, .. } if status & DF != 0));
             let mut line = format!("{}: {name}", NAMES[device]);
             if transfer {
@@ -375,7 +456,7 @@ impl<H: Hw> Channel<H> {
             }
             self.hw.log(format_args!("{line}; attempt {attempt}, {}", if again { "sending it again" } else { "the request fails" }));
             last = error;
-            if !ended {
+            if !ended || by_dma {
                 self.recover();
             }
             if !again {
@@ -457,7 +538,7 @@ impl<H: Hw> Channel<H> {
 
     fn disk(&mut self, device: usize) -> Position {
         match self.identify(device) {
-            Ok(Ok(identity)) => Position::Disk(Drive { identity, multiple: 0, given_up: false }),
+            Ok(Ok(identity)) => Position::Disk(Drive { identity, multiple: 0, given_up: false, udma: None }),
             Ok(Err(why)) => Position::Refused(Refusal::Unsupported(why)),
             // Nothing took the command: the first device, showing its own registers for a second that isn't there.
             Err(Error::Protocol { status }) if status & DRQ == 0 => Position::Empty,
@@ -502,6 +583,46 @@ impl<H: Hw> Channel<H> {
         }
     }
 
+    /// Sets the disk at `device` up for Ultra DMA as the engine's controller has it, or leaves it in programmed I/O and
+    /// says why. Where the driver sets modes, the controller's timing is set first and the disk's second, as Linux does,
+    /// and the disk's identity read again must say the mode is set.
+    fn configure_dma(&mut self, device: usize) {
+        let Position::Disk(drive) = self.positions[device] else { return };
+        if self.hw.bus_master().is_none() {
+            return;
+        }
+        if self.counts.resets != 0 {
+            return self.hw.log(format_args!("{}: programmed I/O: the channel was reset during this run", NAMES[device]));
+        }
+        let engine = self.engine();
+        let modes = engine.modes();
+        let mode = match dma::mode(&drive.identity, modes) {
+            Ok(mode) => mode,
+            Err(why) => return self.hw.log(format_args!("{}: programmed I/O: {why}", NAMES[device])),
+        };
+        if let Modes::Set(_) = modes {
+            engine.set_mode(device, Some(mode));
+            let taken = self.no_data(device, &Task::set_udma(mode), SETUP_NS).and_then(|()| match self.identify(device)? {
+                Ok(now) if now.same_disk(&drive.identity) => Ok(now.udma_now),
+                _ => Err(Error::Changed),
+            });
+            if taken != Ok(Some(mode)) {
+                self.engine().set_mode(device, None);
+                let why = match taken {
+                    Ok(Some(now)) => format!("the disk says it is set to Ultra DMA {now}"),
+                    Ok(None) => String::from("the disk says it is set to no Ultra DMA mode"),
+                    Err(error) => format!("{error}"),
+                };
+                self.hw.log(format_args!("{}: Ultra DMA {mode} not taken ({why}); programmed I/O", NAMES[device]));
+                if taken.is_err_and(|error| !ended(&error)) {
+                    self.recover();
+                }
+                return;
+            }
+        }
+        self.positions[device] = Position::Disk(Drive { udma: Some(mode), ..drive });
+    }
+
     /// Has the disk at `device` use data blocks of `wanted` sectors (0: leaves that alone) and reads its identity,
     /// which must be `known`'s. The block size the device then reports is the one in force, whatever was asked: a
     /// device may refuse, and reading with a block size it doesn't hold would take one sector for another.
@@ -518,9 +639,11 @@ impl<H: Hw> Channel<H> {
         }
     }
 
-    /// Resets the channel after a command that got no proper end, and puts each disk back as commands expect it.
+    /// Resets the channel after a command that got no proper end, and puts each disk back as commands expect it, in
+    /// programmed I/O.
     fn recover(&mut self) {
         self.counts.resets += 1;
+        self.end_dma();
         self.reset();
         for device in 0..2 {
             let Position::Disk(mut drive) = self.positions[device] else { continue };
@@ -540,6 +663,31 @@ impl<H: Hw> Channel<H> {
         }
     }
 
+    /// Ends DMA for the rest of the run, before a reset: the engine stops, and each disk driven by DMA goes back to
+    /// programmed I/O, the controller's timing with it where the driver set that.
+    fn end_dma(&mut self) {
+        let driven = [0, 1].map(|device| matches!(self.positions[device], Position::Disk(Drive { udma: Some(_), .. })));
+        if driven == [false; 2] {
+            return;
+        }
+        let engine = self.engine();
+        engine.command(0);
+        let status = engine.status();
+        engine.set_status(dma::cleared(status));
+        let set = matches!(engine.modes(), Modes::Set(_));
+        for device in (0..2).filter(|&device| driven[device]) {
+            if set {
+                self.engine().set_mode(device, None);
+            }
+            if let Position::Disk(drive) = &mut self.positions[device] {
+                drive.udma = None;
+            }
+        }
+        self.hw.log(format_args!(
+            "DMA ends for this run (bus master status {status:#04x}): the channel is reset, and its disks are driven in programmed I/O from now on"
+        ));
+    }
+
     fn select(&mut self, device: usize) {
         self.hw.write(DEVICE, Task::plain(0).device(device));
         self.settle();
@@ -554,7 +702,7 @@ impl<H: Hw> Channel<H> {
         if status & DRQ != 0 {
             return Err(Error::Protocol { status });
         }
-        let registers = [COUNT, LBA_LOW, LBA_MID, LBA_HIGH];
+        let registers = [FEATURES, COUNT, LBA_LOW, LBA_MID, LBA_HIGH];
         for bytes in task.previous().into_iter().chain([task.registers()]) {
             for (register, byte) in registers.into_iter().zip(bytes) {
                 self.hw.write(register, byte);
@@ -615,6 +763,60 @@ impl<H: Hw> Channel<H> {
             return Err(Error::Protocol { status });
         }
         Ok(())
+    }
+
+    /// A transfer whose data the bus-master engine moves through its buffer: the first `bytes` of it, into memory for a
+    /// read. The engine is told where and which way before the command goes, and started after; the device's
+    /// interrupt, latched in the engine's status, says when the command has ended.
+    fn dma(&mut self, device: usize, task: &Task, bytes: usize, to_memory: bool) -> Result<(), Error> {
+        let direction = if to_memory { dma::TO_MEMORY } else { 0 };
+        let engine = self.engine();
+        engine.command(direction);
+        engine.describe(bytes);
+        let status = engine.status();
+        engine.set_status(dma::cleared(status));
+        let deadline = self.issue(device, task, IO_NS)?;
+        self.engine().command(direction | dma::START);
+        let waited = self.dma_wait(deadline);
+        // The engine's status is read before it is stopped, which clears ACTIVE; it is stopped before the device's
+        // Status is read, however the wait ended.
+        let bus = self.engine().status();
+        self.engine().command(direction);
+        let status = waited.map(|()| self.hw.read(STATUS));
+        self.engine().set_status(dma::cleared(bus));
+        let status = status?;
+        if bus & dma::FAILED != 0 {
+            return Err(Error::Bus { status: bus });
+        }
+        self.ended_well(status)?;
+        if status & DRQ != 0 || bus & dma::ACTIVE != 0 {
+            return Err(Error::Protocol { status });
+        }
+        self.counts.dma += 1;
+        Ok(())
+    }
+
+    /// Waits for the end of a DMA command: the device's interrupt in the engine's status with BSY clear, or a failed
+    /// transfer on the bus.
+    fn dma_wait(&mut self, deadline: u64) -> Result<(), Error> {
+        let started = self.hw.now_ns();
+        loop {
+            let waited = self.hw.now_ns().saturating_sub(started);
+            let came = self.hw.pause(Wait::Interrupt, waited);
+            let engine = self.engine().status();
+            let status = self.hw.alternate_status();
+            if engine & dma::FAILED != 0 || engine & dma::INTERRUPT != 0 && status & BSY == 0 {
+                if came {
+                    self.counts.interrupts += 1;
+                } else {
+                    self.counts.unsignalled += 1;
+                }
+                return Ok(());
+            }
+            if self.hw.now_ns() >= deadline {
+                return Err(Error::Timeout { status });
+            }
+        }
     }
 
     fn ended_well(&mut self, status: u8) -> Result<(), Error> {

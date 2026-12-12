@@ -1,5 +1,6 @@
 //! atad: the disks of one parallel ATA (IDE) channel in compatibility mode, on the block protocol fsd reads
-//! (user/fsd/README.md, "Block channel"), in programmed I/O driven by the channel's interrupt.
+//! (user/fsd/README.md, "Block channel"), in programmed I/O driven by the channel's interrupt, and by bus-master DMA
+//! where the line asks for it.
 //!
 //! The primary channel of a PC (ports 0x1f0-0x1f7 and 0x3f6, ISA line 14) takes these init.conf lines, with fsd
 //! holding the other end of `disk`:
@@ -23,18 +24,39 @@
 //! interrupt line (nIEN) before it exits and its grants go. `%stop-ms=15000` gives a disk time to do that: a flush
 //! can take seconds, and init ends a run that takes longer than its stop time. A run that started after one ended
 //! any other way trusts nothing that run left; its clients are told so (the block protocol's ESTALE) and ask again.
+//!
+//! DMA is asked for with `%dma=udma` and needs pcid in the bundle (init gives every line its `pci` connection) and the
+//! physical-DMA grant, so the primary channel's line becomes:
+//!
+//! ```text
+//! service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @disk=block %writable=1 %stop-ms=15000 %end-stop=1 %dma=udma @resource/dma-physical=resource/dma-physical
+//! ```
+//!
+//! The run then takes the PCI function of the IDE controller that has the channel in compatibility mode, turns on its
+//! I/O decoding and bus mastering, and moves each transfer through a buffer of its own. On ALi's M5229 at revision C4
+//! (the C1MSX's) it sets the controller up as Linux's pata_ali does (ali.rs) and each disk to the fastest Ultra DMA
+//! mode both have; on any other controller it keeps the firmware's timing and drives a disk by DMA only in the Ultra
+//! DMA mode the disk says it is set to. Without `%dma=udma`, or with `%dma=0`, the run never touches PCI. A run whose
+//! DMA can't be set up says why and serves in programmed I/O, as does a run after a DMA command fails or doesn't end
+//! in its time (channel.rs). Before it exits the run stops the engine, turns bus mastering off and only then gives the
+//! buffers back. A run that ended any other way leaves its buffers pinned, and the engine for the next run to stop.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
+use atad::ali;
 use atad::channel::{BSY, Channel, DRQ, Hw, NAMES, Wait};
+use atad::dma::{self, BusMaster, Modes};
+use atad::identify::SECTOR;
 use atad::service::View;
+use atad::task;
 use core::fmt;
+use core::sync::atomic::{Ordering, fence};
 use dross_rt::{
     Error, FOREVER, Handle,
     bootstrap::Bootstrap,
     deadline::Duration,
-    pci::IrqEvent,
+    pci::{self, DmaBuffer, DmaSpace, IrqEvent, Pci},
     port::Ports,
     println,
     protocol::block::{Server, WINDOW, Window},
@@ -57,11 +79,12 @@ const SPIN_NS: u64 = 2_000_000;
 /// How long a run waits for its interrupt line while the last run's binding retires.
 const BIND_MS: u64 = 2_000;
 
-/// The channel's ports and its interrupt line.
+/// The channel's ports, its interrupt line, and its bus-master engine for a run with DMA.
 struct Pc {
     command: Ports,
     control: Ports,
     irq: IrqEvent,
+    engine: Option<Engine>,
 }
 
 impl Hw for Pc {
@@ -111,6 +134,258 @@ impl Hw for Pc {
     }
     fn log(&mut self, line: fmt::Arguments<'_>) {
         println!("{line}");
+    }
+    type BusMaster = Engine;
+    fn bus_master(&mut self) -> Option<&mut Engine> {
+        self.engine.as_mut()
+    }
+}
+
+/// The PCI configuration space's command register: bit 0 turns on I/O decoding, bit 2 bus mastering.
+const PCI_COMMAND: u16 = 4;
+const IO_DECODING: u32 = 1;
+const BUS_MASTER: u32 = 4;
+const PCI_REVISION: u16 = 8;
+/// The BAR of an IDE controller's bus-master ports: eight for each channel, the primary's first.
+const BUS_MASTER_BAR: usize = 4;
+/// The ports of one channel's engine, by offset from its first.
+const ENGINE_COMMAND: u16 = 0;
+const ENGINE_STATUS: u16 = 2;
+const ENGINE_TABLE: u16 = 4;
+/// Where the PRD table is in the engine's memory, after the most a command moves (`task::MOST` sectors), and its room:
+/// a page, of which a table uses an entry for every 64 KiB.
+const TABLE_AT: usize = task::MOST * SECTOR;
+const TABLE_BYTES: usize = 4096;
+
+/// Which controller the engine is on, for what the driver sets in it.
+enum Controller {
+    /// ALi's M5229 at revision C4: the driver sets its timing (ali.rs).
+    Ali,
+    /// Any other: as the firmware left it.
+    AsLeft,
+}
+
+/// One channel's bus-master engine: its ports, the PCI function it is part of, and the memory it moves data through.
+struct Engine {
+    function: pci::Device,
+    /// The function's bus-master ports, both channels'.
+    ports: Ports,
+    /// 0 for the primary channel, 1 for the secondary.
+    port: usize,
+    controller: Controller,
+    modes: Modes,
+    space: DmaSpace,
+    /// From `DmaSpace::trusted_physical`, whose memory goes back all together; otherwise unmapped from the function's
+    /// domain.
+    physical: bool,
+    /// The buffer a command's data goes through, from the start, and the PRD table at `TABLE_AT`.
+    memory: DmaBuffer,
+    /// The bytes of the buffer one command moves at most.
+    bytes: usize,
+}
+
+impl Engine {
+    /// The function of the IDE controller with channel `port` in compatibility mode, readied for DMA: an ALi M5229 at
+    /// revision C4 set up as pata_ali sets it up, the engine's memory allocated, and only then the function's I/O
+    /// decoding and bus mastering turned on. Says what it did.
+    fn claim(boot: &Bootstrap, port: usize) -> Result<Self, String> {
+        let pci = Pci::new(boot.handle("pci").ok_or("no `pci` connection: pcid is not in the bundle")?);
+        let functions = pci.list().map_err(|error| format!("pcid's list: {error:?}"))?;
+        // Programming interface bit 0 (primary) or 2 (secondary) set would put the channel at ports of its own.
+        let info = functions
+            .iter()
+            .find(|function| function.class >> 8 == 0x0101 && function.class >> (2 * port) & 1 == 0)
+            .ok_or("no IDE controller with this channel in compatibility mode")?;
+        let name = pci::bdf_string(info.bdf);
+        let function = pci.open(info.bdf).map_err(|error| format!("opening {name}: {error:?}"))?;
+        let read = |offset: u16, size: u8| function.config_read(offset, size).map_err(|error| format!("{name} register {offset:#x}: {error:?}"));
+        let write = |offset: u16, size: u8, value: u32| function.config_write(offset, size, value).map_err(|error| format!("{name} register {offset:#x}: {error:?}"));
+        let revision = read(PCI_REVISION, 1)? as u8;
+        let ports = function.io_bar(BUS_MASTER_BAR).map_err(|error| format!("{name}'s bus-master ports: {error:?}"))?;
+        if ports.count() < 8 * (port as u16 + 1) {
+            return Err(format!("{name} has {} bus-master ports", ports.count()));
+        }
+        // An engine a run that was ended left running stops before anything is set.
+        ports.write8(8 * port as u16 + ENGINE_COMMAND, 0);
+        let mut line = format!("DMA on {name} ({:04x}:{:04x} revision {revision:#04x}), bus-master ports {:#x}: ", info.vendor, info.device, ports.base() + 8 * port as u16);
+        let (controller, modes, sectors) = if (info.vendor, info.device, revision) == (ali::VENDOR, ali::DEVICE, ali::C4) {
+            let mut was = [0; 3];
+            for (at, register) in ali::CHIPSET.into_iter().enumerate() {
+                was[at] = read(register, 1)? as u8;
+            }
+            let now = ali::chipset(was);
+            for (register, value) in ali::CHIPSET.into_iter().zip(now) {
+                write(register, 1, value as u32)?;
+            }
+            // pata_ali's ata_pci_bmdma_clear_simplex: the primary's status, whichever channel this is.
+            ports.write8(ENGINE_STATUS, ali::without_simplex(ports.read8(ENGINE_STATUS)));
+            let forty = ali::forty_wires(read(ali::CHIPSET[0], 1)? as u8, port);
+            let most = ali::most(forty);
+            line += &format!("ALi M5229 set up as pata_ali does, {} set to {}; ", listed(&ali::CHIPSET, &was), listed(&ali::CHIPSET, &now));
+            line += &format!("{} cable, Ultra DMA up to {most}; ", if forty { "a 40-wire" } else { "an 80-wire" });
+            (Controller::Ali, Modes::Set(most), ali::SECTORS)
+        } else {
+            line += "the controller's timing as the firmware left it, each disk in the Ultra DMA mode it is set to; ";
+            (Controller::AsLeft, Modes::AsLeft, task::MOST)
+        };
+        let (mut space, physical) = dma_space(boot, &function)?;
+        let memory = space.alloc(TABLE_AT + TABLE_BYTES).map_err(|error| format!("DMA memory: {error:?}"))?;
+        let engine = Engine { function, ports, port, controller, modes, space, physical, memory, bytes: sectors * SECTOR };
+        if dma::describe(engine.memory.iova, engine.bytes, &mut [0; TABLE_BYTES]).is_none() || engine.table_address() + TABLE_BYTES as u64 > 1 << 32 {
+            let why = format!("DMA memory at {:#x}, which the engine can't reach", engine.memory.iova);
+            engine.release();
+            return Err(why);
+        }
+        if !engine.bus_mastering_on() {
+            engine.release();
+            return Err(format!("{name} didn't take I/O decoding and bus mastering"));
+        }
+        println!("{line}{} sectors to a command through {:#x}, PRD table at {:#x}", sectors, engine.memory.iova, engine.table_address());
+        Ok(engine)
+    }
+
+    fn table_address(&self) -> u64 {
+        self.memory.iova + TABLE_AT as u64
+    }
+
+    /// Turns the function's I/O decoding and bus mastering on; true once its command register shows them on.
+    fn bus_mastering_on(&self) -> bool {
+        let Ok(command) = self.function.config_read(PCI_COMMAND, 2) else { return false };
+        let on = IO_DECODING | BUS_MASTER;
+        self.function.config_write(PCI_COMMAND, 2, command | on).is_ok() && self.function.config_read(PCI_COMMAND, 2).is_ok_and(|command| command & on == on)
+    }
+
+    /// Turns the function's bus mastering off; true once its command register shows it off.
+    fn bus_mastering_off(&self) -> bool {
+        let Ok(command) = self.function.config_read(PCI_COMMAND, 2) else { return false };
+        self.function.config_write(PCI_COMMAND, 2, command & !BUS_MASTER).is_ok()
+            && self.function.config_read(PCI_COMMAND, 2).is_ok_and(|command| command != 0xffff && command & BUS_MASTER == 0)
+    }
+
+    /// Stops the engine and turns bus mastering off, and then gives the DMA memory back; false, with the memory kept,
+    /// where bus mastering isn't shown off.
+    fn release(mut self) -> bool {
+        self.ports.write8(self.at(ENGINE_COMMAND), 0);
+        if !self.bus_mastering_off() {
+            return false;
+        }
+        // SAFETY: the engine is stopped and can no longer master the bus, and the memory goes with `self`.
+        unsafe { give_back(&mut self.space, self.physical, &self.memory) }
+    }
+
+    /// The port of this channel's engine register at `offset`.
+    fn at(&self, offset: u16) -> u16 {
+        8 * self.port as u16 + offset
+    }
+}
+
+/// `registers` with their `values`, for the log.
+fn listed(registers: &[u16], values: &[u8]) -> String {
+    let mut line = String::new();
+    for (register, value) in registers.iter().zip(values) {
+        line += &format!("{}{register:#x}={value:#04x}", if line.is_empty() { "" } else { " " });
+    }
+    line
+}
+
+impl BusMaster for Engine {
+    fn command(&mut self, value: u8) {
+        // What a write puts in the buffer is in memory before the engine starts, and what a read finds there is read
+        // only after it stops.
+        fence(Ordering::SeqCst);
+        self.ports.write8(self.at(ENGINE_COMMAND), value);
+        fence(Ordering::SeqCst);
+    }
+    fn status(&mut self) -> u8 {
+        self.ports.read8(self.at(ENGINE_STATUS))
+    }
+    fn set_status(&mut self, value: u8) {
+        self.ports.write8(self.at(ENGINE_STATUS), value);
+    }
+    fn buffer(&mut self) -> &mut [u8] {
+        &mut self.memory.slice()[..self.bytes]
+    }
+    fn describe(&mut self, bytes: usize) {
+        let table = &mut self.memory.slice()[TABLE_AT..TABLE_AT + TABLE_BYTES];
+        dma::describe(self.memory.iova, bytes, table).expect("the whole buffer was described when it was allocated");
+        fence(Ordering::SeqCst);
+        self.ports.write32(self.at(ENGINE_TABLE), self.table_address() as u32);
+    }
+    fn modes(&self) -> Modes {
+        self.modes
+    }
+    fn ext(&self) -> bool {
+        match self.controller {
+            Controller::Ali => ali::EXT_BY_DMA,
+            Controller::AsLeft => true,
+        }
+    }
+    fn set_mode(&mut self, device: usize, mode: Option<u8>) {
+        // A controller as the firmware left it keeps its timing; the channel asks only an ALi.
+        let Controller::Ali = self.controller else { return };
+        let registers = ali::timing_registers(self.port);
+        let read = |register: u16| self.function.config_read(register, 1).map(|value| value as u8);
+        let set = (|| {
+            let was = [read(registers[0])?, read(registers[1])?];
+            let now = ali::timing(was, device, mode);
+            // The FIFO first for DMA and last for programmed I/O, as pata_ali writes them.
+            for at in if mode.is_some() { [0, 1] } else { [1, 0] } {
+                self.function.config_write(registers[at], 1, now[at] as u32)?;
+            }
+            Ok::<_, Error>((was, now))
+        })();
+        let to = mode.map_or(String::from("programmed I/O"), |mode| format!("Ultra DMA {mode}"));
+        match set {
+            Ok((was, now)) => println!("{}: controller timing for {to}: {} set to {}", NAMES[device], listed(&registers, &was), listed(&registers, &now)),
+            Err(error) => println!("{}: controller timing for {to}: {error:?}", NAMES[device]),
+        }
+    }
+}
+
+/// The memory the function's engine may reach: physical memory, given the grant, on a 32-bit PC (which has no IOMMU);
+/// otherwise the function's IOMMU domain.
+fn dma_space(boot: &Bootstrap, function: &pci::Device) -> Result<(DmaSpace, bool), String> {
+    #[cfg(target_arch = "x86")]
+    if let Some(authority) = boot.handle("resource/dma-physical") {
+        // SAFETY: only this run drives the function's bus mastering, and it gives the memory back only once the
+        // engine is stopped and bus mastering is off (`Engine::release`).
+        return Ok((unsafe { DmaSpace::trusted_physical(authority) }, true));
+    }
+    let _ = boot;
+    function.dma_space().map(|space| (space, false)).map_err(|error| format!("no DMA memory (no physical-DMA grant, and the function's domain: {error:?})"))
+}
+
+/// Gives back `memory`, the space's only buffer. True if it went back.
+///
+/// # Safety
+/// The engine can't reach the memory: it is stopped with bus mastering off, and was never given it since.
+unsafe fn give_back(space: &mut DmaSpace, physical: bool, memory: &DmaBuffer) -> bool {
+    #[cfg(target_arch = "x86")]
+    if physical {
+        // SAFETY: as this function requires.
+        return unsafe { space.reclaim_physical_quiescent() }.is_ok();
+    }
+    let _ = physical;
+    let unmapped = sys::dma_unmap(space.domain(), memory.iova, memory.len as u64).is_ok();
+    unmapped & sys::vm_unmap(memory.ptr, memory.len as u64).is_ok() & sys::close(memory.mem).is_ok()
+}
+
+/// The run's bus-master engine, as `%dma` asks: None for programmed I/O.
+fn engine(boot: &Bootstrap, command: &Ports) -> Option<Engine> {
+    match boot.value("dma") {
+        None | Some("0") => None,
+        Some("udma") => {
+            let claimed = match command.base() {
+                0x1f0 => Engine::claim(boot, 0),
+                0x170 => Engine::claim(boot, 1),
+                base => Err(format!("a channel at {base:#x} is not in compatibility mode")),
+            };
+            claimed.inspect_err(|why| println!("no DMA, programmed I/O: {why}")).ok()
+        }
+        Some(other) => {
+            println!("%dma={other} is neither udma nor 0: programmed I/O");
+            None
+        }
     }
 }
 
@@ -202,7 +477,8 @@ fn run(boot: &Bootstrap, run: &Service) -> Result<bool, String> {
     let irq = interrupt(boot)?;
     let wake = sys::notify_create().map_err(|error| format!("a notification: {error:?}"))?;
     let mut clients = clients(boot, run, wake)?;
-    let mut channel = Channel::new(Pc { command, control, irq });
+    let engine = engine(boot, &command);
+    let mut channel = Channel::new(Pc { command, control, irq, engine });
     channel.start();
     println!("run {}, channel at {:#x} and {:#x}, line {}", run.start(), command.base(), control.base(), boot.value("irq").unwrap_or("?"));
     if channel.status_before & (BSY | DRQ) != 0 {
@@ -214,9 +490,10 @@ fn run(boot: &Bootstrap, run: &Service) -> Result<bool, String> {
     let served = serve(&mut channel, &mut clients, run, wake);
     let flush = [0, 1].map(|device| clients.iter().any(|client| client.view.device == device && client.view.writable));
     let stopped = channel.stop(flush);
+    let released = channel.hw.engine.take().map(Engine::release);
     let counts = channel.counts;
     println!(
-        "run {} stopped{}: flushed={} parked={} quiet={}; {} commands, {} interrupts, {} waits no interrupt ended, {} sent again, {} resets",
+        "run {} stopped{}: flushed={} parked={} quiet={}; {} commands, {} interrupts, {} waits no interrupt ended, {} sent again, {} resets, {} by DMA{}",
         run.start(),
         if served.is_ok() { " as asked" } else { "" },
         stopped.flushed as u8,
@@ -227,9 +504,15 @@ fn run(boot: &Bootstrap, run: &Service) -> Result<bool, String> {
         counts.unsignalled,
         counts.retries,
         counts.resets,
+        counts.dma,
+        match released {
+            None => "",
+            Some(true) => "; bus mastering off, DMA memory given back",
+            Some(false) => "; DMA memory kept: bus mastering not shown off",
+        },
     );
     served?;
-    Ok(stopped.flushed && stopped.quiet)
+    Ok(stopped.flushed && stopped.quiet && released != Some(false))
 }
 
 fn main(handle: Handle) -> i32 {

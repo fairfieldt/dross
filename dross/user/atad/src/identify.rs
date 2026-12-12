@@ -29,6 +29,10 @@ pub struct Identity {
     pub write_cache: bool,
     /// The device has FLUSH CACHE EXT.
     pub flush_ext: bool,
+    /// The Ultra DMA modes the device has, a bit for each from mode 0; 0 for none.
+    pub udma_modes: u8,
+    /// The Ultra DMA mode the device is set to (SET FEATURES), if it is set to one.
+    pub udma_now: Option<u8>,
 }
 
 impl Identity {
@@ -63,6 +67,13 @@ impl Identity {
             multiple_now: if word(59) & 1 << 8 != 0 { word(59) as u8 } else { 0 },
             write_cache: filled(87) && word(85) & 1 << 5 != 0,
             flush_ext: lba48 && word(83) & 1 << 13 != 0,
+            // Word 88 is filled in where word 53 bit 2 says so: modes the device has in bits 0 to 6, the one it is
+            // set to in bits 8 to 14.
+            udma_modes: if word(53) & 1 << 2 != 0 { word(88) as u8 & 0x7f } else { 0 },
+            udma_now: match word(88) >> 8 & 0x7f {
+                set if word(53) & 1 << 2 != 0 && set != 0 => Some(set.ilog2() as u8),
+                _ => None,
+            },
         })
     }
 
@@ -108,7 +119,8 @@ pub mod tests {
         }
     }
 
-    /// A disk as QEMU's IDE model describes it: 48-bit addresses, 16 sectors to a block, the write cache on.
+    /// A disk as QEMU's IDE model describes it: 48-bit addresses, 16 sectors to a block, the write cache on, Ultra DMA
+    /// modes up to 5 with mode 5 set.
     pub fn modern(sectors: u64) -> [u16; 256] {
         let mut words = [0u16; 256];
         words[0] = 0x0040;
@@ -127,6 +139,7 @@ pub mod tests {
         words[85] = 1 << 14 | 1 << 5 | 1;
         words[86] = 1 << 13 | 1 << 12 | 1 << 10;
         words[87] = 1 << 14;
+        words[88] = 1 << 13 | 0x3f;
         for (at, word) in words[100..104].iter_mut().enumerate() {
             *word = (sectors >> (16 * at)) as u16;
         }
@@ -134,8 +147,8 @@ pub mod tests {
     }
 
     /// The disk in our C1MSX (vaio/HARDWARE.md, "Our machine"): a Toshiba MK8026GAX of 80 GB with 28-bit addresses
-    /// only, as measured. Its serial, firmware and feature words beyond word 83 are made up: 16 sectors to a block,
-    /// none set, the write cache on.
+    /// only and Ultra DMA modes up to 5, as measured. Its serial, firmware and the other feature words beyond word 83
+    /// are made up: 16 sectors to a block, none set, the write cache on, no DMA mode set.
     pub const MK8026GAX_SECTORS: u64 = 156_301_488;
     pub fn mk8026gax() -> [u16; 256] {
         let mut words = [0u16; 256];
@@ -154,6 +167,7 @@ pub mod tests {
         words[85] = 0x3469;
         words[86] = 0x0008;
         words[87] = 0x4000;
+        words[88] = 0x003f;
         words
     }
 
@@ -163,6 +177,7 @@ pub mod tests {
         assert_eq!((identity.sectors, identity.lba48), (300_000_000, true));
         assert_eq!((identity.multiple_most, identity.multiple_now), (16, 16));
         assert!(identity.write_cache && identity.flush_ext);
+        assert_eq!((identity.udma_modes, identity.udma_now), (0x3f, Some(5)));
         assert_eq!((text(&identity.model), text(&identity.serial), text(&identity.firmware)), ("QEMU HARDDISK", "QM00001", "2.5+"));
     }
 
@@ -171,6 +186,7 @@ pub mod tests {
         let identity = Identity::parse(&data(&mk8026gax())).unwrap();
         assert_eq!((identity.sectors, identity.lba48, identity.flush_ext), (MK8026GAX_SECTORS, false, false));
         assert_eq!((identity.multiple_most, identity.multiple_now), (16, 0), "none set until SET MULTIPLE MODE");
+        assert_eq!((identity.udma_modes, identity.udma_now), (0x3f, None), "none set until SET FEATURES");
         assert!(identity.write_cache);
         assert_eq!(text(&identity.model), "TOSHIBA MK8026GAX");
     }
@@ -187,6 +203,11 @@ pub mod tests {
             assert_eq!((identity.lba48, identity.sectors), (false, MK8026GAX_SECTORS));
             assert!(!identity.write_cache && !identity.flush_ext);
         }
+        // Without word 53 bit 2, word 88 says nothing.
+        let mut words = modern(1000);
+        words[53] = 3;
+        let identity = Identity::parse(&data(&words)).unwrap();
+        assert_eq!((identity.udma_modes, identity.udma_now), (0, None));
         // The 48-bit bit with no 48-bit size is no 48-bit disk.
         let mut words = modern(1000);
         words[100..104].fill(0);
