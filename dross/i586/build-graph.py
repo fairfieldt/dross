@@ -65,6 +65,8 @@ DRIVERS = {
         ('acpid', '', 'acpid'),
         # The VAIO's audio service, which finds no ALi M5451 here and says so.
         ('audiod', 'native', 'audiod'),
+        # QEMU's RV100 at the panel's 1280x600, as the machine's M6.
+        ('radeond', '', 'radeond'),
     ],
     'vaio': [
         # usbd's OHCI engine on the ALi M5237s: keyboard, mouse and the AX88179's Ethernet.

@@ -9,7 +9,9 @@ fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("windowd bootstrap");
     let _ = sys::close(bootstrap);
     let status = oscar_desktop_native::windowd::run(b, |server, display| {
+        oscar_desktop_native::trace::compose();
         let (canvas, damage) = server.render_damage();
+        oscar_desktop_native::trace::composed(&damage);
         display.present_damage(canvas, &damage);
         Ok(())
     });

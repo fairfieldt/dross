@@ -166,6 +166,9 @@ pub enum Kind {
     Notify(Arc<Notification>),
     /// Reading /dev/kmsg: the kernel log from the oldest record kept, one record per read.
     Kmsg(Mutex<u64>),
+    /// Reading /dev/trace (root only): the kernel's trace records (dross_abi::trace) from the cursor, as many whole
+    /// ones as a read holds; a read with nothing newer returns 0, so `cat` ends.
+    Trace(Mutex<u64>),
 }
 
 struct PositionGuard<'a>(&'a WaitCell<bool>);
@@ -591,6 +594,16 @@ impl File {
                 t.read(self.nonblocking()).map(|count| count.to_le_bytes().to_vec())
             }
             Kind::Socket(_) | Kind::Listener(_) => Err(ENOTCONN),
+            Kind::Trace(cursor) => {
+                let system = crate::mem::system_handle().ok_or(EIO)?;
+                let mut bytes = alloc::vec![0; buf_len.min(64 << 10) / dross_abi::trace::RECORD_BYTES * dross_abi::trace::RECORD_BYTES];
+                if bytes.is_empty() {
+                    return Err(EINVAL);
+                }
+                let length = dross_rt::sys::trace_read(system, &mut cursor.lock(), &mut bytes).map_err(|_| EIO)?.len();
+                bytes.truncate(length);
+                Ok(bytes)
+            }
             Kind::Kmsg(cursor) => loop {
                 // The log has no waiters to wake (it is written from anywhere, with any lock held): poll it.
                 if let Some(r) = crate::log::read_record(&mut cursor.lock()) {
@@ -699,7 +712,7 @@ impl File {
             // HANDLE_FD grants a read-only view of a notification. Signalling
             // it through an fd must not amplify a WAIT-only native capability.
             Kind::Notify(_) => Err(EBADF),
-            Kind::Data(_) | Kind::Dir(_) | Kind::Kmsg(_) => Err(EBADF),
+            Kind::Data(_) | Kind::Dir(_) | Kind::Kmsg(_) | Kind::Trace(_) => Err(EBADF),
             Kind::TimerFd(_) => Err(EINVAL),
             Kind::Socket(_) | Kind::Listener(_) => Err(ENOTCONN),
         }
@@ -1022,6 +1035,19 @@ pub(super) fn initctl(p: &Process, flags: u32) -> Result<Arc<File>, Errno> {
         }
         _ => Err(EIO),
     }
+}
+
+/// `/dev/trace` and `/dev/trace/N` (from record N on): the kernel's trace ring, read-only, for root only (EACCES
+/// otherwise). vaio/perf/trace.py reads it over SSH.
+pub(super) fn trace(p: &Process, start: &str, flags: u32) -> Result<Arc<File>, Errno> {
+    if super::unix::state(p).credentials.lock().uid[1] != 0 {
+        return Err(EACCES);
+    }
+    if flags & O_ACCMODE != 0 {
+        return Err(EACCES);
+    }
+    let cursor = if start.is_empty() { 0 } else { start.parse::<u64>().map_err(|_| ENOENT)? };
+    Ok(File::new(Kind::Trace(Mutex::new(cursor)), flags & !O_CLOEXEC))
 }
 
 /// `/dev/storage-survey`: ufsd's GPT survey of every logical unit (user/ufsd/src/phone.rs), for root only (EACCES

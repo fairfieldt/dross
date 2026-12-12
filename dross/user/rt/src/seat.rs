@@ -209,6 +209,22 @@ pub struct Seat {
     pending_keyboard: Option<Record>,
     pending_gamepad: Option<Record>,
     pending_touch: Vec<TouchFrame>,
+    /// How many inputs this run has written: the id of its trace marks.
+    written: u32,
+}
+
+/// What a record is, for a trace mark's arg (dross_abi::trace): kind << 16 | code.
+pub fn trace_code(record: &Record) -> u32 {
+    use dross_abi::trace::*;
+    let key = |usage: u8, state: KeyState| KIND_KEY << 16 | usage as u32 | if state == KeyState::Release { RELEASE } else { 0 };
+    match *record {
+        Record::SeatKey { usage, state, .. } | Record::Key { usage, state, .. } => key(usage, state),
+        Record::SeatMotion { down, .. } => KIND_MOTION << 16 | down as u32,
+        Record::Pointer { down, .. } => KIND_POINTER << 16 | down as u32,
+        Record::SeatWheel { .. } => KIND_WHEEL << 16,
+        Record::SecondaryPress { .. } => KIND_BUTTON << 16 | 2,
+        _ => KIND_OTHER << 16,
+    }
 }
 
 impl Seat {
@@ -227,6 +243,7 @@ impl Seat {
             pending_keyboard: None,
             pending_gamepad: None,
             pending_touch: Vec::new(),
+            written: 0,
         };
         let end = sys::clock().saturating_add(RESET_WAIT_NS);
         while !seat.reset() && sys::clock() < end {
@@ -255,7 +272,14 @@ impl Seat {
         if !self.reset() {
             return Err(Error::ShouldWait);
         }
-        sys::channel_write(self.ch, &bytes, &[])
+        sys::channel_write(self.ch, &bytes, &[])?;
+        // The input's start on the kernel's trace clock (vaio/perf): as the driver hands it on. A keyboard's whole
+        // state goes beside each of its keys and isn't marked again.
+        if !matches!(record, Record::KeyboardState { .. }) {
+            self.written = self.written.wrapping_add(1);
+            sys::trace_mark(dross_abi::trace::INPUT, self.written, trace_code(record), self.writer);
+        }
+        Ok(())
     }
 
     /// Keeps the newest frame per device until the channel takes it; a cancel is never replaced.

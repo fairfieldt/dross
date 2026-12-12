@@ -58,6 +58,12 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
     if path == "/dev/initctl" {
         return fs::initctl(p, flags);
     }
+    if path == "/dev/trace" {
+        return fs::trace(p, "", flags);
+    }
+    if let Some(start) = path.strip_prefix("/dev/trace/") {
+        return fs::trace(p, start, flags);
+    }
     if path == "/dev/storage-survey" {
         return fs::storage_survey(p, flags);
     }
