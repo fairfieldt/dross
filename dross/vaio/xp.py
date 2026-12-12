@@ -818,6 +818,12 @@ def describe_probe(values):
                 line += f', which reads 0x{flag:02x} ({" ".join(bits) or "no bits set"})'
         lines.append(line)
         at += kept
+    bda = values.get('Bda', b'')
+    if len(bda) == 256:
+        lines.append(f'BIOS data area: warm-boot flag (0x472) 0x{le(bda, 0x72, 2):04x}, keyboard flags (0x417) '
+                     f'0x{bda[0x17]:02x} 0x{bda[0x18]:02x}, keyboard mode (0x496) 0x{bda[0x96]:02x}, keyboard LEDs '
+                     f'(0x497) 0x{bda[0x97]:02x}, extended data area at 0x{le(bda, 0x0e, 2) << 4:x}')
+        lines += [f'  {0x400 + row:03x}: {bda[row:row + 16].hex(" ")}' for row in range(0, 256, 16)]
     if cmos:
         lines.append(f'CMOS ({len(cmos)} bytes):')
         lines += [f'  {row:02x}: {cmos[row:row + 16].hex(" ")}' for row in range(0, len(cmos), 16)]

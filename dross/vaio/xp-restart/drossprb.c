@@ -15,6 +15,8 @@
  *   Ohci    for each ALi M5237 (10b9:5237): its slot, then its operational registers 0x00-0x5c and 0x100-0x10c
  *   Ports   the keyboard controller's status (0x64), PM1 status, enable and control (0x8000, 0x8002, 0x8086), and
  *           GPE0's 16 bytes (0x8018)
+ *   Bda     the BIOS data area, physical 0x400-0x4ff (the warm-boot flag a restart leaves for POST is at 0x472)
+ *   Ebda    the first 1 KB of the extended BIOS data area, at the segment the BIOS data area's 0x40e gives
  * then stays loaded doing nothing until `sc stop DrossProbe`. It writes no register anywhere: the clock's index port
  * is the HAL's, the PCI reads are the HAL's, the rest are reads of status and memory-mapped registers.
  *
@@ -174,6 +176,17 @@ static void probe_ports(void) {
     save(L"Ports", ports, sizeof ports);
 }
 
+static void probe_bios_data(void) {
+    UCHAR bda[256];
+    if (!physical(0x400, bda, sizeof bda))
+        return;
+    save(L"Bda", bda, sizeof bda);
+    ULONG ebda = (ULONG)(bda[0x0e] | bda[0x0f] << 8) << 4;
+    UCHAR extended[1024];
+    if (ebda >= 0x80000 && ebda < 0xa0000 && physical(ebda, extended, sizeof extended))
+        save(L"Ebda", extended, sizeof extended);
+}
+
 static void NTAPI unload(PDRIVER_OBJECT driver) {
     (void)driver;
 }
@@ -188,6 +201,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry) {
     probe_cmos();
     probe_pci();
     probe_acpi();
+    probe_bios_data();
     driver->DriverUnload = unload;
     DbgPrint("DrossProbe: recorded\n");
     return STATUS_SUCCESS;
