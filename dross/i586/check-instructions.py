@@ -7,7 +7,12 @@ assembly put in that the i586 targets (i586/README.md) must not have.
 Reads every instruction of each file's code (llvm-objdump, from the Rust toolchain's llvm-tools) and judges it by its
 opcode, not its name: the two-byte opcodes a Pentium has are few, and everything later (CMOV, MMX, SSE, the multi-byte
 NOP, SYSENTER, FCOMI, FCMOV, FISTTP) lies outside them. Prints each one found with its place, and exits 1 if any was.
-QEMU's `-cpu pentium` under TCG faults on the same instructions, but only on the ones a run reaches."""
+QEMU's `-cpu pentium` under TCG faults on the same instructions, but only on the ones a run reaches.
+
+One later instruction passes where the code asks the CPU first: musl's fenv on 32-bit x86 reads and writes the SSE
+control register (LDMXCSR, STMXCSR) only after `testl $0x2000000, MEMORY` of AT_HWCAP's SSE bit and the `jz` that
+skips them, so every libc.so and every program that sets the rounding mode has them. They pass between such a `jz`
+and its target, up to a return."""
 import re
 import subprocess
 import sys
@@ -23,6 +28,9 @@ TWO_BYTE = ({0x00, 0x01, 0x02, 0x03, 0x06, 0x08, 0x09, 0x0b, 0x20, 0x21, 0x22, 0
             | set(range(0xc8, 0xd0)))
 # llvm-objdump's line for an instruction, up to the tab before its name: the address and the bytes.
 LINE = re.compile(r'^\s*([0-9a-f]+):((?: [0-9a-f]{2})+)\s*$')
+MXCSR = 'LDMXCSR or STMXCSR (SSE) with no test of the CPU before it'
+# The immediate of `testl $0x2000000, MEMORY`: AT_HWCAP's bit for SSE (CPUID's EDX bit 25).
+SSE_BIT = (1 << 25).to_bytes(4, 'little')
 
 
 def lacking(code):
@@ -39,6 +47,8 @@ def lacking(code):
         if not rest:
             return None
         second, modrm = rest[0], rest[1] if len(rest) > 1 else 0
+        if second == 0xae and modrm < 0xc0 and (modrm >> 3) & 7 in (2, 3) and not set(code[:at]) & {0x66, 0xf2, 0xf3}:
+            return MXCSR
         if second not in TWO_BYTE:
             return f'opcode 0F {second:02X}'
         if second == 0x01 and modrm >= 0xc0 and (modrm >> 3) & 7 not in (4, 6):
@@ -62,7 +72,41 @@ def lacking(code):
         return f'opcode {opcode:02X} with a register operand (VEX or EVEX)'
     if opcode == 0x8f and register != 0:
         return 'opcode 8F (XOP)'
+    # MOV's only form is /0: TSX's XABORT and XBEGIN are C6 F8 and C7 F8.
+    if opcode in (0xc6, 0xc7) and register != 0:
+        return f'opcode {opcode:02X} /{register} (XABORT or XBEGIN)'
     return None
+
+
+def judge(instructions):
+    """[(place, instruction, reason)] for what a Pentium lacks among `instructions`, each (address, bytes, text,
+    symbol) in the order of the code. LDMXCSR and STMXCSR pass where a test of the SSE bit and its `jz` skip them."""
+    found, symbol, end, tested, guarded = [], None, None, False, 0
+    for address, code, text, name in instructions:
+        # Another symbol, section or member of an archive, or a gap in the code, starts the walk again.
+        if name != symbol or address != end:
+            tested, guarded = False, 0
+        symbol, end = name, address + len(code)
+        reason = lacking(code)
+        if reason is MXCSR and address < guarded:
+            reason = None
+        if reason:
+            found.append((f'{address:x} in {name}' if name else f'{address:x}', text, reason))
+        at = 0
+        while at < len(code) - 1 and code[at] in PREFIXES:
+            at += 1
+        opcode = code[at]
+        # The `jz` right after the test: what it skips runs only where the bit is set, up to its target or a return.
+        if tested and code[at:at + 2] == b'\x0f\x84':
+            guarded = address + len(code) + int.from_bytes(code[at + 2:at + 6], 'little', signed=True)
+        elif tested and opcode == 0x74:
+            guarded = address + len(code) + int.from_bytes(code[at + 1:at + 2], 'little', signed=True)
+        elif opcode in (0xc2, 0xc3):
+            guarded = 0
+        # F7 /0 with an operand in memory and the bit as its immediate.
+        tested = (opcode == 0xf7 and len(code) > at + 1 and code[at + 1] < 0xc0 and not code[at + 1] & 0x38
+                  and code[-4:] == SSE_BIT)
+    return found
 
 
 def objdump():
@@ -81,20 +125,17 @@ def check(path, tool):
     listing = run.stdout
     if 'elf32-i386' not in listing:
         raise SystemExit(f'{path}: not 32-bit x86 code')
-    found, count, symbol = [], 0, ''
+    instructions, symbol = [], ''
     for line in listing.splitlines():
         if line.endswith('>:'):
             symbol = line.split('<', 1)[1][:-2]
             continue
         head, _, text = line.partition('\t')
         match = LINE.match(head)
-        if not match:
-            continue
-        count += 1
-        reason = lacking(bytes.fromhex(match[2].replace(' ', '')))
-        if reason:
-            found.append((f'{match[1]} in {symbol}' if symbol else match[1], text.replace('\t', ' '), reason))
-    return found, count
+        if match:
+            instructions.append((int(match[1], 16), bytes.fromhex(match[2].replace(' ', '')), text.replace('\t', ' '),
+                                 symbol))
+    return judge(instructions), len(instructions)
 
 
 def main():
