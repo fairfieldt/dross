@@ -396,6 +396,16 @@ impl Process {
     }
 }
 
+/// Every process with a live thread, in the order they were made (the memory census's).
+pub fn live() -> Vec<Arc<Process>> {
+    let all = ALL.lock();
+    let mut out = Vec::new();
+    if out.try_reserve(all.len()).is_ok() {
+        out.extend(all.iter().filter_map(Weak::upgrade).filter(|p| p.live_threads() != 0));
+    }
+    out
+}
+
 /// The processes charged to `account` or an account below it that haven't exited, started or not: an
 /// ACCOUNT_TERMINATE's job. NoMemory rather than allocate under the global lock.
 pub fn within_account(account: &crate::account::Account) -> Result<Vec<Arc<Process>>, Error> {

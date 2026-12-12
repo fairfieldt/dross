@@ -208,6 +208,8 @@ const EVICTING: u64 = 8;
 /// How many of reclaim's passes the page has stayed unmapped through (0 to 3).
 const AGE_SHIFT: u32 = 4;
 const AGE: u64 = 3 << AGE_SHIFT;
+/// Reclaim found the page doesn't compress: it isn't tried again until it is touched.
+const DENSE: u64 = 1 << 6;
 const ADDRESS: u64 = !(PAGE - 1);
 
 /// The frame a page's state holds: 0 for none, as for a page never touched, one stored, or one being stored.
@@ -1960,6 +1962,29 @@ impl Memory {
                 }
                 panic!("page beyond a file's memory");
             }
+        }
+    }
+
+    /// For the memory census: page `i`'s frame (0 for a page with none yet) and whether it is a boot module's, or None
+    /// where no frame of RAM the kernel hands out is behind it (device memory, a framebuffer, firmware's own).
+    pub(crate) fn census_page(&self, i: usize) -> Option<(u64, bool)> {
+        match &self.kind {
+            Kind::Slice(source, offset) => source.census_page(i + (*offset / PAGE) as usize),
+            Kind::View(parts) => {
+                let mut i = i;
+                for part in parts {
+                    let pages = (part.size / PAGE) as usize;
+                    if i < pages {
+                        return part.census_page(i);
+                    }
+                    i -= pages;
+                }
+                Some((0, false))
+            }
+            Kind::Device(_) | Kind::Display(_) | Kind::FirmwareNoncached(_) | Kind::Borrowed(_) => None,
+            Kind::Module(_) => Some((self.page_phys(i), true)),
+            _ if (i as u64) < self.size / PAGE => Some((self.page_phys(i), false)),
+            _ => Some((0, false)),
         }
     }
 

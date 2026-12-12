@@ -39,6 +39,13 @@ head -c 1073741824 /dev/urandom > "$d/lazy.img"
 "$d/adapter-test" "$d/lazy.img" lazy-fill
 "$fsck" -fn "$d/lazy.img" >/dev/null || { echo "format: lazily initialized groups"; exit 1; }
 "$sbin/dumpe2fs" -h "$d/lazy.img" 2>/dev/null | grep -q '^Filesystem features:.*uninit_bg' || { echo "format: uninit_bg"; exit 1; }
+# Again with the 2 MiB queue of a 112 MB machine (fsd_queue_bytes), which a group's 2 MiB inode table would fill if it
+# went through the journal: the table goes around the queue (ext4_port_zero_blocks). It failed with EIO at 8 MiB too.
+# QUEUE_BYTES=2097152 runs the whole suite so.
+head -c 1073741824 /dev/urandom > "$d/lazy.img"
+"$d/adapter-test" "$d/lazy.img" format
+QUEUE_BYTES=2097152 "$d/adapter-test" "$d/lazy.img" lazy-fill
+"$fsck" -fn "$d/lazy.img" >/dev/null || { echo "format: lazily initialized groups, 2 MiB queue"; exit 1; }
 rm -f "$d/lazy.img"
 head -c 67108864 /dev/zero > "$d/apfs.img"
 printf NXSB | dd of="$d/apfs.img" bs=1 seek=32 conv=notrunc 2>/dev/null

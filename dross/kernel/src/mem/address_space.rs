@@ -1974,6 +1974,21 @@ impl AddressSpace {
         Some(finished)
     }
 
+    /// For the memory census: each mapping with memory behind it, as (length, memory, offset in it, flags).
+    pub fn census_mappings(&self, visit: &mut dyn FnMut(u64, &Memory, u64, u64)) {
+        let inner = self.inner.lock();
+        for m in inner.mappings.values() {
+            if let Some(memory) = &m.mem {
+                visit(m.len, memory, m.offset, m.flags);
+            }
+        }
+    }
+
+    /// The frames of its page tables, its root included.
+    pub fn table_frames(&self) -> usize {
+        self.tables.lock().len() + 1
+    }
+
     /// The memory object and offset behind a user address (for futexes keyed by memory, and checks).
     pub fn lookup(&self, addr: u64) -> Option<(Arc<Memory>, u64)> {
         self.lookup_mapping(addr).map(|(m, off, ..)| (m, off))

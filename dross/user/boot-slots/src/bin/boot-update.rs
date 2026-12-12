@@ -37,7 +37,9 @@ use dross_rt::{
     protocol::{directory, filesystem::{Directory, File, FileError, open_flags::{CREATE, READ, TRUNCATE, WRITE}}, schema},
     sys,
 };
-dross_rt::main!(main);
+// Its main thread reached at most 4.1 KiB of stack on the VAIO, confirming a trial: 64 KiB on 32-bit, where the 1 MiB
+// every process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 64 << 10);
 
 /// The block protocol's client side (user/fsd/README.md, "Block channel").
 struct Channel {

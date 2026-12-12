@@ -1052,11 +1052,12 @@ def vaio_to_xp(name):
     if not result.startswith('other once'):
         raise SystemExit(f'{name}: boot-update: {result}')
     say(f'{name}: boot-update: {result}; restarting')
+    # Timed from the reboot sent: its SSH session may not end before the machine is off.
+    started = time.monotonic()
     try:
         subprocess.run(dross_ssh(name, 'reboot'), stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     except subprocess.TimeoutExpired:
         pass
-    started = time.monotonic()
     while not xp_telnet_answers():
         if time.monotonic()-started > VAIO_BACK_LIMIT:
             raise SystemExit(f'{name}: XP does not answer {VAIO_BACK_LIMIT // 60} minutes after the restart. '

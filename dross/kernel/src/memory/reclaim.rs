@@ -34,14 +34,16 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use dross_abi::Error;
 use spin::Mutex;
 
-use super::{ADDRESS, AGE, AGE_SHIFT, COW, EVICTING, INHERITED, Kind, Memory, PAGE, STORED, sharers, store};
+use super::{ADDRESS, AGE, AGE_SHIFT, COW, DENSE, EVICTING, INHERITED, Kind, Memory, PAGE, STORED, sharers, store};
 use crate::mem;
 
+/// The `reclaim-stress` soak: passes every few milliseconds, storing whatever free memory says.
+const STRESS: bool = cfg!(feature = "reclaim-stress");
 /// How often aging passes start while free memory is below `Marks::age`, and below `Marks::low`.
-const PASS_NS: u64 = 5_000_000_000;
-const PRESSED_PASS_NS: u64 = 1_000_000_000;
+const PASS_NS: u64 = if STRESS { 20_000_000 } else { 5_000_000_000 };
+const PRESSED_PASS_NS: u64 = if STRESS { 20_000_000 } else { 1_000_000_000 };
 /// A process that hasn't run for this long is idle: its pages go first.
-const IDLE_NS: u64 = 10_000_000_000;
+const IDLE_NS: u64 = if STRESS { 100_000_000 } else { 10_000_000_000 };
 /// The age a page needs to be stored: an idle process's, a busy one's, and anyone's when a thread is short.
 const IDLE_AGE: u8 = 1;
 const BUSY_AGE: u8 = 3;
@@ -82,12 +84,20 @@ pub(crate) fn start() {
     MARKS.low.store(low, Ordering::Relaxed);
     MARKS.high.store(low + low / 2, Ordering::Relaxed);
     MARKS.min.store((low / 2).max(mib(4)).min(low), Ordering::Relaxed);
+    if STRESS {
+        // Always aging and storing; threads store their own pages now and then (`reserve`).
+        MARKS.age.store(u64::MAX, Ordering::Relaxed);
+        MARKS.low.store(u64::MAX, Ordering::Relaxed);
+        MARKS.high.store(u64::MAX, Ordering::Relaxed);
+        MARKS.min.store(0, Ordering::Relaxed);
+        crate::println!("reclaim: stress: storing all the time");
+    }
     SCRATCH.lock().get_or_insert_with(scratch);
     RUNNING.store(true, Ordering::Release);
     crate::println!(
         "reclaim: aging below {} KiB free, storing below {} KiB until {} KiB, threads store their own below {} KiB",
         MARKS.age.load(Ordering::Relaxed) >> 10,
-        low >> 10,
+        MARKS.low.load(Ordering::Relaxed) >> 10,
         MARKS.high.load(Ordering::Relaxed) >> 10,
         MARKS.min.load(Ordering::Relaxed) >> 10
     );
@@ -123,10 +133,11 @@ fn storing(pass: &mut Pass, free: u64) -> bool {
 /// One step at a time, on any CPU.
 static STEPPING: AtomicBool = AtomicBool::new(false);
 
-/// A copy of the page being stored, its block and the compressor's table: kept, so a step allocates nothing.
+/// A copy of the page being stored, its block and the compressor's table: kept, so a step allocates nothing. The
+/// block has room for a whole page, so that what pages compress to is known even where the store won't take it.
 struct Scratch {
     page: [u8; PAGE as usize],
-    block: [u8; store::MOST],
+    block: [u8; PAGE as usize],
     table: pagecomp::Table,
 }
 static SCRATCH: Mutex<Option<Box<Scratch>>> = Mutex::new(None);
@@ -201,6 +212,9 @@ pub(crate) static STATS: Stats = Stats {
     direct: AtomicU64::new(0),
     direct_ns: AtomicU64::new(0),
 };
+
+/// What pages compressed to, by eighths of a page (the last: not under a page), zero pages not counted.
+pub(crate) static SIZES: [AtomicU32; 9] = [const { AtomicU32::new(0) }; 9];
 
 /// Restore times in quarter-octave buckets: bucket 4b+f holds times of 2^b ns times 1, 1.25, 1.5 or 1.75.
 const BUCKETS: usize = 128;
@@ -325,6 +339,18 @@ impl Memory {
         pages.array.chunk(at).is_none().then(|| (at / super::CHUNK + 1) * super::CHUNK - pages.start)
     }
 
+    /// For the census: whether reclaim holds page `i`, stored or being stored, and if so whether it is a page of
+    /// zeroes (stored as nothing).
+    pub(crate) fn reclaim_stored(&self, i: usize) -> Option<bool> {
+        let state = match &self.kind {
+            Kind::Slice(source, offset) => return source.reclaim_stored(i + (*offset / PAGE) as usize),
+            Kind::Pages(frames) => frames.get(i)?.load(Ordering::Relaxed),
+            Kind::SharedPages(pages) => pages.page(i)?.state().load(Ordering::Relaxed),
+            _ => return None,
+        };
+        (state & (STORED | EVICTING) != 0).then_some(state & STORED != 0 && state & ADDRESS == 0)
+    }
+
     /// Page `i`'s state word, if reclaim may take that page: any page of native memory, and a page array's page
     /// whose frame no other array holds.
     fn reclaim_state(&self, i: usize) -> Option<&AtomicU64> {
@@ -356,12 +382,13 @@ impl Memory {
             if !aging {
                 return Visit::Leave;
             }
-            let _ = state.compare_exchange(now, now & !AGE, Ordering::AcqRel, Ordering::Relaxed);
+            // Touched, so it may compress now.
+            let _ = state.compare_exchange(now, now & !(AGE | DENSE), Ordering::AcqRel, Ordering::Relaxed);
             STATS.unmapped.fetch_add(1, Ordering::Relaxed);
             return Visit::Unmap;
         }
         let age = ((now & AGE) >> AGE_SHIFT) as u8 + aging as u8;
-        if store != 0 && age >= store {
+        if store != 0 && age >= store && now & DENSE == 0 {
             // A COW mark with no other holder left is this page's alone, as `make_private` finds.
             let marked = (now & ADDRESS) | EVICTING;
             if state.compare_exchange(now, marked, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
@@ -395,15 +422,20 @@ fn store_victim(victim: Victim, scratch: &mut Scratch) -> Stored {
     let block = if zero { Some(0) } else { pagecomp::compress(&scratch.page, &mut scratch.table, &mut scratch.block) };
     STATS.compressed.fetch_add(1, Ordering::Relaxed);
     STATS.compress_ns.fetch_add(crate::time::now_ns().saturating_sub(started), Ordering::Relaxed);
+    if !zero {
+        SIZES[block.map_or(8, |n| n * 8 / PAGE as usize)].fetch_add(1, Ordering::Relaxed);
+    }
     let handle = match block {
         Some(0) => 0,
         // The store is full: dropped, the victim is as it was.
-        Some(length) => match store::put(&scratch.block[..length]) {
+        Some(length) if length <= store::MOST => match store::put(&scratch.block[..length]) {
             Some(handle) => handle,
             None => return Stored::No,
         },
-        None => {
+        // It would save too little: marked, so that it isn't tried again before it's touched.
+        _ => {
             STATS.incompressible.fetch_add(1, Ordering::Relaxed);
+            let _ = victim.state().compare_exchange(victim.marked, phys | DENSE, Ordering::AcqRel, Ordering::Relaxed);
             return Stored::No;
         }
     };
@@ -569,6 +601,14 @@ pub(crate) fn reserve(bytes: u64) {
     if !RUNNING.load(Ordering::Acquire) {
         return;
     }
+    if STRESS {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        if CALLS.fetch_add(1, Ordering::Relaxed) % 64 == 0 {
+            STATS.direct.fetch_add(1, Ordering::Relaxed);
+            step(Need::Direct);
+        }
+        return;
+    }
     let want = MARKS.min.load(Ordering::Relaxed).saturating_add(bytes);
     if mem::free_bytes_relaxed() >= want {
         return;
@@ -611,8 +651,12 @@ pub(crate) fn vitals(emit: &mut dyn FnMut(core::fmt::Arguments)) {
     let (blocks, slot_bytes, frames) = store::stats();
     let compressed = s.compressed.load(Ordering::Relaxed);
     let rate = |pages: u64, ns: u64| if ns == 0 { 0 } else { pages * PAGE * 1000 / ns };
+    let mut sizes = [0u32; 9];
+    for (size, counter) in sizes.iter_mut().zip(&SIZES) {
+        *size = counter.load(Ordering::Relaxed);
+    }
     emit(format_args!(
-        "reclaim: {} KiB of pages stored ({} of zeroes, {} blocks in {} KiB of slots, {} KiB of frames); stored {}, restored {} (p50 {} us, p99 {} us), taken back {}, not compressing {}; unmapped to age {}, mapped again {}; {} passes; compressing {} MB/s, restoring {} MB/s; longest step {} us; threads storing their own {} times, {} ms",
+        "reclaim: {} KiB of pages stored ({} of zeroes, {} blocks in {} KiB of slots, {} KiB of frames); stored {}, restored {} (p50 {} us, p99 {} us), taken back {}, not compressing {}; unmapped to age {}, mapped again {}; {} passes; compressing {} MB/s, restoring {} MB/s; longest step {} us; threads storing their own {} times, {} ms; compressed to eighths of a page {:?}",
         s.stored.load(Ordering::Relaxed) * PAGE >> 10,
         s.zeroes.load(Ordering::Relaxed),
         blocks,
@@ -632,5 +676,6 @@ pub(crate) fn vitals(emit: &mut dyn FnMut(core::fmt::Arguments)) {
         s.step_max_ns.load(Ordering::Relaxed) / 1000,
         s.direct.load(Ordering::Relaxed),
         s.direct_ns.load(Ordering::Relaxed) / 1_000_000,
+        sizes,
     ));
 }

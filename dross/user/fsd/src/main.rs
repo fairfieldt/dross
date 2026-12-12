@@ -819,6 +819,26 @@ unsafe extern "C" fn fsd_blocks(write: i32, at: u64, count: u32, buf: *mut u8) -
     };
     d.blocks(write != 0, at, count, buf, len).err().unwrap_or(0) as i32
 }
+/// How much a writable mount queues (c/adapter.c), pinned for the mount's life: a 32nd of the machine's memory, as a
+/// power of two from 2 MiB to 32 MiB, or to 8 MiB on a 32-bit machine, which has at most 512 MiB. From 1 GiB up that is
+/// 32 MiB, as before. The 112 MB VAIO's is 2 MiB: at 8 MiB the queue with its run buffer and tables pinned 9.7 MiB of
+/// fsd's 18.9, of which a desktop session touched about 1 MiB (results/vaio-c1msx-slim-20261212).
+#[unsafe(no_mangle)]
+extern "C" fn fsd_queue_bytes() -> usize {
+    queue_bytes(sys::memory_total(), cfg!(target_pointer_width = "32"))
+}
+fn queue_bytes(memory: u64, small: bool) -> usize {
+    let most: u64 = if small { 8 << 20 } else { 32 << 20 };
+    let share = (memory / 32).clamp(2 << 20, most);
+    1 << (63 - share.leading_zeros())
+}
+/// How much lwext4's cache of metadata blocks keeps (c/adapter.c, ext4_port_cache_blocks): a 64th of the machine's
+/// memory, up to the build's CACHE_BLOCKS (32 MiB, or 4 MiB on 32-bit), which machines from 2 GiB (256 MiB) up keep as
+/// before. The 112 MB VAIO's is 1.75 MiB, 448 blocks: a desktop session with two apps opened and closed used 180.
+#[unsafe(no_mangle)]
+extern "C" fn fsd_cache_bytes() -> usize {
+    usize::try_from(sys::memory_total() / 64).unwrap_or(usize::MAX)
+}
 /// The memory the adapter queues writes in: more than this process's heap should hold, and only writable mounts use it.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fsd_queue_memory(bytes: usize) -> *mut core::ffi::c_void {

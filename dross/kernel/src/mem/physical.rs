@@ -201,6 +201,11 @@ pub fn firmware_ram(phys: u64, size: u64) -> Result<bool, Error> {
     Err(Error::InvalidArgs)
 }
 
+/// The end of the highest RAM range (the memory census's bitmaps cover up to it).
+pub fn ram_end() -> u64 {
+    RAM.lock().iter().map(|&(_, e)| e).max().unwrap_or(0)
+}
+
 /// All the RAM there is.
 pub fn total_bytes() -> u64 {
     RAM.lock().iter().map(|&(s, e)| e - s).sum()

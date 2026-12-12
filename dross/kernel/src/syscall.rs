@@ -503,6 +503,12 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
             Ok(m) => break m,
             Err(ReadError::Wait(e)) => return Err(wait_err(e)),
             Err(ReadError::PeerClosed) => return Err(Error::PeerClosed),
+            // Longer than the worker offered room for, but no more than a message holds: it stays for a read with
+            // room for it, so that a worker needn't keep MSG_BYTES for the rare long request (unixd's 25 workers
+            // held 1.6 MiB of them on the 112 MB VAIO).
+            Err(ReadError::TooSmall(_, handles)) if max_bytes < MSG_BYTES && handles <= max_handles => {
+                return Err(Error::BufferTooSmall);
+            }
             // Too large to be a request, and it must not block the ones behind it.
             Err(ReadError::TooSmall(..)) => drop(service.read(MSG_BYTES, MSG_HANDLES, 0)),
         }
@@ -1602,7 +1608,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::SYSTEM_THREADS => {
             let resource = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::READ)?;
             resource.check(Kind::System, 0, 1)?;
-            crate::sched::dump_blocked();
+            match a[1] {
+                0 => crate::sched::dump_blocked(),
+                1 => crate::census::log(),
+                _ => return Err(Error::InvalidArgs),
+            }
             Ok(0)
         }
         sys::SYSTEM_MEMORY_INFO => {
@@ -2201,6 +2211,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     println!("system: {} storage drain incomplete ({error:?}); forcing exit", p.name);
                 }
                 crate::log_ring::finish();
+                crate::memory::reclaim::vitals(&mut |line| println!("{line}"));
                 if a[2] == 2 {
                     println!("system: power off requested by {}", p.name);
                     crate::power::soft_off();

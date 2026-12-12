@@ -113,6 +113,11 @@ fn connection(channel: Handle, pid: u32, system: Handle) {
             let status = if sys::system_threads(system).is_ok() { 0 } else { STATUS_FAILED };
             reply(&Record::done(status));
         }
+        Op::Memory => {
+            println!("initctl: memory census requested by pid {pid}");
+            let status = if sys::system_memory_census(system).is_ok() { 0 } else { STATUS_FAILED };
+            reply(&Record::done(status));
+        }
         Op::Reset => {
             println!("initctl: {} requested by pid {pid}", if request.power_off { "power-off" } else { "reset" });
             reply(&Record::done(0));
