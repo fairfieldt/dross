@@ -62,7 +62,7 @@ drivers = [
     # The boot slots' FAT image as the primary slave (i586/run-vm.py), as the VAIO's D:\dross\boot.img is through
     # filedisk: boot-image serves the paged files of its dross/boot.bin, the fonts the bundle doesn't hold, to the
     # resource service (dross_rt::protocol::boot_image), each read from the disk as it is touched.
-    "service boot-image @bootimg=image @bootimage=serve",
+    "service boot-image @bootimg=image @bootimage=serve %readahead=4096",
     # QEMU's ATI RV100 (user/radeond): no panel and no flat-panel table in its video BIOS, so the mode is the graph's,
     # the VAIO panel's 1280x600 (user/radeond/tests/qemu.conf), on a surface at the end of video memory.
     "physical vbios 0xc0000 0x10000",
