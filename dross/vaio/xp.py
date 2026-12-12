@@ -65,6 +65,8 @@ GRUBENV = DIR + '\\grubenv'
 # bring the machine straight back to GRUB.
 XPLDR = DIR + '\\xpldr'
 XP_INI = 'C:\\boot.xpi'
+# Seconds between asking XP to restart (`boot`) and its restart, time to close the telnet session first.
+RESTART_DELAY = 10
 
 
 def grub_cfg(halt=False):
@@ -620,11 +622,11 @@ def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST):
     if watchdog_minutes:
         values['dross_watchdog'] = watchdog_value(watchdog_minutes * 60)
     put_bytes(xp, grubenv(**values), GRUBENV)
-    print(f'xp.py: one run set up ({values}); restarting XP')
-    try:
-        xp.run('shutdown -r -f -t 0', 30)
-    except (OSError, RuntimeError):
-        pass  # XP may close the connection before the command's end marker comes back
+    print(f'xp.py: one run set up ({values}); restarting XP in {RESTART_DELAY} s, with the telnet session closed')
+    # The restart is set for a few seconds on and this connection closed before it comes, so that nothing is going
+    # over the USB Ethernet adapter when XP resets the machine. Both restarts XP made at once, mid-session, stopped
+    # in the BIOS at "0211: Keyboard error" (2026-12-12); Dross's own restart and one from XP's Start menu didn't.
+    xp.check(f'shutdown -r -f -t {RESTART_DELAY}', 30)
     xp.close()
     started = time.monotonic()
     while link_up():
