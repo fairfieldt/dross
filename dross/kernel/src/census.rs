@@ -23,6 +23,7 @@ const MOST_RAM: u64 = 16 << 30;
 /// The boot bundle's bytes, as the platform's boot gave them to init (0: not said).
 static BOOT_MODULES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg_attr(not(target_arch = "x86"), allow(dead_code))]
 pub fn note_boot_modules(bytes: u64) {
     BOOT_MODULES.store(bytes, Ordering::Relaxed);
 }
@@ -146,6 +147,9 @@ pub fn log() {
         }
     }
     let stack_bytes = crate::sched::KSTACK_BYTES;
+    // With one CPU no thread can exit while this system call runs, so their stacks can be read.
+    let single = crate::smp::online() == 1;
+    let mut deepest: (u64, Option<&crate::process::Process>) = (0, None);
     let (mut private, mut tables, mut stacks) = (0, 0, 0);
     let mut line = alloc::string::String::new();
     for p in &processes {
@@ -162,6 +166,14 @@ pub fn log() {
                 Class::Private
             }
         }, &mut tally);
+        if single {
+            for thread in p.threads_snapshot().unwrap_or_default() {
+                let depth = thread.kstack_depth();
+                if depth > deepest.0 {
+                    deepest = (depth, Some(p));
+                }
+            }
+        }
         let table_bytes = p.aspace.table_frames() as u64 * PAGE;
         let thread_bytes = u64::from(p.live_threads()) * stack_bytes;
         private += tally.private;
@@ -201,6 +213,16 @@ pub fn log() {
             let _ = write!(line, "; device {} KiB", kib(tally.device));
         }
         crate::println!("{line}");
+    }
+    if single {
+        let gone = crate::sched::DEEPEST_KSTACK.load(Ordering::Relaxed);
+        crate::println!(
+            "memory: census: kernel stacks of {} KiB: the deepest now {} bytes ({}), of any thread gone {}",
+            kib(stack_bytes),
+            deepest.0,
+            deepest.1.map_or("none", |p| p.name.as_str()),
+            if cfg!(target_arch = "x86") { alloc::format!("{gone} bytes") } else { alloc::string::String::from("not kept") },
+        );
     }
     let shared = more.count() * PAGE;
     let mapped_modules = modules.count() * PAGE;
