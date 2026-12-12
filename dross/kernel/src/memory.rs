@@ -77,6 +77,8 @@ struct Paged {
     failed: Vec<core::sync::atomic::AtomicU64>,
     pager: Arc<crate::ipc::ChannelEnd>,
     id: u64,
+    /// The pager is told the page that faulted (PAGED_PAGE_REQUESTS) and may answer with part of a cluster.
+    page_requests: bool,
     /// Woken by every answer.
     answered: crate::sched::WaitCell<()>,
 }
@@ -104,9 +106,12 @@ impl Paged {
             if self.requested[word].fetch_or(bit, Ordering::AcqRel) & bit == 0 {
                 self.failed[word].fetch_and(!bit, Ordering::AcqRel);
                 let mut request = Vec::new();
-                request.try_reserve_exact(16).map_err(|_| Error::NoMemory)?;
+                request.try_reserve_exact(24).map_err(|_| Error::NoMemory)?;
                 request.extend_from_slice(&self.id.to_le_bytes());
                 request.extend_from_slice(&(cluster as u64).to_le_bytes());
+                if self.page_requests {
+                    request.extend_from_slice(&(page as u64 * PAGE).to_le_bytes());
+                }
                 if let Err((e, _)) = self
                     .pager
                     .write(crate::ipc::Message::new(request, Vec::new()))
@@ -122,14 +127,18 @@ impl Paged {
             }
             let deadline =
                 crate::time::ticks_at_ns(crate::time::now_ns().saturating_add(1_000_000_000));
+            // An answer with other pages of the cluster (PAGED_PAGE_REQUESTS) ends the wait too: this page is then
+            // asked for.
             let waited = self.answered.wait_uninterruptible(deadline, |_| {
                 (self.frames[page].load(Ordering::Acquire) != 0
-                    || self.failed[word].load(Ordering::Acquire) & bit != 0)
+                    || self.failed[word].load(Ordering::Acquire) & bit != 0
+                    || self.requested[word].load(Ordering::Acquire) & bit == 0)
                     .then_some(())
             });
             match waited {
                 Ok(()) if self.frames[page].load(Ordering::Acquire) != 0 => return Ok(()),
-                Ok(()) => return Err(Error::PeerClosed),
+                Ok(()) if self.failed[word].load(Ordering::Acquire) & bit != 0 => return Err(Error::PeerClosed),
+                Ok(()) => continue,
                 // A pager that has gone never answers.
                 Err(crate::sched::WaitError::TimedOut) => {
                     if self.pager.peer_closed() {
@@ -1369,6 +1378,17 @@ impl Memory {
         id: u64,
         account: Arc<Account>,
     ) -> Result<Memory, Error> {
+        Self::paged_with(size, pager, id, false, account)
+    }
+
+    /// As `paged`; with `page_requests`, a fault tells the pager its page (PAGED_PAGE_REQUESTS).
+    pub fn paged_with(
+        size: u64,
+        pager: Arc<crate::ipc::ChannelEnd>,
+        id: u64,
+        page_requests: bool,
+        account: Arc<Account>,
+    ) -> Result<Memory, Error> {
         if size == 0 || size % PAGE != 0 || size > 1 << 40 {
             return Err(Error::InvalidArgs);
         }
@@ -1390,6 +1410,7 @@ impl Memory {
                 pager
             },
             id,
+            page_requests,
             answered: crate::sched::WaitCell::new(()),
         };
         Ok(Memory {

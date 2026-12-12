@@ -782,6 +782,12 @@ pub fn mem_create_paged(size: u64, pager: Handle, id: u64) -> Result<Handle> {
     syscall(n::MEM_CREATE_PAGED, [size, pager.0 as u64, id, 0, 0, 0]).map(|h| Handle(h as u32))
 }
 
+/// As `mem_create_paged`, with MEM_CREATE_PAGED's `flags` (dross_abi::PAGED_PAGE_REQUESTS: a fault asks with
+/// `u64 id, u64 cluster, u64 offset`, the faulting page's, and may be answered with part of the cluster).
+pub fn mem_create_paged_flags(size: u64, pager: Handle, id: u64, flags: u64) -> Result<Handle> {
+    syscall(n::MEM_CREATE_PAGED, [size, pager.0 as u64, id, flags, 0, 0]).map(|h| Handle(h as u32))
+}
+
 /// Gives paged memory its pages at `offset`, from `source`.
 pub fn mem_supply(memory: Handle, offset: u64, source: &[u8]) -> Result<()> {
     syscall(n::MEM_SUPPLY, [memory.0 as u64, offset, source.as_ptr() as u64, source.len() as u64, 0, 0]).map(|_| ())

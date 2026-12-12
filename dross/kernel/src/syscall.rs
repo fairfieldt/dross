@@ -682,7 +682,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::MEM_CREATE_PAGED => {
             let pager = get_obj!(p.handles.lock(), a[1] as u32, Channel, rights::WRITE)?;
-            let m = Memory::paged(a[0], pager, a[2], crate::account::current())?;
+            if a[3] & !dross_abi::PAGED_PAGE_REQUESTS != 0 {
+                return Err(Error::InvalidArgs);
+            }
+            let page_requests = a[3] & dross_abi::PAGED_PAGE_REQUESTS != 0;
+            let m = Memory::paged_with(a[0], pager, a[2], page_requests, crate::account::current())?;
             insert(&mut incoming, Object::Memory(Arc::new(m)))
         }
         sys::MEM_SUPPLY => {
