@@ -10,7 +10,10 @@ use core::{
 
 mod callbacks;
 pub mod control;
+pub mod resources;
+mod value;
 mod work;
+pub use value::{Arg, Value};
 #[cfg(test)]
 static TEST_QUEUE_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
@@ -22,6 +25,7 @@ pub const NOT_FOUND: Status = 6;
 pub const INVALID_ARGUMENT: Status = 7;
 pub const UNIMPLEMENTED: Status = 8;
 pub const ALREADY_EXISTS: Status = 9;
+pub const TYPE_MISMATCH: Status = 11;
 pub const TIMEOUT: Status = 18;
 pub const DENIED: Status = 20;
 pub type Result<T> = core::result::Result<T, Status>;
@@ -74,6 +78,9 @@ pub unsafe trait Host: Sync {
         None
     }
     fn power_button(&self) {}
+    /// A Notify on a device the host watches (Runtime::watch), with its token.
+    /// Runs from drain_work, like every other Notify.
+    fn notify(&self, _token: u32, _value: u64) {}
     fn flush_cpu_cache(&self);
 }
 
@@ -104,6 +111,11 @@ unsafe extern "C" {
     fn dross_acpi_s3_restore_enable() -> Status;
     fn dross_acpi_s3_finish() -> Status;
     fn dross_acpi_rtc_alarm_fields() -> u16;
+    fn uacpi_enter_acpi_mode() -> Status;
+    fn dross_acpi_watch(path: *const c_char, token: u32) -> Status;
+    fn dross_acpi_find_devices(hid: *const c_char, user: *mut c_void) -> Status;
+    fn dross_acpi_quiesce() -> Status;
+    fn dross_acpi_sci_enabled() -> bool;
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -264,6 +276,60 @@ impl Runtime {
     pub fn namespace_initialized(&self) -> bool {
         self.initialized
     }
+    /// Ask the firmware for ACPI mode (the FADT's SMI command) unless SCI_EN is
+    /// already set. Returns whether this call changed the mode. Call it after
+    /// load_namespace, so the SCI's handler exists before the firmware can
+    /// raise it; a later Drop leaves the machine in ACPI mode.
+    pub fn enter_acpi_mode(&mut self) -> Result<bool> {
+        if !self.loaded {
+            return Err(INVALID_ARGUMENT);
+        }
+        let before = unsafe { dross_acpi_sci_enabled() };
+        unsafe { check(uacpi_enter_acpi_mode())? };
+        Ok(!before)
+    }
+    /// Evaluate a method or object with plain arguments, copying the result
+    /// out of the interpreter.
+    pub fn evaluate(&mut self, path: &CStr, args: &[Arg<'_>]) -> Result<Value> {
+        if !self.loaded {
+            return Err(INVALID_ARGUMENT);
+        }
+        value::evaluate(path, args)
+    }
+    /// Absolute paths of present devices whose _HID or _CID is `id`.
+    pub fn find_devices(&mut self, id: &CStr) -> Result<alloc::vec::Vec<alloc::ffi::CString>> {
+        if !self.loaded {
+            return Err(INVALID_ARGUMENT);
+        }
+        let mut found = alloc::vec::Vec::new();
+        unsafe {
+            check(dross_acpi_find_devices(
+                id.as_ptr(),
+                (&mut found as *mut alloc::vec::Vec<alloc::ffi::CString>).cast(),
+            ))?;
+        }
+        Ok(found)
+    }
+    /// Deliver every Notify on this device to Host::notify with `token`.
+    pub fn watch(&mut self, path: &CStr, token: u32) -> Result<()> {
+        if !self.loaded {
+            return Err(INVALID_ARGUMENT);
+        }
+        unsafe { check(dross_acpi_watch(path.as_ptr(), token)) }
+    }
+    /// Before a stop: disable every GPE and fixed event and clear what is
+    /// latched, so nothing asserts the SCI once this owner's handlers go.
+    pub fn quiesce(&mut self) -> Result<()> {
+        if !self.loaded {
+            return Ok(());
+        }
+        unsafe { check(dross_acpi_quiesce()) }
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_acpi_found_device(user: *mut c_void, path: *const c_char) {
+    let found = unsafe { &mut *user.cast::<alloc::vec::Vec<alloc::ffi::CString>>() };
+    found.push(unsafe { CStr::from_ptr(path) }.into());
 }
 impl Drop for Runtime {
     fn drop(&mut self) {
