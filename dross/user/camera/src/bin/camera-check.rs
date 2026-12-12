@@ -3,7 +3,8 @@
 //! Bootstrap: `view`, a broker view with `camera:camera` and `camera/status:camera`; optional `denied`, a
 //! view without `camera`, which must be refused. `%frames=N` (default 8), `%mode=N` (default 0).
 //! `%save=NAME`, with `files:files` in the view, writes the last frame to that file as raw NV12.
-//! Logs frame statistics, never frame content.
+//! Logs frame statistics, never frame content. A camera without controls (`SET_CONTROLS` answers `UNSUPPORTED` and
+//! `CONTROLS` the defaults, as PROTOCOL.md allows) passes with its controls left as they were.
 //! Run from an init `service` line with `%run-from-start=N`, it waits until init's Nth start of it, then checks once
 //! and waits for good: on a shared machine, shipping it (`ship.py --restart camera-check`) is what runs the check.
 #![no_std]
@@ -82,6 +83,7 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
     let mut second = connect(&mut broker, SERVICE, 5).ok_or("second connect")?;
     if second.start(index, deadline()).err() != Some(Error::Busy) { return Err("a second client could start"); }
     let (mut first, mut last, mut sequence) = (0, 0, 0);
+    let mut adjustable = true;
     for number in 1..=count {
         let frame = camera.frame(2_000, deadline()).map_err(|_| "frame")?;
         if frame.sequence <= sequence { return Err("frame sequence did not advance"); }
@@ -103,10 +105,16 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
             save(&mut broker, name, pixels)?;
         }
         if number == count / 2 {
-            if camera.set_controls(changed, deadline()).map_err(|_| "set controls while streaming")? != changed {
-                return Err("controls not as set");
+            match camera.set_controls(changed, deadline()) {
+                Ok(now) if now == changed => println!("camera-check: frame {number}: controls changed to {changed:?}"),
+                Ok(_) => return Err("controls not as set"),
+                // A camera without controls (PROTOCOL.md): they stay the defaults.
+                Err(Error::Unsupported) if original == Controls::default() => {
+                    adjustable = false;
+                    println!("camera-check: frame {number}: the camera has no controls");
+                }
+                Err(_) => return Err("set controls while streaming"),
             }
-            println!("camera-check: frame {number}: controls changed to {changed:?}");
         }
         if number <= 8 || number == count {
             println!("camera-check: frame {number}: sequence {} buffer {} luma mean {} min {low} max {high}", frame.sequence,
@@ -117,8 +125,12 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
     println!("camera-check: {count} frames of {}x{}, first after {} ms, {}.{:03} frames/s", stream.mode.width, stream.mode.height,
         (first.saturating_sub(started)) / 1_000_000, rate / 1000, rate % 1000);
     camera.stop(deadline()).map_err(|_| "stop")?;
-    if camera.controls(deadline()).map_err(|_| "controls")? != changed { return Err("controls did not outlast the session"); }
-    camera.set_controls(original, deadline()).map_err(|_| "restore controls")?;
+    if !adjustable {
+        if camera.controls(deadline()).map_err(|_| "controls")? != original { return Err("controls changed on a camera without them"); }
+    } else {
+        if camera.controls(deadline()).map_err(|_| "controls")? != changed { return Err("controls did not outlast the session"); }
+        camera.set_controls(original, deadline()).map_err(|_| "restore controls")?;
+    }
     let after = status.status(deadline()).map_err(|_| "status")?;
     if after.streaming { return Err("streaming after stop"); }
     if after.frames < before.frames + count { return Err("frame count did not advance"); }
