@@ -233,6 +233,16 @@ still asking 1024 times running is held shut for a millisecond after each furthe
 found quiet. The other devices on the line are served a little late, and the machine keeps running. The log
 names the line (`irq: line 9 still asked after its owners answered ...`).
 
+An owner that never answers keeps its line shut for all the others, whose drivers then run on their own timers. The
+vitals line names any line shut a second or more with an answer owed, and who owes it (`line 9 shut 59.99 s,
+unanswered by acpid (bound at 0.01 s, never answered)`: the process that last answered for the binding, or the one
+that bound it), and for each line an answer opened, the longest it was shut before that answer and whose it was
+(`line 9 longest shut 0.28 ms (acpid's answer)`). `vaio/line9-qemu.py` runs the VAIO's line 9 in QEMU: the SCI and
+both USB controllers on it.
+
+ACPI's event interrupt (the SCI) is a shared, level-triggered one: the kernel makes its line level-triggered at boot
+if the BIOS left it an edge, as Linux does. QEMU's BIOS leaves line 9 an edge; the VAIO's has it level already.
+
 The clock is the time stamp counter, measured against the 8254 at boot. The 8254's channel 0 gives the
 scheduler its one-shot timer (`platform/pc/pit.rs`).
 

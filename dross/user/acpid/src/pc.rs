@@ -15,7 +15,9 @@
 //!   Bluetooth's power, off unless `%bluetooth=on`, switched on `bluetooth` (`BTQ1`/`BTS1`).
 //!
 //! On the VAIO the BIOS's USB keyboard emulation and the EC collide until USB is taken from the BIOS (vaio/HARDWARE.md,
-//! quirk 2): nothing here touches the EC, nor asks for ACPI mode, before a message arrives on `bios-usb`.
+//! quirk 2): nothing here touches the EC, nor asks for ACPI mode, before a message arrives on `bios-usb`. QEMU's `pc`
+//! waits the same way when it is given `bios-usb` (vaio/line9-qemu.conf: the VAIO's start, with the SCI and both USB
+//! controllers on line 9).
 //!
 //! A stop turns every GPE and fixed event off and clears them, takes the SPIC's window down (its `_DIS`), lets the
 //! line go and leaves ACPI mode on; the next run asks for nothing the firmware has not already done, and runs
@@ -481,6 +483,12 @@ fn log_thermal(runtime: &mut Runtime, zone: &CStr) {
 }
 
 /// On the VAIO: until USB is taken from the BIOS, the EC is the BIOS's emulation's too. False if a stop came first.
+///
+/// The SCI's line is bound by now, and on the VAIO the USB controllers starting meanwhile share it. Every wake here
+/// answers it at once: ACPI mode is not on yet, so the firmware raises no SCI and the interrupt was another device's.
+/// This wait takes the SCI's bit off the notification, so the loop after it never sees that interrupt; unanswered,
+/// it kept line 9 shut for the whole session (vaio-c1msx desktop-1, 2026-12-12: 0.0 interrupts/s on line 9, usbd on
+/// its timer).
 fn wait_for_usb(channel: Handle, host: &Platform, service: &Service) -> bool {
     let wake = host.wake();
     let _ = sys::channel_bind(channel, wake, BIOS_USB);
@@ -506,6 +514,7 @@ fn wait_for_usb(channel: Handle, host: &Platform, service: &Service) -> bool {
                         return false;
                     }
                     let _ = sys::notify_wait(wake, sys::after_ms(LOOK_MS));
+                    host.answer_sci();
                 }
             }
         }
@@ -517,6 +526,7 @@ fn wait_for_usb(channel: Handle, host: &Platform, service: &Service) -> bool {
             println!("acpid: still waiting for bios-usb ({} s)", (said - started) / 1_000_000_000);
         }
         let _ = sys::notify_wait(wake, sys::after_ms(LOOK_MS));
+        host.answer_sci();
     }
 }
 
@@ -582,17 +592,20 @@ pub fn run(b: &Bootstrap, pci: &Pci, machine: &str) -> i32 {
         println!("acpid: S{state} sleep types {:?}", runtime.sleep_types(state));
     }
     route_pci(&mut runtime, b);
-    if sony {
-        let Some(channel) = b.handle("bios-usb") else {
+    match b.handle("bios-usb") {
+        Some(channel) => {
+            if !wait_for_usb(channel, host, &service) {
+                println!("acpid: stopped (run {run}) before USB was taken from the BIOS; nothing started");
+                return 0;
+            }
+            host.begin_startup(STARTUP_MS);
+        }
+        None if sony => {
             println!("acpid: no bios-usb channel: the EC is not touched until USB is taken from the BIOS (quirk 2)");
             crate::ready(b, INVALID_ARGUMENT, true, false);
             return 1;
-        };
-        if !wait_for_usb(channel, host, &service) {
-            println!("acpid: stopped (run {run}) before USB was taken from the BIOS; nothing started");
-            return 0;
         }
-        host.begin_startup(STARTUP_MS);
+        None => {}
     }
     let mut started = match start(&mut runtime, host, b, sony, &service) {
         Ok(started) => started,

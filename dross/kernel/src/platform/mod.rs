@@ -85,13 +85,14 @@ pub fn cpu_idle_exit() {
     #[cfg(target_arch = "x86")]
     crate::board::wakes::halted();
 }
-/// What the platform adds to the vitals line (`watch`), at `now` (ticks): on a 32-bit PC, LongRun's speed and window
-/// and what woke the CPU.
+/// What the platform adds to the vitals line (`watch`), at `now` (ticks): on a 32-bit PC, LongRun's speed and window,
+/// what woke the CPU, and any interrupt line kept shut by an owner that hasn't answered.
 pub fn vitals(line: &mut alloc::string::String, now: u64) {
     #[cfg(target_arch = "x86")]
     {
         crate::board::cpufreq::vitals(line);
         crate::board::wakes::report(line, now);
+        crate::irq::vitals(line, now);
     }
     #[cfg(not(target_arch = "x86"))]
     let _ = (line, now);

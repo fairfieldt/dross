@@ -10,6 +10,7 @@
 #   bundle    init, serviced and each PACKAGE's program (BINARY when it isn't named as the package is), with
 #             INIT_CONF as init's script and each FILE as it is under the name MODULE (a FILE has a `/` in it)
 # KERNEL_FEATURES replaces the kernel's features (empty: none); a bundle's kernel has none unless it says.
+# FEATURES gives a bundle's programs cargo features, as PACKAGE/FEATURE (audiod/native: audiod's binary needs it).
 set -eu
 cd "$(dirname "$0")/.."
 mode=${1:-selftest}
@@ -51,7 +52,7 @@ case "$mode" in
             esac
         done
         # shellcheck disable=SC2086
-        cargo build --release --target "i586/$user_target.json" $std $packages
+        cargo build --release --target "i586/$user_target.json" $std $packages ${FEATURES:+--features "$FEATURES"}
         module init
         module serviced
         set -- "init=$out/modules/init" "serviced=$out/modules/serviced" "init.conf=$conf"

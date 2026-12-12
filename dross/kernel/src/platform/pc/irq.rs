@@ -12,10 +12,18 @@
 //! the devices that share it are served a little late and the rest of the machine runs, until the line is once
 //! found quiet. Nothing here is timed, so a slow machine and an emulated one decide the same way.
 //!
+//! An owner that never answers keeps its line shut for every other owner, whose devices are then served only by their
+//! drivers' own timers. A line shut `SHUT_LONG_NS` or more with an answer still owed is named on the vitals line, with
+//! the owners that owe it (`vitals`): the process that last answered for each, or the one that bound it and when, if
+//! nothing ever has (pcid binds a PCI function's line for its driver). The vitals line also has, for each line an
+//! answer opened since the last, the longest it was shut from an interrupt to the answer that opened it, and whose
+//! answer that was: the slowest owner on a shared line.
+//!
 //! Lines 0 (the timer, `pit.rs`) and 2 (the second controller) are the kernel's.
 use crate::cpu::{inb, outb, rdtsc};
 use crate::ipc::Notification;
-use alloc::sync::Arc;
+use crate::process::Process;
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use dross_abi::Error;
 use spin::Mutex;
@@ -38,6 +46,9 @@ const SHARERS: usize = 16;
 const ASKING_LIMIT: u32 = 1024;
 /// How long a held line stays shut after each interrupt.
 const HOLD_NS: u64 = 1_000_000;
+/// A line shut this long with an answer owed is on the vitals line. Its drivers answer in microseconds; a held line is
+/// shut a millisecond at a time and owes nothing meanwhile.
+const SHUT_LONG_NS: u64 = 1_000_000_000;
 
 struct Binding {
     id: u32,
@@ -45,6 +56,12 @@ struct Binding {
     bits: u64,
     /// Told of an interrupt it hasn't answered.
     pending: bool,
+    /// The process that bound the line and when (time stamp counter), and the last to answer for it and when (0:
+    /// never), to name an owner that keeps its line shut.
+    bound_by: Weak<Process>,
+    bound: u64,
+    answered_by: Weak<Process>,
+    answered: u64,
 }
 
 struct Line {
@@ -57,6 +74,10 @@ struct Line {
     held: u64,
     /// The log was told of the hold the line is under, and will be told when it ends.
     told: bool,
+    /// Since the last vitals line: the longest the line was shut from an interrupt to the answer that opened it
+    /// (time stamp counter ticks; 0 for none), and whose answer that was.
+    longest: u64,
+    longest_by: Weak<Process>,
 }
 
 struct State {
@@ -69,7 +90,9 @@ struct State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
-    lines: [const { Line { owners: [const { None }; SHARERS], fired: 0, asking: 0, held: 0, told: false } }; LINES],
+    lines: [const {
+        Line { owners: [const { None }; SHARERS], fired: 0, asking: 0, held: 0, told: false, longest: 0, longest_by: Weak::new() }
+    }; LINES],
     mask: 0xffff,
     level: 0,
 });
@@ -187,6 +210,30 @@ pub fn level_lines() -> u16 {
     unsafe { inb(ELCR) as u16 | (inb(ELCR + 1) as u16) << 8 }
 }
 
+/// ACPI's event interrupt (the SCI) is a shared, level-triggered one on the 8259s, whatever its line was (ACPI 5.2.9,
+/// SCI_INT): its line is made level-triggered at boot, as Linux does where the BIOS left it an edge
+/// (`acpi_pic_sci_set_trigger`). The C1MSX's BIOS has line 9 level already; QEMU's leaves it an edge until acpid binds
+/// it. Done before init starts, so the lines init passes on (`irq-level-lines`) have it: PCI functions acpid routes to
+/// the SCI's line (`%link`) find it a PCI line, as pcid requires.
+pub fn acpi_sci(line: u8) {
+    if line as usize >= LINES || EDGE_ONLY & 1 << line != 0 || line == CASCADE {
+        return;
+    }
+    let mut state = STATE.lock();
+    let was = level_lines();
+    if was >> line & 1 != 0 || state.lines[line as usize].owners.iter().flatten().next().is_some() {
+        return;
+    }
+    let next = was | 1 << line;
+    // SAFETY: the two edge/level registers; the line is masked, having no owner.
+    unsafe {
+        outb(ELCR, next as u8);
+        outb(ELCR + 1, (next >> 8) as u8);
+    }
+    state.level = next;
+    crate::println!("irq: line {line}, ACPI's event interrupt, made level-triggered as ACPI has it; level-triggered lines now {next:#06x}");
+}
+
 /// Lets the timer's line in, once `pit::init` has left it quiet.
 pub fn enable_timer() {
     let mut state = STATE.lock();
@@ -264,6 +311,7 @@ impl Interrupt {
         }
         let line = line as u8;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let bound_by = Arc::downgrade(&crate::sched::current_process());
         let mut state = STATE.lock();
         if flags & GIVEN != 0 {
             let level = flags & LEVEL != 0;
@@ -284,17 +332,30 @@ impl Interrupt {
             }
         }
         let slot = state.lines[line as usize].owners.iter_mut().find(|slot| slot.is_none()).ok_or(Error::Busy)?;
-        *slot = Some(Binding { id, notification, bits, pending: false });
+        *slot = Some(Binding { id, notification, bits, pending: false, bound_by, bound: rdtsc(), answered_by: Weak::new(), answered: 0 });
         state.open_if_quiet(line);
         Ok(Self { msi_address: 0, msi_data: 0, line, id })
     }
     /// The owner has quieted its device, or found the interrupt wasn't its device's.
     pub fn ack(&self) {
+        let answering = crate::sched::current_process();
         let mut state = STATE.lock();
         if let Some(binding) = state.lines[self.line as usize].owners.iter_mut().flatten().find(|binding| binding.id == self.id) {
             binding.pending = false;
+            binding.answered = rdtsc();
+            if !core::ptr::eq(binding.answered_by.as_ptr(), Arc::as_ptr(&answering)) {
+                binding.answered_by = Arc::downgrade(&answering);
+            }
         }
+        let was_shut = state.mask >> self.line & 1 != 0;
         state.open_if_quiet(self.line);
+        let opened = was_shut && state.mask >> self.line & 1 == 0;
+        let at = &mut state.lines[self.line as usize];
+        let shut = rdtsc().saturating_sub(at.fired);
+        if opened && shut > at.longest {
+            at.longest = shut;
+            at.longest_by = Arc::downgrade(&answering);
+        }
     }
 }
 impl Drop for Interrupt {
@@ -366,6 +427,49 @@ pub fn dispatch(line: u8) {
     }
     for (notification, bits) in owners.into_iter().flatten() {
         notification.signal(bits);
+    }
+}
+
+/// What the vitals line (`watch`) adds at `now` (time stamp counter): each line shut `SHUT_LONG_NS` or more since it
+/// last fired with an answer still owed, and who owes it: `; line 9 shut 58.2 s, unanswered by acpid (bound at 0.65
+/// s, never answered), usbd-14 (answered 58.2 s ago)`; then, for each line an answer opened since the last report,
+/// the longest it was shut before that answer and whose it was: `; line 9 longest shut 1.25 ms (usbd-14's answer)`.
+pub fn vitals(out: &mut alloc::string::String, now: u64) {
+    use core::fmt::Write;
+    let seconds = |ticks: u64| {
+        let ms = crate::time::ticks_to_ns(ticks) / 1_000_000;
+        (ms / 1000, ms % 1000 / 10)
+    };
+    let name = |process: &Weak<Process>| process.upgrade().map_or(alloc::string::String::from("(gone)"), |p| p.name.clone());
+    let mut state = STATE.lock();
+    for line in 0..LINES {
+        let at = &mut state.lines[line];
+        if at.longest != 0 {
+            let hundredths = crate::time::ticks_to_ns(at.longest) / 10_000;
+            let _ = write!(out, "; line {line} longest shut {}.{:02} ms ({}'s answer)", hundredths / 100, hundredths % 100, name(&at.longest_by));
+            at.longest = 0;
+        }
+    }
+    for (line, at) in state.lines.iter().enumerate() {
+        let shut = now.saturating_sub(at.fired);
+        if state.mask >> line & 1 == 0
+            || crate::time::ticks_to_ns(shut) < SHUT_LONG_NS
+            || !at.owners.iter().flatten().any(|binding| binding.pending)
+        {
+            continue;
+        }
+        let (s, cs) = seconds(shut);
+        let _ = write!(out, "; line {line} shut {s}.{cs:02} s, unanswered by");
+        for (i, binding) in at.owners.iter().flatten().filter(|binding| binding.pending).enumerate() {
+            let _ = write!(out, "{}", if i == 0 { " " } else { ", " });
+            if binding.answered == 0 {
+                let (s, cs) = seconds(binding.bound.saturating_sub(crate::time::ticks_at_ns(0)));
+                let _ = write!(out, "{} (bound at {s}.{cs:02} s, never answered)", name(&binding.bound_by));
+            } else {
+                let (s, cs) = seconds(now.saturating_sub(binding.answered));
+                let _ = write!(out, "{} (answered {s}.{cs:02} s ago)", name(&binding.answered_by));
+            }
+        }
     }
 }
 
