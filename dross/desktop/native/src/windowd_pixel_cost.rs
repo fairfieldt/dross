@@ -259,40 +259,55 @@ pub fn field<'a>(line: &'a str, key: &str) -> &'a str {
     line.split(' ').find_map(|word| word.strip_prefix(key).and_then(|rest| rest.strip_prefix('='))).unwrap_or("?")
 }
 
-/// A summary of `lines` that fits the kernel's console in its large font, for a camera: medians in ms, scalar then MMX.
+/// A summary of `lines` for a camera on the kernel's console, under 80 columns and 18 lines (its large font): medians
+/// in ms, scalar/MMX. A loop line per target and damage (old32: windowd's loop before these; c32, c16: copies; cv: the
+/// 32-to-16 conversion; f32, f16: fills, in memory), and a frame line per pair of formats (composed>display) and damage.
 pub fn summary(lines: &[String]) -> Vec<String> {
-    let ms = |ns: &str| ns.parse::<u64>().map_or(String::from("-"), |ns| format!("{}.{:03}", ns / 1_000_000, ns / 1000 % 1000));
-    let find = |test: &dyn Fn(&str) -> bool, key: &str| {
+    let ms = |ns: &str| {
+        ns.parse::<u64>().map_or(String::from("-"), |ns| match ns {
+            0..10_000_000 => format!("{}.{:03}", ns / 1_000_000, ns / 1000 % 1000),
+            _ => format!("{}.{}", ns / 1_000_000, ns / 100_000 % 10),
+        })
+    };
+    let median = |test: &dyn Fn(&str) -> bool, key: &str| {
         lines.iter().find(|line| test(line)).map_or(String::from("-"), |line| ms(field(line, key)))
     };
-    let mut out = vec![String::from("pixel-cost summary, median ms, scalar / mmx")];
-    for target in ["vram", "memory"] {
-        for shape in ["full", "line"] {
-            for name in ["old32", "copy32", "copy16", "convert", "fill32", "fill16"] {
-                let of = |engine: &'static str| {
-                    move |line: &str| {
-                        field(line, "kind") == "loop" && field(line, "target") == target && field(line, "shape") == shape
-                            && field(line, "loop") == name && field(line, "engine") == engine
-                    }
+    // "scalar/mmx", or the scalar alone where there is no MMX.
+    let both = |test: &dyn Fn(&str, &str) -> bool, key: &str| {
+        let (scalar, mmx) = (median(&|line| test(line, "scalar"), key), median(&|line| test(line, "mmx"), key));
+        if mmx == "-" { scalar } else { format!("{scalar}/{mmx}") }
+    };
+    let mut out = vec![String::from("pixel-cost, median ms, scalar/mmx")];
+    let copies: &[(&str, &str)] = &[("old32", "old32"), ("copy32", "c32"), ("copy16", "c16"), ("convert", "cv")];
+    let fills: &[(&str, &str)] = &[("fill32", "f32"), ("fill16", "f16")];
+    for (target, shape) in [("vram", "full"), ("vram", "line"), ("vram", "cell"), ("memory", "full"), ("memory", "line")] {
+        for names in [copies, fills] {
+            let mut text = format!("{:3} {shape}", &target[..3]);
+            for &(name, short) in names {
+                let of = |line: &str, engine: &str| {
+                    field(line, "kind") == "loop" && field(line, "target") == target && field(line, "shape") == shape
+                        && field(line, "loop") == name && field(line, "engine") == engine
                 };
-                let (scalar, mmx) = (find(&of("scalar"), "median_ns"), find(&of("mmx"), "median_ns"));
-                if scalar != "-" || mmx != "-" {
-                    out.push(format!("{target:6} {shape:4} {name:7} {scalar:>9} {mmx:>9}"));
+                let value = both(&of, "median_ns");
+                if value != "-" {
+                    text += &format!(" {short} {value}");
                 }
+            }
+            if text.len() > 8 {
+                out.push(text);
             }
         }
     }
     for (bits, display) in [("32", "32"), ("32", "16"), ("16", "16")] {
-        for shape in ["cell", "window", "screen"] {
-            let of = |engine: &'static str| {
-                move |line: &str| {
-                    field(line, "kind") == "frame" && field(line, "bits") == bits && field(line, "display") == display
-                        && field(line, "shape") == shape && field(line, "engine") == engine
-                }
+        let mut text = format!("frame {bits}>{display}");
+        for (shape, short) in [("cell", "cell"), ("window", "win"), ("screen", "scr")] {
+            let of = |line: &str, engine: &str| {
+                field(line, "kind") == "frame" && field(line, "target") == "vram" && field(line, "bits") == bits
+                    && field(line, "display") == display && field(line, "shape") == shape && field(line, "engine") == engine
             };
-            let (scalar, mmx) = (find(&of("scalar"), "total_ns"), find(&of("mmx"), "total_ns"));
-            out.push(format!("frame{bits}>{display} {shape:6} {scalar:>9} {mmx:>9}"));
+            text += &format!(" {short} {}", both(&of, "total_ns"));
         }
+        out.push(text);
     }
     out
 }
@@ -318,7 +333,10 @@ fn every_loop_and_frame_says_its_cost() {
     let held = |bits| lines.iter().find(|line| field(line, "bits") == bits).map(|line| field(line, "held_bytes"));
     assert_eq!(held("32"), Some("4644864"));
     assert_eq!(held("16"), Some("2322432"));
+    // The summary reads the video memory's frames: these are the memory's, said to be the video memory's.
+    let lines: Vec<String> = lines.iter().map(|line| line.replace("target=memory", "target=vram")).collect();
     let summary = summary(&lines);
-    assert!(summary.iter().all(|line| line.len() < 80), "{summary:#?}");
-    assert!(summary.iter().any(|line| line.starts_with("frame16>16 cell")));
+    assert!(summary.len() <= 16 && summary.iter().all(|line| line.len() < 80), "{summary:#?}");
+    assert!(summary.iter().any(|line| line.starts_with("frame 16>16 cell")), "{summary:#?}");
+    assert!(!summary.iter().any(|line| line.contains(" -")), "{summary:#?}");
 }
