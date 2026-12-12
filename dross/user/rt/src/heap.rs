@@ -10,13 +10,19 @@ use core::{
 use dross_abi::vm;
 use linked_list_allocator::Heap;
 
-/// An arena is pinned memory from the moment it is added, however little of it the program then uses, and every
-/// program starts with one. A 32-bit machine has at most 512 MiB for all its programs (the kernel's direct map), so its
-/// arenas are an eighth the size.
+/// An arena is pinned memory from the moment it is added, however little of it the program then uses. A 32-bit
+/// machine has at most 512 MiB for all its programs (the kernel's direct map), and the first such machine 112 MB, so its
+/// arenas are an eighth the size, and its programs start with a small one: most of them never need more, and a program
+/// that does adds arenas as large as its heap already is, up to `ARENA`.
 #[cfg(target_pointer_width = "64")]
-pub const ARENA: usize = 16 << 20;
+const ARENA: usize = 16 << 20;
 #[cfg(target_pointer_width = "32")]
-pub const ARENA: usize = 2 << 20;
+const ARENA: usize = 2 << 20;
+/// The arena every program holds from its start, whatever it then uses.
+#[cfg(target_pointer_width = "64")]
+pub const FIRST_ARENA: usize = ARENA;
+#[cfg(target_pointer_width = "32")]
+pub const FIRST_ARENA: usize = 256 << 10;
 const MAX_ARENAS: usize = 64;
 const LARGE: usize = 1 << 20;
 const PAGE: usize = 4096;
@@ -24,6 +30,8 @@ const PAGE: usize = 4096;
 struct Arenas {
     heaps: [Heap; MAX_ARENAS],
     count: usize,
+    /// What all of them hold.
+    bytes: usize,
 }
 
 impl Arenas {
@@ -36,6 +44,7 @@ impl Arenas {
         // SAFETY: a fresh private mapping, used for nothing else.
         unsafe { self.heaps[self.count].init(at, size) };
         self.count += 1;
+        self.bytes += size;
         true
     }
 }
@@ -91,14 +100,14 @@ fn map(size: usize) -> Option<*mut u8> {
 impl ProgramHeap {
     pub const fn new() -> Self {
         Self {
-            arenas: Lock::new(Arenas { heaps: [const { Heap::empty() }; MAX_ARENAS], count: 0 }),
+            arenas: Lock::new(Arenas { heaps: [const { Heap::empty() }; MAX_ARENAS], count: 0, bytes: 0 }),
             large_bytes: AtomicUsize::new(0),
             free: [const { Lock::new(FreeList { head: ptr::null_mut(), count: 0 }) }; CLASSES.len()],
         }
     }
 
     pub fn add_first_arena(&self) -> bool {
-        self.arenas.with(|a| a.add(ARENA))
+        self.arenas.with(|a| a.add(FIRST_ARENA))
     }
 
     /// Bytes currently allocated.
@@ -123,8 +132,8 @@ impl ProgramHeap {
                     return block.as_ptr();
                 }
             }
-            // Only an over-aligned block can need more than one arena's bytes.
-            if !a.add(ARENA.max(page_rounded(layout.size() + layout.align()))) {
+            // The heap doubles until its arenas are full size. Only an over-aligned block can need more than that.
+            if !a.add(a.bytes.clamp(FIRST_ARENA, ARENA).max(page_rounded(layout.size() + layout.align()))) {
                 return ptr::null_mut();
             }
             a.heaps[count].allocate_first_fit(layout).map_or(ptr::null_mut(), NonNull::as_ptr)

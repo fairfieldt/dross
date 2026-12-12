@@ -74,9 +74,11 @@ ACCEL=tcg ./i586/test-native.py HOST DIR      # QEMU's own Pentium
 of fsd. `services` adds powerd, the resource service and the settings service. `text` and `ui` render the text
 corpus and the toolkit's scenes on the x87 and compare them with the host's goldens.
 
-Memory a native program takes is pinned, and this machine has 112 MB for everything: a 32-bit program's heap grows
-2 MiB at a time (`user/rt/src/heap.rs`), and fsd keeps smaller caches (`user/fsd/README.md`). `memory-check`
-(`user/service-check`) logs the free memory at a point of a boot and fails below a floor; the cases above run it.
+Memory a native program takes is pinned, and this machine has 112 MB for everything: a 32-bit program's heap starts
+at 256 KiB and doubles, 2 MiB at a time at most (`user/rt/src/heap.rs`), and fsd keeps smaller caches
+(`user/fsd/README.md`). `memory-check` (`user/service-check`) logs the free memory at a point of a boot and what
+each running program maps, and fails below a floor; the cases above run it. The smallest program holds 1.3 MiB: the
+kernel's 1 MiB main stack, its first arena and its image.
 
 ## What the kernel requires
 

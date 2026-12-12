@@ -1,7 +1,7 @@
 use super::*;
 const APP_LIMIT: u64 = 32 << 20;
 /// What every program holds from its start, whatever it then uses.
-const ARENA: u64 = dross_rt::heap::ARENA as u64;
+const ARENA: u64 = dross_rt::heap::FIRST_ARENA as u64;
 fn empty_account(account: Handle) {
     let deadline = sys::after_ms(2000);
     while sys::account_info(account).unwrap()[0] != 0 && sys::clock() < deadline { sys::yield_now(); }
@@ -12,8 +12,8 @@ pub fn probe(boot: &Bootstrap) -> i32 {
     assert_eq!(sys::mem_create(APP_LIMIT, 0), Err(Error::NoMemory));
     assert!(sys::account_create(Handle(0), u64::MAX).is_err());
     // What is left of the budget must be less than a child's first heap arena, whatever this program's own start
-    // took: a 32-bit program's arena is small enough that two programs fit in APP_LIMIT. (Charges are in bytes, memory
-    // in pages.)
+    // took: a 32-bit program's first arena is small enough that two programs fit in APP_LIMIT. (Charges are in bytes,
+    // memory in pages.)
     let left = APP_LIMIT - sys::account_info(Handle(0)).unwrap()[0];
     let held = (left >= ARENA).then(|| sys::mem_create(((left - ARENA) & !4095) + 4096, 0).unwrap());
     let image = boot.handle("module/selftest").unwrap();
