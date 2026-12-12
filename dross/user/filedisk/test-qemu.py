@@ -23,6 +23,9 @@ as it will the VAIO's disk; after the run the image file is the disk as the gues
             checks and mounts it read only. The disk must be the disk that went in, byte for byte.
   refuse    the same disk with hiberfil.sys saying Windows is hibernated: filedisk logs why it won't serve and what to
             do from Windows.
+  copy      `%copy` of \\WINDOWS\\system32\\drivers\\FIRMWARE.DAT (171,392 bytes of a pattern, the size of the VAIO
+            camera's microcode, which isn't a whole number of 4 KiB), asked for on `copy` by mb86393d's `%stage=0`,
+            which says the size and SHA-256 it got; read-only, so the disk must be the disk that went in.
 
 Logs and disks land in target/filedisk/qemu/, named for the case, KVM or TCG and the time.
 """
@@ -54,7 +57,9 @@ DATA_MIB = 12
 FILLER = 64 << 10
 # Programs by package, and the features their programs need.
 PACKAGES = {'atad': 'atad', 'filedisk': 'filedisk', 'fsd': 'fsd', 'filetest': 'filetest', 'initctl-fixture': 'service-check',
-            'memory-check': 'service-check'}
+            'memory-check': 'service-check', 'mb86393d': 'mb86393'}
+# The `copy` case's file: a driver's firmware where XP keeps drivers, as big as the VAIO camera's microcode.
+COPY_PATH, COPY_BYTES = '/WINDOWS/system32/drivers/FIRMWARE.DAT', 171392
 FEATURES = ['filedisk/native']
 
 COMMON = '''ioport ata-command 0x1f0 8
@@ -126,10 +131,21 @@ sleep 3000
 reboot
 ''', [r'filedisk: not serving /dross/data\.img: partition 1: Windows is hibernated \(hiberfil\.sys holds a saved session\)\. '
       r'Start Windows \(it resumes\), then shut it down from the Start menu', 'init: all checks passed']),
+    # The SHA-256 is the disk's (vaio.json), put in by main().
+    'copy': (COMMON + f'''channel microcode
+service filedisk @disk=block @file=disk %file=/dross/data.img %partition=1 @microcode=copy %copy={COPY_PATH}
+native-check mb86393d 0 @microcode=microcode %stage=0
+reboot
+''', [r'filedisk: copying /WINDOWS/system32/drivers/FIRMWARE\.DAT on request: partition 1 \(NTFS 3\.1, 4096-byte clusters, MFT '
+      r'record [0-9]+\): 171392 bytes in [0-9]+ pieces',
+      r'mb86393: stage 0: filedisk copied 171392 bytes, SHA-256 {copy_sha256}: not the microcode this driver knows',
+      'init: all checks passed']),
 }
 # Lines each case's log must have at least so many of, wherever they fall.
 COUNTS = {'serve': {'fsd: check: clean': 6, 'fsd: ext4 ready': 6, 'fsd: stopping: unmounted clean': 6,
-                    'filetest: 0 failed': 6}}
+                    'filetest: 0 failed': 6},
+          # filedisk says so once the answer is sent, which may be after its client has read it.
+          'copy': {'filedisk: copied /WINDOWS/system32/drivers/FIRMWARE.DAT (171392 bytes, status 0)': 1}}
 # A program that ended with an error, other than a kill the test asked for, is a failure too.
 FAILURES = re.compile(r'panic|FAIL|MISMATCH|STALE|PROBLEMS|not serving|stray answer|exited with (?!(0|Ok\(0\)|-9)\s*$)')
 EXPECTED_FAILURES = {'refuse': re.compile('not serving')}
@@ -163,7 +179,7 @@ def make_disk(directory):
     # A hiberfil.sys as XP leaves it after a clean start: its first page zeros.
     v.create('/hiberfil.sys')
     v.write('/hiberfil.sys', 0, bytes(8192))
-    for folder, short in [('/WINDOWS', None), ('/WINDOWS/system32', None), ('/WINDOWS/Temp', None),
+    for folder, short in [('/WINDOWS', None), ('/WINDOWS/system32', None), ('/WINDOWS/system32/drivers', None), ('/WINDOWS/Temp', None),
                           ('/Documents and Settings', 'DOCUME~1'), ('/Documents and Settings/Owner', None),
                           ('/Documents and Settings/Owner/My Documents', 'MYDOCU~1'), ('/dross', 'DROSS')]:
         v.create(folder, directory=True, short=short)
@@ -172,6 +188,9 @@ def make_disk(directory):
                        ('/dross/kernel', 300 << 10), ('/dross/bundle', 400 << 10), ('/dross/grub.cfg', 700)]:
         v.create(path)
         v.write(path, 0, mf.pattern('WINXPF', size))
+    firmware = mf.pattern('FIRMWR', COPY_BYTES)
+    v.create(COPY_PATH)
+    v.write(COPY_PATH, 0, firmware)
     # The free space cut into holes: 64 KiB fillers until the volume is full, then all but every k-th in disk order
     # deleted, k the smallest that leaves room for data.img (and some for the MFT to grow): the most pieces.
     fillers = []
@@ -217,7 +236,8 @@ def make_disk(directory):
     (directory / 'vaio.disk').write_bytes(disk)
     (directory / 'vaio.json').write_text(json.dumps({
         'sectors': total, 'sha256': hashlib.sha256(disk).hexdigest(), 'data': ranges,
-        'hiberfil': P1_START * SECTOR + hiber * 4096, 'fillers': len(fillers), 'kept': len(fillers) - len(gone)}))
+        'hiberfil': P1_START * SECTOR + hiber * 4096, 'fillers': len(fillers), 'kept': len(fillers) - len(gone),
+        'copy_sha256': hashlib.sha256(firmware).hexdigest()}))
     for scratch in (c, d):
         scratch.unlink()
     print(f'vaio.disk: {total} sectors; data.img in {len(ranges)} pieces; {len(fillers)} fillers, every {k}th kept')
@@ -337,7 +357,7 @@ def check_disk(case, disk, info, after_path):
     report = f'{sum(n for _, n in changes)} bytes changed in {len(changes)} runs, {sum(n for _, n in outside)} of them outside data.img'
     if outside:
         problems.append(f'bytes outside data.img changed: {outside[:8]}')
-    if case == 'readonly' and changes:
+    if case in ('readonly', 'copy') and changes:
         problems.append(f'a read-only run changed the disk: {changes[:8]}')
     if case == 'serve':
         extracted = OUT / f'{after_path.stem}.data.img'
@@ -381,6 +401,7 @@ def main():
     failed = []
     for case in cases:
         conf, wanted = CASES[case]
+        wanted = [line.replace('{copy_sha256}', info['copy_sha256']) for line in wanted]
         bundle(case, conf, modules)
         name = f'{case}-{accel}-{stamp}'
         log = OUT / f'{name}.log'
