@@ -94,6 +94,9 @@ that revision. Local changes are recorded in `patches/`:
   overflowed: `lazy-fill` failed with EIO at 8 MiB and at 2 MiB, and passes at both now. The table is written once
   rather than twice. The journaled path stays for when the adapter can't (no queue, a read-only overlay,
   formatting).
+- `0027-port-sizes-the-block-cache.patch` asks the adapter how many blocks a mount's cache keeps
+  (`ext4_port_cache_blocks`) rather than always CONFIG_BLOCK_DEV_CACHE_SIZE, which stays the most: fsd gives a 64th of
+  the machine's memory.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with

@@ -2,13 +2,14 @@
 #![no_main]
 extern crate alloc;
 use dross_rt::{Handle, bootstrap::Bootstrap};
-// Its main thread reached at most 4 KiB of stack on vaio-vm: 128 KiB on 32-bit, where the 1 MiB every
-// process had adds up (dross_rt::main!).
-dross_rt::main!(main, stack = 128 << 10);
+// The deepest any of its stacks went on the VAIO was 11.2 KiB, a worker's (the memory census, 2026-12-12): its
+// main thread 64 KiB on 32-bit, where the 1 MiB every process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 64 << 10);
 fn main(boot: Handle) -> i32 {
-    // Its threads (the workers serving Linux programs' calls, their timers and watchers) reached at most 12 KiB of
-    // stack on vaio-vm: 128 KiB each on 32-bit, where the 256 KiB they had adds up.
-    dross_rt::thread::state_stack(128 << 10);
+    // Its threads (the workers serving Linux programs' calls, their timers and watchers: 25 on the VAIO with an SSH
+    // session) reached at most 11.2 KiB of stack there (the memory census, 2026-12-12): 64 KiB each on 32-bit, where
+    // the 256 KiB they had adds up.
+    dross_rt::thread::state_stack(64 << 10);
     if let Some(source) = option_env!("DROSS_BUILD_SHA") {
         dross_rt::println!("build {}", source);
     }

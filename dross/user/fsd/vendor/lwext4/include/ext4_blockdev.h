@@ -173,6 +173,8 @@ uint64_t ext4_port_block_settled(uint64_t block);
  * journal, and durable before anything written after. EOK, an error, or -1 when the port can't: they then go through
  * the journal. */
 int ext4_port_zero_blocks(struct ext4_blockdev *bdev, uint64_t block, uint32_t count);
+/* How many blocks of `block_size` bytes a mount's cache keeps: from 1 to CONFIG_BLOCK_DEV_CACHE_SIZE. */
+uint32_t ext4_port_cache_blocks(uint32_t block_size);
 
 int ext4_block_init(struct ext4_blockdev *bdev);
 
