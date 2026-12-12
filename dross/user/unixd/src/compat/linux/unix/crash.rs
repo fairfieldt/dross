@@ -74,9 +74,16 @@ impl Code {
     }
 }
 
+/// The size of a word on the program's stack.
+const WORD: u64 = crate::compat::elf::CLASS.word() as u64;
 fn words(p: &Process, at: u64, len: u64) -> Option<Vec<u64>> {
     let bytes = read_user(p, at, len).ok()?;
-    Some(bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
+    Some(
+        bytes
+            .chunks_exact(WORD as usize)
+            .map(|c| c.iter().rev().fold(0, |word, &byte| word << 8 | byte as u64))
+            .collect(),
+    )
 }
 
 /// The frame pointer, the link register (0 where return addresses are only on the stack) and every register by name.
@@ -106,6 +113,12 @@ fn registers(f: &Frame) -> (u64, u64, Vec<(&'static str, u64)>) {
             ("rdi", f.rdi), ("rbp", f.rbp), ("rsp", f.rsp), ("r8", f.r8), ("r9", f.r9), ("r10", f.r10),
             ("r11", f.r11), ("r12", f.r12), ("r13", f.r13), ("r14", f.r14), ("r15", f.r15), ("rflags", f.rflags)];
         (f.rbp, 0, all)
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        let all = alloc::vec![("eax", f.eax), ("ebx", f.ebx), ("ecx", f.ecx), ("edx", f.edx), ("esi", f.esi),
+            ("edi", f.edi), ("ebp", f.ebp), ("esp", f.esp), ("eflags", f.eflags), ("gs", f.gs)];
+        (f.ebp, 0, all)
     }
 }
 
@@ -142,10 +155,10 @@ pub fn report(p: &Process, me: &Thread, f: &Frame, sig: u32, fault: Option<(u64,
     }
     for _ in 0..FRAMES {
         let record = if cfg!(target_arch = "riscv64") { fp.wrapping_sub(16) } else { fp };
-        if record < 4096 || record % 8 != 0 {
+        if record < 4096 || record % WORD != 0 {
             break;
         }
-        let Some([previous, ret]) = words(p, record, 16).and_then(|w| <[u64; 2]>::try_from(w).ok()) else { break };
+        let Some([previous, ret]) = words(p, record, 2 * WORD).and_then(|w| <[u64; 2]>::try_from(w).ok()) else { break };
         if ret == 0 {
             break;
         }
@@ -158,7 +171,7 @@ pub fn report(p: &Process, me: &Thread, f: &Frame, sig: u32, fault: Option<(u64,
     crate::println!("crash:   frames:{line}");
     // Code addresses among the words above the stack pointer: return addresses in code built without frame pointers.
     line.clear();
-    let sp = f.sp() & !7;
+    let sp = f.sp() & !(WORD - 1);
     let mut found = 0;
     // To the end of the next page, or of this one if the next isn't there (the top of the stack).
     let here = 4096 - (sp & 4095);

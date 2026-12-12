@@ -371,7 +371,7 @@ impl File {
         }
         let m = Memory::anonymous(len, false, false).map_err(|_| ENOMEM)?;
         let put = |d: &[u8]| {
-            let from = d.len().min(off as usize);
+            let from = usize::try_from(off).map_or(d.len(), |off| off.min(d.len()));
             m.write(0, &d[from..d.len().min(from.saturating_add(len as usize))])
                 .map_err(|_| EINVAL)
         };
@@ -514,7 +514,7 @@ impl File {
             Kind::Log(_) => Err(EBADF),
             Kind::Data(d) => {
                 let mut pos = self.pos.lock();
-                let from = at.unwrap_or(*pos) as usize;
+                let from = usize::try_from(at.unwrap_or(*pos)).unwrap_or(usize::MAX);
                 let n = buf_len.min(d.len().saturating_sub(from));
                 let v = d[from.min(d.len())..from.min(d.len()) + n].to_vec();
                 if at.is_none() {
@@ -1163,8 +1163,7 @@ fn getdents(p: &Process, f: &File, ptr: u64, len: u64) -> R {
     }
     let mut pos = f.pos.lock();
     let mut out = Vec::new();
-    while (*pos as usize) < names.len() {
-        let (name, dir) = &names[*pos as usize];
+    while let Some((name, dir)) = usize::try_from(*pos).ok().and_then(|at| names.get(at)) {
         let reclen = abi::dirent64_size(name.len());
         if out.len() + reclen > len as usize {
             break;
@@ -1178,7 +1177,7 @@ fn getdents(p: &Process, f: &File, ptr: u64, len: u64) -> R {
         out.extend_from_slice(&e);
         *pos += 1;
     }
-    if out.is_empty() && (*pos as usize) < names.len() {
+    if out.is_empty() && usize::try_from(*pos).is_ok_and(|at| at < names.len()) {
         return Err(EINVAL);
     }
     write_user(p, ptr, &out)?;

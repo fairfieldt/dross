@@ -1,5 +1,5 @@
 #!/bin/sh
-# The host tests that run anywhere (README.md, driver/README.md): dross's allocator and ACPI tests, the driver
+# The host tests that run anywhere (README.md, driver/README.md): dross's allocator, ACPI and unixd tests, the driver
 # workspace's tests, and the kernel and pcid safety checks that compile production sources by path (each its own
 # workspace, found by directory so a new one is covered; they rot silently unless something builds them).
 # webb3's [checks] run names this; .webb3/setup.sh provides the toolchains (glslc and clang for driver/).
@@ -22,6 +22,7 @@ in_dir() {
     (cd "$1" && shift && "$@")
 }
 step "dross: acpi-tables, pmm" in_dir dross cargo test --locked -p acpi-tables -p pmm
+step "dross: unixd (its Linux structures against dross/linux/i386-layout.c)" in_dir dross cargo test --locked -p dross-unixd --no-default-features
 step "dross: every block server keeps the restart handshake" python3 -B dross/user/rt/tools/test_block_servers.py
 step "driver workspace" in_dir driver cargo test --locked
 for tool in dross/kernel/tools/*/ dross/user/pcid/tools/*/; do

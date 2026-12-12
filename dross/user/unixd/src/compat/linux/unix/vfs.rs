@@ -474,7 +474,7 @@ impl Node {
             return Ok(out);
         }
         let data = self.data.lock();
-        let from = (offset as usize).min(data.len());
+        let from = usize::try_from(offset).map_or(data.len(), |offset| offset.min(data.len()));
         Ok(data[from..from + len.min(data.len() - from)].to_vec())
     }
 }

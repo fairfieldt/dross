@@ -1,6 +1,7 @@
 // A dynamically linked program, started through musl's dynamic linker: checks the auxiliary vector it got, then
 // dlopens libdrosstest.so (with a second thread running) and calls into it. Exits 0 if every check passed.
 #include <dlfcn.h>
+#include <elf.h>
 #include <link.h>
 #include <pthread.h>
 #include <stdio.h>

@@ -5,6 +5,8 @@ pub mod abi;
 pub mod call;
 pub mod exec;
 pub mod fs;
+#[cfg(any(target_arch = "x86", test))]
+pub mod i386;
 pub mod sock;
 pub mod syscall;
 
@@ -104,11 +106,19 @@ pub fn read_user(p: &Process, ptr: u64, len: u64) -> Result<Vec<u8>, Errno> {
     if p.pid() != sched::current_process().pid() {
         return Err(EFAULT);
     }
+    #[cfg(target_arch = "x86")]
+    if let Some(result) = i386::shadow::read(ptr, len) {
+        return result;
+    }
     sched::current_call().read(ptr, len).map_err(call_errno)
 }
 pub fn write_user(p: &Process, ptr: u64, data: &[u8]) -> Result<(), Errno> {
     if p.pid() != sched::current_process().pid() {
         return Err(EFAULT);
+    }
+    #[cfg(target_arch = "x86")]
+    if let Some(result) = i386::shadow::write(ptr, data) {
+        return result;
     }
     sched::current_call().write(ptr, data).map_err(call_errno)
 }
@@ -461,7 +471,7 @@ fn clone(p: &Arc<Process>, f: &Frame, flags: u64, stack: u64, ptid: u64, ctid: u
             .fs_base
             .load(core::sync::atomic::Ordering::Relaxed)
     };
-    if cfg!(target_arch = "x86_64") && fs >= dross_abi::USER_TOP {
+    if cfg!(any(target_arch = "x86_64", target_arch = "x86")) && fs >= dross_abi::USER_TOP {
         return Err(EINVAL);
     }
     let regs = f.child(stack, fs).words();
@@ -513,13 +523,13 @@ pub fn syscall(f: &mut Frame) -> u64 {
     if let Some(count) = SERVED.get(original as usize) {
         count.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
-    let Some((n, a)) = syscall::decode(original, f.syscall_args()) else {
-        return (-ENOSYS) as u64;
-    };
-
-    let r = match unix::dispatch(&p, f, n, a) {
-        Some(r) => r,
-        None => dispatch(&p, f, n, a),
+    let a = f.syscall_args();
+    #[cfg(target_arch = "x86")]
+    let r = i386::syscall(&p, f, original, a);
+    #[cfg(not(target_arch = "x86"))]
+    let r = match syscall::decode(original, a) {
+        Some((n, a)) => shared(&p, f, n, a),
+        None => Err(ENOSYS),
     };
 
     if TRACE {
@@ -536,6 +546,14 @@ pub fn syscall(f: &mut Frame) -> u64 {
     match r {
         Ok(v) => v,
         Err(e) => (-e) as u64,
+    }
+}
+
+/// Executes shared operation `n`, whose arguments are x86-64's.
+fn shared(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
+    match unix::dispatch(p, f, n, a) {
+        Some(r) => r,
+        None => dispatch(p, f, n, a),
     }
 }
 

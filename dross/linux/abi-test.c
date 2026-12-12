@@ -1,4 +1,4 @@
-/* Build and run against each target's own Linux/musl headers. */
+/* Build and run against each target's own Linux/musl headers: the 64-bit ABIs' and i386's. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -86,7 +86,10 @@ static int files(void){
  struct {struct stat st;unsigned char guard[16];} box;memset(&box,0xa5,sizeof box);
  CHECK("fstat size fields boundary",fstat(fd,&box.st)==0 && filled(box.guard,16,0xa5) && box.st.st_size==5 && (box.st.st_mode&0777)==0640 && box.st.st_nlink==1 && box.st.st_blksize==4096 && box.st.st_uid==getuid());
  memset(&box,0xa5,sizeof box);
-#ifdef SYS_newfstatat
+#ifdef __i386__
+ /* The kernel's stat64 isn't musl's stat here: i386-test.c checks the raw call. */
+ long stat_result=fstatat(AT_FDCWD,path,&box.st,0);
+#elif defined(SYS_newfstatat)
  long stat_result=syscall(SYS_newfstatat,AT_FDCWD,path,&box.st,0);
 #elif defined(SYS_fstatat64)
  long stat_result=syscall(SYS_fstatat64,AT_FDCWD,path,&box.st,0);

@@ -721,6 +721,20 @@ fn fault_signal(cause: u64, paged: bool) -> u32 {
             _ => 11,
         }
     }
+    // The exception's vector, as Linux sends them: divide and x87 errors, debug and breakpoint traps, invalid
+    // opcode, a missing segment, stack and alignment faults, then page faults (and general protection, with
+    // everything else) as on x86-64.
+    #[cfg(target_arch = "x86")]
+    {
+        match cause {
+            0 | 16 | 19 => 8,
+            1 | 3 => 5,
+            6 => 4,
+            11 | 12 | 17 => 7,
+            14 if paged => 7,
+            _ => 11,
+        }
+    }
     #[cfg(target_arch = "riscv64")]
     {
         match cause {

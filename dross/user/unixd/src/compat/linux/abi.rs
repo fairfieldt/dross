@@ -8,9 +8,11 @@ pub enum Abi {
     X86_64,
     Riscv64,
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 pub const TARGET: Abi = Abi::Riscv64;
-#[cfg(target_arch = "x86_64")]
+// 32-bit x86 programs get their own ILP32 structures from the conversion at the call boundary (i386), which takes
+// the x86-64 forms from the shared handlers; epoll_event is the same packed one on both.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 pub const TARGET: Abi = Abi::X86_64;
 
 pub const STAT_MAX_BYTES: usize = 144;

@@ -19,16 +19,6 @@ const PIE_BASE: u64 = crate::cpu::PIE_BASE;
 /// Where the interpreter (musl's dynamic linker) goes.
 const INTERP_BASE: u64 = crate::cpu::INTERP_BASE;
 
-fn u16_at(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
-}
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
-}
-
 pub fn spawn_served(
     image: &Memory,
     argv: &[u8],
@@ -65,23 +55,18 @@ struct Image {
 fn map_image(p: &Process, image: &Memory, pie_base: u64) -> Result<Image, Error> {
     let mut hdr = [0u8; 64];
     image.read(0, &mut hdr).map_err(|_| Error::BadElf)?;
-    let kind = u16_at(&hdr, 16);
-    if &hdr[..4] != b"\x7fELF"
-        || hdr[4] != 2
-        || hdr[5] != 1
-        || !(kind == 2 || kind == 3)
-        || u16_at(&hdr, 18) != crate::cpu::ELF_MACHINE
-        || !crate::cpu::elf_flags_supported(u32_at(&hdr, 48))
-    {
-        return Err(Error::BadElf);
-    }
-    let base = if kind == 3 { pie_base } else { 0 };
-    let (phoff, phentsize, phnum) = (
-        u64_at(&hdr, 32),
-        u16_at(&hdr, 54) as u64,
-        u16_at(&hdr, 56) as u64,
-    );
-    if phentsize < 56 || phnum > 64 {
+    let class = crate::compat::elf::CLASS;
+    let header = class
+        .header(&hdr)
+        .filter(|header| {
+            (header.kind == 2 || header.kind == 3)
+                && header.machine == crate::cpu::ELF_MACHINE
+                && crate::cpu::elf_flags_supported(header.flags)
+        })
+        .ok_or(Error::BadElf)?;
+    let base = if header.kind == 3 { pie_base } else { 0 };
+    let (phoff, phentsize, phnum) = (header.segments, header.segment_bytes, header.segment_count);
+    if phentsize < class.segment_bytes() as u64 || phnum > 64 {
         return Err(Error::BadElf);
     }
     let mut phdr_addr = 0;
@@ -89,16 +74,11 @@ fn map_image(p: &Process, image: &Memory, pie_base: u64) -> Result<Image, Error>
     let mut interp = None;
     for i in 0..phnum {
         let mut ph = [0u8; 56];
+        let ph = &mut ph[..class.segment_bytes()];
         let phaddr = phoff.checked_add(i * phentsize).ok_or(Error::BadElf)?;
-        image.read(phaddr, &mut ph).map_err(|_| Error::BadElf)?;
-        let ty = u32_at(&ph, 0);
-        let (flags, offset, vaddr, filesz, memsz) = (
-            u32_at(&ph, 4),
-            u64_at(&ph, 8),
-            u64_at(&ph, 16),
-            u64_at(&ph, 32),
-            u64_at(&ph, 40),
-        );
+        image.read(phaddr, ph).map_err(|_| Error::BadElf)?;
+        let crate::compat::elf::Segment { kind: ty, flags, offset, address: vaddr, file_bytes: filesz, memory_bytes: memsz } =
+            class.segment(ph);
         if ty == 3 {
             if filesz > 4096 {
                 return Err(Error::BadElf);
@@ -158,7 +138,7 @@ fn map_image(p: &Process, image: &Memory, pie_base: u64) -> Result<Image, Error>
             .ok_or(Error::BadElf)?;
     }
     let entry = base
-        .checked_add(u64_at(&hdr, 24))
+        .checked_add(header.entry)
         .filter(|entry| *entry < USER_TOP && *entry >= 4096)
         .ok_or(Error::BadElf)?;
     Ok(Image {
@@ -300,21 +280,16 @@ pub(super) fn load(
     }
     words.push(0);
     words.push(0);
-    let sp = (strings_at - words.len() as u64 * 8) & !15;
+    let words = crate::compat::elf::CLASS.words(&words);
+    let sp = (strings_at - words.len() as u64) & !15;
     let total = STACK_TOP - sp;
     let mut img = alloc::vec![0u8; total as usize];
-    for (i, w) in words.iter().enumerate() {
-        img[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
-    }
+    img[..words.len()].copy_from_slice(&words);
     let so = (strings_at - sp) as usize;
     img[so..so + strings.len()].copy_from_slice(&strings);
     stack.write(STACK_SIZE - total, &img)?;
-    let mut auxiliary = Vec::with_capacity((aux.len() + 1) * 16);
-    for (key, value) in aux.into_iter().chain(core::iter::once((0, 0))) {
-        auxiliary.extend_from_slice(&key.to_le_bytes());
-        auxiliary.extend_from_slice(&value.to_le_bytes());
-    }
-    *super::unix::state(&p).auxv.lock() = auxiliary;
+    let pairs: Vec<u64> = aux.into_iter().chain(core::iter::once((0, 0))).flat_map(|(key, value)| [key, value]).collect();
+    *super::unix::state(&p).auxv.lock() = crate::compat::elf::CLASS.words(&pairs);
 
     Ok((p, entry, sp))
 }
