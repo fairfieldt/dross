@@ -113,6 +113,28 @@ fn kib(bytes: u64) -> u64 {
     bytes >> 10
 }
 
+/// How much of a thread's user stack it has used: the bytes from its top down to the lowest that isn't zero. Its
+/// stack started zeroed, so that is the deepest it went, unless what it wrote there was zeroes. None if the stack's
+/// memory can't be read as RAM.
+fn user_stack_depth(p: &crate::process::Process, bounds: crate::arch::StackBounds) -> Option<u64> {
+    let (memory, offset, _, follow, _) = p.aspace.lookup_mapping(bounds.limit)?;
+    let len = bounds.top.checked_sub(bounds.limit)?;
+    if follow < len || !memory.is_ram() || memory.has_pager() {
+        return None;
+    }
+    let mut chunk = [0u8; 256];
+    let mut at = 0;
+    while at < len {
+        let n = (len - at).min(chunk.len() as u64) as usize;
+        memory.read(offset + at, &mut chunk[..n]).ok()?;
+        if let Some(i) = chunk[..n].iter().position(|&b| b != 0) {
+            return Some(len - at - i as u64);
+        }
+        at += n as u64;
+    }
+    Some(0)
+}
+
 /// Logs the census. Takes each process's mappings' lock in turn, never two at once.
 pub fn log() {
     let total = crate::mem::total_bytes();
@@ -174,6 +196,17 @@ pub fn log() {
                 }
             }
         }
+        // Each thread's user stack: all of them, and the one that went deepest, with its size.
+        let (mut user_stacks, mut user_count, mut user_deepest) = (0u64, 0u32, (0u64, 0u64));
+        for thread in p.threads_snapshot().unwrap_or_default() {
+            let Ok(bounds) = thread.stack_bounds() else { continue };
+            user_stacks += bounds.top - bounds.limit;
+            user_count += 1;
+            if let Some(depth) = user_stack_depth(p, bounds)
+                && depth >= user_deepest.0 {
+                user_deepest = (depth, bounds.top - bounds.limit);
+            }
+        }
         let table_bytes = p.aspace.table_frames() as u64 * PAGE;
         let thread_bytes = u64::from(p.live_threads()) * stack_bytes;
         private += tally.private;
@@ -211,6 +244,16 @@ pub fn log() {
         }
         if tally.device != 0 {
             let _ = write!(line, "; device {} KiB", kib(tally.device));
+        }
+        if user_count != 0 {
+            let _ = write!(
+                line,
+                "; user stacks {} KiB ({}), the deepest {} bytes of {} KiB",
+                kib(user_stacks),
+                user_count,
+                user_deepest.0,
+                kib(user_deepest.1),
+            );
         }
         crate::println!("{line}");
     }
