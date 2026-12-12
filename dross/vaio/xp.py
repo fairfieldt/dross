@@ -16,6 +16,8 @@ from this machine, fetched there by a small VBScript; the server listens only wh
   xp.py install KERNEL BUNDLE G2LDR G2LDR_MBR
   xp.py uninstall
   xp.py run COMMAND...        (one cmd.exe command line, for looking around)
+  xp.py fetch REMOTE LOCAL    (a file from the VAIO, byte for byte)
+  xp.py acpi DIRECTORY        (the machine's ACPI tables as XP keeps them, from its registry)
 """
 import argparse
 import http.server
@@ -371,6 +373,33 @@ def uninstall(xp):
     print(boot_ini(xp))
 
 
+def acpi(xp, directory):
+    """XP keeps the firmware's DSDT, FADT (FACP) and RSDT under HKLM\\HARDWARE\\ACPI, each as one binary value. Exports
+    that key and writes each table to DIRECTORY/NAME.aml, with the export itself beside them."""
+    directory.mkdir(parents=True, exist_ok=True)
+    xp.check(f'(if not exist {DIR} mkdir {DIR})')
+    xp.check(f'reg export HKLM\\HARDWARE\\ACPI {DIR}\\acpi.reg /y', 120)
+    exported = get(xp, DIR + '\\acpi.reg')
+    xp.check(f'del {DIR}\\acpi.reg')
+    (directory / 'acpi.reg').write_bytes(exported)
+    for name, table in tables(exported.decode('utf-16')):
+        (directory / f'{name}.aml').write_bytes(table)
+        print(f'xp.py: {directory / name}.aml: {len(table)} bytes, signature {table[:4]!r}')
+
+
+def tables(export):
+    """(name, bytes) for each binary value in a `reg export` of HKLM\\HARDWARE\\ACPI: the key's first level under
+    ACPI is the table's signature."""
+    key = None
+    value = None
+    for line in export.replace('\\\r\n  ', '').replace('\\\n  ', '').splitlines():
+        if line.startswith('['):
+            key = line.strip('[]').split('\\')
+        elif '=hex:' in line and key and len(key) > 3:
+            value = bytes(int(byte, 16) for byte in line.split('=hex:', 1)[1].split(',') if byte.strip())
+            yield key[3], value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--host', default=HOST)
@@ -383,6 +412,11 @@ def main():
     commands.add_parser('uninstall')
     r = commands.add_parser('run')
     r.add_argument('words', nargs='+')
+    f = commands.add_parser('fetch')
+    f.add_argument('remote')
+    f.add_argument('local', type=Path)
+    a = commands.add_parser('acpi')
+    a.add_argument('directory', type=Path)
     args = parser.parse_args()
     xp = connect(args.host)
     try:
@@ -395,6 +429,11 @@ def main():
             install(xp, args.kernel, args.bundle, args.g2ldr, args.g2ldr_mbr, args.end_halt)
         elif args.command == 'uninstall':
             uninstall(xp)
+        elif args.command == 'fetch':
+            args.local.write_bytes(get(xp, args.remote))
+            print(f'xp.py: {args.local}: {args.local.stat().st_size} bytes')
+        elif args.command == 'acpi':
+            acpi(xp, args.directory)
         elif args.command == 'run':
             output, status = xp.run(' '.join(args.words), 600)
             print(output)
