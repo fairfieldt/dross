@@ -54,7 +54,9 @@
 //! self-test (0xaa) is never asked for, nor its port tests or loopback, and neither device is asked what it is beyond
 //! the pointing device's id after the wheel knock: a plain keyboard and a plain mouse are all it takes them for.
 //! A keyboard that answers nothing is still listened to. A second port with nothing on it stays on, and a device
-//! that announces itself there later (plugged in, or back from a reset of its own) is set up then.
+//! that announces itself there later (plugged in, or back from a reset of its own) is set up then. The bytes a start
+//! reads and throws away, which were on their way before a device was told to stop and drop what it held, are counted
+//! in its `ready` line in the log.
 //!
 //! The first record on the seat is the reset that makes the window server let go of what earlier runs held
 //! (`dross_rt::seat`), followed by the keyboard's and pointer's own empty states, before the controller is touched.
