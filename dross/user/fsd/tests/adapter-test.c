@@ -29,6 +29,9 @@ void fsd_integrity(const char *file,unsigned line){fprintf(stderr,"metadata chec
 void *fsd_queue_memory(size_t bytes) {return calloc(1,bytes);}
 /* fsd's is from the machine's memory; QUEUE_BYTES gives a small machine's (2 MiB on the 112 MB VAIO). */
 size_t fsd_queue_bytes(void) {const char *s=getenv("QUEUE_BYTES");return s?strtoul(s,0,0):32u<<20;}
+/* CACHE_BYTES gives a small machine's metadata cache (fsd_cache_bytes: 1.75 MiB on the 112 MB VAIO); otherwise all of
+ * CONFIG_BLOCK_DEV_CACHE_SIZE. */
+size_t fsd_cache_bytes(void) {const char *s=getenv("CACHE_BYTES");return s?strtoul(s,0,0):(size_t)-1;}
 uint64_t fsd_now_ns(void) {return 1793750000000000000ULL;}
 extern void ext4_dmask_set(uint32_t);
 extern int oscar_error(void);

@@ -263,16 +263,12 @@ pub fn try_send(
 pub fn receive(channel: BorrowedHandle<'_, Untyped>, deadline: Deadline) -> Result<Message> {
     let mut message = Message::new();
     message
-        .bytes
-        .try_reserve_exact(MSG_BYTES)
-        .map_err(|_| Error::NoMemory)?;
-    message.bytes.resize(MSG_BYTES, 0);
-    message
         .handles
         .try_reserve_exact(MSG_HANDLES)
         .map_err(|_| Error::NoMemory)?;
     let mut raw = [Handle(0); MSG_HANDLES];
-    let (bytes, count) = sys::channel_read(
+    // Room for the message's bytes, before it is taken: sys::FIRST_READ_BYTES, or MSG_BYTES for a longer one.
+    let (bytes, count) = sys::channel_read_sized(
         channel.raw,
         &mut message.bytes,
         &mut raw,

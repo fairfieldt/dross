@@ -832,6 +832,13 @@ fn queue_bytes(memory: u64, small: bool) -> usize {
     let share = (memory / 32).clamp(2 << 20, most);
     1 << (63 - share.leading_zeros())
 }
+/// How much lwext4's cache of metadata blocks keeps (c/adapter.c, ext4_port_cache_blocks): a 64th of the machine's
+/// memory, up to the build's CACHE_BLOCKS (32 MiB, or 4 MiB on 32-bit), which machines from 2 GiB (256 MiB) up keep as
+/// before. The 112 MB VAIO's is 1.75 MiB, 448 blocks: a desktop session with two apps opened and closed used 180.
+#[unsafe(no_mangle)]
+extern "C" fn fsd_cache_bytes() -> usize {
+    usize::try_from(sys::memory_total() / 64).unwrap_or(usize::MAX)
+}
 /// The memory the adapter queues writes in: more than this process's heap should hold, and only writable mounts use it.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fsd_queue_memory(bytes: usize) -> *mut core::ffi::c_void {

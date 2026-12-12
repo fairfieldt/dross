@@ -502,6 +502,12 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
             Ok(m) => break m,
             Err(ReadError::Wait(e)) => return Err(wait_err(e)),
             Err(ReadError::PeerClosed) => return Err(Error::PeerClosed),
+            // Longer than the worker offered room for, but no more than a message holds: it stays for a read with
+            // room for it, so that a worker needn't keep MSG_BYTES for the rare long request (unixd's 25 workers
+            // held 1.6 MiB of them on the 112 MB VAIO).
+            Err(ReadError::TooSmall(_, handles)) if max_bytes < MSG_BYTES && handles <= max_handles => {
+                return Err(Error::BufferTooSmall);
+            }
             // Too large to be a request, and it must not block the ones behind it.
             Err(ReadError::TooSmall(..)) => drop(service.read(MSG_BYTES, MSG_HANDLES, 0)),
         }
