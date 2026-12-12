@@ -122,6 +122,17 @@ pub fn spawn(image: Handle, name: &str, b: Builder, cpu: u64) -> sys::Result<Han
     }
 }
 
+/// As `spawn`, lending the program the shared toolkit `toolkit` (sys::spawn_with_toolkit), which a program linked
+/// against it needs and one linked against none ignores.
+pub fn spawn_with_toolkit(image: Handle, name: &str, b: Builder, cpu: u64, toolkit: Option<Handle>) -> sys::Result<Handle> {
+    let Some(toolkit) = toolkit else { return spawn(image, name, b, cpu) };
+    let ch = b.send()?;
+    match sys::spawn_with_toolkit(image, name, Some(ch), cpu, None, Some(toolkit)) {
+        Ok(process) => Ok(process),
+        Err(error) => { let _ = sys::close(ch); Err(error) }
+    }
+}
+
 pub fn spawn_in(account: Handle, image: Handle, name: &str, b: Builder, cpu: u64) -> sys::Result<Handle> {
     let ch = b.send()?;
     match sys::spawn_in(account, image, name, Some(ch), cpu) {

@@ -210,10 +210,49 @@ def note_object(path, arch, kind, descriptor):
     run([tool('llvm-objcopy'), '-I', 'binary', '-O', OBJCOPY_FORMAT[arch], '--rename-section',
          '.data=.note.dross,alloc,load,readonly,data,contents', '--set-section-alignment', '.note.dross=4',
          '--strip-all', raw, path])
+    data = bytearray(path.read_bytes())
     if arch in OBJECT_FLAGS:
-        data = bytearray(path.read_bytes())
         struct.pack_into('<I', data, 48 if data[4] == 2 else 36, OBJECT_FLAGS[arch])
-        path.write_bytes(data)
+    # objcopy's section from raw bytes is plain data. As a note (SHT_NOTE) that --gc-sections keeps (SHF_GNU_RETAIN),
+    # a program linked without user/user.ld, which names .note.dross, has it too, in a PT_NOTE of the linker's own.
+    wide = data[4] == 2
+    shoff, = struct.unpack_from('<Q' if wide else '<I', data, 40 if wide else 32)
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', data, 58 if wide else 46)
+    strings, = struct.unpack_from('<Q' if wide else '<I', data, shoff + shstrndx * shentsize + (24 if wide else 16))
+    for i in range(shnum):
+        at = shoff + i * shentsize
+        name, = struct.unpack_from('<I', data, at)
+        if data[strings + name:].split(b'\0', 1)[0] == b'.note.dross':
+            struct.pack_into('<I', data, at + 4, 7)
+            flags, = struct.unpack_from('<Q' if wide else '<I', data, at + 8)
+            struct.pack_into('<Q' if wide else '<I', data, at + 8, flags | 0x200000)
+            break
+    else:
+        raise SystemExit(f'{path}: no .note.dross')
+    path.write_bytes(data)
+
+
+def program_notes(path):
+    """The `Dross` notes in path's PT_NOTE segments, as (type, descriptor)."""
+    data = Path(path).read_bytes()
+    wide = data[4] == 2
+    phoff, = struct.unpack_from('<Q' if wide else '<I', data, 32 if wide else 28)
+    phentsize, phnum = struct.unpack_from('<HH', data, 54 if wide else 42)
+    found = []
+    for i in range(phnum):
+        at = phoff + i * phentsize
+        if struct.unpack_from('<I', data, at)[0] != 4:
+            continue
+        offset, filesz = (struct.unpack_from('<QQQQ', data, at + 8)[::3] if wide else
+                          struct.unpack_from('<IIII', data, at + 4)[::3])
+        notes, j = data[offset:offset + filesz], 0
+        while j + 12 <= len(notes):
+            size, length, kind = struct.unpack_from('<III', notes, j)
+            body = j + 12 + (-(-size // 4) * 4)
+            if notes[j + 12:j + 12 + size] == b'Dross\0':
+                found.append((kind, notes[body:body + length]))
+            j = body + (-(-length // 4) * 4)
+    return found
 
 
 def toolkit_script(path):
@@ -419,6 +458,9 @@ def link(arch, release, out, programs):
         for program, record in records.items():
             path = out / program
             lld([*record.without(crates), '-o', path, work / 'needs.o', imports])
+            if (TOOLKIT_NOTE, identity) not in program_notes(path):
+                raise SystemExit(f'{program}: no TOOLKIT note in its PT_NOTE: the kernel would start it without the '
+                                 'toolkit it calls')
             end = max(address + memsz for address, _, memsz in segments(path))
             if end > top:
                 raise SystemExit(f'{program} reaches {end:#x}, past the toolkit at {top:#x}')

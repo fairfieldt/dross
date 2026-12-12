@@ -616,6 +616,8 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
         joined(f'service oscar-settingsd %shipped=/oscar/bin/{version}/oscar-settingsd', image_time,
                '@settings=window @settingsadmin=admin @settingsview=services', words(selected, 'settingsd', values)),
         joined('native oscar-session @module/oscar-windowd=module/oscar-windowd @personality=unix-launch @seat=input @launch=launcher',
+               # The window server, and an app the session starts itself, are linked against the image's toolkit.
+               f'@module/{TOOLKIT_MODULE}=toolkit' if toolkit else '',
                '@tray=tray' if tray else '', '@settings=settings %app=none',
                # The firmware's framebuffer; a platform without one (`display = "scanout"`) gives the session a
                # display driver's scanout channel in its `session` words instead.
