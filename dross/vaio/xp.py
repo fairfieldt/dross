@@ -8,8 +8,9 @@ i586/disk.py's menu. XP stays the default, so a machine left alone boots XP; cho
 `setup` makes runs nobody attends possible (`boot`): XP then starts its telnet service at every boot, and GRUB is the
 default in XP's boot menu, which starts XP (through a copy of NTLDR with a menu of its own) unless `boot` has asked
 it for one run of Dross; that run ends by restarting the machine, or the chipset's watchdog restarts it (grub_cfg).
-XP's own restarts stop in the BIOS at "0211: Keyboard error", so `boot` has XP restart through the watchdog instead:
-it loads DrossRestart (vaio/xp-restart, built by its build.sh), a driver that does that at the end of XP's shutdown.
+Every warm restart after XP has run stops in the BIOS at "0211: Keyboard error", so `boot` has XP switch the machine
+off and the clock's alarm switch it on again instead: it loads DrossRestart (vaio/xp-restart, built by its build.sh),
+a driver that does that at the end of XP's shutdown.
 `--data` puts the data disk at C:\\dross\\data.img (filedisk serves it to fsd) on the first install only: it holds the
 user's files from then on, and a later install keeps it unless given --replace-data.
 `uninstall` puts boot.ini back as it was and removes the files, but keeps the data disk unless `--remove-data`.
@@ -70,11 +71,11 @@ XPLDR = DIR + '\\xpldr'
 XP_INI = 'C:\\boot.xpi'
 # Seconds between asking XP to restart (`boot`) and its restart, time to close the telnet session first.
 RESTART_DELAY = 10
-# DrossRestart (vaio/xp-restart/drossrst.c): at the end of XP's shutdown it restarts the machine through the chipset's
-# watchdog. Every restart XP made itself stopped in the BIOS at "0211: Keyboard error, press <F1> to resume", with
-# nothing on the keyboard, also with the telnet session closed and the network quiet (four of four, 2026-12-12);
-# restarts by Dross and by the watchdog never did. A kernel service started on demand, by `boot` only, seconds before
-# the restart it asks for; `uninstall` deletes it.
+# DrossRestart (vaio/xp-restart/drossrst.c): at the end of XP's shutdown it sets the clock's alarm 10 s ahead and
+# switches the machine off into ACPI S4, and the alarm switches it on again: a cold start. Every warm restart after XP
+# had run stopped in the BIOS at "0211: Keyboard error, press <F1> to resume", with nothing on the keyboard, XP's own
+# and the chipset watchdog's alike (seven of seven, 2026-12-12); Dross's restarts and power-on never did. A kernel
+# service started on demand, by `boot` only, seconds before the restart it asks for; `uninstall` deletes it.
 RESTART_DRIVER = DIR + '\\drossrst.sys'
 RESTART_SERVICE = 'DrossRestart'
 RESTART_DRIVER_BUILT = Path(__file__).resolve().parents[1] / 'target' / 'i586' / 'xp-restart' / 'drossrst.sys'
@@ -644,7 +645,7 @@ def load_driver(xp, driver, service, remote, display):
     if 'FAILED 1060' in sc(xp, f'query {service}', allowed=(1060,)):
         sc(xp, f'create {service} type= kernel start= demand error= ignore binPath= {remote} DisplayName= "{display}"')
     else:
-        sc(xp, f'config {service} type= kernel start= demand error= ignore binPath= {remote}')
+        sc(xp, f'config {service} type= kernel start= demand error= ignore binPath= {remote} DisplayName= "{display}"')
     sc(xp, f'start {service}')
     state = sc(xp, f'query {service}')
     if 'RUNNING' not in state:
@@ -652,15 +653,15 @@ def load_driver(xp, driver, service, remote, display):
 
 
 def load_restart_driver(xp, driver):
-    """Loads DRIVER (DrossRestart) from RESTART_DRIVER: XP's next shutdown then ends with a restart through the
-    watchdog."""
-    load_driver(xp, driver, RESTART_SERVICE, RESTART_DRIVER, 'Dross: restart through the watchdog')
-    print(f'xp.py: {RESTART_SERVICE} loaded: XP restarts through the watchdog')
+    """Loads DRIVER (DrossRestart) from RESTART_DRIVER: XP's next shutdown then ends with the machine switched off and
+    on again by the clock's alarm."""
+    load_driver(xp, driver, RESTART_SERVICE, RESTART_DRIVER, 'Dross: restart by switching off and on')
+    print(f"xp.py: {RESTART_SERVICE} loaded: XP's restart switches the machine off, the clock's alarm on again")
 
 
 def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST, restart_driver=RESTART_DRIVER_BUILT):
     """One run of KERNEL and BUNDLE with nobody there: puts them on C:, sets dross_once=1 (and the watchdog, unless
-    0 minutes), restarts XP (through the watchdog, with RESTART_DRIVER; None: XP's own restart), and waits for XP's
+    0 minutes), restarts XP (switched off and on by RESTART_DRIVER; None: XP's own restart), and waits for XP's
     telnet to answer again. Returns whether GRUB took the run (it leaves dross_once=0) and the seconds XP was
     away."""
     if restart_driver is not None and not Path(restart_driver).is_file():
@@ -696,12 +697,12 @@ def boot(xp, kernel, bundle, arguments='', watchdog_minutes=10, host=HOST, resta
     limit = (watchdog_minutes or 30) * 60 + 600
     while not link_up():
         if time.monotonic() - started > limit:
-            # Seen on the machine: now and then a warm restart stops in the BIOS at "0211: Keyboard error, press
-            # <F1> to resume" (nothing on the keyboard); and the USB Ethernet adapter may need replugging before the
-            # cable links.
-            raise RuntimeError(f'XP is not back after {limit // 60} minutes: someone has to look at the machine (the '
-                               'BIOS may be waiting for F1 after "0211: Keyboard error", or the USB Ethernet adapter '
-                               'may need replugging)')
+            # Seen on the machine: a warm restart after XP stops in the BIOS at "0211: Keyboard error, press <F1>
+            # to resume" (nothing on the keyboard); if the clock's alarm doesn't switch it on again it stays off; and
+            # the USB Ethernet adapter may need replugging before the cable links.
+            raise RuntimeError(f'XP is not back after {limit // 60} minutes: someone has to look at the machine (it '
+                               'may be off, waiting for the power button; the BIOS may be waiting for F1 after "0211: '
+                               'Keyboard error"; or the USB Ethernet adapter may need replugging)')
         time.sleep(5)
     away = time.monotonic() - started
     # The telnet service answers before XP has finished starting; a login can take a while longer.
@@ -832,8 +833,9 @@ def describe_probe(values):
         slot = le(ohci, at)
         regs = [le(ohci, at + 4 + 4 * i) for i in range(28)]
         control = regs[1]
+        routing = 'SMI' if control & 0x100 else 'the OS'
         lines.append(f'OHCI 00:{slot & 31:02x}.{slot >> 5 & 7}: revision 0x{regs[0]:x}, control 0x{control:x} '
-                     f'({OHCI_STATES[control >> 6 & 3]}, interrupt routing to {"SMI" if control & 0x100 else "the OS"}), '
+                     f'({OHCI_STATES[control >> 6 & 3]}, interrupt routing to {routing}), '
                      f'command status 0x{regs[2]:x}, interrupt status 0x{regs[3]:x} enable 0x{regs[4]:x}, '
                      f'HCCA 0x{regs[6]:x}, frame interval 0x{regs[13]:x}, root hub A 0x{regs[18]:x} '
                      f'status 0x{regs[20]:x}, ports {" ".join(f"0x{v:x}" for v in regs[21:24])}, '
@@ -877,8 +879,8 @@ def main():
     b.add_argument('--args', default='', help='more of the kernel\'s command line (end=reset font=large are given)')
     b.add_argument('--watchdog-minutes', type=int, default=10, help='restart the machine after this long whatever '
                    'happens (the chipset\'s watchdog; 0: not armed)')
-    b.add_argument('--xp-restart', action='store_true', help='XP restarts the machine itself, not through the '
-                   'watchdog (its restarts stop in the BIOS at "0211: Keyboard error" until F1 is pressed)')
+    b.add_argument('--xp-restart', action='store_true', help='XP restarts the machine itself, not by switching it '
+                   'off and on (its restarts stop in the BIOS at "0211: Keyboard error" until F1 is pressed)')
     b.add_argument('--restart-driver', type=Path, default=RESTART_DRIVER_BUILT, help='the DrossRestart driver to load')
     args = parser.parse_args()
     xp = connect(args.host)

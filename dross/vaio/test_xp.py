@@ -255,13 +255,14 @@ class Unattended(unittest.TestCase):
             self.assertEqual(fresh.commands, [
                 'sc stop DrossRestart', ('put', 'C:\\dross\\drossrst.sys'), 'sc query DrossRestart',
                 'sc create DrossRestart type= kernel start= demand error= ignore binPath= C:\\dross\\drossrst.sys '
-                'DisplayName= "Dross: restart through the watchdog"',
+                'DisplayName= "Dross: restart by switching off and on"',
                 'sc start DrossRestart', 'sc query DrossRestart'])
             again = Telnet(installed=True)
             xp.load_restart_driver(again, Path('drossrst.sys'))
             self.assertFalse(any(isinstance(c, str) and c.startswith('sc create') for c in again.commands))
             self.assertIn('sc config DrossRestart type= kernel start= demand error= ignore binPath= '
-                          'C:\\dross\\drossrst.sys', again.commands)
+                          'C:\\dross\\drossrst.sys DisplayName= "Dross: restart by switching off and on"',
+                          again.commands)
         finally:
             xp.put = saved
 
