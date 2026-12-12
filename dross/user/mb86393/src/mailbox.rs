@@ -10,6 +10,7 @@
 //! As in XP, messages are taken whenever they come, a command in hand or not (XP's message DPC, 0x17300): one that
 //! comes while a command waits for `BUSY` is acknowledged then, without waiting for `BUSY` (XP 0x1721e). A command
 //! that finds `BUSY` set for 3 s is dropped and `BUSY` written zero, so that the next may go (XP 0x16af1, 0x16a75).
+//! `BUSY` is read only to take the mailbox, once each try, as XP reads it (`Chip::take_mailbox`).
 //! With `trace` set, each exchange's events and the registers' changes are kept for a kit to print.
 use crate::Fault;
 use crate::chip::{Bus, Chip, control, window};
@@ -90,9 +91,9 @@ pub fn first_word(packet: &Packet) -> u32 {
 /// The mailbox's registers at one moment, read directly for a kit's trace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Registers {
-    /// `BUSY` as read, and whether the read failed (status bit 6; `Chip::read` would count it as zero).
-    pub busy: u32,
-    pub failed: bool,
+    /// What the exchange's last read of `BUSY` returned, and whether that read failed: not read again here, since
+    /// a read may take the mailbox. None before the first read and after `BUSY` is written zero.
+    pub busy: Option<(u32, bool)>,
     /// The firmware's doorbell (`TO_HOST`), read and left as it is.
     pub bell: u32,
     /// The interrupt status (control 0x00), read before the window.
@@ -104,17 +105,28 @@ pub struct Registers {
 }
 
 impl Registers {
-    pub fn read<B: Bus>(chip: &mut Chip<B>) -> Self {
+    pub fn read<B: Bus>(chip: &mut Chip<B>, busy: Option<(u32, bool)>) -> Self {
         let status = chip.bus.control_read(control::STATUS);
-        let busy = chip.bus.window_read(window::BUSY);
-        let failed = chip.bus.control_read(control::STATUS) & control::WINDOW_ERROR != 0;
-        if failed {
-            chip.bus.control_write(control::STATUS, control::WINDOW_ERROR);
-            chip.window_errors += 1;
-        }
-        Self { busy, failed, bell: chip.read(window::TO_HOST), status, answer: chip.read(window::ANSWER),
-            messages: chip.messages }
+        Self { busy, bell: chip.read(window::TO_HOST), status, answer: chip.read(window::ANSWER), messages: chip.messages }
     }
+}
+
+/// Two reads of `BUSY` back to back, then `BUSY` written zero: a kit's measure of what a read does to it. Each read
+/// is what it returned and whether it failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BusyPair {
+    pub first: (u32, bool),
+    pub second: (u32, bool),
+    pub apart_us: u64,
+}
+
+pub fn busy_pair<B: Bus>(chip: &mut Chip<B>) -> BusyPair {
+    let at = chip.bus.now_us();
+    let first = chip.take_mailbox();
+    let second = chip.take_mailbox();
+    let apart_us = chip.bus.now_us() - at;
+    chip.write(window::BUSY, 0);
+    BusyPair { first, second, apart_us }
 }
 
 /// What a trace keeps.
@@ -134,8 +146,8 @@ pub enum Event {
     BusyTimeout,
     /// No answer in 1 s.
     NoAnswer,
-    /// `BUSY` written zero, and what it read just after.
-    Released(u32),
+    /// `BUSY` written zero (not read back: a read may take the mailbox).
+    Released,
 }
 
 impl Event {
@@ -212,6 +224,8 @@ pub struct Mailbox {
     pub counts: Counts,
     /// Set by a kit: what each exchange saw.
     pub trace: Option<Trace>,
+    /// What the last read of `BUSY` returned (for the trace).
+    busy_read: Option<(u32, bool)>,
 }
 
 /// One second for an answer (XP's ack timer), three for `BUSY` (its command timer).
@@ -243,7 +257,7 @@ impl Mailbox {
         if self.trace.is_none() {
             return;
         }
-        let now = Registers::read(chip);
+        let now = Registers::read(chip, self.busy_read);
         if self.trace.as_ref().is_some_and(|trace| trace.last != Some(now)) {
             if let Some(trace) = self.trace.as_mut() {
                 trace.last = Some(now);
@@ -283,10 +297,8 @@ impl Mailbox {
     /// `BUSY` written zero: the next command may go (XP 0x16a75).
     fn release<B: Bus>(&mut self, chip: &mut Chip<B>) {
         chip.write(window::BUSY, 0);
-        if self.trace.is_some() {
-            let after = chip.bus.window_read(window::BUSY);
-            self.note(chip, Event::Released(after));
-        }
+        self.busy_read = None;
+        self.note(chip, Event::Released);
     }
 
     /// The packet in `ANSWER`, read again up to ten times 300 us apart while it is empty.
@@ -367,12 +379,15 @@ impl Mailbox {
         self.look_afresh();
         let waiting = chip.bus.now_us();
         let free = chip.poll(BUSY_US, 10_000, |chip| {
-            self.look(chip);
             // A message meanwhile is taken as XP's message DPC takes it, whatever is waiting to be sent.
             if chip.take_message() {
                 self.unprompted(chip);
             }
-            (chip.read(window::BUSY) == 0).then_some(())
+            // Then one read of `BUSY`, as XP's each try (0x16b8f): zero, or a failed read, and the mailbox is ours.
+            let (busy, failed) = chip.take_mailbox();
+            self.busy_read = Some((busy, failed));
+            self.look(chip);
+            (busy == 0 || failed).then_some(())
         });
         let waited = chip.bus.now_us() - waiting;
         self.counts.busy_us = self.counts.busy_us.max(waited);

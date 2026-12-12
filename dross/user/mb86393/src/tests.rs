@@ -178,7 +178,7 @@ fn a_trace_keeps_each_step_of_an_exchange_and_what_the_registers_did() {
         Event::Seen(_) => "seen",
         Event::Sent(_) => "sent",
         Event::Answer(_) => "answer",
-        Event::Released(_) => "released",
+        Event::Released => "released",
         Event::BusyTimeout => "timeout",
         _ => "other",
     })).collect();
@@ -187,9 +187,38 @@ fn a_trace_keeps_each_step_of_an_exchange_and_what_the_registers_did() {
     assert_eq!(first, ["sent", "answer", "released"]);
     let second: Vec<&str> = steps.iter().filter(|(x, s)| *x == 2 && *s != "seen").map(|(_, s)| *s).collect();
     assert_eq!(second, ["timeout", "released"]);
-    assert!(events.iter().any(|(x, e)| *x == 2 && matches!(e, Event::Seen(r) if r.busy == 1)), "busy seen set");
+    assert!(events.iter().any(|(x, e)| *x == 2 && matches!(e, Event::Seen(r) if r.busy == Some((1, false)))), "busy seen set");
     assert!(matches!(events.iter().find(|(_, e)| matches!(e, Event::Sent(_))), Some((1, Event::Sent(0x0400_0100)))));
-    assert!(matches!(events.last(), Some((2, Event::Released(0)))));
+    assert!(matches!(events.last(), Some((2, Event::Released))));
+}
+
+#[test]
+fn busy_is_read_only_to_take_the_mailbox() {
+    use mailbox::Trace;
+    let (mut chip, mut mailbox) = booted();
+    chip.bus.taken_by_read = true;
+    // A kit's trace and watch read the registers around every exchange: none of it may take the mailbox.
+    mailbox.trace = Some(Trace::new(chip.bus.now));
+    mailbox.watch(&mut chip, 3_000);
+    let started = chip.bus.now;
+    capture::prepare(&mut chip, &mut mailbox).expect("idle and every setting answered");
+    mailbox::decoder_identity(&mut mailbox, &mut chip).expect("the decoder's identity read");
+    assert!(chip.bus.now - started < 1_000_000, "no command waited out busy: {} us", chip.bus.now - started);
+    assert_eq!((mailbox.counts.busy_timeouts, chip.bus.overruns), (0, 0));
+    assert_eq!(chip.bus.busy, 0, "freed after the last answer");
+}
+
+#[test]
+fn a_busy_pair_shows_whether_a_read_takes_the_mailbox() {
+    let (mut chip, _) = booted();
+    chip.bus.taken_by_read = true;
+    let pair = mailbox::busy_pair(&mut chip);
+    assert_eq!((pair.first, pair.second), ((0, false), (1, false)));
+    assert_eq!(chip.bus.busy, 0, "written zero after");
+    chip.bus.taken_by_read = false;
+    chip.bus.busy = 1;
+    let pair = mailbox::busy_pair(&mut chip);
+    assert_eq!((pair.first, pair.second), ((1, false), (1, false)), "a firmware that holds it reads set both times");
 }
 
 #[test]

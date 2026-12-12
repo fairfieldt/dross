@@ -39,6 +39,11 @@ pub struct Model {
     pub unasked: Option<Packet>,
     /// `busy` was set for a message the firmware sent by itself, and clears when the host acknowledges it.
     busy_until_acknowledged: bool,
+    /// Set by a test: `busy` as a semaphore a read takes, as stage 2b's trace suggests the VAIO's is: a read returns
+    /// what was there and leaves it set; the host frees it by writing zero.
+    pub taken_by_read: bool,
+    /// With `taken_by_read`: the host's read took it (and the host has not written zero since).
+    held_by_host: bool,
     /// Set by a test: commands of this kind are refused with this error.
     pub refuse: Option<(u8, u16)>,
     /// Set by a test: the firmware never answers.
@@ -134,7 +139,7 @@ impl Model {
             }
             return;
         }
-        if self.busy != 0 {
+        if if self.taken_by_read { !self.held_by_host } else { self.busy != 0 } {
             self.overruns += 1;
         }
         self.busy = 1;
@@ -287,6 +292,12 @@ impl Bus for Model {
         }
         match offset {
             window::TO_HOST => self.to_host,
+            window::BUSY if self.taken_by_read => {
+                let was = self.busy;
+                self.held_by_host |= was == 0;
+                self.busy = 1;
+                was
+            }
             window::BUSY => self.busy,
             window::APERTURE_BASE => self.base,
             offset if (window::APERTURE..window::APERTURE + window::APERTURE_BYTES).contains(&offset) => {
@@ -306,7 +317,10 @@ impl Bus for Model {
                     self.status &= !control::MESSAGE;
                 }
             }
-            window::BUSY => self.busy = value,
+            window::BUSY => {
+                self.busy = value;
+                self.held_by_host = false;
+            }
             window::APERTURE_BASE => self.base = value,
             window::TO_CHIP if value == 1 => {
                 if self.running {
@@ -325,8 +339,10 @@ impl Bus for Model {
     fn now_us(&mut self) -> u64 {
         self.now
     }
-    fn wait(&mut self, until_us: u64) {
+    /// The line is up when the chip has something pending that is enabled.
+    fn wait(&mut self, until_us: u64) -> bool {
         self.advance(until_us.max(self.now));
+        self.status & self.enable != 0
     }
     fn stopping(&mut self) -> bool {
         self.stopping

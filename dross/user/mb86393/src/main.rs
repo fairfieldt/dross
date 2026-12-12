@@ -23,7 +23,8 @@
 //! interrupts for `%seconds`; `%stage=2` also loads and starts the microcode, sets the camera input up and reads the
 //! video decoder's identity over the chip's I2C bus (with `%trace=1`, every command sent whatever the one before did,
 //! as XP sends them, `%watch-ms` of watching the mailbox before the first, and each exchange's events and register
-//! changes printed: vaio/camera-2b.conf); `%stage=3` (the default) also captures `%frames` frames at
+//! changes printed: vaio/camera-2b.conf; with `%probe=1` first, two back-to-back reads of `BUSY` at the start and
+//! 50 ms after it is written zero: vaio/camera-2c.conf); `%stage=3` (the default) also captures `%frames` frames at
 //! `%size` (0: 320x240, 1: 640x480) and draws the last one's luma on the screen. `%order=uyvy` takes the stream's
 //! bytes as UYVY rather than YUY2.
 #![cfg_attr(target_os = "none", no_std, no_main)]
@@ -119,9 +120,10 @@ mod driver {
         fn now_us(&mut self) -> u64 {
             sys::clock() / 1_000
         }
-        fn wait(&mut self, until_us: u64) {
-            let _ = sys::notify_wait(self.notify, until_us.saturating_mul(1_000));
+        fn wait(&mut self, until_us: u64) -> bool {
+            let woke = sys::notify_wait(self.notify, until_us.saturating_mul(1_000)).unwrap_or(0);
             self.check_stop();
+            woke & IRQ != 0
         }
         fn answered(&mut self) {
             let _ = self.irq.ack();
@@ -548,7 +550,7 @@ mod driver {
 
     /// The control registers, and the window's words once the chip is out of reset (`aperture`) and once the
     /// firmware runs (`firmware`). The window is never read while the chip is held in reset: XP never does, and
-    /// what the chip does then with a read isn't known.
+    /// what the chip does then with a read isn't known. `BUSY` isn't read: a read may take the mailbox.
     fn registers(chip: &mut Chip<Hardware>, aperture: bool, firmware: bool) -> String {
         let bus = &mut chip.bus;
         let mut line = format!("status {:#010x} enable {:#010x} DMA {:#010x} GPIO {:#010x} inputs {:#010x}",
@@ -558,7 +560,7 @@ mod driver {
             line.push_str(&format!("; aperture {:#010x}", chip.read(window::APERTURE)));
         }
         if firmware {
-            line.push_str(&format!(", doorbell {:#x}, busy {:#x}", chip.read(window::TO_HOST), chip.read(window::BUSY)));
+            line.push_str(&format!(", doorbell {:#x}", chip.read(window::TO_HOST)));
         }
         line
     }
@@ -566,24 +568,26 @@ mod driver {
     /// One event of a mailbox trace in a line that fits log-pages' row after `mb86393d: mb86393: `.
     fn trace_line(record: &Record) -> String {
         let what = match record.event {
-            Event::Seen(seen) => format!("busy={:x}{} bell={:x} st={:02x} ans={:08x} m{}", seen.busy,
-                if seen.failed { "!" } else { "" }, seen.bell, seen.status, seen.answer, seen.messages),
+            Event::Seen(seen) => format!("busy={} bell={:x} st={:02x} ans={:08x} m{}", match seen.busy {
+                Some((value, failed)) => format!("{value:x}{}", if failed { "!" } else { "" }),
+                None => String::from("-"),
+            }, seen.bell, seen.status, seen.answer, seen.messages),
             Event::Sent(word) => format!("sent {word:08x}"),
             Event::Answer(word) => format!("answer {word:08x}"),
             Event::Unasked(word) => format!("unasked {word:08x}, acknowledged"),
             Event::Stray(word) => format!("stray {word:08x}"),
             Event::BusyTimeout => String::from("busy for 3 s: dropped"),
             Event::NoAnswer => String::from("no answer in 1 s"),
-            Event::Released(after) => format!("busy:=0, reads {after:x}"),
+            Event::Released => String::from("busy:=0"),
         };
         format!("+{}.{} #{} {what}", record.us / 1_000, record.us % 1_000 / 100, record.exchange)
     }
 
     /// A kit's mailbox trace (`%trace=1`): how to read it, each event, and the counts over every exchange.
-    fn print_trace(mailbox: &Mailbox) {
+    fn print_trace(mailbox: &Mailbox, chip: &Chip<Hardware>) {
         let Some(trace) = mailbox.trace.as_ref() else { return };
-        println!("mb86393: trace: +ms since the start, #exchange (0: the watch), busy (! a failed read), bell, \
-                  status, answer's first word, m: messages rung so far");
+        println!("mb86393: trace: +ms since the start, #exchange (0: the watch), busy as last read to take the mailbox \
+                  (! a failed read, - not read), bell, status, answer's first word, m: messages rung so far");
         for record in &trace.records {
             println!("mb86393: {}", trace_line(record));
         }
@@ -595,6 +599,14 @@ mod driver {
                   strays; busy waited at most {} ms", counts.exchanges, counts.answered, counts.answer_us.0 / 1_000,
                  counts.answer_us.1 / 1_000, counts.busy_timeouts, counts.no_answers, mailbox.unasked, mailbox.strays,
                  counts.busy_us / 1_000);
+        println!("mb86393: the line woke us {} times with the chip's status pending, {} without; status pending at {} of \
+                  {} checks; {} messages rung", chip.line_wakes.0, chip.line_wakes.1, chip.interrupts.0,
+                 chip.interrupts.0 + chip.interrupts.1, chip.messages);
+    }
+
+    /// A read of `BUSY` as a kit prints it.
+    fn busy_text((value, failed): (u32, bool)) -> String {
+        format!("{value:#x}{}", if failed { " (failed)" } else { "" })
     }
 
     /// The last frame's luma drawn in characters: columns and rows, which with the `mb86393: |` before each row fit
@@ -612,7 +624,7 @@ mod driver {
         if stage == 1 {
             camera.chip.pause(seconds * 1_000_000);
             let clean = camera.shut();
-            let (ours, others) = camera.chip.interrupts;
+            let (ours, others) = camera.chip.line_wakes;
             let line = format!("{seconds} s on the line, {ours} wakes the chip's, {others} other devices'; chip held in reset, \
                                 bus mastering {}", if clean { "off" } else { "NOT off" });
             return if clean { (0, format!("mb86393: stage 1 done: {line}")) } else { (1, format!("mb86393: stage 1 failed: {line}")) };
@@ -622,8 +634,23 @@ mod driver {
             // 0x1ca64), then the decoder's identity with its power on. Each is reported whatever the one before did.
             let tracing = boot.value_u64("trace") == Some(1);
             let watch_ms = boot.value_u64("watch-ms").unwrap_or(0).min(5_000);
+            let probing = boot.value_u64("probe") == Some(1);
             let result = camera.start_firmware().and_then(|took| {
+                // What a read does to BUSY, before anything else reads the window: two reads back to back, then BUSY
+                // written zero; 50 ms later two more, and zero again. Nothing else reads BUSY before or between.
+                let probe = probing.then(|| {
+                    let start = mailbox::busy_pair(&mut camera.chip);
+                    camera.chip.pause(50_000);
+                    let later = mailbox::busy_pair(&mut camera.chip);
+                    camera.chip.pause(50_000);
+                    (start, later)
+                });
                 println!("mb86393: microcode started in {took} ms: {}", registers(&mut camera.chip, true, true));
+                if let Some((start, later)) = probe {
+                    println!("mb86393: busy, first reads after the start: {} then {}, {} us apart; 50 ms after busy:=0: {} \
+                              then {}, {} us apart; busy:=0 after each", busy_text(start.first), busy_text(start.second),
+                             start.apart_us, busy_text(later.first), busy_text(later.second), later.apart_us);
+                }
                 let input = if tracing {
                     camera.mailbox.trace = Some(Trace::new(camera.chip.bus.now_us()));
                     camera.mailbox.watch(&mut camera.chip, watch_ms * 1_000);
@@ -653,7 +680,7 @@ mod driver {
                 };
                 println!("mb86393: decoder at {:#04x}: {identity:x?} ({name})", mailbox::DECODER);
                 if tracing {
-                    print_trace(&camera.mailbox);
+                    print_trace(&camera.mailbox, &camera.chip);
                 }
                 let passed = input.is_ok() && matches!(identity, Ok(mailbox::SAA7114 | mailbox::SAA7115));
                 Ok((passed, format!("decoder {name}; camera input settings {}; {} unasked messages, {} window retries",

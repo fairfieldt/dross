@@ -6,8 +6,8 @@ camera service in the platform model that speaks the same interface as hallow's 
 (`user/camera/PROTOCOL.md`). So the catalog's Camera and Photobooth apps can use it unchanged.
 
 **State (2026-12-12): stage 1 passed on the machine; stage 2 started the firmware, but its commands found the
-mailbox busy. Stage 2b traces the mailbox.**
-- The library's model of the chip and its firmware passes 21 host tests (`cargo test -p mb86393`).
+mailbox busy. Stage 2b's trace points at the driver's own reads of busy; stage 2c measures what a read does.**
+- The library's model of the chip and its firmware passes 26 host tests (`cargo test -p mb86393`).
 - On QEMU's pc machine, which has no camera, the driver finds no chip and stops cleanly when asked:
   `user/mb86393/test-qemu.conf`, under KVM on voyage.
 - filedisk's read-only views bring the microcode: a `copyN` copies it whole. That works end to end in QEMU on a
@@ -34,6 +34,21 @@ mailbox busy. Stage 2b traces the mailbox.**
     one comes, while a command waits for busy too. And when its command timer ends (0x16af1) it writes busy zero
     and sends the next command (0x16a75); its senders never look at the outcome. The driver now does both.
     `vaio/camera-2b.conf` traces the mailbox to show which of these, if either, is what stage 2 met.
+- Stage 2b (`vaio/camera-2b.conf`, f7ea30d56) ran on the VAIO. Neither difference was it: nothing was sent.
+  - The start was as in stage 2: busy read 0 in the start's line, the aperture 0xed68a1e4 after the reset, 1 window
+    retry. boot.img (268435456 bytes, 2 pieces) was served alongside.
+  - Busy read 1 at the watch's first look and at every read after it, with no message, doorbell 0 and status 0
+    throughout. Each of the 4 commands it tried waited 3 s and was dropped; busy written zero read back 0, then 1
+    again within 0.2 ms at the next command's first read. 0 answered, 0 unasked, "camera input: 0 of 3 sent taken".
+  - XP reads busy only to send (0x16b8f: zero, and it sends) and writes it only to let the next command go
+    (0x16a75); nothing else in the driver touches it. When a read of busy fails (status bit 6), XP doesn't read it
+    again as it does every other word: it counts the mailbox as taken (0x18ba8). Both fit busy being a flag that a
+    read takes: the read returns the old value and leaves it set, and the host's zero frees it. Then 2b's own reads
+    (the start's line, every look, the read after the zero) took the mailbox before each command could. That is a
+    reading of XP's code, not yet a measurement; the other reading is that the firmware holds busy itself.
+  - Stage 2c (`vaio/camera-2c.conf`) measures it. Its first window reads after the start are two of busy back to
+    back, then busy written zero, and the same 50 ms later. After that the driver reads busy only as XP does, once
+    per try to send, and runs 2b's trace. It also counts the line's wakes with and without the chip's status.
 - Stages 3 and 4 are built on the branch that has Dross on D: and haven't run on the machine yet.
 
 ## Where the facts come from
@@ -137,6 +152,7 @@ Each step is XP's [X]. `user/mb86393` follows them and names the function in its
      a 16-bit length and the bytes.
    - To send: wait for busy (0xe0880) to read zero, every 10 ms for up to 3 s. Write the packet. Ring 0xe0840. If
      busy stays set, XP drops the command, writes busy zero and sends the next [X 0x16b8f, 0x16af1, 0x16a75].
+   - Busy is read nowhere else. A failed read of it counts as zero, where other words are read again [X 0x18ba8].
    - Messages are taken whenever they come, while a command waits for busy too [X 0x15dc2, 0x17300].
    - Allow 1 s for the answer; read it again up to ten times, 300 µs apart, while its kind reads 0. Write busy back
      to zero after each answer, and after a timeout too.
@@ -252,6 +268,14 @@ sh vaio/xp-restart/build.sh     # once per tree: `xp.py boot` loads target/i586/
    vaio/screen.py record ~/dev/dross/results/vaio-c1msx-camera-20261212/camera-2b-screen --minutes 14 &
    vaio/xp.py boot target/i586/camera-2b.kernel target/i586/camera-2b.bundle --watchdog-minutes 8
    ```
+   **Stage 2c, what a read of busy does** (`vaio/camera-2c.conf`): stage 2b with `%probe=1`, and busy read only to
+   take the mailbox. First two reads of busy back to back, then busy written zero, and again 50 ms later; then 2b's
+   trace, and the line's wakes. Its header says what each result means.
+   ```
+   FEATURES=filedisk/native i586/build.sh bundle camera-2c vaio/camera-2c.conf pcid usbd acpid atad filedisk mb86393=mb86393d service-check=log-pages
+   vaio/screen.py record ~/dev/dross/results/vaio-c1msx-camera-20261212/camera-2c-screen --minutes 14 &
+   vaio/xp.py boot target/i586/camera-2c.kernel target/i586/camera-2c.bundle --watchdog-minutes 8
+   ```
 3. **Stage 3, frames** (`vaio/camera-3.conf`): the module on, 30 frames at 320x240 and 30 at 640x480, with the
    picture drawn in characters. Point the camera at something with light and dark parts.
    ```
@@ -302,8 +326,10 @@ The catalog's `[platforms.vaio]` then provides "camera".
 - **The DMA engine's bits.** XP's values are copied exactly; what each bit means is a guess. Like XP, the driver
   keeps one transfer under way at a time, but it alternates two chunks so that one is converted while the other
   fills.
-- **The busy flag (0xe0880)** is handled as XP handles it, including a failed read counting as zero. Its exact
-  meaning is a reading of XP's code.
+- **The busy flag (0xe0880)** is handled as XP handles it, including a failed read counting as zero, and it is read
+  only to take the mailbox. Stage 2b found it set at every read after the first; that a read takes it is a reading
+  of XP's code that stage 2c measures. If the firmware holds it instead, the mailbox needs something XP does that
+  isn't yet found.
 - **The module.** It may be slow to say ready (XP allows 10 s). The Camera app gives a start 8 s, and the whole start
   (microcode, firmware, module) is measured in stage 3 (`capturing ... after N ms`).
 - **The microcode** is pinned by SHA-256 to 2.1.9.4181's. Another driver version's file is refused, and its hash is
