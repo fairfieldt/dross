@@ -1,0 +1,97 @@
+# 32-bit x86 (i586)
+
+The kernel and native programs for PCs the 64-bit kernel can't run on: one CPU, no APIC, no SSE, a BIOS. The
+first such machine is the Sony VAIO PCG-C1MSX, a Transmeta Crusoe TM5800 with 240 MB
+([hardware survey](../vaio/HARDWARE.md)).
+
+Rust calls the architecture `x86`; here it is `i586`, after the instruction set the code is built for
+(`i586/*.json`: Pentium instructions, no CMOV, no SSE). The kernel's architecture code is `kernel/src/arch/i586/`
+and its machine code `kernel/src/platform/pc/`.
+
+## Build and run
+
+```sh
+cd dross
+./i586/build.sh                                   # target/i586/dross and target/i586/selftest.bundle
+./i586/run-qemu.sh target/i586/dross target/i586/selftest.bundle target/i586/serial.log
+```
+
+`build.sh` needs a nightly-capable Rust (it builds `core` and `alloc` for the two targets) and Python 3.
+`run-qemu.sh` needs `qemu-system-i386` and KVM, so it runs on an x86_64 Linux machine, never under TCG on the
+Mac. It boots the kernel with a Pentium CPU model and 240 MB and exits 0 when init reports that every check
+passed: the kernel's own audits (`audit-test`) and the native self-tests (`user/selftest`).
+
+## What the kernel requires
+
+A 586 with an FPU, a time stamp counter, 4 MiB pages and CMPXCHG8B (`cpu::Features::require`); two 8259
+interrupt controllers; an 8254 timer; a Multiboot 1 loader. It uses, when they are there: a CMOS clock, COM1,
+VGA text or a 32-bit framebuffer the loader set, ACPI tables (for power off and reset, and handed to the ACPI
+service).
+
+It never uses an APIC, an HPET, PAE, global pages, SYSENTER or SSE, whether or not the CPU has them.
+
+## Boot
+
+The image is a Multiboot 1 kernel (`kernel/i586.ld`): GRUB's `multiboot` and `module` commands load it from a
+disk, QEMU's `-kernel` and `-initrd` in a VM. The one module is a boot bundle in `rv64/pack.py`'s format
+(plain or deflated), holding init, its `init.conf`, and the programs it starts.
+
+`_start` (`platform/pc/mod.rs`) maps the first 512 MiB twice with 4 MiB pages, at 0 and at 3 GiB, turns paging
+on and jumps to the kernel proper, which is linked at 3 GiB + 1 MiB. `pc_boot` then takes the memory map from
+the loader, and `boot_cpu` drops the low mapping, write-protects the kernel's text and read-only data, and
+starts init with the same bootstrap message as every platform: one `@kind/name` line per handle, then
+`key value` lines (`platform pc`, `cpus 1`, `pci-config ports`, the ACPI tables, the loader's framebuffer).
+
+## Address space
+
+| Range | Use |
+| --- | --- |
+| 0 to 0xC000_0000 | A process (`dross_abi::layout`) |
+| 0xC000_0000 + 512 MiB | All RAM, mapped once (the direct map); RAM past 512 MiB is left unused |
+| 0xE000_0000 to 0xF000_0000 | Kernel heap |
+| 0xF000_0000 to 0xF800_0000 | Kernel stacks, each between unmapped guard pages |
+| 0xF800_0000 to 0xFFC0_0000 | Device memory the kernel maps for itself |
+
+Page tables have two levels of 1024 32-bit entries (`arch/i586/paging.rs`); the shared mapping code takes the
+shape from `Entry`, `ENTRIES` and `LEVEL_BITS`. Every kernel page table exists from boot (512 KiB of them), so the
+kernel quarter of a process's directory is copied once and never changes. No page is non-executable: these
+tables have no such bit.
+
+## System calls
+
+`int 0x80`, for native calls and a Linux program's alike.
+
+- Native (EAX has `dross_abi::NATIVE`): EAX is the number and EDX the address of six 64-bit arguments. The
+  status returns in EAX and the value in EDX:ECX. Every other register is preserved (`user/rt/src/sys.rs`).
+- Linux i386: EBX, ECX, EDX, ESI, EDI and EBP are the arguments and EAX the result, for the process's
+  supervisor.
+
+A new thread's entry function is an ordinary C function of one 64-bit argument: the kernel writes the argument
+where a caller would have (`arch::ENTRY_ARGUMENT`), on stacks it makes itself. The argument is also in EDX:EAX.
+
+Registers travel to a supervisor as 18 64-bit words in the trap frame's order (`arch::reg`). A thread's pointer
+is the base of the segment at selector 0x33 (GDT entry 6, where Linux has its first TLS segment), loaded in GS.
+
+## Interrupts and time
+
+The 8259s' sixteen lines are the `resource/gsi` range, delivered as `IRQ_BIND` notifications. A line can have
+several owners, because a PC of this age routes all its PCI devices to one or two lines: a line that fires is
+masked, every owner is told, and it opens again when all of them have answered with `IRQ_ACK`
+(`platform/pc/irq.rs`). There are no message-signalled interrupts.
+
+The clock is the time stamp counter, measured against the 8254 at boot. The 8254's channel 0 gives the
+scheduler its one-shot timer (`platform/pc/pit.rs`).
+
+## Devices
+
+Drivers are user programs, as everywhere (ARCHITECTURE.md). The kernel keeps ports 0x20-0x21, 0x40-0x43,
+0xA0-0xA1 and 0x4D0-0x4D1 (the interrupt controllers and the timer) from `IOPORT_ENABLE`. There is no IOMMU:
+a driver that does DMA holds `resource/dma-physical` (`dma coherent-physical`), which gives it pinned memory and
+its physical address, as on the HiFive Unmatched.
+
+On a Crusoe the Code Morphing Software keeps the top of installed RAM for itself and leaves it out of the
+BIOS's memory map. The kernel refuses that range as device memory and tells pcid where device memory may start
+(`device-memory-floor`).
+
+There is no hardware entropy on these CPUs: the bundle carries the seed (`entropy.seed`), and the kernel mixes
+in the boot's clock readings so that two boots of one bundle differ.

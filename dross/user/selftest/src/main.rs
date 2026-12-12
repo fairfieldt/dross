@@ -258,12 +258,16 @@ fn run_all(b: &Bootstrap) -> i32 {
             let killed = sched_tests::kill_new(cpu, 0);
             t.check("sched: kill ends a new thread on another CPU", killed != u64::MAX,
                 &alloc::format!("(cpu {cpu}: worst of 16 took {} us)", us(killed)));
-            if let Some(running) = sched_tests::nmi_in_user_mode(cpu, 0) {
-                t.check("NMI in user mode leaves the program running", running, "");
+            // The audit NMI and a thread pointer in FS are the 64-bit kernel's.
+            #[cfg(target_arch = "x86_64")]
+            {
+                if let Some(running) = sched_tests::nmi_in_user_mode(cpu, 0) {
+                    t.check("NMI in user mode leaves the program running", running, "");
+                }
+                let tls = sched_tests::tls_running(cpu, 0);
+                t.check("sched: TLS set on a thread running alone reaches it", tls != u64::MAX,
+                    &alloc::format!("(cpu {cpu}: took {} us)", us(tls)));
             }
-            let tls = sched_tests::tls_running(cpu, 0);
-            t.check("sched: TLS set on a thread running alone reaches it", tls != u64::MAX,
-                &alloc::format!("(cpu {cpu}: took {} us)", us(tls)));
         }
     }
     account_tests::run(&mut t, b);
@@ -424,14 +428,9 @@ fn run_all(b: &Bootstrap) -> i32 {
         t.check("DMA domain creation requires write authority", sys::dma_domain_create(read_only) == Err(Error::AccessDenied), "");
         sys::close(read_only).unwrap();
         if let Ok(domain) = sys::dma_domain_create(iommu) {
-            let status: i64;
-            // SAFETY: deliberately supplies a BDF wider than the native ABI permits.
-            unsafe {
-                core::arch::asm!("syscall", inlateout("rax") dross_abi::sys::DMA_ATTACH as i64 => status,
-                    in("rdi") domain.0 as u64, in("rsi") iommu.0 as u64, inlateout("rdx") (1u64 << 16) => _,
-                    in("r10") 0u64, in("r8") 0u64, in("r9") 0u64, out("rcx") _, out("r11") _, options(nostack));
-            }
-            t.check("oversized DMA device rejected", status == Error::InvalidArgs as i64, "");
+            // Deliberately supplies a BDF wider than the native ABI permits.
+            let oversized = sys::raw(dross_abi::sys::DMA_ATTACH, [domain.0 as u64, iommu.0 as u64, 1 << 16, 0, 0, 0]);
+            t.check("oversized DMA device rejected", oversized == Err(Error::InvalidArgs), "");
             let unreadable = sys::dup(m, rights::ALL & !rights::READ).unwrap();
             let denied_read = sys::dma_map(domain, unreadable, 0, 4096, 0x100000, dma::READ) == Err(Error::AccessDenied);
             let invalid = sys::dma_map(domain, m, 0, 4096, 0x100000, 1 << 20) == Err(Error::InvalidArgs);
@@ -517,24 +516,30 @@ fn run_all(b: &Bootstrap) -> i32 {
     let addr = sys::vm_map(image, 0, 8192, 0, vm::READ | vm::WRITE).unwrap();
     // SAFETY: this mapping covers two writable pages for the whole test.
     let elf = unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, 8192) };
+    // In this machine's ELF class (`elf_image`): one program header right after the file header.
+    use elf_image::{MACHINE, P_FILESZ, P_MEMSZ, P_OFFSET, P_TYPE, P_VADDR};
+    let word = |elf: &mut [u8], at: usize, value: u64| {
+        elf[at..at + elf_image::WORD].copy_from_slice(&value.to_le_bytes()[..elf_image::WORD]);
+    };
     elf[..4].copy_from_slice(b"\x7fELF");
-    elf[4] = 2; elf[5] = 1;
+    elf[4] = elf_image::CLASS; elf[5] = 1;
     elf[16..18].copy_from_slice(&2u16.to_le_bytes());
-    elf[18..20].copy_from_slice(&0x3eu16.to_le_bytes());
-    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
-    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
-    elf[56..58].copy_from_slice(&1u16.to_le_bytes());
-    elf[64..68].copy_from_slice(&1u32.to_le_bytes());
-    elf[80..88].copy_from_slice(&(u64::MAX - 2047).to_le_bytes());
-    elf[104..112].copy_from_slice(&1u64.to_le_bytes());
+    elf[18..20].copy_from_slice(&MACHINE.to_le_bytes());
+    word(elf, elf_image::PHOFF, elf_image::HEADER);
+    elf[elf_image::PHENTSIZE..elf_image::PHENTSIZE + 2].copy_from_slice(&elf_image::PROGRAM_HEADER.to_le_bytes());
+    elf[elf_image::PHNUM..elf_image::PHNUM + 2].copy_from_slice(&1u16.to_le_bytes());
+    elf[P_TYPE..P_TYPE + 4].copy_from_slice(&1u32.to_le_bytes());
+    // The last 2047 bytes an address can name, whatever its width.
+    word(elf, P_VADDR, u64::MAX - 2047);
+    word(elf, P_MEMSZ, 1);
     let wrap = sys::spawn(image, "bad-elf", None, u64::MAX) == Err(Error::BadElf);
-    elf[80..88].copy_from_slice(&0x400000u64.to_le_bytes());
-    elf[72..80].copy_from_slice(&u64::MAX.to_le_bytes());
-    elf[96..104].copy_from_slice(&1u64.to_le_bytes());
+    word(elf, P_VADDR, 0x400000);
+    word(elf, P_OFFSET, u64::MAX);
+    word(elf, P_FILESZ, 1);
     let bad_offset = sys::spawn(image, "bad-elf", None, u64::MAX) == Err(Error::BadElf);
-    elf[72..80].copy_from_slice(&0u64.to_le_bytes());
-    elf[96..104].copy_from_slice(&(1u64 << 36).to_le_bytes());
-    elf[104..112].copy_from_slice(&(1u64 << 36).to_le_bytes());
+    word(elf, P_OFFSET, 0);
+    word(elf, P_FILESZ, elf_image::OVERSIZED);
+    word(elf, P_MEMSZ, elf_image::OVERSIZED);
     let oversized = sys::spawn(image, "bad-elf", None, u64::MAX) == Err(Error::BadElf);
     t.check("malformed ELF ranges", wrap && bad_offset && oversized, "");
     let boot = sys::notify_create().unwrap();
@@ -544,23 +549,30 @@ fn run_all(b: &Bootstrap) -> i32 {
     let bad_image = sys::spawn(image, "bad-elf", Some(boot), u64::MAX) == Err(Error::BadElf);
     let restored = sys::notify_signal(boot, 2).is_ok() && sys::notify_wait(boot, 0) == Ok(2);
     let unix_launch = b.handle("unix-launch");
-    let bad_linux = sys::spawn_linux_on(unix_launch, image, &["bad-elf"], &[], Some(boot)) == Err(Error::BadElf);
-    let restored_linux = sys::notify_signal(boot, 4).is_ok() && sys::notify_wait(boot, 0) == Ok(4);
-    t.check("failed spawn preserves bootstrap", bad_image && restored && bad_linux && restored_linux, "");
+    // Without a Unix personality in the boot there is no Linux loader to refuse anything.
+    if unix_launch.is_some() {
+        let bad_linux = sys::spawn_linux_on(unix_launch, image, &["bad-elf"], &[], Some(boot)) == Err(Error::BadElf);
+        let restored_linux = sys::notify_signal(boot, 4).is_ok() && sys::notify_wait(boot, 0) == Ok(4);
+        t.check("failed spawn preserves bootstrap", bad_image && restored && bad_linux && restored_linux, "");
+    } else {
+        t.check("failed native spawn preserves bootstrap", bad_image && restored, "");
+    }
     sys::close(boot).unwrap();
-    // Linux PIE PT_PHDR arithmetic and the fallback address must not wrap either.
-    elf[16..18].copy_from_slice(&3u16.to_le_bytes());
-    elf[64..68].copy_from_slice(&6u32.to_le_bytes());
-    elf[80..88].copy_from_slice(&u64::MAX.to_le_bytes());
-    let phdr_wrap = sys::spawn_linux_on(unix_launch, image, &["bad-elf"], &[], None) == Err(Error::BadElf);
-    elf[16..18].copy_from_slice(&2u16.to_le_bytes());
-    elf[64..68].copy_from_slice(&1u32.to_le_bytes());
-    elf[72..80].copy_from_slice(&8192u64.to_le_bytes());
-    elf[80..88].copy_from_slice(&4096u64.to_le_bytes());
-    elf[96..104].copy_from_slice(&0u64.to_le_bytes());
-    elf[104..112].copy_from_slice(&4096u64.to_le_bytes());
-    let phdr_underflow = sys::spawn_linux_on(unix_launch, image, &["bad-elf"], &[], None) == Err(Error::BadElf);
-    t.check("malformed Linux ELF headers", phdr_wrap && phdr_underflow, "");
+    if unix_launch.is_some() {
+        // Linux PIE PT_PHDR arithmetic and the fallback address must not wrap either.
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[P_TYPE..P_TYPE + 4].copy_from_slice(&6u32.to_le_bytes());
+        word(elf, P_VADDR, u64::MAX);
+        let phdr_wrap = sys::spawn_linux_on(unix_launch, image, &["bad-elf"], &[], None) == Err(Error::BadElf);
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[P_TYPE..P_TYPE + 4].copy_from_slice(&1u32.to_le_bytes());
+        word(elf, P_OFFSET, 8192);
+        word(elf, P_VADDR, 4096);
+        word(elf, P_FILESZ, 0);
+        word(elf, P_MEMSZ, 4096);
+        let phdr_underflow = sys::spawn_linux_on(unix_launch, image, &["bad-elf"], &[], None) == Err(Error::BadElf);
+        t.check("malformed Linux ELF headers", phdr_wrap && phdr_underflow, "");
+    }
     sys::vm_unmap(addr, 8192).unwrap();
     sys::close(image).unwrap();
 
@@ -602,15 +614,9 @@ fn run_all(b: &Bootstrap) -> i32 {
     let original = sys::notify_create().unwrap();
     let transferred = sys::dup(original, rights::ALL).unwrap();
     sys::channel_write(send, &[], &[transferred]).unwrap();
-    let status: i64;
-    // SAFETY: deliberately passes an unmapped handle-output pointer to test error cleanup.
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") dross_abi::sys::CHANNEL_READ as i64 => status,
-            in("rdi") recv.0 as u64, in("rsi") 0u64, inlateout("rdx") 0u64 => _,
-            in("r10") 0u64, in("r8") 1u64, in("r9") 0u64,
-            out("rcx") _, out("r11") _, options(nostack));
-    }
-    t.check("channel read invalid handle output", status == Error::InvalidArgs as i64
+    // Deliberately passes an unmapped handle-output pointer to test error cleanup.
+    let status = sys::raw(dross_abi::sys::CHANNEL_READ, [recv.0 as u64, 0, 0, 0, 1, 0]);
+    t.check("channel read invalid handle output", status == Err(Error::InvalidArgs)
         && sys::notify_signal(transferred, 1) == Err(Error::BadHandle), "");
     sys::close(send).unwrap(); sys::close(recv).unwrap(); sys::close(original).unwrap();
 
@@ -715,7 +721,11 @@ fn run_all(b: &Bootstrap) -> i32 {
     }
     let us: alloc::vec::Vec<u64> = waits.iter().map(|w| w.load(Ordering::Relaxed)).collect();
     // On hardware within 5 ms; under QEMU on macOS the host delays timers by tens of ms, so only that they fire.
-    let vm = core::arch::x86_64::__cpuid(1).ecx & 1 << 31 != 0;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::__cpuid;
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::__cpuid;
+    let vm = __cpuid(1).ecx & 1 << 31 != 0;
     let late = if vm { 1_000_000 } else { 15_000 };
     let fine = got == want && us.iter().all(|&u| (10_000..late).contains(&u));
     t.check("timers", fine, &alloc::format!("(10 ms on each cpu took {:?} us; 0 = never woke)", us));
@@ -799,10 +809,21 @@ fn run_all(b: &Bootstrap) -> i32 {
             for _ in 0..200 {
                 let out: u64;
                 // SAFETY: xmm0 is caller-saved and this code uses no other SSE.
+                #[cfg(target_arch = "x86_64")]
                 unsafe {
                     core::arch::asm!("movq xmm0, {}", in(reg) pattern);
                     sys::yield_now();
                     core::arch::asm!("movq {}, xmm0", out(reg) out);
+                }
+                // Without SSE the state is the x87's: a 64-bit integer is exact in a register's mantissa.
+                // SAFETY: the register pushed is popped again, and nothing between uses the x87 stack.
+                #[cfg(target_arch = "x86")]
+                unsafe {
+                    let mut back = 0u64;
+                    core::arch::asm!("fild qword ptr [{}]", in(reg) &pattern, options(nostack));
+                    sys::yield_now();
+                    core::arch::asm!("fistp qword ptr [{}]", in(reg) &mut back, options(nostack));
+                    out = back;
                 }
                 ok &= out == pattern;
             }
@@ -872,4 +893,47 @@ fn log_has(system: Handle, line: &str) -> bool {
 
 fn backing_bytes() -> u64 {
     sys::account_info(Handle(0)).unwrap()[0]
+}
+
+/// Where an executable's header keeps what the malformed-image tests set, in this machine's ELF class, and the
+/// machine number its loader takes.
+#[cfg(target_pointer_width = "64")]
+mod elf_image {
+    pub const CLASS: u8 = 2;
+    pub const WORD: usize = 8;
+    pub const HEADER: u64 = 64;
+    pub const PROGRAM_HEADER: u16 = 56;
+    pub const PHOFF: usize = 32;
+    pub const PHENTSIZE: usize = 54;
+    pub const PHNUM: usize = 56;
+    pub const P_TYPE: usize = 64;
+    pub const P_OFFSET: usize = 72;
+    pub const P_VADDR: usize = 80;
+    pub const P_FILESZ: usize = 96;
+    pub const P_MEMSZ: usize = 104;
+    /// A segment size no image or address space holds.
+    pub const OVERSIZED: u64 = 1 << 36;
+    #[cfg(target_arch = "x86_64")]
+    pub const MACHINE: u16 = 0x3e;
+    #[cfg(target_arch = "aarch64")]
+    pub const MACHINE: u16 = 0xb7;
+    #[cfg(target_arch = "riscv64")]
+    pub const MACHINE: u16 = 0xf3;
+}
+#[cfg(target_pointer_width = "32")]
+mod elf_image {
+    pub const CLASS: u8 = 1;
+    pub const WORD: usize = 4;
+    pub const HEADER: u64 = 52;
+    pub const PROGRAM_HEADER: u16 = 32;
+    pub const PHOFF: usize = 28;
+    pub const PHENTSIZE: usize = 42;
+    pub const PHNUM: usize = 44;
+    pub const P_TYPE: usize = 52;
+    pub const P_OFFSET: usize = 56;
+    pub const P_VADDR: usize = 60;
+    pub const P_FILESZ: usize = 68;
+    pub const P_MEMSZ: usize = 72;
+    pub const OVERSIZED: u64 = 1 << 31;
+    pub const MACHINE: u16 = 3;
 }

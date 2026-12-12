@@ -51,14 +51,8 @@ pub fn run(t: &mut Tally, boot: &Bootstrap) {
     let wrong_type = sys::notify_create().unwrap();
     assert_eq!(sys::system_memory_info(wrong_type), Err(Error::WrongType));
     sys::close(wrong_type).unwrap();
-    let status: i64;
-    // SAFETY: the invalid output address deliberately checks complete copyout validation.
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") dross_abi::sys::SYSTEM_MEMORY_INFO as i64 => status,
-            in("rdi") system.0 as u64, in("rsi") 1u64, inlateout("rdx") 0u64 => _,
-            in("r10") 0u64, in("r8") 0u64, in("r9") 0u64, out("rcx") _, out("r11") _, options(nostack));
-    }
-    assert_eq!(status, Error::InvalidArgs as i64);
+    // The invalid output address deliberately checks complete copyout validation.
+    assert_eq!(sys::raw(dross_abi::sys::SYSTEM_MEMORY_INFO, [system.0 as u64, 1, 0, 0, 0, 0]), Err(Error::InvalidArgs));
     assert!(sys::system_memory_info(system).is_ok());
     t.check("system memory sampling requires supervisor read authority", true, "");
     let account = sys::account_create(system, 8192).unwrap();

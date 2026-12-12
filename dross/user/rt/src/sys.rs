@@ -9,7 +9,7 @@ pub struct Handle(pub u32);
 
 pub type Result<T> = core::result::Result<T, Error>;
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", not(target_vendor = "apple")))))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64", all(target_arch = "aarch64", not(target_vendor = "apple")))))]
 fn syscall(_: u64, _: [u64; 6]) -> Result<u64> {
     // Host builds of crates that use this (gpud-platform's dross backend) never run on dross.
     Err(Error::BadSyscall)
@@ -31,6 +31,29 @@ fn syscall(nr: u64, a: [u64; 6]) -> Result<u64> {
         );
     }
     if status == 0 { Ok(value) } else { Err(Error::from_status(status).unwrap_or(Error::BadSyscall)) }
+}
+
+/// 32-bit x86 has six 64-bit arguments and seven registers: the number goes in EAX and the address of the six
+/// words in EDX. The status comes back in EAX and the value in EDX:ECX.
+#[cfg(target_arch = "x86")]
+#[inline(always)]
+fn syscall(nr: u64, a: [u64; 6]) -> Result<u64> {
+    let (status, low, high): (i32, u32, u32);
+    // SAFETY: the kernel's system call ABI; it reads the six words and preserves every other register.
+    unsafe {
+        core::arch::asm!(
+            "int 0x80",
+            inlateout("eax") (nr | dross_abi::NATIVE) as u32 => status,
+            inlateout("edx") a.as_ptr() => high,
+            lateout("ecx") low,
+            options(nostack),
+        );
+    }
+    if status == 0 {
+        Ok((high as u64) << 32 | low as u64)
+    } else {
+        Err(Error::from_status(status as i64).unwrap_or(Error::BadSyscall))
+    }
 }
 
 pub fn log(s: &str) {

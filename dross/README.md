@@ -6,6 +6,7 @@ matching platform, service, driver, window protocol and app artifacts.
 
 [Native RV64 bring-up](rv64/README.md) covers QEMU and the hardware-tested HiFive Unmatched handoff.
 [AArch64 on QEMU virt](aarch64/README.md) covers the port with virtio devices.
+[32-bit x86](i586/README.md) covers the kernel for PCs with no APIC or SSE, first the Sony VAIO PCG-C1MSX.
 
 See [One architecture for every Dross platform](ARCHITECTURE.md) for the platform contract (what the kernel keeps,
 how devices are described, the standard device-class interfaces, restart and reconnect), the shared code, each

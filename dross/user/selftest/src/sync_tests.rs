@@ -190,7 +190,12 @@ fn heap(t: &mut Tally) {
 
     let zeroed = vec![0u8; 4 * MIB].iter().all(|&byte| byte == 0);
     let mut impossible: Vec<u8> = Vec::new();
-    let refused = impossible.try_reserve_exact(1 << 46).is_err();
+    // More than any account holds, and on a 32-bit machine as much as an allocation can ask for.
+    #[cfg(target_pointer_width = "64")]
+    const IMPOSSIBLE: usize = 1 << 46;
+    #[cfg(target_pointer_width = "32")]
+    const IMPOSSIBLE: usize = isize::MAX as usize;
+    let refused = impossible.try_reserve_exact(IMPOSSIBLE).is_err();
     let still_works = vec![1u8; 2 * MIB][0] == 1;
     t.check("large allocation is zeroed and fails without ending the program", zeroed && refused && still_works, "");
 

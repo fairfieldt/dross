@@ -80,14 +80,8 @@ pub fn run(t: &mut Tally, boot: &Bootstrap) {
     sys::subscription_rearm(q, id).unwrap(); empty(q); sys::notify_signal(n, 1).unwrap(); take(q, id, 13, e::PENDING);
     sys::subscription_cancel(q, id).unwrap(); close(&[wait_only, signal_only, reader, writer]);
     let pending = sys::object_subscribe(q, n, e::PENDING, 99).unwrap();
-    let status: i64;
-    // SAFETY: deliberate invalid output tests transactional dequeue.
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") dross_abi::sys::EVENT_QUEUE_WAIT as i64 => status,
-            in("rdi") q.0 as u64, in("rsi") 1u64, inlateout("rdx") 0u64 => _,
-            in("r10") 0u64, in("r8") 0u64, in("r9") 0u64, out("rcx") _, out("r11") _, options(nostack));
-    }
-    assert_eq!(status, Error::InvalidArgs as i64);
+    // A deliberate invalid output tests transactional dequeue.
+    assert_eq!(sys::raw(dross_abi::sys::EVENT_QUEUE_WAIT, [q.0 as u64, 1, 0, 0, 0, 0]), Err(Error::InvalidArgs));
     take(q, pending, 99, e::PENDING); sys::subscription_cancel(q, pending).unwrap();
     t.check("event WAIT authority grants no operation rights", true, "");
 

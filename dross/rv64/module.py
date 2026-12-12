@@ -6,18 +6,24 @@ from pathlib import Path
 
 
 def compact(data):
-    if (len(data) < 64 or data[:6] != b"\x7fELF\x02\x01"
-            or struct.unpack_from("<HH", data, 16) not in ((2, 243), (2, 183))):
-        raise ValueError("expected a static RV64 or AArch64 executable")
-    ph = struct.unpack_from("<Q", data, 32)[0]
-    width, count = struct.unpack_from("<HH", data, 54)
-    if width != 56 or count == 0 or ph + width * count > len(data):
+    """ELF64 for RV64 and AArch64; ELF32 for 32-bit x86, whose header keeps the same fields at other offsets."""
+    if len(data) >= 64 and data[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<HH", data, 16) in ((2, 243), (2, 183)):
+        # Header size, program header offset field, its width and count, the load fields, section fields to clear.
+        header, ph_at, counts_at, ph_width, ph_format, sections = 64, ("<Q", 32), 54, 56, "<IIQQQQQQ", ((40, 48), (58, 64))
+        fields = lambda entry: (entry[0], entry[2], entry[5], entry[6])
+    elif len(data) >= 52 and data[:6] == b"\x7fELF\x01\x01" and struct.unpack_from("<HH", data, 16) == (2, 3):
+        header, ph_at, counts_at, ph_width, ph_format, sections = 52, ("<I", 28), 42, 32, "<IIIIIIII", ((32, 36), (46, 52))
+        fields = lambda entry: (entry[0], entry[1], entry[4], entry[5])
+    else:
+        raise ValueError("expected a static RV64, AArch64 or 32-bit x86 executable")
+    ph = struct.unpack_from(*ph_at[:1], data, ph_at[1])[0]
+    width, count = struct.unpack_from("<HH", data, counts_at)
+    if width != ph_width or count == 0 or ph + width * count > len(data):
         raise ValueError("invalid program headers")
-    end = max(64, ph + width * count)
+    end = max(header, ph + width * count)
     loads = []
     for i in range(count):
-        kind, _, offset, _, _, filesz, memsz, _ = struct.unpack_from(
-            "<IIQQQQQQ", data, ph + i * width)
+        kind, offset, filesz, memsz = fields(struct.unpack_from(ph_format, data, ph + i * width))
         if kind == 3:
             raise ValueError("native module cannot require an interpreter")
         if kind == 1:
@@ -29,13 +35,12 @@ def compact(data):
         raise ValueError("no load segments")
     out = bytearray(data[:end])
     # Section/debug tables do not participate in native process loading.
-    out[40:48] = b"\0" * 8
-    out[58:64] = b"\0" * 6
+    expected = bytearray(data)
+    for start, stop in sections:
+        out[start:stop] = bytes(stop - start)
+        expected[start:stop] = out[start:stop]
     # Check every loadable byte except the deliberately cleared header fields,
     # including binaries whose first PT_LOAD contains the ELF header itself.
-    expected = bytearray(data)
-    expected[40:48] = out[40:48]
-    expected[58:64] = out[58:64]
     for offset, size in loads:
         if out[offset:offset + size] != expected[offset:offset + size]:
             raise ValueError("load segment changed while compacting")

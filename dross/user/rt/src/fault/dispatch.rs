@@ -36,6 +36,16 @@ impl Registers {
                 lr: 0,
             }
         }
+        // EIP, EBP and ESP, as the kernel's `arch::reg` orders them.
+        #[cfg(target_arch = "x86")]
+        {
+            Self {
+                pc: r[13],
+                fp: r[6],
+                sp: r[16],
+                lr: 0,
+            }
+        }
         #[cfg(target_arch = "aarch64")]
         {
             Self {
@@ -77,6 +87,10 @@ impl Registers {
         {
             original.registers[17] = self.pc;
         }
+        #[cfg(target_arch = "x86")]
+        {
+            original.registers[13] = self.pc;
+        }
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         {
             original.registers[32] = self.pc;
@@ -86,7 +100,7 @@ impl Registers {
 }
 
 pub fn fault_kind(info: FaultInfo) -> Option<u32> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
         match info.exception {
             14 => Some(MEMORY),

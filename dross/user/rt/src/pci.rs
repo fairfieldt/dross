@@ -335,7 +335,7 @@ impl Device {
     /// The device's DMA domain (devices can only reach what is mapped there).
     pub fn dma_space(&self) -> sys::Result<DmaSpace> {
         let (_, hs) = self.pci.call(Request { op: op::DOMAIN, bdf: self.info.bdf as u32, ..Default::default() }, &[])?;
-        Ok(DmaSpace { domain: *hs.first().ok_or(Error::InvalidArgs)?, next: DmaSpace::FIRST, granule: 4096, #[cfg(target_arch="riscv64")] physical: None, group: 0, grouped: Vec::new(), live: (0, 0) })
+        Ok(DmaSpace { domain: *hs.first().ok_or(Error::InvalidArgs)?, next: DmaSpace::FIRST, granule: 4096, #[cfg(any(target_arch="riscv64",target_arch="x86"))] physical: None, group: 0, grouped: Vec::new(), live: (0, 0) })
     }
 
     /// Programs the device's MSI (or MSI-X vector 0) to signal `bits` on `notification` (which stays the
@@ -445,7 +445,7 @@ pub struct DmaSpace {
     domain: Handle,
     next: u64,
     granule: u64,
-    #[cfg(target_arch="riscv64")]
+    #[cfg(any(target_arch="riscv64",target_arch="x86"))]
     physical: Option<(Handle, Vec<(Handle, u64, u64)>)>,
     /// New buffers join this group; zero is the space's lifetime and is never freed.
     group: u32,
@@ -487,7 +487,7 @@ impl DmaSpace {
     /// # Safety
     /// Caller controls the bus master exclusively and retains this space until
     /// halt/BME-off is established. No IOMMU operation falls back to this mode.
-    #[cfg(target_arch="riscv64")]
+    #[cfg(any(target_arch="riscv64",target_arch="x86"))]
     pub unsafe fn trusted_physical(authority: Handle) -> Self {
         Self { domain: Handle(0), next: Self::FIRST, granule: 4096, physical: Some((authority,Vec::new())), group: 0, grouped: Vec::new(), live: (0, 0) }
     }
@@ -495,7 +495,7 @@ impl DmaSpace {
     /// The controller is halted with bus mastering disabled, and all returned
     /// DmaBuffer views must never be used again. Kernel pins survive a crash or
     /// lost owner without this call; reclaim only after proven quiescence.
-    #[cfg(target_arch="riscv64")]
+    #[cfg(any(target_arch="riscv64",target_arch="x86"))]
     pub unsafe fn reclaim_physical_quiescent(&mut self) -> sys::Result<()> {
         let (authority, retained) = self.physical.as_mut().ok_or(Error::WrongType)?;
         for &(memory,ptr,len) in retained.iter() {
@@ -520,14 +520,14 @@ impl DmaSpace {
             let (g, mem, ptr, iova, size) = self.grouped[at];
             if g != group { at += 1; continue; }
             self.grouped.swap_remove(at);
-            #[cfg(target_arch="riscv64")]
+            #[cfg(any(target_arch="riscv64",target_arch="x86"))]
             if let Some((authority,retained)) = self.physical.as_mut() {
                 sys::dma_buffer_reclaim(*authority,mem)?;
                 retained.retain(|r|r.0 != mem);
             } else {
                 sys::dma_unmap(self.domain, iova, size)?;
             }
-            #[cfg(not(target_arch="riscv64"))]
+            #[cfg(not(any(target_arch="riscv64",target_arch="x86")))]
             sys::dma_unmap(self.domain, iova, size)?;
             sys::vm_unmap(ptr, size)?;
             sys::close(mem)?;
@@ -548,7 +548,7 @@ impl DmaSpace {
 
     /// The domain, for callers that place mappings themselves.
     pub fn domain(&self) -> Handle {
-        #[cfg(target_arch="riscv64")]
+        #[cfg(any(target_arch="riscv64",target_arch="x86"))]
         assert!(self.physical.is_none(), "physical DMA has no IOMMU domain");
         self.domain
     }
@@ -570,7 +570,7 @@ impl DmaSpace {
 
     /// As `alloc`, with the device's access (`dross_abi::dma` flags).
     pub fn alloc_with(&mut self, size: usize, access: u64) -> sys::Result<DmaBuffer> {
-        #[cfg(target_arch="riscv64")]
+        #[cfg(any(target_arch="riscv64",target_arch="x86"))]
         if let Some((authority,retained)) = self.physical.as_mut() {
             if access != dma::READ | dma::WRITE { return Err(Error::InvalidArgs); }
             let size = (size as u64).checked_add(4095).ok_or(Error::InvalidArgs)? & !4095;

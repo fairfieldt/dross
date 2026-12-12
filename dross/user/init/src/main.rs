@@ -402,10 +402,15 @@ fn main(boot: Handle) -> i32 {
         let mut bb = Builder::default().handle("module/selftest", sys::dup(img, rights::ALL).unwrap()).handle("resource/com1", com1)
             // The test only maps this x86 MMIO page; it never accesses registers.
             .handle("resource/test-mmio", sys::resource_sub(physical, 0xfec00000, 4096).unwrap())
-            .handle("resource/iommu", sys::dup(b.handle("resource/iommu").unwrap(), rights::ALL).unwrap())
-            .handle("resource/irq", sys::dup(b.handle("resource/irq").unwrap(), rights::ALL).unwrap())
             .handle("account/test", sys::account_create(system, 8192).unwrap())
             .handle("resource/system", sys::dup(system, rights::ALL).unwrap());
+        // A machine may have neither an IOMMU nor message-signalled interrupts (a PC older than both): the
+        // self-test checks what there is.
+        for name in ["resource/iommu", "resource/irq"] {
+            if let Some(resource) = b.handle(name) {
+                bb = bb.handle(name, sys::dup(resource, rights::ALL).unwrap());
+            }
+        }
         if let Some(image) = b.handle("module/posixtest") { bb = bb.handle("module/posixtest", sys::dup(image, rights::ALL).unwrap()); }
         if let Some(launch) = b.handle("personality") {
             let rights = rights::READ | rights::WRITE | rights::TRANSFER;

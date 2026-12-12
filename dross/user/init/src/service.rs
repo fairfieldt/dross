@@ -379,6 +379,8 @@ const MACHINE: u16 = 0xb7;
 const MACHINE: u16 = 0x3e;
 #[cfg(target_arch = "riscv64")]
 const MACHINE: u16 = 0xf3;
+#[cfg(target_arch = "x86")]
+const MACHINE: u16 = 3;
 
 /// What tells one shipped build from another: the file's exact length and its SHA-256.
 type Build = (u64, [u8; 32]);

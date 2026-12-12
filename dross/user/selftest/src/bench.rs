@@ -64,7 +64,7 @@ fn mhz() -> u64 {
         // SAFETY: only arithmetic on the two registers named.
         unsafe {
             core::arch::asm!("2:", ".rept 100", "add {x}, 1", ".endr", "dec {n}", "jnz 2b",
-                x = inout(reg) 0u64 => _, n = inout(reg) LOOPS => _, options(nomem, nostack));
+                x = inout(reg) 0usize => _, n = inout(reg) LOOPS as usize => _, options(nomem, nostack));
         }
         let ns = (sys::clock() - start).max(1);
         best = best.max(LOOPS * 100 * 1000 / ns);
