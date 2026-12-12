@@ -24,6 +24,13 @@ test = false
 bench = false
 
 [[bin]]
+name = "pcid-pccheck"
+path = "src/bin/pccheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
 name = "apple-pcie-inventory"
 path = "src/bin/apple-inventory.rs"
 required-features = ["native"]

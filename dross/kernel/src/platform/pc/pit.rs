@@ -18,6 +18,8 @@ const PORT_B: u16 = 0x61;
 
 /// The deadline (time stamp counter) the next interrupt is for: `u64::MAX` for none, 0 before the first.
 static ARMED: AtomicU64 = AtomicU64::new(0);
+/// A second deadline, the interrupt controller's for a line it is holding shut (`irq.rs`): `u64::MAX` for none.
+static HOLD: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Timer ticks per counter tick, times 2^32.
 static PIT_PER_TICK: AtomicU64 = AtomicU64::new(0);
 /// Counter ticks in the longest stretch one count covers, less a margin.
@@ -60,7 +62,9 @@ pub fn init(tsc_hz: u64) {
     ARMED.store(u64::MAX, Ordering::Relaxed);
 }
 
+/// Counts toward `at` or the held lines' deadline, whichever is first.
 fn program(at: u64) {
+    let at = at.min(HOLD.load(Ordering::Relaxed));
     if at == u64::MAX {
         // Nothing stops a count that is running; its interrupt finds no deadline and arms nothing.
         return;
@@ -91,17 +95,29 @@ pub fn arm(at: u64) {
 pub fn disarm() {
     arm(u64::MAX);
 }
-/// IRQ 0. True when the armed deadline has come. Otherwise the next stretch toward it is counting, or the count was
-/// one that a later `disarm` left running.
+/// The held lines' next deadline, replacing the last: `u64::MAX` when none is held. The interrupt that comes of it
+/// is `irq.rs`'s to act on; the scheduler's deadline counts on as it was.
+pub fn hold_until(at: u64) {
+    HOLD.store(at, Ordering::Relaxed);
+    let armed = ARMED.load(Ordering::Relaxed);
+    program(if armed == 0 { u64::MAX } else { armed });
+}
+/// As `hold_until`, keeping an earlier deadline.
+pub fn hold_by(at: u64) {
+    if HOLD.load(Ordering::Relaxed) > at {
+        hold_until(at);
+    }
+}
+/// IRQ 0. True when the scheduler's deadline has come. Otherwise the next stretch toward it or toward a held line's
+/// deadline is counting, or the count was one that a later `disarm` left running.
 pub fn fired() -> bool {
     let at = ARMED.load(Ordering::Relaxed);
-    if at == u64::MAX {
-        return false;
-    }
-    if at > rdtsc() {
+    if at == u64::MAX || at > rdtsc() {
         program(at);
         return false;
     }
     ARMED.store(u64::MAX, Ordering::Relaxed);
+    // The scheduler arms its next deadline when it has one; a held line's counts on meanwhile.
+    program(u64::MAX);
     true
 }

@@ -13,6 +13,8 @@ pub const COMMAND: u16 = 4;
 /// Memory, bus master and INTx disable: all a driver may change in the command register.
 pub const COMMAND_DRIVER_BITS: u32 = 1 << 1 | 1 << 2 | 1 << 10;
 pub const COMMAND_MASTER: u32 = 1 << 2;
+/// Keeps the function's interrupt pin off its line (PCI 2.3; older functions have no such bit).
+pub const COMMAND_INTX_OFF: u32 = 1 << 10;
 
 pub trait ConfigSpace {
     fn read32(&mut self, bdf: u16, offset: u16) -> u32;
@@ -25,6 +27,30 @@ pub trait ConfigSpace {
     fn release_msi(&mut self) -> Result<(), Error> { Ok(()) }
     /// Whether nothing else has placed BARs on this host: QEMU's.
     fn unassigned(&self) -> bool {
+        false
+    }
+    /// Whether interrupts here are wired lines that functions share, and not messages (a PC with no APIC).
+    fn wired(&self) -> bool {
+        false
+    }
+    /// On a wired host: the line the function's pin is on, bound to signal `bits` on `notification`.
+    fn bind_line(&mut self, _bdf: u16, _notification: Handle, _bits: u64) -> Result<Handle, Error> {
+        Err(Error::NotFound)
+    }
+    /// The command register of function `bdf` once stopped, from what it was: none of the driver's bits.
+    fn stopped(&mut self, _bdf: u16, command: u32) -> u32 {
+        command & !COMMAND_DRIVER_BITS
+    }
+    /// The command register bits a driver may change.
+    fn driver_bits(&self) -> u32 {
+        COMMAND_DRIVER_BITS
+    }
+    /// I/O space, on a host that has it: what I/O BARs are grants of.
+    fn io_space(&self) -> Option<Handle> {
+        None
+    }
+    /// Whether functions go on decoding their memory and ports while their BARs are sized.
+    fn sizes_decoding(&self) -> bool {
         false
     }
 }
@@ -107,11 +133,15 @@ pub fn capability(config: &mut impl ConfigSpace, bdf: u16, id: u8) -> Option<u16
     None
 }
 
-/// A type-0 function's BARs, sized with decoding off, as bus addresses.
+/// A type-0 function's BARs, as bus addresses, sized with decoding off unless the host has them sized as they
+/// decode (`ConfigSpace::sizes_decoding`).
 pub fn size_bars(config: &mut impl ConfigSpace, bdf: u16) -> [Bar; 6] {
     let mut bars = [Bar::default(); 6];
     let command = config.read32(bdf, COMMAND) & 0xffff;
-    config.write16(bdf, COMMAND, (command & !3) as u16);
+    let quiet = !config.sizes_decoding();
+    if quiet {
+        config.write16(bdf, COMMAND, (command & !3) as u16);
+    }
     let mut i = 0;
     while i < 6 {
         let at = 0x10 + i as u16 * 4;
@@ -147,7 +177,9 @@ pub fn size_bars(config: &mut impl ConfigSpace, bdf: u16) -> [Bar; 6] {
         bars[i] = Bar { phys, size: (!mask).wrapping_add(1), flags };
         i += if wide { 2 } else { 1 };
     }
-    config.write16(bdf, COMMAND, command as u16);
+    if quiet {
+        config.write16(bdf, COMMAND, command as u16);
+    }
     bars
 }
 
@@ -274,7 +306,8 @@ pub fn register_bar(config: &mut impl ConfigSpace, bdf: u16, windows: &[Window])
 /// Turns the function's driver bits off: nothing masters the bus once this is done.
 pub fn stop_function(config: &mut impl ConfigSpace, bdf: u16) {
     let command = config.read32(bdf, COMMAND) & 0xffff;
-    config.write16(bdf, COMMAND, (command & !COMMAND_DRIVER_BITS) as u16);
+    let stopped = config.stopped(bdf, command);
+    config.write16(bdf, COMMAND, stopped as u16);
 }
 
 /// The part of pcid's protocol a driver of one function uses.
@@ -289,6 +322,8 @@ pub struct Broker<C: ConfigSpace> {
     interrupts: Option<msix::Enabled>,
     /// A plain MSI route, for a function with no MSI-X: the notification it signals.
     msi_route: Option<Handle>,
+    /// On a wired host: the driver has the function's line, and the pin is let onto it.
+    line: bool,
     msi: Option<u16>,
     msix: Option<u16>,
     /// Serves the whole function (`function`), not BAR 0 and the command register alone (`new`).
@@ -299,13 +334,13 @@ pub struct Broker<C: ConfigSpace> {
 
 impl<C: ConfigSpace> Broker<C> {
     pub fn new(config: C, bdf: u16, class: u32, info: Info, resource: Handle) -> Self {
-        Self { config, bdf, class, info, resource, bar_resources: [resource; 6], interrupts: None, msi_route: None, msi: None, msix: None, whole: false, rom: None }
+        Self { config, bdf, class, info, resource, bar_resources: [resource; 6], interrupts: None, msi_route: None, line: false, msi: None, msix: None, whole: false, rom: None }
     }
     /// A broker for a whole function: every memory BAR, each in its own window, and configuration writes as pcid
     /// allows them (not the IDs, BARs, ROM, or the MSI and MSI-X capabilities).
     pub fn function(mut config: C, info: Info, bar_resources: [Handle; 6]) -> Self {
         let (msi, msix) = (capability(&mut config, info.bdf, 0x05), capability(&mut config, info.bdf, 0x11));
-        Self { bdf: info.bdf, class: info.class, resource: bar_resources[0], bar_resources, info, config, interrupts: None, msi_route: None, msi, msix, whole: true, rom: None }
+        Self { bdf: info.bdf, class: info.class, resource: bar_resources[0], bar_resources, info, config, interrupts: None, msi_route: None, line: false, msi, msix, whole: true, rom: None }
     }
     /// What a driver may write, by pcid's rule (pcid main.rs `write_allowed`). A broker made with `new` takes only the
     /// command register's driver bits.
@@ -329,6 +364,15 @@ impl<C: ConfigSpace> Broker<C> {
         self.disable_irqs().map(|_| ())
     }
     fn disable_irqs(&mut self) -> Result<u64, Error> {
+        if self.line {
+            // The pin comes off the line, where the function has the bit for it. The binding is the driver's
+            // handle and goes with the driver; a function too old for the bit is quiet once its driver's next
+            // run has reset it, and until then the kernel holds a line that won't go quiet to a slow rate.
+            let command = self.config.read32(self.bdf, COMMAND) & 0xffff;
+            self.config.write16(self.bdf, COMMAND, (command | COMMAND_INTX_OFF) as u16);
+            self.line = false;
+            return Ok(0);
+        }
         if let (Some(at), Some(notification)) = (self.msi, self.msi_route) {
             let control = (self.config.read32(self.bdf, at) >> 16) as u16;
             self.config.write16(self.bdf, at + 2, control & !1);
@@ -366,7 +410,8 @@ impl<C: ConfigSpace> Broker<C> {
             }
             op::CONFIG_WRITE if own && request.a == COMMAND as u64 && width == 2 => {
                 let current = self.config.read32(self.bdf, COMMAND) & 0xffff;
-                let value = current & !COMMAND_DRIVER_BITS | request.c as u32 & COMMAND_DRIVER_BITS;
+                let bits = self.config.driver_bits();
+                let value = current & !bits | request.c as u32 & bits;
                 self.config.write16(self.bdf, COMMAND, value as u16);
                 (Ok(0), Vec::new(), None)
             }
@@ -394,6 +439,17 @@ impl<C: ConfigSpace> Broker<C> {
                 },
                 None => (Err(Error::NotFound), Vec::new(), None),
             },
+            // An I/O BAR, on a host with I/O space: its ports as a grant, which the driver enables for itself.
+            op::MAP_BAR if own && self.whole && request.a < 6 && self.info.bars[request.a as usize].flags & Bar::IO != 0 => {
+                let bar = self.info.bars[request.a as usize];
+                if bar.size == 0 || self.config.io_space().is_none() {
+                    return (Err(Error::InvalidArgs), Vec::new(), None);
+                }
+                match sys::resource_sub(self.bar_resources[request.a as usize], bar.phys, bar.size) {
+                    Ok(ports) => (Ok(0), Vec::new(), Some(ports)),
+                    Err(error) => (Err(error), Vec::new(), None),
+                }
+            }
             op::MAP_BAR if own && (request.a == 0 || self.whole && request.a < 6) => {
                 let bar = self.info.bars[request.a as usize];
                 if bar.size == 0 || bar.flags & Bar::IO != 0 {
@@ -457,10 +513,34 @@ impl<C: ConfigSpace> Broker<C> {
         Ok(token)
     }
 
+    /// The function's wired line, for a host with no messages: the reply's handle is the line's binding.
+    fn enable_line(&mut self, notification: Handle, bits: u64, index: u64) -> Result<Handle, Error> {
+        if index != 0 || bits == 0 {
+            return Err(Error::InvalidArgs);
+        }
+        if self.line {
+            return Err(Error::Busy);
+        }
+        let irq = self.config.bind_line(self.bdf, notification, bits)?;
+        let command = self.config.read32(self.bdf, COMMAND) & 0xffff;
+        self.config.write16(self.bdf, COMMAND, (command & !COMMAND_INTX_OFF) as u16);
+        self.line = true;
+        Ok(irq)
+    }
+
     /// One request and the handles it carried: the reply's status, payload and handle.
     pub fn request(&mut self, request: Request, handles: &[Handle]) -> (Result<u64, Error>, Vec<u8>, Option<Handle>) {
         let irq_request = matches!(request.op, op::MSI | op::MSI_VECTOR)
             && request.bdf == self.bdf as u32 && handles.len() == 1 && self.interrupts.is_none();
+        if irq_request && self.whole && self.config.wired() {
+            let bound = self.enable_line(handles[0], request.a, request.c);
+            // The binding holds the notification itself.
+            let _ = sys::close(handles[0]);
+            return match bound {
+                Ok(irq) => (Ok(op::WIRED), Vec::new(), Some(irq)),
+                Err(error) => (Err(error), Vec::new(), None),
+            };
+        }
         if irq_request
             && self.msix.is_none() && self.whole {
             return match self.enable_msi(handles[0], request.a, request.c) {

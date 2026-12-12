@@ -169,8 +169,9 @@ pub mod pm {
 
 pub mod power {
     //! Ending a run. Under QEMU, its debug-exit device. On the machine: ACPI S5 to power off, and to restart the
-    //! FADT's reset register if it has one, then the keyboard controller's reset line, then port 0xcf9.
-    use core::sync::atomic::{AtomicU64, Ordering};
+    //! FADT's reset register if it has one, then the keyboard controller's reset line, then port 0xcf9, then a
+    //! fault the CPU can't deliver.
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     use crate::cpu::{inb, inw, outb, outl, outw};
 
@@ -179,6 +180,10 @@ pub mod power {
     /// S5's PM1 control writes: PM1a port in bits 0-15, PM1b port (0 for none) in 16-31, SLP_TYPa in 32-39, SLP_TYPb
     /// in 40-47, and bit 63 set.
     static SOFT_OFF: AtomicU64 = AtomicU64::new(0);
+    /// How the firmware is told to hand over power management: bit 31, the command port << 8 | the value to write.
+    static ACPI_ENABLE: AtomicU32 = AtomicU32::new(0);
+    /// PM1 control's bit that says the hand-over is done.
+    const SCI_EN: u16 = 1;
     const SLP_TYP_SHIFT: u16 = 10;
     const SLP_TYP_MASK: u16 = 7 << SLP_TYP_SHIFT;
     const SLP_EN: u16 = 1 << 13;
@@ -191,6 +196,9 @@ pub mod power {
             let value = 1 << 63 | (type_b as u64) << 40 | (type_a as u64) << 32 | (pm1b as u64) << 16 | pm1a as u64;
             SOFT_OFF.store(value, Ordering::Relaxed);
         }
+    }
+    pub fn set_acpi_enable(port: u16, value: u8) {
+        ACPI_ENABLE.store(1 << 31 | (port as u32) << 8 | value as u32, Ordering::Relaxed);
     }
     /// The reason the firmware gets with the next `reset` (`dross_abi::restart`): nothing here can carry one.
     pub fn set_restart_reason(reason: u64) -> Result<(), dross_abi::Error> {
@@ -229,6 +237,9 @@ pub mod power {
             outb(0xcf9, 0x02);
             outb(0xcf9, 0x06);
             crate::time::delay_us(100_000);
+            // Last, what every PC answers by resetting: an exception with no table to deliver it or the double
+            // fault after it.
+            crate::cpu::fault_without_handlers();
         }
         crate::println!("pc: restart unavailable: no reset request worked; halted");
         crate::cpu::halt_forever()
@@ -242,6 +253,26 @@ pub mod power {
         let s5 = SOFT_OFF.load(Ordering::Relaxed);
         if s5 != 0 {
             let ports = [(s5 as u16, (s5 >> 32) as u8), ((s5 >> 16) as u16, (s5 >> 40) as u8)];
+            // A BIOS that still has power management to itself (no ACPI service has taken it) needn't act on the
+            // sleep registers. Take it first, as ACPI says to, and give the BIOS three seconds to say it is done;
+            // then try the sleep either way.
+            let enable = ACPI_ENABLE.load(Ordering::Relaxed);
+            // SAFETY: PM1a control, and the firmware's own command port with the value it names for this.
+            unsafe {
+                if enable != 0 && inw(s5 as u16) & SCI_EN == 0 {
+                    outb((enable >> 8) as u16, enable as u8);
+                    let mut waited = 0;
+                    while inw(s5 as u16) & SCI_EN == 0 && waited < 300 {
+                        crate::time::delay_us(10_000);
+                        waited += 1;
+                    }
+                    if inw(s5 as u16) & SCI_EN != 0 {
+                        crate::println!("pc: the firmware handed over power management for the power-off");
+                    } else {
+                        crate::println!("pc: the firmware kept power management for 3 s after being asked for it");
+                    }
+                }
+            }
             // SAFETY: the PM1 control ports and sleep types the firmware describes; this ends everything. SLP_TYP is
             // set first, then SLP_EN with it, as ACPI orders the writes; PM1b (if any) with PM1a.
             unsafe {
@@ -333,6 +364,14 @@ extern "C" fn boot_cpu(state: u64) -> ! {
     // SAFETY: `pc_boot` passed its frame's state, which stays put.
     let boot = unsafe { &*(state as *const Boot) };
     cpu::init();
+    // With the IDT loaded, what CPUID alone couldn't settle.
+    let hidden = cpu::unhide_features();
+    if hidden != 0 {
+        crate::println!("cpu: the BIOS hides feature flags {hidden:#010x}; now {}", cpu::Features::detect());
+    }
+    cpu::Features::detect().require_atomics();
+    #[cfg(feature = "audit-test")]
+    cpu::audit_test();
     // SAFETY: linker symbols; only their addresses are used.
     let (text_end, rodata_end) = (&raw const __text_end as u64, &raw const __rodata_end as u64);
     paging::init_kernel_space(boot.limit, DIRECT_MAP + (1 << 20), text_end, rodata_end);
@@ -499,10 +538,11 @@ fn start_init(boot: &Boot, acpi: Option<&firmware::Acpi>, display: Option<&multi
     }
     let features = cpu::Features::detect();
     text.push_str(&alloc::format!(
-        "platform pc\ncpus 1\ncpu-vendor {}\nhypervisor {}\nboot-epoch {epoch}\npci-config ports\ndevice-memory-floor {:#x}\n",
+        "platform pc\ncpus 1\ncpu-vendor {}\nhypervisor {}\nboot-epoch {epoch}\npci-config ports\ndevice-memory-floor {:#x}\nirq-level-lines {:#x}\n",
         features.brand(),
         features.hypervisor as u8,
-        device_memory_floor()
+        device_memory_floor(),
+        crate::irq::level_lines()
     ));
     let command_line = boot.info.command_line();
     if !command_line.is_empty() && !command_line.contains('\n') {

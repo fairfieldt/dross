@@ -12,8 +12,8 @@ and its machine code `kernel/src/platform/pc/`.
 
 ```sh
 cd dross
-./i586/build.sh                                   # target/i586/dross and target/i586/selftest.bundle
-./i586/run-qemu.sh target/i586/dross target/i586/selftest.bundle target/i586/serial.log
+./i586/build.sh                                   # target/i586/selftest.kernel and target/i586/selftest.bundle
+./i586/run-qemu.sh target/i586/selftest.kernel target/i586/selftest.bundle target/i586/serial.log
 ```
 
 `build.sh` needs a nightly-capable Rust (it builds `core` and `alloc` for the two targets) and Python 3.
@@ -26,6 +26,9 @@ A bundle of other programs, with an `init.conf` to start them, for a driver's te
 ```sh
 ./i586/build.sh bundle NAME path/to/init.conf PACKAGE[=BINARY]... [MODULE=path/to/file]...
 ```
+
+Each build leaves `NAME.kernel` beside `NAME.bundle`, and they go together: the self-tests' kernel carries the
+audits, and a plain bundle's kernel is built without them. (`target/i586/dross` is whichever was built last.)
 
 From a machine with no KVM, `run-remote.sh` copies a build to a directory of the caller's own on one that has it,
 boots it there and brings the log back:
@@ -42,6 +45,17 @@ VGA text or a 32-bit framebuffer the loader set, ACPI tables (for power off and 
 service).
 
 It never uses an APIC, an HPET, PAE, global pages, SYSENTER or SSE, whether or not the CPU has them.
+
+A Transmeta BIOS can hide feature flags from CPUID. The kernel reads them once with nothing hidden, as Linux
+does, and puts the BIOS's mask back (`cpu::unhide_features`); if CMPXCHG8B's flag still isn't shown it runs the
+instruction to see. Either is in the log (`cpu: the BIOS hides feature flags ...`).
+
+The first megabyte is never allocated, whatever the BIOS's map says of it: the BIOS's own data is there, and
+system management code goes on writing to it (USB keyboard emulation keeps its state there).
+
+Power off is ACPI S5, after asking the firmware for power management if no ACPI service has yet. Restart tries
+the ACPI reset register, the keyboard controller's reset line, port 0xCF9, and last a fault the CPU cannot
+deliver.
 
 ## Boot
 
@@ -92,6 +106,12 @@ several owners, because a PC of this age routes all its PCI devices to one or tw
 masked, every owner is told, and it opens again when all of them have answered with `IRQ_ACK`
 (`platform/pc/irq.rs`). There are no message-signalled interrupts.
 
+A level-triggered line fires again the moment it opens while any device on it still asks: one whose driver has
+gone or never came. Before the kernel opens a line it reads the controller's request register, and a line found
+still asking 1024 times running is held shut for a millisecond after each further interrupt, until it is once
+found quiet. The other devices on the line are served a little late, and the machine keeps running. The log
+names the line (`irq: line 9 still asked after its owners answered ...`).
+
 The clock is the time stamp counter, measured against the 8254 at boot. The 8254's channel 0 gives the
 scheduler its one-shot timer (`platform/pc/pit.rs`).
 
@@ -101,6 +121,35 @@ Drivers are user programs, as everywhere (ARCHITECTURE.md). The kernel keeps por
 0xA0-0xA1 and 0x4D0-0x4D1 (the interrupt controllers and the timer) from `IOPORT_ENABLE`. There is no IOMMU:
 a driver that does DMA holds `resource/dma-physical` (`dma coherent-physical`), which gives it pinned memory and
 its physical address, as on the HiFive Unmatched.
+
+### PCI
+
+pcid owns PCI here as everywhere, through the configuration ports 0xCF8 and 0xCFC (`user/pcid/src/pc.rs`), and
+drivers use it with the same calls (`dross_rt::pci`). What differs from a machine with ECAM and an IOMMU:
+
+- Everything is where the BIOS put it. pcid moves no BAR and routes no interrupt; a BAR the BIOS left unassigned
+  is not offered.
+- An I/O BAR is a range of ports: `Device::io_bar(n)` gives a `dross_rt::port::Ports`.
+- A function's interrupt is the wired line the BIOS routed its pin to. `Device::enable_msi` returns it
+  (`IrqEvent::is_wired`), and other functions are usually on the same line, so a driver gets interrupts that
+  aren't its device's and must answer each one once its own device is quiet: `IrqEvent::wait` does, and
+  `IrqEvent::ack` is for a driver with a wait of its own.
+- An IDE controller in compatibility mode interrupts on ISA lines 14 and 15, not through its pin: its driver
+  has those lines and the task-file ports from its `init.conf` line, and asks pcid only for the bus-master BAR.
+- A stopped function has bus mastering off and its pin held off the line (PCI 2.3's bit, where it exists);
+  memory and port decoding are left as they were.
+- pcid never writes register 0x79 of ALi's M1533 bridge, which hangs a Sony C1.
+
+The check for all of this is `pcid-pccheck`, against QEMU's `edu` devices, RTL8139 and IDE controller:
+
+```sh
+./i586/build.sh bundle pccheck user/pcid/tests/pc.conf pcid pcid=pcid-pccheck
+./i586/run-remote.sh HOST DIR pccheck target/i586/pccheck.serial.log \
+    -nic none -device edu,addr=4 -device edu,addr=8 -device rtl8139,addr=5
+```
+
+The two `edu` devices are four slots apart so that QEMU routes them to one line; the check leaves one asking to
+see the line held.
 
 On a Crusoe the Code Morphing Software keeps the top of installed RAM for itself and leaves it out of the
 BIOS's memory map. The kernel refuses that range as device memory and tells pcid where device memory may start
