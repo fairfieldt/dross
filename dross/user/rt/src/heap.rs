@@ -10,12 +10,13 @@ use core::{
 use dross_abi::vm;
 use linked_list_allocator::Heap;
 
-/// An arena is pinned memory from the moment it is added, however little of it the program then uses. A 32-bit
-/// machine has at most 512 MiB for all its programs (the kernel's direct map), so its arenas are an eighth the size.
+/// An arena is pinned memory from the moment it is added, however little of it the program then uses, and every
+/// program starts with one. A 32-bit machine has at most 512 MiB for all its programs (the kernel's direct map), so its
+/// arenas are an eighth the size.
 #[cfg(target_pointer_width = "64")]
-const ARENA: usize = 16 << 20;
+pub const ARENA: usize = 16 << 20;
 #[cfg(target_pointer_width = "32")]
-const ARENA: usize = 2 << 20;
+pub const ARENA: usize = 2 << 20;
 const MAX_ARENAS: usize = 64;
 const LARGE: usize = 1 << 20;
 const PAGE: usize = 4096;
