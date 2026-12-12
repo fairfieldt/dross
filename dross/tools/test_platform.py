@@ -770,6 +770,28 @@ class VaioDross(unittest.TestCase):
         self.assertEqual((out/'kernel.1.log').read_text(), 'log\n')
         self.assertEqual(json.loads((out/'result.json').read_text())['error'], 'trial failed')
 
+    def test_to_xp_marks_the_slots_then_restarts_and_waits_for_xp(self):
+        commands = []
+
+        def command(name, line, timeout=60):
+            commands.append(line)
+            return (0, 'other once: the next start is the other system\'s (request 3)\n' if line.startswith('cat') else '')
+        with mock.patch.object(platform, 'say'), mock.patch.object(platform.time, 'sleep'), \
+                mock.patch.object(platform, 'vaio_state', return_value=state(100, slots())), \
+                mock.patch.object(platform, 'dross_command', side_effect=command), \
+                mock.patch.object(platform, 'xp_telnet_answers', side_effect=[False, True]), \
+                mock.patch.object(platform.subprocess, 'run') as ssh:
+            platform.vaio_to_xp('vaio')
+        self.assertIn('echo xp > /disk/.dross-boot/update/other-once', commands[0])
+        self.assertTrue(commands[0].endswith('initctl restart boot-update'))
+        self.assertEqual(ssh.call_args.args[0][-1], 'reboot')
+
+    def test_to_xp_refuses_during_an_unconfirmed_trial(self):
+        with mock.patch.object(platform, 'vaio_state', return_value=state(100, slots('trial', BOOT, OLD, f'{BOOT}-2'))), \
+                mock.patch.object(platform, 'dross_command') as command, self.assertRaises(SystemExit):
+            platform.vaio_to_xp('vaio')
+        command.assert_not_called()
+
     def test_stop_restarts_into_the_installed_build(self):
         self.installed()
         out = self.state/'vaio/sessions/s'

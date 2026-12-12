@@ -524,6 +524,10 @@ class Unattended(unittest.TestCase):
         self.assertIn('if [ "${dross_tried}" = "${dross_trial}" ]; then', menu)
         self.assertIn('multiboot (dross_image)/kernel restart=cycle dross-boot-slot=${dross_slot}', menu)
         self.assertIn('set fallback=dross-previous', menu)
+        # Dross's request for XP once: a number GRUB hasn't acted on, saved before the start it gives.
+        self.assertIn('load_env -f (dross_slots)/dross/other-once dross_other', menu)
+        self.assertLess(menu.index('save_env -f /dross/grubenv dross_xp_seen'), menu.index('set dross_slot=boot'))
+        self.assertIn(' dross_xp_seen\n', menu[menu.index('load_env -f /dross/grubenv'):])
         # A kit's run is followed by XP even where Dross from D: is the default.
         self.assertLess(menu.index('if [ "${dross_next}" = "xp" ]'), menu.index('elif [ "${dross_default}" = "dross" ]'))
 

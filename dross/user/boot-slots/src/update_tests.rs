@@ -1,7 +1,7 @@
 //! boot-update's apply mode end to end, against a FAT partition in memory and a staging folder in a map: what
 //! ship.py --boot stages, what boot-update installs, and how the next starts settle a trial.
 use super::tests::{contents, formatted, image, sha};
-use super::update::{PENDING, RESULT, SLOTS, STAGED, Staging, Start, apply};
+use super::update::{OTHER_REQUEST, PENDING, RESULT, SLOTS, STAGED, Staging, Start, apply};
 use super::*;
 use std::collections::BTreeMap;
 use std::string::String as StdString;
@@ -215,4 +215,25 @@ fn every_start_reports_what_the_next_one_loads() {
     assert!(folder.result().starts_with("trial failed"), "{}", folder.result());
     assert!(report(&folder).starts_with(&format!("slot previous\nboot 2000000 {}\n", hex(&sha(&old)))), "{}", report(&folder));
     assert!(report(&folder).ends_with("trial none\nrollback no\n"), "{}", report(&folder));
+}
+
+#[test]
+fn a_request_for_the_other_system_marks_one_start_each_time() {
+    let fs = open(formatted(70000)).unwrap();
+    let mut folder = Folder::default();
+    folder.stage(&image(2_000_000, 6), false);
+    run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).unwrap();
+    let marker = |fs: &FileSystem<Disk<super::tests::Ram>>| StdString::from_utf8(contents(fs, OTHER_ONCE)).unwrap();
+    for number in 1..=2 {
+        folder.files.insert(OTHER_REQUEST.into(), b"xp\n".to_vec());
+        let status = run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).unwrap();
+        // The request is taken, the marker is a GRUB environment block with the next number, and the slots stay.
+        assert!(!folder.files.contains_key(OTHER_REQUEST));
+        assert_eq!(folder.result(), format!("other once: the next start is the other system's (request {number})\n"));
+        let text = marker(&fs);
+        assert_eq!(text.len(), TRIAL_BYTES);
+        assert!(text.starts_with("# GRUB Environment Block\n"), "{text}");
+        assert!(text.contains(&format!("\ndross_other={number}\n")), "{text}");
+        assert_eq!((status.boot, status.trial), (Some(2_000_000), false));
+    }
 }

@@ -40,6 +40,7 @@ from this machine, fetched there by a small VBScript; the server listens only wh
                               (once: Dross at home on D:, the default at every start; see above)
   xp.py restart [--xp-restart]
                               (leaves XP for GRUB's default: Dross from D: once `resident` has run)
+  xp.py from-dross            (the other way: Dross from D:, over SSH, restarts into XP once; tools/platform.py)
   xp.py boot KERNEL BUNDLE [--args WORDS] [--end cycle|reset] [--watchdog-minutes N] [--xp-restart]
                               (one run of a kit with nobody there; back in XP after)
   xp.py run COMMAND...        (one cmd.exe command line, for looking around)
@@ -50,6 +51,7 @@ from this machine, fetched there by a small VBScript; the server listens only wh
 import argparse
 import hashlib
 import http.server
+import importlib.util
 import os
 from pathlib import Path
 import re
@@ -158,7 +160,7 @@ def grub_cfg(halt=False):
     return menu + f"""
 # /dross: what an older xp.py's `boot` left there, for a grubenv without dross_kit.
 set dross_kit=/dross
-load_env -f /dross/grubenv dross_once dross_args dross_watchdog dross_default dross_next dross_kit dross_tried
+load_env -f /dross/grubenv dross_once dross_args dross_watchdog dross_default dross_next dross_kit dross_tried dross_xp_seen
 
 # One run for vaio/xp.py `start`, of the kit in dross_kit ({KIT_GRUB} for a kit): the kernel restarts the machine when the
 # run ends, passed or failed (end=reset), by switching it off for the clock's alarm (restart=cycle), and draws large
@@ -183,6 +185,19 @@ set dross_resident=
 search --no-floppy --file --set=dross_slots /dross/boot.img
 if [ -n "${{dross_slots}}" ]; then
     loopback dross_slots (${{dross_slots}})/dross/boot.img
+    # Dross asked for XP once (boot-slots' other_once, through tools/platform.py's vaio_to_xp): a request number not
+    # yet seen here is this start's, and is spent by saving it.
+    if [ -f (dross_slots)/dross/other-once ]; then
+        set dross_other=
+        load_env -f (dross_slots)/dross/other-once dross_other
+        if [ -n "${{dross_other}}" ]; then
+            if [ "${{dross_other}}" != "${{dross_xp_seen}}" ]; then
+                set dross_xp_seen="${{dross_other}}"
+                save_env -f /dross/grubenv dross_xp_seen
+                set dross_next=xp
+            fi
+        fi
+    fi
     set dross_slot=boot
     if [ -f (dross_slots)/dross/rollback ]; then
         set dross_slot=previous
@@ -1183,6 +1198,7 @@ def main():
     rs.add_argument('g2ldr', type=Path)
     rs.add_argument('g2ldr_mbr', type=Path)
     rs.add_argument('--data', type=Path, help="the build's data.img, only if C: has no data disk to copy")
+    commands.add_parser('from-dross')
     rr = commands.add_parser('restart')
     rr.add_argument('--xp-restart', action='store_true', help='XP restarts the machine itself (the BIOS then stops '
                     'at "0211: Keyboard error" until F1 is pressed)')
@@ -1203,6 +1219,13 @@ def main():
                    'off and on (its restarts stop in the BIOS at "0211: Keyboard error" until F1 is pressed)')
     b.add_argument('--restart-driver', type=Path, default=RESTART_DRIVER_BUILT, help='the DrossRestart driver to load')
     args = parser.parse_args()
+    if args.command == 'from-dross':
+        # Dross answers here, not XP: tools/platform.py has its keys.
+        spec = importlib.util.spec_from_file_location('platform_tool', ROOT / 'tools/platform.py')
+        platform = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(platform)
+        platform.vaio_to_xp('vaio')
+        return
     xp = connect(args.host)
     try:
         if args.command == 'status':

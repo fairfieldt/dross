@@ -1012,6 +1012,50 @@ def stop_vaio_dross(name, session):
     say(f'{name}: stopped; Dross is back from the installed build ({slots["slot"]} image) {away:.0f} s after the reboot')
 
 
+def vaio_to_xp(name):
+    """Restarts the VAIO from its Dross into Windows XP once, for a kit (vaio/xp.py boot) or anything else XP does:
+    boot-update marks the slots for it (boot-slots' other_once), GRUB's next start is XP's entry, and every start
+    after that GRUB's default again (`xp.py restart` from XP, or a kit's run, comes back). Returns once XP answers."""
+    if active_session(name):
+        raise SystemExit(f'{name} is running a session; cargo xtask stop {name} first')
+    state = vaio_state(name)
+    if state is None:
+        raise SystemExit(vaio_unreachable(name))
+    slots = state['slots']
+    if slots is None:
+        raise SystemExit(f'{name}: Dross answers but is not running from D:\'s boot slots (a kit?); choose XP in GRUB\'s '
+                         'menu at the machine')
+    if slots['slot'] == 'trial' and slots['trial']:
+        raise SystemExit(f'{name}: the running start is a trial boot-update has not confirmed; restarting boot-update '
+                         'now would confirm it without its own booted OK. Wait for it to settle.')
+    update = f'{vaio_staging()}/.dross-boot/update'
+    answer = dross_command(name, f'mkdir -p {update} && rm -f {update}/result && echo xp > {update}/other-once && sync '
+                                 '&& initctl restart boot-update')
+    if answer is None or answer[0] != 0:
+        raise SystemExit(f'{name}: could not ask boot-update for XP once: {answer}')
+    started, result = time.monotonic(), ''
+    while not result.startswith(('other once', 'failed other once')):
+        if time.monotonic()-started > 120:
+            raise SystemExit(f'{name}: boot-update did not mark the slots for XP within 2 minutes ({result!r})')
+        time.sleep(3)
+        answer = dross_command(name, f'cat {update}/result 2>/dev/null; true')
+        result = answer[1].strip() if answer else ''
+    if not result.startswith('other once'):
+        raise SystemExit(f'{name}: boot-update: {result}')
+    say(f'{name}: boot-update: {result}; restarting')
+    try:
+        subprocess.run(dross_ssh(name, 'reboot'), stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        pass
+    started = time.monotonic()
+    while not xp_telnet_answers():
+        if time.monotonic()-started > VAIO_BACK_LIMIT:
+            raise SystemExit(f'{name}: XP does not answer {VAIO_BACK_LIMIT // 60} minutes after the restart. '
+                             + vaio_unreachable(name))
+        time.sleep(5)
+    say(f'{name}: XP answers on the cable, {time.monotonic()-started:.0f} s after the restart')
+
+
 def session_ssh(name):
     """An ssh command line for the running session's machine, as root with the image's own client key."""
     import re

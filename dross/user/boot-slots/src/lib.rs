@@ -38,6 +38,8 @@ pub const FAILED: &str = "dross/failed.bin";
 pub const ROLLBACK: &str = "dross/rollback";
 pub const TRIAL: &str = "dross/trial";
 pub const RECORD: &str = "dross/slots.json";
+/// One start of the machine's other system, for stage 1 (other_once).
+pub const OTHER_ONCE: &str = "dross/other-once";
 const CHUNK: usize = 1 << 20;
 /// The trial marker's size: GRUB's environment block, as grub-editenv makes one.
 pub const TRIAL_BYTES: usize = 1024;
@@ -301,6 +303,25 @@ pub fn trial_marker(sha256: &str, install: u64) -> String {
         text.push('#');
     }
     text
+}
+
+/// Asks stage 1 for one start of the machine's other system (the VAIO's Windows XP: vaio/xp.py's grub.cfg) by
+/// writing OTHER_ONCE, a GRUB environment block of TRIAL_BYTES whose `dross_other` is one more than the last request's.
+/// Stage 1 keeps the last one it acted on in its own environment block, so each request is one start, and a stage 1
+/// that can't write here needn't. Returns the request's number.
+pub fn other_once<IO: ReadWriteSeek>(fs: &FileSystem<IO>) -> Outcome<u64> {
+    let last = read_text(fs, OTHER_ONCE)
+        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("dross_other=")).and_then(|n| n.parse().ok()))
+        .unwrap_or(0u64);
+    let mut text = String::from(ENVIRONMENT_BLOCK);
+    text.push_str("# The other system once: stage 1 starts it when dross_other is not the last it acted on.\n");
+    text.push_str(&format!("dross_other={}\n", last + 1));
+    while text.len() < TRIAL_BYTES {
+        text.push('#');
+    }
+    let _ = fs.root_dir().create_dir(DIR);
+    write_text(fs, OTHER_ONCE, &text)?;
+    Ok(last + 1)
 }
 
 /// `dross_trial` from a trial marker that is an environment block with one.

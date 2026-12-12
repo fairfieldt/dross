@@ -4,7 +4,7 @@
 //! Settling needs only the boot partition. The staging files (on hallow, the internal dross-data partition's fsd)
 //! are needed only for a staged image and the result line, so a machine whose staging disk is missing still
 //! confirms or puts back a trial.
-use crate::{Outcome, Status, confirm, install, revert, status};
+use crate::{Outcome, Status, confirm, install, other_once, revert, status};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -13,6 +13,8 @@ use fatfs::{FileSystem, ReadWriteSeek};
 pub const PENDING: &str = ".dross-boot/update/pending";
 pub const STAGED: &str = ".dross-boot/update/boot.bin";
 pub const RESULT: &str = ".dross-boot/update/result";
+/// A request for one start of the machine's other system (other_once): any content.
+pub const OTHER_REQUEST: &str = ".dross-boot/update/other-once";
 /// The slots as each start (and each install) leaves them (`report`): what a controller checks before restarting the
 /// machine into them (tools/platform.py), since only boot-update reads the boot partition.
 pub const SLOTS: &str = ".dross-boot/slots";
@@ -171,6 +173,17 @@ fn settled_then_pending<IO: ReadWriteSeek>(
     staging: &mut dyn Staging,
 ) -> Outcome<Status> {
     if let Some(text) = settled {
+        let _ = staging.write(RESULT, &text);
+        staging.sync();
+    }
+    if staging.read_small(OTHER_REQUEST, 64)?.is_some() {
+        // Taken first, as a pending image is: a failure isn't retried at every start.
+        staging.remove(OTHER_REQUEST);
+        let text = match other_once(fs) {
+            Ok(number) => format!("other once: the next start is the other system's (request {number})\n"),
+            Err(error) => format!("failed other once: {error}\n"),
+        };
+        start.log(&format!("boot-update: {}", text.trim()));
         let _ = staging.write(RESULT, &text);
         staging.sync();
     }
