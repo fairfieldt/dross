@@ -91,9 +91,10 @@ impl About {
     pub fn build<B: Backend>(ui: &mut Ui<B>, stack: Id<Stack>, machine: &Machine) -> Self {
         let frame = Frame::scrolling(ui, stack, m::page_about());
         let intl = ui.intl();
-        let memory = machine.memory.filter(|b| *b > 0).map(|bytes| {
-            let gb = (bytes + (1 << 29)) >> 30;
-            intl.format(&m::memory_gb(gb.max(1) as i64))
+        // Whole gigabytes from one up; below that, megabytes (a machine of 112 MB isn't 1 GB).
+        let memory = machine.memory.filter(|b| *b > 0).map(|bytes| match bytes >> 30 {
+            0 => intl.format(&m::memory_mb(((bytes + (1 << 19)) >> 20).max(1) as i64)),
+            _ => intl.format(&m::memory_gb(((bytes + (1 << 29)) >> 30) as i64)),
         });
         let lines: Vec<(Msg, String)> = [
             (m::version(), machine.version.clone()),
