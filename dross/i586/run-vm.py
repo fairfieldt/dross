@@ -84,7 +84,8 @@ def main():
         raise SystemExit(f'run-vm.py: {image} has no disk.img (i586/build-graph.py --platform vaio-vm)')
     log = a.log.resolve()
     log.parent.mkdir(parents=True, exist_ok=True)
-    scratch = Path(tempfile.mkdtemp(prefix='vaio-vm-'))
+    # Beside the log, not in /tmp: the disk's copy is hundreds of MB, and a shared host's /tmp may be memory.
+    scratch = Path(tempfile.mkdtemp(prefix='vaio-vm-', dir=log.parent))
     try:
         disk = image / 'disk.img'
         if not a.keep_disk:
