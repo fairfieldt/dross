@@ -36,6 +36,7 @@
 use alloc::{string::String, vec::Vec};
 
 use crate::deadline::Deadline;
+use crate::Handle;
 use crate::owned::{self, Message, OwnedHandle, Untyped};
 use dross_abi::Error;
 
@@ -158,7 +159,47 @@ impl Client {
     /// The names that start with `prefix`.
     pub fn list(&mut self, prefix: &str, deadline: Deadline) -> Result<Vec<String>, Error> {
         let (reply, _) = self.ask(LIST, prefix, deadline)?;
-        let names = core::str::from_utf8(&reply.names).map_err(|_| Error::InvalidArgs)?;
-        Ok(names.lines().filter(|name| !name.is_empty()).map(String::from).collect())
+        names(&reply)
     }
+
+    /// The channel, for a client that waits for `list_ask`'s answer with others (sys::channel_bind).
+    pub fn handle(&self) -> Handle {
+        self.channel.as_handle().as_raw()
+    }
+
+    /// LIST without waiting for the answer, which `list_answer` takes once it has come: for a client that must serve
+    /// its own clients meanwhile, since boot-image answers once it has read the image's index, after the disk's
+    /// driver and filedisk are up. Returns the request's id.
+    pub fn list_ask(&mut self, prefix: &str) -> Result<u64, Error> {
+        let id = self.next;
+        self.next += 1;
+        let request = Message::try_from_bytes(&Request { op: LIST, id, name: String::from(prefix) }.encode())?;
+        owned::try_send(self.channel.as_handle(), request).map_err(|e| e.error)?;
+        Ok(id)
+    }
+
+    /// The names `list_ask`'s request `id` asked for, if the answer has come; None until it has.
+    pub fn list_answer(&mut self, id: u64) -> Option<Result<Vec<String>, Error>> {
+        loop {
+            let message = match owned::receive(self.channel.as_handle(), Deadline::IMMEDIATE) {
+                Ok(message) => message,
+                Err(Error::ShouldWait | Error::TimedOut) => return None,
+                Err(error) => return Some(Err(error)),
+            };
+            let Some(reply) = Reply::decode(message.bytes()) else { return Some(Err(Error::InvalidArgs)) };
+            if reply.id != id {
+                continue;
+            }
+            if reply.status != 0 {
+                return Some(Err(Error::from_status(i64::from(reply.status)).unwrap_or(Error::Io)));
+            }
+            return Some(names(&reply));
+        }
+    }
+}
+
+/// A LIST answer's names.
+fn names(reply: &Reply) -> Result<Vec<String>, Error> {
+    let names = core::str::from_utf8(&reply.names).map_err(|_| Error::InvalidArgs)?;
+    Ok(names.lines().filter(|name| !name.is_empty()).map(String::from).collect())
 }
