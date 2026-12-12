@@ -8,6 +8,7 @@ compile_error!("apple-restart-qualification requires AArch64");
 extern crate alloc;
 
 mod account;
+mod census;
 mod dma_noncached;
 #[path = "mem/address_space.rs"]
 mod address_space;

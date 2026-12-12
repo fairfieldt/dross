@@ -106,32 +106,42 @@ unsafe extern "C" {
     pub fn oscar_dir_close() -> c_int;
 }
 /// Cache blocks live apart from the program's heap: the cache alone holds 32 MiB, or 4 MiB on a 32-bit machine, which
-/// has at most 512 MiB in all (build.rs gives lwext4 the same count). The server calls this serially.
+/// has at most 512 MiB in all (build.rs gives lwext4 the same count). Their memory is pinned a chunk at a time as the
+/// cache fills, not all at the first: a desktop session on the 112 MB VAIO used 180 of the 1,280 slots, and pinned the
+/// other 4.3 MiB for nothing (results/vaio-c1msx-slim-20261212). A chunk that can't be had leaves the block to the heap,
+/// as a full set of slots does. The server calls this serially.
 const SLOT: usize = 4096;
 const CACHE_BLOCKS: usize = if cfg!(target_pointer_width = "32") { 1024 } else { 8192 };
 const SLOTS: usize = CACHE_BLOCKS + 256;
-static mut SLOTS_AT: usize = 0;
+/// Slots pinned together: 256 KiB.
+const CHUNK_SLOTS: usize = 64;
+const CHUNKS: usize = SLOTS.div_ceil(CHUNK_SLOTS);
+static mut CHUNK_AT: [usize; CHUNKS] = [0; CHUNKS];
 static mut FREE_SLOT: *mut c_void = core::ptr::null_mut();
 static mut NEXT_SLOT: usize = 0;
 fn in_slots(p: *mut c_void) -> bool {
-    let at = unsafe { SLOTS_AT };
-    at != 0 && (p as usize) >= at && (p as usize) < at + SLOT * SLOTS
+    let chunks = unsafe { NEXT_SLOT.div_ceil(CHUNK_SLOTS) };
+    (0..chunks).any(|i| (p as usize).wrapping_sub(unsafe { CHUNK_AT[i] }) < SLOT * CHUNK_SLOTS)
 }
 unsafe fn slot() -> *mut c_void {
     unsafe {
-        if SLOTS_AT == 0 {
-            let Ok(memory) = dross_rt::sys::mem_create((SLOT * SLOTS) as u64, 0) else { return core::ptr::null_mut() };
-            let Ok(at) = dross_rt::sys::vm_map(memory, 0, (SLOT * SLOTS) as u64, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) else { return core::ptr::null_mut() };
-            SLOTS_AT = at as usize;
-        }
         if !FREE_SLOT.is_null() {
             let p = FREE_SLOT;
             FREE_SLOT = p.cast::<*mut c_void>().read();
             return p;
         }
         if NEXT_SLOT == SLOTS { return core::ptr::null_mut(); }
+        let (chunk, index) = (NEXT_SLOT / CHUNK_SLOTS, NEXT_SLOT % CHUNK_SLOTS);
+        if index == 0 {
+            let bytes = (SLOT * CHUNK_SLOTS) as u64;
+            let Ok(memory) = dross_rt::sys::mem_create(bytes, 0) else { return core::ptr::null_mut() };
+            let mapped = dross_rt::sys::vm_map(memory, 0, bytes, 0, dross_abi::vm::READ | dross_abi::vm::WRITE);
+            let _ = dross_rt::sys::close(memory);
+            let Ok(at) = mapped else { return core::ptr::null_mut() };
+            CHUNK_AT[chunk] = at as usize;
+        }
         NEXT_SLOT += 1;
-        (SLOTS_AT + (NEXT_SLOT - 1) * SLOT) as *mut c_void
+        (CHUNK_AT[chunk] + index * SLOT) as *mut c_void
     }
 }
 // C allocations use the process heap and report exhaustion as null. The stored

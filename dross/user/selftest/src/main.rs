@@ -875,6 +875,12 @@ fn run_all(b: &Bootstrap) -> i32 {
         t.check(&alloc::format!("child {mode}"), code == Ok(want), &alloc::format!("(exit {code:?})"));
     }
 
+    // A 32-bit machine's memory is small enough to size by what the tests reached: the census logs how deep the
+    // kernel stacks of all the threads above went (kernel/src/census.rs).
+    #[cfg(target_pointer_width = "32")]
+    if let Some(system) = b.handle("resource/system") {
+        let _ = sys::system_memory_census(system);
+    }
     println!("{} passed, {} failed", t.passed, t.failed);
     if t.failed == 0 { 0 } else { 1 }
 }
