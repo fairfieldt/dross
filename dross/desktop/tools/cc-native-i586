@@ -5,4 +5,35 @@ for a in "$@"; do
     shift
     case "$a" in --target=*) ;; *) set -- "$@" "$a" ;; esac
 done
-exec zig cc -target x86-linux-musl -mcpu=pentium -ffreestanding -fno-stack-protector -fno-pic -fno-sanitize=undefined -DNDEBUG "$@"
+cc() {
+    zig cc -target x86-linux-musl -mcpu=pentium -ffreestanding -fno-stack-protector -fno-pic -fno-sanitize=undefined -DNDEBUG "$@"
+}
+# Zig preprocesses one C file itself, but hands several, or standard input, to clang as they came, and clang knows
+# neither Zig's name for this target (`x86`) nor -mcpu. So such a run (MicroPython's qstr scan) goes one file at a time.
+preprocess= inputs=0 stdin=
+for a in "$@"; do
+    case "$a" in
+        -E) preprocess=1 ;;
+        -) inputs=$((inputs + 1)); stdin=1 ;;
+        *.c) inputs=$((inputs + 1)) ;;
+    esac
+done
+if [ -n "$preprocess" ] && { [ "$inputs" -gt 1 ] || [ -n "$stdin" ]; }; then
+    n=1
+    while [ "$n" -le "$inputs" ]; do
+        (
+            i=0
+            for a in "$@"; do
+                shift
+                case "$a" in
+                    -|*.c) i=$((i + 1)); [ "$i" != "$n" ] || input=$a ;;
+                    *) set -- "$@" "$a" ;;
+                esac
+            done
+            cc "$@" -x c "$input"
+        ) || exit
+        n=$((n + 1))
+    done
+    exit 0
+fi
+cc "$@"
