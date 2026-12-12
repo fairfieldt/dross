@@ -18,16 +18,19 @@ fn run(path: &Path) -> Result<i64, String> {
     let mut header = [0u8; 64];
     file.read_exact(&mut header)
         .map_err(|e| format!("read ELF header: {e}"))?;
-    if header[..6] != *b"\x7fELF\x02\x01"
+    // The ELF class (32-bit or 64-bit) and machine of this architecture's native executables.
+    let (class, machine) = if cfg!(target_arch = "riscv64") {
+        (2, 243)
+    } else if cfg!(target_arch = "aarch64") {
+        (2, 183)
+    } else if cfg!(target_arch = "x86") {
+        (1, 3)
+    } else {
+        (2, 62)
+    };
+    if header[..6] != [0x7f, b'E', b'L', b'F', class, 1]
         || u16::from_le_bytes(header[16..18].try_into().unwrap()) != 2
-        || u16::from_le_bytes(header[18..20].try_into().unwrap())
-            != if cfg!(target_arch = "riscv64") {
-                243
-            } else if cfg!(target_arch = "aarch64") {
-                183
-            } else {
-                62
-            }
+        || u16::from_le_bytes(header[18..20].try_into().unwrap()) != machine
     {
         return Err("image must be a static native executable for this architecture".into());
     }

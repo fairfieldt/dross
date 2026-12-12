@@ -9,6 +9,12 @@
 #include <time.h>
 #include <unistd.h>
 #define CHECK(x) do { if(!(x)){fprintf(stderr,"sigwait: line%d errno%d\n",__LINE__,errno);return 1;} }while(0)
+/* The kernel's call that takes libc's timespec: on 32-bit Linux, the one with 64-bit seconds. */
+#ifdef SYS_rt_sigtimedwait_time64
+#define SIGTIMEDWAIT SYS_rt_sigtimedwait_time64
+#else
+#define SIGTIMEDWAIT SYS_rt_sigtimedwait
+#endif
 static volatile sig_atomic_t alarm_seen;
 static void alarm_handler(int n){(void)n;alarm_seen++;}
 static int sleep_ms(long ms){
@@ -30,9 +36,9 @@ int main(void){
  CHECK(sigtimedwait(&set,&info,&zero)==SIGUSR1&&info.si_signo==SIGUSR1);
  CHECK(sigtimedwait(&set,NULL,&zero)==SIGUSR2);
  errno=0;CHECK(sigtimedwait(&set,NULL,&zero)==-1&&errno==EAGAIN);
- errno=0;CHECK(syscall(SYS_rt_sigtimedwait,&set,NULL,&zero,16)==-1&&errno==EINVAL);
+ errno=0;CHECK(syscall(SIGTIMEDWAIT,&set,NULL,&zero,16)==-1&&errno==EINVAL);
  errno=0;CHECK(sigtimedwait(&set,NULL,&bad)==-1&&errno==EINVAL);
- errno=0;CHECK(syscall(SYS_rt_sigtimedwait,&set,NULL,&negative,8)==-1&&errno==EINVAL);
+ errno=0;CHECK(syscall(SIGTIMEDWAIT,&set,NULL,&negative,8)==-1&&errno==EINVAL);
  struct timespec before,after;CHECK(clock_gettime(CLOCK_MONOTONIC,&before)==0);
  errno=0;CHECK(sigtimedwait(&set,NULL,&delay)==-1&&errno==EAGAIN);
  CHECK(clock_gettime(CLOCK_MONOTONIC,&after)==0);
@@ -47,7 +53,7 @@ int main(void){
  if(!child){usleep(20000);_exit(kill(parent,SIGALRM)!=0);}
  struct timespec limit={1,0};errno=0;
  /* musl's public sigtimedwait retries EINTR; check the kernel ABI directly. */
- CHECK(syscall(SYS_rt_sigtimedwait,&set,NULL,&limit,8)==-1&&errno==EINTR&&alarm_seen);
+ CHECK(syscall(SIGTIMEDWAIT,&set,NULL,&limit,8)==-1&&errno==EINTR&&alarm_seen);
  CHECK(waitpid(child,&status,0)==child&&status==0);
  /* The timer watcher must own its event queue, consume one-shot expiry once,
     and keep a cancelled or replaced deadline from delivering another signal. */

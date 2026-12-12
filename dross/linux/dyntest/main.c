@@ -1,7 +1,7 @@
 // A dynamically linked program, started through musl's dynamic linker: checks the auxiliary vector it got, then
 // dlopens libdrosstest.so (with a second thread running) and calls into it. Exits 0 if every check passed.
 #include <dlfcn.h>
-#include <elf.h>
+#include <link.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,7 +25,7 @@ static void *other(void *arg) {
 }
 
 int main(void) {
-    const Elf64_Phdr *ph = (const Elf64_Phdr *)getauxval(AT_PHDR);
+    const ElfW(Phdr) *ph = (const ElfW(Phdr) *)getauxval(AT_PHDR);
     const char *execfn = (const char *)getauxval(AT_EXECFN);
     size_t n = execfn ? strlen(execfn) : 0;
     check("auxiliary vector", getauxval(AT_BASE) && ph && ph->p_type == PT_PHDR && getauxval(AT_PHNUM) &&

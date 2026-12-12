@@ -3,6 +3,17 @@
    time(), which unixd answers; and setting the time either is refused or keeps REALTIME where it was. Included by
    main.c. */
 
+/* The kernel's own calls. 32-bit Linux has two of each: musl names the first for its 32-bit time and reads the
+   clocks with the second. gettimeofday's timeval is two longs wherever it is called; libc's is not. */
+#ifdef SYS_clock_gettime64
+#define CLOCK_GETTIME SYS_clock_gettime64
+#define GETTIMEOFDAY SYS_gettimeofday_time32
+#define SETTIMEOFDAY SYS_settimeofday_time32
+#else
+#define CLOCK_GETTIME SYS_clock_gettime
+#define GETTIMEOFDAY SYS_gettimeofday
+#define SETTIMEOFDAY SYS_settimeofday
+#endif
 static long long ns_of(clockid_t clock){struct timespec t;if(clock_gettime(clock,&t))return -1;return (long long)t.tv_sec*1000000000LL+t.tv_nsec;}
 static _Atomic long long clock_latest;
 static _Atomic int clock_backwards;
@@ -32,8 +43,8 @@ static void clock_checks(void){
  struct timespec nap={0,20000000};nanosleep(&nap,0);
  long long after=ns_of(CLOCK_REALTIME)-ns_of(CLOCK_MONOTONIC);
  check("REALTIME is MONOTONIC plus a fixed offset",llabs(after-before)<5000000LL);
- struct timeval tv;long long real=ns_of(CLOCK_REALTIME);int got=syscall(SYS_gettimeofday,&tv,0);
- long long gtod=(long long)tv.tv_sec*1000000000LL+tv.tv_usec*1000LL;
+ long tv[2];long long real=ns_of(CLOCK_REALTIME);int got=syscall(GETTIMEOFDAY,tv,0);
+ long long gtod=(long long)tv[0]*1000000000LL+tv[1]*1000LL;
  check("REALTIME agrees with gettimeofday",got==0&&llabs(gtod-real)<50000000LL);
  time_t secs=time(0);check("REALTIME agrees with time()",llabs((long long)secs-ns_of(CLOCK_REALTIME)/1000000000LL)<=1);
  check("REALTIME is after 2020",ns_of(CLOCK_REALTIME)/1000000000LL>1577836800LL);
@@ -43,9 +54,9 @@ static void clock_checks(void){
  long long later=ns_of(CLOCK_REALTIME)-ns_of(CLOCK_MONOTONIC);
  check("setting REALTIME is refused or keeps it",(set==-1&&why==EPERM)||set==0);
  check("REALTIME stays where it was after a set",llabs(later-after)<50000000LL);
- errno=0;set=syscall(SYS_settimeofday,&tv,0);why=errno;
+ errno=0;set=syscall(SETTIMEOFDAY,tv,0);why=errno;
  check("settimeofday is refused or keeps REALTIME",(set==-1&&(why==EPERM||why==ENOSYS))||set==0);
  check("REALTIME stays where it was after settimeofday",llabs(ns_of(CLOCK_REALTIME)-ns_of(CLOCK_MONOTONIC)-after)<50000000LL);
  struct timespec bad;check("clock_gettime of a CPU clock still works",clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&bad)==0);
- check("clock_gettime to a bad address is EFAULT",syscall(SYS_clock_gettime,CLOCK_MONOTONIC,(void*)8)==-1&&errno==EFAULT);
+ check("clock_gettime to a bad address is EFAULT",syscall(CLOCK_GETTIME,CLOCK_MONOTONIC,(void*)8)==-1&&errno==EFAULT);
 }
