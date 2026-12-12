@@ -820,6 +820,25 @@ class VaioDross(unittest.TestCase):
         self.assertIsNone(platform.active_session('vaio'))
 
 
+    def test_a_new_start_is_seen_after_a_young_session_without_ssh_gone(self):
+        # QEMU, 2026-12-12: stop 30 s into a trial's session; the reboot's SSH session hung until the machine was back,
+        # so SSH was never seen gone, and the new start's uptime (40 s, then 45) was above the old one's at the reboot.
+        out = self.state/'out'
+        out.mkdir()
+        clock = iter(range(0, 100000, 25))
+        # Read 50 s after the reboot was sent: the old session still (80 s up); 75 s after: the new start, 40 s up.
+        reads = [state(80, slots('trial', BOOT, OLD)), state(40, slots('boot', BOOT, OLD))]
+        with mock.patch.object(platform, 'say'), mock.patch.object(platform.time, 'sleep'), \
+                mock.patch.object(platform.time, 'monotonic', side_effect=lambda: next(clock)), \
+                mock.patch.object(platform, 'vaio_state', side_effect=reads), \
+                mock.patch.object(platform, 'dross_command', return_value=(0, '')), \
+                mock.patch.object(platform.subprocess, 'run', side_effect=platform.subprocess.TimeoutExpired('ssh', 30)):
+            found, seconds = platform.vaio_restart('vaio', out, state(30, slots('trial', BOOT, OLD)))
+        self.assertEqual((found['uptime'], found['slots']['slot']), (40, 'boot'))
+        self.assertGreater(seconds, 75)
+        self.assertIn('no end in 30 s', (out/'end-request.log').read_text())
+
+
 class HallowSession(unittest.TestCase):
     SHA = '4f2c3671993368f94f1571b3e7f1a3249606af4a'
 

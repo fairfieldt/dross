@@ -876,16 +876,19 @@ def install_vaio_dross(name, built, dry=False):
         f'{time.monotonic() - started:.0f} s; the next start tries it once. Start it with: cargo xtask run {name}')
 
 
-def vaio_new_start(name, before, limit, message, every=5):
-    """Waits for Dross to answer from a new start, with boot-update's report written: SSH gone and back, or a smaller
-    uptime than BEFORE's. Returns that state and the seconds it took; SystemExit with MESSAGE after LIMIT seconds, or
-    if XP answers instead."""
+def vaio_new_start(name, before, limit, message, every=5, since=None):
+    """Waits for Dross to answer from a new start, with boot-update's report written: SSH gone and back, or an uptime
+    smaller than BEFORE's or than the seconds since SINCE (time.monotonic() before the restart was asked for, or this
+    call; the session BEFORE was read from has been up longer than that, and a start after it less). Returns that state
+    and the seconds it took; SystemExit with MESSAGE after LIMIT seconds, or if XP answers instead."""
     started, gone = time.monotonic(), False
+    since = started if since is None else since
     while True:
         time.sleep(every)
         state = vaio_state(name)
         gone = gone or state is None
-        if state is not None and state['slots'] is not None and (gone or state['uptime'] < before['uptime']):
+        if state is not None and state['slots'] is not None and (
+                gone or state['uptime'] < before['uptime'] or state['uptime'] < time.monotonic()-since):
             return state, time.monotonic()-started
         if state is None and xp_telnet_answers(timeout=1):
             raise SystemExit(f'{name}: XP answers on the cable, not Dross: GRUB started XP. '+vaio_unreachable(name))
@@ -913,7 +916,8 @@ def vaio_restart(name, out, before):
         said = 'no end in 30 s (the machine switches off before Dropbear closes the connection)'
     (out/'end-request.log').write_text(shlex.join(command)+'\n'+said+'\n')
     limit = VAIO_TRIAL_LIMIT+VAIO_CONFIRM_LIMIT
-    state, _ = vaio_new_start(name, before, limit, f'Dross is not back {limit // 60} minutes after the reboot.')
+    state, _ = vaio_new_start(name, before, limit, f'Dross is not back {limit // 60} minutes after the reboot.',
+                              since=sent)
     return state, time.monotonic()-sent
 
 
