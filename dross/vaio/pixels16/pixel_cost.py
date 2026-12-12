@@ -51,7 +51,7 @@ def parse(text):
         if 'pixel-cost: kind=' in line:
             row = dict(FIELD.findall(line[line.index('pixel-cost: '):]))
             rows.append({k: (int(v) if v.isdigit() else v) for k, v in row.items()})
-    start = text.find('pixel-cost summary')
+    start = text.find('pixel-cost, median ms')
     summary = text[start:text.find('pixel-cost: finished', start)].strip().splitlines() if start >= 0 else []
     engines = re.search(r'pixel-cost: engines (.*)', text)
     return {'engines': engines[1].strip() if engines else None, 'finished': 'pixel-cost: finished' in text,
