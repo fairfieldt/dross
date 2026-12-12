@@ -4,15 +4,18 @@
  *
  * Every restart XP made itself stopped in the BIOS at "0211: Keyboard error, press <F1> to resume" (four of four,
  * 2026-12-12), which leaves a run nobody attends waiting for a hand at the keyboard. Restarts by Dross and by the ALi
- * M7101's watchdog never did, but a watchdog restart from XP's shutdown did too (this driver's first version): what
- * the BIOS trips on is the state XP's keyboard driver leaves the keyboard and the stick in. So vaio/xp.py `boot`
- * loads this driver (a service started on demand, never at boot) just before it asks XP to restart. XP then shuts
- * down as always, with its disks flushed and file systems closed; at the last-chance shutdown notification, after
- * all that, this takes the keyboard controller with interrupts off, stops the stick's reports, resets the keyboard
- * as the BIOS does at power-on, lights the three lock lights for a camera to see, arms the watchdog for a few
- * seconds and waits for it to reset the machine. The lights say how far it got: Caps Lock that this ran, Num Lock
- * that the keyboard's reset passed (0xaa), Scroll Lock that the stick acknowledged its stop. If the watchdog hasn't
- * acted within 30 seconds, it is stopped again and XP's own restart goes ahead.
+ * M7101's watchdog never did. A watchdog restart from XP's shutdown did too (this driver's first version), and so
+ * did one after the keyboard had been reset and the stick stopped (the second: its lights showed both done). What
+ * XP leaves and Dross doesn't is ACPI mode: XP takes power management from the BIOS (ACPI_ENABLE to the SMI command
+ * port) and a restart doesn't give it back, so the BIOS's POST runs with SCI_EN still set; Dross never asks for it.
+ * So vaio/xp.py `boot` loads this driver (a service started on demand, never at boot) just before it asks XP to
+ * restart. XP then shuts down as always, with its disks flushed and file systems closed; at the last-chance shutdown
+ * notification, after all that, this takes the keyboard controller with interrupts off, stops the stick's reports,
+ * resets the keyboard as the BIOS does at power-on, hands power management back to the BIOS (ACPI_DISABLE, as the
+ * FADT gives it), lights the three lock lights for a camera to see, arms the watchdog for a few seconds and waits
+ * for it to reset the machine. The lights say what it found: Caps Lock that this ran, Num Lock that SCI_EN was set
+ * (XP had ACPI mode), Scroll Lock that it was clear after the hand-back. If the watchdog hasn't acted within 30
+ * seconds, it is stopped again and XP's own restart goes ahead.
  *
  * The driver does the same at any shutdown while it is loaded, a power-off too: only `boot` loads it, seconds
  * before the restart it asks for. Unloading it (`sc stop DrossRestart`) withdraws the notification.
@@ -31,6 +34,12 @@
 #define SECONDS (1u << 6)
 #define RESET_ENABLE (1u << 25)
 #define DELAY_SECONDS 3
+/* From the VAIO's FADT (acpi/tests/vaio-c1msx/FACP): the SMI command port, its value that hands ACPI mode back, and
+ * PM1a control, whose bit 0 (SCI_EN) says ACPI mode is on. */
+#define SMI_COMMAND 0xb1
+#define ACPI_DISABLE 0xf1
+#define PM1A_CONTROL 0x8086
+#define SCI_EN 1
 #define WAIT_SECONDS 30
 
 static PDEVICE_OBJECT device;
@@ -46,6 +55,12 @@ static ULONG pmu_read(ULONG offset) {
 static inline UCHAR inb(USHORT port) {
     UCHAR value;
     __asm__ volatile("inb %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static inline USHORT inw(USHORT port) {
+    USHORT value;
+    __asm__ volatile("inw %1, %0" : "=a"(value) : "Nd"(port));
     return value;
 }
 
@@ -126,27 +141,39 @@ static int send(int stick, UCHAR byte) {
     return 0;
 }
 
-/* The keyboard and stick as the BIOS finds them at power-on, as far as a command can put them there. Returns the
- * lock lights that report it (Caps: ran; Num: the keyboard's self-test passed; Scroll: the stick stopped). */
-static UCHAR quiet_keyboard_and_stick(void) {
-    UCHAR lights = 4;
+/* The keyboard and stick as the BIOS finds them at power-on, as far as a command can put them there. */
+static void quiet_keyboard_and_stick(void) {
     kbc_drain();
-    if (send(1, 0xf5))
-        lights |= 1;
+    send(1, 0xf5);
     kbc_drain();
     UCHAR passed = 0;
-    if (send(0, 0xff) && kbc_read(&passed, 1000) && passed == 0xaa)
-        lights |= 2;
+    if (send(0, 0xff))
+        kbc_read(&passed, 1000);
     kbc_drain();
-    if (send(0, 0xed))
-        send(0, lights);
+}
+
+/* Gives power management back to the BIOS, as ACPI says an OS leaving ACPI mode does, waiting up to 3 s for SCI_EN
+ * to clear. Returns the lock lights that report it (Num: SCI_EN was set; Scroll: it is clear now). */
+static UCHAR leave_acpi_mode(void) {
+    UCHAR lights = 0;
+    if (inw(PM1A_CONTROL) & SCI_EN) {
+        lights |= 2;
+        outb(SMI_COMMAND, ACPI_DISABLE);
+        for (ULONG ms = 0; ms < 3000 && (inw(PM1A_CONTROL) & SCI_EN); ms++)
+            KeStallExecutionProcessor(1000);
+    }
+    if (!(inw(PM1A_CONTROL) & SCI_EN))
+        lights |= 1;
     return lights;
 }
 
 static NTSTATUS NTAPI last_chance(PDEVICE_OBJECT object, PIRP irp) {
     (void)object;
     __asm__ volatile("cli");
-    UCHAR lights = quiet_keyboard_and_stick();
+    quiet_keyboard_and_stick();
+    UCHAR lights = 4 | leave_acpi_mode();
+    if (send(0, 0xed))
+        send(0, lights);
     for (ULONG ms = 0; ms < 1500; ms++) /* the lights, long enough for a camera at 2 frames a second */
         KeStallExecutionProcessor(1000);
     outl(0xcf8, pmu_address(WATCHDOG));
