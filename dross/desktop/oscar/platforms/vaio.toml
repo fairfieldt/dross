@@ -18,7 +18,7 @@
 # states (dross_rt::main!'s `stack`, dross_rt::thread::state_stack), from what it reached here. Whatever the bundle
 # carries takes memory all session, running or not, so the apps (5 to 10 MB each) and the file chooser are on the data
 # disk (catalog.toml's [platforms.vaio] `disk`), read only when they start. i586/build-graph.py refuses a bundle over
-# its share (BUNDLE_BUDGET, 40 MiB): 1.3 MiB more than the 38.7 below, which would still leave the apps 19 MiB.
+# its share (BUNDLE_BUDGET, 40 MiB): 10 MiB more than the 30.0 it is now (below).
 # Measured on vaio-vm at 112 MB under KVM with memory-check between the graph's stages and once the session was ready
 # with the Terminal open, with this graph's drivers, audiod (no M5451 in QEMU: no buffers) and fsd's writable mount of
 # the data disk (75694eede, 2026-12-12; vaio-vm has no filedisk). Of the 110 MiB the kernel manages:
@@ -34,12 +34,18 @@
 #   the kernel's own for these processes               0.8
 #   memory-check, which only the measurement runs      1.3
 #   left for apps                                     20.5     (the image's "vitals" line, without memory-check: 21)
+# Since then the toolkit's programs carry no segmentation dictionaries on 32-bit (desktop/text: 2.9 MiB in each of the
+# launcher, the tray and the Terminal), a block from 256 KiB is memory of its own that goes back when freed (dross-rt's
+# heap), oscar-terminal (Python's window) states its stack and fsd's read cache is one 2 MiB arena. On vaio-vm at
+# 992b4fd97 (results/vaio-c1msx-memfit-20261212), with the same graph and no memory-check: the bundle is 30.0 MiB and
+# "boot ok" says 73 MiB free; with the Terminal open, 30.5 MiB is free. Python (its Terminal window and oscar-python)
+# takes 8.7 MiB and gives all of it back, the same in each of five rounds.
 # An app from the disk is there twice while it starts: the launcher's copy and the process's, as the kernel copies
-# every segment of memory it can't know is immutable. On vaio-vm at 1609862365ef, from 21 MiB free with the Terminal
-# open: Rag (7.5 MB) starts and leaves 3 MiB; Lichess (9.4 MB) and webb3 (10.3 MB) get NoMemory. With the Terminal
-# closed they start from the launcher and leave 9 and 7 MiB, too little for a new Terminal's shell.
-# The bundle: the fonts 8.3 MiB, the root 6.3, the launcher's pack (the Terminal) 5.8, the tray 5.5, the launcher 5.4,
-# unix-netd 2.6, the resource pack 1.6, unixd 0.8, the rest 2.4. With every program copied as it started, the same
+# every segment of memory it can't know is immutable. From the 30.5 MiB free with the Terminal open: Lichess (6.3 MB)
+# leaves 17.9 MiB once on its first screen and webb3 (7.3 MB) 16.4, and the Terminal's shell forks beside either.
+# Closed, they give back all but 0.2 MiB, which the first of them kept.
+# The bundle: the fonts 8.3 MiB, the root 6.3, the launcher's pack (the Terminal) 2.9, unix-netd 2.6, the tray 2.6,
+# the launcher 2.5, the resource pack 1.6, unixd 0.8, the rest 2.5. With every program copied as it started, the same
 # graph at 192 MB used 147 MiB of what the kernel manages once ready, 37 more than this machine has, and at 112 MB
 # the launcher and tray got NoMemory. What each step gave at 192 MB: the kernel mapping boot modules' read-only
 # segments, 17.3 MiB; unixd and the launcher doing the same for Linux programs, 7.7 (while audiod arrived, 1.3 of its
