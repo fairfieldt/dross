@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Puts Dross on the Sony VAIO PCG-C1MSX beside its Windows XP, over the direct cable, and takes it off again.
+
+The user's rule for this machine: XP and the disk's layout stay as they are, so the master boot record and the
+partition table are never written. XP's own loader (NTLDR) gets one more line in C:\\boot.ini, which loads GRUB from
+files (C:\\g2ldr.mbr, then C:\\g2ldr), and GRUB loads the kernel and the boot bundle from C:\\dross with
+i586/disk.py's menu. XP stays the default, so a machine left alone boots XP; choosing Dross takes the arrow keys.
+`uninstall` puts boot.ini back as it was and removes the files.
+
+The VAIO is reached through XP's telnet service on the cable (XP at 192.168.77.2, this machine at 192.168.77.1).
+After every XP boot someone at its keyboard starts that service once: `net start TlntSvr`. The login is read from
+~/.config/dross/vaio-telnet (two lines: user, password), never from the command line. Files go to the VAIO over HTTP
+from this machine, fetched there by a small VBScript; the server listens only while a command runs.
+
+  xp.py status
+  xp.py install KERNEL BUNDLE G2LDR G2LDR_MBR
+  xp.py uninstall
+  xp.py run COMMAND...        (one cmd.exe command line, for looking around)
+"""
+import argparse
+import http.server
+import os
+from pathlib import Path
+import re
+import socket
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'i586'))
+
+HOST = '192.168.77.2'
+# This machine's address on the cable, which the VAIO fetches from.
+SELF = '192.168.77.1'
+# Not 8080: the other project on this machine serves there.
+PORT = 8091
+LOGIN = Path.home() / '.config/dross/vaio-telnet'
+# Where things go on the VAIO. GRUB's two files must be in the root of C:, where NTLDR finds boot sector files.
+DIR = 'C:\\dross'
+BOOT_INI = 'C:\\boot.ini'
+SAVED_BOOT_INI = DIR + '\\boot.ini.before-dross'
+ENTRY = 'C:\\g2ldr.mbr="Dross"'
+FILES = {'kernel': DIR + '\\kernel', 'bundle': DIR + '\\bundle', 'grub.cfg': DIR + '\\grub.cfg',
+         'g2ldr': 'C:\\g2ldr', 'g2ldr.mbr': 'C:\\g2ldr.mbr'}
+
+
+def grub_cfg():
+    """disk.py's menu, which finds the kernel and bundle at /dross on the partition GRUB booted from, and an entry
+    for going back to XP from GRUB."""
+    import disk
+    return disk.GRUB_CFG + """
+menuentry 'Windows XP' {
+    ntldr /ntldr
+}
+"""
+
+
+def is_entry(line):
+    return line.strip().lower().startswith('c:\\g2ldr.mbr=')
+
+
+def add_entry(text):
+    """boot.ini with Dross's line at the end of [operating systems], replacing one already there, and every other
+    byte as it was. A menu timeout of 0 (no menu at all) becomes 10 seconds, or Dross could never be chosen."""
+    newline = '\r\n' if '\r\n' in text else '\n'
+    lines = text.split(newline)
+    # A final newline leaves an empty last item, kept so the file still ends with one.
+    ending = lines[-1] == ''
+    if ending:
+        lines.pop()
+    lines = [line for line in lines if not is_entry(line)]
+    section = None
+    last = None
+    for i, line in enumerate(lines):
+        stripped = line.strip().lower()
+        if stripped.startswith('['):
+            section = stripped
+        elif section == '[boot loader]' and stripped.replace(' ', '') == 'timeout=0':
+            lines[i] = 'timeout=10'
+        if section == '[operating systems]' and stripped:
+            last = i
+    if last is None:
+        raise ValueError('boot.ini has no [operating systems] section with an entry; not touching it')
+    lines.insert(last + 1, ENTRY)
+    return newline.join(lines) + (newline if ending else '')
+
+
+class Telnet:
+    """XP's telnet service, as a command line: answers its option negotiation, logs in, and runs one command at a
+    time, reading until a marker the command echoes after it."""
+
+    def __init__(self, host, user, password):
+        self.socket = socket.create_connection((host, 23), timeout=10)
+        self.read_until(b'login:', 20)
+        # Window size (NAWS): 200 columns, 24 rows, wide enough that no command line here wraps.
+        self.socket.sendall(b'\xff\xfb\x1f\xff\xfa\x1f\x00\xc8\x00\x18\xff\xf0')
+        self.socket.sendall(user.encode() + b'\r\n')
+        self.read_until(b'password:', 20)
+        # A bare carriage return: XP's service takes the rest of a line ending as part of the password.
+        self.socket.sendall(password.encode() + b'\r')
+        self.read_until(b'>', 30)
+        self.count = 0
+
+    def negotiate(self, data):
+        """Answers DO and WILL: yes to binary, terminal size and suppress-go-ahead, no to the rest. Returns the
+        bytes with the commands taken out."""
+        out = bytearray()
+        reply = bytearray()
+        i = 0
+        while i < len(data):
+            if data[i] == 0xff and i + 1 < len(data):
+                command = data[i + 1]
+                if command == 0xfa:
+                    end = data.find(b'\xff\xf0', i)
+                    i = end + 2 if end >= 0 else len(data)
+                    continue
+                if command in (0xfb, 0xfc, 0xfd, 0xfe) and i + 2 < len(data):
+                    option = data[i + 2]
+                    if command == 0xfd:
+                        reply += bytes([0xff, 0xfb if option in (0x00, 0x1f) else 0xfc, option])
+                    elif command == 0xfb:
+                        reply += bytes([0xff, 0xfd if option in (0x00, 0x01, 0x03) else 0xfe, option])
+                    i += 3
+                    continue
+                if command == 0xff:
+                    out.append(0xff)
+                i += 2
+                continue
+            out.append(data[i])
+            i += 1
+        if reply:
+            self.socket.sendall(bytes(reply))
+        return bytes(out)
+
+    def read_until(self, marker, seconds):
+        seen = b''
+        deadline = time.monotonic() + seconds
+        while marker.lower() not in seen.lower():
+            if time.monotonic() > deadline:
+                raise TimeoutError(f'no {marker!r} from the VAIO in {seconds} s; got {seen[-300:]!r}')
+            self.socket.settimeout(max(0.1, deadline - time.monotonic()))
+            try:
+                data = self.socket.recv(4096)
+            except socket.timeout:
+                continue
+            if not data:
+                raise ConnectionError('the VAIO closed the connection')
+            seen += self.negotiate(data)
+        return seen
+
+    def run(self, command, seconds=60):
+        """Runs one cmd.exe command line; returns its output (screen control codes taken out) and whether it
+        failed: 0, or 1 for an exit status of 1 or more. `cd .` clears the status first; `if errorlevel` reads it
+        when it runs, where %ERRORLEVEL% would be read with the line, before the command. A command that starts
+        with `if` or `for` must be in parentheses, or it takes what follows it on the line as its own."""
+        self.count += 1
+        marker = f'DROSS-{os.getpid()}-{self.count}'
+        # In the command line the caret splits the marker, so the line as echoed doesn't match it; echo prints it
+        # whole.
+        split = marker[:5] + '^' + marker[5:]
+        line = f'cd . & {command} & if errorlevel 1 (echo {split} 1) else (echo {split} 0)'
+        self.socket.sendall(line.encode('latin-1') + b'\r\n')
+        text = self.read_until(marker.encode() + b' ', seconds)
+        text += self.read_until(b'\n', 10)
+        text = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', text.decode('latin-1')).replace('\r', '')
+        body, _, status = text.rpartition(marker)
+        # The echoed command line comes first; the output is what follows it.
+        body = body.split('\n', 1)[1] if '\n' in body else ''
+        return body.rstrip('\n'), int(status.split()[0])
+
+    def check(self, command, seconds=60):
+        output, status = self.run(command, seconds)
+        if status != 0:
+            raise RuntimeError(f'on the VAIO, `{command}` failed with {status}:\n{output}')
+        return output
+
+    def close(self):
+        try:
+            self.socket.sendall(b'exit\r\n')
+        finally:
+            self.socket.close()
+
+
+class Served:
+    """An HTTP server on every address of this machine (the other project found that one bound to the cable's
+    address alone stops answering after the cable's interface comes back), serving the named files only, while the
+    `with` block runs."""
+
+    def __init__(self, files):
+        self.files = files
+        # What the VAIO sent with send.vbs, by name.
+        self.received = {}
+
+    def __enter__(self):
+        files = self.files
+        received = self.received
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', 0))
+                received[self.path.lstrip('/')] = self.rfile.read(length)
+                self.send_response(200)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def do_GET(self):
+                path = files.get(self.path.lstrip('/'))
+                if path is None:
+                    self.send_error(404)
+                    return
+                data = Path(path).read_bytes()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *arguments):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(('0.0.0.0', PORT), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *arguments):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+# Sends PATH's bytes to URL: send.vbs PATH URL. Exit 1 on anything but a 200 reply.
+SEND_VBS = [
+    'Set a = WScript.Arguments',
+    'Set s = CreateObject("ADODB.Stream")',
+    's.Type = 1',
+    's.Open',
+    's.LoadFromFile a(0)',
+    'Set x = CreateObject("MSXML2.XMLHTTP")',
+    'x.Open "POST", a(1), False',
+    'x.Send s.Read',
+    'If x.Status ^<^> 200 Then WScript.Quit 1',
+]
+# Fetches URL to PATH, replacing it: fetch.vbs URL PATH. Exit 1 on anything but a whole 200 reply.
+FETCH_VBS = [
+    'Set a = WScript.Arguments',
+    'Set x = CreateObject("MSXML2.XMLHTTP")',
+    'x.Open "GET", a(0), False',
+    'x.Send',
+    'If x.Status ^<^> 200 Then WScript.Quit 1',
+    'Set s = CreateObject("ADODB.Stream")',
+    's.Type = 1',
+    's.Open',
+    's.Write x.ResponseBody',
+    's.SaveToFile a(1), 2',
+    's.Close',
+]
+
+
+def connect(host):
+    try:
+        user, password = LOGIN.read_text().splitlines()[:2]
+    except (OSError, ValueError):
+        sys.exit(f'xp.py: put the VAIO telnet login in {LOGIN} (two lines: user, password; mode 600)')
+    try:
+        return Telnet(host, user, password)
+    except OSError as error:
+        sys.exit(f'xp.py: cannot reach XP\'s telnet at {host}: {error}. Is the cable in, XP running, and '
+                 f'`net start TlntSvr` run at its keyboard since it booted?')
+
+
+def size(xp, path):
+    # In parentheses: an `if` or `for` takes the rest of the line, `&` and all, as its own.
+    output, status = xp.run(f'(for %I in ("{path}") do @echo %~zI)')
+    return int(output.split()[-1]) if status == 0 and output.split() and output.split()[-1].isdigit() else None
+
+
+def scripts(xp):
+    """Writes fetch.vbs and send.vbs in C:\\dross. Each line is echoed with the redirection first, so that a line
+    ending in a digit doesn't become a handle number."""
+    xp.check(f'(if not exist {DIR} mkdir {DIR})')
+    for name, lines in (('fetch.vbs', FETCH_VBS), ('send.vbs', SEND_VBS)):
+        xp.check(f'(if exist {DIR}\\{name} del {DIR}\\{name})')
+        for line in lines:
+            xp.check(f'>>{DIR}\\{name} echo {line}')
+
+
+def put(xp, files):
+    """Copies {local path: path on the VAIO} there, checking each size."""
+    scripts(xp)
+    named = {f'{i}': local for i, local in enumerate(files)}
+    with Served(named):
+        for name, local in named.items():
+            remote = files[local]
+            xp.check(f'cscript //nologo {DIR}\\fetch.vbs http://{SELF}:{PORT}/{name} {remote}', 600)
+            want = Path(local).stat().st_size
+            got = size(xp, remote)
+            if got != want:
+                raise RuntimeError(f'{remote} on the VAIO has {got} bytes, not {want}')
+            print(f'xp.py: {remote}: {want} bytes')
+
+
+def get(xp, remote):
+    """A file's bytes from the VAIO, exactly."""
+    scripts(xp)
+    with Served({}) as served:
+        xp.check(f'cscript //nologo {DIR}\\send.vbs {remote} http://{SELF}:{PORT}/file', 600)
+    return served.received['file']
+
+
+def boot_ini(xp):
+    return get(xp, BOOT_INI).decode('latin-1')
+
+
+def replace_boot_ini(xp, source):
+    """Copies SOURCE (a file on the VAIO) over C:\\boot.ini, whose attributes NTLDR doesn't need but XP sets."""
+    xp.check(f'attrib -r -s -h {BOOT_INI}')
+    try:
+        xp.check(f'copy /y {source} {BOOT_INI}')
+    finally:
+        xp.check(f'attrib +r +s +h {BOOT_INI}')
+
+
+def write_boot_ini(xp, text):
+    """Replaces C:\\boot.ini with TEXT, staged in C:\\dross first and read back after."""
+    with tempfile.TemporaryDirectory() as scratch:
+        new = Path(scratch) / 'boot.ini'
+        new.write_bytes(text.encode('latin-1'))
+        put(xp, {new: DIR + '\\boot.ini.new'})
+    replace_boot_ini(xp, DIR + '\\boot.ini.new')
+    xp.check(f'del {DIR}\\boot.ini.new')
+    if boot_ini(xp) != text:
+        raise RuntimeError('C:\\boot.ini does not read back as written; '
+                           f'{SAVED_BOOT_INI} has the original')
+
+
+def install(xp, kernel, bundle, g2ldr, g2ldr_mbr):
+    with tempfile.TemporaryDirectory() as scratch:
+        cfg = Path(scratch) / 'grub.cfg'
+        cfg.write_text(grub_cfg())
+        put(xp, {kernel: FILES['kernel'], bundle: FILES['bundle'], cfg: FILES['grub.cfg'], g2ldr: FILES['g2ldr'],
+                 g2ldr_mbr: FILES['g2ldr.mbr']})
+    current = boot_ini(xp)
+    # The first install keeps boot.ini as XP had it, for uninstall.
+    if size(xp, SAVED_BOOT_INI) is None:
+        xp.check(f'copy {BOOT_INI} {SAVED_BOOT_INI}')
+    wanted = add_entry(current)
+    if wanted != current:
+        write_boot_ini(xp, wanted)
+    print('xp.py: installed; boot.ini now reads:')
+    print(boot_ini(xp))
+
+
+def remove_entry(text):
+    newline = '\r\n' if '\r\n' in text else '\n'
+    return newline.join(line for line in text.split(newline) if not is_entry(line))
+
+
+def uninstall(xp):
+    if size(xp, SAVED_BOOT_INI) is not None:
+        replace_boot_ini(xp, SAVED_BOOT_INI)
+    else:
+        current = boot_ini(xp)
+        if remove_entry(current) != current:
+            write_boot_ini(xp, remove_entry(current))
+    for remote in ('C:\\g2ldr', 'C:\\g2ldr.mbr'):
+        xp.run(f'del /q {remote}')
+    xp.run(f'rmdir /s /q {DIR}')
+    print('xp.py: removed; boot.ini now reads:')
+    print(boot_ini(xp))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--host', default=HOST)
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('status')
+    i = commands.add_parser('install')
+    for name in ('kernel', 'bundle', 'g2ldr', 'g2ldr_mbr'):
+        i.add_argument(name, type=Path)
+    commands.add_parser('uninstall')
+    r = commands.add_parser('run')
+    r.add_argument('words', nargs='+')
+    args = parser.parse_args()
+    xp = connect(args.host)
+    try:
+        if args.command == 'status':
+            print(xp.check('ver'))
+            print(boot_ini(xp))
+            output, _ = xp.run(f'dir C:\\g2ldr* {DIR}')
+            print(output)
+        elif args.command == 'install':
+            install(xp, args.kernel, args.bundle, args.g2ldr, args.g2ldr_mbr)
+        elif args.command == 'uninstall':
+            uninstall(xp)
+        elif args.command == 'run':
+            output, status = xp.run(' '.join(args.words), 600)
+            print(output)
+            sys.exit(status)
+    finally:
+        xp.close()
+
+
+if __name__ == '__main__':
+    main()
