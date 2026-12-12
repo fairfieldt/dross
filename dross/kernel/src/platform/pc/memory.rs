@@ -1,8 +1,16 @@
-//! The BIOS's RAM, less the kernel image and everything the loader handed over.
+//! The BIOS's RAM, less the first megabyte, the kernel image and everything the loader handed over.
+//!
+//! The first megabyte is never allocated, though the BIOS's map calls most of it usable. Its first page is the
+//! BIOS's own data (the interrupt vectors and the BIOS data area), and system management code goes on using that
+//! behind the kernel's back: keyboard emulation for USB writes its state there. BIOSes are known to scribble on the
+//! rest too (Linux keeps the first 64 KiB for that reason by default). 636 KiB is not worth finding out.
 use super::multiboot::{Info, kind};
 use crate::mem;
 use crate::paging::DIRECT_BYTES;
 use bootinfo::{MemoryMap, Region, RegionKind};
+
+/// Where the memory the BIOS keeps using ends.
+const LOW_END: u64 = 1 << 20;
 
 /// Starts the frame allocator and the heap. `image` (the kernel, from 1 MiB) is kept from allocation, as is all of
 /// the loader's data. Returns where the memory the kernel reads through the direct map ends: RAM and the firmware's
@@ -33,6 +41,8 @@ pub fn init(info: &Info, image: (u64, u64)) -> u64 {
             kind::ACPI_TABLES | kind::ACPI_NVS => (base & !4095, base.saturating_add(length).next_multiple_of(4096)),
             _ => continue,
         };
+        // Usable memory starts at 1 MiB (the module's first lines).
+        let start = if kind == kind::AVAILABLE { start.max(LOW_END) } else { start };
         if start >= end {
             continue;
         }

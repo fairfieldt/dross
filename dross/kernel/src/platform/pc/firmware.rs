@@ -132,6 +132,9 @@ impl Acpi {
         let s5 = self.table(b"DSDT").and_then(|d| acpi::s5_sleep_type(d.bytes));
         if let Some((a, b)) = s5 {
             super::power::set_soft_off(f.pm1a_control as u16, f.pm1b_control as u16, a, b);
+            if f.smi_command != 0 && f.acpi_enable != 0 {
+                super::power::set_acpi_enable(f.smi_command as u16, f.acpi_enable);
+            }
         }
         crate::println!("acpi: sci {}, pm1a control {:#x}, s5 {:?}", f.sci_irq, f.pm1a_control, s5);
     }

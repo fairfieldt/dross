@@ -1,7 +1,7 @@
 # 32-bit x86 (i586)
 
 The kernel and native programs for PCs the 64-bit kernel can't run on: one CPU, no APIC, no SSE, a BIOS. The
-first such machine is the Sony VAIO PCG-C1MSX, a Transmeta Crusoe TM5800 with 240 MB
+first such machine is the Sony VAIO PCG-C1MSX, a Transmeta Crusoe TM5800 with 112 MB
 ([hardware survey](../vaio/HARDWARE.md)).
 
 Rust calls the architecture `x86`; here it is `i586`, after the instruction set the code is built for
@@ -12,13 +12,13 @@ and its machine code `kernel/src/platform/pc/`.
 
 ```sh
 cd dross
-./i586/build.sh                                   # target/i586/dross and target/i586/selftest.bundle
-./i586/run-qemu.sh target/i586/dross target/i586/selftest.bundle target/i586/serial.log
+./i586/build.sh                                   # target/i586/selftest.kernel and target/i586/selftest.bundle
+./i586/run-qemu.sh target/i586/selftest.kernel target/i586/selftest.bundle target/i586/serial.log
 ```
 
 `build.sh` needs a nightly-capable Rust (it builds `core` and `alloc` for the two targets) and Python 3.
 `run-qemu.sh` needs `qemu-system-i386` and KVM, so it runs on an x86_64 Linux machine, never under TCG on the
-Mac. It boots the kernel with a Pentium CPU model and 240 MB and exits 0 when init reports that every check
+Mac. It boots the kernel with a Pentium CPU model and 112 MB and exits 0 when init reports that every check
 passed: the kernel's own audits (`audit-test`) and the native self-tests (`user/selftest`).
 
 A bundle of other programs, with an `init.conf` to start them, for a driver's test:
@@ -26,6 +26,9 @@ A bundle of other programs, with an `init.conf` to start them, for a driver's te
 ```sh
 ./i586/build.sh bundle NAME path/to/init.conf PACKAGE[=BINARY]... [MODULE=path/to/file]...
 ```
+
+Each build leaves `NAME.kernel` beside `NAME.bundle`, and they go together: the self-tests' kernel carries the
+audits, and a plain bundle's kernel is built without them. (`target/i586/dross` is whichever was built last.)
 
 From a machine with no KVM, `run-remote.sh` copies a build to a directory of the caller's own on one that has it,
 boots it there and brings the log back:
@@ -53,6 +56,17 @@ VGA text or a 32-bit framebuffer the loader set (see "The screen"), ACPI tables 
 handed to the ACPI service).
 
 It never uses an APIC, an HPET, PAE, global pages, SYSENTER or SSE, whether or not the CPU has them.
+
+A Transmeta BIOS can hide feature flags from CPUID. The kernel reads them once with nothing hidden, as Linux
+does, and puts the BIOS's mask back (`cpu::unhide_features`); if CMPXCHG8B's flag still isn't shown it runs the
+instruction to see. Either is in the log (`cpu: the BIOS hides feature flags ...`).
+
+The first megabyte is never allocated, whatever the BIOS's map says of it: the BIOS's own data is there, and
+system management code goes on writing to it (USB keyboard emulation keeps its state there).
+
+Power off is ACPI S5, after asking the firmware for power management if no ACPI service has yet. Restart tries
+the ACPI reset register, the keyboard controller's reset line, port 0xCF9, and last a fault the CPU cannot
+deliver.
 
 ## Boot
 
