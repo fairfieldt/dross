@@ -36,9 +36,9 @@ use dross_rt::{Error, Handle, bootstrap::Bootstrap, deadline::Duration, pci::{Mm
 use oscar_scanout::{self as scanout, Info, Session, Step};
 use radeond::{Mode, Surface, Timing, bios, centred, pll::{self, Dividers, Limits}, reg::*, stretched, unscaled};
 
-// Its main thread reached at most 7.5 KiB of stack on vaio-vm at 1280x600 (the memory census): 128 KiB on 32-bit, as
-// the other drivers have, rather than the 1 MiB a program that states nothing gets (dross_rt::main!).
-dross_rt::main!(main, stack = 128 << 10);
+// Its main thread reached at most 7.4 KiB of stack on the VAIO (the memory census, 2026-12-12): 64 KiB on
+// 32-bit, where the 1 MiB every process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 64 << 10);
 
 const VENDOR: u16 = 0x1002;
 const DEVICES: [u16; 4] = [0x4c59, 0x4c5a, 0x5159, 0x515a];
