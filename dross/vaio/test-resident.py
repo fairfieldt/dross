@@ -70,7 +70,8 @@ ROOT = HERE.parent
 sys.path[:0] = [str(HERE), str(ROOT / 'i586')]
 import xp  # noqa: E402
 
-OUT = ROOT / 'target/vaio-resident'
+# Here, what prepare makes and the run's results; VAIO_RESIDENT_OUT gives a second run its own while one goes on.
+OUT = Path(os.environ.get('VAIO_RESIDENT_OUT', ROOT / 'target/vaio-resident'))
 # What the run on HOST needs of this tree.
 TREE = ['vaio/test-resident.py', 'vaio/xp.py', 'i586/grub.py', 'i586/disk.py', 'tools/pinned.py', 'tools/platform.py',
         'platforms.toml', 'desktop/tools/ship_boot.py', 'desktop/oscar/platforms/vaio.toml',
