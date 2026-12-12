@@ -62,10 +62,10 @@ network-optional = true
 # Four writers on the seat: the two OHCI controllers' usbd, i8042d and acpid (the SPIC's Fn keys and jog dial). `ata`
 # is the IDE disk's whole-disk channel, `disk` the data disk filedisk serves from the file on C:.
 channels = ["channel seat 4", "channel ethernet", "channel ata", "channel disk", "channel usb-0f-taken",
-            "channel usb-14-taken", "channel bios-usb", "channel acpi-events", "channel acpi-battery",
-            "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin", "channel micadmin",
-            "channel audiocontrol", "channel sessiondone", "channel powersystem", "channel powermenu",
-            "channel powerready"]
+            "channel usb-14-taken", "channel bios-usb", "channel acpi-routed", "channel acpi-events",
+            "channel acpi-battery", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
+            "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
+            "channel powermenu", "channel powerready"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -75,6 +75,19 @@ drivers = [
     # LongRun's window (`cpu-performance`, the whole range) to performance on the charger, economy on battery.
     "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpi-events=events @acpi-battery=smc @resource/cpu-performance=cpu-performance",
     "require powerready 5000 7265616479",
+    # ACPI (user/acpid, `pc.rs`): the SCI on line 9, which every PCI function shares; the EC (ports 0x62 and 0x66) with
+    # the battery, the adapter, the lid, the power button and the panel's backlight (`brightness`, the settings
+    # service's); Sony's SPIC on line 11, its keys to the seat; Bluetooth's power, which nothing switches yet. Exactly
+    # the ports the FADT and DSDT name. It starts before the USB drivers: once its tables are loaded it gives a line to
+    # every PCI function the BIOS left without one, through the links' _SRS on the ISA bridge's routing registers (never
+    # the EC), and says so on `pci-routed`; after a cold start that is 00:0f.0, whose link (LNK5) the BIOS leaves off.
+    # init waits for that before it starts usbd. Then acpid waits on `bios-usb` before it touches the EC or asks for
+    # ACPI mode: init sends it once both controllers are taken.
+    "ioport acpi-smi 0xb1 1", "ioport acpi-pm 0x8000 0x40", "ioport acpi-pm1 0x8084 4", "ioport acpi-ec-data 0x62 1",
+    "ioport acpi-ec-command 0x66 1", "ioport acpi-exca 0x3e0 2", "ioport acpi-spic 0x1080 0x20", "gsi acpi-sci 9 1",
+    "gsi acpi-spic-irq 11 1",
+    "service acpid @acpi=firmware @acpi-smi=ports/0xb1/1 @acpi-pm=ports/0x8000/0x40 @acpi-pm1=ports/0x8084/4 @acpi-ec-data=ports/0x62/1 @acpi-ec-command=ports/0x66/1 @acpi-exca=ports/0x3e0/2 @acpi-spic=ports/0x1080/0x20 @acpi-sci=sci @acpi-spic-irq=spic-irq @acpi-events=events @acpi-battery=battery @acpi-brightness=brightness @acpi-bluetooth=bluetooth @seat=seat @bios-usb=bios-usb @acpi-routed=pci-routed %machine=sony-c1msx %pci=firmware",
+    "wait acpi-routed 10000",
     # The two ALi M5237 OHCI controllers, one usbd each (`%controller=BDF`: 0x78 is 00:0f.0, 0xa0 00:14.0). Until both
     # are taken from the BIOS its USB keyboard emulation answers on the i8042's ports and collides with the EC
     # (vaio/HARDWARE.md, quirk 2), so each says when it has (`bios-usb`), and init waits for both before i8042d and
@@ -97,15 +110,7 @@ drivers = [
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
     "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @ata=block %writable=1 %stop-ms=15000 %end-stop=1",
     "service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=1 %writable=1",
-    # ACPI (user/acpid, `pc.rs`): the SCI on line 9, which every PCI function shares; the EC (ports 0x62 and 0x66) with
-    # the battery, the adapter, the lid, the power button and the panel's backlight (`brightness`, the settings
-    # service's); Sony's SPIC on line 11, its keys to the seat; Bluetooth's power, which nothing switches yet. Exactly
-    # the ports the FADT and DSDT name. acpid waits on `bios-usb` before it touches the EC or asks for ACPI mode: init
-    # sends it once both controllers are taken.
-    "ioport acpi-smi 0xb1 1", "ioport acpi-pm 0x8000 0x40", "ioport acpi-pm1 0x8084 4", "ioport acpi-ec-data 0x62 1",
-    "ioport acpi-ec-command 0x66 1", "ioport acpi-exca 0x3e0 2", "ioport acpi-spic 0x1080 0x20", "gsi acpi-sci 9 1",
-    "gsi acpi-spic-irq 11 1",
-    "service acpid @acpi=firmware @acpi-smi=ports/0xb1/1 @acpi-pm=ports/0x8000/0x40 @acpi-pm1=ports/0x8084/4 @acpi-ec-data=ports/0x62/1 @acpi-ec-command=ports/0x66/1 @acpi-exca=ports/0x3e0/2 @acpi-spic=ports/0x1080/0x20 @acpi-sci=sci @acpi-spic-irq=spic-irq @acpi-events=events @acpi-battery=battery @acpi-brightness=brightness @acpi-bluetooth=bluetooth @seat=seat @bios-usb=bios-usb %machine=sony-c1msx %pci=firmware",
+    # Both controllers are taken from the BIOS: acpid may have the EC and ask for ACPI mode.
     "send bios-usb taken",
     # TO FILL (video lane): radeond's scanout for the session (`display = "scanout"`), once it has lit this panel.
     # The ALi M5451 and its AC'97 codec (user/audiod, `m5451`): the panel's speakers, the headphone jack and the built-in

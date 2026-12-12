@@ -264,10 +264,14 @@ drivers use it with the same calls (`dross_rt::pci`). What differs from a machin
 - Everything is where the BIOS put it. pcid moves no BAR and routes no interrupt; a BAR the BIOS left unassigned
   is not offered.
 - An I/O BAR is a range of ports: `Device::io_bar(n)` gives a `dross_rt::port::Ports`.
-- A function's interrupt is the wired line the BIOS routed its pin to. `Device::enable_msi` returns it
-  (`IrqEvent::is_wired`), and other functions are usually on the same line, so a driver gets interrupts that
-  aren't its device's and must answer each one once its own device is quiet: `IrqEvent::wait` does, and
-  `IrqEvent::ack` is for a driver with a wait of its own.
+- A function's interrupt is the wired line its Interrupt Line register names, if the BIOS made that line
+  level-triggered. `Device::enable_msi` returns it (`IrqEvent::is_wired`), and other functions are usually on the
+  same line, so a driver gets interrupts that aren't its device's and must answer each one once its own device is
+  quiet: `IrqEvent::wait` does, and `IrqEvent::ack` is for a driver with a wait of its own.
+- A BIOS may leave a pin it doesn't boot with unrouted (the VAIO's second USB controller after a cold start). The
+  ACPI service routes it as the firmware's tables say (`acpi_runtime::links`): the pin's link in the root bridge's
+  `_PRT`, put through its `_SRS` on a line its `_PRS` offers that PCI already shares, and the line written into the
+  function's Interrupt Line register, before the platform's graph starts the drivers (user/acpid/src/pc.rs).
 - An IDE controller in compatibility mode interrupts on ISA lines 14 and 15, not through its pin: its driver
   has those lines and the task-file ports from its `init.conf` line, and asks pcid only for the bus-master BAR.
 - A stopped function has bus mastering off and its pin held off the line (PCI 2.3's bit, where it exists);

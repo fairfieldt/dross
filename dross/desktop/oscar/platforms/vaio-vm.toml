@@ -18,8 +18,9 @@ network-optional = true
 [base]
 # Three writers on the seat: the two OHCI controllers' usbd and i8042d (QEMU has no SPIC for acpid to add).
 channels = ["channel seat 3", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
-            "channel acpi-events", "channel audioadmin", "channel micadmin", "channel audiocontrol", "channel sessiondone",
-            "channel powersystem", "channel powermenu", "channel powerready"]
+            "channel acpi-routed", "channel acpi-events", "channel audioadmin", "channel micadmin",
+            "channel audiocontrol", "channel sessiondone", "channel powersystem", "channel powermenu",
+            "channel powerready"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -28,6 +29,14 @@ drivers = [
     # `cpu-performance` is LongRun's window on the machine; QEMU's CPU has none, so powerd logs that and leaves it.
     "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpi-events=events @resource/cpu-performance=cpu-performance",
     "require powerready 5000 7265616479",
+    # ACPI on QEMU's pc (user/acpid, `pc.rs`; the ports and the HPET its FADT and DSDT name, as user/acpid/test-qemu.py
+    # gives them): the SCI on line 9 and the power button, to powerd. QEMU has no EC, battery, lid or SPIC. Before the
+    # USB drivers, as on the machine, where acpid first gives a line to the PCI functions the BIOS left without one
+    # (`pci-routed`); QEMU's BIOS routes every one, so here it finds none.
+    "ioport acpi-pm 0x600 0x40", "ioport acpi-gpe 0xafe0 4", "ioport acpi-smi 0xb2 1", "ioport acpi-cpuhp 0xaf00 0x0c",
+    "physical acpi-hpet 0xfed00000 0x1000", "gsi acpi-sci 9 1",
+    "service acpid @acpi=firmware @acpi-pm=ports/0x600/0x40 @acpi-gpe=ports/0xafe0/4 @acpi-smi=ports/0xb2/1 @acpi-cpuhp=ports/0xaf00/0x0c @acpi-hpet=region/0xfed00000/0x1000 @acpi-sci=sci @acpi-events=events @acpi-routed=pci-routed %machine=pc %pci=firmware",
+    "wait acpi-routed 10000",
     # The two OHCI controllers where the VAIO has its ALi M5237s, one usbd each (`%controller=BDF`: 0x78 is 00:0f.0, 0xa0
     # 00:14.0), and init waiting for each to be taken from the BIOS before i8042d, as on the machine (QEMU's BIOS
     # owns neither, so each says so as it starts). QEMU's usb-kbd is on the first and its usb-mouse on the second. Only
@@ -47,11 +56,6 @@ drivers = [
     # disk under atad is user/filedisk/test-qemu.py's.
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
     "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @disk=block %writable=1 %stop-ms=15000 %end-stop=1",
-    # ACPI on QEMU's pc (user/acpid, `pc.rs`; the ports and the HPET its FADT and DSDT name, as user/acpid/test-qemu.py
-    # gives them): the SCI on line 9 and the power button, to powerd. QEMU has no EC, battery, lid or SPIC.
-    "ioport acpi-pm 0x600 0x40", "ioport acpi-gpe 0xafe0 4", "ioport acpi-smi 0xb2 1", "ioport acpi-cpuhp 0xaf00 0x0c",
-    "physical acpi-hpet 0xfed00000 0x1000", "gsi acpi-sci 9 1",
-    "service acpid @acpi=firmware @acpi-pm=ports/0x600/0x40 @acpi-gpe=ports/0xafe0/4 @acpi-smi=ports/0xb2/1 @acpi-cpuhp=ports/0xaf00/0x0c @acpi-hpet=region/0xfed00000/0x1000 @acpi-sci=sci @acpi-events=events %machine=pc %pci=firmware",
     # The VAIO's audio line as it is (vaio.toml), so this graph and its memory are the machine's. QEMU has no ALi M5451:
     # audiod says so, gives settingsd no volume and waits for its stop; programs run silent and the Recorder says it
     # has no microphone.

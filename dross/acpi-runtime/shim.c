@@ -246,6 +246,66 @@ uacpi_status dross_acpi_find_devices(const char *hid, void *user)
     return ret != UACPI_STATUS_OK ? ret : found.status;
 }
 
+// The absolute path of the object a path names, through the same callback.
+uacpi_status dross_acpi_absolute_path(const char *path, void *user)
+{
+    uacpi_namespace_node *node;
+    const char *absolute;
+    uacpi_status ret = uacpi_namespace_node_find(UACPI_NULL, path, &node);
+    if (ret != UACPI_STATUS_OK)
+        return ret;
+    absolute = uacpi_namespace_node_generate_absolute_path(node);
+    if (!absolute)
+        return UACPI_STATUS_OUT_OF_MEMORY;
+    dross_acpi_found_device(user, absolute);
+    uacpi_free_absolute_path(absolute);
+    return UACPI_STATUS_OK;
+}
+
+// A PCI root bridge's _PRT, an entry at a time: the address (device in bits
+// 31-16), the pin (0 is INTA), the link device by absolute path (NULL for a
+// fixed interrupt) and the index (the interrupt itself when there is no link).
+// uACPI resolves each link's name from the bridge's scope, as AML would.
+extern void dross_acpi_route(void *user, uacpi_u32 address, uacpi_u8 pin, const char *source, uacpi_u32 index);
+uacpi_status dross_acpi_pci_routing(const char *bridge, void *user)
+{
+    uacpi_namespace_node *node;
+    uacpi_pci_routing_table *table;
+    uacpi_status ret = uacpi_namespace_node_find(UACPI_NULL, bridge, &node);
+    uacpi_size i;
+    if (ret != UACPI_STATUS_OK)
+        return ret;
+    ret = uacpi_get_pci_routing_table(node, &table);
+    if (ret != UACPI_STATUS_OK)
+        return ret;
+    for (i = 0; i < table->num_entries; ++i) {
+        uacpi_pci_routing_table_entry *entry = &table->entries[i];
+        const char *path = UACPI_NULL;
+        if (entry->source) {
+            path = uacpi_namespace_node_generate_absolute_path(entry->source);
+            if (!path) {
+                ret = UACPI_STATUS_OUT_OF_MEMORY;
+                break;
+            }
+        }
+        dross_acpi_route(user, entry->address, entry->pin, path, entry->index);
+        if (path)
+            uacpi_free_absolute_path(path);
+    }
+    uacpi_free_pci_routing_table(table);
+    return ret;
+}
+
+// The FADT's SCI_INT: on a machine with the two 8259s, the line the SCI is on.
+uacpi_status dross_acpi_sci_interrupt(uacpi_u16 *out)
+{
+    struct acpi_fadt *fadt;
+    uacpi_status ret = uacpi_table_fadt(&fadt);
+    if (ret == UACPI_STATUS_OK)
+        *out = fadt->sci_int;
+    return ret;
+}
+
 // Before a service stops: no GPE or fixed event may keep the SCI asserted
 // once its handlers are gone, and nothing already latched may raise it again.
 uacpi_status dross_acpi_quiesce(void)

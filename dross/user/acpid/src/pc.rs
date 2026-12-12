@@ -23,8 +23,20 @@
 //! write the same PCI registers again and set ECOK, OSTP and CKOS to what they were). DRIVER-RESTART.md counts
 //! `_INI`/`_REG` among the firmware one-shots that restart only by handover; on these two machines they are not.
 //!
-//! `%link=PATH:LINE[,...]` sets PCI interrupt links (PNP0C0F) through their `_SRS` before anything is served: QEMU's
-//! tests put a PCI device on the SCI's line with it, as the VAIO's BIOS has every function.
+//! Right after the load, before it waits for anything, acpid routes PCI interrupts (`acpi_runtime::links`): every
+//! function whose Interrupt Line register names no line gets the line its pin's link (PNP0C0F, by the root bridge's
+//! `_PRT`) is on, the link put first through its `_SRS` on a line its `_PRS` offers if the BIOS left it off; the
+//! register then says it, and pcid reads it there when the function's driver asks for its interrupt. After a cold
+//! start the VAIO's BIOS leaves 00:0f.0, its second USB controller, without one (LNK5 off, the register 255). The
+//! links' methods touch only the ISA bridge's routing registers (0x48-0x4b, 0x74) through pcid, never the EC, so this
+//! runs before USB is taken from the BIOS (the host test on the VAIO's tables checks it), and init starts the USB
+//! drivers once acpid says so: one message (`routed`) on `pci-routed`, whatever it found. A later run finds the
+//! registers set and changes nothing.
+//!
+//! `%link=PATH:LINE[,...]` sets PCI interrupt links through their `_SRS` first, and `PATH:off` takes one's line away
+//! (its `_DIS`); either way the Interrupt Line register of each function behind it then says what its `_CRS` does
+//! (255 for none). QEMU's tests put a PCI device on the SCI's line with it, as the VAIO's BIOS has every function, and
+//! make the VAIO's cold start with `off`, which the routing then undoes.
 //!
 //! The VAIO's line gives the AML exactly the ports its FADT and DSDT name (the PM1 event block, timer, GPE0 and PM2
 //! at 0x8000-0x803f; the SMI port at 0x8084 beside PM1 control at 0x8086; the SMI command 0xb1; the EC; CardBus's
@@ -43,7 +55,8 @@
 //! service acpid @acpi=firmware @acpi-smi=ports/0xb1/1 @acpi-pm=ports/0x8000/0x40 @acpi-pm1=ports/0x8084/4
 //!     @acpi-ec-data=ports/0x62/1 @acpi-ec-command=ports/0x66/1 @acpi-exca=ports/0x3e0/2 @acpi-spic=ports/0x1080/0x20
 //!     @acpi-sci=sci @acpi-spic-irq=spic-irq @acpi-events=events @acpi-battery=battery @acpi-brightness=brightness
-//!     @acpi-bluetooth=bluetooth @seat=seat @bios-usb=bios-usb %machine=sony-c1msx %pci=firmware
+//!     @acpi-bluetooth=bluetooth @seat=seat @bios-usb=bios-usb @acpi-routed=pci-routed %machine=sony-c1msx
+//!     %pci=firmware
 //! ```
 //!
 //! (one line in init.conf), with powerd given the other ends as `@acpi-events=events @acpi-battery=smc`, settingsd
@@ -54,6 +67,7 @@
 //! checks that no SMI is made), but `physical acpi-smi0 0x06efc000 0x1000` with `@acpi-smi0=region/0x06efc000/0x1000`
 //! gives it, if the kernel grants that page. QEMU's lines are in `test-qemu.py`.
 use crate::platform::{Platform, SCI_BIT};
+use acpi_runtime::links::{self, Outcome, Routing};
 use acpi_runtime::{Arg, Host, INVALID_ARGUMENT, Result, Runtime, Value, resources};
 use acpid::{battery, spic, wire};
 use alloc::{boxed::Box, ffi::CString, format, string::String, vec::Vec};
@@ -318,21 +332,101 @@ fn take_ec(runtime: &mut Runtime) -> Result<bool> {
     Ok(true)
 }
 
-/// `%link=PATH:LINE`: the link's `_SRS` with the kind of descriptor its `_PRS` uses, then what its `_CRS` says.
-fn set_link(runtime: &mut Runtime, link: &str, line: u8) -> Result<()> {
+/// `%link=PATH:LINE` or `PATH:off`: the link set, and every function behind it told.
+fn set_link(runtime: &mut Runtime, routing: &mut Routing, link: &str, line: Option<u8>) -> Result<()> {
     let device = CString::new(link).map_err(|_| INVALID_ARGUMENT)?;
-    let possible = resources_of(runtime, &device, "_PRS").ok_or(INVALID_ARGUMENT)?;
-    // Only a short IRQ descriptor's lines are all kept by the parser.
-    let listed = possible.iter().find_map(|r| match *r {
-        resources::Resource::Irq { mask, .. } => Some(mask & 1 << line != 0),
-        _ => None,
-    });
-    let template = resources::link_template(&possible, line).ok_or(INVALID_ARGUMENT)?;
-    runtime.evaluate(&path(&device, "_SRS"), &[Arg::Buffer(&template)])?;
-    let now = resources_of(runtime, &device, "_CRS").unwrap_or_default();
-    println!("acpid: link {link} set to line {line} through its _SRS{}; its _CRS now {now:x?}",
-        if listed == Some(false) { " (not among the lines its _PRS lists)" } else { "" });
+    let listed = line.map(|line| links::possible(runtime, &device).map(|offered| offered >> line & 1 != 0));
+    let (now, functions) = routing.set(runtime, &device, line)?;
+    let told: Vec<String> = functions.iter().map(|f| format!("{} {}", dross_rt::pci::bdf_string(f.bdf()), f.line)).collect();
+    match line {
+        Some(line) => println!(
+            "acpid: link {link} set to line {line} through its _SRS{}; its _CRS now says {now:?}; Interrupt Line of {told:?}",
+            if listed == Some(Ok(false)) { " (not among the lines its _PRS lists)" } else { "" }
+        ),
+        None => println!("acpid: link {link} turned off through its _DIS; its _CRS now says {now:?}; Interrupt Line of {told:?}"),
+    }
     Ok(())
+}
+
+/// The `%link` items, then a line for every function the BIOS left without one (the module's description), then
+/// `routed` on `pci-routed`, whatever happened.
+fn route_pci(runtime: &mut Runtime, b: &Bootstrap) {
+    let routed = || {
+        if let Some(channel) = b.handle("pci-routed") {
+            let _ = sys::channel_write(channel, b"routed", &[]);
+        }
+    };
+    let mut routing = match Routing::read(runtime) {
+        Ok(routing) => routing,
+        Err(status) => {
+            println!("acpid: no PCI routing read ({status}): PCI interrupts stay as the BIOS left them");
+            routed();
+            return;
+        }
+    };
+    println!(
+        "acpid: PCI root bridge {}: {} _PRT entries, {} functions with a pin, {} without a line; the SCI on {:?}",
+        show(&routing.bridge),
+        routing.routes.len(),
+        routing.functions.len(),
+        routing.functions.iter().filter(|f| !f.routed()).count(),
+        routing.sci
+    );
+    if let Some(items) = b.value("link") {
+        for item in items.split(',') {
+            let parsed = item.rsplit_once(':').and_then(|(link, line)| match line {
+                "off" => Some((link, None)),
+                line => Some((link, Some(line.parse::<u8>().ok().filter(|l| *l < 16)?))),
+            });
+            match parsed.map(|(link, line)| (link, set_link(runtime, &mut routing, link, line))) {
+                Some((_, Ok(()))) => {}
+                Some((link, Err(status))) => println!("acpid: link {link} not set: {status}"),
+                None => println!("acpid: %link item {item:?} is not PATH:LINE or PATH:off"),
+            }
+        }
+    }
+    let (mut given, mut set, mut left) = (0, 0, 0);
+    for outcome in routing.route_unrouted(runtime) {
+        let at = |f: &links::Function| format!("acpid: {} pin {}", dross_rt::pci::bdf_string(f.bdf()), f.pin_name());
+        let named = |link: &Option<CString>| String::from(link.as_deref().map_or("(a fixed interrupt)", show));
+        match outcome {
+            Outcome::Recorded { function, link, line } => {
+                given += 1;
+                println!("{}: link {} is on line {line}; its Interrupt Line said {}, now {line}", at(&function), named(&link), function.line);
+            }
+            Outcome::Routed { function, link, line } => {
+                (given, set) = (given + 1, set + 1);
+                println!(
+                    "{}: link {} was off; set to line {line} through its _SRS, which its _CRS reads back; its Interrupt Line said {}, now {line}",
+                    at(&function),
+                    show(&link),
+                    function.line
+                );
+            }
+            Outcome::NoEntry { function } => {
+                left += 1;
+                println!("{}: no entry in the _PRT; left without a line", at(&function));
+            }
+            Outcome::NoLine { function, link, possible } => {
+                left += 1;
+                println!(
+                    "{}: link {} offers lines {possible:#06x}, none another link or the SCI is on (none known level-triggered); left without a line",
+                    at(&function),
+                    named(&link)
+                );
+            }
+            Outcome::NotTaken { function, link, line, now } => {
+                left += 1;
+                println!("{}: link {} given line {line} through its _SRS, but its _CRS says {now:?}; left without a line", at(&function), show(&link));
+            }
+            Outcome::Failed { function, link, status } => {
+                left += 1;
+                println!("{}: link {}: failed {status}; left without a line", at(&function), named(&link));
+            }
+        }
+    }
+    println!("acpid: PCI interrupts routed: {given} functions given a line ({set} links set), {left} left without");
+    routed();
 }
 
 fn start(runtime: &mut Runtime, host: &Platform, b: &Bootstrap, sony: bool, service: &Service) -> Result<Started> {
@@ -343,16 +437,6 @@ fn start(runtime: &mut Runtime, host: &Platform, b: &Bootstrap, sony: bool, serv
     runtime.initialize_namespace()?;
     println!("acpid: device namespace initialized");
     runtime.install_power_button()?;
-    if let Some(links) = b.value("link") {
-        for item in links.split(',') {
-            let parsed = item.rsplit_once(':').and_then(|(link, line)| Some((link, line.parse::<u8>().ok().filter(|l| *l < 16)?)));
-            match parsed.map(|(link, line)| (link, set_link(runtime, link, line))) {
-                Some((_, Ok(()))) => {}
-                Some((link, Err(status))) => println!("acpid: link {link} not set: {status}"),
-                None => println!("acpid: %link item {item:?} is not PATH:LINE"),
-            }
-        }
-    }
     let lid = first(runtime, c"PNP0C0D");
     let mut power = Power { battery: first(runtime, c"PNP0C0A"), adapter: first(runtime, c"ACPI0003"), info: None, changes: 0 };
     // The VAIO's one thermal zone; QEMU's tables have none.
@@ -497,6 +581,7 @@ pub fn run(b: &Bootstrap, pci: &Pci, machine: &str) -> i32 {
     for state in [3, 4, 5] {
         println!("acpid: S{state} sleep types {:?}", runtime.sleep_types(state));
     }
+    route_pci(&mut runtime, b);
     if sony {
         let Some(channel) = b.handle("bios-usb") else {
             println!("acpid: no bios-usb channel: the EC is not touched until USB is taken from the BIOS (quirk 2)");

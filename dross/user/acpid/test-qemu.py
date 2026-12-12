@@ -9,8 +9,8 @@ device shares, two restarts running, and every PCI configuration access of the A
 
 One boot of a bundle (i586/build.sh) on a Pentium with 112 MB, as i586/run-qemu.sh does, with QEMU's `edu` device in
 slot 4 (QEMU turns slot 4's pin A into PIRQD). acpid's `%link=\\_SB.LNKD:9` routes PIRQD to line 9 through the link's _SRS, a write
-pcid makes for it; acpi-check (src/bin/acpi-check.rs) then drives the device through pcid and answers it on line 9
-from a `gsi` grant, as every PCI driver on the VAIO does, and reads acpid's `events`. The run fails at the first thing
+pcid makes for it, and writes 9 into the device's Interrupt Line register; acpi-check (src/bin/acpi-check.rs) then
+drives the device through pcid and answers it on line 9 from a `gsi` grant, as every PCI driver on the VAIO does, and reads acpid's `events`. The run fails at the first thing
 that doesn't happen as it should. Logs land in target/i586/acpi/: the boot's serial log, named for KVM or TCG and the
 time, and the verdicts.
 """

@@ -12,8 +12,8 @@ pub enum Resource {
     /// IRQ / IRQNoFlags: a mask of lines and, when present, the flags byte.
     Irq { mask: u16, flags: Option<u8> },
     /// Extended Interrupt: its flags byte (bit 1 edge, bit 2 active-low, bit 3
-    /// shared) and its first line.
-    ExtendedIrq { flags: u8, first: u32 },
+    /// shared), its first line, and the lines below 16 it lists, as a mask.
+    ExtendedIrq { flags: u8, first: u32, mask: u16 },
     /// Small descriptors by tag (bits 6:3), large ones by 0x80 | tag.
     Other(u8),
 }
@@ -53,12 +53,15 @@ pub fn parse(buffer: &[u8]) -> Option<Vec<Resource>> {
             let len = u16::from_le_bytes([*buffer.get(at + 1)?, *buffer.get(at + 2)?]) as usize;
             let body = buffer.get(at + 3..at + 3 + len)?;
             if head == 0x89 {
-                if len < 6 || body[1] == 0 {
+                let count = body.get(1).copied().unwrap_or(0) as usize;
+                if count == 0 || len < 2 + 4 * count {
                     return None;
                 }
+                let line = |n: usize| u32::from_le_bytes(body[2 + 4 * n..6 + 4 * n].try_into().unwrap());
                 out.push(Resource::ExtendedIrq {
                     flags: body[0],
-                    first: u32::from_le_bytes(body[2..6].try_into().ok()?),
+                    first: line(0),
+                    mask: (0..count).map(line).filter(|&l| l < 16).fold(0, |mask, l| mask | 1 << l),
                 });
             } else {
                 out.push(Resource::Other(head));
@@ -132,12 +135,14 @@ mod tests {
         // QEMU's LNKA: Interrupt (ResourceConsumer, Level, ActiveHigh, Shared) {5, 10, 11}.
         let prs = [0x89, 0x0e, 0x00, 0x09, 0x03, 5, 0, 0, 0, 10, 0, 0, 0, 11, 0, 0, 0, 0x79, 0x00];
         let possible = parse(&prs).unwrap();
-        assert_eq!(possible, alloc::vec![Resource::ExtendedIrq { flags: 0x09, first: 5 }]);
+        assert_eq!(possible, alloc::vec![Resource::ExtendedIrq { flags: 0x09, first: 5, mask: 1 << 5 | 1 << 10 | 1 << 11 }]);
         let srs = link_template(&possible, 9).unwrap();
         assert_eq!(srs, alloc::vec![0x89, 6, 0, 0x09, 1, 9, 0, 0, 0, 0x79, 0]);
         // QEMU's _SRS takes the line as the dword at 5.
         assert_eq!(u32::from_le_bytes(srs[5..9].try_into().unwrap()), 9);
-        assert_eq!(parse(&srs), Some(alloc::vec![Resource::ExtendedIrq { flags: 0x09, first: 9 }]));
+        assert_eq!(parse(&srs), Some(alloc::vec![Resource::ExtendedIrq { flags: 0x09, first: 9, mask: 1 << 9 }]));
+        // A list longer than the descriptor's length is refused.
+        assert_eq!(parse(&[0x89, 0x0a, 0x00, 0x09, 0x03, 5, 0, 0, 0, 10, 0, 0, 0, 0x79, 0x00]), None);
         // A PIIX-era BIOS's link: IRQ (Level, ActiveLow, Shared) {3,4,5,7,9,10,11,12,14,15}.
         let possible = parse(&[0x23, 0xb8, 0xde, 0x18, 0x79, 0x00]).unwrap();
         assert_eq!(link_template(&possible, 9).unwrap(), alloc::vec![0x23, 0x00, 0x02, 0x18, 0x79, 0x00]);
