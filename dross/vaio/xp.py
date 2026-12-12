@@ -35,7 +35,8 @@ from this machine, fetched there by a small VBScript; the server listens only wh
   xp.py status
   xp.py install KERNEL BUNDLE G2LDR G2LDR_MBR [--data DATA_IMG [--replace-data]]
   xp.py uninstall [--remove-data]
-  xp.py setup                 (once, after install: for `boot`)
+  xp.py setup [--default xp|dross]
+                              (once, after install: for `boot`; --default: GRUB's default from then on)
   xp.py resident BOOT_BIN G2LDR G2LDR_MBR [--data DATA_IMG]
                               (once: Dross at home on D:, the default at every start; see above)
   xp.py restart [--xp-restart]
@@ -1192,7 +1193,9 @@ def main():
     f.add_argument('local', type=Path)
     a = commands.add_parser('acpi')
     a.add_argument('directory', type=Path)
-    commands.add_parser('setup')
+    su = commands.add_parser('setup')
+    su.add_argument('--default', choices=('xp', 'dross'), help="GRUB's default from now on: xp (Dross only when "
+                    "asked, as before `resident`), or dross (Dross from D:'s slots)")
     rs = commands.add_parser('resident')
     rs.add_argument('boot_bin', type=Path, help="the build's boot.bin, for the boot slots' first image")
     rs.add_argument('g2ldr', type=Path)
@@ -1247,7 +1250,7 @@ def main():
         elif args.command == 'acpi':
             acpi(xp, args.directory)
         elif args.command == 'setup':
-            setup(xp)
+            setup(xp, default=args.default)
         elif args.command == 'resident':
             resident(xp, args.boot_bin, args.g2ldr, args.g2ldr_mbr, args.data)
         elif args.command == 'restart':
