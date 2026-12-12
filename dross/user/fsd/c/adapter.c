@@ -103,13 +103,20 @@ static uint32_t q_freed_count,q_freed_lost,q_units;
 /* The most written in one command: a run of neighbouring blocks, copied together. An eighth of the queue up to this. */
 #define Q_RUN (1u<<20)
 /* Blocks journaled since the last checkpoint. */
-#define Q_JOURNALED 32768u
+/* Each a u64: from the queue's size, a 1024th of it, and at least 4096 (a 16 MiB journal's blocks, as fsd formats one,
+ * with room). Past three quarters full it stops counting (q_journaled_lost), which costs a checkpoint before file data
+ * goes into a journaled block, until the next checkpoint. */
+static uint32_t q_journaled_slots;
+#define Q_JOURNALED q_journaled_slots
 static uint64_t *q_journaled;
 static uint32_t q_journaled_count;
 static int q_journaled_lost;
 static int queue_init(uint32_t block){
     /* Sized once: the memory is kept for every later mount. */
-    if(!queue_bytes){queue_bytes=fsd_queue_bytes();if(queue_bytes>QUEUE_FULL)queue_bytes=QUEUE_FULL;q_run_bytes=queue_bytes/8<Q_RUN?queue_bytes/8:Q_RUN;}
+    if(!queue_bytes){
+        queue_bytes=fsd_queue_bytes();if(queue_bytes>QUEUE_FULL)queue_bytes=QUEUE_FULL;q_run_bytes=queue_bytes/8<Q_RUN?queue_bytes/8:Q_RUN;
+        q_journaled_slots=4096;while(q_journaled_slots<queue_bytes/1024)q_journaled_slots*=2;
+    }
     q_block=block;q_slots=queue_bytes/block;q_limit=q_slots/4*3;
     uint32_t table=4;while(table<q_slots*2)table*=2;q_mask=table-1;
     size_t bytes=queue_bytes+q_run_bytes+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4+1+1)+table*(size_t)4;
@@ -405,6 +412,14 @@ static int dev_write(struct ext4_blockdev *b,const void *buf,uint64_t at,uint32_
     if(device_readonly)return EROFS;if(io_error)return io_error;
     if(q_on)return q_write(at,n,buf);
     int e=fsd_blocks(1,at,n,(void*)buf);if(e)io_error=e;return e?e:formatting?0:flush_device();
+}
+/* The cache of metadata blocks: fsd_cache_bytes of them, from the machine's memory, at least 64 blocks. */
+extern size_t fsd_cache_bytes(void);
+uint32_t ext4_port_cache_blocks(uint32_t block_size){
+    size_t blocks=fsd_cache_bytes()/block_size;
+    if(blocks<64)blocks=64;
+    if(blocks>CONFIG_BLOCK_DEV_CACHE_SIZE)blocks=CONFIG_BLOCK_DEV_CACHE_SIZE;
+    return (uint32_t)blocks;
 }
 /* A new group's inode table, zeroed straight on the disk from the run buffer: nothing reads it until the transaction
  * that marks it zeroed commits, and the flush here puts the zeroes on the disk before that commit's first write. A
