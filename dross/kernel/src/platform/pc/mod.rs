@@ -13,6 +13,7 @@ mod memory;
 mod multiboot;
 mod serial;
 mod vga;
+pub mod wakes;
 
 use alloc::string::String;
 use alloc::sync::Arc;

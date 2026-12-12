@@ -82,6 +82,15 @@ pub fn cpu_idle_enter() -> Option<u64> {
 pub fn cpu_idle_exit() {
     #[cfg(target_arch = "aarch64")]
     crate::board::cpufreq::idle_exit();
+    #[cfg(target_arch = "x86")]
+    crate::board::wakes::halted();
+}
+/// What the platform adds to the vitals line (`watch`), at `now` (ticks): on a 32-bit PC, what woke the CPU.
+pub fn vitals(line: &mut alloc::string::String, now: u64) {
+    #[cfg(target_arch = "x86")]
+    crate::board::wakes::report(line, now);
+    #[cfg(not(target_arch = "x86"))]
+    let _ = (line, now);
 }
 /// The CPUs that do less work per clock (and use less energy for it), where light threads belong; zero where all CPUs
 /// are alike or the platform doesn't know.

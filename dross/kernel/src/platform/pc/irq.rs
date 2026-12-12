@@ -331,7 +331,9 @@ pub fn dispatch(line: u8) {
         if HELD.load(Ordering::Relaxed) != 0 {
             STATE.lock().release_held(rdtsc());
         }
-        if crate::pit::fired() {
+        let due = crate::pit::fired();
+        crate::board::wakes::timer(due);
+        if due {
             crate::sched::timer_interrupt();
         }
         return;
@@ -341,6 +343,7 @@ pub fn dispatch(line: u8) {
         end_of_interrupt(CASCADE);
         return;
     }
+    crate::board::wakes::line(line);
     let mut owners: [Option<(Arc<Notification>, u64)>; SHARERS] = [const { None }; SHARERS];
     {
         let mut state = STATE.lock();

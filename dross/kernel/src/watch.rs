@@ -164,8 +164,10 @@ fn vitals(now: u64) {
     let free = crate::mem::try_free_bytes().map_or(alloc::string::String::from("?"), |b| alloc::format!("{}", mib(b)));
     let heap = crate::heap::try_stats()
         .map_or(alloc::string::String::from("?"), |(committed, used)| alloc::format!("{}/{}", mib(used), mib(committed)));
+    let mut platform = alloc::string::String::new();
+    crate::platform::vitals(&mut platform, now);
     crate::report!(
-        "vitals: up {} s; free memory {free} MiB; kernel heap {heap} MiB used/committed; {} threads; cpus busy{busy}",
+        "vitals: up {} s; free memory {free} MiB; kernel heap {heap} MiB used/committed; {} threads; cpus busy{busy}{platform}",
         time::now_ns() / 1_000_000_000,
         crate::sched::thread_count()
     );
