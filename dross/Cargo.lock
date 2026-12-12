@@ -21,6 +21,7 @@ dependencies = [
  "acpi-runtime",
  "deck-power",
  "dross-rt",
+ "powerd",
  "spin",
 ]
 

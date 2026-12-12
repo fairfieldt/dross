@@ -4,13 +4,20 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+default = ["native"]
+# The program's runtime; off for the library's host tests (cargo test -p acpid --lib --no-default-features).
+native = ["dross-rt/runtime"]
+
 [[bin]]
 name = "acpid"
 test = false
 bench = false
+required-features = ["native"]
 
 [dependencies]
-dross-rt = { path = "../rt" }
+dross-rt = { path = "../rt", default-features = false }
 deck-power = { path = "../deck-power" }
 acpi-runtime = { path = "../../acpi-runtime" }
 spin = "0.10"
+powerd = { path = "../powerd", default-features = false }
