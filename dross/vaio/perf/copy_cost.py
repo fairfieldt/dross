@@ -100,7 +100,7 @@ def main():
     pa.add_argument('--out', type=Path, required=True)
     a = p.parse_args()
     if a.command == 'build':
-        build('copy-cost', 'vaio/perf/copy-cost.conf')
+        build('copy-cost', 'vaio/perf/copy-cost.conf', 'pcid')
         print('kit: target/i586/copy-cost.kernel target/i586/copy-cost.bundle (vaio/perf/README.md)')
     elif a.command == 'vm':
         source = sha() + ('-dirty' if dirty() else '')
