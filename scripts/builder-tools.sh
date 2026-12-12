@@ -35,8 +35,9 @@ if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
     "$tmp/rustup-init" -y -q --no-modify-path --profile minimal --default-toolchain none
     rm -rf "$tmp"
 fi
-# The targets every image build names; the 32-bit x86 ones are custom specs built with -Zbuild-std from rust-src.
-targets=x86_64-unknown-none,x86_64-unknown-uefi,x86_64-unknown-linux-musl,aarch64-unknown-none,aarch64-unknown-none-softfloat,aarch64-unknown-linux-musl,riscv64gc-unknown-none-elf,riscv64gc-unknown-linux-musl
+# The targets every image build names. The 32-bit x86 native ones are custom specs built with -Zbuild-std from
+# rust-src; its Linux programs (unix/build.py --arch i586) use Rust's own i586-unknown-linux-musl.
+targets=x86_64-unknown-none,x86_64-unknown-uefi,x86_64-unknown-linux-musl,aarch64-unknown-none,aarch64-unknown-none-softfloat,aarch64-unknown-linux-musl,riscv64gc-unknown-none-elf,riscv64gc-unknown-linux-musl,i586-unknown-linux-musl
 # rustc-dev is in the browser engine's rust-toolchain.toml: without it rustup downloads it in the middle of a build.
 rustup toolchain install --profile minimal "$RUST_STABLE" --component rust-src,llvm-tools,rustfmt,clippy,rustc-dev --target "$targets"
 rustup default "$RUST_STABLE"
