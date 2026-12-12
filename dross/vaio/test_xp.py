@@ -110,6 +110,11 @@ class FakeXp:
         if 'fetch.vbs http' in command:
             remote = command.rsplit(' ', 1)[1]
             self.files[remote] = self.whole.get(remote, 0)
+        if command.startswith('copy /y /b '):
+            # The join of a file's pieces makes the whole file; with no destination it would be in another directory.
+            sources, _, destination = command.removeprefix('copy /y /b ').partition(' ')
+            if destination:
+                self.files[destination] = self.whole.get(destination, 0)
         return ''
 
     def run(self, command, seconds=60):
@@ -161,11 +166,13 @@ class Install(unittest.TestCase):
         remote = FakeXp()
         self.install(remote, data=self.local['data.img'])
         image = xp.FILES['data.img']
-        fetches = [c for c in remote.commands if 'fetch.vbs http' in c and c.endswith(('data.img', 'data.img.piece'))]
-        self.assertEqual([c.rsplit(' ', 1)[1] for c in fetches], [image, image + '.piece', image + '.piece'])
-        self.assertEqual([c for c in remote.commands if c.startswith(f'copy /y /b {image}')],
-                         [f'copy /y /b {image}+{image}.piece'] * 2)
-        self.assertEqual(remote.commands.count(f'del {image}.piece'), 2)
+        parts = [f'{image}.{k}' for k in range(3)]
+        fetches = [c for c in remote.commands if 'fetch.vbs http' in c and 'data.img' in c]
+        self.assertEqual([c.rsplit(' ', 1)[1] for c in fetches], parts)
+        # One join, to the file by its full name: XP's copy given no destination writes into the current directory.
+        self.assertEqual([c for c in remote.commands if c.startswith('copy /y /b') and 'data.img' in c],
+                         [f'copy /y /b {"+".join(parts)} {image}'])
+        self.assertEqual([c for c in remote.commands if c.startswith('del ') and 'data.img' in c], ['del ' + ' '.join(parts)])
         served = sorted(piece[1:] for piece in Install.served.values() if piece[0] == self.local['data.img'])
         self.assertEqual(served, [(0, 4), (4, 4), (8, 2)])
 

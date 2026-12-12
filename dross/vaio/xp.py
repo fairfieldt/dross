@@ -410,9 +410,10 @@ def pieces(length):
 
 
 def put(xp, files):
-    """Copies {local path: path on the VAIO} there, checking each size. A file over PIECE comes in pieces: the first
-    fetched as the file, each next one beside it and appended with `copy /y /b FILE+PIECE` (no destination: the first
-    file is appended to)."""
+    """Copies {local path: path on the VAIO} there, checking each size. A file over PIECE comes in pieces, each
+    fetched beside it as FILE.0, FILE.1, ..., joined with one `copy /y /b FILE.0+FILE.1+... FILE` and deleted. (XP's
+    copy given no destination writes the join into the current directory under the first file's name, and leaves
+    the first file as it was.)"""
     scripts(xp)
     named = {f'{i}.{k}': (local, *piece) for i, local in enumerate(files)
              for k, piece in enumerate(pieces(Path(local).stat().st_size))}
@@ -420,12 +421,13 @@ def put(xp, files):
         for i, local in enumerate(files):
             remote = files[local]
             want = Path(local).stat().st_size
-            for k in range(len(pieces(want))):
-                target = remote if k == 0 else remote + '.piece'
-                xp.check(f'cscript //nologo {DIR}\\fetch.vbs http://{SELF}:{PORT}/{i}.{k} {target}', 600)
-                if k:
-                    xp.check(f'copy /y /b {remote}+{target}', 600)
-                    xp.check(f'del {target}')
+            count = len(pieces(want))
+            parts = [remote] if count == 1 else [f'{remote}.{k}' for k in range(count)]
+            for k, part in enumerate(parts):
+                xp.check(f'cscript //nologo {DIR}\\fetch.vbs http://{SELF}:{PORT}/{i}.{k} {part}', 600)
+            if count > 1:
+                xp.check(f'copy /y /b {"+".join(parts)} {remote}', 1800)
+                xp.check(f'del {" ".join(parts)}')
             got = size(xp, remote)
             if got != want:
                 raise RuntimeError(f'{remote} on the VAIO has {got} bytes, not {want}')
