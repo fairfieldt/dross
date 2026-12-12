@@ -113,7 +113,7 @@ builder makes, and what it can't run yet says why in the catalog. A cell says ho
 | Lichess (`oscar-lichess`) | native | native | native | native | native | native | native | no |
 | webb3 (`oscar-webb3`) | native | native | native | native | native | native | native | no |
 | Rag (`oscar-rag`) | native | native | native | native | native | native | native | no |
-| Python (`oscar-python`) | native | native | native | native | native | native | native | no |
+| Python (`oscar-python`) | native | native | native | native | native | native | native | native |
 | Every Control (`oscar-controls`) | native | native | native | native | native | native | native | native |
 | GPS (`oscar-gps`) | native | native | native | native | native | native | native | native |
 | Settings (`oscar-settings`) | native | native | native | native | native | native | native | native |
