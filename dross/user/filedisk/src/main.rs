@@ -46,7 +46,9 @@ use dross_rt::{Error, FOREVER, Handle, bootstrap::Bootstrap, println, sys};
 use filedisk::io::{read_through, write_through};
 use filedisk::lower::{EIO, EROFS, Lower};
 use filedisk::{Config, Filesystem, Found, Map, Refusal, Refused, SECTOR, locate, locate_copy};
-dross_rt::main!(main);
+// Its main thread reached at most 6.7 KiB of stack on the VAIO, serving D:'s two files: 64 KiB on 32-bit, where the
+// 1 MiB every process had adds up (dross_rt::main!). A copy is read into memory of its own, not the stack.
+dross_rt::main!(main, stack = 64 << 10);
 
 /// The most files one run serves: `disk` and `%file`, then `disk2` and `%file2`, up to 4 (each a `viewN` or `copyN`
 /// instead if it is a read-only view).
