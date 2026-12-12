@@ -17,6 +17,8 @@ pub mod launch;
 pub use dross_abi::io;
 pub mod owned;
 pub mod pci;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub mod port;
 pub mod protocol;
 pub mod reconnect;
 pub mod seat;
