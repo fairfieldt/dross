@@ -5,6 +5,8 @@
 //! `fonts-pack` or one by one as `file/NAME`, served as `fonts/NAME`. The first time a file is asked for it gets a
 //! memory of its own, and every program after that gets a read-only handle to the same memory: the pack's own pages
 //! where the file starts on a page of it (a pack built page-aligned, desktop_graph.pack's `align`), or else a copy.
+//! With `boot-image` (dross_rt::protocol::boot_image), the fonts the image carries paged are served too, as boot-image's
+//! memory, which is read from the disk as it is touched; a font in both is the pack's.
 //!
 //! Restarted, it registers again; its clients connect again through their views (oscar_resources::client).
 #![no_std]
@@ -17,7 +19,7 @@ use dross_rt::{
     deadline::{Deadline, Duration},
     owned::{self, Channel, OwnedHandle},
     println,
-    protocol::{directory, schema},
+    protocol::{boot_image, directory, schema},
     sys,
 };
 use dross_abi::rights;
@@ -38,6 +40,8 @@ const FILE_RIGHTS: u32 = rights::READ | rights::MAP | rights::TRANSFER | rights:
 enum Source {
     Bytes(&'static [u8], Option<(Handle, u64)>),
     Memory(Handle, u64),
+    /// boot-image's, asked for the first time it is wanted.
+    Paged,
 }
 
 struct File {
@@ -47,6 +51,7 @@ struct File {
 
 struct Resourced {
     files: Vec<File>,
+    image: Option<boot_image::Client>,
     provider: Option<OwnedHandle>,
     clients: Vec<OwnedHandle>,
     notify: Handle,
@@ -83,6 +88,12 @@ impl Resourced {
     /// A read-only handle to `name`, made the first time it's asked for.
     fn get(&mut self, name: &str) -> Result<(Handle, u64), dross_rt::Error> {
         let file = self.files.iter_mut().find(|f| f.name == name).ok_or(dross_rt::Error::NotFound)?;
+        if let Source::Paged = file.source {
+            let image = self.image.as_mut().ok_or(dross_rt::Error::NotFound)?;
+            let (memory, length) = image.get(name, Deadline::from_now(Duration::from_secs(10)))?;
+            println!("resourced: shares {name} from boot-image");
+            file.source = Source::Memory(memory.into_raw(), length);
+        }
         if let Source::Bytes(data, packed) = file.source {
             let size = (data.len() as u64).next_multiple_of(4096).max(4096);
             // The pack's pages, where the file starts on one of an immutable pack (a boot module): no handle anywhere
@@ -212,12 +223,29 @@ fn main(bootstrap: Handle) -> i32 {
     let resumed = run.start() > 1;
     let _ = run.handoff();
     let notify = sys::notify_create().expect("notification");
-    let mut d = Resourced { files: Vec::new(), provider: None, clients: Vec::new(), notify };
+    let mut d = Resourced { files: Vec::new(), image: None, provider: None, clients: Vec::new(), notify };
     if let Some(pack) = b.handle("pack") {
         d.add_pack(pack, "", "pack");
     }
     if let Some(fonts) = b.handle("fonts-pack") {
         d.add_pack(fonts, "fonts/", "fonts-pack");
+    }
+    if let Some(channel) = b.handle("boot-image") {
+        // SAFETY: a bootstrap handle, which only this uses.
+        let mut image = boot_image::Client::new(unsafe { OwnedHandle::from_raw(channel) });
+        match image.list("fonts/", Deadline::from_now(Duration::from_secs(10))) {
+            Ok(names) => {
+                let before = d.files.len();
+                for name in names {
+                    if !d.files.iter().any(|f| f.name == name) {
+                        d.files.push(File { name, source: Source::Paged });
+                    }
+                }
+                println!("resourced: {} fonts from boot-image", d.files.len() - before);
+            }
+            Err(error) => println!("resourced: boot-image lists no fonts: {error:?}"),
+        }
+        d.image = Some(image);
     }
     for (name, handle) in &b.handles {
         if let Some(font) = name.strip_prefix("file/")

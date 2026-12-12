@@ -62,6 +62,8 @@ DRIVERS = {
         ('i8042d', '', 'i8042d'),
         # The primary master on QEMU's PIIX.
         ('atad', '', 'atad'),
+        # The paged files of the boot slots' image, on the primary slave.
+        ('boot-slots', 'native', 'boot-image'),
         # ACPI on QEMU's pc: the SCI and the power button.
         ('acpid', '', 'acpid'),
         # QEMU's RV100 at the panel's 1280x600, in place of the firmware framebuffer, as on the machine.
@@ -96,6 +98,11 @@ DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar
 # The fonts the image carries: every font in the tree, but not the two CJK faces desktop/fonts/fetch.sh downloads
 # (16 MB each), which alone would be more than a quarter of the machine's memory.
 FONTS = [path for path in ship.FONTS if path.parent.name != 'cjk']
+# Platforms whose graph runs boot-image (dross_rt::protocol::boot_image): their boot.bin carries every font but these
+# as `paged/fonts/NAME` members past the two GRUB loads, read from the disk as they are touched, and the bundle only
+# these, which the desktop draws from its start and which stay if boot-image can't serve.
+PAGED_PLATFORMS = {'vaio-vm'}
+RESIDENT_FONTS = {'NotoSans-Regular.ttf', 'NotoSans-Bold.ttf', 'NotoSansMono-Regular.ttf', 'NotoSansMono-Bold.ttf'}
 FONTS_MODULE, RESOURCES_MODULE = 'fonts.pack', 'resources.pack'
 # The bundle's share of the 112 MB (desktop/oscar/platforms/vaio.toml, "Memory"), its programs' text and read-only data
 # and the fonts included, which run from it rather than from copies.
@@ -108,15 +115,29 @@ DATA_MIB = 256
 BOOT_IMAGE = ('kernel', 'bundle')
 
 
-def boot_image(path, kernel, bundle):
-    """The VAIO's boot.bin: KERNEL and BUNDLE as BOOT_IMAGE's two members of a ustar archive, owned by nobody, dated
-    1970, so the same build makes the same bytes."""
+def boot_image(path, kernel, bundle, paged=()):
+    """The VAIO's boot.bin: KERNEL and BUNDLE as BOOT_IMAGE's two members of a ustar archive, then each of `paged`
+    (paths) as `paged/fonts/NAME`, which GRUB never reads and boot-image serves; owned by nobody, dated 1970, so the
+    same build makes the same bytes."""
+    members = [*zip(BOOT_IMAGE, (kernel, bundle)), *((f'paged/fonts/{Path(p).name}', p) for p in paged)]
     with tarfile.open(path, 'w', format=tarfile.USTAR_FORMAT) as archive:
-        for name, source in zip(BOOT_IMAGE, (kernel, bundle)):
+        for name, source in members:
             data = Path(source).read_bytes()
             member = tarfile.TarInfo(name)
             member.size, member.mode, member.mtime = len(data), 0o644, 0
             archive.addfile(member, io.BytesIO(data))
+
+
+def slots_volume(path, boot_bin):
+    """vaio-vm's boot slots: a FAT32 volume holding dross/boot.bin, as the VAIO's D:\\dross\\boot.img does, which
+    run-vm.py gives the VM as its second disk."""
+    import disk
+    data = Path(boot_bin).read_bytes()
+    sectors = max(64 * disk.MIB, -(-(len(data) + 16 * disk.MIB) // disk.MIB) * disk.MIB) // disk.SECTOR
+    volume = disk.fat32({'dross/boot.bin': data}, sectors, 0, b'DROSS SLOTS')
+    with open(path, 'wb') as out:
+        out.write(volume)
+        out.truncate(sectors * disk.SECTOR)
 
 
 def run(command, **kwargs):
@@ -270,14 +291,18 @@ def main():
     fonts = out / FONTS_MODULE
     # The packs with their files page-aligned: the resource service hands out a font, and the launcher a program, as
     # the module's own pages rather than a copy (desktop_graph.pack's `align`).
-    fonts.write_bytes(desktop_graph.pack({path.name: path.read_bytes() for path in FONTS}, PAGE))
+    paged = args.platform in PAGED_PLATFORMS
+    paged_fonts = [path for path in FONTS if path.name not in RESIDENT_FONTS] if paged else []
+    fonts.write_bytes(desktop_graph.pack({path.name: path.read_bytes() for path in FONTS if path not in paged_fonts},
+                                         PAGE))
     resources = out / RESOURCES_MODULE
     resources.write_bytes(desktop_graph.resources_pack(CATALOG, PAGE))
     # The terminal starts first where the platform ships it.
     start = 'terminal' if any(entry.id == 'terminal' for entry in shipped.entries) else ''
     # No Tailscale: there is no tailscaled for 32-bit x86.
     conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog=CATALOG, packs=True, start=start,
-                                   fonts=f'@module/{FONTS_MODULE}=fonts-pack', resources=f'@module/{RESOURCES_MODULE}=pack',
+                                   fonts=f'@module/{FONTS_MODULE}=fonts-pack' + (' @bootimage=boot-image' if paged else ''),
+                                   resources=f'@module/{RESOURCES_MODULE}=pack',
                                    tailscale=False)
     (out / 'init.conf').write_text(conf)
     (out / 'apps.conf').write_bytes(app_catalog.apps_conf(CATALOG))
@@ -326,6 +351,10 @@ def main():
         import disk
         disk.build(out / 'disk.img', image, bundle, data)
         files.append('disk.img')
+        # The boot slots' image, as the VAIO's, as the primary slave: boot-image's paged fonts (vaio-vm.toml).
+        boot_image(out / 'boot.bin', image, bundle, paged_fonts)
+        slots_volume(out / 'boot.img', out / 'boot.bin')
+        files += ['boot.bin', 'boot.img']
     else:
         # GRUB as Windows XP's loader starts it from the root of C: (C:\g2ldr.mbr, then C:\g2ldr), which
         # `cargo xtask install vaio` puts there with the kernel and the bundle (vaio/xp.py install): i586/grub.py, from
@@ -333,7 +362,7 @@ def main():
         # filedisk serves to fsd (vaio.toml).
         run([sys.executable, 'i586/grub.py', 'g2ldr', out])
         # What `cargo xtask install vaio` hands the running Dross for its boot slots (desktop/tools/ship_boot.py).
-        boot_image(out / 'boot.bin', image, bundle)
+        boot_image(out / 'boot.bin', image, bundle, paged_fonts)
         files += ['boot.bin', 'g2ldr', 'g2ldr.mbr']
     manifest = {'source_sha': args.source_sha, 'platform': args.platform, 'catalog': CATALOG, 'architecture': ARCH,
                 'modules': {name: artifact(staged / name) for name in sorted(packed)},
