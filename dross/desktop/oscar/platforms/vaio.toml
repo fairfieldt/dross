@@ -69,6 +69,9 @@
 # (1 MiB), 2.0; a 32-bit program's first heap arena is 64 KiB, 1.6; radeond states 128 KiB of stack, 0.9. At 242bbf0af:
 # 45.4 MiB free with the Terminal open, 32.7 with Lichess on its first screen, 30.3 with webb3; closed, they give back
 # all but the 128 KiB arena the launcher kept from the first. fsd's cache slots grow with use, by at most 4.3 MiB.
+# At 16 bits (vaio-vm with radeond's %depth=18, c7cbe92ab beside de63ba632 at 32, results/vaio-pixels16-20261212): the
+# window server 4.8 to 2.6 MiB with the Terminal open (the screen 2.9 to 1.5, its copy of the Terminal's window 1.5 to
+# 0.7), and 47.6 MiB free where there were 45.4. The Terminal's own surface it shares stays 32-bit, 1.5.
 arch = "i586"
 # radeond (user/radeond) serves the session its scanout on the M6, at the panel's 1280x600, in RGB565: the panel shows
 # 18 bits (LVDS_GEN_CNTL's frame modulation, vaio/HARDWARE.md "The panel's colours"), and the window server composes
