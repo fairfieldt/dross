@@ -235,4 +235,5 @@ image = "vaio-vm"
 tree = "vaio"           # one i586 tree for the VAIO and vaio-vm
 install = "none"
 run = "vm"
-vm = { host = "voyage.tdf.sh", kind = "vaio-vm" }  # KVM; no network card a driver reaches: stop types `reboot`
+vm = { host = "voyage.tdf.sh", kind = "vaio-vm" }  # KVM; SSH over QEMU's usb-net (i586/run-vm.py --ssh), which stop uses for `reboot`
+ssh_key = "unix/target/i586/test-client"   # unix/build.py's test client: the image's root authorized_keys

@@ -21,11 +21,12 @@ ssh-hostkey = "device:/disk/.ssh"
 network-optional = true
 
 [base]
-# Three writers on the seat: the two OHCI controllers' usbd and i8042d (QEMU has no SPIC for acpid to add).
-channels = ["channel seat 3", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
+# Four writers on the seat: the two OHCI controllers' usbd, i8042d (QEMU has no SPIC for acpid to add) and the test
+# injector (vaio/perf).
+channels = ["channel seat 4", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
             "channel acpi-routed", "channel acpi-events", "channel audioadmin", "channel micadmin",
             "channel audiocontrol", "channel sessiondone", "channel powersystem", "channel powermenu",
-            "channel powerready", "channel scanout"]
+            "channel powerready", "channel scanout", "channel seatinjectadmin"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -68,10 +69,13 @@ drivers = [
     # audiod says so, gives settingsd no volume and waits for its stop; programs run silent and the Recorder says it
     # has no microphone.
     "service audiod @audioadmin=services @micadmin=microphone @audiocontrol=control @resource/dma-physical=resource/dma-physical",
+    # The test injector (vaio/perf): scripted keys and pointer onto the seat for a root shell's /dev/seat-inject, which
+    # reaches it through the broker's view for unixd. Root's alone; it writes nothing unless a script asks.
+    "service oscar-seat-inject @seat=seat @seatinjectadmin=services",
 ]
 rules = "audio:audio,microphone:microphone,microphone/state:microphone"
 tray-rules = "microphone/state:microphone"
-broker = "@audioadmin=admin/audio @micadmin=admin/microphone"
+broker = "@audioadmin=admin/audio @micadmin=admin/microphone @seatinjectadmin=admin/seat-inject @unix-storage=view/unix-storage %rules/unix-storage=seat/inject:seat-inject"
 settingsd = "@audiocontrol=volume"
 launcher = "@powermenu=power-menu"
 session = "@scanout=scanout"

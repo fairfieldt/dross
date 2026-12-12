@@ -1299,6 +1299,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "vibration")) => Some((service, schema::PROTOCOL_VIBRATION_CONTROL)),
                 Some((service, "block")) => Some((service, schema::PROTOCOL_BLOCK)),
                 Some((service, "survey")) => Some((service, schema::PROTOCOL_STORAGE_SURVEY)),
+                Some((service, "seat-inject")) => Some((service, schema::PROTOCOL_SEAT_INJECT)),
                 Some((service, "boot-slot")) => Some((service, schema::PROTOCOL_BOOT_SLOT)),
                 Some((service, "resolver")) => Some((service, schema::PROTOCOL_RESOLVER)),
                 Some((service, "settings")) => Some((service, schema::PROTOCOL_SETTINGS)),

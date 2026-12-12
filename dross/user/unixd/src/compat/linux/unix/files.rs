@@ -67,6 +67,9 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
     if path == "/dev/storage-survey" {
         return fs::storage_survey(p, flags);
     }
+    if path == "/dev/seat-inject" {
+        return fs::seat_inject(p, flags);
+    }
     // The shell's `open NAME` and `close NAME`: the user's session starts the app, or closes it.
     if let Some(app) = path.strip_prefix("/dev/open/") {
         return fs::opened(p, app, flags, false);

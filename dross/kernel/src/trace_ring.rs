@@ -10,8 +10,8 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use dross_abi::trace::RECORD_BYTES;
 
-/// A power of two. 128 KiB: a scenario's few thousand marks with room, read between scenarios.
-pub const RECORDS: usize = 4096;
+/// A power of two. 256 KiB: a scenario step's few thousand marks with room, read between steps (vaio/perf).
+pub const RECORDS: usize = 8192;
 
 struct Slot {
     /// The record's number plus one, or 0 while it is written.
