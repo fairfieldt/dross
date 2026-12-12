@@ -1,16 +1,19 @@
 //! usbd's OHCI engine: a USB 1.1 host controller (class 0c0310), such as the Sony VAIO PCG-C1MSX's two ALi M5237s,
 //! with what usbd's xHCI engine offers on it: root and hub ports with devices coming and going, HID boot keyboards
 //! and mice delivered to the seat, and bulk-only (or the Memory Stick reader's UFI over control/bulk) disks served on
-//! the block protocol, and the AX88179 Ethernet adapter on the `ethernet` channel (unproven: no QEMU model). One usbd
-//! runs per controller (`%controller=BDF`).
+//! the block protocol, and Ethernet adapters (the AX88179, unproven: no QEMU model; CDC-ECM, such as a Linux gadget)
+//! on the `ethernet` and `ethernet2` channels (`network.rs`, `crate::nic`). One usbd runs per controller
+//! (`%controller=BDF`).
 //!
 //! `bios-usb`, if given, gets one message (`taken`) once the controller is taken from the BIOS and its keyboard
 //! emulation is off: on the VAIO, init waits for it from both runs before i8042d and acpid touch the keyboard
 //! controller and the EC (vaio/HARDWARE.md, quirk 2).
 //!
 //! Devices are set up one at a time, and every wait for a transfer serves the controller: keyboard and mouse reports
-//! are delivered where they arrive, while hub reports and root port changes wait for the main loop. `engine.rs` is
-//! the controller; this file is the bus.
+//! are delivered where they arrive, while hub reports and root port changes wait for the main loop. A device plugged in
+//! after the start is found by its hub's report or by the root hub's interrupt, and the main loop also looks at the
+//! root ports itself, so a controller whose root hub doesn't raise that interrupt still has its devices found (and
+//! the log says so). `engine.rs` is the controller; this file is the bus.
 pub mod engine;
 mod network;
 mod storage;
@@ -25,6 +28,7 @@ use oscar_desktop::hid::{MouseFormat, MouseReport, parse_mouse};
 use crate::ohci_hw::cc;
 use crate::topology::{Path, changed_ports, hub_status_endpoint, port_plan};
 use crate::usb_config::Configuration;
+use crate::nic::Kind as NicKind;
 use engine::{Done, EdId, Endpoint, Engine, Kind};
 
 pub const CLASS: u32 = 0x0c0310;
@@ -50,6 +54,13 @@ const INPUT_BYTES: usize = 64;
 const INPUTS: usize = 4;
 const DATA: usize = 512;
 const DATA_MAX: usize = 4096 - DATA;
+/// The root port bits the log follows: connection, enable, suspend, over-current, reset, power and speed, and their
+/// changes.
+const ROOT_SHOWN: u32 = 0x001f_031f;
+/// Lines of root port status a port logs before it goes quiet (a port that bounces would fill the log).
+const ROOT_LOG_LINES: u32 = 16;
+/// A root port change seen by looking that no root hub interrupt has announced this long is acted on anyway.
+const ROOT_UNANNOUNCED_NS: u64 = 200_000_000;
 
 /// Why a wait ended without its transfer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,9 +130,17 @@ pub struct Usb {
     storage_kept: Option<(DmaBuffer, Option<storage::Identity>)>,
     storage_generation: u32,
     block: dross_rt::protocol::block::Handshake,
-    /// The client of an Ethernet adapter (OETH), and the adapter (`network.rs`).
-    ethernet: Option<Handle>,
-    network: Option<network::Network>,
+    /// The Ethernet channels (OETH) and the adapter each serves (`network.rs`).
+    channels: Vec<network::Channel>,
+    /// Each root port (by number) as the main loop last saw it: its status bits (`ROOT_SHOWN`), whether it was
+    /// connected when `root_ports` last acted on it, since when a change has waited without the root hub's
+    /// interrupt, and the status lines it has logged.
+    root_status: Vec<u32>,
+    root_connected: Vec<bool>,
+    root_unannounced: Vec<Option<u64>>,
+    root_logged: Vec<u32>,
+    /// Root port changes found by looking, without the interrupt.
+    root_found: u32,
     seen: (bool, bool, bool, bool),
     name: String,
 }
@@ -133,6 +152,17 @@ fn location(path: Path) -> String {
         s.push_str(&format!(".{}", path.route >> (4 * i) & 0xf));
     }
     s
+}
+
+/// A root port's status bits in words, for the log.
+fn port_words(status: u32) -> String {
+    use crate::ohci_hw::root::*;
+    let words: Vec<&str> = [(PORT_CCS, "connected"), (PORT_PES, "enabled"), (PORT_PSS, "suspended"),
+        (PORT_POCI, "over-current"), (PORT_PRS, "resetting"), (PORT_PPS, "powered"), (PORT_LSDA, "low speed"),
+        (PORT_CSC, "connection changed"), (PORT_PESC, "enable changed"), (PORT_PSSC, "suspend changed"),
+        (PORT_OCIC, "over-current changed"), (PORT_PRSC, "reset done")]
+        .into_iter().filter(|&(bit, _)| status & bit != 0).map(|(_, word)| word).collect();
+    if words.is_empty() { String::from("nothing") } else { words.join(", ") }
 }
 
 impl Usb {
@@ -197,8 +227,8 @@ impl Usb {
     /// anything else is set aside: a hub's report for the main loop, any other transfer for the wait further out
     /// that is for it. In the main loop, a hub's report is acted on, and anything else was abandoned.
     fn dispatch(&mut self, d: Done, inline: bool) {
-        if self.network.as_ref().is_some_and(|n| n.owns(d.ed)) {
-            self.network_done(d);
+        if let Some(ch) = self.network_of(d.ed) {
+            self.network_done(ch, d);
             return;
         }
         if let Some(i) = self.inputs.iter().position(|p| p.ed == d.ed) {
@@ -378,17 +408,14 @@ impl Usb {
             })
             .take(INPUTS)
             .collect();
-        // The AX88179's vendor interface, if there is a client for an adapter and none is served yet.
-        let ethernet = if self.network.is_none() && self.ethernet.is_some() {
-            config.defaults().find_map(|i| {
-                if !crate::ax88179::matches(vendor, product, i.class, i.subclass, i.protocol) {
-                    return None;
-                }
-                Some((i.bulk(true)?, i.bulk(false)?, i.interrupt_in()?))
-            })
-        } else {
-            None
-        };
+        // The AX88179's vendor interface, served if a channel takes one and has none yet.
+        let ax88179 = config.defaults().find_map(|i| {
+            if !crate::ax88179::matches(vendor, product, i.class, i.subclass, i.protocol) {
+                return None;
+            }
+            Some((i.bulk(true)?, i.bulk(false)?, i.interrupt_in()?))
+        });
+        let ethernet = ax88179.zip(self.free_channel(NicKind::Ax88179));
         let disk = if self.storage.is_none() {
             config.defaults().find_map(|i| {
                 let transport = crate::msc::transport(vendor, product, i.class, i.subclass, i.protocol)?;
@@ -397,16 +424,35 @@ impl Usb {
         } else {
             None
         };
-        println!("{place}: address {address}, {vendor:04x}:{product:04x}, {speed} speed, {} supported HID interface(s){}{}",
+        // A CDC-ECM function, in this configuration or another one (QEMU's usb-net and Linux's g_ether put RNDIS
+        // first), for a device nothing else here takes, if this run has an Ethernet channel at all.
+        let ecm = if hids.is_empty() && disk.is_none() && ax88179.is_none() && !self.channels.is_empty() {
+            self.find_ecm(address, &cfg, d[17])
+        } else {
+            None
+        };
+        let ecm_channel = ecm.and(self.free_channel(NicKind::CdcEcm));
+        println!("{place}: address {address}, {vendor:04x}:{product:04x}, {speed} speed, {} supported HID interface(s){}{}{}",
             hids.len(), match disk.map(|d| d.0) {
                 Some(crate::msc::Transport::BulkOnly) => ", mass storage",
                 Some(crate::msc::Transport::ControlBulkUfi) => ", mass storage (UFI over control/bulk)",
                 None => "",
-            }, if ethernet.is_some() { ", AX88179 Ethernet" } else { "" });
-        if hids.is_empty() && disk.is_none() && ethernet.is_none() {
+            }, match (ax88179, ethernet) {
+                (Some(_), Some(_)) => ", AX88179 Ethernet",
+                (Some(_), None) => ", AX88179 Ethernet, which no free Ethernet channel takes",
+                _ => "",
+            }, match (ecm, ecm_channel) {
+                (Some(c), Some(_)) => format!(", CDC-ECM Ethernet (configuration {})", c.value),
+                (Some(c), None) => format!(", CDC-ECM Ethernet (configuration {}), which no free Ethernet channel takes",
+                    c.value),
+                _ => String::new(),
+            });
+        let ecm = ecm.zip(ecm_channel);
+        if hids.is_empty() && disk.is_none() && ethernet.is_none() && ecm.is_none() {
+            self.describe_undriven(address, place, &config);
             return;
         }
-        if !self.set_configuration(address, config.value) {
+        if !self.set_configuration(address, ecm.map_or(config.value, |(c, _)| c.value)) {
             return;
         }
         for (iface, kind, endpoint, report_length) in hids {
@@ -415,9 +461,41 @@ impl Usb {
         if let Some((transport, iface, bulk_in, bulk_out)) = disk {
             self.storage = self.storage_start(address, transport, iface, bulk_in, bulk_out);
         }
-        if let Some((bulk_in, bulk_out, status)) = ethernet {
-            self.network_start(address, place, bulk_in, bulk_out, status);
+        if let Some(((bulk_in, bulk_out, status), ch)) = ethernet {
+            self.network_start(ch, address, place, bulk_in, bulk_out, status);
         }
+        if let Some((c, ch)) = ecm {
+            self.ecm_start(ch, address, place, c);
+        }
+    }
+
+    /// The CDC-ECM function of the device's first configuration (`first`, read already), else of the next ones.
+    fn find_ecm(&mut self, address: u8, first: &[u8], configurations: u8) -> Option<crate::ecm::Config> {
+        if let Some(c) = crate::ecm::Config::parse(first) {
+            return Some(c);
+        }
+        for index in 1..configurations.min(8) {
+            let Some(head) = self.get_descriptor(address, 2, index, 9).filter(|h| h.len() == 9 && h[1] == 2) else {
+                continue;
+            };
+            let total = u16::from_le_bytes([head[2], head[3]]).min(DATA_MAX as u16);
+            if let Some(c) = self.get_descriptor(address, 2, index, total).and_then(|b| crate::ecm::Config::parse(&b)) {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    /// A device no driver here takes is still on the bus, addressed and unconfigured: its classes say what it is.
+    fn describe_undriven(&self, address: u8, place: &str, config: &Configuration) {
+        let d = self.device(address).unwrap().descriptor;
+        let triple = |c: u8, s: u8, p: u8| format!("{c:02x}/{s:02x}/{p:02x}");
+        let interfaces: Vec<String> = config.defaults().map(|i| triple(i.class, i.subclass, i.protocol)).collect();
+        // Wireless controller, RF, Bluetooth programming interface (USB class codes, base class E0h).
+        let bluetooth = (d[4], d[5], d[6]) == (0xe0, 1, 1) || interfaces.iter().any(|i| i == "e0/01/01");
+        println!("{place}: address {address}: class {}, interfaces {}: nothing here drives it{}", triple(d[4], d[5], d[6]),
+            if interfaces.is_empty() { String::from("none") } else { interfaces.join(" ") },
+            if bluetooth { " (a Bluetooth controller)" } else { "" });
     }
 
     fn set_configuration(&mut self, address: u8, value: u8) -> bool {
@@ -738,7 +816,10 @@ impl Usb {
                 self.e.clear_port_changes(port);
                 let present = (1..ADDRESSES).find(|&a| self.devices[a].as_ref()
                     .is_some_and(|d| d.parent.is_none() && d.path.root as usize == port));
-                let plan = port_plan(present.is_some(), p.connected, p.connect_changed || first && present.is_none());
+                // A connection the port shows differently from when it was last acted on is a change too, whether or
+                // not the port's change bit says so.
+                let changed = p.connect_changed || p.connected != self.root_connected[port] || first && present.is_none();
+                let plan = port_plan(present.is_some(), p.connected, changed);
                 if plan.remove {
                     self.remove_device(present.unwrap() as u8);
                 }
@@ -748,13 +829,55 @@ impl Usb {
                         self.root_attach(port);
                     }
                 }
+                self.root_connected[port] = p.connected;
                 if self.e.port(port).changes == 0 {
                     break;
                 }
             }
+            self.root_unannounced[port] = None;
         }
         self.e.root_rearm();
     }
+
+    /// The main loop's look at the root ports: a status that changed is logged, and a change that the root hub's
+    /// interrupt hasn't announced for `ROOT_UNANNOUNCED_NS` is acted on as if it had.
+    fn watch_root_ports(&mut self) {
+        let now = sys::clock();
+        for port in 1..=self.e.ports {
+            let raw = self.e.port_raw(port);
+            let shown = raw & ROOT_SHOWN;
+            if shown != self.root_status[port] {
+                self.root_logged[port] += 1;
+                if self.root_logged[port] <= ROOT_LOG_LINES {
+                    println!("{} root port {port}: {:#x} -> {shown:#x} ({}){}", self.name, self.root_status[port],
+                        port_words(shown), if self.root_logged[port] == ROOT_LOG_LINES {
+                            "; no more of this port's changes are logged" } else { "" });
+                }
+                self.root_status[port] = shown;
+            }
+            let p = crate::ohci_hw::Port::read(raw);
+            if p.changes == 0 && p.connected == self.root_connected[port] {
+                self.root_unannounced[port] = None;
+                continue;
+            }
+            if self.e.root_changed {
+                continue;
+            }
+            match self.root_unannounced[port] {
+                None => self.root_unannounced[port] = Some(now),
+                Some(at) if now - at >= ROOT_UNANNOUNCED_NS => {
+                    self.root_found += 1;
+                    if self.root_found <= 8 {
+                        println!("{} root port {port}: a change found by looking, without the root hub's interrupt \
+                            ({raw:#x}, {} so far)", self.name, self.root_found);
+                    }
+                    self.e.root_changed = true;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
 
     fn root_attach(&mut self, port: usize) {
         for attempt in 0..ATTACH_TRIES {
@@ -796,8 +919,8 @@ impl Usb {
             self.e.close(hub.ed);
         }
         self.hubs.retain(|h| h.address != address);
-        if self.network.as_ref().is_some_and(|n| n.address() == address) {
-            self.network_removed();
+        if let Some(ch) = self.network_at(address) {
+            self.network_removed(ch);
         }
         if self.storage.as_ref().is_some_and(|s| s.address() == address) {
             let s = self.storage.take().unwrap();
@@ -923,8 +1046,12 @@ pub fn run(b: Bootstrap, pci: Pci, info: Info) -> i32 {
         storage_kept: None,
         storage_generation: 0,
         block: dross_rt::protocol::block::Handshake::of_run(supervisor.start()),
-        ethernet: b.handle("ethernet"),
-        network: None,
+        channels: network::Channel::from_bootstrap(&b),
+        root_status: Vec::new(),
+        root_connected: Vec::new(),
+        root_unannounced: Vec::new(),
+        root_logged: Vec::new(),
+        root_found: 0,
         seen: (false, false, false, false),
         name,
     };
@@ -947,9 +1074,21 @@ impl Usb {
         if let Some(stop) = supervisor.stop_channel() {
             let _ = sys::channel_bind(stop, notification, STOP_EVENT);
         }
-        if let Some(ch) = self.ethernet {
-            let _ = sys::channel_bind(ch, notification, network::ETHERNET_EVENT);
+        for c in &self.channels {
+            let _ = sys::channel_bind(c.handle(), notification, network::ETHERNET_EVENT);
         }
+        if !self.channels.is_empty() {
+            println!("{}: Ethernet channels: {}", self.name,
+                self.channels.iter().map(|c| c.describe()).collect::<Vec<_>>().join(", "));
+        }
+        let ports = self.e.ports;
+        self.root_status = (0..=ports).map(|port| if port == 0 { 0 } else { self.e.port_raw(port) & ROOT_SHOWN }).collect();
+        self.root_connected = alloc::vec![false; ports + 1];
+        self.root_unannounced = alloc::vec![None; ports + 1];
+        self.root_logged = alloc::vec![0; ports + 1];
+        println!("{}: root ports at the start: {}", self.name, (1..=ports)
+            .map(|port| format!("{port} {:#x} ({})", self.root_status[port], port_words(self.root_status[port])))
+            .collect::<Vec<_>>().join(", "));
         self.e.enable_interrupts();
         self.root_ports(true);
         println!("input ready");
@@ -972,6 +1111,7 @@ impl Usb {
                 self.dispatch(d, false);
             }
             self.looked.clear();
+            self.watch_root_ports();
             if self.e.root_changed {
                 self.root_ports(false);
             }
