@@ -39,7 +39,7 @@ pub const EAPD: u16 = 1 << 15;
 /// The microphone's +20 dB boost (register 0x0e bit 6), ahead of both the record selector and the mixer.
 pub const MIC_BOOST: u16 = 1 << 6;
 /// PCM out at 0 dB: its 5-bit fields run from +12 dB (0) to -34.5 dB (0x1f).
-const PCM_0DB: u16 = 0x08;
+pub const PCM_0DB: u16 = 0x08;
 const PCM_STEPS: u8 = 0x1f - PCM_0DB as u8;
 /// One 1.5 dB step as a Q16 gain: 10^(-1.5/20).
 const STEP_Q16: u64 = 55_142;

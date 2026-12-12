@@ -91,6 +91,12 @@ uses (`volume`). The pieces:
 Without an M5451 (vaio-vm, QEMU's pc) audiod says `no ALi M5451`, closes `control` so settingsd has no volume to set, and
 waits for its stop: programs run silent and the Recorder reports no microphone.
 
+`test-m5451-qemu.py HOST DIR` boots the 32-bit kernel in QEMU on HOST (i586/run-remote.sh; never on a Mac) in two
+cases: `absent`, audiod's VAIO line on a machine without an M5451, through a restart, with its memory; and `codec`,
+the AC'97 layer through pcid against QEMU's AC97 device (`src/bin/ac97-check.rs`: an ICH with a SigmaTel STAC9700's
+registers, which maps them straight onto ports, so the M5451's link isn't in it). `ACCEL=tcg CPU=pentium` runs them on
+QEMU's own Pentium.
+
 What only the machine can show: the codec's vendor ID and its volume steps, that the AC-link comes up without the
 south-bridge writes Linux makes on revision 02 (below), the speakers and the headphone jack switching, how loud the
 built-in microphone is with its +20 dB boost, and interrupts arriving on line 9.
