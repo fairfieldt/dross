@@ -1,0 +1,8 @@
+[package]
+name = "oscar-hci-link"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "HCI packets between a Bluetooth controller's transport driver (usbd's USB function) and the Bluetooth host, btd"
+
+[dependencies]

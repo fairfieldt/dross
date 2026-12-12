@@ -760,6 +760,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-hci-link"
+version = "0.1.0"
+
+[[package]]
 name = "oscar-ip-link"
 version = "0.1.0"
 dependencies = [
