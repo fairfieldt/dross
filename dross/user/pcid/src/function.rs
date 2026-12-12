@@ -303,6 +303,23 @@ pub fn register_bar(config: &mut impl ConfigSpace, bdf: u16, windows: &[Window])
     Ok((Bar { phys: cpu, size, flags: if wide { Bar::MEM64 } else { 0 } }, resource))
 }
 
+/// Whether the firmware's AML may write `width` bytes at `offset` of a function (`op::FIRMWARE_CONFIG_WRITE`): never the
+/// IDs, the BARs or the expansion ROM, which pcid has read and handed out as they are, and, on a function a driver has
+/// opened, not the command and status registers either, which are that driver's and pcid's (bus mastering, the pin).
+/// The rest is the firmware's own business as on any OS: the routing registers of the PCI interrupt links, power
+/// management, chipset registers. The configuration ports reach 256 bytes.
+pub fn firmware_write_allowed(offset: u16, width: u16, opened: bool) -> bool {
+    let end = offset + width;
+    let overlaps = |start: u16, stop: u16| offset < stop && end > start;
+    [1, 2, 4].contains(&width)
+        && offset % width == 0
+        && end <= 0x100
+        && !overlaps(0, 4)
+        && !overlaps(0x10, 0x28)
+        && !overlaps(0x30, 0x34)
+        && !(opened && overlaps(4, 8))
+}
+
 /// Turns the function's driver bits off: nothing masters the bus once this is done.
 pub fn stop_function(config: &mut impl ConfigSpace, bdf: u16) {
     let command = config.read32(bdf, COMMAND) & 0xffff;
@@ -593,6 +610,30 @@ impl<C: ConfigSpace> Drop for Broker<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_firmware_writes_routing_and_power_registers_but_never_ids_bars_rom_or_a_drivers_command() {
+        // An ALi M1533's PCI interrupt routing (0x48-0x4b) and a power management register.
+        assert!(firmware_write_allowed(0x48, 4, false));
+        assert!(firmware_write_allowed(0x4a, 1, true));
+        assert!(firmware_write_allowed(0xe0, 2, true));
+        // The command register of a function nobody has opened, but not of one a driver has.
+        assert!(firmware_write_allowed(4, 2, false));
+        assert!(!firmware_write_allowed(4, 2, true));
+        assert!(!firmware_write_allowed(6, 2, true));
+        assert!(!firmware_write_allowed(4, 4, true));
+        assert!(firmware_write_allowed(8, 4, true));
+        // IDs, every BAR, the ROM, whichever width reaches them.
+        for (offset, width) in [(0, 1), (2, 2), (0, 4), (0x10, 4), (0x24, 4), (0x26, 2), (0x30, 4), (0x33, 1)] {
+            assert!(!firmware_write_allowed(offset, width, false), "{offset:#x}/{width}");
+        }
+        assert!(firmware_write_allowed(0x2c, 4, false));
+        assert!(firmware_write_allowed(0x3c, 1, true));
+        // Widths the configuration ports don't have, a misaligned register, and past the 256 bytes they reach.
+        for (offset, width) in [(0x40, 3), (0x40, 8), (0x41, 2), (0x42, 4), (0xfe, 4), (0x100, 1), (0xffc, 4)] {
+            assert!(!firmware_write_allowed(offset, width, false), "{offset:#x}/{width}");
+        }
+    }
+
     #[test]
     fn failed_setup_quarantine_is_checked_without_an_enabled_route_and_on_retry() {
         struct FailedSetup { command: u16, releases: usize }
