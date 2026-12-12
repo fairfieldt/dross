@@ -9,6 +9,12 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 /// Mappings and in-flight reservations. While there are any, normal
 /// framebuffer log writes stop.
 static CLAIMS: AtomicUsize = AtomicUsize::new(0);
+/// The large letters on any screen (a PC's `font=large`), not only on one with many pixels.
+static LARGE_FONT: AtomicBool = AtomicBool::new(false);
+
+pub fn use_large_font() {
+    LARGE_FONT.store(true, Ordering::Relaxed);
+}
 // True after a successful handoff, until the last claim/reservation is gone.
 // Serialize the last release/clear with a new owner or reservation.
 static OWNERSHIP: spin::Mutex<bool> = spin::Mutex::new(false);
@@ -221,7 +227,8 @@ impl Console {
             return None;
         }
         // A phone's pixels are small too, however few of them there are across it.
-        let size = if fb.width >= 2560 || fb.height >= 2000 { RasterHeight::Size32 } else { RasterHeight::Size16 };
+        let large = LARGE_FONT.load(Ordering::Relaxed) || fb.width >= 2560 || fb.height >= 2000;
+        let size = if large { RasterHeight::Size32 } else { RasterHeight::Size16 };
         let char_w = get_raster_width(FontWeight::Regular, size);
         if width < char_w || height < size.val() {
             return None;

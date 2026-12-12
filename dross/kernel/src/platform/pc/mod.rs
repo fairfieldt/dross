@@ -304,11 +304,30 @@ pub mod power {
         HALT_AT_END.store(true, Ordering::Relaxed);
     }
 
+    /// The command line's `end=reset`: every run, passed or failed (a panic too), ends by restarting the machine
+    /// once its verdict has been on the screen this many seconds (`end-hold=`, 20 by default). For runs nobody
+    /// attends (vaio/xp.py `boot`): the restart goes back through the boot menus to what the machine boots by
+    /// default. u64::MAX: not asked for.
+    static RESET_AT_END: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    pub fn set_reset_at_end(hold_seconds: u64) {
+        RESET_AT_END.store(hold_seconds.min(3600), Ordering::Relaxed);
+    }
+
     /// Ends the run, which passed if `ok`. On the machine a passed run powers off, and a failed one halts with its
-    /// last lines on the screen, the only place this machine can show them (`end=halt`: a passed one too).
+    /// last lines on the screen, the only place this machine can show them (`end=halt`: a passed one too;
+    /// `end=reset`: either restarts the machine).
     pub fn off(ok: bool) -> ! {
         crate::log_ring::finish();
         debug_exit(ok);
+        let hold = RESET_AT_END.load(Ordering::Relaxed);
+        if hold != u64::MAX {
+            crate::println!("pc: the run {}; restarting in {hold} s", if ok { "passed" } else { "failed" });
+            for _ in 0..hold {
+                crate::time::delay_us(1_000_000);
+            }
+            reset()
+        }
         if ok && !HALT_AT_END.load(Ordering::Relaxed) {
             soft_off()
         }
@@ -352,8 +371,16 @@ extern "C" fn pc_boot(magic: u32, info: u32) -> ! {
     );
     features.require();
     crate::println!("boot: loader {:?}, command line {:?}", info.loader(), info.command_line());
-    if info.command_line().split_whitespace().any(|word| word == "end=halt") {
-        power::set_halt_at_end();
+    for word in info.command_line().split_whitespace() {
+        match word {
+            "end=halt" => power::set_halt_at_end(),
+            "end=reset" => power::set_reset_at_end(
+                info.command_line().split_whitespace().find_map(|w| w.strip_prefix("end-hold=")?.parse().ok()).unwrap_or(20)),
+            // The console's large letters on any screen: for a camera reading a small panel (the VAIO's 1280x600
+            // gives 80 columns and 18 rows).
+            "font=large" => crate::fbcon::use_large_font(),
+            _ => {}
+        }
     }
     // SAFETY: linker symbols; only their addresses are used.
     let image = (1 << 20, &raw const __kernel_end as u64 - DIRECT_MAP);
