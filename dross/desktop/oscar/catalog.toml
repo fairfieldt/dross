@@ -316,8 +316,8 @@ disk = ["browser", "ladybird", "python", "linux-root", "webb3", "lichess", "rag"
 # which has none, programs run silent and the Recorder says it has no microphone. Each other capability comes with the
 # lane of the port that brings it, which adds it here and removes the exceptions it ends: `network` with the AX88179 on
 # OHCI.
-# 112 MB can't hold the apps' programs in the image (5 to 8 MB each for i586, and a program's image is copied again when
-# it starts): the image carries the desktop's own parts, and the apps are on the data disk, which i586/build-graph.py
+# 112 MB can't hold the apps' programs in the image (5 to 8 MB each for i586, in memory all session if the image carried
+# them): the image carries the desktop's own parts, and the apps are on the data disk, which i586/build-graph.py
 # makes with them in it (tools/ship.py --missing once the machine has SSH), the file chooser too: it chooses from the
 # user's files, on the same disk (desktop/oscar/platforms/vaio.toml has the memory budget).
 [platforms.vaio]

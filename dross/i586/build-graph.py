@@ -88,8 +88,9 @@ DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar
 # (16 MB each), which alone would be more than a quarter of the machine's memory.
 FONTS = [path for path in ship.FONTS if path.parent.name != 'cjk']
 FONTS_MODULE, RESOURCES_MODULE = 'fonts.pack', 'resources.pack'
-# The bundle's share of the 112 MB (desktop/oscar/platforms/vaio.toml, "Memory").
-BUNDLE_BUDGET = 24 << 20
+# The bundle's share of the 112 MB (desktop/oscar/platforms/vaio.toml, "Memory"), its programs' text and read-only data
+# and the fonts included, which run from it rather than from copies.
+BUNDLE_BUDGET = 40 << 20
 PAGE = 4096
 # Where the image's data volume and the VM's disk get their sizes: the boot partition is disk.py's own.
 DATA_MIB = 256
