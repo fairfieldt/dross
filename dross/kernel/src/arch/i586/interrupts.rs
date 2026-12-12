@@ -260,6 +260,9 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
             }
         }
         14 if from_user && sched::current_process().aspace.fault(cr2() as u64, f.error as u64) => {}
+        // An instruction the kernel tried, knowing the CPU might refuse it (`cpu::try_rdmsr` and the like). Tried
+        // at boot too, before there is a thread to ask about below.
+        6 | 13 if !from_user && cpu::recover(f.eip).map(|resume| f.eip = resume).is_some() => return,
         v @ 0..32 if from_user => user_fault(f, EXCEPTIONS[v as usize]),
         v @ 0..32 => fatal(f, EXCEPTIONS[v as usize]),
         v if (IRQ_BASE..IRQ_BASE + 16).contains(&v) => crate::irq::dispatch(v - IRQ_BASE),
