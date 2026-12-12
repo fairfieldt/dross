@@ -2,8 +2,9 @@
 //!
 //! Bootstrap: `admin`, the broker's admin connection it registers `desktop/resources` on; `pack`, the image's resources
 //! pack (desktop/tools/desktop_graph.py `resources_pack`: the CA roots, Scrawl's word list), and the image's fonts as
-//! `fonts-pack` or one by one as `file/NAME`, served as `fonts/NAME`. Each file is copied into a memory of its own the
-//! first time it is asked for, and every program after that gets a read-only handle to the same memory.
+//! `fonts-pack` or one by one as `file/NAME`, served as `fonts/NAME`. The first time a file is asked for it gets a
+//! memory of its own, and every program after that gets a read-only handle to the same memory: the pack's own pages
+//! where the file starts on a page of it (a pack built page-aligned, desktop_graph.pack's `align`), or else a copy.
 //!
 //! Restarted, it registers again; its clients connect again through their views (oscar_resources::client).
 #![no_std]
@@ -31,9 +32,9 @@ const CLIENT_BITS: u64 = 2;
 /// What a program may do with a file it is given: read and map it, and hand it on.
 const FILE_RIGHTS: u32 = rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE;
 
-/// Where a file's bytes are: a part of a mapped pack, or a memory of its own.
+/// Where a file's bytes are: a part of a mapped pack (the pack and where in it, for a pack), or a memory of its own.
 enum Source {
-    Bytes(&'static [u8]),
+    Bytes(&'static [u8], Option<(Handle, u64)>),
     Memory(Handle, u64),
 }
 
@@ -72,28 +73,44 @@ impl Resourced {
             return;
         };
         for (name, data) in files {
-            self.files.push(File { name: format!("{prefix}{name}"), source: Source::Bytes(data) });
+            let offset = (data.as_ptr() as usize - bytes.as_ptr() as usize) as u64;
+            self.files.push(File { name: format!("{prefix}{name}"), source: Source::Bytes(data, Some((memory, offset))) });
         }
     }
 
     /// A read-only handle to `name`, made the first time it's asked for.
     fn get(&mut self, name: &str) -> Result<(Handle, u64), dross_rt::Error> {
         let file = self.files.iter_mut().find(|f| f.name == name).ok_or(dross_rt::Error::NotFound)?;
-        if let Source::Bytes(data) = file.source {
+        if let Source::Bytes(data, packed) = file.source {
             let size = (data.len() as u64).next_multiple_of(4096).max(4096);
-            let memory = sys::mem_create(size, 0)?;
-            let at = match sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) {
-                Ok(at) => at,
-                Err(error) => {
-                    let _ = sys::close(memory);
-                    return Err(error);
+            // The pack's pages, where the file starts on one of an immutable pack (a boot module): no handle anywhere
+            // can change them, as none can change a copy handed out. The pack's size is whole pages, so the file's
+            // last page is the pack's too.
+            let slice = packed.filter(|&(pack, offset)| {
+                offset % 4096 == 0 && sys::mem_immutable(pack) && sys::mem_size(pack).is_ok_and(|whole| offset + size <= whole)
+            }).and_then(|(pack, offset)| sys::mem_slice(pack, offset, size).ok());
+            let memory = match slice {
+                Some(memory) => {
+                    println!("resourced: shares {name} from its pack");
+                    memory
+                }
+                None => {
+                    let memory = sys::mem_create(size, 0)?;
+                    let at = match sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) {
+                        Ok(at) => at,
+                        Err(error) => {
+                            let _ = sys::close(memory);
+                            return Err(error);
+                        }
+                    };
+                    // SAFETY: a fresh writable mapping of `size` >= data.len() bytes.
+                    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, data.len()) };
+                    let _ = sys::vm_unmap(at, size);
+                    println!("resourced: shares {name}");
+                    memory
                 }
             };
-            // SAFETY: a fresh writable mapping of `size` >= data.len() bytes.
-            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, data.len()) };
-            let _ = sys::vm_unmap(at, size);
             file.source = Source::Memory(memory, data.len() as u64);
-            println!("resourced: shares {name}");
         }
         let Source::Memory(memory, length) = file.source else { unreachable!() };
         Ok((sys::dup(memory, FILE_RIGHTS)?, length))
@@ -204,7 +221,7 @@ fn main(bootstrap: Handle) -> i32 {
         if let Some(font) = name.strip_prefix("file/")
             && let Some(bytes) = mapped(*handle)
         {
-            d.files.push(File { name: format!("fonts/{font}"), source: Source::Bytes(bytes) });
+            d.files.push(File { name: format!("fonts/{font}"), source: Source::Bytes(bytes, None) });
         }
     }
     if let Some(admin) = b.handle("admin") {
