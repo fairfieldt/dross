@@ -3,8 +3,12 @@
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 
 const MOST_DEPTH: usize = 64;
-/// A message can't be more than this. A server that says so has gone wrong.
+/// A message can't be more than this. A server that says so has gone wrong. Less on a 32-bit machine, which may have
+/// 112 MB in all.
+#[cfg(target_pointer_width = "64")]
 const MOST_MESSAGE: usize = 128 << 20;
+#[cfg(target_pointer_width = "32")]
+const MOST_MESSAGE: usize = 8 << 20;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
