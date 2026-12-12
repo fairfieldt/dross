@@ -166,6 +166,9 @@ pub enum Kind {
     Notify(Arc<Notification>),
     /// Reading /dev/kmsg: the kernel log from the oldest record kept, one record per read.
     Kmsg(Mutex<u64>),
+    /// Reading /dev/trace (root only): the kernel's trace records (dross_abi::trace) from the cursor, as many whole
+    /// ones as a read holds; a read with nothing newer returns 0, so `cat` ends.
+    Trace(Mutex<u64>),
 }
 
 struct PositionGuard<'a>(&'a WaitCell<bool>);
@@ -591,6 +594,16 @@ impl File {
                 t.read(self.nonblocking()).map(|count| count.to_le_bytes().to_vec())
             }
             Kind::Socket(_) | Kind::Listener(_) => Err(ENOTCONN),
+            Kind::Trace(cursor) => {
+                let system = crate::mem::system_handle().ok_or(EIO)?;
+                let mut bytes = alloc::vec![0; buf_len.min(64 << 10) / dross_abi::trace::RECORD_BYTES * dross_abi::trace::RECORD_BYTES];
+                if bytes.is_empty() {
+                    return Err(EINVAL);
+                }
+                let length = dross_rt::sys::trace_read(system, &mut cursor.lock(), &mut bytes).map_err(|_| EIO)?.len();
+                bytes.truncate(length);
+                Ok(bytes)
+            }
             Kind::Kmsg(cursor) => loop {
                 // The log has no waiters to wake (it is written from anywhere, with any lock held): poll it.
                 if let Some(r) = crate::log::read_record(&mut cursor.lock()) {
@@ -699,6 +712,21 @@ impl File {
             // HANDLE_FD grants a read-only view of a notification. Signalling
             // it through an fd must not amplify a WAIT-only native capability.
             Kind::Notify(_) => Err(EBADF),
+            // A scenario's marks (vaio/perf): lines of four decimal numbers, STAGE ID ARG ARG2, each one mark of a
+            // stage from dross_abi::trace::SCENARIO on; the others are the system's own.
+            Kind::Trace(_) => {
+                let text = core::str::from_utf8(data).map_err(|_| EINVAL)?;
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    let mut words = line.split_ascii_whitespace().map(|w| w.parse::<u32>());
+                    let mut next = || words.next().unwrap_or(Ok(0)).map_err(|_| EINVAL);
+                    let (stage, id, arg, arg2) = (next()?, next()?, next()?, next()?);
+                    if stage < dross_abi::trace::SCENARIO {
+                        return Err(EINVAL);
+                    }
+                    dross_rt::sys::trace_mark(stage, id, arg, arg2);
+                }
+                Ok(data.len())
+            }
             Kind::Data(_) | Kind::Dir(_) | Kind::Kmsg(_) => Err(EBADF),
             Kind::TimerFd(_) => Err(EINVAL),
             Kind::Socket(_) | Kind::Listener(_) => Err(ENOTCONN),
@@ -1024,13 +1052,40 @@ pub(super) fn initctl(p: &Process, flags: u32) -> Result<Arc<File>, Errno> {
     }
 }
 
+/// `/dev/trace` and `/dev/trace/N` (from record N on): the kernel's trace ring for root only (EACCES otherwise), read
+/// or written, not both (O_RDWR is refused). vaio/perf/perf.py reads it over SSH, and writes a scenario's own marks.
+pub(super) fn trace(p: &Process, start: &str, flags: u32) -> Result<Arc<File>, Errno> {
+    if super::unix::state(p).credentials.lock().uid[1] != 0 {
+        return Err(EACCES);
+    }
+    if flags & O_ACCMODE == 2 {
+        return Err(EACCES);
+    }
+    let cursor = if start.is_empty() { 0 } else { start.parse::<u64>().map_err(|_| ENOENT)? };
+    Ok(File::new(Kind::Trace(Mutex::new(cursor)), flags & !O_CLOEXEC))
+}
+
 /// `/dev/storage-survey`: ufsd's GPT survey of every logical unit (user/ufsd/src/phone.rs), for root only (EACCES
 /// otherwise; ENOENT where init gave unixd no storage view). The open file is one connection, a message a read or write.
 pub(super) fn storage_survey(p: &Process, flags: u32) -> Result<Arc<File>, Errno> {
     if super::unix::state(p).credentials.lock().uid[1] != 0 {
         return Err(EACCES);
     }
-    let handle = crate::qemu::storage_connect("storage/survey", dross_rt::protocol::schema::PROTOCOL_STORAGE_SURVEY).ok_or(ENOENT)?;
+    brokered(p, "storage/survey", dross_rt::protocol::schema::PROTOCOL_STORAGE_SURVEY, flags)
+}
+
+/// `/dev/seat-inject`: the test injector's scripted input onto the seat (desktop/native/src/bin/oscar-seat-inject.rs;
+/// vaio/perf), for root only, where the graph has it. As /dev/storage-survey: one connection, a message a write.
+pub(super) fn seat_inject(p: &Process, flags: u32) -> Result<Arc<File>, Errno> {
+    brokered(p, "seat/inject", dross_rt::protocol::schema::PROTOCOL_SEAT_INJECT, flags)
+}
+
+/// A connection to the service `name` speaking `protocol` through init's view for root shells, for root only.
+fn brokered(p: &Process, name: &str, protocol: u32, flags: u32) -> Result<Arc<File>, Errno> {
+    if super::unix::state(p).credentials.lock().uid[1] != 0 {
+        return Err(EACCES);
+    }
+    let handle = crate::qemu::storage_connect(name, protocol).ok_or(ENOENT)?;
     match crate::object::Object::adopt(handle) {
         Ok(crate::object::Object::Channel(end)) => {
             Ok(File::new(Kind::Channel(Arc::new(super::unix::channel::Stream::new(end))), flags & !O_CLOEXEC))

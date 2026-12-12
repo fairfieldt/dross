@@ -68,6 +68,8 @@ DRIVERS = {
         ('radeond', '', 'radeond'),
         # The VAIO's audio service, which finds no ALi M5451 here and says so.
         ('audiod', 'native', 'audiod'),
+        # QEMU's RV100 at the panel's 1280x600, as the machine's M6.
+        ('radeond', '', 'radeond'),
     ],
     'vaio': [
         # usbd's OHCI engine on the ALi M5237s: keyboard, mouse and the AX88179's Ethernet.
@@ -92,7 +94,9 @@ DRIVERS = {
     ],
 }
 DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar-desktop-native', 'native', 'oscar-windowd'),
-                    ('oscar-launcher', 'native', 'oscar-launcher')]
+                    ('oscar-launcher', 'native', 'oscar-launcher'),
+                    # The test injector (vaio/perf), root's through /dev/seat-inject.
+                    ('oscar-desktop-native', 'native', 'oscar-seat-inject')]
 # The fonts the image carries: every font in the tree, but not the two CJK faces desktop/fonts/fetch.sh downloads
 # (16 MB each), which alone would be more than a quarter of the machine's memory.
 FONTS = [path for path in ship.FONTS if path.parent.name != 'cjk']
