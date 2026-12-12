@@ -8,6 +8,7 @@
 //! exported, and neither was the RSDT's second table (at 0x06efbf06): a Simple Boot Flag table stands in for it.
 //!
 //! Run with `--nocapture` to see each step's outcome.
+use acpi_runtime::links;
 use acpi_runtime::resources::{self, Resource};
 use acpi_runtime::{Arg, Host, InterruptHandler, NOT_FOUND, PciAddress, Result, Runtime, Value};
 use std::cell::UnsafeCell;
@@ -146,9 +147,18 @@ fn machine() -> &'static Vaio {
     function(0x11, 0x10b9, 0x7101); // ALi M7101 power management
     function(0x12, 0x104c, 0xac56); // CardBus (placeholder identity)
     function(0x14, 0x10b9, 0x5237); // USB1 (OHCI)
-    // 112 MB of RAM in 64 KB units, every PCI link on IRQ 9 (route value 1).
+    // Class, Interrupt Pin and Line as XP's DrossProbe read them (results/vaio-c1msx-unattended-20261212/probe-2-xp),
+    // but as a cold start leaves USB2: no line (Dross's screen, 2026-12-12: "it says 255").
+    for (device, class, line) in [(0x0c, 0x03_0000, 9), (0x0f, 0x0c_0310, 0xff), (0x10, 0x01_01a0, 0xff), (0x12, 0x06_0700, 9), (0x14, 0x0c_0310, 9)] {
+        let config = pci.functions.get_mut(&(device, 0)).unwrap();
+        config[8..12].copy_from_slice(&(class << 8 | 0x03u32).to_le_bytes());
+        config[0x3c] = line;
+        config[0x3d] = 1;
+    }
+    // 112 MB of RAM in 64 KB units. The links as XP leaves them (route value 1 is IRQ 9; LNK4, slot 0x0e's, has no
+    // device and stays off), except LNK5, USB2's, which the cold start leaves off.
     pci.functions.get_mut(&(0x00, 0)).unwrap()[0x4a..0x4c].copy_from_slice(&0x0700u16.to_le_bytes());
-    pci.functions.get_mut(&(0x07, 0)).unwrap()[0x48..0x4c].copy_from_slice(&[0x11; 4]);
+    pci.functions.get_mut(&(0x07, 0)).unwrap()[0x48..0x4c].copy_from_slice(&[0x11, 0x01, 0x00, 0x11]);
     pci.functions.get_mut(&(0x07, 0)).unwrap()[0x74] = 0x01;
     pci.functions.get_mut(&(0x11, 0)).unwrap()[0x99] = 0x25; // EG00
 
@@ -395,6 +405,54 @@ fn the_vaio_dsdt_loads_initializes_and_answers_through_the_interpreter() {
     assert_eq!(runtime.sleep_types(5), Ok((5, 5)));
     eprintln!("step: namespace loaded; SCI {irq}; S3/S4/S5 types (3,3) (4,4) (5,5)");
 
+    // PCI interrupt links, as acpid sets them on the VAIO: right after the load, before USB is taken from the BIOS, so
+    // in legacy mode, before _REG and _INI and with the EC nobody's. Only the ISA bridge's routing registers and the
+    // functions' Interrupt Line registers are touched.
+    vaio.take_pci_writes();
+    let ec_before = vaio.ec_accesses.load(Ordering::Relaxed);
+    let lnk5 = c"\\_SB_.PCI0.ISA_.LNK5";
+    let mut routing = links::Routing::read(&mut runtime).expect("the root bridge's _PRT");
+    assert_eq!(routing.bridge.to_str(), Ok("\\_SB_.PCI0"));
+    assert_eq!(routing.sci, Some(9));
+    assert_eq!(routing.routes.len(), 15);
+    let route = |device: u8, pin: u8| routing.routes.iter().find(|r| (r.device, r.pin) == (device, pin)).and_then(|r| r.link.clone());
+    assert_eq!(route(0x0f, 0).as_deref(), Some(lnk5), "USB2's pin A");
+    assert_eq!(route(0x14, 0).as_deref(), Some(c"\\_SB_.PCI0.ISA_.LNKU"), "USB1's pin A");
+    assert_eq!(route(0x10, 0), None, "IDE has no entry");
+    let functions: Vec<_> = routing.functions.iter().map(|f| (f.bdf(), f.pin, f.line)).collect();
+    assert_eq!(functions, [(0x60, 1, 9), (0x78, 1, 0xff), (0x80, 1, 0xff), (0x90, 1, 9), (0xa0, 1, 9)]);
+    let usb2 = routing.functions[1];
+    assert_eq!(links::current(&mut runtime, lnk5), Ok(None));
+    assert_eq!(eval(&mut runtime, "\\_SB.PCI0.ISA.LNK5._STA"), Value::Integer(0x09), "present, not enabled");
+    assert_eq!(links::possible(&mut runtime, lnk5), Ok(1 << 9), "_PRS: IRQ (Level, ActiveLow, Shared) {{9}}");
+    assert_eq!(links::current(&mut runtime, c"\\_SB_.PCI0.ISA_.LNKU"), Ok(Some(9)));
+    vaio.take_pci_writes();
+    let outcomes = routing.route_unrouted(&mut runtime);
+    assert_eq!(outcomes, [links::Outcome::Routed { function: usb2, link: lnk5.into(), line: 9 }], "IDE in compatibility mode is left");
+    let writes = vaio.take_pci_writes();
+    eprintln!("step: before ACPI mode, USB2 (00:0f.0) pin A is LNK5's, off; route_unrouted set it to IRQ 9 by _SRS; PCI writes {writes:x?}");
+    // PIR5 is the low half of the bridge's register 0x4a (ByteAcc, Preserve): the write keeps PIR6, and goes nowhere
+    // near 0x79. Then USB2's Interrupt Line.
+    assert_eq!(writes, [(0x07, 0, 0x4a, 1, 0x01), (0x0f, 0, 0x3c, 1, 9)]);
+    assert_eq!(eval(&mut runtime, "\\_SB.PCI0.ISA.LNK5._STA"), Value::Integer(0x0b));
+    assert_eq!(routing.functions[1].line, 9);
+    assert_eq!(vaio.ec_accesses.load(Ordering::Relaxed), ec_before, "no EC transaction");
+    assert!(vaio.smis.lock().unwrap().is_empty(), "no SMI");
+    assert_eq!(vaio.port(PM1_CNT) & 1, 0, "still legacy");
+    // The next run (a restart of acpid) finds nothing to route and writes nothing.
+    let mut again = links::Routing::read(&mut runtime).unwrap();
+    assert_eq!(again.route_unrouted(&mut runtime), []);
+    assert_eq!(vaio.take_pci_writes(), []);
+    // %link=PATH:off and back, as QEMU's tests make the cold start: _DIS, then 0xff in USB2's register; _SRS, then 9.
+    let (now, changed) = again.set(&mut runtime, c"\\_SB.PCI0.ISA.LNK5", None).unwrap();
+    assert_eq!((now, changed.iter().map(|f| (f.bdf(), f.line)).collect::<Vec<_>>()), (None, vec![(0x78, 0xff)]));
+    assert_eq!(vaio.take_pci_writes(), [(0x07, 0, 0x4a, 1, 0x00), (0x0f, 0, 0x3c, 1, 0xff)]);
+    let (now, changed) = again.set(&mut runtime, c"\\_SB.PCI0.ISA.LNK5", Some(9)).unwrap();
+    assert_eq!((now, changed.iter().map(|f| (f.bdf(), f.line)).collect::<Vec<_>>()), (Some(9), vec![(0x78, 9)]));
+    assert_eq!(vaio.take_pci_writes(), [(0x07, 0, 0x4a, 1, 0x01), (0x0f, 0, 0x3c, 1, 9)]);
+    assert_eq!(vaio.errors(), Vec::<String>::new());
+    eprintln!("step: a second pass routes nothing; LNK5 off by _DIS writes 0x4a=0 and 0xff to 00:0f.0, back on by _SRS");
+
     // ACPI mode through the FADT's SMI command, after the SCI has its handler.
     assert_eq!(runtime.enter_acpi_mode(), Ok(true));
     assert!(vaio.io_writes.lock().unwrap().contains(&(SMI_CMD, 1, 0xf0)));
@@ -562,7 +620,8 @@ fn the_vaio_dsdt_loads_initializes_and_answers_through_the_interpreter() {
     let link = resources::parse(eval(&mut runtime, "\\_SB.PCI0.ISA.LNK1._CRS").bytes().unwrap()).unwrap();
     assert_eq!(link, [Resource::Irq { mask: 1 << 9, flags: Some(0x18) }]);
     assert_eq!(eval(&mut runtime, "\\_SB.PCI0.ISA.LNK1._STA"), Value::Integer(0x0b));
-    eprintln!("step: LNK1 _CRS IRQ 9 level/low/shared, _STA 0x0b");
+    assert_eq!(links::current(&mut runtime, c"\\_SB_.PCI0.ISA_.LNK5"), Ok(Some(9)), "_REG and _INI left LNK5 as routed");
+    eprintln!("step: LNK1 _CRS IRQ 9 level/low/shared, _STA 0x0b; LNK5 still on 9 after _INI");
 
     // EC events: the SCI, GPE 1, the query, the _Qxx method and its Notify.
     assert_eq!(vaio.take_notifies(), []);

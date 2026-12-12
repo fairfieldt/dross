@@ -10,6 +10,7 @@ use core::{
 
 mod callbacks;
 pub mod control;
+pub mod links;
 pub mod resources;
 mod value;
 mod work;
@@ -114,6 +115,9 @@ unsafe extern "C" {
     fn uacpi_enter_acpi_mode() -> Status;
     fn dross_acpi_watch(path: *const c_char, token: u32) -> Status;
     fn dross_acpi_find_devices(hid: *const c_char, user: *mut c_void) -> Status;
+    fn dross_acpi_absolute_path(path: *const c_char, user: *mut c_void) -> Status;
+    fn dross_acpi_pci_routing(bridge: *const c_char, user: *mut c_void) -> Status;
+    fn dross_acpi_sci_interrupt(out: *mut u16) -> Status;
     fn dross_acpi_quiesce() -> Status;
     fn dross_acpi_sci_enabled() -> bool;
     fn uacpi_acquire_global_lock(timeout: u16, seq: *mut u32) -> Status;
@@ -312,6 +316,42 @@ impl Runtime {
         }
         Ok(found)
     }
+    /// The absolute path of the object `path` names (each name padded to four
+    /// characters, as `find_devices` gives them).
+    pub fn absolute_path(&mut self, path: &CStr) -> Result<alloc::ffi::CString> {
+        if !self.loaded {
+            return Err(INVALID_ARGUMENT);
+        }
+        let mut found = alloc::vec::Vec::new();
+        unsafe {
+            check(dross_acpi_absolute_path(
+                path.as_ptr(),
+                (&mut found as *mut alloc::vec::Vec<alloc::ffi::CString>).cast(),
+            ))?;
+        }
+        found.pop().ok_or(NOT_FOUND)
+    }
+    /// A PCI root bridge's `_PRT`, with each link resolved from the bridge's
+    /// scope to its absolute path (`links`).
+    pub fn pci_routing(&mut self, bridge: &CStr) -> Result<alloc::vec::Vec<links::Route>> {
+        if !self.loaded {
+            return Err(INVALID_ARGUMENT);
+        }
+        let mut routes = alloc::vec::Vec::new();
+        unsafe {
+            check(dross_acpi_pci_routing(
+                bridge.as_ptr(),
+                (&mut routes as *mut alloc::vec::Vec<links::Route>).cast(),
+            ))?;
+        }
+        Ok(routes)
+    }
+    /// The FADT's SCI_INT: with the two 8259s, the line the SCI is on.
+    pub fn sci_interrupt(&mut self) -> Result<u16> {
+        let mut line = 0;
+        unsafe { check(dross_acpi_sci_interrupt(&mut line))? };
+        Ok(line)
+    }
     /// Deliver every Notify on this device to Host::notify with `token`.
     pub fn watch(&mut self, path: &CStr, token: u32) -> Result<()> {
         if !self.loaded {
@@ -346,6 +386,12 @@ impl Runtime {
 unsafe extern "C" fn dross_acpi_found_device(user: *mut c_void, path: *const c_char) {
     let found = unsafe { &mut *user.cast::<alloc::vec::Vec<alloc::ffi::CString>>() };
     found.push(unsafe { CStr::from_ptr(path) }.into());
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_acpi_route(user: *mut c_void, address: u32, pin: u8, source: *const c_char, index: u32) {
+    let routes = unsafe { &mut *user.cast::<alloc::vec::Vec<links::Route>>() };
+    let link = (!source.is_null()).then(|| unsafe { CStr::from_ptr(source) }.into());
+    routes.push(links::Route { device: (address >> 16) as u8, function: address as u16, pin, link, index });
 }
 impl Drop for Runtime {
     fn drop(&mut self) {
