@@ -74,9 +74,9 @@ use dross_rt::{
     service::Service,
     sys, thread,
 };
-// Its main thread reached at most 4 KiB of stack on vaio-vm: 128 KiB on 32-bit, where the 1 MiB every
-// process had adds up (dross_rt::main!).
-dross_rt::main!(main, stack = 128 << 10);
+// Its main thread reached at most 3.2 KiB of stack on the VAIO (the memory census, 2026-12-12): 32 KiB on
+// 32-bit, where the 1 MiB every process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 32 << 10);
 
 /// The data register, at offset 0 of the command block.
 const DATA: u16 = 0;

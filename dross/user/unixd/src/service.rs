@@ -53,7 +53,9 @@ impl Pool {
     }
     fn worker(self: Arc<Self>, cpu: usize) {
         sched::register_worker();
-        let mut bytes = alloc::vec![0; dross_abi::MSG_BYTES];
+        // Room for a request: most are a call's few dozen bytes, and the rare long one (a spawn's arguments) has
+        // MSG_BYTES only while it is served, rather than every worker keeping that much.
+        let mut bytes = alloc::vec![0; sys::FIRST_READ_BYTES];
         let mut handles = [Handle(0); MAX_HANDLES];
         let mut finish = None;
         loop {
@@ -69,6 +71,15 @@ impl Pool {
                     let _ = sys::notify_signal(self.stopped.handle(), 1);
                     return;
                 }
+                // A long request, still queued.
+                Err(Error::BufferTooSmall) if bytes.len() < dross_abi::MSG_BYTES => {
+                    if bytes.try_reserve_exact(dross_abi::MSG_BYTES - bytes.len()).is_ok() {
+                        bytes.resize(dross_abi::MSG_BYTES, 0);
+                    } else {
+                        sys::yield_now();
+                    }
+                    continue;
+                }
                 // Out of something for now. The call above has been finished, and the next request can wait.
                 Err(_) => {
                     sys::yield_now();
@@ -81,6 +92,10 @@ impl Pool {
                 let _ = self.spawn(cpu);
             }
             finish = self.dispatch(&bytes[..n], &handles[..nh], origin);
+            if bytes.len() > sys::FIRST_READ_BYTES {
+                bytes.truncate(sys::FIRST_READ_BYTES);
+                bytes.shrink_to_fit();
+            }
             self.idle[cpu].0.fetch_add(1, Ordering::AcqRel);
         }
     }

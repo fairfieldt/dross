@@ -16,7 +16,9 @@ use ali_watchdog::{DEVICE, REGISTER, VENDOR, armed, seconds, stopped};
 use dross_rt::pci::{Device, Pci};
 use dross_rt::service::{Service, stop_message};
 use dross_rt::{FOREVER, Handle, bootstrap::Bootstrap, println, sys};
-dross_rt::main!(main);
+// Its main thread reached at most 1.4 KiB of stack on the VAIO: 32 KiB on 32-bit, where the 1 MiB every process had
+// adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 32 << 10);
 
 fn describe(value: u32) -> alloc::string::String {
     match (armed(value), seconds(value)) {

@@ -3,13 +3,16 @@
 # (desktop/tools/desktop_graph.py): only devices and their services. The machine is shaped like the VAIO as far as QEMU
 # goes: a Pentium with 112 MB, two 8259s, the PIIX IDE disk the BIOS boots GRUB from (i586/disk.py), the PS/2 keyboard
 # and mouse, two OHCI controllers where the VAIO has its ALi M5237s (00:0f.0 and 00:14.0) with a USB keyboard and
-# mouse, and an ATI RV100 with its VBE BIOS, the nearest QEMU has to the Mobility Radeon M6. GRUB sets the display's
-# mode (800x600 here; QEMU's BIOS has no 1280x600), and the session draws on that framebuffer.
+# mouse, and an ATI RV100 with its VBE BIOS, the nearest QEMU has to the Mobility Radeon M6. GRUB sets 800x600 (QEMU's
+# video BIOS has no 1280x600), and radeond then sets the panel's 1280x600 and serves it to the session as its scanout,
+# as on the machine, so the session's surfaces and memory are the machine's.
 #
 # pcid has no line: init starts it as the PCI root whenever the image carries it, on the configuration ports, and gives
 # each driver line its connection to it. There is no IOMMU: a driver doing DMA holds `resource/dma-physical` and resets
 # its device before it enables DMA (ARCHITECTURE.md 2.6). Memory: vaio.toml's budget, which this machine has too.
 arch = "i586"
+# radeond (user/radeond) serves the session its scanout on QEMU's RV100 at the VAIO panel's 1280x600, as vaio.toml's does.
+display = "scanout"
 # Made on its first connection, on its own disk: no private key goes into the image.
 ssh-hostkey = "device:/disk/.ssh"
 # As on the machine: no network a driver here can reach, so the boot doesn't wait for a link.
@@ -20,7 +23,7 @@ network-optional = true
 channels = ["channel seat 3", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
             "channel acpi-routed", "channel acpi-events", "channel audioadmin", "channel micadmin",
             "channel audiocontrol", "channel sessiondone", "channel powersystem", "channel powermenu",
-            "channel powerready", "channel activity"]
+            "channel powerready", "channel scanout", "channel activity"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -57,6 +60,10 @@ drivers = [
     # disk under atad is user/filedisk/test-qemu.py's.
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
     "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @disk=block %writable=1 %stop-ms=15000 %end-stop=1",
+    # QEMU's ATI RV100 (user/radeond): no panel and no flat-panel table in its video BIOS, so the mode is the graph's,
+    # the VAIO panel's 1280x600 (user/radeond/tests/qemu.conf), on a surface at the end of video memory.
+    "physical vbios 0xc0000 0x10000",
+    "service radeond @scanout=scanout @boot-log=boot-log @vbios=vbios %width=1280 %height=600",
     # The VAIO's audio line as it is (vaio.toml), so this graph and its memory are the machine's. QEMU has no ALi M5451:
     # audiod says so, gives settingsd no volume and waits for its stop; programs run silent and the Recorder says it
     # has no microphone.
@@ -68,7 +75,7 @@ broker = "@audioadmin=admin/audio @micadmin=admin/microphone"
 settingsd = "@audiocontrol=volume"
 launcher = "@powermenu=power-menu"
 # The window server reports input and sustained drawing to powerd on `activity`, as on the machine.
-session = "@activity=activity"
+session = "@scanout=scanout @activity=activity"
 # The data volume is partition 2 of the disk's MBR table (i586/disk.py), which fsd reads when given its number.
 fsd = "%partition=2"
 # The machine's RTL8139 is there (00:0b.0) with no cable, as the VAIO's is without its port replicator; QEMU has no

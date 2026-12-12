@@ -169,6 +169,12 @@ void ext4_port_blocks_freed(uint64_t lba, uint32_t count);
 /* The first block from `block` on that file data can go into without a commit or checkpoint first, as far as the port
  * knows: not freed since the last commit, nor journaled since the last checkpoint. The allocator prefers those. */
 uint64_t ext4_port_block_settled(uint64_t block);
+/* Blocks that nothing refers to yet (a new group's inode table) zeroed on the disk and in the cache, outside the
+ * journal, and durable before anything written after. EOK, an error, or -1 when the port can't: they then go through
+ * the journal. */
+int ext4_port_zero_blocks(struct ext4_blockdev *bdev, uint64_t block, uint32_t count);
+/* How many blocks of `block_size` bytes a mount's cache keeps: from 1 to CONFIG_BLOCK_DEV_CACHE_SIZE. */
+uint32_t ext4_port_cache_blocks(uint32_t block_size);
 
 int ext4_block_init(struct ext4_blockdev *bdev);
 

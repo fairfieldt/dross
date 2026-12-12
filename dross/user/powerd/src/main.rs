@@ -37,9 +37,9 @@ impl powerd::suspend::Participants for Participants {
         powerd::participant::Reply::decode(&bytes[..n], h, request)
     }
 }
-// Its main thread reached at most 8 KiB of stack on vaio-vm: 128 KiB on 32-bit, where the 1 MiB every
-// process had adds up (dross_rt::main!).
-dross_rt::main!(main, stack = 128 << 10);
+// Its main thread reached at most 6.1 KiB of stack on the VAIO (the memory census, 2026-12-12): 64 KiB on
+// 32-bit, where the 1 MiB every process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 64 << 10);
 
 /// Sets the CPU's window when the policy wants another (cpu_performance.rs).
 fn steer_cpu(

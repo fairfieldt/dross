@@ -22,7 +22,7 @@ const ARENA: usize = 2 << 20;
 #[cfg(target_pointer_width = "64")]
 pub const FIRST_ARENA: usize = ARENA;
 #[cfg(target_pointer_width = "32")]
-pub const FIRST_ARENA: usize = 256 << 10;
+pub const FIRST_ARENA: usize = 64 << 10;
 const MAX_ARENAS: usize = 64;
 /// A block this large is memory of its own, which goes back to the kernel when freed; anything smaller stays in the
 /// arenas, which keep it. On a 32-bit machine that is from 256 KiB: a window's pixels (640x400 is 1,000 KiB) went to
