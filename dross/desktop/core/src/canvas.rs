@@ -1,4 +1,10 @@
 //! Opaque CPU surfaces. All drawing clips; coordinates are signed, sizes are bounded.
+//!
+//! A canvas keeps 32-bit XRGB8888 pixels, or 16-bit RGB565 ones (`Canvas::new_in`) for a display that shows no more:
+//! half the memory, and half the bytes to copy. Drawing takes 32-bit colours either way; a 16-bit canvas dithers each
+//! as the pixel's place says (crate::pixels), blends through what its pixels show, and converts a 32-bit canvas's
+//! pixels as it blits them.
+use crate::pixels::{self, Engine, Format};
 use crate::protocol::Fault;
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -103,26 +109,66 @@ pub struct Canvas {
 }
 /// How many generations of changes a canvas remembers for a renderer that's behind.
 const MAX_CHANGES: usize = 16;
-/// A canvas's memory: its own, which a renderer may share, or memory it was given to draw in directly.
+/// A canvas's memory: its own, which a renderer may share, or memory it was given to draw in directly; or its own
+/// 16-bit pixels.
 enum Pixels {
     Owned(Arc<Vec<u32>>),
     Given(&'static mut [u32]),
+    Narrow(Arc<Vec<u16>>),
 }
-impl core::ops::Deref for Pixels {
-    type Target = [u32];
-    fn deref(&self) -> &[u32] {
+impl Pixels {
+    fn wide(&self) -> &[u32] {
         match self {
             Pixels::Owned(pixels) => pixels,
             Pixels::Given(pixels) => pixels,
+            Pixels::Narrow(_) => panic!("a 16-bit canvas has no 32-bit pixels"),
         }
     }
-}
-impl core::ops::DerefMut for Pixels {
-    fn deref_mut(&mut self) -> &mut [u32] {
+    fn wide_mut(&mut self) -> &mut [u32] {
         match self {
             Pixels::Owned(pixels) => Arc::make_mut(pixels).as_mut_slice(),
             Pixels::Given(pixels) => pixels,
+            Pixels::Narrow(_) => panic!("a 16-bit canvas has no 32-bit pixels"),
         }
+    }
+    fn narrow(&self) -> Option<&[u16]> {
+        match self {
+            Pixels::Narrow(pixels) => Some(pixels),
+            _ => None,
+        }
+    }
+    /// The pixels to draw in: 32-bit ones, or 16-bit ones.
+    fn rows(&mut self) -> Rows<'_> {
+        match self {
+            Pixels::Owned(pixels) => Rows::Wide(Arc::make_mut(pixels).as_mut_slice()),
+            Pixels::Given(pixels) => Rows::Wide(pixels),
+            Pixels::Narrow(pixels) => Rows::Narrow(Arc::make_mut(pixels).as_mut_slice()),
+        }
+    }
+}
+enum Rows<'a> {
+    Wide(&'a mut [u32]),
+    Narrow(&'a mut [u16]),
+}
+impl Rows<'_> {
+    /// What the pixel at `at` shows, as XRGB8888.
+    fn get(&self, at: usize) -> u32 {
+        match self {
+            Rows::Wide(pixels) => pixels[at],
+            Rows::Narrow(pixels) => pixels::expand(pixels[at]),
+        }
+    }
+    /// Sets the pixel at `at`, which is (x, y), to `color`.
+    fn set(&mut self, at: usize, x: usize, y: usize, color: u32) {
+        match self {
+            Rows::Wide(pixels) => pixels[at] = color,
+            Rows::Narrow(pixels) => pixels[at] = pixels::rgb565(color, x, y),
+        }
+    }
+    /// Blends `color` over the pixel at `at`, which is (x, y), through 8-bit coverage.
+    fn blend(&mut self, at: usize, x: usize, y: usize, color: u32, alpha: u32) {
+        let blended = blend(self.get(at), color, alpha);
+        self.set(at, x, y, blended);
     }
 }
 impl Canvas {
@@ -137,23 +183,44 @@ impl Canvas {
         Self { width, height, pixels, id: NEXT_CANVAS.fetch_add(1, Ordering::Relaxed), generation: 0, changes: Vec::new(), changes_from: 0 }
     }
     pub fn new(width: u32, height: u32) -> Result<Self, Fault> {
+        Self::new_in(Format::Xrgb8888, width, height)
+    }
+    /// A canvas of `format`'s pixels, black.
+    pub fn new_in(format: Format, width: u32, height: u32) -> Result<Self, Fault> {
         if width == 0 || height == 0 || width > 4096 || height > 4096 {
             return Err(Fault::Geometry);
         }
         let n = width as usize * height as usize;
         // A window's size comes from outside, so running out of memory is an answer, not an abort.
-        let mut pixels = Vec::new();
-        pixels.try_reserve_exact(n).map_err(|_| Fault::Limit)?;
-        pixels.resize(n, 0);
+        let pixels = match format {
+            Format::Xrgb8888 => {
+                let mut pixels = Vec::new();
+                pixels.try_reserve_exact(n).map_err(|_| Fault::Limit)?;
+                pixels.resize(n, 0);
+                Pixels::Owned(Arc::new(pixels))
+            }
+            Format::Rgb565 => {
+                let mut pixels = Vec::new();
+                pixels.try_reserve_exact(n).map_err(|_| Fault::Limit)?;
+                pixels.resize(n, 0u16);
+                Pixels::Narrow(Arc::new(pixels))
+            }
+        };
         Ok(Self {
             width,
             height,
-            pixels: Pixels::Owned(Arc::new(pixels)),
+            pixels,
             id: NEXT_CANVAS.fetch_add(1, Ordering::Relaxed),
             generation: 0,
             changes: Vec::new(),
             changes_from: 0,
         })
+    }
+    pub fn format(&self) -> Format {
+        match self.pixels {
+            Pixels::Narrow(_) => Format::Rgb565,
+            _ => Format::Xrgb8888,
+        }
     }
     pub fn width(&self) -> u32 {
         self.width
@@ -164,17 +231,49 @@ impl Canvas {
     pub fn bounds(&self) -> Rect {
         Rect::new(0, 0, self.width, self.height)
     }
+    /// A 32-bit canvas's pixels. A 16-bit canvas has `pixels16` instead.
     pub fn pixels(&self) -> &[u32] {
-        &self.pixels
+        self.pixels.wide()
+    }
+    /// A 16-bit canvas's pixels; None for a 32-bit one.
+    pub fn pixels16(&self) -> Option<&[u16]> {
+        self.pixels.narrow()
     }
     pub fn pixels_mut(&mut self) -> &mut [u32] {
-        self.generation = self.generation.wrapping_add(1);
-        self.changes.clear();
-        self.changes_from = self.generation;
-        &mut self.pixels
+        self.touch_all();
+        self.pixels.wide_mut()
     }
     /// For a writer that keeps to `rects`, so a renderer can update only those.
     pub fn pixels_mut_in(&mut self, rects: &[Rect]) -> &mut [u32] {
+        self.touch(rects);
+        self.pixels.wide_mut()
+    }
+    /// As `pixels_mut_in`, for a 16-bit canvas; None for a 32-bit one (which nothing then counts as changed).
+    pub fn pixels16_mut_in(&mut self, rects: &[Rect]) -> Option<&mut [u16]> {
+        if self.format() != Format::Rgb565 {
+            return None;
+        }
+        self.touch(rects);
+        match self.pixels.rows() {
+            Rows::Narrow(pixels) => Some(pixels),
+            Rows::Wide(_) => None,
+        }
+    }
+    /// Takes `source`'s pixels, of the same size, as a whole new frame: a copy, or each converted.
+    pub fn set_from(&mut self, source: &Canvas) -> Result<(), Fault> {
+        if (source.width, source.height) != (self.width, self.height) {
+            return Err(Fault::Geometry);
+        }
+        self.touch_all();
+        self.blit(source, 0, 0);
+        Ok(())
+    }
+    fn touch_all(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.changes.clear();
+        self.changes_from = self.generation;
+    }
+    fn touch(&mut self, rects: &[Rect]) {
         let since = self.generation;
         self.generation = self.generation.wrapping_add(1);
         if since == self.changes_from.wrapping_add(self.changes.len() as u64) {
@@ -187,7 +286,6 @@ impl Canvas {
             self.changes.clear();
             self.changes_from = self.generation;
         }
-        &mut self.pixels
     }
     /// What has changed since `generation`, if this canvas still knows.
     pub fn changes_since(&self, generation: u64) -> Option<impl Iterator<Item = &Rect>> {
@@ -202,6 +300,7 @@ impl Canvas {
             pixels: match &self.pixels {
                 Pixels::Owned(pixels) => Pixels::Owned(pixels.clone()),
                 Pixels::Given(pixels) => Pixels::Owned(Arc::new(pixels.to_vec())),
+                Pixels::Narrow(pixels) => Pixels::Narrow(pixels.clone()),
             },
             id: self.id,
             generation: self.generation,
@@ -224,16 +323,26 @@ impl Canvas {
             return;
         }
         let width = self.width as usize;
-        let pixels = &mut *self.pixels;
-        for y in r.y..r.y + r.h as i32 {
-            let start = y as usize * width + r.x as usize;
-            pixels[start..start + r.w as usize].fill(color & 0xffffff);
+        let engine = Engine::best();
+        match self.pixels.rows() {
+            Rows::Wide(pixels) => {
+                for y in r.y..r.y + r.h as i32 {
+                    let start = y as usize * width + r.x as usize;
+                    pixels::fill32(engine, &mut pixels[start..start + r.w as usize], color & 0xffffff);
+                }
+            }
+            Rows::Narrow(pixels) => {
+                for y in r.y..r.y + r.h as i32 {
+                    let start = y as usize * width + r.x as usize;
+                    pixels::fill16(engine, &mut pixels[start..start + r.w as usize], color, r.x as usize, y as usize);
+                }
+            }
         }
     }
     pub fn pixel(&mut self, x: i32, y: i32, color: u32) {
         if self.bounds().contains(x, y) {
             let at = y as usize * self.width as usize + x as usize;
-            self.pixels[at] = color & 0xffffff;
+            self.pixels.rows().set(at, x as usize, y as usize, color & 0xffffff);
         }
     }
     pub fn text(&mut self, x: i32, y: i32, text: &str, color: u32, clip: Rect) {
@@ -244,14 +353,15 @@ impl Canvas {
                 break;
             }
             if let Some(raster) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16) {
+                let width = self.width as usize;
+                let mut pixels = self.pixels.rows();
                 for (dy, row) in raster.rows().enumerate() {
                     for (dx, &alpha) in row.iter().enumerate() {
                         let px = cx.saturating_add(dx as i32);
                         let py = y.saturating_add(dy as i32);
                         if alpha != 0 && clip.contains(px, py) {
-                            let idx = py as usize * self.width as usize + px as usize;
-                            let pixels = &mut *self.pixels;
-                            pixels[idx] = blend(pixels[idx], color, alpha as u32);
+                            let idx = py as usize * width + px as usize;
+                            pixels.blend(idx, px as usize, py as usize, color, alpha as u32);
                         }
                     }
                 }
@@ -278,15 +388,14 @@ impl Canvas {
             return;
         }
         let canvas_width = self.width as usize;
-        let pixels = &mut *self.pixels;
+        let mut pixels = self.pixels.rows();
         for py in area.y..area.y + area.h as i32 {
             let row = (py - y) as usize * width as usize;
             let line = py as usize * canvas_width;
             for px in area.x..area.x + area.w as i32 {
                 let alpha = coverage[row + (px - x) as usize] as u32;
                 if alpha != 0 {
-                    let pixel = &mut pixels[line + px as usize];
-                    *pixel = blend(*pixel, color, alpha);
+                    pixels.blend(line + px as usize, px as usize, py as usize, color, alpha);
                 }
             }
         }
@@ -313,7 +422,7 @@ impl Canvas {
         let area = target.intersect(clip.intersect(self.bounds()));
         if area.w == 0 || area.h == 0 { return; }
         let canvas_width = self.width as usize;
-        let pixels = &mut *self.pixels;
+        let mut pixels = self.pixels.rows();
         for y in area.y..area.y + area.h as i32 {
             let top = (y as i64 - target.y as i64) as u64 * height as u64 / target.h as u64;
             let bottom = (((y as i64 - target.y as i64) as u64 + 1) * height as u64
@@ -341,7 +450,7 @@ impl Canvas {
                     let color = ((red / alpha) << 16 | (green / alpha) << 8 | blue / alpha) as u32;
                     let coverage = (alpha / ((bottom - top) * (right - left))) as u32;
                     let at = y as usize * canvas_width + x as usize;
-                    pixels[at] = blend(pixels[at], color, coverage);
+                    pixels.blend(at, x as usize, y as usize, color, coverage);
                 }
             }
         }
@@ -349,6 +458,8 @@ impl Canvas {
     pub fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
         self.blit_clipped(source, x, y, self.bounds());
     }
+    /// Copies `source`'s pixels with its top left at (x, y), inside `clip`: as they are between canvases of one
+    /// format, dithered as this canvas's places say from 32 bits to 16, and expanded from 16 to 32.
     pub fn blit_clipped(&mut self, source: &Canvas, x: i32, y: i32, clip: Rect) {
         let visible =
             self.bounds()
@@ -358,12 +469,31 @@ impl Canvas {
             return;
         }
         let width = self.width as usize;
-        let pixels = &mut *self.pixels;
+        let n = visible.w as usize;
+        let engine = Engine::best();
+        let mut target = self.pixels.rows();
         for dy in visible.y..visible.y + visible.h as i32 {
             let dst = dy as usize * width + visible.x as usize;
             let src = (dy - y) as usize * source.width as usize + (visible.x - x) as usize;
-            pixels[dst..dst + visible.w as usize]
-                .copy_from_slice(&source.pixels[src..src + visible.w as usize]);
+            match (&mut target, &source.pixels) {
+                (Rows::Narrow(pixels), Pixels::Narrow(from)) => {
+                    pixels[dst..dst + n].copy_from_slice(&from[src..src + n]);
+                }
+                (Rows::Narrow(pixels), from) => {
+                    let (row, from) = (&mut pixels[dst..dst + n], &from.wide()[src..src + n]);
+                    // SAFETY: both rows are `n` pixels, in different canvases.
+                    unsafe {
+                        pixels::convert::<pixels::Memory>(engine, from.as_ptr(), row.as_mut_ptr(), n,
+                                                          visible.x as usize, dy as usize);
+                    }
+                }
+                (Rows::Wide(pixels), Pixels::Narrow(from)) => {
+                    pixels::expand_row(&from[src..src + n], &mut pixels[dst..dst + n]);
+                }
+                (Rows::Wide(pixels), from) => {
+                    pixels[dst..dst + n].copy_from_slice(&from.wide()[src..src + n]);
+                }
+            }
         }
     }
 }
