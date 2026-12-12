@@ -34,8 +34,8 @@ acpid owns the module's power: the SPIC's call 0x96 (`user/acpid/src/spic.rs`). 
 end as `power`. The service's SetPower ends there:
 
 - **on**: `BTS1 1`. The module comes onto root port 2, usbd sets it up and sends Info, and bt-host
-  starts it: HCI_Reset, Read_Local_Version_Information, Read_Local_Supported_Features,
-  Read_BD_ADDR, Read_Buffer_Size. Status says On only then. If no controller arrives within 10 s,
+  starts it: HCI_Reset, Read_Local_Version_Information, Read_BD_ADDR, Read_Buffer_Size,
+  Read_Local_Supported_Features. Status says On only then. If no controller arrives within 10 s,
   btd switches the power off again and Status says Off; the log says why.
 - **off**: the host is dropped, then `BTS1 0`. Status says Off once usbd says Gone. After 5 s
   without that, it says Off from acpid's answer, and the log notes that the device did not leave.
@@ -54,8 +54,8 @@ controller has no LE, no secure simple pairing and no extended inquiry response.
 | Assumption | 1.1 controller | Change |
 | --- | --- | --- |
 | Start-up sends LE_Read_Buffer_Size and LE_Set_Event_Mask | Unknown HCI Command (0x01); the host breaks | below HCI version 4.0 (6), or after that refusal, no LE step: BR/EDR buffers. The LE controllers' sequence does not change: the phone's receive-only link allows only its listed commands. |
-| Set_Event_Mask at start-up and discovery | Linux skips it below 1.2: "CSR 1.1 dongles does not accept any bitfield" | not sent below HCI 1.2. The 1.1 default mask has every event. |
-| Discovery is an LE scan, then Write_Inquiry_Mode(2) and an inquiry | no LE; Write_Inquiry_Mode is 1.2 | the LE part is dropped without LE, the mode below 1.2. Standard Inquiry Results (0x02) already parse. |
+| Set_Event_Mask at start-up and discovery | Linux skips it below 1.2: "CSR 1.1 dongles does not accept any bitfield" | not sent on the BR/EDR path at all: the reset default has every event a host without secure simple pairing uses, and the LE host's masks would hide the connection and PIN events. |
+| Discovery is an LE scan, then Write_Inquiry_Mode(2) and an inquiry | no LE; Write_Inquiry_Mode is 1.2 | without LE: the inquiry only, with mode 1 (RSSI) from 1.2 where the features say so, none before. Standard Inquiry Results (0x02) already parse. |
 | Names come from advertising data or EIR | no EIR: every device is "Unnamed" | Remote_Name_Request (0x0419) for each classic device found without a name, bounded. Only with `DiscoveryConfig::names`, which btd sets and the phone's receive-only owner does not. |
 | Read_Local_Supported_Features never read | needed for what the controller can do; the kit logs it | read on the BR/EDR start-up path only |
 | Pairing is LE SMP (HostBackend) or SSP Just Works for one headset (classic.rs) | legacy PIN pairing only | PIN_Code_Request (0x16) and its reply (0x040D): a random 6-digit PIN the user types on a keyboard (BTCT's DisplayPasskey), "0000" for a mouse, as BlueZ's autopair does. Then Set_Connection_Encryption (0x0413). |
