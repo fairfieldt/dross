@@ -186,6 +186,7 @@ fn stat(p: &Process, path: &str, follow: bool, ptr: u64, extended: bool) -> R {
             gid: attr.gid,
             size: len,
             block_size: 4096,
+            blocks: len.div_ceil(512),
             times: [attr.atime, attr.mtime, attr.ctime],
             ..Default::default()
         };
@@ -202,6 +203,7 @@ fn stat(p: &Process, path: &str, follow: bool, ptr: u64, extended: bool) -> R {
     bytes[28..30].copy_from_slice(&(attr.mode as u16).to_le_bytes());
     bytes[32..40].copy_from_slice(&node.inode().to_le_bytes());
     bytes[40..48].copy_from_slice(&len.to_le_bytes());
+    bytes[48..56].copy_from_slice(&len.div_ceil(512).to_le_bytes());
     bytes[140..144].copy_from_slice(&(node.device() as u32).to_le_bytes());
     for (at, time) in [(64, attr.atime), (112, attr.mtime), (96, attr.ctime)] {
         bytes[at..at + 8].copy_from_slice(&(time / 1000000000).to_le_bytes());

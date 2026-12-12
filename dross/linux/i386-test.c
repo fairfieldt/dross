@@ -139,8 +139,8 @@ static void files(void) {
     struct statx x;
     CHECK("stat64 agrees with statx", syscall(195, path, &st) == 0 && statx(AT_FDCWD, path, 0, STATX_BASIC_STATS, &x) == 0
           && st.ino == x.stx_ino && st.ino32 == (unsigned long)x.stx_ino && st.mode == x.stx_mode && st.nlink == x.stx_nlink
-          && st.uid == x.stx_uid && st.size == 5 && st.blksize == 4096 && st.mtime == (unsigned long)x.stx_mtime.tv_sec
-          && st.mtime_nsec == x.stx_mtime.tv_nsec && (st.mode & 0777) == 0640);
+          && st.uid == x.stx_uid && st.size == 5 && st.blksize == 4096 && st.blocks == 1 && x.stx_blocks == 1
+          && st.mtime == (unsigned long)x.stx_mtime.tv_sec && st.mtime_nsec == x.stx_mtime.tv_nsec && (st.mode & 0777) == 0640);
     struct kstat64 at64;
     CHECK("fstatat64 and lstat64", syscall(300, AT_FDCWD, path, &at64, 0) == 0 && at64.ino == st.ino
           && syscall(196, path, &at64) == 0 && at64.ino == st.ino);
