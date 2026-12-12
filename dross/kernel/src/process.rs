@@ -762,7 +762,7 @@ fn audit_stated_stack(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
     overlong[..4].copy_from_slice(&4096u32.to_le_bytes());
     let cases: [(&str, &[u8], u64); 8] = [
         ("64 KiB", &note(dross, STACK_NOTE, 64 << 10), 64 << 10),
-        ("part of a page", &note(dross, STACK_NOTE, 5000), 8 << 10),
+        ("part of a page", &note(dross, STACK_NOTE, 40000), 40 << 10),
         ("below the least", &note(dross, STACK_NOTE, 1), MIN_MAIN_STACK),
         ("after another note", &other_first, 96 << 10),
         ("more than 1 MiB", &note(dross, STACK_NOTE, 2 << 20), STACK_SIZE),
