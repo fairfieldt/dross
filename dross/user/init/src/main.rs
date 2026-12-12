@@ -20,7 +20,9 @@ use dross_abi::rights;
 use dross_rt::bootstrap::{self, Bootstrap, Builder};
 use dross_rt::{println, sys, unix_admin, Handle};
 
-dross_rt::main!(main);
+// Its main thread reached at most 4 KiB of stack on vaio-vm: 128 KiB on 32-bit, where the 1 MiB every
+// process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 128 << 10);
 // Private controls are held by init, never delegated to applications.
 static UNIX_ADMIN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 pub(crate) fn unix_admin_endpoint() -> Option<Handle> {
@@ -97,6 +99,9 @@ fn config_pci_clients(
 }
 
 fn main(boot: Handle) -> i32 {
+    // Its threads (one supervising each service, the control and power-request servers) reached at most 4 KiB of
+    // stack on vaio-vm: 64 KiB each on 32-bit, where the 256 KiB they had adds up.
+    dross_rt::thread::state_stack(64 << 10);
     let mut b = Bootstrap::read(boot).expect("bootstrap");
     platform::expand(&mut b).expect("platform bootstrap collection");
     let names: alloc::vec::Vec<_> = b.handles.iter().map(|(n, _)| n.as_str()).collect();
@@ -186,7 +191,10 @@ fn main(boot: Handle) -> i32 {
             seed = seed.handle("storage-view", theirs);
         }
         if let Some(rootfs) = b.handle("module/rootfs.tar") {
-            let grant = sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs");
+            // EXECUTE and DUPLICATE: unixd hands out a root program as the root's own pages (a slice), which a
+            // service line starts and unixd maps executable without copying it (unixd's exec.rs).
+            let grant = sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE | rights::EXECUTE)
+                .expect("rootfs");
             terminal_observed::note_special_grant("unixd", "rootfs", grant);
             seed = seed.handle("rootfs", grant);
         }

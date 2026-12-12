@@ -582,6 +582,25 @@ class Packs(unittest.TestCase):
         for data in [b'\x7fELF', b'# apps.conf\n', bytes(100)]:
             self.assertEqual(desktop_graph.packed_program(data), data)
 
+    def test_an_aligned_pack_starts_each_file_on_a_page_with_only_zeroes_after_it(self):
+        # The launcher and the resource service hand out a page-aligned file as the pack's own pages (MEM_SLICE): its
+        # last page must hold nothing of the next file.
+        import desktop_graph
+        files = {'first': b'\x01' * 5000, 'second': b'\x02' * 3, 'third': b'\x03' * 4096}
+        packed = desktop_graph.pack(files, 4096)
+        self.assertEqual(desktop_graph.unpack(packed), files)
+        self.assertEqual(len(packed) % 4096, 0)
+        at = 12
+        for name, content in files.items():
+            length = int.from_bytes(packed[at:at + 4], 'little')
+            offset = int.from_bytes(packed[at + 4 + length:at + 12 + length], 'little')
+            self.assertEqual(offset % 4096, 0, name)
+            end = offset + len(content)
+            self.assertEqual(packed[end:-(-end // 4096) * 4096], bytes(-end % 4096), name)
+            at += 20 + length
+        # Unaligned, as every other pack is: the files follow the table and each other.
+        self.assertEqual(len(desktop_graph.pack(files)), 12 + sum(20 + len(n) for n in files) + 5000 + 3 + 4096)
+
 
 class LinuxRootArchive(unittest.TestCase):
     def test_two_builds_at_once_each_get_a_whole_root(self):

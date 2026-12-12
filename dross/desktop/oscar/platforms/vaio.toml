@@ -11,28 +11,36 @@
 # ati-vga ignores, and it has not run on this machine; once it takes the display the kernel's log no longer shows, and
 # nothing reports from the VAIO yet. So the session stays on GRUB's framebuffer until radeond has lit this panel.
 #
-# Memory: 112 MB, everything included (vaio/HARDWARE.md). The boot bundle stays in RAM for the whole session, and a
-# program that starts is copied again into memory of its own, so the bundle carries only the system, the session and
-# the launcher; the apps (5 to 8 MB each) and the file chooser are on the data disk (catalog.toml's [platforms.vaio]
-# `disk`), read only when they start. i586/build-graph.py refuses a bundle over its share (BUNDLE_BUDGET, 24 MiB).
-# Measured on vaio-vm at 112 MB under KVM with memory-check between the graph's stages, with this graph's drivers and
-# fsd's writable mount of the data disk (8b1a9b6b7, 2026-12-12; vaio-vm has no filedisk). Of the 110 MiB the kernel
-# manages:
-#   kernel, its 4 MiB heap and the 23.1 MiB bundle    30 MiB   (its "boot ok" line: 80 MiB free)
-#   init, pcid, serviced, powerd                       8
-#   usbd (two runs), i8042d, atad, acpid              10
-#   fsd, before its mount                              3
-#   fsd's writable mount of the data disk             16       (32-bit sizes: 4 MiB block cache, 8 MiB write queue)
-#   resource service and settings service              4
-#   session and window server at 800x600               7
-#   launcher and tray                                 12
-#   left for apps                                     20       (the session's "vitals" line)
-# The Linux layer doesn't fit: unixd, unix-netd and the i586 root add 18.3 MiB to the bundle (rootfs.tar 9.1, the
-# Terminal's oscar-term 5.8, unix-netd 2.6, unixd 0.8), and running them takes more: Dropbear 8.7 MiB, logd 8.4,
-# unix-netd 4.8, unixd 3 beyond its root. With it, at 112 MB the launcher and tray got NoMemory with 0 MiB free after
-# the services; at 192 MB the session was ready with the Terminal open using about 148 MiB of what the kernel manages,
-# 38 more than this machine has, and Doom then took about 34 more. Until something gives that room, the image has no
-# Linux layer (catalog.toml's Terminal and Doom exceptions).
+# Memory: 112 MB, everything included (vaio/HARDWARE.md). The boot bundle stays in RAM for the whole session, and the
+# programs in it run from it: the kernel maps a boot module's read-only segments into each process that runs it, unixd
+# does the same for a Linux program from the root's or the launcher pack's own pages, and the resource service hands
+# out the fonts' own pages, so a program's own memory is its writable data, heap and stacks. Its stacks are what it
+# states (dross_rt::main!'s `stack`, dross_rt::thread::state_stack), from what it reached here. Whatever the bundle
+# carries takes memory all session, running or not, so the apps (5 to 8 MB each) and the file chooser are on the data
+# disk (catalog.toml's [platforms.vaio] `disk`), read only when they start. i586/build-graph.py refuses a bundle over
+# its share (BUNDLE_BUDGET, 40 MiB): 1.3 MiB more than the 38.7 below, which would still leave the apps 19 MiB.
+# Measured on vaio-vm at 112 MB under KVM with memory-check between the graph's stages and once the session was ready
+# with the Terminal open, with this graph's drivers, audiod (no M5451 in QEMU: no buffers) and fsd's writable mount of
+# the data disk (75694eede, 2026-12-12; vaio-vm has no filedisk). Of the 110 MiB the kernel manages:
+#   kernel, its 4 MiB heap and the 38.7 MiB bundle    46 MiB   (its "boot ok" line: 65 MiB free)
+#   init, pcid, serviced, powerd                       2.5
+#   usbd (two runs), i8042d, atad, acpid, audiod       3.4
+#   fsd with its writable mount of the data disk      19.9     (32-bit sizes: 4 MiB block cache, 8 MiB write queue)
+#   unixd, unix-netd, logd, Dropbear                   4.8
+#   resource service and settings service              0.8
+#   session and window server at 800x600               5.6
+#   launcher and tray                                  1.0
+#   the Terminal and its shell                         3.5
+#   the kernel's own for these processes               0.8
+#   memory-check, which only the measurement runs      1.3
+#   left for apps                                     20.5     (the image's "vitals" line, without memory-check: 21)
+# The bundle: the fonts 8.3 MiB, the root 6.3, the launcher's pack (the Terminal) 5.8, the tray 5.5, the launcher 5.4,
+# unix-netd 2.6, the resource pack 1.6, unixd 0.8, the rest 2.4. With every program copied as it started, the same
+# graph at 192 MB used 147 MiB of what the kernel manages once ready, 37 more than this machine has, and at 112 MB
+# the launcher and tray got NoMemory. What each step gave at 192 MB: the kernel mapping boot modules' read-only
+# segments, 17.3 MiB; unixd and the launcher doing the same for Linux programs, 7.7 (while audiod arrived, 1.3 of its
+# own); the fonts from their pack, 8.2; stacks as stated, not 1 MiB for every main thread and 256 KiB for every other,
+# 21.4; the root's programs stripped, 3.0.
 arch = "i586"
 # Made on its first connection, on its own disk: no private key goes into the image.
 ssh-hostkey = "device:/disk/.ssh"
@@ -104,8 +112,7 @@ tray-rules = "microphone/state:microphone"
 broker = "@audioadmin=admin/audio @micadmin=admin/microphone"
 # The panel's backlight, through acpid (EC register 0x96), and the volume, through audiod.
 settingsd = "@acpi-brightness=display-brightness @audiocontrol=volume"
-# netd is netstack3's unix-netd, on the AX88179 that usbd serves as `ethernet`: it builds for i586 (unix/build.py), but
-# comes with the Linux layer, which doesn't fit in the 112 MB with the desktop yet (Memory, above).
+# netd is netstack3's unix-netd (unix/build.py --arch i586), on the AX88179 that usbd serves as `ethernet`.
 netd = "%dhcp=1 %hostname={hostname}"
 launcher = "@powermenu=power-menu"
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]

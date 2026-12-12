@@ -507,7 +507,7 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
     let (mine, theirs) = ChannelEnd::pair();
     mine.write(Message::new(text.into_bytes(), handles))
         .unwrap_or_else(|_| panic!("module bootstrap"));
-    let image = Memory::module(start as u64 + init_offset as u64, init_size as u64);
+    let image = Arc::new(Memory::module(start as u64 + init_offset as u64, init_size as u64));
     process::spawn("init", &image, 0, Some(Entry::new(Object::Channel(theirs))))
         .expect("start init");
     true

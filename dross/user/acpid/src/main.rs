@@ -11,7 +11,9 @@ mod platform;
 use acpi_runtime::Runtime;
 use alloc::boxed::Box;
 use dross_rt::{Handle, bootstrap::Bootstrap, pci::Pci, println, sys};
-dross_rt::main!(main);
+// Its main thread reached at most 8 KiB of stack on vaio-vm: 128 KiB on 32-bit, where the 1 MiB every
+// process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 128 << 10);
 
 pub(crate) fn ready(b: &Bootstrap, status: i32, loaded: bool, initialized: bool) {
     if let Some(channel) = b.handle("ready") {

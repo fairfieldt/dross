@@ -1,6 +1,10 @@
 //! Starting a Linux executable: its segments (static or static-PIE, which relocates itself, or dynamically linked,
 //! with the interpreter its PT_INTERP names loaded beside it), an 8 MiB stack with argv, envp and the auxiliary
 //! vector, and the first thread.
+//!
+//! A read-only segment of an immutable image (a boot module, a page-aligned file of the root or of the launcher's
+//! pack, or a slice of one) is mapped from the image's own pages, shared by every process running it and kept across
+//! fork, as the kernel maps a boot module program's (kernel/src/process.rs); every other segment is copied.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -20,7 +24,7 @@ const PIE_BASE: u64 = crate::cpu::PIE_BASE;
 const INTERP_BASE: u64 = crate::cpu::INTERP_BASE;
 
 pub fn spawn_served(
-    image: &Memory,
+    image: &Arc<Memory>,
     argv: &[u8],
     envp: &[u8],
     bootstrap: Option<Entry>,
@@ -51,8 +55,22 @@ struct Image {
     interp: Option<String>,
 }
 
+/// Whether segment (ELF `flags`, file `offset`, address `va`, `filesz` and `memsz` bytes) can be the image's own pages:
+/// an immutable image, a segment that isn't writable and has no bss to zero, at the same offset in its page in the file
+/// as in memory, and whose last page the image holds whole.
+fn shares_segment(image: &Memory, flags: u32, offset: u64, va: u64, filesz: u64, memsz: u64) -> bool {
+    const PAGE: u64 = 4096;
+    image.is_immutable()
+        && image.is_ram()
+        && !image.writable()
+        && flags & 2 == 0
+        && filesz == memsz
+        && offset % PAGE == va % PAGE
+        && offset.checked_add(filesz).is_some_and(|end| end.div_ceil(PAGE) * PAGE <= image.size())
+}
+
 /// Maps the segments of an ELF image into `p` (a position-independent one at `pie_base`).
-fn map_image(p: &Process, image: &Memory, pie_base: u64) -> Result<Image, Error> {
+fn map_image(p: &Process, image: &Arc<Memory>, pie_base: u64) -> Result<Image, Error> {
     let mut hdr = [0u8; 64];
     image.read(0, &mut hdr).map_err(|_| Error::BadElf)?;
     let class = crate::compat::elf::CLASS;
@@ -115,11 +133,6 @@ fn map_image(p: &Process, image: &Memory, pie_base: u64) -> Result<Image, Error>
         {
             return Err(Error::BadElf);
         }
-        // Demand-zero: what the image doesn't fill (bss, the rest of the last page's neighbours) gets a frame only
-        // when the program touches it, and a fork copies only what is there.
-        let seg = Memory::anonymous_paged_in(end - start, p.account.clone())?;
-        seg.copy_from(va - start, image, offset, filesz)
-            .map_err(|_| Error::BadElf)?;
         let mut f = vm::READ;
         if flags & 2 != 0 {
             f |= vm::WRITE;
@@ -127,6 +140,24 @@ fn map_image(p: &Process, image: &Memory, pie_base: u64) -> Result<Image, Error>
         if flags & 1 != 0 {
             f |= vm::EXECUTE;
         }
+        if shares_segment(image, flags, offset, va, filesz, memsz) {
+            // The image's pages from the one holding the segment's first byte, as many as a copy would take; never
+            // writable (the kernel refuses WRITE on immutable memory), and the same memory in a forked child.
+            p.aspace.map_restricted(
+                image.clone(),
+                offset - (va - start),
+                end - start,
+                start,
+                f | crate::paging::FORK_SHARED,
+                vm::READ | vm::EXECUTE,
+            )?;
+            continue;
+        }
+        // Demand-zero: what the image doesn't fill (bss, the rest of the last page's neighbours) gets a frame only
+        // when the program touches it, and a fork copies only what is there.
+        let seg = Memory::anonymous_paged_in(end - start, p.account.clone())?;
+        seg.copy_from(va - start, image, offset, filesz)
+            .map_err(|_| Error::BadElf)?;
         p.aspace.map(Arc::new(seg), 0, end - start, start, f)?;
     }
     if phdr_addr == 0 {
@@ -161,7 +192,7 @@ fn interpreter(path: &str) -> Result<Arc<Memory>, Error> {
 
 /// `execfn` is the path the program was started by (AT_EXECFN).
 pub(super) fn load(
-    image: &Memory,
+    image: &Arc<Memory>,
     execfn: &[u8],
     argv: &[u8],
     envp: &[u8],
@@ -201,7 +232,7 @@ pub(super) fn load(
     // A dynamically linked program starts in its interpreter, which finds the program by AT_PHDR.
     let (entry, interp_base) = match &prog.interp {
         Some(path) => {
-            let ld = map_image(&p, &*interpreter(path)?, INTERP_BASE)?;
+            let ld = map_image(&p, &interpreter(path)?, INTERP_BASE)?;
             if ld.interp.is_some() || ld.base != INTERP_BASE {
                 return Err(Error::BadElf);
             }

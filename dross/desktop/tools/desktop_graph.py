@@ -100,17 +100,21 @@ def hostname(name):
     return name
 
 
-def pack(files):
+def pack(files, align=1):
     """{name: bytes} as one pack: DROSSPK1, a u32 count, then each name's u32 length, the name, and its u64 offset and
-    size; the files follow, in order."""
+    size; the files follow, in order. With `align` (4096), each file starts on a page of the pack and zeroes fill the
+    rest of its last page, so a reader can hand out a file as the pack's own pages (MEM_SLICE) with nothing of another
+    file in them: the launcher a program, the resource service a font."""
     table = sum(20 + len(name.encode()) for name in files)
-    header, data, offset = bytearray(b'DROSSPK1' + len(files).to_bytes(4, 'little')), bytearray(), 12 + table
+    header, data = bytearray(b'DROSSPK1' + len(files).to_bytes(4, 'little')), bytearray()
+    start = -(-(12 + table) // align) * align
     for name, content in files.items():
         encoded = name.encode()
+        offset = start + len(data)
         header += len(encoded).to_bytes(4, 'little') + encoded + offset.to_bytes(8, 'little') + len(content).to_bytes(8, 'little')
-        offset += len(content)
         data += content
-    return bytes(header + data)
+        data += bytes(-len(data) % align)
+    return bytes(header + bytes(start - len(header)) + data)
 
 
 def unpack(blob):
@@ -152,10 +156,10 @@ def init_parts(shipped):
     return {e.program for e in shipped.entries if not e.listed and e.id not in app_catalog.LAUNCHER_PARTS}
 
 
-def launcher_packs(name, modules, inputs=(), catalog=None):
+def launcher_packs(name, modules, inputs=(), catalog=None, align=1):
     """An image's modules with the launcher's programs pack: every catalog program it lists for `name` (and its helpers)
-    moved from its own module into launcher-programs.pack. `modules` maps a module name to its bytes or a path; a pack
-    already there is folded in first, so a builder adding programs repacks."""
+    moved from its own module into launcher-programs.pack, its files aligned to `align` (pack). `modules` maps a module
+    name to its bytes or a path; a pack already there is folded in first, so a builder adding programs repacks."""
     def content(value):
         return value if isinstance(value, (bytes, bytearray)) else Path(value).read_bytes()
     modules = dict(modules)
@@ -166,7 +170,7 @@ def launcher_packs(name, modules, inputs=(), catalog=None):
         if program in modules:
             programs[program] = content(modules.pop(program))
     # The pack goes through the boot loader with the rest of the bundle, so it holds only what each program loads.
-    modules[PROGRAMS_PACK] = pack({name: packed_program(data) for name, data in sorted(programs.items())})
+    modules[PROGRAMS_PACK] = pack({name: packed_program(data) for name, data in sorted(programs.items())}, align)
     return modules
 
 
@@ -176,9 +180,10 @@ def user_data(name, inputs=()):
             **{f'{USER_DATA}/{path}': source.read_bytes() for path, source in app_catalog.tree_data(name).items()}}
 
 
-def resources_pack(catalog=None):
-    """The resource service's files (RESOURCES) as one pack, for RESOURCES_PACK. With `catalog`, a platform's: Ladybird's
-    resources (its upstream's, and the CJK faces it pins) only where the platform ships Ladybird."""
+def resources_pack(catalog=None, align=1):
+    """The resource service's files (RESOURCES) as one pack, for RESOURCES_PACK, its files aligned to `align` (pack).
+    With `catalog`, a platform's: Ladybird's resources (its upstream's, and the CJK faces it pins) only where the
+    platform ships Ladybird."""
     resources = dict(RESOURCES)
     if catalog and 'ladybird' in app_catalog.platform(catalog).excluded:
         del resources['ladybird/resources']
@@ -187,7 +192,7 @@ def resources_pack(catalog=None):
         # packaging, including when the browser programs come from the data disk.
         subprocess.run([sys.executable, str(app_catalog.DESKTOP / 'ladybird/resources/pack.py')],
                        cwd=app_catalog.DROSS, check=True, stdout=subprocess.DEVNULL)
-    return pack({name: (app_catalog.DROSS / path).read_bytes() for name, path in resources.items()})
+    return pack({name: (app_catalog.DROSS / path).read_bytes() for name, path in resources.items()}, align)
 
 
 def fonts_pack():
@@ -418,7 +423,9 @@ def linux_root(archive, name, arch, out):
     base = app_catalog.DROSS / f'unix/target/{arch}/esp/modules/rootfs.tar'
     if not base.is_file():
         raise ValueError(f'no Unix root at {base}: run python3 unix/build.py --arch {arch}')
-    loader = f'lib/ld-musl-{arch}.so.1'
+    # musl names its loader for its own name of the architecture (unix/architecture.py's `musl`): i386 for i586.
+    machine = {'i586': 'i386'}.get(arch, arch)
+    loader = f'lib/ld-musl-{machine}.so.1'
     tools = app_catalog.tool_root(name)
     replaced = set(tools[0]) | set(tools[1])
     with tarfile.open(base) as root:
@@ -450,7 +457,7 @@ def linux_root(archive, name, arch, out):
         add(path, (oscar / source).read_bytes(), mode)
     for path, built in unix_tools(arch, out).items():
         add(path, Path(built).read_bytes(), 0o755)
-    for alias in ['libc.so', f'libc.musl-{arch}.so.1']:
+    for alias in ['libc.so', f'libc.musl-{machine}.so.1']:
         link('lib/' + alias, '/' + loader)
     # The apps' data from this tree, which init copies into the user's files the first time (Doom's IWAD), and
     # Freedoom's notices.

@@ -3,7 +3,9 @@
 extern crate alloc;
 use audiod::{CLOSE, INFO, MESSAGE_BYTES, PLAY, Request};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, pci::Pci, println, service::Service, sys};
-dross_rt::main!(main);
+// Its main thread reached at most 4 KiB of stack on vaio-vm: 128 KiB on 32-bit, where the 1 MiB every
+// process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 128 << 10);
 
 fn main(boot: Handle) -> i32 {
     match run(boot) {

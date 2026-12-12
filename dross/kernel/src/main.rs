@@ -271,7 +271,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         power::off(false);
     };
     random::initialize(info.modules().iter().find(|m| m.name() == "entropy.seed").map(|m| Memory::module(m.phys, m.size)));
-    let image = Memory::module(m.phys, m.size);
+    let image = Arc::new(Memory::module(m.phys, m.size));
     let (mine, theirs) = ChannelEnd::pair();
     let mut text = alloc::string::String::new();
     let owners = [iommu::kernel_owned_bdf(), pm::platform_owned_bdf()];

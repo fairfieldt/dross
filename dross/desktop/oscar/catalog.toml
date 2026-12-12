@@ -311,27 +311,22 @@ disk = ["browser", "ladybird", "python", "linux-root", "webb3", "lichess", "rag"
 # The Sony VAIO PCG-C1MSX (cargo xtask image vaio, and its QEMU twin vaio-vm, which carries this list): a Transmeta
 # Crusoe TM5800 (32-bit, a Pentium's instructions, no SSE) with 112 MB, so every program is built for i586 and must pass
 # i586/check-instructions.py (i586/build-graph.py refuses one that doesn't). It provides `files`: the data disk, atad's
-# partition on vaio-vm and the disk in a file on C: (filedisk) on the machine. Each other capability comes with the lane
-# of the port that brings it, which adds it here and removes the exceptions it ends: `network` with the AX88179 on
-# OHCI, `linux` once unixd's i386 personality and the i586 root (which build and run: Terminal and Doom) fit in the
-# 112 MB with the desktop (vaio.toml, Memory). `audio` and `microphone` are the ALi M5451's (user/audiod, `m5451`); on
-# vaio-vm, which has none, programs run silent and the Recorder says it has no microphone.
-# 112 MB can't hold the apps' programs in the image (5 to 8 MB each for i586, and a program's image is copied again when
-# it starts): the image carries the desktop's own parts, and the apps are on the data disk, which i586/build-graph.py
+# partition on vaio-vm and the disk in a file on C: (filedisk) on the machine; `linux`: unixd's i386 personality and the
+# i586 root (unix/build.py --arch i586); and `audio` and `microphone`: the ALi M5451's (user/audiod, `m5451`); on vaio-vm,
+# which has none, programs run silent and the Recorder says it has no microphone. Each other capability comes with the
+# lane of the port that brings it, which adds it here and removes the exceptions it ends: `network` with the AX88179 on
+# OHCI.
+# 112 MB can't hold the apps' programs in the image (5 to 8 MB each for i586, in memory all session if the image carried
+# them): the image carries the desktop's own parts, and the apps are on the data disk, which i586/build-graph.py
 # makes with them in it (tools/ship.py --missing once the machine has SSH), the file chooser too: it chooses from the
 # user's files, on the same disk (desktop/oscar/platforms/vaio.toml has the memory budget).
 [platforms.vaio]
 arch = "i586"
 builder = "i586/build-graph.py"
-provides = ["files", "audio", "microphone"]
-disk = ["notepad", "scrawl", "recorder", "six", "oscar-chat", "controls", "gps", "settings", "camera", "file-chooser"]
-ship-exception = "No SSH: Dropbear is in the Linux layer, which doesn't fit in the 112 MB with the desktop yet (vaio.toml, Memory); and tools/ship.py knows x86_64, AArch64 and RISC-V machines, not 32-bit x86."
-
-[platforms.vaio.exceptions.terminal]
-reason = "A Linux program, and the Linux layer (unixd, unix-netd and the i586 root, 18 MiB more in the bundle) doesn't fit in the 112 MB with the desktop: on vaio-vm the launcher and tray then get no memory (vaio.toml, Memory). It runs at 192 MB."
-
-[platforms.vaio.exceptions.doom]
-reason = "A Linux program, and the Linux layer (unixd, unix-netd and the i586 root, 18 MiB more in the bundle) doesn't fit in the 112 MB with the desktop: on vaio-vm the launcher and tray then get no memory (vaio.toml, Memory). It runs at 192 MB."
+provides = ["files", "linux", "audio", "microphone"]
+# Terminal stays in the image: it is the app the session starts.
+disk = ["notepad", "scrawl", "recorder", "six", "oscar-chat", "controls", "gps", "settings", "camera", "doom", "file-chooser"]
+ship-exception = "tools/ship.py knows x86_64, AArch64 and RISC-V machines, not 32-bit x86 (its ARCHITECTURES); and vaio-vm has no network a driver reaches for its SSH."
 
 [platforms.vaio.exceptions.lichess]
 reason = "Its TLS is rustls on ring, which needs SSE and SSE2 on 32-bit x86 (ring 0.17, src/cpu/intel.rs) and does not link for i586; the TM5800 has no SSE."

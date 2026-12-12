@@ -575,7 +575,7 @@ fn start_init(boot: &Boot, acpi: Option<&firmware::Acpi>, display: Option<&multi
     if let Err((e, _)) = mine.write(Message::new(text.into_bytes(), handles)) {
         panic!("init bootstrap: {e:?}");
     }
-    let image = module(&init);
+    let image = Arc::new(module(&init));
     match process::spawn("init", &image, 0, Some(Entry::new(Object::Channel(theirs)))) {
         Ok(_) => crate::println!("init started"),
         Err(e) => panic!("init: {e:?}"),

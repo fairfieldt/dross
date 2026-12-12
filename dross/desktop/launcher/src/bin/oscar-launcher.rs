@@ -2364,7 +2364,9 @@ fn view(broker: &mut Client, service: &str, protocol: u32, until: Deadline) -> O
 /// (`forget`). A program the kernel started has its own copy of its image, and a program given one has its own
 /// handle, so a copy kept any longer would pin every program's image a second time, on a machine of 112 MB too.
 struct ProgramPack {
+    pack: Option<Handle>,
     at: u64,
+    size: u64,
     index: Vec<(String, usize, usize)>,
     made: Vec<(String, Handle)>,
 }
@@ -2381,18 +2383,28 @@ impl ProgramPack {
             return None;
         };
         let index = files.iter().map(|(name, data)| (String::from(*name), data.as_ptr() as usize - at as usize, data.len())).collect();
-        Some(Self { at, index, made: Vec::new() })
+        Some(Self { pack: Some(pack), at, size, index, made: Vec::new() })
     }
     fn empty() -> Self {
-        Self { at: 0, index: Vec::new(), made: Vec::new() }
+        Self { pack: None, at: 0, size: 0, index: Vec::new(), made: Vec::new() }
     }
     fn has(&self, name: &str) -> bool {
         self.index.iter().any(|(n, ..)| n == name)
     }
-    /// A new memory holding file `at`.
+    /// A memory holding file `at`: the pack's own pages where the file starts on one of an immutable pack (a boot
+    /// module built with its files page-aligned, desktop_graph.pack's `align`), which the kernel and unixd then share
+    /// a program's read-only segments with, or else a copy.
     fn copy(&self, at: usize) -> Option<Handle> {
         let (_, offset, length) = &self.index[at];
         let size = (*length as u64).next_multiple_of(4096).max(4096);
+        if let Some(pack) = self.pack
+            && *offset as u64 % 4096 == 0
+            && *offset as u64 + size <= self.size
+            && sys::mem_immutable(pack)
+            && let Ok(slice) = sys::mem_slice(pack, *offset as u64, size)
+        {
+            return Some(slice);
+        }
         let memory = sys::mem_create(size, 0).ok()?;
         let Ok(to) = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) else {
             let _ = sys::close(memory);
@@ -2421,7 +2433,9 @@ impl ProgramPack {
     }
 }
 
-dross_rt::main!(main);
+// Its main thread reached at most 20 KiB of stack on vaio-vm: 256 KiB on 32-bit, where the 1 MiB every
+// process had adds up (dross_rt::main!).
+dross_rt::main!(main, stack = 256 << 10);
 fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("bootstrap");
     let _ = sys::close(bootstrap);

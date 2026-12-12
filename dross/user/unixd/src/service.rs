@@ -330,8 +330,11 @@ impl Pool {
                     }
                     let (memory, bytes) = linux::unix::vfs::program(path).map_err(|_| Error::NotFound)?;
                     length = Some(bytes);
+                    // EXECUTE where the image has it (a root file's own pages: the root's grant has it), so that
+                    // starting it maps its read-only segments from those pages (exec.rs) rather than copying them.
+                    let execute = memory.cap().info.rights & rights::EXECUTE;
                     Ok(Some(memory.cap().take(
-                        rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
+                        rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE | execute,
                     )?))
                 }
                 wire::PUBLISH => {

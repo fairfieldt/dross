@@ -304,6 +304,19 @@ pub fn mem_size(h: Handle) -> Result<u64> {
     syscall(n::MEM_SIZE, [h.0 as u64, 0, 0, 0, 0, 0])
 }
 
+/// The `size` bytes of memory `h` from `offset` (both whole pages) as a memory of their own, with `h`'s rights: the
+/// same pages, not a copy. A slice of a boot module is as immutable as the module, so a program started from it shares
+/// its read-only segments with it (kernel/src/process.rs). Needs MAP on `h`.
+pub fn mem_slice(h: Handle, offset: u64, size: u64) -> Result<Handle> {
+    syscall(n::MEM_SLICE, [h.0 as u64, offset, size, 0, 0, 0]).map(|h| Handle(h as u32))
+}
+
+/// Whether memory `h` can never change: a boot module, or a slice or view of one (OBJECT_INFO's immutable bit).
+pub fn mem_immutable(h: Handle) -> bool {
+    let mut words = [0u64; 6];
+    syscall(n::OBJECT_INFO, [h.0 as u64, words.as_mut_ptr() as u64, 0, 0, 0, 0]).is_ok() && words[0] == 1 && words[3] & 8 != 0
+}
+
 /// One ordinary RAM view over complete child Memory objects. Children remain
 /// owned independently; the view retains them and intersects their handle rights.
 /// This grants no physical-address query, DMA scope or hardware mapping authority.

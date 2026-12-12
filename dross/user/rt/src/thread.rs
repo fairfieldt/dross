@@ -1,12 +1,30 @@
 //! Threads, whose placement and movement obey their CPU affinity. Kernel-owned user stacks are reaped after exit,
 //! including detached threads and threads whose status handles remain open.
 use alloc::boxed::Box;
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::deadline::{Deadline, Duration};
 use crate::sys::{self, Handle};
 pub const DEFAULT_STACK: u64 = 256 << 10;
 /// Lets the kernel choose: the CPU with the fewest threads.
 pub const ANY_CPU: u64 = u64::MAX;
+
+/// What a thread started without a size of its own gets: DEFAULT_STACK, or what the program stated (`state_stack`).
+static STACK: AtomicU64 = AtomicU64::new(DEFAULT_STACK);
+
+/// The program states that its threads need at most `bytes` of stack each: on a 32-bit machine (the VAIO's 112 MB,
+/// where every thread's pinned DEFAULT_STACK adds up) those it then starts without a size of their own get that much,
+/// in whole pages and at least 16 KiB; elsewhere they keep DEFAULT_STACK. As `main!(f, stack = BYTES)` is for its
+/// main thread.
+pub fn state_stack(bytes: u64) {
+    if cfg!(target_pointer_width = "32") {
+        STACK.store(bytes.next_multiple_of(4096).max(16 << 10), Ordering::Relaxed);
+    }
+}
+
+/// The stack a thread started without a size of its own gets now.
+pub fn default_stack() -> u64 {
+    STACK.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -15,7 +33,7 @@ pub struct Options {
 }
 impl Default for Options {
     fn default() -> Self {
-        Self { cpu: ANY_CPU, stack_bytes: DEFAULT_STACK }
+        Self { cpu: ANY_CPU, stack_bytes: default_stack() }
     }
 }
 

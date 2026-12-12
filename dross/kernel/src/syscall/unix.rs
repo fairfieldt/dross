@@ -191,7 +191,7 @@ pub(super) fn spawn(p: &Process, n: u64, a: [u64; 6]) -> Result<Entry, Error> {
     };
     let argv = copy_in(p, a[1], a[2].min(64 << 10))?;
     let envp = copy_in(p, a[3], a[4].min(64 << 10))?;
-    let (image, boot) = {
+    let (image, execute, boot) = {
         let mut t = p.handles.lock();
         let image = get_obj!(
             t,
@@ -203,16 +203,19 @@ pub(super) fn spawn(p: &Process, n: u64, a: [u64; 6]) -> Result<Entry, Error> {
                 rights::READ
             }
         )?;
+        // The supervisor may map the image executable only if the caller could.
+        let execute = t.get(a[0] as u32)?.rights & rights::EXECUTE != 0;
         let boot = if a[5] != 0 {
             Some(t.reserve_transfer(a[5] as u32)?)
         } else {
             None
         };
-        (image, boot)
+        (image, execute, boot)
     };
     let child = if let Some(endpoint) = endpoint {
         personality::spawn_remote(
             image,
+            execute,
             &argv,
             &envp,
             boot.as_ref().map(|(entry, _)| entry.clone()),
