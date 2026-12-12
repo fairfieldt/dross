@@ -1,7 +1,7 @@
 //! Native address spaces on hardware-walked tables. The table format and TLB
 //! maintenance are the architecture's `paging`; mapping policy is shared here.
 use crate::paging::{
-    FORK_SHARED, KERNEL_ROOT_ENTRY, ROOT_LEVEL, ROOT_SHIFT, SYNC_EXECUTABLE, USER_ROOT_ENTRIES, after_install, child,
+    ENTRIES, Entry, FORK_SHARED, KERNEL_ROOT_ENTRY, LEVEL_BITS, ROOT_LEVEL, ROOT_SHIFT, SYNC_EXECUTABLE, USER_ROOT_ENTRIES, after_install, child,
     device_memory_allowed, fault_access, init_user_root, is_table, is_valid, leaf_slot, remap_barrier,
     serve_shootdown, shootdown, sync_executable, sync_icache, table, user_leaf, with_sum, leaf_writable, leaf_read_only,
     flush_page,
@@ -168,7 +168,7 @@ impl AddressSpace {
             batch: u64,
             retired: &mut bool,
         ) -> bool {
-            let span = PAGE << (9 * (level - 1));
+            let span = PAGE << (LEVEL_BITS * (level - 1));
             let mut unused = true;
             for (index, entry) in table(phys).iter_mut().enumerate() {
                 if !is_valid(*entry) {
@@ -567,11 +567,12 @@ impl AddressSpace {
                 continue;
             }
             let address = addr + i * PAGE;
-            if last == Some(address >> 21) {
+            // One leaf table's worth of addresses.
+            if last == Some(address >> (12 + LEVEL_BITS)) {
                 continue;
             }
             leaf_slot(self.root, address, || self.allocate_table())?;
-            last = Some(address >> 21);
+            last = Some(address >> (12 + LEVEL_BITS));
         }
         Ok(())
     }
@@ -859,17 +860,18 @@ impl AddressSpace {
             let mut phys = self.root;
             let mut shift = ROOT_SHIFT;
             while shift > 12 {
-                let entry = table(phys)[(at >> shift & 511) as usize];
+                let entry = table(phys)[(at >> shift) as usize & (ENTRIES - 1)];
                 if !is_valid(entry) || !is_table(entry) {
                     // Nothing mapped below this entry.
                     at = ((at >> shift) + 1) << shift;
                     continue 'next;
                 }
                 phys = child(entry);
-                shift -= 9;
+                shift -= LEVEL_BITS;
             }
-            let stop = (((at >> 21) + 1) << 21).min(end);
-            table(phys)[(at >> 12 & 511) as usize..][..((stop - at) / PAGE) as usize].fill(0);
+            let leaf = 12 + LEVEL_BITS;
+            let stop = (((at >> leaf) + 1) << leaf).min(end);
+            table(phys)[(at >> 12) as usize & (ENTRIES - 1)..][..((stop - at) / PAGE) as usize].fill(0);
             at = stop;
         }
     }
@@ -1941,7 +1943,9 @@ pub fn audit_test() {
     let memory = Arc::new(Memory::anonymous_in(8192, false, false, account.clone()).unwrap());
     let before = mem::free_bytes();
     let charged = account.stats()[0];
-    for failure in 0..3 {
+    // The two pages straddle a table boundary: that takes two leaf tables and every level between them and the
+    // root, so three allocations can fail, or two where a directory points straight at them.
+    for failure in 0..ROOT_LEVEL.min(3) as i64 {
         mem::fail_after(failure);
         assert!(matches!(
             space.map(memory.clone(), 0, 8192, 0x3ff000, vm::READ),
@@ -2098,7 +2102,7 @@ impl AddressSpace {
         child.install_copy(image.aspace())
     }
     /// The leaf entry for `addr`, if it maps a page.
-    fn leaf(&self, addr: u64) -> Option<u64> {
+    fn leaf(&self, addr: u64) -> Option<Entry> {
         let slot = leaf_slot(self.root, addr, || Err(Error::NotFound)).ok()?;
         // SAFETY: a leaf of this space's tables, read while no other thread uses the space.
         let entry = unsafe { *slot };
@@ -2166,28 +2170,30 @@ fn audit_policy() {
         let space = AddressSpace::new_in(account.clone()).unwrap();
         let old = Arc::new(Memory::anonymous_in(PAGE, false, false, account.clone()).unwrap());
         old.write(0, &[73]).unwrap();
+        // The last page a leaf table maps, on every architecture (a table spans 2 MiB or 4): the replacement's
+        // second page needs the next table.
         space
-            .map(old, 0, PAGE, 0x1ff000, vm::READ | vm::WRITE)
+            .map(old, 0, PAGE, 0x3ff000, vm::READ | vm::WRITE)
             .unwrap();
         let new = Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
         let charged = account.stats()[0];
         let free = mem::free_bytes();
         mem::fail_after(0);
-        let result = space.map_replace_restricted(new, 0, 2 * PAGE, 0x1ff000, vm::READ, vm::READ, rights::ALL);
+        let result = space.map_replace_restricted(new, 0, 2 * PAGE, 0x3ff000, vm::READ, vm::READ, rights::ALL);
         mem::fail_after(-1);
         assert!(matches!(result, Err(Error::NoMemory)));
         assert!(account.stats()[0] <= charged);
         assert!(mem::free_bytes() >= free);
         let mut check = [0];
-        space.copy_remote(0x1ff000, &mut check, false).unwrap();
+        space.copy_remote(0x3ff000, &mut check, false).unwrap();
         assert_eq!(check, [73]);
-        assert!(space.lookup(0x200000).is_none());
+        assert!(space.lookup(0x400000).is_none());
         let image = AddressSpace::new_in(account.clone()).unwrap();
         let memory = Arc::new(Memory::anonymous_in(PAGE, false, false, account.clone()).unwrap());
         memory.write(0, &[99]).unwrap();
         image.map(memory, 0, PAGE, 0x600000, vm::READ).unwrap();
         space.replace_from(&image);
-        assert!(space.lookup(0x1ff000).is_none());
+        assert!(space.lookup(0x3ff000).is_none());
         space.copy_remote(0x600000, &mut check, false).unwrap();
         assert_eq!(check, [99]);
     }
@@ -2628,7 +2634,7 @@ fn audit_injection() {
 }
 
 /// NC is a backing property, never a userspace-selected mapping flag.
-fn memory_leaf(physical: u64, flags: u64, memory: &Memory) -> u64 {
+fn memory_leaf(physical: u64, flags: u64, memory: &Memory) -> Entry {
     #[cfg(target_arch = "aarch64")]
     if memory.is_normal_noncached() { return crate::paging::user_noncached_leaf(physical,flags); }
     user_leaf(physical,flags,memory.uncached(),memory.is_device_display())

@@ -6,7 +6,7 @@
 //! last time. Tables left empty below the permanent ones go the same way. Nothing here allocates from the heap.
 pub use crate::physical::*;
 use crate::paging::{
-    GUARDED_TABLE_SHIFT, HEAP_BASE, HEAP_END, ROOT_SHIFT, STACK_BASE, STACK_WORDS, after_kernel_map, child,
+    ENTRIES, GUARDED_TABLE_SHIFT, HEAP_BASE, HEAP_END, LEVEL_BITS, ROOT_SHIFT, STACK_BASE, STACK_WORDS, after_kernel_map, child,
     is_table, is_valid, kernel_leaf, kernel_map_root, leaf_slot, table,
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -170,7 +170,7 @@ fn prune(head: &mut u64, start: u64, end: u64) -> (u64, u64) {
             let at = base + index as u64 * (1 << shift);
             if shift > 12 && is_table(*entry) && at < range.1 && at + (1 << shift) > range.0 {
                 let next = child(*entry);
-                if empty(next, shift - 9, at, range, head, count) {
+                if empty(next, shift - LEVEL_BITS, at, range, head, count) {
                     *entry = 0;
                     retire_frame(head, next);
                     if stack_address(at) {
@@ -185,7 +185,7 @@ fn prune(head: &mut u64, start: u64, end: u64) -> (u64, u64) {
         }
         unused
     }
-    let span = 1u64 << (GUARDED_TABLE_SHIFT + 9);
+    let span = 1u64 << (GUARDED_TABLE_SHIFT + LEVEL_BITS);
     let mut count = (0, 0);
     let mut at = start;
     while at < end {
@@ -196,13 +196,13 @@ fn prune(head: &mut u64, start: u64, end: u64) -> (u64, u64) {
         let mut shift = ROOT_SHIFT;
         let mut found = true;
         while shift > GUARDED_TABLE_SHIFT {
-            let entry = table(phys)[(at >> shift & 511) as usize];
+            let entry = table(phys)[(at >> shift) as usize & (ENTRIES - 1)];
             if !is_valid(entry) || !is_table(entry) {
                 found = false;
                 break;
             }
             phys = child(entry);
-            shift -= 9;
+            shift -= LEVEL_BITS;
         }
         if found {
             empty(phys, shift, base, (at, stop), head, &mut count);

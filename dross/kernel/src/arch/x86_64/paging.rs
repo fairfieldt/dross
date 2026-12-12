@@ -25,6 +25,10 @@ pub const USER_ROOT_ENTRIES: usize = 256;
 pub const KERNEL_ROOT_ENTRY: Option<usize> = None;
 pub const ROOT_SHIFT: u32 = 39;
 pub const ROOT_LEVEL: u32 = 4;
+/// A table entry, how many a table has, and the address bits each level translates.
+pub type Entry = u64;
+pub const ENTRIES: usize = 512;
+pub const LEVEL_BITS: u32 = 9;
 /// Internal mapping metadata; never installed as a hardware permission.
 pub const FORK_SHARED: u64 = 1 << 63;
 /// Instruction fetch is coherent with stores: no page needs cleaning before it runs.
