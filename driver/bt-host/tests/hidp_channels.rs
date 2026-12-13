@@ -1,12 +1,20 @@
-use bt_host::hidp::{channels::{Channels, SIGNAL}, Device, Input};
+use bt_host::hidp::{
+    Device, Input,
+    channels::{Channels, SIGNAL},
+};
 fn sig(c: &mut Channels, code: u8, id: u8, words: &[u16]) {
     let mut s = vec![code, id, 2 * words.len() as u8, 0];
-    for w in words { s.extend(w.to_le_bytes()) }
+    for w in words {
+        s.extend(w.to_le_bytes())
+    }
     c.receive(SIGNAL, &s, 10).unwrap();
 }
 fn pop(c: &mut Channels, code: u8, cid: u16) -> u8 {
     let (s, p) = c.take().unwrap();
-    assert_eq!(s, SIGNAL); assert_eq!(p[0], code); assert_eq!(&p[4..6], cid.to_le_bytes()); p[1]
+    assert_eq!(s, SIGNAL);
+    assert_eq!(p[0], code);
+    assert_eq!(&p[4..6], cid.to_le_bytes());
+    p[1]
 }
 fn configure(c: &mut Channels, peer: u16, local: u16) {
     let id = pop(c, 4, peer);
@@ -49,9 +57,11 @@ fn both_directions_use_distinct_cids_and_both_configurations() {
 fn no_early_interrupt_or_unbounded_negotiation() {
     let mut c = Channels::new(Device::Mouse, true, 0);
     sig(&mut c, 2, 1, &[19, 0x91]);
-    let (_, p) = c.take().unwrap(); assert_eq!(&p[4..], &[0, 0, 0x91, 0, 4, 0, 0, 0]);
+    let (_, p) = c.take().unwrap();
+    assert_eq!(&p[4..], &[0, 0, 0x91, 0, 4, 0, 0, 0]);
     sig(&mut c, 2, 2, &[3, 0x72]);
-    let (_, p) = c.take().unwrap(); assert_eq!(p[8], 2);
+    let (_, p) = c.take().unwrap();
+    assert_eq!(p[8], 2);
     sig(&mut c, 2, 3, &[17, 0x80]);
     pop(&mut c, 3, 0x40);
     pop(&mut c, 4, 0x80);

@@ -3,9 +3,9 @@
 //! routes complete, reassembled SDUs here and tears the link down on error; no handle or CID
 //! is global. A request's identifier and endpoint pair must match before a response advances it.
 
-use alloc::{collections::VecDeque, vec::Vec};
-use super::{Boot, Device, Input, State, CONTROL_PSM, INTERRUPT_PSM};
+use super::{Boot, CONTROL_PSM, Device, INTERRUPT_PSM, Input, State};
 use crate::{Error, le16};
+use alloc::{collections::VecDeque, vec::Vec};
 
 pub const SIGNAL: u16 = 1;
 pub const MTU: u16 = 672;
@@ -22,7 +22,9 @@ struct Channel {
 }
 
 impl Channel {
-    fn open(&self) -> bool { self.peer.is_some() && self.sent && self.received }
+    fn open(&self) -> bool {
+        self.peer.is_some() && self.sent && self.received
+    }
 }
 
 pub struct Channels {
@@ -38,21 +40,38 @@ pub struct Channels {
 
 impl Channels {
     pub fn new(device: Device, incoming: bool, now_ms: u64) -> Self {
-        let mut s = Self { incoming, device, ch: Default::default(), next: 1, deadline: now_ms.saturating_add(15_000),
-            boot: None, out: VecDeque::new() };
-        if !incoming { s.connect(0).expect("empty output queue"); }
+        let mut s = Self {
+            incoming,
+            device,
+            ch: Default::default(),
+            next: 1,
+            deadline: now_ms.saturating_add(15_000),
+            boot: None,
+            out: VecDeque::new(),
+        };
+        if !incoming {
+            s.connect(0).expect("empty output queue");
+        }
         s
     }
 
-    pub fn take(&mut self) -> Option<(u16, Vec<u8>)> { self.out.pop_front() }
+    pub fn take(&mut self) -> Option<(u16, Vec<u8>)> {
+        self.out.pop_front()
+    }
 
-    pub fn ready(&self) -> bool { self.boot.as_ref().is_some_and(|b| b.state() == State::Ready) }
+    pub fn ready(&self) -> bool {
+        self.boot.as_ref().is_some_and(|b| b.state() == State::Ready)
+    }
 
     pub fn tick(&mut self, now_ms: u64) -> Result<(), Error> {
         if let Some(b) = &mut self.boot {
             b.tick(now_ms);
-            if b.state() == State::Closed { return Err(Error::NotConnected) }
-        } else if now_ms >= self.deadline { return Err(Error::NotConnected) }
+            if b.state() == State::Closed {
+                return Err(Error::NotConnected);
+            }
+        } else if now_ms >= self.deadline {
+            return Err(Error::NotConnected);
+        }
         Ok(())
     }
 
@@ -63,10 +82,14 @@ impl Channels {
     }
 
     fn signal(&mut self, code: u8, id: u8, words: &[u16], opt: &[u8]) -> Result<(), Error> {
-        if self.out.len() >= 16 { return Err(Error::Busy) }
+        if self.out.len() >= 16 {
+            return Err(Error::Busy);
+        }
         let mut s = Vec::from([code, id]);
         s.extend(((2 * words.len() + opt.len()) as u16).to_le_bytes());
-        for w in words { s.extend(w.to_le_bytes()); }
+        for w in words {
+            s.extend(w.to_le_bytes());
+        }
         s.extend(opt);
         self.out.push_back((SIGNAL, s));
         Ok(())
@@ -89,17 +112,23 @@ impl Channels {
     /// Handles one whole SDU for the *local* CID. No allocation for HID input reports.
     pub fn receive(&mut self, cid: u16, mut data: &[u8], now_ms: u64) -> Result<Option<Input>, Error> {
         self.tick(now_ms)?;
-        if data.len() > usize::from(MTU) { return Err(Error::Malformed) }
+        if data.len() > usize::from(MTU) {
+            return Err(Error::Malformed);
+        }
         if cid == SIGNAL {
             while !data.is_empty() {
-                if data.len() < 4 || data[1] == 0 { return Err(Error::Malformed) }
+                if data.len() < 4 || data[1] == 0 {
+                    return Err(Error::Malformed);
+                }
                 let end = 4 + usize::from(le16(data, 2));
                 self.command(data[0], data[1], data.get(4..end).ok_or(Error::Malformed)?)?;
                 if self.ch[0].open() && !self.incoming && self.ch[1].peer.is_none() && self.ch[1].connect.is_none() {
                     self.connect(1)?;
                 }
                 if self.boot.is_none() && self.ch.iter().all(Channel::open) {
-                    if self.out.len() >= 16 { return Err(Error::Busy) }
+                    if self.out.len() >= 16 {
+                        return Err(Error::Busy);
+                    }
                     let (b, set_protocol) = Boot::start(self.device, now_ms);
                     self.boot = Some(b);
                     self.out.push_back((self.ch[0].peer.unwrap(), set_protocol.to_vec()));
@@ -107,14 +136,22 @@ impl Channels {
                 data = &data[end..];
             }
         } else if let Some(b) = &mut self.boot {
-            if cid == CONTROL { b.control(data, now_ms); self.tick(now_ms)?; }
-            else if cid == INTERRUPT { return Ok(b.interrupt(data)) }
+            if cid == CONTROL {
+                b.control(data, now_ms);
+                self.tick(now_ms)?;
+            } else if cid == INTERRUPT {
+                return Ok(b.interrupt(data));
+            }
         }
         Ok(None)
     }
 
     fn command(&mut self, code: u8, id: u8, d: &[u8]) -> Result<(), Error> {
-        let local = |cid: u16| match cid { CONTROL => Ok(0usize), INTERRUPT => Ok(1), _ => Err(Error::Malformed) };
+        let local = |cid: u16| match cid {
+            CONTROL => Ok(0usize),
+            INTERRUPT => Ok(1),
+            _ => Err(Error::Malformed),
+        };
         let free = |peer: u16, ch: &[Channel; 2]| peer >= 0x40 && ch.iter().all(|c| c.peer != Some(peer));
         match code {
             2 if d.len() == 4 => {
@@ -124,7 +161,11 @@ impl Channels {
                     INTERRUPT_PSM => 1,
                     _ => return self.signal(3, id, &[0, peer, 2, 0], &[]),
                 };
-                if !self.incoming || !free(peer, &self.ch) || self.ch[i].peer.is_some() || (i == 1 && !self.ch[0].open()) {
+                if !self.incoming
+                    || !free(peer, &self.ch)
+                    || self.ch[i].peer.is_some()
+                    || (i == 1 && !self.ch[0].open())
+                {
                     return self.signal(3, id, &[0, peer, 4, 0], &[]);
                 }
                 self.signal(3, id, &[CONTROL + i as u16, peer, 0, 0], &[])?;
@@ -132,7 +173,9 @@ impl Channels {
             }
             3 if d.len() == 8 => {
                 let i = local(le16(d, 2))?;
-                if self.ch[i].connect != Some(id) { return Ok(()) }
+                if self.ch[i].connect != Some(id) {
+                    return Ok(());
+                }
                 let peer = le16(d, 0);
                 match le16(d, 4) {
                     1 => Ok(()), // pending: the original deadline still applies
@@ -146,10 +189,14 @@ impl Channels {
             4 if d.len() >= 4 => {
                 let i = local(le16(d, 0))?;
                 let peer = self.ch[i].peer.ok_or(Error::InvalidState)?;
-                if le16(d, 2) != 0 { return Err(Error::Malformed) } // no continued options
+                if le16(d, 2) != 0 {
+                    return Err(Error::Malformed);
+                } // no continued options
                 let mut options = &d[4..];
                 while !options.is_empty() {
-                    if options.len() < 2 { return Err(Error::Malformed) }
+                    if options.len() < 2 {
+                        return Err(Error::Malformed);
+                    }
                     let end = 2 + usize::from(options[1]);
                     let val = options.get(2..end).ok_or(Error::Malformed)?;
                     match options[0] & 0x7f {
@@ -169,15 +216,21 @@ impl Channels {
             }
             5 if d.len() >= 6 => {
                 let i = local(le16(d, 0))?;
-                if self.ch[i].configure != Some(id) { return Ok(()) }
-                if le16(d, 2) != 0 || le16(d, 4) != 0 { return Err(Error::NotConnected) }
+                if self.ch[i].configure != Some(id) {
+                    return Ok(());
+                }
+                if le16(d, 2) != 0 || le16(d, 4) != 0 {
+                    return Err(Error::NotConnected);
+                }
                 self.ch[i].configure = None;
                 self.ch[i].sent = true;
                 Ok(())
             }
             6 if d.len() == 4 => {
                 let i = local(le16(d, 0))?;
-                if self.ch[i].peer != Some(le16(d, 2)) { return Err(Error::Malformed) }
+                if self.ch[i].peer != Some(le16(d, 2)) {
+                    return Err(Error::Malformed);
+                }
                 self.signal(7, id, &[le16(d, 0), le16(d, 2)], &[])?;
                 Err(Error::NotConnected)
             }

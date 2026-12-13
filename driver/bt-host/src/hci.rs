@@ -269,7 +269,7 @@ pub enum Command {
     UserConfirmationRequestReply { peer: Address },
     /// §7.1.25: the user did not confirm it.
     UserConfirmationRequestNegativeReply { peer: Address },
-    /// §7.3.18: whether this side answers pages (bit 0) and inquiries (bit 1).
+    /// §7.3.18: whether this side answers pages (bit 1) and inquiries (bit 0).
     WriteScanEnable { page: bool, inquiry: bool },
     /// §7.3.58: secure simple pairing on or off, for links made from now on.
     WriteSimplePairingMode(bool),
@@ -515,7 +515,7 @@ impl Command {
             Command::LinkKeyRequestNegativeReply { peer }
             | Command::UserConfirmationRequestReply { peer }
             | Command::UserConfirmationRequestNegativeReply { peer } => p.extend_from_slice(&peer.0),
-            Command::WriteScanEnable { page, inquiry } => p.push(page as u8 | ((inquiry as u8) << 1)),
+            Command::WriteScanEnable { page, inquiry } => p.push(inquiry as u8 | ((page as u8) << 1)),
             Command::WriteSimplePairingMode(on) => p.push(on as u8),
             Command::IoCapabilityRequestReply { peer, capability, oob_data, authentication } => {
                 p.extend_from_slice(&peer.0);

@@ -17,9 +17,17 @@ bench = false
 required-features = ["native"]
 
 # acpid's `bluetooth` channel where QEMU has no SPIC: answers BTQ1/BTS1 and says each switch in its log, which
-# tests/usbredir-csr.py watches to plug and unplug its CSR module.
+# vaio/bluetooth-qemu.py watches to plug and unplug its CSR module.
 [[bin]]
 name = "bluetooth-switch-fake"
+test = false
+bench = false
+required-features = ["native"]
+
+# Pairs a keyboard or mouse through bluetooth/control as Settings does, and waits for it to come back after a power
+# cycle (vaio/bluetooth-pair-qemu.conf, and the attended run on the machine).
+[[bin]]
+name = "bluetooth-pair-check"
 test = false
 bench = false
 required-features = ["native"]

@@ -523,6 +523,17 @@ impl Host {
         self.acl_credits
     }
 
+    /// Share command flow control with the classic profile without interrupting an HCI transaction.
+    /// A caller must send exactly one command returned by its profile after this reservation.
+    pub fn classic_command(&mut self, command: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+        if self.cmd_credits == 0 || !self.cmds.is_empty() || self.info.is_none_or(|i| i.le) {
+            return None;
+        }
+        let p = command()?;
+        self.cmd_credits -= 1;
+        Some(p)
+    }
+
     /// Commands the controller will accept now (Num_HCI_Command_Packets).
     pub fn command_credits(&self) -> u8 {
         self.cmd_credits
