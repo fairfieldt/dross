@@ -8,6 +8,7 @@
 //! as evidence of authentication.
 
 pub mod channels;
+pub mod security;
 
 use crate::hid;
 
