@@ -119,25 +119,21 @@ struct Window {
 pub trait Frame {
     /// Copies into `pixels` what the client's surface holds from the pixel numbered `at`.
     fn read(&mut self, at: usize, pixels: &mut [u32]);
-    /// The same run as RGB565, dithered as the pixels from (x, y) are: by default copied (`read`) and then converted,
-    /// a part at a time.
-    fn read16(&mut self, at: usize, pixels: &mut [u16], x: usize, y: usize) {
-        let mut row = [0u32; 256];
-        for (part, out) in pixels.chunks_mut(row.len()).enumerate() {
-            let (start, row) = (part * 256, &mut row[..out.len()]);
-            self.read(at + start, row);
-            // SAFETY: both are `out.len()` pixels.
-            unsafe {
-                pixels::convert::<pixels::Memory>(Engine::best(), row.as_ptr(), out.as_mut_ptr(), out.len(), x + start, y)
-            };
-        }
-    }
+    /// The same run as RGB565, dithered from (x, y).
+    fn read16(&mut self, at: usize, pixels: &mut [u16], x: usize, y: usize);
 }
-/// A frame read through `read(at, pixels)`.
-pub struct Reads<F>(pub F);
+/// Callback-backed frames preserve the existing one-read-per-row contract. Reuse the
+/// temporary row across all damage; a directly mapped surface needs no such row.
+struct Reads<F>(F, Vec<u32>);
 impl<F: FnMut(usize, &mut [u32])> Frame for Reads<F> {
     fn read(&mut self, at: usize, pixels: &mut [u32]) {
         (self.0)(at, pixels)
+    }
+    fn read16(&mut self, at: usize, pixels: &mut [u16], x: usize, y: usize) {
+        self.1.resize(pixels.len(), 0);
+        (self.0)(at, &mut self.1);
+        // SAFETY: both rows hold exactly `pixels.len()` pixels.
+        unsafe { pixels::convert::<pixels::Memory>(Engine::best(), self.1.as_ptr(), pixels.as_mut_ptr(), pixels.len(), x, y) };
     }
 }
 
@@ -1429,7 +1425,7 @@ impl Server {
         damage: &[Rect],
         read: impl FnMut(usize, &mut [u32]),
     ) -> Result<Delivery, Fault> {
-        self.present_damage_from(client, window, serial, damage, Reads(read))
+        self.present_damage_from(client, window, serial, damage, Reads(read, Vec::new()))
     }
     /// `present_damage` from a `Frame`.
     pub fn present_damage_from(
@@ -1521,7 +1517,7 @@ impl Server {
         generation: u32,
         read: impl FnMut(usize, &mut [u32]),
     ) -> Result<Vec<Delivery>, Fault> {
-        self.present_configured_from(client, window, serial, generation, Reads(read))
+        self.present_configured_from(client, window, serial, generation, Reads(read, Vec::new()))
     }
     /// `present_configured_at` from a `Frame`.
     pub fn present_configured_from(
