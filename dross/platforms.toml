@@ -236,6 +236,7 @@ vm = { host = "voyage.tdf.sh", kind = "five-vm" }  # no network card: stop types
 [targets.vaio-vm]
 description = "The VAIO's desktop graph on QEMU pc (Pentium, 112 MB, PIIX IDE, ATI RV100, PS/2, two OHCI) under KVM on voyage, never TCG on the Mac"
 image = "vaio-vm"
+args = ["--camera-fake"]
 tree = "vaio"           # one i586 tree for the VAIO and vaio-vm
 install = "none"
 run = "vm"
