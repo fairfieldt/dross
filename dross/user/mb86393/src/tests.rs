@@ -499,3 +499,46 @@ fn only_the_known_microcode_is_known() {
     assert!(!known);
     assert_ne!(digest, crate::MICROCODE_SHA256);
 }
+
+#[test]
+fn nv12_colours_are_bt601_video_range() {
+    use crate::frame::rgb;
+    assert_eq!(rgb(16, 128, 128), [0, 0, 0]);
+    assert_eq!(rgb(235, 128, 128), [255, 255, 255]);
+    assert_eq!(rgb(126, 128, 128), [128, 128, 128]);
+    let near = |got: [u8; 3], want: [u8; 3]| got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2);
+    assert!(near(rgb(81, 90, 240), [255, 0, 0]), "{:?}", rgb(81, 90, 240));
+    assert!(near(rgb(145, 54, 34), [0, 255, 0]), "{:?}", rgb(145, 54, 34));
+    assert!(near(rgb(41, 240, 110), [0, 0, 255]), "{:?}", rgb(41, 240, 110));
+}
+
+#[test]
+fn a_picture_of_a_frame_scales_it_and_shows_the_other_order_too() {
+    use crate::frame::{View, picture_row};
+    // A stream that is really UYVY (Cb Y0 Cr Y1), taken as YUY2: luma rises across, chroma stays grey.
+    let (width, height) = (8, 4);
+    let luma = |x: usize, y: usize| (32 + x * 16 + (y / 2) * 8) as u8;
+    let mut raw = Vec::new();
+    for y in 0..height {
+        for x in (0..width).step_by(2) {
+            raw.extend_from_slice(&[128, luma(x, y), 128, luma(x + 1, y)]);
+        }
+    }
+    let mut assembler = Assembler::new(width, height, Order::Yuyv);
+    let mut frame = vec![0u8; assembler.frame_bytes()];
+    assert_eq!(assembler.feed(&raw, Some(&mut frame)), Some(raw.len()));
+    let mut row = vec![0u32; width * 2];
+    for y in 0..height * 2 {
+        picture_row(&frame, width, height, View::OtherOrder, width * 2, height * 2, y, false, &mut row);
+        for x in 0..width * 2 {
+            let grey = luma(x / 2, y / 2) as u32;
+            assert_eq!(row[x], grey << 16 | grey << 8 | grey, "other order at {x},{y}");
+        }
+    }
+    // In colour, the frame as made: its luma is the stream's 128s, and its chroma what were luma bytes.
+    picture_row(&frame, width, height, View::Colour, width, height, 0, false, &mut row);
+    let [r, g, b] = crate::frame::rgb(128, luma(0, 0), luma(1, 0));
+    assert_eq!(row[0], (r as u32) << 16 | (g as u32) << 8 | b as u32);
+    picture_row(&frame, width, height, View::Colour, width, height, 0, true, &mut row);
+    assert_eq!(row[0], (b as u32) << 16 | (g as u32) << 8 | r as u32, "red low for an `rgb` display");
+}

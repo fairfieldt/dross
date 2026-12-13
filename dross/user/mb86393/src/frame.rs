@@ -241,3 +241,41 @@ pub fn sketch(frame: &[u8], width: usize, height: usize, columns: usize, rows: u
     }
     out
 }
+
+/// One NV12 pixel in RGB: ITU-R BT.601 with luma from 16 to 235, as a camera's 4:2:2 stream is.
+pub fn rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
+    let (c, d, e) = (298 * (y as i32 - 16), cb as i32 - 128, cr as i32 - 128);
+    let clamp = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u8;
+    [clamp(c + 409 * e), clamp(c - 100 * d - 208 * e), clamp(c + 516 * d)]
+}
+
+/// What a kit shows of a frame on the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    /// The frame as the driver made it, in colour: what the Camera app shows.
+    Colour,
+    /// The chroma plane in grey, at the frame's size: the luma, had the stream's bytes been taken the other way
+    /// round (each chroma byte is an other-order luma byte, the mean of two rows).
+    OtherOrder,
+}
+
+/// Row `y` of a `columns` x `rows` picture of an NV12 frame, nearest pixel, as 32-bit pixels with red in bits 16-23
+/// (a PC's display, `bgr`) or in bits 0-7 (`red_low`).
+pub fn picture_row(frame: &[u8], width: usize, height: usize, view: View, columns: usize, rows: usize, y: usize,
+                   red_low: bool, out: &mut [u32]) {
+    let (luma, chroma) = frame.split_at(width * height);
+    let sy = (y * height / rows).min(height - 1);
+    for (x, pixel) in out[..columns].iter_mut().enumerate() {
+        let sx = (x * width / columns).min(width - 1);
+        let pair = (sy / 2) * width + (sx & !1);
+        let [r, g, b] = match view {
+            View::Colour => rgb(luma[sy * width + sx], chroma[pair], chroma[pair + 1]),
+            View::OtherOrder => {
+                let grey = chroma[(sy / 2) * width + sx];
+                [grey; 3]
+            }
+        };
+        let (high, low) = if red_low { (b, r) } else { (r, b) };
+        *pixel = (high as u32) << 16 | (g as u32) << 8 | low as u32;
+    }
+}
