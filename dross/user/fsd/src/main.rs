@@ -2564,7 +2564,19 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
                     && !busy() && unsafe { lwext4::oscar_error() == 0
                         && !(*disk).failed && !(*disk).stale && !(*disk).lost && (*disk).window_generation.is_some() };
                 match r.op {
-                    Op::Check | Op::Park if !ready => Refused,
+                    Op::Check | Op::Park if !ready => {
+                        // Identify which part of the barrier refused, without
+                        // flushing, faulting pages in, or changing state on CHECK.
+                        let writes = mapped.iter().filter(|m| m.writes).count();
+                        let pending = mapped.iter().filter(|m| !m.waiting.is_empty()).count();
+                        let (error, failed, stale, lost, known) = unsafe {
+                            (lwext4::oscar_error(), (*disk).failed, (*disk).stale,
+                                (*disk).lost, (*disk).window_generation.is_some())
+                        };
+                        println!("fsd: S3 {:?} refused: stopping={} background={} sync={} pending={pending} writable={writes} flushing={} error={error} failed={failed} stale={stale} lost={lost} generation={known}",
+                            r.op, stopping.is_some(), background.len(), parked.len(), busy());
+                        Refused
+                    }
                     Op::Check => Done,
                     op => {
                         if op == Op::Park && (sync_all(&mut mapped).is_err()
