@@ -826,4 +826,5 @@ def power_verdict(csr, t, switches):
                       f'page tables {m[4]}, kernel stacks {m[5]}', flush=True)
 
 
-main()
+if __name__ == '__main__':
+    main()
