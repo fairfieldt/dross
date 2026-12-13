@@ -7,7 +7,7 @@
 //!   Buttons & Hardware (Fossil Gen 6 case visualizer), Display/Flashlight (AMOLED), and System/Power.
 
 use alloc::{format, vec::Vec};
-use hoki_hw::protocol::{ButtonId, HapticPattern, InputEvent, PmicTelemetry};
+use hoki_hw::protocol::{AudioTelemetry, ButtonId, HapticPattern, InputEvent, PmicTelemetry};
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight};
 
 use crate::{
@@ -42,10 +42,11 @@ pub enum Screen {
     Touch,
     Hardware,
     DisplayTest,
+    Mic,
     System,
 }
 
-/// App entries in the watchOS 10+ vertical honeycomb launcher (3-4-3 hexagonal layout).
+/// App entries in the watchOS 10+ circular honeycomb launcher (1 center + 8 outer ring).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WatchAppId {
     WatchFace,
@@ -55,14 +56,16 @@ pub enum WatchAppId {
     Touch,
     Hardware,
     DisplayTest,
+    Mic,
     System,
 }
 
-pub const LAUNCHER_APPS: [WatchAppId; 8] = [
+pub const LAUNCHER_APPS: [WatchAppId; 9] = [
     WatchAppId::WatchFace,
     WatchAppId::Stopwatch,
     WatchAppId::Haptics,
     WatchAppId::Battery,
+    WatchAppId::Mic,
     WatchAppId::Touch,
     WatchAppId::Hardware,
     WatchAppId::DisplayTest,
@@ -79,6 +82,7 @@ impl WatchAppId {
             Self::Touch => "Touch",
             Self::Hardware => "Buttons",
             Self::DisplayTest => "Display",
+            Self::Mic => "Mic",
             Self::System => "System",
         }
     }
@@ -92,6 +96,7 @@ impl WatchAppId {
             Self::Touch => ACCENT_CYAN,
             Self::Hardware => ACCENT_BLUE,
             Self::DisplayTest => ACCENT_YELLOW,
+            Self::Mic => ACCENT_RED,
             Self::System => rgb(88, 96, 112),
         }
     }
@@ -105,6 +110,7 @@ impl WatchAppId {
             Self::Touch => Screen::Touch,
             Self::Hardware => Screen::Hardware,
             Self::DisplayTest => Screen::DisplayTest,
+            Self::Mic => Screen::Mic,
             Self::System => Screen::System,
         }
     }
@@ -115,6 +121,9 @@ impl WatchAppId {
 pub enum WatchAction {
     PlayHaptic { pattern: HapticPattern, strength_pct: u8 },
     Reboot { bootloader: bool },
+    SetAudioCapture { active: bool },
+    SetAudioListen { armed: bool },
+    ResetAudioWake,
 }
 
 /// Computed circle position and radius for one honeycomb icon on screen.
@@ -127,29 +136,29 @@ pub struct HoneycombItem {
     pub radius: f32,
 }
 
-/// Compute watchOS 10+ vertical staggered hexagonal layout (3-2-3 hex packing) with smooth
-/// circular-bezel perspective scaling so every visible icon fits cleanly inside the 416px dial.
+/// Compute watchOS-style circular honeycomb layout (1 center + 8 ring at 45° intervals) with
+/// smooth circular-bezel perspective scaling so all 9 icons fit cleanly inside the 416px dial.
 pub fn honeycomb_layout(scroll_y: f32) -> Vec<HoneycombItem> {
-    // True alternating hexagonal rows: row 0 = 3 icons, row 1 = 2 icons (centered & offset by half pitch),
-    // row 2 = 3 icons. Staggered pitch dx = 92, dy = 80 keeps all 8 icons balanced inside the circular bezel.
-    const SLOTS: [(f32, f32); 8] = [
-        (-92.0, -78.0),
-        (0.0, -78.0),
-        (92.0, -78.0),
-        (-46.0, 0.0),
-        (46.0, 0.0),
-        (-92.0, 78.0),
-        (0.0, 78.0),
-        (92.0, 78.0),
+    // 1 center icon (Mic) + 8 surrounding icons on a 96px ring (sin/cos 45° = 0.7071 -> 68px).
+    const SLOTS: [(f32, f32); 9] = [
+        (0.0, -96.0),     // WatchFace (12 o'clock)
+        (68.0, -68.0),    // Stopwatch (1:30)
+        (96.0, 0.0),      // Haptics (3 o'clock)
+        (68.0, 68.0),     // Battery (4:30)
+        (0.0, 0.0),       // Mic (center hero)
+        (-68.0, 68.0),    // Touch (7:30)
+        (-96.0, 0.0),     // Hardware (9 o'clock)
+        (-68.0, -68.0),   // DisplayTest (10:30)
+        (0.0, 96.0),      // System (6 o'clock)
     ];
     let mut items = Vec::with_capacity(LAUNCHER_APPS.len());
     for (idx, (&app, &(ox, oy))) in LAUNCHER_APPS.iter().zip(SLOTS.iter()).enumerate() {
         let raw_x = WATCH_CENTER + ox;
-        let raw_y = WATCH_CENTER - 10.0 + oy - scroll_y;
+        let raw_y = WATCH_CENTER - 6.0 + oy - scroll_y;
         let dx = raw_x - WATCH_CENTER;
         let dy = raw_y - WATCH_CENTER;
         let dist = sqrt_f32(dx * dx + dy * dy);
-        // Smooth circular-edge perspective scaling: full 39px radius near center, gently smaller near rim.
+        // Smooth circular-edge perspective scaling: 36px at center, gently smaller near rim.
         let norm = (dist / 185.0).clamp(0.0, 1.0);
         let scale = 1.0 - 0.24 * norm * norm;
         let pull = 1.0 - 0.07 * norm * norm;
@@ -158,7 +167,7 @@ pub fn honeycomb_layout(scroll_y: f32) -> Vec<HoneycombItem> {
             index: idx,
             cx: WATCH_CENTER + dx * pull,
             cy: WATCH_CENTER + dy * pull,
-            radius: 38.0 * scale,
+            radius: 35.0 * scale,
         });
     }
     items
@@ -176,6 +185,7 @@ pub struct TouchContact {
 pub struct WatchState {
     pub screen: Screen,
     pub telemetry: PmicTelemetry,
+    pub audio: AudioTelemetry,
     pub uptime_ms: u64,
     pub gpio_hw: bool,
     pub touch_hw: bool,
@@ -233,13 +243,19 @@ impl WatchState {
                 haptics_count: 0,
                 last_status: 0,
             },
+            audio: AudioTelemetry {
+                capture_on: true,
+                listen_armed: true,
+                dbfs_neg: 96,
+                ..AudioTelemetry::default()
+            },
             uptime_ms: 0,
             gpio_hw: false,
             touch_hw: false,
             touch_bus: 0,
             buttons_down: [false; 4],
             button_press_count: [0; 4],
-            launcher_focus: 2, // Haptics right in center-left initially
+            launcher_focus: 4, // Mic right in center initially
             launcher_scroll: 0.0,
             drag_start_y: None,
             drag_moved: false,
@@ -257,6 +273,10 @@ impl WatchState {
 
     pub fn update_telemetry(&mut self, t: PmicTelemetry) {
         self.telemetry = t;
+    }
+
+    pub fn update_audio(&mut self, a: AudioTelemetry) {
+        self.audio = a;
     }
 
     pub fn tick_ms(&mut self, dt_ms: u64) {
@@ -403,6 +423,16 @@ impl WatchState {
                 self.display_mode = (self.display_mode + 1) % 5;
                 None
             }
+            (Screen::Mic, ButtonId::Top) => {
+                let next = !self.audio.capture_on;
+                self.audio.capture_on = next;
+                Some(WatchAction::SetAudioCapture { active: next })
+            }
+            (Screen::Mic, ButtonId::Bottom) => {
+                let next = !self.audio.listen_armed;
+                self.audio.listen_armed = next;
+                Some(WatchAction::SetAudioListen { armed: next })
+            }
             (Screen::System, ButtonId::Top) => {
                 self.system_focus = (self.system_focus + 2) % 3;
                 None
@@ -480,6 +510,11 @@ impl WatchState {
                     self.screen = Screen::Battery;
                     return Some(WatchAction::PlayHaptic { pattern: HapticPattern::Tick, strength_pct: 60 });
                 }
+                // Right hardware/ADSP complication opens Mic & Listen app
+                if x > 250 && (160..=265).contains(&y) {
+                    self.screen = Screen::Mic;
+                    return Some(WatchAction::PlayHaptic { pattern: HapticPattern::Tick, strength_pct: 60 });
+                }
                 None
             }
             Screen::Stopwatch => {
@@ -515,6 +550,24 @@ impl WatchState {
                     None
                 }
             }
+            Screen::Mic => {
+                if (260..=324).contains(&y) {
+                    if x < 208 {
+                        let next = !self.audio.capture_on;
+                        self.audio.capture_on = next;
+                        Some(WatchAction::SetAudioCapture { active: next })
+                    } else {
+                        let next = !self.audio.listen_armed;
+                        self.audio.listen_armed = next;
+                        Some(WatchAction::SetAudioListen { armed: next })
+                    }
+                } else if (216..=254).contains(&y) && x > 240 {
+                    self.audio.wake_count = 0;
+                    Some(WatchAction::ResetAudioWake)
+                } else {
+                    None
+                }
+            }
             Screen::System => {
                 if (168..=226).contains(&y) {
                     self.system_focus = 0;
@@ -544,6 +597,7 @@ impl WatchState {
             Screen::Touch => self.render_touch(surface),
             Screen::Hardware => self.render_hardware(surface),
             Screen::DisplayTest => self.render_display_test(surface),
+            Screen::Mic => self.render_mic(surface),
             Screen::System => self.render_system(surface),
         }
         surface.apply_round_bezel();
@@ -591,21 +645,41 @@ impl WatchState {
         let soc = format!("{}%", self.telemetry.soc_pct);
         s.text_centered(bx as i32, (by as i32) - 8, &soc, RasterHeight::Size16, FontWeight::Bold, TEXT_WHITE);
 
-        // Right circular hardware status complication
+        // Right circular hardware & ADSP mic status complication (tap -> Mic & Listen)
         let hx = 300.0;
         let hy = 208.0;
         s.fill_circle(hx, hy, 38.0, CARD_DARK, 255);
-        let dot_col = if self.telemetry.hw_present { ACCENT_GREEN } else { ACCENT_CYAN };
-        s.fill_circle(hx, hy - 14.0, 5.5, dot_col, 255);
+        let dot_col = if self.audio.voice_active {
+            ACCENT_ORANGE
+        } else if self.audio.mic_live || self.telemetry.hw_present {
+            ACCENT_GREEN
+        } else {
+            ACCENT_CYAN
+        };
+        s.fill_circle(hx, hy - 15.0, 5.5, dot_col, 255);
         s.text_centered(
             hx as i32,
-            (hy as i32) - 2,
+            (hy as i32) - 3,
             if self.telemetry.hw_present { "HOKI" } else { "QEMU" },
             RasterHeight::Size16,
             FontWeight::Bold,
             TEXT_WHITE,
         );
-        s.text_centered(hx as i32, (hy as i32) + 15, "OSCAR", RasterHeight::Size16, FontWeight::Regular, TEXT_MUTED);
+        let sub_tag = if self.audio.mic_live {
+            "MIC"
+        } else if self.audio.adsp_online {
+            "ADSP"
+        } else {
+            "OSCAR"
+        };
+        s.text_centered(
+            hx as i32,
+            (hy as i32) + 14,
+            sub_tag,
+            RasterHeight::Size16,
+            FontWeight::Regular,
+            if self.audio.mic_live { ACCENT_GREEN } else { TEXT_MUTED },
+        );
 
         // Bottom tactile APPS launcher pill
         s.fill_rounded_rect(144, 304, 128, 40, 20.0, CARD_DARK, 255);
@@ -840,12 +914,96 @@ impl WatchState {
         let info = format!("GICv2  416px  UP {}s", self.uptime_ms / 1000);
         s.text_centered(208, 306, &info, RasterHeight::Size16, FontWeight::Regular, TEXT_MUTED);
         let hw = format!(
-            "PMIC:{} GPIO:{} TP:{}",
+            "PMIC:{} TP:{} MIC:{}",
             if self.telemetry.hw_present { "OK" } else { "SIM" },
-            if self.gpio_hw { "OK" } else { "SIM" },
-            if self.touch_hw { "OK" } else { "SIM" }
+            if self.touch_hw { "OK" } else { "SIM" },
+            if self.audio.mic_live { "OK" } else if self.audio.adsp_online { "DSP" } else { "SIM" }
         );
         s.text_centered(208, 334, &hw, RasterHeight::Size16, FontWeight::Bold, ACCENT_CYAN);
+    }
+
+    fn render_mic(&self, s: &mut Surface) {
+        self.render_header(s, "MIC", ACCENT_RED);
+        let a = self.audio;
+
+        // Top hardware status badge: ADSP + DMIC0 + Q6LSM/VAD
+        let hw_label = if a.mic_live {
+            if a.lsm_ready {
+                "ADSP:OK  DMIC0  LSM:OK"
+            } else {
+                "ADSP:OK  DMIC0  16kHz"
+            }
+        } else if a.adsp_online {
+            "ADSP:OK  MIC STARTING"
+        } else {
+            "QEMU SIM MIC  16kHz"
+        };
+        s.text_centered(
+            208,
+            84,
+            hw_label,
+            RasterHeight::Size16,
+            FontWeight::Bold,
+            if a.mic_live { ACCENT_GREEN } else { TEXT_MUTED },
+        );
+
+        // Live 16-bar animated audio waveform / spectrum meter
+        let meter_x0 = 64;
+        let meter_w = 288;
+        let base_y = 204;
+        let max_h = 84;
+        s.fill_rounded_rect(meter_x0 - 8, 114, meter_w + 16, 98, 16.0, CARD_DARK, 255);
+        for i in 0..16 {
+            let level = (a.bars[i] as i32).clamp(0, 100);
+            let bh = ((level * max_h) / 100).max(4);
+            let bx = meter_x0 + i as i32 * 18;
+            let col = if level >= 72 {
+                ACCENT_RED
+            } else if level >= 42 {
+                ACCENT_YELLOW
+            } else {
+                ACCENT_GREEN
+            };
+            s.fill_rounded_rect(bx, base_y - bh, 12, bh, 5.0, col, 255);
+        }
+
+        // Numeric dBFS + peak + voice wake counter row
+        let db = format!("-{}dB", a.dbfs_neg);
+        s.text_centered(102, 226, &db, RasterHeight::Size16, FontWeight::Bold, ACCENT_CYAN);
+        if a.voice_active {
+            s.fill_rounded_rect(158, 220, 100, 26, 13.0, ACCENT_GREEN, 255);
+            s.text_centered(208, 225, "VOICE!", RasterHeight::Size16, FontWeight::Bold, BG_BLACK);
+        } else {
+            let pk = format!("PK:{}", a.peak_level);
+            s.text_centered(208, 226, &pk, RasterHeight::Size16, FontWeight::Regular, TEXT_MUTED);
+        }
+        let wk = format!("WK:{}", a.wake_count);
+        s.text_centered(314, 226, &wk, RasterHeight::Size16, FontWeight::Bold, ACCENT_ORANGE);
+
+        // Two tactile control pills: MIC capture toggle + LOW-POWER LISTEN toggle
+        let cap_col = if a.capture_on { ACCENT_RED } else { CARD_HI };
+        s.fill_rounded_rect(72, 264, 128, 52, 24.0, cap_col, 255);
+        s.text_centered(
+            136,
+            282,
+            if a.capture_on { "MIC ON" } else { "MIC OFF" },
+            RasterHeight::Size16,
+            FontWeight::Bold,
+            TEXT_WHITE,
+        );
+
+        let lst_col = if a.listen_armed { ACCENT_GREEN } else { CARD_HI };
+        s.fill_rounded_rect(216, 264, 128, 52, 24.0, lst_col, 255);
+        s.text_centered(
+            280,
+            282,
+            if a.listen_armed { "LISTEN" } else { "MUTED" },
+            RasterHeight::Size16,
+            FontWeight::Bold,
+            if a.listen_armed { BG_BLACK } else { TEXT_WHITE },
+        );
+
+        s.text_centered(208, 334, "TOP:MIC  BOT:LISTEN", RasterHeight::Size16, FontWeight::Regular, TEXT_DIM);
     }
 
     fn render_display_test(&self, s: &mut Surface) {
@@ -977,6 +1135,21 @@ fn draw_app_icon(s: &mut Surface, app: WatchAppId, cx: f32, cy: f32, r: f32) {
                 s.draw_capsule(x0, y0, x1, y1, 2.0, BG_BLACK, 255);
             }
         }
+        WatchAppId::Mic => {
+            // Capsule microphone glyph + stand arc
+            s.fill_rounded_rect(
+                (cx - r * 0.30) as i32,
+                (cy - r * 0.78) as i32,
+                (r * 0.60) as i32,
+                (r * 0.96) as i32,
+                r * 0.30,
+                TEXT_WHITE,
+                255,
+            );
+            s.stroke_arc(cx, cy - r * 0.08, r * 0.56, 2.4, 90.0, 180.0, TEXT_WHITE);
+            s.draw_capsule(cx, cy + r * 0.48, cx, cy + r * 0.84, 2.2, TEXT_WHITE, 255);
+            s.draw_capsule(cx - r * 0.36, cy + r * 0.84, cx + r * 0.36, cy + r * 0.84, 2.2, TEXT_WHITE, 255);
+        }
         WatchAppId::System => {
             // Power glyph
             s.stroke_arc(cx, cy, r * 0.72, 3.0, 35.0, 290.0, TEXT_WHITE);
@@ -1028,6 +1201,14 @@ mod tests {
         st.screen = Screen::System;
         let act = st.handle_input(InputEvent::TouchDown { slot: 0, x: 208, y: 195, pressure: 40 });
         assert_eq!(act, Some(WatchAction::Reboot { bootloader: true }));
+
+        // Mic & Listen screen toggles capture and low-power listen
+        st.screen = Screen::Mic;
+        let act = st.handle_input(InputEvent::Button { id: ButtonId::Top, pressed: true });
+        assert_eq!(act, Some(WatchAction::SetAudioCapture { active: false }));
+        let _ = st.handle_input(InputEvent::Button { id: ButtonId::Top, pressed: false });
+        let act = st.handle_input(InputEvent::Button { id: ButtonId::Bottom, pressed: true });
+        assert_eq!(act, Some(WatchAction::SetAudioListen { armed: false }));
     }
 
     #[test]
@@ -1043,6 +1224,7 @@ mod tests {
             Screen::Touch,
             Screen::Hardware,
             Screen::DisplayTest,
+            Screen::Mic,
             Screen::System,
         ] {
             st.screen = screen;

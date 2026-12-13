@@ -17,10 +17,13 @@ use dross_rt::{
     service::Service,
     sys,
 };
-use hoki_hw::protocol::{INPUT_EVENT_BYTES, InputEvent, PMIC_REPLY_BYTES, PmicRequest, PmicTelemetry};
+use hoki_hw::protocol::{
+    AUDIO_REPLY_BYTES, AudioRequest, AudioTelemetry, INPUT_EVENT_BYTES, InputEvent,
+    PMIC_REPLY_BYTES, PmicRequest, PmicTelemetry,
+};
 use oscar_watch::{
     gfx::{Surface, WATCH_SIZE},
-    ui::{WatchAction, WatchState},
+    ui::{Screen, WatchAction, WatchState},
 };
 
 dross_rt::main!(main);
@@ -29,6 +32,8 @@ const STOP_BIT: u64 = 1;
 const INPUT_BIT: u64 = 2;
 const FRAME_NS: u64 = 33_333_333; // 30 Hz smooth animation / low power
 const TELEMETRY_NS: u64 = 500_000_000; // Refresh PM660 RTC + Fuel Gauge every 500 ms
+const AUDIO_FAST_NS: u64 = 100_000_000; // 10 Hz live waveform on Mic screen
+const AUDIO_IDLE_NS: u64 = 500_000_000; // 2 Hz background status on other screens
 
 struct Framebuffer {
     base: *mut u32,
@@ -87,6 +92,16 @@ fn send_pmic(pmic_ch: Option<Handle>, req: PmicRequest) -> Option<PmicTelemetry>
     PmicTelemetry::decode(&buf[..n])
 }
 
+fn send_audio(audio_ch: Option<Handle>, req: AudioRequest) -> Option<AudioTelemetry> {
+    let ch = audio_ch?;
+    if sys::channel_write(ch, &req.encode(), &[]).is_err() {
+        return None;
+    }
+    let mut buf = [0u8; AUDIO_REPLY_BYTES];
+    let (n, _) = sys::channel_read(ch, &mut buf, &mut [], sys::after_ms(120)).ok()?;
+    AudioTelemetry::decode(&buf[..n])
+}
+
 fn main(handle: Handle) -> i32 {
     let boot = match Bootstrap::read(handle) {
         Ok(b) => b,
@@ -102,15 +117,17 @@ fn main(handle: Handle) -> i32 {
     };
     let pmic_ch = boot.handle("pmic");
     let input_ch = boot.handle("input");
+    let audio_ch = boot.handle("audio");
 
     println!(
-        "oscar-watch: run {} display {}x{} stride {} (pmic={}, input={})",
+        "oscar-watch: run {} display {}x{} stride {} (pmic={}, input={}, audio={})",
         service.start(),
         fb.width,
         fb.height,
         fb.stride,
         pmic_ch.is_some(),
-        input_ch.is_some()
+        input_ch.is_some(),
+        audio_ch.is_some()
     );
 
     let Ok(wake) = sys::notify_create() else {
@@ -136,6 +153,7 @@ fn main(handle: Handle) -> i32 {
 
     let mut last_ns = sys::clock();
     let mut next_telemetry_ns = last_ns.saturating_add(TELEMETRY_NS);
+    let mut next_audio_ns = last_ns.saturating_add(AUDIO_IDLE_NS);
     let mut ev_buf = [0u8; 64];
 
     loop {
@@ -160,6 +178,21 @@ fn main(handle: Handle) -> i32 {
                         WatchAction::Reboot { bootloader } => {
                             let _ = send_pmic(pmic_ch, PmicRequest::Reboot { bootloader });
                         }
+                        WatchAction::SetAudioCapture { active } => {
+                            if let Some(a) = send_audio(audio_ch, AudioRequest::SetCapture { active }) {
+                                state.update_audio(a);
+                            }
+                        }
+                        WatchAction::SetAudioListen { armed } => {
+                            if let Some(a) = send_audio(audio_ch, AudioRequest::SetListen { armed }) {
+                                state.update_audio(a);
+                            }
+                        }
+                        WatchAction::ResetAudioWake => {
+                            if let Some(a) = send_audio(audio_ch, AudioRequest::ResetWakeCount) {
+                                state.update_audio(a);
+                            }
+                        }
                     }
                 }
             }
@@ -176,6 +209,13 @@ fn main(handle: Handle) -> i32 {
             next_telemetry_ns = now.saturating_add(TELEMETRY_NS);
             if let Some(t) = send_pmic(pmic_ch, PmicRequest::GetTelemetry) {
                 state.update_telemetry(t);
+            }
+        }
+        if now >= next_audio_ns {
+            let period = if state.screen == Screen::Mic { AUDIO_FAST_NS } else { AUDIO_IDLE_NS };
+            next_audio_ns = now.saturating_add(period);
+            if let Some(a) = send_audio(audio_ch, AudioRequest::GetStatus) {
+                state.update_audio(a);
             }
         }
 

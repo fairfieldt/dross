@@ -3,7 +3,7 @@
 
 use std::{fs::File, io::BufWriter, path::PathBuf};
 
-use hoki_hw::protocol::{ButtonId, HapticPattern, InputEvent, PmicTelemetry};
+use hoki_hw::protocol::{AudioTelemetry, ButtonId, HapticPattern, InputEvent, PmicTelemetry};
 use oscar_watch::{
     gfx::{Surface, WATCH_SIZE},
     ui::{Screen, WatchState},
@@ -46,7 +46,22 @@ fn main() {
     });
     st.gpio_hw = true;
     st.touch_hw = true;
-    st.touch_bus = 2;
+    st.touch_bus = 4;
+    st.update_audio(AudioTelemetry {
+        adsp_online: true,
+        lsm_ready: false,
+        mic_live: true,
+        capture_on: true,
+        listen_armed: true,
+        voice_active: true,
+        stage: 5,
+        dbfs_neg: 24,
+        rms_level: 1850,
+        peak_level: 4120,
+        wake_count: 2,
+        frame_count: 140,
+        bars: [12, 18, 26, 48, 65, 82, 74, 52, 34, 28, 44, 70, 88, 64, 38, 22],
+    });
     st.sw_elapsed_ms = 74_300;
     st.sw_running = true;
     st.haptic_last = HapticPattern::Heartbeat;
@@ -75,7 +90,8 @@ fn main() {
         ("06-touch.png", Screen::Touch),
         ("07-hardware.png", Screen::Hardware),
         ("08-display-bezel.png", Screen::DisplayTest),
-        ("09-system.png", Screen::System),
+        ("09-mic-listen.png", Screen::Mic),
+        ("10-system.png", Screen::System),
     ];
 
     for (name, screen) in cases {

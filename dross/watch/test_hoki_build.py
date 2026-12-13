@@ -27,6 +27,10 @@ class HokiBuildTests(unittest.TestCase):
                 b'simple-framebuffer',
                 b'x8r8g8b8',
                 b'usb_dma_region',
+                b'smem_region',
+                b'tz_region',
+                b'adsp_fw_region',
+                b'audio_dma_region',
             ):
                 self.assertIn(marker, blob)
 
@@ -51,18 +55,24 @@ class HokiBuildTests(unittest.TestCase):
         self.assertIn('service hoki-pmicd', hw)
         self.assertIn('service hoki-inputd', hw)
         self.assertIn('service hoki-usbd', hw)
+        self.assertIn('service hoki-audiod', hw)
         self.assertIn('service oscar-watch', hw)
+        self.assertIn('@audio=audio', hw)
         self.assertIn('@resource/hoki-spmi-core=resource/hoki-spmi-core', hw)
         self.assertIn('@resource/hoki-gpio35=resource/hoki-gpio35', hw)
         self.assertIn('@resource/hoki-usb-core=resource/hoki-usb-core', hw)
         self.assertIn('@resource/hoki-usb-dma=resource/hoki-usb-dma', hw)
+        self.assertIn('@resource/hoki-adsp-pas=resource/hoki-adsp-pas', hw)
+        self.assertIn('@resource/hoki-lpass-mux=resource/hoki-lpass-mux', hw)
 
         vm = build_hoki.init_conf(qemu=True)
         self.assertIn('native virtiod', vm)
         self.assertIn('service hoki-usbd', vm)
+        self.assertIn('service hoki-audiod', vm)
         self.assertIn('service oscar-watch', vm)
         self.assertNotIn('hoki-spmi-core', vm)
         self.assertNotIn('hoki-usb-dma', vm)
+        self.assertNotIn('hoki-adsp-pas', vm)
 
     def test_ppm_stats(self):
         with tempfile.TemporaryDirectory() as td:

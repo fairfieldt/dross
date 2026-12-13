@@ -60,6 +60,20 @@ HOKI_USB_GRANTS = (
     '@resource/hoki-usb-dma=resource/hoki-usb-dma %hoki-usb-dma-base=$hoki-usb-dma-base %hoki-usb-dma-size=$hoki-usb-dma-size'
 )
 
+HOKI_AUDIO_GRANTS = (
+    '@resource/hoki-adsp-pas=resource/hoki-adsp-pas '
+    '@resource/hoki-sdhc1=resource/hoki-sdhc1 %hoki-sdhc1-base=$hoki-sdhc1-base %hoki-sdhc1-size=$hoki-sdhc1-size '
+    '@resource/hoki-sdcc1-clk=resource/hoki-sdcc1-clk %hoki-sdcc1-clk-base=$hoki-sdcc1-clk-base %hoki-sdcc1-clk-size=$hoki-sdcc1-clk-size '
+    '@resource/hoki-apcs-ipc=resource/hoki-apcs-ipc %hoki-apcs-ipc-base=$hoki-apcs-ipc-base %hoki-apcs-ipc-size=$hoki-apcs-ipc-size '
+    '@resource/hoki-lpass-mux=resource/hoki-lpass-mux %hoki-lpass-mux-base=$hoki-lpass-mux-base %hoki-lpass-mux-size=$hoki-lpass-mux-size '
+    '@resource/hoki-dig-codec=resource/hoki-dig-codec %hoki-dig-codec-base=$hoki-dig-codec-base %hoki-dig-codec-size=$hoki-dig-codec-size '
+    '@resource/hoki-gpio89=resource/hoki-gpio89 %hoki-gpio89-base=$hoki-gpio89-base %hoki-gpio89-size=$hoki-gpio89-size '
+    '@resource/hoki-gpio90=resource/hoki-gpio90 %hoki-gpio90-base=$hoki-gpio90-base %hoki-gpio90-size=$hoki-gpio90-size '
+    '@resource/hoki-smem=resource/hoki-smem %hoki-smem-base=$hoki-smem-base %hoki-smem-size=$hoki-smem-size '
+    '@resource/hoki-adsp-fw=resource/hoki-adsp-fw %hoki-adsp-fw-base=$hoki-adsp-fw-base %hoki-adsp-fw-size=$hoki-adsp-fw-size '
+    '@resource/hoki-audio-dma=resource/hoki-audio-dma %hoki-audio-dma-base=$hoki-audio-dma-base %hoki-audio-dma-size=$hoki-audio-dma-size'
+)
+
 
 def init_conf(qemu: bool) -> str:
     if qemu:
@@ -67,6 +81,7 @@ def init_conf(qemu: bool) -> str:
             'channel pmic\n'
             'channel pmic_input\n'
             'channel input\n'
+            'channel audio\n'
             'channel disp_ready\n'
             'native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq '
             '@resource/dma-physical=resource/dma @disp_ready=display '
@@ -75,7 +90,8 @@ def init_conf(qemu: bool) -> str:
             'service hoki-pmicd @pmic=pmic @pmic_input=pmic-input @resource/system=resource/system\n'
             'service hoki-inputd @input=input @pmic_input=pmic-input\n'
             'service hoki-usbd @resource/system=resource/system\n'
-            'service oscar-watch @display=display @pmic=pmic @input=input '
+            'service hoki-audiod @audio=audio\n'
+            'service oscar-watch @display=display @pmic=pmic @input=input @audio=audio '
             '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'
             'sleep 315360000000\n'
         )
@@ -83,10 +99,12 @@ def init_conf(qemu: bool) -> str:
         'channel pmic\n'
         'channel pmic_input\n'
         'channel input\n'
+        'channel audio\n'
         f'service hoki-pmicd @pmic=pmic @pmic_input=pmic-input @resource/system=resource/system %boot-epoch=$boot-epoch {HOKI_PMIC_GRANTS}\n'
         f'service hoki-inputd @input=input @pmic_input=pmic-input {HOKI_INPUT_GRANTS}\n'
         f'service hoki-usbd {HOKI_USB_GRANTS}\n'
-        'service oscar-watch @display=display @pmic=pmic @input=input '
+        f'service hoki-audiod @audio=audio {HOKI_AUDIO_GRANTS}\n'
+        'service oscar-watch @display=display @pmic=pmic @input=input @audio=audio '
         '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'
         'sleep 315360000000\n'
     )
@@ -149,9 +167,9 @@ def main():
     stage = ROOT / 'target/hoki-stage'
     stage.mkdir(parents=True, exist_ok=True)
 
-    # 1. Build userspace binaries (init, hoki-pmicd, hoki-inputd, hoki-usbd, oscar-watch, optional virtiod)
+    # 1. Build userspace binaries (init, hoki-pmicd, hoki-inputd, hoki-usbd, hoki-audiod, oscar-watch, optional virtiod)
     user_bins = ['-p', 'init', '-p', 'hoki-hw', '--features', 'hoki-hw/native',
-                 '--bin', 'init', '--bin', 'hoki-pmicd', '--bin', 'hoki-inputd', '--bin', 'hoki-usbd']
+                 '--bin', 'init', '--bin', 'hoki-pmicd', '--bin', 'hoki-inputd', '--bin', 'hoki-usbd', '--bin', 'hoki-audiod']
     if args.qemu:
         user_bins += ['-p', 'virtiod', '--features', 'virtiod/native', '--bin', 'virtiod']
     run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none',
@@ -173,6 +191,7 @@ def main():
     pmicd_elf = module(user_rel / 'hoki-pmicd', 'hoki-pmicd')
     inputd_elf = module(user_rel / 'hoki-inputd', 'hoki-inputd')
     usbd_elf = module(user_rel / 'hoki-usbd', 'hoki-usbd')
+    audiod_elf = module(user_rel / 'hoki-audiod', 'hoki-audiod')
     watch_elf = module(desktop_rel / 'oscar-watch', 'oscar-watch')
 
     modules = [
@@ -181,6 +200,7 @@ def main():
         f'hoki-pmicd={pmicd_elf}',
         f'hoki-inputd={inputd_elf}',
         f'hoki-usbd={usbd_elf}',
+        f'hoki-audiod={audiod_elf}',
         f'oscar-watch={watch_elf}',
     ]
     if args.qemu:

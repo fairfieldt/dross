@@ -8,7 +8,7 @@ pub(crate) mod pmgr_survey;
 #[cfg(feature = "apple-restart-qualification")]
 mod restart_qualification;
 mod qcom;
-mod qcom_hoki;
+pub(crate) mod qcom_hoki;
 pub(crate) mod qcom_power;
 mod qcom_mss_io;
 mod qcom_mss_power;

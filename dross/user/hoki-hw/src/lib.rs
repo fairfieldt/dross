@@ -11,10 +11,13 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod adsp_audio;
 pub mod buttons;
 pub mod ci13xxx;
 pub mod pm660;
 pub mod protocol;
 pub mod qup_i2c;
 pub mod raydium;
+pub mod sdhci_emmc;
+pub mod smd;
 pub mod spmi_v2;

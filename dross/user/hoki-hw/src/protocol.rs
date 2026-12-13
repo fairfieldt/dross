@@ -3,10 +3,13 @@
 
 pub const PMIC_MAGIC: u32 = 0x4850_4D31; // "HPM1"
 pub const INPUT_MAGIC: u32 = 0x4849_4E31; // "HIN1"
+pub const AUDIO_MAGIC: u32 = 0x4841_5531; // "HAU1"
 
 pub const PMIC_REQ_BYTES: usize = 12;
 pub const PMIC_REPLY_BYTES: usize = 40;
 pub const INPUT_EVENT_BYTES: usize = 20;
+pub const AUDIO_REQ_BYTES: usize = 12;
+pub const AUDIO_REPLY_BYTES: usize = 56;
 
 /// Named haptic feedback patterns played on the PM660 ERM motor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,6 +273,129 @@ impl InputEvent {
             }),
             _ => None,
         }
+    }
+}
+
+/// Request from `oscar-watch` to `hoki-audiod` (ADSP DMIC0 microphone + low-power listen).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioRequest {
+    GetStatus,
+    SetCapture { active: bool },
+    SetListen { armed: bool },
+    ResetWakeCount,
+}
+
+impl AudioRequest {
+    pub fn encode(self) -> [u8; AUDIO_REQ_BYTES] {
+        let mut out = [0u8; AUDIO_REQ_BYTES];
+        out[0..4].copy_from_slice(&AUDIO_MAGIC.to_le_bytes());
+        match self {
+            Self::GetStatus => out[4] = 1,
+            Self::SetCapture { active } => {
+                out[4] = 2;
+                out[5] = u8::from(active);
+            }
+            Self::SetListen { armed } => {
+                out[4] = 3;
+                out[5] = u8::from(armed);
+            }
+            Self::ResetWakeCount => out[4] = 4,
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < AUDIO_REQ_BYTES {
+            return None;
+        }
+        if u32::from_le_bytes(bytes[0..4].try_into().ok()?) != AUDIO_MAGIC {
+            return None;
+        }
+        match bytes[4] {
+            1 => Some(Self::GetStatus),
+            2 => Some(Self::SetCapture { active: bytes[5] != 0 }),
+            3 => Some(Self::SetListen { armed: bytes[5] != 0 }),
+            4 => Some(Self::ResetWakeCount),
+            _ => None,
+        }
+    }
+}
+
+/// Live microphone & low-power listen telemetry from `hoki-audiod`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioTelemetry {
+    /// True when Hexagon ADSP booted via TZ PAS and answered Q6CORE GET_STATE.
+    pub adsp_online: bool,
+    /// True when real DMIC0 PCM frames are streaming from ADSP Q6ASM.
+    pub mic_live: bool,
+    /// True when ADSP Q6LSM (Listen Sound Model) service responded on APR.
+    pub lsm_ready: bool,
+    /// True when user enabled continuous capture / metering.
+    pub capture_on: bool,
+    /// True when low-power listen / voice-wake detector is armed.
+    pub listen_armed: bool,
+    /// True while voice energy is currently above the wake threshold.
+    pub voice_active: bool,
+    /// Current negative dBFS (0 = full scale, 96 = silence).
+    pub dbfs_neg: u8,
+    /// Current RMS (0..32767) and peak (0..32767).
+    pub rms_level: u16,
+    pub peak_level: u16,
+    /// Total PCM periods captured from ADSP (or simulated in QEMU).
+    pub frame_count: u32,
+    /// Count of low-power voice-wake triggers detected while armed.
+    pub wake_count: u32,
+    /// Diagnostic stage code (0=vm, 1=emmc_err, 2=pas_err, 3=smd_err, 4=adsp_ok, 5=mic_live).
+    pub stage: u8,
+    /// 16 recent level bars (0..100) for live waveform display.
+    pub bars: [u8; 16],
+}
+
+impl AudioTelemetry {
+    pub fn encode(self) -> [u8; AUDIO_REPLY_BYTES] {
+        let mut out = [0u8; AUDIO_REPLY_BYTES];
+        out[0..4].copy_from_slice(&AUDIO_MAGIC.to_le_bytes());
+        out[4] = u8::from(self.adsp_online)
+            | (u8::from(self.mic_live) << 1)
+            | (u8::from(self.lsm_ready) << 2)
+            | (u8::from(self.capture_on) << 3)
+            | (u8::from(self.listen_armed) << 4)
+            | (u8::from(self.voice_active) << 5);
+        out[5] = self.dbfs_neg.min(96);
+        out[6] = self.stage;
+        out[8..10].copy_from_slice(&self.rms_level.to_le_bytes());
+        out[10..12].copy_from_slice(&self.peak_level.to_le_bytes());
+        out[12..16].copy_from_slice(&self.frame_count.to_le_bytes());
+        out[16..20].copy_from_slice(&self.wake_count.to_le_bytes());
+        out[24..40].copy_from_slice(&self.bars);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < AUDIO_REPLY_BYTES {
+            return None;
+        }
+        if u32::from_le_bytes(bytes[0..4].try_into().ok()?) != AUDIO_MAGIC {
+            return None;
+        }
+        let flags = bytes[4];
+        let mut bars = [0u8; 16];
+        bars.copy_from_slice(&bytes[24..40]);
+        Some(Self {
+            adsp_online: (flags & 1) != 0,
+            mic_live: (flags & 2) != 0,
+            lsm_ready: (flags & 4) != 0,
+            capture_on: (flags & 8) != 0,
+            listen_armed: (flags & 16) != 0,
+            voice_active: (flags & 32) != 0,
+            dbfs_neg: bytes[5].min(96),
+            stage: bytes[6],
+            rms_level: u16::from_le_bytes(bytes[8..10].try_into().ok()?),
+            peak_level: u16::from_le_bytes(bytes[10..12].try_into().ok()?),
+            frame_count: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
+            wake_count: u32::from_le_bytes(bytes[16..20].try_into().ok()?),
+            bars,
+        })
     }
 }
 
