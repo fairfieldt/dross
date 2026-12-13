@@ -6,6 +6,7 @@ extern crate alloc;
 use alloc::format;
 use core::fmt::Write;
 use dross_rt::{Error, FOREVER, Handle, bootstrap::Bootstrap, deadline::Duration, port::Ports, println, seat::Seat, service::Service, sys, thread};
+use dross_rt::protocol::vaio_sleep::{Gate, Op, Status};
 use i8042d::controller::{Bus, Controller, Fault, KeyboardFound, PointerFound, Sink};
 use i8042d::pointer::Packet;
 // Its main thread reached at most 3.2 KiB of stack on the VAIO (the memory census, 2026-12-12): 32 KiB on
@@ -20,6 +21,7 @@ const POINTER_LINE: u32 = 12;
 const KEYBOARD: u64 = 1 << 0;
 const POINTER: u64 = 1 << 1;
 const STOP: u64 = 1 << 2;
+const S3: u64 = 1 << 3;
 /// How long a release waits for room on the seat's channel.
 const RELEASE_MS: u64 = 50;
 /// How long a run tries again to bind a line the last run's binding still holds while the kernel retires it.
@@ -55,20 +57,24 @@ impl Bus for Ports8042 {
     }
 }
 
-struct Input(Seat);
+struct Input {
+    seat: Seat,
+    released_ok: bool,
+}
 impl Sink for Input {
     fn keyboard(&mut self, report: &[u8; 8], last: &[u8; 8]) {
-        self.0.keyboard(report, last)
+        self.seat.keyboard(report, last)
     }
     fn pointer(&mut self, packet: Packet) {
-        self.0.mouse(packet.buttons, packet.dx, packet.dy, packet.wheel)
+        self.seat.mouse(packet.buttons, packet.dx, packet.dy, packet.wheel)
     }
     fn released(&mut self, keyboard: bool, pointer: bool) {
         if pointer {
             // The buttons' edges; the release below is the state, and is tried until the channel has room.
-            self.0.mouse(0, 0, 0, 0);
+            self.seat.mouse(0, 0, 0, 0);
         }
-        if let Err(error) = self.0.release_reset_hid(keyboard, pointer, sys::after_ms(RELEASE_MS)) {
+        if let Err(error) = self.seat.release_reset_hid(keyboard, pointer, sys::after_ms(RELEASE_MS)) {
+            self.released_ok = false;
             println!("held input not let go on the seat: {error:?}");
         }
     }
@@ -113,9 +119,17 @@ fn main(boot: Handle) -> i32 {
         let _ = sys::channel_bind(stop, wake, STOP);
     }
     // Before the controller is touched: a run that died with a key down left it repeating in the window server.
-    let mut input = Input(Seat::new(seat, "i8042d", run));
+    let mut input = Input { seat: Seat::new(seat, "i8042d", run), released_ok: true };
     input.released(true, true);
 
+    let mut gate = Gate::default();
+    let mut owner = b.handle("s3-owner");
+    if let Some(ch) = owner {
+        if let Err(error) = sys::channel_bind(ch, wake, S3) {
+            println!("cannot bind private sleep channel: {error:?}");
+            return 1;
+        }
+    }
     let ports = Ports8042 { data, command };
     let mut controller: Option<Controller<Ports8042>> = None;
     let mut starts = 0;
@@ -128,6 +142,49 @@ fn main(boot: Handle) -> i32 {
             let quiet = controller.as_mut().is_none_or(|controller| controller.stop(&mut input));
             println!("stopped: run {run}{}", if quiet { "" } else { "; the controller may still interrupt" });
             return 0;
+        }
+        if let Some(ch) = owner {
+            let result = gate.poll(ch, |request| {
+                let ready = controller.as_ref().is_some_and(Controller::sleep_ready);
+                match request.op {
+                    Op::Check | Op::Park if !ready => Status::Refused,
+                    Op::Check => Status::Done,
+                    Op::Park => {
+                        // Stop both clocks, release every held key/button, and consume the last
+                        // bytes before answering either IRQ. No further controller I/O while parked.
+                        input.released_ok = true;
+                        let quiet = controller.as_mut().unwrap().stop(&mut input);
+                        if quiet && input.released_ok && sys::irq_ack(keyboard_irq).is_ok() && sys::irq_ack(pointer_irq).is_ok() && sys::clock() < request.deadline {
+                            Status::Done
+                        } else {
+                            Status::Uncertain
+                        }
+                    }
+                    Op::Cancel | Op::Wake => {
+                        // Neither the CCB, nor the keyboard's scanning, nor the stick's packet
+                        // format survives by assumption. As on a restart, keep the IRQ bindings.
+                        controller = Controller::start(ports, &mut input).ok();
+                        fired = KEYBOARD | POINTER;
+                        if controller.as_ref().is_some_and(Controller::sleep_ready)
+                            && sys::irq_ack(keyboard_irq).is_ok() && sys::irq_ack(pointer_irq).is_ok()
+                            && sys::clock() < request.deadline {
+                            Status::Done
+                        } else {
+                            if let Some(c) = controller.as_mut() { c.stop(&mut input); }
+                            Status::Uncertain
+                        }
+                    }
+                }
+            });
+            if let Err(error) = result {
+                println!("private sleep channel detached: {error:?}");
+                owner = None;
+                let _ = sys::close(ch);
+            }
+        }
+        if gate.parked() {
+            fired = sys::notify_wait(wake, FOREVER).unwrap_or(0);
+            continue;
         }
         if again.is_some_and(|at| sys::clock() >= at) {
             if let Some(mut last) = controller.take() {
@@ -189,7 +246,7 @@ fn main(boot: Handle) -> i32 {
         if !emptied || controller.as_mut().is_some_and(|controller| controller.pending()) {
             continue;
         }
-        let until = input.0.flush().unwrap_or(FOREVER).min(again.unwrap_or(FOREVER));
+        let until = input.seat.flush().unwrap_or(FOREVER).min(again.unwrap_or(FOREVER));
         fired = sys::notify_wait(wake, until).unwrap_or(0);
     }
 }
