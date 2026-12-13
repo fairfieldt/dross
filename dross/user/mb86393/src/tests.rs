@@ -110,11 +110,11 @@ fn the_camera_inputs_settings_reach_the_firmware_numbered_in_turn() {
 }
 
 #[test]
-fn the_decoder_reads_as_a_saa7114() {
+fn the_decoder_reads_as_a_saa7115() {
     let (mut chip, mut mailbox) = booted();
     chip.decoder_power(true);
     assert_ne!(chip.bus.gpio & control::DECODER_POWER, 0);
-    assert_eq!(mailbox::decoder_identity(&mut mailbox, &mut chip), Ok(mailbox::SAA7114));
+    assert_eq!(mailbox::decoder_identity(&mut mailbox, &mut chip), Ok(mailbox::SAA7115));
     chip.decoder_power(false);
     assert_eq!(chip.bus.gpio & control::DECODER_POWER, 0);
 }
@@ -196,7 +196,6 @@ fn a_trace_keeps_each_step_of_an_exchange_and_what_the_registers_did() {
 fn busy_is_read_only_to_take_the_mailbox() {
     use mailbox::Trace;
     let (mut chip, mut mailbox) = booted();
-    chip.bus.taken_by_read = true;
     // A kit's trace and watch read the registers around every exchange: none of it may take the mailbox.
     mailbox.trace = Some(Trace::new(chip.bus.now));
     mailbox.watch(&mut chip, 3_000);
@@ -211,7 +210,6 @@ fn busy_is_read_only_to_take_the_mailbox() {
 #[test]
 fn a_busy_pair_shows_whether_a_read_takes_the_mailbox() {
     let (mut chip, _) = booted();
-    chip.bus.taken_by_read = true;
     let pair = mailbox::busy_pair(&mut chip);
     assert_eq!((pair.first, pair.second), ((0, false), (1, false)));
     assert_eq!(chip.bus.busy, 0, "written zero after");

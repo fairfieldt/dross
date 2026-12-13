@@ -39,8 +39,9 @@ pub struct Model {
     pub unasked: Option<Packet>,
     /// `busy` was set for a message the firmware sent by itself, and clears when the host acknowledges it.
     busy_until_acknowledged: bool,
-    /// Set by a test: `busy` as a semaphore a read takes, as stage 2b's trace suggests the VAIO's is: a read returns
-    /// what was there and leaves it set; the host frees it by writing zero.
+    /// `busy` as a semaphore a read takes, as the VAIO's is (on by default): a read returns what was there and leaves
+    /// it set; the host frees it by writing zero. Stage 2c measured it: two reads back to back read 0 then 1, and
+    /// again after a zero. Off, a read only reads it (a test's firmware that holds it).
     pub taken_by_read: bool,
     /// With `taken_by_read`: the host's read took it (and the host has not written zero since).
     held_by_host: bool,
@@ -76,7 +77,13 @@ pub fn picture(width: usize, _height: usize, frame: u64, index: usize) -> u8 {
 
 impl Model {
     pub fn new() -> Self {
-        Self { chunks: [vec![0; CHUNK_BYTES as usize], vec![0; CHUNK_BYTES as usize]], chunk_us: 14_000, decoder: vec![0; 256], ..Self::default() }
+        Self {
+            chunks: [vec![0; CHUNK_BYTES as usize], vec![0; CHUNK_BYTES as usize]],
+            chunk_us: 14_000,
+            decoder: vec![0; 256],
+            taken_by_read: true,
+            ..Self::default()
+        }
     }
 
     fn chip_address(&self, offset: u32) -> u32 {
@@ -163,8 +170,8 @@ impl Model {
                 }
                 (0x03, 0x00) if body.len() == 4 && body[..2] == [0x00, 0x66] => {
                     let value = if body[2] == crate::mailbox::DECODER && body[3] == 0 {
-                        // A SAA7114 answers register 0 with a nibble of its name, chosen by what was written there.
-                        [0x1u8, 0xf, 7, 1, 1, 4, 0xd, 0, 0xe].get(self.decoder[0] as usize).copied().unwrap_or(0) | 0x10
+                        // A SAA7115 answers register 0 with a nibble of its name, chosen by what was written there.
+                        [0x1u8, 0xf, 7, 1, 1, 5, 0xd, 0, 0xe].get(self.decoder[0] as usize).copied().unwrap_or(0) | 0x10
                     } else {
                         self.decoder[body[3] as usize]
                     };

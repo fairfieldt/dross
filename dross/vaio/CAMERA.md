@@ -5,8 +5,8 @@ The swivelling camera above the panel ("MOTION EYE") reaches the system through 
 camera service in the platform model that speaks the same interface as hallow's `apple-isp`
 (`user/camera/PROTOCOL.md`). So the catalog's Camera and Photobooth apps can use it unchanged.
 
-**State (2026-12-12): stage 1 passed on the machine; stage 2 started the firmware, but its commands found the
-mailbox busy. Stage 2b's trace points at the driver's own reads of busy; stage 2c measures what a read does.**
+**State (2026-12-12): stages 1 and 2 passed on the machine. Stage 2c verified the mailbox fix and identified the
+decoder; it did not power the camera module or capture frames.**
 - The library's model of the chip and its firmware passes 26 host tests (`cargo test -p mb86393`).
 - On QEMU's pc machine, which has no camera, the driver finds no chip and stops cleanly when asked:
   `user/mb86393/test-qemu.conf`, under KVM on voyage.
@@ -49,6 +49,12 @@ mailbox busy. Stage 2b's trace points at the driver's own reads of busy; stage 2
   - Stage 2c (`vaio/camera-2c.conf`) measures it. Its first window reads after the start are two of busy back to
     back, then busy written zero, and the same 50 ms later. After that the driver reads busy only as XP does, once
     per try to send, and runs 2b's trace. It also counts the line's wakes with and without the chip's status.
+- Stage 2c (b6634370e; `results/vaio-c1msx-camera-20261212/camera-2c-text-*.jpg`) passed. The first two
+  reads of busy returned 0 then 1, 41 µs apart; 50 ms after writing zero, 0 then 1 again, 33 µs apart.
+  A read takes the mailbox. Idle and all 21 settings were accepted. At address 0x42 the decoder returned
+  `1f7115d0e`: **SAA7115**, not the SAA7114 reported on a sibling. All 40 exchanges were answered in
+  1–22 ms, with no timeout, unsolicited message or stray. The line woke the driver 29 times with the
+  chip's status pending and 116 without; there were 40 doorbells. The driver stopped cleanly (`Ok(0)`).
 - Stages 3 and 4 are built on the branch that has Dross on D: and haven't run on the machine yet.
 
 ## Where the facts come from
@@ -104,14 +110,14 @@ files are Sony's and stay out of the repository.
 - **The camera module** is a separate part. Its power and its picture settings (brightness, contrast, hue, colour,
   sharpness, exposure and AGC) go through Sony's SPIC, not through the chip [X 0x1d78a][XP][L1]. Its video goes to
   the chip's video input. On this model the decoder isn't in that path (below).
-- **The video decoder**, a Philips SAA7114, sits on the chip's own I2C bus at 0x42. The chip's firmware reaches it
+- **The video decoder**, a Philips SAA7115, sits on the chip's own I2C bus at 0x42. The chip's firmware reaches it
   for the host with a command [X 0x219aa, 0x21ac0]. Its outputs aren't the camera's:
   - XP programs it only for input 1, which looks like external video. For that input on this subsystem (0x80ec),
     XP first waits for the camera module to be off [X 0x1d28a].
   - The camera is input 0. XP's path for it never writes the decoder [X 0x1ca64, 0x1cb68, 0x1d2f2].
   - XP still reads the decoder's identity once at start, with its power on [X 0x14325].
   - r-engine found that bit-banging the chip's GPIO pins doesn't reach it [R1 135cddfe]. Through the firmware's
-    command, it should.
+    command at 0x42, stage 2c did. The built-in camera path uses no SAA7114 register table or strap assumption.
 
 ## What a driver has to do, in order
 
@@ -253,7 +259,7 @@ sh vaio/xp-restart/build.sh     # once per tree: `xp.py boot` loads target/i586/
    vaio/xp.py boot target/i586/camera-1.kernel target/i586/camera-1.bundle --watchdog-minutes 6
    ```
 2. **Stage 2, the microcode and the decoder** (`vaio/camera-2.conf`): filedisk's read-only view of `SONYMCAP.DAT`,
-   the firmware started, the 21 input settings, the SAA7114's identity over the chip's I2C. The module stays off.
+   the firmware started, the 21 input settings, the SAA7115's identity over the chip's I2C. The module stays off.
    ```
    FEATURES=filedisk/native i586/build.sh bundle camera-2 vaio/camera-2.conf pcid usbd acpid atad filedisk mb86393=mb86393d service-check=log-pages
    vaio/screen.py record ~/dev/dross/results/vaio-c1msx-camera-20261212/camera-2-screen --minutes 12 &
@@ -314,7 +320,7 @@ The catalog's `[platforms.vaio]` then provides "camera".
 
 ## Risks and what isn't known
 
-- **Never run on the hardware.** Every register value is XP's, but the order of the driver's own waits and its
+- **No capture proven on the hardware yet.** Every register value is XP's, but the order of the driver's own waits and its
   reading of XP's code could be wrong somewhere. The kits go one step at a time for that reason.
 - **The byte order** (YUY2 or UYVY) isn't proven. Stage 3 measures each byte lane and says which looks like luma;
   `%order=uyvy` swaps them.
@@ -327,9 +333,7 @@ The catalog's `[platforms.vaio]` then provides "camera".
   keeps one transfer under way at a time, but it alternates two chunks so that one is converted while the other
   fills.
 - **The busy flag (0xe0880)** is handled as XP handles it, including a failed read counting as zero, and it is read
-  only to take the mailbox. Stage 2b found it set at every read after the first; that a read takes it is a reading
-  of XP's code that stage 2c measures. If the firmware holds it instead, the mailbox needs something XP does that
-  isn't yet found.
+  only to take the mailbox. Stage 2c confirmed that a read takes it. The command path is shared by the kits and the service; only stage 2c does the extra two-read probe.
 - **The module.** It may be slow to say ready (XP allows 10 s). The Camera app gives a start 8 s, and the whole start
   (microcode, firmware, module) is measured in stage 3 (`capturing ... after N ms`).
 - **The microcode** is pinned by SHA-256 to 2.1.9.4181's. Another driver version's file is refused, and its hash is
@@ -338,8 +342,7 @@ The catalog's `[platforms.vaio]` then provides "camera".
   been shut down properly, and filedisk's line says so.
 - **A warm start from XP.** XP's driver may leave the chip running. Every run of mb86393d first holds it in reset
   with bus mastering off.
-- **The decoder's address** could be 0x40 if RTCO is strapped high [D][R1 142247]. Stage 2 says whether 0x42
-  answers. The camera path doesn't need the decoder.
+- **External video** was not tested. The SAA7115 responded to the XP ID procedure at 0x42; do not infer its other registers from the SAA7114 datasheet [D].
 - **Not measured from XP.** A read-only DrossProbe pass over the chip's registers while XP streams was considered
   and left out: reading the status register may clear it under XP's own driver. The kits measure the same things
   from Dross.
