@@ -611,6 +611,29 @@ fn power_and_a_search_list_what_was_found_on_the_window() {
 }
 
 #[test]
+fn switched_bluetooth_offers_search_after_turn_on_in_the_same_window() {
+    use oscar_bluetooth_control::{Power, operation};
+    use oscar_settings::pages::bluetooth::DescriptionCache;
+
+    let (mut ui, mut settings) = bluetooth(340, 420);
+    let mut service = Controller::new(Fake::default());
+    let mut cache = DescriptionCache::default();
+    let switch = Description { operations: operation::POWER, ..describe_bluetooth(&mut service) };
+    let off = bluetooth_status(&mut service, Wire::SetPower(false));
+    settings.show_bluetooth(&mut ui, cache.update(Some(off), || Some(switch)), Some(off), false);
+    assert_eq!(page_words(&mut ui), ["Bluetooth", "Off", "Turn On"]);
+    assert_eq!(press(&mut ui, &mut settings, "Turn On"), Some(Request::Power(true)));
+
+    let on = Status { power: Power::On, ..off };
+    let radio = Description { operations: operation::POWER | operation::DISCOVER, ..switch };
+    settings.show_bluetooth(&mut ui, cache.update(Some(on), || Some(radio)), Some(on), false);
+    assert_eq!(press(&mut ui, &mut settings, "Search for Devices"), Some(Request::Search));
+    assert_eq!(cache.update(Some(on), || panic!("unchanged power")), Some(radio));
+    assert_eq!(cache.update(None, || panic!("no radio")), None);
+    assert!(cache.is_empty());
+}
+
+#[test]
 fn a_power_change_holds_its_button_until_it_is_done() {
     let (mut ui, mut settings) = bluetooth(340, 420);
     let mut service = Controller::new(Fake::default());
