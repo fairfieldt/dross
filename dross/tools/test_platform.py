@@ -1088,6 +1088,8 @@ class VaioDiskPrograms(unittest.TestCase):
                     self.assertEqual(root.getmember('usr/bin/' + name).linkname, '/disk/oscar/store/' + digest)
                 self.assertEqual(root.getmember('var/lib/tailscale').linkname, '/disk/.tailscale')
                 self.assertIn(b'/usr/bin/tailscaled --tun=', root.extractfile('etc/tailscale.sh').read())
+                env = root.extractfile('etc/tailscale.env').read()
+                self.assertEqual(env.splitlines(), [b'export GOMAXPROCS=1 GOMEMLIMIT=14MiB', b'TUN_ONLY=1'])
 
     def test_ship_sends_what_the_store_lacks_and_prune_keeps_the_slots_images(self):
         import contextlib

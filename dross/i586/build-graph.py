@@ -253,7 +253,7 @@ def tailnet_root(archive, platform, features, digest):
     script = (ROOT / 'desktop/oscar/tailscale.sh').read_bytes().replace(b'/oscar/bin/', b'/usr/bin/')
     add(archive, 'etc/tailscale.sh', script, 0o755)
     # The small 386 client uses TUN directly; it doesn't include a second IP stack.
-    add(archive, 'etc/tailscale.env', b'export GOMAXPROCS=1 GOMEMLIMIT=14MiB\\nTUN_ONLY=1\\n')
+    add(archive, 'etc/tailscale.env', b'export GOMAXPROCS=1 GOMEMLIMIT=14MiB\nTUN_ONLY=1\n')
 
 
 def root(out, platform, features, tailnet_digest):
