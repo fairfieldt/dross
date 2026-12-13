@@ -424,6 +424,16 @@ fn main(boot: Handle) -> i32 {
         .handle("resource/gsi", sys::resource_sub(b.handle("resource/gsi").expect("interrupt lines"), 3, 13).expect("PCI interrupt lines"))
         .value("platform", "pc")
         .value("irq-level-lines", b.value("irq-level-lines").expect("the BIOS's level-triggered lines"));
+    // Private to the coordinator. Name the connections whose device owner also
+    // participates in its barrier; a new nonparticipating driver must veto S3.
+    if let Some(end) = channels.iter_mut().find(|(name, _)| *name == "s3-pci").and_then(|(_, ends)| ends.pop()) {
+        pb = pb.handle("s3-owner", end);
+        for (index, line) in lines.iter().enumerate() {
+            if line.iter().any(|arg| arg.starts_with("@s3-") && arg.ends_with("=s3-owner")) {
+                pb = pb.value(&alloc::format!("sleep-client/conf{index}"), "1");
+            }
+        }
+    }
     pb = config_pci_clients(pb, &lines, &mut conf_ends);
     bootstrap::spawn(pcid, "pcid", pb, u64::MAX).expect("spawn pcid");
     } else {

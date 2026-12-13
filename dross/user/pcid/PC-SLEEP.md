@@ -1,0 +1,36 @@
+# PC S3 barrier (Sony C1MSX / vaio-vm)
+
+`channel s3-pci` gives powerd one end (`@s3-pci=s3/pci`), and init gives
+the other to the PC configuration-port broker as `s3-owner`. This is a
+private VSP1 participant, not a PCI client request. Without the channel
+the normal PC dispatch/restart path needs no power coordinator.
+
+* CHECK is read-only. An open function must belong to a line wired to an
+  `s3-owner`; no unowned bus master may be enabled. A configured, empty
+  Ricoh CardBus bus range (at most 8 buses) is supported; a card or an
+  unknown bridge/router is not. Only the flat M1533 and PIIX3 PC hosts
+  are covered.
+* PARK comes **after** the driver barriers. Owners must stop their DMA
+  engines, mask/settle local interrupt sources and retain buffers and
+  wired IRQ handles. A BME readback alone does not prove an engine idle.
+  pcid rescans every enumerated function and requires BME off on all of
+  them, including unopened devices and bridges. It doesn't clear BME on
+  behalf of a missing owner. The kernel must repeat the check at entry
+  and early wake and restore the PIC and ELCR.
+* While parked pcid rejects driver opens, config/IRQ/BAR operations and
+  restart release. Firmware reads continue; the only firmware config
+  write admitted is the M7101 GP14 field used by Sony `_PTS(3)` (byte
+  0x8a on 00:11.0, only bits 1:0 may change).
+* CANCEL/WAKE precedes the drivers. Identity, BAR/ROM, pin, open endpoint
+  D0 and all BMEs must still be valid before repair. pcid restores GP14
+  bits 1:0, the M1533 `_PRT` router bytes 0x48–4b and low nibble of 0x74
+  (PIIX3 PIRQA–D in the VM), Interrupt Line and parked Command
+  decode/INTx bits as needed, with readback. It never writes 0x79,
+  touches status with a dword Command write, reassigns BARs, or enables
+  BME. A lost mapping or failed restore keeps PCI parked, not released
+  for a replacement driver. After success, restart/release works normally.
+
+A refusal logs `pcid: S3 <phase>: <BDF>: <reason>`. Diagnose an unexpected
+master with its owner; don't whitelist a BDF or blindly clear the bit.
+The `pc_sleep` library tests use synthetic configuration space. They do
+not establish actual engine drain, device retention or firmware wake.

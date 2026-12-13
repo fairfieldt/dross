@@ -24,6 +24,8 @@ pub mod pc;
 #[path = "pc/rules.rs"]
 #[allow(dead_code)]
 pub(crate) mod pc_rules;
+#[path = "pc/sleep.rs"]
+pub mod pc_sleep;
 pub mod port;
 pub mod power;
 
