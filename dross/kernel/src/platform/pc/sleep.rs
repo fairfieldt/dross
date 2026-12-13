@@ -14,7 +14,7 @@ global_asm!(include_str!("wake.S"), wake = const WAKE, direct = const dross_abi:
 unsafe extern "C" {
     static pc_wake_start: u8;
     static pc_wake_end: u8;
-    static pc_s3_ticks: u64;
+    static mut pc_s3_ticks: u64;
     fn pc_s3_enter(control: u32, value: u32);
 }
 
@@ -193,7 +193,7 @@ pub fn system_suspend_wire(payload: &[u8]) -> Result<u64, Error> {
     // The currently retained stack, GDT/IDT/TR, TLS, CR0/3/4 and x87 have
     // already been restored. Use the recoverable MSR accessor (some early
     // x86 CPUs truncate WRMSR(TSC)); never admit a backward or bogus clock.
-    let ticks = unsafe { pc_s3_ticks };
+    let ticks = unsafe { ptr::read_volatile(&raw const pc_s3_ticks) };
     if !unsafe { cpu::try_wrmsr(0x10, ticks) }
         || cpu::rdtsc().checked_sub(ticks).is_none_or(|t| t > time::tick_hz()) {
         cpu::halt_forever()
