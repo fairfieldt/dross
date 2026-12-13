@@ -31,6 +31,7 @@ pub(super) fn dispatch(
         && n != sys::LOG_READ_RECORD
         && n != sys::TRACE_MARK
         && n != sys::TRACE_READ
+        && n != sys::SYSTEM_TELEMETRY
     {
         return None;
     }
@@ -102,6 +103,41 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
             Ok(0)
         }
 
+        sys::SYSTEM_TELEMETRY => {
+            use dross_abi::telemetry::{HEADER_BYTES, Header, MAX_BYTES, SYSTEM_SLOT, TASK_BYTES};
+            let resource = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Resource,
+                rights::READ
+            )?;
+            resource.check(Kind::System, SYSTEM_SLOT, 1)?;
+            if a[3..] != [0; 3] || !(HEADER_BYTES as u64..=MAX_BYTES as u64).contains(&a[2]) {
+                return Err(Error::InvalidArgs);
+            }
+            let cpus = crate::smp::online();
+            let busy_ns = (0..cpus)
+                .map(|cpu| time::ticks_to_ns(sched::sample_busy_ticks(cpu as usize)))
+                .sum();
+            let at_ns = time::now_ns();
+            let (tasks, truncated) = crate::process::telemetry_tasks((a[2] as usize - HEADER_BYTES) / TASK_BYTES)?;
+            let header = Header {
+                at_ns,
+                busy_ns,
+                total_ram: mem::total_bytes(),
+                free_ram: mem::free_bytes(),
+                cpus,
+                truncated,
+            };
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(HEADER_BYTES + tasks.len() * TASK_BYTES).map_err(|_| Error::NoMemory)?;
+            bytes.extend_from_slice(&header.encode());
+            for task in tasks {
+                bytes.extend_from_slice(&task.telemetry().encode());
+            }
+            copy_out(p, a[1], &bytes)?;
+            Ok(bytes.len() as u64)
+        }
         sys::TASK_NEXT => {
             let system = get_obj!(
                 p.handles.lock(),

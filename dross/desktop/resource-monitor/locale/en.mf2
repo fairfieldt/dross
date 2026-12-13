@@ -1,0 +1,16 @@
+title = {{Resource Monitor}}
+waiting = {{Reading resource usage…}}
+unavailable = {{Resource usage is unavailable.}}
+cpu = {{CPU}}
+percent = {{{$value}%}}
+not_sampled = {{—}}
+ram = {{RAM}}
+memory_free = {{{$free} free of {$total}}}
+bytes_kib = {{{$value} KiB}}
+bytes_mib = {{{$whole}.{$fraction} MiB}}
+processes = {{Processes}}
+limited = {{Showing the first {$count} processes.}}
+sort = {{Sort by}}
+mapped_ram = {{Mapped RAM}}
+pid = {{PID}}
+process_details = {{PID {$pid} · CPU {$cpu}}}

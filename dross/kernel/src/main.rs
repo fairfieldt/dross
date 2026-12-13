@@ -302,7 +302,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         // One MSI per vector a CPU has for devices.
         ("irq", Kind::Irq, (irq::LAST_VECTOR - irq::FIRST_VECTOR + 1) as u64 * smp::online() as u64),
         ("iommu", Kind::Iommu, 1),
-        ("system", Kind::System, 1),
+        ("system", Kind::System, dross_abi::telemetry::SYSTEM_SLOTS),
         // Wired lines: every GSI the I/O APICs have (ioapic.rs).
         ("gsi", Kind::Gsi, ioapic::gsi_count().max(1) as u64),
     ] {

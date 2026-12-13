@@ -26,7 +26,7 @@ CATALOG = DESKTOP / 'oscar/catalog.toml'
 ARCHES = ('x86_64', 'aarch64', 'riscv64', 'i586')
 # `folder` is the app's own data folder, written `folder:NAME` with NAME its data folder (a launcher from task #2056).
 REACH = ('files', 'source', 'network', 'gpu', 'linux', 'audio', 'location', 'microphone', 'camera', 'bluetooth', 'wifi',
-         'settings', 'resources', 'picker', 'folder')
+         'settings', 'resources', 'telemetry', 'picker', 'folder')
 # Build inputs app data can come from: the player's own Quake id1 directory.
 DATA_INPUTS = ('quake-data',)
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'bluetooth', 'linux', 'touch',
@@ -142,7 +142,7 @@ def load(path=CATALOG):
 
 
 # The desktop's own parts, which init runs as services and the launcher doesn't list.
-DESKTOP_PARTS = ('tray', 'settingsd', 'resources', 'file-chooser')
+DESKTOP_PARTS = ('tray', 'settingsd', 'resources', 'telemetryd', 'file-chooser')
 # Of those, the ones the launcher starts itself, from its programs pack (desktop_graph.launcher_packs), not init.
 LAUNCHER_PARTS = ('file-chooser',)
 
@@ -416,6 +416,8 @@ NATIVE_CARGO = {
     'oscar-tray': ['-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray'],
     'oscar-settingsd': ['-p', 'oscar-settingsd', '--features', 'native', '--bin', 'oscar-settingsd'],
     'oscar-resourced': ['-p', 'oscar-resources', '--features', 'native', '--bin', 'oscar-resourced'],
+    'oscar-resource-monitor': ['-p', 'oscar-resource-monitor', '--features', 'app', '--bin', 'oscar-resource-monitor'],
+    'oscar-telemetryd': ['-p', 'oscar-resource-monitor', '--features', 'native', '--bin', 'oscar-telemetryd'],
     'oscar-file-chooser': ['-p', 'oscar-file-chooser', '--features', 'native', '--bin', 'oscar-file-chooser'],
     'oscar-native-supervisor': ['-p', 'oscar-native-supervisor', '--features', 'native', '--bin', 'oscar-native-supervisor'],
     'oscar-gps': ['-p', 'oscar-gps', '--features', 'app', '--bin', 'oscar-gps'],

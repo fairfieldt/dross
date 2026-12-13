@@ -105,6 +105,21 @@ stages it in `/tmp/services`. Init must report a new start **and** `(shipped)` f
 only starts the built-in is not a successful live update. As on the other machines, a driver override in
 `/tmp` is for the running session, not the next boot.
 
+### Resource Monitor
+
+Resource Monitor shows scheduler CPU time as a share of all online CPUs and uses free physical RAM for the
+system memory gauge. Each process row shows its RAM-backed mapped ranges. Shared ranges count in each process,
+and pageable ranges include pages that can be faulted in.
+
+The desktop graph starts `oscar-telemetryd` with a read-only telemetry resource and permission to register
+`desktop/telemetry`. The monitor gets a view of that service and the shared font service. The broker collects up to
+128 live processes on request, shares samples across clients for 900 ms, and sits idle between requests.
+The monitor polls once per second while focused and every three seconds in the background.
+
+On an image with telemetry, ship `oscar-resource-monitor` and `oscar-telemetryd` by program name using `tools/ship.py`.
+Init restarts the broker with its original grants, and open monitor windows reconnect. An older image needs the new
+kernel and desktop graph before the app can read telemetry.
+
 ## What each platform ships
 
 From `tools/app_catalog.py table`. The platforms are `cargo xtask image`'s: `deck` (Steam Deck), `indite` (Mac Pro
@@ -131,6 +146,7 @@ root and Linux programs, the browser and Python are on its disk (the catalog's `
 | Every Control (`oscar-controls`) | native | native | native | native | native | native | native | native |
 | GPS (`oscar-gps`) | native | native | native | native | native | native | native | native |
 | Settings (`oscar-settings`) | native | native | native | native | native | native | native | native |
+| Resource Monitor (`oscar-resource-monitor`) | native | native | native | native | native | native | native | native |
 | Camera (`oscar-camera-view`) | native | native | native | native | native | native | native | native |
 | Photobooth (`oscar-photobooth`) | native | native | native | native | native | native | native | native |
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | linux | linux | linux |
@@ -139,6 +155,7 @@ root and Linux programs, the browser and Python are on its disk (the catalog's `
 | Ladybird (`oscar-ladybird`) | native | native | native | native | native | native | native | no |
 | Tray (`oscar-tray`) | native | native | no | native | native | native | native | native |
 | Resource service (`oscar-resourced`) | native | native | native | native | native | native | native | native |
+| Telemetry service (`oscar-telemetryd`) | native | native | native | native | native | native | native | native |
 | File chooser (`oscar-file-chooser`) | native | native | native | native | native | native | native | native |
 | Settings service (`oscar-settingsd`) | native | native | native | native | native | native | native | native |
 

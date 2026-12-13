@@ -402,6 +402,39 @@ pub fn live() -> Vec<Arc<Process>> {
     out
 }
 
+/// Hold at most `limit` live processes while making a snapshot. Account for one more to report clipping.
+pub fn telemetry_tasks(limit: usize) -> Result<(Vec<Arc<Process>>, bool), Error> {
+    let mut tasks = Vec::new();
+    tasks.try_reserve_exact(limit).map_err(|_| Error::NoMemory)?;
+    let all = ALL.lock();
+    for process in all.iter().filter_map(Weak::upgrade) {
+        if process.pid() == 0 || process.live_threads() == 0 {
+            continue;
+        }
+        if tasks.len() == limit {
+            return Ok((tasks, true));
+        }
+        tasks.push(process);
+    }
+    Ok((tasks, false))
+}
+
+impl Process {
+    pub fn telemetry(&self) -> dross_abi::telemetry::Task {
+        let mut task = dross_abi::telemetry::Task {
+            pid: self.pid() as u64,
+            started_ns: self.started_ns(),
+            cpu_ns: crate::time::ticks_to_ns(self.cpu_ticks()),
+            mapped_ram: self.aspace.mapped_ram_bytes(),
+            ..Default::default()
+        };
+        let name = self.name.as_bytes();
+        let len = name.len().min(task.name.len());
+        task.name[..len].copy_from_slice(&name[..len]);
+        task
+    }
+}
+
 /// The processes charged to `account` or an account below it that haven't exited, started or not: an
 /// ACCOUNT_TERMINATE's job. NoMemory rather than allocate under the global lock.
 pub fn within_account(account: &crate::account::Account) -> Result<Vec<Arc<Process>>, Error> {

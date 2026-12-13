@@ -537,7 +537,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
     # The programs come in the launcher's pack (launcher_packs), unless a builder gives them one by one.
     apps = joined('@module/apps.conf=apps', PACK_WORDS if packs else
                   ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
-    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network,net/resolve:resolver,desktop/settings:settings,desktop/resources:resources').replace(' ', ',')
+    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network,net/resolve:resolver,desktop/settings:settings,desktop/resources:resources,desktop/telemetry:telemetry').replace(' ', ',')
     tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network,desktop/settings:settings').replace(' ', ',')
     # settingsd's own view: its private store, the user's files (for the one-time import) and the owners it reaches
     # through the broker.
@@ -552,12 +552,13 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
     key_kind, key_path = ssh_hostkey(name)
     conf = ['unix-instance-only', 'channel launch', 'channel fsadmin', 'channel services', 'channel init-programs', 'channel fsready', 'channel netready',
             'channel netadmin', *(['channel tray', 'channel trayview'] if tray else []), 'channel settings', 'channel settingsadmin',
-            'channel settingsview', 'channel resourcesadmin', *lines(selected, 'channels', values),
+            'channel settingsview', 'channel resourcesadmin', 'channel telemetry-register', *lines(selected, 'channels', values),
             'mount root /disk', 'netservice netservice',
             joined('broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop', f'%rules/desktop={rules}',
                    '@init-programs=view/init-programs %rules/init-programs=programs:files',
                    f'@trayview=view/tray %rules/tray={tray_rules}' if tray else '', '@settingsadmin=admin/settings',
                    f'@settingsview=view/settingsd %rules/settingsd={settingsd_rules}', '@resourcesadmin=admin/resources',
+                   '@telemetry-register=register/telemetry %rules/telemetry=desktop/telemetry:telemetry',
                    words(selected, 'broker', values)),
             f'files-directory init-programs programs {programs} /disk{programs}',
             *lines(selected, 'drivers', values),
@@ -611,6 +612,8 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
         # The shared read-only files apps reach as `resources` (oscar_resources): fonts, CA roots, word lists. Restarted
         # by init; its clients connect again through their views.
         joined('service oscar-resourced @resourcesadmin=admin', resources, fonts),
+        joined(f'service oscar-telemetryd %shipped=/oscar/bin/{version}/oscar-telemetryd', image_time,
+               '@telemetry-register=registrar @system-telemetry=sample'),
         # The one keeper of the desktop's settings (desktop/settings/DESIGN.md 7). Before the session, which takes the
         # other end of `settings`; a shipped build replaces it on the running machine.
         joined(f'service oscar-settingsd %shipped=/oscar/bin/{version}/oscar-settingsd', image_time,

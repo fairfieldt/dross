@@ -8,6 +8,7 @@ pub mod personality;
 pub mod storage_shutdown;
 pub mod pm;
 pub mod task;
+pub mod telemetry;
 pub mod io;
 pub mod audio_cutoff;
 pub mod sio_admac_deny;
@@ -235,6 +236,8 @@ pub mod sys {
     /// (System READ, &mut cursor, output, capacity): whole trace records from record number *cursor on (from the
     /// oldest kept, if that one is gone), as many as fit; *cursor moves past them. 0 bytes: nothing newer.
     pub const TRACE_READ: u64 = 181;
+    /// (System telemetry READ, output, capacity): copy a bounded telemetry snapshot and return its byte length.
+    pub const SYSTEM_TELEMETRY: u64 = 182;
     pub const SYSTEM_INFO: u64 = 91;
     /// (thread, selector, value): 0 TLS, 1 clear-tid, 3 set CPU mask (WRITE), 4 get CPU mask (READ).
     /// A mask is intersected with online CPUs and must remain nonempty. Changes migrate a running thread at its next scheduling boundary.

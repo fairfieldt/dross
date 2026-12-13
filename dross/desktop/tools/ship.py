@@ -461,7 +461,8 @@ def service_starts(host, name, machine):
 
 
 # The desktop's own services, which init runs from a shipped build in /oscar/bin/VERSION (the one desktop graph).
-SHIPPED_SERVICES = ('oscar-launcher', 'oscar-tray', 'oscar-settingsd')
+TELEMETRYD = app_catalog.load()['apps']['telemetryd']['program']
+SHIPPED_SERVICES = ('oscar-launcher', 'oscar-tray', 'oscar-settingsd', TELEMETRYD)
 
 
 def restart_shipped(host, name):
@@ -515,7 +516,12 @@ def restart_service(host, name, file):
     follow = cable_follower(host)
     if machine == 'i586' and name in SHIPPED_SERVICES:
         sys.exit(f'{name}: ship it by program name for its persistent override; then restart with initctl')
-    content = ((i586_payload(file)[0] if machine == 'i586' else file.read_bytes()) if file else built_service(name, machine))
+    if file:
+        content = i586_payload(file)[0] if machine == 'i586' else file.read_bytes()
+    elif name == TELEMETRYD:
+        content = built(name, *PROGRAMS[name])
+    else:
+        content = built_service(name, machine)
     if content[:4] != b'\x7fELF':
         sys.exit(f'{name}: not an ELF')
     # init logs a service's later runs; the first may have scrolled out of the log, so take the highest run seen.
