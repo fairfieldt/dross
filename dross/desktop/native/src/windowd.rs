@@ -795,16 +795,33 @@ struct SeatThread {
     /// The seat sent what isn't input.
     failed: AtomicBool,
     cursor: Handle,
+    // PARK serializes with the seat thread's whole channel_write, not just its decision to send.
+    cursor_gate: Option<Mutex<CursorGate>>,
     shape: AtomicU32,
     /// The pointer's place, and the speed and scroll direction the main loop sets.
     pointer: Mutex<SeatPointer>,
 }
+#[derive(Default)]
+struct CursorGate {
+    parked: bool,
+    deferred: Option<(i32, i32)>,
+}
+impl CursorGate {
+    fn pass(&mut self, position: (i32, i32)) -> bool {
+        if self.parked {
+            self.deferred = Some(position);
+        }
+        !self.parked
+    }
+}
+
 impl SeatThread {
-    fn start(input: Handle, cursor: Handle, notify: Handle, width: u32, height: u32) -> Arc<Self> {
+    fn start(input: Handle, cursor: Handle, notify: Handle, width: u32, height: u32, can_park: bool) -> Arc<Self> {
         let thread = Arc::new(Self {
             queue: Mutex::new(VecDeque::new()),
             failed: AtomicBool::new(false),
             cursor,
+            cursor_gate: can_park.then(|| Mutex::new(CursorGate::default())),
             shape: AtomicU32::new(0),
             pointer: Mutex::new(SeatPointer::new(width, height)),
         });
@@ -843,9 +860,15 @@ impl SeatThread {
         }));
         thread
     }
-    fn move_cursor(&self, (x, y): (i32, i32)) {
+    fn move_cursor(&self, position: (i32, i32)) {
+        let mut guard = self.cursor_gate.as_ref().map(Mutex::lock);
+        if guard.as_mut().is_none_or(|g| g.pass(position)) {
+            let _ = self.send_cursor(position);
+        }
+    }
+    fn send_cursor(&self, (x, y): (i32, i32)) -> Result<(), Error> {
         // A full channel drops this one; the display keeps only the newest anyway.
-        let _ = sys::channel_write(self.cursor, &crate::present::encode_cursor(self.shape.load(Ordering::Relaxed), x, y), &[]);
+        sys::channel_write(self.cursor, &crate::present::encode_cursor(self.shape.load(Ordering::Relaxed), x, y), &[])
     }
     /// The pointer's shape comes from the window server, on the main loop.
     fn set_shape(&self, shape: u32) {
@@ -1318,9 +1341,14 @@ fn run_common(
         server.set_cutout(cutout);
     }
     let input = b.handle("input").expect("trusted seat channel");
+    let owner = b.handle("s3-owner");
+    let mut sleep = dross_rt::protocol::vaio_sleep::Gate::default();
+    if let Some(owner) = owner {
+        sys::channel_bind(owner, notify, 1 << LAUNCHER_BIT).expect("bind sleep coordinator");
+    }
     let seat_thread = b.handle("cursor").map(|cursor| {
         server.use_hardware_cursor();
-        SeatThread::start(input, cursor, notify, logical_width, logical_height)
+        SeatThread::start(input, cursor, notify, logical_width, logical_height, owner.is_some())
     });
     // Without a seat thread the pointer is kept here, in the seat's pixels, as `scale_input` takes them.
     let mut pointer = SeatPointer::new(width, height);
@@ -1402,7 +1430,41 @@ fn run_common(
     let mut touch_latency = oscar_desktop::latency::Samples::default();
     // The newest seat input's number (crate::trace), which what it causes carries to the client.
     let mut seat_number = 0u32;
+    let mut notified = u64::MAX;
     loop {
+        if let Some(owner) = owner && notified & (1 << LAUNCHER_BIT) != 0 {
+            use dross_rt::protocol::vaio_sleep::{Op, Status};
+            // All CPU scanout and engine accesses complete synchronously on this thread.
+            // Don't service clients, timeouts or damage while parked. Keep their mappings,
+            // the accelerator's pixmap cache, and the scanout lease and frame number.
+            let mut cursor = seat_thread.as_ref().and_then(|s| s.cursor_gate.as_ref().map(|g| (s, g.lock())));
+            let result = sleep.poll(owner, |r| {
+                let Some(scanout) = display.scanout.as_mut() else { return Status::Refused };
+                if logical.is_some() || !scanout.ready_for_sleep() {
+                    return Status::Refused;
+                }
+                if matches!(r.op, Op::Wake) && scanout.present_ready().is_err() {
+                    return Status::Uncertain;
+                }
+                if matches!(r.op, Op::Wake | Op::Cancel) && let Some((seat, g)) = &mut cursor
+                    && let Some(position) = g.deferred {
+                    if seat.send_cursor(position).is_err() { return Status::Uncertain; }
+                    g.deferred = None;
+                }
+                dross_rt::io::device_fence();
+                Status::Done
+            });
+            // Still under the same lock through the acknowledgement. A late/uncertain
+            // transition must pin the seat thread as well as this main loop.
+            if let Some((_, mut g)) = cursor { g.parked = sleep.parked(); }
+            if let Err(error) = result {
+                dross_rt::println!("windowd: sleep coordinator: {error:?}");
+            }
+        }
+        if sleep.parked() {
+            notified = sys::notify_wait(notify, dross_rt::FOREVER).expect("parked window wait");
+            continue;
+        }
         match read(control, &mut bytes, 0) {
             Err(e) if idle(e) => {}
             Err(Error::PeerClosed) => return 0,
@@ -1940,11 +2002,11 @@ fn run_common(
         // A deadline also retries backpressure: channel bindings signal readable,
         // not writable. Rendering adapters must bound any GPU waits.
         let wake = sys::after_ms(16).min(repeat.deadline().unwrap_or(u64::MAX)).min(server.power_deadline().unwrap_or(u64::MAX));
-        match sys::notify_wait(notify, wake) {
-            Ok(_) => {}
-            Err(e) if idle(e) => {}
+        notified = match sys::notify_wait(notify, wake) {
+            Ok(bits) => bits,
+            Err(e) if idle(e) => 0,
             Err(_) => return 1,
-        }
+        };
     }
 }
 
@@ -1958,6 +2020,18 @@ pub mod cost;
 pub mod accel;
 #[path = "windowd_pixel_cost.rs"]
 pub mod pixel_cost;
+
+#[test]
+fn cursor_gate_keeps_only_the_latest_deferred_move() {
+    let mut gate = CursorGate::default();
+    assert!(gate.pass((1, 1)));
+    gate.parked = true;
+    assert!(!gate.pass((2, 2)));
+    assert!(!gate.pass((3, 4)));
+    assert_eq!(gate.deferred.take(), Some((3, 4)));
+    gate.parked = false;
+    assert!(gate.pass((5, 6)));
+}
 
 #[cfg(test)]
 mod drawing_tests {

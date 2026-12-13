@@ -240,6 +240,10 @@ impl Scanout {
             Err(_) => false,
         }
     }
+    /// A live lease with at least one acknowledged frame and no unresolved requests.
+    pub(crate) fn ready_for_sleep(&self) -> bool {
+        !self.released && !self.release_pending && self.owed == 0 && self.presents > 0
+    }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }

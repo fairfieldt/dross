@@ -10,6 +10,7 @@ use oscar_scanout::Format;
 pub mod bios;
 pub mod engine;
 pub mod pll;
+pub mod retained;
 
 /// What makes a table, a mode or a set of dividers unusable, for the log.
 pub type Error = &'static str;
