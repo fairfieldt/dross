@@ -183,13 +183,12 @@ with no failure (stability/desktop_ready.py); indite also waits for trashcan's m
 machine to its own OS and releases the lease (stability/mac_installed.py, stability/deck_boot_target.py). A run is
 bounded to 20 hours (`--seconds`).
 
-The Sony VAIO PCG-C1MSX (`vaio`) builds on voyage (i586/build-graph.py) and keeps Dross beside its Windows XP, which
-stays as it is. Its commands go through XP over the direct cable from pinkerton (vaio/xp.py; someone at its keyboard
-runs `net start TlntSvr` after each XP boot), and it has no gpuq lease: a person presses its power button. `install`
-puts the kernel, the bundle and GRUB's loader on C: and Dross in XP's boot menu; it refuses a build without the loader
-(`g2ldr`, `g2ldr.mbr`), which i586/grub.py doesn't make yet. `run` restarts XP and says what to do at the VAIO: choose
-Dross in XP's boot menu within its 10 s. Nothing reports from Dross until its network driver, so `run` can't see the
-desktop; `stop` says how to end the session there and waits for XP to answer on the cable again.
+The Sony VAIO PictureBook (`vaio`) builds its i586 image on voyage. On a resident VAIO, `install` sends the
+image over the direct cable to Dross and stages it as a trial. `run` restarts into that slot; `stop` restarts into
+the installed Dross, not XP. A trial that does not boot OK has a watchdog and a previous slot. The slots and
+data disk live in ordinary files on D:, without changing the partition table or formatting the disk. XP remains
+available for recovery and one-off hardware kits; those kits use separate files on C:, not the installed desktop.
+See [On the Sony VAIO](i586/README.md#on-the-sony-vaio) for first setup, the one-run menu and rollback.
 
 The virtual machines are targets too: `x86-vm` (q35 under KVM on voyage), `aarch64` (QEMU virt under HVF on pinkerton,
 built there in hallow's tree), `five-vm` (Five's desktop graph on QEMU virt riscv64, TCG on voyage, never on the
