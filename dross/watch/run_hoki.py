@@ -135,6 +135,17 @@ def start_fastboot(image: Path, out_dir: Path, serial: str) -> int:
     devices = subprocess.check_output([fb, 'devices'], text=True)
     if serial not in devices:
         raise SystemExit(f'Fossil Gen 6 ({serial}) not found in fastboot devices:\n{devices.strip()}')
+    # If currently in stock bootloader fastboot instead of lk2nd, reboot once into lk2nd on `boot`.
+    prod = subprocess.run([fb, '-s', serial, 'getvar', 'product'], capture_output=True, text=True)
+    if 'lk2nd' not in (prod.stdout + prod.stderr):
+        print('hoki: stock fastboot detected; rebooting into lk2nd fastboot...')
+        subprocess.run([fb, '-s', serial, 'reboot'], check=True)
+        for _ in range(25):
+            time.sleep(1)
+            if serial in subprocess.check_output([fb, 'devices'], text=True):
+                break
+        else:
+            raise SystemExit(f'Fossil Gen 6 ({serial}) did not return to lk2nd fastboot')
     subprocess.run([fb, '-s', serial, 'boot', str(image)], check=True)
     ready = {'phase': 'ready', 'serial': serial, 'image': str(image), 'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
     (out_dir / 'ready.json').write_text(json.dumps(ready, indent=2) + '\n')
