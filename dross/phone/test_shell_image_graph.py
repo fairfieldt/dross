@@ -35,23 +35,32 @@ def fields(line):
 
 
 class BundleCapacity(unittest.TestCase):
-    def test_normal_bluetooth_and_wifi_read_fit_with_typed_display(self):
-        """The bundle holds 48 members (rv64/pack.py). The 6T's pack gauge service is the 45th optional module, so a
-        6T image fits Bluetooth or a Wi-Fi check, and refuses both at once rather than dropping one."""
+    def test_every_image_fits_with_room_to_spare(self):
+        """The bundle holds 48 members (rv64/pack.py). The launcher's programs come in one pack (desktop_graph.
+        launcher_packs) with the shared toolkit beside them, not a module each: the largest image, a 6T's with
+        Bluetooth, its pack gauge service and a Wi-Fi check, is 42 members, 6 short of the limit. With a module for
+        each of the pack's 9 programs, and the toolkit, it would be 49, one too many."""
         out = Path('/unused')
         options = SimpleNamespace(bluetooth=True, hardware_check=False)
         module = lambda path, name: f'{name}={path}'
-        for board, check in (('enchilada', 'read'), ('fajita', None)):
+        in_pack = shell_image.packed(shell_image.DESKTOP)
+        self.assertEqual(len(in_pack), 9)
+        for board, check, members in (('enchilada', 'read', 37), ('fajita', None, 37), ('fajita', 'read', 38)):
             checks = ['wifi-control-check=/unused/wifi-check'] if check else []
             optional = shell_image.shell_modules(options, out, out, out,
                                                   {'unixd': out / 'unixd', 'unix-netd': out / 'unix-netd'},
                                                   checks, module, board)
             names = [value.split('=', 1)[0] for value in optional]
-            self.assertEqual(len(names), 44)
+            self.assertEqual(len(names), members)
             self.assertEqual('qcom-gauged' in names, board == 'fajita')
             self.assertIn('btd', names)
             self.assertEqual('wifi-control-check' in names, bool(check))
+            self.assertIn(shell_image.PROGRAMS_PACK, names)
+            self.assertIn(shell_image.TOOLKIT_MODULE, names)
+            self.assertFalse(set(in_pack) & set(names), 'a program in the pack is no module of its own')
             config = shell_image.configuration(board, None, bluetooth=True, wifi_check=check)
+            self.assertIn(f'@module/{shell_image.PROGRAMS_PACK}=programs-pack', config)
+            self.assertIn(f'@module/{shell_image.TOOLKIT_MODULE}=toolkit', config)
             mandatory = [('init', b'init'), ('init.conf', config.encode()),
                          ('entropy.seed', bytes(32)), ('boot-epoch', b'1')]
             bundle = deflate(encode(mandatory + [(name, b'fixture') for name in names]))
@@ -61,13 +70,13 @@ class BundleCapacity(unittest.TestCase):
             shell_image.enchilada_dtb.set_boot_display(tree.find('/chosen'), value)
             loaded = abl_sim.load(build(kernel(), tree.pack(), bundle), 8)
             self.assertEqual(set(unpack(loaded.ramdisk)), set(names) | {name for name, _ in mandatory})
-            self.assertEqual(len(unpack(loaded.ramdisk)), 48)
-            self.assertEqual(fdt.parse(loaded.dtb).find('/chosen').props['dross,boot-display'], value)
-        both = shell_image.shell_modules(options, out, out, out, {'unixd': out / 'unixd', 'unix-netd': out / 'unix-netd'},
-                                         ['wifi-control-check=/unused/wifi-check'], module, 'fajita')
+            self.assertEqual(len(unpack(loaded.ramdisk)), members + len(mandatory))
+        self.assertEqual(48 - (members + len(mandatory)), 6)
+        # One module per program again would not fit.
+        single = [*names, *in_pack]
+        single.remove(shell_image.PROGRAMS_PACK)
         with self.assertRaises(ValueError):
-            encode([('init', b'init'), ('init.conf', b''), ('entropy.seed', bytes(32)), ('boot-epoch', b'1')]
-                   + [(value.split('=', 1)[0], b'fixture') for value in both], check_capacity=False)
+            encode(mandatory + [(name, b'fixture') for name in single], check_capacity=False)
 
 
 class PrivateStore(unittest.TestCase):

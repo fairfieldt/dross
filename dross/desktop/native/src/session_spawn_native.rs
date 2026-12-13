@@ -14,6 +14,8 @@ impl session_spawn::Moved for OwnedHandle {
 struct Native<'a> {
     image: Handle,
     name: &'a str,
+    /// The shared toolkit lent to the program (sys::spawn_with_toolkit), if any.
+    toolkit: Option<Handle>,
     bootstrap: Option<Builder>,
 }
 impl session_spawn::Launch for Native<'_> {
@@ -26,12 +28,11 @@ impl session_spawn::Launch for Native<'_> {
         Ok(unsafe { OwnedHandle::from_raw(raw) })
     }
     fn spawn(&mut self, bootstrap: &OwnedHandle) -> Result<OwnedHandle, Error> {
-        let raw = sys::spawn(
-            self.image,
-            self.name,
-            Some(bootstrap.as_handle().as_raw()),
-            u64::MAX,
-        )?;
+        let boot = Some(bootstrap.as_handle().as_raw());
+        let raw = match self.toolkit {
+            Some(toolkit) => sys::spawn_with_toolkit(self.image, self.name, boot, u64::MAX, None, Some(toolkit)),
+            None => sys::spawn(self.image, self.name, boot, u64::MAX),
+        }?;
         // SAFETY: successful native spawn returns one uniquely owned process;
         // keeping it untyped makes no extra object-type assertion.
         Ok(unsafe { OwnedHandle::from_raw(raw) })
@@ -41,6 +42,7 @@ impl session_spawn::Launch for Native<'_> {
 pub(super) fn native(
     image: Handle,
     name: &str,
+    toolkit: Option<Handle>,
     bootstrap: Builder,
     attachments: Vec<OwnedHandle>,
 ) -> Result<Handle, Error> {
@@ -48,6 +50,7 @@ pub(super) fn native(
         &mut Native {
             image,
             name,
+            toolkit,
             bootstrap: Some(bootstrap),
         },
         attachments,

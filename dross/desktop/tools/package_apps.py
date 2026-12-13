@@ -16,9 +16,13 @@ ROOT = ship.dross
 DESKTOP = ship.desktop
 
 
-def build(out, source_sha, *, musl_libc=None, platform='deck', browser=None):
+def build(out, source_sha, *, musl_libc=None, platform='deck', browser=None, toolkit=None, desktop=None):
     """Every program the catalog ships on `platform` (an x86_64 one), stripped, and its record in apps-manifest.json.
-    `browser` is the browser ELF the image takes as an input (browser_input.py)."""
+    `browser` is the browser ELF the image takes as an input (browser_input.py).
+
+    With `toolkit`, a directory, the native desktop programs among them, and `desktop`'s ({program: its cargo
+    arguments}: the image's own, such as the session and the launcher), are built in one cargo invocation and linked
+    against one shared toolkit there (desktop/tools/toolkit.py); the result holds those too, and oscar-toolkit."""
     environment = dict(os.environ)
     if musl_libc is not None:
         loader = Path(musl_libc).resolve(strict=True)
@@ -27,7 +31,14 @@ def build(out, source_sha, *, musl_libc=None, platform='deck', browser=None):
         environment['DROSS_MUSL_LIBC'] = str(loader)
     subprocess.run([DESKTOP / 'fonts/fetch.sh'], check=True, env=environment)
     subprocess.run([DESKTOP / 'doom/build-musl.sh'], check=True, env=environment)
-    programs = {name: ship.built(name, recipe, directory, env=environment)
+    linked = {}
+    if toolkit is not None:
+        import toolkit as shared
+        wanted = {name: app_catalog.NATIVE_CARGO[name] for name in ship.PROGRAMS if name in app_catalog.NATIVE_CARGO}
+        wanted.update(desktop or {})
+        linked = {name: ship.stripped(Path(path).read_bytes(), env=environment)
+                  for name, path in shared.build('x86_64', wanted, toolkit, environment).items()}
+    programs = {name: linked[name] if name in linked else ship.built(name, recipe, directory, env=environment)
                 for name, (recipe, directory) in ship.PROGRAMS.items() if name not in ship.BUILT_OUTSIDE}
     if browser is None:
         raise ValueError('every image carries the browser: pass the input (browser_input.py)')
@@ -43,7 +54,7 @@ def build(out, source_sha, *, musl_libc=None, platform='deck', browser=None):
         (tailnet / name).write_bytes(data)
     record.update(tailscale_version=ship.TAILSCALE_VERSION,tailscale_archive_sha256=ship.TAILSCALE_SHA256)
     (out / 'apps-manifest.json').write_text(json.dumps(record, indent=2) + '\n')
-    return programs
+    return {**programs, **linked}
 
 
 def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=None, platform='deck'):

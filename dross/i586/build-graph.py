@@ -324,10 +324,13 @@ def main():
     shipped = app_catalog.platform(CATALOG)
     tests = [program for feature in sorted(features) for program in TEST_FEATURES[feature]]
     built = {binary: cargo(package, wanted, binary) for package, wanted, binary in SYSTEM + DRIVERS[args.platform] + tests}
-    built.update({binary: cargo(package, features, binary, desktop=True) for package, features, binary in DESKTOP_PROGRAMS})
     # Every program the platform ships, those it keeps on its data disk included, so that each build proves they all
-    # still build for i586 and hold only a Pentium's instructions.
-    built.update(app_catalog.build(CATALOG))
+    # still build for i586 and hold only a Pentium's instructions. The desktop's own programs and the catalog's native
+    # ones are linked against one shared toolkit (desktop/tools/toolkit.py), a module of its own that every one of them
+    # maps rather than carrying a copy.
+    desktop = {binary: ['-p', package, '--features', wanted, '--bin', binary] for package, wanted, binary in DESKTOP_PROGRAMS}
+    built.update(app_catalog.build(CATALOG, toolkit=out / 'toolkit', desktop=desktop))
+    identity = json.loads((out / 'toolkit/toolkit.json').read_text())['id']
     # The Linux layer (unix/build.py checks what it stages for a Pentium's instructions): unixd and netd run from the
     # bundle, and the root's base is its rootfs.tar.
     run([sys.executable, 'unix/build.py', '--arch', ARCH])
@@ -348,14 +351,19 @@ def main():
     resources.write_bytes(desktop_graph.resources_pack(CATALOG, PAGE))
     # The terminal starts first where the platform ships it.
     start = 'terminal' if any(entry.id == 'terminal' for entry in shipped.entries) else ''
-    # The programs kept on the data disk, which the launcher finds by the image's id for them.
-    disk_id, disk_files = disk_programs({name: module(built[name]) for name in sorted(shipped.disk_programs)})
+    # The programs kept on the data disk, which the launcher finds by the image's id for them, and beside them the
+    # toolkit they were linked against, by its identity (oscar-toolkit.ID): the launcher lends a program the image's
+    # own, or, for one built against another, the one named so.
+    on_disk = {**{name: built[name] for name in shipped.disk_programs},
+               f'{app_catalog.TOOLKIT}.{identity}': built[app_catalog.TOOLKIT]}
+    disk_id, disk_files = disk_programs({name: module(path) for name, path in sorted(on_disk.items())})
     # No Tailscale: there is no tailscaled for 32-bit x86.
     conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog=CATALOG, packs=True, start=start,
                                    fonts=f'@module/{FONTS_MODULE}=fonts-pack',
                                    # The resource service alone asks boot-image for the paged fonts.
                                    resources=f'@module/{RESOURCES_MODULE}=pack' + (' @bootimage=boot-image' if paged else ''),
-                                   tailscale=False, features=features, launcher_extra=f'%disk-programs={disk_id}')
+                                   tailscale=False, toolkit=True, features=features,
+                                   launcher_extra=f'%disk-programs={disk_id}')
     (out / 'init.conf').write_text(conf)
     (out / 'apps.conf').write_bytes(app_catalog.apps_conf(CATALOG))
     carried = {name: path for name, path in built.items() if name not in shipped.disk_programs}
@@ -424,8 +432,9 @@ def main():
     manifest = {'source_sha': args.source_sha, 'platform': args.platform, 'catalog': CATALOG, 'architecture': ARCH,
                 'features': sorted(features),
                 'modules': {name: artifact(staged / name) for name in sorted(packed)},
-                'disk_programs': {name: artifact(path) for name, path in sorted(built.items()) if name in shipped.disk_programs},
+                'disk_programs': {name: artifact(path) for name, path in sorted(on_disk.items())},
                 'disk_programs_id': disk_id,
+                'toolkit': json.loads((out / 'toolkit/toolkit.json').read_text()),
                 'files': {name: artifact(out / name) for name in files},
                 'bundle_budget': BUNDLE_BUDGET}
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')

@@ -23,6 +23,9 @@ from pack import pack
 
 NATIVE = ROOT / 'target/aarch64-unknown-none/release'
 DESKTOP = ROOT / 'desktop/target/aarch64-unknown-none/release'
+# The session's own programs and the apps, linked against one shared toolkit there (desktop/tools/toolkit.py), with
+# the toolkit itself, oscar-toolkit.
+TOOLKIT = ROOT / 'target/phone/toolkit'
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf', 'NotoSans-Bold.ttf']  # Bold: the browser's chrome
 # Portrait panel pixels. A cutout is the camera's WIDTHxHEIGHT at the top edge, centered; corners are the panel's
 # corner radius. Both are estimates from the phones' published dimensions until they're measured on the panels.
@@ -40,6 +43,11 @@ APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('phone')
 # which is an input (browser_input.py).
 SESSION = ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', 'oscar-settingsd', 'oscar-resourced']
 CARGO_APPS = [name for name in RECIPES if name not in SESSION]
+# How cargo builds those of the session's programs that aren't the catalog's (RECIPES has the rest).
+OWN = {'oscar-session': ['-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-session'],
+       'oscar-windowd': ['-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-windowd'],
+       'oscar-launcher': ['-p', 'oscar-launcher', '--features', 'native', '--bin', 'oscar-launcher'],
+       'oscar-keyboard': ['-p', 'oscar-keyboard', '--features', 'native', '--bin', 'oscar-keyboard']}
 # What the phone keeps on its disk rather than in its image (the catalog's `disk`): the browser and its supervisor,
 # Python, and its Linux root with the Linux programs. Once the machine is up, tools/ship.py --missing puts them there
 # over SSH, as a phone's install does after its first boot.
@@ -71,14 +79,13 @@ def build():
                     '--bin', 'unixd', '--bin', 'fsd'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'modemd',
                     '--features', 'native', '--bin', 'modemd'], cwd=ROOT, check=True)
+    # The session's programs and the apps in one cargo invocation, linked against one shared toolkit (TOOLKIT).
+    import toolkit
+    toolkit.build('aarch64', {**{name: list(RECIPES[name][0]) for name in RECIPES}, **OWN}, TOOLKIT, BUILD_ENV)
+    # The check's input program, which init starts: on its own, as a test program.
     subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release',
-                    '--target', 'aarch64-unknown-none', '-p', 'oscar-desktop-native', '-p', 'oscar-launcher',
-                    '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '-p', 'oscar-settingsd', '-p', 'oscar-resources', '--features',
-                    'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native,oscar-ui-native/native,oscar-settingsd/native,'
-                    'oscar-resources/native', '--bins'], cwd=ROOT, check=True)
-    for name, (recipe, _) in [(n, RECIPES[n]) for n in CARGO_APPS]:
-        subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release', *recipe],
-                       cwd=ROOT, env={**os.environ, **BUILD_ENV}, check=True)
+                    '--target', 'aarch64-unknown-none', '-p', 'oscar-ui-native', '--features', 'native',
+                    '--bin', 'oscar-inputcheck'], cwd=ROOT, check=True)
     # powerd's `power` service with a fixed battery, for the status tray: this machine has none.
     subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release', '--target',
                     'aarch64-unknown-none', '-p', 'oscar-tray', '--features', 'native', '--bin', 'tray-power-fake'],
@@ -101,7 +108,22 @@ def configuration(width, height, scale, check=False, cutout=None, browser=''):
                                    resources='@module/resources.pack=pack',
                                    features={'touch', 'browser', *(['check'] if check else [])}, values=values, start='',
                                    launcher_extra=browser,
-                                   tailscale=False, without=[SHIPPED] if check else ())
+                                   tailscale=False, without=[SHIPPED] if check else (), packs=True, toolkit=True)
+
+
+def programs(check):
+    """The image's session programs and apps: {module: file}, the launcher's in its pack (desktop_graph.launcher_packs),
+    and the shared toolkit. The check leaves SHIPPED out."""
+    import desktop_graph
+    carried = {name: TOOLKIT / name for name in [*SESSION, *CARGO_APPS] if not (check and name == SHIPPED)}
+    carried['oscar-toolkit'] = TOOLKIT / 'oscar-toolkit'
+    return desktop_graph.launcher_packs('phone-vm', carried, catalog='phone')
+
+
+def write(path, data):
+    """`data` (bytes, or a file to copy) as `path`, for the bundle."""
+    path.write_bytes(data if isinstance(data, (bytes, bytearray)) else Path(data).read_bytes())
+    return path
 
 
 def resources_pack(work):
@@ -651,7 +673,7 @@ def main():
                       ('tray-power-fake', DESKTOP / 'tray-power-fake'), ('rootfs.tar', root_archive(work, args.check, args.browser)),
                       # The graph's network, which waits for a cable this machine doesn't have.
                       ('unix-netd', UNIX / 'esp/modules/unix-netd'),
-                      *[(name, DESKTOP / name) for name in [*SESSION, *[a for a in CARGO_APPS if not (args.check and a == SHIPPED)]]],
+                      *[(name, write(work / name, data)) for name, data in programs(args.check).items()],
                       *([('oscar-inputcheck',DESKTOP/'oscar-inputcheck')] if args.check else []),
                       *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS], ('resources.pack', resources_pack(work)),
                       *[(name, path) for name, (path, _) in GRANTS.items()], ('init.conf', work / 'init.conf'),
@@ -694,7 +716,7 @@ def main():
         metadata['sources'] = {name: (ROOT / name).read_text() for name in source_files}
         metadata['boot_sha256'] = {str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path): hashlib.sha256(path.read_bytes()).hexdigest()
                                   for path in [ROOT / 'target/dross-aarch64.Image', NATIVE / 'init', NATIVE / 'virtiod',
-                                               *[DESKTOP / name for name in [*SESSION, *CARGO_APPS]],
+                                               *[TOOLKIT / name for name in [*SESSION, *CARGO_APPS, 'oscar-toolkit']],
                                                args.browser]}
         (out / 'run.json').write_text(json.dumps(metadata, indent=2) + '\n')
         with (out / 'qemu-stderr.log').open('wb') as errors:

@@ -78,6 +78,8 @@ USER_DATA_SCRIPT = 'etc/user-data.sh'
 # an image carries; the launcher and the tray are given it.
 PROGRAMS_PACK = 'launcher-programs.pack'
 PACK_WORDS = f'@module/{PROGRAMS_PACK}=programs-pack'
+# The shared toolkit's module (desktop/tools/toolkit.py), which init finds by this name.
+TOOLKIT_MODULE = 'oscar-toolkit'
 FONTS_PACK = 'usr/share/fonts/fonts.pack'
 FONTS_GRANT = f'@/{FONTS_PACK}=fonts-pack'
 # The resource service's files besides the fonts (oscar_resources): CA roots, Scrawl's word list and Ladybird's data,
@@ -503,11 +505,14 @@ def record(name, inputs=(), features=(), data=None):
 
 
 def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT, features=(), inputs=(), values=None, start='terminal', tailscale=True,
-              launcher_extra='', catalog=None, grant_prefix='@module/', read_only=False, packs=False, without=()):
+              launcher_extra='', catalog=None, grant_prefix='@module/', read_only=False, packs=False, without=(),
+              toolkit=False):
     """The platform's init.conf. `fonts` are the font grants of the launcher, the tray and the resource service (the
     root's fonts pack); `resources` the resource service's pack (resources_pack); `values` fill {NAME} in the
     platform's lines ({hostname}, the machine's name in its DHCP requests, is the platform's name unless given);
-    `launcher_extra` is what the image adds for build inputs (the browser's checked assets)."""
+    `launcher_extra` is what the image adds for build inputs (the browser's checked assets). `toolkit`: the image carries
+    the shared toolkit (module TOOLKIT_MODULE, desktop/tools/toolkit.py), which init lends the programs it starts and
+    the launcher, given it, those it starts."""
     data = platform_data(name)
     rotation = display_rotation(data)
     # A driver that isn't a `service` line is a warning until ARCHITECTURE.md's Phase 7 (init_conf_check.py).
@@ -611,6 +616,8 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
         joined(f'service oscar-settingsd %shipped=/oscar/bin/{version}/oscar-settingsd', image_time,
                '@settings=window @settingsadmin=admin @settingsview=services', words(selected, 'settingsd', values)),
         joined('native oscar-session @module/oscar-windowd=module/oscar-windowd @personality=unix-launch @seat=input @launch=launcher',
+               # The window server, and an app the session starts itself, are linked against the image's toolkit.
+               f'@module/{TOOLKIT_MODULE}=toolkit' if toolkit else '',
                '@tray=tray' if tray else '', '@settings=settings %app=none',
                # The firmware's framebuffer; a platform without one (`display = "scanout"`) gives the session a
                # display driver's scanout channel in its `session` words instead.
@@ -626,6 +633,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
                # A shell's `open NAME`, and a Linux program that opens /dev/microphone, ask the session here; init
                # gives unixd the other end.
                '@launch=windowd @services=services @unix-grants=shell-grants @personality=unix-launch', apps, fonts,
+               f'@module/{TOOLKIT_MODULE}=toolkit' if toolkit else '',
                shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
                # No proxy: apps name hosts, tailnet ones among them, through netd's resolver, and reach them over tailscale0.
                f'%start={start}' if start else '', f'%source-path=/disk{files}', f'%image-commit={source_sha[:12]}',
