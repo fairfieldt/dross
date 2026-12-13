@@ -27,6 +27,19 @@ fn input(client: Client, sequence: u32) -> Delivery {
     }
 }
 #[test]
+fn only_idle_without_work_can_wait_longer_than_a_frame() {
+    let mut peers = [connection(1)];
+    assert_eq!(retry_ms(false, false, &peers), 16);
+    assert_eq!(retry_ms(true, true, &peers), 16);
+    assert_eq!(retry_ms(true, false, &peers), 250);
+    peers[0].held.push(input(1, 1).packet);
+    assert_eq!(retry_ms(true, false, &peers), 16);
+    peers[0].held.clear();
+    peers[0].pending.push_back(Pending { packet: input(1, 2).packet, memory: None });
+    assert_eq!(retry_ms(true, false, &peers), 16);
+}
+
+#[test]
 fn writable_peer_accepts_256_input_burst_in_exact_order() {
     let mut clients = vec![connection(1)];
     let mut received = Vec::new();

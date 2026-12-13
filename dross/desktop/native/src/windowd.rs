@@ -132,6 +132,17 @@ struct Connection {
     dead: bool,
     fault: Option<CloseReason>,
 }
+/// Channel bindings wake on readable input, not on a client becoming writable. Keep
+/// the frame-rate retry for any outstanding work. When quiet, only the minute clock
+/// needs periodic attention; one last short wait covers a coalesced notification.
+fn retry_ms(quiet: bool, rendering: bool, connections: &[Connection]) -> u64 {
+    if !quiet || rendering || connections.iter().any(|c| c.dead || !c.held.is_empty() || !c.pending.is_empty()) {
+        16
+    } else {
+        250
+    }
+}
+
 fn mark_dead(connection: &mut Connection, reason: CloseReason) {
     connection.dead = true;
     if connection.fault.is_none() {
@@ -1396,6 +1407,7 @@ fn run_common(
     let mut touch_latency = oscar_desktop::latency::Samples::default();
     // The newest seat input's number (crate::trace), which what it causes carries to the client.
     let mut seat_number = 0u32;
+    let mut quiet = false;
     loop {
         match read(control, &mut bytes, 0) {
             Err(e) if idle(e) => {}
@@ -1917,7 +1929,8 @@ fn run_common(
                 Err(_) => settings = None,
             }
         }
-        let first = server.is_dirty() && !presented;
+        let drawing_now = server.is_dirty();
+        let first = drawing_now && !presented;
         if let Some(channel) = activity.filter(|_| server.is_dirty() && drawing.frame(sys::clock())) {
             let _ = sys::channel_write(channel, b"drew", &[]);
         }
@@ -1931,12 +1944,12 @@ fn run_common(
         }
         let done = core::mem::take(&mut display.frames.done);
         queue(&mut connections, done);
-        // A deadline also retries backpressure: channel bindings signal readable,
-        // not writable. Rendering adapters must bound any GPU waits.
-        let wake = sys::after_ms(16).min(repeat.deadline().unwrap_or(u64::MAX)).min(server.power_deadline().unwrap_or(u64::MAX));
+        let rendering = drawing_now || server.is_dirty() || !display.frames.read.is_empty();
+        let retry = retry_ms(quiet, rendering, &connections);
+        let wake = sys::after_ms(retry).min(repeat.deadline().unwrap_or(u64::MAX)).min(server.power_deadline().unwrap_or(u64::MAX));
         match sys::notify_wait(notify, wake) {
-            Ok(_) => {}
-            Err(e) if idle(e) => {}
+            Ok(_) => quiet = false,
+            Err(e) if idle(e) => quiet = true,
             Err(_) => return 1,
         }
     }
