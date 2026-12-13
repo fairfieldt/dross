@@ -619,6 +619,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hoki-hw"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "i8042d"
 version = "0.1.0"
 dependencies = [

@@ -1,8 +1,8 @@
-//! GICv3 backend: mask a delivered source until its owner's ACK. Sources are INTIDs.
+//! GICv2 and GICv3 backend: mask a delivered source until its owner's ACK. Sources are INTIDs.
 use crate::ipc::Notification;
 use alloc::sync::Arc;
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use dross_abi::{Error, io};
 use spin::Mutex;
 const SOURCES_MAX: usize = 1020;
@@ -14,7 +14,9 @@ const GICD_ISPENDR: u64 = 0x200;
 const GICD_ISACTIVER: u64 = 0x300;
 const GICD_ICACTIVER: u64 = 0x380;
 const GICD_IPRIORITYR: u64 = 0x400;
+const GICD_ITARGETSR: u64 = 0x800;
 const GICD_ICFGR: u64 = 0xc00;
+const GICD_SGIR: u64 = 0xf00;
 /// What Linux uses, so that firmware's own priorities, if any, stay above them.
 const PRIORITY: u32 = 0xa0a0a0a0;
 const GICD_IGROUPR: u64 = 0x80;
@@ -23,10 +25,18 @@ const GICD_RWP: u32 = 1 << 31;
 const GICR_TYPER: u64 = 8;
 const GICR_WAKER: u64 = 0x14;
 const GICR_SGI: u64 = 0x10000;
+const GICC_CTLR: u64 = 0x000;
+const GICC_PMR: u64 = 0x004;
+const GICC_BPR: u64 = 0x008;
+const GICC_IAR: u64 = 0x00c;
+const GICC_EOIR: u64 = 0x010;
+static GICV2: AtomicBool = AtomicBool::new(false);
 static DIST: AtomicU64 = AtomicU64::new(0);
+static GICC: AtomicU64 = AtomicU64::new(0);
 static REDIST: AtomicU64 = AtomicU64::new(0);
 static REDIST_BYTES: AtomicU64 = AtomicU64::new(0);
 static TIMER: AtomicU64 = AtomicU64::new(27);
+static GICV2_TARGETS: [AtomicU8; 8] = [const { AtomicU8::new(0) }; 8];
 struct Binding {
     notification: Arc<Notification>,
     bits: u64,
@@ -34,10 +44,16 @@ struct Binding {
     poll_only: bool,
 }
 static SOURCES: Mutex<[Option<Binding>; SOURCES_MAX]> = Mutex::new([const { None }; SOURCES_MAX]);
+fn is_v2() -> bool {
+    GICV2.load(Ordering::Relaxed)
+}
 fn dist() -> u64 {
     DIST.load(Ordering::Relaxed)
 }
 fn wait_dist() {
+    if is_v2() {
+        return;
+    }
     let until = crate::platform::ticks().saturating_add(crate::time::tick_hz());
     while io::read32(dist() + GICD_CTLR) & GICD_RWP != 0 {
         assert!(
@@ -57,25 +73,32 @@ fn enable(source: u32, on: bool) {
         wait_dist();
     }
 }
-fn eoi(id: u64) {
-    unsafe {
-        asm!("msr s3_0_c12_c12_1, {}", "isb", in(reg) id);
+fn eoi(iar: u64) {
+    if is_v2() {
+        io::write32(GICC.load(Ordering::Relaxed) + GICC_EOIR, iar as u32);
+    } else {
+        unsafe {
+            asm!("msr s3_0_c12_c12_1, {}", "isb", in(reg) iar);
+        }
+    }
+}
+fn route_spi(source: u32, cpu_index: usize, affinity: u64) {
+    if is_v2() {
+        let mask = GICV2_TARGETS
+            .get(cpu_index)
+            .map(|m| m.load(Ordering::Relaxed))
+            .filter(|&m| m != 0)
+            .unwrap_or_else(|| 1u8.wrapping_shl((cpu_index & 7) as u32));
+        let reg = dist() + GICD_ITARGETSR + (source & !3) as u64;
+        let shift = (source & 3) * 8;
+        let val = (io::read32(reg) & !(0xff << shift)) | ((mask as u32) << shift);
+        io::write32(reg, val);
+    } else {
+        let route = (affinity & 0xff_ffff) | (affinity >> 24) << 32;
+        io::write64(dist() + GICD_IROUTER + (source - FIRST_SPI) as u64 * 8, route);
     }
 }
 pub fn init(fdt: &fdt::Fdt<'_>) {
-    let gic = fdt.find_compatible(&["arm,gic-v3"]).expect("GICv3");
-    let mut regs = gic.reg().unwrap();
-    let d = regs.next().unwrap();
-    let r = regs.next().unwrap();
-    DIST.store(
-        crate::mem::map_mmio(d.starting_address as u64, d.size.unwrap() as u64),
-        Ordering::Relaxed,
-    );
-    REDIST.store(
-        crate::mem::map_mmio(r.starting_address as u64, r.size.unwrap() as u64),
-        Ordering::Relaxed,
-    );
-    REDIST_BYTES.store(r.size.unwrap() as u64, Ordering::Relaxed);
     // The architected timer's interrupts are secure, non-secure, virtual, hypervisor; each is 3 cells.
     if let Some(cells) = fdt
         .find_compatible(&["arm,armv8-timer"])
@@ -87,14 +110,75 @@ pub fn init(fdt: &fdt::Fdt<'_>) {
             Ordering::Relaxed,
         );
     }
+    if let Some(gic) = fdt.find_compatible(&["arm,gic-v3"]) {
+        let mut regs = gic.reg().unwrap();
+        let d = regs.next().unwrap();
+        let r = regs.next().unwrap();
+        DIST.store(
+            crate::mem::map_mmio(d.starting_address as u64, d.size.unwrap() as u64),
+            Ordering::Relaxed,
+        );
+        REDIST.store(
+            crate::mem::map_mmio(r.starting_address as u64, r.size.unwrap() as u64),
+            Ordering::Relaxed,
+        );
+        REDIST_BYTES.store(r.size.unwrap() as u64, Ordering::Relaxed);
+        io::write32(dist() + GICD_CTLR, 0);
+        wait_dist();
+        let lines = ((io::read32(dist() + 4) & 31) + 1) * 32;
+        let mut word = FIRST_SPI / 32;
+        while word < lines / 32 {
+            // Group 1, masked and inactive, whatever firmware left. Level-triggered until `configure` says otherwise.
+            let at = word as u64 * 4;
+            io::write32(dist() + GICD_IGROUPR + at, u32::MAX);
+            io::write32(dist() + GICD_ICENABLER + at, u32::MAX);
+            io::write32(dist() + GICD_ICACTIVER + at, u32::MAX);
+            for quarter in 0..8 {
+                io::write32(
+                    dist() + GICD_IPRIORITYR + word as u64 * 32 + quarter * 4,
+                    PRIORITY,
+                );
+            }
+            io::write32(dist() + GICD_ICFGR + at * 2, 0);
+            io::write32(dist() + GICD_ICFGR + at * 2 + 4, 0);
+            word += 1;
+        }
+        wait_dist();
+        // Affinity routing, both groups' enables.
+        io::write32(dist() + GICD_CTLR, 1 << 4 | 1 << 1 | 1);
+        wait_dist();
+        return;
+    }
+    let gic = fdt
+        .find_compatible(&[
+            "qcom,msm-qgic2",
+            "arm,gic-400",
+            "arm,cortex-a15-gic",
+            "arm,cortex-a7-gic",
+        ])
+        .expect("GICv2 or GICv3");
+    let mut regs = gic.reg().unwrap();
+    let d = regs.next().unwrap();
+    let c = regs.next().unwrap();
+    GICV2.store(true, Ordering::Relaxed);
+    DIST.store(
+        crate::mem::map_mmio(d.starting_address as u64, (d.size.unwrap() as u64).max(4096)),
+        Ordering::Relaxed,
+    );
+    GICC.store(
+        crate::mem::map_mmio(c.starting_address as u64, (c.size.unwrap() as u64).max(4096)),
+        Ordering::Relaxed,
+    );
     io::write32(dist() + GICD_CTLR, 0);
-    wait_dist();
     let lines = ((io::read32(dist() + 4) & 31) + 1) * 32;
+    let mut boot_mask = io::read32(dist() + GICD_ITARGETSR) & 0xff;
+    if boot_mask == 0 {
+        boot_mask = 1;
+    }
+    let target_word = boot_mask * 0x0101_0101;
     let mut word = FIRST_SPI / 32;
     while word < lines / 32 {
-        // Group 1, masked and inactive, whatever firmware left. Level-triggered until `configure` says otherwise.
         let at = word as u64 * 4;
-        io::write32(dist() + GICD_IGROUPR + at, u32::MAX);
         io::write32(dist() + GICD_ICENABLER + at, u32::MAX);
         io::write32(dist() + GICD_ICACTIVER + at, u32::MAX);
         for quarter in 0..8 {
@@ -102,18 +186,44 @@ pub fn init(fdt: &fdt::Fdt<'_>) {
                 dist() + GICD_IPRIORITYR + word as u64 * 32 + quarter * 4,
                 PRIORITY,
             );
+            io::write32(
+                dist() + GICD_ITARGETSR + word as u64 * 32 + quarter * 4,
+                target_word,
+            );
         }
         io::write32(dist() + GICD_ICFGR + at * 2, 0);
         io::write32(dist() + GICD_ICFGR + at * 2 + 4, 0);
         word += 1;
     }
-    wait_dist();
-    // Affinity routing, both groups' enables.
-    io::write32(dist() + GICD_CTLR, 1 << 4 | 1 << 1 | 1);
-    wait_dist();
+    // Enable Group 0 (Secure QEMU) and Group 1 (Non-Secure hardware).
+    io::write32(dist() + GICD_CTLR, 3);
 }
-/// This CPU's redistributor and CPU interface, and its timer and scheduling interrupts.
+/// This CPU's redistributor (GICv3) or CPU interface (GICv2), and its timer and scheduling interrupts.
 pub fn init_cpu() {
+    if is_v2() {
+        let idx = crate::cpu::this().index as usize;
+        let mut mask = (io::read32(dist() + GICD_ITARGETSR) & 0xff) as u8;
+        if mask == 0 {
+            mask = 1u8.wrapping_shl((idx & 7) as u32);
+        }
+        if let Some(slot) = GICV2_TARGETS.get(idx) {
+            slot.store(mask, Ordering::Relaxed);
+        }
+        // Banked SGI/PPI registers at word 0 of the distributor.
+        io::write32(dist() + GICD_ICENABLER, 0xffff_0000);
+        io::write32(dist() + GICD_ICACTIVER, u32::MAX);
+        for quarter in 0..8 {
+            io::write32(dist() + GICD_IPRIORITYR + quarter * 4, PRIORITY);
+        }
+        let timer = TIMER.load(Ordering::Relaxed) as u32;
+        io::write32(dist() + GICD_ISENABLER, 0x0000_ffff | (1 << timer));
+        let gicc = GICC.load(Ordering::Relaxed);
+        io::write32(gicc + GICC_PMR, 0xf0);
+        io::write32(gicc + GICC_BPR, 0);
+        io::write32(gicc + GICC_CTLR, 3);
+        crate::generic_timer::disarm();
+        return;
+    }
     let affinity = crate::cpu::this().hw_id as u64;
     let base = REDIST.load(Ordering::Relaxed);
     let mut at = base;
@@ -218,13 +328,8 @@ pub fn enable_kernel_irq(source: u32) -> Result<(), Error> {
         return Err(Error::Busy);
     }
     let target = crate::cpu::get(0).ok_or(Error::NotFound)?;
-    let affinity = target.hw_id as u64;
-    let route = (affinity & 0xff_ffff) | (affinity >> 24) << 32;
     configure(source, false);
-    io::write64(
-        dist() + GICD_IROUTER + (source - FIRST_SPI) as u64 * 8,
-        route,
-    );
+    route_spi(source, 0, target.hw_id as u64);
     enable(source, true);
     Ok(())
 }
@@ -248,8 +353,7 @@ pub fn cascade_route(source: u32) -> Result<(), Error> {
     drop(sources);
     enable(source, false);
     configure(source, false);
-    let affinity = target.hw_id as u64;
-    io::write64(dist() + GICD_IROUTER + (source - FIRST_SPI) as u64 * 8, (affinity & 0xff_ffff) | (affinity >> 24) << 32);
+    route_spi(source, 0, target.hw_id as u64);
     Ok(())
 }
 pub fn cascade_line(source: u32, on: bool) {
@@ -310,7 +414,7 @@ impl MaskedInterrupt {
         let deadline = crate::time::now_ns()
             .checked_add(100_000_000)
             .ok_or(Error::OutOfRange)?;
-        while io::read32(dist() + GICD_CTLR) & GICD_RWP != 0 {
+        while !is_v2() && io::read32(dist() + GICD_CTLR) & GICD_RWP != 0 {
             verify()?;
             if crate::time::now_ns() >= deadline {
                 return Err(Error::TimedOut);
@@ -394,12 +498,7 @@ impl Interrupt {
             masked: false,
             poll_only: false,
         });
-        let affinity = target.hw_id as u64;
-        let route = (affinity & 0xff_ffff) | (affinity >> 24) << 32;
-        io::write64(
-            dist() + GICD_IROUTER + (source - FIRST_SPI) as u64 * 8,
-            route,
-        );
+        route_spi(source, cpu as usize, target.hw_id as u64);
         enable(source, true);
         Ok(Self { source })
     }
@@ -441,15 +540,21 @@ impl Drop for Interrupt {
 }
 pub fn dispatch() {
     for _ in 0..32 {
-        let id: u64;
-        unsafe {
-            asm!("mrs {}, s3_0_c12_c12_0", out(reg) id);
-        }
+        let iar: u64 = if is_v2() {
+            io::read32(GICC.load(Ordering::Relaxed) + GICC_IAR) as u64
+        } else {
+            let v: u64;
+            unsafe {
+                asm!("mrs {}, s3_0_c12_c12_0", out(reg) v);
+            }
+            v
+        };
+        let id = if is_v2() { iar & 0x3ff } else { iar };
         if id >= SOURCES_MAX as u64 {
             break;
         }
         if id < 16 {
-            eoi(id);
+            eoi(iar);
             #[cfg(feature="enchilada-codec-cutoffcheck")]
             crate::board::qcom_codec_deadline::service();
             crate::barrier::acknowledge();
@@ -463,12 +568,12 @@ pub fn dispatch() {
             crate::board::audio_cutoff::timer_irq(entry_ns);
             #[cfg(feature="memory-retirement-fixture")]
             crate::memory::fixture::timer_irq(entry_ns);
-            eoi(id);
+            eoi(iar);
             crate::sched::timer_interrupt();
         } else if crate::board::qcom_tlmm_irq::owns(id as u32) {
             // A cascaded controller: masked while it finds which pins fired; it says whether to unmask now.
             enable(id as u32, false);
-            eoi(id);
+            eoi(iar);
             if crate::board::qcom_tlmm_irq::fire() {
                 enable(id as u32, true);
             }
@@ -476,7 +581,7 @@ pub fn dispatch() {
             // The backend records its context fault and retains DMA backing.
             // Keep a faulting source masked; never hand it to a user ACK path.
             enable(id as u32, false);
-            eoi(id);
+            eoi(iar);
             crate::iommu::handle_fault(id as u32);
         } else {
             let mut delivery = None;
@@ -488,7 +593,7 @@ pub fn dispatch() {
                     delivery = Some((b.notification.clone(), b.bits));
                 }
             }
-            eoi(id);
+            eoi(iar);
             if let Some((n, bits)) = delivery {
                 n.signal(bits);
             }
@@ -497,6 +602,25 @@ pub fn dispatch() {
 }
 /// A software-generated interrupt to the CPU with MPIDR affinity `affinity` (packed Aff3.Aff2.Aff1.Aff0).
 pub fn send_ipi(affinity: u32, sgi: u64) {
+    if is_v2() {
+        let mut mask = 0u8;
+        for i in 0..8 {
+            if let Some(cpu) = crate::cpu::get(i) {
+                if cpu.hw_id == affinity {
+                    mask = GICV2_TARGETS[i].load(Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+        if mask == 0 {
+            mask = 1u8.wrapping_shl(affinity & 7);
+        }
+        unsafe {
+            asm!("dsb ishst", options(nostack, preserves_flags));
+        }
+        io::write32(dist() + GICD_SGIR, ((mask as u32) << 16) | (sgi as u32 & 0xf));
+        return;
+    }
     let value = (affinity as u64 >> 8 & 0xff) << 16
         | (affinity as u64 >> 16 & 0xff) << 32
         | (affinity as u64 >> 24 & 0xff) << 48

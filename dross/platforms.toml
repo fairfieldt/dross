@@ -241,3 +241,10 @@ install = "none"
 run = "vm"
 vm = { host = "voyage.tdf.sh", kind = "vaio-vm" }  # KVM; SSH over QEMU's usb-net (i586/run-vm.py --ssh), which stop uses for `reboot`
 ssh_key = "unix/target/i586/test-client"   # unix/build.py's test client: the image's root authorized_keys
+
+[targets.hoki]
+description = "Fossil Gen 6 smartwatch (hoki, SDM429W): Dross GICv2 kernel + Oscar watch face, honeycomb app launcher and PM660/Raydium hardware demos"
+builder = "pinkerton"
+image = "hoki"
+install = "none"
+run = "hoki-fastboot"

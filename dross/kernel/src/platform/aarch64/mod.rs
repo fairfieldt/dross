@@ -8,6 +8,7 @@ pub(crate) mod pmgr_survey;
 #[cfg(feature = "apple-restart-qualification")]
 mod restart_qualification;
 mod qcom;
+pub(crate) mod qcom_hoki;
 pub(crate) mod qcom_power;
 mod qcom_mss_io;
 mod qcom_mss_power;
@@ -401,6 +402,7 @@ fn start_framebuffer(framebuffer: &bootinfo::Framebuffer) {
     }
 }
 pub fn uart_put(b: u8) {
+    qcom_hoki::ramoops_put(b);
     let base = UART.load(Ordering::Relaxed);
     if base == 0 {
         return;
@@ -475,7 +477,13 @@ pub mod power {
     pub fn set_restart_reason(reason: u64) -> Result<(), dross_abi::Error> {
         match reason {
             dross_abi::restart::NORMAL => Ok(()),
-            dross_abi::restart::BOOTLOADER => super::qcom_pmic::restart_reason(),
+            dross_abi::restart::BOOTLOADER => {
+                if super::qcom_hoki::active() {
+                    super::qcom_hoki::restart_bootloader()
+                } else {
+                    super::qcom_pmic::restart_reason()
+                }
+            }
             _ => Err(dross_abi::Error::NotSupported),
         }
     }
@@ -504,6 +512,7 @@ pub mod power {
     pub(super) fn psci_reset() -> ! {
         super::watchdog::reboot_if_present();
         psci(SYSTEM_RESET, 0, 0, 0);
+        super::qcom_hoki::pshold_reset();
         cpu::halt_forever()
     }
     /// QEMU exits zero whichever way a PSCI shutdown went, so the log says which. Off a phone would look dead, so one
@@ -579,11 +588,24 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     }
     // Firmware supplied a trusted FDT in RAM, already mapped. It's kept from allocation below.
     let fdt = unsafe { boot::tree(mem::virt(dtb) as *mut u8, TREE_LIMIT as usize) };
+    qcom_hoki::init_ramoops(
+        &fdt,
+        core::ptr::addr_of_mut!(KERNEL_L0) as *mut u64,
+        IMAGE_OFFSET.load(Ordering::Relaxed),
+    );
     #[cfg(feature="cold-progress-fixture")]
     pcie_dma::progress_fixture::assert_qemu(&fdt);
-    let hz: u64;
+    let mut hz: u64;
     unsafe {
         asm!("mrs {}, cntfrq_el0", out(reg) hz);
+    }
+    if hz == 0 {
+        hz = fdt
+            .find_compatible(&["arm,armv8-timer"])
+            .and_then(|t| t.property("clock-frequency"))
+            .and_then(|p| p.as_usize())
+            .map(|v| v as u64)
+            .unwrap_or(0);
     }
     assert!(hz > 0);
     UART_WAIT_TICKS.store(hz.div_ceil(10), Ordering::Relaxed);
@@ -622,6 +644,7 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
             crate::dma_noncached::publish(base);
         }
     }
+    qcom_hoki::init_early(&fdt, board.framebuffer.as_ref());
     if let Some(framebuffer) = &board.framebuffer {
         start_framebuffer(framebuffer);
     }

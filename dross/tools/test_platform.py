@@ -21,7 +21,7 @@ platform = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(platform)
 
 INSTALL = {'none', 'hallow-drossboot', 'disk-tools', 'indite-grub', 'deck-sd', 'vaio-xp', 'vaio-dross'}
-RUN = {'five-desktop', 'hallow-ram', 'indite-installed', 'deck-sd', 'vm', 'vaio-xp', 'vaio-dross'}
+RUN = {'five-desktop', 'hallow-ram', 'indite-installed', 'deck-sd', 'hoki-fastboot', 'vm', 'vaio-xp', 'vaio-dross'}
 
 
 class Config(unittest.TestCase):
@@ -69,6 +69,13 @@ class Config(unittest.TestCase):
         self.assertFalse(any(a.startswith('/usr/') or a.startswith('/System') for a in args))
         for gone in ('--agx', '--wifi', '--mic', '--camera', '--audio', '--no-bluetooth', '--dcp'):
             self.assertNotIn(gone, args)
+
+    def test_hoki_builds_on_pinkerton_with_no_external_paths(self):
+        hoki = platform.TARGETS['hoki']
+        self.assertEqual(hoki.get('builder'), 'pinkerton')
+        self.assertEqual(hoki['image'], 'hoki')
+        self.assertEqual(hoki['install'], 'none')
+        self.assertEqual(hoki['run'], 'hoki-fastboot')
 
     def test_every_run_method_reports_ready(self):
         # A VM's session reports on its host, through tools/vm_session.py, not through files here; nothing reports

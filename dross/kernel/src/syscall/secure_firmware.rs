@@ -26,6 +26,25 @@ const GRANTED: u32 = rights::READ | rights::WRITE | rights::MAP | rights::TRANSF
 
 pub(super) fn secure_firmware(p: &Arc<Process>, incoming: &mut IncomingHandles, a: [u64; 6]) -> Result<u64, Error> {
     let operation = a[1];
+    // Fossil Gen 6 (hoki) scoped PAS operations (ADSP=1, Modem=4, WCNSS=6) on fixed no-map regions.
+    if a[3..].iter().all(|&n| n == 0) {
+        let is_hoki_pas = {
+            let table = p.handles.lock();
+            table.get(handle(a[0])?).ok().is_some_and(|e| {
+                e.rights & rights::WRITE != 0
+                    && matches!(
+                        &e.object,
+                        Object::Resource(r)
+                            if r.kind == crate::resource::Kind::SecureFirmware
+                                && r.base == crate::board::qcom_hoki::HOKI_ADSP_PAS_SCOPE
+                    )
+            })
+        };
+        if is_hoki_pas {
+            let pas_id = if a[2] == 0 { 1 } else { a[2] };
+            return crate::board::qcom_hoki::pas_op(pas_id, operation);
+        }
+    }
     // WLAN's two operations, on its resource rather than a session (dross_abi::secure_firmware::WLAN).
     if matches!(operation, sf::WLAN_POWER | sf::WLAN_ASSIGN) {
         if a[5] != 0 {

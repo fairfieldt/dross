@@ -149,6 +149,7 @@ pub(super) fn collection(description: String, mut grants: Vec<Entry>, platform: 
 
 fn direct_resources(fdt: &fdt::Fdt<'_>, profiles: J413, rotation: Option<bootinfo::splash::Rotation>, text: &mut String, handles: &mut Vec<Entry>) {
     super::qcom::resources(fdt, text, handles);
+    super::qcom_hoki::resources(fdt, text, handles);
     usb_resources(fdt, text, handles);
     super::typec::resources(fdt, text, handles);
     mtp_resources(fdt, text, handles);
