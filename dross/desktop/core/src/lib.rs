@@ -11,6 +11,7 @@ pub mod keyboard;
 pub mod latency;
 pub mod layouts;
 pub mod pack;
+pub mod pixels;
 pub mod popup;
 pub mod protocol;
 pub mod seat;

@@ -275,3 +275,40 @@ fn two_rates_agree_within_a_part_in_200() {
     assert!(!steady(300_000_000, 867_000_000));
     assert!(!steady(0, 0));
 }
+
+#[test]
+fn residency_puts_each_span_at_its_speed_and_says_how_much_ran() {
+    let mut r = Residency::new();
+    // 1000 ticks in all: 900 at 367 MHz (50 running, 850 halted), 100 at 867 MHz (80 running, 20 halted).
+    r.span(367, 50, false);
+    r.span(367, 850, true);
+    r.span(867, 80, false);
+    r.span(867, 20, true);
+    // A floor held for 100 ticks (powerd's hold), set twice; the rest of the time under the whole range.
+    r.window(900, false, true);
+    r.window(100, true, true);
+    let mut line = std::string::String::new();
+    r.report(&mut line, 1000);
+    assert_eq!(line, "; at MHz: 867 10.0% (busy 8.0%), 367 90.0% (busy 5.0%); 1 changes; floor held 10.0%, 2 sets");
+    // The next line starts empty but keeps the last speed: a look at another counts as a change.
+    let mut line = std::string::String::new();
+    r.span(533, 10, false);
+    r.report(&mut line, 10);
+    assert_eq!(line, "; at MHz: 533 100.0% (busy 100.0%); 1 changes; floor held 0.0%, 0 sets");
+}
+
+#[test]
+fn residency_keeps_eight_speeds_apart_and_the_rest_together() {
+    let mut r = Residency::new();
+    for (n, mhz) in [300, 367, 433, 533, 600, 667, 733, 800, 867, 900].into_iter().enumerate() {
+        r.span(mhz, 10 + n as u64, true);
+    }
+    let mut line = std::string::String::new();
+    r.report(&mut line, 145);
+    assert!(line.starts_with("; at MHz: 800 11.7% (busy 0.0%), 733 11.0% (busy 0.0%),"), "{line}");
+    assert!(line.contains(", 300 6.8% (busy 0.0%), others 25.5%; 9 changes"), "{line}");
+    // Nothing over no time divides by nothing.
+    let mut line = std::string::String::new();
+    Residency::new().report(&mut line, 0);
+    assert_eq!(line, "; at MHz:; 0 changes; floor held 0.0%, 0 sets");
+}

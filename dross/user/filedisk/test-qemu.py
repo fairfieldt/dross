@@ -135,8 +135,9 @@ reboot
 '''
 # The views case: the VAIO's line, a served file of D: and one of C: with a copy between them, and a block view of
 # the D: file after them. The copy is asked for (mb86393d %stage=0), boot.img written through and its view read
-# (boot-update), after filedisk's restart and atad's too. Before the restarts, a write through the view is refused,
-# and the rollback marker, set and cleared through boot.img, shows through the view each time.
+# (boot-update) through a 64 KiB window (`%window4`, as the VAIO's boot-image view), after filedisk's restart and
+# atad's too. Before the restarts, a write through the view is refused, and the rollback marker, set and cleared
+# through boot.img, shows through the view each time.
 VIEWS_STEPS = [('filedisk', ''), ('atad', '')]
 FETCH = 'native-check mb86393d 0 @+microcode=microcode %stage=0'
 VIEW_STATUS = 'native-check boot-update 0 @+bootview=block %command=status'
@@ -144,7 +145,7 @@ VIEW_WRITE = 'native-check boot-update 1 @+bootview=block %command=check-write'
 SLOT_COMMAND = 'native-check boot-update 0 @+boot=block %command={0}'
 VIEWS_CONF = COMMON + 'channel boot\nchannel microcode\nchannel bootview\n' + \
     ''.join(f'channel c{i}\ninitctl c{i}\n' for i in range(len(VIEWS_STEPS) + 1)) + \
-    f'''service filedisk @disk=block @boot=disk %file=/dross/boot.img %partition=5 %writable=1 @microcode=copy2 %file2={COPY_PATH} %partition2=1 @file=disk3 %file3=/dross/data.img %partition3=1 %writable3=1 @bootview=view4 %file4=/dross/boot.img %partition4=5
+    f'''service filedisk @disk=block @boot=disk %file=/dross/boot.img %partition=5 %writable=1 @microcode=copy2 %file2={COPY_PATH} %partition2=1 @file=disk3 %file3=/dross/data.img %partition3=1 %writable3=1 @bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536
 broker @fsadmin=admin/files
 {FSD} %writable=1
 wait fsready 30000
@@ -162,7 +163,7 @@ wait fsready 30000
 reboot
 '''
 COPIED = r'mb86393: stage 0: filedisk copied 171392 bytes, SHA-256 {copy_sha256}: not the microcode this driver knows'
-VIEW_SERVING = r"filedisk: run {0}, generation 0x[0-9a-f]+: serving /dross/boot\.img as a read-only view: partition 5 .*; {1}"
+VIEW_SERVING = r"filedisk: run {0}, generation 0x[0-9a-f]+: serving /dross/boot\.img as a read-only view: partition 5 .*; {1} of 64 KiB"
 ROLLBACK = BOOT_STATUS.format(BOOT_IMAGE, PREVIOUS_IMAGE, 'true')
 VIEWS_WANTED = [
     r'filedisk: partition 5: NTFS, holds /dross/boot\.img',

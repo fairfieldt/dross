@@ -2,7 +2,10 @@
 """The x86 QEMU desktop (`cargo xtask image x86-vm`): the one desktop graph on desktop/oscar/platforms/x86-vm.toml's
 devices, with the catalog's apps for `x86-vm`. Writes OUT/DROSS.EFI (the loader with the kernel and modules),
 OUT/data.img (the NVMe drive's first contents), OUT/init.conf and OUT/manifest.json. Run it with
-desktop/tools/run-x86-vm.py on an x86_64 host with KVM. Software only: QEMU gives programs no GPU."""
+desktop/tools/run-x86-vm.py on an x86_64 host with KVM. Software only: QEMU gives programs no GPU.
+
+--camera-fake, for tests only, adds x86-vm.toml's [features.camera-fake]: camera-fake's test pattern as the camera
+(desktop/photobooth/test-vm.py). No target passes it."""
 import argparse
 import hashlib
 import io
@@ -84,6 +87,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--source-sha', required=True)
     browser_input.add_arguments(parser, 'x86_64')
+    parser.add_argument('--camera-fake', action='store_true',
+                        help="tests only: camera-fake's test pattern as the camera (x86-vm.toml [features.camera-fake])")
     args = parser.parse_args()
     browser_input.resolve(parser, args, 'x86_64')
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
@@ -97,6 +102,9 @@ def main():
     run(['cargo', 'build', '--locked', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '-p', 'fsd', '-p', 'powerd', *release])
     for driver in ['nvmed', 'audiod']:
         run(['cargo', 'build', '--locked', '-p', driver, '--features', 'native', '--bin', driver, *release])
+    tests = ['camera-fake'] if args.camera_fake else []
+    if args.camera_fake:
+        run(['cargo', 'build', '--locked', '-p', 'oscar-camera', '--features', 'native', '--bin', 'camera-fake', *release])
     for package_name in ['oscar-desktop-native', 'oscar-launcher']:
         run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '-p', package_name,
              '--features', 'native', '--bins', *release])
@@ -113,13 +121,14 @@ def main():
     tailnet = tailnet_fetch.fetch('x86_64', WORK / 'tailnet')
 
     # The one desktop graph, with this platform's devices.
-    conf = desktop_graph.init_conf(PLATFORM, source_sha=args.source_sha, packs=True, features={'browser'},
+    features = {'browser', *(['camera-fake'] if args.camera_fake else [])}
+    conf = desktop_graph.init_conf(PLATFORM, source_sha=args.source_sha, packs=True, features=features,
                                    launcher_extra=browser_input.launcher_words())
     (out / 'init.conf').write_text(conf)
     rootfs = WORK / 'rootfs.tar'
     root_archive(rootfs, tailnet)
     files = {'dross.elf': (UNIX / 'esp/dross.elf').read_bytes()}
-    files.update({name: (NATIVE / name).read_bytes() for name in DRIVERS})
+    files.update({name: (NATIVE / name).read_bytes() for name in DRIVERS + tests})
     files.update({name: (UNIX / 'esp/modules' / name).read_bytes() for name in ['unixd', 'serviced', 'unix-netd', 'unix-nic']})
     files.update({name: (DESKTOP / name).read_bytes() for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher']})
     files.update({name: Path(binary).read_bytes() for name, binary in sorted(apps.items())})

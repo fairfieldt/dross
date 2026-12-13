@@ -19,7 +19,10 @@ apps' data and the programs the catalog keeps on the disk) and manifest.json; fo
 GRUB, the kernel and the bundle on a FAT32 boot partition, data.img as partition 2), for vaio boot.bin, g2ldr and
 g2ldr.mbr: the image for the VAIO's boot slots (a tar of the kernel and the bundle, which GRUB opens with `loopback`:
 BOOT_IMAGE), and GRUB as Windows XP's loader starts it, from C: (i586/grub.py). Both need GRUB's grub-mkimage, so these targets build
-on a Linux builder."""
+on a Linux builder.
+
+--camera-fake, for vaio-vm and for tests only, adds vaio-vm.toml's [features.camera-fake]: camera-fake's test pattern as
+the camera (desktop/photobooth/test-vm.py). No target passes it."""
 import argparse
 import hashlib
 import io
@@ -62,6 +65,8 @@ DRIVERS = {
         ('i8042d', '', 'i8042d'),
         # The primary master on QEMU's PIIX.
         ('atad', '', 'atad'),
+        # The paged files of the boot slots' image, on the primary slave.
+        ('boot-slots', 'native', 'boot-image'),
         # ACPI on QEMU's pc: the SCI and the power button.
         ('acpid', '', 'acpid'),
         # QEMU's RV100 at the panel's 1280x600, in place of the firmware framebuffer, as on the machine.
@@ -81,6 +86,8 @@ DRIVERS = {
         # The boot slots (user/boot-slots): installs a staged image as a trial, confirms it once it has booted OK, and
         # puts the slots back after a trial that failed.
         ('boot-slots', 'native', 'boot-update'),
+        # The booted image's paged files (the fonts the bundle doesn't hold), through filedisk's view of the slots.
+        ('boot-slots', 'native', 'boot-image'),
         # The ALi M7101's watchdog, which GRUB arms for a trial: stopped once boot-update confirms the trial.
         ('ali-watchdog', 'native', 'ali-watchdog'),
         # ACPI: the EC, battery, lid, power button, backlight and Sony's SPIC.
@@ -93,9 +100,16 @@ DRIVERS = {
 }
 DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar-desktop-native', 'native', 'oscar-windowd'),
                     ('oscar-launcher', 'native', 'oscar-launcher')]
+# Feature groups of the platform's file that only tests enable, and the programs their lines start.
+TEST_FEATURES = {'camera-fake': [('oscar-camera', 'native', 'camera-fake')]}
 # The fonts the image carries: every font in the tree, but not the two CJK faces desktop/fonts/fetch.sh downloads
 # (16 MB each), which alone would be more than a quarter of the machine's memory.
 FONTS = [path for path in ship.FONTS if path.parent.name != 'cjk']
+# Platforms whose graph runs boot-image (dross_rt::protocol::boot_image): their boot.bin carries every font but these
+# as `paged/fonts/NAME` members past the two GRUB loads, read from the disk as they are touched, and the bundle only
+# these, which the desktop draws from its start and which stay if boot-image can't serve.
+PAGED_PLATFORMS = {'vaio', 'vaio-vm'}
+RESIDENT_FONTS = {'NotoSans-Regular.ttf', 'NotoSans-Bold.ttf', 'NotoSansMono-Regular.ttf', 'NotoSansMono-Bold.ttf'}
 FONTS_MODULE, RESOURCES_MODULE = 'fonts.pack', 'resources.pack'
 # The bundle's share of the 112 MB (desktop/oscar/platforms/vaio.toml, "Memory"), its programs' text and read-only data
 # and the fonts included, which run from it rather than from copies.
@@ -108,15 +122,29 @@ DATA_MIB = 256
 BOOT_IMAGE = ('kernel', 'bundle')
 
 
-def boot_image(path, kernel, bundle):
-    """The VAIO's boot.bin: KERNEL and BUNDLE as BOOT_IMAGE's two members of a ustar archive, owned by nobody, dated
-    1970, so the same build makes the same bytes."""
+def boot_image(path, kernel, bundle, paged=()):
+    """The VAIO's boot.bin: KERNEL and BUNDLE as BOOT_IMAGE's two members of a ustar archive, then each of `paged`
+    (paths) as `paged/fonts/NAME`, which GRUB never reads and boot-image serves; owned by nobody, dated 1970, so the
+    same build makes the same bytes."""
+    members = [*zip(BOOT_IMAGE, (kernel, bundle)), *((f'paged/fonts/{Path(p).name}', p) for p in paged)]
     with tarfile.open(path, 'w', format=tarfile.USTAR_FORMAT) as archive:
-        for name, source in zip(BOOT_IMAGE, (kernel, bundle)):
+        for name, source in members:
             data = Path(source).read_bytes()
             member = tarfile.TarInfo(name)
             member.size, member.mode, member.mtime = len(data), 0o644, 0
             archive.addfile(member, io.BytesIO(data))
+
+
+def slots_volume(path, boot_bin):
+    """vaio-vm's boot slots: a FAT32 volume holding dross/boot.bin, as the VAIO's D:\\dross\\boot.img does, which
+    run-vm.py gives the VM as its second disk."""
+    import disk
+    data = Path(boot_bin).read_bytes()
+    sectors = max(64 * disk.MIB, -(-(len(data) + 16 * disk.MIB) // disk.MIB) * disk.MIB) // disk.SECTOR
+    volume = disk.fat32({'dross/boot.bin': data}, sectors, 0, b'DROSS SLOTS')
+    with open(path, 'wb') as out:
+        out.write(volume)
+        out.truncate(sectors * disk.SECTOR)
 
 
 def run(command, **kwargs):
@@ -219,7 +247,7 @@ def add(archive, name, data, mode=0o644):
     archive.addfile(entry, io.BytesIO(data))
 
 
-def root(out, platform):
+def root(out, platform, features=()):
     """The Linux root: the desktop's own (desktop_graph.linux_root), where the host key is kept, and what this machine
     is. The fonts and the resource pack stay boot modules rather than root files: a root file a line is given
     (`@/PATH=`) is copied into memory of its own for each line that names it (unixd's Node::image), and a module is
@@ -232,7 +260,7 @@ def root(out, platform):
             entry = tarfile.TarInfo('etc/dropbear')
             entry.type, entry.linkname, entry.mode = tarfile.SYMTYPE, folder, 0o777
             archive.addfile(entry)
-        add(archive, 'etc/dross-platform', desktop_graph.record(platform))
+        add(archive, 'etc/dross-platform', desktop_graph.record(platform, features=features))
     # Every program in it holds only a Pentium's instructions (the base root's were checked when staged; these are
     # the desktop's and the catalog's tools).
     with tarfile.open(path) as archive:
@@ -246,14 +274,20 @@ def main():
     parser.add_argument('--platform', choices=sorted(DRIVERS), required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--source-sha', required=True)
+    parser.add_argument('--camera-fake', action='store_true',
+                        help="tests only: camera-fake's test pattern as vaio-vm's camera (vaio-vm.toml [features.camera-fake])")
     args = parser.parse_args()
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
         parser.error('--source-sha must be a full lowercase Git SHA')
+    if args.camera_fake and args.platform != 'vaio-vm':
+        parser.error('--camera-fake is for vaio-vm: the machine has a camera of its own')
+    features = {'camera-fake'} if args.camera_fake else set()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     print(f'SOURCE_SHA={args.source_sha}', flush=True)
     shipped = app_catalog.platform(CATALOG)
-    built = {binary: cargo(package, features, binary) for package, features, binary in SYSTEM + DRIVERS[args.platform]}
+    tests = [program for feature in sorted(features) for program in TEST_FEATURES[feature]]
+    built = {binary: cargo(package, wanted, binary) for package, wanted, binary in SYSTEM + DRIVERS[args.platform] + tests}
     built.update({binary: cargo(package, features, binary, desktop=True) for package, features, binary in DESKTOP_PROGRAMS})
     # Every program the platform ships, those it keeps on its data disk included, so that each build proves they all
     # still build for i586 and hold only a Pentium's instructions.
@@ -266,19 +300,24 @@ def main():
     run([sys.executable, 'i586/check-instructions.py', *sorted(set(built.values()) | set(linux.values()))],
         stdout=subprocess.DEVNULL)
     check_kernel(image)
-    rootfs = root(out, args.platform)
+    rootfs = root(out, args.platform, features)
     fonts = out / FONTS_MODULE
     # The packs with their files page-aligned: the resource service hands out a font, and the launcher a program, as
     # the module's own pages rather than a copy (desktop_graph.pack's `align`).
-    fonts.write_bytes(desktop_graph.pack({path.name: path.read_bytes() for path in FONTS}, PAGE))
+    paged = args.platform in PAGED_PLATFORMS
+    paged_fonts = [path for path in FONTS if path.name not in RESIDENT_FONTS] if paged else []
+    fonts.write_bytes(desktop_graph.pack({path.name: path.read_bytes() for path in FONTS if path not in paged_fonts},
+                                         PAGE))
     resources = out / RESOURCES_MODULE
     resources.write_bytes(desktop_graph.resources_pack(CATALOG, PAGE))
     # The terminal starts first where the platform ships it.
     start = 'terminal' if any(entry.id == 'terminal' for entry in shipped.entries) else ''
     # No Tailscale: there is no tailscaled for 32-bit x86.
     conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog=CATALOG, packs=True, start=start,
-                                   fonts=f'@module/{FONTS_MODULE}=fonts-pack', resources=f'@module/{RESOURCES_MODULE}=pack',
-                                   tailscale=False)
+                                   fonts=f'@module/{FONTS_MODULE}=fonts-pack',
+                                   # The resource service alone asks boot-image for the paged fonts.
+                                   resources=f'@module/{RESOURCES_MODULE}=pack' + (' @bootimage=boot-image' if paged else ''),
+                                   tailscale=False, features=features)
     (out / 'init.conf').write_text(conf)
     (out / 'apps.conf').write_bytes(app_catalog.apps_conf(CATALOG))
     carried = {name: path for name, path in built.items() if name not in shipped.disk_programs}
@@ -326,6 +365,10 @@ def main():
         import disk
         disk.build(out / 'disk.img', image, bundle, data)
         files.append('disk.img')
+        # The boot slots' image, as the VAIO's, as the primary slave: boot-image's paged fonts (vaio-vm.toml).
+        boot_image(out / 'boot.bin', image, bundle, paged_fonts)
+        slots_volume(out / 'boot.img', out / 'boot.bin')
+        files += ['boot.bin', 'boot.img']
     else:
         # GRUB as Windows XP's loader starts it from the root of C: (C:\g2ldr.mbr, then C:\g2ldr), which
         # `cargo xtask install vaio` puts there with the kernel and the bundle (vaio/xp.py install): i586/grub.py, from
@@ -333,9 +376,10 @@ def main():
         # filedisk serves to fsd (vaio.toml).
         run([sys.executable, 'i586/grub.py', 'g2ldr', out])
         # What `cargo xtask install vaio` hands the running Dross for its boot slots (desktop/tools/ship_boot.py).
-        boot_image(out / 'boot.bin', image, bundle)
+        boot_image(out / 'boot.bin', image, bundle, paged_fonts)
         files += ['boot.bin', 'g2ldr', 'g2ldr.mbr']
     manifest = {'source_sha': args.source_sha, 'platform': args.platform, 'catalog': CATALOG, 'architecture': ARCH,
+                'features': sorted(features),
                 'modules': {name: artifact(staged / name) for name in sorted(packed)},
                 'disk_programs': {name: artifact(path) for name, path in sorted(built.items()) if name in shipped.disk_programs},
                 'files': {name: artifact(out / name) for name in files},

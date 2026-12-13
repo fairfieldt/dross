@@ -40,6 +40,24 @@ pub trait Start {
     /// Tells apple-watchdog the trial is confirmed, so it stops stage 1's recovery timer.
     fn confirmed(&mut self);
     fn log(&mut self, line: &str);
+    /// Where on the volume the image boot-image serves pages from starts, in bytes (dross_rt::protocol::boot_image
+    /// INFO), if it serves one: that file's clusters must stay as they are until the next start.
+    fn serving(&mut self) -> Option<u64> {
+        None
+    }
+}
+
+/// Why an install is refused while boot-image serves pages from previous.bin (`running_image_kept`).
+pub const SECOND_INSTALL: &str = "not installed: this start already installed an image, and another install would \
+remove the running one from the slots. Run the installed trial first: cargo xtask run vaio";
+
+/// An install removes previous.bin: refused when that is the file boot-image reads the running image's pages from,
+/// which it is once this start has installed an image (its boot.bin became previous.bin).
+pub fn running_image_kept<IO: ReadWriteSeek>(fs: &FileSystem<IO>, start: &mut dyn Start) -> Outcome<()> {
+    match start.serving() {
+        Some(at) if at != 0 && crate::place(fs, crate::PREVIOUS) == Some(at) => Err(String::from(SECOND_INSTALL)),
+        _ => Ok(()),
+    }
 }
 
 /// Confirms or puts back a trial, by what stage 1 loaded. Returns the line for RESULT, if anything happened.
@@ -199,7 +217,7 @@ fn settled_then_pending<IO: ReadWriteSeek>(
     let trial = words.next() == Some("trial");
     // Take the request first, so a failure isn't retried at every start.
     staging.remove(PENDING);
-    let outcome = install_from(fs, staging, STAGED, sha256, trial);
+    let outcome = running_image_kept(fs, start).and_then(|()| install_from(fs, staging, STAGED, sha256, trial));
     let text = match &outcome {
         Ok(status) => format!("installed {}: {status:?}\n", pending.trim()),
         Err(error) => format!("failed {}: {error}\n", pending.trim()),

@@ -13,10 +13,20 @@ pub struct Bootstrap {
 
 impl Bootstrap {
     pub fn read(ch: Handle) -> sys::Result<Bootstrap> {
-        let mut bytes = Vec::new();
-        let mut hs = alloc::vec![Handle(0); dross_abi::MSG_HANDLES];
-        let (nb, nh) = sys::channel_read_sized(ch, &mut bytes, &mut hs, crate::FOREVER)?;
-        let b = Self::parse(&bytes[..nb], &hs[..nh]);
+        // On the stack first: most bootstraps fit, and a program's first heap block, kept by the heap's size classes,
+        // split its first arena (usbd's heap grew by 272 KiB on vaio-vm). A longer one is read as before: into
+        // MSG_BYTES, the program's first heap block, gone before anything else is in that arena.
+        let mut hs = [Handle(0); dross_abi::MSG_HANDLES];
+        let mut first = [0u8; sys::FIRST_READ_BYTES];
+        let b = match sys::channel_read(ch, &mut first, &mut hs, crate::FOREVER) {
+            Ok((nb, nh)) => Self::parse(&first[..nb], &hs[..nh]),
+            Err(dross_abi::Error::BufferTooSmall) => {
+                let mut bytes = alloc::vec![0u8; dross_abi::MSG_BYTES];
+                let (nb, nh) = sys::channel_read(ch, &mut bytes, &mut hs, crate::FOREVER)?;
+                Self::parse(&bytes[..nb], &hs[..nh])
+            }
+            Err(error) => return Err(error),
+        };
         #[cfg(target_os = "linux")]
         if ch == Handle(1) {
             b.publish();
