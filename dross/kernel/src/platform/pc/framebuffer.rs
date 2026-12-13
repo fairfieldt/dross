@@ -8,7 +8,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::fbcon::Console;
-use bootinfo::Framebuffer;
+use bootinfo::{Framebuffer, splash::{self, Rotation}};
 
 /// More than the kernel says before it has its memory: its name, the CPU, the loader and the memory map.
 const KEPT_BYTES: usize = 2048;
@@ -38,15 +38,30 @@ pub fn put(byte: u8) {
     }
 }
 
-/// Maps the framebuffer and makes it the log's screen, starting with what the log has said so far.
-pub fn start(fb: &Framebuffer) {
+/// Inspect only the plain desktop bundle's directory. No decompression
+/// before the clock starts; diagnostic images and camera boots keep text.
+fn rotation(info: &super::multiboot::Info) -> Option<Rotation> {
+    if info.command_line().split_whitespace().any(|word| word == "font=large") {
+        return None;
+    }
+    let (_, bytes) = super::boot_module(info)?;
+    let directory = boot_bundle::directory::Directory::parse(bytes).ok()?;
+    let m = directory.find(splash::MODULE)?;
+    Rotation::decode(&bytes[m.offset..m.offset + m.size])
+}
+
+/// Map once and paint the first picture instead of clearing to black.
+/// Sample the counter before replaying the buffered log into its rows.
+pub fn start(fb: &Framebuffer, info: &super::multiboot::Info) -> Option<u64> {
     let address = crate::mem::map_mmio(fb.base, fb.size);
-    let console = Console::at(fb, address);
+    let console = Console::create(fb, address, rotation(info));
     KEEPING.store(false, Ordering::Relaxed);
-    let Some(mut console) = console else { return };
+    let mut console = console?;
+    let painted = console.showing_splash().then(crate::cpu::rdtsc);
     let kept = KEPT.lock();
     for &byte in &kept.bytes[..kept.used] {
         console.put(byte as char);
     }
     super::log::init_framebuffer(console);
+    painted
 }

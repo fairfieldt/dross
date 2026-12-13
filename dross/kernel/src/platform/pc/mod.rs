@@ -471,6 +471,7 @@ fn boot_slot(command_line: &str) -> &str {
 
 /// What `pc_boot` leaves for `boot_cpu`.
 struct Boot {
+    splash_ticks: Option<u64>,
     info: multiboot::Info,
     /// Where memory read through the direct map ends.
     limit: u64,
@@ -503,6 +504,7 @@ extern "C" fn pc_boot(magic: u32, info: u32) -> ! {
         features
     );
     features.require();
+    let counter_start = cpu::rdtsc();
     crate::println!("boot: loader {:?}, command line {:?}", info.loader(), info.command_line());
     for word in info.command_line().split_whitespace() {
         match word {
@@ -539,16 +541,16 @@ extern "C" fn pc_boot(magic: u32, info: u32) -> ! {
     }
     // SAFETY: as above.
     paging::init(&raw const BOOT_ROOT as u64 - DIRECT_MAP);
-    if let Some(fb) = &display {
-        framebuffer::start(fb);
-    } else if info.graphics() {
+    let splash_ticks = display.as_ref().and_then(|fb| framebuffer::start(fb, &info))
+        .map(|done| done.saturating_sub(counter_start));
+    if display.is_none() && info.graphics() {
         crate::println!("display: the loader left a graphics mode the console cannot draw on; the log has no screen");
     }
     // The image's boot stack has nothing unmapped below it. Go on, and later idle, on a guarded one like every other
     // kernel stack. This frame stays where it is, as nothing returns to it.
     let base = mem::alloc_stack(STACK_PAGES);
     let stack = StackBounds { limit: base, top: base + (STACK_PAGES * 4096) as u64 };
-    let state = Boot { info, limit };
+    let state = Boot { info, limit, splash_ticks };
     // SAFETY: a fresh stack of its own.
     unsafe { crate::arch::run_on_stack(core::ptr::null_mut(), stack, boot_cpu, &raw const state as u64) }
 }
@@ -576,6 +578,10 @@ extern "C" fn boot_cpu(state: u64) -> ! {
     let (hz, spread) = crate::pit::calibrate();
     crate::time::init(hz);
     crate::pit::init(hz);
+    if let Some(ticks) = boot.splash_ticks {
+        crate::println!("display: boot splash painted {} us after CPU checks (before clock init)",
+            crate::time::ticks_to_ns(ticks) / 1000);
+    }
     crate::println!(
         "time: time stamp counter {}.{:03} MHz against the 8254 (three 20 ms measurements within {} kHz)",
         hz / 1_000_000,
@@ -630,16 +636,22 @@ fn inflate_bundle(size: usize, stream: &[u8]) -> (u64, &'static [u8]) {
     (phys, out)
 }
 
+/// A single checked view shared by the early display and start_init.
+fn boot_module(info: &multiboot::Info) -> Option<(u64, &'static [u8])> {
+    let (start, end, _) = info.modules().next()?;
+    assert!(end > start && end <= paging::DIRECT_BYTES, "the boot bundle is past the direct map");
+    // SAFETY: the loader's module, kept from allocation and never written.
+    let bytes = unsafe { core::slice::from_raw_parts(mem::virt(start) as *const u8, (end - start) as usize) };
+    Some((start, bytes))
+}
+
 /// Starts init from the boot bundle with its bootstrap message: one line per handle (`@kind/name`) in handle
 /// order, then `key value` lines, as on every platform.
 fn start_init(boot: &Boot, acpi: Option<&firmware::Acpi>, display: Option<&multiboot::Framebuffer>) {
-    let Some((start, end, _)) = boot.info.modules().next() else {
+    let Some((start, handed)) = boot_module(&boot.info) else {
         crate::println!("no boot bundle: the loader brought no module, so there is nothing to run");
         power::off(false);
     };
-    assert!(end > start && end <= paging::DIRECT_BYTES, "the boot bundle is past the direct map");
-    // SAFETY: the loader's module, kept from allocation and never written.
-    let handed = unsafe { core::slice::from_raw_parts(mem::virt(start) as *const u8, (end - start) as usize) };
     let (start, bytes) = match boot_bundle::form(handed) {
         Ok(boot_bundle::Form::Plain) => (start, handed),
         Ok(boot_bundle::Form::Deflated { size, stream }) => inflate_bundle(size, stream),

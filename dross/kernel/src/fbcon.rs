@@ -215,11 +215,12 @@ impl Console {
         Self::create(fb, crate::mem::virt(fb.base), rotation)
     }
     /// With the framebuffer already mapped at `address`.
+    #[cfg(target_arch = "aarch64")]
     pub fn at(fb: &Framebuffer, address: u64) -> Option<Self> {
         Self::create(fb, address, None)
     }
 
-    fn create(fb: &Framebuffer, address: u64, rotation: Option<Rotation>) -> Option<Self> {
+    pub(crate) fn create(fb: &Framebuffer, address: u64, rotation: Option<Rotation>) -> Option<Self> {
         let (width, height, stride) = (fb.width as usize, fb.height as usize, fb.stride as usize);
         if fb.base == 0 || width == 0 || height == 0 || stride < width
             || (height - 1).checked_mul(stride)?.checked_add(width)?.checked_mul(4)? as u64 > fb.size
@@ -282,6 +283,11 @@ impl Console {
         self.splash = Some((layout, Log::new()));
         *SPLASH_WRITER.lock() = Some(self.base as usize);
         true
+    }
+
+    #[cfg(target_arch = "x86")]
+    pub fn showing_splash(&self) -> bool {
+        self.splash.is_some()
     }
 
     pub fn end_splash(&mut self) -> bool {

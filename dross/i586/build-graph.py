@@ -329,6 +329,8 @@ def main():
     modules.update({'init.conf': conf.encode(), 'apps.conf': app_catalog.apps_conf(CATALOG),
                     FONTS_MODULE: fonts.read_bytes(), RESOURCES_MODULE: resources.read_bytes()})
     packed = desktop_graph.launcher_packs(args.platform, modules, catalog=CATALOG, align=PAGE)
+    # Kernel-only, not a launcher input. Diagnostic i586/build.sh images keep text.
+    packed[desktop_graph.BOOT_DISPLAY] = desktop_graph.boot_display(args.platform)
     staged = out / 'modules'
     shutil.rmtree(staged, ignore_errors=True)
     staged.mkdir()
