@@ -23,6 +23,7 @@ pub trait Channel {
     /// The channel is gone for good.
     fn failed(&self) -> bool;
     fn random(&mut self, out: &mut [u8]);
+    fn pairing_draw(&mut self)->Option<u32>{None}
 }
 
 /// bluetooth-control's [`Link`] over usbd's HCI link: packets while a controller is there, its arrivals and departures
@@ -100,6 +101,7 @@ impl<C: Channel> Link for UsbLink<C> {
         }
         self.packets.pop_front()
     }
+    fn pairing_draw(&mut self)->Option<u32>{self.channel.pairing_draw()}
     fn random(&mut self, out: &mut [u8]) {
         self.channel.random(out);
     }

@@ -97,6 +97,7 @@ pub struct Switched<T: Removable, S: Switch> {
     address: Option<[u8; 6]>,
     discovery: DiscoveryConfig,
     notes: Vec<Note>,
+    classic_store: Option<crate::classic_input::Storage>,
 }
 
 impl<T: Removable, S: Switch> Switched<T, S> {
@@ -113,7 +114,7 @@ impl<T: Removable, S: Switch> Switched<T, S> {
             present: false,
             address: None,
             discovery: DiscoveryConfig::new(),
-            notes: Vec::new(),
+            notes: Vec::new(), classic_store:None,
         };
         if let Some(switch) = s.switch.as_mut() {
             switch.request(None);
@@ -127,6 +128,8 @@ impl<T: Removable, S: Switch> Switched<T, S> {
         self.discovery = config;
         self
     }
+
+    pub fn with_classic_input(mut self, store:crate::classic_input::Storage)->Self{self.classic_store=Some(store);self}
 
     pub fn notes(&mut self) -> Vec<Note> {
         core::mem::take(&mut self.notes)
@@ -161,7 +164,9 @@ impl<T: Removable, S: Switch> Switched<T, S> {
     fn start_host(&mut self, now: u64) {
         self.stop_host();
         if let Body::Idle(t) = core::mem::replace(&mut self.body, Body::Moving) {
-            self.body = Body::Host(HostBackend::new(t, self.kind, self.address).with_discovery(self.discovery));
+            let mut h=HostBackend::new(t, self.kind, self.address).with_discovery(self.discovery);
+            h.classic_store=self.classic_store.clone();
+            self.body = Body::Host(h);
         }
         self.phase = Phase::Running { deadline: now.saturating_add(START_NS) };
     }
