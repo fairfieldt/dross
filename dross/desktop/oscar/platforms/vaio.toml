@@ -98,7 +98,7 @@ boot-staging = "/disk"
 channels = ["channel seat 6", "channel ethernet", "channel ethernet2", "channel ata", "channel disk", "channel bootslots",
             "channel bootfiles", "channel trialok", "channel trialbooted", "channel trialrestart", "channel usb-0f-taken",
             "channel usb-14-taken", "channel bios-usb", "channel acpi-routed", "channel acpi-events",
-            "channel acpi-battery", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
+            "channel acpi-battery", "channel poweradmin", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
             "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
             "channel powermenu", "channel powerready", "channel scanout", "channel cursor",
             "channel acpi-camera", "channel camera-microcode", "channel camadmin",
@@ -112,7 +112,7 @@ drivers = [
     # (`cpu-performance`) at the top for 1.5 s after each input or report of sustained drawing from the window server
     # (`activity`), and otherwise has the whole range leaning to performance on the charger, economy on battery
     # (user/powerd/src/cpu_performance.rs).
-    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @trialrestart=power-menu/boot-update @initctl-power=system/initctl @acpi-events=events @acpi-battery=smc @resource/cpu-performance=cpu-performance @activity=activity",
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @trialrestart=power-menu/boot-update @initctl-power=system/initctl @acpi-events=events @acpi-battery=smc @poweradmin=services/broker-admin @resource/cpu-performance=cpu-performance @activity=activity",
     "require powerready 5000 7265616479",
     # ACPI (user/acpid, `pc.rs`): the SCI on line 9, which every PCI function shares; the EC (ports 0x62 and 0x66) with
     # the battery, the adapter, the lid, the power button and the panel's backlight (`brightness`, the settings
@@ -192,8 +192,9 @@ drivers = [
     "service oscar-seat-inject @seat=seat @seatinjectadmin=services",
 ]
 rules = "camera:camera,camera/status:camera,audio:audio,microphone:microphone,microphone/state:microphone,bluetooth/control:bluetooth"
-tray-rules = "camera/status:camera,microphone/state:microphone"
-broker = "@camadmin=admin/camera @audioadmin=admin/audio @micadmin=admin/microphone @btadmin=admin/bluetooth @btstore=view/btstore %rules/btstore=bluetooth:files @seatinjectadmin=admin/seat-inject @unix-storage=view/unix-storage %rules/unix-storage=seat/inject:seat-inject"
+# Only the tray gets the battery status view. No control or ACPI endpoint goes to the tray.
+tray-rules = "camera/status:camera,microphone/state:microphone,power:power"
+broker = "@poweradmin=admin/power @camadmin=admin/camera @audioadmin=admin/audio @micadmin=admin/microphone @btadmin=admin/bluetooth @btstore=view/btstore %rules/btstore=bluetooth:files @seatinjectadmin=admin/seat-inject @unix-storage=view/unix-storage %rules/unix-storage=seat/inject:seat-inject"
 # The panel's backlight, through acpid (EC register 0x96), and the volume, through audiod.
 settingsd = "@acpi-brightness=display-brightness @audiocontrol=volume"
 # boot-update's staging files: the data disk's root (boot-staging).

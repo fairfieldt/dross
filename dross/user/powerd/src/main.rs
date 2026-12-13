@@ -85,7 +85,7 @@ fn main(boot: Handle) -> i32 {
     // Under an init `service` line, a stop request ends this run and init starts the next with the same grants.
     let supervision = dross_rt::service::Service::from(&b);
     let (mut source, source_name): (alloc::boxed::Box<dyn Source>, &str) = if let Some(channel) = b.handle("smc") {
-        (alloc::boxed::Box::new(StateSource::new(channel)), "read-only Apple state")
+        (alloc::boxed::Box::new(StateSource::new(channel)), if cfg!(target_arch = "x86") { "read-only ACPI state" } else { "read-only Apple state" })
     } else if let Some(pmic) = Pmic::from_bootstrap(&b) {
         (alloc::boxed::Box::new(PmicSource::new(pmic)), "read-only PMI8998 state")
     } else {
@@ -310,6 +310,11 @@ fn main(boot: Handle) -> i32 {
     let mut snapshot: Option<powerd::battery::Snapshot> = None;
     // The source's generation of the last reading taken, to tell a new batch from a repeated one.
     let mut source_generation = None;
+    // After a restart, an owner can still answer with the batch our previous run published.
+    // Don't assign a new public generation to those same (overlapping) measurement times.
+    let oldest_batch = if supervision.start() > 1 { sys::clock() } else { 0 };
+    #[cfg(target_arch = "x86")]
+    let mut report_at = 0;
     // Charger, charging state and percentage, logged when they change.
     let mut reported = None;
     let mut query_at = 0;
@@ -552,6 +557,9 @@ fn main(boot: Handle) -> i32 {
         }
         if !source.lost() {
             match source.poll(now) {
+                Ok(Some(value)) if value.started_ns < oldest_batch => {
+                    query_at = sys::after_ms(1000);
+                }
                 Ok(Some(value)) => {
                     use powerd::battery::*;
                     let shown = (value.flags & (ADAPTER_ONLINE | SYSTEM_CHARGING | CHARGER_PRESENT), value.capacity_percent);
@@ -606,6 +614,15 @@ fn main(boot: Handle) -> i32 {
         } else {
             snapshot.map_or(Input::Pending, Input::Snapshot)
         });
+        // A steady pack may not generate any Notify for hours. One line per minute from the
+        // consumer, after validation, lets the PC operator check freshness from an ordinary shell.
+        #[cfg(target_arch = "x86")]
+        if sys::clock() >= report_at && !source.lost() && !service.source_failed() {
+            if let Some(s) = snapshot.filter(|s| s.usable(sys::clock())) {
+                println!("powerd: ACPI sample {s:?}");
+                report_at = sys::after_ms(60_000);
+            }
+        }
         if service.source_failed() {
             source.retire();
         }

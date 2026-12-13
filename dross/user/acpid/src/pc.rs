@@ -107,8 +107,12 @@ fn path(device: &CStr, name: &str) -> CString {
 fn integer(runtime: &mut Runtime, device: &CStr, name: &str) -> Result<u64> {
     runtime.evaluate(&path(device, name), &[])?.integer()
 }
-fn integers(value: &Value) -> Vec<u64> {
-    value.package().map(|p| p.iter().filter_map(|v| v.integer().ok()).collect()).unwrap_or_default()
+fn integers<const N: usize>(value: &Value) -> Option<[u64; N]> {
+    let mut out = [0; N];
+    for (dst, field) in out.iter_mut().zip(value.package().ok()?.get(..N)?) {
+        *dst = field.integer().ok()?;
+    }
+    Some(out)
 }
 fn first(runtime: &mut Runtime, id: &CStr) -> Option<CString> {
     runtime.find_devices(id).ok().and_then(|found| found.into_iter().next())
@@ -125,27 +129,46 @@ struct Power {
     battery: Option<CString>,
     adapter: Option<CString>,
     info: Option<battery::Info>,
-    /// Bumped on each Notify on either, so powerd sees a change; never repeated across runs.
-    changes: u32,
+    samples: battery::Samples,
+    /// Sony firmware has both devices. Retry discovery if its initial _STA timed out.
+    sony: bool,
 }
 impl Power {
     fn read(&mut self, runtime: &mut Runtime, service: &Service) -> powerd::battery::Snapshot {
         let started = sys::clock();
+        if let Some(s) = self.samples.cached(started) {
+            return s;
+        }
+        if self.sony {
+            for (device, hid, token) in [(&mut self.battery, c"PNP0C0A", BATTERY_DEVICE), (&mut self.adapter, c"ACPI0003", ADAPTER)] {
+                if device.is_none() {
+                    *device = first(runtime, hid);
+                    if let Some(path) = device {
+                        // If the watch cannot be installed, periodic samples still work.
+                        println!("acpid: rediscovered {}: watch {:?}", show(path), runtime.watch(path, token));
+                    }
+                }
+            }
+        }
         let mut battery = None;
         if let Some(device) = &self.battery {
-            let present = integer(runtime, device, "_STA").map_or(true, |status| status & 0x10 != 0);
+            let present = match integer(runtime, device, "_STA") {
+                Ok(status) => status & 0x10 != 0,
+                Err(acpi_runtime::NOT_FOUND) => true, // no _STA: presumed present
+                Err(_) => false, // an EC timeout is not evidence of presence
+            };
             if !present {
                 self.info = None;
             } else {
                 if self.info.is_none() {
-                    self.info = runtime.evaluate(&path(device, "_BIF"), &[]).ok().and_then(|v| battery::Info::from_bif(&integers(&v)));
+                    self.info = runtime.evaluate(&path(device, "_BIF"), &[]).ok().and_then(|v| battery::Info::from_bif(&integers::<5>(&v)?));
                 }
-                let status = runtime.evaluate(&path(device, "_BST"), &[]).ok().and_then(|v| battery::Status::from_bst(&integers(&v)));
+                let status = runtime.evaluate(&path(device, "_BST"), &[]).ok().and_then(|v| battery::Status::from_bst(&integers::<4>(&v)?));
                 battery = self.info.zip(status);
             }
         }
-        let adapter = self.adapter.as_ref().and_then(|device| integer(runtime, device, "_PSR").ok()).map(|v| v != 0);
-        battery::snapshot(battery, adapter, started, sys::clock(), service.generation(self.changes))
+        let adapter = self.adapter.as_ref().and_then(|device| integer(runtime, device, "_PSR").ok()).and_then(|v| match v { 0 => Some(false), 1 => Some(true), _ => None });
+        self.samples.finish(service.start(), started, sys::clock(), battery, adapter)
     }
 }
 
@@ -442,7 +465,7 @@ fn start(runtime: &mut Runtime, host: &Platform, b: &Bootstrap, sony: bool, serv
     println!("acpid: device namespace initialized");
     runtime.install_power_button()?;
     let lid = first(runtime, c"PNP0C0D");
-    let mut power = Power { battery: first(runtime, c"PNP0C0A"), adapter: first(runtime, c"ACPI0003"), info: None, changes: 0 };
+    let mut power = Power { battery: first(runtime, c"PNP0C0A"), adapter: first(runtime, c"ACPI0003"), info: None, samples: battery::Samples::default(), sony };
     // The VAIO's one thermal zone; QEMU's tables have none.
     let thermal = sony.then_some(c"\\_TZ.ATF0").filter(|zone| runtime.evaluate(&path(zone, "_TMP"), &[]).is_ok());
     for (device, token) in [(&lid, LID), (&power.battery, BATTERY_DEVICE), (&power.adapter, ADAPTER)] {
@@ -691,7 +714,7 @@ pub fn run(b: &Bootstrap, pci: &Pci, machine: &str) -> i32 {
                     }
                 }
                 BATTERY_DEVICE | ADAPTER => {
-                    started.power.changes = started.power.changes.wrapping_add(1);
+                    started.power.samples.invalidate();
                     if token == BATTERY_DEVICE && value != 0x80 {
                         started.power.info = None;
                     }
