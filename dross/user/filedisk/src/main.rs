@@ -300,6 +300,31 @@ fn adopt(handoff: &Handoff, files: usize) -> Option<Vec<(Window, [u8; 8])>> {
     left.into_iter().map(|(window, state)| Some((Window::adopt(window).ok()?, state))).collect()
 }
 
+impl filedisk::proof::Device for Lower {
+    fn sync(&mut self) -> Result<(), i64> { self.flush() }
+    fn clock(&self) -> u64 { sys::clock() }
+}
+
+// Only on the physical qualification branch. Locate this file under the same rules as
+// a writable image. No client can issue a request before the comparisons finish.
+fn prove(lower: &mut Lower, files: &[File<'_>]) -> Result<(), i64> {
+    let config = Config { path: "/dross/dma-47ca5ad1.tmp", partition: Some(5) };
+    let f = locate(lower, &config, &mut Vec::new()).map_err(|_| EIO)?;
+    if lower.generation().is_none() || !matches!(f.filesystem, Filesystem::Ntfs { .. })
+        || files.iter().any(|file| file.map.as_ref().is_none_or(|m| f.map.overlaps(m))) {
+        return Err(EIO);
+    }
+    println!("filedisk: isolated write check on {}: {}", config.path, describe(&f));
+    let sizes = filedisk::proof::SIZES;
+    let times = filedisk::proof::check(lower, &f.map, sizes)?;
+    for ((write, read), size) in times.into_iter().zip(sizes) {
+        println!("filedisk: scratch {} MiB write and flush {} us, full read and compare {} us", size >> 20,
+            write / 1000, read / 1000);
+    }
+    println!("filedisk: both scratch checks passed, guard pages intact; opening desktop");
+    Ok(())
+}
+
 fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(), Error> {
     let below = boot.handle("block").ok_or(Error::BadHandle)?;
     let mut files = Files { lower: None, files: Vec::new() };
@@ -429,6 +454,14 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
                 println!("filedisk: the disk's server gave no GENERATION: nothing will be written");
             }
             (file.map, file.size) = (Some(found.map), found.size);
+        }
+    }
+    if boot.value("scratch-check") == Some("47ca5ad1") {
+        let result = lower.as_mut().ok_or(EIO).and_then(|l| prove(l, &files.files));
+        if let Err(status) = result {
+            println!("filedisk: scratch check failed ({status}); refusing all volumes");
+            for file in &mut files.files { file.map = None; }
+            lower = None;
         }
     }
     files.lower = lower;

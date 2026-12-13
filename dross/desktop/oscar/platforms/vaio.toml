@@ -157,9 +157,9 @@ drivers = [
     # and serves nothing while Windows is hibernated or a volume dirty. Nothing else may be given `ata` while atad has
     # %writable=1.
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
-    "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @ata=block %writable=1 %stop-ms=15000 %end-stop=1",
+    "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @ata=block %writable=1 %stop-ms=15000 %end-stop=1 %dma=udma %dma-proof=131072 %dma-write-proof=32768 @resource/dma-physical=resource/dma-physical",
     # copy3 reads the encoder firmware from this machine’s clean XP system volume. It grants no block access to C:.
-    "service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=5 %writable=1 @bootslots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1 @camera-microcode=copy3 %file3=/WINDOWS/system32/drivers/SONYMCAP.DAT %partition3=1 @bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536",
+    "service filedisk @ata=block %scratch-check=47ca5ad1 @disk=disk %file=/dross/data.img %partition=5 %writable=1 @bootslots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1 @camera-microcode=copy3 %file3=/WINDOWS/system32/drivers/SONYMCAP.DAT %partition3=1 @bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536",
     # The booted image's paged files: boot.bin's `paged/` members, which GRUB never loads (the fonts but NotoSans and
     # NotoSansMono, Regular and Bold), read through filedisk's read-only view of the slots (`view4`, with a 64 KiB
     # window: a fault reads no more) as they are touched (dross_rt::protocol::boot_image), for the resource service

@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 pub mod fat;
 pub mod io;
 pub mod map;
+pub mod proof;
 pub mod mbr;
 pub mod name;
 pub mod ntfs;
