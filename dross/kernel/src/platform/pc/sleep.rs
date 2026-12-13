@@ -1,6 +1,8 @@
 //! Legacy S3: the existing private x86 request, one CPU, FACS32, PIC and PIT.
 //! The system-capability holder owns driver freeze, AML and the recovery RTC.
 //! Never infer a wake from WAK_STS, an expired alarm or SLP_EN returning.
+mod crusoe;
+use crusoe::Registers;
 use super::{firmware::Acpi, multiboot::{Info, kind}};
 use crate::{cpu, mem, time};
 use core::{arch::{asm, global_asm}, ptr};
@@ -23,6 +25,7 @@ struct Machine {
     control: u16,
     event: u16,
     slp_typ: u16,
+    sony: bool,
     ids: [u32; 256],
     consumed: u64,
 }
@@ -48,6 +51,29 @@ fn pci(bdf: usize, offset: u8) -> u32 {
         cpu::outl(0xcf8, was);
         value
     }
+}
+
+// Construct/use only within the exact physical Sony profile. During a private
+// ENTER pcid and acpid are parked; the sole CPU runs with IF clear.
+struct SonyVnb;
+impl Registers for SonyVnb {
+    fn config(&mut self) -> Option<crusoe::Config> {
+        if pci(0, 0) != 0x0395_1279 || pci(0, 8) >> 8 != 0x060000 || pci(0, 0xc) >> 16 & 0x7f != 0 {
+            return None;
+        }
+        Some(crusoe::Config { pm: pci(0, 0x78), addr_mask: pci(0, 0xf0), data_ctl: pci(0, 0xf4) })
+    }
+    fn read_pm2(&mut self) -> u8 { unsafe { cpu::inb(crusoe::PM2) } }
+    fn write_pm2(&mut self, value: u8) { unsafe { cpu::outb(crusoe::PM2, value) }; }
+}
+fn vnb_refusal(refused: crusoe::Refusal) -> Error {
+    use crusoe::Refusal::*;
+    match refused {
+        Config(cfg) => crate::log_ring::queued_kernel_line(format_args!("pm: refused VNB config {cfg:x?}")),
+        InitialByte(byte) => crate::log_ring::queued_kernel_line(format_args!("pm: PM2 not idle: {byte:#04x}")),
+        NotLatched => crate::log_ring::queued_kernel_line(format_args!("pm: ARB_DIS did not latch")),
+    }
+    Error::NotSupported
 }
 
 impl Machine {
@@ -77,6 +103,22 @@ impl Machine {
         // On the Sony the verified constant package is (3,3); for the PIIX PM
         // model the S3 encoding is 1. The AML service must have prepared it.
         let slp_typ = if sony { 3 } else { 1 };
+        if sony {
+            // This exact FADT has a legacy one-byte PM2 block. A firmware
+            // declaration alone does not prove that the VNB decodes it.
+            let cfg = SonyVnb.config();
+            let Some(cfg) = cfg else {
+                crate::println!("pm: Sony S3 refused: no matching TM5800 VNB");
+                return None;
+            };
+            crate::println!("pm: Sony VNB 78={:#010x} F0={:#010x} F4={:#010x} PM1a={control:#06x}",
+                cfg.pm, cfg.addr_mask, cfg.data_ctl);
+            if ft.bytes.get(72..76)? != u32::from(crusoe::PM2).to_le_bytes() || ft.bytes.get(90) != Some(&1)
+                || !cfg.permits(control, 0x2000 | slp_typ << 10) {
+                crate::println!("pm: Sony S3 refused: PM2 decode/ownership or STR snooper mismatch");
+                return None;
+            }
+        }
         let (_, len, _) = *acpi.regions.iter().find(|&&(p, len, w)| p == facs && len == 64 && w)?;
         if facs < 0x100000 || facs & 63 != 0 || !crate::paging::direct_mapped(facs, len)
             || sony && facs + len > 0x07000000
@@ -97,7 +139,7 @@ impl Machine {
         if !free || !(WAKE + 4096..=0xa0000).contains(&ebda) || template().len() > 4096 {
             return None;
         }
-        Some(Self { facs: mem::virt(facs) as usize, event, control, slp_typ,
+        Some(Self { facs: mem::virt(facs) as usize, event, control, slp_typ, sony,
             ids: core::array::from_fn(|i| pci(i, 0)), consumed: 0 })
     }
 
@@ -109,7 +151,7 @@ impl Machine {
             // TM5500/TM5800 BIOS Programmer's Guide §2.3.1, PCICMD bit 2:
             // hardwired one on the processor's own host bridge, not an endpoint.
             let command = pci(bdf, 4) as u16;
-            let fixed_host = self.slp_typ == 3 && bdf == 0 && id == 0x0395_1279
+            let fixed_host = self.sony && bdf == 0 && id == 0x0395_1279
                 && header == 0 && pci(bdf, 8) >> 8 == 0x060000;
             if command == 0xffff || (command & 4 != 0) != fixed_host {
                 crate::log_ring::queued_kernel_line(format_args!("pm: bus master still enabled at 00:{:02x}.{}", bdf >> 3, bdf & 7));
@@ -143,6 +185,9 @@ impl Machine {
         if d(0) != u32::from_le_bytes(*b"FACS") || d(4) != 64 || d(12) != WAKE as u32
             || d(24) != 0 || d(28) != 0 || d(32) as u8 >= 1 && d(36) & 1 != 0
             || r.pm1b_sleep_value != 0 { return Err(Error::InvalidArgs) }
+        if self.sony {
+            crusoe::check(&mut SonyVnb, self.control, r.pm1a_sleep_value as u16).map_err(vnb_refusal)?;
+        }
         let live = unsafe { cpu::inw(self.control) };
         abi::validate_control(live, r.pm1a_sleep_value)?;
         if live >> 10 & 7 != self.slp_typ { return Err(Error::InvalidArgs) }
@@ -175,15 +220,24 @@ pub fn system_suspend_wire(payload: &[u8]) -> Result<u64, Error> {
     let mut guard = MACHINE.try_lock().ok_or(Error::Busy)?;
     let m = guard.as_mut().ok_or(Error::NotFound)?;
     if r.earliest_fire_ns <= m.consumed { return Err(Error::Busy) }
+    let refusal = |e| if r.flags & abi::REPORT_PRE_ENTRY_REFUSAL != 0 { Ok(abi::PRE_ENTRY_REFUSED) } else { Err(e) };
     if let Err(e) = m.preflight(&r) {
-        return if r.flags & abi::REPORT_PRE_ENTRY_REFUSAL != 0 { Ok(abi::PRE_ENTRY_REFUSED) } else { Err(e) };
+        return refusal(e);
     }
     if r.operation == abi::PREFLIGHT { return Ok(abi::KERNEL_READY) }
     // Preserve even an interrupted pcid selector/data pair over firmware.
     let cf8 = inl(0xcf8);
     let rtc = time::rtc_before_sleep();
+    let arbiter = if m.sony {
+        match crusoe::arm(&mut SonyVnb, m.control, r.pm1a_sleep_value as u16) {
+            Ok(held) => Some(held),
+            Err(crusoe::ArmError::Refused(why)) => return refusal(vnb_refusal(why)),
+            Err(crusoe::ArmError::Uncertain) => cpu::halt_forever(),
+        }
+    } else { None };
     if let Err(e) = r.validate(time::now_ns()) {
-        return if r.flags & abi::REPORT_PRE_ENTRY_REFUSAL != 0 { Ok(abi::PRE_ENTRY_REFUSED) } else { Err(e) };
+        if arbiter.is_some_and(|held| !held.restore(&mut SonyVnb)) { cpu::halt_forever() }
+        return refusal(e);
     }
     m.consumed = r.earliest_fire_ns;
     // No further fallible operation or scheduling point before SLP_EN. The
@@ -195,6 +249,11 @@ pub fn system_suspend_wire(payload: &[u8]) -> Result<u64, Error> {
     // FACS wake is the *only* way pc_s3_enter returns. Keep IF clear until
     // every kernel owner has its state back; never report a partial restore.
     unsafe { cpu::outl(0xcf8, cf8) };
+    // Do not release a firmware-started master. Restore the arbiter before
+    // other kernel owners, interrupts or even the first driver can run.
+    if let Some(held) = arbiter {
+        if m.stopped().is_err() || !held.restore(&mut SonyVnb) { cpu::halt_forever() }
+    }
     // The currently retained stack, GDT/IDT/TR, TLS, CR0/3/4 and x87 have
     // already been restored. Use the recoverable MSR accessor (some early
     // x86 CPUs truncate WRMSR(TSC)); never admit a backward or bogus clock.
@@ -203,7 +262,7 @@ pub fn system_suspend_wire(payload: &[u8]) -> Result<u64, Error> {
         || cpu::rdtsc().checked_sub(ticks).is_none_or(|t| t > time::tick_hz()) {
         cpu::halt_forever()
     }
-    if m.stopped().is_err() || !super::cpufreq::resume_window() || !crate::irq::resume() {
+    if (!m.sony && m.stopped().is_err()) || !super::cpufreq::resume_window() || !crate::irq::resume() {
         cpu::halt_forever()
     }
     crate::pit::resume();
