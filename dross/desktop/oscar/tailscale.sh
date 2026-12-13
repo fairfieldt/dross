@@ -30,7 +30,7 @@ while :; do
     echo $! > /run/tailscale/tailscaled.pid
     wait $!
     status=$?
-    if [ "$tun" != userspace-networking ] && [ $(( $(cut -d. -f1 /proc/uptime) - started )) -lt 30 ]; then
+    if [ "${TUN_ONLY:-0}" != 1 ] && [ "$tun" != userspace-networking ] && [ $(( $(cut -d. -f1 /proc/uptime) - started )) -lt 30 ]; then
         echo "tailscaled with the TUN link exited with status $status at once; running it on its own stack"
         tun=userspace-networking
         proxy=--socks5-server=127.0.0.1:1055

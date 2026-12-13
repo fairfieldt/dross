@@ -36,7 +36,7 @@ import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / 'i586'), str(ROOT / 'rv64'), str(ROOT / 'desktop/tools'), str(ROOT / 'unix')]
+sys.path[:0] = [str(ROOT / 'i586'), str(ROOT / 'rv64'), str(ROOT / 'desktop/tools'), str(ROOT / 'unix'), str(ROOT / 'tools')]
 from pack import pack  # noqa: E402
 import app_catalog  # noqa: E402
 import desktop_graph  # noqa: E402
@@ -239,7 +239,24 @@ def add(archive, name, data, mode=0o644):
     archive.addfile(entry, io.BytesIO(data))
 
 
-def root(out, platform, features=()):
+def tailnet_root(archive, platform, features, digest):
+    """Keep the multicall ELF off the resident root. Slot rollback must pick up
+    the same client as the image; the existing disk program list pins it."""
+    for name, target in [
+        ('usr/bin/tailscaled', f'/disk/{STORE}/{digest}'),
+        ('usr/bin/tailscale', f'/disk/{STORE}/{digest}'),
+        ('var/lib/tailscale', desktop_graph.tailscale_state(platform, features)),
+    ]:
+        link = tarfile.TarInfo(name)
+        link.type, link.linkname, link.mode = tarfile.SYMTYPE, target, 0o777
+        archive.addfile(link)
+    script = (ROOT / 'desktop/oscar/tailscale.sh').read_bytes().replace(b'/oscar/bin/', b'/usr/bin/')
+    add(archive, 'etc/tailscale.sh', script, 0o755)
+    # The small 386 client uses TUN directly; it doesn't include a second IP stack.
+    add(archive, 'etc/tailscale.env', b'export GOMAXPROCS=1 GOMEMLIMIT=14MiB\\nTUN_ONLY=1\\n')
+
+
+def root(out, platform, features, tailnet_digest):
     """The Linux root: the desktop's own (desktop_graph.linux_root), where the host key is kept, and what this machine
     is. The fonts and the resource pack stay boot modules rather than root files: a root file a line is given
     (`@/PATH=`) is copied into memory of its own for each line that names it (unixd's Node::image), and a module is
@@ -247,6 +264,7 @@ def root(out, platform, features=()):
     path = out / 'rootfs.tar'
     with tarfile.open(path, 'w', format=tarfile.USTAR_FORMAT) as archive:
         desktop_graph.linux_root(Root(archive), CATALOG, ARCH, out)
+        tailnet_root(archive, platform, features, tailnet_digest)
         kind, folder = desktop_graph.ssh_hostkey(platform)
         if kind == 'device':
             entry = tarfile.TarInfo('etc/dropbear')
@@ -295,7 +313,12 @@ def main():
     run([sys.executable, 'i586/check-instructions.py', *sorted(set(built.values()) | set(linux.values()))],
         stdout=subprocess.DEVNULL)
     check_kernel(image)
-    rootfs = root(out, args.platform, features)
+    # Upstream's published linux/386 build needs SSE2. Use the hash-checked
+    # Pentium MMX/softfloat build, intact (not packed as a native app).
+    import tailscale_i586
+    tailnet = tailscale_i586.build(ROOT / 'target/tailscale-i586')
+    tailnet_digest = artifact(tailnet)['sha256']
+    rootfs = root(out, args.platform, features, tailnet_digest)
     fonts = out / FONTS_MODULE
     # The packs with their files page-aligned: the resource service hands out a font, and the launcher a program, as
     # the module's own pages rather than a copy (desktop_graph.pack's `align`).
@@ -312,13 +335,16 @@ def main():
     # own, or, for one built against another, the one named so.
     on_disk = {**{name: built[name] for name in shipped.disk_programs},
                f'{app_catalog.TOOLKIT}.{identity}': built[app_catalog.TOOLKIT]}
-    disk_id, disk_files = disk_programs({name: module(path) for name, path in sorted(on_disk.items())})
-    # No Tailscale: there is no tailscaled for 32-bit x86.
+    payloads = {name: module(path) for name, path in sorted(on_disk.items())}
+    on_disk['tailscaled'] = tailnet
+    payloads['tailscaled'] = tailnet.read_bytes()
+    disk_id, disk_files = disk_programs(payloads)
+    del payloads
     conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog=CATALOG, packs=True, start=start,
                                    fonts=f'@module/{FONTS_MODULE}=fonts-pack',
                                    # The resource service alone asks boot-image for the paged fonts.
                                    resources=f'@module/{RESOURCES_MODULE}=pack' + (' @bootimage=boot-image' if paged else ''),
-                                   tailscale=False, toolkit=True, features=features,
+                                   toolkit=True, features=features,
                                    launcher_extra=f'%disk-programs={disk_id}')
     (out / 'init.conf').write_text(conf)
     (out / 'apps.conf').write_bytes(app_catalog.apps_conf(CATALOG))
@@ -368,6 +394,7 @@ def main():
     for name, content in first.items():
         (tree / name).parent.mkdir(parents=True, exist_ok=True)
         (tree / name).write_bytes(content)
+    (tree / STORE / tailnet_digest).chmod(0o755)
     data.unlink(missing_ok=True)
     run([sys.executable, 'linux/mkroot.py', data, DATA_MIB, tree])
     if args.platform == 'vaio-vm':

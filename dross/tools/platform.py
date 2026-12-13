@@ -827,7 +827,12 @@ def ship_disk_programs(name, path, boot_sha256, room=0, keep=()):
                              f'{copy.stderr.decode(errors="replace").strip()!r}); the image\'s list was not written')
         sent += len(data)
     if missing:
-        command = f'cd {root} && ' + ' && '.join(f'mv {sha}.part {sha}' for sha in missing)
+        # Native image modules are opened as data. The Unix process that
+        # runs the Tailscale daemon/CLI needs the execute bit before publish.
+        executables = {sha for program, sha in (line.split() for line in listing.decode().splitlines())
+                       if program == 'tailscaled'}
+        command = f'cd {root} && ' + ' && '.join(
+            (f'chmod 755 {sha}.part && ' if sha in executables else '') + f'mv {sha}.part {sha}' for sha in missing)
         try:
             moved = subprocess.run(dross_ssh(name, command), stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                    timeout=120)

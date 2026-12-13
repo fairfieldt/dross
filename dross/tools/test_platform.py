@@ -1067,6 +1067,28 @@ class VaioDiskPrograms(unittest.TestCase):
                 mock.patch.object(platform, 'dross_command', side_effect=command),
                 mock.patch.object(platform, 'say')]
 
+    def test_tailnet_multicall_elf_is_executable_and_pinned_to_its_image(self):
+        import contextlib
+        import tarfile
+        digest = hashlib.sha256(b'multicall').hexdigest()
+        with contextlib.ExitStack() as stack:
+            for patch in self.patched():
+                stack.enter_context(patch)
+            image, path = self.tar({'oscar-notepad': b'app', 'tailscaled': b'multicall'})
+            self.assertEqual(platform.ship_disk_programs('vaio', path, 'a'*64), image)
+        store = self.disk / 'oscar/store'
+        self.assertEqual((store / digest).stat().st_mode & 0o777, 0o755)
+        self.assertFalse((store / hashlib.sha256(b'app').hexdigest()).stat().st_mode & 0o111)
+        for board in ['vaio', 'vaio-vm']:
+            tar = Path(self.dir.name) / f'{board}.tar'
+            with tarfile.open(tar, 'w') as root:
+                self.graph.tailnet_root(root, board, (), digest)
+            with tarfile.open(tar) as root:
+                for name in ['tailscale', 'tailscaled']:
+                    self.assertEqual(root.getmember('usr/bin/' + name).linkname, '/disk/oscar/store/' + digest)
+                self.assertEqual(root.getmember('var/lib/tailscale').linkname, '/disk/.tailscale')
+                self.assertIn(b'/usr/bin/tailscaled --tun=', root.extractfile('etc/tailscale.sh').read())
+
     def test_ship_sends_what_the_store_lacks_and_prune_keeps_the_slots_images(self):
         import contextlib
         with contextlib.ExitStack() as stack:
