@@ -1232,6 +1232,18 @@ class VirtualMachines(unittest.TestCase):
             self.assertNotEqual(platform.TARGETS[name]['vm']['host'], 'pinkerton', name)
         self.assertEqual(platform.TARGETS['aarch64']['vm']['host'], 'pinkerton')
 
+    def test_vaio_vm_uses_the_built_catalog_not_a_newer_checkouts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp)
+            text = b'# exported by the build\nterminal oscar-term linux 760x500 resources Terminal\n'
+            (image/'apps.conf').write_bytes(text)
+            (image/'manifest.json').write_text(json.dumps({'modules': {'apps.conf': {'sha256': hashlib.sha256(text).hexdigest()}}}))
+            self.assertIn('apps.conf', vm_session.KINDS['vaio-vm']['files'])
+            self.assertEqual(vm_session.catalog_apps(platform.DROSS, 'vaio', ('localhost', tmp)), ['terminal'])
+            (image/'apps.conf').write_bytes(text+b'notepad oscar-notepad native 560x420 files Notepad\n')
+            with self.assertRaisesRegex(SystemExit, 'does not match'):
+                vm_session.catalog_apps(platform.DROSS, 'vaio', ('localhost', tmp))
+
     def test_a_real_vm_log_is_ready(self):
         apps = VM_LOG.split('launcher: lists ')[1].split('\n')[0].split()
         self.assertEqual(vm_session.readiness(VM_LOG, VM_SHA, apps), (True, []))
