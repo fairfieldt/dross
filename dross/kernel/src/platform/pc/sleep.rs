@@ -89,7 +89,7 @@ impl Machine {
                 free = true;
             }
         }
-        info.reserved(&mut |p, n| {
+        info.reserved(|p, n| {
             if p < WAKE + 4096 && p.saturating_add(n) > WAKE { free = false }
         });
         let ebda = u64::from(unsafe { ptr::read_volatile(mem::virt(0x40e) as *const u16) }) << 4;
