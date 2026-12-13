@@ -49,6 +49,7 @@ impl<H: Hw> Device for Disk<'_, H> {
     /// fails what is asked of it.
     fn geometry(&mut self) -> Result<Geometry, i64> {
         match self.channel.position(self.view.device) {
+            Position::Disk(_) if !self.channel.qualified(self.view.device) => Err(EIO),
             Position::Disk(drive) => Ok(Geometry { block_size: SECTOR as u32, blocks: drive.identity.sectors }),
             _ => Err(ENODEV),
         }

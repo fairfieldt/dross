@@ -273,6 +273,19 @@ fn a_proof_reads_its_sectors_both_ways_a_command_of_each_at_a_time() {
 }
 
 #[test]
+fn a_failed_read_qualification_never_exposes_a_disk_for_a_write_proof() {
+    use crate::service::{EIO, View};
+    use dross_rt::protocol::block::Device as _;
+    let mut engine = ali(5);
+    engine.garbles = 1;
+    let mut channel = with_write_proof([Some(disk(mk8026gax())), None], engine, 32768);
+    assert!(!channel.qualified(0));
+    let view = View { device: 0, writable: true };
+    assert_eq!(view.on(&mut channel).geometry(), Err(EIO));
+    assert_eq!(channel.stop([true, false]), Stopped { flushed: true, parked: true, quiet: true });
+}
+
+#[test]
 fn a_proof_that_reads_other_bytes_by_dma_ends_dma_without_a_reset() {
     for engine in [ali(5), as_left()] {
         let set = engine.modes != Modes::AsLeft;

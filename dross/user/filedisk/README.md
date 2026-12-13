@@ -94,6 +94,12 @@ service mb86393d @+camera-microcode=microcode ...
 A block view of the booted image, beside the writable boot slots, is a fourth file, read by boot-image a fault at a
 time through a small window: `@bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536`.
 
+On a fresh connection or after the underlying disk driver restarts, filedisk sends one RESET and
+waits for its nonce before asking for INFO and the window. The same 60-second deadline covers
+RESET, INFO and GENERATION. A slow atad can complete its read qualification, but a missed
+deadline refuses the map, rather than taking a late RESET for another answer or writing from
+an old window. Restart filedisk once the provider is healthy to try opening a refused file again.
+
 ## When it won't serve
 
 Every run checks everything below and writes one line saying what is wrong and what to do, mostly from Windows:

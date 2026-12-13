@@ -369,6 +369,13 @@ impl<H: Hw> Channel<H> {
         &self.positions[device]
     }
 
+    /// A run asked to prove writes must first have passed the full read qualification on this disk.
+    /// Keep a failed disk in the channel so stop still flushes/parks it; do not publish its geometry.
+    pub fn qualified(&self, device: usize) -> bool {
+        let proof = &self.write_proofs[device];
+        self.write_proof_sectors == 0 || self.reach != Reach::All || proof.left != 0 || proof.sectors != 0
+    }
+
     /// Resets the channel, finds what is at both positions and readies each disk.
     pub fn start(&mut self) {
         // An engine an earlier run left running is stopped before anything else, the device's registers too, and what

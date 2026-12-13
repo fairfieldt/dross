@@ -656,6 +656,9 @@ fn run(boot: &Bootstrap, run: &Service) -> Result<bool, String> {
     }
     for (device, name) in NAMES.iter().enumerate() {
         println!("{name}: {}", channel.position(device));
+        if matches!(channel.position(device), Position::Disk(_)) && !channel.qualified(device) {
+            println!("{name}: not serving this disk: writes were to be proven and its read qualification did not pass");
+        }
     }
     if let Some(survey) = &survey {
         survey.disks(&channel);
