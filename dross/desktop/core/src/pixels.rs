@@ -7,13 +7,9 @@
 //! redrawn matches what was around it). Every colour a 565 pixel expands to (`expand`) converts back to that pixel at
 //! every place, black and white included: flat colours of that set never dither.
 //!
-//! On 32-bit x86 the conversion and the fills use MMX where CPUID reports it (the Transmeta TM5800 has it, a plain
-//! Pentium doesn't): eight-byte loads and stores, four pixels a step. `Engine::best` picks; the scalar loops give the
-//! same pixels bit for bit and run everywhere else. Copies use the scalar loop on Transmeta: on the VAIO's TM5800 MMX's
-//! eight-byte moves were slower than 32-bit ones both into video memory (a screen at 16 bits 15.6 ms against 13.0,
-//! 98 MB/s against 118) and in memory (a text line at 32 bits 0.311 ms against 0.189), while MMX converted a screen
-//! into video memory in 15.4 ms against the scalar loop's 72.6 and filled a 16-bit line in 0.027 ms against 0.171
-//! (results/vaio-pixels16-20261212, pixel-cost-1).
+//! On 32-bit x86 the row loops use MMX where CPUID reports it (the Transmeta TM5800 has it, a plain Pentium doesn't):
+//! eight-byte loads and stores, four pixels a step. `Engine::best` picks; the scalar loops give the same pixels bit
+//! for bit and run everywhere else.
 use core::sync::atomic::{AtomicU8, Ordering};
 
 /// How a surface keeps its pixels.
@@ -56,25 +52,6 @@ pub const fn rgb565(color: u32, x: usize, y: usize) -> u16 {
     (r << 11 | g << 5 | b) as u16
 }
 
-/// `rgb565`'s channels by table: `FIVE[t][c]` is a 5-bit channel's level for the 8-bit value `c` with threshold `t`,
-/// `SIX[t][c]` the 6-bit one's. 3 KiB, so the scalar conversion looks each channel up rather than computing it.
-static FIVE: [[u8; 256]; 8] = levels(5);
-static SIX: [[u8; 256]; 4] = levels(6);
-
-const fn levels<const T: usize>(bits: u32) -> [[u8; 256]; T] {
-    let mut table = [[0; 256]; T];
-    let mut t = 0;
-    while t < T {
-        let mut c = 0;
-        while c < 256 {
-            table[t][c] = ((c - (c >> bits) + t) >> (8 - bits)) as u8;
-            c += 1;
-        }
-        t += 1;
-    }
-    table
-}
-
 /// What an RGB565 pixel shows, as XRGB8888: each channel's bits repeated into the low ones, so 0 and the top level
 /// are 0 and 255.
 #[inline]
@@ -109,29 +86,6 @@ impl Engine {
                 best
             }
         }
-    }
-    /// The production copy loop: Transmeta's plain moves beat its MMX moves. Keep the wider
-    /// stores on other MMX CPUs, including the emulated RV100 where they halve VRAM write time.
-    pub fn best_copy() -> Engine {
-        #[cfg(target_arch = "x86")]
-        {
-            static TRANSMETA: AtomicU8 = AtomicU8::new(0);
-            let vendor = match TRANSMETA.load(Ordering::Relaxed) {
-                0 => {
-                    let id = core::arch::x86::__cpuid(0);
-                    let words = (id.ebx.to_le_bytes(), id.edx.to_le_bytes(), id.ecx.to_le_bytes());
-                    let transmeta = words == (*b"Genu", *b"ineT", *b"Mx86") || words == (*b"Tran", *b"smet", *b"aCPU");
-                    let tag = if transmeta { 2 } else { 1 };
-                    TRANSMETA.store(tag, Ordering::Relaxed);
-                    tag
-                }
-                tag => tag,
-            };
-            if vendor == 2 {
-                return Engine::Scalar;
-            }
-        }
-        Engine::best()
     }
     /// Makes `best` give this engine from now on, in this whole program, where the CPU has it (and says whether it
     /// does): for measuring one against the other (desktop/native's pixel-cost).
@@ -191,9 +145,7 @@ fn head16(at: *const u16, n: usize) -> usize {
     (((8 - (at as usize & 7)) & 7) / 2).min(n)
 }
 
-/// Converts `n` pixels from `src` to RGB565 at `dst`, dithered as the pixels at (x, y), (x + 1, y) and so on. Each
-/// source pixel is read once, as volatile (or by MMX's own loads): `src` may be memory another program writes meanwhile,
-/// as a client's surface is.
+/// Converts `n` pixels from `src` to RGB565 at `dst`, dithered as the pixels at (x, y), (x + 1, y) and so on.
 /// # Safety
 /// `src` holds `n` pixels to read and `dst` room for `n` to write; they don't overlap.
 pub unsafe fn convert<T: Target>(engine: Engine, src: *const u32, dst: *mut u16, n: usize, x: usize, y: usize) {
@@ -211,36 +163,10 @@ pub unsafe fn convert<T: Target>(engine: Engine, src: *const u32, dst: *mut u16,
     unsafe { convert_scalar::<T>(src.add(done), dst.add(done), n - done, x + done, y) };
 }
 
-/// `rgb565` by table (`FIVE`, `SIX`), two pixels a store once the destination is at a multiple of 4 bytes.
 unsafe fn convert_scalar<T: Target>(src: *const u32, dst: *mut u16, n: usize, x: usize, y: usize) {
-    if n == 0 { return; }
-    // The tables for the four places a row's pattern repeats over.
-    let tables: [(&[u8; 256], &[u8; 256]); 4] = core::array::from_fn(|i| {
-        let (t5, t6) = thresholds(x + i, y);
-        (&FIVE[t5 as usize], &SIX[t6 as usize])
-    });
-    let pixel = |i: usize| {
-        // SAFETY: `i` is inside the source row, as the caller promises.
-        let color = unsafe { src.add(i).read_volatile() };
-        let (five, six) = tables[i & 3];
-        u16::from(five[(color >> 16) as u8 as usize]) << 11
-            | u16::from(six[(color >> 8) as u8 as usize]) << 5
-            | u16::from(five[color as u8 as usize])
-    };
-    let mut i = 0;
-    if dst as usize & 2 != 0 && n > 0 {
-        // SAFETY: the first pixel of the row.
-        unsafe { store16::<T>(dst, pixel(0)) };
-        i = 1;
-    }
-    while i + 2 <= n {
-        // SAFETY: two pixels inside the row; the destination is at a multiple of 4 bytes.
-        unsafe { store32::<T>(dst.add(i) as *mut u32, u32::from(pixel(i)) | u32::from(pixel(i + 1)) << 16) };
-        i += 2;
-    }
-    if i < n {
-        // SAFETY: the row's last pixel.
-        unsafe { store16::<T>(dst.add(i), pixel(i)) };
+    for i in 0..n {
+        // SAFETY: `i` is inside both rows.
+        unsafe { store16::<T>(dst.add(i), rgb565(src.add(i).read(), x + i, y)) };
     }
 }
 
@@ -525,7 +451,9 @@ mod mmx {
     pub unsafe fn convert(_: *const u32, _: *mut u16, _: usize, _: usize, _: usize) {
         unreachable!("no MMX here")
     }
-    pub unsafe fn copy(_: *const u8, _: *mut u8, _: usize) { unreachable!("no MMX here") }
+    pub unsafe fn copy(_: *const u8, _: *mut u8, _: usize) {
+        unreachable!("no MMX here")
+    }
     pub unsafe fn fill(_: *mut u8, _: u64, _: usize) {
         unreachable!("no MMX here")
     }
@@ -602,28 +530,6 @@ mod tests {
     }
 
     #[test]
-    fn the_tables_give_what_rgb565_computes() {
-        // Every value of every channel at every place, through the scalar loop, into memory and a device's row, from
-        // either alignment.
-        let src: Vec<u32> = (0..256u32 * 4).map(|i| (i & 255) * 0x010101 ^ (i >> 8) * 0x40_2010).collect();
-        for (x, y) in (0..4).flat_map(|y| (0..4).map(move |x| (x, y))) {
-            for offset in 0..2 {
-                let mut memory = vec![0u16; src.len() + 2];
-                let mut device = vec![0u16; src.len() + 2];
-                // SAFETY: inside both vectors.
-                unsafe {
-                    convert::<Memory>(Engine::Scalar, src.as_ptr(), memory[offset..].as_mut_ptr(), src.len(), x, y);
-                    convert::<Device>(Engine::Scalar, src.as_ptr(), device[offset..].as_mut_ptr(), src.len(), x, y);
-                }
-                for (i, &color) in src.iter().enumerate() {
-                    assert_eq!(memory[offset + i], rgb565(color, x + i, y), "{color:#08x} at {x},{y}");
-                    assert_eq!(device[offset + i], memory[offset + i]);
-                }
-            }
-        }
-    }
-
-    #[test]
     fn copies_and_fills_cover_their_rows_and_nothing_more() {
         let src16: Vec<u16> = (0..300u16).map(|i| i.wrapping_mul(40503)).collect();
         let src32: Vec<u32> = (0..300u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
@@ -633,12 +539,12 @@ mod tests {
                     let mut dst = vec![7u16; 300];
                     // SAFETY: inside both vectors.
                     unsafe { copy16::<Device>(engine, src16.as_ptr(), dst[offset..].as_mut_ptr(), n) };
-                    assert_eq!(&dst[offset..offset + n], &src16[..n], "copy16 {offset} {n}");
+                    assert_eq!(&dst[offset..offset + n], &src16[..n], "{engine:?} copy16 {offset} {n}");
                     assert!(dst[..offset].iter().chain(&dst[offset + n..]).all(|&p| p == 7));
                     let mut dst = vec![7u32; 300];
                     // SAFETY: as above.
                     unsafe { copy32::<Device>(engine, src32.as_ptr(), dst[offset..].as_mut_ptr(), n) };
-                    assert_eq!(&dst[offset..offset + n], &src32[..n], "copy32 {offset} {n}");
+                    assert_eq!(&dst[offset..offset + n], &src32[..n], "{engine:?} copy32 {offset} {n}");
                     assert!(dst[..offset].iter().chain(&dst[offset + n..]).all(|&p| p == 7));
                     let mut row = vec![7u16; 300];
                     fill16(engine, &mut row[offset..offset + n], 0x123456, 3 + offset, 2);

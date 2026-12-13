@@ -225,7 +225,7 @@ pub unsafe fn frames(target: &str, at: *mut u8, rounds: u32, clock: impl Fn() ->
                         _ => Vec::new(),
                     };
                     if shape != "screen" {
-                        server.present_damage_from(2, id, i + 2, &damage, &*surface).expect("present");
+                        server.present_damage(2, id, i + 2, &damage, |at, pixels| surface.read(at, pixels)).expect("present");
                     } else {
                         server.damage_everything();
                     }
