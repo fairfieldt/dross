@@ -48,6 +48,7 @@ pub fn run(sizes: &[(u32, u32)], clock: impl Fn() -> u64, mut say: impl FnMut(&s
                 at: framebuffer.as_mut_ptr(),
                 stride: SCREEN.0 as usize,
                 format: bootinfo::PixelFormat::Bgr,
+                pixel: Format::Xrgb8888,
                 width: SCREEN.0,
                 height: SCREEN.1,
                 scale: 1,

@@ -25,7 +25,8 @@ STICK = ['-blockdev', f'driver=file,node-name=stickfile,filename={IMAGE}',
          '-blockdev', 'driver=raw,node-name=stick,file=stickfile']
 # usbd-check's host pattern and round-trip shapes (src/bin/usbd-check.rs).
 HOST_LBA, HOST_BLOCKS, HOST_SEED = 4096, 64, 0xa5
-SHAPES = [1, 8, 24, 240, 241, 2048]
+# The last is the whole window: src/ohci/storage.rs WINDOW (128 KiB) in blocks.
+SHAPES = [1, 8, 24, 240, 241, 256]
 # The unplug step's round trip after the stick came back, and the last restart's (two runs before it).
 UNPLUG = (36864, 8, 0x3c)
 RESTART = (40960, 64, 0x42 + 2)

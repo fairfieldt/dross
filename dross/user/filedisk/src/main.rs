@@ -9,6 +9,9 @@
 //!   `%partition=N` only this partition (1-4 primary, 5 on logical); without it, the one NTFS or FAT32 partition
 //!                  that holds the path
 //!   `%writable=1`  serve writes; without it every WRITE is refused (EROFS) and nothing is ever written
+//!   `%window=N`    the bytes of the window the client shares, the most one READ or WRITE moves: a power of two from
+//!                  64 KiB to 1 MiB, the default (dross_rt::protocol::block::WINDOW). Memory for the life of the run,
+//!                  so a client that reads little at a time (boot-image) is given a small one
 //!   `disk2`, `%file2`, `%partition2`, `%writable2`, and so on to 4: another file of the same disk, on a channel of
 //!                  its own. The disk's server has one client, so every file of one disk is served by one run; no two
 //!                  of them may share a cluster (a later one that does isn't served).
@@ -55,6 +58,8 @@ dross_rt::main!(main, stack = 64 << 10);
 const MOST: usize = 4;
 /// An i32 status for a malformed copy request.
 const EINVAL: i64 = -22;
+/// The smallest `%windowN`: fsd's cache chunk (fsd cache::CHUNK), which it reads whole.
+const SMALLEST_WINDOW: usize = 64 << 10;
 
 /// File `index`'s bootstrap name for `base`: `file`, then `file2`, `file3`.
 fn named(base: &str, index: usize) -> String {
@@ -69,6 +74,8 @@ struct File<'a> {
     /// None: refused, and every request answers EIO.
     map: Option<Map>,
     writable: bool,
+    /// The window's bytes (`%windowN`).
+    window: usize,
     /// A read-only view (`viewN` or `copyN`): never written, so it may share clusters with any file of the line.
     view: bool,
     /// A view only copied whole on request (`copyN`), not served as a block device.
@@ -315,8 +322,18 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
         if view && writable {
             println!("filedisk: {path} is a read-only view: `{}` is ignored", named("%writable", index));
         }
-        files.files.push(File { config: Config { path, partition }, channel, map: None, writable: writable && !view, view,
-            copy, size: 0, gone: false, changed: false, unconfirmed_logged: false });
+        let window = match boot.value_u64(&named("window", index)) {
+            None => WINDOW,
+            Some(bytes) if bytes.is_power_of_two() && (SMALLEST_WINDOW as u64..=WINDOW as u64).contains(&bytes) =>
+                bytes as usize,
+            Some(bytes) => {
+                println!("filedisk: {path}: `{}={bytes}` is not a power of two from {} to {} KiB: a window of {} KiB",
+                    named("%window", index), SMALLEST_WINDOW >> 10, WINDOW >> 10, WINDOW >> 10);
+                WINDOW
+            }
+        };
+        files.files.push(File { config: Config { path, partition }, channel, map: None, writable: writable && !view,
+            window, view, copy, size: 0, gone: false, changed: false, unconfirmed_logged: false });
     }
     if files.files.is_empty() {
         return Err(Error::BadHandle);
@@ -343,7 +360,7 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
         servers.push(match (file.copy, window) {
             (true, _) => None,
             (false, Some((window, state))) => Some(Server::resumed(window, service, &state)),
-            (false, None) => Some(Server::new(Window::new(WINDOW)?, service)),
+            (false, None) => Some(Server::new(Window::new(file.window)?, service)),
         });
     }
     // After a crash: ESTALE unasked, for a client waiting on an answer the dead run never sent. The file is the same,
@@ -400,13 +417,13 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
             }
             let file = &mut files.files[index];
             let Some(server) = server else { continue };
-            println!("filedisk: run {}, generation {:#x}: serving {} {}: {}; {}", service.start(), server.generation(),
-                file.config.path, match (file.writable, file.view) {
+            println!("filedisk: run {}, generation {:#x}: serving {} {}: {}; {} of {} KiB", service.start(),
+                server.generation(), file.config.path, match (file.writable, file.view) {
                     (true, _) => "writable",
                     (false, false) => "read-only",
                     (false, true) => "as a read-only view",
                 }, describe(&found),
-                if resumed[index] { "the last run's window" } else { "a new window" });
+                if resumed[index] { "the last run's window" } else { "a new window" }, server.window().bytes.len() >> 10);
             if file.writable && lower.generation().is_none() {
                 println!("filedisk: the disk's server gave no GENERATION: nothing will be written");
             }

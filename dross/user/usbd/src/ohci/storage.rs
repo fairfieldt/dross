@@ -6,13 +6,18 @@ use super::*;
 use crate::msc::{self, Status, Transport};
 use crate::usb_config::EndpointDescriptor;
 
-/// The DMA buffer reads land in, shared with the client.
-pub const WINDOW: usize = 1 << 20;
+/// The DMA buffer reads land in, shared with the client, who moves at most this much in one READ or WRITE
+/// (block::Server::answer_dma; fsd and filedisk size their requests from it). Pinned physical memory for the life of
+/// the run, even with no medium in the drive (the VAIO's floppy), so no bigger than full speed needs: 128 KiB is about
+/// 110 ms of the bus, one USB2_TRANSFER command and a few blocks more, and fsd's two cache chunks. 1 MiB here cost the
+/// VAIO 1.75 MiB (its USB floppy and a stick, one on each controller) for no speed.
+pub const WINDOW: usize = 128 << 10;
 const EIO: i64 = -5;
 const EINVAL: i64 = -22;
 const ENODEV: i64 = -19;
 /// The most one command carries below USB 3: Linux's limit for USB storage, as the xHCI engine uses.
 const USB2_TRANSFER: usize = 120 << 10;
+const _: () = assert!(WINDOW >= USB2_TRANSFER);
 /// Linux sd's SD_TIMEOUT, twice that for SYNCHRONIZE CACHE; slower than SLOW_MS is logged (see the xHCI engine).
 const COMMAND_MS: u64 = 30_000;
 const FLUSH_MS: u64 = 60_000;

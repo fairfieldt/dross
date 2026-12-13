@@ -57,6 +57,54 @@ pub trait BlockDevice {
     fn flush(&mut self) -> Result<(), Self::Error>;
 }
 
+/// A borrowed device, so that one can be read directly again once a file system over it is done with.
+impl<B: BlockDevice> BlockDevice for &mut B {
+    type Error = B::Error;
+    fn block_bytes(&self) -> usize {
+        (**self).block_bytes()
+    }
+    fn blocks(&self) -> u64 {
+        (**self).blocks()
+    }
+    fn most_blocks(&self) -> u32 {
+        (**self).most_blocks()
+    }
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
+        (**self).read(lba, buf)
+    }
+    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), Self::Error> {
+        (**self).write(lba, buf)
+    }
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        (**self).flush()
+    }
+}
+
+/// Reads `buf.len()` bytes at byte `at` of the device, which needn't be whole blocks.
+pub fn read_bytes<B: BlockDevice>(device: &mut B, at: u64, buf: &mut [u8]) -> Result<(), B::Error> {
+    let size = device.block_bytes() as u64;
+    let most = (device.most_blocks().max(1) as u64 * size) as usize;
+    let mut block = Vec::new();
+    let mut done = 0;
+    while done < buf.len() {
+        let here = at + done as u64;
+        let offset = (here % size) as usize;
+        let whole = ((buf.len() - done) / size as usize) * size as usize;
+        if offset == 0 && whole > 0 {
+            let take = whole.min(most);
+            device.read(here / size, &mut buf[done..done + take])?;
+            done += take;
+        } else {
+            block.resize(size as usize, 0);
+            device.read(here / size, &mut block)?;
+            let take = (size as usize - offset).min(buf.len() - done);
+            buf[done..done + take].copy_from_slice(&block[offset..offset + take]);
+            done += take;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum DiskError<E> {
     Device(E),
@@ -490,12 +538,22 @@ pub fn check_write<IO: ReadWriteSeek>(fs: &FileSystem<IO>) -> Outcome<Status> {
     Ok(status(fs))
 }
 
+/// Where `path` starts on the volume, in bytes (its first cluster), if it is there and holds anything.
+pub fn place<IO: ReadWriteSeek>(fs: &FileSystem<IO>, path: &str) -> Option<u64> {
+    let mut file = fs.root_dir().open_file(path).ok()?;
+    let first = file.extents().next()?.ok()?;
+    Some(first.offset)
+}
+
 /// Opens the FAT on a partition without touching access times.
 pub fn open<B: BlockDevice>(device: B) -> Outcome<FileSystem<Disk<B>>> {
     FileSystem::new(Disk::new(device), FsOptions::new().update_accessed_date(false)).map_err(fail("FAT"))
 }
 
 pub mod update;
+pub mod image;
+#[cfg(feature = "native")]
+pub mod block_channel;
 
 #[cfg(test)]
 mod tests;
