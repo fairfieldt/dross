@@ -296,27 +296,26 @@ sh vaio/xp-restart/build.sh     # once per tree: `xp.py boot` loads target/i586/
    vaio/screen.py record ~/dev/dross/results/vaio-c1msx-camera-20261212/camera-4-screen --minutes 14 &
    vaio/xp.py boot target/i586/camera-4.kernel target/i586/camera-4.bundle --watchdog-minutes 8
    ```
-5. **The desktop.** Once stage 4 passes, the platform gets the lines below, and the Camera app is opened from the
-   launcher on `cargo xtask install vaio` + `run vaio`.
+5. **The resident desktop.** Use the usual `cargo xtask build vaio`, `cargo xtask install vaio` and
+   `cargo xtask run vaio`. On an installed D: system this stages the ordinary boot image as a trial;
+   it does not need an XP boot to use the camera. `SONYMCAP.DAT` stays on this machine's C:.
+   In the launcher, open Camera. Check that the preview follows a change in the scene, the tray shows
+   camera activity, and closing the app switches it off. Reopen it, then close it and run
+   `initctl restart mb86393d`; opening Camera again must give a new live picture. Photobooth uses the
+   same service. These are the end-to-end picture and restart checks, not claims of hardware passes.
 
 Stages 2 to 4 have filedisk's line as the desktop's will be: D:'s data.img and boot.img served (partition 5) and
 `C:\WINDOWS\system32\drivers\SONYMCAP.DAT` copied (partition 1), all through atad and filedisk without
 `%writable`, so nothing is written. filedisk refuses to read anything from a volume Windows left hibernated or dirty,
 and says so.
 
-### What the desktop graph gets once stage 4 passes
+### The resident camera service
 
-`desktop/oscar/platforms/vaio.toml`:
-- channels `acpi-camera`, `camera-microcode` and `camadmin`;
-- `@acpi-camera=camera` on acpid's line;
-- `@camera-microcode=copy3 %file3=/WINDOWS/system32/drivers/SONYMCAP.DAT %partition3=1` on filedisk's line, after
-  D:'s two files;
-- `@camadmin=admin/camera` in `broker`, and `camera:camera,camera/status:camera` in `rules`;
-- the driver:
-  `service mb86393d @camadmin=services @resource/dma-physical=resource/dma-physical @+camera-microcode=microcode
-  @+acpi-camera=spic %stop-ms=5000 %end-stop=1`.
-
-The catalog's `[platforms.vaio]` then provides "camera".
+The VAIO image includes `mb86393d`; the VM does not. In `desktop/oscar/platforms/vaio.toml`, `copy3` gives
+only the microcode to the driver, while `view4` still serves the paged boot image. acpid alone owns the SPIC
+ports. The launcher brokers `camera` and `camera/status`, the tray only `camera/status`; neither gets PCI,
+SPIC or a C: handle. Only a client starting capture powers the camera module. A missing, dirty or differently
+versioned C: file cannot authorize a substitute image: the driver refuses to start the stream.
 
 ## Risks and what isn't known
 

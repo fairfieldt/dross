@@ -95,6 +95,8 @@ DRIVERS = {
         ('ali-watchdog', 'native', 'ali-watchdog'),
         # ACPI: the EC, battery, lid, power button, backlight and Sony's SPIC.
         ('acpid', '', 'acpid'),
+        # The real Motion Eye on this machine; its pinned firmware is read at run time, not redistributed.
+        ('mb86393', '', 'mb86393d'),
         # The Mobility Radeon M6 and the panel, in place of the firmware framebuffer.
         ('radeond', '', 'radeond'),
         # The ALi M5451 and its AC'97 codec: `audio`, `microphone` and the volume.
