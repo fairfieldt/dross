@@ -76,6 +76,23 @@ fn sony() -> (Space, Vec<Expected>) {
 }
 
 #[test]
+fn ali_isa_normal_command_requires_a_legacy_dma_proof() {
+    let (mut c, mut e) = sony();
+    c.set(ISA, 4, 0x000f); // physical inventory: results/vaio-acpi-20261213/s3-check-4.log
+    for opened in [false, true] {
+        e[0].opened = opened;
+        e[0].participant = opened;
+        for check in [true, false] {
+            assert_eq!(
+                Snapshot::read(&mut c, &e, check).err(),
+                Some(Fault(ISA, "ALi ISA bridge: legacy DMA not proven idle"))
+            );
+        }
+    }
+    assert!(c.writes.is_empty());
+}
+
+#[test]
 fn check_observes_only_known_owners_park_requires_every_master_clear() {
     let (mut c, mut e) = sony();
     c.set(USB, 4, 6);

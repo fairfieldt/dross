@@ -5,6 +5,9 @@ use crate::function::{COMMAND_DRIVER_BITS, COMMAND_MASTER, ConfigSpace};
 use crate::pc_rules::ALI_M1533;
 use alloc::vec::Vec;
 
+#[path = "sleep/isa.rs"]
+mod isa;
+
 const PIIX3: u32 = 0x7000_8086;
 const I440FX: u32 = 0x1237_8086;
 const BARS: [u16; 7] = [0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x30];
@@ -140,6 +143,7 @@ impl Snapshot {
                 }
                 let cs = c.read32(bdf, 4);
                 let command = cs as u16;
+                isa::check(bdf, id, class_rev, command)?;
                 // TM5500/TM5800 BIOS Programmer's Guide §2.3.1 (pp. 27–28):
                 // PCICMD.BME is hardwired to one on the CPU host bridge. Never
                 // clear it or apply this rule to any other Transmeta function.

@@ -40,6 +40,8 @@ the normal PC dispatch/restart path needs no power coordinator.
 
 A refusal logs `pcid: S3 <phase>: <BDF>: <reason>`. Diagnose an unexpected
 master with its owner; don't whitelist a BDF or blindly clear the bit.
+For the physical Sony's `10b9:1533` ISA bridge and `Command=000f`, see
+[the ALi legacy DMA refusal and evidence](ALI-ISA-S3.md).
 The `pc_sleep` library tests use synthetic configuration space. They do
 not establish actual engine drain, device retention or firmware wake.
 
