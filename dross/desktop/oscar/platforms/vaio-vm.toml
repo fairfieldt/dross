@@ -23,8 +23,8 @@ network-optional = true
 channels = ["channel seat 3", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
             "channel acpi-routed", "channel acpi-events", "channel audioadmin", "channel micadmin",
             "channel audiocontrol", "channel sessiondone", "channel powersystem", "channel powermenu",
-            "channel powerready", "channel scanout", "channel activity", "channel hci", "channel btadmin",
-            "channel acpi-bluetooth"]
+            "channel powerready", "channel scanout", "channel activity", "channel bootimg", "channel bootimage",
+            "channel hci", "channel btadmin", "channel acpi-bluetooth"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -65,7 +65,11 @@ drivers = [
     # no NTFS on the builder and leaves GRUB's boot as i586/test-disk.py proves it. filedisk on a VAIO-shaped NTFS
     # disk under atad is user/filedisk/test-qemu.py's.
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
-    "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @disk=block %writable=1 %stop-ms=15000 %end-stop=1",
+    "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @disk=block @bootimg=block/slave %writable=1 %stop-ms=15000 %end-stop=1",
+    # The boot slots' FAT image as the primary slave (i586/run-vm.py), as the VAIO's D:\dross\boot.img is through
+    # filedisk: boot-image serves the paged files of its dross/boot.bin, the fonts the bundle doesn't hold, to the
+    # resource service (dross_rt::protocol::boot_image), each read from the disk as it is touched.
+    "service boot-image @bootimg=image @bootimage=serve",
     # QEMU's ATI RV100 (user/radeond): no panel and no flat-panel table in its video BIOS, so the mode is the graph's,
     # the VAIO panel's 1280x600 (user/radeond/tests/qemu.conf), on a surface at the end of video memory. %depth=18 is
     # what the machine's LVDS_GEN_CNTL says of its panel: 16-bit pixels, and the session composing at 16 bits, as there.

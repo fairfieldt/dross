@@ -65,6 +65,8 @@ DRIVERS = {
         ('i8042d', '', 'i8042d'),
         # The primary master on QEMU's PIIX.
         ('atad', '', 'atad'),
+        # The paged files of the boot slots' image, on the primary slave.
+        ('boot-slots', 'native', 'boot-image'),
         # ACPI on QEMU's pc: the SCI and the power button.
         ('acpid', '', 'acpid'),
         # QEMU's RV100 at the panel's 1280x600, in place of the firmware framebuffer, as on the machine.
@@ -87,6 +89,8 @@ DRIVERS = {
         # The boot slots (user/boot-slots): installs a staged image as a trial, confirms it once it has booted OK, and
         # puts the slots back after a trial that failed.
         ('boot-slots', 'native', 'boot-update'),
+        # The booted image's paged files (the fonts the bundle doesn't hold), through filedisk's view of the slots.
+        ('boot-slots', 'native', 'boot-image'),
         # The ALi M7101's watchdog, which GRUB arms for a trial: stopped once boot-update confirms the trial.
         ('ali-watchdog', 'native', 'ali-watchdog'),
         # ACPI: the EC, battery, lid, power button, backlight and Sony's SPIC.
@@ -106,6 +110,11 @@ TEST_FEATURES = {'camera-fake': [('oscar-camera', 'native', 'camera-fake')]}
 # The fonts the image carries: every font in the tree, but not the two CJK faces desktop/fonts/fetch.sh downloads
 # (16 MB each), which alone would be more than a quarter of the machine's memory.
 FONTS = [path for path in ship.FONTS if path.parent.name != 'cjk']
+# Platforms whose graph runs boot-image (dross_rt::protocol::boot_image): their boot.bin carries every font but these
+# as `paged/fonts/NAME` members past the two GRUB loads, read from the disk as they are touched, and the bundle only
+# these, which the desktop draws from its start and which stay if boot-image can't serve.
+PAGED_PLATFORMS = {'vaio', 'vaio-vm'}
+RESIDENT_FONTS = {'NotoSans-Regular.ttf', 'NotoSans-Bold.ttf', 'NotoSansMono-Regular.ttf', 'NotoSansMono-Bold.ttf'}
 FONTS_MODULE, RESOURCES_MODULE = 'fonts.pack', 'resources.pack'
 # The bundle's share of the 112 MB (desktop/oscar/platforms/vaio.toml, "Memory"), its programs' text and read-only data
 # and the fonts included, which run from it rather than from copies.
@@ -118,15 +127,65 @@ DATA_MIB = 256
 BOOT_IMAGE = ('kernel', 'bundle')
 
 
-def boot_image(path, kernel, bundle):
-    """The VAIO's boot.bin: KERNEL and BUNDLE as BOOT_IMAGE's two members of a ustar archive, owned by nobody, dated
-    1970, so the same build makes the same bytes."""
+def boot_image(path, kernel, bundle, paged=()):
+    """The VAIO's boot.bin: KERNEL and BUNDLE as BOOT_IMAGE's two members of a ustar archive, then each of `paged`
+    (paths) as `paged/fonts/NAME`, which GRUB never reads and boot-image serves; owned by nobody, dated 1970, so the
+    same build makes the same bytes."""
+    members = [*zip(BOOT_IMAGE, (kernel, bundle)), *((f'paged/fonts/{Path(p).name}', p) for p in paged)]
     with tarfile.open(path, 'w', format=tarfile.USTAR_FORMAT) as archive:
-        for name, source in zip(BOOT_IMAGE, (kernel, bundle)):
+        for name, source in members:
             data = Path(source).read_bytes()
             member = tarfile.TarInfo(name)
             member.size, member.mode, member.mtime = len(data), 0o644, 0
             archive.addfile(member, io.BytesIO(data))
+
+
+def slots_volume(path, boot_bin):
+    """vaio-vm's boot slots: a FAT32 volume holding dross/boot.bin, as the VAIO's D:\\dross\\boot.img does, which
+    run-vm.py gives the VM as its second disk."""
+    import disk
+    data = Path(boot_bin).read_bytes()
+    sectors = max(64 * disk.MIB, -(-(len(data) + 16 * disk.MIB) // disk.MIB) * disk.MIB) // disk.SECTOR
+    volume = disk.fat32({'dross/boot.bin': data}, sectors, 0, b'DROSS SLOTS')
+    with open(path, 'wb') as out:
+        out.write(volume)
+        out.truncate(sectors * disk.SECTOR)
+
+
+# The programs the platform keeps on its data disk, per image (the launcher's `disk-programs`): each in a store by its
+# SHA-256, so images that share a program share its file, and a list per image naming them. A shared toolkit goes in the
+# same store and list, beside the programs linked against it.
+DISK_PROGRAMS = 'disk-programs.tar'
+STORE, IMAGES = 'oscar/store', 'oscar/images'
+
+
+def disk_programs(programs):
+    """{NAME: bytes} as the data disk keeps them: the image's id (the list's SHA-256, 32 hex digits: the same programs,
+    the same id, whichever build made them) and {path on the data disk: bytes}, the store's files and the list
+    IMAGES/ID/programs (`NAME SHA256` lines, sorted)."""
+    digests = {name: hashlib.sha256(data).hexdigest() for name, data in programs.items()}
+    listing = ''.join(f'{name} {digests[name]}\n' for name in sorted(programs)).encode()
+    image = hashlib.sha256(listing).hexdigest()[:32]
+    files = {f'{STORE}/{digests[name]}': data for name, data in programs.items()}
+    files[f'{IMAGES}/{image}/programs'] = listing
+    return image, files
+
+
+def first_disk_programs(image, files, boot_sha256):
+    """The disk programs (disk_programs' IMAGE and FILES) as a new data.img holds them: with the list naming BOOT_SHA256
+    as the image that uses it (boot-images, as an install writes it), so that the first install keeps them for going
+    back to that image."""
+    return {**files, f'{IMAGES}/{image}/boot-images': f'{boot_sha256}\n'.encode()}
+
+
+def write_tar(path, files):
+    """FILES ({path: bytes}) as a ustar archive, owned by nobody and dated 1970, in path order: the same files, the same
+    bytes."""
+    with tarfile.open(path, 'w', format=tarfile.USTAR_FORMAT) as archive:
+        for name in sorted(files):
+            member = tarfile.TarInfo(name)
+            member.size, member.mode, member.mtime = len(files[name]), 0o644, 0
+            archive.addfile(member, io.BytesIO(files[name]))
 
 
 def run(command, **kwargs):
@@ -270,10 +329,13 @@ def main():
     shipped = app_catalog.platform(CATALOG)
     tests = [program for feature in sorted(features) for program in TEST_FEATURES[feature]]
     built = {binary: cargo(package, wanted, binary) for package, wanted, binary in SYSTEM + DRIVERS[args.platform] + tests}
-    built.update({binary: cargo(package, features, binary, desktop=True) for package, features, binary in DESKTOP_PROGRAMS})
     # Every program the platform ships, those it keeps on its data disk included, so that each build proves they all
-    # still build for i586 and hold only a Pentium's instructions.
-    built.update(app_catalog.build(CATALOG))
+    # still build for i586 and hold only a Pentium's instructions. The desktop's own programs and the catalog's native
+    # ones are linked against one shared toolkit (desktop/tools/toolkit.py), a module of its own that every one of them
+    # maps rather than carrying a copy.
+    desktop = {binary: ['-p', package, '--features', wanted, '--bin', binary] for package, wanted, binary in DESKTOP_PROGRAMS}
+    built.update(app_catalog.build(CATALOG, toolkit=out / 'toolkit', desktop=desktop))
+    identity = json.loads((out / 'toolkit/toolkit.json').read_text())['id']
     # The Linux layer (unix/build.py checks what it stages for a Pentium's instructions): unixd and netd run from the
     # bundle, and the root's base is its rootfs.tar.
     run([sys.executable, 'unix/build.py', '--arch', ARCH])
@@ -286,15 +348,27 @@ def main():
     fonts = out / FONTS_MODULE
     # The packs with their files page-aligned: the resource service hands out a font, and the launcher a program, as
     # the module's own pages rather than a copy (desktop_graph.pack's `align`).
-    fonts.write_bytes(desktop_graph.pack({path.name: path.read_bytes() for path in FONTS}, PAGE))
+    paged = args.platform in PAGED_PLATFORMS
+    paged_fonts = [path for path in FONTS if path.name not in RESIDENT_FONTS] if paged else []
+    fonts.write_bytes(desktop_graph.pack({path.name: path.read_bytes() for path in FONTS if path not in paged_fonts},
+                                         PAGE))
     resources = out / RESOURCES_MODULE
     resources.write_bytes(desktop_graph.resources_pack(CATALOG, PAGE))
     # The terminal starts first where the platform ships it.
     start = 'terminal' if any(entry.id == 'terminal' for entry in shipped.entries) else ''
+    # The programs kept on the data disk, which the launcher finds by the image's id for them, and beside them the
+    # toolkit they were linked against, by its identity (oscar-toolkit.ID): the launcher lends a program the image's
+    # own, or, for one built against another, the one named so.
+    on_disk = {**{name: built[name] for name in shipped.disk_programs},
+               f'{app_catalog.TOOLKIT}.{identity}': built[app_catalog.TOOLKIT]}
+    disk_id, disk_files = disk_programs({name: module(path) for name, path in sorted(on_disk.items())})
     # No Tailscale: there is no tailscaled for 32-bit x86.
     conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog=CATALOG, packs=True, start=start,
-                                   fonts=f'@module/{FONTS_MODULE}=fonts-pack', resources=f'@module/{RESOURCES_MODULE}=pack',
-                                   tailscale=False, features=features)
+                                   fonts=f'@module/{FONTS_MODULE}=fonts-pack',
+                                   # The resource service alone asks boot-image for the paged fonts.
+                                   resources=f'@module/{RESOURCES_MODULE}=pack' + (' @bootimage=boot-image' if paged else ''),
+                                   tailscale=False, toolkit=True, features=features,
+                                   launcher_extra=f'%disk-programs={disk_id}')
     (out / 'init.conf').write_text(conf)
     (out / 'apps.conf').write_bytes(app_catalog.apps_conf(CATALOG))
     carried = {name: path for name, path in built.items() if name not in shipped.disk_programs}
@@ -320,20 +394,27 @@ def main():
         raise SystemExit(f'desktop.bundle is {size} bytes, more than its {BUNDLE_BUDGET >> 20} MiB share of the 112 MB '
                          f'(desktop/oscar/platforms/vaio.toml); the largest modules: '
                          + ', '.join(f'{name} {length >> 10} KiB' for length, name in biggest))
-    files = ['kernel', 'desktop.bundle', 'init.conf', 'apps.conf', 'data.img']
-    # The data volume's first contents: the user's files with the apps' data from this tree, and the programs the
-    # platform keeps on its disk where the launcher looks for them, each with the record tools/ship.py writes beside
-    # what it ships (NAME.source). Made anew each build: a session boots a copy.
+    files = ['kernel', 'desktop.bundle', 'init.conf', 'apps.conf', 'data.img', DISK_PROGRAMS]
+    # The image's disk programs as `cargo xtask install vaio` hands them to the running Dross, beside its boot.bin.
+    write_tar(out / DISK_PROGRAMS, disk_files)
+    first = disk_files
+    if args.platform != 'vaio-vm':
+        # What `cargo xtask install vaio` hands the running Dross for its boot slots (desktop/tools/ship_boot.py), and
+        # what vaio/xp.py resident puts in them the first time, with this data.img.
+        boot_image(out / 'boot.bin', image, bundle, paged_fonts)
+        first = first_disk_programs(disk_id, disk_files, hashlib.sha256((out / 'boot.bin').read_bytes()).hexdigest())
+    # The data volume's first contents: the user's files with the apps' data from this tree, and the image's disk
+    # programs where its launcher looks for them (disk_programs), with tools/ship.py's folder for others. Made anew each
+    # build: a session boots a copy.
     data = out / 'data.img'
     tree = out / 'initial-data'
     shutil.rmtree(tree, ignore_errors=True)
     (tree / 'home').mkdir(parents=True)
     app_catalog.install_data(CATALOG, tree / 'home', {})
-    programs = tree / 'oscar/bin' / app_catalog.protocol_version()
-    programs.mkdir(parents=True)
-    for name in sorted(shipped.disk_programs):
-        (programs / name).write_bytes(module(built[name]))
-        (programs / f'{name}.source').write_text(f'{args.source_sha} {desktop_graph.build_time()}\n')
+    (tree / 'oscar/bin' / app_catalog.protocol_version()).mkdir(parents=True)
+    for name, content in first.items():
+        (tree / name).parent.mkdir(parents=True, exist_ok=True)
+        (tree / name).write_bytes(content)
     data.unlink(missing_ok=True)
     run([sys.executable, 'linux/mkroot.py', data, DATA_MIB, tree])
     if args.platform == 'vaio-vm':
@@ -342,19 +423,23 @@ def main():
         import disk
         disk.build(out / 'disk.img', image, bundle, data)
         files.append('disk.img')
+        # The boot slots' image, as the VAIO's, as the primary slave: boot-image's paged fonts (vaio-vm.toml).
+        boot_image(out / 'boot.bin', image, bundle, paged_fonts)
+        slots_volume(out / 'boot.img', out / 'boot.bin')
+        files += ['boot.bin', 'boot.img']
     else:
         # GRUB as Windows XP's loader starts it from the root of C: (C:\g2ldr.mbr, then C:\g2ldr), which
         # `cargo xtask install vaio` puts there with the kernel and the bundle (vaio/xp.py install): i586/grub.py, from
         # the pinned grub-pc-bin with the builder's grub-mkimage. data.img goes to C:\dross\data.img, the file
         # filedisk serves to fsd (vaio.toml).
         run([sys.executable, 'i586/grub.py', 'g2ldr', out])
-        # What `cargo xtask install vaio` hands the running Dross for its boot slots (desktop/tools/ship_boot.py).
-        boot_image(out / 'boot.bin', image, bundle)
         files += ['boot.bin', 'g2ldr', 'g2ldr.mbr']
     manifest = {'source_sha': args.source_sha, 'platform': args.platform, 'catalog': CATALOG, 'architecture': ARCH,
                 'features': sorted(features),
                 'modules': {name: artifact(staged / name) for name in sorted(packed)},
-                'disk_programs': {name: artifact(path) for name, path in sorted(built.items()) if name in shipped.disk_programs},
+                'disk_programs': {name: artifact(path) for name, path in sorted(on_disk.items())},
+                'disk_programs_id': disk_id,
+                'toolkit': json.loads((out / 'toolkit/toolkit.json').read_text()),
                 'files': {name: artifact(out / name) for name in files},
                 'bundle_budget': BUNDLE_BUDGET}
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')

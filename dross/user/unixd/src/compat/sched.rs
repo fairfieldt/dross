@@ -200,9 +200,19 @@ fn stack_pointer() -> u64 {
     let here = 0u8;
     core::ptr::addr_of!(here) as u64
 }
-/// Called at the base of a worker thread, which keeps its slot for its lifetime.
-pub fn register_worker() {
-    CONTEXTS.lock().insert(stack_pointer(), None);
+/// Called at the base of a worker thread, which keeps its slot for its lifetime. Returns the slot's key, for
+/// `unregister_worker`.
+pub fn register_worker() -> u64 {
+    let key = stack_pointer();
+    CONTEXTS.lock().insert(key, None);
+    key
+}
+/// Called by a worker that ends, outside any call: its stack goes back, and a later thread's may be where it was, so
+/// its slot must not be found there.
+pub fn unregister_worker(key: u64) {
+    let left = CONTEXTS.lock().remove(&key);
+    // Outside the lock, as in ContextGuard's drop.
+    drop(left);
 }
 fn with_context<R>(f: impl FnOnce(&mut Option<Context>) -> R) -> Option<R> {
     let at = stack_pointer();

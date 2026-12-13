@@ -21,6 +21,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "boot-image"
+path = "src/bin/boot-image.rs"
+required-features = ["native"]
+
+[[bin]]
 name = "boot-slots"
 path = "src/bin/boot-slots.rs"
 required-features = ["native"]

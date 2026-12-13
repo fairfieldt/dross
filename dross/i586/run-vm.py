@@ -6,7 +6,9 @@ machine's would from its own; GRUB sets a VBE mode on the card and loads the ker
   i586/run-vm.py IMAGE --log LOG [--hold] [--keep-disk] [--vnc ADDRESS:DISPLAY] [--qmp SOCKET]
 
   pentium, 112 MB    what the TM5800 offers and what ours shows (vaio/HARDWARE.md): no SSE, no CMOV
-  PIIX IDE           disk.img as the primary master: GRUB and the boot partition, the data volume as partition 2
+  PIIX IDE           disk.img as the primary master: GRUB and the boot partition, the data volume as partition 2;
+                     boot.img, where the image has one, as the primary slave: the boot slots' FAT volume, as the
+                     VAIO's D:\\dross\\boot.img, for boot-image (writes to it are dropped at the end)
   ATI RV100          QEMU's nearest to the Mobility Radeon M6: GRUB's 800x600 (its VBE BIOS has no 1280x600), then
                      radeond's 1280x600, the panel's
   PS/2               the pc machine's own keyboard and mouse, where the VAIO's keyboard and stick are
@@ -50,9 +52,10 @@ def qmp(path, command, **arguments):
         return reply
 
 
-def command(disk, log, monitor, accel, cpu, memory, vnc):
+def command(disk, log, monitor, accel, cpu, memory, vnc, slots=None):
     return ['qemu-system-i386', '-machine', f'pc,accel={accel}', '-cpu', cpu, '-m', str(memory),
             '-drive', f'file={disk},if=ide,index=0,media=disk,format=raw',
+            *(['-drive', f'file={slots},if=ide,index=1,media=disk,format=raw,snapshot=on'] if slots else []),
             '-vga', 'none', '-device', 'ati-vga,model=rv100',
             *[word for n, addr in enumerate(OHCI) for word in ('-device', f'pci-ohci,id=ohci{n},addr={addr}')],
             '-device', 'usb-kbd,bus=ohci0.0', '-device', 'usb-mouse,bus=ohci1.0',
@@ -95,7 +98,8 @@ def main():
             disk = copy
         monitor = a.qmp.resolve() if a.qmp else scratch / 'qmp.sock'
         log.write_bytes(b'')
-        cmd = command(disk, log, monitor, accel, cpu, MEMORY_MIB, a.vnc)
+        slots = image / 'boot.img'
+        cmd = command(disk, log, monitor, accel, cpu, MEMORY_MIB, a.vnc, slots if slots.is_file() else None)
         print(' '.join(str(word) for word in cmd), flush=True)
         child = subprocess.Popen([str(word) for word in cmd], stdin=subprocess.DEVNULL)
         if a.hold:

@@ -132,9 +132,23 @@ Dross over SSH (`desktop/tools/ship_boot.py`; boot-update installs it as a trial
 restarts into it and is ready once boot-update has confirmed it (it refuses if the next start wouldn't load the
 installed build, and reports a trial that failed with its kernel log), and `stop` restarts into the installed build.
 
+The apps the catalog keeps on the data disk rather than in the bundle (`[platforms.vaio]`'s `disk` programs) go with
+their image: `install` sends the build's `disk-programs.tar` first. On the data disk each program is a file named by
+its SHA-256 in `/disk/oscar/store`, so images that share a program share its file and only what changed is sent;
+`/disk/oscar/images/ID/programs` is one image's list (`NAME SHA256` lines, ID the first 32 hex digits of the list's
+own SHA-256), and `boot-images` beside it the `boot.bin` SHA-256s that use it. The image names its ID on the launcher's
+line (`%disk-programs`), and the launcher starts the programs its list names, so a trial that fails takes its apps
+back with it. After each install only the lists of the slots' two images (the trial and the previous one) stay, with
+the store's files they name; the user's files, and the copies an older data.img has in `/disk/oscar/bin/3`, stay as
+they are. The data disk is 256 MiB: an install without room for the programs it sends, its `boot.bin` and 16 MiB to
+spare first drops the previous image's programs (the install takes that image out of the slots anyway), then, if the
+running image has its own list, the `bin/3` copies of its programs, and if that isn't enough sends nothing and says so. A shared toolkit file goes into the same store and
+list as `oscar-toolkit.ID`, beside the programs linked against it. A program `tools/ship.py` put in
+`/disk/oscar/bin/VERSION` since the image was built still comes first.
+
 Kits for one-off hardware checks still go through XP: `./vaio/xp.py from-dross` has the running Dross restart into XP
 once (boot-update writes `dross/other-once` in the slots, GRUB acts on each request once and remembers it in its own
-grubenv), then `./vaio/xp.py boot KERNEL BUNDLE` puts the kit in `C:\dross\kit.kernel` and `kit.bundle`, never where
+grubenv; a session `run` started ends with that restart, recorded as gone to XP, with no `stop` first), then `./vaio/xp.py boot KERNEL BUNDLE` puts the kit in `C:\dross\kit.kernel` and `kit.bundle`, never where
 the desktop or the slots are, and GRUB's one-run entry loads what grubenv's `dross_kernel` and `dross_bundle` name; XP
 comes back after the run whatever the default, and `./vaio/xp.py restart` returns to Dross. `./vaio/xp.py
 install|uninstall|status` remain for a machine not set up this way (the `vaio-xp` methods of `tools/platform.py`).
@@ -146,8 +160,8 @@ image (`i586/build-graph.py`, on voyage), and `boot.bin`.
 
 `vaio/test_xp.py` checks the menus and what `resident`, `boot` and `install` send; `vaio/test-once.py` GRUB's one-run
 entry on NTFS in QEMU; `vaio/test-resident.py` the whole of it in QEMU on a disk shaped like the VAIO's (install,
-trial, confirmation, a trial that fails and the watchdog's way back, and that nothing outside the three files
-changed); `never-ok BOOT_BIN` runs the failing trial on the machine itself, from the installed
+trial, confirmation, each image's own disk programs and their way back with it, a failed trial's way back by
+boot-update's restart and by the watchdog's, and that nothing outside the three files changed); `never-ok BOOT_BIN` runs the failing trial on the machine itself, from the installed
 build's boot.bin).
 
 ## What the kernel requires

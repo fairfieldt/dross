@@ -31,6 +31,10 @@ service fsd @image=block ... %writable=1
   Without it the path must be on exactly one NTFS (0x07) or FAT32 (0x0b, 0x0c) partition. A partition with one of
   those types that holds another filesystem (exFAT also uses 0x07) is skipped.
 - `%writable=1`: serve writes. Without it every WRITE is refused (EROFS), and filedisk never writes the disk at all.
+- `%window=N`: the bytes of the window shared with the client, which is the most one READ or WRITE moves. A power of
+  two from 64 KiB (fsd's cache chunk, which it reads whole) to 1 MiB, the default. The window is memory for the life
+  of the run, so give a client that reads a little at a time a small one: the VAIO's boot-image reads 64 KiB a fault.
+  Any other value is logged and the default used.
 
 More files of the same disk go on the same line, each with a channel and values of its own, numbered from 2 (up to
 4): `@slots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1`. A disk's server serves one client, so one run
@@ -87,8 +91,8 @@ service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=5 %writa
 service mb86393d @+camera-microcode=microcode ...
 ```
 
-A block view of the booted image, beside the writable boot slots, would be a fourth file:
-`@bootview=view4 %file4=/dross/boot.img %partition4=5`.
+A block view of the booted image, beside the writable boot slots, is a fourth file, read by boot-image a fault at a
+time through a small window: `@bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536`.
 
 ## When it won't serve
 

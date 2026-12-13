@@ -59,7 +59,7 @@ fn request(image: Handle, boot: Handle, endpoint: Handle) -> task::NativeSpawn {
     let name = "native-spawn-child";
     task::NativeSpawn { version:1, bytes:80, image:image.0 as u64, name:name.as_ptr() as u64,
         name_length:name.len() as u64, bootstrap:boot.0 as u64, cpu:u64::MAX,
-        account:0, supervisor:endpoint.0 as u64, reserved:0 }
+        account:0, supervisor:endpoint.0 as u64, toolkit:0 }
 }
 fn raw(request: &task::NativeSpawn) -> Result<u64, Error> {
     sys::raw(dross_rt::abi::sys::SPAWN_NATIVE_SUPERVISED,
@@ -81,7 +81,7 @@ fn failures(good: Handle, bad: Handle) {
         match field {
             0 => invalid.version += 1,
             1 => invalid.bytes -= 8,
-            2 => invalid.reserved = 1,
+            2 => invalid.toolkit = 1 << 32,
             3 => invalid.name_length = 65,
             4 => invalid.name_length = 0,
             5 => invalid.cpu = sys::cpu_count() as u64,
