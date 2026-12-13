@@ -9,6 +9,7 @@
 
 pub mod boot;
 pub mod cursor;
+pub mod engine;
 use dross_rt::protocol::schema;
 
 pub const ACQUIRE: u32 = schema::SCANOUT_ACQUIRE;

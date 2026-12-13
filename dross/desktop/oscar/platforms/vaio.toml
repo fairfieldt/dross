@@ -102,7 +102,7 @@ channels = ["channel seat 6", "channel ethernet", "channel ethernet2", "channel 
             "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
             "channel powermenu", "channel powerready", "channel scanout", "channel cursor",
             "channel acpi-camera", "channel camera-microcode", "channel camadmin",
-            "channel activity", "channel bootview", "channel bootimage", "channel bootimage2", "channel hci", "channel btadmin", "channel btstore", "channel seatinjectadmin"]
+            "channel activity", "channel bootview", "channel bootimage", "channel bootimage2", "channel hci", "channel btadmin", "channel btstore", "channel seatinjectadmin", "channel engine"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -174,7 +174,7 @@ drivers = [
     # surface at the end of video memory, served to the window server as its scanout; and the CRTC's hardware cursor,
     # which shows the window server's pointer (`cursor`), so that moving it composes and copies nothing.
     "physical vbios 0xc0000 0x10000",
-    "service radeond @scanout=scanout @cursor=cursor @boot-log=boot-log @vbios=vbios",
+    "service radeond @scanout=scanout @cursor=cursor @boot-log=boot-log @vbios=vbios @engine=engine %console-stride=$display-stride %console-height=$display-height",
     # The real Motion Eye owner. Only a streaming session reads the SHA-pinned microcode and powers the module.
     # The tray gets status only. The two direct channels stay available across driver restarts.
     "service mb86393d @camadmin=services @resource/dma-physical=resource/dma-physical @+camera-microcode=microcode @+acpi-camera=spic %stop-ms=5000 %end-stop=1",
@@ -205,7 +205,7 @@ netd = "%ip=192.168.77.2 %prefix=24 %hostname={hostname} @ethernet2=ethernet2 %d
 launcher = "@powermenu=power-menu"
 # The scanout, and the M6's hardware cursor: the pointer moves without a frame. The window server reports input and
 # sustained drawing to powerd on `activity` (the CPU's hold).
-session = "@scanout=scanout @cursor=cursor @activity=activity"
+session = "@scanout=scanout @cursor=cursor @activity=activity @engine=engine"
 # The boot slots, once the session is up: boot-update installs an image ship_boot.py staged on the data disk, as a trial,
 # and on a trial start (dross-boot-slot) confirms it once init says it booted OK, or puts the slots back on the start
 # after one that failed (slot `previous` with the trial marker still there). Booted OK: every line before passed and

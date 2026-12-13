@@ -33,12 +33,33 @@ SHA-256 `aa5286b3e4f0187d7df14785c06dd800255d9405205dbf061da5d77df86bec36`; MIT,
   with CUR_LOCK and then CUR_OFFSET, the image's origin moved in off the left and top edges with CUR_OFFSET that many
   lines further on (`radeon_crtc_set_cursor_position`); CRTC_GEN_CNTL's CRTC_CUR_EN with mode `2 << 20` (ARGB) set, and
   cleared to hide it, through MM_INDEX and MM_DATA (`radeon_crtc_show_cursor`, `radeon_crtc_hide_cursor`).
+- `src/radeon_exa_funcs.c` (`e70bfd453ea0e440cf5a63dc49236e23ddeb6cf9697bec7ff27034122c9b9ed0`): the 2D
+  engine's ops (`engine.rs`, `Engine` in `main.rs`): a solid fill as DP_GUI_MASTER_CNTL with the destination's pitch
+  and offset, a solid brush, the destination's data type, a colour source and ROP3_P, the colour in
+  DP_BRUSH_FRGD_CLR, then DST_Y_X and DST_HEIGHT_WIDTH (`RADEONPrepareSolid`, `RADEONSolid`); a copy with both
+  pitches and offsets, no brush, ROP3_S and the source in memory, DP_CNTL's directions, and for a copy that runs
+  right to left or bottom to top the last column or line as the start (`RADEONDoPrepareCopy`, `RADEONCopy`); the
+  destination cache flushed after a run (`RADEONFlush2D`).
+- `src/radeon_accel.c` (`9d9df80ef75e10695efa4c263327ae9ef69fb65cdfce5c74219a971ee98e71b0`): the engine's
+  defaults (`RADEONEngineRestore`: DEFAULT_SC_BOTTOM_RIGHT, the brush's and source's colours, the write mask,
+  DP_DATATYPE's byte order), RB3D_CNTL cleared on a chip before the R300 (`RADEONEngineInit`), its reset
+  (`RADEONEngineReset`: RBBM_SOFT_RESET pulsed twice), the 3D destination cache's flush (`RADEONEngineFlush`), and
+  the FIFO's free entries in RBBM_STATUS (`RADEONWaitForFifoFunction`); `radeonGetPixmapOffset` adds the memory
+  controller's `fbLocation` to an offset in video memory.
+- `src/radeon_commonfuncs.c` (`04276b76e298f23271f4bcfa58dd64b318cb7305e195634d3ea94dda4e238518`): the idle wait
+  without the command processor (`RADEONWaitForIdleMMIO`: all 64 FIFO entries free, RBBM_ACTIVE clear, then the
+  flush).
 
 Linux's radeon DRM (GPL), read for the same behaviour on the same chips and nothing copied, at
 [v6.12](https://github.com/torvalds/linux/tree/v6.12/drivers/gpu/drm/radeon): `radeon_cursor.c`
 (`28ccde298f2d5b72cbd6fd698cc82caa8139f21229c78c057acd5691927449ff`) shows and hides the legacy cursor the same way
 (`radeon_show_cursor`, `radeon_hide_cursor`, RADEON_CRTC_CUR_MODE_24BPP) and takes the origin off an edge as the
-distance off it, where xf86-video-ati adds one (`radeon_cursor_move_locked`); radeond takes Linux's.
+distance off it, where xf86-video-ati adds one (`radeon_cursor_move_locked`); radeond takes Linux's. `r100.c`
+(`4c7102c89aa4c8c0001d9c839a7674e77a879c439d1f4dbefd2838725055a893`) gives a pitch-and-offset word as `(pitch << 22)
+| (offset >> 10)` with the pitch in 64 bytes (`r100_copy_blit`), puts video memory at the PCI aperture's address in
+the memory controller's space (`r100_mc_init`, `S_000148_MC_FB_START`), and invalidates the host path's read buffer
+through HOST_PATH_CNTL before the CPU reads what the GPU wrote (`r100_ring_hdp_flush`); `radeon_reg.h`
+(`ed549525a1668899fd0c348ac6d1f52f3d9f4abc08d10387c8666cceaa5c552d`) has the same registers and fields.
 
 Linux's `radeonfb` (GPL) was read for its behaviour on a panel while deciding what to leave as the BIOS set it;
 nothing here comes from it.
@@ -62,3 +83,15 @@ pixel format, pitch and offset; the PLL, the sync and blanking timing, the panel
 modes do nothing, and the PLL and panel registers read as 0. Its hardware cursor is only the 2-bit AND/XOR one
 (`ati_cursor_define`, `ati_cursor_draw_line`), with the origin taken only as a shift of the offset, and with
 `guest_hwcursor=true` it redraws 63 of the 64 lines a moved cursor leaves (`ati_cursor_invalidate`).
+
+Its 2D engine (`ati_2d.c`, `bc810de24150da5bb4f64a9940b262c09f134e1dde68a83599b75376b062db04`) does a blit when
+DST_HEIGHT_WIDTH is written, and only ROP3_S, ROP3_P (the brush's foreground colour as a solid fill) and the two
+constant ROPs, with the pitches and offsets of DST_PITCH_OFFSET and SRC_PITCH_OFFSET when DP_GUI_MASTER_CNTL's
+destination bit is set, and directions from DP_CNTL; RBBM_STATUS always reads 64 free entries and idle, and
+MC_FB_LOCATION reads 0. It marks memory changed for its display from the display's start plus the destination's
+offset, and only when the destination's start passes its check against the display's start: for radeond's surface at
+the end of video memory the marking misses, and the display keeps the old picture. Measured: test-qemu.py at the
+engine's first commit with radeond's rewrite turned off found 84192 pixels of the old pattern where the engine had
+drawn (results/vaio-radeon-accel-20261212/qemu/engine-notouch.out), and with it, none. So radeond rewrites a byte of
+each page the engine wrote on the surface, on QEMU only, which it knows by the PCI subsystem vendor 1af4 that QEMU
+gives devices that set none.

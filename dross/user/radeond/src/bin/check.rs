@@ -9,16 +9,23 @@
 //! staying where it was across the restart and the crash; and none once the display is released. Each `shown` line says
 //! where the cursor's 64x64 image should be (`cursor at X,Y`) or that there is none.
 //!
-//! `native-check radeond-check 0 @scanout=scanout @cursor=cursor @ctl=initctl %width=W %height=H`, with `channel ctl`
-//! and `initctl ctl` before it.
+//! With `@engine`, it is also the window server using the 2D engine (oscar-scanout's ENGINE): in the heap, a fill, a
+//! copy between surfaces and copies within one that overlap themselves, each read back and compared with the same done
+//! by the CPU; a fill past the heap's end refused; on the screen, a black rectangle filled and the top left tile copied
+//! (`shown`: test-qemu.py expects them), and the time a 640x480 copy from the heap and a whole-screen fill take, beside
+//! the CPU writing the same 640x480; and after the restart and the crash, the next run's engine at work.
+//!
+//! `native-check radeond-check 0 @scanout=scanout @cursor=cursor @engine=engine @ctl=initctl %width=W %height=H`, with
+//! `channel ctl` and `initctl ctl` before it.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use dross_abi::vm;
-use dross_rt::initctl::{CONNECT, Op, REPLY_BYTES, REQUEST, REQUEST_BYTES, Record};
+use dross_rt::initctl::{self, CONNECT, REPLY_BYTES, REQUEST, REQUEST_BYTES, Record};
 use dross_rt::{Handle, bootstrap::Bootstrap, deadline::Duration, println, sys, thread};
 use oscar_desktop::server::cursor_image;
 use oscar_scanout as scanout;
+use scanout::engine::{Area, Op, Target};
 
 dross_rt::main!(main);
 
@@ -103,8 +110,8 @@ fn present(channel: Handle) -> u32 {
     u32::from_le_bytes(reply[8..12].try_into().unwrap())
 }
 
-/// Asks init to do `op` to radeond and waits for its last record.
-fn initctl(b: &Bootstrap, op: Op) {
+/// Asks init to do `op` to radeond (or, for the census, to the machine) and waits for its last record.
+fn initctl(b: &Bootstrap, op: initctl::Op) {
     let (client, server) = sys::channel_create().expect("initctl connection");
     let mut connect = [0; 8];
     connect[..4].copy_from_slice(CONNECT);
@@ -113,7 +120,9 @@ fn initctl(b: &Bootstrap, op: Op) {
     let mut request = [0; REQUEST_BYTES];
     request[..4].copy_from_slice(REQUEST);
     request[4..8].copy_from_slice(&(op as u32).to_le_bytes());
-    request[16..23].copy_from_slice(b"radeond");
+    if op != initctl::Op::Memory {
+        request[16..23].copy_from_slice(b"radeond");
+    }
     sys::channel_write(client, &request, &[]).expect("initctl request");
     let mut reply = [0; REPLY_BYTES];
     let (n, _) = sys::channel_read(client, &mut reply, &mut [], sys::after_ms(90_000)).expect("initctl reply");
@@ -150,6 +159,190 @@ fn draw(surface: &Surface) {
             unsafe { surface.write(x, y, surface.expected(x, y)) };
         }
     }
+}
+
+/// The heap the engine lends, mapped; its pixels are the surface's.
+struct Heap {
+    pixels: *mut u8,
+    heap: scanout::engine::Heap,
+    format: scanout::Format,
+}
+
+/// # Safety
+/// Pixel `i` of `format`'s size from `base` is mapped.
+unsafe fn put(base: *mut u8, format: scanout::Format, i: usize, pixel: u32) {
+    // SAFETY: as the caller promises.
+    unsafe {
+        match format {
+            scanout::Format::Xrgb8888 => (base as *mut u32).add(i).write_volatile(pixel),
+            scanout::Format::Rgb565 => (base as *mut u16).add(i).write_volatile(pixel as u16),
+        }
+    }
+}
+
+/// # Safety
+/// As `put`.
+unsafe fn get(base: *mut u8, format: scanout::Format, i: usize) -> u32 {
+    // SAFETY: as the caller promises.
+    unsafe {
+        match format {
+            scanout::Format::Xrgb8888 => (base as *const u32).add(i).read_volatile(),
+            scanout::Format::Rgb565 => (base as *const u16).add(i).read_volatile() as u32,
+        }
+    }
+}
+
+/// Digits 5 wide and 7 high, a row a byte (bit 4 the left).
+const DIGITS: [[u8; 7]; 10] = [
+    [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+    [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+    [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
+    [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e],
+    [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+    [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+    [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
+    [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+    [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+    [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+];
+
+fn fill(surface: &Surface, x: u32, y: u32, w: u32, h: u32, color: u32) {
+    for row in y..(y + h).min(surface.height) {
+        for column in x..(x + w).min(surface.width) {
+            // SAFETY: clipped to the surface.
+            unsafe { surface.write(column, row, surface.format.encode(color)) };
+        }
+    }
+}
+
+/// Numbers for a camera to read off the panel, on black at the right of the screen: a row each, a square of its colour
+/// then the number in digits 42 pixels high.
+fn panel(surface: &Surface, rows: &[(u32, u64)]) {
+    const SCALE: u32 = 6;
+    let left = surface.width.saturating_sub(560);
+    fill(surface, left, 0, 560, 20 + rows.len() as u32 * 70, 0);
+    for (i, &(color, value)) in rows.iter().enumerate() {
+        let top = 20 + i as u32 * 70;
+        fill(surface, left + 20, top, 42, 42, color);
+        let text = alloc::format!("{value}");
+        for (n, digit) in text.bytes().enumerate() {
+            let glyph = DIGITS[(digit - b'0') as usize];
+            let x = left + 90 + n as u32 * 6 * SCALE;
+            for (dy, bits) in glyph.iter().enumerate() {
+                for dx in 0..5 {
+                    if bits >> (4 - dx) & 1 != 0 {
+                        fill(surface, x + dx * SCALE, top + dy as u32 * SCALE, SCALE, SCALE, 0xffffff);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn hello(engine: Handle) -> Heap {
+    sys::channel_write(engine, &scanout::engine::HELLO.to_le_bytes(), &[]).expect("HELLO");
+    let (mut reply, mut handles) = ([0u8; 64], [Handle(0); 1]);
+    let (n, attached) = sys::channel_read(engine, &mut reply, &mut handles, sys::after_ms(30_000)).expect("HELLO reply");
+    let heap = scanout::engine::Heap::decode(&reply[..n]).expect("HELLO's heap");
+    assert_eq!(attached, 1, "HELLO's memory");
+    let format = match heap.pixel_bytes {
+        4 => scanout::Format::Xrgb8888,
+        2 => scanout::Format::Rgb565,
+        other => panic!("the heap's pixels: {other} bytes"),
+    };
+    let address = sys::vm_map(handles[0], 0, heap.bytes as u64, 0, vm::READ | vm::WRITE).expect("map the heap");
+    Heap { pixels: address as *mut u8, heap, format }
+}
+
+/// Has the engine run `ops`, and says how it ended and how long the engine took.
+fn run(engine: Handle, ops: &[Op]) -> scanout::engine::Done {
+    sys::channel_write(engine, &scanout::engine::run_request(ops), &[]).expect("RUN");
+    let mut reply = [0u8; 16];
+    let (n, _) = sys::channel_read(engine, &mut reply, &mut [], sys::after_ms(30_000)).expect("RUN reply");
+    scanout::engine::Done::decode(&reply[..n]).expect("RUN's answer")
+}
+
+fn ran(engine: Handle, ops: &[Op]) -> u32 {
+    let done = run(engine, ops);
+    assert!(done.status == 0 && done.done == ops.len() as u32, "RUN: {done:?}");
+    done.ns
+}
+
+/// A surface in the heap, of the heap's pixels, as the CPU and the engine see it.
+#[derive(Clone, Copy)]
+struct Block {
+    offset: u32,
+    pitch: u32,
+    width: u32,
+    height: u32,
+}
+impl Block {
+    fn target(self) -> Target {
+        Target { offset: self.offset, pitch: self.pitch }
+    }
+    /// The pixel number of (x, y) in the heap.
+    fn at(self, heap: &Heap, x: u32, y: u32) -> usize {
+        ((self.offset + y * self.pitch) / heap.format.bytes() + x) as usize
+    }
+    fn read(self, heap: &Heap) -> alloc::vec::Vec<u32> {
+        (0..self.height).flat_map(|y| (0..self.width).map(move |x| (x, y)))
+            // SAFETY: within the block, which lies within the heap's mapping.
+            .map(|(x, y)| unsafe { get(heap.pixels, heap.format, self.at(heap, x, y)) }).collect()
+    }
+    fn write(self, heap: &Heap, pixels: &[u32]) {
+        for y in 0..self.height {
+            for x in 0..self.width {
+                // SAFETY: within the block.
+                unsafe { put(heap.pixels, heap.format, self.at(heap, x, y), pixels[(y * self.width + x) as usize]) };
+            }
+        }
+    }
+}
+
+fn area(x: u32, y: u32, w: u32, h: u32) -> Area {
+    Area { x: x as u16, y: y as u16, w: w as u16, h: h as u16 }
+}
+
+/// What a copy within `pixels` (`width` a line) of `area` from `at` gives, done as if through a buffer.
+fn copied(pixels: &[u32], width: u32, at: (u32, u32), area: Area) -> alloc::vec::Vec<u32> {
+    let mut out = pixels.to_vec();
+    for y in 0..area.h as u32 {
+        for x in 0..area.w as u32 {
+            out[((area.y as u32 + y) * width + area.x as u32 + x) as usize] = pixels[((at.1 + y) * width + at.0 + x) as usize];
+        }
+    }
+    out
+}
+
+/// The engine at work in the heap: fills, copies between surfaces and overlapping ones, each compared with the CPU's;
+/// then a fill past the heap's end refused.
+fn exercise(engine: Handle, heap: &Heap) {
+    // Pixels and colours in the heap's format: a fill's colour is a pixel of it.
+    let encode = |color: u32| heap.format.encode(color);
+    let a = Block { offset: 0, pitch: 320 * heap.format.bytes(), width: 300, height: 200 };
+    let b = Block { offset: (a.pitch * a.height).next_multiple_of(heap.heap.offset_align), ..a };
+    let mut model: alloc::vec::Vec<u32> =
+        (0..a.width * a.height).map(|i| encode(pattern(i % a.width, i / a.width) ^ 0x5a5a5a)).collect();
+    a.write(heap, &model);
+    ran(engine, &[Op::Fill { to: a.target(), area: area(10, 20, 100, 50), color: encode(0x00c0ffee) }]);
+    for y in 20..70 {
+        model[(y * a.width + 10) as usize..(y * a.width + 110) as usize].fill(encode(0x00c0ffee));
+    }
+    assert!(a.read(heap) == model, "the engine's fill in the heap");
+    ran(engine, &[Op::Copy { from: a.target(), at: (0, 0), to: b.target(), area: area(0, 0, a.width, a.height) }]);
+    assert!(b.read(heap) == model, "the engine's copy between surfaces");
+    // Overlapping copies within one surface, each way.
+    for (at, to) in [((0, 0), (7, 5)), ((7, 5), (0, 0)), ((3, 9), (40, 9)), ((40, 9), (3, 9)), ((0, 0), (0, 60))] {
+        let moved = area(to.0, to.1, 200, 100);
+        model = copied(&model, a.width, at, moved);
+        ran(engine, &[Op::Copy { from: a.target(), at: (at.0 as u16, at.1 as u16), to: a.target(), area: moved }]);
+        assert!(a.read(heap) == model, "the engine's copy within a surface from {at:?} to {to:?}");
+    }
+    let past = Block { offset: heap.heap.bytes - a.pitch, ..a };
+    let refused = run(engine, &[Op::Fill { to: a.target(), area: area(0, 0, 1, 1), color: 0 },
+                                Op::Fill { to: past.target(), area: area(0, 0, 1, 2), color: 0 }]);
+    assert_eq!((refused.status, refused.done), (scanout::engine::EINVAL, 1), "a fill past the heap's end");
+    assert!(a.read(heap) == model, "nothing ran of a refused RUN");
 }
 
 fn release(channel: Handle) {
@@ -197,13 +390,74 @@ fn main(boot: Handle) -> i32 {
         shown(&alloc::format!("the pattern, {placed}"));
     }
 
-    initctl(&b, Op::Restart);
+    let engine = b.handle("engine").map(|engine| (engine, hello(engine)));
+    if let Some((engine, heap)) = &engine {
+        let (engine, h) = (*engine, &heap.heap);
+        assert_eq!(heap.format, surface.format, "the heap's pixels are the surface's");
+        println!("radeond-check: engine: a heap of {} KiB, {} bytes a pixel, offsets in {} and pitches in {} bytes",
+                 h.bytes / 1024, h.pixel_bytes, h.offset_align, h.pitch_align);
+        exercise(engine, heap);
+        println!("radeond-check: engine: fills and copies in the heap as the CPU does them, and a fill past it refused");
+        // On the screen: the top left tile copied to (768, 300), then a black rectangle at (300, 200) over the pattern.
+        ran(engine, &[Op::Copy { from: Target::SCANOUT, at: (0, 0), to: Target::SCANOUT, area: area(768, 300, 256, 256) },
+                      Op::Fill { to: Target::SCANOUT, area: area(300, 200, 200, 100), color: 0 }]);
+        let wrong = (0..surface.height).flat_map(|y| (0..surface.width).map(move |x| (x, y))).filter(|&(x, y)| {
+            let expected = if (300..500).contains(&x) && (200..300).contains(&y) { 0 }
+                else if (768..1024).contains(&x) && (300..556).contains(&y) { surface.expected(x - 768, y - 300) }
+                else { surface.expected(x, y) };
+            // SAFETY: within the surface.
+            let found = unsafe { surface.read(x, y) };
+            found & 0xff_ffff != expected
+        }).count();
+        assert_eq!(wrong, 0, "pixels the engine got wrong on the screen");
+        shown(&alloc::format!("the pattern, the engine's black 200x100 at 300,200 and the top left tile copied to 768,300, \
+                               {placed}"));
+        // Timing: 640x480 from the heap to the screen, the whole screen filled, and the CPU writing the same 640x480.
+        let block = Block { offset: 0, pitch: 640 * heap.format.bytes(), width: 640, height: 480 };
+        let mut nanoseconds = [0u32; 2];
+        if (block.pitch * block.height) <= h.bytes {
+            block.write(heap, &(0..640 * 480).map(|i| surface.expected(i % 640, i / 640)).collect::<alloc::vec::Vec<_>>());
+            nanoseconds[0] = ran(engine, &[Op::Copy { from: block.target(), at: (0, 0), to: Target::SCANOUT, area: area(0, 0, 640, 480) }]);
+        }
+        nanoseconds[1] = ran(engine, &[Op::Fill { to: Target::SCANOUT, area: area(0, 0, surface.width, surface.height),
+                                                 color: surface.format.encode(0x303030) }]);
+        let source: alloc::vec::Vec<u32> = (0..640 * 480).map(|i| surface.expected(i % 640, i / 640)).collect();
+        let start = sys::clock();
+        for y in 0..480 {
+            for x in 0..640 {
+                // SAFETY: within the surface.
+                unsafe { surface.write(x, y, source[(y * 640 + x) as usize]) };
+            }
+        }
+        let cpu = sys::clock() - start;
+        println!("radeond-check: engine: a 640x480 copy from the heap took {} us, a {}x{} fill {} us; the CPU writing \
+                  640x480 took {} us ({} bits)", nanoseconds[0] / 1000, surface.width, surface.height, nanoseconds[1] / 1000,
+                 cpu / 1000, surface.format.bytes() * 8);
+        draw(&surface);
+        // The numbers for a camera: white, the CPU writing 640x480 on the screen; yellow, the engine copying 640x480
+        // from the heap; grey, the engine filling the screen (microseconds).
+        let rows = alloc::vec![(0xffffff, cpu / 1000), (0xffff00, nanoseconds[0] as u64 / 1000),
+                                   (0x808080, nanoseconds[1] as u64 / 1000)];
+        panel(&surface, &rows);
+        shown(&alloc::format!("the pattern and the numbers, {placed}"));
+        draw(&surface);
+    }
+
+    // radeond's own memory and threads with the scanout, the cursor and the engine all at work, in the kernel's log
+    // ("memory: census: ... radeond: private N KiB, ... (T threads)").
+    initctl(&b, initctl::Op::Memory);
+
+    initctl(&b, initctl::Op::Restart);
+    if let Some((engine, heap)) = &engine {
+        exercise(*engine, heap);
+        println!("radeond-check: engine: at work after the restart");
+    }
     let resumed = present(channel);
     assert_eq!(resumed, frame + 1, "PRESENT after a restart");
     println!("radeond-check: the lease carried over the restart, frame {resumed}");
     shown(&alloc::format!("the pattern after a restart, {placed}"));
 
-    initctl(&b, Op::Kill);
+    initctl(&b, initctl::Op::Kill);
     let mut notice = [0u8; 48];
     let (n, _) = receive(channel, &mut notice, &mut [Handle(0); 1]);
     assert_eq!(&notice[..n], &scanout::LEASE_ENDED, "the notice after a crash");
@@ -215,6 +469,10 @@ fn main(boot: Handle) -> i32 {
         .filter(|&(x, y)| unsafe { surface.read(x, y) } != surface.expected(x, y))
         .count();
     assert_eq!(changed, 0, "pixels changed by the crash and restart");
+    if let Some((engine, heap)) = &engine {
+        exercise(*engine, heap);
+        println!("radeond-check: engine: at work after the crash");
+    }
     let frame = present(channel);
     println!("radeond-check: after a crash, the lease ended and a new one holds the same pattern, frame {frame}");
     shown(&alloc::format!("the pattern after a crash, {placed}"));
