@@ -123,3 +123,10 @@ pub fn fired() -> bool {
     program(u64::MAX);
     true
 }
+
+/// Restore mode 4 and the retained scheduler/held-line deadline after the CPU
+/// has restored its TSC. arm()'s duplicate-deadline optimization must not run.
+pub fn resume() {
+    unsafe { outb(MODE, 0x38) };
+    program(ARMED.load(Ordering::Relaxed));
+}

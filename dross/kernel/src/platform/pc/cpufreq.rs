@@ -362,3 +362,10 @@ pub fn vitals(out: &mut alloc::string::String, now: u64) {
     looks.reported = now;
     looks.residency.report(out, total);
 }
+
+/// Firmware may have changed the window without changing the retained owner.
+/// Use the normal checked register writer, not set()'s same-window fast path.
+pub(super) fn resume_window() -> bool {
+    let owner = OWNER.lock();
+    owner.as_ref().is_none_or(|owner| longrun::set(&mut Cpu, owner.window) == Ok(owner.window))
+}

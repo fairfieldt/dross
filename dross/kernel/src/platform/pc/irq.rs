@@ -185,7 +185,7 @@ impl State {
 }
 
 /// Moves the controllers' vectors off the CPU's exceptions and masks every line but the second controller's.
-pub fn init() {
+fn program_controllers() {
     // SAFETY: the controllers' command and data ports: edge-triggered cascade setup (the level lines are the
     // ELCR's, left as the BIOS set it), vectors `IRQ_BASE` and up, the second controller on line 2, 8086 mode.
     unsafe {
@@ -196,6 +196,10 @@ pub fn init() {
             outb(port + 1, 0x01);
         }
     }
+}
+
+pub fn init() {
+    program_controllers();
     let mut state = STATE.lock();
     state.mask = 0xffff & !(1 << CASCADE);
     state.write_mask(0);
@@ -503,4 +507,19 @@ impl core::fmt::Display for Controllers {
 /// There is no other CPU to interrupt.
 pub fn send_ipi(_: u32, _: u64) {
     unreachable!("an interrupt for another CPU on a one-CPU kernel")
+}
+
+/// Firmware resets the 8259 vector bases and may reset the trigger modes. Keep
+/// every binding, held deadline and unanswered owner; never run boot init here.
+pub fn resume() -> bool {
+    program_controllers();
+    let state = STATE.lock();
+    unsafe {
+        outb(ELCR, state.level as u8);
+        outb(ELCR + 1, (state.level >> 8) as u8);
+        state.write_mask(0);
+        state.write_mask(8);
+        level_lines() == state.level && inb(MASTER + 1) == state.mask as u8
+            && inb(SLAVE + 1) == (state.mask >> 8) as u8
+    }
 }

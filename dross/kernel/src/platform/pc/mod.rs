@@ -16,6 +16,7 @@ mod multiboot;
 mod serial;
 mod vga;
 pub mod wakes;
+mod sleep;
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -143,7 +144,7 @@ static HIDDEN_RAM: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 pub fn device_memory_allowed(pa: u64, len: u64) -> bool {
     let Some(end) = pa.checked_add(len).filter(|&end| end <= 1 << 32) else { return false };
     let (hidden, hidden_end) = (HIDDEN_RAM[0].load(Ordering::Relaxed), HIDDEN_RAM[1].load(Ordering::Relaxed));
-    !mem::overlaps_ram(pa, len) && !(pa < hidden_end && end > hidden)
+    !sleep::overlaps_wake_page(pa, end) && !mem::overlaps_ram(pa, len) && !(pa < hidden_end && end > hidden)
 }
 
 /// The lowest address a PCI memory window may be given: past all RAM, the hidden part too.
@@ -152,7 +153,7 @@ fn device_memory_floor() -> u64 {
 }
 
 pub mod pm {
-    //! No sleep states yet, and no firmware-owned configuration space.
+    //! Single-CPU S3 boundary; no firmware-owned PCI configuration space.
     pub fn idle_safe_point() {}
     /// No CPU is ever parked for a sleep state here (`watch::check`).
     pub fn cpus_parked() -> bool {
@@ -161,9 +162,7 @@ pub mod pm {
     pub fn configuration_mmio_owned(_: u64, _: u64) -> bool {
         false
     }
-    pub fn system_suspend_wire(_: &[u8]) -> Result<u64, dross_abi::Error> {
-        Err(dross_abi::Error::NotFound)
-    }
+    pub use super::sleep::system_suspend_wire;
     /// Ports the kernel drives itself, which no program gets: the two interrupt controllers, the timer (its
     /// channel 0 is the scheduler's clock, and one mode port serves all three channels), and the interrupt
     /// controllers' edge/level registers.
@@ -588,6 +587,9 @@ extern "C" fn boot_cpu(state: u64) -> ! {
     crate::irq::enable_timer();
     crate::smp::set_online(1);
     let acpi = firmware::Acpi::find();
+    if let Some(ref tables) = acpi {
+        sleep::configure(tables, &boot.info);
+    }
     if acpi.is_none() {
         crate::println!("acpi: no tables found; power off will halt");
     }
@@ -714,7 +716,7 @@ fn start_init(boot: &Boot, acpi: Option<&firmware::Acpi>, display: Option<&multi
             let signature = core::str::from_utf8(&table.header.signature).unwrap_or("?");
             text.push_str(&alloc::format!("acpi-table/{signature} {physical:#x} {}\n", table.bytes.len()));
         }
-        text.push_str(&alloc::format!("rsdp {:#x}\n", acpi.rsdp));
+        text.push_str(&alloc::format!("rsdp {:#x}\npm-wake-vector {:#x}\n", acpi.rsdp, sleep::vector()));
     }
     if let Some(fb) = display {
         let format = match fb.format {
