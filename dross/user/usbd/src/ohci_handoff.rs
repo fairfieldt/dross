@@ -79,6 +79,16 @@ pub struct Report {
     pub control_after: u32,
 }
 
+impl Report {
+    /// No BIOS interrupt routing or keyboard emulation can reach the EC/i8042.
+    /// A completed HCR is necessary too: the old DMA schedule must be gone.
+    pub fn taken(&self) -> bool {
+        self.revision & 0xff == 0x10 && self.reset_done
+            && self.control_after & (control::IR | control::HCFS) == control::SUSPEND
+            && self.emulation_after.is_none_or(|v| v & (hce::EMULATION_ENABLE | hce::IRQ_ENABLE) == 0)
+    }
+}
+
 /// Whether the controller is one Linux keeps away from HcFmInterval during the handoff.
 pub fn avoids_fm_interval(vendor: u16, device: u16) -> bool {
     (vendor, device) == (0x10b9, 0x5237)
@@ -254,6 +264,20 @@ mod tests {
     }
 
     const BIOS: u32 = control::IR | control::OPERATIONAL | control::CLE | control::PLE;
+
+    #[test]
+    fn stuck_ownership_reset_or_emulation_is_not_taken() {
+        let good = take(&mut Model::new(control::RESET), 0x10b9, 0x5237);
+        assert!(good.taken());
+        for bad in [
+            Report { control_after: control::IR | control::SUSPEND, ..good },
+            Report { emulation_after: Some(hce::IRQ_ENABLE), ..good },
+            Report { emulation_after: Some(hce::EMULATION_ENABLE), ..good },
+            Report { reset_done: false, ..good },
+            Report { control_after: control::OPERATIONAL, ..good },
+            Report { revision: u32::MAX, ..good },
+        ] { assert!(!bad.taken()); }
+    }
 
     #[test]
     fn bios_owned_controller_is_asked_for_and_released() {

@@ -65,6 +65,40 @@ impl Ethernet {
             own: [0; 4],
         })
     }
+    /// Keep sockets, addressing and the private channel, not old frames. Keep `info` for CANCEL
+    /// where the controller may not have parked at all.
+    pub fn park(&mut self, engine: &mut Engine) {
+        self.announce.observe(false, self.own, sys::clock());
+        self.tx.clear();
+        // Do not fabricate a carrier loss: that disconnects the SSH/TCP sockets even on a CANCEL
+        // where the controller never stopped. No stack or OETH producer runs while parked.
+        while engine.take_ethernet_on(self.link).is_some() {}
+    }
+
+    /// After a real sleep require the enumerated adapter's OETH Info. Discard pre-sleep frames.
+    pub fn reconnect(&mut self, engine: &mut Engine, wake: bool, deadline: u64) -> Result<(), Error> {
+        if wake && self.info.link.up {
+            let mut hello = false;
+            let mut bytes = [0u8; MAX_PACKET];
+            loop {
+                if sys::clock() >= deadline { return Err(Error::TimedOut); }
+                let n = receive(&self.channel, &mut bytes, deadline)?;
+                match decode(&bytes[..n]).map_err(|_| Error::InvalidArgs)? {
+                    Packet::Info(info) if info.mac == self.info.mac && info.mtu == self.info.mtu => {
+                        self.info = info;
+                        hello = true;
+                    }
+                    Packet::Link(link) if hello => self.info.link = link,
+                    Packet::Link(_) | Packet::Frame(_) => {}
+                    _ => return Err(Error::Io),
+                }
+                if hello && self.info.link.up { break; }
+            }
+        }
+        engine.set_link_on(self.link, self.info.link.up);
+        Ok(())
+    }
+
     /// Sends a frame that isn't the stack's. Dropped if the queue is full: its sender retransmits.
     pub fn send(&mut self, frame: Vec<u8>) -> Result<(), Error> {
         if self.tx.len() < MAX_TX {

@@ -48,6 +48,12 @@ impl<C: Channel> UsbLink<C> {
         self.info
     }
 
+    /// No peer failure or unobserved arrival. Leave transitions for the host's normal poll.
+    pub fn absent_for_sleep(&mut self) -> bool {
+        self.pump();
+        !self.channel.failed() && self.info.is_none() && self.presence.is_empty()
+    }
+
     fn pump(&mut self) {
         let mut buf = [0u8; link::MAX_MESSAGE];
         while let Some(n) = self.channel.recv(&mut buf) {

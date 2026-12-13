@@ -198,6 +198,25 @@ impl Engine {
         self.free.push(slot);
     }
 
+    fn handoff(m: &Mmio, vendor: u16, device: u16) -> Result<ohci_handoff::Report, Error> {
+        let rev = m.read32(reg::REVISION);
+        if rev & 0xff != 0x10 || (rev & ohci_hw::REVISION_LEGACY != 0 && m.len() < reg::HCE_CONTROL + 4) {
+            return Err(Error::Io);
+        }
+        Ok(ohci_handoff::take(&mut Hw(m), vendor, device))
+    }
+
+    /// Both the schedule and the legacy interface must still belong to this run at the handoff
+    /// barrier, not just immediately after the first reset.
+    pub fn owns_running_bus(&self) -> bool {
+        let rev = self.r(reg::REVISION);
+        rev & 0xff == 0x10 && self.r(reg::CONTROL) & (control::IR | control::HCFS) == control::OPERATIONAL
+            && self.r(reg::HCCA) == self.hcca.iova as u32
+            && self.r(reg::INTERRUPT_ENABLE) & (interrupt::MIE | interrupt::WDH) == interrupt::MIE | interrupt::WDH
+            && (rev & ohci_hw::REVISION_LEGACY == 0 || (self.m.len() >= reg::HCE_CONTROL + 4
+                && self.r(reg::HCE_CONTROL) & (ohci_handoff::hce::EMULATION_ENABLE | ohci_handoff::hce::IRQ_ENABLE) == 0))
+    }
+
     /// Takes the controller from whoever has it and starts it: Linux's `quirk_usb_handoff_ohci` (in `ohci_handoff`),
     /// then `ohci_run`. Interrupts stay off until `irq` is bound.
     /// # Safety
@@ -205,7 +224,7 @@ impl Engine {
     pub unsafe fn start(name: alloc::string::String, vendor: u16, device: u16, m: Mmio,
         resources: impl FnOnce() -> Result<(DmaSpace, bool, IrqEvent), Error>, enable_bus_master: impl FnOnce())
         -> Result<Engine, Error> {
-        let report = ohci_handoff::take(&mut Hw(&m), vendor, device);
+        let report = Self::handoff(&m, vendor, device)?;
         println!("{name}: revision {:#x}, control was {:#x} ({:?}){}{}", report.revision, report.control_before, report.owner,
             match (report.released_after_ms, report.forced) {
                 (Some(ms), _) => alloc::format!(", BIOS let go after {ms} ms"),
@@ -217,8 +236,9 @@ impl Engine {
                     if report.emulation_forced_off { " (switched off here)" } else { "" }),
                 _ => alloc::string::String::new(),
             });
-        if !report.reset_done {
-            println!("{name}: software reset did not finish (command status {:#x})", m.read32(reg::COMMAND_STATUS));
+        if !report.taken() {
+            println!("{name}: handoff failed, control {:#x}, command status {:#x}", report.control_after, m.read32(reg::COMMAND_STATUS));
+            return Err(Error::Io);
         }
         let (mut space, physical, irq) = resources()?;
         let hcca = space.alloc(4096)?;
@@ -894,6 +914,35 @@ impl Engine {
         self.release(ed);
     }
 
+    /// Same ownership handshake as cold start, including shutting off firmware legacy keyboard emulation.
+    /// Called only after pcid has verified the BAR, memory decode and BME-off. The endpoint owners have all
+    /// been removed. No pre-sleep TD (including an orphan on an old done list) can be reused as a completion.
+    pub fn restart(&mut self, dev: &dross_rt::pci::Device) -> Result<(), Error> {
+        if dev.config_read(4, 2)? & 6 != 2 { return Err(Error::Io); }
+        let report = Self::handoff(&self.m, dev.info.vendor, dev.info.device)?;
+        println!("{}: S3 ownership {:?}, control {:#x}, legacy {:?} -> {:?}", self.name, report.owner,
+            report.control_after, report.emulation_before, report.emulation_after);
+        if !report.taken() || self.endpoints() != 0 { return Err(Error::Io); }
+        self.free.clear();
+        self.free.extend((0..SLOTS as u16).rev());
+        for td in &mut self.tds { td.state = TdState::Free; }
+        self.control_list.clear();
+        self.bulk_list.clear();
+        self.load.fill(0);
+        self.done.clear();
+        self.root_changed = false;
+        self.build_schedule()?;
+        dev.enable()?;
+        self.run()?;
+        self.enable_interrupts();
+        let frame = self.frame();
+        self.pause(5);
+        if self.frame() == frame || !self.owns_running_bus() || self.dead.is_some() {
+            return Err(Error::Io);
+        }
+        Ok(())
+    }
+
     /// Stops the controller for good: no interrupt, no list processing, no DMA (USBRESET, Linux `ohci_stop`'s
     /// `ohci_usb_reset`). The ports are reset with it, so the next run enumerates from scratch.
     pub fn stop(&mut self) -> bool {
@@ -906,7 +955,8 @@ impl Engine {
         // A transaction in flight ends within the frame.
         spin_ms(3);
         let state = self.r(reg::CONTROL);
-        let quiet = state & control::HCFS == control::RESET && self.r(reg::INTERRUPT_ENABLE) & interrupt::MIE == 0;
+        let quiet = state & (control::HCFS | control::IR | control::CLE | control::BLE | control::PLE | control::IE) == control::RESET
+            && self.r(reg::INTERRUPT_ENABLE) & interrupt::ALL == 0;
         println!("{}: stopped, control {state:#x}, interrupts {:#x}, status {:#x}", self.name,
             self.r(reg::INTERRUPT_ENABLE), self.r(reg::INTERRUPT_STATUS));
         quiet
