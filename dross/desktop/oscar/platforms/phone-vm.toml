@@ -26,9 +26,10 @@ drivers = [
     "service modemd @locadmin=services %backend=fake",
     "native bluetooth-fake @btadmin=services",
     "native wifi-fake @wifiadmin=services @wifistore=store",
-    # A disk in memory, which fsd formats: room for what the phone keeps on its disk (the browser, 97 MiB, and the Linux
-    # root with the apps' data it brings).
-    "native ramdiskd @disk=disk %megabytes=512",
+    # A disk in memory, which fsd formats: room for what the phone keeps on its disk. ship.py --missing put 418 MiB of
+    # programs there on 2026-12-12 (Ladybird's 269 MiB and the browser's 97 MiB among them) and the Linux root with the
+    # apps' data it brings (55 MiB), which left 512 MiB too full for a second run's records.
+    "native ramdiskd @disk=disk %megabytes=768",
     # Its network card stands in for the phone's USB cable, so ship.py reaches it over SSH.
     "native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @ethernet=ethernet @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride",
 ]
