@@ -753,17 +753,22 @@ class VaioDross(unittest.TestCase):
         platform.save(self.state/'vaio/installed.json', {'source': SHA, 'method': 'vaio-dross', 'boot_sha256': BOOT,
                                                          'trial': trial})
 
-    def run_vaio(self, states, commands=None):
+    def run_vaio(self, states, desktop=None):
+        # Same ready markers as on the machine, with this test build's SHA.
+        if desktop is None:
+            desktop = HALLOW_LOG.replace('4f2c3671993368f94f1571b3e7f1a3249606af4a', SHA)
+        def command(_name, line, **kwargs):
+            return (0, desktop if '/dev/kmsg' in line else 'log\n')
         clock = iter(range(0, 100000, 7))
         with mock.patch.object(platform, 'say'), mock.patch.object(platform.time, 'sleep'), \
                 mock.patch.object(platform.time, 'monotonic', side_effect=lambda: next(clock)), \
                 mock.patch.object(platform, 'vaio_state', side_effect=states), \
-                mock.patch.object(platform, 'dross_command', return_value=(0, 'log\n')) as command, \
+                mock.patch.object(platform, 'dross_command', side_effect=command) as read_cmd, \
                 mock.patch.object(platform, 'vaio_port', return_value='silent'), \
                 mock.patch.object(platform.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='', stderr='')) \
                 as ssh:
             platform.run_target('vaio', 60)
-        return ssh, command
+        return ssh, read_cmd
 
     def test_run_is_ready_once_the_trial_is_confirmed(self):
         self.installed()
@@ -774,6 +779,16 @@ class VaioDross(unittest.TestCase):
         session = platform.active_session('vaio')
         self.assertEqual((session['run'], session['boot_sha256']), ('vaio-dross', BOOT))
         self.assertIn('ready_seconds', session)
+
+    def test_confirmed_slot_without_terminal_is_not_a_ready_desktop(self):
+        self.installed()
+        before = state(500, slots('boot', BOOT, OLD))
+        after = state(80, slots('boot', BOOT, OLD))
+        with self.assertRaisesRegex(SystemExit, 'missing: launcher: started oscar-term'):
+            self.run_vaio([before, None, after], desktop='launcher: lists terminal')
+        session = platform.active_session('vaio')
+        self.assertNotIn('ready_seconds', session)
+        self.assertEqual((Path(session['out'])/'desktop.log').read_text(), 'launcher: lists terminal')
 
     def test_run_refuses_when_the_next_start_is_not_the_installed_build(self):
         # Something else was installed since (another controller, or by hand): the slots name another image.

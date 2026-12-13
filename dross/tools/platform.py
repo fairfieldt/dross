@@ -932,6 +932,28 @@ def vaio_logs(name, out):
             (out/local_name).write_text(answer[1])
 
 
+def vaio_desktop_ready(name, source, out):
+    """Check this boot's ring, not an earlier session's log on the data disk. A slot can be
+    confirmed before the launcher actually starts its first application."""
+    sys.path.insert(0, str(STABILITY))
+    import desktop_ready
+    deadline = time.monotonic() + 90
+    while True:
+        # Older VAIO images have BusyBox but not /usr/bin/kmsg. Use a bounded reader on those.
+        answer = dross_command(name, 'if test -x /usr/bin/kmsg; then /usr/bin/kmsg; else '
+                               'cat /dev/kmsg & p=$!; sleep 3; kill "$p" 2>/dev/null; wait "$p"; true; fi', timeout=20)
+        problems = ['cannot read the current kernel log']
+        if answer and answer[0] == 0:
+            (out/'desktop.log').write_text(answer[1])
+            ready, problems = desktop_ready.readiness(answer[1], source)
+            if ready:
+                return
+        if any(p.startswith('failed:') for p in problems) or time.monotonic() >= deadline:
+            raise SystemExit(f'{name}: the installed slot booted but the desktop is not ready: '
+                             f'{"; ".join(problems)}. Session kept for inspection: {out}')
+        time.sleep(3)
+
+
 def run_vaio_dross(name, built, seconds):
     """Restarts the VAIO into the installed build and returns once it has booted OK and boot-update has confirmed it
     (a trial) or reports it as the boot image. Refuses unless the next start loads the installed build. SECONDS is
@@ -979,6 +1001,7 @@ def run_vaio_dross(name, built, seconds):
         raise SystemExit(f'{name}: {built["source"][:12]} did not boot OK: the VAIO is back on its {slots["slot"]} image '
                          f'({(next_image(slots) or "none")[:12]}). boot-update: {state["result"]}. Logs, the failed '
                          f'start\'s kernel log among them (kernel.1.log): {out}')
+    vaio_desktop_ready(name, built['source'], out)
     session['ready_seconds'] = round(seconds_to_ssh + time.monotonic()-started)
     save(STATE/name/'session.json', session)
     say(f'{name}: ready, running {built["source"][:12]} ({state["result"] or "the boot image"}), '

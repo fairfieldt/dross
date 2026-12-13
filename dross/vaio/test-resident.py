@@ -69,7 +69,7 @@ import xp  # noqa: E402
 OUT = ROOT / 'target/vaio-resident'
 # What the run on HOST needs of this tree.
 TREE = ['vaio/test-resident.py', 'vaio/xp.py', 'i586/grub.py', 'i586/disk.py', 'tools/pinned.py', 'tools/platform.py',
-        'platforms.toml', 'desktop/tools/ship_boot.py', 'desktop/oscar/platforms/vaio.toml',
+        'platforms.toml', 'stability/desktop_ready.py', 'desktop/tools/ship_boot.py', 'desktop/oscar/platforms/vaio.toml',
         'user/filedisk/tools/make-fixtures.py']
 IMAGES = 'ABC'
 # This tree's programs in the images: (cargo package, features, binary, manifest).
@@ -540,7 +540,7 @@ def run_there(directory, base):
             shutil.copyfile(base / file, folder / file)
         artifacts = {file: {'bytes': (folder / file).stat().st_size, 'sha256': sha256(folder / file)}
                      for file in ('boot.bin', 'g2ldr', 'g2ldr.mbr')}
-        images[name] = {'source': hashlib.sha1(artifacts['boot.bin']['sha256'].encode()).hexdigest(),
+        images[name] = {'source': json.loads((base / 'manifest.json').read_text())['source_sha'],
                         'directory': f'localhost:{folder}', 'image': {'artifacts': artifacts}}
         log(f'image {name}: boot.bin {artifacts["boot.bin"]["bytes"]} bytes, sha256 {artifacts["boot.bin"]["sha256"]}')
     sha = {name: images[name]['image']['artifacts']['boot.bin']['sha256'] for name in IMAGES}
