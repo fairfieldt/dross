@@ -5,8 +5,13 @@ The swivelling camera above the panel ("MOTION EYE") reaches the system through 
 camera service in the platform model that speaks the same interface as hallow's `apple-isp`
 (`user/camera/PROTOCOL.md`). So the catalog's Camera and Photobooth apps can use it unchanged.
 
-**State (2026-12-12): stages 1 and 2 passed on the machine. Stage 2c verified the mailbox fix and identified the
-decoder; it did not power the camera module or capture frames.**
+**Resident capture verified.** On `49060bcb6`, `open camera` and `open photobooth` followed by
+`close` after 24 s each produced 215 and 236 displayed frames (10.5 and 11.3 fps reported by the
+apps during preview). Neither session lost a frame for lack of a buffer. The driver reported 264 and
+39 frames not taken in time. See `results/vaio-dma-20261213/resident-camera.log`. Both previews were
+4.1 fps before skipping redundant same-size area filtering. The physical comparison includes other
+desktop changes; the matched application test is in `results/vaio-camera-preview-20261213/`.
+
 - The library's model of the chip and its firmware passes 26 host tests (`cargo test -p mb86393`).
 - On QEMU's pc machine, which has no camera, the driver finds no chip and stops cleanly when asked:
   `user/mb86393/test-qemu.conf`, under KVM on voyage.
