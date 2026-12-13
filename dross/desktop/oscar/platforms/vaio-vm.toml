@@ -23,7 +23,8 @@ network-optional = true
 channels = ["channel seat 3", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
             "channel acpi-routed", "channel acpi-events", "channel audioadmin", "channel micadmin",
             "channel audiocontrol", "channel sessiondone", "channel powersystem", "channel powermenu",
-            "channel powerready", "channel scanout", "channel activity", "channel bootimg", "channel bootimage"]
+            "channel powerready", "channel scanout", "channel activity", "channel bootimg", "channel bootimage",
+            "channel hci", "channel btadmin", "channel acpi-bluetooth"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -45,10 +46,15 @@ drivers = [
     # 00:14.0), and init waiting for each to be taken from the BIOS before i8042d, as on the machine (QEMU's BIOS
     # owns neither, so each says so as it starts). QEMU's usb-kbd is on the first and its usb-mouse on the second. Only
     # one may hold `ethernet`: the first, as on the machine, though QEMU has no AX88179 for it to find. Neither holds a
-    # `block`: the data disk is atad's.
-    "service usbd %service=usbd-0f %controller=0x78 @seat=seat @ethernet=ethernet @resource/dma-physical=resource/dma-physical @usb-0f-taken=bios-usb",
+    # `block`: the data disk is atad's. The first holds `hci` too, as on the machine: QEMU has no Bluetooth device, and
+    # tests/usbredir-csr.py plugs an emulated CSR module into it over usb-redir.
+    "service usbd %service=usbd-0f %controller=0x78 @seat=seat @ethernet=ethernet @hci=hci @resource/dma-physical=resource/dma-physical @usb-0f-taken=bios-usb",
     "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @resource/dma-physical=resource/dma-physical @usb-14-taken=bios-usb",
     "wait usb-0f-taken 10000", "wait usb-14-taken 10000",
+    # Bluetooth as on the machine (vaio.toml): btd over usbd's `hci`, its power switched where QEMU has no SPIC by
+    # bluetooth-switch-fake, which answers acpid's BTQ1/BTS1 and logs each switch. Off at boot.
+    "service bluetooth-switch-fake @acpi-bluetooth=bluetooth",
+    "service btd @hci=hci @acpi-bluetooth=power @btadmin=services",
     # The pc machine's PS/2 keyboard and mouse, where the VAIO's keyboard and stick are (user/i8042d).
     "ioport i8042-data 0x60 1", "ioport i8042-command 0x64 1", "gsi i8042-keyboard 1 1", "gsi i8042-pointer 12 1",
     "service i8042d @i8042-data=data @i8042-command=command @i8042-keyboard=keyboard-irq @i8042-pointer=pointer-irq @seat=seat",
@@ -74,9 +80,9 @@ drivers = [
     # has no microphone.
     "service audiod @audioadmin=services @micadmin=microphone @audiocontrol=control @resource/dma-physical=resource/dma-physical",
 ]
-rules = "audio:audio,microphone:microphone,microphone/state:microphone"
+rules = "audio:audio,microphone:microphone,microphone/state:microphone,bluetooth/control:bluetooth"
 tray-rules = "microphone/state:microphone"
-broker = "@audioadmin=admin/audio @micadmin=admin/microphone"
+broker = "@audioadmin=admin/audio @micadmin=admin/microphone @btadmin=admin/bluetooth"
 settingsd = "@audiocontrol=volume"
 launcher = "@powermenu=power-menu"
 # The window server reports input and sustained drawing to powerd on `activity`, as on the machine.

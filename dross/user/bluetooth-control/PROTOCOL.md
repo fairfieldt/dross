@@ -44,7 +44,7 @@ class of device u32 (top byte 0), name length u8, 3 zero bytes, name[44] UTF-8
 (cut at a character boundary, unused bytes zero).
 
 **Description**, 12 bytes: backend u8 (1 Apple BCM4387, 2 Qualcomm WCN3990,
-255 fake), readiness u8 (0 unavailable, 1 ready), 2 zero bytes, operations u32
+3 USB HCI over usbd, 255 fake), readiness u8 (0 unavailable, 1 ready), 2 zero bytes, operations u32
 (1 discover, 2 pair, 4 connect, 8 power), transports u32 (1 LE, 2 BR/EDR). It
 says what works now on this controller, so a host that cannot pair yet leaves
 that bit clear.

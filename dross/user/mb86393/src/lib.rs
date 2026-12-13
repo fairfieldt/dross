@@ -1,7 +1,7 @@
 //! The Sony VAIO PCG-C1MSX's built-in camera: Fujitsu's MB86393 MPEG-2 encoder (PCI 10cf:2011, subsystem
 //! 104d:80ec; Sony calls it the "MPEG2 R-Engine"), whose embedded SPARC runs microcode the host loads, and the camera
 //! module in front of it, which Sony's SPIC switches on (acpid's `camera` channel). The encoder also has a Philips
-//! SAA7114 video decoder on its I2C bus for the port replicator's TV and S-Video inputs; the camera does not go through
+//! SAA7115 video decoder on its I2C bus for the port replicator's TV and S-Video inputs; the camera does not go through
 //! it. vaio/CAMERA.md is the evidence for every register, packet and step here: what Sony's XP driver (SONYMCAP.sys
 //! 2.1.9.4181) does, function by function.
 //!
