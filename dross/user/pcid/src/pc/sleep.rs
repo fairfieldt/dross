@@ -6,6 +6,8 @@ use crate::pc_rules::ALI_M1533;
 use alloc::vec::Vec;
 
 const PIIX3: u32 = 0x7000_8086;
+const I440FX: u32 = 0x1237_8086;
+const BARS: [u16; 7] = [0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x30];
 const PMU: u16 = 0x11 << 3;
 const M7101: u32 = 0x7101_10b9;
 
@@ -28,14 +30,14 @@ struct Retained {
     id: u32,
     class_rev: u32,
     header: u8,
-    // Header 0: six raw BARs and ROM, including their type bits. The unused CardBus
-    // socket: socket base, bus numbering, memory and IO windows, legacy base.
-    addresses: [u32; 11],
     pin: u8,
     pm: Option<u16>,
 }
 
 struct Function {
+    // Header 0: six raw BARs and ROM, including their type bits. The unused CardBus
+    // socket: socket base, bus numbering, memory and IO windows, legacy base.
+    addresses: [u32; 11],
     bdf: u16,
     fixed: Retained,
     command: u16,
@@ -146,10 +148,7 @@ impl Snapshot {
                 let mut addresses = [0; 11];
                 let pm = match header & 0x7f {
                     0 => {
-                        for (i, off) in [0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x30]
-                            .into_iter()
-                            .enumerate()
-                        {
+                        for (i, off) in BARS.into_iter().enumerate() {
                             addresses[i] = c.read32(bdf, off);
                         }
                         if expected.opened {
@@ -195,11 +194,11 @@ impl Snapshot {
                     id,
                     class_rev,
                     header,
-                    addresses,
                     pin: (routing >> 8) as u8,
                     pm,
                 };
                 functions.push(Function {
+                    addresses,
                     bdf,
                     fixed,
                     command,
@@ -265,30 +264,91 @@ impl Snapshot {
         Ok(())
     }
 
-    /// Validate *every* identity, mapping and master before writing. Never relocate a
-    /// live BAR, issue a D-state change/reset or replay chipset-private config. Only
-    /// documented IRQ routes and the parked decode/INTx bits may need repair.
-    pub fn restore(&self, c: &mut impl ConfigSpace, inventory: &[Expected]) -> Result<()> {
+    /// Validate *all* functions before repairing any. Only an actual wake of the
+    /// flat i440FX/PIIX3 host may have reset its previously assigned type-0 BARs.
+    pub fn restore(
+        &self,
+        c: &mut impl ConfigSpace,
+        inventory: &[Expected],
+        wake: bool,
+    ) -> Result<()> {
         let now = Self::read(c, inventory, false)?;
+        let piix_wake = wake
+            && self.piru.is_none()
+            && self
+                .functions
+                .first()
+                .is_some_and(|f| f.bdf == 0 && f.fixed.id == I440FX);
         let decode_intx = (COMMAND_DRIVER_BITS as u16 | 1) & !(COMMAND_MASTER as u16);
-        let mut loss = None;
+        let mut bars = Vec::new();
         for (old, cur) in self.functions.iter().zip(&now.functions) {
-            if old.bdf != cur.bdf
-                || old.fixed != cur.fixed
-                || (old.command ^ cur.command) & !decode_intx != 0
-            {
-                #[cfg(all(feature = "native", target_os = "none"))]
-                {
-                    dross_rt::println!("pcid: {:04x} command {:04x}->{:04x}", old.bdf, old.command, cur.command);
-                    if old.fixed != cur.fixed {
-                        dross_rt::println!("pcid: parked {:x?}", old.fixed);
-                        dross_rt::println!("pcid: live   {:x?}", cur.fixed);
+            if old.bdf != cur.bdf || old.fixed != cur.fixed {
+                return Err(Fault(
+                    old.bdf,
+                    "identity/header/IRQ pin/PM capability changed",
+                ));
+            }
+            // QEMU also loses the firmware's SERR enable (bit 8). Never restore
+            // an unexpected command mode or enable BME on behalf of an owner.
+            let reset = piix_wake && cur.command == 0 && old.fixed.header & 0x7f == 0;
+            let allowed = decode_intx | if reset { 1 << 8 } else { 0 };
+            if (old.command ^ cur.command) & !allowed != 0 {
+                return Err(Fault(old.bdf, "unexpected command"));
+            }
+            if old.addresses == cur.addresses {
+                continue;
+            }
+            if !reset {
+                return Err(Fault(old.bdf, "lost live/retained mapping"));
+            }
+            for (i, off) in BARS.into_iter().enumerate() {
+                let (parked, live) = (old.addresses[i], cur.addresses[i]);
+                // Only 32-bit memory and I/O BARs and a disabled expansion ROM.
+                // Reject even an unchanged wide BAR here: its high dword must
+                // never be mistaken for a separate register to repair.
+                let mask = if off == 0x30 {
+                    if parked & 0x7ff != 0 {
+                        return Err(Fault(old.bdf, "active/reserved ROM"));
                     }
+                    0x7ff
+                } else if parked & 3 == 1 {
+                    3
+                } else if parked & 7 == 0 {
+                    0xf
+                } else {
+                    return Err(Fault(old.bdf, "unsupported BAR type"));
+                };
+                if parked != live {
+                    if live != parked & mask {
+                        return Err(Fault(old.bdf, "changed BAR assignment/type"));
+                    }
+                    bars.push((old.bdf, off, parked));
                 }
-                loss.get_or_insert(Fault(old.bdf, "lost mapping/identity/command"));
             }
         }
-        if let Some(fault) = loss { return Err(fault); }
+        // Nothing decodes a changed BAR yet. Restore exactly the saved address,
+        // without probing sizes or moving a live mapping. Check the whole set
+        // after writing, before routing interrupts or reenabling any decode.
+        for &(bdf, off, parked) in &bars {
+            c.write32(bdf, off, parked);
+        }
+        if !bars.is_empty() {
+            let checked = Self::read(c, inventory, false)?;
+            for ((old, cur), check) in self
+                .functions
+                .iter()
+                .zip(&now.functions)
+                .zip(&checked.functions)
+            {
+                if old.bdf != check.bdf
+                    || old.fixed != check.fixed
+                    || old.addresses != check.addresses
+                    || cur.command != check.command
+                {
+                    return Err(Fault(old.bdf, "BAR restore readback"));
+                }
+            }
+        }
         // Sony _PTS(3) calls USB1.PWRF; _WAK does not invert it. Return
         // *only* the two saved enable bits before the USB owners touch MMIO.
         if self.gp14 != now.gp14 {
