@@ -21,13 +21,13 @@ ssh-hostkey = "device:/disk/.ssh"
 network-optional = true
 
 [base]
-# Four writers on the seat: the two OHCI controllers' usbd, i8042d (QEMU has no SPIC for acpid to add) and the test
+# Five writers on the seat: btd, the two OHCI controllers' usbd, i8042d (QEMU has no SPIC for acpid to add) and the test
 # injector (vaio/perf).
-channels = ["channel seat 4", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
+channels = ["channel seat 5", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
             "channel acpi-routed", "channel acpi-events", "channel audioadmin", "channel micadmin",
             "channel audiocontrol", "channel sessiondone", "channel powersystem", "channel powermenu",
             "channel powerready", "channel scanout", "channel activity", "channel bootimg", "channel bootimage",
-            "channel hci", "channel btadmin", "channel acpi-bluetooth", "channel seatinjectadmin"]
+            "channel hci", "channel btadmin", "channel btstore", "channel acpi-bluetooth", "channel seatinjectadmin"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -57,7 +57,7 @@ drivers = [
     # Bluetooth as on the machine (vaio.toml): btd over usbd's `hci`, its power switched where QEMU has no SPIC by
     # bluetooth-switch-fake, which answers acpid's BTQ1/BTS1 and logs each switch. Off at boot.
     "service bluetooth-switch-fake @acpi-bluetooth=bluetooth",
-    "service btd @hci=hci @acpi-bluetooth=power @btadmin=services",
+    "service btd @hci=hci @acpi-bluetooth=power @btadmin=services @btstore=store @seat=seat",
     # The pc machine's PS/2 keyboard and mouse, where the VAIO's keyboard and stick are (user/i8042d).
     "ioport i8042-data 0x60 1", "ioport i8042-command 0x64 1", "gsi i8042-keyboard 1 1", "gsi i8042-pointer 12 1",
     "service i8042d @i8042-data=data @i8042-command=command @i8042-keyboard=keyboard-irq @i8042-pointer=pointer-irq @seat=seat",
@@ -88,13 +88,13 @@ drivers = [
 ]
 rules = "audio:audio,microphone:microphone,microphone/state:microphone,bluetooth/control:bluetooth"
 tray-rules = "microphone/state:microphone"
-broker = "@audioadmin=admin/audio @micadmin=admin/microphone @btadmin=admin/bluetooth @seatinjectadmin=admin/seat-inject @unix-storage=view/unix-storage %rules/unix-storage=seat/inject:seat-inject"
+broker = "@audioadmin=admin/audio @micadmin=admin/microphone @btadmin=admin/bluetooth @btstore=view/btstore %rules/btstore=bluetooth:files @seatinjectadmin=admin/seat-inject @unix-storage=view/unix-storage %rules/unix-storage=seat/inject:seat-inject"
 settingsd = "@audiocontrol=volume"
 launcher = "@powermenu=power-menu"
 # The window server reports input and sustained drawing to powerd on `activity`, as on the machine.
 session = "@scanout=scanout @activity=activity"
 # The data volume is partition 2 of the disk's MBR table (i586/disk.py), which fsd reads when given its number.
-fsd = "%partition=2"
+fsd = "%bluetooth-root=/bluetooth %partition=2"
 # The machine's RTL8139 is there (00:0b.0) with no cable, as the VAIO's is without its port replicator. netd
 # (netstack3's unix-netd) takes the first usbd's `ethernet`: QEMU's usb-net when i586/run-vm.py has --ssh (a session
 # does), at QEMU's user network's 10.0.2.15 with its router at 10.0.2.2, netd's own defaults; with none, no link, and
