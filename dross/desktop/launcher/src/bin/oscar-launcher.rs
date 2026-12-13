@@ -798,7 +798,10 @@ impl Desktop<'_> {
     fn spawn_native(&mut self, image: Handle, name: &str, boot: Builder, owners: Vec<OwnedHandle>) -> Result<Handle, Error> {
         launch_mark(launch_phase::TOOLKIT, 0);
         let toolkit = self.toolkit_for(image);
-        spawn::native(image, name, toolkit, boot, owners)
+        launch_mark(launch_phase::SPAWN, 0);
+        let child = spawn::native(image, name, toolkit, boot, owners);
+        launch_mark(launch_phase::SPAWNED, 0);
+        child
     }
 
     /// The shared toolkit to lend a native program started from `image` (dross_rt::toolkit): the image's own, granted
