@@ -331,3 +331,15 @@ fn piix_refuses_non_reset_mappings_and_command_before_any_write() {
     );
     assert!(c.writes.iter().all(|w| w.1 >= 0x10));
 }
+
+#[test]
+fn reset_repair_never_treats_wide_bar_high_dword_or_enabled_rom_as_free_address() {
+    for (off, parked, reset) in [(0x10, 0xfd00_000c, 0x0c), (0x30, 0xfebc_0001, 0)] {
+        let (mut c, _, e) = i440fx();
+        c.set(USB, off, parked);
+        let old = Snapshot::read(&mut c, &e, false).unwrap();
+        c.set(USB, off, reset);
+        assert!(old.restore(&mut c, &e, true).is_err());
+        assert!(c.writes.is_empty());
+    }
+}

@@ -27,10 +27,25 @@ the normal PC dispatch/restart path needs no power coordinator.
   (PIIX3 PIRQA–D in the VM), Interrupt Line and parked Command
   decode/INTx bits as needed, with readback. It never writes 0x79,
   touches status with a dword Command write, reassigns BARs, or enables
-  BME. A lost mapping or failed restore keeps PCI parked, not released
-  for a replacement driver. After success, restart/release works normally.
+  BME. The Sony requires retained mappings. On an actual i440FX/PIIX3
+  wake, QEMU resets Command (including SERR enable), BARs and disabled
+  expansion ROM addresses. With Command zero and matching identity and
+  type bits, pcid can put unassigned 32-bit BARs/disabled ROMs back at
+  the **same** parked addresses. All functions are validated first;
+  the entire mapping set is read back before any decode is enabled.
+  Changed nonzero assignments, type/identity changes, a changed BAR
+  with decode active, or a failed readback keep PCI parked. CANCEL
+  does not use the reset repair. After success, restart/release works
+  normally.
 
 A refusal logs `pcid: S3 <phase>: <BDF>: <reason>`. Diagnose an unexpected
 master with its owner; don't whitelist a BDF or blindly clear the bit.
 The `pc_sleep` library tests use synthetic configuration space. They do
 not establish actual engine drain, device retention or firmware wake.
+
+In the ordinary Voyage `vaio-vm`, `030b21f7a` passed `sleep-check`,
+`sleep-park`, then two consecutive `initctl sleep` cycles. Each had a
+kernel ENTER receipt `Ok(3)`, PCI and every later owner Done, and
+`Resumed`. After wake a new SSH connection read the saved file; the
+1280×600 desktop remained visible. Serial, guest process lists and screen
+captures: `results/vaio-s3-pci-20261213/`. Not a Sony hardware result.
