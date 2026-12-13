@@ -115,6 +115,29 @@ as Settings does, runs one discovery (an inquiry, no names: `%names=0`), powers 
 header lists the lines to read. It prints counts only, never an address but the module's own OUI,
 or a name.
 
-Pairing a keyboard or a mouse needs the next step (legacy PIN pairing and the HID host) and then a
-person: the device in pairing mode beside the machine, Settings' Bluetooth page, and for a
-keyboard the PIN Settings shows typed on it.
+**Hardware result.** On the PCG-C1MSX, `bt-1` at `fbc5e8465` passed both cycles. USB release
+1.19; events 0x81 (16 bytes every 1 ms), ACL IN 0x82 / OUT 0x02 (64 bytes); CSR manufacturer 10,
+HCI and LMP 1.1, revision/subversion 0x0077, ACL 192 bytes × 8, SCO 64 × 8. The first inquiry
+found no devices and powered off in 53 ms. On the second, power-on took 1378 ms; one BR/EDR
+device answered in 5331 ms, without RSSI; power-off took 83 ms. Pair and Connect were refused as
+Unsupported. The check exited 0. Evidence: `results/vaio-c1msx-bluetooth-20261212/bt-1-pass-pages.jpg`
+and the saved screen frames 319, 455, 750, 766, 870, 890, 910, 962, 975 and 985. The synthetic
+controller's USB and HCI revision values in the QEMU test are not measurements of this module.
+
+**Verify in the resident desktop** (attended, no special boot kit needed):
+
+1. Open Settings → Bluetooth. With the default power policy the page should say **Off** and offer
+   **Turn On**. It should not show a paired device. Do not enable Bluetooth in the boot config.
+2. Click **Turn On**. Wait for **On** and **Search for Devices** in that same window. Power,
+   not opening Settings, is what should make the USB module appear and start HCI.
+3. Click **Search for Devices**. This is an *active* classic inquiry. With no discoverable peer,
+   an empty result is valid; to check reception, use a consenting discoverable BR/EDR device.
+   Names can appear in Settings; do not record or publish nearby device identities. There is
+   no LE scan, and no Pair or Connect action for the results.
+4. Click **Turn Off**; wait for **Off** and the results to clear. Repeat from step 2 without
+   relaunching Settings. If a step fails, record the step and `btd` / `usbd-0f` power, HCI or
+   departure diagnostics, not names or addresses. Leave the module off.
+
+This is power and discovery, not a paired-input test. Legacy PIN pairing, bonding, the HIDP
+channels and delivery to the seat have **not** been verified on this machine. Keep those actions
+unavailable until an encrypted keyboard/mouse session and a bonded reconnect are implemented and tested.
