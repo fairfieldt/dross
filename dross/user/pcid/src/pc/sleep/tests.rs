@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 #[derive(Default, Clone)]
 struct Space {
     words: BTreeMap<(u16, u16), u32>,
+    socket: Option<cardbus::Socket>,
+    event_on_inhibit: bool,
     writes: Vec<(u16, u16, u8, u32)>,
     stuck: Option<(u16, u16)>,
 }
@@ -35,6 +37,9 @@ impl Space {
     }
 }
 impl ConfigSpace for Space {
+    fn ricoh_socket(&mut self, base: u32) -> Option<cardbus::Socket> {
+        self.socket.filter(|_| base == 0xffdf_f000)
+    }
     fn read32(&mut self, b: u16, o: u16) -> u32 {
         self.words
             .get(&(b, o))
@@ -46,11 +51,17 @@ impl ConfigSpace for Space {
     }
     fn write16(&mut self, b: u16, o: u16, v: u16) {
         self.change(b, o, 2, v.into());
+        if b == RICOH && o == 4 && self.event_on_inhibit {
+            self.socket.as_mut().unwrap().event = 6;
+        }
     }
     fn write8(&mut self, b: u16, o: u16, v: u8) {
         self.change(b, o, 1, v.into());
     }
 }
+#[path = "cardbus_tests.rs"]
+mod cardbus_tests;
+
 const ISA: u16 = 7 << 3;
 const USB: u16 = 15 << 3;
 const RICOH: u16 = 18 << 3;
@@ -69,6 +80,14 @@ fn sony() -> (Space, Vec<Expected>) {
     c.set(USB, 0x40, 1);
     c.set(USB, 0x3c, 0x109);
     c.set(USB, 0x10, 0xe8103000);
+    c.socket = Some(cardbus::Socket { event: 0, mask: 0, state: 0x3000_0006, control: 0,
+        exca_status: 0, exca_power: 0, exca_irq_mask: 0, exca_detect: 0 });
+    c.set(RICOH, 4, 0x0210_0003);
+    c.set(RICOH, 8, 0x06070080);
+    c.set(RICOH, 0x40, 0x80ec_104d);
+    c.set(RICOH, 0x10, 0xffdf_f000);
+    c.set(RICOH, 0x14, 0xdc);
+    c.set(RICOH, 0xdc, 1);
     c.set(RICOH, 0x0c, 2 << 16);
     c.set(RICOH, 0x18, 0x00030100);
     c.set(RICOH, 0x3c, 0x109);

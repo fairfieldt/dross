@@ -387,6 +387,9 @@ macro_rules! each_host {
     };
 }
 impl crate::function::ConfigSpace for Bus {
+    fn ricoh_socket(&mut self, base: u32) -> Option<crate::pc_sleep::cardbus::Socket> {
+        each_host!(self, c => c.ricoh_socket(base))
+    }
     fn read32(&mut self, bdf: u16, at: u16) -> u32 {
         // The FU740's aperture reads whole registers.
         let at = if matches!(self, Self::Fu740(_)) { at & !3 } else { at };

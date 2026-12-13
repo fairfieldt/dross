@@ -1,9 +1,13 @@
-//! PCI part of the private PC S3 barrier. Read-only CHECK/PARK: BME is evidence *after*
+//! PCI part of the private PC S3 barrier. Read-only CHECK. Except for the proven empty
+//! unowned CardBus socket, PARK observes BME *after*
 //! each engine owner has drained it, not a way to stop a running engine. No BAR sizing,
 //! config-image replay, IRQ rebind, release, or bus-master enable on wake.
 use crate::function::{COMMAND_DRIVER_BITS, COMMAND_MASTER, ConfigSpace};
 use crate::pc_rules::ALI_M1533;
 use alloc::vec::Vec;
+
+#[path = "sleep/cardbus.rs"]
+pub mod cardbus;
 
 const PIIX3: u32 = 0x7000_8086;
 const I440FX: u32 = 0x1237_8086;
@@ -30,6 +34,7 @@ struct Retained {
     id: u32,
     class_rev: u32,
     header: u8,
+    cardbus_control: Option<u16>,
     pin: u8,
     pm: Option<u16>,
 }
@@ -114,6 +119,24 @@ impl Snapshot {
     /// Compare a fresh bus walk to pcid's inventory. Only the two flat hosts with known
     /// ISA routers are supported. A configured CardBus socket must have no children.
     pub fn read(c: &mut impl ConfigSpace, inventory: &[Expected], check: bool) -> Result<Self> {
+        Self::inventory(c, inventory, check, check)
+    }
+
+    /// Perform all inventory and route checks before making a bounded change to the
+    /// *unowned* socket. Its saved command is always the inhibited value.
+    pub fn park(c: &mut impl ConfigSpace, inventory: &[Expected]) -> Result<Self> {
+        let mut state = Self::inventory(c, inventory, false, true)?;
+        state.valid_routes(inventory)?;
+        for f in &mut state.functions {
+            if f.fixed.id == cardbus::ID {
+                f.command = cardbus::inhibit(c, f.addresses[0], f.command)?;
+            }
+        }
+        Ok(state)
+    }
+
+    fn inventory(c: &mut impl ConfigSpace, inventory: &[Expected], check: bool,
+                 allow_socket_master: bool) -> Result<Self> {
         let mut functions = Vec::new();
         let mut router = None;
         for dev in 0..32 {
@@ -146,8 +169,13 @@ impl Snapshot {
                 let cpu_bridge = bdf == 0 && id == 0x0395_1279 && class_rev >> 8 == 0x060000
                     && header & 0x7f == 0 && !expected.opened;
                 let master = u32::from(command) & COMMAND_MASTER != 0;
+                let socket = bdf == cardbus::BDF && id == cardbus::ID && header == 2
+                    && !expected.opened && expected.bound.is_none();
+                if id == cardbus::ID && !socket {
+                    return Err(Fault(bdf, "unsupported/owned CardBus socket"));
+                }
                 if command == 0xffff
-                    || (master != cpu_bridge && !(check && expected.opened))
+                    || (master != cpu_bridge && !(check && expected.opened) && !(socket && allow_socket_master))
                 {
                     return Err(Fault(bdf, "bus master not proven off"));
                 }
@@ -163,7 +191,7 @@ impl Snapshot {
                             None
                         }
                     }
-                    2 if id == 0x0475_1180 && !expected.opened => {
+                    2 if socket => {
                         for (i, off) in [
                             0x10, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x44,
                         ]
@@ -172,14 +200,18 @@ impl Snapshot {
                         {
                             addresses[i] = c.read32(bdf, off);
                         }
+                        cardbus::verify(c, addresses[0], command)?;
                         let (bus, last) = ((addresses[1] >> 8) as u8, (addresses[1] >> 16) as u8);
+                        if addresses[1] as u8 != 0 {
+                            return Err(Fault(bdf, "CardBus primary bus"));
+                        }
                         if bus != 0 || last != 0 {
                             if bus == 0 || last < bus || last - bus > 7 {
                                 return Err(Fault(bdf, "unsupported CardBus range"));
                             }
                             for n in bus..=last {
-                                for slot in 0..32 {
-                                    let child = (u16::from(n) << 8) | slot << 3;
+                                for function in 0..256 {
+                                    let child = (u16::from(n) << 8) | function;
                                     if c.read32(child, 0) as u16 != 0xffff {
                                         return Err(Fault(child, "populated CardBus"));
                                     }
@@ -200,6 +232,7 @@ impl Snapshot {
                     id,
                     class_rev,
                     header,
+                    cardbus_control: socket.then_some((routing >> 16) as u16),
                     pin: (routing >> 8) as u8,
                     pm,
                 };
@@ -302,6 +335,9 @@ impl Snapshot {
             if old.bdf == 0 && old.fixed.id == 0x0395_1279 && old.command != cur.command {
                 return Err(Fault(old.bdf, "changed Transmeta bridge command"));
             }
+            if old.fixed.id == cardbus::ID && old.command != cur.command {
+                return Err(Fault(old.bdf, "changed CardBus command"));
+            }
             let allowed = decode_intx | if reset { 1 << 8 } else { 0 };
             if (old.command ^ cur.command) & !allowed != 0 {
                 return Err(Fault(old.bdf, "unexpected command"));
@@ -402,6 +438,13 @@ impl Snapshot {
             }
             if c.read32(old.bdf, 4) as u16 != old.command {
                 return Err(Fault(old.bdf, "command readback"));
+            }
+        }
+        // An event can occur during the other functions' readback. It cannot
+        // start DMA; do not release the barrier on a latched edge, either.
+        for f in &self.functions {
+            if f.fixed.id == cardbus::ID {
+                cardbus::verify(c, f.addresses[0], f.command)?;
             }
         }
         Ok(())

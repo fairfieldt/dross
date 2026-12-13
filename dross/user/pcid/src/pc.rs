@@ -28,6 +28,7 @@ pub struct Host {
     io: Handle,
     /// A function with a register nothing may write.
     guarded: Option<u16>,
+    socket: Option<crate::pc_sleep::cardbus::Mapping>,
 }
 
 impl Host {
@@ -46,7 +47,8 @@ impl Host {
         let lines = boot.handle("resource/gsi").ok_or("no interrupt lines")?;
         let io = boot.handle("resource/ioport").ok_or("no I/O space")?;
         let level = boot.value_u64("irq-level-lines").ok_or("no level-triggered lines named")? as u16;
-        let mut host = Self { config, lines, level, io, guarded: None };
+        let mut host = Self { config, lines, level, io, guarded: None, socket: None };
+        host.socket = crate::pc_sleep::cardbus::Mapping::claim(&mut host, boot.handle("resource/physical"));
         host.guarded = (0..32u16).map(|device| device << 3).find(|&bdf| host.read32(bdf, 0) == ALI_M1533);
         if let Some(bdf) = host.guarded {
             println!("pcid: {} is ALi's M1533: its register {ALI_M1533_HANG:#x} is never written", pci::bdf_string(bdf));
@@ -68,6 +70,9 @@ impl Host {
 }
 
 impl ConfigSpace for Host {
+    fn ricoh_socket(&mut self, base: u32) -> Option<crate::pc_sleep::cardbus::Socket> {
+        self.socket?.sample(base)
+    }
     fn read32(&mut self, bdf: u16, offset: u16) -> u32 {
         let Some(address) = address(bdf, offset) else { return u32::MAX };
         self.config.write32(ADDRESS, address);
