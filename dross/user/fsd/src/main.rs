@@ -16,6 +16,7 @@ mod cache;
 mod lwext4;
 mod native;
 mod restart;
+use dross_rt::protocol::vaio_sleep::{Gate, Op, Status as SleepStatus};
 use alloc::ffi::CString;
 use alloc::string::String;
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -2542,11 +2543,57 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
         restart::reset(service, run);
         *told = true;
     }
+    let owner = b.handle("s3-owner");
+    if owner.is_some_and(|ch| sys::channel_bind(ch, ready, 1).is_err()) { return Err(()); }
+    let mut gate = Gate::default();
+    let mut parked_super = [0u8; 1024];
     let mut stopping: Option<u64> = None;
     loop {
         let mut progress = false;
         // First, so that a signal taken here was sent before anything below looks: one sent later stays for the wait.
         let signalled = core::mem::take(&mut pending) | sys::notify_wait(ready, 0).unwrap_or(0);
+        if let Some(ch) = owner {
+            let was_parked = gate.parked();
+            if let Err(e) = gate.poll(ch, |r| {
+                use SleepStatus::*;
+                // All disk access, including pager faults and periodic writeback, is
+                // on this thread. Refuse outstanding work and writable mappings (an
+                // external writer could otherwise dirty one after our barrier).
+                let ready = stopping.is_none() && background.is_empty() && parked.is_empty()
+                    && mapped.iter().all(|m| m.waiting.is_empty() && !m.writes)
+                    && !busy() && unsafe { lwext4::oscar_error() == 0
+                        && !(*disk).failed && !(*disk).stale && !(*disk).lost && (*disk).window_generation.is_some() };
+                match r.op {
+                    Op::Check | Op::Park if !ready => Refused,
+                    Op::Check => Done,
+                    op => {
+                        if op == Op::Park && (sync_all(&mut mapped).is_err()
+                            || unsafe { lwext4::oscar_checkpoint() != 0 || lwext4::oscar_dirty() != 0 }) {
+                            return Uncertain;
+                        }
+                        // Read through the block channel, not the pre-sleep read cache,
+                        // while holding no disk reference across an adapter callback.
+                        let d = unsafe { &mut *disk };
+                        let held = d.window_generation;
+                        if d.settle().is_err() || held.is_none() || d.generation() != held || d.stale { return Uncertain; }
+                        d.cached = None;
+                        let mut actual = [0u8; 1024];
+                        if d.read_disk(d.start + 1024, &mut actual).is_err() || actual[56..58] != [0x53, 0xef] { return Uncertain; }
+                        if op == Op::Park { parked_super = actual; }
+                        if actual == parked_super { Done } else { Uncertain }
+                    }
+                }
+            }) { println!("fsd: S3 control: {e:?}"); }
+            if gate.parked() {
+                let _ = sys::notify_wait(ready, dross_rt::FOREVER);
+                continue;
+            }
+            if was_parked {
+                // Notifications for clients during the park may have been consumed.
+                pending = u64::MAX;
+                continue;
+            }
+        }
         if stopping.is_none()
             && let Some(reply) = shutdown.and_then(shutdown_request)
         {

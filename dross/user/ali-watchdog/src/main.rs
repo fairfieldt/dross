@@ -13,6 +13,7 @@
 #![no_main]
 extern crate alloc;
 use ali_watchdog::{DEVICE, REGISTER, VENDOR, armed, seconds, stopped};
+use dross_rt::protocol::vaio_sleep::{Gate, Status};
 use dross_rt::pci::{Device, Pci};
 use dross_rt::service::{Service, stop_message};
 use dross_rt::{FOREVER, Handle, bootstrap::Bootstrap, println, sys};
@@ -52,8 +53,10 @@ fn main(handle: Handle) -> i32 {
     let slot = boot.value("slot").unwrap_or("none");
     let device = match open(&boot) {
         Ok(device) => {
-            let value = device.config_read(REGISTER, 4).unwrap_or(0);
-            println!("ali-watchdog: slot {slot}; the M7101's timer is {}", describe(value));
+            match device.config_read(REGISTER, 4) {
+                Ok(v) => println!("ali-watchdog: slot {slot}; the M7101's timer is {}", describe(v)),
+                Err(e) => println!("ali-watchdog: slot {slot}; timer unreadable ({e:?})"),
+            }
             Some(device)
         }
         Err(why) => {
@@ -79,17 +82,34 @@ fn main(handle: Handle) -> i32 {
         }
         (false, _) => println!("ali-watchdog: not a trial start: the register is left as it is"),
     }
+    let mut confirmed = slot != "trial";
+    let owner = boot.handle("s3-owner");
+    if let Some(ch) = owner { sys::channel_bind(ch, wake, 4).expect("watchdog S3 notify"); }
+    let mut gate = Gate::default();
     loop {
+        if let Some(ch) = owner {
+            if let Err(e) = gate.poll(ch, |_| {
+                let value = device.as_ref().and_then(|d| d.config_read(REGISTER, 4).ok());
+                if ali_watchdog::sleep_safe(confirmed, value) { Status::Done } else { Status::Refused }
+            }) { println!("ali-watchdog: S3 control: {e:?}"); }
+            if gate.parked() {
+                let _ = sys::notify_wait(wake, FOREVER);
+                continue;
+            }
+        }
         if stop_channel.is_some_and(stop_message) {
             break;
         }
         if waiting && let Some(channel) = confirm {
             let mut message = [0u8; 8];
-            if let Ok((n, _)) = sys::channel_read(channel, &mut message, &mut [], 0) {
+            if let Ok((n, 0)) = sys::channel_read(channel, &mut message, &mut [], 0) {
                 if &message[..n] == b"ok" {
                     waiting = false;
                     match device.as_ref().map(stop) {
-                        Some(Ok(after)) => println!("ali-watchdog: trial confirmed; the timer is {}", describe(after)),
+                        Some(Ok(after)) => {
+                            confirmed = ali_watchdog::sleep_safe(true, Some(after));
+                            println!("ali-watchdog: trial confirmed; the timer is {}", describe(after));
+                        }
                         Some(Err(why)) => println!("ali-watchdog: trial confirmed, but the timer did not stop: {why}"),
                         None => println!("ali-watchdog: trial confirmed; there is no timer to stop"),
                     }

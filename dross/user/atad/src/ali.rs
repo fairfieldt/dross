@@ -75,9 +75,30 @@ pub fn timing(now: [u8; 2], device: usize, mode: Option<u8>) -> [u8; 2] {
     }
 }
 
+/// For the C1MSX's identified C4, compatibility interface a0 and validated BAR4
+/// only. Its unused secondary engine reads all ones even at cold boot
+/// (results/vaio-era-20261212/ide-dma-0-1-*). Neither an all-ones *primary* nor a
+/// partially floating secondary is proof; PCI BME is separately disabled/read back.
+pub fn sleep_engines_idle(command: u8, status: u8, second: u8, second_status: u8, second_table: u32) -> bool {
+    command & 1 == 0 && status & 1 == 0 && (
+        second & 1 == 0 && second_status & 1 == 0
+        || (second, second_status, second_table) == (0xff, 0xff, u32::MAX)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_secondary_may_match_the_floating_register_file() {
+        assert!(sleep_engines_idle(0, 0xa0, 0xff, 0xff, u32::MAX));
+        assert!(sleep_engines_idle(0, 0x20, 0, 0, 0));
+        assert!(!sleep_engines_idle(0xff, 0xff, 0, 0, 0));
+        assert!(!sleep_engines_idle(1, 0, 0xff, 0xff, u32::MAX));
+        assert!(!sleep_engines_idle(0, 0, 1, 1, u32::MAX));
+        assert!(!sleep_engines_idle(0, 0, 0xff, 0xff, 0));
+    }
 
     #[test]
     fn the_setup_sets_bits_and_keeps_the_rest() {

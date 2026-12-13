@@ -21,6 +21,12 @@ pub fn armed(value: u32) -> bool {
     value & COUNT != 0 && value & RESET != 0
 }
 
+/// An S3 check never alters the timer. Refuse an unreadable register, an outstanding
+/// trial, or any nonzero count/reset bit (even a surprising firmware combination).
+pub fn sleep_safe(trial_confirmed_or_not_required: bool, value: Option<u32>) -> bool {
+    trial_confirmed_or_not_required && value.is_some_and(|v| v & (COUNT | RESET) == 0)
+}
+
 /// The register with the timer stopped, as `alim1535_wdt`'s `ali_stop` leaves it: the count cleared and, for safety,
 /// the reset; every other bit as it was.
 pub fn stopped(value: u32) -> u32 {
@@ -42,6 +48,15 @@ pub fn seconds(value: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sleep_needs_proof_of_both_confirmation_and_a_stopped_timer() {
+        assert!(!sleep_safe(false, Some(0)));
+        for v in [None, Some(0xffff_ffff), Some(RESET), Some(1), Some(0x0200_0085)] {
+            assert!(!sleep_safe(true, v));
+        }
+        assert!(sleep_safe(true, Some(stopped(0x0200_0085))));
+    }
 
     #[test]
     fn the_values_xp_py_arms_read_back_and_stop_as_linux_stops_them() {

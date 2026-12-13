@@ -67,6 +67,7 @@ unsafe extern "C" {
     pub fn oscar_sync_begin() -> c_int;
     pub fn oscar_flight() -> c_int;
     pub fn oscar_land() -> c_int;
+    pub fn oscar_checkpoint() -> c_int;
     pub fn oscar_checkpoint_begin() -> c_int;
     pub fn oscar_flush_failed(e: c_int);
     pub fn oscar_end_run() -> c_int;

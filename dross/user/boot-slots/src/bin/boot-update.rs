@@ -218,7 +218,7 @@ fn apply(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>, fa
     update::apply_settled(fs, &mut start, settled, staging)
 }
 
-fn run(boot: &Bootstrap, failed_trial: &mut bool) -> Outcome<Status> {
+fn run(boot: &Bootstrap, failed_trial: &mut bool, settled: &mut bool) -> Outcome<Status> {
     let block = boot.handle("block").ok_or("no @block")?;
     let channel = Channel::open(block)?;
     println!("boot-update: partition of {} blocks of {} bytes", channel.blocks, channel.block_bytes);
@@ -234,6 +234,7 @@ fn run(boot: &Bootstrap, failed_trial: &mut bool) -> Outcome<Status> {
         "apply" => apply(boot, &fs, failed_trial),
         other => Err(format!("unknown %command={other}")),
     };
+    *settled = boot.handle("s3-owner").is_some() && !*failed_trial && result.is_ok() && boot_slots::settled_for_sleep(&fs);
     fs.unmount().map_err(|e| format!("unmount: {e:?}"))?;
     result
 }
@@ -263,7 +264,8 @@ fn restart_for_previous(boot: &Bootstrap) {
 fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("boot-update bootstrap");
     let mut failed_trial = false;
-    let code = match run(&boot, &mut failed_trial) {
+    let mut settled = false;
+    let code = match run(&boot, &mut failed_trial, &mut settled) {
         Ok(status) => {
             println!("boot-update: ok {status:?}");
             0
@@ -279,15 +281,33 @@ fn main(handle: Handle) -> i32 {
     // As a service, wait for init's stop. The block channel stays open, so the storage driver keeps serving.
     let service = dross_rt::service::Service::from(&boot);
     if let Some(stop) = service.stop_channel() {
-        loop {
-            if service.stop_requested() {
-                break;
+        if let Some(ch) = boot.handle("s3-owner") {
+            // A transaction executes once, synchronously, before this loop. Until its
+            // unmount completes there is no CHECK proof. Init holds live restart
+            // across the park, so there cannot be another writer behind this gate.
+            use dross_rt::protocol::vaio_sleep::{Gate, Status as Ack};
+            let wake = sys::notify_create().expect("boot-update notify");
+            sys::channel_bind(ch, wake, 1).expect("boot-update S3");
+            sys::channel_bind(stop, wake, 2).expect("boot-update stop");
+            let mut gate = Gate::default();
+            loop {
+                if let Err(e) = gate.poll(ch, |_| if code == 0 && settled { Ack::Done } else { Ack::Refused }) {
+                    println!("boot-update: S3 control: {e:?}");
+                }
+                if !gate.parked() && service.stop_requested() { break; }
+                let _ = sys::notify_wait(wake, dross_rt::FOREVER);
             }
-            let mut message = [0u8; 8];
-            match sys::channel_read(stop, &mut message, &mut [], sys::after_ms(60_000)) {
-                Ok((4, 0)) => break,
-                Ok(_) | Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
-                Err(_) => break,
+        } else {
+            loop {
+                if service.stop_requested() {
+                    break;
+                }
+                let mut message = [0u8; 8];
+                match sys::channel_read(stop, &mut message, &mut [], sys::after_ms(60_000)) {
+                    Ok((4, 0)) => break,
+                    Ok(_) | Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
+                    Err(_) => break,
+                }
             }
         }
         println!("boot-update: stopping");

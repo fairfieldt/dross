@@ -206,3 +206,18 @@ fn check_write_leaves_the_slots_alone() {
     assert_eq!(check_write(&fs).unwrap(), before);
     assert_eq!(contents(&fs, BOOT), one);
 }
+
+#[test]
+fn sleep_requires_a_boot_image_and_no_unfinished_slot_change() {
+    let fs = open(formatted(70000)).unwrap();
+    assert!(!settled_for_sleep(&fs));
+    let good = image(8192, 123);
+    install(&fs, good.len() as u64, sha(&good), &mut feed(&good), false).unwrap();
+    assert!(settled_for_sleep(&fs));
+    for path in [TRIAL, ROLLBACK, NEXT] {
+        fs.root_dir().create_file(path).unwrap();
+        assert!(!settled_for_sleep(&fs), "{path}");
+        fs.root_dir().remove(path).unwrap();
+        assert!(settled_for_sleep(&fs));
+    }
+}
