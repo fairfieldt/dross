@@ -106,7 +106,12 @@ impl Machine {
             if pci(bdf, 0) != id { return Err(Error::NotFound) }
             if id as u16 == 0xffff { continue }
             let header = (pci(bdf, 0xc) >> 16) as u8 & 0x7f;
-            if pci(bdf, 4) & 4 != 0 {
+            // TM5500/TM5800 BIOS Programmer's Guide §2.3.1, PCICMD bit 2:
+            // hardwired one on the processor's own host bridge, not an endpoint.
+            let command = pci(bdf, 4) as u16;
+            let fixed_host = self.slp_typ == 3 && bdf == 0 && id == 0x0395_1279
+                && header == 0 && pci(bdf, 8) >> 8 == 0x060000;
+            if command == 0xffff || (command & 4 != 0) != fixed_host {
                 crate::log_ring::queued_kernel_line(format_args!("pm: bus master still enabled at 00:{:02x}.{}", bdf >> 3, bdf & 7));
                 return Err(Error::Busy);
             }

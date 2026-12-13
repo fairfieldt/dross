@@ -138,8 +138,14 @@ impl Snapshot {
                 }
                 let cs = c.read32(bdf, 4);
                 let command = cs as u16;
+                // TM5500/TM5800 BIOS Programmer's Guide §2.3.1 (pp. 27–28):
+                // PCICMD.BME is hardwired to one on the CPU host bridge. Never
+                // clear it or apply this rule to any other Transmeta function.
+                let cpu_bridge = bdf == 0 && id == 0x0395_1279 && class_rev >> 8 == 0x060000
+                    && header & 0x7f == 0 && !expected.opened;
+                let master = u32::from(command) & COMMAND_MASTER != 0;
                 if command == 0xffff
-                    || (u32::from(command) & COMMAND_MASTER != 0 && !(check && expected.opened))
+                    || (master != cpu_bridge && !(check && expected.opened))
                 {
                     return Err(Fault(bdf, "bus master not proven off"));
                 }

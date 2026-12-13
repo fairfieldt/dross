@@ -244,3 +244,23 @@ fn cancel_or_wake_restores_only_gpio_bits_pts_may_change() {
     assert_eq!(c.read32(PMU, 0x88), 0x8b430010);
     assert!(c.writes.iter().all(|w| *w == (PMU, 0x8a, 1, 0x43)));
 }
+
+#[test]
+fn only_the_crusoe_cpu_host_bridge_has_a_fixed_master_bit() {
+    for (bdf, id, class, command, allowed) in [
+        (0, 0x0395_1279, 0x060000, 6, true),
+        (0, 0x0395_1279, 0x060000, 0xffff, false),
+        (0, 0x0395_1279, 0x060000, 2, false),
+        (8, 0x0395_1279, 0x060000, 6, false),
+        (0, 0x0395_1279, 0x050000, 6, false),
+        (0, 0x0396_1279, 0x060000, 6, false),
+    ] {
+        let (mut c, mut e) = sony();
+        e.push(c.func(bdf, id, class, false));
+        c.set(bdf, 4, command);
+        for check in [true, false] {
+            assert_eq!(Snapshot::read(&mut c, &e, check).is_ok(), allowed);
+        }
+        assert!(c.writes.is_empty());
+    }
+}
