@@ -7,22 +7,18 @@ use oscar_intl::Intl;
 use oscar_term::{Request, Tabs, m};
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{Event, Scale, Ui, UiOptions};
+use oscar_ui::{Backend, Event, Scale, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 use std::{
     collections::BTreeMap,
     ffi::CString,
     io::{ErrorKind, Read, Write},
-    os::fd::{AsRawFd, FromRawFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
 };
 
 const WIDTH: u32 = 760;
 const HEIGHT: u32 = 500;
 
-// How long the loop waits between looks at the PTYs, in nanoseconds: soon after something happened, or at rest.
-const BUSY_TICK: u64 = 4_000_000;
-const IDLE_TICK: u64 = 30_000_000;
-const BUSY_FOR: u64 = 1_000_000_000;
 // Reads per shell per look, so a flood can't keep the window from answering.
 const READS: usize = 8;
 
@@ -111,7 +107,12 @@ fn main() {
     let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
     let intl = Intl::new(&tags);
     let title = intl.format(&m::title());
-    let backend = match WindowBackend::open(window, width, height, &title) {
+    // Poll the window and PTYs together: neither a key nor delayed shell output needs a timer.
+    let notify = sys::notify_create().expect("terminal window notification");
+    let fd = sys::import_unix_fd(notify).expect("terminal notification fd");
+    // SAFETY: the import returned a new, close-on-exec descriptor.
+    let window_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let backend = match WindowBackend::open_shared(window, width, height, &title, notify) {
         Ok(backend) => backend,
         Err(e) => {
             eprintln!("the window server refused the window: {e:?}");
@@ -138,7 +139,7 @@ fn main() {
     let _ = ui.set_resizable(oscar_term::MIN_WIDTH, oscar_term::MIN_HEIGHT);
     let mut shells: BTreeMap<u32, Shell> = BTreeMap::new();
     let mut bytes = vec![0u8; 16 * 1024];
-    let mut busy_until = 0;
+    let mut fds = Vec::new();
     loop {
         for request in tabs.take_requests() {
             match request {
@@ -195,13 +196,7 @@ fn main() {
             return;
         }
 
-        let now = sys::clock();
-        let tick = if now < busy_until {
-            BUSY_TICK
-        } else {
-            IDLE_TICK
-        };
-        let event = match ui.wait(now + tick) {
+        let event = match ui.wait(0) {
             Ok(event) => event,
             Err(e) => {
                 eprintln!("lost the window server: {e:?}");
@@ -211,13 +206,41 @@ fn main() {
         if let Event::Resized { width: w, height: h } = event {
             (width, height) = (w, h);
         }
-        if event != Event::Timeout {
-            busy_until = sys::clock() + BUSY_FOR;
+        let timeout = if event != Event::Timeout {
             tabs.handle(&mut ui, event);
+            // There may be more UI events, or a request to issue before sleeping.
+            0
+        } else {
+            ui.next_timer().map_or(-1, |deadline| {
+                deadline.saturating_sub(sys::clock()).div_ceil(1_000_000).min(i32::MAX as u64) as i32
+            })
+        };
+        fds.clear();
+        let readable = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        fds.push(readable(window_fd.as_raw_fd()));
+        fds.extend(shells.values().map(|p| readable(p.master.as_raw_fd())));
+        // SAFETY: poll writes only revents in the supplied array.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            eprintln!("terminal poll: {error}");
+            return;
+        }
+        if fds[0].revents != 0 {
+            // Take the notification bits; the next UI pump drains the window channel.
+            if ui.backend_mut().wait(0).is_err() {
+                return;
+            }
         }
 
         let mut ended = Vec::new();
-        for (number, process) in &mut shells {
+        for ((number, process), fd) in shells.iter_mut().zip(&fds[1..]) {
+            if fd.revents == 0 {
+                continue;
+            }
             for _ in 0..READS {
                 match process.master.read(&mut bytes) {
                     Ok(0) => {
@@ -225,7 +248,6 @@ fn main() {
                         break;
                     }
                     Ok(n) => {
-                        busy_until = sys::clock() + BUSY_FOR;
                         tabs.output(&mut ui, *number, &bytes[..n]);
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,

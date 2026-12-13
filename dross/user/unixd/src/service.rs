@@ -474,8 +474,8 @@ impl Pool {
             };
             let process = thread.process.clone().ok_or(Error::NotFound)?;
             thread.await_ready();
-            let call = Arc::new(linux::call::Call::new(sys::dup(reply.handle(), rights::ALL)?, request));
-            let _context = sched::enter_context(thread, call);
+            // This import only publishes an fd in the authenticated process's table and replies
+            // on the supplied channel. It does not run a syscall or access guest memory.
             let file = match object {
                 Object::Memory(memory) if held & rights::MAP != 0 => {
                     linux::fs::memory_file(memory, held)
