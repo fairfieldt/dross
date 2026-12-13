@@ -35,7 +35,7 @@ IMPLICIT_HANDLES = 3
 PLATFORM_VALUE_BYTES = 128
 LAUNCH = ('start', 'native', 'check', 'native-check', 'service')
 # Channels init makes itself when a line names them (main.rs), each with one end for init.conf.
-INIT_CHANNELS = ('unix-power', 'unix-grants', 'unix-storage', 'initctl-power')
+INIT_CHANNELS = ('unix-power', 'unix-grants', 'unix-storage', 'initctl-power', 'initctl-s3')
 
 
 def rule_kinds():
@@ -258,9 +258,11 @@ def init_channels(lines, ends, name):
         if len(taken) > 1:
             errors.append(f'{name}: {channel} has one end but lines {", ".join(str(n) for n, _, _ in taken)} take it')
         for n, w, given in taken:
+            program = w[1].rsplit('/', 1)[-1] if w[0] != 'broker' else 'broker'
+            if channel == 'initctl-s3' and (program != 'powerd' or given != 'init-s3'):
+                errors.append(f'{name}:{n}: private sleep control must be @initctl-s3=init-s3 on powerd')
             if channel != 'initctl-power':
                 continue
-            program = w[1].rsplit('/', 1)[-1] if w[0] != 'broker' else 'broker'
             if program != 'powerd' or given != 'system/initctl':
                 errors.append(f'{name}:{n}: @initctl-power={given} on {program}: it is powerd\'s `system/initctl`')
             elif not {'smc-system', 'system-reset'} & {v for _, v in _pairs(w[2:], '@')}:

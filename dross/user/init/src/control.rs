@@ -103,7 +103,17 @@ fn connection(channel: Handle, pid: u32, system: Handle) {
         let _ = sys::close(channel);
         return;
     };
+    if crate::sleep::retained() && !matches!(request.op, Op::List | Op::Threads | Op::Memory) {
+        reply(&Record::done(STATUS_HALTED));
+        let _ = sys::close(channel);
+        return;
+    }
     match request.op {
+        Op::Sleep | Op::SleepCheck | Op::SleepPark => {
+            println!("initctl: {:?} by pid {pid}", request.op);
+            let status = crate::sleep::request(request.op);
+            reply(&Record::done(status));
+        }
         Op::List => {
             for record in list() { reply(&record); }
             reply(&Record::done(0));

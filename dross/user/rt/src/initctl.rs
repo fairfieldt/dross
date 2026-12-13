@@ -58,6 +58,9 @@ pub enum Op {
     Threads = 7,
     /// The kernel logs its memory census: each process's frames and what it holds for each (SYSTEM_THREADS).
     Memory = 8,
+    SleepCheck = 9,
+    Sleep = 10,
+    SleepPark = 11,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -82,6 +85,9 @@ impl Request {
             6 => Op::Kill,
             7 => Op::Threads,
             8 => Op::Memory,
+            9 => Op::SleepCheck,
+            10 => Op::Sleep,
+            11 => Op::SleepPark,
             _ => return None,
         };
         let flags = word(8);
@@ -169,7 +175,9 @@ mod tests {
         assert_eq!(Request::decode(&request(7, 0, b"dwc3d")), None);
         assert_eq!(Request::decode(&request(8, 0, b"")).map(|r| r.op), Some(Op::Memory));
         assert_eq!(Request::decode(&request(8, 0, b"fsd")), None);
-        assert_eq!(Request::decode(&request(9, 0, b"")), None);
+        assert_eq!(Request::decode(&request(9, 0, b"")).unwrap().op, Op::SleepCheck);
+        assert_eq!(Request::decode(&request(10, 0, b"")).unwrap().op, Op::Sleep);
+        assert_eq!(Request::decode(&request(12, 0, b"")), None);
         assert_eq!(Request::decode(&request(1, 0, b"")[..63]), None);
         let mut magic = request(1, 0, b"");
         magic[0] = b'X';

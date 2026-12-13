@@ -23,19 +23,21 @@ network-optional = true
 [base]
 # Five writers on the seat: btd, the two OHCI controllers' usbd, i8042d (QEMU has no SPIC for acpid to add) and the test
 # injector (vaio/perf).
-channels = ["channel seat 5", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
+channels = ["channel s3-window", "channel s3-audio", "channel s3-net", "channel s3-btd", "channel s3-radeon", "channel s3-boot-image", "channel s3-fsd", "channel s3-atad", "channel s3-i8042", "channel s3-ohci-14", "channel s3-ohci-0f", "channel s3-pci", "channel s3-acpi",
+            "channel seat 5", "channel ethernet", "channel disk", "channel usb-0f-taken", "channel usb-14-taken",
             "channel acpi-routed", "channel acpi-events", "channel audioadmin", "channel micadmin",
             "channel audiocontrol", "channel sessiondone", "channel powersystem", "channel powermenu",
             "channel powerready", "channel scanout", "channel activity", "channel bootimg", "channel bootimage",
             "channel hci", "channel btadmin", "channel btstore", "channel acpi-bluetooth", "channel seatinjectadmin"]
 drivers = [
+    "ioport s3-rtc 0x70 2",
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
     # (`@resource/system=system-reset`: ACPI's reset register and S5, i586/README.md). init's bounded drain before it
     # finishes the disks and stops the `%end-stop` services. A session end that doesn't finish in 60 s restarts anyway.
     # `cpu-performance` is LongRun's window on the machine, which powerd holds at the top while the window server reports
     # input or drawing on `activity`; QEMU's CPU has none, so powerd logs that once and leaves it.
-    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpi-events=events @resource/cpu-performance=cpu-performance @activity=activity",
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpi-events=events @resource/cpu-performance=cpu-performance @activity=activity @initctl-s3=init-s3 @s3-acpi=s3-acpi %wake-vector=$pm-wake-vector %s3-profile=piix @s3-window=s3/window @s3-audio=s3/audio @s3-net=s3/net @s3-btd=s3/btd @s3-radeon=s3/radeon @s3-boot-image=s3/boot-image @s3-fsd=s3/fsd @s3-atad=s3/atad @s3-i8042=s3/i8042 @s3-ohci-14=s3/ohci-14 @s3-ohci-0f=s3/ohci-0f @s3-pci=s3/pci",
     "require powerready 5000 7265616479",
     # ACPI on QEMU's pc (user/acpid, `pc.rs`; the ports and the HPET its FADT and DSDT name, as user/acpid/test-qemu.py
     # gives them): the SCI on line 9 and the power button, to powerd. QEMU has no EC, battery, lid or SPIC. Before the
@@ -43,7 +45,7 @@ drivers = [
     # (`pci-routed`); QEMU's BIOS routes every one, so here it finds none.
     "ioport acpi-pm 0x600 0x40", "ioport acpi-gpe 0xafe0 4", "ioport acpi-smi 0xb2 1", "ioport acpi-cpuhp 0xaf00 0x0c",
     "physical acpi-hpet 0xfed00000 0x1000", "gsi acpi-sci 9 1",
-    "service acpid @acpi=firmware @acpi-pm=ports/0x600/0x40 @acpi-gpe=ports/0xafe0/4 @acpi-smi=ports/0xb2/1 @acpi-cpuhp=ports/0xaf00/0x0c @acpi-hpet=region/0xfed00000/0x1000 @acpi-sci=sci @acpi-events=events @acpi-routed=pci-routed %machine=pc %pci=firmware",
+    "service acpid @acpi=firmware @acpi-pm=ports/0x600/0x40 @acpi-gpe=ports/0xafe0/4 @acpi-smi=ports/0xb2/1 @acpi-cpuhp=ports/0xaf00/0x0c @acpi-hpet=region/0xfed00000/0x1000 @acpi-sci=sci @acpi-events=events @acpi-routed=pci-routed %machine=pc %pci=firmware @s3-acpi=control @s3-rtc=ports/0x70/0x2 %rtc-nmi-mask=0 %wake-vector=$pm-wake-vector",
     "wait acpi-routed 10000",
     # The two OHCI controllers where the VAIO has its ALi M5237s, one usbd each (`%controller=BDF`: 0x78 is 00:0f.0, 0xa0
     # 00:14.0), and init waiting for each to be taken from the BIOS before i8042d, as on the machine (QEMU's BIOS
@@ -51,16 +53,16 @@ drivers = [
     # one may hold `ethernet`: the first, as on the machine, though QEMU has no AX88179 for it to find. Neither holds a
     # `block`: the data disk is atad's. The first holds `hci` too, as on the machine: QEMU has no Bluetooth device, and
     # tests/usbredir-csr.py plugs an emulated CSR module into it over usb-redir.
-    "service usbd %service=usbd-0f %controller=0x78 @seat=seat @ethernet=ethernet @hci=hci @resource/dma-physical=resource/dma-physical @usb-0f-taken=bios-usb",
-    "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @resource/dma-physical=resource/dma-physical @usb-14-taken=bios-usb",
+    "service usbd %service=usbd-0f %controller=0x78 @seat=seat @ethernet=ethernet @hci=hci @resource/dma-physical=resource/dma-physical @usb-0f-taken=bios-usb @s3-ohci-0f=s3-owner",
+    "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @resource/dma-physical=resource/dma-physical @usb-14-taken=bios-usb @s3-ohci-14=s3-owner",
     "wait usb-0f-taken 10000", "wait usb-14-taken 10000",
     # Bluetooth as on the machine (vaio.toml): btd over usbd's `hci`, its power switched where QEMU has no SPIC by
     # bluetooth-switch-fake, which answers acpid's BTQ1/BTS1 and logs each switch. Off at boot.
     "service bluetooth-switch-fake @acpi-bluetooth=bluetooth",
-    "service btd @hci=hci @acpi-bluetooth=power @btadmin=services @btstore=store @seat=seat",
+    "service btd @hci=hci @acpi-bluetooth=power @btadmin=services @btstore=store @seat=seat @s3-btd=s3-owner",
     # The pc machine's PS/2 keyboard and mouse, where the VAIO's keyboard and stick are (user/i8042d).
     "ioport i8042-data 0x60 1", "ioport i8042-command 0x64 1", "gsi i8042-keyboard 1 1", "gsi i8042-pointer 12 1",
-    "service i8042d @i8042-data=data @i8042-command=command @i8042-keyboard=keyboard-irq @i8042-pointer=pointer-irq @seat=seat",
+    "service i8042d @i8042-data=data @i8042-command=command @i8042-keyboard=keyboard-irq @i8042-pointer=pointer-irq @seat=seat @s3-i8042=s3-owner",
     # The primary master on QEMU's PIIX: atad serves the whole disk (GRUB, the boot partition, and the data volume as
     # partition 2 of disk.py's MBR table, which fsd picks with %partition=2 below) in programmed I/O, as on the VAIO,
     # where atad starts without DMA (user/atad). Writable: the disk is a fresh copy of the build's for each run. The
@@ -68,20 +70,20 @@ drivers = [
     # no NTFS on the builder and leaves GRUB's boot as i586/test-disk.py proves it. filedisk on a VAIO-shaped NTFS
     # disk under atad is user/filedisk/test-qemu.py's.
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
-    "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @disk=block @bootimg=block/slave %writable=1 %stop-ms=15000 %end-stop=1",
+    "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @disk=block @bootimg=block/slave %writable=1 %stop-ms=15000 %end-stop=1 @s3-atad=s3-owner",
     # The boot slots' FAT image as the primary slave (i586/run-vm.py), as the VAIO's D:\dross\boot.img is through
     # filedisk: boot-image serves the paged files of its dross/boot.bin, the fonts the bundle doesn't hold, to the
     # resource service (dross_rt::protocol::boot_image), each read from the disk as it is touched.
-    "service boot-image @bootimg=image @bootimage=serve",
+    "service boot-image @bootimg=image @bootimage=serve @s3-boot-image=s3-owner",
     # QEMU's ATI RV100 (user/radeond): no panel and no flat-panel table in its video BIOS, so the mode is the graph's,
     # the VAIO panel's 1280x600 (user/radeond/tests/qemu.conf), on a surface at the end of video memory. %depth=18 is
     # what the machine's LVDS_GEN_CNTL says of its panel: 16-bit pixels, and the session composing at 16 bits, as there.
     "physical vbios 0xc0000 0x10000",
-    "service radeond @scanout=scanout @boot-log=boot-log @vbios=vbios %width=1280 %height=600 %depth=18",
+    "service radeond @scanout=scanout @boot-log=boot-log @vbios=vbios %width=1280 %height=600 %depth=18 @s3-radeon=s3-owner",
     # The VAIO's audio line as it is (vaio.toml), so this graph and its memory are the machine's. QEMU has no ALi M5451:
     # audiod says so, gives settingsd no volume and waits for its stop; programs run silent and the Recorder says it
     # has no microphone.
-    "service audiod @audioadmin=services @micadmin=microphone @audiocontrol=control @resource/dma-physical=resource/dma-physical",
+    "service audiod @audioadmin=services @micadmin=microphone @audiocontrol=control @resource/dma-physical=resource/dma-physical @s3-audio=s3-owner",
     # The test injector (vaio/perf): scripted keys and pointer onto the seat for a root shell's /dev/seat-inject, which
     # reaches it through the broker's view for unixd. Root's alone; it writes nothing unless a script asks.
     "service oscar-seat-inject @seat=seat @seatinjectadmin=services",
@@ -92,13 +94,14 @@ broker = "@audioadmin=admin/audio @micadmin=admin/microphone @btadmin=admin/blue
 settingsd = "@audiocontrol=volume"
 launcher = "@powermenu=power-menu"
 # The window server reports input and sustained drawing to powerd on `activity`, as on the machine.
-session = "@scanout=scanout @activity=activity"
+session = "@scanout=scanout @activity=activity @s3-window=s3-owner"
 # The data volume is partition 2 of the disk's MBR table (i586/disk.py), which fsd reads when given its number.
-fsd = "%bluetooth-root=/bluetooth %partition=2"
+fsd = "%bluetooth-root=/bluetooth %partition=2 @s3-fsd=s3-owner"
 # The machine's RTL8139 is there (00:0b.0) with no cable, as the VAIO's is without its port replicator. netd
 # (netstack3's unix-netd) takes the first usbd's `ethernet`: QEMU's usb-net when i586/run-vm.py has --ssh (a session
 # does), at QEMU's user network's 10.0.2.15 with its router at 10.0.2.2, netd's own defaults; with none, no link, and
 # `stop` types the shell's reboot into the Terminal.
+netd = "@s3-net=s3-owner"
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
 
 # Tests only, and never on the machine: camera-fake (user/camera) serves `camera` and `camera/status` with its moving
