@@ -50,7 +50,9 @@
 //!   in the command register as it does for every driver's function) and serves in programmed I/O. No grant needed.
 //! - `once`: the setup and the proof, and then programmed I/O for the rest of the run.
 //! - `reads`: reads by DMA after the proof; writes in programmed I/O.
-//! - `udma`: reads and writes by DMA after the proof.
+//! - `udma`: reads and writes by DMA after the proof. With `%dma-write-proof=N` each disk's first N sectors written
+//!   by DMA are read back in programmed I/O before each request is answered and must be what was asked; sectors that
+//!   aren't end DMA for the run and are written again in programmed I/O (channel.rs).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -645,6 +647,7 @@ fn run(boot: &Bootstrap, run: &Service) -> Result<bool, String> {
     if let Plan::Dma(reach) = plan {
         channel.reach = reach;
         channel.proof_sectors = boot.value_u64("dma-proof").unwrap_or(1);
+        channel.write_proof_sectors = boot.value_u64("dma-write-proof").unwrap_or(0);
     }
     channel.start();
     println!("run {}, channel at {:#x} and {:#x}, line {}", run.start(), command.base(), control.base(), boot.value("irq").unwrap_or("?"));

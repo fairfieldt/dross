@@ -434,12 +434,14 @@ struct Engine {
     fails: u32,
     /// Reads whose byte 7 it moves wrong.
     garbles: u32,
+    /// Writes whose byte 7 it moves wrong.
+    garbles_writes: u32,
     /// The controller's timing as the driver set it, each time.
     timings: Vec<(usize, Option<u8>)>,
 }
 
 fn engine(modes: Modes, ext: bool, sectors: usize) -> Engine {
-    Engine { modes, ext, command: 0, status: 0, buffer: vec![0; sectors * SECTOR], described: None, fails: 0, garbles: 0, timings: Vec::new() }
+    Engine { modes, ext, command: 0, status: 0, buffer: vec![0; sectors * SECTOR], described: None, fails: 0, garbles: 0, garbles_writes: 0, timings: Vec::new() }
 }
 
 struct Fake {
@@ -671,10 +673,18 @@ impl BusMaster for Fake {
         }
         let bad = device.bad_in(lba, count);
         let good = bad.map_or(count, |(bad, _)| (bad - lba) as usize).min(described / SECTOR);
+        let garble = write && good != 0 && engine.garbles_writes != 0;
+        if garble {
+            engine.garbles_writes -= 1;
+        }
         for at in 0..good {
             let sector = &mut engine.buffer[at * SECTOR..(at + 1) * SECTOR];
             if write {
-                device.written.insert(lba + at as u64, sector.try_into().unwrap());
+                let mut sector: [u8; SECTOR] = sector.try_into().unwrap();
+                if garble && at == 0 {
+                    sector[7] ^= 0x10;
+                }
+                device.written.insert(lba + at as u64, sector);
             } else {
                 sector.copy_from_slice(&device.sector(lba + at as u64));
             }
@@ -1100,7 +1110,7 @@ fn a_device_fault_is_not_tried_again() {
     let started = started([Some(device), None]);
     // The fake ends the command with ERR; the fault bit is added as a failing device would show it.
     let before = started.hw.commands.len();
-    let mut channel = Channel { hw: Faulting(started.hw), positions: started.positions, status_before: 0, counts: Counts::default(), reach: Reach::All, proof_sectors: 1 };
+    let mut channel = Channel { hw: Faulting(started.hw), positions: started.positions, status_before: 0, counts: Counts::default(), reach: Reach::All, proof_sectors: 1, write_proof_sectors: 0, write_proofs: started.write_proofs };
     assert_eq!(channel.read(0, 8, &mut [0u8; 2 * SECTOR]), Err(Error::Device { status: IDLE | ERR | DF, error: ABRT }));
     assert_eq!(channel.hw.0.given(before), [(0, READ_MULTIPLE)]);
     assert!(channel.hw.0.log[0].ends_with("attempt 1, the request fails") && channel.hw.0.log[0].contains("(DRDY DF DSC ERR)"), "{}", channel.hw.0.log[0]);
