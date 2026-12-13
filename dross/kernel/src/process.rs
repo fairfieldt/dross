@@ -2,7 +2,7 @@
 //! object and starts its first thread with one handle (a bootstrap channel) in rdi. A read-only segment of an image no
 //! one can write (a boot module) is mapped from the image's own pages, shared by every process running it; every
 //! other segment is copied into memory of the process's own (`prepare`). The first thread's stack is pinned memory:
-//! 1 MiB, or less where the program states it needs less (`stated_stack`).
+//! 1 MiB, or less where the program states it needs less (a STACK_NOTE: `notes`).
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -10,6 +10,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use dross_abi::{Error, USER_TOP, vm};
+use dross_abi::layout::TOOLKIT_ID_BYTES;
 use spin::Mutex;
 
 use crate::memory::Memory;
@@ -462,16 +463,28 @@ pub fn spawn_in(
     bootstrap: Option<Entry>,
     account: Option<Arc<crate::account::Account>>,
 ) -> Result<Arc<Process>, Error> {
-    start_native(prepare(name, image, bootstrap, account)?, cpu)
+    spawn_with(name, image, None, cpu, bootstrap, account)
+}
+
+/// A native launch lent the shared toolkit the program may need (`prepare`).
+pub fn spawn_with(
+    name: &str,
+    image: &Arc<Memory>,
+    toolkit: Option<&Arc<Memory>>,
+    cpu: u32,
+    bootstrap: Option<Entry>,
+    account: Option<Arc<crate::account::Account>>,
+) -> Result<Arc<Process>, Error> {
+    start_native(prepare(name, image, toolkit, bootstrap, account)?, cpu)
 }
 
 /// The same native ELF loader with supervision installed before publication.
 pub fn spawn_supervised_in(
-    name: &str, image: &Arc<Memory>, cpu: u32, bootstrap: Option<Entry>,
+    name: &str, image: &Arc<Memory>, toolkit: Option<&Arc<Memory>>, cpu: u32, bootstrap: Option<Entry>,
     account: Option<Arc<crate::account::Account>>, endpoint: Arc<crate::ipc::ChannelEnd>,
     service_budget: Arc<crate::account::Account>,
 ) -> Result<Arc<Process>, Error> {
-    let prepared = prepare(name, image, bootstrap, account)?;
+    let prepared = prepare(name, image, toolkit, bootstrap, account)?;
     *prepared.0.service_budget.lock() = Some(service_budget);
     drop(prepared.0.set_supervisor(Some(Supervisor { endpoint, kind: SupervisorKind::Generic })));
     start_native(prepared, cpu)
@@ -524,35 +537,58 @@ fn start_native(prepared: (Arc<Process>, u64, u64, u64), cpu: u32) -> Result<Arc
     Ok(p)
 }
 
-/// The bytes of main stack a program states it needs, from the notes in its PT_NOTE segment at `offset`, `bytes` long:
-/// a note owned by `Dross` of type STACK_NOTE with a 32-bit count (dross_rt's `main!(f, stack = BYTES)`), in whole
-/// pages and at least MIN_MAIN_STACK, where that is less than STACK_SIZE. None for a program that states nothing, or
-/// more, or whose notes don't read as notes: it gets STACK_SIZE, as every program did.
-fn stated_stack(image: &Memory, offset: u64, bytes: u64) -> Option<u64> {
-    use dross_abi::layout::{MIN_MAIN_STACK, STACK_NOTE};
-    let end = offset.checked_add(bytes.min(4096))?;
+/// What a native image's `Dross` notes, in its PT_NOTE segment at `offset`, `bytes` long, say of it, added to `found`.
+/// Notes that don't read as notes end the reading; what came before them stands.
+fn notes(image: &Memory, offset: u64, bytes: u64, found: &mut Notes) {
+    use dross_abi::layout::{MIN_MAIN_STACK, STACK_NOTE, TOOLKIT_ID_NOTE, TOOLKIT_NOTE};
+    let Some(end) = offset.checked_add(bytes.min(4096)) else { return };
     let mut at = offset;
-    while at.checked_add(12)? <= end {
+    while let Some(named) = at.checked_add(12).filter(|&named| named <= end) {
         let mut head = [0u8; 12];
-        image.read(at, &mut head).ok()?;
-        let (name, description, kind) = (u32_at(&head, 0) as u64, u32_at(&head, 4) as u64, u32_at(&head, 8));
-        let named = at + 12;
-        let described = named.checked_add(name.next_multiple_of(4))?;
-        let next = described.checked_add(description.next_multiple_of(4))?;
-        if next > end {
-            return None;
+        if image.read(at, &mut head).is_err() {
+            return;
         }
-        if (name, description, kind) == (6, 4, STACK_NOTE) {
-            let mut note = [0u8; 12];
-            image.read(named, &mut note).ok()?;
-            let stated = u64::from(u32_at(&note, 8));
-            if &note[..6] == b"Dross\0" && stated != 0 {
-                return Some(stated.next_multiple_of(4096).max(MIN_MAIN_STACK)).filter(|&stack| stack < STACK_SIZE);
+        let (name, description, kind) = (u32_at(&head, 0) as u64, u32_at(&head, 4) as u64, u32_at(&head, 8));
+        let Some(next) = named
+            .checked_add(name.next_multiple_of(4))
+            .and_then(|described| described.checked_add(description.next_multiple_of(4)))
+            .filter(|&next| next <= end)
+        else {
+            return;
+        };
+        let mut note = [0u8; 8 + TOOLKIT_ID_BYTES];
+        let length = 8 + description;
+        if name == 6
+            && length <= note.len() as u64
+            && image.read(named, &mut note[..length as usize]).is_ok()
+            && &note[..6] == b"Dross\0"
+        {
+            let described = &note[8..length as usize];
+            match (kind, described.len()) {
+                (STACK_NOTE, 4) => {
+                    let stated = u64::from(u32_at(described, 0));
+                    if stated != 0 {
+                        found.stack = Some(stated.next_multiple_of(4096).max(MIN_MAIN_STACK)).filter(|&stack| stack < STACK_SIZE);
+                    }
+                }
+                (TOOLKIT_NOTE, TOOLKIT_ID_BYTES) => found.toolkit = described.try_into().ok(),
+                (TOOLKIT_ID_NOTE, TOOLKIT_ID_BYTES) => found.identity = described.try_into().ok(),
+                _ => {}
             }
         }
         at = next;
     }
-    None
+}
+
+/// What an image's `Dross` notes say: the bytes of main stack a program states it needs (dross_rt's `main!(f, stack =
+/// BYTES)`, a STACK_NOTE: in whole pages and at least MIN_MAIN_STACK, where that is less than STACK_SIZE; a program that
+/// states nothing, or more, gets STACK_SIZE, as every program did), the shared toolkit a program was linked against
+/// (TOOLKIT_NOTE), and a toolkit's own identity (TOOLKIT_ID_NOTE).
+#[derive(Default)]
+struct Notes {
+    stack: Option<u64>,
+    toolkit: Option<[u8; TOOLKIT_ID_BYTES]>,
+    identity: Option<[u8; TOOLKIT_ID_BYTES]>,
 }
 
 #[cfg(feature = "audit-test")]
@@ -585,14 +621,8 @@ fn shares_segment(image: &Memory, flags: u32, offset: u64, vaddr: u64, filesz: u
         && (offset + filesz).div_ceil(PAGE) * PAGE <= image.size()
 }
 
-/// Preparation owns all resources locally until the first thread is published. The entry point, its argument and the
-/// first thread's stack size come back with the process.
-fn prepare(
-    name: &str,
-    image: &Arc<Memory>,
-    bootstrap: Option<Entry>,
-    account: Option<Arc<crate::account::Account>>,
-) -> Result<(Arc<Process>, u64, u64, u64), Error> {
+/// An executable for this machine in `image`: its entry point, its program headers' offset, and their size and number.
+fn executable(image: &Memory) -> Result<(u64, u64, u64, u64), Error> {
     let mut hdr = [0u8; elf::HEADER];
     image.read(0, &mut hdr).map_err(|_| Error::BadElf)?;
     if &hdr[..4] != b"\x7fELF"
@@ -607,60 +637,119 @@ fn prepare(
     if phentsize < elf::PROGRAM_HEADER as u64 || phnum > 64 {
         return Err(Error::BadElf);
     }
+    Ok((entry, phoff, phentsize, phnum))
+}
+
+/// Program header `i` of an executable whose headers `executable` found.
+fn program_header(image: &Memory, phoff: u64, phentsize: u64, i: u64) -> Result<[u8; elf::PROGRAM_HEADER], Error> {
+    let mut ph = [0u8; elf::PROGRAM_HEADER];
+    let phaddr = phoff.checked_add(i * phentsize).ok_or(Error::BadElf)?;
+    image.read(phaddr, &mut ph).map_err(|_| Error::BadElf)?;
+    Ok(ph)
+}
+
+/// Maps loadable segment `ph` of `image` into `p`: from the image's own pages where `shares_segment` allows, otherwise
+/// a copy charged to the process. Its pages must lie in [low, high).
+fn load_segment(p: &Process, image: &Arc<Memory>, ph: &[u8; elf::PROGRAM_HEADER], low: u64, high: u64) -> Result<(), Error> {
+    let (flags, offset, vaddr, filesz, memsz) = elf::segment(ph);
+    let start = vaddr & !0xfff;
+    let end = vaddr
+        .checked_add(memsz)
+        .and_then(|v| v.checked_add(4095))
+        .ok_or(Error::BadElf)?
+        & !4095;
+    if filesz > memsz
+        || end > high
+        || start < low
+        || start == 0
+        || end <= start
+        || offset
+            .checked_add(filesz)
+            .is_none_or(|end| end > image.size())
+    {
+        return Err(Error::BadElf);
+    }
+    let mut f = vm::READ;
+    if flags & 2 != 0 {
+        f |= vm::WRITE;
+    }
+    if flags & 1 != 0 {
+        f |= vm::EXECUTE;
+    }
+    if shares_segment(image, flags, offset, vaddr, filesz, memsz) {
+        // The image's pages from the one holding the segment's first byte: `end - start` bytes, as a copy's.
+        p.aspace.map(image.clone(), offset - (vaddr - start), end - start, start, f)?;
+    } else {
+        let seg = Memory::anonymous_in(end - start, false, false, p.account.clone())?;
+        seg.copy_from(vaddr - start, image, offset, filesz)
+            .map_err(|_| Error::BadElf)?;
+        p.aspace.map(Arc::new(seg), 0, end - start, start, f)?;
+    }
+    Ok(())
+}
+
+/// Maps the shared toolkit a program was linked against into its process `p`: `toolkit`, whose own TOOLKIT_ID_NOTE must
+/// name `needed` (the program's TOOLKIT_NOTE), else NotFound; its segments, which must lie in [TOOLKIT_BASE,
+/// TOOLKIT_END), are loaded as a program's are, its read-only ones shared from a boot module's pages.
+fn load_toolkit(p: &Process, toolkit: &Arc<Memory>, needed: &[u8; TOOLKIT_ID_BYTES]) -> Result<(), Error> {
+    use dross_abi::layout::{TOOLKIT_BASE, TOOLKIT_END};
+    let (_, phoff, phentsize, phnum) = executable(toolkit).map_err(|_| Error::NotFound)?;
+    let mut found = Notes::default();
+    for i in 0..phnum {
+        let ph = program_header(toolkit, phoff, phentsize, i)?;
+        if u32_at(&ph, 0) == 4 {
+            let (_, offset, _, filesz, _) = elf::segment(&ph);
+            notes(toolkit, offset, filesz, &mut found);
+        }
+    }
+    if found.identity.as_ref() != Some(needed) {
+        return Err(Error::NotFound);
+    }
+    for i in 0..phnum {
+        let ph = program_header(toolkit, phoff, phentsize, i)?;
+        if u32_at(&ph, 0) == 1 {
+            load_segment(p, toolkit, &ph, TOOLKIT_BASE, TOOLKIT_END)?;
+        }
+    }
+    Ok(())
+}
+
+/// Preparation owns all resources locally until the first thread is published. The entry point, its argument and the
+/// first thread's stack size come back with the process. A program linked against the shared toolkit (its TOOLKIT_NOTE)
+/// starts only with that toolkit lent as `toolkit` (`load_toolkit`); a program that names none ignores one.
+fn prepare(
+    name: &str,
+    image: &Arc<Memory>,
+    toolkit: Option<&Arc<Memory>>,
+    bootstrap: Option<Entry>,
+    account: Option<Arc<crate::account::Account>>,
+) -> Result<(Arc<Process>, u64, u64, u64), Error> {
+    let (entry, phoff, phentsize, phnum) = executable(image)?;
     let p = match account {
         Some(account) => Process::new_in(name, account)?,
         None => Process::new(name)?,
     };
     prepare_step(0)?;
-    let mut stack_size = STACK_SIZE;
+    let mut found = Notes::default();
     for i in 0..phnum {
-        let mut ph = [0u8; elf::PROGRAM_HEADER];
-        let phaddr = phoff.checked_add(i * phentsize).ok_or(Error::BadElf)?;
-        image.read(phaddr, &mut ph).map_err(|_| Error::BadElf)?;
-        // PT_NOTE: what the program says of itself.
-        if u32_at(&ph, 0) == 4 {
-            let (_, offset, _, filesz, _) = elf::segment(&ph);
-            stack_size = stated_stack(image, offset, filesz).unwrap_or(stack_size);
-            continue;
+        let ph = program_header(image, phoff, phentsize, i)?;
+        match u32_at(&ph, 0) {
+            // PT_NOTE: what the program says of itself.
+            4 => {
+                let (_, offset, _, filesz, _) = elf::segment(&ph);
+                notes(image, offset, filesz, &mut found);
+            }
+            1 => {
+                load_segment(&p, image, &ph, 0, USER_TOP)?;
+                prepare_step(1)?;
+            }
+            _ => {}
         }
-        if u32_at(&ph, 0) != 1 {
-            continue;
-        }
-        let (flags, offset, vaddr, filesz, memsz) = elf::segment(&ph);
-        let start = vaddr & !0xfff;
-        let end = vaddr
-            .checked_add(memsz)
-            .and_then(|v| v.checked_add(4095))
-            .ok_or(Error::BadElf)?
-            & !4095;
-        if filesz > memsz
-            || end > USER_TOP
-            || start == 0
-            || end <= start
-            || offset
-                .checked_add(filesz)
-                .is_none_or(|end| end > image.size())
-        {
-            return Err(Error::BadElf);
-        }
-        let mut f = vm::READ;
-        if flags & 2 != 0 {
-            f |= vm::WRITE;
-        }
-        if flags & 1 != 0 {
-            f |= vm::EXECUTE;
-        }
-        if shares_segment(image, flags, offset, vaddr, filesz, memsz) {
-            // The image's pages from the one holding the segment's first byte: `end - start` bytes, as a copy's.
-            p.aspace.map(image.clone(), offset - (vaddr - start), end - start, start, f)?;
-        } else {
-            let seg = Memory::anonymous_in(end - start, false, false, p.account.clone())?;
-            seg.copy_from(vaddr - start, image, offset, filesz)
-                .map_err(|_| Error::BadElf)?;
-            p.aspace.map(Arc::new(seg), 0, end - start, start, f)?;
-        }
-        prepare_step(1)?;
     }
+    if let Some(needed) = found.toolkit {
+        load_toolkit(&p, toolkit.ok_or(Error::NotFound)?, &needed)?;
+    }
+    let stack_size = found.stack.unwrap_or(STACK_SIZE);
     let stack = Arc::new(Memory::anonymous_in(stack_size, false, false, p.account.clone())?);
     p.aspace.map(
         stack.clone(),
@@ -720,12 +809,12 @@ pub fn audit_prepare() {
     for step in 0..4 {
         FAIL_STEP.store(step, Ordering::Relaxed);
         assert!(matches!(
-            prepare("partial-launch", &image, None, Some(account.clone())),
+            prepare("partial-launch", &image, None, None, Some(account.clone())),
             Err(Error::NoMemory)
         ));
         FAIL_STEP.store(-1, Ordering::Relaxed);
         assert_eq!(account.stats()[0], 0);
-        let (p, entry, arg, stack) = prepare("launch-retry", &image, None, Some(account.clone())).unwrap();
+        let (p, entry, arg, stack) = prepare("launch-retry", &image, None, None, Some(account.clone())).unwrap();
         assert_eq!((entry, arg, stack), (0x400000, 0, STACK_SIZE));
         drop(p);
         assert_eq!(account.stats()[0], 0);
@@ -733,6 +822,88 @@ pub fn audit_prepare() {
     crate::println!("recovery: all 4 partial ELF preparation failures reclaim account and retry");
     audit_shared_segments(&elf, &account);
     audit_stated_stack(&elf, &account);
+    audit_toolkit(&elf, &account);
+}
+
+/// A program linked against the shared toolkit starts only with that toolkit: none, or another, is NotFound; with it,
+/// the toolkit's read-only segment is the boot module's own page in the process, charged to no one. A program that
+/// names no toolkit ignores one, and a toolkit's segment outside [TOOLKIT_BASE, TOOLKIT_END) is BadElf.
+#[cfg(feature = "audit-test")]
+fn audit_toolkit(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
+    use dross_abi::layout::{TOOLKIT_BASE, TOOLKIT_ID_NOTE, TOOLKIT_NOTE};
+    // Where the header keeps the entry and the count, where the second program header is, and the first's and the
+    // second's fields (as audit_shared_segments and audit_stated_stack).
+    #[cfg(not(target_arch = "x86"))]
+    let (entry_at, count_at, ph_at, offset_at, filesz_at, vaddr_at, memsz_at, width) = (24, 56, 64 + 56, 8, 32, 80, 104, 8);
+    #[cfg(target_arch = "x86")]
+    let (entry_at, count_at, ph_at, offset_at, filesz_at, vaddr_at, memsz_at, width) = (24, 44, 52 + 32, 4, 16, 60, 72, 4);
+    let set = |file: &mut [u8], at: usize, value: u64| file[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+    let note = |kind: u32, identity: &[u8; TOOLKIT_ID_BYTES]| {
+        let mut n = [0u8; 12 + 8 + TOOLKIT_ID_BYTES];
+        n[..4].copy_from_slice(&6u32.to_le_bytes());
+        n[4..8].copy_from_slice(&(TOOLKIT_ID_BYTES as u32).to_le_bytes());
+        n[8..12].copy_from_slice(&kind.to_le_bytes());
+        n[12..18].copy_from_slice(b"Dross\0");
+        n[20..].copy_from_slice(identity);
+        n
+    };
+    // An image of one page: `elf` with its one segment at `address` (whole, read-only and executable, no zero fill),
+    // and a PT_NOTE over `notes` at 512.
+    let file = |address: u64, notes: &[u8]| {
+        let mut file = [0u8; 1024];
+        file[..128].copy_from_slice(elf);
+        set(&mut file, entry_at, address);
+        set(&mut file, vaddr_at, address);
+        set(&mut file, memsz_at, 128);
+        file[count_at..count_at + 2].copy_from_slice(&2u16.to_le_bytes());
+        file[ph_at..ph_at + 4].copy_from_slice(&4u32.to_le_bytes());
+        set(&mut file, ph_at + offset_at, 512);
+        set(&mut file, ph_at + filesz_at, notes.len() as u64);
+        file[512..512 + notes.len()].copy_from_slice(notes);
+        file
+    };
+    let mut frames = Vec::new();
+    let mut module = |file: &[u8; 1024]| {
+        let backing = Memory::anonymous(4096, true, false).unwrap();
+        backing.write(0, file).unwrap();
+        let image = Arc::new(Memory::module(backing.page_phys(0), 4096));
+        frames.push(backing);
+        image
+    };
+    let (one, other) = ([1u8; TOOLKIT_ID_BYTES], [2u8; TOOLKIT_ID_BYTES]);
+    let program = module(&file(0x400000, &note(TOOLKIT_NOTE, &one)));
+    let plain = module(&file(0x400000, &[]));
+    let toolkit = module(&file(TOOLKIT_BASE, &note(TOOLKIT_ID_NOTE, &one)));
+    // The same toolkit in memory that isn't a module's: its segment is copied, and the copy charged.
+    let copied = Memory::anonymous(4096, false, false).unwrap();
+    copied.write(0, &file(TOOLKIT_BASE, &note(TOOLKIT_ID_NOTE, &one))).unwrap();
+    let copied = Arc::new(copied);
+    let another = module(&file(TOOLKIT_BASE, &note(TOOLKIT_ID_NOTE, &other)));
+    let misplaced = module(&file(TOOLKIT_BASE - 0x10000, &note(TOOLKIT_ID_NOTE, &one)));
+    let launch = |image: &Arc<Memory>, toolkit: Option<&Arc<Memory>>| {
+        prepare("toolkit-launch", image, toolkit, None, Some(account.clone())).map(|(p, ..)| p)
+    };
+    assert!(matches!(launch(&program, None), Err(Error::NotFound)), "a program's toolkit is needed");
+    assert!(matches!(launch(&program, Some(&another)), Err(Error::NotFound)), "and no other");
+    assert!(matches!(launch(&program, Some(&program)), Err(Error::NotFound)), "a program is no toolkit");
+    assert!(matches!(launch(&program, Some(&misplaced)), Err(Error::BadElf)), "a toolkit lies where toolkits do");
+    assert_eq!(account.stats()[0], 0);
+    let before = account.stats()[0];
+    let p = launch(&program, Some(&copied)).unwrap();
+    let copy = account.stats()[0] - before;
+    drop(p);
+    let p = launch(&program, Some(&toolkit)).unwrap();
+    let (backing, offset) = p.aspace.lookup(TOOLKIT_BASE).unwrap();
+    assert!(Arc::ptr_eq(&backing, &toolkit) && offset == 0, "the toolkit's read-only segment is the module's page");
+    // Mapping it costs the process its page tables either way; only a copy costs its page.
+    assert_eq!(copy - (account.stats()[0] - before), 4096, "a shared toolkit's page is charged to no one");
+    assert!(p.aspace.protect(TOOLKIT_BASE, 4096, vm::READ | vm::WRITE).is_err(), "and never becomes writable");
+    drop(p);
+    let p = launch(&plain, Some(&toolkit)).unwrap();
+    assert!(p.aspace.lookup(TOOLKIT_BASE).is_none(), "a program that names no toolkit ignores one");
+    drop(p);
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("recovery: a program starts with the toolkit it names, shared from its module, and with no other");
 }
 
 /// A program's stated main stack (a `Dross` STACK_NOTE) is what it gets, in whole pages and at least MIN_MAIN_STACK,
@@ -785,7 +956,7 @@ fn audit_stated_stack(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
     ];
     for (name, notes, expected) in cases {
         let before = account.stats()[0];
-        let (p, _, _, stack) = prepare(name, &program(notes), None, Some(account.clone())).unwrap();
+        let (p, _, _, stack) = prepare(name, &program(notes), None, None, Some(account.clone())).unwrap();
         assert_eq!(stack, expected, "{name}");
         let (backing, offset) = p.aspace.lookup(STACK_TOP - 4096).unwrap();
         assert_eq!((backing.size(), offset), (expected, expected - 4096), "{name}: the stack mapping");
@@ -820,7 +991,7 @@ fn audit_shared_segments(elf: &[u8; 128], account: &Arc<crate::account::Account>
     // What a process with a copied one-page segment is charged, less that page.
     let rest = {
         let before = account.stats()[0];
-        let (p, ..) = prepare("copied-launch", &module(elf), None, Some(account.clone())).unwrap();
+        let (p, ..) = prepare("copied-launch", &module(elf), None, None, Some(account.clone())).unwrap();
         let charged = account.stats()[0] - before;
         drop(p);
         charged - 4096
@@ -829,7 +1000,7 @@ fn audit_shared_segments(elf: &[u8; 128], account: &Arc<crate::account::Account>
     set(&mut whole, memsz_at, 128);
     let image = module(&whole);
     let before = account.stats()[0];
-    let (p, entry, ..) = prepare("shared-launch", &image, None, Some(account.clone())).unwrap();
+    let (p, entry, ..) = prepare("shared-launch", &image, None, None, Some(account.clone())).unwrap();
     assert_eq!(entry, 0x400000);
     let (backing, offset) = p.aspace.lookup(0x400000).unwrap();
     assert!(Arc::ptr_eq(&backing, &image) && offset == 0, "a module's read-only segment is mapped from the module");
@@ -858,7 +1029,7 @@ fn audit_shared_segments(elf: &[u8; 128], account: &Arc<crate::account::Account>
         ("off a page", unaligned),
     ];
     for (name, image) in cases {
-        let (p, ..) = prepare(name, &image, None, Some(account.clone())).unwrap();
+        let (p, ..) = prepare(name, &image, None, None, Some(account.clone())).unwrap();
         let (backing, _) = p.aspace.lookup(0x400000).unwrap();
         assert!(!Arc::ptr_eq(&backing, &image), "{name}: copied");
         drop(p);

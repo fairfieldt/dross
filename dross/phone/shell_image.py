@@ -78,6 +78,17 @@ CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-keyboard',
 # The resource service's pack (desktop_graph.resources_pack), a module: the phones have no root to keep it in.
 RESOURCES = 'resources.pack'
 DESKTOP = [*CORE, *[name for name in CARGO_APPS if name not in CORE]]
+# How cargo builds those of CORE that aren't the catalog's (RECIPES has the rest): all of DESKTOP is built in one cargo
+# invocation and linked against one shared toolkit (desktop/tools/toolkit.py), its module TOOLKIT_MODULE.
+OWN = {'oscar-session': ['-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-session'],
+       'oscar-windowd': ['-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-windowd'],
+       'oscar-touch-seat': ['-p', 'oscar-touch-seat', '--bin', 'oscar-touch-seat'],
+       'oscar-keyboard': ['-p', 'oscar-keyboard', '--features', 'native', '--bin', 'oscar-keyboard'],
+       'oscar-launcher': ['-p', 'oscar-launcher', '--features', 'native', '--bin', 'oscar-launcher']}
+TOOLKIT_MODULE = 'oscar-toolkit'
+# The launcher's programs as one module (desktop_graph.launcher_packs), as on every other platform: the bundle holds 48
+# modules (rv64/pack.py), and one each would leave no room for the toolkit.
+PROGRAMS_PACK = 'launcher-programs.pack'
 # As phone/buttonscheck/grants.json gives them to buttonsd's self test.
 KEYS = ['hardware/qcom-tlmm-gpio24',
         'hardware/qcom-tlmm-gpio52', 'hardware/qcom-tlmm-gpio124', 'hardware/qcom-tlmm-gpio126', 'resource/qcom-tlmm-irq']
@@ -161,7 +172,8 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
     conf = desktop_graph.init_conf('phone', source_sha=source_sha or '0' * 40, fonts=fonts,
                                    resources=f'@module/{RESOURCES}=pack',
                                    features={'browser', *([] if preserve_disk else ['wifi']), *checks, *(['bluetooth'] if bluetooth else [])}, values=values,
-                                   start='', tailscale=False, launcher_extra=browser, read_only=read_only)
+                                   start='', tailscale=False, launcher_extra=browser, read_only=read_only,
+                                   packs=True, toolkit=True)
 
     if preserve_disk:
         # Never format, even if userdata is unrecognized. fsd verifies the
@@ -217,6 +229,13 @@ def client_key(board):
     return key.with_suffix('.pub')
 
 
+def packed(names):
+    """Those of `names` that the launcher takes from its pack (desktop_graph.launcher_packs) rather than as modules."""
+    import desktop_graph
+    shipped = ship.app_catalog.platform('phone')
+    return [name for name in names if name in shipped.programs - desktop_graph.init_parts(shipped)]
+
+
 def shell_modules(a, user, desktop, out, built, checks, module, board=None):
     """The optional bundle inventory, before the four loader and init members. The 6T adds its pack gauge's service."""
     return [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
@@ -239,7 +258,9 @@ def shell_modules(a, user, desktop, out, built, checks, module, board=None):
                module(user / 'aarch64-unknown-none/release/modemd', 'modemd'),
                module(user / 'aarch64-unknown-none/release/qcom-wland', 'qcom-wland'), *checks,
                f'bdwlan={out / "bdwlan.bundle"}',
-               *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
+               # `desktop`: DESKTOP linked against the toolkit, which comes with them; the launcher's in its pack.
+               *[module(desktop / name, name) for name in DESKTOP if name not in packed(DESKTOP)],
+               module(desktop / TOOLKIT_MODULE, TOOLKIT_MODULE), f'{PROGRAMS_PACK}={out / PROGRAMS_PACK}',
                *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
                f'{RESOURCES}={out / RESOURCES}',
                *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
@@ -372,17 +393,18 @@ def main():
              '--out', str(out / 'bdwlan.bundle')])
         import desktop_graph
         (out / RESOURCES).write_bytes(desktop_graph.resources_pack())
+        # The session's programs and the apps in one cargo invocation, linked against one shared toolkit.
+        import toolkit
+        linked = out / 'toolkit'
+
+        def logged(command, **options):
+            commands.append(command)
+            return subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, **options)
+        toolkit.build('aarch64', {**{name: list(RECIPES[name][0]) for name in RECIPES}, **OWN}, linked,
+                      {**env, **BUILD_ENV}, logged)
+        (out / PROGRAMS_PACK).write_bytes(desktop_graph.launcher_packs(
+            'phone', {name: linked / name for name in packed(DESKTOP)})[PROGRAMS_PACK])
         desktop = out / 'cargo-desktop'
-        run([*cargo, '--manifest-path', 'desktop/Cargo.toml', '--target-dir', str(desktop),
-             '-p', 'oscar-desktop-native', '-p', 'oscar-touch-seat', '-p', 'oscar-launcher', '-p', 'oscar-keyboard',
-             '-p', 'oscar-settingsd', '-p', 'oscar-resources',
-             '--features', 'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native,oscar-settingsd/native,'
-             'oscar-resources/native',
-             *[x for name in CORE for x in ('--bin', name)]])
-        # Each program as the table builds it for any machine.
-        for name in CARGO_APPS:
-            run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', 'desktop/Cargo.toml',
-                 '--target-dir', str(desktop), *RECIPES[name][0]], **BUILD_ENV)
         if a.hardware_check:
             run([*cargo, '--manifest-path', 'desktop/Cargo.toml', '--target-dir', str(desktop),
                  '-p', 'oscar-ui-native', '--features', 'phone-check', '--bin', 'oscar-phone-check'])
@@ -395,7 +417,7 @@ def main():
         if a.bluetooth:
             run([*cargo, '--manifest-path', 'user/phone-btd/Cargo.toml', '--bin', 'phone-btd',
                  '--target-dir', str(out / 'cargo-btd')])
-        modules = shell_modules(a, user, desktop, out, built, checks, module, board)
+        modules = shell_modules(a, user, linked, out, built, checks, module, board)
         boot_display = ([] if a.hardware_check else
                         ['--boot-display', str(desktop_graph.write_boot_display('phone', out))])
         run([sys.executable, 'phone/build_enchilada.py', '--stock-dtb', str(inputs['stock']),
@@ -408,7 +430,8 @@ def main():
              'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'ufsd.elf', 'phone-modemd.elf', 'modemd.elf',
              *(['oscar-phone-check.elf'] if a.hardware_check else ['boot-slots.elf']),
              'qcom-wland.elf', 'bdwlan.bundle', 'spmid.elf', 'phone-buttonsd.elf', 'phone-vibrad.elf',
-             'tcp6-relay.elf', 'fsd.elf', 'powerd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
+             'tcp6-relay.elf', 'fsd.elf', 'powerd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar',
+             *[f'{name}.elf' for name in DESKTOP if name not in packed(DESKTOP)], f'{TOOLKIT_MODULE}.elf', PROGRAMS_PACK,
              *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else []), *(['qcom-gauged.elf'] if board == 'fajita' else [])]
     result = {
         'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head

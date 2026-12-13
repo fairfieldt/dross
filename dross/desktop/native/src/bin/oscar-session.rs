@@ -95,11 +95,12 @@ fn main(bootstrap: Handle) -> i32 {
         };
         process.expect("spawn GPU windowd")
     } else {
-        bootstrap::spawn(
+        bootstrap::spawn_with_toolkit(
             b.handle("module/oscar-windowd").expect("windowd image"),
             "oscar-windowd",
             wb,
             u64::MAX,
+            b.handle("toolkit"),
         )
         .expect("spawn windowd")
     };
@@ -180,7 +181,7 @@ fn main(bootstrap: Handle) -> i32 {
             boot,
         )
     } else {
-        bootstrap::spawn(image, name, ab, u64::MAX)
+        bootstrap::spawn_with_toolkit(image, name, ab, u64::MAX, b.handle("toolkit"))
     };
     let app = match started {
         Ok(p) => p,

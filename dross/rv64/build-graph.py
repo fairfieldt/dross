@@ -161,18 +161,21 @@ def main():
     if 'gpu' in FEATURES[args.platform]:
         modules['gpud'], library = gpud(out)
         extra.append((library, 'usr/lib/libgpud_drm.so'))
-    for package, features, binary in DESKTOP_PROGRAMS:
-        modules[binary] = cargo(package, features, binary, desktop=True)
     loader = out / 'ld-musl-riscv64.so.1'
     with tarfile.open(STAGE / 'rootfs.tar') as archive:
         loader.write_bytes(archive.extractfile('lib/ld-musl-riscv64.so.1').read())
+    # The desktop's own programs and the catalog's native ones, linked against one shared toolkit
+    # (desktop/tools/toolkit.py), a module of its own; apps holds all of them, and oscar-toolkit.
     apps = app_catalog.build('five', dict(MESA=str(mesa), MUSL=str(loader), DROSS_MUSL_LIBC=str(loader)),
-                             {'oscar-browser-window': args.browser})
+                             {'oscar-browser-window': args.browser}, toolkit=out / 'toolkit',
+                             desktop={binary: ['-p', package, '--features', features, '--bin', binary]
+                                      for package, features, binary in DESKTOP_PROGRAMS})
     shipped = app_catalog.platform('five')
     modules.update(apps)
     modules.update(shipped.grant_files)
     conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog='five', packs=True,
-                                   features=FEATURES[args.platform], launcher_extra=browser_input.launcher_words())
+                                   features=FEATURES[args.platform], launcher_extra=browser_input.launcher_words(),
+                                   toolkit=True)
     if args.check:
         # Before the session's end lines: a test image's check, never a normal one's.
         lines = conf.splitlines()

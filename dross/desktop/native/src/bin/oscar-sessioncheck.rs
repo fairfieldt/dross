@@ -181,6 +181,8 @@ impl session_spawn::Moved for OwnedHandle {
 struct Launch {
     builder: Option<Builder>,
     image: Handle,
+    /// The image's shared toolkit (`toolkit`), lent to the session where the image has one.
+    toolkit: Option<Handle>,
     linux: bool,
     trace: session_diagnostic::Launch,
 }
@@ -212,12 +214,11 @@ impl session_spawn::Launch for Launch {
                 Some(bootstrap.as_handle().as_raw()),
             )?
         } else {
-            sys::spawn(
-                self.image,
-                "oscar-session",
-                Some(bootstrap.as_handle().as_raw()),
-                u64::MAX,
-            )?
+            let boot = Some(bootstrap.as_handle().as_raw());
+            match self.toolkit {
+                Some(toolkit) => sys::spawn_with_toolkit(self.image, "oscar-session", boot, u64::MAX, None, Some(toolkit))?,
+                None => sys::spawn(self.image, "oscar-session", boot, u64::MAX)?,
+            }
         };
         self.trace.process = handle.0;
         // SAFETY: successful spawn returns one fresh Process capability.
@@ -242,6 +243,7 @@ fn start(b: &Bootstrap, owner: &mut Owner) -> Result<(), Error> {
     let mut bridge_launch = Launch {
         builder: Some(builder),
         image,
+        toolkit: None,
         linux: true,
         trace: owner.diagnostic.trace.bridge,
     };
@@ -304,6 +306,7 @@ fn start(b: &Bootstrap, owner: &mut Owner) -> Result<(), Error> {
     let mut session_launch = Launch {
         builder: Some(builder),
         image,
+        toolkit: b.handle("toolkit"),
         linux: false,
         trace: owner.diagnostic.trace.session,
     };

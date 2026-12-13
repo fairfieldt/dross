@@ -13,9 +13,11 @@ platforms.toml lists the targets and what each needs. Builds and sessions are re
 import argparse
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -682,7 +684,16 @@ def stop_vaio(name, session):
 
 VAIO_ADDRESS = '192.168.77.2'
 # What `install` takes from the build: the image for the slots, and GRUB's loader for `xp.py resident`'s first time.
-VAIO_DROSS_FILES = ('boot.bin', 'g2ldr', 'g2ldr.mbr')
+VAIO_DROSS_FILES = ('boot.bin', 'g2ldr', 'g2ldr.mbr', 'disk-programs.tar')
+# The image's disk programs on the data disk (i586/build-graph.py's disk_programs): files by SHA-256 in the store, a list
+# per image, and beside it the boot.bin SHA-256s of the images that use it (boot-images), which say which lists to keep.
+VAIO_DISK_STORE, VAIO_DISK_IMAGES = 'oscar/store', 'oscar/images'
+# Where the data disk's first contents had the disk programs before images listed their own (the launcher's bin/VERSION).
+VAIO_DISK_OLD = 'oscar/bin/3'
+# Room an install leaves on the data disk beyond what it writes, for the file system's own writes and the user's.
+VAIO_DISK_SPARE = 16 << 20
+# How long install reads the slots' report for the trial boot-update says it installed.
+VAIO_REPORT_WAIT = 120
 # boot-update's wait for booted OK (BOOTED_WAIT_SECONDS), and a minute for the report after it.
 VAIO_CONFIRM_LIMIT = 210
 # GRUB arms the watchdog for a trial's start (xp.TRIAL_WATCHDOG_SECONDS), then the machine's restart and the previous
@@ -729,6 +740,153 @@ def dross_command(name, command, timeout=60):
     except subprocess.TimeoutExpired:
         return None
     return None if result.returncode == 255 else (result.returncode, result.stdout)
+
+
+def read_disk_programs(path):
+    """A build's disk-programs.tar as (image id, {sha256: bytes}, list bytes), checked: one list, every file it names
+    there under its own SHA-256, nothing else."""
+    import tarfile
+    with tarfile.open(path) as archive:
+        files = {member.name: archive.extractfile(member).read() for member in archive.getmembers() if member.isfile()}
+    lists = [name for name in files if re.fullmatch(rf'{VAIO_DISK_IMAGES}/[0-9a-f]{{32}}/programs', name)]
+    if len(lists) != 1:
+        raise SystemExit(f'{path}: {len(lists)} program lists, not one')
+    image = lists[0].split('/')[-2]
+    store = {}
+    for line in files[lists[0]].decode().splitlines():
+        program, sha = line.split(' ')
+        data = files.get(f'{VAIO_DISK_STORE}/{sha}')
+        if data is None or hashlib.sha256(data).hexdigest() != sha:
+            raise SystemExit(f'{path}: {program}\'s file is missing or not {sha[:12]}')
+        store[sha] = data
+    if set(files) != {lists[0], *(f'{VAIO_DISK_STORE}/{sha}' for sha in store)}:
+        raise SystemExit(f'{path}: files besides the list and the programs it names')
+    return image, store, files[lists[0]]
+
+
+def disk_room(name, root):
+    """(the SHA-256s in the store at ROOT, the data disk's free bytes) on the running Dross."""
+    answer = dross_command(name, f'mkdir -p {root} && ls {root} && echo -- && df -k {root}', timeout=120)
+    if answer is None or answer[0] != 0:
+        raise SystemExit(f'{name}: could not read the disk programs\' store: {answer}')
+    listing, _, df = answer[1].partition('--\n')
+    try:
+        free = int(df.strip().splitlines()[-1].split()[-3]) << 10
+    except (IndexError, ValueError):
+        raise SystemExit(f'{name}: could not read the data disk\'s free space: {df!r}')
+    return set(listing.split()), free
+
+
+def ship_disk_programs(name, path, boot_sha256, room=0, keep=()):
+    """The image's disk programs (PATH, a build's disk-programs.tar) onto the running Dross's data disk, before its
+    boot.bin: each program its store lacks, checked locally by SHA-256, then the image's list, and BOOT_SHA256 added to the
+    boot images that use that list. Only VAIO_DISK_STORE and VAIO_DISK_IMAGES are written; the user's files aren't.
+    ROOM is what else the install will write there (the staged boot.bin). Where the disk lacks room for the two and
+    VAIO_DISK_SPARE, discard only leftovers from images neither slot names. The old slots (both of them) must remain
+    usable if staging or boot-update fails, and bin/VERSION may hold newer programs shipped by the user."""
+    image, store, listing = read_disk_programs(path)
+    disk = vaio_staging()
+    root, lists = f'{disk}/{VAIO_DISK_STORE}', f'{disk}/{VAIO_DISK_IMAGES}/{image}'
+
+    def needed(have):
+        missing = sorted(sha for sha in store if sha not in have)
+        return missing, sum(len(store[sha]) for sha in missing) + room + VAIO_DISK_SPARE
+    have, free = disk_room(name, root)
+    missing, need = needed(have)
+    if free < need and keep:
+        prune_disk_programs(name, keep)
+        have, free = disk_room(name, root)
+        missing, need = needed(have)
+    if free < need:
+        raise SystemExit(f'{name}: the data disk has {free >> 20} MiB free, and this install needs {need >> 20} MiB '
+                         f'({len(missing)} disk programs, the boot image and {VAIO_DISK_SPARE >> 20} MiB to spare). '
+                         'Nothing was installed.')
+    answer = dross_command(name, f'mkdir -p {lists}', timeout=60)
+    if answer is None or answer[0] != 0:
+        raise SystemExit(f'{name}: could not make the image\'s list folder: {answer}')
+    started, sent = time.monotonic(), 0
+    for sha in missing:
+        data = store[sha]
+        # SSH's own checks cover the bytes on the way, and cat's status their writing; the size is checked without
+        # reading the file back. Reading 55 MB of programs back through unixd (sha256sum) takes the 112 MB machine's
+        # memory: fsd pages them in for the reader and keeps them, and a 2026-12-12 QEMU run ran out. Hashing them as
+        # they arrive (tee into sha256sum) went at a few KB/s, as tee writes 1 KiB at a time.
+        try:
+            copy = subprocess.run(dross_ssh(name, f'cat > {root}/{sha}.part && ls -ln {root}/{sha}.part'), input=data,
+                                  capture_output=True, timeout=max(600, len(data) // 50000))
+        except subprocess.TimeoutExpired:
+            raise SystemExit(f'{name}: sending a disk program ({sha[:12]}) took too long; nothing else was changed')
+        listed = copy.stdout.decode(errors='replace').split()
+        if copy.returncode != 0 or len(listed) < 5 or listed[4] != str(len(data)):
+            raise SystemExit(f'{name}: a disk program ({sha[:12]}, {len(data)} bytes) arrived damaged or not at all '
+                             f'({copy.returncode}, {" ".join(listed)[:120]!r}, '
+                             f'{copy.stderr.decode(errors="replace").strip()!r}); the image\'s list was not written')
+        sent += len(data)
+    if missing:
+        command = f'cd {root} && ' + ' && '.join(f'mv {sha}.part {sha}' for sha in missing)
+        try:
+            moved = subprocess.run(dross_ssh(name, command), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                   timeout=120)
+        except subprocess.TimeoutExpired:
+            moved = None
+        if moved is None or moved.returncode != 0:
+            raise SystemExit(f'{name}: could not put the disk programs in the store: '
+                             f'{moved and (moved.returncode, moved.stderr.strip())}')
+    # The list last, whole: the launcher reads only a list whose programs are all there.
+    try:
+        written = subprocess.run(dross_ssh(name, f'cat > {lists}/programs.part && mv {lists}/programs.part {lists}/programs'
+                                           f' && (grep -qx {boot_sha256} {lists}/boot-images 2>/dev/null'
+                                           f' || echo {boot_sha256} >> {lists}/boot-images) && sync'),
+                                 input=listing, capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        written = None
+    if written is None or written.returncode != 0:
+        raise SystemExit(f'{name}: could not write the image\'s list of disk programs ({image})')
+    say(f'{name}: disk programs {image}: {len(store)} programs, {len(missing)} sent ({sent >> 20} MiB) in '
+        f'{time.monotonic() - started:.0f} s, the rest already there')
+    return image
+
+
+def prune_disk_programs(name, keep):
+    """Removes the disk programs of images the slots no longer hold: every list in VAIO_DISK_IMAGES whose boot-images
+    names none of KEEP (boot.bin SHA-256s: the boot and previous images), then every file in the store no list kept
+    names, and parts a broken send left. Never touches the ship folder (bin/VERSION)."""
+    disk = vaio_staging()
+    images, root = f'{disk}/{VAIO_DISK_IMAGES}', f'{disk}/{VAIO_DISK_STORE}'
+    answer = dross_command(name, f'cd {images} && for d in *; do [ -d "$d" ] || continue; echo "image $d";'
+                                 ' sed "s/^/boot /" "$d/boot-images" || exit 1; sed "s/^/has /" "$d/programs" || exit 1;'
+                                 f' done && echo -- && ls {root}', timeout=120)
+    if answer is None or answer[0] != 0:
+        say(f'{name}: could not read the disk programs to tidy them; left as they are')
+        return
+    table, _, stored = answer[1].partition('--\n')
+    lists, current = {}, None
+    for line in table.splitlines():
+        word, _, rest = line.partition(' ')
+        if word == 'image':
+            current = rest if re.fullmatch(r'[0-9a-f]{32}', rest) else None
+            if current:
+                lists[current] = {'boot': set(), 'has': set()}
+        elif current and word in ('boot', 'has'):
+            lists[current][word].add(rest.split()[-1])
+    kept = {image for image, record in lists.items() if record['boot'] & keep}
+    gone = sorted(set(lists) - kept)
+    needed = set().union(*(lists[image]['has'] for image in kept)) if kept else set()
+    stale = sorted(file for file in stored.split()
+                   if (re.fullmatch(r'[0-9a-f]{64}', file) and file not in needed)
+                   or re.fullmatch(r'[0-9a-f]{64}\.part', file))
+    if not kept:
+        # No list for either image: the store may be what an older image's install left. Nothing is removed.
+        say(f'{name}: no disk programs listed for the slots\' images; nothing removed')
+        return
+    if gone or stale:
+        command = ' && '.join([*(f'rm -r {images}/{image}' for image in gone), *(f'rm {root}/{file}' for file in stale),
+                               'sync'])
+        answer = dross_command(name, command, timeout=300)
+        if answer is None or answer[0] != 0:
+            say(f'{name}: tidying the disk programs failed ({answer}); they stay')
+            return
+    say(f'{name}: disk programs kept for {len(kept)} image(s); removed {len(gone)} list(s) and {len(stale)} file(s)')
 
 
 def parse_slots(text):
@@ -807,6 +965,23 @@ def vaio_unreachable(name, files=None):
             'that), or the USB Ethernet adapter may need replugging.')
 
 
+def trial_reported(slots, sha):
+    """Whether the slots' report (parse_slots) shows SHA installed as a trial."""
+    return bool(slots and slots['boot'] and slots['boot'][1] == sha and slots['trial'])
+
+
+def vaio_trial_reported(name, sha):
+    """vaio_state once the slots' report shows the trial (SHA) boot-update's result says it installed, or after
+    VAIO_REPORT_WAIT: boot-update writes its result first and the report after removing the staged image, which on the
+    VAIO's disk can take a while. A restart before then would cut that short."""
+    deadline = time.monotonic() + VAIO_REPORT_WAIT
+    state = vaio_state(name)
+    while not trial_reported(state and state['slots'], sha) and time.monotonic() < deadline:
+        time.sleep(3)
+        state = vaio_state(name) or state
+    return state
+
+
 def install_vaio_dross(name, built, dry=False):
     """The build's boot.bin into the VAIO's boot slots as a trial, over SSH to the running Dross (ship_boot, SHA-256
     checked there and by boot-update). `dry`: the build's files fetched and checked, the slots read, nothing sent."""
@@ -833,6 +1008,9 @@ def install_vaio_dross(name, built, dry=False):
     if dry:
         say(f'{name}: build {built["source"][:12]}: {", ".join(VAIO_DROSS_FILES)} fetched to {out} and checked against '
             'its record')
+        programs = read_disk_programs(out/'disk-programs.tar')
+        say(f'{name}: would send the store\'s missing disk programs of {programs[0]} ({len(programs[1])} programs, '
+            f'{sum(map(len, programs[1].values())) >> 20} MiB) to the running Dross\'s data disk')
         say(f'{name}: would read the slots from the running Dross at {VAIO_ADDRESS}, then send boot.bin '
             f'({artifacts["boot.bin"]["bytes"] >> 20} MiB, {sha[:12]}) there over SSH as a trial '
             '(desktop/tools/ship_boot.py), which boot-update installs')
@@ -849,10 +1027,18 @@ def install_vaio_dross(name, built, dry=False):
         raise SystemExit(f'{name}: the running start is a trial boot-update has not confirmed ({state["result"]}); a new '
                          f'image now would be confirmed without its own booted OK. Restart it (cargo xtask stop {name}) '
                          'and install then. Nothing was installed.')
+    # The image's disk programs first, so that its first start finds them.
+    already = slots['boot'] and slots['boot'][1] == sha and not slots['rollback']
+    if not already and (slots['trial'] or slots['rollback']):
+        raise SystemExit(f'{name}: another trial or rollback is pending. Let the next start settle first. Nothing was installed.')
+    keep = {slots[key][1] for key in ('boot', 'previous') if slots[key]}
+    programs = ship_disk_programs(name, out/'disk-programs.tar', sha, room=0 if already else artifacts['boot.bin']['bytes'],
+                                  keep=keep)
     record = {'source': built['source'], 'out': str(out), 'installed_utc': stamp(), 'method': 'vaio-dross',
-              'boot_sha256': sha, 'ssh_key': str(key)}
-    if slots['boot'] and slots['boot'][1] == sha and not slots['rollback']:
+              'boot_sha256': sha, 'ssh_key': str(key), 'disk_programs': programs}
+    if already:
         say(f'{name}: {built["source"][:12]} is already the VAIO\'s boot image')
+        prune_disk_programs(name, {sha, *([slots['previous'][1]] if slots['previous'] else [])})
         save(STATE/name/'installed.json', dict(record, trial=slots['trial']))
         return
     sys.path.insert(0, str(DROSS/'desktop/tools'))
@@ -864,30 +1050,40 @@ def install_vaio_dross(name, built, dry=False):
         result = ship_boot.ship_boot(f'root@{VAIO_ADDRESS}', 'vaio', out/'boot.bin', trial=True, restart=True,
                                      restart_after=False, key=vaio_keys(name), stream=True, result_wait=600,
                                      log=lambda line: say(f'{name}: {line}'))
+    except ship_boot.NotInstalled as error:
+        # boot-update refused it, saying why (a second install in one start, which would take the image being paged
+        # from out of the slots): that, and nothing else; no restart and no second try.
+        if 'not installed:' in error.result:
+            raise SystemExit(f'{name}: {error.result.partition("not installed:")[2].strip()}')
+        raise SystemExit(f'{name}: install failed: {error} (boot-update: {error.result or "no result"}). The VAIO '
+                         'still boots what it did.')
     except Exception as error:
         raise SystemExit(f'{name}: install failed: {error}. The VAIO still boots what it did.')
     (out/'boot-update-result').write_text(result+'\n')
-    state = vaio_state(name)
+    state = vaio_trial_reported(name, sha) if result.startswith(f'installed {sha} trial') else vaio_state(name)
     slots = state and state['slots']
-    if not result.startswith(f'installed {sha} trial') or not slots or slots['boot'][1] != sha or not slots['trial']:
+    if not result.startswith(f'installed {sha} trial') or not trial_reported(slots, sha):
         raise SystemExit(f'{name}: boot-update did not report this trial: {result!r}, slots {slots}')
+    # The trial's programs and the previous image's (its way back) stay; older images' go.
+    prune_disk_programs(name, {sha, *([slots['previous'][1]] if slots['previous'] else [])})
     save(STATE/name/'installed.json', dict(record, trial=slots['trial']))
     say(f'{name}: installed {built["source"][:12]} as trial {slots["trial"][:12]}…-{slots["trial"].rsplit("-", 1)[-1]} in '
         f'{time.monotonic() - started:.0f} s; the next start tries it once. Start it with: cargo xtask run {name}')
 
 
-def vaio_new_start(name, before, limit, message, every=5, since=None):
+def vaio_new_start(name, before, limit, message, every=5, since=None, stale=None):
     """Waits for Dross to answer from a new start, with boot-update's report written: SSH gone and back, or an uptime
     smaller than BEFORE's or than the seconds since SINCE (time.monotonic() before the restart was asked for, or this
-    call; the session BEFORE was read from has been up longer than that, and a start after it less). Returns that state
-    and the seconds it took; SystemExit with MESSAGE after LIMIT seconds, or if XP answers instead."""
+    call; the session BEFORE was read from has been up longer than that, and a start after it less). A report equal to
+    STALE (the last start's, where nothing removed it) is not this start's yet. Returns that state and the seconds it
+    took; SystemExit with MESSAGE after LIMIT seconds, or if XP answers instead."""
     started, gone = time.monotonic(), False
     since = started if since is None else since
     while True:
         time.sleep(every)
         state = vaio_state(name)
         gone = gone or state is None
-        if state is not None and state['slots'] is not None and (
+        if state is not None and state['slots'] is not None and (stale is None or state['slots'] != stale) and (
                 gone or state['uptime'] < before['uptime'] or state['uptime'] < time.monotonic()-since):
             return state, time.monotonic()-started
         if state is None and xp_telnet_answers(timeout=1):
@@ -977,20 +1173,29 @@ def run_vaio_dross(name, built, seconds):
     save(STATE/name/'session.json', session)
     say(f'{name}: restarting the VAIO into {built["source"][:12]}'+(' (its trial start)' if slots['trial'] else '')+f' ({out})')
     state, seconds_to_ssh = vaio_restart(name, out, before)
-    started = time.monotonic()
+    started, gone = time.monotonic(), False
     while state['slots']['slot'] == 'trial' and state['slots']['trial'] and 'not confirmed' not in state['result']:
         if time.monotonic()-started > VAIO_CONFIRM_LIMIT:
             break
         time.sleep(5)
-        state = vaio_state(name) or state
+        now = vaio_state(name)
+        if now is None or now['uptime'] < state['uptime']:
+            # Going down unconfirmed: boot-update's restart after a trial that never booted OK, or the watchdog's. A
+            # reading taken across the restart can come from the next start before its boot-update has rewritten the
+            # report and result, still the trial's: STATE stays the trial's own last reading.
+            gone = True
+            break
+        state = now
     slots = state['slots']
     save(out/'slots.json', slots)
     ok = slots['slot'] in ('trial', 'boot') and not slots['trial'] and slots['boot'] and slots['boot'][1] == want
     if not ok and slots['slot'] == 'trial':
-        # Init never reported booted OK: GRUB's watchdog restarts the machine, and GRUB starts the previous image.
-        say(f'{name}: the trial never booted OK ({state["result"]}); waiting for the watchdog\'s restart into the '
-            'previous image')
-        vaio_logs(name, out)
+        # Init never reported booted OK: boot-update restarts the machine (the watchdog, if the trial hangs), and GRUB
+        # starts the previous image.
+        say(f'{name}: the trial never booted OK ({state["result"] or "Dross went away unconfirmed"}); waiting for its '
+            'restart into the previous image')
+        if not gone:
+            vaio_logs(name, out)
         state, _ = vaio_restart_by_watchdog(name, out, state)
         slots = state['slots']
     if not ok:
@@ -1010,10 +1215,13 @@ def run_vaio_dross(name, built, seconds):
 
 
 def vaio_restart_by_watchdog(name, out, before):
-    """Waits for the machine to start again by itself (the watchdog GRUB armed for the trial) and Dross to answer."""
-    forget_report(name)
+    """Waits for the machine to start again by itself after a trial that never booted OK (boot-update's restart, or the
+    watchdog GRUB armed for the trial) and Dross to answer. The restart may already be over: the new start is the one
+    up for less than BEFORE (the trial's last reading), and its report isn't removed first (one removed after "not
+    confirmed" could be the next start's, written as it started); until that start's boot-update rewrites it, it is
+    still the trial's, which isn't taken."""
     return vaio_new_start(name, before, VAIO_TRIAL_LIMIT, 'the trial never booted OK and the machine has not come back '
-                          f'on the previous image (logs: {out}).', every=10)
+                          f'on the previous image (logs: {out}).', every=10, stale=before['slots'])
 
 
 def stop_vaio_dross(name, session):
@@ -1047,8 +1255,10 @@ def stop_vaio_dross(name, session):
 def vaio_to_xp(name):
     """Restarts the VAIO from its Dross into Windows XP once, for a kit (vaio/xp.py boot) or anything else XP does:
     boot-update marks the slots for it (boot-slots' other_once), GRUB's next start is XP's entry, and every start
-    after that GRUB's default again (`xp.py restart` from XP, or a kit's run, comes back). Returns once XP answers."""
-    if active_session(name):
+    after that GRUB's default again (`xp.py restart` from XP, or a kit's run, comes back). Returns once XP answers.
+    A session `run` started on the resident Dross ends with that restart, recorded as gone to XP: no `stop` first."""
+    session = active_session(name)
+    if session and session.get('run') != 'vaio-dross':
         raise SystemExit(f'{name} is running a session; cargo xtask stop {name} first')
     state = vaio_state(name)
     if state is None:
@@ -1074,13 +1284,17 @@ def vaio_to_xp(name):
         result = answer[1].strip() if answer else ''
     if not result.startswith('other once'):
         raise SystemExit(f'{name}: boot-update: {result}')
-    say(f'{name}: boot-update: {result}; restarting')
+    say(f'{name}: boot-update: {result}; restarting' + (' (this ends the running session)' if session else ''))
     # Timed from the reboot sent: its SSH session may not end before the machine is off.
     started = time.monotonic()
     try:
         subprocess.run(dross_ssh(name, 'reboot'), stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     except subprocess.TimeoutExpired:
         pass
+    if session:
+        save(Path(session['out'])/'result.json', {'phase': 'finished', 'reboot_sent': True, 'ended_by': 'to XP once',
+                                                  'went_to': 'xp', 'boot_update': result, 'finished_utc': stamp()})
+        (STATE/name/'session.json').unlink(missing_ok=True)
     while not xp_telnet_answers():
         if time.monotonic()-started > VAIO_BACK_LIMIT:
             raise SystemExit(f'{name}: XP does not answer {VAIO_BACK_LIMIT // 60} minutes after the restart. '

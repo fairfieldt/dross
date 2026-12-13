@@ -11,9 +11,8 @@ KVM on an x86_64 Linux machine (voyage; never TCG on the Mac).
                                          session: BOOT_BIN with an init that never reports booted OK, as a trial,
                                          then the watchdog's way back to the boot image (never_ok)
 
-BASE is a `--platform vaio` build directory on HOST (i586/build-graph.py: desktop.bundle, data.img, g2ldr, g2ldr.mbr,
-ssh-client) of this tree's base: its bundle gives every program this tree doesn't change, its data.img the data disk
-and its ssh-client the key its root authorizes.
+BASE is the registered `vaio` machine build on HOST (manifest.json, boot.bin with paged fonts, disk-programs.tar,
+data.img, g2ldr, g2ldr.mbr and ssh-client). Its data.img and shipped toolkit-linked programs start the test.
 
 The machine is QEMU's pc as i586/run-vm.py has it (a Pentium, 112 MB, PIIX IDE, ATI RV100, two OHCI), with an e1000 on
 QEMU's user network at the cable's addresses (this side 192.168.77.1, Dross 192.168.77.2) and SSH forwarded to it from
@@ -23,16 +22,20 @@ image is g2ldr's: the same modules and the same search for /dross/grub.cfg) and 
 menu, and grubenv as `xp.py resident` leaves it (Dross from D: the default). D:\\dross holds data.img (BASE's) and
 boot.img, a boot-slots FAT of xp.SLOTS_MIB with image A in its boot slot, as `xp.py resident` makes it.
 
-The images A, B and C are the VAIO's graph as far as QEMU goes (resident_platform): vaio-vm's drivers with vaio.toml's
-storage, boot slots, watchdog, fixed address and after-session lines, and unix-nic on the e1000 where the machine has
-its USB adapter; this tree's kernel, filedisk, boot-update, ali-watchdog and unix-nic, the rest BASE's. C never boots
-OK: a check that fails comes before init's booted-OK word.
+The images A, B, C and D are the VAIO's graph as far as QEMU goes (resident_platform): vaio-vm's drivers with
+vaio.toml's storage, boot slots, watchdog, boot-update's restart route to powerd, fixed address and after-session lines,
+and unix-nic on the e1000 where the machine has its USB adapter; the kernel, toolkit-linked apps and paged fonts are BASE's. Each has its disk programs (`cargo xtask install` puts them on the
+data disk beside its boot.bin): BASE's, with oscar-notepad changed in B, C and D, so the launcher's line for it says
+whose copy ran. The data disk starts as BASE's data.img, its programs in /oscar/store, with a user's file added
+(USER_FILE); both must be as they were after the installs. C and D never boot OK: a check that fails comes before init's booted-OK
+word. D also lacks boot-update's restart route, as a trial that hangs would: only the watchdog ends it.
 
 The flow goes through tools/platform.py's own install, run and stop (its address and ports pointed at QEMU's): A boots
 from the boot slot; `install` sends B over SSH as a trial (ship_boot, boot-update); `run` restarts into it and is ready
 once boot-update has confirmed it; `stop` restarts into B; `install` sends C; `run` restarts into C, which never boots
-OK, and reports that once the watchdog's restart has GRUB load the previous image, B, and boot-update has put the
-slots back; one more restart comes up on B from the boot slot; and Dross asks for XP once (platform's vaio_to_xp,
+OK: boot-update asks powerd for a restart (the kernel's cycle), GRUB finds the trial tried and loads the previous
+image, B, and boot-update there puts the slots back, which `run` reports; one more restart comes up on B from the boot
+slot; then D the same way, but ended by the watchdog's reset; and Dross asks for XP once (platform's vaio_to_xp,
 boot-slots' other_once), so GRUB's next start goes to XP's entry, whose loader isn't on this disk: its error on the
 serial line is the sign (as vaio/test-once.py has it). QEMU's pc has no ALi M7101, so a watchdog stands in for
 it: armed when a kernel starts with dross-boot-slot=trial, stopped when ali-watchdog logs the confirmation, and
@@ -66,22 +69,27 @@ ROOT = HERE.parent
 sys.path[:0] = [str(HERE), str(ROOT / 'i586')]
 import xp  # noqa: E402
 
-OUT = ROOT / 'target/vaio-resident'
+# Here, what prepare makes and the run's results; VAIO_RESIDENT_OUT gives a second run its own while one goes on.
+OUT = Path(os.environ.get('VAIO_RESIDENT_OUT', ROOT / 'target/vaio-resident'))
 # What the run on HOST needs of this tree.
 TREE = ['vaio/test-resident.py', 'vaio/xp.py', 'i586/grub.py', 'i586/disk.py', 'tools/pinned.py', 'tools/platform.py',
         'platforms.toml', 'stability/desktop_ready.py', 'desktop/tools/ship_boot.py', 'desktop/oscar/platforms/vaio.toml',
         'user/filedisk/tools/make-fixtures.py']
-IMAGES = 'ABC'
-# This tree's programs in the images: (cargo package, features, binary, manifest).
-PROGRAMS = [('filedisk', 'native', 'filedisk', None), ('boot-slots', 'native', 'boot-update', None),
-            ('ali-watchdog', 'native', 'ali-watchdog', None), ('unix-nic', '', 'unix-nic', 'unix/Cargo.toml')]
+IMAGES = 'ABCD'
 # The machine's USB adapter, as far as QEMU goes: an e1000 on the cable's network.
 NIC = 'service unix-nic @ethernet=ethernet @resource/dma-physical=resource/dma-physical'
 # vaio.toml's lines for D:'s two files, the boot slots and the watchdog.
-VAIO_CHANNELS = ('ata', 'bootslots', 'bootfiles', 'trialok', 'trialbooted')
+VAIO_CHANNELS = ('ata', 'bootslots', 'bootfiles', 'trialok', 'trialbooted', 'trialrestart', 'bootview', 'bootimage2')
+# boot-update's route to powerd for the restart after a trial that never boots OK (vaio.toml's powerd line).
+RESTART_ROUTE = '@trialrestart=power-menu/boot-update'
 VAIO_DRIVERS = ('service atad ', 'service filedisk ', 'service ali-watchdog ')
 NEVER_OK = 'check /bin/busybox 0 false'
+# The disk program each of B, C and D changes (a few bytes after its end, naming the image), started over SSH to see
+# which image's copy the launcher runs.
+MARKED, MARKED_APP = 'oscar-notepad', 'notepad'
 BOOTED_WORD = 'send trialbooted ok'
+# A user's file, put in BASE's data.img before the machine first starts, as the VAIO's own data disk has them.
+USER_FILE, USER_TEXT = 'home/resident-proof.txt', 'the user\'s, from before any install\n'
 SECTOR = 512
 C_MIB, D_MIB = 64, 640
 CLUSTER = 4096
@@ -125,11 +133,12 @@ def toml(data, prefix=''):
     return '\n'.join(lines)
 
 
-def resident_platform(never_ok=False):
+def resident_platform(never_ok=False, restart=True):
     """vaio-vm.toml with vaio.toml's lines for Dross at home on D:: atad's whole disk to filedisk alone, D:'s data disk
-    and boot slots, ali-watchdog, fsd's files channel for boot-update, the fixed address, the boot-staging folder and
-    the after-session lines; and unix-nic's e1000 holding `ethernet` in place of usbd's adapter. NEVER_OK: a check
-    that fails before init's booted-OK word."""
+    and boot slots, ali-watchdog, fsd's files channel for boot-update, boot-update's restart route to powerd, the fixed
+    address, the boot-staging folder and the after-session lines; and unix-nic's e1000 holding `ethernet` in place of
+    usbd's adapter. NEVER_OK: a check that fails before init's booted-OK word. RESTART=False: no restart route, so a
+    trial that never boots OK waits for the watchdog, as one that hangs would."""
     platforms = ROOT / 'desktop/oscar/platforms'
     vm = tomllib.loads((platforms / 'vaio-vm.toml').read_text())
     vaio = tomllib.loads((platforms / 'vaio.toml').read_text())
@@ -139,12 +148,18 @@ def resident_platform(never_ok=False):
         assert len(found) == 1, (prefix, found)
         return found[0]
     base = vm['base']
-    base['channels'] = base['channels'] + [c for c in vaio['base']['channels'] if c.split()[1] in VAIO_CHANNELS]
+    wanted = [c for c in VAIO_CHANNELS if restart or c != 'trialrestart']
+    base['channels'] = base['channels'] + [c for c in vaio['base']['channels'] if c.split()[1] in wanted]
+    assert one('service powerd ').count(RESTART_ROUTE) == 1, 'vaio.toml\'s powerd has no route for boot-update'
     drivers, replaced = [], 0
     for line in base['drivers']:
-        if line.startswith('service atad '):
+        if line.startswith('service powerd ') and restart:
+            drivers.append(f'{line} {RESTART_ROUTE}')
+        elif line.startswith('service atad '):
             drivers += [one(prefix) for prefix in VAIO_DRIVERS]
             replaced += 1
+        elif line.startswith('service boot-image '):
+            drivers.append(one('service boot-image '))
         elif line.startswith('service usbd '):
             drivers.append(line.replace(' @ethernet=ethernet', ''))
             if '%service=usbd-14' in line:
@@ -159,6 +174,9 @@ def resident_platform(never_ok=False):
     base['netd'] = vaio['base']['netd'].replace(' @ethernet2=ethernet2 %dhcp2=1', '')
     assert 'ethernet2' not in base['netd'], base['netd']
     after = list(vaio['base']['after-session'])
+    if not restart:
+        after = [line.replace(' @trialrestart=restart', '') for line in after]
+        assert not any('trialrestart' in line for line in after), after
     if never_ok:
         after.insert(after.index(BOOTED_WORD), NEVER_OK)
     base['after-session'] = base.get('after-session', []) + after
@@ -166,7 +184,7 @@ def resident_platform(never_ok=False):
     return vm
 
 
-def init_conf(source_sha, never_ok=False):
+def init_conf(source_sha, never_ok=False, restart=True, disk_programs=''):
     """init.conf of resident_platform, as i586/build-graph.py makes the vaio image's."""
     sys.path[:0] = [str(ROOT / 'desktop/tools')]
     import app_catalog
@@ -174,15 +192,16 @@ def init_conf(source_sha, never_ok=False):
     with tempfile.TemporaryDirectory() as folder:
         for path in desktop_graph.PLATFORMS.glob('*.toml'):
             shutil.copy(path, folder)
-        Path(folder, 'vaio-resident.toml').write_text(toml(resident_platform(never_ok)) + '\n')
+        Path(folder, 'vaio-resident.toml').write_text(toml(resident_platform(never_ok, restart)) + '\n')
         saved, desktop_graph.PLATFORMS = desktop_graph.PLATFORMS, Path(folder)
         try:
             shipped = app_catalog.platform('vaio')
             start = 'terminal' if any(entry.id == 'terminal' for entry in shipped.entries) else ''
             return desktop_graph.init_conf('vaio-resident', source_sha=source_sha, catalog='vaio', packs=True,
                                            start=start, fonts='@module/fonts.pack=fonts-pack',
-                                           resources='@module/resources.pack=pack', tailscale=False,
-                                           values={'hostname': 'vaio'})
+                                           resources='@module/resources.pack=pack @bootimage=boot-image', tailscale=False, toolkit=True,
+                                           values={'hostname': 'vaio'},
+                                           launcher_extra=f'%disk-programs={disk_programs}' if disk_programs else '')
         finally:
             desktop_graph.PLATFORMS = saved
 
@@ -202,37 +221,60 @@ def run(*command, **arguments):
     return subprocess.run([str(word) for word in command], cwd=ROOT, check=True, **arguments)
 
 
-def prepare(host, base):
-    """The kernel and this tree's programs built here, BASE's bundle with them and three init.confs, the boot images and
-    D:'s first boot.img: OUT."""
+def boot_parts(graph, boot_bin, folder):
+    """The kernel, bundle and paged fonts in this machine build. Replacing init.conf must keep the paged files."""
+    kernel, fonts = folder / 'kernel', []
+    with tarfile.open(boot_bin) as archive:
+        kernel.write_bytes(archive.extractfile(graph.BOOT_IMAGE[0]).read())
+        bundle = archive.extractfile(graph.BOOT_IMAGE[1]).read()
+        for member in archive.getmembers():
+            path = Path(member.name)
+            if member.isfile() and path.parent == Path('paged/fonts'):
+                font = folder / path.name
+                font.write_bytes(archive.extractfile(member).read())
+                fonts.append(font)
+    return kernel, bundle, fonts
+
+
+def prepare(host, directory, base):
+    """Use BASE's actual machine boot image and disk program archive, including the toolkit-linked launcher. Only the
+    config, QEMU stand-in NIC, per-boot seed/time, and marked test app change."""
     sys.path[:0] = [str(ROOT / 'desktop/tools'), str(ROOT / 'rv64')]
     import app_catalog
     import pack
     graph = load('build_graph', ROOT / 'i586/build-graph.py')
+    plat = load('host_platform', ROOT / 'tools/platform.py')
     OUT.mkdir(parents=True, exist_ok=True)
     fetched = OUT / 'base'
     fetched.mkdir(exist_ok=True)
-    run('scp', '-q', f'{host}:{base}/desktop.bundle', f'{host}:{base}/manifest.json', fetched)
-    source_sha = json.loads((fetched / 'manifest.json').read_text())['source_sha']
-    kernel = graph.kernel(OUT)
-    graph.check_kernel(kernel)
-    built = {}
-    for package, features, binary, manifest in PROGRAMS:
-        command = ['cargo', 'build', '--locked', '--release', *app_catalog.native_target('i586'), '-p', package,
-                   '--bin', binary]
-        if manifest:
-            command[2:2] = ['--manifest-path', manifest]
-        if features:
-            command += ['--features', f'{package}/{features}']
-        run(*command, env={**os.environ, **app_catalog.native_environment('i586')})
-        target = ROOT / (Path(manifest).parent if manifest else '.') / 'target' / app_catalog.NATIVE_TARGET['i586']
-        built[binary] = target / 'release' / binary
-    run(sys.executable, 'i586/check-instructions.py', *built.values(), stdout=subprocess.DEVNULL)
-    modules = {name: data for name, data in pack.unpack((fetched / 'desktop.bundle').read_bytes()).items()
+    run('scp', '-q', *(f'{host}:{base}/{name}' for name in ('manifest.json', 'disk-programs.tar', 'boot.bin')), fetched)
+    manifest = json.loads((fetched / 'manifest.json').read_text())
+    source_sha = manifest['source_sha']
+    for name in ('disk-programs.tar', 'boot.bin'):
+        assert sha256(fetched / name) == manifest['files'][name]['sha256'], name
+    kernel, bundle, fonts = boot_parts(graph, fetched / 'boot.bin', fetched)
+    assert fonts, 'expected paged fonts in the machine boot image'
+    modules = {name: data for name, data in pack.unpack(bundle).items()
                if name not in ('entropy.seed', 'boot-epoch', 'init.conf')}
-    modules.update({name: graph.module(path) for name, path in built.items()})
+    run('cargo', 'build', '--manifest-path', 'unix/Cargo.toml', '--locked', '--release',
+        *app_catalog.native_target('i586'), '-p', 'unix-nic', '--bin', 'unix-nic',
+        env={**os.environ, **app_catalog.native_environment('i586')})
+    nic = ROOT / 'unix/target' / app_catalog.NATIVE_TARGET['i586'] / 'release/unix-nic'
+    run(sys.executable, 'i586/check-instructions.py', nic, stdout=subprocess.DEVNULL)
+    modules['unix-nic'] = graph.module(nic)
+    image_id, files, listing = plat.read_disk_programs(fetched / 'disk-programs.tar')
+    programs = {name: files[sha] for name, sha in (line.split() for line in listing.decode().splitlines())}
+    toolkit = app_catalog.TOOLKIT
+    assert programs[f'{toolkit}.{manifest["toolkit"]["id"]}'] == modules[toolkit]
+    assert graph.disk_programs(programs)[0] == image_id == manifest['disk_programs_id']
     for image in IMAGES:
-        conf = init_conf(source_sha, never_ok=image == 'C')
+        own = dict(programs)
+        if image != 'A':
+            own[MARKED] = programs[MARKED] + f'\0test-resident {image}'.encode()
+        disk_id, disk_files = graph.disk_programs(own)
+        graph.write_tar(OUT / f'disk-programs-{image}.tar', disk_files)
+        (OUT / f'disk-programs-{image}.id').write_text(disk_id + '\n')
+        conf = init_conf(source_sha, never_ok=image in 'CD', restart=image != 'D', disk_programs=disk_id)
         (OUT / f'init-{image}.conf').write_text(conf)
         missing = named(conf) - set(modules)
         if missing:
@@ -241,7 +283,7 @@ def prepare(host, base):
                    ('boot-epoch', str(int(time.time())).encode())]
         bundle = OUT / f'bundle-{image}'
         bundle.write_bytes(pack.encode(entries))
-        graph.boot_image(OUT / f'boot-{image}.bin', kernel, bundle)
+        graph.boot_image(OUT / f'boot-{image}.bin', kernel, bundle, fonts)
     slots = OUT / 'boot.img'
     slots.unlink(missing_ok=True)
     run('cargo', 'build', '--locked', '-q', '-p', 'boot-slots', '--features', 'host', '--bin', 'boot-slots-host')
@@ -257,7 +299,7 @@ def prepare(host, base):
 
 
 def remote(host, directory, base):
-    prepare(host, base)
+    prepare(host, directory, base)
     run('ssh', '-o', 'BatchMode=yes', host, f'mkdir -p {shlex.quote(directory)}/tree')
     with subprocess.Popen(['ssh', '-o', 'BatchMode=yes', host, f'tar -C {shlex.quote(directory)}/tree -xf -'],
                           stdin=subprocess.PIPE) as unpack:
@@ -265,7 +307,8 @@ def remote(host, directory, base):
             for path in TREE:
                 archive.add(ROOT / path, path)
         unpack.stdin.close()
-    run('scp', '-q', *[OUT / f'boot-{image}.bin' for image in IMAGES], OUT / 'boot.img.gz', f'{host}:{directory}/')
+    run('scp', '-q', *[OUT / f'boot-{image}.bin' for image in IMAGES], *[OUT / f'disk-programs-{image}.tar' for image in IMAGES],
+        OUT / 'boot.img.gz', f'{host}:{directory}/')
     out = OUT / 'out'
     out.mkdir(exist_ok=True)
     with open(out / 'run.log', 'wb') as log:
@@ -334,7 +377,14 @@ def make_disk(directory, base):
     ext_start = first + c_sectors
     p5 = ext_start + first
     total = p5 + d_sectors + first
-    data = (Path(base) / 'data.img').read_bytes()
+    # BASE's data.img with a user's file in /home, beside its own /oscar/bin/VERSION programs.
+    start = directory / 'data-start.img'
+    shutil.copyfile(Path(base) / 'data.img', start)
+    (directory / 'user-file').write_text(USER_TEXT)
+    (directory / 'debugfs-user').write_text(f'cd /{Path(USER_FILE).parent}\nwrite {directory / "user-file"} '
+                                            f'{Path(USER_FILE).name}\n')
+    subprocess.run(['/sbin/debugfs', '-w', '-f', directory / 'debugfs-user', start], check=True, capture_output=True)
+    data = start.read_bytes()
     with gzip.open(directory / 'boot.img.gz') as packed:
         slots = packed.read()
     c, d = directory / 'c.ntfs', directory / 'd.ntfs'
@@ -390,7 +440,7 @@ class Machine:
 
     def __init__(self, command, qmp_path, log):
         self.log, self.final, self.lock = log, False, threading.Lock()
-        self.replies = []
+        self.replies, self.watchdog_resets = [], 0
         self.process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for _ in range(100):
             try:
@@ -469,6 +519,7 @@ def watchdog(machine, serial, log, done):
         if armed and time.monotonic() - armed > xp.TRIAL_WATCHDOG_SECONDS:
             armed = None
             log('watchdog stand-in: the trial was not confirmed in time: resetting the machine')
+            machine.watchdog_resets += 1
             machine.reset()
         time.sleep(1)
 
@@ -534,12 +585,13 @@ def run_there(directory, base):
     for name in IMAGES:
         folder = directory / 'images' / name
         folder.mkdir(parents=True, exist_ok=True)
-        if (directory / f'boot-{name}.bin').exists():
-            os.replace(directory / f'boot-{name}.bin', folder / 'boot.bin')
+        for there, here in ((f'boot-{name}.bin', 'boot.bin'), (f'disk-programs-{name}.tar', 'disk-programs.tar')):
+            if (directory / there).exists():
+                os.replace(directory / there, folder / here)
         for file in ('g2ldr', 'g2ldr.mbr', 'ssh-client'):
             shutil.copyfile(base / file, folder / file)
         artifacts = {file: {'bytes': (folder / file).stat().st_size, 'sha256': sha256(folder / file)}
-                     for file in ('boot.bin', 'g2ldr', 'g2ldr.mbr')}
+                     for file in ('boot.bin', 'g2ldr', 'g2ldr.mbr', 'disk-programs.tar')}
         images[name] = {'source': json.loads((base / 'manifest.json').read_text())['source_sha'],
                         'directory': f'localhost:{folder}', 'image': {'artifacts': artifacts}}
         log(f'image {name}: boot.bin {artifacts["boot.bin"]["bytes"]} bytes, sha256 {artifacts["boot.bin"]["sha256"]}')
@@ -586,6 +638,37 @@ def run_there(directory, base):
     def slots_now():
         state = plat.vaio_state('vaio')
         return state, state and state['slots']
+
+    # Each image's disk programs: its id and its MARKED program's file in the store.
+    programs = {name: plat.read_disk_programs(directory / 'images' / name / 'disk-programs.tar') for name in IMAGES}
+    marked = {name: dict(line.split(' ') for line in programs[name][2].decode().splitlines())[MARKED] for name in IMAGES}
+    for name in IMAGES:
+        log(f'image {name}: disk programs {programs[name][0]}, {MARKED} {marked[name][:12]}')
+
+    def started_app():
+        """Starts MARKED_APP over SSH (open.sh), then closes it: the launcher's line for it."""
+        mark = serial.stat().st_size
+        plat.dross_command('vaio', f'open {MARKED_APP}', timeout=120)
+        line, deadline = None, time.monotonic() + 60
+        while line is None and time.monotonic() < deadline:
+            found = re.findall(rf'launcher: started {MARKED}\b[^\n]*', serial.read_bytes()[mark:].decode(errors='replace'))
+            line = found[0].strip() if found else None
+            time.sleep(1)
+        plat.dross_command('vaio', f'close {MARKED_APP}', timeout=60)
+        return line or 'no line'
+
+    def disk_programs_there():
+        """({image ids listed}, {store files}, {files in the first data.img's program folder}) on the running Dross's data
+        disk."""
+        answer = plat.dross_command('vaio', 'ls /disk/oscar/images; echo --; ls /disk/oscar/store; echo --; '
+                                    f'ls /disk/{plat.VAIO_DISK_OLD}', timeout=60)
+        lists, _, rest = (answer[1] if answer else '----').partition('--')
+        store, _, older = rest.partition('--')
+        return set(lists.split()), set(store.split()), set(older.split())
+
+    def user_file_there():
+        answer = plat.dross_command('vaio', f'cat /disk/{USER_FILE}')
+        return answer and answer[1] == USER_TEXT, repr(answer)
     try:
         log(f'QEMU started (pid {machine.process.pid}); SSH forwarded from 127.0.0.1:{port}')
         deadline = time.monotonic() + 900
@@ -595,6 +678,17 @@ def run_there(directory, base):
             state, slots = slots_now()
         step('A boots from the boot slot', slots and slots['slot'] == 'boot' and slots['boot'][1] == sha['A'],
              f'{slots} {state and state["result"]}')
+        lists, store, first_copies = disk_programs_there()
+        step("A starts from the machine build's store and program list",
+             lists == {programs['A'][0]} and store == set(programs['A'][1]) and user_file_there()[0],
+             f'{sorted(lists)}; {len(store)} programs; {user_file_there()[1]}')
+        step("resourced finds the booted image's paged fonts",
+             re.search(r'resourced: [1-9][0-9]* fonts from boot-image', serial.read_text(errors='replace')) is not None)
+        line = started_app()
+        step("A runs its toolkit-linked disk program", f'store/{marked["A"]}' in line, line)
+        # A differs from BASE's boot.bin for this proof. The idempotent install associates its boot hash with the
+        # existing list, as first_disk_programs does in a machine build.
+        plat.install_vaio_dross('vaio', images['A'])
 
         t = time.monotonic()
         plat.install_vaio_dross('vaio', images['B'])
@@ -603,6 +697,12 @@ def run_there(directory, base):
         step('install B as a trial over SSH', installed['trial'] and installed['trial'].startswith(sha['B'])
              and slots['boot'][1] == sha['B'] and slots['previous'][1] == sha['A'],
              f'{time.monotonic() - t:.0f} s; {state["result"]}; {slots}')
+        lists, store, older = disk_programs_there()
+        step("install B filled the store with B's disk programs, left the first data.img's program folder as it was",
+             lists == {programs['A'][0], programs['B'][0]} and store == set(programs['A'][1]) | set(programs['B'][1])
+             and older == first_copies,
+             f'lists {sorted(lists)}; {len(store)} files in the store; {len(older)} in {plat.VAIO_DISK_OLD}')
+        step("install B left the user's file as it was", *user_file_there())
 
         t = time.monotonic()
         plat.run_vaio_dross('vaio', images['B'], 600)
@@ -612,6 +712,8 @@ def run_there(directory, base):
              and slots['boot'][1] == sha['B'] and state['result'].startswith('confirmed')
              and f'(sha256 {sha["B"]})' in state['result'],
              f'{time.monotonic() - t:.0f} s; ready {session and session.get("ready_seconds")} s; {state["result"]}')
+        line = started_app()
+        step(f"run B starts B's own {MARKED}", f'store/{marked["B"]}' in line, line)
 
         t = time.monotonic()
         plat.stop_vaio_dross('vaio', session)
@@ -625,27 +727,70 @@ def run_there(directory, base):
         state, slots = slots_now()
         step('install C as a trial over SSH', slots['trial'] and slots['trial'].startswith(sha['C'])
              and slots['previous'][1] == sha['B'], f'{time.monotonic() - t:.0f} s; {state["result"]}')
+        lists, store, older = disk_programs_there()
+        step("install C sent C's changed program only and kept B's programs; the first data.img's folder is as it was "
+             "(there was room)",
+             lists == {programs['B'][0], programs['C'][0]} and store == set(programs['B'][1]) | set(programs['C'][1])
+             and older == first_copies,
+             f'lists {sorted(lists)}; {len(store)} files; {len(older)} in {plat.VAIO_DISK_OLD}')
 
-        t = time.monotonic()
+        # boot-update moved B to previous.bin but this start still runs B. Asking for another install now must
+        # leave both images (and their programs) as they are, even if the host has plenty of staging space.
+        refused = ''
         try:
-            plat.run_vaio_dross('vaio', images['C'], 600)
-            failure = None
-        except SystemExit as stopped:
-            failure = str(stopped)
-        state, slots = slots_now()
-        step('run C: never boots OK; the watchdog, then GRUB loads B, and boot-update puts the slots back',
-             failure and 'did not boot OK' in failure and slots['slot'] == 'previous' and slots['boot'][1] == sha['B']
-             and not slots['trial'] and state['result'].startswith('trial failed'),
-             f'{time.monotonic() - t:.0f} s; run said: {failure}; {state["result"]}')
+            plat.install_vaio_dross('vaio', images['D'])
+        except SystemExit as error:
+            refused = str(error)
+        step('a second install before the trial starts leaves both slots and their apps unchanged',
+             'another trial or rollback is pending' in refused and slots_now()[1] == slots
+             and disk_programs_there() == (lists, store, older) and plat.installed_record('vaio')['boot_sha256'] == sha['C'],
+             refused)
+
+        def failing_trial(image, how, restarted):
+            t, resets, mark = time.monotonic(), machine.watchdog_resets, serial.stat().st_size
+            try:
+                plat.run_vaio_dross('vaio', images[image], 600)
+                failure = None
+            except SystemExit as stopped:
+                failure = str(stopped)
+            state, slots = slots_now()
+            said = serial.read_bytes()[mark:].decode(errors='replace')
+            by_boot_update = 'boot-update: restarting the machine' in said and 'powerd is ending the session' in said
+            step(f'run {image}: never boots OK; {how}, then GRUB loads B, and boot-update puts the slots back',
+                 failure and 'did not boot OK' in failure and slots['slot'] == 'previous'
+                 and slots['boot'][1] == sha['B'] and not slots['trial'] and state['result'].startswith('trial failed')
+                 and by_boot_update == restarted and (machine.watchdog_resets - resets) == (0 if restarted else 1),
+                 f'{time.monotonic() - t:.0f} s; boot-update restarted it: {by_boot_update}; watchdog resets: '
+                 f'{machine.watchdog_resets - resets}; run said: {failure}; {state["result"]}')
+            t = time.monotonic()
+            restart_out = out / f'after-{image}'
+            restart_out.mkdir()
+            state, _ = plat.vaio_restart('vaio', restart_out, state)
+            slots = state['slots']
+            step('the next start: B from the boot slot', slots['slot'] == 'boot' and slots['boot'][1] == sha['B']
+                 and not slots['trial'], f'{time.monotonic() - t:.0f} s; {slots}')
+            plat.vaio_logs('vaio', restart_out)
+            return state
+
+        state = failing_trial('C', "boot-update's restart (the kernel's cycle)", True)
+        line = started_app()
+        step(f"C failed: the apps rolled back with the image, B's {MARKED} again", f'store/{marked["B"]}' in line, line)
 
         t = time.monotonic()
-        restart_out = out / 'last-restart'
-        restart_out.mkdir()
-        state, _ = plat.vaio_restart('vaio', restart_out, state)
-        slots = state['slots']
-        step('the next start: B from the boot slot', slots['slot'] == 'boot' and slots['boot'][1] == sha['B']
-             and not slots['trial'], f'{time.monotonic() - t:.0f} s; {slots}')
-        plat.vaio_logs('vaio', restart_out)
+        plat.install_vaio_dross('vaio', images['D'])
+        state, slots = slots_now()
+        step('install D (no restart route: the watchdog\'s case) as a trial over SSH',
+             slots['trial'] and slots['trial'].startswith(sha['D']) and slots['previous'][1] == sha['B'],
+             f'{time.monotonic() - t:.0f} s; {state["result"]}')
+        lists, store, older = disk_programs_there()
+        step("install D kept the programs of D and B (the previous image) and removed C's",
+             lists == {programs['B'][0], programs['D'][0]} and store == set(programs['B'][1]) | set(programs['D'][1]),
+             f'lists {sorted(lists)}; {len(store)} files')
+        state = failing_trial('D', "the watchdog's reset", False)
+        lists, store, older = disk_programs_there()
+        step("after the installs, the first data.img's program folder and the user's file are as they were",
+             older == first_copies and user_file_there()[0],
+             f'{len(older)} in {plat.VAIO_DISK_OLD}; {user_file_there()[1]}')
 
         # XP's entry, once: its loader isn't on this disk, so GRUB's error naming it is the sign it was chosen.
         t, mark = time.monotonic(), serial.stat().st_size
@@ -720,7 +865,7 @@ def run_there(directory, base):
         start, length = layout['allowed']['grubenv'][0]
         disk.seek(start)
         env = xp.parse_grubenv(disk.read(1024))
-    step('grubenv on C: as GRUB left it', env.get('dross_tried', '').startswith(sha['C']) and env.get('dross_default') == 'dross'
+    step('grubenv on C: as GRUB left it', env.get('dross_tried', '').startswith(sha['D']) and env.get('dross_default') == 'dross'
          and env.get('dross_xp_seen') == '1' and not env.get('dross_next'), json.dumps(env))
     text = serial.read_text(errors='replace')
     starts_seen = re.findall(r'command line (?:Some\()?"([^"]*)"', text)
@@ -751,8 +896,14 @@ def never_ok_image(boot_bin, path):
     sys.path[:0] = [str(ROOT / 'desktop/tools'), str(ROOT / 'rv64')]
     import pack
     graph = load('build_graph', ROOT / 'i586/build-graph.py')
-    with tarfile.open(boot_bin) as archive:
-        kernel, bundle = (archive.extractfile(name).read() for name in graph.BOOT_IMAGE)
+    with tempfile.TemporaryDirectory() as scratch:
+        kernel, bundle, fonts = boot_parts(graph, boot_bin, Path(scratch))
+        trial = Path(scratch, 'bundle')
+        trial.write_bytes(never_ok_bundle(boot_bin, pack, bundle))
+        graph.boot_image(path, kernel, trial, fonts)
+
+
+def never_ok_bundle(boot_bin, pack, bundle):
     modules = dict(pack.unpack(bundle))
     lines = modules['init.conf'].decode().split('\n')
     if lines.count(BOOTED_WORD) != 1:
@@ -761,17 +912,16 @@ def never_ok_image(boot_bin, path):
     modules['init.conf'] = '\n'.join(lines).encode()
     entries = [*sorted((name, data) for name, data in modules.items() if name not in ('entropy.seed', 'boot-epoch')),
                ('entropy.seed', os.urandom(32)), ('boot-epoch', str(int(time.time())).encode())]
-    with tempfile.TemporaryDirectory() as scratch:
-        Path(scratch, 'kernel').write_bytes(kernel)
-        Path(scratch, 'bundle').write_bytes(pack.encode(entries))
-        graph.boot_image(path, Path(scratch, 'kernel'), Path(scratch, 'bundle'))
+    return pack.encode(entries)
 
 
 def never_ok(boot_bin):
     """On the VAIO itself, Dross from D: running and no session: a trial that never boots OK, and the way back. Sends
     never_ok_image(BOOT_BIN) to the running Dross as a trial over SSH (ship_boot, boot-update), restarts into it, waits
-    for boot-update to say it was not confirmed, then for the M7101's reset and GRUB's previous image, whose
-    boot-update puts the slots back, and restarts once more to see the boot image again. installed.json stays as
+    for boot-update to say it was not confirmed and restart the machine (powerd, the kernel's cycle: not the M7101's
+    warm reset, which stops in the BIOS after USB), then for GRUB's previous image, whose boot-update puts the slots
+    back, and restarts once more to see the boot image again. The kernel log of the trial's start must show
+    boot-update's restart. installed.json stays as
     `cargo xtask install vaio` left it: BOOT_BIN should be the installed build's
     (~/.local/state/dross/platforms/vaio/installs/STAMP/boot.bin), so that the boot image is it again at the end."""
     sys.path[:0] = [str(ROOT / 'desktop/tools')]
@@ -795,9 +945,11 @@ def never_ok(boot_bin):
     if state is None:
         raise SystemExit(plat.vaio_unreachable(name))
     slots = state['slots']
-    if slots is None or (slots['slot'] == 'trial' and slots['trial']) or not slots['boot']:
+    if slots is None or slots['trial'] or slots['rollback'] or not slots['boot']:
         raise SystemExit(f'{name}: not settled on D:\'s boot image ({slots}, {state["result"]!r}): nothing sent')
     installed = plat.installed_record(name) or {}
+    if slots['boot'][1] != installed.get('boot_sha256') or sha256(boot_bin) != slots['boot'][1]:
+        raise SystemExit(f'{name}: BOOT_BIN, installed record and settled boot slot must match: nothing sent')
     image = out / 'boot.bin'
     never_ok_image(boot_bin, image)
     sha = sha256(image)
@@ -809,26 +961,39 @@ def never_ok(boot_bin):
     log(f'boot-update: {result}')
     if not result.startswith(f'installed {sha} trial'):
         raise SystemExit(f'{name}: boot-update did not install the never-OK image as a trial: {result!r}')
+    reported = plat.vaio_trial_reported(name, sha)
+    if not plat.trial_reported(reported and reported['slots'], sha):
+        raise SystemExit(f'{name}: the slots\' report never showed the never-OK trial: {reported}')
     steps = []
 
     def step(what, ok, detail):
         steps.append({'step': what, 'ok': bool(ok), 'detail': detail})
         log(f'STEP {what}: {"ok" if ok else "FAILED"} {detail}')
-    state, seconds = plat.vaio_restart(name, out, plat.vaio_state(name) or state)
+    state, seconds = plat.vaio_restart(name, out, reported)
     step('the trial starts', state['slots']['slot'] == 'trial', f'{seconds:.0f} s after the reboot; {state["slots"]}')
-    # boot-update waits for init's word for a while, then says so; a trial it confirms would be this tool's failure.
-    t = time.monotonic()
+    # boot-update waits for init's word for a while, says so and restarts the machine; a trial it confirms would be
+    # this tool's failure.
+    t, gone = time.monotonic(), False
     while state['slots']['trial'] and 'not confirmed' not in state['result'] and time.monotonic() - t < 600:
-        time.sleep(10)
-        state = plat.vaio_state(name) or state
-    step('boot-update: not confirmed', 'not confirmed' in state['result'], state['result'])
-    plat.vaio_logs(name, out)
+        time.sleep(5)
+        now = plat.vaio_state(name)
+        if now is None:
+            gone = True
+            break
+        state = now
+    step('boot-update: not confirmed (or Dross already going down for its restart)',
+         gone or 'not confirmed' in state['result'], f'{time.monotonic() - t:.0f} s; {state["result"]}')
     t = time.monotonic()
     state, _ = plat.vaio_restart_by_watchdog(name, out, state)
     slots = state['slots']
-    step('the watchdog, then GRUB loads the previous image and boot-update puts the slots back',
+    step('the restart, then GRUB loads the previous image and boot-update puts the slots back',
          slots['slot'] == 'previous' and not slots['trial'] and state['result'].startswith('trial failed'),
          f'{time.monotonic() - t:.0f} s; {slots}; {state["result"]}')
+    plat.vaio_logs(name, out)
+    trial_log = (out / 'kernel.1.log').read_text(errors='replace') if (out / 'kernel.1.log').exists() else ''
+    step("the trial's start ended by boot-update's restart, not the watchdog",
+         'boot-update: restarting the machine' in trial_log and 'powerd is ending the session' in trial_log,
+         f'kernel.1.log: {[line.split(";", 1)[-1] for line in trial_log.splitlines() if "boot-update: " in line][-3:]}')
     again = out / 'next-start'
     again.mkdir()
     state, seconds = plat.vaio_restart(name, again, state)

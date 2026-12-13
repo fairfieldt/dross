@@ -30,6 +30,17 @@ pub(crate) fn unix_admin_endpoint() -> Option<Handle> {
     (handle != 0).then_some(Handle(handle))
 }
 static NATIVE_GRAPHICS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The image's shared toolkit (module oscar-toolkit, desktop/tools/toolkit.py), lent to each native program init starts:
+/// one linked against it needs it, any other ignores it. 0 where the image has none.
+static TOOLKIT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Starts a native program, lending it the image's shared toolkit where there is one.
+pub(crate) fn spawn_native(image: Handle, name: &str, boot: Handle, cpu: u64) -> sys::Result<Handle> {
+    match TOOLKIT.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => sys::spawn(image, name, Some(boot), cpu),
+        toolkit => sys::spawn_with_toolkit(image, name, Some(boot), cpu, None, Some(Handle(toolkit))),
+    }
+}
 /// init's end of each broker's `events` channel: refused provider registrations arrive here.
 static BROKER_EVENTS: dross_rt::Lock<alloc::vec::Vec<Handle>> = dross_rt::Lock::new(alloc::vec::Vec::new());
 
@@ -116,6 +127,9 @@ fn main(boot: Handle) -> i32 {
     }
     let system = b.handle("resource/system").expect("system resource");
     let ioport = b.handle("resource/ioport");
+    if let Some(toolkit) = b.handle("module/oscar-toolkit") {
+        TOOLKIT.store(toolkit.0, core::sync::atomic::Ordering::Relaxed);
+    }
 
     let mut ok = true;
     // Linux programs from init.conf: `start MODULE ARGS...` runs one; `check MODULE CODE ARGS...` runs one and
@@ -1483,7 +1497,7 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
     });
     let spawned = match args.send(boot) {
         Ok(channel) => {
-            let process = sys::spawn(img, name, Some(channel), cpu);
+            let process = spawn_native(img, name, channel, cpu);
             if process.is_err() { let _ = sys::close(channel); }
             process
         },

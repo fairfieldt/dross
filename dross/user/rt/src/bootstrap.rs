@@ -13,9 +13,9 @@ pub struct Bootstrap {
 
 impl Bootstrap {
     pub fn read(ch: Handle) -> sys::Result<Bootstrap> {
-        // On the stack first: most bootstraps fit, and a program's first heap block, kept by the heap's size classes,
-        // split its first arena (usbd's heap grew by 272 KiB on vaio-vm). A longer one is read as before: into
-        // MSG_BYTES, the program's first heap block, gone before anything else is in that arena.
+        // On the stack first: most bootstraps fit in 4 KiB, so most programs never put its buffer on the heap. A longer
+        // one is read as before: into MSG_BYTES, the program's first heap block, gone before anything else is in that
+        // arena.
         let mut hs = [Handle(0); dross_abi::MSG_HANDLES];
         let mut first = [0u8; sys::FIRST_READ_BYTES];
         let b = match sys::channel_read(ch, &mut first, &mut hs, crate::FOREVER) {
@@ -127,6 +127,17 @@ impl Builder {
 pub fn spawn(image: Handle, name: &str, b: Builder, cpu: u64) -> sys::Result<Handle> {
     let ch = b.send()?;
     match sys::spawn(image, name, Some(ch), cpu) {
+        Ok(process) => Ok(process),
+        Err(error) => { let _ = sys::close(ch); Err(error) }
+    }
+}
+
+/// As `spawn`, lending the program the shared toolkit `toolkit` (sys::spawn_with_toolkit), which a program linked
+/// against it needs and one linked against none ignores.
+pub fn spawn_with_toolkit(image: Handle, name: &str, b: Builder, cpu: u64, toolkit: Option<Handle>) -> sys::Result<Handle> {
+    let Some(toolkit) = toolkit else { return spawn(image, name, b, cpu) };
+    let ch = b.send()?;
+    match sys::spawn_with_toolkit(image, name, Some(ch), cpu, None, Some(toolkit)) {
         Ok(process) => Ok(process),
         Err(error) => { let _ = sys::close(ch); Err(error) }
     }
