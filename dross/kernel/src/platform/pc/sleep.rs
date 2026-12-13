@@ -1,0 +1,175 @@
+//! Legacy S3: the existing private x86 request, one CPU, FACS32, PIC and PIT.
+//! The system-capability holder owns driver freeze, AML and the recovery RTC.
+//! Never infer a wake from WAK_STS, an expired alarm or SLP_EN returning.
+use super::{firmware::Acpi, multiboot::{Info, kind}};
+use crate::{cpu, mem, time};
+use core::{arch::{asm, global_asm}, ptr};
+use dross_abi::{Error, pm::x86 as abi};
+use spin::Mutex;
+
+// Outside the IVT/BDA/low BIOS scratch and below the EBDA. The whole first MiB
+// is withheld from the frame allocator; verify this exact page before using it.
+const WAKE: u64 = 0x70000;
+global_asm!(include_str!("wake.S"), wake = const WAKE, direct = const dross_abi::layout::DIRECT_MAP, options(att_syntax));
+unsafe extern "C" {
+    static pc_wake_start: u8;
+    static pc_wake_end: u8;
+    fn pc_s3_enter(control: u32, value: u32);
+}
+
+struct Machine {
+    facs: usize,
+    control: u16,
+    event: u16,
+    slp_typ: u16,
+    ids: [u32; 256],
+    consumed: u64,
+}
+static MACHINE: Mutex<Option<Machine>> = Mutex::new(None);
+pub fn vector() -> u64 { if MACHINE.lock().is_some() { WAKE } else { 0 } }
+pub fn overlaps_wake_page(start: u64, end: u64) -> bool {
+    start < WAKE + 4096 && end > WAKE && vector() != 0
+}
+
+// Mechanism 1, bus 0 only. The whole address/data pair belongs to pcid/acpid
+// in service time; IF is clear on this one CPU. Restore CF8 even on a refusal
+// so an interrupted user port pair observes exactly its original selector.
+fn inl(port: u16) -> u32 {
+    let word;
+    unsafe { asm!("in eax, dx", in("dx") port, out("eax") word, options(nomem, nostack, preserves_flags)); }
+    word
+}
+fn pci(bdf: usize, offset: u8) -> u32 {
+    unsafe {
+        let was = inl(0xcf8);
+        cpu::outl(0xcf8, 0x8000_0000 | (bdf as u32) << 8 | u32::from(offset));
+        let value = inl(0xcfc);
+        cpu::outl(0xcf8, was);
+        value
+    }
+}
+
+impl Machine {
+    fn detect(acpi: &Acpi, info: &Info) -> Option<Self> {
+        let features = cpu::Features::detect();
+        // Only the C1MSX R0248E0 tables or our vaio-vm's PIIX4 firmware.
+        let mut tables = acpi.tables();
+        let (_, ft) = tables.find(|(_, t)| t.header.signature == *b"FACP" && t.checksum_ok)?;
+        let f = acpi::fadt::Fadt::parse(ft).ok()?;
+        let (_, dsdt) = acpi.tables().find(|(p, t)| *p == f.dsdt && t.header.signature == *b"DSDT" && t.checksum_ok)?;
+        let facs = u32::from_le_bytes(ft.bytes.get(36..40)?.try_into().ok()?) as u64;
+        let sony = features.vendor == *b"GenuineTMx86" && !features.hypervisor && features.family == 5 && features.model == 4
+            && ft.bytes == include_bytes!("../../../../acpi/tests/vaio-c1msx/FACP")
+            && dsdt.bytes == include_bytes!("../../../../acpi/tests/vaio-c1msx/DSDT");
+        let piix = features.hypervisor && ft.bytes.get(10..16)? == b"BOCHS "
+            && pci(0, 0) == 0x1237_8086 && pci(0xb, 0) == 0x7113_8086;
+        if !(sony || piix) || !features.msr || !features.pse || !features.tsc
+            || f.pm1b_control != 0 || f.pm1_event_length != 4 || ft.bytes.get(89) != Some(&2)
+            || f.sci_irq != 9 || ft.bytes.get(60..64)? != [0; 4] {
+            return None;
+        }
+        let (event, control) = (u16::try_from(f.pm1a_event).ok()?, u16::try_from(f.pm1a_control).ok()?);
+        if event == 0 || event > 0xfffa || control == 0 || event & 1 != 0 || control & 1 != 0
+            || piix && ![(0x600, 0x604), (0xb000, 0xb004)].contains(&(event, control)) {
+            return None;
+        }
+        // On the Sony the verified constant package is (3,3); for the PIIX PM
+        // model the S3 encoding is 1. The AML service must have prepared it.
+        let slp_typ = if sony { 3 } else { 1 };
+        let (_, len, _) = *acpi.regions.iter().find(|&&(p, len, w)| p == facs && len == 64 && w)?;
+        if facs < 0x100000 || facs & 63 != 0 || !crate::paging::direct_mapped(facs, len)
+            || sony && facs + len > 0x07000000
+            || info.memory().any(|(p, n, k)| k == kind::AVAILABLE && facs < p.saturating_add(n) && p < facs + len) {
+            return None;
+        }
+        let mut free = false;
+        for (p, n, k) in info.memory() {
+            if p < WAKE + 4096 && p.saturating_add(n) > WAKE {
+                if k != kind::AVAILABLE || p > WAKE || p.saturating_add(n) < WAKE + 4096 { return None }
+                free = true;
+            }
+        }
+        info.reserved(&mut |p, n| {
+            if p < WAKE + 4096 && p.saturating_add(n) > WAKE { free = false }
+        });
+        let ebda = u64::from(unsafe { ptr::read_volatile(mem::virt(0x40e) as *const u16) }) << 4;
+        if !free || !(WAKE + 4096..=0xa0000).contains(&ebda) || template().len() > 4096 {
+            return None;
+        }
+        Some(Self { facs: mem::virt(facs) as usize, event, control, slp_typ,
+            ids: core::array::from_fn(|i| pci(i, 0)), consumed: 0 })
+    }
+
+    fn stopped(&self) -> Result<(), Error> {
+        for (bdf, &id) in self.ids.iter().enumerate() {
+            if pci(bdf, 0) != id { return Err(Error::NotFound) }
+            if id as u16 == 0xffff { continue }
+            let header = (pci(bdf, 0xc) >> 16) as u8 & 0x7f;
+            if pci(bdf, 4) & 4 != 0 { return Err(Error::Busy) }
+            if !(header == 0 || header == 2 && pci(bdf, 0x18) & 0x00ff_ff00 == 0) {
+                return Err(Error::NotSupported);
+            }
+        }
+        Ok(())
+    }
+
+    fn preflight(&self, r: &abi::Request) -> Result<(), Error> {
+        r.validate(time::now_ns())?;
+        // Mutable firmware fields, not the boot-time contents. PC uses only
+        // the 32-bit real-mode vector, never a long-mode wake request.
+        let d = |off: usize| unsafe { ptr::read_volatile((self.facs + off) as *const u32) };
+        if d(0) != u32::from_le_bytes(*b"FACS") || d(4) != 64 || d(12) != WAKE as u32
+            || d(24) != 0 || d(28) != 0 || d(32) as u8 >= 1 && d(36) & 1 != 0
+            || r.pm1b_sleep_value != 0 { return Err(Error::InvalidArgs) }
+        let live = unsafe { cpu::inw(self.control) };
+        abi::validate_control(live, r.pm1a_sleep_value)?;
+        if live >> 10 & 7 != self.slp_typ { return Err(Error::InvalidArgs) }
+        if unsafe { cpu::inw(self.event + 2) & (1 << 10) == 0 || cpu::inw(self.event) & (1 << 10 | 1 << 15) != 0 } {
+            return Err(Error::Busy);
+        }
+        // The shared RTC owner has paused its access and kept boot's NMI policy.
+        unsafe { cpu::outb(0x70, 0xb) };
+        if unsafe { cpu::inb(0x71) } & 0xf0 != 0x20 { return Err(Error::Busy) }
+        self.stopped()?;
+        r.validate(time::now_ns())
+    }
+}
+
+pub fn configure(tables: &Acpi, info: &Info) {
+    *MACHINE.lock() = Machine::detect(tables, info);
+    crate::println!("pm: private i586 S3 FACS wake vector {:#x}", vector());
+}
+fn template() -> &'static [u8] {
+    let start = &raw const pc_wake_start;
+    let len = (&raw const pc_wake_end as usize) - start as usize;
+    unsafe { core::slice::from_raw_parts(start, len) }
+}
+pub fn system_suspend_wire(payload: &[u8]) -> Result<u64, Error> {
+    let r = abi::Request::decode(payload)?;
+    r.validate_shape()?;
+    let flags: u32;
+    unsafe { asm!("pushfd", "pop {}", out(reg) flags, options(preserves_flags)) };
+    if flags & 0x200 != 0 { return Err(Error::InvalidArgs) }
+    let mut guard = MACHINE.try_lock().ok_or(Error::Busy)?;
+    let m = guard.as_mut().ok_or(Error::NotFound)?;
+    if r.earliest_fire_ns <= m.consumed { return Err(Error::Busy) }
+    if let Err(e) = m.preflight(&r) {
+        return if r.flags & abi::REPORT_PRE_ENTRY_REFUSAL != 0 { Ok(abi::PRE_ENTRY_REFUSED) } else { Err(e) };
+    }
+    if r.operation == abi::PREFLIGHT { return Ok(abi::KERNEL_READY) }
+    m.consumed = r.earliest_fire_ns;
+    // No further fallible operation or scheduling point before SLP_EN. The
+    // WBINVD in the assembly orders the trampoline, CPU state and shared FACS.
+    unsafe {
+        ptr::copy_nonoverlapping(template().as_ptr(), mem::virt(WAKE) as *mut u8, template().len());
+        pc_s3_enter(u32::from(m.control), r.pm1a_sleep_value as u32);
+    }
+    // FACS wake is the *only* way pc_s3_enter returns. Keep IF clear until
+    // every kernel owner has its state back; never report a partial restore.
+    if m.stopped().is_err() || !super::cpufreq::resume_window() || !crate::irq::resume() {
+        cpu::halt_forever()
+    }
+    crate::pit::resume();
+    time::set_clock();
+    Ok(abi::KERNEL_READY | abi::RESUMED)
+}
