@@ -214,3 +214,10 @@ env = { DROSS_LINUX_ARCH = "riscv64", CC_riscv64gc_unknown_none_elf = "/usr/bin/
 install = "none"
 run = "vm"
 vm = { host = "voyage.tdf.sh", kind = "five-vm" }  # no network card: stop types `reboot` into its terminal
+
+[targets.hoki]
+description = "Fossil Gen 6 smartwatch (hoki, SDM429W): Dross GICv2 kernel + Oscar watch face, honeycomb app launcher and PM660/Raydium hardware demos"
+builder = "pinkerton"
+image = "hoki"
+install = "none"
+run = "hoki-fastboot"

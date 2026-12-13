@@ -981,6 +981,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
+name = "hoki-hw"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "icu_calendar"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2639,6 +2646,16 @@ dependencies = [
  "oscar-ui-gallery",
  "phone-vibrad",
  "qcom-buttons",
+]
+
+[[package]]
+name = "oscar-watch"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "hoki-hw",
+ "noto-sans-mono-bitmap",
+ "png",
 ]
 
 [[package]]

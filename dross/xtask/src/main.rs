@@ -30,6 +30,7 @@ const USAGE: &str = "usage: cargo xtask build|install|run|stop|status TARGET   (
            (MESA names another)
   phone    OnePlus 6 or 6T touch shell, DIR/image/dross-BOARD.img: phone/shell_image.py with ARGS (--stock DTB
            --mainline DTB --board-dir DIR; --probe MS for a test image, --bluetooth IMAGE)
+  hoki     Fossil Gen 6 (SDM429W) Oscar watch image, DIR/dross-hoki.img: watch/build_hoki.py (--qemu for QEMU virt)
   x86-vm   x86 QEMU desktop (q35, Intel IOMMU, e1000, NVMe, xHCI, HDA): DIR/DROSS.EFI, DIR/esp.img and DIR/data.img, from
            desktop/tools/build-x86-vm.py; run it with desktop/tools/run-x86-vm.py DIR on an x86_64 host with KVM
   hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle, always the whole machine and the whole catalog: the
@@ -278,6 +279,7 @@ fn run(args: &[String]) -> Result<()> {
         "x86-vm" => x86_vm(&mut b)?,
         "hallow" => hallow(&mut b)?,
         "phone" => phone(&mut b)?,
+        "hoki" => hoki(&mut b)?,
         other => return Err(format!("unknown platform {other}\n\n{USAGE}")),
     };
     // Every image's init.conf (as a file, in a bundle or in the ESP) must fit init's fixed capacities: a channel's
@@ -613,4 +615,24 @@ fn native_gpu(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     b.run("python3", &args, &[])?;
     Ok((json!("native-gpud-hardware"),vec![b.o.out.join("DROSS.EFI")]))
+}
+
+fn hoki(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
+    let mut args = vec![
+        "watch/build_hoki.py".to_string(),
+        "--out".into(),
+        b.o.out.display().to_string(),
+        "--source-sha".into(),
+        b.o.source.clone(),
+    ];
+    args.extend(b.o.rest.clone());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    b.run("python3", &args, &[])?;
+    Ok((
+        json!("hoki-watch"),
+        ["kernel.Image", "hoki.dtb", "watch.bundle", "dross-hoki.img", "init.conf"]
+            .iter()
+            .map(|n| b.o.out.join(n))
+            .collect(),
+    ))
 }

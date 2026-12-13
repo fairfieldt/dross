@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Fixed-size binary IPC wire formats for `hoki-pmicd` and `hoki-inputd`.
+
+pub const PMIC_MAGIC: u32 = 0x4850_4D31; // "HPM1"
+pub const INPUT_MAGIC: u32 = 0x4849_4E31; // "HIN1"
+
+pub const PMIC_REQ_BYTES: usize = 12;
+pub const PMIC_REPLY_BYTES: usize = 40;
+pub const INPUT_EVENT_BYTES: usize = 20;
+
+/// Named haptic feedback patterns played on the PM660 ERM motor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HapticPattern {
+    Click = 0,
+    DoubleTap = 1,
+    Heartbeat = 2,
+    Buzz = 3,
+    Tick = 4,
+}
+
+impl HapticPattern {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Click),
+            1 => Some(Self::DoubleTap),
+            2 => Some(Self::Heartbeat),
+            3 => Some(Self::Buzz),
+            4 => Some(Self::Tick),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Click => "Click",
+            Self::DoubleTap => "Double",
+            Self::Heartbeat => "Pulse",
+            Self::Buzz => "Buzz",
+            Self::Tick => "Tick",
+        }
+    }
+}
+
+/// Request from watch UI or input daemon to `hoki-pmicd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PmicRequest {
+    GetTelemetry,
+    PlayHaptic { pattern: HapticPattern, strength_pct: u8 },
+    StopHaptic,
+    Reboot { bootloader: bool },
+}
+
+impl PmicRequest {
+    pub fn encode(self) -> [u8; PMIC_REQ_BYTES] {
+        let mut out = [0u8; PMIC_REQ_BYTES];
+        out[0..4].copy_from_slice(&PMIC_MAGIC.to_le_bytes());
+        match self {
+            Self::GetTelemetry => {
+                out[4] = 1;
+            }
+            Self::PlayHaptic { pattern, strength_pct } => {
+                out[4] = 2;
+                out[5] = pattern as u8;
+                out[6] = strength_pct.min(100);
+            }
+            Self::StopHaptic => {
+                out[4] = 3;
+            }
+            Self::Reboot { bootloader } => {
+                out[4] = 4;
+                out[5] = u8::from(bootloader);
+            }
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < PMIC_REQ_BYTES {
+            return None;
+        }
+        if u32::from_le_bytes(bytes[0..4].try_into().ok()?) != PMIC_MAGIC {
+            return None;
+        }
+        match bytes[4] {
+            1 => Some(Self::GetTelemetry),
+            2 => Some(Self::PlayHaptic {
+                pattern: HapticPattern::from_u8(bytes[5])?,
+                strength_pct: bytes[6].min(100),
+            }),
+            3 => Some(Self::StopHaptic),
+            4 => Some(Self::Reboot { bootloader: bytes[5] != 0 }),
+            _ => None,
+        }
+    }
+}
+
+/// Snapshot of PM660 RTC, Fuel Gauge Gen3, PON keys, and haptics status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PmicTelemetry {
+    /// Hardware RTC epoch seconds (0 if unavailable).
+    pub rtc_epoch_secs: u64,
+    /// Battery state of charge (0..=100).
+    pub soc_pct: u8,
+    /// True if real PM660 SPMI hardware responded; false in simulated/QEMU mode.
+    pub hw_present: bool,
+    /// True if USB/charger is supplying power or battery current indicates charging.
+    pub charging: bool,
+    /// Live PM660 PON key bits: bit 0 = KPDPWR (crown press), bit 1 = RESIN.
+    pub pon_keys: u8,
+    /// Battery voltage in millivolts (e.g. 4120).
+    pub vbatt_mv: u16,
+    /// Signed battery current in milliamps (negative = charging on PM660, positive = discharging).
+    pub ibatt_ma: i16,
+    /// Battery temperature in tenths of a degree Celsius (e.g. 285 = 28.5 C).
+    pub temp_deci_c: i16,
+    /// Total haptic pulses played since daemon start.
+    pub haptics_count: u32,
+    /// Status code of last operation (0 = ok, nonzero = error).
+    pub last_status: u8,
+}
+
+impl PmicTelemetry {
+    pub fn encode(self) -> [u8; PMIC_REPLY_BYTES] {
+        let mut out = [0u8; PMIC_REPLY_BYTES];
+        out[0..4].copy_from_slice(&PMIC_MAGIC.to_le_bytes());
+        out[4..12].copy_from_slice(&self.rtc_epoch_secs.to_le_bytes());
+        out[12] = self.soc_pct.min(100);
+        out[13] = u8::from(self.hw_present) | (u8::from(self.charging) << 1);
+        out[14] = self.pon_keys;
+        out[15] = self.last_status;
+        out[16..18].copy_from_slice(&self.vbatt_mv.to_le_bytes());
+        out[18..20].copy_from_slice(&self.ibatt_ma.to_le_bytes());
+        out[20..22].copy_from_slice(&self.temp_deci_c.to_le_bytes());
+        out[24..28].copy_from_slice(&self.haptics_count.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < PMIC_REPLY_BYTES {
+            return None;
+        }
+        if u32::from_le_bytes(bytes[0..4].try_into().ok()?) != PMIC_MAGIC {
+            return None;
+        }
+        let flags = bytes[13];
+        Some(Self {
+            rtc_epoch_secs: u64::from_le_bytes(bytes[4..12].try_into().ok()?),
+            soc_pct: bytes[12].min(100),
+            hw_present: (flags & 1) != 0,
+            charging: (flags & 2) != 0,
+            pon_keys: bytes[14],
+            last_status: bytes[15],
+            vbatt_mv: u16::from_le_bytes(bytes[16..18].try_into().ok()?),
+            ibatt_ma: i16::from_le_bytes(bytes[18..20].try_into().ok()?),
+            temp_deci_c: i16::from_le_bytes(bytes[20..22].try_into().ok()?),
+            haptics_count: u32::from_le_bytes(bytes[24..28].try_into().ok()?),
+        })
+    }
+}
+
+/// Physical buttons on the Fossil Gen 6 case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ButtonId {
+    /// Upper pusher (TLMM GPIO 35).
+    Top = 0,
+    /// Middle rotating crown push button (PM660 PON KPDPWR).
+    Crown = 1,
+    /// Lower pusher (TLMM GPIO 126).
+    Bottom = 2,
+    /// Auxiliary function button (TLMM GPIO 74).
+    Fn1 = 3,
+}
+
+impl ButtonId {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Top),
+            1 => Some(Self::Crown),
+            2 => Some(Self::Bottom),
+            3 => Some(Self::Fn1),
+            _ => None,
+        }
+    }
+}
+
+/// Unified watch input event emitted by `hoki-inputd` to `oscar-watch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputEvent {
+    Button { id: ButtonId, pressed: bool },
+    TouchDown { slot: u8, x: u16, y: u16, pressure: u16 },
+    TouchMove { slot: u8, x: u16, y: u16, pressure: u16 },
+    TouchUp { slot: u8 },
+    Palm,
+    /// Periodic status advertisement from `hoki-inputd` (touch controller found, bus index).
+    Status { gpio_hw: bool, touch_hw: bool, touch_bus: u8 },
+}
+
+impl InputEvent {
+    pub fn encode(self) -> [u8; INPUT_EVENT_BYTES] {
+        let mut out = [0u8; INPUT_EVENT_BYTES];
+        out[0..4].copy_from_slice(&INPUT_MAGIC.to_le_bytes());
+        match self {
+            Self::Button { id, pressed } => {
+                out[4] = 1;
+                out[5] = id as u8;
+                out[6] = u8::from(pressed);
+            }
+            Self::TouchDown { slot, x, y, pressure } => {
+                out[4] = 2;
+                out[5] = slot;
+                out[6..8].copy_from_slice(&x.to_le_bytes());
+                out[8..10].copy_from_slice(&y.to_le_bytes());
+                out[10..12].copy_from_slice(&pressure.to_le_bytes());
+            }
+            Self::TouchMove { slot, x, y, pressure } => {
+                out[4] = 3;
+                out[5] = slot;
+                out[6..8].copy_from_slice(&x.to_le_bytes());
+                out[8..10].copy_from_slice(&y.to_le_bytes());
+                out[10..12].copy_from_slice(&pressure.to_le_bytes());
+            }
+            Self::TouchUp { slot } => {
+                out[4] = 4;
+                out[5] = slot;
+            }
+            Self::Palm => {
+                out[4] = 5;
+            }
+            Self::Status { gpio_hw, touch_hw, touch_bus } => {
+                out[4] = 6;
+                out[5] = u8::from(gpio_hw) | (u8::from(touch_hw) << 1);
+                out[6] = touch_bus;
+            }
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < INPUT_EVENT_BYTES {
+            return None;
+        }
+        if u32::from_le_bytes(bytes[0..4].try_into().ok()?) != INPUT_MAGIC {
+            return None;
+        }
+        match bytes[4] {
+            1 => Some(Self::Button {
+                id: ButtonId::from_u8(bytes[5])?,
+                pressed: bytes[6] != 0,
+            }),
+            2 => Some(Self::TouchDown {
+                slot: bytes[5],
+                x: u16::from_le_bytes(bytes[6..8].try_into().ok()?),
+                y: u16::from_le_bytes(bytes[8..10].try_into().ok()?),
+                pressure: u16::from_le_bytes(bytes[10..12].try_into().ok()?),
+            }),
+            3 => Some(Self::TouchMove {
+                slot: bytes[5],
+                x: u16::from_le_bytes(bytes[6..8].try_into().ok()?),
+                y: u16::from_le_bytes(bytes[8..10].try_into().ok()?),
+                pressure: u16::from_le_bytes(bytes[10..12].try_into().ok()?),
+            }),
+            4 => Some(Self::TouchUp { slot: bytes[5] }),
+            5 => Some(Self::Palm),
+            6 => Some(Self::Status {
+                gpio_hw: (bytes[5] & 1) != 0,
+                touch_hw: (bytes[5] & 2) != 0,
+                touch_bus: bytes[6],
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pmic_request_roundtrip() {
+        for req in [
+            PmicRequest::GetTelemetry,
+            PmicRequest::PlayHaptic { pattern: HapticPattern::Heartbeat, strength_pct: 85 },
+            PmicRequest::StopHaptic,
+            PmicRequest::Reboot { bootloader: true },
+            PmicRequest::Reboot { bootloader: false },
+        ] {
+            let enc = req.encode();
+            assert_eq!(PmicRequest::decode(&enc), Some(req));
+        }
+        assert_eq!(PmicRequest::decode(&[0; 4]), None);
+    }
+
+    #[test]
+    fn pmic_telemetry_roundtrip() {
+        let t = PmicTelemetry {
+            rtc_epoch_secs: 1_765_550_400,
+            soc_pct: 84,
+            hw_present: true,
+            charging: true,
+            pon_keys: 0x01,
+            vbatt_mv: 4185,
+            ibatt_ma: -240,
+            temp_deci_c: 312,
+            haptics_count: 17,
+            last_status: 0,
+        };
+        assert_eq!(PmicTelemetry::decode(&t.encode()), Some(t));
+    }
+
+    #[test]
+    fn input_event_roundtrip() {
+        for ev in [
+            InputEvent::Button { id: ButtonId::Crown, pressed: true },
+            InputEvent::Button { id: ButtonId::Bottom, pressed: false },
+            InputEvent::TouchDown { slot: 0, x: 208, y: 120, pressure: 42 },
+            InputEvent::TouchMove { slot: 1, x: 300, y: 250, pressure: 15 },
+            InputEvent::TouchUp { slot: 0 },
+            InputEvent::Palm,
+            InputEvent::Status { gpio_hw: true, touch_hw: true, touch_bus: 2 },
+        ] {
+            assert_eq!(InputEvent::decode(&ev.encode()), Some(ev));
+        }
+    }
+}

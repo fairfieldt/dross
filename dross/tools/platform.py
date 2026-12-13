@@ -364,7 +364,8 @@ def last_build(name):
 
 # How each run method's session reports: its directory's READY and result files, relative to the session directory.
 SESSION_FILES = {'five-desktop': ('run/READY.json', 'run/result.json'), 'hallow-ram': ('READY.json', 'result.json'),
-                 'indite-installed': ('run/READY.json', 'run/result.json'), 'deck-sd': ('READY.json', 'result.json')}
+                 'indite-installed': ('run/READY.json', 'run/result.json'), 'deck-sd': ('READY.json', 'result.json'),
+                 'hoki-fastboot': ('ready.json', 'result.json')}
 HALLOW = DROSS/'aarch64/apple'
 STABILITY = DROSS/'stability'
 
@@ -697,6 +698,9 @@ def run_target(name, seconds):
         hallow_tools(chainloading=True)
         run([python, HALLOW/'platform_session.py', 'start', '--build', directory, '--source', built['source'],
              '--seconds', seconds, '--out', out], cwd=HALLOW)
+    elif t['run'] == 'hoki-fastboot':
+        run([sys.executable, DROSS/'watch/run_hoki.py', 'start', '--image', Path(directory)/'dross-hoki.img',
+             '--out', out], cwd=DROSS)
     pid = None
     if t['run'] in ('indite-installed', 'deck-sd'):
         pid = start_installed(name, t, built, seconds, out)
@@ -765,6 +769,8 @@ def stop(name):
         run([sys.executable, DROSS/'stability/five_desktop.py', 'stop', '--out', out], cwd=DROSS/'stability')
     elif method == 'hallow-ram':
         run([sys.executable, HALLOW/'platform_session.py', 'stop', '--out', out], cwd=HALLOW)
+    elif method == 'hoki-fastboot':
+        run([sys.executable, DROSS/'watch/run_hoki.py', 'stop', '--out', out], cwd=DROSS)
     else:
         # indite: run_prepared.py and mac_run.py watch OUT/STOP (the run's parent); the Deck's hold watches OUT/STOP.
         out.mkdir(parents=True, exist_ok=True)

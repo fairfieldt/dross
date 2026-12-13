@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Fossil Gen 6 (Qualcomm SDM429W / hoki) hardware driver library.
+//!
+//! Pure register-trait implementations of the SDM429W SPMI PMIC Arbiter v2/v3,
+//! PM660 RTC / Fuel Gauge Gen3 / PON / ERM Haptics, BLSP QUPv2 PIO I2C master,
+//! Raydium WT030 PDA2 touchscreen decoder, TLMM button debouncer, and watch IPC
+//! wire codecs. All logic builds `#![no_std]` for `aarch64-unknown-none` and
+//! is unit-tested on the host with `cargo test -p hoki-hw`.
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
+
+pub mod buttons;
+pub mod pm660;
+pub mod protocol;
+pub mod qup_i2c;
+pub mod raydium;
+pub mod spmi_v2;

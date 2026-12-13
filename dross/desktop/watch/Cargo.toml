@@ -1,0 +1,31 @@
+[package]
+name = "oscar-watch"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Oscar smartwatch shell: watch face, watchOS-style honeycomb launcher, and Fossil Gen 6 hardware demo apps"
+
+[dependencies]
+hoki-hw = { path = "../../user/hoki-hw" }
+noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "bold", "size_16", "size_24", "size_32", "unicode-basic-latin"] }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+png = { version = "0.17", optional = true }
+
+[features]
+default = []
+native = ["dep:dross-rt", "dross-rt/runtime"]
+host = ["dep:png"]
+
+[[bin]]
+name = "oscar-watch"
+path = "src/bin/oscar_watch.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "oscar-watch-preview"
+path = "src/bin/preview.rs"
+required-features = ["host"]
+test = false
+bench = false

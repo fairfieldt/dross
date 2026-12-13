@@ -1,0 +1,26 @@
+[package]
+name = "hoki-hw"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Fossil Gen 6 (SDM429W / hoki) userspace PMIC, haptics, fuel gauge, buttons, and touchscreen drivers"
+
+[dependencies]
+dross-rt = { path = "../rt", default-features = false }
+
+[features]
+native = ["dross-rt/runtime"]
+
+[[bin]]
+name = "hoki-pmicd"
+path = "src/bin/hoki_pmicd.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "hoki-inputd"
+path = "src/bin/hoki_inputd.rs"
+required-features = ["native"]
+test = false
+bench = false
