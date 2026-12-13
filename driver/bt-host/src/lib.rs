@@ -25,6 +25,7 @@ pub mod crypto;
 pub mod discovery;
 pub mod hci;
 pub mod hid;
+pub mod hidp;
 pub mod host;
 pub mod l2cap;
 pub mod rfcomm;
