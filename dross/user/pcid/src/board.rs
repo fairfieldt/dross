@@ -167,6 +167,16 @@ impl Pcid {
             Ok(()) => Status::Done,
             Err(Fault(bdf, why)) => {
                 println!("pcid: S3 {op:?}: {}: {why}", pci::bdf_string(bdf));
+                // On CHECK the bus is still live. Report the other functions too:
+                // a host bridge can hide a second, unrelated endpoint refusal.
+                if op == Op::Check {
+                    for f in &inventory {
+                        let command = self.bus.read32(f.bdf, 4) as u16;
+                        let route = self.bus.read32(f.bdf, 0x3c) as u16;
+                        println!("pcid: S3 inventory {} id={:08x} command={command:04x} irq={route:04x} owned={} participant={}",
+                            pci::bdf_string(f.bdf), f.id, f.opened, f.participant);
+                    }
+                }
                 if matches!(op, Op::Check | Op::Park) { Status::Refused } else { Status::Uncertain }
             }
         }
