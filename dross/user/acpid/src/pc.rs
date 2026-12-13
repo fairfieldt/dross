@@ -631,6 +631,17 @@ pub fn run(b: &Bootstrap, pci: &Pci, machine: &str) -> i32 {
     println!("acpid: firmware ready (run {run}): {reads} PCI configuration reads and {writes} writes so far, all through pcid");
     crate::ready(b, 0, true, true);
 
+    // A missing vector, RTC or Sony mailbox disables only S3, not ordinary
+    // firmware service (including EC, battery and power button).
+    let mut control = if (!sony || host.sony_mailbox()) && runtime.sleep_types(3).is_ok() {
+        crate::control::Control::new(b, host, &runtime).ok().flatten()
+    } else { None };
+    if let Some(ch) = b.handle("control") {
+        if control.is_some() {
+            if sys::channel_bind(ch, wake, 1 << 14).is_err() { control = None; }
+        }
+        println!("acpid: S3 preparation {}", if control.is_some() { "available" } else { "unavailable" });
+    }
     let events = b.handle("events");
     let mut battery_channel = b.handle("battery");
     let mut brightness = b.handle("brightness").filter(|_| sony && started.ec);
@@ -645,6 +656,13 @@ pub fn run(b: &Bootstrap, pci: &Pci, machine: &str) -> i32 {
     let mut unannounced = 0u64;
     loop {
         let bits = sys::notify_wait(wake, look).unwrap_or(0);
+        if let Some(control) = &mut control { control.step(&mut runtime); }
+        let firmware_running = control.as_ref().is_none_or(|c| c.running());
+        // PC sleep owner dispatch (including latched shared-line notifications).
+        if !firmware_running {
+            look = sys::after_ms(10);
+            continue;
+        }
         if service.stop_requested() {
             stop(runtime, host, started, run);
             return 0;

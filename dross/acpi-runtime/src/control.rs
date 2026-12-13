@@ -8,6 +8,8 @@ pub enum Op {
     ArmRecovery = 2,
     WakeComplete = 3,
     Abort = 4,
+    /// Read-only admission before any device is parked.
+    Check = 5,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -24,6 +26,7 @@ impl Request {
             2 => Op::ArmRecovery,
             3 => Op::WakeComplete,
             4 => Op::Abort,
+            5 => Op::Check,
             _ => return Err(INVALID_ARGUMENT),
         };
         let seq = u64::from_le_bytes(packet[8..16].try_into().unwrap());
@@ -257,7 +260,7 @@ impl Machine {
                     self.values = ArmValues::default();
                 })
             }
-            (State::Running, Op::Abort) => Ok(()),
+            (State::Running, Op::Abort | Op::Check) => Ok(()),
             _ => {
                 let reply = self.reply(request, INVALID_ARGUMENT);
                 self.latest = Some(reply);

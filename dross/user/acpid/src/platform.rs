@@ -256,6 +256,16 @@ impl Platform {
                         writable,
                     });
                 }
+            } else if name == "sony-s3-mailbox" && b.value("machine") == Some("sony-c1msx") {
+                // _WAK calls PHS(0xc4). SMI0 shares a page with FACS, but
+                // neither the FACS grant nor this grant exposes the intervening bytes to AML.
+                let runs = sys::map_physical_runs(*handle, 0x06efc000, 4096, 3);
+                let _ = sys::close(*handle);
+                if let Ok(runs) = runs {
+                    if let [(0x06efc000, 4096, at)] = runs.as_slice() {
+                        regions.push(Region { base: 0x06efcb38, len: 0x415, at: *at + 0xb38, writable: true });
+                    }
+                }
             } else if name.starts_with("region-ro/") {
                 let grant = scoped_ro::Grant::parse(name).expect("ACPI exact read-only grant");
                 let memory = sys::mem_physical(*handle, grant.page, grant.size)
@@ -467,6 +477,9 @@ impl Platform {
     pub fn begin_operation(&self) {
         self.startup_deadline
             .store(sys::after_ms(5_000), Ordering::Release);
+    }
+    pub fn sony_mailbox(&self) -> bool {
+        self.regions.iter().any(|r| r.writable && r.base == 0x06efcb38 && r.len == 0x415)
     }
     pub fn has_rtc_ports(&self) -> bool {
         self.io_allowed(0x70, 1) && self.io_allowed(0x71, 1)
