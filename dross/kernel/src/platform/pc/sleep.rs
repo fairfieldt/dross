@@ -14,6 +14,7 @@ global_asm!(include_str!("wake.S"), wake = const WAKE, direct = const dross_abi:
 unsafe extern "C" {
     static pc_wake_start: u8;
     static pc_wake_end: u8;
+    static pc_s3_ticks: u64;
     fn pc_s3_enter(control: u32, value: u32);
 }
 
@@ -31,7 +32,7 @@ pub fn overlaps_wake_page(start: u64, end: u64) -> bool {
     start < WAKE + 4096 && end > WAKE && vector() != 0
 }
 
-// Mechanism 1, bus 0 only. The whole address/data pair belongs to pcid/acpid
+// Configuration mechanism 1. The whole address/data pair belongs to pcid/acpid
 // in service time; IF is clear on this one CPU. Restore CF8 even on a refusal
 // so an interrupted user port pair observes exactly its original selector.
 fn inl(port: u16) -> u32 {
@@ -105,9 +106,25 @@ impl Machine {
             if pci(bdf, 0) != id { return Err(Error::NotFound) }
             if id as u16 == 0xffff { continue }
             let header = (pci(bdf, 0xc) >> 16) as u8 & 0x7f;
-            if pci(bdf, 4) & 4 != 0 { return Err(Error::Busy) }
-            if !(header == 0 || header == 2 && pci(bdf, 0x18) & 0x00ff_ff00 == 0) {
+            if pci(bdf, 4) & 4 != 0 {
+                crate::log_ring::queued_kernel_line(format_args!("pm: bus master still enabled at 00:{:02x}.{}", bdf >> 3, bdf & 7));
+                return Err(Error::Busy);
+            }
+            if header == 0 { continue }
+            // The VAIO has one unused Ricoh socket. BIOS may have assigned it
+            // a forwarding range even when nothing is plugged in. Match pcid's
+            // bounded policy; do not exempt the bridge's own Command.BME.
+            if header != 2 || id != 0x0475_1180 { return Err(Error::NotSupported) }
+            let buses = pci(bdf, 0x18);
+            let (first, last) = ((buses >> 8) as u8, (buses >> 16) as u8);
+            if (first, last) == (0, 0) { continue }
+            if buses as u8 != 0 || first == 0 || last < first || last - first >= 8 {
                 return Err(Error::NotSupported);
+            }
+            for bus in first..=last {
+                for function in 0..256 {
+                    if pci((usize::from(bus) << 8) | function, 0) as u16 != 0xffff { return Err(Error::Busy) }
+                }
             }
         }
         Ok(())
@@ -157,6 +174,12 @@ pub fn system_suspend_wire(payload: &[u8]) -> Result<u64, Error> {
         return if r.flags & abi::REPORT_PRE_ENTRY_REFUSAL != 0 { Ok(abi::PRE_ENTRY_REFUSED) } else { Err(e) };
     }
     if r.operation == abi::PREFLIGHT { return Ok(abi::KERNEL_READY) }
+    // Preserve even an interrupted pcid selector/data pair over firmware.
+    let cf8 = inl(0xcf8);
+    let rtc = time::rtc_before_sleep();
+    if let Err(e) = r.validate(time::now_ns()) {
+        return if r.flags & abi::REPORT_PRE_ENTRY_REFUSAL != 0 { Ok(abi::PRE_ENTRY_REFUSED) } else { Err(e) };
+    }
     m.consumed = r.earliest_fire_ns;
     // No further fallible operation or scheduling point before SLP_EN. The
     // WBINVD in the assembly orders the trampoline, CPU state and shared FACS.
@@ -166,10 +189,19 @@ pub fn system_suspend_wire(payload: &[u8]) -> Result<u64, Error> {
     }
     // FACS wake is the *only* way pc_s3_enter returns. Keep IF clear until
     // every kernel owner has its state back; never report a partial restore.
+    unsafe { cpu::outl(0xcf8, cf8) };
+    // The currently retained stack, GDT/IDT/TR, TLS, CR0/3/4 and x87 have
+    // already been restored. Use the recoverable MSR accessor (some early
+    // x86 CPUs truncate WRMSR(TSC)); never admit a backward or bogus clock.
+    let ticks = unsafe { pc_s3_ticks };
+    if !unsafe { cpu::try_wrmsr(0x10, ticks) }
+        || cpu::rdtsc().checked_sub(ticks).is_none_or(|t| t > time::tick_hz()) {
+        cpu::halt_forever()
+    }
     if m.stopped().is_err() || !super::cpufreq::resume_window() || !crate::irq::resume() {
         cpu::halt_forever()
     }
     crate::pit::resume();
-    time::set_clock();
+    time::resume_clock(rtc); // CMOS reads also reinstate the unmasked NMI policy.
     Ok(abi::KERNEL_READY | abi::RESUMED)
 }

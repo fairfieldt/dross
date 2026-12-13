@@ -27,6 +27,7 @@ pc_s3_enter:
     movl %edx, pc_s3_ticks+4
     movw 24(%esp), %dx
     movw 28(%esp), %ax
+    movl $0x33504344, pc_s3_armed
     wbinvd
     outw %ax, %dx
     // Only a transfer through the FACS can return. Never unwind isolation
@@ -43,6 +44,10 @@ pc_s3_enter:
 .global pc_wake_start
 pc_wake_start:
     cli
+    // The CMOS owner uses boot's NMI-unmasked policy. Block NMIs across the
+    // interval without a usable IDT/stack; selecting B never consumes RTC C.
+    movb $0x8b, %al
+    outb %al, $0x70
     cld
     ljmp $({wake} >> 4), $(2f-pc_wake_start)
 2:  movw %cs, %ax
@@ -67,6 +72,11 @@ pc_wake32:
     movw %ax, %ds
     movw %ax, %es
     movw %ax, %ss
+    // Before installing a CR3, require an unconsumed checkpoint. No stale
+    // FACS invocation can reuse the retained privilege stack a second time.
+    cmpl $0x33504344, pc_s3_armed-{direct}
+    jne 5f
+    movl $0, pc_s3_armed-{direct}
     movl pc_s3_cr4-{direct}, %eax
     movl %eax, %cr4
     movl $(pc_transition_root-{direct}), %eax
@@ -81,6 +91,8 @@ pc_wake32:
 3:  movl %ebx, %cr3     // EBX loaded before paging is enabled
     movl $pc_wake_high, %eax
     jmp *%eax
+5:  hlt
+    jmp 5b
 .global pc_wake_end
 pc_wake_end:
 
@@ -104,10 +116,6 @@ pc_wake_high:
     movw $0x28, %ax
     ltr %ax
     frstor pc_s3_fp
-    movl $0x10, %ecx
-    movl pc_s3_ticks, %eax
-    movl pc_s3_ticks+4, %edx
-    wrmsr
     popl %ebx
     popl %esi
     popl %edi
@@ -122,6 +130,9 @@ pc_s3_sp:    .space 4
 pc_s3_cr0:   .space 4
 pc_s3_cr3:   .space 4
 pc_s3_cr4:   .space 4
+pc_s3_armed: .space 4
+.balign 8
+.global pc_s3_ticks
 pc_s3_ticks: .space 8
 pc_s3_gdtr:  .space 6
 pc_s3_idtr:  .space 6

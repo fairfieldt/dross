@@ -119,7 +119,7 @@ fn rtc_seconds() -> Option<u64> {
     let (s, m, day, month, year) = (number(s), number(m), number(day), number(month), 2000 + number(year));
     let pm = status & 2 == 0 && h & 0x80 != 0;
     let h = (number(h & 0x7f) % if status & 2 == 0 { 12 } else { 24 }) + if pm { 12 } else { 0 };
-    if s > 59 || m > 59 || h > 23 || !(1..=31).contains(&day) || !(1..=12).contains(&month) || year < 2020 {
+    if s > 59 || m > 59 || h > 23 || !(1..=31).contains(&day) || !(1..=12).contains(&month) {
         return None;
     }
     // Days from civil dates (Howard Hinnant's algorithm).
@@ -134,8 +134,23 @@ fn rtc_seconds() -> Option<u64> {
 /// Sets when the machine booted from the battery clock, if that reads as a date. Returns it: zero says nothing
 /// here knows the date (a flat CR2032 in a twenty-year-old laptop), and a program that needs it asks the network.
 pub fn set_clock() -> u64 {
-    if let Some(now) = rtc_seconds() {
+    if let Some(now) = rtc_seconds().filter(|&date| date >= 1_577_836_800) {
         set_boot_epoch(now.saturating_sub(now_ns() / 1_000_000_000));
     }
     boot_epoch()
+}
+
+/// The VAIO can have a valid ticking RTC set to a date before 2020. Boot
+/// deliberately uses its fallback epoch then. Preserve that epoch and account
+/// for sleep using the *difference* of the two RTC samples, not its date.
+pub fn rtc_before_sleep() -> Option<u64> {
+    rtc_seconds()
+}
+pub fn resume_clock(before: Option<u64>) {
+    let Some(after) = rtc_seconds() else { return };
+    if let Some(slept) = before.and_then(|t| after.checked_sub(t)) {
+        set_boot_epoch(boot_epoch().saturating_add(slept));
+    } else if after >= 1_577_836_800 {
+        set_boot_epoch(after.saturating_sub(now_ns() / 1_000_000_000));
+    }
 }
