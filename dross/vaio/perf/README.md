@@ -4,6 +4,18 @@ Branch `port/vaio-perf`. The goal is a desktop that feels immediate on the PCG-C
 Mobility M6 on PCI, PIO disk). These tools measure first; the optimisation lanes (radeon-accel, pixels16, reclaim,
 shared-toolkit, era, slim) are judged by them.
 
+To measure a VAIO while someone is using it, use `perf.py observe` instead of a scenario:
+
+```sh
+python3 vaio/perf/perf.py observe --ssh 'ssh -i KEY root@ADDRESS' --samples 6 --interval 10
+```
+
+This only reads `/proc`; it does not open, close or focus apps, inject input, or change the
+system. Each JSON line has the memory counters, aggregate CPU ticks and per-process CPU
+ticks and mapped KiB. Mapped KiB may include shared pages counted in several processes:
+don't sum it as physical use. `MemAvailable` is free plus the reported cache, not a
+guarantee a particular allocation will fit. No command lines or environment are collected.
+
 ## 1. The damage copy's cost (`copy_cost.py`)
 
 windowd composes each frame on the CPU into a canvas in RAM and then copies every damaged pixel into the display with

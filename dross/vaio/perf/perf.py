@@ -244,6 +244,23 @@ def run(args):
     return out, summary
 
 
+def observe(args):
+    """Passive, bounded measurements of a session being used by someone else."""
+    state = Path(args.state) if args.state else Path(os.environ.get('DROSS_PLATFORM_STATE') or STATE/'platforms')
+    argv = shlex.split(args.ssh) if args.ssh else session_ssh(args.target, state)[0]
+    shell = Shell(argv)
+    previous = None
+    for n in range(args.samples):
+        if n:
+            time.sleep(args.interval)
+        sample = marks.parse_proc(shell.text('cat /proc/meminfo /proc/stat; cat /proc/[0-9]*/stat 2>/dev/null || :',
+                                             timeout=30))
+        if not sample['memory_kb'] or not sample['cpu']:
+            raise SystemExit('missing system counters in /proc')
+        say(json.dumps({'utc': stamp(), **sample, 'cpu_delta': marks.cpu_by_process(previous, sample)}))
+        previous = sample
+
+
 def report(out, base=None):
     out = Path(out)
     summary = marks.analyze(out)
@@ -325,11 +342,19 @@ def main():
     p = commands.add_parser('report')
     p.add_argument('run')
     p.add_argument('--compare')
+    p = commands.add_parser('observe', help='read only: JSON samples, without injecting input or opening apps')
+    p.add_argument('--target', default='vaio', choices=['vaio-vm', 'vaio'])
+    p.add_argument('--state')
+    p.add_argument('--ssh')
+    p.add_argument('--samples', type=int, choices=range(1, 61), metavar='1..60', default=3)
+    p.add_argument('--interval', type=int, choices=range(5, 61), metavar='5..60', default=5)
     args = parser.parse_args()
     if args.command == 'run':
         run(args)
     elif args.command == 'ab':
         ab(args)
+    elif args.command == 'observe':
+        observe(args)
     else:
         report(args.run, args.compare)
         say((Path(args.run)/'summary.md').read_text())

@@ -325,6 +325,9 @@ def parse_proc(text):
             fields = fields.split()
             if len(fields) > 12 and fields[11].isdigit() and fields[12].isdigit():
                 out['processes'][pid] = {'name': name, 'ticks': int(fields[11]) + int(fields[12])}
+                if len(fields) > 21 and all(field.isdigit() for field in fields[19:22]):
+                    out['processes'][pid].update(start_ticks=int(fields[19]), virtual_bytes=int(fields[20]),
+                                                 mapped_kb=int(fields[21]) * 4)
         elif words and words[0] == 'cpu':
             out['cpu'] = [int(w) for w in words[1:]]
         elif len(words) >= 2 and words[0].endswith(':') and words[1].isdigit():
@@ -342,7 +345,8 @@ def cpu_by_process(before, after, top=10):
     rows = []
     for pid, p in after['processes'].items():
         was = before.get('processes', {}).get(pid)
-        used = p['ticks'] - (was['ticks'] if was and was['name'] == p['name'] else 0)
+        same = was and (was['name'], was.get('start_ticks')) == (p['name'], p.get('start_ticks'))
+        used = p['ticks'] - (was['ticks'] if same else 0)
         if used > 0:
             rows.append({'pid': int(pid), 'name': p['name'], 'ms': used * 10,
                          'percent': round(used * 10 / wall_ms * 100, 2) if wall_ms > 0 else None})
