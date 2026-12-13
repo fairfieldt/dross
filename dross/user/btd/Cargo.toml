@@ -24,8 +24,7 @@ test = false
 bench = false
 required-features = ["native"]
 
-# Pairs a keyboard or mouse through bluetooth/control as Settings does, and waits for it to come back after a power
-# cycle (vaio/bluetooth-pair-qemu.conf, and the attended run on the machine).
+# Synthetic fixture client only (vaio/bluetooth-pair-qemu.conf). Hardware pairing goes through Settings.
 [[bin]]
 name = "bluetooth-pair-check"
 test = false

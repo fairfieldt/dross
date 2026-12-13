@@ -590,6 +590,9 @@ class Csr:
             link.hid = True
             self.count('hid_up')
             self.later(1.0, lambda: self.report(link, 0))
+            if self.pair_test and self.counts.get('hid_up') == 3:
+                control = next(c['remote'] for c in link.channels.values() if c['psm'] == 0x11)
+                self.later(2.0, lambda: self.l2cap_send(link, control, bytes([0x15])))
 
     def channel_data(self, link, local, frame):
         channel = link.channels.get(local)
@@ -719,7 +722,7 @@ def pair_verdict(csr, t, switches, pins):
     print(f'  csr: counts: {dict(sorted(csr.counts.items()))}', flush=True)
     check(f'the module was plugged twice ({len(csr.sessions)})', len(csr.sessions) >= 2)
     first, second = (csr.sessions + [[], []])[:2]
-    check('client saw both display-PIN states', len(pins) == 2)
+    check('client saw all explicit display-PIN states', len(pins) == 3)
     for what, session, wanted in [
         ('first: the host connects, authenticates with a PIN and encrypts', first,
          ['Create_Connection', 'Authentication_Requested', 'Link_Key_Request_Negative_Reply', 'PIN_Code_Request_Reply',
@@ -731,11 +734,11 @@ def pair_verdict(csr, t, switches, pins):
               all(c in session for c in wanted))
     counts = csr.counts
     for what, ok in [
-        ('simulated keyboard accepted one six-digit PIN', counts.get('pin_ok', 0) == 1 and 'pin_bad' not in counts),
+        ('simulated keyboard accepted both new PINs', counts.get('pin_ok', 0) == 2 and 'pin_bad' not in counts),
         ('the keyboard came back with the key it was paired with', counts.get('key_ok', 0) >= 1 and 'key_bad' not in counts),
         ('the keyboard paged the host after the power cycle and was accepted', counts.get('paged', 0) >= 1 and counts.get('accepted', 0) >= 1),
-        ('refused unknown inbound peer', counts.get('rejected') == 1),
-        ('encryption on both links', counts.get('encrypted', 0) == 2),
+        ('refused unknown inbound peer', counts.get('rejected') == 2),
+        ('encryption on all successful links', counts.get('encrypted', 0) == 3),
         ('the host opened HID control and interrupt on the first link',
          counts.get('host_opened_0x11', 0) + counts.get('host_accepted_0x11', 0) >= 1),
         ('the host accepted the keyboard\'s channels on the second', counts.get('host_accepted_0x13', 0) >= 1),
@@ -754,6 +757,7 @@ def pair_verdict(csr, t, switches, pins):
         ('the check: the keyboard came back', r'back after \d+ s, paired true', 1),
         ('the check: PASS', r'(^|: )PASS\r?$', 1),
         ('held key cleared on power off', r'held key cleared when radio switched off', 1),
+        ('virtual-cable unplug persisted the revocation', r'virtual cable unplug released input and removed the stored bond', 1),
         ('input and revocation on new run', r'Forget released held key and revoked connection', 1),
         ('failed pairing retained nothing', r'authentication failure left no bond', 1),
         ('init: all checks passed', r'all checks passed', 1),

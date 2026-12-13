@@ -1,15 +1,6 @@
-//! Pairs a Bluetooth keyboard or mouse through `bluetooth/control` as Settings does, for a classic (BR/EDR) host:
-//! power on, search until a device of the kind asked for answers, Pair, and, for a keyboard, show the PIN to type on
-//! it (Settings' "Type NNNNNN on the keyboard, then press Return"). Then power off and on again, and wait for the
-//! device to come back by itself: a paired keyboard or mouse pages the host when it is used. Bootstrap: `view`, a
-//! broker view with a `bluetooth/control:bluetooth` rule.
-//!
-//! `%kind=keyboard` (the default) or `mouse`: the device's class of device (peripheral, minor keyboard or combo, or
-//! pointing). `%search-s` (60): how long to keep searching. `%pair-s` (120): from Pair to Paired, the PIN typed
-//! included. `%back-s` (60): for the device to come back after the power cycle (`%cycle=0` skips the cycle).
-//! `%restart=NAME` with `control` (init's control channel): while the power is off, init restarts the service NAME
-//! (btd), so the device can only come back with the link key from the store.
-//! It prints counts and steps, never the PIN; never an address or a name. Exit 0 if every step behaves.
+//! Synthetic VAIO kit client. Requires the dedicated fixture seat and the simulated keyboard's
+//! address and name; never pairs an arbitrary nearby peripheral. Real users pair in Settings.
+//! No PIN, address, report contents or key is logged.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -82,15 +73,20 @@ fn power(c: &mut Client, on: bool, within_s: u64) -> Result<u64, &'static str> {
 
 /// One discovery to its end; the devices it found.
 fn discover(c: &mut Client) -> Result<alloc::vec::Vec<Device>, &'static str> {
-    let first = c
-        .discover(
+    let until = seconds() + 5;
+    let first = loop {
+        match c.discover(
             DiscoverRequest {
                 generation: 0,
                 cursor: 0,
             },
             d(),
-        )
-        .map_err(|_| "discover")?;
+        ) {
+            Ok(page) => break page,
+            Err(oscar_bluetooth_control::Error::WouldBlock) if seconds() < until => pause(100),
+            Err(_) => return Err("discover"),
+        }
+    };
     let started = seconds();
     loop {
         let mut devices = alloc::vec::Vec::new();
@@ -135,8 +131,11 @@ fn find(c: &mut Client, keyboard: bool, search_s: u64) -> Result<DeviceId, &'sta
             found.len(),
             if keyboard { "keyboards" } else { "mice" }
         );
-        // The strongest one, if there are several.
-        if let Some(device) = found.iter().max_by_key(|d| d.rssi.unwrap_or(i8::MIN)) {
+        // Deliberately limited to the usb-redir fixture; a class or signal strength never identifies the test peer.
+        if let Some(device) = found
+            .iter()
+            .find(|d| d.id.address == [1, 0xa1, 0xb2, 0xc3, 0xd4, 0x5a] && d.name.as_str() == "Script Keyboard 7Q")
+        {
             return Ok(device.id);
         }
         if seconds() - start > search_s {
@@ -301,6 +300,23 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
                 return Err("forgotten key accepted");
             }
             println!("bonded input restored after restart; Forget released held key and revoked connection");
+            // A separate explicit Pair; this time the authenticated keyboard ends the virtual cable.
+            let again = find(&mut c, keyboard, 30)?;
+            if again != id {
+                return Err("wrong test keyboard");
+            }
+            pair(&mut c, again, 30)?;
+            seat_state(seat, 2, 4)?;
+            seat_state(seat, 2, 0)?;
+            if flags(&mut c, id)? != 0 {
+                return Err("virtual cable unplug did not forget");
+            }
+            power(&mut c, false, 30)?;
+            power(&mut c, true, 30)?;
+            if flags(&mut c, id)? != 0 || c.connect(id, d()).is_ok() {
+                return Err("revoked association restored");
+            }
+            println!("virtual cable unplug released input and removed the stored bond");
             power(&mut c, false, 30)?;
             return Ok(());
         }

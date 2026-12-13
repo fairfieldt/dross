@@ -168,7 +168,7 @@ CSR, controlled peers and a RAM disk. The simulated peer refuses the first PIN a
 a six-digit PIN on the next attempt, not a human typing the PIN. The checker validates the
 manager-only display state, never the PIN value in a log. It checks unsolicited pages are refused,
 no input or bond from failed authentication, pairing with encrypted HID, seat release on power-off,
-btd restart and bonded peer reconnect, and release and revocation after Forget. See the build/run
-commands in the configuration and `results/vaio-c1msx-classic-hid/final-run.log`. This test
+btd restart and bonded peer reconnect, release and revocation after Forget, and durable revocation after an authenticated virtual-cable unplug. See the build/run
+commands in the configuration and `results/vaio-c1msx-classic-hid/virtual-unplug-kit-2.log`. This test
 used 224 MiB for its extra 64 MiB RAM disk, not as a desktop memory requirement. `bt-1`
 physically verified power/discovery only; the synthetic proof is not a claim about physical HID.
