@@ -647,16 +647,16 @@ def run_there(directory, base):
     for name in IMAGES:
         log(f'image {name}: disk programs {programs[name][0]}, {MARKED} {marked[name][:12]}')
 
-    def started_app():
-        """Starts MARKED_APP over SSH (open.sh), then closes it: the launcher's line for it."""
+    def started_app(program=MARKED, app=MARKED_APP):
+        """Starts an app over SSH (open.sh), then closes it: the launcher's line for it."""
         mark = serial.stat().st_size
-        plat.dross_command('vaio', f'open {MARKED_APP}', timeout=120)
+        plat.dross_command('vaio', f'open {app}', timeout=120)
         line, deadline = None, time.monotonic() + 60
         while line is None and time.monotonic() < deadline:
-            found = re.findall(rf'launcher: started {MARKED}\b[^\n]*', serial.read_bytes()[mark:].decode(errors='replace'))
+            found = re.findall(rf'launcher: started {program}\b[^\n]*', serial.read_bytes()[mark:].decode(errors='replace'))
             line = found[0].strip() if found else None
             time.sleep(1)
-        plat.dross_command('vaio', f'close {MARKED_APP}', timeout=60)
+        plat.dross_command('vaio', f'close {app}', timeout=60)
         return line or 'no line'
 
     def disk_programs_there():
@@ -680,6 +680,18 @@ def run_there(directory, base):
             state, slots = slots_now()
         step('A boots from the boot slot', slots and slots['slot'] == 'boot' and slots['boot'][1] == sha['A'],
              f'{slots} {state and state["result"]}')
+        # A second app already shipped into bin/VERSION, newer than any of these builds. Use the real linked ELF,
+        # with a few bytes after its end to distinguish it from the copy in the store and the usual .source record.
+        override = 'oscar-controls'
+        own = dict(line.split() for line in programs['A'][2].decode().splitlines())[override]
+        shipped = f'/disk/{plat.VAIO_DISK_OLD}/{override}'
+        origin = images['A']['source']
+        now = int(time.time())
+        marker = 'resident-override'
+        expected = f'{origin}, shipped at {now}, {len(programs["A"][1][own]) + len(marker)} bytes'
+        copied = plat.dross_command('vaio', f'cp /disk/{plat.VAIO_DISK_STORE}/{own} {shipped} && printf {marker} >> '
+                                    f'{shipped} && echo "{origin} {now}" > {shipped}.source && sync')
+        step('a newer toolkit-linked override is in bin/VERSION', copied and copied[0] == 0, repr(copied))
         lists, store, first_copies = disk_programs_there()
         step("A starts from the machine build's store and program list",
              lists == {programs['A'][0]} and store == set(programs['A'][1]) and user_file_there()[0],
@@ -778,6 +790,8 @@ def run_there(directory, base):
         line = started_app()
         step(f"C failed: the apps rolled back with the image, B's {MARKED} again", f'store/{marked["B"]}' in line, line)
 
+        line = started_app(override, 'controls')
+        step('the newer shipped override and its source record still win after rollback', expected in line, line)
         t = time.monotonic()
         plat.install_vaio_dross('vaio', images['D'])
         state, slots = slots_now()
