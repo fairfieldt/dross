@@ -9,6 +9,7 @@
 
 pub mod channels;
 pub mod security;
+pub mod session;
 
 use crate::hid;
 
