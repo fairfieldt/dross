@@ -272,4 +272,3 @@ fn a_second_install_in_one_start_is_refused_while_boot_image_serves() {
     apply(&fs, &mut Boot::new(Some("boot"), true), Ok(&mut folder)).unwrap();
     assert_eq!(contents(&fs, BOOT), third);
 }
-
