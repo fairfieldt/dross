@@ -85,6 +85,7 @@ impl Session {
     pub fn handle(&self) -> Option<u16> {
         self.handle
     }
+    pub fn unplugged(&self) -> bool { self.channels.as_ref().is_some_and(Channels::unplugged) }
     pub fn ready(&self) -> bool {
         self.channels.as_ref().is_some_and(Channels::ready)
     }

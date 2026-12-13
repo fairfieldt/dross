@@ -269,7 +269,16 @@ impl Profile {
         let input = match a.session.receive(kind, p, ms) {
             Ok(report) => report,
             Err(_) => {
+                // A virtual-cable unplug revokes the association, unlike an ordinary out-of-range
+                // disconnect. Only reachable from this authenticated peer's configured control CID.
+                let unplug = (a.committed && a.session.unplugged()).then_some(a.device.id);
                 self.end(true);
+                if let Some(id) = unplug {
+                    if !self.held.contains(&id) { self.held.push(id); }
+                    self.listen();
+                    // On store failure, stay disconnected and held. Keep the row so Forget can retry.
+                    let _ = self.forget(id);
+                }
                 return;
             }
         };

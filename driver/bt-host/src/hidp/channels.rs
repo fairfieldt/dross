@@ -34,6 +34,7 @@ pub struct Channels {
     next: u8,
     deadline: u64,
     boot: Option<Boot>,
+    unplugged: bool,
     /// Destination CID and SDU for the peer. The queue is bounded even if the caller cannot send.
     out: VecDeque<(u16, Vec<u8>)>,
 }
@@ -47,6 +48,7 @@ impl Channels {
             next: 1,
             deadline: now_ms.saturating_add(15_000),
             boot: None,
+            unplugged: false,
             out: VecDeque::new(),
         };
         if !incoming {
@@ -58,6 +60,9 @@ impl Channels {
     pub fn take(&mut self) -> Option<(u16, Vec<u8>)> {
         self.out.pop_front()
     }
+
+    /// Remote ended the virtual cable on the configured control channel, not an RF loss.
+    pub fn unplugged(&self) -> bool { self.unplugged }
 
     pub fn ready(&self) -> bool {
         self.boot.as_ref().is_some_and(|b| b.state() == State::Ready)
@@ -137,6 +142,7 @@ impl Channels {
             }
         } else if let Some(b) = &mut self.boot {
             if cid == CONTROL {
+                self.unplugged |= b.state() == State::Ready && data == [0x15];
                 b.control(data, now_ms);
                 self.tick(now_ms)?;
             } else if cid == INTERRUPT {

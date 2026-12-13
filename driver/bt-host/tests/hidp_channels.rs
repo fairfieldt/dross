@@ -49,7 +49,10 @@ fn both_directions_use_distinct_cids_and_both_configurations() {
         assert!(c.ready());
         assert!(matches!(c.receive(0x41, &report, 15), Ok(Some(Input::Keyboard(_)))));
         assert!(c.receive(0x90, &report, 15).unwrap().is_none());
+        c.receive(0x41, &[0x15], 16).unwrap();
+        assert!(!c.unplugged());
         assert!(c.receive(0x40, &[0x15], 16).is_err());
+        assert!(c.unplugged());
     }
 }
 
