@@ -19,7 +19,8 @@ pub trait Bus {
     /// Monotonic microseconds.
     fn now_us(&mut self) -> u64;
     /// Sleeps until `until_us`, or less when an interrupt (or anything else the driver waits for) comes first.
-    fn wait(&mut self, until_us: u64);
+    /// True when the interrupt line woke it.
+    fn wait(&mut self, until_us: u64) -> bool;
     /// Answers the shared interrupt line. Called after each `wait`, once the chip's own state is read and cleared.
     fn answered(&mut self) {}
     /// Init asked the driver to stop: long waits give up.
@@ -78,7 +79,9 @@ pub mod window {
     /// The host writes 1: a command is in `COMMAND` (and, after a load, the firmware starts).
     pub const TO_CHIP: u32 = 0xe_0840;
     /// Nonzero while a command is in hand: the host sends only when it reads zero, and writes it zero after each
-    /// answer. A failed read of it counts as zero (XP 0x18ba8).
+    /// answer. A failed read of it counts as zero (XP 0x18ba8). XP reads it nowhere else (0x16b8f only), and on the
+    /// VAIO a read that returns zero leaves it set until the host writes zero (stage 2b), so it is read only to take
+    /// the mailbox: `Chip::take_mailbox`.
     pub const BUSY: u32 = 0xe_0880;
     /// The window's size (BAR 1).
     pub const BYTES: u32 = 0x10_0000;
@@ -116,8 +119,13 @@ pub struct Chip<B: Bus> {
     pub bus: B,
     /// Window accesses that failed (status bit 6) and were tried again.
     pub window_errors: u32,
-    /// Interrupts the chip raised, and wakes that were other devices' (the line is shared).
+    /// Checks of the chip's status (`service`) that found something of its pending, and that found nothing.
     pub interrupts: (u64, u64),
+    /// Wakes by the interrupt line with the chip's status pending, and without (another device's: the line is
+    /// shared, or the chip's already taken by a check in between).
+    pub line_wakes: (u64, u64),
+    /// Messages the firmware rang for (its doorbell read nonzero in `service`), for a kit's trace.
+    pub messages: u32,
     /// Status kept by `service` for whoever waits on it.
     dma_done: bool,
     message: bool,
@@ -127,7 +135,7 @@ pub struct Chip<B: Bus> {
 
 impl<B: Bus> Chip<B> {
     pub fn new(bus: B) -> Self {
-        Self { bus, window_errors: 0, interrupts: (0, 0), dma_done: false, message: false, enabled: 0 }
+        Self { bus, window_errors: 0, interrupts: (0, 0), line_wakes: (0, 0), messages: 0, dma_done: false, message: false, enabled: 0 }
     }
 
     /// A window dword, read again while the status register says the read failed (XP 0x18ba8). A failed read of
@@ -146,6 +154,19 @@ impl<B: Bus> Chip<B> {
             }
         }
         value
+    }
+
+    /// The one read of `BUSY`, before a command (XP 0x16b8f): what it returned, and whether the read failed (status
+    /// bit 6, cleared here; XP then counts the mailbox free, 0x18ba8). A read that returns zero may be what takes the
+    /// mailbox, so nothing else reads it.
+    pub fn take_mailbox(&mut self) -> (u32, bool) {
+        let value = self.bus.window_read(window::BUSY);
+        let failed = self.bus.control_read(control::STATUS) & control::WINDOW_ERROR != 0;
+        if failed {
+            self.bus.control_write(control::STATUS, control::WINDOW_ERROR);
+            self.window_errors += 1;
+        }
+        (value, failed)
     }
 
     /// A window dword, written again while the status register says the write failed (XP 0x18b50).
@@ -174,8 +195,15 @@ impl<B: Bus> Chip<B> {
     /// Waits until `until_us` or the next wake, whichever comes first, then handles the chip's interrupts and
     /// answers the line: the driver's one way to sleep, so that the shared line is never kept shut.
     pub fn wait_once(&mut self, until_us: u64) {
-        self.bus.wait(until_us);
-        self.service();
+        let line = self.bus.wait(until_us);
+        let found = self.service();
+        if line {
+            if found.ours {
+                self.line_wakes.0 += 1;
+            } else {
+                self.line_wakes.1 += 1;
+            }
+        }
         self.bus.answered();
     }
 
@@ -209,6 +237,7 @@ impl<B: Bus> Chip<B> {
         if pending & control::MESSAGE != 0 {
             found.message = self.read(window::TO_HOST) != 0;
             self.write(window::TO_HOST, 0);
+            self.messages += found.message as u32;
         }
         let errors = pending & (control::WINDOW_ERROR | control::ERROR);
         if errors != 0 {
@@ -231,6 +260,7 @@ impl<B: Bus> Chip<B> {
             return false;
         }
         self.write(window::TO_HOST, 0);
+        self.messages += 1;
         true
     }
 

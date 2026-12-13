@@ -110,11 +110,11 @@ fn the_camera_inputs_settings_reach_the_firmware_numbered_in_turn() {
 }
 
 #[test]
-fn the_decoder_reads_as_a_saa7114() {
+fn the_decoder_reads_as_a_saa7115() {
     let (mut chip, mut mailbox) = booted();
     chip.decoder_power(true);
     assert_ne!(chip.bus.gpio & control::DECODER_POWER, 0);
-    assert_eq!(mailbox::decoder_identity(&mut mailbox, &mut chip), Ok(mailbox::SAA7114));
+    assert_eq!(mailbox::decoder_identity(&mut mailbox, &mut chip), Ok(mailbox::SAA7115));
     chip.decoder_power(false);
     assert_eq!(chip.bus.gpio & control::DECODER_POWER, 0);
 }
@@ -130,6 +130,93 @@ fn a_message_sent_unasked_is_acknowledged_with_its_number() {
     assert_eq!((acknowledgement.sequence, acknowledgement.length), (0x40, 0));
     assert_eq!(mailbox.unasked, 1);
     assert_eq!(chip.bus.parameters.get(&0x0100), Some(&1), "and the command still answered");
+}
+
+#[test]
+fn a_message_that_holds_busy_is_acknowledged_while_the_command_waits() {
+    let (mut chip, mut mailbox) = booted();
+    let mut message = Packet::new(0x15, 0x00, &[]);
+    message.sequence = 0x21;
+    chip.bus.message_holding_busy(message, 5_000);
+    let started = chip.bus.now;
+    mailbox.set(&mut chip, 0x0100, 1).expect("the command goes once the message is acknowledged");
+    assert!(chip.bus.now - started < 100_000, "{} us", chip.bus.now - started);
+    let acknowledgement = chip.bus.commands.iter().position(|c| c.kind == 0xf1).expect("acknowledged");
+    let command = chip.bus.commands.iter().position(|c| c.kind == 0x04).expect("sent");
+    assert!(acknowledgement < command, "acknowledged before the command, as XP's message DPC would");
+    assert_eq!(chip.bus.commands[acknowledgement].sequence, 0x21);
+    assert_eq!((mailbox.unasked, chip.bus.overruns), (1, 0));
+}
+
+#[test]
+fn a_command_that_finds_busy_set_for_three_seconds_is_dropped_and_busy_cleared() {
+    let (mut chip, mut mailbox) = booted();
+    chip.bus.busy = 1;
+    let started = chip.bus.now;
+    assert_eq!(mailbox.set(&mut chip, 0x0100, 1), Err(Fault::MailboxBusy));
+    let took = chip.bus.now - started;
+    assert!((3_000_000..3_100_000).contains(&took), "{took} us");
+    assert_eq!(chip.bus.busy, 0, "written zero, as XP does when its command timer ends");
+    assert!(chip.bus.parameters.get(&0x0100).is_none(), "the command was never sent");
+    mailbox.set(&mut chip, 0x0105, 0).expect("the next command goes");
+    assert_eq!(mailbox.counts.busy_timeouts, 1);
+    assert_eq!(mailbox.counts.answered, 1);
+}
+
+#[test]
+fn a_trace_keeps_each_step_of_an_exchange_and_what_the_registers_did() {
+    use mailbox::{Event, Trace};
+    let (mut chip, mut mailbox) = booted();
+    mailbox.trace = Some(Trace::new(chip.bus.now));
+    mailbox.watch(&mut chip, 3_000);
+    mailbox.set(&mut chip, 0x0100, 1).unwrap();
+    chip.bus.busy = 1;
+    assert_eq!(mailbox.set(&mut chip, 0x0105, 0), Err(Fault::MailboxBusy));
+    let trace = mailbox.trace.as_ref().unwrap();
+    let events: Vec<(u32, Event)> = trace.records.iter().map(|r| (r.exchange, r.event)).collect();
+    let steps: Vec<(u32, &str)> = events.iter().map(|(x, e)| (*x, match e {
+        Event::Seen(_) => "seen",
+        Event::Sent(_) => "sent",
+        Event::Answer(_) => "answer",
+        Event::Released => "released",
+        Event::BusyTimeout => "timeout",
+        _ => "other",
+    })).collect();
+    assert_eq!(steps.first(), Some(&(0, "seen")), "the watch's first look");
+    let first: Vec<&str> = steps.iter().filter(|(x, s)| *x == 1 && *s != "seen").map(|(_, s)| *s).collect();
+    assert_eq!(first, ["sent", "answer", "released"]);
+    let second: Vec<&str> = steps.iter().filter(|(x, s)| *x == 2 && *s != "seen").map(|(_, s)| *s).collect();
+    assert_eq!(second, ["timeout", "released"]);
+    assert!(events.iter().any(|(x, e)| *x == 2 && matches!(e, Event::Seen(r) if r.busy == Some((1, false)))), "busy seen set");
+    assert!(matches!(events.iter().find(|(_, e)| matches!(e, Event::Sent(_))), Some((1, Event::Sent(0x0400_0100)))));
+    assert!(matches!(events.last(), Some((2, Event::Released))));
+}
+
+#[test]
+fn busy_is_read_only_to_take_the_mailbox() {
+    use mailbox::Trace;
+    let (mut chip, mut mailbox) = booted();
+    // A kit's trace and watch read the registers around every exchange: none of it may take the mailbox.
+    mailbox.trace = Some(Trace::new(chip.bus.now));
+    mailbox.watch(&mut chip, 3_000);
+    let started = chip.bus.now;
+    capture::prepare(&mut chip, &mut mailbox).expect("idle and every setting answered");
+    mailbox::decoder_identity(&mut mailbox, &mut chip).expect("the decoder's identity read");
+    assert!(chip.bus.now - started < 1_000_000, "no command waited out busy: {} us", chip.bus.now - started);
+    assert_eq!((mailbox.counts.busy_timeouts, chip.bus.overruns), (0, 0));
+    assert_eq!(chip.bus.busy, 0, "freed after the last answer");
+}
+
+#[test]
+fn a_busy_pair_shows_whether_a_read_takes_the_mailbox() {
+    let (mut chip, _) = booted();
+    let pair = mailbox::busy_pair(&mut chip);
+    assert_eq!((pair.first, pair.second), ((0, false), (1, false)));
+    assert_eq!(chip.bus.busy, 0, "written zero after");
+    chip.bus.taken_by_read = false;
+    chip.bus.busy = 1;
+    let pair = mailbox::busy_pair(&mut chip);
+    assert_eq!((pair.first, pair.second), ((1, false), (1, false)), "a firmware that holds it reads set both times");
 }
 
 #[test]
