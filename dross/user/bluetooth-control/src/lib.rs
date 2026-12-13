@@ -9,6 +9,7 @@ pub mod client;
 pub mod counts;
 pub mod fake;
 pub mod host;
+pub mod hid_links;
 pub mod links;
 pub mod server;
 pub mod service;
