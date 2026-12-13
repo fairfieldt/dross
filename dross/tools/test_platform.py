@@ -814,7 +814,7 @@ class VaioDross(unittest.TestCase):
                 mock.patch.object(platform, 'vaio_port', return_value='silent'), \
                 mock.patch.object(platform.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='', stderr='')) \
                 as ssh:
-            self.ssh, self.command = ssh, command
+            self.ssh, self.command = ssh, read_cmd
             platform.run_target('vaio', 60)
         return ssh, read_cmd
 
