@@ -185,3 +185,28 @@ mod tests {
         assert_eq!(r.status(&r.reply(Status::Done), 0), Some(Status::Done));
     }
 }
+
+impl Gate {
+    /// Consume at most one private request. Malformed records never invoke
+    /// work. Failure delivering a proof does not release a parked owner.
+    pub fn poll(
+        &mut self,
+        ch: crate::Handle,
+        work: impl FnOnce(Request) -> Status,
+    ) -> Result<bool, crate::Error> {
+        use crate::{Error, Handle, sys};
+        let mut b = [0; 33];
+        let mut h = [Handle(0); crate::abi::MSG_HANDLES];
+        let (n, count) = match sys::channel_read(ch, &mut b, &mut h, 0) {
+            Err(Error::TimedOut | Error::ShouldWait) => return Ok(false),
+            other => other?,
+        };
+        for &handle in &h[..count] {
+            let _ = sys::close(handle);
+        }
+        let r = Request::decode(&b[..n], count).ok_or(Error::InvalidArgs)?;
+        let s = self.apply(r, sys::clock(), || work(r));
+        sys::channel_write(ch, &r.reply(s), &[])?;
+        Ok(true)
+    }
+}
