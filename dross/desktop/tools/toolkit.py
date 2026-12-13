@@ -276,10 +276,16 @@ SECTIONS {{
 """)
 
 
-def loadable_digest(path):
+def loadable_digest(path, *, zero_id=None):
     """The toolkit's identity: SHA-256 of its loadable bytes and where they go, with its own ID note zeroed."""
     data = bytearray(Path(path).read_bytes())
     wide = data[4] == 2
+    if zero_id is not None:
+        entry = note(TOOLKIT_ID_NOTE, zero_id)
+        where = data.find(entry)
+        if where < 0 or data.find(entry, where + 1) >= 0:
+            raise SystemExit(f'{path}: expected a single toolkit identity note')
+        data[where:where + len(entry)] = note(TOOLKIT_ID_NOTE, bytes(ID_BYTES))
     fmt = '<QQQQQQ' if wide else '<IIIIII'
     phoff, phentsize, phnum = ((struct.unpack_from('<Q', data, 32)[0], *struct.unpack_from('<HH', data, 54)) if wide
                                else (struct.unpack_from('<I', data, 28)[0], *struct.unpack_from('<HH', data, 42)))
