@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Ships programs and the rest of the desktop to a running dross machine over SSH, with no new image. See README.md.
 
-The machine's architecture chooses the build: the same program table for x86_64, AArch64 and RISC-V machines. A phone is reached
+The machine's architecture chooses the build: the same program table for x86_64, AArch64, RISC-V and 32-bit x86 machines. A phone is reached
 at its USB network's IPv6 link-local address, with the Mac's interface after a percent sign, as --host or OSCAR_HOST:
 fe80::...%en7. Each phone has its own address, derived from its serial number; dross/phone/usb_host.py `phone_address`
 gives it (or an older image's fixed one) for an interface and a USB serial."""
@@ -14,8 +14,8 @@ desktop = Path(__file__).resolve().parents[1]
 dross = desktop.parent
 # The machines' architectures, by what `uname -m` says there, and the catalog platform whose list of programs
 # `--apps` sends to each unless --platform names another (a phone is `phone`).
-ARCHITECTURES = {'x86_64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64', 'riscv64': 'riscv64'}
-PLATFORMS = {'x86_64': 'indite', 'aarch64': 'hallow', 'riscv64': 'five'}
+ARCHITECTURES = {'x86_64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64', 'riscv64': 'riscv64', 'i586': 'i586'}
+PLATFORMS = {'x86_64': 'indite', 'aarch64': 'hallow', 'riscv64': 'five', 'i586': 'vaio'}
 PLATFORM = 'indite'
 # The build inputs a platform's machines have (desktop/oscar/catalog.toml, `unless`): hallow's desktops run the AGX
 # owner, so their Quake is the native one.
@@ -45,8 +45,9 @@ def tables(arch):
     programs, unbuilt = app_catalog.ship_programs(arch)
     DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE)
     # Servo is built by browser/tools/build.py --arch ARCH (with its Mesa provider), which leaves the latest here.
-    programs['oscar-browser-window'] = (None, desktop / f'browser/target/{arch}')
-    unbuilt.pop('oscar-browser-window', None)
+    if arch != 'i586':  # The VAIO catalog excludes Servo: its JavaScript engine needs SSE2.
+        programs['oscar-browser-window'] = (None, desktop / f'browser/target/{arch}')
+        unbuilt.pop('oscar-browser-window', None)
     # The machine's Vulkan driver module (toolchain/driver-module): the launcher gives a shipped one to each GPU
     # program it starts from then on, in place of the one in the image.
     modules = dross / f'toolchain/target/modules/{arch}'
@@ -71,7 +72,8 @@ def tables(arch):
 
 def use_architecture(arch):
     """Fills the tables for a machine's architecture, in place: other tools hold these dictionaries."""
-    global PLATFORM
+    global PLATFORM, ARCH
+    ARCH = arch
     programs, core, environment, unbuilt = tables(arch)
     for target, source in [(PROGRAMS, programs), (CORE, core), (MUSL_ENV, environment), (UNBUILT, unbuilt)]:
         target.clear()
@@ -202,7 +204,54 @@ def built(name, build, directory, *, env=None):
                        env={**(os.environ if env is None else env), **{key: value for key, value in MUSL_ENV.items()
                                                                         if not key.startswith('CARGO_TARGET_') or build[-1].endswith('musl')}},
                        check=True, stderr=subprocess.DEVNULL)
-    return stripped((directory / name).read_bytes(), env=env)
+    path = directory / name
+    if ARCH == 'i586':
+        content, _ = i586_payload(path)
+        return content
+    return stripped(path.read_bytes(), env=env)
+
+
+def i586_payload(path, *, companion=False):
+    """The same Pentium instruction audit and packed bytes as the VAIO image. Check before stripping: the audit
+    uses symbols to recognize its CPUID-gated MMX loops. Never publish a toolkit requirement without its provider."""
+    import desktop_graph, toolkit
+    sys.path.insert(0, str(dross / 'unix'))
+    from architecture import ARCHITECTURES as targets
+    target = targets['i586']
+    data = path.read_bytes()
+    if len(data) < 20 or not data.startswith(b'\x7fELF') or int.from_bytes(data[16:18], 'little') != 2:
+        raise SystemExit(f'{path}: expected an i586 ELF executable')
+    target.check_elf(data, path.name)
+    target.check_instructions({path.name: data})
+    notes = toolkit.program_notes(path)
+    needs = [value for kind, value in notes if kind == toolkit.TOOLKIT_NOTE]
+    ids = [value for kind, value in notes if kind == toolkit.TOOLKIT_ID_NOTE]
+    if ids or (needs and (len(needs) != 1 or len(needs[0]) != toolkit.ID_BYTES)):
+        raise SystemExit(f'{path}: not a program with a valid toolkit requirement')
+    content = desktop_graph.packed_program(data)
+    if not needs:
+        return content, None
+    if not companion:
+        raise SystemExit(f'{path}: this program needs a toolkit; an init-owned override must be self-contained')
+    provider = path.with_name(app_catalog.TOOLKIT)
+    code = provider.read_bytes()
+    target.check_elf(code, provider.name)
+    kit_notes = toolkit.program_notes(provider)
+    if [v for kind, v in kit_notes if kind == toolkit.TOOLKIT_ID_NOTE] != needs or toolkit.loadable_digest(provider, zero_id=needs[0]) != needs[0]:
+        raise SystemExit(f'{path}: sibling {provider.name} does not match toolkit {needs[0].hex()}')
+    target.check_instructions({provider.name: code})
+    return content, (f'{app_catalog.TOOLKIT}.{needs[0].hex()}', desktop_graph.packed_program(code))
+
+
+def put_program_file(host, name, path):
+    """Ship a linked app from a normal i586 build, without changing the image or either boot slot. The provider is
+    named by immutable identity and is visible first. Keep old identities: another app or .prev may still use one."""
+    root = f'/oscar/bin/{protocol_version()}'
+    content, kit = i586_payload(path, companion=name not in CORE and name not in SHIPPED_SERVICES)
+    if kit:
+        put(host, f'{root}/{kit[0]}', kit[1])
+    put(host, f'{root}/{name}', content, keep=True, record=True)
+    return len(content)
 
 
 def stripped(data, *, env=None):
@@ -359,6 +408,17 @@ def ship_data(host, app, directory):
 
 def built_service(name, machine):
     """A native service built for the machine's architecture, compacted as the image builders do."""
+    if machine == 'i586':
+        sys.path.insert(0, str(dross / 'i586'))
+        from vaio_programs import DRIVERS, SYSTEM
+        recipes = {binary: (package, feature) for package, feature, binary in SYSTEM + DRIVERS['vaio'] + DRIVERS['vaio-vm']}
+        if name not in recipes:
+            sys.exit(f'{name}: not in the VAIO service recipes; use --file with its self-contained i586 ELF')
+        package, feature = recipes[name]
+        command = ['cargo', 'build', '--locked', '--release', *app_catalog.native_target(machine), '-p', package, '--bin', name]
+        subprocess.run(command + (['--features', feature] if feature else []), cwd=dross, check=True,
+                       env={**os.environ, **app_catalog.native_environment(machine)})
+        return i586_payload(dross / 'target' / app_catalog.NATIVE_TARGET[machine] / 'release' / name)[0]
     triple = TRIPLES.get(machine)
     if not triple:
         sys.exit(f'no native target for {machine}')
@@ -378,8 +438,20 @@ def built_service(name, machine):
     return compact(path.read_bytes())
 
 
-def service_starts(host, name):
-    """init's start lines for the service in the kernel log, as (run, shipped). None: the log can't be read now."""
+def service_starts(host, name, machine):
+    """The VAIO console's replay isn't a service readiness oracle. Ask the running supervisor for the PID,
+    start counter and the *actual* image kind; a successful restart can have fallen back to the built-in."""
+    if machine == 'i586':
+        try:
+            result = remote(host, 'initctl list', capture_output=True, text=True, timeout=15)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode != 0:
+            return None
+        return [(int(m[1]), bool(m[2])) for m in re.finditer(
+            rf'^\s*\d+\s+service\s+[1-9]\d*\s+running\s+(\d+)\s+\S+\s+{re.escape(name)}( \(shipped\))?\s*$', result.stdout, re.M)]
+
+    # The other platforms use the kernel log for start and image provenance.
     try:
         log = remote(host, 'test -x /usr/bin/kmsg && /usr/bin/kmsg || cat /tmp/boot.log 2>/dev/null', capture_output=True,
                      text=True, timeout=20).stdout
@@ -441,11 +513,13 @@ def restart_service(host, name, file):
     machine = remote(host, 'uname -m', capture_output=True, text=True).stdout.strip()
     # Before the restart, while the phone is still on the bus under the interface named.
     follow = cable_follower(host)
-    content = file.read_bytes() if file else built_service(name, machine)
+    if machine == 'i586' and name in SHIPPED_SERVICES:
+        sys.exit(f'{name}: ship it by program name for its persistent override; then restart with initctl')
+    content = ((i586_payload(file)[0] if machine == 'i586' else file.read_bytes()) if file else built_service(name, machine))
     if content[:4] != b'\x7fELF':
         sys.exit(f'{name}: not an ELF')
     # init logs a service's later runs; the first may have scrolled out of the log, so take the highest run seen.
-    before = max((run for run, _ in service_starts(host, name) or []), default=1)
+    before = max((run for run, _ in service_starts(host, name, machine) or []), default=1)
     if not put(host, f'{SERVICE_DIR}/{name}', content, mode='755'):
         print(f'{name} on {host} is already this build; nothing to restart.')
         return
@@ -470,7 +544,7 @@ def restart_service(host, name, file):
         if now != host:
             print(f'{name}: the phone is back at {now}')
             host = now
-        shipped = [run for run, new in service_starts(host, name) or [] if new and run > before]
+        shipped = [run for run, new in service_starts(host, name, machine) or [] if new and run > before]
         if shipped:
             print(f'{name} restarted: run {max(shipped)}.')
             return
@@ -658,7 +732,7 @@ def main():
                            "traceroute, sftp-server for scp)")
     what.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
                       'and wait for init to restart it with its device grants (DRIVER-RESTART.md)')
-    parser.add_argument('--file', type=Path, help='with --restart: ship this native ELF instead of building one')
+    parser.add_argument('--file', type=Path, help='ship an existing ELF instead of building: a service with --restart, or an i586 app from a normal build (with its sibling oscar-toolkit if linked)')
     parser.add_argument('--browser', type=Path,
                         help='the browser ELF to ship, by name or with --missing (default the one '
                              'desktop/browser/tools/build.py --arch ARCH left in this tree)')
@@ -676,6 +750,12 @@ def main():
         if not args.browser.is_file():
             parser.error(f'--browser: no file at {args.browser}')
         BROWSER = args.browser.resolve()
+    if args.restart and not re.fullmatch(r'[a-zA-Z0-9_-]+', args.restart):
+        parser.error('--restart takes a service name')
+    if args.file and not args.restart and (not args.program or any((args.rollback, args.remove, args.apps, args.missing, args.test, args.data, args.tools, args.net_tools, args.system))):
+        parser.error('--file needs --restart or a program to ship')
+    if args.file and not args.file.is_file():
+        parser.error(f'--file: no file at {args.file}')
     if args.platform:
         app_catalog.platform(args.platform)
     if not args.host:
@@ -709,6 +789,10 @@ def main():
             sys.exit(f'{args.host} is {machine}, and {args.platform} is not')
         PLATFORM = args.platform
     WITH.update(args.inputs)
+    if args.file and not args.restart and machine != 'i586':
+        parser.error('shipping a prebuilt app is implemented for i586')
+    if args.program and args.program not in PROGRAMS and args.program not in CORE and args.program not in UNBUILT:
+        sys.exit(f'{args.program} is not in the program table for {machine}')
     if args.program in UNBUILT and not (args.rollback or args.remove):
         sys.exit(f'{args.program} is not built for {ARCHITECTURES[machine]} yet: {UNBUILT[args.program]}')
     if (args.system or args.tools) and ARCHITECTURES[machine] != 'x86_64':
@@ -730,6 +814,8 @@ def main():
         ship_data(args.host, *args.data)
         return
     if args.missing:
+        if ARCH == 'i586' and PLATFORM == 'vaio':
+            sys.exit("VAIO image-owned disk apps come with cargo xtask install vaio; name an app to ship a live override")
         if not record.strip() and not args.platform:
             sys.exit(f'{args.host} doesn\'t say its platform (/etc/dross-platform): give --platform')
         ship_missing(args.host)
@@ -766,12 +852,16 @@ def main():
         remote(args.host, f'rm -f {path} {previous} {path}.source {path}.source.prev && sync')
         print(f'{args.program} removed. {after}')
     else:
-        content = built(args.program, *{**CORE, **PROGRAMS}[args.program])
-        put(args.host, path, content, keep=True, record=True)
+        if args.file:
+            size = put_program_file(args.host, args.program, args.file)
+        else:
+            content = built(args.program, *{**CORE, **PROGRAMS}[args.program])
+            put(args.host, path, content, keep=True, record=True)
+            size = len(content)
         if args.program not in SHIPPED_SERVICES and args.program not in CORE and not args.program.startswith('vulkan-') \
                 and reopen(args.host, args.program):
             after = 'It was open: closed and opened again with this build.'
-        print(f'{args.program} shipped, {len(content)} bytes. {after}')
+        print(f'{args.program} shipped, {size} bytes. {after}')
     if args.program in SHIPPED_SERVICES:
         restart_shipped(args.host, args.program)
 

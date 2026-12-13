@@ -90,6 +90,21 @@ the image's program and lists the image's apps, and the log says so once (`... i
 after the image was built runs, whatever commit it came from. Nothing is deleted, and shipping again brings it back.
 `aarch64/test-virtio.py shipped-age` checks init's side.
 
+### Live updates on i586
+
+On a running VAIO with a Dross SSH host alias, `desktop/tools/ship.py --host HOST oscar-camera-view` builds
+a self-contained Pentium app and writes its override to `bin/VERSION`; reopen Camera to use it. To ship the
+split version instead, add `--file BUILD/toolkit/oscar-camera-view` from the normal build output.
+The tool checks the app and sibling `oscar-toolkit`, verifies the runtime identity and installs the provider
+as `oscar-toolkit.ID` **before** making the override visible. `--rollback` restores the previous program and
+source record; it never removes a toolkit that the restored app might need. `--remove` reveals the image's
+program. None of these edits the A/B slots, their content store or the app list.
+
+`desktop/tools/ship.py --host HOST --restart mb86393d` builds that driver's self-contained i586 ELF and
+stages it in `/tmp/services`. Init must report a new start **and** `(shipped)` for success; an image which
+only starts the built-in is not a successful live update. As on the other machines, a driver override in
+`/tmp` is for the running session, not the next boot.
+
 ## What each platform ships
 
 From `tools/app_catalog.py table`. The platforms are `cargo xtask image`'s: `deck` (Steam Deck), `indite` (Mac Pro
@@ -98,8 +113,7 @@ From `tools/app_catalog.py table`. The platforms are `cargo xtask image`'s: `dec
 OnePlus touch shell (`phone/shell_image.py`, `aarch64/phone.py`), whose image carries native programs only: its Linux
 root and Linux programs, the browser and Python are on its disk (the catalog's `disk`, put there by `tools/ship.py
 --missing`); and `vaio` (Sony VAIO PCG-C1MSX, 32-bit x86 with a Pentium's instructions and 112 MB, and its QEMU twin
-`vaio-vm`, `i586/build-graph.py`), whose image carries the desktop's own parts and Terminal: its other apps are on the data disk the
-builder makes, and what it can't run yet says why in the catalog. A cell says how the app runs there: as a Dross program
+`vaio-vm`, `i586/build-graph.py`), whose image carries the desktop's own parts and Terminal: its other apps come with the resident install in the image's content-addressed store, and what it can't run yet says why in the catalog. A cell says how the app runs there: as a Dross program
 (`native`) or a Linux program (`linux`).
 
 | App | deck | indite | five | aarch64 | x86-vm | hallow | phone | vaio |
