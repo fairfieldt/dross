@@ -87,7 +87,7 @@ network-optional = true
 boot-staging = "/disk"
 
 [base]
-# Five writers on the seat: the two OHCI controllers' usbd, i8042d, acpid (the SPIC's Fn keys and jog dial) and the
+# Six writers on the seat: btd, the two OHCI controllers' usbd, i8042d, acpid (the SPIC's Fn keys and jog dial) and the
 # test injector (vaio/perf). `ata`
 # is the IDE disk's whole-disk channel, `disk` the data disk and `bootslots` the boot slots, which filedisk serves from
 # the files on D:. `bootfiles` is the data disk's root for boot-update, `trialok` its word to ali-watchdog, and
@@ -95,14 +95,14 @@ boot-staging = "/disk"
 # `ethernet2` is the bridge's link (usbd's CDC-ECM). `bootview` is filedisk's read-only view of
 # the slots for boot-image, which serves the booted image's paged files on `bootimage` (the resource service) and
 # `bootimage2` (boot-update).
-channels = ["channel seat 5", "channel ethernet", "channel ethernet2", "channel ata", "channel disk", "channel bootslots",
+channels = ["channel seat 6", "channel ethernet", "channel ethernet2", "channel ata", "channel disk", "channel bootslots",
             "channel bootfiles", "channel trialok", "channel trialbooted", "channel trialrestart", "channel usb-0f-taken",
             "channel usb-14-taken", "channel bios-usb", "channel acpi-routed", "channel acpi-events",
             "channel acpi-battery", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
             "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
             "channel powermenu", "channel powerready", "channel scanout", "channel cursor",
             "channel acpi-camera", "channel camera-microcode", "channel camadmin",
-            "channel activity", "channel bootview", "channel bootimage", "channel bootimage2", "channel hci", "channel btadmin", "channel seatinjectadmin"]
+            "channel activity", "channel bootview", "channel bootimage", "channel bootimage2", "channel hci", "channel btadmin", "channel btstore", "channel seatinjectadmin", "channel engine"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -144,7 +144,7 @@ drivers = [
     # Bluetooth (user/btd): the shared host over usbd's `hci`, its power through acpid's SPIC switch (`power`), serving
     # `bluetooth/control` (`btadmin`), which Settings reaches. Off at boot, as acpid leaves it; Settings' switch turns it
     # on. While off it holds no host state (user/btd/README.md, "Memory").
-    "service btd @hci=hci @acpi-bluetooth=power @btadmin=services",
+    "service btd @hci=hci @acpi-bluetooth=power @btadmin=services @btstore=store @seat=seat",
     # The keyboard and the stick, on the embedded controller's i8042 interface (user/i8042d).
     "ioport i8042-data 0x60 1", "ioport i8042-command 0x64 1", "gsi i8042-keyboard 1 1", "gsi i8042-pointer 12 1",
     "service i8042d @i8042-data=data @i8042-command=command @i8042-keyboard=keyboard-irq @i8042-pointer=pointer-irq @seat=seat",
@@ -174,7 +174,7 @@ drivers = [
     # surface at the end of video memory, served to the window server as its scanout; and the CRTC's hardware cursor,
     # which shows the window server's pointer (`cursor`), so that moving it composes and copies nothing.
     "physical vbios 0xc0000 0x10000",
-    "service radeond @scanout=scanout @cursor=cursor @boot-log=boot-log @vbios=vbios",
+    "service radeond @scanout=scanout @cursor=cursor @boot-log=boot-log @vbios=vbios @engine=engine %console-stride=$display-stride %console-height=$display-height",
     # The real Motion Eye owner. Only a streaming session reads the SHA-pinned microcode and powers the module.
     # The tray gets status only. The two direct channels stay available across driver restarts.
     "service mb86393d @camadmin=services @resource/dma-physical=resource/dma-physical @+camera-microcode=microcode @+acpi-camera=spic %stop-ms=5000 %end-stop=1",
@@ -192,11 +192,11 @@ drivers = [
 ]
 rules = "camera:camera,camera/status:camera,audio:audio,microphone:microphone,microphone/state:microphone,bluetooth/control:bluetooth"
 tray-rules = "camera/status:camera,microphone/state:microphone"
-broker = "@camadmin=admin/camera @audioadmin=admin/audio @micadmin=admin/microphone @btadmin=admin/bluetooth @seatinjectadmin=admin/seat-inject @unix-storage=view/unix-storage %rules/unix-storage=seat/inject:seat-inject"
+broker = "@camadmin=admin/camera @audioadmin=admin/audio @micadmin=admin/microphone @btadmin=admin/bluetooth @btstore=view/btstore %rules/btstore=bluetooth:files @seatinjectadmin=admin/seat-inject @unix-storage=view/unix-storage %rules/unix-storage=seat/inject:seat-inject"
 # The panel's backlight, through acpid (EC register 0x96), and the volume, through audiod.
 settingsd = "@acpi-brightness=display-brightness @audiocontrol=volume"
 # boot-update's staging files: the data disk's root (boot-staging).
-fsd = "@bootfiles=files %files-channel-root=/"
+fsd = "%bluetooth-root=/bluetooth @bootfiles=files %files-channel-root=/"
 # netd is netstack3's unix-netd (unix/build.py --arch i586): link 1 on the AX88179 that usbd serves as `ethernet`, at
 # the cable's fixed address (the controller is 192.168.77.1/24 on its end, vaio/xp.py's SELF, and XP has 192.168.77.2
 # too), so `cargo xtask install|run|stop vaio` find Dross with no DHCP server on the cable; link 2 on the bridge's
@@ -205,7 +205,7 @@ netd = "%ip=192.168.77.2 %prefix=24 %hostname={hostname} @ethernet2=ethernet2 %d
 launcher = "@powermenu=power-menu"
 # The scanout, and the M6's hardware cursor: the pointer moves without a frame. The window server reports input and
 # sustained drawing to powerd on `activity` (the CPU's hold).
-session = "@scanout=scanout @cursor=cursor @activity=activity"
+session = "@scanout=scanout @cursor=cursor @activity=activity @engine=engine"
 # The boot slots, once the session is up: boot-update installs an image ship_boot.py staged on the data disk, as a trial,
 # and on a trial start (dross-boot-slot) confirms it once init says it booted OK, or puts the slots back on the start
 # after one that failed (slot `previous` with the trial marker still there). Booted OK: every line before passed and

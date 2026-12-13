@@ -151,6 +151,13 @@ impl Bluetooth {
 
     /// Shows the paired devices, each with Connect or Disconnect and Forget, where the service can.
     pub fn show_paired<B: Backend>(&mut self, ui: &mut Ui<B>, devices: &[Device]) {
+        // Discovery is a snapshot. After Pair succeeds in this window, that snapshot can still
+        // show the device as pairable. Don't invite a second Pair for an existing bond.
+        for (button, request) in &self.buttons {
+            if let Request::Pair(id) = request {
+                ui.set_visible(*button, !devices.iter().any(|d| d.id == *id));
+            }
+        }
         for row in self.paired_rows.drain(..) {
             ui.remove(row);
         }

@@ -26,32 +26,44 @@
 //! The pointer (`cursor`, oscar-scanout's CURSOR): with the channel, the CRTC's hardware cursor shows the window
 //! server's pointer, which then neither draws it nor copies anything to move it. Every shape's 64x64 ARGB image is
 //! written once into video memory just below the surface; each message the window server sends as the pointer moves
-//! sets the shape and the position, in a thread of its own so that nothing else radeond does delays it. The cursor
-//! shows from the window server's first frame until it releases the display or closes the channel.
+//! sets the shape and the position. The cursor shows from the window server's first frame until it releases the display
+//! or closes the channel.
 //!
-//! init.conf, the window server's line taking the other ends of `scanout` and `cursor`:
+//! The 2D engine (`engine`, oscar-scanout's ENGINE): with the channel, the window server has the engine fill and copy
+//! rectangles on its surface and in a heap of video memory lent to it for surfaces of its own (the windows' pixels),
+//! between the firmware's framebuffer and the cursor's images. Ops are written to the engine's registers by MMIO, with
+//! no command processor and so no microcode; each RUN is answered once the engine is idle and its caches flushed.
+//!
+//! One thread serves the scanout, the cursor and the engine: an engine RUN takes milliseconds at most, and a thread of
+//! its own for each would cost its stack on a machine where every MiB counts.
+//! `%console-stride` and `%console-height` (the kernel's display, `$display-stride` and `$display-height`) give the
+//! firmware framebuffer's size, which the heap keeps clear of; without them it is taken to be the surface's.
+//!
+//! init.conf, the window server's line taking the other ends of `scanout`, `cursor` and `engine`:
 //!
 //! ```text
 //! physical vbios 0xc0000 0x10000
 //! channel scanout
 //! channel cursor
-//! service radeond @scanout=scanout @cursor=cursor @boot-log=boot-log @vbios=vbios
+//! channel engine
+//! service radeond @scanout=scanout @cursor=cursor @engine=engine @boot-log=boot-log @vbios=vbios %console-stride=$display-stride %console-height=$display-height
 //! ```
 //!
 //! and on a card with no panel, `%width=W %height=H` and maybe `%depth=18` on the service line
-//! (user/radeond/tests/qemu.conf, qemu-16.conf).
+//! (user/radeond/tests/qemu.conf, qemu-16.conf). `%vram=BYTES` uses no more video memory than that (vaio-vm gives
+//! QEMU's 16 MiB card the VAIO's 8).
 #![no_std]
 #![no_main]
 extern crate alloc;
-use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use bootinfo::{PixelFormat, splash::{Layout, Rotation}};
 use dross_abi::{rights, vm};
-use dross_rt::{Error, Handle, bootstrap::Bootstrap, deadline::Duration, pci::{Mmio, Pci}, println, service::Service, sync::Mutex,
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, deadline::Duration, pci::{Mmio, Pci}, println, service::Service,
                sys, thread};
 use oscar_desktop::server::{CURSOR_SHAPES, cursor_image};
 use oscar_scanout::{self as scanout, Format, Info, Session, Step};
-use radeond::{Mode, Surface, Timing, bios, centred, cursor, format_for, palette, panel_depth, pll::{self, Dividers, Limits},
-              reg::*, stretched, unscaled};
+use radeond::{Mode, Surface, Timing, bios, centred, cursor, engine, format_for, palette, panel_depth,
+              pll::{self, Dividers, Limits}, reg::*, stretched, unscaled};
 
 // Its main thread reached at most 7.4 KiB of stack on the VAIO (the memory census, 2026-12-12): 64 KiB on
 // 32-bit, where the 1 MiB every process had adds up (dross_rt::main!).
@@ -333,8 +345,8 @@ fn set_pll(chip: &Chip, plan: &Plan) {
              dividers.post, dividers.clock(plan.reference), read.reference, read.feedback, read.post);
 }
 
-/// The hardware cursor, which the cursor thread moves and the main loop shows and hides with the window server's
-/// lease. Its registers are written only with its lock held.
+/// The hardware cursor, which the main loop moves as the window server's messages say, and shows and hides with its
+/// lease.
 struct Cursor {
     chip: &'static Chip,
     /// Where shape 0's image is in video memory; the others follow it.
@@ -454,32 +466,239 @@ impl Cursor {
     }
 }
 
-/// The cursor thread: the window server's newest message, whenever one comes. Its own thread, so that the pointer moves
-/// whatever the main loop is doing. The channel closing, or failing, hides the cursor and ends the thread.
-fn serve_cursor(channel: Handle, cursor: Arc<Mutex<Cursor>>) {
+/// Takes the cursor's messages waiting on `channel`: only the newest counts. False once the channel has ended, when the
+/// cursor is off.
+fn cursor_messages(channel: Handle, cursor: &mut Cursor) -> bool {
     // Room for a longer message than any, which then decodes as none.
     let mut bytes = [0u8; 64];
+    let (mut newest, mut read) = (None, 0);
     loop {
-        // Wait for a message, then take any others waiting: only the newest counts.
-        let mut deadline = dross_rt::FOREVER;
-        let (mut newest, mut read) = (None, 0);
-        loop {
-            match sys::channel_read(channel, &mut bytes, &mut [], deadline) {
-                Ok((n, _)) => {
-                    newest = scanout::cursor::decode(&bytes[..n]).or(newest);
-                    read += 1;
-                    deadline = 0;
-                }
-                Err(Error::ShouldWait | Error::TimedOut) => break,
-                Err(error) => {
-                    cursor.lock().hide();
-                    println!("radeond: the cursor's channel ended ({error:?}); the cursor is off");
-                    return;
-                }
+        match sys::channel_read(channel, &mut bytes, &mut [], 0) {
+            Ok((n, _)) => {
+                newest = scanout::cursor::decode(&bytes[..n]).or(newest);
+                read += 1;
+            }
+            Err(Error::ShouldWait | Error::TimedOut) => break,
+            Err(error) => {
+                cursor.hide();
+                println!("radeond: the cursor's channel ended ({error:?}); the cursor is off");
+                return false;
             }
         }
-        if let Some((shape, x, y)) = newest {
-            cursor.lock().moved(shape, x, y, read);
+    }
+    if let Some((shape, x, y)) = newest {
+        cursor.moved(shape, x, y, read);
+    }
+    true
+}
+
+/// The 2D engine (oscar-scanout's ENGINE): fills and copies within video memory for the window server, on its scanout
+/// surface and in the heap of video memory it lends it (`engine::Heap`), in the main loop. Each RUN's ops are
+/// checked, written to the engine's registers as its FIFO takes them, then the engine's caches flushed and its idle
+/// awaited before the answer, so that the window server's next CPU access to video memory follows them.
+struct Engine {
+    chip: &'static Chip,
+    layout: engine::Layout,
+    /// What the window server is told, and what bounds its ops.
+    heap: scanout::engine::Heap,
+    memory: Handle,
+    /// The scanout surface, to touch what the engine wrote there on QEMU.
+    scanout: *mut u8,
+    qemu: bool,
+    /// HOST_PATH_CNTL as found (Linux's `hdp_cntl`), for invalidating the host path's read buffer after each run.
+    host_path: u32,
+    runs: u64,
+    ops: u64,
+    ns: u64,
+    most_ns: u64,
+}
+
+/// How long the engine may take to take an op or to finish a run before radeond resets it.
+const ENGINE_LIMIT_NS: u64 = 250_000_000;
+
+impl Engine {
+    fn start(chip: &'static Chip, layout: engine::Layout, memory: Handle, display: &Display,
+             qemu: bool) -> Engine {
+        let heap = scanout::engine::Heap {
+            bytes: layout.heap.bytes as u32,
+            width: display.width,
+            height: display.height,
+            pixel_bytes: layout.pixel_bytes,
+            offset_align: engine::OFFSET_ALIGN,
+            pitch_align: engine::PITCH_ALIGN,
+        };
+        let engine = Engine { chip, layout, heap, memory, scanout: display.pixels, qemu,
+                              host_path: chip.read(engine::reg::HOST_PATH_CNTL), runs: 0, ops: 0, ns: 0, most_ns: 0 };
+        // A run that ended mid-op leaves the engine to finish it; one that doesn't is reset.
+        if !engine.idle() {
+            println!("radeond: engine: busy at the start (RBBM_STATUS {:#x}); resetting it",
+                     chip.read(engine::reg::RBBM_STATUS));
+            engine.reset();
+        }
+        engine.defaults();
+        engine
+    }
+    /// RADEONEngineRestore's registers, and RB3D_CNTL cleared as RADEONEngineInit does on a chip before the R300.
+    fn defaults(&self) {
+        use engine::reg::*;
+        self.chip.write(RB3D_CNTL, 0);
+        self.chip.modify(DP_DATATYPE, HOST_BIG_ENDIAN_EN, 0);
+        for &(register, value) in &engine::DEFAULTS {
+            self.chip.write(register, value);
+        }
+    }
+    /// RADEONEngineReset on a chip before the R300: RBBM_SOFT_RESET pulsed with the host interface's bit and then
+    /// without, the 3D destination cache flushed between.
+    fn reset(&self) {
+        use engine::reg::*;
+        let saved = self.chip.read(RBBM_SOFT_RESET);
+        for bits in [engine::RESET_FIRST, engine::RESET_SECOND] {
+            self.chip.write(RBBM_SOFT_RESET, saved | bits);
+            self.chip.read(RBBM_SOFT_RESET);
+            self.chip.write(RBBM_SOFT_RESET, saved & !bits);
+            self.chip.read(RBBM_SOFT_RESET);
+            if bits == engine::RESET_FIRST {
+                self.chip.write(RBBM_SOFT_RESET, saved);
+                self.chip.read(RBBM_SOFT_RESET);
+                self.flush_3d();
+            }
+        }
+        self.chip.write(RBBM_SOFT_RESET, saved);
+        self.chip.read(RBBM_SOFT_RESET);
+        self.defaults();
+    }
+    /// Polls `register` until `done` says so, for at most ENGINE_LIMIT_NS.
+    fn until(&self, register: usize, done: impl Fn(u32) -> bool) -> bool {
+        let start = sys::clock();
+        loop {
+            if done(self.chip.read(register)) {
+                return true;
+            }
+            if sys::clock().saturating_sub(start) > ENGINE_LIMIT_NS {
+                return false;
+            }
+        }
+    }
+    /// RADEONWaitForIdleMMIO: all 64 FIFO entries free and the engine inactive.
+    fn idle(&self) -> bool {
+        use engine::reg::*;
+        self.until(RBBM_STATUS, |status| status & RBBM_FIFOCNT_MASK >= 64 && status & RBBM_ACTIVE == 0)
+    }
+    /// RADEONEngineFlush on a chip up to the RV280.
+    fn flush_3d(&self) -> bool {
+        use engine::reg::*;
+        self.chip.modify(RB3D_DSTCACHE_CTLSTAT, 0, RB3D_DC_FLUSH_ALL);
+        self.until(RB3D_DSTCACHE_CTLSTAT, |status| status & RB3D_DC_BUSY == 0)
+    }
+    fn run(&mut self, bytes: &[u8]) -> scanout::engine::Done {
+        use engine::reg::*;
+        use scanout::engine::{Done, Op, OP, EINVAL};
+        let ops: Vec<Op> = bytes.chunks_exact(OP).map_while(Op::decode).collect();
+        if let Some(refused) = (0..bytes.len() / OP).find(|&i| ops.get(i).is_none_or(|op| !self.heap.allows(op))) {
+            return Done { status: EINVAL, done: refused as u32, ns: 0 };
+        }
+        let start = sys::clock();
+        for (i, op) in ops.iter().enumerate() {
+            let writes = self.layout.writes(op);
+            let writes = writes.as_slice();
+            if !self.until(RBBM_STATUS, |status| (status & RBBM_FIFOCNT_MASK) as usize >= writes.len()) {
+                return self.hung(i, "taking an op");
+            }
+            for &(register, value) in writes {
+                self.chip.write(register, value);
+            }
+        }
+        // RADEONFlush2D's flush, then the idle wait and RADEONEngineFlush that RADEONWaitForIdleMMIO makes.
+        self.chip.write(DSTCACHE_CTLSTAT, RB2D_DC_FLUSH_ALL);
+        if !self.idle() || !self.flush_3d() {
+            return self.hung(ops.len(), "finishing");
+        }
+        // The CPU may read what the engine wrote next: Linux's `r100_ring_hdp_flush` invalidates the host path's read
+        // buffer for that.
+        self.chip.write(HOST_PATH_CNTL, self.host_path | HDP_READ_BUFFER_INVALIDATE);
+        self.chip.write(HOST_PATH_CNTL, self.host_path);
+        let ns = sys::clock().saturating_sub(start);
+        if self.qemu {
+            for op in &ops {
+                self.touch(op);
+            }
+        }
+        self.count(ops.len(), ns);
+        Done { status: 0, done: ops.len() as u32, ns: ns.min(u32::MAX as u64) as u32 }
+    }
+    fn hung(&mut self, done: usize, doing: &str) -> scanout::engine::Done {
+        println!("radeond: engine: no progress {doing} after op {done} (RBBM_STATUS {:#x}); resetting it",
+                 self.chip.read(engine::reg::RBBM_STATUS));
+        self.reset();
+        scanout::engine::Done { status: scanout::engine::EIO, done: done as u32, ns: 0 }
+    }
+    /// QEMU's ati-vga (10.0) writes the engine's results into video memory but marks the wrong place changed when the
+    /// scanned-out surface isn't at the start of video memory (ati_2d.c adds the display's start to the destination's
+    /// offset, in different units), so its display misses them. Rewriting a byte of each page the engine wrote on
+    /// the surface marks it as the CPU's writes are.
+    fn touch(&self, op: &scanout::engine::Op) {
+        use scanout::engine::Op;
+        let (Op::Fill { to, area, .. } | Op::Copy { to, area, .. }) = *op;
+        if !to.is_scanout() {
+            return;
+        }
+        let (pixel, line) = (self.layout.pixel_bytes as usize, (self.layout.surface.pitch * self.layout.pixel_bytes) as usize);
+        for y in area.y as usize..area.y as usize + area.h as usize {
+            let (start, end) = (y * line + area.x as usize * pixel, y * line + (area.x as usize + area.w as usize) * pixel);
+            let mut at = start;
+            while at < end {
+                // SAFETY: within the surface's mapping (the op was checked against the scanout's size).
+                unsafe {
+                    let byte = self.scanout.add(at);
+                    byte.write_volatile(byte.read_volatile());
+                }
+                at = (at / 4096 + 1) * 4096;
+            }
+        }
+    }
+    fn count(&mut self, ops: usize, ns: u64) {
+        self.runs += 1;
+        self.ops += ops as u64;
+        self.ns += ns;
+        self.most_ns = self.most_ns.max(ns);
+        if self.runs == STATS {
+            println!("radeond: engine: the first {STATS} runs, {} ops, each run {} us on average, {} us at most",
+                     self.ops, self.ns / STATS / 1000, self.most_ns / 1000);
+        }
+    }
+}
+
+/// Answers the engine's requests waiting on `channel`, reading each into `bytes` (4 KiB, or 64 KiB for a long RUN, which
+/// it then gives back). False once the channel has ended.
+fn engine_requests(channel: Handle, engine: &mut Engine, bytes: &mut Vec<u8>) -> bool {
+    loop {
+        let n = match sys::channel_read_sized(channel, bytes, &mut [], 0) {
+            Ok((n, _)) => n,
+            Err(Error::ShouldWait | Error::TimedOut) => return true,
+            Err(error) => {
+                println!("radeond: the engine's channel ended ({error:?})");
+                return false;
+            }
+        };
+        let written = match scanout::engine::decode(&bytes[..n]) {
+            Some(scanout::engine::Request::Hello) => {
+                match sys::dup(engine.memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER) {
+                    Ok(memory) => sys::channel_write(channel, &engine.heap.encode(), &[memory]),
+                    Err(_) => sys::channel_write(channel, &scanout::engine::EIO.to_le_bytes(), &[]),
+                }
+            }
+            Some(scanout::engine::Request::Run(ops)) => {
+                let done = engine.run(ops);
+                sys::channel_write(channel, &done.encode(), &[])
+            }
+            None => sys::channel_write(channel, &scanout::engine::EINVAL.to_le_bytes(), &[]),
+        };
+        if let Err(error) = written {
+            println!("radeond: engine: answering: {error:?}");
+        }
+        if bytes.len() > sys::FIRST_READ_BYTES {
+            bytes.truncate(sys::FIRST_READ_BYTES);
+            bytes.shrink_to_fit();
         }
     }
 }
@@ -603,7 +822,7 @@ fn main(boot: Handle) -> i32 {
     let vram = match chip.read(CONFIG_MEMSIZE) {
         0 => ASSUMED_VRAM,
         bytes => bytes as u64,
-    }.min(bar.size);
+    }.min(bar.size).min(b.value_u64("vram").unwrap_or(u64::MAX));
     let framebuffer = device.bar_grant(0).map_err(|error| format!("framebuffer BAR: {error:?}"));
     let display = framebuffer.clone().and_then(|grant| start(&b, chip, (grant, bar.phys), vram, run));
     let (display, mut splash) = match display {
@@ -614,7 +833,7 @@ fn main(boot: Handle) -> i32 {
         }
     };
     // The hardware cursor, if the window server is given its channel and there is a mode to show it over.
-    let cursor = match (b.handle("cursor"), &display, framebuffer) {
+    let mut cursor = match (b.handle("cursor"), &display, framebuffer.clone()) {
         (Some(channel), Some(display), Ok(grant)) => {
             let started = display.surface.cursors(CURSOR_SHAPES).map_err(String::from)
                 .and_then(|images| Ok((images, Cursor::start(chip, (grant, bar.phys), images, run)?)));
@@ -622,19 +841,7 @@ fn main(boot: Handle) -> i32 {
                 Ok((images, cursor)) => {
                     println!("radeond: cursor: {CURSOR_SHAPES} shapes at {images:#x}, {}", if cursor.shown {
                         "as the last run left it" } else { "shown from the window server's first frame" });
-                    let cursor = Arc::new(Mutex::new(cursor));
-                    let serving = cursor.clone();
-                    let options = thread::Options { stack_bytes: 16 << 10, ..thread::Options::default() };
-                    match thread::spawn_with(options, move || serve_cursor(channel, serving)) {
-                        Ok(thread) => {
-                            let _ = sys::close(thread.detach());
-                            Some(cursor)
-                        }
-                        Err(error) => {
-                            println!("radeond: no cursor thread: {error:?}");
-                            None
-                        }
-                    }
+                    Some((channel, cursor))
                 }
                 Err(why) => {
                     println!("radeond: no cursor: {why}");
@@ -644,12 +851,47 @@ fn main(boot: Handle) -> i32 {
         }
         _ => None,
     };
+    // The 2D engine, if the window server is given its channel: the heap lies below the cursor's images whether or not
+    // there is a cursor, so that it is the same on every run.
+    let mut engine = if let (Some(channel), Some(display), Ok(grant)) = (b.handle("engine"), &display, framebuffer) {
+        let console = b.value_u64("console-stride").zip(b.value_u64("console-height")).map(|(stride, h)| stride * 4 * h);
+        let placed = display.surface.cursors(CURSOR_SHAPES)
+            .and_then(|cursors| engine::Heap::place(console, &display.surface, cursors)).map_err(String::from)
+            .and_then(|heap| sys::mem_physical(grant, bar.phys + heap.offset, heap.bytes).map(|memory| (heap, memory))
+                .map_err(|error| format!("heap memory: {error:?}")));
+        match placed {
+            Ok((heap, memory)) => {
+                let location = chip.read(engine::reg::MC_FB_LOCATION);
+                let base = engine::Layout::base_of(location);
+                let layout = engine::Layout { base, heap, surface: display.surface, pixel_bytes: display.format.bytes() };
+                // QEMU's devices have its subsystem vendor, 1af4, unless they say otherwise; ati-vga doesn't.
+                let qemu = device.config_read(0x2c, 2).is_ok_and(|vendor| vendor == 0x1af4);
+                let engine = Engine::start(chip, layout, memory, display, qemu);
+                println!("radeond: engine: a heap of {} KiB at {:#x}, below the cursor; video memory at {base:#x} for the \
+                          engine (MC_FB_LOCATION {location:#x}){}", heap.bytes / 1024, heap.offset,
+                         if qemu { "; on QEMU, rewriting a byte a page of what it writes on the surface" } else { "" });
+                Some((channel, engine, Vec::new()))
+            }
+            Err(why) => {
+                println!("radeond: no engine: {why}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     println!("radeond: {:04x}:{:04x} at {}, run {run}", VENDOR, device.info.device, dross_rt::pci::bdf_string(device.bdf()));
     let channel = b.handle("scanout").expect("scanout channel");
     let notify = sys::notify_create().unwrap();
     sys::channel_bind(channel, notify, 1).unwrap();
     if let Some(stop) = service.stop_channel() {
         sys::channel_bind(stop, notify, 2).unwrap();
+    }
+    // The cursor's and the engine's channels, served in this loop too.
+    for (channel, bit) in [(cursor.as_ref().map(|c| c.0), 4), (engine.as_ref().map(|e| e.0), 8)] {
+        if let Some(channel) = channel {
+            sys::channel_bind(channel, notify, bit).unwrap();
+        }
     }
     // A run init stopped hands the window server's lease to the next, which carries on with it; after a crash, any
     // lease an earlier run gave is over.
@@ -680,8 +922,8 @@ fn main(boot: Handle) -> i32 {
             let n = match sys::channel_read(channel, &mut request, &mut [], 0) {
                 Ok((n, _)) => n,
                 Err(Error::PeerClosed) => {
-                    if let Some(cursor) = &cursor {
-                        cursor.lock().hide();
+                    if let Some((_, cursor)) = &mut cursor {
+                        cursor.hide();
                     }
                     return 0;
                 }
@@ -721,21 +963,31 @@ fn main(boot: Handle) -> i32 {
                                 display.mark_mode();
                             }
                         }
-                        if let Some(cursor) = &cursor {
-                            cursor.lock().show();
+                        if let Some((_, cursor)) = &mut cursor {
+                            cursor.show();
                         }
                         sys::channel_write(channel, &scanout::present_reply(0, frame), &[])
                     }
                     Err(status) => sys::channel_write(channel, &scanout::present_reply(status, session.frame()), &[]),
                 },
                 (Step::Release, _) => {
-                    if let Some(cursor) = &cursor {
-                        cursor.lock().hide();
+                    if let Some((_, cursor)) = &mut cursor {
+                        cursor.hide();
                     }
                     sys::channel_write(channel, &scanout::status_reply(session.released(true)), &[])
                 }
                 (Step::Released, _) => sys::channel_write(channel, &scanout::status_reply(0), &[]),
             };
+        }
+        if let Some((channel, shown)) = &mut cursor
+            && !cursor_messages(*channel, shown)
+        {
+            cursor = None;
+        }
+        if let Some((channel, running, bytes)) = &mut engine
+            && !engine_requests(*channel, running, bytes)
+        {
+            engine = None;
         }
         if let (Some((layout, log)), Some(display)) = (&mut splash, &display)
             && let Some(log) = log.update(sys::clock())

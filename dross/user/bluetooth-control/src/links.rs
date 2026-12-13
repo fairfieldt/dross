@@ -135,17 +135,28 @@ impl Files {
 
     /// The stored links; an empty list if there is no file yet.
     pub fn load(&mut self) -> core::result::Result<Vec<Link>, String> {
-        let deadline = Deadline::from_now(Duration::from_secs(10));
-        let mut d = self.directory()?;
-        let mut f = match d.open(FILE, open_flags::READ, deadline) {
-            Ok(f) => f,
-            Err(filesystem::FileError::NotFound) => return Ok(Vec::new()),
-            Err(e) => return Err(format!("open {e:?}")),
-        };
-        let mut bytes = f.read_to_end(MAX_BYTES, deadline).map_err(|e| format!("read {e:?}"))?;
+        let Some(mut bytes) = self.read_private(FILE, MAX_BYTES)? else { return Ok(Vec::new()) };
         let links = decode(&bytes).map_err(|e| format!("decode {e:?}"));
         bytes.fill(0);
         links
+    }
+
+    pub(crate) fn read_private(&mut self, name:&str, limit:usize) -> core::result::Result<Option<Vec<u8>>, String> {
+        let deadline = Deadline::from_now(Duration::from_secs(10));
+        let mut d = self.directory()?;
+        let mut f = match d.open(name, open_flags::READ, deadline) {
+            Ok(f) => f,
+            Err(filesystem::FileError::NotFound) => return Ok(None),
+            Err(e) => return Err(format!("open {e:?}")),
+        };
+        f.read_to_end(limit, deadline).map(Some).map_err(|e| format!("read {e:?}"))
+    }
+
+    pub(crate) fn replace_private(&mut self, name:&str, pending:&str, bytes:&mut [u8]) -> core::result::Result<(),String> {
+        let deadline = Deadline::from_now(Duration::from_secs(10));
+        let mut directory = self.directory()?;
+        let mut stage = DirectoryStage { directory: &mut directory, deadline, file: None };
+        replace_into(&mut stage,name,pending,bytes)
     }
 
     /// Writes the links whole through a staged file: a new file with its own permissions, synced,
@@ -223,20 +234,24 @@ const PENDING: &str = "links.pending";
 /// The staged write itself, over any [`Stage`].
 pub fn save_into<S: Stage>(stage: &mut S, links: &[Link]) -> core::result::Result<(), String> {
     let mut bytes = encode(links).map_err(|e| format!("encode {e:?}"))?;
+    replace_into(stage, FILE, PENDING, &mut bytes)
+}
+
+fn replace_into<S:Stage>(stage:&mut S,name:&str,pending:&str,bytes:&mut [u8]) -> core::result::Result<(),String> {
     let result = (|| {
         // A leftover from an interrupted save is a half-written secret: gone before anything else.
-        stage.remove(PENDING)?;
-        stage.create(PENDING)?;
-        stage.write(&bytes)?;
+        stage.remove(pending)?;
+        stage.create(pending)?;
+        stage.write(bytes)?;
         stage.sync_file()?;
         // Only a synced file is renamed over the old one: a rename of unsynced bytes could leave
         // neither the old key nor the new one.
-        stage.rename(PENDING, FILE)?;
+        stage.rename(pending, name)?;
         stage.sync_directory()
     })();
     // Whatever failed, the staged file does not stay behind.
     if result.is_err() {
-        let _ = stage.remove(PENDING);
+        let _ = stage.remove(pending);
     }
     bytes.fill(0);
     result

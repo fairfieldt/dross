@@ -62,6 +62,7 @@ impl Channel for Datagrams {
     fn failed(&self) -> bool {
         self.failed
     }
+    fn pairing_draw(&mut self)->Option<u32>{let mut b=[0;4];sys::random(&mut b).ok()?;Some(u32::from_le_bytes(b))}
     fn random(&mut self, out: &mut [u8]) {
         let _ = sys::random(out);
     }
@@ -98,6 +99,13 @@ fn main(boot: Handle) -> i32 {
     let names = b.value("names") != Some("0");
     let discovery = DiscoveryConfig { names, ..DiscoveryConfig::new() };
     let backend = Switched::new(link, switch, BackendKind::UsbHci, sys::clock()).with_discovery(discovery);
+    let mut seat=b.handle("seat").map(|h|dross_rt::seat::Seat::new(h,"btd",supervisor.start()));
+    let mut last=[0;8];
+    let backend=if let (Some(_),Some(store))=(&seat,b.handle("store")){
+        // SAFETY: btd takes this private broker view once; neither the seat nor BTCT receives it.
+        let store=oscar_bluetooth_control::links::Files::new(Some(unsafe{OwnedHandle::from_raw(store)}),supervisor.start()>1);
+        backend.with_classic_input(alloc::rc::Rc::new(core::cell::RefCell::new(store)))
+    }else{backend};
     let mut owner: Owner = Controller::new(backend);
     println!("btd: serving bluetooth/control (run {}); power {}{}", supervisor.start(),
         if has_switch { "through acpid's switch" } else { "on while a controller is there (no switch)" },
@@ -105,6 +113,7 @@ fn main(boot: Handle) -> i32 {
     let mut power = None;
     loop {
         if supervisor.supervised() && supervisor.stop_requested() {
+            if let Some(s)=&mut seat {s.mouse(0,0,0,0);let _=s.release_reset_hid(true,true,sys::after_ms(100));}
             println!("btd: stopping");
             return 0;
         }
@@ -121,6 +130,19 @@ fn main(boot: Handle) -> i32 {
             }
         }
         let now_power = owner.backend().power();
+        if let Some(s)=&mut seat {
+            use oscar_bluetooth_control::host::Input;
+            if notes.iter().any(|n|matches!(n,oscar_bluetooth_control::switched::Note::Present(_)|oscar_bluetooth_control::switched::Note::Lost)) || now_power!=Power::On && power==Some(Power::On) {
+                s.keyboard(&[0;8],&last);s.mouse(0,0,0,0);last=[0;8];
+            }
+            if let Some(h)=owner.backend().host(){
+                for report in h.input() {
+                    match report {Input::Keyboard(keys)=>{s.keyboard(&keys,&last);last=keys;},
+                        Input::Mouse{buttons,dx,dy,wheel}=>s.mouse(buttons,dx,dy,wheel)}
+                }
+            }
+            let _=s.flush();
+        }
         if power != Some(now_power) {
             power = Some(now_power);
             println!("btd: status: power {}", match now_power {

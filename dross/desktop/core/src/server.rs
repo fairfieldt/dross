@@ -12,7 +12,7 @@ pub use power::{HOLD_NS, LOCK_FACE_NS, PowerKey};
 pub use desktop::{AppIcon, CLOCK_PRESS};
 pub use home::{HomeApp, HomeLayout, MAX_HOME_APPS, TOUCH, Target, home_apps, label_lines};
 use crate::{
-    canvas::{Canvas, Clipped, Painter, Rect},
+    canvas::{Canvas, Painter, Rect, Screen},
     composer::{Composed, TestComposer},
     pixels::{self, Engine, Format},
     keyboard::Keyboard,
@@ -2112,15 +2112,9 @@ impl Server {
     }
     /// Repaints what changed. Returns the screen and the rectangles that now differ.
     pub fn render_damage(&mut self) -> (&Canvas, Vec<Rect>) {
-        if !self.screen_valid {
-            self.damage.clear();
-            self.damage.push(self.screen.bounds());
-            self.screen_valid = true;
-        }
-        self.first_frame = false;
-        let damage = core::mem::take(&mut self.damage);
+        let damage = self.take_damage();
+        let cursor = self.painted_cursor();
         for rect in &damage {
-            let cursor = self.painted_cursor();
             Self::paint_visible(
                 &self.windows,
                 self.focus,
@@ -2134,6 +2128,41 @@ impl Server {
         }
         (&self.screen, damage)
     }
+    /// As `render_damage`, through a display's 2D engine (`accel`), which puts it on the screen. The screen canvas then
+    /// holds only what the CPU drew; the damage comes back for the frame's accounting. On the engine's failure the
+    /// screen is unknown: the caller draws everything again, without it.
+    pub fn render_damage_accelerated<E: crate::accel::Engine>(
+        &mut self,
+        accel: &mut crate::accel::Accel,
+        engine: &mut E,
+    ) -> (Result<crate::accel::Counts, crate::accel::Counts>, Vec<Rect>) {
+        let damage = self.take_damage();
+        let cursor = self.painted_cursor();
+        let mut frame = accel.frame(engine, &mut self.screen);
+        for rect in &damage {
+            Self::paint_visible(
+                &self.windows,
+                self.focus,
+                self.pointer,
+                cursor,
+                &self.text_seat,
+                &self.desktop,
+                (&mut frame, *rect),
+                3,
+            );
+        }
+        (frame.finish(), damage)
+    }
+    /// What the next frame repaints: all of the screen, if it isn't what was last drawn.
+    fn take_damage(&mut self) -> Vec<Rect> {
+        if !self.screen_valid {
+            self.damage.clear();
+            self.damage.push(self.screen.bounds());
+            self.screen_valid = true;
+        }
+        self.first_frame = false;
+        core::mem::take(&mut self.damage)
+    }
 
     /// Windows are opaque: what lies under the topmost one showing in part of `rect` can't show there. That part
     /// starts at that window; the rest of `rect`, up to four rectangles, goes around again, `depth` more times.
@@ -2144,28 +2173,21 @@ impl Server {
         cursor: Option<Cursor>,
         seat: &text_input::TextSeat,
         desktop: &desktop::Desktop,
-        target: (&mut Canvas,Rect),
+        target: (&mut impl Screen,Rect),
         depth: u32,
     ) {
         let(screen,rect)=target;
-        let band = screen.height() as i32 - desktop::TASKBAR_H as i32;
+        let band = screen.bounds().h as i32 - desktop::TASKBAR_H as i32;
         if seat.mobile || seat.visible || !desktop.switcher.is_empty() || rect.y >= band {
-            let mut clipped = Clipped {
-                canvas: screen,
-                clip: rect,
-            };
-            Self::paint_scene(windows, focus, pointer, cursor, seat, desktop, &mut clipped);
+            Self::paint_scene(windows, focus, pointer, cursor, seat, desktop, &mut screen.clipped(rect));
             return;
         }
         // The taskbar's band is painted whole, and what lies above it as any other part of the screen: a window that
         // reaches into the band is still only itself above it.
         let bottom = rect.y + rect.h as i32;
         if bottom > band {
-            let mut clipped = Clipped {
-                canvas: &mut *screen,
-                clip: Rect::new(rect.x, band, rect.w, (bottom - band) as u32),
-            };
-            Self::paint_scene(windows, focus, pointer, cursor, seat, desktop, &mut clipped);
+            let strip = Rect::new(rect.x, band, rect.w, (bottom - band) as u32);
+            Self::paint_scene(windows, focus, pointer, cursor, seat, desktop, &mut screen.clipped(strip));
             let above = Rect::new(rect.x, rect.y, rect.w, (band - rect.y) as u32);
             Self::paint_visible(windows, focus, pointer, cursor, seat, desktop, (screen, above), depth);
             return;
@@ -2175,19 +2197,11 @@ impl Server {
             part.w != 0 && part.h != 0
         });
         let Some(top) = top.filter(|_| depth != 0) else {
-            let mut clipped = Clipped {
-                canvas: screen,
-                clip: rect,
-            };
-            Self::paint_scene(windows, focus, pointer, cursor, seat, desktop, &mut clipped);
+            Self::paint_scene(windows, focus, pointer, cursor, seat, desktop, &mut screen.clipped(rect));
             return;
         };
         let inside = windows[top].opaque().intersect(rect);
-        let mut clipped = Clipped {
-            canvas: screen,
-            clip: inside,
-        };
-        Self::paint_windows(&windows[top..], focus, pointer, cursor, seat, desktop, &mut clipped);
+        Self::paint_windows(&windows[top..], focus, pointer, cursor, seat, desktop, &mut screen.clipped(inside));
         let (right, bottom) = (rect.x + rect.w as i32, rect.y + rect.h as i32);
         let (in_right, in_bottom) = (inside.x + inside.w as i32, inside.y + inside.h as i32);
         for rest in [

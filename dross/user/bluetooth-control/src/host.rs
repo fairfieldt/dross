@@ -18,6 +18,8 @@ pub trait Link {
     fn recv(&mut self) -> Option<(PacketType, Vec<u8>)>;
     /// Random bytes, for the private address used while scanning.
     fn random(&mut self, out: &mut [u8]);
+    /// Fresh kernel entropy for pairing. A transport without that capability fails closed.
+    fn pairing_draw(&mut self) -> Option<u32> { None }
     /// The link is gone for good (its transport failed): nothing sent will arrive and nothing
     /// more will be received. [`HostBackend::poll`] then treats the host as broken without
     /// waiting for its timeouts and stops using the link.
@@ -87,6 +89,8 @@ pub struct HostBackend<L: Link> {
     queued: Option<Procedure>,
     /// The controller does LE (bt-host's `ControllerInfo::le`), once start-up has said.
     le: Option<bool>,
+    pub(crate) classic_store: Option<classic_input::Storage>,
+    classic: Option<classic_input::Profile>,
 }
 
 /// Scanning while waiting for paired devices: 30 ms of every 160 ms, a fifth of the radio's time
@@ -162,6 +166,7 @@ impl<L: Link> HostBackend<L> {
             held: Vec::new(),
             queued: None,
             le: None,
+            classic_store: None, classic: None,
         }
     }
 
@@ -208,6 +213,7 @@ impl<L: Link> HostBackend<L> {
     }
     /// Reports from the connected keyboard or mouse since the last call, oldest first.
     pub fn input(&mut self) -> Vec<Input> {
+        if let Some(p)=&mut self.classic { self.input.append(&mut p.input); }
         core::mem::take(&mut self.input)
     }
 
@@ -419,6 +425,7 @@ impl<L: Link> HostBackend<L> {
 
     /// The controller's state is unknown: what a broken host leaves (see [`HostEvent::Failed`]).
     fn lost(&mut self) {
+        if let Some(mut p)=self.classic.take() {p.end(false); self.input.append(&mut p.input);}
         self.ready = false;
         self.power = Power::Unknown;
         if self.state == DiscoveryState::Running {
@@ -463,6 +470,7 @@ impl<L: Link> HostBackend<L> {
             let _ = self.host.start(ms);
         }
         while let Some((kind, packet)) = self.link.recv() {
+            if let Some(c)=self.classic.as_mut(){ c.receive(kind,&packet,ms,self.host.state()==State::Ready); }
             let _ = self.host.handle_packet(ms, kind, &packet);
         }
         if self.link_down() {
@@ -475,6 +483,7 @@ impl<L: Link> HostBackend<L> {
                     self.ready = true;
                     self.power = self.target;
                     self.le = Some(info.le);
+                    self.classic=self.classic_store.clone().and_then(|store|classic_input::Profile::open(store,info));
                     // A BR/EDR peer knows this machine by the controller's own address.
                     if self.address.is_none() {
                         self.address = self.host.public_address().map(|a| a.0);
@@ -491,6 +500,13 @@ impl<L: Link> HostBackend<L> {
                 }
                 HostEvent::DiscoveryComplete { devices, reports, rssi, rssi_unavailable, .. } => {
                     self.found = devices.iter().take(MAX_DISCOVERED).map(device).collect();
+                    if let Some(c)=&self.classic {
+                        let paired=c.devices();
+                        for d in &mut self.found {
+                            if !c.available(d) {d.flags &= !flag::CONNECTABLE}
+                            if paired.iter().any(|b|b.id==d.id){d.flags |= flag::PAIRED}
+                        }
+                    }
                     self.state = DiscoveryState::Complete;
                     let classic = self.found.iter().filter(|d| d.id.transport == Transport::Classic).count();
                     let le = self.found.len() - classic;
@@ -562,6 +578,14 @@ impl<L: Link> HostBackend<L> {
                 }
             }
         }
+        if let Some(c)=&mut self.classic {
+            c.tick(ms);
+            if let Some(mut cmd)=self.host.classic_command(||c.command(ms)) {
+                let ok=self.link.send(PacketType::Command,&cmd); cmd.fill(0);
+                if !ok {c.end(true)}
+            }
+            while let Some(acl)=c.acl(){if !self.link.send(PacketType::Acl,&acl){c.end(true);break}}
+        }
         while let Some(out) = self.host.poll_transmit() {
             self.link.send(out.kind, &out.bytes);
         }
@@ -572,15 +596,15 @@ impl<L: Link> HostBackend<L> {
 impl<L: Link> Backend for HostBackend<L> {
     fn description(&self) -> Description {
         let ready = self.ready && !self.link_failed && self.host.state() != State::Broken;
-        // A controller without LE finds BR/EDR devices; pairing them is not here yet.
+        // A pre-LE controller offers classic input only with the owner’s private store and seat.
         let le = self.le != Some(false);
         Description {
             backend: self.kind,
             readiness: if ready { Readiness::Ready } else { Readiness::Unavailable },
-            // LE pairing and connections; BR/EDR devices are found but not yet paired.
             operations: match (ready, le) {
                 (false, _) => 0,
                 (true, true) => operation::ALL,
+                (true,false) if self.classic.is_some()=>operation::ALL,
                 (true, false) => operation::DISCOVER | operation::POWER,
             },
             transports: if le && self.discovery.le_ms != 0 { transports::LE } else { 0 }
@@ -613,6 +637,7 @@ impl<L: Link> Backend for HostBackend<L> {
         Ok(())
     }
     fn start_discovery(&mut self, _now: u64) -> Result<()> {
+        if self.classic.as_ref().is_some_and(|c|c.busy()){return Err(Error::WouldBlock)}
         if self.power != Power::On {
             return Err(Error::BadState);
         }
@@ -627,10 +652,16 @@ impl<L: Link> Backend for HostBackend<L> {
     }
     /// LE devices only: connects, then pairs (a keyboard gets a passkey to type). One at a time.
     fn pair(&mut self, id: DeviceId, now: u64) -> Result<()> {
+        if let Some(c)=&mut self.classic {
+            if self.host.state()!=State::Ready || self.wanted || c.busy(){return Err(Error::WouldBlock)}
+            let d=self.found.iter().find(|d|d.id==id&&d.flags&flag::CONNECTABLE!=0).ok_or(Error::Unsupported)?;
+            let pin=(0..8).find_map(|_|bt_host::hidp::security::display_pin(self.link.pairing_draw()?)).ok_or(Error::Unavailable)?;
+            return c.pair(*d,pin,now/1_000_000)
+        }
         if self.power != Power::On || self.link_failed {
             return Err(Error::BadState);
         }
-        // BR/EDR pairing (legacy PIN or simple pairing for input devices) is not here yet; nor anything LE without LE.
+        // The remaining path is LE only; it never pairs a BR/EDR peer as if it were an LE one.
         if id.transport != Transport::Le || self.le == Some(false) {
             return Err(Error::Unsupported);
         }
@@ -655,10 +686,15 @@ impl<L: Link> Backend for HostBackend<L> {
         Ok(())
     }
     fn pairing(&self) -> Pairing {
+        if let Some(c)=&self.classic{return c.pairing}
         self.pairing
     }
     /// Legacy pairing has no numeric comparison: the only answer is a refusal, which cancels.
     fn confirm(&mut self, accept: bool, now: u64) -> Result<()> {
+        if let Some(c)=&mut self.classic {
+            if !accept && c.pairing.state==PairingState::DisplayPasskey {c.end(true);return Ok(())}
+            return Err(Error::BadState)
+        }
         if accept || !matches!(self.pairing.state, PairingState::InProgress | PairingState::DisplayPasskey) {
             return Err(Error::BadState);
         }
@@ -669,6 +705,10 @@ impl<L: Link> Backend for HostBackend<L> {
         Ok(())
     }
     fn connect(&mut self, id: DeviceId, now: u64) -> Result<()> {
+        if let Some(c)=&mut self.classic {
+            if self.host.state()!=State::Ready || self.wanted{return Err(Error::WouldBlock)}
+            return c.connect(id,now/1_000_000)
+        }
         if self.power != Power::On || self.link_failed {
             return Err(Error::BadState);
         }
@@ -696,6 +736,7 @@ impl<L: Link> Backend for HostBackend<L> {
         Ok(())
     }
     fn disconnect(&mut self, id: DeviceId, now: u64) -> Result<()> {
+        if let Some(c)=&mut self.classic{return c.disconnect(id)}
         if self.connected != Some(id) {
             return Err(Error::BadState);
         }
@@ -707,6 +748,7 @@ impl<L: Link> Backend for HostBackend<L> {
         Ok(())
     }
     fn forget(&mut self, id: DeviceId) -> Result<()> {
+        if let Some(c)=&mut self.classic{return c.forget(id)}
         let at = self.bonds.iter().position(|(d, _)| d.id == id).ok_or(Error::BadState)?;
         self.bonds.remove(at);
         self.bonds_changed = true;
@@ -717,6 +759,7 @@ impl<L: Link> Backend for HostBackend<L> {
         Ok(())
     }
     fn devices(&self) -> Vec<Device> {
+        if let Some(c)=&self.classic{return c.devices()}
         self.bonds
             .iter()
             .map(|(d, _)| {
