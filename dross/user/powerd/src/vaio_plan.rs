@@ -36,7 +36,14 @@ pub const PC: &[&str] = &[
     "pci",
 ];
 #[derive(Debug, PartialEq, Eq)]
+pub enum Mode {
+    Check,
+    Rehearse,
+    Sleep,
+}
+#[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
+    Rehearsed,
     Ready,
     Denied,
     Resumed,
@@ -48,10 +55,10 @@ pub trait Io {
     fn firmware_check(&mut self) -> bool;
     /// On known failure firmware is still reachable and can abort.
     fn prepare(&mut self) -> Status;
-    fn enter(&mut self) -> Outcome;
+    fn kernel(&mut self, rehearse: bool) -> Outcome;
     fn finish(&mut self, woke: bool) -> bool;
 }
-pub fn attempt(io: &mut impl Io, owners: &[&str], check_only: bool) -> Outcome {
+pub fn attempt(io: &mut impl Io, owners: &[&str], mode: Mode) -> Outcome {
     if !io.firmware_check() {
         return Outcome::Denied;
     }
@@ -60,7 +67,7 @@ pub fn attempt(io: &mut impl Io, owners: &[&str], check_only: bool) -> Outcome {
             return Outcome::Denied;
         }
     }
-    if check_only {
+    if mode == Mode::Check {
         return Outcome::Ready;
     }
     let mut parked = 0;
@@ -74,7 +81,7 @@ pub fn attempt(io: &mut impl Io, owners: &[&str], check_only: bool) -> Outcome {
     let prepared = parked == owners.len();
     let outcome = if prepared {
         match io.prepare() {
-            Status::Done => io.enter(),
+            Status::Done => io.kernel(mode == Mode::Rehearse),
             Status::Refused => Outcome::Denied,
             Status::Uncertain => Outcome::Retained,
         }

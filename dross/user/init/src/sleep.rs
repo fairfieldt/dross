@@ -44,7 +44,9 @@ pub fn changing() -> Change {
 pub fn retained() -> bool {
     USERS.load(SeqCst) == EXCLUSIVE
 }
-pub fn request(check: bool) -> i32 {
+pub fn request(op: dross_rt::initctl::Op) -> i32 {
+    use dross_rt::initctl::Op;
+    let check = op == Op::SleepCheck;
     let ch = Handle(CHANNEL.load(SeqCst));
     if ch.0 == 0 || !SESSION.load(SeqCst) {
         return STATUS_FAILED;
@@ -60,7 +62,12 @@ pub fn request(check: bool) -> i32 {
     }
     let epoch = sys::clock().max(1);
     let mut b = [0; 16];
-    b[..4].copy_from_slice(if check { b"S3CK" } else { b"S3GO" });
+    b[..4].copy_from_slice(match op {
+        Op::SleepCheck => b"S3CK",
+        Op::SleepPark => b"S3PC",
+        Op::Sleep => b"S3GO",
+        _ => unreachable!(),
+    });
     b[8..].copy_from_slice(&epoch.to_le_bytes());
     let mut r = [0; 17];
     // The ordinary VAIO graph is in its final session wait, not still
@@ -76,7 +83,8 @@ pub fn request(check: bool) -> i32 {
         ) {
             Ok((16, 0)) if r[4..16] == b[4..] => match &r[..4] {
                 b"S3OK" if check => Some(0),
-                b"S3UP" if !check => Some(0),
+                b"S3PC" if op == Op::SleepPark => Some(0),
+                b"S3UP" if op == Op::Sleep => Some(0),
                 b"S3NS" | b"S3NO" => Some(STATUS_FAILED),
                 _ => None,
             },

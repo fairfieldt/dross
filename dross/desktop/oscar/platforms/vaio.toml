@@ -95,7 +95,8 @@ boot-staging = "/disk"
 # `ethernet2` is the bridge's link (usbd's CDC-ECM). `bootview` is filedisk's read-only view of
 # the slots for boot-image, which serves the booted image's paged files on `bootimage` (the resource service) and
 # `bootimage2` (boot-update).
-channels = ["channel seat 6", "channel ethernet", "channel ethernet2", "channel ata", "channel disk", "channel bootslots",
+channels = ["channel s3-window", "channel s3-audio", "channel s3-net", "channel s3-btd", "channel s3-radeon", "channel s3-boot-image", "channel s3-fsd", "channel s3-atad", "channel s3-i8042", "channel s3-ohci-14", "channel s3-ohci-0f", "channel s3-pci", "channel s3-camera", "channel s3-boot-update", "channel s3-watchdog", "channel s3-filedisk", "channel s3-ec", "channel s3-acpi",
+            "channel seat 6", "channel ethernet", "channel ethernet2", "channel ata", "channel disk", "channel bootslots",
             "channel bootfiles", "channel trialok", "channel trialbooted", "channel trialrestart", "channel usb-0f-taken",
             "channel usb-14-taken", "channel bios-usb", "channel acpi-routed", "channel acpi-events",
             "channel acpi-battery", "channel poweradmin", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
@@ -104,6 +105,8 @@ channels = ["channel seat 6", "channel ethernet", "channel ethernet2", "channel 
             "channel acpi-camera", "channel camera-microcode", "channel camadmin",
             "channel activity", "channel bootview", "channel bootimage", "channel bootimage2", "channel hci", "channel btadmin", "channel btstore", "channel seatinjectadmin", "channel engine"]
 drivers = [
+    "ioport s3-rtc 0x70 2",
+    "physical s3-mailbox 0x06efc000 0x1000",
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
     # (`@resource/system=system-reset`: ACPI's reset register and S5, i586/README.md). init's bounded drain before it
@@ -112,7 +115,7 @@ drivers = [
     # (`cpu-performance`) at the top for 1.5 s after each input or report of sustained drawing from the window server
     # (`activity`), and otherwise has the whole range leaning to performance on the charger, economy on battery
     # (user/powerd/src/cpu_performance.rs).
-    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @trialrestart=power-menu/boot-update @initctl-power=system/initctl @acpi-events=events @acpi-battery=smc @poweradmin=services/broker-admin @resource/cpu-performance=cpu-performance @activity=activity",
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @trialrestart=power-menu/boot-update @initctl-power=system/initctl @acpi-events=events @acpi-battery=smc @poweradmin=services/broker-admin @resource/cpu-performance=cpu-performance @activity=activity @initctl-s3=init-s3 @s3-acpi=s3-acpi %wake-vector=$pm-wake-vector %s3-profile=sony-c1msx @s3-window=s3/window @s3-audio=s3/audio @s3-net=s3/net @s3-btd=s3/btd @s3-radeon=s3/radeon @s3-boot-image=s3/boot-image @s3-fsd=s3/fsd @s3-atad=s3/atad @s3-i8042=s3/i8042 @s3-ohci-14=s3/ohci-14 @s3-ohci-0f=s3/ohci-0f @s3-pci=s3/pci @s3-camera=s3/camera @s3-boot-update=s3/boot-update @s3-watchdog=s3/watchdog @s3-filedisk=s3/filedisk @s3-ec=s3/ec",
     "require powerready 5000 7265616479",
     # ACPI (user/acpid, `pc.rs`): the SCI on line 9, which every PCI function shares; the EC (ports 0x62 and 0x66) with
     # the battery, the adapter, the lid, the power button and the panel's backlight (`brightness`, the settings
@@ -125,7 +128,7 @@ drivers = [
     "ioport acpi-smi 0xb1 1", "ioport acpi-pm 0x8000 0x40", "ioport acpi-pm1 0x8084 4", "ioport acpi-ec-data 0x62 1",
     "ioport acpi-ec-command 0x66 1", "ioport acpi-exca 0x3e0 2", "ioport acpi-spic 0x1080 0x20", "gsi acpi-sci 9 1",
     "gsi acpi-spic-irq 11 1",
-    "service acpid @acpi=firmware @acpi-smi=ports/0xb1/1 @acpi-pm=ports/0x8000/0x40 @acpi-pm1=ports/0x8084/4 @acpi-ec-data=ports/0x62/1 @acpi-ec-command=ports/0x66/1 @acpi-exca=ports/0x3e0/2 @acpi-spic=ports/0x1080/0x20 @acpi-sci=sci @acpi-spic-irq=spic-irq @acpi-events=events @acpi-battery=battery @acpi-brightness=brightness @acpi-bluetooth=bluetooth @acpi-camera=camera @seat=seat @bios-usb=bios-usb @acpi-routed=pci-routed %machine=sony-c1msx %pci=firmware",
+    "service acpid @acpi=firmware @acpi-smi=ports/0xb1/1 @acpi-pm=ports/0x8000/0x40 @acpi-pm1=ports/0x8084/4 @acpi-ec-data=ports/0x62/1 @acpi-ec-command=ports/0x66/1 @acpi-exca=ports/0x3e0/2 @acpi-spic=ports/0x1080/0x20 @acpi-sci=sci @acpi-spic-irq=spic-irq @acpi-events=events @acpi-battery=battery @acpi-brightness=brightness @acpi-bluetooth=bluetooth @acpi-camera=camera @seat=seat @bios-usb=bios-usb @acpi-routed=pci-routed %machine=sony-c1msx %pci=firmware @s3-ec=s3-owner @s3-acpi=control @s3-rtc=ports/0x70/0x2 %rtc-nmi-mask=0 %wake-vector=$pm-wake-vector @s3-mailbox=sony-s3-mailbox",
     "wait acpi-routed 10000",
     # The two ALi M5237 OHCI controllers, one usbd each (`%controller=BDF`: 0x78 is 00:0f.0, 0xa0 00:14.0). Until both
     # are taken from the BIOS its USB keyboard emulation answers on the i8042's ports and collides with the EC
@@ -138,16 +141,16 @@ drivers = [
     # the file on C:, and a USB stick or the Memory Stick reader has no second fsd to serve it. 00:0f.0's holds `hci`:
     # the Bluetooth module comes up on its root port 2 once acpid powers it (vaio/HARDWARE.md), and usbd serves its HCI
     # function there to btd.
-    "service usbd %service=usbd-0f %controller=0x78 @seat=seat @hci=hci @resource/dma-physical=resource/dma-physical @usb-0f-taken=bios-usb",
-    "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @ethernet=ethernet @ethernet2=ethernet2 %ethernet-adapters=ax88179 %ethernet2-adapters=cdc-ecm @resource/dma-physical=resource/dma-physical @usb-14-taken=bios-usb",
+    "service usbd %service=usbd-0f %controller=0x78 @seat=seat @hci=hci @resource/dma-physical=resource/dma-physical @usb-0f-taken=bios-usb @s3-ohci-0f=s3-owner",
+    "service usbd %service=usbd-14 %controller=0xa0 @seat=seat @ethernet=ethernet @ethernet2=ethernet2 %ethernet-adapters=ax88179 %ethernet2-adapters=cdc-ecm @resource/dma-physical=resource/dma-physical @usb-14-taken=bios-usb @s3-ohci-14=s3-owner",
     "wait usb-0f-taken 10000", "wait usb-14-taken 10000",
     # Bluetooth (user/btd): the shared host over usbd's `hci`, its power through acpid's SPIC switch (`power`), serving
     # `bluetooth/control` (`btadmin`), which Settings reaches. Off at boot, as acpid leaves it; Settings' switch turns it
     # on. While off it holds no host state (user/btd/README.md, "Memory").
-    "service btd @hci=hci @acpi-bluetooth=power @btadmin=services @btstore=store @seat=seat",
+    "service btd @hci=hci @acpi-bluetooth=power @btadmin=services @btstore=store @seat=seat @s3-btd=s3-owner",
     # The keyboard and the stick, on the embedded controller's i8042 interface (user/i8042d).
     "ioport i8042-data 0x60 1", "ioport i8042-command 0x64 1", "gsi i8042-keyboard 1 1", "gsi i8042-pointer 12 1",
-    "service i8042d @i8042-data=data @i8042-command=command @i8042-keyboard=keyboard-irq @i8042-pointer=pointer-irq @seat=seat",
+    "service i8042d @i8042-data=data @i8042-command=command @i8042-keyboard=keyboard-irq @i8042-pointer=pointer-irq @seat=seat @s3-i8042=s3-owner",
     # Qualify Ultra DMA 5 on the M5229 against PIO over 64 MiB; check the first 16 MiB written by
     # reading each command back in PIO. No benchmark writes on a normal boot. See vaio/HARDWARE.md
     # and results/vaio-dma-20261213/qual-desktop.log. Only filedisk gets `ata`, serving two files of D: (the
@@ -158,27 +161,27 @@ drivers = [
     # and serves nothing while Windows is hibernated or a volume dirty. Nothing else may be given `ata` while atad has
     # %writable=1.
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
-    "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @ata=block %writable=1 %stop-ms=15000 %end-stop=1 %dma=udma %dma-proof=131072 %dma-write-proof=32768 @resource/dma-physical=resource/dma-physical",
+    "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @ata=block %writable=1 %stop-ms=15000 %end-stop=1 %dma=udma %dma-proof=131072 %dma-write-proof=32768 @resource/dma-physical=resource/dma-physical @s3-atad=s3-owner",
     # copy3 reads the encoder firmware from this machine’s clean XP system volume. It grants no block access to C:.
-    "service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=5 %writable=1 @bootslots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1 @camera-microcode=copy3 %file3=/WINDOWS/system32/drivers/SONYMCAP.DAT %partition3=1 @bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536",
+    "service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=5 %writable=1 @bootslots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1 @camera-microcode=copy3 %file3=/WINDOWS/system32/drivers/SONYMCAP.DAT %partition3=1 @bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536 @s3-filedisk=s3-owner",
     # The booted image's paged files: boot.bin's `paged/` members, which GRUB never loads (the fonts but NotoSans and
     # NotoSansMono, Regular and Bold), read through filedisk's read-only view of the slots (`view4`, with a 64 KiB
     # window: a fault reads no more) as they are touched (dross_rt::protocol::boot_image), for the resource service
     # (`bootimage`) and boot-update (`bootimage2`), which refuses an install that would remove the clusters it reads.
-    "service boot-image @bootview=image @bootimage=serve @bootimage2=serve2 %slot=$dross-boot-slot",
+    "service boot-image @bootview=image @bootimage=serve @bootimage2=serve2 %slot=$dross-boot-slot @s3-boot-image=s3-owner",
     # The chipset's watchdog, which GRUB arms before it starts a trial image: on a trial start (the kernel's
     # dross-boot-slot, from GRUB) ali-watchdog stops it once boot-update confirms the trial; otherwise it leaves it.
-    "service ali-watchdog %slot=$dross-boot-slot @trialok=trial",
+    "service ali-watchdog %slot=$dross-boot-slot @trialok=trial @s3-watchdog=s3-owner",
     # Both controllers are taken from the BIOS: acpid may have the EC and ask for ACPI mode.
     "send bios-usb taken",
     # The Mobility Radeon M6 and the panel (user/radeond): the panel's own timing from the video BIOS's table, on a
     # surface at the end of video memory, served to the window server as its scanout; and the CRTC's hardware cursor,
     # which shows the window server's pointer (`cursor`), so that moving it composes and copies nothing.
     "physical vbios 0xc0000 0x10000",
-    "service radeond @scanout=scanout @cursor=cursor @boot-log=boot-log @vbios=vbios @engine=engine %console-stride=$display-stride %console-height=$display-height",
+    "service radeond @scanout=scanout @cursor=cursor @boot-log=boot-log @vbios=vbios @engine=engine %console-stride=$display-stride %console-height=$display-height @s3-radeon=s3-owner",
     # The real Motion Eye owner. Only a streaming session reads the SHA-pinned microcode and powers the module.
     # The tray gets status only. The two direct channels stay available across driver restarts.
-    "service mb86393d @camadmin=services @resource/dma-physical=resource/dma-physical @+camera-microcode=microcode @+acpi-camera=spic %stop-ms=5000 %end-stop=1",
+    "service mb86393d @camadmin=services @resource/dma-physical=resource/dma-physical @+camera-microcode=microcode @+acpi-camera=spic %stop-ms=5000 %end-stop=1 @s3-camera=s3-owner",
     # The ALi M5451 and its AC'97 codec (user/audiod, `m5451`): the panel's speakers, the headphone jack and the built-in
     # microphone. audiod registers `audio` (`audioadmin`), which programs reach through the views the launcher has the
     # broker make, and `microphone` with `microphone/state` (`micadmin`); settingsd sets the volume, which the codec
@@ -186,7 +189,7 @@ drivers = [
     # mastering off before either ring runs. Its interrupt is line 9, with every other PCI function's and the SCI. It
     # takes 1.3 MiB of what Memory leaves for apps (1,372 KiB mapped in QEMU, which has no M5451; the machine adds
     # its 32 KiB of rings): user/audiod/test-m5451-qemu.py.
-    "service audiod @audioadmin=services @micadmin=microphone @audiocontrol=control @resource/dma-physical=resource/dma-physical",
+    "service audiod @audioadmin=services @micadmin=microphone @audiocontrol=control @resource/dma-physical=resource/dma-physical @s3-audio=s3-owner",
     # The test injector (vaio/perf): scripted keys and pointer onto the seat for a root shell's /dev/seat-inject, which
     # reaches it through the broker's view for unixd. Root's alone; it writes nothing unless a script asks.
     "service oscar-seat-inject @seat=seat @seatinjectadmin=services",
@@ -198,16 +201,16 @@ broker = "@poweradmin=admin/power @camadmin=admin/camera @audioadmin=admin/audio
 # The panel's backlight, through acpid (EC register 0x96), and the volume, through audiod.
 settingsd = "@acpi-brightness=display-brightness @audiocontrol=volume"
 # boot-update's staging files: the data disk's root (boot-staging).
-fsd = "%bluetooth-root=/bluetooth @bootfiles=files %files-channel-root=/"
+fsd = "%bluetooth-root=/bluetooth @bootfiles=files %files-channel-root=/ @s3-fsd=s3-owner"
 # netd is netstack3's unix-netd (unix/build.py --arch i586): link 1 on the AX88179 that usbd serves as `ethernet`, at
 # the cable's fixed address (the controller is 192.168.77.1/24 on its end, vaio/xp.py's SELF, and XP has 192.168.77.2
 # too), so `cargo xtask install|run|stop vaio` find Dross with no DHCP server on the cable; link 2 on the bridge's
 # `ethernet2`, by DHCP. The default route and DNS are link 2's lease.
-netd = "%ip=192.168.77.2 %prefix=24 %hostname={hostname} @ethernet2=ethernet2 %dhcp2=1"
+netd = "%ip=192.168.77.2 %prefix=24 %hostname={hostname} @ethernet2=ethernet2 %dhcp2=1 @s3-net=s3-owner"
 launcher = "@powermenu=power-menu"
 # The scanout, and the M6's hardware cursor: the pointer moves without a frame. The window server reports input and
 # sustained drawing to powerd on `activity` (the CPU's hold).
-session = "@scanout=scanout @cursor=cursor @activity=activity @engine=engine"
+session = "@scanout=scanout @cursor=cursor @activity=activity @engine=engine @s3-window=s3-owner"
 # The boot slots, once the session is up: boot-update installs an image ship_boot.py staged on the data disk, as a trial,
 # and on a trial start (dross-boot-slot) confirms it once init says it booted OK, or puts the slots back on the start
 # after one that failed (slot `previous` with the trial marker still there). Booted OK: every line before passed and
@@ -216,7 +219,7 @@ session = "@scanout=scanout @cursor=cursor @activity=activity @engine=engine"
 # after USB; GRUB then finds the trial tried and loads the previous image. The watchdog stays for a trial that hangs.
 # Nothing staged and no trial: it only reads and reports.
 after-session = [
-    "service boot-update @+bootslots=block @+bootfiles=files %command=apply %slot=$dross-boot-slot @trialok=watchdog @trialbooted=booted @trialrestart=restart @+bootimage2=boot-image",
+    "service boot-update @+bootslots=block @+bootfiles=files %command=apply %slot=$dross-boot-slot @trialok=watchdog @trialbooted=booted @trialrestart=restart @+bootimage2=boot-image @s3-boot-update=s3-owner",
     "check /bin/busybox 0 sh /etc/booted-ok.sh",
     "send trialbooted ok",
 ]

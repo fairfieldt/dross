@@ -109,9 +109,9 @@ fn connection(channel: Handle, pid: u32, system: Handle) {
         return;
     }
     match request.op {
-        Op::Sleep | Op::SleepCheck => {
+        Op::Sleep | Op::SleepCheck | Op::SleepPark => {
             println!("initctl: {:?} by pid {pid}", request.op);
-            let status = crate::sleep::request(request.op == Op::SleepCheck);
+            let status = crate::sleep::request(request.op);
             reply(&Record::done(status));
         }
         Op::List => {

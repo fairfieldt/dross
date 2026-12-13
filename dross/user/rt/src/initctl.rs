@@ -60,6 +60,7 @@ pub enum Op {
     Memory = 8,
     SleepCheck = 9,
     Sleep = 10,
+    SleepPark = 11,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,6 +87,7 @@ impl Request {
             8 => Op::Memory,
             9 => Op::SleepCheck,
             10 => Op::Sleep,
+            11 => Op::SleepPark,
             _ => return None,
         };
         let flags = word(8);
@@ -175,7 +177,7 @@ mod tests {
         assert_eq!(Request::decode(&request(8, 0, b"fsd")), None);
         assert_eq!(Request::decode(&request(9, 0, b"")).unwrap().op, Op::SleepCheck);
         assert_eq!(Request::decode(&request(10, 0, b"")).unwrap().op, Op::Sleep);
-        assert_eq!(Request::decode(&request(11, 0, b"")), None);
+        assert_eq!(Request::decode(&request(12, 0, b"")), None);
         assert_eq!(Request::decode(&request(1, 0, b"")[..63]), None);
         let mut magic = request(1, 0, b"");
         magic[0] = b'X';

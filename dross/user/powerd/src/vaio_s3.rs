@@ -8,7 +8,7 @@ use dross_rt::{
     protocol::vaio_sleep::{Op, Request, Status},
     sys,
 };
-use powerd::vaio_plan::{self, Io, Outcome};
+use powerd::vaio_plan::{self, Io, Mode, Outcome};
 
 fn exchange<const N: usize>(ch: Handle, bytes: &[u8], deadline: u64) -> Result<[u8; N], Error> {
     sys::channel_write(ch, bytes, &[])?;
@@ -99,7 +99,7 @@ impl Io for Control<'_> {
             s
         }
     }
-    fn enter(&mut self) -> Outcome {
+    fn kernel(&mut self, rehearse: bool) -> Outcome {
         let ch = self.b.handle("system-reset").unwrap();
         for op in [pm::PREFLIGHT, pm::ENTER] {
             self.req.operation = op;
@@ -110,6 +110,9 @@ impl Io for Control<'_> {
             println!("powerd: S3 kernel op {op}: {flags:?}");
             match flags {
                 Ok(pm::PRE_ENTRY_REFUSED) => return Outcome::Denied,
+                Ok(pm::KERNEL_READY) if op == pm::PREFLIGHT && rehearse => {
+                    return Outcome::Rehearsed;
+                }
                 Ok(pm::KERNEL_READY) if op == pm::PREFLIGHT => continue,
                 Ok(pm::KERNEL_READY) => return Outcome::NoSleep,
                 Ok(flags) if op == pm::ENTER && flags == pm::KERNEL_READY | pm::RESUMED => {
@@ -130,9 +133,10 @@ pub fn step(b: &Bootstrap, ch: Handle, running: bool) {
     let Ok((16, 0)) = sys::channel_read(ch, &mut bytes, &mut [], 0) else {
         return;
     };
-    let check = match &bytes[..4] {
-        b"S3CK" => true,
-        b"S3GO" => false,
+    let mode = match &bytes[..4] {
+        b"S3CK" => Mode::Check,
+        b"S3PC" => Mode::Rehearse,
+        b"S3GO" => Mode::Sleep,
         _ => return,
     };
     let epoch = q(&bytes, 8);
@@ -166,11 +170,12 @@ pub fn step(b: &Bootstrap, ch: Handle, running: bool) {
                 ..Default::default()
             },
         };
-        vaio_plan::attempt(&mut io, names, check)
+        vaio_plan::attempt(&mut io, names, mode)
     };
     println!("powerd: S3 epoch {epoch}: {outcome:?}");
     bytes[..4].copy_from_slice(match outcome {
         Outcome::Ready => b"S3OK",
+        Outcome::Rehearsed => b"S3PC",
         Outcome::Resumed => b"S3UP",
         Outcome::Denied => b"S3NO",
         Outcome::NoSleep => b"S3NS",
