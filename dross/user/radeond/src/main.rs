@@ -880,8 +880,7 @@ fn main(boot: Handle) -> i32 {
                         let bytes = b.value_u64("staging").unwrap_or(STAGING_BYTES);
                         match Staging::start(chip, &device, resource, bytes) {
                             Ok(staging) => {
-                                println!("radeond: gart: {} KiB of staging memory at {:#x}, the window at {:#x}..={:#x} \
-                                          (MC_AGP_LOCATION {:#x}), its table at {:#x}", bytes / 1024, staging.physical,
+                                println!("radeond: gart: {} KiB of staging memory at {:#x}, the window at {:#x}..={:#x}                                           (MC_AGP_LOCATION {:#x}), its table at {:#x}", bytes / 1024, staging.physical,
                                          staging.aperture.start, staging.aperture.end(),
                                          chip.read(gart::reg::MC_AGP_LOCATION), staging.table);
                                 Some(staging)
