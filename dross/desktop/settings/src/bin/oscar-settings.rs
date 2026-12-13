@@ -20,7 +20,7 @@ use oscar_intl::Intl;
 use oscar_panels::wifi::Wifi;
 use oscar_settings::{
     ASK_MS, Given, HEIGHT, LEAST_HEIGHT, LEAST_WIDTH, LOOK_MS, Machine, Page, Request, Search, Settings, WIDTH, m,
-    pages::about,
+    pages::{about, bluetooth::DescriptionCache},
 };
 use dross_rt::protocol::{directory, schema::PROTOCOL_SETTINGS};
 use oscar_settingsd::{
@@ -51,7 +51,7 @@ const WIFI_SET_MS: u64 = 8000;
 /// isn't responding from then on.
 struct Bluetooth {
     client: Option<oscar_bluetooth_control::client::Client>,
-    description: Option<Description>,
+    description: DescriptionCache,
     /// The search being read, by its generation.
     search: Option<u64>,
 }
@@ -65,9 +65,10 @@ impl Bluetooth {
         let pairing = self.client.as_mut()?.pairing(soon());
         self.keep(pairing).ok()
     }
-    fn status(&mut self) -> Option<Status> {
-        let status = self.client.as_mut()?.status(soon());
-        self.keep(status).ok()
+    fn radio(&mut self) -> (Option<Description>, Option<Status>) {
+        let status = self.client.as_mut().map(|client| client.status(soon())).and_then(|s| self.keep(s).ok());
+        let description = self.description.update(status, || self.client.as_mut()?.describe(soon()).ok());
+        (description, status)
     }
     /// Drops the client when the service has gone; a refusal leaves it.
     fn keep<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
@@ -207,7 +208,7 @@ fn main(bootstrap: Handle) -> i32 {
     // SAFETY, for each: the launcher gave this one handle to this program.
     let client = b.handle("bluetooth").map(|handle| oscar_bluetooth_control::client::Client::new(unsafe { OwnedHandle::from_raw(handle) }));
     let given_bluetooth = client.is_some();
-    let mut bluetooth = Bluetooth { client, description: None, search: None };
+    let mut bluetooth = Bluetooth { client, description: DescriptionCache::default(), search: None };
     let mut wifi = b.handle("wifi").map(|handle| WifiService {
         client: oscar_wifi_control::client::Client::new(unsafe { OwnedHandle::from_raw(handle) }),
         failed: false,
@@ -249,9 +250,8 @@ fn main(bootstrap: Handle) -> i32 {
         Some(client) => watched = show_settings(&mut ui, &mut app, client),
         None => app.show_settings(&mut ui, None),
     }
-    bluetooth.description = bluetooth.client.as_mut().and_then(|client| client.describe(soon()).ok());
-    let status = bluetooth.status();
-    app.show_bluetooth(&mut ui, bluetooth.description, status, false);
+    let (description, status) = bluetooth.radio();
+    app.show_bluetooth(&mut ui, description, status, false);
     app.show_paired(&mut ui, &bluetooth.paired());
     if let Some(wifi) = wifi.as_mut() {
         app.refresh_wifi(&mut ui, wifi, sys::clock());
@@ -439,7 +439,7 @@ fn main(bootstrap: Handle) -> i32 {
             app.refresh_wifi(&mut ui, wifi, sys::clock());
         }
 
-        if bluetooth.client.is_none() && bluetooth.description.is_none() {
+        if bluetooth.client.is_none() && bluetooth.description.is_empty() {
             continue;
         }
         if pairing {
@@ -451,20 +451,17 @@ fn main(bootstrap: Handle) -> i32 {
                 None => pairing = false,
             }
         }
-        let paired = bluetooth.paired();
-        app.show_paired(&mut ui, &paired);
-        let status = bluetooth.status();
+        let (description, status) = bluetooth.radio();
         if let (Some((on, until)), Some(status)) = (power, status) {
-            let there = (status.power == oscar_bluetooth_control::Power::On) == on;
+            let there = status.power == if on { oscar_bluetooth_control::Power::On } else { oscar_bluetooth_control::Power::Off };
             if there || sys::clock() >= until {
                 power = None;
             }
         }
         if status.is_none() {
             power = None;
-            // Gone: shown once, and asked no more.
-            bluetooth.description = None;
         }
-        app.show_bluetooth(&mut ui, bluetooth.description, status, power.is_some());
+        app.show_bluetooth(&mut ui, description, status, power.is_some());
+        app.show_paired(&mut ui, &bluetooth.paired());
     }
 }

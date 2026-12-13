@@ -1,0 +1,31 @@
+[package]
+name = "btd"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "The Bluetooth owner over a transport driver's HCI link: the shared host and control service, power through the platform's switch"
+
+[features]
+default = ["native"]
+# The programs' runtime; off for the library's host tests (cargo test -p btd --lib --no-default-features).
+native = ["dross-rt/runtime", "oscar-bluetooth-control/native"]
+
+[[bin]]
+name = "btd"
+test = false
+bench = false
+required-features = ["native"]
+
+# acpid's `bluetooth` channel where QEMU has no SPIC: answers BTQ1/BTS1 and says each switch in its log, which
+# tests/usbredir-csr.py watches to plug and unplug its CSR module.
+[[bin]]
+name = "bluetooth-switch-fake"
+test = false
+bench = false
+required-features = ["native"]
+
+[dependencies]
+dross-rt = { path = "../rt", default-features = false }
+bt-host = { path = "../../../driver/bt-host" }
+oscar-bluetooth-control = { path = "../bluetooth-control" }
+oscar-hci-link = { path = "../hci-link" }

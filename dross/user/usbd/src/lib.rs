@@ -14,6 +14,7 @@ pub mod usb_config;
 pub mod msc;
 pub mod hid_boot;
 pub mod ax88179;
+pub mod btusb;
 #[cfg(test)]
 mod ecm_tests;
 

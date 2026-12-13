@@ -277,3 +277,10 @@ ORDINAL OIPL INFO 1
 ORDINAL OIPL PACKET 2
 ORDINAL OIPL LINK 3
 ORDINAL OIPL COALESCED 4
+# HCI packets between a Bluetooth controller's transport driver and btd (user/hci-link/PROTOCOL.md, crate
+# oscar-hci-link). The ID is the wire's `BHCI` tag; the 8-byte header carries version and opcode.
+PROTOCOL HCI_LINK 0x49434842 1
+ORDINAL HCI_LINK INFO 1
+ORDINAL HCI_LINK PACKET 2
+ORDINAL HCI_LINK GONE 3
+ORDINAL HCI_LINK QUERY 4

@@ -13,6 +13,7 @@ pub mod links;
 pub mod server;
 pub mod service;
 pub mod sim;
+pub mod switched;
 pub mod store;
 pub mod wire;
 
@@ -114,6 +115,8 @@ pub enum BackendKind {
     AppleBcm4387 = 1,
     /// WCN3990 over UART (SDM845 phones).
     QualcommWcn3990 = 2,
+    /// A USB controller of class e0/01/01 over usbd's HCI link (the VAIO C1MSX's CSR module).
+    UsbHci = 3,
     Fake = 255,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

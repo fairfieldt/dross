@@ -7,12 +7,18 @@
 //! backend that cannot pair or connect. It prints counts and signal strength
 //! only, never an address or a name, in lines without this program's name
 //! (the console's prefix names it), then `PASS` or `FAIL at STEP`.
+//! `%cycles=N` runs it N times (each a power on and off), `%power-ms`,
+//! `%ready-ms` and `%discovery-ms` replace its bounds (`counts::Bounds`).
+//! Given `initctl` (init's control channel), it asks for the kernel's memory
+//! census in the first cycle, after the discovery, while the radio is on, and
+//! after the cycle, with it off: the owner's resident size both ways. Once is
+//! enough: a census is a line for every process, and a camera reads the log.
 //! The default mode also pairs, connects and forgets, against `bluetooth-fake`.
 //! Exit 0 if every step behaves.
 #![no_std]
 #![no_main]
 extern crate alloc;
-use dross_rt::{Handle, bootstrap::Bootstrap, deadline::{Deadline, Duration}, owned::OwnedHandle, println, protocol::{directory, schema}, sys};
+use dross_rt::{Handle, bootstrap::Bootstrap, deadline::{Deadline, Duration}, initctl, owned::OwnedHandle, println, protocol::{directory, schema}, sys};
 use oscar_bluetooth_control::{
     Device, DiscoverRequest, DiscoveryState, PairingState, Power, Result as BtResult, Transport,
     client::{Client, SERVICE},
@@ -51,11 +57,36 @@ fn discover(c: &mut Client) -> Result<alloc::vec::Vec<Device>, &'static str> {
     }
 }
 
+/// Asks init for the kernel's memory census (into the log) and waits for its answer.
+fn census(control: Handle, when: &str) {
+    println!("memory census: {when}");
+    let Ok((client, server)) = sys::channel_create() else { return };
+    let mut connect = [0; 8];
+    connect[..4].copy_from_slice(initctl::CONNECT);
+    connect[4..].copy_from_slice(&sys::process_self_id().to_le_bytes());
+    let mut request = [0; initctl::REQUEST_BYTES];
+    request[..4].copy_from_slice(initctl::REQUEST);
+    request[4..8].copy_from_slice(&(initctl::Op::Memory as u32).to_le_bytes());
+    let mut reply = [0; initctl::REPLY_BYTES];
+    let answered = sys::channel_write(control, &connect, &[server]).is_ok()
+        && sys::channel_write(client, &request, &[]).is_ok()
+        && sys::channel_read(client, &mut reply, &mut [], sys::after_ms(30_000)).is_ok();
+    if !answered {
+        println!("memory census: no answer");
+    }
+    let _ = sys::close(client);
+}
+
 /// `counts::Session` over a broker connection.
-struct Live(Client);
+struct Live(Client, Option<Handle>);
 impl Session for Live {
     fn call(&mut self, request: Request) -> BtResult<Reply> {
         self.0.request(request, Deadline::from_now(Duration::from_secs(5)))
+    }
+    fn discovered(&mut self) {
+        if let Some(control) = self.1 {
+            census(control, "radio on, after a discovery");
+        }
     }
     fn now_ms(&mut self) -> u64 {
         sys::clock() / 1_000_000
@@ -85,10 +116,25 @@ fn connect(b: &Bootstrap, tries: u32) -> Result<Client, &'static str> {
 /// `%mode=counts`: counts and signal strength only.
 fn run_counts(b: &Bootstrap) -> Result<(), &'static str> {
     // The owner may register after this program starts: wait up to 10 s.
-    let mut session = Live(connect(b, 50)?);
-    let counts = counts::run(&mut session)?;
-    for line in counts.lines() {
-        println!("{line}");
+    let mut session = Live(connect(b, 50)?, b.handle("initctl"));
+    let d = counts::Bounds::DEFAULT;
+    let bounds = counts::Bounds {
+        ready_ms: b.value_u64("ready-ms").unwrap_or(d.ready_ms),
+        power_ms: b.value_u64("power-ms").unwrap_or(d.power_ms),
+        discovery_ms: b.value_u64("discovery-ms").unwrap_or(d.discovery_ms),
+    };
+    let cycles = b.value_u64("cycles").unwrap_or(1).clamp(1, 100);
+    for cycle in 1..=cycles {
+        if cycles > 1 {
+            println!("cycle {cycle} of {cycles}");
+        }
+        let counts = counts::run_with(&mut session, bounds)?;
+        for line in counts.lines() {
+            println!("{line}");
+        }
+        if let Some(control) = session.1.take() {
+            census(control, "radio off");
+        }
     }
     Ok(())
 }

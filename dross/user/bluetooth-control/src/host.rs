@@ -85,6 +85,8 @@ pub struct HostBackend<L: Link> {
     held: Vec<DeviceId>,
     /// A pairing or connection asked for while a wait was being cancelled: it starts when the host is free.
     queued: Option<Procedure>,
+    /// The controller does LE (bt-host's `ControllerInfo::le`), once start-up has said.
+    le: Option<bool>,
 }
 
 /// Scanning while waiting for paired devices: 30 ms of every 160 ms, a fifth of the radio's time
@@ -159,7 +161,14 @@ impl<L: Link> HostBackend<L> {
             returning_at: 0,
             held: Vec::new(),
             queued: None,
+            le: None,
         }
+    }
+
+    /// Gives the link back, dropping the host and everything it held (a controller whose supply is
+    /// being cut).
+    pub fn into_link(self) -> L {
+        self.link
     }
 
     /// The paired keyboards and mice to wait for: each by its identity address, with its IRK.
@@ -465,9 +474,14 @@ impl<L: Link> HostBackend<L> {
                 HostEvent::Ready(info) => {
                     self.ready = true;
                     self.power = self.target;
+                    self.le = Some(info.le);
+                    // A BR/EDR peer knows this machine by the controller's own address.
+                    if self.address.is_none() {
+                        self.address = self.host.public_address().map(|a| a.0);
+                    }
                     self.notices.push(Notice::Ready(info));
                     // Scan requests go out under a fresh private address, not this machine's own.
-                    if self.power == Power::On {
+                    if self.power == Power::On && info.le {
                         let mut random = [0u8; 6];
                         self.link.random(&mut random);
                         if let Some(address) = Address::random_static(random) {
@@ -558,12 +572,18 @@ impl<L: Link> HostBackend<L> {
 impl<L: Link> Backend for HostBackend<L> {
     fn description(&self) -> Description {
         let ready = self.ready && !self.link_failed && self.host.state() != State::Broken;
+        // A controller without LE finds BR/EDR devices; pairing them is not here yet.
+        let le = self.le != Some(false);
         Description {
             backend: self.kind,
             readiness: if ready { Readiness::Ready } else { Readiness::Unavailable },
             // LE pairing and connections; BR/EDR devices are found but not yet paired.
-            operations: if ready { operation::ALL } else { 0 },
-            transports: if self.discovery.le_ms != 0 { transports::LE } else { 0 }
+            operations: match (ready, le) {
+                (false, _) => 0,
+                (true, true) => operation::ALL,
+                (true, false) => operation::DISCOVER | operation::POWER,
+            },
+            transports: if le && self.discovery.le_ms != 0 { transports::LE } else { 0 }
                 | if self.discovery.inquiry_length != 0 { transports::CLASSIC } else { 0 },
         }
     }
@@ -610,7 +630,8 @@ impl<L: Link> Backend for HostBackend<L> {
         if self.power != Power::On || self.link_failed {
             return Err(Error::BadState);
         }
-        if id.transport != Transport::Le {
+        // BR/EDR pairing (legacy PIN or simple pairing for input devices) is not here yet; nor anything LE without LE.
+        if id.transport != Transport::Le || self.le == Some(false) {
             return Err(Error::Unsupported);
         }
         if self.procedure.is_some() || self.queued.is_some() || self.connected.is_some() || !(self.host.state() == State::Ready || self.returning) {
@@ -650,6 +671,9 @@ impl<L: Link> Backend for HostBackend<L> {
     fn connect(&mut self, id: DeviceId, now: u64) -> Result<()> {
         if self.power != Power::On || self.link_failed {
             return Err(Error::BadState);
+        }
+        if self.le == Some(false) {
+            return Err(Error::Unsupported);
         }
         if !self.bonds.iter().any(|(d, _)| d.id == id) {
             return Err(Error::BadState);

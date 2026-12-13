@@ -38,6 +38,12 @@ pub const MAX_ACCEPTED: usize = 8;
 /// Smallest LE ACL buffer a controller may report (Vol 4 Part E §7.8.2: 0x001B).
 pub const MIN_LE_ACL_LENGTH: u16 = 27;
 
+/// BR/EDR devices a discovery asks names of ([`DiscoveryConfig::names`]).
+pub const MAX_NAMES: usize = 6;
+/// From Remote_Name_Request's Command Status to its Remote Name Request Complete: the default
+/// Page_Timeout (5.12 s, §7.3.16) and a margin.
+pub const NAME_TIMEOUT_MS: u32 = 6000;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Config {
     /// From queueing a command to its Command Complete or Command Status.
@@ -88,7 +94,8 @@ impl ScanConfig {
     }
 }
 
-/// Device discovery: an active LE scan, then a BR/EDR inquiry. Either part may be left out.
+/// Device discovery: an active LE scan, then a BR/EDR inquiry. Either part may be left out; a
+/// controller without LE runs only the inquiry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DiscoveryConfig {
     /// LE_Scan_Interval and LE_Scan_Window, 0.625 ms units.
@@ -101,12 +108,16 @@ pub struct DiscoveryConfig {
     pub active: bool,
     /// Inquiry_Length in 1.28 s units, up to 0x30; 0 for no inquiry.
     pub inquiry_length: u8,
+    /// After the inquiry, ask BR/EDR devices that sent no name for theirs (Remote_Name_Request),
+    /// input devices first, up to [`MAX_NAMES`], each bounded by [`NAME_TIMEOUT_MS`]. Controllers
+    /// before 2.1 send no extended inquiry response, so this is the only way to their names.
+    pub names: bool,
 }
 
 impl DiscoveryConfig {
-    /// 5 s of active LE scanning, then a 5.12 s inquiry.
+    /// 5 s of active LE scanning, then a 5.12 s inquiry, no name requests.
     pub fn new() -> Self {
-        DiscoveryConfig { interval: 0x0060, window: 0x0030, le_ms: 5000, active: true, inquiry_length: 4 }
+        DiscoveryConfig { interval: 0x0060, window: 0x0030, le_ms: 5000, active: true, inquiry_length: 4, names: false }
     }
 }
 
@@ -139,6 +150,8 @@ pub enum Step {
     ReadLocalVersion,
     ReadBdAddr,
     ReadBufferSize,
+    /// Read_Local_Supported_Features, on a controller without LE.
+    ReadLocalFeatures,
     LeReadBufferSize,
     SetEventMask,
     LeSetEventMask,
@@ -168,6 +181,9 @@ pub enum Step {
     Inquiry,
     Inquiring,
     InquiryCancel,
+    /// Remote_Name_Request and its Remote Name Request Complete.
+    RemoteName,
+    RemoteNameCancel,
     SecurityEventMask,
     Pairing,
     EnableEncryption,
@@ -196,18 +212,26 @@ pub struct Failure {
     pub kind: FailureKind,
 }
 
-/// What start-up read from the controller. Holds no address: the factory address is not used.
+/// What start-up read from the controller. Holds no address ([`Host::public_address`] has it).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ControllerInfo {
     pub version: LocalVersion,
     pub buffer: BufferSize,
+    /// Zero without LE.
     pub le_buffer: LeBufferSize,
-    /// The ACL buffer length and count in use: LE's own, or the shared ones if LE has none.
+    /// The ACL buffer length and count in use: LE's own, or the shared ones if LE has none, or
+    /// the BR/EDR ones on a controller without LE.
     pub acl_length: u16,
     pub acl_packets: u16,
     pub shared_buffers: bool,
     /// Read_BD_ADDR returned a non-zero address.
     pub public_address_set: bool,
+    /// The controller does LE. False for one before 4.0 or one that refused LE_Read_Buffer_Size
+    /// as an unknown command: start-up then reads its features and sends no LE command and no
+    /// Set_Event_Mask, and only BR/EDR procedures run.
+    pub le: bool,
+    /// The LMP feature mask (page 0), read only on a controller without LE.
+    pub features: Option<[u8; 8]>,
 }
 
 /// The connection to the known peer.
@@ -351,6 +375,9 @@ enum DiscoverPhase {
     LeRunning { until: Millis },
     /// Inquiry accepted; Inquiry Complete or the deadline ends it.
     Inquiring { deadline: Millis },
+    /// Remote_Name_Request accepted for `peer`; its Remote Name Request Complete or the deadline
+    /// ends it.
+    Naming { deadline: Millis, peer: Address },
 }
 
 struct DiscoverRun {
@@ -358,6 +385,8 @@ struct DiscoverRun {
     table: Table,
     /// Reports are taken from LE scan enable to disable, and from Inquiry to its end.
     listening: bool,
+    /// Devices a name was asked of.
+    asked: Vec<Address>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -479,6 +508,12 @@ impl Host {
         self.info.as_ref()
     }
 
+    /// The controller's public address once start-up has finished, if it has one. A BR/EDR peer
+    /// knows this host by it; callers log it only as present or absent and its OUI.
+    pub fn public_address(&self) -> Option<Address> {
+        self.info.as_ref().and(self.init.public_address)
+    }
+
     pub fn counters(&self) -> &Counters {
         &self.counters
     }
@@ -504,7 +539,9 @@ impl Host {
 
     /// Resets the controller and reads what the host needs: HCI_Reset, Read_Local_Version_
     /// Information, Read_BD_ADDR, Read_Buffer_Size, LE_Read_Buffer_Size, Set_Event_Mask,
-    /// LE_Set_Event_Mask. Ends in [`HostEvent::Ready`]. Allowed when off, ready or broken.
+    /// LE_Set_Event_Mask. Before 4.0, or after LE_Read_Buffer_Size is refused as an unknown
+    /// command, Read_Local_Supported_Features instead of the LE commands and the event masks (see
+    /// [`ControllerInfo::le`]). Ends in [`HostEvent::Ready`]. Allowed when off, ready or broken.
     pub fn start(&mut self, now: Millis) -> Result<(), Error> {
         if !matches!(self.phase, Phase::Off | Phase::Ready | Phase::Broken) {
             return Err(Error::Busy);
@@ -523,6 +560,7 @@ impl Host {
     /// Sets the random static address used as own address when connecting (LE_Set_Random_Address).
     pub fn set_random_address(&mut self, now: Millis, address: Address) -> Result<(), Error> {
         self.require_ready()?;
+        self.require_le()?;
         if !address.is_random_static() {
             return Err(Error::InvalidParameter);
         }
@@ -536,6 +574,7 @@ impl Host {
     /// Ends in [`HostEvent::ScanComplete`].
     pub fn start_scan(&mut self, now: Millis, config: ScanConfig) -> Result<(), Error> {
         self.require_ready()?;
+        self.require_le()?;
         if !(1..=MAX_TIMEOUT_MS).contains(&config.duration_ms) {
             return Err(Error::InvalidParameter);
         }
@@ -565,12 +604,22 @@ impl Host {
         {
             return Err(Error::InvalidParameter);
         }
+        let le = self.info.is_some_and(|i| i.le);
+        // Without LE only the inquiry can run, with the reset default event mask.
+        if !le && config.inquiry_length == 0 {
+            return Err(Error::InvalidParameter);
+        }
+        let config = if le { config } else { DiscoveryConfig { le_ms: 0, ..config } };
         if config.le_ms != 0 {
             self.discovery_scan_parameters(&config).validate()?;
         }
-        self.discover = Some(DiscoverRun { config, table: Table::default(), listening: false });
+        self.discover = Some(DiscoverRun { config, table: Table::default(), listening: false, asked: Vec::new() });
         self.phase = Phase::Discover(DiscoverPhase::Command);
-        self.queue(now, Step::DiscoveryEventMask, Command::SetEventMask(hci::DISCOVERY_EVENT_MASK));
+        if le {
+            self.queue(now, Step::DiscoveryEventMask, Command::SetEventMask(hci::DISCOVERY_EVENT_MASK));
+        } else {
+            self.discovery_inquiry(now);
+        }
         Ok(())
     }
 
@@ -580,11 +629,69 @@ impl Host {
         if config.active { Command::LeSetActiveScanParameters(p) } else { Command::LeSetScanParameters(p) }
     }
 
-    /// The inquiry part, or the end if there is none.
+    /// The inquiry part, or the end if there is none. LE controllers are asked for extended
+    /// inquiry results (mode 2, with the discovery event mask allowing them); BR/EDR-only ones
+    /// for results with RSSI where they have them (mode 1, which the reset default mask allows),
+    /// and before 1.2, which has no Write_Inquiry_Mode, for standard results.
     fn discovery_inquiry(&mut self, now: Millis) {
-        match self.discover.as_ref().map(|d| d.config.inquiry_length) {
-            Some(0) | None => self.discovery_finish(),
-            Some(_) => self.queue(now, Step::InquiryMode, Command::WriteInquiryMode(2)),
+        let length = match self.discover.as_ref().map(|d| d.config.inquiry_length) {
+            Some(0) | None => return self.discovery_finish(),
+            Some(length) => length,
+        };
+        let mode = match self.info {
+            Some(i) if i.le => Some(2),
+            Some(i)
+                if i.version.hci_version >= hci::version::V1_2
+                    && i.features.is_some_and(|f| hci::feature::has(&f, hci::feature::RSSI_WITH_INQUIRY_RESULTS)) =>
+            {
+                Some(1)
+            }
+            _ => None,
+        };
+        match mode {
+            Some(mode) => self.queue(now, Step::InquiryMode, Command::WriteInquiryMode(mode)),
+            None => self.discovery_inquire(now, length),
+        }
+    }
+
+    fn discovery_inquire(&mut self, now: Millis, length: u8) {
+        if let Some(d) = self.discover.as_mut() {
+            d.listening = true;
+        }
+        self.queue(now, Step::Inquiry, Command::Inquiry { length });
+    }
+
+    /// After the inquiry: the next name to ask for ([`DiscoveryConfig::names`]), or the end.
+    fn discovery_names(&mut self, now: Millis) {
+        let Some(run) = self.discover.as_mut() else { return };
+        run.listening = false;
+        let next = if run.config.names && run.asked.len() < MAX_NAMES { run.table.next_unnamed(&run.asked) } else { None };
+        match next {
+            Some((peer, page_scan_repetition, clock_offset)) => {
+                run.asked.push(peer);
+                self.phase = Phase::Discover(DiscoverPhase::Command);
+                self.queue(now, Step::RemoteName, Command::RemoteNameRequest { peer, page_scan_repetition, clock_offset });
+            }
+            None => self.discovery_finish(),
+        }
+    }
+
+    fn on_remote_name(&mut self, now: Millis, params: &[u8]) {
+        let Some((status, peer, name)) = hci::parse_remote_name(params) else {
+            self.counters.malformed_events += 1;
+            return;
+        };
+        match self.phase {
+            Phase::Discover(DiscoverPhase::Naming { peer: asked, .. }) if asked == peer => {
+                if status == status::SUCCESS
+                    && let Some(run) = self.discover.as_mut()
+                {
+                    run.table.set_name(peer, name);
+                }
+                self.discovery_names(now);
+            }
+            // A late answer to a cancelled or abandoned request.
+            _ => self.counters.unexpected_events += 1,
         }
     }
 
@@ -633,9 +740,11 @@ impl Host {
             }
             // Still scanning, as far as anyone knows.
             (Step::DiscoveryScanDisable, Err(k)) => self.broken(step, k),
-            (Step::InquiryMode, Ok(_)) => {
-                listen(self, true);
-                self.queue(now, Step::Inquiry, Command::Inquiry { length: config.inquiry_length });
+            (Step::InquiryMode, Ok(_)) => self.discovery_inquire(now, config.inquiry_length),
+            // Without LE the controller does BR/EDR: standard results are still results.
+            (Step::InquiryMode, Err(k)) if !self.info.is_some_and(|i| i.le) => {
+                self.fail(step, k);
+                self.discovery_inquire(now, config.inquiry_length);
             }
             (Step::Inquiry, Ok(_)) => {
                 // Inquiry_Length x 1.28 s, and time for Inquiry Complete to arrive.
@@ -643,7 +752,19 @@ impl Host {
                 self.phase = Phase::Discover(DiscoverPhase::Inquiring { deadline });
             }
             // Any status: an error means the inquiry had already ended.
-            (Step::InquiryCancel, _) => self.discovery_finish(),
+            (Step::InquiryCancel, _) => self.discovery_names(now),
+            (Step::RemoteName, Ok(_)) => {
+                let peer = self.discover.as_ref().and_then(|d| d.asked.last().copied());
+                match peer {
+                    Some(peer) => {
+                        let deadline = now.saturating_add(NAME_TIMEOUT_MS as u64);
+                        self.phase = Phase::Discover(DiscoverPhase::Naming { deadline, peer });
+                    }
+                    None => self.discovery_finish(),
+                }
+            }
+            // A refused request or a cancel's answer, whatever its status: the next name.
+            (Step::RemoteName, Err(_)) | (Step::RemoteNameCancel, _) => self.discovery_names(now),
             // A refused LE part still leaves the inquiry; a refused inquiry leaves what LE found.
             (Step::DiscoveryScanParameters | Step::DiscoveryScanEnable, Err(k)) => {
                 listen(self, false);
@@ -673,6 +794,7 @@ impl Host {
     /// [`Step::ConnectionComplete`] (status, or timeout after LE_Create_Connection_Cancel).
     pub fn connect(&mut self, now: Millis, config: ConnectConfig) -> Result<(), Error> {
         self.require_ready()?;
+        self.require_le()?;
         let own = self.own_address().ok_or(Error::InvalidState)?;
         if !(1..=MAX_TIMEOUT_MS).contains(&config.timeout_ms) {
             return Err(Error::InvalidParameter);
@@ -691,6 +813,7 @@ impl Host {
     /// [`Host::connect`] does; [`Host::cancel_connect`] ends it early.
     pub fn connect_any(&mut self, now: Millis, peers: &[(Peer, Option<[u8; 16]>)], params: ConnectionParameters, timeout_ms: u32) -> Result<(), Error> {
         self.require_ready()?;
+        self.require_le()?;
         let own = self.own_address().ok_or(Error::InvalidState)?;
         if peers.is_empty() || peers.len() > MAX_ACCEPTED || !(1..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
             return Err(Error::InvalidParameter);
@@ -923,6 +1046,7 @@ impl Host {
             Phase::Scan(ScanPhase::Running { until }) => add(until),
             Phase::Discover(DiscoverPhase::LeRunning { until }) => add(until),
             Phase::Discover(DiscoverPhase::Inquiring { deadline }) => add(deadline),
+            Phase::Discover(DiscoverPhase::Naming { deadline, .. }) => add(deadline),
             Phase::Connect(ConnectPhase::Waiting) => {
                 if let Some(c) = &self.connect {
                     add(c.deadline)
@@ -969,6 +1093,15 @@ impl Host {
             Phase::Discover(DiscoverPhase::Inquiring { deadline }) if now >= deadline => {
                 self.phase = Phase::Discover(DiscoverPhase::Command);
                 self.queue(now, Step::InquiryCancel, Command::InquiryCancel);
+            }
+            // 1.1 has no cancel: no more names then, and a late answer is only counted.
+            Phase::Discover(DiscoverPhase::Naming { deadline, peer }) if now >= deadline => {
+                if self.info.is_some_and(|i| i.version.hci_version >= hci::version::V1_2) {
+                    self.phase = Phase::Discover(DiscoverPhase::Command);
+                    self.queue(now, Step::RemoteNameCancel, Command::RemoteNameRequestCancel { peer });
+                } else {
+                    self.discovery_finish();
+                }
             }
             Phase::Connect(ConnectPhase::Waiting) if self.connect.as_ref().is_some_and(|c| now >= c.deadline) => {
                 self.phase = Phase::Connect(ConnectPhase::Cancel);
@@ -1093,8 +1226,9 @@ impl Host {
             Event::Other { code: hci::event_code::INQUIRY_COMPLETE, .. }
                 if matches!(self.phase, Phase::Discover(DiscoverPhase::Inquiring { .. })) =>
             {
-                self.discovery_finish()
+                self.discovery_names(now)
             }
+            Event::Other { code: hci::event_code::REMOTE_NAME_REQUEST_COMPLETE, params } => self.on_remote_name(now, params),
             Event::Other {
                 code:
                     code @ (hci::event_code::INQUIRY_RESULT
@@ -1188,6 +1322,11 @@ impl Host {
         }
     }
 
+    /// LE procedures need a controller that does LE.
+    fn require_le(&self) -> Result<(), Error> {
+        if self.info.is_some_and(|i| i.le) { Ok(()) } else { Err(Error::InvalidState) }
+    }
+
     fn clear(&mut self) {
         self.cmds.clear();
         self.scan = None;
@@ -1241,6 +1380,7 @@ impl Host {
         match self.phase {
             Phase::Scan(_) => Step::Scanning,
             Phase::Discover(DiscoverPhase::Inquiring { .. }) => Step::Inquiring,
+            Phase::Discover(DiscoverPhase::Naming { .. }) => Step::RemoteName,
             Phase::Discover(_) => Step::DiscoveryScanning,
             Phase::Connect(_) => Step::ConnectionComplete,
             Phase::Connected => self.link.as_ref().and_then(|l| l.att).map_or(Step::Connected, |a| a.step),
@@ -1291,12 +1431,20 @@ impl Host {
             | Step::ReadLocalVersion
             | Step::ReadBdAddr
             | Step::ReadBufferSize
+            | Step::ReadLocalFeatures
             | Step::LeReadBufferSize
             | Step::SetEventMask
             | Step::LeSetEventMask => {
-                if self.phase == Phase::Init
-                    && let Err(k) = r.and_then(|p| self.init_step(now, step, p))
-                {
+                if self.phase != Phase::Init {
+                    return;
+                }
+                // §7.8.2 is an LE command: a 4.0 or later controller that does not know it does
+                // BR/EDR only.
+                if step == Step::LeReadBufferSize && r == Err(FailureKind::Status(status::UNKNOWN_COMMAND)) {
+                    self.queue(now, Step::ReadLocalFeatures, Command::ReadLocalSupportedFeatures);
+                    return;
+                }
+                if let Err(k) = r.and_then(|p| self.init_step(now, step, p)) {
                     self.broken(step, k);
                 }
             }
@@ -1306,7 +1454,9 @@ impl Host {
             | Step::DiscoveryScanDisable
             | Step::InquiryMode
             | Step::Inquiry
-            | Step::InquiryCancel => self.discovery_result(now, step, r),
+            | Step::InquiryCancel
+            | Step::RemoteName
+            | Step::RemoteNameCancel => self.discovery_result(now, step, r),
             Step::SecurityEventMask => {
                 if let Err(k) = r {
                     self.fail(step, k);
@@ -1427,7 +1577,37 @@ impl Host {
             }
             Step::ReadBufferSize => {
                 self.init.buffer = BufferSize::parse(p).map_err(malformed)?;
-                (Step::LeReadBufferSize, Command::LeReadBufferSize)
+                if self.init.version.hci_version < hci::version::V4_0 {
+                    (Step::ReadLocalFeatures, Command::ReadLocalSupportedFeatures)
+                } else {
+                    (Step::LeReadBufferSize, Command::LeReadBufferSize)
+                }
+            }
+            Step::ReadLocalFeatures => {
+                let features = hci::parse_features(p).map_err(malformed)?;
+                let (acl_length, acl_packets) = (self.init.buffer.acl_length, self.init.buffer.acl_packets);
+                if acl_length == 0 || acl_packets == 0 {
+                    return Err(FailureKind::Malformed);
+                }
+                let info = ControllerInfo {
+                    version: self.init.version,
+                    buffer: self.init.buffer,
+                    le_buffer: LeBufferSize::default(),
+                    acl_length,
+                    acl_packets,
+                    shared_buffers: false,
+                    public_address_set: self.init.public_address_set,
+                    le: false,
+                    features: Some(features),
+                };
+                // No Set_Event_Mask: the reset default enables every event a BR/EDR host without
+                // Simple Pairing uses, and CSR's 1.1 firmware refuses any mask (Linux skips it
+                // below 1.2 for that reason).
+                self.info = Some(info);
+                self.acl_credits = acl_packets;
+                self.phase = Phase::Ready;
+                self.events.push(HostEvent::Ready(info));
+                return Ok(());
             }
             Step::LeReadBufferSize => {
                 let le = LeBufferSize::parse(p).map_err(malformed)?;
@@ -1449,6 +1629,8 @@ impl Host {
                     acl_packets,
                     shared_buffers: shared,
                     public_address_set: self.init.public_address_set,
+                    le: true,
+                    features: None,
                 });
                 (Step::SetEventMask, Command::SetEventMask(hci::EVENT_MASK))
             }

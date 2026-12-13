@@ -26,4 +26,5 @@ dross-rt = { path = "../rt" }
 dross-abi = { path = "../../abi" }
 oscar-desktop = { path = "../../desktop/core" }
 oscar-ethernet = { path = "../../unix/ethernet" }
+oscar-hci-link = { path = "../hci-link" }
 deck-input = { path = "../deck-input" }
