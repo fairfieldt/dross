@@ -7,7 +7,7 @@ use oscar_desktop::{
     pixels::{self, Device, Engine, Format},
     protocol::{Fault, Input, Key, KeyState, MAX_CLIPBOARD, MAX_PACKET, MAX_SURFACES, Message, Packet},
     seat::{KeyRepeat, NotInput, Reset, SeatPointer, SeatWriters},
-    server::{Client, Delivery, MAX_WINDOWS, Server, home_apps},
+    server::{Frame, Client, Delivery, MAX_WINDOWS, Server, home_apps},
     settings::{self, Refused, Setting},
     status::{Cutout, StatusSource},
 };
@@ -75,14 +75,28 @@ impl Surface {
     }
     /// Snapshots what the client wrote from the pixel numbered `at`, never scene data or addresses.
     fn read(&self, at: usize, pixels: &mut [u32]) {
-        for (j, pixel) in pixels.iter_mut().enumerate() {
-            let j = at + j;
-            if j as u64 * 4 >= self.size {
-                break;
-            }
-            // SAFETY: inside this server's fixed-size mapping; volatile because the client can write
-            // it at any moment.
-            *pixel = unsafe { (self.at as *const u32).add(j).read_volatile() };
+        let n = self.readable(at, pixels.len());
+        for (j, pixel) in pixels[..n].iter_mut().enumerate() {
+            // SAFETY: inside the mapping, volatile because the client may write it at any time.
+            *pixel = unsafe { (self.at as *const u32).add(at + j).read_volatile() };
+        }
+    }
+    fn readable(&self, at: usize, count: usize) -> usize {
+        count.min((self.size as usize / 4).saturating_sub(at))
+    }
+}
+impl Frame for &Surface {
+    fn read(&mut self, at: usize, pixels: &mut [u32]) {
+        Surface::read(self, at, pixels);
+    }
+    fn read16(&mut self, at: usize, pixels: &mut [u16], x: usize, y: usize) {
+        let n = self.readable(at, pixels.len());
+        if n != 0 {
+            // SAFETY: n pixels inside the fixed mapping and destination. No borrowed client slice;
+            // convert takes its own volatile snapshots (or the equivalent MMX loads).
+            unsafe {
+                pixels::convert::<pixels::Memory>(Engine::best(), (self.at as *const u32).add(at), pixels.as_mut_ptr(), n, x, y)
+            };
         }
     }
 }
@@ -974,7 +988,7 @@ impl Display {
                     // SAFETY: the canvas is the display's size: the row is inside the validated display mapping.
                     (1, Format::Rgb565, Some(pixels)) => unsafe {
                         let row = &pixels[start..start + w];
-                        pixels::copy16::<Device>(Engine::best(), row.as_ptr(), self.at16().add(y * self.stride + x), w)
+                        pixels::copy16::<Device>(Engine::best_copy(), row.as_ptr(), self.at16().add(y * self.stride + x), w)
                     },
                     (1, _, None) => self.row(&canvas.pixels()[start..start + w], x, y),
                     _ => self.row_scaled(canvas, x, y, w),
@@ -1023,7 +1037,7 @@ impl Display {
             match self.pixel {
                 Format::Rgb565 => pixels::convert::<Device>(engine, row.as_ptr(), self.at16().add(to), row.len(), x, y),
                 Format::Xrgb8888 if self.format == bootinfo::PixelFormat::Bgr => {
-                    pixels::copy32::<Device>(engine, row.as_ptr(), self.at.add(to), row.len())
+                    pixels::copy32::<Device>(Engine::best_copy(), row.as_ptr(), self.at.add(to), row.len())
                 }
                 Format::Xrgb8888 => {
                     for (i, &pixel) in row.iter().enumerate() {
@@ -1263,10 +1277,10 @@ fn run_common(
         .expect("map framebuffer"),
     };
     dross_rt::println!(
-        "windowd: display {width}x{height} stride {stride} px, offset {offset}, {} at {at:#x}, {len} bytes, {} bits, {} copies",
+        "windowd: display {width}x{height} stride {stride} px, offset {offset}, {} at {at:#x}, {len} bytes, {} bits, {} copies, {} conversion/fill",
         if scanout.is_some() { "scanout" } else { b.value("format").unwrap_or("?") },
         pixel.bytes() * 8,
-        Engine::best().name()
+        Engine::best_copy().name(), Engine::best().name()
     );
     let notify = sys::notify_create().expect("seat notification");
     let mut display = Display {
@@ -1658,12 +1672,12 @@ fn run_common(
                                         .min_by_key(|s| s.generation)
                                         .ok_or(Fault::Ownership)
                                         .and_then(|surface| {
-                                            server.present_damage(
+                                            server.present_damage_from(
                                                 id,
                                                 p.window,
                                                 p.serial,
                                                 &damage,
-                                                |at, pixels| surface.read(at, pixels),
+                                                surface,
                                             )
                                         });
                                     match result {
@@ -1696,9 +1710,7 @@ fn run_common(
                                         .find(|s| s.window == p.window && Some(s.generation) == oldest && s.index == index)
                                         .ok_or(Fault::Ownership)
                                         .and_then(|surface| {
-                                            server.present_damage(id, p.window, p.serial, &damage, |at, pixels| {
-                                                surface.read(at, pixels)
-                                            })
+                                            server.present_damage_from(id, p.window, p.serial, &damage, surface)
                                         });
                                     match result {
                                         Ok(d) => vec![
@@ -1721,12 +1733,12 @@ fn run_common(
                                         .and_then(|surface| {
                                             // Row by row into a 16-bit window's copy, so no whole 32-bit frame
                                             // is held to convert.
-                                            server.present_configured_at(
+                                            server.present_configured_from(
                                                 id,
                                                 p.window,
                                                 p.serial,
                                                 generation,
-                                                |at, pixels| surface.read(at, pixels),
+                                                surface,
                                             )
                                         });
                                     match result {
@@ -2215,6 +2227,10 @@ mod seat_tests {
         surface.read(6, &mut pixels);
         assert_eq!(pixels, [6, 7, 99, 99], "what's past the end stays as it was");
         let mut pixels = [99; 2];
+        let mut rgb = [99u16; 4];
+        (&*surface).read16(6, &mut rgb, 1, 2);
+        assert_eq!(rgb, [pixels::rgb565(6, 1, 2), pixels::rgb565(7, 2, 2), 99, 99]);
+        (&*surface).read16(usize::MAX, &mut rgb, 1, 2);
         surface.read(8, &mut pixels);
         assert_eq!(pixels, [99, 99]);
     }
