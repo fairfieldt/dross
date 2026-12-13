@@ -414,6 +414,8 @@ def main():
         ('the check: refusals', r'pair and connect refused: ', CYCLES),
         ('usbd-0f: departures', r'bluetooth on hci: 044e:3001 removed.*Gone sent', CYCLES),
         ('btd: departures', r'btd: controller left', CYCLES),
+        ('btd: the new run serves', r'btd: serving bluetooth/control \(run 2\)', 1),
+        ('the check: new broker connection', r'reconnected to btd after its restart', 1),
         ('the check: cycle 2', r'cycle 2 of 2', 1),
         ('the check: PASS', r'(^|: )PASS\r?$', 1),
         ('init: all checks passed', r'all checks passed', 1),

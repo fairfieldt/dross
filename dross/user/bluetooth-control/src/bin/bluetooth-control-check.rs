@@ -8,7 +8,8 @@
 //! only, never an address or a name, in lines without this program's name
 //! (the console's prefix names it), then `PASS` or `FAIL at STEP`.
 //! `%cycles=N` runs it N times (each a power on and off), `%power-ms`,
-//! `%ready-ms` and `%discovery-ms` replace its bounds (`counts::Bounds`).
+//! `%ready-ms` and `%discovery-ms` replace its bounds (`counts::Bounds`). `%restart-btd=1` in the
+//! simulated USB kit restarts the owner and opens a new client connection before cycle 2.
 //! Given `initctl` (init's control channel), it asks for the kernel's memory
 //! census in the first cycle, after the discovery, while the radio is on, and
 //! after the cycle, with it off: the owner's resident size both ways. Once is
@@ -18,10 +19,10 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use dross_rt::{Handle, bootstrap::Bootstrap, deadline::{Deadline, Duration}, initctl, owned::OwnedHandle, println, protocol::{directory, schema}, sys};
+use dross_rt::{Handle, bootstrap::Bootstrap, deadline::{Deadline, Duration}, initctl, owned::OwnedHandle, println, protocol::directory, sys};
 use oscar_bluetooth_control::{
     Device, DiscoverRequest, DiscoveryState, PairingState, Power, Result as BtResult, Transport,
-    client::{Client, SERVICE},
+    client::Client,
     counts::{self, Session},
     flag,
     wire::{Reply, Request},
@@ -57,24 +58,33 @@ fn discover(c: &mut Client) -> Result<alloc::vec::Vec<Device>, &'static str> {
     }
 }
 
-/// Asks init for the kernel's memory census (into the log) and waits for its answer.
-fn census(control: Handle, when: &str) {
-    println!("memory census: {when}");
-    let Ok((client, server)) = sys::channel_create() else { return };
+/// These two initctl requests each return exactly one Done record.
+fn init_request(control: Handle, op: initctl::Op, name: &[u8]) -> bool {
+    let Ok((client, server)) = sys::channel_create() else { return false };
     let mut connect = [0; 8];
     connect[..4].copy_from_slice(initctl::CONNECT);
     connect[4..].copy_from_slice(&sys::process_self_id().to_le_bytes());
     let mut request = [0; initctl::REQUEST_BYTES];
     request[..4].copy_from_slice(initctl::REQUEST);
-    request[4..8].copy_from_slice(&(initctl::Op::Memory as u32).to_le_bytes());
+    request[4..8].copy_from_slice(&(op as u32).to_le_bytes());
+    request[16..16 + name.len()].copy_from_slice(name);
     let mut reply = [0; initctl::REPLY_BYTES];
-    let answered = sys::channel_write(control, &connect, &[server]).is_ok()
-        && sys::channel_write(client, &request, &[]).is_ok()
-        && sys::channel_read(client, &mut reply, &mut [], sys::after_ms(30_000)).is_ok();
-    if !answered {
+    let connected = sys::channel_write(control, &connect, &[server]).is_ok();
+    if !connected {
+        let _ = sys::close(server);
+    }
+    let ok = connected && sys::channel_write(client, &request, &[]).is_ok()
+        && matches!(sys::channel_read(client, &mut reply, &mut [], sys::after_ms(30_000)), Ok((initctl::REPLY_BYTES, 0)))
+        && reply == initctl::Record::done(0).encode();
+    let _ = sys::close(client);
+    ok
+}
+
+fn census(control: Handle, when: &str) {
+    println!("memory census: {when}");
+    if !init_request(control, initctl::Op::Memory, b"") {
         println!("memory census: no answer");
     }
-    let _ = sys::close(client);
 }
 
 /// `counts::Session` over a broker connection.
@@ -97,34 +107,45 @@ impl Session for Live {
 }
 
 /// A connection to the service, trying `tries` times 200 ms apart while it is not registered.
-fn connect(b: &Bootstrap, tries: u32) -> Result<Client, &'static str> {
-    let view = b.handle("view").ok_or("no view")?;
-    // SAFETY: the bootstrap's handle, used only here.
-    let mut broker = directory::Client::new(unsafe { OwnedHandle::from_raw(view) });
-    let connection = (0..tries)
-        .find_map(|_| match broker.connect(SERVICE, schema::PROTOCOL_BLUETOOTH_CONTROL, directory::ENDPOINT_RIGHTS, d()) {
+fn connect(view: &mut directory::Client, tries: u32) -> Result<Client, &'static str> {
+    (0..tries)
+        .find_map(|_| match Client::open(view, d()) {
             Ok(c) => Some(c),
             Err(_) => {
                 dross_rt::thread::sleep(Duration::from_millis(200));
                 None
             }
         })
-        .ok_or("connect")?;
-    Ok(Client::new(connection.endpoint))
+        .ok_or("connect")
+}
+
+fn broker(b: &Bootstrap) -> Result<directory::Client, &'static str> {
+    let view = b.handle("view").ok_or("no view")?;
+    // SAFETY: the bootstrap's handle is taken once.
+    Ok(directory::Client::new(unsafe { OwnedHandle::from_raw(view) }))
 }
 
 /// `%mode=counts`: counts and signal strength only.
 fn run_counts(b: &Bootstrap) -> Result<(), &'static str> {
     // The owner may register after this program starts: wait up to 10 s.
-    let mut session = Live(connect(b, 50)?, b.handle("initctl"));
-    let d = counts::Bounds::DEFAULT;
+    let mut view = broker(b)?;
+    let mut session = Live(connect(&mut view, 50)?, b.handle("initctl"));
+    let defaults = counts::Bounds::DEFAULT;
     let bounds = counts::Bounds {
-        ready_ms: b.value_u64("ready-ms").unwrap_or(d.ready_ms),
-        power_ms: b.value_u64("power-ms").unwrap_or(d.power_ms),
-        discovery_ms: b.value_u64("discovery-ms").unwrap_or(d.discovery_ms),
+        ready_ms: b.value_u64("ready-ms").unwrap_or(defaults.ready_ms),
+        power_ms: b.value_u64("power-ms").unwrap_or(defaults.power_ms),
+        discovery_ms: b.value_u64("discovery-ms").unwrap_or(defaults.discovery_ms),
     };
     let cycles = b.value_u64("cycles").unwrap_or(1).clamp(1, 100);
     for cycle in 1..=cycles {
+        if cycle == 2 && b.value("restart-btd") == Some("1") {
+            let control = b.handle("initctl").ok_or("restart needs initctl")?;
+            if !init_request(control, initctl::Op::Restart, b"btd") || session.0.status(d()).is_ok() {
+                return Err("restart did not retire the old connection");
+            }
+            session.0 = connect(&mut view, 50)?;
+            println!("reconnected to btd after its restart");
+        }
         if cycles > 1 {
             println!("cycle {cycle} of {cycles}");
         }
@@ -140,7 +161,7 @@ fn run_counts(b: &Bootstrap) -> Result<(), &'static str> {
 }
 
 fn run(b: &Bootstrap) -> Result<(), &'static str> {
-    let mut c = connect(b, 600)?;
+    let mut c = connect(&mut broker(b)?, 600)?;
     println!("bluetooth-control-check: connected");
     let description = c.describe(d()).map_err(|_| "describe")?;
     println!(

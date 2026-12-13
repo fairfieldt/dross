@@ -105,7 +105,11 @@ Every MiB counts on this machine (desktop/oscar/platforms/vaio.toml has the budg
   usbd's OHCI as the real one would, answers HCI, finds two made-up devices, and comes and goes as
   `bluetooth-switch-fake` (acpid's `BTQ1`/`BTS1`, which QEMU's pc has no SPIC for) switches it.
   `vaio/bluetooth-qemu.conf` is the hardware kit's run there (below); the script judges its log.
-  The vaio-vm desktop image starts btd and the fake switch the same way.
+  Between cycles init restarts btd: the old control connection must fail, a new connection to run 2
+  through the same broker view must work, and the second cycle must still pass. Settings similarly
+  holds a view of `bluetooth/control` alone to replace a lost connection without relaunching the app or
+  repeating its previous power, pairing or search request. The vaio-vm desktop image starts btd and
+  the fake switch the same way.
 
 ## On the machine
 
