@@ -300,11 +300,6 @@ fn adopt(handoff: &Handoff, files: usize) -> Option<Vec<(Window, [u8; 8])>> {
     left.into_iter().map(|(window, state)| Some((Window::adopt(window).ok()?, state))).collect()
 }
 
-impl filedisk::proof::Device for Lower {
-    fn sync(&mut self) -> Result<(), i64> { self.flush() }
-    fn clock(&self) -> u64 { sys::clock() }
-}
-
 // Only on the physical qualification branch. Locate this file under the same rules as
 // a writable image. No client can issue a request before the comparisons finish.
 fn prove(lower: &mut Lower, files: &[File<'_>]) -> Result<(), i64> {

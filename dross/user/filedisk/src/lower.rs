@@ -263,3 +263,8 @@ impl Disk for Lower {
         io::Lower::read(self, sector, buf).map_err(|status| Refusal::Read { sector, status })
     }
 }
+
+impl crate::proof::Device for Lower {
+    fn sync(&mut self) -> Result<(), i64> { self.flush() }
+    fn clock(&self) -> u64 { sys::clock() }
+}
