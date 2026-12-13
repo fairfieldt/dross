@@ -30,6 +30,8 @@ pub const QUP_STATE_VALID: u32 = 1 << 2;
 pub const QUP_I2C_FLUSH: u32 = 1 << 6;
 
 pub const QUP_CONFIG_I2C_V2: u32 = 0x200 | 0x07; // MINI_CORE_I2C | N=8 bits
+pub const QUP_NO_OUTPUT: u32 = 1 << 6;
+pub const QUP_NO_INPUT: u32 = 1 << 7;
 pub const QUP_IO_UNPACK_PACK: u32 = (1 << 14) | (1 << 15);
 pub const QUP_I2C_MASTER_CFG_V2: u32 = 1 << 0; // EN_VERSION_TWO_TAG
 
@@ -68,12 +70,15 @@ pub trait QupRegs {
     fn pause(&mut self);
 }
 
-/// Compute `QUP_I2C_MASTER_CLK_CTL` for `src_hz` (19.2 MHz) and target `bus_hz` (100/400 kHz).
-pub fn clk_ctl_value(src_hz: u32, bus_hz: u32) -> u32 {
-    let bus_hz = bus_hz.max(10_000);
-    let fs_div = (src_hz / (2 * bus_hz)).saturating_sub(3).clamp(7, 0xff);
-    let hs_div = 3u32;
-    (hs_div << 8) | (fs_div & 0xff)
+/// Compute `QUP_I2C_MASTER_CLK_CTL` per Qualcomm `i2c-msm-v2.c` hardware divider table for 19.2 MHz XO:
+/// `(ht_div << 16) | fs_div` (100 kHz: fs=124, ht=62; 400 kHz: fs=28, ht=14).
+pub fn clk_ctl_value(_src_hz: u32, bus_hz: u32) -> u32 {
+    let (fs_div, ht_div) = if bus_hz >= 400_000 {
+        (28u32, 14u32)
+    } else {
+        (124u32, 62u32)
+    };
+    (ht_div << 16) | fs_div
 }
 
 pub struct QupI2c<R: QupRegs> {
@@ -109,21 +114,33 @@ impl<R: QupRegs> QupI2c<R> {
         self.wait_state_valid()
     }
 
-    fn prepare_transfer(&mut self, out_bytes: usize, in_bytes: usize) -> Result<(), I2cError> {
+    fn prepare_and_load(&mut self, stream: &[u8], in_bytes: usize) -> Result<(), I2cError> {
+        let out_bytes = stream.len();
         self.regs.write32(QUP_SW_RESET, 1);
         self.set_state(QUP_STATE_RESET)?;
-        self.regs.write32(QUP_CONFIG, QUP_CONFIG_I2C_V2);
+        // Per Qualcomm i2c-msm-v2.c FIFO mode rules:
+        // 1. QUP_MX_INPUT_COUNT and QUP_MX_OUTPUT_COUNT must be 0.
+        // 2. QUP_MX_READ_COUNT and QUP_MX_WRITE_COUNT hold the transfer byte counts.
+        // 3. QUP_NO_INPUT must be set when in_bytes == 0.
+        self.regs.write32(QUP_MX_INPUT_COUNT, 0);
+        self.regs.write32(QUP_MX_OUTPUT_COUNT, 0);
+        self.regs.write32(QUP_MX_READ_COUNT, in_bytes as u32);
+        self.regs.write32(QUP_MX_WRITE_COUNT, out_bytes as u32);
+        let cfg = QUP_CONFIG_I2C_V2 | if in_bytes == 0 { QUP_NO_INPUT } else { 0 };
+        self.regs.write32(QUP_CONFIG, cfg);
         self.regs.write32(QUP_IO_MODES, QUP_IO_UNPACK_PACK);
         self.regs.write32(QUP_I2C_MASTER_CONFIG, QUP_I2C_MASTER_CFG_V2);
+        self.regs.write32(QUP_OPERATIONAL_MASK, 0);
         self.regs.write32(QUP_ERROR_FLAGS, 0x7f);
         self.regs.write32(QUP_I2C_STATUS, 0xffff_ffff);
         self.regs.write32(QUP_OPERATIONAL, 0x3ff0);
-        self.regs.write32(QUP_MX_OUTPUT_COUNT, out_bytes as u32);
-        self.regs.write32(QUP_MX_WRITE_COUNT, out_bytes as u32);
-        self.regs.write32(QUP_MX_INPUT_COUNT, in_bytes as u32);
-        self.regs.write32(QUP_MX_READ_COUNT, in_bytes as u32);
+
+        // Transition RESET -> RUN -> program CLK_CTL -> PAUSE -> fill FIFO -> RUN.
         self.set_state(QUP_STATE_RUN)?;
         self.regs.write32(QUP_I2C_MASTER_CLK_CTL, self.clk_ctl);
+        self.set_state(QUP_STATE_PAUSE)?;
+        self.write_out_stream(stream)?;
+        self.set_state(QUP_STATE_RUN)?;
         Ok(())
     }
 
@@ -177,8 +194,7 @@ impl<R: QupRegs> QupI2c<R> {
         stream[4..4 + data.len()].copy_from_slice(data);
         let out_len = 4 + data.len();
 
-        self.prepare_transfer(out_len, 0)?;
-        self.write_out_stream(&stream[..out_len])?;
+        self.prepare_and_load(&stream[..out_len], 0)?;
 
         for _ in 0..POLL_LIMIT {
             self.check_errors()?;
@@ -221,8 +237,7 @@ impl<R: QupRegs> QupI2c<R> {
         // Each received payload in QUP v2 has a 2-byte response tag prefix (TAG2_DATA_READ, len)
         // followed by rx.len() data bytes and a 2-byte EOT/FLUSH_STOP trailer.
         let in_total = 2 + rx.len() + 2;
-        self.prepare_transfer(n, in_total)?;
-        self.write_out_stream(&stream[..n])?;
+        self.prepare_and_load(&stream[..n], in_total)?;
 
         let mut raw = [0u8; MAX_XFER + 8];
         let mut got = 0usize;
