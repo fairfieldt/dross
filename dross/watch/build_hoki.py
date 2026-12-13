@@ -43,14 +43,14 @@ HOKI_PMIC_GRANTS = (
 )
 
 HOKI_INPUT_GRANTS = (
+    '%probe-i2c=1 '
+    '@resource/hoki-gpio14=resource/hoki-gpio14 %hoki-gpio14-base=$hoki-gpio14-base %hoki-gpio14-size=$hoki-gpio14-size '
+    '@resource/hoki-gpio15=resource/hoki-gpio15 %hoki-gpio15-base=$hoki-gpio15-base %hoki-gpio15-size=$hoki-gpio15-size '
     '@resource/hoki-gpio35=resource/hoki-gpio35 %hoki-gpio35-base=$hoki-gpio35-base %hoki-gpio35-size=$hoki-gpio35-size '
     '@resource/hoki-gpio64=resource/hoki-gpio64 %hoki-gpio64-base=$hoki-gpio64-base %hoki-gpio64-size=$hoki-gpio64-size '
     '@resource/hoki-gpio65=resource/hoki-gpio65 %hoki-gpio65-base=$hoki-gpio65-base %hoki-gpio65-size=$hoki-gpio65-size '
     '@resource/hoki-gpio74=resource/hoki-gpio74 %hoki-gpio74-base=$hoki-gpio74-base %hoki-gpio74-size=$hoki-gpio74-size '
     '@resource/hoki-gpio126=resource/hoki-gpio126 %hoki-gpio126-base=$hoki-gpio126-base %hoki-gpio126-size=$hoki-gpio126-size '
-    '@resource/hoki-i2c1=resource/hoki-i2c1 %hoki-i2c1-base=$hoki-i2c1-base %hoki-i2c1-size=$hoki-i2c1-size '
-    '@resource/hoki-i2c2=resource/hoki-i2c2 %hoki-i2c2-base=$hoki-i2c2-base %hoki-i2c2-size=$hoki-i2c2-size '
-    '@resource/hoki-i2c3=resource/hoki-i2c3 %hoki-i2c3-base=$hoki-i2c3-base %hoki-i2c3-size=$hoki-i2c3-size '
     '@resource/hoki-i2c4=resource/hoki-i2c4 %hoki-i2c4-base=$hoki-i2c4-base %hoki-i2c4-size=$hoki-i2c4-size'
 )
 

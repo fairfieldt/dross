@@ -67,9 +67,21 @@ const PSHOLD_ADDR: u64 = 0x004a_b000;
 
 // TLMM (qcom,sdm429w-pinctrl) at 0x0100_0000, stride 0x1000 per GPIO.
 const TLMM_BASE: u64 = 0x0100_0000;
-// Physical side buttons from sda429-hoki.dts (gpio_keys): top=35, fn1=74, fn2=126;
-// touchscreen pins from pmx_ts_*: reset=64, int=65.
-const WATCH_GPIOS: [u32; 5] = [35, 64, 65, 74, 126];
+// Physical side buttons + touchscreen pins from Fossil Gen 6 stock DTBO (`dtbobak`):
+// I2C4 SDA=14, SCL=15; Top button=35 (STEM_1); Touch reset=64, irq=65; Aux=74, 126.
+const WATCH_GPIOS: [u32; 7] = [14, 15, 35, 64, 65, 74, 126];
+
+// GCC (`qcom,gcc-sdm429w`) at 0x0180_0000 for BLSP1 QUP4 I2C (Raydium touchscreen on i2c@78b8000).
+const GCC_BASE: u64 = 0x0180_0000;
+const GCC_SIZE: u64 = 0x0008_0000;
+const GCC_BLSP1_AHB_HALT: u64 = 0x01008;
+const GCC_BLSP1_QUP4_I2C_CMD_RCGR: u64 = 0x05000;
+const GCC_BLSP1_QUP4_I2C_CFG_RCGR: u64 = 0x05004;
+const GCC_BLSP1_QUP4_I2C_CBCR: u64 = 0x05020;
+const GCC_APCS_CLOCK_BRANCH_ENA_VOTE: u64 = 0x45004;
+const GCC_BLSP1_AHB_VOTE_BIT: u32 = 1 << 10;
+const GCC_CBCR_CLK_ENABLE: u32 = 1 << 0;
+const GCC_CBCR_CLK_OFF: u32 = 1 << 31;
 
 // BLSP QUPv2 I2C buses (all 8 instances so userspace can probe touch/sensors cleanly).
 // (name, base, GIC SPI number -> INTID = 32 + spi)
@@ -199,6 +211,43 @@ pub fn init_early(fdt: &fdt::Fdt<'_>, framebuffer: Option<&bootinfo::Framebuffer
     } else {
         crate::println!("hoki-display: mdp rev {rev:#x}, no active splash pipe found");
     }
+    enable_touch_i2c4_clocks();
+}
+
+/// Enable GCC_BLSP1_AHB_CLK and GCC_BLSP1_QUP4_I2C_APPS_CLK (19.2 MHz XO) so userspace
+/// `hoki-inputd` can safely access the Raydium UB128BLX01 touchscreen on `i2c@78b8000` (QUP4).
+fn enable_touch_i2c4_clocks() {
+    let gcc = crate::mem::map_mmio(GCC_BASE, GCC_SIZE);
+    let vote = io::read32(gcc + GCC_APCS_CLOCK_BRANCH_ENA_VOTE);
+    io::write32(gcc + GCC_APCS_CLOCK_BRANCH_ENA_VOTE, vote | GCC_BLSP1_AHB_VOTE_BIT);
+    let mut ahb_ok = false;
+    for _ in 0..50_000 {
+        if (io::read32(gcc + GCC_BLSP1_AHB_HALT) & GCC_CBCR_CLK_OFF) == 0 {
+            ahb_ok = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    // Select 19.2 MHz XO (src=0, div=0) on blsp1_qup4_i2c_apps_clk_src and trigger RCG update.
+    io::write32(gcc + GCC_BLSP1_QUP4_I2C_CFG_RCGR, 0);
+    io::write32(gcc + GCC_BLSP1_QUP4_I2C_CMD_RCGR, 1);
+    for _ in 0..50_000 {
+        if (io::read32(gcc + GCC_BLSP1_QUP4_I2C_CMD_RCGR) & 1) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let cbcr = io::read32(gcc + GCC_BLSP1_QUP4_I2C_CBCR);
+    io::write32(gcc + GCC_BLSP1_QUP4_I2C_CBCR, cbcr | GCC_CBCR_CLK_ENABLE);
+    let mut qup4_ok = false;
+    for _ in 0..50_000 {
+        if (io::read32(gcc + GCC_BLSP1_QUP4_I2C_CBCR) & GCC_CBCR_CLK_OFF) == 0 {
+            qup4_ok = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    crate::println!("hoki-clk: blsp1_ahb={ahb_ok} qup4_i2c={qup4_ok}");
 }
 
 /// Write PM660 PON_RESTART_REASON_BOOTLOADER (0x08 in PON_SOFT_RB_SPARE 0x88f) + IMEM cookie.

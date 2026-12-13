@@ -2,10 +2,10 @@
 //! `hoki-inputd`: restartable Dross userspace input driver for Fossil Gen 6 (`hoki`).
 //!
 //! Combines:
-//! - TLMM active-low physical side pushers (Top GPIO 35, Fn1 GPIO 74, Bottom GPIO 126)
-//! - PM660 PON middle crown press (`KPDPWR`), queried from `hoki-pmicd`
-//! - Raydium WT030 / U128BLA03 PDA2 touchscreen (`0x39`) over BLSP QUPv2 I2C (probing `hoki-i2c2` first,
-//!   then other delegated buses if needed)
+//! - TLMM active-low top pusher (GPIO 35, `STEM_1`) and auxiliary GPIOs (74, 126)
+//! - PM660 PON middle crown push (`KPDPWR`, bit 0) and bottom pusher (`RESIN`, bit 1) via `hoki-pmicd`
+//! - Raydium UB128BLX01 / WT030 PDA2 touchscreen (`0x39`) on `i2c@78b8000` (BLSP1 QUP4, `hoki-i2c4`),
+//!   with TLMM pad configuration (`gpio14`/`gpio15` -> `blsp_i2c4`), hardware reset (`gpio64`), and IRQ (`gpio65`)
 //!
 //! Emits unified `InputEvent` messages to `oscar-watch` over the `input` channel.
 //! Gracefully stays quiet when hardware MMIO grants are absent (QEMU mode) and quiesces I2C on stop.
@@ -18,13 +18,14 @@ use dross_rt::{
     Handle,
     abi::{io, vm},
     bootstrap::Bootstrap,
+    deadline::Duration,
     println,
     service::Service,
-    sys,
+    sys, thread,
 };
 use hoki_hw::{
     buttons::{ButtonTracker, TLMM_IN_OUT_OFFSET, tlmm_active_low_pressed},
-    pm660::PON_KPDPWR_BIT,
+    pm660::{PON_KPDPWR_BIT, PON_RESIN_BIT},
     protocol::{InputEvent, PMIC_REPLY_BYTES, PmicRequest, PmicTelemetry},
     qup_i2c::{QupI2c, QupRegs},
     raydium::{self, MAX_TOUCH_POINTS, POINT_BYTES, RAYDIUM_I2C_ADDR, StatusPacket},
@@ -34,6 +35,13 @@ dross_rt::main!(main);
 
 const STOP_BIT: u64 = 1;
 const POLL_INTERVAL_NS: u64 = 16_000_000; // ~60 Hz input polling
+
+// TLMM per-pin register offsets and CTL values (from pinctrl-sdm429w.c)
+const TLMM_CTL_OFFSET: u64 = 0x00;
+const TLMM_I2C4_ACTIVE_CTL: u32 = (3 << 2) | 3; // func=3 (blsp_i2c4), pull=PULL_UP, drv=2mA
+const TLMM_GPIO_IN_PU_CTL: u32 = 3; // func=0 (gpio), OE=0, pull=PULL_UP
+const TLMM_GPIO_OUT_PU_CTL: u32 = (1 << 9) | 3; // func=0 (gpio), OE=1, pull=PULL_UP
+const TLMM_OUT_HIGH: u32 = 1 << 1;
 
 struct MappedQup {
     base: u64,
@@ -67,48 +75,73 @@ fn map_resource(boot: &Bootstrap, name: &str) -> Option<u64> {
     Some(va)
 }
 
-fn probe_raydium(boot: &Bootstrap) -> Option<(QupI2c<MappedQup>, u8)> {
-    // Check i2c2 (0x78b6000, status="okay" in sda429-hoki.dts) first, then remaining buses.
-    const ORDER: [(u8, &str); 8] = [
-        (2, "hoki-i2c2"),
-        (1, "hoki-i2c1"),
-        (3, "hoki-i2c3"),
-        (4, "hoki-i2c4"),
-        (6, "hoki-i2c6"),
-        (7, "hoki-i2c7"),
-        (8, "hoki-i2c8"),
-        (5, "hoki-i2c5"),
-    ];
-    for &(bus_idx, name) in &ORDER {
-        let Some(va) = map_resource(boot, name) else { continue };
-        let mut qup = QupI2c::new(MappedQup { base: va }, 19_200_000, 400_000);
-        if qup.write(RAYDIUM_I2C_ADDR, &[raydium::REG_PAGE_SELECT, raydium::PAGE_0]).is_ok() {
-            let mut st = [0u8; 4];
-            if qup.write_read(RAYDIUM_I2C_ADDR, &[raydium::REG_TCH_RPT_STATUS], &mut st).is_ok() {
-                println!(
-                    "hoki-inputd: Raydium WT030 detected on {name} (0x39), status={st:02x?}"
-                );
-                return Some((qup, bus_idx));
-            }
+fn configure_touch_pads_and_reset(boot: &Bootstrap) {
+    // Configure I2C4 SDA (GPIO 14) & SCL (GPIO 15) for blsp_i2c4 active state.
+    for pin in ["hoki-gpio14", "hoki-gpio15"] {
+        if let Some(va) = map_resource(boot, pin) {
+            io::write32(va + TLMM_CTL_OFFSET, TLMM_I2C4_ACTIVE_CTL);
+            io::device_fence();
         }
-        qup.quiesce();
     }
+    // Configure touch IRQ (GPIO 65) as active-low input with pull-up.
+    if let Some(va) = map_resource(boot, "hoki-gpio65") {
+        io::write32(va + TLMM_CTL_OFFSET, TLMM_GPIO_IN_PU_CTL);
+        io::device_fence();
+    }
+    // Hardware-reset Raydium (GPIO 64: drive low 10 ms, release high, wait 150 ms for FW boot).
+    if let Some(va) = map_resource(boot, "hoki-gpio64") {
+        io::write32(va + TLMM_CTL_OFFSET, TLMM_GPIO_OUT_PU_CTL);
+        io::write32(va + TLMM_IN_OUT_OFFSET, 0);
+        io::device_fence();
+        thread::sleep(Duration::from_millis(10));
+        io::write32(va + TLMM_IN_OUT_OFFSET, TLMM_OUT_HIGH);
+        io::device_fence();
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn probe_raydium_i2c4(boot: &Bootstrap) -> Option<(QupI2c<MappedQup>, u8)> {
+    let va = map_resource(boot, "hoki-i2c4")?;
+    configure_touch_pads_and_reset(boot);
+    // Start in 100 kHz standard mode for maximum signal reliability on bring-up.
+    let mut qup = QupI2c::new(MappedQup { base: va }, 19_200_000, 100_000);
+    for attempt in 0..3 {
+        match qup.write(RAYDIUM_I2C_ADDR, &[raydium::REG_PAGE_SELECT, raydium::PAGE_0]) {
+            Ok(()) => {
+                let mut st = [0u8; 4];
+                match qup.write_read(RAYDIUM_I2C_ADDR, &[raydium::REG_TCH_RPT_STATUS], &mut st) {
+                    Ok(()) => {
+                        let mut fw = [0u8; 4];
+                        let _ = qup.write_read(RAYDIUM_I2C_ADDR, &[raydium::REG_FW_VERSION], &mut fw);
+                        println!(
+                            "hoki-inputd: Raydium UB128BLX01 detected on hoki-i2c4 (0x39), status={st:02x?}, fw={fw:02x?}"
+                        );
+                        return Some((qup, 4));
+                    }
+                    Err(e) => println!("hoki-inputd: Raydium status read attempt {} failed: {e:?}", attempt + 1),
+                }
+            }
+            Err(e) => println!("hoki-inputd: Raydium page0 write attempt {} failed: {e:?}", attempt + 1),
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    qup.quiesce();
     None
 }
 
-fn poll_pon_crown(pmic_ch: Option<Handle>) -> bool {
-    let Some(ch) = pmic_ch else { return false };
+fn poll_pon_keys(pmic_ch: Option<Handle>) -> u8 {
+    let Some(ch) = pmic_ch else { return 0 };
     let req = PmicRequest::GetTelemetry.encode();
     if sys::channel_write(ch, &req, &[]).is_err() {
-        return false;
+        return 0;
     }
     let mut buf = [0u8; PMIC_REPLY_BYTES];
     if let Ok((n, _)) = sys::channel_read(ch, &mut buf, &mut [], sys::after_ms(10))
         && let Some(t) = PmicTelemetry::decode(&buf[..n])
     {
-        return (t.pon_keys & PON_KPDPWR_BIT) != 0;
+        return t.pon_keys;
     }
-    false
+    0
 }
 
 fn emit(out: Option<Handle>, ev: InputEvent) {
@@ -136,7 +169,7 @@ fn main(handle: Handle) -> i32 {
     let gpio_hw = gpio_top.is_some() || gpio_fn1.is_some() || gpio_bot.is_some();
 
     let mut touch = if boot.value_u64("probe-i2c").unwrap_or(0) != 0 {
-        probe_raydium(&boot)
+        probe_raydium_i2c4(&boot)
     } else {
         None
     };
@@ -156,7 +189,7 @@ fn main(handle: Handle) -> i32 {
     }
 
     let mut buttons = ButtonTracker::new();
-    let mut last_crown = false;
+    let mut last_pon = 0u8;
     let mut last_seq = 0u8;
     let mut active_slots = [false; MAX_TOUCH_POINTS];
     let mut tick: u32 = 0;
@@ -178,15 +211,19 @@ fn main(handle: Handle) -> i32 {
                 })
             };
             if tick % 2 == 0 {
-                last_crown = poll_pon_crown(pmic_ch);
+                last_pon = poll_pon_keys(pmic_ch);
             }
-            buttons.poll([read_btn(gpio_top), last_crown, read_btn(gpio_bot), read_btn(gpio_fn1)], |ev| {
+            let top = read_btn(gpio_top);
+            let crown = (last_pon & PON_KPDPWR_BIT) != 0;
+            // Bottom pusher is PM660 PON RESIN on Fossil Gen 6 (plus GPIO 126 fallback).
+            let bottom = (last_pon & PON_RESIN_BIT) != 0 || read_btn(gpio_bot);
+            let fn1 = read_btn(gpio_fn1);
+            buttons.poll([top, crown, bottom, fn1], |ev| {
                 emit(out, ev);
             });
         }
 
         if let Some((ref mut qup, _)) = touch {
-            // Poll whenever ts_int (active-low GPIO 65) is asserted or periodically to catch releases.
             let irq_low = gpio_ts_int.is_none_or(|p| {
                 io::device_fence();
                 tlmm_active_low_pressed(io::read32(p + TLMM_IN_OUT_OFFSET))
@@ -225,7 +262,6 @@ fn main(handle: Handle) -> i32 {
                         }
                     }
                     active_slots = next_slots;
-                    // Acknowledge report so Raydium prepares the next one.
                     let _ = qup.write(RAYDIUM_I2C_ADDR, &[raydium::REG_TCH_RPT_STATUS, 0x00]);
                 }
             }

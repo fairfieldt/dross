@@ -352,7 +352,10 @@ impl WatchState {
     }
 
     fn handle_button_press(&mut self, id: ButtonId) -> Option<WatchAction> {
-        // Hardware screen visualizes all buttons without immediately leaving unless Crown is pressed twice;
+        // Failsafe combo: pressing Top + Bottom together immediately reboots cleanly into lk2nd fastboot.
+        if self.buttons_down[ButtonId::Top as usize] && self.buttons_down[ButtonId::Bottom as usize] {
+            return Some(WatchAction::Reboot { bootloader: true });
+        }
         // Crown always toggles between current app -> Launcher -> WatchFace.
         match (self.screen, id) {
             (Screen::WatchFace, ButtonId::Crown) => {
@@ -819,11 +822,11 @@ impl WatchState {
         s.text_centered(cx as i32, (cy as i32) - 16, "SDM429W", RasterHeight::Size16, FontWeight::Bold, TEXT_WHITE);
         s.text_centered(cx as i32, (cy as i32) + 4, "4x A53", RasterHeight::Size16, FontWeight::Regular, ACCENT_CYAN);
 
-        // Right-edge button indicators: Top (GPIO35), Crown (PON), Bottom (GPIO126)
+        // Right-edge button indicators: Top (GPIO35), Crown (PON), Bottom (PON RESIN)
         let btns = [
             (0usize, "TOP 35", 142),
             (1usize, "CROWN", 190),
-            (2usize, "BOT 126", 238),
+            (2usize, "BOT PON", 238),
         ];
         for (idx, label, by) in btns {
             let down = self.buttons_down[idx];
