@@ -47,6 +47,8 @@ fn main() {
     st.gpio_hw = true;
     st.touch_hw = true;
     st.touch_bus = 4;
+    st.brightness_hw = true;
+    st.brightness_pct = 80;
     st.update_audio(AudioTelemetry {
         adsp_online: true,
         lsm_ready: false,
@@ -54,12 +56,22 @@ fn main() {
         capture_on: true,
         listen_armed: true,
         voice_active: true,
+        speaker_live: true,
+        wcnss_online: true,
+        bt_hci_ok: false,
+        nfc_ok: true,
+        bg_online: false,
         stage: 5,
         dbfs_neg: 24,
         rms_level: 1850,
         peak_level: 4120,
         wake_count: 2,
         frame_count: 140,
+        wcnss_ver: [1, 5, 1, 2],
+        nfc_nci_ver: 0x20,
+        nfc_mfr_id: 0x04,
+        tfa_rev: 0x0b97,
+        tfa_status: 0xd85e,
         bars: [12, 18, 26, 48, 65, 82, 74, 52, 34, 28, 44, 70, 88, 64, 38, 22],
     });
     st.sw_elapsed_ms = 74_300;

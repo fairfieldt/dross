@@ -29,7 +29,10 @@ class HokiBuildTests(unittest.TestCase):
                 b'usb_dma_region',
                 b'smem_region',
                 b'tz_region',
+                b'modem_region',
                 b'adsp_fw_region',
+                b'wcnss_fw_region',
+                b'dsi_dma_region',
                 b'audio_dma_region',
             ):
                 self.assertIn(marker, blob)
@@ -64,6 +67,13 @@ class HokiBuildTests(unittest.TestCase):
         self.assertIn('@resource/hoki-usb-dma=resource/hoki-usb-dma', hw)
         self.assertIn('@resource/hoki-adsp-pas=resource/hoki-adsp-pas', hw)
         self.assertIn('@resource/hoki-lpass-mux=resource/hoki-lpass-mux', hw)
+        self.assertIn('@resource/hoki-dsi0=resource/hoki-dsi0', hw)
+        self.assertIn('@resource/hoki-dsi-dma=resource/hoki-dsi-dma', hw)
+        self.assertIn('@resource/hoki-rpm-msg=resource/hoki-rpm-msg', hw)
+        self.assertIn('@resource/hoki-pronto-pmu=resource/hoki-pronto-pmu', hw)
+        self.assertIn('@resource/hoki-i2c2=resource/hoki-i2c2', hw)
+        self.assertIn('@resource/hoki-i2c3=resource/hoki-i2c3', hw)
+        self.assertIn('@resource/hoki-wcnss-fw=resource/hoki-wcnss-fw', hw)
 
         vm = build_hoki.init_conf(qemu=True)
         self.assertIn('native virtiod', vm)

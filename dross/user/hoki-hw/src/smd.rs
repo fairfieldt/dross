@@ -12,6 +12,11 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 pub const SMEM_SIZE: usize = 0x0010_0000;
+pub const RPM_MSG_RAM_PHYS: u32 = 0x0006_0000;
+pub const RPM_MSG_RAM_SIZE: usize = 0x8000;
+/// Bit flag set on `SmemSlice::offset` when the item lives in RPM MSG RAM (`0x0006_0000`)
+/// rather than main SMEM (`0x8630_0000`).
+pub const SMEM_AUX_FLAG: usize = 1 << 30;
 pub const SMEM_TOC_OFF: usize = SMEM_SIZE - 4096;
 pub const SMEM_TOC_MAGIC: u32 = 0x434f_5424; // "$TOC"
 pub const SMEM_PART_MAGIC: u32 = 0x5452_5024; // "$PRT"
@@ -59,6 +64,28 @@ pub struct SmemSlice {
     pub size: usize,
 }
 
+/// Size of `struct smem_ptable_entry` in Linux `drivers/soc/qcom/smem.c` (`reserved[7]` -> 48 bytes).
+const SMEM_PTABLE_ENTRY_BYTES: usize = 48;
+
+/// List `(h0, h1, offset, size)` for every partition in the SMEM `$TOC`.
+pub fn list_toc_partitions<S: SmemAccess>(smem: &S) -> Vec<(u16, u16, u32, u32)> {
+    let mut out = Vec::new();
+    if smem.read32(SMEM_TOC_OFF) != SMEM_TOC_MAGIC {
+        return out;
+    }
+    let count = smem.read32(SMEM_TOC_OFF + 8).min(32) as usize;
+    for i in 0..count {
+        let e = SMEM_TOC_OFF + 32 + i * SMEM_PTABLE_ENTRY_BYTES;
+        let off = smem.read32(e);
+        let size = smem.read32(e + 4);
+        let hosts = smem.read32(e + 12);
+        if size > 0 {
+            out.push(((hosts & 0xffff) as u16, (hosts >> 16) as u16, off, size));
+        }
+    }
+    out
+}
+
 /// Look up an SMEM item in either the private `(APPS, remote_host)` partition
 /// or the legacy global SMEM TOC (`SMEM_GLOBAL_TOC_OFF`).
 pub fn smem_get<S: SmemAccess>(smem: &S, remote_host: u16, item: u16) -> Option<SmemSlice> {
@@ -66,7 +93,7 @@ pub fn smem_get<S: SmemAccess>(smem: &S, remote_host: u16, item: u16) -> Option<
     if smem.read32(SMEM_TOC_OFF) == SMEM_TOC_MAGIC {
         let count = smem.read32(SMEM_TOC_OFF + 8).min(32) as usize;
         for i in 0..count {
-            let e = SMEM_TOC_OFF + 32 + i * 32;
+            let e = SMEM_TOC_OFF + 32 + i * SMEM_PTABLE_ENTRY_BYTES;
             let p_off = smem.read32(e) as usize;
             let p_size = smem.read32(e + 4) as usize;
             let hosts = smem.read32(e + 12);
@@ -88,8 +115,13 @@ pub fn smem_get<S: SmemAccess>(smem: &S, remote_host: u16, item: u16) -> Option<
         let off = smem.read32(e + 4) as usize;
         let size = smem.read32(e + 8) as usize;
         let aux = smem.read32(e + 12) & 0xffff_fffc;
-        if allocated != 0 && aux == 0 && size > 0 && off + size <= SMEM_SIZE {
-            return Some(SmemSlice { offset: off, size });
+        if allocated != 0 && size > 0 {
+            if aux == 0 && off + size <= SMEM_SIZE {
+                return Some(SmemSlice { offset: off, size });
+            }
+            if aux == RPM_MSG_RAM_PHYS && off + size <= RPM_MSG_RAM_SIZE {
+                return Some(SmemSlice { offset: SMEM_AUX_FLAG | off, size });
+            }
         }
     }
     None
@@ -148,6 +180,37 @@ pub struct SmdChannel {
 }
 
 impl SmdChannel {
+    /// List all active SMD channel names `(name, edge, cid)` visible in SMEM for `remote_host`.
+    pub fn list_channels<S: SmemAccess>(
+        smem: &S,
+        remote_host: u16,
+    ) -> Vec<(alloc::string::String, u32, u32)> {
+        let mut out = Vec::new();
+        for &(alloc_id, _, _) in &SMD_TABLES {
+            let Some(tbl) = smem_get(smem, remote_host, alloc_id) else {
+                continue;
+            };
+            let count = (tbl.size / SMD_ALLOC_ENTRY_BYTES).min(SMD_ALLOC_TBL_SIZE);
+            for i in 0..count {
+                let e = tbl.offset + i * SMD_ALLOC_ENTRY_BYTES;
+                let mut name = [0u8; 20];
+                for (j, b) in name.iter_mut().enumerate() {
+                    *b = smem.read8(e + j);
+                }
+                let nlen = name.iter().position(|&b| b == 0).unwrap_or(20);
+                let cid = smem.read32(e + 20);
+                let flags = smem.read32(e + 24);
+                let ref_count = smem.read32(e + 28);
+                if nlen > 0 && ref_count != 0
+                    && let Ok(s) = core::str::from_utf8(&name[..nlen])
+                {
+                    out.push((alloc::string::String::from(s), flags & 0xff, cid));
+                }
+            }
+        }
+        out
+    }
+
     /// Scan the SMD allocation tables for `want_name` on `edge` (e.g., `"apr_audio_svc"` on edge 1).
     pub fn find<S: SmemAccess>(
         smem: &S,
@@ -316,16 +379,40 @@ impl SmdChannel {
     }
 
     fn write_tx_bytes<S: SmemAccess>(&self, smem: &mut S, head: &mut usize, data: &[u8]) {
-        for &b in data {
-            smem.write8(self.tx_fifo_off + *head, b);
-            *head = (*head + 1) % self.fifo_size;
+        if self.word_aligned {
+            // RPM MSG RAM requires 32-bit aligned writes (qcom_smd.c word-aligned FIFO).
+            let mut i = 0;
+            while i < data.len() {
+                let mut w = [0u8; 4];
+                let take = (data.len() - i).min(4);
+                w[..take].copy_from_slice(&data[i..i + take]);
+                smem.write32(self.tx_fifo_off + *head, u32::from_le_bytes(w));
+                *head = (*head + 4) % self.fifo_size;
+                i += 4;
+            }
+        } else {
+            for &b in data {
+                smem.write8(self.tx_fifo_off + *head, b);
+                *head = (*head + 1) % self.fifo_size;
+            }
         }
     }
 
     fn read_rx_bytes<S: SmemAccess>(&self, smem: &S, tail: &mut usize, out: &mut [u8]) {
-        for b in out.iter_mut() {
-            *b = smem.read8(self.rx_fifo_off + *tail);
-            *tail = (*tail + 1) % self.fifo_size;
+        if self.word_aligned {
+            let mut i = 0;
+            while i < out.len() {
+                let w = smem.read32(self.rx_fifo_off + *tail).to_le_bytes();
+                let take = (out.len() - i).min(4);
+                out[i..i + take].copy_from_slice(&w[..take]);
+                *tail = (*tail + 4) % self.fifo_size;
+                i += 4;
+            }
+        } else {
+            for b in out.iter_mut() {
+                *b = smem.read8(self.rx_fifo_off + *tail);
+                *tail = (*tail + 1) % self.fifo_size;
+            }
         }
     }
 
@@ -404,7 +491,31 @@ impl SmdChannel {
     }
 }
 
-/// Build a Qualcomm RPM-over-SMD request packet enabling PM660 LDO9 (`ldoa` #9, 1.8 V) for `msm_dig_codec`.
+/// WCNSS Pronto SMD edge parameters from `sda429-hoki.dts` (`qcom,smd-edge = 6`, `remote-pid = 4`, `ipc bit 17`).
+pub const SMEM_HOST_WCNSS: u16 = 4;
+pub const SMD_EDGE_WCNSS: u32 = 6;
+pub const APCS_IPC_WCNSS_BIT: u32 = 1 << 17;
+
+/// `WCNSS_VERSION_REQ` (8 bytes: type=0x01000000, len=8) for Pronto `"WCNSS_CTRL"` SMD channel.
+pub const WCNSS_VERSION_REQ: [u8; 8] = [0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00];
+pub const WCNSS_VERSION_RESP: u32 = 0x0100_0001;
+
+/// Parse `WCNSS_VERSION_RESP` (12 bytes) -> `(major, minor, version, revision)`.
+pub fn parse_wcnss_version_resp(pkt: &[u8]) -> Option<[u8; 4]> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    let ty = u32::from_le_bytes(pkt[0..4].try_into().ok()?);
+    if ty != WCNSS_VERSION_RESP {
+        return None;
+    }
+    Some([pkt[8], pkt[9], pkt[10], pkt[11]])
+}
+
+/// Bluetooth HCI Reset command (`OGF=0x03, OCF=0x0003`, 3 bytes) for Pronto `"APPS_RIVA_BT_CMD"`.
+pub const HCI_RESET_CMD: [u8; 3] = [0x03, 0x0c, 0x00];
+
+/// Build a Qualcomm RPM-over-SMD request packet enabling PM660 LDO (`ldoa` #rsc_id, e.g. L9 or L12).
 pub fn build_rpm_ldo_enable_packet(msg_id: u32, rsc_id: u32, uv: u32) -> [u8; 52] {
     // RPM SMD packet: [type="req\0", len=44] + [msg_id, set=0(active), rsc_type="ldoa", rsc_id, data_len=24]
     // + KVPs: ("swen", 4, 1) + ("uV\0\0", 4, uv)
@@ -420,10 +531,44 @@ pub fn build_rpm_ldo_enable_packet(msg_id: u32, rsc_id: u32, uv: u32) -> [u8; 52
     pkt[28..32].copy_from_slice(b"swen");
     pkt[32..36].copy_from_slice(&4u32.to_le_bytes());
     pkt[36..40].copy_from_slice(&1u32.to_le_bytes());
-    // KVP 2: uV = uv (e.g. 1_800_000)
-    pkt[40..44].copy_from_slice(b"uV\0\0");
+    // KVP 2: uv = uv (lowercase 0x00007675 = "uv\0\0" per qcom_smd-regulator.c)
+    pkt[40..44].copy_from_slice(b"uv\0\0");
     pkt[44..48].copy_from_slice(&4u32.to_le_bytes());
     pkt[48..52].copy_from_slice(&uv.to_le_bytes());
+    pkt
+}
+
+/// Build a Qualcomm RPM-over-SMD request packet enabling a clock/buffer resource
+/// (e.g. `b"clk0"` #0 = CXO, `b"clka"` #4 = rf_clk1, `b"clka"` #5 = rf_clk2).
+pub fn build_rpm_clk_enable_packet(msg_id: u32, rsc_type: &[u8; 4], rsc_id: u32, enable: bool) -> [u8; 40] {
+    let mut pkt = [0u8; 40];
+    pkt[0..4].copy_from_slice(b"req\0");
+    pkt[4..8].copy_from_slice(&32u32.to_le_bytes());
+    pkt[8..12].copy_from_slice(&msg_id.to_le_bytes());
+    pkt[12..16].copy_from_slice(&0u32.to_le_bytes()); // RPM_ACTIVE_SET
+    pkt[16..20].copy_from_slice(rsc_type);
+    pkt[20..24].copy_from_slice(&rsc_id.to_le_bytes());
+    pkt[24..28].copy_from_slice(&12u32.to_le_bytes());
+    pkt[28..32].copy_from_slice(b"Enab"); // QCOM_RPM_SMD_KEY_ENABLE = 0x62616e45
+    pkt[32..36].copy_from_slice(&4u32.to_le_bytes());
+    pkt[36..40].copy_from_slice(&(if enable { 1u32 } else { 0u32 }).to_le_bytes());
+    pkt
+}
+
+/// Build a Qualcomm RPM-over-SMD request packet setting a bus clock frequency in kHz
+/// (e.g. `b"clk1"` #1 = snoc_clk).
+pub fn build_rpm_bus_clk_packet(msg_id: u32, rsc_type: &[u8; 4], rsc_id: u32, khz: u32) -> [u8; 40] {
+    let mut pkt = [0u8; 40];
+    pkt[0..4].copy_from_slice(b"req\0");
+    pkt[4..8].copy_from_slice(&32u32.to_le_bytes());
+    pkt[8..12].copy_from_slice(&msg_id.to_le_bytes());
+    pkt[12..16].copy_from_slice(&0u32.to_le_bytes());
+    pkt[16..20].copy_from_slice(rsc_type);
+    pkt[20..24].copy_from_slice(&rsc_id.to_le_bytes());
+    pkt[24..28].copy_from_slice(&12u32.to_le_bytes());
+    pkt[28..32].copy_from_slice(b"KHz\0");
+    pkt[32..36].copy_from_slice(&4u32.to_le_bytes());
+    pkt[36..40].copy_from_slice(&khz.to_le_bytes());
     pkt
 }
 
@@ -433,6 +578,7 @@ mod tests {
 
     struct FakeSmem {
         mem: Vec<u8>,
+        aux: Vec<u8>,
         doorbells: Vec<u32>,
     }
 
@@ -440,6 +586,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 mem: alloc::vec![0u8; SMEM_SIZE],
+                aux: alloc::vec![0u8; RPM_MSG_RAM_SIZE],
                 doorbells: Vec::new(),
             }
         }
@@ -447,16 +594,34 @@ mod tests {
 
     impl SmemAccess for FakeSmem {
         fn read32(&self, offset: usize) -> u32 {
-            u32::from_le_bytes(self.mem[offset..offset + 4].try_into().unwrap())
+            if (offset & SMEM_AUX_FLAG) != 0 {
+                let o = offset & !SMEM_AUX_FLAG;
+                u32::from_le_bytes(self.aux[o..o + 4].try_into().unwrap())
+            } else {
+                u32::from_le_bytes(self.mem[offset..offset + 4].try_into().unwrap())
+            }
         }
         fn write32(&mut self, offset: usize, value: u32) {
-            self.mem[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            if (offset & SMEM_AUX_FLAG) != 0 {
+                let o = offset & !SMEM_AUX_FLAG;
+                self.aux[o..o + 4].copy_from_slice(&value.to_le_bytes());
+            } else {
+                self.mem[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
         }
         fn read8(&self, offset: usize) -> u8 {
-            self.mem[offset]
+            if (offset & SMEM_AUX_FLAG) != 0 {
+                self.aux[offset & !SMEM_AUX_FLAG]
+            } else {
+                self.mem[offset]
+            }
         }
         fn write8(&mut self, offset: usize, value: u8) {
-            self.mem[offset] = value;
+            if (offset & SMEM_AUX_FLAG) != 0 {
+                self.aux[offset & !SMEM_AUX_FLAG] = value;
+            } else {
+                self.mem[offset] = value;
+            }
         }
         fn ring_ipc(&mut self, bit: u32) {
             self.doorbells.push(bit);
@@ -512,5 +677,53 @@ mod tests {
         assert!(ch.step_open(&mut smem));
         assert!(ch.send_packet(&mut smem, b"HELLO"));
         assert_eq!(*smem.doorbells.last().unwrap(), APCS_IPC_ADSP_BIT);
+    }
+
+    #[test]
+    fn finds_rpm_requests_in_aux_msg_ram_and_sends_word_aligned() {
+        let mut smem = FakeSmem::new();
+        // Global TOC item 13 (alloc table) in main SMEM at 0x10000
+        let e13 = SMEM_GLOBAL_TOC_OFF + 13 * 16;
+        smem.write32(e13, 1);
+        smem.write32(e13 + 4, 0x10000);
+        smem.write32(e13 + 8, 32 * 5);
+        smem.write32(e13 + 12, 0);
+        // Entry for ("rpm_requests", edge=15, cid=4)
+        let tbl = 0x10000;
+        for (idx, &b) in b"rpm_requests".iter().enumerate() {
+            smem.write8(tbl + idx, b);
+        }
+        smem.write32(tbl + 20, 4); // cid=4
+        smem.write32(tbl + 24, SMD_EDGE_RPM | (1 << 9));
+        smem.write32(tbl + 28, 1);
+
+        // Global TOC item 14+4=18 (88-byte word-aligned channel info in RPM MSG RAM @ +0x100)
+        let e18 = SMEM_GLOBAL_TOC_OFF + 18 * 16;
+        smem.write32(e18, 1);
+        smem.write32(e18 + 4, 0x100);
+        smem.write32(e18 + 8, 88);
+        smem.write32(e18 + 12, RPM_MSG_RAM_PHYS);
+
+        // Global TOC item 338+4=342 (1024-byte FIFO in RPM MSG RAM @ +0x200)
+        let e342 = SMEM_GLOBAL_TOC_OFF + 342 * 16;
+        smem.write32(e342, 1);
+        smem.write32(e342 + 4, 0x200);
+        smem.write32(e342 + 8, 1024);
+        smem.write32(e342 + 12, RPM_MSG_RAM_PHYS);
+
+        let mut ch = SmdChannel::find(&smem, SMEM_HOST_GLOBAL, SMD_EDGE_RPM, APCS_IPC_RPM_BIT, "rpm_requests")
+            .expect("rpm_requests in aux msg ram");
+        assert!(ch.word_aligned);
+        assert_eq!(ch.info_off, SMEM_AUX_FLAG | 0x100);
+        assert_eq!(ch.fifo_size, 512);
+        ch.open(&mut smem);
+        smem.write32(ch.rx_info_off(), SMD_STATE_OPENED);
+        assert!(ch.step_open(&mut smem));
+        let pkt = build_rpm_ldo_enable_packet(1, 12, 1_800_000);
+        assert!(ch.send_packet(&mut smem, &pkt));
+        assert_eq!(*smem.doorbells.last().unwrap(), APCS_IPC_RPM_BIT);
+        // Verify 20-byte SMD header + 52-byte RPM packet = 72 bytes written into AUX RAM
+        assert_eq!(smem.read32(SMEM_AUX_FLAG | 0x200), 52);
+        assert_eq!(&smem.aux[0x214..0x218], b"req\0");
     }
 }

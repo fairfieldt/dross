@@ -283,6 +283,7 @@ pub enum AudioRequest {
     SetCapture { active: bool },
     SetListen { armed: bool },
     ResetWakeCount,
+    PlayChime,
 }
 
 impl AudioRequest {
@@ -300,6 +301,7 @@ impl AudioRequest {
                 out[5] = u8::from(armed);
             }
             Self::ResetWakeCount => out[4] = 4,
+            Self::PlayChime => out[4] = 5,
         }
         out
     }
@@ -316,19 +318,20 @@ impl AudioRequest {
             2 => Some(Self::SetCapture { active: bytes[5] != 0 }),
             3 => Some(Self::SetListen { armed: bytes[5] != 0 }),
             4 => Some(Self::ResetWakeCount),
+            5 => Some(Self::PlayChime),
             _ => None,
         }
     }
 }
 
-/// Live microphone & low-power listen telemetry from `hoki-audiod`.
+/// Live audio (ADSP DMIC0 + TFA9897 speaker) & wireless (WCNSS Wi-Fi/BT + PN544 NFC) telemetry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AudioTelemetry {
     /// True when Hexagon ADSP booted via TZ PAS and answered Q6CORE GET_STATE.
     pub adsp_online: bool,
     /// True when real DMIC0 PCM frames are streaming from ADSP Q6ASM.
     pub mic_live: bool,
-    /// True when ADSP Q6LSM (Listen Sound Model) service responded on APR.
+    /// True when ADSP Q6LSM (Listen Sound Model) service opened a session on APR.
     pub lsm_ready: bool,
     /// True when user enabled continuous capture / metering.
     pub capture_on: bool,
@@ -336,6 +339,16 @@ pub struct AudioTelemetry {
     pub listen_armed: bool,
     /// True while voice energy is currently above the wake threshold.
     pub voice_active: bool,
+    /// True when NXP TFA9897 speaker PA + Quaternary MI2S RX playback pipeline is live.
+    pub speaker_live: bool,
+    /// True when Pronto WCNSS Wi-Fi/BT booted via TZ PAS and answered WCNSS_VERSION_RESP.
+    pub wcnss_online: bool,
+    /// True when Pronto Bluetooth HCI channel answered HCI Reset.
+    pub bt_hci_ok: bool,
+    /// True when NXP PN544 NFC controller answered NCI CORE_RESET.
+    pub nfc_ok: bool,
+    /// True when Blackghost QCC1110 co-processor is online.
+    pub bg_online: bool,
     /// Current negative dBFS (0 = full scale, 96 = silence).
     pub dbfs_neg: u8,
     /// Current RMS (0..32767) and peak (0..32767).
@@ -345,6 +358,14 @@ pub struct AudioTelemetry {
     pub frame_count: u32,
     /// Count of low-power voice-wake triggers detected while armed.
     pub wake_count: u32,
+    /// WCNSS firmware version `[major, minor, version, revision]`.
+    pub wcnss_ver: [u8; 4],
+    /// NXP PN544 NCI version and manufacturer ID (`0x04` = NXP).
+    pub nfc_nci_ver: u8,
+    pub nfc_mfr_id: u8,
+    /// NXP TFA9897 revision (`0x0b97`) and live status register (`0x00`).
+    pub tfa_rev: u16,
+    pub tfa_status: u16,
     /// Diagnostic stage code (0=vm, 1=emmc_err, 2=pas_err, 3=smd_err, 4=adsp_ok, 5=mic_live).
     pub stage: u8,
     /// 16 recent level bars (0..100) for live waveform display.
@@ -360,14 +381,24 @@ impl AudioTelemetry {
             | (u8::from(self.lsm_ready) << 2)
             | (u8::from(self.capture_on) << 3)
             | (u8::from(self.listen_armed) << 4)
-            | (u8::from(self.voice_active) << 5);
+            | (u8::from(self.voice_active) << 5)
+            | (u8::from(self.speaker_live) << 6)
+            | (u8::from(self.wcnss_online) << 7);
         out[5] = self.dbfs_neg.min(96);
         out[6] = self.stage;
+        out[7] = u8::from(self.bt_hci_ok)
+            | (u8::from(self.nfc_ok) << 1)
+            | (u8::from(self.bg_online) << 2);
         out[8..10].copy_from_slice(&self.rms_level.to_le_bytes());
         out[10..12].copy_from_slice(&self.peak_level.to_le_bytes());
         out[12..16].copy_from_slice(&self.frame_count.to_le_bytes());
         out[16..20].copy_from_slice(&self.wake_count.to_le_bytes());
+        out[20..24].copy_from_slice(&self.wcnss_ver);
         out[24..40].copy_from_slice(&self.bars);
+        out[40] = self.nfc_nci_ver;
+        out[41] = self.nfc_mfr_id;
+        out[42..44].copy_from_slice(&self.tfa_rev.to_le_bytes());
+        out[44..46].copy_from_slice(&self.tfa_status.to_le_bytes());
         out
     }
 
@@ -379,8 +410,11 @@ impl AudioTelemetry {
             return None;
         }
         let flags = bytes[4];
+        let flags2 = bytes[7];
         let mut bars = [0u8; 16];
         bars.copy_from_slice(&bytes[24..40]);
+        let mut wcnss_ver = [0u8; 4];
+        wcnss_ver.copy_from_slice(&bytes[20..24]);
         Some(Self {
             adsp_online: (flags & 1) != 0,
             mic_live: (flags & 2) != 0,
@@ -388,12 +422,22 @@ impl AudioTelemetry {
             capture_on: (flags & 8) != 0,
             listen_armed: (flags & 16) != 0,
             voice_active: (flags & 32) != 0,
+            speaker_live: (flags & 64) != 0,
+            wcnss_online: (flags & 128) != 0,
+            bt_hci_ok: (flags2 & 1) != 0,
+            nfc_ok: (flags2 & 2) != 0,
+            bg_online: (flags2 & 4) != 0,
             dbfs_neg: bytes[5].min(96),
             stage: bytes[6],
             rms_level: u16::from_le_bytes(bytes[8..10].try_into().ok()?),
             peak_level: u16::from_le_bytes(bytes[10..12].try_into().ok()?),
             frame_count: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
             wake_count: u32::from_le_bytes(bytes[16..20].try_into().ok()?),
+            wcnss_ver,
+            nfc_nci_ver: bytes[40],
+            nfc_mfr_id: bytes[41],
+            tfa_rev: u16::from_le_bytes(bytes[42..44].try_into().ok()?),
+            tfa_status: u16::from_le_bytes(bytes[44..46].try_into().ok()?),
             bars,
         })
     }
@@ -446,7 +490,47 @@ mod tests {
             InputEvent::Palm,
             InputEvent::Status { gpio_hw: true, touch_hw: true, touch_bus: 2 },
         ] {
-            assert_eq!(InputEvent::decode(&ev.encode()), Some(ev));
+            let enc = ev.encode();
+            assert_eq!(InputEvent::decode(&enc), Some(ev));
         }
+    }
+
+    #[test]
+    fn audio_request_and_telemetry_roundtrip() {
+        for req in [
+            AudioRequest::GetStatus,
+            AudioRequest::SetCapture { active: true },
+            AudioRequest::SetListen { armed: false },
+            AudioRequest::ResetWakeCount,
+            AudioRequest::PlayChime,
+        ] {
+            assert_eq!(AudioRequest::decode(&req.encode()), Some(req));
+        }
+        let tel = AudioTelemetry {
+            adsp_online: true,
+            mic_live: true,
+            lsm_ready: false,
+            capture_on: true,
+            listen_armed: true,
+            voice_active: false,
+            speaker_live: true,
+            wcnss_online: true,
+            bt_hci_ok: true,
+            nfc_ok: true,
+            bg_online: false,
+            dbfs_neg: 48,
+            rms_level: 320,
+            peak_level: 880,
+            frame_count: 42,
+            wake_count: 3,
+            wcnss_ver: [1, 5, 1, 2],
+            nfc_nci_ver: 0x20,
+            nfc_mfr_id: 0x04,
+            tfa_rev: 0x0b97,
+            tfa_status: 0xd85e,
+            stage: 5,
+            bars: [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80],
+        };
+        assert_eq!(AudioTelemetry::decode(&tel.encode()), Some(tel));
     }
 }

@@ -74,6 +74,11 @@
 			reg = <0x0 0x90000000 0x0 0x01400000>;
 		};
 
+		dsi_dma_region@bff20000 {
+			no-map;
+			reg = <0x0 0xbff20000 0x0 0x00010000>;
+		};
+
 		audio_dma_region@bff30000 {
 			no-map;
 			reg = <0x0 0xbff30000 0x0 0x00040000>;

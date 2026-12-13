@@ -444,6 +444,39 @@ impl Fat16 {
         let buf = self.read_cluster_chain(dev, dir_cluster, 64 * 1024)?;
         Self::find_in_dir_bytes(&buf, name).ok_or(EmmcError::FileNotFound)
     }
+
+    /// Return all 8.3 filenames in a FAT16 subdirectory whose extension matches `ext` (case-insensitive).
+    pub fn list_subdir_ext<B: BlockReader>(
+        &self,
+        dev: &mut B,
+        dir_cluster: u16,
+        ext: &str,
+    ) -> Result<Vec<alloc::string::String>, EmmcError> {
+        let buf = self.read_cluster_chain(dev, dir_cluster, 64 * 1024)?;
+        let mut names = Vec::new();
+        for chunk in buf.chunks_exact(32) {
+            if chunk[0] == 0 {
+                break;
+            }
+            if chunk[0] == 0xe5 || chunk[11] == 0x0f {
+                continue;
+            }
+            if let (Ok(base), Ok(fext)) = (
+                core::str::from_utf8(&chunk[0..8]),
+                core::str::from_utf8(&chunk[8..11]),
+            ) {
+                let b = base.trim_end();
+                let e = fext.trim_end();
+                if e.eq_ignore_ascii_case(ext) {
+                    let mut s = alloc::string::String::from(b);
+                    s.push('.');
+                    s.push_str(e);
+                    names.push(s);
+                }
+            }
+        }
+        Ok(names)
+    }
 }
 
 /// Parsed Qualcomm ELF32 MDT loadable segment descriptor.

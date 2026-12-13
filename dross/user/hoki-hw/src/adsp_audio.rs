@@ -31,8 +31,9 @@ pub const APR_RSP_ACCEPTED: u32 = 0x0001_00be;
 pub const AVCS_CMD_GET_STATE: u32 = 0x0001_290c;
 pub const AVCS_CMDRSP_GET_STATE: u32 = 0x0001_290d;
 
-// Q6AFE (Tertiary MI2S TX = internal msm_dig_codec DMIC path on SDM429W/MSM8952)
+// Q6AFE (Tertiary MI2S TX = internal msm_dig_codec DMIC0; Quaternary MI2S RX = NXP TFA9897 speaker)
 pub const AFE_PORT_TERTIARY_MI2S_TX: u16 = 0x1005;
+pub const AFE_PORT_QUATERNARY_MI2S_RX: u16 = 0x1006;
 pub const AFE_PORT_CMD_DEVICE_START: u32 = 0x0001_00e5;
 pub const AFE_PORT_CMD_DEVICE_STOP: u32 = 0x0001_00e6;
 pub const AFE_PORT_CMD_SET_PARAM_V2: u32 = 0x0001_00ef;
@@ -45,16 +46,22 @@ pub const AFE_MODULE_CLOCK_SET: u32 = 0x0001_028f;
 pub const AFE_PARAM_ID_CLOCK_SET: u32 = 0x0001_0290;
 pub const LPASS_CLK_ID_INTERNAL_DIGITAL_CODEC_CORE: u32 = 0x0303;
 pub const LPASS_CLK_ID_TER_MI2S_IBIT: u32 = 0x0104;
+pub const LPASS_CLK_ID_QUAD_MI2S_IBIT: u32 = 0x0106;
 pub const LPASS_CLK_ATTRIBUTE_COUPLE_NO: u16 = 0x0001;
 
 // Q6ASM / Q6ADM
-pub const ASM_PORT: u16 = 0x0101; // session 1, stream 1
+pub const ASM_PORT: u16 = 0x0101;    // session 1, stream 1 (DMIC0 capture)
+pub const ASM_RX_PORT: u16 = 0x0201; // session 2, stream 1 (TFA9897 speaker playback)
 pub const ASM_CMD_SHARED_MEM_MAP_REGIONS: u32 = 0x0001_0d92;
 pub const ASM_CMDRSP_SHARED_MEM_MAP_REGIONS: u32 = 0x0001_0d93;
 pub const ASM_CMD_SHARED_MEM_UNMAP_REGIONS: u32 = 0x0001_0d94;
+pub const ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2: u32 = 0x0001_0d98;
+pub const ASM_DATA_EVENT_WRITE_DONE_V2: u32 = 0x0001_0d99;
+pub const ASM_STREAM_CMD_OPEN_WRITE_V3: u32 = 0x0001_0db3;
 pub const ASM_STREAM_CMD_OPEN_READ_V3: u32 = 0x0001_0db4;
 pub const ASM_STREAM_CMD_SET_ENCDEC_PARAM: u32 = 0x0001_0c10;
 pub const ASM_SESSION_CMD_RUN_V2: u32 = 0x0001_0daa;
+pub const ASM_DATA_CMD_WRITE_V2: u32 = 0x0001_0dab;
 pub const ASM_DATA_CMD_READ_V2: u32 = 0x0001_0dac;
 pub const ASM_DATA_EVENT_READ_DONE_V2: u32 = 0x0001_0d9a;
 pub const ASM_STREAM_CMD_CLOSE: u32 = 0x0001_0bcd;
@@ -276,6 +283,98 @@ pub fn cmd_asm_read(token: u32, phys_addr: u32, map_handle: u32, len: u32, seq: 
 
 pub fn cmd_asm_close(token: u32) -> Vec<u8> {
     build_apr_cmd(APR_SVC_ASM, ASM_PORT, ASM_PORT, token, ASM_STREAM_CMD_CLOSE, &[])
+}
+
+pub fn cmd_asm_open_write(token: u32) -> Vec<u8> {
+    // struct asm_stream_cmd_open_write_v3 { u32 mode_flags; u16 sink_ep; u16 bps; u32 popp_id; u32 dec_fmt_id; }
+    let mut b = [0u8; 16];
+    b[6..8].copy_from_slice(&16u16.to_le_bytes()); // 16-bit
+    b[8..12].copy_from_slice(&0x0001_0c68u32.to_le_bytes()); // ASM_NULL_POPP_TOPOLOGY
+    b[12..16].copy_from_slice(&0x0001_0da5u32.to_le_bytes()); // ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2
+    build_apr_cmd(APR_SVC_ASM, ASM_RX_PORT, ASM_RX_PORT, token, ASM_STREAM_CMD_OPEN_WRITE_V3, &b)
+}
+
+pub fn cmd_asm_media_fmt_pcm(token: u32, rate: u32) -> Vec<u8> {
+    // struct asm_multi_channel_pcm_fmt_blk_v2: 4B fmt_blk_size (20) + 20B pcm_fmt = 24 bytes
+    let mut b = [0u8; 24];
+    b[0..4].copy_from_slice(&20u32.to_le_bytes());
+    b[4..6].copy_from_slice(&1u16.to_le_bytes()); // 1 channel (mono -> L+R duplicated by AFE/TFA left)
+    b[6..8].copy_from_slice(&16u16.to_le_bytes()); // 16-bit
+    b[8..12].copy_from_slice(&rate.to_le_bytes());
+    b[12..14].copy_from_slice(&1u16.to_le_bytes()); // signed LE
+    b[16] = 3; // PCM_CHANNEL_FC
+    build_apr_cmd(APR_SVC_ASM, ASM_RX_PORT, ASM_RX_PORT, token, ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2, &b)
+}
+
+pub fn cmd_asm_run_rx(token: u32) -> Vec<u8> {
+    build_apr_cmd(APR_SVC_ASM, ASM_RX_PORT, ASM_RX_PORT, token, ASM_SESSION_CMD_RUN_V2, &[0u8; 12])
+}
+
+pub fn cmd_asm_write(token: u32, phys_addr: u32, map_handle: u32, len: u32, seq: u32) -> Vec<u8> {
+    // struct asm_data_cmd_write_v2 (32 bytes): addr_lsw, addr_msw, map_h, len, seq, ts_lsw, ts_msw, flags
+    let mut b = [0u8; 32];
+    b[0..4].copy_from_slice(&phys_addr.to_le_bytes());
+    b[8..12].copy_from_slice(&map_handle.to_le_bytes());
+    b[12..16].copy_from_slice(&len.to_le_bytes());
+    b[16..20].copy_from_slice(&seq.to_le_bytes());
+    b[28..32].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // EOF_FLAG
+    build_apr_cmd(APR_SVC_ASM, ASM_RX_PORT, ASM_RX_PORT, token, ASM_DATA_CMD_WRITE_V2, &b)
+}
+
+pub fn cmd_asm_close_rx(token: u32) -> Vec<u8> {
+    build_apr_cmd(APR_SVC_ASM, ASM_RX_PORT, ASM_RX_PORT, token, ASM_STREAM_CMD_CLOSE, &[])
+}
+
+pub fn cmd_adm_open_rx(token: u32, port: u16, rate: u32) -> Vec<u8> {
+    let mut b = [0u8; 28];
+    b[2..4].copy_from_slice(&1u16.to_le_bytes()); // ADM_PATH_PLAYBACK = 1
+    b[4..6].copy_from_slice(&port.to_le_bytes());
+    b[8..12].copy_from_slice(&0x0001_0312u32.to_le_bytes()); // NULL_COPP_TOPOLOGY
+    b[12..14].copy_from_slice(&1u16.to_le_bytes()); // 1 channel
+    b[14..16].copy_from_slice(&16u16.to_le_bytes()); // 16-bit
+    b[16..20].copy_from_slice(&rate.to_le_bytes());
+    b[20] = 3; // PCM_CHANNEL_FC
+    build_apr_cmd(APR_SVC_ADM, port, port, token, ADM_CMD_DEVICE_OPEN_V5, &b)
+}
+
+pub fn cmd_adm_route_rx(token: u32, copp_id: u16) -> Vec<u8> {
+    let mut b = [0u8; 16];
+    b[0..4].copy_from_slice(&0u32.to_le_bytes()); // ADM_MATRIX_ID_AUDIO_RX = 0
+    b[4..8].copy_from_slice(&1u32.to_le_bytes()); // num_sessions = 1
+    b[8..10].copy_from_slice(&(ASM_RX_PORT >> 8).to_le_bytes()); // session 2
+    b[10..12].copy_from_slice(&1u16.to_le_bytes()); // num_copps = 1
+    b[12..14].copy_from_slice(&copp_id.to_le_bytes());
+    build_apr_cmd(APR_SVC_ADM, 0, 0, token, ADM_CMD_MATRIX_MAP_ROUTINGS_V5, &b)
+}
+
+/// Synthesize a crisp, pleasant 3-note watch chime (C5 523 Hz -> E5 659 Hz -> G5 784 Hz, 480 ms,
+/// 16 kHz 16-bit mono LE = 15,360 bytes) using pure integer triangle+envelope synthesis (no floats).
+pub fn generate_chime_pcm(out: &mut [u8]) {
+    let total_samples = out.len() / 2;
+    let seg = (total_samples / 3).max(1);
+    let freqs: [u32; 3] = [523, 659, 784];
+    for i in 0..total_samples {
+        let note = (i / seg).min(2);
+        let local = i - note * seg;
+        let period = (SAMPLE_RATE / freqs[note]).max(4) as usize;
+        let ph = local % period;
+        let half = period / 2;
+        // Triangle wave in -1000..=1000
+        let tri: i32 = if ph < half {
+            -1000 + (2000 * ph as i32) / (half as i32)
+        } else {
+            1000 - (2000 * (ph - half) as i32) / (half as i32)
+        };
+        // Smooth linear attack (10 ms) & exponential-like decay
+        let env: i32 = if local < 160 {
+            (local as i32 * 9) / 2
+        } else {
+            let rem = seg.saturating_sub(local) as i32;
+            (rem * 720) / (seg as i32)
+        };
+        let sample = ((tri * env) / 100).clamp(-10_000, 10_000) as i16;
+        out[i * 2..i * 2 + 2].copy_from_slice(&sample.to_le_bytes());
+    }
 }
 
 pub fn cmd_adm_open_tx(token: u32, port: u16, rate: u32) -> Vec<u8> {

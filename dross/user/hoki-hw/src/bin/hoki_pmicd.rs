@@ -218,8 +218,11 @@ fn main(handle: Handle) -> i32 {
         let _ = pm660::haptics_stop(a);
         let t = pm660::read_telemetry(a, 0);
         rtc_initial = t.rtc_epoch_secs;
+        let bg_rst_st = pm660::pulse_bg_reset(a, |ms| {
+            thread::sleep(Duration::from_millis(ms as u64));
+        });
         println!(
-            "hoki-pmicd: run {} SPMI v2 rev {:#x} ({} APIDs) | RTC={} SOC={}% {}mV {}mA {}.{}C",
+            "hoki-pmicd: run {} SPMI v2 rev {:#x} ({} APIDs) | RTC={} SOC={}% {}mV {}mA {}.{}C | bg_rst={bg_rst_st:02x?}",
             service.start(),
             a.version(),
             a.mapped_count(),

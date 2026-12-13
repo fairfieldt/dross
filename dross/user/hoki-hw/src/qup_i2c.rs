@@ -241,6 +241,63 @@ impl<R: QupRegs> QupI2c<R> {
         res
     }
 
+    /// Standalone I2C read transaction (used for NCI/NFC packet reads).
+    pub fn read(&mut self, addr: u8, rx: &mut [u8]) -> Result<(), I2cError> {
+        if rx.is_empty() || rx.len() > MAX_XFER || addr > 0x7f {
+            return Err(I2cError::Invalid);
+        }
+        let rx_tags = [TAG2_START, (addr << 1) | 1, TAG2_DATA_READ_STOP, rx.len() as u8];
+        let in_total = 2 + rx.len();
+
+        self.reset_i2c_core()?;
+        self.regs.write32(QUP_MX_WRITE_COUNT, 4);
+        self.regs.write32(QUP_MX_READ_COUNT, in_total as u32);
+        self.regs.write32(QUP_CONFIG, QUP_CONFIG_I2C_V2);
+        self.set_state(QUP_STATE_RUN)?;
+        self.regs.write32(QUP_I2C_MASTER_CLK_CTL, self.clk_ctl);
+        self.set_state(QUP_STATE_PAUSE)?;
+        self.write_out_stream(&rx_tags)?;
+        self.set_state(QUP_STATE_RUN)?;
+
+        let mut raw = [0u8; MAX_XFER + 8];
+        let mut got = 0usize;
+        let mut rx_err = None;
+        for _ in 0..POLL_LIMIT {
+            if let Err(e) = self.check_errors() {
+                rx_err = Some(e);
+                break;
+            }
+            let op = self.regs.read32(QUP_OPERATIONAL);
+            if op & QUP_OP_IN_NOT_EMPTY != 0 {
+                let word = self.regs.read32(QUP_IN_FIFO_BASE);
+                for b in word.to_le_bytes() {
+                    if got < raw.len() {
+                        raw[got] = b;
+                        got += 1;
+                    }
+                }
+                if got >= in_total {
+                    break;
+                }
+            } else if op & QUP_OP_MAX_IN_DONE != 0 && got >= in_total {
+                break;
+            } else {
+                self.regs.pause();
+            }
+        }
+        if let Some(e) = rx_err {
+            let _ = self.set_state(QUP_STATE_RESET);
+            return Err(e);
+        }
+        let _ = self.wait_bus_idle();
+        let _ = self.set_state(QUP_STATE_RESET);
+        if got < in_total {
+            return Err(I2cError::Timeout);
+        }
+        rx.copy_from_slice(&raw[2..2 + rx.len()]);
+        Ok(())
+    }
+
     /// Combined I2C write-then-repeated-start-read using Linux `i2c-qup.c` v2 FIFO sub-transfers.
     pub fn write_read(&mut self, addr: u8, tx: &[u8], rx: &mut [u8]) -> Result<(), I2cError> {
         if tx.is_empty() || tx.len() > 16 || rx.is_empty() || rx.len() > MAX_XFER || addr > 0x7f {

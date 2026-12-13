@@ -17,9 +17,12 @@ use dross_rt::{
     service::Service,
     sys,
 };
-use hoki_hw::protocol::{
-    AUDIO_REPLY_BYTES, AudioRequest, AudioTelemetry, INPUT_EVENT_BYTES, InputEvent,
-    PMIC_REPLY_BYTES, PmicRequest, PmicTelemetry,
+use hoki_hw::{
+    dsi_brightness::{self, DsiHost},
+    protocol::{
+        AUDIO_REPLY_BYTES, AudioRequest, AudioTelemetry, INPUT_EVENT_BYTES, InputEvent,
+        PMIC_REPLY_BYTES, PmicRequest, PmicTelemetry,
+    },
 };
 use oscar_watch::{
     gfx::{Surface, WATCH_SIZE},
@@ -82,6 +85,51 @@ impl Framebuffer {
     }
 }
 
+struct MappedDsi0 {
+    base: u64,
+    dma_va: u64,
+    dma_phys: u32,
+}
+
+impl MappedDsi0 {
+    fn from_boot(boot: &Bootstrap) -> Option<Self> {
+        let res = boot.handle("resource/hoki-dsi0")?;
+        let base_pa = boot.value_u64("hoki-dsi0-base")?;
+        let size = boot.value_u64("hoki-dsi0-size")?;
+        let mem = sys::mem_physical(res, base_pa, size).ok()?;
+        let base = sys::vm_map(mem, 0, size, 0, vm::READ | vm::WRITE).ok()?;
+        let _ = sys::close(mem);
+
+        let dma_mem = boot.handle("resource/hoki-dsi-dma")?;
+        let dma_phys = boot.value_u64("hoki-dsi-dma-base")? as u32;
+        let dma_size = boot.value_u64("hoki-dsi-dma-size")?;
+        let dma_va = sys::vm_map(dma_mem, 0, dma_size, 0, vm::READ | vm::WRITE).ok()?;
+        Some(Self { base, dma_va, dma_phys })
+    }
+}
+
+impl DsiHost for MappedDsi0 {
+    fn read32(&mut self, offset: u64) -> u32 {
+        io::device_fence();
+        let v = io::read32(self.base + offset);
+        io::device_fence();
+        v
+    }
+    fn write32(&mut self, offset: u64, value: u32) {
+        io::write32(self.base + offset, value);
+        io::device_fence();
+    }
+    fn write_dma_pkt(&mut self, pkt: [u8; 4]) -> u32 {
+        let word = u32::from_le_bytes(pkt);
+        unsafe { (self.dma_va as *mut u32).write_volatile(word) };
+        io::device_fence();
+        self.dma_phys
+    }
+    fn pause(&mut self) {
+        core::hint::spin_loop();
+    }
+}
+
 fn send_pmic(pmic_ch: Option<Handle>, req: PmicRequest) -> Option<PmicTelemetry> {
     let ch = pmic_ch?;
     if sys::channel_write(ch, &req.encode(), &[]).is_err() {
@@ -118,16 +166,18 @@ fn main(handle: Handle) -> i32 {
     let pmic_ch = boot.handle("pmic");
     let input_ch = boot.handle("input");
     let audio_ch = boot.handle("audio");
+    let mut dsi0 = MappedDsi0::from_boot(&boot);
 
     println!(
-        "oscar-watch: run {} display {}x{} stride {} (pmic={}, input={}, audio={})",
+        "oscar-watch: run {} display {}x{} stride {} (pmic={}, input={}, audio={}, dsi0={})",
         service.start(),
         fb.width,
         fb.height,
         fb.stride,
         pmic_ch.is_some(),
         input_ch.is_some(),
-        audio_ch.is_some()
+        audio_ch.is_some(),
+        dsi0.is_some()
     );
 
     let Ok(wake) = sys::notify_create() else {
@@ -142,6 +192,11 @@ fn main(handle: Handle) -> i32 {
 
     let mut state = WatchState::new();
     let mut surface = Surface::new(WATCH_SIZE, WATCH_SIZE);
+    if let Some(dsi) = dsi0.as_mut() {
+        let ok = dsi_brightness::set_panel_brightness(dsi, dsi_brightness::pct_to_level(state.brightness_pct));
+        state.brightness_hw = ok;
+        println!("oscar-watch: DSI0 DCS brightness({}%) -> ok={ok}", state.brightness_pct);
+    }
 
     // Pull initial telemetry snapshot before first frame
     if let Some(t) = send_pmic(pmic_ch, PmicRequest::GetTelemetry) {
@@ -191,6 +246,17 @@ fn main(handle: Handle) -> i32 {
                         WatchAction::ResetAudioWake => {
                             if let Some(a) = send_audio(audio_ch, AudioRequest::ResetWakeCount) {
                                 state.update_audio(a);
+                            }
+                        }
+                        WatchAction::PlayChime => {
+                            if let Some(a) = send_audio(audio_ch, AudioRequest::PlayChime) {
+                                state.update_audio(a);
+                            }
+                        }
+                        WatchAction::SetBrightness { pct } => {
+                            if let Some(dsi) = dsi0.as_mut() {
+                                let ok = dsi_brightness::set_panel_brightness(dsi, dsi_brightness::pct_to_level(pct));
+                                state.brightness_hw = ok;
                             }
                         }
                     }

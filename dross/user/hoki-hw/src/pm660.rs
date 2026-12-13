@@ -184,6 +184,24 @@ pub fn read_telemetry<R: SpmiRegs>(arb: &mut SpmiArbiter<R>, haptics_count: u32)
     t
 }
 
+/// Pulse PM660 GPIO 5 (`0xc400`, `GPIO_LV`, `qcom,bg-reset-gpio`) LOW then HIGH
+/// to bring the Blackghost `QCC1110` co-processor out of clean hardware reset.
+/// Returns the resulting `STATUS1` (`0xc408`) byte on success.
+pub fn pulse_bg_reset<R: SpmiRegs, F: FnMut(u32)>(
+    arb: &mut SpmiArbiter<R>,
+    mut sleep_ms: F,
+) -> Result<u8, SpmiError> {
+    const BG_RST_BASE: u16 = 0xc400;
+    // Drive LOW for 20 ms, then release back to stock input/pull-up HIGH state (STATUS1=0x81).
+    arb.write_u8(SID_PM660_0, BG_RST_BASE + 0x44, 0x00)?; // DIG_OUT_SRC_CTL = normal (LOW)
+    arb.write_u8(SID_PM660_0, BG_RST_BASE + 0x40, 0x01)?; // MODE_CTL = OUTPUT
+    arb.write_u8(SID_PM660_0, BG_RST_BASE + 0x46, 0x80)?; // EN_CTL = enabled
+    sleep_ms(20);
+    arb.write_u8(SID_PM660_0, BG_RST_BASE + 0x40, 0x00)?; // MODE_CTL = INPUT (external pull-up HIGH)
+    sleep_ms(30);
+    arb.read_u8(SID_PM660_0, BG_RST_BASE + 0x08)
+}
+
 /// Unconditionally stop the PM660 ERM haptic motor (called on startup, after each pulse, and on stop/quiesce).
 pub fn haptics_stop<R: SpmiRegs>(arb: &mut SpmiArbiter<R>) -> Result<(), SpmiError> {
     arb.write_u8(SID_PM660_1, HAP_PLAY, 0x00)?;

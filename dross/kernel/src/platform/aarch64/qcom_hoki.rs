@@ -68,14 +68,26 @@ const PSHOLD_ADDR: u64 = 0x004a_b000;
 
 // TLMM (qcom,sdm429w-pinctrl) at 0x0100_0000, stride 0x1000 per GPIO.
 const TLMM_BASE: u64 = 0x0100_0000;
-// Physical side buttons + touchscreen + DMIC0 pins from Fossil Gen 6 stock DTBO (`dtbobak`):
-// I2C4 SDA=14, SCL=15; Top button=35 (STEM_1); Touch reset=64, irq=65; Aux=74, 126; DMIC0 clk=89, data=90.
-const WATCH_GPIOS: [u32; 9] = [14, 15, 35, 64, 65, 74, 89, 90, 126];
+// Physical buttons + touch + DMIC0 + Speaker (I2C2/QuatMI2S/TFA98xx) + NFC (PN544) + Blackghost (SPI3/RSB):
+// I2C2 SDA=6, SCL=7; SPI3=8..11; QuatMI2S=12,13,94,95; I2C4=14,15; Top=35; BG-RSB=40; BG-IRQ=43;
+// BG2AP=44,72; AP2BG=61,62; Touch=64,65; PA-RST=68, PA-INT=73; Aux=74; DMIC0=89,90;
+// NFC eSE=93, VEN=125, IRQ=126, FWDL=130.
+const WATCH_GPIOS: [u32; 26] = [
+    6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 35, 40, 43, 44, 61, 62, 64, 65, 68, 72, 73, 74, 89, 90,
+    93, 94,
+];
+const WATCH_GPIOS_EXT: [u32; 9] = [76, 77, 78, 79, 80, 95, 125, 126, 130];
 
-// GCC (`qcom,gcc-sdm429w`) at 0x0180_0000 for BLSP1 QUP4 I2C, HS-USB, and Crypto (TZ PAS auth).
+// GCC (`qcom,gcc-sdm429w`) at 0x0180_0000 for BLSP1 QUP2/3/4, HS-USB, SDCC1, and Crypto (TZ PAS auth).
 const GCC_BASE: u64 = 0x0180_0000;
 const GCC_SIZE: u64 = 0x0008_0000;
 const GCC_BLSP1_AHB_HALT: u64 = 0x01008;
+const GCC_BLSP1_QUP2_I2C_CMD_RCGR: u64 = 0x03000;
+const GCC_BLSP1_QUP2_I2C_CFG_RCGR: u64 = 0x03004;
+const GCC_BLSP1_QUP2_I2C_CBCR: u64 = 0x03010;
+const GCC_BLSP1_QUP3_SPI_CBCR: u64 = 0x0401c;
+const GCC_BLSP1_QUP3_SPI_CMD_RCGR: u64 = 0x04024;
+const GCC_BLSP1_QUP3_SPI_CFG_RCGR: u64 = 0x04028;
 const GCC_BLSP1_QUP4_I2C_CMD_RCGR: u64 = 0x05000;
 const GCC_BLSP1_QUP4_I2C_CFG_RCGR: u64 = 0x05004;
 const GCC_BLSP1_QUP4_I2C_CBCR: u64 = 0x05020;
@@ -130,18 +142,28 @@ const SDCC1_CLK_BASE: u64 = 0x0184_2000;
 const APCS_IPC_PAGE: u64 = 0x0b01_1000;
 const LPASS_MUX_BASE: u64 = 0x0c05_1000;
 const DIG_CODEC_BASE: u64 = 0x0c0f_0000;
+const PRONTO_PMU_BASE: u64 = 0x0a21_b000;
+const PRONTO_PMU_SIZE: u64 = 0x3000;
 const RPM_MSG_BASE: u64 = 0x0006_0000;
 const RPM_MSG_SIZE: u64 = 0x8000;
 const SMEM_PHYS: u64 = 0x8630_0000;
 const SMEM_SIZE: u64 = 0x0010_0000;
+const MODEM_FW_PHYS: u64 = 0x8680_0000;
+const MODEM_FW_SIZE: u64 = 0x01e0_0000;
 const ADSP_FW_PHYS: u64 = 0x8860_0000;
 const ADSP_FW_SIZE: u64 = 0x0200_0000;
+const WCNSS_FW_PHYS: u64 = 0x8a60_0000;
+const WCNSS_FW_SIZE: u64 = 0x00a0_0000;
+const DSI_DMA_PHYS: u64 = 0xbff2_0000;
+const DSI_DMA_SIZE: u64 = 0x0001_0000;
 const AUDIO_DMA_PHYS: u64 = 0xbff3_0000;
 const AUDIO_DMA_SIZE: u64 = 0x0004_0000;
 
-/// Scoped `Kind::SecureFirmware` resource ID for Fossil Gen 6 ADSP PAS (`pas_id = 1`).
+/// Scoped `Kind::SecureFirmware` resource ID for Fossil Gen 6 TZ PAS (ADSP=1, Modem=5, WCNSS=6).
 pub const HOKI_ADSP_PAS_SCOPE: u64 = 0x484f_4b49;
 const ADSP_PAS_ID: u64 = 1;
+const MODEM_PAS_ID: u64 = 5;
+const WCNSS_PAS_ID: u64 = 6;
 
 pub fn is_hoki(fdt: &fdt::Fdt<'_>) -> bool {
     fdt.find_node("/").and_then(|n| n.compatible()).is_some_and(|c| {
@@ -252,10 +274,18 @@ pub fn init_early(fdt: &fdt::Fdt<'_>, framebuffer: Option<&bootinfo::Framebuffer
     } else {
         crate::println!("hoki-display: mdp rev {rev:#x}, no active splash pipe found");
     }
-    enable_touch_i2c4_clocks();
+    enable_blsp1_clocks();
     enable_usb_hs_clocks();
     enable_sdcc1_clocks();
     enable_crypto_clocks_and_probe_adsp();
+    let dsi = crate::mem::map_mmio(DSI0_BASE, 4096);
+    crate::println!(
+        "hoki-dsi0: ctrl={:#x} st0={:#x} dma_ctl={:#x} intr={:#x}",
+        io::read32(dsi + 0x000),
+        io::read32(dsi + 0x004),
+        io::read32(dsi + 0x038),
+        io::read32(dsi + 0x10c)
+    );
 }
 
 fn scm_call_raw(mut r: [u64; 8]) -> [u64; 8] {
@@ -306,27 +336,33 @@ fn scm_call_retry(x0: u64, x1: u64, x2: u64, x3: u64, x4: u64) -> (u64, u64) {
     (u64::MAX, 0)
 }
 
-/// Scoped Qualcomm TZ PAS operations for Fossil Gen 6 Hexagon ADSP (`pas_id = 1`).
-/// Physical addresses are hardcoded to the FDT-verified `no-map` regions (`AUDIO_DMA_PHYS`
-/// for staged `ADSP.MDT` metadata, `ADSP_FW_PHYS`/`ADSP_FW_SIZE` for ELF segments).
-pub fn adsp_pas_op(op: u64) -> Result<u64, Error> {
+/// Scoped Qualcomm TZ PAS operations for Fossil Gen 6 subsystems (`ADSP = 1`, `Modem = 4`, `WCNSS = 6`).
+/// Physical addresses are hardcoded to the FDT-verified `no-map` regions (`AUDIO_DMA_PHYS` for ADSP MDT,
+/// `DSI_DMA_PHYS + 0x1000` for WCNSS/Modem MDT staging, and fixed firmware carves).
+pub fn pas_op(pas_id: u64, op: u64) -> Result<u64, Error> {
     if !active() {
         return Err(Error::NotSupported);
     }
-    let (r0, r1) = match op {
-        // 0: PAS_SUPPORTED(ADSP=1)
-        0 => scm_call_retry(0x4200_0207, 1, ADSP_PAS_ID, 0, 0),
-        // 1: PAS_INIT_IMAGE(ADSP=1, mdt_phys=0xbff3_0000)
-        1 => scm_call_retry(0x4200_0201, 0x82, ADSP_PAS_ID, AUDIO_DMA_PHYS, 0),
-        // 2: PAS_MEM_SETUP(ADSP=1, 0x8860_0000, 0x0200_0000)
-        2 => scm_call_retry(0x4200_0202, 3, ADSP_PAS_ID, ADSP_FW_PHYS, ADSP_FW_SIZE),
-        // 3: PAS_AUTH_AND_RESET(ADSP=1)
-        3 => scm_call_retry(0x4200_0205, 1, ADSP_PAS_ID, 0, 0),
-        // 4: PAS_SHUTDOWN(ADSP=1)
-        4 => scm_call_retry(0x4200_0206, 1, ADSP_PAS_ID, 0, 0),
+    let (mdt_phys, fw_phys, fw_size) = match pas_id {
+        ADSP_PAS_ID => (AUDIO_DMA_PHYS, ADSP_FW_PHYS, ADSP_FW_SIZE),
+        WCNSS_PAS_ID => (DSI_DMA_PHYS + 0x1000, WCNSS_FW_PHYS, WCNSS_FW_SIZE),
+        MODEM_PAS_ID => (DSI_DMA_PHYS + 0x1000, MODEM_FW_PHYS, MODEM_FW_SIZE),
         _ => return Err(Error::InvalidArgs),
     };
-    crate::println!("hoki-pas: op={op} -> r0={r0:#x} r1={r1:#x}");
+    let (r0, r1) = match op {
+        // 0: PAS_SUPPORTED(pas_id)
+        0 => scm_call_retry(0x4200_0207, 1, pas_id, 0, 0),
+        // 1: PAS_INIT_IMAGE(pas_id, mdt_phys)
+        1 => scm_call_retry(0x4200_0201, 0x82, pas_id, mdt_phys, 0),
+        // 2: PAS_MEM_SETUP(pas_id, fw_phys, fw_size)
+        2 => scm_call_retry(0x4200_0202, 3, pas_id, fw_phys, fw_size),
+        // 3: PAS_AUTH_AND_RESET(pas_id)
+        3 => scm_call_retry(0x4200_0205, 1, pas_id, 0, 0),
+        // 4: PAS_SHUTDOWN(pas_id)
+        4 => scm_call_retry(0x4200_0206, 1, pas_id, 0, 0),
+        _ => return Err(Error::InvalidArgs),
+    };
+    crate::println!("hoki-pas({pas_id}): op={op} -> r0={r0:#x} r1={r1:#x}");
     if r0 != 0 {
         return Err(Error::Io);
     }
@@ -364,10 +400,12 @@ fn enable_crypto_clocks_and_probe_adsp() {
     crate::println!("hoki-clk: crypto ahb={ahb} axi={axi} core={core_clk}");
 
     let p64 = scm_call(0xc200_0601, 1, 0x8200_0601, 0, 0);
-    let pas64 = scm_call(0x4200_0207, 1, ADSP_PAS_ID, 0, 0);
+    let pas_adsp = scm_call(0x4200_0207, 1, ADSP_PAS_ID, 0, 0);
+    let pas_wcnss = scm_call(0x4200_0207, 1, WCNSS_PAS_ID, 0, 0);
+    let pas_modem = scm_call(0x4200_0207, 1, MODEM_PAS_ID, 0, 0);
     crate::println!(
-        "hoki-scm: probe64=({:#x},{:#x}) pas64(1)=({:#x},{:#x})",
-        p64.0, p64.1, pas64.0, pas64.1
+        "hoki-scm: probe64=({:#x},{:#x}) pas(1)=({:#x},{:#x}) pas(6)=({:#x},{:#x}) pas(5)=({:#x},{:#x})",
+        p64.0, p64.1, pas_adsp.0, pas_adsp.1, pas_wcnss.0, pas_wcnss.1, pas_modem.0, pas_modem.1
     );
 }
 
@@ -449,9 +487,9 @@ fn enable_sdcc1_clocks() {
     );
 }
 
-/// Enable GCC_BLSP1_AHB_CLK and GCC_BLSP1_QUP4_I2C_APPS_CLK (19.2 MHz XO) so userspace
-/// `hoki-inputd` can safely access the Raydium UB128BLX01 touchscreen on `i2c@78b8000` (QUP4).
-fn enable_touch_i2c4_clocks() {
+/// Enable GCC_BLSP1_AHB_CLK plus QUP2 I2C (speaker/NFC), QUP3 SPI (Blackghost), and QUP4 I2C (touch)
+/// at 19.2 MHz XO so userspace watch services can access all BLSP1 peripherals cleanly.
+fn enable_blsp1_clocks() {
     let gcc = crate::mem::map_mmio(GCC_BASE, GCC_SIZE);
     let vote = io::read32(gcc + GCC_APCS_CLOCK_BRANCH_ENA_VOTE);
     io::write32(gcc + GCC_APCS_CLOCK_BRANCH_ENA_VOTE, vote | GCC_BLSP1_AHB_VOTE_BIT);
@@ -463,26 +501,30 @@ fn enable_touch_i2c4_clocks() {
         }
         core::hint::spin_loop();
     }
-    // Select 19.2 MHz XO (src=0, div=0) on blsp1_qup4_i2c_apps_clk_src and trigger RCG update.
-    io::write32(gcc + GCC_BLSP1_QUP4_I2C_CFG_RCGR, 0);
-    io::write32(gcc + GCC_BLSP1_QUP4_I2C_CMD_RCGR, 1);
-    for _ in 0..50_000 {
-        if (io::read32(gcc + GCC_BLSP1_QUP4_I2C_CMD_RCGR) & 1) == 0 {
-            break;
+    let enable_xo_qup = |cmd: u64, cfg: u64, cbcr: u64, cfg_val: u32| -> bool {
+        io::write32(gcc + cfg, cfg_val);
+        io::write32(gcc + cmd, 1);
+        for _ in 0..50_000 {
+            if (io::read32(gcc + cmd) & 1) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
         }
-        core::hint::spin_loop();
-    }
-    let cbcr = io::read32(gcc + GCC_BLSP1_QUP4_I2C_CBCR);
-    io::write32(gcc + GCC_BLSP1_QUP4_I2C_CBCR, cbcr | GCC_CBCR_CLK_ENABLE);
-    let mut qup4_ok = false;
-    for _ in 0..50_000 {
-        if (io::read32(gcc + GCC_BLSP1_QUP4_I2C_CBCR) & GCC_CBCR_CLK_OFF) == 0 {
-            qup4_ok = true;
-            break;
+        let cur = io::read32(gcc + cbcr);
+        io::write32(gcc + cbcr, cur | GCC_CBCR_CLK_ENABLE);
+        for _ in 0..50_000 {
+            if (io::read32(gcc + cbcr) & GCC_CBCR_CLK_OFF) == 0 {
+                return true;
+            }
+            core::hint::spin_loop();
         }
-        core::hint::spin_loop();
-    }
-    crate::println!("hoki-clk: blsp1_ahb={ahb_ok} qup4_i2c={qup4_ok}");
+        false
+    };
+    let qup2 = enable_xo_qup(GCC_BLSP1_QUP2_I2C_CMD_RCGR, GCC_BLSP1_QUP2_I2C_CFG_RCGR, GCC_BLSP1_QUP2_I2C_CBCR, 0);
+    // QUP3 SPI3: 19.2 MHz XO / 4 = 4.8 MHz (hid_div = 7, below QCC1110 16 MHz max).
+    let qup3 = enable_xo_qup(GCC_BLSP1_QUP3_SPI_CMD_RCGR, GCC_BLSP1_QUP3_SPI_CFG_RCGR, GCC_BLSP1_QUP3_SPI_CBCR, 7);
+    let qup4 = enable_xo_qup(GCC_BLSP1_QUP4_I2C_CMD_RCGR, GCC_BLSP1_QUP4_I2C_CFG_RCGR, GCC_BLSP1_QUP4_I2C_CBCR, 0);
+    crate::println!("hoki-clk: blsp1_ahb={ahb_ok} qup2_i2c={qup2} qup3_spi={qup3} qup4_i2c={qup4}");
 }
 
 /// Write PM660 PON_RESTART_REASON_BOOTLOADER (0x08 in PON_SOFT_RB_SPARE 0x88f) + IMEM cookie.
@@ -592,8 +634,8 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     physical(&mut description, &mut grants, "hoki-spmi-obsrvr", SPMI_OBSRVR, SPMI_OBSRVR_SIZE);
     physical(&mut description, &mut grants, "hoki-spmi-cnfg", SPMI_CNFG, SPMI_CNFG_SIZE);
 
-    // TLMM physical button + touchscreen GPIO pages (one 4 KiB page per pin).
-    for pin in WATCH_GPIOS {
+    // TLMM GPIO pages (one 4 KiB page per pin) for buttons, touch, audio, NFC, and Blackghost.
+    for pin in WATCH_GPIOS.into_iter().chain(WATCH_GPIOS_EXT) {
         let base = TLMM_BASE + (pin as u64) * 4096;
         let name = format!("hoki-gpio{pin}");
         physical(&mut description, &mut grants, &name, base, 4096);
@@ -634,11 +676,15 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     physical(&mut description, &mut grants, "hoki-rpm-msg", RPM_MSG_BASE, RPM_MSG_SIZE);
     physical(&mut description, &mut grants, "hoki-lpass-mux", LPASS_MUX_BASE, 4096);
     physical(&mut description, &mut grants, "hoki-dig-codec", DIG_CODEC_BASE, 4096);
+    physical(&mut description, &mut grants, "hoki-pronto-pmu", PRONTO_PMU_BASE, PRONTO_PMU_SIZE);
 
     // Normal-NC firmware/DMA pools backed by explicit FDT `no-map` reservations.
     for (name, phys, size) in [
         ("hoki-smem", SMEM_PHYS, SMEM_SIZE),
+        ("hoki-modem-fw", MODEM_FW_PHYS, MODEM_FW_SIZE),
         ("hoki-adsp-fw", ADSP_FW_PHYS, ADSP_FW_SIZE),
+        ("hoki-wcnss-fw", WCNSS_FW_PHYS, WCNSS_FW_SIZE),
+        ("hoki-dsi-dma", DSI_DMA_PHYS, DSI_DMA_SIZE),
         ("hoki-audio-dma", AUDIO_DMA_PHYS, AUDIO_DMA_SIZE),
     ] {
         if has_nomap_reservation(fdt, phys, size)

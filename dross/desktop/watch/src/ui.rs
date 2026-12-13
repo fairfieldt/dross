@@ -80,9 +80,9 @@ impl WatchAppId {
             Self::Haptics => "Haptics",
             Self::Battery => "Battery",
             Self::Touch => "Touch",
-            Self::Hardware => "Buttons",
+            Self::Hardware => "HW/Radio",
             Self::DisplayTest => "Display",
-            Self::Mic => "Mic",
+            Self::Mic => "Audio",
             Self::System => "System",
         }
     }
@@ -124,6 +124,8 @@ pub enum WatchAction {
     SetAudioCapture { active: bool },
     SetAudioListen { armed: bool },
     ResetAudioWake,
+    PlayChime,
+    SetBrightness { pct: u8 },
 }
 
 /// Computed circle position and radius for one honeycomb icon on screen.
@@ -214,8 +216,10 @@ pub struct WatchState {
     pub contacts: [TouchContact; 2],
     pub paint_points: Vec<(u16, u16, u8)>, // (x, y, slot)
 
-    // Display test mode (0=White, 1=NightRed, 2=ColorBars, 3=BezelGrid, 4=OledBlack)
+    // Display test mode (0=White, 1=NightRed, 2=ColorBars, 3=BezelGrid, 4=OledBlack) + DSI0 brightness %
     pub display_mode: u8,
+    pub brightness_pct: u8,
+    pub brightness_hw: bool,
 
     // System screen focus (0=Fastboot, 1=Reboot, 2=Back)
     pub system_focus: usize,
@@ -267,6 +271,8 @@ impl WatchState {
             contacts: [TouchContact::default(); 2],
             paint_points: Vec::new(),
             display_mode: 3, // Start on crisp Bezel Alignment Grid
+            brightness_pct: 80,
+            brightness_hw: false,
             system_focus: 0,
         }
     }
@@ -419,9 +425,13 @@ impl WatchState {
                 self.haptic_focus = (self.haptic_focus + 1) % 5;
                 self.trigger_focused_haptic()
             }
-            (Screen::DisplayTest, ButtonId::Top | ButtonId::Bottom) => {
-                self.display_mode = (self.display_mode + 1) % 5;
-                None
+            (Screen::DisplayTest, ButtonId::Top) => {
+                self.brightness_pct = (self.brightness_pct.saturating_add(20)).min(100);
+                Some(WatchAction::SetBrightness { pct: self.brightness_pct })
+            }
+            (Screen::DisplayTest, ButtonId::Bottom) => {
+                self.brightness_pct = self.brightness_pct.saturating_sub(20).max(20);
+                Some(WatchAction::SetBrightness { pct: self.brightness_pct })
             }
             (Screen::Mic, ButtonId::Top) => {
                 let next = !self.audio.capture_on;
@@ -545,21 +555,35 @@ impl WatchState {
                 if y <= 70 {
                     self.screen = Screen::Launcher;
                     None
+                } else if (282..=342).contains(&y) {
+                    // 4 tactile DSI0 brightness preset pills: 20%, 50%, 80%, 100%
+                    self.brightness_pct = if x < 142 {
+                        20
+                    } else if x < 208 {
+                        50
+                    } else if x < 274 {
+                        80
+                    } else {
+                        100
+                    };
+                    Some(WatchAction::SetBrightness { pct: self.brightness_pct })
                 } else {
                     self.display_mode = (self.display_mode + 1) % 5;
                     None
                 }
             }
             Screen::Mic => {
-                if (260..=324).contains(&y) {
-                    if x < 208 {
+                if (256..=318).contains(&y) {
+                    if x < 148 {
                         let next = !self.audio.capture_on;
                         self.audio.capture_on = next;
                         Some(WatchAction::SetAudioCapture { active: next })
-                    } else {
+                    } else if x < 268 {
                         let next = !self.audio.listen_armed;
                         self.audio.listen_armed = next;
                         Some(WatchAction::SetAudioListen { armed: next })
+                    } else {
+                        Some(WatchAction::PlayChime)
                     }
                 } else if (216..=254).contains(&y) && x > 240 {
                     self.audio.wake_count = 0;
@@ -886,57 +910,99 @@ impl WatchState {
     }
 
     fn render_hardware(&self, s: &mut Surface) {
-        self.render_header(s, "HARDWARE", ACCENT_BLUE);
+        self.render_header(s, "HW & RADIO", ACCENT_BLUE);
 
-        // Mini Fossil Gen 6 case illustration with live right-side physical buttons!
-        let cx = 148.0;
-        let cy = 204.0;
-        s.fill_circle(cx, cy, 62.0, CARD_DARK, 255);
-        s.stroke_circle(cx, cy, 62.0, 4.0, rgb(92, 104, 124), 255);
-        s.text_centered(cx as i32, (cy as i32) - 16, "SDM429W", RasterHeight::Size16, FontWeight::Bold, TEXT_WHITE);
-        s.text_centered(cx as i32, (cy as i32) + 4, "4x A53", RasterHeight::Size16, FontWeight::Regular, ACCENT_CYAN);
+        // Compact Fossil Gen 6 case & live right-side physical buttons (top half)
+        let cx = 132.0;
+        let cy = 152.0;
+        s.fill_circle(cx, cy, 52.0, CARD_DARK, 255);
+        s.stroke_circle(cx, cy, 52.0, 3.0, rgb(92, 104, 124), 255);
+        s.text_centered(cx as i32, (cy as i32) - 14, "SDM429W", RasterHeight::Size16, FontWeight::Bold, TEXT_WHITE);
+        s.text_centered(cx as i32, (cy as i32) + 6, "4x A53", RasterHeight::Size16, FontWeight::Regular, ACCENT_CYAN);
 
-        // Right-edge button indicators: Top (GPIO35), Crown (PON), Bottom (PON RESIN)
         let btns = [
-            (0usize, "TOP 35", 142),
-            (1usize, "CROWN", 190),
-            (2usize, "BOT PON", 238),
+            (0usize, "TOP", 98),
+            (1usize, "CRWN", 136),
+            (2usize, "BOT", 174),
         ];
         for (idx, label, by) in btns {
             let down = self.buttons_down[idx];
             let col = if down { ACCENT_GREEN } else { CARD_HI };
-            s.fill_rounded_rect(224, by, 134, 36, 12.0, col, 255);
+            s.fill_rounded_rect(206, by, 146, 30, 10.0, col, 255);
             let txt = format!("{} [{}]", label, self.button_press_count[idx]);
-            s.text_centered(291, by + 10, &txt, RasterHeight::Size16, FontWeight::Bold, if down { BG_BLACK } else { TEXT_WHITE });
+            s.text_centered(279, by + 7, &txt, RasterHeight::Size16, FontWeight::Bold, if down { BG_BLACK } else { TEXT_WHITE });
         }
 
-        // Bottom board & uptime summary
-        let info = format!("GICv2  416px  UP {}s", self.uptime_ms / 1000);
-        s.text_centered(208, 306, &info, RasterHeight::Size16, FontWeight::Regular, TEXT_MUTED);
-        let hw = format!(
-            "PMIC:{} TP:{} MIC:{}",
-            if self.telemetry.hw_present { "OK" } else { "SIM" },
-            if self.touch_hw { "OK" } else { "SIM" },
-            if self.audio.mic_live { "OK" } else if self.audio.adsp_online { "DSP" } else { "SIM" }
+        // Live Wireless, Audio, Display & Co-processor status card (lower half)
+        s.fill_rounded_rect(54, 218, 308, 124, 16.0, CARD_DARK, 255);
+        let a = self.audio;
+        let wcnss_txt = if a.wcnss_online {
+            format!(
+                "WIFI/BT WCNSS v{}.{}.{}.{}",
+                a.wcnss_ver[0], a.wcnss_ver[1], a.wcnss_ver[2], a.wcnss_ver[3]
+            )
+        } else {
+            format!("WIFI/BT WCNSS: {}", if self.telemetry.hw_present { "WAIT" } else { "SIM" })
+        };
+        s.text_centered(
+            208,
+            230,
+            &wcnss_txt,
+            RasterHeight::Size16,
+            FontWeight::Bold,
+            if a.wcnss_online { ACCENT_GREEN } else { TEXT_MUTED },
         );
-        s.text_centered(208, 334, &hw, RasterHeight::Size16, FontWeight::Bold, ACCENT_CYAN);
+
+        let nfc_txt = if a.nfc_ok {
+            format!("NFC PN544 NCI {}.{} (NXP)", a.nfc_nci_ver >> 4, a.nfc_nci_ver & 0xf)
+        } else {
+            format!("NFC PN544: {}", if self.telemetry.hw_present { "OFF" } else { "SIM" })
+        };
+        s.text_centered(
+            208,
+            258,
+            &nfc_txt,
+            RasterHeight::Size16,
+            FontWeight::Bold,
+            if a.nfc_ok { ACCENT_CYAN } else { TEXT_MUTED },
+        );
+
+        let spk_txt = format!(
+            "SPK:{}  BL:{}% {}",
+            if a.speaker_live { "TFA9897" } else { "SIM" },
+            self.brightness_pct,
+            if self.brightness_hw { "DSI0" } else { "SIM" }
+        );
+        s.text_centered(
+            208,
+            286,
+            &spk_txt,
+            RasterHeight::Size16,
+            FontWeight::Bold,
+            if a.speaker_live { ACCENT_ORANGE } else { TEXT_MUTED },
+        );
+
+        let mcu_txt = format!(
+            "PMIC:{} TP:{} SPI3:OK",
+            if self.telemetry.hw_present { "OK" } else { "SIM" },
+            if self.touch_hw { "OK" } else { "SIM" }
+        );
+        s.text_centered(208, 314, &mcu_txt, RasterHeight::Size16, FontWeight::Regular, TEXT_MUTED);
     }
 
     fn render_mic(&self, s: &mut Surface) {
-        self.render_header(s, "MIC", ACCENT_RED);
+        self.render_header(s, "AUDIO", ACCENT_RED);
         let a = self.audio;
 
-        // Top hardware status badge: ADSP + DMIC0 + Q6LSM/VAD
-        let hw_label = if a.mic_live {
-            if a.lsm_ready {
-                "ADSP:OK  DMIC0  LSM:OK"
-            } else {
-                "ADSP:OK  DMIC0  16kHz"
-            }
+        // Top hardware status badge: DMIC0 + NXP TFA9897 speaker
+        let hw_label = if a.mic_live && a.speaker_live {
+            "DMIC0:OK  SPK:TFA9897"
+        } else if a.mic_live {
+            "ADSP:OK  DMIC0  16kHz"
         } else if a.adsp_online {
-            "ADSP:OK  MIC STARTING"
+            "ADSP:OK  AUDIO STARTING"
         } else {
-            "QEMU SIM MIC  16kHz"
+            "QEMU SIM AUDIO  16kHz"
         };
         s.text_centered(
             208,
@@ -980,30 +1046,41 @@ impl WatchState {
         let wk = format!("WK:{}", a.wake_count);
         s.text_centered(314, 226, &wk, RasterHeight::Size16, FontWeight::Bold, ACCENT_ORANGE);
 
-        // Two tactile control pills: MIC capture toggle + LOW-POWER LISTEN toggle
+        // Three tactile control pills: MIC capture, LOW-POWER LISTEN, and SPEAKER CHIME
         let cap_col = if a.capture_on { ACCENT_RED } else { CARD_HI };
-        s.fill_rounded_rect(72, 264, 128, 52, 24.0, cap_col, 255);
+        s.fill_rounded_rect(48, 262, 96, 48, 20.0, cap_col, 255);
         s.text_centered(
-            136,
-            282,
-            if a.capture_on { "MIC ON" } else { "MIC OFF" },
+            96,
+            278,
+            if a.capture_on { "MIC" } else { "OFF" },
             RasterHeight::Size16,
             FontWeight::Bold,
             TEXT_WHITE,
         );
 
         let lst_col = if a.listen_armed { ACCENT_GREEN } else { CARD_HI };
-        s.fill_rounded_rect(216, 264, 128, 52, 24.0, lst_col, 255);
+        s.fill_rounded_rect(154, 262, 108, 48, 20.0, lst_col, 255);
         s.text_centered(
-            280,
-            282,
-            if a.listen_armed { "LISTEN" } else { "MUTED" },
+            208,
+            278,
+            if a.listen_armed { "LISTEN" } else { "MUTE" },
             RasterHeight::Size16,
             FontWeight::Bold,
             if a.listen_armed { BG_BLACK } else { TEXT_WHITE },
         );
 
-        s.text_centered(208, 334, "TOP:MIC  BOT:LISTEN", RasterHeight::Size16, FontWeight::Regular, TEXT_DIM);
+        let spk_col = if a.speaker_live { ACCENT_ORANGE } else { CARD_HI };
+        s.fill_rounded_rect(272, 262, 96, 48, 20.0, spk_col, 255);
+        s.text_centered(
+            320,
+            278,
+            "CHIME",
+            RasterHeight::Size16,
+            FontWeight::Bold,
+            if a.speaker_live { BG_BLACK } else { TEXT_WHITE },
+        );
+
+        s.text_centered(208, 330, "TAP CHIME FOR TFA9897", RasterHeight::Size16, FontWeight::Regular, TEXT_DIM);
     }
 
     fn render_display_test(&self, s: &mut Surface) {
@@ -1054,15 +1131,36 @@ impl WatchState {
                 s.stroke_circle(208.0, 208.0, 60.0, 2.0, ACCENT_PURPLE, 255);
                 s.draw_capsule(208.0, 20.0, 208.0, 396.0, 1.0, rgb(64, 72, 86), 255);
                 s.draw_capsule(20.0, 208.0, 396.0, 208.0, 1.0, rgb(64, 72, 86), 255);
-                s.fill_rounded_rect(130, 184, 156, 48, 16.0, BG_BLACK, 235);
-                s.text_centered(208, 194, "416x416 AMOLED", RasterHeight::Size16, FontWeight::Bold, TEXT_WHITE);
-                s.text_centered(208, 212, "TAP TO CYCLE", RasterHeight::Size16, FontWeight::Regular, ACCENT_GREEN);
+                s.fill_rounded_rect(130, 168, 156, 48, 16.0, BG_BLACK, 235);
+                s.text_centered(208, 178, "416x416 AMOLED", RasterHeight::Size16, FontWeight::Bold, TEXT_WHITE);
+                let bl = format!(
+                    "BL:{}% {}",
+                    self.brightness_pct,
+                    if self.brightness_hw { "DSI0" } else { "SIM" }
+                );
+                s.text_centered(208, 196, &bl, RasterHeight::Size16, FontWeight::Regular, ACCENT_GREEN);
             }
             _ => {
                 // True OLED black check
                 s.clear(BG_BLACK);
                 s.stroke_circle(208.0, 208.0, 202.0, 2.0, rgb(32, 36, 44), 255);
                 s.text_centered(208, 198, "OLED PURE BLACK", RasterHeight::Size16, FontWeight::Regular, TEXT_DIM);
+            }
+        }
+        // Bottom DSI0 brightness preset bar (always visible except OLED Pure Black)
+        if self.display_mode != 4 {
+            let presets: [(u8, i32, &str); 4] = [
+                (20, 82, "20"),
+                (50, 146, "50"),
+                (80, 210, "80"),
+                (100, 274, "MAX"),
+            ];
+            for (pct, x, label) in presets {
+                let active = self.brightness_pct == pct;
+                let bg = if active { ACCENT_YELLOW } else { CARD_DARK };
+                let fg = if active { BG_BLACK } else { TEXT_WHITE };
+                s.fill_rounded_rect(x, 288, 58, 42, 16.0, bg, 235);
+                s.text_centered(x + 29, 301, label, RasterHeight::Size16, FontWeight::Bold, fg);
             }
         }
     }
@@ -1202,13 +1300,20 @@ mod tests {
         let act = st.handle_input(InputEvent::TouchDown { slot: 0, x: 208, y: 195, pressure: 40 });
         assert_eq!(act, Some(WatchAction::Reboot { bootloader: true }));
 
-        // Mic & Listen screen toggles capture and low-power listen
+        // Mic & Audio screen toggles capture, listen, and speaker chime
         st.screen = Screen::Mic;
         let act = st.handle_input(InputEvent::Button { id: ButtonId::Top, pressed: true });
         assert_eq!(act, Some(WatchAction::SetAudioCapture { active: false }));
         let _ = st.handle_input(InputEvent::Button { id: ButtonId::Top, pressed: false });
         let act = st.handle_input(InputEvent::Button { id: ButtonId::Bottom, pressed: true });
         assert_eq!(act, Some(WatchAction::SetAudioListen { armed: false }));
+        let act = st.handle_input(InputEvent::TouchDown { slot: 0, x: 320, y: 286, pressure: 40 });
+        assert_eq!(act, Some(WatchAction::PlayChime));
+
+        // Display screen brightness presets emit DSI0 brightness action
+        st.screen = Screen::DisplayTest;
+        let act = st.handle_input(InputEvent::TouchDown { slot: 0, x: 100, y: 300, pressure: 40 });
+        assert_eq!(act, Some(WatchAction::SetBrightness { pct: 20 }));
     }
 
     #[test]
