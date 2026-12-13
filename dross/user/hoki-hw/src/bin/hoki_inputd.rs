@@ -88,7 +88,7 @@ fn configure_touch_pads_and_reset(boot: &Bootstrap) {
         io::write32(va + TLMM_CTL_OFFSET, TLMM_GPIO_IN_PU_CTL);
         io::device_fence();
     }
-    // Hardware-reset Raydium (GPIO 64: drive low 10 ms, release high, wait 150 ms for FW boot).
+    // Hardware-reset Raydium (GPIO 64: drive low 10 ms, release high, wait 360 ms per stock DTBO).
     if let Some(va) = map_resource(boot, "hoki-gpio64") {
         io::write32(va + TLMM_CTL_OFFSET, TLMM_GPIO_OUT_PU_CTL);
         io::write32(va + TLMM_IN_OUT_OFFSET, 0);
@@ -96,7 +96,7 @@ fn configure_touch_pads_and_reset(boot: &Bootstrap) {
         thread::sleep(Duration::from_millis(10));
         io::write32(va + TLMM_IN_OUT_OFFSET, TLMM_OUT_HIGH);
         io::device_fence();
-        thread::sleep(Duration::from_millis(150));
+        thread::sleep(Duration::from_millis(360));
     }
 }
 
@@ -105,6 +105,8 @@ fn probe_raydium_i2c4(boot: &Bootstrap) -> Option<(QupI2c<MappedQup>, u8)> {
     configure_touch_pads_and_reset(boot);
     // Start in 100 kHz standard mode for maximum signal reliability on bring-up.
     let mut qup = QupI2c::new(MappedQup { base: va }, 19_200_000, 100_000);
+    let init_st = qup.bus_status();
+    println!("hoki-inputd: i2c4 initial QUP_I2C_STATUS={init_st:#x}");
     for attempt in 0..3 {
         match qup.write(RAYDIUM_I2C_ADDR, &[raydium::REG_PAGE_SELECT, raydium::PAGE_0]) {
             Ok(()) => {

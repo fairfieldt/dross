@@ -133,7 +133,17 @@ def run_qemu(build_dir: Path, out_dir: Path, timeout_s: int, cpu: str) -> int:
     return 0
 
 
+def resolve_image_path(image: Path) -> Path:
+    raw = str(image)
+    if ':' in raw and not image.exists():
+        candidate = Path(raw.split(':', 1)[1])
+        if candidate.exists():
+            return candidate
+    return image
+
+
 def start_fastboot(image: Path, out_dir: Path, serial: str) -> int:
+    image = resolve_image_path(image)
     out_dir.mkdir(parents=True, exist_ok=True)
     fb = shutil.which('fastboot') or '/opt/homebrew/bin/fastboot'
     devices = subprocess.check_output([fb, 'devices'], text=True)

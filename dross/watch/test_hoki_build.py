@@ -70,6 +70,12 @@ class HokiBuildTests(unittest.TestCase):
             ppm.write_bytes(b'P6\n2 2\n255\n' + bytes([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]))
             self.assertEqual(run_hoki.ppm_stats(ppm), (2, 2, 3, 4))
 
+    def test_resolve_host_prefixed_image_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / 'dross-hoki.img'
+            img.write_bytes(b'ANDROID!')
+            self.assertEqual(run_hoki.resolve_image_path(Path(f'pinkerton:{img}')), img)
+
 
 if __name__ == '__main__':
     unittest.main()

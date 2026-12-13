@@ -699,7 +699,8 @@ def run_target(name, seconds):
         run([python, HALLOW/'platform_session.py', 'start', '--build', directory, '--source', built['source'],
              '--seconds', seconds, '--out', out], cwd=HALLOW)
     elif t['run'] == 'hoki-fastboot':
-        run([sys.executable, DROSS/'watch/run_hoki.py', 'start', '--image', Path(directory)/'dross-hoki.img',
+        local_dir = directory.split(':', 1)[1] if ':' in directory else directory
+        run([sys.executable, DROSS/'watch/run_hoki.py', 'start', '--image', Path(local_dir)/'dross-hoki.img',
              '--out', out], cwd=DROSS)
     pid = None
     if t['run'] in ('indite-installed', 'deck-sd'):
