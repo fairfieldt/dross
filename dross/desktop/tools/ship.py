@@ -529,8 +529,11 @@ def restart_service(host, name, file):
     # initctl answers once every service running it (several, with %service= names) has started again.
     try:
         answer = remote(host, f'/usr/bin/initctl restart {name}', capture_output=True, text=True, timeout=90)
-        print(f'{name} restarted ({answer.stdout.strip() or "done"}).')
-        return
+        if machine != 'i586':
+            print(f'{name} restarted ({answer.stdout.strip() or "done"}).')
+            return
+        # Successful initctl acknowledges the request even if init fell back to the built-in.
+        # Verify the running image, just as when SSH dropped during restart.
     except subprocess.CalledProcessError as error:
         if error.returncode != 255:
             sys.exit(f'{name}: initctl refused the restart: {(error.stdout or "").strip()} {(error.stderr or "").strip()}')

@@ -41,6 +41,18 @@ class LiveShip(unittest.TestCase):
             self.assertEqual(ship.service_starts('fixture', 'mb86393d', 'i586'), [(3, False)])
             self.assertEqual(ship.service_starts('fixture', 'td', 'i586'), [])
 
+    def test_restart_acknowledged_still_needs_new_shipped_run(self):
+        with (
+            tempfile.NamedTemporaryFile() as f,
+            patch.object(ship, 'i586_payload', return_value=(bytes.fromhex('7f454c46'),)),
+            patch.object(ship, 'remote', side_effect=[subprocess.CompletedProcess([], 0, 'i586'),
+                                                      subprocess.CompletedProcess([], 0, 'done')]),
+            patch.object(ship, 'put', return_value=True), patch.object(ship.time, 'sleep'),
+            patch.object(ship, 'service_starts', side_effect=[[(1, False)], [(2, False)], [(3, True)]]) as starts,
+        ):
+            ship.restart_service('fixture', 'mb86393d', Path(f.name))
+        self.assertEqual(starts.call_count, 3)
+
     def test_override_and_toolkit_survive_rollback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
