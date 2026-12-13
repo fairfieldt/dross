@@ -24,6 +24,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DROSS = HERE.parents[1]
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(DROSS))
 import marks  # noqa: E402
 import scenarios  # noqa: E402
 
@@ -264,12 +265,31 @@ def platform(state, *command, check=True):
     return subprocess.run([sys.executable, str(DROSS/'tools/platform.py'), *command], cwd=DROSS, env=env, check=check)
 
 
+def cached_vm_is_ready(path, sha):
+    """The platform retains build.json locally after pruning its image on the builder."""
+    from tools import vm_session
+    record = vm_session.load(path) or {}
+    if record.get('source') != sha or not record.get('directory'):
+        return False
+    host, directory = record['directory'].split(':', 1)
+    kind = vm_session.KINDS['vaio-vm']
+    files = [*kind['files'], 'ssh-client']
+    # boot.img is optional on early builds, required if this revision exported it.
+    artifacts = record.get('image', {}).get('artifacts', {})
+    files.extend(f for f in kind.get('optional', []) if f in artifacts)
+    checks = ' && '.join('test -s ' + shlex.quote(directory + '/' + f) for f in files)
+    result = vm_session.on_host(host, checks)
+    if result.returncode not in (0, 1):
+        raise SystemExit(f'cannot check vaio-vm build on {host} (status {result.returncode})')
+    return result.returncode == 0
+
+
 def side(rev, label, args):
     """Builds `rev` for vaio-vm (unless its last build is that commit), boots it, runs the scenarios and stops it."""
     sha = subprocess.check_output(['git', 'rev-parse', '--verify', rev + '^{commit}'], cwd=DROSS, text=True).strip()
     state = STATE/'vaio-perf-ab'/sha[:12]
     built = state/'vaio-vm'/'build.json'
-    if not built.exists() or json.loads(built.read_text()).get('source') != sha:
+    if not cached_vm_is_ready(built, sha):
         say(f'{label}: building {sha[:12]} for vaio-vm')
         platform(state, 'build', 'vaio-vm', '--source', sha)
     say(f'{label}: booting {sha[:12]}')

@@ -57,6 +57,7 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -598,6 +599,85 @@ def get(xp, remote):
     with Served({}) as served:
         xp.check(f'cscript //nologo {DIR}\\send.vbs {remote} http://{SELF}:{PORT}/file', 600)
     return served.received['file']
+
+
+# XMLHTTP cannot post a whole 192/256 MiB image from a machine with 112 MiB RAM.
+# Send one numbered chunk at a time. The PC-side receiver writes a private file;
+# only a complete transfer is published. See results/vaio-c1msx-takeover-20261212.
+FETCH_CHUNK = 2 << 20
+SEND_LARGE = """Option Explicit
+Dim s,x,n,b
+Set s=CreateObject("ADODB.Stream")
+s.Type=1
+s.Open
+s.LoadFromFile WScript.Arguments(0)
+n=0
+Do Until s.EOS
+ b=s.Read(CLng(WScript.Arguments(2)))
+ Set x=CreateObject("MSXML2.XMLHTTP")
+ x.Open "POST",WScript.Arguments(1) & CStr(n),False
+ x.Send b
+ If x.Status <> 200 Then WScript.Quit 1
+ n=n+1
+Loop
+s.Close
+"""
+
+
+def fetch_large(xp, remote, destination, size_bytes):
+    """Read an offline image from XP. Incomplete reads and existing backups are never replaced."""
+    if destination.exists():
+        raise FileExistsError(f'backup destination already exists: {destination}')
+    # Use only ordinary drive file paths in cmd.exe, never a device or shell expression.
+    if not re.fullmatch(r'[A-Za-z]:\\(?:[\w .-]+\\)*[\w .-]+', remote):
+        raise ValueError(f'not an ordinary image filename: {remote}')
+    token = secrets.token_hex(16)
+    script = DIR + '\\read-' + token + '.vbs'
+    peer = xp.socket.getpeername()[0]
+    with tempfile.NamedTemporaryFile(dir=destination.parent) as pending:
+        class Receive(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                at = pending.tell()
+                length = self.headers.get('Content-Length', '')
+                count = min(FETCH_CHUNK, size_bytes-at)
+                if (count <= 0 or self.client_address[0] != peer or self.path != f'/{token}/{at//FETCH_CHUNK}'
+                        or length != str(count)):
+                    self.send_error(400)
+                    return
+                self.connection.settimeout(30)
+                data = self.rfile.read(count)
+                if len(data) != count:
+                    self.send_error(400)
+                    return
+                pending.write(data)
+                self.send_response(200)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            local = Path(td)/'read.vbs'
+            local.write_text(SEND_LARGE)
+            put(xp, {local: script})
+        try:
+            with http.server.HTTPServer((SELF, 0), Receive) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    xp.check(f'cscript //nologo {script} "{remote}" http://{SELF}:{server.server_port}/{token}/ '
+                             f'{FETCH_CHUNK}', 1800)
+                finally:
+                    server.shutdown()
+                    thread.join()
+            if pending.tell() != size_bytes:
+                raise RuntimeError(f'short image from {remote}: {pending.tell()} of {size_bytes} bytes')
+            pending.flush()
+            os.fsync(pending.fileno())
+            os.link(pending.name, destination)
+        finally:
+            xp.check(f'del {script}')
 
 
 def boot_ini(xp):
@@ -1250,7 +1330,11 @@ def main():
         elif args.command == 'uninstall':
             uninstall(xp, args.remove_data)
         elif args.command == 'fetch':
-            args.local.write_bytes(get(xp, args.remote))
+            length = size(xp, args.remote)
+            if length is not None and length > PIECE:
+                fetch_large(xp, args.remote, args.local, length)
+            else:
+                args.local.write_bytes(get(xp, args.remote))
             print(f'xp.py: {args.local}: {args.local.stat().st_size} bytes')
         elif args.command == 'acpi':
             acpi(xp, args.directory)

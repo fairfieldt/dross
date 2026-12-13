@@ -336,11 +336,10 @@ disk = ["browser", "ladybird", "python", "linux-root", "webb3", "lichess", "rag"
 [platforms.vaio]
 arch = "i586"
 builder = "i586/build-graph.py"
-provides = ["files", "linux", "audio", "microphone"]
+provides = ["files", "linux", "audio", "microphone", "bluetooth"]
 # Terminal stays in the image: it is the app the session starts.
 disk = ["notepad", "scrawl", "recorder", "six", "oscar-chat", "controls", "gps", "settings", "camera", "photobooth", "doom",
         "python", "file-chooser", "lichess", "webb3", "rag"]
-ship-exception = "tools/ship.py knows x86_64, AArch64 and RISC-V machines, not 32-bit x86 (its ARCHITECTURES); and vaio-vm has no network a driver reaches for its SSH."
 
 [platforms.vaio.exceptions.quake]
 reason = "Needs a Vulkan driver: the Mobility Radeon M6 (an R100) has none, and no CPU Vulkan driver is built for 32-bit x86."

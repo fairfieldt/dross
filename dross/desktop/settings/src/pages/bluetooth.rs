@@ -12,6 +12,29 @@ use oscar_ui::{
     widgets::{Button, Column, Label, Row, Scroll, Stack},
 };
 
+/// A switched controller may offer just Power until its radio appears. Describe it again
+/// when power changes, rather than on every status poll or just when the window opens.
+#[derive(Default)]
+pub struct DescriptionCache(Option<(Power, Description)>);
+
+impl DescriptionCache {
+    pub fn update(&mut self, status: Option<Status>, describe: impl FnOnce() -> Option<Description>) -> Option<Description> {
+        let Some(status) = status else {
+            self.0 = None;
+            return None;
+        };
+        if let Some((power, description)) = self.0 && status.power == power {
+            return Some(description);
+        }
+        self.0 = describe().map(|d| (status.power, d));
+        self.0.map(|(_, d)| d)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
 /// Where a search is, as the program last read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Search {

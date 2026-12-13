@@ -4,6 +4,24 @@ Survey of 2026-12-11, from the web, then corrected on 2026-12-12 with what anoth
 under Windows XP (section "Our machine", which wins wherever the two disagree). Phase 2 (first boot on the hardware)
 replaces the remaining "sibling" entries with what the machine itself reports.
 
+## Dross support on the physical C1MSX
+
+This table distinguishes measurements on the VAIO from the Linux survey below. A device ID, a QEMU pass
+or an XP driver is not an end-to-end Dross test.
+
+| Subsystem | Verified on this VAIO | Boundary of that result |
+|---|---|---|
+| Boot and internal disk | Resident Dross boots through GRUB from D:; SSH install, trial confirmation and restart work. | The updated per-image app installer also needs a failed-trial rollback test. XP remains the recovery path; no repartitioning. |
+| ALi IDE | Sustained UDMA5 reads matched PIO across 64 MiB, with 0 retries/resets. | PIO is still the deployed default. No physical write-DMA result follows from the read test. |
+| Keyboard and pointing stick | i8042d reports both devices; the installed desktop accepts input. | This does not certify every Japanese/Fn key combination. |
+| Radeon M6 | Native 1280×600 scanout and the hardware pointer, including cursor restart. | An engine copy/fill timing is not an accelerated desktop. GART uploads are unverified. |
+| USB and network | Both OHCI controllers enumerate; AX88179 cable SSH, and CDC-ECM over the Pi with DHCP, DNS and Internet access. | The internal Memory Stick reader enumerates; that alone does not verify a card's contents. |
+| Power and memory | Restart via ACPI and RTC wake; watchdog reset; LongRun boosts on input. Dross sees 112 MiB of 128 MiB fitted. | No native-VLIW execution or access to the 16 MiB CMS reserve is implied. |
+| Motion Eye | Firmware starts; stage 2c identified the SAA7115 and verified mailbox transactions. | Frame capture, colours and Camera/Photobooth reopen on the resident desktop remain to be verified. See [CAMERA.md](CAMERA.md). |
+| Bluetooth | With the slider on, btd powered the CSR controller and completed two classic discovery cycles. | Pairing, encrypted input delivery and reconnecting a real keyboard/mouse are not established. See [btd](../user/btd/README.md). |
+| Audio | audiod identified M5451 rev 02 and YMF753; the codec and service reported ready. | Enumeration is not proof of audible speaker output or a microphone recording. |
+| Other interfaces | PCI inventory includes FireWire, CardBus and the modem. | No end-to-end Dross result here. The replicator, its Ethernet jack/tuner, and bundled WLAN card are not fitted. |
+
 ## Our machine
 
 Measured under Windows XP on 2026-12-11:
@@ -145,14 +163,14 @@ Measured under Windows XP on 2026-12-11:
   `results/vaio-c1msx-camera-20261212/camera-1*`): the MB86393 at 00:0a.0 (10cf:2011) answered in D0 on line 9, its
   GPIO read 0xc8e7beba after the reset, and in 70 s on the shared line it raised none of the line's 205 wakes (all
   other devices'), so a camera driver that answers line 9 doesn't steal or lose anyone's interrupt. Every check
-  passed. Capture is stages 2-4.
+  passed. Stage 2c then measured the read-to-acquire mailbox and identified the SAA7115. Capture is stages 3–4.
 - **Bluetooth** (2026-12-12, the installed desktop after XP with the machine's Bluetooth slider at ON;
   `results/vaio-c1msx-resident-20261212/kmsg-bt-switch-on.log`): the module (044e:3001) is on **OHCI 00:0f.0 root
   port 2**, beside the Memory Stick reader on port 1, as XP's registry also says (its root hub's parent is PCI device
   15, function 0). Powered at the start, it enumerated 2.1 s after the kernel started: full speed, class e0/01/01,
   interfaces e0/01/01 (HCI), e0/01/01 (SCO) and fe/01/00 (DFU, a CSR BlueCore's). usbd had no driver for it; 0.11 s
   later acpid's SPIC start switched Bluetooth off (its default, `%bluetooth=on` to change), and usbd-0f saw the port
-  drop and removed the device. Driver work is port/vaio-bluetooth.
+  drop and removed the device. Later, the bt-1 kit exercised power and discovery twice: see the support table above.
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
@@ -234,7 +252,7 @@ The **Evidence** column says which: `C1MSX` (Sony's documents or the owner's dum
 | Memory Stick | internal USB reader (Sony MSC-U03) | USB 054c:0069 | internal USB port | `usb-storage` with an `unusual_devs.h` entry: UFI over control/bulk, single LUN | works with the entry; hung 2.4 without it | sibling [S8]; slot C1MSX [S1] |
 | Bluetooth 1.1 | USB module, CSR-based | USB 044e:3001 | internal USB port | `btusb` | off the bus until powered through the SPIC | USB ID and CSR C1MSX (XP's device list); sibling [S23][S8]; built in C1MSX [S1] |
 | Modem | ALi M5457 AC-link soft modem | 10b9:5457 @00:08.0 | mem e8101000, I/O 1c00, IRQ 9 | **none in mainline** (out-of-tree Smart Link `slmodem` only) | unsupported | sibling [S5][S8] |
-| Camera and MPEG-2 encoder | Fujitsu MB86393 with a Philips SAA7114 | 10cf:2011 @00:0a.0, class 0480 | I/O 2000, mem e8200000 (1 MB), IRQ 9 | **none**: `meye` never supported this chip (it drove the older Kawasaki one) and left mainline in 6.3 | unsupported | C1MSX [S3]; sibling [S5][S6] |
+| Camera and MPEG-2 encoder | Fujitsu MB86393 with a Philips SAA7115 | 10cf:2011 @00:0a.0, class 0480 | I/O 2000, mem e8200000 (1 MB), IRQ 9 | **none**: `meye` never supported this chip (it drove the older Kawasaki one) and left mainline in 6.3 | unsupported | C1MSX [S3]; sibling [S5][S6] |
 | TV tuner (in the bundled port replicator), bundled wireless LAN PC card | not identified | | | | | C1MSX [S1] |
 
 BARs are whatever the BIOS assigned and differ between siblings: read them from config space.
@@ -261,7 +279,7 @@ BARs are whatever the BIOS assigned and differ between siblings: read them from 
    its bit 1 is "busy". Events: data = `inb(base)`, type = `inb(base + 0x12)`. Bluetooth power is call 0x96.
    Brightness is EC register 0x96, the battery EC 0xa0-0xb2.
 6. **Memory Stick reader** needs UFI over control/bulk and single LUN.
-7. **Camera.** The owner traced camera, SAA7114 and MB86393 over I2C and GPIO [S3] and no driver came of it. The
+7. **Camera.** Early work [S3] traced the camera, decoder and MB86393 over I2C and GPIO. On this machine Dross stage 2c measured a SAA7115 (`1f7115d0e` at 0x42) and 40/40 mailbox replies; that is control-path evidence, not a picture. The
    BIOS leaves the device with I/O and memory decoding off [S5]. What the chip needs, from Sony's XP driver, and
    Dross's driver for it (`user/mb86393`) are in `vaio/CAMERA.md`.
 8. **Suspend.** ACPI offers S3, S4 and S5 [S12]. S3 resume worked on Linux 2.6.10 apart from the Radeon re-POST
@@ -344,7 +362,7 @@ flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
  14:       9315          XT-PIC  ide0
 ```
 
-## Not known for the C1MSX until it runs
+## Open firmware and accessory questions
 
 - Its BARs and IRQ routing as Dross sees them; what CPUID shows before Dross unhides the BIOS's mask.
 - Which VBE modes the video BIOS offers beyond what GRUB took from its list (VBE 2.0 on siblings), and the panel's
@@ -354,11 +372,6 @@ flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
 - INT 13h extensions, PXE on this model, and USB boot beyond Sony's floppy drive.
 - The battery's methods and the SPIC's resources as the DSDT's methods return them (the tables are in hand; this
   needs the AML run).
-- Whether the Bluetooth module, switched on through the SPIC after usbd has enumerated, arrives on 00:0f.0 port 2
-  (its port; above, "Bluetooth"). On 2026-12-12 (`vaio/bluetooth-power.conf`,
-  `results/vaio-c1msx-unattended-20261212/bt-power-1*`, and later the ecm-bridge kit with hot-plug) acpid logged
-  "SPIC ... at 0x1080 on line 11 (edge); Bluetooth on, as asked" after usbd had enumerated and no new device showed
-  in the frames read; the first run had no late enumeration, and the slider's position then is not known.
 - The TV tuner in the port replicator and the bundled wireless LAN card (this machine has neither).
 
 ## Sources

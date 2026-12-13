@@ -360,6 +360,7 @@ pub fn decode_reply(bytes: &[u8], handles: usize) -> Result<ReplyPacket> {
                     backend: match b[0] {
                         1 => BackendKind::AppleBcm4387,
                         2 => BackendKind::QualcommWcn3990,
+                        3 => BackendKind::UsbHci,
                         255 => BackendKind::Fake,
                         _ => return Err(Error::Malformed),
                     },

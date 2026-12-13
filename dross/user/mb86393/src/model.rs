@@ -37,6 +37,14 @@ pub struct Model {
     held: Option<Packet>,
     /// Set by a test: the next command's answer is preceded by this message.
     pub unasked: Option<Packet>,
+    /// `busy` was set for a message the firmware sent by itself, and clears when the host acknowledges it.
+    busy_until_acknowledged: bool,
+    /// `busy` as a semaphore a read takes, as the VAIO's is (on by default): a read returns what was there and leaves
+    /// it set; the host frees it by writing zero. Stage 2c measured it: two reads back to back read 0 then 1, and
+    /// again after a zero. Off, a read only reads it (a test's firmware that holds it).
+    pub taken_by_read: bool,
+    /// With `taken_by_read`: the host's read took it (and the host has not written zero since).
+    held_by_host: bool,
     /// Set by a test: commands of this kind are refused with this error.
     pub refuse: Option<(u8, u16)>,
     /// Set by a test: the firmware never answers.
@@ -69,7 +77,13 @@ pub fn picture(width: usize, _height: usize, frame: u64, index: usize) -> u8 {
 
 impl Model {
     pub fn new() -> Self {
-        Self { chunks: [vec![0; CHUNK_BYTES as usize], vec![0; CHUNK_BYTES as usize]], chunk_us: 14_000, decoder: vec![0; 256], ..Self::default() }
+        Self {
+            chunks: [vec![0; CHUNK_BYTES as usize], vec![0; CHUNK_BYTES as usize]],
+            chunk_us: 14_000,
+            decoder: vec![0; 256],
+            taken_by_read: true,
+            ..Self::default()
+        }
     }
 
     fn chip_address(&self, offset: u32) -> u32 {
@@ -127,9 +141,12 @@ impl Model {
             if let Some(answer) = self.held.take() {
                 self.due.push((self.now + 500, answer));
             }
+            if core::mem::take(&mut self.busy_until_acknowledged) {
+                self.busy = 0;
+            }
             return;
         }
-        if self.busy != 0 {
+        if if self.taken_by_read { !self.held_by_host } else { self.busy != 0 } {
             self.overruns += 1;
         }
         self.busy = 1;
@@ -153,8 +170,8 @@ impl Model {
                 }
                 (0x03, 0x00) if body.len() == 4 && body[..2] == [0x00, 0x66] => {
                     let value = if body[2] == crate::mailbox::DECODER && body[3] == 0 {
-                        // A SAA7114 answers register 0 with a nibble of its name, chosen by what was written there.
-                        [0x1u8, 0xf, 7, 1, 1, 4, 0xd, 0, 0xe].get(self.decoder[0] as usize).copied().unwrap_or(0) | 0x10
+                        // A SAA7115 answers register 0 with a nibble of its name, chosen by what was written there.
+                        [0x1u8, 0xf, 7, 1, 1, 5, 0xd, 0, 0xe].get(self.decoder[0] as usize).copied().unwrap_or(0) | 0x10
                     } else {
                         self.decoder[body[3] as usize]
                     };
@@ -198,6 +215,14 @@ impl Model {
         self.stream_at += self.dma_length as u64;
         self.dma_control &= !3;
         self.status |= control::DMA_DONE;
+    }
+
+    /// A message the firmware sends by itself `after_us` from now, holding `busy` set until the host acknowledges it:
+    /// one way a firmware could keep the mailbox to itself (a test's guess, not something XP's driver shows).
+    pub fn message_holding_busy(&mut self, message: Packet, after_us: u64) {
+        self.due.push((self.now + after_us, message));
+        self.busy = 1;
+        self.busy_until_acknowledged = true;
     }
 
     /// Runs the firmware up to `until`. One message at a time: the next waits until the host has taken this one.
@@ -274,6 +299,12 @@ impl Bus for Model {
         }
         match offset {
             window::TO_HOST => self.to_host,
+            window::BUSY if self.taken_by_read => {
+                let was = self.busy;
+                self.held_by_host |= was == 0;
+                self.busy = 1;
+                was
+            }
             window::BUSY => self.busy,
             window::APERTURE_BASE => self.base,
             offset if (window::APERTURE..window::APERTURE + window::APERTURE_BYTES).contains(&offset) => {
@@ -293,7 +324,10 @@ impl Bus for Model {
                     self.status &= !control::MESSAGE;
                 }
             }
-            window::BUSY => self.busy = value,
+            window::BUSY => {
+                self.busy = value;
+                self.held_by_host = false;
+            }
             window::APERTURE_BASE => self.base = value,
             window::TO_CHIP if value == 1 => {
                 if self.running {
@@ -312,8 +346,10 @@ impl Bus for Model {
     fn now_us(&mut self) -> u64 {
         self.now
     }
-    fn wait(&mut self, until_us: u64) {
+    /// The line is up when the chip has something pending that is enabled.
+    fn wait(&mut self, until_us: u64) -> bool {
         self.advance(until_us.max(self.now));
+        self.status & self.enable != 0
     }
     fn stopping(&mut self) -> bool {
         self.stopping

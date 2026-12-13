@@ -689,6 +689,13 @@ impl Desktop<'_> {
                 }
                 continue;
             }
+            // Settings can keep a view of the Bluetooth service alone: after its owner restarts it
+            // needs a fresh connection, not a repeat of a command from the old run.
+            if *service == BLUETOOTH.1 && entry.program == "oscar-settings"
+                && let Some(bt_view) = view(broker, service, *protocol, until)
+            {
+                boot = retained_handle(boot, owners, "bluetooth-view", bt_view);
+            }
             // settingsd and resourced restart under the programs that use them: those get a view of the one service
             // alone, through which they connect again, as the tray does through its own.
             if *service == SETTINGS.1 || *service == RESOURCES.1 {
