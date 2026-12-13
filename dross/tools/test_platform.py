@@ -714,7 +714,7 @@ class VaioDross(unittest.TestCase):
         # The image's disk programs before its boot.bin; afterwards only the trial's and the previous image's stay.
         self.assertEqual(self.programs.call_args.args[2], BOOT)
         # Room for the boot.bin beside them; under pressure the running image's programs are the ones kept.
-        self.assertEqual(self.programs.call_args.kwargs, {'room': VAIO_DROSS['boot.bin']['bytes'], 'running': OLD})
+        self.assertEqual(self.programs.call_args.kwargs, {'room': VAIO_DROSS['boot.bin']['bytes'], 'keep': {OLD}})
         self.prune.assert_called_once_with('vaio', {BOOT, OLD})
         args, kwargs = ship.call_args
         self.assertEqual((args[0], args[1], Path(args[2]).name), ('root@192.168.77.2', 'vaio', 'boot.bin'))
@@ -741,8 +741,8 @@ class VaioDross(unittest.TestCase):
         refused = self.ship_boot.NotInstalled(f'failed {BOOT} trial: not installed: {why}')
         with mock.patch.object(platform, 'vaio_restart') as restart, mock.patch.object(platform, 'dross_command') as remote, \
                 self.assertRaises(SystemExit) as raised:
-            # This start (the boot image, OLD) already installed c… as a trial.
-            self.install([state(100, slots('boot', 'c'*64, OLD, f'{"c"*64}-2'), f'installed {"c"*64} trial: ...')],
+            # Even if the controller saw settled slots, boot-update's own check is authoritative.
+            self.install([state(100, slots())],
                          ship=refused)
         self.assertEqual(str(raised.exception), f'vaio: {why}')
         self.assertEqual(raised.exception.code, f'vaio: {why}')
@@ -752,6 +752,13 @@ class VaioDross(unittest.TestCase):
         remote.assert_not_called()
         self.prune.assert_not_called()
         self.assertFalse((self.state/'vaio/installed.json').exists())
+
+    def test_second_install_with_a_pending_trial_sends_nothing(self):
+        with self.assertRaisesRegex(SystemExit, 'another trial or rollback is pending'):
+            self.install([state(100, slots('boot', 'c'*64, OLD, f'{"c"*64}-2'))])
+        self.ship.assert_not_called()
+        self.programs.assert_not_called()
+        self.prune.assert_not_called()
 
     def test_install_dry_run_checks_the_files_and_touches_nothing_on_the_vaio(self):
         said = []
@@ -1068,10 +1075,10 @@ class VaioDiskPrograms(unittest.TestCase):
             image, path = self.tar({'oscar-notepad': b'notepad 1'})
             platform.ship_disk_programs('vaio', path, 'x'*64)
             # x's previous image, w, came before the lists: it runs bin/3's copies, short of room or not.
-            platform.prune_disk_programs('vaio', {'x'*64, 'w'*64}, older=True)
+            platform.prune_disk_programs('vaio', {'x'*64, 'w'*64})
         self.assertEqual((self.disk/'oscar/bin/3/oscar-notepad').read_bytes(), b'from the first data.img')
 
-    def test_without_room_the_previous_images_programs_go_first(self):
+    def test_no_room_preserves_both_live_slots_and_a_shipped_override(self):
         import contextlib
         with contextlib.ExitStack() as stack:
             for patch in self.patched():
@@ -1080,28 +1087,19 @@ class VaioDiskPrograms(unittest.TestCase):
             platform.ship_disk_programs('vaio', path, 'x'*64)
             second, path = self.tar({'oscar-notepad': b'm'*(4 << 20)})
             platform.ship_disk_programs('vaio', path, 'y'*64)
-            # y runs, x is its previous image; the next needs 4 MiB of programs and a 2 MiB boot.bin.
+            # Either deleting the previous slot's exclusive program or deleting a copy shipped by the user would
+            # make room. Neither is safe: boot-update hasn't changed the slots yet.
+            override = self.disk/'oscar/bin/3/oscar-notepad'
+            override.write_bytes(b'f'*(4 << 20))
             self.leave((platform.VAIO_DISK_SPARE + (4 << 20)) >> 10)
             third, path = self.tar({'oscar-notepad': b'o'*(4 << 20)})
-            platform.ship_disk_programs('vaio', path, 'z'*64, room=2 << 20, running='y'*64)
-        self.assertEqual({d.name for d in (self.disk/'oscar/images').iterdir()}, {second, third})
-        self.assertTrue((self.disk/'oscar/bin/3/oscar-notepad').exists())
-
-    def test_still_short_of_room_the_first_data_disks_copies_go_next(self):
-        (self.disk/'oscar/bin/3/oscar-notepad').write_bytes(b'f'*(4 << 20))
-        import contextlib
-        with contextlib.ExitStack() as stack:
-            for patch in self.patched():
-                stack.enter_context(patch)
-            first, path = self.tar({'oscar-notepad': b'n'*(4 << 20)})
-            platform.ship_disk_programs('vaio', path, 'x'*64)
-            # x runs and has no previous image; the next needs 4 MiB of programs and a 2 MiB boot.bin, and only the
-            # first data.img's 4 MiB copy of its notepad can make room.
-            self.leave((platform.VAIO_DISK_SPARE + (2 << 20)) >> 10)
-            second, path = self.tar({'oscar-notepad': b'm'*(4 << 20)})
-            platform.ship_disk_programs('vaio', path, 'y'*64, room=2 << 20, running='x'*64)
+            self.sent.clear()
+            with self.assertRaisesRegex(SystemExit, 'Nothing was installed'):
+                platform.ship_disk_programs('vaio', path, 'z'*64, room=2 << 20, keep={'x'*64, 'y'*64})
+        self.assertEqual(self.sent, [])
         self.assertEqual({d.name for d in (self.disk/'oscar/images').iterdir()}, {first, second})
-        self.assertEqual(sorted(file.name for file in (self.disk/'oscar/bin/3').iterdir()), ['oscar-other'])
+        self.assertEqual({p.read_bytes()[:1] for p in (self.disk/'oscar/store').iterdir()}, {b'n', b'm'})
+        self.assertEqual(override.read_bytes(), b'f'*(4 << 20))
 
     def test_without_room_even_so_nothing_is_sent(self):
         import contextlib
@@ -1114,7 +1112,7 @@ class VaioDiskPrograms(unittest.TestCase):
             self.leave((platform.VAIO_DISK_SPARE + (4 << 20)) >> 10)
             second, path = self.tar({'oscar-notepad': b'm'*(4 << 20)})
             with self.assertRaises(SystemExit) as raised:
-                platform.ship_disk_programs('vaio', path, 'y'*64, room=2 << 20, running='x'*64)
+                platform.ship_disk_programs('vaio', path, 'y'*64, room=2 << 20, keep={'x'*64})
         self.assertIn('Nothing was installed', str(raised.exception))
         self.assertEqual(self.sent, [])
         self.assertFalse((self.disk/f'oscar/images/{second}').exists())

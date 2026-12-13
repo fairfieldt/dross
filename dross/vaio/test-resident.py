@@ -735,6 +735,18 @@ def run_there(directory, base):
              and older == first_copies,
              f'lists {sorted(lists)}; {len(store)} files; {len(older)} in {plat.VAIO_DISK_OLD}')
 
+        # boot-update moved B to previous.bin but this start still runs B. Asking for another install now must
+        # leave both images (and their programs) as they are, even if the host has plenty of staging space.
+        refused = ''
+        try:
+            plat.install_vaio_dross('vaio', images['D'])
+        except SystemExit as error:
+            refused = str(error)
+        step('a second install before the trial starts leaves both slots and their apps unchanged',
+             'another trial or rollback is pending' in refused and slots_now()[1] == slots
+             and disk_programs_there() == (lists, store, older) and plat.installed_record('vaio')['boot_sha256'] == sha['C'],
+             refused)
+
         def failing_trial(image, how, restarted):
             t, resets, mark = time.monotonic(), machine.watchdog_resets, serial.stat().st_size
             try:
