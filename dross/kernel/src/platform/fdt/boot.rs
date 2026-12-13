@@ -271,7 +271,10 @@ fn start_builtin<H: Hooks>(fdt: &Fdt<'_>, hooks: &H) {
     let present = base != 0;
     let handles = alloc::vec![
         Entry::new(Object::Memory(image.clone())),
-        Entry::new(Object::Resource(Arc::new(Resource::root(Kind::System, 1)))),
+        Entry::new(Object::Resource(Arc::new(Resource::root(
+            Kind::System,
+            dross_abi::telemetry::SYSTEM_SLOTS,
+        )))),
         Entry::new(Object::Resource(Arc::new(Resource {
             kind: Kind::Physical,
             base: base & !4095,

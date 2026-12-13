@@ -1229,6 +1229,21 @@ fn take_ends(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> Args
                 None => println!("init.conf: no unambiguous bootstrap handle {source} to transfer"),
             }
         } else if let Some((chan, name)) = a.strip_prefix('@').and_then(|r| r.split_once('=')) {
+            if chan == "system-telemetry" {
+                if let Some(system) = b.handle("resource/system")
+                    && let Ok(sub) = sys::raw(dross_abi::sys::RESOURCE_SUB, [
+                        system.0 as u64, dross_abi::telemetry::SYSTEM_SLOT, 1, 0, 0, 0,
+                    ])
+                {
+                    let sub = Handle(sub as u32);
+                    let read = sys::dup(sub, rights::READ | rights::DUPLICATE | rights::TRANSFER);
+                    let _ = sys::close(sub);
+                    if let Ok(read) = read {
+                        args.handles.push((name.into(), read));
+                    }
+                }
+                continue;
+            }
             if chan == "boot-log" {
                 // Service templates retain a duplicable copy across launches.
                 // Duplication never grants write access to the System object.
@@ -1320,6 +1335,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "resolver")) => Some((service, schema::PROTOCOL_RESOLVER)),
                 Some((service, "settings")) => Some((service, schema::PROTOCOL_SETTINGS)),
                 Some((service, "resources")) => Some((service, schema::PROTOCOL_RESOURCES)),
+                Some((service, "telemetry")) => Some((service, schema::PROTOCOL_TELEMETRY)),
                 Some((service, "audio")) => Some((service, schema::PROTOCOL_AUDIO)),
                 _ => None,
             };

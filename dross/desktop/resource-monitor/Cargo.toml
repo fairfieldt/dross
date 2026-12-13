@@ -1,0 +1,40 @@
+[package]
+name = "oscar-resource-monitor"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+
+[features]
+native = ["dep:dross-rt", "dross-rt/runtime"]
+app = ["native", "dep:oscar-intl", "dep:oscar-text", "dep:oscar-ui", "dep:oscar-ui-native", "dep:oscar-text-native"]
+
+[dependencies]
+dross-abi = { path = "../../abi" }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+oscar-intl = { path = "../intl", optional = true }
+oscar-text = { path = "../text", optional = true }
+oscar-ui = { path = "../ui", optional = true }
+oscar-ui-native = { path = "../ui-native", features = ["native"], optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+
+[dev-dependencies]
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+oscar-ui = { path = "../ui" }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "oscar-resource-monitor"
+path = "src/bin/oscar-resource-monitor.rs"
+required-features = ["app"]
+test = false
+bench = false
+
+[[bin]]
+name = "oscar-telemetryd"
+path = "src/bin/oscar-telemetryd.rs"
+required-features = ["native"]
+test = false
+bench = false

@@ -16,7 +16,7 @@
 #   runs      native: a Dross program; linux: a Linux program, under the compatibility layer
 #   size      the window the launcher asks for
 #   reach     what the launcher gives it: files, source, network, gpu, linux, audio, location, microphone, camera,
-#             bluetooth, wifi, settings, resources (the shared read-only files: fonts, CA roots, word lists), picker
+#             bluetooth, wifi, settings, resources (the shared read-only files: fonts, CA roots, word lists), telemetry, picker
 #             (it may ask the user for one file to open or save, through the system picker; an app with files needs
 #             none), folder (its data folder)
 #   helpers   other programs it starts, which ship with it
@@ -147,6 +147,13 @@ runs = "native"
 size = "720x480"
 reach = ["bluetooth", "wifi", "settings", "resources"]
 
+[apps.resource-monitor]
+name = "Resource Monitor"
+program = "oscar-resource-monitor"
+runs = "native"
+size = "500x400"
+reach = ["resources", "telemetry"]
+
 [apps.camera]
 name = "Camera"
 program = "oscar-camera-view"
@@ -217,6 +224,12 @@ uses = { network = "shows no network icon", audio = "shows no volume" }
 [apps.resources]
 name = "Resource service"
 program = "oscar-resourced"
+runs = "native"
+listed = false
+
+[apps.telemetryd]
+name = "Telemetry service"
+program = "oscar-telemetryd"
 runs = "native"
 listed = false
 
@@ -339,7 +352,7 @@ builder = "i586/build-graph.py"
 provides = ["files", "linux", "audio", "microphone", "bluetooth"]
 # Terminal stays in the image: it is the app the session starts.
 disk = ["notepad", "scrawl", "recorder", "six", "oscar-chat", "controls", "gps", "settings", "camera", "photobooth", "doom",
-        "python", "file-chooser", "lichess", "webb3", "rag"]
+        "python", "file-chooser", "lichess", "webb3", "rag", "resource-monitor"]
 
 [platforms.vaio.exceptions.quake]
 reason = "Needs a Vulkan driver: the Mobility Radeon M6 (an R100) has none, and no CPU Vulkan driver is built for 32-bit x86."

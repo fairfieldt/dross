@@ -534,7 +534,8 @@ impl Server {
     }
     /// Explicit seed format: provider/NAME cap (OPRV), service/NAME value u32
     /// protocol; view/LABEL cap (ODIR), rules/LABEL value encoded Rules; admin/
-    /// LABEL cap (ODIR). No global namespace or registration handle is inherited.
+    /// LABEL cap (ODIR); register/LABEL cap (ODIR) with nonempty rules/LABEL for a restricted registrar.
+    /// No global namespace or registration handle is inherited.
     pub fn from_bootstrap(mut b: BootstrapV2) -> Result<Self, ProtocolError> {
         let mut s = Self::new().map_err(allocation)?;
         if let Some(v) = b.value("handoff-ms") {
@@ -557,7 +558,9 @@ impl Server {
                     return Err(ProtocolError::Malformed);
                 }
                 s.add_provider(n, get32(v, 0), ENDPOINT_RIGHTS, cap.handle)?;
-            } else if let Some(n) = name.strip_prefix("view/") {
+            } else if let Some((n, register)) = name.strip_prefix("view/").map(|n| (n, false))
+                .or_else(|| name.strip_prefix("register/").map(|n| (n, true)))
+            {
                 if cap.protocol != PROTOCOL_DIRECTORY {
                     return Err(ProtocolError::WrongProtocol);
                 }
@@ -566,7 +569,10 @@ impl Server {
                 key.push_str("rules/");
                 key.push_str(n);
                 let r = decode_rules(b.value(&key).ok_or(ProtocolError::Missing)?)?;
-                s.add_view(cap.handle, r, false)?;
+                if register && r.is_empty() {
+                    return Err(ProtocolError::Missing);
+                }
+                s.add_view(cap.handle, r, register)?;
             } else if name == "events" {
                 s.events = Some(cap.handle);
             } else if name.starts_with("admin/") {
@@ -757,6 +763,11 @@ impl Server {
                         return;
                     }
                 };
+                let rules = &self.views[vi].rules;
+                if !rules.is_empty() && !rules.iter().any(|r| r.name == name && r.protocol == protocol && rights & !r.rights == 0) {
+                    self.answer(view, h, STATUS_DENIED, &[], None);
+                    return;
+                }
                 let name = match copy_name(name) {
                     Ok(n) => n,
                     Err(_) => {

@@ -1877,6 +1877,14 @@ impl AddressSpace {
         })
     }
 
+    /// RAM mappings, including shared and pager-backed ranges. Device apertures and bare reservations use no RAM here.
+    pub fn mapped_ram_bytes(&self) -> u64 {
+        self.inner.lock().mappings.values()
+            .filter(|m| m.mem.as_deref().is_some_and(|memory| memory.is_ram() || memory.is_dma_noncached()))
+            .map(|m| m.len)
+            .sum()
+    }
+
     /// For the memory census: each mapping with memory behind it, as (length, memory, offset in it, flags).
     pub fn census_mappings(&self, visit: &mut dyn FnMut(u64, &Memory, u64, u64)) {
         let inner = self.inner.lock();

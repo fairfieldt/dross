@@ -2770,6 +2770,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-resource-monitor"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
+]
+
+[[package]]
 name = "oscar-resources"
 version = "0.1.0"
 dependencies = [

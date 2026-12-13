@@ -94,6 +94,7 @@ fn reach_service(reach: &Reach) -> Option<(&'static str, &'static str, u32)> {
         Reach::Wifi => Some(WIFI),
         Reach::Settings => Some(SETTINGS),
         Reach::Resources => Some(RESOURCES),
+        Reach::Telemetry => Some(TELEMETRY),
         Reach::Linux | Reach::Gpu | Reach::Audio | Reach::Picker | Reach::Test => None,
     }
 }
@@ -128,6 +129,7 @@ const SETTINGS: (&str, &str, u32) = ("settings", "desktop/settings", dross_rt::p
 const AUDIO: (&str, &str, u32) = ("audio-view", "audio", dross_rt::protocol::schema::PROTOCOL_AUDIO);
 /// The shared read-only files: fonts, CA roots, word lists (oscar-resourced).
 const RESOURCES: (&str, &str, u32) = (oscar_resources::client::BOOTSTRAP, oscar_resources::SERVICE, dross_rt::protocol::schema::PROTOCOL_RESOURCES);
+const TELEMETRY: (&str, &str, u32) = (dross_abi::telemetry::BOOTSTRAP, dross_abi::telemetry::SERVICE, dross_rt::protocol::schema::PROTOCOL_TELEMETRY);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
 const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
 const MICROPHONE: (&str, &str, u32) = ("microphone", "microphone", dross_rt::protocol::schema::PROTOCOL_MICROPHONE);
@@ -697,9 +699,9 @@ impl Desktop<'_> {
             {
                 boot = retained_handle(boot, owners, "bluetooth-view", bt_view);
             }
-            // settingsd and resourced restart under the programs that use them: those get a view of the one service
+            // These services restart under the programs that use them: those get a view of the one service
             // alone, through which they connect again, as the tray does through its own.
-            if *service == SETTINGS.1 || *service == RESOURCES.1 {
+            if [SETTINGS.1, RESOURCES.1, TELEMETRY.1].contains(service) {
                 match view(broker, service, *protocol, until) {
                     Some(view) => boot = retained_handle(boot, owners, name, view),
                     None => println!("launcher: no view of {service}"),

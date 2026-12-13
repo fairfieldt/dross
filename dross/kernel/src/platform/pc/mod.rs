@@ -698,7 +698,7 @@ fn start_init(boot: &Boot, acpi: Option<&firmware::Acpi>, display: Option<&multi
         add(&alloc::format!("module/{}", m.name), Object::Memory(Arc::new(module(&m))), &mut text);
     }
     for (name, kind, size) in [
-        ("system", Kind::System, 1u64),
+        ("system", Kind::System, dross_abi::telemetry::SYSTEM_SLOTS),
         ("physical", Kind::Physical, 1 << 32),
         ("ioport", Kind::IoPort, 0x10000),
         // The interrupt controllers' sixteen lines.

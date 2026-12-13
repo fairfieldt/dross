@@ -268,6 +268,21 @@ impl Cpu {
             flush_pending: AtomicBool::new(false),
         }
     }
+
+    /// Fold time since the last accounting point into the running thread. Caller holds this CPU's run queue.
+    fn account_run(&self, thread: &Thread, now: u64) {
+        let counted = self.counted.load(Ordering::Relaxed);
+        if now <= counted {
+            return;
+        }
+        self.counted.store(now, Ordering::Relaxed);
+        let ran = now - counted;
+        thread.cpu_ticks.fetch_add(ran, Ordering::Relaxed);
+        if let Some(process) = &thread.process {
+            process.add_cpu_ticks(ran);
+            self.busy.fetch_add(ran, Ordering::Relaxed);
+        }
+    }
 }
 
 fn cpu_of(t: &Thread) -> &'static PerCpu {
@@ -1013,6 +1028,16 @@ pub fn busy_ticks(index: usize) -> u64 {
     cpu::get(index).map_or(0, |pc| pc.sched.busy.load(Ordering::Relaxed))
 }
 
+/// Telemetry includes the open slice, even on a CPU with no competitor and hence no slice timer.
+pub fn sample_busy_ticks(index: usize) -> u64 {
+    let Some(pc) = cpu::get(index) else { return 0 };
+    let rq = pc.sched.rq.lock();
+    if let Some(current) = &rq.current {
+        pc.sched.account_run(current, platform::ticks());
+    }
+    pc.sched.busy.load(Ordering::Relaxed)
+}
+
 pub fn schedule() {
     let pc: &'static PerCpu = cpu::this();
     pc.sched.resched_at.store(0, Ordering::Relaxed);
@@ -1020,12 +1045,7 @@ pub fn schedule() {
     let cur = rq.current.clone().expect("no current thread");
     let is_idle = cur.process.is_none();
     let now = platform::ticks();
-    let ran = now.saturating_sub(pc.sched.counted.swap(now, Ordering::Relaxed));
-    cur.cpu_ticks.fetch_add(ran, Ordering::Relaxed);
-    if let Some(p) = &cur.process {
-        p.add_cpu_ticks(ran);
-        pc.sched.busy.fetch_add(ran, Ordering::Relaxed);
-    }
+    pc.sched.account_run(&cur, now);
     match cur.state() {
         State::Running if !is_idle => {
             cur.set(State::Runnable);

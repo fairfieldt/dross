@@ -449,6 +449,31 @@ class Ship(unittest.TestCase):
             self.assertNotIn('--manifest-path', build.command)
             self.assertIn('service-check', build.command)
 
+    def test_resource_monitor_gets_only_its_view_and_shared_resources(self):
+        import desktop_graph
+        import ship
+
+        for name in app_catalog.load()['platforms']:
+            shipped = app_catalog.platform(name)
+            monitor = next(e for e in shipped.entries if e.id == 'resource-monitor')
+            self.assertEqual([e.id for e in shipped.entries if 'telemetry' in e.reach], ['resource-monitor'])
+            self.assertEqual(list(monitor.reach), ['resources', 'telemetry'])
+            self.assertIn('oscar-telemetryd', desktop_graph.init_parts(shipped))
+            programs, _, _, _ = ship.tables(shipped.arch)
+            self.assertIn(monitor.program, programs)
+            self.assertIn('oscar-telemetryd', programs)
+        self.assertIn('oscar-telemetryd', ship.SHIPPED_SERVICES)
+
+        conf = desktop_graph.init_conf('vaio', source_sha='a' * 40)
+        services = [line.split() for line in conf.splitlines() if line.startswith('service ')]
+        self.assertEqual([words[1] for words in services if '@system-telemetry=sample' in words], ['oscar-telemetryd'])
+        telemetry = next(words for words in services if words[1] == 'oscar-telemetryd')
+        self.assertIn('@telemetry-register=registrar', telemetry)
+        self.assertIn(f'%shipped=/oscar/bin/{app_catalog.protocol_version()}/oscar-telemetryd', telemetry)
+        broker = next(line.split() for line in conf.splitlines() if line.startswith('broker '))
+        self.assertIn('@telemetry-register=register/telemetry', broker)
+        self.assertIn('%rules/telemetry=desktop/telemetry:telemetry', broker)
+
     def test_vaio_tray_reads_battery_through_powerd_only(self):
         import desktop_graph
         conf = desktop_graph.init_conf('vaio', source_sha='a' * 40)
