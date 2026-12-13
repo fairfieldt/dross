@@ -98,13 +98,13 @@ fn restore_only_lost_routes_and_decode_never_command_status_or_79() {
     let (mut c, e) = sony();
     let old = Snapshot::read(&mut c, &e, false).unwrap();
     old.valid_routes(&e).unwrap();
-    old.restore(&mut c, &e).unwrap();
+    old.restore(&mut c, &e, true).unwrap();
     assert!(c.writes.is_empty());
     c.set(ISA, 0x48, 0x11000111);
     c.set(ISA, 0x74, 0x60);
     c.set(USB, 4, 0xf290_0400);
     c.set(USB, 0x3c, 0x1ff);
-    old.restore(&mut c, &e).unwrap();
+    old.restore(&mut c, &e, true).unwrap();
     assert_eq!(
         c.writes,
         [
@@ -137,7 +137,7 @@ fn reject_loss_before_any_decode_even_if_an_earlier_function_needs_repair() {
     ] {
         let mut faulty = c.clone();
         faulty.set(b, o, v);
-        assert!(old.restore(&mut faulty, &e).is_err(), "{b:x}:{o:x}");
+        assert!(old.restore(&mut faulty, &e, true).is_err(), "{b:x}:{o:x}");
         assert!(faulty.writes.is_empty());
     }
 }
@@ -154,7 +154,7 @@ fn changed_ali_link_and_stuck_restore_do_not_report_ready() {
             .is_err()
     );
     c.stuck = Some((ISA, 0x48));
-    assert!(old.restore(&mut c, &e).is_err());
+    assert!(old.restore(&mut c, &e, true).is_err());
     assert!(c.writes.iter().all(|w| w.0 == ISA));
 }
 
@@ -192,7 +192,7 @@ fn piix3_pic_router_bytes_and_intline_readback() {
     c.set(8, 0x60, 0x0b800a0a);
     c.set(USB, 0x3c, 0x1ff);
     c.stuck = Some((USB, 0x3c));
-    assert!(old.restore(&mut c, &e).is_err());
+    assert!(old.restore(&mut c, &e, true).is_err());
     assert_eq!(c.writes, [(8, 0x62, 1, 11), (USB, 0x3c, 1, 11)]);
 }
 #[test]
@@ -238,9 +238,9 @@ fn cancel_or_wake_restores_only_gpio_bits_pts_may_change() {
     let old = Snapshot::read(&mut c, &e, false).unwrap();
     c.set(PMU, 0x88, 0x8b400010);
     c.stuck = Some((PMU, 0x8a));
-    assert!(old.restore(&mut c, &e).is_err());
+    assert!(old.restore(&mut c, &e, true).is_err());
     c.stuck = None;
-    old.restore(&mut c, &e).unwrap();
+    old.restore(&mut c, &e, true).unwrap();
     assert_eq!(c.read32(PMU, 0x88), 0x8b430010);
     assert!(c.writes.iter().all(|w| *w == (PMU, 0x8a, 1, 0x43)));
 }
@@ -263,4 +263,71 @@ fn only_the_crusoe_cpu_host_bridge_has_a_fixed_master_bit() {
         }
         assert!(c.writes.is_empty());
     }
+}
+
+fn i440fx() -> (Space, Snapshot, Vec<Expected>) {
+    let mut c = Space::default();
+    let e = alloc::vec![
+        c.func(0, I440FX, 0x060000, false),
+        c.func(8, PIIX3, 0x060100, false),
+        c.func(USB, 0x003f106b, 0x0c0310, true),
+    ];
+    c.set(0, 4, 0x103);
+    c.set(USB, 4, 0x103);
+    c.set(USB, 0x10, 0xfd000008);
+    c.set(USB, 0x14, 0xc201);
+    c.set(USB, 0x30, 0xfebc0000);
+    let old = Snapshot::read(&mut c, &e, false).unwrap();
+    c.set(0, 4, 0);
+    c.set(USB, 4, 0);
+    c.set(USB, 0x10, 8);
+    c.set(USB, 0x14, 1);
+    c.set(USB, 0x30, 0);
+    (c, old, e)
+}
+
+#[test]
+fn piix_wake_restores_reset_bars_before_any_command_or_irq_write() {
+    let (mut c, old, e) = i440fx();
+    old.restore(&mut c, &e, true).unwrap();
+    assert_eq!(
+        c.writes,
+        [
+            (USB, 0x10, 4, 0xfd000008),
+            (USB, 0x14, 4, 0xc201),
+            (USB, 0x30, 4, 0xfebc0000),
+            (0, 4, 2, 0x103),
+            (USB, 4, 2, 0x103)
+        ]
+    );
+}
+
+#[test]
+fn piix_refuses_non_reset_mappings_and_command_before_any_write() {
+    let (c, old, e) = i440fx();
+    for (off, live) in [
+        (0x10, 0xfe000008),
+        (0x10, 0),
+        (0x14, 0),
+        (0x30, 1),
+        (4, 1),
+        (4, 2),
+        (4, 4),
+        (4, 0x40),
+        (0x3c, 0x100),
+    ] {
+        let mut c = c.clone();
+        c.set(USB, off, live);
+        assert!(old.restore(&mut c, &e, true).is_err(), "{off:x}={live:x}");
+        assert!(c.writes.is_empty());
+    }
+    let mut c = c;
+    assert!(old.restore(&mut c, &e, false).is_err());
+    assert!(c.writes.is_empty());
+    c.stuck = Some((USB, 0x30));
+    assert_eq!(
+        old.restore(&mut c, &e, true),
+        Err(Fault(USB, "BAR restore readback"))
+    );
+    assert!(c.writes.iter().all(|w| w.1 >= 0x10));
 }

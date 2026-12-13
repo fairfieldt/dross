@@ -158,7 +158,7 @@ impl Pcid {
             Op::Cancel | Op::Wake => {
                 let result = if self.owner_lost { Err(Fault(0, "owner lost while parked")) }
                     else { self.parked.as_ref().ok_or(Fault(0, "no PCI state"))
-                        .and_then(|s| s.restore(&mut self.bus, &inventory)) };
+                        .and_then(|s| s.restore(&mut self.bus, &inventory, op == Op::Wake)) };
                 if result.is_ok() { self.parked = None; }
                 result
             }
