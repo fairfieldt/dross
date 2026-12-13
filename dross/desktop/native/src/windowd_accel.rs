@@ -43,17 +43,12 @@ impl Accelerated {
     pub fn start(channel: Handle, display: &Display, server: &Server) -> Result<Self, String> {
         sys::channel_write(channel, &wire::HELLO.to_le_bytes(), &[]).map_err(|e| format!("HELLO: {e:?}"))?;
         let mut reply = [0u8; wire::Heap::REPLY];
-        let mut handles = [Handle(0); 2];
+        let mut handles = [Handle(0); 1];
         let (n, nh) = sys::channel_read(channel, &mut reply, &mut handles, sys::after_ms(HELLO_MS))
             .map_err(|e| format!("no answer to HELLO: {e:?}"))?;
         let heap = wire::Heap::decode(&reply[..n]);
         let heap = match (heap, nh) {
-            // Staging memory isn't used yet: windows' changes go into the heap with the CPU.
-            (Ok(heap), 2) if heap.staging != 0 => {
-                let _ = sys::close(handles[1]);
-                heap
-            }
-            (Ok(heap), 1) if heap.staging == 0 => heap,
+            (Ok(heap), 1) => heap,
             (result, _) => {
                 for &handle in &handles[..nh] {
                     let _ = sys::close(handle);

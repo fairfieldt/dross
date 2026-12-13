@@ -32,10 +32,7 @@
 //! The 2D engine (`engine`, oscar-scanout's ENGINE): with the channel, the window server has the engine fill and copy
 //! rectangles on its surface and in a heap of video memory lent to it for surfaces of its own (the windows' pixels),
 //! between the firmware's framebuffer and the cursor's images. Ops are written to the engine's registers by MMIO, with
-//! no command processor and so no microcode; each RUN is answered once the engine is idle and its caches flushed. Given
-//! `resource/dma-physical` (and not on QEMU, whose ati-vga has none), radeond also sets up the PCI GART (gart.rs) over
-//! `%staging` bytes of system memory (2 MiB by default) that it lends as ENGINE's staging memory, which the engine copies
-//! from as a bus master.
+//! no command processor and so no microcode; each RUN is answered once the engine is idle and its caches flushed.
 //!
 //! One thread serves the scanout, the cursor and the engine: an engine RUN takes milliseconds at most, and a thread of
 //! its own for each would cost its stack on a machine where every MiB counts.
@@ -65,7 +62,7 @@ use dross_rt::{Error, Handle, bootstrap::Bootstrap, deadline::Duration, pci::{Mm
                sys, thread};
 use oscar_desktop::server::{CURSOR_SHAPES, cursor_image};
 use oscar_scanout::{self as scanout, Format, Info, Session, Step};
-use radeond::{Mode, Surface, Timing, bios, centred, cursor, engine, format_for, gart, palette, panel_depth,
+use radeond::{Mode, Surface, Timing, bios, centred, cursor, engine, format_for, palette, panel_depth,
               pll::{self, Dividers, Limits}, reg::*, stretched, unscaled};
 
 // Its main thread reached at most 7.4 KiB of stack on the VAIO (the memory census, 2026-12-12): 64 KiB on
@@ -501,8 +498,6 @@ struct Engine {
     /// What the window server is told, and what bounds its ops.
     heap: scanout::engine::Heap,
     memory: Handle,
-    /// The staging memory behind the PCI GART's window, if there is one.
-    staging: Option<Handle>,
     /// The scanout surface, to touch what the engine wrote there on QEMU.
     scanout: *mut u8,
     qemu: bool,
@@ -518,7 +513,7 @@ struct Engine {
 const ENGINE_LIMIT_NS: u64 = 250_000_000;
 
 impl Engine {
-    fn start(chip: &'static Chip, layout: engine::Layout, memory: Handle, staging: Option<&Staging>, display: &Display,
+    fn start(chip: &'static Chip, layout: engine::Layout, memory: Handle, display: &Display,
              qemu: bool) -> Engine {
         let heap = scanout::engine::Heap {
             bytes: layout.heap.bytes as u32,
@@ -527,10 +522,8 @@ impl Engine {
             pixel_bytes: layout.pixel_bytes,
             offset_align: engine::OFFSET_ALIGN,
             pitch_align: engine::PITCH_ALIGN,
-            staging: staging.map_or(0, |staging| staging.aperture.bytes),
         };
-        let layout = engine::Layout { staging: staging.map(|staging| staging.aperture.start), ..layout };
-        let engine = Engine { chip, layout, heap, memory, staging: staging.map(|staging| staging.memory), scanout: display.pixels, qemu,
+        let engine = Engine { chip, layout, heap, memory, scanout: display.pixels, qemu,
                               host_path: chip.read(engine::reg::HOST_PATH_CNTL), runs: 0, ops: 0, ns: 0, most_ns: 0 };
         // A run that ended mid-op leaves the engine to finish it; one that doesn't is reset.
         if !engine.idle() {
@@ -671,55 +664,6 @@ impl Engine {
     }
 }
 
-/// Staging memory radeond lends by default (`%staging`).
-const STAGING_BYTES: u64 = 2 << 20;
-
-/// System memory the engine reads through the PCI GART's window (gart.rs): contiguous, from `resource/dma-physical`,
-/// with a table of its pages in more of the same.
-struct Staging {
-    memory: Handle,
-    physical: u64,
-    table: u64,
-    aperture: gart::Aperture,
-}
-impl Staging {
-    fn start(chip: &Chip, device: &dross_rt::pci::Device, resource: Handle, bytes: u64) -> Result<Staging, String> {
-        let bytes = u32::try_from(bytes).ok().filter(|&n| n.is_multiple_of(gart::PAGE) && n != 0)
-            .ok_or("staging memory of whole pages")?;
-        let aperture = gart::Aperture::place(chip.read(engine::reg::MC_FB_LOCATION),
-                                             chip.read(gart::reg::MC_AGP_LOCATION), bytes)?;
-        // Translation off first: a run before this one may have left it on, over memory that is no longer its own. No
-        // bus mastering has been on since (pcid turns it off between runs).
-        for (register, value) in gart::disable(chip.read(gart::reg::AIC_CNTL)) {
-            chip.write(register, value);
-        }
-        let (memory, physical) = sys::dma_buffer_create(resource, bytes as u64)
-            .map_err(|error| format!("staging memory: {error:?}"))?;
-        let table_bytes = (aperture.table_bytes() as u64).next_multiple_of(gart::PAGE as u64);
-        let (table, table_physical) = sys::dma_buffer_create(resource, table_bytes)
-            .map_err(|error| format!("the table's memory: {error:?}"))?;
-        // The chip addresses system memory in 32 bits.
-        if physical + bytes as u64 > 1 << 32 || table_physical + table_bytes > 1 << 32 {
-            return Err(format!("memory above 4 GiB: {physical:#x}, {table_physical:#x}"));
-        }
-        let at = sys::vm_map(table, 0, table_bytes, 0, vm::READ | vm::WRITE)
-            .map_err(|error| format!("mapping the table: {error:?}"))? as *mut u32;
-        for (i, entry) in aperture.entries(physical as u32).enumerate() {
-            // SAFETY: the mapping holds `table_bytes`, a whole page for each 1024 entries.
-            unsafe { at.add(i).write_volatile(entry.to_le()) };
-        }
-        let _ = sys::vm_unmap(at as u64, table_bytes);
-        // Bus mastering: the PCI command register's, then the chip's own (r100_enable_bm), then translation.
-        let command = device.config_read(4, 2).map_err(|error| format!("command: {error:?}"))?;
-        device.config_write(4, 2, command | 4).map_err(|error| format!("bus mastering: {error:?}"))?;
-        chip.write(gart::reg::BUS_CNTL, chip.read(gart::reg::BUS_CNTL) & !gart::reg::BUS_MASTER_DIS);
-        for (register, value) in aperture.enable(chip.read(gart::reg::AIC_CNTL), table_physical as u32) {
-            chip.write(register, value);
-        }
-        Ok(Staging { memory, physical, table: table_physical, aperture })
-    }
-}
-
 /// Answers the engine's requests waiting on `channel`, reading each into `bytes` (4 KiB, or 64 KiB for a long RUN, which
 /// it then gives back). False once the channel has ended.
 fn engine_requests(channel: Handle, engine: &mut Engine, bytes: &mut Vec<u8>) -> bool {
@@ -734,17 +678,9 @@ fn engine_requests(channel: Handle, engine: &mut Engine, bytes: &mut Vec<u8>) ->
         };
         let written = match scanout::engine::decode(&bytes[..n]) {
             Some(scanout::engine::Request::Hello) => {
-                let lend = |memory| sys::dup(memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER);
-                let staging = engine.staging.map(lend).transpose();
-                match (lend(engine.memory), staging) {
-                    (Ok(memory), Ok(None)) => sys::channel_write(channel, &engine.heap.encode(), &[memory]),
-                    (Ok(memory), Ok(Some(staging))) => sys::channel_write(channel, &engine.heap.encode(), &[memory, staging]),
-                    (memory, staging) => {
-                        for handle in [memory.ok(), staging.ok().flatten()].into_iter().flatten() {
-                            let _ = sys::close(handle);
-                        }
-                        sys::channel_write(channel, &scanout::engine::EIO.to_le_bytes(), &[])
-                    }
+                match sys::dup(engine.memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER) {
+                    Ok(memory) => sys::channel_write(channel, &engine.heap.encode(), &[memory]),
+                    Err(_) => sys::channel_write(channel, &scanout::engine::EIO.to_le_bytes(), &[]),
                 }
             }
             Some(scanout::engine::Request::Run(ops)) => {
@@ -915,36 +851,10 @@ fn main(boot: Handle) -> i32 {
             Ok((heap, memory)) => {
                 let location = chip.read(engine::reg::MC_FB_LOCATION);
                 let base = engine::Layout::base_of(location);
-                let layout = engine::Layout { base, heap, surface: display.surface, pixel_bytes: display.format.bytes(),
-                                              staging: None };
+                let layout = engine::Layout { base, heap, surface: display.surface, pixel_bytes: display.format.bytes() };
                 // QEMU's devices have its subsystem vendor, 1af4, unless they say otherwise; ati-vga doesn't.
                 let qemu = device.config_read(0x2c, 2).is_ok_and(|vendor| vendor == 0x1af4);
-                // Staging memory for the engine to copy from, through the PCI GART, where radeond may be a bus master.
-                // QEMU's ati-vga has no GART.
-                let staging = match (b.handle("resource/dma-physical"), qemu) {
-                    (None, _) => None,
-                    (Some(_), true) => {
-                        println!("radeond: gart: none on QEMU");
-                        None
-                    }
-                    (Some(resource), false) => {
-                        let bytes = b.value_u64("staging").unwrap_or(STAGING_BYTES);
-                        match Staging::start(chip, &device, resource, bytes) {
-                            Ok(staging) => {
-                                println!("radeond: gart: {} KiB of staging memory at {:#x}, the window at {:#x}..={:#x} \
-                                          (MC_AGP_LOCATION {:#x}), its table at {:#x}", bytes / 1024, staging.physical,
-                                         staging.aperture.start, staging.aperture.end(),
-                                         chip.read(gart::reg::MC_AGP_LOCATION), staging.table);
-                                Some(staging)
-                            }
-                            Err(why) => {
-                                println!("radeond: gart: none: {why}");
-                                None
-                            }
-                        }
-                    }
-                };
-                let engine = Engine::start(chip, layout, memory, staging.as_ref(), display, qemu);
+                let engine = Engine::start(chip, layout, memory, display, qemu);
                 println!("radeond: engine: a heap of {} KiB at {:#x}, below the cursor; video memory at {base:#x} for the \
                           engine (MC_FB_LOCATION {location:#x}){}", heap.bytes / 1024, heap.offset,
                          if qemu { "; on QEMU, rewriting a byte a page of what it writes on the surface" } else { "" });
@@ -991,12 +901,6 @@ fn main(boot: Handle) -> i32 {
         let deadline = splash.as_ref().map_or(dross_rt::FOREVER, |(_, log)| log.deadline());
         let bits = sys::notify_wait(notify, deadline).unwrap_or(0);
         if bits & 2 != 0 && service.stop_requested() {
-            // No DMA after the stop: the engine reads through the GART only within a RUN, and translation goes off.
-            if chip.read(gart::reg::AIC_CNTL) & gart::reg::PCIGART_TRANSLATE_EN != 0 {
-                for (register, value) in gart::disable(chip.read(gart::reg::AIC_CNTL)) {
-                    chip.write(register, value);
-                }
-            }
             let mut state = [session.held() as u8, 0, 0, 0, 0];
             state[1..].copy_from_slice(&session.frame().to_le_bytes());
             println!("radeond: stopping, handing over the lease: {:?}", service.stopped(&state, &[]));

@@ -103,15 +103,13 @@ impl Place {
 }
 
 /// How the engine reaches video memory: the memory controller's address of its start (MC_FB_LOCATION's start field,
-/// in 64 KiB units), the heap and the scanned-out surface in it, and the pixels' size; and where the staging memory is
-/// in the memory controller's space, the PCI GART's window (gart.rs), if radeond has one.
+/// in 64 KiB units), the heap and the scanned-out surface in it, and the pixels' size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub base: u32,
     pub heap: Heap,
     pub surface: Surface,
     pub pixel_bytes: u32,
-    pub staging: Option<u32>,
 }
 impl Layout {
     /// MC_FB_LOCATION's start: bits 15:0, in 64 KiB units (Linux's `S_000148_MC_FB_START`, xf86-video-ati's
@@ -122,10 +120,6 @@ impl Layout {
     pub fn place(&self, target: Target) -> Place {
         if target.is_scanout() {
             Place { address: self.base + self.surface.offset as u32, pitch: self.surface.pitch * self.pixel_bytes }
-        } else if target.is_staging() {
-            // Heap::allows refuses staging targets where there is no staging memory.
-            let window = self.staging.unwrap_or(0);
-            Place { address: window + (target.offset & !oscar_scanout::engine::STAGING), pitch: target.pitch }
         } else {
             Place { address: self.base + (self.heap.offset as u32 + target.offset), pitch: target.pitch }
         }
@@ -218,7 +212,7 @@ mod tests {
         let cursors = surface.cursors(7).unwrap();
         // The kernel's console: 800x600, 800 pixels a line (the VAIO's desktop log, `display: 800x600 (stride 800)`).
         let heap = Heap::place(Some(800 * 4 * 600), &surface, cursors).unwrap();
-        Layout { base: Layout::base_of(0xf7ff_f000), heap, surface, pixel_bytes: format.bytes(), staging: Some(0xefe0_0000) }
+        Layout { base: Layout::base_of(0xf7ff_f000), heap, surface, pixel_bytes: format.bytes() }
     }
 
     fn vaio() -> Layout {
@@ -246,10 +240,6 @@ mod tests {
         assert_eq!(scanout.pitch_offset(), 80 << 22 | 0xf050_f000 >> 10);
         let heap = layout.place(Target { offset: 0x400, pitch: 256 });
         assert_eq!(heap, Place { address: 0xf01d_5400, pitch: 256 });
-        // Staging memory is the GART's window (gart.rs), below video memory.
-        let staged = layout.place(Target::staging(0x800, 2560));
-        assert_eq!(staged, Place { address: 0xefe0_0800, pitch: 2560 });
-        assert_eq!(staged.pitch_offset(), 40 << 22 | 0xefe0_0800 >> 10);
     }
 
     #[test]

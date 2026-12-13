@@ -82,7 +82,6 @@ def expected(bits):
         "768,300, cursor at 1000,500",
         "radeond-check: engine: a 640x480 copy from the heap took ",
         "radeond-check: shown: the pattern and the numbers, cursor at 1000,500",
-        "radeond-check: gart: no staging memory (QEMU has no GART",
         "radeond: stopping, handing over the lease: Ok(())",
         f"radeond: the registers already hold 1280x600 at {at}; run 2 keeps the picture",
         f"radeond: cursor: 7 shapes at {cursors}, as the last run left it",
