@@ -60,6 +60,14 @@ fn covered(at: u32, target: u32, source: u32) -> (u32, u32) {
 
 /// Writes a picture at another size into `out`, `width * height` pixels.
 pub(super) fn scale_into(picture: &Picture, width: u32, height: u32, out: &mut [u32]) {
+    // A live preview supplies window-sized pixels on every frame. Averaging a one-pixel
+    // footprint only discards X; don't run the area filter (and its divisions) to do that.
+    if (width, height) == (picture.width, picture.height) {
+        for (dst, &src) in out.iter_mut().zip(&picture.pixels) {
+            *dst = src & 0xff_ffff;
+        }
+        return;
+    }
     let line = picture.width as usize;
     scale(picture.width, picture.height, width, height, out, |x, y| picture.pixels[y as usize * line + x as usize]);
 }
@@ -82,6 +90,19 @@ fn scale(source_width: u32, source_height: u32, width: u32, height: u32, out: &m
             let count = u64::from(bottom - top) * u64::from(right - left);
             out[row + x as usize] = ((red / count) as u32) << 16 | ((green / count) as u32) << 8 | (blue / count) as u32;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_at_display_size_has_the_same_rgb_as_the_area_filter() {
+        let picture = Picture::new(3, 2, vec![0xff80ff31, 0x10000000, 0xdeadbeef, 0, 42, 0xffffffff]).unwrap();
+        let mut out = [0; 6];
+        scale_into(&picture, 3, 2, &mut out);
+        assert_eq!(out, [0x80ff31, 0, 0xadbeef, 0, 42, 0xffffff]);
     }
 }
 
