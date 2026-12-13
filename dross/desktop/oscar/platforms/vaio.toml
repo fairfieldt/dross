@@ -90,14 +90,16 @@ boot-staging = "/disk"
 # Four writers on the seat: the two OHCI controllers' usbd, i8042d and acpid (the SPIC's Fn keys and jog dial). `ata`
 # is the IDE disk's whole-disk channel, `disk` the data disk and `bootslots` the boot slots, which filedisk serves from
 # the files on D:. `bootfiles` is the data disk's root for boot-update, `trialok` its word to ali-watchdog, and
-# `trialbooted` init's to it. `ethernet2` is the bridge's link (usbd's CDC-ECM).
+# `trialbooted` init's to it. `ethernet2` is the bridge's link (usbd's CDC-ECM). `bootview` is filedisk's read-only view of
+# the slots for boot-image, which serves the booted image's paged files on `bootimage` (the resource service) and
+# `bootimage2` (boot-update).
 channels = ["channel seat 4", "channel ethernet", "channel ethernet2", "channel ata", "channel disk", "channel bootslots",
             "channel bootfiles", "channel trialok", "channel trialbooted", "channel usb-0f-taken",
             "channel usb-14-taken", "channel bios-usb", "channel acpi-routed", "channel acpi-events",
             "channel acpi-battery", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
             "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
             "channel powermenu", "channel powerready", "channel scanout", "channel cursor",
-            "channel activity"]
+            "channel activity", "channel bootview", "channel bootimage", "channel bootimage2"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -147,7 +149,12 @@ drivers = [
     # %writable=1.
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
     "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @ata=block %writable=1 %stop-ms=15000 %end-stop=1",
-    "service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=5 %writable=1 @bootslots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1",
+    "service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=5 %writable=1 @bootslots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1 @bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536",
+    # The booted image's paged files: boot.bin's `paged/` members, which GRUB never loads (the fonts but NotoSans and
+    # NotoSansMono, Regular and Bold), read through filedisk's read-only view of the slots (`view4`, with a 64 KiB
+    # window: a fault reads no more) as they are touched (dross_rt::protocol::boot_image), for the resource service
+    # (`bootimage`) and boot-update (`bootimage2`), which refuses an install that would remove the clusters it reads.
+    "service boot-image @bootview=image @bootimage=serve @bootimage2=serve2 %slot=$dross-boot-slot",
     # The chipset's watchdog, which GRUB arms before it starts a trial image: on a trial start (the kernel's
     # dross-boot-slot, from GRUB) ali-watchdog stops it once boot-update confirms the trial; otherwise it leaves it.
     "service ali-watchdog %slot=$dross-boot-slot @trialok=trial",
@@ -188,7 +195,7 @@ session = "@scanout=scanout @cursor=cursor @activity=activity"
 # after one that failed (slot `previous` with the trial marker still there). Booted OK: every line before passed and
 # the launcher and SSH are up (/etc/booted-ok.sh). Nothing staged and no trial: it only reads and reports.
 after-session = [
-    "service boot-update @+bootslots=block @+bootfiles=files %command=apply %slot=$dross-boot-slot @trialok=watchdog @trialbooted=booted",
+    "service boot-update @+bootslots=block @+bootfiles=files %command=apply %slot=$dross-boot-slot @trialok=watchdog @trialbooted=booted @+bootimage2=boot-image",
     "check /bin/busybox 0 sh /etc/booted-ok.sh",
     "send trialbooted ok",
 ]

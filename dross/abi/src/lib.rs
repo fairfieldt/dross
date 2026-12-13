@@ -20,6 +20,11 @@ pub mod secure_firmware;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
+/// MEM_CREATE_PAGED's flag: a fault's request also names the page that faulted (`u64 id, u64 cluster, u64 offset`,
+/// the page's offset from the memory's start), and the pager may answer with any whole pages of the cluster that
+/// include it. Where the answer leaves the faulting page out, the fault asks again. Without it, a request is
+/// `u64 id, u64 cluster` and the answer is the whole cluster.
+pub const PAGED_PAGE_REQUESTS: u64 = 1;
 
 pub mod adsp_playback;
 
@@ -355,10 +360,12 @@ pub mod sys {
     /// (system resource, path, path length): a handle to the memory of the file at the path in the Unix tree, as a
     /// Linux program sees it, so that init can start a program from a root on disk (`unix` kernels).
     pub const UNIX_IMAGE: u64 = 54;
-    /// (size, channel, id): memory with no frames yet. A fault on it writes `u64 id, u64 cluster` to the channel, for
-    /// the holder of the other end to answer with MEM_SUPPLY, and waits (`unix` kernels).
+    /// (size, channel, id, flags): memory with no frames yet. A fault on it writes `u64 id, u64 cluster` to the
+    /// channel (and the page's offset with PAGED_PAGE_REQUESTS), for the holder of the other end to answer with
+    /// MEM_SUPPLY, and waits (`unix` kernels).
     pub const MEM_CREATE_PAGED: u64 = 55;
-    /// (memory, offset, source, length): gives paged memory those pages, whole clusters, waking whoever waits. Pages it
+    /// (memory, offset, source, length): gives paged memory those pages, whole clusters (or, for memory made with
+    /// PAGED_PAGE_REQUESTS, whole pages within one cluster), waking whoever waits. Pages it
     /// already has keep their contents. With no source: that cluster can't be had, and those waiting fail.
     pub const MEM_SUPPLY: u64 = 56;
     /// (address of an aligned u32, expected value, deadline): sleeps while the word holds the value, until
