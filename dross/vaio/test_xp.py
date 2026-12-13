@@ -564,5 +564,49 @@ class Unattended(unittest.TestCase):
         self.assertLess(menu.index('if [ "${dross_next}" = "xp" ]'), menu.index('elif [ "${dross_default}" = "dross" ]'))
 
 
+class LargeFetch(unittest.TestCase):
+    def transfer(self, blocks, size, fail=None):
+        from unittest import mock
+        from urllib.request import Request, urlopen
+        from urllib.error import HTTPError
+        remote = mock.Mock()
+        remote.socket.getpeername.return_value = ('127.0.0.1', 23)
+
+        def run(line, *_):
+            if not line.startswith('cscript'):
+                return
+            url = line.split()[-2]
+            for n, data, expected in blocks:
+                try:
+                    with urlopen(Request(url+str(n), data=data), timeout=5) as result:
+                        status = result.status
+                except HTTPError as e:
+                    status = e.code
+                self.assertEqual(status, expected)
+
+        remote.check.side_effect = run
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(xp, 'put'), \
+                mock.patch.object(xp, 'FETCH_CHUNK', 4), mock.patch.object(xp, 'SELF', '127.0.0.1'):
+            dest = Path(tmp)/'image'
+            if fail:
+                with self.assertRaisesRegex(RuntimeError, fail):
+                    xp.fetch_large(remote, xp.D_DATA, dest, size)
+                self.assertFalse(dest.exists())
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+            else:
+                xp.fetch_large(remote, xp.D_DATA, dest, size)
+                self.assertEqual(dest.read_bytes(), b'abcdef')
+                self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+                with self.assertRaises(FileExistsError):
+                    xp.fetch_large(remote, xp.D_DATA, dest, size)
+
+    def test_atomic_private_backup_in_order_with_short_final_chunk(self):
+        self.transfer([(1, b'ef', 400), (0, b'abcd', 200), (0, b'abcd', 400),
+                       (1, b'efg', 400), (1, b'ef', 200)], 6)
+
+    def test_incomplete_transfer_leaves_no_backup_or_partial(self):
+        self.transfer([(0, b'abcd', 200)], 6, 'short image')
+
+
 if __name__ == '__main__':
     unittest.main()
