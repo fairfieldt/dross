@@ -7,6 +7,8 @@ use alloc::vec::Vec;
 
 #[path = "sleep/isa.rs"]
 mod isa;
+#[path = "sleep/rtl8139.rs"]
+pub mod rtl8139;
 
 const PIIX3: u32 = 0x7000_8086;
 const I440FX: u32 = 0x1237_8086;
