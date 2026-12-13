@@ -217,6 +217,7 @@ fn differing(surface: &Surface, area: Area, expected: impl Fn(u32, u32) -> u32) 
 /// onto the screen's top left, each read back. Returns how many pixels were wrong in each, the copy's time onto the
 /// screen (the fastest of three) and the CPU's time writing the staging memory, in nanoseconds.
 fn staged(engine: Handle, heap: &Heap, surface: &Surface, staging: *mut u8) -> (usize, usize, u32, u64) {
+    println!("radeond-check: gart: preparing staging pixels");
     let (width, height, pitch) = (640u32, 480u32, 640 * heap.format.bytes());
     assert!(pitch * height <= heap.heap.staging && pitch * height <= heap.heap.bytes, "room for 640x480");
     let start = sys::clock();
@@ -231,9 +232,11 @@ fn staged(engine: Handle, heap: &Heap, surface: &Surface, staging: *mut u8) -> (
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     let from = Target::staging(0, pitch);
     let block = Block { offset: 0, pitch, width, height };
+    println!("radeond-check: gart: requesting the copy into the heap");
     ran(engine, &[Op::Copy { from, at: (0, 0), to: block.target(), area: area(0, 0, width, height) }]);
     let expected: alloc::vec::Vec<u32> = (0..width * height).map(|i| heap.format.encode(turned(i % width, i / width))).collect();
     let in_heap = block.read(heap).iter().zip(&expected).filter(|(a, b)| *a & 0xff_ffff != **b).count();
+    println!("radeond-check: gart: heap readback differed at {in_heap} pixels; requesting the scanout copies");
     let mut fastest = u32::MAX;
     for _ in 0..3 {
         let ns = ran(engine, &[Op::Copy { from, at: (0, 0), to: Target::SCANOUT, area: area(0, 0, width, height) }]);
@@ -400,8 +403,9 @@ fn exercise(engine: Handle, heap: &Heap) {
 }
 
 /// After a restart or a crash: the new run's staging memory, from a new HELLO, at work; the pattern drawn again.
-fn again(engine: Handle, surface: &Surface, after: &str) {
+fn again(engine: Handle, surface: &Surface, after: &str, require_staging: bool) {
     let heap = hello(engine);
+    assert!(!require_staging || heap.staging.is_some(), "no staging memory after {after}");
     if let Some(staging) = heap.staging {
         let (in_heap, on_screen, ..) = staged(engine, &heap, surface, staging);
         assert_eq!((in_heap, on_screen), (0, 0), "pixels copied wrong from system memory after the {after}");
@@ -421,6 +425,7 @@ fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("radeond-check bootstrap");
     let channel = b.handle("scanout").expect("scanout channel");
     let cursor = b.handle("cursor");
+    let require_staging = b.value("expect") == Some("gart");
     let size = (b.value_u64("width").expect("%width") as u32, b.value_u64("height").expect("%height") as u32);
 
     let surface = acquire(channel);
@@ -456,6 +461,7 @@ fn main(boot: Handle) -> i32 {
     }
 
     let engine = b.handle("engine").map(|engine| (engine, hello(engine)));
+    assert!(!require_staging || engine.is_some(), "GART check: no engine channel");
     if let Some((engine, heap)) = &engine {
         let (engine, h) = (*engine, &heap.heap);
         assert_eq!(heap.format, surface.format, "the heap's pixels are the surface's");
@@ -501,10 +507,14 @@ fn main(boot: Handle) -> i32 {
         draw(&surface);
         // The numbers for a camera: white, the CPU writing 640x480 on the screen; yellow, the engine copying 640x480
         // from the heap; grey, the engine filling the screen (microseconds).
-        let mut rows = alloc::vec![(0xffffff, cpu / 1000), (0xffff00, nanoseconds[0] as u64 / 1000),
+        let rows = alloc::vec![(0xffffff, cpu / 1000), (0xffff00, nanoseconds[0] as u64 / 1000),
                                    (0x808080, nanoseconds[1] as u64 / 1000)];
-        panel(&surface, &rows);
+        // Before any staged copy: orange, KiB actually lent. A missing result panel alone does not tell us
+        // whether the driver offered no staging memory or a copy failed (results/vaio-radeon-accel-20261212/gart-1-screen).
+        let offered = [rows[0], rows[1], rows[2], (0xff8000, u64::from(h.staging) / 1024)];
+        panel(&surface, &offered);
         shown(&alloc::format!("the pattern and the numbers, {placed}"));
+        assert!(!require_staging || heap.staging.is_some(), "GART check: no staging memory in HELLO");
         draw(&surface);
         match heap.staging {
             None => println!("radeond-check: gart: no staging memory (QEMU has no GART; on the machine radeond needs \
@@ -516,6 +526,7 @@ fn main(boot: Handle) -> i32 {
                 // Then cyan, the engine copying 640x480 from system memory; magenta, the CPU writing it there; green
                 // or red, the pixels the engine got wrong from it (none or some).
                 let right = in_heap == 0 && on_screen == 0;
+                let mut rows = rows;
                 rows.extend([(0x00ffff, copy as u64 / 1000), (0xff00ff, written / 1000),
                              (if right { 0x00ff00 } else { 0xff0000 }, (in_heap + on_screen) as u64)]);
                 panel(&surface, &rows);
@@ -534,7 +545,7 @@ fn main(boot: Handle) -> i32 {
     if let Some((engine, heap)) = &engine {
         exercise(*engine, heap);
         println!("radeond-check: engine: at work after the restart");
-        again(*engine, &surface, "restart");
+        again(*engine, &surface, "restart", require_staging);
     }
     let resumed = present(channel);
     assert_eq!(resumed, frame + 1, "PRESENT after a restart");
@@ -556,7 +567,7 @@ fn main(boot: Handle) -> i32 {
     if let Some((engine, heap)) = &engine {
         exercise(*engine, heap);
         println!("radeond-check: engine: at work after the crash");
-        again(*engine, &surface, "crash");
+        again(*engine, &surface, "crash", require_staging);
     }
     let frame = present(channel);
     println!("radeond-check: after a crash, the lease ended and a new one holds the same pattern, frame {frame}");

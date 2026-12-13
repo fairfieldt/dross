@@ -142,10 +142,10 @@ def engine_picture(plain):
     return bytes(picture)
 
 
-# The check's panel of numbers (radeond-check's `panel`) on QEMU: three rows at the top right, in black, white and the
-# rows' colours (yellow, grey).
-PANEL = (WIDTH - 560, 0, WIDTH, 20 + 3 * 70)
-PANEL_COLOURS = (0x000000, 0xffffff, 0xffff00, 0x808080)
+# The check's panel of numbers (radeond-check's `panel`) on QEMU: four rows at the top right, in black, white and the
+# rows' colours (yellow, grey, orange). QEMU has no GART so the fourth row must say zero.
+PANEL = (WIDTH - 560, 0, WIDTH, 20 + 4 * 70)
+PANEL_COLOURS = (0x000000, 0xffffff, 0xffff00, 0x808080, 0xff8000)
 
 
 def panel(pixels, bits, repeated):
@@ -155,6 +155,12 @@ def panel(pixels, bits, repeated):
     seen = {pixels[(y * WIDTH + x) * 3:(y * WIDTH + x) * 3 + 3] for y in range(top, bottom) for x in range(left, right)}
     if seen - colours:
         return f'the panel has colours it doesn\'t draw: {sorted(c.hex() for c in seen - colours)[:4]}'
+    # Check the zero's 5x7 glyph, not just the orange marker or the presence of white elsewhere.
+    for y, row in enumerate(('01110', '10001', '10011', '10101', '11001', '10001', '01110')):
+        for x, bit in enumerate(row):
+            i = ((20 + 3 * 70 + y * 6 + 3) * WIDTH + left + 90 + x * 6 + 3) * 3
+            if pixels[i:i + 3] != shown_colour(0xffffff if bit == '1' else 0, bits, repeated):
+                return 'the GART offer is not zero on QEMU'
     if seen != colours:
         return f'the panel lacks {sorted(c.hex() for c in colours - seen)}'
     return None
