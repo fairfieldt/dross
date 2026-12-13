@@ -78,8 +78,9 @@ fn main(bootstrap: Handle) -> i32 {
         pixel_cost::loops("memory", memory.as_mut_ptr() as *mut u8, false, rounds, sys::clock, &mut say);
         pixel_cost::frames("memory", memory.as_mut_ptr() as *mut u8, rounds, sys::clock, &mut say);
     }
+    println!("px: agree={} copy={} convert/fill={}", agreed.is_ok(), Engine::best_copy().name(), Engine::best().name());
     for line in pixel_cost::summary(&lines) {
-        println!("{line}");
+        println!("px: {line}");
     }
     println!("pixel-cost: finished");
     if agreed.is_ok() { 0 } else { 1 }

@@ -41,11 +41,10 @@ KINDS = {
     # TCG: boots take minutes, and QEMU runs at low priority beside the host's other work.
     'five-vm': {'runner': 'rv64/run-graph.py', 'catalog': 'five', 'end': 'type', 'ready_seconds': 1800,
                 'files': ['kernel.Image', 'desktop.bundle', 'data.img', 'manifest.json'], 'nice': 10, 'log': True},
-    # The VAIO PCG-C1MSX's graph on QEMU's pc machine under KVM. No network card a driver here reaches: the end is typed.
-    'vaio-vm': {'runner': 'i586/run-vm.py', 'catalog': 'vaio', 'end': 'type', 'ready_seconds': 300,
-                'files': ['disk.img', 'init.conf', 'apps.conf', 'manifest.json'], 'log': True,
-                # The boot slots' volume (boot-image's paged files), in builds from 0bcf11fcb on.
-                'optional': ['boot.img']},
+    # The VAIO PCG-C1MSX's graph on QEMU's pc machine under KVM, with a USB network adapter for SSH (`ssh`), as the
+    # VAIO's network is one.
+    'vaio-vm': {'runner': 'i586/run-vm.py', 'catalog': 'vaio', 'end': 'ssh', 'ready_seconds': 300,
+                'files': ['disk.img', 'init.conf', 'apps.conf', 'manifest.json'], 'log': True, 'ssh': True, 'optional': ['boot.img']},
 }
 # What a finished session keeps of RUN/image (its copy of the build and the runner's files): the records.
 KEEP_SUFFIXES = {'.log', '.json', '.conf'}
@@ -167,6 +166,9 @@ def serve(run):
     ssh_port = None
     if kind.get('log'):
         command += ['--log', run/'serial.log', '--hold', '--keep-disk']
+        if kind.get('ssh'):
+            ssh_port = free_port()
+            command += ['--ssh', str(ssh_port)]
     else:
         ssh_port = free_port()
         command += ['--headless', '--ssh', str(ssh_port)]

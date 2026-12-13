@@ -68,6 +68,8 @@ pub mod reg {
     pub const CRTC_H_SYNC_STRT_WID: usize = 0x204;
     pub const CRTC_V_TOTAL_DISP: usize = 0x208;
     pub const CRTC_V_SYNC_STRT_WID: usize = 0x20c;
+    /// The line the CRTC is scanning, in bits 16-26 (CRTC_CRNT_VLINE).
+    pub const CRTC_VLINE_CRNT_VLINE: usize = 0x210;
     pub const CRTC_OFFSET: usize = 0x224;
     pub const CRTC_OFFSET_CNTL: usize = 0x228;
     pub const CRTC_PITCH: usize = 0x22c;

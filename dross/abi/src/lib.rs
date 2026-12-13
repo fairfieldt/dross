@@ -17,6 +17,7 @@ pub mod pcie_dependent;
 pub mod pmic;
 pub mod cpu_performance;
 pub mod secure_firmware;
+pub mod trace;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
@@ -228,6 +229,12 @@ pub mod sys {
     /// Cursor 0 starts at the oldest retained record. Reuse only a returned cursor from this boot.
     /// ShouldWait means no record yet. OutOfRange means the buffer is too short. Both leave the cursor unchanged.
     pub const LOG_READ_RECORD: u64 = 165;
+    /// (stage, id, arg, arg2): one record in the kernel's trace ring, stamped with the kernel's clock (trace.rs). Any
+    /// process may mark; nothing is checked but that the call fits.
+    pub const TRACE_MARK: u64 = 180;
+    /// (System READ, &mut cursor, output, capacity): whole trace records from record number *cursor on (from the
+    /// oldest kept, if that one is gone), as many as fit; *cursor moves past them. 0 bytes: nothing newer.
+    pub const TRACE_READ: u64 = 181;
     pub const SYSTEM_INFO: u64 = 91;
     /// (thread, selector, value): 0 TLS, 1 clear-tid, 3 set CPU mask (WRITE), 4 get CPU mask (READ).
     /// A mask is intersected with online CPUs and must remain nonempty. Changes migrate a running thread at its next scheduling boundary.

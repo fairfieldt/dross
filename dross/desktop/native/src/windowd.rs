@@ -7,7 +7,7 @@ use oscar_desktop::{
     pixels::{self, Device, Engine, Format},
     protocol::{Fault, Input, Key, KeyState, MAX_CLIPBOARD, MAX_PACKET, MAX_SURFACES, Message, Packet},
     seat::{KeyRepeat, NotInput, Reset, SeatPointer, SeatWriters},
-    server::{Client, Delivery, MAX_WINDOWS, Server, home_apps},
+    server::{Frame, Client, Delivery, MAX_WINDOWS, Server, home_apps},
     settings::{self, Refused, Setting},
     status::{Cutout, StatusSource},
 };
@@ -75,14 +75,28 @@ impl Surface {
     }
     /// Snapshots what the client wrote from the pixel numbered `at`, never scene data or addresses.
     fn read(&self, at: usize, pixels: &mut [u32]) {
-        for (j, pixel) in pixels.iter_mut().enumerate() {
-            let j = at + j;
-            if j as u64 * 4 >= self.size {
-                break;
-            }
-            // SAFETY: inside this server's fixed-size mapping; volatile because the client can write
-            // it at any moment.
-            *pixel = unsafe { (self.at as *const u32).add(j).read_volatile() };
+        let n = self.readable(at, pixels.len());
+        for (j, pixel) in pixels[..n].iter_mut().enumerate() {
+            // SAFETY: inside the mapping, volatile because the client may write it at any time.
+            *pixel = unsafe { (self.at as *const u32).add(at + j).read_volatile() };
+        }
+    }
+    fn readable(&self, at: usize, count: usize) -> usize {
+        count.min((self.size as usize / 4).saturating_sub(at))
+    }
+}
+impl Frame for &Surface {
+    fn read(&mut self, at: usize, pixels: &mut [u32]) {
+        Surface::read(self, at, pixels);
+    }
+    fn read16(&mut self, at: usize, pixels: &mut [u16], x: usize, y: usize) {
+        let n = self.readable(at, pixels.len());
+        if n != 0 {
+            // SAFETY: n pixels inside the fixed mapping and destination. No borrowed client slice;
+            // convert takes its own volatile snapshots (or the equivalent MMX loads).
+            unsafe {
+                pixels::convert::<pixels::Memory>(Engine::best(), (self.at as *const u32).add(at), pixels.as_mut_ptr(), n, x, y)
+            };
         }
     }
 }
@@ -266,6 +280,13 @@ fn release_held(
 fn queue(connections: &mut [Connection], out: Vec<Delivery>) {
     queue_with(connections, out, &mut sys::channel_write);
 }
+/// What a seat input caused, numbered with it (crate::trace).
+fn queue_input(connections: &mut [Connection], mut out: Vec<Delivery>, input: u32) {
+    for delivery in &mut out {
+        crate::trace::number(&mut delivery.packet, input);
+    }
+    queue(connections, out);
+}
 fn queue_with(
     connections: &mut [Connection],
     out: Vec<Delivery>,
@@ -378,6 +399,7 @@ fn flush_with(
         let handles = pending.memory.as_slice();
         match send(connection.channel, &encoded, handles) {
             Ok(()) => {
+                crate::trace::delivered(&pending.packet, connection.id);
                 let mut sent = connection.pending.pop_front().unwrap();
                 sent.memory = None;
             }
@@ -966,7 +988,7 @@ impl Display {
                     // SAFETY: the canvas is the display's size: the row is inside the validated display mapping.
                     (1, Format::Rgb565, Some(pixels)) => unsafe {
                         let row = &pixels[start..start + w];
-                        pixels::copy16::<Device>(Engine::best(), row.as_ptr(), self.at16().add(y * self.stride + x), w)
+                        pixels::copy16::<Device>(Engine::best_copy(), row.as_ptr(), self.at16().add(y * self.stride + x), w)
                     },
                     (1, _, None) => self.row(&canvas.pixels()[start..start + w], x, y),
                     _ => self.row_scaled(canvas, x, y, w),
@@ -974,6 +996,7 @@ impl Display {
             }
         }
         dross_rt::io::device_fence();
+        crate::trace::copied(damage, canvas.bounds());
         self.show();
         if self.present.is_some() {
             let damage: Vec<_> = damage
@@ -1014,7 +1037,7 @@ impl Display {
             match self.pixel {
                 Format::Rgb565 => pixels::convert::<Device>(engine, row.as_ptr(), self.at16().add(to), row.len(), x, y),
                 Format::Xrgb8888 if self.format == bootinfo::PixelFormat::Bgr => {
-                    pixels::copy32::<Device>(engine, row.as_ptr(), self.at.add(to), row.len())
+                    pixels::copy32::<Device>(Engine::best_copy(), row.as_ptr(), self.at.add(to), row.len())
                 }
                 Format::Xrgb8888 => {
                     for (i, &pixel) in row.iter().enumerate() {
@@ -1254,10 +1277,10 @@ fn run_common(
         .expect("map framebuffer"),
     };
     dross_rt::println!(
-        "windowd: display {width}x{height} stride {stride} px, offset {offset}, {} at {at:#x}, {len} bytes, {} bits, {} copies",
+        "windowd: display {width}x{height} stride {stride} px, offset {offset}, {} at {at:#x}, {len} bytes, {} bits, {} copies, {} conversion/fill",
         if scanout.is_some() { "scanout" } else { b.value("format").unwrap_or("?") },
         pixel.bytes() * 8,
-        Engine::best().name()
+        Engine::best_copy().name(), Engine::best().name()
     );
     let notify = sys::notify_create().expect("seat notification");
     let mut display = Display {
@@ -1371,6 +1394,8 @@ fn run_common(
     let mut activity_sent = 0u64;
     let mut drawing = Drawing::default();
     let mut touch_latency = oscar_desktop::latency::Samples::default();
+    // The newest seat input's number (crate::trace), which what it causes carries to the client.
+    let mut seat_number = 0u32;
     loop {
         match read(control, &mut bytes, 0) {
             Err(e) if idle(e) => {}
@@ -1390,9 +1415,10 @@ fn run_common(
                 };
                 report_activity(activity, &mut activity_sent);
                 note_touch(&mut touch_latency, &input);
+                seat_number = crate::trace::seat(&input);
                 if repeat.observe(&input, sys::clock()) {
                     seat.push(scale_input(input, scale), |input| {
-                        queue(&mut connections, server.input(input))
+                        queue_input(&mut connections, server.input(input), seat_number)
                     });
                 }
             }
@@ -1400,8 +1426,9 @@ fn run_common(
             let mut deliver = |input: Input| {
                 report_activity(activity, &mut activity_sent);
                 note_touch(&mut touch_latency, &input);
+                seat_number = crate::trace::seat(&input);
                 if repeat.observe(&input, sys::clock()) {
-                    seat.push(scale_input(input, scale), |input| queue(&mut connections, server.input(input)));
+                    seat.push(scale_input(input, scale), |input| queue_input(&mut connections, server.input(input), seat_number));
                 }
             };
             let read = read_seat(input, &mut bytes, 0, SEAT_BATCH, &mut writers, &mut |m| pointer.input(m), &mut deliver);
@@ -1424,7 +1451,7 @@ fn run_common(
             report_activity(activity, &mut activity_sent);
             seat.push(input, |input| queue(&mut connections, server.input(input)));
         }
-        seat.flush(|input| queue(&mut connections, server.input(input)));
+        seat.flush(|input| queue_input(&mut connections, server.input(input), seat_number));
         if let Some(thread) = &seat_thread {
             thread.set_shape(server.cursor_state().0);
         }
@@ -1637,6 +1664,7 @@ fn run_common(
                             let surfaces = &mut connections[i].surfaces;
                             let out = match p.message {
                                 Message::PresentShared { damage } => {
+                                    crate::trace::present(id, p.serial);
                                     // The oldest, as a newer one waits for the client to take it.
                                     let result = surfaces
                                         .iter()
@@ -1644,12 +1672,12 @@ fn run_common(
                                         .min_by_key(|s| s.generation)
                                         .ok_or(Fault::Ownership)
                                         .and_then(|surface| {
-                                            server.present_damage(
+                                            server.present_damage_from(
                                                 id,
                                                 p.window,
                                                 p.serial,
                                                 &damage,
-                                                |at, pixels| surface.read(at, pixels),
+                                                surface,
                                             )
                                         });
                                     match result {
@@ -1673,6 +1701,7 @@ fn run_common(
                                     }
                                 }
                                 Message::PresentSurface { index, damage } => {
+                                    crate::trace::present(id, p.serial);
                                     // As PresentShared, from that surface of the oldest generation; then, as the copy
                                     // is done, the surface is the client's again.
                                     let oldest = surfaces.iter().filter(|s| s.window == p.window).map(|s| s.generation).min();
@@ -1681,9 +1710,7 @@ fn run_common(
                                         .find(|s| s.window == p.window && Some(s.generation) == oldest && s.index == index)
                                         .ok_or(Fault::Ownership)
                                         .and_then(|surface| {
-                                            server.present_damage(id, p.window, p.serial, &damage, |at, pixels| {
-                                                surface.read(at, pixels)
-                                            })
+                                            server.present_damage_from(id, p.window, p.serial, &damage, surface)
                                         });
                                     match result {
                                         Ok(d) => vec![
@@ -1706,12 +1733,12 @@ fn run_common(
                                         .and_then(|surface| {
                                             // Row by row into a 16-bit window's copy, so no whole 32-bit frame
                                             // is held to convert.
-                                            server.present_configured_at(
+                                            server.present_configured_from(
                                                 id,
                                                 p.window,
                                                 p.serial,
                                                 generation,
-                                                |at, pixels| surface.read(at, pixels),
+                                                surface,
                                             )
                                         });
                                     match result {
@@ -2200,6 +2227,10 @@ mod seat_tests {
         surface.read(6, &mut pixels);
         assert_eq!(pixels, [6, 7, 99, 99], "what's past the end stays as it was");
         let mut pixels = [99; 2];
+        let mut rgb = [99u16; 4];
+        (&*surface).read16(6, &mut rgb, 1, 2);
+        assert_eq!(rgb, [pixels::rgb565(6, 1, 2), pixels::rgb565(7, 2, 2), 99, 99]);
+        (&*surface).read16(usize::MAX, &mut rgb, 1, 2);
         surface.read(8, &mut pixels);
         assert_eq!(pixels, [99, 99]);
     }

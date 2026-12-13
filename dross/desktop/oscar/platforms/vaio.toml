@@ -87,21 +87,22 @@ network-optional = true
 boot-staging = "/disk"
 
 [base]
-# Four writers on the seat: the two OHCI controllers' usbd, i8042d and acpid (the SPIC's Fn keys and jog dial). `ata`
+# Five writers on the seat: the two OHCI controllers' usbd, i8042d, acpid (the SPIC's Fn keys and jog dial) and the
+# test injector (vaio/perf). `ata`
 # is the IDE disk's whole-disk channel, `disk` the data disk and `bootslots` the boot slots, which filedisk serves from
 # the files on D:. `bootfiles` is the data disk's root for boot-update, `trialok` its word to ali-watchdog, and
 # `trialbooted` init's to it, and `trialrestart` its route to powerd for the restart after a trial that never boots OK.
 # `ethernet2` is the bridge's link (usbd's CDC-ECM). `bootview` is filedisk's read-only view of
 # the slots for boot-image, which serves the booted image's paged files on `bootimage` (the resource service) and
 # `bootimage2` (boot-update).
-channels = ["channel seat 4", "channel ethernet", "channel ethernet2", "channel ata", "channel disk", "channel bootslots",
+channels = ["channel seat 5", "channel ethernet", "channel ethernet2", "channel ata", "channel disk", "channel bootslots",
             "channel bootfiles", "channel trialok", "channel trialbooted", "channel trialrestart", "channel usb-0f-taken",
             "channel usb-14-taken", "channel bios-usb", "channel acpi-routed", "channel acpi-events",
             "channel acpi-battery", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
             "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
             "channel powermenu", "channel powerready", "channel scanout", "channel cursor",
             "channel acpi-camera", "channel camera-microcode", "channel camadmin",
-            "channel activity", "channel bootview", "channel bootimage", "channel bootimage2", "channel hci", "channel btadmin"]
+            "channel activity", "channel bootview", "channel bootimage", "channel bootimage2", "channel hci", "channel btadmin", "channel seatinjectadmin"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
     # power button (acpid's `events`), as on every platform; the kernel restarts or powers off
@@ -185,10 +186,13 @@ drivers = [
     # takes 1.3 MiB of what Memory leaves for apps (1,372 KiB mapped in QEMU, which has no M5451; the machine adds
     # its 32 KiB of rings): user/audiod/test-m5451-qemu.py.
     "service audiod @audioadmin=services @micadmin=microphone @audiocontrol=control @resource/dma-physical=resource/dma-physical",
+    # The test injector (vaio/perf): scripted keys and pointer onto the seat for a root shell's /dev/seat-inject, which
+    # reaches it through the broker's view for unixd. Root's alone; it writes nothing unless a script asks.
+    "service oscar-seat-inject @seat=seat @seatinjectadmin=services",
 ]
 rules = "camera:camera,camera/status:camera,audio:audio,microphone:microphone,microphone/state:microphone,bluetooth/control:bluetooth"
 tray-rules = "camera/status:camera,microphone/state:microphone"
-broker = "@camadmin=admin/camera @audioadmin=admin/audio @micadmin=admin/microphone @btadmin=admin/bluetooth"
+broker = "@camadmin=admin/camera @audioadmin=admin/audio @micadmin=admin/microphone @btadmin=admin/bluetooth @seatinjectadmin=admin/seat-inject @unix-storage=view/unix-storage %rules/unix-storage=seat/inject:seat-inject"
 # The panel's backlight, through acpid (EC register 0x96), and the volume, through audiod.
 settingsd = "@acpi-brightness=display-brightness @audiocontrol=volume"
 # boot-update's staging files: the data disk's root (boot-staging).
