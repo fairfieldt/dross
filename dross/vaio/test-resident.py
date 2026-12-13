@@ -79,7 +79,7 @@ IMAGES = 'ABCD'
 # The machine's USB adapter, as far as QEMU goes: an e1000 on the cable's network.
 NIC = 'service unix-nic @ethernet=ethernet @resource/dma-physical=resource/dma-physical'
 # vaio.toml's lines for D:'s two files, the boot slots and the watchdog.
-VAIO_CHANNELS = ('ata', 'bootslots', 'bootfiles', 'trialok', 'trialbooted', 'trialrestart', 'bootview', 'bootimage2')
+VAIO_CHANNELS = ('ata', 'bootslots', 'bootfiles', 'trialok', 'trialbooted', 'trialrestart', 'bootview', 'bootimage2', 'camera-microcode')
 # boot-update's route to powerd for the restart after a trial that never boots OK (vaio.toml's powerd line).
 RESTART_ROUTE = '@trialrestart=power-menu/boot-update'
 VAIO_DRIVERS = ('service atad ', 'service filedisk ', 'service ali-watchdog ')
@@ -260,8 +260,10 @@ def prepare(host, directory, base):
         *app_catalog.native_target('i586'), '-p', 'unix-nic', '--bin', 'unix-nic',
         env={**os.environ, **app_catalog.native_environment('i586')})
     nic = ROOT / 'unix/target' / app_catalog.NATIVE_TARGET['i586'] / 'release/unix-nic'
-    run(sys.executable, 'i586/check-instructions.py', nic, stdout=subprocess.DEVNULL)
-    modules['unix-nic'] = graph.module(nic)
+    # vaio-vm's switch stands in for the SPIC; the running btd is still the machine build's.
+    power_switch = graph.cargo('btd', '', 'bluetooth-switch-fake')
+    run(sys.executable, 'i586/check-instructions.py', nic, power_switch, stdout=subprocess.DEVNULL)
+    modules.update({path.name: graph.module(path) for path in (nic, power_switch)})
     image_id, files, listing = plat.read_disk_programs(fetched / 'disk-programs.tar')
     programs = {name: files[sha] for name, sha in (line.split() for line in listing.decode().splitlines())}
     toolkit = app_catalog.TOOLKIT
