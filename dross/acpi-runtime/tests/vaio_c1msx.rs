@@ -663,6 +663,31 @@ fn the_vaio_dsdt_loads_initializes_and_answers_through_the_interpreter() {
     runtime.evaluate(c"\\_PTS", &[Arg::Integer(5)]).unwrap();
     assert!(vaio.take_pci_writes().is_empty());
 
+    // PC preparation/rehearsal, using the actual Sony AML but emulated
+    // EC/SMI, GPE/PM1 and RAM. Never write SLP_EN. The BIOS wake vector and
+    // S0 event masks are the firmware owner's responsibility on both paths.
+    let facs = || unsafe { std::slice::from_raw_parts(vaio.byte(FACS), 64).to_vec() };
+    let saved_facs = facs();
+    let before = vaio.io_read(PM1_STS + 2, 2).unwrap();
+    vaio.smis.lock().unwrap().clear();
+    vaio.pci.lock().unwrap().functions.get_mut(&(0x11,0)).unwrap()[0x8a] = 0x53;
+    runtime.prepare_s3(0x70000).unwrap();
+    assert_eq!(&facs()[12..16], &0x70000u32.to_le_bytes());
+    assert_eq!(vaio.take_pci_writes().as_slice(), &[(0x11, 0, 0x8a, 1, 0x50)]);
+    let sleep = runtime.arm_s3().unwrap();
+    assert_eq!(sleep.a, 1 | (3 << 10) | (1 << 13));
+    assert_eq!(sleep.b, 0);
+    assert_eq!(vaio.io_read(PM1_CNT, 2).unwrap() as u64, sleep.a & !(1 << 13));
+    runtime.enable_rtc_wake().unwrap();
+    assert_ne!(vaio.io_read(PM1_STS+2, 2).unwrap() & (1 << 10), 0);
+    runtime.finish_s3().unwrap();
+    runtime.drain_work();
+    assert_eq!(facs(), saved_facs);
+    assert_eq!(vaio.io_read(PM1_STS+2,2).unwrap(), before);
+    assert_eq!(vaio.port(GPE0_EN) & 2, 2);
+    assert_eq!(*vaio.smis.lock().unwrap(), [0xc4], "_WAK wake reason through SMI0");
+    assert_eq!(vaio.buttons.load(Ordering::Acquire), 1, "Device Wake is not a press");
+
     // Stop: every GPE and fixed event off, nothing latched.
     vaio.set_port(GPE0_STS, 0x02);
     runtime.quiesce().unwrap();

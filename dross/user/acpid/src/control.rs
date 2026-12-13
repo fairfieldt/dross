@@ -93,6 +93,7 @@ pub struct Control<'a> {
     machine: Machine,
     environment: NativeEnvironment<'a>,
     vector: u32,
+    coordinated_pc: bool,
     pending: Option<([u8; 64], u64)>,
 }
 impl<'a> Control<'a> {
@@ -127,6 +128,7 @@ impl<'a> Control<'a> {
             channel: Some(channel),
             machine: Machine::new(),
             vector: vector as u32,
+            coordinated_pc: matches!(b.value("machine"),Some("pc"|"sony-c1msx")),
             pending: None,
             environment: NativeEnvironment {
                 host,
@@ -143,6 +145,13 @@ impl<'a> Control<'a> {
             let _ = sys::close(channel);
         }
         self.pending = None;
+        if self.coordinated_pc && !self.running() {
+            // _WAK may touch the EC. On the VAIO this is unsafe before both
+            // controllers have re-taken BIOS ownership. Only a sequenced
+            // Abort/Wake from the live coordinator establishes that boundary.
+            println!("acpid: S3 coordinator lost; firmware state retained");
+            return;
+        }
         let mut backend = FirmwareBackend {
             runtime,
             environment: &mut self.environment,
