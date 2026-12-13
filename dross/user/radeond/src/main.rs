@@ -55,6 +55,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+mod sleep;
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use bootinfo::{PixelFormat, splash::{Layout, Rotation}};
 use dross_abi::{rights, vm};
@@ -134,6 +135,7 @@ impl Chip {
 }
 
 /// What a run sets: the mode, its dividers, whether it drives the panel, and the surface's pixels.
+#[derive(Clone, Copy)]
 struct Plan {
     mode: Mode,
     dividers: Dividers,
@@ -293,7 +295,7 @@ fn registers(chip: &Chip, plan: &Plan, surface: &Surface) -> Vec<(usize, u32, u3
 
 /// Sets the plan in xf86-video-ati's order (legacy_crtc.c: RADEONRestoreCrtcRegisters, RADEONRestoreRMXRegisters,
 /// RADEONRestorePLLRegisters, then the CRTC's DPMS on): the CRTC stopped and blanked while its registers change.
-fn set(chip: &Chip, plan: &Plan, state: &[(usize, u32, u32)]) {
+fn set(chip: &Chip, plan: &Plan, state: &[(usize, u32, u32)], force_pll: bool) -> bool {
     let [rest @ .., (_, control, _), (_, ext, _)] = state else { unreachable!() };
     let off = control & !CRTC_EN;
     chip.write(CRTC_GEN_CNTL, off | CRTC_DISP_REQ_EN_B);
@@ -304,9 +306,7 @@ fn set(chip: &Chip, plan: &Plan, state: &[(usize, u32, u32)]) {
     }
     chip.modify(DISP_MERGE_CNTL, DISP_RGB_OFFSET_EN, 0);
     chip.write(CRTC_GEN_CNTL, off);
-    if chip.dividers() != plan.dividers {
-        set_pll(chip, plan);
-    }
+    let settled = if force_pll || chip.dividers() != plan.dividers { set_pll(chip, plan) } else { true };
     // Every pixel goes through the first CRTC's palette: for 32 bits an identity ramp of 10-bit levels, for 16 each
     // 5- or 6-bit level at the index it shifts to (radeond::palette).
     chip.modify(DAC_CNTL2, DAC2_PALETTE_ACC_CTL, 0);
@@ -317,11 +317,12 @@ fn set(chip: &Chip, plan: &Plan, state: &[(usize, u32, u32)]) {
     }
     chip.write(CRTC_GEN_CNTL, *control);
     chip.write(CRTC_EXT_CNTL, *ext);
+    settled
 }
 
 /// Programs PPLL_DIV_3 and selects it (legacy_crtc.c, RADEONRestorePLLRegisters): the pixel clock runs from the
 /// CPU clock while the PLL is held in reset and takes the dividers in an atomic update.
-fn set_pll(chip: &Chip, plan: &Plan) {
+fn set_pll(chip: &Chip, plan: &Plan) -> bool {
     let dividers = plan.dividers;
     let updating = PPLL_RESET | PPLL_ATOMIC_UPDATE_EN | PPLL_VGA_ATOMIC_UPDATE_EN;
     chip.modify_pll(VCLK_ECP_CNTL, VCLK_SRC_SEL, VCLK_SRC_SEL_CPUCLK);
@@ -333,7 +334,8 @@ fn set_pll(chip: &Chip, plan: &Plan) {
     let settled = || (0..100).any(|_| chip.pll(PPLL_REF_DIV) & PPLL_ATOMIC_UPDATE == 0);
     let before = settled();
     chip.modify_pll(PPLL_REF_DIV, 0, PPLL_ATOMIC_UPDATE);
-    if !(before && settled()) {
+    let updated = before && settled();
+    if !updated {
         println!("radeond: the PLL's divider update never finished");
     }
     chip.set_pll(HTOTAL_CNTL, 0);
@@ -343,6 +345,7 @@ fn set_pll(chip: &Chip, plan: &Plan) {
     let read = chip.dividers();
     println!("radeond: PLL set to {}/{}/{} ({} kHz); it reads back {}/{}/{}", dividers.reference, dividers.feedback,
              dividers.post, dividers.clock(plan.reference), read.reference, read.feedback, read.post);
+    updated && read == dividers
 }
 
 /// The hardware cursor, which the main loop moves as the window server's messages say, and shows and hides with its
@@ -705,6 +708,8 @@ fn engine_requests(channel: Handle, engine: &mut Engine, bytes: &mut Vec<u8>) ->
 
 /// The surface the window server draws into.
 struct Display {
+    plan: Plan,
+    state: Vec<(usize, u32, u32)>,
     memory: Handle,
     pixels: *mut u8,
     width: u32,
@@ -779,11 +784,11 @@ fn start(b: &Bootstrap, chip: &Chip, framebuffer: (Handle, u64), vram: u64, run:
     let pixels = sys::vm_map(memory, 0, surface.bytes, 0, vm::READ | vm::WRITE)
         .map_err(|error| format!("surface mapping: {error:?}"))? as *mut u8;
     let mode = &plan.mode;
-    let display = Display { memory, pixels, width, height, surface, format: plan.format,
+    let state = registers(chip, &plan, &surface);
+    let display = Display { plan, state, memory, pixels, width, height, surface, format: plan.format,
                             mode: [mode.clock, width << 16 | height, mode.h_total << 16 | mode.v_total] };
     display.mark_mode();
-    let state = registers(chip, &plan, &surface);
-    if state.iter().all(|&(register, value, fields)| chip.read(register) & fields == value & fields) {
+    if display.state.iter().all(|&(register, value, fields)| chip.read(register) & fields == value & fields) {
         println!("radeond: the registers already hold {width}x{height} at {:#x}; run {run} keeps the picture", surface.offset);
         if chip.dividers() != plan.dividers {
             set_pll(chip, &plan);
@@ -792,7 +797,7 @@ fn start(b: &Bootstrap, chip: &Chip, framebuffer: (Handle, u64), vram: u64, run:
     }
     // A later run's surface holds what the window server drew, which the new mode shows as it was.
     let splash = if run == 1 { first_picture(b, &display) } else { None };
-    set(chip, &plan, &state);
+    set(chip, &plan, &display.state, false);
     println!("radeond: set {width}x{height}, {} bits, pitch {}, at {:#x} of {} bytes of video memory",
              plan.format.bytes() * 8, surface.pitch, surface.offset, vram);
     Ok((display, splash))
@@ -853,6 +858,7 @@ fn main(boot: Handle) -> i32 {
     };
     // The 2D engine, if the window server is given its channel: the heap lies below the cursor's images whether or not
     // there is a cursor, so that it is the same on every run.
+    let sleep_grant = framebuffer.as_ref().ok().copied();
     let mut engine = if let (Some(channel), Some(display), Ok(grant)) = (b.handle("engine"), &display, framebuffer) {
         let console = b.value_u64("console-stride").zip(b.value_u64("console-height")).map(|(stride, h)| stride * 4 * h);
         let placed = display.surface.cursors(CURSOR_SHAPES)
@@ -908,10 +914,33 @@ fn main(boot: Handle) -> i32 {
             Session::default()
         }
     };
+    let owner = b.handle("s3-owner");
+    let mut gate = dross_rt::protocol::vaio_sleep::Gate::default();
+    let mut saved = None;
+    if let Some(owner) = owner {
+        sys::channel_bind(owner, notify, 16).expect("bind sleep coordinator");
+    }
+    let emulated = owner.is_some() && matches!(device.info.device, 0x5159 | 0x515a)
+        && device.config_read(0x2c, 2) == Ok(0x1af4);
     let mut request = [0u8; 8];
     loop {
         let deadline = splash.as_ref().map_or(dross_rt::FOREVER, |(_, log)| log.deadline());
         let bits = sys::notify_wait(notify, deadline).unwrap_or(0);
+        if let Some(owner) = owner && bits & 16 != 0 {
+            let result = gate.poll(owner, |r| {
+                let status = sleep::step(r, &device, chip, display.as_ref(), cursor.as_mut(), engine.as_mut(),
+                    sleep_grant, emulated, session.held(), &mut saved);
+                println!("radeond: sleep {:?} epoch {}: {:?}", r.op, r.epoch, status);
+                status
+            });
+            if let Err(error) = result {
+                println!("radeond: sleep coordinator: {error:?}");
+            }
+        }
+        // No stop/handoff or BAR access while parked; init freezes restarts across the transaction.
+        if gate.parked() {
+            continue;
+        }
         if bits & 2 != 0 && service.stop_requested() {
             let mut state = [session.held() as u8, 0, 0, 0, 0];
             state[1..].copy_from_slice(&session.frame().to_le_bytes());

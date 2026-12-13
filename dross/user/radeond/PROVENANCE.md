@@ -95,3 +95,26 @@ engine's first commit with radeond's rewrite turned off found 84192 pixels of th
 drawn (results/vaio-radeon-accel-20261212/qemu/engine-notouch.out), and with it, none. So radeond rewrites a byte of
 each page the engine wrote on the surface, on QEMU only, which it knows by the PCI subsystem vendor 1af4 that QEMU
 gives devices that set none.
+
+### Retained-controller S3
+
+`sleep.rs` compares the memory/aperture/panel and clock state before and after sleep, not just the CRTC mode.
+The register offsets are from Linux v6.12's `radeon_reg.h` (above) and
+[`include/video/radeon.h`](https://github.com/torvalds/linux/blob/v6.12/include/video/radeon.h)
+(`MEM_REFRESH_CNTL`, `pllMDLL_CKO`, `pllMDLL_RDCKA/B`). `MC_STATUS`'s low two bits report SDRAM
+power-up complete for the two channels. Linux's
+[`radeon_pm.c`](https://github.com/torvalds/linux/blob/v6.12/drivers/video/fbdev/aty/radeon_pm.c)
+also checks these bits for M6 SDRAM initialization; no initialization sequence is copied here.
+
+PARK requires a live window lease, a verified mode, no chip IRQs and an idle engine. The window owner
+must park first, including its seat thread. After the engine caches drain, the driver's portion of
+VRAM (heap, cursor images, scanout) is shadowed in system RAM, PCI bus mastering disabled and read
+back, and the cursor and CRTC fetches stopped. No allocation, lease or image is passed to a new owner.
+CANCEL restores the two changed CRTC registers; the chip never needs BME. WAKE requires pcid to have
+restored normal access with unchanged BARs and BME off. Only a retained, powered-up controller and panel
+are supported: a mismatch is an uncertain WAKE, **not** permission to re-POST or guess SDRAM timings.
+Before returning to the parked desktop we test an actual engine fill if present, restore and compare every
+shadow word, reapply the saved display mode and cursor, and verify dividers and changing scan lines
+on the M6. The QEMU RV100 lacks the memory power, PLL and scan-line registers and proves none of them on
+hardware. A machine that loses the memory clock, SDRAM setup or LVDS power needs a separately validated
+Sony-specific cold reinitialization/firmware path; see `vaio/HARDWARE.md`, quirk 8. Real S3 is unverified.

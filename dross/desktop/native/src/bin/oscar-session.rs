@@ -57,6 +57,10 @@ fn main(bootstrap: Handle) -> i32 {
     if let Some(activity) = b.handle("activity") {
         wb = wb.handle("activity", activity);
     }
+    // The VAIO CPU window server owns the scanout lease and both display writers.
+    if let Some(owner) = b.handle("s3-owner") {
+        wb = wb.handle("s3-owner", owner);
+    }
     // The status tray's channel, whose other end init gives each run of the tray (windowd.rs, TRAY_CLEAR).
     if let Some(tray) = b.handle("tray") {
         wb = wb.handle("tray", tray);
