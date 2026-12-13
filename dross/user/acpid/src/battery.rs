@@ -93,9 +93,73 @@ pub fn snapshot(battery: Option<(Info, Status)>, adapter: Option<bool>, started_
     s
 }
 
+/// Reuse a completed AML batch, including its timestamps, for up to five seconds (powerd asks
+/// once a second). A Notify expires it sooner. This keeps the EC quiet without relying on the
+/// firmware to notify us of every discharge step.
+#[derive(Default)]
+pub struct Samples {
+    last: Option<Snapshot>,
+    number: u32,
+}
+impl Samples {
+    pub fn cached(&self, now: u64) -> Option<Snapshot> {
+        self.last.filter(|s| s.usable(now) && now - s.started_ns < 5_000_000_000)
+    }
+    pub fn invalidate(&mut self) {
+        self.last = None;
+    }
+    pub fn finish(&mut self, run: u64, started: u64, finished: u64, pack: Option<(Info, Status)>, adapter: Option<bool>) -> Snapshot {
+        // Generation identifies a batch, not a Notify. Re-stamping the same generation violates
+        // powerd's immutable-source contract even if every measured value is unchanged.
+        self.number = self.number.checked_add(1).expect("battery sample count");
+        let s = snapshot(pack, adapter, started, finished, dross_rt::service::generation(run, self.number));
+        // A batch that exceeded powerd's sampling window is not a measurement. Reply "no batch"
+        // rather than making the client retire its source; it will retry, without refreshing old data.
+        self.last = s.usable(finished).then_some(s);
+        self.last.unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polls_notifies_and_owner_restart_feed_the_powerd_cache() {
+        use powerd::events::{Availability::Available, Cache, Input};
+
+        let mut client = Cache::new();
+        let mut producer = Samples::default();
+        let mut accept = |sample: Snapshot, now| {
+            let event = client.update(Input::Snapshot(round_trip(sample)), now).unwrap();
+            assert_eq!(event.availability, Available);
+            event.revision
+        };
+        let boot = producer.finish(1, 1, 99, None, Some(true));
+        let revision = accept(boot, 101);
+        assert_eq!(accept(producer.cached(200).unwrap(), 200), revision, "identical cached batch");
+        assert_eq!(producer.cached(5_000_000_001), None, "no Notify needed");
+        let second = producer.finish(1, 5_000_000_002, 5_000_000_099, None, Some(true));
+        assert!(accept(second, second.finished_ns) > revision);
+
+        producer.invalidate();
+        assert_eq!(producer.cached(second.finished_ns), None);
+        let off = producer.finish(1, second.finished_ns + 1, second.finished_ns + 10, None, Some(false));
+        accept(off, off.finished_ns);
+        let mut next_run = Samples::default();
+        let restart = next_run.finish(2, off.finished_ns, off.finished_ns + 1, None, Some(false));
+        assert!(restart.generation > off.generation);
+        accept(restart, restart.finished_ns);
+    }
+
+    #[test]
+    fn slow_start_does_not_publish_an_out_of_window_batch() {
+        let mut producer = Samples::default();
+        let end = 1 + powerd::battery::MAX_WINDOW_NS + 1;
+        assert_eq!(round_trip(producer.finish(1, 1, end, None, Some(true))), Snapshot::default());
+        assert!(producer.cached(end).is_none());
+        assert!(producer.finish(1, end + 1, end + 2, None, Some(true)).usable(end + 2));
+    }
 
     fn round_trip(s: Snapshot) -> Snapshot {
         let wire = powerd::smc::reply(7, s);
