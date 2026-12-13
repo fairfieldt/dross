@@ -596,12 +596,11 @@ impl<L: Link> HostBackend<L> {
 impl<L: Link> Backend for HostBackend<L> {
     fn description(&self) -> Description {
         let ready = self.ready && !self.link_failed && self.host.state() != State::Broken;
-        // A controller without LE finds BR/EDR devices; pairing them is not here yet.
+        // A pre-LE controller offers classic input only with the owner’s private store and seat.
         let le = self.le != Some(false);
         Description {
             backend: self.kind,
             readiness: if ready { Readiness::Ready } else { Readiness::Unavailable },
-            // LE pairing and connections; BR/EDR devices are found but not yet paired.
             operations: match (ready, le) {
                 (false, _) => 0,
                 (true, true) => operation::ALL,
@@ -662,7 +661,7 @@ impl<L: Link> Backend for HostBackend<L> {
         if self.power != Power::On || self.link_failed {
             return Err(Error::BadState);
         }
-        // BR/EDR pairing (legacy PIN or simple pairing for input devices) is not here yet; nor anything LE without LE.
+        // The remaining path is LE only; it never pairs a BR/EDR peer as if it were an LE one.
         if id.transport != Transport::Le || self.le == Some(false) {
             return Err(Error::Unsupported);
         }

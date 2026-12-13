@@ -67,14 +67,26 @@ controller has no LE, no secure simple pairing and no extended inquiry response.
 | Discovery is an LE scan, then Write_Inquiry_Mode(2) and an inquiry | no LE; Write_Inquiry_Mode is 1.2 | without LE: the inquiry only, with mode 1 (RSSI) from 1.2 where the features say so, none before. Standard Inquiry Results (0x02) already parse. |
 | Names come from advertising data or EIR | no EIR: every device is "Unnamed" | Remote_Name_Request (0x0419) for each classic device found without a name, bounded. Only with `DiscoveryConfig::names`, which btd sets and the phone's receive-only owner does not. |
 | Read_Local_Supported_Features never read | needed for what the controller can do; the kit logs it | read on the BR/EDR start-up path only |
-| Pairing is LE SMP (HostBackend) or SSP Just Works for one headset (classic.rs) | legacy PIN pairing only | PIN_Code_Request (0x16) and its reply (0x040D): a random 6-digit PIN the user types on a keyboard (BTCT's DisplayPasskey), "0000" for a mouse, as BlueZ's autopair does. Then Set_Connection_Encryption (0x0413). |
+| Pairing is LE SMP (HostBackend) or SSP Just Works for one headset (classic.rs) | legacy PIN pairing only | PIN_Code_Request (0x16) and its reply (0x040D): a fresh 6-digit PIN from the kernel RNG, displayed only in Settings (BTCT DisplayPasskey), typed on the keyboard. No fixed PIN is attempted. Then Set_Connection_Encryption (0x0413). |
 | L2CAP on BR/EDR only answers channels a peer opens (PSM 1, 3) | an HID host opens PSM 0x11 (control) and 0x13 (interrupt) itself, and accepts them when a paired device comes back | a HID host link: client and server channels, HIDP SET_PROTOCOL (boot), DATA input reports into the seat as usbd's HID reports go |
 | HID is HID-over-GATT (`hid.rs`) | HID over L2CAP | boot-protocol reports: keyboard report ID 1, mouse 2 |
-| Paired devices come back by an LE accept-list connect | a classic HID device pages the host | page scan on while a paired HID device exists, its link key from the store (`links.rs`) |
+| Paired devices come back by an LE accept-list connect | a classic HID device pages the host | page scan on while a paired HID device exists, its link key from the private input store (`hid_links.rs`) |
 
-The first five rows are on this branch (start-up, event masks, discovery, names, features). The
-last four, pairing and HID, are the next step: until then BTCT offers only Power and Discover for
-this controller, and refuses Pair and Connect as Unsupported.
+The VAIO graphs give btd a seat writer and its own `bluetooth:files` view. Only when both
+capabilities are supplied, the store is readable, and the pre-LE controller reports encryption
+and no SSP does BTCT offer legacy input pairing. No discoverable mode: page scan alone is enabled
+when a bond is available. Pair accepts only a discovered keyboard or keyboard+pointer combo; a
+mouse-only peripheral has nowhere to type this PIN. Report-protocol-only devices are unsupported.
+Failed authentication, refused boot protocol, timeout, and failure to save a new bond authorize
+no seat input. The original discovery kit has neither capability and still refuses Pair/Connect.
+
+The controller performs link authentication and encryption. On an established ACL link both must
+succeed, the PSM 0x11 and 0x13 L2CAP configurations must complete in both directions, and
+SET_PROTOCOL(boot) must succeed. Only then is the legacy combination key and selected device role
+committed to fsd's private `bluetooth/hid-links` file (staged, mode 0600, synced, renamed). A
+known device that pages back must authenticate again with that key; an unknown device is refused.
+Disconnect holds a device off for this run; Forget removes its saved key before reporting success.
+Powered-off and disconnected owners release the seat, and a new owner run starts with a writer reset.
 
 ## Memory
 
@@ -137,11 +149,26 @@ controller's USB and HCI revision values in the QEMU test are not measurements o
 3. Click **Search for Devices**. This is an *active* classic inquiry. With no discoverable peer,
    an empty result is valid; to check reception, use a consenting discoverable BR/EDR device.
    Names can appear in Settings; do not record or publish nearby device identities. There is
-   no LE scan, and no Pair or Connect action for the results.
+   no LE scan. Only an eligible classic keyboard/combo can offer Pair.
 4. Click **Turn Off**; wait for **Off** and the results to clear. Repeat from step 2 without
    relaunching Settings. If a step fails, record the step and `btd` / `usbd-0f` power, HCI or
    departure diagnostics, not names or addresses. Leave the module off.
 
-This is power and discovery, not a paired-input test. Legacy PIN pairing, bonding, the HIDP
-channels and delivery to the seat have **not** been verified on this machine. Keep those actions
-unavailable until an encrypted keyboard/mouse session and a bonded reconnect are implemented and tested.
+**Paired-input check (pending on real hardware):** only after the user identifies a specific
+owned, boot-protocol-capable BR/EDR keyboard or keyboard+pointer combo and puts it in pairing
+mode. Do not photograph the PIN page or save a screen/packet trace during pairing. Choose **Pair**
+beside that device alone. Type the six digits shown in Settings on the selected keyboard, then
+Return. Verify the paired row, a short harmless input in a blank text field (and pointer motion
+for a combo), Turn Off with a key held, and no repeating input after power-off. Turn On and wake
+the keyboard; it should return without another PIN. Disconnect, Connect, then Forget and confirm
+that it cannot send input or reappear as paired after turning off/on. End with the radio off.
+
+`vaio/bluetooth-pair-qemu.conf` tests this through real btd, fsd and usbd using a simulated
+CSR, controlled peers and a RAM disk. The simulated peer refuses the first PIN and accepts
+a six-digit PIN on the next attempt, not a human typing the PIN. The checker validates the
+manager-only display state, never the PIN value in a log. It checks unsolicited pages are refused,
+no input or bond from failed authentication, pairing with encrypted HID, seat release on power-off,
+btd restart and bonded peer reconnect, and release and revocation after Forget. See the build/run
+commands in the configuration and `results/vaio-c1msx-classic-hid/final-run.log`. This test
+used 224 MiB for its extra 64 MiB RAM disk, not as a desktop memory requirement. `bt-1`
+physically verified power/discovery only; the synthetic proof is not a claim about physical HID.
