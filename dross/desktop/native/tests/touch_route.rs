@@ -10,6 +10,12 @@ pub struct Handle(pub u32);
 #[path = "../src/window.rs"]
 mod receiver;
 
+/// window.rs's trace marks (src/trace.rs) are system calls, which the model has none of.
+mod trace {
+    pub fn app_input(_: u32, _: u32) {}
+    pub fn app_present(_: u32, _: u32, _: &[oscar_desktop::canvas::Rect]) {}
+}
+
 use oscar_desktop::{
     protocol::{Input, Message, Packet, TouchPhase, TouchPoint},
     server::{BORDER, Server, TITLE_H},

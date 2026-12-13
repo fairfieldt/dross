@@ -488,7 +488,7 @@ impl Service {
         }).and_then(|channel| {
             match &self.unix {
                 Some(unix) => unix.spawn(image, channel),
-                None => sys::spawn(image, &self.name, Some(channel), self.cpu),
+                None => crate::spawn_native(image, &self.name, channel, self.cpu),
             }.inspect_err(|_| { let _ = sys::close(channel); })
         });
         let build = shipped.map(|(_, build)| build);

@@ -406,6 +406,10 @@ impl Cursor {
             let start = sys::clock();
             self.apply();
             let took = sys::clock() - start;
+            if self.shown {
+                // Where the pointer reaches the display (vaio/perf).
+                sys::trace_mark(dross_abi::trace::CURSOR, (x as u32) << 16 | (y as u32 & 0xffff), shape, read as u32);
+            }
             self.set += 1;
             self.set_ns += took;
             self.set_most_ns = self.set_most_ns.max(took);
@@ -707,8 +711,13 @@ struct Display {
     height: u32,
     surface: Surface,
     format: Format,
+    /// The mode's trace mark (dross_abi::trace::MODE): pixel clock in kHz, width << 16 | height, totals.
+    mode: [u32; 3],
 }
 impl Display {
+    fn mark_mode(&self) {
+        sys::trace_mark(dross_abi::trace::MODE, self.mode[0], self.mode[1], self.mode[2]);
+    }
     /// Writes the pixel numbered `i` (pitch included), `color` as XRGB8888, in the surface's format.
     /// # Safety
     /// `i` is inside the surface, and no client holds it.
@@ -769,7 +778,10 @@ fn start(b: &Bootstrap, chip: &Chip, framebuffer: (Handle, u64), vram: u64, run:
         .map_err(|error| format!("surface memory: {error:?}"))?;
     let pixels = sys::vm_map(memory, 0, surface.bytes, 0, vm::READ | vm::WRITE)
         .map_err(|error| format!("surface mapping: {error:?}"))? as *mut u8;
-    let display = Display { memory, pixels, width, height, surface, format: plan.format };
+    let mode = &plan.mode;
+    let display = Display { memory, pixels, width, height, surface, format: plan.format,
+                            mode: [mode.clock, width << 16 | height, mode.h_total << 16 | mode.v_total] };
+    display.mark_mode();
     let state = registers(chip, &plan, &surface);
     if state.iter().all(|&(register, value, fields)| chip.read(register) & fields == value & fields) {
         println!("radeond: the registers already hold {width}x{height} at {:#x}; run {run} keeps the picture", surface.offset);
@@ -942,6 +954,15 @@ fn main(boot: Handle) -> i32 {
                 // The window server draws into the scanned-out memory itself: nothing to copy or flip.
                 (Step::Present, _) => match session.presented(true) {
                     Ok(frame) => {
+                        // Where the scan is as the window server's frame is done (vaio/perf): the glass shows it as
+                        // the scan next passes its rows. The mode again now and then, for a ring that has wrapped.
+                        if let Some(display) = &display {
+                            let line = chip.read(CRTC_VLINE_CRNT_VLINE) >> 16 & 0x7ff;
+                            sys::trace_mark(dross_abi::trace::SCANOUT, frame, line, display.mode[2] & 0xffff);
+                            if frame % 1024 == 0 {
+                                display.mark_mode();
+                            }
+                        }
                         if let Some((_, cursor)) = &mut cursor {
                             cursor.show();
                         }

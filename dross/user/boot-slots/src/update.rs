@@ -40,6 +40,34 @@ pub trait Start {
     /// Tells apple-watchdog the trial is confirmed, so it stops stage 1's recovery timer.
     fn confirmed(&mut self);
     fn log(&mut self, line: &str);
+    /// Where on the volume the image boot-image serves pages from starts, in bytes (dross_rt::protocol::boot_image
+    /// INFO), if it serves one: that file's clusters must stay as they are until the next start.
+    fn serving(&mut self) -> Option<u64> {
+        None
+    }
+}
+
+/// Why an install is refused while boot-image serves pages from previous.bin (`running_image_kept`).
+pub const SECOND_INSTALL: &str = "not installed: this start already installed an image, and another install would \
+remove the running one from the slots. Run the installed trial first: cargo xtask run vaio";
+
+/// An install removes previous.bin: refused when that is the file boot-image reads the running image's pages from,
+/// which it is once this start has installed an image (its boot.bin became previous.bin).
+pub fn running_image_kept<IO: ReadWriteSeek>(fs: &FileSystem<IO>, start: &mut dyn Start) -> Outcome<()> {
+    match start.serving() {
+        Some(at) if at != 0 && crate::place(fs, crate::PREVIOUS) == Some(at) => Err(String::from(SECOND_INSTALL)),
+        _ => Ok(()),
+    }
+}
+
+/// RESULT's line for a trial start init never reported booted OK: the program may then restart the machine, so that
+/// stage 1, finding the trial tried, loads the previous image (the watchdog does it otherwise).
+pub const NOT_CONFIRMED: &str =
+    "trial not confirmed: init never reported booted OK; the next start goes back to the previous image\n";
+
+/// Whether settle's line says this start was a trial that never booted OK.
+pub fn not_confirmed(settled: Option<&str>) -> bool {
+    settled == Some(NOT_CONFIRMED)
 }
 
 /// Confirms or puts back a trial, by what stage 1 loaded. Returns the line for RESULT, if anything happened.
@@ -52,9 +80,7 @@ pub fn settle<IO: ReadWriteSeek>(fs: &FileSystem<IO>, start: &mut dyn Start) -> 
             start.log("boot-update: a trial start; confirming when init reports booted OK");
             if !start.booted() {
                 start.log("boot-update: no booted OK from init; leaving the trial for the watchdog");
-                return Ok(Some(String::from(
-                    "trial not confirmed: init never reported booted OK; the next start goes back to the previous image\n",
-                )));
+                return Ok(Some(String::from(NOT_CONFIRMED)));
             }
             let after = confirm(fs)?;
             start.confirmed();
@@ -199,7 +225,7 @@ fn settled_then_pending<IO: ReadWriteSeek>(
     let trial = words.next() == Some("trial");
     // Take the request first, so a failure isn't retried at every start.
     staging.remove(PENDING);
-    let outcome = install_from(fs, staging, STAGED, sha256, trial);
+    let outcome = running_image_kept(fs, start).and_then(|()| install_from(fs, staging, STAGED, sha256, trial));
     let text = match &outcome {
         Ok(status) => format!("installed {}: {status:?}\n", pending.trim()),
         Err(error) => format!("failed {}: {error}\n", pending.trim()),

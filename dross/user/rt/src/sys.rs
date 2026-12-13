@@ -133,6 +133,19 @@ pub fn clock() -> u64 {
     syscall(n::CLOCK, [0; 6]).unwrap_or(0)
 }
 
+/// One record in the kernel's trace ring (dross_abi::trace), stamped with the kernel's clock. Never fails the caller:
+/// a kernel without the ring ignores it.
+#[inline]
+pub fn trace_mark(stage: u32, id: u32, arg: u32, arg2: u32) {
+    let _ = syscall(n::TRACE_MARK, [stage as u64, id as u64, arg as u64, arg2 as u64, 0, 0]);
+}
+
+/// Whole trace records (dross_abi::trace::RECORD_BYTES each) from record number `*cursor` on, into `buffer`;
+/// `*cursor` moves past them. Empty: nothing newer. Needs the System handle.
+pub fn trace_read<'a>(system: Handle, cursor: &mut u64, buffer: &'a mut [u8]) -> Result<&'a [u8]> {
+    read_log(n::TRACE_READ, system, cursor, buffer)
+}
+
 pub fn cpu_count() -> u32 {
     syscall(n::CPU_COUNT, [0; 6]).unwrap_or(1) as u32
 }
@@ -406,6 +419,20 @@ pub fn spawn_in(account: Handle, image: Handle, name: &str, bootstrap: Option<Ha
 /// the first thread is published. Bootstrap moves only if launch succeeds.
 pub fn spawn_native_supervised(image: Handle, name: &str, bootstrap: Option<Handle>, cpu: u64,
                                account: Option<Handle>, endpoint: Handle) -> Result<Handle> {
+    native_spawn(n::SPAWN_NATIVE_SUPERVISED, image, name, bootstrap, cpu, account, Some(endpoint), None)
+}
+
+/// Native ELF launch lending `toolkit`, the shared toolkit the program may be linked against (its `Dross`
+/// TOOLKIT_NOTE): the kernel maps it beside the program, or refuses with NotFound when the program names another.
+/// A program that names none ignores it. As `spawn`/`spawn_in` otherwise; bootstrap moves only if launch succeeds.
+pub fn spawn_with_toolkit(image: Handle, name: &str, bootstrap: Option<Handle>, cpu: u64, account: Option<Handle>,
+                          toolkit: Option<Handle>) -> Result<Handle> {
+    native_spawn(n::SPAWN_NATIVE, image, name, bootstrap, cpu, account, None, toolkit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn native_spawn(number: u64, image: Handle, name: &str, bootstrap: Option<Handle>, cpu: u64, account: Option<Handle>,
+                supervisor: Option<Handle>, toolkit: Option<Handle>) -> Result<Handle> {
     let request = dross_abi::task::NativeSpawn {
         version: dross_abi::task::NativeSpawn::VERSION,
         bytes: dross_abi::task::NativeSpawn::BYTES,
@@ -415,11 +442,10 @@ pub fn spawn_native_supervised(image: Handle, name: &str, bootstrap: Option<Hand
         bootstrap: bootstrap.map_or(0, |h| h.0 as u64),
         cpu,
         account: account.map_or(0, |h| h.0 as u64),
-        supervisor: endpoint.0 as u64,
-        reserved: 0,
+        supervisor: supervisor.map_or(0, |h| h.0 as u64),
+        toolkit: toolkit.map_or(0, |h| h.0 as u64),
     };
-    syscall(n::SPAWN_NATIVE_SUPERVISED,
-            [&request as *const _ as u64, dross_abi::task::NativeSpawn::BYTES, 0, 0, 0, 0])
+    syscall(number, [&request as *const _ as u64, dross_abi::task::NativeSpawn::BYTES, 0, 0, 0, 0])
         .map(|h| Handle(h as u32))
 }
 
@@ -780,6 +806,12 @@ pub fn unix_image_len(system: Handle, path: &str) -> Result<(Handle, Option<u64>
 /// Memory with no frames yet: a fault on it asks on `pager` (`u64 id, u64 cluster`), for `mem_supply` to answer.
 pub fn mem_create_paged(size: u64, pager: Handle, id: u64) -> Result<Handle> {
     syscall(n::MEM_CREATE_PAGED, [size, pager.0 as u64, id, 0, 0, 0]).map(|h| Handle(h as u32))
+}
+
+/// As `mem_create_paged`, with MEM_CREATE_PAGED's `flags` (dross_abi::PAGED_PAGE_REQUESTS: a fault asks with
+/// `u64 id, u64 cluster, u64 offset`, the faulting page's, and may be answered with part of the cluster).
+pub fn mem_create_paged_flags(size: u64, pager: Handle, id: u64, flags: u64) -> Result<Handle> {
+    syscall(n::MEM_CREATE_PAGED, [size, pager.0 as u64, id, flags, 0, 0]).map(|h| Handle(h as u32))
 }
 
 /// Gives paged memory its pages at `offset`, from `source`.

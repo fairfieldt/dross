@@ -173,11 +173,23 @@ native reservations.
 `SPAWN_NATIVE_SUPERVISED` (121) takes a pointer to `task::NativeSpawn` and its
 80-byte size. Version 1 has ten `u64` fields: version, size, image handle, name
 pointer, name length, optional bootstrap handle, CPU (`MAX` chooses), optional
-account handle, supervisor endpoint and zero reserved word. Extra syscall
-arguments, unknown versions/sizes, reserved bits, oversized handles and invalid
-CPU/name arguments fail before ownership changes.
-The moved bootstrap handle must differ from every borrowed image/account/endpoint
+account handle, supervisor endpoint and optional toolkit handle. Extra syscall
+arguments, unknown versions/sizes, oversized handles and invalid CPU/name
+arguments fail before ownership changes.
+The moved bootstrap handle must differ from every borrowed image/account/endpoint/toolkit
 handle; role aliasing is rejected rather than consuming a borrowed input.
+`SPAWN_NATIVE` (171) takes the same request and launches the same way, but a zero
+supervisor is allowed: the child is unsupervised, as with `SPAWN`.
+
+The toolkit (`READ`) is the shared toolkit a native program may be linked against
+(`desktop/tools/toolkit.py`): a program whose `Dross` notes include `TOOLKIT_NOTE`
+names the toolkit's 16-byte identity, and the kernel maps the toolkit's segments,
+which lie in `[TOOLKIT_BASE, TOOLKIT_END)`, into the new process beside the
+program's own, after checking that the toolkit's `TOOLKIT_ID_NOTE` names the same
+identity. A program that names a toolkit fails with `NotFound` when none is given
+or the one given is another; one that names none ignores a toolkit given. The
+toolkit's read-only segments are shared as a program's are (from a boot module's
+own pages); its writable segment is each process's own copy.
 
 The image requires `READ`, the optional account requires `WRITE`, and the
 endpoint requires `READ|WRITE`. Image/account/endpoint handles remain with the

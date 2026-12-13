@@ -22,6 +22,7 @@ fn main(bootstrap: Handle) -> i32 {
             }
         }
         if let Some(accelerated) = engine.as_mut() {
+            oscar_desktop_native::trace::compose();
             if accelerated.render(server, display).is_some() {
                 return Ok(());
             }
@@ -30,7 +31,9 @@ fn main(bootstrap: Handle) -> i32 {
             server.damage_everything();
         }
         let start = sys::clock();
+        oscar_desktop_native::trace::compose();
         let (canvas, damage) = server.render_damage();
+        oscar_desktop_native::trace::composed(&damage);
         display.present_damage(canvas, &damage);
         cpu.cpu_frame(sys::clock().saturating_sub(start), &damage);
         Ok(())

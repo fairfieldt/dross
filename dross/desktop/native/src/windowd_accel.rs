@@ -114,8 +114,15 @@ impl Accelerated {
         self.driver.failed = false;
         let mut device = Hardware { driver: &mut self.driver, display };
         let (result, damage) = server.render_damage_accelerated(&mut self.accel, &mut device);
-        display.show();
         let ok = result.is_ok() && !self.driver.failed;
+        if ok {
+            // The engine batch has completed and all CPU rectangles have been fenced. Timestamp that here,
+            // before PRESENT samples the scan line: a post-PRESENT marker would refer to the next scan.
+            let (width, height) = server.dimensions();
+            crate::trace::composed(&damage);
+            crate::trace::copied(&damage, Rect::new(0, 0, width, height));
+            display.show();
+        }
         let counts = result.unwrap_or_else(|counts| counts);
         self.times.frame(sys::clock().saturating_sub(start), self.driver.engine_ns, counts, self.accel.used_bytes());
         ok.then_some(damage)
@@ -172,7 +179,7 @@ impl accel::Engine for Hardware<'_> {
     }
     fn upload(&mut self, to: Surface, source: &Canvas, rect: Rect) {
         let rect = rect.intersect(source.bounds()).intersect(Rect::new(0, 0, to.width, to.height));
-        let (width, (x, w), engine) = (source.width() as usize, (rect.x as usize, rect.w as usize), Engine::best());
+        let (width, (x, w), engine) = (source.width() as usize, (rect.x as usize, rect.w as usize), Engine::best_copy());
         for y in rect.y as usize..rect.y as usize + rect.h as usize {
             let (start, line) = (y * width + x, (to.offset + y as u32 * to.pitch) as usize);
             // SAFETY: Accel placed the surface inside the heap (Accel::alloc), whose mapping holds `heap.bytes`, and the

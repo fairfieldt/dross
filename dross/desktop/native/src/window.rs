@@ -315,6 +315,7 @@ impl Window {
         }
         let serial = self.serial.checked_add(1).ok_or(Error::NoResources)?;
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        crate::trace::app_present(serial, self.id, &damage);
         let message = match self.configured {
             Some(generation) => Message::PresentConfigured { generation },
             None => Message::PresentShared { damage },
@@ -550,6 +551,7 @@ impl Window {
         }
         let serial = self.serial.checked_add(1).ok_or(Error::NoResources)?;
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        crate::trace::app_present(serial, self.id, damage);
         let packet = Packet::new(serial, self.id, Message::PresentSurface { index, damage: damage.to_vec() })
             .encode()
             .map_err(|_| Error::InvalidArgs)?;
@@ -671,8 +673,14 @@ impl Window {
                 Some(Event::InputContext { session, state })
             }
             Message::TextReply(reply) => Some(Event::TextReply(reply)),
-            Message::Input(input) => Some(Event::Input(input)),
-            Message::Text(text) => Some(Event::Text(text)),
+            Message::Input(input) => {
+                crate::trace::app_input(p.serial, p.window);
+                Some(Event::Input(input))
+            }
+            Message::Text(text) => {
+                crate::trace::app_input(p.serial, p.window);
+                Some(Event::Text(text))
+            }
             Message::Preedit(preedit) => Some(Event::Preedit(preedit)),
             Message::Focus(f) => Some(Event::Focus(f)),
             Message::CloseRequested | Message::Closed => Some(Event::Close),

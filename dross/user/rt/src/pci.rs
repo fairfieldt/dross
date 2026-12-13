@@ -214,7 +214,10 @@ impl Pci {
 
     /// Takes ownership of the outgoing attachments, including when the write fails.
     fn call(&self, r: Request, send: &[Handle]) -> sys::Result<(Vec<u8>, Vec<Handle>)> {
-        let mut buf = alloc::vec![0u8; 64 * 1024];
+        // Room for the reply: 4 KiB, and MSG_BYTES only for a longer one (sys::channel_read_sized). A 64 KiB buffer for
+        // every call, freed between calls whose small allocations then took part of its place, gave usbd a new heap
+        // arena for each of its first few calls: 400 KiB of its 700 on vaio-vm.
+        let mut buf = Vec::new();
         let mut hs = [Handle(0); 4];
         let (n, nh) = self.ch.with(|slot| {
             let ch = (*slot).ok_or(Error::PeerClosed).and_then(|ch| {
@@ -224,7 +227,7 @@ impl Pci {
                 for &handle in send { let _ = sys::close(handle); }
             })?;
             let deadline = self.timeout_ms.map_or(crate::FOREVER, sys::after_ms);
-            let result = sys::channel_read(ch, &mut buf, &mut hs, deadline);
+            let result = sys::channel_read_sized(ch, &mut buf, &mut hs, deadline);
             if result == Err(Error::TimedOut) {
                 *slot = None;
                 let _ = sys::close(ch);

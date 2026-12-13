@@ -17,9 +17,15 @@ pub mod pcie_dependent;
 pub mod pmic;
 pub mod cpu_performance;
 pub mod secure_firmware;
+pub mod trace;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
+/// MEM_CREATE_PAGED's flag: a fault's request also names the page that faulted (`u64 id, u64 cluster, u64 offset`,
+/// the page's offset from the memory's start), and the pager may answer with any whole pages of the cluster that
+/// include it. Where the answer leaves the faulting page out, the fault asks again. Without it, a request is
+/// `u64 id, u64 cluster` and the answer is the whole cluster.
+pub const PAGED_PAGE_REQUESTS: u64 = 1;
 
 pub mod adsp_playback;
 
@@ -223,6 +229,12 @@ pub mod sys {
     /// Cursor 0 starts at the oldest retained record. Reuse only a returned cursor from this boot.
     /// ShouldWait means no record yet. OutOfRange means the buffer is too short. Both leave the cursor unchanged.
     pub const LOG_READ_RECORD: u64 = 165;
+    /// (stage, id, arg, arg2): one record in the kernel's trace ring, stamped with the kernel's clock (trace.rs). Any
+    /// process may mark; nothing is checked but that the call fits.
+    pub const TRACE_MARK: u64 = 180;
+    /// (System READ, &mut cursor, output, capacity): whole trace records from record number *cursor on (from the
+    /// oldest kept, if that one is gone), as many as fit; *cursor moves past them. 0 bytes: nothing newer.
+    pub const TRACE_READ: u64 = 181;
     pub const SYSTEM_INFO: u64 = 91;
     /// (thread, selector, value): 0 TLS, 1 clear-tid, 3 set CPU mask (WRITE), 4 get CPU mask (READ).
     /// A mask is intersected with online CPUs and must remain nonempty. Changes migrate a running thread at its next scheduling boundary.
@@ -355,10 +367,12 @@ pub mod sys {
     /// (system resource, path, path length): a handle to the memory of the file at the path in the Unix tree, as a
     /// Linux program sees it, so that init can start a program from a root on disk (`unix` kernels).
     pub const UNIX_IMAGE: u64 = 54;
-    /// (size, channel, id): memory with no frames yet. A fault on it writes `u64 id, u64 cluster` to the channel, for
-    /// the holder of the other end to answer with MEM_SUPPLY, and waits (`unix` kernels).
+    /// (size, channel, id, flags): memory with no frames yet. A fault on it writes `u64 id, u64 cluster` to the
+    /// channel (and the page's offset with PAGED_PAGE_REQUESTS), for the holder of the other end to answer with
+    /// MEM_SUPPLY, and waits (`unix` kernels).
     pub const MEM_CREATE_PAGED: u64 = 55;
-    /// (memory, offset, source, length): gives paged memory those pages, whole clusters, waking whoever waits. Pages it
+    /// (memory, offset, source, length): gives paged memory those pages, whole clusters (or, for memory made with
+    /// PAGED_PAGE_REQUESTS, whole pages within one cluster), waking whoever waits. Pages it
     /// already has keep their contents. With no source: that cluster can't be had, and those waiting fail.
     pub const MEM_SUPPLY: u64 = 56;
     /// (address of an aligned u32, expected value, deadline): sleeps while the word holds the value, until
@@ -391,9 +405,13 @@ pub mod sys {
     /// (&mut [low, high]): exact current native main/THREAD_START stack bounds, high exclusive.
     /// Caller-supplied stacks without registered bounds return NotSupported.
     pub const THREAD_STACK_BOUNDS: u64 = 120;
-    /// (&task::NativeSpawn,80): native ELF launch with supervisor installed before its first thread runs.
-    /// Bootstrap moves only on success; image/account/endpoint are borrowed.
+    /// (&task::NativeSpawn,80): native ELF launch with supervisor (if any) installed before its first thread runs
+    /// and the shared toolkit (if any) mapped. Bootstrap moves only on success; image/account/endpoint/toolkit are
+    /// borrowed.
     pub const SPAWN_NATIVE_SUPERVISED: u64 = 121;
+    /// (&task::NativeSpawn,80): the same native ELF launch, where the supervisor may be none (zero: unsupervised, as
+    /// SPAWN); the launch that lends a program the shared toolkit it needs (NativeSpawn::toolkit).
+    pub const SPAWN_NATIVE: u64 = 171;
     /// (IRQ resource, source, notification, bits, CPU): bind a platform wired interrupt.
     /// Controllers without per-CPU routing accept CPU 0 for the controller's default routing.
     pub const IRQ_BIND: u64 = 102;

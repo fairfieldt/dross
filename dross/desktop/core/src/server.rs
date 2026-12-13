@@ -113,28 +113,43 @@ struct Window {
     /// The system's (server_power): above everything, and everything else takes no input while it's open.
     system: bool,
 }
+/// A client's frame, as the window server reads it: a run of pixels at a time, numbered across its rows. Any
+/// `FnMut(at, pixels)` that copies the run is one (`Reads`); a client's surface in memory the server maps can convert
+/// where it lies for a 16-bit window (`read16`).
+pub trait Frame {
+    /// Copies into `pixels` what the client's surface holds from the pixel numbered `at`.
+    fn read(&mut self, at: usize, pixels: &mut [u32]);
+    /// The same run as RGB565, dithered from (x, y).
+    fn read16(&mut self, at: usize, pixels: &mut [u16], x: usize, y: usize);
+}
+/// Callback-backed frames preserve the existing one-read-per-row contract. Reuse the
+/// temporary row across all damage; a directly mapped surface needs no such row.
+struct Reads<F>(F, Vec<u32>);
+impl<F: FnMut(usize, &mut [u32])> Frame for Reads<F> {
+    fn read(&mut self, at: usize, pixels: &mut [u32]) {
+        (self.0)(at, pixels)
+    }
+    fn read16(&mut self, at: usize, pixels: &mut [u16], x: usize, y: usize) {
+        self.1.resize(pixels.len(), 0);
+        (self.0)(at, &mut self.1);
+        // SAFETY: both rows hold exactly `pixels.len()` pixels.
+        unsafe { pixels::convert::<pixels::Memory>(Engine::best(), self.1.as_ptr(), pixels.as_mut_ptr(), pixels.len(), x, y) };
+    }
+}
+
 impl Window {
     /// Takes these rectangles of a client's frame into this window's pixels. They're inside the window, with something
-    /// in each. `read(at, pixels)` copies what the client's surface holds from the pixel numbered `at`.
-    fn read_frame(&mut self, rects: impl Iterator<Item = Rect>, read: &mut impl FnMut(usize, &mut [u32])) {
+    /// in each.
+    fn read_frame(&mut self, rects: impl Iterator<Item = Rect>, frame: &mut impl Frame) {
         let width = self.front.width() as usize;
         let rects: Vec<Rect> = rects.collect();
-        // A 16-bit window (`Server::set_format`) takes each row through one row of 32-bit pixels, dithered as the
-        // window's own places say, so it moves with its pattern.
+        // A 16-bit window (`Server::set_format`) dithers each row as the window's own places say, so it moves with its
+        // pattern.
         if let Some(front) = self.front.pixels16_mut_in(&rects) {
-            let engine = Engine::best();
-            let mut row = Vec::new();
             for rect in rects {
-                row.resize(rect.w as usize, 0);
                 for y in rect.y as usize..rect.y as usize + rect.h as usize {
                     let at = y * width + rect.x as usize;
-                    read(at, &mut row);
-                    let out = &mut front[at..at + row.len()];
-                    // SAFETY: both rows are `rect.w` pixels.
-                    unsafe {
-                        pixels::convert::<pixels::Memory>(engine, row.as_ptr(), out.as_mut_ptr(), row.len(),
-                                                          rect.x as usize, y);
-                    }
+                    frame.read16(at, &mut front[at..at + rect.w as usize], rect.x as usize, y);
                 }
             }
             return;
@@ -150,7 +165,7 @@ impl Window {
             for run in 0..runs {
                 let at = (rect.y as usize + run) * width + rect.x as usize;
                 let pixels = &mut front[at..at + length];
-                read(at, pixels);
+                frame.read(at, pixels);
             }
         }
     }
@@ -1408,10 +1423,21 @@ impl Server {
         window: u32,
         serial: u32,
         damage: &[Rect],
-        mut read: impl FnMut(usize, &mut [u32]),
+        read: impl FnMut(usize, &mut [u32]),
+    ) -> Result<Delivery, Fault> {
+        self.present_damage_from(client, window, serial, damage, Reads(read, Vec::new()))
+    }
+    /// `present_damage` from a `Frame`.
+    pub fn present_damage_from(
+        &mut self,
+        client: Client,
+        window: u32,
+        serial: u32,
+        damage: &[Rect],
+        mut frame: impl Frame,
     ) -> Result<Delivery, Fault> {
         if self.text_seat.client == Some(client) {
-            return self.panel_present(window, serial, read);
+            return self.panel_present(window, serial, |at, pixels| frame.read(at, pixels));
         }
         let w = self
             .windows
@@ -1439,7 +1465,7 @@ impl Server {
             .iter()
             .map(|rect| rect.intersect(bounds))
             .filter(|rect| rect.w != 0 && rect.h != 0);
-        w.read_frame(clipped.clone(), &mut read);
+        w.read_frame(clipped.clone(), &mut frame);
         let delivery = Self::delivery(w, serial, Message::FrameDone);
         let content = w.content();
         for rect in clipped {
@@ -1489,7 +1515,18 @@ impl Server {
         window: u32,
         serial: u32,
         generation: u32,
-        mut read: impl FnMut(usize, &mut [u32]),
+        read: impl FnMut(usize, &mut [u32]),
+    ) -> Result<Vec<Delivery>, Fault> {
+        self.present_configured_from(client, window, serial, generation, Reads(read, Vec::new()))
+    }
+    /// `present_configured_at` from a `Frame`.
+    pub fn present_configured_from(
+        &mut self,
+        client: Client,
+        window: u32,
+        serial: u32,
+        generation: u32,
+        mut frame: impl Frame,
     ) -> Result<Vec<Delivery>, Fault> {
         let format = self.format;
         let w = self
@@ -1503,10 +1540,10 @@ impl Server {
             .ok_or(Fault::Unknown)?;
         let mut front = Canvas::new_in(format, width, height)?;
         if format == Format::Xrgb8888 {
-            read(0, front.pixels_mut());
+            frame.read(0, front.pixels_mut());
         } else {
             let old = core::mem::replace(&mut w.front, front);
-            w.read_frame([Rect::new(0, 0, width, height)].into_iter(), &mut read);
+            w.read_frame([Rect::new(0, 0, width, height)].into_iter(), &mut frame);
             front = core::mem::replace(&mut w.front, old);
         }
         let before = w.area();
@@ -2140,8 +2177,19 @@ impl Server {
         depth: u32,
     ) {
         let(screen,rect)=target;
-        if seat.mobile || seat.visible || !desktop.switcher.is_empty() || rect.y + rect.h as i32 > screen.bounds().h as i32 - desktop::TASKBAR_H as i32 {
+        let band = screen.bounds().h as i32 - desktop::TASKBAR_H as i32;
+        if seat.mobile || seat.visible || !desktop.switcher.is_empty() || rect.y >= band {
             Self::paint_scene(windows, focus, pointer, cursor, seat, desktop, &mut screen.clipped(rect));
+            return;
+        }
+        // The taskbar's band is painted whole, and what lies above it as any other part of the screen: a window that
+        // reaches into the band is still only itself above it.
+        let bottom = rect.y + rect.h as i32;
+        if bottom > band {
+            let strip = Rect::new(rect.x, band, rect.w, (bottom - band) as u32);
+            Self::paint_scene(windows, focus, pointer, cursor, seat, desktop, &mut screen.clipped(strip));
+            let above = Rect::new(rect.x, rect.y, rect.w, (band - rect.y) as u32);
+            Self::paint_visible(windows, focus, pointer, cursor, seat, desktop, (screen, above), depth);
             return;
         }
         let top = windows.iter().rposition(|w| {
