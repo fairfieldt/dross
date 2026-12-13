@@ -174,13 +174,13 @@ python3 vaio/perf/perf.py run --target vaio --ssh "ssh -i KEY root@ADDRESS" --so
 
 Run `idle` a few minutes after start-up: the first minute's start-up work is not the idle desktop. The typing, output
 and scroll scenarios click into the Terminal where it first opens (title bar at y 52, text at 460,330); start from the
-desktop as the boot leaves it. Through XP instead (vaio/README.md: `cargo xtask` drives it over the direct cable):
+desktop as the boot leaves it. For a resident session started with the standard platform commands:
 
 ```sh
 cargo xtask build vaio && cargo xtask install vaio
-cargo xtask run vaio                                           # XP restarts into Dross; waits for SSH on the cable
+cargo xtask run vaio                                           # waits for the resident trial to be confirmed
 python3 vaio/perf/perf.py run --target vaio --slow 3 --apps all --label machine
-cargo xtask stop vaio                                          # a shell's reboot, back to XP
+cargo xtask stop vaio                                          # a shell's reboot, on the installed image
 ```
 
 `--slow 3` triples the waits between scenarios, for the end marks and the idle scenario's length, not the input's

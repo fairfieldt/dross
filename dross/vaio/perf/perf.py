@@ -58,6 +58,13 @@ def session_ssh(target, state):
             raise SystemExit(f'{target}: the session has no SSH (a build from before vaio-vm had it?)')
         return ['ssh', '-i', session['ssh_key'], '-p', str(vm['ssh_port']), '-J', session['host'], *common,
                 'root@127.0.0.1'], session
+    if session.get('run') == 'vaio-dross':
+        # Resident installs keep the keys of confirmed and trial images in STATE/TARGET/keys.
+        keys = sorted((state/target/'keys').glob('*.key'), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not keys:
+            raise SystemExit(f'{target}: no kept install keys; use --ssh and --source for an existing resident image')
+        return ['ssh', *[word for key in keys for word in ('-i', str(key))], '-o', 'IdentitiesOnly=yes',
+                *common, f'root@{session["address"]}'], session
     if session.get('run') == 'vaio-xp':
         return ['ssh', '-i', session['ssh_key'], *common, f'root@{session["address"]}'], session
     raise SystemExit(f'{target}: run method {session.get("run")} is not one this knows')
