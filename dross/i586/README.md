@@ -141,8 +141,9 @@ line (`%disk-programs`), and the launcher starts the programs its list names, so
 back with it. After each install only the lists of the slots' two images (the trial and the previous one) stay, with
 the store's files they name; the user's files, and the copies an older data.img has in `/disk/oscar/bin/3`, stay as
 they are. The data disk is 256 MiB: an install without room for the programs it sends, its `boot.bin` and 16 MiB to
-spare first drops the previous image's programs (the install takes that image out of the slots anyway), then, if the
-running image has its own list, the `bin/3` copies of its programs, and if that isn't enough sends nothing and says so. A shared toolkit file goes into the same store and
+spare may discard superseded store files, but keeps both slots' programs and every shipped override. If that isn't
+enough, it refuses the install before sending anything. A second install cannot replace a pending trial.
+A shared toolkit file goes into the same store and
 list as `oscar-toolkit.ID`, beside the programs linked against it. A program `tools/ship.py` put in
 `/disk/oscar/bin/VERSION` since the image was built still comes first.
 
