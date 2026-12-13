@@ -276,6 +276,8 @@ impl Console {
         let Some(layout) = Layout::new(self.width, self.height, self.stride, self.bytes, self.format, rotation) else {
             return false;
         };
+        #[cfg(target_arch = "x86")]
+        let layout = layout.centred_boot(800);
         self.col = 0;
         self.row = 0;
         // The console lock (or boot-time construction) gives this writer exclusive access.

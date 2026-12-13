@@ -291,6 +291,68 @@ fn registers(chip: &Chip, plan: &Plan, surface: &Surface) -> Vec<(usize, u32, u3
     state
 }
 
+fn set_palette(chip: &Chip, plan: &Plan) {
+    // Every pixel goes through the first CRTC's palette: for 32 bits an identity ramp of 10-bit levels, for 16 each
+    // 5- or 6-bit level at the index it shifts to (radeond::palette).
+    chip.modify(DAC_CNTL2, DAC2_PALETTE_ACC_CTL, 0);
+    chip.modify(DAC_CNTL, 0, DAC_8BIT_EN | DAC_MASK_ALL);
+    for index in 0..256u32 {
+        chip.0.write8(PALETTE_INDEX, index as u8);
+        chip.write(PALETTE_30_DATA, palette(plan.format, index));
+    }
+}
+
+/// The M6 BIOS already scans the narrow image with the panel's totals and PLL.
+/// Keep sync running. Prepare the near-identity palette before the short blank
+/// interval; no PLL reads (each sleeps 5 ms) or syscalls in the register burst.
+fn widen(chip: &Chip, plan: &Plan, state: &[(usize, u32, u32)]) -> bool {
+    let mode = &plan.mode;
+    if !plan.panel || plan.format != Format::Rgb565 || (mode.width, mode.height) != (1280, 600)
+        || (mode.h_total, mode.v_total) != (1688, 640)
+        || chip.read(CRTC_GEN_CNTL) & GEN_BITS != CRTC_EXT_DISP_EN | CRTC_EN | CRTC_PIX_WIDTH_32BPP
+        || chip.read(CRTC_EXT_CNTL) & BLANK != 0
+        || stretched(chip.read(FP_HORZ_STRETCH), chip.read(FP_VERT_STRETCH)).is_some()
+        || chip.dividers() != plan.dividers
+    {
+        return false;
+    }
+    let old = chip.timing().mode(plan.dividers.clock(plan.reference));
+    if !centred(&old, mode) || (old.width, old.height) != (800, 600)
+        || (old.v_sync_start, old.v_sync_end) != (mode.v_sync_start, mode.v_sync_end)
+    {
+        return false;
+    }
+    set_palette(chip, plan);
+    let line = || chip.read(CRTC_VLINE_CRNT_VLINE) >> 16 & 0x7ff;
+    let start = sys::clock();
+    let mut active = false;
+    for _ in 0..32768 {
+        let y = line();
+        active |= y < mode.height;
+        if active && (600..608).contains(&y) {
+            chip.write(CRTC_OFFSET_CNTL, 0);
+            chip.modify(DISP_MERGE_CNTL, DISP_RGB_OFFSET_EN, 0);
+            for &(register, value, _) in state {
+                chip.write(register, value);
+            }
+            dross_rt::io::device_fence();
+            let last = line();
+            // Check after the next latch, including that scanout is advancing.
+            thread::sleep(Duration::from_millis(19));
+            let next = line();
+            if next < mode.v_total && next != last
+                && state.iter().all(|&(reg, value, mask)| chip.read(reg) & mask == value & mask)
+            {
+                println!("radeond: widened without blanking, scan lines {y}-{last}, next {next}");
+                return true;
+            }
+            break;
+        }
+        if sys::clock().saturating_sub(start) >= 25_000_000 { break; }
+    }
+    false
+}
+
 /// Sets the plan in xf86-video-ati's order (legacy_crtc.c: RADEONRestoreCrtcRegisters, RADEONRestoreRMXRegisters,
 /// RADEONRestorePLLRegisters, then the CRTC's DPMS on): the CRTC stopped and blanked while its registers change.
 fn set(chip: &Chip, plan: &Plan, state: &[(usize, u32, u32)]) {
@@ -307,14 +369,7 @@ fn set(chip: &Chip, plan: &Plan, state: &[(usize, u32, u32)]) {
     if chip.dividers() != plan.dividers {
         set_pll(chip, plan);
     }
-    // Every pixel goes through the first CRTC's palette: for 32 bits an identity ramp of 10-bit levels, for 16 each
-    // 5- or 6-bit level at the index it shifts to (radeond::palette).
-    chip.modify(DAC_CNTL2, DAC2_PALETTE_ACC_CTL, 0);
-    chip.modify(DAC_CNTL, 0, DAC_8BIT_EN | DAC_MASK_ALL);
-    for index in 0..256u32 {
-        chip.0.write8(PALETTE_INDEX, index as u8);
-        chip.write(PALETTE_30_DATA, palette(plan.format, index));
-    }
+    set_palette(chip, plan);
     chip.write(CRTC_GEN_CNTL, *control);
     chip.write(CRTC_EXT_CNTL, *ext);
 }
@@ -746,9 +801,16 @@ fn first_picture(b: &Bootstrap, display: &Display) -> Option<Splash> {
     let surface = display.surface;
     let splash = scanout::boot::BootLog::source(b).and_then(|source| {
         let layout = display.layout()?;
+        #[cfg(target_arch = "x86")]
+        let layout = layout.centred_boot(800);
         // SAFETY: the surface is mapped for its whole size, and nothing scans it out or holds it yet.
         layout.draw(|i, color| unsafe { display.put(i, color) });
-        Some((layout, scanout::boot::BootLog::new(source)))
+        let mut log = scanout::boot::BootLog::new(source);
+        // Include text in the first visible frame, not just the wordmark.
+        if let Some(lines) = log.update(sys::clock()) {
+            layout.draw_log(lines, |i, color| unsafe { display.put(i, color) });
+        }
+        Some((layout, log))
     });
     if splash.is_none() {
         // SAFETY: as above.
@@ -792,7 +854,9 @@ fn start(b: &Bootstrap, chip: &Chip, framebuffer: (Handle, u64), vram: u64, run:
     }
     // A later run's surface holds what the window server drew, which the new mode shows as it was.
     let splash = if run == 1 { first_picture(b, &display) } else { None };
-    set(chip, &plan, &state);
+    if splash.is_none() || !widen(chip, &plan, &state) {
+        set(chip, &plan, &state);
+    }
     println!("radeond: set {width}x{height}, {} bits, pitch {}, at {:#x} of {} bytes of video memory",
              plan.format.bytes() * 8, surface.pitch, surface.offset, vram);
     Ok((display, splash))
