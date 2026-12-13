@@ -15,7 +15,7 @@ use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CString, c_void};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 const RSDP: u64 = 0x000f_6a40;
 const FIRMWARE: u64 = 0x06ef_8000;
@@ -67,6 +67,7 @@ struct Vaio {
     io_writes: Mutex<Vec<(u16, u8, u32)>>,
     ec: Mutex<[u8; 256]>,
     ec_accesses: AtomicU64,
+    timeout_present_once: AtomicBool,
     queries: Mutex<VecDeque<u8>>,
     smis: Mutex<Vec<u8>>,
     pci: Mutex<Pci>,
@@ -173,6 +174,7 @@ fn machine() -> &'static Vaio {
         io_writes: Mutex::new(Vec::new()),
         ec: Mutex::new(ec),
         ec_accesses: AtomicU64::new(0),
+        timeout_present_once: AtomicBool::new(false),
         queries: Mutex::new(VecDeque::new()),
         smis: Mutex::new(Vec::new()),
         pci: Mutex::new(pci),
@@ -317,6 +319,9 @@ unsafe impl Host for Vaio {
     }
     fn ec_read(&self, address: u8) -> Result<u8> {
         self.ec_accesses.fetch_add(1, Ordering::Relaxed);
+        if address == EC_BATTERY_PRESENT && self.timeout_present_once.swap(false, Ordering::Relaxed) {
+            return Err(acpi_runtime::TIMEOUT);
+        }
         Ok(self.ec_get(address))
     }
     fn ec_write(&self, address: u8, value: u8) -> Result<()> {
@@ -640,6 +645,18 @@ fn the_vaio_dsdt_loads_initializes_and_answers_through_the_interpreter() {
     assert_eq!(vaio.port(GPE0_EN) & 2, 2, "and enabled again");
     assert_eq!(vaio.errors(), Vec::<String>::new());
     eprintln!("step: EC queries 0x60 power button, 0x66 lid, 0x50 AC, 0x51 battery, 0x58/0x5f thermal reach their Notify; 0x53/0x5e/0x42 are quiet");
+
+    // acpid's first find_devices(PNP0C0A) runs BAT1._STA. If its EC read times out, uACPI
+    // silently omits BAT1 even though it remains in the namespace. A later discovery is necessary.
+    vaio.timeout_present_once.store(true, Ordering::Relaxed);
+    assert!(found(&mut runtime, "PNP0C0A").is_empty());
+    let errors = vaio.errors();
+    assert!(errors.iter().any(|line| line.contains("wait timed out")) && errors.iter().any(|line| line.contains("BAT1._STA")), "{errors:?}");
+    eprintln!("expected injected BAT1._STA failure: {errors:?}");
+    vaio.logs.lock().unwrap().clear();
+    assert_eq!(found(&mut runtime, "PNP0C0A"), ["\\_SB_.PCI0.ISA_.EC0_.BAT1"]);
+    assert_eq!(eval(&mut runtime, "\\_SB.PCI0.ISA.EC0.BAT1._STA"), Value::Integer(0x1f));
+    assert_eq!(eval(&mut runtime, "\\_SB.PCI0.ISA.EC0.ACAD._PSR"), Value::Integer(1));
 
     // _PTS for S5 does nothing; the reset register is the keyboard controller's.
     vaio.take_pci_writes();
