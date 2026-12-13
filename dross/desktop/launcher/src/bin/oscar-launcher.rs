@@ -72,6 +72,7 @@ const CONTROL_BIT: u64 = 41;
 const PICKER_BIT: u64 = 42;
 /// powerd's `power-menu`: the power button's `pwrb` (powerd::platform::Prompt).
 const POWER_BIT: u64 = 43;
+const SHELL_BIT: u64 = 44;
 /// What powerd sends when the power button asks for the dialog, and what it hears back when the dialog is up
 /// (powerd::platform::ASK and SHOWN).
 const POWER_ASK: &[u8] = b"pwrb";
@@ -2580,6 +2581,11 @@ fn main(bootstrap: Handle) -> i32 {
     let windowd = b.handle("windowd").expect("window server channel");
     let notify = sys::notify_create().expect("notification");
     sys::channel_bind(windowd, notify, 1 << WINDOW_SERVER_BIT).expect("bind window server");
+    // Open/close and permission requests otherwise wait for the idle housekeeping timeout
+    // (results/vaio-launch-latency). Wake on arrival, exactly like windowd, without polling faster.
+    if let Some(channel) = b.handle("shell-grants") {
+        sys::channel_bind(channel, notify, 1 << SHELL_BIT).expect("bind shell requests");
+    }
     if let Some(menu) = b.handle("power-menu") {
         sys::channel_bind(menu, notify, 1 << POWER_BIT).expect("bind power menu");
     }
