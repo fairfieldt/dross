@@ -7,6 +7,11 @@ run on CPU 0. It does not quiesce applications or drivers, prepare AML, arm RTC,
 own the watchdog, or restore peripheral PCI configuration. The private userspace
 coordinator retains those responsibilities and their capabilities.
 
+The i586 kernel uses this same request and result protocol on two legacy-PC
+profiles: the Sony PCG-C1MSX and the KVM PIIX machine used by `vaio-vm`.
+[Legacy PC S3](PC-S3.md) describes their separate admission and wake checks.
+The SMP/AMDVI/Deck design below applies to the x86-64 backend, not the VAIO.
+
 The fixed little-endian request is u32 version=1, u32 operation (0 PREFLIGHT,
 1 ENTER), u64 flags (0 or REPORT_PRE_ENTRY_REFUSAL=2), u64 earliest recovery
 fire time in monotonic ns, u64 final

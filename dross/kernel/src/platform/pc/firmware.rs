@@ -68,6 +68,7 @@ impl Acpi {
         let root_address = rsdp.rsdt as u64;
         // SAFETY: firmware tables, which nothing here writes.
         let root = unsafe { table(root_address) }?;
+        if !root.checksum_ok || root.header.signature != *b"RSDT" || root.body().len() % 4 != 0 { return None }
         let mut regions = alloc::vec![
             (at, if rsdp.revision >= 2 { Rsdp::LEN_V2 } else { Rsdp::LEN_V1 } as u64, false),
             (root_address, root.bytes.len() as u64, false),
