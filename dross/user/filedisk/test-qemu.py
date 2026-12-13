@@ -123,8 +123,9 @@ CHECK_WRITE = 'native-check boot-update 0 @+boot=block %command=check-write'
 BOOT_STATUS = r'boot-update: ok Status \{{ boot: Some\({0}\), previous: Some\({1}\), next: None, rollback: {2}, trial: false'
 SLOTS = BOOT_STATUS.format(BOOT_IMAGE, PREVIOUS_IMAGE, 'false')
 TWO_STEPS = [('filedisk', ''), ('atad', ''), ('fsd', '')]
+# Leave position 2 empty: later channels must still work and survive a restart.
 TWO_CONF = COMMON + 'channel boot\nchannel same\n' + ''.join(f'channel c{i}\ninitctl c{i}\n' for i in range(len(TWO_STEPS) + 1)) + \
-    f'''service filedisk @disk=block @file=disk %file=/dross/data.img %writable=1 @boot=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1 @same=disk3 %file3=\\DROSS\\DATA.IMG %partition3=1
+    f'''service filedisk @disk=block @file=disk %file=/dross/data.img %writable=1 @boot=disk3 %file3=/dross/boot.img %partition3=5 %writable3=1 @same=disk4 %file4=\\DROSS\\DATA.IMG %partition4=1
 broker @fsadmin=admin/files
 {FSD} %writable=1
 wait fsready 30000
