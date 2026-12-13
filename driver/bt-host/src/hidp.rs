@@ -7,6 +7,8 @@
 //! are the owner's responsibility. This module never opens a link or trusts a Class of Device
 //! as evidence of authentication.
 
+pub mod channels;
+
 use crate::hid;
 
 pub const CONTROL_PSM: u16 = 0x0011;
