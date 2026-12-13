@@ -563,11 +563,13 @@ impl Service {
                     }
                 }
             }
+            let launching = crate::sleep::changing();
             let started = sys::clock();
             let Some((process, stop, running)) = self.launch(starts + 1, handoff_channel.as_ref()) else {
                 let _ = sys::notify_wait(pause, sys::after_ms(SETTLE_MS));
                 continue;
             };
+            drop(launching);
             drop(handoff_channel.take());
             starts += 1;
             if let (Ok(p), Ok(s)) = (sys::dup(process, rights::ALL), sys::dup(stop, rights::ALL)) {
@@ -603,6 +605,7 @@ impl Service {
                     }
                     _ => { let _ = sys::process_wait(process, sys::after_ms(ORDER_MS)); }
                 }
+                let _lifecycle = crate::sleep::changing();
                 let order = take_order(id);
                 if order == Order::Kill {
                     println!("service {}: ended for initctl with no stop request, as a crash", self.name);
@@ -645,6 +648,7 @@ impl Service {
                 println!("service {}: the shipped build failed at its start; the next start runs the built-in", self.name);
                 self.failed = running;
             }
+            let release = crate::sleep::changing();
             let restart = self.pci.map_or(PciRestart::Unmanaged, |pci| {
                 // A stop acknowledgement can arrive before the process actually exits.
                 match sys::process_wait(process, 0) {
@@ -658,6 +662,7 @@ impl Service {
                 }
             });
             let _ = sys::close(process);
+            drop(release);
             match restart {
                 PciRestart::Unmanaged => {}
                 PciRestart::Released(count) => println!("service {}: pcid released {count} functions", self.name),

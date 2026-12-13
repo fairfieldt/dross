@@ -205,7 +205,16 @@ impl Gate {
             let _ = sys::close(handle);
         }
         let r = Request::decode(&b[..n], count).ok_or(Error::InvalidArgs)?;
-        let s = self.apply(r, sys::clock(), || work(r));
+        let s = self.apply(r, sys::clock(), || {
+            let s = work(r);
+            if sys::clock() < r.deadline {
+                s
+            } else if r.op == Op::Check {
+                Status::Refused
+            } else {
+                Status::Uncertain
+            }
+        });
         sys::channel_write(ch, &r.reply(s), &[])?;
         Ok(true)
     }

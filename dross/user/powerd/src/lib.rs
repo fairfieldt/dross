@@ -32,3 +32,5 @@ pub mod system;
 pub mod wire;
 
 pub mod retained;
+#[cfg(any(test,target_arch="x86"))]
+pub mod vaio_plan;

@@ -4,6 +4,8 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+#[cfg(target_arch = "x86")]
+mod vaio_s3;
 use dross_rt::{
     Error, Handle,
     bootstrap::Bootstrap,
@@ -266,7 +268,9 @@ fn main(boot: Handle) -> i32 {
     // After a display request failed: when to try again.
     let mut display_retry = 0;
     // `%lid-suspend=0`: closing the lid changes nothing (an image whose suspend hasn't been qualified on hardware).
-    let lid_suspend = cfg!(feature = "lid-test") || b.value("lid-suspend") != Some("0");
+    let lid_suspend = b.value("s3-profile").is_none() && (cfg!(feature = "lid-test") || b.value("lid-suspend") != Some("0"));
+    #[cfg(target_arch="x86")]
+    if let Some(ch)=b.handle("init-s3"){sys::channel_bind(ch,wake,1).expect("init S3 wake");}
     // A press that resumes is followed by its release, which must not end the session.
     let mut swallow_release = false;
     for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()).chain(activity)
@@ -408,6 +412,8 @@ fn main(boot: Handle) -> i32 {
                 }
             }
         }
+        #[cfg(target_arch="x86")]
+        if let Some(ch)=b.handle("init-s3"){vaio_s3::step(&b,ch,session.is_some());}
         if let Some(channel) = events {
             let mut bytes = [0u8; powerd::platform::MAX_EVENT_BYTES + 1];
             while let Ok((n, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {

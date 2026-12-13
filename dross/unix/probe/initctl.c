@@ -15,6 +15,7 @@ static const char usage[] =
     "usage: initctl list\n"
     "       initctl stop NAME|NUMBER\n"
     "       initctl restart NAME|NUMBER\n"
+    "       initctl sleep-check | sleep\n"
     "       initctl start NAME|NUMBER\n"
     "       initctl kill NAME|NUMBER\n"
     "       initctl threads\n"
@@ -69,6 +70,8 @@ int main(int argc, char **argv) {
     else if (argc == 3 && !strcmp(argv[1], "restart")) op = 3, name = argv[2];
     else if (argc == 3 && !strcmp(argv[1], "start")) op = 4, name = argv[2];
     else if (argc == 3 && !strcmp(argv[1], "kill")) op = 6, name = argv[2];
+    else if (argc == 2 && !strcmp(argv[1], "sleep-check")) op = 9;
+    else if (argc == 2 && !strcmp(argv[1], "sleep")) op = 10;
     else if (argc == 2 && !strcmp(argv[1], "threads")) op = 7;
     else if (argc == 2 && !strcmp(argv[1], "memory")) op = 8;
     else if (argc == 2 && !strcmp(argv[1], "reset")) op = 5;

@@ -16,6 +16,7 @@ mod terminal_retained;
 mod terminal_observed;
 mod routing;
 mod unix_power;
+mod sleep;
 
 use dross_abi::rights;
 use dross_rt::bootstrap::{self, Bootstrap, Builder};
@@ -230,6 +231,11 @@ fn main(boot: Handle) -> i32 {
     }
     // Named channel ends wire independently started services and clients.
     let mut channels: Channels = alloc::vec::Vec::new();
+    if conf.contains("@initctl-s3=init-s3") {
+        let (ours, theirs) = sys::channel_create().expect("private sleep control");
+        sleep::configure(ours);
+        channels.push(("initctl-s3", alloc::vec![theirs]));
+    }
     if let Some((ours, _)) = unix_power {
         channels.push(("unix-power", alloc::vec![ours]));
     }
@@ -548,7 +554,15 @@ fn main(boot: Handle) -> i32 {
                     continue;
                 };
                 let mut buf = [0u8; 64];
+                let desktop_wait = words.get(1)==Some(&"sessiondone");
+                if desktop_wait { sleep::session(ok); }
                 let got = sys::channel_read(end, &mut buf, &mut [], sys::after_ms(ms));
+                if desktop_wait {
+                    sleep::session(false);
+                    // Wait for any in-flight sleep (including retained failure)
+                    // before the reboot line can start the graphics/disk drain.
+                    drop(unix_power::TRANSITION.lock());
+                }
                 println!("{}: {:?}", words.join(" "), got.map(|(n, _)| core::str::from_utf8(&buf[..n]).unwrap_or("?")));
                 let accepted=if words[0]=="require" {
                     let expected=words.get(3).filter(|s|!s.is_empty() && s.len()%2==0).and_then(|s| {
