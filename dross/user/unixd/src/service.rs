@@ -29,9 +29,11 @@ struct Envelope<'a> {
 struct Idle(AtomicUsize);
 /// The most workers that wait on one CPU. Every call blocked in the kernel (a shell's read, a server's poll) holds a
 /// worker, a 64 KiB stack and the kernel's for the thread, and the pool kept its peak for the session: the 112 MB
-/// VAIO's unixd had 26 threads after its boot, 2.5 MiB of stacks. Two waiting means one call at a time never starts a
-/// thread (taking the last waiting one starts another); a burst of blocking calls does, and gives them back after.
-const SPARE: usize = 2;
+/// VAIO's unixd had 26 threads after its boot, 2.5 MiB of stacks. Taking the last waiting worker starts another.
+/// Keep room for two overlapping calls and their spare: a log reader's read and timed futex wait otherwise keep
+/// starting and retiring threads even after warmup, moving stacks and page tables under steady load
+/// (results/vaio-smp4-soak-20261212). Larger bursts can still grow the pool and give the extra workers back.
+const SPARE: usize = 3;
 /// Workers wait on the service channel themselves, since a call runs fastest on the caller's CPU, which the caller
 /// leaves to its worker when it blocks. Each CPU keeps one waiting, however many are in blocking calls, and no more
 /// than `SPARE`: a worker that finishes a call when that many already wait ends.
