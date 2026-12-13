@@ -90,11 +90,12 @@ boot-staging = "/disk"
 # Four writers on the seat: the two OHCI controllers' usbd, i8042d and acpid (the SPIC's Fn keys and jog dial). `ata`
 # is the IDE disk's whole-disk channel, `disk` the data disk and `bootslots` the boot slots, which filedisk serves from
 # the files on D:. `bootfiles` is the data disk's root for boot-update, `trialok` its word to ali-watchdog, and
-# `trialbooted` init's to it. `ethernet2` is the bridge's link (usbd's CDC-ECM). `bootview` is filedisk's read-only view of
+# `trialbooted` init's to it, and `trialrestart` its route to powerd for the restart after a trial that never boots OK.
+# `ethernet2` is the bridge's link (usbd's CDC-ECM). `bootview` is filedisk's read-only view of
 # the slots for boot-image, which serves the booted image's paged files on `bootimage` (the resource service) and
 # `bootimage2` (boot-update).
 channels = ["channel seat 4", "channel ethernet", "channel ethernet2", "channel ata", "channel disk", "channel bootslots",
-            "channel bootfiles", "channel trialok", "channel trialbooted", "channel usb-0f-taken",
+            "channel bootfiles", "channel trialok", "channel trialbooted", "channel trialrestart", "channel usb-0f-taken",
             "channel usb-14-taken", "channel bios-usb", "channel acpi-routed", "channel acpi-events",
             "channel acpi-battery", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
             "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
@@ -109,7 +110,7 @@ drivers = [
     # (`cpu-performance`) at the top for 1.5 s after each input or report of sustained drawing from the window server
     # (`activity`), and otherwise has the whole range leaning to performance on the charger, economy on battery
     # (user/powerd/src/cpu_performance.rs).
-    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl @acpi-events=events @acpi-battery=smc @resource/cpu-performance=cpu-performance @activity=activity",
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @trialrestart=power-menu/boot-update @initctl-power=system/initctl @acpi-events=events @acpi-battery=smc @resource/cpu-performance=cpu-performance @activity=activity",
     "require powerready 5000 7265616479",
     # ACPI (user/acpid, `pc.rs`): the SCI on line 9, which every PCI function shares; the EC (ports 0x62 and 0x66) with
     # the battery, the adapter, the lid, the power button and the panel's backlight (`brightness`, the settings
@@ -193,9 +194,12 @@ session = "@scanout=scanout @cursor=cursor @activity=activity"
 # The boot slots, once the session is up: boot-update installs an image ship_boot.py staged on the data disk, as a trial,
 # and on a trial start (dross-boot-slot) confirms it once init says it booted OK, or puts the slots back on the start
 # after one that failed (slot `previous` with the trial marker still there). Booted OK: every line before passed and
-# the launcher and SSH are up (/etc/booted-ok.sh). Nothing staged and no trial: it only reads and reports.
+# the launcher and SSH are up (/etc/booted-ok.sh). A trial that never boots OK: boot-update asks powerd for a restart
+# (`trialrestart`), the kernel's cycle, since the watchdog's warm reset stops in the BIOS at "0211: Keyboard error"
+# after USB; GRUB then finds the trial tried and loads the previous image. The watchdog stays for a trial that hangs.
+# Nothing staged and no trial: it only reads and reports.
 after-session = [
-    "service boot-update @+bootslots=block @+bootfiles=files %command=apply %slot=$dross-boot-slot @trialok=watchdog @trialbooted=booted @+bootimage2=boot-image",
+    "service boot-update @+bootslots=block @+bootfiles=files %command=apply %slot=$dross-boot-slot @trialok=watchdog @trialbooted=booted @trialrestart=restart @+bootimage2=boot-image",
     "check /bin/busybox 0 sh /etc/booted-ok.sh",
     "send trialbooted ok",
 ]

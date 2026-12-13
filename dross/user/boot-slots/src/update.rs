@@ -60,6 +60,16 @@ pub fn running_image_kept<IO: ReadWriteSeek>(fs: &FileSystem<IO>, start: &mut dy
     }
 }
 
+/// RESULT's line for a trial start init never reported booted OK: the program may then restart the machine, so that
+/// stage 1, finding the trial tried, loads the previous image (the watchdog does it otherwise).
+pub const NOT_CONFIRMED: &str =
+    "trial not confirmed: init never reported booted OK; the next start goes back to the previous image\n";
+
+/// Whether settle's line says this start was a trial that never booted OK.
+pub fn not_confirmed(settled: Option<&str>) -> bool {
+    settled == Some(NOT_CONFIRMED)
+}
+
 /// Confirms or puts back a trial, by what stage 1 loaded. Returns the line for RESULT, if anything happened.
 pub fn settle<IO: ReadWriteSeek>(fs: &FileSystem<IO>, start: &mut dyn Start) -> Outcome<Option<String>> {
     if !status(fs).trial {
@@ -70,9 +80,7 @@ pub fn settle<IO: ReadWriteSeek>(fs: &FileSystem<IO>, start: &mut dyn Start) -> 
             start.log("boot-update: a trial start; confirming when init reports booted OK");
             if !start.booted() {
                 start.log("boot-update: no booted OK from init; leaving the trial for the watchdog");
-                return Ok(Some(String::from(
-                    "trial not confirmed: init never reported booted OK; the next start goes back to the previous image\n",
-                )));
+                return Ok(Some(String::from(NOT_CONFIRMED)));
             }
             let after = confirm(fs)?;
             start.confirmed();
