@@ -52,6 +52,9 @@ class HokiBuildTests(unittest.TestCase):
         self.assertIn('service oscar-watch', vm)
         self.assertNotIn('hoki-spmi-core', vm)
 
+        dev = build_hoki.init_conf(qemu=False, dev_session_ms=12000)
+        self.assertIn('sleep 12000\nreboot\n', dev)
+
     def test_ppm_stats(self):
         with tempfile.TemporaryDirectory() as td:
             ppm = Path(td) / 't.ppm'

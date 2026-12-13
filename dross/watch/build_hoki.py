@@ -55,7 +55,8 @@ HOKI_INPUT_GRANTS = (
 )
 
 
-def init_conf(qemu: bool) -> str:
+def init_conf(qemu: bool, dev_session_ms: int | None = None) -> str:
+    end = f'sleep {dev_session_ms}\nreboot\n' if dev_session_ms is not None else 'sleep 315360000000\n'
     if qemu:
         return (
             'channel pmic\n'
@@ -70,7 +71,7 @@ def init_conf(qemu: bool) -> str:
             'service hoki-inputd @input=input @pmic_input=pmic-input\n'
             'service oscar-watch @display=display @pmic=pmic @input=input '
             '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'
-            'sleep 315360000000\n'
+            + end
         )
     return (
         'channel pmic\n'
@@ -80,7 +81,7 @@ def init_conf(qemu: bool) -> str:
         f'service hoki-inputd @input=input @pmic_input=pmic-input {HOKI_INPUT_GRANTS}\n'
         'service oscar-watch @display=display @pmic=pmic @input=input '
         '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'
-        'sleep 315360000000\n'
+        + end
     )
 
 
@@ -133,6 +134,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True, help='output directory')
     parser.add_argument('--qemu', action='store_true', help='build QEMU virtio-gpu watch image instead of physical Hoki')
+    parser.add_argument('--dev-session-ms', type=int, default=None,
+                        help='auto-reboot cleanly back to lk2nd fastboot after N ms (hands-free bringup loop)')
     parser.add_argument('--source-sha', default='0' * 40)
     args = parser.parse_args()
 
@@ -177,7 +180,7 @@ def main():
         virtiod_elf = module(user_rel / 'virtiod', 'virtiod')
         modules.append(f'virtiod={virtiod_elf}')
 
-    conf = init_conf(args.qemu)
+    conf = init_conf(args.qemu, args.dev_session_ms)
     (out / 'init.conf').write_text(conf)
 
     # 3. Pack compressed module bundle
