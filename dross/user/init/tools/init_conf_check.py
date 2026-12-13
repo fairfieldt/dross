@@ -157,8 +157,9 @@ def check(text, name='init.conf', move_only=None):
                 take(n, w[1])
             else:
                 errors.append(f'{name}:{n}: {w[0]} requires a declared channel')
-    if 'pcid-power' in ends:
-        uses.setdefault('pcid-power', []).append((0, False))
+    for implicit in ('pcid-power', 's3-pci'):
+        if implicit in ends:
+            uses.setdefault(implicit, []).append((0, False))
     for channel, taken in uses.items():
         popped = [n for n, retain in taken if not retain]
         if len(popped) > ends[channel]:

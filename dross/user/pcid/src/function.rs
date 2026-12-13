@@ -340,7 +340,7 @@ pub struct Broker<C: ConfigSpace> {
     /// A plain MSI route, for a function with no MSI-X: the notification it signals.
     msi_route: Option<Handle>,
     /// On a wired host: the driver has the function's line, and the pin is let onto it.
-    line: bool,
+    line: Option<u16>, // low 16 bits of the routing register at the wired binding
     msi: Option<u16>,
     msix: Option<u16>,
     /// Serves the whole function (`function`), not BAR 0 and the command register alone (`new`).
@@ -351,13 +351,13 @@ pub struct Broker<C: ConfigSpace> {
 
 impl<C: ConfigSpace> Broker<C> {
     pub fn new(config: C, bdf: u16, class: u32, info: Info, resource: Handle) -> Self {
-        Self { config, bdf, class, info, resource, bar_resources: [resource; 6], interrupts: None, msi_route: None, line: false, msi: None, msix: None, whole: false, rom: None }
+        Self { config, bdf, class, info, resource, bar_resources: [resource; 6], interrupts: None, msi_route: None, line: None, msi: None, msix: None, whole: false, rom: None }
     }
     /// A broker for a whole function: every memory BAR, each in its own window, and configuration writes as pcid
     /// allows them (not the IDs, BARs, ROM, or the MSI and MSI-X capabilities).
     pub fn function(mut config: C, info: Info, bar_resources: [Handle; 6]) -> Self {
         let (msi, msix) = (capability(&mut config, info.bdf, 0x05), capability(&mut config, info.bdf, 0x11));
-        Self { bdf: info.bdf, class: info.class, resource: bar_resources[0], bar_resources, info, config, interrupts: None, msi_route: None, line: false, msi, msix, whole: true, rom: None }
+        Self { bdf: info.bdf, class: info.class, resource: bar_resources[0], bar_resources, info, config, interrupts: None, msi_route: None, line: None, msi, msix, whole: true, rom: None }
     }
     /// What a driver may write, by pcid's rule (pcid main.rs `write_allowed`). A broker made with `new` takes only the
     /// command register's driver bits.
@@ -376,18 +376,19 @@ impl<C: ConfigSpace> Broker<C> {
         }
         !self.msix.is_some_and(|at| overlaps(at, at + 12))
     }
+    pub fn wired_routing(&self) -> Option<u16> { self.line }
     pub fn stop(&mut self) -> Result<(), Error> {
         stop_function(&mut self.config, self.bdf);
         self.disable_irqs().map(|_| ())
     }
     fn disable_irqs(&mut self) -> Result<u64, Error> {
-        if self.line {
+        if self.line.is_some() {
             // The pin comes off the line, where the function has the bit for it. The binding is the driver's
             // handle and goes with the driver; a function too old for the bit is quiet once its driver's next
             // run has reset it, and until then the kernel holds a line that won't go quiet to a slow rate.
             let command = self.config.read32(self.bdf, COMMAND) & 0xffff;
             self.config.write16(self.bdf, COMMAND, (command | COMMAND_INTX_OFF) as u16);
-            self.line = false;
+            self.line = None;
             return Ok(0);
         }
         if let (Some(at), Some(notification)) = (self.msi, self.msi_route) {
@@ -535,13 +536,14 @@ impl<C: ConfigSpace> Broker<C> {
         if index != 0 || bits == 0 {
             return Err(Error::InvalidArgs);
         }
-        if self.line {
+        if self.line.is_some() {
             return Err(Error::Busy);
         }
+        let routing = self.config.read32(self.bdf, 0x3c) as u16;
         let irq = self.config.bind_line(self.bdf, notification, bits)?;
         let command = self.config.read32(self.bdf, COMMAND) & 0xffff;
         self.config.write16(self.bdf, COMMAND, (command & !COMMAND_INTX_OFF) as u16);
-        self.line = true;
+        self.line = Some(routing);
         Ok(irq)
     }
 

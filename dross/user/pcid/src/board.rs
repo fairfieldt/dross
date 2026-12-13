@@ -11,6 +11,8 @@ use dross_abi::Error;
 use dross_rt::bootstrap::Bootstrap;
 use dross_rt::pci::{self, Bar, Info, Request, op};
 use dross_rt::{FOREVER, Handle, println, sys};
+use dross_rt::protocol::vaio_sleep::{Gate, Op, Status};
+use pcid::pc_sleep::{Expected, Fault, Snapshot};
 use pcid::designware;
 use pcid::fu740::Bus;
 use pcid::function::{Broker, ConfigSpace, Window, size_bars, windows};
@@ -118,6 +120,9 @@ struct Pcid {
     firmware_reads: u64,
     firmware_writes: u64,
     firmware_refused: u64,
+    participants: u64,
+    parked: Option<Snapshot>,
+    owner_lost: bool,
 }
 
 /// How many of the firmware's writes are logged one by one: AML writes configuration rarely, and on a machine being
@@ -136,6 +141,36 @@ fn ancestors(functions: &[Function], bus: &mut Bus, bdf: u16) -> Vec<u16> {
 }
 
 impl Pcid {
+    fn sleep(&mut self, op: Op) -> Status {
+        let inventory: Vec<_> = self.functions.iter().map(|f| Expected {
+            bdf: f.info.bdf, id: u32::from(f.info.device) << 16 | u32::from(f.info.vendor),
+            bound: f.broker.as_ref().and_then(Broker::wired_routing),
+            class: f.info.class, opened: f.owner.is_some(),
+            participant: f.owner.is_some_and(|i| self.participants & (1 << i) != 0),
+        }).collect();
+        let result = match op {
+            Op::Check | Op::Park => Snapshot::read(&mut self.bus, &inventory, op == Op::Check)
+                .and_then(|state| {
+                    state.valid_routes(&inventory)?;
+                    if op == Op::Park { self.parked = Some(state); }
+                    Ok(())
+                }),
+            Op::Cancel | Op::Wake => {
+                let result = if self.owner_lost { Err(Fault(0, "owner lost while parked")) }
+                    else { self.parked.as_ref().ok_or(Fault(0, "no PCI state"))
+                        .and_then(|s| s.restore(&mut self.bus, &inventory)) };
+                if result.is_ok() { self.parked = None; }
+                result
+            }
+        };
+        match result {
+            Ok(()) => Status::Done,
+            Err(Fault(bdf, why)) => {
+                println!("pcid: S3 {op:?}: {}: {why}", pci::bdf_string(bdf));
+                if matches!(op, Op::Check | Op::Park) { Status::Refused } else { Status::Uncertain }
+            }
+        }
+    }
     fn find(&self, bdf: u32) -> Result<usize, Error> {
         self.functions.iter().position(|f| f.info.bdf as u32 == bdf).ok_or(Error::NotFound)
     }
@@ -176,7 +211,7 @@ impl Pcid {
             return Err(Error::AccessDenied);
         }
         let (bdf, offset, width) = (u16::try_from(r.bdf).map_err(|_| Error::InvalidArgs)?, r.a, r.b);
-        if ![1, 2, 4].contains(&width) || offset % width != 0 || offset + width > 0x100 {
+        if ![1, 2, 4].contains(&width) || offset % width != 0 || offset > 0x100 - width {
             return Err(Error::InvalidArgs);
         }
         let offset = offset as u16;
@@ -184,6 +219,9 @@ impl Pcid {
             self.firmware_reads += 1;
             let word = self.bus.read32(bdf, offset & !3) >> ((offset & 3) * 8);
             return Ok(u64::from(if width == 4 { word } else { word & ((1 << (width * 8)) - 1) }));
+        }
+        if let Some(state) = &self.parked {
+            if !state.firmware_write(&mut self.bus, r.bdf, r.a, r.b, r.c) { return Err(Error::Busy); }
         }
         let opened = self.functions.iter().any(|f| f.info.bdf == bdf && f.owner.is_some());
         if !pcid::function::firmware_write_allowed(offset, width as u16, opened) {
@@ -206,6 +244,11 @@ impl Pcid {
     fn handle(&mut self, client: usize, r: Request, sent: &[Handle]) -> (Result<u64, Error>, Vec<u8>, Option<Handle>) {
         let close = |sent: &[Handle]| for &h in sent { let _ = sys::close(h); };
         match r.op {
+            _ if self.parked.is_some() && !matches!(r.op,
+                    op::FIRMWARE_CONFIG_READ | op::FIRMWARE_CONFIG_WRITE | op::LIST | op::FIND) => {
+                close(sent);
+                (Err(Error::Busy), Vec::new(), None)
+            }
             op::FIRMWARE_CONFIG_READ | op::FIRMWARE_CONFIG_WRITE => {
                 close(sent);
                 (self.firmware(client, r), Vec::new(), None)
@@ -305,7 +348,7 @@ pub fn main(b: Bootstrap) -> i32 {
     }
     let t0 = sys::clock();
     let mut p = Pcid { functions: enumerate(&mut bus, &windows), bus, firmware: None, firmware_reads: 0, firmware_writes: 0,
-        firmware_refused: 0 };
+        firmware_refused: 0, participants: 0, parked: None, owner_lost: false };
     println!("pcid: {} functions on {} in {} us", p.functions.len(), b.value("platform").unwrap_or("?"), (sys::clock() - t0) / 1000);
     for f in &p.functions {
         let mut bars = String::new();
@@ -316,7 +359,8 @@ pub fn main(b: Bootstrap) -> i32 {
     }
     let named: Vec<(&str, Handle)> = b.handles.iter().filter(|(n, _)| n.starts_with("client/")).map(|(n, h)| (&n[7..], *h)).collect();
     let clients: Vec<Handle> = named.iter().map(|&(_, h)| h).collect();
-    assert!(clients.len() <= 64, "pcid client notification bits");
+    let mut sleep = b.handle("s3-owner").filter(|_| b.value("platform") == Some("pc"));
+    assert!(clients.len() + usize::from(sleep.is_some()) <= 64, "pcid client notification bits");
     if let Some(name) = b.value("firmware-client") {
         p.firmware = named.iter().position(|&(n, _)| n == name);
         match p.firmware {
@@ -325,14 +369,35 @@ pub fn main(b: Bootstrap) -> i32 {
         }
     }
     let n = sys::notify_create().unwrap();
+    let mut gate = Gate::default();
+    if let Some(ch) = sleep {
+        sys::channel_bind(ch, n, 1 << clients.len()).unwrap();
+        for (i, &(name, _)) in named.iter().enumerate() {
+            if b.value(&format!("sleep-client/{name}")) == Some("1") { p.participants |= 1 << i; }
+        }
+    }
     for (i, &c) in clients.iter().enumerate() {
         sys::channel_bind(c, n, 1 << i).unwrap();
     }
     let mut live: u64 = if clients.len() == 64 { u64::MAX } else { (1 << clients.len()) - 1 };
     let mut buf = [0u8; 256];
     let mut hs = [Handle(0); 4];
-    while live != 0 {
+    while live != 0 || p.parked.is_some() || sleep.is_some() {
         let bits = sys::notify_wait(n, FOREVER).unwrap();
+        if let Some(ch) = sleep.filter(|_| bits & (1 << clients.len()) != 0) {
+            loop {
+                match gate.poll(ch, |r| p.sleep(r.op)) {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    Err(e) => {
+                        println!("pcid: S3 channel {e:?}");
+                        // Losing the coordinator cannot unpark PCI.
+                        if e == Error::PeerClosed { sleep = None; let _ = sys::close(ch); }
+                        break;
+                    }
+                }
+            }
+        }
         for (i, &c) in clients.iter().enumerate() {
             if bits & live & 1 << i == 0 {
                 continue;
@@ -343,6 +408,11 @@ pub fn main(b: Bootstrap) -> i32 {
                         let request = Request::decode(&buf[..nb]);
                         if request.is_some_and(|r| r.op == op::RELEASE_FOR_RESTART) {
                             pcid::restart::reply(&hs[..nh], || {
+                                if p.parked.is_some() {
+                                    // restart::reply verified that the old run has actually ended.
+                                    p.owner_lost |= p.functions.iter().any(|f| f.owner == Some(i)) || p.firmware == Some(i);
+                                    return Err(Error::Busy);
+                                }
                                 let (released, retained) = p.release(i);
                                 Ok(if retained == 0 {
                                     pci::ReleaseAll::Released(released)
@@ -365,7 +435,11 @@ pub fn main(b: Bootstrap) -> i32 {
                         }
                     }
                     Err(Error::PeerClosed) => {
-                        p.release(i);
+                        if p.parked.is_some() {
+                            p.owner_lost |= p.firmware == Some(i) || p.functions.iter().any(|f| f.owner == Some(i));
+                        } else {
+                            p.release(i);
+                        }
                         live &= !(1 << i);
                         break;
                     }
