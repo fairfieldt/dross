@@ -15,7 +15,7 @@ class PlatformRecords(unittest.TestCase):
             self.assertFalse(perf.cached_vm_is_ready(record, 'abc'))
             record.write_text(json.dumps({'source': 'abc', 'directory': f'localhost:{folder}',
                                           'image': {'artifacts': {'boot.img': {}}}}))
-            for name in ('disk.img', 'manifest.json', 'init.conf', 'boot.img', 'ssh-client'):
+            for name in ('disk.img', 'manifest.json', 'init.conf', 'apps.conf', 'boot.img', 'ssh-client'):
                 (folder/name).write_bytes(b'test')
             self.assertTrue(perf.cached_vm_is_ready(record, 'abc'))
             self.assertFalse(perf.cached_vm_is_ready(record, 'def'))
