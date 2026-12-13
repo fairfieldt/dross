@@ -68,6 +68,12 @@
 //! seat has no way back to a driver. Movement goes as a mouse's reports, with the wheel when the device has one; a
 //! middle button is passed on as a USB mouse's third button is.
 //!
+//! With the optional private `s3-owner` capability a suspend CHECK requires both devices, including an
+//! acknowledgement of scan enable. PARK verifies the drained, ports-off/IRQs-off controller and delivers
+//! held-input releases before acknowledging. The driver retains its bindings but does not serve, retry or
+//! touch the controller until WAKE or CANCEL restarts it and verifies both devices. There is no global
+//! resume guessed from elapsed time, and no controller self-test.
+//!
 //! # Stopping
 //!
 //! Asked to stop, it lets go of every key and button on the seat, then leaves the controller with neither interrupt

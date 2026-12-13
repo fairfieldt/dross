@@ -93,6 +93,21 @@ pub fn enable<I: Io>(io: &mut I) -> Result<(), Busy> {
 pub fn disable<I: Io>(io: &mut I) -> Result<(), Busy> {
     call2(io, 0x81, 0).map(drop)
 }
+/// Retain the EC's window for _PTS. Wait for the event-off command's last byte too.
+pub fn park<I: Io>(io: &mut I) -> Result<(), Busy> {
+    disable(io)?;
+    wait(io)
+}
+/// Called only after checking the EC's resource registers. Discard any pre-sleep event
+/// before enabling input (the interrupt binding survives but its PIC edge might not).
+pub fn reactivate<I: Io>(io: &mut I, bt: bool) -> Result<(), Busy> {
+    park(io)?;
+    let _ = io.read(0);
+    let _ = io.read(KIND);
+    bluetooth(io, bt)?;
+    enable(io)?;
+    wait(io)
+}
 /// Bluetooth's power.
 pub fn bluetooth<I: Io>(io: &mut I, on: bool) -> Result<(), Busy> {
     call2(io, 0x96, on as u8)?;
@@ -299,6 +314,23 @@ mod tests {
         assert_eq!(io.waited, WAIT_US);
         assert!(io.writes.is_empty(), "nothing written to a busy controller");
     }
+    #[test]
+    fn park_waits_for_the_final_byte_and_resume_replays_policy_before_input() {
+        let mut io = fake(3);
+        park(&mut io).unwrap();
+        assert_eq!(io.busy, 0);
+        assert_eq!(io.writes, [(4, 0x81), (0, 0)]);
+        for on in [true, false] {
+            io.writes.clear();
+            reactivate(&mut io, on).unwrap();
+            assert_eq!(io.writes, [(4, 0x81), (0, 0), (4, 0x96), (0, u8::from(on)), (4, 0x82), (4, 0x82), (4, 0x81), (0, 0xff), (4, 0x82)]);
+            assert_eq!(io.busy, 0);
+        }
+        let mut io = fake(u32::MAX);
+        assert_eq!(reactivate(&mut io, true), Err(Busy));
+        assert_eq!(io.writes, [(4, 0x81)], "no policy/enable commands after an incomplete disable");
+    }
+
     #[test]
     fn answers_come_from_port_1() {
         let mut io = fake(0);

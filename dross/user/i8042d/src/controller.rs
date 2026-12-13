@@ -176,6 +176,7 @@ pub struct Controller<B: Bus> {
     serving: u8,
     keys: Keyboard,
     keyboard: KeyboardFound,
+    scanning_ack: bool,
     stream: Stream,
     pointer_port: bool,
     overruns: u32,
@@ -187,11 +188,22 @@ impl<B: Bus> Controller<B> {
     /// Takes the controller as an earlier owner left it (the BIOS, or a run of this driver that stopped or died at
     /// any point) and sets up both devices. On return both report and both can interrupt.
     pub fn start(bus: B, sink: &mut impl Sink) -> Result<Self, Fault> {
+        Self::setup(bus, sink, false)
+    }
+
+    /// As at startup, but also verify the controller will retain the interrupt/translation bits
+    /// before reopening the clocks. A controller that only works by polling isn't a successful wake.
+    pub fn reactivate(bus: B, sink: &mut impl Sink) -> Result<Self, Fault> {
+        Self::setup(bus, sink, true)
+    }
+
+    fn setup(bus: B, sink: &mut impl Sink, waking: bool) -> Result<Self, Fault> {
         let mut this = Self {
             bus,
             serving: 0,
             keys: Keyboard::default(),
             keyboard: KeyboardFound::Silent,
+            scanning_ack: false,
             stream: Stream::idle(),
             pointer_port: false,
             overruns: 0,
@@ -228,6 +240,15 @@ impl<B: Bus> Controller<B> {
         if this.pointer_port {
             this.serving = this.serving & !POINTER_OFF | POINTER_INTERRUPT;
         }
+        if waking {
+            // A device byte can masquerade as the CCB if clocks run during the readback.
+            let inhibit = this.serving | KEYBOARD_OFF | POINTER_OFF;
+            this.configure(inhibit)?;
+            let mask = TRANSLATE | KEYBOARD_OFF | POINTER_OFF | KEYBOARD_INTERRUPT | POINTER_INTERRUPT;
+            if this.configuration()? & mask != inhibit & mask {
+                return Err(Fault::Stuck);
+            }
+        }
         // Not read back: the keyboard may be typing by now, and a key would pass for the answer.
         this.configure(this.serving)?;
         if this.pointer_port {
@@ -254,6 +275,12 @@ impl<B: Bus> Controller<B> {
     /// BIOS answering in the controller's place (`crate`, "Before the USB driver").
     pub fn whole(&self) -> bool {
         self.keyboard == KeyboardFound::Answers && matches!(self.pointer(), PointerFound::Plain | PointerFound::Wheel)
+    }
+
+    /// A partial boot remains usable, but a missing keyboard scan-enable acknowledgement
+    /// must not pass suspend preflight or be reported as a successful wake.
+    pub fn sleep_ready(&self) -> bool {
+        self.whole() && self.scanning_ack
     }
 
     /// How many bytes the devices sent that were thrown away, unread, while they were set up: what was on its way
@@ -294,11 +321,11 @@ impl<B: Bus> Controller<B> {
         sink.released(true, true);
         let quiet = (self.serving | KEYBOARD_OFF | POINTER_OFF) & !(KEYBOARD_INTERRUPT | POINTER_INTERRUPT);
         let held = self.configure(quiet).and_then(|()| self.configuration());
-        self.drain();
+        let drained = self.drain();
         match held {
             Ok(held) => {
                 sink.log(format_args!("controller left quiet: configuration {held:#04x}"));
-                held & (KEYBOARD_INTERRUPT | POINTER_INTERRUPT) == 0
+                drained && held & (KEYBOARD_INTERRUPT | POINTER_INTERRUPT | KEYBOARD_OFF | POINTER_OFF) == KEYBOARD_OFF | POINTER_OFF
             }
             Err(fault) => {
                 sink.log(format_args!("controller could not be left quiet: {fault:?}"));
@@ -357,7 +384,8 @@ impl<B: Bus> Controller<B> {
         // Num Lock indicator: left lit by the BIOS, it would turn letters into digits.
         self.set(Device::Keyboard, INDICATORS, 0, sink);
         self.set(Device::Keyboard, TYPEMATIC, TYPEMATIC_SLOWEST, sink);
-        if self.send(Device::Keyboard, ENABLE, ACKNOWLEDGE_NS, sink) != Answer::Acknowledged {
+        self.scanning_ack = self.send(Device::Keyboard, ENABLE, ACKNOWLEDGE_NS, sink) == Answer::Acknowledged;
+        if !self.scanning_ack {
             sink.log(format_args!("keyboard: did not acknowledge being told to scan"));
         }
     }
@@ -835,6 +863,29 @@ mod tests {
             assert_eq!(machine.status() & 1, 0, "nothing left in the output buffer");
         });
         assert_eq!(seen.reports.len(), 3);
+    }
+
+    #[test]
+    fn sleep_reactivation_requires_devices_to_answer_again_after_controller_state_is_lost() {
+        let (wire, mut controller, mut seen) = started(Machine::pc());
+        assert!(controller.sleep_ready());
+        assert!(controller.stop(&mut seen));
+        // Stand-in for controller defaults replacing our quiet CCB during S3.
+        wire.with(|m| *m = Machine::pc());
+        let mut back = Controller::reactivate(wire.clone(), &mut seen).unwrap();
+        assert!(back.sleep_ready());
+        wire.with(|m| {
+            m.keys(at(1), &[0x1e, 0x9e]);
+            m.moves(at(3), 0, 3, 2, 0);
+        });
+        run(&wire, &mut back, &mut seen, 20);
+        assert_eq!(seen.keys(), [vec![4], vec![]]);
+        assert_eq!(seen.packets, [MOVED]);
+        assert!(back.stop(&mut seen));
+        wire.with(|m| *m = Machine::pc().mute_keyboard());
+        assert!(!Controller::reactivate(wire.clone(), &mut seen).unwrap().sleep_ready());
+        wire.with(|m| *m = Machine { irq_bits_ignored: true, ..Machine::pc() });
+        assert!(matches!(Controller::reactivate(wire, &mut seen), Err(Fault::Stuck)));
     }
 
     #[test]
