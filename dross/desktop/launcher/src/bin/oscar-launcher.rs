@@ -27,7 +27,10 @@ extern crate alloc;
 #[path = "../../../native/src/session_spawn_native.rs"]
 mod spawn;
 use alloc::{format, string::String, vec::Vec};
-use dross_abi::rights;
+use dross_abi::{rights, trace::launch_phase};
+fn launch_mark(phase: u32, bytes: u32) {
+    sys::trace_mark(dross_abi::trace::LAUNCH, phase, bytes, 0);
+}
 use dross_rt::{
     Error, Handle,
     bootstrap::{Bootstrap, Builder},
@@ -793,6 +796,7 @@ impl Desktop<'_> {
 
     /// Starts native program `name` from `image` (spawn::native), lent the toolkit it was linked against.
     fn spawn_native(&mut self, image: Handle, name: &str, boot: Builder, owners: Vec<OwnedHandle>) -> Result<Handle, Error> {
+        launch_mark(launch_phase::TOOLKIT, 0);
         let toolkit = self.toolkit_for(image);
         spawn::native(image, name, toolkit, boot, owners)
     }
@@ -901,6 +905,7 @@ impl Desktop<'_> {
                 };
                 // SAFETY: the mapping just made holds `size` >= `length` bytes, and nothing else has it yet; the slice
                 // is gone before the unmap.
+                launch_mark(launch_phase::IMAGE_READ, length as u32);
                 let read = file.read_exact_at(0, unsafe { core::slice::from_raw_parts_mut(at as *mut u8, length) }, deadline);
                 let _ = sys::vm_unmap(at, size);
                 // The whole file: nothing after the length it gave.
@@ -1228,6 +1233,7 @@ impl Desktop<'_> {
         ended
     }
     fn start_app(&mut self, entry: &App) -> Result<(), Error> {
+        launch_mark(launch_phase::START, 0);
         // The browser is a supervised local-page application. Its fixed route
         // deliberately bypasses generic file/grant/argument inheritance.
         if entry.program == "oscar-browser-window" &&
@@ -1393,11 +1399,13 @@ impl Desktop<'_> {
             }
         }
         let program = entry.program.as_str();
+        launch_mark(launch_phase::IMAGE, 0);
         let shipped = self.shipped(program);
         let source = self.shipped_source.take();
         let image = shipped
             .or_else(|| self.module(program))
             .ok_or(Error::InvalidArgs)?;
+        launch_mark(launch_phase::IMAGE_READY, 0);
         let started = self.run(entry, boot, owners, image, graphics);
         if let Some(memory) = shipped {
             let _ = sys::close(memory);
@@ -2181,6 +2189,7 @@ impl Desktop<'_> {
     /// The shell's `open NAME`: starts the app by its catalog name (or program) in the user's session, with the same
     /// grants as when it is chosen here. 0, or the Error it failed with as i32.
     fn open_from_shell(&mut self, request: &shell_grant::Request) -> i32 {
+        launch_mark(launch_phase::CATALOG, 0);
         self.refresh();
         let Some(entry) = self.available.iter().find(|e| e.command == request.reach || e.program == request.reach).cloned() else {
             println!("launcher: open {} from a shell (pid {}): no such app", request.reach, request.pid);

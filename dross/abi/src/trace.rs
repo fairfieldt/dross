@@ -52,6 +52,21 @@ pub const CURSOR: u32 = 14;
 /// the injector marks its scripts' MARK and END steps as INJECTED's.
 pub const SCENARIO: u32 = 20;
 
+/// Desktop launch boundaries (guest monotonic clock). id = launch_phase; arg = byte count at IMAGE_READ,
+/// shell request id at REQUEST. Anonymous events: correlate only a single foreground launch at a time.
+pub const LAUNCH: u32 = 21;
+pub mod launch_phase {
+    pub const REQUEST: u32 = 1;
+    pub const CATALOG: u32 = 2;
+    pub const START: u32 = 3;
+    pub const IMAGE: u32 = 4;
+    pub const IMAGE_READ: u32 = 5;
+    pub const IMAGE_READY: u32 = 6;
+    pub const TOOLKIT: u32 = 7;
+    pub const SPAWN: u32 = 8;
+    pub const SPAWNED: u32 = 9;
+}
+
 /// INPUT's and SEAT's kinds.
 pub const KIND_KEY: u32 = 1;
 pub const KIND_MOTION: u32 = 2;
