@@ -5,6 +5,9 @@ use crate::function::{COMMAND_DRIVER_BITS, COMMAND_MASTER, ConfigSpace};
 use crate::pc_rules::ALI_M1533;
 use alloc::vec::Vec;
 
+#[path = "sleep/rtl8139.rs"]
+pub mod rtl8139;
+
 const PIIX3: u32 = 0x7000_8086;
 const I440FX: u32 = 0x1237_8086;
 const BARS: [u16; 7] = [0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x30];

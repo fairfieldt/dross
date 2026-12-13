@@ -5,6 +5,10 @@ the other to the PC configuration-port broker as `s3-owner`. This is a
 private VSP1 participant, not a PCI client request. Without the channel
 the normal PC dispatch/restart path needs no power coordinator.
 
+Before serving clients pcid may relinquish the [unused Sony LAN's BME](RTL8139-SLEEP.md)
+only after proving the device's engines and buffer registers unused. This is
+not a CHECK/PARK BME exemption.
+
 * CHECK is read-only. An open function must belong to a line wired to an
   `s3-owner`; no unowned bus master may be enabled. A configured, empty
   Ricoh CardBus bus range (at most 8 buses) is supported; a card or an

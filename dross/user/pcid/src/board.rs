@@ -141,6 +141,27 @@ fn ancestors(functions: &[Function], bus: &mut Bus, bdf: u16) -> Vec<u16> {
 }
 
 impl Pcid {
+    // Not a driver takeover. On the identified Sony the one pre-client call
+    // can relinquish firmware's unused permission. Every S3 phase is read-only
+    // w.r.t. this endpoint and rejects a changed engine/permission.
+    fn unused_lan(&mut self, phase: pcid::pc_sleep::rtl8139::Phase) -> Result<(), Fault> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Bus::Pc(host) = &mut self.bus {
+            use pcid::pc_sleep::rtl8139::{BDF, examine};
+            let Some(f) = self.functions.iter().find(|f| f.info.bdf == BDF
+                && f.info.vendor == 0x10ec && f.info.device == 0x8139) else { return Ok(()) };
+            if !self.functions.iter().any(|f| f.info.bdf == 0 && f.info.vendor == 0x1279 && f.info.device == 0x0395) {
+                return Ok(()); // in particular, not the vaio-vm's emulated NIC
+            }
+            let resource = f.resources[0];
+            return examine(host, &f.info, f.owner.is_some() || f.broker.is_some(), phase,
+                |base, count| dross_rt::port::Ports::claim(resource, base, count).map_err(|_| "RTL ports denied"),
+                |tcr, s| println!("pcid: 00:0b.0 RTL TCR={tcr:08x} DMA sample {s:x?}")).map_err(|why| Fault(BDF, why));
+        }
+        let _ = phase;
+        Ok(())
+    }
+
     fn sleep(&mut self, op: Op) -> Status {
         let inventory: Vec<_> = self.functions.iter().map(|f| Expected {
             bdf: f.info.bdf, id: u32::from(f.info.device) << 16 | u32::from(f.info.vendor),
@@ -148,7 +169,7 @@ impl Pcid {
             class: f.info.class, opened: f.owner.is_some(),
             participant: f.owner.is_some_and(|i| self.participants & (1 << i) != 0),
         }).collect();
-        let result = match op {
+        let result = self.unused_lan(pcid::pc_sleep::rtl8139::Phase::Verify).and_then(|()| match op {
             Op::Check | Op::Park => Snapshot::read(&mut self.bus, &inventory, op == Op::Check)
                 .and_then(|state| {
                     state.valid_routes(&inventory)?;
@@ -162,7 +183,7 @@ impl Pcid {
                 if result.is_ok() { self.parked = None; }
                 result
             }
-        };
+        });
         match result {
             Ok(()) => Status::Done,
             Err(Fault(bdf, why)) => {
@@ -379,6 +400,11 @@ pub fn main(b: Bootstrap) -> i32 {
         }
     }
     let n = sys::notify_create().unwrap();
+    if sleep.is_some() {
+        if let Err(Fault(bdf, why)) = p.unused_lan(pcid::pc_sleep::rtl8139::Phase::BeforeClients) {
+            println!("pcid: unused NIC {}: {why}; no S3 until proven idle", pci::bdf_string(bdf));
+        }
+    }
     let mut gate = Gate::default();
     if let Some(ch) = sleep {
         sys::channel_bind(ch, n, 1 << clients.len()).unwrap();
