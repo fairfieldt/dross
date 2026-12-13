@@ -157,9 +157,10 @@ drivers = [
     # surface at the end of video memory, served to the window server as its scanout; the CRTC's hardware cursor,
     # which shows the window server's pointer (`cursor`), so that moving it composes and copies nothing; and the 2D
     # engine (`engine`), which fills and copies in video memory for the window server, from windows' pixels it keeps in
-    # the video memory between the kernel's console (`%console-stride`, `%console-height`) and the cursor.
+    # the video memory below the cursor: from the start once the window server says HELLO, when radeond takes the
+    # kernel's console off it (`display`), and from the console's end (`%console-stride`, `%console-height`) before.
     "physical vbios 0xc0000 0x10000",
-    "service radeond @scanout=scanout @cursor=cursor @engine=engine @boot-log=boot-log @vbios=vbios %console-stride=$display-stride %console-height=$display-height",
+    "service radeond @scanout=scanout @cursor=cursor @engine=engine @display=display @boot-log=boot-log @vbios=vbios %console-stride=$display-stride %console-height=$display-height",
     # The ALi M5451 and its AC'97 codec (user/audiod, `m5451`): the panel's speakers, the headphone jack and the built-in
     # microphone. audiod registers `audio` (`audioadmin`), which programs reach through the views the launcher has the
     # broker make, and `microphone` with `microphone/state` (`micadmin`); settingsd sets the volume, which the codec

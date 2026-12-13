@@ -64,9 +64,9 @@ drivers = [
     # the VAIO panel's 1280x600 (user/radeond/tests/qemu.conf), on a surface at the end of video memory. %depth=18 is
     # what the machine's LVDS_GEN_CNTL says of its panel: 16-bit pixels, and the session composing at 16 bits, as there.
     # The 2D engine as vaio.toml's, in the VAIO's 8 MB of QEMU's 16 (`%vram`), so that the heap for windows is the
-    # machine's.
+    # machine's, the kernel's console's memory (GRUB's VBE framebuffer at the start of video memory) included.
     "physical vbios 0xc0000 0x10000",
-    "service radeond @scanout=scanout @engine=engine @boot-log=boot-log @vbios=vbios %width=1280 %height=600 %depth=18 %vram=8388608 %console-stride=$display-stride %console-height=$display-height",
+    "service radeond @scanout=scanout @engine=engine @display=display @boot-log=boot-log @vbios=vbios %width=1280 %height=600 %depth=18 %vram=8388608 %console-stride=$display-stride %console-height=$display-height",
     # The VAIO's audio line as it is (vaio.toml), so this graph and its memory are the machine's. QEMU has no ALi M5451:
     # audiod says so, gives settingsd no volume and waits for its stop; programs run silent and the Recorder says it
     # has no microphone.

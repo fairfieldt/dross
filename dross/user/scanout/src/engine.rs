@@ -14,6 +14,12 @@
 //! waits for: the reply (`Done`) comes once the engine has finished writing, so what the CPU writes or reads in video
 //! memory after it can't race the engine. The scanout keeps its own channel; this one is optional beside it.
 //!
+//! A driver's run serves RUN only after a HELLO of its own: a RUN before one is refused with ESTALE. A driver that
+//! restarted may lend different memory, and what the client kept in the old (its windows' pixels) may be gone, so the
+//! client says HELLO again and starts its heap afresh. radeond, for one, lends the kernel's console's memory with the
+//! rest from the first HELLO, when the window server has the display, and the console draws there again in the gap
+//! while a run restarts.
+//!
 //! Served by radeond on the RV100 (the VAIO's Mobility M6); windowd uses it when its session is given the channel
 //! (desktop/core/src/accel.rs draws through it).
 extern crate alloc;
@@ -35,6 +41,8 @@ pub const MAX_COORDINATE: u32 = 8191;
 pub const EINVAL: i32 = -22;
 pub const ENODEV: i32 = -19;
 pub const EIO: i32 = -5;
+/// RUN before this run of the driver had a HELLO: say HELLO again.
+pub const ESTALE: i32 = -116;
 
 /// Where an op draws or reads: the scanout, or a surface in the heap `offset` bytes in, `pitch` bytes a line, or one in
 /// the staging memory (`STAGING` set in the offset).

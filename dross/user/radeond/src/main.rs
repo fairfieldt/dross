@@ -42,6 +42,13 @@
 //! `%console-stride` and `%console-height` (the kernel's display, `$display-stride` and `$display-height`) give the
 //! firmware framebuffer's size, which the heap keeps clear of; without them it is taken to be the surface's.
 //!
+//! The console's memory. Given the kernel's display (`@display=display`), radeond takes the firmware framebuffer back
+//! for the heap once the window server owns the screen: at the engine's first HELLO it maps a page of the display,
+//! which stops the kernel's console drawing there (an emergency still draws), and the heap starts at video memory's
+//! first byte (3000 KiB more on the VAIO's 1280x600 at 32 bits). The page stays mapped for radeond's run, so a
+//! restarted radeond starts its heap at the start again. A driver's run serves RUN only after a HELLO of its own: the
+//! window server says HELLO again after a RUN fails, and draws everything again into an empty heap.
+//!
 //! init.conf, the window server's line taking the other ends of `scanout`, `cursor` and `engine`:
 //!
 //! ```text
@@ -49,7 +56,7 @@
 //! channel scanout
 //! channel cursor
 //! channel engine
-//! service radeond @scanout=scanout @cursor=cursor @engine=engine @boot-log=boot-log @vbios=vbios %console-stride=$display-stride %console-height=$display-height
+//! service radeond @scanout=scanout @cursor=cursor @engine=engine @display=display @boot-log=boot-log @vbios=vbios %console-stride=$display-stride %console-height=$display-height
 //! ```
 //!
 //! and on a card with no panel, `%width=W %height=H` and maybe `%depth=18` on the service line
@@ -508,10 +515,34 @@ struct Engine {
     qemu: bool,
     /// HOST_PATH_CNTL as found (Linux's `hdp_cntl`), for invalidating the host path's read buffer after each run.
     host_path: u32,
+    /// The kernel's console's memory at the start of video memory, which the heap takes from the first HELLO.
+    reclaim: Option<Reclaim>,
+    /// This run has had a HELLO: RUN before one is refused (scanout::engine::ESTALE).
+    greeted: bool,
     runs: u64,
     ops: u64,
     ns: u64,
     most_ns: u64,
+}
+
+/// What radeond needs to give the window server the memory the kernel's console draws in, at the start of video
+/// memory: the firmware's framebuffer, which mapped anywhere keeps the kernel's log off it (the kernel's
+/// `fbcon::Claim`), and video memory's grant, to lend the heap again from the start.
+struct Reclaim {
+    display: Handle,
+    grant: Handle,
+    physical: u64,
+}
+impl Reclaim {
+    /// Takes the console's memory: the kernel's log stays off it from now until this run ends (radeond never unmaps
+    /// it), and the heap grows down to the start of video memory. The new heap's memory and place.
+    fn claim(&self, heap: &engine::Heap) -> Result<(Handle, engine::Heap), String> {
+        let whole = engine::Heap { offset: 0, bytes: heap.offset + heap.bytes };
+        sys::vm_map(self.display, 0, 4096, 0, vm::READ).map_err(|error| format!("mapping the console: {error:?}"))?;
+        let memory = sys::mem_physical(self.grant, self.physical, whole.bytes)
+            .map_err(|error| format!("heap memory: {error:?}"))?;
+        Ok((memory, whole))
+    }
 }
 
 /// How long the engine may take to take an op or to finish a run before radeond resets it.
@@ -519,7 +550,7 @@ const ENGINE_LIMIT_NS: u64 = 250_000_000;
 
 impl Engine {
     fn start(chip: &'static Chip, layout: engine::Layout, memory: Handle, staging: Option<&Staging>, display: &Display,
-             qemu: bool) -> Engine {
+             qemu: bool, reclaim: Option<Reclaim>) -> Engine {
         let heap = scanout::engine::Heap {
             bytes: layout.heap.bytes as u32,
             width: display.width,
@@ -531,7 +562,8 @@ impl Engine {
         };
         let layout = engine::Layout { staging: staging.map(|staging| staging.aperture.start), ..layout };
         let engine = Engine { chip, layout, heap, memory, staging: staging.map(|staging| staging.memory), scanout: display.pixels, qemu,
-                              host_path: chip.read(engine::reg::HOST_PATH_CNTL), runs: 0, ops: 0, ns: 0, most_ns: 0 };
+                              host_path: chip.read(engine::reg::HOST_PATH_CNTL), reclaim: reclaim.filter(|_| layout.heap.offset != 0),
+                              greeted: false, runs: 0, ops: 0, ns: 0, most_ns: 0 };
         // A run that ended mid-op leaves the engine to finish it; one that doesn't is reset.
         if !engine.idle() {
             println!("radeond: engine: busy at the start (RBBM_STATUS {:#x}); resetting it",
@@ -540,6 +572,23 @@ impl Engine {
         }
         engine.defaults();
         engine
+    }
+    /// A HELLO: RUN is served from now on, and the first takes the console's memory into the heap if it can (the window
+    /// server has the display by now, so the kernel's console isn't seen; nothing has the heap yet).
+    fn greet(&mut self) {
+        self.greeted = true;
+        let Some(reclaim) = self.reclaim.take() else { return };
+        match reclaim.claim(&self.layout.heap) {
+            Ok((memory, whole)) => {
+                println!("radeond: engine: the kernel's console off the first {} KiB of video memory, which the heap \
+                          takes: {} KiB from the window server's first HELLO", self.layout.heap.offset / 1024,
+                         whole.bytes / 1024);
+                let _ = sys::close(core::mem::replace(&mut self.memory, memory));
+                self.layout.heap = whole;
+                self.heap.bytes = whole.bytes as u32;
+            }
+            Err(why) => println!("radeond: engine: the console's memory stays the kernel's: {why}"),
+        }
     }
     /// RADEONEngineRestore's registers, and RB3D_CNTL cleared as RADEONEngineInit does on a chip before the R300.
     fn defaults(&self) {
@@ -734,6 +783,7 @@ fn engine_requests(channel: Handle, engine: &mut Engine, bytes: &mut Vec<u8>) ->
         };
         let written = match scanout::engine::decode(&bytes[..n]) {
             Some(scanout::engine::Request::Hello) => {
+                engine.greet();
                 let lend = |memory| sys::dup(memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER);
                 let staging = engine.staging.map(lend).transpose();
                 match (lend(engine.memory), staging) {
@@ -746,6 +796,10 @@ fn engine_requests(channel: Handle, engine: &mut Engine, bytes: &mut Vec<u8>) ->
                         sys::channel_write(channel, &scanout::engine::EIO.to_le_bytes(), &[])
                     }
                 }
+            }
+            Some(scanout::engine::Request::Run(_)) if !engine.greeted => {
+                let done = scanout::engine::Done { status: scanout::engine::ESTALE, done: 0, ns: 0 };
+                sys::channel_write(channel, &done.encode(), &[])
             }
             Some(scanout::engine::Request::Run(ops)) => {
                 let done = engine.run(ops);
@@ -944,7 +998,9 @@ fn main(boot: Handle) -> i32 {
                         }
                     }
                 };
-                let engine = Engine::start(chip, layout, memory, staging.as_ref(), display, qemu);
+                // The kernel's console's memory, which the heap takes once the window server has the display.
+                let reclaim = b.handle("display").map(|display| Reclaim { display, grant, physical: bar.phys });
+                let engine = Engine::start(chip, layout, memory, staging.as_ref(), display, qemu, reclaim);
                 println!("radeond: engine: a heap of {} KiB at {:#x}, below the cursor; video memory at {base:#x} for the \
                           engine (MC_FB_LOCATION {location:#x}){}", heap.bytes / 1024, heap.offset,
                          if qemu { "; on QEMU, rewriting a byte a page of what it writes on the surface" } else { "" });

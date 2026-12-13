@@ -399,9 +399,14 @@ fn exercise(engine: Handle, heap: &Heap) {
     assert!(a.read(heap) == model, "nothing ran of a refused RUN");
 }
 
-/// After a restart or a crash: the new run's staging memory, from a new HELLO, at work; the pattern drawn again.
+/// After a restart or a crash: the new run refuses RUN until a HELLO of its own; then its heap, and its staging memory
+/// if it lends any, at work, and the pattern drawn again.
 fn again(engine: Handle, surface: &Surface, after: &str) {
+    let refused = run(engine, &[Op::Fill { to: Target::SCANOUT, area: area(0, 0, 1, 1), color: 0 }]);
+    assert_eq!((refused.status, refused.done), (scanout::engine::ESTALE, 0), "RUN before a HELLO after the {after}");
     let heap = hello(engine);
+    exercise(engine, &heap);
+    println!("radeond-check: engine: at work after the {after}, once a RUN before its HELLO was refused");
     if let Some(staging) = heap.staging {
         let (in_heap, on_screen, ..) = staged(engine, &heap, surface, staging);
         assert_eq!((in_heap, on_screen), (0, 0), "pixels copied wrong from system memory after the {after}");
@@ -531,9 +536,7 @@ fn main(boot: Handle) -> i32 {
     initctl(&b, initctl::Op::Memory);
 
     initctl(&b, initctl::Op::Restart);
-    if let Some((engine, heap)) = &engine {
-        exercise(*engine, heap);
-        println!("radeond-check: engine: at work after the restart");
+    if let Some((engine, _)) = &engine {
         again(*engine, &surface, "restart");
     }
     let resumed = present(channel);
@@ -553,9 +556,7 @@ fn main(boot: Handle) -> i32 {
         .filter(|&(x, y)| unsafe { surface.read(x, y) } != surface.expected(x, y))
         .count();
     assert_eq!(changed, 0, "pixels changed by the crash and restart");
-    if let Some((engine, heap)) = &engine {
-        exercise(*engine, heap);
-        println!("radeond-check: engine: at work after the crash");
+    if let Some((engine, _)) = &engine {
         again(*engine, &surface, "crash");
     }
     let frame = present(channel);

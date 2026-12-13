@@ -44,8 +44,15 @@ impl Accelerated {
         sys::channel_write(channel, &wire::HELLO.to_le_bytes(), &[]).map_err(|e| format!("HELLO: {e:?}"))?;
         let mut reply = [0u8; wire::Heap::REPLY];
         let mut handles = [Handle(0); 2];
-        let (n, nh) = sys::channel_read(channel, &mut reply, &mut handles, sys::after_ms(HELLO_MS))
-            .map_err(|e| format!("no answer to HELLO: {e:?}"))?;
+        // A RUN that timed out may still be answered, before the HELLO is: its DONE is shorter than a heap.
+        let deadline = sys::after_ms(HELLO_MS);
+        let (n, nh) = loop {
+            match sys::channel_read(channel, &mut reply, &mut handles, deadline) {
+                Ok((n, 0)) if n == wire::Done::REPLY => continue,
+                Ok(read) => break read,
+                Err(e) => return Err(format!("no answer to HELLO: {e:?}")),
+            }
+        };
         let heap = wire::Heap::decode(&reply[..n]);
         let heap = match (heap, nh) {
             // Staging memory isn't used yet: windows' changes go into the heap with the CPU.
@@ -111,6 +118,13 @@ impl Accelerated {
             times: Times::new("engine"),
         })
     }
+    /// Says HELLO again on the same channel, for a driver that restarted (it refuses RUN until then, and its heap may
+    /// be new, what was kept in the old gone) or an engine that failed: an empty heap, mapped afresh.
+    pub fn again(self, display: &Display, server: &Server) -> Result<Self, String> {
+        let channel = self.driver.channel;
+        drop(self);
+        Self::start(channel, display, server)
+    }
     /// Draws what changed and shows it: the rectangles redrawn, or None if the engine failed, when what's on the screen
     /// is unknown.
     pub fn render(&mut self, server: &mut Server, display: &mut Display) -> Option<Vec<Rect>> {
@@ -124,6 +138,12 @@ impl Accelerated {
         let counts = result.unwrap_or_else(|counts| counts);
         self.times.frame(sys::clock().saturating_sub(start), self.driver.engine_ns, counts, self.accel.used_bytes());
         ok.then_some(damage)
+    }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        let _ = sys::vm_unmap(self.at as u64, self.heap.bytes as u64);
     }
 }
 
