@@ -460,7 +460,80 @@ impl<H: Hw> Channel<H> {
         stopped
     }
 
-    /// The most sectors one command to `device` moves: what the engine's buffer holds, for a disk driven by DMA.
+    /// Not the live restart path: retain clients, generations and DMA allocations. A
+    /// firmware resume does not inherit the transfer-mode proof from boot. Retire the old
+    /// proof and use a real sector as a PIO liveness/media check before requalifying DMA.
+    pub fn sleep_ready(&self, clients: [bool; 2]) -> bool {
+        clients != [false; 2] && (0..2).all(|d| match self.positions[d] {
+            Position::Disk(drive) => !drive.given_up && self.qualified(d),
+            Position::Empty => !clients[d],
+            Position::Refused(_) => false,
+        })
+    }
+
+    pub fn sleep_park(&mut self) -> Result<[[u8; SECTOR]; 2], Error> {
+        self.stop_dma();
+        let mut media = [[0; SECTOR]; 2];
+        for (d, sector) in media.iter_mut().enumerate() {
+            if matches!(self.positions[d], Position::Disk(_)) {
+                self.read(d, 0, sector)?;
+            }
+        }
+        let resets = self.counts.resets;
+        let stopped = self.stop([true; 2]);
+        // Recovery of the second position resets the first, undoing its park.
+        if stopped.flushed && stopped.parked && stopped.quiet && self.counts.resets == resets {
+            Ok(media)
+        } else {
+            Err(Error::GivenUp)
+        }
+    }
+
+    /// Reset also undoes nIEN/standby on a cancelled sleep. Do not adopt a replacement
+    /// drive or use the old write-cache/multiple-mode settings after reset.
+    pub fn sleep_restore(&mut self, media: &[[u8; SECTOR]; 2]) -> Result<(), Error> {
+        self.reset();
+        let found = [0, 1].map(|d| self.find(d));
+        for (d, kind) in found.into_iter().enumerate() {
+            match (self.positions[d], kind) {
+                (Position::Disk(before), Ok(Kind::Disk)) => {
+                    let after = self.identify(d)?.map_err(|_| Error::Changed)?;
+                    if !before.identity.same_disk(&after) { return Err(Error::Changed); }
+                    let multiple = self.prepare(d, &after, before.multiple)?;
+                    self.positions[d] = Position::Disk(Drive { identity: after, multiple, given_up: false, udma: None });
+                    let mut actual = [0; SECTOR];
+                    let irq = self.counts.interrupts;
+                    self.read(d, 0, &mut actual)?;
+                    if actual != media[d] || self.counts.interrupts == irq { return Err(Error::Changed); }
+                }
+                (Position::Empty, Err(Position::Empty)) => {}
+                _ => return Err(Error::Changed),
+            }
+        }
+        Ok(())
+    }
+
+    /// Once PCI and both media have been revalidated, repeat the entire boot
+    /// DMA proof. A prior write proof cannot qualify new writes after sleep.
+    pub fn sleep_dma(&mut self, before: [Option<u8>; 2]) -> bool {
+        self.write_proofs = [WriteProof::default(); 2];
+        for d in 0..2 {
+            if before[d].is_some() {
+                self.configure_dma(d);
+                if !self.qualified(d) || self.dma_modes()[d] != before[d] {
+                    self.stop_dma();
+                    return false;
+                }
+            }
+        }
+        self.dma_modes() == before
+    }
+
+    pub fn dma_modes(&self) -> [Option<u8>; 2] {
+        self.positions.map(|p| if let Position::Disk(drive) = p { drive.udma } else { None })
+    }
+
+    /// The most sectors one command to a disk moves.
     fn most(&mut self, device: usize) -> usize {
         match self.positions[device] {
             Position::Disk(Drive { udma: Some(_), .. }) => self.engine().buffer().len() / SECTOR,
@@ -682,7 +755,10 @@ impl<H: Hw> Channel<H> {
             Err(why) => return self.hw.log(format_args!("{}: programmed I/O: {why}", NAMES[device])),
         };
         if let Modes::Set(_) = modes {
-            engine.set_mode(device, Some(mode));
+            if !engine.set_mode(device, Some(mode)) {
+                engine.set_mode(device, None);
+                return self.hw.log(format_args!("{}: controller timing not verified, programmed I/O", NAMES[device]));
+            }
             let taken = self.no_data(device, &Task::set_udma(mode), SETUP_NS).and_then(|()| match self.identify(device)? {
                 Ok(now) if now.same_disk(&drive.identity) => Ok(now.udma_now),
                 _ => Err(Error::Changed),

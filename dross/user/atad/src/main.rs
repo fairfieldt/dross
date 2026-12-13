@@ -58,6 +58,7 @@
 extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 use atad::ali;
+use dross_rt::protocol::vaio_sleep::{Gate, Op, Status};
 use atad::channel::{BSY, Channel, DRQ, Drive, Hw, NAMES, Position, Reach, Wait};
 use atad::dma::{self, BusMaster, Modes};
 use atad::identify::SECTOR;
@@ -275,6 +276,46 @@ impl Engine {
         Ok(engine)
     }
 
+    // VAIO physical: only the compatibility-mode M5229 C4 with our existing BAR
+    // and neither channel moving data. pcid restores decode with BME clear first.
+    fn sleep_safe(&self, parked: bool) -> bool {
+        let read = |at, size| self.function.config_read(at, size).ok();
+        self.port == 0 && matches!(self.controller, Controller::Ali)
+            && read(0, 4) == Some((u32::from(ali::DEVICE) << 16) | u32::from(ali::VENDOR))
+            && read(8, 4) == Some(0x0101_a000 | u32::from(ali::C4))
+            && read(0x20, 4).is_some_and(|v| v == (u32::from(self.ports.base()) | 1))
+            && read(PCI_COMMAND, 2).is_some_and(|v| v != 0xffff && v & IO_DECODING != 0 && (!parked || v & BUS_MASTER == 0))
+            && self.ports.count() >= 16
+            && ali::sleep_engines_idle(
+                self.ports.read8(ENGINE_COMMAND), self.ports.read8(ENGINE_STATUS),
+                self.ports.read8(8 + ENGINE_COMMAND), self.ports.read8(8 + ENGINE_STATUS), self.ports.read32(8 + ENGINE_TABLE),
+            )
+    }
+
+    /// Registers that affect PIO/cable/DMA qualification. Do not use BIOS port
+    /// timings after sleep unless they match the parked controller's. Restore
+    /// only the setup bytes this driver itself programs (not the BIOS timings).
+    fn sleep_setup(&self) -> Option<[u8; 9]> {
+        let mut v = [0; 9];
+        for (out, at) in v.iter_mut().zip([0x4a, 0x4b, 0x53, 0x54, 0x56, 0x58, 0x59, 0x5a, 0x5b]) {
+            *out = self.function.config_read(at, 1).ok()? as u8;
+        }
+        Some(v)
+    }
+
+    fn resume_setup(&self, saved: [u8; 9]) -> bool {
+        let Some(now) = self.sleep_setup() else { return false };
+        if now[5..] != saved[5..] || ali::chipset([now[0], now[1], now[2]]) != saved[..3] {
+            return false;
+        }
+        for (i, at) in [0x4a, 0x4b, 0x53, 0x54, 0x56].into_iter().enumerate() {
+            if now[i] != saved[i] && self.function.config_write(at, 1, u32::from(saved[i])).is_err() {
+                return false;
+            }
+        }
+        self.sleep_setup() == Some(saved)
+    }
+
     fn table_address(&self) -> u64 {
         self.memory.iova + TABLE_AT as u64
     }
@@ -351,9 +392,9 @@ impl BusMaster for Engine {
             Controller::AsLeft => true,
         }
     }
-    fn set_mode(&mut self, device: usize, mode: Option<u8>) {
+    fn set_mode(&mut self, device: usize, mode: Option<u8>) -> bool {
         // A controller as the firmware left it keeps its timing; the channel asks only an ALi.
-        let Controller::Ali = self.controller else { return };
+        let Controller::Ali = self.controller else { return false };
         let registers = ali::timing_registers(self.port);
         let read = |register: u16| self.function.config_read(register, 1).map(|value| value as u8);
         let set = (|| {
@@ -363,13 +404,18 @@ impl BusMaster for Engine {
             for at in if mode.is_some() { [0, 1] } else { [1, 0] } {
                 self.function.config_write(registers[at], 1, now[at] as u32)?;
             }
+            if [read(registers[0])?, read(registers[1])?] != now {
+                return Err(Error::Io);
+            }
             Ok::<_, Error>((was, now))
         })();
         let to = mode.map_or(String::from("programmed I/O"), |mode| format!("Ultra DMA {mode}"));
+        let verified = set.is_ok();
         match set {
             Ok((was, now)) => println!("{}: controller timing for {to}: {} set to {}", NAMES[device], listed(&registers, &was), listed(&registers, &now)),
             Err(error) => println!("{}: controller timing for {to}: {error:?}", NAMES[device]),
         }
+        verified
     }
 }
 
@@ -602,11 +648,57 @@ fn clients(boot: &Bootstrap, run: &Service, wake: Handle) -> Result<Vec<Client>,
 }
 
 /// Answers the clients until init asks this run to stop. One whose channel fails is left; the others are served on.
-fn serve(channel: &mut Channel<Pc>, clients: &mut [Client], run: &Service, wake: Handle) -> Result<(), String> {
+fn serve(channel: &mut Channel<Pc>, clients: &mut [Client], run: &Service, wake: Handle, boot: &Bootstrap) -> Result<(), String> {
     if let Some(stop) = run.stop_channel() {
         sys::channel_bind(stop, wake, STOP_BIT).map_err(|error| format!("the stop channel: {error:?}"))?;
     }
+    let mut gate = Gate::default();
+    let owner = boot.handle("s3-owner");
+    if let Some(ch) = owner { sys::channel_bind(ch, wake, 8).map_err(|e| format!("S3: {e:?}"))?; }
+    let mut media = None;
+    let mut modes = [None; 2];
+    let mut setup = None;
     loop {
+        if let Some(ch) = owner {
+            if let Err(error) = gate.poll(ch, |req| {
+                let disks = [0, 1].map(|d| clients.iter().any(|c| !c.gone && c.view.device == d));
+                let safe = channel.sleep_ready(disks) && match &channel.hw.engine {
+                    Some(e) => e.sleep_safe(false) && channel.counts.resets == 0 && (0..2).all(|d|
+                        !matches!(channel.position(d), Position::Disk(_)) || channel.dma_modes()[d].is_some()),
+                    None => boot.value("dma").is_none(), // VM PIO only (pcid checks its unclaimed controller).
+                };
+                match req.op {
+                    Op::Check | Op::Park if !safe => Status::Refused,
+                    Op::Check => Status::Done,
+                    Op::Park => {
+                        modes = channel.dma_modes();
+                        media = channel.sleep_park().ok();
+                        setup = channel.hw.engine.as_ref().and_then(Engine::sleep_setup);
+                        let fenced = channel.hw.engine.as_ref().is_none_or(|e| e.bus_mastering_off() && e.sleep_safe(true) && setup.is_some());
+                        let pio = setup.is_none_or(|s| modes.iter().enumerate().all(|(d, mode)|
+                            mode.is_none() || ali::timing([s[3], s[4]], d, None) == [s[3], s[4]]));
+                        if media.is_some() && fenced && pio {
+                            Status::Done
+                        } else { Status::Uncertain }
+                    }
+                    Op::Wake | Op::Cancel => {
+                        if channel.hw.engine.as_ref().is_none_or(|e| e.sleep_safe(true) && setup.is_some_and(|s| e.resume_setup(s)))
+                            && media.take().is_some_and(|m| channel.sleep_restore(&m).is_ok())
+                            && channel.hw.engine.as_ref().is_none_or(Engine::bus_mastering_on)
+                            && channel.sleep_dma(modes) && sys::clock() < req.deadline {
+                            Status::Done
+                        } else {
+                            if let Some(e) = channel.hw.engine.as_ref() { e.bus_mastering_off(); }
+                            Status::Uncertain
+                        }
+                    }
+                }
+            }) { println!("atad: S3 control: {error:?}"); }
+            if gate.parked() {
+                let _ = sys::notify_wait(wake, FOREVER);
+                continue;
+            }
+        }
         if run.stop_requested() {
             return Ok(());
         }
@@ -663,7 +755,7 @@ fn run(boot: &Bootstrap, run: &Service) -> Result<bool, String> {
     if let Some(survey) = &survey {
         survey.disks(&channel);
     }
-    let served = serve(&mut channel, &mut clients, run, wake);
+    let served = serve(&mut channel, &mut clients, run, wake, boot);
     let flush = [0, 1].map(|device| clients.iter().any(|client| client.view.device == device && client.view.writable));
     let stopped = channel.stop(flush);
     let released = channel.hw.engine.take().map(Engine::release);

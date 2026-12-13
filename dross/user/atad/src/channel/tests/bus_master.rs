@@ -457,3 +457,26 @@ fn a_write_proofs_read_back_that_never_ends_resets_the_channel_and_the_write_goe
     assert_eq!(read, data);
     ended_well(&channel);
 }
+
+#[test]
+fn sleep_requires_a_fresh_dma_read_proof_and_restarts_first_write_verification() {
+    for garble in [false, true] {
+        let mut c = with_write_proof([Some(disk(mk8026gax())), None], ali(5), 7);
+        let modes = c.dma_modes();
+        assert_eq!(modes, [Some(5), None]);
+        let media = c.sleep_park().unwrap();
+        assert_eq!(c.dma_modes(), [None; 2]);
+        c.sleep_restore(&media).unwrap();
+        c.hw.engine.as_mut().unwrap().garbles = u32::from(garble);
+        assert_eq!(c.sleep_dma(modes), !garble);
+        if !garble {
+            let before = c.hw.commands.len();
+            c.write(0, 6, &expected(4, 1)).unwrap();
+            assert_eq!(c.hw.given(before), [(0, WRITE_DMA), (0, READ_MULTIPLE)]);
+        } else {
+            assert_eq!(c.dma_modes(), [None; 2]);
+            assert!(!c.qualified(0));
+        }
+        ended_well(&c);
+    }
+}

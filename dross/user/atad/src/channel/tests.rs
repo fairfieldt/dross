@@ -725,12 +725,13 @@ impl BusMaster for Fake {
     fn ext(&self) -> bool {
         self.engine.as_ref().unwrap().ext
     }
-    fn set_mode(&mut self, device: usize, mode: Option<u8>) {
+    fn set_mode(&mut self, device: usize, mode: Option<u8>) -> bool {
         let engine = self.engine.as_mut().unwrap();
         if engine.modes == Modes::AsLeft {
             self.broken.push(String::from("timing set on a controller as the firmware left it"));
         }
         engine.timings.push((device, mode));
+        true
     }
 }
 
@@ -1318,3 +1319,28 @@ fn a_run_that_was_ended_in_the_middle_of_a_write_leaves_nothing_the_next_start_t
 }
 
 mod bus_master;
+
+#[test]
+fn sleep_requires_live_media_and_irq_and_checks_every_served_sector_zero() {
+    let disks = || [Some(disk(modern(4096))), Some(disk(mk8026gax()))];
+    for failure in 0..5 {
+        let mut c = started(disks());
+        assert!(c.sleep_ready([true; 2]));
+        let media = c.sleep_park().unwrap();
+        assert!(c.hw.device(0).parked && c.hw.device(1).parked);
+        assert_eq!(c.hw.controls.last(), Some(&NIEN));
+        match failure {
+            1 => c.hw.device(1).identify[10] ^= 1, // same geometry, different serial
+            2 => { c.hw.device(1).written.insert(0, [0x1b; SECTOR]); }
+            3 => c.hw.deaf = true, // polled reads still return correct bytes
+            4 => c.hw.devices[1] = None,
+            _ => {}
+        }
+        assert_eq!(c.sleep_restore(&media).is_ok(), failure == 0, "case {failure}");
+        ended_well(&c);
+    }
+    let mut c = started([Some(disk(modern(4096))), None]);
+    assert!(!c.sleep_ready([true; 2]));
+    c.hw.device(0).flushes_fail = 1;
+    assert!(c.sleep_park().is_err());
+}

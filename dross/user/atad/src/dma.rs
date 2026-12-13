@@ -57,7 +57,7 @@ pub trait BusMaster {
     fn ext(&self) -> bool;
     /// Sets the controller's timing for `device` to Ultra DMA `mode`, or back to programmed I/O for None. Only for
     /// `Modes::Set`: a controller as the firmware left it keeps its timing.
-    fn set_mode(&mut self, device: usize, mode: Option<u8>);
+    fn set_mode(&mut self, device: usize, mode: Option<u8>) -> bool;
 }
 
 /// The Ultra DMA mode to drive a disk of `identity` in on a controller with `modes`, or why it is driven in

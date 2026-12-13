@@ -43,6 +43,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use dross_rt::protocol::vaio_sleep::{Gate, Op, Status};
 use dross_rt::protocol::block::{Device, ESTALE, Geometry, Server, WINDOW, Window};
 use dross_rt::service::{Handoff, Reader, Service, Writer, stop_message};
 use dross_rt::{Error, FOREVER, Handle, bootstrap::Bootstrap, println, sys};
@@ -108,6 +109,25 @@ struct Files<'a> {
 }
 
 impl Files<'_> {
+    fn sleep(&mut self, op: Op) -> Status {
+        let Some(lower) = self.lower.as_mut() else { return Status::Refused };
+        if lower.stale() || lower.generation().is_none() || self.files.iter().any(|f| f.map.is_none() || f.changed) {
+            return Status::Refused;
+        }
+        match op {
+            Op::Check => Status::Done,
+            Op::Park => if lower.flush().is_ok() { Status::Done } else { Status::Uncertain },
+            Op::Cancel | Op::Wake => {
+                // No RESET/reconnect: that path permits a new medium and changes the
+                // generation. A retained mount must find all of its original extents.
+                if self.files.iter().all(|file| file.find(lower, &mut Vec::new())
+                    .is_ok_and(|found| file.map.as_ref() == Some(&found.map) && file.size == found.size)) {
+                    Status::Done
+                } else { Status::Uncertain }
+            }
+        }
+    }
+
     /// The disk's server restarted: reconnect, and find every file being served again. True if file `index` is where
     /// it was.
     fn recover(&mut self, index: usize) -> bool {
@@ -441,7 +461,17 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
     if let Some(stop) = stop {
         sys::channel_bind(stop, wake, 1 + MOST as u64)?;
     }
+    let owner = boot.handle("s3-owner");
+    let mut gate = Gate::default();
+    if let Some(ch) = owner { sys::channel_bind(ch, wake, 1)?; }
     loop {
+        if let Some(ch) = owner {
+            if let Err(e) = gate.poll(ch, |r| files.sleep(r.op)) { println!("filedisk: S3 control: {e:?}"); }
+            if gate.parked() {
+                sys::notify_wait(wake, FOREVER)?;
+                continue;
+            }
+        }
         if stop.is_some_and(stop_message) {
             break;
         }

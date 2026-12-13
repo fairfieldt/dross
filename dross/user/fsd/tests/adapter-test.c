@@ -166,6 +166,19 @@ int main(int argc,char **argv){
     }
     if(!strcmp(argv[2],"seed") || !strcmp(argv[2],"posix"))ext4_dmask_set(UINT32_MAX);
     int e=oscar_mount(512,st.st_size/512,(!strcmp(argv[2],"readonly") || !strcmp(argv[2],"readonly-orphans") || !strcmp(argv[2],"large") || !strcmp(argv[2],"seed") || !strcmp(argv[2],"integrity") || !strcmp(argv[2],"replay-readonly")));
+    /* The retained-mount S3 barrier: a dirty open description, first a full
+     * sync then a checkpoint and the last device flush. No unmount/reopen. */
+    if(!strcmp(argv[2],"sleep-barrier")){
+        extern int oscar_checkpoint(void),oscar_dirty(void);
+        ok(e);ok(oscar_create("/held",0100600,0,0));
+        int fd;ok(oscar_open("/held",O_RDWR,&fd));
+        size_t n;uint64_t end;ok(oscar_fd_write(fd,0,"before",6,&n,&end));assert(n==6);
+        ok(oscar_sync());ok(oscar_checkpoint());ok(fsd_flush_wait());
+        assert(!oscar_dirty() && !oscar_flight() && !flush_pending);
+        char buf[12];ok(oscar_fd_write(fd,6," after",6,&n,&end));
+        ok(oscar_fd_read(fd,0,buf,sizeof buf,&n));assert(n==12 && !memcmp(buf,"before after",12));
+        ok(oscar_close(fd));ok(oscar_sync());ok(oscar_unmount());puts("sleep barrier: drained, open description retained");return 0;
+    }
     if(!strcmp(argv[2],"directory-rename")){
         ok(e);ok(oscar_create("/left",0040700,0,0));ok(oscar_create("/right",0040700,0,0));
         ok(oscar_create("/left/child",0040700,0,0));ok(oscar_create("/left/child/payload",0100600,0,0));

@@ -19,6 +19,7 @@ use alloc::{format, string::String, vec, vec::Vec};
 use boot_slots::{block_channel::Channel, image, read_bytes};
 use dross_rt::owned::{self, Message, OwnedHandle};
 use dross_rt::protocol::boot_image::{FILE_RIGHTS, GET, INFO, LIST, MAX_LIST, MEMBER_PREFIX, Reply, Request};
+use dross_rt::protocol::vaio_sleep::{Gate, Op, Status};
 use dross_rt::service::{Service, stop_message};
 use dross_rt::{Error, FOREVER, Handle, bootstrap::Bootstrap, deadline::Deadline, println, sys};
 
@@ -204,8 +205,35 @@ fn main(handle: Handle) -> i32 {
     println!("boot-image: {} clients; a fault reads {} KiB", serving.len(), readahead / 1024);
     let mut counts = Counts::default();
     let mut buf = vec![];
+    let owner = boot.handle("s3-owner");
+    if let Some(ch) = owner { sys::channel_bind(ch, wake, 1).expect("boot-image S3 notification"); }
+    let mut gate = Gate::default();
     let mut request = [0u8; 24];
     loop {
+        if let Some(ch) = owner {
+            if let Err(e) = gate.poll(ch, |req| {
+                let Some(img) = image.as_mut() else { return Status::Refused };
+                if img.files.is_empty() { return Status::Refused; }
+                match req.op {
+                    Op::Check | Op::Park => Status::Done, // between faults, no lower request outstanding
+                    Op::Wake | Op::Cancel => {
+                        // boot-update can rename the running slot. Re-read its archive
+                        // at the retained runs, never substitute a newly installed image.
+                        let runs = &img.runs;
+                        let size = runs.iter().map(|r| r.bytes).sum();
+                        let found = image::members(size, MEMBER_PREFIX, |at, h| read_file(&mut img.channel, runs, at, h));
+                        if found.is_ok_and(|m| m.len() == img.files.len() && m.iter().zip(&img.files).all(|(m,f)|
+                            (m.name.as_str(), m.offset, m.size) == (f.name.as_str(), f.offset, f.size))) {
+                            Status::Done
+                        } else { Status::Uncertain }
+                    }
+                }
+            }) { println!("boot-image: S3 control: {e:?}"); }
+            if gate.parked() {
+                let _ = sys::notify_wait(wake, FOREVER);
+                continue;
+            }
+        }
         if stop.is_some_and(stop_message) {
             break;
         }

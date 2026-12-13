@@ -380,6 +380,13 @@ fn trial_id(marker: &str) -> Option<String> {
     marker.lines().find_map(|line| line.strip_prefix("dross_trial=")).map(String::from)
 }
 
+/// Stronger than the best-effort status display: an unreadable marker is not a
+/// missing one. A pending rename, trial or rollback blocks a sleep transaction.
+pub fn settled_for_sleep<IO: ReadWriteSeek>(fs: &FileSystem<IO>) -> bool {
+    size_of(fs, BOOT).is_some_and(|n| n != 0)
+        && [TRIAL, ROLLBACK, NEXT].into_iter().all(|p| matches!(fs.root_dir().open_file(p), Err(fatfs::Error::NotFound)))
+}
+
 pub fn status<IO: ReadWriteSeek>(fs: &FileSystem<IO>) -> Status {
     let record = read_text(fs, RECORD).unwrap_or_default();
     Status {
