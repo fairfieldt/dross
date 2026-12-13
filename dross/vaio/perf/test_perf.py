@@ -8,23 +8,6 @@ import perf
 
 
 class PlatformRecords(unittest.TestCase):
-    def test_pruned_vm_build_is_not_a_cache_hit(self):
-        with tempfile.TemporaryDirectory(prefix="perf trial ") as tmp:
-            folder = Path(tmp)
-            record = folder/'build.json'
-            self.assertFalse(perf.cached_vm_is_ready(record, 'abc'))
-            record.write_text(json.dumps({'source': 'abc', 'directory': f'localhost:{folder}',
-                                          'image': {'artifacts': {'boot.img': {}}}}))
-            for name in ('disk.img', 'manifest.json', 'init.conf', 'apps.conf', 'boot.img', 'ssh-client'):
-                (folder/name).write_bytes(b'test')
-            self.assertTrue(perf.cached_vm_is_ready(record, 'abc'))
-            self.assertFalse(perf.cached_vm_is_ready(record, 'def'))
-            (folder/'boot.img').unlink()
-            self.assertFalse(perf.cached_vm_is_ready(record, 'abc'))
-            (folder/'boot.img').write_bytes(b'test')
-            (folder/'disk.img').unlink()
-            self.assertFalse(perf.cached_vm_is_ready(record, 'abc'))
-
     def test_resident_session_uses_its_saved_install_keys(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)

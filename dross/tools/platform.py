@@ -1498,7 +1498,54 @@ def vm():
     return vm_session
 
 
+# The remote exit code reserved for a missing build *directory*. A missing parent, unreadable directory,
+# dangling symlink, or missing member of a build raises an error; none is a reason to replace the image.
+VM_BUILD_CHECK = """import os, stat, sys
+path = sys.argv[1]
+os.stat(os.path.dirname(path))
+try:
+    mode = os.lstat(path).st_mode
+except FileNotFoundError:
+    sys.exit(44)
+if stat.S_ISLNK(mode):
+    mode = os.stat(path).st_mode  # a dangling link is not a pruned build
+if not stat.S_ISDIR(mode):
+    sys.exit('not a build directory: '+path)
+for name in sys.argv[2:]:
+    member = os.stat(os.path.join(path, name))
+    if not stat.S_ISREG(member.st_mode) or not member.st_size:
+        sys.exit('not an image file: '+os.path.join(path, name))
+"""
+
+
+def vm_build_for_run(name, t, built):
+    """A VM receipt may outlive KEEP builds on the builder. Rebuild only that exact pruned revision."""
+    source = built.get('source', '')
+    image = built['image']
+    if (built.get('target') != name or image.get('platform') != t['image'] or image.get('source') != source
+            or not re.fullmatch(r'[0-9a-f]{40}', source)):
+        raise SystemExit(f'{name}: inconsistent VM build receipt (target or full source SHA)')
+    host, directory = built['directory'].split(':', 1)
+    kind = vm().KINDS[t['vm']['kind']]
+    required = list(kind['files']) + (['ssh-client'] if t.get('ssh_key') else [])
+    required.extend(f for f in kind.get('optional', []) if f in image['artifacts'])
+    check = shlex.join(['python3', '-c', VM_BUILD_CHECK, directory, *required])
+    rc = vm().on_host(host, check).returncode
+    if rc == 0:
+        return built
+    if rc != 44:
+        raise SystemExit(f'{name}: cannot check recorded build on {host} (status {rc})')
+    config = builder(name)
+    path = Path(directory)
+    if (host != config['host'] or path.parent != Path(config['root'])/'builds'/name
+            or not path.name.startswith(source[:12]+'-')):
+        raise SystemExit(f'{name}: missing build outside its recorded revision on the builder: {directory}')
+    say(f'{name}: the builder pruned {directory}; rebuilding recorded source {source[:12]}')
+    return build(name, source)
+
+
 def run_vm(name, t, built, seconds):
+    built = vm_build_for_run(name, t, built)
     out = session_dir(name)/stamp()
     out.mkdir(parents=True)
     session = vm().start(name, t, built, seconds, out, CONFIG, DROSS, say)

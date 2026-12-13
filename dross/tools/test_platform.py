@@ -1244,6 +1244,42 @@ class VirtualMachines(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, 'does not match'):
                 vm_session.catalog_apps(platform.DROSS, 'vaio', ('localhost', tmp))
 
+    def test_run_rebuilds_only_a_pruned_directory_at_its_recorded_revision(self):
+        name, target = 'vaio-vm', platform.TARGETS['vaio-vm']
+        with tempfile.TemporaryDirectory(prefix='vm trial ') as tmp, mock.patch.object(platform, 'build') as build, \
+                mock.patch.object(platform, 'builder', return_value={'root': tmp, 'host': 'localhost'}):
+            directory = Path(tmp)/'builds'/name/(VM_SHA[:12]+'-test')
+            receipt = {'target': name, 'source': VM_SHA, 'directory': 'localhost:'+str(directory),
+                       'image': {'source': VM_SHA, 'platform': name, 'artifacts': {'boot.img': {}}}}
+            directory.mkdir(parents=True)
+            files = [*vm_session.KINDS[name]['files'], 'ssh-client', 'boot.img']
+            for file in files:
+                (directory/file).write_bytes(b'test')
+            self.assertIs(platform.vm_build_for_run(name, target, receipt), receipt)
+            (directory/'boot.img').unlink()
+            with self.assertRaisesRegex(SystemExit, 'cannot check recorded build'):
+                platform.vm_build_for_run(name, target, receipt)
+            shutil.rmtree(directory)
+            directory.symlink_to(directory.with_name('dangling'))
+            with self.assertRaisesRegex(SystemExit, 'cannot check recorded build'):
+                platform.vm_build_for_run(name, target, receipt)
+            directory.unlink()
+            for override in ({'source': 'HEAD'}, {'target': 'vaio'}, {'source': '0'*40}):
+                with self.assertRaises(SystemExit):
+                    platform.vm_build_for_run(name, target, receipt | override)
+            build.assert_not_called()
+            self.assertIs(platform.vm_build_for_run(name, target, receipt), build.return_value)
+            build.assert_called_once_with(name, VM_SHA)
+
+    def test_run_does_not_rebuild_a_vm_on_transport_failure(self):
+        with mock.patch.object(vm_session, 'on_host', return_value=mock.Mock(returncode=255)), \
+                mock.patch.object(platform, 'build') as build:
+            with self.assertRaisesRegex(SystemExit, 'cannot check recorded build'):
+                platform.vm_build_for_run('vaio-vm', platform.TARGETS['vaio-vm'],
+                                          {'source': VM_SHA, 'target': 'vaio-vm', 'directory': 'builder:/some/build',
+                                           'image': {'source': VM_SHA, 'platform': 'vaio-vm', 'artifacts': {}}})
+            build.assert_not_called()
+
     def test_a_real_vm_log_is_ready(self):
         apps = VM_LOG.split('launcher: lists ')[1].split('\n')[0].split()
         self.assertEqual(vm_session.readiness(VM_LOG, VM_SHA, apps), (True, []))
