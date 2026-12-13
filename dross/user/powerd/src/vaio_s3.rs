@@ -73,7 +73,11 @@ impl Control<'_> {
 }
 impl Io for Control<'_> {
     fn firmware_check(&mut self) -> bool {
-        self.firmware(5, 0) == Status::Done
+        let status = self.firmware(5, 0);
+        if status != Status::Done {
+            println!("powerd: S3 firmware check: {status:?}");
+        }
+        status == Status::Done
     }
     fn owner(&mut self, name: &str, op: Op) -> Status {
         let Some(ch) = self.b.handle(&alloc::format!("s3/{name}")) else {
@@ -82,7 +86,11 @@ impl Io for Control<'_> {
         let r = Request {
             op,
             epoch: self.epoch,
-            deadline: sys::after_ms(if op == Op::Check { 3_000 } else { 30_000 }),
+            deadline: sys::after_ms(match (op, name) {
+                (Op::Check, _) => 3_000,
+                (Op::Wake | Op::Cancel, "atad") => 60_000, // repeat the physical 64 MiB DMA/PIO proof
+                _ => 30_000,
+            }),
         };
         let result = exchange::<32>(ch, &r.encode(), r.deadline)
             .ok()
@@ -149,15 +157,17 @@ pub fn step(b: &Bootstrap, ch: Handle, running: bool) {
         _ => &[],
     };
     let vector = b.value_u64("wake-vector").unwrap_or(0);
-    let outcome = if !running
-        || names.is_empty()
-        || b.handle("system-reset").is_none()
-        || !(4096..0x100000).contains(&vector)
-        || vector % 4096 != 0
-        || names
-            .iter()
-            .any(|name| b.handle(&alloc::format!("s3/{name}")).is_none())
-    {
+    let missing = names
+        .iter()
+        .find(|name| b.handle(&alloc::format!("s3/{name}")).is_none());
+    let outcome = if !running || names.is_empty() || b.handle("system-reset").is_none() {
+        println!("powerd: S3 unavailable: no running desktop/platform entry route");
+        Outcome::Denied
+    } else if !(4096..0x100000).contains(&vector) || vector % 4096 != 0 {
+        println!("powerd: S3 unavailable: kernel has no usable wake vector");
+        Outcome::Denied
+    } else if let Some(name) = missing {
+        println!("powerd: S3 unavailable: missing owner {name}");
         Outcome::Denied
     } else {
         let mut io = Control {

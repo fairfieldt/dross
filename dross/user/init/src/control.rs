@@ -112,6 +112,7 @@ fn connection(channel: Handle, pid: u32, system: Handle) {
         Op::Sleep | Op::SleepCheck | Op::SleepPark => {
             println!("initctl: {:?} by pid {pid}", request.op);
             let status = crate::sleep::request(request.op);
+            println!("initctl: {:?}: {}", request.op, describe(status));
             reply(&Record::done(status));
         }
         Op::List => {
