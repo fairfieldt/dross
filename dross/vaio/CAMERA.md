@@ -55,7 +55,12 @@ decoder; it did not power the camera module or capture frames.**
   `1f7115d0e`: **SAA7115**, not the SAA7114 reported on a sibling. All 40 exchanges were answered in
   1–22 ms, with no timeout, unsolicited message or stray. The line woke the driver 29 times with the
   chip's status pending and 116 without; there were 40 doorbells. The driver stopped cleanly (`Ok(0)`).
-- Stages 3 and 4 are built on the branch that has Dross on D: and haven't run on the machine yet.
+- Physical resident desktop (`7d54815ee`, `results/vaio-c1msx-takeover-20261212/physical-camera-7d54815ee-1`):
+  `open camera` captured at 320×240; the Camera app reported 89 frames shown (4.1 fps). After closing it,
+  `initctl restart mb86393d` restarted the driver without rebooting. `open photobooth` then captured at 640×480;
+  Photobooth reported 92 frames shown (4.1 fps). In both sessions the capture service stopped without a
+  capture-stop error. Most frames weren't taken in time. These counters verify the capture-to-app path,
+  not colour fidelity or a saved and reloaded strip. The separate stage-3/4 kits were not used for this test.
 
 ## Where the facts come from
 
