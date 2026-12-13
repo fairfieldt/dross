@@ -99,6 +99,7 @@ channels = ["channel seat 4", "channel ethernet", "channel ethernet2", "channel 
             "channel acpi-battery", "channel acpi-brightness", "channel acpi-bluetooth", "channel audioadmin",
             "channel micadmin", "channel audiocontrol", "channel sessiondone", "channel powersystem",
             "channel powermenu", "channel powerready", "channel scanout", "channel cursor",
+            "channel acpi-camera", "channel camera-microcode", "channel camadmin",
             "channel activity", "channel bootview", "channel bootimage", "channel bootimage2"]
 drivers = [
     # powerd ends the session from the launcher's Restart and Shut Down, from a shell's reboot and poweroff, and from the
@@ -122,7 +123,7 @@ drivers = [
     "ioport acpi-smi 0xb1 1", "ioport acpi-pm 0x8000 0x40", "ioport acpi-pm1 0x8084 4", "ioport acpi-ec-data 0x62 1",
     "ioport acpi-ec-command 0x66 1", "ioport acpi-exca 0x3e0 2", "ioport acpi-spic 0x1080 0x20", "gsi acpi-sci 9 1",
     "gsi acpi-spic-irq 11 1",
-    "service acpid @acpi=firmware @acpi-smi=ports/0xb1/1 @acpi-pm=ports/0x8000/0x40 @acpi-pm1=ports/0x8084/4 @acpi-ec-data=ports/0x62/1 @acpi-ec-command=ports/0x66/1 @acpi-exca=ports/0x3e0/2 @acpi-spic=ports/0x1080/0x20 @acpi-sci=sci @acpi-spic-irq=spic-irq @acpi-events=events @acpi-battery=battery @acpi-brightness=brightness @acpi-bluetooth=bluetooth @seat=seat @bios-usb=bios-usb @acpi-routed=pci-routed %machine=sony-c1msx %pci=firmware",
+    "service acpid @acpi=firmware @acpi-smi=ports/0xb1/1 @acpi-pm=ports/0x8000/0x40 @acpi-pm1=ports/0x8084/4 @acpi-ec-data=ports/0x62/1 @acpi-ec-command=ports/0x66/1 @acpi-exca=ports/0x3e0/2 @acpi-spic=ports/0x1080/0x20 @acpi-sci=sci @acpi-spic-irq=spic-irq @acpi-events=events @acpi-battery=battery @acpi-brightness=brightness @acpi-bluetooth=bluetooth @acpi-camera=camera @seat=seat @bios-usb=bios-usb @acpi-routed=pci-routed %machine=sony-c1msx %pci=firmware",
     "wait acpi-routed 10000",
     # The two ALi M5237 OHCI controllers, one usbd each (`%controller=BDF`: 0x78 is 00:0f.0, 0xa0 00:14.0). Until both
     # are taken from the BIOS its USB keyboard emulation answers on the i8042's ports and collides with the EC
@@ -149,7 +150,8 @@ drivers = [
     # %writable=1.
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
     "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @ata=block %writable=1 %stop-ms=15000 %end-stop=1",
-    "service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=5 %writable=1 @bootslots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1 @bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536",
+    # copy3 reads the encoder firmware from this machine’s clean XP system volume. It grants no block access to C:.
+    "service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=5 %writable=1 @bootslots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1 @camera-microcode=copy3 %file3=/WINDOWS/system32/drivers/SONYMCAP.DAT %partition3=1 @bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536",
     # The booted image's paged files: boot.bin's `paged/` members, which GRUB never loads (the fonts but NotoSans and
     # NotoSansMono, Regular and Bold), read through filedisk's read-only view of the slots (`view4`, with a 64 KiB
     # window: a fault reads no more) as they are touched (dross_rt::protocol::boot_image), for the resource service
@@ -165,6 +167,9 @@ drivers = [
     # which shows the window server's pointer (`cursor`), so that moving it composes and copies nothing.
     "physical vbios 0xc0000 0x10000",
     "service radeond @scanout=scanout @cursor=cursor @boot-log=boot-log @vbios=vbios",
+    # The real Motion Eye owner. Only a streaming session reads the SHA-pinned microcode and powers the module.
+    # The tray gets status only. The two direct channels stay available across driver restarts.
+    "service mb86393d @camadmin=services @resource/dma-physical=resource/dma-physical @+camera-microcode=microcode @+acpi-camera=spic %stop-ms=5000 %end-stop=1",
     # The ALi M5451 and its AC'97 codec (user/audiod, `m5451`): the panel's speakers, the headphone jack and the built-in
     # microphone. audiod registers `audio` (`audioadmin`), which programs reach through the views the launcher has the
     # broker make, and `microphone` with `microphone/state` (`micadmin`); settingsd sets the volume, which the codec
@@ -174,9 +179,9 @@ drivers = [
     # its 32 KiB of rings): user/audiod/test-m5451-qemu.py.
     "service audiod @audioadmin=services @micadmin=microphone @audiocontrol=control @resource/dma-physical=resource/dma-physical",
 ]
-rules = "audio:audio,microphone:microphone,microphone/state:microphone"
-tray-rules = "microphone/state:microphone"
-broker = "@audioadmin=admin/audio @micadmin=admin/microphone"
+rules = "camera:camera,camera/status:camera,audio:audio,microphone:microphone,microphone/state:microphone"
+tray-rules = "camera/status:camera,microphone/state:microphone"
+broker = "@camadmin=admin/camera @audioadmin=admin/audio @micadmin=admin/microphone"
 # The panel's backlight, through acpid (EC register 0x96), and the volume, through audiod.
 settingsd = "@acpi-brightness=display-brightness @audiocontrol=volume"
 # boot-update's staging files: the data disk's root (boot-staging).
