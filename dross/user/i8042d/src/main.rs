@@ -126,8 +126,9 @@ fn main(boot: Handle) -> i32 {
     let mut owner = b.handle("s3-owner");
     if let Some(ch) = owner {
         if let Err(error) = sys::channel_bind(ch, wake, S3) {
-            println!("cannot bind private sleep channel: {error:?}");
-            return 1;
+            println!("private sleep unavailable: {error:?}");
+            let _ = sys::close(ch);
+            owner = None;
         }
     }
     let ports = Ports8042 { data, command };
@@ -138,7 +139,7 @@ fn main(boot: Handle) -> i32 {
     // The lines that fired and are shut until answered.
     let mut fired = 0;
     loop {
-        if service.stop_requested() {
+        if !gate.parked() && service.stop_requested() {
             let quiet = controller.as_mut().is_none_or(|controller| controller.stop(&mut input));
             println!("stopped: run {run}{}", if quiet { "" } else { "; the controller may still interrupt" });
             return 0;
@@ -146,7 +147,7 @@ fn main(boot: Handle) -> i32 {
         if let Some(ch) = owner {
             let result = gate.poll(ch, |request| {
                 let ready = controller.as_ref().is_some_and(Controller::sleep_ready);
-                match request.op {
+                let status = match request.op {
                     Op::Check | Op::Park if !ready => Status::Refused,
                     Op::Check => Status::Done,
                     Op::Park => {
@@ -163,7 +164,7 @@ fn main(boot: Handle) -> i32 {
                     Op::Cancel | Op::Wake => {
                         // Neither the CCB, nor the keyboard's scanning, nor the stick's packet
                         // format survives by assumption. As on a restart, keep the IRQ bindings.
-                        controller = Controller::start(ports, &mut input).ok();
+                        controller = Controller::reactivate(ports, &mut input).ok();
                         fired = KEYBOARD | POINTER;
                         if controller.as_ref().is_some_and(Controller::sleep_ready)
                             && sys::irq_ack(keyboard_irq).is_ok() && sys::irq_ack(pointer_irq).is_ok()
@@ -174,7 +175,9 @@ fn main(boot: Handle) -> i32 {
                             Status::Uncertain
                         }
                     }
-                }
+                };
+                println!("i8042d: {:?} epoch {}: {status:?}", request.op, request.epoch);
+                status
             });
             if let Err(error) = result {
                 println!("private sleep channel detached: {error:?}");

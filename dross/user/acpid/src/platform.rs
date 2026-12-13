@@ -178,6 +178,7 @@ pub struct Platform {
     pci_writes: AtomicU64,
     /// The `sci` grant (`gsi NAME 9 1`): the SCI is taken on its wired line, shared with whatever else is on it.
     sci_grant: Option<Handle>,
+    sci_level: AtomicBool,
     sci_irq: spin::Mutex<Option<(u32, Handle)>>,
     /// What the line wakes, at `SCI_BIT`; the service's loop waits on it for everything else too.
     wake: Handle,
@@ -334,6 +335,7 @@ impl Platform {
             pci_reads: AtomicU64::new(0),
             pci_writes: AtomicU64::new(0),
             sci_grant: b.handle("sci"),
+            sci_level: AtomicBool::new(false),
             sci_irq: spin::Mutex::new(None),
             wake: sys::notify_create().expect("ACPI wake"),
             sci_interrupts: AtomicU64::new(0),
@@ -390,7 +392,11 @@ impl Platform {
         self.answer_sci();
         claimed
     }
-    /// Answers the SCI's line, if it is bound: whatever raised it has been served, or wasn't the SCI.
+    /// The runtime has a real IRQ9 binding, not only a poll callback.
+    pub fn has_vaio_sci(&self) -> bool {
+        self.sci_level.load(Ordering::Acquire) && self.sci_irq.lock().is_some_and(|(line, _)| line == 9)
+    }
+    /// Answers the wired SCI after servicing its source (also when shared with PCI).
     pub fn answer_sci(&self) {
         if let Some((_, irq)) = *self.sci_irq.lock() {
             let _ = sys::irq_ack(irq);
@@ -410,6 +416,7 @@ impl Platform {
                         "acpid: SCI on line {line}, {}, shared with whatever else is on it",
                         if flags != 0 { "level-triggered" } else { "as its other owners bound it" }
                     );
+                    self.sci_level.store(flags != 0, Ordering::Release);
                     return Ok(irq);
                 }
                 Err(Error::Busy) if sys::clock() < end => sys::yield_now(),

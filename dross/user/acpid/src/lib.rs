@@ -7,4 +7,5 @@ extern crate std;
 
 pub mod battery;
 pub mod spic;
+pub mod vaio_routes;
 pub mod wire;

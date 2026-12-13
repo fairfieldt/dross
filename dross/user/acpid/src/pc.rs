@@ -69,6 +69,7 @@
 //! acpid does needs it once the EC is owned (the host test on the VAIO's tables, `acpi-runtime/tests/vaio_c1msx.rs`,
 //! checks that no SMI is made), but `physical acpi-smi0 0x06efc000 0x1000` with `@acpi-smi0=region/0x06efc000/0x1000`
 //! gives it, if the kernel grants that page. QEMU's lines are in `test-qemu.py`.
+mod sleep;
 use crate::platform::{Platform, SCI_BIT};
 use acpi_runtime::links::{self, Outcome, Routing};
 use acpi_runtime::{Arg, Host, INVALID_ARGUMENT, Result, Runtime, Value, resources};
@@ -642,6 +643,7 @@ pub fn run(b: &Bootstrap, pci: &Pci, machine: &str) -> i32 {
         }
         println!("acpid: S3 preparation {}", if control.is_some() { "available" } else { "unavailable" });
     }
+    let mut ec_sleep = sleep::Owner::new(b, wake);
     let events = b.handle("events");
     let mut battery_channel = b.handle("battery");
     let mut brightness = b.handle("brightness").filter(|_| sony && started.ec);
@@ -658,9 +660,15 @@ pub fn run(b: &Bootstrap, pci: &Pci, machine: &str) -> i32 {
         let bits = sys::notify_wait(wake, look).unwrap_or(0);
         if let Some(control) = &mut control { control.step(&mut runtime); }
         let firmware_running = control.as_ref().is_none_or(|c| c.running());
-        // PC sleep owner dispatch (including latched shared-line notifications).
+        let bits = ec_sleep.service(&mut runtime, host, &mut started, bits, firmware_running);
         if !firmware_running {
             look = sys::after_ms(10);
+            continue;
+        }
+        if ec_sleep.parked() {
+            // No battery/brightness/SPIC work until explicit reactivation. Keep control
+            // responsive without consuming a live-restart request while the grants are parked.
+            look = sys::after_ms(LOOK_MS);
             continue;
         }
         if service.stop_requested() {

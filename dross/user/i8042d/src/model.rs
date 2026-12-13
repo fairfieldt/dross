@@ -215,6 +215,7 @@ pub struct Machine {
     pub translates: bool,
     /// The keyboard sends whatever the configuration says of its port.
     pub keyboard_port_stays_on: bool,
+    pub irq_bits_ignored: bool,
     pub configuration: u8,
     /// The command whose data byte the controller waits for.
     pub wanting: Option<u8>,
@@ -242,6 +243,7 @@ impl Machine {
             pointer_port: true,
             translates: true,
             keyboard_port_stays_on: false,
+            irq_bits_ignored: false,
             configuration: 0x65,
             wanting: None,
             strays: VecDeque::new(),
@@ -366,7 +368,7 @@ impl Machine {
         let now = self.now;
         match self.wanting.take() {
             Some(0x60) => {
-                self.configuration = byte;
+                self.configuration = if self.irq_bits_ignored { byte & !3 } else { byte };
                 if !self.pointer_port {
                     self.configuration |= 0x20;
                 }

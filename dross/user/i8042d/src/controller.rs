@@ -188,6 +188,16 @@ impl<B: Bus> Controller<B> {
     /// Takes the controller as an earlier owner left it (the BIOS, or a run of this driver that stopped or died at
     /// any point) and sets up both devices. On return both report and both can interrupt.
     pub fn start(bus: B, sink: &mut impl Sink) -> Result<Self, Fault> {
+        Self::setup(bus, sink, false)
+    }
+
+    /// As at startup, but also verify the controller will retain the interrupt/translation bits
+    /// before reopening the clocks. A controller that only works by polling isn't a successful wake.
+    pub fn reactivate(bus: B, sink: &mut impl Sink) -> Result<Self, Fault> {
+        Self::setup(bus, sink, true)
+    }
+
+    fn setup(bus: B, sink: &mut impl Sink, waking: bool) -> Result<Self, Fault> {
         let mut this = Self {
             bus,
             serving: 0,
@@ -229,6 +239,15 @@ impl<B: Bus> Controller<B> {
         }
         if this.pointer_port {
             this.serving = this.serving & !POINTER_OFF | POINTER_INTERRUPT;
+        }
+        if waking {
+            // A device byte can masquerade as the CCB if clocks run during the readback.
+            let inhibit = this.serving | KEYBOARD_OFF | POINTER_OFF;
+            this.configure(inhibit)?;
+            let mask = TRANSLATE | KEYBOARD_OFF | POINTER_OFF | KEYBOARD_INTERRUPT | POINTER_INTERRUPT;
+            if this.configuration()? & mask != inhibit & mask {
+                return Err(Fault::Stuck);
+            }
         }
         // Not read back: the keyboard may be typing by now, and a key would pass for the answer.
         this.configure(this.serving)?;
@@ -853,7 +872,7 @@ mod tests {
         assert!(controller.stop(&mut seen));
         // Stand-in for controller defaults replacing our quiet CCB during S3.
         wire.with(|m| *m = Machine::pc());
-        let mut back = Controller::start(wire.clone(), &mut seen).unwrap();
+        let mut back = Controller::reactivate(wire.clone(), &mut seen).unwrap();
         assert!(back.sleep_ready());
         wire.with(|m| {
             m.keys(at(1), &[0x1e, 0x9e]);
@@ -864,7 +883,9 @@ mod tests {
         assert_eq!(seen.packets, [MOVED]);
         assert!(back.stop(&mut seen));
         wire.with(|m| *m = Machine::pc().mute_keyboard());
-        assert!(!Controller::start(wire, &mut seen).unwrap().sleep_ready());
+        assert!(!Controller::reactivate(wire.clone(), &mut seen).unwrap().sleep_ready());
+        wire.with(|m| *m = Machine { irq_bits_ignored: true, ..Machine::pc() });
+        assert!(matches!(Controller::reactivate(wire, &mut seen), Err(Fault::Stuck)));
     }
 
     #[test]
