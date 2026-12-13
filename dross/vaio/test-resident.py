@@ -184,7 +184,7 @@ def resident_platform(never_ok=False, restart=True):
     return vm
 
 
-def init_conf(source_sha, never_ok=False, restart=True, disk_programs=''):
+def init_conf(source_sha, never_ok=False, restart=True, disk_programs='', storage_only=False):
     """init.conf of resident_platform, as i586/build-graph.py makes the vaio image's."""
     sys.path[:0] = [str(ROOT / 'desktop/tools')]
     import app_catalog
@@ -192,7 +192,12 @@ def init_conf(source_sha, never_ok=False, restart=True, disk_programs=''):
     with tempfile.TemporaryDirectory() as folder:
         for path in desktop_graph.PLATFORMS.glob('*.toml'):
             shutil.copy(path, folder)
-        Path(folder, 'vaio-resident.toml').write_text(toml(resident_platform(never_ok, restart)) + '\n')
+        platform = resident_platform(never_ok, restart)
+        if storage_only:
+            # The DMA test has no radio or power-switch stand-in; do not start either service.
+            platform['base']['drivers'] = [line for line in platform['base']['drivers']
+                                           if not line.startswith(('service btd ', 'service bluetooth-switch-fake '))]
+        Path(folder, 'vaio-resident.toml').write_text(toml(platform) + '\n')
         saved, desktop_graph.PLATFORMS = desktop_graph.PLATFORMS, Path(folder)
         try:
             shipped = app_catalog.platform('vaio')
@@ -368,7 +373,7 @@ def put_volume(disk, volume, at):
             offset += len(chunk)
 
 
-def make_disk(directory, base):
+def make_disk(directory, base, add_scratch=None):
     """vaio.disk in DIRECTORY, and what may change on it: {'data': ..., 'boot': ..., 'grubenv': ...} byte ranges."""
     sys.path.insert(0, str(ROOT / 'tools'))
     import disk
@@ -397,6 +402,12 @@ def make_disk(directory, base):
     for path, content in (('/dross/grub.cfg', (SERIAL + xp.grub_cfg()).encode()), ('/dross/grubenv', env)):
         v.create(path)
         v.write(path, 0, content)
+    # A non-resident, synthetic file on C: for the physical graph's copy3. Never read encoder firmware.
+    for folder in ('/WINDOWS', '/WINDOWS/system32', '/WINDOWS/system32/drivers'):
+        v.create(folder, directory=True)
+    camera = '/WINDOWS/system32/drivers/SONYMCAP.DAT'
+    v.create(camera)
+    v.write(camera, 0, (b'not firmware' + bytes(CLUSTER))[:CLUSTER])
     grubenv = ranges(first, v.lcns('/dross/grubenv', 1))
     v.close()
     ntfs(d, D_MIB, p5, 'VAIOD')
@@ -409,6 +420,8 @@ def make_disk(directory, base):
         v.create(path, short=f'{name.upper()}.IMG')
         v.write(path, 0, content, step=1 << 20)
         allowed[name] = ranges(p5, v.lcns(path, len(content) // CLUSTER))
+    if add_scratch:
+        allowed['scratch'] = ranges(p5, add_scratch(v))
     v.close()
     with tempfile.TemporaryDirectory() as scratch:
         files = grub.directory(scratch)
@@ -462,11 +475,19 @@ class Machine:
         threading.Thread(target=self.events, daemon=True).start()
 
     def events(self):
-        for line in self.reader:
+        while True:
+            try:
+                line = self.reader.readline()
+            except ConnectionResetError:
+                if not self.final:
+                    raise
+                return
+            if not line:
+                return
             message = json.loads(line)
             if 'event' in message:
                 self.log(f'QEMU: {message["event"]} {json.dumps(message.get("data", {}))}')
-                if message['event'] == 'SHUTDOWN':
+                if message['event'] == 'SHUTDOWN' and message.get('data', {}).get('reason') != 'host-qmp-quit':
                     threading.Thread(target=self.switched_off, daemon=True).start()
             else:
                 with self.ready:
