@@ -271,14 +271,24 @@ impl Snapshot {
     pub fn restore(&self, c: &mut impl ConfigSpace, inventory: &[Expected]) -> Result<()> {
         let now = Self::read(c, inventory, false)?;
         let decode_intx = (COMMAND_DRIVER_BITS as u16 | 1) & !(COMMAND_MASTER as u16);
+        let mut loss = None;
         for (old, cur) in self.functions.iter().zip(&now.functions) {
             if old.bdf != cur.bdf
                 || old.fixed != cur.fixed
                 || (old.command ^ cur.command) & !decode_intx != 0
             {
-                return Err(Fault(old.bdf, "lost mapping/identity/command"));
+                #[cfg(all(feature = "native", target_os = "none"))]
+                {
+                    dross_rt::println!("pcid: {:04x} command {:04x}->{:04x}", old.bdf, old.command, cur.command);
+                    if old.fixed != cur.fixed {
+                        dross_rt::println!("pcid: parked {:x?}", old.fixed);
+                        dross_rt::println!("pcid: live   {:x?}", cur.fixed);
+                    }
+                }
+                loss.get_or_insert(Fault(old.bdf, "lost mapping/identity/command"));
             }
         }
+        if let Some(fault) = loss { return Err(fault); }
         // Sony _PTS(3) calls USB1.PWRF; _WAK does not invert it. Return
         // *only* the two saved enable bits before the USB owners touch MMIO.
         if self.gp14 != now.gp14 {
