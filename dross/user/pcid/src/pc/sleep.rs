@@ -297,6 +297,11 @@ impl Snapshot {
             // QEMU also loses the firmware's SERR enable (bit 8). Never restore
             // an unexpected command mode or enable BME on behalf of an owner.
             let reset = piix_wake && cur.command == 0 && old.fixed.header & 0x7f == 0;
+            // Do not replay any part of the processor bridge's Command. An
+            // unexpected change to its access policy must stop this restore.
+            if old.bdf == 0 && old.fixed.id == 0x0395_1279 && old.command != cur.command {
+                return Err(Fault(old.bdf, "changed Transmeta bridge command"));
+            }
             let allowed = decode_intx | if reset { 1 << 8 } else { 0 };
             if (old.command ^ cur.command) & !allowed != 0 {
                 return Err(Fault(old.bdf, "unexpected command"));

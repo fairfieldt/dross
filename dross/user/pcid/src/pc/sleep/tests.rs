@@ -343,3 +343,19 @@ fn reset_repair_never_treats_wide_bar_high_dword_or_enabled_rom_as_free_address(
         assert!(c.writes.is_empty());
     }
 }
+
+#[test]
+fn never_rewrite_the_processor_bridge_command() {
+    let (mut c, mut e) = sony();
+    e.push(c.func(0, 0x0395_1279, 0x060000, false));
+    c.set(0, 4, 6);
+    let old = Snapshot::read(&mut c, &e, false).unwrap();
+    c.set(0, 4, 4);
+    for wake in [false, true] {
+        assert_eq!(
+            old.restore(&mut c, &e, wake),
+            Err(Fault(0, "changed Transmeta bridge command"))
+        );
+        assert!(c.writes.is_empty());
+    }
+}
