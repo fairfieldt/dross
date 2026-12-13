@@ -81,6 +81,21 @@ fn the_link_follows_the_controller_and_drops_what_has_no_session() {
 }
 
 #[test]
+fn sleep_gate_does_not_overlook_a_queued_controller_or_consume_its_presence() {
+    let pipe = Pipe::default();
+    let mut l = UsbLink::new(pipe.clone());
+    assert!(l.absent_for_sleep());
+    pipe.give(&message(Message::Info(CSR)));
+    assert!(!l.absent_for_sleep());
+    assert_eq!(l.presence(), Some(true));
+    assert!(!l.absent_for_sleep());
+    pipe.give(&message(Message::Gone));
+    assert!(!l.absent_for_sleep());
+    assert_eq!(l.presence(), Some(false));
+    assert!(l.absent_for_sleep());
+}
+
+#[test]
 fn the_switch_speaks_acpids_wire() {
     let pipe = Pipe::default();
     let mut s = AcpiSwitch::new(pipe.clone());

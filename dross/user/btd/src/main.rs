@@ -111,7 +111,28 @@ fn main(boot: Handle) -> i32 {
         if has_switch { "through acpid's switch" } else { "on while a controller is there (no switch)" },
         if names { "" } else { "; discoveries ask no names" });
     let mut power = None;
+    let mut sleep = b.handle("s3-owner");
+    let mut gate = dross_rt::protocol::vaio_sleep::Gate::default();
+    let mut supply_off = false;
     loop {
+        if let Some(ch) = sleep {
+            use dross_rt::protocol::vaio_sleep::Status;
+            if let Err(e) = gate.poll(ch, |_| {
+                let backend = owner.backend();
+                // Never interrupt pairing, forget a HID session, or change the user's setting.
+                // A timed-out switch request is not evidence that the module is off.
+                if supply_off && backend.power() == Power::Off && !backend.busy()
+                    && backend.transport().is_some_and(|l| l.absent_for_sleep()) { Status::Done }
+                else { Status::Refused }
+            }) {
+                println!("btd: sleep channel: {e:?}");
+                sleep = None;
+            }
+        }
+        if gate.parked() {
+            dross_rt::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
         if supervisor.supervised() && supervisor.stop_requested() {
             if let Some(s)=&mut seat {s.mouse(0,0,0,0);let _=s.release_reset_hid(true,true,sys::after_ms(100));}
             println!("btd: stopping");
@@ -124,6 +145,12 @@ fn main(boot: Handle) -> i32 {
             let arrived = owner.backend().transport().and_then(|l| l.info());
             let address = owner.backend().address();
             for note in &notes {
+                use oscar_bluetooth_control::switched::Note;
+                match note {
+                    Note::Supply(on) => supply_off = !on,
+                    Note::SwitchFailed(_) => supply_off = false,
+                    _ => {}
+                }
                 for line in lines(note, arrived, address) {
                     println!("{line}");
                 }

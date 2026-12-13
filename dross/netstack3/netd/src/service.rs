@@ -424,6 +424,7 @@ pub(crate) fn ipv6(s: &str) -> Result<[u8; 16], Error> {
 }
 pub fn run(boot: Handle) -> Result<(), Error> {
     let mut seed = Seed::read(boot)?;
+    let mut sleep = seed.take("s3-owner");
     let ethernet = seed.take("ethernet");
     let ip_link = seed.take("ip-link");
     // An optional second Ethernet link with settings of its own, as Wi-Fi beside wired.
@@ -677,7 +678,41 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     sockets
         .try_reserve_exact(MAX_CONNECTIONS)
         .map_err(|_| Error::NoMemory)?;
+    let mut gate = dross_rt::protocol::vaio_sleep::Gate::default();
+    let mut sleep_wait = None;
     loop {
+        if let Some(ch) = &sleep {
+            use dross_rt::protocol::vaio_sleep::{Op, Status};
+            let handled = gate.poll(ch.as_handle().as_raw(), |r| {
+                if !matches!(&nic, Transport::PendingEthernet { .. } | Transport::Ethernet(_))
+                    || second.as_ref().is_some_and(|s| !s.sleep_ready())
+                { return Status::Refused; }
+                let first = if let Transport::Ethernet(n) = &mut nic { Some(n) } else { None };
+                for n in first.into_iter().chain(second.as_mut().and_then(|s| s.ethernet())) {
+                    match r.op {
+                        Op::Check => {}
+                        Op::Park => n.park(&mut daemon.engine),
+                        Op::Wake | Op::Cancel => if n.reconnect(&mut daemon.engine, r.op == Op::Wake, r.deadline).is_err() {
+                            return Status::Uncertain;
+                        },
+                    }
+                }
+                Status::Done
+            });
+            if let Err(e) = handled {
+                sys::log(&alloc::format!("netd: sleep channel: {e:?}"));
+                sleep = None;
+                sleep_wait.take();
+            }
+            changed |= handled == Ok(true);
+        }
+        if gate.parked() {
+            // Retain the last event batch and all subscriptions. No socket request, timer or
+            // link producer may run until rollback/wake reopens the gate.
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(20));
+            continue;
+        }
+
         let mut client_events = 0;
         for event in &taken[..taken_count] {
             if event.key != 0 {
@@ -884,6 +919,10 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         }
         use dross_abi::event::{PEER_CLOSED, READABLE, WRITABLE};
         let queue = daemon.queue.as_handle().as_raw();
+        if let Some(ch) = &sleep {
+            crate::wait::Registration::update(&mut sleep_wait, queue,
+                ch.as_handle(), READABLE | PEER_CLOSED, &delivered, &mut rearm)?;
+        }
         if let Some(root) = &legacy {
             crate::wait::Registration::update(
                 &mut legacy_wait,
