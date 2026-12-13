@@ -74,6 +74,28 @@ impl Channel {
         self.handle
     }
 
+    /// netd is gated and can't send more. Never replay pre-sleep frames to a new USB session.
+    pub(super) fn discard_tx(&self, deadline: u64) -> bool {
+        let mut b = [0; MAX_PACKET];
+        let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+        while sys::clock() < deadline {
+            match sys::channel_read(self.handle, &mut b, &mut handles, 0) {
+                Ok((_, 0)) => {}
+                Ok((_, count)) => {
+                    for h in &handles[..count] { let _ = sys::close(*h); }
+                    return false;
+                }
+                Err(Error::ShouldWait | Error::TimedOut) => return true,
+                Err(_) => break,
+            }
+        }
+        false
+    }
+
+    pub(super) fn identity(&self) -> Option<nic::Session> {
+        self.nic.as_ref().map(|n| nic::Session { mac: n.mac, carrier: n.link.up })
+    }
+
     pub(super) fn describe(&self) -> String {
         format!("{} ({})", self.name, self.accepts.names().collect::<Vec<_>>().join(", "))
     }
@@ -88,6 +110,7 @@ enum Driver {
 
 pub struct Network {
     address: u8,
+    mac: [u8; 6],
     driver: Driver,
     inp: EdId,
     out: EdId,
@@ -274,7 +297,7 @@ impl Usb {
             if adapter.made_up { " (made up: the adapter's was not valid)" } else { "" },
             (sys::clock() - started) / 1_000_000, bulk_in.max_packet, bulk_out.max_packet);
         let network = Network {
-            address, driver: Driver::Ax88179(adapter), inp: eds[0], out: eds[1], status: eds[2],
+            address, mac: adapter.mac, driver: Driver::Ax88179(adapter), inp: eds[0], out: eds[1], status: eds[2],
             out_packet: bulk_out.max_packet.max(8), status_len: (status.max_packet as usize).clamp(8, STATUS_BYTES),
             rx, rx_slot: ax88179::RX_MAX, rx_depth: AX_RX, rx_queued: VecDeque::new(), rx_next: 0,
             tx, tx_slot: AX_SLOT, tx_depth: AX_TX, tx_queued: VecDeque::new(), tx_next: 0,
@@ -331,7 +354,7 @@ impl Usb {
             mac_text(mac), c.value, c.data, c.alternate, c.input.mps, c.output.mps, c.notify.mps, c.notify.interval,
             (sys::clock() - started) / 1_000_000);
         let network = Network {
-            address, driver: Driver::Ecm(c), inp: eds[0], out: eds[1], status: eds[2],
+            address, mac, driver: Driver::Ecm(c), inp: eds[0], out: eds[1], status: eds[2],
             out_packet: c.output.mps.max(8),
             // One packet a transfer, as Linux's usbnet reads its status endpoint: each notification ends its own.
             status_len: (c.notify.mps as usize).clamp(8, STATUS_BYTES),
@@ -644,7 +667,8 @@ impl Usb {
 
     /// Before the run stops with adapters still there: an AX88179's receive off and its PHY down, as Linux's unbind
     /// leaves it; a CDC-ECM function's data interface back to its empty setting, which tells it the host has gone.
-    pub(super) fn network_stop(&mut self) {
+    pub(super) fn network_stop(&mut self) -> bool {
+        let mut ok = true;
         for ch in 0..self.channels.len() {
             let Some((address, driver, endpoints)) = self.channels[ch].nic.as_ref()
                 .map(|n| (n.address, n.driver, n.endpoints())) else { continue };
@@ -655,13 +679,16 @@ impl Usb {
             match driver {
                 Driver::Ax88179(_) => {
                     let stopped = ax88179::stop(&mut Vendor { usb: self, address });
+                    ok &= stopped.is_ok();
                     println!("ax88179 on {name}: stopped for the run's end: {}", if stopped.is_ok() { "ok" } else { "failed" });
                 }
                 Driver::Ecm(c) => {
                     let stopped = self.control(address, [1, 11, 0, 0, c.data, 0, 0, 0], CONTROL_MS);
+                    ok &= stopped.is_ok();
                     println!("cdc-ecm on {name}: stopped for the run's end: {}", if stopped.is_ok() { "ok" } else { "failed" });
                 }
             }
         }
+        ok
     }
 }

@@ -65,9 +65,35 @@ pub fn choose(channels: impl IntoIterator<Item = (Accepts, bool)>, kind: Kind) -
     channels.into_iter().position(|(accepts, busy)| !busy && accepts.takes(kind))
 }
 
+/// Restoring a private OETH channel requires the same adapter, not just a port connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub mac: [u8; 6],
+    pub carrier: bool,
+}
+
+pub fn restored(old: Option<Session>, current: Option<Session>) -> bool {
+    match (old, current) {
+        (None, None) => true,
+        (Some(old), Some(now)) => old.mac == now.mac && (!old.carrier || now.carrier),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sleep_reconnect_requires_the_same_adapter_and_previously_up_carrier() {
+        let up = Session {mac: [2, 3, 4, 5, 6, 7], carrier: true};
+        let down = Session {carrier: false, ..up};
+        assert!(restored(None, None) && restored(Some(up), Some(up)));
+        assert!(restored(Some(down), Some(up)) && restored(Some(down), Some(down)));
+        assert!(!restored(Some(up), Some(down)));
+        assert!(!restored(Some(up), Some(Session {mac: [2, 3, 4, 5, 6, 8], ..up})));
+        assert!(!restored(Some(up), None) && !restored(None, Some(up)));
+    }
 
     #[test]
     fn absent_takes_every_kind_and_lists_parse() {

@@ -18,6 +18,7 @@ mod bluetooth;
 pub mod engine;
 mod network;
 mod storage;
+mod sleep;
 
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use dross_rt::bootstrap::Bootstrap;
@@ -919,14 +920,15 @@ impl Usb {
     }
 
     /// Takes a device off the bus records, with everything behind it, children first.
-    fn remove_device(&mut self, address: u8) {
+    fn remove_device(&mut self, address: u8) -> bool {
+        let mut clean = true;
         let children: Vec<u8> = (1..ADDRESSES)
             .filter(|&c| self.devices[c].as_ref().is_some_and(|d| d.parent.is_some_and(|p| p.0 == address)))
             .map(|c| c as u8).collect();
         for child in children {
-            self.remove_device(child);
+            clean &= self.remove_device(child);
         }
-        let Some(d) = self.devices[address as usize].take() else { return };
+        let Some(d) = self.devices[address as usize].take() else { return clean };
         let place = format!("{} port {}", self.name, location(d.path));
         let (mut keyboard, mut mouse) = (false, false);
         for input in self.inputs.iter().filter(|i| i.address == address) {
@@ -958,16 +960,19 @@ impl Usb {
         // SAFETY: every endpoint of the device is out of the schedule and past the controller (`Engine::close`), so
         // nothing reaches its memory, and the views above were its last users.
         if let Err(e) = unsafe { self.e.space.free_group(GROUP + address as u32) } {
+            clean = false;
             println!("{place}: freeing DMA: {e:?}");
         }
         if let Some(seat) = &mut self.seat && (keyboard || mouse) {
             // A device can leave with a key or button down.
             if let Err(e) = seat.release_reset_hid(keyboard, mouse, sys::after_ms(50)) {
+                clean = false;
                 println!("{place}: input release: {e:?}");
             }
         }
         println!("{place}: address {address} removed");
         self.report_usage();
+        clean
     }
 
     fn report_usage(&self) {
@@ -1120,8 +1125,23 @@ impl Usb {
         self.e.enable_interrupts();
         self.root_ports(true);
         println!("input ready");
+        let mut sleep = b.handle("s3-owner");
+        let mut gate = dross_rt::protocol::vaio_sleep::Gate::default();
+        let mut saved = sleep::Snapshot::default();
         let mut reported = false;
         loop {
+            if let Some(ch) = sleep {
+                if let Err(e) = gate.poll(ch, |r| self.sleep_request(r, &mut saved, b.handle("block").is_some())) {
+                    println!("{}: sleep channel: {e:?}", self.name);
+                    sleep = None;
+                }
+            }
+            if gate.parked() {
+                // No PCI/MMIO, client work, hotplug or replacement. The retained shared line
+                // must still be answered when the interrupt is someone else's.
+                let _ = self.e.irq.wait(sys::after_ms(20));
+                continue;
+            }
             if supervisor.supervised() && supervisor.stop_requested() {
                 println!("USB: stopping (run {})", supervisor.start());
                 self.network_stop();

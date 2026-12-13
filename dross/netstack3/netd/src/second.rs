@@ -57,6 +57,11 @@ impl Second {
     pub fn new(channel: OwnedHandle, settings: Settings) -> Self {
         Self { state: State::Waiting(channel), settings, manager: None, wait: None }
     }
+    pub fn sleep_ready(&self) -> bool { !matches!(self.state, State::Gone) }
+    pub fn ethernet(&mut self) -> Option<&mut Ethernet> {
+        if let State::Ready(nic) = &mut self.state { Some(nic) } else { None }
+    }
+
     pub fn stop(&mut self, engine: &mut Engine, why: &str) {
         sys::log(&format!("netd: link 2 stopped: {why}; link 1 carries on"));
         self.state = State::Gone;
