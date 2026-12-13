@@ -449,6 +449,21 @@ class Ship(unittest.TestCase):
             self.assertNotIn('--manifest-path', build.command)
             self.assertIn('service-check', build.command)
 
+    def test_vaio_tray_reads_battery_through_powerd_only(self):
+        import desktop_graph
+        conf = desktop_graph.init_conf('vaio', source_sha='a' * 40)
+        lines = conf.splitlines()
+        self.assertEqual(lines.count('channel poweradmin'), 1)
+        power = next(line.split() for line in lines if line.startswith('service powerd '))
+        self.assertIn('@poweradmin=services/broker-admin', power)
+        self.assertIn('@acpi-battery=smc', power)
+        broker = next(line.split() for line in lines if line.startswith('broker '))
+        self.assertIn('@poweradmin=admin/power', broker)
+        self.assertEqual([word.split('=')[0] for word in broker if 'power:power' in word], ['%rules/tray'])
+        tray = next(line.split() for line in lines if line.startswith('service oscar-tray '))
+        self.assertIn('@trayview=services', tray)
+        self.assertFalse(any(arg.startswith(('@acpi-', '@power')) for arg in tray))
+
     def test_a_computers_power_key_asks_rather_than_locks(self):
         # Only a handset (`phone`) locks on the power key; elsewhere a press asks the launcher for the power dialog.
         import desktop_graph
