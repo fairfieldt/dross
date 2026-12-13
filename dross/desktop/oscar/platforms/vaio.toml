@@ -148,8 +148,9 @@ drivers = [
     # The keyboard and the stick, on the embedded controller's i8042 interface (user/i8042d).
     "ioport i8042-data 0x60 1", "ioport i8042-command 0x64 1", "gsi i8042-keyboard 1 1", "gsi i8042-pointer 12 1",
     "service i8042d @i8042-data=data @i8042-command=command @i8042-keyboard=keyboard-irq @i8042-pointer=pointer-irq @seat=seat",
-    # The Toshiba drive on the ALi M5229's primary channel, in programmed I/O (user/atad; the machine's DMA is a separate,
-    # guarded step), serving the whole disk on `ata`; and from it, by filedisk (user/filedisk), two files of D: (the
+    # Qualify Ultra DMA 5 on the M5229 against PIO over 64 MiB; check the first 16 MiB written by
+    # reading each command back in PIO. No benchmark writes on a normal boot. See vaio/HARDWARE.md
+    # and results/vaio-dma-20261213/qual-desktop.log. Only filedisk gets `ata`, serving two files of D: (the
     # logical partition, 5): the data disk, D:\dross\data.img (an ext4 image, copied there from C:'s once by
     # vaio/xp.py `resident`), on `disk`, which fsd mounts as /disk, and the boot slots, D:\dross\boot.img (a FAT
     # image), on `bootslots`, for boot-update. atad is writable only because filedisk is its sole client: `ata` goes to
@@ -157,7 +158,7 @@ drivers = [
     # and serves nothing while Windows is hibernated or a volume dirty. Nothing else may be given `ata` while atad has
     # %writable=1.
     "ioport ata-command 0x1f0 8", "ioport ata-control 0x3f6 1", "gsi ata-irq 14 1",
-    "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @ata=block %writable=1 %stop-ms=15000 %end-stop=1",
+    "service atad @ata-command=command %command=0x1f0 @ata-control=control %control=0x3f6 @ata-irq=irq %irq=14 @ata=block %writable=1 %stop-ms=15000 %end-stop=1 %dma=udma %dma-proof=131072 %dma-write-proof=32768 @resource/dma-physical=resource/dma-physical",
     # copy3 reads the encoder firmware from this machine’s clean XP system volume. It grants no block access to C:.
     "service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=5 %writable=1 @bootslots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1 @camera-microcode=copy3 %file3=/WINDOWS/system32/drivers/SONYMCAP.DAT %partition3=1 @bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536",
     # The booted image's paged files: boot.bin's `paged/` members, which GRUB never loads (the fonts but NotoSans and
