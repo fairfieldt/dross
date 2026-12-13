@@ -108,3 +108,132 @@ pub fn attempt(io: &mut impl Io, owners: &[&str], mode: Mode) -> Outcome {
     }
     outcome
 }
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::{
+        format,
+        string::{String, ToString},
+        vec::Vec,
+    };
+    #[derive(Default)]
+    struct Model {
+        log: Vec<String>,
+        fail: String,
+        unknown: bool,
+    }
+    impl Model {
+        fn record(&mut self, event: String) -> Status {
+            let fail = self.fail == event;
+            self.log.push(event);
+            if !fail {
+                Status::Done
+            } else if self.unknown {
+                Status::Uncertain
+            } else {
+                Status::Refused
+            }
+        }
+    }
+    impl Io for Model {
+        fn owner(&mut self, name: &str, op: Op) -> Status {
+            self.record(format!("{op:?}/{name}"))
+        }
+        fn firmware_check(&mut self) -> bool {
+            self.record("probe".into()) == Status::Done
+        }
+        fn prepare(&mut self) -> Status {
+            self.record("prepare".into())
+        }
+        fn kernel(&mut self, rehearse: bool) -> Outcome {
+            self.log.push("preflight".into());
+            if rehearse {
+                return Outcome::Rehearsed;
+            }
+            match self.record("enter".into()) {
+                Status::Uncertain => Outcome::Retained,
+                Status::Refused => Outcome::Denied,
+                Status::Done => Outcome::Resumed,
+            }
+        }
+        fn finish(&mut self, woke: bool) -> bool {
+            self.record(format!("firmware/{woke}")) == Status::Done
+        }
+    }
+    #[test]
+    fn any_missing_check_never_parks() {
+        for name in SONY {
+            let mut io = Model {
+                fail: format!("Check/{name}"),
+                ..Default::default()
+            };
+            assert_eq!(attempt(&mut io, SONY, Mode::Sleep), Outcome::Denied);
+            assert!(!io.log.iter().any(|s| s.starts_with("Park")));
+        }
+        let mut io = Model::default();
+        assert_eq!(attempt(&mut io, SONY, Mode::Check), Outcome::Ready);
+        assert_eq!(io.log.len(), 1 + SONY.len());
+    }
+    #[test]
+    fn rollback_only_completed_parks() {
+        for (i, name) in SONY.iter().enumerate() {
+            let mut io = Model {
+                fail: format!("Park/{name}"),
+                ..Default::default()
+            };
+            assert_eq!(attempt(&mut io, SONY, Mode::Sleep), Outcome::Denied);
+            assert_eq!(
+                io.log
+                    .iter()
+                    .filter_map(|s| s.strip_prefix("Cancel/"))
+                    .collect::<Vec<_>>(),
+                SONY[..i].iter().rev().copied().collect::<Vec<_>>()
+            );
+            assert!(!io.log.iter().any(|s| s == "prepare"));
+        }
+    }
+    #[test]
+    fn real_wake_and_rehearsal_restore_in_dependency_order() {
+        for (mode, prefix, result, woke) in [
+            (Mode::Sleep, "Wake", Outcome::Resumed, true),
+            (Mode::Rehearse, "Cancel", Outcome::Rehearsed, false),
+        ] {
+            let mut io = Model::default();
+            assert_eq!(attempt(&mut io, SONY, mode), result);
+            let at = io
+                .log
+                .iter()
+                .position(|s| s == &format!("{prefix}/pci"))
+                .unwrap();
+            let mut expected = SONY
+                .iter()
+                .rev()
+                .map(|s| format!("{prefix}/{s}"))
+                .collect::<Vec<_>>();
+            expected.insert(3, format!("firmware/{woke}"));
+            assert_eq!(&io.log[at..], expected);
+            assert_eq!(io.log.contains(&"enter".to_string()), woke);
+        }
+    }
+    #[test]
+    fn unknown_never_reopens_dependents() {
+        for fail in [
+            "Park/radeon",
+            "prepare",
+            "enter",
+            "Wake/ohci-0f",
+            "firmware/true",
+            "Wake/atad",
+        ] {
+            let mut io = Model {
+                fail: fail.into(),
+                unknown: true,
+                ..Default::default()
+            };
+            assert_eq!(attempt(&mut io, SONY, Mode::Sleep), Outcome::Retained);
+            assert_eq!(io.log.last().unwrap(), fail);
+        }
+    }
+}

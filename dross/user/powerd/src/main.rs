@@ -318,7 +318,11 @@ fn main(boot: Handle) -> i32 {
     // Charger, charging state and percentage, logged when they change.
     let mut reported = None;
     let mut query_at = 0;
-    println!("powerd: {source_name}; suspend unsupported");
+    if b.value("s3-profile").is_some() {
+        println!("powerd: {source_name}; private init S3 route; requires live preflight");
+    } else {
+        println!("powerd: {source_name}; suspend unsupported");
+    }
     // The CPU's performance window, held at the top while the machine is in use (`activity`) and otherwise by power
     // source (cpu_performance.rs), where the graph grants it.
     let cpu_performance = b.handle("cpu-performance");
