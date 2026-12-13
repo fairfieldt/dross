@@ -309,7 +309,8 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
             .filter_map(|&(name, view, copy)| Some((boot.handle(&named(name, index))?, view, copy))).collect();
         let (channel, view, copy) = match held[..] {
             [one] => one,
-            [] => break,
+            // Optional positions can be absent: the boot-image view is number four even without the camera copy.
+            [] => continue,
             _ => {
                 println!("filedisk: file {} has more than one of `{}`, `{}` and `{}`: none of them is served", index + 1,
                     named("disk", index), named("view", index), named("copy", index));

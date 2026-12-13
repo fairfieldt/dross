@@ -12,6 +12,7 @@ Each run boots a fresh copy of the build, its data disk included; the copies go 
 
 Everything the keeper records is in RUN on the host: session.json (what to run), vm.json (ports, pids), the runner's
 output, serial.log, READY.json and ready.ppm (the screen at readiness), and result.json (phase, status, clean end)."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -43,7 +44,7 @@ KINDS = {
     # The VAIO PCG-C1MSX's graph on QEMU's pc machine under KVM, with a USB network adapter for SSH (`ssh`), as the
     # VAIO's network is one.
     'vaio-vm': {'runner': 'i586/run-vm.py', 'catalog': 'vaio', 'end': 'ssh', 'ready_seconds': 300,
-                'files': ['disk.img', 'init.conf', 'manifest.json'], 'log': True, 'ssh': True, 'optional': ['boot.img']},
+                'files': ['disk.img', 'init.conf', 'apps.conf', 'manifest.json'], 'log': True, 'ssh': True, 'optional': ['boot.img']},
 }
 # What a finished session keeps of RUN/image (its copy of the build and the runner's files): the records.
 KEEP_SUFFIXES = {'.log', '.json', '.conf'}
@@ -347,11 +348,19 @@ def run_root(config, host):
     return str(Path.home()/'.local/state/dross/vm-runs')
 
 
-def catalog_apps(dross, catalog):
-    """The apps the launcher must list, from this checkout's catalog (desktop/oscar/catalog.toml)."""
+def catalog_apps(dross, catalog, image=None):
+    """Use the build's checked apps.conf where it exports one, even from a newer controller checkout."""
     sys.path.insert(0, str(dross/'desktop/tools'))
     import app_catalog
-    return [row[0] for row in app_catalog.entries(app_catalog.apps_conf(catalog))]
+    if image is not None:
+        host, directory = image
+        text = on_host(host, f'cat {shlex.quote(directory + "/apps.conf")}', capture_output=True, check=True).stdout
+        manifest = host_json(host, directory + '/manifest.json')
+        if not manifest or hashlib.sha256(text).hexdigest() != manifest.get('modules', {}).get('apps.conf', {}).get('sha256'):
+            raise SystemExit('the VM image catalog does not match its build manifest')
+    else:
+        text = app_catalog.apps_conf(catalog)
+    return [row[0] for row in app_catalog.entries(text)]
 
 
 def start(name, target, built, seconds, out, config, dross, say):
@@ -394,7 +403,7 @@ def start(name, target, built, seconds, out, config, dross, say):
         subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', HERE, dross/kind['runner'], f'{host}:{remote}/'],
                        check=True)
     session = {'kind': kind_name, 'source': built['source'], 'seconds': seconds, 'runner': runner,
-               'catalog_apps': catalog_apps(dross, kind['catalog'])}
+               'catalog_apps': catalog_apps(dross, kind['catalog'], (host, remote+'/image') if 'apps.conf' in files else None)}
     text = json.dumps(session, indent=2)+'\n'
     on_host(host, f'cat > {shlex.quote(remote)}/session.json', input=text, text=True, check=True)
     serve = f'python3 {shlex.quote(remote)}/vm_session.py serve {shlex.quote(remote)}'

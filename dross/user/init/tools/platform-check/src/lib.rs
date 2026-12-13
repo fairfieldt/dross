@@ -4,3 +4,6 @@ extern crate alloc;
 mod platform;
 #[path = "../../../src/routing.rs"]
 mod routing;
+#[cfg(test)]
+#[path = "../../../src/shipped_elf.rs"]
+mod shipped_elf;

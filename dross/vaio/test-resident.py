@@ -11,9 +11,8 @@ KVM on an x86_64 Linux machine (voyage; never TCG on the Mac).
                                          session: BOOT_BIN with an init that never reports booted OK, as a trial,
                                          then the watchdog's way back to the boot image (never_ok)
 
-BASE is a `--platform vaio` build directory on HOST (i586/build-graph.py: desktop.bundle, data.img, g2ldr, g2ldr.mbr,
-ssh-client) of this tree's base: its bundle gives every program this tree doesn't change, its data.img the data disk
-and its ssh-client the key its root authorizes.
+BASE is the registered `vaio` machine build on HOST (manifest.json, boot.bin with paged fonts, disk-programs.tar,
+data.img, g2ldr, g2ldr.mbr and ssh-client). Its data.img and shipped toolkit-linked programs start the test.
 
 The machine is QEMU's pc as i586/run-vm.py has it (a Pentium, 112 MB, PIIX IDE, ATI RV100, two OHCI), with an e1000 on
 QEMU's user network at the cable's addresses (this side 192.168.77.1, Dross 192.168.77.2) and SSH forwarded to it from
@@ -25,10 +24,9 @@ boot.img, a boot-slots FAT of xp.SLOTS_MIB with image A in its boot slot, as `xp
 
 The images A, B, C and D are the VAIO's graph as far as QEMU goes (resident_platform): vaio-vm's drivers with
 vaio.toml's storage, boot slots, watchdog, boot-update's restart route to powerd, fixed address and after-session lines,
-and unix-nic on the e1000 where the machine has its USB adapter; this tree's kernel, filedisk, boot-update,
-ali-watchdog, unix-nic and launcher, the rest BASE's. Each has its disk programs (`cargo xtask install` puts them on the
+and unix-nic on the e1000 where the machine has its USB adapter; the kernel, toolkit-linked apps and paged fonts are BASE's. Each has its disk programs (`cargo xtask install` puts them on the
 data disk beside its boot.bin): BASE's, with oscar-notepad changed in B, C and D, so the launcher's line for it says
-whose copy ran. The data disk starts as BASE's data.img, its programs in /oscar/bin/VERSION, with a user's file added
+whose copy ran. The data disk starts as BASE's data.img, its programs in /oscar/store, with a user's file added
 (USER_FILE); both must be as they were after the installs. C and D never boot OK: a check that fails comes before init's booted-OK
 word. D also lacks boot-update's restart route, as a trial that hangs would: only the watchdog ends it.
 
@@ -75,17 +73,13 @@ import xp  # noqa: E402
 OUT = Path(os.environ.get('VAIO_RESIDENT_OUT', ROOT / 'target/vaio-resident'))
 # What the run on HOST needs of this tree.
 TREE = ['vaio/test-resident.py', 'vaio/xp.py', 'i586/grub.py', 'i586/disk.py', 'tools/pinned.py', 'tools/platform.py',
-        'platforms.toml', 'desktop/tools/ship_boot.py', 'desktop/oscar/platforms/vaio.toml',
+        'platforms.toml', 'stability/desktop_ready.py', 'desktop/tools/ship_boot.py', 'desktop/oscar/platforms/vaio.toml',
         'user/filedisk/tools/make-fixtures.py']
 IMAGES = 'ABCD'
-# This tree's programs in the images: (cargo package, features, binary, manifest).
-PROGRAMS = [('filedisk', 'native', 'filedisk', None), ('boot-slots', 'native', 'boot-update', None),
-            ('ali-watchdog', 'native', 'ali-watchdog', None), ('unix-nic', '', 'unix-nic', 'unix/Cargo.toml'),
-            ('oscar-launcher', 'native', 'oscar-launcher', 'desktop/Cargo.toml')]
 # The machine's USB adapter, as far as QEMU goes: an e1000 on the cable's network.
 NIC = 'service unix-nic @ethernet=ethernet @resource/dma-physical=resource/dma-physical'
 # vaio.toml's lines for D:'s two files, the boot slots and the watchdog.
-VAIO_CHANNELS = ('ata', 'bootslots', 'bootfiles', 'trialok', 'trialbooted', 'trialrestart')
+VAIO_CHANNELS = ('ata', 'bootslots', 'bootfiles', 'trialok', 'trialbooted', 'trialrestart', 'bootview', 'bootimage2', 'camera-microcode')
 # boot-update's route to powerd for the restart after a trial that never boots OK (vaio.toml's powerd line).
 RESTART_ROUTE = '@trialrestart=power-menu/boot-update'
 VAIO_DRIVERS = ('service atad ', 'service filedisk ', 'service ali-watchdog ')
@@ -164,6 +158,8 @@ def resident_platform(never_ok=False, restart=True):
         elif line.startswith('service atad '):
             drivers += [one(prefix) for prefix in VAIO_DRIVERS]
             replaced += 1
+        elif line.startswith('service boot-image '):
+            drivers.append(one('service boot-image '))
         elif line.startswith('service usbd '):
             drivers.append(line.replace(' @ethernet=ethernet', ''))
             if '%service=usbd-14' in line:
@@ -203,7 +199,7 @@ def init_conf(source_sha, never_ok=False, restart=True, disk_programs=''):
             start = 'terminal' if any(entry.id == 'terminal' for entry in shipped.entries) else ''
             return desktop_graph.init_conf('vaio-resident', source_sha=source_sha, catalog='vaio', packs=True,
                                            start=start, fonts='@module/fonts.pack=fonts-pack',
-                                           resources='@module/resources.pack=pack', tailscale=False,
+                                           resources='@module/resources.pack=pack @bootimage=boot-image', tailscale=False, toolkit=True,
                                            values={'hostname': 'vaio'},
                                            launcher_extra=f'%disk-programs={disk_programs}' if disk_programs else '')
         finally:
@@ -225,54 +221,54 @@ def run(*command, **arguments):
     return subprocess.run([str(word) for word in command], cwd=ROOT, check=True, **arguments)
 
 
-def base_programs(host, directory, base, into):
-    """BASE's disk programs, as its data.img has them in /oscar/bin/VERSION (debugfs on HOST): {NAME: bytes}, the
-    catalog's for the vaio."""
-    sys.path[:0] = [str(ROOT / 'desktop/tools')]
-    import app_catalog
-    names = sorted(app_catalog.platform('vaio').disk_programs)
-    if not all((into / name).is_file() for name in names):
-        into.mkdir(parents=True, exist_ok=True)
-        there = f'{directory}/base-programs'
-        version = app_catalog.protocol_version()
-        run('ssh', '-o', 'BatchMode=yes', host, f'rm -rf {there} && mkdir -p {there} && /sbin/debugfs -R '
-            f'"rdump /oscar/bin/{version} {there}" {base}/data.img >/dev/null 2>&1; ls {there}/{version} | head -3')
-        with subprocess.Popen(['ssh', '-o', 'BatchMode=yes', host, f'tar -C {there}/{version} -cf - {" ".join(names)}'],
-                              stdout=subprocess.PIPE) as sender:
-            subprocess.run(['tar', '-C', into, '-xf', '-'], stdin=sender.stdout, check=True)
-    return {name: (into / name).read_bytes() for name in names}
+def boot_parts(graph, boot_bin, folder):
+    """The kernel, bundle and paged fonts in this machine build. Replacing init.conf must keep the paged files."""
+    kernel, fonts = folder / 'kernel', []
+    with tarfile.open(boot_bin) as archive:
+        kernel.write_bytes(archive.extractfile(graph.BOOT_IMAGE[0]).read())
+        bundle = archive.extractfile(graph.BOOT_IMAGE[1]).read()
+        for member in archive.getmembers():
+            path = Path(member.name)
+            if member.isfile() and path.parent == Path('paged/fonts'):
+                font = folder / path.name
+                font.write_bytes(archive.extractfile(member).read())
+                fonts.append(font)
+    return kernel, bundle, fonts
 
 
 def prepare(host, directory, base):
-    """The kernel and this tree's programs built here, BASE's bundle with them and four init.confs, the boot images with
-    their disk programs (BASE's, oscar-notepad changed in each of B, C and D: MARKED) and D:'s first boot.img: OUT."""
+    """Use BASE's actual machine boot image and disk program archive, including the toolkit-linked launcher. Only the
+    config, QEMU stand-in NIC, per-boot seed/time, and marked test app change."""
     sys.path[:0] = [str(ROOT / 'desktop/tools'), str(ROOT / 'rv64')]
     import app_catalog
     import pack
     graph = load('build_graph', ROOT / 'i586/build-graph.py')
+    plat = load('host_platform', ROOT / 'tools/platform.py')
     OUT.mkdir(parents=True, exist_ok=True)
     fetched = OUT / 'base'
     fetched.mkdir(exist_ok=True)
-    run('scp', '-q', f'{host}:{base}/desktop.bundle', f'{host}:{base}/manifest.json', fetched)
-    source_sha = json.loads((fetched / 'manifest.json').read_text())['source_sha']
-    kernel = graph.kernel(OUT)
-    graph.check_kernel(kernel)
-    built = {}
-    for package, features, binary, manifest in PROGRAMS:
-        command = ['cargo', 'build', '--locked', '--release', *app_catalog.native_target('i586'), '-p', package,
-                   '--bin', binary]
-        if manifest:
-            command[2:2] = ['--manifest-path', manifest]
-        if features:
-            command += ['--features', f'{package}/{features}']
-        run(*command, env={**os.environ, **app_catalog.native_environment('i586')})
-        target = ROOT / (Path(manifest).parent if manifest else '.') / 'target' / app_catalog.NATIVE_TARGET['i586']
-        built[binary] = target / 'release' / binary
-    run(sys.executable, 'i586/check-instructions.py', *built.values(), stdout=subprocess.DEVNULL)
-    modules = {name: data for name, data in pack.unpack((fetched / 'desktop.bundle').read_bytes()).items()
+    run('scp', '-q', *(f'{host}:{base}/{name}' for name in ('manifest.json', 'disk-programs.tar', 'boot.bin')), fetched)
+    manifest = json.loads((fetched / 'manifest.json').read_text())
+    source_sha = manifest['source_sha']
+    for name in ('disk-programs.tar', 'boot.bin'):
+        assert sha256(fetched / name) == manifest['files'][name]['sha256'], name
+    kernel, bundle, fonts = boot_parts(graph, fetched / 'boot.bin', fetched)
+    assert fonts, 'expected paged fonts in the machine boot image'
+    modules = {name: data for name, data in pack.unpack(bundle).items()
                if name not in ('entropy.seed', 'boot-epoch', 'init.conf')}
-    modules.update({name: graph.module(path) for name, path in built.items()})
-    programs = base_programs(host, directory, base, fetched / 'programs')
+    run('cargo', 'build', '--manifest-path', 'unix/Cargo.toml', '--locked', '--release',
+        *app_catalog.native_target('i586'), '-p', 'unix-nic', '--bin', 'unix-nic',
+        env={**os.environ, **app_catalog.native_environment('i586')})
+    nic = ROOT / 'unix/target' / app_catalog.NATIVE_TARGET['i586'] / 'release/unix-nic'
+    # vaio-vm's switch stands in for the SPIC; the running btd is still the machine build's.
+    power_switch = graph.cargo('btd', '', 'bluetooth-switch-fake')
+    run(sys.executable, 'i586/check-instructions.py', nic, power_switch, stdout=subprocess.DEVNULL)
+    modules.update({path.name: graph.module(path) for path in (nic, power_switch)})
+    image_id, files, listing = plat.read_disk_programs(fetched / 'disk-programs.tar')
+    programs = {name: files[sha] for name, sha in (line.split() for line in listing.decode().splitlines())}
+    toolkit = app_catalog.TOOLKIT
+    assert programs[f'{toolkit}.{manifest["toolkit"]["id"]}'] == modules[toolkit]
+    assert graph.disk_programs(programs)[0] == image_id == manifest['disk_programs_id']
     for image in IMAGES:
         own = dict(programs)
         if image != 'A':
@@ -289,7 +285,7 @@ def prepare(host, directory, base):
                    ('boot-epoch', str(int(time.time())).encode())]
         bundle = OUT / f'bundle-{image}'
         bundle.write_bytes(pack.encode(entries))
-        graph.boot_image(OUT / f'boot-{image}.bin', kernel, bundle)
+        graph.boot_image(OUT / f'boot-{image}.bin', kernel, bundle, fonts)
     slots = OUT / 'boot.img'
     slots.unlink(missing_ok=True)
     run('cargo', 'build', '--locked', '-q', '-p', 'boot-slots', '--features', 'host', '--bin', 'boot-slots-host')
@@ -598,7 +594,7 @@ def run_there(directory, base):
             shutil.copyfile(base / file, folder / file)
         artifacts = {file: {'bytes': (folder / file).stat().st_size, 'sha256': sha256(folder / file)}
                      for file in ('boot.bin', 'g2ldr', 'g2ldr.mbr', 'disk-programs.tar')}
-        images[name] = {'source': hashlib.sha1(artifacts['boot.bin']['sha256'].encode()).hexdigest(),
+        images[name] = {'source': json.loads((base / 'manifest.json').read_text())['source_sha'],
                         'directory': f'localhost:{folder}', 'image': {'artifacts': artifacts}}
         log(f'image {name}: boot.bin {artifacts["boot.bin"]["bytes"]} bytes, sha256 {artifacts["boot.bin"]["sha256"]}')
     sha = {name: images[name]['image']['artifacts']['boot.bin']['sha256'] for name in IMAGES}
@@ -685,12 +681,16 @@ def run_there(directory, base):
         step('A boots from the boot slot', slots and slots['slot'] == 'boot' and slots['boot'][1] == sha['A'],
              f'{slots} {state and state["result"]}')
         lists, store, first_copies = disk_programs_there()
-        step("A's data disk: the first data.img's programs in its program folder, a user's file, no store yet",
-             MARKED in first_copies and f'{MARKED}.source' in first_copies and not lists and not store
-             and user_file_there()[0], f'{sorted(first_copies)}; {user_file_there()[1]}')
+        step("A starts from the machine build's store and program list",
+             lists == {programs['A'][0]} and store == set(programs['A'][1]) and user_file_there()[0],
+             f'{sorted(lists)}; {len(store)} programs; {user_file_there()[1]}')
+        step("resourced finds the booted image's paged fonts",
+             re.search(r'resourced: [1-9][0-9]* fonts from boot-image', serial.read_text(errors='replace')) is not None)
         line = started_app()
-        step("A, its programs' list not on this disk yet: the launcher runs bin/VERSION's copy",
-             f'started {MARKED} from disk (' in line and 'store/' not in line, line)
+        step("A runs its toolkit-linked disk program", f'store/{marked["A"]}' in line, line)
+        # A differs from BASE's boot.bin for this proof. The idempotent install associates its boot hash with the
+        # existing list, as first_disk_programs does in a machine build.
+        plat.install_vaio_dross('vaio', images['A'])
 
         t = time.monotonic()
         plat.install_vaio_dross('vaio', images['B'])
@@ -701,7 +701,8 @@ def run_there(directory, base):
              f'{time.monotonic() - t:.0f} s; {state["result"]}; {slots}')
         lists, store, older = disk_programs_there()
         step("install B filled the store with B's disk programs, left the first data.img's program folder as it was",
-             lists == {programs['B'][0]} and store == set(programs['B'][1]) and older == first_copies,
+             lists == {programs['A'][0], programs['B'][0]} and store == set(programs['A'][1]) | set(programs['B'][1])
+             and older == first_copies,
              f'lists {sorted(lists)}; {len(store)} files in the store; {len(older)} in {plat.VAIO_DISK_OLD}')
         step("install B left the user's file as it was", *user_file_there())
 
@@ -897,8 +898,14 @@ def never_ok_image(boot_bin, path):
     sys.path[:0] = [str(ROOT / 'desktop/tools'), str(ROOT / 'rv64')]
     import pack
     graph = load('build_graph', ROOT / 'i586/build-graph.py')
-    with tarfile.open(boot_bin) as archive:
-        kernel, bundle = (archive.extractfile(name).read() for name in graph.BOOT_IMAGE)
+    with tempfile.TemporaryDirectory() as scratch:
+        kernel, bundle, fonts = boot_parts(graph, boot_bin, Path(scratch))
+        trial = Path(scratch, 'bundle')
+        trial.write_bytes(never_ok_bundle(boot_bin, pack, bundle))
+        graph.boot_image(path, kernel, trial, fonts)
+
+
+def never_ok_bundle(boot_bin, pack, bundle):
     modules = dict(pack.unpack(bundle))
     lines = modules['init.conf'].decode().split('\n')
     if lines.count(BOOTED_WORD) != 1:
@@ -907,10 +914,7 @@ def never_ok_image(boot_bin, path):
     modules['init.conf'] = '\n'.join(lines).encode()
     entries = [*sorted((name, data) for name, data in modules.items() if name not in ('entropy.seed', 'boot-epoch')),
                ('entropy.seed', os.urandom(32)), ('boot-epoch', str(int(time.time())).encode())]
-    with tempfile.TemporaryDirectory() as scratch:
-        Path(scratch, 'kernel').write_bytes(kernel)
-        Path(scratch, 'bundle').write_bytes(pack.encode(entries))
-        graph.boot_image(path, Path(scratch, 'kernel'), Path(scratch, 'bundle'))
+    return pack.encode(entries)
 
 
 def never_ok(boot_bin):
@@ -943,9 +947,11 @@ def never_ok(boot_bin):
     if state is None:
         raise SystemExit(plat.vaio_unreachable(name))
     slots = state['slots']
-    if slots is None or (slots['slot'] == 'trial' and slots['trial']) or not slots['boot']:
+    if slots is None or slots['trial'] or slots['rollback'] or not slots['boot']:
         raise SystemExit(f'{name}: not settled on D:\'s boot image ({slots}, {state["result"]!r}): nothing sent')
     installed = plat.installed_record(name) or {}
+    if slots['boot'][1] != installed.get('boot_sha256') or sha256(boot_bin) != slots['boot'][1]:
+        raise SystemExit(f'{name}: BOOT_BIN, installed record and settled boot slot must match: nothing sent')
     image = out / 'boot.bin'
     never_ok_image(boot_bin, image)
     sha = sha256(image)

@@ -9,6 +9,7 @@ mod graphics;
 mod vfct;
 mod platform;
 mod service;
+mod shipped_elf;
 mod storage;
 mod terminal;
 mod terminal_retained;

@@ -92,7 +92,7 @@ service mb86393d @+camera-microcode=microcode ...
 ```
 
 A block view of the booted image, beside the writable boot slots, is a fourth file, read by boot-image a fault at a
-time through a small window: `@bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536`.
+time through a small window. The optional camera copy at position 3 need not be present for it to work: `@bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536`.
 
 ## When it won't serve
 

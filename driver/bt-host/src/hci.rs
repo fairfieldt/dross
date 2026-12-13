@@ -47,10 +47,13 @@ pub mod op {
     pub const IO_CAPABILITY_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x0034);
     pub const USER_PASSKEY_REQUEST_REPLY: u16 = opcode(0x01, 0x002E);
     pub const USER_PASSKEY_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x002F);
+    pub const REMOTE_NAME_REQUEST: u16 = opcode(0x01, 0x0019);
+    pub const REMOTE_NAME_REQUEST_CANCEL: u16 = opcode(0x01, 0x001A);
     pub const WRITE_INQUIRY_MODE: u16 = opcode(0x03, 0x0045);
     pub const SET_EVENT_MASK: u16 = opcode(0x03, 0x0001);
     pub const RESET: u16 = opcode(0x03, 0x0003);
     pub const READ_LOCAL_VERSION_INFORMATION: u16 = opcode(0x04, 0x0001);
+    pub const READ_LOCAL_SUPPORTED_FEATURES: u16 = opcode(0x04, 0x0003);
     pub const READ_BUFFER_SIZE: u16 = opcode(0x04, 0x0005);
     pub const READ_BD_ADDR: u16 = opcode(0x04, 0x0009);
     pub const LE_SET_EVENT_MASK: u16 = opcode(0x08, 0x0001);
@@ -76,6 +79,7 @@ pub mod event_code {
     pub const CONNECTION_REQUEST: u8 = 0x04;
     pub const DISCONNECTION_COMPLETE: u8 = 0x05;
     pub const AUTHENTICATION_COMPLETE: u8 = 0x06;
+    pub const REMOTE_NAME_REQUEST_COMPLETE: u8 = 0x07;
     pub const LINK_KEY_REQUEST: u8 = 0x17;
     pub const LINK_KEY_NOTIFICATION: u8 = 0x18;
     pub const IO_CAPABILITY_REQUEST: u8 = 0x31;
@@ -191,6 +195,13 @@ pub enum Command {
     ReadBufferSize,
     /// §7.4.6
     ReadBdAddr,
+    /// §7.4.3: the LMP feature mask, page 0.
+    ReadLocalSupportedFeatures,
+    /// §7.1.19: answered by Command Status, then Remote Name Request Complete. `clock_offset` is
+    /// the inquiry result's (bits 14..0); it is sent marked valid.
+    RemoteNameRequest { peer: Address, page_scan_repetition: u8, clock_offset: u16 },
+    /// §7.1.20 (Bluetooth 1.2 and later).
+    RemoteNameRequestCancel { peer: Address },
     /// §7.8.1
     LeSetEventMask(u64),
     /// §7.8.2
@@ -299,6 +310,9 @@ impl Command {
             Command::ReadLocalVersionInformation => op::READ_LOCAL_VERSION_INFORMATION,
             Command::ReadBufferSize => op::READ_BUFFER_SIZE,
             Command::ReadBdAddr => op::READ_BD_ADDR,
+            Command::ReadLocalSupportedFeatures => op::READ_LOCAL_SUPPORTED_FEATURES,
+            Command::RemoteNameRequest { .. } => op::REMOTE_NAME_REQUEST,
+            Command::RemoteNameRequestCancel { .. } => op::REMOTE_NAME_REQUEST_CANCEL,
             Command::LeSetEventMask(_) => op::LE_SET_EVENT_MASK,
             Command::LeReadBufferSize => op::LE_READ_BUFFER_SIZE,
             Command::LeSetRandomAddress(_) => op::LE_SET_RANDOM_ADDRESS,
@@ -343,6 +357,7 @@ impl Command {
                 | Command::LeEnableEncryption { .. }
                 | Command::CreateConnection { .. }
                 | Command::AuthenticationRequested { .. }
+                | Command::RemoteNameRequest { .. }
         )
     }
 
@@ -382,6 +397,7 @@ impl Command {
                 matches!(reason, 0x04 | 0x0D | 0x0E | 0x0F | 0x0B)
             }
             Command::AuthenticationRequested { handle } => handle <= MAX_HANDLE,
+            Command::RemoteNameRequest { page_scan_repetition, .. } => page_scan_repetition <= 2,
             Command::LinkKeyRequestReply { .. } => true,
             Command::IoCapabilityRequestReply { capability, oob_data, authentication, .. } => {
                 capability <= 0x03 && oob_data <= 0x01 && authentication <= 0x05
@@ -402,6 +418,7 @@ impl Command {
             | Command::ReadLocalVersionInformation
             | Command::ReadBufferSize
             | Command::ReadBdAddr
+            | Command::ReadLocalSupportedFeatures
             | Command::LeReadBufferSize
             | Command::InquiryCancel
             | Command::LeCreateConnectionCancel
@@ -515,6 +532,13 @@ impl Command {
                 p.extend_from_slice(&passkey.to_le_bytes());
             }
             Command::UserPasskeyRequestNegativeReply { peer } => p.extend_from_slice(&peer.0),
+            Command::RemoteNameRequest { peer, page_scan_repetition, clock_offset } => {
+                p.extend_from_slice(&peer.0);
+                p.push(page_scan_repetition);
+                p.push(0x00); // Reserved (Page_Scan_Mode before 1.2)
+                p.extend_from_slice(&(clock_offset | 0x8000).to_le_bytes());
+            }
+            Command::RemoteNameRequestCancel { peer } => p.extend_from_slice(&peer.0),
         }
         let mut out = Vec::with_capacity(3 + p.len());
         out.extend_from_slice(&self.opcode().to_le_bytes());
@@ -582,6 +606,47 @@ impl LeBufferSize {
         }
         Ok(LeBufferSize { acl_length: le16(p, 0), acl_packets: p[2] })
     }
+}
+
+/// Read_Local_Supported_Features return parameters after Status (§7.4.3): LMP_Features page 0.
+pub fn parse_features(p: &[u8]) -> Result<[u8; 8], Error> {
+    p.try_into().map_err(|_| Error::Malformed)
+}
+
+/// HCI_Version values (Assigned Numbers §2.1) the host's start-up and discovery depend on.
+pub mod version {
+    pub const V1_1: u8 = 1;
+    /// Set_Event_Mask's later meaning, Write_Inquiry_Mode, Remote_Name_Request_Cancel.
+    pub const V1_2: u8 = 2;
+    /// Secure Simple Pairing, extended inquiry response.
+    pub const V2_1: u8 = 4;
+    /// Low Energy.
+    pub const V4_0: u8 = 6;
+}
+
+/// LMP feature bits (Vol 2 Part C §3.3), as `(byte, bit)` of the page 0 mask.
+pub mod feature {
+    pub const ENCRYPTION: (usize, u8) = (0, 2);
+    pub const RSSI_WITH_INQUIRY_RESULTS: (usize, u8) = (3, 6);
+    pub const BR_EDR_NOT_SUPPORTED: (usize, u8) = (4, 5);
+    pub const LE_SUPPORTED: (usize, u8) = (4, 6);
+    pub const EXTENDED_INQUIRY_RESPONSE: (usize, u8) = (6, 0);
+    pub const SECURE_SIMPLE_PAIRING: (usize, u8) = (6, 3);
+
+    pub fn has(mask: &[u8; 8], (byte, bit): (usize, u8)) -> bool {
+        mask[byte] & (1 << bit) != 0
+    }
+}
+
+/// Remote Name Request Complete (§7.7.7): status, the peer, and its name (UTF-8, up to 248 bytes,
+/// zero-terminated if shorter). `None` if the layout is wrong.
+pub fn parse_remote_name(p: &[u8]) -> Option<(u8, Address, &[u8])> {
+    if p.len() != 1 + 6 + 248 {
+        return None;
+    }
+    let name = &p[7..];
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    Some((p[0], Address([p[1], p[2], p[3], p[4], p[5], p[6]]), &name[..end]))
 }
 
 /// Read_BD_ADDR return parameters after Status (§7.4.6).

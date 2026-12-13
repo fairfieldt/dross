@@ -1,5 +1,5 @@
 //! oscar-settings: a native program on dross. Bootstrap: `window`; optionally `bluetooth` (a connection to
-//! `bluetooth/control`), `wifi` (to `wifi/control`), each given when the machine has the service, and `settings`, a
+//! `bluetooth/control`), `bluetooth-view` (to reconnect after its owner restarts), `wifi` (to `wifi/control`), each given when the machine has the service, and `settings`, a
 //! broker view holding settingsd's `desktop/settings` alone, through which it connects again when settingsd restarts; fonts as `file/NAME`; values `width`, `height`, `locale`, and for About
 //! `image-time` (unix seconds of the build), `image-commit`, `board` (`apple,j413`) and `chip` (`33042`). A page
 //! whose service wasn't given isn't listed. What a search finds, devices and networks, is shown in the window and
@@ -20,7 +20,7 @@ use oscar_intl::Intl;
 use oscar_panels::wifi::Wifi;
 use oscar_settings::{
     ASK_MS, Given, HEIGHT, LEAST_HEIGHT, LEAST_WIDTH, LOOK_MS, Machine, Page, Request, Search, Settings, WIDTH, m,
-    pages::about,
+    pages::{about, bluetooth::DescriptionCache},
 };
 use dross_rt::protocol::{directory, schema::PROTOCOL_SETTINGS};
 use oscar_settingsd::{
@@ -48,14 +48,30 @@ const POWER_MS: u64 = 20_000;
 const WIFI_SET_MS: u64 = 8000;
 
 /// The Bluetooth service, while it answers. A transport failure retires the client, and the page says Bluetooth
-/// isn't responding from then on.
+/// isn't responding until it can connect to the new run through its own broker view.
 struct Bluetooth {
     client: Option<oscar_bluetooth_control::client::Client>,
-    description: Option<Description>,
+    view: Option<directory::Client>,
+    next_connect: u64,
+    description: DescriptionCache,
     /// The search being read, by its generation.
     search: Option<u64>,
 }
 impl Bluetooth {
+    fn retries(&self) -> bool {
+        self.client.is_none() && self.view.as_ref().is_some_and(|view| !view.is_retired())
+    }
+    /// Open a new session at most once per idle poll. Do not replay any request.
+    fn reconnect(&mut self) {
+        if !self.retries() || sys::clock() < self.next_connect {
+            return;
+        }
+        self.next_connect = sys::after_ms(LOOK_MS);
+        self.client = self.view.as_mut().and_then(|view| oscar_bluetooth_control::client::Client::open(view, soon()).ok());
+        if self.client.is_some() {
+            println!("settings: bluetooth connection back");
+        }
+    }
     fn paired(&mut self) -> Vec<Device> {
         let Some(client) = self.client.as_mut() else { return Vec::new() };
         let devices = client.devices(soon());
@@ -65,14 +81,16 @@ impl Bluetooth {
         let pairing = self.client.as_mut()?.pairing(soon());
         self.keep(pairing).ok()
     }
-    fn status(&mut self) -> Option<Status> {
-        let status = self.client.as_mut()?.status(soon());
-        self.keep(status).ok()
+    fn radio(&mut self) -> (Option<Description>, Option<Status>) {
+        let status = self.client.as_mut().map(|client| client.status(soon())).and_then(|s| self.keep(s).ok());
+        let description = self.description.update(status, || self.client.as_mut()?.describe(soon()).ok());
+        (description, status)
     }
     /// Drops the client when the service has gone; a refusal leaves it.
     fn keep<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
         if matches!(result, Err(Error::Unavailable | Error::TimedOut | Error::Malformed)) {
             self.client = None;
+            self.search = None;
         }
         result
     }
@@ -206,8 +224,10 @@ fn main(bootstrap: Handle) -> i32 {
     }
     // SAFETY, for each: the launcher gave this one handle to this program.
     let client = b.handle("bluetooth").map(|handle| oscar_bluetooth_control::client::Client::new(unsafe { OwnedHandle::from_raw(handle) }));
-    let given_bluetooth = client.is_some();
-    let mut bluetooth = Bluetooth { client, description: None, search: None };
+    let bt_view = b.handle("bluetooth-view").map(|h| directory::Client::new(unsafe { OwnedHandle::from_raw(h) }));
+    let given_bluetooth = client.is_some() || bt_view.is_some();
+    let mut bluetooth = Bluetooth { client, view: bt_view, next_connect: 0, description: DescriptionCache::default(), search: None };
+    bluetooth.reconnect();
     let mut wifi = b.handle("wifi").map(|handle| WifiService {
         client: oscar_wifi_control::client::Client::new(unsafe { OwnedHandle::from_raw(handle) }),
         failed: false,
@@ -249,9 +269,8 @@ fn main(bootstrap: Handle) -> i32 {
         Some(client) => watched = show_settings(&mut ui, &mut app, client),
         None => app.show_settings(&mut ui, None),
     }
-    bluetooth.description = bluetooth.client.as_mut().and_then(|client| client.describe(soon()).ok());
-    let status = bluetooth.status();
-    app.show_bluetooth(&mut ui, bluetooth.description, status, false);
+    let (description, status) = bluetooth.radio();
+    app.show_bluetooth(&mut ui, description, status, false);
     app.show_paired(&mut ui, &bluetooth.paired());
     if let Some(wifi) = wifi.as_mut() {
         app.refresh_wifi(&mut ui, wifi, sys::clock());
@@ -280,7 +299,7 @@ fn main(bootstrap: Handle) -> i32 {
         }
         let wifi_showing = showing == Some(Page::Wifi) && wifi.is_some();
         let busy = power.is_some() || app.searching() || pairing || (wifi_showing && app.wifi_busy());
-        let looks = bluetooth.client.is_some()
+        let looks = bluetooth.client.is_some() || bluetooth.retries()
             || wifi_showing
             || settings_gone
             || (watched.is_none() && settings.as_ref().is_some_and(|s| !s.retired()));
@@ -439,8 +458,19 @@ fn main(bootstrap: Handle) -> i32 {
             app.refresh_wifi(&mut ui, wifi, sys::clock());
         }
 
-        if bluetooth.client.is_none() && bluetooth.description.is_none() {
-            continue;
+        if bluetooth.client.is_none() {
+            // Lose the previous run's device list, actions and pairing display before reconnect.
+            if !bluetooth.description.is_empty() {
+                bluetooth.description = DescriptionCache::default();
+                app.show_bluetooth(&mut ui, None, None, false);
+                app.show_pairing(&mut ui, Pairing::IDLE);
+            }
+            power = None;
+            pairing = false;
+            bluetooth.reconnect();
+            if bluetooth.client.is_none() {
+                continue;
+            }
         }
         if pairing {
             match bluetooth.pairing() {
@@ -451,20 +481,19 @@ fn main(bootstrap: Handle) -> i32 {
                 None => pairing = false,
             }
         }
-        let paired = bluetooth.paired();
-        app.show_paired(&mut ui, &paired);
-        let status = bluetooth.status();
+        let (description, status) = bluetooth.radio();
         if let (Some((on, until)), Some(status)) = (power, status) {
-            let there = (status.power == oscar_bluetooth_control::Power::On) == on;
+            let there = status.power == if on { oscar_bluetooth_control::Power::On } else { oscar_bluetooth_control::Power::Off };
             if there || sys::clock() >= until {
                 power = None;
             }
         }
         if status.is_none() {
             power = None;
-            // Gone: shown once, and asked no more.
-            bluetooth.description = None;
+            pairing = false;
+            app.show_pairing(&mut ui, Pairing::IDLE);
         }
-        app.show_bluetooth(&mut ui, bluetooth.description, status, power.is_some());
+        app.show_bluetooth(&mut ui, description, status, power.is_some());
+        app.show_paired(&mut ui, &bluetooth.paired());
     }
 }

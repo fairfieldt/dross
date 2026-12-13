@@ -400,9 +400,7 @@ impl Service {
         if size == 0 { return None; }
         let (sum, valid) = image.with_bytes(size, |bytes| {
             let sum: [u8; 32] = sha2::Sha256::digest(bytes).into();
-            let valid = bytes.len() >= 20 && bytes[..6] == *b"\x7fELF\x02\x01"
-                && u16::from_le_bytes([bytes[16], bytes[17]]) == 2
-                && u16::from_le_bytes([bytes[18], bytes[19]]) == MACHINE;
+            let valid = crate::shipped_elf::matches(bytes, if cfg!(target_pointer_width = "32") { 1 } else { 2 }, MACHINE);
             (sum, valid)
         })?;
         let build = (size, sum);

@@ -45,6 +45,10 @@ pub struct Device {
     pub connectable: bool,
     /// 16-bit service UUIDs advertised, e.g. 0x1812 HID over GATT, 0x1124 HID.
     pub services: Vec<u16>,
+    /// BR/EDR: Page_Scan_Repetition_Mode and Clock_Offset (bits 14..0) from the inquiry result,
+    /// for paging the device sooner (Remote_Name_Request, Create_Connection). 0 for LE.
+    pub page_scan_repetition: u8,
+    pub clock_offset: u16,
 }
 
 impl Device {
@@ -203,6 +207,8 @@ impl Table {
                     class_of_device: None,
                     connectable: transport == Transport::Classic,
                     services: Vec::new(),
+                    page_scan_repetition: 0,
+                    clock_offset: 0,
                 });
                 self.devices.len() - 1
             }
@@ -250,9 +256,12 @@ impl Table {
         }
         for r in body.chunks_exact(size) {
             let address: [u8; 6] = r[..6].try_into().unwrap_or([0; 6]);
-            let class = if code == event_code::INQUIRY_RESULT { &r[9..12] } else { &r[8..11] };
+            let at = if code == event_code::INQUIRY_RESULT { 9 } else { 8 };
+            let (class, clock) = (&r[at..at + 3], u16::from_le_bytes([r[at + 3], r[at + 4]]));
             if let Some(device) = self.entry(Transport::Classic, 0, address) {
                 device.class_of_device = Some(u32::from_le_bytes([class[0], class[1], class[2], 0]));
+                device.page_scan_repetition = r[6].min(2);
+                device.clock_offset = clock & 0x7FFF;
                 if code != event_code::INQUIRY_RESULT {
                     Self::signal(device, r[13] as i8);
                 }
@@ -260,6 +269,30 @@ impl Table {
                     device.absorb(&r[14..]);
                 }
             }
+        }
+        true
+    }
+
+    /// The next BR/EDR device without a name to ask for one, input devices first, skipping the
+    /// `asked` already chosen; `None` when there is none.
+    pub(crate) fn next_unnamed(&self, asked: &[Address]) -> Option<(Address, u8, u16)> {
+        let unnamed = |d: &&Device| d.transport == Transport::Classic && d.name.is_none() && !asked.contains(&d.address);
+        let input = self.devices.iter().filter(unnamed).find(|d| d.is_input());
+        input
+            .or_else(|| self.devices.iter().find(unnamed))
+            .map(|d| (d.address, d.page_scan_repetition, d.clock_offset))
+    }
+
+    /// A Remote Name Request Complete's name for a BR/EDR device found by this discovery. False if
+    /// there is no such device.
+    pub(crate) fn set_name(&mut self, address: Address, name: &[u8]) -> bool {
+        let Some(device) = self.devices.iter_mut().find(|d| d.transport == Transport::Classic && d.address == address)
+        else {
+            return false;
+        };
+        if !name.is_empty() {
+            device.name = Some(String::from_utf8_lossy(&name[..name.len().min(MAX_NAME)]).into_owned());
+            device.name_complete = true;
         }
         true
     }

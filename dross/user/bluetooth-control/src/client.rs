@@ -18,6 +18,13 @@ impl Client {
     pub fn new(endpoint: OwnedHandle) -> Self {
         Self { endpoint: Some(endpoint), next_id: 1 }
     }
+    /// A fresh session after reaching (or re-reaching) the provider. Never replays a request.
+    pub fn open(view: &mut dross_rt::protocol::directory::Client, deadline: Deadline) -> Result<Self> {
+        use dross_rt::protocol::{directory::ENDPOINT_RIGHTS, schema::PROTOCOL_BLUETOOTH_CONTROL};
+        view.connect(SERVICE, PROTOCOL_BLUETOOTH_CONTROL, ENDPOINT_RIGHTS, deadline)
+            .map(|c| Self::new(c.endpoint)).map_err(|_| Error::Unavailable)
+    }
+
     /// Any request, and its reply as the service gave it.
     pub fn request(&mut self, request: Request, deadline: Deadline) -> Result<Reply> {
         self.call(request, deadline)

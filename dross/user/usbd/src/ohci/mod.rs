@@ -2,8 +2,8 @@
 //! with what usbd's xHCI engine offers on it: root and hub ports with devices coming and going, HID boot keyboards
 //! and mice delivered to the seat, and bulk-only (or the Memory Stick reader's UFI over control/bulk) disks served on
 //! the block protocol, and Ethernet adapters (the AX88179, unproven: no QEMU model; CDC-ECM, such as a Linux gadget)
-//! on the `ethernet` and `ethernet2` channels (`network.rs`, `crate::nic`). One usbd runs per controller
-//! (`%controller=BDF`).
+//! on the `ethernet` and `ethernet2` channels (`network.rs`, `crate::nic`), and a Bluetooth controller's HCI function
+//! on the `hci` channel (`bluetooth.rs`, `crate::btusb`). One usbd runs per controller (`%controller=BDF`).
 //!
 //! `bios-usb`, if given, gets one message (`taken`) once the controller is taken from the BIOS and its keyboard
 //! emulation is off: on the VAIO, init waits for it from both runs before i8042d and acpid touch the keyboard
@@ -14,6 +14,7 @@
 //! after the start is found by its hub's report or by the root hub's interrupt, and the main loop also looks at the
 //! root ports itself, so a controller whose root hub doesn't raise that interrupt still has its devices found (and
 //! the log says so). `engine.rs` is the controller; this file is the bus.
+mod bluetooth;
 pub mod engine;
 mod network;
 mod storage;
@@ -132,6 +133,8 @@ pub struct Usb {
     block: dross_rt::protocol::block::Handshake,
     /// The Ethernet channels (OETH) and the adapter each serves (`network.rs`).
     channels: Vec<network::Channel>,
+    /// The `hci` channel (HCI link) and the Bluetooth controller it serves (`bluetooth.rs`).
+    bluetooth: Option<bluetooth::Bluetooth>,
     /// Each root port (by number) as the main loop last saw it: its status bits (`ROOT_SHOWN`), whether it was
     /// connected when `root_ports` last acted on it, since when a change has waited without the root hub's
     /// interrupt, and the status lines it has logged.
@@ -227,6 +230,10 @@ impl Usb {
     /// anything else is set aside: a hub's report for the main loop, any other transfer for the wait further out
     /// that is for it. In the main loop, a hub's report is acted on, and anything else was abandoned.
     fn dispatch(&mut self, d: Done, inline: bool) {
+        if self.bluetooth_takes(&d) {
+            self.bluetooth_done(d);
+            return;
+        }
         if let Some(ch) = self.network_of(d.ed) {
             self.network_done(ch, d);
             return;
@@ -432,7 +439,14 @@ impl Usb {
             None
         };
         let ecm_channel = ecm.and(self.free_channel(NicKind::CdcEcm));
-        println!("{place}: address {address}, {vendor:04x}:{product:04x}, {speed} speed, {} supported HID interface(s){}{}{}",
+        // A Bluetooth controller's HCI function, for a device nothing else here takes.
+        let hci = if hids.is_empty() && disk.is_none() && ax88179.is_none() && ecm.is_none() {
+            crate::btusb::find(vendor, product, &config)
+        } else {
+            None
+        };
+        let bluetooth = hci.filter(|_| self.bluetooth_free());
+        println!("{place}: address {address}, {vendor:04x}:{product:04x}, {speed} speed, {} supported HID interface(s){}{}{}{}",
             hids.len(), match disk.map(|d| d.0) {
                 Some(crate::msc::Transport::BulkOnly) => ", mass storage",
                 Some(crate::msc::Transport::ControlBulkUfi) => ", mass storage (UFI over control/bulk)",
@@ -446,9 +460,13 @@ impl Usb {
                 (Some(c), None) => format!(", CDC-ECM Ethernet (configuration {}), which no free Ethernet channel takes",
                     c.value),
                 _ => String::new(),
+            }, match (hci, bluetooth) {
+                (Some(_), Some(_)) => ", Bluetooth HCI",
+                (Some(_), None) => ", Bluetooth HCI, which no free hci channel takes",
+                _ => "",
             });
         let ecm = ecm.zip(ecm_channel);
-        if hids.is_empty() && disk.is_none() && ethernet.is_none() && ecm.is_none() {
+        if hids.is_empty() && disk.is_none() && ethernet.is_none() && ecm.is_none() && bluetooth.is_none() {
             self.describe_undriven(address, place, &config);
             return;
         }
@@ -466,6 +484,9 @@ impl Usb {
         }
         if let Some((c, ch)) = ecm {
             self.ecm_start(ch, address, place, c);
+        }
+        if let Some(f) = bluetooth {
+            self.bluetooth_start(address, place, f);
         }
     }
 
@@ -921,6 +942,9 @@ impl Usb {
         if let Some(ch) = self.network_at(address) {
             self.network_removed(ch);
         }
+        if self.bluetooth_at(address) {
+            self.bluetooth_removed();
+        }
         if self.storage.as_ref().is_some_and(|s| s.address() == address) {
             let s = self.storage.take().unwrap();
             self.e.close(s.endpoints().0);
@@ -1046,6 +1070,7 @@ pub fn run(b: Bootstrap, pci: Pci, info: Info) -> i32 {
         storage_generation: 0,
         block: dross_rt::protocol::block::Handshake::of_run(supervisor.start()),
         channels: network::Channel::from_bootstrap(&b),
+        bluetooth: bluetooth::Bluetooth::from_bootstrap(&b),
         root_status: Vec::new(),
         root_connected: Vec::new(),
         root_unannounced: Vec::new(),
@@ -1080,6 +1105,10 @@ impl Usb {
             println!("{}: Ethernet channels: {}", self.name,
                 self.channels.iter().map(|c| c.describe()).collect::<Vec<_>>().join(", "));
         }
+        if let Some(b) = &self.bluetooth {
+            let _ = sys::channel_bind(b.handle(), notification, bluetooth::BLUETOOTH_EVENT);
+            println!("{}: hci channel: Bluetooth controllers (class e0/01/01)", self.name);
+        }
         let ports = self.e.ports;
         self.root_status = (0..=ports).map(|port| if port == 0 { 0 } else { self.e.port_raw(port) & ROOT_SHOWN }).collect();
         self.root_connected = alloc::vec![false; ports + 1];
@@ -1096,6 +1125,7 @@ impl Usb {
             if supervisor.supervised() && supervisor.stop_requested() {
                 println!("USB: stopping (run {})", supervisor.start());
                 self.network_stop();
+                self.bluetooth_stop();
                 self.flush_disk_for_stop();
                 self.shut_down();
                 return 0;
@@ -1120,6 +1150,7 @@ impl Usb {
                 reported = true;
             }
             self.network_poll();
+            self.bluetooth_poll();
             if let Some(ch) = block && let Err(e) = self.storage_serve(ch) {
                 println!("block: {e:?}; closing");
                 block = None;

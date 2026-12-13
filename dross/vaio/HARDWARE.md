@@ -145,7 +145,7 @@ Measured under Windows XP on 2026-12-11:
   `results/vaio-c1msx-camera-20261212/camera-1*`): the MB86393 at 00:0a.0 (10cf:2011) answered in D0 on line 9, its
   GPIO read 0xc8e7beba after the reset, and in 70 s on the shared line it raised none of the line's 205 wakes (all
   other devices'), so a camera driver that answers line 9 doesn't steal or lose anyone's interrupt. Every check
-  passed. Capture is stages 2-4.
+  passed. Stage 2c then measured the read-to-acquire mailbox and identified the SAA7115. Capture is stages 3–4.
 - **Bluetooth** (2026-12-12, the installed desktop after XP with the machine's Bluetooth slider at ON;
   `results/vaio-c1msx-resident-20261212/kmsg-bt-switch-on.log`): the module (044e:3001) is on **OHCI 00:0f.0 root
   port 2**, beside the Memory Stick reader on port 1, as XP's registry also says (its root hub's parent is PCI device
@@ -234,7 +234,7 @@ The **Evidence** column says which: `C1MSX` (Sony's documents or the owner's dum
 | Memory Stick | internal USB reader (Sony MSC-U03) | USB 054c:0069 | internal USB port | `usb-storage` with an `unusual_devs.h` entry: UFI over control/bulk, single LUN | works with the entry; hung 2.4 without it | sibling [S8]; slot C1MSX [S1] |
 | Bluetooth 1.1 | USB module, CSR-based | USB 044e:3001 | internal USB port | `btusb` | off the bus until powered through the SPIC | USB ID and CSR C1MSX (XP's device list); sibling [S23][S8]; built in C1MSX [S1] |
 | Modem | ALi M5457 AC-link soft modem | 10b9:5457 @00:08.0 | mem e8101000, I/O 1c00, IRQ 9 | **none in mainline** (out-of-tree Smart Link `slmodem` only) | unsupported | sibling [S5][S8] |
-| Camera and MPEG-2 encoder | Fujitsu MB86393 with a Philips SAA7114 | 10cf:2011 @00:0a.0, class 0480 | I/O 2000, mem e8200000 (1 MB), IRQ 9 | **none**: `meye` never supported this chip (it drove the older Kawasaki one) and left mainline in 6.3 | unsupported | C1MSX [S3]; sibling [S5][S6] |
+| Camera and MPEG-2 encoder | Fujitsu MB86393 with a Philips SAA7115 | 10cf:2011 @00:0a.0, class 0480 | I/O 2000, mem e8200000 (1 MB), IRQ 9 | **none**: `meye` never supported this chip (it drove the older Kawasaki one) and left mainline in 6.3 | unsupported | C1MSX [S3]; sibling [S5][S6] |
 | TV tuner (in the bundled port replicator), bundled wireless LAN PC card | not identified | | | | | C1MSX [S1] |
 
 BARs are whatever the BIOS assigned and differ between siblings: read them from config space.
@@ -261,7 +261,7 @@ BARs are whatever the BIOS assigned and differ between siblings: read them from 
    its bit 1 is "busy". Events: data = `inb(base)`, type = `inb(base + 0x12)`. Bluetooth power is call 0x96.
    Brightness is EC register 0x96, the battery EC 0xa0-0xb2.
 6. **Memory Stick reader** needs UFI over control/bulk and single LUN.
-7. **Camera.** The owner traced camera, SAA7114 and MB86393 over I2C and GPIO [S3] and no driver came of it. The
+7. **Camera.** Early work [S3] traced the camera, decoder and MB86393 over I2C and GPIO. On this machine Dross stage 2c measured a SAA7115 (`1f7115d0e` at 0x42) and 40/40 mailbox replies; that is control-path evidence, not a picture. The
    BIOS leaves the device with I/O and memory decoding off [S5]. What the chip needs, from Sony's XP driver, and
    Dross's driver for it (`user/mb86393`) are in `vaio/CAMERA.md`.
 8. **Suspend.** ACPI offers S3, S4 and S5 [S12]. S3 resume worked on Linux 2.6.10 apart from the Radeon re-POST
