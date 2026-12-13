@@ -24,7 +24,7 @@ use dross_rt::{
     bootstrap::Bootstrap,
     deadline::{Deadline, Duration},
     println,
-    protocol::filesystem::{Directory, open_flags::{CREATE, EXCLUSIVE, READ, WRITE}},
+    protocol::filesystem::{Directory, File, open_flags::{CREATE, EXCLUSIVE, READ, WRITE}},
     sys,
 };
 dross_rt::main!(main);
@@ -74,13 +74,12 @@ fn timed(bytes: u64, start: u64, busy: Option<u64>, system: Option<Handle>) -> S
     format!("in {} ms: {} kB/s{busy}", micros / 1000, bytes * 1_000_000 / micros / 1000)
 }
 
-fn run(files: &mut Directory, name: &str, mib: u64, system: Option<Handle>) -> Result<(), String> {
+fn run(files: &mut Directory, mut file: File, name: &str, mib: u64, system: Option<Handle>) -> Result<(), String> {
     let bytes = mib << 20;
     let tag = sys::clock();
     let mut piece = vec![0u8; PIECE];
     let busy = cpu_busy(system);
     let start = sys::clock();
-    let mut file = files.open(name, WRITE | CREATE | EXCLUSIVE, soon()).map_err(|error| format!("creating {name}: {error:?}"))?;
     for offset in (0..bytes).step_by(PIECE) {
         fill(&mut piece, offset, tag);
         file.write_all(offset, &piece, soon()).map_err(|error| format!("writing at {offset}: {error:?}"))?;
@@ -130,11 +129,16 @@ fn main(bootstrap: Handle) -> i32 {
             return 1;
         }
     }
-    if files.info(name, soon()).is_ok() {
-        println!("failed: {name} is there already: nothing written");
-        return 1;
-    }
-    let result = run(&mut files, name, mib, system);
+    // Only the creator may remove the file, including on failure. A separate existence check could race
+    // another create: never unlink a name after an exclusive open that failed.
+    let file = match files.open(name, WRITE | CREATE | EXCLUSIVE, soon()) {
+        Ok(file) => file,
+        Err(error) => {
+            println!("failed: creating {name}: {error:?}; nothing written or removed");
+            return 1;
+        }
+    };
+    let result = run(&mut files, file, name, mib, system);
     let removed = files.remove(name, soon()).and_then(|()| files.sync(soon()));
     let mut failed = false;
     if let Err(why) = result {
