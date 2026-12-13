@@ -210,3 +210,53 @@ second). What it cannot see is an error the same for every flip. The user runs i
 python3 vaio/perf/camera.py run --slow 3       # ~/dev/dross/results/vaio-perf-camera-<time>/: video, run, flips.json, camera.md
 python3 vaio/perf/camera.py analyze RESULTS/video.mkv --run RESULTS/run --region X,Y,W,H   # again, by hand
 ```
+
+## 8. What the trace costs
+
+One mark is one system call that takes no lock and allocates nothing; the ring is 256 KiB of the kernel's static
+memory (0.23% of the VAIO's 112 MB), the same whether anyone reads it or not. Measured on vaio-vm (KVM on voyage, the
+copy-cost kit at 63400b7eb, `results/vaio-perf-63400b7eb095-dirty-copy-cost-vm`): **a mark takes 433 ns**, a clock
+system call 355 ns (medians of batches of 64). How many marks a desktop makes (`results/vaio-perf-60b37f5cacf5-vaio-vm-baseline-20261212T222455Z`
+and `...-63400b7eb095-vaio-vm-idle-split-...`, not counting the injector's and the runner's own):
+
+| scenario | marks a second | CPU on vaio-vm at 433 ns a mark |
+|---|---:|---:|
+| idle | 1.2 (all LINE, atad's) | 0.00005% |
+| typing, 10 keys a second | 189 (about 20 a keystroke, press and release) | 0.008% |
+| pointer circles, 60 moves a second | 352 | 0.015% |
+
+A keystroke's 20 marks are about 9 us beside its 4.3 ms from the seat writer to the copy's end (0.2%). On the
+machine a mark costs what a system call costs on the TM5800, not yet measured: the copy-cost kit prints it
+(`copy-cost summary: a trace mark N ns`). At ten times the VM's cost the busiest scenario would spend 0.15% of the CPU
+on marks. The ring holds 8192 records: 23 s of the pointer scenario, the runner reads it every second or two.
+
+## 9. Desktop trials: compare like with like
+
+Saved 112 MiB vaio-vm trials, `results/vaio-perf-60b37f5cacf5-vaio-vm-baseline-20261212T222455Z` and
+`results/vaio-perf-ac47be6a566c-vaio-vm-baseline-merged-20261213T000351Z` (`compare.md` in the latter).
+These are whole-image snapshots, **not** a controlled estimate for a single change. The VM's scan line stays
+zero; “shown” here means copied, not light from the panel.
+
+| metric | baseline | merged |
+|---|---:|---:|
+| key press to shown, p95 ms | 4.780 | 4.579 |
+| wheel to shown, p95 ms | 1.591 | 1.053 |
+| dragged pointer to shown, p95 ms | 80.928 | 17.521 |
+| drag frame copy, p95 ms | 60.984 | 12.735 |
+| missed refreshes during drag | 232 | 72 |
+| free pointer to shown, p95 ms | 0.132 | 0.139 |
+| terminal warm first frame, ms | 1136.5 | 1057.4 |
+
+The drag crossed the two-refresh target; the warm Terminal missed 500 ms in both. Do not infer that every
+launch improved. Use a fresh boot of each image, the same Terminal placement, app list and power policy.
+First repeat the unchanged build, then alternate base and candidate. Keep each `run.json`, trace and report.
+Compare per-input sample counts and missing frames as well as percentiles: an input that never reached a frame
+has no latency sample. Do not pool cold and warm launches. Suggested resident trial (operator only):
+
+```sh
+python3 vaio/perf/perf.py run --target vaio --ssh "ssh -i KEY root@ADDRESS" --source SHA --slow 3 \
+    --scenarios idle,typing,output,scroll,drag,pointer,launcher,apps --apps terminal,notepad,settings --label trial1
+```
+
+Read the report's lost-record count, scan-line/proxy description, CURSOR samples, idle CPU and longest
+non-disk interrupt shutdown alongside the timing table. Keep these hardware trials separate from the VM runs.
