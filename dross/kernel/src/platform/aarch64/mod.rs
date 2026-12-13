@@ -402,6 +402,7 @@ fn start_framebuffer(framebuffer: &bootinfo::Framebuffer) {
     }
 }
 pub fn uart_put(b: u8) {
+    qcom_hoki::ramoops_put(b);
     let base = UART.load(Ordering::Relaxed);
     if base == 0 {
         return;
@@ -587,6 +588,11 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     }
     // Firmware supplied a trusted FDT in RAM, already mapped. It's kept from allocation below.
     let fdt = unsafe { boot::tree(mem::virt(dtb) as *mut u8, TREE_LIMIT as usize) };
+    qcom_hoki::init_ramoops(
+        &fdt,
+        core::ptr::addr_of_mut!(KERNEL_L0) as *mut u64,
+        IMAGE_OFFSET.load(Ordering::Relaxed),
+    );
     #[cfg(feature="cold-progress-fixture")]
     pcie_dma::progress_fixture::assert_qemu(&fdt);
     let mut hz: u64;

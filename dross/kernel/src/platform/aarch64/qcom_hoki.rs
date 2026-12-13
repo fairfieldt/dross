@@ -4,7 +4,7 @@
 //! - PM660 SPMI v2 reboot-to-bootloader reason + IMEM cookie + PS_HOLD reset fallback.
 //! - Scoped MMIO and IRQ capabilities delegated to userspace watch drivers (PMIC/RTC/FG/haptics, buttons, I2C touch, USB).
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use dross_abi::{Error, io};
 
 use crate::{
@@ -13,6 +13,17 @@ use crate::{
 };
 
 static IS_HOKI: AtomicBool = AtomicBool::new(false);
+static RAMOOPS_VA: AtomicU64 = AtomicU64::new(0);
+static RAMOOPS_LEN: AtomicUsize = AtomicUsize::new(0);
+
+// Persistent ramoops console region discovered from lk2nd (`oem ramoops regions`):
+// 256 KiB at 0xbffc_0000 using Linux `persistent_ram_buffer` header (sig=0x43474244, start, size).
+const RAMOOPS_PHYS: u64 = 0xbffc_0000;
+const RAMOOPS_SIZE: u64 = 0x0004_0000;
+const RAMOOPS_VA_BASE: u64 = 0xffff_fff2_0000_0000;
+const RAMOOPS_SIG: u32 = 0x4347_4244; // "DBGC"
+const RAMOOPS_HEADER: usize = 12;
+const RAMOOPS_CAP: usize = (RAMOOPS_SIZE as usize) - RAMOOPS_HEADER;
 
 const MDP_BASE: u64 = 0x01a0_0000;
 const MDP_SIZE: u64 = 0x0008_0000;
@@ -89,6 +100,54 @@ pub fn active() -> bool {
     IS_HOKI.load(Ordering::Acquire)
 }
 
+/// Map the lk2nd persistent ramoops console (`0xbffc_0000`, 256 KiB, non-cached) as early as possible
+/// in `a64_boot` so every kernel log line and early fault survives reboot (`fastboot oem ramoops console`).
+pub fn init_ramoops(fdt: &fdt::Fdt<'_>, root_table: *mut u64, image_offset: u64) {
+    if !is_hoki(fdt) {
+        return;
+    }
+    IS_HOKI.store(true, Ordering::Release);
+    let mapper = super::map::Mapper { offset: image_offset };
+    let attrs = (1u64 << 10) | (2u64 << 2) | (1u64 << 53) | (1u64 << 54); // ACCESSED | ATTR_NONCACHED | PXN | UXN
+    let ok = unsafe { mapper.map(root_table, RAMOOPS_VA_BASE, RAMOOPS_PHYS, RAMOOPS_SIZE, attrs) };
+    if !ok {
+        return;
+    }
+    unsafe {
+        core::arch::asm!("dsb ishst", "isb");
+        let hdr = RAMOOPS_VA_BASE as *mut u32;
+        hdr.add(0).write_volatile(RAMOOPS_SIG);
+        hdr.add(1).write_volatile(0); // start
+        hdr.add(2).write_volatile(0); // size
+    }
+    RAMOOPS_LEN.store(0, Ordering::Release);
+    RAMOOPS_VA.store(RAMOOPS_VA_BASE, Ordering::Release);
+    ramoops_str("hoki: ramoops console online\n");
+}
+
+pub fn ramoops_put(b: u8) {
+    let base = RAMOOPS_VA.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    let idx = RAMOOPS_LEN.fetch_add(1, Ordering::AcqRel);
+    if idx >= RAMOOPS_CAP {
+        return;
+    }
+    unsafe {
+        ((base + RAMOOPS_HEADER as u64) as *mut u8).add(idx).write_volatile(b);
+        let hdr = base as *mut u32;
+        hdr.add(1).write_volatile((idx + 1) as u32);
+        hdr.add(2).write_volatile((idx + 1) as u32);
+    }
+}
+
+pub fn ramoops_str(s: &str) {
+    for b in s.bytes() {
+        ramoops_put(b);
+    }
+}
+
 /// Detect SDM429W/Hoki early and configure the live MDP5 continuous-splash pipe for XRGB8888 + autorefresh.
 pub fn init_early(fdt: &fdt::Fdt<'_>, framebuffer: Option<&bootinfo::Framebuffer>) {
     if !is_hoki(fdt) {
@@ -114,19 +173,28 @@ pub fn init_early(fdt: &fdt::Fdt<'_>, framebuffer: Option<&bootinfo::Framebuffer
         io::write32(mdp + pipe_off + PIPE_SRC_FORMAT, SSPP_SRC_FORMAT_XRGB8888);
         io::write32(mdp + pipe_off + PIPE_SRC_UNPACK_PATTERN, SSPP_SRC_UNPACK_XRGB);
         io::write32(mdp + pipe_off + PIPE_SRC_YSTRIDE, stride_bytes);
-        io::write32(mdp + pipe_off + PIPE_SRC0_ADDR, fb.base as u32);
+        if old_addr != fb.base as u32 {
+            io::write32(mdp + pipe_off + PIPE_SRC0_ADDR, fb.base as u32);
+        }
         io::write32(mdp + MDP_CTL0_FLUSH, flush_bit);
         let pp0 = if rev >= 0x1005_0000 { MDP_PP0_NEW } else { MDP_PP0_OLD };
-        let height = fb.height.max(1);
-        let vsync_count = 19_200_000u32 / (height * 60);
-        io::write32(mdp + pp0 + PP_SYNC_CONFIG_VSYNC, vsync_count | (1 << 19));
-        io::write32(mdp + pp0 + PP_AUTOREFRESH_CONFIG, (1 << 31) | 1);
-        io::write32(mdp + MDP_CTL0_START, 1);
+        let auto_on = (io::read32(mdp + pp0 + PP_AUTOREFRESH_CONFIG) & (1 << 31)) != 0;
+        if !auto_on {
+            // Only enable autorefresh when the bootloader left it off; rewriting
+            // PP_SYNC_CONFIG_VSYNC / CTL0_START while TE-synced autorefresh is active
+            // stalls the DSI command-mode panel mid-frame.
+            let height = fb.height.max(1);
+            let vsync_count = 19_200_000u32 / (height * 45);
+            io::write32(mdp + pp0 + PP_SYNC_CONFIG_VSYNC, vsync_count | (1 << 19));
+            io::write32(mdp + pp0 + PP_AUTOREFRESH_CONFIG, (1 << 31) | 1);
+            io::write32(mdp + MDP_CTL0_START, 1);
+        }
         crate::println!(
-            "hoki-display: mdp rev {rev:#x}, pipe {pipe_off:#x} ({old_addr:#x} -> {:#x}, {}x{} XRGB8888, autorefresh on)",
+            "hoki-display: mdp rev {rev:#x}, pipe {pipe_off:#x} ({old_addr:#x} -> {:#x}, {}x{} XRGB8888, autorefresh={})",
             fb.base,
             fb.width,
-            fb.height
+            fb.height,
+            if auto_on { "preserved" } else { "enabled" }
         );
     } else {
         crate::println!("hoki-display: mdp rev {rev:#x}, no active splash pipe found");

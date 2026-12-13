@@ -107,12 +107,23 @@ fn handle_request(
     arb: &mut Option<SpmiArbiter<MappedSpmi>>,
     system: Option<Handle>,
     start_ns: u64,
+    epoch_base: u64,
+    rtc_initial: u64,
     haptics_count: &mut u32,
     req: PmicRequest,
 ) -> PmicTelemetry {
+    let adjust_rtc = |mut t: PmicTelemetry| -> PmicTelemetry {
+        // PM660 RTC on Fossil Gen 6 stores raw seconds since PMIC cold boot (not Unix epoch).
+        // Anchor it to `boot-epoch` when raw RTC is before 2023-11-14 so the watch shows wall time.
+        if t.rtc_epoch_secs < 1_700_000_000 && epoch_base >= 1_700_000_000 {
+            let delta = t.rtc_epoch_secs.saturating_sub(rtc_initial);
+            t.rtc_epoch_secs = epoch_base.saturating_add(delta);
+        }
+        t
+    };
     match req {
         PmicRequest::GetTelemetry => match arb {
-            Some(a) => pm660::read_telemetry(a, *haptics_count),
+            Some(a) => adjust_rtc(pm660::read_telemetry(a, *haptics_count)),
             None => simulated_telemetry(start_ns, *haptics_count),
         },
         PmicRequest::PlayHaptic { pattern, strength_pct } => {
@@ -128,7 +139,7 @@ fn handle_request(
             }
             *haptics_count = haptics_count.saturating_add(1);
             let mut t = match arb {
-                Some(a) => pm660::read_telemetry(a, *haptics_count),
+                Some(a) => adjust_rtc(pm660::read_telemetry(a, *haptics_count)),
                 None => simulated_telemetry(start_ns, *haptics_count),
             };
             t.last_status = status;
@@ -139,7 +150,7 @@ fn handle_request(
                 let _ = pm660::haptics_stop(a);
             }
             match arb {
-                Some(a) => pm660::read_telemetry(a, *haptics_count),
+                Some(a) => adjust_rtc(pm660::read_telemetry(a, *haptics_count)),
                 None => simulated_telemetry(start_ns, *haptics_count),
             }
         }
@@ -153,7 +164,7 @@ fn handle_request(
                 let _ = sys::system_reset(sys_h, reason);
             }
             let mut t = match arb {
-                Some(a) => pm660::read_telemetry(a, *haptics_count),
+                Some(a) => adjust_rtc(pm660::read_telemetry(a, *haptics_count)),
                 None => simulated_telemetry(start_ns, *haptics_count),
             };
             t.last_status = 2;
@@ -167,6 +178,8 @@ fn drain_channel(
     arb: &mut Option<SpmiArbiter<MappedSpmi>>,
     system: Option<Handle>,
     start_ns: u64,
+    epoch_base: u64,
+    rtc_initial: u64,
     haptics_count: &mut u32,
 ) {
     let mut buf = [0u8; 64];
@@ -178,7 +191,7 @@ fn drain_channel(
         if n >= PMIC_REQ_BYTES
             && let Some(req) = PmicRequest::decode(&buf[..n])
         {
-            let reply = handle_request(arb, system, start_ns, haptics_count, req);
+            let reply = handle_request(arb, system, start_ns, epoch_base, rtc_initial, haptics_count, req);
             let _ = sys::channel_write(ch, &reply.encode(), &[]);
         }
     }
@@ -194,14 +207,17 @@ fn main(handle: Handle) -> i32 {
     };
     let service = Service::from(&boot);
     let start_ns = sys::clock();
+    let epoch_base = boot.value_u64("boot-epoch").unwrap_or(0);
     let system = boot.handle("resource/system");
     let watch_ch = boot.handle("pmic");
     let input_ch = boot.handle("pmic-input");
 
     let mut arb = MappedSpmi::from_boot(&boot).map(|mapped| SpmiArbiter::init(mapped, 0));
+    let mut rtc_initial = 0u64;
     if let Some(a) = arb.as_mut() {
         let _ = pm660::haptics_stop(a);
         let t = pm660::read_telemetry(a, 0);
+        rtc_initial = t.rtc_epoch_secs;
         println!(
             "hoki-pmicd: run {} SPMI v2 rev {:#x} ({} APIDs) | RTC={} SOC={}% {}mV {}mA {}.{}C",
             service.start(),
@@ -241,10 +257,10 @@ fn main(handle: Handle) -> i32 {
             return 0;
         }
         if let Some(ch) = watch_ch {
-            drain_channel(ch, &mut arb, system, start_ns, &mut haptics_count);
+            drain_channel(ch, &mut arb, system, start_ns, epoch_base, rtc_initial, &mut haptics_count);
         }
         if let Some(ch) = input_ch {
-            drain_channel(ch, &mut arb, system, start_ns, &mut haptics_count);
+            drain_channel(ch, &mut arb, system, start_ns, epoch_base, rtc_initial, &mut haptics_count);
         }
         match sys::notify_wait(wake, FOREVER) {
             Ok(_) | Err(Error::TimedOut) => {}

@@ -76,7 +76,7 @@ def init_conf(qemu: bool) -> str:
         'channel pmic\n'
         'channel pmic_input\n'
         'channel input\n'
-        f'service hoki-pmicd @pmic=pmic @pmic_input=pmic-input @resource/system=resource/system {HOKI_PMIC_GRANTS}\n'
+        f'service hoki-pmicd @pmic=pmic @pmic_input=pmic-input @resource/system=resource/system %boot-epoch=$boot-epoch {HOKI_PMIC_GRANTS}\n'
         f'service hoki-inputd @input=input @pmic_input=pmic-input {HOKI_INPUT_GRANTS}\n'
         'service oscar-watch @display=display @pmic=pmic @input=input '
         '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'

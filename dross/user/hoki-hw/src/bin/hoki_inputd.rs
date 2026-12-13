@@ -135,7 +135,11 @@ fn main(handle: Handle) -> i32 {
     let gpio_ts_int = map_resource(&boot, "hoki-gpio65");
     let gpio_hw = gpio_top.is_some() || gpio_fn1.is_some() || gpio_bot.is_some();
 
-    let mut touch = probe_raydium(&boot);
+    let mut touch = if boot.value_u64("probe-i2c").unwrap_or(0) != 0 {
+        probe_raydium(&boot)
+    } else {
+        None
+    };
     let touch_bus = touch.as_ref().map_or(0, |(_, b)| *b);
     println!(
         "hoki-inputd: run {} (gpio_hw={gpio_hw}, touch_hw={}, bus=i2c{touch_bus})",
