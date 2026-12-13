@@ -205,7 +205,7 @@ netd = "%ip=192.168.77.2 %prefix=24 %hostname={hostname} @ethernet2=ethernet2 %d
 launcher = "@powermenu=power-menu"
 # The scanout, and the M6's hardware cursor: the pointer moves without a frame. The window server reports input and
 # sustained drawing to powerd on `activity` (the CPU's hold).
-session = "@scanout=scanout @cursor=cursor @activity=activity @engine=engine"
+session = "@scanout=scanout @cursor=cursor @activity=activity"
 # The boot slots, once the session is up: boot-update installs an image ship_boot.py staged on the data disk, as a trial,
 # and on a trial start (dross-boot-slot) confirms it once init says it booted OK, or puts the slots back on the start
 # after one that failed (slot `previous` with the trial marker still there). Booted OK: every line before passed and
