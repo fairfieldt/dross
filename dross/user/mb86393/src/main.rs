@@ -48,6 +48,7 @@ mod driver {
         owned::OwnedHandle,
         pci::{Device, DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci, bdf_string},
         port::Ports,
+        protocol::vaio_sleep::{Gate, Op, Request, Status},
         println,
         service::stop_message,
         sys,
@@ -68,6 +69,7 @@ mod driver {
     const STOP: u64 = 4;
     /// A reply on the microcode or SPIC channel.
     const REPLY: u64 = 8;
+    const S3: u64 = 16;
     /// Frame buffers a session shares with its client.
     const FRAMES: usize = 3;
     /// PCI command register bits.
@@ -341,6 +343,38 @@ mod driver {
     }
 
     impl Camera {
+        /// No capture session crosses S3. The normal idle state is reset asserted, no DMA chunks,
+        /// module off. The first client start after WAKE follows the usual cold firmware load.
+        fn sleep_request(&mut self, request: Request) -> Status {
+            let restore = matches!(request.op, Op::Wake | Op::Cancel);
+            let failed = if restore { Status::Uncertain } else { Status::Refused };
+            if self.live.is_some() || self.module_on || !self.chip.bus.chunks.is_empty() {
+                println!("mb86393: suspend {:?}: capture, module power or DMA allocations not idle", request.op);
+                return failed;
+            }
+            // Verify the retained BAR mappings and D0 before any port access. pcid separately
+            // proves configuration/IRQ routing before releasing this owner on wake.
+            let bus = &self.chip.bus;
+            let device = &bus.device;
+            if device.config_read(0, 4) != Ok((u32::from(DEVICE) << 16) | u32::from(VENDOR))
+                || device.config_read(4, 2).map(|c| c & 7) != Ok(IO_SPACE | MEMORY_SPACE)
+                || device.config_read(0x10, 4) != Ok(u32::from(bus.ports.base()) | 1)
+                || device.config_read(0x14, 4).map(|bar| u64::from(bar & !0xf)) != Ok(device.info.bars[1].phys)
+                || device.config_read(0x40, 1) != Ok(1) || device.config_read(0x44, 2).map(|pm| pm & 3) != Ok(0) {
+                println!("mb86393: suspend {:?}: idle PCI mapping or D0 not verified", request.op);
+                return failed;
+            }
+            if restore {
+                self.chip.power_down();
+            }
+            if self.chip.held_off() {
+                Status::Done
+            } else {
+                println!("mb86393: suspend {:?}: IRQ mask, DMA idle or reset not verified", request.op);
+                failed
+            }
+        }
+
         /// Loads and starts the microcode, with the DMA chunks in place and bus mastering on, then sets the camera
         /// input up: the chip ready for a capture. Returns how long the firmware took to start.
         fn bring_up(&mut self) -> Result<u32, String> {
@@ -402,10 +436,12 @@ mod driver {
                 drop(live.buffers);
                 self.stopped_at = Some(self.chip.bus.now_us());
             }
-            if core::mem::take(&mut self.module_on) {
+            if self.module_on {
                 if let Some(channel) = self.spic {
                     if let Err(fault) = module::power_off(&mut AcpiSpic { channel, chip: &mut self.chip }) {
                         line.push_str(&format!("module off: {fault:?}; "));
+                    } else {
+                        self.module_on = false;
                     }
                 }
             }
@@ -425,7 +461,7 @@ mod driver {
             if !line.is_empty() {
                 println!("mb86393: {line}");
             }
-            clean
+            clean && !self.module_on
         }
 
         /// The chunk the last transfer filled, into the frames.
@@ -534,12 +570,32 @@ mod driver {
     }
 
     /// A run with nothing to serve waits for init's stop: exiting would only start it again at once.
-    fn wait_for_stop(stop: Option<Handle>) -> (i32, String) {
+    fn wait_for_stop(stop: Option<Handle>, owner: Option<Handle>, absent: Option<&Pci>) -> (i32, String) {
         let Ok(wake) = sys::notify_create() else { return (1, String::from("mb86393: no notification")) };
         if let Some(stop) = stop {
             let _ = sys::channel_bind(stop, wake, STOP);
         }
-        while !stop.is_some_and(stop_message) {
+        let mut gate = Gate::default();
+        if let Some(ch) = owner {
+            if let Err(error) = sys::channel_bind(ch, wake, S3) {
+                return (1, format!("mb86393: suspend endpoint: {error:?}"));
+            }
+        }
+        loop {
+            if let Some(ch) = owner {
+                if let Err(error) = gate.poll(ch, |_| {
+                    if absent.is_some_and(|pci| pci.find(VENDOR, DEVICE, 0) == Err(Error::NotFound)) {
+                        Status::Done
+                    } else {
+                        Status::Refused
+                    }
+                }) {
+                    println!("mb86393: suspend endpoint: {error:?}");
+                }
+            }
+            if !gate.parked() && stop.is_some_and(stop_message) {
+                break;
+            }
             if stop.is_none() {
                 return (0, String::from("mb86393: done"));
             }
@@ -807,6 +863,7 @@ mod driver {
         if boot.handle("services").is_none() && boot.value_u64("stage") == Some(0) {
             return fetch_only(boot);
         }
+        let owner = boot.handle("s3-owner");
         let stop = dross_rt::service::Service::from(boot).stop_channel();
         let Some(pci) = boot.handle("pci") else { return (1, String::from("mb86393: no `pci` connection")) };
         let pci = Pci::with_timeout(pci, 5_000);
@@ -814,7 +871,7 @@ mod driver {
             Ok(bdf) => bdf,
             Err(error) => {
                 println!("mb86393: no MB86393 ({VENDOR:04x}:{DEVICE:04x}, {error:?}): no camera here");
-                return wait_for_stop(stop);
+                return wait_for_stop(stop, owner, (error == Error::NotFound).then_some(&pci));
             }
         };
         let device = match pci.open(bdf) {
@@ -889,16 +946,34 @@ mod driver {
         if let Err(error) = server.bind(notify, SERVE) {
             return (1, format!("mb86393: could not watch the camera service: {error:?}"));
         }
+        let mut gate = Gate::default();
+        if let Some(ch) = owner {
+            if let Err(error) = sys::channel_bind(ch, notify, S3) {
+                return (1, format!("mb86393: suspend endpoint: {error:?}"));
+            }
+        }
         println!("mb86393: camera service ready; the chip and the module stay off until a client starts the camera");
         loop {
-            if camera.chip.bus.stopping() {
-                camera.stop();
-                return (0, String::from("mb86393: stopping as asked; the chip held in reset"));
-            }
-            if let Err(fault) = camera.poll() {
+            if gate.parked() {
+                camera.chip.bus.answered();
+            } else if let Err(fault) = camera.poll() {
                 println!("mb86393: session {} failed: {fault:?}", camera.sessions);
                 camera.stop();
                 server.stopped();
+            }
+            if let Some(ch) = owner {
+                if let Err(error) = gate.poll(ch, |r| camera.sleep_request(r)) {
+                    println!("mb86393: suspend endpoint: {error:?}");
+                }
+            }
+            if gate.parked() {
+                // IRQ remains bound, but no register access or client work until CANCEL/WAKE.
+                let _ = sys::notify_wait(notify, FOREVER);
+                continue;
+            }
+            if camera.chip.bus.stopping() {
+                camera.stop();
+                return (0, String::from("mb86393: stopping as asked; the chip held in reset"));
             }
             server.poll(&mut camera);
             let deadline = server.deadline().map_or(u64::MAX, |ns| ns / 1_000).min(camera.deadline_us());

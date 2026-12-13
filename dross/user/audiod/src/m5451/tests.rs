@@ -218,3 +218,47 @@ fn a_channel_that_will_not_stop_is_not_called_stopped() {
     rig.model().stuck = Some(PLAYBACK);
     assert_eq!(controller.shut_down(), Err(Error::Busy));
 }
+
+#[test]
+fn suspend_is_idle_only_and_rebuilds_the_codec_before_any_new_ring() {
+    let (mut c, rig, mut codec) = ready(2);
+    let volume = Volume { level: 26, muted: false };
+    codec.set_volume(&mut c.codec(), volume).unwrap();
+    let levels = || [ac97::MASTER, ac97::PCM_OUT].map(|reg| rig.model().codec.get(reg));
+    let expected = levels();
+    assert!(!c.can_park(&codec, true)); // open but not yet started
+    let mut next = 0;
+    c.start_playback(ramp(&mut next)).unwrap();
+    assert!(!c.can_park(&codec, false)); // no clients left but playback still running
+    assert!(c.idle_mapping(0x1800).is_err()); // BME on
+    c.stop_playback().unwrap();
+    c.start_capture().unwrap();
+    assert!(!c.can_park(&codec, false));
+    c.stop_capture().unwrap();
+    assert!(c.can_park(&codec, false));
+    assert!(c.idle_mapping(0x1800).is_ok());
+    assert!(c.idle_mapping(0x2800).is_err());
+    c.park(&mut codec).unwrap();
+    assert_eq!(rig.model().port(reg::AINTEN), 0);
+    assert_ne!(levels(), expected); // quiet until restoration
+
+    // Device state lost; same lease, BAR and pinned ring addresses. The codec has to cold-start.
+    *rig.model() = Model::new(2);
+    assert!(!rig.model().link_up);
+    c.idle_mapping(0x1800).unwrap();
+    c.unpark(&mut codec, volume).unwrap();
+    assert_eq!(levels(), expected);
+    assert!(!codec.capturing && !rig.model().master());
+    assert!(rig.model().channels.iter().all(|ch| !ch.running));
+    c.start_playback(ramp(&mut next)).unwrap();
+    assert!(until_interrupt(&rig, 50_000));
+    assert!(rig.model().faults.is_empty());
+
+    c.stop_playback().unwrap();
+    c.park(&mut codec).unwrap();
+    rig.model().codec.vendor ^= 0x1000;
+    assert!(c.unpark(&mut codec, volume).is_err()); // no ready reply for the wrong codec
+    assert_ne!(rig.model().codec.get(ac97::MASTER) & ac97::MUTE, 0);
+    assert_eq!(rig.model().port(reg::GC_CIR) & (ENDLP_IE | MIDLP_IE), 0);
+    assert!(!rig.model().master());
+}

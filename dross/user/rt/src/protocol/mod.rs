@@ -30,3 +30,4 @@ pub(crate) fn valid_name(s: &str) -> bool {
 pub mod datagram;
 pub mod resolver;
 pub mod rpc;
+pub mod vaio_sleep;

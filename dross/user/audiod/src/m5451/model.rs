@@ -56,6 +56,7 @@ impl Model {
         let mut config = [0u32; 64];
         config[0] = (DEVICE as u32) << 16 | VENDOR as u32;
         config[1] = 0x0000_0001;
+        config[0x10 / 4] = 0x1801;
         config[2] = 0x0401_0000 | revision as u32;
         // What a firmware might leave: the link control register's reset bits clear.
         config[0x44 / 4] = 0x0000_0000;

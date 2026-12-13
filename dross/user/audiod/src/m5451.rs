@@ -207,6 +207,57 @@ impl<B: Bus> Controller<B> {
         Ok(Reset { sctrl: self.bus.read32(reg::SCTRL), link_control: control })
     }
 
+    /// CHECK is advisory. PARK must repeat this check because a stream could have opened since.
+    /// Refuse even an idling playback ring (its one-second run-on), rather than truncate it.
+    pub fn can_park(&self, codec: &ac97::Codec, clients_active: bool) -> bool {
+        !clients_active && codec.ready && !codec.capturing && self.running == 0
+    }
+
+    /// Only use the retained port grant if pcid still reports this function decoded there, with
+    /// bus mastering off. No device register access until this check on wake.
+    pub fn idle_mapping(&mut self, ports: u16) -> Result<(), Error> {
+        if self.bus.config_read(0, 4)? != (u32::from(DEVICE) << 16 | u32::from(VENDOR))
+            || self.bus.config_read(0x10, 4)? != (u32::from(ports) | 1)
+            || self.bus.config_read(COMMAND, 2)? & (IO_DECODE | BUS_MASTER) != IO_DECODE {
+            return Err(Error::Io);
+        }
+        Ok(())
+    }
+
+    /// Idle-only suspend. Keep the DMA memory owned; attempt the engine stop even if muting failed.
+    pub fn park(&mut self, codec: &mut ac97::Codec) -> Result<(), Error> {
+        let muted = codec.quiet(&mut self.codec());
+        self.shut_down()?;
+        if self.bus.read32(reg::AINTEN) != 0 || self.bus.read32(reg::AINT) != 0
+            || self.bus.read32(reg::GC_CIR) & (ENDLP_IE | MIDLP_IE) != 0 {
+            return Err(Error::Io);
+        }
+        muted
+    }
+
+    /// Cold-start the link against the same codec and restore settings, not the old channel registers.
+    /// The next client start rewrites its ring before enabling bus mastering.
+    pub fn unpark(&mut self, codec: &mut ac97::Codec, volume: crate::stream::Volume) -> Result<(), Error> {
+        let result = (|| {
+            if !self.reset()?.codec_ready() {
+                return Err(Error::Io);
+            }
+            let silent = crate::stream::Volume { muted: true, ..volume };
+            let mut fresh = ac97::Codec::open(&mut self.codec(), silent)?;
+            if !fresh.ready || fresh.vendor != codec.vendor {
+                return Err(Error::Io);
+            }
+            fresh.set_volume(&mut self.codec(), volume)?;
+            *codec = fresh;
+            Ok(())
+        })();
+        if result.is_err() {
+            // No rings have run; put the channel IRQ masks back into their parked state.
+            self.halt();
+        }
+        result
+    }
+
     /// The primary codec, over the AC-link.
     pub fn codec(&mut self) -> Link<'_, B> {
         Link { controller: self }
