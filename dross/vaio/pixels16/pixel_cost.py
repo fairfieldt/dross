@@ -40,7 +40,7 @@ def dirty():
 def build():
     environment = dict(os.environ, FEATURES='oscar-desktop-native/native')
     subprocess.run(['sh', 'i586/build.sh', 'bundle', 'pixel-cost', 'vaio/pixels16/pixel-cost.conf', 'pcid',
-                    'oscar-desktop-native=oscar-pixel-cost'], cwd=DROSS, env=environment, check=True)
+                    'oscar-desktop-native=oscar-pixel-cost', 'service-check=log-pages'], cwd=DROSS, env=environment, check=True)
     subprocess.run([sys.executable, '-B', 'i586/check-instructions.py',
                     'target/i586-unknown-none/release/oscar-pixel-cost'], cwd=DROSS, check=True)
 
