@@ -79,6 +79,29 @@ fn power_down_holds_the_chip_in_reset_with_interrupts_off() {
     assert_eq!(chip.bus.gpio >> 24, 0);
     assert_eq!(chip.bus.enable, 0);
     assert!(!chip.bus.running);
+    assert!(chip.held_off());
+}
+
+#[test]
+fn suspend_proof_needs_reset_dma_idle_and_interrupts_masked() {
+    let (mut chip, _) = booted();
+    assert!(!chip.held_off());
+    chip.power_down();
+    chip.bus.enable = control::DMA_DONE;
+    assert!(!chip.held_off());
+    chip.bus.enable = 0;
+    chip.bus.gpio |= 1 << 27;
+    assert!(!chip.held_off());
+    chip.bus.gpio = 0;
+    chip.bus.dma_control = 0x3_0703;
+    assert!(!chip.held_off());
+
+    // Wake reasserts the cold idle state from the control ports, not an assumed running firmware.
+    chip.power_down();
+    assert!(chip.held_off());
+    assert!(chip.bus.dma_due.is_none());
+    chip.boot(&microcode(4096)).unwrap();
+    assert!(chip.bus.running);
 }
 
 #[test]

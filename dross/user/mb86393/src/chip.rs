@@ -389,6 +389,14 @@ impl<B: Bus> Chip<B> {
         self.message = false;
     }
 
+    /// Read back only the control ports. The VAIO's stage 1 read 0x701 in DMA_CONTROL
+    /// while held in reset (vaio/CAMERA.md); never probe the memory window in this state.
+    pub fn held_off(&mut self) -> bool {
+        self.bus.control_read(control::ENABLE) == 0
+            && self.bus.control_read(control::GPIO) >> 24 == 0
+            && self.bus.control_read(control::DMA_CONTROL) == DMA_IDLE & !DMA_ACK
+    }
+
     /// The video decoder's power (GPIO bit 2), with the 10 ms XP gives it to come up.
     pub fn decoder_power(&mut self, on: bool) {
         let gpio = self.bus.control_read(control::GPIO);

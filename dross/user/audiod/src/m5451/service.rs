@@ -21,6 +21,7 @@ use dross_rt::{
     deadline::Deadline,
     pci::{Device, DmaBuffer, DmaSpace, Pci},
     port::Ports,
+    protocol::vaio_sleep::{Gate, Op, Status},
     println,
     service::{self, Service, Stop},
     sys,
@@ -31,6 +32,7 @@ const SERVE: u64 = 2;
 const STOP_BIT: u64 = 4;
 const CONTROL: u64 = 8;
 const MIC: u64 = 16;
+const S3: u64 = 32;
 /// The handoff's first word.
 const HANDOFF: u64 = u64::from_le_bytes(*b"m5451v1\0");
 /// Playback runs on this long after the last stream closes, then stops (and bus mastering with it).
@@ -106,12 +108,30 @@ fn take_over(handoff: &service::Handoff) -> Option<Handed> {
 }
 
 /// A run with nothing to serve waits for init's stop: exiting would only start it again at once.
-fn wait_for_stop(supervisor: &Service) -> sys::Result<()> {
+fn wait_for_stop(supervisor: &Service, owner: Option<dross_rt::Handle>, absent: Option<&Pci>) -> sys::Result<()> {
     let wake = sys::notify_create()?;
     if let Some(stop) = supervisor.stop_channel() {
         sys::channel_bind(stop, wake, STOP_BIT)?;
     }
-    while supervisor.stop_kind().is_none() {
+    let mut gate = Gate::default();
+    if let Some(ch) = owner {
+        sys::channel_bind(ch, wake, S3)?;
+    }
+    loop {
+        if let Some(ch) = owner {
+            if let Err(error) = gate.poll(ch, |_| {
+                if absent.is_some_and(|pci| pci.find(VENDOR, DEVICE, 0) == Err(Error::NotFound)) {
+                    Status::Done
+                } else {
+                    Status::Refused
+                }
+            }) {
+                println!("audiod: suspend endpoint: {error:?}");
+            }
+        }
+        if !gate.parked() && supervisor.stop_kind().is_some() {
+            break;
+        }
         let _ = sys::notify_wait(wake, dross_rt::FOREVER);
     }
     Ok(())
@@ -119,6 +139,7 @@ fn wait_for_stop(supervisor: &Service) -> sys::Result<()> {
 
 pub fn run(b: &Bootstrap) -> sys::Result<()> {
     let mut supervisor = Service::from(b);
+    let owner = b.handle("s3-owner");
     let control = b.handle("control");
     let pci = Pci::with_timeout(b.handle("pci").ok_or(Error::BadHandle)?, 5_000);
     let bdf = match pci.find(VENDOR, DEVICE, 0) {
@@ -129,7 +150,7 @@ pub fn run(b: &Bootstrap) -> sys::Result<()> {
             if let Some(control) = control {
                 let _ = sys::close(control);
             }
-            return wait_for_stop(&supervisor);
+            return wait_for_stop(&supervisor, owner, (error == Error::NotFound).then_some(&pci));
         }
     };
     let device = pci.open(bdf)?;
@@ -176,7 +197,7 @@ pub fn run(b: &Bootstrap) -> sys::Result<()> {
             if let Some(control) = control {
                 let _ = sys::close(control);
             }
-            return wait_for_stop(&supervisor);
+            return wait_for_stop(&supervisor, owner, None);
         }
     };
     println!("audiod: codec {:08x} ({}), capabilities {:#06x}, extended {:#06x}, master {} steps, headphone {}, {}",
@@ -185,6 +206,10 @@ pub fn run(b: &Bootstrap) -> sys::Result<()> {
              if codec.ready { "every section ready" } else { "sections not all ready" });
 
     let notify = sys::notify_create()?;
+    let mut gate = Gate::default();
+    if let Some(ch) = owner {
+        sys::channel_bind(ch, notify, S3)?;
+    }
     let irq = controller.bus.device.enable_msi(notify, IRQ)?;
     if let Some(stop) = supervisor.stop_channel() {
         sys::channel_bind(stop, notify, STOP_BIT)?;
@@ -231,8 +256,44 @@ pub fn run(b: &Bootstrap) -> sys::Result<()> {
     let mut timer_wakes = 0u64;
     let result: sys::Result<Stop> = loop {
         // The device first, and the shared line answered at once.
-        controller.interrupt();
+        if !gate.parked() {
+            controller.interrupt();
+        }
         let _ = irq.ack();
+        if let Some(ch) = owner {
+            if let Err(error) = gate.poll(ch, |request| {
+                let restoring = matches!(request.op, Op::Cancel | Op::Wake);
+                let in_use = provider.streams() != 0 || mic.as_ref().is_some_and(|m| m.captures.capturing() != 0);
+                if !restoring && !controller.can_park(&codec, in_use) {
+                    println!("audiod: suspend refused: playback or capture active, or codec not ready");
+                    return Status::Refused;
+                }
+                let ports = controller.bus.ports.base();
+                if let Err(error) = controller.idle_mapping(ports) {
+                    println!("audiod: suspend {:?}: idle PCI mapping not verified ({error:?})", request.op);
+                    return if restoring { Status::Uncertain } else { Status::Refused };
+                }
+                let result = match request.op {
+                    Op::Check => Ok(()),
+                    Op::Park => controller.park(&mut codec),
+                    Op::Cancel | Op::Wake => controller.unpark(&mut codec, provider.mixer.volume),
+                };
+                match result {
+                    Ok(()) => Status::Done,
+                    Err(error) => {
+                        println!("audiod: suspend {:?} failed: {error:?}", request.op);
+                        Status::Uncertain
+                    }
+                }
+            }) {
+                println!("audiod: suspend endpoint: {error:?}");
+            }
+        }
+        if gate.parked() {
+            // No port I/O or service work while parked. Still answer the other owners of IRQ 9.
+            let _ = sys::notify_wait(notify, dross_rt::FOREVER);
+            continue;
+        }
         if let Some(kind) = supervisor.stop_kind() {
             break Ok(kind);
         }
