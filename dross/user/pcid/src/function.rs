@@ -22,6 +22,8 @@ pub trait ConfigSpace {
     fn write16(&mut self, bdf: u16, offset: u16, value: u16);
     /// One byte, without touching its neighbours (which may hold W1C status).
     fn write8(&mut self, bdf: u16, offset: u16, value: u8);
+    /// Read-only sample of the C1MSX socket at its original firmware-assigned base.
+    fn ricoh_socket(&mut self, _base: u32) -> Option<crate::pc_sleep::cardbus::Socket> { None }
     fn allocate_msi(&mut self, _notification: Handle, _bits: u64) -> Result<(u64, u16), Error> { Err(Error::NotFound) }
     /// Called only after MSI-X and bus mastering have been disabled.
     fn release_msi(&mut self) -> Result<(), Error> { Ok(()) }

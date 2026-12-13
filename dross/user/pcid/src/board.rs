@@ -170,12 +170,10 @@ impl Pcid {
             participant: f.owner.is_some_and(|i| self.participants & (1 << i) != 0),
         }).collect();
         let result = self.unused_lan(pcid::pc_sleep::rtl8139::Phase::Verify).and_then(|()| match op {
-            Op::Check | Op::Park => Snapshot::read(&mut self.bus, &inventory, op == Op::Check)
-                .and_then(|state| {
-                    state.valid_routes(&inventory)?;
-                    if op == Op::Park { self.parked = Some(state); }
-                    Ok(())
-                }),
+            Op::Check => Snapshot::read(&mut self.bus, &inventory, true)
+                .and_then(|state| state.valid_routes(&inventory)),
+            Op::Park => Snapshot::park(&mut self.bus, &inventory)
+                .map(|state| self.parked = Some(state)),
             Op::Cancel | Op::Wake => {
                 let result = if self.owner_lost { Err(Fault(0, "owner lost while parked")) }
                     else { self.parked.as_ref().ok_or(Fault(0, "no PCI state"))
