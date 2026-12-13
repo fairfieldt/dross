@@ -20,7 +20,14 @@ class HokiBuildTests(unittest.TestCase):
             build_hoki.compile_dtb(HERE / 'hoki.dts', dtb)
             blob = dtb.read_bytes()
             self.assertEqual(blob[:4], b'\xd0\x0d\xfe\xed')
-            for marker in (b'fossil,hoki', b'qcom,sdm429w', b'qcom,msm-qgic2', b'simple-framebuffer', b'x8r8g8b8'):
+            for marker in (
+                b'fossil,hoki',
+                b'qcom,sdm429w',
+                b'qcom,msm-qgic2',
+                b'simple-framebuffer',
+                b'x8r8g8b8',
+                b'usb_dma_region',
+            ):
                 self.assertIn(marker, blob)
 
     def test_pack_android_v0_header_and_payload(self):
@@ -43,17 +50,19 @@ class HokiBuildTests(unittest.TestCase):
         hw = build_hoki.init_conf(qemu=False)
         self.assertIn('service hoki-pmicd', hw)
         self.assertIn('service hoki-inputd', hw)
+        self.assertIn('service hoki-usbd', hw)
         self.assertIn('service oscar-watch', hw)
         self.assertIn('@resource/hoki-spmi-core=resource/hoki-spmi-core', hw)
         self.assertIn('@resource/hoki-gpio35=resource/hoki-gpio35', hw)
+        self.assertIn('@resource/hoki-usb-core=resource/hoki-usb-core', hw)
+        self.assertIn('@resource/hoki-usb-dma=resource/hoki-usb-dma', hw)
 
         vm = build_hoki.init_conf(qemu=True)
         self.assertIn('native virtiod', vm)
+        self.assertIn('service hoki-usbd', vm)
         self.assertIn('service oscar-watch', vm)
         self.assertNotIn('hoki-spmi-core', vm)
-
-        dev = build_hoki.init_conf(qemu=False, dev_session_ms=12000)
-        self.assertIn('sleep 12000\nreboot\n', dev)
+        self.assertNotIn('hoki-usb-dma', vm)
 
     def test_ppm_stats(self):
         with tempfile.TemporaryDirectory() as td:

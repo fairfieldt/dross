@@ -64,6 +64,11 @@
 			reg = <0x0 0x90000000 0x0 0x01400000>;
 		};
 
+		usb_dma_region@bff70000 {
+			no-map;
+			reg = <0x0 0xbff70000 0x0 0x00010000>;
+		};
+
 		ramoops_region@bff80000 {
 			no-map;
 			reg = <0x0 0xbff80000 0x0 0x00080000>;

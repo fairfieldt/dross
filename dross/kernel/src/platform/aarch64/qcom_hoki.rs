@@ -5,9 +5,10 @@
 //! - Scoped MMIO and IRQ capabilities delegated to userspace watch drivers (PMIC/RTC/FG/haptics, buttons, I2C touch, USB).
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use dross_abi::{Error, io};
+use dross_abi::{Error, io, rights};
 
 use crate::{
+    memory::Memory,
     object::{Entry, Object},
     resource::{Kind, Resource},
 };
@@ -80,6 +81,12 @@ const GCC_BLSP1_QUP4_I2C_CFG_RCGR: u64 = 0x05004;
 const GCC_BLSP1_QUP4_I2C_CBCR: u64 = 0x05020;
 const GCC_APCS_CLOCK_BRANCH_ENA_VOTE: u64 = 0x45004;
 const GCC_BLSP1_AHB_VOTE_BIT: u32 = 1 << 10;
+const GCC_USB_HS_SYSTEM_CBCR: u64 = 0x41004;
+const GCC_USB_HS_AHB_CBCR: u64 = 0x41008;
+const GCC_USB_HS_SYSTEM_CMD_RCGR: u64 = 0x41010;
+const GCC_USB_HS_SYSTEM_CFG_RCGR: u64 = 0x41014;
+// gpll0 (src=1) / 6 -> 133.33 MHz, matching lk2nd msm8952-clock.c F(133330000, gpll0, 6, 0, 0).
+const GCC_USB_HS_SYSTEM_CFG_GPLL0_DIV6: u32 = (1 << 8) | 11;
 const GCC_CBCR_CLK_ENABLE: u32 = 1 << 0;
 const GCC_CBCR_CLK_OFF: u32 = 1 << 31;
 
@@ -99,6 +106,9 @@ const I2C_BUSES: [(&str, u64, u32); 8] = [
 const USB_CORE_BASE: u64 = 0x078d_b000;
 const USB_PHY_BASE: u64 = 0x0006_c000;
 const USB_CORE_SPI: u32 = 134;
+// Reserved `no-map` 64 KiB DMA buffer in watch/hoki.dts for ChipIdea CI13XXX QH/TD/EP0 buffers.
+const USB_DMA_PHYS: u64 = 0xbff7_0000;
+const USB_DMA_SIZE: u64 = 0x0001_0000;
 
 const DSI0_BASE: u64 = 0x01a9_4000;
 
@@ -212,6 +222,45 @@ pub fn init_early(fdt: &fdt::Fdt<'_>, framebuffer: Option<&bootinfo::Framebuffer
         crate::println!("hoki-display: mdp rev {rev:#x}, no active splash pipe found");
     }
     enable_touch_i2c4_clocks();
+    enable_usb_hs_clocks();
+}
+
+/// Enable GCC_USB_HS_AHB_CLK and GCC_USB_HS_SYSTEM_CLK (133.33 MHz from GPLL0) so userspace
+/// `hoki-usbd` can safely initialize the ChipIdea CI13XXX HS-USB device controller at 0x078db000.
+fn enable_usb_hs_clocks() {
+    let gcc = crate::mem::map_mmio(GCC_BASE, GCC_SIZE);
+    let ahb = io::read32(gcc + GCC_USB_HS_AHB_CBCR);
+    io::write32(gcc + GCC_USB_HS_AHB_CBCR, ahb | GCC_CBCR_CLK_ENABLE);
+    let mut ahb_ok = false;
+    for _ in 0..50_000 {
+        if (io::read32(gcc + GCC_USB_HS_AHB_CBCR) & GCC_CBCR_CLK_OFF) == 0 {
+            ahb_ok = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let cur_cfg = io::read32(gcc + GCC_USB_HS_SYSTEM_CFG_RCGR);
+    if cur_cfg == 0 {
+        io::write32(gcc + GCC_USB_HS_SYSTEM_CFG_RCGR, GCC_USB_HS_SYSTEM_CFG_GPLL0_DIV6);
+        io::write32(gcc + GCC_USB_HS_SYSTEM_CMD_RCGR, 1);
+        for _ in 0..50_000 {
+            if (io::read32(gcc + GCC_USB_HS_SYSTEM_CMD_RCGR) & 1) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    let sys = io::read32(gcc + GCC_USB_HS_SYSTEM_CBCR);
+    io::write32(gcc + GCC_USB_HS_SYSTEM_CBCR, sys | GCC_CBCR_CLK_ENABLE);
+    let mut sys_ok = false;
+    for _ in 0..50_000 {
+        if (io::read32(gcc + GCC_USB_HS_SYSTEM_CBCR) & GCC_CBCR_CLK_OFF) == 0 {
+            sys_ok = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    crate::println!("hoki-clk: usb_ahb={ahb_ok} usb_sys={sys_ok}");
 }
 
 /// Enable GCC_BLSP1_AHB_CLK and GCC_BLSP1_QUP4_I2C_APPS_CLK (19.2 MHz XO) so userspace
@@ -330,6 +379,19 @@ fn irq_grant(description: &mut String, grants: &mut Vec<Entry>, name: &str, spi:
     }))));
 }
 
+fn has_nomap_reservation(fdt: &fdt::Fdt<'_>, base: u64, size: u64) -> bool {
+    fdt.find_node("/reserved-memory").is_some_and(|parent| {
+        parent.children().any(|node| {
+            node.property("no-map").is_some()
+                && node.reg().is_some_and(|mut regs| {
+                    regs.any(|r| {
+                        (r.starting_address as usize as u64) == base && r.size == Some(size as usize)
+                    })
+                })
+        })
+    })
+}
+
 /// Delegate scoped SDM429W / Fossil Gen 6 hardware capabilities to init.
 pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
     if !is_hoki(fdt) {
@@ -358,10 +420,23 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
         irq_grant(&mut description, &mut grants, &irq_name, spi);
     }
 
-    // ChipIdea HS-USB OTG controller & PHY CSR.
+    // ChipIdea HS-USB OTG controller, PHY CSR, and Normal-NC DMA pool.
     physical(&mut description, &mut grants, "hoki-usb-core", USB_CORE_BASE, 4096);
     physical(&mut description, &mut grants, "hoki-usb-phy", USB_PHY_BASE, 4096);
     irq_grant(&mut description, &mut grants, "hoki-usb-irq", USB_CORE_SPI);
+    if has_nomap_reservation(fdt, USB_DMA_PHYS, USB_DMA_SIZE) {
+        // SAFETY: exact range is a live FDT `no-map` reservation (`usb_dma_region@bff70000`),
+        // excluded from both the WB direct map and the frame allocator.
+        if let Ok(memory) = unsafe { Memory::firmware_noncached_with(USB_DMA_PHYS, USB_DMA_SIZE, true) } {
+            description.push_str(&format!(
+                "@resource/hoki-usb-dma\nhoki-usb-dma-base {USB_DMA_PHYS}\nhoki-usb-dma-size {USB_DMA_SIZE}\n"
+            ));
+            grants.push(Entry::with_rights(
+                Object::Memory(Arc::new(memory)),
+                rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
+            ));
+        }
+    }
 
     // DSI0 controller for AMOLED panel brightness control.
     physical(&mut description, &mut grants, "hoki-dsi0", DSI0_BASE, 4096);

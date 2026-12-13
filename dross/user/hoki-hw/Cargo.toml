@@ -24,3 +24,10 @@ path = "src/bin/hoki_inputd.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "hoki-usbd"
+path = "src/bin/hoki_usbd.rs"
+required-features = ["native"]
+test = false
+bench = false

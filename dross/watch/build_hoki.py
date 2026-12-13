@@ -54,9 +54,14 @@ HOKI_INPUT_GRANTS = (
     '@resource/hoki-i2c4=resource/hoki-i2c4 %hoki-i2c4-base=$hoki-i2c4-base %hoki-i2c4-size=$hoki-i2c4-size'
 )
 
+HOKI_USB_GRANTS = (
+    '@resource/system=resource/system '
+    '@resource/hoki-usb-core=resource/hoki-usb-core %hoki-usb-core-base=$hoki-usb-core-base %hoki-usb-core-size=$hoki-usb-core-size '
+    '@resource/hoki-usb-dma=resource/hoki-usb-dma %hoki-usb-dma-base=$hoki-usb-dma-base %hoki-usb-dma-size=$hoki-usb-dma-size'
+)
 
-def init_conf(qemu: bool, dev_session_ms: int | None = None) -> str:
-    end = f'sleep {dev_session_ms}\nreboot\n' if dev_session_ms is not None else 'sleep 315360000000\n'
+
+def init_conf(qemu: bool) -> str:
     if qemu:
         return (
             'channel pmic\n'
@@ -69,9 +74,10 @@ def init_conf(qemu: bool, dev_session_ms: int | None = None) -> str:
             '%display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride\n'
             'service hoki-pmicd @pmic=pmic @pmic_input=pmic-input @resource/system=resource/system\n'
             'service hoki-inputd @input=input @pmic_input=pmic-input\n'
+            'service hoki-usbd @resource/system=resource/system\n'
             'service oscar-watch @display=display @pmic=pmic @input=input '
             '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'
-            + end
+            'sleep 315360000000\n'
         )
     return (
         'channel pmic\n'
@@ -79,9 +85,10 @@ def init_conf(qemu: bool, dev_session_ms: int | None = None) -> str:
         'channel input\n'
         f'service hoki-pmicd @pmic=pmic @pmic_input=pmic-input @resource/system=resource/system %boot-epoch=$boot-epoch {HOKI_PMIC_GRANTS}\n'
         f'service hoki-inputd @input=input @pmic_input=pmic-input {HOKI_INPUT_GRANTS}\n'
+        f'service hoki-usbd {HOKI_USB_GRANTS}\n'
         'service oscar-watch @display=display @pmic=pmic @input=input '
         '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'
-        + end
+        'sleep 315360000000\n'
     )
 
 
@@ -134,8 +141,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True, help='output directory')
     parser.add_argument('--qemu', action='store_true', help='build QEMU virtio-gpu watch image instead of physical Hoki')
-    parser.add_argument('--dev-session-ms', type=int, default=None,
-                        help='auto-reboot cleanly back to lk2nd fastboot after N ms (hands-free bringup loop)')
     parser.add_argument('--source-sha', default='0' * 40)
     args = parser.parse_args()
 
@@ -144,9 +149,9 @@ def main():
     stage = ROOT / 'target/hoki-stage'
     stage.mkdir(parents=True, exist_ok=True)
 
-    # 1. Build userspace binaries (init, hoki-pmicd, hoki-inputd, oscar-watch, optional virtiod)
+    # 1. Build userspace binaries (init, hoki-pmicd, hoki-inputd, hoki-usbd, oscar-watch, optional virtiod)
     user_bins = ['-p', 'init', '-p', 'hoki-hw', '--features', 'hoki-hw/native',
-                 '--bin', 'init', '--bin', 'hoki-pmicd', '--bin', 'hoki-inputd']
+                 '--bin', 'init', '--bin', 'hoki-pmicd', '--bin', 'hoki-inputd', '--bin', 'hoki-usbd']
     if args.qemu:
         user_bins += ['-p', 'virtiod', '--features', 'virtiod/native', '--bin', 'virtiod']
     run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none',
@@ -167,6 +172,7 @@ def main():
     init_elf = module(user_rel / 'init', 'init')
     pmicd_elf = module(user_rel / 'hoki-pmicd', 'hoki-pmicd')
     inputd_elf = module(user_rel / 'hoki-inputd', 'hoki-inputd')
+    usbd_elf = module(user_rel / 'hoki-usbd', 'hoki-usbd')
     watch_elf = module(desktop_rel / 'oscar-watch', 'oscar-watch')
 
     modules = [
@@ -174,13 +180,14 @@ def main():
         f'init.conf={out / "init.conf"}',
         f'hoki-pmicd={pmicd_elf}',
         f'hoki-inputd={inputd_elf}',
+        f'hoki-usbd={usbd_elf}',
         f'oscar-watch={watch_elf}',
     ]
     if args.qemu:
         virtiod_elf = module(user_rel / 'virtiod', 'virtiod')
         modules.append(f'virtiod={virtiod_elf}')
 
-    conf = init_conf(args.qemu, args.dev_session_ms)
+    conf = init_conf(args.qemu)
     (out / 'init.conf').write_text(conf)
 
     # 3. Pack compressed module bundle

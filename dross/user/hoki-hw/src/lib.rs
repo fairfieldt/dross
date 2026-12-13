@@ -12,6 +12,7 @@
 extern crate std;
 
 pub mod buttons;
+pub mod ci13xxx;
 pub mod pm660;
 pub mod protocol;
 pub mod qup_i2c;

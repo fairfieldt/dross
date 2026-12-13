@@ -12,7 +12,11 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+WATCH = Path(__file__).resolve().parent
 DEFAULT_SERIAL = 'K6F1V42203B2365'
+if str(WATCH) not in sys.path:
+    sys.path.insert(0, str(WATCH))
+import usb_ctrl  # noqa: E402
 
 
 def qmp_screendump(sock_path: Path, ppm_path: Path) -> None:
@@ -134,7 +138,13 @@ def start_fastboot(image: Path, out_dir: Path, serial: str) -> int:
     fb = shutil.which('fastboot') or '/opt/homebrew/bin/fastboot'
     devices = subprocess.check_output([fb, 'devices'], text=True)
     if serial not in devices:
-        raise SystemExit(f'Fossil Gen 6 ({serial}) not found in fastboot devices:\n{devices.strip()}')
+        if usb_ctrl.is_dross_usb_present(serial):
+            print(f'hoki: {serial} is running Dross over USB; rebooting cleanly into lk2nd fastboot...')
+            if not usb_ctrl.reboot_to_lk2nd(serial, wait_s=25.0):
+                raise SystemExit(f'Fossil Gen 6 ({serial}) did not return to lk2nd fastboot after USB reboot')
+            devices = subprocess.check_output([fb, 'devices'], text=True)
+        else:
+            raise SystemExit(f'Fossil Gen 6 ({serial}) not found in fastboot or Dross USB devices:\n{devices.strip()}')
     # If currently in stock bootloader fastboot instead of lk2nd, reboot once into lk2nd on `boot`.
     prod = subprocess.run([fb, '-s', serial, 'getvar', 'product'], capture_output=True, text=True)
     if 'lk2nd' not in (prod.stdout + prod.stderr):
@@ -147,7 +157,19 @@ def start_fastboot(image: Path, out_dir: Path, serial: str) -> int:
         else:
             raise SystemExit(f'Fossil Gen 6 ({serial}) did not return to lk2nd fastboot')
     subprocess.run([fb, '-s', serial, 'boot', str(image)], check=True)
-    ready = {'phase': 'ready', 'serial': serial, 'image': str(image), 'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+    usb_reply = None
+    try:
+        usb_reply = usb_ctrl.ping(serial, timeout_s=15.0)
+        print(f'hoki: Dross USB online ({usb_reply})')
+    except Exception as exc:
+        print(f'hoki: warning: Dross USB ping did not answer within 15s ({exc})', file=sys.stderr)
+    ready = {
+        'phase': 'ready',
+        'serial': serial,
+        'image': str(image),
+        'usb_ping': usb_reply,
+        'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+    }
     (out_dir / 'ready.json').write_text(json.dumps(ready, indent=2) + '\n')
     print(f'hoki: fastboot booted {image} on {serial}')
     return 0
@@ -156,9 +178,13 @@ def start_fastboot(image: Path, out_dir: Path, serial: str) -> int:
 def stop_fastboot(out_dir: Path, serial: str) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     fb = shutil.which('fastboot') or '/opt/homebrew/bin/fastboot'
-    devices = subprocess.check_output([fb, 'devices'], text=True)
-    if serial in devices:
-        subprocess.run([fb, '-s', serial, 'reboot-bootloader'], check=False)
+    if usb_ctrl.is_dross_usb_present(serial):
+        print(f'hoki: rebooting {serial} over USB back into lk2nd fastboot...')
+        usb_ctrl.reboot_to_lk2nd(serial, wait_s=25.0)
+    else:
+        devices = subprocess.check_output([fb, 'devices'], text=True)
+        if serial in devices:
+            subprocess.run([fb, '-s', serial, 'reboot-bootloader'], check=False)
     result = {'phase': 'finished', 'status': 'pass', 'safe_to_release': True, 'serial': serial}
     (out_dir / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     return 0
