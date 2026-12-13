@@ -44,3 +44,27 @@ Look for `powerd: S3 ...` records in the kernel log; `Rehearsed`, `Denied`, `NoS
 are distinct. Refusal, made-up data and suspended participants without a platform transition are never reported
 as a wake. With no proof of Running, a retained transaction requires external operator recovery; no automatic
 power cycle or service relaunch is attempted.
+
+## C1MSX R0248E0: hardware entry is blocked
+
+On `d0228001c`, boot printed `78=0x00588030 F0=0x3c008004 F4=0x00022c00 PM1a=0x8086`.
+The PM2 address and enable/forward bits match the internal-only policy. The STR write
+detector's address **0x8004 does not equal 0x8086**, the FADT PM1a control address.
+The kernel consequently published a zero wake vector and `initctl sleep-check` refused.
+See `results/vaio-acpi-20261213/s3-{kmsg,check}-6.log`. Neither a write to the alternate
+address nor changing the detector is justified by this observation. Resolving this needs
+Sony-specific documentation of how the firmware routes the sleep write.
+
+There is an independent blocker. Before the STR check was added, `d83e20182` found an
+unowned ISA bridge at 00:07.0 reporting Command 000f. See `s3-check-4.log` in the same
+directory and `../user/pcid/ALI-ISA-S3.md`. A fixed capability is not a legacy DMA drain.
+The unused Realtek and Ricoh paths also require live qualification. Do not interpret an
+earlier blocker as evidence that later participants passed. No physical PARK or ENTER.
+
+On `vaio-vm`, `030b21f7a` resumed twice with the same desktop (see
+`results/vaio-s3-pci-20261213/`). `d0228001c` rehearsed and resumed, then refused another
+attempt at fsd. `9bb7cbf8b` reproduced a refusal with one sync awaiting a flush; the guest
+remained usable and stopped normally. Reproduce from `dross/` using `cargo xtask build
+vaio-vm --source SHA`, `cargo xtask run vaio-vm`, then the commands above over the guest's
+SSH session, following serial output while the NIC is parked; finish with `cargo xtask stop
+vaio-vm`. No VM result qualifies the physical Sony.
