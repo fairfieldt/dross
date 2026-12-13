@@ -777,15 +777,13 @@ def disk_room(name, root):
     return set(listing.split()), free
 
 
-def ship_disk_programs(name, path, boot_sha256, room=0, running=None):
+def ship_disk_programs(name, path, boot_sha256, room=0, keep=()):
     """The image's disk programs (PATH, a build's disk-programs.tar) onto the running Dross's data disk, before its
-    boot.bin: each program its store lacks, checked there by SHA-256, then the image's list, and BOOT_SHA256 added to the
+    boot.bin: each program its store lacks, checked locally by SHA-256, then the image's list, and BOOT_SHA256 added to the
     boot images that use that list. Only VAIO_DISK_STORE and VAIO_DISK_IMAGES are written; the user's files aren't.
     ROOM is what else the install will write there (the staged boot.bin). Where the disk lacks room for the two and
-    VAIO_DISK_SPARE, only the programs of RUNNING (the running image's boot.bin SHA-256) are kept from then on: the
-    install takes the previous image out of the slots anyway; then, if still short and RUNNING has its own list, the
-    copies of its programs in VAIO_DISK_OLD go. Without room even so, nothing is sent. Returns the image's id for its
-    programs."""
+    VAIO_DISK_SPARE, discard only leftovers from images neither slot names. The old slots (both of them) must remain
+    usable if staging or boot-update fails, and bin/VERSION may hold newer programs shipped by the user."""
     image, store, listing = read_disk_programs(path)
     disk = vaio_staging()
     root, lists = f'{disk}/{VAIO_DISK_STORE}', f'{disk}/{VAIO_DISK_IMAGES}/{image}'
@@ -795,14 +793,8 @@ def ship_disk_programs(name, path, boot_sha256, room=0, running=None):
         return missing, sum(len(store[sha]) for sha in missing) + room + VAIO_DISK_SPARE
     have, free = disk_room(name, root)
     missing, need = needed(have)
-    for older in (False, True):
-        if free >= need or not running:
-            break
-        say(f'{name}: the data disk has {free >> 20} MiB free and this install needs {need >> 20} MiB; removing '
-            + ('the copies of the running image\'s programs from before the lists' if older else
-               'the disk programs of every image but the running one (the install takes the previous one out of the '
-               'slots)'))
-        prune_disk_programs(name, {running}, older=older)
+    if free < need and keep:
+        prune_disk_programs(name, keep)
         have, free = disk_room(name, root)
         missing, need = needed(have)
     if free < need:
@@ -855,33 +847,28 @@ def ship_disk_programs(name, path, boot_sha256, room=0, running=None):
     return image
 
 
-def prune_disk_programs(name, keep, older=False):
+def prune_disk_programs(name, keep):
     """Removes the disk programs of images the slots no longer hold: every list in VAIO_DISK_IMAGES whose boot-images
     names none of KEEP (boot.bin SHA-256s: the boot and previous images), then every file in the store no list kept
-    names, and parts a broken send left. With OLDER (an install short of room), and only once every image of KEEP has
-    a list, also the copies of their programs in VAIO_DISK_OLD (and their records): those images run such a copy only
-    where tools/ship.py put one there after they were built. Nothing else is touched."""
+    names, and parts a broken send left. Never touches the ship folder (bin/VERSION)."""
     disk = vaio_staging()
-    images, root, old = f'{disk}/{VAIO_DISK_IMAGES}', f'{disk}/{VAIO_DISK_STORE}', f'{disk}/{VAIO_DISK_OLD}'
-    answer = dross_command(name, f'cd {images} 2>/dev/null && for d in *; do [ -d "$d" ] || continue; echo "image $d";'
-                                 ' sed "s/^/boot /" "$d/boot-images" 2>/dev/null; sed "s/^/has /" "$d/programs" 2>/dev/null;'
-                                 f' done; echo --; ls {root} 2>/dev/null; echo --; ls {old} 2>/dev/null', timeout=120)
+    images, root = f'{disk}/{VAIO_DISK_IMAGES}', f'{disk}/{VAIO_DISK_STORE}'
+    answer = dross_command(name, f'cd {images} && for d in *; do [ -d "$d" ] || continue; echo "image $d";'
+                                 ' sed "s/^/boot /" "$d/boot-images" || exit 1; sed "s/^/has /" "$d/programs" || exit 1;'
+                                 f' done && echo -- && ls {root}', timeout=120)
     if answer is None or answer[0] != 0:
         say(f'{name}: could not read the disk programs to tidy them; left as they are')
         return
-    table, _, rest = answer[1].partition('--\n')
-    stored, _, copies = rest.partition('--\n')
+    table, _, stored = answer[1].partition('--\n')
     lists, current = {}, None
     for line in table.splitlines():
         word, _, rest = line.partition(' ')
         if word == 'image':
             current = rest if re.fullmatch(r'[0-9a-f]{32}', rest) else None
             if current:
-                lists[current] = {'boot': set(), 'has': set(), 'names': set()}
+                lists[current] = {'boot': set(), 'has': set()}
         elif current and word in ('boot', 'has'):
             lists[current][word].add(rest.split()[-1])
-            if word == 'has':
-                lists[current]['names'].add(rest.split()[0])
     kept = {image for image, record in lists.items() if record['boot'] & keep}
     gone = sorted(set(lists) - kept)
     needed = set().union(*(lists[image]['has'] for image in kept)) if kept else set()
@@ -892,20 +879,14 @@ def prune_disk_programs(name, keep, older=False):
         # No list for either image: the store may be what an older image's install left. Nothing is removed.
         say(f'{name}: no disk programs listed for the slots\' images; nothing removed')
         return
-    # Every image kept brings its own programs: the copies from before the lists serve none of them.
-    listed = set().union(*(lists[image]['boot'] for image in kept))
-    names = set().union(*(lists[image]['names'] for image in kept))
-    retired = sorted(file for file in copies.split() if older and keep <= listed
-                     and (file in names or file.removesuffix('.source') in names))
-    if gone or stale or retired:
+    if gone or stale:
         command = ' && '.join([*(f'rm -r {images}/{image}' for image in gone), *(f'rm {root}/{file}' for file in stale),
-                               *(f'rm {old}/{file}' for file in retired), 'sync'])
+                               'sync'])
         answer = dross_command(name, command, timeout=300)
         if answer is None or answer[0] != 0:
             say(f'{name}: tidying the disk programs failed ({answer}); they stay')
             return
-    say(f'{name}: disk programs kept for {len(kept)} image(s); removed {len(gone)} list(s), {len(stale)} file(s) and '
-        f'{len(retired)} older copies')
+    say(f'{name}: disk programs kept for {len(kept)} image(s); removed {len(gone)} list(s) and {len(stale)} file(s)')
 
 
 def parse_slots(text):
@@ -1048,9 +1029,11 @@ def install_vaio_dross(name, built, dry=False):
                          'and install then. Nothing was installed.')
     # The image's disk programs first, so that its first start finds them.
     already = slots['boot'] and slots['boot'][1] == sha and not slots['rollback']
-    running = slots['previous'] if slots['slot'] == 'previous' else slots['boot']
+    if not already and (slots['trial'] or slots['rollback']):
+        raise SystemExit(f'{name}: another trial or rollback is pending. Let the next start settle first. Nothing was installed.')
+    keep = {slots[key][1] for key in ('boot', 'previous') if slots[key]}
     programs = ship_disk_programs(name, out/'disk-programs.tar', sha, room=0 if already else artifacts['boot.bin']['bytes'],
-                                  running=running and running[1])
+                                  keep=keep)
     record = {'source': built['source'], 'out': str(out), 'installed_utc': stamp(), 'method': 'vaio-dross',
               'boot_sha256': sha, 'ssh_key': str(key), 'disk_programs': programs}
     if already:
