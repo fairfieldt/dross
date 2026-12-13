@@ -235,36 +235,40 @@ fn main(handle: Handle) -> i32 {
                 if qup.write(RAYDIUM_I2C_ADDR, &[raydium::REG_PAGE_SELECT, raydium::PAGE_0]).is_ok()
                     && qup.write_read(RAYDIUM_I2C_ADDR, &[raydium::REG_TCH_RPT_STATUS], &mut raw_st).is_ok()
                     && let Some(st) = StatusPacket::decode(raw_st)
-                    && st.seq != last_seq
                 {
-                    last_seq = st.seq;
-                    if st.palm {
-                        emit(out, InputEvent::Palm);
-                    }
-                    let mut next_slots = [false; MAX_TOUCH_POINTS];
-                    if st.count > 0 {
-                        let mut rpt = [0u8; MAX_TOUCH_POINTS * POINT_BYTES];
-                        let need = (st.count as usize) * POINT_BYTES;
-                        if qup.write_read(RAYDIUM_I2C_ADDR, &[raydium::REG_TCH_RPT_DATA], &mut rpt[..need]).is_ok() {
-                            let (pts, n) = raydium::decode_points(&rpt[..need], st.count);
-                            for pt in pts.into_iter().take(n).flatten() {
-                                let slot = (pt.id as usize).min(MAX_TOUCH_POINTS - 1);
-                                next_slots[slot] = true;
-                                if active_slots[slot] {
-                                    emit(out, InputEvent::TouchMove { slot: slot as u8, x: pt.x, y: pt.y, pressure: pt.pressure });
-                                } else {
-                                    emit(out, InputEvent::TouchDown { slot: slot as u8, x: pt.x, y: pt.y, pressure: pt.pressure });
+                    if st.seq == 0 {
+                        // IC report buffer is idle/cleared; allow the next non-zero seq even if it reuses 1.
+                        last_seq = 0;
+                    } else if st.seq != last_seq {
+                        last_seq = st.seq;
+                        if st.palm {
+                            emit(out, InputEvent::Palm);
+                        }
+                        let mut next_slots = [false; MAX_TOUCH_POINTS];
+                        if st.count > 0 {
+                            let mut rpt = [0u8; MAX_TOUCH_POINTS * POINT_BYTES];
+                            let need = (st.count as usize) * POINT_BYTES;
+                            if qup.write_read(RAYDIUM_I2C_ADDR, &[raydium::REG_TCH_RPT_DATA], &mut rpt[..need]).is_ok() {
+                                let (pts, n) = raydium::decode_points(&rpt[..need], st.count);
+                                for pt in pts.into_iter().take(n).flatten() {
+                                    let slot = (pt.id as usize).min(MAX_TOUCH_POINTS - 1);
+                                    next_slots[slot] = true;
+                                    if active_slots[slot] {
+                                        emit(out, InputEvent::TouchMove { slot: slot as u8, x: pt.x, y: pt.y, pressure: pt.pressure });
+                                    } else {
+                                        emit(out, InputEvent::TouchDown { slot: slot as u8, x: pt.x, y: pt.y, pressure: pt.pressure });
+                                    }
                                 }
                             }
                         }
-                    }
-                    for slot in 0..MAX_TOUCH_POINTS {
-                        if active_slots[slot] && !next_slots[slot] {
-                            emit(out, InputEvent::TouchUp { slot: slot as u8 });
+                        for slot in 0..MAX_TOUCH_POINTS {
+                            if active_slots[slot] && !next_slots[slot] {
+                                emit(out, InputEvent::TouchUp { slot: slot as u8 });
+                            }
                         }
+                        active_slots = next_slots;
+                        let _ = qup.write(RAYDIUM_I2C_ADDR, &[raydium::REG_TCH_RPT_STATUS, 0x00]);
                     }
-                    active_slots = next_slots;
-                    let _ = qup.write(RAYDIUM_I2C_ADDR, &[raydium::REG_TCH_RPT_STATUS, 0x00]);
                 }
             }
         }
