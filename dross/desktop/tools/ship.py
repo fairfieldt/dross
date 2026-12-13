@@ -782,7 +782,8 @@ def main():
     replaced = 'It replaces the running one within a few seconds; open apps close.' if record.strip() else 'Reboot to use it.'
     if record.strip() and not args.platform:
         known = json.loads(record)
-        PLATFORM = known['platform']
+        # The i586 VM's machine record names its boot target; both target graphs use the VAIO app catalog.
+        PLATFORM = 'vaio' if machine == 'i586' and known['platform'] == 'vaio-vm' else known['platform']
         WITH.update(known.get('inputs', []) or INPUTS.get(PLATFORM, set()))
     if args.platform:
         if app_catalog.load()['platforms'][args.platform]['arch'] != ARCHITECTURES[machine]:

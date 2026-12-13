@@ -60,7 +60,7 @@ class LiveShip(unittest.TestCase):
                 if cmd.startswith('uname -'):
                     return subprocess.CompletedProcess([], 0, 'dross\n' if '-r' in cmd else 'i586\n')
                 if cmd.startswith('cat /etc/dross-platform'):
-                    return subprocess.CompletedProcess([], 0, '{"platform":"vaio"}')
+                    return subprocess.CompletedProcess([], 0, '{"platform":"vaio-vm"}')
                 if 'test -x /usr/bin/close' in cmd:
                     return subprocess.CompletedProcess([], 0, '')
                 # Handle both absolute guest paths and the absolute tmp paths `readlink` returns for later use.
@@ -76,6 +76,8 @@ class LiveShip(unittest.TestCase):
                 return [v for k, v in toolkit.program_notes(path) if k == kind]
 
             try:
+                with self.assertRaisesRegex(SystemExit, 'image-owned disk apps'):
+                    call('--missing')
                 name = app_a.name
                 path = versioned / name
                 call(name, '--file', str(app_a))
