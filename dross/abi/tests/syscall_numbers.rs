@@ -29,6 +29,8 @@ fn boundary_syscall_numbers_stay_fixed() {
                [164, 165, 166, 167]);
     assert_eq!([sys::UART_ATTACH, sys::UART_LINE, sys::UART_SEND, sys::UART_RECV], [137, 138, 139, 140]);
     assert_eq!(sys::SUPERVISOR_BORROW, 168);
+    // The toolkit's launch (shared toolkit, port/vaio-shared-toolkit).
+    assert_eq!(sys::SPAWN_NATIVE, 171);
     assert_eq!(sys::LOG_READ, 90);
 }
 

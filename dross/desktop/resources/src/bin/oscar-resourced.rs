@@ -5,6 +5,10 @@
 //! `fonts-pack` or one by one as `file/NAME`, served as `fonts/NAME`. The first time a file is asked for it gets a
 //! memory of its own, and every program after that gets a read-only handle to the same memory: the pack's own pages
 //! where the file starts on a page of it (a pack built page-aligned, desktop_graph.pack's `align`), or else a copy.
+//! With `boot-image` (dross_rt::protocol::boot_image), the fonts the image carries paged are served too, as boot-image's
+//! memory, which is read from the disk as it is touched; a font in both is the pack's. They are served from when
+//! boot-image answers, a moment after this starts serving: a program that lists the fonts before then (the Terminal,
+//! started with the session) gets the pack's, which are what the desktop draws with.
 //!
 //! Restarted, it registers again; its clients connect again through their views (oscar_resources::client).
 #![no_std]
@@ -17,7 +21,7 @@ use dross_rt::{
     deadline::{Deadline, Duration},
     owned::{self, Channel, OwnedHandle},
     println,
-    protocol::{directory, schema},
+    protocol::{boot_image, directory, schema},
     sys,
 };
 use dross_abi::rights;
@@ -31,6 +35,8 @@ const MAX_CLIENTS: usize = 60;
 const PROVIDER_BIT: u64 = 0;
 const STOP_BIT: u64 = 1;
 const CLIENT_BITS: u64 = 2;
+/// boot-image's answer to the LIST of its fonts: past every client's bit (CLIENT_BITS + MAX_CLIENTS).
+const IMAGE_BIT: u64 = 62;
 /// What a program may do with a file it is given: read and map it, and hand it on.
 const FILE_RIGHTS: u32 = rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE;
 
@@ -38,6 +44,8 @@ const FILE_RIGHTS: u32 = rights::READ | rights::MAP | rights::TRANSFER | rights:
 enum Source {
     Bytes(&'static [u8], Option<(Handle, u64)>),
     Memory(Handle, u64),
+    /// boot-image's, asked for the first time it is wanted.
+    Paged,
 }
 
 struct File {
@@ -47,6 +55,9 @@ struct File {
 
 struct Resourced {
     files: Vec<File>,
+    image: Option<boot_image::Client>,
+    /// The id of the LIST boot-image hasn't answered yet.
+    listing: Option<u64>,
     provider: Option<OwnedHandle>,
     clients: Vec<OwnedHandle>,
     notify: Handle,
@@ -83,6 +94,12 @@ impl Resourced {
     /// A read-only handle to `name`, made the first time it's asked for.
     fn get(&mut self, name: &str) -> Result<(Handle, u64), dross_rt::Error> {
         let file = self.files.iter_mut().find(|f| f.name == name).ok_or(dross_rt::Error::NotFound)?;
+        if let Source::Paged = file.source {
+            let image = self.image.as_mut().ok_or(dross_rt::Error::NotFound)?;
+            let (memory, length) = image.get(name, Deadline::from_now(Duration::from_secs(10)))?;
+            println!("resourced: shares {name} from boot-image");
+            file.source = Source::Memory(memory.into_raw(), length);
+        }
         if let Source::Bytes(data, packed) = file.source {
             let size = (data.len() as u64).next_multiple_of(4096).max(4096);
             // The pack's pages, where the file starts on one of an immutable pack (a boot module): no handle anywhere
@@ -128,6 +145,25 @@ impl Resourced {
             names.push(b'\n');
         }
         names
+    }
+
+    /// boot-image's fonts, once its answer to the LIST has come: served from then on, as Paged.
+    fn paged(&mut self) {
+        let (Some(id), Some(image)) = (self.listing, self.image.as_mut()) else { return };
+        let Some(answer) = image.list_answer(id) else { return };
+        self.listing = None;
+        match answer {
+            Ok(names) => {
+                let before = self.files.len();
+                for name in names {
+                    if !self.files.iter().any(|f| f.name == name) {
+                        self.files.push(File { name, source: Source::Paged });
+                    }
+                }
+                println!("resourced: {} fonts from boot-image", self.files.len() - before);
+            }
+            Err(error) => println!("resourced: boot-image lists no fonts: {error:?}"),
+        }
     }
 
     fn accept(&mut self) {
@@ -212,12 +248,27 @@ fn main(bootstrap: Handle) -> i32 {
     let resumed = run.start() > 1;
     let _ = run.handoff();
     let notify = sys::notify_create().expect("notification");
-    let mut d = Resourced { files: Vec::new(), provider: None, clients: Vec::new(), notify };
+    let mut d = Resourced { files: Vec::new(), image: None, listing: None, provider: None, clients: Vec::new(), notify };
     if let Some(pack) = b.handle("pack") {
         d.add_pack(pack, "", "pack");
     }
     if let Some(fonts) = b.handle("fonts-pack") {
         d.add_pack(fonts, "fonts/", "fonts-pack");
+    }
+    if let Some(channel) = b.handle("boot-image") {
+        // SAFETY: a bootstrap handle, which only this uses.
+        let mut image = boot_image::Client::new(unsafe { OwnedHandle::from_raw(channel) });
+        // Asked now and taken when it comes (`paged`): boot-image answers once it has read the image's index, after
+        // the disk's driver and filedisk are up, and the programs that start before then (the Terminal, the tray)
+        // draw with the fonts in the pack.
+        match image.list_ask("fonts/") {
+            Ok(id) => {
+                let _ = sys::channel_bind(image.handle(), notify, 1 << IMAGE_BIT);
+                d.listing = Some(id);
+            }
+            Err(error) => println!("resourced: boot-image lists no fonts: {error:?}"),
+        }
+        d.image = Some(image);
     }
     for (name, handle) in &b.handles {
         if let Some(font) = name.strip_prefix("file/")
@@ -257,6 +308,7 @@ fn main(bootstrap: Handle) -> i32 {
             let _ = run.stopped(&[], &[]);
             return 0;
         }
+        d.paged();
         d.accept();
         d.serve();
         let _ = sys::notify_wait(notify, u64::MAX);

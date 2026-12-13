@@ -27,6 +27,14 @@ DESKTOP = Path(__file__).resolve().parents[1]
 KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
 
 
+class NotInstalled(RuntimeError):
+    """boot-update's result was not `installed ...`; RESULT is what it wrote (empty when it wrote nothing in time)."""
+
+    def __init__(self, result):
+        super().__init__('the image was not installed; the machine still boots its previous image')
+        self.result = result
+
+
 def keys(key):
     return [key] if isinstance(key, (str, Path)) else list(key)
 
@@ -118,7 +126,7 @@ def ship_boot(host, platform, image, trial=False, restart=True, key=KEY, log=pri
         time.sleep(3)
     log('boot-update: ' + (result or 'no result'))
     if not result.startswith('installed '):
-        raise RuntimeError('the image was not installed; the machine still boots its previous image')
+        raise NotInstalled(result)
     if restart_after:
         # restart_after=False: the caller restarts it (hallow's cargo xtask install boots it through the gate).
         restart_and_wait(host, key, log)

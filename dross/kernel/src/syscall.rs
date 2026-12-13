@@ -621,6 +621,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::VM_MEMORY
         | sys::SPAWN
         | sys::SPAWN_NATIVE_SUPERVISED
+        | sys::SPAWN_NATIVE
         | sys::SPAWN_LINUX
         | sys::SPAWN_LINUX_IN
         | sys::PROCESS_SUPERVISOR
@@ -682,7 +683,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::MEM_CREATE_PAGED => {
             let pager = get_obj!(p.handles.lock(), a[1] as u32, Channel, rights::WRITE)?;
-            let m = Memory::paged(a[0], pager, a[2], crate::account::current())?;
+            if a[3] & !dross_abi::PAGED_PAGE_REQUESTS != 0 {
+                return Err(Error::InvalidArgs);
+            }
+            let page_requests = a[3] & dross_abi::PAGED_PAGE_REQUESTS != 0;
+            let m = Memory::paged_with(a[0], pager, a[2], page_requests, crate::account::current())?;
             insert(&mut incoming, Object::Memory(Arc::new(m)))
         }
         sys::MEM_SUPPLY => {
@@ -1514,9 +1519,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 };
             incoming.one(Entry::with_rights(Object::Memory(m), r & held))
         }
-        sys::SPAWN | sys::SPAWN_NATIVE_SUPERVISED => {
-            let (image_handle, name_pointer, name_length, boot_handle, cpu_argument, account_handle, endpoint_handle) =
-                if n == sys::SPAWN_NATIVE_SUPERVISED {
+        sys::SPAWN | sys::SPAWN_NATIVE_SUPERVISED | sys::SPAWN_NATIVE => {
+            let (image_handle, name_pointer, name_length, boot_handle, cpu_argument, account_handle, endpoint_handle,
+                 toolkit_handle) =
+                if n != sys::SPAWN {
                     use dross_abi::task::NativeSpawn;
                     if a[1] != NativeSpawn::BYTES || a[2..].iter().any(|&value| value != 0) {
                         return Err(Error::InvalidArgs);
@@ -1524,19 +1530,20 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     let raw = copy_in(&p, a[0], NativeSpawn::BYTES)?;
                     let words: Vec<u64> = raw.chunks_exact(8)
                         .map(|word| u64::from_le_bytes(word.try_into().unwrap())).collect();
+                    // SPAWN_NATIVE_SUPERVISED always installs a supervisor; SPAWN_NATIVE may launch without.
                     if words[0] != NativeSpawn::VERSION || words[1] != NativeSpawn::BYTES
-                        || words[9] != 0 || words[4] == 0 || words[4] > 64 || words[8] == 0
+                        || words[4] == 0 || words[4] > 64 || (words[8] == 0 && n == sys::SPAWN_NATIVE_SUPERVISED)
                     { return Err(Error::InvalidArgs); }
-                    for &handle in &[words[2], words[5], words[7], words[8]] {
+                    for &handle in &[words[2], words[5], words[7], words[8], words[9]] {
                         u32::try_from(handle).map_err(|_| Error::BadHandle)?;
                     }
                     // A moved bootstrap must not consume any borrowed role,
-                    // including the private supervisor endpoint.
-                    if words[5] != 0 && [words[2], words[7], words[8]].contains(&words[5]) {
+                    // including the private supervisor endpoint and the toolkit.
+                    if words[5] != 0 && [words[2], words[7], words[8], words[9]].contains(&words[5]) {
                         return Err(Error::InvalidArgs);
                     }
-                    (words[2], words[3], words[4], words[5], words[6], words[7], words[8])
-                } else { (a[0], a[1], a[2].min(64), a[3], a[4], a[5], 0) };
+                    (words[2], words[3], words[4], words[5], words[6], words[7], words[8], words[9])
+                } else { (a[0], a[1], a[2].min(64), a[3], a[4], a[5], 0, 0) };
             let name = copy_in(&p, name_pointer, name_length)?;
             let name = core::str::from_utf8(&name).map_err(|_| Error::InvalidArgs)?;
             let cpu = if cpu_argument == u64::MAX {
@@ -1557,25 +1564,30 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     rights::WRITE
                 )?)
             };
-            let (image, boot, endpoint) = {
+            let (image, boot, endpoint, toolkit) = {
                 let mut t = p.handles.lock();
                 let image = get_obj!(t, image_handle as u32, Memory, rights::READ)?;
                 let endpoint = if endpoint_handle == 0 { None } else {
                     Some(get_obj!(t, endpoint_handle as u32, Channel, rights::READ | rights::WRITE)?)
+                };
+                let toolkit = if toolkit_handle == 0 { None } else {
+                    Some(get_obj!(t, toolkit_handle as u32, Memory, rights::READ)?)
                 };
                 let boot = if boot_handle != 0 {
                     Some(t.reserve_transfer(boot_handle as u32)?)
                 } else {
                     None
                 };
-                (image, boot, endpoint)
+                (image, boot, endpoint, toolkit)
             };
             let bootstrap = boot.as_ref().map(|(entry, _)| entry.clone());
             let child = if let Some(endpoint) = endpoint {
-                process::spawn_supervised_in(name, &image, cpu, bootstrap, selected, endpoint, p.account.clone())
-            } else { process::spawn_in(
+                process::spawn_supervised_in(name, &image, toolkit.as_ref(), cpu, bootstrap, selected, endpoint,
+                                             p.account.clone())
+            } else { process::spawn_with(
                 name,
                 &image,
+                toolkit.as_ref(),
                 cpu,
                 bootstrap,
                 selected,

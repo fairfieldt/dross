@@ -629,6 +629,40 @@ fn run_all(b: &Bootstrap) -> i32 {
         sys::close(x).unwrap();
         sys::close(y).unwrap();
     }
+    // Paged memory that names the faulting page (PAGED_PAGE_REQUESTS): the request says which page, and an answer
+    // with other pages of the cluster makes the fault ask again.
+    {
+        let (kernel_end, requests) = sys::channel_create().unwrap();
+        let size = 2 * dross_abi::PAGER_CLUSTER;
+        let memory = sys::mem_create_paged_flags(size, kernel_end, 5, dross_abi::PAGED_PAGE_REQUESTS).unwrap();
+        let at = sys::vm_map(memory, 0, size, 0, vm::READ).unwrap();
+        let wanted = dross_abi::PAGER_CLUSTER + 5 * 4096;
+        let seen = Arc::new(AtomicU64::new(0));
+        let reader = seen.clone();
+        let toucher = thread::spawn_joinable(u64::MAX, move || {
+            // SAFETY: a read-only mapping of `size` bytes, read once.
+            let byte = unsafe { core::ptr::read_volatile((at + wanted) as *const u8) };
+            reader.store(u64::from(byte) + 1, Ordering::Release);
+        }).unwrap();
+        let mut request = [0u8; 32];
+        let mut asked = |request: &mut [u8; 32]| {
+            let words = |r: &[u8; 32], i: usize| u64::from_le_bytes(r[i * 8..i * 8 + 8].try_into().unwrap());
+            sys::channel_read(requests, request, &mut [], sys::after_ms(5000)) == Ok((24, 0))
+                && (words(request, 0), words(request, 1), words(request, 2)) == (5, 1, wanted)
+        };
+        let first = asked(&mut request);
+        // Another page of the same cluster: the fault asks again for its own.
+        sys::mem_supply(memory, dross_abi::PAGER_CLUSTER, &[1u8; 4096]).unwrap();
+        let again = asked(&mut request);
+        sys::mem_supply(memory, wanted, &[42u8; 4096]).unwrap();
+        let joined = toucher.join().is_ok();
+        t.check("paged memory asks for the page that faulted", first && again && joined
+            && seen.load(Ordering::Acquire) == 43, "");
+        let _ = sys::vm_unmap(at, size);
+        for h in [memory, requests, kernel_end] {
+            let _ = sys::close(h);
+        }
+    }
     let first = sys::notify_create().unwrap();
     let second = sys::notify_create().unwrap();
     let failed = sys::channel_write(y, b"", &[second, first]) == Err(Error::PeerClosed);

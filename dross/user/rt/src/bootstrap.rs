@@ -13,10 +13,20 @@ pub struct Bootstrap {
 
 impl Bootstrap {
     pub fn read(ch: Handle) -> sys::Result<Bootstrap> {
-        let mut bytes = Vec::new();
-        let mut hs = alloc::vec![Handle(0); dross_abi::MSG_HANDLES];
-        let (nb, nh) = sys::channel_read_sized(ch, &mut bytes, &mut hs, crate::FOREVER)?;
-        let b = Self::parse(&bytes[..nb], &hs[..nh]);
+        // On the stack first: most bootstraps fit in 4 KiB, so most programs never put its buffer on the heap. A longer
+        // one is read as before: into MSG_BYTES, the program's first heap block, gone before anything else is in that
+        // arena.
+        let mut hs = [Handle(0); dross_abi::MSG_HANDLES];
+        let mut first = [0u8; sys::FIRST_READ_BYTES];
+        let b = match sys::channel_read(ch, &mut first, &mut hs, crate::FOREVER) {
+            Ok((nb, nh)) => Self::parse(&first[..nb], &hs[..nh]),
+            Err(dross_abi::Error::BufferTooSmall) => {
+                let mut bytes = alloc::vec![0u8; dross_abi::MSG_BYTES];
+                let (nb, nh) = sys::channel_read(ch, &mut bytes, &mut hs, crate::FOREVER)?;
+                Self::parse(&bytes[..nb], &hs[..nh])
+            }
+            Err(error) => return Err(error),
+        };
         #[cfg(target_os = "linux")]
         if ch == Handle(1) {
             b.publish();
@@ -117,6 +127,17 @@ impl Builder {
 pub fn spawn(image: Handle, name: &str, b: Builder, cpu: u64) -> sys::Result<Handle> {
     let ch = b.send()?;
     match sys::spawn(image, name, Some(ch), cpu) {
+        Ok(process) => Ok(process),
+        Err(error) => { let _ = sys::close(ch); Err(error) }
+    }
+}
+
+/// As `spawn`, lending the program the shared toolkit `toolkit` (sys::spawn_with_toolkit), which a program linked
+/// against it needs and one linked against none ignores.
+pub fn spawn_with_toolkit(image: Handle, name: &str, b: Builder, cpu: u64, toolkit: Option<Handle>) -> sys::Result<Handle> {
+    let Some(toolkit) = toolkit else { return spawn(image, name, b, cpu) };
+    let ch = b.send()?;
+    match sys::spawn_with_toolkit(image, name, Some(ch), cpu, None, Some(toolkit)) {
         Ok(process) => Ok(process),
         Err(error) => { let _ = sys::close(ch); Err(error) }
     }

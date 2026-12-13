@@ -518,13 +518,23 @@ def recipe(program, arch):
     raise ValueError(f'no recipe builds {program} for {arch}')
 
 
-def build(name, environment=None, inputs=None, run=subprocess.run):
+def build(name, environment=None, inputs=None, run=subprocess.run, toolkit=None, desktop=None):
     """Builds every program platform `name` ships; returns {program: path}. `inputs` maps a program supplied from
-    outside (the browser) to its file; `environment` is added to each step's."""
+    outside (the browser) to its file; `environment` is added to each step's.
+
+    With `toolkit`, a directory, the platform's native desktop programs (NATIVE_CARGO's, and `desktop`'s, {program: its
+    cargo arguments}: the image's own, such as the session and the launcher) are built in one cargo invocation and
+    linked against one shared toolkit in that directory (desktop/tools/toolkit.py), where their paths are, and
+    TOOLKIT's, the toolkit itself."""
     inputs = inputs or {}
     shipped = platform(name, {'browser'} if 'oscar-browser-window' in inputs else ())
     done, paths = set(), {}
-    for program in sorted(shipped.programs):
+    if toolkit is not None:
+        import toolkit as shared
+        linked = {program: NATIVE_CARGO[program] for program in shipped.programs if program in NATIVE_CARGO}
+        linked.update(desktop or {})
+        paths.update(shared.build(shipped.arch, linked, toolkit, environment, run))
+    for program in sorted(shipped.programs - set(paths)):
         step = recipe(program, shipped.arch)
         if step is None:
             if program not in inputs:
@@ -537,6 +547,10 @@ def build(name, environment=None, inputs=None, run=subprocess.run):
             done.add(key)
         paths[program] = step.output
     return paths
+
+
+# The shared toolkit's file among build()'s programs with `toolkit` (desktop/tools/toolkit.py), its module in an image.
+TOOLKIT = 'oscar-toolkit'
 
 
 # Programs a build script makes from this tree alone, for any architecture: ship.py runs their recipes as they are.

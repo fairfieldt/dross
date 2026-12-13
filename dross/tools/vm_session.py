@@ -43,7 +43,7 @@ KINDS = {
     # The VAIO PCG-C1MSX's graph on QEMU's pc machine under KVM, with a USB network adapter for SSH (`ssh`), as the
     # VAIO's network is one.
     'vaio-vm': {'runner': 'i586/run-vm.py', 'catalog': 'vaio', 'end': 'ssh', 'ready_seconds': 300,
-                'files': ['disk.img', 'init.conf', 'manifest.json'], 'log': True, 'ssh': True},
+                'files': ['disk.img', 'init.conf', 'manifest.json'], 'log': True, 'ssh': True, 'optional': ['boot.img']},
 }
 # What a finished session keeps of RUN/image (its copy of the build and the runner's files): the records.
 KEEP_SUFFIXES = {'.log', '.json', '.conf'}
@@ -371,11 +371,16 @@ def start(name, target, built, seconds, out, config, dross, say):
     if build_host == host or is_local(build_host) and is_local(host):
         # The same machine: a copy beside the build (a clone where the filesystem has them).
         copy = 'cp -c' if sys.platform == 'darwin' and is_local(host) else 'cp --reflink=auto'
-        on_host(host, ' && '.join(f'{copy} {shlex.quote(build_dir+"/"+f)} {shlex.quote(place(f))}' for f in files),
-                check=True)
+        source = lambda f: shlex.quote(build_dir + '/' + f)
+        on_host(host, ' && '.join([*(f'{copy} {source(f)} {shlex.quote(place(f))}' for f in files),
+                                   *(f'{{ [ ! -e {source(f)} ] || {copy} {source(f)} {shlex.quote(place(f))}; }}'
+                                     for f in kind.get('optional', []))]), check=True)
     elif is_local(host):
         for f in files:
             subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', f'{build_host}:{build_dir}/{f}', place(f)], check=True)
+        for f in kind.get('optional', []):
+            subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', f'{build_host}:{build_dir}/{f}', place(f)],
+                           stderr=subprocess.DEVNULL)
     else:
         raise SystemExit(f'{name}: the build is on {build_host} and the VM runs on {host}; one of them must be this '
                          f'machine')

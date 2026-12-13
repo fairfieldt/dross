@@ -237,3 +237,39 @@ fn a_request_for_the_other_system_marks_one_start_each_time() {
         assert_eq!((status.boot, status.trial), (Some(2_000_000), false));
     }
 }
+
+/// boot-image serves the running image's pages from previous.bin once this start has installed one: a second install
+/// would remove it, so it is refused with what to do, and the slots stay as they were.
+#[test]
+fn a_second_install_in_one_start_is_refused_while_boot_image_serves() {
+    struct Serving(Boot, Option<u64>);
+    impl Start for Serving {
+        fn slot(&self) -> Option<&str> { self.0.slot() }
+        fn booted(&mut self) -> bool { self.0.booted() }
+        fn confirmed(&mut self) { self.0.confirmed() }
+        fn log(&mut self, line: &str) { self.0.log(line) }
+        fn serving(&mut self) -> Option<u64> { self.1 }
+    }
+    let fs = open(formatted(70000)).unwrap();
+    let mut folder = Folder::default();
+    let (first, second, third) = (image(300_000, 1), image(300_000, 2), image(300_000, 3));
+    folder.stage(&first, false);
+    run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).unwrap();
+    // The start that boots `first` from boot.bin, where boot-image reads it.
+    let running = crate::place(&fs, BOOT);
+    assert!(running.is_some());
+    folder.stage(&second, true);
+    apply(&fs, &mut Serving(Boot::new(Some("boot"), true), running), Ok(&mut folder)).unwrap();
+    assert_eq!(crate::place(&fs, PREVIOUS), running);
+    folder.stage(&third, true);
+    assert!(apply(&fs, &mut Serving(Boot::new(Some("boot"), true), running), Ok(&mut folder)).is_err());
+    assert!(folder.result().contains(update::SECOND_INSTALL), "{}", folder.result());
+    assert!(folder.result().contains("cargo xtask run vaio"));
+    assert_eq!(contents(&fs, BOOT), second);
+    assert_eq!(contents(&fs, PREVIOUS), first);
+    // Without boot-image, nothing depends on the old image's clusters.
+    folder.stage(&third, true);
+    apply(&fs, &mut Boot::new(Some("boot"), true), Ok(&mut folder)).unwrap();
+    assert_eq!(contents(&fs, BOOT), third);
+}
+

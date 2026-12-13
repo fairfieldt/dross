@@ -79,26 +79,25 @@ def main():
     run(['sh', 'aarch64/build.sh', 'virtio'])
     run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '-p', 'dross-serviced', '-p', 'powerd'])
     # The desktop itself; the apps come from the catalog, below.
-    run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
-         '--target', 'aarch64-unknown-none', '-p', 'oscar-launcher', '--features', 'native', '--bins'])
-    if display:
-        run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
-             '--target', 'aarch64-unknown-none', '-p', 'oscar-keyboard', '--features', 'native', '--bins'])
     unix = ROOT / 'unix/target/aarch64/esp/modules'
-    apps = app_catalog.build(args.platform, inputs={'oscar-browser-window': args.browser})
+    # The desktop's own programs and the catalog's native ones, linked against one shared toolkit
+    # (desktop/tools/toolkit.py), a module of its own; apps holds all of them, and oscar-toolkit.
+    own = [('oscar-desktop-native', 'oscar-session'), ('oscar-desktop-native', 'oscar-windowd'),
+           ('oscar-launcher', 'oscar-launcher'), *([('oscar-keyboard', 'oscar-keyboard')] if display else [])]
+    apps = app_catalog.build(args.platform, inputs={'oscar-browser-window': args.browser}, toolkit=out / 'toolkit',
+                             desktop={name: ['-p', crate, '--features', 'native', '--bin', name] for crate, name in own})
     apps_conf = out / 'apps.conf'
     apps_conf.write_bytes(app_catalog.apps_conf(args.platform))
     shipped = app_catalog.platform(args.platform)
     run(['sh', 'desktop/fonts/fetch.sh'])
     native = ROOT / 'target/aarch64-unknown-none/release'
-    desktop = ROOT / 'desktop/target/aarch64-unknown-none/release'
     # The browser's CA roots and fonts come from the resource service; the launcher checks them against these words.
     browser = browser_input.launcher_words()
     # The one desktop graph, with this platform's devices (desktop/oscar/platforms/aarch64.toml).
     inputs = {'browser'}
     conf = desktop_graph.init_conf('aarch64', source_sha=args.source_sha, inputs=inputs,
                                    features={'browser'}, launcher_extra=browser.strip(),
-                                   catalog=args.platform, packs=True)
+                                   catalog=args.platform, packs=True, toolkit=True)
     if display:
         conf = phone_configuration(conf, display)
         conf = conf.replace('require fsready 60000 7265616479\n',
@@ -107,9 +106,6 @@ def main():
                             'check /bin/busybox 0 chmod 700 /disk/.cargo /disk/.cache /disk/.tmp-tools\n')
     (out / 'init.conf').write_text(conf)
     modules = [(n, native / n) for n in ['init', 'unixd', 'virtiod', 'fsd', 'serviced', 'powerd']]
-    modules += [(n, desktop / n) for n in ['oscar-session', 'oscar-windowd', 'oscar-launcher']]
-    if display:
-        modules += [('oscar-keyboard', desktop / 'oscar-keyboard')]
     modules += sorted(apps.items())
     modules += [('unix-netd', unix / 'unix-netd')]
     programs = {}
