@@ -19,8 +19,10 @@
 //! With a bus-master engine (`Hw::bus_master`), `start` also sets each disk up for Ultra DMA as the engine's
 //! controller has it (`dma::Modes`) and proves it: the disk's first sectors read by DMA must match what programmed
 //! I/O reads of them, byte for byte (`Channel::proof_sectors`). Then the transfers `Channel::reach` names go by DMA,
-//! each through the engine's buffer and bounded by the same time as any other. A DMA command that fails in any way,
-//! a proof that differs, and any reset end DMA for the run: the engine is stopped, the channel reset where a command
+//! each through the engine's buffer and bounded by the same time as any other. Where writes go by DMA, each disk's
+//! first `Channel::write_proof_sectors` written are read back in programmed I/O before the request is answered, and
+//! must be what was asked; sectors that aren't are written again in programmed I/O. A DMA command that fails in any
+//! way, a proof that differs, and any reset end DMA for the run: the engine is stopped, the channel reset where a command
 //! didn't end, and from then on every disk is driven in programmed I/O, starting with the failed command's next
 //! attempt.
 //!
@@ -148,6 +150,8 @@ pub enum Error {
     Absent,
     /// The disk didn't come back from a reset earlier in this run.
     GivenUp,
+    /// Sectors written again in programmed I/O, after a write by DMA read back different, still read back different.
+    Unwritten,
 }
 
 struct Bits(u8, &'static [&'static str; 8]);
@@ -175,6 +179,7 @@ impl fmt::Display for Error {
             Error::Changed => write!(f, "the device's identity changed"),
             Error::Absent => write!(f, "no disk"),
             Error::GivenUp => write!(f, "the disk was given up earlier"),
+            Error::Unwritten => write!(f, "written again in programmed I/O and still read back different"),
         }
     }
 }
@@ -329,15 +334,46 @@ pub struct Channel<H: Hw> {
     /// The sectors from 0 a disk's proof reads both ways before anything else goes by DMA: at least 1, at most
     /// `PROOF_MOST`; set before `start`.
     pub proof_sectors: u64,
+    /// The sectors each disk's first writes by DMA (`Reach::All`) are read back in programmed I/O and checked against
+    /// what was asked, before each request is answered; 0 for none. Set before `start`.
+    pub write_proof_sectors: u64,
+    /// Each position's write proof as it goes.
+    write_proofs: [WriteProof; 2],
+}
+
+/// A disk's write proof (`Channel::write_proof_sectors`): what is left of it, and what it has taken so far.
+#[derive(Clone, Copy, Default)]
+struct WriteProof {
+    /// Sectors still to be read back; 0 once the proof is over, or where there is none.
+    left: u64,
+    sectors: u64,
+    dma_ns: u64,
+    pio_ns: u64,
 }
 
 impl<H: Hw> Channel<H> {
     pub fn new(hw: H) -> Self {
-        Self { hw, positions: [Position::Empty; 2], status_before: 0, counts: Counts::default(), reach: Reach::All, proof_sectors: 1 }
+        Self {
+            hw,
+            positions: [Position::Empty; 2],
+            status_before: 0,
+            counts: Counts::default(),
+            reach: Reach::All,
+            proof_sectors: 1,
+            write_proof_sectors: 0,
+            write_proofs: [WriteProof::default(); 2],
+        }
     }
 
     pub fn position(&self, device: usize) -> &Position {
         &self.positions[device]
+    }
+
+    /// A run asked to prove writes must first have passed the full read qualification on this disk.
+    /// Keep a failed disk in the channel so stop still flushes/parks it; do not publish its geometry.
+    pub fn qualified(&self, device: usize) -> bool {
+        let proof = &self.write_proofs[device];
+        self.write_proof_sectors == 0 || self.reach != Reach::All || proof.left != 0 || proof.sectors != 0
     }
 
     /// Resets the channel, finds what is at both positions and readies each disk.
@@ -473,7 +509,10 @@ impl<H: Hw> Channel<H> {
                 }
                 Work::Write(data) if by_dma => {
                     self.engine().buffer()[..data.len()].copy_from_slice(data);
-                    self.dma(device, &task, data.len(), false)
+                    let started = self.hw.now_ns();
+                    let written = self.dma(device, &task, data.len(), false);
+                    let took = self.hw.now_ns() - started;
+                    if written.is_ok() && self.write_proofs[device].left != 0 { self.check_write(device, lba, data, took) } else { written }
                 }
                 Work::Read(data) => self.data_in(device, &task, data, block * SECTOR, IO_NS),
                 Work::Write(data) => self.data_out(device, &task, data, block * SECTOR, IO_NS),
@@ -731,7 +770,75 @@ impl<H: Hw> Channel<H> {
         if self.reach == Reach::Proof {
             self.stop_dma();
             self.hw.log(format_args!("DMA ends for this run after its proof, as asked (%dma=once): programmed I/O from now on"));
+        } else if self.reach == Reach::All && self.write_proof_sectors != 0 {
+            self.write_proofs[device] = WriteProof { left: self.write_proof_sectors, ..WriteProof::default() };
+            self.hw.log(format_args!(
+                "{name}: writes by DMA next: the first {} each read back in programmed I/O before the request is answered",
+                Count(self.write_proof_sectors)
+            ));
         }
+    }
+
+    /// A write by DMA under the disk's write proof, which took `dma_ns`: its sectors read back in programmed I/O must
+    /// be `data`. Sectors that aren't end DMA for the run and are written again in programmed I/O, and read back again.
+    /// A read back that fails is the request's failure, which ends DMA too; the request's next attempt writes in
+    /// programmed I/O.
+    fn check_write(&mut self, device: usize, lba: u64, data: &[u8], dma_ns: u64) -> Result<(), Error> {
+        let drive = self.drive(device)?;
+        let name = NAMES[device];
+        let count = data.len() / SECTOR;
+        let mut back = vec![0u8; data.len()];
+        let (task, block) = task::transfer(&drive.identity, drive.multiple, false, lba, count);
+        let started = self.hw.now_ns();
+        self.counts.commands += 1;
+        let read = self.data_in(device, &task, &mut back, block * SECTOR, IO_NS);
+        let pio_ns = self.hw.now_ns() - started;
+        if let Err(error) = read {
+            self.hw.log(format_args!("{name}: the write proof's {} of {} at {lba}: {error}", task::name(task.command), Count(count as u64)));
+            return Err(error);
+        }
+        if let Some(at) = back.iter().zip(data).position(|(back, asked)| back != asked) {
+            let differ = back.iter().zip(data).filter(|(back, asked)| back != asked).count();
+            self.hw.log(format_args!(
+                "{name}: sector {} byte {}: {:#04x} read back in programmed I/O after a write by DMA of {:#04x}; {differ} of {} bytes differ",
+                lba + (at / SECTOR) as u64,
+                at % SECTOR,
+                back[at],
+                data[at],
+                data.len()
+            ));
+            self.stop_dma();
+            self.hw.log(format_args!(
+                "DMA ends for this run: a write by DMA read back different; {} at {lba} written again in programmed I/O, which drives the disks from now on",
+                Count(count as u64)
+            ));
+            let (task, block) = task::transfer(&drive.identity, drive.multiple, true, lba, count);
+            self.counts.commands += 1;
+            self.data_out(device, &task, data, block * SECTOR, IO_NS)?;
+            let (task, block) = task::transfer(&drive.identity, drive.multiple, false, lba, count);
+            self.counts.commands += 1;
+            self.data_in(device, &task, &mut back, block * SECTOR, IO_NS)?;
+            return if back == data { Ok(()) } else { Err(Error::Unwritten) };
+        }
+        let proof = &mut self.write_proofs[device];
+        proof.left = proof.left.saturating_sub(count as u64);
+        proof.sectors += count as u64;
+        proof.dma_ns += dma_ns;
+        proof.pio_ns += pio_ns;
+        if proof.left == 0 {
+            let WriteProof { sectors, dma_ns, pio_ns, .. } = *proof;
+            let mode = drive.udma.unwrap_or(0);
+            let rate = |ns: u64| sectors * SECTOR as u64 * 1_000_000 / (ns / 1000).max(1) / 1000;
+            self.hw.log(format_args!(
+                "{name}: Ultra DMA {mode} writes proven: {} written by DMA read back as asked in programmed I/O; writing {} us ({} kB/s), reading back {} us ({} kB/s); writes by DMA unchecked from now on",
+                Count(sectors),
+                dma_ns / 1000,
+                rate(dma_ns),
+                pio_ns / 1000,
+                rate(pio_ns)
+            ));
+        }
+        Ok(())
     }
 
     /// Has the disk at `device` use data blocks of `wanted` sectors (0: leaves that alone) and reads its identity,

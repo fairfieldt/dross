@@ -40,22 +40,31 @@ fn strays(channel: Handle) -> bool {
     stale
 }
 
-/// RESET with a nonce, dropping everything up to its answer. False if none came within 5 s.
-fn resync(channel: Handle) -> bool {
-    let nonce = sys::clock() ^ 0x6669_6c65_6469_736b;
-    if sys::channel_write(channel, &reset_request(nonce), &[]).is_err() {
-        return false;
-    }
-    let deadline = sys::after_ms(5_000);
+// atad qualifies its reads before serving. On the VAIO a 64 MiB proof outlasts five seconds
+// (results/vaio-c1msx-takeover-20261212/scratch-dma-1-screen). Finish RESET before issuing INFO:
+// a late nonce reply must not be interpreted as the geometry.
+const CONNECT_MS: u64 = 60_000;
+
+fn connection_reply(channel: Handle, reply: &mut [u8], handles: &mut [Handle], deadline: u64) -> Result<(usize, usize), i64> {
+    if sys::clock() >= deadline { return Err(-110); }
+    sys::channel_read(channel, reply, handles, deadline).map_err(|error| if error == dross_rt::Error::TimedOut { -110 } else { EIO })
+}
+
+fn resync(channel: Handle, deadline: u64) -> Result<(), i64> {
+    let started = sys::clock();
+    let nonce = started ^ 0x6669_6c65_6469_736b;
+    sys::channel_write(channel, &reset_request(nonce), &[]).map_err(|_| EIO)?;
     let mut reply = [0u8; 32];
     let mut handles = [Handle(0); 1];
-    while let Ok((n, nh)) = sys::channel_read(channel, &mut reply, &mut handles, deadline) {
+    loop {
+        let (n, nh) = connection_reply(channel, &mut reply, &mut handles, deadline)?;
         handles[..nh].iter().for_each(|&h| { let _ = sys::close(h); });
-        if is_reset_reply(&reply[..n], nonce) {
-            return true;
+        if nh == 0 && is_reset_reply(&reply[..n], nonce) {
+            let ms = (sys::clock() - started) / 1_000_000;
+            if ms >= 5_000 { println!("filedisk: disk ready: RESET acknowledged after {ms} ms"); }
+            return Ok(());
         }
     }
-    false
 }
 
 /// One answer: waits in slices of 5 s, saying so, as a provider that never answers would otherwise hang silently.
@@ -83,13 +92,13 @@ fn map_window(memory: Handle) -> Result<&'static mut [u8], i64> {
 
 /// INFO: the block size and count, and the window if the provider sent one. A disk driver may still be looking for
 /// its disk (-19): asked again for 10 s.
-fn info(channel: Handle) -> Result<(u32, u64, Option<Handle>), i64> {
+fn info(channel: Handle, deadline: u64) -> Result<(u32, u64, Option<Handle>), i64> {
     for _ in 0..50 {
         sys::channel_write(channel, &[INFO], &[]).map_err(|_| EIO)?;
         let mut reply = [0u8; 32];
         let mut handles = [Handle(0); 1];
         let (n, nh) = loop {
-            let (n, nh) = answer(channel, &mut reply, &mut handles)?;
+            let (n, nh) = connection_reply(channel, &mut reply, &mut handles, deadline)?;
             // Only an unasked ESTALE (a provider run that began after a crash) can come before INFO's answer.
             if n == 8 && nh == 0 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == ESTALE {
                 continue;
@@ -99,7 +108,7 @@ fn info(channel: Handle) -> Result<(u32, u64, Option<Handle>), i64> {
         let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
         if status == ENODEV {
             handles[..nh].iter().for_each(|&h| { let _ = sys::close(h); });
-            let _ = sys::notify_wait(sys::notify_create().map_err(|_| EIO)?, sys::after_ms(200));
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(200));
             continue;
         }
         if status < 0 || n < 20 || nh > 1 {
@@ -117,19 +126,16 @@ impl Lower {
     /// The disk on `channel`: RESET, INFO (with the provider's window) and GENERATION. The disk must have 512-byte
     /// blocks.
     pub fn open(channel: Handle) -> Result<Lower, Refusal> {
-        if !resync(channel) {
-            println!("filedisk: the disk's provider did not answer RESET within 5 s; asking for its window as before");
-        }
-        let (block_size, blocks, memory) = info(channel).map_err(Refusal::NoDisk)?;
+        let deadline = sys::after_ms(CONNECT_MS);
+        resync(channel, deadline).map_err(Refusal::NoDisk)?;
+        let (block_size, blocks, memory) = info(channel, deadline).map_err(Refusal::NoDisk)?;
         let memory = memory.ok_or(Refusal::NoDisk(EIO))?;
         if block_size as usize != SECTOR {
             let _ = sys::close(memory);
             return Err(Refusal::BlockSize(block_size));
         }
-        let window = map_window(memory).map_err(Refusal::NoDisk)?;
-        let mut lower = Lower { channel, window, memory, blocks, generation: None, stale: false };
-        lower.generation = lower.ask_generation();
-        Ok(lower)
+        let (window, generation) = Self::confirmed_window(channel, memory, deadline).map_err(Refusal::NoDisk)?;
+        Ok(Lower { channel, window, memory, blocks, generation, stale: false })
     }
     pub fn blocks(&self) -> u64 {
         self.blocks
@@ -141,34 +147,33 @@ impl Lower {
     pub fn stale(&self) -> bool {
         self.stale
     }
-    fn ask_generation(&mut self) -> Option<u64> {
-        sys::channel_write(self.channel, &[GENERATION], &[]).ok()?;
-        let mut reply = [0u8; 32];
-        let mut handles = [Handle(0); 1];
-        loop {
-            let (n, nh) = answer(self.channel, &mut reply, &mut handles).ok()?;
+    /// GENERATION confirms INFO's window. An explicit unsupported reply permits reads only; a
+    /// timeout is not such a reply: do not issue more requests past an unfinished handshake.
+    fn confirmed_window(channel: Handle, memory: Handle, deadline: u64) -> Result<(&'static mut [u8], Option<u64>), i64> {
+        let result = (|| {
+            sys::channel_write(channel, &[GENERATION], &[]).map_err(|_| EIO)?;
+            let mut reply = [0; 32];
+            let mut handles = [Handle(0); 1];
+            let (n, nh) = connection_reply(channel, &mut reply, &mut handles, deadline)?;
             handles[..nh].iter().for_each(|&h| { let _ = sys::close(h); });
             let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
-            match (n, nh) {
-                (16, 0) if status == 0 => return Some(u64::from_le_bytes(reply[8..16].try_into().unwrap())),
-                (8, 0) => {
-                    self.stale |= status == ESTALE;
-                    return None;
-                }
-                // A late answer to an INFO: dropped.
-                _ => {}
-            }
-        }
+            let generation = match (n, nh, status) {
+                (16, 0, 0) => Some(u64::from_le_bytes(reply[8..16].try_into().unwrap())),
+                (8, 0, -22 | -38 | -95) => None,
+                _ => return Err(if status < 0 { status } else { EIO }),
+            };
+            Ok((map_window(memory)?, generation))
+        })();
+        if result.is_err() { let _ = sys::close(memory); }
+        result
     }
-    /// A new run of the provider: RESET, INFO, and its window if it sent a new one (a run that took the last one's
-    /// over sends none, and the one held stays its window), then GENERATION. The disk must be the same size. Returns
+    /// A new run of the provider: RESET, INFO with the window, then GENERATION. The disk must be the same size. Returns
     /// the generations before and after: their low halves differ if the provider has a different disk.
     pub fn reconnect(&mut self) -> Result<(Option<u64>, Option<u64>), i64> {
         let before = self.generation.take();
-        if !resync(self.channel) {
-            println!("filedisk: the disk's provider did not answer RESET within 5 s");
-        }
-        let (block_size, blocks, memory) = info(self.channel)?;
+        let deadline = sys::after_ms(CONNECT_MS);
+        resync(self.channel, deadline)?;
+        let (block_size, blocks, memory) = info(self.channel, deadline)?;
         if block_size as usize != SECTOR || blocks != self.blocks {
             if let Some(memory) = memory {
                 let _ = sys::close(memory);
@@ -177,14 +182,14 @@ impl Lower {
                 self.blocks);
             return Err(ENODEV);
         }
-        if let Some(memory) = memory {
-            let window = map_window(memory)?;
-            let old = core::mem::replace(&mut self.window, window);
-            let _ = sys::vm_unmap(old.as_ptr() as u64, old.len() as u64);
-            let _ = sys::close(core::mem::replace(&mut self.memory, memory));
-        }
+        // A successful RESET requires INFO to send its window. Never adopt a generation for an old mapping.
+        let memory = memory.ok_or(EIO)?;
+        let (window, generation) = Self::confirmed_window(self.channel, memory, deadline)?;
+        let old = core::mem::replace(&mut self.window, window);
+        let _ = sys::vm_unmap(old.as_ptr() as u64, old.len() as u64);
+        let _ = sys::close(core::mem::replace(&mut self.memory, memory));
         self.stale = false;
-        self.generation = self.ask_generation();
+        self.generation = generation;
         Ok((before, self.generation))
     }
     /// One READ, WRITE or FLUSH, and its status.

@@ -28,6 +28,16 @@ fn with_plan(devices: [Option<Device>; 2], engine: Engine, reach: Reach, proof_s
     channel
 }
 
+/// A channel started as `with_engine` starts it, with a write proof of `sectors`.
+fn with_write_proof(devices: [Option<Device>; 2], engine: Engine, sectors: u64) -> Channel<Fake> {
+    let mut hw = fake(devices);
+    hw.engine = Some(engine);
+    let mut channel = Channel::new(hw);
+    channel.write_proof_sectors = sectors;
+    channel.start();
+    channel
+}
+
 /// The log's two lines of a proof that passed, for `mode` and `sectors`.
 fn proven(log: &[String], mode: u8, sectors: &str) {
     assert_eq!(log[0], format!("master: Ultra DMA {mode} next: {sectors} from sector 0 by DMA, checked against programmed I/O"));
@@ -263,6 +273,19 @@ fn a_proof_reads_its_sectors_both_ways_a_command_of_each_at_a_time() {
 }
 
 #[test]
+fn a_failed_read_qualification_never_exposes_a_disk_for_a_write_proof() {
+    use crate::service::{EIO, View};
+    use dross_rt::protocol::block::Device as _;
+    let mut engine = ali(5);
+    engine.garbles = 1;
+    let mut channel = with_write_proof([Some(disk(mk8026gax())), None], engine, 32768);
+    assert!(!channel.qualified(0));
+    let view = View { device: 0, writable: true };
+    assert_eq!(view.on(&mut channel).geometry(), Err(EIO));
+    assert_eq!(channel.stop([true, false]), Stopped { flushed: true, parked: true, quiet: true });
+}
+
+#[test]
 fn a_proof_that_reads_other_bytes_by_dma_ends_dma_without_a_reset() {
     for engine in [ali(5), as_left()] {
         let set = engine.modes != Modes::AsLeft;
@@ -340,5 +363,97 @@ fn a_run_asked_for_reads_by_dma_writes_in_programmed_io() {
         (0, READ_DMA),
         (0, READ_DMA)
     ]);
+    ended_well(&channel);
+}
+
+#[test]
+fn a_disks_first_writes_by_dma_are_read_back_in_programmed_io_until_its_write_proof_is_over() {
+    let mut channel = with_write_proof([Some(disk(mk8026gax())), None], ali(5), 300);
+    proven(&channel.hw.log, 5, "1 sector");
+    assert_eq!(channel.hw.log[2], "master: writes by DMA next: the first 300 sectors each read back in programmed I/O before the request is answered");
+    let before = channel.hw.commands.len();
+    let data = expected(9, 600);
+    assert_eq!(channel.write(0, 2000, &data), Ok(()));
+    let given: Vec<_> = channel.hw.commands[before..].iter().map(|&(_, command, lba, count)| (command, lba, count)).collect();
+    assert_eq!(given, [
+        (WRITE_DMA, 2000, 255),
+        (READ_MULTIPLE, 2000, 255),
+        (WRITE_DMA, 2255, 255),
+        (READ_MULTIPLE, 2255, 255),
+        (WRITE_DMA, 2510, 90),
+    ], "the request that ends the proof is checked whole, and the next isn't");
+    let passed = "master: Ultra DMA 5 writes proven: 510 sectors written by DMA read back as asked in programmed I/O; writing ";
+    assert!(channel.hw.log[3].starts_with(passed), "{}", channel.hw.log[3]);
+    assert!(channel.hw.log[3].ends_with("; writes by DMA unchecked from now on"), "{}", channel.hw.log[3]);
+    assert_eq!(channel.hw.log.len(), 4);
+    let mut read = vec![0u8; 600 * SECTOR];
+    assert_eq!(channel.read(0, 2000, &mut read), Ok(()));
+    assert_eq!(read, data);
+    assert_eq!(drive(&channel, 0).udma, Some(5));
+    assert_eq!((channel.counts.dma, channel.counts.resets), (1 + 3 + 3, 0));
+    ended_well(&channel);
+    // None where writes go in programmed I/O, or where none is asked for.
+    for (reach, sectors) in [(Reach::Reads, 300), (Reach::All, 0)] {
+        let mut hw = fake([Some(disk(mk8026gax())), None]);
+        hw.engine = Some(ali(5));
+        let mut channel = Channel::new(hw);
+        (channel.reach, channel.write_proof_sectors) = (reach, sectors);
+        channel.start();
+        assert_eq!(channel.hw.log.len(), 2, "{:?}", channel.hw.log);
+        let before = channel.hw.commands.len();
+        assert_eq!(channel.write(0, 2000, &expected(9, 4)), Ok(()));
+        assert_eq!(channel.hw.given(before), [(0, if reach == Reach::All { WRITE_DMA } else { WRITE_MULTIPLE })]);
+        ended_well(&channel);
+    }
+}
+
+#[test]
+fn a_write_by_dma_read_back_different_is_written_again_in_programmed_io_and_ends_dma_without_a_reset() {
+    let mut engine = ali(5);
+    engine.garbles_writes = 1;
+    let mut channel = with_write_proof([Some(disk(mk8026gax())), None], engine, 2048);
+    let before = channel.hw.commands.len();
+    let data = expected(9, 300);
+    assert_eq!(channel.write(0, 2000, &data), Ok(()));
+    let given: Vec<_> = channel.hw.commands[before..].iter().map(|&(_, command, lba, count)| (command, lba, count)).collect();
+    assert_eq!(given, [
+        (WRITE_DMA, 2000, 255),
+        (READ_MULTIPLE, 2000, 255),
+        (WRITE_MULTIPLE, 2000, 255),
+        (READ_MULTIPLE, 2000, 255),
+        (WRITE_MULTIPLE, 2255, 45),
+    ]);
+    let asked = data[7];
+    assert_eq!(channel.hw.log[3], format!(
+        "master: sector 2000 byte 7: {:#04x} read back in programmed I/O after a write by DMA of {asked:#04x}; 1 of 130560 bytes differ",
+        asked ^ 0x10
+    ));
+    assert_eq!(channel.hw.log[4], "DMA ends for this run: a write by DMA read back different; 255 sectors at 2000 written again in programmed I/O, which drives the disks from now on");
+    assert_eq!(channel.hw.log.len(), 5);
+    assert_eq!((drive(&channel, 0).udma, channel.counts.resets), (None, 0));
+    assert_eq!(timings(&channel), [(0, Some(5)), (0, None)], "the controller back to programmed I/O");
+    let mut read = vec![0u8; 300 * SECTOR];
+    assert_eq!(channel.read(0, 2000, &mut read), Ok(()));
+    assert_eq!(read, data);
+    ended_well(&channel);
+}
+
+#[test]
+fn a_write_proofs_read_back_that_never_ends_resets_the_channel_and_the_write_goes_again_in_programmed_io() {
+    let mut channel = with_write_proof([Some(disk(mk8026gax())), None], ali(5), 2048);
+    channel.hw.devices[0].as_mut().unwrap().hangs.push((READ_MULTIPLE, 1));
+    let before = channel.hw.commands.len();
+    let data = expected(9, 4);
+    assert_eq!(channel.write(0, 2000, &data), Ok(()));
+    assert_eq!(channel.hw.log[3], "master: the write proof's READ MULTIPLE of 4 sectors at 2000: not ended in time, status 0xd0 (BSY DRDY DSC)");
+    assert!(channel.hw.log[4].starts_with("master: WRITE DMA of 4 sectors at 2000: not ended in time"), "{}", channel.hw.log[4]);
+    assert!(channel.hw.log[5].starts_with("DMA ends for this run (bus master status "), "{}", channel.hw.log[5]);
+    assert_eq!((drive(&channel, 0).udma, channel.counts.resets), (None, 1));
+    let given = channel.hw.given(before);
+    assert_eq!(given[..2], [(0, WRITE_DMA), (0, READ_MULTIPLE)]);
+    assert_eq!(given.last(), Some(&(0, WRITE_MULTIPLE)), "{given:?}");
+    let mut read = vec![0u8; 4 * SECTOR];
+    assert_eq!(channel.read(0, 2000, &mut read), Ok(()));
+    assert_eq!(read, data);
     ended_well(&channel);
 }

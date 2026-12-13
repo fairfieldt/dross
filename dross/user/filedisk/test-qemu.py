@@ -38,6 +38,10 @@ as it will the VAIO's disk; after the run the image file is the disk as the gues
             marker set and cleared through boot.img shows through the view at once. All of it again after
             filedisk's restart (three windows handed over around the copy) and atad's (every file found again).
             Bytes may change only inside data.img's and boot.img's clusters.
+  dma       vaio/ide-dma-3.conf's line on QEMU's PIIX3: atad reads and writes by DMA (`%dma=udma`), its first 2048
+            sectors read both ways and the first 2048 written by DMA read back in programmed I/O; file-speed writes
+            and reads back two files through filedisk and fsd and removes them. Bytes may change only inside
+            data.img's clusters; data.img must pass e2fsck, without the files.
 
 Logs and disks land in target/filedisk/qemu/, named for the case, KVM or TCG and the time.
 """
@@ -72,7 +76,8 @@ BOOT_BLOCKS, BOOT_IMAGE, PREVIOUS_IMAGE = 1024, 300 << 10, 200 << 10
 FILLER = 64 << 10
 # Programs by package, and the features their programs need.
 PACKAGES = {'atad': 'atad', 'filedisk': 'filedisk', 'fsd': 'fsd', 'filetest': 'filetest', 'initctl-fixture': 'service-check',
-            'memory-check': 'service-check', 'boot-update': 'boot-slots', 'mb86393d': 'mb86393'}
+            'memory-check': 'service-check', 'boot-update': 'boot-slots', 'mb86393d': 'mb86393', 'pcid': 'pcid',
+            'file-speed': 'filetest'}
 # The `views` case's copied file: a driver's firmware where XP keeps drivers, as big as the VAIO camera's microcode.
 COPY_PATH, COPY_BYTES = '/WINDOWS/system32/drivers/FIRMWARE.DAT', 171392
 FEATURES = ['filedisk/native', 'boot-slots/native']
@@ -183,6 +188,24 @@ VIEWS_WANTED = [
     COPIED, SLOTS, SLOTS,
     'init: service atad: start 2', COPIED, SLOTS, SLOTS,
     'init: initctl: Stop fsd: done', 'init: all checks passed']
+# The dma case: vaio/ide-dma-3.conf's lines but for the disk's layout (data.img on C:) and the file sizes, which a
+# DATA_MIB file system holds.
+DMA_ATAD = '%end-stop=1 %dma=udma %dma-proof=2048 %dma-write-proof=2048 @resource/dma-physical=resource/dma-physical\n'
+DMA_CONF = COMMON.replace('%end-stop=1\n', DMA_ATAD) + f'''channel speed
+channel c0
+initctl c0
+service filedisk @disk=block @file=disk %file=/dross/data.img %writable=1
+broker @fsadmin=admin/files
+{FSD} %writable=1 @speed=files %stop-ms=20000
+wait fsready 30000
+native-check file-speed 0 @+speed=files %name=file-speed-1.bin %mib=2 @boot-log=system
+native-check file-speed 0 @+speed=files %name=file-speed-2.bin %mib=3 @boot-log=system
+{CONTROL.format(0, 'fsd')} %op=stop
+reboot
+'''
+FILE_SPEED = [r'file-speed: ok: [0-9]+ MiB written and synced in [0-9]+ ms: [0-9]+ kB/s, processors [0-9]+% busy',
+              r'file-speed: ok: [0-9]+ MiB read back the same in [0-9]+ ms: [0-9]+ kB/s, processors [0-9]+% busy',
+              r'file-speed: file-speed-[12]\.bin removed and the file system synced', 'file-speed: passed']
 CASES = {
     # init calls a restart done once the new run starts, so what a run does after its start may come after init's
     # next step: only what must come before the next step is placed in order, and the rest is counted (COUNTS).
@@ -227,6 +250,15 @@ reboot
 ''', [r'filedisk: not serving /dross/data\.img: partition 1: Windows is hibernated \(hiberfil\.sys holds a saved session\)\. '
       r'Start Windows \(it resumes\), then shut it down from the Start menu', 'init: all checks passed']),
     'views': (VIEWS_CONF, VIEWS_WANTED),
+    'dma': (DMA_CONF, [
+        r'atad: DMA on 00:01\.1 ', r'atad: master: Ultra DMA [0-9] proven: 2048 sectors by DMA match programmed I/O byte for byte',
+        'atad: master: writes by DMA next: the first 2048 sectors each read back in programmed I/O before the request is answered',
+        SERVING.format(1, DATA, 'writable', SIZE, 'a new window'), 'fsd: check: clean', 'fsd: ext4 ready',
+        r'atad: master: Ultra DMA [0-9] writes proven: [0-9]+ sectors written by DMA read back as asked in programmed I/O; '
+        r'writing [0-9]+ us \([0-9]+ kB/s\), reading back [0-9]+ us \([0-9]+ kB/s\); writes by DMA unchecked from now on',
+        *FILE_SPEED, *FILE_SPEED, 'fsd: stopping: unmounted clean',
+        r'atad: run 1 stopped as asked: flushed=1 parked=1 quiet=1; [0-9]+ commands, [0-9]+ interrupts, [0-9]+ waits no '
+        r'interrupt ended, 0 sent again, 0 resets, [0-9]+ by DMA; bus mastering off, DMA memory given back']),
 }
 # Lines each case's log must have at least so many of, wherever they fall.
 COUNTS = {'serve': {'fsd: check: clean': 6, 'fsd: ext4 ready': 6, 'fsd: stopping: unmounted clean': 6,
@@ -237,7 +269,8 @@ COUNTS = {'serve': {'fsd: check: clean': 6, 'fsd: ext4 ready': 6, 'fsd: stopping
           'views': {'filedisk: copied /WINDOWS/system32/drivers/FIRMWARE.DAT (171392 bytes, status 0)': 3,
                     'boot-update: ok Status': 10, 'boot-update: failed: ': 1}}
 # A program that ended with an error, other than a kill the test asked for, is a failure too.
-FAILURES = re.compile(r'panic|FAIL|MISMATCH|STALE|PROBLEMS|not serving|stray answer|exited with (?!(0|Ok\(0\)|-9)\s*$)')
+FAILURES = re.compile(r'panic|FAIL|MISMATCH|STALE|PROBLEMS|not serving|stray answer|exited with (?!(0|Ok\(0\)|-9)\s*$)'
+                      r'|file-speed: failed|DMA ends for this run')
 EXPECTED_FAILURES = {'refuse': re.compile('not serving'),
                      'two': re.compile(r"not serving \\DROSS\\DATA\.IMG: partition 1: the file's clusters are also /dross/data\.img's"),
                      # The one write through the view, refused as it must be.
@@ -410,6 +443,8 @@ def remote_disk(host, directory):
 
 def bundle(case, conf, modules):
     programs = {words[1] for words in (line.split() for line in conf.splitlines()) if words and words[0] in ('service', 'native-check')}
+    # init gives every line its `pci` connection from pcid, which a line with `%dma` needs.
+    programs |= {'pcid'} if '%dma=' in conf else set()
     items = [f'{name}={modules / name}' for name in sorted(programs)]
     script = OUT / f'{case}.conf'
     script.write_text(conf)
@@ -488,6 +523,17 @@ def check_disk(case, disk, info, after_path):
             problems.append(f'boot.img after the run: {status.strip()[:300]}')
         if fsck.returncode != 0:
             problems.append(f'e2fsck: {fsck.stdout.strip()[-400:]}')
+    if case == 'dma':
+        extracted = OUT / f'{after_path.stem}.data.img'
+        extracted.write_bytes(b''.join(after[start:start + length] for start, length in inside))
+        fsck = subprocess.run([SBIN / 'e2fsck', '-fn', extracted], capture_output=True, text=True)
+        listing = subprocess.run([SBIN / 'debugfs', '-R', 'ls /', extracted], capture_output=True, text=True).stdout
+        left = [name for name in ('file-speed-1.bin', 'file-speed-2.bin') if name in listing]
+        report += f'; e2fsck -fn: exit {fsck.returncode}; file-speed\'s files left: {left or "none"}'
+        if fsck.returncode != 0:
+            problems.append(f'e2fsck: {fsck.stdout.strip()[-400:]} {fsck.stderr.strip()[-200:]}')
+        if left:
+            problems.append(f'data.img still holds {left}')
     if case == 'serve':
         extracted = OUT / f'{after_path.stem}.data.img'
         extracted.write_bytes(b''.join(after[start:start + length] for start, length in inside))
