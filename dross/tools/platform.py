@@ -692,6 +692,9 @@ VAIO_DISK_STORE, VAIO_DISK_IMAGES = 'oscar/store', 'oscar/images'
 VAIO_DISK_OLD = 'oscar/bin/3'
 # Room an install leaves on the data disk beyond what it writes, for the file system's own writes and the user's.
 VAIO_DISK_SPARE = 16 << 20
+# On the C1MSX an update can still be copying the staged image after ten minutes on PIO
+# (results/vaio-c1msx-takeover-20261212/restore-progress.log). A timeout is not a refusal.
+VAIO_INSTALL_WAIT = 1800
 # How long install reads the slots' report for the trial boot-update says it installed.
 VAIO_REPORT_WAIT = 120
 # boot-update's wait for booted OK (BOOTED_WAIT_SECONDS), and a minute for the report after it.
@@ -906,19 +909,28 @@ def parse_slots(text):
 
 
 def vaio_state(name):
-    """{'uptime': seconds, 'slots': parse_slots or None, 'result': boot-update's last line} from the running Dross, or
+    """{'uptime': seconds, 'slots': parse_slots or None, 'result': boot-update's last line,
+    'updating': staged boot image or pending request} from the running Dross, or
     None if it doesn't answer."""
     staging = vaio_staging()
-    answer = dross_command(name, f'cut -d" " -f1 /proc/uptime; echo --; cat {staging}/.dross-boot/slots 2>/dev/null; '
+    update = f'{staging}/.dross-boot/update'
+    # Check before the slots: pending vanishes *before* the copy. The staged file stays until
+    # the result has been published. Do not start a new upload over either file.
+    answer = dross_command(name, f'cut -d" " -f1 /proc/uptime; echo --; '
+                                 f'if test -e {update}/pending || test -e {update}/boot.bin; then echo busy; fi; '
+                                 f'echo --; cat {staging}/.dross-boot/slots 2>/dev/null; '
                                  f'echo --; cat {staging}/.dross-boot/update/result 2>/dev/null; true')
     if answer is None or answer[0] != 0:
         return None
-    uptime, slots, result = (answer[1].split('--\n') + ['', ''])[:3]
+    parts = answer[1].split('--\n', 3)
+    if len(parts) != 4:
+        return None
+    uptime, updating, slots, result = parts
     try:
         report = parse_slots(slots) if slots.strip() else None
     except ValueError:
         report = None
-    return {'uptime': float(uptime.strip() or 0), 'slots': report, 'result': result.strip()}
+    return {'uptime': float(uptime.strip() or 0), 'slots': report, 'result': result.strip(), 'updating': bool(updating.strip())}
 
 
 def next_image(slots):
@@ -1018,6 +1030,9 @@ def install_vaio_dross(name, built, dry=False):
     state = vaio_state(name)
     if state is None:
         raise SystemExit(vaio_unreachable(name, out))
+    if state.get('updating'):
+        raise SystemExit(f'{name}: boot-update still has a staged image. Wait for the result and slots report; '
+                         'do not restart or replace it. Nothing was sent.')
     slots = state['slots']
     if slots is None:
         raise SystemExit(f'{name}: Dross answers but has no slots report ({vaio_staging()}/.dross-boot/slots): it is not '
@@ -1048,17 +1063,20 @@ def install_vaio_dross(name, built, dry=False):
     started = time.monotonic()
     try:
         result = ship_boot.ship_boot(f'root@{VAIO_ADDRESS}', 'vaio', out/'boot.bin', trial=True, restart=True,
-                                     restart_after=False, key=vaio_keys(name), stream=True, result_wait=600,
+                                     restart_after=False, key=vaio_keys(name), stream=True, result_wait=VAIO_INSTALL_WAIT,
                                      log=lambda line: say(f'{name}: {line}'))
     except ship_boot.NotInstalled as error:
         # boot-update refused it, saying why (a second install in one start, which would take the image being paged
         # from out of the slots): that, and nothing else; no restart and no second try.
+        if not error.result:
+            raise SystemExit(f'{name}: no boot-update result within {VAIO_INSTALL_WAIT} s. Installation status unknown; '
+                             'do not restart or retry until the result and slots are checked.')
         if 'not installed:' in error.result:
             raise SystemExit(f'{name}: {error.result.partition("not installed:")[2].strip()}')
         raise SystemExit(f'{name}: install failed: {error} (boot-update: {error.result or "no result"}). The VAIO '
                          'still boots what it did.')
     except Exception as error:
-        raise SystemExit(f'{name}: install failed: {error}. The VAIO still boots what it did.')
+        raise SystemExit(f'{name}: install failed: {error}. Check the update result and slots before restarting or retrying.')
     (out/'boot-update-result').write_text(result+'\n')
     state = vaio_trial_reported(name, sha) if result.startswith(f'installed {sha} trial') else vaio_state(name)
     slots = state and state['slots']
@@ -1162,6 +1180,8 @@ def run_vaio_dross(name, built, seconds):
     before = vaio_state(name)
     if before is None:
         raise SystemExit(vaio_unreachable(name, installed.get('out')))
+    if before.get('updating'):
+        raise SystemExit(f'{name}: boot-update still has a staged image. Refusing to restart.')
     slots = before['slots']
     want = installed['boot_sha256']
     if slots is None or next_image(slots) != want:
@@ -1233,6 +1253,8 @@ def stop_vaio_dross(name, session):
                                  'finished_utc': stamp()})
         (STATE/name/'session.json').unlink(missing_ok=True)
         raise SystemExit(vaio_unreachable(name)+' The session is recorded as ended.')
+    if before.get('updating'):
+        raise SystemExit(f'{name}: boot-update still has a staged image. Refusing to restart.')
     say(f'{name}: reboot sent over SSH; waiting for Dross from the installed build')
     try:
         state, away = vaio_restart(name, out, before)
@@ -1263,6 +1285,9 @@ def vaio_to_xp(name):
     state = vaio_state(name)
     if state is None:
         raise SystemExit(vaio_unreachable(name))
+    if state.get('updating'):
+        raise SystemExit(f'{name}: boot-update still has a staged image. Wait for the result and slots report; '
+                         'do not restart or replace it. Nothing was sent.')
     slots = state['slots']
     if slots is None:
         raise SystemExit(f'{name}: Dross answers but is not running from D:\'s boot slots (a kit?); choose XP in GRUB\'s '

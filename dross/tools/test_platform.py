@@ -753,6 +753,33 @@ class VaioDross(unittest.TestCase):
         self.prune.assert_not_called()
         self.assertFalse((self.state/'vaio/installed.json').exists())
 
+    def test_late_copy_blocks_a_replacement_and_restart_even_after_pending_is_taken(self):
+        with mock.patch.object(platform, 'dross_command', return_value=(0, f'100\n--\nbusy\n--\n{slots()}--\n')) as read:
+            before = platform.vaio_state('vaio')
+        self.assertIn('/update/boot.bin', read.call_args.args[1])
+        self.assertTrue(before['updating'])
+        with self.assertRaisesRegex(SystemExit, 'still has a staged image'):
+            self.install([before])
+        self.programs.assert_not_called()
+        self.ship.assert_not_called()
+        self.installed()
+        with mock.patch.object(platform, 'vaio_state', return_value=before), \
+                mock.patch.object(platform, 'vaio_restart') as restart:
+            with self.assertRaisesRegex(SystemExit, 'Refusing'):
+                platform.stop_vaio_dross('vaio', {'out': str(self.state)})
+            with self.assertRaisesRegex(SystemExit, 'still has a staged image'):
+                platform.vaio_to_xp('vaio')
+            restart.assert_not_called()
+        self.assertFalse((self.state/'result.json').exists())
+
+    def test_missing_result_does_not_claim_rollback_or_retry(self):
+        with self.assertRaisesRegex(SystemExit, 'Installation status unknown'):
+            self.install([state(100, slots())], ship=self.ship_boot.NotInstalled(''))
+        self.assertEqual(self.ship.call_count, 1)
+        self.assertGreater(self.ship.call_args.kwargs['result_wait'], 600)
+        self.prune.assert_not_called()
+        self.assertFalse((self.state/'vaio/installed.json').exists())
+
     def test_second_install_with_a_pending_trial_sends_nothing(self):
         with self.assertRaisesRegex(SystemExit, 'another trial or rollback is pending'):
             self.install([state(100, slots('boot', 'c'*64, OLD, f'{"c"*64}-2'))])
