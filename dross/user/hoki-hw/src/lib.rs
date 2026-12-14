@@ -12,9 +12,13 @@
 extern crate std;
 
 pub mod adsp_audio;
+pub mod bt_watch;
 pub mod buttons;
+pub mod chatgpt_voice;
 pub mod ci13xxx;
 pub mod dsi_brightness;
+pub mod gnss_client;
+pub mod mss_q6v5;
 pub mod pm660;
 pub mod pn544_nfc;
 pub mod protocol;
@@ -25,3 +29,6 @@ pub mod sdhci_emmc;
 pub mod smd;
 pub mod spmi_v2;
 pub mod tfa9897;
+pub mod uartdm;
+pub mod wcn36xx;
+pub mod ws_client;

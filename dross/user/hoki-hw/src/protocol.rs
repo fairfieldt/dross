@@ -4,12 +4,17 @@
 pub const PMIC_MAGIC: u32 = 0x4850_4D31; // "HPM1"
 pub const INPUT_MAGIC: u32 = 0x4849_4E31; // "HIN1"
 pub const AUDIO_MAGIC: u32 = 0x4841_5531; // "HAU1"
+pub const WIFI_MAGIC: u32 = 0x4857_4631; // "HWF1"
+pub const PCM_MAGIC: u32 = 0x4850_4331; // "HPC1"
 
 pub const PMIC_REQ_BYTES: usize = 12;
 pub const PMIC_REPLY_BYTES: usize = 40;
 pub const INPUT_EVENT_BYTES: usize = 20;
 pub const AUDIO_REQ_BYTES: usize = 12;
 pub const AUDIO_REPLY_BYTES: usize = 56;
+pub const WIFI_REQ_BYTES: usize = 104;
+pub const WIFI_REPLY_BYTES: usize = 96;
+pub const PCM_HEADER_BYTES: usize = 8;
 
 /// Named haptic feedback patterns played on the PM660 ERM motor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -442,6 +447,236 @@ impl AudioTelemetry {
         })
     }
 }
+
+/// High-level Wi-Fi station status reported to `oscar-watch` (`"HWF1"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WifiLinkStage {
+    #[default]
+    Off = 0,
+    Starting = 1,
+    Ready = 2,
+    Scanning = 3,
+    Connecting = 4,
+    Associated = 5,
+    Online = 6,
+    Error = 7,
+}
+
+impl WifiLinkStage {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Starting,
+            2 => Self::Ready,
+            3 => Self::Scanning,
+            4 => Self::Connecting,
+            5 => Self::Associated,
+            6 => Self::Online,
+            7 => Self::Error,
+            _ => Self::Off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WifiRequest {
+    GetStatus,
+    StartScan,
+    Connect {
+        ssid: [u8; 32],
+        ssid_len: u8,
+        pass: [u8; 64],
+        pass_len: u8,
+    },
+    Disconnect,
+    TestHttp,
+}
+
+impl WifiRequest {
+    pub fn connect_str(ssid_s: &str, pass_s: &str) -> Self {
+        let mut ssid = [0u8; 32];
+        let ssid_len = ssid_s.len().min(32);
+        ssid[..ssid_len].copy_from_slice(&ssid_s.as_bytes()[..ssid_len]);
+        let mut pass = [0u8; 64];
+        let pass_len = pass_s.len().min(64);
+        pass[..pass_len].copy_from_slice(&pass_s.as_bytes()[..pass_len]);
+        Self::Connect {
+            ssid,
+            ssid_len: ssid_len as u8,
+            pass,
+            pass_len: pass_len as u8,
+        }
+    }
+
+    pub fn encode(self) -> [u8; WIFI_REQ_BYTES] {
+        let mut out = [0u8; WIFI_REQ_BYTES];
+        out[0..4].copy_from_slice(&WIFI_MAGIC.to_le_bytes());
+        match self {
+            Self::GetStatus => out[4] = 1,
+            Self::StartScan => out[4] = 2,
+            Self::Connect { ssid, ssid_len, pass, pass_len } => {
+                out[4] = 3;
+                out[5] = ssid_len.min(32);
+                out[6] = pass_len.min(64);
+                out[8..40].copy_from_slice(&ssid);
+                out[40..104].copy_from_slice(&pass);
+            }
+            Self::Disconnect => out[4] = 4,
+            Self::TestHttp => out[4] = 5,
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < WIFI_REQ_BYTES {
+            return None;
+        }
+        if u32::from_le_bytes(bytes[0..4].try_into().ok()?) != WIFI_MAGIC {
+            return None;
+        }
+        match bytes[4] {
+            1 => Some(Self::GetStatus),
+            2 => Some(Self::StartScan),
+            3 => {
+                let mut ssid = [0u8; 32];
+                let mut pass = [0u8; 64];
+                ssid.copy_from_slice(&bytes[8..40]);
+                pass.copy_from_slice(&bytes[40..104]);
+                Some(Self::Connect {
+                    ssid,
+                    ssid_len: bytes[5].min(32),
+                    pass,
+                    pass_len: bytes[6].min(64),
+                })
+            }
+            4 => Some(Self::Disconnect),
+            5 => Some(Self::TestHttp),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WifiTelemetry {
+    pub stage: WifiLinkStage,
+    pub channel: u8,
+    pub rssi_dbm: i8,
+    pub ap_count: u8,
+    pub bssid: [u8; 6],
+    pub ipv4: [u8; 4],
+    pub http_status: u16,
+    pub https_status: u16,
+    pub tx_frames: u32,
+    pub rx_frames: u32,
+    pub ssid_len: u8,
+    pub ssid: [u8; 32],
+    pub note_len: u8,
+    pub note: [u8; 32],
+}
+
+impl Default for WifiTelemetry {
+    fn default() -> Self {
+        Self {
+            stage: WifiLinkStage::Off,
+            channel: 0,
+            rssi_dbm: -100,
+            ap_count: 0,
+            bssid: [0; 6],
+            ipv4: [0; 4],
+            http_status: 0,
+            https_status: 0,
+            tx_frames: 0,
+            rx_frames: 0,
+            ssid_len: 0,
+            ssid: [0; 32],
+            note_len: 0,
+            note: [0; 32],
+        }
+    }
+}
+
+impl WifiTelemetry {
+    pub fn set_ssid(&mut self, s: &str) {
+        self.ssid = [0; 32];
+        let n = s.len().min(32);
+        self.ssid[..n].copy_from_slice(&s.as_bytes()[..n]);
+        self.ssid_len = n as u8;
+    }
+
+    pub fn ssid_str(&self) -> &str {
+        core::str::from_utf8(&self.ssid[..self.ssid_len.min(32) as usize]).unwrap_or("")
+    }
+
+    pub fn set_note(&mut self, s: &str) {
+        self.note = [0; 32];
+        let n = s.len().min(32);
+        self.note[..n].copy_from_slice(&s.as_bytes()[..n]);
+        self.note_len = n as u8;
+    }
+
+    pub fn note_str(&self) -> &str {
+        core::str::from_utf8(&self.note[..self.note_len.min(32) as usize]).unwrap_or("")
+    }
+
+    pub fn encode(self) -> [u8; WIFI_REPLY_BYTES] {
+        let mut out = [0u8; WIFI_REPLY_BYTES];
+        out[0..4].copy_from_slice(&WIFI_MAGIC.to_le_bytes());
+        out[4] = self.stage as u8;
+        out[5] = self.channel;
+        out[6] = self.rssi_dbm as u8;
+        out[7] = self.ap_count;
+        out[8..14].copy_from_slice(&self.bssid);
+        out[14..18].copy_from_slice(&self.ipv4);
+        out[18..20].copy_from_slice(&self.http_status.to_le_bytes());
+        out[20..22].copy_from_slice(&self.https_status.to_le_bytes());
+        out[22] = self.ssid_len.min(32);
+        out[23] = self.note_len.min(32);
+        out[24..28].copy_from_slice(&self.tx_frames.to_le_bytes());
+        out[28..32].copy_from_slice(&self.rx_frames.to_le_bytes());
+        out[32..64].copy_from_slice(&self.ssid);
+        out[64..96].copy_from_slice(&self.note);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < WIFI_REPLY_BYTES {
+            return None;
+        }
+        if u32::from_le_bytes(bytes[0..4].try_into().ok()?) != WIFI_MAGIC {
+            return None;
+        }
+        let mut bssid = [0u8; 6];
+        let mut ipv4 = [0u8; 4];
+        let mut ssid = [0u8; 32];
+        let mut note = [0u8; 32];
+        bssid.copy_from_slice(&bytes[8..14]);
+        ipv4.copy_from_slice(&bytes[14..18]);
+        ssid.copy_from_slice(&bytes[32..64]);
+        note.copy_from_slice(&bytes[64..96]);
+        Some(Self {
+            stage: WifiLinkStage::from_u8(bytes[4]),
+            channel: bytes[5],
+            rssi_dbm: bytes[6] as i8,
+            ap_count: bytes[7],
+            bssid,
+            ipv4,
+            http_status: u16::from_le_bytes(bytes[18..20].try_into().ok()?),
+            https_status: u16::from_le_bytes(bytes[20..22].try_into().ok()?),
+            tx_frames: u32::from_le_bytes(bytes[24..28].try_into().ok()?),
+            rx_frames: u32::from_le_bytes(bytes[28..32].try_into().ok()?),
+            ssid_len: bytes[22].min(32),
+            ssid,
+            note_len: bytes[23].min(32),
+            note,
+        })
+    }
+}
+
+/// Opcode byte for `hoki-audiod` <-> `hoki-chatd` 16 kHz s16le PCM streaming (`"HPC1"`).
+pub const PCM_OP_MIC_FRAME: u8 = 1;
+pub const PCM_OP_SPK_FRAME: u8 = 2;
+pub const PCM_OP_SET_ROUTE: u8 = 3;
+pub const PCM_OP_SET_STREAMING: u8 = 4;
 
 #[cfg(test)]
 mod tests {

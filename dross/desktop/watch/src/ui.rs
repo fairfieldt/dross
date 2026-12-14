@@ -1,18 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Oscar Watch UI state machine and 416x416 round-AMOLED renderer:
 //! - Watch Face (analog chronograph + digital RTC + battery arc + hardware status + launcher pill)
-//! - Latest Apple Watch-style vertical honeycomb app launcher (watchOS 10+ 3-4-3 hexagonal grid with
-//!   circular-bezel perspective scaling, smooth vertical scroll, and both touch + 3-button navigation)
-//! - 7 Hardware Demo Apps: Stopwatch, Haptics (PM660 ERM), Battery (PM660 FG Gen3), Touch (Raydium),
-//!   Buttons & Hardware (Fossil Gen 6 case visualizer), Display/Flashlight (AMOLED), and System/Power.
+//! - Apple Watch-style vertical honeycomb app launcher (watchOS 10+ 13-icon 3-4-3-2-1 hexagonal grid
+//!   with circular-bezel perspective scaling, smooth vertical scroll, and touch + 3-button navigation)
+//! - 12 Watch & Hardware Apps: Stopwatch, Haptics (PM660 ERM), Battery (PM660 FG Gen3), Wi-Fi,
+//!   Bluetooth 5.0 (WCN3990 Headset + Keyboard + SSP), GPS (QMI LOC), Voice AI (ChatGPT Realtime),
+//!   Touch (Raydium), Hardware (Fossil Gen 6 case visualizer), Display/Flashlight (AMOLED), Audio, System.
 
-use alloc::{format, vec::Vec};
-use hoki_hw::protocol::{AudioTelemetry, ButtonId, HapticPattern, InputEvent, PmicTelemetry};
+use alloc::{format, string::String, vec::Vec};
+use hoki_hw::{
+    bt_watch::{BtDeviceClass, BtDeviceInfo, BtState, BtTelemetry, BtTransport},
+    chatgpt_voice::{AudioRoute, ChatState, ChatStatus},
+    gnss_client::{
+        GPS_STATE_BOOTING, GPS_STATE_FAILED, GPS_STATE_FIX, GPS_STATE_OFF, GPS_STATE_SEARCHING,
+        GPS_STATE_STARTING, GpsSnapshot,
+    },
+    protocol::{
+        AudioTelemetry, ButtonId, HapticPattern, InputEvent, PmicTelemetry, WifiLinkStage,
+        WifiTelemetry,
+    },
+};
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight};
 
 use crate::{
     gfx::{Surface, WATCH_CENTER, WATCH_SIZE, rgb},
-    math::{CivilTime, sqrt_f32},
+    math::{CivilTime, sin_f32, sqrt_f32},
 };
 
 // Oscar Watch AMOLED palette (pure #000000 background + vibrant jewel accents)
@@ -25,11 +37,16 @@ const TEXT_DIM: u32 = rgb(92, 99, 112);
 
 const ACCENT_ORANGE: u32 = rgb(255, 112, 42);
 const ACCENT_GREEN: u32 = rgb(46, 213, 115);
+const ACCENT_EMERALD: u32 = rgb(16, 185, 129);
 const ACCENT_CYAN: u32 = rgb(36, 198, 240);
+const ACCENT_SKY: u32 = rgb(24, 180, 250);
 const ACCENT_BLUE: u32 = rgb(56, 132, 255);
 const ACCENT_PURPLE: u32 = rgb(168, 92, 255);
 const ACCENT_YELLOW: u32 = rgb(255, 204, 38);
 const ACCENT_RED: u32 = rgb(255, 71, 87);
+
+pub const LAUNCHER_SCROLL_MIN: f32 = -48.0;
+pub const LAUNCHER_SCROLL_MAX: f32 = 64.0;
 
 /// Top-level watch screens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +56,10 @@ pub enum Screen {
     Stopwatch,
     Haptics,
     Battery,
+    Wifi,
+    Bluetooth,
+    Gps,
+    ChatGpt,
     Touch,
     Hardware,
     DisplayTest,
@@ -46,29 +67,42 @@ pub enum Screen {
     System,
 }
 
-/// App entries in the watchOS 10+ circular honeycomb launcher (1 center + 8 outer ring).
+/// App entries in the watchOS 10+ vertical honeycomb launcher (13 icons in 3-4-3-2-1 hex grid).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WatchAppId {
     WatchFace,
     Stopwatch,
     Haptics,
     Battery,
+    Wifi,
+    Bluetooth,
+    Gps,
+    Mic,
+    ChatGpt,
     Touch,
     Hardware,
     DisplayTest,
-    Mic,
     System,
 }
 
-pub const LAUNCHER_APPS: [WatchAppId; 9] = [
+pub const LAUNCHER_APPS: [WatchAppId; 13] = [
+    // Row 0 (3)
     WatchAppId::WatchFace,
     WatchAppId::Stopwatch,
     WatchAppId::Haptics,
+    // Row 1 (4)
     WatchAppId::Battery,
+    WatchAppId::Wifi,
+    WatchAppId::Bluetooth,
+    WatchAppId::Gps,
+    // Row 2 (3) — ChatGpt hero in center
     WatchAppId::Mic,
+    WatchAppId::ChatGpt,
     WatchAppId::Touch,
+    // Row 3 (2)
     WatchAppId::Hardware,
     WatchAppId::DisplayTest,
+    // Row 4 (1)
     WatchAppId::System,
 ];
 
@@ -79,6 +113,10 @@ impl WatchAppId {
             Self::Stopwatch => "Timer",
             Self::Haptics => "Haptics",
             Self::Battery => "Battery",
+            Self::Wifi => "Wi-Fi",
+            Self::Bluetooth => "BT 5.0",
+            Self::Gps => "GPS",
+            Self::ChatGpt => "Voice AI",
             Self::Touch => "Touch",
             Self::Hardware => "HW/Radio",
             Self::DisplayTest => "Display",
@@ -93,8 +131,12 @@ impl WatchAppId {
             Self::Stopwatch => ACCENT_ORANGE,
             Self::Haptics => ACCENT_PURPLE,
             Self::Battery => ACCENT_GREEN,
+            Self::Wifi => ACCENT_SKY,
+            Self::Bluetooth => ACCENT_BLUE,
+            Self::Gps => ACCENT_GREEN,
+            Self::ChatGpt => ACCENT_EMERALD,
             Self::Touch => ACCENT_CYAN,
-            Self::Hardware => ACCENT_BLUE,
+            Self::Hardware => rgb(72, 118, 220),
             Self::DisplayTest => ACCENT_YELLOW,
             Self::Mic => ACCENT_RED,
             Self::System => rgb(88, 96, 112),
@@ -107,6 +149,10 @@ impl WatchAppId {
             Self::Stopwatch => Screen::Stopwatch,
             Self::Haptics => Screen::Haptics,
             Self::Battery => Screen::Battery,
+            Self::Wifi => Screen::Wifi,
+            Self::Bluetooth => Screen::Bluetooth,
+            Self::Gps => Screen::Gps,
+            Self::ChatGpt => Screen::ChatGpt,
             Self::Touch => Screen::Touch,
             Self::Hardware => Screen::Hardware,
             Self::DisplayTest => Screen::DisplayTest,
@@ -126,6 +172,21 @@ pub enum WatchAction {
     ResetAudioWake,
     PlayChime,
     SetBrightness { pct: u8 },
+    // Wi-Fi
+    WifiScan,
+    WifiTestHttp,
+    WifiDisconnect,
+    // Bluetooth
+    BtScan { start: bool },
+    BtConnect { index: usize },
+    BtConfirmPasskey { accept: bool },
+    // GPS
+    GpsSetActive { active: bool },
+    // ChatGPT Voice AI
+    ChatStartLogin,
+    ChatCancelLogin,
+    ChatSetVoice { active: bool },
+    ChatSetRoute(AudioRoute),
 }
 
 /// Computed circle position and radius for one honeycomb icon on screen.
@@ -138,38 +199,49 @@ pub struct HoneycombItem {
     pub radius: f32,
 }
 
-/// Compute watchOS-style circular honeycomb layout (1 center + 8 ring at 45° intervals) with
-/// smooth circular-bezel perspective scaling so all 9 icons fit cleanly inside the 416px dial.
+/// 13-icon equilateral vertical hexagonal grid offsets (rows of 3-4-3-2-1, dx=68, dy=59).
+const HONEYCOMB_SLOTS: [(f32, f32); 13] = [
+    // Row 0 (3)
+    (-68.0, -118.0),
+    (0.0, -118.0),
+    (68.0, -118.0),
+    // Row 1 (4)
+    (-102.0, -59.0),
+    (-34.0, -59.0),
+    (34.0, -59.0),
+    (102.0, -59.0),
+    // Row 2 (3)
+    (-68.0, 0.0),
+    (0.0, 0.0),
+    (68.0, 0.0),
+    // Row 3 (2)
+    (-34.0, 59.0),
+    (34.0, 59.0),
+    // Row 4 (1)
+    (0.0, 118.0),
+];
+
+/// Compute watchOS 10+ vertical hexagonal honeycomb layout (13 icons, 3-4-3-2-1) with smooth
+/// vertical scroll and circular-bezel perspective scaling inside the 416px dial.
 pub fn honeycomb_layout(scroll_y: f32) -> Vec<HoneycombItem> {
-    // 1 center icon (Mic) + 8 surrounding icons on a 96px ring (sin/cos 45° = 0.7071 -> 68px).
-    const SLOTS: [(f32, f32); 9] = [
-        (0.0, -96.0),     // WatchFace (12 o'clock)
-        (68.0, -68.0),    // Stopwatch (1:30)
-        (96.0, 0.0),      // Haptics (3 o'clock)
-        (68.0, 68.0),     // Battery (4:30)
-        (0.0, 0.0),       // Mic (center hero)
-        (-68.0, 68.0),    // Touch (7:30)
-        (-96.0, 0.0),     // Hardware (9 o'clock)
-        (-68.0, -68.0),   // DisplayTest (10:30)
-        (0.0, 96.0),      // System (6 o'clock)
-    ];
+    let clamped_scroll = scroll_y.clamp(LAUNCHER_SCROLL_MIN, LAUNCHER_SCROLL_MAX);
     let mut items = Vec::with_capacity(LAUNCHER_APPS.len());
-    for (idx, (&app, &(ox, oy))) in LAUNCHER_APPS.iter().zip(SLOTS.iter()).enumerate() {
+    for (idx, (&app, &(ox, oy))) in LAUNCHER_APPS.iter().zip(HONEYCOMB_SLOTS.iter()).enumerate() {
         let raw_x = WATCH_CENTER + ox;
-        let raw_y = WATCH_CENTER - 6.0 + oy - scroll_y;
+        let raw_y = WATCH_CENTER - 10.0 + oy - clamped_scroll;
         let dx = raw_x - WATCH_CENTER;
         let dy = raw_y - WATCH_CENTER;
         let dist = sqrt_f32(dx * dx + dy * dy);
-        // Smooth circular-edge perspective scaling: 36px at center, gently smaller near rim.
-        let norm = (dist / 185.0).clamp(0.0, 1.0);
-        let scale = 1.0 - 0.24 * norm * norm;
-        let pull = 1.0 - 0.07 * norm * norm;
+        // Smooth circular-edge perspective scaling: 30px at center, gracefully tapered near rim.
+        let norm = (dist / 195.0).clamp(0.0, 1.0);
+        let scale = 1.0 - 0.30 * norm * norm;
+        let pull = 1.0 - 0.14 * norm * norm;
         items.push(HoneycombItem {
             app,
             index: idx,
             cx: WATCH_CENTER + dx * pull,
             cy: WATCH_CENTER + dy * pull,
-            radius: 35.0 * scale,
+            radius: 30.0 * scale,
         });
     }
     items
@@ -223,6 +295,20 @@ pub struct WatchState {
 
     // System screen focus (0=Fastboot, 1=Reboot, 2=Back)
     pub system_focus: usize,
+
+    // Wi-Fi app state
+    pub wifi: WifiTelemetry,
+
+    // Bluetooth app state
+    pub bt: BtTelemetry,
+    pub bt_devices: Vec<BtDeviceInfo>,
+    pub bt_selected: usize,
+
+    // GPS app state
+    pub gps: GpsSnapshot,
+
+    // ChatGPT Voice AI app state
+    pub chat: ChatStatus,
 }
 
 impl Default for WatchState {
@@ -259,7 +345,7 @@ impl WatchState {
             touch_bus: 0,
             buttons_down: [false; 4],
             button_press_count: [0; 4],
-            launcher_focus: 4, // Mic right in center initially
+            launcher_focus: 8, // Voice AI right in center initially
             launcher_scroll: 0.0,
             drag_start_y: None,
             drag_moved: false,
@@ -274,6 +360,12 @@ impl WatchState {
             brightness_pct: 80,
             brightness_hw: false,
             system_focus: 0,
+            wifi: WifiTelemetry::default(),
+            bt: BtTelemetry::default(),
+            bt_devices: Vec::new(),
+            bt_selected: 0,
+            gps: GpsSnapshot::default(),
+            chat: ChatStatus::default(),
         }
     }
 
@@ -283,6 +375,66 @@ impl WatchState {
 
     pub fn update_audio(&mut self, a: AudioTelemetry) {
         self.audio = a;
+    }
+
+    pub fn update_wifi(&mut self, w: WifiTelemetry) {
+        self.wifi = w;
+    }
+
+    pub fn update_bt(&mut self, b: BtTelemetry) {
+        self.bt = b;
+    }
+
+    pub fn update_bt_devices(&mut self, devices: Vec<BtDeviceInfo>) {
+        self.bt_devices = devices;
+        if self.bt_devices.is_empty() {
+            self.bt_selected = 0;
+        } else if self.bt_selected >= self.bt_devices.len() {
+            self.bt_selected = self.bt_devices.len() - 1;
+        }
+    }
+
+    pub fn update_gps(&mut self, g: GpsSnapshot) {
+        self.gps = g;
+    }
+
+    pub fn update_chat(&mut self, c: ChatStatus) {
+        self.chat = c;
+    }
+
+    fn ensure_launcher_focus_visible(&mut self) {
+        let (_, oy) = HONEYCOMB_SLOTS[self.launcher_focus % HONEYCOMB_SLOTS.len()];
+        let visible_y = oy - self.launcher_scroll;
+        if visible_y < -64.0 {
+            self.launcher_scroll = (oy + 64.0).clamp(LAUNCHER_SCROLL_MIN, LAUNCHER_SCROLL_MAX);
+        } else if visible_y > 64.0 {
+            self.launcher_scroll = (oy - 64.0).clamp(LAUNCHER_SCROLL_MIN, LAUNCHER_SCROLL_MAX);
+        }
+    }
+
+    fn bt_window_start(&self) -> usize {
+        if self.bt_devices.len() <= 3 || self.bt_selected == 0 {
+            0
+        } else if self.bt_selected + 1 >= self.bt_devices.len() {
+            self.bt_devices.len() - 3
+        } else {
+            self.bt_selected - 1
+        }
+    }
+
+    fn gps_is_active(&self) -> bool {
+        self.gps.fix
+            || matches!(
+                self.gps.state,
+                GPS_STATE_BOOTING | GPS_STATE_STARTING | GPS_STATE_SEARCHING | GPS_STATE_FIX
+            )
+    }
+
+    fn chat_voice_active(&self) -> bool {
+        matches!(
+            self.chat.state,
+            ChatState::Connecting | ChatState::Listening | ChatState::Thinking | ChatState::Speaking
+        )
     }
 
     pub fn tick_ms(&mut self, dt_ms: u64) {
@@ -347,7 +499,8 @@ impl WatchState {
                     let dy = prev_y - (y as f32);
                     if dy.abs() > 4.0 {
                         self.drag_moved = true;
-                        self.launcher_scroll = (self.launcher_scroll + dy).clamp(-26.0, 26.0);
+                        self.launcher_scroll =
+                            (self.launcher_scroll + dy).clamp(LAUNCHER_SCROLL_MIN, LAUNCHER_SCROLL_MAX);
                         self.drag_start_y = Some(y as f32);
                     }
                 }
@@ -398,10 +551,12 @@ impl WatchState {
             }
             (Screen::Launcher, ButtonId::Top) => {
                 self.launcher_focus = (self.launcher_focus + LAUNCHER_APPS.len() - 1) % LAUNCHER_APPS.len();
+                self.ensure_launcher_focus_visible();
                 Some(WatchAction::PlayHaptic { pattern: HapticPattern::Tick, strength_pct: 50 })
             }
             (Screen::Launcher, ButtonId::Bottom) => {
                 self.launcher_focus = (self.launcher_focus + 1) % LAUNCHER_APPS.len();
+                self.ensure_launcher_focus_visible();
                 Some(WatchAction::PlayHaptic { pattern: HapticPattern::Tick, strength_pct: 50 })
             }
             (Screen::Launcher, ButtonId::Crown) => {
@@ -442,6 +597,86 @@ impl WatchState {
                 let next = !self.audio.listen_armed;
                 self.audio.listen_armed = next;
                 Some(WatchAction::SetAudioListen { armed: next })
+            }
+            (Screen::Wifi, ButtonId::Top) => Some(WatchAction::WifiScan),
+            (Screen::Wifi, ButtonId::Bottom) => Some(WatchAction::WifiTestHttp),
+            (Screen::Bluetooth, ButtonId::Top) => {
+                if self.bt.confirm_active {
+                    self.bt.confirm_active = false;
+                    self.bt.passkey_active = false;
+                    Some(WatchAction::BtConfirmPasskey { accept: true })
+                } else if !self.bt_devices.is_empty() {
+                    let len = self.bt_devices.len();
+                    self.bt_selected = (self.bt_selected + len - 1) % len;
+                    Some(WatchAction::PlayHaptic { pattern: HapticPattern::Tick, strength_pct: 50 })
+                } else {
+                    let start = !self.bt.scanning;
+                    self.bt.scanning = start;
+                    Some(WatchAction::BtScan { start })
+                }
+            }
+            (Screen::Bluetooth, ButtonId::Bottom) => {
+                if self.bt.confirm_active {
+                    self.bt.confirm_active = false;
+                    self.bt.passkey_active = false;
+                    Some(WatchAction::BtConfirmPasskey { accept: false })
+                } else if !self.bt_devices.is_empty() {
+                    let len = self.bt_devices.len();
+                    self.bt_selected = (self.bt_selected + 1) % len;
+                    Some(WatchAction::PlayHaptic { pattern: HapticPattern::Tick, strength_pct: 50 })
+                } else {
+                    let start = !self.bt.scanning;
+                    self.bt.scanning = start;
+                    Some(WatchAction::BtScan { start })
+                }
+            }
+            (Screen::Bluetooth, ButtonId::Crown) => {
+                if !self.bt_devices.is_empty() && !self.bt.confirm_active {
+                    Some(WatchAction::BtConnect { index: self.bt_selected })
+                } else {
+                    self.screen = Screen::Launcher;
+                    Some(WatchAction::PlayHaptic { pattern: HapticPattern::Tick, strength_pct: 60 })
+                }
+            }
+            (Screen::Gps, ButtonId::Top | ButtonId::Bottom) => {
+                let next = !self.gps_is_active();
+                self.gps.state = if next { GPS_STATE_SEARCHING } else { GPS_STATE_OFF };
+                if !next {
+                    self.gps.fix = false;
+                }
+                Some(WatchAction::GpsSetActive { active: next })
+            }
+            (Screen::ChatGpt, ButtonId::Top) => {
+                if !self.chat.logged_in {
+                    if self.chat.state == ChatState::WaitingForUser {
+                        self.chat.state = ChatState::Idle;
+                        Some(WatchAction::ChatCancelLogin)
+                    } else {
+                        self.chat.state = ChatState::RequestingCode;
+                        Some(WatchAction::ChatStartLogin)
+                    }
+                } else {
+                    let next = !self.chat_voice_active();
+                    self.chat.state = if next { ChatState::Connecting } else { ChatState::Idle };
+                    Some(WatchAction::ChatSetVoice { active: next })
+                }
+            }
+            (Screen::ChatGpt, ButtonId::Bottom) => {
+                if !self.chat.logged_in {
+                    if matches!(self.chat.state, ChatState::WaitingForUser | ChatState::RequestingCode) {
+                        self.chat.state = ChatState::Idle;
+                        Some(WatchAction::ChatCancelLogin)
+                    } else {
+                        None
+                    }
+                } else {
+                    let next = match self.chat.audio_route {
+                        AudioRoute::Watch => AudioRoute::BtHeadset,
+                        AudioRoute::BtHeadset => AudioRoute::Watch,
+                    };
+                    self.chat.audio_route = next;
+                    Some(WatchAction::ChatSetRoute(next))
+                }
             }
             (Screen::System, ButtonId::Top) => {
                 self.system_focus = (self.system_focus + 2) % 3;
@@ -592,6 +827,106 @@ impl WatchState {
                     None
                 }
             }
+            Screen::Wifi => {
+                if (248..=312).contains(&y) {
+                    if x < 152 {
+                        Some(WatchAction::WifiScan)
+                    } else if x < 264 {
+                        Some(WatchAction::WifiTestHttp)
+                    } else {
+                        Some(WatchAction::WifiDisconnect)
+                    }
+                } else {
+                    None
+                }
+            }
+            Screen::Bluetooth => {
+                if self.bt.confirm_active {
+                    if (236..=304).contains(&y) {
+                        if x < 208 {
+                            self.bt.confirm_active = false;
+                            self.bt.passkey_active = false;
+                            return Some(WatchAction::BtConfirmPasskey { accept: true });
+                        } else {
+                            self.bt.confirm_active = false;
+                            self.bt.passkey_active = false;
+                            return Some(WatchAction::BtConfirmPasskey { accept: false });
+                        }
+                    }
+                    return None;
+                }
+                if self.bt.passkey_active {
+                    return None;
+                }
+                // Device list rows: row 0 (130..=175), row 1 (177..=222), row 2 (224..=270)
+                if !self.bt_devices.is_empty() && (130..=270).contains(&y) {
+                    let row = if y <= 175 {
+                        0
+                    } else if y <= 222 {
+                        1
+                    } else {
+                        2
+                    };
+                    let idx = self.bt_window_start() + row;
+                    if idx < self.bt_devices.len() {
+                        self.bt_selected = idx;
+                        return Some(WatchAction::BtConnect { index: idx });
+                    }
+                }
+                // Bottom pills: SCAN/STOP (left) and CONNECT (right)
+                if (278..=334).contains(&y) {
+                    if x < 208 {
+                        let start = !self.bt.scanning;
+                        self.bt.scanning = start;
+                        return Some(WatchAction::BtScan { start });
+                    } else if !self.bt_devices.is_empty() {
+                        return Some(WatchAction::BtConnect { index: self.bt_selected });
+                    }
+                }
+                None
+            }
+            Screen::Gps => {
+                if (282..=342).contains(&y) && (108..=308).contains(&x) {
+                    let next = !self.gps_is_active();
+                    self.gps.state = if next { GPS_STATE_SEARCHING } else { GPS_STATE_OFF };
+                    if !next {
+                        self.gps.fix = false;
+                    }
+                    Some(WatchAction::GpsSetActive { active: next })
+                } else {
+                    None
+                }
+            }
+            Screen::ChatGpt => {
+                if !self.chat.logged_in {
+                    if (276..=336).contains(&y) && (96..=320).contains(&x) {
+                        if matches!(self.chat.state, ChatState::WaitingForUser | ChatState::RequestingCode) {
+                            self.chat.state = ChatState::Idle;
+                            Some(WatchAction::ChatCancelLogin)
+                        } else {
+                            self.chat.state = ChatState::RequestingCode;
+                            Some(WatchAction::ChatStartLogin)
+                        }
+                    } else {
+                        None
+                    }
+                } else if (276..=336).contains(&y) {
+                    if x < 208 {
+                        let next = !self.chat_voice_active();
+                        self.chat.state = if next { ChatState::Connecting } else { ChatState::Idle };
+                        Some(WatchAction::ChatSetVoice { active: next })
+                    } else {
+                        let next = match self.chat.audio_route {
+                            AudioRoute::Watch => AudioRoute::BtHeadset,
+                            AudioRoute::BtHeadset => AudioRoute::Watch,
+                        };
+                        self.chat.audio_route = next;
+                        Some(WatchAction::ChatSetRoute(next))
+                    }
+                } else {
+                    None
+                }
+            }
             Screen::System => {
                 if (168..=226).contains(&y) {
                     self.system_focus = 0;
@@ -618,6 +953,10 @@ impl WatchState {
             Screen::Stopwatch => self.render_stopwatch(surface),
             Screen::Haptics => self.render_haptics(surface),
             Screen::Battery => self.render_battery(surface),
+            Screen::Wifi => self.render_wifi(surface),
+            Screen::Bluetooth => self.render_bluetooth(surface),
+            Screen::Gps => self.render_gps(surface),
+            Screen::ChatGpt => self.render_chatgpt(surface),
             Screen::Touch => self.render_touch(surface),
             Screen::Hardware => self.render_hardware(surface),
             Screen::DisplayTest => self.render_display_test(surface),
@@ -753,8 +1092,8 @@ impl WatchState {
 
         // Bottom focused app label pill (watchOS 10+ style)
         let active = LAUNCHER_APPS[self.launcher_focus % LAUNCHER_APPS.len()];
-        s.fill_rounded_rect(128, 336, 160, 36, 18.0, CARD_DARK, 240);
-        s.text_centered(208, 346, active.title(), RasterHeight::Size16, FontWeight::Bold, TEXT_WHITE);
+        s.fill_rounded_rect(132, 344, 152, 32, 16.0, CARD_DARK, 240);
+        s.text_centered(208, 352, active.title(), RasterHeight::Size16, FontWeight::Bold, TEXT_WHITE);
     }
 
     fn render_header(&self, s: &mut Surface, title: &str, accent: u32) {
@@ -1182,6 +1521,531 @@ impl WatchState {
         s.fill_rounded_rect(134, 308, 148, 42, 20.0, bk_bg, 255);
         s.text_centered(208, 321, "BACK", RasterHeight::Size16, FontWeight::Bold, TEXT_WHITE);
     }
+
+    fn render_wifi(&self, s: &mut Surface) {
+        self.render_header(s, "WI-FI", ACCENT_SKY);
+        let w = self.wifi;
+
+        let (stage_txt, stage_bg, stage_fg) = match w.stage {
+            WifiLinkStage::Off => ("OFF", CARD_HI, TEXT_MUTED),
+            WifiLinkStage::Starting => ("STARTING", ACCENT_CYAN, BG_BLACK),
+            WifiLinkStage::Ready => ("READY", ACCENT_BLUE, TEXT_WHITE),
+            WifiLinkStage::Scanning => ("SCANNING", ACCENT_YELLOW, BG_BLACK),
+            WifiLinkStage::Connecting => ("CONNECTING", ACCENT_YELLOW, BG_BLACK),
+            WifiLinkStage::Associated => ("ASSOC", ACCENT_CYAN, BG_BLACK),
+            WifiLinkStage::Online => ("ONLINE", ACCENT_GREEN, BG_BLACK),
+            WifiLinkStage::Error => ("ERROR", ACCENT_RED, TEXT_WHITE),
+        };
+        s.fill_rounded_rect(134, 74, 148, 26, 13.0, stage_bg, 255);
+        s.text_centered(208, 79, stage_txt, RasterHeight::Size16, FontWeight::Bold, stage_fg);
+
+        // Main Wi-Fi status card
+        s.fill_rounded_rect(48, 108, 320, 134, 16.0, CARD_DARK, 255);
+
+        let ssid = w.ssid_str();
+        let ssid_disp = if ssid.is_empty() { "NO NETWORK" } else { truncate_str(ssid, 26) };
+        s.text_centered(
+            208,
+            116,
+            ssid_disp,
+            RasterHeight::Size16,
+            FontWeight::Bold,
+            if ssid.is_empty() { TEXT_MUTED } else { TEXT_WHITE },
+        );
+
+        let ip_ch = format!(
+            "{}.{}.{}.{}  CH{} {}dBm",
+            w.ipv4[0], w.ipv4[1], w.ipv4[2], w.ipv4[3], w.channel, w.rssi_dbm
+        );
+        s.text_centered(208, 138, &ip_ch, RasterHeight::Size16, FontWeight::Regular, ACCENT_CYAN);
+
+        // example.com HTTP & HTTPS status badges
+        let (http_lbl, http_bg, http_fg) = if w.http_status == 200 {
+            (String::from("HTTP 200 OK"), ACCENT_GREEN, BG_BLACK)
+        } else if w.http_status != 0 {
+            (format!("HTTP {}", w.http_status), ACCENT_RED, TEXT_WHITE)
+        } else {
+            (String::from("HTTP --"), CARD_HI, TEXT_MUTED)
+        };
+        s.fill_rounded_rect(60, 162, 142, 26, 13.0, http_bg, 255);
+        s.text_centered(131, 167, &http_lbl, RasterHeight::Size16, FontWeight::Bold, http_fg);
+
+        let (https_lbl, https_bg, https_fg) = if w.https_status == 200 {
+            (String::from("HTTPS 200 OK"), ACCENT_GREEN, BG_BLACK)
+        } else if w.https_status != 0 {
+            (format!("HTTPS {}", w.https_status), ACCENT_RED, TEXT_WHITE)
+        } else {
+            (String::from("HTTPS --"), CARD_HI, TEXT_MUTED)
+        };
+        s.fill_rounded_rect(214, 162, 142, 26, 13.0, https_bg, 255);
+        s.text_centered(285, 167, &https_lbl, RasterHeight::Size16, FontWeight::Bold, https_fg);
+
+        let counts = format!("TX:{}  RX:{}  AP:{}", w.tx_frames, w.rx_frames, w.ap_count);
+        s.text_centered(208, 196, &counts, RasterHeight::Size16, FontWeight::Regular, TEXT_MUTED);
+
+        let note = w.note_str();
+        let note_disp = if note.is_empty() { "example.com probe idle" } else { truncate_str(note, 30) };
+        let note_col = if w.stage == WifiLinkStage::Error { ACCENT_RED } else { TEXT_DIM };
+        s.text_centered(208, 218, note_disp, RasterHeight::Size16, FontWeight::Regular, note_col);
+
+        // Action pills: SCAN, HTTP, DISC
+        let scan_col = if w.stage == WifiLinkStage::Scanning { ACCENT_YELLOW } else { ACCENT_SKY };
+        s.fill_rounded_rect(52, 254, 96, 46, 20.0, scan_col, 255);
+        s.text_centered(100, 269, "SCAN", RasterHeight::Size16, FontWeight::Bold, BG_BLACK);
+
+        s.fill_rounded_rect(156, 254, 104, 46, 20.0, ACCENT_GREEN, 255);
+        s.text_centered(208, 269, "HTTP", RasterHeight::Size16, FontWeight::Bold, BG_BLACK);
+
+        let connected = matches!(w.stage, WifiLinkStage::Associated | WifiLinkStage::Online);
+        let disc_col = if connected { ACCENT_RED } else { CARD_HI };
+        s.fill_rounded_rect(268, 254, 96, 46, 20.0, disc_col, 255);
+        s.text_centered(316, 269, "DISC", RasterHeight::Size16, FontWeight::Bold, TEXT_WHITE);
+
+        s.text_centered(208, 316, "TOP:SCAN  BOT:HTTP", RasterHeight::Size16, FontWeight::Regular, TEXT_DIM);
+    }
+
+    fn render_bluetooth(&self, s: &mut Surface) {
+        self.render_header(s, "BT 5.0", ACCENT_BLUE);
+        let bt = self.bt;
+
+        let (st_txt, st_col) = if bt.scanning || bt.state == BtState::Scanning {
+            ("SCANNING", ACCENT_CYAN)
+        } else if bt.wcn3990_online || bt.state == BtState::Ready {
+            ("ONLINE", ACCENT_GREEN)
+        } else if bt.state == BtState::Booting {
+            ("BOOTING", ACCENT_YELLOW)
+        } else if bt.state == BtState::Fault {
+            ("FAULT", ACCENT_RED)
+        } else {
+            ("OFF", TEXT_MUTED)
+        };
+        let mac = format_bd_addr(bt.local_addr);
+        let status_line = format!("{st_txt} {mac}");
+        s.text_centered(208, 72, &status_line, RasterHeight::Size16, FontWeight::Bold, st_col);
+
+        // Connected Headset & Keyboard pills
+        if bt.headset_connected {
+            let hs_name = self
+                .bt_devices
+                .iter()
+                .find(|d| d.addr == bt.headset_addr && !d.name_str().is_empty())
+                .map(|d| d.name_str())
+                .unwrap_or("HEADSET");
+            let hs_lbl = if bt.headset_audio_live {
+                format!("{} SCO", truncate_str(hs_name, 11).trim_end())
+            } else {
+                String::from(truncate_str(hs_name, 15).trim_end())
+            };
+            let bg = if bt.headset_audio_live { ACCENT_GREEN } else { ACCENT_BLUE };
+            let fg = if bt.headset_audio_live { BG_BLACK } else { TEXT_WHITE };
+            s.fill_rounded_rect(48, 96, 156, 26, 12.0, bg, 255);
+            s.text_centered(126, 101, &hs_lbl, RasterHeight::Size16, FontWeight::Bold, fg);
+        } else {
+            s.fill_rounded_rect(48, 96, 156, 26, 12.0, CARD_DARK, 255);
+            s.text_centered(126, 101, "HFP: --", RasterHeight::Size16, FontWeight::Regular, TEXT_DIM);
+        }
+
+        if bt.keyboard_connected {
+            s.fill_rounded_rect(212, 96, 156, 26, 12.0, ACCENT_CYAN, 255);
+            s.text_centered(290, 101, "KEYBD OK", RasterHeight::Size16, FontWeight::Bold, BG_BLACK);
+        } else {
+            s.fill_rounded_rect(212, 96, 156, 26, 12.0, CARD_DARK, 255);
+            s.text_centered(290, 101, "KEYBD: --", RasterHeight::Size16, FontWeight::Regular, TEXT_DIM);
+        }
+
+        // Scrollable/selectable list of discovered devices (up to 3 visible rows)
+        if self.bt_devices.is_empty() {
+            s.fill_rounded_rect(52, 142, 312, 112, 16.0, CARD_DARK, 255);
+            s.text_centered(208, 174, "NO BT DEVICES", RasterHeight::Size16, FontWeight::Bold, TEXT_MUTED);
+            s.text_centered(208, 202, "TAP SCAN TO DISCOVER", RasterHeight::Size16, FontWeight::Regular, TEXT_DIM);
+        } else {
+            let win = self.bt_window_start();
+            for row in 0..3 {
+                let idx = win + row;
+                let Some(dev) = self.bt_devices.get(idx) else {
+                    break;
+                };
+                let ry = 132 + (row as i32) * 47;
+                let sel = idx == self.bt_selected;
+                let row_bg = if sel { CARD_HI } else { CARD_DARK };
+                s.fill_rounded_rect(46, ry, 324, 42, 12.0, row_bg, 255);
+                if dev.connected {
+                    s.fill_circle(54.0, (ry + 21) as f32, 3.5, ACCENT_GREEN, 255);
+                }
+
+                // Class / transport badge
+                let (badge_txt, badge_bg, badge_fg) = match (dev.class, dev.transport) {
+                    (BtDeviceClass::Headset, _) => ("HEADSET", ACCENT_PURPLE, TEXT_WHITE),
+                    (BtDeviceClass::Keyboard, _) => ("KEYBD", ACCENT_ORANGE, BG_BLACK),
+                    (BtDeviceClass::Other, BtTransport::Le) => ("BLE", ACCENT_CYAN, BG_BLACK),
+                    (BtDeviceClass::Other, BtTransport::Classic) => ("BT", rgb(76, 84, 98), TEXT_WHITE),
+                };
+                s.fill_rounded_rect(60, ry + 9, 70, 24, 8.0, badge_bg, 255);
+                s.text_centered(95, ry + 13, badge_txt, RasterHeight::Size16, FontWeight::Bold, badge_fg);
+
+                // Device name or MAC
+                let name_str = dev.name_str();
+                let mac_fallback;
+                let disp_name = if name_str.is_empty() {
+                    mac_fallback = format_bd_addr(dev.addr);
+                    truncate_str(&mac_fallback, 16)
+                } else {
+                    truncate_str(name_str, 16)
+                };
+                let name_col = if sel || dev.connected { TEXT_WHITE } else { TEXT_MUTED };
+                s.text(138, ry + 13, disp_name, RasterHeight::Size16, FontWeight::Bold, name_col);
+
+                // RSSI dBm
+                let rssi_txt = if dev.rssi == 127 {
+                    String::from("--")
+                } else {
+                    format!("{}", dev.rssi)
+                };
+                let rssi_col = if dev.rssi == 127 {
+                    TEXT_DIM
+                } else if dev.rssi >= -60 {
+                    ACCENT_GREEN
+                } else if dev.rssi >= -75 {
+                    ACCENT_YELLOW
+                } else {
+                    TEXT_MUTED
+                };
+                s.text_centered(344, ry + 13, &rssi_txt, RasterHeight::Size16, FontWeight::Regular, rssi_col);
+            }
+        }
+
+        // Interactive SCAN/STOP + CONNECT pills
+        let scan_bg = if bt.scanning { ACCENT_RED } else { ACCENT_BLUE };
+        s.fill_rounded_rect(68, 282, 134, 44, 20.0, scan_bg, 255);
+        s.text_centered(
+            135,
+            296,
+            if bt.scanning { "STOP" } else { "SCAN" },
+            RasterHeight::Size16,
+            FontWeight::Bold,
+            TEXT_WHITE,
+        );
+
+        let has_devs = !self.bt_devices.is_empty();
+        let conn_bg = if has_devs { ACCENT_GREEN } else { CARD_DARK };
+        let conn_fg = if has_devs { BG_BLACK } else { TEXT_DIM };
+        s.fill_rounded_rect(214, 282, 134, 44, 20.0, conn_bg, 255);
+        s.text_centered(281, 296, "CONNECT", RasterHeight::Size16, FontWeight::Bold, conn_fg);
+
+        let footer = if has_devs {
+            format!("{}/{}  TAP OR CROWN", self.bt_selected + 1, self.bt_devices.len())
+        } else {
+            String::from("WCN3990 BT 5.0")
+        };
+        s.text_centered(208, 336, &footer, RasterHeight::Size16, FontWeight::Regular, TEXT_DIM);
+
+        // Prominent high-contrast 6-digit SSP Passkey overlay
+        if bt.passkey_active || bt.confirm_active {
+            s.fill_rounded_rect(42, 88, 332, 238, 26.0, rgb(12, 16, 24), 250);
+            s.fill_rounded_rect(114, 102, 188, 28, 14.0, ACCENT_YELLOW, 255);
+            s.text_centered(208, 108, "SSP PASSKEY", RasterHeight::Size16, FontWeight::Bold, BG_BLACK);
+
+            let prompt = if bt.confirm_active {
+                "CONFIRM PAIRING CODE?"
+            } else {
+                "TYPE CODE ON KEYBOARD"
+            };
+            s.text_centered(208, 140, prompt, RasterHeight::Size16, FontWeight::Regular, TEXT_MUTED);
+
+            s.fill_rounded_rect(78, 166, 260, 62, 16.0, CARD_DARK, 255);
+            let code = format!("{:06}", bt.passkey % 1_000_000);
+            s.text_centered(208, 181, &code, RasterHeight::Size32, FontWeight::Bold, TEXT_WHITE);
+
+            if bt.confirm_active {
+                s.fill_rounded_rect(68, 244, 132, 52, 22.0, ACCENT_GREEN, 255);
+                s.text_centered(134, 262, "YES", RasterHeight::Size16, FontWeight::Bold, BG_BLACK);
+
+                s.fill_rounded_rect(216, 244, 132, 52, 22.0, ACCENT_RED, 255);
+                s.text_centered(282, 262, "NO", RasterHeight::Size16, FontWeight::Bold, TEXT_WHITE);
+            } else {
+                s.text_centered(208, 262, "PRESS ENTER ON KEYBD", RasterHeight::Size16, FontWeight::Bold, ACCENT_CYAN);
+            }
+        }
+    }
+
+    fn render_gps(&self, s: &mut Surface) {
+        self.render_header(s, "GPS", ACCENT_GREEN);
+        let g = self.gps;
+
+        let (fix_txt, fix_bg, fix_fg) = if g.fix || g.state == GPS_STATE_FIX {
+            ("3D FIX", ACCENT_GREEN, BG_BLACK)
+        } else if g.state == GPS_STATE_SEARCHING {
+            ("SEARCHING", ACCENT_YELLOW, BG_BLACK)
+        } else if matches!(g.state, GPS_STATE_BOOTING | GPS_STATE_STARTING) {
+            ("BOOTING", ACCENT_CYAN, BG_BLACK)
+        } else if g.state == GPS_STATE_FAILED {
+            ("FAULT", ACCENT_RED, TEXT_WHITE)
+        } else {
+            ("OFF", CARD_HI, TEXT_MUTED)
+        };
+        s.fill_rounded_rect(134, 74, 148, 26, 13.0, fix_bg, 255);
+        s.text_centered(208, 79, fix_txt, RasterHeight::Size16, FontWeight::Bold, fix_fg);
+
+        // Latitude & Longitude card
+        s.fill_rounded_rect(52, 108, 312, 68, 16.0, CARD_DARK, 255);
+        let has_coords = g.fix || g.lat_e7 != 0 || g.lon_e7 != 0;
+        let lat_str = format_coord(g.lat_e7, 'N', 'S', has_coords);
+        let lon_str = format_coord(g.lon_e7, 'E', 'W', has_coords);
+        let coord_col = if g.fix { TEXT_WHITE } else { TEXT_MUTED };
+        s.text_centered(208, 114, &lat_str, RasterHeight::Size24, FontWeight::Bold, coord_col);
+        s.text_centered(208, 144, &lon_str, RasterHeight::Size24, FontWeight::Bold, coord_col);
+
+        // Altitude & Accuracy pills
+        let alt_str = format!("ALT {}.{}m", g.alt_dm / 10, (g.alt_dm % 10).abs());
+        let unc_str = format!("+/-{}.{}m", g.hor_unc_dm / 10, g.hor_unc_dm % 10);
+        s.fill_rounded_rect(48, 184, 154, 38, 12.0, CARD_DARK, 255);
+        s.text_centered(125, 195, &alt_str, RasterHeight::Size16, FontWeight::Bold, ACCENT_CYAN);
+        s.fill_rounded_rect(214, 184, 154, 38, 12.0, CARD_DARK, 255);
+        s.text_centered(291, 195, &unc_str, RasterHeight::Size16, FontWeight::Bold, ACCENT_YELLOW);
+
+        // Satellites used/in_view + C/N0 bar meter
+        s.fill_rounded_rect(54, 228, 308, 50, 12.0, CARD_DARK, 255);
+        let sats_str = format!("SATS {}/{}", g.sats_used, g.sats_in_view);
+        let cn0_str = format!("C/N0 {} dB-Hz", g.best_cn0);
+        s.text(68, 235, &sats_str, RasterHeight::Size16, FontWeight::Bold, ACCENT_GREEN);
+        s.text_centered(292, 235, &cn0_str, RasterHeight::Size16, FontWeight::Bold, TEXT_WHITE);
+
+        // C/N0 signal bar (0..50 dB-Hz)
+        s.fill_rounded_rect(68, 258, 280, 12, 6.0, CARD_HI, 255);
+        let bar_w = ((g.best_cn0.min(50) as i32) * 280) / 50;
+        if bar_w > 0 {
+            let bar_col = if g.best_cn0 >= 32 {
+                ACCENT_GREEN
+            } else if g.best_cn0 >= 20 {
+                ACCENT_YELLOW
+            } else {
+                ACCENT_ORANGE
+            };
+            s.fill_rounded_rect(68, 258, bar_w.max(8), 12, 6.0, bar_col, 255);
+        }
+
+        // START / STOP toggle button
+        let active = self.gps_is_active();
+        let btn_bg = if active { ACCENT_RED } else { ACCENT_GREEN };
+        let btn_fg = if active { TEXT_WHITE } else { BG_BLACK };
+        s.fill_rounded_rect(122, 288, 172, 46, 23.0, btn_bg, 255);
+        s.text_centered(
+            208,
+            303,
+            if active { "STOP GPS" } else { "START GPS" },
+            RasterHeight::Size16,
+            FontWeight::Bold,
+            btn_fg,
+        );
+
+        let foot = format!("NMEA:{}  {}.{}m/s", g.nmea_count, g.speed_cms / 100, (g.speed_cms % 100) / 10);
+        s.text_centered(208, 344, &foot, RasterHeight::Size16, FontWeight::Regular, TEXT_DIM);
+    }
+
+    fn render_chatgpt(&self, s: &mut Surface) {
+        self.render_header(s, "VOICE AI", ACCENT_EMERALD);
+        let c = self.chat;
+
+        if !c.logged_in {
+            if c.state == ChatState::WaitingForUser {
+                s.text_centered(208, 80, "OPEN ON PHONE / PC", RasterHeight::Size16, FontWeight::Regular, TEXT_MUTED);
+                s.text_centered(
+                    208,
+                    102,
+                    "auth.openai.com/codex/device",
+                    RasterHeight::Size16,
+                    FontWeight::Bold,
+                    ACCENT_CYAN,
+                );
+
+                s.fill_rounded_rect(58, 134, 300, 76, 18.0, CARD_DARK, 255);
+                let code = c.user_code_str();
+                let code_disp = if code.is_empty() { "--------" } else { code };
+                s.text_centered(208, 156, code_disp, RasterHeight::Size32, FontWeight::Bold, TEXT_WHITE);
+
+                let prev = c.preview_str();
+                let hint = if prev.is_empty() { "Waiting for approval..." } else { prev };
+                for (i, line) in wrap_text(hint, 28, 2).iter().enumerate() {
+                    s.text_centered(
+                        208,
+                        222 + (i as i32) * 20,
+                        line,
+                        RasterHeight::Size16,
+                        FontWeight::Regular,
+                        TEXT_MUTED,
+                    );
+                }
+
+                s.fill_rounded_rect(124, 282, 168, 46, 23.0, ACCENT_RED, 255);
+                s.text_centered(208, 297, "CANCEL", RasterHeight::Size16, FontWeight::Bold, TEXT_WHITE);
+            } else {
+                // Idle / RequestingCode / Error before login
+                let orb_col = match c.state {
+                    ChatState::RequestingCode => ACCENT_CYAN,
+                    ChatState::Error => ACCENT_RED,
+                    _ => ACCENT_EMERALD,
+                };
+                s.fill_circle(208.0, 132.0, 44.0, orb_col, 40);
+                s.fill_circle(208.0, 132.0, 32.0, orb_col, 255);
+                draw_app_icon(s, WatchAppId::ChatGpt, 208.0, 132.0, 20.0);
+
+                s.text_centered(208, 184, c.state.label(), RasterHeight::Size16, FontWeight::Bold, TEXT_WHITE);
+
+                let prev = c.preview_str();
+                let msg = if prev.is_empty() { "Sign in with OpenAI account" } else { prev };
+                for (i, line) in wrap_text(msg, 28, 2).iter().enumerate() {
+                    s.text_centered(
+                        208,
+                        212 + (i as i32) * 20,
+                        line,
+                        RasterHeight::Size16,
+                        FontWeight::Regular,
+                        TEXT_MUTED,
+                    );
+                }
+
+                let requesting = c.state == ChatState::RequestingCode;
+                let btn_bg = if requesting { ACCENT_RED } else { ACCENT_EMERALD };
+                let btn_fg = if requesting { TEXT_WHITE } else { BG_BLACK };
+                s.fill_rounded_rect(114, 282, 188, 46, 23.0, btn_bg, 255);
+                s.text_centered(
+                    208,
+                    297,
+                    if requesting { "CANCEL" } else { "SIGN IN" },
+                    RasterHeight::Size16,
+                    FontWeight::Bold,
+                    btn_fg,
+                );
+            }
+            return;
+        }
+
+        // Logged-in Realtime Voice UI
+        let (orb_col, rate, amp) = match c.state {
+            ChatState::Listening => (ACCENT_CYAN, 0.0065f32, 7.5f32),
+            ChatState::Thinking => (ACCENT_YELLOW, 0.0055f32, 6.0f32),
+            ChatState::Speaking => (ACCENT_EMERALD, 0.0085f32, 9.0f32),
+            ChatState::Connecting => (ACCENT_BLUE, 0.0050f32, 5.0f32),
+            ChatState::Error => (ACCENT_RED, 0.0030f32, 3.0f32),
+            _ => (rgb(84, 94, 112), 0.0025f32, 2.5f32),
+        };
+
+        let pulse = sin_f32((self.uptime_ms as f32) * rate);
+        let ocx = 208.0f32;
+        let ocy = 138.0f32;
+        s.fill_circle(ocx, ocy, 46.0 + amp * pulse, orb_col, 35);
+        s.fill_circle(ocx, ocy, 36.0 + amp * 0.65 * pulse, orb_col, 85);
+        s.fill_circle(ocx, ocy, 27.0 + amp * 0.35 * pulse, orb_col, 255);
+        s.fill_circle(ocx, ocy - 8.0, 14.0, TEXT_WHITE, 38);
+
+        // Animated inner waveform bars inside the orb
+        let active = self.chat_voice_active();
+        let bar_offsets = [-12.0f32, 0.0, 12.0];
+        for (i, &dx) in bar_offsets.iter().enumerate() {
+            let phase = sin_f32((self.uptime_ms as f32) * (rate * 1.4) + (i as f32) * 1.3);
+            let half_h = if active { 6.0 + (phase * 6.0).abs() } else { 4.5 };
+            s.draw_capsule(ocx + dx, ocy - half_h, ocx + dx, ocy + half_h, 2.2, TEXT_WHITE, 235);
+        }
+
+        s.text_centered(208, 196, c.state.label(), RasterHeight::Size16, FontWeight::Bold, orb_col);
+
+        let prev = c.preview_str();
+        let body = if prev.is_empty() { "Tap START to talk" } else { prev };
+        for (i, line) in wrap_text(body, 28, 2).iter().enumerate() {
+            s.text_centered(
+                208,
+                220 + (i as i32) * 20,
+                line,
+                RasterHeight::Size16,
+                FontWeight::Regular,
+                if prev.is_empty() { TEXT_MUTED } else { TEXT_WHITE },
+            );
+        }
+
+        // Bottom touch pills: START/STOP voice and WATCH/BT PODS audio route
+        let v_bg = if active { ACCENT_RED } else { ACCENT_EMERALD };
+        let v_fg = if active { TEXT_WHITE } else { BG_BLACK };
+        s.fill_rounded_rect(60, 282, 142, 46, 23.0, v_bg, 255);
+        s.text_centered(
+            131,
+            297,
+            if active { "STOP" } else { "START" },
+            RasterHeight::Size16,
+            FontWeight::Bold,
+            v_fg,
+        );
+
+        let is_bt = c.audio_route == AudioRoute::BtHeadset;
+        let r_bg = if is_bt { ACCENT_BLUE } else { CARD_HI };
+        s.fill_rounded_rect(214, 282, 142, 46, 23.0, r_bg, 255);
+        s.text_centered(
+            285,
+            297,
+            if is_bt { "BT PODS" } else { "WATCH" },
+            RasterHeight::Size16,
+            FontWeight::Bold,
+            TEXT_WHITE,
+        );
+
+        s.text_centered(208, 338, "TOP:VOICE  BOT:ROUTE", RasterHeight::Size16, FontWeight::Regular, TEXT_DIM);
+    }
+}
+
+fn format_bd_addr(a: [u8; 6]) -> String {
+    if a == [0; 6] {
+        return String::from("--:--:--:--:--:--");
+    }
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        a[5], a[4], a[3], a[2], a[1], a[0]
+    )
+}
+
+fn format_coord(deg_e7: i32, pos_hemi: char, neg_hemi: char, valid: bool) -> String {
+    if !valid {
+        return format!("--.----- {pos_hemi}");
+    }
+    let hemi = if deg_e7 >= 0 { pos_hemi } else { neg_hemi };
+    let abs = deg_e7.unsigned_abs();
+    let deg = abs / 10_000_000;
+    let frac5 = (abs % 10_000_000) / 100;
+    format!("{deg}.{frac5:05} {hemi}")
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+fn wrap_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_chars = 0usize;
+    for word in text.split_whitespace() {
+        let wlen = word.chars().count();
+        if cur_chars == 0 {
+            let take = truncate_str(word, max_chars);
+            cur.push_str(take);
+            cur_chars = take.chars().count();
+        } else if cur_chars + 1 + wlen <= max_chars {
+            cur.push(' ');
+            cur.push_str(word);
+            cur_chars += 1 + wlen;
+        } else {
+            lines.push(cur);
+            if lines.len() >= max_lines {
+                return lines;
+            }
+            cur = String::from(truncate_str(word, max_chars));
+            cur_chars = cur.chars().count();
+        }
+    }
+    if !cur.is_empty() && lines.len() < max_lines {
+        lines.push(cur);
+    }
+    lines
 }
 
 /// Crisp vector glyphs drawn inside each circular honeycomb app icon.
@@ -1210,6 +2074,46 @@ fn draw_app_icon(s: &mut Surface, app: WatchAppId, cx: f32, cy: f32, r: f32) {
             s.draw_capsule(cx + r * 0.15, cy - r * 0.72, cx - r * 0.32, cy + r * 0.05, 2.5, BG_BLACK, 255);
             s.draw_capsule(cx - r * 0.32, cy + r * 0.05, cx + r * 0.28, cy + r * 0.05, 2.5, BG_BLACK, 255);
             s.draw_capsule(cx + r * 0.28, cy + r * 0.05, cx - r * 0.15, cy + r * 0.72, 2.5, BG_BLACK, 255);
+        }
+        WatchAppId::Wifi => {
+            // Classic Wi-Fi dot + 3 concentric upward arcs
+            let oy = cy + r * 0.56;
+            s.fill_circle(cx, oy, r * 0.17, TEXT_WHITE, 255);
+            s.stroke_arc(cx, oy, r * 0.48, 2.4, 315.0, 90.0, TEXT_WHITE);
+            s.stroke_arc(cx, oy, r * 0.84, 2.4, 315.0, 90.0, TEXT_WHITE);
+            s.stroke_arc(cx, oy, r * 1.18, 2.4, 315.0, 90.0, TEXT_WHITE);
+        }
+        WatchAppId::Bluetooth => {
+            // Classic Bluetooth rune
+            s.draw_capsule(cx, cy - r * 0.82, cx, cy + r * 0.82, 2.0, TEXT_WHITE, 255);
+            s.draw_capsule(cx, cy - r * 0.82, cx + r * 0.56, cy - r * 0.34, 2.0, TEXT_WHITE, 255);
+            s.draw_capsule(cx + r * 0.56, cy - r * 0.34, cx - r * 0.50, cy + r * 0.42, 2.0, TEXT_WHITE, 255);
+            s.draw_capsule(cx, cy + r * 0.82, cx + r * 0.56, cy + r * 0.34, 2.0, TEXT_WHITE, 255);
+            s.draw_capsule(cx + r * 0.56, cy + r * 0.34, cx - r * 0.50, cy - r * 0.42, 2.0, TEXT_WHITE, 255);
+        }
+        WatchAppId::Gps => {
+            // Precision GPS crosshair & center fix dot
+            s.stroke_circle(cx, cy, r * 0.62, 2.5, BG_BLACK, 255);
+            s.fill_circle(cx, cy, r * 0.22, BG_BLACK, 255);
+            for deg in [0.0f32, 90.0, 180.0, 270.0] {
+                let (x0, y0) = Surface::polar(cx, cy, r * 0.62, deg);
+                let (x1, y1) = Surface::polar(cx, cy, r * 0.96, deg);
+                s.draw_capsule(x0, y0, x1, y1, 2.1, BG_BLACK, 255);
+            }
+        }
+        WatchAppId::ChatGpt => {
+            // Voice AI orb ring + 5-bar voice waveform
+            s.stroke_circle(cx, cy, r * 0.88, 1.8, TEXT_WHITE, 165);
+            let bars = [
+                (-0.50f32, 0.24f32),
+                (-0.25, 0.50),
+                (0.0, 0.72),
+                (0.25, 0.46),
+                (0.50, 0.22),
+            ];
+            for (bx, bh) in bars {
+                s.draw_capsule(cx + r * bx, cy - r * bh, cx + r * bx, cy + r * bh, 1.9, TEXT_WHITE, 255);
+            }
         }
         WatchAppId::Touch => {
             s.stroke_circle(cx, cy, r * 0.88, 2.4, BG_BLACK, 230);
@@ -1262,16 +2166,148 @@ mod tests {
 
     #[test]
     fn honeycomb_icons_stay_inside_round_dial() {
-        for scroll in [-26.0f32, 0.0, 26.0] {
+        assert_eq!(LAUNCHER_APPS.len(), 13);
+        for scroll in [LAUNCHER_SCROLL_MIN, 0.0, LAUNCHER_SCROLL_MAX] {
             let items = honeycomb_layout(scroll);
             assert_eq!(items.len(), LAUNCHER_APPS.len());
-            for item in items {
+            for item in &items {
                 let dx = item.cx - WATCH_CENTER;
                 let dy = item.cy - WATCH_CENTER;
                 let outer = sqrt_f32(dx * dx + dy * dy) + item.radius;
-                assert!(outer <= 207.0, "icon {:?} overflowed circular dial: {outer}", item.app);
+                assert!(outer <= 207.0, "icon {:?} overflowed circular dial at scroll={scroll}: {outer}", item.app);
             }
         }
+    }
+
+    #[test]
+    fn launcher_button_navigation_and_auto_scroll() {
+        let mut st = WatchState::new();
+        st.screen = Screen::Launcher;
+        let start = st.launcher_focus;
+        // Cycle through all 13 icons and verify wrap-around + auto-scroll clamping
+        for _ in 0..LAUNCHER_APPS.len() {
+            let act = st.handle_input(InputEvent::Button { id: ButtonId::Bottom, pressed: true });
+            assert!(matches!(act, Some(WatchAction::PlayHaptic { pattern: HapticPattern::Tick, .. })));
+            let _ = st.handle_input(InputEvent::Button { id: ButtonId::Bottom, pressed: false });
+            assert!((LAUNCHER_SCROLL_MIN..=LAUNCHER_SCROLL_MAX).contains(&st.launcher_scroll));
+            let focused = honeycomb_layout(st.launcher_scroll)
+                .into_iter()
+                .find(|i| i.index == st.launcher_focus)
+                .unwrap();
+            assert!((focused.cy - WATCH_CENTER).abs() <= 130.0);
+        }
+        assert_eq!(st.launcher_focus, start);
+    }
+
+    #[test]
+    fn wifi_bt_gps_chatgpt_interactions() {
+        let mut st = WatchState::new();
+
+        // Wi-Fi controls
+        st.screen = Screen::Wifi;
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 100, y: 275, pressure: 40 }),
+            Some(WatchAction::WifiScan)
+        );
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 208, y: 275, pressure: 40 }),
+            Some(WatchAction::WifiTestHttp)
+        );
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 316, y: 275, pressure: 40 }),
+            Some(WatchAction::WifiDisconnect)
+        );
+
+        // Bluetooth scan, device select/connect, and passkey confirm
+        st.screen = Screen::Bluetooth;
+        let mut pods = BtDeviceInfo {
+            addr: [0x22, 0x11, 0x90, 0x38, 0xC1, 0xA4],
+            class: BtDeviceClass::Headset,
+            transport: BtTransport::Classic,
+            rssi: -48,
+            ..BtDeviceInfo::default()
+        };
+        pods.set_name("AirPods Pro 3");
+        let mut kbd = BtDeviceInfo {
+            addr: [0x66, 0x55, 0x44, 0x26, 0x2C, 0xDC],
+            class: BtDeviceClass::Keyboard,
+            transport: BtTransport::Le,
+            rssi: -56,
+            ..BtDeviceInfo::default()
+        };
+        kbd.set_name("Keychron K3");
+        st.update_bt_devices(alloc::vec![pods, kbd]);
+
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 135, y: 300, pressure: 40 }),
+            Some(WatchAction::BtScan { start: true })
+        );
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 200, y: 200, pressure: 40 }),
+            Some(WatchAction::BtConnect { index: 1 })
+        );
+        assert_eq!(st.bt_selected, 1);
+
+        // Crown connects selected device
+        assert_eq!(
+            st.handle_input(InputEvent::Button { id: ButtonId::Crown, pressed: true }),
+            Some(WatchAction::BtConnect { index: 1 })
+        );
+        let _ = st.handle_input(InputEvent::Button { id: ButtonId::Crown, pressed: false });
+
+        // Passkey confirm overlay YES / NO
+        st.bt.confirm_active = true;
+        st.bt.passkey = 482_910;
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 130, y: 270, pressure: 40 }),
+            Some(WatchAction::BtConfirmPasskey { accept: true })
+        );
+        st.bt.confirm_active = true;
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 280, y: 270, pressure: 40 }),
+            Some(WatchAction::BtConfirmPasskey { accept: false })
+        );
+
+        // GPS toggle
+        st.screen = Screen::Gps;
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 208, y: 310, pressure: 40 }),
+            Some(WatchAction::GpsSetActive { active: true })
+        );
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 208, y: 310, pressure: 40 }),
+            Some(WatchAction::GpsSetActive { active: false })
+        );
+
+        // ChatGPT Voice login -> cancel -> voice start/stop -> audio route toggle
+        st.screen = Screen::ChatGpt;
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 208, y: 305, pressure: 40 }),
+            Some(WatchAction::ChatStartLogin)
+        );
+        st.chat.state = ChatState::WaitingForUser;
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 208, y: 305, pressure: 40 }),
+            Some(WatchAction::ChatCancelLogin)
+        );
+        st.chat.logged_in = true;
+        st.chat.state = ChatState::Idle;
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 130, y: 305, pressure: 40 }),
+            Some(WatchAction::ChatSetVoice { active: true })
+        );
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 130, y: 305, pressure: 40 }),
+            Some(WatchAction::ChatSetVoice { active: false })
+        );
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 280, y: 305, pressure: 40 }),
+            Some(WatchAction::ChatSetRoute(AudioRoute::BtHeadset))
+        );
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 280, y: 305, pressure: 40 }),
+            Some(WatchAction::ChatSetRoute(AudioRoute::Watch))
+        );
     }
 
     #[test]
@@ -1326,6 +2362,10 @@ mod tests {
             Screen::Stopwatch,
             Screen::Haptics,
             Screen::Battery,
+            Screen::Wifi,
+            Screen::Bluetooth,
+            Screen::Gps,
+            Screen::ChatGpt,
             Screen::Touch,
             Screen::Hardware,
             Screen::DisplayTest,
@@ -1339,5 +2379,25 @@ mod tests {
             // Center region must have non-zero drawn pixels
             assert!(surf.pixels.iter().any(|&p| p != 0), "screen {screen:?} drew nothing");
         }
+
+        // Also exercise BT passkey overlay and ChatGPT WaitingForUser + logged-in Speaking states
+        st.screen = Screen::Bluetooth;
+        st.bt.confirm_active = true;
+        st.bt.passkey = 123_456;
+        st.render(&mut surf);
+        assert_eq!(surf.pixels[0], 0);
+
+        st.screen = Screen::ChatGpt;
+        st.chat.logged_in = false;
+        st.chat.state = ChatState::WaitingForUser;
+        st.chat.set_user_code("WXYZ-1234");
+        st.render(&mut surf);
+        assert_eq!(surf.pixels[0], 0);
+
+        st.chat.logged_in = true;
+        st.chat.state = ChatState::Speaking;
+        st.chat.set_preview("Hello from Oscar Watch!");
+        st.render(&mut surf);
+        assert_eq!(surf.pixels[0], 0);
     }
 }

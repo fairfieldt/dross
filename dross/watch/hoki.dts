@@ -56,22 +56,37 @@
 
 		modem_region@86800000 {
 			no-map;
-			reg = <0x0 0x86800000 0x0 0x01e00000>;
+			reg = <0x0 0x86800000 0x0 0x01f00000>;
 		};
 
-		adsp_fw_region@88600000 {
+		adsp_fw_region@88700000 {
 			no-map;
-			reg = <0x0 0x88600000 0x0 0x02000000>;
+			reg = <0x0 0x88700000 0x0 0x02000000>;
 		};
 
-		wcnss_fw_region@8a600000 {
+		wcnss_fw_region@8b000000 {
 			no-map;
-			reg = <0x0 0x8a600000 0x0 0x00a00000>;
+			reg = <0x0 0x8b000000 0x0 0x00900000>;
 		};
 
 		splash_region@90000000 {
 			no-map;
 			reg = <0x0 0x90000000 0x0 0x01400000>;
+		};
+
+		rmtfs_region@bfb00000 {
+			no-map;
+			reg = <0x0 0xbfb00000 0x0 0x00200000>;
+		};
+
+		mba_fw_region@bfd00000 {
+			no-map;
+			reg = <0x0 0xbfd00000 0x0 0x00100000>;
+		};
+
+		wlan_dma_region@bfe00000 {
+			no-map;
+			reg = <0x0 0xbfe00000 0x0 0x00100000>;
 		};
 
 		dsi_dma_region@bff20000 {

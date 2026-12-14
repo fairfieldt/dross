@@ -75,22 +75,11 @@ HOKI_AUDIO_GRANTS = (
     '@resource/hoki-dig-codec=resource/hoki-dig-codec %hoki-dig-codec-base=$hoki-dig-codec-base %hoki-dig-codec-size=$hoki-dig-codec-size '
     '@resource/hoki-pronto-pmu=resource/hoki-pronto-pmu %hoki-pronto-pmu-base=$hoki-pronto-pmu-base %hoki-pronto-pmu-size=$hoki-pronto-pmu-size '
     '@resource/hoki-i2c2=resource/hoki-i2c2 %hoki-i2c2-base=$hoki-i2c2-base %hoki-i2c2-size=$hoki-i2c2-size '
-    '@resource/hoki-i2c3=resource/hoki-i2c3 %hoki-i2c3-base=$hoki-i2c3-base %hoki-i2c3-size=$hoki-i2c3-size '
-    '@resource/hoki-gpio8=resource/hoki-gpio8 %hoki-gpio8-base=$hoki-gpio8-base %hoki-gpio8-size=$hoki-gpio8-size '
-    '@resource/hoki-gpio9=resource/hoki-gpio9 %hoki-gpio9-base=$hoki-gpio9-base %hoki-gpio9-size=$hoki-gpio9-size '
-    '@resource/hoki-gpio10=resource/hoki-gpio10 %hoki-gpio10-base=$hoki-gpio10-base %hoki-gpio10-size=$hoki-gpio10-size '
-    '@resource/hoki-gpio11=resource/hoki-gpio11 %hoki-gpio11-base=$hoki-gpio11-base %hoki-gpio11-size=$hoki-gpio11-size '
-    '@resource/hoki-gpio61=resource/hoki-gpio61 %hoki-gpio61-base=$hoki-gpio61-base %hoki-gpio61-size=$hoki-gpio61-size '
     '@resource/hoki-gpio6=resource/hoki-gpio6 %hoki-gpio6-base=$hoki-gpio6-base %hoki-gpio6-size=$hoki-gpio6-size '
     '@resource/hoki-gpio7=resource/hoki-gpio7 %hoki-gpio7-base=$hoki-gpio7-base %hoki-gpio7-size=$hoki-gpio7-size '
     '@resource/hoki-gpio12=resource/hoki-gpio12 %hoki-gpio12-base=$hoki-gpio12-base %hoki-gpio12-size=$hoki-gpio12-size '
     '@resource/hoki-gpio13=resource/hoki-gpio13 %hoki-gpio13-base=$hoki-gpio13-base %hoki-gpio13-size=$hoki-gpio13-size '
-    '@resource/hoki-gpio40=resource/hoki-gpio40 %hoki-gpio40-base=$hoki-gpio40-base %hoki-gpio40-size=$hoki-gpio40-size '
-    '@resource/hoki-gpio43=resource/hoki-gpio43 %hoki-gpio43-base=$hoki-gpio43-base %hoki-gpio43-size=$hoki-gpio43-size '
-    '@resource/hoki-gpio44=resource/hoki-gpio44 %hoki-gpio44-base=$hoki-gpio44-base %hoki-gpio44-size=$hoki-gpio44-size '
     '@resource/hoki-gpio68=resource/hoki-gpio68 %hoki-gpio68-base=$hoki-gpio68-base %hoki-gpio68-size=$hoki-gpio68-size '
-    '@resource/hoki-gpio72=resource/hoki-gpio72 %hoki-gpio72-base=$hoki-gpio72-base %hoki-gpio72-size=$hoki-gpio72-size '
-    '@resource/hoki-gpio73=resource/hoki-gpio73 %hoki-gpio73-base=$hoki-gpio73-base %hoki-gpio73-size=$hoki-gpio73-size '
     '@resource/hoki-gpio76=resource/hoki-gpio76 %hoki-gpio76-base=$hoki-gpio76-base %hoki-gpio76-size=$hoki-gpio76-size '
     '@resource/hoki-gpio77=resource/hoki-gpio77 %hoki-gpio77-base=$hoki-gpio77-base %hoki-gpio77-size=$hoki-gpio77-size '
     '@resource/hoki-gpio78=resource/hoki-gpio78 %hoki-gpio78-base=$hoki-gpio78-base %hoki-gpio78-size=$hoki-gpio78-size '
@@ -106,12 +95,29 @@ HOKI_AUDIO_GRANTS = (
     '@resource/hoki-smem=resource/hoki-smem %hoki-smem-base=$hoki-smem-base %hoki-smem-size=$hoki-smem-size '
     '@resource/hoki-adsp-fw=resource/hoki-adsp-fw %hoki-adsp-fw-base=$hoki-adsp-fw-base %hoki-adsp-fw-size=$hoki-adsp-fw-size '
     '@resource/hoki-wcnss-fw=resource/hoki-wcnss-fw %hoki-wcnss-fw-base=$hoki-wcnss-fw-base %hoki-wcnss-fw-size=$hoki-wcnss-fw-size '
+    '@resource/hoki-wcnss-mmio=resource/hoki-wcnss-mmio %hoki-wcnss-mmio-base=$hoki-wcnss-mmio-base %hoki-wcnss-mmio-size=$hoki-wcnss-mmio-size '
+    '@resource/hoki-wlan-dma=resource/hoki-wlan-dma %hoki-wlan-dma-base=$hoki-wlan-dma-base %hoki-wlan-dma-size=$hoki-wlan-dma-size '
+    '@resource/hoki-uart6=resource/hoki-uart6 %hoki-uart6-base=$hoki-uart6-base %hoki-uart6-size=$hoki-uart6-size '
+    '@resource/hoki-uart6-clk=resource/hoki-uart6-clk %hoki-uart6-clk-base=$hoki-uart6-clk-base %hoki-uart6-clk-size=$hoki-uart6-clk-size '
+    '@resource/hoki-gpio20=resource/hoki-gpio20 %hoki-gpio20-base=$hoki-gpio20-base %hoki-gpio20-size=$hoki-gpio20-size '
+    '@resource/hoki-gpio21=resource/hoki-gpio21 %hoki-gpio21-base=$hoki-gpio21-base %hoki-gpio21-size=$hoki-gpio21-size '
+    '@resource/hoki-gpio22=resource/hoki-gpio22 %hoki-gpio22-base=$hoki-gpio22-base %hoki-gpio22-size=$hoki-gpio22-size '
+    '@resource/hoki-gpio23=resource/hoki-gpio23 %hoki-gpio23-base=$hoki-gpio23-base %hoki-gpio23-size=$hoki-gpio23-size '
+    '@resource/hoki-gpio47=resource/hoki-gpio47 %hoki-gpio47-base=$hoki-gpio47-base %hoki-gpio47-size=$hoki-gpio47-size '
+    '@resource/hoki-gpio57=resource/hoki-gpio57 %hoki-gpio57-base=$hoki-gpio57-base %hoki-gpio57-size=$hoki-gpio57-size '
+    '@resource/hoki-mss-q6=resource/hoki-mss-q6 %hoki-mss-q6-base=$hoki-mss-q6-base %hoki-mss-q6-size=$hoki-mss-q6-size '
+    '@resource/hoki-mss-rmb=resource/hoki-mss-rmb %hoki-mss-rmb-base=$hoki-mss-rmb-base %hoki-mss-rmb-size=$hoki-mss-rmb-size '
+    '@resource/hoki-mss-halt=resource/hoki-mss-halt %hoki-mss-halt-base=$hoki-mss-halt-base %hoki-mss-halt-size=$hoki-mss-halt-size '
+    '@resource/hoki-mss-rst=resource/hoki-mss-rst %hoki-mss-rst-base=$hoki-mss-rst-base %hoki-mss-rst-size=$hoki-mss-rst-size '
+    '@resource/hoki-mba-fw=resource/hoki-mba-fw %hoki-mba-fw-base=$hoki-mba-fw-base %hoki-mba-fw-size=$hoki-mba-fw-size '
+    '@resource/hoki-rmtfs-buf=resource/hoki-rmtfs-buf %hoki-rmtfs-buf-base=$hoki-rmtfs-buf-base %hoki-rmtfs-buf-size=$hoki-rmtfs-buf-size '
+    '@resource/hoki-modem-fw=resource/hoki-modem-fw %hoki-modem-fw-base=$hoki-modem-fw-base %hoki-modem-fw-size=$hoki-modem-fw-size '
     '@resource/hoki-dsi-dma=resource/hoki-dsi-dma %hoki-dsi-dma-base=$hoki-dsi-dma-base %hoki-dsi-dma-size=$hoki-dsi-dma-size '
     '@resource/hoki-audio-dma=resource/hoki-audio-dma %hoki-audio-dma-base=$hoki-audio-dma-base %hoki-audio-dma-size=$hoki-audio-dma-size'
 )
 
 
-def init_conf(qemu: bool) -> str:
+def init_conf(qemu: bool, wifi_ssid: str = '', wifi_pass: str = '') -> str:
     if qemu:
         return (
             'channel pmic\n'
@@ -131,16 +137,33 @@ def init_conf(qemu: bool) -> str:
             '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'
             'sleep 315360000000\n'
         )
+    wifi_args = ''
+    if wifi_ssid:
+        wifi_args += f' %wifi-ssid={wifi_ssid}'
+    if wifi_pass:
+        wifi_args += f' %wifi-pass={wifi_pass}'
     return (
         'channel pmic\n'
         'channel pmic_input\n'
         'channel input\n'
         'channel audio\n'
+        'channel audio_pcm\n'
+        'channel eth\n'
+        'channel wifi\n'
+        'channel wifi_probe\n'
+        'channel bt\n'
+        'channel gps\n'
+        'channel net_ready\n'
+        'channel net_connect\n'
+        'channel net_dns\n'
+        'channel chat\n'
         f'service hoki-pmicd @pmic=pmic @pmic_input=pmic-input @resource/system=resource/system %boot-epoch=$boot-epoch {HOKI_PMIC_GRANTS}\n'
         f'service hoki-inputd @input=input @pmic_input=pmic-input {HOKI_INPUT_GRANTS}\n'
         f'service hoki-usbd {HOKI_USB_GRANTS}\n'
-        f'service hoki-audiod @audio=audio {HOKI_AUDIO_GRANTS}\n'
-        f'service oscar-watch @display=display @pmic=pmic @input=input @audio=audio {HOKI_WATCH_DSI_GRANTS} '
+        f'service hoki-audiod @audio=audio @audio_pcm=audio-pcm @eth=ethernet @wifi=wifi @wifi_probe=wifi-probe @bt=bt @gps=gps %boot-epoch=$boot-epoch{wifi_args} {HOKI_AUDIO_GRANTS}\n'
+        'native unix-netd @eth=ethernet @net_ready=ready @net_connect=native/connect @net_dns=native/resolver %dhcp=1\n'
+        'service hoki-chatd @net_ready=ready @net_connect=native/connect @net_dns=native/resolver @chat=chat @audio_pcm=audio-pcm @wifi_probe=wifi-probe %boot-epoch=$boot-epoch\n'
+        f'service oscar-watch @display=display @pmic=pmic @input=input @audio=audio @wifi=wifi @bt=bt @gps=gps @chat=chat {HOKI_WATCH_DSI_GRANTS} '
         '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'
         'sleep 315360000000\n'
     )
@@ -195,6 +218,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True, help='output directory')
     parser.add_argument('--qemu', action='store_true', help='build QEMU virtio-gpu watch image instead of physical Hoki')
+    parser.add_argument('--wifi-ssid', default=os.environ.get('HOKI_WIFI_SSID', ''), help='optional auto-connect Wi-Fi SSID')
+    parser.add_argument('--wifi-pass', default=os.environ.get('HOKI_WIFI_PASS', ''), help='optional auto-connect Wi-Fi passphrase')
     parser.add_argument('--source-sha', default='0' * 40)
     args = parser.parse_args()
 
@@ -203,16 +228,27 @@ def main():
     stage = ROOT / 'target/hoki-stage'
     stage.mkdir(parents=True, exist_ok=True)
 
-    # 1. Build userspace binaries (init, hoki-pmicd, hoki-inputd, hoki-usbd, hoki-audiod, oscar-watch, optional virtiod)
+    # 1. Build userspace binaries (init, hoki-pmicd, hoki-inputd, hoki-usbd, hoki-audiod, oscar-watch, hoki-chatd, unix-netd)
     user_bins = ['-p', 'init', '-p', 'hoki-hw', '--features', 'hoki-hw/native',
                  '--bin', 'init', '--bin', 'hoki-pmicd', '--bin', 'hoki-inputd', '--bin', 'hoki-usbd', '--bin', 'hoki-audiod']
     if args.qemu:
         user_bins += ['-p', 'virtiod', '--features', 'virtiod/native', '--bin', 'virtiod']
     run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none',
          '--config', 'profile.release.debug=0', *user_bins])
+    desktop_tools = ROOT / 'desktop/tools'
+    desktop_env = dict(
+        os.environ,
+        CC_aarch64_unknown_none=str(desktop_tools / 'cc-native-aarch64'),
+        AR_aarch64_unknown_none=str(desktop_tools / 'ar-native'),
+    )
+    watch_bins = ['--bin', 'oscar-watch'] if args.qemu else ['--bin', 'oscar-watch', '--bin', 'hoki-chatd']
     run(['cargo', 'build', '--manifest-path', 'desktop/Cargo.toml', '--release',
          '--target', 'aarch64-unknown-none', '--config', 'profile.release.debug=0',
-         '-p', 'oscar-watch', '--features', 'native', '--bin', 'oscar-watch'])
+         '-p', 'oscar-watch', '--features', 'native', *watch_bins], env=desktop_env)
+
+    netd_src = ROOT / 'unix/target/aarch64/native/aarch64-unknown-none/release/unix-netd'
+    if not args.qemu and not netd_src.exists():
+        run([sys.executable, 'netstack3/build-netd.py', '--arch', 'aarch64'])
 
     user_rel = ROOT / 'target/aarch64-unknown-none/release'
     desktop_rel = ROOT / 'desktop/target/aarch64-unknown-none/release'
@@ -242,8 +278,13 @@ def main():
     if args.qemu:
         virtiod_elf = module(user_rel / 'virtiod', 'virtiod')
         modules.append(f'virtiod={virtiod_elf}')
+    else:
+        netd_elf = module(netd_src, 'unix-netd')
+        chatd_elf = module(desktop_rel / 'hoki-chatd', 'hoki-chatd')
+        modules.append(f'unix-netd={netd_elf}')
+        modules.append(f'hoki-chatd={chatd_elf}')
 
-    conf = init_conf(args.qemu)
+    conf = init_conf(args.qemu, wifi_ssid=args.wifi_ssid, wifi_pass=args.wifi_pass)
     (out / 'init.conf').write_text(conf)
 
     # 3. Pack compressed module bundle

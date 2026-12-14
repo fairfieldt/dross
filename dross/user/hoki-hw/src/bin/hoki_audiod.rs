@@ -20,7 +20,8 @@
 
 extern crate alloc;
 
-use alloc::format;
+use alloc::{format, string::String, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 use dross_rt::{
     Error, Handle,
     abi::{io, vm},
@@ -38,18 +39,63 @@ use hoki_hw::{
         AprHeader, LPASS_CLK_ID_INTERNAL_DIGITAL_CODEC_CORE, LPASS_CLK_ID_QUAD_MI2S_IBIT,
         LPASS_CLK_ID_TER_MI2S_IBIT, PERIOD_BYTES, SAMPLE_RATE,
     },
+    bt_watch::{
+        BT_REQ_BYTES, BtDeviceInfo, BtRequest, BtState, BtTelemetry, BtWatch, BtWatchEvent,
+        ScoFormat,
+    },
+    gnss_client::{
+        GPS_REQ_BYTES, GPS_STATE_BOOTING, GPS_STATE_FAILED, GPS_STATE_OFF, GPS_STATE_SEARCHING,
+        GnssClient, GpsRequest,
+        GpsSnapshot, LOCAL_NODE, MODEM_SMD_CHANNEL, MODEM_SMD_EDGE, MODEM_SMD_IPC_BIT,
+        MODEM_SMEM_HOST, MODEM_SMP2P_INBOUND_ITEM, MODEM_SMP2P_IPC_BIT, MODEM_SMP2P_OUTBOUND_ITEM,
+        ModemSmp2p,
+    },
+    mss_q6v5::{self, MssError, MssRegs},
     pn544_nfc::{self, NfcBus, PN544_I2C_ADDR},
-    protocol::{AUDIO_REQ_BYTES, AudioRequest, AudioTelemetry},
+    protocol::{
+        AUDIO_REQ_BYTES, AudioRequest, AudioTelemetry, PCM_HEADER_BYTES, PCM_MAGIC,
+        PCM_OP_MIC_FRAME, PCM_OP_SET_ROUTE, PCM_OP_SET_STREAMING, PCM_OP_SPK_FRAME,
+        WIFI_REQ_BYTES, WifiLinkStage, WifiRequest, WifiTelemetry,
+    },
     qup_i2c::{I2cError, QupI2c, QupRegs},
     qup_spi::{QupSpi, QupSpiRegs},
-    sdhci_emmc::{self, Fat16, SDHCI_REG_OFFSET, SdhciEmmc, SdhciRegs},
+    sdhci_emmc::{self, Ext4Ro, Fat16, SDHCI_REG_OFFSET, SdhciEmmc, SdhciRegs},
     smd::{
-        self, APCS_IPC_ADSP_BIT, APCS_IPC_RPM_BIT, APCS_IPC_WCNSS_BIT, HCI_RESET_CMD,
-        SMD_EDGE_ADSP, SMD_EDGE_RPM, SMD_EDGE_WCNSS, SMEM_AUX_FLAG, SMEM_HOST_ADSP,
-        SMEM_HOST_GLOBAL, SMEM_HOST_WCNSS, SmdChannel, SmemAccess, WCNSS_VERSION_REQ,
+        self, APCS_IPC_ADSP_BIT, APCS_IPC_RPM_BIT, APCS_IPC_WCNSS_BIT, SMD_EDGE_ADSP,
+        SMD_EDGE_RPM, SMD_EDGE_WCNSS, SMEM_AUX_FLAG, SMEM_HOST_ADSP, SMEM_HOST_GLOBAL,
+        SMEM_HOST_WCNSS, SmdChannel, SmemAccess, WCNSS_CBC_COMPLETE_IND, WCNSS_DOWNLOAD_NV_RESP,
+        WCNSS_NV_FRAGMENT_SIZE, WCNSS_VERSION_REQ,
     },
     tfa9897::{self, TFA9897_I2C_ADDR, TfaBus, TfaStatus},
+    uartdm::{
+        self, GCC_BLSP2_UART2_APPS_CBCR, GCC_BLSP2_UART2_CFG_RCGR, GCC_BLSP2_UART2_CMD_RCGR,
+        GCC_BLSP2_UART2_D, GCC_BLSP2_UART2_M, GCC_BLSP2_UART2_N, UartDm, UartDmRegs,
+    },
+    wcn36xx::{
+        ChipVariant,
+        dxe::{DxeDma, DxeIo},
+        station::{
+            CHANNELS_2GHZ, CHANNELS_5GHZ_NON_DFS, HalTransport, Security, StationEvent,
+            StationState, Wcn36xxStation,
+        },
+    },
 };
+use oscar_ethernet::{Info as EthInfo, Link as EthLink, MAX_PACKET as ETH_MAX_PACKET, Packet as EthPacket};
+use qca_bt::{
+    startup::{Config as QcaStartupConfig, Startup as QcaStartup, Step as QcaStep},
+    tlv::PatchHeader,
+};
+use qcom_ipc::smp2p;
+use qcom_loc::session::Config as LocConfig;
+use qcom_rmtfs::{image::Images as RmtfsImages, plan::Geometry as RmtfsGeometry, service::Service as RmtfsService};
+use wcn3990::file_service::Memory as RmtfsMemory;
+
+static STOP_WORKERS: AtomicBool = AtomicBool::new(false);
+static WIFI_STOPPED: AtomicBool = AtomicBool::new(true);
+static BT_STOPPED: AtomicBool = AtomicBool::new(true);
+static GNSS_STOPPED: AtomicBool = AtomicBool::new(true);
+
+const PAS_ID_MODEM: u64 = 5;
 
 dross_rt::main!(main);
 
@@ -325,6 +371,16 @@ impl AudioHw {
             ch.close(&mut self.smem);
         }
         let _ = sys::secure_firmware(self.pas_h, PAS_OP_SHUTDOWN, PAS_ID_ADSP, 0, 0, 0);
+        STOP_WORKERS.store(true, Ordering::SeqCst);
+        for _ in 0..120 {
+            if WIFI_STOPPED.load(Ordering::SeqCst)
+                && BT_STOPPED.load(Ordering::SeqCst)
+                && GNSS_STOPPED.load(Ordering::SeqCst)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
         if self.wcnss_booted {
             if let Some(ch) = self.smd_bt.as_mut() {
                 ch.close(&mut self.smem);
@@ -625,6 +681,23 @@ impl AudioHw {
         }
     }
 
+    fn play_pcm_16k(&mut self, pcm_bytes: &[u8]) {
+        if !self.asm_rx_open || !self.tfa_present || pcm_bytes.is_empty() {
+            return;
+        }
+        let chunk_len = pcm_bytes.len().min(32_768);
+        nc_write_bytes(self.dma_va, DMA_SPK_OFF, &pcm_bytes[..chunk_len]);
+        if let Some(i2c2) = self.i2c2_va {
+            let mut tfa = I2cTfa(QupI2c::new(MappedQup { base: i2c2 }, 19_200_000, 100_000));
+            let _ = tfa9897::set_power(&mut tfa, true);
+        }
+        self.write_seq = self.write_seq.wrapping_add(1).max(1);
+        let t = self.next_token();
+        let spk_phys = self.dma_phys.wrapping_add(DMA_SPK_OFF as u32);
+        let pkt = adsp_audio::cmd_asm_write(t, spk_phys, self.asm_map_handle, chunk_len as u32, self.write_seq);
+        let _ = self.send_apr_wait(&pkt, ASM_DATA_EVENT_WRITE_DONE_V2, 500);
+    }
+
     fn issue_next_read(&mut self) {
         if !self.asm_open || self.read_in_flight {
             return;
@@ -640,9 +713,10 @@ impl AudioHw {
         }
     }
 
-    fn poll_pcm(&mut self) -> Option<adsp_audio::PcmMetrics> {
+    fn poll_pcm(&mut self, pcm_out: Option<&mut [u8; PERIOD_BYTES]>) -> Option<adsp_audio::PcmMetrics> {
         let ch = self.smd_apr.as_mut()?;
         let mut got = None;
+        let mut pcm_slot = pcm_out;
         while let Some(rx) = ch.recv_packet(&mut self.smem) {
             if let Some(h) = AprHeader::parse(&rx)
                 && h.opcode == ASM_DATA_EVENT_READ_DONE_V2
@@ -661,6 +735,9 @@ impl AudioHw {
                 }
                 let mut pcm = [0u8; PERIOD_BYTES];
                 nc_read_bytes(self.dma_va, DMA_PCM_OFF, &mut pcm);
+                if let Some(dst) = pcm_slot.as_deref_mut() {
+                    dst.copy_from_slice(&pcm);
+                }
                 let metrics = adsp_audio::analyze_pcm_le16(&pcm);
                 if matches!(self.read_seq, 1 | 2 | 25 | 50 | 100) {
                     let s0 = i16::from_le_bytes([pcm[0], pcm[1]]);
@@ -849,7 +926,11 @@ fn boot_wcnss_pronto<R: SdhciRegs>(
     if sys::secure_firmware(hw.pas_h, PAS_OP_INIT_IMAGE, PAS_ID_WCNSS, 0, 0, 0).is_err() {
         return;
     }
-    if sys::secure_firmware(hw.pas_h, PAS_OP_MEM_SETUP, PAS_ID_WCNSS, 0, 0, 0).is_err() {
+    // Lock the WCNSS ELF segments + 1 guard page (0x5f_2000 for Pronto v1.5.1.2) via TZ PAS,
+    // leaving Pronto's trailing BMU external DDR PDU pool (starting at +0x5f_2000) outside the
+    // BIMC XPU lock so Pronto DXE can DMA into DDR without triggering A2XB SLVERR.
+    let pas_span = ((span as u64) + 0x1fff) & !0xfff;
+    if sys::secure_firmware(hw.pas_h, PAS_OP_MEM_SETUP, PAS_ID_WCNSS, pas_span, 0, 0).is_err() {
         return;
     }
     let mut loaded = 0usize;
@@ -909,13 +990,30 @@ fn boot_wcnss_pronto<R: SdhciRegs>(
                     &rsp_str[..rsp_str.len().min(16)]
                 );
             };
-            send_rpm("ldoa12(1.8V)", &smd::build_rpm_ldo_enable_packet(1, 12, 1_800_000));
-            send_rpm("ldoa5(1.3V)", &smd::build_rpm_ldo_enable_packet(2, 5, 1_300_000));
-            send_rpm("ldoa13(1.8V)", &smd::build_rpm_ldo_enable_packet(3, 13, 1_800_000));
-            send_rpm("ldoa9(1.8V)", &smd::build_rpm_ldo_enable_packet(4, 9, 1_800_000));
-            send_rpm("clk0#0(cxo)", &smd::build_rpm_clk_enable_packet(5, b"clk0", 0, true));
-            send_rpm("clka#4(rf1)", &smd::build_rpm_clk_enable_packet(6, b"clka", 4, true));
-            send_rpm("clk1#1(snoc)", &smd::build_rpm_bus_clk_packet(7, b"clk1", 1, 200_000));
+            let mut mid = 1u32;
+            let mut next_id = || {
+                let id = mid;
+                mid += 1;
+                id
+            };
+            // Vote PM660 LDOs in HPM (`swen=1, uv, ip, lsmd=1`) for BOTH Active (0) and Sleep (1) sets.
+            for set in [0u32, 1u32] {
+                send_rpm("ldoa12(1.8V)", &smd::build_rpm_reg_hpm_packet(next_id(), set, b"ldoa", 12, 1_800_000, 100));
+                send_rpm("ldoa5(1.3V)", &smd::build_rpm_reg_hpm_packet(next_id(), set, b"ldoa", 5, 1_300_000, 200));
+                send_rpm("ldoa13(1.8V)", &smd::build_rpm_reg_hpm_packet(next_id(), set, b"ldoa", 13, 1_800_000, 100));
+                send_rpm("smpa5(bt1.35V)", &smd::build_rpm_reg_enable_ipeak_packet(next_id(), b"smpa", 5, 1_352_000, 100));
+                // `clka` (`QCOM_SMD_RPM_CLK_BUF_A`: rf_clk1 #4, rf_clk2 #5) requires `b"swen"`, NOT `b"Enab"`!
+                send_rpm("clk0#0(cxo)", &smd::build_rpm_kvp_u32_packet(next_id(), set, b"clk0", 0, b"Enab", 1));
+                send_rpm("clka#4(rf1)", &smd::build_rpm_kvp_u32_packet(next_id(), set, b"clka", 4, b"swen", 1));
+                send_rpm("clka#5(rf2)", &smd::build_rpm_kvp_u32_packet(next_id(), set, b"clka", 5, b"swen", 1));
+                send_rpm("clk1#0(pcnoc)", &smd::build_rpm_kvp_u32_packet(next_id(), set, b"clk1", 0, b"KHz\0", 100_000));
+                send_rpm("clk1#1(snoc)", &smd::build_rpm_kvp_u32_packet(next_id(), set, b"clk1", 1, b"KHz\0", 200_000));
+                send_rpm("clk2#0(bimc)", &smd::build_rpm_kvp_u32_packet(next_id(), set, b"clk2", 0, b"KHz\0", 400_000));
+            }
+            send_rpm("ldoa9(1.8V)", &smd::build_rpm_ldo_enable_ma_packet(next_id(), 9, 1_800_000, 50));
+            send_rpm("smpa6(vddmss)", &hoki_hw::mss_q6v5::build_rpm_smps_level_packet(next_id(), 6, 0x180));
+            send_rpm("smpa2(vddmx)", &hoki_hw::mss_q6v5::build_rpm_smps_level_packet(next_id(), 2, 0x180));
+            send_rpm("smpa1(vddcx)", &hoki_hw::mss_q6v5::build_rpm_smps_level_packet(next_id(), 1, 0x180));
         }
     }
 
@@ -927,16 +1025,62 @@ fn boot_wcnss_pronto<R: SdhciRegs>(
         }
     }
 
+    // Locate factory-calibrated `WCNSS_qcom_wlan_nv.bin` on the watch's own `persist` / `vendor` ext4 partitions.
+    let mut wlan_nv: Option<Vec<u8>> = None;
+    for (part, paths) in [
+        ("persist", &["WCNSS_qcom_wlan_nv.bin", "wlan/prima/WCNSS_qcom_wlan_nv.bin"][..]),
+        (
+            "vendor",
+            &[
+                "firmware/wlan/prima/WCNSS_qcom_wlan_nv.bin",
+                "etc/wifi/WCNSS_qcom_wlan_nv.bin",
+                "firmware/WCNSS_qcom_wlan_nv.bin",
+            ][..],
+        ),
+    ] {
+        if wlan_nv.is_some() {
+            break;
+        }
+        if let Ok((start, _)) = sdhci_emmc::find_gpt_partition(emmc, part) {
+            match Ext4Ro::mount(emmc, start) {
+                Ok(fs) => {
+                    for p in paths {
+                        if let Ok(data) = fs.read_path(emmc, p, 256 * 1024) {
+                            println!(
+                                "hoki-audiod: loaded {part}:/{p} ({} bytes, hdr={:02x?})",
+                                data.len(),
+                                &data[..data.len().min(12)]
+                            );
+                            wlan_nv = Some(data);
+                            break;
+                        }
+                    }
+                    if wlan_nv.is_none() {
+                        if let Ok(root) = fs.list_dir(emmc, 2) {
+                            let names: Vec<_> = root.into_iter().take(16).map(|(n, _, _)| n).collect();
+                            println!("hoki-audiod: ext4 {part}:/ = {names:?}");
+                        }
+                    }
+                }
+                Err(e) => println!("hoki-audiod: ext4 mount {part} err={e:?}"),
+            }
+        }
+    }
+
     // Configure Pronto Iris PMU XO (0x0a21_b000 + 0x1004) + WCNSS_SPARE_NVBIN_DLND (+0x1088 bit 25)
     // matching Linux qcom_wcnss.c `wcnss_configure_iris` + `wcnss_indicate_nv_download`.
     if let Some(pmu_base) = map_physical(boot, "hoki-pronto-pmu") {
         let pmu_cfg = pmu_base + 0x1004;
         let spare_out = pmu_base + 0x1088;
+        let pmu_init = io::read32(pmu_cfg);
         io::write32(pmu_cfg, 0);
+        io::device_fence();
         let mut val: u32 = (1 << 5) | (1 << 4); // GC_BUS_MUX_SEL_TOP | IRIS_XO_EN (XO_MODE=0 = 19.2MHz)
         io::write32(pmu_cfg, val);
+        io::device_fence();
         val |= 1 << 7; // IRIS_RESET
         io::write32(pmu_cfg, val);
+        io::device_fence();
         for _ in 0..100_000 {
             if (io::read32(pmu_cfg) & (1 << 8)) == 0 {
                 break;
@@ -945,8 +1089,10 @@ fn boot_wcnss_pronto<R: SdhciRegs>(
         }
         val &= !(1 << 7);
         io::write32(pmu_cfg, val);
+        io::device_fence();
         val |= 1 << 3; // IRIS_XO_CFG
         io::write32(pmu_cfg, val);
+        io::device_fence();
         for _ in 0..100_000 {
             if (io::read32(pmu_cfg) & (1 << 6)) == 0 {
                 break;
@@ -955,21 +1101,23 @@ fn boot_wcnss_pronto<R: SdhciRegs>(
         }
         val &= !((1 << 5) | (1 << 3));
         io::write32(pmu_cfg, val);
-        // Leave WCNSS_SPARE_NVBIN_DLND (bit 25) clear so Pronto uses its built-in NV defaults
-        // and brings WLAN_CTRL / BT SMD channels up without stalling for an external NV file.
-        let sp = io::read32(spare_out) & !(1 << 25);
+        let sp = if wlan_nv.is_some() {
+            io::read32(spare_out) | (1 << 25)
+        } else {
+            io::read32(spare_out) & !(1 << 25)
+        };
         io::write32(spare_out, sp);
         io::device_fence();
         thread::sleep(Duration::from_millis(20));
         println!(
-            "hoki-audiod: Pronto Iris PMU configured (pmu_cfg={:#x}, spare={:#x})",
+            "hoki-audiod: Pronto Iris PMU configured (init={pmu_init:#x} pmu_cfg={:#x}, spare={:#x})",
             io::read32(pmu_cfg),
             io::read32(spare_out)
         );
     }
 
     println!(
-        "hoki-audiod: loaded WCNSS.MDT (min_pa={min_pa:#x} span={span:#x}) + {} segs ({} KiB); calling PAS_AUTH_AND_RESET(6)...",
+        "hoki-audiod: loaded WCNSS.MDT (min_pa={min_pa:#x} span={span:#x} pas_sz={pas_span:#x}) + {} segs ({} KiB); calling PAS_AUTH_AND_RESET(6)...",
         segs.len(),
         loaded / 1024
     );
@@ -983,6 +1131,7 @@ fn boot_wcnss_pronto<R: SdhciRegs>(
         hw.smem.fence();
         hw.smem.ring_ipc(1 << 19); // qcom,smsm ipc-3 (wcnss)
     }
+    let _ = sys::vm_unmap(wcnss_va, wcnss_sz);
     if let Err(e) = sys::secure_firmware(hw.pas_h, PAS_OP_AUTH_AND_RESET, PAS_ID_WCNSS, 0, 0, 0) {
         println!("hoki-audiod: WCNSS PAS_AUTH_AND_RESET(6) failed: {e:?}");
         return;
@@ -1050,83 +1199,522 @@ fn boot_wcnss_pronto<R: SdhciRegs>(
                 }
                 thread::sleep(Duration::from_millis(5));
             }
+            // Download `WCNSS_qcom_wlan_nv.bin` over `WCNSS_CTRL` verbatim (`fw->data`, `fw->size`),
+            // matching Linux `drivers/soc/qcom/wcnss_ctrl.c:wcnss_download_nv`.
+            // Pronto replies with ONE 9-byte `WCNSS_DOWNLOAD_NV_RESP` (`status=1` -> expect CBC, `2` -> done).
+            if let Some(ref nv) = wlan_nv
+                && !nv.is_empty()
+            {
+                let payload = &nv[..];
+                let mut off = 0usize;
+                let mut seq = 0u16;
+                let mut nv_ok = true;
+                while off < payload.len() {
+                    let take = (payload.len() - off).min(WCNSS_NV_FRAGMENT_SIZE);
+                    let is_last = off + take >= payload.len();
+                    let pkt = smd::build_wcnss_nv_fragment(seq, is_last, &payload[off..off + take]);
+                    let mut sent = false;
+                    for _ in 0..200 {
+                        if ch.send_packet(&mut hw.smem, &pkt) {
+                            sent = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    if !sent {
+                        println!("hoki-audiod: WCNSS NV frag #{seq} TX FIFO full");
+                        nv_ok = false;
+                        break;
+                    }
+                    off += take;
+                    seq += 1;
+                    thread::sleep(Duration::from_millis(2));
+                }
+                let mut nv_rsp_st: Option<u8> = None;
+                let mut cbc_done = false;
+                if nv_ok {
+                    // Wait up to 4s for WCNSS_DOWNLOAD_NV_RESP (0x0100_0003) and WCNSS_CBC_COMPLETE_IND (0x0100_0004).
+                    for _ in 0..800 {
+                        while let Some(rx) = ch.recv_packet(&mut hw.smem) {
+                            let ty = if rx.len() >= 4 {
+                                u32::from_le_bytes(rx[0..4].try_into().unwrap())
+                            } else {
+                                0
+                            };
+                            if ty == WCNSS_DOWNLOAD_NV_RESP {
+                                let st = rx.get(8).copied().unwrap_or(0xff);
+                                nv_rsp_st = Some(st);
+                            } else if ty == WCNSS_CBC_COMPLETE_IND {
+                                cbc_done = true;
+                            }
+                        }
+                        if matches!(nv_rsp_st, Some(2)) || (matches!(nv_rsp_st, Some(1)) && cbc_done) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                println!(
+                    "hoki-audiod: WCNSS NV download done (bytes={} frags={seq} ok={nv_ok} rsp={nv_rsp_st:?} cbc={cbc_done})",
+                    payload.len()
+                );
+            }
         }
         hw.smd_wcnss = Some(ch);
     }
 
-    // Probe Pronto Wi-Fi HAL channel (`WLAN_CTRL`, WCN36XX_HAL_START_REQ -> START_RSP)!
-    if let Some(mut wlan) = SmdChannel::find(&hw.smem, SMEM_HOST_WCNSS, SMD_EDGE_WCNSS, APCS_IPC_WCNSS_BIT, "WLAN_CTRL") {
-        wlan.open(&mut hw.smem);
-        let mut opened = false;
-        for _ in 0..100 {
-            if wlan.step_open(&mut hw.smem) {
-                opened = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        // WCN36XX_HAL_START_REQ: msg_type=0, msg_version=0, len=20, driver_type=0, cfg_len=0
-        let mut start_req = [0u8; 20];
-        start_req[8..12].copy_from_slice(&20u32.to_le_bytes());
-        if opened && wlan.send_packet(&mut hw.smem, &start_req) {
-            for _ in 0..80 {
-                if let Some(rx) = wlan.recv_packet(&mut hw.smem) {
-                    let msg_type = if rx.len() >= 4 {
-                        u32::from_le_bytes(rx[0..4].try_into().unwrap())
-                    } else {
-                        0xffff
-                    };
-                    let status = if rx.len() >= 16 {
-                        u32::from_le_bytes(rx[12..16].try_into().unwrap())
-                    } else {
-                        0xffff
-                    };
-                    println!(
-                        "hoki-audiod: WLAN_CTRL HAL_START_RSP msg_type={msg_type} status={status} len={}",
-                        rx.len()
-                    );
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-        wlan.close(&mut hw.smem);
-    }
+    // Launch Pronto v3 WCN36xx Wi-Fi station + OETH Ethernet worker thread!
+    spawn_wifi_worker(boot, hw, wlan_nv);
+}
 
-    // Wait briefly for BT HCI channel (`APPS_RIVA_BT_CMD`) on WCNSS SMD edge and send HCI_Reset!
-    let mut bt_ch = None;
-    for _ in 0..50 {
-        if let Some(bt) = SmdChannel::find(&hw.smem, SMEM_HOST_WCNSS, SMD_EDGE_WCNSS, APCS_IPC_WCNSS_BIT, "APPS_RIVA_BT_CMD") {
-            bt_ch = Some(bt);
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
+struct MappedDxeIo {
+    wcnss_mmio_va: u64,
+    smem_va: u64,
+    smsm_offset: Option<usize>,
+    ipc_va: u64,
+}
+
+impl DxeIo for MappedDxeIo {
+    fn read32(&mut self, off: u64) -> u32 {
+        io::device_fence();
+        let v = io::read32(self.wcnss_mmio_va + off);
+        io::device_fence();
+        v
     }
-    if let Some(mut bt) = bt_ch {
-        bt.open(&mut hw.smem);
-        let mut opened = false;
-        for _ in 0..100 {
-            if bt.step_open(&mut hw.smem) {
-                opened = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
+    fn write32(&mut self, off: u64, val: u32) {
+        io::write32(self.wcnss_mmio_va + off, val);
+        io::device_fence();
+    }
+    fn set_smsm(&mut self, set_mask: u32, clear_mask: u32) {
+        if let Some(off) = self.smsm_offset {
+            let ptr = (self.smem_va + off as u64) as *mut u32;
+            let cur = unsafe { ptr.read_volatile() };
+            let next = (cur & !clear_mask) | set_mask;
+            unsafe { ptr.write_volatile(next) };
+            io::device_fence();
+            io::write32(self.ipc_va + 8, 1 << 19); // APCS IPC WCNSS SMSM
+            io::device_fence();
         }
-        if opened && bt.send_packet(&mut hw.smem, &HCI_RESET_CMD) {
-            for _ in 0..60 {
-                if let Some(rx) = bt.recv_packet(&mut hw.smem) {
-                    tel.bt_hci_ok = rx.len() >= 4 && rx[0] == 0x0e;
-                    println!("hoki-audiod: BT APPS_RIVA_BT_CMD HCI Reset rsp={rx:02x?} ok={}", tel.bt_hci_ok);
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-        hw.smd_bt = Some(bt);
+    }
+    fn fence(&self) {
+        io::device_fence();
     }
 }
 
-fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry) -> Option<AudioHw> {
+struct SmdHalTransport {
+    ch: SmdChannel,
+    smem: MappedSmem,
+}
+
+impl HalTransport for SmdHalTransport {
+    fn send_hal(&mut self, msg: &[u8]) -> bool {
+        self.ch.send_packet(&mut self.smem, msg)
+    }
+    fn recv_hal(&mut self) -> Option<Vec<u8>> {
+        self.ch.recv_packet(&mut self.smem)
+    }
+}
+
+fn spawn_wifi_worker(
+    boot: &Bootstrap,
+    hw: &mut AudioHw,
+    wlan_nv: Option<Vec<u8>>,
+) {
+    let Some(wcnss_mmio_va) = map_physical(boot, "hoki-wcnss-mmio") else {
+        println!("hoki-wifi: hoki-wcnss-mmio grant missing");
+        return;
+    };
+    let Some((wlan_dma_va, wlan_dma_phys, wlan_dma_sz)) = map_memory(boot, "hoki-wlan-dma") else {
+        println!("hoki-wifi: hoki-wlan-dma grant missing");
+        return;
+    };
+    let Some(mut wlan_ch) = SmdChannel::find(&hw.smem, SMEM_HOST_WCNSS, SMD_EDGE_WCNSS, APCS_IPC_WCNSS_BIT, "WLAN_CTRL") else {
+        println!("hoki-wifi: SMD WLAN_CTRL channel not found");
+        return;
+    };
+    wlan_ch.open(&mut hw.smem);
+    let mut opened = false;
+    for _ in 0..120 {
+        if wlan_ch.step_open(&mut hw.smem) {
+            opened = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    if !opened {
+        println!("hoki-wifi: SMD WLAN_CTRL failed to open");
+        return;
+    }
+
+    let smsm_offset = smd::smem_get(&hw.smem, SMEM_HOST_GLOBAL, 85).map(|e| e.offset);
+    let smem_va = hw.smem.smem_va;
+    let rpm_msg_va = hw.smem.rpm_msg_va;
+    let ipc_va = hw.smem.ipc_va;
+    let eth_ch = boot.handle("ethernet");
+    let wifi_ch = boot.handle("wifi");
+    let probe_ch = boot.handle("wifi-probe");
+    let auto_ssid = boot.value("wifi-ssid").map(String::from);
+    let auto_pass = boot.value("wifi-pass").map(String::from);
+
+    WIFI_STOPPED.store(false, Ordering::SeqCst);
+    let res = thread::spawn(0, move || {
+        let own_mac = [0x02, 0x48, 0x4f, 0x4b, 0x49, 0x06]; // locally-administered "HOKI-6"
+        let dxe = match unsafe { DxeDma::new(wlan_dma_va as *mut u8, wlan_dma_phys, wlan_dma_sz as usize) } {
+            Ok(d) => d,
+            Err(e) => {
+                println!("hoki-wifi: DxeDma::new failed: {e:?}");
+                WIFI_STOPPED.store(true, Ordering::SeqCst);
+                return;
+            }
+        };
+        let mut dxe_io = MappedDxeIo {
+            wcnss_mmio_va,
+            smem_va,
+            smsm_offset,
+            ipc_va,
+        };
+        let mut hal_tx = SmdHalTransport {
+            ch: wlan_ch,
+            smem: MappedSmem { smem_va, rpm_msg_va, ipc_va },
+        };
+        // Send WCN36XX_HAL_DOWNLOAD_NV_REQ (type=55) on WLAN_CTRL before HAL_START_REQ,
+        // matching Linux `wcn36xx/main.c:234` + `wcn36xx/smd.c:wcn36xx_smd_load_nv` (skip 4B nv_data.table header).
+        if let Some(ref nv) = wlan_nv
+            && nv.len() > 4
+        {
+            let body = &nv[4..];
+            let mut off = 0usize;
+            let mut frag = 0u16;
+            let mut ok_frags = 0u16;
+            let mut last_st = 0u32;
+            while off < body.len() {
+                let take = (body.len() - off).min(3072);
+                let is_last: u16 = if off + take >= body.len() { 1 } else { 0 };
+                let total_len = (16 + take) as u32;
+                let mut msg = Vec::with_capacity(16 + take);
+                msg.extend_from_slice(&55u16.to_le_bytes()); // WCN36XX_HAL_DOWNLOAD_NV_REQ
+                msg.extend_from_slice(&0u16.to_le_bytes());
+                msg.extend_from_slice(&total_len.to_le_bytes());
+                msg.extend_from_slice(&frag.to_le_bytes());
+                msg.extend_from_slice(&is_last.to_le_bytes());
+                msg.extend_from_slice(&(take as u32).to_le_bytes());
+                msg.extend_from_slice(&body[off..off + take]);
+                let mut sent = false;
+                for _ in 0..100 {
+                    if hal_tx.ch.send_packet(&mut hal_tx.smem, &msg) {
+                        sent = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                if !sent {
+                    break;
+                }
+                let mut got_rsp = false;
+                for _ in 0..2500 {
+                    if let Some(rx) = hal_tx.ch.recv_packet(&mut hal_tx.smem) {
+                        if rx.len() >= 12 {
+                            let ty = u16::from_le_bytes([rx[0], rx[1]]);
+                            let st = u32::from_le_bytes([rx[8], rx[9], rx[10], rx[11]]);
+                            if ty == 56 {
+                                last_st = st;
+                                got_rsp = true;
+                                break;
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                if !got_rsp || last_st != 0 {
+                    println!("hoki-wifi: HAL_DOWNLOAD_NV_REQ stopped at frag={frag} got_rsp={got_rsp} st={last_st:#x}");
+                    break;
+                }
+                ok_frags += 1;
+                off += take;
+                frag += 1;
+            }
+            println!("hoki-wifi: HAL_DOWNLOAD_NV_REQ done (frags={ok_frags}/{frag} last_st={last_st:#x})");
+        }
+        let mut sta = Wcn36xxStation::new(ChipVariant::Wcn3660, own_mac, dxe);
+        let mut wtel = WifiTelemetry {
+            stage: WifiLinkStage::Starting,
+            ..WifiTelemetry::default()
+        };
+        wtel.set_note("Starting Pronto v3 HAL...");
+
+        let mut target_ssid = auto_ssid;
+        let mut target_pass = auto_pass;
+        let mut tried_5ghz = false;
+        let mut eth_announced = false;
+        let mut connect_attempts: u8 = 0;
+
+        if let Err(e) = sta.start(&[]) {
+            println!("hoki-wifi: station.start failed: {e:?}");
+            WIFI_STOPPED.store(true, Ordering::SeqCst);
+            return;
+        }
+        println!(
+            "hoki-wifi: Pronto v3 station thread started (mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, auto_ssid={:?})",
+            own_mac[0], own_mac[1], own_mac[2], own_mac[3], own_mac[4], own_mac[5],
+            target_ssid.as_deref()
+        );
+
+        let mut eth_buf = [0u8; ETH_MAX_PACKET];
+        let mut req_buf = [0u8; 128];
+        let mut hs = [Handle(0); 4];
+
+        while !STOP_WORKERS.load(Ordering::SeqCst) {
+            let now_ms = sys::clock() / 1_000_000;
+
+            // 1. Poll WCN36xx HAL + DXE rings.
+            let events = sta.poll(&mut dxe_io, &mut hal_tx, now_ms);
+            for ev in events {
+                match ev {
+                    StationEvent::Ready { api_version, dot11ac } => {
+                        println!(
+                            "hoki-wifi: HAL READY! api={}.{}.{}.{} dot11ac={dot11ac}",
+                            api_version[0], api_version[1], api_version[2], api_version[3]
+                        );
+                        wtel.stage = WifiLinkStage::Ready;
+                        wtel.set_note("Scanning 2.4 GHz...");
+                        if !eth_announced
+                            && let Some(ech) = eth_ch
+                            && let Ok(wire) = oscar_ethernet::encode(EthPacket::Info(EthInfo {
+                                mac: own_mac,
+                                mtu: 1500,
+                                link: EthLink { up: false, mbps: 54 },
+                            }))
+                        {
+                            let _ = sys::channel_write(ech, &wire, &[]);
+                            eth_announced = true;
+                        }
+                        tried_5ghz = false;
+                        if sta.start_scan(CHANNELS_2GHZ, false, None, Some(120)).is_ok() {
+                            wtel.stage = WifiLinkStage::Scanning;
+                        }
+                    }
+                    StationEvent::ScanComplete => {
+                        let results = sta.scan_results().to_vec();
+                        wtel.ap_count = results.len().min(255) as u8;
+                        println!("hoki-wifi: scan complete ({} APs found):", results.len());
+                        for ap in results.iter().take(16) {
+                            let s = core::str::from_utf8(&ap.ssid).unwrap_or("<bin>");
+                            println!(
+                                "  AP ssid={s:?} ch={} rssi={}dBm sec={:?} bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                                ap.channel, ap.rssi_dbm, ap.security,
+                                ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5]
+                            );
+                        }
+                        let matched = target_ssid.as_deref().and_then(|want| {
+                            results
+                                .iter()
+                                .filter(|ap| ap.ssid.as_slice() == want.as_bytes())
+                                .max_by_key(|ap| ap.rssi_dbm)
+                                .cloned()
+                        });
+                        if let Some(ap) = matched {
+                            let ssid_str = core::str::from_utf8(&ap.ssid).unwrap_or("");
+                            wtel.set_ssid(ssid_str);
+                            wtel.channel = ap.channel;
+                            wtel.rssi_dbm = ap.rssi_dbm.clamp(-127, 0) as i8;
+                            wtel.bssid = ap.bssid;
+                            wtel.stage = WifiLinkStage::Connecting;
+                            wtel.set_note("Associating + WPA2...");
+                            let pass_opt = match ap.security {
+                                Security::Open => None,
+                                Security::Wpa2Psk => target_pass.as_deref().map(|s| s.as_bytes()),
+                                Security::Other => None,
+                            };
+                            connect_attempts = connect_attempts.saturating_add(1);
+                            println!(
+                                "hoki-wifi: connecting to {ssid_str:?} ch={} rssi={}dBm rsnxe={:?} (attempt #{connect_attempts})...",
+                                ap.channel, ap.rssi_dbm, ap.rsnxe
+                            );
+                            if let Err(e) = sta.connect(&ap, pass_opt, now_ms) {
+                                println!("hoki-wifi: connect error: {e:?}");
+                                wtel.stage = WifiLinkStage::Error;
+                                wtel.set_note("Connect error");
+                            }
+                        } else if !tried_5ghz && target_ssid.is_some() {
+                            tried_5ghz = true;
+                            println!("hoki-wifi: target SSID not on 2.4 GHz; scanning 5 GHz...");
+                            wtel.set_note("Scanning 5 GHz...");
+                            let _ = sta.start_scan(CHANNELS_5GHZ_NON_DFS, true, None, Some(120));
+                        } else {
+                            wtel.stage = WifiLinkStage::Ready;
+                            wtel.set_note("Scan complete");
+                        }
+                    }
+                    StationEvent::Connected { bssid, channel, aid } => {
+                        wtel.stage = WifiLinkStage::Associated;
+                        wtel.bssid = bssid;
+                        wtel.channel = channel;
+                        wtel.set_note("Connected - DHCP...");
+                        println!(
+                            "hoki-wifi: CONNECTED! ssid={:?} bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={channel} aid={aid}",
+                            wtel.ssid_str(),
+                            bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]
+                        );
+                        if let Some(ech) = eth_ch
+                            && let Ok(wire) = oscar_ethernet::encode(EthPacket::Link(EthLink { up: true, mbps: 54 }))
+                        {
+                            let _ = sys::channel_write(ech, &wire, &[]);
+                        }
+                    }
+                    StationEvent::Disconnected { reason } => {
+                        let (ec, elen, eki, edisc) = sta.last_eapol_debug();
+                        println!("hoki-wifi: disconnected: {reason} (eapol rx={ec} len={elen} ki={eki:#06x} disc={edisc:?})");
+                        wtel.stage = WifiLinkStage::Ready;
+                        wtel.set_note(reason);
+                        if let Some(ech) = eth_ch
+                            && let Ok(wire) = oscar_ethernet::encode(EthPacket::Link(EthLink { up: false, mbps: 0 }))
+                        {
+                            let _ = sys::channel_write(ech, &wire, &[]);
+                        }
+                        if target_ssid.is_some() && connect_attempts < 4 {
+                            tried_5ghz = false;
+                            let _ = sta.start_scan(CHANNELS_2GHZ, true, None, Some(120));
+                        }
+                    }
+                    StationEvent::RxEthernet(frame) => {
+                        wtel.rx_frames = wtel.rx_frames.wrapping_add(1);
+                        if wtel.rx_frames <= 6 {
+                            let et = if frame.len() >= 14 {
+                                u16::from_be_bytes([frame[12], frame[13]])
+                            } else {
+                                0
+                            };
+                            println!("hoki-wifi: RX eth #{} len={} et={et:#06x}", wtel.rx_frames, frame.len());
+                        }
+                        if let Some(ech) = eth_ch
+                            && let Ok(wire) = oscar_ethernet::encode(EthPacket::Frame(&frame))
+                        {
+                            let _ = sys::channel_write(ech, &wire, &[]);
+                        }
+                    }
+                    StationEvent::Error(msg) => {
+                        println!("hoki-wifi: error: {msg}");
+                        wtel.stage = WifiLinkStage::Error;
+                        wtel.set_note(msg);
+                    }
+                    StationEvent::Stopped => {}
+                }
+            }
+
+            // 2. Drain outbound Ethernet frames from `unix-netd` -> `Wcn36xxStation::tx_ethernet`.
+            if let Some(ech) = eth_ch
+                && sta.state() == StationState::Connected
+            {
+                while let Ok((n, nh)) = sys::channel_read(ech, &mut eth_buf, &mut hs, 0) {
+                    for h in &hs[..nh] {
+                        let _ = sys::close(*h);
+                    }
+                    if let Ok(EthPacket::Frame(frame)) = oscar_ethernet::decode(&eth_buf[..n]) {
+                        if sta.tx_ethernet(&mut dxe_io, frame).is_ok() {
+                            wtel.tx_frames = wtel.tx_frames.wrapping_add(1);
+                            if wtel.tx_frames <= 6 {
+                                let et = if frame.len() >= 14 {
+                                    u16::from_be_bytes([frame[12], frame[13]])
+                                } else {
+                                    0
+                                };
+                                println!("hoki-wifi: TX eth #{} len={} et={et:#06x}", wtel.tx_frames, frame.len());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Receive live HTTP/HTTPS probe report from `hoki-chatd`.
+            if let Some(pch) = probe_ch {
+                while let Ok((n, nh)) = sys::channel_read(pch, &mut req_buf, &mut hs, 0) {
+                    for h in &hs[..nh] {
+                        let _ = sys::close(*h);
+                    }
+                    if n >= 9 && &req_buf[0..4] == b"HPR1" {
+                        wtel.http_status = u16::from_le_bytes([req_buf[4], req_buf[5]]);
+                        wtel.https_status = u16::from_le_bytes([req_buf[6], req_buf[7]]);
+                        let tlen = (req_buf[8] as usize).min(n - 9).min(31);
+                        if let Ok(title) = core::str::from_utf8(&req_buf[9..9 + tlen]) {
+                            wtel.set_note(title);
+                        }
+                        if wtel.http_status == 200 {
+                            wtel.stage = WifiLinkStage::Online;
+                        }
+                    }
+                }
+            }
+
+            // 4. Service `oscar-watch` Wi-Fi UI requests.
+            if let Some(wch) = wifi_ch {
+                while let Ok((n, nh)) = sys::channel_read(wch, &mut req_buf, &mut hs, 0) {
+                    for h in &hs[..nh] {
+                        let _ = sys::close(*h);
+                    }
+                    if n >= WIFI_REQ_BYTES
+                        && let Some(req) = WifiRequest::decode(&req_buf[..n])
+                    {
+                        match req {
+                            WifiRequest::GetStatus | WifiRequest::TestHttp => {}
+                            WifiRequest::StartScan => {
+                                if sta.state() == StationState::Ready {
+                                    tried_5ghz = false;
+                                    if sta.start_scan(CHANNELS_2GHZ, true, None, Some(120)).is_ok() {
+                                        wtel.stage = WifiLinkStage::Scanning;
+                                        wtel.set_note("Scanning...");
+                                    }
+                                }
+                            }
+                            WifiRequest::Connect { ssid, ssid_len, pass, pass_len } => {
+                                let s = core::str::from_utf8(&ssid[..ssid_len as usize]).unwrap_or("");
+                                let p = core::str::from_utf8(&pass[..pass_len as usize]).unwrap_or("");
+                                target_ssid = Some(String::from(s));
+                                target_pass = if p.is_empty() { None } else { Some(String::from(p)) };
+                                connect_attempts = 0;
+                                tried_5ghz = false;
+                                if sta.state() == StationState::Connected {
+                                    sta.disconnect(&mut dxe_io, "reconnect");
+                                } else if sta.state() == StationState::Ready {
+                                    let _ = sta.start_scan(CHANNELS_2GHZ, true, None, Some(120));
+                                    wtel.stage = WifiLinkStage::Scanning;
+                                }
+                            }
+                            WifiRequest::Disconnect => {
+                                target_ssid = None;
+                                target_pass = None;
+                                sta.disconnect(&mut dxe_io, "user");
+                            }
+                        }
+                        let _ = sys::channel_write(wch, &wtel.encode(), &[]);
+                    }
+                }
+            }
+
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Clean hardware quiesce before thread exit!
+        sta.stop(&mut dxe_io);
+        for _ in 0..80 {
+            let now_ms = sys::clock() / 1_000_000;
+            let _ = sta.poll(&mut dxe_io, &mut hal_tx, now_ms);
+            if sta.state() == StationState::Stopped {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        sta.force_stop(&mut dxe_io);
+        hal_tx.ch.close(&mut hal_tx.smem);
+        WIFI_STOPPED.store(true, Ordering::SeqCst);
+        println!("hoki-wifi: DXE + WLAN_CTRL quiesced cleanly");
+    });
+    if let Err(e) = res {
+        println!("hoki-wifi: thread::spawn failed: {e:?}");
+        WIFI_STOPPED.store(true, Ordering::SeqCst);
+    }
+}
+
+fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: Option<Handle>) -> Option<AudioHw> {
     let (i2c2_va, tfa_present) = init_i2c2_speaker_and_nfc(boot, tel);
     let pas_h = boot.handle("resource/hoki-adsp-pas")?;
     let sdhc_va = map_physical(boot, "hoki-sdhc1")?;
@@ -1186,6 +1774,31 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry) -> Option<Audi
             println!("hoki-audiod: eMMC wake_emmc_sdr failed: step={step} st={st:#x} pr={pr:#x} err={e:?}");
             tel.stage = 1;
             return None;
+        }
+    }
+    if let Ok(parts) = sdhci_emmc::list_gpt_partitions(&mut emmc) {
+        let names: Vec<&str> = parts.iter().map(|(n, _, _)| n.as_str()).collect();
+        println!("hoki-audiod: eMMC GPT partitions ({}): {:?}", names.len(), names);
+        for probe_name in ["bluetooth", "bt_firmware", "dsp", "persist"] {
+            if let Some((_, lba, last)) = parts.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(probe_name)) {
+                if let Ok(pfat) = Fat16::mount(&mut emmc, *lba) {
+                    let root = pfat.list_root_entries(&mut emmc).unwrap_or_default();
+                    println!("hoki-audiod: FAT16 '{probe_name}' root={root:?}");
+                    if let Ok(img) = pfat.find_in_root(&mut emmc, "IMAGE") {
+                        let tlvs = pfat.list_subdir_ext(&mut emmc, img.cluster, "TLV").unwrap_or_default();
+                        let bins = pfat.list_subdir_ext(&mut emmc, img.cluster, "BIN").unwrap_or_default();
+                        println!("hoki-audiod: '{probe_name}'/IMAGE tlv={tlvs:?} bin={bins:?}");
+                    }
+                } else {
+                    let mut sec0 = [0u8; 512];
+                    if sdhci_emmc::BlockReader::read_sectors(&mut emmc, *lba, &mut sec0).is_ok() {
+                        println!(
+                            "hoki-audiod: part '{probe_name}' lba={lba}..{last} sec0[0..16]={:02x?} sec0[54..62]={:02x?}",
+                            &sec0[0..16], &sec0[54..62]
+                        );
+                    }
+                }
+            }
         }
     }
     let (modem_lba, _) = match sdhci_emmc::find_gpt_partition(&mut emmc, "modem") {
@@ -1407,18 +2020,917 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry) -> Option<Audi
         tel.stage = 5;
         if hw.start_speaker_pipeline(boot, tel) {
             tel.speaker_live = true;
-            hw.play_chime(tel);
+            // Do not auto-play boot chime; speaker chime is played only on explicit user request.
         }
         hw.issue_next_read();
     }
 
-    // 8. Boot Pronto WCNSS Wi-Fi/BT (`WCNSS.MDT`, pas_id=6) over TZ PAS + SMD!
+    // 8. Boot Pronto WCNSS Wi-Fi (`WCNSS.MDT`, pas_id=6) over TZ PAS + SMD!
     boot_wcnss_pronto(boot, &mut emmc, &fat, img_dir.cluster, &mut hw, tel);
 
-    // 9. Probe Blackghost QCC1110 over BLSP1 QUP3 SPI (`spi@78b7000`, `GPIO 8..11`) + inspect BG/Modem MDTs.
+    // 9. Boot discrete QCA WCN3990 Bluetooth 5.0 over BLSP2 UART2 (`uart@7af0000`)!
+    spawn_bt_worker(boot, &mut emmc, bt_sco_peer, tel);
+
+    // 10. Boot Hexagon MPSS Modem / GNSS (`MBA.MBN` + `MODEM.MDT`) + QMI_LOC worker!
+    boot_mss_and_spawn_gnss(boot, &mut emmc, &fat, img_dir.cluster, &mut hw);
+
+    // 11. Probe Blackghost QCC1110 over BLSP1 QUP3 SPI (`spi@78b7000`, `GPIO 8..11`).
     probe_blackghost_spi3(boot, &mut emmc, &fat, img_dir.cluster);
 
     Some(hw)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: Discrete QCA WCN3990 Bluetooth 5.0 (`uart@7af0000` + `BtWatch`)
+// ---------------------------------------------------------------------------
+
+struct MappedUartDm {
+    uart_va: u64,
+    clk_va: u64,
+}
+
+impl UartDmRegs for MappedUartDm {
+    fn read32(&mut self, off: u64) -> u32 {
+        io::device_fence();
+        let v = io::read32(self.uart_va + off);
+        io::device_fence();
+        v
+    }
+    fn write32(&mut self, off: u64, val: u32) {
+        io::write32(self.uart_va + off, val);
+        io::device_fence();
+    }
+    fn set_baud_clock(&mut self, hz: u32) {
+        let Some(cfg) = uartdm::blsp2_uart2_rcg2(hz) else {
+            println!("hoki-bt: unsupported UARTDM baud clock {hz} Hz");
+            return;
+        };
+        let off = |r: u64| r & 0xfff;
+        io::write32(self.clk_va + off(GCC_BLSP2_UART2_M), cfg.m);
+        io::write32(self.clk_va + off(GCC_BLSP2_UART2_N), cfg.n);
+        io::write32(self.clk_va + off(GCC_BLSP2_UART2_D), cfg.d);
+        io::write32(self.clk_va + off(GCC_BLSP2_UART2_CFG_RCGR), cfg.cfg_rcgr);
+        io::device_fence();
+        io::write32(self.clk_va + off(GCC_BLSP2_UART2_CMD_RCGR), 1);
+        for _ in 0..50_000 {
+            if (io::read32(self.clk_va + off(GCC_BLSP2_UART2_CMD_RCGR)) & 1) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        let cbcr = io::read32(self.clk_va + off(GCC_BLSP2_UART2_APPS_CBCR));
+        io::write32(self.clk_va + off(GCC_BLSP2_UART2_APPS_CBCR), cbcr | 1);
+        for _ in 0..50_000 {
+            if (io::read32(self.clk_va + off(GCC_BLSP2_UART2_APPS_CBCR)) & (1 << 31)) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        io::device_fence();
+    }
+    fn now_ms(&self) -> u64 {
+        sys::clock() / 1_000_000
+    }
+    fn now_us(&self) -> u64 {
+        sys::clock() / 1_000
+    }
+}
+
+fn spawn_bt_worker<R: SdhciRegs>(
+    boot: &Bootstrap,
+    emmc: &mut SdhciEmmc<R>,
+    bt_sco_peer: Option<Handle>,
+    tel: &mut AudioTelemetry,
+) {
+    let Some(uart_va) = map_physical(boot, "hoki-uart6") else {
+        println!("hoki-bt: hoki-uart6 grant missing");
+        return;
+    };
+    let Some(clk_va) = map_physical(boot, "hoki-uart6-clk") else {
+        println!("hoki-bt: hoki-uart6-clk grant missing");
+        return;
+    };
+    let gpio47 = map_physical(boot, "hoki-gpio47");
+    let gpio57 = map_physical(boot, "hoki-gpio57");
+    // Configure BLSP2 UART2 TLMM pins (GPIO 20..23: func=2 blsp_uart6, 2mA, no-pull).
+    for pin in ["hoki-gpio20", "hoki-gpio21", "hoki-gpio22", "hoki-gpio23"] {
+        if let Some(va) = map_physical(boot, pin) {
+            io::write32(va, 2 << 2);
+            io::device_fence();
+        }
+    }
+
+    // Load WCN3990 Apache/Cherokee patch + NVM from eMMC `bluetooth` 4K-FAT16 partition.
+    let (patch, mut nvm, patch_name, nvm_name) = match sdhci_emmc::find_gpt_partition(emmc, "bluetooth") {
+        Ok((bt_lba, _)) => match Fat16::mount(emmc, bt_lba) {
+            Ok(bfat) => match bfat.find_in_root(emmc, "IMAGE") {
+                Ok(img) => {
+                    let mut found_p = None;
+                    for cand in ["APBTFW11.TLV", "CRBTFW21.TLV", "APBTFW10.TLV"] {
+                        if let Ok(e) = bfat.find_in_subdir(emmc, img.cluster, cand)
+                            && let Ok(b) = bfat.read_cluster_chain(emmc, e.cluster, e.size as usize)
+                        {
+                            found_p = Some((b, cand));
+                            break;
+                        }
+                    }
+                    let mut found_n = None;
+                    for cand in ["APNV11.BIN", "CRNV21.BIN", "APNV10.BIN"] {
+                        if let Ok(e) = bfat.find_in_subdir(emmc, img.cluster, cand)
+                            && let Ok(b) = bfat.read_cluster_chain(emmc, e.cluster, e.size as usize)
+                        {
+                            found_n = Some((b, cand));
+                            break;
+                        }
+                    }
+                    match (found_p, found_n) {
+                        (Some((p, pn)), Some((n, nn))) => (p, n, pn, nn),
+                        _ => {
+                            println!("hoki-bt: WCN3990 TLV/NVM files missing in bluetooth:/IMAGE");
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("hoki-bt: bluetooth:/IMAGE missing: {e:?}");
+                    return;
+                }
+            },
+            Err(e) => {
+                println!("hoki-bt: FAT16 mount on bluetooth failed: {e:?}");
+                return;
+            }
+        },
+        Err(e) => {
+            println!("hoki-bt: GPT bluetooth partition missing: {e:?}");
+            return;
+        }
+    };
+    let patch_hdr = PatchHeader::parse(&patch).ok();
+    let patch_product = patch_hdr.map_or(0x000a, |h| h.product_id);
+    println!(
+        "hoki-bt: loaded {patch_name} ({}B, product={patch_product:#06x}, rom={:#06x}, ver={:#06x}) + {nvm_name} ({}B)",
+        patch.len(),
+        patch_hdr.map_or(0, |h| h.rom_build),
+        patch_hdr.map_or(0, |h| h.patch_version),
+        nvm.len()
+    );
+    tel.bt_hci_ok = true;
+
+    let bt_ch = boot.handle("bt");
+    BT_STOPPED.store(false, Ordering::SeqCst);
+    let res = thread::spawn(0, move || {
+        // Power-cycle WCN3990 3.3V (GPIO 47) and 1.3V (GPIO 57) enable rails cleanly.
+        for g in [gpio47, gpio57].into_iter().flatten() {
+            io::write32(g, 1 << 9); // GPIO output, 2mA
+            io::write32(g + 4, 0);  // LOW
+        }
+        io::device_fence();
+        thread::sleep(Duration::from_millis(25));
+        for g in [gpio47, gpio57].into_iter().flatten() {
+            io::write32(g + 4, 2);  // HIGH
+        }
+        io::device_fence();
+        thread::sleep(Duration::from_millis(50));
+
+        let uart = UartDm::new(MappedUartDm { uart_va, clk_va });
+        let mut startup = QcaStartup::new(
+            uart,
+            QcaStartupConfig { patch_product, ..QcaStartupConfig::default() },
+        );
+        let mut started_ok = false;
+        let mut rom_ver = 0u16;
+        let mut patch_ver = 0u16;
+        let mut nvm_slot = Some(nvm.as_mut_slice());
+        let deadline_ms = (sys::clock() / 1_000_000).saturating_add(12_000);
+        while !STOP_WORKERS.load(Ordering::SeqCst) && (sys::clock() / 1_000_000) < deadline_ms {
+            match startup.step() {
+                Ok(QcaStep::Busy) => {}
+                Ok(QcaStep::Wait(until_ms)) => {
+                    let now = sys::clock() / 1_000_000;
+                    let nap = until_ms.saturating_sub(now).clamp(1, 10);
+                    thread::sleep(Duration::from_millis(nap));
+                }
+                Ok(QcaStep::NeedFiles(names)) => {
+                    let ver = startup.version();
+                    println!(
+                        "hoki-bt: WCN3990 ROM detected! ver={ver:?} wants patch={:?} nvm={:?}",
+                        names.patch, names.nvm
+                    );
+                    let Some(nvm_buf) = nvm_slot.take() else {
+                        break;
+                    };
+                    if let Err(e) = startup.provide_files(&patch, nvm_buf) {
+                        println!("hoki-bt: provide_files failed: {e:?}");
+                        break;
+                    }
+                }
+                Ok(QcaStep::Done) => {
+                    if let Some(rep) = startup.report() {
+                        rom_ver = rep.version.rom_ver;
+                        patch_ver = rep.patch.patch_version;
+                        println!(
+                            "hoki-bt: WCN3990 READY! rom={rom_ver:#06x} patch={patch_ver:#06x} segs=({}/{}) timings={:?}",
+                            rep.patch_segments, rep.nvm_segments, rep.timings
+                        );
+                    }
+                    started_ok = true;
+                    break;
+                }
+                Err(e) => {
+                    println!("hoki-bt: WCN3990 startup error: {e:?}");
+                    break;
+                }
+            }
+        }
+
+        let mut req_buf = [0u8; 2048];
+        let mut hs = [Handle(0); 2];
+
+        if !started_ok {
+            let mut fault_tel = BtTelemetry {
+                state: BtState::Fault,
+                last_error: 2,
+                ..BtTelemetry::default()
+            };
+            while !STOP_WORKERS.load(Ordering::SeqCst) {
+                if let Some(ch) = bt_ch {
+                    while let Ok((n, nh)) = sys::channel_read(ch, &mut req_buf, &mut hs, 0) {
+                        for h in &hs[..nh] {
+                            let _ = sys::close(*h);
+                        }
+                        if n >= BT_REQ_BYTES
+                            && let Some(req) = BtRequest::decode(&req_buf[..n])
+                        {
+                            match req {
+                                BtRequest::GetDevice { .. } => {
+                                    let _ = sys::channel_write(ch, &BtDeviceInfo::default().encode(), &[]);
+                                }
+                                _ => {
+                                    fault_tel.state = BtState::Fault;
+                                    let _ = sys::channel_write(ch, &fault_tel.encode(), &[]);
+                                }
+                            }
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            startup.port().quiesce();
+            for g in [gpio47, gpio57].into_iter().flatten() {
+                io::write32(g + 4, 0);
+            }
+            io::device_fence();
+            BT_STOPPED.store(true, Ordering::SeqCst);
+            return;
+        }
+
+        let mut link = startup.into_link();
+        let mut bt = BtWatch::new(ScoFormat::LinearPcm8k);
+        bt.set_soc_version(rom_ver, patch_ver);
+        bt.seed_rng(sys::clock().max(1));
+        let now_ms = sys::clock() / 1_000_000;
+        if let Err(e) = bt.start(now_ms) {
+            println!("hoki-bt: BtWatch::start failed: {e:?}");
+        }
+
+        while !STOP_WORKERS.load(Ordering::SeqCst) {
+            let now_ms = sys::clock() / 1_000_000;
+            if let Err(e) = bt.drive_link(&mut link, now_ms) {
+                println!("hoki-bt: drive_link error: {e:?}");
+                thread::sleep(Duration::from_millis(5));
+            }
+
+            while let Some(ev) = bt.poll_event() {
+                match ev {
+                    BtWatchEvent::Ready { local_addr } => {
+                        println!(
+                            "hoki-bt: HCI ONLINE! BD_ADDR={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} — starting BR/EDR+BLE scan...",
+                            local_addr[5], local_addr[4], local_addr[3], local_addr[2], local_addr[1], local_addr[0]
+                        );
+                        let _ = bt.start_scan(now_ms);
+                    }
+                    BtWatchEvent::DiscoveryComplete { count } => {
+                        println!("hoki-bt: discovery complete ({count} devices):");
+                        for d in bt.devices().iter().take(12) {
+                            println!(
+                                "  BT {:?}/{:?} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} rssi={} name={:?}",
+                                d.class, d.transport,
+                                d.addr[5], d.addr[4], d.addr[3], d.addr[2], d.addr[1], d.addr[0],
+                                d.rssi, d.name_str()
+                            );
+                        }
+                    }
+                    BtWatchEvent::HeadsetConnected { addr } => {
+                        println!(
+                            "hoki-bt: HEADSET CONNECTED {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]
+                        );
+                    }
+                    BtWatchEvent::HeadsetAudioUp { codec, rate } => {
+                        println!("hoki-bt: headset SCO audio UP ({codec:?} @ {rate} Hz)");
+                    }
+                    BtWatchEvent::HeadsetAudioDown => {
+                        println!("hoki-bt: headset SCO audio DOWN");
+                    }
+                    BtWatchEvent::HeadsetMicPcm16k(pcm) => {
+                        if let Some(sch) = bt_sco_peer {
+                            let mut pkt = Vec::with_capacity(PCM_HEADER_BYTES + pcm.len() * 2);
+                            pkt.extend_from_slice(&PCM_MAGIC.to_le_bytes());
+                            pkt.push(PCM_OP_MIC_FRAME);
+                            pkt.push(1);
+                            pkt.extend_from_slice(&(pcm.len() as u16).to_le_bytes());
+                            for s in pcm {
+                                pkt.extend_from_slice(&s.to_le_bytes());
+                            }
+                            let _ = sys::channel_write(sch, &pkt, &[]);
+                        }
+                    }
+                    BtWatchEvent::HeadsetDisconnected => {
+                        println!("hoki-bt: headset disconnected");
+                    }
+                    BtWatchEvent::KeyboardConnected { addr, transport } => {
+                        println!(
+                            "hoki-bt: KEYBOARD CONNECTED ({transport:?}) {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]
+                        );
+                    }
+                    BtWatchEvent::KeyboardDisconnected => {
+                        println!("hoki-bt: keyboard disconnected");
+                    }
+                    BtWatchEvent::DisplayPasskey(pk) => {
+                        println!("hoki-bt: DISPLAY PASSKEY {:06}", pk);
+                    }
+                    BtWatchEvent::ConfirmPasskey(pk) => {
+                        println!("hoki-bt: CONFIRM PASSKEY {:06}", pk);
+                    }
+                    BtWatchEvent::HidKeyboardReport(rep) => {
+                        println!("hoki-bt: HID keyboard report {rep:02x?}");
+                    }
+                    BtWatchEvent::HidMouseReport { .. }
+                    | BtWatchEvent::ClassicBonded { .. }
+                    | BtWatchEvent::BleBonded { .. } => {}
+                }
+            }
+
+            // Bridge outbound 16 kHz speaker PCM + SCO enable from `hoki-audiod` main thread.
+            if let Some(sch) = bt_sco_peer {
+                while let Ok((n, nh)) = sys::channel_read(sch, &mut req_buf, &mut hs, 0) {
+                    for h in &hs[..nh] {
+                        let _ = sys::close(*h);
+                    }
+                    if n >= PCM_HEADER_BYTES
+                        && u32::from_le_bytes(req_buf[0..4].try_into().unwrap()) == PCM_MAGIC
+                    {
+                        match req_buf[4] {
+                            PCM_OP_SET_STREAMING => {
+                                let _ = bt.set_headset_audio(req_buf[5] != 0, now_ms);
+                            }
+                            PCM_OP_SPK_FRAME if n > PCM_HEADER_BYTES => {
+                                let raw = &req_buf[PCM_HEADER_BYTES..n];
+                                let mut samples = Vec::with_capacity(raw.len() / 2);
+                                for pair in raw.chunks_exact(2) {
+                                    samples.push(i16::from_le_bytes([pair[0], pair[1]]));
+                                }
+                                bt.push_speaker_pcm_16k(&samples);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            // Service `oscar-watch` Bluetooth UI IPC requests (`@bt=bt`).
+            if let Some(ch) = bt_ch {
+                while let Ok((n, nh)) = sys::channel_read(ch, &mut req_buf, &mut hs, 0) {
+                    for h in &hs[..nh] {
+                        let _ = sys::close(*h);
+                    }
+                    if n >= BT_REQ_BYTES
+                        && let Some(req) = BtRequest::decode(&req_buf[..n])
+                    {
+                        match req {
+                            BtRequest::GetDevice { index } => {
+                                let info = bt.device(index as usize).unwrap_or_default();
+                                let _ = sys::channel_write(ch, &info.encode(), &[]);
+                            }
+                            other => {
+                                bt.handle_request(other, now_ms);
+                                let _ = sys::channel_write(ch, &bt.telemetry().encode(), &[]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Cleanly quiesce UARTDM + power down WCN3990 rails before releasing grants.
+        link.port().quiesce();
+        for g in [gpio47, gpio57].into_iter().flatten() {
+            io::write32(g + 4, 0);
+        }
+        io::device_fence();
+        BT_STOPPED.store(true, Ordering::SeqCst);
+        println!("hoki-bt: WCN3990 + UARTDM quiesced cleanly");
+    });
+    if let Err(e) = res {
+        println!("hoki-bt: thread::spawn failed: {e:?}");
+        BT_STOPPED.store(true, Ordering::SeqCst);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3: Hexagon MPSS Modem / GNSS (`qcom,mss@4080000` + `QMI_LOC`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct MappedMssRegs {
+    q6_va: u64,
+    rmb_va: u64,
+    halt_va: u64,
+    rst_va: u64,
+    pas_h: Handle,
+}
+
+impl MssRegs for MappedMssRegs {
+    fn read_qdsp6(&self, off: usize) -> u32 {
+        io::device_fence();
+        let v = io::read32(self.q6_va + off as u64);
+        io::device_fence();
+        v
+    }
+    fn write_qdsp6(&mut self, off: usize, val: u32) {
+        io::write32(self.q6_va + off as u64, val);
+        io::device_fence();
+    }
+    fn read_rmb(&self, off: usize) -> u32 {
+        io::device_fence();
+        let v = io::read32(self.rmb_va + off as u64);
+        io::device_fence();
+        v
+    }
+    fn write_rmb(&mut self, off: usize, val: u32) {
+        io::write32(self.rmb_va + off as u64, val);
+        io::device_fence();
+    }
+    fn read_halt_q6(&self, off: usize) -> u32 {
+        io::device_fence();
+        io::read32(self.halt_va + off as u64)
+    }
+    fn write_halt_q6(&mut self, off: usize, val: u32) {
+        io::write32(self.halt_va + off as u64, val);
+        io::device_fence();
+    }
+    fn read_halt_modem(&self, off: usize) -> u32 {
+        io::device_fence();
+        io::read32(self.halt_va + 0x1000 + off as u64)
+    }
+    fn write_halt_modem(&mut self, off: usize, val: u32) {
+        io::write32(self.halt_va + 0x1000 + off as u64, val);
+        io::device_fence();
+    }
+    fn read_halt_nc(&self, off: usize) -> u32 {
+        io::device_fence();
+        io::read32(self.halt_va + 0x2000 + off as u64)
+    }
+    fn write_halt_nc(&mut self, off: usize, val: u32) {
+        io::write32(self.halt_va + 0x2000 + off as u64, val);
+        io::device_fence();
+    }
+    fn read_restart(&self) -> u32 {
+        io::device_fence();
+        io::read32(self.rst_va)
+    }
+    fn write_restart(&mut self, val: u32) {
+        io::write32(self.rst_va, val);
+        io::device_fence();
+    }
+    fn sleep_ms(&mut self, ms: u32) {
+        thread::sleep(Duration::from_millis(ms as u64));
+    }
+    fn delay_us(&mut self, us: u32) {
+        let end = sys::clock().saturating_add(u64::from(us).saturating_mul(1_000));
+        while sys::clock() < end {
+            core::hint::spin_loop();
+        }
+    }
+    fn pas_mem_setup(&mut self, _phys: u64, _size: u64) -> Result<(), ()> {
+        sys::secure_firmware(self.pas_h, PAS_OP_MEM_SETUP, PAS_ID_MODEM, 0, 0, 0)
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+}
+
+struct MappedRmtfsMem {
+    va: u64,
+    size: usize,
+}
+
+impl RmtfsMemory for MappedRmtfsMem {
+    fn begin(&mut self) -> qcom_ipc::Result<()> {
+        io::device_fence();
+        Ok(())
+    }
+    fn read(&mut self, offset: usize, out: &mut [u8]) -> qcom_ipc::Result<()> {
+        if offset.saturating_add(out.len()) > self.size {
+            return Err(qcom_ipc::Error::Range);
+        }
+        nc_read_bytes(self.va, offset, out);
+        Ok(())
+    }
+    fn write(&mut self, offset: usize, bytes: &[u8]) -> qcom_ipc::Result<()> {
+        if offset.saturating_add(bytes.len()) > self.size {
+            return Err(qcom_ipc::Error::Range);
+        }
+        nc_write_bytes(self.va, offset, bytes);
+        Ok(())
+    }
+    fn end(&mut self) -> qcom_ipc::Result<()> {
+        io::device_fence();
+        Ok(())
+    }
+}
+
+fn read_emmc_partition_bytes<R: SdhciRegs>(emmc: &mut SdhciEmmc<R>, name: &str, max_bytes: usize) -> Vec<u8> {
+    let Ok((first, last)) = sdhci_emmc::find_gpt_partition(emmc, name) else {
+        return alloc::vec![0u8; 512];
+    };
+    let sectors = (last.saturating_sub(first).saturating_add(1) as usize).min(max_bytes / 512).max(1);
+    let mut out = alloc::vec![0u8; sectors * 512];
+    let mut done = 0usize;
+    while done < sectors {
+        let take = (sectors - done).min(64);
+        if sdhci_emmc::BlockReader::read_sectors(
+            emmc,
+            first + done as u64,
+            &mut out[done * 512..(done + take) * 512],
+        )
+        .is_err()
+        {
+            break;
+        }
+        done += take;
+    }
+    out
+}
+
+fn boot_mss_and_spawn_gnss<R: SdhciRegs>(
+    boot: &Bootstrap,
+    emmc: &mut SdhciEmmc<R>,
+    fat: &Fat16,
+    img_cluster: u16,
+    hw: &mut AudioHw,
+) {
+    let (Some(q6_va), Some(rmb_va), Some(halt_va), Some(rst_va)) = (
+        map_physical(boot, "hoki-mss-q6"),
+        map_physical(boot, "hoki-mss-rmb"),
+        map_physical(boot, "hoki-mss-halt"),
+        map_physical(boot, "hoki-mss-rst"),
+    ) else {
+        println!("hoki-gnss: MSS MMIO grants missing");
+        return;
+    };
+    let (Some((mba_va, mba_phys, mba_sz)), Some((modem_va, modem_phys, modem_sz))) = (
+        map_memory(boot, "hoki-mba-fw"),
+        map_memory(boot, "hoki-modem-fw"),
+    ) else {
+        println!("hoki-gnss: MBA/Modem firmware memory grants missing");
+        return;
+    };
+
+    let mba_bytes = match fat.find_in_subdir(emmc, img_cluster, "MBA.MBN")
+        .and_then(|e| fat.read_cluster_chain(emmc, e.cluster, e.size as usize))
+    {
+        Ok(b) => b,
+        Err(e) => {
+            println!("hoki-gnss: /IMAGE/MBA.MBN read failed: {e:?}");
+            return;
+        }
+    };
+    let mdt_bytes = match fat.find_in_subdir(emmc, img_cluster, "MODEM.MDT")
+        .and_then(|e| fat.read_cluster_chain(emmc, e.cluster, e.size as usize))
+    {
+        Ok(b) => b,
+        Err(e) => {
+            println!("hoki-gnss: /IMAGE/MODEM.MDT read failed: {e:?}");
+            return;
+        }
+    };
+
+    // Prepare Modem SMP2P baseline (item 435 inbound, item 428 outbound) before releasing Q6.
+    let smp2p_in = smd::smem_get(&hw.smem, SMEM_HOST_GLOBAL, MODEM_SMP2P_INBOUND_ITEM);
+    let smp2p_out = smd::smem_get(&hw.smem, SMEM_HOST_GLOBAL, MODEM_SMP2P_OUTBOUND_ITEM);
+    let mut baseline = None;
+    if let Some(in_e) = smp2p_in
+        && in_e.size >= smp2p::ITEM_BYTES
+    {
+        let mut raw = [0u8; smp2p::ITEM_BYTES];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = hw.smem.read8(in_e.offset + i);
+        }
+        baseline = smp2p::Snapshot::parse(&raw).ok();
+    }
+    if let Some(out_e) = smp2p_out
+        && out_e.size >= smp2p::ITEM_BYTES
+    {
+        let init_img = ModemSmp2p::outbound_initial_image();
+        for (i, &b) in init_img.iter().enumerate() {
+            hw.smem.write8(out_e.offset + i, b);
+        }
+        hw.smem.fence();
+    }
+    let modem_smp2p = unsafe { ModemSmp2p::before_boot(1, baseline.flatten()).ok() };
+
+    let mut regs = MappedMssRegs { q6_va, rmb_va, halt_va, rst_va, pas_h: hw.pas_h };
+    println!(
+        "hoki-gnss: booting MPSS Q6v5.6 (MBA={}KiB @ {mba_phys:#x}, MODEM.MDT={}B, modem_fw={modem_phys:#x}..+{modem_sz:#x})...",
+        mba_bytes.len() / 1024,
+        mdt_bytes.len()
+    );
+    let t0 = sys::clock();
+    // SAFETY: Normal-NC reserved regions exclusively owned for this MSS boot.
+    let mba_slice = unsafe { core::slice::from_raw_parts_mut(mba_va as *mut u8, mba_sz as usize) };
+    let mdata_slice = unsafe { core::slice::from_raw_parts_mut(hw.dma_va as *mut u8, DMA_PCM_OFF) };
+    let modem_slice = unsafe { core::slice::from_raw_parts_mut(modem_va as *mut u8, modem_sz as usize) };
+
+    let boot_res = mss_q6v5::q6v5_start(
+        &mut regs,
+        mba_phys as u32,
+        mba_slice,
+        &mba_bytes,
+        hw.dma_phys,
+        mdata_slice,
+        modem_phys as u32,
+        modem_slice,
+        &mdt_bytes,
+        |seg_idx, dst| {
+            let fname = format!("MODEM.B{:02}", seg_idx);
+            let ent = fat
+                .find_in_subdir(emmc, img_cluster, &fname)
+                .map_err(|_| MssError::SegmentLoadFailed(seg_idx))?;
+            let data = fat
+                .read_cluster_chain(emmc, ent.cluster, ent.size as usize)
+                .map_err(|_| MssError::SegmentLoadFailed(seg_idx))?;
+            if data.len() > dst.len() {
+                return Err(MssError::SegmentLoadFailed(seg_idx));
+            }
+            dst[..data.len()].copy_from_slice(&data);
+            Ok(data.len())
+        },
+    );
+    let boot_ms = sys::clock().saturating_sub(t0) / 1_000_000;
+    let mss_ok = match boot_res {
+        Ok(info) => {
+            println!(
+                "hoki-gnss: MPSS BOOTED in {boot_ms} ms! boot_addr={:#x} segs={} memsz={}KiB",
+                info.boot_addr,
+                info.segments_loaded,
+                info.total_memsz / 1024
+            );
+            true
+        }
+        Err(e) => {
+            println!("hoki-gnss: MPSS q6v5_start failed after {boot_ms} ms: {e:?}");
+            false
+        }
+    };
+
+    // Load modem EFS partitions (modemst1, modemst2, fsg, fsc) read-only for RMTFS service.
+    let rmtfs_grant = map_memory(boot, "hoki-rmtfs-buf");
+    let rmtfs_setup = if let Some((rmtfs_va, rmtfs_phys, rmtfs_sz)) = rmtfs_grant {
+        let fs1 = read_emmc_partition_bytes(emmc, "modemst1", 2 * 1024 * 1024);
+        let fs2 = read_emmc_partition_bytes(emmc, "modemst2", 2 * 1024 * 1024);
+        let fsg = read_emmc_partition_bytes(emmc, "fsg", 2 * 1024 * 1024);
+        let fsc = read_emmc_partition_bytes(emmc, "fsc", 64 * 1024);
+        println!(
+            "hoki-gnss: loaded EFS baselines fs1={}KiB fs2={}KiB fsg={}KiB fsc={}B (rmtfs_buf={rmtfs_phys:#x})",
+            fs1.len() / 1024, fs2.len() / 1024, fsg.len() / 1024, fsc.len()
+        );
+        RmtfsGeometry::new(rmtfs_phys)
+            .ok()
+            .and_then(|g| RmtfsImages::new([fs1, fs2, fsg, fsc]).ok().and_then(|imgs| RmtfsService::new(g, imgs).ok()))
+            .map(|svc| (svc, MappedRmtfsMem { va: rmtfs_va, size: rmtfs_sz as usize }))
+    } else {
+        None
+    };
+
+    let gps_ch = boot.handle("gps");
+    let smem_va = hw.smem.smem_va;
+    let rpm_msg_va = hw.smem.rpm_msg_va;
+    let ipc_va = hw.smem.ipc_va;
+    let boot_epoch_secs = boot.value_u64("boot-epoch").unwrap_or(1_797_229_106);
+
+    GNSS_STOPPED.store(false, Ordering::SeqCst);
+    let res = thread::spawn(0, move || {
+        let mut smem = MappedSmem { smem_va, rpm_msg_va, ipc_va };
+        let mut req_buf = [0u8; 64];
+        let mut hs = [Handle(0); 2];
+
+        if !mss_ok {
+            let snap = GpsSnapshot { state: GPS_STATE_FAILED, ..GpsSnapshot::default() };
+            while !STOP_WORKERS.load(Ordering::SeqCst) {
+                if let Some(ch) = gps_ch {
+                    while let Ok((n, nh)) = sys::channel_read(ch, &mut req_buf, &mut hs, 0) {
+                        for h in &hs[..nh] {
+                            let _ = sys::close(*h);
+                        }
+                        if n >= GPS_REQ_BYTES && GpsRequest::decode(&req_buf[..n]).is_some() {
+                            let _ = sys::channel_write(ch, &snap.encode(), &[]);
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            GNSS_STOPPED.store(true, Ordering::SeqCst);
+            return;
+        }
+
+        // Poll for Modem SMP2P Ready & SMD `IPCRTR` channel (up to 6s).
+        let mut smp2p_rx = modem_smp2p;
+        let mut ipcrtr = None;
+        for _ in 0..600 {
+            if STOP_WORKERS.load(Ordering::SeqCst) {
+                break;
+            }
+            if let (Some(rx), Some(in_e)) = (smp2p_rx.as_mut(), smp2p_in)
+                && in_e.size >= smp2p::ITEM_BYTES
+            {
+                let mut raw = [0u8; smp2p::ITEM_BYTES];
+                for (i, b) in raw.iter_mut().enumerate() {
+                    *b = smem.read8(in_e.offset + i);
+                }
+                if let Ok(eff) = rx.observe_bytes(&raw, 0)
+                    && let Some(ack_flags) = eff.ack_flags
+                    && let Some(out_e) = smp2p_out
+                {
+                    smem.write32(out_e.offset + 8, ack_flags);
+                    smem.fence();
+                    smem.ring_ipc(MODEM_SMP2P_IPC_BIT);
+                }
+            }
+            if let Some(ch) = SmdChannel::find(&smem, MODEM_SMEM_HOST, MODEM_SMD_EDGE, MODEM_SMD_IPC_BIT, MODEM_SMD_CHANNEL)
+                .or_else(|| SmdChannel::find(&smem, SMEM_HOST_GLOBAL, MODEM_SMD_EDGE, MODEM_SMD_IPC_BIT, MODEM_SMD_CHANNEL))
+            {
+                ipcrtr = Some(ch);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let Some(mut ch) = ipcrtr else {
+            println!(
+                "hoki-gnss: SMD IPCRTR did not appear (modem_chs={:?})",
+                SmdChannel::list_channels(&smem, MODEM_SMEM_HOST)
+            );
+            let snap = GpsSnapshot { state: GPS_STATE_FAILED, ..GpsSnapshot::default() };
+            while !STOP_WORKERS.load(Ordering::SeqCst) {
+                if let Some(gch) = gps_ch {
+                    while let Ok((n, nh)) = sys::channel_read(gch, &mut req_buf, &mut hs, 0) {
+                        for h in &hs[..nh] {
+                            let _ = sys::close(*h);
+                        }
+                        if n >= GPS_REQ_BYTES && GpsRequest::decode(&req_buf[..n]).is_some() {
+                            let _ = sys::channel_write(gch, &snap.encode(), &[]);
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            mss_q6v5::q6v5_stop(&mut regs);
+            GNSS_STOPPED.store(true, Ordering::SeqCst);
+            return;
+        };
+
+        ch.open(&mut smem);
+        let mut opened = false;
+        for _ in 0..200 {
+            if ch.step_open(&mut smem) {
+                opened = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        println!("hoki-gnss: SMD IPCRTR open={opened} (fifo={}B)", ch.fifo_size);
+
+        let Ok(mut gnss) = GnssClient::new(LOCAL_NODE, LocConfig::default()) else {
+            mss_q6v5::q6v5_stop(&mut regs);
+            GNSS_STOPPED.store(true, Ordering::SeqCst);
+            return;
+        };
+        let mut rmtfs_mem = if let Some((svc, mem)) = rmtfs_setup {
+            let ok = gnss.attach_rmtfs(svc).is_ok();
+            println!("hoki-gnss: RMTFS/RFSA host service attached={ok}");
+            Some(mem)
+        } else {
+            None
+        };
+        if opened {
+            let _ = gnss.begin();
+        }
+        let mut last_state = GPS_STATE_BOOTING;
+        let mut last_sats = 0u8;
+        let mut last_nmea = 0u32;
+        let mut last_loc_rx = 0u32;
+        let mut last_gnss_log_ms = 0u64;
+        let mut time_injected_once = false;
+        let mut loc_logged = false;
+        let mut rmtfs_replies = 0usize;
+
+        while !STOP_WORKERS.load(Ordering::SeqCst) {
+            let now_ms = sys::clock() / 1_000_000;
+
+            if let Some(mem) = rmtfs_mem.as_mut()
+                && let Ok(n) = gnss.poll_rmtfs(mem)
+                && n > 0
+            {
+                rmtfs_replies += n;
+                if rmtfs_replies == 1 || rmtfs_replies == 9 || rmtfs_replies % 16 == 0 {
+                    println!("hoki-gnss: RMTFS/RFSA served {rmtfs_replies} replies");
+                }
+            }
+            for pkt in gnss.take_tx_smd_packets() {
+                let _ = ch.send_packet(&mut smem, &pkt);
+            }
+            while let Some(rx) = ch.recv_packet(&mut smem) {
+                let _ = gnss.recv_smd_packet(&rx, now_ms);
+            }
+            let _ = gnss.tick(now_ms);
+            if gnss.time_requested() || (!time_injected_once && gnss.snapshot().state == GPS_STATE_SEARCHING) {
+                time_injected_once = true;
+                let utc_ms = boot_epoch_secs.saturating_mul(1_000).saturating_add(now_ms);
+                let _ = gnss.inject_time(utc_ms, 5_000, now_ms);
+            }
+
+            let snap = gnss.snapshot();
+            let (loc_rx, loc_kind, loc_id) = gnss.loc_rx_stats();
+            if !loc_logged && gnss.discovered().loc.is_some() {
+                loc_logged = true;
+                println!("hoki-gnss: QRTR discovered QMI_LOC service (16)! starting GPS tracking...");
+            }
+            let changed = snap.state != last_state
+                || snap.sats_in_view != last_sats
+                || (snap.nmea_count != last_nmea && now_ms.saturating_sub(last_gnss_log_ms) >= 3_000)
+                || (loc_rx != last_loc_rx && now_ms.saturating_sub(last_gnss_log_ms) >= 3_000);
+            if changed {
+                last_state = snap.state;
+                last_sats = snap.sats_in_view;
+                last_nmea = snap.nmea_count;
+                last_loc_rx = loc_rx;
+                last_gnss_log_ms = now_ms;
+                println!(
+                    "hoki-gnss: state={} fix={} sats={}/{} cn0={}dBHz lat_e7={} lon_e7={} nmea={} loc_rx={}(k={},id={:#06x}) fail={:?}",
+                    snap.state, snap.fix, snap.sats_used, snap.sats_in_view,
+                    snap.best_cn0, snap.lat_e7, snap.lon_e7, snap.nmea_count,
+                    loc_rx, loc_kind, loc_id, gnss.last_failure()
+                );
+            }
+
+            if let Some(gch) = gps_ch {
+                while let Ok((n, nh)) = sys::channel_read(gch, &mut req_buf, &mut hs, 0) {
+                    for h in &hs[..nh] {
+                        let _ = sys::close(*h);
+                    }
+                    if n >= GPS_REQ_BYTES
+                        && let Some(req) = GpsRequest::decode(&req_buf[..n])
+                    {
+                        match req {
+                            GpsRequest::GetSnapshot => {}
+                            GpsRequest::Start => {
+                                let _ = gnss.start_loc_session(now_ms);
+                            }
+                            GpsRequest::Stop => {
+                                let _ = gnss.stop_loc_session(now_ms);
+                            }
+                            GpsRequest::InjectTime { utc_ms, uncertainty_ms } => {
+                                let _ = gnss.inject_time(utc_ms, uncertainty_ms, now_ms);
+                            }
+                        }
+                        let cur = gnss.snapshot();
+                        let _ = sys::channel_write(gch, &cur.encode(), &[]);
+                    }
+                }
+            }
+
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let _ = gnss.stop_loc_session(sys::clock() / 1_000_000);
+        for pkt in gnss.take_tx_smd_packets() {
+            let _ = ch.send_packet(&mut smem, &pkt);
+        }
+        ch.close(&mut smem);
+        mss_q6v5::q6v5_stop(&mut regs);
+        GNSS_STOPPED.store(true, Ordering::SeqCst);
+        println!("hoki-gnss: MPSS Q6v5.6 halted and quiesced cleanly");
+    });
+    if let Err(e) = res {
+        println!("hoki-gnss: thread::spawn failed: {e:?}");
+        mss_q6v5::q6v5_stop(&mut regs);
+        GNSS_STOPPED.store(true, Ordering::SeqCst);
+    }
+    let _ = GPS_STATE_OFF;
 }
 
 struct MappedQupSpi {
@@ -1524,6 +3036,14 @@ fn main(handle: Handle) -> i32 {
     };
     let service = Service::from(&boot);
     let client = boot.handle("audio");
+    let pcm_client = boot.handle("audio-pcm");
+    let mut pcm_streaming = false;
+    let mut audio_route: u8 = 0; // 0 = Watch DMIC0 + TFA9897, 1 = BT Headset SCO
+    let mut pcm_buf = [0u8; PERIOD_BYTES];
+    let (bt_sco_local, bt_sco_peer) = match sys::channel_create() {
+        Ok((a, b)) => (Some(a), Some(b)),
+        Err(_) => (None, None),
+    };
 
     let mut tel = AudioTelemetry {
         capture_on: true,
@@ -1533,7 +3053,7 @@ fn main(handle: Handle) -> i32 {
     };
 
     let mut hw = if boot.handle("resource/hoki-adsp-pas").is_some() {
-        boot_adsp_hardware(&boot, &mut tel)
+        boot_adsp_hardware(&boot, &mut tel, bt_sco_peer)
     } else {
         println!("hoki-audiod: run {} (no ADSP grants; QEMU/simulated mic mode)", service.start());
         None
@@ -1588,10 +3108,82 @@ fn main(handle: Handle) -> i32 {
             }
         }
 
+        // Handle PCM audio streaming control & playback from `hoki-chatd`.
+        if let Some(pch) = pcm_client {
+            let mut pbuf = [0u8; 2048];
+            let mut hs = [Handle(0); 2];
+            while let Ok((n, nh)) = sys::channel_read(pch, &mut pbuf, &mut hs, 0) {
+                for h in &hs[..nh] {
+                    let _ = sys::close(*h);
+                }
+                if n >= PCM_HEADER_BYTES
+                    && u32::from_le_bytes(pbuf[0..4].try_into().unwrap()) == PCM_MAGIC
+                {
+                    match pbuf[4] {
+                        PCM_OP_SET_STREAMING => {
+                            pcm_streaming = pbuf[5] != 0;
+                            if audio_route == 1
+                                && let Some(bch) = bt_sco_local
+                            {
+                                let _ = sys::channel_write(bch, &pbuf[..PCM_HEADER_BYTES], &[]);
+                            }
+                        }
+                        PCM_OP_SET_ROUTE => {
+                            audio_route = pbuf[5];
+                            if let Some(bch) = bt_sco_local {
+                                let mut ctl = [0u8; PCM_HEADER_BYTES];
+                                ctl[0..4].copy_from_slice(&PCM_MAGIC.to_le_bytes());
+                                ctl[4] = PCM_OP_SET_STREAMING;
+                                ctl[5] = u8::from(pcm_streaming && audio_route == 1);
+                                let _ = sys::channel_write(bch, &ctl, &[]);
+                            }
+                        }
+                        PCM_OP_SPK_FRAME if n > PCM_HEADER_BYTES => {
+                            if audio_route == 1 {
+                                if let Some(bch) = bt_sco_local {
+                                    let _ = sys::channel_write(bch, &pbuf[..n], &[]);
+                                }
+                            } else if let Some(h) = hw.as_mut() {
+                                h.play_pcm_16k(&pbuf[PCM_HEADER_BYTES..n]);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Forward incoming Bluetooth headset 16 kHz mic PCM to `hoki-chatd` when route == BT Headset.
+        if let Some(bch) = bt_sco_local {
+            let mut bbuf = [0u8; 2048];
+            let mut hs = [Handle(0); 2];
+            while let Ok((n, nh)) = sys::channel_read(bch, &mut bbuf, &mut hs, 0) {
+                for h in &hs[..nh] {
+                    let _ = sys::close(*h);
+                }
+                if pcm_streaming && audio_route == 1
+                    && let Some(pch) = pcm_client
+                {
+                    let _ = sys::channel_write(pch, &bbuf[..n], &[]);
+                }
+            }
+        }
+
         // Poll real PCM frames from ADSP Q6ASM (or gently simulate in QEMU mode).
         if let Some(h) = hw.as_mut() {
-            if tel.mic_live && (tel.capture_on || tel.listen_armed) {
-                if let Some(m) = h.poll_pcm() {
+            if tel.mic_live && (tel.capture_on || tel.listen_armed || pcm_streaming) {
+                if let Some(m) = h.poll_pcm(if pcm_streaming && audio_route == 0 { Some(&mut pcm_buf) } else { None }) {
+                    if pcm_streaming && audio_route == 0
+                        && let Some(pch) = pcm_client
+                    {
+                        let mut pkt = Vec::with_capacity(PCM_HEADER_BYTES + PERIOD_BYTES);
+                        pkt.extend_from_slice(&PCM_MAGIC.to_le_bytes());
+                        pkt.push(PCM_OP_MIC_FRAME);
+                        pkt.push(0);
+                        pkt.extend_from_slice(&((PERIOD_BYTES / 2) as u16).to_le_bytes());
+                        pkt.extend_from_slice(&pcm_buf);
+                        let _ = sys::channel_write(pch, &pkt, &[]);
+                    }
                     tel.rms_level = m.rms_level;
                     tel.peak_level = m.peak_level;
                     tel.dbfs_neg = m.dbfs_neg;

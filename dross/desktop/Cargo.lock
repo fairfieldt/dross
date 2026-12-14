@@ -1176,10 +1176,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
+name = "hfp"
+version = "0.1.0"
+dependencies = [
+ "bt-host",
+]
+
+[[package]]
 name = "hoki-hw"
 version = "0.1.0"
 dependencies = [
+ "bt-host",
  "dross-rt",
+ "hfp",
+ "oscar-ethernet",
+ "qca-bt",
+ "qcom-ipc",
+ "qcom-loc",
+ "qcom-rmtfs",
+ "wcn3990",
+ "wifi-supplicant",
 ]
 
 [[package]]
@@ -2531,6 +2547,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-ethernet"
+version = "0.1.0"
+
+[[package]]
 name = "oscar-file-chooser"
 version = "0.1.0"
 dependencies = [
@@ -3043,6 +3063,8 @@ dependencies = [
  "dross-rt",
  "hoki-hw",
  "noto-sans-mono-bitmap",
+ "oscar-http",
+ "oscar-tls",
  "png",
 ]
 
@@ -3400,8 +3422,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "qca-bt"
+version = "0.1.0"
+
+[[package]]
 name = "qcom-buttons"
 version = "0.1.0"
+
+[[package]]
+name = "qcom-ipc"
+version = "0.1.0"
+
+[[package]]
+name = "qcom-loc"
+version = "0.1.0"
+dependencies = [
+ "wcn3990",
+]
 
 [[package]]
 name = "qcom-platform"
@@ -3417,6 +3454,13 @@ version = "0.1.0"
 dependencies = [
  "dross-rt",
  "qcom-spmi",
+]
+
+[[package]]
+name = "qcom-rmtfs"
+version = "0.1.0"
+dependencies = [
+ "wcn3990",
 ]
 
 [[package]]
@@ -4820,6 +4864,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcn3990"
+version = "0.1.0"
+dependencies = [
+ "qcom-ipc",
+ "sha2",
+]
+
+[[package]]
 name = "web-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4981,6 +5033,13 @@ dependencies = [
  "raw-window-handle",
  "static_assertions",
  "web-sys",
+]
+
+[[package]]
+name = "wifi-supplicant"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
 ]
 
 [[package]]

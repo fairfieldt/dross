@@ -297,9 +297,54 @@ pub fn find_gpt_partition<B: BlockReader>(dev: &mut B, target: &str) -> Result<(
     Err(EmmcError::PartitionNotFound)
 }
 
+/// Enumerate all non-empty GPT partition names with their `(name, first_lba, last_lba)`.
+pub fn list_gpt_partitions<B: BlockReader>(
+    dev: &mut B,
+) -> Result<Vec<(alloc::string::String, u64, u64)>, EmmcError> {
+    let mut hdr = [0u8; SECTOR_BYTES];
+    dev.read_sectors(1, &mut hdr)?;
+    if &hdr[0..8] != b"EFI PART" {
+        return Err(EmmcError::InvalidGpt);
+    }
+    let entries_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
+    let num_entries = u32::from_le_bytes(hdr[80..84].try_into().unwrap()).min(256) as usize;
+    let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
+    if entry_size < 128 || entry_size > 512 || (SECTOR_BYTES % entry_size) != 0 {
+        return Err(EmmcError::InvalidGpt);
+    }
+    let per_sector = SECTOR_BYTES / entry_size;
+    let sectors = (num_entries + per_sector - 1) / per_sector;
+    let mut sec = [0u8; SECTOR_BYTES];
+    let mut out = Vec::new();
+    for s in 0..sectors {
+        dev.read_sectors(entries_lba + s as u64, &mut sec)?;
+        for i in 0..per_sector {
+            let e = &sec[i * entry_size..(i + 1) * entry_size];
+            if e[0..16].iter().all(|&b| b == 0) {
+                continue;
+            }
+            let first = u64::from_le_bytes(e[32..40].try_into().unwrap());
+            let last = u64::from_le_bytes(e[40..48].try_into().unwrap());
+            let mut name = alloc::string::String::new();
+            for j in 0..36 {
+                let ch = u16::from_le_bytes([e[56 + j * 2], e[56 + j * 2 + 1]]);
+                if ch == 0 {
+                    break;
+                }
+                if ch < 128 {
+                    name.push(ch as u8 as char);
+                }
+            }
+            out.push((name, first, last));
+        }
+    }
+    Ok(out)
+}
+
 /// Minimal read-only FAT16 filesystem reader for Qualcomm `modem` `/IMAGE` partitions.
 pub struct Fat16 {
     part_lba: u64,
+    sec_mult: u64,
     spc: u32,
     root_lba: u64,
     root_sectors: u32,
@@ -319,22 +364,27 @@ impl Fat16 {
         let mut bpb = [0u8; SECTOR_BYTES];
         dev.read_sectors(part_lba, &mut bpb)?;
         let bps = u16::from_le_bytes([bpb[11], bpb[12]]) as usize;
-        let spc = bpb[13] as u32;
+        let spc_fat = bpb[13] as u32;
         let rsvd = u16::from_le_bytes([bpb[14], bpb[15]]) as u64;
         let nfats = bpb[16] as u64;
         let root_ents = u16::from_le_bytes([bpb[17], bpb[18]]) as u32;
         let spf = u16::from_le_bytes([bpb[22], bpb[23]]) as u64;
-        if bps != SECTOR_BYTES || spc == 0 || spf == 0 || root_ents == 0 {
+        if bps < SECTOR_BYTES || (bps % SECTOR_BYTES) != 0 || bps > 4096 || spc_fat == 0 || spf == 0 || root_ents == 0 {
             return Err(EmmcError::InvalidFat);
         }
-        let fat_lba = part_lba + rsvd;
-        let root_lba = fat_lba + nfats * spf;
+        let sec_mult = (bps / SECTOR_BYTES) as u64;
+        let spc = spc_fat * (sec_mult as u32);
+        let fat_lba = part_lba + rsvd * sec_mult;
+        let fat_sectors_512 = spf * sec_mult;
+        let root_lba = fat_lba + nfats * fat_sectors_512;
         let root_sectors = (root_ents * 32 + SECTOR_BYTES as u32 - 1) / SECTOR_BYTES as u32;
-        let data_lba = root_lba + root_sectors as u64;
-        let mut fat = vec![0u8; (spf as usize) * SECTOR_BYTES];
+        let root_sectors_aligned = ((root_sectors as u64 + sec_mult - 1) / sec_mult) * sec_mult;
+        let data_lba = root_lba + root_sectors_aligned;
+        let mut fat = vec![0u8; (fat_sectors_512 as usize) * SECTOR_BYTES];
         dev.read_sectors(fat_lba, &mut fat)?;
         Ok(Self {
             part_lba,
+            sec_mult,
             spc,
             root_lba,
             root_sectors,
@@ -344,6 +394,7 @@ impl Fat16 {
     }
 
     pub fn part_lba(&self) -> u64 {
+        let _ = self.sec_mult;
         self.part_lba
     }
 
@@ -383,6 +434,30 @@ impl Fat16 {
         let mut root = vec![0u8; (self.root_sectors as usize) * SECTOR_BYTES];
         dev.read_sectors(self.root_lba, &mut root)?;
         Self::find_in_dir_bytes(&root, name).ok_or(EmmcError::FileNotFound)
+    }
+
+    pub fn list_root_entries<B: BlockReader>(&self, dev: &mut B) -> Result<Vec<alloc::string::String>, EmmcError> {
+        let mut root = vec![0u8; (self.root_sectors as usize) * SECTOR_BYTES];
+        dev.read_sectors(self.root_lba, &mut root)?;
+        let mut names = Vec::new();
+        for chunk in root.chunks_exact(32) {
+            if chunk[0] == 0 {
+                break;
+            }
+            if chunk[0] == 0xe5 || chunk[11] == 0x0f || (chunk[11] & 0x08) != 0 {
+                continue;
+            }
+            if let (Ok(base), Ok(ext)) = (core::str::from_utf8(&chunk[0..8]), core::str::from_utf8(&chunk[8..11])) {
+                let b = base.trim_end();
+                let e = ext.trim_end();
+                if e.is_empty() {
+                    names.push(alloc::string::String::from(b));
+                } else {
+                    names.push(alloc::format!("{b}.{e}"));
+                }
+            }
+        }
+        Ok(names)
     }
 
     pub fn read_cluster_chain<B: BlockReader>(
@@ -526,6 +601,219 @@ pub fn parse_mdt_elf32(mdt: &[u8]) -> Result<(u32, u32, Vec<MdtSegment>), EmmcEr
         return Err(EmmcError::InvalidElf);
     }
     Ok((min_pa, max_pa - min_pa, segs))
+}
+
+/// Minimal read-only ext2/ext4 reader for reading firmware calibration files
+/// (such as `WCNSS_qcom_wlan_nv.bin`) from the watch's own `persist` / `vendor` partitions.
+pub struct Ext4Ro {
+    part_lba: u64,
+    block_size: usize,
+    inodes_per_group: u32,
+    inode_size: usize,
+    desc_size: usize,
+    gdt_block: u64,
+}
+
+impl Ext4Ro {
+    pub fn mount<B: BlockReader>(dev: &mut B, part_lba: u64) -> Result<Self, EmmcError> {
+        let mut sb = [0u8; 1024];
+        dev.read_sectors(part_lba + 2, &mut sb)?;
+        let magic = u16::from_le_bytes([sb[56], sb[57]]);
+        if magic != 0xef53 {
+            return Err(EmmcError::InvalidFat);
+        }
+        let log_bs = u32::from_le_bytes(sb[24..28].try_into().unwrap());
+        let block_size = 1024usize.checked_shl(log_bs).ok_or(EmmcError::InvalidFat)?;
+        if !(1024..=16384).contains(&block_size) {
+            return Err(EmmcError::InvalidFat);
+        }
+        let inodes_per_group = u32::from_le_bytes(sb[40..44].try_into().unwrap());
+        if inodes_per_group == 0 {
+            return Err(EmmcError::InvalidFat);
+        }
+        let rev_level = u32::from_le_bytes(sb[76..80].try_into().unwrap());
+        let inode_size = if rev_level >= 1 {
+            u16::from_le_bytes([sb[88], sb[89]]) as usize
+        } else {
+            128
+        };
+        let feat_incompat = u32::from_le_bytes(sb[96..100].try_into().unwrap());
+        let desc_size = if (feat_incompat & 0x80) != 0 {
+            let ds = u16::from_le_bytes([sb[254], sb[255]]) as usize;
+            if ds >= 32 { ds } else { 64 }
+        } else {
+            32
+        };
+        let gdt_block = if block_size == 1024 { 2 } else { 1 };
+        Ok(Self {
+            part_lba,
+            block_size,
+            inodes_per_group,
+            inode_size: inode_size.max(128),
+            desc_size,
+            gdt_block,
+        })
+    }
+
+    fn read_block<B: BlockReader>(&self, dev: &mut B, blk: u64, buf: &mut [u8]) -> Result<(), EmmcError> {
+        let spb = (self.block_size / SECTOR_BYTES) as u64;
+        dev.read_sectors(self.part_lba + blk * spb, &mut buf[..self.block_size])
+    }
+
+    fn read_inode<B: BlockReader>(&self, dev: &mut B, ino: u32) -> Result<Vec<u8>, EmmcError> {
+        if ino == 0 {
+            return Err(EmmcError::FileNotFound);
+        }
+        let grp = ((ino - 1) / self.inodes_per_group) as usize;
+        let idx = ((ino - 1) % self.inodes_per_group) as usize;
+        let gdt_off = grp * self.desc_size;
+        let gdt_blk = self.gdt_block + (gdt_off / self.block_size) as u64;
+        let mut blk = vec![0u8; self.block_size];
+        self.read_block(dev, gdt_blk, &mut blk)?;
+        let d = &blk[gdt_off % self.block_size..];
+        let itbl_lo = u32::from_le_bytes(d[8..12].try_into().unwrap()) as u64;
+        let itbl_hi = if self.desc_size >= 64 {
+            u32::from_le_bytes(d[40..44].try_into().unwrap()) as u64
+        } else {
+            0
+        };
+        let itbl = itbl_lo | (itbl_hi << 32);
+        let ino_byte_off = idx * self.inode_size;
+        let ino_blk = itbl + (ino_byte_off / self.block_size) as u64;
+        self.read_block(dev, ino_blk, &mut blk)?;
+        let start = ino_byte_off % self.block_size;
+        Ok(blk[start..start + self.inode_size.min(self.block_size - start)].to_vec())
+    }
+
+    fn collect_extent_blocks<B: BlockReader>(
+        &self,
+        dev: &mut B,
+        node: &[u8],
+        out: &mut Vec<u64>,
+        max_blocks: usize,
+    ) -> Result<(), EmmcError> {
+        if node.len() < 12 || u16::from_le_bytes([node[0], node[1]]) != 0xf30a {
+            return Err(EmmcError::InvalidFat);
+        }
+        let entries = u16::from_le_bytes([node[2], node[3]]) as usize;
+        let depth = u16::from_le_bytes([node[6], node[7]]);
+        if depth == 0 {
+            for i in 0..entries {
+                let off = 12 + i * 12;
+                if off + 12 > node.len() {
+                    break;
+                }
+                let raw_len = u16::from_le_bytes([node[off + 4], node[off + 5]]);
+                let len = (raw_len & 0x7fff) as usize;
+                let hi = u16::from_le_bytes([node[off + 6], node[off + 7]]) as u64;
+                let lo = u32::from_le_bytes(node[off + 8..off + 12].try_into().unwrap()) as u64;
+                let start = lo | (hi << 32);
+                for b in 0..len {
+                    if out.len() >= max_blocks {
+                        return Ok(());
+                    }
+                    out.push(start + b as u64);
+                }
+            }
+        } else {
+            let mut blk = vec![0u8; self.block_size];
+            for i in 0..entries {
+                let off = 12 + i * 12;
+                if off + 12 > node.len() || out.len() >= max_blocks {
+                    break;
+                }
+                let lo = u32::from_le_bytes(node[off + 4..off + 8].try_into().unwrap()) as u64;
+                let hi = u16::from_le_bytes([node[off + 8], node[off + 9]]) as u64;
+                self.read_block(dev, lo | (hi << 32), &mut blk)?;
+                self.collect_extent_blocks(dev, &blk, out, max_blocks)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_inode_data<B: BlockReader>(&self, dev: &mut B, inode: &[u8], max_bytes: usize) -> Result<Vec<u8>, EmmcError> {
+        if inode.len() < 100 {
+            return Err(EmmcError::InvalidFat);
+        }
+        let size = (u32::from_le_bytes(inode[4..8].try_into().unwrap()) as usize).min(max_bytes);
+        let flags = u32::from_le_bytes(inode[32..36].try_into().unwrap());
+        let max_blocks = size.div_ceil(self.block_size);
+        let mut blocks = Vec::new();
+        if (flags & 0x80000) != 0 {
+            self.collect_extent_blocks(dev, &inode[40..100], &mut blocks, max_blocks)?;
+        } else {
+            for i in 0..12.min(max_blocks) {
+                let b = u32::from_le_bytes(inode[40 + i * 4..44 + i * 4].try_into().unwrap()) as u64;
+                if b != 0 {
+                    blocks.push(b);
+                }
+            }
+            if blocks.len() < max_blocks {
+                let ind = u32::from_le_bytes(inode[88..92].try_into().unwrap()) as u64;
+                if ind != 0 {
+                    let mut ib = vec![0u8; self.block_size];
+                    self.read_block(dev, ind, &mut ib)?;
+                    for ch in ib.chunks_exact(4) {
+                        if blocks.len() >= max_blocks {
+                            break;
+                        }
+                        let b = u32::from_le_bytes(ch.try_into().unwrap()) as u64;
+                        if b != 0 {
+                            blocks.push(b);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(size);
+        let mut blk = vec![0u8; self.block_size];
+        for b in blocks {
+            if out.len() >= size {
+                break;
+            }
+            self.read_block(dev, b, &mut blk)?;
+            let take = (size - out.len()).min(self.block_size);
+            out.extend_from_slice(&blk[..take]);
+        }
+        Ok(out)
+    }
+
+    pub fn list_dir<B: BlockReader>(&self, dev: &mut B, dir_ino: u32) -> Result<Vec<(alloc::string::String, u32, u8)>, EmmcError> {
+        let inode = self.read_inode(dev, dir_ino)?;
+        let data = self.read_inode_data(dev, &inode, 256 * 1024)?;
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off + 8 <= data.len() {
+            let ino = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+            let rec_len = u16::from_le_bytes([data[off + 4], data[off + 5]]) as usize;
+            let name_len = data[off + 6] as usize;
+            let ftype = data[off + 7];
+            if rec_len < 8 || off + rec_len > data.len() {
+                break;
+            }
+            if ino != 0 && name_len > 0 && off + 8 + name_len <= off + rec_len {
+                if let Ok(name) = core::str::from_utf8(&data[off + 8..off + 8 + name_len]) {
+                    out.push((alloc::string::String::from(name), ino, ftype));
+                }
+            }
+            off += rec_len;
+        }
+        Ok(out)
+    }
+
+    /// Resolve an absolute or relative path (following up to 4 symlinks inside the same FS) and read up to `max_bytes`.
+    pub fn read_path<B: BlockReader>(&self, dev: &mut B, path: &str, max_bytes: usize) -> Result<Vec<u8>, EmmcError> {
+        let mut ino = 2u32; // EXT4_ROOT_INO
+        for part in path.split('/').filter(|s| !s.is_empty()) {
+            let entries = self.list_dir(dev, ino)?;
+            let Some((_, next_ino, _)) = entries.into_iter().find(|(n, _, _)| n == part) else {
+                return Err(EmmcError::FileNotFound);
+            };
+            ino = next_ino;
+        }
+        let inode = self.read_inode(dev, ino)?;
+        self.read_inode_data(dev, &inode, max_bytes)
+    }
 }
 
 #[cfg(test)]

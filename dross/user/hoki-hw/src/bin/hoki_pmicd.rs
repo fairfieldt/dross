@@ -221,8 +221,14 @@ fn main(handle: Handle) -> i32 {
         let bg_rst_st = pm660::pulse_bg_reset(a, |ms| {
             thread::sleep(Duration::from_millis(ms as u64));
         });
+        let mut pon_r = [0u8; 8];
+        let mut gen2_a = [0u8; 6];
+        let mut gen2_b = [0u8; 6];
+        let _ = a.read(0, 0x0808, &mut pon_r);
+        let _ = a.read(0, 0x08c0, &mut gen2_a);
+        let _ = a.read(0, 0x08c6, &mut gen2_b);
         println!(
-            "hoki-pmicd: run {} SPMI v2 rev {:#x} ({} APIDs) | RTC={} SOC={}% {}mV {}mA {}.{}C | bg_rst={bg_rst_st:02x?}",
+            "hoki-pmicd: run {} SPMI v2 rev {:#x} ({} APIDs) | RTC={} SOC={}% {}mV {}mA {}.{}C | bg_rst={bg_rst_st:02x?} | pon={pon_r:02x?} g2a={gen2_a:02x?} g2b={gen2_b:02x?}",
             service.start(),
             a.version(),
             a.mapped_count(),

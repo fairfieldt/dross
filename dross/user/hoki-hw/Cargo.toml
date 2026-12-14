@@ -7,6 +7,15 @@ description = "Fossil Gen 6 (SDM429W / hoki) userspace PMIC, haptics, fuel gauge
 
 [dependencies]
 dross-rt = { path = "../rt", default-features = false }
+oscar-ethernet = { path = "../../unix/ethernet" }
+bt-host = { path = "../../../driver/bt-host" }
+hfp = { path = "../../../driver/hfp" }
+qca-bt = { path = "../../../driver/qca-bt" }
+qcom-ipc = { path = "../../../driver/qcom-ipc" }
+qcom-loc = { path = "../../../driver/qcom-loc" }
+qcom-rmtfs = { path = "../../../driver/qcom-rmtfs" }
+wcn3990 = { path = "../../../driver/wcn3990" }
+wifi-supplicant = { path = "../../../driver/supplicant" }
 
 [features]
 native = ["dross-rt/runtime"]

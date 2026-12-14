@@ -499,6 +499,23 @@ pub const APCS_IPC_WCNSS_BIT: u32 = 1 << 17;
 /// `WCNSS_VERSION_REQ` (8 bytes: type=0x01000000, len=8) for Pronto `"WCNSS_CTRL"` SMD channel.
 pub const WCNSS_VERSION_REQ: [u8; 8] = [0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00];
 pub const WCNSS_VERSION_RESP: u32 = 0x0100_0001;
+pub const WCNSS_DOWNLOAD_NV_REQ: u32 = 0x0100_0002;
+pub const WCNSS_DOWNLOAD_NV_RESP: u32 = 0x0100_0003;
+pub const WCNSS_CBC_COMPLETE_IND: u32 = 0x0100_0004;
+pub const WCNSS_NV_FRAGMENT_SIZE: usize = 3072;
+
+/// Build one `WCNSS_DOWNLOAD_NV_REQ` fragment for `"WCNSS_CTRL"` (`qcom_wcnss_ctrl.c`).
+pub fn build_wcnss_nv_fragment(seq: u16, is_last: bool, chunk: &[u8]) -> Vec<u8> {
+    let total_len = 16 + chunk.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&WCNSS_DOWNLOAD_NV_REQ.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&(if is_last { 1u16 } else { 0u16 }).to_le_bytes());
+    out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+    out.extend_from_slice(chunk);
+    out
+}
 
 /// Parse `WCNSS_VERSION_RESP` (12 bytes) -> `(major, minor, version, revision)`.
 pub fn parse_wcnss_version_resp(pkt: &[u8]) -> Option<[u8; 4]> {
@@ -538,38 +555,106 @@ pub fn build_rpm_ldo_enable_packet(msg_id: u32, rsc_id: u32, uv: u32) -> [u8; 52
     pkt
 }
 
-/// Build a Qualcomm RPM-over-SMD request packet enabling a clock/buffer resource
-/// (e.g. `b"clk0"` #0 = CXO, `b"clka"` #4 = rf_clk1, `b"clka"` #5 = rf_clk2).
-pub fn build_rpm_clk_enable_packet(msg_id: u32, rsc_type: &[u8; 4], rsc_id: u32, enable: bool) -> [u8; 40] {
-    let mut pkt = [0u8; 40];
-    pkt[0..4].copy_from_slice(b"req\0");
-    pkt[4..8].copy_from_slice(&32u32.to_le_bytes());
-    pkt[8..12].copy_from_slice(&msg_id.to_le_bytes());
-    pkt[12..16].copy_from_slice(&0u32.to_le_bytes()); // RPM_ACTIVE_SET
-    pkt[16..20].copy_from_slice(rsc_type);
-    pkt[20..24].copy_from_slice(&rsc_id.to_le_bytes());
-    pkt[24..28].copy_from_slice(&12u32.to_le_bytes());
-    pkt[28..32].copy_from_slice(b"Enab"); // QCOM_RPM_SMD_KEY_ENABLE = 0x62616e45
-    pkt[32..36].copy_from_slice(&4u32.to_le_bytes());
-    pkt[36..40].copy_from_slice(&(if enable { 1u32 } else { 0u32 }).to_le_bytes());
-    pkt
+/// Build an RPM LDO request with `swen=1`, `uv`, and `ma` (active current in mA -> HPM mode).
+pub fn build_rpm_ldo_enable_ma_packet(msg_id: u32, rsc_id: u32, uv: u32, ma: u32) -> [u8; 64] {
+    build_rpm_reg_enable_ipeak_packet(msg_id, b"ldoa", rsc_id, uv, ma)
 }
 
-/// Build a Qualcomm RPM-over-SMD request packet setting a bus clock frequency in kHz
-/// (e.g. `b"clk1"` #1 = snoc_clk).
-pub fn build_rpm_bus_clk_packet(msg_id: u32, rsc_type: &[u8; 4], rsc_id: u32, khz: u32) -> [u8; 40] {
-    let mut pkt = [0u8; 40];
+/// Build an RPM PMIC4 regulator request (`ldoa` or `smpa`) with `swen=1`, `uv`, and `ip` (peak mA).
+/// PM660 regulators in `sda429-hoki.dts` set `qcom,send-ipeak`, which uses key `"ip\0\0"` (`0x00007069`).
+pub fn build_rpm_reg_enable_ipeak_packet(
+    msg_id: u32,
+    rsc_type: &[u8; 4],
+    rsc_id: u32,
+    uv: u32,
+    ipeak_ma: u32,
+) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
     pkt[0..4].copy_from_slice(b"req\0");
-    pkt[4..8].copy_from_slice(&32u32.to_le_bytes());
+    pkt[4..8].copy_from_slice(&56u32.to_le_bytes());
     pkt[8..12].copy_from_slice(&msg_id.to_le_bytes());
     pkt[12..16].copy_from_slice(&0u32.to_le_bytes());
     pkt[16..20].copy_from_slice(rsc_type);
     pkt[20..24].copy_from_slice(&rsc_id.to_le_bytes());
-    pkt[24..28].copy_from_slice(&12u32.to_le_bytes());
-    pkt[28..32].copy_from_slice(b"KHz\0");
+    pkt[24..28].copy_from_slice(&36u32.to_le_bytes());
+    pkt[28..32].copy_from_slice(b"swen");
     pkt[32..36].copy_from_slice(&4u32.to_le_bytes());
-    pkt[36..40].copy_from_slice(&khz.to_le_bytes());
+    pkt[36..40].copy_from_slice(&1u32.to_le_bytes());
+    pkt[40..44].copy_from_slice(b"uv\0\0");
+    pkt[44..48].copy_from_slice(&4u32.to_le_bytes());
+    pkt[48..52].copy_from_slice(&uv.to_le_bytes());
+    pkt[52..56].copy_from_slice(b"ip\0\0");
+    pkt[56..60].copy_from_slice(&4u32.to_le_bytes());
+    pkt[60..64].copy_from_slice(&ipeak_ma.to_le_bytes());
     pkt
+}
+
+/// Build a Qualcomm RPM-over-SMD request packet enabling a clock/buffer resource
+/// (`b"clk0"` #0 = CXO uses `b"Enab"`).
+pub fn build_rpm_clk_enable_packet(msg_id: u32, rsc_type: &[u8; 4], rsc_id: u32, enable: bool) -> [u8; 40] {
+    build_rpm_kvp_u32_packet(msg_id, 0, rsc_type, rsc_id, b"Enab", u32::from(enable))
+}
+
+/// Build a generic single-KVP RPM-over-SMD request packet (`set = 0` Active, `1` Sleep).
+/// Note: `b"clka"` (`rf_clk1` #4, `rf_clk2` #5) requires key `b"swen"`, NOT `b"Enab"`!
+pub fn build_rpm_kvp_u32_packet(
+    msg_id: u32,
+    set: u32,
+    rsc_type: &[u8; 4],
+    rsc_id: u32,
+    key: &[u8; 4],
+    val: u32,
+) -> [u8; 40] {
+    let mut pkt = [0u8; 40];
+    pkt[0..4].copy_from_slice(b"req\0");
+    pkt[4..8].copy_from_slice(&32u32.to_le_bytes());
+    pkt[8..12].copy_from_slice(&msg_id.to_le_bytes());
+    pkt[12..16].copy_from_slice(&set.to_le_bytes());
+    pkt[16..20].copy_from_slice(rsc_type);
+    pkt[20..24].copy_from_slice(&rsc_id.to_le_bytes());
+    pkt[24..28].copy_from_slice(&12u32.to_le_bytes());
+    pkt[28..32].copy_from_slice(key);
+    pkt[32..36].copy_from_slice(&4u32.to_le_bytes());
+    pkt[36..40].copy_from_slice(&val.to_le_bytes());
+    pkt
+}
+
+/// Build an RPM PMIC4 LDO/SMPS request (`set = 0` Active, `1` Sleep) with `swen=1`, `uv`, `ip`, `lsmd=1` (HPM).
+pub fn build_rpm_reg_hpm_packet(
+    msg_id: u32,
+    set: u32,
+    rsc_type: &[u8; 4],
+    rsc_id: u32,
+    uv: u32,
+    ipeak_ma: u32,
+) -> [u8; 76] {
+    let mut pkt = [0u8; 76];
+    pkt[0..4].copy_from_slice(b"req\0");
+    pkt[4..8].copy_from_slice(&68u32.to_le_bytes());
+    pkt[8..12].copy_from_slice(&msg_id.to_le_bytes());
+    pkt[12..16].copy_from_slice(&set.to_le_bytes());
+    pkt[16..20].copy_from_slice(rsc_type);
+    pkt[20..24].copy_from_slice(&rsc_id.to_le_bytes());
+    pkt[24..28].copy_from_slice(&48u32.to_le_bytes());
+    pkt[28..32].copy_from_slice(b"swen");
+    pkt[32..36].copy_from_slice(&4u32.to_le_bytes());
+    pkt[36..40].copy_from_slice(&1u32.to_le_bytes());
+    pkt[40..44].copy_from_slice(b"uv\0\0");
+    pkt[44..48].copy_from_slice(&4u32.to_le_bytes());
+    pkt[48..52].copy_from_slice(&uv.to_le_bytes());
+    pkt[52..56].copy_from_slice(b"ip\0\0");
+    pkt[56..60].copy_from_slice(&4u32.to_le_bytes());
+    pkt[60..64].copy_from_slice(&ipeak_ma.to_le_bytes());
+    pkt[64..68].copy_from_slice(b"lsmd");
+    pkt[68..72].copy_from_slice(&4u32.to_le_bytes());
+    pkt[72..76].copy_from_slice(&1u32.to_le_bytes());
+    pkt
+}
+
+/// Build a Qualcomm RPM-over-SMD request packet setting a bus clock frequency in kHz
+/// (e.g. `b"clk1"` #0 = pcnoc, `b"clk1"` #1 = snoc, `b"clk2"` #0 = bimc).
+pub fn build_rpm_bus_clk_packet(msg_id: u32, rsc_type: &[u8; 4], rsc_id: u32, khz: u32) -> [u8; 40] {
+    build_rpm_kvp_u32_packet(msg_id, 0, rsc_type, rsc_id, b"KHz\0", khz)
 }
 
 #[cfg(test)]

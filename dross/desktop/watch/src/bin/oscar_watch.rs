@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+use alloc::vec::Vec;
 use dross_rt::{
     Handle,
     abi::{io, vm},
@@ -18,10 +19,16 @@ use dross_rt::{
     sys,
 };
 use hoki_hw::{
+    bt_watch::{
+        BT_DEVICE_INFO_BYTES, BT_REPLY_BYTES, BtDeviceClass, BtDeviceInfo, BtRequest, BtTelemetry,
+        BtTransport,
+    },
+    chatgpt_voice::{CHAT_STATUS_BYTES, ChatRequest, ChatStatus},
     dsi_brightness::{self, DsiHost},
+    gnss_client::{GPS_SNAPSHOT_BYTES, GpsRequest, GpsSnapshot},
     protocol::{
         AUDIO_REPLY_BYTES, AudioRequest, AudioTelemetry, INPUT_EVENT_BYTES, InputEvent,
-        PMIC_REPLY_BYTES, PmicRequest, PmicTelemetry,
+        PMIC_REPLY_BYTES, PmicRequest, PmicTelemetry, WIFI_REPLY_BYTES, WifiRequest, WifiTelemetry,
     },
 };
 use oscar_watch::{
@@ -37,6 +44,8 @@ const FRAME_NS: u64 = 33_333_333; // 30 Hz smooth animation / low power
 const TELEMETRY_NS: u64 = 500_000_000; // Refresh PM660 RTC + Fuel Gauge every 500 ms
 const AUDIO_FAST_NS: u64 = 100_000_000; // 10 Hz live waveform on Mic screen
 const AUDIO_IDLE_NS: u64 = 500_000_000; // 2 Hz background status on other screens
+const SVC_FAST_NS: u64 = 500_000_000; // 2 Hz polling while viewing Wi-Fi / BT / GPS / Voice AI
+const SVC_IDLE_NS: u64 = 2_000_000_000; // 0.5 Hz background polling on other screens
 
 struct Framebuffer {
     base: *mut u32,
@@ -150,6 +159,75 @@ fn send_audio(audio_ch: Option<Handle>, req: AudioRequest) -> Option<AudioTeleme
     AudioTelemetry::decode(&buf[..n])
 }
 
+fn send_wifi(wifi_ch: Option<Handle>, req: WifiRequest) -> Option<WifiTelemetry> {
+    let ch = wifi_ch?;
+    if sys::channel_write(ch, &req.encode(), &[]).is_err() {
+        return None;
+    }
+    let mut buf = [0u8; WIFI_REPLY_BYTES];
+    let (n, _) = sys::channel_read(ch, &mut buf, &mut [], sys::after_ms(150)).ok()?;
+    WifiTelemetry::decode(&buf[..n])
+}
+
+fn send_bt(bt_ch: Option<Handle>, req: BtRequest) -> Option<BtTelemetry> {
+    let ch = bt_ch?;
+    if sys::channel_write(ch, &req.encode(), &[]).is_err() {
+        return None;
+    }
+    let mut buf = [0u8; BT_REPLY_BYTES];
+    let (n, _) = sys::channel_read(ch, &mut buf, &mut [], sys::after_ms(150)).ok()?;
+    BtTelemetry::decode(&buf[..n])
+}
+
+fn send_bt_device(bt_ch: Option<Handle>, index: u8) -> Option<BtDeviceInfo> {
+    let ch = bt_ch?;
+    if sys::channel_write(ch, &BtRequest::GetDevice { index }.encode(), &[]).is_err() {
+        return None;
+    }
+    let mut buf = [0u8; BT_DEVICE_INFO_BYTES];
+    let (n, _) = sys::channel_read(ch, &mut buf, &mut [], sys::after_ms(120)).ok()?;
+    BtDeviceInfo::decode(&buf[..n])
+}
+
+fn poll_bt_devices(bt_ch: Option<Handle>, count: u8) -> Vec<BtDeviceInfo> {
+    let n = count.min(8);
+    let mut out = Vec::with_capacity(usize::from(n));
+    for idx in 0..n {
+        if let Some(dev) = send_bt_device(bt_ch, idx) {
+            out.push(dev);
+        }
+    }
+    out
+}
+
+fn send_gps(gps_ch: Option<Handle>, req: GpsRequest) -> Option<GpsSnapshot> {
+    let ch = gps_ch?;
+    if sys::channel_write(ch, &req.encode(), &[]).is_err() {
+        return None;
+    }
+    let mut buf = [0u8; GPS_SNAPSHOT_BYTES];
+    let (n, _) = sys::channel_read(ch, &mut buf, &mut [], sys::after_ms(150)).ok()?;
+    GpsSnapshot::decode(&buf[..n])
+}
+
+fn send_chat(chat_ch: Option<Handle>, req: ChatRequest) -> Option<ChatStatus> {
+    let ch = chat_ch?;
+    let mut buf = [0u8; CHAT_STATUS_BYTES];
+    // Drain any buffered asynchronous status pushed by hoki-chatd before writing.
+    while sys::channel_read(ch, &mut buf, &mut [], 0).is_ok() {}
+    if sys::channel_write(ch, &req.encode(), &[]).is_err() {
+        return None;
+    }
+    let (n, _) = sys::channel_read(ch, &mut buf, &mut [], sys::after_ms(150)).ok()?;
+    let mut latest = ChatStatus::decode(&buf[..n]);
+    while let Ok((m, _)) = sys::channel_read(ch, &mut buf, &mut [], 0) {
+        if let Some(st) = ChatStatus::decode(&buf[..m]) {
+            latest = Some(st);
+        }
+    }
+    latest
+}
+
 fn main(handle: Handle) -> i32 {
     let boot = match Bootstrap::read(handle) {
         Ok(b) => b,
@@ -166,10 +244,14 @@ fn main(handle: Handle) -> i32 {
     let pmic_ch = boot.handle("pmic");
     let input_ch = boot.handle("input");
     let audio_ch = boot.handle("audio");
+    let wifi_ch = boot.handle("wifi");
+    let bt_ch = boot.handle("bt");
+    let gps_ch = boot.handle("gps");
+    let chat_ch = boot.handle("chat");
     let mut dsi0 = MappedDsi0::from_boot(&boot);
 
     println!(
-        "oscar-watch: run {} display {}x{} stride {} (pmic={}, input={}, audio={}, dsi0={})",
+        "oscar-watch: run {} display {}x{} stride {} (pmic={}, input={}, audio={}, wifi={}, bt={}, gps={}, chat={}, dsi0={})",
         service.start(),
         fb.width,
         fb.height,
@@ -177,6 +259,10 @@ fn main(handle: Handle) -> i32 {
         pmic_ch.is_some(),
         input_ch.is_some(),
         audio_ch.is_some(),
+        wifi_ch.is_some(),
+        bt_ch.is_some(),
+        gps_ch.is_some(),
+        chat_ch.is_some(),
         dsi0.is_some()
     );
 
@@ -198,9 +284,25 @@ fn main(handle: Handle) -> i32 {
         println!("oscar-watch: DSI0 DCS brightness({}%) -> ok={ok}", state.brightness_pct);
     }
 
-    // Pull initial telemetry snapshot before first frame
+    // Pull initial telemetry snapshots before first frame
     if let Some(t) = send_pmic(pmic_ch, PmicRequest::GetTelemetry) {
         state.update_telemetry(t);
+    }
+    if let Some(w) = send_wifi(wifi_ch, WifiRequest::GetStatus) {
+        state.update_wifi(w);
+    }
+    if let Some(b) = send_bt(bt_ch, BtRequest::GetTelemetry) {
+        let count = b.discovered_count;
+        state.update_bt(b);
+        if count > 0 {
+            state.update_bt_devices(poll_bt_devices(bt_ch, count));
+        }
+    }
+    if let Some(g) = send_gps(gps_ch, GpsRequest::GetSnapshot) {
+        state.update_gps(g);
+    }
+    if let Some(c) = send_chat(chat_ch, ChatRequest::GetStatus) {
+        state.update_chat(c);
     }
     state.render(&mut surface);
     fb.blit_centered(&surface);
@@ -209,6 +311,10 @@ fn main(handle: Handle) -> i32 {
     let mut last_ns = sys::clock();
     let mut next_telemetry_ns = last_ns.saturating_add(TELEMETRY_NS);
     let mut next_audio_ns = last_ns.saturating_add(AUDIO_IDLE_NS);
+    let mut next_wifi_ns = last_ns.saturating_add(SVC_IDLE_NS);
+    let mut next_bt_ns = last_ns.saturating_add(SVC_IDLE_NS);
+    let mut next_gps_ns = last_ns.saturating_add(SVC_IDLE_NS);
+    let mut next_chat_ns = last_ns.saturating_add(SVC_IDLE_NS);
     let mut ev_buf = [0u8; 64];
 
     loop {
@@ -259,6 +365,90 @@ fn main(handle: Handle) -> i32 {
                                 state.brightness_hw = ok;
                             }
                         }
+                        WatchAction::WifiScan => {
+                            if let Some(w) = send_wifi(wifi_ch, WifiRequest::StartScan) {
+                                state.update_wifi(w);
+                            }
+                        }
+                        WatchAction::WifiTestHttp => {
+                            if let Some(w) = send_wifi(wifi_ch, WifiRequest::TestHttp) {
+                                state.update_wifi(w);
+                            }
+                        }
+                        WatchAction::WifiDisconnect => {
+                            if let Some(w) = send_wifi(wifi_ch, WifiRequest::Disconnect) {
+                                state.update_wifi(w);
+                            }
+                        }
+                        WatchAction::BtScan { start } => {
+                            let req = if start { BtRequest::StartScan } else { BtRequest::StopScan };
+                            if let Some(b) = send_bt(bt_ch, req) {
+                                state.update_bt(b);
+                            }
+                        }
+                        WatchAction::BtConnect { index } => {
+                            if let Some(dev) = state.bt_devices.get(index).copied() {
+                                let req = match dev.class {
+                                    BtDeviceClass::Headset => BtRequest::ConnectHeadset {
+                                        addr: dev.addr,
+                                        pair: !dev.paired,
+                                    },
+                                    BtDeviceClass::Keyboard => BtRequest::ConnectKeyboard {
+                                        addr: dev.addr,
+                                        addr_type: dev.addr_type,
+                                        transport: dev.transport,
+                                        pair: !dev.paired,
+                                    },
+                                    BtDeviceClass::Other => match dev.transport {
+                                        BtTransport::Classic => BtRequest::ConnectHeadset {
+                                            addr: dev.addr,
+                                            pair: !dev.paired,
+                                        },
+                                        BtTransport::Le => BtRequest::ConnectKeyboard {
+                                            addr: dev.addr,
+                                            addr_type: dev.addr_type,
+                                            transport: dev.transport,
+                                            pair: !dev.paired,
+                                        },
+                                    },
+                                };
+                                if let Some(b) = send_bt(bt_ch, req) {
+                                    state.update_bt(b);
+                                }
+                            }
+                        }
+                        WatchAction::BtConfirmPasskey { accept } => {
+                            if let Some(b) = send_bt(bt_ch, BtRequest::ConfirmPasskey { accept }) {
+                                state.update_bt(b);
+                            }
+                        }
+                        WatchAction::GpsSetActive { active } => {
+                            let req = if active { GpsRequest::Start } else { GpsRequest::Stop };
+                            if let Some(g) = send_gps(gps_ch, req) {
+                                state.update_gps(g);
+                            }
+                        }
+                        WatchAction::ChatStartLogin => {
+                            if let Some(c) = send_chat(chat_ch, ChatRequest::StartLogin) {
+                                state.update_chat(c);
+                            }
+                        }
+                        WatchAction::ChatCancelLogin => {
+                            if let Some(c) = send_chat(chat_ch, ChatRequest::CancelLogin) {
+                                state.update_chat(c);
+                            }
+                        }
+                        WatchAction::ChatSetVoice { active } => {
+                            let req = if active { ChatRequest::StartVoice } else { ChatRequest::StopVoice };
+                            if let Some(c) = send_chat(chat_ch, req) {
+                                state.update_chat(c);
+                            }
+                        }
+                        WatchAction::ChatSetRoute(route) => {
+                            if let Some(c) = send_chat(chat_ch, ChatRequest::SetAudioRoute(route)) {
+                                state.update_chat(c);
+                            }
+                        }
                     }
                 }
             }
@@ -282,6 +472,38 @@ fn main(handle: Handle) -> i32 {
             next_audio_ns = now.saturating_add(period);
             if let Some(a) = send_audio(audio_ch, AudioRequest::GetStatus) {
                 state.update_audio(a);
+            }
+        }
+        if wifi_ch.is_some() && now >= next_wifi_ns {
+            let period = if state.screen == Screen::Wifi { SVC_FAST_NS } else { SVC_IDLE_NS };
+            next_wifi_ns = now.saturating_add(period);
+            if let Some(w) = send_wifi(wifi_ch, WifiRequest::GetStatus) {
+                state.update_wifi(w);
+            }
+        }
+        if bt_ch.is_some() && now >= next_bt_ns {
+            let period = if state.screen == Screen::Bluetooth { SVC_FAST_NS } else { SVC_IDLE_NS };
+            next_bt_ns = now.saturating_add(period);
+            if let Some(b) = send_bt(bt_ch, BtRequest::GetTelemetry) {
+                let count = b.discovered_count;
+                state.update_bt(b);
+                if state.screen == Screen::Bluetooth || count.min(8) as usize != state.bt_devices.len() {
+                    state.update_bt_devices(poll_bt_devices(bt_ch, count));
+                }
+            }
+        }
+        if gps_ch.is_some() && now >= next_gps_ns {
+            let period = if state.screen == Screen::Gps { SVC_FAST_NS } else { SVC_IDLE_NS };
+            next_gps_ns = now.saturating_add(period);
+            if let Some(g) = send_gps(gps_ch, GpsRequest::GetSnapshot) {
+                state.update_gps(g);
+            }
+        }
+        if chat_ch.is_some() && now >= next_chat_ns {
+            let period = if state.screen == Screen::ChatGpt { SVC_FAST_NS } else { SVC_IDLE_NS };
+            next_chat_ns = now.saturating_add(period);
+            if let Some(c) = send_chat(chat_ch, ChatRequest::GetStatus) {
+                state.update_chat(c);
             }
         }
 

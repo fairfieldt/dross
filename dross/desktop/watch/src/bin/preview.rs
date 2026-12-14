@@ -3,7 +3,15 @@
 
 use std::{fs::File, io::BufWriter, path::PathBuf};
 
-use hoki_hw::protocol::{AudioTelemetry, ButtonId, HapticPattern, InputEvent, PmicTelemetry};
+use hoki_hw::{
+    bt_watch::{BtDeviceClass, BtDeviceInfo, BtState, BtTelemetry, BtTransport},
+    chatgpt_voice::{AudioRoute, ChatState, ChatStatus},
+    gnss_client::{GPS_STATE_FIX, GpsSnapshot},
+    protocol::{
+        AudioTelemetry, ButtonId, HapticPattern, InputEvent, PmicTelemetry, WifiLinkStage,
+        WifiTelemetry,
+    },
+};
 use oscar_watch::{
     gfx::{Surface, WATCH_SIZE},
     ui::{Screen, WatchState},
@@ -82,6 +90,101 @@ fn main() {
     st.buttons_down[1] = true;
     st.button_press_count = [2, 5, 1, 0];
 
+    // Sample Wi-Fi telemetry (online with example.com HTTP & HTTPS 200 OK)
+    let mut wifi = WifiTelemetry {
+        stage: WifiLinkStage::Online,
+        channel: 6,
+        rssi_dbm: -52,
+        ap_count: 7,
+        bssid: [0x24, 0x5A, 0x4C, 0x10, 0x22, 0x33],
+        ipv4: [192, 168, 1, 42],
+        http_status: 200,
+        https_status: 200,
+        tx_frames: 248,
+        rx_frames: 612,
+        ..WifiTelemetry::default()
+    };
+    wifi.set_ssid("OscarLab-5G");
+    wifi.set_note("example.com TLS 1.3 OK");
+    st.update_wifi(wifi);
+
+    // Sample Bluetooth 5.0 telemetry + AirPods Pro 3 & Keychron Keyboard
+    let pods_addr = [0x22, 0x11, 0x90, 0x38, 0xC1, 0xA4];
+    let kbd_addr = [0x66, 0x55, 0x44, 0x26, 0x2C, 0xDC];
+    let hrm_addr = [0x99, 0x88, 0x77, 0x33, 0x22, 0x11];
+    let mut pods = BtDeviceInfo {
+        addr: pods_addr,
+        addr_type: 0,
+        transport: BtTransport::Classic,
+        class: BtDeviceClass::Headset,
+        rssi: -46,
+        paired: true,
+        connected: true,
+        ..BtDeviceInfo::default()
+    };
+    pods.set_name("AirPods Pro 3");
+    let mut kbd = BtDeviceInfo {
+        addr: kbd_addr,
+        addr_type: 1,
+        transport: BtTransport::Le,
+        class: BtDeviceClass::Keyboard,
+        rssi: -58,
+        paired: true,
+        connected: true,
+        ..BtDeviceInfo::default()
+    };
+    kbd.set_name("Keychron K3 Pro");
+    let mut hrm = BtDeviceInfo {
+        addr: hrm_addr,
+        addr_type: 1,
+        transport: BtTransport::Le,
+        class: BtDeviceClass::Other,
+        rssi: -71,
+        paired: false,
+        connected: false,
+        ..BtDeviceInfo::default()
+    };
+    hrm.set_name("Polar H10");
+    st.update_bt(BtTelemetry {
+        state: BtState::Ready,
+        wcn3990_online: true,
+        scanning: false,
+        headset_connected: true,
+        headset_audio_live: true,
+        keyboard_connected: true,
+        passkey_active: false,
+        confirm_active: false,
+        discovered_count: 3,
+        sco_codec: 1,
+        last_error: 0,
+        passkey: 0,
+        local_addr: [0x77, 0x66, 0x55, 0x44, 0x33, 0x22],
+        headset_addr: pods_addr,
+        keyboard_addr: kbd_addr,
+        sco_rx_packets: 1420,
+        sco_tx_packets: 1418,
+        hid_reports: 64,
+        soc_rom_ver: 0x0201,
+        soc_patch_ver: 0x0115,
+    });
+    st.update_bt_devices(vec![pods, kbd, hrm]);
+
+    // Sample GPS 3D Fix snapshot
+    st.update_gps(GpsSnapshot {
+        fix: true,
+        lat_e7: 377_749_200,
+        lon_e7: -1_224_194_100,
+        alt_dm: 185,
+        speed_cms: 120,
+        hor_unc_dm: 32,
+        sats_in_view: 14,
+        sats_used: 9,
+        best_cn0: 41,
+        utc_ms: 1_797_070_170_000,
+        state: GPS_STATE_FIX,
+        nmea_count: 128,
+    });
+
     // Add a sample touch spiral for the Touch demo preview
     st.screen = Screen::Touch;
     for i in 0..40 {
@@ -104,6 +207,9 @@ fn main() {
         ("08-display-bezel.png", Screen::DisplayTest),
         ("09-mic-listen.png", Screen::Mic),
         ("10-system.png", Screen::System),
+        ("11-wifi.png", Screen::Wifi),
+        ("12-bluetooth.png", Screen::Bluetooth),
+        ("13-gps.png", Screen::Gps),
     ];
 
     for (name, screen) in cases {
@@ -113,4 +219,36 @@ fn main() {
         save_png(&p, &surf);
         println!("rendered {}", p.display());
     }
+
+    // 14: ChatGPT Voice device-code login state
+    let mut chat_login = ChatStatus {
+        state: ChatState::WaitingForUser,
+        audio_route: AudioRoute::Watch,
+        logged_in: false,
+        ..ChatStatus::default()
+    };
+    chat_login.set_user_code("WXYZ-1234");
+    chat_login.set_preview("Enter code on phone or laptop");
+    st.update_chat(chat_login);
+    st.screen = Screen::ChatGpt;
+    st.render(&mut surf);
+    let p_login = out_dir.join("14-chatgpt-login.png");
+    save_png(&p_login, &surf);
+    println!("rendered {}", p_login.display());
+
+    // 15: ChatGPT Voice active speaking state with BT Pods route
+    let mut chat_voice = ChatStatus {
+        state: ChatState::Speaking,
+        audio_route: AudioRoute::BtHeadset,
+        logged_in: true,
+        ..ChatStatus::default()
+    };
+    chat_voice.set_preview("It is 68 degrees and sunny in San Francisco.");
+    st.uptime_ms = 1_200;
+    st.update_chat(chat_voice);
+    st.screen = Screen::ChatGpt;
+    st.render(&mut surf);
+    let p_voice = out_dir.join("15-chatgpt-voice.png");
+    save_png(&p_voice, &surf);
+    println!("rendered {}", p_voice.display());
 }

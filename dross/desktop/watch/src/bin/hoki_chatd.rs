@@ -1,0 +1,614 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! `hoki-chatd`: restartable Dross network probe, OpenAI official Device-Code
+//! OAuth client, and OpenAI Realtime Voice WebSocket service for Fossil Gen 6.
+//!
+//! Capabilities (no raw hardware MMIO):
+//! - `native/connect`: TCP client factory from `unix-netd`
+//! - `native/resolver`: DNS resolver factory from `unix-netd`
+//! - `ready`: `unix-netd` readiness channel
+//! - `chat`: `ChatRequest` / `ChatStatus` (`"HCH1"`) IPC with `oscar-watch`
+//! - `audio-pcm`: optional 16 kHz s16le PCM streaming channel with `hoki-audiod`
+//! - `wifi-probe`: optional channel reporting live HTTP/HTTPS `example.com` proof
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::{format, string::String, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::time::Duration as CoreDuration;
+use dross_rt::{
+    Handle,
+    bootstrap::Bootstrap,
+    deadline::Duration,
+    println,
+    service::Service,
+    sys, thread,
+};
+use hoki_hw::{
+    chatgpt_voice::{
+        self, CHAT_REQ_BYTES, ChatRequest, ChatState, ChatStatus, DeviceCode, HttpReq,
+        OPENAI_API_HOST, OPENAI_CLIENT_ID, PollResult, REALTIME_BETA_HEADER,
+        REALTIME_MODEL_DEFAULT, RealtimeEvent,
+    },
+    protocol::{PCM_HEADER_BYTES, PCM_MAGIC, PCM_OP_MIC_FRAME, PCM_OP_SET_ROUTE, PCM_OP_SET_STREAMING, PCM_OP_SPK_FRAME},
+    ws_client::{WsClient, WsError, WsFrame, WsStream},
+};
+use oscar_http::{Connector, Error as HttpError, Request, Timeouts, Transport, native::NativeNetwork};
+use oscar_tls::{TlsConnector, TlsStream};
+
+dross_rt::main!(main, stack = 512 << 10);
+
+static ROOTS_PEM: &[u8] = include_bytes!("../../../resources/ca/roots.pem");
+// Fallback wall-clock epoch (Dec 2026) if `%boot-epoch` is unavailable.
+static BOOT_EPOCH_SECS: AtomicU64 = AtomicU64::new(1_797_229_106);
+
+fn wall_clock_secs() -> Option<u64> {
+    let base = BOOT_EPOCH_SECS.load(Ordering::Relaxed);
+    let up = sys::clock() / 1_000_000_000;
+    Some(base.saturating_add(up))
+}
+
+fn now_ms() -> u64 {
+    sys::clock() / 1_000_000
+}
+
+fn timeouts() -> Timeouts {
+    Timeouts {
+        connect: CoreDuration::from_secs(12),
+        read: CoreDuration::from_secs(12),
+        write: CoreDuration::from_secs(10),
+    }
+}
+
+fn extract_html_title(body: &str) -> &str {
+    if let Some(a) = body.find("<title>") {
+        let rest = &body[a + 7..];
+        if let Some(b) = rest.find("</title>") {
+            return rest[..b].trim();
+        }
+    }
+    ""
+}
+
+fn read_body_all<T: Transport>(rsp: &mut oscar_http::Response<T>, limit: usize) -> Result<Vec<u8>, HttpError> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while out.len() < limit {
+        let n = rsp.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let take = n.min(limit - out.len());
+        out.extend_from_slice(&buf[..take]);
+    }
+    Ok(out)
+}
+
+fn probe_example_http(net: &mut NativeNetwork) -> Option<(u16, String)> {
+    let req = Request {
+        method: "GET",
+        path: "/",
+        headers: &[("User-Agent", "DrossWatch/1.0"), ("Accept", "text/html")],
+        body: None,
+    };
+    let mut rsp = oscar_http::send(net, "example.com:80", &req, timeouts()).ok()?;
+    let status = rsp.status();
+    let body = read_body_all(&mut rsp, 64 * 1024).ok()?;
+    let text = core::str::from_utf8(&body).unwrap_or("");
+    let title = String::from(extract_html_title(text));
+    println!(
+        "hoki-chatd: HTTP http://example.com/ -> status={} bytes={} title={:?}",
+        status,
+        body.len(),
+        title
+    );
+    Some((status, title))
+}
+
+fn probe_example_https(tls: &mut TlsConnector<NativeNetwork>) -> Option<(u16, String)> {
+    let req = Request {
+        method: "GET",
+        path: "/",
+        headers: &[("User-Agent", "DrossWatch/1.0"), ("Accept", "text/html")],
+        body: None,
+    };
+    let mut rsp = oscar_http::send(tls, "example.com:443", &req, timeouts()).ok()?;
+    let status = rsp.status();
+    let body = read_body_all(&mut rsp, 64 * 1024).ok()?;
+    let text = core::str::from_utf8(&body).unwrap_or("");
+    let title = String::from(extract_html_title(text));
+    println!(
+        "hoki-chatd: HTTPS(TLS1.3) https://example.com/ -> status={} bytes={} title={:?}",
+        status,
+        body.len(),
+        title
+    );
+    Some((status, title))
+}
+
+fn send_https_req(
+    tls: &mut TlsConnector<NativeNetwork>,
+    req: &HttpReq,
+) -> Result<(u16, String), String> {
+    let addr = format!("{}:443", req.host);
+    let headers = [
+        ("Content-Type", req.content_type),
+        ("Accept", "application/json"),
+        ("User-Agent", "DrossWatch/1.0"),
+    ];
+    let http_req = Request {
+        method: req.method,
+        path: &req.path,
+        headers: &headers,
+        body: Some(req.body.as_bytes()),
+    };
+    let mut rsp = oscar_http::send(tls, &addr, &http_req, timeouts()).map_err(|e| format!("{e}"))?;
+    let status = rsp.status();
+    let body = read_body_all(&mut rsp, 64 * 1024).map_err(|e| format!("{e}"))?;
+    let text = String::from_utf8_lossy(&body).into_owned();
+    Ok((status, text))
+}
+
+struct TlsWsStream {
+    inner: TlsStream<oscar_http::native::NativeStream>,
+    nonblocking: bool,
+}
+
+impl WsStream for TlsWsStream {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, WsError> {
+        let t = if self.nonblocking {
+            CoreDuration::ZERO
+        } else {
+            CoreDuration::from_secs(12)
+        };
+        match self.inner.read(buf, t) {
+            Ok(n) => Ok(n),
+            Err(HttpError::WouldBlock) => Err(WsError::WouldBlock),
+            Err(HttpError::Closed) => Err(WsError::Closed),
+            Err(_) => Err(WsError::Io("tls read failed")),
+        }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), WsError> {
+        self.inner
+            .write_all(buf, CoreDuration::from_secs(8))
+            .map_err(|e| match e {
+                HttpError::WouldBlock => WsError::WouldBlock,
+                HttpError::Closed => WsError::Closed,
+                _ => WsError::Io("tls write failed"),
+            })
+    }
+}
+
+fn send_pcm_ctrl(ch: Option<Handle>, op: u8, arg: u8) {
+    let Some(h) = ch else { return };
+    let mut pkt = [0u8; PCM_HEADER_BYTES];
+    pkt[0..4].copy_from_slice(&PCM_MAGIC.to_le_bytes());
+    pkt[4] = op;
+    pkt[5] = arg;
+    let _ = sys::channel_write(h, &pkt, &[]);
+}
+
+fn send_pcm_spk(ch: Option<Handle>, samples_16k: &[i16]) {
+    let Some(h) = ch else { return };
+    for chunk in samples_16k.chunks(320) {
+        let mut pkt = Vec::with_capacity(PCM_HEADER_BYTES + chunk.len() * 2);
+        pkt.extend_from_slice(&PCM_MAGIC.to_le_bytes());
+        pkt.push(PCM_OP_SPK_FRAME);
+        pkt.push(0);
+        pkt.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        for &s in chunk {
+            pkt.extend_from_slice(&s.to_le_bytes());
+        }
+        let _ = sys::channel_write(h, &pkt, &[]);
+    }
+}
+
+fn send_probe_report(ch: Option<Handle>, http_st: u16, https_st: u16, title: &str) {
+    let Some(h) = ch else { return };
+    let mut pkt = [0u8; 40];
+    pkt[0..4].copy_from_slice(b"HPR1");
+    pkt[4..6].copy_from_slice(&http_st.to_le_bytes());
+    pkt[6..8].copy_from_slice(&https_st.to_le_bytes());
+    let n = title.len().min(31);
+    pkt[8] = n as u8;
+    pkt[9..9 + n].copy_from_slice(&title.as_bytes()[..n]);
+    let _ = sys::channel_write(h, &pkt, &[]);
+}
+
+fn main(handle: Handle) -> i32 {
+    let boot = match Bootstrap::read(handle) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("hoki-chatd: bootstrap {e:?}");
+            return 1;
+        }
+    };
+    let service = Service::from(&boot);
+    if let Some(ep) = boot.value_u64("boot-epoch")
+        && ep > 1_700_000_000
+    {
+        BOOT_EPOCH_SECS.store(ep, Ordering::Relaxed);
+    }
+
+    let chat_ch = boot.handle("chat");
+    let pcm_ch = boot.handle("audio-pcm");
+    let probe_ch = boot.handle("wifi-probe");
+    let ready_ch = boot.handle("ready");
+    let net_connect = boot.handle("native/connect");
+    let net_resolver = boot.handle("native/resolver");
+
+    if let Some(r) = ready_ch {
+        // Wait briefly for unix-netd's startup ready message without blocking forever.
+        let mut rbuf = [0u8; 32];
+        let mut hs = [Handle(0); 2];
+        for _ in 0..50 {
+            if sys::channel_read(r, &mut rbuf, &mut hs, 0).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    let mut net = if net_connect.is_some() {
+        Some(NativeNetwork::new(net_connect, net_resolver))
+    } else {
+        None
+    };
+    let mut tls = net.as_ref().and_then(|n| {
+        match oscar_tls::config(ROOTS_PEM, wall_clock_secs) {
+            Ok(cfg) => Some(TlsConnector {
+                inner: n.clone(),
+                config: cfg,
+                peer: None,
+            }),
+            Err(e) => {
+                println!("hoki-chatd: TLS config error: {e}");
+                None
+            }
+        }
+    });
+
+    println!(
+        "hoki-chatd: run {} started (net={} tls={} roots={}B)",
+        service.start(),
+        net.is_some(),
+        tls.is_some(),
+        ROOTS_PEM.len()
+    );
+
+    let mut status = ChatStatus::default();
+    status.set_preview("Sign in to start ChatGPT Voice");
+
+    let mut pending_device: Option<DeviceCode> = None;
+    let mut next_poll_ms: u64 = 0;
+    let mut api_key: Option<String> = None;
+    let mut ws: Option<WsClient<TlsWsStream>> = None;
+    let mut transcript_buf = String::new();
+    let mut mic_24k: Vec<i16> = Vec::with_capacity(1024);
+    let mut spk_16k: Vec<i16> = Vec::with_capacity(1024);
+    let mut example_done = false;
+    let mut next_probe_ms: u64 = now_ms() + 1_500;
+    let mut probe_attempts: u32 = 0;
+
+    loop {
+        if service.stop_requested() {
+            send_pcm_ctrl(pcm_ch, PCM_OP_SET_STREAMING, 0);
+            if let Some(mut c) = ws.take() {
+                let _ = c.send_close();
+            }
+            println!("hoki-chatd: stopped cleanly");
+            return 0;
+        }
+
+        let now = now_ms();
+
+        // 1. Live Wi-Fi connectivity proof: GET http://example.com + https://example.com once DHCP is up!
+        if !example_done && net.is_some() && now >= next_probe_ms && probe_attempts < 30 {
+            probe_attempts += 1;
+            next_probe_ms = now + 3_000;
+            if let Some(n) = net.as_mut() {
+                if let Some((http_st, title)) = probe_example_http(n) {
+                    let https_st = tls
+                        .as_mut()
+                        .and_then(|t| probe_example_https(t))
+                        .map(|(st, _)| st)
+                        .unwrap_or(0);
+                    send_probe_report(probe_ch, http_st, https_st, &title);
+                    if http_st == 200 && (https_st == 200 || tls.is_none()) {
+                        example_done = true;
+                        println!(
+                            "hoki-chatd: LIVE INTERNET VERIFIED! example.com HTTP={http_st} HTTPS={https_st} title={title:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Service IPC requests from `oscar-watch`.
+        if let Some(ch) = chat_ch {
+            let mut buf = [0u8; 64];
+            let mut hs = [Handle(0); 4];
+            while let Ok((n, nh)) = sys::channel_read(ch, &mut buf, &mut hs, 0) {
+                for h in &hs[..nh] {
+                    let _ = sys::close(*h);
+                }
+                if n >= CHAT_REQ_BYTES
+                    && let Some(req) = ChatRequest::decode(&buf[..n])
+                {
+                    match req {
+                        ChatRequest::GetStatus => {}
+                        ChatRequest::StartLogin => {
+                            if let Some(t) = tls.as_mut() {
+                                status.state = ChatState::RequestingCode;
+                                status.set_preview("Requesting device code...");
+                                let _ = sys::channel_write(ch, &status.encode(), &[]);
+                                let req_uc = chatgpt_voice::build_usercode_request(OPENAI_CLIENT_ID);
+                                match send_https_req(t, &req_uc) {
+                                    Ok((st, body)) => {
+                                        match chatgpt_voice::parse_device_code_response(st, &body) {
+                                            Ok(dc) => {
+                                                println!(
+                                                    "hoki-chatd: OpenAI Device Code ready! Go to {} and enter {}",
+                                                    dc.verification_url, dc.user_code
+                                                );
+                                                status.state = ChatState::WaitingForUser;
+                                                status.set_user_code(&dc.user_code);
+                                                status.set_preview("auth.openai.com/codex/device");
+                                                next_poll_ms = now_ms() + dc.interval_secs * 1000;
+                                                pending_device = Some(dc);
+                                            }
+                                            Err(e) => {
+                                                status.state = ChatState::Error;
+                                                status.set_preview(&format!("Login err: {e}"));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        status.state = ChatState::Error;
+                                        status.set_preview(&format!("Net err: {e}"));
+                                    }
+                                }
+                            } else {
+                                status.state = ChatState::Error;
+                                status.set_preview("Connect Wi-Fi first");
+                            }
+                        }
+                        ChatRequest::CancelLogin => {
+                            pending_device = None;
+                            status.state = ChatState::Idle;
+                            status.set_user_code("");
+                            status.set_preview("Login cancelled");
+                        }
+                        ChatRequest::StartVoice => {
+                            if let (Some(key), Some(t)) = (api_key.as_deref(), tls.as_mut()) {
+                                status.state = ChatState::Connecting;
+                                status.set_preview("Connecting Realtime Voice...");
+                                let _ = sys::channel_write(ch, &status.encode(), &[]);
+                                let addr = format!("{OPENAI_API_HOST}:443");
+                                match t.connect(&addr, CoreDuration::from_secs(12)) {
+                                    Ok(stream) => {
+                                        let mut nonce = [0u8; 16];
+                                        let _ = sys::random(&mut nonce);
+                                        let auth = chatgpt_voice::realtime_auth_header(key);
+                                        let path = chatgpt_voice::realtime_ws_path(REALTIME_MODEL_DEFAULT);
+                                        let extra = [
+                                            ("Authorization", auth.as_str()),
+                                            REALTIME_BETA_HEADER,
+                                        ];
+                                        let ws_stream = TlsWsStream { inner: stream, nonblocking: false };
+                                        match WsClient::connect(ws_stream, OPENAI_API_HOST, &path, &extra, nonce) {
+                                            Ok(mut client) => {
+                                                client.stream_mut().nonblocking = true;
+                                                let su = chatgpt_voice::session_update_json_with_instructions(
+                                                    "alloy",
+                                                    Some("You are a concise, helpful assistant running on a Fossil Gen 6 smartwatch with Dross OS."),
+                                                );
+                                                let _ = client.send_text(&su);
+                                                ws = Some(client);
+                                                transcript_buf.clear();
+                                                send_pcm_ctrl(pcm_ch, PCM_OP_SET_ROUTE, status.audio_route as u8);
+                                                send_pcm_ctrl(pcm_ch, PCM_OP_SET_STREAMING, 1);
+                                                status.state = ChatState::Listening;
+                                                status.set_preview("Listening...");
+                                                println!("hoki-chatd: OpenAI Realtime Voice LIVE!");
+                                            }
+                                            Err(e) => {
+                                                status.state = ChatState::Error;
+                                                status.set_preview(&format!("WS err: {e}"));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        status.state = ChatState::Error;
+                                        status.set_preview(&format!("TLS err: {e}"));
+                                    }
+                                }
+                            } else {
+                                status.state = ChatState::Error;
+                                status.set_preview("Sign in with device code first");
+                            }
+                        }
+                        ChatRequest::StopVoice => {
+                            send_pcm_ctrl(pcm_ch, PCM_OP_SET_STREAMING, 0);
+                            if let Some(mut c) = ws.take() {
+                                let _ = c.send_close();
+                            }
+                            status.state = ChatState::Idle;
+                            status.set_preview("Voice chat ended");
+                        }
+                        ChatRequest::SetAudioRoute(route) => {
+                            status.audio_route = route;
+                            send_pcm_ctrl(pcm_ch, PCM_OP_SET_ROUTE, route as u8);
+                        }
+                        ChatRequest::SignOut => {
+                            send_pcm_ctrl(pcm_ch, PCM_OP_SET_STREAMING, 0);
+                            if let Some(mut c) = ws.take() {
+                                let _ = c.send_close();
+                            }
+                            pending_device = None;
+                            api_key = None;
+                            status.logged_in = false;
+                            status.state = ChatState::Idle;
+                            status.set_user_code("");
+                            status.set_preview("Signed out");
+                        }
+                    }
+                    let _ = sys::channel_write(ch, &status.encode(), &[]);
+                }
+            }
+        }
+
+        // 3. Poll OpenAI device-code authorization when waiting for user approval.
+        if let Some(dc) = pending_device.clone()
+            && now >= next_poll_ms
+            && let Some(t) = tls.as_mut()
+        {
+            next_poll_ms = now + dc.interval_secs * 1000;
+            let poll_req = chatgpt_voice::build_poll_token_request(&dc.device_auth_id, &dc.user_code);
+            if let Ok((st, body)) = send_https_req(t, &poll_req) {
+                match chatgpt_voice::parse_poll_token_response(st, &body) {
+                    Ok(PollResult::Pending) => {}
+                    Ok(PollResult::Authorized { authorization_code, code_verifier }) => {
+                        pending_device = None;
+                        status.state = ChatState::Connecting;
+                        status.set_preview("Exchanging OAuth token...");
+                        let tok_req = chatgpt_voice::build_device_oauth_token_request(
+                            &authorization_code,
+                            &code_verifier,
+                        );
+                        match send_https_req(t, &tok_req)
+                            .and_then(|(s, b)| chatgpt_voice::parse_oauth_tokens_response(s, &b).map_err(|e| format!("{e}")))
+                        {
+                            Ok(tokens) => {
+                                // Exchange id_token for OpenAI API key, falling back to access_token.
+                                let key_req = chatgpt_voice::build_api_key_exchange_request(
+                                    OPENAI_CLIENT_ID,
+                                    &tokens.id_token,
+                                );
+                                let resolved = send_https_req(t, &key_req)
+                                    .ok()
+                                    .and_then(|(s, b)| chatgpt_voice::parse_api_key_exchange_response(s, &b).ok())
+                                    .unwrap_or(tokens.access_token);
+                                api_key = Some(resolved);
+                                status.logged_in = true;
+                                status.state = ChatState::Idle;
+                                status.set_user_code("");
+                                status.set_preview("Signed in! Tap START VOICE");
+                                println!("hoki-chatd: OpenAI Device Code OAuth COMPLETE!");
+                            }
+                            Err(e) => {
+                                status.state = ChatState::Error;
+                                status.set_preview(&format!("OAuth err: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        pending_device = None;
+                        status.state = ChatState::Error;
+                        status.set_preview(&format!("Poll err: {e}"));
+                    }
+                }
+            }
+        }
+
+        // 4. Pump active Realtime Voice WebSocket <-> 16 kHz PCM stream.
+        if let Some(client) = ws.as_mut() {
+            // 4a. Drain mic PCM frames from `hoki-audiod` -> resample 16k->24k -> WS append.
+            if let Some(pch) = pcm_ch {
+                let mut pbuf = [0u8; 2048];
+                let mut hs = [Handle(0); 2];
+                while let Ok((n, nh)) = sys::channel_read(pch, &mut pbuf, &mut hs, 0) {
+                    for h in &hs[..nh] {
+                        let _ = sys::close(*h);
+                    }
+                    if n > PCM_HEADER_BYTES
+                        && u32::from_le_bytes(pbuf[0..4].try_into().unwrap()) == PCM_MAGIC
+                        && pbuf[4] == PCM_OP_MIC_FRAME
+                    {
+                        let raw = &pbuf[PCM_HEADER_BYTES..n];
+                        let mut s16 = Vec::with_capacity(raw.len() / 2);
+                        for pair in raw.chunks_exact(2) {
+                            s16.push(i16::from_le_bytes([pair[0], pair[1]]));
+                        }
+                        mic_24k.clear();
+                        chatgpt_voice::resample_16k_to_24k(&s16, &mut mic_24k);
+                        let msg = chatgpt_voice::input_audio_append_samples_json(&mic_24k);
+                        if client.send_text(&msg).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 4b. Drain Realtime server events -> resample 24k->16k -> speaker/BT PCM.
+            let mut drop_ws = false;
+            loop {
+                match client.recv_frame() {
+                    Ok(Some(WsFrame::Text(txt))) => {
+                        if let Ok(ev) = chatgpt_voice::parse_realtime_event(&txt) {
+                            match ev {
+                                RealtimeEvent::SessionCreated => {
+                                    status.state = ChatState::Listening;
+                                    status.set_preview("Ready - speak now");
+                                }
+                                RealtimeEvent::SpeechStarted => {
+                                    status.state = ChatState::Listening;
+                                    transcript_buf.clear();
+                                }
+                                RealtimeEvent::SpeechStopped => {
+                                    status.state = ChatState::Thinking;
+                                    status.set_preview("Thinking...");
+                                }
+                                RealtimeEvent::AudioDelta(pcm24) => {
+                                    status.state = ChatState::Speaking;
+                                    spk_16k.clear();
+                                    chatgpt_voice::resample_24k_to_16k(&pcm24, &mut spk_16k);
+                                    send_pcm_spk(pcm_ch, &spk_16k);
+                                }
+                                RealtimeEvent::TranscriptDelta(delta) => {
+                                    transcript_buf.push_str(&delta);
+                                    let tail_start = transcript_buf.len().saturating_sub(90);
+                                    let mut start = tail_start;
+                                    while start < transcript_buf.len() && !transcript_buf.is_char_boundary(start) {
+                                        start += 1;
+                                    }
+                                    status.set_preview(&transcript_buf[start..]);
+                                }
+                                RealtimeEvent::UserTranscript(u) => {
+                                    println!("hoki-chatd: user said: {u:?}");
+                                }
+                                RealtimeEvent::ResponseDone => {
+                                    status.state = ChatState::Listening;
+                                }
+                                RealtimeEvent::Error(e) => {
+                                    status.set_preview(&format!("API: {e}"));
+                                }
+                                RealtimeEvent::Other => {}
+                            }
+                        }
+                    }
+                    Ok(Some(WsFrame::Close { .. })) => {
+                        drop_ws = true;
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(WsError::WouldBlock) => break,
+                    Err(e) => {
+                        status.state = ChatState::Error;
+                        status.set_preview(&format!("WS closed: {e}"));
+                        drop_ws = true;
+                        break;
+                    }
+                }
+            }
+            if drop_ws {
+                send_pcm_ctrl(pcm_ch, PCM_OP_SET_STREAMING, 0);
+                ws = None;
+            }
+        }
+
+        thread::sleep(Duration::from_millis(10));
+    }
+}

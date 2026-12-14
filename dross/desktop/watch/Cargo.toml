@@ -9,16 +9,25 @@ description = "Oscar smartwatch shell: watch face, watchOS-style honeycomb launc
 hoki-hw = { path = "../../user/hoki-hw" }
 noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "bold", "size_16", "size_24", "size_32", "unicode-basic-latin"] }
 dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+oscar-http = { path = "../http", optional = true }
+oscar-tls = { path = "../tls", optional = true }
 png = { version = "0.17", optional = true }
 
 [features]
 default = []
-native = ["dep:dross-rt", "dross-rt/runtime"]
+native = ["dep:dross-rt", "dross-rt/runtime", "dep:oscar-http", "oscar-http/native", "dep:oscar-tls", "oscar-tls/native"]
 host = ["dep:png"]
 
 [[bin]]
 name = "oscar-watch"
 path = "src/bin/oscar_watch.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "hoki-chatd"
+path = "src/bin/hoki_chatd.rs"
 required-features = ["native"]
 test = false
 bench = false

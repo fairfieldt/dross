@@ -76,12 +76,19 @@ const WATCH_GPIOS: [u32; 26] = [
     6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 35, 40, 43, 44, 61, 62, 64, 65, 68, 72, 73, 74, 89, 90,
     93, 94,
 ];
-const WATCH_GPIOS_EXT: [u32; 9] = [76, 77, 78, 79, 80, 95, 125, 126, 130];
+const WATCH_GPIOS_EXT: [u32; 15] = [20, 21, 22, 23, 47, 57, 76, 77, 78, 79, 80, 95, 125, 126, 130];
 
 // GCC (`qcom,gcc-sdm429w`) at 0x0180_0000 for BLSP1 QUP2/3/4, HS-USB, SDCC1, and Crypto (TZ PAS auth).
 const GCC_BASE: u64 = 0x0180_0000;
 const GCC_SIZE: u64 = 0x0008_0000;
 const GCC_BLSP1_AHB_HALT: u64 = 0x01008;
+const GCC_BLSP2_AHB_HALT: u64 = 0x0b008;
+const GCC_BLSP2_UART2_CBCR: u64 = 0x0d02c;
+const GCC_BLSP2_UART2_CMD_RCGR: u64 = 0x0d034;
+const GCC_BLSP2_UART2_CFG_RCGR: u64 = 0x0d038;
+const GCC_BOOT_ROM_AHB_HALT: u64 = 0x1300c;
+const GCC_MSS_CFG_AHB_CBCR: u64 = 0x49000;
+const GCC_MSS_Q6_BIMC_AXI_CBCR: u64 = 0x49004;
 const GCC_BLSP1_QUP2_I2C_CMD_RCGR: u64 = 0x03000;
 const GCC_BLSP1_QUP2_I2C_CFG_RCGR: u64 = 0x03004;
 const GCC_BLSP1_QUP2_I2C_CBCR: u64 = 0x03010;
@@ -99,6 +106,8 @@ const GCC_CRYPTO_AHB_CBCR: u64 = 0x16024;
 const GCC_APCS_CLOCK_BRANCH_ENA_VOTE: u64 = 0x45004;
 const GCC_CRYPTO_VOTE_BITS: u32 = (1 << 0) | (1 << 1) | (1 << 2);
 const GCC_BLSP1_AHB_VOTE_BIT: u32 = 1 << 10;
+const GCC_BLSP2_AHB_VOTE_BIT: u32 = 1 << 20;
+const GCC_BOOT_ROM_AHB_VOTE_BIT: u32 = 1 << 7;
 const GCC_USB_HS_SYSTEM_CBCR: u64 = 0x41004;
 const GCC_USB_HS_AHB_CBCR: u64 = 0x41008;
 const GCC_USB_HS_SYSTEM_CMD_RCGR: u64 = 0x41010;
@@ -144,16 +153,34 @@ const LPASS_MUX_BASE: u64 = 0x0c05_1000;
 const DIG_CODEC_BASE: u64 = 0x0c0f_0000;
 const PRONTO_PMU_BASE: u64 = 0x0a21_b000;
 const PRONTO_PMU_SIZE: u64 = 0x3000;
+const WCNSS_MMIO_BASE: u64 = 0x0a00_0000;
+const WCNSS_MMIO_SIZE: u64 = 0x0028_0000;
+const WLAN_TX_SPI: u32 = 145;
+const WLAN_RX_SPI: u32 = 146;
+const UART6_BASE: u64 = 0x07af_0000;
+const UART6_CLK_BASE: u64 = 0x0180_d000;
+const UART6_SPI: u32 = 307;
+const MSS_Q6_BASE: u64 = 0x0408_0000;
+const MSS_RMB_BASE: u64 = 0x0402_0000;
+const MSS_HALT_BASE: u64 = 0x0194_f000;
+const MSS_HALT_SIZE: u64 = 0x3000;
+const MSS_RST_BASE: u64 = 0x0187_1000;
 const RPM_MSG_BASE: u64 = 0x0006_0000;
 const RPM_MSG_SIZE: u64 = 0x8000;
 const SMEM_PHYS: u64 = 0x8630_0000;
 const SMEM_SIZE: u64 = 0x0010_0000;
 const MODEM_FW_PHYS: u64 = 0x8680_0000;
-const MODEM_FW_SIZE: u64 = 0x01e0_0000;
-const ADSP_FW_PHYS: u64 = 0x8860_0000;
+const MODEM_FW_SIZE: u64 = 0x01f0_0000;
+const ADSP_FW_PHYS: u64 = 0x8870_0000;
 const ADSP_FW_SIZE: u64 = 0x0200_0000;
-const WCNSS_FW_PHYS: u64 = 0x8a60_0000;
-const WCNSS_FW_SIZE: u64 = 0x00a0_0000;
+const WCNSS_FW_PHYS: u64 = 0x8b00_0000;
+const WCNSS_FW_SIZE: u64 = 0x0090_0000;
+const RMTFS_BUF_PHYS: u64 = 0xbfb0_0000;
+const RMTFS_BUF_SIZE: u64 = 0x0020_0000;
+const MBA_FW_PHYS: u64 = 0xbfd0_0000;
+const MBA_FW_SIZE: u64 = 0x0010_0000;
+const WLAN_DMA_PHYS: u64 = 0xbfe0_0000;
+const WLAN_DMA_SIZE: u64 = 0x0010_0000;
 const DSI_DMA_PHYS: u64 = 0xbff2_0000;
 const DSI_DMA_SIZE: u64 = 0x0001_0000;
 const AUDIO_DMA_PHYS: u64 = 0xbff3_0000;
@@ -339,7 +366,7 @@ fn scm_call_retry(x0: u64, x1: u64, x2: u64, x3: u64, x4: u64) -> (u64, u64) {
 /// Scoped Qualcomm TZ PAS operations for Fossil Gen 6 subsystems (`ADSP = 1`, `Modem = 4`, `WCNSS = 6`).
 /// Physical addresses are hardcoded to the FDT-verified `no-map` regions (`AUDIO_DMA_PHYS` for ADSP MDT,
 /// `DSI_DMA_PHYS + 0x1000` for WCNSS/Modem MDT staging, and fixed firmware carves).
-pub fn pas_op(pas_id: u64, op: u64) -> Result<u64, Error> {
+pub fn pas_op(pas_id: u64, op: u64, req_size: u64) -> Result<u64, Error> {
     if !active() {
         return Err(Error::NotSupported);
     }
@@ -349,20 +376,27 @@ pub fn pas_op(pas_id: u64, op: u64) -> Result<u64, Error> {
         MODEM_PAS_ID => (DSI_DMA_PHYS + 0x1000, MODEM_FW_PHYS, MODEM_FW_SIZE),
         _ => return Err(Error::InvalidArgs),
     };
+    let setup_size = if req_size != 0 && req_size <= fw_size {
+        (req_size + 0xfff) & !0xfff
+    } else {
+        fw_size
+    };
     let (r0, r1) = match op {
         // 0: PAS_SUPPORTED(pas_id)
         0 => scm_call_retry(0x4200_0207, 1, pas_id, 0, 0),
         // 1: PAS_INIT_IMAGE(pas_id, mdt_phys)
         1 => scm_call_retry(0x4200_0201, 0x82, pas_id, mdt_phys, 0),
-        // 2: PAS_MEM_SETUP(pas_id, fw_phys, fw_size)
-        2 => scm_call_retry(0x4200_0202, 3, pas_id, fw_phys, fw_size),
+        // 2: PAS_MEM_SETUP(pas_id, fw_phys, setup_size) — matches Linux `qcom_mdt_load`
+        // (`max_addr - min_addr` rounded to 4 KiB) so trailing DDR pools (e.g. Pronto BMU PDUs)
+        // remain outside the TZ XPU lock.
+        2 => scm_call_retry(0x4200_0202, 3, pas_id, fw_phys, setup_size),
         // 3: PAS_AUTH_AND_RESET(pas_id)
         3 => scm_call_retry(0x4200_0205, 1, pas_id, 0, 0),
         // 4: PAS_SHUTDOWN(pas_id)
         4 => scm_call_retry(0x4200_0206, 1, pas_id, 0, 0),
         _ => return Err(Error::InvalidArgs),
     };
-    crate::println!("hoki-pas({pas_id}): op={op} -> r0={r0:#x} r1={r1:#x}");
+    crate::println!("hoki-pas({pas_id}): op={op} sz={setup_size:#x} -> r0={r0:#x} r1={r1:#x}");
     if r0 != 0 {
         return Err(Error::Io);
     }
@@ -524,7 +558,33 @@ fn enable_blsp1_clocks() {
     // QUP3 SPI3: 19.2 MHz XO / 4 = 4.8 MHz (hid_div = 7, below QCC1110 16 MHz max).
     let qup3 = enable_xo_qup(GCC_BLSP1_QUP3_SPI_CMD_RCGR, GCC_BLSP1_QUP3_SPI_CFG_RCGR, GCC_BLSP1_QUP3_SPI_CBCR, 7);
     let qup4 = enable_xo_qup(GCC_BLSP1_QUP4_I2C_CMD_RCGR, GCC_BLSP1_QUP4_I2C_CFG_RCGR, GCC_BLSP1_QUP4_I2C_CBCR, 0);
-    crate::println!("hoki-clk: blsp1_ahb={ahb_ok} qup2_i2c={qup2} qup3_spi={qup3} qup4_i2c={qup4}");
+    // BLSP2 AHB + BLSP2 UART2 (WCN3990 Bluetooth) + MSS/BootROM AHB clocks for GNSS.
+    let vote2 = io::read32(gcc + GCC_APCS_CLOCK_BRANCH_ENA_VOTE);
+    io::write32(
+        gcc + GCC_APCS_CLOCK_BRANCH_ENA_VOTE,
+        vote2 | GCC_BLSP2_AHB_VOTE_BIT | GCC_BOOT_ROM_AHB_VOTE_BIT,
+    );
+    let wait_cbcr = |off: u64, set_en: bool| -> bool {
+        if set_en {
+            let cur = io::read32(gcc + off);
+            io::write32(gcc + off, cur | GCC_CBCR_CLK_ENABLE);
+        }
+        for _ in 0..50_000 {
+            if (io::read32(gcc + off) & GCC_CBCR_CLK_OFF) == 0 {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    };
+    let blsp2_ahb = wait_cbcr(GCC_BLSP2_AHB_HALT, false);
+    let uart6 = enable_xo_qup(GCC_BLSP2_UART2_CMD_RCGR, GCC_BLSP2_UART2_CFG_RCGR, GCC_BLSP2_UART2_CBCR, 0);
+    let boot_rom = wait_cbcr(GCC_BOOT_ROM_AHB_HALT, false);
+    let mss_cfg = wait_cbcr(GCC_MSS_CFG_AHB_CBCR, true);
+    let mss_axi = wait_cbcr(GCC_MSS_Q6_BIMC_AXI_CBCR, true);
+    crate::println!(
+        "hoki-clk: blsp1_ahb={ahb_ok} qup2_i2c={qup2} qup3_spi={qup3} qup4_i2c={qup4} blsp2_ahb={blsp2_ahb} uart6={uart6} mss=({boot_rom},{mss_cfg},{mss_axi})"
+    );
 }
 
 /// Write PM660 PON_RESTART_REASON_BOOTLOADER (0x08 in PON_SOFT_RB_SPARE 0x88f) + IMEM cookie.
@@ -677,6 +737,16 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     physical(&mut description, &mut grants, "hoki-lpass-mux", LPASS_MUX_BASE, 4096);
     physical(&mut description, &mut grants, "hoki-dig-codec", DIG_CODEC_BASE, 4096);
     physical(&mut description, &mut grants, "hoki-pronto-pmu", PRONTO_PMU_BASE, PRONTO_PMU_SIZE);
+    physical(&mut description, &mut grants, "hoki-wcnss-mmio", WCNSS_MMIO_BASE, WCNSS_MMIO_SIZE);
+    irq_grant(&mut description, &mut grants, "hoki-wlan-tx-irq", WLAN_TX_SPI);
+    irq_grant(&mut description, &mut grants, "hoki-wlan-rx-irq", WLAN_RX_SPI);
+    physical(&mut description, &mut grants, "hoki-uart6", UART6_BASE, 4096);
+    physical(&mut description, &mut grants, "hoki-uart6-clk", UART6_CLK_BASE, 4096);
+    irq_grant(&mut description, &mut grants, "hoki-uart6-irq", UART6_SPI);
+    physical(&mut description, &mut grants, "hoki-mss-q6", MSS_Q6_BASE, 4096);
+    physical(&mut description, &mut grants, "hoki-mss-rmb", MSS_RMB_BASE, 4096);
+    physical(&mut description, &mut grants, "hoki-mss-halt", MSS_HALT_BASE, MSS_HALT_SIZE);
+    physical(&mut description, &mut grants, "hoki-mss-rst", MSS_RST_BASE, 4096);
 
     // Normal-NC firmware/DMA pools backed by explicit FDT `no-map` reservations.
     for (name, phys, size) in [
@@ -684,6 +754,9 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
         ("hoki-modem-fw", MODEM_FW_PHYS, MODEM_FW_SIZE),
         ("hoki-adsp-fw", ADSP_FW_PHYS, ADSP_FW_SIZE),
         ("hoki-wcnss-fw", WCNSS_FW_PHYS, WCNSS_FW_SIZE),
+        ("hoki-rmtfs-buf", RMTFS_BUF_PHYS, RMTFS_BUF_SIZE),
+        ("hoki-mba-fw", MBA_FW_PHYS, MBA_FW_SIZE),
+        ("hoki-wlan-dma", WLAN_DMA_PHYS, WLAN_DMA_SIZE),
         ("hoki-dsi-dma", DSI_DMA_PHYS, DSI_DMA_SIZE),
         ("hoki-audio-dma", AUDIO_DMA_PHYS, AUDIO_DMA_SIZE),
     ] {
