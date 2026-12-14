@@ -28,6 +28,8 @@ rand_core = { version = "=0.6.4", default-features = false }
 [features]
 unix = [] # Compatibility spelling: all native mechanisms are unconditional.
 audit-test = []
+# VAIO archaeology only: two fault-safe reads of later Transmeta read-only recovery-status MSRs.
+transmeta-recovery-observe = []
 # Private CPU/SVC qualification only; exact QEMU board, never physical images.
 cold-progress-fixture = []
 # Physical qualification only: no kernel reset/off or Apple watchdog reprogramming.

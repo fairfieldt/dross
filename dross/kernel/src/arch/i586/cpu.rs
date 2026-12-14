@@ -127,6 +127,87 @@ const TRANSMETA_FLAG_MASK: u32 = 0x8086_0004;
 /// The flags a Transmeta CPU has with none hidden, once `unhide_features` has read them; 0 before, and elsewhere.
 static UNHIDDEN: AtomicU32 = AtomicU32::new(0);
 
+/// Later Transmeta documentation calls these BOOT_REVISION_ID and RECOVERY_INFO. They are not documented for the
+/// TM5800, so they are observations rather than requirements: an older processor may reject either read. In the
+/// later definition RECOVERY_INFO's low three bits mean recovery CMS, recovery boot code and recovery OEM table.
+#[cfg(feature = "transmeta-recovery-observe")]
+const TRANSMETA_BOOT_REVISION_ID: u32 = 0x8086_8074;
+#[cfg(feature = "transmeta-recovery-observe")]
+const TRANSMETA_RECOVERY_INFO: u32 = 0x8086_8075;
+
+#[derive(Clone, Copy)]
+pub struct MsrObservation {
+    pub first: Option<u64>,
+    pub second: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub struct TransmetaRecoveryObservation {
+    pub cpuid_active: bool,
+    pub boot_revision: MsrObservation,
+    pub recovery_info: MsrObservation,
+}
+
+/// Reads one undocumented-on-TM5800 status register twice. The IDT must already be loaded so `try_rdmsr` can turn an
+/// unsupported register's general-protection fault into `None`. A disagreement is reported and not interpreted.
+#[cfg(feature = "transmeta-recovery-observe")]
+fn observe_transmeta_msr(name: &str, msr: u32) -> MsrObservation {
+    let first = try_rdmsr(msr);
+    let second = try_rdmsr(msr);
+    match (first, second) {
+        (None, None) => crate::println!("cpu: Transmeta {name} MSR {msr:#010x} is unsupported"),
+        (Some(a), Some(b)) if a == b => {
+            crate::println!("cpu: Transmeta {name} MSR {msr:#010x} reads {a:#018x} twice")
+        }
+        (a, b) => {
+            crate::println!("cpu: Transmeta {name} MSR {msr:#010x} was not stable: {a:x?}, {b:x?}")
+        }
+    }
+    MsrObservation { first, second }
+}
+
+/// Records every read-only recovery indication available without asking CMS to update or change boot state. CPUID's
+/// recovery bit is the TM5800-documented indication. The two MSRs are a compatibility probe based on later chips;
+/// their interpretation is printed only after two identical reads.
+pub fn observe_transmeta_recovery() -> Option<TransmetaRecoveryObservation> {
+    #[cfg(not(feature = "transmeta-recovery-observe"))]
+    return None;
+
+    #[cfg(feature = "transmeta-recovery-observe")]
+    if !Features::detect().transmeta() {
+        return None;
+    }
+    #[cfg(feature = "transmeta-recovery-observe")]
+    let recovery_active = cpuid(0x8086_0001, 0).3 & 1 != 0;
+    #[cfg(feature = "transmeta-recovery-observe")]
+    crate::println!(
+        "cpu: Transmeta CPUID recovery active {}",
+        recovery_active as u8
+    );
+    #[cfg(feature = "transmeta-recovery-observe")]
+    let boot_revision = observe_transmeta_msr("boot-revision", TRANSMETA_BOOT_REVISION_ID);
+    #[cfg(feature = "transmeta-recovery-observe")]
+    let recovery_info = observe_transmeta_msr("recovery-info", TRANSMETA_RECOVERY_INFO);
+    #[cfg(feature = "transmeta-recovery-observe")]
+    if let (Some(value), Some(repeat)) = (recovery_info.first, recovery_info.second)
+        && value == repeat
+    {
+        crate::println!(
+            "cpu: later recovery-info interpretation: CMS {}, boot code {}, OEM table {}, reserved {:#x}",
+            value & 1,
+            value >> 1 & 1,
+            value >> 2 & 1,
+            value >> 3
+        );
+    }
+    #[cfg(feature = "transmeta-recovery-observe")]
+    Some(TransmetaRecoveryObservation {
+        cpuid_active: recovery_active,
+        boot_revision,
+        recovery_info,
+    })
+}
+
 /// A Transmeta CPU's BIOS can hide feature flags from CPUID, for systems that mistook them on a vendor they didn't
 /// know (CMPXCHG8B's, for one, which this kernel needs). Reads the flags once with nothing hidden and puts the
 /// BIOS's mask back, so programs go on seeing what the BIOS chose, as Linux does it (arch/x86/kernel/cpu/

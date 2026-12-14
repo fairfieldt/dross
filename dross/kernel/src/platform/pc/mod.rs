@@ -565,6 +565,7 @@ extern "C" fn boot_cpu(state: u64) -> ! {
     if hidden != 0 {
         crate::println!("cpu: the BIOS hides feature flags {hidden:#010x}; now {}", cpu::Features::detect());
     }
+    let transmeta_recovery = cpu::observe_transmeta_recovery();
     cpu::Features::detect().require_atomics();
     #[cfg(feature = "audit-test")]
     cpu::audit_test();
@@ -617,7 +618,7 @@ extern "C" fn boot_cpu(state: u64) -> ! {
         mem::total_bytes() >> 20,
         crate::time::now_ns() as f64 / 1e6
     );
-    start_init(boot, acpi.as_ref(), boot.info.framebuffer().as_ref());
+    start_init(boot, acpi.as_ref(), boot.info.framebuffer().as_ref(), transmeta_recovery);
     sched::idle()
 }
 
@@ -647,7 +648,12 @@ fn boot_module(info: &multiboot::Info) -> Option<(u64, &'static [u8])> {
 
 /// Starts init from the boot bundle with its bootstrap message: one line per handle (`@kind/name`) in handle
 /// order, then `key value` lines, as on every platform.
-fn start_init(boot: &Boot, acpi: Option<&firmware::Acpi>, display: Option<&multiboot::Framebuffer>) {
+fn start_init(
+    boot: &Boot,
+    acpi: Option<&firmware::Acpi>,
+    display: Option<&multiboot::Framebuffer>,
+    transmeta_recovery: Option<cpu::TransmetaRecoveryObservation>,
+) {
     let Some((start, handed)) = boot_module(&boot.info) else {
         crate::println!("no boot bundle: the loader brought no module, so there is nothing to run");
         power::off(false);
@@ -742,6 +748,22 @@ fn start_init(boot: &Boot, acpi: Option<&firmware::Acpi>, display: Option<&multi
         ));
     }
     let features = cpu::Features::detect();
+    if let Some(observed) = transmeta_recovery {
+        let value = |value: Option<u64>| {
+            value.map_or_else(
+                || String::from("fault"),
+                |value| alloc::format!("{value:#018x}"),
+            )
+        };
+        text.push_str(&alloc::format!(
+            "transmeta-recovery-cpuid {}\ntransmeta-boot-revision-first {}\ntransmeta-boot-revision-second {}\ntransmeta-recovery-info-first {}\ntransmeta-recovery-info-second {}\n",
+            observed.cpuid_active as u8,
+            value(observed.boot_revision.first),
+            value(observed.boot_revision.second),
+            value(observed.recovery_info.first),
+            value(observed.recovery_info.second),
+        ));
+    }
     text.push_str(&alloc::format!(
         "platform pc\ncpus 1\ncpu-vendor {}\nhypervisor {}\nboot-epoch {epoch}\npci-config ports\ndevice-memory-floor {:#x}\nirq-level-lines {:#x}\n",
         features.brand(),

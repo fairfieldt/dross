@@ -67,6 +67,11 @@ name = "log-pages"
 path = "src/bin/log-pages.rs"
 test = false
 bench = false
+[[bin]]
+name = "transmeta-recovery-save"
+path = "src/bin/transmeta-recovery-save.rs"
+test = false
+bench = false
 [dependencies]
 dross-rt = {path="../rt"}
 dross-abi = {path="../../abi"}
