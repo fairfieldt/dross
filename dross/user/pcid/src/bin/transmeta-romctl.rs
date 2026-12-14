@@ -3,8 +3,9 @@
 //! The TM5800 BIOS guide reserves host-bridge A1. On the Sony hardware, writing the later TM5900's `c0` virtual-mode
 //! command instead reads back `00` and exposes a stable CMS bank 0; `06` explicitly restores parallel bank 3 and the
 //! original BIOS window. The dump therefore uses that observed `c0` value for bank 0 and the direct-mode bank fields
-//! `02` and `04` for banks 1 and 2. It never writes the ROM window or sends a flash command. The data disk is started
-//! by init only after every capture has restored A1 to `06` and verified the original BIOS window byte-for-byte.
+//! `02` and `04` for banks 1 and 2. The separate `protect-status` operation permits only the Fujitsu autoselect/read/F0
+//! reset sequence; its writable mapping cannot express erase or program commands. The data disk is started by init
+//! only after every transaction has restored A1 to `06` and verified the original BIOS window byte-for-byte.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -38,17 +39,29 @@ const ISA_BDF: u8 = 7 << 3;
 const PMU_BDF: u8 = 17 << 3;
 const TRANSMETA_VENDOR: u16 = 0x1279;
 const TM5800_DEVICE: u16 = 0x0395;
+const ALI_VENDOR: u16 = 0x10b9;
+const M1533_DEVICE: u16 = 0x1533;
+const FLASH_CONTROL: usize = 0x47;
+const EXPECTED_FLASH_CONTROL: u8 = 0x47;
+const FLASH_WRITE_DECODE: u8 = 1 << 6;
 const ROMCTL: usize = 0xa1;
 const INITIAL_ROMCTL: u8 = 0x06;
 const VIRTUAL_PRESERVE: u8 = 0xc0;
 const TOW: u8 = 1 << 3;
 const SYSTEM_ROM: u64 = 0xfff8_0000;
 const SYSTEM_ROM_BYTES: usize = 512 << 10;
+const FLASH_UNLOCK_1: usize = 0x555;
+const FLASH_UNLOCK_2: usize = 0x2aa;
+const FLASH_GROUP_0_STATUS: usize = 0x00002;
+const FLASH_GROUP_1_STATUS: usize = 0x40002;
+const FUJITSU_MANUFACTURER: u8 = 0x04;
+const MBM29F016A_DEVICE: u8 = 0xad;
 const CALIBRATION_REPORT: &str = "transmeta-romctl-calibration-20261214.txt";
 const HANDOFF_CALIBRATION_REPORT: &str = "transmeta-romctl-handoff-calibration-20261214.txt";
 const PROBE_REPORT: &str = "transmeta-romctl-probe-20261213.txt";
 const C0_CAPTURE_REPORT: &str = "transmeta-romctl-c0-capture-20261214.txt";
 const DUMP_REPORT: &str = "transmeta-romctl-dump-20261213.txt";
+const PROTECTION_REPORT: &str = "transmeta-flash-protection-20261214.txt";
 const READBACKS: usize = 4;
 const EVIDENCE_MAGIC: [u8; 4] = *b"RME1";
 const EVIDENCE_VERSION: u32 = 2;
@@ -176,6 +189,75 @@ impl Rom {
 
 impl Drop for Rom {
     fn drop(&mut self) {
+        let _ = sys::vm_unmap(self.mapped, SYSTEM_ROM_BYTES as u64);
+        let _ = sys::close(self.memory);
+    }
+}
+
+/// A deliberately narrow writable view of the ROM window. The only operations
+/// this type exposes are the MBM29F016A autoselect entry sequence and reset to
+/// read-array mode; erase and program command sequences cannot be expressed.
+struct FlashWindow {
+    memory: Handle,
+    mapped: u64,
+    autoselect_active: bool,
+    command_writes: usize,
+}
+
+impl FlashWindow {
+    fn map(boot: &Bootstrap) -> Result<Self, String> {
+        let grant = boot
+            .handle("system-rom")
+            .ok_or("no `system-rom` physical grant")?;
+        let memory = sys::mem_physical(grant, SYSTEM_ROM, SYSTEM_ROM_BYTES as u64)
+            .map_err(|error| format!("making writable system ROM memory: {error:?}"))?;
+        match sys::vm_map(memory, 0, SYSTEM_ROM_BYTES as u64, 0, vm::READ | vm::WRITE) {
+            Ok(mapped) => Ok(Self {
+                memory,
+                mapped,
+                autoselect_active: false,
+                command_writes: 0,
+            }),
+            Err(error) => {
+                let _ = sys::close(memory);
+                Err(format!("mapping the system ROM for commands: {error:?}"))
+            }
+        }
+    }
+
+    fn read8(&self, offset: usize) -> u8 {
+        // SAFETY: `mapped` covers exactly the ROM window and every caller uses
+        // a constant offset within it. Volatile access is required for flash.
+        unsafe { core::ptr::read_volatile((self.mapped as *const u8).add(offset)) }
+    }
+
+    fn command_write(&mut self, offset: usize, value: u8) {
+        // SAFETY: as in `read8`; the private method is reachable only through
+        // the two fixed command sequences below.
+        unsafe { core::ptr::write_volatile((self.mapped as *mut u8).add(offset), value) };
+        self.command_writes += 1;
+        fence(Ordering::SeqCst);
+    }
+
+    fn enter_autoselect(&mut self) {
+        self.command_write(FLASH_UNLOCK_1, 0xaa);
+        self.command_write(FLASH_UNLOCK_2, 0x55);
+        self.command_write(FLASH_UNLOCK_1, 0x90);
+        self.autoselect_active = true;
+    }
+
+    fn reset(&mut self) {
+        self.command_write(0, 0xf0);
+        self.autoselect_active = false;
+    }
+}
+
+impl Drop for FlashWindow {
+    fn drop(&mut self) {
+        if self.autoselect_active {
+            self.command_write(0, 0xf0);
+            self.autoselect_active = false;
+        }
         let _ = sys::vm_unmap(self.mapped, SYSTEM_ROM_BYTES as u64);
         let _ = sys::close(self.memory);
     }
@@ -436,6 +518,186 @@ fn dump(config: &mut Config, rom: &Rom, baseline: &[u8], report: &mut String) ->
     }
 }
 
+fn protection_status(
+    boot: &Bootstrap,
+    config: &mut Config,
+    rom: &Rom,
+    baseline: &[u8],
+    report: &mut String,
+) -> Outcome {
+    let flash_control: [u8; READBACKS] =
+        core::array::from_fn(|_| config.read8(ISA_BDF, FLASH_CONTROL));
+    let _ = writeln!(
+        report,
+        "isa_47_readbacks={:02x},{:02x},{:02x},{:02x}",
+        flash_control[0], flash_control[1], flash_control[2], flash_control[3]
+    );
+    let isa_identity = config.read8(ISA_BDF, 0) == ALI_VENDOR as u8
+        && config.read8(ISA_BDF, 1) == (ALI_VENDOR >> 8) as u8
+        && config.read8(ISA_BDF, 2) == M1533_DEVICE as u8
+        && config.read8(ISA_BDF, 3) == (M1533_DEVICE >> 8) as u8;
+    let write_decode_exact = flash_control
+        .iter()
+        .all(|value| *value == EXPECTED_FLASH_CONTROL && value & FLASH_WRITE_DECODE != 0);
+    let _ = writeln!(report, "isa_identity_expected={}", u8::from(isa_identity));
+    let _ = writeln!(
+        report,
+        "flash_write_decode_exact={}",
+        u8::from(write_decode_exact)
+    );
+    if !isa_identity || !write_decode_exact {
+        let _ = writeln!(report, "protection_probe_refused_before_rom_write=1");
+        return Outcome::Safe {
+            confirmed: false,
+            captures: Vec::new(),
+        };
+    }
+
+    let mut flash = match FlashWindow::map(boot) {
+        Ok(flash) => flash,
+        Err(error) => {
+            let _ = writeln!(report, "protection_probe_map_error={error}");
+            return Outcome::Safe {
+                confirmed: false,
+                captures: Vec::new(),
+            };
+        }
+    };
+    let mut observed = [[0xffu8; 6]; 2];
+
+    for run in 1..=2 {
+        for bank in 0..=2u8 {
+            let selected = bank << 1;
+            let written = if bank == 0 {
+                VIRTUAL_PRESERVE
+            } else {
+                selected
+            };
+            let _ = writeln!(report, "protect_run{run}_bank{bank}_write={written:#04x}");
+            config.write8(HOST_BDF, ROMCTL, written);
+            let selected_values =
+                config.a1_readbacks(&format!("protect_run{run}_bank{bank}_selected"), report);
+            if has_tow(&selected_values) {
+                let _ = writeln!(report, "protect_run{run}_bank{bank}_restore_withheld_tow=1");
+                return Outcome::Unsafe;
+            }
+            if !all(&selected_values, selected) {
+                let restored = restore(
+                    config,
+                    rom,
+                    baseline,
+                    &format!("protect_run{run}_bank{bank}_refusal_restore"),
+                    report,
+                );
+                let _ = writeln!(report, "protection_probe_supported=0");
+                return if restored {
+                    Outcome::Safe {
+                        confirmed: false,
+                        captures: Vec::new(),
+                    }
+                } else {
+                    Outcome::Unsafe
+                };
+            }
+
+            let selected_before = rom.snapshot();
+            flash.enter_autoselect();
+            let manufacturer = flash.read8(0);
+            let device = flash.read8(1);
+            let status0 = flash.read8(FLASH_GROUP_0_STATUS);
+            let status1 = flash.read8(FLASH_GROUP_1_STATUS);
+            flash.reset();
+            let selected_restored = rom.equals(&selected_before);
+            let _ = writeln!(
+                report,
+                "protect_run{run}_bank{bank}_manufacturer={manufacturer:#04x}"
+            );
+            let _ = writeln!(report, "protect_run{run}_bank{bank}_device={device:#04x}");
+            let _ = writeln!(
+                report,
+                "protect_run{run}_bank{bank}_group{}_status={status0:#04x}",
+                bank * 2
+            );
+            let _ = writeln!(
+                report,
+                "protect_run{run}_bank{bank}_group{}_status={status1:#04x}",
+                bank * 2 + 1
+            );
+            let _ = writeln!(
+                report,
+                "protect_run{run}_bank{bank}_array_restored={}",
+                u8::from(selected_restored)
+            );
+
+            if !selected_restored {
+                // F0 is always a reset command, including while already in
+                // read-array mode. Try it once more before the watchdog path.
+                flash.reset();
+                let recovered = rom.equals(&selected_before);
+                let _ = writeln!(
+                    report,
+                    "protect_run{run}_bank{bank}_second_reset_recovered={}",
+                    u8::from(recovered)
+                );
+                if !recovered {
+                    return Outcome::Unsafe;
+                }
+            }
+
+            let restored = restore(
+                config,
+                rom,
+                baseline,
+                &format!("protect_run{run}_bank{bank}_after_explicit_06"),
+                report,
+            );
+            if !restored {
+                return Outcome::Unsafe;
+            }
+
+            let identified = manufacturer == FUJITSU_MANUFACTURER
+                && device == MBM29F016A_DEVICE
+                && matches!(status0, 0 | 1)
+                && matches!(status1, 0 | 1);
+            if !identified {
+                let _ = writeln!(report, "protection_probe_identification_failed=1");
+                let _ = writeln!(report, "flash_command_writes={}", flash.command_writes);
+                return Outcome::Safe {
+                    confirmed: false,
+                    captures: Vec::new(),
+                };
+            }
+            let at = bank as usize * 2;
+            observed[run - 1][at] = status0;
+            observed[run - 1][at + 1] = status1;
+        }
+    }
+
+    let repeats_equal = observed[0] == observed[1];
+    let normal_groups_unprotected = observed[0][3] == 0 && observed[0][4] == 0;
+    for (group, status) in observed[0].iter().enumerate() {
+        let _ = writeln!(report, "flash_group{group}_protected={status}");
+    }
+    let _ = writeln!(
+        report,
+        "protection_repeats_equal={}",
+        u8::from(repeats_equal)
+    );
+    let _ = writeln!(
+        report,
+        "normal_groups_3_4_unprotected={}",
+        u8::from(normal_groups_unprotected)
+    );
+    let _ = writeln!(report, "flash_command_writes={}", flash.command_writes);
+    let _ = writeln!(report, "erase_commands=0");
+    let _ = writeln!(report, "program_commands=0");
+    let _ = writeln!(report, "protection_probe_supported=1");
+    Outcome::Safe {
+        confirmed: repeats_equal,
+        captures: Vec::new(),
+    }
+}
+
 fn write_and_check(files: &mut Directory, name: &str, source: &[u8]) -> Result<(), String> {
     let mut file: File = files
         .open(name, WRITE | CREATE | EXCLUSIVE, deadline())
@@ -493,6 +755,7 @@ fn report_name(operation: &str) -> Option<&'static str> {
         "probe" => Some(PROBE_REPORT),
         "capture-c0" => Some(C0_CAPTURE_REPORT),
         "dump" => Some(DUMP_REPORT),
+        "protect-status" => Some(PROTECTION_REPORT),
         _ => None,
     }
 }
@@ -504,6 +767,7 @@ fn operation_code(operation: &str) -> Option<u32> {
         "dump" => Some(3),
         "calibrate-handoff" => Some(4),
         "capture-c0" => Some(5),
+        "protect-status" => Some(6),
         _ => None,
     }
 }
@@ -515,6 +779,7 @@ fn operation_from_code(code: u32) -> Option<&'static str> {
         3 => Some("dump"),
         4 => Some("calibrate-handoff"),
         5 => Some("capture-c0"),
+        6 => Some("protect-status"),
         _ => None,
     }
 }
@@ -664,7 +929,10 @@ fn save_handoff(boot: &Bootstrap, bytes: &[u8]) -> Result<(), String> {
         data_at = end;
     }
     if data_at != bytes.len()
-        || matches!(operation, "calibrate" | "calibrate-handoff" | "probe") && count != 0
+        || matches!(
+            operation,
+            "calibrate" | "calibrate-handoff" | "probe" | "protect-status"
+        ) && count != 0
         || operation == "capture-c0" && !matches!(count, 0 | 2)
         || operation == "dump" && !matches!(count, 0 | 6)
         || operation == "capture-c0"
@@ -746,7 +1014,7 @@ fn producer_handoff(boot: &Bootstrap) -> bool {
     boot.handle("evidence").is_some()
         && matches!(
             boot.value("operation"),
-            Some("calibrate-handoff" | "probe" | "capture-c0" | "dump")
+            Some("calibrate-handoff" | "probe" | "capture-c0" | "dump" | "protect-status")
         )
 }
 
@@ -786,13 +1054,19 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
     }
     if !matches!(
         operation,
-        "calibrate" | "calibrate-handoff" | "probe" | "capture-c0" | "dump"
+        "calibrate" | "calibrate-handoff" | "probe" | "capture-c0" | "dump" | "protect-status"
     ) {
         return Err(format!("unknown operation {operation:?}"));
     }
-    let mut report = format!(
-        "transmeta_romctl=1\noperation={operation}\nflash_commands=0\nrom_window_writes=0\nrestore_value=0x06\n"
-    );
+    let mut report = if operation == "protect-status" {
+        format!(
+            "transmeta_romctl=1\noperation={operation}\nflash_commands=autoselect-read-reset-only\nrom_window_writes_nominal=24\nerase_commands=0\nprogram_commands=0\nrestore_value=0x06\n"
+        )
+    } else {
+        format!(
+            "transmeta_romctl=1\noperation={operation}\nflash_commands=0\nrom_window_writes=0\nrestore_value=0x06\n"
+        )
+    };
     let rom = Rom::map(boot)?;
     let baseline = rom.snapshot();
     rom_report(&mut report, "baseline_bank3", &baseline);
@@ -829,6 +1103,8 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
         dump(&mut config, &rom, &baseline, &mut report)
     } else if operation == "capture-c0" {
         capture_c0(&mut config, &rom, &baseline, &mut report)
+    } else if operation == "protect-status" {
+        protection_status(boot, &mut config, &rom, &baseline, &mut report)
     } else {
         probe(&mut config, &rom, &baseline, &mut report)
     };
