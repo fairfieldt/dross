@@ -1600,7 +1600,14 @@ impl HeadsetSession {
                             sent += n;
                         }
                     }
-                    AgOut::SetupSco(params) => {
+                    AgOut::SetupSco(mut params) => {
+                        // Bluetooth Core Spec Vol 4 Part E §7.1.26: bits 6..9 of Packet_Type are
+                        // inverted ("NOT ALLOWED"). Allow EDR 2-EV3 + EV3 (`0x0388`: EV3 allowed,
+                        // 2-EV3 allowed, 3-EV3/2-EV5/3-EV5 excluded) so eSCO uses half the 2.4 GHz
+                        // airtime for much better coexistence with 2.4 GHz Wi-Fi on the watch.
+                        params.packet_type = 0x0388;
+                        params.max_latency = 13;
+                        params.retransmission_effort = 1;
                         self.traces.push_back(format!(
                             "HFP SetupSco voice={:?} tx_bw={} rx_bw={} pkt={:#06x}",
                             params.voice,

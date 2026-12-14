@@ -1964,9 +1964,11 @@ fn spawn_wifi_worker(
 
         let mut target_ssid = auto_ssid;
         let mut target_pass = auto_pass;
-        let mut tried_5ghz = false;
+        let mut scanning_5ghz = false;
         let mut eth_announced = false;
-        let mut connect_attempts: u8 = 0;
+        let mut connect_attempts: u32 = 0;
+        let mut next_reconnect_ms: u64 = 0;
+        let mut tx_err_logged: u32 = 0;
 
         if let Err(e) = sta.start(&[]) {
             println!("hoki-wifi: station.start failed: {e:?}");
@@ -2008,15 +2010,18 @@ fn spawn_wifi_worker(
                             let _ = sys::channel_write(ech, &wire, &[]);
                             eth_announced = true;
                         }
-                        tried_5ghz = false;
-                        if sta.start_scan(CHANNELS_2GHZ, false, None, Some(120)).is_ok() {
+                        // Fossil Gen 6 (SDM429W) has a 2.4 GHz RF front-end; scan 2.4 GHz first
+                        // and fall back to 5 GHz only if the target SSID isn't found on 2.4 GHz.
+                        scanning_5ghz = false;
+                        if sta.start_scan(CHANNELS_2GHZ, true, None, Some(120)).is_ok() {
                             wtel.stage = WifiLinkStage::Scanning;
                         }
                     }
                     StationEvent::ScanComplete => {
                         let results = sta.scan_results().to_vec();
                         wtel.ap_count = results.len().min(255) as u8;
-                        println!("hoki-wifi: scan complete ({} APs found):", results.len());
+                        let band = if scanning_5ghz { "5 GHz" } else { "2.4 GHz" };
+                        println!("hoki-wifi: {band} scan complete ({} APs found):", results.len());
                         for ap in results.iter().take(16) {
                             let s = core::str::from_utf8(&ap.ssid).unwrap_or("<bin>");
                             println!(
@@ -2029,6 +2034,7 @@ fn spawn_wifi_worker(
                             results
                                 .iter()
                                 .filter(|ap| ap.ssid.as_slice() == want.as_bytes())
+                                .filter(|ap| !scanning_5ghz || ap.rssi_dbm >= -78)
                                 .max_by_key(|ap| ap.rssi_dbm)
                                 .cloned()
                         });
@@ -2047,25 +2053,33 @@ fn spawn_wifi_worker(
                             };
                             connect_attempts = connect_attempts.saturating_add(1);
                             println!(
-                                "hoki-wifi: connecting to {ssid_str:?} ch={} rssi={}dBm rsnxe={:?} (attempt #{connect_attempts})...",
+                                "hoki-wifi: connecting to {ssid_str:?} ch={} ({band}) rssi={}dBm rsnxe={:?} (attempt #{connect_attempts})...",
                                 ap.channel, ap.rssi_dbm, ap.rsnxe
                             );
                             if let Err(e) = sta.connect(&ap, pass_opt, now_ms) {
                                 println!("hoki-wifi: connect error: {e:?}");
                                 wtel.stage = WifiLinkStage::Error;
                                 wtel.set_note("Connect error");
+                                next_reconnect_ms = now_ms.saturating_add(4_000);
                             }
-                        } else if !tried_5ghz && target_ssid.is_some() {
-                            tried_5ghz = true;
+                        } else if !scanning_5ghz && target_ssid.is_some() {
+                            scanning_5ghz = true;
                             println!("hoki-wifi: target SSID not on 2.4 GHz; scanning 5 GHz...");
                             wtel.set_note("Scanning 5 GHz...");
-                            let _ = sta.start_scan(CHANNELS_5GHZ_NON_DFS, true, None, Some(120));
+                            if sta.start_scan(CHANNELS_5GHZ_NON_DFS, true, None, Some(100)).is_ok() {
+                                wtel.stage = WifiLinkStage::Scanning;
+                            }
                         } else {
                             wtel.stage = WifiLinkStage::Ready;
                             wtel.set_note("Scan complete");
+                            if target_ssid.is_some() {
+                                next_reconnect_ms = now_ms.saturating_add(6_000);
+                            }
                         }
                     }
                     StationEvent::Connected { bssid, channel, aid } => {
+                        connect_attempts = 0;
+                        next_reconnect_ms = 0;
                         wtel.stage = WifiLinkStage::Associated;
                         wtel.bssid = bssid;
                         wtel.channel = channel;
@@ -2083,7 +2097,15 @@ fn spawn_wifi_worker(
                     }
                     StationEvent::Disconnected { reason } => {
                         let (ec, elen, eki, edisc) = sta.last_eapol_debug();
-                        println!("hoki-wifi: disconnected: {reason} (eapol rx={ec} len={elen} ki={eki:#06x} disc={edisc:?})");
+                        let deauth = sta.last_deauth_reason();
+                        let (eok, eerr, derr, lerr) = sta.tx_stats();
+                        let diag = sta.dxe_diag(&mut dxe_io);
+                        println!(
+                            "hoki-wifi: disconnected: {reason} deauth={deauth:?} (eapol rx={ec} len={elen} ki={eki:#06x} disc={edisc:?} tx_eapol={eok}/{eerr} tx_data_err={derr} last_err={lerr:?}) dxe={{int={:#x} en={:#x} err={:#x} txl_st={:#x} if={}/{} h={} t={} ctrl={:#x}}}",
+                            diag.int_src, diag.ch_en, diag.ch_err, diag.tx_l_status,
+                            diag.tx_l_in_flight, diag.tx_h_in_flight, diag.tx_l_head, diag.tx_l_tail,
+                            diag.tx_l_tail_ctrl
+                        );
                         wtel.stage = WifiLinkStage::Ready;
                         wtel.set_note(reason);
                         if let Some(ech) = eth_ch
@@ -2091,9 +2113,13 @@ fn spawn_wifi_worker(
                         {
                             let _ = sys::channel_write(ech, &wire, &[]);
                         }
-                        if target_ssid.is_some() && connect_attempts < 4 {
-                            tried_5ghz = false;
-                            let _ = sta.start_scan(CHANNELS_2GHZ, true, None, Some(120));
+                        if target_ssid.is_some() {
+                            let backoff_ms = match connect_attempts {
+                                0..=2 => 2_500,
+                                3..=5 => 5_000,
+                                _ => 10_000,
+                            };
+                            next_reconnect_ms = now_ms.saturating_add(backoff_ms);
                         }
                     }
                     StationEvent::RxEthernet(frame) => {
@@ -2121,6 +2147,20 @@ fn spawn_wifi_worker(
                 }
             }
 
+            // 1b. Drive scheduled auto-reconnect scans (never permanently give up).
+            if next_reconnect_ms != 0
+                && now_ms >= next_reconnect_ms
+                && sta.state() == StationState::Ready
+                && target_ssid.is_some()
+            {
+                next_reconnect_ms = 0;
+                scanning_5ghz = false;
+                if sta.start_scan(CHANNELS_2GHZ, true, None, Some(120)).is_ok() {
+                    wtel.stage = WifiLinkStage::Scanning;
+                    wtel.set_note("Reconnecting...");
+                }
+            }
+
             // 2. Drain outbound Ethernet frames from `unix-netd` -> `Wcn36xxStation::tx_ethernet`.
             if let Some(ech) = eth_ch
                 && sta.state() == StationState::Connected
@@ -2130,15 +2170,28 @@ fn spawn_wifi_worker(
                         let _ = sys::close(*h);
                     }
                     if let Ok(EthPacket::Frame(frame)) = oscar_ethernet::decode(&eth_buf[..n]) {
-                        if sta.tx_ethernet(&mut dxe_io, frame).is_ok() {
-                            wtel.tx_frames = wtel.tx_frames.wrapping_add(1);
-                            if wtel.tx_frames <= 6 {
-                                let et = if frame.len() >= 14 {
-                                    u16::from_be_bytes([frame[12], frame[13]])
-                                } else {
-                                    0
-                                };
-                                println!("hoki-wifi: TX eth #{} len={} et={et:#06x}", wtel.tx_frames, frame.len());
+                        match sta.tx_ethernet(&mut dxe_io, frame) {
+                            Ok(()) => {
+                                wtel.tx_frames = wtel.tx_frames.wrapping_add(1);
+                                if wtel.tx_frames <= 6 {
+                                    let et = if frame.len() >= 14 {
+                                        u16::from_be_bytes([frame[12], frame[13]])
+                                    } else {
+                                        0
+                                    };
+                                    println!("hoki-wifi: TX eth #{} len={} et={et:#06x}", wtel.tx_frames, frame.len());
+                                }
+                            }
+                            Err(e) => {
+                                tx_err_logged = tx_err_logged.saturating_add(1);
+                                if tx_err_logged <= 5 || tx_err_logged % 50 == 0 {
+                                    let diag = sta.dxe_diag(&mut dxe_io);
+                                    println!(
+                                        "hoki-wifi: tx_ethernet err #{tx_err_logged}: {e:?} dxe={{int={:#x} err={:#x} txl_st={:#x} if={} h={} t={} ctrl={:#x}}}",
+                                        diag.int_src, diag.ch_err, diag.tx_l_status,
+                                        diag.tx_l_in_flight, diag.tx_l_head, diag.tx_l_tail, diag.tx_l_tail_ctrl
+                                    );
+                                }
                             }
                         }
                     }
@@ -2178,7 +2231,8 @@ fn spawn_wifi_worker(
                             WifiRequest::GetStatus | WifiRequest::TestHttp => {}
                             WifiRequest::StartScan => {
                                 if sta.state() == StationState::Ready {
-                                    tried_5ghz = false;
+                                    next_reconnect_ms = 0;
+                                    scanning_5ghz = false;
                                     if sta.start_scan(CHANNELS_2GHZ, true, None, Some(120)).is_ok() {
                                         wtel.stage = WifiLinkStage::Scanning;
                                         wtel.set_note("Scanning...");
@@ -2191,7 +2245,8 @@ fn spawn_wifi_worker(
                                 target_ssid = Some(String::from(s));
                                 target_pass = if p.is_empty() { None } else { Some(String::from(p)) };
                                 connect_attempts = 0;
-                                tried_5ghz = false;
+                                next_reconnect_ms = 0;
+                                scanning_5ghz = false;
                                 if sta.state() == StationState::Connected {
                                     sta.disconnect(&mut dxe_io, "reconnect");
                                 } else if sta.state() == StationState::Ready {
@@ -2900,7 +2955,7 @@ fn spawn_bt_worker<R: SdhciRegs>(
         let mut auto_connect_done = false;
         let mut bonded = bt_key_opt.is_some();
         let mut next_auto_retry_ms: u64 = 0;
-        let mut auto_esco_at_ms: u64 = 0;
+        let mut auto_retry_count: u32 = 0;
         let now_ms = sys::clock() / 1_000_000;
         if let Err(e) = bt.start(now_ms) {
             println!("hoki-bt: BtWatch::start failed: {e:?}");
@@ -2919,11 +2974,6 @@ fn spawn_bt_worker<R: SdhciRegs>(
                     peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]
                 );
                 let _ = bt.connect_headset(peer, pair, now_ms);
-            }
-            if auto_esco_at_ms != 0 && now_ms >= auto_esco_at_ms {
-                auto_esco_at_ms = 0;
-                let ok = bt.set_headset_audio(true, now_ms);
-                println!("hoki-bt: auto-requested eSCO audio -> {ok}");
             }
             if let Err(e) = bt.drive_link(&mut link, now_ms) {
                 println!("hoki-bt: drive_link error: {e:?}");
@@ -2962,14 +3012,13 @@ fn spawn_bt_worker<R: SdhciRegs>(
                         }
                     }
                     BtWatchEvent::HeadsetConnected { addr } => {
+                        auto_retry_count = 0;
+                        // Keep HFP SLC ready without opening continuous idle 2.4 GHz eSCO;
+                        // eSCO is opened on demand when voice/audio streaming starts.
                         println!(
-                            "hoki-bt: HEADSET CONNECTED {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            "hoki-bt: HEADSET CONNECTED {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} (HFP SLC ready)",
                             addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]
                         );
-                        if bt_peer_opt.is_some() {
-                            // Let headset finish post-SLC AT setup (VGS/VGM/BIA/NREC) before +BCS.
-                            auto_esco_at_ms = now_ms.saturating_add(2_000);
-                        }
                     }
                     BtWatchEvent::HeadsetAudioUp { codec, rate } => {
                         println!("hoki-bt: headset SCO audio UP ({codec:?} @ {rate} Hz)");
@@ -3019,7 +3068,13 @@ fn spawn_bt_worker<R: SdhciRegs>(
                             let _ = sys::channel_write(sch, &ctl, &[]);
                         }
                         if bt_peer_opt.is_some() {
-                            next_auto_retry_ms = now_ms.saturating_add(5_000);
+                            auto_retry_count = auto_retry_count.saturating_add(1);
+                            let delay = match auto_retry_count {
+                                1..=2 => 5_000,
+                                3..=4 => 15_000,
+                                _ => 30_000,
+                            };
+                            next_auto_retry_ms = now_ms.saturating_add(delay);
                         }
                     }
                     BtWatchEvent::KeyboardConnected { addr, transport } => {

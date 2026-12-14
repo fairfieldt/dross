@@ -85,16 +85,16 @@ fn read_body_all<T: Transport>(rsp: &mut oscar_http::Response<T>, limit: usize) 
     Ok(out)
 }
 
-fn probe_example_http(net: &mut NativeNetwork) -> Option<(u16, String)> {
+fn probe_example_http(net: &mut NativeNetwork) -> Result<(u16, String), HttpError> {
     let req = Request {
         method: "GET",
         path: "/",
         headers: &[("User-Agent", "DrossWatch/1.0"), ("Accept", "text/html")],
         body: None,
     };
-    let mut rsp = oscar_http::send(net, "example.com:80", &req, timeouts()).ok()?;
+    let mut rsp = oscar_http::send(net, "example.com:80", &req, timeouts())?;
     let status = rsp.status();
-    let body = read_body_all(&mut rsp, 64 * 1024).ok()?;
+    let body = read_body_all(&mut rsp, 64 * 1024)?;
     let text = core::str::from_utf8(&body).unwrap_or("");
     let title = String::from(extract_html_title(text));
     println!(
@@ -103,19 +103,19 @@ fn probe_example_http(net: &mut NativeNetwork) -> Option<(u16, String)> {
         body.len(),
         title
     );
-    Some((status, title))
+    Ok((status, title))
 }
 
-fn probe_example_https(tls: &mut TlsConnector<NativeNetwork>) -> Option<(u16, String)> {
+fn probe_example_https(tls: &mut TlsConnector<NativeNetwork>) -> Result<(u16, String), HttpError> {
     let req = Request {
         method: "GET",
         path: "/",
         headers: &[("User-Agent", "DrossWatch/1.0"), ("Accept", "text/html")],
         body: None,
     };
-    let mut rsp = oscar_http::send(tls, "example.com:443", &req, timeouts()).ok()?;
+    let mut rsp = oscar_http::send(tls, "example.com:443", &req, timeouts())?;
     let status = rsp.status();
-    let body = read_body_all(&mut rsp, 64 * 1024).ok()?;
+    let body = read_body_all(&mut rsp, 64 * 1024)?;
     let text = core::str::from_utf8(&body).unwrap_or("");
     let title = String::from(extract_html_title(text));
     println!(
@@ -124,7 +124,7 @@ fn probe_example_https(tls: &mut TlsConnector<NativeNetwork>) -> Option<(u16, St
         body.len(),
         title
     );
-    Some((status, title))
+    Ok((status, title))
 }
 
 fn send_https_req(
@@ -289,7 +289,7 @@ fn main(handle: Handle) -> i32 {
     let mut mic_24k: Vec<i16> = Vec::with_capacity(1024);
     let mut spk_16k: Vec<i16> = Vec::with_capacity(1024);
     let mut example_done = false;
-    let mut next_probe_ms: u64 = now_ms() + 1_500;
+    let mut next_probe_ms: u64 = now_ms() + 3_000;
     let mut probe_attempts: u32 = 0;
 
     loop {
@@ -304,23 +304,35 @@ fn main(handle: Handle) -> i32 {
 
         let now = now_ms();
 
-        // 1. Live Wi-Fi connectivity proof: GET http://example.com + https://example.com once DHCP is up!
-        if !example_done && net.is_some() && now >= next_probe_ms && probe_attempts < 30 {
-            probe_attempts += 1;
-            next_probe_ms = now + 3_000;
+        // 1. Live Wi-Fi connectivity proof: GET http://example.com + https://example.com.
+        if !example_done && net.is_some() && now >= next_probe_ms {
+            probe_attempts = probe_attempts.saturating_add(1);
+            next_probe_ms = now + 5_000;
             if let Some(n) = net.as_mut() {
-                if let Some((http_st, title)) = probe_example_http(n) {
-                    let https_st = tls
-                        .as_mut()
-                        .and_then(|t| probe_example_https(t))
-                        .map(|(st, _)| st)
-                        .unwrap_or(0);
-                    send_probe_report(probe_ch, http_st, https_st, &title);
-                    if http_st == 200 && (https_st == 200 || tls.is_none()) {
-                        example_done = true;
-                        println!(
-                            "hoki-chatd: LIVE INTERNET VERIFIED! example.com HTTP={http_st} HTTPS={https_st} title={title:?}"
-                        );
+                match probe_example_http(n) {
+                    Ok((http_st, title)) => {
+                        let https_st = match tls.as_mut() {
+                            Some(t) => match probe_example_https(t) {
+                                Ok((st, _)) => st,
+                                Err(e) => {
+                                    println!("hoki-chatd: probe #{probe_attempts} HTTPS example.com error: {e}");
+                                    0
+                                }
+                            },
+                            None => 0,
+                        };
+                        send_probe_report(probe_ch, http_st, https_st, &title);
+                        if http_st == 200 && (https_st == 200 || tls.is_none()) {
+                            example_done = true;
+                            println!(
+                                "hoki-chatd: LIVE INTERNET VERIFIED! example.com HTTP={http_st} HTTPS={https_st} title={title:?}"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if probe_attempts <= 8 || probe_attempts % 6 == 0 {
+                            println!("hoki-chatd: probe #{probe_attempts} HTTP example.com error: {e}");
+                        }
                     }
                 }
             }
@@ -345,7 +357,15 @@ fn main(handle: Handle) -> i32 {
                                 status.set_preview("Requesting device code...");
                                 let _ = sys::channel_write(ch, &status.encode(), &[]);
                                 let req_uc = chatgpt_voice::build_usercode_request(OPENAI_CLIENT_ID);
-                                match send_https_req(t, &req_uc) {
+                                let resp = match send_https_req(t, &req_uc) {
+                                    Ok(r) => Ok(r),
+                                    Err(first_err) => {
+                                        println!("hoki-chatd: StartLogin attempt #1 failed ({first_err}); retrying...");
+                                        thread::sleep(Duration::from_millis(1_500));
+                                        send_https_req(t, &req_uc)
+                                    }
+                                };
+                                match resp {
                                     Ok((st, body)) => {
                                         match chatgpt_voice::parse_device_code_response(st, &body) {
                                             Ok(dc) => {
@@ -360,12 +380,14 @@ fn main(handle: Handle) -> i32 {
                                                 pending_device = Some(dc);
                                             }
                                             Err(e) => {
+                                                println!("hoki-chatd: StartLogin parse error (status={st}): {e}");
                                                 status.state = ChatState::Error;
                                                 status.set_preview(&format!("Login err: {e}"));
                                             }
                                         }
                                     }
                                     Err(e) => {
+                                        println!("hoki-chatd: StartLogin net error: {e}");
                                         status.state = ChatState::Error;
                                         status.set_preview(&format!("Net err: {e}"));
                                     }
@@ -415,12 +437,14 @@ fn main(handle: Handle) -> i32 {
                                                 println!("hoki-chatd: OpenAI Realtime Voice LIVE!");
                                             }
                                             Err(e) => {
+                                                println!("hoki-chatd: StartVoice WS error: {e}");
                                                 status.state = ChatState::Error;
                                                 status.set_preview(&format!("WS err: {e}"));
                                             }
                                         }
                                     }
                                     Err(e) => {
+                                        println!("hoki-chatd: StartVoice TLS error: {e}");
                                         status.state = ChatState::Error;
                                         status.set_preview(&format!("TLS err: {e}"));
                                     }
@@ -467,8 +491,8 @@ fn main(handle: Handle) -> i32 {
         {
             next_poll_ms = now + dc.interval_secs * 1000;
             let poll_req = chatgpt_voice::build_poll_token_request(&dc.device_auth_id, &dc.user_code);
-            if let Ok((st, body)) = send_https_req(t, &poll_req) {
-                match chatgpt_voice::parse_poll_token_response(st, &body) {
+            match send_https_req(t, &poll_req) {
+                Ok((st, body)) => match chatgpt_voice::parse_poll_token_response(st, &body) {
                     Ok(PollResult::Pending) => {}
                     Ok(PollResult::Authorized { authorization_code, code_verifier }) => {
                         pending_device = None;
@@ -499,16 +523,21 @@ fn main(handle: Handle) -> i32 {
                                 println!("hoki-chatd: OpenAI Device Code OAuth COMPLETE!");
                             }
                             Err(e) => {
+                                println!("hoki-chatd: OAuth token exchange error: {e}");
                                 status.state = ChatState::Error;
                                 status.set_preview(&format!("OAuth err: {e}"));
                             }
                         }
                     }
                     Err(e) => {
+                        println!("hoki-chatd: poll_token parse error (status={st}): {e}");
                         pending_device = None;
                         status.state = ChatState::Error;
                         status.set_preview(&format!("Poll err: {e}"));
                     }
+                },
+                Err(e) => {
+                    println!("hoki-chatd: poll_token net error (will retry): {e}");
                 }
             }
         }

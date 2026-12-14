@@ -13,7 +13,7 @@ use wcn3990::ieee80211;
 use wifi_supplicant::{Host, Key, Session};
 
 use super::ChipVariant;
-use super::dxe::{DxeDma, DxeError, DxeIo, RxPacket};
+use super::dxe::{DxeDiag, DxeDma, DxeError, DxeIo, RxPacket};
 use super::hal::{
     self, ConfigBssParams, ConfigStaParams, EncryptType, FeatureCap, FeatureCapsRsp,
     HAL_ADD_STA_SELF_RSP, HAL_CH_SWITCH_RSP, HAL_CONFIG_BSS_RSP, HAL_CONFIG_STA_RSP,
@@ -424,6 +424,11 @@ pub struct Wcn36xxStation {
     join: Option<JoinCtx>,
     stop_after_disconnect: bool,
     last_eapol_debug: (u8, usize, u16, Option<u16>),
+    last_deauth_reason: Option<u16>,
+    tx_eapol_ok: u32,
+    tx_eapol_err: u32,
+    tx_data_err: u32,
+    last_tx_err: Option<DxeError>,
 }
 
 impl Wcn36xxStation {
@@ -445,11 +450,28 @@ impl Wcn36xxStation {
             join: None,
             stop_after_disconnect: false,
             last_eapol_debug: (0, 0, 0, None),
+            last_deauth_reason: None,
+            tx_eapol_ok: 0,
+            tx_eapol_err: 0,
+            tx_data_err: 0,
+            last_tx_err: None,
         }
     }
 
     pub fn last_eapol_debug(&self) -> (u8, usize, u16, Option<u16>) {
         self.last_eapol_debug
+    }
+
+    pub fn last_deauth_reason(&self) -> Option<u16> {
+        self.last_deauth_reason
+    }
+
+    pub fn tx_stats(&self) -> (u32, u32, u32, Option<DxeError>) {
+        (self.tx_eapol_ok, self.tx_eapol_err, self.tx_data_err, self.last_tx_err)
+    }
+
+    pub fn dxe_diag<I: DxeIo>(&self, io: &mut I) -> DxeDiag {
+        self.dxe.diag(io)
     }
 
     pub fn state(&self) -> StationState {
@@ -573,6 +595,8 @@ impl Wcn36xxStation {
             _ => return Err(StationError::UnsupportedSecurity),
         };
 
+        self.last_eapol_debug = (0, 0, 0, None);
+        self.last_deauth_reason = None;
         self.join = Some(JoinCtx {
             target: target.clone(),
             aid: 0,
@@ -718,14 +742,18 @@ impl Wcn36xxStation {
         } else {
             j.ucast_dpu_signature
         };
-        self.dxe.tx_frame_data(
+        if let Err(e) = self.dxe.tx_frame_data(
             io,
             &frame,
             j.bss_sta_index,
             j.bss_dpu_desc_index,
             dpu_sign,
             j.is_data_encrypted,
-        )?;
+        ) {
+            self.tx_data_err = self.tx_data_err.saturating_add(1);
+            self.last_tx_err = Some(e);
+            return Err(StationError::Dxe(e));
+        }
         Ok(())
     }
 
@@ -1279,14 +1307,20 @@ impl Wcn36xxStation {
                         } else {
                             j.ucast_dpu_signature
                         };
-                        let _ = self.dxe.tx_frame_eapol(
+                        match self.dxe.tx_frame_eapol(
                             io,
                             &frame,
                             j.bss_sta_index,
                             j.bss_dpu_desc_index,
                             dpu_sign,
                             j.is_data_encrypted,
-                        );
+                        ) {
+                            Ok(()) => self.tx_eapol_ok = self.tx_eapol_ok.saturating_add(1),
+                            Err(e) => {
+                                self.tx_eapol_err = self.tx_eapol_err.saturating_add(1);
+                                self.last_tx_err = Some(e);
+                            }
+                        }
                     }
                 }
                 SupplicantAction::InstallPairwise { key, rsc, rsc_len } => {
@@ -1504,7 +1538,8 @@ impl Wcn36xxStation {
                 self.hal_queue
                     .push_back(HalCmd::SetLinkState(bssid, LinkState::PostAssoc));
             }
-            (_, ieee80211::Reply::Deauth { .. }) | (_, ieee80211::Reply::Disassoc { .. }) => {
+            (_, ieee80211::Reply::Deauth { reason }) | (_, ieee80211::Reply::Disassoc { reason }) => {
+                self.last_deauth_reason = Some(reason);
                 self.disconnect(io, "deauthenticated by AP");
             }
             _ => {}
@@ -1600,8 +1635,8 @@ impl Wcn36xxStation {
 mod tests {
     use super::*;
     use super::super::dxe::{
-        DXE_CTRL_VLD, DxeDesc, REQUIRED_DMA_SIZE, RX_BD_SIZE, RX_BUF_SIZE, RxBd, TX_BD_SIZE,
-        TX_LOW_DESC_COUNT,
+        DXE_CTRL_VLD, DxeDesc, REQUIRED_DMA_SIZE, RX_BD_SIZE, RX_BUF_SIZE, RX_LOW_DESC_COUNT, RxBd,
+        TX_BD_SIZE, TX_HIGH_DESC_COUNT, TX_LOW_DESC_COUNT,
     };
     use alloc::vec;
     use core::ptr;
@@ -1829,8 +1864,8 @@ mod tests {
 
     /// Inject a simulated RX frame into RX_HIGH (channel 3) at `slot_idx`.
     unsafe fn inject_rx_high(va: *mut u8, slot_idx: usize, rssi_dbm: i32, mpdu: &[u8]) {
-        // Offsets match `dxe.rs`: RX_H descriptors start after TX_L(16)+TX_H(16)+RX_L(32)=64 descs.
-        let desc_off = 64 * 32 + slot_idx * 32;
+        // Offsets match `dxe.rs`: RX_H descriptors start after TX_L + TX_H + RX_L descriptors.
+        let desc_off = (TX_LOW_DESC_COUNT + TX_HIGH_DESC_COUNT + RX_LOW_DESC_COUNT + slot_idx) * 32;
         // RX_H buffer start: align64(desc_end) + 8*128 + 8*128 + 8*2048 + 8*2048 + 32*4096.
         // Instead of duplicating private constants, read `dst_addr_l` directly from the descriptor!
         let dptr = unsafe { va.add(desc_off).cast::<DxeDesc>() };

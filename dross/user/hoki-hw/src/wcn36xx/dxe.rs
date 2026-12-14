@@ -731,7 +731,7 @@ pub struct RxPacket {
 // ---------------------------------------------------------------------------
 
 /// TX descriptor counts (must be even: each TX frame uses 2 descriptors: BD + payload).
-pub const TX_LOW_DESC_COUNT: usize = 16; // 8 in-flight data frames
+pub const TX_LOW_DESC_COUNT: usize = 64; // 32 in-flight data frames
 pub const TX_HIGH_DESC_COUNT: usize = 16; // 8 in-flight mgmt frames
 /// RX descriptor counts.
 pub const RX_LOW_DESC_COUNT: usize = 32; // 32 data/beacon buffers
@@ -815,6 +815,24 @@ pub struct DxeDma {
 
 // SAFETY: `DxeDma` owns exclusive access to its DMA pool slice (single-owner driver).
 unsafe impl Send for DxeDma {}
+
+/// Live hardware DXE register and ring snapshot for diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DxeDiag {
+    pub int_src: u32,
+    pub ch_en: u32,
+    pub ch_done: u32,
+    pub ch_err: u32,
+    pub tx_l_status: u32,
+    pub tx_l_next: u32,
+    pub tx_l_in_flight: usize,
+    pub tx_l_head: usize,
+    pub tx_l_tail: usize,
+    pub tx_l_tail_ctrl: u32,
+    pub tx_h_in_flight: usize,
+    pub rx_l_status: u32,
+    pub rx_h_status: u32,
+}
 
 impl DxeDma {
     /// Construct a new DXE engine over a Normal-NC DMA pool `(va, phys, size)`.
@@ -1262,6 +1280,27 @@ impl DxeDma {
         (self.tx_low.in_flight, self.tx_high.in_flight)
     }
 
+    pub fn diag<I: DxeIo>(&self, io: &mut I) -> DxeDiag {
+        let tx_l_tail_ctrl = unsafe {
+            ptr::read_volatile(&(*self.desc_ptr(self.tx_low.desc_off, self.tx_low.tail)).ctrl)
+        };
+        DxeDiag {
+            int_src: Self::dxe_read(io, DXE_INT_SRC_RAW_REG),
+            ch_en: Self::dxe_read(io, DXE_REG_CH_EN),
+            ch_done: Self::dxe_read(io, DXE_REG_CH_DONE),
+            ch_err: Self::dxe_read(io, DXE_REG_CH_ERR),
+            tx_l_status: Self::dxe_read(io, DXE_TX_LOW_OFFSET + DXE_CH_STATUS_OFF),
+            tx_l_next: Self::dxe_read(io, DXE_TX_LOW_OFFSET + DXE_CH_NEXT_DESC_ADDR_OFF),
+            tx_l_in_flight: self.tx_low.in_flight,
+            tx_l_head: self.tx_low.head,
+            tx_l_tail: self.tx_low.tail,
+            tx_l_tail_ctrl,
+            tx_h_in_flight: self.tx_high.in_flight,
+            rx_l_status: Self::dxe_read(io, DXE_RX_LOW_OFFSET + DXE_CH_STATUS_OFF),
+            rx_h_status: Self::dxe_read(io, DXE_RX_HIGH_OFFSET + DXE_CH_STATUS_OFF),
+        }
+    }
+
     fn ack_ch_irq<I: DxeIo>(&self, io: &mut I, reg_off: u64, int_mask: u32) -> u32 {
         let reason = Self::dxe_read(io, reg_off + DXE_CH_STATUS_OFF);
         Self::dxe_write(io, DXE_0_INT_CLR, int_mask);
@@ -1612,12 +1651,17 @@ mod tests {
         let mut io = MockDxeIo::default();
         dxe.init(&mut io);
 
-        // Fill TX_LOW completely (8 frame pairs = 16 descriptors), verify 9th returns TxRingFull.
+        // Fill TX_LOW completely (32 frame pairs = 64 descriptors), verify next returns TxRingFull.
         let frame = [0x08u8; 40];
         for _ in 0..(TX_LOW_DESC_COUNT / 2) {
             dxe.tx_frame_data(&mut io, &frame, 2, 3, 5, true).unwrap();
         }
         assert_eq!(dxe.tx_frame_data(&mut io, &frame, 2, 3, 5, true), Err(DxeError::TxRingFull));
+        let diag = dxe.diag(&mut io);
+        assert_eq!(diag.tx_l_in_flight, TX_LOW_DESC_COUNT / 2);
+        assert_eq!(diag.tx_l_head, 0);
+        assert_eq!(diag.tx_l_tail, 0);
+        assert_ne!(diag.tx_l_tail_ctrl & DXE_CTRL_VLD, 0);
 
         // Simulate HW completing all TX_LOW descriptors by clearing CTRL_VLD, then send 12 more
         // frames to exercise ring wraparound past index 16.
