@@ -2363,13 +2363,25 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
         emmc.reg(0x2c),
         emmc.reg(0x10c),
     );
-    match emmc.wake_emmc_sdr(2) {
-        Ok(r5) => {
-            set_sdcc1_apps_clk(sdcc_clk_va, 0x0000, 0, 0, 0); // 19.2 MHz XO SDR (8-bit -> ~19 MB/s)
-            println!("hoki-audiod: eMMC 8-bit SDR wake OK (cmd5={r5:#x}, clk=19.2MHz)");
+    let mut emmc_ok = None;
+    for attempt in 1..=3 {
+        match emmc.wake_emmc_sdr(2) {
+            Ok(r5) => {
+                emmc_ok = Some(r5);
+                break;
+            }
+            Err((step, st, pr, e)) => {
+                println!("hoki-audiod: eMMC wake_emmc_sdr attempt {attempt}/3 failed: step={step} st={st:#x} pr={pr:#x} err={e:?}");
+                thread::sleep(Duration::from_millis(25));
+            }
         }
-        Err((step, st, pr, e)) => {
-            println!("hoki-audiod: eMMC wake_emmc_sdr failed: step={step} st={st:#x} pr={pr:#x} err={e:?}");
+    }
+    match emmc_ok {
+        Some(r5) => {
+            set_sdcc1_apps_clk(sdcc_clk_va, 0x0000, 0, 0, 0); // 19.2 MHz XO SDR (8-bit -> ~19 MB/s)
+            println!("hoki-audiod: eMMC 8-bit SDR wake OK (cmd5/ocr={r5:#x}, clk=19.2MHz)");
+        }
+        None => {
             tel.stage = 1;
             return None;
         }

@@ -37,6 +37,8 @@ const XFER_AUTO_CMD12: u16 = 1 << 2;
 const XFER_DATA_READ: u16 = 1 << 4;
 const XFER_MULTI_BLK: u16 = 1 << 5;
 
+const CMD_RESP_NONE: u16 = 0x00;
+const CMD_RESP_136: u16 = 0x01;
 const CMD_RESP_48: u16 = 0x02;
 const CMD_RESP_48_BUSY: u16 = 0x03;
 const CMD_CRC_CHECK: u16 = 1 << 3;
@@ -147,9 +149,20 @@ impl<R: SdhciRegs> SdhciEmmc<R> {
     }
 
     /// Wake the `lk2nd`-initialized eMMC card (`RCA = 2`) from `CMD5(SLEEP)` at 400 kHz,
-    /// select it (`CMD7`), switch down from HS200 to clean 8-bit SDR (`CMD6` HS_TIMING=0,
+    /// select it (`CMD7`), switch down from HS200/HS400 to clean 8-bit SDR (`CMD6` HS_TIMING=0,
     /// BUS_WIDTH=8-bit), and prepare for 19.2 MHz XO PIO reads.
+    ///
+    /// If the fast wake path fails (for example after an unexpected reset left the card in
+    /// HS400 or unaddressed state), falls back to a full JEDEC `CMD0 -> CMD1 -> CMD2 -> CMD3 ->
+    /// CMD7 -> CMD6` re-identification at 400 kHz.
     pub fn wake_emmc_sdr(&mut self, rca: u16) -> Result<u32, (u8, u32, u32, EmmcError)> {
+        if let Ok(r5) = self.wake_emmc_sdr_fast(rca) {
+            return Ok(r5);
+        }
+        self.reinit_emmc_sdr(rca)
+    }
+
+    fn wake_emmc_sdr_fast(&mut self, rca: u16) -> Result<u32, (u8, u32, u32, EmmcError)> {
         let rca_arg = (rca as u32) << 16;
         // 1. CMD5(AWAKE): SLP -> STBY (non-fatal if card is already awake on service restart).
         let r5 = self
@@ -167,6 +180,66 @@ impl<R: SdhciRegs> SdhciEmmc<R> {
             .map_err(|(s, p, e)| (62, s, p, e))?;
         self.set_bus_width_8bit();
         Ok(r5)
+    }
+
+    /// Full JEDEC eMMC re-identification (`CMD0 -> CMD1 -> CMD2 -> CMD3 -> CMD7 -> CMD6 8-bit SDR`)
+    /// at 400 kHz, recovering cleanly from any prior HS400/Sleep/unaddressed card state.
+    pub fn reinit_emmc_sdr(&mut self, rca: u16) -> Result<u32, (u8, u32, u32, EmmcError)> {
+        let rca_arg = (rca as u32) << 16;
+        self.reset_cmd_dat();
+        // Ensure 1-bit SDR host width during identification.
+        self.regs.write32(0x28, 0x0000_0b00);
+        // CMD0 (GO_IDLE_STATE) unconditionally returns the card to Idle (1-bit legacy timing).
+        let _ = self
+            .send_cmd_dbg(0, 0, CMD_RESP_NONE, false)
+            .map_err(|(s, p, e)| (10, s, p, e))?;
+        for _ in 0..2_000 {
+            self.regs.pause();
+        }
+        // Poll CMD1 (SEND_OP_COND, sector mode + 1.8V/3.3V) until power-up busy bit (31) sets.
+        let mut ocr = 0u32;
+        let mut ready = false;
+        for _ in 0..500 {
+            match self.send_cmd_dbg(1, 0x40ff_8080, CMD_RESP_48, false) {
+                Ok(r) => {
+                    ocr = r;
+                    if (r & 0x8000_0000) != 0 {
+                        ready = true;
+                        break;
+                    }
+                }
+                Err(_) => {}
+            }
+            for _ in 0..1_000 {
+                self.regs.pause();
+            }
+        }
+        if !ready {
+            return Err((
+                11,
+                self.regs.read32(SDHCI_INT_STATUS),
+                self.regs.read32(SDHCI_PRESENT_STATE),
+                EmmcError::Timeout(ocr),
+            ));
+        }
+        // CMD2 (ALL_SEND_CID): READY -> IDENT.
+        let _ = self
+            .send_cmd_dbg(2, 0, CMD_RESP_136 | CMD_CRC_CHECK, false)
+            .map_err(|(s, p, e)| (12, s, p, e))?;
+        // CMD3 (SET_RELATIVE_ADDR): IDENT -> STBY.
+        let _ = self
+            .send_cmd_dbg(3, rca_arg, CMD_RESP_48 | CMD_CRC_CHECK | CMD_INDEX_CHECK, false)
+            .map_err(|(s, p, e)| (13, s, p, e))?;
+        // CMD7 (SELECT_CARD): STBY -> TRAN.
+        let _ = self
+            .send_cmd_dbg(7, rca_arg, CMD_RESP_48_BUSY | CMD_CRC_CHECK | CMD_INDEX_CHECK, true)
+            .map_err(|(s, p, e)| (14, s, p, e))?;
+        // CMD6: SWITCH EXT_CSD[183] BUS_WIDTH = 2 (8-bit SDR).
+        let _ = self
+            .send_cmd_dbg(6, 0x03b7_0200, CMD_RESP_48_BUSY | CMD_CRC_CHECK | CMD_INDEX_CHECK, true)
+            .map_err(|(s, p, e)| (16, s, p, e))?;
+        self.set_bus_width_8bit();
+        Ok(ocr)
     }
 
     fn wait_inhibit_clear(&mut self, mask: u32) -> Result<(), EmmcError> {
@@ -875,5 +948,68 @@ mod tests {
         assert_eq!(span, 4096);
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].index, 2);
+    }
+
+    #[test]
+    fn wake_emmc_sdr_falls_back_to_full_jedec_reinit() {
+        struct MockSdhci {
+            cmds: Vec<(u16, u32)>,
+            arg: u32,
+            int_status: u32,
+            resp0: u32,
+            fail_first_cmd6: bool,
+            cmd1_polls: u32,
+        }
+        impl SdhciRegs for MockSdhci {
+            fn read32(&mut self, offset: u64) -> u32 {
+                match offset {
+                    SDHCI_PRESENT_STATE => 1 << 20, // DAT0 high, not inhibited
+                    SDHCI_INT_STATUS => self.int_status,
+                    SDHCI_RESPONSE0 => self.resp0,
+                    _ => 0,
+                }
+            }
+            fn write32(&mut self, offset: u64, value: u32) {
+                match offset {
+                    SDHCI_ARGUMENT => self.arg = value,
+                    SDHCI_INT_STATUS => self.int_status &= !value,
+                    _ => {}
+                }
+            }
+            fn write16(&mut self, offset: u64, value: u16) {
+                if offset == SDHCI_COMMAND {
+                    let idx = value >> 8;
+                    self.cmds.push((idx, self.arg));
+                    if idx == 6 && self.fail_first_cmd6 {
+                        self.fail_first_cmd6 = false;
+                        self.int_status = 0x0001_8000; // CMD_TIMEOUT | CMD_CRC
+                    } else {
+                        self.int_status = INT_CMD_COMPLETE | INT_XFER_COMPLETE;
+                        if idx == 1 {
+                            self.cmd1_polls += 1;
+                            self.resp0 = if self.cmd1_polls >= 2 { 0xc0ff_8080 } else { 0x40ff_8080 };
+                        } else {
+                            self.resp0 = 0x900;
+                        }
+                    }
+                }
+            }
+            fn pause(&mut self) {}
+        }
+
+        let regs = MockSdhci {
+            cmds: Vec::new(),
+            arg: 0,
+            int_status: 0,
+            resp0: 0,
+            fail_first_cmd6: true,
+            cmd1_polls: 0,
+        };
+        let mut emmc = SdhciEmmc::new(regs);
+        let ocr = emmc.wake_emmc_sdr(2).expect("JEDEC reinit fallback succeeds");
+        assert_eq!(ocr, 0xc0ff_8080);
+        let idxs: Vec<u16> = emmc.regs.cmds.iter().map(|(c, _)| *c).collect();
+        // Fast path: 5, 7, 6 (fails) -> Fallback: 0, 1, 1, 2, 3, 7, 6 (8-bit SDR)
+        assert_eq!(idxs, vec![5, 7, 6, 0, 1, 1, 2, 3, 7, 6]);
     }
 }
