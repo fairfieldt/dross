@@ -531,10 +531,6 @@ impl WatchState {
     }
 
     fn handle_button_press(&mut self, id: ButtonId) -> Option<WatchAction> {
-        // Failsafe combo: pressing Top + Bottom together immediately reboots cleanly into lk2nd fastboot.
-        if self.buttons_down[ButtonId::Top as usize] && self.buttons_down[ButtonId::Bottom as usize] {
-            return Some(WatchAction::Reboot { bootloader: true });
-        }
         // Crown always toggles between current app -> Launcher -> WatchFace.
         match (self.screen, id) {
             (Screen::WatchFace, ButtonId::Crown) => {
