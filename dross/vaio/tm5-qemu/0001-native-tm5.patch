@@ -1,0 +1,828 @@
+diff --git a/hw/meson.build b/hw/meson.build
+--- a/hw/meson.build
++++ b/hw/meson.build
+@@ -19,6 +19,7 @@
+ subdir('sh4')
+ subdir('sparc')
+ subdir('sparc64')
++subdir('tm5')
+ subdir('tricore')
+ subdir('xtensa')
+
+diff --git a/qapi/machine.json b/qapi/machine.json
+--- a/qapi/machine.json
++++ b/qapi/machine.json
+@@ -30,6 +30,8 @@
+ #
+ # @hexagon: since 11.0
+ #
++# @tm5: experimental native Crusoe test target
++#
+ # .. note:: The resulting QMP strings can be appended to the
+ #    "qemu-system-" prefix to produce the corresponding QEMU
+ #    executable name.  This is true even for "qemu-system-x86_64".
+@@ -41,7 +43,7 @@
+              'loongarch64', 'm68k', 'microblaze', 'mips', 'mips64',
+              'mips64el', 'mipsel', 'or1k', 'ppc',
+              'ppc64', 'riscv32', 'riscv64', 'rx', 's390x', 'sh4',
+-             'sh4eb', 'sparc', 'sparc64', 'tricore',
++             'sh4eb', 'sparc', 'sparc64', 'tm5', 'tricore',
+              'x86_64', 'xtensa', 'xtensaeb' ] }
+
+ ##
+diff --git a/include/qemu/base-arch-defs.h b/include/qemu/base-arch-defs.h
+--- a/include/qemu/base-arch-defs.h
++++ b/include/qemu/base-arch-defs.h
+@@ -39,6 +39,7 @@
+     QEMU_ARCH_AVR =         (1UL << SYS_EMU_TARGET_AVR),
+     QEMU_ARCH_HEXAGON =     (1UL << SYS_EMU_TARGET_HEXAGON),
+     QEMU_ARCH_LOONGARCH =   (1UL << SYS_EMU_TARGET_LOONGARCH64),
++    QEMU_ARCH_TM5 =         (1UL << SYS_EMU_TARGET_TM5),
+     QEMU_ARCH_ALL =         UINT32_MAX,
+ };
+
+diff --git a/include/exec/poison.h b/include/exec/poison.h
+--- a/include/exec/poison.h
++++ b/include/exec/poison.h
+@@ -30,6 +30,7 @@
+ #pragma GCC poison TARGET_SH4
+ #pragma GCC poison TARGET_SPARC
+ #pragma GCC poison TARGET_SPARC64
++#pragma GCC poison TARGET_TM5
+ #pragma GCC poison TARGET_TRICORE
+ #pragma GCC poison TARGET_XTENSA
+
+diff --git a/target/meson.build b/target/meson.build
+--- a/target/meson.build
++++ b/target/meson.build
+@@ -15,5 +15,6 @@
+ subdir('s390x')
+ subdir('sh4')
+ subdir('sparc')
++subdir('tm5')
+ subdir('tricore')
+ subdir('xtensa')
+diff --git a/target/Kconfig b/target/Kconfig
+--- a/target/Kconfig
++++ b/target/Kconfig
+@@ -14,6 +14,7 @@
+ source s390x/Kconfig
+ source sh4/Kconfig
+ source sparc/Kconfig
++source tm5/Kconfig
+ source tricore/Kconfig
+ source xtensa/Kconfig
+ source hexagon/Kconfig
+diff --git a/configs/targets/tm5-softmmu.mak b/configs/targets/tm5-softmmu.mak
+new file mode 100644
+--- /dev/null
++++ b/configs/targets/tm5-softmmu.mak
+@@ -0,0 +1,4 @@
++TARGET_ARCH=tm5
++TARGET_LONG_BITS=32
++TARGET_NOT_USING_LEGACY_LDST_PHYS_API=y
++TARGET_NOT_USING_LEGACY_NATIVE_ENDIAN_API=y
+diff --git a/configs/devices/tm5-softmmu/default.mak b/configs/devices/tm5-softmmu/default.mak
+new file mode 100644
+--- /dev/null
++++ b/configs/devices/tm5-softmmu/default.mak
+@@ -0,0 +1 @@
++# Minimal native bundle test machine, no optional devices.
+diff --git a/hw/tm5/meson.build b/hw/tm5/meson.build
+new file mode 100644
+--- /dev/null
++++ b/hw/tm5/meson.build
+@@ -0,0 +1,3 @@
++tm5_hw = ss.source_set()
++tm5_hw.add(files('test-machine.c'))
++hw_arch += {'tm5': tm5_hw}
+diff --git a/hw/tm5/test-machine.c b/hw/tm5/test-machine.c
+new file mode 100644
+--- /dev/null
++++ b/hw/tm5/test-machine.c
+@@ -0,0 +1,81 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Strict, single-CPU bundle test machine. No peripherals or flash access. */
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "hw/core/boards.h"
++#include "system/address-spaces.h"
++#include "target/tm5/cpu.h"
++
++#define HEADER 296
++
++static void test_init(MachineState *ms)
++{
++    const char *filename = ms->kernel_filename;
++    g_autofree uint8_t *image = NULL;
++    gsize length = 0;
++    uint32_t code_len;
++    CPUTM5State *s;
++    MemoryRegion *code;
++    uint8_t *buf;
++    int i;
++
++    if (!filename || !g_file_get_contents(filename, (char **)&image, &length,
++                                          NULL) ||
++        length < HEADER || memcmp(image, "TM5T", 4)) {
++        error_report("tm5-test requires a TM5T fixture via -kernel");
++        exit(EXIT_FAILURE);
++    }
++    s = cpu_env(cpu_create(ms->cpu_type));
++    s->start = ldl_le_p(image + 4);
++    code_len = ldl_le_p(image + 8);
++    s->pc = ldl_le_p(image + 12);
++    s->stop = ldl_le_p(image + 16);
++    s->budget = ldl_le_p(image + 20);
++    s->rom_base = ldl_le_p(image + 24);
++    s->rom_len = ldl_le_p(image + 28);
++    s->data_base = ldl_le_p(image + 32);
++    s->data_len = ldl_le_p(image + 36);
++    s->initialized = ldq_le_p(image + 40);
++    if (s->start >= TM5_LIMIT || !code_len ||
++        code_len > TM5_LIMIT - s->start ||
++        s->rom_len > TM5_LIMIT || s->data_len > TM5_LIMIT ||
++        (uint64_t)s->rom_base + s->rom_len > (1ULL << 32) ||
++        (uint64_t)s->data_base + s->data_len > (1ULL << 32) ||
++        s->pc < s->start || s->pc >= s->start + code_len ||
++        ((s->start | code_len | s->pc | s->stop) & 7) ||
++        ((s->rom_base | s->rom_len | s->data_base | s->data_len) & 3) ||
++        !s->budget || s->budget > 1000000 || s->initialized >> 62 ||
++        length != HEADER + code_len + s->rom_len + s->data_len) {
++        error_report("invalid TM5T bounds or size");
++        exit(EXIT_FAILURE);
++    }
++    s->end = s->start + code_len;
++    for (i = 0; i < 62; i++) {
++        s->r[i] = ldl_le_p(image + 48 + 4 * i);
++    }
++    code = g_new0(MemoryRegion, 1);
++    memory_region_init_ram(code, NULL, "tm5.code", TM5_LIMIT,
++                           &error_fatal);
++    memory_region_add_subregion(get_system_memory(), 0, code);
++    buf = memory_region_get_ram_ptr(code);
++    memcpy(buf + s->start, image + HEADER, code_len);
++    memory_region_set_readonly(code, true);
++    s->rom = g_memdup2(image + HEADER + code_len, s->rom_len);
++    s->data = g_memdup2(image + HEADER + code_len + s->rom_len, s->data_len);
++}
++
++static void test_class_init(MachineClass *mc)
++{
++    mc->desc = "Crusoe native bundle fixture";
++    mc->default_cpu_type = TYPE_TM5_CPU;
++    mc->init = test_init;
++    mc->max_cpus = 1;
++    mc->no_floppy = true;
++    mc->no_cdrom = true;
++    mc->no_parallel = true;
++    mc->no_serial = true;
++}
++
++DEFINE_MACHINE("tm5-test", test_class_init)
+diff --git a/target/tm5/Kconfig b/target/tm5/Kconfig
+new file mode 100644
+--- /dev/null
++++ b/target/tm5/Kconfig
+@@ -0,0 +1,2 @@
++config TM5
++    bool
+diff --git a/target/tm5/cpu-param.h b/target/tm5/cpu-param.h
+new file mode 100644
+--- /dev/null
++++ b/target/tm5/cpu-param.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef TM5_CPU_PARAM_H
++#define TM5_CPU_PARAM_H
++
++#define TARGET_PAGE_BITS 12
++#define TARGET_VIRT_ADDR_SPACE_BITS 32
++
++#endif
+diff --git a/target/tm5/cpu.c b/target/tm5/cpu.c
+new file mode 100644
+--- /dev/null
++++ b/target/tm5/cpu.c
+@@ -0,0 +1,144 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Crusoe TM5xxx integer test target. No system interrupt model. */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "cpu.h"
++#include "accel/tcg/cpu-ops.h"
++#include "hw/core/sysemu-cpu-ops.h"
++#include "exec/cputlb.h"
++#include "exec/page-protection.h"
++#include "exec/target_page.h"
++#include "exec/translation-block.h"
++#include "qemu/qemu-print.h"
++
++static void set_pc(CPUState *cs, vaddr pc)
++{
++    TM5_CPU(cs)->env.pc = pc;
++}
++
++static vaddr get_pc(CPUState *cs)
++{
++    return TM5_CPU(cs)->env.pc;
++}
++
++static TCGTBCPUState get_tb(CPUState *cs)
++{
++    return (TCGTBCPUState){ .pc = get_pc(cs) };
++}
++
++static void sync_tb(CPUState *cs, const TranslationBlock *tb)
++{
++    set_pc(cs, tb->pc);
++}
++
++static void restore(CPUState *cs, const TranslationBlock *tb, const uint64_t *data)
++{
++    set_pc(cs, data[0]);
++}
++
++static int mmu_index(CPUState *cs, bool ifetch)
++{
++    return 0;
++}
++
++static bool fill(CPUState *cs, vaddr addr, int size, MMUAccessType access,
++                 int index, bool probe, uintptr_t retaddr)
++{
++    vaddr page = addr & TARGET_PAGE_MASK;
++
++    tlb_set_page(cs, page, page, PAGE_EXEC | PAGE_READ, index, TARGET_PAGE_SIZE);
++    return true;
++}
++
++static bool no_work(CPUState *cs)
++{
++    return false;
++}
++
++static bool interrupt(CPUState *cs, int request)
++{
++    return false;
++}
++
++static void no_exception(CPUState *cs)
++{
++    cpu_abort(cs, "TM5 test target has no exception vector");
++}
++
++static hwaddr physical(CPUState *cs, vaddr address)
++{
++    return address;
++}
++
++static void dump(CPUState *cs, FILE *f, int flags)
++{
++    qemu_fprintf(f, "pc=%08x\n", TM5_CPU(cs)->env.pc);
++}
++
++static void realize(DeviceState *dev, Error **errp)
++{
++    CPUState *cs = CPU(dev);
++
++    if (!cpu_exec_realizefn(cs, errp)) {
++        return;
++    }
++    qemu_init_vcpu(cs);
++    cpu_reset(cs);
++    TM5_CPU_GET_CLASS(dev)->parent_realize(dev, errp);
++}
++
++static ObjectClass *by_name(const char *model)
++{
++    return !strcmp(model, "tm5") ? object_class_by_name(TYPE_TM5_CPU) : NULL;
++}
++
++static const SysemuCPUOps sysops = {
++    .has_work = no_work,
++    .get_phys_addr_debug = physical,
++};
++
++static void initialize(void)
++{
++}
++
++static const TCGCPUOps ops = {
++    .initialize = initialize,
++    .guest_default_memory_order = TCG_MO_ALL,
++    .translate_code = tm5_translate_code,
++    .get_tb_cpu_state = get_tb,
++    .synchronize_from_tb = sync_tb,
++    .restore_state_to_opc = restore,
++    .mmu_index = mmu_index,
++    .tlb_fill = fill,
++    .pointer_wrap = cpu_pointer_wrap_uint32,
++    .cpu_exec_interrupt = interrupt,
++    .cpu_exec_halt = no_work,
++    .cpu_exec_reset = cpu_reset,
++    .do_interrupt = no_exception,
++};
++
++static void tm5_class_init(ObjectClass *klass, const void *data)
++{
++    CPUClass *cc = CPU_CLASS(klass);
++    TM5CPUClass *tc = TM5_CPU_CLASS(klass);
++
++    device_class_set_parent_realize(DEVICE_CLASS(klass), realize,
++                                    &tc->parent_realize);
++    cc->set_pc = set_pc;
++    cc->get_pc = get_pc;
++    cc->class_by_name = by_name;
++    cc->dump_state = dump;
++    cc->sysemu_ops = &sysops;
++    cc->tcg_ops = &ops;
++}
++
++static const TypeInfo types[] = {{
++    .name = TYPE_TM5_CPU,
++    .parent = TYPE_CPU,
++    .instance_size = sizeof(TM5CPU),
++    .instance_align = __alignof__(TM5CPU),
++    .class_size = sizeof(TM5CPUClass),
++    .class_init = tm5_class_init,
++}};
++
++DEFINE_TYPES(types)
+diff --git a/target/tm5/cpu.h b/target/tm5/cpu.h
+new file mode 100644
+--- /dev/null
++++ b/target/tm5/cpu.h
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef TM5_CPU_H
++#define TM5_CPU_H
++
++#include "hw/core/cpu.h"
++#include "exec/cpu-common.h"
++
++#define TYPE_TM5_CPU "tm5-cpu"
++#define CPU_RESOLVING_TYPE TYPE_TM5_CPU
++OBJECT_DECLARE_CPU_TYPE(TM5CPU, TM5CPUClass, TM5_CPU)
++
++#define TM5_LIMIT 0x200000
++#define TM5_STORES 64
++
++typedef struct CPUArchState {
++    uint32_t pc, r[64], flags, steps, commits;
++    uint64_t initialized;
++    uint32_t pending, addr[TM5_STORES], value[TM5_STORES];
++    uint32_t start, end, stop, budget;
++    uint32_t rom_base, rom_len, data_base, data_len;
++    uint8_t *data, *rom;
++} CPUTM5State;
++
++struct ArchCPU {
++    CPUState parent_obj;
++    CPUTM5State env;
++};
++
++struct TM5CPUClass {
++    CPUClass parent_class;
++    DeviceRealize parent_realize;
++};
++
++void tm5_translate_code(CPUState *cs, TranslationBlock *tb, int *max_insns,
++                        vaddr pc, void *host_pc);
++#endif
+diff --git a/target/tm5/execute.c b/target/tm5/execute.c
+new file mode 100644
+--- /dev/null
++++ b/target/tm5/execute.c
+@@ -0,0 +1,346 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Recovered TM5 integer bundles. Evaluate against old state before publication. */
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "cpu.h"
++#include "exec/helper-proto.h"
++#include "accel/tcg/cpu-loop.h"
++#include "system/runstate.h"
++
++#define NOP 0x14b00000
++#define VALID 16
++#define Z 1
++#define S 2
++#define C 4
++#define O 8
++
++typedef struct Delta {
++    uint32_t r[64], flags, pc, addr, value;
++    uint64_t writes;
++    bool store;
++} Delta;
++
++static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
++{
++    CPUState *cs = env_cpu(s);
++    bool first = true;
++    int i;
++
++    printf("{\"stop\":\"%s\",\"pc\":%u,\"bundles\":%u,\"commits\":%u,"
++           "\"pending\":%u,\"flags\":%u,\"regs\":{",
++           reason, s->pc, s->steps, s->commits, s->pending, s->flags);
++    for (i = 0; i < 62; i++) {
++        if (s->initialized & (1ULL << i)) {
++            printf("%s\"%d\":%u", first ? "" : ",", i, s->r[i]);
++            first = false;
++        }
++    }
++    printf("},\"ram\":\"");
++    for (i = 0; i < s->data_len; i++) {
++        printf("%02x", s->data[i]);
++    }
++    printf("\"}\n");
++    fflush(stdout);
++    cs->halted = true;
++    cs->exception_index = EXCP_HLT;
++    qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_GUEST_SHUTDOWN,
++                                            status);
++    cpu_loop_exit(cs);
++}
++
++static uint32_t reg(CPUTM5State *s, unsigned r)
++{
++    if (r == 63) {
++        return 0;
++    }
++    if (!(s->initialized & (1ULL << r))) {
++        finish(s, "uninitialized-register", 2);
++    }
++    return s->r[r];
++}
++
++static void put(CPUTM5State *s, Delta *t, unsigned r, uint32_t v)
++{
++    if (r == 62) {
++        return;
++    }
++    if (r == 63 || (t->writes & (1ULL << r))) {
++        finish(s, "destination", 2);
++    }
++    t->writes |= 1ULL << r;
++    t->r[r] = v;
++}
++
++static void compare(CPUTM5State *s, Delta *t, uint32_t a, uint32_t b)
++{
++    uint32_t v = a - b;
++
++    if (t->flags) {
++        finish(s, "flags-collision", 2);
++    }
++    t->flags = VALID | (!v ? Z : 0) | (v >> 31 ? S : 0) | (a < b ? C : 0)
++               | (((a ^ b) & (a ^ v)) >> 31 ? O : 0);
++}
++
++static void alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
++                bool *has_literal, uint32_t literal)
++{
++    unsigned op = w >> 20;
++    unsigned d = (w >> 14) & 63;
++    unsigned x = (w >> 8) & 63;
++    unsigned y = (w >> 2) & 63;
++    uint32_t a, b, v;
++    uint32_t imm = (int8_t)w;
++
++    if (w == NOP) {
++        return;
++    }
++    if (slot1 && (w & 0xfff03fff) == 0x46003a03) {
++        put(s, t, d, reg(s, 58));
++        return;
++    }
++    if (slot1 && (w & ~0xfcU) == 0x46803a03) {
++        put(s, t, 58, reg(s, y));
++        return;
++    }
++    if (slot1 && (op == 0x4e0 || op == 0x560 || op == 0x5e0 ||
++                  op == 0x4e8 || op == 0x568 || op == 0x5e8)) {
++        finish(s, "unmodeled-csr", 2);
++    }
++    switch (op) {
++    case 0x100:
++    case 0x120:
++    case 0x130:
++    case 0x138:
++    case 0x170:
++        if ((w & 3) != 3) {
++            finish(s, "unknown-alu", 2);
++        }
++        a = reg(s, x);
++        b = reg(s, y);
++        if (op == 0x170) {
++            compare(s, t, a, b);
++        }
++        v = op == 0x100 ? a + b : op == 0x120 ? a & b :
++            op == 0x138 ? a | b : a - b;
++        break;
++    case 0x103:
++        v = reg(s, x) + imm;
++        break;
++    case 0x123:
++    case 0x163:
++        v = reg(s, x) & imm;
++        if (op == 0x163) {
++            compare(s, t, v, 0);
++        }
++        break;
++    case 0x13b:
++        v = reg(s, x) | imm;
++        break;
++    case 0x173:
++        a = reg(s, x);
++        compare(s, t, a, imm);
++        v = a - imm;
++        break;
++    case 0x093:
++    case 0x09b:
++        if (imm > 31) {
++            finish(s, "unknown-alu", 2);
++        }
++        a = reg(s, x);
++        v = op == 0x093 ? a << imm : a >> imm;
++        break;
++    case 0x183:
++    case 0x1a3:
++    case 0x1bb:
++    case 0x1f3:
++        if (!*has_literal || slot1 || (w & 255) || (op == 0x1bb && x != 63)) {
++            finish(s, "unknown-alu", 2);
++        }
++        *has_literal = false;
++        a = reg(s, x);
++        if (op == 0x1f3) {
++            compare(s, t, a, literal);
++        }
++        v = op == 0x183 ? a + literal : op == 0x1a3 ? a & literal :
++            op == 0x1bb ? a | literal : a - literal;
++        break;
++    case 0x139:
++        if ((w & 0x3fff) != 0x3fff) {
++            finish(s, "unknown-alu", 2);
++        }
++        v = UINT32_MAX;
++        break;
++    default:
++        finish(s, "unknown-alu", 2);
++    }
++    put(s, t, d, v);
++}
++
++static void lsu(CPUTM5State *s, Delta *t, uint32_t w)
++{
++    unsigned op = w >> 20;
++    unsigned d = (w >> 14) & 63;
++    unsigned x = (w >> 8) & 63;
++    unsigned y = (w >> 2) & 63;
++    uint32_t addr, off, v;
++    int i;
++
++    if (w == 0x03b00600) {
++        return;
++    }
++    if ((op != 0x40 && op != 0x50 && op != 0x44) || (w & 3) != 3) {
++        finish(s, "unknown-lsu", 2);
++    }
++    addr = reg(s, y);
++    if (addr & 3) {
++        finish(s, "alignment", 2);
++    }
++    if (op == 0x40 && (x == 1 || x == 17)) {
++        off = addr - s->rom_base;
++        if (off >= s->rom_len) {
++            finish(s, "unmapped", 2);
++        }
++        put(s, t, d, ldl_le_p(s->rom + off));
++        return;
++    }
++    if (!((op == 0x50 && (x == 4 || x == 20)) ||
++          (op == 0x44 && (d == 12 || d == 28)))) {
++        finish(s, "memory-space", 2);
++    }
++    off = addr - s->data_base;
++    if (off >= s->data_len) {
++        finish(s, "unmapped", 2);
++    }
++    if (op == 0x44) {
++        if (s->pending == TM5_STORES) {
++            finish(s, "store-limit", 2);
++        }
++        t->store = true;
++        t->addr = off;
++        t->value = reg(s, x);
++    } else {
++        v = ldl_le_p(s->data + off);
++        for (i = s->pending; i > 0; i--) {
++            if (s->addr[i - 1] == off) {
++                v = s->value[i - 1];
++                break;
++            }
++        }
++        put(s, t, d, v);
++    }
++}
++
++static void branch(CPUTM5State *s, Delta *t, uint32_t w)
++{
++    uint32_t target = (w & 0x7fffff) << 3;
++    unsigned cc = (w >> 25) & 15;
++    bool take, lt;
++
++    if (w == 0 || w == 0x02000000) {
++        target = reg(s, 58);
++        if (target & 7) {
++            finish(s, "pc-alignment", 2);
++        }
++    } else if ((w >> 29) == 5 && !(w & 0x01800000)) {
++        if (!(s->flags & VALID)) {
++            finish(s, "uninitialized-flags", 2);
++        }
++        lt = !!(s->flags & O) != !!(s->flags & S);
++        switch (cc & ~1) {
++        case 2:
++            take = s->flags & C;
++            break;
++        case 4:
++            take = s->flags & Z;
++            break;
++        case 6:
++            take = s->flags & (C | Z);
++            break;
++        case 8:
++            take = s->flags & S;
++            break;
++        case 12:
++            take = lt;
++            break;
++        case 14:
++            take = lt || (s->flags & Z);
++            break;
++        default:
++            finish(s, "condition", 2);
++        }
++        if (take != !!(cc & 1)) {
++            t->pc = target;
++        }
++        return;
++    } else if ((w >> 23) != 0x100 && (w >> 23) != 0x104) {
++        finish(s, "unknown-branch", 2);
++    }
++    if (w & 0x02000000) {
++        put(s, t, 58, t->pc);
++    }
++    t->pc = target;
++}
++
++void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
++{
++    int form = (b >> 29) & 3;
++    bool commit = (form == 0 ? d : b) >> 31;
++    bool literal = (form == 0 && !(b >> 31)) ||
++                   (form == 2 && ((b >> 20) & 0x187) == 0x183);
++    bool second = form != 3 && !(form == 2 && literal);
++    Delta t = { .pc = s->pc + (form == 0 ? 16 : 8) };
++    int i;
++
++    if (s->pc < s->start || t.pc > s->end) {
++        finish(s, "unmapped", 2);
++    }
++    if (form != 1) {
++        alu(s, &t, b & 0x1fffffff, false, &literal, a);
++    }
++    if (second) {
++        alu(s, &t, form ? a : c, true, &literal, 0);
++    }
++    if (literal && a != NOP) {
++        finish(s, "unconsumed-literal", 2);
++    }
++    if (form == 0 || form == 1) {
++        lsu(s, &t, form ? b & 0x1fffffff : d & 0x7fffffff);
++    }
++    if (form == 3 || (form == 0 && (b >> 31))) {
++        branch(s, &t, a);
++    }
++
++    /* No effect is published before all slots have succeeded. */
++    for (i = 0; i < 62; i++) {
++        if (t.writes & (1ULL << i)) {
++            s->r[i] = t.r[i];
++        }
++    }
++    s->initialized |= t.writes;
++    s->pc = t.pc;
++    s->steps++;
++    if (t.flags) {
++        s->flags = t.flags;
++    }
++    if (t.store) {
++        s->addr[s->pending] = t.addr;
++        s->value[s->pending++] = t.value;
++    }
++    if (commit) {
++        for (i = 0; i < s->pending; i++) {
++            stl_le_p(s->data + s->addr[i], s->value[i]);
++        }
++        s->pending = 0;
++        s->commits++;
++    }
++    if (s->pc == s->stop) {
++        finish(s, "boundary", 0);
++    }
++    if (s->steps >= s->budget) {
++        finish(s, "budget", 2);
++    }
++    if (s->pc < s->start || s->pc >= s->end) {
++        finish(s, "unmapped", 2);
++    }
++}
+diff --git a/target/tm5/helper.h b/target/tm5/helper.h
+new file mode 100644
+--- /dev/null
++++ b/target/tm5/helper.h
+@@ -0,0 +1,2 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++DEF_HELPER_5(bundle, void, env, i32, i32, i32, i32)
+diff --git a/target/tm5/meson.build b/target/tm5/meson.build
+new file mode 100644
+--- /dev/null
++++ b/target/tm5/meson.build
+@@ -0,0 +1,3 @@
++tm5_ss = ss.source_set()
++tm5_ss.add(files('cpu.c', 'translate.c', 'execute.c'))
++target_arch += {'tm5': tm5_ss}
+diff --git a/target/tm5/translate.c b/target/tm5/translate.c
+new file mode 100644
+--- /dev/null
++++ b/target/tm5/translate.c
+@@ -0,0 +1,63 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Each translation block is one bundle. Helpers see the pre-bundle state. */
++#include "qemu/osdep.h"
++#include "cpu.h"
++#include "tcg/tcg-op.h"
++#include "exec/helper-proto.h"
++#include "exec/helper-gen.h"
++#include "exec/translator.h"
++#include "exec/translation-block.h"
++
++#define HELPER_H "helper.h"
++#include "exec/helper-info.c.inc"
++#undef HELPER_H
++
++static void start(DisasContextBase *db, CPUState *cs)
++{
++}
++
++static void instruction(DisasContextBase *db, CPUState *cs)
++{
++    tcg_gen_insn_start(db->pc_next, 0, 0);
++}
++
++static void translate(DisasContextBase *db, CPUState *cs)
++{
++    CPUTM5State *env = cpu_env(cs);
++    vaddr pc = db->pc_next;
++    uint32_t a = translator_ldl_end(env, db, pc, MO_LE);
++    uint32_t b = translator_ldl_end(env, db, pc + 4, MO_LE);
++    uint32_t c = 0, d = 0;
++
++    db->pc_next += 8;
++    if (!(b & 0x60000000) && pc + 16 <= env->end) {
++        c = translator_ldl_end(env, db, pc + 8, MO_LE);
++        d = translator_ldl_end(env, db, pc + 12, MO_LE);
++        db->pc_next += 8;
++    }
++    gen_helper_bundle(tcg_env, tcg_constant_i32(a), tcg_constant_i32(b),
++                      tcg_constant_i32(c), tcg_constant_i32(d));
++    db->is_jmp = DISAS_TOO_MANY;
++}
++
++static void end(DisasContextBase *db, CPUState *cs)
++{
++    tcg_gen_exit_tb(NULL, 0);
++}
++
++static const TranslatorOps translator_ops = {
++    .init_disas_context = start,
++    .tb_start = start,
++    .insn_start = instruction,
++    .translate_insn = translate,
++    .tb_stop = end,
++};
++
++void tm5_translate_code(CPUState *cs, TranslationBlock *tb,
++                        int *max_insns, vaddr pc, void *host_pc)
++{
++    DisasContextBase db;
++
++    translator_loop(cs, tb, max_insns, pc, host_pc, &translator_ops, &db,
++                    TCG_TYPE_VA);
++}
