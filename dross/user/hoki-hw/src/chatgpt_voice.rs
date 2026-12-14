@@ -34,8 +34,9 @@ pub const DEVICE_USERCODE_PATH: &str = "/api/accounts/deviceauth/usercode";
 pub const DEVICE_TOKEN_PATH: &str = "/api/accounts/deviceauth/token";
 pub const OAUTH_TOKEN_PATH: &str = "/oauth/token";
 
-pub const REALTIME_MODEL_DEFAULT: &str = "gpt-4o-realtime-preview";
-pub const REALTIME_WS_PATH_DEFAULT: &str = "/v1/realtime?model=gpt-4o-realtime-preview";
+pub const REALTIME_MODEL_DEFAULT: &str = "gpt-realtime";
+pub const REALTIME_WS_PATH_DEFAULT: &str = "/v1/realtime?model=gpt-realtime";
+/// Legacy beta header kept only for reference; GA Realtime API requires omitting this header.
 pub const REALTIME_BETA_HEADER: (&str, &str) = ("OpenAI-Beta", "realtime=v1");
 
 pub const GRANT_TYPE_AUTH_CODE: &str = "authorization_code";
@@ -672,26 +673,27 @@ pub fn realtime_ws_path(model: &str) -> String {
     format!("/v1/realtime?model={}", url_encode(model))
 }
 
-/// Build `session.update` configuring 24 kHz PCM16 I/O, server VAD, and `whisper-1` transcription.
+/// Build GA `session.update` configuring 24 kHz PCM16 I/O, server VAD, and `gpt-4o-mini-transcribe`.
 pub fn session_update_json(voice: &str) -> String {
     session_update_json_with_instructions(voice, None)
 }
 
-/// Build `session.update` with optional system instructions.
+/// Build OpenAI Realtime API GA `session.update` with optional system instructions.
 pub fn session_update_json_with_instructions(voice: &str, instructions: Option<&str>) -> String {
-    let mut out = String::with_capacity(320);
-    out.push_str("{\"type\":\"session.update\",\"session\":{\"modalities\":[\"audio\",\"text\"],\"voice\":");
-    json_push_str(&mut out, voice);
+    let mut out = String::with_capacity(420);
+    out.push_str("{\"type\":\"session.update\",\"session\":{\"type\":\"realtime\",\"output_modalities\":[\"audio\"]");
     if let Some(inst) = instructions {
         out.push_str(",\"instructions\":");
         json_push_str(&mut out, inst);
     }
     out.push_str(
-        ",\"input_audio_format\":\"pcm16\",\
-         \"output_audio_format\":\"pcm16\",\
-         \"input_audio_transcription\":{\"model\":\"whisper-1\"},\
-         \"turn_detection\":{\"type\":\"server_vad\",\"threshold\":0.5,\"prefix_padding_ms\":300,\"silence_duration_ms\":500}}}",
+        ",\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":24000},\
+         \"transcription\":{\"model\":\"gpt-4o-mini-transcribe\"},\
+         \"turn_detection\":{\"type\":\"server_vad\",\"threshold\":0.45,\"prefix_padding_ms\":300,\"silence_duration_ms\":500,\"create_response\":true}},\
+         \"output\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":24000},\"voice\":",
     );
+    json_push_str(&mut out, voice);
+    out.push_str("}}}}");
     out
 }
 
@@ -738,6 +740,7 @@ pub fn response_cancel_json() -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RealtimeEvent {
     SessionCreated,
+    SessionUpdated,
     SpeechStarted,
     SpeechStopped,
     /// Decoded 24 kHz signed 16-bit mono PCM audio delta.
@@ -760,6 +763,7 @@ pub fn parse_realtime_event(json_text: &str) -> Result<RealtimeEvent, VoiceError
 
     match event_type {
         "session.created" => Ok(RealtimeEvent::SessionCreated),
+        "session.updated" => Ok(RealtimeEvent::SessionUpdated),
         "input_audio_buffer.speech_started" => Ok(RealtimeEvent::SpeechStarted),
         "input_audio_buffer.speech_stopped" => Ok(RealtimeEvent::SpeechStopped),
         "response.audio.delta" | "response.output_audio.delta" => {
@@ -1237,17 +1241,19 @@ mod tests {
         let parsed = JsonParser::parse(&su).unwrap();
         assert_eq!(parsed.get_str("type"), Some("session.update"));
         let sess = parsed.get("session").unwrap();
-        assert_eq!(sess.get_str("voice"), Some("alloy"));
-        assert_eq!(sess.get_str("input_audio_format"), Some("pcm16"));
-        assert_eq!(sess.get_str("output_audio_format"), Some("pcm16"));
+        assert_eq!(sess.get_str("type"), Some("realtime"));
+        let audio = sess.get("audio").unwrap();
+        let inp = audio.get("input").unwrap();
+        assert_eq!(inp.get("format").unwrap().get_str("type"), Some("audio/pcm"));
         assert_eq!(
-            sess.get("input_audio_transcription")
-                .unwrap()
-                .get_str("model"),
-            Some("whisper-1")
+            inp.get("transcription").unwrap().get_str("model"),
+            Some("gpt-4o-mini-transcribe")
         );
+        let out = audio.get("output").unwrap();
+        assert_eq!(out.get("format").unwrap().get_str("type"), Some("audio/pcm"));
+        assert_eq!(out.get_str("voice"), Some("alloy"));
         assert_eq!(
-            sess.get("turn_detection").unwrap().get_str("type"),
+            inp.get("turn_detection").unwrap().get_str("type"),
             Some("server_vad")
         );
 
@@ -1277,6 +1283,10 @@ mod tests {
         assert_eq!(
             parse_realtime_event(r#"{"type":"session.created","session":{"id":"sess_1"}}"#).unwrap(),
             RealtimeEvent::SessionCreated
+        );
+        assert_eq!(
+            parse_realtime_event(r#"{"type":"session.updated","session":{"type":"realtime"}}"#).unwrap(),
+            RealtimeEvent::SessionUpdated
         );
         assert_eq!(
             parse_realtime_event(r#"{"type":"input_audio_buffer.speech_started"}"#).unwrap(),

@@ -28,8 +28,7 @@ use dross_rt::{
 use hoki_hw::{
     chatgpt_voice::{
         self, CHAT_REQ_BYTES, ChatRequest, ChatState, ChatStatus, DeviceCode, HttpReq,
-        OPENAI_API_HOST, OPENAI_CLIENT_ID, PollResult, REALTIME_BETA_HEADER,
-        REALTIME_MODEL_DEFAULT, RealtimeEvent,
+        OPENAI_API_HOST, OPENAI_CLIENT_ID, PollResult, REALTIME_MODEL_DEFAULT, RealtimeEvent,
     },
     protocol::{PCM_HEADER_BYTES, PCM_MAGIC, PCM_OP_MIC_FRAME, PCM_OP_SET_ROUTE, PCM_OP_SET_STREAMING, PCM_OP_SPK_FRAME},
     ws_client::{WsClient, WsError, WsFrame, WsStream},
@@ -192,7 +191,8 @@ fn send_pcm_ctrl(ch: Option<Handle>, op: u8, arg: u8) {
 
 fn send_pcm_spk(ch: Option<Handle>, samples_16k: &[i16]) {
     let Some(h) = ch else { return };
-    for chunk in samples_16k.chunks(320) {
+    // Send 100 ms chunks (1600 samples = 3200 bytes) for smooth click-free DMA playback.
+    for chunk in samples_16k.chunks(1600) {
         let mut pkt = Vec::with_capacity(PCM_HEADER_BYTES + chunk.len() * 2);
         pkt.extend_from_slice(&PCM_MAGIC.to_le_bytes());
         pkt.push(PCM_OP_SPK_FRAME);
@@ -286,8 +286,11 @@ fn main(handle: Handle) -> i32 {
     let mut api_key: Option<String> = None;
     let mut ws: Option<WsClient<TlsWsStream>> = None;
     let mut transcript_buf = String::new();
-    let mut mic_24k: Vec<i16> = Vec::with_capacity(1024);
-    let mut spk_16k: Vec<i16> = Vec::with_capacity(1024);
+    let mut mic_16k_batch: Vec<i16> = Vec::with_capacity(2048);
+    let mut mic_24k: Vec<i16> = Vec::with_capacity(3072);
+    let mut spk_16k: Vec<i16> = Vec::with_capacity(4096);
+    let mut tx_mic_chunks: u32 = 0;
+    let mut rx_spk_deltas: u32 = 0;
     let mut example_done = false;
     let mut next_probe_ms: u64 = now_ms() + 3_000;
     let mut probe_attempts: u32 = 0;
@@ -415,10 +418,8 @@ fn main(handle: Handle) -> i32 {
                                         let _ = sys::random(&mut nonce);
                                         let auth = chatgpt_voice::realtime_auth_header(key);
                                         let path = chatgpt_voice::realtime_ws_path(REALTIME_MODEL_DEFAULT);
-                                        let extra = [
-                                            ("Authorization", auth.as_str()),
-                                            REALTIME_BETA_HEADER,
-                                        ];
+                                        // OpenAI Realtime API GA (gpt-realtime): omit legacy OpenAI-Beta header.
+                                        let extra = [("Authorization", auth.as_str())];
                                         let ws_stream = TlsWsStream { inner: stream, nonblocking: false };
                                         match WsClient::connect(ws_stream, OPENAI_API_HOST, &path, &extra, nonce) {
                                             Ok(mut client) => {
@@ -427,14 +428,22 @@ fn main(handle: Handle) -> i32 {
                                                     "alloy",
                                                     Some("You are a concise, helpful assistant running on a Fossil Gen 6 smartwatch with Dross OS."),
                                                 );
-                                                let _ = client.send_text(&su);
+                                                if let Err(e) = client.send_text(&su) {
+                                                    println!("hoki-chatd: session.update TX error: {e}");
+                                                }
                                                 ws = Some(client);
                                                 transcript_buf.clear();
+                                                mic_16k_batch.clear();
+                                                tx_mic_chunks = 0;
+                                                rx_spk_deltas = 0;
                                                 send_pcm_ctrl(pcm_ch, PCM_OP_SET_ROUTE, status.audio_route as u8);
                                                 send_pcm_ctrl(pcm_ch, PCM_OP_SET_STREAMING, 1);
                                                 status.state = ChatState::Listening;
                                                 status.set_preview("Listening...");
-                                                println!("hoki-chatd: OpenAI Realtime Voice LIVE!");
+                                                println!(
+                                                    "hoki-chatd: OpenAI Realtime Voice LIVE! model={REALTIME_MODEL_DEFAULT} route={:?}",
+                                                    status.audio_route
+                                                );
                                             }
                                             Err(e) => {
                                                 println!("hoki-chatd: StartVoice WS error: {e}");
@@ -511,10 +520,24 @@ fn main(handle: Handle) -> i32 {
                                     OPENAI_CLIENT_ID,
                                     &tokens.id_token,
                                 );
-                                let resolved = send_https_req(t, &key_req)
-                                    .ok()
-                                    .and_then(|(s, b)| chatgpt_voice::parse_api_key_exchange_response(s, &b).ok())
-                                    .unwrap_or(tokens.access_token);
+                                let resolved = match send_https_req(t, &key_req) {
+                                    Ok((s, b)) => match chatgpt_voice::parse_api_key_exchange_response(s, &b) {
+                                        Ok(k) => {
+                                            let pfx = &k[..k.len().min(3)];
+                                            println!("hoki-chatd: API key exchange OK (status={s} prefix={pfx:?})");
+                                            k
+                                        }
+                                        Err(e) => {
+                                            let snip = &b[..b.len().min(120)];
+                                            println!("hoki-chatd: API key exchange failed (status={s} err={e} body={snip:?}); falling back to access_token");
+                                            tokens.access_token
+                                        }
+                                    },
+                                    Err(e) => {
+                                        println!("hoki-chatd: API key exchange net err ({e}); falling back to access_token");
+                                        tokens.access_token
+                                    }
+                                };
                                 api_key = Some(resolved);
                                 status.logged_in = true;
                                 status.state = ChatState::Idle;
@@ -544,9 +567,12 @@ fn main(handle: Handle) -> i32 {
 
         // 4. Pump active Realtime Voice WebSocket <-> 16 kHz PCM stream.
         if let Some(client) = ws.as_mut() {
-            // 4a. Drain mic PCM frames from `hoki-audiod` -> resample 16k->24k -> WS append.
+            let mut drop_ws = false;
+
+            // 4a. Drain mic PCM frames from `hoki-audiod` -> batch 100ms (1600 samples @ 16k) ->
+            //     resample 16k->24k -> WS `input_audio_buffer.append`.
             if let Some(pch) = pcm_ch {
-                let mut pbuf = [0u8; 2048];
+                let mut pbuf = [0u8; 4096];
                 let mut hs = [Handle(0); 2];
                 while let Ok((n, nh)) = sys::channel_read(pch, &mut pbuf, &mut hs, 0) {
                     for h in &hs[..nh] {
@@ -556,41 +582,83 @@ fn main(handle: Handle) -> i32 {
                         && u32::from_le_bytes(pbuf[0..4].try_into().unwrap()) == PCM_MAGIC
                         && pbuf[4] == PCM_OP_MIC_FRAME
                     {
+                        let is_watch_dmic = pbuf[5] == 0;
                         let raw = &pbuf[PCM_HEADER_BYTES..n];
-                        let mut s16 = Vec::with_capacity(raw.len() / 2);
                         for pair in raw.chunks_exact(2) {
-                            s16.push(i16::from_le_bytes([pair[0], pair[1]]));
+                            let s = i16::from_le_bytes([pair[0], pair[1]]);
+                            // Apply gentle 4x (+12 dB) saturating gain on watch DMIC0 (noise floor ~-60 dBFS).
+                            let boosted = if is_watch_dmic {
+                                (s as i32 * 4).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+                            } else {
+                                s
+                            };
+                            mic_16k_batch.push(boosted);
                         }
-                        mic_24k.clear();
-                        chatgpt_voice::resample_16k_to_24k(&s16, &mut mic_24k);
-                        let msg = chatgpt_voice::input_audio_append_samples_json(&mic_24k);
-                        if client.send_text(&msg).is_err() {
-                            break;
+                        if mic_16k_batch.len() >= 1600 {
+                            let peak = mic_16k_batch
+                                .iter()
+                                .map(|&x| x.unsigned_abs())
+                                .max()
+                                .unwrap_or(0);
+                            mic_24k.clear();
+                            chatgpt_voice::resample_16k_to_24k(&mic_16k_batch, &mut mic_24k);
+                            mic_16k_batch.clear();
+                            let msg = chatgpt_voice::input_audio_append_samples_json(&mic_24k);
+                            match client.send_text(&msg) {
+                                Ok(()) => {
+                                    tx_mic_chunks = tx_mic_chunks.saturating_add(1);
+                                    if tx_mic_chunks == 1 || tx_mic_chunks % 30 == 0 {
+                                        println!(
+                                            "hoki-chatd: TX mic chunk #{tx_mic_chunks} (samples24k={} peak={peak})",
+                                            mic_24k.len()
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    println!("hoki-chatd: WS mic TX error: {e}");
+                                    status.state = ChatState::Error;
+                                    status.set_preview(&format!("TX err: {e}"));
+                                    drop_ws = true;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
             }
 
             // 4b. Drain Realtime server events -> resample 24k->16k -> speaker/BT PCM.
-            let mut drop_ws = false;
-            loop {
+            while !drop_ws {
                 match client.recv_frame() {
                     Ok(Some(WsFrame::Text(txt))) => {
-                        if let Ok(ev) = chatgpt_voice::parse_realtime_event(&txt) {
-                            match ev {
+                        match chatgpt_voice::parse_realtime_event(&txt) {
+                            Ok(ev) => match ev {
                                 RealtimeEvent::SessionCreated => {
+                                    println!("hoki-chatd: WS session.created");
                                     status.state = ChatState::Listening;
                                     status.set_preview("Ready - speak now");
                                 }
+                                RealtimeEvent::SessionUpdated => {
+                                    println!("hoki-chatd: WS session.updated");
+                                }
                                 RealtimeEvent::SpeechStarted => {
+                                    println!("hoki-chatd: WS speech_started");
                                     status.state = ChatState::Listening;
                                     transcript_buf.clear();
                                 }
                                 RealtimeEvent::SpeechStopped => {
+                                    println!("hoki-chatd: WS speech_stopped");
                                     status.state = ChatState::Thinking;
                                     status.set_preview("Thinking...");
                                 }
                                 RealtimeEvent::AudioDelta(pcm24) => {
+                                    rx_spk_deltas = rx_spk_deltas.saturating_add(1);
+                                    if rx_spk_deltas == 1 || rx_spk_deltas % 25 == 0 {
+                                        println!(
+                                            "hoki-chatd: RX spk audio delta #{rx_spk_deltas} (samples24k={})",
+                                            pcm24.len()
+                                        );
+                                    }
                                     status.state = ChatState::Speaking;
                                     spk_16k.clear();
                                     chatgpt_voice::resample_24k_to_16k(&pcm24, &mut spk_16k);
@@ -609,22 +677,39 @@ fn main(handle: Handle) -> i32 {
                                     println!("hoki-chatd: user said: {u:?}");
                                 }
                                 RealtimeEvent::ResponseDone => {
+                                    println!("hoki-chatd: WS response.done (rx_spk_deltas={rx_spk_deltas})");
                                     status.state = ChatState::Listening;
                                 }
                                 RealtimeEvent::Error(e) => {
+                                    println!("hoki-chatd: WS API ERROR: {e}");
+                                    status.state = ChatState::Error;
                                     status.set_preview(&format!("API: {e}"));
                                 }
                                 RealtimeEvent::Other => {}
+                            },
+                            Err(e) => {
+                                let snip = &txt[..txt.len().min(120)];
+                                println!("hoki-chatd: WS parse err ({e}): {snip:?}");
                             }
                         }
                     }
-                    Ok(Some(WsFrame::Close { .. })) => {
+                    Ok(Some(WsFrame::Close { code, reason })) => {
+                        println!("hoki-chatd: WS CLOSED by server code={code} reason={reason:?}");
+                        if status.state != ChatState::Error {
+                            status.state = ChatState::Error;
+                            if reason.is_empty() {
+                                status.set_preview(&format!("WS closed ({code})"));
+                            } else {
+                                status.set_preview(&format!("Closed({code}): {reason}"));
+                            }
+                        }
                         drop_ws = true;
                         break;
                     }
                     Ok(Some(_)) => {}
                     Ok(None) | Err(WsError::WouldBlock) => break,
                     Err(e) => {
+                        println!("hoki-chatd: WS RX error: {e}");
                         status.state = ChatState::Error;
                         status.set_preview(&format!("WS closed: {e}"));
                         drop_ws = true;

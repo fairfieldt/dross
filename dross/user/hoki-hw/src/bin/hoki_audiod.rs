@@ -304,6 +304,7 @@ struct AudioHw {
     bt_write_seq: u32,
     bt_read_in_flight: bool,
     tfa_present: bool,
+    tfa_spk_active: bool,
     wcnss_booted: bool,
     read_seq: u32,
     write_seq: u32,
@@ -365,6 +366,7 @@ impl AudioHw {
     }
 
     fn shutdown(&mut self) {
+        self.set_tfa_spk_power(false);
         self.stop_bt_audio_pipeline();
         if let (Some(qmi), Some(ch)) = (self.slim_qmi.as_mut(), self.smd_adsp_ipcrtr.as_mut()) {
             let _ = qmi.send_power_req(false);
@@ -744,6 +746,21 @@ impl AudioHw {
             let mut tfa = I2cTfa(QupI2c::new(MappedQup { base: i2c2 }, 19_200_000, 100_000));
             let _ = tfa9897::set_power(&mut tfa, false);
         }
+        self.tfa_spk_active = false;
+    }
+
+    fn set_tfa_spk_power(&mut self, on: bool) {
+        if !self.tfa_present || self.tfa_spk_active == on {
+            return;
+        }
+        if let Some(i2c2) = self.i2c2_va {
+            let mut tfa = I2cTfa(QupI2c::new(MappedQup { base: i2c2 }, 19_200_000, 100_000));
+            let _ = tfa9897::set_power(&mut tfa, on);
+            if on {
+                thread::sleep(Duration::from_millis(8));
+            }
+            self.tfa_spk_active = on;
+        }
     }
 
     fn play_pcm_16k(&mut self, pcm_bytes: &[u8]) {
@@ -752,10 +769,7 @@ impl AudioHw {
         }
         let chunk_len = pcm_bytes.len().min(16_384);
         nc_write_bytes(self.dma_va, DMA_SPK_OFF, &pcm_bytes[..chunk_len]);
-        if let Some(i2c2) = self.i2c2_va {
-            let mut tfa = I2cTfa(QupI2c::new(MappedQup { base: i2c2 }, 19_200_000, 100_000));
-            let _ = tfa9897::set_power(&mut tfa, true);
-        }
+        self.set_tfa_spk_power(true);
         self.write_seq = self.write_seq.wrapping_add(1).max(1);
         let t = self.next_token();
         let spk_phys = self.dma_phys.wrapping_add(DMA_SPK_OFF as u32);
@@ -2565,6 +2579,7 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
         bt_write_seq: 0,
         bt_read_in_flight: false,
         tfa_present,
+        tfa_spk_active: false,
         wcnss_booted: false,
         read_seq: 0,
         write_seq: 0,
@@ -2938,7 +2953,7 @@ fn spawn_bt_worker<R: SdhciRegs>(
             }
         }
 
-        let mut req_buf = [0u8; 2048];
+        let mut req_buf = [0u8; 4096];
         let mut hs = [Handle(0); 2];
 
         if !started_ok {
@@ -3164,7 +3179,9 @@ fn spawn_bt_worker<R: SdhciRegs>(
                     {
                         match req_buf[4] {
                             PCM_OP_SET_STREAMING => {
-                                let _ = bt.set_headset_audio(req_buf[5] != 0, now_ms);
+                                let active = req_buf[5] != 0;
+                                let ok = bt.set_headset_audio(active, now_ms);
+                                println!("hoki-bt: set_headset_audio(active={active}) -> {ok}");
                             }
                             PCM_OP_SPK_FRAME if n > PCM_HEADER_BYTES => {
                                 let raw = &req_buf[PCM_HEADER_BYTES..n];
@@ -3912,7 +3929,7 @@ fn main(handle: Handle) -> i32 {
 
         // Handle PCM audio streaming control & playback from `hoki-chatd`.
         if let Some(pch) = pcm_client {
-            let mut pbuf = [0u8; 2048];
+            let mut pbuf = [0u8; 4096];
             let mut hs = [Handle(0); 2];
             while let Ok((n, nh)) = sys::channel_read(pch, &mut pbuf, &mut hs, 0) {
                 for h in &hs[..nh] {
@@ -3924,6 +3941,12 @@ fn main(handle: Handle) -> i32 {
                     match pbuf[4] {
                         PCM_OP_SET_STREAMING => {
                             pcm_streaming = pbuf[5] != 0;
+                            println!("hoki-audiod: pcm_streaming={pcm_streaming} route={audio_route}");
+                            if !pcm_streaming
+                                && let Some(h) = hw.as_mut()
+                            {
+                                h.set_tfa_spk_power(false);
+                            }
                             if audio_route == 1
                                 && let Some(bch) = bt_sco_local
                             {
@@ -3932,6 +3955,12 @@ fn main(handle: Handle) -> i32 {
                         }
                         PCM_OP_SET_ROUTE => {
                             audio_route = pbuf[5];
+                            println!("hoki-audiod: audio_route={audio_route} streaming={pcm_streaming}");
+                            if audio_route != 0
+                                && let Some(h) = hw.as_mut()
+                            {
+                                h.set_tfa_spk_power(false);
+                            }
                             if let Some(bch) = bt_sco_local {
                                 let mut ctl = [0u8; PCM_HEADER_BYTES];
                                 ctl[0..4].copy_from_slice(&PCM_MAGIC.to_le_bytes());
