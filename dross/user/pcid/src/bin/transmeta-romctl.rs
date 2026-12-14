@@ -16,7 +16,7 @@ use core::{
 };
 use dross_rt::{
     FOREVER, Handle,
-    abi::vm,
+    abi::{rights, vm},
     bootstrap::Bootstrap,
     deadline::{Deadline, Duration},
     port::Ports,
@@ -48,6 +48,12 @@ const CALIBRATION_REPORT: &str = "transmeta-romctl-calibration-20261214.txt";
 const PROBE_REPORT: &str = "transmeta-romctl-probe-20261213.txt";
 const DUMP_REPORT: &str = "transmeta-romctl-dump-20261213.txt";
 const READBACKS: usize = 4;
+const EVIDENCE_MAGIC: [u8; 4] = *b"RME1";
+const EVIDENCE_VERSION: u32 = 1;
+const EVIDENCE_HEADER_BYTES: usize = 32;
+const EVIDENCE_ENTRY_BYTES: usize = 8;
+const EVIDENCE_MAX_CAPTURES: usize = 6;
+const EVIDENCE_MESSAGE: &[u8] = b"transmeta-romctl-evidence-v1";
 
 fn deadline() -> Deadline {
     Deadline::from_now(Duration::from_secs(180))
@@ -432,6 +438,240 @@ fn wait_for(boot: &Bootstrap, name: &str, word: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn report_name(operation: &str) -> Option<&'static str> {
+    match operation {
+        "calibrate" => Some(CALIBRATION_REPORT),
+        "probe" => Some(PROBE_REPORT),
+        "dump" => Some(DUMP_REPORT),
+        _ => None,
+    }
+}
+
+fn operation_code(operation: &str) -> Option<u32> {
+    match operation {
+        "calibrate" => Some(1),
+        "probe" => Some(2),
+        "dump" => Some(3),
+        _ => None,
+    }
+}
+
+fn operation_from_code(code: u32) -> Option<&'static str> {
+    match code {
+        1 => Some("calibrate"),
+        2 => Some("probe"),
+        3 => Some("dump"),
+        _ => None,
+    }
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn handoff(
+    boot: &Bootstrap,
+    operation: &str,
+    report: &[u8],
+    captures: &[Capture],
+) -> Result<(), String> {
+    let channel = boot.handle("evidence").ok_or("no `evidence` channel")?;
+    if captures.len() > EVIDENCE_MAX_CAPTURES {
+        return Err(String::from(
+            "too many ROM captures for the evidence handoff",
+        ));
+    }
+    let report_bytes =
+        u32::try_from(report.len()).map_err(|_| String::from("ROMCTL report is too large"))?;
+    let mut bytes = Vec::with_capacity(
+        EVIDENCE_HEADER_BYTES
+            + captures.len() * EVIDENCE_ENTRY_BYTES
+            + report.len()
+            + captures
+                .iter()
+                .map(|capture| capture.bytes.len())
+                .sum::<usize>(),
+    );
+    bytes.extend_from_slice(&EVIDENCE_MAGIC);
+    bytes.extend_from_slice(&EVIDENCE_VERSION.to_le_bytes());
+    bytes.extend_from_slice(
+        &operation_code(operation)
+            .ok_or_else(|| format!("no evidence operation for {operation:?}"))?
+            .to_le_bytes(),
+    );
+    bytes.extend_from_slice(&report_bytes.to_le_bytes());
+    bytes.extend_from_slice(&(captures.len() as u32).to_le_bytes());
+    bytes.resize(EVIDENCE_HEADER_BYTES, 0);
+    for capture in captures {
+        bytes.extend_from_slice(&[capture.run, capture.bank, 0, 0]);
+        bytes.extend_from_slice(
+            &u32::try_from(capture.bytes.len())
+                .map_err(|_| String::from("ROM capture is too large"))?
+                .to_le_bytes(),
+        );
+    }
+    bytes.extend_from_slice(report);
+    for capture in captures {
+        bytes.extend_from_slice(&capture.bytes);
+    }
+
+    let size = bytes.len() as u64;
+    let memory =
+        sys::mem_create(size, 0).map_err(|error| format!("making evidence memory: {error:?}"))?;
+    let mapped = match sys::vm_map(memory, 0, size, 0, vm::READ | vm::WRITE) {
+        Ok(mapped) => mapped,
+        Err(error) => {
+            let _ = sys::close(memory);
+            return Err(format!("mapping evidence memory: {error:?}"));
+        }
+    };
+    // SAFETY: this new mapping is writable for exactly `bytes.len()` bytes and does not overlap `bytes`.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped as *mut u8, bytes.len()) };
+    let _ = sys::vm_unmap(mapped, size);
+    let shared = match sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER) {
+        Ok(shared) => shared,
+        Err(error) => {
+            let _ = sys::close(memory);
+            return Err(format!("restricting evidence memory: {error:?}"));
+        }
+    };
+    let _ = sys::close(memory);
+    if let Err(error) = sys::channel_write(channel, EVIDENCE_MESSAGE, &[shared]) {
+        let _ = sys::close(shared);
+        return Err(format!("handing evidence to the saver: {error:?}"));
+    }
+    Ok(())
+}
+
+fn save_handoff(boot: &Bootstrap, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < EVIDENCE_HEADER_BYTES
+        || bytes[..4] != EVIDENCE_MAGIC
+        || u32_at(bytes, 4) != Some(EVIDENCE_VERSION)
+        || bytes[20..EVIDENCE_HEADER_BYTES]
+            .iter()
+            .any(|byte| *byte != 0)
+    {
+        return Err(String::from("malformed ROMCTL evidence header"));
+    }
+    let operation = operation_from_code(u32_at(bytes, 8).unwrap())
+        .ok_or("unknown ROMCTL evidence operation")?;
+    let report_bytes = u32_at(bytes, 12).unwrap() as usize;
+    let count = u32_at(bytes, 16).unwrap() as usize;
+    if count > EVIDENCE_MAX_CAPTURES {
+        return Err(String::from("too many captures in ROMCTL evidence"));
+    }
+    let entries_end = EVIDENCE_HEADER_BYTES
+        .checked_add(count * EVIDENCE_ENTRY_BYTES)
+        .ok_or("ROMCTL evidence table overflow")?;
+    let report_end = entries_end
+        .checked_add(report_bytes)
+        .filter(|end| *end <= bytes.len())
+        .ok_or("ROMCTL evidence report is out of bounds")?;
+    let report = &bytes[entries_end..report_end];
+    let mut captures = Vec::with_capacity(count);
+    let mut data_at = report_end;
+    for index in 0..count {
+        let entry = EVIDENCE_HEADER_BYTES + index * EVIDENCE_ENTRY_BYTES;
+        let run = bytes[entry];
+        let bank = bytes[entry + 1];
+        if bytes[entry + 2..entry + 4] != [0, 0] || !(1..=2).contains(&run) || bank > 2 {
+            return Err(String::from("invalid ROMCTL capture descriptor"));
+        }
+        let capture_bytes = u32_at(bytes, entry + 4).unwrap() as usize;
+        if capture_bytes != SYSTEM_ROM_BYTES {
+            return Err(String::from("ROMCTL capture has the wrong size"));
+        }
+        let end = data_at
+            .checked_add(capture_bytes)
+            .filter(|end| *end <= bytes.len())
+            .ok_or("ROMCTL capture is out of bounds")?;
+        if captures
+            .iter()
+            .any(|(seen_run, seen_bank, _)| *seen_run == run && *seen_bank == bank)
+        {
+            return Err(String::from("duplicate ROMCTL capture"));
+        }
+        captures.push((run, bank, &bytes[data_at..end]));
+        data_at = end;
+    }
+    if data_at != bytes.len()
+        || matches!(operation, "calibrate" | "probe") && count != 0
+        || operation == "dump" && !matches!(count, 0 | 6)
+        || count == 6
+            && (1..=2).any(|run| {
+                (0..=2).any(|bank| {
+                    !captures
+                        .iter()
+                        .any(|(seen_run, seen_bank, _)| *seen_run == run && *seen_bank == bank)
+                })
+            })
+    {
+        return Err(String::from("inconsistent ROMCTL evidence layout"));
+    }
+
+    let mut files = Directory::from_bootstrap(boot, "files").ok_or("no `files` directory")?;
+    write_and_check(
+        &mut files,
+        report_name(operation).ok_or("no report name for ROMCTL evidence")?,
+        report,
+    )?;
+    for (run, bank, capture) in captures {
+        write_and_check(
+            &mut files,
+            &format!("transmeta-flash-bank{bank}-run{run}-20261213.bin"),
+            capture,
+        )?;
+    }
+    Ok(())
+}
+
+fn receive_and_save(boot: &Bootstrap) -> Result<(), String> {
+    let channel = boot.handle("evidence").ok_or("no `evidence` channel")?;
+    let mut message = [0u8; 64];
+    let mut handles = [Handle(0)];
+    let (message_bytes, handle_count) =
+        sys::channel_read(channel, &mut message, &mut handles, FOREVER)
+            .map_err(|error| format!("receiving ROMCTL evidence: {error:?}"))?;
+    if message.get(..message_bytes) != Some(EVIDENCE_MESSAGE) || handle_count != 1 {
+        if handle_count == 1 {
+            let _ = sys::close(handles[0]);
+        }
+        return Err(String::from("malformed ROMCTL evidence handoff"));
+    }
+    let memory = handles[0];
+    let size = match sys::mem_size(memory) {
+        Ok(size) if size >= EVIDENCE_HEADER_BYTES as u64 && size <= 4 << 20 => size,
+        _ => {
+            let _ = sys::close(memory);
+            return Err(String::from("ROMCTL evidence memory has the wrong size"));
+        }
+    };
+    let mapped = match sys::vm_map(memory, 0, size, 0, vm::READ) {
+        Ok(mapped) => mapped,
+        Err(error) => {
+            let _ = sys::close(memory);
+            return Err(format!("mapping ROMCTL evidence: {error:?}"));
+        }
+    };
+    // SAFETY: the received memory was size-checked and remains mapped read-only through `save_handoff`.
+    let bytes = unsafe { core::slice::from_raw_parts(mapped as *const u8, size as usize) };
+    let saved = save_handoff(boot, bytes);
+    let _ = sys::vm_unmap(mapped, size);
+    let _ = sys::close(memory);
+    saved
+}
+
+fn producer_handoff(boot: &Bootstrap) -> bool {
+    boot.handle("evidence").is_some() && matches!(boot.value("operation"), Some("probe" | "dump"))
+}
+
+fn withhold_forever() -> ! {
+    let notification = sys::notify_create().expect("ROMCTL refusal wait");
+    loop {
+        let _ = sys::notify_wait(notification, FOREVER);
+    }
+}
+
 fn save(
     boot: &Bootstrap,
     operation: &str,
@@ -439,12 +679,11 @@ fn save(
     captures: &[Capture],
 ) -> Result<(), String> {
     let mut files = Directory::from_bootstrap(boot, "files").ok_or("no `files` directory")?;
-    let report_name = match operation {
-        "calibrate" => CALIBRATION_REPORT,
-        "dump" => DUMP_REPORT,
-        _ => PROBE_REPORT,
-    };
-    write_and_check(&mut files, report_name, report)?;
+    write_and_check(
+        &mut files,
+        report_name(operation).ok_or("no report name for ROMCTL operation")?,
+        report,
+    )?;
     for capture in captures {
         write_and_check(
             &mut files,
@@ -460,6 +699,9 @@ fn save(
 
 fn run(boot: &Bootstrap) -> Result<(), String> {
     let operation = boot.value("operation").unwrap_or("probe");
+    if operation == "save" {
+        return receive_and_save(boot);
+    }
     if !matches!(operation, "calibrate" | "probe" | "dump") {
         return Err(format!("unknown operation {operation:?}"));
     }
@@ -514,6 +756,9 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
             println!(
                 "transmeta-romctl: unsafe final state; disk remains stopped for watchdog rollback"
             );
+            if producer_handoff(boot) {
+                withhold_forever();
+            }
             Ok(())
         }
         Outcome::Safe {
@@ -525,6 +770,11 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
                 println!("transmeta-romctl: read-only calibration complete; saving evidence");
             } else {
                 println!("transmeta-romctl: A1 and BIOS restored; allowing disk startup");
+            }
+            if producer_handoff(boot) {
+                handoff(boot, operation, report.as_bytes(), &captures)?;
+                println!("transmeta-romctl: evidence handed to the post-storage saver");
+                return Ok(());
             }
             signal(boot, "safe", b"safe")?;
             wait_for(boot, "storage-ready", b"ready")?;
@@ -544,6 +794,9 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
             println!(
                 "transmeta-romctl: final verification failed; disk remains stopped for watchdog rollback"
             );
+            if producer_handoff(boot) {
+                withhold_forever();
+            }
             Ok(())
         }
     }
@@ -556,6 +809,10 @@ fn main(handle: Handle) -> i32 {
         Ok(()) => 0,
         Err(error) => {
             println!("transmeta-romctl: failed: {error}");
+            if producer_handoff(&boot) {
+                println!("transmeta-romctl: disk remains stopped for watchdog rollback");
+                withhold_forever();
+            }
             if boot.value("operation") == Some("calibrate") {
                 let report = format!(
                     "transmeta_romctl=1\noperation=calibrate\nflash_commands=0\nrom_window_writes=0\ncalibration_error={error}\n"
