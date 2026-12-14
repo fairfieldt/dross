@@ -21,6 +21,8 @@ DEFAULT_SERIAL = 'K6F1V42203B2365'
 
 REQ_PING = 0x01
 REQ_INFO = 0x02
+REQ_LOG_INFO = 0x04
+REQ_LOG_READ = 0x05
 REQ_REBOOT_LK2ND = 0x52  # 'R'
 REQ_REBOOT_STOCK = 0x42  # 'B'
 
@@ -157,9 +159,9 @@ class HokiUsb:
             self.lib.libusb_exit(self.ctx)
             self.ctx = ctypes.c_void_p()
 
-    def ctrl_in(self, req: int, length: int = 64, timeout_ms: int = 2000) -> bytes:
+    def ctrl_in(self, req: int, length: int = 64, timeout_ms: int = 2000, wvalue: int = 0, windex: int = 0) -> bytes:
         buf = ctypes.create_string_buffer(length)
-        n = self.lib.libusb_control_transfer(self.handle, 0xC0, req, 0, 0, buf, length, timeout_ms)
+        n = self.lib.libusb_control_transfer(self.handle, 0xC0, req, wvalue, windex, buf, length, timeout_ms)
         if n < 0:
             raise OSError(f'libusb_control_transfer IN req={req:#x} failed: {n}')
         return buf.raw[:n]
@@ -219,13 +221,36 @@ def reboot_to_stock(serial: str = DEFAULT_SERIAL, wait_s: float = 25.0) -> bool:
     return wait_for_fastboot(serial, wait_s)
 
 
+def read_live_log(serial: str = DEFAULT_SERIAL, tail_bytes: int = 0) -> str:
+    import struct
+    with HokiUsb(serial) as dev:
+        meta = dev.ctrl_in(REQ_LOG_INFO, 12)
+        if len(meta) < 12:
+            return ''
+        _start, size, _cap = struct.unpack('<III', meta[:12])
+        if size == 0:
+            return ''
+        off = max(0, size - tail_bytes) if tail_bytes > 0 else 0
+        chunks = []
+        while off < size:
+            want = min(64, size - off)
+            part = dev.ctrl_in(REQ_LOG_READ, want, wvalue=off & 0xFFFF, windex=(off >> 16) & 0xFFFF)
+            if not part:
+                break
+            chunks.append(part)
+            off += len(part)
+        return b''.join(chunks).decode('utf-8', errors='replace')
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', default=DEFAULT_SERIAL, help='Fossil Gen 6 USB serial number')
     parser.add_argument('--wait', type=float, default=25.0, help='seconds to wait for device/fastboot')
+    parser.add_argument('--tail', type=int, default=0, help='with --log, read only the last N bytes')
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--ping', action='store_true', help='verify Dross hoki-usbd answers over USB')
     group.add_argument('--info', action='store_true', help='query hoki-usbd info string')
+    group.add_argument('--log', action='store_true', help='read live Dross console log over USB without rebooting')
     group.add_argument('--reboot', action='store_true', help='reboot watch cleanly into lk2nd fastboot')
     group.add_argument('--stock-fastboot', action='store_true', help='reboot watch into stock fastboot')
     args = parser.parse_args()
@@ -237,6 +262,9 @@ def main() -> int:
     if args.info:
         with HokiUsb(args.serial) as dev:
             print(dev.ctrl_in(REQ_INFO, 64).decode('ascii', errors='replace').strip())
+        return 0
+    if args.log:
+        sys.stdout.write(read_live_log(args.serial, tail_bytes=args.tail))
         return 0
     if args.reboot:
         ok = reboot_to_lk2nd(args.serial, wait_s=args.wait)

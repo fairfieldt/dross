@@ -60,17 +60,17 @@ pub struct HapticStep {
 /// Bounded waveform step sequence for each named watch haptic pattern.
 pub fn pattern_steps(pattern: HapticPattern) -> &'static [HapticStep] {
     match pattern {
-        HapticPattern::Click => &[HapticStep { on_ms: 22, off_ms: 0, vmax_scale_pct: 80 }],
-        HapticPattern::Tick => &[HapticStep { on_ms: 12, off_ms: 0, vmax_scale_pct: 60 }],
+        HapticPattern::Click => &[HapticStep { on_ms: 48, off_ms: 0, vmax_scale_pct: 100 }],
+        HapticPattern::Tick => &[HapticStep { on_ms: 36, off_ms: 0, vmax_scale_pct: 90 }],
         HapticPattern::DoubleTap => &[
-            HapticStep { on_ms: 25, off_ms: 55, vmax_scale_pct: 85 },
-            HapticStep { on_ms: 30, off_ms: 0, vmax_scale_pct: 95 },
+            HapticStep { on_ms: 38, off_ms: 55, vmax_scale_pct: 95 },
+            HapticStep { on_ms: 42, off_ms: 0, vmax_scale_pct: 100 },
         ],
         HapticPattern::Heartbeat => &[
-            HapticStep { on_ms: 35, off_ms: 70, vmax_scale_pct: 75 },
-            HapticStep { on_ms: 55, off_ms: 0, vmax_scale_pct: 100 },
+            HapticStep { on_ms: 45, off_ms: 70, vmax_scale_pct: 85 },
+            HapticStep { on_ms: 65, off_ms: 0, vmax_scale_pct: 100 },
         ],
-        HapticPattern::Buzz => &[HapticStep { on_ms: 160, off_ms: 0, vmax_scale_pct: 90 }],
+        HapticPattern::Buzz => &[HapticStep { on_ms: 160, off_ms: 0, vmax_scale_pct: 100 }],
     }
 }
 
@@ -215,22 +215,41 @@ pub fn haptics_play<R: SpmiRegs, F: FnMut(u32)>(
     arb: &mut SpmiArbiter<R>,
     pattern: HapticPattern,
     strength_pct: u8,
-    mut sleep_ms: F,
+    sleep_ms: F,
 ) -> Result<(), SpmiError> {
-    let base_pct = strength_pct.clamp(20, 100) as u32;
-    // Configure ERM mode, direct waveform source (0), active brake enabled.
+    haptics_play_with_status(arb, pattern, strength_pct, sleep_ms).map(|_| ())
+}
+
+/// Same as [`haptics_play`], also returning `(STATUS_1, EN_CTL, PLAY)` read mid-pulse on step 0.
+pub fn haptics_play_with_status<R: SpmiRegs, F: FnMut(u32)>(
+    arb: &mut SpmiArbiter<R>,
+    pattern: HapticPattern,
+    strength_pct: u8,
+    mut sleep_ms: F,
+) -> Result<(u8, u8, u8), SpmiError> {
+    // Fossil Gen 6 PM660 ERM coin motor requires >=80% Vmax (~2.5 V) to overcome static friction.
+    let base_pct = strength_pct.clamp(80, 100) as u32;
+    let mut mid = (0u8, 0u8, 0u8);
+    // Configure ERM mode, direct waveform source (0), preserve stock EN_CTL2 (0x03).
     let init_res = (|| -> Result<(), SpmiError> {
         arb.write_u8(SID_PM660_1, HAP_PLAY, 0x00)?;
         arb.write_u8(SID_PM660_1, HAP_CFG1, HAP_CFG1_ERM)?;
         arb.write_u8(SID_PM660_1, HAP_SEL, 0x00)?;
-        arb.write_u8(SID_PM660_1, HAP_EN_CTL2, HAP_BRAKE_EN_BIT)?;
-        for step in pattern_steps(pattern) {
+        arb.write_u8(SID_PM660_1, HAP_EN_CTL2, 0x03)?;
+        for (idx, step) in pattern_steps(pattern).iter().enumerate() {
             let eff_pct = ((base_pct * (step.vmax_scale_pct as u32)) / 100).clamp(20, 100) as u8;
             let vmax = encode_vmax_reg(eff_pct);
             let dur = step.on_ms.min(HAP_MAX_PULSE_MS);
             arb.write_u8(SID_PM660_1, HAP_VMAX_CFG, vmax)?;
             arb.write_u8(SID_PM660_1, HAP_EN_CTL, HAP_EN_BIT)?;
             arb.write_u8(SID_PM660_1, HAP_PLAY, HAP_PLAY_BIT)?;
+            if idx == 0 {
+                mid = (
+                    arb.read_u8(SID_PM660_1, HAP_STATUS_1).unwrap_or(0xff),
+                    arb.read_u8(SID_PM660_1, HAP_EN_CTL).unwrap_or(0xff),
+                    arb.read_u8(SID_PM660_1, HAP_PLAY).unwrap_or(0xff),
+                );
+            }
             sleep_ms(dur);
             arb.write_u8(SID_PM660_1, HAP_PLAY, 0x00)?;
             arb.write_u8(SID_PM660_1, HAP_EN_CTL, 0x00)?;
@@ -241,7 +260,7 @@ pub fn haptics_play<R: SpmiRegs, F: FnMut(u32)>(
         Ok(())
     })();
     let _ = haptics_stop(arb);
-    init_res
+    init_res.map(|()| mid)
 }
 
 #[cfg(test)]
@@ -371,7 +390,7 @@ mod tests {
 
         let mut slept = Vec::new();
         haptics_play(&mut arb, HapticPattern::DoubleTap, 100, |ms| slept.push(ms)).unwrap();
-        assert_eq!(slept, std::vec![25, 55, 30]);
+        assert_eq!(slept, std::vec![38, 55, 42]);
         // Motor must be off at end of play
         assert_eq!(arb.read_u8(SID_PM660_1, HAP_PLAY).unwrap(), 0);
         assert_eq!(arb.read_u8(SID_PM660_1, HAP_EN_CTL).unwrap(), 0);

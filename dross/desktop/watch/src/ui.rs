@@ -858,7 +858,8 @@ impl WatchState {
                 if self.bt.passkey_active {
                     return None;
                 }
-                // Device list rows: row 0 (130..=175), row 1 (177..=222), row 2 (224..=270)
+                // Device list rows: row 0 (130..=175), row 1 (177..=222), row 2 (224..=270).
+                // Tapping a row selects it with haptic feedback; tapping CONNECT (or Crown) initiates pairing/connect.
                 if !self.bt_devices.is_empty() && (130..=270).contains(&y) {
                     let row = if y <= 175 {
                         0
@@ -870,7 +871,10 @@ impl WatchState {
                     let idx = self.bt_window_start() + row;
                     if idx < self.bt_devices.len() {
                         self.bt_selected = idx;
-                        return Some(WatchAction::BtConnect { index: idx });
+                        return Some(WatchAction::PlayHaptic {
+                            pattern: HapticPattern::Tick,
+                            strength_pct: 50,
+                        });
                     }
                 }
                 // Bottom pills: SCAN/STOP (left) and CONNECT (right)
@@ -1640,6 +1644,9 @@ impl WatchState {
             let fg = if bt.headset_audio_live { BG_BLACK } else { TEXT_WHITE };
             s.fill_rounded_rect(48, 96, 156, 26, 12.0, bg, 255);
             s.text_centered(126, 101, &hs_lbl, RasterHeight::Size16, FontWeight::Bold, fg);
+        } else if bt.headset_addr != [0; 6] {
+            s.fill_rounded_rect(48, 96, 156, 26, 12.0, ACCENT_YELLOW, 255);
+            s.text_centered(126, 101, "HFP: LINK...", RasterHeight::Size16, FontWeight::Bold, BG_BLACK);
         } else {
             s.fill_rounded_rect(48, 96, 156, 26, 12.0, CARD_DARK, 255);
             s.text_centered(126, 101, "HFP: --", RasterHeight::Size16, FontWeight::Regular, TEXT_DIM);
@@ -1648,6 +1655,9 @@ impl WatchState {
         if bt.keyboard_connected {
             s.fill_rounded_rect(212, 96, 156, 26, 12.0, ACCENT_CYAN, 255);
             s.text_centered(290, 101, "KEYBD OK", RasterHeight::Size16, FontWeight::Bold, BG_BLACK);
+        } else if bt.keyboard_addr != [0; 6] {
+            s.fill_rounded_rect(212, 96, 156, 26, 12.0, ACCENT_YELLOW, 255);
+            s.text_centered(290, 101, "KBD: LINK...", RasterHeight::Size16, FontWeight::Bold, BG_BLACK);
         } else {
             s.fill_rounded_rect(212, 96, 156, 26, 12.0, CARD_DARK, 255);
             s.text_centered(290, 101, "KEYBD: --", RasterHeight::Size16, FontWeight::Regular, TEXT_DIM);
@@ -2244,9 +2254,13 @@ mod tests {
         );
         assert_eq!(
             st.handle_input(InputEvent::TouchDown { slot: 0, x: 200, y: 200, pressure: 40 }),
-            Some(WatchAction::BtConnect { index: 1 })
+            Some(WatchAction::PlayHaptic { pattern: HapticPattern::Tick, strength_pct: 50 })
         );
         assert_eq!(st.bt_selected, 1);
+        assert_eq!(
+            st.handle_input(InputEvent::TouchDown { slot: 0, x: 280, y: 300, pressure: 40 }),
+            Some(WatchAction::BtConnect { index: 1 })
+        );
 
         // Crown connects selected device
         assert_eq!(

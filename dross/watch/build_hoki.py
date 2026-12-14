@@ -57,7 +57,8 @@ HOKI_INPUT_GRANTS = (
 HOKI_USB_GRANTS = (
     '@resource/system=resource/system '
     '@resource/hoki-usb-core=resource/hoki-usb-core %hoki-usb-core-base=$hoki-usb-core-base %hoki-usb-core-size=$hoki-usb-core-size '
-    '@resource/hoki-usb-dma=resource/hoki-usb-dma %hoki-usb-dma-base=$hoki-usb-dma-base %hoki-usb-dma-size=$hoki-usb-dma-size'
+    '@resource/hoki-usb-dma=resource/hoki-usb-dma %hoki-usb-dma-base=$hoki-usb-dma-base %hoki-usb-dma-size=$hoki-usb-dma-size '
+    '@resource/hoki-ramoops=resource/hoki-ramoops %hoki-ramoops-size=$hoki-ramoops-size'
 )
 
 HOKI_WATCH_DSI_GRANTS = (
@@ -142,6 +143,15 @@ def init_conf(qemu: bool, wifi_ssid: str = '', wifi_pass: str = '') -> str:
         wifi_args += f' %wifi-ssid={wifi_ssid}'
     if wifi_pass:
         wifi_args += f' %wifi-pass={wifi_pass}'
+    bt_peer = os.environ.get('HOKI_BT_PEER', '')
+    if bt_peer:
+        wifi_args += f' %bt-peer={bt_peer}'
+    bt_key = os.environ.get('HOKI_BT_KEY', '')
+    if bt_key:
+        wifi_args += f' %bt-key={bt_key}'
+    bt_mac = os.environ.get('HOKI_BT_MAC', '')
+    if bt_mac:
+        wifi_args += f' %bt-mac-override={bt_mac}'
     return (
         'channel pmic\n'
         'channel pmic_input\n'
@@ -160,7 +170,7 @@ def init_conf(qemu: bool, wifi_ssid: str = '', wifi_pass: str = '') -> str:
         f'service hoki-pmicd @pmic=pmic @pmic_input=pmic-input @resource/system=resource/system %boot-epoch=$boot-epoch {HOKI_PMIC_GRANTS}\n'
         f'service hoki-inputd @input=input @pmic_input=pmic-input {HOKI_INPUT_GRANTS}\n'
         f'service hoki-usbd {HOKI_USB_GRANTS}\n'
-        f'service hoki-audiod @audio=audio @audio_pcm=audio-pcm @eth=ethernet @wifi=wifi @wifi_probe=wifi-probe @bt=bt @gps=gps %boot-epoch=$boot-epoch{wifi_args} {HOKI_AUDIO_GRANTS}\n'
+        f'service hoki-audiod @audio=audio @audio_pcm=audio-pcm @eth=ethernet @wifi=wifi @wifi_probe=wifi-probe @bt=bt @gps=gps %boot-epoch=$boot-epoch %bt-mac=$hoki-bt-mac{wifi_args} {HOKI_AUDIO_GRANTS}\n'
         'native unix-netd @eth=ethernet @net_ready=ready @net_connect=native/connect @net_dns=native/resolver %dhcp=1\n'
         'service hoki-chatd @net_ready=ready @net_connect=native/connect @net_dns=native/resolver @chat=chat @audio_pcm=audio-pcm @wifi_probe=wifi-probe %boot-epoch=$boot-epoch\n'
         f'service oscar-watch @display=display @pmic=pmic @input=input @audio=audio @wifi=wifi @bt=bt @gps=gps @chat=chat {HOKI_WATCH_DSI_GRANTS} '

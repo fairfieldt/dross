@@ -61,6 +61,7 @@ mod signal {
     pub const INFO_CONNECTIONLESS_MTU: u16 = 0x0001;
     /// Configure options (Linux `L2CAP_CONF_*`).
     pub const OPTION_MTU: u8 = 0x01;
+    #[allow(dead_code)]
     pub const OPTION_RFC: u8 = 0x04;
 }
 
@@ -219,6 +220,8 @@ struct Channel {
     psm: u16,
     local: u16,
     remote: u16,
+    /// True when this side initiated the L2CAP Connection Request (active AG client).
+    client: bool,
     /// The largest payload the peer accepts from this side.
     peer_mtu: u16,
     our_configuration_sent: bool,
@@ -236,6 +239,9 @@ pub struct Link {
     deadline: Option<u64>,
     channels: Vec<Channel>,
     next_cid: u16,
+    next_sig_id: u8,
+    remote_hfp_channel: u8,
+    hfp_client_started: bool,
     rfcomm: Option<Mux>,
     rfcomm_assembler: Assembler,
     /// Whether this link may carry voice: the caller's audio path, and no other, turns it on. With
@@ -282,6 +288,9 @@ impl Link {
             deadline: None,
             channels: Vec::new(),
             next_cid: CID_DYNAMIC_START,
+            next_sig_id: 1,
+            remote_hfp_channel: 1,
+            hfp_client_started: false,
             rfcomm: None,
             rfcomm_assembler: Assembler::new(),
             acl_buffer: Vec::new(),
@@ -307,6 +316,51 @@ impl Link {
 
     pub fn take(&mut self) -> Vec<Action> {
         core::mem::take(&mut self.out)
+    }
+
+    /// Actively initiate HFP Audio Gateway client discovery (`SDP` for UUID `0x111E`, then
+    /// `RFCOMM` to the headset's discovered HFP channel) when the headset does not open HFP on
+    /// its own after link encryption (e.g. Apple AirPods Pro 3).
+    pub fn initiate_hfp(&mut self) -> bool {
+        if self.state != State::Up || self.hfp_client_started || self.rfcomm.is_some() {
+            return false;
+        }
+        if self.channels.iter().any(|c| c.psm == PSM_RFCOMM) {
+            return false;
+        }
+        self.hfp_client_started = true;
+        self.open_client_channel(PSM_SDP);
+        true
+    }
+
+    fn alloc_sig_id(&mut self) -> u8 {
+        let id = self.next_sig_id.max(1);
+        self.next_sig_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn open_client_channel(&mut self, psm: u16) {
+        if self.channels.len() >= MAX_CHANNELS {
+            return;
+        }
+        let local = self.next_cid;
+        self.next_cid = self.next_cid.wrapping_add(1).max(CID_DYNAMIC_START);
+        self.channels.push(Channel {
+            psm,
+            local,
+            remote: 0,
+            client: true,
+            peer_mtu: DEFAULT_L2CAP_MTU,
+            our_configuration_sent: false,
+            our_configuration_ok: false,
+            peer_configuration: false,
+            open: false,
+        });
+        let mut req = Vec::with_capacity(4);
+        req.extend_from_slice(&psm.to_le_bytes());
+        req.extend_from_slice(&local.to_le_bytes());
+        let id = self.alloc_sig_id();
+        self.signal(signal::CONNECTION_REQUEST, id, &req);
     }
 
     /// Starts the page. Only this device is paged, and only this one will be accepted.
@@ -475,7 +529,7 @@ impl Link {
                     peer,
                     capability: hci::IO_CAPABILITY_NO_INPUT_NO_OUTPUT,
                     oob_data: hci::OOB_DATA_NONE,
-                    authentication: hci::AUTHENTICATION_DEDICATED_BONDING,
+                    authentication: hci::AUTHENTICATION_GENERAL_BONDING,
                 });
             }
             hci::Event::UserConfirmationRequest { peer, passkey } => {
@@ -512,8 +566,12 @@ impl Link {
                     return;
                 }
                 if status != 0 {
-                    // A failed pairing stores nothing, not even a key the controller announced.
+                    // A failed pairing stores nothing, not even a key the controller announced,
+                    // and tears down the ACL link so subsequent reconnects don't hit 0x0B.
                     self.pending_key = None;
+                    if let Some(handle) = self.acl_handle {
+                        self.send_command(Command::Disconnect { handle, reason: 0x13 });
+                    }
                     self.fail(Failure::Pairing(status), true);
                     return;
                 }
@@ -618,6 +676,23 @@ impl Link {
         }
     }
 
+    /// Asks the controller for the eSCO link using `Enhanced_Setup_Synchronous_Connection`
+    /// (E §7.1.45, opcode `0x043D`) with explicit HCI data paths (`Input/Output_Data_Path = 0x00`)
+    /// so controllers such as WCN3990 deliver SCO audio packets over HCI UART instead of PCM.
+    pub fn setup_synchronous_enhanced_hci(&mut self, params: crate::sco::Params) -> bool {
+        if self.state != State::Up || !self.audio {
+            return false;
+        }
+        let Some(handle) = self.acl_handle else { return false };
+        match params.enhanced_setup_hci_packet(handle) {
+            Ok(packet) => {
+                self.out.push(Action::Packet(packet));
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Releases a synchronous connection, or any other, at this side's request (§7.1.6).
     pub fn disconnect(&mut self, handle: u16, reason: u8) {
         self.send_command(Command::Disconnect { handle, reason });
@@ -705,16 +780,34 @@ impl Link {
         if cid == CID_SIGNALING {
             return self.signalling(payload);
         }
-        let Some(channel) = self.channels.iter().find(|c| c.local == cid && c.open) else {
+        let Some(index) = self.channels.iter().position(|c| c.local == cid && c.open) else {
             // A frame for a channel that is not open: refuse it by a command reject, which is
             // what L2CAP says a receiver does with an unknown channel.
             self.command_reject(0x0000, cid);
             return Ok(());
         };
-        match channel.psm {
+        let remote = self.channels[index].remote;
+        let psm = self.channels[index].psm;
+        let is_client = self.channels[index].client;
+        match psm {
             PSM_SDP => {
-                if let Some(response) = self.sdp.handle(payload) {
-                    self.l2cap_send(cid, &response);
+                if is_client {
+                    if let Some(ch) = sdp::parse_rfcomm_channel_from_sdp_rsp(payload) {
+                        self.remote_hfp_channel = ch;
+                    }
+                    // Close our client SDP channel and open RFCOMM to the headset's HFP channel.
+                    let local = self.channels[index].local;
+                    let mut disc = Vec::with_capacity(4);
+                    disc.extend_from_slice(&remote.to_le_bytes());
+                    disc.extend_from_slice(&local.to_le_bytes());
+                    let id = self.alloc_sig_id();
+                    self.signal(signal::DISCONNECTION_REQUEST, id, &disc);
+                    self.channels.remove(index);
+                    if !self.channels.iter().any(|c| c.psm == PSM_RFCOMM) {
+                        self.open_client_channel(PSM_RFCOMM);
+                    }
+                } else if let Some(response) = self.sdp.handle(payload) {
+                    self.l2cap_send(remote, &response);
                 }
             }
             PSM_RFCOMM => {
@@ -755,8 +848,9 @@ impl Link {
                 if !supported || !room {
                     let result = if supported { signal::NO_RESOURCES } else { signal::BAD_PSM };
                     let mut response = Vec::with_capacity(8);
-                    response.extend_from_slice(&scid.to_le_bytes());
+                    // Core Spec Vol 3 Part A §4.3: Destination CID (0), Source CID (peer's scid).
                     response.extend_from_slice(&0u16.to_le_bytes());
+                    response.extend_from_slice(&scid.to_le_bytes());
                     response.extend_from_slice(&result.to_le_bytes());
                     response.extend_from_slice(&signal::SUCCESS.to_le_bytes());
                     self.signal(signal::CONNECTION_RESPONSE, identifier, &response);
@@ -768,16 +862,17 @@ impl Link {
                     psm,
                     local,
                     remote: scid,
+                    client: false,
                     peer_mtu: DEFAULT_L2CAP_MTU,
                     our_configuration_sent: false,
                     our_configuration_ok: false,
                     peer_configuration: false,
                     open: false,
                 };
-                // The answer, then this side's configuration.
+                // Core Spec Vol 3 Part A §4.3: Destination CID (our local), Source CID (peer's scid).
                 let mut response = Vec::with_capacity(8);
-                response.extend_from_slice(&scid.to_le_bytes());
                 response.extend_from_slice(&local.to_le_bytes());
+                response.extend_from_slice(&scid.to_le_bytes());
                 response.extend_from_slice(&signal::SUCCESS.to_le_bytes());
                 response.extend_from_slice(&signal::SUCCESS.to_le_bytes());
                 self.signal(signal::CONNECTION_RESPONSE, identifier, &response);
@@ -785,19 +880,6 @@ impl Link {
                 options.push(signal::OPTION_MTU);
                 options.push(2);
                 options.extend_from_slice(&DEFAULT_L2CAP_MTU.to_le_bytes());
-                if psm == PSM_RFCOMM {
-                    // The RFC option names the mode and sizes this channel takes: basic mode,
-                    // no retransmission, up to one frame in flight.
-                    options.push(signal::OPTION_RFC);
-                    options.push(9);
-                    options.push(0x00); // mode: basic
-                    options.push(0); // tx window
-                    options.push(0); // max transmit
-                    options.push(0); // retransmission timeout
-                    options.push(0); // monitor timeout
-                    options.extend_from_slice(&self.config.rfcomm_mtu.to_be_bytes());
-                    options.extend_from_slice(&self.config.rfcomm_mtu.to_be_bytes());
-                }
                 let mut request = Vec::with_capacity(4 + options.len());
                 request.extend_from_slice(&scid.to_le_bytes());
                 request.extend_from_slice(&0u16.to_le_bytes());
@@ -835,8 +917,10 @@ impl Link {
                     at += 2 + len;
                 }
                 self.channels[index].peer_configuration = true;
+                let remote = self.channels[index].remote;
+                // Core Spec Vol 3 Part A §4.5: Source CID is the sender's (peer's) endpoint CID.
                 let mut response = Vec::with_capacity(6);
-                response.extend_from_slice(&dcid.to_le_bytes());
+                response.extend_from_slice(&remote.to_le_bytes());
                 response.extend_from_slice(&0u16.to_le_bytes());
                 response.extend_from_slice(&signal::SUCCESS.to_le_bytes());
                 self.signal(signal::CONFIGURE_RESPONSE, identifier, &response);
@@ -882,17 +966,71 @@ impl Link {
                     return Err(Error::Malformed);
                 }
                 let kind = u16::from_le_bytes([data[0], data[1]]);
-                let mut response = Vec::with_capacity(6);
+                let mut response = Vec::with_capacity(12);
                 response.extend_from_slice(&kind.to_le_bytes());
-                if kind == signal::INFO_CONNECTIONLESS_MTU {
-                    response.extend_from_slice(&signal::SUCCESS.to_le_bytes());
-                    response.extend_from_slice(&DEFAULT_L2CAP_MTU.to_le_bytes());
-                } else {
-                    response.extend_from_slice(&signal::NOT_SUPPORTED.to_le_bytes());
+                match kind {
+                    signal::INFO_CONNECTIONLESS_MTU => {
+                        response.extend_from_slice(&signal::SUCCESS.to_le_bytes());
+                        response.extend_from_slice(&DEFAULT_L2CAP_MTU.to_le_bytes());
+                    }
+                    0x0002 => {
+                        // Extended Features Supported (Vol 3 Part A §4.12): Fixed Channels (bit 7).
+                        response.extend_from_slice(&signal::SUCCESS.to_le_bytes());
+                        response.extend_from_slice(&0x0000_0080u32.to_le_bytes());
+                    }
+                    0x0003 => {
+                        // Fixed Channels Supported (Vol 3 Part A §4.12): L2CAP Signaling (0x0001).
+                        response.extend_from_slice(&signal::SUCCESS.to_le_bytes());
+                        response.extend_from_slice(&[0x02, 0, 0, 0, 0, 0, 0, 0]);
+                    }
+                    _ => {
+                        response.extend_from_slice(&signal::NOT_SUPPORTED.to_le_bytes());
+                    }
                 }
                 self.signal(signal::INFORMATION_RESPONSE, identifier, &response);
             }
-            signal::COMMAND_REJECT | signal::CONNECTION_RESPONSE | signal::DISCONNECTION_RESPONSE
+            signal::CONNECTION_RESPONSE => {
+                if data.len() != 8 {
+                    return Err(Error::Malformed);
+                }
+                let dcid = u16::from_le_bytes([data[0], data[1]]);
+                let scid = u16::from_le_bytes([data[2], data[3]]);
+                let result = u16::from_le_bytes([data[4], data[5]]);
+                let Some(index) = self.channels.iter().position(|c| c.client && c.local == scid) else {
+                    return Ok(());
+                };
+                if result == 0x0001 {
+                    // Connection Pending (Core Spec Vol 3 Part A §4.3): wait for final response.
+                    if dcid != 0 {
+                        self.channels[index].remote = dcid;
+                    }
+                    return Ok(());
+                }
+                if result != signal::SUCCESS {
+                    let psm = self.channels[index].psm;
+                    self.channels.remove(index);
+                    if psm == PSM_SDP && !self.channels.iter().any(|c| c.psm == PSM_RFCOMM) {
+                        // SDP refused: still attempt RFCOMM directly on default HFP channel 1.
+                        self.open_client_channel(PSM_RFCOMM);
+                    }
+                    return Ok(());
+                }
+                self.channels[index].remote = dcid;
+                if !self.channels[index].our_configuration_sent {
+                    self.channels[index].our_configuration_sent = true;
+                    let mut options = Vec::new();
+                    options.push(signal::OPTION_MTU);
+                    options.push(2);
+                    options.extend_from_slice(&DEFAULT_L2CAP_MTU.to_le_bytes());
+                    let mut req = Vec::with_capacity(4 + options.len());
+                    req.extend_from_slice(&dcid.to_le_bytes());
+                    req.extend_from_slice(&0u16.to_le_bytes());
+                    req.extend_from_slice(&options);
+                    let id = self.alloc_sig_id();
+                    self.signal(signal::CONFIGURE_REQUEST, id, &req);
+                }
+            }
+            signal::COMMAND_REJECT | signal::DISCONNECTION_RESPONSE
             | signal::ECHO_RESPONSE | signal::INFORMATION_RESPONSE => {}
             _ => {
                 // §4.1: an unknown command is answered with "command not understood" (0x0000) and
@@ -915,9 +1053,26 @@ impl Link {
         }
         channel.open = true;
         let psm = channel.psm;
+        let is_client = channel.client;
+        let remote = channel.remote;
+        if is_client && psm == PSM_SDP {
+            let sdp_req = sdp::encode_service_search_attr_req(0x0001, sdp::uuid::HANDS_FREE);
+            self.l2cap_send(remote, &sdp_req);
+            return;
+        }
         if psm == PSM_RFCOMM && self.rfcomm.is_none() {
-            match Mux::new(self.config.rfcomm_channel, self.config.rfcomm_mtu) {
-                Ok(mux) => self.rfcomm = Some(mux),
+            let mux_res = if is_client {
+                Mux::new_client(self.remote_hfp_channel, self.config.rfcomm_mtu)
+            } else {
+                Mux::new(self.config.rfcomm_channel, self.config.rfcomm_mtu)
+            };
+            match mux_res {
+                Ok(mux) => {
+                    self.rfcomm = Some(mux);
+                    if is_client {
+                        self.drain_rfcomm();
+                    }
+                }
                 Err(_) => {
                     let local = self.channels[index].local;
                     self.channels.remove(index);
@@ -946,7 +1101,8 @@ impl Link {
         frame.extend_from_slice(payload);
         let step = (self.config.acl_payload as usize).max(1);
         for (i, chunk) in frame.chunks(step).enumerate() {
-            let boundary = if i == 0 { Boundary::FirstNonFlushable } else { Boundary::Continuing };
+            // Core Spec Vol 4 Part E §5.4.2: BR/EDR ACL uses FirstFlushable (PB=0b10).
+            let boundary = if i == 0 { Boundary::FirstFlushable } else { Boundary::Continuing };
             let packet = hci::encode_acl(handle, boundary, chunk);
             let mut framed = Vec::with_capacity(1 + packet.len());
             framed.push(hci::PacketType::Acl as u8);
@@ -987,7 +1143,7 @@ impl Link {
             match action {
                 rfcomm::Action::Send(frame) => {
                     if let Some(channel) = self.channels.iter().find(|c| c.psm == PSM_RFCOMM && c.open) {
-                        let cid = channel.local;
+                        let cid = channel.remote;
                         self.l2cap_send(cid, &frame);
                     }
                 }

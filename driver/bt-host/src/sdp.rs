@@ -59,8 +59,12 @@ pub mod uuid {
     pub const RFCOMM: u16 = 0x0003;
     /// PublicBrowseGroup, the root every client searches from.
     pub const PUBLIC_BROWSE_GROUP: u16 = 0x1002;
-    /// HandsfreeAudioGateway service class and profile.
+    /// Handsfree profile & Hands-Free Unit service class.
+    pub const HANDS_FREE: u16 = 0x111E;
+    /// HandsfreeAudioGateway service class.
     pub const HANDS_FREE_AUDIO_GATEWAY: u16 = 0x111F;
+    /// GenericAudio service class (HFP 1.8 §5.2 Table 5.2).
+    pub const GENERIC_AUDIO: u16 = 0x1203;
     /// The profile's version: 1.8.
     pub const HFP_1_8: u16 = 0x0108;
 }
@@ -128,13 +132,13 @@ fn vec_of(header: u8, body: &[u8]) -> Vec<u8> {
 /// `rfcomm_channel` is the server channel of the RFCOMM channel it will accept: the headset reads
 /// it here and connects to it.
 pub fn hands_free_audio_gateway(rfcomm_channel: u8, features: u16) -> Vec<Attribute> {
-    let l2cap = sequence(&[uuid16(uuid::L2CAP), uint(0x0003)]);
+    let l2cap = sequence(&[uuid16(uuid::L2CAP)]);
     let rfcomm = sequence(&[uuid16(uuid::RFCOMM), vec_of(0x08, &[rfcomm_channel])]);
     let mut attributes = vec![
         Attribute { id: attr::SERVICE_RECORD_HANDLE, value: uint(RECORD_HANDLE) },
         Attribute {
             id: attr::SERVICE_CLASS_ID_LIST,
-            value: sequence(&[uuid16(uuid::HANDS_FREE_AUDIO_GATEWAY)]),
+            value: sequence(&[uuid16(uuid::HANDS_FREE_AUDIO_GATEWAY), uuid16(uuid::GENERIC_AUDIO)]),
         },
         Attribute {
             id: attr::PROTOCOL_DESCRIPTOR_LIST,
@@ -146,13 +150,49 @@ pub fn hands_free_audio_gateway(rfcomm_channel: u8, features: u16) -> Vec<Attrib
         },
         Attribute {
             id: attr::BLUETOOTH_PROFILE_DESCRIPTOR_LIST,
-            value: sequence(&[sequence(&[uuid16(uuid::HANDS_FREE_AUDIO_GATEWAY), uint(uuid::HFP_1_8 as u32)])]),
+            value: sequence(&[sequence(&[uuid16(uuid::HANDS_FREE), uint(uuid::HFP_1_8 as u32)])]),
         },
         Attribute { id: attr::SERVICE_NAME, value: text("Hands-Free Audio Gateway") },
         Attribute { id: attr::SUPPORTED_FEATURES, value: uint(features as u32) },
     ];
     attributes.sort_by_key(|a| a.id);
     attributes
+}
+
+/// Build an SDP `ServiceSearchAttributeRequest` (PDU 0x06) querying `ProtocolDescriptorList`
+/// (`0x0004`) for UUID16 `service_uuid` (e.g. `0x111E` Hands-Free Unit).
+pub fn encode_service_search_attr_req(tid: u16, service_uuid: u16) -> Vec<u8> {
+    let pattern = sequence(&[uuid16(service_uuid)]);
+    // SDP 1.4 §4.7.1: AttributeIDList contains uint16 (0x09) IDs or uint32 (0x0A) ranges.
+    let attrs = sequence(&[vec_of(0x09, &attr::PROTOCOL_DESCRIPTOR_LIST.to_be_bytes())]);
+    let mut body = Vec::with_capacity(pattern.len() + 2 + attrs.len() + 1);
+    body.extend_from_slice(&pattern);
+    body.extend_from_slice(&0x0200u16.to_be_bytes()); // MaximumAttributeByteCount
+    body.extend_from_slice(&attrs);
+    body.push(0x00); // ContinuationState = 0
+    let mut pdu = Vec::with_capacity(5 + body.len());
+    pdu.push(pdu::SERVICE_SEARCH_ATTRIBUTE_REQ);
+    pdu.extend_from_slice(&tid.to_be_bytes());
+    pdu.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    pdu.extend_from_slice(&body);
+    pdu
+}
+
+/// Extract the RFCOMM server channel (`1..=30`) from an SDP `ServiceSearchAttributeResponse`
+/// (`0x07`) containing `ProtocolDescriptorList` (`UUID16(0x0003)` followed by `uint8(channel)`).
+pub fn parse_rfcomm_channel_from_sdp_rsp(pdu: &[u8]) -> Option<u8> {
+    if pdu.len() < 7 || pdu[0] != pdu::SERVICE_SEARCH_ATTRIBUTE_RSP {
+        return None;
+    }
+    // Pattern in ProtocolDescriptorList: 0x19 0x00 0x03 (UUID16 RFCOMM) followed by 0x08 <ch>.
+    let body = &pdu[5..];
+    for w in body.windows(5) {
+        if w[0] == 0x19 && w[1] == 0x00 && w[2] == 0x03 && w[3] == 0x08 && (1..=30).contains(&w[4])
+        {
+            return Some(w[4]);
+        }
+    }
+    None
 }
 
 /// The one record this server has.
@@ -269,14 +309,14 @@ impl Server {
             .collect()
     }
 
-    /// An attribute list: the byte count, then each attribute as an identifier and a value.
+    /// An attribute list DES (SDP 1.4 §4.6.2): Data Element Sequence of `uint16(id), value` pairs.
     fn attribute_list(attributes: &[&Attribute]) -> Vec<u8> {
-        let mut body = Vec::new();
+        let mut items = Vec::with_capacity(attributes.len() * 2);
         for attribute in attributes {
-            body.extend_from_slice(&attribute.id.to_be_bytes());
-            body.extend_from_slice(&attribute.value);
+            items.push(vec_of(0x09, &attribute.id.to_be_bytes()));
+            items.push(attribute.value.clone());
         }
-        body
+        sequence(&items)
     }
 
     fn attribute_response(&self, transaction: u16, handle: u32, ids: &[(u16, u16)], max: u16) -> Vec<u8> {
@@ -295,12 +335,13 @@ impl Server {
     }
 
     fn search_attribute_response(&self, transaction: u16, pattern: &[u16], ids: &[(u16, u16)], max: u16) -> Vec<u8> {
-        let mut lists = Vec::new();
-        if self.matches(pattern) {
-            // Each record's attributes are wrapped in a sequence, so this is a sequence of one.
-            let inner = Self::attribute_list(&self.selected(ids));
-            lists.extend_from_slice(&sequence(&[inner]));
-        }
+        // SDP 1.4 §4.7.2: AttributeLists is a DES of AttributeList DESs (empty DES `35 00` if no match).
+        let lists = if self.matches(pattern) {
+            let record = Self::attribute_list(&self.selected(ids));
+            sequence(&[record])
+        } else {
+            sequence(&[])
+        };
         if lists.len() > max as usize {
             return error_response(transaction, error::INSUFFICIENT_RESOURCES);
         }
@@ -473,12 +514,12 @@ mod tests {
         body.push(0);
         let response = server.handle(&request(pdu::SERVICE_ATTRIBUTE_REQ, 7, &body)).expect("a response");
         assert_eq!(response[0], pdu::SERVICE_ATTRIBUTE_RSP);
-        // The one attribute is 0x0004, and its value names L2CAP PSM 3 then RFCOMM channel 1.
+        // The one attribute is uint16(0x0004) inside an AttributeList DES, naming L2CAP + RFCOMM ch 1.
         let list = &response[7..];
-        assert_eq!(&list[..2], &0x0004u16.to_be_bytes());
-        // L2CAP (PSM 3), then RFCOMM (channel 1), each as its own sequence. Integers take the
-        // fewest bytes that hold them, so both values are one byte.
-        let l2cap = [0x19, 0x01, 0x00, 0x08, 0x03];
+        assert_eq!(list[0], 0x35, "AttributeList DES");
+        assert_eq!(&list[2..5], &[0x09, 0x00, 0x04]);
+        // L2CAP, then RFCOMM (channel 1), each as its own sequence per HFP 1.8 Table 5.2.
+        let l2cap = [0x35, 0x03, 0x19, 0x01, 0x00];
         let rfcomm = [0x19, 0x00, 0x03, 0x08, 0x01];
         assert!(list.windows(l2cap.len()).any(|w| w == l2cap), "{list:02x?}");
         assert!(list.windows(rfcomm.len()).any(|w| w == rfcomm), "{list:02x?}");
@@ -495,15 +536,15 @@ mod tests {
         let response = server.handle(&request(pdu::SERVICE_ATTRIBUTE_REQ, 7, &body)).expect("a response");
         let count = u16::from_be_bytes([response[5], response[6]]) as usize;
         let list = &response[7..7 + count];
-        // Attribute 0x0000 with the handle's value.
-        assert_eq!(&list[..2], &0x0000u16.to_be_bytes());
-        assert_eq!(&list[2..7], &[0x0A, 0x00, 0x01, 0x00, 0x00]);
-        // Attribute 0x0311 with the gateway's features.
-        // Attribute identifiers are big-endian: 0x0311 is 03 11, then its 2-byte value.
-        let features = [0x03, 0x11, 0x09, 0x03, 0x04];
+        // AttributeList DES starts with 0x35 <len>, then uint16(0x0000) + handle value.
+        assert_eq!(list[0], 0x35);
+        assert_eq!(&list[2..5], &[0x09, 0x00, 0x00]);
+        assert_eq!(&list[5..10], &[0x0A, 0x00, 0x01, 0x00, 0x00]);
+        // Attribute uint16(0x0311) with the gateway's features.
+        let features = [0x09, 0x03, 0x11, 0x09, 0x03, 0x04];
         assert!(list.windows(features.len()).any(|w| w == features), "{list:02x?}");
-        // And the profile descriptor names the Audio Gateway at version 1.8.
-        let version = [0x19, 0x11, 0x1F, 0x09, 0x01, 0x08];
+        // And the profile descriptor names the Hands-Free Profile (0x111E) at version 1.8.
+        let version = [0x19, 0x11, 0x1E, 0x09, 0x01, 0x08];
         assert!(list.windows(version.len()).any(|w| w == version), "{list:02x?}");
         assert_eq!(response[7 + count], 0);
     }

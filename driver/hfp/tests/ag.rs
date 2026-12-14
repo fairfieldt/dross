@@ -425,6 +425,19 @@ fn a_link_nobody_asked_for_is_released() {
 }
 
 #[test]
+fn airpods_vendor_bac_codecs_and_post_slc_setup_commands_succeed() {
+    let mut p = Peer::new_with(Config { wideband: false, ..Config::new() });
+    p.bind(HF_WIDEBAND, Some("1,2,128,256"));
+    assert_eq!(p.ag.state(), State::Ready);
+    for cmd in ["AT+VGS=10", "AT+VGM=8", "AT+BIA=0,1,1,0,0,0", "AT+NREC=0"] {
+        let out = p.send(cmd);
+        assert!(is_reply(&out, "\r\nOK\r\n"), "{cmd}: {out:?}");
+        assert_eq!(p.ag.state(), State::Ready, "{cmd}");
+    }
+    assert_eq!(p.ag.request_audio(p.now), Asked::Accepted(Codec::Cvsd));
+}
+
+#[test]
 fn the_configuration_bounds_are_checked() {
     for bad in [
         Config { slc_timeout_ms: 0, ..Config::new() },

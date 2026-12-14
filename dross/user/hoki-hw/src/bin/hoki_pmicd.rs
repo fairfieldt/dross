@@ -129,12 +129,30 @@ fn handle_request(
         PmicRequest::PlayHaptic { pattern, strength_pct } => {
             let mut status = 0u8;
             if let Some(a) = arb.as_mut() {
-                if pm660::haptics_play(a, pattern, strength_pct, |ms| {
+                if *haptics_count == 0 {
+                    let st1 = a.read_u8(pm660::SID_PM660_1, pm660::HAP_STATUS_1).ok();
+                    let cfg1 = a.read_u8(pm660::SID_PM660_1, pm660::HAP_CFG1).ok();
+                    let vmax = a.read_u8(pm660::SID_PM660_1, pm660::HAP_VMAX_CFG).ok();
+                    println!(
+                        "hoki-pmicd: first haptic {pattern:?} str={strength_pct}% pre(st1={st1:?} cfg1={cfg1:?} vmax={vmax:?})"
+                    );
+                }
+                match pm660::haptics_play_with_status(a, pattern, strength_pct, |ms| {
                     thread::sleep(Duration::from_millis(ms as u64));
-                })
-                .is_err()
-                {
-                    status = 1;
+                }) {
+                    Ok((st1, en, play)) => {
+                        if *haptics_count == 0 {
+                            println!(
+                                "hoki-pmicd: first haptic mid(st1={st1:#04x} en={en:#04x} play={play:#04x})"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if *haptics_count < 3 {
+                            println!("hoki-pmicd: haptics_play error: {e:?}");
+                        }
+                        status = 1;
+                    }
                 }
             }
             *haptics_count = haptics_count.saturating_add(1);
@@ -227,8 +245,12 @@ fn main(handle: Handle) -> i32 {
         let _ = a.read(0, 0x0808, &mut pon_r);
         let _ = a.read(0, 0x08c0, &mut gen2_a);
         let _ = a.read(0, 0x08c6, &mut gen2_b);
+        let mut hap_r = [0u8; 10];
+        for (i, reg) in [0xc00au16, 0xc046, 0xc048, 0xc04c, 0xc04d, 0xc04e, 0xc051, 0xc052, 0xc054, 0xc070].into_iter().enumerate() {
+            hap_r[i] = a.read_u8(pm660::SID_PM660_1, reg).unwrap_or(0xff);
+        }
         println!(
-            "hoki-pmicd: run {} SPMI v2 rev {:#x} ({} APIDs) | RTC={} SOC={}% {}mV {}mA {}.{}C | bg_rst={bg_rst_st:02x?} | pon={pon_r:02x?} g2a={gen2_a:02x?} g2b={gen2_b:02x?}",
+            "hoki-pmicd: run {} SPMI v2 rev {:#x} ({} APIDs) | RTC={} SOC={}% {}mV {}mA {}.{}C | bg_rst={bg_rst_st:02x?} | hap={hap_r:02x?} | pon={pon_r:02x?} g2a={gen2_a:02x?} g2b={gen2_b:02x?}",
             service.start(),
             a.version(),
             a.mapped_count(),

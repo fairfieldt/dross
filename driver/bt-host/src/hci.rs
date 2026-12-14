@@ -292,6 +292,9 @@ pub const OOB_DATA_NONE: u8 = 0x00;
 /// Authentication requirements (§7.1.29): dedicated bonding, man-in-the-middle protection not
 /// required. What a headset's Just Works pairing uses.
 pub const AUTHENTICATION_DEDICATED_BONDING: u8 = 0x02;
+/// General bonding without MITM protection (Vol 4 Part E §7.1.29): keeps the ACL link open for
+/// profile connections (SDP/RFCOMM/HFP) after SSP completes.
+pub const AUTHENTICATION_GENERAL_BONDING: u8 = 0x04;
 
 /// The ACL packet type, the only one a classic link needs.
 pub const PACKET_TYPE_ACL: u16 = 0x0C1E;

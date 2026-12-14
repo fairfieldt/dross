@@ -772,6 +772,41 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             ));
         }
     }
+    // Read-only grant for the persistent ramoops console ring (`0xbffc_0000`, 256 KiB inside
+    // `ramoops_region@bff80000`) so `hoki-usbd` can stream live console logs over USB without rebooting.
+    if has_nomap_reservation(fdt, 0xbff8_0000, 0x0008_0000)
+        && let Ok(memory) = unsafe { Memory::firmware_noncached_with(RAMOOPS_PHYS, RAMOOPS_SIZE, true) }
+    {
+        description.push_str(&format!(
+            "@resource/hoki-ramoops\nhoki-ramoops-base {RAMOOPS_PHYS}\nhoki-ramoops-size {RAMOOPS_SIZE}\n"
+        ));
+        grants.push(Entry::with_rights(
+            Object::Memory(Arc::new(memory)),
+            rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
+        ));
+    }
+
+    // Forward factory Bluetooth MAC (`androidboot.btmacaddr=XX:XX:XX:XX:XX:XX`) from bootloader FDT
+    // so WCN3990 uses the watch's real unique BD_ADDR instead of the static NVM sample address.
+    if let Some(raw) = fdt
+        .find_node("/chosen")
+        .and_then(|c| c.property("bootargs"))
+        .map(|p| p.value)
+        && let Ok(args) = core::str::from_utf8(raw)
+    {
+        let args = args.trim_end_matches('\0');
+        for tok in args.split_whitespace() {
+            let mac = tok
+                .strip_prefix("androidboot.btmacaddr=")
+                .or_else(|| tok.strip_prefix("androidboot.vendor.btmacaddr="));
+            if let Some(mac) = mac
+                && mac.len() == 17
+            {
+                description.push_str(&format!("hoki-bt-mac {mac}\n"));
+                break;
+            }
+        }
+    }
 
     // Scoped ADSP PAS capability (pas_id=1 on fixed FDT-verified regions only).
     description.push_str("@resource/hoki-adsp-pas\n");

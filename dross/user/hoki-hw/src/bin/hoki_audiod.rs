@@ -2112,6 +2112,25 @@ fn spawn_bt_worker<R: SdhciRegs>(
     };
     let gpio47 = map_physical(boot, "hoki-gpio47");
     let gpio57 = map_physical(boot, "hoki-gpio57");
+    let bt_peer_opt: Option<[u8; 6]> = boot.value("bt-peer").and_then(|s| {
+        let mut out = [0u8; 6];
+        let mut idx = 0usize;
+        for part in s.split(':') {
+            if idx >= 6 { return None; }
+            out[5 - idx] = u8::from_str_radix(part, 16).ok()?;
+            idx += 1;
+        }
+        if idx == 6 { Some(out) } else { None }
+    });
+    let bt_key_opt: Option<[u8; 16]> = boot.value("bt-key").and_then(|s| {
+        if s.len() != 32 { return None; }
+        let mut out = [0u8; 16];
+        for i in 0..16 {
+            out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some(out)
+    });
+
     // Configure BLSP2 UART2 TLMM pins (GPIO 20..23: func=2 blsp_uart6, 2mA, no-pull).
     for pin in ["hoki-gpio20", "hoki-gpio21", "hoki-gpio22", "hoki-gpio23"] {
         if let Some(va) = map_physical(boot, pin) {
@@ -2175,6 +2194,53 @@ fn spawn_bt_worker<R: SdhciRegs>(
         patch_hdr.map_or(0, |h| h.patch_version),
         nvm.len()
     );
+    let mut bt_mac_opt: Option<[u8; 6]> = boot
+        .value("bt-mac-override")
+        .or_else(|| boot.value("bt-mac"))
+        .and_then(|s| {
+            let mut out = [0u8; 6];
+            let mut idx = 0usize;
+            for part in s.split(':') {
+                if idx >= 6 { return None; }
+                out[5 - idx] = u8::from_str_radix(part, 16).ok()?;
+                idx += 1;
+            }
+            if idx == 6 { Some(out) } else { None }
+        });
+    // Read factory Bluetooth MAC from `persist:/bluetooth/.bt_nv.bin` (Qualcomm NV format:
+    // `[tag=0x01, mode=0x00|0x01, len=0x06, b0, b1, b2, b3, b4, b5]`) when no bootarg override is set.
+    if bt_mac_opt.is_none()
+        && let Ok((p_start, _)) = sdhci_emmc::find_gpt_partition(emmc, "persist")
+        && let Ok(pfs) = Ext4Ro::mount(emmc, p_start)
+        && let Ok(nv) = pfs.read_path(emmc, "bluetooth/.bt_nv.bin", 64)
+        && nv.len() >= 9
+        && nv[0] == 0x01
+        && nv[2] == 0x06
+    {
+        let mut mac = [0u8; 6];
+        mac.copy_from_slice(&nv[3..9]);
+        println!(
+            "hoki-bt: factory BD_ADDR {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} from persist:/bluetooth/.bt_nv.bin",
+            mac[5], mac[4], mac[3], mac[2], mac[1], mac[0]
+        );
+        bt_mac_opt = Some(mac);
+    }
+    // Patch factory BD_ADDR (Tag #2) in APNV11.BIN so WCN3990 uses the watch's real Bluetooth MAC.
+    if let Some(mac) = bt_mac_opt {
+        let mut off = if nvm.len() >= 8 && nvm[0] == 4 { 8usize } else { 4usize };
+        while off + 12 <= nvm.len() {
+            let tag = u16::from_le_bytes([nvm[off], nvm[off + 1]]);
+            let tlen = u16::from_le_bytes([nvm[off + 2], nvm[off + 3]]) as usize;
+            if off + 12 + tlen > nvm.len() {
+                break;
+            }
+            if tag == 2 && tlen == 6 {
+                nvm[off + 12..off + 18].copy_from_slice(&mac);
+                break;
+            }
+            off += 12 + tlen;
+        }
+    }
     tel.bt_hci_ok = true;
 
     let bt_ch = boot.handle("bt");
@@ -2289,6 +2355,13 @@ fn spawn_bt_worker<R: SdhciRegs>(
         let mut bt = BtWatch::new(ScoFormat::LinearPcm8k);
         bt.set_soc_version(rom_ver, patch_ver);
         bt.seed_rng(sys::clock().max(1));
+        if let (Some(peer), Some(key)) = (bt_peer_opt, bt_key_opt) {
+            bt.add_classic_bond(peer, key);
+        }
+        let mut auto_connect_done = false;
+        let mut bonded = bt_key_opt.is_some();
+        let mut next_auto_retry_ms: u64 = 0;
+        let mut auto_esco_at_ms: u64 = 0;
         let now_ms = sys::clock() / 1_000_000;
         if let Err(e) = bt.start(now_ms) {
             println!("hoki-bt: BtWatch::start failed: {e:?}");
@@ -2296,6 +2369,23 @@ fn spawn_bt_worker<R: SdhciRegs>(
 
         while !STOP_WORKERS.load(Ordering::SeqCst) {
             let now_ms = sys::clock() / 1_000_000;
+            if let Some(peer) = bt_peer_opt
+                && next_auto_retry_ms != 0
+                && now_ms >= next_auto_retry_ms
+            {
+                next_auto_retry_ms = 0;
+                let pair = !bonded;
+                println!(
+                    "hoki-bt: retrying headset {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} pair={pair}",
+                    peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]
+                );
+                let _ = bt.connect_headset(peer, pair, now_ms);
+            }
+            if auto_esco_at_ms != 0 && now_ms >= auto_esco_at_ms {
+                auto_esco_at_ms = 0;
+                let ok = bt.set_headset_audio(true, now_ms);
+                println!("hoki-bt: auto-requested eSCO audio -> {ok}");
+            }
             if let Err(e) = bt.drive_link(&mut link, now_ms) {
                 println!("hoki-bt: drive_link error: {e:?}");
                 thread::sleep(Duration::from_millis(5));
@@ -2320,12 +2410,27 @@ fn spawn_bt_worker<R: SdhciRegs>(
                                 d.rssi, d.name_str()
                             );
                         }
+                        if let Some(peer) = bt_peer_opt
+                            && !auto_connect_done
+                        {
+                            auto_connect_done = true;
+                            let pair = !bonded;
+                            println!(
+                                "hoki-bt: auto-connecting headset {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} pair={pair}",
+                                peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]
+                            );
+                            let _ = bt.connect_headset(peer, pair, now_ms);
+                        }
                     }
                     BtWatchEvent::HeadsetConnected { addr } => {
                         println!(
                             "hoki-bt: HEADSET CONNECTED {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                             addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]
                         );
+                        if bt_peer_opt.is_some() {
+                            // Let headset finish post-SLC AT setup (VGS/VGM/BIA/NREC) before +BCS.
+                            auto_esco_at_ms = now_ms.saturating_add(2_000);
+                        }
                     }
                     BtWatchEvent::HeadsetAudioUp { codec, rate } => {
                         println!("hoki-bt: headset SCO audio UP ({codec:?} @ {rate} Hz)");
@@ -2347,7 +2452,14 @@ fn spawn_bt_worker<R: SdhciRegs>(
                         }
                     }
                     BtWatchEvent::HeadsetDisconnected => {
-                        println!("hoki-bt: headset disconnected");
+                        println!(
+                            "hoki-bt: headset disconnected (stage={} fail={:?})",
+                            bt.headset_stage(),
+                            bt.last_headset_failure()
+                        );
+                        if bt_peer_opt.is_some() {
+                            next_auto_retry_ms = now_ms.saturating_add(5_000);
+                        }
                     }
                     BtWatchEvent::KeyboardConnected { addr, transport } => {
                         println!(
@@ -2367,8 +2479,17 @@ fn spawn_bt_worker<R: SdhciRegs>(
                     BtWatchEvent::HidKeyboardReport(rep) => {
                         println!("hoki-bt: HID keyboard report {rep:02x?}");
                     }
+                    BtWatchEvent::Trace(msg) => {
+                        println!("hoki-bt: {msg}");
+                    }
+                    BtWatchEvent::ClassicBonded { addr, key_type, .. } => {
+                        bonded = true;
+                        println!(
+                            "hoki-bt: CLASSIC BONDED {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} type={key_type}",
+                            addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]
+                        );
+                    }
                     BtWatchEvent::HidMouseReport { .. }
-                    | BtWatchEvent::ClassicBonded { .. }
                     | BtWatchEvent::BleBonded { .. } => {}
                 }
             }
@@ -2415,6 +2536,21 @@ fn spawn_bt_worker<R: SdhciRegs>(
                                 let _ = sys::channel_write(ch, &info.encode(), &[]);
                             }
                             other => {
+                                match other {
+                                    BtRequest::ConnectHeadset { addr, pair } => {
+                                        println!(
+                                            "hoki-bt: UI request ConnectHeadset {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} pair={pair}",
+                                            addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]
+                                        );
+                                    }
+                                    BtRequest::ConnectKeyboard { addr, transport, pair, .. } => {
+                                        println!(
+                                            "hoki-bt: UI request ConnectKeyboard ({transport:?}) {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} pair={pair}",
+                                            addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]
+                                        );
+                                    }
+                                    _ => {}
+                                }
                                 bt.handle_request(other, now_ms);
                                 let _ = sys::channel_write(ch, &bt.telemetry().encode(), &[]);
                             }
@@ -2869,10 +3005,11 @@ fn boot_mss_and_spawn_gnss<R: SdhciRegs>(
                 loc_logged = true;
                 println!("hoki-gnss: QRTR discovered QMI_LOC service (16)! starting GPS tracking...");
             }
+            let interval_ms = if snap.fix { 3_000 } else { 30_000 };
             let changed = snap.state != last_state
                 || snap.sats_in_view != last_sats
-                || (snap.nmea_count != last_nmea && now_ms.saturating_sub(last_gnss_log_ms) >= 3_000)
-                || (loc_rx != last_loc_rx && now_ms.saturating_sub(last_gnss_log_ms) >= 3_000);
+                || ((snap.nmea_count != last_nmea || loc_rx != last_loc_rx)
+                    && now_ms.saturating_sub(last_gnss_log_ms) >= interval_ms);
             if changed {
                 last_state = snap.state;
                 last_sats = snap.sats_in_view;

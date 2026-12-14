@@ -82,6 +82,8 @@ pub const USB_PID: u16 = 0x0006;
 // Vendor control requests (bmRequestType 0xC0 for IN, 0x40 for OUT).
 pub const VENDOR_REQ_PING: u8 = 0x01;
 pub const VENDOR_REQ_INFO: u8 = 0x02;
+pub const VENDOR_REQ_LOG_INFO: u8 = 0x04;
+pub const VENDOR_REQ_LOG_READ: u8 = 0x05;
 pub const VENDOR_REQ_REBOOT_LK2ND: u8 = 0x52; // 'R'
 pub const VENDOR_REQ_REBOOT_STOCK: u8 = 0x42; // 'B'
 
@@ -164,6 +166,14 @@ pub trait Ci13xxxHw {
     fn dma_write_bytes(&mut self, offset: usize, data: &[u8]);
     fn dma_zero(&mut self, offset: usize, len: usize);
     fn delay_ms(&mut self, ms: u32);
+    /// Optional live console ring metadata `(start, size, capacity)` for USB `--log`.
+    fn log_info(&self) -> Option<(u32, u32, u32)> {
+        None
+    }
+    /// Optional read from live console ring starting at chronological byte `offset` into `out`.
+    fn read_log(&self, _offset: u32, _out: &mut [u8]) -> usize {
+        0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -570,6 +580,23 @@ impl<H: Ci13xxxHw> Ci13xxxUdc<H> {
             // Vendor IN: INFO
             (0xc0, VENDOR_REQ_INFO) => {
                 self.setup_tx(INFO_REPLY, s.w_length);
+            }
+            // Vendor IN: LOG_INFO -> [start(u32 LE), size(u32 LE), cap(u32 LE)]
+            (0xc0, VENDOR_REQ_LOG_INFO) => {
+                let (st, sz, cap) = self.hw.log_info().unwrap_or((0, 0, 0));
+                let mut reply = [0u8; 12];
+                reply[0..4].copy_from_slice(&st.to_le_bytes());
+                reply[4..8].copy_from_slice(&sz.to_le_bytes());
+                reply[8..12].copy_from_slice(&cap.to_le_bytes());
+                self.setup_tx(&reply, s.w_length);
+            }
+            // Vendor IN: LOG_READ (offset = (wIndex << 16) | wValue, max 2048B per transfer)
+            (0xc0, VENDOR_REQ_LOG_READ) => {
+                let off = (u32::from(s.w_index) << 16) | u32::from(s.w_value);
+                let want = usize::from(s.w_length).min(2048);
+                let mut chunk = [0u8; 2048];
+                let got = self.hw.read_log(off, &mut chunk[..want]);
+                self.setup_tx(&chunk[..got], s.w_length);
             }
             // Vendor OUT: REBOOT TO LK2ND FASTBOOT
             (0x40, VENDOR_REQ_REBOOT_LK2ND) => {

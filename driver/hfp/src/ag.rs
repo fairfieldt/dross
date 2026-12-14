@@ -329,11 +329,15 @@ impl Ag {
             },
             (State::WaitingBac | State::WaitingIndicators, "+BAC", Kind::Set) => {
                 let mut ids = [0u32; 8];
-                match at::numbers(cmd.args, 0xFF, &mut ids) {
+                // Apple AirPods Pro 3 advertises vendor codec IDs > 255 (e.g. `AT+BAC=1,2,128,256`);
+                // accept 16-bit IDs and retain the standard 8-bit HFP codecs (CVSD=1, mSBC=2).
+                match at::numbers(cmd.args, 0xFFFF, &mut ids) {
                     Ok(n) => {
                         self.bac_seen = true;
-                        for id in &ids[..n] {
-                            self.hf_codecs.insert(*id as u8);
+                        for &id in &ids[..n] {
+                            if id <= 0xFF {
+                                self.hf_codecs.insert(id as u8);
+                            }
                         }
                         self.send_ok();
                         self.state = State::WaitingIndicators;
@@ -404,6 +408,31 @@ impl Ag {
                 self.send_ok();
                 self.out.push(Out::HeadsetWantsAudio);
             }
+            // Standard HFP 1.8 post-SLC headset setup commands (speaker/mic gain sync, indicator
+            // activation mask, and AG noise-reduction/echo-cancel disable). Answering OK lets
+            // headsets such as Apple AirPods complete post-SLC initialization cleanly before
+            // codec selection (`+BCS`).
+            (
+                State::Ready | State::CodecSetup | State::ScoPending | State::Audio,
+                "+VGS" | "+VGM",
+                Kind::Set,
+            ) => match at::number(cmd.args, 15) {
+                Ok(_) => self.send_ok(),
+                Err(_) => self.send_error(),
+            },
+            (
+                State::Ready | State::CodecSetup | State::ScoPending | State::Audio,
+                "+BIA",
+                Kind::Set,
+            ) => self.send_ok(),
+            (
+                State::Ready | State::CodecSetup | State::ScoPending | State::Audio,
+                "+NREC",
+                Kind::Set,
+            ) => match at::number(cmd.args, 1) {
+                Ok(_) => self.send_ok(),
+                Err(_) => self.send_error(),
+            },
             (State::CodecSetup, "+BCS", Kind::Set) => {
                 let chosen = self.codec;
                 match (at::number(cmd.args, 0xFF), chosen) {

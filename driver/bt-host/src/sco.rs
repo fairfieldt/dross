@@ -22,6 +22,8 @@ pub mod op {
     pub const SETUP_SYNCHRONOUS_CONNECTION: u16 = opcode(0x01, 0x0028);
     /// E §7.1.27: accept a synchronous connection the peer asked for, by address.
     pub const ACCEPT_SYNCHRONOUS_CONNECTION: u16 = opcode(0x01, 0x0029);
+    /// E §7.1.45: enhanced synchronous connection setup with explicit HCI (`0x00`) data paths.
+    pub const ENHANCED_SETUP_SYNCHRONOUS_CONNECTION: u16 = opcode(0x01, 0x003D);
 }
 
 pub mod event_code {
@@ -151,6 +153,54 @@ impl Params {
     /// first, then the command header (Vol 4 Part A §2).
     pub fn setup_packet(&self, handle: u16) -> Result<Vec<u8>, Error> {
         Ok(command_packet(op::SETUP_SYNCHRONOUS_CONNECTION, &self.encode(handle)?))
+    }
+
+    /// Enhanced_Setup_Synchronous_Connection parameters (E §7.1.45, 59 bytes) explicitly routing
+    /// both input and output audio over the HCI transport (`Input_Data_Path = 0x00`,
+    /// `Output_Data_Path = 0x00`) instead of a controller's default PCM/SLIMbus port.
+    pub fn encode_enhanced_hci(&self, handle: u16) -> Result<[u8; 59], Error> {
+        self.validate()?;
+        if handle > 0x0EFF {
+            return Err(Error::InvalidParameter);
+        }
+        let (air_fmt, host_fmt, host_bw, coded_bits, pcm_fmt) = match self.voice {
+            Voice::Cvsd => (0x02u8, 0x04u8, 16_000u32, 16u16, 0x02u8),
+            Voice::Transparent => (0x03u8, 0x03u8, 8_000u32, 8u16, 0x00u8),
+        };
+        let mut b = [0u8; 59];
+        b[0..2].copy_from_slice(&handle.to_le_bytes());
+        b[2..6].copy_from_slice(&8_000u32.to_le_bytes());
+        b[6..10].copy_from_slice(&8_000u32.to_le_bytes());
+        b[10] = air_fmt; // Transmit_Coding_Format (5 bytes)
+        b[15] = air_fmt; // Receive_Coding_Format (5 bytes)
+        b[20..22].copy_from_slice(&60u16.to_le_bytes()); // Transmit_Codec_Frame_Size
+        b[22..24].copy_from_slice(&60u16.to_le_bytes()); // Receive_Codec_Frame_Size
+        b[24..28].copy_from_slice(&host_bw.to_le_bytes()); // Input_Bandwidth
+        b[28..32].copy_from_slice(&host_bw.to_le_bytes()); // Output_Bandwidth
+        b[32] = host_fmt; // Input_Coding_Format (5 bytes)
+        b[37] = host_fmt; // Output_Coding_Format (5 bytes)
+        b[42..44].copy_from_slice(&coded_bits.to_le_bytes()); // Input_Coded_Data_Size
+        b[44..46].copy_from_slice(&coded_bits.to_le_bytes()); // Output_Coded_Data_Size
+        b[46] = pcm_fmt; // Input_PCM_Data_Format (2's complement)
+        b[47] = pcm_fmt; // Output_PCM_Data_Format (2's complement)
+        b[48] = 0; // Input_PCM_Sample_Payload_MSB_Position
+        b[49] = 0; // Output_PCM_Sample_Payload_MSB_Position
+        b[50] = 0x00; // Input_Data_Path = HCI
+        b[51] = 0x00; // Output_Data_Path = HCI
+        b[52] = 0; // Input_Transport_Unit_Size
+        b[53] = 0; // Output_Transport_Unit_Size
+        b[54..56].copy_from_slice(&self.max_latency.to_le_bytes());
+        b[56..58].copy_from_slice(&self.packet_type.to_le_bytes());
+        b[58] = self.retransmission_effort;
+        Ok(b)
+    }
+
+    /// The HCI transport packet for [`op::ENHANCED_SETUP_SYNCHRONOUS_CONNECTION`] with HCI paths.
+    pub fn enhanced_setup_hci_packet(&self, handle: u16) -> Result<Vec<u8>, Error> {
+        Ok(command_packet(
+            op::ENHANCED_SETUP_SYNCHRONOUS_CONNECTION,
+            &self.encode_enhanced_hci(handle)?,
+        ))
     }
 
     /// The HCI transport packet for [`op::ACCEPT_SYNCHRONOUS_CONNECTION`].

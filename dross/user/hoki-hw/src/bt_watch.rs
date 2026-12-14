@@ -32,6 +32,8 @@
 extern crate alloc;
 
 use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use bt_host::att::Uuid;
@@ -119,6 +121,24 @@ pub fn encode_qca_sco_over_hci() -> Vec<u8> {
 /// Encode `Write_Synchronous_Flow_Control_Enable` (`0x0C2F`).
 pub fn encode_write_sync_flow_control(enable: bool) -> Vec<u8> {
     encode_hci_cmd(HCI_OP_WRITE_SYNC_FLOW_CONTROL, &[u8::from(enable)])
+}
+
+/// Encode `Write_Class_Of_Device` (`0x0C24`): Wearable Wristwatch + Audio/Telephony/Capturing (`0x5A0704`).
+pub fn encode_write_class_of_device(cod: [u8; 3]) -> Vec<u8> {
+    encode_hci_cmd(0x0C24, &cod)
+}
+
+/// Encode `Write_Local_Name` (`0x0C13`): 248-byte NUL-padded UTF-8 name.
+pub fn encode_write_local_name(name: &str) -> Vec<u8> {
+    let mut buf = [0u8; 248];
+    let n = name.as_bytes().len().min(247);
+    buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+    encode_hci_cmd(0x0C13, &buf)
+}
+
+/// Encode `Write_Scan_Enable` (`0x0C1A`): `0x02` = Page Scan enabled (connectable).
+pub fn encode_write_scan_enable(mode: u8) -> Vec<u8> {
+    encode_hci_cmd(0x0C1A, &[mode])
 }
 
 /// Encode `Set_Connection_Encryption` (`0x0413`).
@@ -1276,6 +1296,7 @@ pub struct HeadsetSession {
     acl_out: VecDeque<Vec<u8>>,
     sco_out: VecDeque<Vec<u8>>,
     events: VecDeque<HeadsetEvent>,
+    traces: VecDeque<String>,
 }
 
 impl HeadsetSession {
@@ -1321,6 +1342,7 @@ impl HeadsetSession {
             acl_out: VecDeque::new(),
             sco_out: VecDeque::new(),
             events: VecDeque::new(),
+            traces: VecDeque::new(),
         })
     }
 
@@ -1356,6 +1378,16 @@ impl HeadsetSession {
         self.link.start(now_ms)?;
         self.pump(now_ms);
         Ok(())
+    }
+
+    /// Actively initiate L2CAP SDP (`0x111E`) + RFCOMM client connect if the headset did not
+    /// initiate HFP on its own after encryption (e.g. Apple AirPods Pro 3).
+    pub fn initiate_hfp(&mut self, now_ms: u64) -> bool {
+        let started = self.link.initiate_hfp();
+        if started {
+            self.pump(now_ms);
+        }
+        started
     }
 
     pub fn confirm(&mut self, accept: bool, now_ms: u64) -> Result<(), BtError> {
@@ -1405,11 +1437,24 @@ impl HeadsetSession {
         self.events.pop_front()
     }
 
+    pub fn pop_trace(&mut self) -> Option<String> {
+        self.traces.pop_front()
+    }
+
     /// Handle an incoming HCI event relevant to this headset.
     pub fn handle_event(&mut self, event: &HciEvent<'_>, now_ms: u64) {
         match *event {
             HciEvent::Other { code: sco::event_code::SYNCHRONOUS_CONNECTION_COMPLETE, params } => {
                 if let Ok(complete) = sco::Complete::parse(params) {
+                    self.traces.push_back(format!(
+                        "SyncConnComplete st={:#04x} h={:#06x} lt={:?} air={:?} rx_sz={} tx_sz={}",
+                        complete.status,
+                        complete.handle,
+                        complete.link_type,
+                        complete.air_mode,
+                        complete.receive_codec_frame_size,
+                        complete.transmit_codec_frame_size,
+                    ));
                     if complete.status == 0 && self.ag.sco_pending() {
                         if complete.transmit_codec_frame_size > 0 {
                             self.sco_pkt_bytes =
@@ -1435,7 +1480,9 @@ impl HeadsetSession {
                 return;
             }
             HciEvent::CommandStatus { status, opcode, .. }
-                if opcode == sco::op::SETUP_SYNCHRONOUS_CONNECTION && status != 0 =>
+                if (opcode == sco::op::SETUP_SYNCHRONOUS_CONNECTION
+                    || opcode == sco::op::ENHANCED_SETUP_SYNCHRONOUS_CONNECTION)
+                    && status != 0 =>
             {
                 self.ag.sco_failed(status);
                 self.pump(now_ms);
@@ -1541,6 +1588,9 @@ impl HeadsetSession {
             for out in outs {
                 match out {
                     AgOut::Reply(bytes) => {
+                        if let Ok(s) = core::str::from_utf8(&bytes) {
+                            self.traces.push_back(format!("AT TX {:?}", s.trim()));
+                        }
                         let mut sent = 0;
                         while sent < bytes.len() {
                             let n = self.link.send(&bytes[sent..]);
@@ -1551,6 +1601,15 @@ impl HeadsetSession {
                         }
                     }
                     AgOut::SetupSco(params) => {
+                        self.traces.push_back(format!(
+                            "HFP SetupSco voice={:?} tx_bw={} rx_bw={} pkt={:#06x}",
+                            params.voice,
+                            params.transmit_bandwidth,
+                            params.receive_bandwidth,
+                            params.packet_type,
+                        ));
+                        // Linux sets HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN for QCA WCN3990,
+                        // so use standard Setup_Synchronous_Connection (0x0428).
                         if !self.link.setup_synchronous(params) {
                             self.ag.sco_failed(0x02);
                         }
@@ -1579,8 +1638,11 @@ impl HeadsetSession {
                     AgOut::HeadsetWantsAudio => {
                         self.events.push_back(HeadsetEvent::HeadsetWantsAudio);
                     }
-                    AgOut::Refused(_) => {}
-                    AgOut::Fault(_) => {
+                    AgOut::Refused(r) => {
+                        self.traces.push_back(format!("HFP refused={r:?}"));
+                    }
+                    AgOut::Fault(f) => {
+                        self.traces.push_back(format!("HFP fault={f:?}"));
                         self.link.shutdown();
                     }
                 }
@@ -1617,6 +1679,9 @@ impl HeadsetSession {
                     }
                     classic::Event::Opened => self.events.push_back(HeadsetEvent::ChannelOpen),
                     classic::Event::Data(bytes) => {
+                        if let Ok(s) = core::str::from_utf8(&bytes) {
+                            self.traces.push_back(format!("AT RX {:?}", s.trim()));
+                        }
                         let _ = self.ag.push(&bytes, now_ms);
                     }
                     classic::Event::Ended(_) => {
@@ -1664,6 +1729,8 @@ pub enum BtWatchEvent {
     ClassicBonded { addr: [u8; 6], key: [u8; 16], key_type: u8 },
     /// New BLE SMP bond (persist to storage).
     BleBonded { peer: Peer, bond: BleBond },
+    /// Diagnostic HCI/profile trace emitted during active headset/keyboard connections.
+    Trace(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1700,6 +1767,7 @@ pub struct BtWatch {
     ble_kbd: Option<BleHidState>,
     init_cmds: VecDeque<Vec<u8>>,
     in_flight: Option<(CmdOwner, u16)>,
+    in_flight_since_ms: u64,
     tx_queue: VecDeque<(H4PacketType, Vec<u8>)>,
     events: VecDeque<BtWatchEvent>,
     passkey: Option<u32>,
@@ -1707,11 +1775,18 @@ pub struct BtWatch {
     hid_reports: u32,
     last_error: u8,
     rng_state: u64,
+    last_headset_failure: Option<classic::Failure>,
+    headset_stage: &'static str,
+    hfp_initiate_at: Option<u64>,
 }
 
 impl BtWatch {
     pub fn new(sco_format: ScoFormat) -> Self {
-        let host = Host::new(HostConfig::default()).expect("default HostConfig valid");
+        let cfg = HostConfig {
+            command_timeout_ms: 3_000,
+            ..HostConfig::default()
+        };
+        let host = Host::new(cfg).expect("HostConfig valid");
         Self {
             host,
             state: BtState::Off,
@@ -1728,6 +1803,7 @@ impl BtWatch {
             ble_kbd: None,
             init_cmds: VecDeque::new(),
             in_flight: None,
+            in_flight_since_ms: 0,
             tx_queue: VecDeque::new(),
             events: VecDeque::new(),
             passkey: None,
@@ -1735,7 +1811,18 @@ impl BtWatch {
             hid_reports: 0,
             last_error: 0,
             rng_state: 0x5EED_CAFE_1234_5678,
+            last_headset_failure: None,
+            headset_stage: "idle",
+            hfp_initiate_at: None,
         }
+    }
+
+    pub fn last_headset_failure(&self) -> Option<classic::Failure> {
+        self.last_headset_failure
+    }
+
+    pub fn headset_stage(&self) -> &'static str {
+        self.headset_stage
     }
 
     /// Record WCN3990 SoC ROM & patch version from `qca_bt::startup::Report`.
@@ -1773,7 +1860,7 @@ impl BtWatch {
         self.in_flight = None;
         self.init_cmds.clear();
         self.host.start(now_ms)?;
-        self.pump_tx();
+        self.pump_tx(now_ms);
         Ok(())
     }
 
@@ -1789,7 +1876,7 @@ impl BtWatch {
         };
         self.host.start_discovery(now_ms, cfg)?;
         self.state = BtState::Scanning;
-        self.pump_tx();
+        self.pump_tx(now_ms);
         Ok(())
     }
 
@@ -1800,6 +1887,18 @@ impl BtWatch {
         pair: bool,
         now_ms: u64,
     ) -> Result<(), BtError> {
+        // Cancel any active BR/EDR inquiry before CreateConnection so WCN3990 doesn't return 0x0C.
+        if self.state == BtState::Scanning {
+            self.init_cmds.push_back(alloc::vec![0x02, 0x04, 0x00]); // HCI_Inquiry_Cancel
+            self.state = BtState::Ready;
+        }
+        // Re-assert WATCH_EVENT_MASK before paging so ConnectionComplete / SSP / eSCO events
+        // are always unmasked even after Host::start_discovery().
+        self.init_cmds.push_back(Command::SetEventMask(WATCH_EVENT_MASK).encode());
+        self.last_error = 0;
+        self.last_headset_failure = None;
+        self.headset_stage = "paging";
+        self.hfp_initiate_at = None;
         if let Some(mut old) = self.headset.take() {
             old.shutdown(now_ms);
             self.drain_headset_tx(&mut old);
@@ -1849,6 +1948,12 @@ impl BtWatch {
         pair: bool,
         now_ms: u64,
     ) -> Result<(), BtError> {
+        if self.state == BtState::Scanning {
+            self.init_cmds.push_back(alloc::vec![0x02, 0x04, 0x00]); // HCI_Inquiry_Cancel
+            self.state = BtState::Ready;
+        }
+        self.init_cmds.push_back(Command::SetEventMask(WATCH_EVENT_MASK).encode());
+        self.last_error = 0;
         self.disconnect_keyboard(now_ms);
         match transport {
             BtTransport::Classic => {
@@ -1897,7 +2002,7 @@ impl BtWatch {
             let _ = self.host.disconnect(now_ms);
             self.events.push_back(BtWatchEvent::KeyboardDisconnected);
         }
-        self.pump_tx();
+        self.pump_tx(now_ms);
     }
 
     pub fn confirm_passkey(&mut self, accept: bool, now_ms: u64) -> bool {
@@ -2028,8 +2133,27 @@ impl BtWatch {
 
     /// Advance deadlines and drain outgoing queues.
     pub fn tick(&mut self, now_ms: u64) {
+        if let Some((owner, op)) = self.in_flight
+            && now_ms.saturating_sub(self.in_flight_since_ms) >= 2_500
+        {
+            self.in_flight = None;
+            self.events.push_back(BtWatchEvent::Trace(format!(
+                "HCI in_flight timeout cleared ({owner:?} op={op:#06x})"
+            )));
+        }
         self.host.tick(now_ms);
         if let Some(hs) = self.headset.as_mut() {
+            if let Some(at) = self.hfp_initiate_at
+                && now_ms >= at
+            {
+                self.hfp_initiate_at = None;
+                if hs.initiate_hfp(now_ms) {
+                    self.headset_stage = "sdp-client";
+                    self.events.push_back(BtWatchEvent::Trace(String::from(
+                        "headset AG-initiated SDP(0x111E) + RFCOMM client",
+                    )));
+                }
+            }
             hs.tick(now_ms);
         }
         if let Some(kbd) = self.classic_kbd.as_mut() {
@@ -2050,7 +2174,12 @@ impl BtWatch {
                 if let Ok((hdr, data)) = hci::parse_acl(packet) {
                     if self.headset.as_ref().is_some_and(|h| h.acl_handle() == Some(hdr.handle)) {
                         if let Some(hs) = self.headset.as_mut() {
-                            let _ = hs.handle_acl(hdr.handle, hdr.boundary, data, now_ms);
+                            let res = hs.handle_acl(hdr.handle, hdr.boundary, data, now_ms);
+                            if let Err(e) = res {
+                                self.events.push_back(BtWatchEvent::Trace(format!(
+                                    "ACL RX headset err={e:?}"
+                                )));
+                            }
                         }
                     } else if self
                         .classic_kbd
@@ -2088,7 +2217,7 @@ impl BtWatch {
                 Err(e) => return Err(e),
             }
         }
-        for _ in 0..16 {
+        for _ in 0..64 {
             match link.recv()? {
                 Some((kind, bytes)) => self.handle_packet(kind, &bytes, now_ms),
                 None => break,
@@ -2106,6 +2235,10 @@ impl BtWatch {
         Ok(())
     }
 
+    fn tracing(&self) -> bool {
+        self.headset.is_some() || self.classic_kbd.is_some() || self.ble_kbd.is_some()
+    }
+
     fn route_event(&mut self, packet: &[u8], now_ms: u64) {
         let Ok(ev) = HciEvent::parse(packet) else {
             let _ = self.host.handle_event(now_ms, packet);
@@ -2114,10 +2247,16 @@ impl BtWatch {
 
         // Command completion / status arbitration.
         match ev {
-            HciEvent::CommandComplete { opcode, .. } => {
+            HciEvent::CommandComplete { opcode, params, .. } => {
+                let st = params.first().copied().unwrap_or(0);
                 if let Some((owner, pending_op)) = self.in_flight
                     && pending_op == opcode
                 {
+                    if self.tracing() && (owner != CmdOwner::Host || st != 0) {
+                        self.events.push_back(BtWatchEvent::Trace(format!(
+                            "HCI EVT CmdComplete {owner:?} op={opcode:#06x} st={st:#04x}"
+                        )));
+                    }
                     self.in_flight = None;
                     match owner {
                         CmdOwner::Host => {
@@ -2140,10 +2279,15 @@ impl BtWatch {
                 let _ = self.host.handle_event(now_ms, packet);
                 return;
             }
-            HciEvent::CommandStatus { opcode, .. } => {
+            HciEvent::CommandStatus { status, opcode, .. } => {
                 if let Some((owner, pending_op)) = self.in_flight
                     && pending_op == opcode
                 {
+                    if self.tracing() && (owner != CmdOwner::Host || status != 0) {
+                        self.events.push_back(BtWatchEvent::Trace(format!(
+                            "HCI EVT CmdStatus {owner:?} op={opcode:#06x} st={status:#04x}"
+                        )));
+                    }
                     self.in_flight = None;
                     match owner {
                         CmdOwner::Host => {
@@ -2169,6 +2313,65 @@ impl BtWatch {
             _ => {}
         }
 
+        if self.tracing() {
+            match ev {
+                HciEvent::ConnectionComplete { status, handle, peer, link_type } => {
+                    self.events.push_back(BtWatchEvent::Trace(format!(
+                        "HCI EVT ConnComplete st={status:#04x} h={handle:#06x} lt={link_type} peer={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                        peer.0[5], peer.0[4], peer.0[3], peer.0[2], peer.0[1], peer.0[0]
+                    )));
+                }
+                HciEvent::ConnectionRequest { peer, link_type } => {
+                    self.events.push_back(BtWatchEvent::Trace(format!(
+                        "HCI EVT ConnReq lt={link_type} peer={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                        peer.0[5], peer.0[4], peer.0[3], peer.0[2], peer.0[1], peer.0[0]
+                    )));
+                }
+                HciEvent::LinkKeyRequest { .. } => {
+                    self.events.push_back(BtWatchEvent::Trace(String::from("HCI EVT LinkKeyReq")));
+                }
+                HciEvent::LinkKeyNotification { key_type, .. } => {
+                    self.events.push_back(BtWatchEvent::Trace(format!("HCI EVT LinkKeyNotif type={key_type}")));
+                }
+                HciEvent::IoCapabilityRequest { .. } => {
+                    self.events.push_back(BtWatchEvent::Trace(String::from("HCI EVT IoCapReq")));
+                }
+                HciEvent::Other { code: 0x32, params } if params.len() >= 9 => {
+                    self.events.push_back(BtWatchEvent::Trace(format!(
+                        "HCI EVT IoCapRsp cap={:#04x} oob={:#04x} auth={:#04x}",
+                        params[6], params[7], params[8]
+                    )));
+                }
+                HciEvent::UserConfirmationRequest { passkey, .. } => {
+                    self.events.push_back(BtWatchEvent::Trace(format!("HCI EVT UserConfirm pk={passkey:06}")));
+                }
+                HciEvent::UserPasskeyRequest { .. } => {
+                    self.events.push_back(BtWatchEvent::Trace(String::from("HCI EVT UserPasskeyReq")));
+                }
+                HciEvent::SimplePairingComplete { status, .. } => {
+                    self.events.push_back(BtWatchEvent::Trace(format!("HCI EVT SspComplete st={status:#04x}")));
+                }
+                HciEvent::AuthenticationComplete { status, handle } => {
+                    self.events.push_back(BtWatchEvent::Trace(format!("HCI EVT AuthComplete st={status:#04x} h={handle:#06x}")));
+                }
+                HciEvent::DisconnectionComplete { status, handle, reason } => {
+                    self.events.push_back(BtWatchEvent::Trace(format!("HCI EVT DiscComplete st={status:#04x} h={handle:#06x} reason={reason:#04x}")));
+                }
+                HciEvent::Other { code: hci::event_code::ENCRYPTION_CHANGE, params } if params.len() == 4 => {
+                    let h = u16::from_le_bytes([params[1], params[2]]) & 0x0FFF;
+                    self.events.push_back(BtWatchEvent::Trace(format!(
+                        "HCI EVT EncChange st={:#04x} h={h:#06x} en={}",
+                        params[0], params[3]
+                    )));
+                }
+                HciEvent::Other { code: sco::event_code::SYNCHRONOUS_CONNECTION_COMPLETE, params } => {
+                    let st = params.first().copied().unwrap_or(0xFF);
+                    self.events.push_back(BtWatchEvent::Trace(format!("HCI EVT SyncConnComplete st={st:#04x} len={}", params.len())));
+                }
+                _ => {}
+            }
+        }
+
         // Route classic / SCO / SSP events by peer address or handle.
         match ev {
             HciEvent::Other {
@@ -2191,7 +2394,16 @@ impl BtWatch {
                 if params.len() == 4 =>
             {
                 let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0FFF;
-                if self.classic_kbd.as_ref().is_some_and(|k| k.handle() == Some(handle)) {
+                if self.headset.as_ref().is_some_and(|h| h.acl_handle() == Some(handle)) {
+                    if params[0] == 0 && params[3] != 0 && self.hfp_initiate_at.is_none() {
+                        // Give the headset 1.2s to initiate HFP itself; if it doesn't (e.g. AirPods),
+                        // actively open L2CAP SDP(0x111E) -> RFCOMM from the Audio Gateway side.
+                        self.hfp_initiate_at = Some(now_ms.saturating_add(1_200));
+                    }
+                    if let Some(hs) = self.headset.as_mut() {
+                        hs.handle_event(&ev, now_ms);
+                    }
+                } else if self.classic_kbd.as_ref().is_some_and(|k| k.handle() == Some(handle)) {
                     if let Some(kbd) = self.classic_kbd.as_mut() {
                         kbd.handle_event(&ev, now_ms);
                     }
@@ -2241,9 +2453,9 @@ impl BtWatch {
 
     fn pump_all(&mut self, now_ms: u64) {
         self.drain_host_events(now_ms);
-        self.drain_headset_events();
+        self.drain_headset_events(now_ms);
         self.drain_classic_kbd_events();
-        self.pump_tx();
+        self.pump_tx(now_ms);
     }
 
     fn drain_host_events(&mut self, now_ms: u64) {
@@ -2255,11 +2467,13 @@ impl BtWatch {
                     if let Some(a) = self.host.public_address() {
                         self.local_addr = a.0;
                     }
-                    // Enable full BR/EDR + SSP + eSCO event mask, route WCN3990 SCO over HCI UART,
-                    // and enable synchronous flow control.
+                    // Enable full BR/EDR + SSP + eSCO event mask, synchronous flow control,
+                    // Wearable/Audio Gateway Class of Device, local name, and Page Scan.
                     self.init_cmds.push_back(Command::SetEventMask(WATCH_EVENT_MASK).encode());
-                    self.init_cmds.push_back(encode_qca_sco_over_hci());
                     self.init_cmds.push_back(encode_write_sync_flow_control(true));
+                    self.init_cmds.push_back(encode_write_class_of_device([0x04, 0x07, 0x5A]));
+                    self.init_cmds.push_back(encode_write_local_name("Dross Watch"));
+                    self.init_cmds.push_back(encode_write_scan_enable(0x02));
                     self.events.push_back(BtWatchEvent::Ready { local_addr: self.local_addr });
                 }
                 HostEvent::DiscoveryComplete { devices, .. } => {
@@ -2390,10 +2604,20 @@ impl BtWatch {
                         self.events.push_back(BtWatchEvent::KeyboardDisconnected);
                     }
                 }
-                HostEvent::Failed(_) => {
+                HostEvent::Failed(f) => {
                     self.last_error = 2;
+                    self.events.push_back(BtWatchEvent::Trace(format!(
+                        "Host failed step={:?} kind={:?} host_state={:?}",
+                        f.step,
+                        f.kind,
+                        self.host.state()
+                    )));
                     if self.host.state() == HostState::Broken {
-                        self.state = BtState::Fault;
+                        // Recover automatically via HCI_Reset instead of staying wedged in Fault.
+                        self.state = BtState::Booting;
+                        self.in_flight = None;
+                        self.init_cmds.clear();
+                        let _ = self.host.start(now_ms);
                     } else if self.state == BtState::Scanning {
                         self.state = BtState::Ready;
                     }
@@ -2451,50 +2675,107 @@ impl BtWatch {
         }
     }
 
-    fn drain_headset_events(&mut self) {
+    fn drain_headset_events(&mut self, now_ms: u64) {
         let mut drop_hs = false;
+        let mut disconnect_acl = None;
         let mut new_bond = None;
+        let mut auto_confirm = false;
+        let mut encrypt_handle = None;
         if let Some(hs) = self.headset.as_mut() {
             let addr = hs.peer().0;
+            let prev_acl = hs.acl_handle();
+            while let Some(t) = hs.pop_trace() {
+                self.events.push_back(BtWatchEvent::Trace(t));
+            }
             while let Some(ev) = hs.poll_event() {
                 match ev {
-                    HeadsetEvent::LinkReady | HeadsetEvent::ChannelOpen => {}
+                    HeadsetEvent::LinkReady => {
+                        self.headset_stage = "link-ready";
+                        encrypt_handle = hs.acl_handle();
+                        self.events.push_back(BtWatchEvent::Trace(format!(
+                            "headset stage=link-ready acl={encrypt_handle:?}"
+                        )));
+                    }
+                    HeadsetEvent::ChannelOpen => {
+                        self.hfp_initiate_at = None;
+                        self.headset_stage = "rfcomm-open";
+                        self.events.push_back(BtWatchEvent::Trace(String::from(
+                            "headset stage=rfcomm-open",
+                        )));
+                    }
                     HeadsetEvent::SlcReady => {
+                        self.headset_stage = "slc-ready";
                         self.events.push_back(BtWatchEvent::HeadsetConnected { addr });
                     }
                     HeadsetEvent::ConfirmPasskey(pk) => {
-                        self.passkey = Some(pk);
-                        self.confirm_active = true;
-                        self.events.push_back(BtWatchEvent::ConfirmPasskey(pk));
+                        // Headsets use Just Works SSP (IO_CAPABILITY_NO_INPUT_NO_OUTPUT — no display);
+                        // auto-confirm immediately per Bluetooth Core Spec so AirPods pair smoothly.
+                        self.headset_stage = "ssp-confirm";
+                        auto_confirm = true;
+                        self.events.push_back(BtWatchEvent::Trace(format!(
+                            "headset auto-confirming Just Works SSP pk={pk:06}"
+                        )));
                     }
                     HeadsetEvent::Bond { peer, key, key_type } => {
+                        self.headset_stage = "bonded";
                         self.passkey = None;
                         self.confirm_active = false;
+                        self.events.push_back(BtWatchEvent::Trace(format!(
+                            "headset bonded key_type={key_type}"
+                        )));
                         new_bond = Some((peer.0, key, key_type));
                     }
                     HeadsetEvent::AudioUp { codec, rate, .. } => {
+                        self.headset_stage = "sco-up";
                         self.events.push_back(BtWatchEvent::HeadsetAudioUp { codec, rate });
                     }
                     HeadsetEvent::AudioDown => {
+                        self.headset_stage = "slc-ready";
                         self.events.push_back(BtWatchEvent::HeadsetAudioDown);
                     }
                     HeadsetEvent::HeadsetWantsAudio => {}
                     HeadsetEvent::MicPcm16k(pcm) => {
                         self.events.push_back(BtWatchEvent::HeadsetMicPcm16k(pcm));
                     }
-                    HeadsetEvent::Down(_) => {
+                    HeadsetEvent::Down(failure) => {
+                        self.last_headset_failure = Some(failure);
+                        self.last_error = 3;
                         drop_hs = true;
+                        if !matches!(
+                            failure,
+                            bt_host::classic::Failure::PeerGone
+                                | bt_host::classic::Failure::Connection(_)
+                        ) {
+                            disconnect_acl = prev_acl;
+                        }
                         self.events.push_back(BtWatchEvent::HeadsetDisconnected);
                     }
                 }
             }
         }
+        if auto_confirm && let Some(hs) = self.headset.as_mut() {
+            let _ = hs.confirm(true, now_ms);
+        }
+        if let Some(handle) = encrypt_handle {
+            // Bluetooth Security Mode 4 (SSP) headsets like AirPods require ACL link encryption
+            // after authentication before opening L2CAP SDP/RFCOMM channels.
+            self.init_cmds.push_back(encode_set_connection_encryption(handle, true));
+        }
         if let Some((addr, key, key_type)) = new_bond {
             self.add_classic_bond(addr, key);
             self.events.push_back(BtWatchEvent::ClassicBonded { addr, key, key_type });
         }
-        if drop_hs {
-            self.headset = None;
+        if drop_hs && let Some(mut hs) = self.headset.take() {
+            let queued_before = self.init_cmds.len();
+            self.drain_headset_tx(&mut hs);
+            let sent_disconnect = self.init_cmds.iter().skip(queued_before).any(|c| {
+                c.len() >= 2 && u16::from_le_bytes([c[0], c[1]]) == hci::op::DISCONNECT
+            });
+            if !sent_disconnect && let Some(handle) = disconnect_acl {
+                self.init_cmds.push_back(
+                    Command::Disconnect { handle, reason: 0x13 }.encode(),
+                );
+            }
         }
     }
 
@@ -2571,7 +2852,7 @@ impl BtWatch {
 
     /// Arbitrate HCI command credits (1 command in flight across Host, WatchInit, Headset, ClassicKbd)
     /// and flush ACL & SCO packets into `self.tx_queue`.
-    fn pump_tx(&mut self) {
+    fn pump_tx(&mut self, now_ms: u64) {
         // 1. Always drain ACL & SCO data packets.
         if let Some(hs) = self.headset.as_mut() {
             while let Some(a) = hs.pop_acl() {
@@ -2591,23 +2872,62 @@ impl BtWatch {
         if self.in_flight.is_none() {
             if let Some(cmd) = self.init_cmds.pop_front() {
                 let op = u16::from_le_bytes([cmd[0], cmd[1]]);
+                if self.tracing() {
+                    self.events.push_back(BtWatchEvent::Trace(format!(
+                        "HCI CMD WatchInit op={op:#06x} len={}",
+                        cmd.len()
+                    )));
+                }
                 self.in_flight = Some((CmdOwner::WatchInit, op));
+                self.in_flight_since_ms = now_ms;
                 self.tx_queue.push_back((H4PacketType::Command, cmd));
-            } else if let Some(cmd) = self.headset.as_mut().and_then(HeadsetSession::pop_command) {
+            } else if let Some(mut cmd) = self.headset.as_mut().and_then(HeadsetSession::pop_command) {
                 let op = u16::from_le_bytes([cmd[0], cmd[1]]);
+                // Allow role switch (`Allow_Role_Switch = 0x01`) on `Create_Connection` (`0x0405`)
+                // so Apple AirPods Pro 3 and dual-bud headsets can accept pages cleanly.
+                if op == 0x0405 && cmd.len() == 16 {
+                    cmd[15] = 0x01;
+                }
+                self.events.push_back(BtWatchEvent::Trace(format!(
+                    "HCI CMD Headset op={op:#06x} len={}",
+                    cmd.len()
+                )));
                 self.in_flight = Some((CmdOwner::Headset, op));
+                self.in_flight_since_ms = now_ms;
                 self.tx_queue.push_back((H4PacketType::Command, cmd));
             } else if let Some(cmd) =
                 self.classic_kbd.as_mut().and_then(ClassicHidpSsp::pop_command)
             {
                 let op = u16::from_le_bytes([cmd[0], cmd[1]]);
+                self.events.push_back(BtWatchEvent::Trace(format!(
+                    "HCI CMD ClassicKbd op={op:#06x} len={}",
+                    cmd.len()
+                )));
                 self.in_flight = Some((CmdOwner::ClassicKbd, op));
+                self.in_flight_since_ms = now_ms;
                 self.tx_queue.push_back((H4PacketType::Command, cmd));
-            } else if let Some(tx) = self.host.poll_transmit() {
+            } else if let Some(mut tx) = self.host.poll_transmit() {
                 match tx.kind {
                     HostPacketType::Command => {
                         let op = u16::from_le_bytes([tx.bytes[0], tx.bytes[1]]);
+                        // Never let `bt_host::Host` (`start_discovery`, `pair`, `encrypt`) clear
+                        // Classic BR/EDR ConnectionComplete / SSP / eSCO bits from Set_Event_Mask!
+                        if op == 0x0C01 && tx.bytes.len() == 11 {
+                            let existing = u64::from_le_bytes([
+                                tx.bytes[3], tx.bytes[4], tx.bytes[5], tx.bytes[6],
+                                tx.bytes[7], tx.bytes[8], tx.bytes[9], tx.bytes[10],
+                            ]);
+                            let merged = existing | WATCH_EVENT_MASK;
+                            tx.bytes[3..11].copy_from_slice(&merged.to_le_bytes());
+                        }
+                        if self.ble_kbd.is_some() {
+                            self.events.push_back(BtWatchEvent::Trace(format!(
+                                "HCI CMD Host op={op:#06x} len={}",
+                                tx.bytes.len()
+                            )));
+                        }
                         self.in_flight = Some((CmdOwner::Host, op));
+                        self.in_flight_since_ms = now_ms;
                         self.tx_queue.push_back((H4PacketType::Command, tx.bytes));
                     }
                     HostPacketType::Acl => {
@@ -3225,31 +3545,20 @@ mod tests {
             Some(BtWatchEvent::Ready { local_addr: [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01] })
         );
 
-        // Next 3 commands must be WATCH_EVENT_MASK, QCA 0xFC1C SCO-over-HCI, and 0x0C2F sync flow control
-        let (k1, c1) = watch.poll_tx().unwrap();
-        assert_eq!(k1, H4PacketType::Command);
-        assert_eq!(u16::from_le_bytes([c1[0], c1[1]]), hci::op::SET_EVENT_MASK);
-        watch.handle_packet(H4PacketType::Event, &make_cmd_complete(hci::op::SET_EVENT_MASK, 0, &[]), 20);
-
-        let (k2, c2) = watch.poll_tx().unwrap();
-        assert_eq!(k2, H4PacketType::Command);
-        assert_eq!(u16::from_le_bytes([c2[0], c2[1]]), QCA_VS_WRITE_SCO_PCM_INT_PARAM);
-        assert_eq!(&c2[3..], &[0x01, 0x00, 0x00, 0x00, 0x00]);
-        watch.handle_packet(
-            H4PacketType::Event,
-            &make_cmd_complete(QCA_VS_WRITE_SCO_PCM_INT_PARAM, 0, &[]),
-            30,
-        );
-
-        let (k3, c3) = watch.poll_tx().unwrap();
-        assert_eq!(k3, H4PacketType::Command);
-        assert_eq!(u16::from_le_bytes([c3[0], c3[1]]), HCI_OP_WRITE_SYNC_FLOW_CONTROL);
-        assert_eq!(&c3[3..], &[0x01]);
-        watch.handle_packet(
-            H4PacketType::Event,
-            &make_cmd_complete(HCI_OP_WRITE_SYNC_FLOW_CONTROL, 0, &[]),
-            40,
-        );
+        // Next 5 init commands: WATCH_EVENT_MASK, sync flow control, Class of Device, Local Name, Scan Enable
+        let init_watch_ops = [
+            hci::op::SET_EVENT_MASK,
+            HCI_OP_WRITE_SYNC_FLOW_CONTROL,
+            0x0C24,
+            0x0C13,
+            0x0C1A,
+        ];
+        for op in init_watch_ops {
+            let (k, c) = watch.poll_tx().unwrap();
+            assert_eq!(k, H4PacketType::Command);
+            assert_eq!(u16::from_le_bytes([c[0], c[1]]), op);
+            watch.handle_packet(H4PacketType::Event, &make_cmd_complete(op, 0, &[]), 20);
+        }
 
         let tel = watch.telemetry();
         assert!(tel.wcn3990_online);
@@ -3257,5 +3566,71 @@ mod tests {
         assert_eq!(tel.local_addr, [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01]);
         assert_eq!(tel.soc_rom_ver, 0x0201);
         assert_eq!(String::from("ok").len(), 2);
+    }
+
+    #[test]
+    fn bt_watch_discovery_preserves_event_mask_and_headset_allows_role_switch() {
+        let mut watch = BtWatch::new(ScoFormat::LinearPcm8k);
+        watch.start(0).unwrap();
+        let init_replies: &[(u16, &[u8])] = &[
+            (hci::op::RESET, &[]),
+            (hci::op::READ_LOCAL_VERSION_INFORMATION, &[8, 0, 0, 8, 0x1D, 0, 0, 0]),
+            (hci::op::READ_BD_ADDR, &[1, 2, 3, 4, 5, 6]),
+            (hci::op::READ_BUFFER_SIZE, &[0x00, 0x01, 60, 8, 0, 8, 0]),
+            (hci::op::LE_READ_BUFFER_SIZE, &[0xFB, 0x00, 8]),
+            (hci::op::SET_EVENT_MASK, &[]),
+            (hci::op::LE_SET_EVENT_MASK, &[]),
+            (hci::op::SET_EVENT_MASK, &[]),
+            (HCI_OP_WRITE_SYNC_FLOW_CONTROL, &[]),
+            (0x0C24, &[]),
+            (0x0C13, &[]),
+            (0x0C1A, &[]),
+        ];
+        for &(op, rest) in init_replies {
+            let (_, bytes) = watch.poll_tx().unwrap();
+            assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), op);
+            watch.handle_packet(H4PacketType::Event, &make_cmd_complete(op, 0, rest), 10);
+        }
+
+        // Start discovery — Host sends Set_Event_Mask(DISCOVERY_EVENT_MASK), which BtWatch MUST
+        // OR with WATCH_EVENT_MASK so ConnectionComplete (bit 2) & SSP bits are never masked out!
+        watch.start_scan(20).unwrap();
+        let (_, disc_mask_cmd) = watch.poll_tx().unwrap();
+        assert_eq!(u16::from_le_bytes([disc_mask_cmd[0], disc_mask_cmd[1]]), hci::op::SET_EVENT_MASK);
+        let mask = u64::from_le_bytes(disc_mask_cmd[3..11].try_into().unwrap());
+        assert_eq!(mask & WATCH_EVENT_MASK, WATCH_EVENT_MASK);
+        assert_ne!(mask & (1 << 2), 0, "ConnectionComplete bit must stay enabled");
+
+        // Now complete that command and connect a headset: CreateConnection must allow role switch.
+        watch.handle_packet(
+            H4PacketType::Event,
+            &make_cmd_complete(hci::op::SET_EVENT_MASK, 0, &[]),
+            30,
+        );
+        // Drain LE_Set_Scan_Parameters so in_flight clears before connect_headset
+        let (_, scan_param) = watch.poll_tx().unwrap();
+        let scan_op = u16::from_le_bytes([scan_param[0], scan_param[1]]);
+        watch.handle_packet(H4PacketType::Event, &make_cmd_complete(scan_op, 0, &[]), 35);
+        // Next is LE_Set_Scan_Enable
+        let (_, scan_en) = watch.poll_tx().unwrap();
+        let en_op = u16::from_le_bytes([scan_en[0], scan_en[1]]);
+        watch.handle_packet(H4PacketType::Event, &make_cmd_complete(en_op, 0, &[]), 40);
+
+        let headset = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        watch.connect_headset(headset, true, 50).unwrap();
+        // Expect Inquiry_Cancel, SetEventMask(WATCH_EVENT_MASK), WriteSimplePairingMode, CreateConnection
+        let mut saw_create = false;
+        for step in 0..6 {
+            let Some((_, cmd)) = watch.poll_tx() else { break };
+            let op = u16::from_le_bytes([cmd[0], cmd[1]]);
+            if op == 0x0405 {
+                assert_eq!(cmd.len(), 16);
+                assert_eq!(cmd[15], 0x01, "CreateConnection must allow role switch for AirPods");
+                saw_create = true;
+                break;
+            }
+            watch.handle_packet(H4PacketType::Event, &make_cmd_complete(op, 0, &[]), 60 + step * 5);
+        }
+        assert!(saw_create, "expected CreateConnection command to be emitted");
     }
 }

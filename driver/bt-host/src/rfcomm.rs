@@ -138,7 +138,9 @@ pub fn encode(dlci: u8, command: bool, pf: bool, kind: u8, payload: &[u8]) -> Ve
     out.push(control);
     let ui = kind == frame::UIH;
     let length_at = out.len();
-    length_field(payload.len(), &mut out);
+    // RFCOMM 1.2 §6.5.2: in UIH frames with P/F=1, the leading credit octet is excluded from the length field.
+    let len_value = if ui && pf && !payload.is_empty() { payload.len() - 1 } else { payload.len() };
+    length_field(len_value, &mut out);
     let length_octet = out[length_at];
     let two_octet_length = out.len() - length_at == 2;
     out.extend_from_slice(payload);
@@ -176,15 +178,19 @@ fn parse(bytes: &[u8]) -> Result<Option<(Frame, usize)>, Error> {
     if payload_len > MAX_MTU as usize {
         return Err(Error::Malformed);
     }
-    if bytes.len() < header + payload_len + 1 {
+    let kind = control & 0xEF;
+    let pf = control & 0x10 != 0;
+    // RFCOMM 1.2 §6.5.2: UIH frames with P/F=1 carry 1 credit octet not counted in `payload_len`.
+    let credit_bytes = usize::from(kind == frame::UIH && pf);
+    let fcs_at = header + credit_bytes + payload_len;
+    if bytes.len() < fcs_at + 1 {
         return Ok(None);
     }
-    let kind = control & 0xEF;
     let length_octet = if header == 3 { Some(bytes[2]) } else { Some(bytes[header - 1]) };
     let ok = if kind == frame::UIH {
-        check_fcs(address, control, None, bytes[header + payload_len])
+        check_fcs(address, control, None, bytes[fcs_at])
     } else {
-        check_fcs(address, control, length_octet, bytes[header + payload_len])
+        check_fcs(address, control, length_octet, bytes[fcs_at])
     };
     if !ok {
         return Err(Error::Malformed);
@@ -193,11 +199,11 @@ fn parse(bytes: &[u8]) -> Result<Option<(Frame, usize)>, Error> {
         Frame {
             dlci: (address & 0xFC) >> 2,
             command: control & 0x02 != 0 || address & 0x02 != 0,
-            pf: control & 0x10 != 0,
+            pf,
             kind,
-            payload: bytes[header..header + payload_len].to_vec(),
+            payload: bytes[header..fcs_at].to_vec(),
         },
-        header + payload_len + 1,
+        fcs_at + 1,
     )))
 }
 
@@ -266,21 +272,27 @@ pub enum Action {
 /// The multiplexer's state for one session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
-    /// Before the peer's SABM on DLCI 0.
+    /// Responder: waiting for peer's SABM on DLCI 0.
     WaitingStart,
-    /// The multiplexer is up; the data channel is not.
+    /// Responder: multiplexer is up; waiting for peer's SABM on data DLCI.
     Running,
+    /// Initiator: sent SABM on DLCI 0, waiting for UA(0).
+    ClientWaitMuxUa,
+    /// Initiator: sent PN for data DLCI, waiting for PN response.
+    ClientWaitPnRsp,
+    /// Initiator: sent SABM on data DLCI, waiting for UA(dlci).
+    ClientWaitChanUa,
     /// The data channel is open.
     Open,
     /// The session is over.
     Down,
 }
 
-/// One RFCOMM session, as the side that accepts: the caller is the responder, the headset the
-/// initiator.
+/// One RFCOMM session (supports both responder and initiator roles for HFP Audio Gateway).
 pub struct Mux {
     server_channel: u8,
     mtu: u16,
+    initiator: bool,
     state: State,
     /// The data channel's DLCI, once agreed.
     dlci: Option<u8>,
@@ -296,8 +308,8 @@ pub struct Mux {
 }
 
 impl Mux {
-    /// A session whose data channel is `server_channel`, the one SDP names, with frames of at most
-    /// `mtu` bytes.
+    /// Responder session whose data channel is `server_channel`, the one SDP names, with frames
+    /// of at most `mtu` bytes.
     pub fn new(server_channel: u8, mtu: u16) -> Result<Self, Error> {
         if !(1..=30).contains(&server_channel) || mtu == 0 || mtu > MAX_MTU {
             return Err(Error::InvalidParameter);
@@ -305,6 +317,7 @@ impl Mux {
         Ok(Mux {
             server_channel,
             mtu,
+            initiator: false,
             state: State::WaitingStart,
             dlci: None,
             credits: 0,
@@ -313,6 +326,28 @@ impl Mux {
             out: Vec::new(),
             pending: Vec::new(),
         })
+    }
+
+    /// Initiator (client) session opening `remote_channel` on the peer (e.g., Audio Gateway
+    /// connecting to an Apple AirPods Hands-Free RFCOMM channel). Immediately queues `SABM(0)`.
+    pub fn new_client(remote_channel: u8, mtu: u16) -> Result<Self, Error> {
+        if !(1..=30).contains(&remote_channel) || mtu == 0 || mtu > MAX_MTU {
+            return Err(Error::InvalidParameter);
+        }
+        let mut mux = Mux {
+            server_channel: remote_channel,
+            mtu,
+            initiator: true,
+            state: State::ClientWaitMuxUa,
+            dlci: Some(remote_channel << 1),
+            credits: 0,
+            peer_credits: DEFAULT_CREDITS,
+            peer_flow_on: true,
+            out: Vec::new(),
+            pending: Vec::new(),
+        };
+        mux.send_frame(0, true, true, frame::SABM, &[]);
+        Ok(mux)
     }
 
     pub fn open(&self) -> bool {
@@ -332,6 +367,28 @@ impl Mux {
     pub fn frame(&mut self, frame: Frame) -> Result<(), Error> {
         match (self.state, frame.dlci, frame.kind) {
             (State::Down, _, _) => return Err(Error::InvalidState),
+            // Initiator handshake: UA(0) -> send PN -> PN rsp -> send SABM(dlci) -> UA(dlci) -> Open.
+            (State::ClientWaitMuxUa, 0, frame::UA) => {
+                if let Some(dlci) = self.dlci {
+                    let mut pn = Vec::with_capacity(8);
+                    pn.push(dlci);
+                    pn.push(0xF0); // credit-based flow control (CL4 = 0xF)
+                    pn.push(0); // priority
+                    pn.push(0); // T1
+                    pn.extend_from_slice(&self.mtu.to_le_bytes());
+                    pn.push(0); // N2
+                    pn.push(DEFAULT_CREDITS);
+                    self.state = State::ClientWaitPnRsp;
+                    self.send_command(mcc::PN, &pn);
+                }
+            }
+            (State::ClientWaitChanUa, dlci, frame::UA) if Some(dlci) == self.dlci => {
+                self.state = State::Open;
+                let msc_addr = (dlci << 2) | 0x03;
+                self.send_command(mcc::MSC, &[msc_addr, v24::DV | v24::RTR | v24::RTC | 0x01]);
+                self.out.push(Action::Opened);
+                self.flush_pending();
+            }
             // The multiplexer's own start and end.
             (State::WaitingStart | State::Running | State::Open, 0, frame::SABM) => {
                 self.state = if self.state == State::WaitingStart { State::Running } else { self.state };
@@ -350,8 +407,9 @@ impl Mux {
                     // Credits are agreed in the parameter negotiation; the peer's frames carry the
                     // count it will spend, and ours starts at what we granted.
                     self.send_frame(dlci, false, true, frame::UA, &[]);
-                    // Modem status: the port is open and ready for data (GSM 07.10 §5.4.6.3.7).
-                    self.send_command(mcc::MSC, &[dlci, v24::DV | v24::RTR]);
+                    // Modem status: GSM 07.10 §5.4.6.3.7 address octet = (dlci << 2) | 0x03, V.24 EA=1.
+                    let msc_addr = (dlci << 2) | 0x03;
+                    self.send_command(mcc::MSC, &[msc_addr, v24::DV | v24::RTR | v24::RTC | 0x01]);
                     self.out.push(Action::Opened);
                 }
             }
@@ -413,6 +471,18 @@ impl Mux {
                     return Err(Error::Malformed);
                 }
                 let dlci = body[0];
+                if !command && self.state == State::ClientWaitPnRsp && Some(dlci) == self.dlci {
+                    let asked = u16::from_le_bytes([body[4], body[5]]).clamp(1, MAX_MTU);
+                    self.mtu = self.mtu.min(asked);
+                    if body[1] & 0xF0 != 0 {
+                        self.credits = body[7].min(MAX_CREDITS);
+                    } else {
+                        self.credits = DEFAULT_CREDITS;
+                    }
+                    self.state = State::ClientWaitChanUa;
+                    self.send_frame(dlci, true, true, frame::SABM, &[]);
+                    return Ok(());
+                }
                 if !self.is_ours(dlci) || self.state == State::Open {
                     // Not this session's channel, or one is already open: an answer with no frame
                     // size and no credits, which the peer reads as a refusal.
@@ -443,11 +513,13 @@ impl Mux {
                 self.flush_pending();
             }
             mcc::MSC => {
-                if body.len() != 2 || !command {
+                if body.len() < 2 {
                     return Err(Error::Malformed);
                 }
-                // Echo it back as the response: this side is always ready for data.
-                self.send_command_reply(mcc::MSC, &[body[0], v24::DV | v24::RTR]);
+                if command {
+                    // Echo it back as the response: this side is always ready for data.
+                    self.send_command_reply(mcc::MSC, &body[..2]);
+                }
             }
             mcc::TEST => {
                 if command {
@@ -506,18 +578,19 @@ impl Mux {
             let take = self.pending.len().min(self.mtu as usize);
             let chunk: Vec<u8> = self.pending.drain(..take).collect();
             self.credits -= 1;
-            self.send_frame(dlci, true, false, frame::UIH, &chunk);
+            self.send_frame(dlci, self.initiator, false, frame::UIH, &chunk);
         }
     }
 
-    /// Gives the peer credits for frames it may send.
+    /// Gives the peer credits for frames it may send (RFCOMM 1.2 §6.5: on the data DLCI).
     fn grant_credits(&mut self, credits: u8) {
+        let Some(dlci) = self.dlci else { return };
         if self.state != State::Open {
             return;
         }
         self.peer_credits = self.peer_credits.saturating_add(credits).min(MAX_CREDITS);
-        // A UIH frame with P/F set carries one credit octet and no data.
-        self.send_frame(0, true, true, frame::UIH, &[credits]);
+        // A UIH frame with P/F set on the data DLCI carries one credit octet and no data.
+        self.send_frame(dlci, self.initiator, true, frame::UIH, &[credits]);
     }
 
     /// Ends the data channel, telling the peer when asked to.
@@ -554,22 +627,22 @@ impl Mux {
         self.out.push(Action::Send(encode(dlci, command, pf, kind, payload)));
     }
 
-    /// One multiplexer command from this side (a command, as Linux's `cr` set).
+    /// One multiplexer command from this side (outer UIH C/R = `self.initiator` per RFCOMM 1.2 §5.2.1.2).
     fn send_command(&mut self, kind: u8, body: &[u8]) {
         let mut payload = Vec::with_capacity(2 + body.len());
         payload.push((kind << 2) | 0x03);
         payload.push(((body.len() as u8) << 1) | 0x01);
         payload.extend_from_slice(body);
-        self.send_frame(0, true, false, frame::UIH, &payload);
+        self.send_frame(0, self.initiator, false, frame::UIH, &payload);
     }
 
-    /// One multiplexer answer from this side (a response).
+    /// One multiplexer answer from this side (outer UIH C/R = `self.initiator` per RFCOMM 1.2 §5.2.1.2).
     fn send_command_reply(&mut self, kind: u8, body: &[u8]) {
         let mut payload = Vec::with_capacity(2 + body.len());
         payload.push(kind << 2 | 0x01);
         payload.push(((body.len() as u8) << 1) | 0x01);
         payload.extend_from_slice(body);
-        self.send_frame(0, false, false, frame::UIH, &payload);
+        self.send_frame(0, self.initiator, false, frame::UIH, &payload);
     }
 }
 
@@ -680,7 +753,16 @@ mod tests {
         mux.frame(parse(&encode(dlci(1), true, true, frame::SABM, &[])).unwrap().unwrap().0).unwrap();
         let out = mux.take();
         assert_eq!(out[0], Action::Send(encode(dlci(1), false, true, frame::UA, &[])));
-        assert_eq!(out[1], Action::Send(encode(0, true, false, frame::UIH, &[mcc::MSC << 2 | 0x03, 0x05, dlci(1), v24::DV | v24::RTR])));
+        assert_eq!(
+            out[1],
+            Action::Send(encode(
+                0,
+                false,
+                false,
+                frame::UIH,
+                &[mcc::MSC << 2 | 0x03, 0x05, (dlci(1) << 2) | 0x03, v24::DV | v24::RTR | v24::RTC | 0x01]
+            ))
+        );
         assert_eq!(out[2], Action::Opened);
         assert!(mux.open());
 
@@ -688,10 +770,10 @@ mod tests {
         let frame = parse(&encode(dlci(1), true, false, frame::UIH, b"AT+BRSF=703\r")).unwrap().unwrap().0;
         mux.frame(frame).unwrap();
         let out = mux.take();
-        // One credit goes back (P/F set, one credit octet), then the data.
+        // One credit goes back on the data DLCI (P/F set, one credit octet), then the data.
         let [Action::Send(credit), Action::Data(data)] = &out[..] else { panic!("credit then data: {out:?}") };
         let (credit, _) = parse(credit).unwrap().expect("a frame");
-        assert_eq!((credit.dlci, credit.pf, credit.payload.clone()), (0, true, vec![1]));
+        assert_eq!((credit.dlci, credit.pf, credit.payload.clone()), (dlci(1), true, vec![1]));
         assert_eq!(data, b"AT+BRSF=703\r");
         assert_eq!(mux.send(b"\r\nOK\r\n"), 6);
         let out = mux.take();

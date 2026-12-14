@@ -30,10 +30,15 @@ dross_rt::main!(main);
 
 const STOP_BIT: u64 = 1;
 
+const RAMOOPS_SIG: u32 = 0x4347_4244; // "DBGC"
+const RAMOOPS_HDR: usize = 12;
+
 struct MappedUsb {
     mmio: u64,
     dma_va: u64,
     dma_phys: u32,
+    ramoops_va: u64,
+    ramoops_cap: usize,
 }
 
 impl MappedUsb {
@@ -51,10 +56,22 @@ impl MappedUsb {
         let mmio = sys::vm_map(core_mem, 0, core_size, 0, vm::READ | vm::WRITE).ok()?;
         let _ = sys::close(core_mem);
         let dma_va = sys::vm_map(dma_mem, 0, dma_size, 0, vm::READ | vm::WRITE).ok()?;
+        let (ramoops_va, ramoops_cap) = if let (Some(rmem), Some(rsize)) = (
+            boot.handle("resource/hoki-ramoops"),
+            boot.value_u64("hoki-ramoops-size"),
+        ) && rsize as usize > RAMOOPS_HDR
+            && let Ok(va) = sys::vm_map(rmem, 0, rsize, 0, vm::READ)
+        {
+            (va, (rsize as usize) - RAMOOPS_HDR)
+        } else {
+            (0, 0)
+        };
         Some(Self {
             mmio,
             dma_va,
             dma_phys: dma_phys as u32,
+            ramoops_va,
+            ramoops_cap,
         })
     }
 }
@@ -104,6 +121,42 @@ impl Ci13xxxHw for MappedUsb {
 
     fn delay_ms(&mut self, ms: u32) {
         thread::sleep(Duration::from_millis(ms as u64));
+    }
+
+    fn log_info(&self) -> Option<(u32, u32, u32)> {
+        if self.ramoops_va == 0 || self.ramoops_cap == 0 {
+            return None;
+        }
+        io::device_fence();
+        let hdr = self.ramoops_va as *const u32;
+        let sig = unsafe { hdr.read_volatile() };
+        if sig != RAMOOPS_SIG {
+            return Some((0, 0, self.ramoops_cap as u32));
+        }
+        let start = unsafe { hdr.add(1).read_volatile() };
+        let size = unsafe { hdr.add(2).read_volatile() }.min(self.ramoops_cap as u32);
+        Some((start, size, self.ramoops_cap as u32))
+    }
+
+    fn read_log(&self, offset: u32, out: &mut [u8]) -> usize {
+        let Some((start, size, cap)) = self.log_info() else {
+            return 0;
+        };
+        if offset >= size || cap == 0 {
+            return 0;
+        }
+        let avail = (size - offset) as usize;
+        let take = avail.min(out.len());
+        let cap_usize = cap as usize;
+        // Chronological start in ring: if wrapped (size == cap), oldest byte is at `start`;
+        // otherwise oldest byte is at 0.
+        let base = if size == cap { (start as usize) % cap_usize } else { 0 };
+        let data_ptr = (self.ramoops_va + RAMOOPS_HDR as u64) as *const u8;
+        for (i, dst) in out[..take].iter_mut().enumerate() {
+            let pos = (base + (offset as usize) + i) % cap_usize;
+            *dst = unsafe { data_ptr.add(pos).read_volatile() };
+        }
+        take
     }
 }
 

@@ -183,10 +183,16 @@ impl Session {
     }
     /// An EAPOL frame from the AP. Ok(true) if hostap took it.
     pub fn eapol(&mut self, host: &mut dyn Host, payload: &[u8]) -> Result<bool, Error> {
+        self.eapol_encrypted(host, payload, false)
+    }
+    /// An EAPOL frame from the AP, with whether the 802.11 frame was CCMP/TKIP protected
+    /// (`true` for post-handshake GTK rekey frames, required by hostap's `FRAME_ENCRYPTED` check).
+    pub fn eapol_encrypted(&mut self, host: &mut dyn Host, payload: &[u8], encrypted: bool) -> Result<bool, Error> {
         if payload.len() < 4 || payload.len() > 1500 {
             return Err(Error::Refused);
         }
-        self.call(host, |inner| unsafe { deck_rsn_receive(inner.core, inner.bssid.as_ptr(), payload.as_ptr(), payload.len(), 0) == 1 })
+        let enc = i32::from(encrypted);
+        self.call(host, |inner| unsafe { deck_rsn_receive(inner.core, inner.bssid.as_ptr(), payload.as_ptr(), payload.len(), enc) == 1 })
     }
     /// Runs hostap's timers that are due.
     pub fn poll(&mut self, host: &mut dyn Host) -> Result<(), Error> {

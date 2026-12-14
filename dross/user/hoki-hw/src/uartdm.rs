@@ -117,6 +117,7 @@ pub const UART_DM_DMEN_RX_BAM_ENABLE: u32 = 1 << 3;
 pub const UART_DM_DMEN_TX_SC_ENABLE: u32 = 1 << 4;
 pub const UART_DM_DMEN_RX_SC_ENABLE: u32 = 1 << 5;
 
+pub const UART_DM_RXFS_FIFO_MASK: u32 = 0x7F;
 pub const UART_DM_RXFS_BUF_SHIFT: u32 = 7;
 pub const UART_DM_RXFS_BUF_MASK: u32 = 0x7;
 
@@ -232,8 +233,6 @@ pub struct UartDmStats {
 const RX_RING_CAP: usize = 512;
 /// Bounded spin waiting for `TX_READY` within a chunk that already fits in the 64-byte FIFO.
 const TX_WORD_SPIN_LIMIT: u32 = 10_000;
-/// Bounded spin waiting for `RX_READY` right after `CMD_FORCE_STALE`.
-const STALE_SPIN_LIMIT: u32 = 1_000;
 
 /// Baud clock, CSR divisor code, and RX stale timeout from `msm_serial.c`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -459,7 +458,17 @@ impl<R: UartDmRegs> UartDm<R> {
         (isr & UART_ISR_TX_READY) != 0
     }
 
-    /// Pull available bytes from UARTDM v1.4 RX FIFO and packing buffer into `self.rx_ring`.
+    /// Pull available bytes from UARTDM v1.4 RX FIFO into `self.rx_ring`.
+    ///
+    /// Never issues `CMD_FORCE_STALE` during normal streaming RX: at 3.2 Mbps a forced stale
+    /// races with incoming bytes completing a 4-byte packing word and corrupts `RX_TOTAL_SNAP`,
+    /// silently dropping bytes mid-packet. Instead we follow Linux `msm_serial.c`
+    /// (`msm_handle_rx_dm`):
+    /// - When hardware `UART_ISR_RXSTALE` is latched, `UART_DM_RX_TOTAL_SNAP` is exact to the
+    ///   byte; drain all `snap - rx_snap_consumed` bytes (including any partial final word) and
+    ///   re-arm `DMRX`.
+    /// - While `UART_ISR_RXSTALE` is NOT set, read at most `fifo_words - 1` complete 4-byte words
+    ///   so a partial stale word arriving at the FIFO tail can never be misread as 4 bytes.
     fn drain_rx_hw(&mut self) {
         // Clear overrun if hardware flagged one (out-of-band on MSM UARTDM).
         if (self.regs.read32(UART_SR) & UART_SR_OVERRUN) != 0 {
@@ -483,15 +492,15 @@ impl<R: UartDmRegs> UartDm<R> {
             return;
         }
 
-        // 3. Drain any complete 4-byte words already in the RX FIFO (while stale has not fired).
-        while self.rx_room() >= 4 {
-            if (self.regs.read32(UART_ISR) & UART_ISR_RXSTALE) != 0 {
-                let snap = self.regs.read32(UART_DM_RX_TOTAL_SNAP);
-                self.rx_stale_pending = snap.saturating_sub(self.rx_snap_consumed);
-                self.rx_snap_consumed = 0;
-                self.stats.stale_events = self.stats.stale_events.saturating_add(1);
-                self.drain_stale_pending();
-                return;
+        // 3. No stale event yet: drain only guaranteed-complete 4-byte words (`fifo_words - 1`).
+        //    The trailing word (or 1..3 bytes in the packing buffer) is flushed atomically by
+        //    the hardware RXSTALE timer (~10 us at 3.2 Mbps, ~52 us at 115200 baud).
+        let rxfs = self.regs.read32(UART_DM_RXFS);
+        let fifo_words = (rxfs & UART_DM_RXFS_FIFO_MASK) as usize;
+        let safe_words = fifo_words.saturating_sub(1);
+        for _ in 0..safe_words {
+            if self.rx_room() < 4 {
+                break;
             }
             if (self.regs.read32(UART_SR) & UART_SR_RX_READY) == 0 {
                 break;
@@ -501,33 +510,6 @@ impl<R: UartDmRegs> UartDm<R> {
             self.rx_push_bytes(&bytes);
             self.rx_snap_consumed = self.rx_snap_consumed.saturating_add(4);
             self.stats.rx_bytes = self.stats.rx_bytes.saturating_add(4);
-        }
-
-        // 4. If RX FIFO has no full words and internal ring still has space, check if 1..3 bytes
-        // are sitting in the RX packing buffer (`UART_DM_RXFS[9:7]`). Issue `FORCE_STALE` to flush
-        // them immediately (`msm_poll_get_char_dm`, `msm_serial.c` lines 1475-1485).
-        if self.rx_room() >= 4 && (self.regs.read32(UART_SR) & UART_SR_RX_READY) == 0 {
-            let rxfs = self.regs.read32(UART_DM_RXFS);
-            let packing = ((rxfs >> UART_DM_RXFS_BUF_SHIFT) & UART_DM_RXFS_BUF_MASK) as usize;
-            if packing > 0 {
-                self.stats.forced_stales = self.stats.forced_stales.saturating_add(1);
-                self.regs.write32(UART_CR, UART_CR_CMD_FORCE_STALE);
-                for _ in 0..STALE_SPIN_LIMIT {
-                    if (self.regs.read32(UART_SR) & UART_SR_RX_READY) != 0 {
-                        break;
-                    }
-                    core::hint::spin_loop();
-                }
-                let snap = self.regs.read32(UART_DM_RX_TOTAL_SNAP);
-                let total = if snap > self.rx_snap_consumed {
-                    snap - self.rx_snap_consumed
-                } else {
-                    packing as u32
-                };
-                self.rx_snap_consumed = 0;
-                self.rx_stale_pending = total;
-                self.drain_stale_pending();
-            }
         }
     }
 
@@ -863,15 +845,16 @@ mod tests {
             assert_eq!(uart.regs().ncf_tx, len as u32);
             assert!(uart.tx_empty().unwrap());
 
-            // RX unpacking via FORCE_STALE for partial tails (1..3 bytes) + full 4-byte words
+            // RX unpacking via hardware RXSTALE interrupt flag (bulk read)
             uart.regs_mut().feed_rx(&payload);
+            uart.regs_mut().trigger_stale();
             let mut got = vec![0u8; 32];
             let n = uart.recv(&mut got).unwrap();
-            assert_eq!(n, len, "RX force-stale len {len}");
+            assert_eq!(n, len, "RX hw-stale len {len}");
             assert_eq!(&got[..n], &payload[..], "RX mismatch for len {len}");
             assert_eq!(uart.recv(&mut got).unwrap(), 0);
 
-            // RX unpacking via hardware RXSTALE interrupt flag
+            // RX unpacking via hardware RXSTALE interrupt flag (3-byte chunked reads)
             uart.regs_mut().feed_rx(&payload);
             uart.regs_mut().trigger_stale();
             let mut got2 = Vec::new();
@@ -889,23 +872,57 @@ mod tests {
     }
 
     #[test]
+    fn rx_streaming_partial_packing_never_drops_bytes() {
+        // Reproduces the live 3.2 Mbps AirPods H4 ACL packet arrival where polling occurs
+        // mid-packet with 2 bytes in the packing buffer before the next 2 bytes complete the word.
+        let mut uart = UartDm::new(FakeUartDm::new());
+        uart.set_line(Line::Run3200000Flow).unwrap();
+
+        let part1 = [0x02, 0x02, 0x20, 0x14, 0x00, 0x10, 0x00, 0x41, 0x00, 0x39];
+        let part2 = [0xEF, 0x19, b'A', b'T', b'+', b'B', b'R', b'S', b'F', b'=', b'6', b'6', b'7', b'\r', 0x55];
+        uart.regs_mut().feed_rx(&part1);
+        let mut got = Vec::new();
+        let mut buf = [0u8; 32];
+        let n1 = uart.recv(&mut buf).unwrap();
+        got.extend_from_slice(&buf[..n1]);
+
+        uart.regs_mut().feed_rx(&part2);
+        uart.regs_mut().trigger_stale();
+        loop {
+            let k = uart.recv(&mut buf).unwrap();
+            if k == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..k]);
+        }
+        let mut expected = part1.to_vec();
+        expected.extend_from_slice(&part2);
+        assert_eq!(got, expected);
+        assert_eq!(uart.stats().forced_stales, 0);
+    }
+
+    #[test]
     fn rx_mixed_full_words_then_hw_stale_snapshot_accounting() {
-        // First 8 bytes arrive (2 full FIFO words), driver reads them, then 3 more bytes arrive
-        // and hardware fires RXSTALE with RX_TOTAL_SNAP = 11. Driver must return only the 3 new bytes!
+        // First 8 bytes arrive (2 full FIFO words -> driver drains 1 safe word = 4 bytes), then
+        // 3 more bytes arrive and hardware fires RXSTALE with RX_TOTAL_SNAP = 11. Driver must
+        // return all remaining 7 bytes cleanly without duplicating or dropping any!
         let mut uart = UartDm::new(FakeUartDm::new());
         uart.set_line(Line::Init115200Flow).unwrap();
 
         uart.regs_mut().feed_rx(&[1, 2, 3, 4, 5, 6, 7, 8]);
         let mut buf = [0u8; 16];
-        assert_eq!(uart.recv(&mut buf).unwrap(), 8);
-        assert_eq!(&buf[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut got = Vec::new();
+        let n1 = uart.recv(&mut buf).unwrap();
+        got.extend_from_slice(&buf[..n1]);
+        assert_eq!(got, &[1, 2, 3, 4]);
 
         uart.regs_mut().feed_rx(&[9, 10, 11]);
         uart.regs_mut().trigger_stale();
         assert_eq!(uart.regs().rx_total_snap, 11);
 
-        assert_eq!(uart.recv(&mut buf).unwrap(), 3);
-        assert_eq!(&buf[..3], &[9, 10, 11]);
+        let n2 = uart.recv(&mut buf).unwrap();
+        got.extend_from_slice(&buf[..n2]);
+        assert_eq!(got, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         assert_eq!(uart.recv(&mut buf).unwrap(), 0);
     }
 
@@ -938,6 +955,7 @@ mod tests {
             UART_MR1_CTS_CTL | UART_MR1_RX_RDY_CTL
         );
         // Bytes received before the same-baud flow toggle are preserved
+        uart.regs_mut().trigger_stale();
         let mut kept = [0u8; 4];
         assert_eq!(uart.recv(&mut kept).unwrap(), 4);
         assert_eq!(kept, [0x04, 0x0E, 0x04, 0x01]);
@@ -980,6 +998,7 @@ mod tests {
         link.port()
             .regs_mut()
             .feed_rx(&[0x04, 0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00]);
+        link.port().regs_mut().trigger_stale();
         let pkt = link.recv().unwrap().expect("expected HCI event");
         assert_eq!(pkt.0, PacketType::Event);
         assert_eq!(pkt.1, [0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00]);

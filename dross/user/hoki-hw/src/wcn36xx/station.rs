@@ -650,10 +650,14 @@ impl Wcn36xxStation {
             j.session = None;
             let bssid = j.target.bssid;
             let bss_idx = j.bss_index;
-            let sta_idx = j.bss_sta_index;
+            let bss_sta_idx = j.bss_sta_index;
+            let sta_idx = j.sta_index;
             self.hal_queue.clear();
-            if sta_idx != hal::HAL_STA_INVALID_IDX {
+            if sta_idx != hal::HAL_STA_INVALID_IDX && sta_idx != bss_sta_idx {
                 self.hal_queue.push_back(HalCmd::DeleteSta(sta_idx));
+            }
+            if bss_sta_idx != hal::HAL_STA_INVALID_IDX {
+                self.hal_queue.push_back(HalCmd::DeleteSta(bss_sta_idx));
             }
             if bss_idx != hal::HAL_BSS_INVALID_IDX {
                 self.hal_queue.push_back(HalCmd::DeleteBss(bss_idx));
@@ -1048,18 +1052,7 @@ impl Wcn36xxStation {
                         self.on_post_assoc_complete(io, now_ms, events);
                     }
                     LinkState::Idle if self.state == StationState::Disconnecting => {
-                        let reason = self
-                            .join
-                            .take()
-                            .and_then(|j| j.disconnect_reason)
-                            .unwrap_or("disconnected");
-                        if self.stop_after_disconnect {
-                            self.stop_after_disconnect = false;
-                            self.enqueue_stop_sequence();
-                        } else {
-                            self.state = StationState::Ready;
-                        }
-                        events.push(StationEvent::Disconnected { reason });
+                        self.finish_disconnect_if_done(events);
                     }
                     _ if !ok => {
                         self.disconnect(io, "set link state failed");
@@ -1128,9 +1121,15 @@ impl Wcn36xxStation {
             }
             HalCmd::DeleteSta(_) => {
                 let _ = hal::parse_delete_sta_rsp(pkt);
+                if self.state == StationState::Disconnecting {
+                    self.finish_disconnect_if_done(events);
+                }
             }
             HalCmd::DeleteBss(_) => {
                 let _ = hal::parse_delete_bss_rsp(pkt);
+                if self.state == StationState::Disconnecting {
+                    self.finish_disconnect_if_done(events);
+                }
             }
             HalCmd::DelStaSelf => {
                 let _ = hal::parse_del_sta_self_rsp(pkt);
@@ -1143,6 +1142,24 @@ impl Wcn36xxStation {
                 events.push(StationEvent::Stopped);
             }
         }
+    }
+
+    fn finish_disconnect_if_done(&mut self, events: &mut Vec<StationEvent>) {
+        if !self.hal_queue.is_empty() {
+            return;
+        }
+        let reason = self
+            .join
+            .take()
+            .and_then(|j| j.disconnect_reason)
+            .unwrap_or("disconnected");
+        if self.stop_after_disconnect {
+            self.stop_after_disconnect = false;
+            self.enqueue_stop_sequence();
+        } else {
+            self.state = StationState::Ready;
+        }
+        events.push(StationEvent::Disconnected { reason });
     }
 
     fn send_auth<I: DxeIo>(&mut self, io: &mut I, now_ms: u64) {
@@ -1361,12 +1378,13 @@ impl Wcn36xxStation {
                 if pkt.frame[10..16] != bssid || pkt.frame[16..22] == self.own_mac {
                     return;
                 }
+                let protected = (pkt.frame[1] & 0x40) != 0;
                 let Some((eth, ethertype)) = decap_80211_to_eth(&pkt.frame) else {
                     return;
                 };
                 if ethertype == ETHERTYPE_EAPOL {
                     if matches!(self.state, StationState::Handshake | StationState::Connected) {
-                        self.handle_rx_eapol(io, &eth[ETHER_HDR_LEN..], events);
+                        self.handle_rx_eapol(io, &eth[ETHER_HDR_LEN..], protected, events);
                     }
                 } else if self.state == StationState::Connected {
                     events.push(StationEvent::RxEthernet(eth));
@@ -1497,6 +1515,7 @@ impl Wcn36xxStation {
         &mut self,
         io: &mut I,
         payload: &[u8],
+        protected: bool,
         events: &mut Vec<StationEvent>,
     ) {
         let mut actions = Vec::new();
@@ -1508,7 +1527,7 @@ impl Wcn36xxStation {
         let (ok, disc) = if let Some(j) = self.join.as_mut()
             && let Some(s) = j.session.as_mut()
         {
-            let res = s.eapol(&mut SupplicantHost(&mut actions), payload);
+            let res = s.eapol_encrypted(&mut SupplicantHost(&mut actions), payload, protected);
             (res.is_ok(), s.disconnected())
         } else {
             return;

@@ -20,15 +20,16 @@ use dross_rt::{
 };
 use hoki_hw::{
     bt_watch::{
-        BT_DEVICE_INFO_BYTES, BT_REPLY_BYTES, BtDeviceClass, BtDeviceInfo, BtRequest, BtTelemetry,
+        BtDeviceClass, BtDeviceInfo, BtRequest, BtTelemetry,
         BtTransport,
     },
     chatgpt_voice::{CHAT_STATUS_BYTES, ChatRequest, ChatStatus},
     dsi_brightness::{self, DsiHost},
     gnss_client::{GPS_SNAPSHOT_BYTES, GpsRequest, GpsSnapshot},
     protocol::{
-        AUDIO_REPLY_BYTES, AudioRequest, AudioTelemetry, INPUT_EVENT_BYTES, InputEvent,
-        PMIC_REPLY_BYTES, PmicRequest, PmicTelemetry, WIFI_REPLY_BYTES, WifiRequest, WifiTelemetry,
+        AUDIO_REPLY_BYTES, AudioRequest, AudioTelemetry, HapticPattern, INPUT_EVENT_BYTES,
+        InputEvent, PMIC_REPLY_BYTES, PmicRequest, PmicTelemetry, WIFI_REPLY_BYTES, WifiRequest,
+        WifiTelemetry,
     },
 };
 use oscar_watch::{
@@ -171,21 +172,23 @@ fn send_wifi(wifi_ch: Option<Handle>, req: WifiRequest) -> Option<WifiTelemetry>
 
 fn send_bt(bt_ch: Option<Handle>, req: BtRequest) -> Option<BtTelemetry> {
     let ch = bt_ch?;
+    let mut buf = [0u8; 128];
+    while sys::channel_read(ch, &mut buf, &mut [], 0).is_ok() {}
     if sys::channel_write(ch, &req.encode(), &[]).is_err() {
         return None;
     }
-    let mut buf = [0u8; BT_REPLY_BYTES];
-    let (n, _) = sys::channel_read(ch, &mut buf, &mut [], sys::after_ms(150)).ok()?;
+    let (n, _) = sys::channel_read(ch, &mut buf, &mut [], sys::after_ms(300)).ok()?;
     BtTelemetry::decode(&buf[..n])
 }
 
 fn send_bt_device(bt_ch: Option<Handle>, index: u8) -> Option<BtDeviceInfo> {
     let ch = bt_ch?;
+    let mut buf = [0u8; 128];
+    while sys::channel_read(ch, &mut buf, &mut [], 0).is_ok() {}
     if sys::channel_write(ch, &BtRequest::GetDevice { index }.encode(), &[]).is_err() {
         return None;
     }
-    let mut buf = [0u8; BT_DEVICE_INFO_BYTES];
-    let (n, _) = sys::channel_read(ch, &mut buf, &mut [], sys::after_ms(120)).ok()?;
+    let (n, _) = sys::channel_read(ch, &mut buf, &mut [], sys::after_ms(300)).ok()?;
     BtDeviceInfo::decode(&buf[..n])
 }
 
@@ -315,6 +318,8 @@ fn main(handle: Handle) -> i32 {
     let mut next_bt_ns = last_ns.saturating_add(SVC_IDLE_NS);
     let mut next_gps_ns = last_ns.saturating_add(SVC_IDLE_NS);
     let mut next_chat_ns = last_ns.saturating_add(SVC_IDLE_NS);
+    let mut last_bt_count: u8 = 0;
+    let mut was_bt_scanning = false;
     let mut ev_buf = [0u8; 64];
 
     loop {
@@ -328,8 +333,24 @@ fn main(handle: Handle) -> i32 {
             while let Ok((n, _)) = sys::channel_read(ch, &mut ev_buf, &mut [], 0) {
                 if n >= INPUT_EVENT_BYTES
                     && let Some(ev) = InputEvent::decode(&ev_buf[..n])
-                    && let Some(action) = state.handle_input(ev)
                 {
+                    let prev_screen = state.screen;
+                    let is_btn_down = matches!(ev, InputEvent::Button { pressed: true, .. });
+                    let action = state.handle_input(ev);
+                    // Crisp tactile haptic tick on every physical button press or UI button/screen tap
+                    // (unless the action itself already fires a dedicated haptic pattern).
+                    let action_has_haptic = matches!(action, Some(WatchAction::PlayHaptic { .. }));
+                    let screen_changed = state.screen != prev_screen;
+                    if !action_has_haptic && (is_btn_down || action.is_some() || screen_changed) {
+                        let _ = send_pmic(
+                            pmic_ch,
+                            PmicRequest::PlayHaptic {
+                                pattern: HapticPattern::Tick,
+                                strength_pct: if is_btn_down { 100 } else { 90 },
+                            },
+                        );
+                    }
+                    if let Some(action) = action {
                     match action {
                         WatchAction::PlayHaptic { pattern, strength_pct } => {
                             if let Some(t) = send_pmic(pmic_ch, PmicRequest::PlayHaptic { pattern, strength_pct }) {
@@ -450,6 +471,7 @@ fn main(handle: Handle) -> i32 {
                             }
                         }
                     }
+                    }
                 }
             }
         }
@@ -486,9 +508,23 @@ fn main(handle: Handle) -> i32 {
             next_bt_ns = now.saturating_add(period);
             if let Some(b) = send_bt(bt_ch, BtRequest::GetTelemetry) {
                 let count = b.discovered_count;
+                let scan_finished = was_bt_scanning && !b.scanning;
+                was_bt_scanning = b.scanning;
                 state.update_bt(b);
-                if state.screen == Screen::Bluetooth || count.min(8) as usize != state.bt_devices.len() {
-                    state.update_bt_devices(poll_bt_devices(bt_ch, count));
+                let need_refresh = count != last_bt_count
+                    || scan_finished
+                    || (count > 0 && state.bt_devices.is_empty());
+                if need_refresh {
+                    if count == 0 {
+                        last_bt_count = 0;
+                        state.update_bt_devices(Vec::new());
+                    } else {
+                        let devs = poll_bt_devices(bt_ch, count);
+                        if !devs.is_empty() {
+                            last_bt_count = count;
+                            state.update_bt_devices(devs);
+                        }
+                    }
                 }
             }
         }
