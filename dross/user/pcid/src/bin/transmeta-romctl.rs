@@ -45,15 +45,16 @@ const TOW: u8 = 1 << 3;
 const SYSTEM_ROM: u64 = 0xfff8_0000;
 const SYSTEM_ROM_BYTES: usize = 512 << 10;
 const CALIBRATION_REPORT: &str = "transmeta-romctl-calibration-20261214.txt";
+const HANDOFF_CALIBRATION_REPORT: &str = "transmeta-romctl-handoff-calibration-20261214.txt";
 const PROBE_REPORT: &str = "transmeta-romctl-probe-20261213.txt";
 const DUMP_REPORT: &str = "transmeta-romctl-dump-20261213.txt";
 const READBACKS: usize = 4;
 const EVIDENCE_MAGIC: [u8; 4] = *b"RME1";
-const EVIDENCE_VERSION: u32 = 1;
+const EVIDENCE_VERSION: u32 = 2;
 const EVIDENCE_HEADER_BYTES: usize = 32;
 const EVIDENCE_ENTRY_BYTES: usize = 8;
 const EVIDENCE_MAX_CAPTURES: usize = 6;
-const EVIDENCE_MESSAGE: &[u8] = b"transmeta-romctl-evidence-v1";
+const EVIDENCE_MESSAGE: &[u8] = b"transmeta-romctl-evidence-v2";
 
 fn deadline() -> Deadline {
     Deadline::from_now(Duration::from_secs(180))
@@ -441,6 +442,7 @@ fn wait_for(boot: &Bootstrap, name: &str, word: &[u8]) -> Result<(), String> {
 fn report_name(operation: &str) -> Option<&'static str> {
     match operation {
         "calibrate" => Some(CALIBRATION_REPORT),
+        "calibrate-handoff" => Some(HANDOFF_CALIBRATION_REPORT),
         "probe" => Some(PROBE_REPORT),
         "dump" => Some(DUMP_REPORT),
         _ => None,
@@ -452,6 +454,7 @@ fn operation_code(operation: &str) -> Option<u32> {
         "calibrate" => Some(1),
         "probe" => Some(2),
         "dump" => Some(3),
+        "calibrate-handoff" => Some(4),
         _ => None,
     }
 }
@@ -461,6 +464,7 @@ fn operation_from_code(code: u32) -> Option<&'static str> {
         1 => Some("calibrate"),
         2 => Some("probe"),
         3 => Some("dump"),
+        4 => Some("calibrate-handoff"),
         _ => None,
     }
 }
@@ -515,10 +519,16 @@ fn handoff(
         bytes.extend_from_slice(&capture.bytes);
     }
 
-    let size = bytes.len() as u64;
-    let memory =
-        sys::mem_create(size, 0).map_err(|error| format!("making evidence memory: {error:?}"))?;
-    let mapped = match sys::vm_map(memory, 0, size, 0, vm::READ | vm::WRITE) {
+    let logical_bytes =
+        u32::try_from(bytes.len()).map_err(|_| String::from("ROMCTL evidence is too large"))?;
+    bytes[20..24].copy_from_slice(&logical_bytes.to_le_bytes());
+    let allocation_bytes = bytes
+        .len()
+        .checked_next_multiple_of(4096)
+        .ok_or("ROMCTL evidence allocation overflow")? as u64;
+    let memory = sys::mem_create(allocation_bytes, 0)
+        .map_err(|error| format!("making evidence memory: {error:?}"))?;
+    let mapped = match sys::vm_map(memory, 0, allocation_bytes, 0, vm::READ | vm::WRITE) {
         Ok(mapped) => mapped,
         Err(error) => {
             let _ = sys::close(memory);
@@ -527,7 +537,7 @@ fn handoff(
     };
     // SAFETY: this new mapping is writable for exactly `bytes.len()` bytes and does not overlap `bytes`.
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped as *mut u8, bytes.len()) };
-    let _ = sys::vm_unmap(mapped, size);
+    let _ = sys::vm_unmap(mapped, allocation_bytes);
     let shared = match sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER) {
         Ok(shared) => shared,
         Err(error) => {
@@ -547,7 +557,8 @@ fn save_handoff(boot: &Bootstrap, bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < EVIDENCE_HEADER_BYTES
         || bytes[..4] != EVIDENCE_MAGIC
         || u32_at(bytes, 4) != Some(EVIDENCE_VERSION)
-        || bytes[20..EVIDENCE_HEADER_BYTES]
+        || u32::try_from(bytes.len()).ok() != u32_at(bytes, 20)
+        || bytes[24..EVIDENCE_HEADER_BYTES]
             .iter()
             .any(|byte| *byte != 0)
     {
@@ -595,7 +606,7 @@ fn save_handoff(boot: &Bootstrap, bytes: &[u8]) -> Result<(), String> {
         data_at = end;
     }
     if data_at != bytes.len()
-        || matches!(operation, "calibrate" | "probe") && count != 0
+        || matches!(operation, "calibrate" | "calibrate-handoff" | "probe") && count != 0
         || operation == "dump" && !matches!(count, 0 | 6)
         || count == 6
             && (1..=2).any(|run| {
@@ -655,14 +666,25 @@ fn receive_and_save(boot: &Bootstrap) -> Result<(), String> {
     };
     // SAFETY: the received memory was size-checked and remains mapped read-only through `save_handoff`.
     let bytes = unsafe { core::slice::from_raw_parts(mapped as *const u8, size as usize) };
-    let saved = save_handoff(boot, bytes);
+    let logical_bytes = u32_at(bytes, 20).unwrap_or(0) as usize;
+    let saved = if logical_bytes < EVIDENCE_HEADER_BYTES || logical_bytes > bytes.len() {
+        Err(String::from(
+            "ROMCTL evidence logical size is out of bounds",
+        ))
+    } else {
+        save_handoff(boot, &bytes[..logical_bytes])
+    };
     let _ = sys::vm_unmap(mapped, size);
     let _ = sys::close(memory);
     saved
 }
 
 fn producer_handoff(boot: &Bootstrap) -> bool {
-    boot.handle("evidence").is_some() && matches!(boot.value("operation"), Some("probe" | "dump"))
+    boot.handle("evidence").is_some()
+        && matches!(
+            boot.value("operation"),
+            Some("calibrate-handoff" | "probe" | "dump")
+        )
 }
 
 fn withhold_forever() -> ! {
@@ -702,7 +724,10 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
     if operation == "save" {
         return receive_and_save(boot);
     }
-    if !matches!(operation, "calibrate" | "probe" | "dump") {
+    if !matches!(
+        operation,
+        "calibrate" | "calibrate-handoff" | "probe" | "dump"
+    ) {
         return Err(format!("unknown operation {operation:?}"));
     }
     let mut report = format!(
@@ -725,7 +750,8 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
     let _ = writeln!(report, "identity_expected={}", u8::from(identity));
     let _ = writeln!(report, "initial_exact={}", u8::from(initial_exact));
 
-    let outcome = if operation == "calibrate" {
+    let calibration = matches!(operation, "calibrate" | "calibrate-handoff");
+    let outcome = if calibration {
         // Exercise the complete delayed disk/report path without changing PCI configuration data. This distinguishes
         // a storage handoff failure from a guarded ROMCTL refusal before another live register experiment.
         let _ = writeln!(report, "calibration_read_only=1");
@@ -764,9 +790,9 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
         Outcome::Safe {
             confirmed,
             captures,
-        } if final_exact || operation == "calibrate" => {
+        } if final_exact || calibration => {
             let _ = writeln!(report, "confirmed={}", u8::from(confirmed));
-            if operation == "calibrate" {
+            if calibration {
                 println!("transmeta-romctl: read-only calibration complete; saving evidence");
             } else {
                 println!("transmeta-romctl: A1 and BIOS restored; allowing disk startup");
