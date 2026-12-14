@@ -26,6 +26,9 @@ pub mod pc;
 pub(crate) mod pc_rules;
 pub mod port;
 pub mod power;
+/// Pure MBM29F016A transaction model for the VAIO normal-CMS header sector. It has no hardware mapping or entry
+/// point; the live writer remains absent while the command, polling, reset and verification rules are tested.
+pub mod transmeta_flash;
 
 #[cfg(target_os = "none")]
 pub mod restart;
