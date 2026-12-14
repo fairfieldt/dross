@@ -15,7 +15,7 @@ use core::{
     sync::atomic::{Ordering, fence},
 };
 use dross_rt::{
-    Handle,
+    FOREVER, Handle,
     abi::vm,
     bootstrap::Bootstrap,
     deadline::{Deadline, Duration},
@@ -419,6 +419,19 @@ fn signal(boot: &Bootstrap, name: &str, word: &[u8]) -> Result<(), String> {
     sys::channel_write(channel, word, &[]).map_err(|error| format!("signalling {name}: {error:?}"))
 }
 
+fn wait_for(boot: &Bootstrap, name: &str, word: &[u8]) -> Result<(), String> {
+    let channel = boot
+        .handle(name)
+        .ok_or_else(|| format!("no `{name}` channel"))?;
+    let mut bytes = [0u8; 16];
+    let (count, handles) = sys::channel_read(channel, &mut bytes, &mut [], FOREVER)
+        .map_err(|error| format!("waiting for {name}: {error:?}"))?;
+    if handles != 0 || bytes.get(..count) != Some(word) {
+        return Err(format!("unexpected {name} signal"));
+    }
+    Ok(())
+}
+
 fn save(
     boot: &Bootstrap,
     operation: &str,
@@ -510,6 +523,7 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
             let _ = writeln!(report, "confirmed={}", u8::from(confirmed));
             println!("transmeta-romctl: A1 and BIOS restored; allowing disk startup");
             signal(boot, "safe", b"safe")?;
+            wait_for(boot, "storage-ready", b"ready")?;
             let saved = save(boot, operation, report.as_bytes(), &captures);
             match &saved {
                 Ok(()) => println!("transmeta-romctl: evidence saved"),
