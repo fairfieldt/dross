@@ -38,6 +38,13 @@ test = false
 bench = false
 
 [[bin]]
+name = "transmeta-romctl"
+path = "src/bin/transmeta-romctl.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
 name = "apple-pcie-inventory"
 path = "src/bin/apple-inventory.rs"
 required-features = ["native"]
