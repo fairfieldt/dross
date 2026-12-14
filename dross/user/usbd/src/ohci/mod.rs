@@ -374,35 +374,43 @@ impl Usb {
             return true;
         };
         self.devices[address as usize].as_mut().unwrap().descriptor.copy_from_slice(&d);
-        self.configure(address, &place);
+        let retry = self.configure(address, &place).is_err();
+        if retry {
+            // A stalled SET_CONFIGURATION left the VAIO's entire USB hub
+            // invisible until a physical replug. No children are live yet.
+            // Release address and EP0 before the bounded port-reset retry.
+            self.remove_device(address);
+        }
         self.report_usage();
-        true
+        !retry
     }
 
-    fn configure(&mut self, address: u8, place: &str) {
+    /// Err requests a fresh port reset, only before any class driver is live.
+    fn configure(&mut self, address: u8, place: &str) -> Result<(), ()> {
         let d = self.device(address).unwrap().descriptor;
         let (vendor, product) = (u16::from_le_bytes([d[8], d[9]]), u16::from_le_bytes([d[10], d[11]]));
         let low_speed = self.device(address).unwrap().low_speed;
         let speed = if low_speed { "low" } else { "full" };
         let Some(head) = self.get_descriptor(address, 2, 0, 9).filter(|h| h.len() == 9) else {
             println!("{place}: address {address}, {vendor:04x}:{product:04x}, {speed} speed, no configuration");
-            return;
+            return Ok(());
         };
         let total = u16::from_le_bytes([head[2], head[3]]).min(DATA_MAX as u16);
         let Some(cfg) = self.get_descriptor(address, 2, 0, total) else {
             println!("{place}: configuration descriptor unreadable");
-            return;
+            return Ok(());
         };
         let Some(config) = Configuration::parse(&cfg) else {
             println!("{place}: configuration descriptor malformed");
-            return;
+            return Ok(());
         };
         if d[4] == 9 || config.defaults().any(|i| i.class == 9) {
             println!("{place}: address {address}, {vendor:04x}:{product:04x}, {speed} speed, hub");
-            if self.set_configuration(address, config.value) {
-                self.configure_hub(address, place, hub_status_endpoint(&cfg));
+            if !self.set_configuration(address, config.value) {
+                return Err(());
             }
-            return;
+            self.configure_hub(address, place, hub_status_endpoint(&cfg));
+            return Ok(());
         }
         let hids: Vec<(u8, Hid, crate::usb_config::EndpointDescriptor, Option<u16>)> = config.defaults()
             .filter_map(|i| {
@@ -468,10 +476,10 @@ impl Usb {
         let ecm = ecm.zip(ecm_channel);
         if hids.is_empty() && disk.is_none() && ethernet.is_none() && ecm.is_none() && bluetooth.is_none() {
             self.describe_undriven(address, place, &config);
-            return;
+            return Ok(());
         }
         if !self.set_configuration(address, ecm.map_or(config.value, |(c, _)| c.value)) {
-            return;
+            return Ok(());
         }
         for (iface, kind, endpoint, report_length) in hids {
             self.start_input(address, place, iface, kind, endpoint, report_length);
@@ -488,6 +496,7 @@ impl Usb {
         if let Some(f) = bluetooth {
             self.bluetooth_start(address, place, f);
         }
+        Ok(())
     }
 
     /// The CDC-ECM function of the device's first configuration (`first`, read already), else of the next ones.
