@@ -1,10 +1,10 @@
 //! Guarded observation of the C1MSX's undocumented TM5800 ROM-bank register.
 //!
-//! The TM5800 BIOS guide reserves host-bridge A1. The later TM5900 guide calls it ROMCTL: `c0` enters its virtual
-//! view while preserving the selected bank, and `06` explicitly returns to direct parallel bank 3. This program
-//! uses those values only after checking the exact Sony CPU and initial state. It never writes the ROM window or
-//! sends a flash command. The data disk is started by init only after this program has restored A1 to `06` and
-//! verified the original BIOS window byte-for-byte.
+//! The TM5800 BIOS guide reserves host-bridge A1. On the Sony hardware, writing the later TM5900's `c0` virtual-mode
+//! command instead reads back `00` and exposes a stable CMS bank 0; `06` explicitly restores parallel bank 3 and the
+//! original BIOS window. The dump therefore uses that observed `c0` value for bank 0 and the direct-mode bank fields
+//! `02` and `04` for banks 1 and 2. It never writes the ROM window or sends a flash command. The data disk is started
+//! by init only after every capture has restored A1 to `06` and verified the original BIOS window byte-for-byte.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -356,28 +356,14 @@ fn capture_bank(
     bank: u8,
     report: &mut String,
 ) -> Result<Capture, CaptureError> {
-    config.write8(HOST_BDF, ROMCTL, VIRTUAL_PRESERVE);
-    let entered = config.a1_readbacks(&format!("run{run}_bank{bank}_after_c0"), report);
-    if has_tow(&entered) {
-        let _ = writeln!(report, "run{run}_bank{bank}_restore_withheld_tow=1");
-        return Err(CaptureError::Unsafe);
-    }
-    if !all(&entered, 0x86) {
-        return if restore(
-            config,
-            rom,
-            baseline,
-            &format!("run{run}_bank{bank}_refusal_restore"),
-            report,
-        ) {
-            Err(CaptureError::SafeRefusal)
-        } else {
-            Err(CaptureError::Unsafe)
-        };
-    }
-
-    let selected = 0x80 | bank << 1;
-    config.write8(HOST_BDF, ROMCTL, selected);
+    let selected = bank << 1;
+    let written = if bank == 0 {
+        VIRTUAL_PRESERVE
+    } else {
+        selected
+    };
+    let _ = writeln!(report, "run{run}_bank{bank}_write={written:#04x}");
+    config.write8(HOST_BDF, ROMCTL, written);
     let selected_values = config.a1_readbacks(&format!("run{run}_bank{bank}_selected"), report);
     if has_tow(&selected_values) {
         let _ = writeln!(report, "run{run}_bank{bank}_restore_withheld_tow=1");
@@ -445,7 +431,7 @@ fn dump(config: &mut Config, rom: &Rom, baseline: &[u8], report: &mut String) ->
     let _ = writeln!(report, "dump_supported=1");
     let _ = writeln!(report, "all_repeats_equal={}", u8::from(repeats_equal));
     Outcome::Safe {
-        confirmed: true,
+        confirmed: repeats_equal,
         captures,
     }
 }
