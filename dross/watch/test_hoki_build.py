@@ -100,6 +100,10 @@ class HokiBuildTests(unittest.TestCase):
             ppm.write_bytes(b'P6\n2 2\n255\n' + bytes([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]))
             self.assertEqual(run_hoki.ppm_stats(ppm), (2, 2, 3, 4))
 
+    def test_init_conf_openai_key_injected(self):
+        hw = build_hoki.init_conf(qemu=False, openai_key='sk-test-dev-key')
+        self.assertIn('%openai-api-key=sk-test-dev-key', hw)
+
     def test_resolve_host_prefixed_image_path(self):
         with tempfile.TemporaryDirectory() as td:
             img = Path(td) / 'dross-hoki.img'

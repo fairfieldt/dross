@@ -27,10 +27,14 @@ use dross_rt::{
 };
 use hoki_hw::{
     chatgpt_voice::{
-        self, CHAT_REQ_BYTES, ChatRequest, ChatState, ChatStatus, DeviceCode, HttpReq,
+        self, AudioRoute, CHAT_REQ_BYTES, ChatRequest, ChatState, ChatStatus, DeviceCode, HttpReq,
         OPENAI_API_HOST, OPENAI_CLIENT_ID, PollResult, REALTIME_MODEL_DEFAULT, RealtimeEvent,
     },
-    protocol::{PCM_HEADER_BYTES, PCM_MAGIC, PCM_OP_MIC_FRAME, PCM_OP_SET_ROUTE, PCM_OP_SET_STREAMING, PCM_OP_SPK_FRAME},
+    config_store::ChatPersistedConfig,
+    protocol::{
+        PCM_HEADER_BYTES, PCM_MAGIC, PCM_OP_CFG_LOAD, PCM_OP_CFG_SAVE, PCM_OP_MIC_FRAME,
+        PCM_OP_SET_ROUTE, PCM_OP_SET_STREAMING, PCM_OP_SPK_FRAME,
+    },
     ws_client::{WsClient, WsError, WsFrame, WsStream},
 };
 use oscar_http::{Connector, Error as HttpError, Request, Timeouts, Transport, native::NativeNetwork};
@@ -189,6 +193,18 @@ fn send_pcm_ctrl(ch: Option<Handle>, op: u8, arg: u8) {
     let _ = sys::channel_write(h, &pkt, &[]);
 }
 
+fn send_pcm_cfg_save(ch: Option<Handle>, cfg: &ChatPersistedConfig) {
+    let Some(h) = ch else { return };
+    let tlv = cfg.encode_tlv();
+    let mut pkt = Vec::with_capacity(PCM_HEADER_BYTES + tlv.len());
+    pkt.extend_from_slice(&PCM_MAGIC.to_le_bytes());
+    pkt.push(PCM_OP_CFG_SAVE);
+    pkt.push(0);
+    pkt.extend_from_slice(&(tlv.len() as u16).to_le_bytes());
+    pkt.extend_from_slice(&tlv);
+    let _ = sys::channel_write(h, &pkt, &[]);
+}
+
 fn send_pcm_spk(ch: Option<Handle>, samples_16k: &[i16]) {
     let Some(h) = ch else { return };
     // Send 100 ms chunks (1600 samples = 3200 bytes) for smooth click-free DMA playback.
@@ -281,9 +297,22 @@ fn main(handle: Handle) -> i32 {
     let mut status = ChatStatus::default();
     status.set_preview("Sign in to start ChatGPT Voice");
 
+    let dev_api_key = boot
+        .value("openai-api-key")
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let mut pending_device: Option<DeviceCode> = None;
     let mut next_poll_ms: u64 = 0;
-    let mut api_key: Option<String> = None;
+    let mut api_key: Option<String> = dev_api_key.clone();
+    let mut refresh_token: Option<String> = None;
+    if let Some(ref k) = api_key {
+        let pfx = &k[..k.len().min(3)];
+        status.logged_in = true;
+        status.set_preview("Signed in! Tap START VOICE");
+        println!("hoki-chatd: loaded OpenAI key from dev config (prefix={pfx:?})");
+    }
+    let mut cfg_loaded = false;
+    let mut next_cfg_req_ms: u64 = now_ms() + 1_500;
     let mut ws: Option<WsClient<TlsWsStream>> = None;
     let mut transcript_buf = String::new();
     let mut mic_16k_batch: Vec<i16> = Vec::with_capacity(2048);
@@ -306,6 +335,61 @@ fn main(handle: Handle) -> i32 {
         }
 
         let now = now_ms();
+
+        // 0. Load persisted OpenAI credentials + audio route from on-watch eMMC (`hoki-audiod`).
+        if !cfg_loaded && pcm_ch.is_some() && now >= next_cfg_req_ms {
+            next_cfg_req_ms = now + 1_000;
+            send_pcm_ctrl(pcm_ch, PCM_OP_CFG_LOAD, 0);
+        }
+        // Drain control replies (`PCM_OP_CFG_LOAD`) even when no voice session is active.
+        if ws.is_none()
+            && let Some(pch) = pcm_ch
+        {
+            let mut pbuf = [0u8; 4096];
+            let mut hs = [Handle(0); 2];
+            while let Ok((n, nh)) = sys::channel_read(pch, &mut pbuf, &mut hs, 0) {
+                for h in &hs[..nh] {
+                    let _ = sys::close(*h);
+                }
+                if n >= PCM_HEADER_BYTES
+                    && u32::from_le_bytes(pbuf[0..4].try_into().unwrap()) == PCM_MAGIC
+                    && pbuf[4] == PCM_OP_CFG_LOAD
+                    && let Some(persisted) = ChatPersistedConfig::decode_tlv(&pbuf[PCM_HEADER_BYTES..n])
+                {
+                    cfg_loaded = true;
+                    status.audio_route = if persisted.audio_route == 1 {
+                        AudioRoute::BtHeadset
+                    } else {
+                        AudioRoute::Watch
+                    };
+                    if !persisted.openai_api_key.is_empty() && api_key.is_none() {
+                        let pfx = &persisted.openai_api_key[..persisted.openai_api_key.len().min(3)];
+                        println!(
+                            "hoki-chatd: restored OpenAI session from on-watch eMMC (prefix={pfx:?}, route={:?})",
+                            status.audio_route
+                        );
+                        api_key = Some(persisted.openai_api_key);
+                        if !persisted.openai_refresh_token.is_empty() {
+                            refresh_token = Some(persisted.openai_refresh_token);
+                        }
+                        status.logged_in = true;
+                        status.set_preview("Signed in! Tap START VOICE");
+                    } else if let Some(ref dk) = dev_api_key
+                        && persisted.openai_api_key != *dk
+                    {
+                        // Persist dev-provided key onto on-watch eMMC so future boots stay signed in.
+                        send_pcm_cfg_save(
+                            pcm_ch,
+                            &ChatPersistedConfig {
+                                openai_api_key: dk.clone(),
+                                openai_refresh_token: refresh_token.clone().unwrap_or_default(),
+                                audio_route: status.audio_route as u8,
+                            },
+                        );
+                    }
+                }
+            }
+        }
 
         // 1. Live Wi-Fi connectivity proof: GET http://example.com + https://example.com.
         if !example_done && net.is_some() && now >= next_probe_ms {
@@ -474,6 +558,16 @@ fn main(handle: Handle) -> i32 {
                         ChatRequest::SetAudioRoute(route) => {
                             status.audio_route = route;
                             send_pcm_ctrl(pcm_ch, PCM_OP_SET_ROUTE, route as u8);
+                            if cfg_loaded {
+                                send_pcm_cfg_save(
+                                    pcm_ch,
+                                    &ChatPersistedConfig {
+                                        openai_api_key: api_key.clone().unwrap_or_default(),
+                                        openai_refresh_token: refresh_token.clone().unwrap_or_default(),
+                                        audio_route: route as u8,
+                                    },
+                                );
+                            }
                         }
                         ChatRequest::SignOut => {
                             send_pcm_ctrl(pcm_ch, PCM_OP_SET_STREAMING, 0);
@@ -482,10 +576,19 @@ fn main(handle: Handle) -> i32 {
                             }
                             pending_device = None;
                             api_key = None;
+                            refresh_token = None;
                             status.logged_in = false;
                             status.state = ChatState::Idle;
                             status.set_user_code("");
                             status.set_preview("Signed out");
+                            send_pcm_cfg_save(
+                                pcm_ch,
+                                &ChatPersistedConfig {
+                                    openai_api_key: String::new(),
+                                    openai_refresh_token: String::new(),
+                                    audio_route: status.audio_route as u8,
+                                },
+                            );
                         }
                     }
                     let _ = sys::channel_write(ch, &status.encode(), &[]);
@@ -538,12 +641,26 @@ fn main(handle: Handle) -> i32 {
                                         tokens.access_token
                                     }
                                 };
+                                let rt = if tokens.refresh_token.is_empty() {
+                                    None
+                                } else {
+                                    Some(tokens.refresh_token)
+                                };
+                                send_pcm_cfg_save(
+                                    pcm_ch,
+                                    &ChatPersistedConfig {
+                                        openai_api_key: resolved.clone(),
+                                        openai_refresh_token: rt.clone().unwrap_or_default(),
+                                        audio_route: status.audio_route as u8,
+                                    },
+                                );
                                 api_key = Some(resolved);
+                                refresh_token = rt;
                                 status.logged_in = true;
                                 status.state = ChatState::Idle;
                                 status.set_user_code("");
                                 status.set_preview("Signed in! Tap START VOICE");
-                                println!("hoki-chatd: OpenAI Device Code OAuth COMPLETE!");
+                                println!("hoki-chatd: OpenAI Device Code OAuth COMPLETE (saved to eMMC)!");
                             }
                             Err(e) => {
                                 println!("hoki-chatd: OAuth token exchange error: {e}");

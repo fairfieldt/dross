@@ -16,6 +16,7 @@ pub mod bt_watch;
 pub mod buttons;
 pub mod chatgpt_voice;
 pub mod ci13xxx;
+pub mod config_store;
 pub mod dsi_brightness;
 pub mod gnss_client;
 pub mod mss_q6v5;

@@ -119,7 +119,27 @@ HOKI_AUDIO_GRANTS = (
 )
 
 
-def init_conf(qemu: bool, wifi_ssid: str = '', wifi_pass: str = '') -> str:
+def _read_dev_env() -> dict[str, str]:
+    """Optional local-only dev credentials from `~/.config/dross/hoki-dev.env` (never committed)."""
+    out: dict[str, str] = {}
+    cfg_dir = Path.home() / '.config' / 'dross'
+    env_file = cfg_dir / 'hoki-dev.env'
+    if env_file.is_file():
+        for raw in env_file.read_text(errors='ignore').splitlines():
+            line = raw.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            k, v = line.split('=', 1)
+            out[k.strip()] = v.strip().strip('"').strip("'")
+    key_file = cfg_dir / 'hoki-openai.key'
+    if key_file.is_file() and 'HOKI_OPENAI_API_KEY' not in out:
+        val = key_file.read_text(errors='ignore').strip()
+        if val:
+            out['HOKI_OPENAI_API_KEY'] = val
+    return out
+
+
+def init_conf(qemu: bool, wifi_ssid: str = '', wifi_pass: str = '', openai_key: str = '') -> str:
     if qemu:
         return (
             'channel pmic\n'
@@ -139,20 +159,27 @@ def init_conf(qemu: bool, wifi_ssid: str = '', wifi_pass: str = '') -> str:
             '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'
             'sleep 315360000000\n'
         )
+    dev_env = _read_dev_env()
+    wifi_ssid = wifi_ssid or dev_env.get('HOKI_WIFI_SSID', '')
+    wifi_pass = wifi_pass or dev_env.get('HOKI_WIFI_PASS', '')
+    openai_key = openai_key or os.environ.get('HOKI_OPENAI_API_KEY', '') or dev_env.get('HOKI_OPENAI_API_KEY', '')
     wifi_args = ''
     if wifi_ssid:
         wifi_args += f' %wifi-ssid={wifi_ssid}'
     if wifi_pass:
         wifi_args += f' %wifi-pass={wifi_pass}'
-    bt_peer = os.environ.get('HOKI_BT_PEER', '')
+    bt_peer = os.environ.get('HOKI_BT_PEER', '') or dev_env.get('HOKI_BT_PEER', '')
     if bt_peer:
         wifi_args += f' %bt-peer={bt_peer}'
-    bt_key = os.environ.get('HOKI_BT_KEY', '')
+    bt_key = os.environ.get('HOKI_BT_KEY', '') or dev_env.get('HOKI_BT_KEY', '')
     if bt_key:
         wifi_args += f' %bt-key={bt_key}'
-    bt_mac = os.environ.get('HOKI_BT_MAC', '')
+    bt_mac = os.environ.get('HOKI_BT_MAC', '') or dev_env.get('HOKI_BT_MAC', '')
     if bt_mac:
         wifi_args += f' %bt-mac-override={bt_mac}'
+    chat_args = ''
+    if openai_key:
+        chat_args += f' %openai-api-key={openai_key}'
     return (
         'channel pmic\n'
         'channel pmic_input\n'
@@ -173,7 +200,7 @@ def init_conf(qemu: bool, wifi_ssid: str = '', wifi_pass: str = '') -> str:
         f'service hoki-usbd {HOKI_USB_GRANTS}\n'
         f'service hoki-audiod @audio=audio @audio_pcm=audio-pcm @eth=ethernet @wifi=wifi @wifi_probe=wifi-probe @bt=bt @gps=gps %boot-epoch=$boot-epoch %bt-mac=$hoki-bt-mac{wifi_args} {HOKI_AUDIO_GRANTS}\n'
         'native unix-netd @eth=ethernet @net_ready=ready @net_connect=native/connect @net_dns=native/resolver %dhcp=1\n'
-        'service hoki-chatd @net_ready=ready @net_connect=native/connect @net_dns=native/resolver @chat=chat @audio_pcm=audio-pcm @wifi_probe=wifi-probe %boot-epoch=$boot-epoch\n'
+        f'service hoki-chatd @net_ready=ready @net_connect=native/connect @net_dns=native/resolver @chat=chat @audio_pcm=audio-pcm @wifi_probe=wifi-probe %boot-epoch=$boot-epoch{chat_args}\n'
         f'service oscar-watch @display=display @pmic=pmic @input=input @audio=audio @wifi=wifi @bt=bt @gps=gps @chat=chat {HOKI_WATCH_DSI_GRANTS} '
         '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'
         'sleep 315360000000\n'
@@ -231,6 +258,7 @@ def main():
     parser.add_argument('--qemu', action='store_true', help='build QEMU virtio-gpu watch image instead of physical Hoki')
     parser.add_argument('--wifi-ssid', default=os.environ.get('HOKI_WIFI_SSID', ''), help='optional auto-connect Wi-Fi SSID')
     parser.add_argument('--wifi-pass', default=os.environ.get('HOKI_WIFI_PASS', ''), help='optional auto-connect Wi-Fi passphrase')
+    parser.add_argument('--openai-key', default=os.environ.get('HOKI_OPENAI_API_KEY', ''), help='optional OpenAI API key (or ~/.config/dross/hoki-openai.key)')
     parser.add_argument('--source-sha', default='0' * 40)
     args = parser.parse_args()
 
@@ -295,7 +323,7 @@ def main():
         modules.append(f'unix-netd={netd_elf}')
         modules.append(f'hoki-chatd={chatd_elf}')
 
-    conf = init_conf(args.qemu, wifi_ssid=args.wifi_ssid, wifi_pass=args.wifi_pass)
+    conf = init_conf(args.qemu, wifi_ssid=args.wifi_ssid, wifi_pass=args.wifi_pass, openai_key=args.openai_key)
     (out / 'init.conf').write_text(conf)
 
     # 3. Pack compressed module bundle

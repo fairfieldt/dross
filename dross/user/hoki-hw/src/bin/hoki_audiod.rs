@@ -45,6 +45,7 @@ use hoki_hw::{
         BT_REQ_BYTES, BtDeviceInfo, BtRequest, BtState, BtTelemetry, BtWatch, BtWatchEvent,
         ScoFormat,
     },
+    config_store::{self, ChatPersistedConfig, WatchConfig},
     gnss_client::{
         GPS_REQ_BYTES, GPS_STATE_BOOTING, GPS_STATE_FAILED, GPS_STATE_OFF, GPS_STATE_SEARCHING,
         GnssClient, GpsRequest,
@@ -56,8 +57,9 @@ use hoki_hw::{
     pn544_nfc::{self, NfcBus, PN544_I2C_ADDR},
     protocol::{
         AUDIO_REQ_BYTES, AudioRequest, AudioTelemetry, PCM_HEADER_BYTES, PCM_MAGIC,
-        PCM_OP_MIC_FRAME, PCM_OP_SCO_STATE, PCM_OP_SET_ROUTE, PCM_OP_SET_STREAMING,
-        PCM_OP_SPK_FRAME, WIFI_REQ_BYTES, WifiLinkStage, WifiRequest, WifiTelemetry,
+        PCM_OP_CFG_LOAD, PCM_OP_CFG_SAVE, PCM_OP_MIC_FRAME, PCM_OP_SCO_STATE, PCM_OP_SET_ROUTE,
+        PCM_OP_SET_STREAMING, PCM_OP_SPK_FRAME, WIFI_REQ_BYTES, WifiLinkStage, WifiRequest,
+        WifiTelemetry,
     },
     qup_i2c::{I2cError, QupI2c, QupRegs},
     qup_spi::{QupSpi, QupSpiRegs},
@@ -309,6 +311,10 @@ struct AudioHw {
     read_seq: u32,
     write_seq: u32,
     read_in_flight: bool,
+    emmc: Option<SdhciEmmc<MappedSdhci>>,
+    cache_range: Option<(u64, u64)>,
+    watch_cfg: WatchConfig,
+    watch_cfg_gen: u32,
 }
 
 fn apr_basic_status(rsp: &Option<(u32, alloc::vec::Vec<u8>)>) -> Option<u32> {
@@ -747,6 +753,27 @@ impl AudioHw {
             let _ = tfa9897::set_power(&mut tfa, false);
         }
         self.tfa_spk_active = false;
+    }
+
+    fn persist_watch_cfg(&mut self) {
+        let (Some(emmc), Some((first, last))) = (self.emmc.as_mut(), self.cache_range) else {
+            return;
+        };
+        match config_store::save_watch_config(emmc, first, last, &self.watch_cfg, self.watch_cfg_gen) {
+            Ok(g) => {
+                self.watch_cfg_gen = g;
+                println!(
+                    "hoki-audiod: saved WatchConfig to eMMC cache (gen={g} wifi={} bt={} openai_key_len={} route={})",
+                    !self.watch_cfg.wifi_ssid.is_empty(),
+                    self.watch_cfg.bt_peer.is_some(),
+                    self.watch_cfg.openai_api_key.len(),
+                    self.watch_cfg.audio_route,
+                );
+            }
+            Err(e) => {
+                println!("hoki-audiod: failed to save WatchConfig to eMMC cache: {e:?}");
+            }
+        }
     }
 
     fn set_tfa_spk_power(&mut self, on: bool) {
@@ -1890,8 +1917,14 @@ fn spawn_wifi_worker(
     let eth_ch = boot.handle("ethernet");
     let wifi_ch = boot.handle("wifi");
     let probe_ch = boot.handle("wifi-probe");
-    let auto_ssid = boot.value("wifi-ssid").map(String::from);
-    let auto_pass = boot.value("wifi-pass").map(String::from);
+    let auto_ssid = boot
+        .value("wifi-ssid")
+        .map(String::from)
+        .or_else(|| (!hw.watch_cfg.wifi_ssid.is_empty()).then(|| hw.watch_cfg.wifi_ssid.clone()));
+    let auto_pass = boot
+        .value("wifi-pass")
+        .map(String::from)
+        .or_else(|| (!hw.watch_cfg.wifi_pass.is_empty()).then(|| hw.watch_cfg.wifi_pass.clone()));
 
     WIFI_STOPPED.store(false, Ordering::SeqCst);
     let res = thread::spawn(0, move || {
@@ -2425,6 +2458,95 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
             }
         }
     }
+    let cache_range = sdhci_emmc::find_gpt_partition(&mut emmc, "cache").ok();
+    let (mut watch_cfg, mut watch_cfg_gen) = match cache_range {
+        Some((first, last)) => match config_store::load_watch_config(&mut emmc, first, last) {
+            Ok((c, g)) => {
+                println!(
+                    "hoki-audiod: WatchConfig loaded from eMMC cache (gen={g} wifi={} bt={} openai_key_len={} route={})",
+                    !c.wifi_ssid.is_empty(),
+                    c.bt_peer.is_some(),
+                    c.openai_api_key.len(),
+                    c.audio_route,
+                );
+                (c, g)
+            }
+            Err(e) => {
+                println!("hoki-audiod: WatchConfig load err ({e:?}); starting fresh");
+                (WatchConfig::default(), 0)
+            }
+        },
+        None => (WatchConfig::default(), 0),
+    };
+    let mut cfg_dirty = false;
+    if let Some(s) = boot.value("wifi-ssid")
+        && !s.is_empty()
+        && watch_cfg.wifi_ssid != s
+    {
+        watch_cfg.wifi_ssid = String::from(s);
+        cfg_dirty = true;
+    }
+    if let Some(p) = boot.value("wifi-pass")
+        && !p.is_empty()
+        && watch_cfg.wifi_pass != p
+    {
+        watch_cfg.wifi_pass = String::from(p);
+        cfg_dirty = true;
+    }
+    if let Some(s) = boot.value("bt-peer") {
+        let mut out = [0u8; 6];
+        let mut idx = 0usize;
+        let mut ok = true;
+        for part in s.split(':') {
+            if idx >= 6 {
+                ok = false;
+                break;
+            }
+            match u8::from_str_radix(part, 16) {
+                Ok(v) => {
+                    out[5 - idx] = v;
+                    idx += 1;
+                }
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && idx == 6 && watch_cfg.bt_peer != Some(out) {
+            watch_cfg.bt_peer = Some(out);
+            cfg_dirty = true;
+        }
+    }
+    if let Some(s) = boot.value("bt-key")
+        && s.len() == 32
+    {
+        let mut out = [0u8; 16];
+        let mut ok = true;
+        for i in 0..16 {
+            match u8::from_str_radix(&s[i * 2..i * 2 + 2], 16) {
+                Ok(v) => out[i] = v,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && watch_cfg.bt_key != Some(out) {
+            watch_cfg.bt_key = Some(out);
+            cfg_dirty = true;
+        }
+    }
+    if cfg_dirty && let Some((first, last)) = cache_range {
+        match config_store::save_watch_config(&mut emmc, first, last, &watch_cfg, watch_cfg_gen) {
+            Ok(g) => {
+                watch_cfg_gen = g;
+                println!("hoki-audiod: synced bootstrap Wi-Fi/BT config to eMMC cache (gen={g})");
+            }
+            Err(e) => println!("hoki-audiod: eMMC cache config sync err: {e:?}"),
+        }
+    }
+
     let (modem_lba, _) = match sdhci_emmc::find_gpt_partition(&mut emmc, "modem") {
         Ok(p) => p,
         Err(e) => {
@@ -2584,6 +2706,10 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
         read_seq: 0,
         write_seq: 0,
         read_in_flight: false,
+        emmc: None,
+        cache_range,
+        watch_cfg,
+        watch_cfg_gen,
     };
 
     // 4. Poll SMEM partition (0, 2) for ADSP's `apr_audio_svc` SMD channel (up to 3 seconds).
@@ -2672,7 +2798,7 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
     boot_wcnss_pronto(boot, &mut emmc, &fat, img_dir.cluster, &mut hw, tel);
 
     // 9. Boot discrete QCA WCN3990 Bluetooth 5.0 over BLSP2 UART2 (`uart@7af0000`)!
-    spawn_bt_worker(boot, &mut emmc, bt_sco_peer, tel);
+    spawn_bt_worker(boot, &mut emmc, &hw.watch_cfg, bt_sco_peer, tel);
 
     // 10. Boot Hexagon MPSS Modem / GNSS (`MBA.MBN` + `MODEM.MDT`) + QMI_LOC worker!
     boot_mss_and_spawn_gnss(boot, &mut emmc, &fat, img_dir.cluster, &mut hw);
@@ -2680,6 +2806,7 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
     // 11. Probe Blackghost QCC1110 over BLSP1 QUP3 SPI (`spi@78b7000`, `GPIO 8..11`).
     probe_blackghost_spi3(boot, &mut emmc, &fat, img_dir.cluster);
 
+    hw.emmc = Some(emmc);
     Some(hw)
 }
 
@@ -2742,6 +2869,7 @@ impl UartDmRegs for MappedUartDm {
 fn spawn_bt_worker<R: SdhciRegs>(
     boot: &Bootstrap,
     emmc: &mut SdhciEmmc<R>,
+    persisted_cfg: &WatchConfig,
     bt_sco_peer: Option<Handle>,
     tel: &mut AudioTelemetry,
 ) {
@@ -2755,24 +2883,30 @@ fn spawn_bt_worker<R: SdhciRegs>(
     };
     let gpio47 = map_physical(boot, "hoki-gpio47");
     let gpio57 = map_physical(boot, "hoki-gpio57");
-    let bt_peer_opt: Option<[u8; 6]> = boot.value("bt-peer").and_then(|s| {
-        let mut out = [0u8; 6];
-        let mut idx = 0usize;
-        for part in s.split(':') {
-            if idx >= 6 { return None; }
-            out[5 - idx] = u8::from_str_radix(part, 16).ok()?;
-            idx += 1;
-        }
-        if idx == 6 { Some(out) } else { None }
-    });
-    let bt_key_opt: Option<[u8; 16]> = boot.value("bt-key").and_then(|s| {
-        if s.len() != 32 { return None; }
-        let mut out = [0u8; 16];
-        for i in 0..16 {
-            out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-        }
-        Some(out)
-    });
+    let bt_peer_opt: Option<[u8; 6]> = boot
+        .value("bt-peer")
+        .and_then(|s| {
+            let mut out = [0u8; 6];
+            let mut idx = 0usize;
+            for part in s.split(':') {
+                if idx >= 6 { return None; }
+                out[5 - idx] = u8::from_str_radix(part, 16).ok()?;
+                idx += 1;
+            }
+            if idx == 6 { Some(out) } else { None }
+        })
+        .or(persisted_cfg.bt_peer);
+    let bt_key_opt: Option<[u8; 16]> = boot
+        .value("bt-key")
+        .and_then(|s| {
+            if s.len() != 32 { return None; }
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+            }
+            Some(out)
+        })
+        .or(persisted_cfg.bt_key);
 
     // Configure BLSP2 UART2 TLMM pins (GPIO 20..23: func=2 blsp_uart6, 2mA, no-pull).
     for pin in ["hoki-gpio20", "hoki-gpio21", "hoki-gpio22", "hoki-gpio23"] {
@@ -3980,6 +4114,28 @@ fn main(handle: Handle) -> i32 {
                                 }
                             } else if let Some(h) = hw.as_mut() {
                                 h.play_pcm_16k(&pbuf[PCM_HEADER_BYTES..n]);
+                            }
+                        }
+                        PCM_OP_CFG_LOAD => {
+                            let tlv = hw
+                                .as_ref()
+                                .map(|h| h.watch_cfg.chat_subset().encode_tlv())
+                                .unwrap_or_default();
+                            let mut rsp = Vec::with_capacity(PCM_HEADER_BYTES + tlv.len());
+                            rsp.extend_from_slice(&PCM_MAGIC.to_le_bytes());
+                            rsp.push(PCM_OP_CFG_LOAD);
+                            rsp.push(0);
+                            rsp.extend_from_slice(&(tlv.len() as u16).to_le_bytes());
+                            rsp.extend_from_slice(&tlv);
+                            let _ = sys::channel_write(pch, &rsp, &[]);
+                        }
+                        PCM_OP_CFG_SAVE if n >= PCM_HEADER_BYTES => {
+                            if let Some(chat_cfg) = ChatPersistedConfig::decode_tlv(&pbuf[PCM_HEADER_BYTES..n])
+                                && let Some(h) = hw.as_mut()
+                            {
+                                h.watch_cfg.apply_chat_subset(&chat_cfg);
+                                audio_route = chat_cfg.audio_route;
+                                h.persist_watch_cfg();
                             }
                         }
                         _ => {}

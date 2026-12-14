@@ -29,6 +29,7 @@ const PRESENT_DAT_INHIBIT: u32 = 1 << 1;
 
 const INT_CMD_COMPLETE: u32 = 1 << 0;
 const INT_XFER_COMPLETE: u32 = 1 << 1;
+const INT_BUF_WRITE_READY: u32 = 1 << 4;
 const INT_BUF_READ_READY: u32 = 1 << 5;
 const INT_ERROR_MASK: u32 = 0xffff_0000;
 
@@ -69,6 +70,10 @@ pub trait SdhciRegs {
 
 pub trait BlockReader {
     fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), EmmcError>;
+}
+
+pub trait BlockWriter {
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), EmmcError>;
 }
 
 pub struct SdhciEmmc<R: SdhciRegs> {
@@ -298,6 +303,59 @@ impl<R: SdhciRegs> SdhciEmmc<R> {
             }
         }
         self.wait_int(INT_XFER_COMPLETE)?;
+        Ok(())
+    }
+
+    fn write_sector(&mut self, lba: u32, block: &[u8]) -> Result<(), EmmcError> {
+        self.wait_inhibit_clear(PRESENT_CMD_INHIBIT | PRESENT_DAT_INHIBIT)?;
+        self.regs.write32(SDHCI_INT_STATUS, 0xffff_ffff);
+        self.regs.write16(SDHCI_BLK_SIZE, SECTOR_BYTES as u16);
+        self.regs.write16(SDHCI_BLK_COUNT, 1);
+        self.regs.write32(SDHCI_ARGUMENT, lba);
+
+        // CMD24 (WRITE_BLOCK): host-to-card single-block PIO write.
+        let cmd_reg = (24u16 << 8) | CMD_DATA_PRESENT | CMD_INDEX_CHECK | CMD_CRC_CHECK | CMD_RESP_48;
+        self.regs.write16(SDHCI_XFER_MODE, 0);
+        self.regs.write16(SDHCI_COMMAND, cmd_reg);
+        self.wait_int(INT_CMD_COMPLETE)?;
+        self.wait_int(INT_BUF_WRITE_READY)?;
+
+        for w in 0..(SECTOR_BYTES / 4) {
+            let word = u32::from_le_bytes([
+                block[w * 4],
+                block[w * 4 + 1],
+                block[w * 4 + 2],
+                block[w * 4 + 3],
+            ]);
+            self.regs.write32(SDHCI_BUFFER_DATA, word);
+        }
+        self.wait_int(INT_XFER_COMPLETE)?;
+        // Wait for eMMC card to finish internal flash programming (DAT0 high, DAT inhibit clear).
+        for _ in 0..1_000_000 {
+            let pr = self.regs.read32(SDHCI_PRESENT_STATE);
+            if (pr & (1 << 20)) != 0 && (pr & PRESENT_DAT_INHIBIT) == 0 {
+                return Ok(());
+            }
+            self.regs.pause();
+        }
+        Err(EmmcError::Timeout(self.regs.read32(SDHCI_PRESENT_STATE)))
+    }
+}
+
+impl<R: SdhciRegs> BlockWriter for SdhciEmmc<R> {
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), EmmcError> {
+        if buf.len() % SECTOR_BYTES != 0 {
+            return Err(EmmcError::OutOfRange);
+        }
+        let total = buf.len() / SECTOR_BYTES;
+        for i in 0..total {
+            let cur_lba = u32::try_from(lba + i as u64).map_err(|_| EmmcError::OutOfRange)?;
+            let slice = &buf[i * SECTOR_BYTES..(i + 1) * SECTOR_BYTES];
+            if let Err(e) = self.write_sector(cur_lba, slice) {
+                self.reset_cmd_dat();
+                return Err(e);
+            }
+        }
         Ok(())
     }
 }
@@ -1011,5 +1069,55 @@ mod tests {
         let idxs: Vec<u16> = emmc.regs.cmds.iter().map(|(c, _)| *c).collect();
         // Fast path: 5, 7, 6 (fails) -> Fallback: 0, 1, 1, 2, 3, 7, 6 (8-bit SDR)
         assert_eq!(idxs, vec![5, 7, 6, 0, 1, 1, 2, 3, 7, 6]);
+    }
+
+    #[test]
+    fn write_sectors_issues_cmd24_and_writes_little_endian_words() {
+        struct MockWriteSdhci {
+            cmds: Vec<(u16, u32)>,
+            arg: u32,
+            int_status: u32,
+            written_words: Vec<u32>,
+        }
+        impl SdhciRegs for MockWriteSdhci {
+            fn read32(&mut self, offset: u64) -> u32 {
+                match offset {
+                    SDHCI_PRESENT_STATE => 1 << 20, // DAT0 high, not inhibited
+                    SDHCI_INT_STATUS => self.int_status,
+                    _ => 0,
+                }
+            }
+            fn write32(&mut self, offset: u64, value: u32) {
+                match offset {
+                    SDHCI_ARGUMENT => self.arg = value,
+                    SDHCI_INT_STATUS => self.int_status &= !value,
+                    SDHCI_BUFFER_DATA => self.written_words.push(value),
+                    _ => {}
+                }
+            }
+            fn write16(&mut self, offset: u64, value: u16) {
+                if offset == SDHCI_COMMAND {
+                    self.cmds.push((value >> 8, self.arg));
+                    self.int_status = INT_CMD_COMPLETE | INT_BUF_WRITE_READY | INT_XFER_COMPLETE;
+                }
+            }
+            fn pause(&mut self) {}
+        }
+
+        let regs = MockWriteSdhci {
+            cmds: Vec::new(),
+            arg: 0,
+            int_status: 0,
+            written_words: Vec::new(),
+        };
+        let mut emmc = SdhciEmmc::new(regs);
+        let mut blk = vec![0u8; SECTOR_BYTES];
+        blk[0..4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        blk[508..512].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        emmc.write_sectors(1234, &blk).unwrap();
+        assert_eq!(emmc.regs.cmds, vec![(24, 1234)]);
+        assert_eq!(emmc.regs.written_words.len(), 128);
+        assert_eq!(emmc.regs.written_words[0], 0x1122_3344);
+        assert_eq!(emmc.regs.written_words[127], 0xdead_beef);
     }
 }

@@ -680,6 +680,9 @@ pub const PCM_OP_SET_STREAMING: u8 = 4;
 /// Internal `bt_thread` -> `hoki-audiod` main thread notification of BT eSCO audio link state:
 /// payload byte `[5]` = `1` (up) / `0` (down), bytes `[6..8]` = `rate_hz: u16` LE (8000 or 16000).
 pub const PCM_OP_SCO_STATE: u8 = 5;
+/// `hoki-chatd` <-> `hoki-audiod` persistent config IPC (TLV payload after 8-byte `HPC1` header).
+pub const PCM_OP_CFG_LOAD: u8 = 6;
+pub const PCM_OP_CFG_SAVE: u8 = 7;
 
 #[cfg(test)]
 mod tests {
