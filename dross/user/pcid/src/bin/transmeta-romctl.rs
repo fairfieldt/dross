@@ -47,6 +47,7 @@ const SYSTEM_ROM_BYTES: usize = 512 << 10;
 const CALIBRATION_REPORT: &str = "transmeta-romctl-calibration-20261214.txt";
 const HANDOFF_CALIBRATION_REPORT: &str = "transmeta-romctl-handoff-calibration-20261214.txt";
 const PROBE_REPORT: &str = "transmeta-romctl-probe-20261213.txt";
+const C0_CAPTURE_REPORT: &str = "transmeta-romctl-c0-capture-20261214.txt";
 const DUMP_REPORT: &str = "transmeta-romctl-dump-20261213.txt";
 const READBACKS: usize = 4;
 const EVIDENCE_MAGIC: [u8; 4] = *b"RME1";
@@ -282,6 +283,66 @@ fn probe(config: &mut Config, rom: &Rom, baseline: &[u8], report: &mut String) -
     }
 }
 
+fn capture_c0(config: &mut Config, rom: &Rom, baseline: &[u8], report: &mut String) -> Outcome {
+    let mut captures = Vec::with_capacity(2);
+    for run in 1..=2 {
+        config.write8(HOST_BDF, ROMCTL, VIRTUAL_PRESERVE);
+        let values = config.a1_readbacks(&format!("c0_run{run}"), report);
+        if has_tow(&values) {
+            let _ = writeln!(report, "c0_run{run}_restore_withheld_tow=1");
+            return Outcome::Unsafe;
+        }
+        if !all(&values, 0x00) {
+            let restored = restore(
+                config,
+                rom,
+                baseline,
+                &format!("c0_run{run}_refusal_restore"),
+                report,
+            );
+            let _ = writeln!(report, "c0_capture_supported=0");
+            return if restored {
+                Outcome::Safe {
+                    confirmed: false,
+                    captures: Vec::new(),
+                }
+            } else {
+                Outcome::Unsafe
+            };
+        }
+        let bytes = rom.snapshot();
+        rom_report(report, &format!("c0_run{run}"), &bytes);
+        if !restore(
+            config,
+            rom,
+            baseline,
+            &format!("c0_run{run}_after_explicit_06"),
+            report,
+        ) {
+            return Outcome::Unsafe;
+        }
+        captures.push(Capture {
+            run,
+            bank: 0,
+            bytes,
+        });
+    }
+    let repeats_equal = captures[0].bytes == captures[1].bytes;
+    let differs_from_bios = captures.iter().all(|capture| capture.bytes != baseline);
+    let _ = writeln!(report, "c0_readback_zero=1");
+    let _ = writeln!(report, "c0_repeats_equal={}", u8::from(repeats_equal));
+    let _ = writeln!(
+        report,
+        "c0_differs_from_bios={}",
+        u8::from(differs_from_bios)
+    );
+    let _ = writeln!(report, "c0_capture_supported=1");
+    Outcome::Safe {
+        confirmed: repeats_equal && differs_from_bios,
+        captures,
+    }
+}
+
 enum CaptureError {
     SafeRefusal,
     Unsafe,
@@ -444,6 +505,7 @@ fn report_name(operation: &str) -> Option<&'static str> {
         "calibrate" => Some(CALIBRATION_REPORT),
         "calibrate-handoff" => Some(HANDOFF_CALIBRATION_REPORT),
         "probe" => Some(PROBE_REPORT),
+        "capture-c0" => Some(C0_CAPTURE_REPORT),
         "dump" => Some(DUMP_REPORT),
         _ => None,
     }
@@ -455,6 +517,7 @@ fn operation_code(operation: &str) -> Option<u32> {
         "probe" => Some(2),
         "dump" => Some(3),
         "calibrate-handoff" => Some(4),
+        "capture-c0" => Some(5),
         _ => None,
     }
 }
@@ -465,7 +528,16 @@ fn operation_from_code(code: u32) -> Option<&'static str> {
         2 => Some("probe"),
         3 => Some("dump"),
         4 => Some("calibrate-handoff"),
+        5 => Some("capture-c0"),
         _ => None,
+    }
+}
+
+fn capture_name(operation: &str, run: u8, bank: u8) -> String {
+    if operation == "capture-c0" {
+        format!("transmeta-romctl-c0-run{run}-20261214.bin")
+    } else {
+        format!("transmeta-flash-bank{bank}-run{run}-20261213.bin")
     }
 }
 
@@ -607,7 +679,16 @@ fn save_handoff(boot: &Bootstrap, bytes: &[u8]) -> Result<(), String> {
     }
     if data_at != bytes.len()
         || matches!(operation, "calibrate" | "calibrate-handoff" | "probe") && count != 0
+        || operation == "capture-c0" && !matches!(count, 0 | 2)
         || operation == "dump" && !matches!(count, 0 | 6)
+        || operation == "capture-c0"
+            && count == 2
+            && (captures.iter().any(|(_, bank, _)| *bank != 0)
+                || (1..=2).any(|run| {
+                    !captures
+                        .iter()
+                        .any(|(seen_run, seen_bank, _)| *seen_run == run && *seen_bank == 0)
+                }))
         || count == 6
             && (1..=2).any(|run| {
                 (0..=2).any(|bank| {
@@ -627,11 +708,7 @@ fn save_handoff(boot: &Bootstrap, bytes: &[u8]) -> Result<(), String> {
         report,
     )?;
     for (run, bank, capture) in captures {
-        write_and_check(
-            &mut files,
-            &format!("transmeta-flash-bank{bank}-run{run}-20261213.bin"),
-            capture,
-        )?;
+        write_and_check(&mut files, &capture_name(operation, run, bank), capture)?;
     }
     Ok(())
 }
@@ -683,7 +760,7 @@ fn producer_handoff(boot: &Bootstrap) -> bool {
     boot.handle("evidence").is_some()
         && matches!(
             boot.value("operation"),
-            Some("calibrate-handoff" | "probe" | "dump")
+            Some("calibrate-handoff" | "probe" | "capture-c0" | "dump")
         )
 }
 
@@ -709,10 +786,7 @@ fn save(
     for capture in captures {
         write_and_check(
             &mut files,
-            &format!(
-                "transmeta-flash-bank{}-run{}-20261213.bin",
-                capture.bank, capture.run
-            ),
+            &capture_name(operation, capture.run, capture.bank),
             &capture.bytes,
         )?;
     }
@@ -726,7 +800,7 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
     }
     if !matches!(
         operation,
-        "calibrate" | "calibrate-handoff" | "probe" | "dump"
+        "calibrate" | "calibrate-handoff" | "probe" | "capture-c0" | "dump"
     ) {
         return Err(format!("unknown operation {operation:?}"));
     }
@@ -767,6 +841,8 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
         }
     } else if operation == "dump" {
         dump(&mut config, &rom, &baseline, &mut report)
+    } else if operation == "capture-c0" {
+        capture_c0(&mut config, &rom, &baseline, &mut report)
     } else {
         probe(&mut config, &rom, &baseline, &mut report)
     };
