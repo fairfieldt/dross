@@ -834,6 +834,7 @@ dependencies = [
  "oscar-ethernet",
  "oscar-wifi-control",
  "powerd",
+ "sha2",
 ]
 
 [[package]]

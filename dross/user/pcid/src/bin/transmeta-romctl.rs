@@ -3,9 +3,10 @@
 //! The TM5800 BIOS guide reserves host-bridge A1. On the Sony hardware, writing the later TM5900's `c0` virtual-mode
 //! command instead reads back `00` and exposes a stable CMS bank 0; `06` explicitly restores parallel bank 3 and the
 //! original BIOS window. The dump therefore uses that observed `c0` value for bank 0 and the direct-mode bank fields
-//! `02` and `04` for banks 1 and 2. The separate `protect-status` operation permits only the Fujitsu autoselect/read/F0
-//! reset sequence; its writable mapping cannot express erase or program commands. The data disk is started by init
-//! only after every transaction has restored A1 to `06` and verified the original BIOS window byte-for-byte.
+//! `02` and `04` for banks 1 and 2. The `protect-status` and `preflight` operations permit only the Fujitsu
+//! autoselect/read/F0 reset sequence; their writable mapping cannot express erase or program commands. The data disk
+//! is started by init only after every transaction has restored A1 to `06` and verified the original BIOS window
+//! byte-for-byte.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -28,6 +29,7 @@ use dross_rt::{
     },
     sys,
 };
+use sha2::{Digest, Sha256};
 
 dross_rt::main!(main);
 
@@ -62,6 +64,30 @@ const PROBE_REPORT: &str = "transmeta-romctl-probe-20261213.txt";
 const C0_CAPTURE_REPORT: &str = "transmeta-romctl-c0-capture-20261214.txt";
 const DUMP_REPORT: &str = "transmeta-romctl-dump-20261213.txt";
 const PROTECTION_REPORT: &str = "transmeta-flash-protection-20261214.txt";
+const PREFLIGHT_REPORT: &str = "transmeta-flash-preflight-20261214.txt";
+const EXPECTED_BANK_SHA256: [&str; 3] = [
+    "e4c31dba69a994446e15495e503b8632f9101c77fa0d4fd23aed2adb317db74a",
+    "a1e1dffe3c63f2a83584c9def1a2b246e98e419540378de2007724844135b276",
+    "d5ec9268677132dc677f9fa77d9123adb0becb6b2bb5d150e2278b3acbfb239d",
+];
+const EXPECTED_BIOS_SHA256: &str =
+    "c41bece0836ac298156e0a4451c681d8715af49c8ea1b2df027e83127c5078ce";
+const EXPECTED_NORMAL_SHA256: &str =
+    "fdc5fb2b1a8dc5de42c85b85b09df8b59558b883e40fb87e1a758ed4ebac489e";
+const EXPECTED_CANDIDATE_SHA256: &str =
+    "f1af4663df84cb1a746b6d7df0946dddad3c6571e79a59d726e05632eb2c7d8d";
+const EXPECTED_CANDIDATE_VERSION: &[u8] = b"20020207 23:55 dross trial 4.3.0#7";
+const ENVELOPE_MAGIC: u32 = 0x795b_6151;
+const ENVELOPE_HEADER_BYTES: usize = 0x70;
+const NORMAL_CONTAINER_BYTES: usize = 460_773;
+const NORMAL_PAYLOAD_BYTES: u32 = 1_165_345;
+const FLASH_SECTOR_BYTES: usize = 64 << 10;
+const NORMAL_FLASH_START: usize = 0xc0000;
+const NORMAL_HEADER_SECTOR: usize = NORMAL_FLASH_START / FLASH_SECTOR_BYTES;
+const NORMAL_BANK1_OFFSET: usize = 0x40000;
+const RECOVERY_BANK0_OFFSET: usize = 0x10000;
+const RECOVERY_PREFIX_BYTES: usize = 0x60000;
+const RECOVERY_CONTINUATION_BYTES: usize = NORMAL_CONTAINER_BYTES - RECOVERY_PREFIX_BYTES;
 const READBACKS: usize = 4;
 const EVIDENCE_MAGIC: [u8; 4] = *b"RME1";
 const EVIDENCE_VERSION: u32 = 2;
@@ -265,6 +291,61 @@ impl Drop for FlashWindow {
 
 fn le16(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
+}
+
+fn le32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+struct ModuleView {
+    mapped: u64,
+    mapped_bytes: u64,
+    logical_bytes: usize,
+}
+
+impl ModuleView {
+    fn map(boot: &Bootstrap, handle_name: &str, bytes_value: &str) -> Result<Self, String> {
+        let handle = boot
+            .handle(handle_name)
+            .ok_or_else(|| format!("no `{handle_name}` module"))?;
+        let logical_bytes = usize::try_from(
+            boot.value_u64(bytes_value)
+                .ok_or_else(|| format!("no `{bytes_value}` value"))?,
+        )
+        .map_err(|_| format!("`{bytes_value}` does not fit in memory"))?;
+        let mapped_bytes = sys::mem_size(handle)
+            .map_err(|error| format!("sizing `{handle_name}` module: {error:?}"))?;
+        if logical_bytes == 0 || logical_bytes as u64 > mapped_bytes {
+            return Err(format!("`{handle_name}` logical size is out of bounds"));
+        }
+        let mapped = sys::vm_map(handle, 0, mapped_bytes, 0, vm::READ)
+            .map_err(|error| format!("mapping `{handle_name}` read-only: {error:?}"))?;
+        Ok(Self {
+            mapped,
+            mapped_bytes,
+            logical_bytes,
+        })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the module mapping remains read-only and live through `self`.
+        unsafe { core::slice::from_raw_parts(self.mapped as *const u8, self.logical_bytes) }
+    }
+}
+
+impl Drop for ModuleView {
+    fn drop(&mut self) {
+        let _ = sys::vm_unmap(self.mapped, self.mapped_bytes);
+    }
 }
 
 fn hex_line(out: &mut String, name: &str, bytes: &[u8]) {
@@ -518,6 +599,269 @@ fn dump(config: &mut Config, rom: &Rom, baseline: &[u8], report: &mut String) ->
     }
 }
 
+fn preflight_candidate(boot: &Bootstrap, report: &mut String) -> Option<Vec<u8>> {
+    let view = match ModuleView::map(boot, "normal-cms", "candidate-bytes") {
+        Ok(view) => view,
+        Err(error) => {
+            let _ = writeln!(report, "candidate_module_error={error}");
+            return None;
+        }
+    };
+    let candidate = view.bytes();
+    let configured_hash = boot.value("candidate-sha256");
+    let candidate_hash = sha256_hex(candidate);
+    let version_end = candidate
+        .get(0x30..ENVELOPE_HEADER_BYTES)
+        .and_then(|field| field.iter().position(|byte| *byte == 0))
+        .map(|length| 0x30 + length);
+    let structure_exact = candidate.len() == NORMAL_CONTAINER_BYTES
+        && candidate.len() >= ENVELOPE_HEADER_BYTES
+        && le32(candidate, 0) == ENVELOPE_MAGIC
+        && le32(candidate, 0x08) as usize == ENVELOPE_HEADER_BYTES
+        && le32(candidate, 0x0c) as usize == candidate.len()
+        && le32(candidate, 0x28) == NORMAL_PAYLOAD_BYTES;
+    let version_exact = version_end.is_some_and(|end| {
+        candidate.get(0x30..end) == Some(EXPECTED_CANDIDATE_VERSION)
+            && candidate[end..ENVELOPE_HEADER_BYTES]
+                .iter()
+                .all(|byte| *byte == 0)
+    });
+    let hash_exact = configured_hash == Some(EXPECTED_CANDIDATE_SHA256)
+        && candidate_hash == EXPECTED_CANDIDATE_SHA256;
+    let _ = writeln!(report, "candidate_bytes={}", candidate.len());
+    let _ = writeln!(report, "candidate_sha256={candidate_hash}");
+    let _ = writeln!(
+        report,
+        "candidate_configured_sha256_exact={}",
+        u8::from(configured_hash == Some(EXPECTED_CANDIDATE_SHA256))
+    );
+    let _ = writeln!(
+        report,
+        "candidate_structure_exact={}",
+        u8::from(structure_exact)
+    );
+    let _ = writeln!(
+        report,
+        "candidate_version_exact={}",
+        u8::from(version_exact)
+    );
+    let _ = writeln!(report, "candidate_hash_exact={}", u8::from(hash_exact));
+    if !(structure_exact && version_exact && hash_exact) {
+        return None;
+    }
+    Some(candidate.to_vec())
+}
+
+fn preflight(
+    boot: &Bootstrap,
+    config: &mut Config,
+    rom: &Rom,
+    baseline: &[u8],
+    report: &mut String,
+) -> Outcome {
+    let _ = writeln!(report, "writer_present=0");
+    let _ = writeln!(report, "hardware_write_authorized=0");
+    let bios_hash = sha256_hex(baseline);
+    let bios_exact = bios_hash == EXPECTED_BIOS_SHA256;
+    let _ = writeln!(report, "live_bios_sha256={bios_hash}");
+    let _ = writeln!(report, "live_bios_exact={}", u8::from(bios_exact));
+    let candidate = match preflight_candidate(boot, report) {
+        Some(candidate) if bios_exact => candidate,
+        _ => {
+            let _ = writeln!(report, "preflight_refused_before_bank_select=1");
+            return Outcome::Safe {
+                confirmed: false,
+                captures: Vec::new(),
+            };
+        }
+    };
+
+    let mut captures = Vec::with_capacity(6);
+    for run in 1..=2 {
+        for bank in 0..=2 {
+            match capture_bank(config, rom, baseline, run, bank, report) {
+                Ok(capture) => captures.push(capture),
+                Err(CaptureError::SafeRefusal) => {
+                    let _ = writeln!(report, "preflight_bank_select_supported=0");
+                    return Outcome::Safe {
+                        confirmed: false,
+                        captures: Vec::new(),
+                    };
+                }
+                Err(CaptureError::Unsafe) => return Outcome::Unsafe,
+            }
+        }
+    }
+
+    let mut banks_exact = true;
+    let mut repeats_equal = true;
+    for bank in 0..=2 {
+        let first = captures
+            .iter()
+            .find(|capture| capture.run == 1 && capture.bank == bank)
+            .unwrap();
+        let second = captures
+            .iter()
+            .find(|capture| capture.run == 2 && capture.bank == bank)
+            .unwrap();
+        let first_hash = sha256_hex(&first.bytes);
+        let second_hash = sha256_hex(&second.bytes);
+        let expected = EXPECTED_BANK_SHA256[bank as usize];
+        let exact = first_hash == expected && second_hash == expected;
+        let equal = first.bytes == second.bytes;
+        banks_exact &= exact;
+        repeats_equal &= equal;
+        let _ = writeln!(report, "preflight_bank{bank}_run1_sha256={first_hash}");
+        let _ = writeln!(report, "preflight_bank{bank}_run2_sha256={second_hash}");
+        let _ = writeln!(
+            report,
+            "preflight_bank{bank}_hash_exact={}",
+            u8::from(exact)
+        );
+        let _ = writeln!(
+            report,
+            "preflight_bank{bank}_repeat_equal={}",
+            u8::from(equal)
+        );
+    }
+    let _ = writeln!(
+        report,
+        "preflight_all_bank_hashes_exact={}",
+        u8::from(banks_exact)
+    );
+    let _ = writeln!(
+        report,
+        "preflight_all_bank_repeats_equal={}",
+        u8::from(repeats_equal)
+    );
+    if !(banks_exact && repeats_equal) {
+        let _ = writeln!(report, "preflight_refused_before_flash_command=1");
+        return Outcome::Safe {
+            confirmed: false,
+            captures: Vec::new(),
+        };
+    }
+
+    let bank0 = &captures
+        .iter()
+        .find(|capture| capture.run == 1 && capture.bank == 0)
+        .unwrap()
+        .bytes;
+    let bank1 = &captures
+        .iter()
+        .find(|capture| capture.run == 1 && capture.bank == 1)
+        .unwrap()
+        .bytes;
+    let bank2 = &captures
+        .iter()
+        .find(|capture| capture.run == 1 && capture.bank == 2)
+        .unwrap()
+        .bytes;
+
+    let mut normal = Vec::with_capacity(NORMAL_CONTAINER_BYTES);
+    normal.extend_from_slice(&bank1[NORMAL_BANK1_OFFSET..]);
+    normal.extend_from_slice(
+        &bank2[..NORMAL_CONTAINER_BYTES - (SYSTEM_ROM_BYTES - NORMAL_BANK1_OFFSET)],
+    );
+    let mut recovery = Vec::with_capacity(NORMAL_CONTAINER_BYTES);
+    recovery.extend_from_slice(
+        &bank0[RECOVERY_BANK0_OFFSET..RECOVERY_BANK0_OFFSET + RECOVERY_PREFIX_BYTES],
+    );
+    recovery.extend_from_slice(&bank1[..RECOVERY_CONTINUATION_BYTES]);
+
+    let normal_hash = sha256_hex(&normal);
+    let recovery_hash = sha256_hex(&recovery);
+    let normal_exact = normal_hash == EXPECTED_NORMAL_SHA256
+        && recovery_hash == EXPECTED_NORMAL_SHA256
+        && normal == recovery;
+    let normal_in_bank2 = NORMAL_CONTAINER_BYTES - (SYSTEM_ROM_BYTES - NORMAL_BANK1_OFFSET);
+    let normal_aligned = (normal_in_bank2 + 3) & !3;
+    let slot_tail_exact = bank2[normal_in_bank2..normal_aligned]
+        .iter()
+        .all(|byte| *byte == 0)
+        && bank2[normal_aligned..NORMAL_BANK1_OFFSET]
+            .iter()
+            .all(|byte| *byte == 0xff);
+    let banner_only = candidate[..0x30] == normal[..0x30]
+        && candidate[ENVELOPE_HEADER_BYTES..] == normal[ENVELOPE_HEADER_BYTES..]
+        && candidate[0x30..ENVELOPE_HEADER_BYTES] != normal[0x30..ENVELOPE_HEADER_BYTES];
+    let changed_bytes = candidate
+        .iter()
+        .zip(&normal)
+        .filter(|(candidate, normal)| candidate != normal)
+        .count();
+    let changed_sector_mask = candidate.iter().zip(&normal).enumerate().fold(
+        0u32,
+        |mask, (offset, (candidate, normal))| {
+            if candidate == normal {
+                mask
+            } else {
+                mask | 1 << ((NORMAL_FLASH_START + offset) / FLASH_SECTOR_BYTES)
+            }
+        },
+    );
+    let changed_sector_count = changed_sector_mask.count_ones();
+    let header_sector_only = changed_sector_mask == 1 << NORMAL_HEADER_SECTOR;
+    let plan_exact =
+        normal_exact && slot_tail_exact && banner_only && changed_bytes == 24 && header_sector_only;
+    let _ = writeln!(report, "live_normal_sha256={normal_hash}");
+    let _ = writeln!(report, "live_recovery_sha256={recovery_hash}");
+    let _ = writeln!(
+        report,
+        "live_normal_recovery_equal={}",
+        u8::from(normal == recovery)
+    );
+    let _ = writeln!(
+        report,
+        "live_normal_recovery_exact={}",
+        u8::from(normal_exact)
+    );
+    let _ = writeln!(
+        report,
+        "live_normal_slot_tail_exact={}",
+        u8::from(slot_tail_exact)
+    );
+    let _ = writeln!(report, "candidate_banner_only={}", u8::from(banner_only));
+    let _ = writeln!(report, "candidate_changed_bytes={changed_bytes}");
+    let _ = writeln!(
+        report,
+        "planned_changed_sector_mask={changed_sector_mask:#010x}"
+    );
+    let _ = writeln!(
+        report,
+        "planned_changed_sector_count={changed_sector_count}"
+    );
+    let _ = writeln!(
+        report,
+        "planned_header_sector_only={}",
+        u8::from(header_sector_only)
+    );
+    let _ = writeln!(report, "recovery_write_allowlisted=0");
+    let _ = writeln!(report, "boot_oem_bios_write_allowlisted=0");
+    let _ = writeln!(report, "preflight_plan_exact={}", u8::from(plan_exact));
+    if !plan_exact {
+        let _ = writeln!(report, "preflight_refused_before_flash_command=1");
+        return Outcome::Safe {
+            confirmed: false,
+            captures: Vec::new(),
+        };
+    }
+
+    match protection_status(boot, config, rom, baseline, report) {
+        Outcome::Unsafe => Outcome::Unsafe,
+        Outcome::Safe {
+            confirmed,
+            captures: _,
+        } => {
+            let _ = writeln!(report, "preflight_supported=1");
+            Outcome::Safe {
+                confirmed,
+                captures: Vec::new(),
+            }
+        }
+    }
+}
+
 fn protection_status(
     boot: &Bootstrap,
     config: &mut Config,
@@ -674,6 +1018,7 @@ fn protection_status(
     }
 
     let repeats_equal = observed[0] == observed[1];
+    let all_groups_unprotected = observed[0].iter().all(|status| *status == 0);
     let normal_groups_unprotected = observed[0][3] == 0 && observed[0][4] == 0;
     for (group, status) in observed[0].iter().enumerate() {
         let _ = writeln!(report, "flash_group{group}_protected={status}");
@@ -685,6 +1030,11 @@ fn protection_status(
     );
     let _ = writeln!(
         report,
+        "all_groups_unprotected={}",
+        u8::from(all_groups_unprotected)
+    );
+    let _ = writeln!(
+        report,
         "normal_groups_3_4_unprotected={}",
         u8::from(normal_groups_unprotected)
     );
@@ -693,7 +1043,7 @@ fn protection_status(
     let _ = writeln!(report, "program_commands=0");
     let _ = writeln!(report, "protection_probe_supported=1");
     Outcome::Safe {
-        confirmed: repeats_equal,
+        confirmed: repeats_equal && all_groups_unprotected && normal_groups_unprotected,
         captures: Vec::new(),
     }
 }
@@ -756,6 +1106,7 @@ fn report_name(operation: &str) -> Option<&'static str> {
         "capture-c0" => Some(C0_CAPTURE_REPORT),
         "dump" => Some(DUMP_REPORT),
         "protect-status" => Some(PROTECTION_REPORT),
+        "preflight" => Some(PREFLIGHT_REPORT),
         _ => None,
     }
 }
@@ -768,6 +1119,7 @@ fn operation_code(operation: &str) -> Option<u32> {
         "calibrate-handoff" => Some(4),
         "capture-c0" => Some(5),
         "protect-status" => Some(6),
+        "preflight" => Some(7),
         _ => None,
     }
 }
@@ -780,6 +1132,7 @@ fn operation_from_code(code: u32) -> Option<&'static str> {
         4 => Some("calibrate-handoff"),
         5 => Some("capture-c0"),
         6 => Some("protect-status"),
+        7 => Some("preflight"),
         _ => None,
     }
 }
@@ -931,7 +1284,7 @@ fn save_handoff(boot: &Bootstrap, bytes: &[u8]) -> Result<(), String> {
     if data_at != bytes.len()
         || matches!(
             operation,
-            "calibrate" | "calibrate-handoff" | "probe" | "protect-status"
+            "calibrate" | "calibrate-handoff" | "probe" | "protect-status" | "preflight"
         ) && count != 0
         || operation == "capture-c0" && !matches!(count, 0 | 2)
         || operation == "dump" && !matches!(count, 0 | 6)
@@ -1014,7 +1367,14 @@ fn producer_handoff(boot: &Bootstrap) -> bool {
     boot.handle("evidence").is_some()
         && matches!(
             boot.value("operation"),
-            Some("calibrate-handoff" | "probe" | "capture-c0" | "dump" | "protect-status")
+            Some(
+                "calibrate-handoff"
+                    | "probe"
+                    | "capture-c0"
+                    | "dump"
+                    | "protect-status"
+                    | "preflight"
+            )
         )
 }
 
@@ -1054,11 +1414,17 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
     }
     if !matches!(
         operation,
-        "calibrate" | "calibrate-handoff" | "probe" | "capture-c0" | "dump" | "protect-status"
+        "calibrate"
+            | "calibrate-handoff"
+            | "probe"
+            | "capture-c0"
+            | "dump"
+            | "protect-status"
+            | "preflight"
     ) {
         return Err(format!("unknown operation {operation:?}"));
     }
-    let mut report = if operation == "protect-status" {
+    let mut report = if matches!(operation, "protect-status" | "preflight") {
         format!(
             "transmeta_romctl=1\noperation={operation}\nflash_commands=autoselect-read-reset-only\nrom_window_writes_nominal=24\nerase_commands=0\nprogram_commands=0\nrestore_value=0x06\n"
         )
@@ -1105,6 +1471,8 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
         capture_c0(&mut config, &rom, &baseline, &mut report)
     } else if operation == "protect-status" {
         protection_status(boot, &mut config, &rom, &baseline, &mut report)
+    } else if operation == "preflight" {
+        preflight(boot, &mut config, &rom, &baseline, &mut report)
     } else {
         probe(&mut config, &rom, &baseline, &mut report)
     };

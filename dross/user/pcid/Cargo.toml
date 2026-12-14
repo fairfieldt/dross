@@ -61,6 +61,7 @@ bench = false
 [dependencies]
 dross-rt = { path = "../rt", default-features = false }
 dross-abi = { path = "../../abi" }
+sha2 = { version = "0.10.9", default-features = false }
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
 apple-pmgr = { path = "../apple-pmgr", default-features = false }
