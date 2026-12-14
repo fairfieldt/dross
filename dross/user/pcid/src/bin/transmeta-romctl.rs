@@ -519,9 +519,13 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
         Outcome::Safe {
             confirmed,
             captures,
-        } if final_exact => {
+        } if final_exact || operation == "calibrate" => {
             let _ = writeln!(report, "confirmed={}", u8::from(confirmed));
-            println!("transmeta-romctl: A1 and BIOS restored; allowing disk startup");
+            if operation == "calibrate" {
+                println!("transmeta-romctl: read-only calibration complete; saving evidence");
+            } else {
+                println!("transmeta-romctl: A1 and BIOS restored; allowing disk startup");
+            }
             signal(boot, "safe", b"safe")?;
             wait_for(boot, "storage-ready", b"ready")?;
             let saved = save(boot, operation, report.as_bytes(), &captures);
@@ -552,6 +556,14 @@ fn main(handle: Handle) -> i32 {
         Ok(()) => 0,
         Err(error) => {
             println!("transmeta-romctl: failed: {error}");
+            if boot.value("operation") == Some("calibrate") {
+                let report = format!(
+                    "transmeta_romctl=1\noperation=calibrate\nflash_commands=0\nrom_window_writes=0\ncalibration_error={error}\n"
+                );
+                if let Err(save_error) = save(&boot, "calibrate", report.as_bytes(), &[]) {
+                    println!("transmeta-romctl: saving calibration error failed: {save_error}");
+                }
+            }
             let _ = signal(&boot, "done", b"failed");
             1
         }
