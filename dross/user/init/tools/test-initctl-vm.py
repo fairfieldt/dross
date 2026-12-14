@@ -64,6 +64,7 @@ initctl kill service-check; say kill service exit=$?
 initctl stop initctl-idle; say stop native exit=$?
 initctl restart initctl-idle; say restart native exit=$?
 initctl stop no-such-program; say stop missing exit=$?
+initctl restart servce-check; say restart typo exit=$?
 initctl list; say list after exit=$?
 /usr/bin/as-nobody /usr/bin/initctl list; say nobody exit=$?
 initctl frobnicate 2>/dev/null; say usage exit=$?
@@ -195,9 +196,11 @@ def run(case, work):
     need('service-check: start 3, no handoff')
     need('initctl-test: stop native exit=0')
     need('initctl-test: restart native exit=1')
-    need('initctl: not a service')
+    need("initctl: cannot restart 'initctl-idle': not a service")
     need('initctl-test: stop missing exit=1')
-    need('initctl: no such program')
+    need("initctl: cannot stop 'no-such-program': no such program. Run 'initctl list'")
+    need("initctl: cannot restart 'servce-check': no such service. Did you mean 'service-check'?")
+    need('initctl-test: restart typo exit=1')
     for name, kind, state in [('service-check', 'service', 'running'), ('initctl-idle', 'native', 'exited')]:
         row = listed(log, 'initctl-test: stop missing exit=', name) if 'initctl-test: stop missing exit=' in log else None
         if not row or row[0] != kind or row[2] != state:

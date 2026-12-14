@@ -61,6 +61,48 @@ static const char *state_text(unsigned s) {
     return s < sizeof names / sizeof *names ? names[s] : "?";
 }
 
+/* One missing, extra or mistyped byte. Never guess a program number. */
+static int near_name(const char *a, const char *b) {
+    while (*a && *a == *b) a++, b++;
+    return (*a && !strcmp(a + 1, b)) || (*b && !strcmp(a, b + 1)) ||
+           (*a && *b && !strcmp(a + 1, b + 1));
+}
+
+/* A miss may have been a typo. Ask init for the live list on a new open;
+ * suggest only a unique match and never repeat the original operation. */
+static void missing(const char *action, const char *name, uint32_t op) {
+    char match[NAME_BYTES + 1] = {0};
+    int unique = 0;
+    if (strlen(name) >= 3 && name[strspn(name, "0123456789")]) {
+        unsigned char request[REQUEST_BYTES] = "ICQ1";
+        put32(request + 4, 1);
+        int fd = open("/dev/initctl", O_RDWR);
+        unsigned count = 0;
+        if (fd >= 0 && write(fd, request, sizeof request) == (ssize_t)sizeof request) {
+            unsigned char reply[REPLY_BYTES];
+            while (read(fd, reply, sizeof reply) == (ssize_t)sizeof reply &&
+                   !memcmp(reply, "ICP1", 4) && !u32le(reply + 4)) {
+                if (reply[8] == 2) {
+                    unique = count == 1;
+                    break;
+                }
+                if ((op == 3 || op == 4) && reply[9] != 1) continue;
+                char candidate[NAME_BYTES + 1] = {0};
+                memcpy(candidate, reply + 40, NAME_BYTES);
+                if (near_name(name, candidate)) {
+                    memcpy(match, candidate, sizeof match);
+                    count++;
+                }
+            }
+        }
+        if (fd >= 0) close(fd);
+    }
+    fprintf(stderr, "initctl: cannot %s '%s': no such %s. %s%s%s\n", action, name,
+            op == 3 || op == 4 ? "service" : "program",
+            unique ? "Did you mean '" : "Run 'initctl list' for names and numbers.",
+            unique ? match : "", unique ? "'?" : "");
+}
+
 int main(int argc, char **argv) {
     uint32_t op, flags = 0;
     const char *name = "";
@@ -105,7 +147,11 @@ int main(int argc, char **argv) {
         }
         int32_t status = (int32_t)u32le(reply + 4);
         if (reply[8] == 2) {
-            if (op == 5 && status == 0) printf("initctl: %s now\n", flags ? "powering off" : "resetting");
+            close(fd);
+            if (status == -2 && argc == 3 && op != 5) missing(argv[1], name, op);
+            else if (status != 0 && argc == 3 && op != 5)
+                fprintf(stderr, "initctl: cannot %s '%s': %s\n", argv[1], name, status_text(status));
+            else if (op == 5 && status == 0) printf("initctl: %s now\n", flags ? "powering off" : "resetting");
             else if (op != 1 || status != 0) printf("initctl: %s\n", status_text(status));
             return status == 0 ? 0 : 1;
         }
