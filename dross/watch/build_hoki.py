@@ -74,6 +74,7 @@ HOKI_AUDIO_GRANTS = (
     '@resource/hoki-rpm-msg=resource/hoki-rpm-msg %hoki-rpm-msg-base=$hoki-rpm-msg-base %hoki-rpm-msg-size=$hoki-rpm-msg-size '
     '@resource/hoki-lpass-mux=resource/hoki-lpass-mux %hoki-lpass-mux-base=$hoki-lpass-mux-base %hoki-lpass-mux-size=$hoki-lpass-mux-size '
     '@resource/hoki-dig-codec=resource/hoki-dig-codec %hoki-dig-codec-base=$hoki-dig-codec-base %hoki-dig-codec-size=$hoki-dig-codec-size '
+    '@resource/hoki-slimbus=resource/hoki-slimbus %hoki-slimbus-base=$hoki-slimbus-base %hoki-slimbus-size=$hoki-slimbus-size '
     '@resource/hoki-pronto-pmu=resource/hoki-pronto-pmu %hoki-pronto-pmu-base=$hoki-pronto-pmu-base %hoki-pronto-pmu-size=$hoki-pronto-pmu-size '
     '@resource/hoki-i2c2=resource/hoki-i2c2 %hoki-i2c2-base=$hoki-i2c2-base %hoki-i2c2-size=$hoki-i2c2-size '
     '@resource/hoki-gpio6=resource/hoki-gpio6 %hoki-gpio6-base=$hoki-gpio6-base %hoki-gpio6-size=$hoki-gpio6-size '

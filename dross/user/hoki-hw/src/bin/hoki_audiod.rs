@@ -33,10 +33,12 @@ use dross_rt::{
 };
 use hoki_hw::{
     adsp_audio::{
-        self, ADM_CMDRSP_DEVICE_OPEN_V5, AFE_PORT_QUATERNARY_MI2S_RX, AFE_PORT_TERTIARY_MI2S_TX,
-        APR_BASIC_RSP_RESULT, APR_RSP_ACCEPTED, ASM_CMDRSP_SHARED_MEM_MAP_REGIONS,
-        ASM_DATA_EVENT_READ_DONE_V2, ASM_DATA_EVENT_WRITE_DONE_V2, AVCS_CMDRSP_GET_STATE,
-        AprHeader, LPASS_CLK_ID_INTERNAL_DIGITAL_CODEC_CORE, LPASS_CLK_ID_QUAD_MI2S_IBIT,
+        self, ADM_CMDRSP_DEVICE_OPEN_V5, AFE_PORT_QUATERNARY_MI2S_RX, AFE_PORT_SLIMBUS_7_RX,
+        AFE_PORT_SLIMBUS_7_TX, AFE_PORT_TERTIARY_MI2S_TX, AFE_SLIMBUS_DEVICE_1,
+        APR_BASIC_RSP_RESULT, APR_RSP_ACCEPTED, ASM_BT_RX_PORT,
+        ASM_BT_TX_PORT, ASM_CMDRSP_SHARED_MEM_MAP_REGIONS, ASM_DATA_EVENT_READ_DONE_V2,
+        ASM_DATA_EVENT_WRITE_DONE_V2, ASM_PORT, AVCS_CMDRSP_GET_STATE, AprHeader,
+        LPASS_CLK_ID_INTERNAL_DIGITAL_CODEC_CORE, LPASS_CLK_ID_QUAD_MI2S_IBIT,
         LPASS_CLK_ID_TER_MI2S_IBIT, PERIOD_BYTES, SAMPLE_RATE,
     },
     bt_watch::{
@@ -54,12 +56,16 @@ use hoki_hw::{
     pn544_nfc::{self, NfcBus, PN544_I2C_ADDR},
     protocol::{
         AUDIO_REQ_BYTES, AudioRequest, AudioTelemetry, PCM_HEADER_BYTES, PCM_MAGIC,
-        PCM_OP_MIC_FRAME, PCM_OP_SET_ROUTE, PCM_OP_SET_STREAMING, PCM_OP_SPK_FRAME,
-        WIFI_REQ_BYTES, WifiLinkStage, WifiRequest, WifiTelemetry,
+        PCM_OP_MIC_FRAME, PCM_OP_SCO_STATE, PCM_OP_SET_ROUTE, PCM_OP_SET_STREAMING,
+        PCM_OP_SPK_FRAME, WIFI_REQ_BYTES, WifiLinkStage, WifiRequest, WifiTelemetry,
     },
     qup_i2c::{I2cError, QupI2c, QupRegs},
     qup_spi::{QupSpi, QupSpiRegs},
     sdhci_emmc::{self, Ext4Ro, Fat16, SDHCI_REG_OFFSET, SdhciEmmc, SdhciRegs},
+    slimbus_bt::{
+        self, SCO_RX_SHARED_CHAN, SCO_TX_SHARED_CHAN, SlimBank, SlimNgd, SlimQmiClient,
+        Wcn3990SlimInfo,
+    },
     smd::{
         self, APCS_IPC_ADSP_BIT, APCS_IPC_RPM_BIT, APCS_IPC_WCNSS_BIT, SMD_EDGE_ADSP,
         SMD_EDGE_RPM, SMD_EDGE_WCNSS, SMEM_AUX_FLAG, SMEM_HOST_ADSP, SMEM_HOST_GLOBAL,
@@ -113,10 +119,12 @@ const PAS_ID_WCNSS: u64 = 6;
 
 // Offsets inside the 256 KiB Normal-NC `hoki-audio-dma` pool (`0xbff3_0000`):
 const DMA_MDT_OFF: usize = 0x0000;     // 64 KiB for ADSP.MDT staging
-const DMA_PCM_OFF: usize = 0x20000;    // 0xbff5_0000, 64 KiB mapped into Q6ASM (TX + RX)
-const DMA_SPK_OFF: usize = 0x28000;    // 0xbff5_8000, 32 KiB speaker playback buffer inside mapped pool
-const DMA_PCM_MAP_SIZE: u32 = 0x10000; // 64 KiB mapped into Q6ASM
-const CHIME_BYTES: usize = 15_360;     // 480 ms @ 16 kHz / 16-bit mono
+const DMA_PCM_OFF: usize = 0x20000;    // 0xbff5_0000, 16 KiB watch DMIC0 capture buffer
+const DMA_BT_TX_OFF: usize = 0x24000;  // 0xbff5_4000, 16 KiB BT headset mic capture buffer
+const DMA_SPK_OFF: usize = 0x28000;    // 0xbff5_8000, 16 KiB watch speaker playback buffer
+const DMA_BT_RX_OFF: usize = 0x2c000;  // 0xbff5_c000, 16 KiB BT headset speaker playback buffer
+const DMA_PCM_MAP_SIZE: u32 = 0x10000; // 64 KiB mapped into Q6ASM (0x20000..0x30000)
+const CHIME_BYTES: usize = 15_360;     // 480 ms @ 16 kHz / 16-bit mono (fits inside 16 KiB)
 
 // TLMM per-pin config for DMIC0 (`GPIO 89` = dmic0_clk, `GPIO 90` = dmic0_data):
 // func=1, drive=8mA (3 << 6), pull=none (0) -> 0x00c4
@@ -234,17 +242,42 @@ fn nc_read_bytes(va: u64, offset: usize, out: &mut [u8]) {
     }
 }
 
+struct MappedSlim {
+    base: u64,
+}
+
+impl SlimBank for MappedSlim {
+    fn read32(&mut self, offset: u32) -> u32 {
+        io::device_fence();
+        let v = io::read32(self.base + offset as u64);
+        io::device_fence();
+        v
+    }
+    fn write32(&mut self, offset: u32, value: u32) {
+        io::write32(self.base + offset as u64, value);
+        io::device_fence();
+    }
+    fn delay_us(&mut self, us: u32) {
+        thread::sleep(Duration::from_nanos(u64::from(us).max(50) * 1_000));
+    }
+}
+
 struct AudioHw {
     pas_h: Handle,
     smem: MappedSmem,
     lpass_mux_va: Option<u64>,
     dig_codec_va: Option<u64>,
+    slimbus_va: Option<u64>,
     i2c2_va: Option<u64>,
     dma_va: u64,
     dma_phys: u32,
     smd_apr: Option<SmdChannel>,
+    smd_adsp_ipcrtr: Option<SmdChannel>,
     smd_wcnss: Option<SmdChannel>,
     smd_bt: Option<SmdChannel>,
+    slim_qmi: Option<SlimQmiClient>,
+    slim_ngd: Option<SlimNgd<MappedSlim>>,
+    wcn_slim: Option<Wcn3990SlimInfo>,
     token: u32,
     asm_map_handle: u32,
     adm_copp_id: u16,
@@ -254,6 +287,19 @@ struct AudioHw {
     asm_open: bool,
     asm_rx_open: bool,
     lsm_open: bool,
+    // Bidirectional Bluetooth headset SLIMbus (`SLIMBUS_7_TX`/`RX`) + ADSP ASM sessions 3/4
+    bt_slim_dev_id: u16,
+    bt_afe_tx_started: bool,
+    bt_afe_rx_started: bool,
+    bt_adm_tx_copp_id: u16,
+    bt_adm_rx_copp_id: u16,
+    bt_asm_tx_open: bool,
+    bt_asm_rx_open: bool,
+    bt_sco_tx_open: bool,
+    bt_sco_rx_open: bool,
+    bt_read_seq: u32,
+    bt_write_seq: u32,
+    bt_read_in_flight: bool,
     tfa_present: bool,
     wcnss_booted: bool,
     read_seq: u32,
@@ -285,6 +331,13 @@ impl AudioHw {
         for _ in 0..timeout_ms {
             while let Some(rx) = ch.recv_packet(&mut self.smem) {
                 if let Some(h) = AprHeader::parse(&rx) {
+                    if h.opcode == ASM_DATA_EVENT_READ_DONE_V2 {
+                        if h.src_port == ASM_PORT || h.dst_port == ASM_PORT {
+                            self.read_in_flight = false;
+                        } else if h.src_port == ASM_BT_TX_PORT || h.dst_port == ASM_BT_TX_PORT {
+                            self.bt_read_in_flight = false;
+                        }
+                    }
                     if h.token != req_hdr.token {
                         continue;
                     }
@@ -309,6 +362,15 @@ impl AudioHw {
     }
 
     fn shutdown(&mut self) {
+        self.stop_bt_audio_pipeline();
+        if let (Some(qmi), Some(ch)) = (self.slim_qmi.as_mut(), self.smd_adsp_ipcrtr.as_mut()) {
+            let _ = qmi.send_power_req(false);
+            for pkt in qmi.take_tx() {
+                let _ = ch.send_packet(&mut self.smem, &pkt);
+            }
+            thread::sleep(Duration::from_millis(20));
+            ch.close(&mut self.smem);
+        }
         if self.asm_rx_open {
             if let Some(i2c2) = self.i2c2_va
                 && self.tfa_present
@@ -685,7 +747,7 @@ impl AudioHw {
         if !self.asm_rx_open || !self.tfa_present || pcm_bytes.is_empty() {
             return;
         }
-        let chunk_len = pcm_bytes.len().min(32_768);
+        let chunk_len = pcm_bytes.len().min(16_384);
         nc_write_bytes(self.dma_va, DMA_SPK_OFF, &pcm_bytes[..chunk_len]);
         if let Some(i2c2) = self.i2c2_va {
             let mut tfa = I2cTfa(QupI2c::new(MappedQup { base: i2c2 }, 19_200_000, 100_000));
@@ -696,6 +758,427 @@ impl AudioHw {
         let spk_phys = self.dma_phys.wrapping_add(DMA_SPK_OFF as u32);
         let pkt = adsp_audio::cmd_asm_write(t, spk_phys, self.asm_map_handle, chunk_len as u32, self.write_seq);
         let _ = self.send_apr_wait(&pkt, ASM_DATA_EVENT_WRITE_DONE_V2, 500);
+    }
+
+    /// Power up ADSP's SLIMbus controller via QMI `0x0301` over ADSP SMD `IPCRTR`,
+    /// then initialize the register-mode NGD (`0x0c14_0000`) as a satellite.
+    fn init_slimbus_controller(&mut self) {
+        let Some(mut ch) = SmdChannel::find(&self.smem, SMEM_HOST_ADSP, SMD_EDGE_ADSP, APCS_IPC_ADSP_BIT, "IPCRTR")
+            .or_else(|| SmdChannel::find(&self.smem, SMEM_HOST_GLOBAL, SMD_EDGE_ADSP, APCS_IPC_ADSP_BIT, "IPCRTR"))
+        else {
+            println!("hoki-slim: ADSP SMD IPCRTR not found");
+            return;
+        };
+        ch.open(&mut self.smem);
+        let mut opened = false;
+        for _ in 0..200 {
+            if ch.step_open(&mut self.smem) {
+                opened = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        println!("hoki-slim: ADSP SMD IPCRTR open={opened} (fifo={}B)", ch.fifo_size);
+        if !opened {
+            return;
+        }
+        let Some(mut qmi) = SlimQmiClient::new(LOCAL_NODE) else {
+            return;
+        };
+        qmi.begin();
+        for _ in 0..300 {
+            for pkt in qmi.take_tx() {
+                let _ = ch.send_packet(&mut self.smem, &pkt);
+            }
+            while let Some(rx) = ch.recv_packet(&mut self.smem) {
+                qmi.recv_smd_packet(&rx);
+            }
+            if qmi.slim_server().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let svcs: Vec<(u32, u32, u32, u32)> = qmi
+            .discovered()
+            .iter()
+            .map(|a| (a.service, a.instance, a.node, a.port))
+            .collect();
+        println!("hoki-slim: ADSP QRTR discovered ({}): {svcs:x?} slim_srv={:?}", svcs.len(), qmi.slim_server());
+        if qmi.slim_server().is_none() {
+            self.smd_adsp_ipcrtr = Some(ch);
+            self.slim_qmi = Some(qmi);
+            return;
+        }
+        let pump_qmi_rsp = |qmi: &mut SlimQmiClient, ch: &mut SmdChannel, smem: &mut MappedSmem, want_id: u16| -> Option<slimbus_bt::SlimQmiResp> {
+            for _ in 0..200 {
+                for pkt in qmi.take_tx() {
+                    let _ = ch.send_packet(smem, &pkt);
+                }
+                while let Some(rx) = ch.recv_packet(smem) {
+                    qmi.recv_smd_packet(&rx);
+                }
+                for r in qmi.take_responses() {
+                    if r.msg_id == want_id {
+                        return Some(r);
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            None
+        };
+        let _ = qmi.send_select_instance(0, true);
+        let sel_rsp = pump_qmi_rsp(&mut qmi, &mut ch, &mut self.smem, slimbus_bt::SLIMBUS_QMI_SELECT_INSTANCE_REQ);
+        let _ = qmi.send_power_req(true);
+        let pwr_rsp = pump_qmi_rsp(&mut qmi, &mut ch, &mut self.smem, slimbus_bt::SLIMBUS_QMI_POWER_REQ);
+        println!("hoki-slim: QMI select_inst={sel_rsp:?} power_active={pwr_rsp:?}");
+        self.smd_adsp_ipcrtr = Some(ch);
+        self.slim_qmi = Some(qmi);
+
+        let pwr_ok = pwr_rsp.is_some_and(|r| r.result == 0);
+        if !pwr_ok {
+            return;
+        }
+        let Some(slim_va) = self.slimbus_va else {
+            println!("hoki-slim: hoki-slimbus MMIO not granted");
+            return;
+        };
+        let mut ngd = SlimNgd::new(MappedSlim { base: slim_va });
+        match ngd.init_satellite(1) {
+            Ok(info) => {
+                println!(
+                    "hoki-slim: NGD online! ver={} base={:#x} status={:#x} cap_exchanged={}",
+                    info.ver, info.ngd_base, info.status, info.cap_exchanged
+                );
+                self.slim_ngd = Some(ngd);
+            }
+            Err(e) => {
+                println!("hoki-slim: NGD init_satellite failed: {e:?}");
+            }
+        }
+    }
+
+    /// Bring up bidirectional WCN3990 SLIMbus (`SLIMBUS_7_TX` ch 161 + `SLIMBUS_7_RX` ch 157)
+    /// and ADSP Q6AFE/Q6ADM/Q6ASM sessions 3 (mic capture) & 4 (earbud playback).
+    fn start_bt_audio_pipeline(&mut self, rate_hz: u32) -> bool {
+        self.stop_bt_audio_pipeline();
+        if self.asm_map_handle == 0 {
+            println!("hoki-slim: cannot start BT audio (ASM map handle = 0)");
+            return false;
+        }
+        let Some(ngd) = self.slim_ngd.as_mut() else {
+            println!("hoki-slim: cannot start BT audio (NGD not initialized)");
+            return false;
+        };
+        let mut wcn = self.wcn_slim;
+        if wcn.is_none() {
+            for attempt in 1..=10 {
+                match ngd.probe_wcn3990() {
+                    Ok(info) => {
+                        println!(
+                            "hoki-slim: WCN3990 enumerated on attempt {attempt}! ifd_la={:#x} pgd_la={:#x} hw_rev={:#04x}.{:#04x}",
+                            info.ifd_la, info.pgd_la, info.hw_rev_msb, info.hw_rev_lsb
+                        );
+                        wcn = Some(info);
+                        self.wcn_slim = wcn;
+                        break;
+                    }
+                    Err(e) => {
+                        if attempt == 1 || attempt == 10 {
+                            println!("hoki-slim: WCN3990 probe attempt {attempt}: {e:?}");
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        let Some(wcn) = wcn else {
+            return false;
+        };
+        let sco_rate = if rate_hz == 16_000 { 16_000 } else { 8_000 };
+
+        // Helper to test AFE SLIMbus config + start for a (port, dev_id, ch, rate) tuple.
+        let try_afe_slim = |this: &mut Self, port: u16, dev_id: u16, ch: u8, rate: u32, label: &str| -> bool {
+            let t1 = this.next_token();
+            let cfg = this.send_apr_wait(
+                &adsp_audio::cmd_afe_slimbus_config(t1, port, dev_id, ch, rate),
+                APR_BASIC_RSP_RESULT,
+                250,
+            );
+            let cfg_st = apr_basic_status(&cfg);
+            let t2 = this.next_token();
+            let st = this.send_apr_wait(
+                &adsp_audio::cmd_afe_device_run(t2, port, true),
+                APR_BASIC_RSP_RESULT,
+                250,
+            );
+            let start_st = apr_basic_status(&st);
+            println!("hoki-slim: AFE {label} port={port:#x} dev={dev_id} ch={ch} rate={rate} cfg={cfg_st:?} start={start_st:?}");
+            cfg_st == Some(0) && start_st == Some(0)
+        };
+
+        // Connect WCN3990 SCO TX (port 0 -> ch 161) and SCO RX (port 16 -> ch 157) BEFORE
+        // ADSP Q6AFE DEVICE_START, letting ADSP define & activate the shared channels once!
+        if let Some(ngd) = self.slim_ngd.as_mut() {
+            if let Err(e) = ngd.connect_sco_tx_port(wcn) {
+                println!("hoki-slim: connect_sco_tx_port failed: {e:?}");
+                return false;
+            }
+            self.bt_sco_tx_open = true;
+            if let Err(e) = ngd.connect_sco_rx_port(wcn) {
+                println!("hoki-slim: connect_sco_rx_port failed: {e:?}");
+                self.stop_bt_audio_pipeline();
+                return false;
+            }
+            self.bt_sco_rx_open = true;
+        }
+
+        let active_tx_port = AFE_PORT_SLIMBUS_7_TX;
+        let active_rx_port = AFE_PORT_SLIMBUS_7_RX;
+        let tx_dev = AFE_SLIMBUS_DEVICE_1;
+        let mut tx_ok = try_afe_slim(self, active_tx_port, tx_dev, SCO_TX_SHARED_CHAN, sco_rate, "SLIM7_TX");
+        let mut rx_ok = try_afe_slim(self, active_rx_port, tx_dev, SCO_RX_SHARED_CHAN, sco_rate, "SLIM7_RX");
+        if !tx_ok || !rx_ok {
+            // Fallback: disconnect WCN3990 ports, start AFE first, then reconnect WCN3990 ports!
+            if let Some(ngd) = self.slim_ngd.as_mut() {
+                ngd.close_sco_rx(wcn);
+                ngd.close_sco_tx(wcn);
+                self.bt_sco_rx_open = false;
+                self.bt_sco_tx_open = false;
+            }
+            if !tx_ok {
+                tx_ok = try_afe_slim(self, active_tx_port, tx_dev, SCO_TX_SHARED_CHAN, sco_rate, "FALLBACK_SLIM7_TX");
+            }
+            if !rx_ok {
+                rx_ok = try_afe_slim(self, active_rx_port, tx_dev, SCO_RX_SHARED_CHAN, sco_rate, "FALLBACK_SLIM7_RX");
+            }
+            if let Some(ngd) = self.slim_ngd.as_mut() {
+                if tx_ok {
+                    let r = ngd.connect_sco_tx_port(wcn);
+                    println!("hoki-slim: post-AFE connect_sco_tx_port={r:?}");
+                    self.bt_sco_tx_open = r.is_ok();
+                }
+                if rx_ok {
+                    let r = ngd.connect_sco_rx_port(wcn);
+                    println!("hoki-slim: post-AFE connect_sco_rx_port={r:?}");
+                    self.bt_sco_rx_open = r.is_ok();
+                }
+            }
+        }
+        if let Some(ngd) = self.slim_ngd.as_mut() {
+            let rx0_st = ngd.read_reg(wcn.ifd_la, slimbus_bt::WCN3990_SLIM_REG_OFFSET + 0x80);
+            let tx0_st = ngd.read_reg(wcn.ifd_la, slimbus_bt::WCN3990_SLIM_REG_OFFSET + 0x90);
+            println!("hoki-slim: post-AFE WCN3990 port status rx0={rx0_st:?} tx0={tx0_st:?}");
+        }
+        if !tx_ok {
+            self.stop_bt_audio_pipeline();
+            return false;
+        }
+        self.bt_slim_dev_id = tx_dev;
+        self.bt_afe_tx_started = true;
+        self.bt_afe_rx_started = rx_ok;
+
+        // Open Q6ASM session 3 (BT mic capture @ 16 kHz mono -> ADSP resamples 8k->16k) + ADM TX.
+        let t5 = self.next_token();
+        if apr_basic_status(&self.send_apr_wait(
+            &adsp_audio::cmd_asm_open_read_port(ASM_BT_TX_PORT, t5),
+            APR_BASIC_RSP_RESULT,
+            300,
+        )) == Some(0)
+        {
+            self.bt_asm_tx_open = true;
+            let t6 = self.next_token();
+            if let Some((op, pay)) = self.send_apr_wait(
+                &adsp_audio::cmd_adm_open_tx(t6, active_tx_port, sco_rate),
+                ADM_CMDRSP_DEVICE_OPEN_V5,
+                300,
+            ) && op == ADM_CMDRSP_DEVICE_OPEN_V5
+                && pay.len() >= 8
+            {
+                self.bt_adm_tx_copp_id = u32::from_le_bytes(pay[4..8].try_into().unwrap()) as u16;
+                let t7 = self.next_token();
+                let rt = self.send_apr_wait(
+                    &adsp_audio::cmd_adm_route_session(1, ASM_BT_TX_PORT >> 8, t7, self.bt_adm_tx_copp_id),
+                    APR_BASIC_RSP_RESULT,
+                    250,
+                );
+                let t8 = self.next_token();
+                let enc = self.send_apr_wait(
+                    &adsp_audio::cmd_asm_set_encoder_port(ASM_BT_TX_PORT, t8, SAMPLE_RATE),
+                    APR_BASIC_RSP_RESULT,
+                    250,
+                );
+                let t9 = self.next_token();
+                let run = self.send_apr_wait(
+                    &adsp_audio::cmd_asm_run_port(ASM_BT_TX_PORT, t9),
+                    APR_BASIC_RSP_RESULT,
+                    250,
+                );
+                println!(
+                    "hoki-slim: BT MIC (port={active_tx_port:#x} -> ASM3) live! copp={} route={:?} enc={:?} run={:?}",
+                    self.bt_adm_tx_copp_id,
+                    apr_basic_status(&rt),
+                    apr_basic_status(&enc),
+                    apr_basic_status(&run)
+                );
+            } else {
+                println!("hoki-slim: ADM OPEN_TX port={active_tx_port:#x} failed");
+            }
+        }
+
+        // Open Q6ASM session 4 (BT speaker playback @ 16 kHz mono -> ADSP resamples 16k->8k) + ADM RX.
+        if self.bt_afe_rx_started {
+            let t10 = self.next_token();
+            if apr_basic_status(&self.send_apr_wait(
+                &adsp_audio::cmd_asm_open_write_port(ASM_BT_RX_PORT, t10),
+                APR_BASIC_RSP_RESULT,
+                300,
+            )) == Some(0)
+            {
+                self.bt_asm_rx_open = true;
+                let t11 = self.next_token();
+                if let Some((op, pay)) = self.send_apr_wait(
+                    &adsp_audio::cmd_adm_open_rx(t11, active_rx_port, sco_rate),
+                    ADM_CMDRSP_DEVICE_OPEN_V5,
+                    300,
+                ) && op == ADM_CMDRSP_DEVICE_OPEN_V5
+                    && pay.len() >= 8
+                {
+                    self.bt_adm_rx_copp_id = u32::from_le_bytes(pay[4..8].try_into().unwrap()) as u16;
+                    let t12 = self.next_token();
+                    let rt = self.send_apr_wait(
+                        &adsp_audio::cmd_adm_route_session(0, ASM_BT_RX_PORT >> 8, t12, self.bt_adm_rx_copp_id),
+                        APR_BASIC_RSP_RESULT,
+                        250,
+                    );
+                    let t13 = self.next_token();
+                    let fmt = self.send_apr_wait(
+                        &adsp_audio::cmd_asm_media_fmt_pcm_port(ASM_BT_RX_PORT, t13, SAMPLE_RATE),
+                        APR_BASIC_RSP_RESULT,
+                        250,
+                    );
+                    let t14 = self.next_token();
+                    let run = self.send_apr_wait(
+                        &adsp_audio::cmd_asm_run_port(ASM_BT_RX_PORT, t14),
+                        APR_BASIC_RSP_RESULT,
+                        250,
+                    );
+                    println!(
+                        "hoki-slim: BT SPK (ASM4 -> port={active_rx_port:#x}) live! copp={} route={:?} fmt={:?} run={:?}",
+                        self.bt_adm_rx_copp_id,
+                        apr_basic_status(&rt),
+                        apr_basic_status(&fmt),
+                        apr_basic_status(&run)
+                    );
+                    // Bounded silent 40 ms playback verification (zero audio glitch, proves WRITE_DONE_V2!).
+                    let silence = [0u8; PERIOD_BYTES * 2];
+                    let wr_ok = self.play_bt_pcm_16k(&silence);
+                    println!("hoki-slim: BT SPK silent probe write_done={wr_ok}");
+                } else {
+                    println!("hoki-slim: ADM OPEN_RX port={active_rx_port:#x} failed");
+                }
+            }
+        }
+
+        self.bt_read_seq = 0;
+        self.bt_read_in_flight = false;
+        self.issue_next_bt_read();
+        self.bt_asm_tx_open && self.bt_adm_tx_copp_id != 0
+    }
+
+    fn stop_bt_audio_pipeline(&mut self) {
+        if self.bt_asm_rx_open {
+            let t = self.next_token();
+            let _ = self.send_apr_wait(&adsp_audio::cmd_asm_close_port(ASM_BT_RX_PORT, t), APR_BASIC_RSP_RESULT, 100);
+            self.bt_asm_rx_open = false;
+        }
+        if self.bt_adm_rx_copp_id != 0 {
+            let t = self.next_token();
+            let _ = self.send_apr_wait(&adsp_audio::cmd_adm_close(t, self.bt_adm_rx_copp_id), APR_BASIC_RSP_RESULT, 100);
+            self.bt_adm_rx_copp_id = 0;
+        }
+        if self.bt_afe_rx_started {
+            let t = self.next_token();
+            let _ = self.send_apr_wait(&adsp_audio::cmd_afe_device_run(t, AFE_PORT_SLIMBUS_7_RX, false), APR_BASIC_RSP_RESULT, 100);
+            self.bt_afe_rx_started = false;
+        }
+        if self.bt_asm_tx_open {
+            let t = self.next_token();
+            let _ = self.send_apr_wait(&adsp_audio::cmd_asm_close_port(ASM_BT_TX_PORT, t), APR_BASIC_RSP_RESULT, 100);
+            self.bt_asm_tx_open = false;
+        }
+        if self.bt_adm_tx_copp_id != 0 {
+            let t = self.next_token();
+            let _ = self.send_apr_wait(&adsp_audio::cmd_adm_close(t, self.bt_adm_tx_copp_id), APR_BASIC_RSP_RESULT, 100);
+            self.bt_adm_tx_copp_id = 0;
+        }
+        if self.bt_afe_tx_started {
+            let t = self.next_token();
+            let _ = self.send_apr_wait(&adsp_audio::cmd_afe_device_run(t, AFE_PORT_SLIMBUS_7_TX, false), APR_BASIC_RSP_RESULT, 100);
+            self.bt_afe_tx_started = false;
+        }
+        self.bt_read_in_flight = false;
+        if let (Some(ngd), Some(wcn)) = (self.slim_ngd.as_mut(), self.wcn_slim) {
+            if self.bt_sco_rx_open {
+                ngd.disconnect_sco_rx_port(wcn);
+                self.bt_sco_rx_open = false;
+            }
+            if self.bt_sco_tx_open {
+                ngd.disconnect_sco_tx_port(wcn);
+                self.bt_sco_tx_open = false;
+            }
+        }
+    }
+
+    fn play_bt_chime(&mut self) {
+        if !self.bt_asm_rx_open || self.bt_adm_rx_copp_id == 0 {
+            return;
+        }
+        let mut chime = alloc::vec![0u8; CHIME_BYTES];
+        adsp_audio::generate_chime_pcm(&mut chime);
+        let ok = self.play_bt_pcm_16k(&chime);
+        println!("hoki-slim: BT headset chime #{} write_done={ok}", self.bt_write_seq);
+    }
+
+    fn play_bt_pcm_16k(&mut self, pcm_bytes: &[u8]) -> bool {
+        if !self.bt_asm_rx_open || self.bt_adm_rx_copp_id == 0 || pcm_bytes.is_empty() {
+            return false;
+        }
+        let chunk_len = pcm_bytes.len().min(16_384);
+        nc_write_bytes(self.dma_va, DMA_BT_RX_OFF, &pcm_bytes[..chunk_len]);
+        self.bt_write_seq = self.bt_write_seq.wrapping_add(1).max(1);
+        let t = self.next_token();
+        let phys = self.dma_phys.wrapping_add(DMA_BT_RX_OFF as u32);
+        let pkt = adsp_audio::cmd_asm_write_port(
+            ASM_BT_RX_PORT,
+            t,
+            phys,
+            self.asm_map_handle,
+            chunk_len as u32,
+            self.bt_write_seq,
+        );
+        self.send_apr_wait(&pkt, ASM_DATA_EVENT_WRITE_DONE_V2, 500).is_some()
+    }
+
+    fn issue_next_bt_read(&mut self) {
+        if !self.bt_asm_tx_open || self.bt_adm_tx_copp_id == 0 || self.bt_read_in_flight {
+            return;
+        }
+        self.bt_read_seq = self.bt_read_seq.wrapping_add(1).max(1);
+        let t = self.next_token();
+        let phys = self.dma_phys.wrapping_add(DMA_BT_TX_OFF as u32);
+        let pkt = adsp_audio::cmd_asm_read_port(
+            ASM_BT_TX_PORT,
+            t,
+            phys,
+            self.asm_map_handle,
+            PERIOD_BYTES as u32,
+            self.bt_read_seq,
+        );
+        if let Some(ch) = self.smd_apr.as_mut()
+            && ch.send_packet(&mut self.smem, &pkt)
+        {
+            self.bt_read_in_flight = true;
+        }
     }
 
     fn issue_next_read(&mut self) {
@@ -713,47 +1196,84 @@ impl AudioHw {
         }
     }
 
-    fn poll_pcm(&mut self, pcm_out: Option<&mut [u8; PERIOD_BYTES]>) -> Option<adsp_audio::PcmMetrics> {
-        let ch = self.smd_apr.as_mut()?;
-        let mut got = None;
-        let mut pcm_slot = pcm_out;
+    fn poll_pcm(
+        &mut self,
+        watch_pcm_out: Option<&mut [u8; PERIOD_BYTES]>,
+        bt_pcm_out: Option<&mut [u8; PERIOD_BYTES]>,
+    ) -> (Option<adsp_audio::PcmMetrics>, Option<adsp_audio::PcmMetrics>) {
+        let Some(ch) = self.smd_apr.as_mut() else {
+            return (None, None);
+        };
+        let mut got_watch = None;
+        let mut got_bt = None;
+        let mut watch_slot = watch_pcm_out;
+        let mut bt_slot = bt_pcm_out;
         while let Some(rx) = ch.recv_packet(&mut self.smem) {
             if let Some(h) = AprHeader::parse(&rx)
                 && h.opcode == ASM_DATA_EVENT_READ_DONE_V2
             {
-                self.read_in_flight = false;
+                let is_bt = h.src_port == ASM_BT_TX_PORT || h.dst_port == ASM_BT_TX_PORT;
                 let pay = h.payload(&rx);
-                if self.read_seq == 1 && pay.len() >= 28 {
-                    let st = u32::from_le_bytes(pay[0..4].try_into().unwrap());
-                    let addr = u32::from_le_bytes(pay[4..8].try_into().unwrap());
-                    let size = u32::from_le_bytes(pay[16..20].try_into().unwrap());
-                    let offset = u32::from_le_bytes(pay[20..24].try_into().unwrap());
-                    let flags = u32::from_le_bytes(pay[24..28].try_into().unwrap());
-                    println!(
-                        "hoki-audiod: READ_DONE_V2 st={st:#x} addr={addr:#x} size={size} off={offset} flags={flags:#x}"
-                    );
+                if is_bt {
+                    self.bt_read_in_flight = false;
+                    if self.bt_read_seq == 1 && pay.len() >= 28 {
+                        let st = u32::from_le_bytes(pay[0..4].try_into().unwrap());
+                        let addr = u32::from_le_bytes(pay[4..8].try_into().unwrap());
+                        let size = u32::from_le_bytes(pay[16..20].try_into().unwrap());
+                        println!("hoki-slim: BT READ_DONE_V2 st={st:#x} addr={addr:#x} size={size}");
+                    }
+                    let mut pcm = [0u8; PERIOD_BYTES];
+                    nc_read_bytes(self.dma_va, DMA_BT_TX_OFF, &mut pcm);
+                    if let Some(dst) = bt_slot.as_deref_mut() {
+                        dst.copy_from_slice(&pcm);
+                    }
+                    let metrics = adsp_audio::analyze_pcm_le16(&pcm);
+                    if matches!(self.bt_read_seq, 1 | 2 | 25 | 50 | 100 | 250) {
+                        let s0 = i16::from_le_bytes([pcm[0], pcm[1]]);
+                        let s1 = i16::from_le_bytes([pcm[2], pcm[3]]);
+                        let s2 = i16::from_le_bytes([pcm[4], pcm[5]]);
+                        let s3 = i16::from_le_bytes([pcm[6], pcm[7]]);
+                        println!(
+                            "hoki-slim: BT MIC frame#{} rms={} peak={} -{}dBFS voice={} samples=[{},{},{},{}]",
+                            self.bt_read_seq, metrics.rms_level, metrics.peak_level, metrics.dbfs_neg,
+                            metrics.voice_active, s0, s1, s2, s3
+                        );
+                    }
+                    got_bt = Some(metrics);
+                } else {
+                    self.read_in_flight = false;
+                    if self.read_seq == 1 && pay.len() >= 28 {
+                        let st = u32::from_le_bytes(pay[0..4].try_into().unwrap());
+                        let addr = u32::from_le_bytes(pay[4..8].try_into().unwrap());
+                        let size = u32::from_le_bytes(pay[16..20].try_into().unwrap());
+                        let offset = u32::from_le_bytes(pay[20..24].try_into().unwrap());
+                        let flags = u32::from_le_bytes(pay[24..28].try_into().unwrap());
+                        println!(
+                            "hoki-audiod: READ_DONE_V2 st={st:#x} addr={addr:#x} size={size} off={offset} flags={flags:#x}"
+                        );
+                    }
+                    let mut pcm = [0u8; PERIOD_BYTES];
+                    nc_read_bytes(self.dma_va, DMA_PCM_OFF, &mut pcm);
+                    if let Some(dst) = watch_slot.as_deref_mut() {
+                        dst.copy_from_slice(&pcm);
+                    }
+                    let metrics = adsp_audio::analyze_pcm_le16(&pcm);
+                    if matches!(self.read_seq, 1 | 2 | 25 | 50 | 100) {
+                        let s0 = i16::from_le_bytes([pcm[0], pcm[1]]);
+                        let s1 = i16::from_le_bytes([pcm[2], pcm[3]]);
+                        let s2 = i16::from_le_bytes([pcm[4], pcm[5]]);
+                        let s3 = i16::from_le_bytes([pcm[6], pcm[7]]);
+                        println!(
+                            "hoki-audiod: PCM frame#{} rms={} peak={} -{}dBFS voice={} samples=[{},{},{},{}]",
+                            self.read_seq, metrics.rms_level, metrics.peak_level, metrics.dbfs_neg,
+                            metrics.voice_active, s0, s1, s2, s3
+                        );
+                    }
+                    got_watch = Some(metrics);
                 }
-                let mut pcm = [0u8; PERIOD_BYTES];
-                nc_read_bytes(self.dma_va, DMA_PCM_OFF, &mut pcm);
-                if let Some(dst) = pcm_slot.as_deref_mut() {
-                    dst.copy_from_slice(&pcm);
-                }
-                let metrics = adsp_audio::analyze_pcm_le16(&pcm);
-                if matches!(self.read_seq, 1 | 2 | 25 | 50 | 100) {
-                    let s0 = i16::from_le_bytes([pcm[0], pcm[1]]);
-                    let s1 = i16::from_le_bytes([pcm[2], pcm[3]]);
-                    let s2 = i16::from_le_bytes([pcm[4], pcm[5]]);
-                    let s3 = i16::from_le_bytes([pcm[6], pcm[7]]);
-                    println!(
-                        "hoki-audiod: PCM frame#{} rms={} peak={} -{}dBFS voice={} samples=[{},{},{},{}]",
-                        self.read_seq, metrics.rms_level, metrics.peak_level, metrics.dbfs_neg,
-                        metrics.voice_active, s0, s1, s2, s3
-                    );
-                }
-                got = Some(metrics);
             }
         }
-        got
+        (got_watch, got_bt)
     }
 }
 
@@ -1723,6 +2243,7 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
     let rpm_msg_va = map_physical(boot, "hoki-rpm-msg").unwrap_or(0);
     let lpass_mux_va = map_physical(boot, "hoki-lpass-mux");
     let dig_codec_va = map_physical(boot, "hoki-dig-codec");
+    let slimbus_va = map_physical(boot, "hoki-slimbus");
     let (smem_va, _smem_phys, _smem_sz) = map_memory(boot, "hoki-smem")?;
     let (adsp_va, _adsp_phys, adsp_sz) = map_memory(boot, "hoki-adsp-fw")?;
     let (dma_va, dma_phys, _dma_sz) = map_memory(boot, "hoki-audio-dma")?;
@@ -1922,12 +2443,17 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
         smem: MappedSmem { smem_va, rpm_msg_va, ipc_va },
         lpass_mux_va,
         dig_codec_va,
+        slimbus_va,
         i2c2_va,
         dma_va,
         dma_phys: dma_phys as u32,
         smd_apr: None,
+        smd_adsp_ipcrtr: None,
         smd_wcnss: None,
         smd_bt: None,
+        slim_qmi: None,
+        slim_ngd: None,
+        wcn_slim: None,
         token: 1,
         asm_map_handle: 0,
         adm_copp_id: 0,
@@ -1937,6 +2463,18 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
         asm_open: false,
         asm_rx_open: false,
         lsm_open: false,
+        bt_slim_dev_id: AFE_SLIMBUS_DEVICE_1,
+        bt_afe_tx_started: false,
+        bt_afe_rx_started: false,
+        bt_adm_tx_copp_id: 0,
+        bt_adm_rx_copp_id: 0,
+        bt_asm_tx_open: false,
+        bt_asm_rx_open: false,
+        bt_sco_tx_open: false,
+        bt_sco_rx_open: false,
+        bt_read_seq: 0,
+        bt_write_seq: 0,
+        bt_read_in_flight: false,
         tfa_present,
         wcnss_booted: false,
         read_seq: 0,
@@ -2014,7 +2552,7 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
         }
     }
 
-    // 7. Bring up DMIC0 capture stream + TFA9897 speaker playback stream!
+    // 7. Bring up DMIC0 capture stream + TFA9897 speaker playback stream + ADSP SLIMbus NGD!
     if hw.start_mic_pipeline(boot) {
         tel.mic_live = true;
         tel.stage = 5;
@@ -2024,6 +2562,7 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
         }
         hw.issue_next_read();
     }
+    hw.init_slimbus_controller();
 
     // 8. Boot Pronto WCNSS Wi-Fi (`WCNSS.MDT`, pas_id=6) over TZ PAS + SMD!
     boot_wcnss_pronto(boot, &mut emmc, &fat, img_dir.cluster, &mut hw, tel);
@@ -2434,9 +2973,24 @@ fn spawn_bt_worker<R: SdhciRegs>(
                     }
                     BtWatchEvent::HeadsetAudioUp { codec, rate } => {
                         println!("hoki-bt: headset SCO audio UP ({codec:?} @ {rate} Hz)");
+                        if let Some(sch) = bt_sco_peer {
+                            let mut ctl = [0u8; PCM_HEADER_BYTES];
+                            ctl[0..4].copy_from_slice(&PCM_MAGIC.to_le_bytes());
+                            ctl[4] = PCM_OP_SCO_STATE;
+                            ctl[5] = 1;
+                            ctl[6..8].copy_from_slice(&(rate as u16).to_le_bytes());
+                            let _ = sys::channel_write(sch, &ctl, &[]);
+                        }
                     }
                     BtWatchEvent::HeadsetAudioDown => {
                         println!("hoki-bt: headset SCO audio DOWN");
+                        if let Some(sch) = bt_sco_peer {
+                            let mut ctl = [0u8; PCM_HEADER_BYTES];
+                            ctl[0..4].copy_from_slice(&PCM_MAGIC.to_le_bytes());
+                            ctl[4] = PCM_OP_SCO_STATE;
+                            ctl[5] = 0;
+                            let _ = sys::channel_write(sch, &ctl, &[]);
+                        }
                     }
                     BtWatchEvent::HeadsetMicPcm16k(pcm) => {
                         if let Some(sch) = bt_sco_peer {
@@ -2457,6 +3011,13 @@ fn spawn_bt_worker<R: SdhciRegs>(
                             bt.headset_stage(),
                             bt.last_headset_failure()
                         );
+                        if let Some(sch) = bt_sco_peer {
+                            let mut ctl = [0u8; PCM_HEADER_BYTES];
+                            ctl[0..4].copy_from_slice(&PCM_MAGIC.to_le_bytes());
+                            ctl[4] = PCM_OP_SCO_STATE;
+                            ctl[5] = 0;
+                            let _ = sys::channel_write(sch, &ctl, &[]);
+                        }
                         if bt_peer_opt.is_some() {
                             next_auto_retry_ms = now_ms.saturating_add(5_000);
                         }
@@ -3177,6 +3738,8 @@ fn main(handle: Handle) -> i32 {
     let mut pcm_streaming = false;
     let mut audio_route: u8 = 0; // 0 = Watch DMIC0 + TFA9897, 1 = BT Headset SCO
     let mut pcm_buf = [0u8; PERIOD_BYTES];
+    let mut bt_pcm_buf = [0u8; PERIOD_BYTES];
+    let mut bt_audio_live = false;
     let (bt_sco_local, bt_sco_peer) = match sys::channel_create() {
         Ok((a, b)) => (Some(a), Some(b)),
         Err(_) => (None, None),
@@ -3236,7 +3799,11 @@ fn main(handle: Handle) -> i32 {
                         AudioRequest::ResetWakeCount => tel.wake_count = 0,
                         AudioRequest::PlayChime => {
                             if let Some(h) = hw.as_mut() {
-                                h.play_chime(&mut tel);
+                                if audio_route == 1 && bt_audio_live {
+                                    h.play_bt_chime();
+                                } else {
+                                    h.play_chime(&mut tel);
+                                }
                             }
                         }
                     }
@@ -3277,7 +3844,11 @@ fn main(handle: Handle) -> i32 {
                         }
                         PCM_OP_SPK_FRAME if n > PCM_HEADER_BYTES => {
                             if audio_route == 1 {
-                                if let Some(bch) = bt_sco_local {
+                                if let Some(h) = hw.as_mut()
+                                    && bt_audio_live
+                                {
+                                    let _ = h.play_bt_pcm_16k(&pbuf[PCM_HEADER_BYTES..n]);
+                                } else if let Some(bch) = bt_sco_local {
                                     let _ = sys::channel_write(bch, &pbuf[..n], &[]);
                                 }
                             } else if let Some(h) = hw.as_mut() {
@@ -3290,7 +3861,7 @@ fn main(handle: Handle) -> i32 {
             }
         }
 
-        // Forward incoming Bluetooth headset 16 kHz mic PCM to `hoki-chatd` when route == BT Headset.
+        // Handle BT eSCO link state transitions + legacy HCI SCO mic frames from `bt_thread`.
         if let Some(bch) = bt_sco_local {
             let mut bbuf = [0u8; 2048];
             let mut hs = [Handle(0); 2];
@@ -3298,18 +3869,45 @@ fn main(handle: Handle) -> i32 {
                 for h in &hs[..nh] {
                     let _ = sys::close(*h);
                 }
-                if pcm_streaming && audio_route == 1
-                    && let Some(pch) = pcm_client
+                if n >= PCM_HEADER_BYTES
+                    && u32::from_le_bytes(bbuf[0..4].try_into().unwrap()) == PCM_MAGIC
                 {
-                    let _ = sys::channel_write(pch, &bbuf[..n], &[]);
+                    match bbuf[4] {
+                        PCM_OP_SCO_STATE => {
+                            let up = bbuf[5] != 0;
+                            let rate = u32::from(u16::from_le_bytes([bbuf[6], bbuf[7]]));
+                            if let Some(h) = hw.as_mut() {
+                                if up {
+                                    bt_audio_live = h.start_bt_audio_pipeline(rate);
+                                    println!("hoki-slim: BT headset audio pipeline live={bt_audio_live} (@ {rate} Hz)");
+                                } else {
+                                    h.stop_bt_audio_pipeline();
+                                    bt_audio_live = false;
+                                    println!("hoki-slim: BT headset audio pipeline stopped");
+                                }
+                            }
+                        }
+                        PCM_OP_MIC_FRAME if pcm_streaming && audio_route == 1 && !bt_audio_live => {
+                            if let Some(pch) = pcm_client {
+                                let _ = sys::channel_write(pch, &bbuf[..n], &[]);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
 
-        // Poll real PCM frames from ADSP Q6ASM (or gently simulate in QEMU mode).
+        // Poll real PCM frames from ADSP Q6ASM (watch DMIC0 + BT headset SLIMBUS_7_TX).
         if let Some(h) = hw.as_mut() {
-            if tel.mic_live && (tel.capture_on || tel.listen_armed || pcm_streaming) {
-                if let Some(m) = h.poll_pcm(if pcm_streaming && audio_route == 0 { Some(&mut pcm_buf) } else { None }) {
+            let want_watch = tel.mic_live && (tel.capture_on || tel.listen_armed || pcm_streaming);
+            let want_bt = bt_audio_live;
+            if want_watch || want_bt {
+                let (watch_m, bt_m) = h.poll_pcm(
+                    if pcm_streaming && audio_route == 0 { Some(&mut pcm_buf) } else { None },
+                    if want_bt { Some(&mut bt_pcm_buf) } else { None },
+                );
+                if let Some(m) = watch_m {
                     if pcm_streaming && audio_route == 0
                         && let Some(pch) = pcm_client
                     {
@@ -3321,19 +3919,45 @@ fn main(handle: Handle) -> i32 {
                         pkt.extend_from_slice(&pcm_buf);
                         let _ = sys::channel_write(pch, &pkt, &[]);
                     }
-                    tel.rms_level = m.rms_level;
-                    tel.peak_level = m.peak_level;
-                    tel.dbfs_neg = m.dbfs_neg;
-                    tel.voice_active = m.voice_active;
-                    tel.frame_count = tel.frame_count.wrapping_add(1);
-                    if tel.listen_armed && m.voice_active && !prev_voice {
-                        tel.wake_count = tel.wake_count.wrapping_add(1);
+                    if audio_route == 0 || !bt_audio_live {
+                        tel.rms_level = m.rms_level;
+                        tel.peak_level = m.peak_level;
+                        tel.dbfs_neg = m.dbfs_neg;
+                        tel.voice_active = m.voice_active;
+                        tel.frame_count = tel.frame_count.wrapping_add(1);
+                        if tel.listen_armed && m.voice_active && !prev_voice {
+                            tel.wake_count = tel.wake_count.wrapping_add(1);
+                        }
+                        prev_voice = m.voice_active;
+                        push_bar(&mut tel, m.dbfs_neg);
                     }
-                    prev_voice = m.voice_active;
-                    push_bar(&mut tel, m.dbfs_neg);
                     h.issue_next_read();
-                } else if !h.read_in_flight {
+                } else if want_watch && !h.read_in_flight {
                     h.issue_next_read();
+                }
+                if let Some(m) = bt_m {
+                    if pcm_streaming && audio_route == 1
+                        && let Some(pch) = pcm_client
+                    {
+                        let mut pkt = Vec::with_capacity(PCM_HEADER_BYTES + PERIOD_BYTES);
+                        pkt.extend_from_slice(&PCM_MAGIC.to_le_bytes());
+                        pkt.push(PCM_OP_MIC_FRAME);
+                        pkt.push(1);
+                        pkt.extend_from_slice(&((PERIOD_BYTES / 2) as u16).to_le_bytes());
+                        pkt.extend_from_slice(&bt_pcm_buf);
+                        let _ = sys::channel_write(pch, &pkt, &[]);
+                    }
+                    if audio_route == 1 {
+                        tel.rms_level = m.rms_level;
+                        tel.peak_level = m.peak_level;
+                        tel.dbfs_neg = m.dbfs_neg;
+                        tel.voice_active = m.voice_active;
+                        tel.frame_count = tel.frame_count.wrapping_add(1);
+                        push_bar(&mut tel, m.dbfs_neg);
+                    }
+                    h.issue_next_bt_read();
+                } else if want_bt && !h.bt_read_in_flight {
+                    h.issue_next_bt_read();
                 }
             }
         } else if tel.capture_on || tel.listen_armed {

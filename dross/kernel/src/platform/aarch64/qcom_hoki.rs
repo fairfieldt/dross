@@ -151,6 +151,8 @@ const SDCC1_CLK_BASE: u64 = 0x0184_2000;
 const APCS_IPC_PAGE: u64 = 0x0b01_1000;
 const LPASS_MUX_BASE: u64 = 0x0c05_1000;
 const DIG_CODEC_BASE: u64 = 0x0c0f_0000;
+const SLIMBUS_BASE: u64 = 0x0c14_0000;
+const SLIMBUS_SIZE: u64 = 0x0002_c000;
 const PRONTO_PMU_BASE: u64 = 0x0a21_b000;
 const PRONTO_PMU_SIZE: u64 = 0x3000;
 const WCNSS_MMIO_BASE: u64 = 0x0a00_0000;
@@ -736,6 +738,7 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     physical(&mut description, &mut grants, "hoki-rpm-msg", RPM_MSG_BASE, RPM_MSG_SIZE);
     physical(&mut description, &mut grants, "hoki-lpass-mux", LPASS_MUX_BASE, 4096);
     physical(&mut description, &mut grants, "hoki-dig-codec", DIG_CODEC_BASE, 4096);
+    physical(&mut description, &mut grants, "hoki-slimbus", SLIMBUS_BASE, SLIMBUS_SIZE);
     physical(&mut description, &mut grants, "hoki-pronto-pmu", PRONTO_PMU_BASE, PRONTO_PMU_SIZE);
     physical(&mut description, &mut grants, "hoki-wcnss-mmio", WCNSS_MMIO_BASE, WCNSS_MMIO_SIZE);
     irq_grant(&mut description, &mut grants, "hoki-wlan-tx-irq", WLAN_TX_SPI);

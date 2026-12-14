@@ -26,6 +26,7 @@ pub mod qup_i2c;
 pub mod qup_spi;
 pub mod raydium;
 pub mod sdhci_emmc;
+pub mod slimbus_bt;
 pub mod smd;
 pub mod spmi_v2;
 pub mod tfa9897;

@@ -677,6 +677,9 @@ pub const PCM_OP_MIC_FRAME: u8 = 1;
 pub const PCM_OP_SPK_FRAME: u8 = 2;
 pub const PCM_OP_SET_ROUTE: u8 = 3;
 pub const PCM_OP_SET_STREAMING: u8 = 4;
+/// Internal `bt_thread` -> `hoki-audiod` main thread notification of BT eSCO audio link state:
+/// payload byte `[5]` = `1` (up) / `0` (down), bytes `[6..8]` = `rate_hz: u16` LE (8000 or 16000).
+pub const PCM_OP_SCO_STATE: u8 = 5;
 
 #[cfg(test)]
 mod tests {

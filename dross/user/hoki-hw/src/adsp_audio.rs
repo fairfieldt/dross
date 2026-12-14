@@ -31,15 +31,21 @@ pub const APR_RSP_ACCEPTED: u32 = 0x0001_00be;
 pub const AVCS_CMD_GET_STATE: u32 = 0x0001_290c;
 pub const AVCS_CMDRSP_GET_STATE: u32 = 0x0001_290d;
 
-// Q6AFE (Tertiary MI2S TX = internal msm_dig_codec DMIC0; Quaternary MI2S RX = NXP TFA9897 speaker)
+// Q6AFE (Tertiary MI2S TX = internal msm_dig_codec DMIC0; Quaternary MI2S RX = NXP TFA9897 speaker;
+// SLIMBUS_7_RX/TX = WCN3990 Bluetooth eSCO audio)
 pub const AFE_PORT_TERTIARY_MI2S_TX: u16 = 0x1005;
 pub const AFE_PORT_QUATERNARY_MI2S_RX: u16 = 0x1006;
+pub const AFE_PORT_SLIMBUS_7_RX: u16 = 0x400e;
+pub const AFE_PORT_SLIMBUS_7_TX: u16 = 0x400f;
 pub const AFE_PORT_CMD_DEVICE_START: u32 = 0x0001_00e5;
 pub const AFE_PORT_CMD_DEVICE_STOP: u32 = 0x0001_00e6;
 pub const AFE_PORT_CMD_SET_PARAM_V2: u32 = 0x0001_00ef;
 pub const AFE_SVC_CMD_SET_PARAM: u32 = 0x0001_00f3;
 pub const AFE_MODULE_AUDIO_DEV_INTERFACE: u32 = 0x0001_020c;
 pub const AFE_PARAM_ID_I2S_CONFIG: u32 = 0x0001_020d;
+pub const AFE_PARAM_ID_SLIMBUS_CONFIG: u32 = 0x0001_0212;
+pub const AFE_SLIMBUS_DEVICE_1: u16 = 0;
+pub const AFE_SLIMBUS_DEVICE_2: u16 = 1;
 pub const AFE_PARAM_ID_LPAIF_CLK_CONFIG: u32 = 0x0001_0238;
 pub const AFE_PARAM_ID_INT_DIGITAL_CDC_CLK_CONFIG: u32 = 0x0001_0239;
 pub const AFE_MODULE_CLOCK_SET: u32 = 0x0001_028f;
@@ -50,8 +56,10 @@ pub const LPASS_CLK_ID_QUAD_MI2S_IBIT: u32 = 0x0106;
 pub const LPASS_CLK_ATTRIBUTE_COUPLE_NO: u16 = 0x0001;
 
 // Q6ASM / Q6ADM
-pub const ASM_PORT: u16 = 0x0101;    // session 1, stream 1 (DMIC0 capture)
-pub const ASM_RX_PORT: u16 = 0x0201; // session 2, stream 1 (TFA9897 speaker playback)
+pub const ASM_PORT: u16 = 0x0101;       // session 1, stream 1 (DMIC0 capture)
+pub const ASM_RX_PORT: u16 = 0x0201;    // session 2, stream 1 (TFA9897 speaker playback)
+pub const ASM_BT_TX_PORT: u16 = 0x0301; // session 3, stream 1 (BT headset SLIMBUS_7_TX capture)
+pub const ASM_BT_RX_PORT: u16 = 0x0401; // session 4, stream 1 (BT headset SLIMBUS_7_RX playback)
 pub const ASM_CMD_SHARED_MEM_MAP_REGIONS: u32 = 0x0001_0d92;
 pub const ASM_CMDRSP_SHARED_MEM_MAP_REGIONS: u32 = 0x0001_0d93;
 pub const ASM_CMD_SHARED_MEM_UNMAP_REGIONS: u32 = 0x0001_0d94;
@@ -219,6 +227,32 @@ pub fn cmd_afe_i2s_config(token: u32, port: u16, rate: u32) -> Vec<u8> {
     build_apr_cmd(APR_SVC_AFE, 0, 0, token, AFE_PORT_CMD_SET_PARAM_V2, &b)
 }
 
+/// Configure a Q6AFE SLIMbus port (`SLIMBUS_7_RX` 0x400E or `SLIMBUS_7_TX` 0x400F) for mono 16-bit
+/// PCM on `shared_ch` (157 RX / 161 TX) at `rate` (8000 Hz CVSD or 16000 Hz mSBC).
+pub fn cmd_afe_slimbus_config(
+    token: u32,
+    port: u16,
+    dev_id: u16,
+    shared_ch: u8,
+    rate: u32,
+) -> Vec<u8> {
+    // afe_port_cmd_set_param_v2 (16B) + param_data_v2 (12B) + afe_param_id_slimbus_cfg (24B) = 52B
+    let mut b = [0u8; 52];
+    b[0..2].copy_from_slice(&port.to_le_bytes());
+    b[2..4].copy_from_slice(&36u16.to_le_bytes());
+    b[16..20].copy_from_slice(&AFE_MODULE_AUDIO_DEV_INTERFACE.to_le_bytes());
+    b[20..24].copy_from_slice(&AFE_PARAM_ID_SLIMBUS_CONFIG.to_le_bytes());
+    b[24..26].copy_from_slice(&24u16.to_le_bytes());
+    b[28..32].copy_from_slice(&1u32.to_le_bytes()); // api_version = 1
+    b[32..34].copy_from_slice(&dev_id.to_le_bytes()); // AFE_SLIMBUS_DEVICE_1 (0) or _2 (1)
+    b[34..36].copy_from_slice(&16u16.to_le_bytes()); // bit_width = 16
+    b[36..38].copy_from_slice(&0u16.to_le_bytes()); // data_format = 0 (NOT_INDICATED / linear PCM)
+    b[38..40].copy_from_slice(&1u16.to_le_bytes()); // num_channels = 1
+    b[40] = shared_ch; // shared_ch_mapping[0]
+    b[48..52].copy_from_slice(&rate.to_le_bytes());
+    build_apr_cmd(APR_SVC_AFE, 0, 0, token, AFE_PORT_CMD_SET_PARAM_V2, &b)
+}
+
 pub fn cmd_afe_device_run(token: u32, port: u16, start: bool) -> Vec<u8> {
     let mut b = [0u8; 4];
     b[0..2].copy_from_slice(&port.to_le_bytes());
@@ -247,14 +281,22 @@ pub fn cmd_asm_unmap_region(token: u32, handle: u32) -> Vec<u8> {
 }
 
 pub fn cmd_asm_open_read(token: u32) -> Vec<u8> {
+    cmd_asm_open_read_port(ASM_PORT, token)
+}
+
+pub fn cmd_asm_open_read_port(asm_port: u16, token: u32) -> Vec<u8> {
     let mut b = [0u8; 20];
     b[8..12].copy_from_slice(&0x0001_0c68u32.to_le_bytes()); // ASM_STREAM_POSTPROC_TOPO_ID_NONE (preprocopo_id)
     b[12..16].copy_from_slice(&0x0001_0da5u32.to_le_bytes()); // ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2 (enc_cfg_id)
     b[16..18].copy_from_slice(&16u16.to_le_bytes()); // 16-bit
-    build_apr_cmd(APR_SVC_ASM, ASM_PORT, ASM_PORT, token, ASM_STREAM_CMD_OPEN_READ_V3, &b)
+    build_apr_cmd(APR_SVC_ASM, asm_port, asm_port, token, ASM_STREAM_CMD_OPEN_READ_V3, &b)
 }
 
 pub fn cmd_asm_set_encoder(token: u32, rate: u32) -> Vec<u8> {
+    cmd_asm_set_encoder_port(ASM_PORT, token, rate)
+}
+
+pub fn cmd_asm_set_encoder_port(asm_port: u16, token: u32, rate: u32) -> Vec<u8> {
     let mut b = [0u8; 36];
     b[0..4].copy_from_slice(&0x0001_0da3u32.to_le_bytes()); // ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2
     b[4..8].copy_from_slice(&28u32.to_le_bytes());
@@ -264,37 +306,64 @@ pub fn cmd_asm_set_encoder(token: u32, rate: u32) -> Vec<u8> {
     b[20..24].copy_from_slice(&rate.to_le_bytes());
     b[24] = 1; // signed little-endian
     b[28] = 3; // PCM_CHANNEL_FC
-    build_apr_cmd(APR_SVC_ASM, ASM_PORT, ASM_PORT, token, ASM_STREAM_CMD_SET_ENCDEC_PARAM, &b)
+    build_apr_cmd(APR_SVC_ASM, asm_port, asm_port, token, ASM_STREAM_CMD_SET_ENCDEC_PARAM, &b)
 }
 
 pub fn cmd_asm_run(token: u32) -> Vec<u8> {
-    build_apr_cmd(APR_SVC_ASM, ASM_PORT, ASM_PORT, token, ASM_SESSION_CMD_RUN_V2, &[0u8; 12])
+    cmd_asm_run_port(ASM_PORT, token)
+}
+
+pub fn cmd_asm_run_port(asm_port: u16, token: u32) -> Vec<u8> {
+    build_apr_cmd(APR_SVC_ASM, asm_port, asm_port, token, ASM_SESSION_CMD_RUN_V2, &[0u8; 12])
 }
 
 pub fn cmd_asm_read(token: u32, phys_addr: u32, map_handle: u32, len: u32, seq: u32) -> Vec<u8> {
+    cmd_asm_read_port(ASM_PORT, token, phys_addr, map_handle, len, seq)
+}
+
+pub fn cmd_asm_read_port(
+    asm_port: u16,
+    token: u32,
+    phys_addr: u32,
+    map_handle: u32,
+    len: u32,
+    seq: u32,
+) -> Vec<u8> {
     let mut b = [0u8; 20];
     b[0..4].copy_from_slice(&phys_addr.to_le_bytes());
     b[4..8].copy_from_slice(&0u32.to_le_bytes());
     b[8..12].copy_from_slice(&map_handle.to_le_bytes());
     b[12..16].copy_from_slice(&len.to_le_bytes());
     b[16..20].copy_from_slice(&seq.to_le_bytes());
-    build_apr_cmd(APR_SVC_ASM, ASM_PORT, ASM_PORT, token, ASM_DATA_CMD_READ_V2, &b)
+    build_apr_cmd(APR_SVC_ASM, asm_port, asm_port, token, ASM_DATA_CMD_READ_V2, &b)
 }
 
 pub fn cmd_asm_close(token: u32) -> Vec<u8> {
-    build_apr_cmd(APR_SVC_ASM, ASM_PORT, ASM_PORT, token, ASM_STREAM_CMD_CLOSE, &[])
+    cmd_asm_close_port(ASM_PORT, token)
+}
+
+pub fn cmd_asm_close_port(asm_port: u16, token: u32) -> Vec<u8> {
+    build_apr_cmd(APR_SVC_ASM, asm_port, asm_port, token, ASM_STREAM_CMD_CLOSE, &[])
 }
 
 pub fn cmd_asm_open_write(token: u32) -> Vec<u8> {
+    cmd_asm_open_write_port(ASM_RX_PORT, token)
+}
+
+pub fn cmd_asm_open_write_port(asm_port: u16, token: u32) -> Vec<u8> {
     // struct asm_stream_cmd_open_write_v3 { u32 mode_flags; u16 sink_ep; u16 bps; u32 popp_id; u32 dec_fmt_id; }
     let mut b = [0u8; 16];
     b[6..8].copy_from_slice(&16u16.to_le_bytes()); // 16-bit
     b[8..12].copy_from_slice(&0x0001_0c68u32.to_le_bytes()); // ASM_NULL_POPP_TOPOLOGY
     b[12..16].copy_from_slice(&0x0001_0da5u32.to_le_bytes()); // ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2
-    build_apr_cmd(APR_SVC_ASM, ASM_RX_PORT, ASM_RX_PORT, token, ASM_STREAM_CMD_OPEN_WRITE_V3, &b)
+    build_apr_cmd(APR_SVC_ASM, asm_port, asm_port, token, ASM_STREAM_CMD_OPEN_WRITE_V3, &b)
 }
 
 pub fn cmd_asm_media_fmt_pcm(token: u32, rate: u32) -> Vec<u8> {
+    cmd_asm_media_fmt_pcm_port(ASM_RX_PORT, token, rate)
+}
+
+pub fn cmd_asm_media_fmt_pcm_port(asm_port: u16, token: u32, rate: u32) -> Vec<u8> {
     // struct asm_multi_channel_pcm_fmt_blk_v2: 4B fmt_blk_size (20) + 20B pcm_fmt = 24 bytes
     let mut b = [0u8; 24];
     b[0..4].copy_from_slice(&20u32.to_le_bytes());
@@ -303,14 +372,25 @@ pub fn cmd_asm_media_fmt_pcm(token: u32, rate: u32) -> Vec<u8> {
     b[8..12].copy_from_slice(&rate.to_le_bytes());
     b[12..14].copy_from_slice(&1u16.to_le_bytes()); // signed LE
     b[16] = 3; // PCM_CHANNEL_FC
-    build_apr_cmd(APR_SVC_ASM, ASM_RX_PORT, ASM_RX_PORT, token, ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2, &b)
+    build_apr_cmd(APR_SVC_ASM, asm_port, asm_port, token, ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2, &b)
 }
 
 pub fn cmd_asm_run_rx(token: u32) -> Vec<u8> {
-    build_apr_cmd(APR_SVC_ASM, ASM_RX_PORT, ASM_RX_PORT, token, ASM_SESSION_CMD_RUN_V2, &[0u8; 12])
+    cmd_asm_run_port(ASM_RX_PORT, token)
 }
 
 pub fn cmd_asm_write(token: u32, phys_addr: u32, map_handle: u32, len: u32, seq: u32) -> Vec<u8> {
+    cmd_asm_write_port(ASM_RX_PORT, token, phys_addr, map_handle, len, seq)
+}
+
+pub fn cmd_asm_write_port(
+    asm_port: u16,
+    token: u32,
+    phys_addr: u32,
+    map_handle: u32,
+    len: u32,
+    seq: u32,
+) -> Vec<u8> {
     // struct asm_data_cmd_write_v2 (32 bytes): addr_lsw, addr_msw, map_h, len, seq, ts_lsw, ts_msw, flags
     let mut b = [0u8; 32];
     b[0..4].copy_from_slice(&phys_addr.to_le_bytes());
@@ -318,11 +398,11 @@ pub fn cmd_asm_write(token: u32, phys_addr: u32, map_handle: u32, len: u32, seq:
     b[12..16].copy_from_slice(&len.to_le_bytes());
     b[16..20].copy_from_slice(&seq.to_le_bytes());
     b[28..32].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // EOF_FLAG
-    build_apr_cmd(APR_SVC_ASM, ASM_RX_PORT, ASM_RX_PORT, token, ASM_DATA_CMD_WRITE_V2, &b)
+    build_apr_cmd(APR_SVC_ASM, asm_port, asm_port, token, ASM_DATA_CMD_WRITE_V2, &b)
 }
 
 pub fn cmd_asm_close_rx(token: u32) -> Vec<u8> {
-    build_apr_cmd(APR_SVC_ASM, ASM_RX_PORT, ASM_RX_PORT, token, ASM_STREAM_CMD_CLOSE, &[])
+    cmd_asm_close_port(ASM_RX_PORT, token)
 }
 
 pub fn cmd_adm_open_rx(token: u32, port: u16, rate: u32) -> Vec<u8> {
@@ -338,10 +418,14 @@ pub fn cmd_adm_open_rx(token: u32, port: u16, rate: u32) -> Vec<u8> {
 }
 
 pub fn cmd_adm_route_rx(token: u32, copp_id: u16) -> Vec<u8> {
+    cmd_adm_route_session(0, ASM_RX_PORT >> 8, token, copp_id)
+}
+
+pub fn cmd_adm_route_session(matrix_id: u32, session_id: u16, token: u32, copp_id: u16) -> Vec<u8> {
     let mut b = [0u8; 16];
-    b[0..4].copy_from_slice(&0u32.to_le_bytes()); // ADM_MATRIX_ID_AUDIO_RX = 0
+    b[0..4].copy_from_slice(&matrix_id.to_le_bytes()); // 0=AUDIO_RX, 1=AUDIO_TX
     b[4..8].copy_from_slice(&1u32.to_le_bytes()); // num_sessions = 1
-    b[8..10].copy_from_slice(&(ASM_RX_PORT >> 8).to_le_bytes()); // session 2
+    b[8..10].copy_from_slice(&session_id.to_le_bytes());
     b[10..12].copy_from_slice(&1u16.to_le_bytes()); // num_copps = 1
     b[12..14].copy_from_slice(&copp_id.to_le_bytes());
     build_apr_cmd(APR_SVC_ADM, 0, 0, token, ADM_CMD_MATRIX_MAP_ROUTINGS_V5, &b)
@@ -537,6 +621,17 @@ mod tests {
         assert_eq!(lh.dst_svc, APR_SVC_LSM);
         assert_eq!(lh.opcode, LSM_SESSION_CMD_OPEN_TX);
         assert_eq!(lh.payload(&lsm).len(), 8);
+
+        let sb = cmd_afe_slimbus_config(11, AFE_PORT_SLIMBUS_7_TX, AFE_SLIMBUS_DEVICE_1, 161, 8_000);
+        let sh = AprHeader::parse(&sb).unwrap();
+        assert_eq!(sh.dst_svc, APR_SVC_AFE);
+        assert_eq!(sh.opcode, AFE_PORT_CMD_SET_PARAM_V2);
+        let sp = sh.payload(&sb);
+        assert_eq!(sp.len(), 52);
+        assert_eq!(u16::from_le_bytes([sp[0], sp[1]]), AFE_PORT_SLIMBUS_7_TX);
+        assert_eq!(u32::from_le_bytes(sp[20..24].try_into().unwrap()), AFE_PARAM_ID_SLIMBUS_CONFIG);
+        assert_eq!(sp[40], 161);
+        assert_eq!(u32::from_le_bytes(sp[48..52].try_into().unwrap()), 8_000);
     }
 
     #[test]
