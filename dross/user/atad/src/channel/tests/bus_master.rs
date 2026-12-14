@@ -457,3 +457,80 @@ fn a_write_proofs_read_back_that_never_ends_resets_the_channel_and_the_write_goe
     assert_eq!(read, data);
     ended_well(&channel);
 }
+
+#[test]
+fn physical_memory_is_captured_in_chunks_and_the_scratch_sectors_are_restored() {
+    let mut channel = with_engine([Some(disk(mk8026gax())), None], ali(5));
+    let scratch = MK8026GAX_SECTORS - 255;
+    let source = 0x0700_0000;
+    let before = channel.hw.commands.len();
+    let mut output = vec![0u8; 600 * SECTOR];
+    assert_eq!(
+        channel.dump_physical(0, source, scratch, &mut output),
+        Ok(PhysicalDump { bytes: output.len(), chunks: 3 })
+    );
+    assert_eq!(output, (0..output.len()).map(|at| physical_byte(source + at as u64)).collect::<Vec<_>>());
+    for at in 0..255 {
+        assert_eq!(channel.hw.device(0).sector(scratch + at), fill(scratch + at), "scratch sector {at} restored");
+    }
+    let given: Vec<_> = channel.hw.commands[before..].iter().map(|&(_, command, lba, count)| (command, lba, count)).collect();
+    assert_eq!(
+        given,
+        [
+            (READ_MULTIPLE, scratch, 255),
+            (WRITE_DMA, scratch, 255),
+            (READ_MULTIPLE, scratch, 255),
+            (WRITE_DMA, scratch, 255),
+            (READ_MULTIPLE, scratch, 255),
+            (WRITE_DMA, scratch, 255),
+            (READ_MULTIPLE, scratch, 255),
+            (WRITE_DMA, scratch, 90),
+            (READ_MULTIPLE, scratch, 90),
+            (WRITE_MULTIPLE, scratch, 255),
+            (FLUSH_CACHE, 0, 256),
+            (READ_MULTIPLE, scratch, 255),
+        ]
+    );
+    assert_eq!(drive(&channel, 0).udma, None, "the one-shot operation leaves DMA off");
+    assert!(channel.hw.log.last().unwrap().ends_with("the scratch sectors were restored and verified"));
+    ended_well(&channel);
+}
+
+#[test]
+fn a_physical_bus_failure_still_restores_the_scratch_sectors() {
+    let mut channel = with_engine([Some(disk(mk8026gax())), None], ali(5));
+    channel.hw.engine.as_mut().unwrap().fails_physical = 1;
+    let scratch = MK8026GAX_SECTORS - 255;
+    let mut output = vec![0u8; 300 * SECTOR];
+    assert_eq!(channel.dump_physical(0, 0x0700_0000, scratch, &mut output), Err(PhysicalDumpError::Capture(Error::Bus { status: ACTIVE | FAILED })));
+    for at in 0..255 {
+        assert_eq!(channel.hw.device(0).sector(scratch + at), fill(scratch + at));
+    }
+    assert_eq!(drive(&channel, 0).udma, None);
+    ended_well(&channel);
+}
+
+#[test]
+fn a_bad_control_write_never_tries_the_physical_source_and_restores_scratch() {
+    let mut channel = with_engine([Some(disk(mk8026gax())), None], ali(5));
+    channel.hw.engine.as_mut().unwrap().garbles_writes = 1;
+    let scratch = MK8026GAX_SECTORS - 32;
+    let mut output = vec![0u8; 32 * SECTOR];
+    assert_eq!(channel.dump_physical(0, 0x0700_0000, scratch, &mut output), Err(PhysicalDumpError::ControlMismatch));
+    assert!(channel.hw.engine.as_ref().unwrap().physical_source.is_none());
+    for at in 0..32 {
+        assert_eq!(channel.hw.device(0).sector(scratch + at), fill(scratch + at));
+    }
+    ended_well(&channel);
+}
+
+#[test]
+fn a_scratch_restore_that_reads_back_different_is_reported() {
+    let mut channel = with_engine([Some(disk(mk8026gax())), None], ali(5));
+    channel.hw.garbles_pio_writes = 1;
+    let scratch = MK8026GAX_SECTORS - 8;
+    let mut output = vec![0u8; 8 * SECTOR];
+    assert_eq!(channel.dump_physical(0, 0x0700_0000, scratch, &mut output), Err(PhysicalDumpError::RestoreMismatch));
+    assert_ne!(channel.hw.device(0).sector(scratch), fill(scratch));
+    ended_well(&channel);
+}

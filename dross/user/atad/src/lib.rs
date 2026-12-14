@@ -5,7 +5,9 @@
 extern crate alloc;
 pub mod ali;
 pub mod channel;
+pub mod cms;
 pub mod dma;
 pub mod identify;
+pub mod scratch;
 pub mod service;
 pub mod task;

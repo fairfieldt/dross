@@ -53,11 +53,16 @@
 //! - `udma`: reads and writes by DMA after the proof. With `%dma-write-proof=N` each disk's first N sectors written
 //!   by DMA are read back in programmed I/O before each request is answered and must be what was asked; sectors that
 //!   aren't end DMA for the run and are written again in programmed I/O (channel.rs).
+//!
+//! On the C1MSX, `%cms-dump=1 @cms=CHANNEL` makes one guarded capture of the 16 MiB at physical 0x07000000 before
+//! serving. It parses the MBR and extended-partition chain, uses a short range after every partition and a 16-sector
+//! guard as scratch, and hands the captured memory read-only over `cms`. `cms-save` writes it to the data image. The
+//! scratch sectors are saved first and restored and read back in PIO before any capture result is handed over.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
-use atad::ali;
+use atad::{ali, cms, scratch};
 use atad::channel::{BSY, Channel, DRQ, Drive, Hw, NAMES, Position, Reach, Wait};
 use atad::dma::{self, BusMaster, Modes};
 use atad::identify::SECTOR;
@@ -76,6 +81,7 @@ use dross_rt::{
     service::Service,
     sys, thread,
 };
+use filedisk::{Disk as PartitionDisk, Refusal};
 // Its main thread reached at most 3.2 KiB of stack on the VAIO (the memory census, 2026-12-12): 32 KiB on
 // 32-bit, where the 1 MiB every process had adds up (dross_rt::main!).
 dross_rt::main!(main, stack = 32 << 10);
@@ -161,9 +167,15 @@ impl Hw for Pc {
 
 /// The PCI configuration space's command register: bit 0 turns on I/O decoding, bit 2 bus mastering.
 const PCI_COMMAND: u16 = 4;
+const PCI_STATUS: u16 = 6;
 const IO_DECODING: u32 = 1;
 const BUS_MASTER: u32 = 4;
 const PCI_REVISION: u16 = 8;
+const TRANSMETA_VENDOR: u16 = 0x1279;
+const TRANSMETA_HOST: u16 = 0x0395;
+const TRANSMETA_TOP_OF_MEMORY: u16 = 0x4a;
+const TRANSMETA_SM_RAM_CONTROL: u16 = 0x72;
+const TRANSMETA_EXTENDED_SM_RAM_CONTROL: u16 = 0x73;
 /// The latency timer, which Linux's `pci_set_master` raises to 64 when it is below 16 (`pcibios_set_master`).
 const PCI_LATENCY: u16 = 0x0d;
 const LATENCY_LEAST: u8 = 16;
@@ -190,6 +202,9 @@ enum Controller {
 /// One channel's bus-master engine: its ports, the PCI function it is part of, and the memory it moves data through.
 struct Engine {
     function: pci::Device,
+    /// The TM5800 host bridge, when present, kept only to read the CMS boundary and memory-decode state around an
+    /// explicit capture. Ordinary disk I/O does not depend on it.
+    host: Option<pci::Device>,
     /// The function's bus-master ports, both channels'.
     ports: Ports,
     /// 0 for the primary channel, 1 for the secondary.
@@ -220,6 +235,10 @@ impl Engine {
             .ok_or("no IDE controller with this channel in compatibility mode")?;
         let name = pci::bdf_string(info.bdf);
         let function = pci.open(info.bdf).map_err(|error| format!("opening {name}: {error:?}"))?;
+        let host = functions
+            .iter()
+            .find(|function| (function.vendor, function.device) == (TRANSMETA_VENDOR, TRANSMETA_HOST))
+            .and_then(|function| pci.open(function.bdf).ok());
         let read = |offset: u16, size: u8| function.config_read(offset, size).map_err(|error| format!("{name} register {offset:#x}: {error:?}"));
         let write = |offset: u16, size: u8, value: u32| function.config_write(offset, size, value).map_err(|error| format!("{name} register {offset:#x}: {error:?}"));
         let revision = read(PCI_REVISION, 1)? as u8;
@@ -255,7 +274,7 @@ impl Engine {
         };
         let (mut space, physical) = dma_space(boot, &function)?;
         let memory = space.alloc(TABLE_AT + TABLE_BYTES).map_err(|error| format!("DMA memory: {error:?}"))?;
-        let engine = Engine { function, ports, port, controller, modes, space, physical, memory, bytes: sectors * SECTOR };
+        let engine = Engine { function, host, ports, port, controller, modes, space, physical, memory, bytes: sectors * SECTOR };
         if dma::describe(engine.memory.iova, engine.bytes, &mut [0; TABLE_BYTES]).is_none() || engine.table_address() + TABLE_BYTES as u64 > 1 << 32 {
             let why = format!("DMA memory at {:#x}, which the engine can't reach", engine.memory.iova);
             engine.release();
@@ -308,6 +327,32 @@ impl Engine {
     fn at(&self, offset: u16) -> u16 {
         8 * self.port as u16 + offset
     }
+
+    fn cms_snapshot(&self) -> Option<CmsSnapshot> {
+        let host = self.host.as_ref()?;
+        Some(CmsSnapshot {
+            host_command: host.config_read(PCI_COMMAND, 2).ok()? as u16,
+            host_status: host.config_read(PCI_STATUS, 2).ok()? as u16,
+            top_of_memory: host.config_read(TRANSMETA_TOP_OF_MEMORY, 2).ok()? as u16,
+            host_revision: host.config_read(PCI_REVISION, 1).ok()? as u8,
+            sm_ram_control: host.config_read(TRANSMETA_SM_RAM_CONTROL, 1).ok()? as u8,
+            extended_sm_ram_control: host.config_read(TRANSMETA_EXTENDED_SM_RAM_CONTROL, 1).ok()? as u8,
+            ide_status: self.function.config_read(PCI_STATUS, 2).ok()? as u16,
+            bus_master_status: self.ports.read8(self.at(ENGINE_STATUS)),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CmsSnapshot {
+    host_command: u16,
+    host_status: u16,
+    top_of_memory: u16,
+    host_revision: u8,
+    sm_ram_control: u8,
+    extended_sm_ram_control: u8,
+    ide_status: u16,
+    bus_master_status: u8,
 }
 
 /// `registers` with their `values`, for the log.
@@ -341,6 +386,15 @@ impl BusMaster for Engine {
         dma::describe(self.memory.iova, bytes, table).expect("the whole buffer was described when it was allocated");
         fence(Ordering::SeqCst);
         self.ports.write32(self.at(ENGINE_TABLE), self.table_address() as u32);
+    }
+    fn describe_physical_source(&mut self, address: u64, bytes: usize) -> bool {
+        let table = &mut self.memory.slice()[TABLE_AT..TABLE_AT + TABLE_BYTES];
+        if dma::describe(address, bytes, table).is_none() {
+            return false;
+        }
+        fence(Ordering::SeqCst);
+        self.ports.write32(self.at(ENGINE_TABLE), self.table_address() as u32);
+        true
     }
     fn modes(&self) -> Modes {
         self.modes
@@ -631,6 +685,149 @@ fn serve(channel: &mut Channel<Pc>, clients: &mut [Client], run: &Service, wake:
     }
 }
 
+/// The whole master disk as filedisk's checked MBR/EBR parser reads it.
+struct WholeDisk<'a> {
+    channel: &'a mut Channel<Pc>,
+    sectors: u64,
+}
+
+impl PartitionDisk for WholeDisk<'_> {
+    fn sectors(&self) -> u64 {
+        self.sectors
+    }
+
+    fn read(&mut self, sector: u64, data: &mut [u8]) -> Result<(), Refusal> {
+        self.channel.read(0, sector, data).map_err(|_| Refusal::Read { sector, status: -5 })
+    }
+}
+
+/// If asked, captures the C1MSX CMS range and transfers a read-only memory handle to `cms-save`.
+fn capture_cms(boot: &Bootstrap, channel: &mut Channel<Pc>) -> Result<(), String> {
+    let asked = boot.value("cms-dump");
+    if asked.is_none() && boot.handle("cms").is_none() {
+        return Ok(());
+    }
+    if asked != Some("1") {
+        return Err(String::from("%cms-dump must be 1, with @cms, or both must be absent"));
+    }
+    let out = boot.handle("cms").ok_or("%cms-dump=1 needs a `cms` channel")?;
+    if boot.value("writable") != Some("1") {
+        return Err(String::from("%cms-dump=1 needs %writable=1"));
+    }
+    let engine = channel.hw.engine.as_ref().ok_or("%cms-dump=1 needs a working %dma=udma engine")?;
+    if !engine.physical {
+        return Err(String::from("%cms-dump=1 needs the physical-DMA grant"));
+    }
+    let Position::Disk(Drive { identity, udma: Some(_), .. }) = channel.position(0) else {
+        return Err(String::from("%cms-dump=1 needs a qualified master disk"));
+    };
+    let disk_sectors = identity.sectors;
+    let scratch_sectors = (engine.bytes / SECTOR).min(cms::BYTES / SECTOR) as u64;
+    let partitions = {
+        let mut disk = WholeDisk { channel, sectors: disk_sectors };
+        filedisk::mbr::partitions(&mut disk).map_err(|refusal| format!("CMS dump refused: {}", refusal.reason()))?
+    };
+    let scratch_lba = scratch::tail(&partitions, disk_sectors, scratch_sectors).map_err(|why| format!("CMS dump refused: {why}"))?;
+    let used_end = partitions.iter().map(|partition| partition.first + partition.sectors).max().unwrap_or(0);
+    println!(
+        "CMS dump: disk has {disk_sectors} sectors; every partition ends by {used_end:#x}; using {scratch_sectors} sectors at {scratch_lba:#x} after a {}-sector guard",
+        scratch::GUARD_SECTORS
+    );
+
+    use dross_rt::abi::{rights, vm};
+    let bytes = cms::BYTES as u64;
+    let memory = sys::mem_create(bytes, 0).map_err(|error| format!("CMS dump memory: {error:?}"))?;
+    let mapped = match sys::vm_map(memory, 0, bytes, 0, vm::READ | vm::WRITE) {
+        Ok(mapped) => mapped,
+        Err(error) => {
+            let _ = sys::close(memory);
+            return Err(format!("mapping CMS dump memory: {error:?}"));
+        }
+    };
+    // SAFETY: this run's new read/write mapping covers exactly `bytes` and stays mapped through the capture.
+    let output = unsafe { core::slice::from_raw_parts_mut(mapped as *mut u8, cms::BYTES) };
+    let before = channel.hw.engine.as_ref().and_then(Engine::cms_snapshot);
+    let captured = channel.dump_physical(0, cms::SOURCE, scratch_lba, output);
+    let after = channel.hw.engine.as_ref().and_then(Engine::cms_snapshot);
+    let (zero, ff, checksum) = output.iter().fold((0usize, 0usize, 0x811c_9dc5u32), |(zero, ff, hash), byte| {
+        (zero + usize::from(*byte == 0), ff + usize::from(*byte == 0xff), (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193))
+    });
+    let _ = sys::vm_unmap(mapped, bytes);
+
+    let evidence = match (before, after) {
+        (Some(before), Some(after)) => cms::Evidence {
+            valid: true,
+            host_command: after.host_command,
+            host_status: after.host_status,
+            top_of_memory: after.top_of_memory,
+            ide_status_before: before.ide_status,
+            ide_status_after: after.ide_status,
+            host_revision: after.host_revision,
+            sm_ram_control: after.sm_ram_control,
+            extended_sm_ram_control: after.extended_sm_ram_control,
+            bus_master_before: before.bus_master_status,
+            bus_master_after: after.bus_master_status,
+        },
+        _ => cms::Evidence::default(),
+    };
+    let message = cms::Message {
+        status: i32::from(captured.is_err()) * -5,
+        bytes: captured.map_or(0, |_| cms::BYTES as u32),
+        source: cms::SOURCE,
+        scratch_lba,
+        zero: zero as u32,
+        ff: ff as u32,
+        fnv1a: checksum,
+        chunks: captured.map_or(0, |stats| stats.chunks as u32),
+        evidence,
+    };
+    let shared = if captured.is_ok() {
+        match sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER) {
+            Ok(shared) => Some(shared),
+            Err(error) => {
+                let _ = sys::close(memory);
+                return Err(format!("restricting CMS dump memory: {error:?}"));
+            }
+        }
+    } else {
+        None
+    };
+    let _ = sys::close(memory);
+    if let Err(error) = sys::channel_write(out, &message.encode(), shared.as_slice()) {
+        if let Some(shared) = shared {
+            let _ = sys::close(shared);
+        }
+        return Err(format!("handing over CMS dump: {error:?}"));
+    }
+    match captured {
+        Ok(stats) => {
+            if evidence.valid {
+                println!(
+                    "CMS PCI: host rev {:#04x} command {:#06x} status {:#06x} TOM {:#06x} SMRAM {:#04x}/{:#04x}; IDE status {:#06x}->{:#06x}, bus master {:#04x}->{:#04x}",
+                    evidence.host_revision,
+                    evidence.host_command,
+                    evidence.host_status,
+                    evidence.top_of_memory,
+                    evidence.sm_ram_control,
+                    evidence.extended_sm_ram_control,
+                    evidence.ide_status_before,
+                    evidence.ide_status_after,
+                    evidence.bus_master_before,
+                    evidence.bus_master_after
+                );
+            } else {
+                println!("CMS PCI: host-bridge evidence unavailable");
+            }
+            println!(
+                "CMS dump: captured {} bytes in {} chunks; zero={zero} ff={ff} fnv1a={checksum:08x}; scratch restored",
+                stats.bytes, stats.chunks
+            );
+            Ok(())
+        }
+        Err(error) => Err(format!("CMS dump: {error}")),
+    }
+}
+
 fn run(boot: &Bootstrap, run: &Service) -> Result<bool, String> {
     let command = ports(boot, "command", 8)?;
     let control = ports(boot, "control", 1)?;
@@ -663,7 +860,7 @@ fn run(boot: &Bootstrap, run: &Service) -> Result<bool, String> {
     if let Some(survey) = &survey {
         survey.disks(&channel);
     }
-    let served = serve(&mut channel, &mut clients, run, wake);
+    let served = capture_cms(boot, &mut channel).and_then(|()| serve(&mut channel, &mut clients, run, wake));
     let flush = [0, 1].map(|device| clients.iter().any(|client| client.view.device == device && client.view.writable));
     let stopped = channel.stop(flush);
     let released = channel.hw.engine.take().map(Engine::release);

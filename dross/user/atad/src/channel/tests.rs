@@ -100,6 +100,11 @@ fn expected(lba: u64, sectors: usize) -> Vec<u8> {
     (0..sectors as u64).flat_map(|at| fill(lba + at)).collect()
 }
 
+fn physical_byte(address: u64) -> u8 {
+    let mixed = address ^ address.rotate_right(11) ^ address.rotate_right(23);
+    mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) as u8
+}
+
 fn disk(words: [u16; 256]) -> Device {
     let sectors = Identity::parse(&data(&words)).map_or(0, |identity| identity.sectors);
     Device {
@@ -430,18 +435,35 @@ struct Engine {
     buffer: Vec<u8>,
     /// The bytes the PRD table describes, from the start of `buffer`.
     described: Option<usize>,
+    /// A physical source in place of `buffer` for a write to the device.
+    physical_source: Option<u64>,
     /// Transfers on the bus it fails.
     fails: u32,
     /// Reads whose byte 7 it moves wrong.
     garbles: u32,
     /// Writes whose byte 7 it moves wrong.
     garbles_writes: u32,
+    /// Transfers from a physical source that fail on the bus.
+    fails_physical: u32,
     /// The controller's timing as the driver set it, each time.
     timings: Vec<(usize, Option<u8>)>,
 }
 
 fn engine(modes: Modes, ext: bool, sectors: usize) -> Engine {
-    Engine { modes, ext, command: 0, status: 0, buffer: vec![0; sectors * SECTOR], described: None, fails: 0, garbles: 0, garbles_writes: 0, timings: Vec::new() }
+    Engine {
+        modes,
+        ext,
+        command: 0,
+        status: 0,
+        buffer: vec![0; sectors * SECTOR],
+        described: None,
+        physical_source: None,
+        fails: 0,
+        garbles: 0,
+        garbles_writes: 0,
+        fails_physical: 0,
+        timings: Vec::new(),
+    }
 }
 
 struct Fake {
@@ -463,6 +485,8 @@ struct Fake {
     commands: Vec<(usize, u8, u64, usize)>,
     controls: Vec<u8>,
     broken: Vec<String>,
+    /// Programmed-I/O write blocks whose byte 7 is changed.
+    garbles_pio_writes: u32,
 }
 
 fn fake(devices: [Option<Device>; 2]) -> Fake {
@@ -480,6 +504,7 @@ fn fake(devices: [Option<Device>; 2]) -> Fake {
         commands: Vec::new(),
         controls: Vec::new(),
         broken: Vec::new(),
+        garbles_pio_writes: 0,
     }
 }
 
@@ -598,6 +623,12 @@ impl Hw for Fake {
 
     fn write_data(&mut self, data: &[u8]) {
         match self.devices[self.selected].as_mut() {
+            Some(device) if self.garbles_pio_writes != 0 => {
+                self.garbles_pio_writes -= 1;
+                let mut changed = data.to_vec();
+                changed[7] ^= 0x10;
+                device.data_written(&changed, &mut self.broken);
+            }
             Some(device) => device.data_written(data, &mut self.broken),
             None => self.broken.push(String::from("data written to no device")),
         }
@@ -671,6 +702,11 @@ impl BusMaster for Fake {
             engine.status |= FAILED;
             return;
         }
+        if engine.physical_source.is_some() && engine.fails_physical != 0 {
+            engine.fails_physical -= 1;
+            engine.status |= FAILED;
+            return;
+        }
         let bad = device.bad_in(lba, count);
         let good = bad.map_or(count, |(bad, _)| (bad - lba) as usize).min(described / SECTOR);
         let garble = write && good != 0 && engine.garbles_writes != 0;
@@ -678,9 +714,13 @@ impl BusMaster for Fake {
             engine.garbles_writes -= 1;
         }
         for at in 0..good {
+            let physical_source = engine.physical_source;
             let sector = &mut engine.buffer[at * SECTOR..(at + 1) * SECTOR];
             if write {
-                let mut sector: [u8; SECTOR] = sector.try_into().unwrap();
+                let mut sector: [u8; SECTOR] = match physical_source {
+                    Some(address) => core::array::from_fn(|byte| physical_byte(address + (at * SECTOR + byte) as u64)),
+                    None => sector.try_into().unwrap(),
+                };
                 if garble && at == 0 {
                     sector[7] ^= 0x10;
                 }
@@ -718,6 +758,20 @@ impl BusMaster for Fake {
             self.broken.push(format!("a table of {bytes} bytes written while the engine runs or past its buffer"));
         }
         engine.described = Some(bytes);
+        engine.physical_source = None;
+    }
+    fn describe_physical_source(&mut self, address: u64, bytes: usize) -> bool {
+        let engine = self.engine.as_mut().unwrap();
+        if engine.command & START != 0 || bytes > engine.buffer.len() {
+            self.broken.push(format!("a physical table of {bytes} bytes written while the engine runs or past its limit"));
+            return false;
+        }
+        if !address.is_multiple_of(2) || !bytes.is_multiple_of(2) || bytes == 0 || address.checked_add(bytes as u64).is_none_or(|end| end > 1 << 32) {
+            return false;
+        }
+        engine.described = Some(bytes);
+        engine.physical_source = Some(address);
+        true
     }
     fn modes(&self) -> Modes {
         self.engine.as_ref().unwrap().modes

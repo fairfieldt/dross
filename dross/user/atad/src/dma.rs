@@ -52,6 +52,10 @@ pub trait BusMaster {
     /// Describes the first `bytes` of `buffer` in the PRD table (`describe`) and gives the engine the table's
     /// address.
     fn describe(&mut self, bytes: usize);
+    /// Describes `bytes` at a physical bus address instead of `buffer`, and gives the engine the table's address.
+    /// This is kept separate from ordinary block I/O: only the explicit physical-memory capture path uses it.
+    /// False if the address range cannot be represented by this engine's table.
+    fn describe_physical_source(&mut self, address: u64, bytes: usize) -> bool;
     fn modes(&self) -> Modes;
     /// Whether the data of EXT commands may go by DMA.
     fn ext(&self) -> bool;

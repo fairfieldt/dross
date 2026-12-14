@@ -7,6 +7,7 @@ description = "The disks of a parallel ATA (IDE) channel, on the block protocol 
 
 [dependencies]
 dross-rt = { path = "../rt", default-features = false }
+filedisk = { path = "../filedisk" }
 
 # The programs' entry point, heap and panic handler. The library's tests run on the build machine, which has its own.
 [target.'cfg(target_os = "none")'.dependencies]
@@ -21,5 +22,17 @@ bench = false
 [[bin]]
 name = "ata-check"
 path = "src/bin/ata-check.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "cms-save"
+path = "src/bin/cms-save.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "cms-check"
+path = "src/bin/cms-check.rs"
 test = false
 bench = false

@@ -184,6 +184,40 @@ impl fmt::Display for Error {
     }
 }
 
+/// A physical-memory capture made by having the IDE controller write that memory to scratch sectors, then reading
+/// the sectors back in programmed I/O. The scratch sectors are restored before this operation returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhysicalDump {
+    pub bytes: usize,
+    pub chunks: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhysicalDumpError {
+    /// The request is outside what the drive or bus-master engine can safely carry.
+    Invalid(&'static str),
+    /// Saving scratch, proving the direction, capturing memory, or reading it back failed.
+    Capture(Error),
+    /// An ordinary buffer-to-disk DMA write did not read back byte for byte, so no physical address was tried.
+    ControlMismatch,
+    /// Replacing the saved scratch sectors or flushing them failed.
+    Restore(Error),
+    /// The restored scratch sectors did not read back byte for byte.
+    RestoreMismatch,
+}
+
+impl fmt::Display for PhysicalDumpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(why) => write!(f, "invalid physical-memory capture: {why}"),
+            Self::Capture(error) => write!(f, "physical-memory capture failed: {error}"),
+            Self::ControlMismatch => write!(f, "the control DMA write read back different"),
+            Self::Restore(error) => write!(f, "the scratch sectors could not be restored: {error}"),
+            Self::RestoreMismatch => write!(f, "the restored scratch sectors read back different"),
+        }
+    }
+}
+
 /// A disk this run drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Drive {
@@ -426,6 +460,121 @@ impl<H: Hw> Channel<H> {
         Ok(())
     }
 
+    /// Captures physical memory through a disk controller that can fetch it when the CPU cannot address it.
+    ///
+    /// `scratch_lba` must name unused sectors. Before trying the physical source, this saves those sectors in PIO,
+    /// proves a normal memory-to-disk DMA write there, and reads it back in PIO. It then uses the same sectors for
+    /// each physical-memory chunk. DMA is ended and the saved sectors are written back in PIO, flushed, and read
+    /// back before success or a capture failure is returned. A restoration failure takes precedence.
+    pub fn dump_physical(&mut self, device: usize, source: u64, scratch_lba: u64, output: &mut [u8]) -> Result<PhysicalDump, PhysicalDumpError> {
+        if output.is_empty() || !output.len().is_multiple_of(SECTOR) {
+            return Err(PhysicalDumpError::Invalid("the byte count is not a positive whole number of sectors"));
+        }
+        if !source.is_multiple_of(2) || source.checked_add(output.len() as u64).is_none_or(|end| end > 1 << 32) {
+            return Err(PhysicalDumpError::Invalid("the physical source is not an even range below 4 GiB"));
+        }
+        let drive = self.drive(device).map_err(PhysicalDumpError::Capture)?;
+        if drive.udma.is_none() {
+            return Err(PhysicalDumpError::Invalid("the disk did not pass DMA qualification"));
+        }
+        let most = (self.engine().buffer().len() / SECTOR).min(task::MOST);
+        if most == 0 {
+            return Err(PhysicalDumpError::Invalid("the DMA engine holds no sector"));
+        }
+        let scratch_sectors = most.min(output.len() / SECTOR);
+        if scratch_lba.checked_add(scratch_sectors as u64).is_none_or(|end| end > drive.identity.sectors) {
+            return Err(PhysicalDumpError::Invalid("the scratch range is outside the disk"));
+        }
+        if task::needs_ext(scratch_lba, scratch_sectors) && !self.engine().ext() {
+            return Err(PhysicalDumpError::Invalid("the controller cannot DMA to these extended-address sectors"));
+        }
+
+        let scratch_bytes = scratch_sectors * SECTOR;
+        let mut saved = vec![0u8; scratch_bytes];
+        self.pio_read(device, scratch_lba, &mut saved).map_err(PhysicalDumpError::Capture)?;
+        self.hw.log(format_args!(
+            "{}: saved {} at scratch sector {scratch_lba}; a control DMA write and read-back come next",
+            NAMES[device],
+            Count(scratch_sectors as u64)
+        ));
+        self.hw.logged();
+
+        let mut back = vec![0u8; scratch_bytes];
+        for (at, byte) in self.engine().buffer()[..scratch_bytes].iter_mut().enumerate() {
+            *byte = (at as u64 ^ (at as u64).rotate_right(7) ^ 0xa5).wrapping_mul(0x9e37_79b9) as u8;
+        }
+        let control_task = task::dma(&drive.identity, true, scratch_lba, scratch_sectors);
+        self.counts.commands += 1;
+        let capture = match self.dma(device, &control_task, scratch_bytes, false) {
+            Err(error) => {
+                self.recover();
+                Err(PhysicalDumpError::Capture(error))
+            }
+            Ok(()) => match self.pio_read(device, scratch_lba, &mut back) {
+                Err(error) => {
+                    if ended(&error) {
+                        self.stop_dma();
+                    } else {
+                        self.recover();
+                    }
+                    Err(PhysicalDumpError::Capture(error))
+                }
+                Ok(()) if back != self.engine().buffer()[..scratch_bytes] => Err(PhysicalDumpError::ControlMismatch),
+                Ok(()) => {
+                    self.hw.log(format_args!(
+                        "{}: control DMA write read back byte for byte; capturing {} bytes from physical address {source:#010x}",
+                        NAMES[device],
+                        output.len()
+                    ));
+                    self.hw.logged();
+                    let mut chunks = 0;
+                    let mut result = Ok(());
+                    for (at, part) in output.chunks_mut(scratch_bytes).enumerate() {
+                        let count = part.len() / SECTOR;
+                        let address = source + (at * scratch_bytes) as u64;
+                        let task = task::dma(&drive.identity, true, scratch_lba, count);
+                        if !self.engine().describe_physical_source(address, part.len()) {
+                            result = Err(PhysicalDumpError::Invalid("the DMA table cannot describe the physical source"));
+                            break;
+                        }
+                        self.counts.commands += 1;
+                        if let Err(error) = self.dma_described(device, &task, false) {
+                            self.recover();
+                            result = Err(PhysicalDumpError::Capture(error));
+                            break;
+                        }
+                        if let Err(error) = self.pio_read(device, scratch_lba, part) {
+                            if ended(&error) {
+                                self.stop_dma();
+                            } else {
+                                self.recover();
+                            }
+                            result = Err(PhysicalDumpError::Capture(error));
+                            break;
+                        }
+                        chunks += 1;
+                    }
+                    result.map(|()| PhysicalDump { bytes: output.len(), chunks })
+                }
+            },
+        };
+
+        self.stop_dma();
+        self.hw.log(format_args!("{}: restoring the saved scratch sectors in programmed I/O", NAMES[device]));
+        let written = self.write(device, scratch_lba, &saved);
+        let flushed = if written.is_ok() { self.flush(device) } else { Ok(()) };
+        let mut restored = vec![0u8; scratch_bytes];
+        let read = self.read(device, scratch_lba, &mut restored);
+        if let Err(error) = written.or(flushed).or(read) {
+            return Err(PhysicalDumpError::Restore(error));
+        }
+        if restored != saved {
+            return Err(PhysicalDumpError::RestoreMismatch);
+        }
+        self.hw.log(format_args!("{}: the scratch sectors were restored and verified", NAMES[device]));
+        capture
+    }
+
     /// Has the disk write out its cache. Without a write cache what was written has already landed.
     pub fn flush(&mut self, device: usize) -> Result<(), Error> {
         if !self.drive(device)?.identity.write_cache {
@@ -479,6 +628,15 @@ impl<H: Hw> Channel<H> {
             Position::Disk(drive) => Ok(drive),
             _ => Err(Error::Absent),
         }
+    }
+
+    /// One programmed-I/O read, even while the disk is otherwise being driven by DMA.
+    fn pio_read(&mut self, device: usize, lba: u64, data: &mut [u8]) -> Result<(), Error> {
+        let drive = self.drive(device)?;
+        let count = data.len() / SECTOR;
+        let (task, block) = task::transfer(&drive.identity, drive.multiple, false, lba, count);
+        self.counts.commands += 1;
+        self.data_in(device, &task, data, block * SECTOR, IO_NS)
     }
 
     /// One command, sent again if it fails. A flush the device ends with an error isn't: the device has dropped what
@@ -995,10 +1153,15 @@ impl<H: Hw> Channel<H> {
     /// `ata_bmdma_port_intr` and its error handler, the engine's status is read and the engine stopped before the
     /// device's registers are, however the wait ended.
     fn dma(&mut self, device: usize, task: &Task, bytes: usize, to_memory: bool) -> Result<(), Error> {
+        self.engine().describe(bytes);
+        self.dma_described(device, task, to_memory)
+    }
+
+    /// A DMA transfer whose PRD table has just been supplied by the caller.
+    fn dma_described(&mut self, device: usize, task: &Task, to_memory: bool) -> Result<(), Error> {
         let direction = if to_memory { dma::TO_MEMORY } else { 0 };
         let engine = self.engine();
         engine.command(direction);
-        engine.describe(bytes);
         let status = engine.status();
         engine.set_status(dma::cleared(status));
         let deadline = self.issue(device, task, IO_NS)?;
