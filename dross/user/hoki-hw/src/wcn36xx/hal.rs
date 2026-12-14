@@ -1411,6 +1411,39 @@ pub fn encode_set_bsskey_req(
     out
 }
 
+/// Encode `WCN36XX_HAL_RMV_STAKEY_REQ` (`16` bytes, `smd.c:2095-2125`).
+pub fn encode_rmv_stakey_req(
+    sta_index: u8,
+    enc_type: EncryptType,
+    key_idx: u8,
+    unicast: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    push_header(&mut out, HAL_RMV_STAKEY_REQ, HAL_MSG_VERSION0, 16);
+    out.extend_from_slice(&(sta_index as u16).to_le_bytes()); // [8..10]
+    out.extend_from_slice(&(enc_type as u32).to_le_bytes()); // [10..14]
+    out.push(key_idx); // [14]
+    out.push(u8::from(unicast)); // [15]
+    debug_assert_eq!(out.len(), 16);
+    out
+}
+
+/// Encode `WCN36XX_HAL_RMV_BSSKEY_REQ` (`18` bytes, `smd.c:2127-2156`).
+pub fn encode_rmv_bsskey_req(
+    bss_idx: u8,
+    enc_type: EncryptType,
+    key_idx: u8,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(18);
+    push_header(&mut out, HAL_RMV_BSSKEY_REQ, HAL_MSG_VERSION0, 18);
+    out.push(bss_idx); // [8]
+    out.extend_from_slice(&(enc_type as u32).to_le_bytes()); // [9..13]
+    out.push(key_idx); // [13]
+    out.extend_from_slice(&0u32.to_le_bytes()); // wep_type = STATIC [14..18]
+    debug_assert_eq!(out.len(), 18);
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Teardown: DELETE_STA / DELETE_BSS
 // ---------------------------------------------------------------------------

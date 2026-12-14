@@ -98,6 +98,9 @@ use wcn3990::file_service::Memory as RmtfsMemory;
 
 static STOP_WORKERS: AtomicBool = AtomicBool::new(false);
 static WIFI_STOPPED: AtomicBool = AtomicBool::new(true);
+/// True while Wi-Fi has a target SSID and is actively scanning/associating/handshaking,
+/// so background BT paging waits and never jams 2.4 GHz Wi-Fi scans or EAPOL frames.
+static WIFI_BUSY: AtomicBool = AtomicBool::new(false);
 static BT_STOPPED: AtomicBool = AtomicBool::new(true);
 static GNSS_STOPPED: AtomicBool = AtomicBool::new(true);
 
@@ -1969,6 +1972,7 @@ fn spawn_wifi_worker(
         let mut connect_attempts: u32 = 0;
         let mut next_reconnect_ms: u64 = 0;
         let mut tx_err_logged: u32 = 0;
+        let mut last_ka_logged: u32 = 0;
 
         if let Err(e) = sta.start(&[]) {
             println!("hoki-wifi: station.start failed: {e:?}");
@@ -1987,6 +1991,10 @@ fn spawn_wifi_worker(
 
         while !STOP_WORKERS.load(Ordering::SeqCst) {
             let now_ms = sys::clock() / 1_000_000;
+            WIFI_BUSY.store(
+                target_ssid.is_some() && sta.state() != StationState::Connected,
+                Ordering::Relaxed,
+            );
 
             // 1. Poll WCN36xx HAL + DXE rings.
             let events = sta.poll(&mut dxe_io, &mut hal_tx, now_ms);
@@ -2084,8 +2092,9 @@ fn spawn_wifi_worker(
                         wtel.bssid = bssid;
                         wtel.channel = channel;
                         wtel.set_note("Connected - DHCP...");
+                        let (self_sta, bss_idx, bss_sta, cfg_sta) = sta.indices_debug();
                         println!(
-                            "hoki-wifi: CONNECTED! ssid={:?} bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={channel} aid={aid}",
+                            "hoki-wifi: CONNECTED! ssid={:?} bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={channel} aid={aid} idx=(self={self_sta} bss={bss_idx} bss_sta={bss_sta} sta={cfg_sta})",
                             wtel.ssid_str(),
                             bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]
                         );
@@ -2098,10 +2107,12 @@ fn spawn_wifi_worker(
                     StationEvent::Disconnected { reason } => {
                         let (ec, elen, eki, edisc) = sta.last_eapol_debug();
                         let deauth = sta.last_deauth_reason();
+                        let hal_err = sta.last_hal_err();
+                        let ka = sta.keepalives_sent();
                         let (eok, eerr, derr, lerr) = sta.tx_stats();
                         let diag = sta.dxe_diag(&mut dxe_io);
                         println!(
-                            "hoki-wifi: disconnected: {reason} deauth={deauth:?} (eapol rx={ec} len={elen} ki={eki:#06x} disc={edisc:?} tx_eapol={eok}/{eerr} tx_data_err={derr} last_err={lerr:?}) dxe={{int={:#x} en={:#x} err={:#x} txl_st={:#x} if={}/{} h={} t={} ctrl={:#x}}}",
+                            "hoki-wifi: disconnected: {reason} deauth={deauth:?} hal_err={hal_err:?} ka={ka} (eapol rx={ec} len={elen} ki={eki:#06x} disc={edisc:?} tx_eapol={eok}/{eerr} tx_data_err={derr} last_err={lerr:?}) dxe={{int={:#x} en={:#x} err={:#x} txl_st={:#x} if={}/{} h={} t={} ctrl={:#x}}}",
                             diag.int_src, diag.ch_en, diag.ch_err, diag.tx_l_status,
                             diag.tx_l_in_flight, diag.tx_h_in_flight, diag.tx_l_head, diag.tx_l_tail,
                             diag.tx_l_tail_ctrl
@@ -2145,6 +2156,16 @@ fn spawn_wifi_worker(
                     }
                     StationEvent::Stopped => {}
                 }
+            }
+
+            // Log keepalive health once every 12 Null Data frames (~5 min idle).
+            let ka = sta.keepalives_sent();
+            if ka >= last_ka_logged.saturating_add(12) {
+                last_ka_logged = ka;
+                println!(
+                    "hoki-wifi: link healthy (ka={ka} rx={} tx={})",
+                    wtel.rx_frames, wtel.tx_frames
+                );
             }
 
             // 1b. Drive scheduled auto-reconnect scans (never permanently give up).
@@ -2280,6 +2301,7 @@ fn spawn_wifi_worker(
         }
         sta.force_stop(&mut dxe_io);
         hal_tx.ch.close(&mut hal_tx.smem);
+        WIFI_BUSY.store(false, Ordering::Relaxed);
         WIFI_STOPPED.store(true, Ordering::SeqCst);
         println!("hoki-wifi: DXE + WLAN_CTRL quiesced cleanly");
     });
@@ -2967,13 +2989,17 @@ fn spawn_bt_worker<R: SdhciRegs>(
                 && next_auto_retry_ms != 0
                 && now_ms >= next_auto_retry_ms
             {
-                next_auto_retry_ms = 0;
-                let pair = !bonded;
-                println!(
-                    "hoki-bt: retrying headset {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} pair={pair}",
-                    peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]
-                );
-                let _ = bt.connect_headset(peer, pair, now_ms);
+                if WIFI_BUSY.load(Ordering::Relaxed) {
+                    next_auto_retry_ms = now_ms.saturating_add(1_000);
+                } else {
+                    next_auto_retry_ms = 0;
+                    let pair = !bonded;
+                    println!(
+                        "hoki-bt: retrying headset {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} pair={pair}",
+                        peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]
+                    );
+                    let _ = bt.connect_headset(peer, pair, now_ms);
+                }
             }
             if let Err(e) = bt.drive_link(&mut link, now_ms) {
                 println!("hoki-bt: drive_link error: {e:?}");
@@ -3003,12 +3029,17 @@ fn spawn_bt_worker<R: SdhciRegs>(
                             && !auto_connect_done
                         {
                             auto_connect_done = true;
-                            let pair = !bonded;
-                            println!(
-                                "hoki-bt: auto-connecting headset {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} pair={pair}",
-                                peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]
-                            );
-                            let _ = bt.connect_headset(peer, pair, now_ms);
+                            if WIFI_BUSY.load(Ordering::Relaxed) {
+                                // Defer auto-paging until Wi-Fi finishes scanning/handshake.
+                                next_auto_retry_ms = now_ms.saturating_add(1_500);
+                            } else {
+                                let pair = !bonded;
+                                println!(
+                                    "hoki-bt: auto-connecting headset {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} pair={pair}",
+                                    peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]
+                                );
+                                let _ = bt.connect_headset(peer, pair, now_ms);
+                            }
                         }
                     }
                     BtWatchEvent::HeadsetConnected { addr } => {
@@ -3070,9 +3101,9 @@ fn spawn_bt_worker<R: SdhciRegs>(
                         if bt_peer_opt.is_some() {
                             auto_retry_count = auto_retry_count.saturating_add(1);
                             let delay = match auto_retry_count {
-                                1..=2 => 5_000,
-                                3..=4 => 15_000,
-                                _ => 30_000,
+                                1 => 5_000,
+                                2 => 15_000,
+                                _ => 120_000,
                             };
                             next_auto_retry_ms = now_ms.saturating_add(delay);
                         }

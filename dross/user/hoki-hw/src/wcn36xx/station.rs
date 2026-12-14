@@ -19,9 +19,9 @@ use super::hal::{
     HAL_ADD_STA_SELF_RSP, HAL_CH_SWITCH_RSP, HAL_CONFIG_BSS_RSP, HAL_CONFIG_STA_RSP,
     HAL_DEL_STA_SELF_RSP, HAL_DELETE_BSS_RSP, HAL_DELETE_STA_RSP, HAL_END_SCAN_RSP,
     HAL_FEATURE_CAPS_EXCHANGE_RSP, HAL_FINISH_SCAN_RSP, HAL_INIT_SCAN_RSP, HAL_JOIN_RSP,
-    HAL_SET_BSSKEY_RSP, HAL_SET_LINK_ST_RSP, HAL_SET_STAKEY_RSP, HAL_START_RSP, HAL_START_SCAN_RSP,
-    HAL_STOP_RSP, HAL_UPDATE_CFG_RSP, HalError, HalIndication, LinkState, StartRsp, StopType,
-    SysMode,
+    HAL_RMV_BSSKEY_RSP, HAL_RMV_STAKEY_RSP, HAL_SET_BSSKEY_RSP, HAL_SET_LINK_ST_RSP,
+    HAL_SET_STAKEY_RSP, HAL_START_RSP, HAL_START_SCAN_RSP, HAL_STOP_RSP, HAL_UPDATE_CFG_RSP,
+    HalError, HalIndication, LinkState, StartRsp, StopType, SysMode,
 };
 
 pub const ETHER_HDR_LEN: usize = 14;
@@ -39,6 +39,7 @@ const DEFAULT_DWELL_MS: u64 = 110;
 const MGMT_RETRY_MS: u64 = 250;
 const MGMT_MAX_TRIES: u8 = 4;
 const HANDSHAKE_TIMEOUT_MS: u64 = 8_000;
+const KEEPALIVE_INTERVAL_MS: u64 = 25_000;
 const LISTEN_INTERVAL: u16 = 5;
 const SCAN_BSS_LIMIT: usize = 64;
 
@@ -297,6 +298,16 @@ enum HalCmd {
         rsc: [u8; 6],
         rsc_len: u8,
     },
+    RmvStaKey {
+        sta_idx: u8,
+        enc_type: EncryptType,
+        key_idx: u8,
+    },
+    RmvBssKey {
+        bss_idx: u8,
+        enc_type: EncryptType,
+        key_idx: u8,
+    },
     DeleteSta(u8),
     DeleteBss(u8),
     DelStaSelf,
@@ -321,6 +332,8 @@ impl HalCmd {
             Self::ConfigStaPost | Self::ConfigStaRekey => HAL_CONFIG_STA_RSP,
             Self::SetStaKey { .. } => HAL_SET_STAKEY_RSP,
             Self::SetBssKey { .. } => HAL_SET_BSSKEY_RSP,
+            Self::RmvStaKey { .. } => HAL_RMV_STAKEY_RSP,
+            Self::RmvBssKey { .. } => HAL_RMV_BSSKEY_RSP,
             Self::DeleteSta(_) => HAL_DELETE_STA_RSP,
             Self::DeleteBss(_) => HAL_DELETE_BSS_RSP,
             Self::DelStaSelf => HAL_DEL_STA_SELF_RSP,
@@ -353,10 +366,13 @@ struct JoinCtx {
     uc_ucast_sig: u8,
     encrypt_type: EncryptType,
     is_data_encrypted: bool,
+    stakey_installed: bool,
+    bsskey_idx: Option<u8>,
     session: Option<Session>,
     keys_pending: u32,
     mgmt_tries: u8,
     deadline_ms: u64,
+    last_tx_ms: u64,
     disconnect_reason: Option<&'static str>,
 }
 
@@ -423,12 +439,17 @@ pub struct Wcn36xxStation {
     scan_results: Vec<ScanResult>,
     join: Option<JoinCtx>,
     stop_after_disconnect: bool,
+    reset_after_disconnect: bool,
+    restart_after_stop: bool,
     last_eapol_debug: (u8, usize, u16, Option<u16>),
     last_deauth_reason: Option<u16>,
     tx_eapol_ok: u32,
     tx_eapol_err: u32,
     tx_data_err: u32,
+    keepalives_sent: u32,
+    last_now_ms: u64,
     last_tx_err: Option<DxeError>,
+    last_hal_err: Option<(u16, HalError)>,
 }
 
 impl Wcn36xxStation {
@@ -449,12 +470,17 @@ impl Wcn36xxStation {
             scan_results: Vec::new(),
             join: None,
             stop_after_disconnect: false,
+            reset_after_disconnect: false,
+            restart_after_stop: false,
             last_eapol_debug: (0, 0, 0, None),
             last_deauth_reason: None,
             tx_eapol_ok: 0,
             tx_eapol_err: 0,
             tx_data_err: 0,
+            keepalives_sent: 0,
+            last_now_ms: 0,
             last_tx_err: None,
+            last_hal_err: None,
         }
     }
 
@@ -468,6 +494,21 @@ impl Wcn36xxStation {
 
     pub fn tx_stats(&self) -> (u32, u32, u32, Option<DxeError>) {
         (self.tx_eapol_ok, self.tx_eapol_err, self.tx_data_err, self.last_tx_err)
+    }
+
+    pub fn keepalives_sent(&self) -> u32 {
+        self.keepalives_sent
+    }
+
+    pub fn last_hal_err(&self) -> Option<(u16, HalError)> {
+        self.last_hal_err
+    }
+
+    pub fn indices_debug(&self) -> (u8, u8, u8, u8) {
+        match self.join.as_ref() {
+            Some(j) => (self.self_sta_index, j.bss_index, j.bss_sta_index, j.sta_index),
+            None => (self.self_sta_index, 0xff, 0xff, 0xff),
+        }
     }
 
     pub fn dxe_diag<I: DxeIo>(&self, io: &mut I) -> DxeDiag {
@@ -518,6 +559,8 @@ impl Wcn36xxStation {
         self.hal_queue.clear();
         self.hal_inflight = None;
         self.stop_after_disconnect = false;
+        self.reset_after_disconnect = false;
+        self.restart_after_stop = false;
         self.state = StationState::Starting;
         self.hal_queue.push_back(HalCmd::Start);
         self.hal_queue.push_back(HalCmd::FeatureCaps);
@@ -597,6 +640,7 @@ impl Wcn36xxStation {
 
         self.last_eapol_debug = (0, 0, 0, None);
         self.last_deauth_reason = None;
+        self.last_hal_err = None;
         self.join = Some(JoinCtx {
             target: target.clone(),
             aid: 0,
@@ -611,10 +655,13 @@ impl Wcn36xxStation {
             uc_ucast_sig: 0,
             encrypt_type: EncryptType::None,
             is_data_encrypted: false,
+            stakey_installed: false,
+            bsskey_idx: None,
             session,
             keys_pending: 0,
             mgmt_tries: 0,
             deadline_ms: now_ms,
+            last_tx_ms: now_ms,
             disconnect_reason: None,
         });
 
@@ -654,8 +701,11 @@ impl Wcn36xxStation {
 
         if let Some(j) = self.join.as_mut() {
             j.disconnect_reason = Some(reason);
-            // Send 802.11 Deauthentication if we reached auth/assoc/connected.
-            if j.bss_index != hal::HAL_BSS_INVALID_IDX && self.dxe.is_running() {
+            // Send 802.11 Deauthentication if we reached auth/assoc/connected and AP didn't already deauth us.
+            if reason != "deauthenticated by AP"
+                && j.bss_index != hal::HAL_BSS_INVALID_IDX
+                && self.dxe.is_running()
+            {
                 let frame = ieee80211::deauth(
                     j.target.bssid,
                     self.own_mac,
@@ -675,19 +725,42 @@ impl Wcn36xxStation {
             let bssid = j.target.bssid;
             let bss_idx = j.bss_index;
             let bss_sta_idx = j.bss_sta_index;
-            let sta_idx = j.sta_index;
+            let enc_type = j.encrypt_type;
+            let stakey = j.stakey_installed;
+            let bsskey = j.bsskey_idx;
             self.hal_queue.clear();
-            if sta_idx != hal::HAL_STA_INVALID_IDX && sta_idx != bss_sta_idx {
-                self.hal_queue.push_back(HalCmd::DeleteSta(sta_idx));
+            // Pronto v3 STA teardown order:
+            // 1. Remove installed DPU pairwise & group keys (`DISABLE_KEY`)
+            // 2. `SET_LINK_ST(bssid, IDLE)`
+            // 3. `DELETE_STA(bss_sta_index)` (the AP STA created by `CONFIG_BSS`; NEVER `self_sta_index`!)
+            // 4. `DELETE_BSS(bss_index)`
+            // 5. `SET_LINK_ST([0; 6], IDLE)`
+            if stakey && bss_sta_idx != hal::HAL_STA_INVALID_IDX {
+                self.hal_queue.push_back(HalCmd::RmvStaKey {
+                    sta_idx: bss_sta_idx,
+                    enc_type,
+                    key_idx: 0,
+                });
             }
-            if bss_sta_idx != hal::HAL_STA_INVALID_IDX {
+            if let Some(key_idx) = bsskey
+                && bss_idx != hal::HAL_BSS_INVALID_IDX
+            {
+                self.hal_queue.push_back(HalCmd::RmvBssKey {
+                    bss_idx,
+                    enc_type,
+                    key_idx,
+                });
+            }
+            self.hal_queue
+                .push_back(HalCmd::SetLinkState(bssid, LinkState::Idle));
+            if bss_sta_idx != hal::HAL_STA_INVALID_IDX && bss_sta_idx != self.self_sta_index {
                 self.hal_queue.push_back(HalCmd::DeleteSta(bss_sta_idx));
             }
             if bss_idx != hal::HAL_BSS_INVALID_IDX {
                 self.hal_queue.push_back(HalCmd::DeleteBss(bss_idx));
             }
             self.hal_queue
-                .push_back(HalCmd::SetLinkState(bssid, LinkState::Idle));
+                .push_back(HalCmd::SetLinkState([0u8; 6], LinkState::Idle));
             self.state = StationState::Disconnecting;
         }
     }
@@ -695,6 +768,8 @@ impl Wcn36xxStation {
     /// Gracefully tear down any active link, delete self STA, send `HAL_STOP`,
     /// and quiesce DXE channels/IRQs once HAL teardown finishes.
     pub fn stop<I: DxeIo>(&mut self, io: &mut I) {
+        self.restart_after_stop = false;
+        self.reset_after_disconnect = false;
         if matches!(self.state, StationState::Stopped | StationState::Stopping) {
             return;
         }
@@ -711,6 +786,9 @@ impl Wcn36xxStation {
     pub fn force_stop<I: DxeIo>(&mut self, io: &mut I) {
         self.join = None;
         self.scan = None;
+        self.stop_after_disconnect = false;
+        self.reset_after_disconnect = false;
+        self.restart_after_stop = false;
         self.hal_queue.clear();
         self.hal_inflight = None;
         self.dxe.stop(io);
@@ -737,11 +815,11 @@ impl Wcn36xxStation {
         };
         let frame = encap_eth_to_80211(eth, j.target.bssid, self.own_mac, j.is_data_encrypted, None)
             .ok_or(StationError::Dxe(DxeError::InvalidFrameLen))?;
-        let dpu_sign = if j.uc_ucast_sig != 0 {
-            j.uc_ucast_sig
-        } else {
-            j.ucast_dpu_signature
-        };
+        // TX BD uses `j.bss_dpu_desc_index` from `CONFIG_BSS_RSP`, so `dpu_sign` MUST
+        // come from `CONFIG_BSS_RSP.ucast_dpu_signature` (not `CONFIG_STA_RSP.uc_ucast_sig`,
+        // which belongs to `CONFIG_STA_RSP.dpu_index`; mismatching them makes Pronto DPU
+        // silently drop every TX_LOW frame).
+        let dpu_sign = j.ucast_dpu_signature;
         if let Err(e) = self.dxe.tx_frame_data(
             io,
             &frame,
@@ -754,6 +832,9 @@ impl Wcn36xxStation {
             self.last_tx_err = Some(e);
             return Err(StationError::Dxe(e));
         }
+        if let Some(jm) = self.join.as_mut() {
+            jm.last_tx_ms = self.last_now_ms;
+        }
         Ok(())
     }
 
@@ -765,6 +846,7 @@ impl Wcn36xxStation {
         hal_tx: &mut H,
         now_ms: u64,
     ) -> Vec<StationEvent> {
+        self.last_now_ms = now_ms;
         let mut events = Vec::new();
 
         // 1. Drain incoming HAL messages from WLAN_CTRL.
@@ -919,6 +1001,16 @@ impl Wcn36xxStation {
                     &rsc[..*rsc_len as usize],
                 )
             }
+            HalCmd::RmvStaKey {
+                sta_idx,
+                enc_type,
+                key_idx,
+            } => hal::encode_rmv_stakey_req(*sta_idx, *enc_type, *key_idx, true),
+            HalCmd::RmvBssKey {
+                bss_idx,
+                enc_type,
+                key_idx,
+            } => hal::encode_rmv_bsskey_req(*bss_idx, *enc_type, *key_idx),
             HalCmd::DeleteSta(idx) => hal::encode_delete_sta_req(*idx),
             HalCmd::DeleteBss(idx) => hal::encode_delete_bss_req(*idx),
             HalCmd::DelStaSelf => hal::encode_del_sta_self_req(self.own_mac),
@@ -963,10 +1055,58 @@ impl Wcn36xxStation {
             return;
         }
 
+        // While disconnecting, consume any stale pre-disconnect in-flight response without
+        // mutating connection state, and run teardown commands to completion cleanly.
+        if self.state == StationState::Disconnecting {
+            match cmd {
+                HalCmd::RmvStaKey { .. } => {
+                    if let Err(e) = hal::parse_status_rsp(pkt, HAL_RMV_STAKEY_RSP) {
+                        self.last_hal_err = Some((HAL_RMV_STAKEY_RSP, e));
+                    }
+                }
+                HalCmd::RmvBssKey { .. } => {
+                    if let Err(e) = hal::parse_status_rsp(pkt, HAL_RMV_BSSKEY_RSP) {
+                        self.last_hal_err = Some((HAL_RMV_BSSKEY_RSP, e));
+                    }
+                }
+                HalCmd::DeleteSta(_) => {
+                    if let Err(e) = hal::parse_delete_sta_rsp(pkt) {
+                        self.last_hal_err = Some((HAL_DELETE_STA_RSP, e));
+                    }
+                }
+                HalCmd::DeleteBss(_) => {
+                    if let Err(e) = hal::parse_delete_bss_rsp(pkt) {
+                        self.last_hal_err = Some((HAL_DELETE_BSS_RSP, e));
+                        // Pronto v3 1.5.1.2 can reject DELETE_BSS with status 16, leaking 2 DPU
+                        // descriptors per disconnect until CONFIG_BSS fails. Perform a clean
+                        // in-place HAL+DXE soft-reset (`DEL_STA_SELF` -> `STOP` -> `START` ->
+                        // `FEATURE_CAPS` -> `ADD_STA_SELF`) to reclaim all firmware slots.
+                        self.reset_after_disconnect = true;
+                    }
+                }
+                HalCmd::SetLinkState(_, _) => {
+                    if let Err(e) = hal::parse_status_rsp(pkt, HAL_SET_LINK_ST_RSP) {
+                        self.last_hal_err = Some((HAL_SET_LINK_ST_RSP, e));
+                    }
+                }
+                HalCmd::ConfigBssPre => {
+                    // If CONFIG_BSS_PRE was in-flight when disconnect() was called and succeeded,
+                    // schedule DELETE_BSS so firmware doesn't leak that BSS slot!
+                    if let Ok(rsp) = hal::parse_config_bss_rsp(pkt) {
+                        self.hal_queue.push_front(HalCmd::DeleteBss(rsp.bss_index));
+                    }
+                }
+                _ => {}
+            }
+            self.finish_disconnect_if_done(events);
+            return;
+        }
+
         match cmd {
             HalCmd::Start => match hal::parse_start_rsp(pkt) {
                 Ok(rsp) => self.fw_info = Some(rsp),
                 Err(_) => {
+                    self.restart_after_stop = false;
                     self.state = StationState::Uninitialized;
                     self.hal_queue.clear();
                     events.push(StationEvent::Error("HAL_START_RSP failed"));
@@ -987,6 +1127,7 @@ impl Wcn36xxStation {
                     }
                 }
                 Err(_) => {
+                    self.restart_after_stop = false;
                     self.state = StationState::Uninitialized;
                     self.hal_queue.clear();
                     events.push(StationEvent::Error("FEATURE_CAPS_RSP failed"));
@@ -1004,13 +1145,18 @@ impl Wcn36xxStation {
                         self.dxe.init(io);
                     }
                     self.state = StationState::Ready;
-                    let ver = self.fw_info.as_ref().map_or([0; 4], |f| f.api_version);
-                    events.push(StationEvent::Ready {
-                        api_version: ver,
-                        dot11ac: self.fw_caps.has_cap(FeatureCap::Dot11ac),
-                    });
+                    if self.restart_after_stop {
+                        self.restart_after_stop = false;
+                    } else {
+                        let ver = self.fw_info.as_ref().map_or([0; 4], |f| f.api_version);
+                        events.push(StationEvent::Ready {
+                            api_version: ver,
+                            dot11ac: self.fw_caps.has_cap(FeatureCap::Dot11ac),
+                        });
+                    }
                 }
                 Err(_) => {
+                    self.restart_after_stop = false;
                     self.state = StationState::Uninitialized;
                     self.hal_queue.clear();
                     events.push(StationEvent::Error("ADD_STA_SELF_RSP failed"));
@@ -1074,22 +1220,19 @@ impl Wcn36xxStation {
                 }
             }
             HalCmd::SetLinkState(_, st) => {
-                let ok = hal::parse_status_rsp(pkt, HAL_SET_LINK_ST_RSP).is_ok();
-                match st {
-                    LinkState::PostAssoc if ok => {
-                        self.on_post_assoc_complete(io, now_ms, events);
+                match hal::parse_status_rsp(pkt, HAL_SET_LINK_ST_RSP) {
+                    Ok(()) => {
+                        let _ = st;
                     }
-                    LinkState::Idle if self.state == StationState::Disconnecting => {
-                        self.finish_disconnect_if_done(events);
-                    }
-                    _ if !ok => {
+                    Err(e) => {
+                        self.last_hal_err = Some((HAL_SET_LINK_ST_RSP, e));
                         self.disconnect(io, "set link state failed");
                     }
-                    _ => {}
                 }
             }
             HalCmd::Join(_, _) => {
-                if hal::parse_join_rsp(pkt).is_err() {
+                if let Err(e) = hal::parse_join_rsp(pkt) {
+                    self.last_hal_err = Some((HAL_JOIN_RSP, e));
                     self.disconnect(io, "HAL join failed");
                 }
             }
@@ -1106,7 +1249,10 @@ impl Wcn36xxStation {
                     self.state = StationState::Authenticating;
                     self.send_auth(io, now_ms);
                 }
-                Err(_) => self.disconnect(io, "pre-assoc CONFIG_BSS failed"),
+                Err(e) => {
+                    self.last_hal_err = Some((HAL_CONFIG_BSS_RSP, e));
+                    self.disconnect(io, "pre-assoc CONFIG_BSS failed");
+                }
             },
             HalCmd::ConfigBssPost | HalCmd::ConfigBssRekey => match hal::parse_config_bss_rsp(pkt)
             {
@@ -1120,10 +1266,26 @@ impl Wcn36xxStation {
                         j.mgmt_dpu_signature = rsp.mgmt_dpu_signature;
                     }
                 }
-                Err(_) => self.disconnect(io, "post-assoc CONFIG_BSS failed"),
+                Err(e) => {
+                    self.last_hal_err = Some((HAL_CONFIG_BSS_RSP, e));
+                    self.disconnect(io, "post-assoc CONFIG_BSS failed");
+                }
             },
-            HalCmd::ConfigStaPost | HalCmd::ConfigStaRekey => match hal::parse_config_sta_rsp(pkt)
-            {
+            HalCmd::ConfigStaPost => match hal::parse_config_sta_rsp(pkt) {
+                Ok(rsp) => {
+                    if let Some(j) = self.join.as_mut() {
+                        j.sta_index = rsp.sta_index;
+                        j.sta_dpu_index = rsp.dpu_index;
+                        j.uc_ucast_sig = rsp.uc_ucast_sig;
+                    }
+                    self.on_post_assoc_complete(io, now_ms, events);
+                }
+                Err(e) => {
+                    self.last_hal_err = Some((HAL_CONFIG_STA_RSP, e));
+                    self.disconnect(io, "CONFIG_STA failed");
+                }
+            },
+            HalCmd::ConfigStaRekey => match hal::parse_config_sta_rsp(pkt) {
                 Ok(rsp) => {
                     if let Some(j) = self.join.as_mut() {
                         j.sta_index = rsp.sta_index;
@@ -1131,33 +1293,50 @@ impl Wcn36xxStation {
                         j.uc_ucast_sig = rsp.uc_ucast_sig;
                     }
                 }
-                Err(_) => self.disconnect(io, "CONFIG_STA failed"),
+                Err(e) => {
+                    self.last_hal_err = Some((HAL_CONFIG_STA_RSP, e));
+                    self.disconnect(io, "CONFIG_STA failed");
+                }
             },
             HalCmd::SetStaKey { .. } => {
-                if hal::parse_status_rsp(pkt, HAL_SET_STAKEY_RSP).is_ok() {
-                    self.on_key_installed(events);
-                } else {
-                    self.disconnect(io, "SET_STAKEY failed");
+                match hal::parse_status_rsp(pkt, HAL_SET_STAKEY_RSP) {
+                    Ok(()) => {
+                        if let Some(j) = self.join.as_mut() {
+                            j.stakey_installed = true;
+                        }
+                        self.on_key_installed(events);
+                    }
+                    Err(e) => {
+                        self.last_hal_err = Some((HAL_SET_STAKEY_RSP, e));
+                        self.disconnect(io, "SET_STAKEY failed");
+                    }
                 }
             }
-            HalCmd::SetBssKey { .. } => {
-                if hal::parse_status_rsp(pkt, HAL_SET_BSSKEY_RSP).is_ok() {
-                    self.on_key_installed(events);
-                } else {
-                    self.disconnect(io, "SET_BSSKEY failed");
+            HalCmd::SetBssKey { key_idx, .. } => {
+                match hal::parse_status_rsp(pkt, HAL_SET_BSSKEY_RSP) {
+                    Ok(()) => {
+                        if let Some(j) = self.join.as_mut() {
+                            j.bsskey_idx = Some(key_idx);
+                        }
+                        self.on_key_installed(events);
+                    }
+                    Err(e) => {
+                        self.last_hal_err = Some((HAL_SET_BSSKEY_RSP, e));
+                        self.disconnect(io, "SET_BSSKEY failed");
+                    }
                 }
+            }
+            HalCmd::RmvStaKey { .. } => {
+                let _ = hal::parse_status_rsp(pkt, HAL_RMV_STAKEY_RSP);
+            }
+            HalCmd::RmvBssKey { .. } => {
+                let _ = hal::parse_status_rsp(pkt, HAL_RMV_BSSKEY_RSP);
             }
             HalCmd::DeleteSta(_) => {
                 let _ = hal::parse_delete_sta_rsp(pkt);
-                if self.state == StationState::Disconnecting {
-                    self.finish_disconnect_if_done(events);
-                }
             }
             HalCmd::DeleteBss(_) => {
                 let _ = hal::parse_delete_bss_rsp(pkt);
-                if self.state == StationState::Disconnecting {
-                    self.finish_disconnect_if_done(events);
-                }
             }
             HalCmd::DelStaSelf => {
                 let _ = hal::parse_del_sta_self_rsp(pkt);
@@ -1166,8 +1345,16 @@ impl Wcn36xxStation {
             HalCmd::Stop => {
                 let _ = hal::parse_status_rsp(pkt, HAL_STOP_RSP);
                 self.dxe.stop(io);
-                self.state = StationState::Stopped;
-                events.push(StationEvent::Stopped);
+                if self.restart_after_stop {
+                    self.state = StationState::Starting;
+                    self.hal_queue.clear();
+                    self.hal_queue.push_back(HalCmd::Start);
+                    self.hal_queue.push_back(HalCmd::FeatureCaps);
+                    self.hal_queue.push_back(HalCmd::AddStaSelf);
+                } else {
+                    self.state = StationState::Stopped;
+                    events.push(StationEvent::Stopped);
+                }
             }
         }
     }
@@ -1183,6 +1370,11 @@ impl Wcn36xxStation {
             .unwrap_or("disconnected");
         if self.stop_after_disconnect {
             self.stop_after_disconnect = false;
+            self.reset_after_disconnect = false;
+            self.enqueue_stop_sequence();
+        } else if self.reset_after_disconnect {
+            self.reset_after_disconnect = false;
+            self.restart_after_stop = true;
             self.enqueue_stop_sequence();
         } else {
             self.state = StationState::Ready;
@@ -1250,7 +1442,7 @@ impl Wcn36xxStation {
             } else {
                 false
             };
-            self.apply_supplicant_actions(io, actions, events);
+            self.apply_supplicant_actions(io, actions, false, events);
             if !ok {
                 self.disconnect(io, "supplicant associated failed");
             }
@@ -1284,6 +1476,7 @@ impl Wcn36xxStation {
         &mut self,
         io: &mut I,
         actions: Vec<SupplicantAction>,
+        eapol_encrypt: bool,
         events: &mut Vec<StationEvent>,
     ) {
         for act in actions {
@@ -1295,25 +1488,26 @@ impl Wcn36xxStation {
                     eth.extend_from_slice(&self.own_mac);
                     eth.extend_from_slice(&ETHERTYPE_EAPOL.to_be_bytes());
                     eth.extend_from_slice(&eapol_payload);
+                    // Reply encryption must match the incoming EAPOL frame (M2/M4 replies to
+                    // unencrypted M1/M3 must stay unencrypted even if PTK was just installed on a
+                    // previous M3 attempt whose M4 was lost over the air; post-connect GTK rekey
+                    // replies to encrypted M1 stay encrypted).
+                    let enc = eapol_encrypt && j.is_data_encrypted;
                     if let Some(frame) = encap_eth_to_80211(
                         &eth,
                         j.target.bssid,
                         self.own_mac,
-                        j.is_data_encrypted,
+                        enc,
                         None,
                     ) {
-                        let dpu_sign = if j.uc_ucast_sig != 0 {
-                            j.uc_ucast_sig
-                        } else {
-                            j.ucast_dpu_signature
-                        };
+                        let dpu_sign = j.ucast_dpu_signature;
                         match self.dxe.tx_frame_eapol(
                             io,
                             &frame,
                             j.bss_sta_index,
                             j.bss_dpu_desc_index,
                             dpu_sign,
-                            j.is_data_encrypted,
+                            enc,
                         ) {
                             Ok(()) => self.tx_eapol_ok = self.tx_eapol_ok.saturating_add(1),
                             Err(e) => {
@@ -1529,14 +1723,14 @@ impl Wcn36xxStation {
                     return;
                 };
                 self.state = StationState::PostAssoc;
-                // Linux `wcn36xx_bss_info_changed(BSS_CHANGED_ASSOC)` sequence:
-                // 1. CONFIG_BSS(update=true)
-                // 2. CONFIG_STA
-                // 3. SET_LINK_ST(POSTASSOC)
-                self.hal_queue.push_back(HalCmd::ConfigBssPost);
-                self.hal_queue.push_back(HalCmd::ConfigStaPost);
+                // Exact Linux `wcn36xx_bss_info_changed(BSS_CHANGED_ASSOC)` sequence (`main.c:887-898`):
+                // 1. SET_LINK_ST(POSTASSOC)
+                // 2. CONFIG_BSS(update=true)
+                // 3. CONFIG_STA
                 self.hal_queue
                     .push_back(HalCmd::SetLinkState(bssid, LinkState::PostAssoc));
+                self.hal_queue.push_back(HalCmd::ConfigBssPost);
+                self.hal_queue.push_back(HalCmd::ConfigStaPost);
             }
             (_, ieee80211::Reply::Deauth { reason }) | (_, ieee80211::Reply::Disassoc { reason }) => {
                 self.last_deauth_reason = Some(reason);
@@ -1573,7 +1767,7 @@ impl Wcn36xxStation {
             key_info,
             disc,
         );
-        self.apply_supplicant_actions(io, actions, events);
+        self.apply_supplicant_actions(io, actions, protected, events);
         if (!ok || disc.is_some()) && self.state == StationState::Handshake {
             self.disconnect(io, "4-way handshake rejected");
         }
@@ -1616,6 +1810,35 @@ impl Wcn36xxStation {
                     self.disconnect(io, "4-way handshake timeout");
                     return;
                 }
+                // Send periodic 802.11 Null Data keepalive while idle so the AP never
+                // kicks the watch with Reason 4 (Disassociated due to inactivity).
+                if self.state == StationState::Connected
+                    && let Some(j) = self.join.as_mut()
+                    && now_ms.saturating_sub(j.last_tx_ms) >= KEEPALIVE_INTERVAL_MS
+                {
+                    let mut null_frame = [0u8; 24];
+                    null_frame[0] = 0x48; // Data, Subtype = Null (no data)
+                    null_frame[1] = 0x01; // ToDS = 1, Protected = 0
+                    null_frame[4..10].copy_from_slice(&j.target.bssid);
+                    null_frame[10..16].copy_from_slice(&self.own_mac);
+                    null_frame[16..22].copy_from_slice(&j.target.bssid);
+                    let dpu_sign = j.ucast_dpu_signature;
+                    if self
+                        .dxe
+                        .tx_frame_data(
+                            io,
+                            &null_frame,
+                            j.bss_sta_index,
+                            j.bss_dpu_desc_index,
+                            dpu_sign,
+                            false,
+                        )
+                        .is_ok()
+                    {
+                        j.last_tx_ms = now_ms;
+                        self.keepalives_sent = self.keepalives_sent.saturating_add(1);
+                    }
+                }
                 let mut actions = Vec::new();
                 if let Some(j) = self.join.as_mut()
                     && let Some(s) = j.session.as_mut()
@@ -1623,7 +1846,7 @@ impl Wcn36xxStation {
                     let _ = s.poll(&mut SupplicantHost(&mut actions));
                 }
                 if !actions.is_empty() {
-                    self.apply_supplicant_actions(io, actions, events);
+                    self.apply_supplicant_actions(io, actions, false, events);
                 }
             }
             _ => {}
@@ -1728,6 +1951,7 @@ mod tests {
         rx: VecDeque<Vec<u8>>,
         stakey_installed: Option<Vec<u8>>,
         bsskey_installed: Option<Vec<u8>>,
+        delete_bss_status: u32,
     }
 
     impl MockHal {
@@ -1737,6 +1961,7 @@ mod tests {
                 rx: VecDeque::new(),
                 stakey_installed: None,
                 bsskey_installed: None,
+                delete_bss_status: 0,
             }
         }
     }
@@ -1808,7 +2033,7 @@ mod tests {
                     r[12] = 1; // sta_index
                     r[13] = 0; // bssid_index
                     r[14] = 6; // dpu_index
-                    r[17] = 5; // uc_ucast_sig
+                    r[17] = 3; // uc_ucast_sig (intentionally differs from CONFIG_BSS_RSP.ucast_dpu_signature=5)
                     r
                 }
                 hal::HAL_SET_STAKEY_REQ => {
@@ -1827,7 +2052,7 @@ mod tests {
                 }
                 hal::HAL_DELETE_STA_REQ => {
                     let mut r = vec![0u8; 13];
-                    r[0..2].copy_from_slice(&HAL_DELETE_STA_RSP.to_le_bytes());
+                    r[0..2].copy_from_slice(&hal::HAL_DELETE_STA_RSP.to_le_bytes());
                     r[4..8].copy_from_slice(&13u32.to_le_bytes());
                     r[12] = msg[8];
                     r
@@ -1836,6 +2061,7 @@ mod tests {
                     let mut r = vec![0u8; 13];
                     r[0..2].copy_from_slice(&HAL_DELETE_BSS_RSP.to_le_bytes());
                     r[4..8].copy_from_slice(&13u32.to_le_bytes());
+                    r[8..12].copy_from_slice(&self.delete_bss_status.to_le_bytes());
                     r[12] = msg[8];
                     r
                 }
@@ -2097,7 +2323,7 @@ mod tests {
         let w0 = u32::from_be_bytes(data_bd[0..4].try_into().unwrap());
         let w5 = u32::from_be_bytes(data_bd[20..24].try_into().unwrap());
         assert_eq!(w0 & (1 << 3), 0, "encrypted data must have dpu_ne=0");
-        assert_eq!((w0 >> 21) & 0x07, 5, "dpu_sign from CONFIG_STA_RSP.uc_ucast_sig");
+        assert_eq!((w0 >> 21) & 0x07, 5, "dpu_sign from CONFIG_BSS_RSP.ucast_dpu_signature");
         assert_eq!((w5 >> 16) & 0xff, 3, "sta_index from CONFIG_BSS_RSP.bss_sta_index");
         assert_eq!((w5 >> 24) & 0xff, 7, "dpu_desc_idx from CONFIG_BSS_RSP.dpu_desc_index");
         assert_ne!(data_mpdu[1] & 0x40, 0, "802.11 Protected bit set");
@@ -2113,10 +2339,21 @@ mod tests {
         let evs = sta.poll(&mut io, &mut hal, now);
         assert!(evs.iter().any(|e| matches!(e, StationEvent::RxEthernet(b) if &b[12..17] == &[0x08, 0x00, 0x45, 0x00, 0x12])));
 
-        // 9. Clean stop: deauth -> DELETE_STA -> DELETE_BSS -> IDLE -> DEL_STA_SELF -> STOP -> DXE stop.
+        // 8b. Advance clock past KEEPALIVE_INTERVAL_MS and confirm an 802.11 Null Data keepalive is transmitted.
+        now += KEEPALIVE_INTERVAL_MS + 100;
+        let _ = sta.poll(&mut io, &mut hal, now);
+        assert_eq!(sta.keepalives_sent(), 1);
+        let (ka_bd, ka_mpdu) = unsafe { take_tx_low(va, 3).expect("null data keepalive TX") };
+        assert_eq!(ka_mpdu.len(), 24);
+        assert_eq!(ka_mpdu[0], 0x48, "Null Data subtype");
+        assert_eq!(ka_mpdu[1], 0x01, "ToDS=1, Protected=0");
+        let ka_w0 = u32::from_be_bytes(ka_bd[0..4].try_into().unwrap());
+        assert_ne!(ka_w0 & (1 << 3), 0, "null keepalive must have dpu_ne=1");
+
+        // 9. Clean stop: deauth -> RMV_STAKEY -> RMV_BSSKEY -> IDLE -> DELETE_BSS -> IDLE -> DEL_STA_SELF -> STOP -> DXE stop.
         sta.stop(&mut io);
         let mut stopped = false;
-        for _ in 0..12 {
+        for _ in 0..16 {
             now += 10;
             for ev in sta.poll(&mut io, &mut hal, now) {
                 if ev == StationEvent::Stopped {
@@ -2127,10 +2364,85 @@ mod tests {
         assert!(stopped);
         assert_eq!(sta.state(), StationState::Stopped);
         assert!(!sta.dxe().is_running());
+        assert!(hal.sent_types.contains(&hal::HAL_RMV_STAKEY_REQ));
+        assert!(hal.sent_types.contains(&hal::HAL_RMV_BSSKEY_REQ));
         assert!(hal.sent_types.contains(&hal::HAL_DELETE_STA_REQ));
         assert!(hal.sent_types.contains(&hal::HAL_DELETE_BSS_REQ));
         assert!(hal.sent_types.contains(&hal::HAL_DEL_STA_SELF_REQ));
         assert!(hal.sent_types.contains(&hal::HAL_STOP_REQ));
+        assert_eq!(sta.last_hal_err(), None);
         let _ = (TX_LOW_DESC_COUNT, RX_BUF_SIZE);
+    }
+
+    #[test]
+    fn delete_bss_error_triggers_clean_hal_soft_reset() {
+        let mut raw_pool = vec![0u8; REQUIRED_DMA_SIZE + 64];
+        let p = raw_pool.as_mut_ptr() as usize;
+        let aligned = (p + 63) & !63;
+        let va = aligned as *mut u8;
+        let dxe = unsafe { DxeDma::new(va, 0x8b00_0000, REQUIRED_DMA_SIZE).unwrap() };
+        let mut sta = Wcn36xxStation::new(ChipVariant::Wcn3660, OWN, dxe);
+        let mut io = MockIo::default();
+        let mut hal = MockHal::new();
+        hal.delete_bss_status = 16; // Simulate Pronto v3 1.5.1.2 DELETE_BSS status=16.
+
+        let mut now = 1000u64;
+        sta.start(&[]).unwrap();
+        for _ in 0..8 {
+            now += 10;
+            let _ = sta.poll(&mut io, &mut hal, now);
+        }
+        assert_eq!(sta.state(), StationState::Ready);
+
+        // Scan and connect (open AP) so join context has a live BSS index.
+        let mut bcn = make_wpa2_beacon(b"OpenNet", 6);
+        // Strip RSN IE + Privacy bit to make it an open AP for fast join.
+        bcn.truncate(bcn.len() - ieee80211::RSN_PSK_CCMP.len());
+        let cap = ieee80211::CAP_ESS.to_le_bytes();
+        bcn[34] = cap[0];
+        bcn[35] = cap[1];
+        sta.start_scan(&[6], true, None, Some(20)).unwrap();
+        for i in 0..8 {
+            now += 10;
+            if i == 2 {
+                unsafe { inject_rx_high(va, 0, -40, &bcn) };
+            }
+            let _ = sta.poll(&mut io, &mut hal, now);
+        }
+        assert_eq!(sta.state(), StationState::Ready);
+        let ap = sta.scan_results()[0].clone();
+        sta.connect(&ap, None, now).unwrap();
+        for _ in 0..8 {
+            now += 10;
+            let _ = sta.poll(&mut io, &mut hal, now);
+        }
+        assert_eq!(sta.state(), StationState::Authenticating);
+
+        // Disconnect while DELETE_BSS returns status=16 -> must auto-run DEL_STA_SELF, STOP,
+        // START, FEATURE_CAPS, ADD_STA_SELF and return cleanly to Ready without duplicate Ready event.
+        hal.sent_types.clear();
+        sta.disconnect(&mut io, "test-reset");
+        let mut saw_disc = false;
+        let mut saw_dup_ready = false;
+        for _ in 0..24 {
+            now += 10;
+            for ev in sta.poll(&mut io, &mut hal, now) {
+                if matches!(ev, StationEvent::Disconnected { .. }) {
+                    saw_disc = true;
+                }
+                if matches!(ev, StationEvent::Ready { .. }) {
+                    saw_dup_ready = true;
+                }
+            }
+        }
+        assert!(saw_disc);
+        assert!(!saw_dup_ready, "in-place HAL reset must not emit duplicate Ready event");
+        assert_eq!(sta.state(), StationState::Ready);
+        assert!(sta.dxe().is_running());
+        assert!(hal.sent_types.contains(&hal::HAL_DELETE_BSS_REQ));
+        assert!(hal.sent_types.contains(&hal::HAL_DEL_STA_SELF_REQ));
+        assert!(hal.sent_types.contains(&hal::HAL_STOP_REQ));
+        assert!(hal.sent_types.contains(&hal::HAL_START_REQ));
+        assert!(hal.sent_types.contains(&hal::HAL_ADD_STA_SELF_REQ));
     }
 }
