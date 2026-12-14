@@ -44,6 +44,7 @@ const VIRTUAL_PRESERVE: u8 = 0xc0;
 const TOW: u8 = 1 << 3;
 const SYSTEM_ROM: u64 = 0xfff8_0000;
 const SYSTEM_ROM_BYTES: usize = 512 << 10;
+const CALIBRATION_REPORT: &str = "transmeta-romctl-calibration-20261214.txt";
 const PROBE_REPORT: &str = "transmeta-romctl-probe-20261213.txt";
 const DUMP_REPORT: &str = "transmeta-romctl-dump-20261213.txt";
 const READBACKS: usize = 4;
@@ -425,10 +426,10 @@ fn save(
     captures: &[Capture],
 ) -> Result<(), String> {
     let mut files = Directory::from_bootstrap(boot, "files").ok_or("no `files` directory")?;
-    let report_name = if operation == "dump" {
-        DUMP_REPORT
-    } else {
-        PROBE_REPORT
+    let report_name = match operation {
+        "calibrate" => CALIBRATION_REPORT,
+        "dump" => DUMP_REPORT,
+        _ => PROBE_REPORT,
     };
     write_and_check(&mut files, report_name, report)?;
     for capture in captures {
@@ -446,7 +447,7 @@ fn save(
 
 fn run(boot: &Bootstrap) -> Result<(), String> {
     let operation = boot.value("operation").unwrap_or("probe");
-    if !matches!(operation, "probe" | "dump") {
+    if !matches!(operation, "calibrate" | "probe" | "dump") {
         return Err(format!("unknown operation {operation:?}"));
     }
     let mut report = format!(
@@ -469,7 +470,15 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
     let _ = writeln!(report, "identity_expected={}", u8::from(identity));
     let _ = writeln!(report, "initial_exact={}", u8::from(initial_exact));
 
-    let outcome = if !identity || !initial_exact || has_tow(&initial) {
+    let outcome = if operation == "calibrate" {
+        // Exercise the complete delayed disk/report path without changing PCI configuration data. This distinguishes
+        // a storage handoff failure from a guarded ROMCTL refusal before another live register experiment.
+        let _ = writeln!(report, "calibration_read_only=1");
+        Outcome::Safe {
+            confirmed: identity && initial_exact && !has_tow(&initial),
+            captures: Vec::new(),
+        }
+    } else if !identity || !initial_exact || has_tow(&initial) {
         let _ = writeln!(report, "probe_refused_before_write=1");
         Outcome::Safe {
             confirmed: false,
