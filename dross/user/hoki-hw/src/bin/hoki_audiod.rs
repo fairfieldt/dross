@@ -3204,16 +3204,16 @@ fn spawn_bt_worker<R: SdhciRegs>(
             }
             if want_headset_audio && next_sco_retry_ms != 0 && now_ms >= next_sco_retry_ms {
                 next_sco_retry_ms = 0;
-                let ok = bt.set_headset_audio(true, now_ms);
-                println!("hoki-bt: retry set_headset_audio(true) stage={} -> {ok}", bt.headset_stage());
-                if !ok {
-                    if bt.headset_stage() == "idle" {
-                        if let Some(peer) = bt_peer_opt
-                            && next_auto_retry_ms == 0
-                        {
-                            next_auto_retry_ms = now_ms;
-                        }
-                    } else {
+                if !bt.has_headset_session() {
+                    if let Some(peer) = bt_peer_opt
+                        && next_auto_retry_ms == 0
+                    {
+                        next_auto_retry_ms = now_ms;
+                    }
+                } else {
+                    let ok = bt.set_headset_audio(true, now_ms);
+                    println!("hoki-bt: retry set_headset_audio(true) stage={} -> {ok}", bt.headset_stage());
+                    if !ok {
                         next_sco_retry_ms = now_ms.saturating_add(1_500);
                     }
                 }
@@ -3297,7 +3297,7 @@ fn spawn_bt_worker<R: SdhciRegs>(
                             ctl[5] = 0;
                             let _ = sys::channel_write(sch, &ctl, &[]);
                         }
-                        if want_headset_audio && bt.headset_stage() != "idle" {
+                        if want_headset_audio && bt.has_headset_session() {
                             next_sco_retry_ms = now_ms.saturating_add(1_000);
                         }
                     }
@@ -3387,7 +3387,7 @@ fn spawn_bt_worker<R: SdhciRegs>(
                             PCM_OP_SET_ROUTE => {
                                 let bt_selected = req_buf[5] == 1;
                                 if bt_selected
-                                    && bt.headset_stage() == "idle"
+                                    && !bt.has_headset_session()
                                     && let Some(peer) = bt_peer_opt
                                 {
                                     auto_retry_count = 0;
@@ -3404,24 +3404,24 @@ fn spawn_bt_worker<R: SdhciRegs>(
                                 let active = req_buf[5] != 0;
                                 want_headset_audio = active;
                                 if active {
-                                    let ok = bt.set_headset_audio(true, now_ms);
-                                    println!(
-                                        "hoki-bt: set_headset_audio(active=true) stage={} -> {ok}",
-                                        bt.headset_stage()
-                                    );
-                                    if !ok {
-                                        if bt.headset_stage() == "idle" {
-                                            if let Some(peer) = bt_peer_opt {
-                                                auto_retry_count = 0;
-                                                next_auto_retry_ms = 0;
-                                                let pair = !bonded;
-                                                println!(
-                                                    "hoki-bt: voice requested while idle; connecting headset {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} pair={pair}",
-                                                    peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]
-                                                );
-                                                let _ = bt.connect_headset(peer, pair, now_ms);
-                                            }
-                                        } else {
+                                    if !bt.has_headset_session() {
+                                        if let Some(peer) = bt_peer_opt {
+                                            auto_retry_count = 0;
+                                            next_auto_retry_ms = 0;
+                                            let pair = !bonded;
+                                            println!(
+                                                "hoki-bt: voice requested while idle; connecting headset {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} pair={pair}",
+                                                peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]
+                                            );
+                                            let _ = bt.connect_headset(peer, pair, now_ms);
+                                        }
+                                    } else {
+                                        let ok = bt.set_headset_audio(true, now_ms);
+                                        println!(
+                                            "hoki-bt: set_headset_audio(active=true) stage={} -> {ok}",
+                                            bt.headset_stage()
+                                        );
+                                        if !ok {
                                             next_sco_retry_ms = now_ms.saturating_add(1_000);
                                         }
                                     }

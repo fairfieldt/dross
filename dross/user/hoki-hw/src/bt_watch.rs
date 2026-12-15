@@ -1832,6 +1832,11 @@ impl BtWatch {
         self.headset_stage
     }
 
+    /// True while a headset ACL/HFP session is actively connecting or connected.
+    pub fn has_headset_session(&self) -> bool {
+        self.headset.is_some()
+    }
+
     /// Record WCN3990 SoC ROM & patch version from `qca_bt::startup::Report`.
     pub fn set_soc_version(&mut self, rom_ver: u16, patch_ver: u16) {
         self.soc_rom_ver = rom_ver;
@@ -1925,6 +1930,8 @@ impl BtWatch {
     }
 
     pub fn disconnect_headset(&mut self, now_ms: u64) {
+        self.hfp_initiate_at = None;
+        self.headset_stage = "idle";
         if let Some(mut hs) = self.headset.take() {
             hs.shutdown(now_ms);
             self.drain_headset_tx(&mut hs);
@@ -2773,6 +2780,8 @@ impl BtWatch {
             self.events.push_back(BtWatchEvent::ClassicBonded { addr, key, key_type });
         }
         if drop_hs && let Some(mut hs) = self.headset.take() {
+            self.hfp_initiate_at = None;
+            self.headset_stage = "idle";
             let queued_before = self.init_cmds.len();
             self.drain_headset_tx(&mut hs);
             let sent_disconnect = self.init_cmds.iter().skip(queued_before).any(|c| {
@@ -3639,5 +3648,21 @@ mod tests {
             watch.handle_packet(H4PacketType::Event, &make_cmd_complete(op, 0, &[]), 60 + step * 5);
         }
         assert!(saw_create, "expected CreateConnection command to be emitted");
+        assert!(watch.has_headset_session());
+        assert_eq!(watch.headset_stage(), "paging");
+
+        // Simulate Page Timeout (Connection_Complete status=0x04): session and stage must reset to idle!
+        watch.handle_packet(
+            H4PacketType::Event,
+            &[0x0F, 4, 0x00, 1, 0x05, 0x04], // Command_Status(CreateConnection, OK)
+            100,
+        );
+        watch.handle_packet(
+            H4PacketType::Event,
+            &[0x03, 11, 0x04, 0x02, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x01, 0x00],
+            200,
+        );
+        assert!(!watch.has_headset_session(), "failed page must drop headset session");
+        assert_eq!(watch.headset_stage(), "idle", "failed page must reset headset_stage to idle");
     }
 }
