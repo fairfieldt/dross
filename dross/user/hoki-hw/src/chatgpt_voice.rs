@@ -678,23 +678,96 @@ pub fn session_update_json(voice: &str) -> String {
     session_update_json_with_instructions(voice, None)
 }
 
-/// Build OpenAI Realtime API GA `session.update` with optional system instructions.
+/// Build OpenAI Realtime API GA `session.update` with optional system instructions (24 kHz PCM16).
 pub fn session_update_json_with_instructions(voice: &str, instructions: Option<&str>) -> String {
-    let mut out = String::with_capacity(420);
+    session_update_with_format(voice, instructions, false)
+}
+
+/// Build OpenAI Realtime API GA `session.update` configured for 8 kHz G.711 μ-law (`audio/pcmu`).
+///
+/// Uses 6x less bidirectional Wi-Fi bandwidth than 24 kHz PCM16 (`8 KB/s` vs `48 KB/s` raw)
+/// and matches Bluetooth HFP CVSD's native 8 kHz rate without wasting 2.4 GHz airtime.
+pub fn session_update_pcmu_json_with_instructions(
+    voice: &str,
+    instructions: Option<&str>,
+) -> String {
+    session_update_with_format(voice, instructions, true)
+}
+
+fn session_update_with_format(voice: &str, instructions: Option<&str>, pcmu: bool) -> String {
+    let mut out = String::with_capacity(440);
     out.push_str("{\"type\":\"session.update\",\"session\":{\"type\":\"realtime\",\"output_modalities\":[\"audio\"]");
     if let Some(inst) = instructions {
         out.push_str(",\"instructions\":");
         json_push_str(&mut out, inst);
     }
+    let fmt = if pcmu {
+        "{\"type\":\"audio/pcmu\"}"
+    } else {
+        "{\"type\":\"audio/pcm\",\"rate\":24000}"
+    };
+    out.push_str(",\"audio\":{\"input\":{\"format\":");
+    out.push_str(fmt);
     out.push_str(
-        ",\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":24000},\
-         \"transcription\":{\"model\":\"gpt-4o-mini-transcribe\"},\
+        ",\"transcription\":{\"model\":\"gpt-4o-mini-transcribe\"},\
          \"turn_detection\":{\"type\":\"server_vad\",\"threshold\":0.45,\"prefix_padding_ms\":300,\"silence_duration_ms\":500,\"create_response\":true}},\
-         \"output\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":24000},\"voice\":",
+         \"output\":{\"format\":",
     );
+    out.push_str(fmt);
+    out.push_str(",\"voice\":");
     json_push_str(&mut out, voice);
     out.push_str("}}}}");
     out
+}
+
+/// Encode one 16-bit signed linear PCM sample into an ITU-T G.711 μ-law byte (`audio/pcmu`).
+#[inline]
+pub fn pcm16_to_ulaw(sample: i16) -> u8 {
+    const BIAS: i32 = 0x84;
+    const CLIP: i32 = 32_635;
+    let mut s = sample as i32;
+    let sign = if s < 0 {
+        s = (-s).min(CLIP);
+        0x80u8
+    } else {
+        s = s.min(CLIP);
+        0x00u8
+    };
+    s += BIAS;
+    let mut exponent = 7u8;
+    let mut mask = 0x4000;
+    while exponent > 0 && (s & mask) == 0 {
+        exponent -= 1;
+        mask >>= 1;
+    }
+    let mantissa = ((s >> (exponent + 3)) & 0x0F) as u8;
+    !(sign | (exponent << 4) | mantissa)
+}
+
+/// Decode one ITU-T G.711 μ-law byte (`audio/pcmu`) into a 16-bit signed linear PCM sample.
+#[inline]
+pub fn ulaw_to_pcm16(u: u8) -> i16 {
+    let inv = !u;
+    let sign = inv & 0x80;
+    let exponent = ((inv >> 4) & 0x07) as i32;
+    let mantissa = (inv & 0x0F) as i32;
+    let t = ((mantissa << 3) + 0x84) << exponent;
+    let val = t - 0x84;
+    if sign != 0 {
+        (-val) as i16
+    } else {
+        val as i16
+    }
+}
+
+/// Decimate 16 kHz mono PCM16 to 8 kHz G.711 μ-law and wrap in `input_audio_buffer.append`.
+pub fn input_audio_append_ulaw_from_16k(samples_16k: &[i16]) -> String {
+    let mut ulaw = Vec::with_capacity(samples_16k.len() / 2);
+    for pair in samples_16k.chunks_exact(2) {
+        let avg = ((pair[0] as i32 + pair[1] as i32) / 2) as i16;
+        ulaw.push(pcm16_to_ulaw(avg));
+    }
+    input_audio_append_json(&ulaw)
 }
 
 /// Build `input_audio_buffer.append` with Base64-encoded 24 kHz little-endian PCM16 bytes.
@@ -754,8 +827,19 @@ pub enum RealtimeEvent {
     Other(String),
 }
 
-/// Decode a JSON text frame received from OpenAI Realtime into a `RealtimeEvent`.
+/// Decode a JSON text frame received from OpenAI Realtime into a `RealtimeEvent` (24 kHz PCM16).
 pub fn parse_realtime_event(json_text: &str) -> Result<RealtimeEvent, VoiceError> {
+    parse_realtime_event_with_format(json_text, false)
+}
+
+/// Decode a JSON text frame received from OpenAI Realtime into a `RealtimeEvent`.
+///
+/// When `pcmu` is `true`, `response.output_audio.delta` payloads are decoded from 8 kHz
+/// G.711 μ-law bytes into 8 kHz `i16` PCM samples; otherwise 24 kHz little-endian PCM16.
+pub fn parse_realtime_event_with_format(
+    json_text: &str,
+    pcmu: bool,
+) -> Result<RealtimeEvent, VoiceError> {
     let json = JsonParser::parse(json_text)?;
     let event_type = json
         .get_str("type")
@@ -771,10 +855,20 @@ pub fn parse_realtime_event(json_text: &str) -> Result<RealtimeEvent, VoiceError
                 .get_str("delta")
                 .ok_or(VoiceError::MissingField("delta"))?;
             let raw = base64_decode(b64).map_err(|_| VoiceError::InvalidBase64)?;
-            let mut samples = Vec::with_capacity(raw.len() / 2);
-            for pair in raw.chunks_exact(2) {
-                samples.push(i16::from_le_bytes([pair[0], pair[1]]));
-            }
+            let mut samples = if pcmu {
+                let mut v = Vec::with_capacity(raw.len());
+                for &u in &raw {
+                    v.push(ulaw_to_pcm16(u));
+                }
+                v
+            } else {
+                let mut v = Vec::with_capacity(raw.len() / 2);
+                for pair in raw.chunks_exact(2) {
+                    v.push(i16::from_le_bytes([pair[0], pair[1]]));
+                }
+                v
+            };
+            let _ = &mut samples;
             Ok(RealtimeEvent::AudioDelta(samples))
         }
         "response.audio_transcript.delta"
@@ -871,6 +965,20 @@ pub fn resample_24k_to_16k(src: &[i16], out: &mut Vec<i16>) {
     let rem = src.len() % 3;
     if rem > 0 {
         out.push(src[triples * 3]);
+    }
+}
+
+/// Upsample 8 kHz mono PCM16 to 16 kHz mono PCM16 via exact 1:2 linear interpolation.
+pub fn upsample_8k_to_16k(src: &[i16], out: &mut Vec<i16>) {
+    if src.is_empty() {
+        return;
+    }
+    out.reserve(src.len() * 2);
+    for i in 0..src.len() {
+        let s0 = src[i];
+        let s1 = src.get(i + 1).copied().unwrap_or(s0);
+        out.push(s0);
+        out.push(div2_round(s0 as i32 + s1 as i32));
     }
 }
 
@@ -1276,6 +1384,48 @@ mod tests {
                 .get_str("type"),
             Some("response.create")
         );
+
+        let su_pcmu = session_update_pcmu_json_with_instructions("alloy", Some("Brief."));
+        let parsed_pcmu = JsonParser::parse(&su_pcmu).unwrap();
+        let audio_p = parsed_pcmu.get("session").unwrap().get("audio").unwrap();
+        assert_eq!(
+            audio_p.get("input").unwrap().get("format").unwrap().get_str("type"),
+            Some("audio/pcmu")
+        );
+        assert_eq!(
+            audio_p.get("output").unwrap().get("format").unwrap().get_str("type"),
+            Some("audio/pcmu")
+        );
+    }
+
+    #[test]
+    fn ulaw_codec_and_pcmu_realtime_event_roundtrip() {
+        for &s in &[0i16, 128, -128, 1024, -1024, 8192, -8192, 24000, -24000] {
+            let u = pcm16_to_ulaw(s);
+            let back = ulaw_to_pcm16(u);
+            let tol = (s.abs() / 16).max(64);
+            assert!(
+                (back as i32 - s as i32).abs() <= tol as i32,
+                "ulaw roundtrip mismatch for {s}: u={u:#x} back={back}"
+            );
+        }
+        let pcm16 = [1000i16, 1000, -2000, -2000, 8000, 8000];
+        let msg = input_audio_append_ulaw_from_16k(&pcm16);
+        let parsed = JsonParser::parse(&msg).unwrap();
+        let raw_ulaw = base64_decode(parsed.get_str("audio").unwrap()).unwrap();
+        assert_eq!(raw_ulaw.len(), 3);
+        let ev_json = format!(
+            "{{\"type\":\"response.output_audio.delta\",\"delta\":\"{}\"}}",
+            base64_encode(&raw_ulaw)
+        );
+        let ev = parse_realtime_event_with_format(&ev_json, true).unwrap();
+        let RealtimeEvent::AudioDelta(samples_8k) = ev else {
+            panic!("expected AudioDelta");
+        };
+        assert_eq!(samples_8k.len(), 3);
+        let mut up = Vec::new();
+        upsample_8k_to_16k(&samples_8k, &mut up);
+        assert_eq!(up.len(), 6);
     }
 
     #[test]

@@ -316,11 +316,13 @@ struct AudioHw {
     bt_spk_queue: VecDeque<Vec<u8>>,
     bt_spk_in_flight: u8,
     bt_spk_slot: usize,
+    bt_spk_done: u32,
     tfa_present: bool,
     tfa_spk_active: bool,
     spk_queue: VecDeque<Vec<u8>>,
     spk_in_flight: u8,
     spk_slot: usize,
+    spk_done: u32,
     spk_last_done_ms: u64,
     wcnss_booted: bool,
     read_seq: u32,
@@ -365,9 +367,11 @@ impl AudioHw {
                     } else if h.opcode == ASM_DATA_EVENT_WRITE_DONE_V2 {
                         if h.src_port == ASM_RX_PORT || h.dst_port == ASM_RX_PORT {
                             self.spk_in_flight = self.spk_in_flight.saturating_sub(1);
+                            self.spk_done = self.spk_done.saturating_add(1);
                             self.spk_last_done_ms = sys::clock() / 1_000_000;
                         } else if h.src_port == ASM_BT_RX_PORT || h.dst_port == ASM_BT_RX_PORT {
                             self.bt_spk_in_flight = self.bt_spk_in_flight.saturating_sub(1);
+                            self.bt_spk_done = self.bt_spk_done.saturating_add(1);
                         }
                     }
                     if h.token != req_hdr.token {
@@ -918,13 +922,14 @@ impl AudioHw {
                 && ch.send_packet(&mut self.smem, &pkt)
             {
                 self.bt_spk_in_flight = self.bt_spk_in_flight.saturating_add(1);
-                if self.bt_write_seq == 2 || self.bt_write_seq % 40 == 0 {
+                if matches!(self.bt_write_seq, 2 | 3 | 4 | 10 | 20) || self.bt_write_seq % 40 == 0 {
                     println!(
-                        "hoki-slim: BT SPK queued #{} ({}B @ {}Hz, inflight={})",
+                        "hoki-slim: BT SPK queued #{} ({}B @ {}Hz, inflight={} done={})",
                         self.bt_write_seq,
                         chunk.len(),
                         self.bt_sco_rate,
-                        self.bt_spk_in_flight
+                        self.bt_spk_in_flight,
+                        self.bt_spk_done
                     );
                 }
             } else {
@@ -1458,9 +1463,11 @@ impl AudioHw {
             {
                 if h.src_port == ASM_RX_PORT || h.dst_port == ASM_RX_PORT {
                     self.spk_in_flight = self.spk_in_flight.saturating_sub(1);
+                    self.spk_done = self.spk_done.saturating_add(1);
                     self.spk_last_done_ms = sys::clock() / 1_000_000;
                 } else if h.src_port == ASM_BT_RX_PORT || h.dst_port == ASM_BT_RX_PORT {
                     self.bt_spk_in_flight = self.bt_spk_in_flight.saturating_sub(1);
+                    self.bt_spk_done = self.bt_spk_done.saturating_add(1);
                 }
                 continue;
             }
@@ -2915,11 +2922,13 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
         bt_spk_queue: VecDeque::new(),
         bt_spk_in_flight: 0,
         bt_spk_slot: 0,
+        bt_spk_done: 0,
         tfa_present,
         tfa_spk_active: false,
         spk_queue: VecDeque::new(),
         spk_in_flight: 0,
         spk_slot: 0,
+        spk_done: 0,
         spk_last_done_ms: 0,
         wcnss_booted: false,
         read_seq: 0,
