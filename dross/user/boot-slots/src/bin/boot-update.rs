@@ -151,8 +151,10 @@ impl Start for ThisStart<'_> {
         match self.boot.handle("booted") {
             Some(booted) => {
                 let mut word = [0u8; 16];
-                sys::channel_read(booted, &mut word, &mut [], sys::after_ms(BOOTED_WAIT_SECONDS * 1000)).is_ok()
+                let got = sys::channel_read(booted, &mut word, &mut [], sys::after_ms(BOOTED_WAIT_SECONDS * 1000));
+                update::booted_ok(&word, got.ok())
             }
+            None if vaio_service(self.boot) => false,
             None => {
                 dross_rt::thread::sleep(Duration::from_secs(TRIAL_OK_SECONDS));
                 true
@@ -203,9 +205,18 @@ const TRIAL_OK_SECONDS: u64 = 30;
 /// Inside apple-watchdog's 180 s trial window, so a confirmation is never late for it.
 const BOOTED_WAIT_SECONDS: u64 = 150;
 
+// The VAIO is the serviced i586 desktop. The marker is a value, so a
+// failed duplicate of any handle cannot make a service look standalone.
+fn vaio_service(boot: &Bootstrap) -> bool {
+    cfg!(target_arch = "x86") && (boot.value("service-start").is_some() || boot.handle("service/stop").is_some())
+}
+
 /// Settles a trial, then installs a staged image if one is pending (boot_slots::update). Sets FAILED_TRIAL when this
 /// start was a trial init never reported booted OK.
 fn apply(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>, failed_trial: &mut bool) -> Outcome<Status> {
+    if !update::apply_routes(vaio_service(boot), boot.handles.iter().map(|(name, _)| name.as_str())) {
+        return Err("incomplete VAIO boot-update grants".into());
+    }
     let mut start = ThisStart { boot };
     // Settle before waiting on the staging files: they may never come.
     let settled = update::settle(fs, &mut start)?;

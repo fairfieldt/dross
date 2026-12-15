@@ -40,6 +40,7 @@ sys.path[:0] = [str(ROOT / 'i586'), str(ROOT / 'rv64'), str(ROOT / 'desktop/tool
 from pack import pack  # noqa: E402
 import app_catalog  # noqa: E402
 import desktop_graph  # noqa: E402
+import init_conf_check  # noqa: E402
 import ship  # noqa: E402
 from vaio_programs import SYSTEM, DRIVERS  # noqa: E402
 from architecture import ARCHITECTURES  # noqa: E402
@@ -57,7 +58,12 @@ DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar
                     # The test injector (vaio/perf), root's through /dev/seat-inject.
                     ('oscar-desktop-native', 'native', 'oscar-seat-inject')]
 # Feature groups of the platform's file that only tests enable, and the programs their lines start.
-TEST_FEATURES = {'camera-fake': [('oscar-camera', 'native', 'camera-fake')]}
+TEST_FEATURES = {
+    'camera-fake': [('oscar-camera', 'native', 'camera-fake')],
+    # Separate cargo invocations. The saver and normal pcid do not need rollback authority.
+    'cms-rollback-guard': [('pcid', 'vaio-cms-flash-rollback', 'transmeta-romctl'),
+                           ('pcid', '', 'transmeta-guard-save')],
+}
 # The fonts the image carries: every font in the tree, but not the two CJK faces desktop/fonts/fetch.sh downloads
 # (16 MB each), which alone would be more than a quarter of the machine's memory.
 FONTS = [path for path in ship.FONTS if path.parent.name != 'cjk']
@@ -268,12 +274,18 @@ def main():
     parser.add_argument('--source-sha', required=True)
     parser.add_argument('--camera-fake', action='store_true',
                         help="tests only: camera-fake's test pattern as vaio-vm's camera (vaio-vm.toml [features.camera-fake])")
+    parser.add_argument('--cms-rollback-guard', action='store_true',
+                        help="VAIO qualification only: include the stock CMS rollback guard")
     args = parser.parse_args()
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
         parser.error('--source-sha must be a full lowercase Git SHA')
     if args.camera_fake and args.platform != 'vaio-vm':
         parser.error('--camera-fake is for vaio-vm: the machine has a camera of its own')
     features = {'camera-fake'} if args.camera_fake else set()
+    if args.cms_rollback_guard:
+        if args.platform != 'vaio':
+            parser.error('--cms-rollback-guard is only for the physical VAIO graph')
+        features.add('cms-rollback-guard')
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     print(f'SOURCE_SHA={args.source_sha}', flush=True)
@@ -320,6 +332,10 @@ def main():
                                    resources=f'@module/{RESOURCES_MODULE}=pack' + (' @bootimage=boot-image' if paged else ''),
                                    tailscale=False, toolkit=True, features=features,
                                    launcher_extra=f'%disk-programs={disk_id}')
+    if args.cms_rollback_guard:
+        errors = init_conf_check.check(conf)
+        if errors or 'pre-pci-check ' not in conf:
+            raise SystemExit('invalid VAIO rollback graph: ' + ' '.join(errors))
     (out / 'init.conf').write_text(conf)
     (out / 'apps.conf').write_bytes(app_catalog.apps_conf(CATALOG))
     carried = {name: path for name, path in built.items() if name not in shipped.disk_programs}
@@ -329,6 +345,9 @@ def main():
     modules.update({'init.conf': conf.encode(), 'apps.conf': app_catalog.apps_conf(CATALOG),
                     FONTS_MODULE: fonts.read_bytes(), RESOURCES_MODULE: resources.read_bytes()})
     packed = desktop_graph.launcher_packs(args.platform, modules, catalog=CATALOG, align=PAGE)
+    guard_modules = {'transmeta-romctl', 'transmeta-guard-save'}
+    if guard_modules.intersection(packed) != (guard_modules if args.cms_rollback_guard else set()) or 'normal-cms' in packed:
+        raise SystemExit('unexpected VAIO rollback modules')
     # Kernel-only, not a launcher input. Diagnostic i586/build.sh images keep text.
     packed[desktop_graph.BOOT_DISPLAY] = desktop_graph.boot_display(args.platform)
     staged = out / 'modules'
