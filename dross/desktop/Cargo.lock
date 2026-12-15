@@ -2521,6 +2521,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-diablo2"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "dross-c-runtime",
+ "dross-host",
+ "dross-rt",
+ "oscar-desktop",
+ "oscar-desktop-native",
+ "oscar-sdl3",
+]
+
+[[package]]
 name = "oscar-doom"
 version = "0.1.0"
 dependencies = [
@@ -2847,6 +2860,18 @@ dependencies = [
  "oscar-scrawl",
  "oscar-text",
  "oscar-ui",
+]
+
+[[package]]
+name = "oscar-sdl3"
+version = "0.1.0"
+dependencies = [
+ "audiod",
+ "cc",
+ "dross-c-runtime",
+ "dross-rt",
+ "oscar-desktop",
+ "oscar-desktop-native",
 ]
 
 [[package]]

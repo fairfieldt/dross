@@ -151,6 +151,7 @@ root and Linux programs, the browser and Python are on its disk (the catalog's `
 | Photobooth (`oscar-photobooth`) | native | native | native | native | native | native | native | native |
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | linux | linux | linux |
 | Quake (`oscar-quake`) | native | native | no | no | no | native | no | no |
+| Diablo II (`oscar-diablo2`) | native | native | no | native | native | native | no | no |
 | Browser (`oscar-browser-window`) | native | native | native | native | native | native | native | no |
 | Ladybird (`oscar-ladybird`) | native | native | native | native | native | native | native | no |
 | Tray (`oscar-tray`) | native | native | no | native | native | native | native | native |

@@ -23,7 +23,8 @@
 #   needs     capabilities it can't run without
 #   uses      capabilities it uses when the platform has them, and what it does without
 #   data      its folder in the user's files: { folder = NAME, from = SOURCE, into = PATH in the folder }. SOURCE is a
-#             file or directory in this repository, or `quake-data` for the player's own id1 directory (--quake-data).
+#             file or directory in this repository, or `quake-data` for the player's own id1 directory (--quake-data), or
+#             `diablo2-data` for their Diablo II files (ship.py --data diablo2 DIRECTORY).
 #             { folder = NAME } alone is a folder for what the app makes, with nothing put in it
 #   grants    transitional: files it gets as boot-image Memory, grant/PROGRAM/NAME: NAME = { module, file }
 #   values    launcher values it needs, given to the launcher on every platform
@@ -192,6 +193,17 @@ reach = ["gpu", "audio", "folder"]
 needs = ["vulkan"]
 uses = { audio = "plays silent" }
 data = { folder = "Quake", from = "quake-data", into = "id1" }
+
+[apps.diablo2]
+name = "Diablo II"
+program = "oscar-diablo2"
+runs = "native"
+size = "800x600"
+# Redivivus with its own CPU renderer, with the player's game files, saves and settings in its folder of the user's
+# files (desktop/diablo2/README.md).
+reach = ["audio", "folder"]
+uses = { audio = "plays silent" }
+data = { folder = "Diablo2", from = "diablo2-data", into = "." }
 
 [apps.browser]
 name = "Browser"
@@ -372,6 +384,15 @@ reason = "No Vulkan driver here yet: QEMU virt has no GPU, and the pinned AArch6
 
 [platforms.x86-vm.exceptions.quake]
 reason = "Needs a Vulkan driver: QEMU gives programs no GPU, and the x86 image carries only RADV, for AMD hardware."
+
+[platforms.five.exceptions.diablo2]
+reason = "The game's source knows x86, x86-64 and ARM64 only (D2Arch.h): its data layouts are not worked out for RISC-V."
+
+[platforms.phone.exceptions.diablo2]
+reason = "Not playable by touch yet: the game needs a second mouse button and keys, and the phone gives it one finger."
+
+[platforms.vaio.exceptions.diablo2]
+reason = "Not built for 32-bit x86 yet: desktop/diablo2/build-native.py makes it for AArch64 and x86-64."
 
 # Browser: Servo, one program per architecture, built outside the image (desktop/tools/browser_input.py).
 

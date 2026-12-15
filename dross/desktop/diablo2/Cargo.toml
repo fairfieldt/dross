@@ -1,0 +1,33 @@
+[package]
+name = "oscar-diablo2"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Diablo II (Redivivus) in an Oscar window"
+
+[features]
+# The program: the game and the platform layer, a native program (build-native.py).
+engine = ["dep:dross-rt", "dep:dross-host", "dep:oscar-desktop", "dep:oscar-desktop-native", "dep:oscar-sdl3", "oscar-sdl3/native", "dep:dross-c-runtime"]
+
+[dependencies]
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+oscar-desktop = { path = "../core", optional = true }
+oscar-desktop-native = { path = "../native", optional = true }
+oscar-sdl3 = { path = "../sdl3", optional = true }
+
+[target.'cfg(target_os = "dross")'.dependencies]
+dross-host = { path = "../../toolchain/host", optional = true }
+dross-c-runtime = { path = "../../toolchain/c-runtime", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
+
+[[bin]]
+name = "oscar-diablo2"
+path = "src/main.rs"
+required-features = ["engine"]
+test = false
+bench = false

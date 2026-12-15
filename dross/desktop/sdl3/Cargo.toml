@@ -1,0 +1,26 @@
+[package]
+name = "oscar-sdl3"
+version = "0.1.0"
+edition = "2024"
+license = "Zlib"
+description = "SDL 3 for native programs: its window, input and audio on Oscar"
+links = "SDL3"
+
+[features]
+# The library itself, a native build (fetch.py's source in OSCAR_SDL3_SOURCE). Without it, only input.rs, for host tests.
+native = ["dep:dross-rt", "dep:audiod", "audiod/client", "dep:oscar-desktop-native", "dep:dross-c-runtime"]
+
+[dependencies]
+oscar-desktop = { path = "../core" }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+audiod = { path = "../../user/audiod", default-features = false, optional = true }
+oscar-desktop-native = { path = "../native", optional = true }
+
+[target.'cfg(target_os = "dross")'.dependencies]
+dross-c-runtime = { path = "../../toolchain/c-runtime", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }

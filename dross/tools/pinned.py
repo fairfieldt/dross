@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import tarfile
+import tempfile
 import urllib.request
 
 
@@ -79,6 +81,32 @@ def fetch(url, sha256, dest, size=None):
         dest.unlink()
         raise ValueError(f'{dest.name}: SHA-256 {digest} or size differs from the lock ({sha256})')
     return dest
+
+
+def source_tree(url, sha256, into, prefix, prepare=None, version=''):
+    """The pinned source archive unpacked under `into`, and its top directory there (`prefix` in the archive).
+
+    prepare(tree) changes the source before anything sees it (patches); version names that change, so another one
+    gets a tree of its own. A tree appears whole or not at all, and one that is there is used again."""
+    into = Path(into)
+    tree = into / f'{prefix}-{sha256[:12]}{"-" + version if version else ""}'
+    if tree.is_dir():
+        return tree
+    into.mkdir(parents=True, exist_ok=True)
+    archive = fetch(url, sha256, into / f'{sha256[:12]}.tar.gz')
+    with tempfile.TemporaryDirectory(dir=into) as unpacked:
+        with tarfile.open(archive) as packed:
+            packed.extractall(unpacked, filter='data')
+        source = Path(unpacked) / prefix
+        if prepare:
+            prepare(source)
+        try:
+            source.rename(tree)
+        except OSError:
+            if not tree.is_dir():   # another build put it there meanwhile
+                raise
+    archive.unlink()
+    return tree
 
 
 def main(argv):

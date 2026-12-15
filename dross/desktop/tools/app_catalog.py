@@ -27,8 +27,8 @@ ARCHES = ('x86_64', 'aarch64', 'riscv64', 'i586')
 # `folder` is the app's own data folder, written `folder:NAME` with NAME its data folder (a launcher from task #2056).
 REACH = ('files', 'source', 'network', 'gpu', 'linux', 'audio', 'location', 'microphone', 'camera', 'bluetooth', 'wifi',
          'settings', 'resources', 'telemetry', 'picker', 'folder')
-# Build inputs app data can come from: the player's own Quake id1 directory.
-DATA_INPUTS = ('quake-data',)
+# Build inputs app data can come from: the player's own Quake id1 directory, and their Diablo II MPQ files.
+DATA_INPUTS = ('quake-data', 'diablo2-data')
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'bluetooth', 'linux', 'touch',
                 'phone')
 NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf',
@@ -501,6 +501,9 @@ def recipe(program, arch):
         # Native on every architecture; it loads the platform's driver module, so it needs no Mesa build.
         return Recipe([sys.executable, 'desktop/quake/build-native.py', '--arch', arch], {},
                       DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/oscar-quake')
+    if program == 'oscar-diablo2':
+        return Recipe([sys.executable, 'desktop/diablo2/build-native.py', '--arch', arch], {},
+                      DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/oscar-diablo2')
     if program == 'oscar-browser-window':
         return None
     if program in LADYBIRD_PROGRAMS:

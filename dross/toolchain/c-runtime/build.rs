@@ -153,6 +153,7 @@ fn main() {
         sources.push(fenv);
     }
     sources.push(musl.join("src/fenv/fesetround.c"));
+    sources.push(musl.join("src/fenv/feholdexcept.c"));
     sources.push(musl.join("src/time/__secs_to_tm.c"));
     for name in [
         "__tm_to_secs",
