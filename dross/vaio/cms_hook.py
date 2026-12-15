@@ -20,8 +20,9 @@ translation arena also gives up its top 60 KiB, [EF0000, EFF000), for the
 uploaded code. Nothing here reaches the laptop or writes flash.
 
 Payload contract: run at a 64-byte-aligned address inside the buffer, keep
-r8..r33 and r47, do not set a commit bit, and finish with RETURN. An event
-before that rolls the whole instruction back.
+r8..r33 and r47, and finish with RETURN. An event before that rolls back to the
+last commit and runs the x86 instruction again, so code that commits must be
+able to start over from there, with the caller's r0..r7 unchanged.
 """
 
 from __future__ import annotations

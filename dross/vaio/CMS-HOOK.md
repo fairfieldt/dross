@@ -3,7 +3,8 @@
 Status: **emulator only**. Nothing here has run on the laptop, and no tool here writes flash.
 
 The hook is one small change to the captured Sony CMS 4.3.0-9-197. With it, ring-0 x86 code can upload native
-TM5800 code to RAM and call it. Later native work, such as a RISC-V interpreter, then needs no further flash change.
+TM5800 code to RAM and call it. Later native work then needs no further flash change. The first is
+[an RV32I interpreter](RV32-NATIVE.md).
 
 ## Interface
 
@@ -25,7 +26,9 @@ Uploaded code must:
 
 - start on a 64-byte boundary, with every line published
 - keep r8–r33 and r47, and return its results in r0–r7
-- not set a commit bit, so that an event rolls the whole instruction back and runs it again
+- be safe to start again after any commit it makes, with r0–r7 still holding the caller's values: an event rolls
+  native code back to its last commit, then CMS runs the whole x86 instruction again. Code that never commits
+  meets this by itself
 - finish with a branch to `109A50`
 - pass `tm5_spacing.lint`
 
@@ -75,7 +78,8 @@ executes `0F 0A`, so it shows that the patch is harmless there, not that the hoo
 ## Not shown
 
 - Pipeline timing on silicon, beyond the spacing check.
-- Interrupts or SMIs arriving inside uploaded code. The rollback rule is based on reading CMS, not on a test.
+- Interrupts or SMIs arriving inside uploaded code. The interpreter's tests force rollbacks and resume through CMS at
+  `10B4C0`, but the rule that real events take that path is based on reading CMS.
 - 32-bit protected mode. The four cells and the handler are the same, but every test ran in real mode. The model
   can't load a protected-mode code segment yet.
 - A boot through Sony's own flash loader with the recompressed container. No model runs that loader's inflater.

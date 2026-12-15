@@ -49,6 +49,10 @@ def branch_targets(data, base, start, end):
     return out
 
 
+SHIFTS = (0x088, 0x08B, 0x090, 0x093, 0x098, 0x09B, 0x0A3, 0x0AB)
+SELECTS = {cc | form for cc in range(0x180, 0x200, 8) for form in (0, 3)}
+
+
 def uses(b):
     """(produces, consumes), each a set of (resource, kind)."""
     made, used = set(), set()
@@ -71,12 +75,17 @@ def uses(b):
             continue
         if atom in (NOP, 0x14800003):
             continue
+        kind = "shift" if low in SHIFTS else "alu"
+        # With ALU0 a literal replaces the select immediate.
+        if low in SELECTS and slot == "alu1":
+            kind = "select"
+            used.add(("flags", "select"))
         check = low < 0x40
         if not check:
-            made.add((d, "alu"))
-        used.add((x, "check" if check else "alu"))
+            made.add((d, kind))
+        used.add((x, "check" if check else kind))
         if not low & 3:
-            used.add((y, "check" if check else "alu"))
+            used.add((y, "check" if check else kind))
         if 0x170 <= low < 0x178 or 0x160 <= low < 0x168 or 0x1E0 <= low < 0x1E4 or 0x1F0 <= low < 0x1F4:
             made.add(("flags", "alu"))
     if b.memory is not None and b.memory & 0x1FFFFFFF != 0x03B00600:
@@ -88,7 +97,7 @@ def uses(b):
             used.add((y, "sync"))
             used.add(("mode", "sync"))
         elif op in (0x40, 0x50):
-            made.add((d, "load"))
+            made.add((d, "load" if atom & 3 == 3 else "part"))
             used.add((y, "address"))
         elif op in (0x43, 0x53):
             made.add((d, "load"))
@@ -105,8 +114,11 @@ def uses(b):
 NOP = 0x14B00000
 
 
-def pairs(items, joins=()):
-    """Yield (kind, distance, producer pc, consumer pc) along straight-line code."""
+def pairs(items, joins=(), executed=False):
+    """Yield (kind, distance, producer pc, consumer pc).
+
+    Static code stops at joins and jumps. An executed stream has neither.
+    """
     live = {}
     for i, (pc, b) in enumerate(items):
         if b is None or pc in joins:
@@ -124,27 +136,57 @@ def pairs(items, joins=()):
             if resource not in (62, 63):
                 live[resource] = i, pc, source
         # Control leaves here. A conditional branch may fall through.
-        if b.branch is not None and b.branch >> 29 not in (1, 3, 5, 7):
+        if not executed and b.branch is not None and b.branch >> 29 not in (1, 3, 5, 7):
             live.clear()
 
 
-def survey(cms):
-    """Minimum distance and an example for every kind."""
+def survey(cms, examples=3):
+    """Closest distance seen at least a few times, for every kind.
+
+    The sweep crosses a little embedded data, so one close pair is not evidence.
+    """
     joins = branch_targets(cms, BASE, BASE, CODE_END)
-    best = {}
+    seen = {}
     for kind, distance, a, b in pairs(bundles(cms, BASE, BASE, CODE_END), joins):
-        old = best.get(kind)
-        if old is None or distance < old[0]:
-            best[kind] = distance, a, b, 1
-        elif distance == old[0]:
-            best[kind] = *old[:3], old[3] + 1
+        seen.setdefault(kind, {}).setdefault(distance, []).append((a, b))
+    best = {}
+    for kind, found in seen.items():
+        for distance in sorted(found):
+            if len(found[distance]) >= examples or distance == max(found):
+                best[kind] = distance, *found[distance][0], len(found[distance])
+                break
     return best
 
 
+def forms(cms):
+    """Every (bundle form, slot, operation) that the CMS uses at least a few times."""
+    count = {}
+    for _, b in bundles(cms, BASE, BASE, CODE_END):
+        for key in form_keys(b) if b else ():
+            count[key] = count.get(key, 0) + 1
+    return {key for key, n in count.items() if n >= 3}
+
+
+def form_keys(b):
+    form = b.words[1] >> 29 & 3
+    if not form:
+        form = "branch4" if b.branch is not None else "literal4"
+    keys = []
+    for slot, raw in b.alu:
+        op = (raw if slot == "alu1" else raw & 0x1FFFFFFF) >> 20
+        keys.append((form, slot, op, raw & 3 if not op & 3 else None))
+    if b.memory is not None:
+        atom = b.memory & 0x1FFFFFFF
+        space = atom >> 8 & 63 if atom >> 20 in (0x40, 0x50) else atom >> 14 & 63
+        keys.append((form, "lsu", atom >> 20, atom & 3, space, b.commit))
+    return keys
+
+
 def lint(code, base, best):
-    """Violations in a hand-written fragment."""
+    """Violations in a hand-written fragment, or in a list of executed bundles."""
     bad = []
-    for kind, distance, a, b in pairs(bundles(code, base, base, base + len(code))):
+    items = code if isinstance(code, list) else bundles(code, base, base, base + len(code))
+    for kind, distance, a, b in pairs(items, executed=isinstance(code, list)):
         if kind not in best:
             bad.append((hex(a), hex(b), kind, distance, "never seen"))
         elif distance < best[kind][0]:
