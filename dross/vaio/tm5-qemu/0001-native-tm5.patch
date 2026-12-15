@@ -194,7 +194,7 @@ diff --git a/hw/i386/vaio.c.inc b/hw/i386/vaio.c.inc
 new file mode 100644
 --- /dev/null
 +++ b/hw/i386/vaio.c.inc
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,210 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#include "hw/vaio.h"
 +#include "hw/rtc/mc146818rtc.h"
@@ -327,26 +327,12 @@ new file mode 100644
 +    host->config[0x4f] = 4;
 +    pci_set_word(host->config + 0x2c, 0x104d);
 +    pci_set_word(host->config + 0x2e, 0x80ec);
-+    pci_set_word(isa->config, 0x10b9);
-+    pci_set_word(isa->config + 2, 0x1533);
-+    pci_set_word(isa->config + 0x2c, 0x104d);
-+    pci_set_word(isa->config + 0x2e, 0x80ec);
++    vaio_isa_reset(isa->config);
 +    vaio_ide_reset(ide->config);
 +    vaio_pmu_reset(pmu->config);
 +    for (unsigned i = 0; i < sizeof(vaio_cmos); i++) {
 +        mc146818rtc_set_cmos_data(rtc, 0x10 + i, vaio_cmos[i]);
 +    }
-+}
-+
-+/* C1MSX XP captured 1401h at BAR4. Preserve that assignment when the
-+ * generic BIOS allocator clears it. Sizing probes remain functional.
-+ * This models the observed resource, not general ALi BAR allocation. */
-+static void vaio_ide_write(PCIDevice *dev, uint32_t addr, uint32_t val, int len)
-+{
-+    if (addr == 0x20 && len == 4 && !(val & ~0xfu)) {
-+        val = 0x1401;
-+    }
-+    pci_default_write_config(dev, addr, val, len);
 +}
 +
 +static void vaio_mem_write(PCIDevice *dev, uint32_t addr, uint32_t val, int len)
@@ -423,10 +409,12 @@ diff --git a/include/hw/vaio.h b/include/hw/vaio.h
 new file mode 100644
 --- /dev/null
 +++ b/include/hw/vaio.h
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,106 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#ifndef HW_VAIO_H
 +#define HW_VAIO_H
++
++#include "hw/pci/pci_device.h"
 +
 +/* G E09A5..E0D87 probes the first page at these two offsets. */
 +static const uint32_t vaio_geometry_alias[] = { 32U << 20, 128U << 20 };
@@ -458,10 +446,20 @@ new file mode 100644
 +
 +/* PCI identification and resources from XP Pci.bin. The i386 machine
 + * has a PIIX IDE function behind this profile. */
++static inline void vaio_isa_reset(uint8_t *cfg)
++{
++    stl_le_p(cfg, 0x153310b9);
++    stw_le_p(cfg + 6, 0x0200);
++    stl_le_p(cfg + 8, 0x06010000);
++    cfg[0x0e] = 0x80;
++    stl_le_p(cfg + 0x2c, 0x80ec104d);
++}
++
 +static inline void vaio_ide_reset(uint8_t *cfg)
 +{
 +    stl_le_p(cfg, 0x522910b9);
-+    stw_le_p(cfg + 8, 0xa0c4);
++    stw_le_p(cfg + 6, 0x0280);
++    stl_le_p(cfg + 8, 0x0101a0c4);
 +    stl_le_p(cfg + 0x2c, 0x80ec104d);
 +    stl_le_p(cfg + 0x20, 0x1401);
 +    cfg[0x3d] = 1;
@@ -471,16 +469,28 @@ new file mode 100644
 +    cfg[0x58] = 2;
 +}
 +
++/* C1MSX XP captured 1401h at BAR4. Preserve that assignment when the
++ * generic BIOS allocator clears it. Sizing probes remain functional.
++ * This models the observed resource, not general ALi BAR allocation. */
++static inline void vaio_ide_write(PCIDevice *dev, uint32_t addr, uint32_t val, int len)
++{
++    if (addr == 0x20 && len == 4 && !(val & ~0xfu)) {
++        val = 0x1401;
++    }
++    pci_default_write_config(dev, addr, val, len);
++}
++
 +static inline bool vaio_pmu_w1c(unsigned r)
 +{
 +    return r == 0x42 || r == 0x43 || (r >= 0x48 && r <= 0x4b) ||
 +           r == 0x4d || (r >= 0x51 && r <= 0x53);
 +}
 +
-+/* M7101 matching the early Phoenix path. The PCI framework initializes the
-+ * header separately on the i386 machine. */
++/* M7101 matching the early Phoenix path. */
 +static inline void vaio_pmu_reset(uint8_t *cfg)
 +{
++    stl_le_p(cfg, 0x710110b9);
++    stl_le_p(cfg + 8, 0);
 +    cfg[0x41] = 0x40;
 +    cfg[0xb5] = 0x0e;
 +    cfg[0x80] = cfg[0xd1] = 0;
@@ -594,11 +604,14 @@ diff --git a/configs/devices/tm5-softmmu/default.mak b/configs/devices/tm5-softm
 new file mode 100644
 --- /dev/null
 +++ b/configs/devices/tm5-softmmu/default.mak
-@@ -0,0 +1,4 @@
+@@ -0,0 +1,7 @@
 +CONFIG_ISA_BUS=y
 +CONFIG_I8257=y
 +CONFIG_I8259=y
 +CONFIG_PCKBD=y
++CONFIG_PCI=y
++CONFIG_IDE_PIIX=y
++CONFIG_VGA_PCI=y
 diff --git a/hw/tm5/meson.build b/hw/tm5/meson.build
 new file mode 100644
 --- /dev/null
@@ -697,7 +710,7 @@ diff --git a/hw/tm5/vaio.c b/hw/tm5/vaio.c
 new file mode 100644
 --- /dev/null
 +++ b/hw/tm5/vaio.c
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,237 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Offline Sony TM5800 experiments. Only the known four-bank capture. */
 +#include "qemu/osdep.h"
@@ -709,6 +722,10 @@ new file mode 100644
 +#include "hw/core/irq.h"
 +#include "hw/dma/i8257.h"
 +#include "hw/intc/i8259.h"
++#include "hw/ide/pci.h"
++#include "hw/ide/piix.h"
++#include "hw/pci/pci_host.h"
++#include "system/reset.h"
 +#include "hw/vaio-ec.h"
 +#include "hw/vaio.h"
 +#include "hw/isa/isa.h"
@@ -726,6 +743,73 @@ new file mode 100644
 +{
 +    SonyMachineState *ms = opaque;
 +    ms->intr = level != 0;
++}
++
++/* This is the external bus. The recovered CMS implements the integrated
++ * Transmeta functions internally. Native instruction memory, including
++ * the generated block pool, must stay outside the PCI address space. */
++typedef struct {
++    PCIHostState parent;
++    MemoryRegion memory;
++    bool intx[PCI_NUM_PINS];
++} VaioHost;
++
++static int vaio_map_irq(PCIDevice *dev, int pin)
++{
++    return pin;
++}
++
++static void vaio_intx(void *opaque, int pin, int level)
++{
++    VaioHost *host = opaque;
++    host->intx[pin] = level != 0;
++}
++
++static void vaio_host_realize(DeviceState *dev, Error **errp)
++{
++    VaioHost *host = (VaioHost *)dev;
++    memory_region_init(&host->memory, OBJECT(host), "vaio.pci", 1ULL << 32);
++    host->parent.bus = pci_register_root_bus(dev, "pci.0", vaio_intx, vaio_map_irq,
++                                            host, &host->memory, get_system_io(),
++                                            0, PCI_NUM_PINS, TYPE_PCI_BUS);
++}
++
++static void vaio_host_class_init(ObjectClass *oc, const void *data)
++{
++    DEVICE_CLASS(oc)->realize = vaio_host_realize;
++    DEVICE_CLASS(oc)->user_creatable = false;
++}
++
++static const TypeInfo vaio_pci_types[] = {
++    {
++        .name = "vaio-tm5-host",
++        .parent = TYPE_PCI_HOST_BRIDGE,
++        .instance_size = sizeof(VaioHost),
++        .class_init = vaio_host_class_init,
++    }
++};
++DEFINE_TYPES(vaio_pci_types)
++
++static void vaio_storage_reset(void *opaque)
++{
++    PCIDevice *ide = opaque;
++    vaio_ide_reset(ide->config);
++}
++
++static PCIBus *vaio_pci_init(void)
++{
++    DeviceState *host = qdev_new("vaio-tm5-host");
++    PCIBus *bus;
++    PCIDevice *ide;
++
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(host), &error_fatal);
++    bus = PCI_HOST_BRIDGE(host)->bus;
++    pci_create_simple(bus, PCI_DEVFN(0x0c, 0), "VGA");
++    ide = pci_create_simple(bus, PCI_DEVFN(0x10, 0), TYPE_PIIX3_IDE);
++    pci_ide_create_devs(ide);
++    ide->config_write = vaio_ide_write;
++    qemu_register_reset(vaio_storage_reset, ide);
++    return bus;
 +}
 +
 +/* Post-setup fixture inferred from LongRun and PCI, not reset defaults. */
@@ -816,7 +900,6 @@ new file mode 100644
 +    }
 +    s = cpu_env(cpu_create(ms->cpu_type));
 +    s->sony = g_new0(SonyTM5, 1);
-+    vaio_ide_reset(s->sony->ide);
 +    s->sony->config_override = ((SonyMachineState *)ms)->supplied >= 4;
 +    memcpy(s->sony->config, native_config((SonyMachineState *)ms),
 +           sizeof(s->sony->config));
@@ -845,6 +928,7 @@ new file mode 100644
 +    isa_bus_register_input_irqs(isa, i8259_init(isa, qemu_allocate_irq(vaio_intr, ms, 0)));
 +    i8257_dma_init(OBJECT(ms), isa, false);
 +    vaio_keyboard_init(ms, I8042(isa_create_simple(isa, TYPE_I8042)));
++    s->sony->pci = vaio_pci_init();
 +}
 +
 +static void vaio_class_init(MachineClass *mc)
@@ -853,6 +937,7 @@ new file mode 100644
 +    mc->default_cpu_type = TYPE_TM5_CPU;
 +    mc->init = vaio_init;
 +    mc->max_cpus = 1;
++    mc->block_default_type = IF_IDE;
 +    mc->no_floppy = true;
 +    mc->no_cdrom = true;
 +    mc->no_parallel = true;
@@ -1036,7 +1121,7 @@ diff --git a/target/tm5/cpu.h b/target/tm5/cpu.h
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/cpu.h
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,108 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#ifndef TM5_CPU_H
 +#define TM5_CPU_H
@@ -1109,9 +1194,14 @@ new file mode 100644
 +    bool csr_valid[64], local_valid[256], irlo_valid, irhi_valid;
 +    bool seeded;
 +    GChecksum *path;
-+    uint8_t ide[256];
++    PCIBus *pci;
 +    uint16_t fp_control;
 +    uint32_t fp_status;
++    struct {
++        uint32_t r[64], flags, link, ip, eflags, from, local84, local85;
++        uint64_t initialized;
++        bool link_valid, valid84, valid85;
++    } output;
 +} SonyTM5;
 +
 +typedef struct CPUArchState {
@@ -1144,7 +1234,7 @@ diff --git a/target/tm5/execute.c b/target/tm5/execute.c
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/execute.c
-@@ -0,0 +1,736 @@
+@@ -0,0 +1,777 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Recovered TM5 integer bundles. Evaluate against old state before publication. */
 +#include "qemu/osdep.h"
@@ -1762,6 +1852,32 @@ new file mode 100644
 +         reg(s, 34) != 0x100000 || reg(s, 49) != 0x100010)) {
 +        finish(s, "dram-profile", 2);
 +    }
++    if (s->sony && s->pc == 0xa2760 && a == 0x45000000 && b == 0x4207a4ff && reg(s, 36)) {
++        SonyTM5 *v = s->sony;
++        uint32_t from = reg(s, 36);
++        if (s->pending || v->mode != 0x1ffd || v->local[0xa4] != v->ext[48] ||
++            from < v->pool_base || from >= v->pool_end || from != v->csr[59] ||
++            v->output.ip > from || from - v->output.ip > 256) {
++            finish(s, "output-context", 2);
++        }
++        memcpy(s->r, v->output.r, sizeof(s->r));
++        s->initialized = v->output.initialized;
++        s->flags = v->output.flags;
++        s->link = v->output.link;
++        s->link_valid = v->output.link_valid;
++        v->local[0x84] = v->output.local84;
++        v->local[0x85] = v->output.local85;
++        v->local_valid[0x84] = v->output.valid84;
++        v->local_valid[0x85] = v->output.valid85;
++        v->csr[0] = v->output.eflags;
++        v->csr[59] = v->output.from;
++        v->ext[59] = v->output.ip;
++        v->ext[56] = s->pc;
++        put(s, &t, 48, 30);
++        t.pc = 0x11a8a0;
++        fprintf(stderr, "trap %08x %08x %08x 30\n", s->pc, v->output.ip, t.pc);
++        goto publish;
++    }
 +    if (s->sony && s->pc == SONY_IRAM + 0x940 && a == 0xaa80012e &&
 +        b == 0x8235dd00 && c == 0x4680248b && d == 0x03b00600 && reg(s, 29) == 1) {
 +        /* Roll back to the preceding commit. This exact interval writes
@@ -1855,6 +1971,21 @@ new file mode 100644
 +        }
 +        s->pending = 0;
 +        s->commits++;
++        if (s->sony && s->pc >= s->sony->pool_base && s->pc < s->sony->pool_end) {
++            SonyTM5 *v = s->sony;
++            v->output.ip = s->pc;
++            memcpy(v->output.r, s->r, sizeof(s->r));
++            v->output.initialized = s->initialized;
++            v->output.flags = s->flags;
++            v->output.link = s->link;
++            v->output.link_valid = s->link_valid;
++            v->output.local84 = v->local[0x84];
++            v->output.local85 = v->local[0x85];
++            v->output.valid84 = v->local_valid[0x84];
++            v->output.valid85 = v->local_valid[0x85];
++            v->output.eflags = v->csr[0];
++            v->output.from = v->csr[59];
++        }
 +        if (s->sony && s->pc == SONY_IRAM + 0x8b8) {
 +            SonyTM5 *v = s->sony;
 +            memcpy(v->lookup.r, s->r, sizeof(s->r));
@@ -1900,10 +2031,12 @@ diff --git a/target/tm5/sony.c.inc b/target/tm5/sony.c.inc
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/sony.c.inc
-@@ -0,0 +1,2885 @@
+@@ -0,0 +1,2955 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Sony CMS integer, local instruction store and identity-mapped guest ROM. */
 +#include "hw/vaio.h"
++#include "hw/pci/pci_host.h"
++#include "qemu/main-loop.h"
 +static bool sony_condition(CPUTM5State *s, unsigned cc)
 +{
 +    uint32_t f = s->sony->csr[0];
@@ -2111,25 +2244,48 @@ new file mode 100644
 +    if (op == 0x068 && slot1 && t->divide) {
 +        return true;
 +    }
-+    if ((op == 0x0d6 || op == 0x0d2) && (w & 255) == 1 && !slot1 &&
-+        ((s->pc >= 0xee570 && s->pc <= 0xee5e8) || (s->pc >= 0xee6d0 && s->pc <= 0xee748))) {
-+        if (literal >> 20 != 0x068 || (literal & 3) != 2 || *has_literal || !v->csr_valid[0]) {
++    /* N 98710 handles DIV r/m32 via a restoring loop unrolled for
++     * 8, 16 or 32 significant bits. The 068 partner produces remainder. */
++    if (s->pc == 0x98728 && w == 0x0380280b) {
++        if (reg(s, 2) >= reg(s, 40)) {
++            finish(s, "divide-range", 2);
++        }
++        return true;
++    }
++    if (s->pc == 0x98740 && w == 0x09590001) {
++        if (!v->csr_valid[0] || t->csr_write) {
++            finish(s, "divide-input", 2);
++        }
++        a = reg(s, x) & 255;
++        t->csr_write = true;
++        t->csr = 0;
++        t->csr_value = (v->csr[0] & ~1U) | (a >> 7);
++        put(s, t, d, (a << 1) & 255);
++        return true;
++    }
++    if ((op & ~7) == 0x0d0 && (op & 3) && (w & 255) == 1 && !slot1 &&
++        ((s->pc >= 0xee570 && s->pc <= 0xee5e8) || (s->pc >= 0xee6d0 && s->pc <= 0xee748) ||
++         (s->pc >= 0x98748 && s->pc <= 0x98950))) {
++        unsigned width = 8U << ((op & 3) - 1);
++        uint32_t mask = (1ULL << width) - 1;
++        if (literal >> 20 != 0x068 || (literal & 3) != (op & 3) ||
++            *has_literal || !v->csr_valid[0]) {
 +            finish(s, "divide-pair", 2);
 +        }
-+        uint32_t divisor = reg(s, (literal >> 2) & 63) & 65535;
-+        uint32_t rem = reg(s, (literal >> 8) & 63) & 65535;
++        uint32_t divisor = reg(s, (literal >> 2) & 63) & mask;
++        uint64_t rem = reg(s, (literal >> 8) & 63) & mask;
 +        if (rem >= divisor) {
 +            finish(s, "divide-range", 2);
 +        }
 +        rem = 2 * rem + (v->csr[0] & 1);
 +        put(s, t, (literal >> 14) & 63, rem >= divisor ? rem - divisor : rem);
-+        a = reg(s, x) & 65535;
-+        if (op == 0x0d6) {
++        a = reg(s, x) & mask;
++        if (op & 4) {
 +            t->csr_write = true;
 +            t->csr = 0;
-+            t->csr_value = (v->csr[0] & ~1U) | (a >> 15);
++            t->csr_value = (v->csr[0] & ~1U) | (a >> (width - 1));
 +        }
-+        put(s, t, d, ((a << 1) & 65535) | (rem >= divisor));
++        put(s, t, d, ((a << 1) & mask) | (rem >= divisor));
 +        t->divide = true;
 +        return true;
 +    }
@@ -3012,7 +3168,7 @@ new file mode 100644
 +        }
 +        put(s, t, d, a);
 +    } else if (((op == 0x104 || op == 0x10c || op == 0x134) && k == 1) ||
-+               (generated && op == 0x10d && !(w & 255)) ||
++               (generated && (op == 0x105 || (op == 0x10d && !(w & 255)))) ||
 +               ((generated || (d == 36 && x == 28)) &&
 +                (op == 0x0c5 || op == 0x0f5) && (w & 255) == 1) ||
 +               (op == 0x135 && (d == 62 || generated))) {
@@ -3024,7 +3180,7 @@ new file mode 100644
 +            finish(s, "unmodeled-csr", 2);
 +        }
 +        a = reg(s, x) & 255;
-+        b = unary ? 1 : (op == 0x135 || op == 0x10d) ? w & 255 : reg(s, y) & 255;
++        b = unary ? 1 : (op == 0x135 || op == 0x105 || op == 0x10d) ? w & 255 : reg(s, y) & 255;
 +        sum = sub ? a - b : a + b + ((op == 0x10c || op == 0x10d) && (v->csr[0] & 1));
 +        carry = unary ? v->csr[0] & 1 : sum > 255;
 +        sum &= 255;
@@ -3200,18 +3356,42 @@ new file mode 100644
 +    return result;
 +}
 +
++static bool sony_pci_external(uint32_t p)
++{
++    unsigned devfn = (p >> 8) & 255;
++    return devfn != 0x38 && devfn != 0x88;
++}
++
++static uint32_t sony_pci_access(CPUTM5State *s, Delta *t, bool apply)
++{
++    unsigned mask = t->pci_enable;
++    unsigned shift = ctz32(mask);
++    unsigned len = ctpop32(mask);
++    uint32_t p = t->pci_address + shift;
++
++    if (len == 3 || (p & (len - 1)) || mask != (((1U << len) - 1) << shift)) {
++        finish(s, "pci-lanes", 2);
++    }
++    if (!apply) {
++        return 0;
++    }
++    BQL_LOCK_GUARD();
++    if (t->pci_write) {
++        pci_data_write(s->sony->pci, p, t->pci_value >> (8 * shift), len);
++    }
++    return (pci_data_read(s->sony->pci, p, len) & ((1ULL << (8 * len)) - 1)) << (8 * shift);
++}
++
 +static uint8_t *sony_pci_byte(CPUTM5State *s, uint32_t p)
 +{
 +    SonyTM5 *v = s->sony;
 +    unsigned r = p & 255;
 +    switch (p & ~255U) {
 +    case 0x80003800U:
-+        return v->isa_valid[r] ? &v->isa[r] : NULL;
-+    case 0x80008000U:
-+        return r == 4 || r == 0x50 ? &v->ide[r] : NULL;
++        return r < 0x10 || v->isa_valid[r] ? &v->isa[r] : NULL;
 +    case 0x80008800U:
 +        /* M7101 setup table after POST 0F. */
-+        if (v->pmu_valid[r] || (r >= 0x40 && r <= 0x4f) ||
++        if (r < 0x10 || v->pmu_valid[r] || (r >= 0x40 && r <= 0x4f) ||
 +            (r >= 0x51 && r <= 0x54) || r == 0x63 || r == 0x66 || r == 0x67 ||
 +            (r >= 0x6b && r <= 0x73) || (r >= 0x75 && r <= 0x79) ||
 +            r == 0x7b || r == 0x7f || r == 0x81 || r == 0x84 || r == 0xb1 ||
@@ -3277,7 +3457,7 @@ new file mode 100644
 +            return true;
 +        }
 +        if ((op == 0x100 || op == 0x108 || op == 0x140) && k &&
-+            (!x || (w == 0x1402014e && d == 8))) {
++            (!x || (op == 0x140 && x == 1 && y == 19))) {
 +            value = sony_read(s, t, reg(s, y), 1U << (k - 1));
 +            put(s, t, d, k == 3 || d == 62 ? value :
 +                value | (reg(s, d) & ~(k == 1 ? 255U : 65535U)));
@@ -3520,9 +3700,9 @@ new file mode 100644
 +        }
 +        return true;
 +    }
-+    if ((op == 0xd4 || op == 0xdc) && !x && d == 26 && k == 3) {
++    if ((op == 0xd4 || op == 0xdc) && !x && d == 26 && (k == 2 || k == 3)) {
 +        a = reg(s, y) - ((op & 8) ? 4 : 0);
-+        if (a != 0xcf8 && a != 0xcfc) {
++        if (!(k == 3 && a == 0xcf8) && (a < 0xcfc || a > 0xd00 - (1U << (k - 1)))) {
 +            finish(s, "unmodeled-port", 2);
 +        }
 +        return true;
@@ -3766,7 +3946,8 @@ new file mode 100644
 +        put(s, t, d, (a & ~4095U) | 0x19);
 +        return true;
 +    }
-+    if ((w == 0x0089f0b9 || w == 0x008bb0b9) && s->pc >= 0xff000 && s->pc <= 0x106000) {
++    if (((w == 0x0089f0b9 || w == 0x008bb0b9) && s->pc >= 0xff000 && s->pc <= 0x106000) ||
++        (w == 0x0089f089 && s->pc == 0xbbf18)) {
 +        a = reg(s, y);
 +        sony_read(s, t, a, 1);
 +        t->fetch = false;
@@ -3859,22 +4040,35 @@ new file mode 100644
 +            (control & ~15U) != (t->pci_write ? 0xb0 : 0xa0)) {
 +            finish(s, "pci-command", 2);
 +        }
-+        if (!v->cfg_valid[11] || (selector & 3) || !(selector >> 11) ||
-+            ((selector >> 11) & ((selector >> 11) - 1))) {
++        /* N A4850/A4A78 map slots 0..20 onto IDSEL bits 11..31,
++         * slot 21 onto bit 11, and slots 22..31 onto no line. The
++         * integrated functions at 00:00.x are handled by CMS itself. */
++        uint32_t cf8 = ldl_le_p(s->data + 0x2220a0);
++        unsigned slot = (cf8 >> 11) & 31;
++        unsigned idsel = slot == 21 ? 11 : 11 + slot;
++        uint32_t expected = (idsel < 32 ? 1U << idsel : 0) | (cf8 & 0x7fc);
++        if (!v->cfg_valid[11] || selector != expected ||
++            (cf8 & 0xffff0003U) != 0x80000000U) {
 +            finish(s, "pci-select", 2);
 +        }
-+        t->pci_address = 0x80000000U | (__builtin_ctz(selector >> 11) << 11) |
-+                         (selector & 0x7fc);
++        t->pci_address = cf8;
 +        t->pci_value = t->pci_write ? reg(s, x) : 0;
-+        for (i = 0; i < 4; i++) {
-+            if (t->pci_enable & (1u << i)) {
-+                uint32_t p = t->pci_address + i;
-+                const uint8_t *cfg = sony_pci_byte(s, p);
-+                if (!cfg) {
-+                    finish(s, "pci-config", 2);
-+                }
-+                if (!t->pci_write) {
-+                    t->pci_value |= (uint32_t)*cfg << (8 * i);
++        if (sony_pci_external(t->pci_address)) {
++            uint32_t data = sony_pci_access(s, t, !t->pci_write);
++            if (!t->pci_write) {
++                t->pci_value = data;
++            }
++        } else {
++            for (i = 0; i < 4; i++) {
++                if (t->pci_enable & (1u << i)) {
++                    uint32_t p = t->pci_address + i;
++                    const uint8_t *cfg = sony_pci_byte(s, p);
++                    if (!cfg) {
++                        finish(s, "pci-config", 2);
++                    }
++                    if (!t->pci_write) {
++                        t->pci_value |= (uint32_t)*cfg << (8 * i);
++                    }
 +                }
 +            }
 +        }
@@ -4001,7 +4195,9 @@ new file mode 100644
 +        t->high = merged >> 32;
 +        return true;
 +    }
-+    if ((op == 0x40 || op == 0x50 || op == 0x58) && (x == 32 || x == 48 || x == 49) && k) {
++    if ((op == 0x40 || op == 0x50 || op == 0x58) && k &&
++        (x == 32 || x == 48 || x == 49 ||
++         (x == 56 && op == 0x40 && k == 2 && (s->pc == 0x103b70 || s->pc == 0x103c90)))) {
 +        a = reg(s, y);
 +        n = 1U << (k - 1);
 +        if (op == 0x58) {
@@ -4249,15 +4445,19 @@ new file mode 100644
 +        fprintf(stderr, "native %08x %08x\n", s->pc, t->pc);
 +    }
 +    if (t->pci_write) {
++        bool external = sony_pci_external(t->pci_address);
++        uint32_t data = external ? sony_pci_access(s, t, true) : 0;
 +        for (unsigned i = 0; i < 4; i++) {
 +            if (t->pci_enable & (1u << i)) {
 +                uint32_t p = t->pci_address + i;
 +                uint8_t *cfg = sony_pci_byte(s, p);
 +                uint8_t byte = t->pci_value >> (8 * i);
-+                *cfg = (p & ~255U) == 0x80008800U && vaio_pmu_w1c(p & 255) ?
-+                    *cfg & ~byte : byte;
++                if (!external && ((p & 255) >= 0x10 || (p & 255) == 4)) {
++                    *cfg = (p & ~255U) == 0x80008800U && vaio_pmu_w1c(p & 255) ?
++                        *cfg & ~byte : byte;
++                }
 +                fprintf(stderr, "pci-write %08x %08x %02x\n",
-+                        s->pc, p, *cfg);
++                        s->pc, p, external ? (data >> (8 * i)) & 255 : *cfg);
 +            }
 +        }
 +    } else if (t->pci_enable) {
@@ -4617,6 +4817,7 @@ new file mode 100644
 +    v->special[12] = 0x2a00 & 0xfffff5ffU;
 +    v->special[54] = 6;
 +    v->cfg[0x15] = 0x480;
++    vaio_isa_reset(v->isa);
 +    vaio_pmu_reset(v->pmu);
 +    memcpy(v->cmos + 0x10, vaio_cmos, sizeof(vaio_cmos));
 +    /* Fixed guest RTC sample from the i386 comparison run. No ticking. */
