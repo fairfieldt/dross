@@ -27,6 +27,7 @@ fn run(
         || b.value("pci-config") != Some("ports")
         || match (mode, b.value("dross-boot-slot")) {
             (guardian_report::Mode::Qualify, Some("trial")) => false,
+            (guardian_report::Mode::WriterWithheld, Some("trial")) => false,
             (guardian_report::Mode::Resident, Some("boot" | "previous" | "trial")) => false,
             _ => true,
         }
@@ -53,14 +54,24 @@ fn run(
     let (receive, send) = sys::channel_create().ok()?;
     let producer = sys::dup(send, rights::WRITE | rights::TRANSFER).ok()?;
     sys::close(send).ok()?;
+    let operation = if mode.is_writer() {
+        "first-write"
+    } else {
+        "rollback-guard"
+    };
     let seed = Builder::default()
         .handle("pci-config", ports)
         .handle("system-rom", rom)
         .handle("evidence", producer)
-        .value("operation", "rollback-guard")
+        .value("operation", operation)
         .value("guardian-mode", mode.as_str())
         .value("guardian-nonce", &nonce_text)
         .value("guardian-slot", b.value("dross-boot-slot")?);
+    let seed = if mode == guardian_report::Mode::WriterWithheld {
+        seed.value("write-authorization", "WITHHELD")
+    } else {
+        seed
+    };
     let process = bootstrap::spawn(image, "transmeta-romctl", seed, u64::MAX).ok()?;
     // Waiting on the process, not a ready word, guarantees the ports and
     // ROM are no longer in use. No exit, nonzero exit or bad evidence halts.
@@ -69,7 +80,9 @@ fn run(
     if exit != Ok(0) {
         return None;
     }
-    let frame = guardian_report::receive(mode, &nonce, |buf| sys::channel_read(receive, buf, &mut [], 0))?;
+    let frame = guardian_report::receive(mode, &nonce, |buf| {
+        sys::channel_read(receive, buf, &mut [], 0)
+    })?;
     sys::close(receive).ok()?;
 
     // A fresh unidirectional endpoint. The kernel copies the complete frame

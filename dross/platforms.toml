@@ -220,6 +220,20 @@ install = "vaio-dross"
 run = "vaio-dross"
 ssh_key = "unix/target/i586/test-client"
 
+[targets.vaio-cms-writer-withheld]
+tree = "vaio"
+machine = "vaio"
+description = "Sony VAIO CMS first-writer qualification: exact writer with authorization withheld"
+image = "vaio"
+args = ["--cms-first-write", "withheld"]
+install = "vaio-dross"
+run = "vaio-writer-trial"
+ssh_key = "unix/target/i586/test-client"
+
+# Deliberately unavailable to normal build/run commands. The controller creates
+# an authorization-bound build only after explicit human approval; no checked-in
+# target exposes the write token.
+
 # The virtual machines. run = "vm": tools/vm_session.py boots the build under QEMU on vm.host and leaves it running,
 # ready once the launcher has listed the catalog's apps and started the terminal; `stop` ends it as a shell's reboot
 # would (through powerd), and QEMU exits at the reset. There is nothing to install: the image is the build, and each

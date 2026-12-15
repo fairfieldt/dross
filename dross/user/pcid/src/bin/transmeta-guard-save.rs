@@ -26,23 +26,23 @@ fn save(boot: &Bootstrap) -> Result<(), &'static str> {
     {
         return Err("unexpected bootstrap");
     }
-    let mode = guardian_report::Mode::parse(
-        boot.value("guardian-mode").ok_or("missing mode")?,
-    )
-    .ok_or("invalid mode")?;
-    let nonce = guardian_report::parse_nonce(
-        boot.value("guardian-nonce").ok_or("missing nonce")?,
-    )
-    .ok_or("invalid nonce")?;
+    let mode = guardian_report::Mode::parse(boot.value("guardian-mode").ok_or("missing mode")?)
+        .ok_or("invalid mode")?;
+    let nonce = guardian_report::parse_nonce(boot.value("guardian-nonce").ok_or("missing nonce")?)
+        .ok_or("invalid nonce")?;
     let evidence = boot.handle("evidence").ok_or("missing evidence")?;
     let done = boot.handle("done").ok_or("missing acknowledgment")?;
-    let frame = guardian_report::receive(mode, &nonce, |buf| sys::channel_read(evidence, buf, &mut [], 0))
-        .ok_or("invalid evidence")?;
+    let frame = guardian_report::receive(mode, &nonce, |buf| {
+        sys::channel_read(evidence, buf, &mut [], 0)
+    })
+    .ok_or("invalid evidence")?;
     let report = guardian_report::decode(mode, &nonce, &frame).ok_or("invalid report")?;
-    let name = alloc::format!(
-        "transmeta-flash-rollback-guard-{}.txt",
-        guardian_report::nonce_hex(&nonce)
-    );
+    let prefix = if mode.is_writer() {
+        "transmeta-flash-first-write-gate"
+    } else {
+        "transmeta-flash-rollback-guard"
+    };
+    let name = alloc::format!("{prefix}-{}.txt", guardian_report::nonce_hex(&nonce));
     let mut files = Directory::from_bootstrap(boot, "files").ok_or("missing directory")?;
     let by = Deadline::from_now(Duration::from_secs(60));
     // Leave partial evidence intact on failure. A subsequent run cannot

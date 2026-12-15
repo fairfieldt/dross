@@ -2,39 +2,42 @@
 //! Guarded routes, including both ends of the trial channels, are ordered.
 //! The runtime and build checker use the same small list of expected routes.
 extern crate alloc;
-use alloc::vec::Vec;
 use super::guardian_report::Mode;
+use alloc::vec::Vec;
 
 const RESIDENT_ROUTES: &str = include_str!("../../../vaio/guardian.routes");
 const QUALIFY_ROUTES: &str = include_str!("../../../vaio/guardian-qualify.routes");
+const WRITER_WITHHELD_ROUTES: &str = include_str!("../../../vaio/writer-withheld.routes");
 
 fn reserved(word: &str) -> bool {
     let (source, destination) = word.split_once('=').map_or((word, ""), |pair| pair);
-    let protected = |name: &str| matches!(
-        name.trim_start_matches(['@', '!', '+']),
-        "cms-evidence"
-            | "cms-saved"
-            | "powerready"
-            | "ata"
-            | "disk"
-            | "trialok"
-            | "trialbooted"
-            | "trialrestart"
-            | "sessiondone"
-            | "powersystem"
-            | "bootfiles"
-            | "bootslots"
-            | "bootview"
-            | "bootimage2"
-            | "fsready"
-            | "resource/ioport"
-            | "resource/physical"
-            | "resource/system"
-            | "module/transmeta-romctl"
-            | "module/transmeta-guard-save"
-            | "module/boot-update"
-            | "module/ali-watchdog"
-    );
+    let protected = |name: &str| {
+        matches!(
+            name.trim_start_matches(['@', '!', '+']),
+            "cms-evidence"
+                | "cms-saved"
+                | "powerready"
+                | "ata"
+                | "disk"
+                | "trialok"
+                | "trialbooted"
+                | "trialrestart"
+                | "sessiondone"
+                | "powersystem"
+                | "bootfiles"
+                | "bootslots"
+                | "bootview"
+                | "bootimage2"
+                | "fsready"
+                | "resource/ioport"
+                | "resource/physical"
+                | "resource/system"
+                | "module/transmeta-romctl"
+                | "module/transmeta-guard-save"
+                | "module/boot-update"
+                | "module/ali-watchdog"
+        )
+    };
     protected(source) || protected(destination)
 }
 
@@ -44,14 +47,28 @@ fn guardian_value(program: Option<&str>, word: &str) -> bool {
         .and_then(|setting| setting.split_once('='))
         .map(|(key, _)| key);
     word == "/etc/booted-ok.sh"
-        || matches!((program, key),
-            (Some("transmeta-romctl"), Some("operation"))
-            | (Some("atad"), Some("writable"))
-            | (Some("filedisk"), Some("file" | "partition" | "writable" | "file2" | "partition2"
-                | "writable2" | "file4" | "partition4" | "window4"))
-            | (Some("boot-image"), Some("slot"))
-            | (Some("fsd"), Some("files-channel-root" | "writable"))
-            | (Some("boot-update"), Some("command" | "slot")))
+        || matches!(
+            (program, key),
+            (Some("transmeta-romctl"), Some("operation" | "writer-mode"))
+                | (Some("atad"), Some("writable"))
+                | (
+                    Some("filedisk"),
+                    Some(
+                        "file"
+                            | "partition"
+                            | "writable"
+                            | "file2"
+                            | "partition2"
+                            | "writable2"
+                            | "file4"
+                            | "partition4"
+                            | "window4"
+                    )
+                )
+                | (Some("boot-image"), Some("slot"))
+                | (Some("fsd"), Some("files-channel-root" | "writable"))
+                | (Some("boot-update"), Some("command" | "slot"))
+        )
 }
 
 fn guardian_destination(program: Option<&str>, word: &str) -> bool {
@@ -59,15 +76,25 @@ fn guardian_destination(program: Option<&str>, word: &str) -> bool {
         .trim_start_matches(['@', '!', '+'])
         .split_once('=')
         .map(|(_, destination)| destination);
-    matches!((program, destination),
-        (Some("powerd"), Some("system-reset" | "system" | "session" | "ready" | "power-menu/boot-update"))
-        | (Some("atad"), Some("block"))
-        | (Some("filedisk"), Some("block" | "disk" | "disk2" | "view4"))
-        | (Some("boot-image"), Some("image" | "serve2"))
-        | (Some("fsd"), Some("block" | "ready" | "files"))
-        | (Some("transmeta-guard-save"), Some("evidence" | "files" | "done"))
-        | (Some("ali-watchdog"), Some("trial"))
-        | (Some("boot-update"), Some("block" | "files" | "watchdog" | "booted" | "restart" | "boot-image")))
+    matches!(
+        (program, destination),
+        (
+            Some("powerd"),
+            Some("system-reset" | "system" | "session" | "ready" | "power-menu/boot-update")
+        ) | (Some("atad"), Some("block"))
+            | (Some("filedisk"), Some("block" | "disk" | "disk2" | "view4"))
+            | (Some("boot-image"), Some("image" | "serve2"))
+            | (Some("fsd"), Some("block" | "ready" | "files"))
+            | (
+                Some("transmeta-guard-save"),
+                Some("evidence" | "files" | "done")
+            )
+            | (Some("ali-watchdog"), Some("trial"))
+            | (
+                Some("boot-update"),
+                Some("block" | "files" | "watchdog" | "booted" | "restart" | "boot-image")
+            )
+    )
 }
 
 fn overlaps(line: &[&str]) -> bool {
@@ -96,9 +123,14 @@ pub fn guarded(all: &[Vec<&str>], has_saver: bool) -> Result<Option<Mode>, ()> {
     if !has_saver
         && !all.iter().any(|line| {
             line.first().is_some_and(|w| w.starts_with("pre-pci"))
-                || line
-                    .iter()
-                    .any(|w| matches!(*w, "%operation=rollback-guard" | "transmeta-guard-save"))
+                || line.iter().any(|w| {
+                    matches!(
+                        *w,
+                        "%operation=rollback-guard"
+                            | "%operation=first-write"
+                            | "transmeta-guard-save"
+                    )
+                })
         })
     {
         return Ok(None);
@@ -106,12 +138,14 @@ pub fn guarded(all: &[Vec<&str>], has_saver: bool) -> Result<Option<Mode>, ()> {
     if !has_saver {
         return Err(());
     }
-    if matches_routes(all, RESIDENT_ROUTES) || matches_routes(all, QUALIFY_ROUTES) {
-        return if matches_routes(all, RESIDENT_ROUTES) {
-            Ok(Some(Mode::Resident))
-        } else {
-            Ok(Some(Mode::Qualify))
-        };
+    for (routes, mode) in [
+        (RESIDENT_ROUTES, Mode::Resident),
+        (QUALIFY_ROUTES, Mode::Qualify),
+        (WRITER_WITHHELD_ROUTES, Mode::WriterWithheld),
+    ] {
+        if matches_routes(all, routes) {
+            return Ok(Some(mode));
+        }
     }
     Err(())
 }
@@ -146,18 +180,28 @@ fn matches_routes(all: &[Vec<&str>], routes: &str) -> bool {
             && !w[0].starts_with("pre-pci")
             && !matches!(w.first(), Some(&"sleep" | &"reboot" | &"poweroff"))
             && !(w.first() == Some(&"require") && w.get(1) == Some(&"sessiondone"))
-            && !w.iter().any(|s| reserved(s) || guardian_value(program, s) || guardian_destination(program, s))
+            && !w.iter().any(|s| {
+                reserved(s) || guardian_value(program, s) || guardian_destination(program, s)
+            })
         {
             continue;
         }
         // Keep only the guarded connections of ordinary storage and session
         // owners, whose other arguments depend on this build.
-        let partial = matches!(program, Some("powerd" | "atad" | "filedisk" | "boot-image" | "fsd" | "oscar-session"));
+        let partial = matches!(
+            program,
+            Some("powerd" | "atad" | "filedisk" | "boot-image" | "fsd" | "oscar-session")
+        );
         let actual = w
             .iter()
             .enumerate()
-            .filter(|(i, s)| !partial || *i < 2 || reserved(s) || guardian_value(program, s)
-                || guardian_destination(program, s))
+            .filter(|(i, s)| {
+                !partial
+                    || *i < 2
+                    || reserved(s)
+                    || guardian_value(program, s)
+                    || guardian_destination(program, s)
+            })
             .map(|(_, s)| *s);
         let Some(expected) = expected.next() else {
             return false;
@@ -193,8 +237,11 @@ mod tests {
 
     #[test]
     fn every_route_is_required_exactly_once() {
-        for routes in [RESIDENT_ROUTES, QUALIFY_ROUTES] {
-            let expected = if routes == RESIDENT_ROUTES { Mode::Resident } else { Mode::Qualify };
+        for (routes, expected) in [
+            (RESIDENT_ROUTES, Mode::Resident),
+            (QUALIFY_ROUTES, Mode::Qualify),
+            (WRITER_WITHHELD_ROUTES, Mode::WriterWithheld),
+        ] {
             assert_eq!(valid(routes, true), Ok(Some(expected)));
             assert_eq!(valid(routes, false), Err(()));
         }
@@ -203,7 +250,7 @@ mod tests {
             Ok(None)
         );
         assert_eq!(valid("", true), Err(()));
-        for routes in [RESIDENT_ROUTES, QUALIFY_ROUTES] {
+        for routes in [RESIDENT_ROUTES, QUALIFY_ROUTES, WRITER_WITHHELD_ROUTES] {
             for line in routes.lines() {
                 assert_eq!(
                     valid(&routes.replace(&format!("{line}\n"), ""), true),
@@ -234,7 +281,7 @@ mod tests {
             "native-check /disk/boot-update 0",
             "channel cms-saved 2",
         ] {
-            for routes in [RESIDENT_ROUTES, QUALIFY_ROUTES] {
+            for routes in [RESIDENT_ROUTES, QUALIFY_ROUTES, WRITER_WITHHELD_ROUTES] {
                 assert_eq!(valid(&format!("{routes}{extra}"), true), Err(()), "{extra}");
             }
         }
@@ -249,7 +296,7 @@ mod tests {
 
     #[test]
     fn conflicting_settings_and_destination_aliases_are_not_filtered_out() {
-        for routes in [RESIDENT_ROUTES, QUALIFY_ROUTES] {
+        for routes in [RESIDENT_ROUTES, QUALIFY_ROUTES, WRITER_WITHHELD_ROUTES] {
             for (anchor, extra) in [
                 ("%file=/dross/data.img", "%file=/wrong.img "),
                 ("%file2=/dross/boot.img", "%file2=/wrong.img "),
@@ -301,7 +348,11 @@ mod tests {
             ("require sessiondone 90000000 646f6e65", "sleep 90000000"),
             ("reboot powersystem", "poweroff powersystem"),
         ] {
-            assert_eq!(valid(&RESIDENT_ROUTES.replace(old, new), true), Err(()), "{new}");
+            assert_eq!(
+                valid(&RESIDENT_ROUTES.replace(old, new), true),
+                Err(()),
+                "{new}"
+            );
         }
     }
 
@@ -309,7 +360,8 @@ mod tests {
     fn resident_and_qualification_routes_cannot_be_mixed() {
         assert_eq!(
             valid(
-                &RESIDENT_ROUTES.replace("service boot-update", "sleep 600000\nservice boot-update"),
+                &RESIDENT_ROUTES
+                    .replace("service boot-update", "sleep 600000\nservice boot-update"),
                 true,
             ),
             Err(())

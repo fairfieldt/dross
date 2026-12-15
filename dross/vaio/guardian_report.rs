@@ -14,11 +14,11 @@ pub const CANDIDATE_SHA256: &str =
     "f1af4663df84cb1a746b6d7df0946dddad3c6571e79a59d726e05632eb2c7d8d";
 #[allow(dead_code)] // Used only by the producer.
 pub const CANDIDATE_VERSION: &[u8] = b"20020207 23:55 dross trial 4.3.0#7";
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
     Qualify,
     Resident,
+    WriterWithheld,
 }
 
 impl Mode {
@@ -26,7 +26,12 @@ impl Mode {
         match self {
             Self::Qualify => "qualify",
             Self::Resident => "resident",
+            Self::WriterWithheld => "writer-withheld",
         }
+    }
+
+    pub const fn is_writer(self) -> bool {
+        matches!(self, Self::WriterWithheld)
     }
 
     #[allow(dead_code)] // The init copy only constructs modes; the saver parses them.
@@ -34,6 +39,7 @@ impl Mode {
         match text {
             "qualify" => Some(Self::Qualify),
             "resident" => Some(Self::Resident),
+            "writer-withheld" => Some(Self::WriterWithheld),
             _ => None,
         }
     }
@@ -45,7 +51,11 @@ pub fn nonce_hex(nonce: &Nonce) -> String {
 
 #[allow(dead_code)] // The init copy only formats nonces; the saver parses them.
 pub fn parse_nonce(text: &str) -> Option<Nonce> {
-    if text.len() != 32 || !text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+    if text.len() != 32
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
         return None;
     }
     let mut nonce = [0; 16];
@@ -57,8 +67,19 @@ pub fn parse_nonce(text: &str) -> Option<Nonce> {
 
 fn success(mode: Mode, nonce: &Nonce, report: &[u8]) -> Option<()> {
     let text = core::str::from_utf8(report).ok()?;
-    if !text.starts_with("transmeta_romctl=1\noperation=rollback-guard\n")
-        || !text.ends_with("\nfinal_safe=1\nconfirmed=1\n")
+    let writer = mode == Mode::WriterWithheld;
+    let operation = if writer {
+        "first-write"
+    } else {
+        "rollback-guard"
+    };
+    let confirmation = if mode == Mode::WriterWithheld {
+        "0"
+    } else {
+        "1"
+    };
+    if !text.starts_with(&format!("transmeta_romctl=1\noperation={operation}\n"))
+        || !text.ends_with(&format!("\nfinal_safe=1\nconfirmed={confirmation}\n"))
     {
         return None;
     }
@@ -71,17 +92,106 @@ fn success(mode: Mode, nonce: &Nonce, report: &[u8]) -> Option<()> {
             || !value.bytes().all(|b| b.is_ascii_graphic() && b != b'=')
             || fields.insert(key, value).is_some()
             || key.contains("refused")
+                && !(mode == Mode::WriterWithheld
+                    && key == "first_write_refused_before_bank_select")
             || key.contains("error")
         {
             return None;
         }
     }
     let expected_nonce = nonce_hex(nonce);
-    let slot = fields.get("guardian_slot").copied()?;
-    if (mode == Mode::Qualify && slot != "trial")
+    let slot_key = if writer {
+        "writer_slot"
+    } else {
+        "guardian_slot"
+    };
+    let slot = fields.get(slot_key).copied()?;
+    if (matches!(mode, Mode::Qualify | Mode::WriterWithheld) && slot != "trial")
         || (mode == Mode::Resident && !matches!(slot, "boot" | "previous" | "trial"))
     {
         return None;
+    }
+    if writer {
+        let expected_nonce = nonce_hex(nonce);
+        for (key, expected) in [
+            ("transmeta_romctl", "1"),
+            ("operation", "first-write"),
+            (
+                "flash_commands",
+                "fixed-normal-sector-write-with-stock-rescue",
+            ),
+            ("flash_sector", "0x0c"),
+            ("restore_value", "0x06"),
+            ("identity_expected", "1"),
+            ("initial_exact", "1"),
+            ("writer_mode", mode.as_str()),
+            ("writer_nonce", expected_nonce.as_str()),
+            ("writer_slot", "trial"),
+            ("baseline_bank3_bytes", "524288"),
+            ("baseline_bank3_zero", "42512"),
+            ("baseline_bank3_ff", "165295"),
+            ("baseline_bank3_fnv1a", "15fd1be7"),
+            ("baseline_bank3_first16", "ffffffffffffffffffffffffffffffff"),
+            ("baseline_bank3_last16", "ea6a5500f0ffffffffffffffffffffff"),
+            (
+                "baseline_bank3_sha256",
+                "c41bece0836ac298156e0a4451c681d8715af49c8ea1b2df027e83127c5078ce",
+            ),
+            ("baseline_bank3_exact", "1"),
+            ("host_vendor", "0x1279"),
+            ("host_device", "0x0395"),
+            ("isa_vendor", "0x10b9"),
+            ("isa_device", "0x1533"),
+            ("pmu_vendor", "0x10b9"),
+            ("pmu_device", "0x7101"),
+            ("a1_initial", "06,06,06,06"),
+            ("trial_watchdog", "02000085"),
+            ("trial_watchdog_300s_exact", "1"),
+            ("trial_watchdog_safe", "1"),
+            ("write_authorization_exact", "0"),
+            ("first_write_refused_before_bank_select", "1"),
+            ("rom_window_writes", "0"),
+            ("erase_commands", "0"),
+            ("program_commands", "0"),
+            ("a1_final", "06,06,06,06"),
+            ("pci_config_data_writes", "0"),
+            ("final_safe", "1"),
+            ("confirmed", confirmation),
+        ] {
+            if fields.get(key).copied() != Some(expected) {
+                return None;
+            }
+        }
+        if fields.len() != 85 {
+            return None;
+        }
+        for prefix in ["host", "isa", "pmu"] {
+            for offset in (0..=0xf0).step_by(0x10) {
+                let key = format!("{prefix}_{offset:02x}");
+                let value = fields.get(key.as_str())?;
+                if value.len() != 32
+                    || !value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                {
+                    return None;
+                }
+            }
+        }
+        if !fields.get("host_00")?.starts_with("79129503")
+            || !fields.get("isa_00")?.starts_with("b9103315")
+            || !fields.get("pmu_00")?.starts_with("b9100171")
+            || fields.get("host_a0")?.get(2..4) != Some("06")
+            || fields.get("pmu_c0")?.get(24..32) != Some("85000002")
+        {
+            return None;
+        }
+        let header = "transmeta_romctl=1\noperation=first-write\n\
+            flash_commands=fixed-normal-sector-write-with-stock-rescue\n\
+            flash_sector=0x0c\nrestore_value=0x06\n";
+        let ending = "\na1_final=06,06,06,06\npci_config_data_writes=0\n\
+            final_safe=1\nconfirmed=0\n";
+        return (text.starts_with(header) && text.ends_with(ending)).then_some(());
     }
     for (key, expected) in [
         ("identity_expected", "1"),
@@ -212,6 +322,7 @@ pub fn receive(
 mod tests {
     use super::*;
     use alloc::string::String;
+    use core::fmt::Write;
     use dross_abi::Error::{BufferTooSmall, PeerClosed, TimedOut};
 
     fn nonce() -> Nonce {
@@ -242,13 +353,67 @@ mod tests {
             )
     }
 
+    fn writer_report() -> String {
+        let mut text = alloc::format!(
+            "transmeta_romctl=1\noperation=first-write\n\
+             flash_commands=fixed-normal-sector-write-with-stock-rescue\nflash_sector=0x0c\nrestore_value=0x06\n\
+             writer_mode=writer-withheld\nwriter_nonce={}\nwriter_slot=trial\n\
+             baseline_bank3_bytes=524288\nbaseline_bank3_zero=42512\nbaseline_bank3_ff=165295\n\
+             baseline_bank3_fnv1a=15fd1be7\nbaseline_bank3_first16=ffffffffffffffffffffffffffffffff\n\
+             baseline_bank3_last16=ea6a5500f0ffffffffffffffffffffff\n\
+             baseline_bank3_sha256=c41bece0836ac298156e0a4451c681d8715af49c8ea1b2df027e83127c5078ce\n\
+             baseline_bank3_exact=1\n",
+            nonce_hex(&nonce())
+        );
+        for (prefix, vendor, device) in [
+            ("host", "0x1279", "0x0395"),
+            ("isa", "0x10b9", "0x1533"),
+            ("pmu", "0x10b9", "0x7101"),
+        ] {
+            let _ = writeln!(text, "{prefix}_vendor={vendor}");
+            let _ = writeln!(text, "{prefix}_device={device}");
+            for offset in (0..=0xf0).step_by(0x10) {
+                let value = match (prefix, offset) {
+                    ("host", 0x00) => "79129503000000000000000000000000",
+                    ("host", 0xa0) => "00060000000000000000000000000000",
+                    ("isa", 0x00) => "b9103315000000000000000000000000",
+                    ("pmu", 0x00) => "b9100171000000000000000000000000",
+                    ("pmu", 0xc0) => "00000000000000000000000085000002",
+                    _ => "00000000000000000000000000000000",
+                };
+                let _ = writeln!(text, "{prefix}_{offset:02x}={value}");
+            }
+        }
+        text.push_str(
+            "a1_initial=06,06,06,06\nidentity_expected=1\ninitial_exact=1\n\
+             trial_watchdog=02000085\ntrial_watchdog_300s_exact=1\ntrial_watchdog_safe=1\n\
+             baseline_bank3_sha256=c41bece0836ac298156e0a4451c681d8715af49c8ea1b2df027e83127c5078ce\n",
+        );
+        // The hash fields precede the watchdog in the real producer. Keep a
+        // single instance when assembling this synthetic report.
+        text = text.replacen(
+            "baseline_bank3_sha256=c41bece0836ac298156e0a4451c681d8715af49c8ea1b2df027e83127c5078ce\nbaseline_bank3_exact=1\n",
+            "",
+            1,
+        );
+        text.push_str(
+            "baseline_bank3_exact=1\nwrite_authorization_exact=0\n\
+             first_write_refused_before_bank_select=1\nrom_window_writes=0\nerase_commands=0\nprogram_commands=0\n\
+             a1_final=06,06,06,06\npci_config_data_writes=0\nfinal_safe=1\nconfirmed=0\n",
+        );
+        text
+    }
+
     #[test]
     fn length_mode_nonce_and_every_byte_are_bound() {
         let text = report();
         let nonce = nonce();
         let other = *b"guardian-test-02";
         let mut frame = encode(Mode::Resident, &nonce, text.as_bytes()).unwrap();
-        assert_eq!(decode(Mode::Resident, &nonce, &frame), Some(text.as_bytes()));
+        assert_eq!(
+            decode(Mode::Resident, &nonce, &frame),
+            Some(text.as_bytes())
+        );
         assert!(encode(Mode::Resident, &[0; 16], text.as_bytes()).is_none());
         assert!(decode(Mode::Qualify, &nonce, &frame).is_none());
         assert!(decode(Mode::Resident, &other, &frame).is_none());
@@ -265,6 +430,32 @@ mod tests {
             &alloc::format!("padding={}\na1_final=", "x".repeat(MAX_FRAME)),
         );
         assert!(encode(Mode::Resident, &nonce, padded.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn withheld_writer_report_is_exact_and_rejects_write_evidence() {
+        let text = writer_report();
+        let frame = encode(Mode::WriterWithheld, &nonce(), text.as_bytes()).unwrap();
+        assert_eq!(
+            decode(Mode::WriterWithheld, &nonce(), &frame),
+            Some(text.as_bytes())
+        );
+        for bad in [
+            text.replace("write_authorization_exact=0", "write_authorization_exact=1"),
+            text.replace("pci_config_data_writes=0", "pci_config_data_writes=1"),
+            text.replace("program_commands=0", "program_commands=1"),
+            text.replace("host_a0=0006", "host_a0=0002"),
+            text.replace(
+                "pmu_c0=00000000000000000000000085000002",
+                "pmu_c0=00000000000000000000000080000000",
+            ),
+            text.replace(
+                "confirmed=0\n",
+                "first_write_programmed_bytes=24\nconfirmed=0\n",
+            ),
+        ] {
+            assert!(encode(Mode::WriterWithheld, &nonce(), bad.as_bytes()).is_none());
+        }
     }
 
     #[test]
@@ -342,10 +533,17 @@ mod tests {
             ),
         ] {
             assert!(encode(Mode::Resident, &nonce(), valid.as_bytes()).is_some());
-            assert!(encode(Mode::Qualify, &nonce(), valid
-                .replace("guardian_mode=resident", "guardian_mode=qualify")
-                .replace("guardian_slot=boot", "guardian_slot=trial")
-                .as_bytes()).is_none());
+            assert!(
+                encode(
+                    Mode::Qualify,
+                    &nonce(),
+                    valid
+                        .replace("guardian_mode=resident", "guardian_mode=qualify")
+                        .replace("guardian_slot=boot", "guardian_slot=trial")
+                        .as_bytes()
+                )
+                .is_none()
+            );
             let bad = valid.replace("second_read_exact=1", "second_read_exact=0");
             assert!(encode(Mode::Resident, &nonce(), bad.as_bytes()).is_none());
         }
@@ -356,12 +554,16 @@ mod tests {
             .replace("trial_watchdog=02000085", "trial_watchdog=00000080")
             .replace("trial_watchdog_300s_exact=1", "trial_watchdog_300s_exact=0");
         assert!(encode(Mode::Resident, &nonce(), stopped_trial.as_bytes()).is_none());
-        assert!(encode(
-            Mode::Qualify,
-            &nonce(),
-            qualification.replace("rom_window_writes=0", "rom_window_writes=1").as_bytes(),
-        )
-        .is_none());
+        assert!(
+            encode(
+                Mode::Qualify,
+                &nonce(),
+                qualification
+                    .replace("rom_window_writes=0", "rom_window_writes=1")
+                    .as_bytes(),
+            )
+            .is_none()
+        );
     }
 
     #[test]

@@ -15,9 +15,14 @@ extern crate alloc;
 #[cfg(any(
     all(feature = "vaio-cms-flash-write", feature = "vaio-cms-flash-rollback"),
     all(feature = "vaio-cms-flash-write", feature = "vaio-cms-flash-qualify"),
-    all(feature = "vaio-cms-flash-rollback", feature = "vaio-cms-flash-qualify")
+    all(
+        feature = "vaio-cms-flash-rollback",
+        feature = "vaio-cms-flash-qualify"
+    )
 ))]
-compile_error!("first-write, rollback and stock-only qualification must be built into separate images");
+compile_error!(
+    "first-write, rollback and stock-only qualification must be built into separate images"
+);
 
 use alloc::{format, string::String, vec::Vec};
 use core::{
@@ -51,9 +56,17 @@ const CONFIG_BYTES: usize = 256;
 const HOST_BDF: u8 = 0;
 const ISA_BDF: u8 = 7 << 3;
 const PMU_BDF: u8 = 17 << 3;
-#[cfg(any(feature = "vaio-cms-flash-rollback", feature = "vaio-cms-flash-qualify"))]
+#[cfg(any(
+    feature = "vaio-cms-flash-write",
+    feature = "vaio-cms-flash-rollback",
+    feature = "vaio-cms-flash-qualify"
+))]
 const PMU_WATCHDOG: usize = 0xcc;
-#[cfg(any(feature = "vaio-cms-flash-rollback", feature = "vaio-cms-flash-qualify"))]
+#[cfg(any(
+    feature = "vaio-cms-flash-write",
+    feature = "vaio-cms-flash-rollback",
+    feature = "vaio-cms-flash-qualify"
+))]
 const PMU_WATCHDOG_EXPECTED: u32 = 0x0200_0085;
 const TRANSMETA_VENDOR: u16 = 0x1279;
 const TM5800_DEVICE: u16 = 0x0395;
@@ -114,15 +127,12 @@ const EXPECTED_CANDIDATE_SECTOR_SHA256: &str =
 #[cfg(feature = "vaio-cms-flash-write")]
 const EXPECTED_CANDIDATE_BANK1_SHA256: &str =
     "aa415eab12f51dc86a8fc6fdfe33a1cb53fdf8be1b5e7bfcbbfd55fbbd06f2f4";
-#[cfg(any(feature = "vaio-cms-flash-rollback", feature = "vaio-cms-flash-qualify"))]
+#[cfg(any(
+    feature = "vaio-cms-flash-rollback",
+    feature = "vaio-cms-flash-qualify"
+))]
 const EXPECTED_BANK1_OUTSIDE_SECTOR_SHA256: &str =
     "51dd6081d45501580ea3644489af323e44557df2cbb72c36eb9f2fed219cbac6";
-#[cfg(feature = "vaio-cms-flash-write")]
-const FIRST_WRITE_AUTHORIZATION: &str = concat!(
-    "vaio-c1msx-normal-cms-sector-0c:",
-    "f47e009b606251ea3a61b5f4570b0307afcdee2827bab6803252d3d1bacc1270:",
-    "recovery-pristine"
-);
 #[cfg(any(feature = "vaio-cms-flash-write", feature = "vaio-cms-flash-rollback"))]
 const FLASH_POLL_READ_LIMIT: usize = 50_000_000;
 #[cfg(any(feature = "vaio-cms-flash-write", feature = "vaio-cms-flash-rollback"))]
@@ -393,7 +403,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-#[cfg(any(feature = "vaio-cms-flash-rollback", feature = "vaio-cms-flash-qualify"))]
+#[cfg(any(
+    feature = "vaio-cms-flash-rollback",
+    feature = "vaio-cms-flash-qualify"
+))]
 fn cms_cpuid_banner() -> [u8; 48] {
     let mut banner = [0u8; 48];
     for leaf in 0..3u32 {
@@ -410,7 +423,10 @@ fn cms_cpuid_banner() -> [u8; 48] {
     banner
 }
 
-#[cfg(any(feature = "vaio-cms-flash-rollback", feature = "vaio-cms-flash-qualify"))]
+#[cfg(any(
+    feature = "vaio-cms-flash-rollback",
+    feature = "vaio-cms-flash-qualify"
+))]
 fn report_cms_state(report: &mut String) -> (bool, bool) {
     const STOCK: &[u8] = b"20020207 23:55 official release 4.3.0#7";
     let banner = cms_cpuid_banner();
@@ -509,6 +525,7 @@ struct Capture {
     bytes: Vec<u8>,
 }
 
+#[cfg(not(feature = "vaio-cms-flash-write"))]
 fn probe(config: &mut Config, rom: &Rom, baseline: &[u8], report: &mut String) -> Outcome {
     config.write8(HOST_BDF, ROMCTL, VIRTUAL_PRESERVE);
     let virtual_values = config.a1_readbacks("after_c0", report);
@@ -1013,24 +1030,76 @@ fn preflight(
 fn first_write(
     boot: &Bootstrap,
     config: &mut Config,
-    rom: &Rom,
-    baseline: &[u8],
+    _rom: &Rom,
+    _baseline: &[u8],
     report: &mut String,
 ) -> Outcome {
-    let authorization_exact = boot.value("write-authorization") == Some(FIRST_WRITE_AUTHORIZATION);
+    let watchdog = config.read32(PMU_BDF, PMU_WATCHDOG);
+    let watchdog_exact = watchdog == PMU_WATCHDOG_EXPECTED;
+    let _ = writeln!(report, "trial_watchdog={watchdog:08x}");
     let _ = writeln!(
         report,
-        "write_authorization_exact={}",
-        u8::from(authorization_exact)
+        "trial_watchdog_300s_exact={}",
+        u8::from(watchdog_exact)
     );
-    if !authorization_exact {
-        let _ = writeln!(report, "first_write_refused_before_bank_select=1");
+    let _ = writeln!(report, "trial_watchdog_safe={}", u8::from(watchdog_exact));
+    if !watchdog_exact {
+        let _ = writeln!(report, "first_write_refused_watchdog_not_armed=1");
         return Outcome::Safe {
             confirmed: false,
             captures: Vec::new(),
         };
     }
+    if boot.value("guardian-mode") != Some("writer-withheld")
+        || boot.value("write-authorization") != Some("WITHHELD")
+    {
+        let _ = writeln!(report, "first_write_refused_mode_authority_mismatch=1");
+        return Outcome::Safe {
+            confirmed: false,
+            captures: Vec::new(),
+        };
+    }
+    let baseline_hash = sha256_hex(_baseline);
+    let _ = writeln!(report, "baseline_bank3_sha256={baseline_hash}");
+    let _ = writeln!(
+        report,
+        "baseline_bank3_exact={}",
+        u8::from(baseline_hash == EXPECTED_BIOS_SHA256)
+    );
+    if baseline_hash != EXPECTED_BIOS_SHA256 {
+        let _ = writeln!(report, "first_write_refused_baseline_mismatch=1");
+        return Outcome::Safe {
+            confirmed: false,
+            captures: Vec::new(),
+        };
+    }
+    let _ = writeln!(report, "write_authorization_exact=0");
+    let _ = writeln!(report, "first_write_refused_before_bank_select=1");
+    let _ = writeln!(report, "rom_window_writes=0");
+    let _ = writeln!(report, "erase_commands=0");
+    let _ = writeln!(report, "program_commands=0");
+    Outcome::Safe {
+        confirmed: false,
+        captures: Vec::new(),
+    }
+}
 
+// No value of this private type is constructed. It keeps the candidate-write
+// implementation compiling while making it unreachable until an explicit,
+// separately reviewed authorization patch creates the authority.
+#[cfg(feature = "vaio-cms-flash-write")]
+struct ExplicitWriteAuthorization(());
+
+#[cfg(feature = "vaio-cms-flash-write")]
+#[allow(dead_code)]
+fn authorized_first_write_reference(
+    _authorization: ExplicitWriteAuthorization,
+    boot: &Bootstrap,
+    config: &mut Config,
+    rom: &Rom,
+    baseline: &[u8],
+    report: &mut String,
+) -> Outcome {
     match preflight(boot, config, rom, baseline, report, true, true) {
         Outcome::Unsafe => return Outcome::Unsafe,
         Outcome::Safe {
@@ -1316,10 +1385,12 @@ fn first_write(
     }
 }
 
-#[cfg(any(feature = "vaio-cms-flash-rollback", feature = "vaio-cms-flash-qualify"))]
+#[cfg(any(
+    feature = "vaio-cms-flash-rollback",
+    feature = "vaio-cms-flash-qualify"
+))]
 fn rollback_guard(
-    #[allow(unused_variables)]
-    boot: &Bootstrap,
+    #[allow(unused_variables)] boot: &Bootstrap,
     config: &mut Config,
     rom: &Rom,
     baseline: &[u8],
@@ -1537,94 +1608,94 @@ fn rollback_guard(
     }
     #[cfg(feature = "vaio-cms-flash-rollback")]
     {
-    match protection_status(boot, config, rom, baseline, report) {
-        Outcome::Unsafe => return Outcome::Unsafe,
-        Outcome::Safe {
-            confirmed: false, ..
-        } => {
-            return Outcome::Safe {
-                confirmed: false,
-                captures: Vec::new(),
+        match protection_status(boot, config, rom, baseline, report) {
+            Outcome::Unsafe => return Outcome::Unsafe,
+            Outcome::Safe {
+                confirmed: false, ..
+            } => {
+                return Outcome::Safe {
+                    confirmed: false,
+                    captures: Vec::new(),
+                };
+            }
+            Outcome::Safe {
+                confirmed: true, ..
+            } => {}
+        }
+        config.write8(HOST_BDF, ROMCTL, 0x02);
+        let selected = config.a1_readbacks("rollback_bank1_selected", report);
+        if has_tow(&selected) {
+            let _ = writeln!(report, "rollback_restore_withheld_tow=1");
+            return Outcome::Unsafe;
+        }
+        if !all(&selected, 0x02) || !rom.equals(&bank1) {
+            return if restore(config, rom, baseline, "rollback_refusal_restore", report) {
+                Outcome::Safe {
+                    confirmed: false,
+                    captures: Vec::new(),
+                }
+            } else {
+                Outcome::Unsafe
             };
         }
-        Outcome::Safe {
-            confirmed: true, ..
-        } => {}
-    }
-    config.write8(HOST_BDF, ROMCTL, 0x02);
-    let selected = config.a1_readbacks("rollback_bank1_selected", report);
-    if has_tow(&selected) {
-        let _ = writeln!(report, "rollback_restore_withheld_tow=1");
-        return Outcome::Unsafe;
-    }
-    if !all(&selected, 0x02) || !rom.equals(&bank1) {
-        return if restore(config, rom, baseline, "rollback_refusal_restore", report) {
-            Outcome::Safe {
-                confirmed: false,
-                captures: Vec::new(),
-            }
-        } else {
-            Outcome::Unsafe
+        let mut flash = match FlashWindow::map(boot) {
+            Ok(flash) => flash,
+            Err(_) => return Outcome::Unsafe,
         };
-    }
-    let mut flash = match FlashWindow::map(boot) {
-        Ok(flash) => flash,
-        Err(_) => return Outcome::Unsafe,
-    };
-    let transaction = if candidate_sector_exact {
-        FlashEngine::new(&mut flash, FLASH_POLL_READ_LIMIT)
-            .restore_stock_header(candidate_sector, stock_sector)
-    } else {
-        FlashEngine::new(&mut flash, FLASH_POLL_READ_LIMIT)
-            .recover_stock_header_after_reset(candidate_sector, stock_sector)
-    };
-    match transaction {
-        Ok(engine) => {
-            let observed = rom.snapshot();
-            let exact = observed[..NORMAL_BANK1_OFFSET] == bank1[..NORMAL_BANK1_OFFSET]
-                && observed[NORMAL_BANK1_OFFSET..NORMAL_BANK1_OFFSET + FLASH_SECTOR_BYTES]
-                    == *stock_sector
-                && observed[NORMAL_BANK1_OFFSET + FLASH_SECTOR_BYTES..]
-                    == bank1[NORMAL_BANK1_OFFSET + FLASH_SECTOR_BYTES..]
-                && sha256_hex(&observed) == EXPECTED_BANK_SHA256[1];
-            let _ = writeln!(report, "rollback_action=stock-restored");
-            let _ = writeln!(report, "rollback_commands={}", engine.command_writes);
-            let _ = writeln!(report, "rollback_stock_exact={}", u8::from(exact));
-            if !exact {
-                return Outcome::Unsafe;
+        let transaction = if candidate_sector_exact {
+            FlashEngine::new(&mut flash, FLASH_POLL_READ_LIMIT)
+                .restore_stock_header(candidate_sector, stock_sector)
+        } else {
+            FlashEngine::new(&mut flash, FLASH_POLL_READ_LIMIT)
+                .recover_stock_header_after_reset(candidate_sector, stock_sector)
+        };
+        match transaction {
+            Ok(engine) => {
+                let observed = rom.snapshot();
+                let exact = observed[..NORMAL_BANK1_OFFSET] == bank1[..NORMAL_BANK1_OFFSET]
+                    && observed[NORMAL_BANK1_OFFSET..NORMAL_BANK1_OFFSET + FLASH_SECTOR_BYTES]
+                        == *stock_sector
+                    && observed[NORMAL_BANK1_OFFSET + FLASH_SECTOR_BYTES..]
+                        == bank1[NORMAL_BANK1_OFFSET + FLASH_SECTOR_BYTES..]
+                    && sha256_hex(&observed) == EXPECTED_BANK_SHA256[1];
+                let _ = writeln!(report, "rollback_action=stock-restored");
+                let _ = writeln!(report, "rollback_commands={}", engine.command_writes);
+                let _ = writeln!(report, "rollback_stock_exact={}", u8::from(exact));
+                if !exact {
+                    return Outcome::Unsafe;
+                }
+                // Re-select the now-stock bank and require a second independent
+                // full-window read before returning to BIOS decode.
+                drop(flash);
+                let stock_values = config.a1_readbacks("rollback_stock_bank1_selected", report);
+                let stock_selected_exact = all(&stock_values, 0x02)
+                    && rom.equals(&{
+                        let mut stock_bank = bank1.clone();
+                        stock_bank[NORMAL_BANK1_OFFSET..NORMAL_BANK1_OFFSET + FLASH_SECTOR_BYTES]
+                            .copy_from_slice(stock_sector);
+                        stock_bank
+                    });
+                let _ = writeln!(
+                    report,
+                    "rollback_stock_second_read_exact={}",
+                    u8::from(stock_selected_exact)
+                );
+                if !stock_selected_exact
+                    || !restore(config, rom, baseline, "rollback_after_explicit_06", report)
+                {
+                    return Outcome::Unsafe;
+                }
+                Outcome::Safe {
+                    confirmed: true,
+                    captures: Vec::new(),
+                }
             }
-            // Re-select the now-stock bank and require a second independent
-            // full-window read before returning to BIOS decode.
-            drop(flash);
-            let stock_values = config.a1_readbacks("rollback_stock_bank1_selected", report);
-            let stock_selected_exact = all(&stock_values, 0x02)
-                && rom.equals(&{
-                    let mut stock_bank = bank1.clone();
-                    stock_bank[NORMAL_BANK1_OFFSET..NORMAL_BANK1_OFFSET + FLASH_SECTOR_BYTES]
-                        .copy_from_slice(stock_sector);
-                    stock_bank
-                });
-            let _ = writeln!(
-                report,
-                "rollback_stock_second_read_exact={}",
-                u8::from(stock_selected_exact)
-            );
-            if !stock_selected_exact
-                || !restore(config, rom, baseline, "rollback_after_explicit_06", report)
-            {
-                return Outcome::Unsafe;
-            }
-            Outcome::Safe {
-                confirmed: true,
-                captures: Vec::new(),
+            Err(error) => {
+                let _ = writeln!(report, "rollback_action=failed");
+                let _ = writeln!(report, "rollback_error={error:?}");
+                Outcome::Unsafe
             }
         }
-        Err(error) => {
-            let _ = writeln!(report, "rollback_action=failed");
-            let _ = writeln!(report, "rollback_error={error:?}");
-            Outcome::Unsafe
-        }
-    }
     }
 }
 
@@ -2191,7 +2262,10 @@ fn report_header(operation: &str, command_operation: bool) -> String {
             "transmeta_romctl=1\noperation={operation}\nflash_commands=fixed-normal-sector-write-with-stock-rescue\nflash_sector=0x0c\nrestore_value=0x06\n"
         );
     }
-    #[cfg(any(feature = "vaio-cms-flash-rollback", feature = "vaio-cms-flash-qualify"))]
+    #[cfg(any(
+        feature = "vaio-cms-flash-rollback",
+        feature = "vaio-cms-flash-qualify"
+    ))]
     if operation == "rollback-guard" {
         return if cfg!(feature = "vaio-cms-flash-qualify") {
             format!(
@@ -2216,7 +2290,22 @@ fn report_header(operation: &str, command_operation: bool) -> String {
 
 fn run(boot: &Bootstrap) -> Result<(), String> {
     let operation = boot.value("operation").unwrap_or("probe");
-    #[cfg(any(feature = "vaio-cms-flash-rollback", feature = "vaio-cms-flash-qualify"))]
+    #[cfg(feature = "vaio-cms-flash-write")]
+    if operation != "first-write" {
+        return Err("writer binary requires the first-write operation".into());
+    }
+    #[cfg(any(
+        feature = "vaio-cms-flash-rollback",
+        feature = "vaio-cms-flash-qualify"
+    ))]
+    if operation != "rollback-guard" {
+        return Err("guardian binary requires the rollback-guard operation".into());
+    }
+    #[cfg(any(
+        feature = "vaio-cms-flash-write",
+        feature = "vaio-cms-flash-rollback",
+        feature = "vaio-cms-flash-qualify"
+    ))]
     let guardian = if operation == "rollback-guard" {
         // Reject a legacy standalone bootstrap before touching either device.
         if boot.handles.len() != 3
@@ -2230,9 +2319,12 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
             boot.value("guardian-mode").ok_or("no guardian mode")?,
         )
         .ok_or("invalid guardian mode")?;
-        if (mode == pcid::guardian_report::Mode::Qualify)
-            != cfg!(feature = "vaio-cms-flash-qualify")
-        {
+        let expected_mode = if cfg!(feature = "vaio-cms-flash-qualify") {
+            pcid::guardian_report::Mode::Qualify
+        } else {
+            pcid::guardian_report::Mode::Resident
+        };
+        if mode != expected_mode {
             return Err("guardian mode does not match binary authority".into());
         }
         let slot = boot.value("guardian-slot").ok_or("no guardian slot")?;
@@ -2250,6 +2342,33 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
                 boot.value("guardian-nonce").ok_or("no guardian nonce")?,
             )
             .ok_or("invalid guardian nonce")?,
+        ))
+    } else if operation == "first-write" && cfg!(feature = "vaio-cms-flash-write") {
+        if boot.handles.len() != 3
+            || boot.values.len() != 5
+            || boot.handle("pci-config").is_none()
+            || boot.handle("system-rom").is_none()
+        {
+            return Err("unexpected writer grants".into());
+        }
+        let mode = pcid::guardian_report::Mode::parse(
+            boot.value("guardian-mode").ok_or("no writer mode")?,
+        )
+        .filter(|mode| mode.is_writer())
+        .ok_or("invalid writer mode")?;
+        let slot = boot.value("guardian-slot").ok_or("no writer slot")?;
+        if slot != "trial" {
+            return Err("writer slot does not match mode".into());
+        }
+        Some((
+            boot.handle("evidence")
+                .ok_or("no writer evidence channel")?,
+            mode,
+            slot,
+            pcid::guardian_report::parse_nonce(
+                boot.value("guardian-nonce").ok_or("no writer nonce")?,
+            )
+            .ok_or("invalid writer nonce")?,
         ))
     } else {
         return Err("this image only runs the rollback guard".into());
@@ -2274,19 +2393,41 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
     let command_operation = matches!(operation, "protect-status" | "preflight");
     let command_operation = command_operation || writer_operation(operation);
     let mut report = report_header(operation, command_operation);
-    #[cfg(any(feature = "vaio-cms-flash-rollback", feature = "vaio-cms-flash-qualify"))]
+    #[cfg(any(
+        feature = "vaio-cms-flash-write",
+        feature = "vaio-cms-flash-rollback",
+        feature = "vaio-cms-flash-qualify"
+    ))]
     if let Some((_, mode, slot, nonce)) = guardian.as_ref() {
         let _ = writeln!(
             report,
-            "guardian_mode={}",
+            "{}_mode={}",
+            if mode.is_writer() {
+                "writer"
+            } else {
+                "guardian"
+            },
             mode.as_str()
         );
         let _ = writeln!(
             report,
-            "guardian_nonce={}",
+            "{}_nonce={}",
+            if mode.is_writer() {
+                "writer"
+            } else {
+                "guardian"
+            },
             pcid::guardian_report::nonce_hex(nonce)
         );
-        let _ = writeln!(report, "guardian_slot={slot}");
+        let _ = writeln!(
+            report,
+            "{}_slot={slot}",
+            if mode.is_writer() {
+                "writer"
+            } else {
+                "guardian"
+            }
+        );
     }
     let rom = Rom::map(boot)?;
     let baseline = rom.snapshot();
@@ -2350,11 +2491,17 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
         match operation {
             #[cfg(feature = "vaio-cms-flash-write")]
             "first-write" => first_write(boot, &mut config, &rom, &baseline, &mut report),
-            #[cfg(any(feature = "vaio-cms-flash-rollback", feature = "vaio-cms-flash-qualify"))]
+            #[cfg(any(
+                feature = "vaio-cms-flash-rollback",
+                feature = "vaio-cms-flash-qualify"
+            ))]
             "rollback-guard" => rollback_guard(boot, &mut config, &rom, &baseline, &mut report),
             _ => unreachable!(),
         }
     } else {
+        #[cfg(feature = "vaio-cms-flash-write")]
+        return Err("writer binary has no fallback operation".into());
+        #[cfg(not(feature = "vaio-cms-flash-write"))]
         probe(&mut config, &rom, &baseline, &mut report)
     };
     let final_values = config.a1_readbacks("final", &mut report);
@@ -2364,15 +2511,21 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
     let _ = writeln!(report, "final_safe={}", u8::from(final_exact));
     drop(config); // Put CF8 back before storage is allowed to start.
 
-    #[cfg(any(feature = "vaio-cms-flash-rollback", feature = "vaio-cms-flash-qualify"))]
+    #[cfg(any(
+        feature = "vaio-cms-flash-write",
+        feature = "vaio-cms-flash-rollback",
+        feature = "vaio-cms-flash-qualify"
+    ))]
     if let Some((channel, mode, _, nonce)) = guardian {
+        let expected_confirmation = mode != pcid::guardian_report::Mode::WriterWithheld;
         if !final_exact
-            || !matches!(&outcome, Outcome::Safe { confirmed: true, captures } if captures.is_empty())
+            || !matches!(&outcome, Outcome::Safe { confirmed, captures }
+                if captures.is_empty() && *confirmed == expected_confirmation)
         {
-            return Err("rollback guard refused".into());
+            return Err("guardian or writer gate refused".into());
         }
         drop(rom);
-        let _ = writeln!(report, "confirmed=1");
+        let _ = writeln!(report, "confirmed={}", u8::from(expected_confirmation));
         let frame = pcid::guardian_report::encode(mode, &nonce, report.as_bytes())
             .ok_or("invalid rollback report")?;
         sys::channel_write(channel, &frame, &[]).map_err(|_| "rollback report transfer")?;
@@ -2443,7 +2596,10 @@ fn main(handle: Handle) -> i32 {
         Ok(()) => 0,
         Err(error) => {
             println!("transmeta-romctl: failed: {error}");
-            if cfg!(feature = "vaio-cms-flash-rollback") || cfg!(feature = "vaio-cms-flash-qualify") {
+            if cfg!(feature = "vaio-cms-flash-write")
+                || cfg!(feature = "vaio-cms-flash-rollback")
+                || cfg!(feature = "vaio-cms-flash-qualify")
+            {
                 return 1;
             }
             if producer_handoff(&boot) {

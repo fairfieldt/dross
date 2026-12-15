@@ -22,7 +22,7 @@ spec.loader.exec_module(platform)
 
 INSTALL = {'none', 'hallow-drossboot', 'disk-tools', 'indite-grub', 'deck-sd', 'vaio-xp', 'vaio-dross'}
 RUN = {'five-desktop', 'hallow-ram', 'indite-installed', 'deck-sd', 'hoki-fastboot', 'vm', 'vaio-xp', 'vaio-dross',
-       'vaio-guardian-qualify'}
+       'vaio-guardian-qualify', 'vaio-writer-trial'}
 
 
 class Config(unittest.TestCase):
@@ -58,7 +58,8 @@ class Config(unittest.TestCase):
             old = platform.STATE
             platform.STATE = Path(state)
             try:
-                for name in ('vaio', 'vaio-cms-guardian-qualify', 'vaio-cms-guardian'):
+                for name in ('vaio', 'vaio-cms-guardian-qualify', 'vaio-cms-guardian',
+                             'vaio-cms-writer-withheld'):
                     self.assertEqual(platform.machine_state(name), Path(state)/'vaio')
                 self.assertEqual(platform.STATE/'vaio-cms-guardian/build.json',
                                  Path(state)/'vaio-cms-guardian/build.json')
@@ -68,6 +69,8 @@ class Config(unittest.TestCase):
                          ['--cms-rollback-guard', 'qualify'])
         self.assertEqual(platform.TARGETS['vaio-cms-guardian']['args'],
                          ['--cms-rollback-guard', 'resident'])
+        self.assertEqual(platform.TARGETS['vaio-cms-writer-withheld']['args'],
+                         ['--cms-first-write', 'withheld'])
 
     def test_placeholders_name_declared_inputs(self):
         for name, target in platform.TARGETS.items():
@@ -97,7 +100,8 @@ class Config(unittest.TestCase):
     def test_every_run_method_reports_ready(self):
         # A VM's session reports on its host, through tools/vm_session.py, not through files here; nothing reports
         # from the VAIO yet (no link back until its network lane), so its run and stop say what to do there.
-        self.assertEqual(set(platform.SESSION_FILES), RUN - {'vm', 'vaio-xp', 'vaio-dross', 'vaio-guardian-qualify'})
+        self.assertEqual(set(platform.SESSION_FILES), RUN - {'vm', 'vaio-xp', 'vaio-dross',
+                                                              'vaio-guardian-qualify', 'vaio-writer-trial'})
 
     def test_x86_targets_take_every_input_from_the_store(self):
         # The firmware, keys, Quake, the pi runtime and the Deck's boot target are pinned inputs: no builder paths.
@@ -763,6 +767,27 @@ class VaioDross(unittest.TestCase):
                           installed['trial'], installed['previous_sha256']),
                          (SHA, 'vaio', 'vaio-dross', BOOT, f'{BOOT}-2', OLD))
 
+    def test_writer_install_requires_exact_finished_resident_guardian(self):
+        name = 'vaio-cms-writer-withheld'
+        guardian_source = '2'*40
+        guardian_build = {'source': guardian_source, 'directory': 'voyage:/guardian',
+                          'image': {'artifacts': {'boot.bin': {'sha256': OLD}}}}
+        platform.save(self.state/f'{name}/build.json', {'source': SHA, 'directory': 'voyage.tdf.sh:/b/x',
+                                                       'image': {'artifacts': VAIO_DROSS}})
+        platform.save(self.state/'vaio-cms-guardian/build.json', guardian_build)
+        platform.save(self.state/'vaio/installed.json', {'source': guardian_source, 'target': 'vaio-cms-guardian',
+                                                        'method': 'vaio-dross', 'boot_sha256': OLD})
+        digests = iter(v['sha256'] for v in VAIO_DROSS.values())
+        before = state(100, slots('boot', OLD, BOOT))
+        with mock.patch.object(platform, 'run'), mock.patch('pinned.file_sha256', side_effect=lambda path: next(digests)), \
+                mock.patch.object(platform.subprocess, 'check_output', return_value=b'KEY'), \
+                mock.patch.object(platform, 'vaio_state', return_value=before), \
+                mock.patch.object(platform, 'latest_safe_session', return_value=None), \
+                mock.patch.object(platform, 'ship_disk_programs'), mock.patch.object(self.ship_boot, 'ship_boot') as ship, \
+                self.assertRaisesRegex(SystemExit, 'no finished resident guardian session'):
+            platform.install(name)
+        ship.assert_not_called()
+
     def test_install_waits_for_the_slots_report_that_follows_the_result(self):
         # boot-update's result comes before its report: the first read still shows the slots as they were.
         with mock.patch.object(platform.time, 'sleep'):
@@ -1120,6 +1145,101 @@ class VaioDross(unittest.TestCase):
                 'resident', nonce)
         with self.assertRaisesRegex(ValueError, 'invalid guardian mode'):
             platform.validate_guardian_report(text, 'other', nonce)
+
+    def writer_report(self, nonce):
+        values = {
+            'transmeta_romctl': '1', 'operation': 'first-write',
+            'flash_commands': 'fixed-normal-sector-write-with-stock-rescue', 'flash_sector': '0x0c',
+            'restore_value': '0x06', 'writer_mode': 'writer-withheld', 'writer_nonce': nonce,
+            'writer_slot': 'trial', 'baseline_bank3_bytes': '524288', 'baseline_bank3_zero': '42512',
+            'baseline_bank3_ff': '165295', 'baseline_bank3_fnv1a': '15fd1be7',
+            'baseline_bank3_first16': 'f'*32, 'baseline_bank3_last16': 'ea6a5500f0'+'f'*22,
+            'baseline_bank3_sha256': 'c41bece0836ac298156e0a4451c681d8715af49c8ea1b2df027e83127c5078ce',
+            'baseline_bank3_exact': '1',
+        }
+        for prefix, vendor, device in [('host', '0x1279', '0x0395'), ('isa', '0x10b9', '0x1533'),
+                                        ('pmu', '0x10b9', '0x7101')]:
+            values[f'{prefix}_vendor'], values[f'{prefix}_device'] = vendor, device
+            for offset in range(0, 0x100, 0x10):
+                values[f'{prefix}_{offset:02x}'] = '0'*32
+        values.update(host_00='79129503'+'0'*24, host_a0='0006'+'0'*28,
+                      isa_00='b9103315'+'0'*24, pmu_00='b9100171'+'0'*24,
+                      pmu_c0='0'*24+'85000002', a1_initial='06,06,06,06', identity_expected='1',
+                      initial_exact='1', trial_watchdog='02000085', trial_watchdog_300s_exact='1',
+                      trial_watchdog_safe='1', write_authorization_exact='0',
+                      first_write_refused_before_bank_select='1', rom_window_writes='0', erase_commands='0',
+                      program_commands='0', a1_final='06,06,06,06', pci_config_data_writes='0',
+                      final_safe='1', confirmed='0')
+        return '\n'.join(f'{key}={value}' for key, value in values.items())+'\n'
+
+    def test_writer_report_requires_exact_withheld_no_write_evidence(self):
+        nonce = '1234567890abcdef1234567890abcdef'
+        text = self.writer_report(nonce)
+        self.assertEqual(platform.validate_writer_report(text, nonce)['confirmed'], '0')
+        for bad in [text.replace('pci_config_data_writes=0', 'pci_config_data_writes=1'),
+                    text.replace('write_authorization_exact=0', 'write_authorization_exact=1'),
+                    text.replace('program_commands=0', 'program_commands=1'),
+                    text.replace('confirmed=0\n', 'first_write_programmed_bytes=1\nconfirmed=0\n'),
+                    text.replace('host_a0=0006', 'host_a0=0002')]:
+            with self.assertRaises(ValueError):
+                platform.validate_writer_report(bad, nonce)
+
+    def test_writer_trial_requires_refusal_then_fresh_resident_stock_report(self):
+        name = 'vaio-cms-writer-withheld'
+        guardian_source = '2'*40
+        platform.save(self.state/'vaio-cms-guardian/build.json', {
+            'source': guardian_source, 'directory': 'voyage:/guardian',
+            'image': {'artifacts': {'boot.bin': {'sha256': OLD}}}})
+        platform.save(self.state/f'{name}/build.json', {'source': SHA, 'directory': 'voyage:/writer',
+                                                       'image': {'artifacts': VAIO_DROSS}})
+        fallback = {'source': guardian_source, 'target': 'vaio-cms-guardian', 'method': 'vaio-dross',
+                    'boot_sha256': OLD, 'out': '/guardian-install'}
+        platform.save(self.state/'vaio/installed.json', {
+            'source': SHA, 'target': name, 'method': 'vaio-dross', 'boot_sha256': BOOT,
+            'trial': f'{BOOT}-9', 'previous_sha256': OLD, 'fallback_target': 'vaio-cms-guardian',
+            'fallback_source': guardian_source, 'fallback_sha256': OLD,
+            'fallback_guardian_report': 'transmeta-flash-rollback-guard-'+'1'*32+'.txt',
+            'fallback_install_record': fallback})
+        before = state(500, slots('boot', BOOT, OLD, f'{BOOT}-9'))
+        trial = state(60, None)
+        reverted = state(40, slots('previous', OLD, None),
+                         'trial failed: stage 1 went back to the previous image, which is current again')
+        writer_name = 'transmeta-flash-first-write-gate-'+'2'*32+'.txt'
+        guardian_name = 'transmeta-flash-rollback-guard-'+'3'*32+'.txt'
+        writer_fields = {'confirmed': '0'}
+        guardian_fields = {'guardian_slot': 'previous', 'rollback_action': 'none-stock'}
+        with mock.patch.object(platform, 'say'), mock.patch.object(platform, 'vaio_state', side_effect=[before, trial]), \
+                mock.patch.object(platform, 'writer_report_names', side_effect=[set(), {writer_name}]), \
+                mock.patch.object(platform, 'guardian_report_names', side_effect=[set(), {guardian_name}]), \
+                mock.patch.object(platform, 'forget_report'), \
+                mock.patch.object(platform, 'dross_ssh', return_value=['ssh', 'reboot']), \
+                mock.patch.object(platform.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='', stderr='')), \
+                mock.patch.object(platform, 'vaio_new_start', return_value=(reverted, 130)), \
+                mock.patch.object(platform, 'read_writer_report', side_effect=[
+                    (writer_name, writer_fields, b'same'), (writer_name, writer_fields, b'same')]), \
+                mock.patch.object(platform, 'read_guardian_report', return_value=(guardian_name, guardian_fields, b'g')), \
+                mock.patch.object(platform, 'vaio_logs'), \
+                mock.patch.dict(sys.modules, {'desktop_ready': mock.Mock(readiness=mock.Mock(return_value=(True, [])))}), \
+                mock.patch.object(platform, 'stamp', return_value='writer-test'), mock.patch.object(platform.time, 'sleep'):
+            platform.run_target(name, 60)
+        result = json.loads((self.state/'vaio/sessions/writer-test/result.json').read_text())
+        self.assertEqual((result['status'], result['slots']['slot']), ('pass', 'previous'))
+        self.assertEqual(result['guardian']['rollback_action'], 'none-stock')
+        self.assertEqual(json.loads((self.state/'vaio/installed.json').read_text()), fallback)
+        self.assertIsNone(platform.active_session(name))
+
+    def test_latest_safe_guardian_receipt_requires_exact_image_and_verified_report(self):
+        out = self.state/'vaio/sessions/receipt'
+        out.mkdir(parents=True)
+        session = {'out': str(out), 'source': SHA, 'boot_sha256': BOOT,
+                   'guardian_report': 'transmeta-flash-rollback-guard-'+'4'*32+'.txt',
+                   'guardian': {'guardian_mode': 'resident', 'rollback_action': 'none-stock'}}
+        platform.save(out/'session.json', session)
+        platform.save(out/'result.json', {'phase': 'finished', 'safe_to_release': True})
+        self.assertEqual(platform.latest_safe_session('vaio-cms-guardian', SHA, BOOT), session)
+        self.assertIsNone(platform.latest_safe_session('vaio-cms-guardian', SHA, OLD))
+        platform.save(out/'result.json', {'phase': 'finished', 'safe_to_release': False})
+        self.assertIsNone(platform.latest_safe_session('vaio-cms-guardian', SHA, BOOT))
 
     def test_qualification_observes_report_then_records_cold_cycle_return(self):
         name = 'vaio-cms-guardian-qualify'

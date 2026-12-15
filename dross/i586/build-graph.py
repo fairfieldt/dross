@@ -62,6 +62,7 @@ TEST_FEATURES = {
     'camera-fake': [('oscar-camera', 'native', 'camera-fake')],
     # Separate cargo invocations. The saver and normal pcid do not need rollback authority.
     'cms-rollback-guard': [('pcid', '', 'transmeta-guard-save')],
+    'cms-first-write-withheld': [('pcid', '', 'transmeta-guard-save')],
     'cms-rollback-qualify': [],
 }
 # The fonts the image carries: every font in the tree, but not the two CJK faces desktop/fonts/fetch.sh downloads
@@ -276,6 +277,8 @@ def main():
                         help="tests only: camera-fake's test pattern as vaio-vm's camera (vaio-vm.toml [features.camera-fake])")
     parser.add_argument('--cms-rollback-guard', choices=('qualify', 'resident'),
                         help="physical VAIO only: include the stock CMS rollback guard; qualify withholds trial confirmation")
+    parser.add_argument('--cms-first-write', choices=('withheld',),
+                        help="physical VAIO only: qualify the fixed first normal-sector writer with authorization withheld")
     args = parser.parse_args()
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
         parser.error('--source-sha must be a full lowercase Git SHA')
@@ -283,6 +286,9 @@ def main():
         parser.error('--camera-fake is for vaio-vm: the machine has a camera of its own')
     features = {'camera-fake'} if args.camera_fake else set()
     guardian_program = None
+    guarded_mode = None
+    if args.cms_rollback_guard and args.cms_first_write:
+        parser.error('rollback guard and first writer must be separate images')
     if args.cms_rollback_guard:
         if args.platform != 'vaio':
             parser.error('--cms-rollback-guard is only for the physical VAIO graph')
@@ -292,6 +298,13 @@ def main():
         guardian_program = ('pcid', guardian_feature, 'transmeta-romctl')
         if args.cms_rollback_guard == 'qualify':
             features.add('cms-rollback-qualify')
+        guarded_mode = args.cms_rollback_guard
+    if args.cms_first_write:
+        if args.platform != 'vaio':
+            parser.error('--cms-first-write is only for the physical VAIO graph')
+        features.add(f'cms-first-write-{args.cms_first_write}')
+        guardian_program = ('pcid', 'vaio-cms-flash-write', 'transmeta-romctl')
+        guarded_mode = f'writer-{args.cms_first_write}'
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     print(f'SOURCE_SHA={args.source_sha}', flush=True)
@@ -340,11 +353,11 @@ def main():
                                    resources=f'@module/{RESOURCES_MODULE}=pack' + (' @bootimage=boot-image' if paged else ''),
                                    tailscale=False, toolkit=True, features=features,
                                    launcher_extra=f'%disk-programs={disk_id}')
-    if args.cms_rollback_guard:
+    if guarded_mode:
         errors = init_conf_check.check(conf, 'init.conf')
         errors += init_conf_check.guardian_routes(
             [(n, line.split()) for n, line in enumerate(conf.splitlines(), 1) if line.split()],
-            'init.conf', required=True, mode=args.cms_rollback_guard,
+            'init.conf', required=True, mode=guarded_mode,
         )
         if errors or 'pre-pci-check ' not in conf:
             raise SystemExit('invalid VAIO rollback graph: ' + ' '.join(errors))
@@ -358,7 +371,7 @@ def main():
                     FONTS_MODULE: fonts.read_bytes(), RESOURCES_MODULE: resources.read_bytes()})
     packed = desktop_graph.launcher_packs(args.platform, modules, catalog=CATALOG, align=PAGE)
     guard_modules = {'transmeta-romctl', 'transmeta-guard-save'}
-    if guard_modules.intersection(packed) != (guard_modules if args.cms_rollback_guard else set()) or 'normal-cms' in packed:
+    if guard_modules.intersection(packed) != (guard_modules if guarded_mode else set()) or 'normal-cms' in packed:
         raise SystemExit('unexpected VAIO rollback modules')
     # Kernel-only, not a launcher input. Diagnostic i586/build.sh images keep text.
     packed[desktop_graph.BOOT_DISPLAY] = desktop_graph.boot_display(args.platform)

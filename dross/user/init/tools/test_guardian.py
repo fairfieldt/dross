@@ -10,12 +10,14 @@ import desktop_graph
 import init_conf_check
 
 
-def graph(name, guarded=False, qualify=False):
+def graph(name, guarded=False, qualify=False, writer=False):
     features = set()
     if guarded:
         features.add('cms-rollback-guard')
     if qualify:
         features.add('cms-rollback-qualify')
+    if writer:
+        features.add('cms-first-write-withheld')
     return desktop_graph.init_conf(name, source_sha='a' * 40, catalog='vaio', packs=True, toolkit=True,
                                    tailscale=False, features=features)
 
@@ -64,6 +66,28 @@ class Guardian(unittest.TestCase):
             wrong = conf.replace(old, new)
             lines = [(n, line.split()) for n, line in enumerate(wrong.splitlines(), 1) if line.split()]
             self.assertTrue(init_conf_check.guardian_routes(lines, 'init.conf', required=True, mode='qualify'))
+
+    def test_writer_withheld_is_one_exact_unconfirmed_route(self):
+        conf = graph('vaio', writer=True)
+        lines = [(n, line.split()) for n, line in enumerate(conf.splitlines(), 1) if line.split()]
+        self.assertEqual(init_conf_check.guardian_routes(
+            lines, 'init.conf', required=True, mode='writer-withheld'), [])
+        self.assertEqual(init_conf_check.check(conf, move_only={}), [])
+        self.assertIn('%operation=first-write %writer-mode=writer-withheld', conf)
+        for forbidden in ['writer-authorized', 'write-authorization', 'service boot-update ',
+                          'send trialbooted ok', 'require sessiondone ']:
+            self.assertNotIn(forbidden, conf)
+        for old, new in [
+            ('%writer-mode=writer-withheld', '%writer-mode=writer-authorized'),
+            ('%writer-mode=writer-withheld', '%writer-mode=writer-withheld %write-authorization=anything'),
+            ('%operation=first-write', '%operation=rollback-guard'),
+            ('require cms-saved 10000 7361766564', 'wait cms-saved'),
+            ('sleep 120000', 'sleep 120000\nservice boot-update @+bootslots=block'),
+        ]:
+            wrong = conf.replace(old, new)
+            lines = [(n, line.split()) for n, line in enumerate(wrong.splitlines(), 1) if line.split()]
+            self.assertTrue(init_conf_check.guardian_routes(
+                lines, 'init.conf', required=True, mode='writer-withheld'), (old, new))
 
     def test_rejects_borrowed_grants_aliases_and_duplicate_owners(self):
         for line in ['ioport overlap 0xcf7 2', 'physical alias 0xfff7f000 8192', 'channel cms-evidence',

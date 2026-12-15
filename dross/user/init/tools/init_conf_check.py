@@ -122,7 +122,7 @@ def _pairs(words, prefix):
 
 def guardian_routes(lines, name, required=False, mode=None):
     """Mirror init's complete, single VAIO gate. Includes no general pre-PCI grant syntax."""
-    if not required and not any(w[0].startswith('pre-pci') or '%operation=rollback-guard' in w
+    if not required and not any(w[0].startswith('pre-pci') or '%operation=rollback-guard' in w or '%operation=first-write' in w
                                 or 'transmeta-guard-save' in w for _, w in lines):
         return []
     ports = {'ioport': (0xcf8, 0xd00), 'physical': (0xfff80000, 1 << 32)}
@@ -141,7 +141,7 @@ def guardian_routes(lines, name, required=False, mode=None):
 
     def guardian_value(program, word):
         key = word[1:].partition('=')[0] if word.startswith('%') else None
-        keys = {'transmeta-romctl': {'operation'}, 'atad': {'writable'},
+        keys = {'transmeta-romctl': {'operation', 'writer-mode'}, 'atad': {'writable'},
                 'filedisk': {'file', 'partition', 'writable', 'file2', 'partition2', 'writable2',
                              'file4', 'partition4', 'window4'},
                 'boot-image': {'slot'}, 'fsd': {'files-channel-root', 'writable'},
@@ -160,7 +160,8 @@ def guardian_routes(lines, name, required=False, mode=None):
     def number(word):
         return int(word, 16 if word.startswith('0x') else 10)
 
-    route_files = {'resident': 'vaio/guardian.routes', 'qualify': 'vaio/guardian-qualify.routes'}
+    route_files = {'resident': 'vaio/guardian.routes', 'qualify': 'vaio/guardian-qualify.routes',
+                   'writer-withheld': 'vaio/writer-withheld.routes'}
     if mode is not None and mode not in route_files:
         return [f'{name}: invalid rollback guardian mode {mode!r}']
     expected_routes = [(DROSS / path).read_text().splitlines() for key, path in route_files.items()
