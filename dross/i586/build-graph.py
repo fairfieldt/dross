@@ -63,7 +63,6 @@ TEST_FEATURES = {
     # Separate cargo invocations. The saver and normal pcid do not need rollback authority.
     'cms-rollback-guard': [('pcid', '', 'transmeta-guard-save')],
     'cms-first-write-withheld': [('pcid', '', 'transmeta-guard-save')],
-    'cms-first-write-authorized': [('pcid', '', 'transmeta-guard-save')],
     'cms-rollback-qualify': [],
 }
 # The fonts the image carries: every font in the tree, but not the two CJK faces desktop/fonts/fetch.sh downloads
@@ -278,8 +277,8 @@ def main():
                         help="tests only: camera-fake's test pattern as vaio-vm's camera (vaio-vm.toml [features.camera-fake])")
     parser.add_argument('--cms-rollback-guard', choices=('qualify', 'resident'),
                         help="physical VAIO only: include the stock CMS rollback guard; qualify withholds trial confirmation")
-    parser.add_argument('--cms-first-write', choices=('withheld', 'authorized'),
-                        help="physical VAIO only: fixed first normal-sector writer with separately selected authority")
+    parser.add_argument('--cms-first-write', choices=('withheld',),
+                        help="physical VAIO only: fixed first normal-sector writer with authority withheld")
     args = parser.parse_args()
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
         parser.error('--source-sha must be a full lowercase Git SHA')
@@ -304,8 +303,7 @@ def main():
         if args.platform != 'vaio':
             parser.error('--cms-first-write is only for the physical VAIO graph')
         features.add(f'cms-first-write-{args.cms_first_write}')
-        guardian_feature = ('vaio-cms-flash-write' if args.cms_first_write == 'withheld'
-                            else 'vaio-cms-flash-write-authorized')
+        guardian_feature = 'vaio-cms-flash-write'
         guardian_program = ('pcid', guardian_feature, 'transmeta-romctl')
         guarded_mode = f'writer-{args.cms_first_write}'
     out = args.out.resolve()

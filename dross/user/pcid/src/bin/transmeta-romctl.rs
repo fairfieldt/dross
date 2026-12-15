@@ -24,6 +24,11 @@ compile_error!(
     "first-write, rollback and stock-only qualification must be built into separate images"
 );
 
+#[cfg(feature = "vaio-cms-flash-write-authorized")]
+compile_error!(
+    "the one-use VAIO CMS banner-write authority was consumed and retired; a new candidate needs a new reviewed patch"
+);
+
 use alloc::{format, string::String, vec::Vec};
 use core::{
     fmt::Write,

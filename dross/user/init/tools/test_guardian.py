@@ -91,27 +91,9 @@ class Guardian(unittest.TestCase):
             self.assertTrue(init_conf_check.guardian_routes(
                 lines, 'init.conf', required=True, mode='writer-withheld'), (old, new))
 
-    def test_writer_authorized_is_one_exact_unconfirmed_route(self):
-        conf = graph('vaio', authorized=True)
-        lines = [(n, line.split()) for n, line in enumerate(conf.splitlines(), 1) if line.split()]
-        self.assertEqual(init_conf_check.guardian_routes(
-            lines, 'init.conf', required=True, mode='writer-authorized'), [])
-        self.assertEqual(init_conf_check.check(conf, move_only={}), [])
-        self.assertIn('%operation=first-write %writer-mode=writer-authorized', conf)
-        for forbidden in ['writer-withheld', 'write-authorization', 'service boot-update ',
-                          'send trialbooted ok', 'require sessiondone ']:
-            self.assertNotIn(forbidden, conf)
-        for old, new in [
-            ('%writer-mode=writer-authorized', '%writer-mode=writer-withheld'),
-            ('%writer-mode=writer-authorized', '%writer-mode=writer-authorized %write-authorization=anything'),
-            ('%operation=first-write', '%operation=rollback-guard'),
-            ('require cms-saved 10000 7361766564', 'wait cms-saved'),
-            ('sleep 120000', 'sleep 120000\nservice boot-update @+bootslots=block'),
-        ]:
-            wrong = conf.replace(old, new)
-            lines = [(n, line.split()) for n, line in enumerate(wrong.splitlines(), 1) if line.split()]
-            self.assertTrue(init_conf_check.guardian_routes(
-                lines, 'init.conf', required=True, mode='writer-authorized'), (old, new))
+    def test_writer_authorized_route_is_retired(self):
+        with self.assertRaises(ValueError):
+            graph('vaio', authorized=True)
 
     def test_rejects_borrowed_grants_aliases_and_duplicate_owners(self):
         for line in ['ioport overlap 0xcf7 2', 'physical alias 0xfff7f000 8192', 'channel cms-evidence',

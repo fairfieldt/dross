@@ -248,24 +248,11 @@ end = ["sleep 120000", "reboot powersystem"]
 # The exact first-write binary is qualified separately with its authorization
 # withheld. Like the stock qualifier it never confirms its boot-slot trial;
 # after its nonce-bound report is durable, a cold cycle returns to the resident
-# guardian in the previous slot. No authorized build route exists until the
-# controller receives explicit human authorization.
+# guardian in the previous slot. A future authorized build route requires a
+# new reviewed candidate patch and explicit human authorization.
 [features.cms-first-write-withheld]
 channels = [
     "pre-pci-check transmeta-romctl cms-evidence %operation=first-write %writer-mode=writer-withheld",
-    "channel cms-saved",
-]
-services = [
-    "native-check transmeta-guard-save 0 @cms-evidence=evidence @+bootfiles=files @cms-saved=done %pci=none",
-    "require cms-saved 10000 7361766564",
-]
-replace-after-session = true
-replace-end = true
-end = ["sleep 120000", "reboot powersystem"]
-
-[features.cms-first-write-authorized]
-channels = [
-    "pre-pci-check transmeta-romctl cms-evidence %operation=first-write %writer-mode=writer-authorized",
     "channel cms-saved",
 ]
 services = [

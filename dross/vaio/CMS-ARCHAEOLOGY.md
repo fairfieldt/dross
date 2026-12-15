@@ -8,15 +8,18 @@ The immediate objective was to recover Sony's Code Morphing Software (CMS) witho
 longer-term objective is to boot a deliberately modified CMS while retaining a reliable way back to the factory
 image.
 
-The main recovery result is complete: all four 512 KiB views of the 2 MiB parallel flash are represented in the
-captures. The three lower banks containing CMS, boot code, and OEM data were each read twice with identical results;
-the upper bank is the captured Phoenix x86 BIOS. The normal and recovery CMS images have been reconstructed and
-decompressed. No flash erase, flash program command, ROM-window write, mode-EEPROM write, or CMS download has been
-issued.
+The recovery result is complete: all four 512 KiB views of the 2 MiB parallel flash are represented in the captures.
+The three lower banks containing CMS, boot code, and OEM data were each read twice with identical results; the upper
+bank is the captured Phoenix x86 BIOS. The normal and recovery CMS images have been reconstructed and decompressed.
 
-This is a recovery of the **flash-resident CMS image**, not yet a dump of the separate 16 MiB hidden RAM range used by
-the running translator. The flash recovery is sufficient to begin constructing a modified persistent image. A later
-instrumented CMS may also provide the cleanest software route to exporting its live hidden RAM.
+The first controlled write also passed on 2026-12-15. A one-time image changed only the 24-byte version field in
+normal flash sector `0x0c`, read back the complete candidate bank, and booted the Dross desktop on that modified normal
+CMS. The machine then cold-cycled to the separately built resident guardian, which restored the sector to stock and
+verified it twice. Recovery CMS, boot/OEM data, BIOS, and the mode-bit EEPROM were not changed.
+
+This is a recovery and write-path proof for the **flash-resident CMS image**, not yet a dump of the separate 16 MiB
+hidden RAM range used by the running translator. A later instrumented CMS remains the most promising software route
+to exporting its live hidden RAM.
 
 ## Hardware model
 
@@ -505,9 +508,11 @@ and exactly the 24 changes at offsets `0x3f..0x56`. It programs the envelope mag
 and attempts one fixed stock rescue after a determinate post-command failure. A poll timeout is treated as an
 indeterminate busy device and never starts a second command sequence.
 
-The checked-in first-write graph remains inert: its authorization value is `WITHHELD`. Even an authorized successful
-writer never confirms its boot-slot trial. After its report is synced and read back it power-cycles; the hardware
-watchdog is the hang fallback. GRUB therefore loads the previously installed resident image on the next start.
+The ordinary first-write graph remains inert: its authorization value is `WITHHELD`. A separately reviewed, one-use
+authorization was added only for the first physical write. Even that successful writer could not confirm its own
+boot-slot trial. After its report was synced and read back it power-cycled; the hardware watchdog remained the hang
+fallback. GRUB therefore loaded the previously installed resident image on the next start. The durable authorization
+receipt is now `completed-stock-restored`, and the one-use build route is retired after the result below.
 
 The resident image now has a pre-PCI rollback guardian. It is the first child process and receives
 only CF8/CFC, the 512 KiB system-ROM window, a private evidence channel, and a mode-bound 128-bit boot nonce. Before storage, pcid, USB,
@@ -525,11 +530,11 @@ uses an adjacent exact `require` as a hard ordering barrier, and its serviced up
 missing, malformed, duplicate, or handle-bearing messages leave the trial unconfirmed. The obsolete standalone
 rollback graph, which started its updater before the proof was durably saved, is retired.
 
-No erase or program command has been issued. The graph, host controller, adversarial routing tests, binary separation,
-Pentium instruction audit and independent source review are complete. The two final physical stock gates also passed
-on 2026-12-15. The resident guardian was first stopped through a controlled 60-second cold cycle, producing a finished
-stock receipt. Writer-withheld image `beb5d2f908df42b66813fe7215cbf02051d757eda818f5ac1c94934b8bde3643`,
-built from `f2c82c872c9618ced8ead9faeaf69cb2787163dc`, then ran as an unconfirmed trial. It proved the exact
+The graph, host controller, adversarial routing tests, binary separation, Pentium instruction audit and independent
+source review were complete before any write. The two final physical stock gates passed on 2026-12-15. The resident
+guardian was first stopped through a controlled 60-second cold cycle, producing a finished stock receipt.
+Writer-withheld image `beb5d2f908df42b66813fe7215cbf02051d757eda818f5ac1c94934b8bde3643`, built from
+`f2c82c872c9618ced8ead9faeaf69cb2787163dc`, then ran as an unconfirmed trial. It proved the exact
 `0x02000085` watchdog value and refused before any A1 bank selection. Its report records zero PCI configuration-data
 writes, ROM-window writes, erase commands, and program commands. The report and its independent post-sync reread both
 hash to `90fe23f7f73eb4d24422ed082abba108338aa4512becd9b1efcb8a3b71eed513`.
@@ -541,6 +546,28 @@ sector was the stock hash, the recovery container was exact, the protected range
 zero erase or program commands. The host accepted the trial only after rereading the durable writer report and seeing
 the trial slot cleared. The archived controller result is `status=pass` and `safe_to_release=true`.
 
+### First controlled nonvolatile trial
+
+The authorized image was built from commit `13fbb78a3b6def86f7f04f65f3712ca3fb57ac64`; its boot image is SHA-256
+`917ccae4d09e270ea62c353725cf7d8c53806c0feaa8b7fb747c1661061e13ce`. The one-use receipt was consumed before
+installation and bound that image to resident guardian
+`4fb15367752aac6fdb0a4302ecf228491aea81507460574dfca97ceee552bcd9` and the fixed candidate.
+
+On hardware, the writer re-read and matched the stock normal and recovery CMS, protected ranges, BIOS, flash identity,
+protection state, watchdog, and fixed one-sector plan. It changed only the 24-byte version field in normal sector
+`0x0c`. Complete bank-1 readback matched the planned candidate hash
+`aa415eab12f51dc86a8fc6fdfe33a1cb53fdf8be1b5e7bfcbbfd55fbbd06f2f4`; the candidate sector matched
+`f47e009b606251ea3a61b5f4570b0307afcdee2827bab6803252d3d1bacc1270`. The writer recorded 65,052 programmed
+bytes, 196,608 verified bytes, and 260,216 flash command writes. Its saved report and independent reread are
+byte-identical and hash to `4521e29af29a54712e3dddcdef776384377616639ccaaf14422e54791f2bcfdf`.
+
+The modified normal CMS booted successfully: Dross drew its first desktop frame at 40.029 seconds and started the
+launcher terminal at 40.815 seconds. The unconfirmed slot then cold-cycled into the resident guardian. The guardian
+recognized the exact candidate, restored sector `0x0c` to stock, re-read the full normal CMS twice, and independently
+proved the recovery CMS, boot/OEM ranges, and BIOS unchanged. Its report hashes to
+`0840b544fdbf9e57a33dd68036ad3fb713333179eec8ac9517423de669d7f74b`. The final controller record is
+`status=pass`, `safe_to_release=true`, with the stock guardian in the boot slot and no trial or rollback pending.
+
 ## What this means for a modified CMS
 
 The signing key is not the boot barrier it first appeared to be. The official updater accepts signed capsules under
@@ -550,28 +577,27 @@ therefore install a rebuilt resident image without forging the updater signature
 integrity requirements are honored.
 
 The recovery copy being byte-identical to normal gives a useful rollback asset, but only if it remains untouched.
-Static code now establishes normal-first, recovery-second selection when envelope loading fails. A successful forced
-recovery boot, and fallback after a valid image begins executing and then fails, remain unproved. A binary backup is
-not by itself a recovery mechanism.
+Static code now establishes normal-first, recovery-second selection when envelope loading fails. The first trial
+proved fallback through a separately controlled guardian after a valid modified CMS boot; it did not force the
+processor's own recovery-CMS selector. That native recovery path and interruption during erase/program remain
+unproved. A binary backup is not by itself a recovery mechanism.
 
-The remaining safe sequence is:
+The first nonvolatile milestone is complete. The next sequence is:
 
-1. Obtain explicit authorization for one nonvolatile trial. A separate, reviewable patch must create the otherwise
-   unconstructible writer authority; the checked-in target accepts only `WITHHELD` and cannot program flash.
-2. Rebuild and audit that one image, require the qualified resident guardian as its exact previous boot image, keep
-   stable external power, and allow writes only to normal sector `0x0c`. Recovery, boot, OEM, BIOS, and the mode-bit
-   EEPROM remain unreachable.
-3. Program the recovery-derived 24-byte banner candidate, read back and hash the complete sector, and cold-cycle into
-   the guardian. The guardian must independently accept the fixed candidate or restore stock before ordinary startup.
-4. Do not advance to a payload-changing image until the banner-only candidate boots and the stock-restoration route
-   has been deliberately exercised or otherwise physically established.
-5. Once a modified CMS runs, add a bounded export primitive for the hidden 16 MiB range. This can recover the exact
-   live translator image and runtime state that ordinary x86 and IDE DMA cannot see.
+1. Use the reconstructed/decompressed normal CMS and the emulator work to choose the smallest payload change that can
+   expose a bounded diagnostic or export primitive. Preserve the recovery image byte-for-byte.
+2. Build an offline candidate and prove its container layout, branch targets, checksums, decompression, and emulated
+   startup before creating any new write authority.
+3. Keep the now-proven resident guardian as the previous boot image. Bind any new authorization to one exact source,
+   boot image, full candidate hash, sector plan, and stock rollback image; keep stable external power.
+4. Write only the normal-CMS sectors the payload actually changes, hash complete affected banks, boot it as an
+   unconfirmed trial, and let the guardian restore stock after the observation window.
+5. Once the instrumented CMS runs, export the hidden 16 MiB range in bounded chunks. This can recover the exact live
+   translator image and runtime state that ordinary x86 and IDE DMA cannot see.
 
-No flash-write experiment should begin merely because the image format and command engine are understood. It still
-needs a qualified resident guardian, stable external power, and explicit authorization for the nonvolatile operation.
-The native `0x47c`/12 V route is a fallback for protected groups, not a requirement for normal groups 3 and 4 on the
-measured chip.
+The one-time banner authorization is consumed and cannot be reused. A payload-changing experiment still needs a new,
+candidate-specific authorization, the qualified resident guardian, and stable external power. The native `0x47c`/12 V
+route is a fallback for protected groups, not a requirement for normal groups 3 and 4 on the measured chip.
 
 ## Evidence and source trail
 
@@ -592,6 +618,8 @@ Primary retained evidence is under `results/vaio-cms-software-20261213/`:
   settled-slot evidence used as the writer trial's required predecessor;
 - `writer-withheld-trial-20261215/`: the packed build receipt, exact writer report and reread, returned resident
   guardian report, kernel logs, slot state, and host result for the final no-write qualification;
+- `authorized-writer-trial-20261215/`: the one-use receipt, exact build record, writer report and independent reread,
+  modified-CMS boot log, returned guardian report, slot state, and final passing controller result;
 - `software-avenues.md`, `sony-recovery.md`, `upgrade-protocol.md`, and `capsule-auth.md`: contemporaneous detailed
   avenue reports. Their interim conclusions are superseded where this later recovery record says otherwise.
 
@@ -602,6 +630,9 @@ Relevant branch history, in experimental order:
 6fded2ec3  Return ROMCTL trials through chipset watchdog
 2b6a6c34b  Capture the observed TM5800 C0 window twice
 7747f0aac  Dump TM5800 CMS banks through direct selectors
+ccf97e700  Qualify VAIO CMS rollback guardian before flash writes
+f2c82c872  Add withheld VAIO CMS writer qualification
+13fbb78a3  Authorize one guarded VAIO CMS write trial
 ```
 
 Period and hardware references:

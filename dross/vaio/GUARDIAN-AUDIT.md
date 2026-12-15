@@ -89,12 +89,41 @@ sector, exact recovery copy, protected ranges and BIOS. It selected
 to `0x06`, and produced a durable report. The host result is `status=pass`,
 `safe_to_release=true`, with the trial cleared and no rollback pending.
 
+## First controlled write result
+
+The independently reviewed authorized image was built from commit
+`13fbb78a3b6def86f7f04f65f3712ca3fb57ac64`. Its boot image is SHA-256
+`917ccae4d09e270ea62c353725cf7d8c53806c0feaa8b7fb747c1661061e13ce`.
+The controller durably consumed its one-use receipt before staging it and
+required resident guardian
+`4fb15367752aac6fdb0a4302ecf228491aea81507460574dfca97ceee552bcd9`
+as the exact previous image.
+
+The physical trial passed. It changed only the 24-byte version field in normal
+CMS sector `0x0c`. Full bank-1 readback matched candidate SHA-256
+`aa415eab12f51dc86a8fc6fdfe33a1cb53fdf8be1b5e7bfcbbfd55fbbd06f2f4`;
+the sector matched
+`f47e009b606251ea3a61b5f4570b0307afcdee2827bab6803252d3d1bacc1270`.
+The modified normal CMS booted the Dross desktop. The unconfirmed trial then
+cold-cycled into the resident guardian, which recognized the candidate,
+restored exact stock, read the complete normal CMS twice, and independently
+proved recovery CMS, boot/OEM data, BIOS, and A1 restoration unchanged.
+
+The saved writer report and independent reread are byte-identical and hash to
+`4521e29af29a54712e3dddcdef776384377616639ccaaf14422e54791f2bcfdf`.
+The guardian report hashes to
+`0840b544fdbf9e57a33dd68036ad3fb713333179eec8ac9517423de669d7f74b`.
+The controller ended with `status=pass`, `safe_to_release=true`, stock in the
+boot slot, and no trial or rollback pending. The receipt is permanently marked
+`completed-stock-restored`; the one-use authorized build route is retired.
+
 The trust boundary includes the boot bundle, init, service binaries and kernel.
 Raw PCI ports themselves cannot limit which device the guardian addresses.
 The code removes the watchdog write path. Filesystem readback establishes what
-fsd serves after sync, not power-loss resilience. Host tests and i586 builds
-do not establish reset behavior, recovery selection or successful reprogramming
-on hardware. Successful flash programming and a boot from the banner candidate
-are still unproved. The checked-in writer remains authorization-withheld; a
-separate reviewed patch and explicit approval are required before the first
-nonvolatile command. Retained hardware evidence was read locally.
+fsd serves after sync, not power-loss resilience. The hardware trial now proves
+successful normal-sector programming, complete readback, a boot from the banner
+candidate, and exact guardian restoration. It does not prove behavior under
+power loss during erase/program or the processor's native recovery-CMS selector.
+The ordinary writer remains authorization-withheld. Any payload-changing trial
+requires a new candidate-specific reviewed patch and explicit approval.
+Retained hardware evidence was read locally.

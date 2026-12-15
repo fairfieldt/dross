@@ -59,7 +59,7 @@ class Config(unittest.TestCase):
             platform.STATE = Path(state)
             try:
                 for name in ('vaio', 'vaio-cms-guardian-qualify', 'vaio-cms-guardian',
-                             'vaio-cms-writer-withheld', 'vaio-cms-writer-authorized'):
+                             'vaio-cms-writer-withheld'):
                     self.assertEqual(platform.machine_state(name), Path(state)/'vaio')
                 self.assertEqual(platform.STATE/'vaio-cms-guardian/build.json',
                                  Path(state)/'vaio-cms-guardian/build.json')
@@ -71,8 +71,7 @@ class Config(unittest.TestCase):
                          ['--cms-rollback-guard', 'resident'])
         self.assertEqual(platform.TARGETS['vaio-cms-writer-withheld']['args'],
                          ['--cms-first-write', 'withheld'])
-        self.assertEqual(platform.TARGETS['vaio-cms-writer-authorized']['args'],
-                         ['--cms-first-write', 'authorized'])
+        self.assertNotIn('vaio-cms-writer-authorized', platform.TARGETS)
 
     def test_placeholders_name_declared_inputs(self):
         for name, target in platform.TARGETS.items():
