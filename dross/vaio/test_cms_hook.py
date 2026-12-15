@@ -190,6 +190,17 @@ class TestHook(unittest.TestCase):
         self.assertEqual((c.pc, c.read_reg(8), c.pcs[hook.ENTRY]), (hook.UD, 0x8012, 201))
         self.assertGreater(c.pcs[hook.COMPILED_FAULT], 0)
 
+    def test_all_four_cells(self):
+        # Size prefixes select the other interpreter pages, as 32-bit code does.
+        for prefix in (b"", b"\x66", b"\x67", b"\x66\x67"):
+            body = prefix + hook.OPCODE + b"\x66\x01\xC5\x66\x4B"     # ADD EBP, EAX; DEC EBX
+            loop = body + b"\x75" + struct.pack("b", -len(body) - 2)
+            start = mov(ESI, 0x8E004) + mov(ECX, hook.PEEK) + mov(EBP, 0) + mov(EBX, 60)
+            c = self.finish(start + loop)
+            word, = struct.unpack_from("<I", self.cms, 4)
+            self.assertEqual(c.read_reg(EBP), 60 * word & 0xFFFFFFFF, prefix)
+            self.assertEqual(c.pcs[hook.ENTRY], 61, prefix)
+
 
 if __name__ == "__main__":
     unittest.main()

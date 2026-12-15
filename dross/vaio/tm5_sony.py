@@ -459,14 +459,21 @@ def rotate_middle(c, data, path):
     c.run((IRAM_BASE + 0x130,), budget=64)
 
 
+def arena_bounds(c, start):
+    """Round like the literals at ED650 and ED660 in the loaded CMS."""
+    mask, = struct.unpack("<I", c.mem.read(CODE, 0xED650, 4))
+    up, = struct.unpack("<I", c.mem.read(CODE, 0xED660, 4))
+    return (start + up) & mask, OEM & mask
+
+
 def restart_arena(c):
     """Activate only the extent selected by ED640 from startup bounds."""
     first = c.pool_end == POOL_END
-    low, end = (c.csrs.get((0x74B, 15), 0) + 0xFFF) & ~0xFFF, OEM
+    low, end = arena_bounds(c, c.csrs.get((0x74B, 15), 0))
     span = c.csrs.get((LOCAL + 6, 1), 0)
-    if (span not in (16 << 20, 1040 << 20, 144 << 20) or first and low != 0x25A000
+    if (span not in (16 << 20, 1040 << 20, 144 << 20) or first and low != arena_bounds(c, 0x25A000)[0]
             or c.pc != 0xB4F30 or c.pending or c.read_reg(40) != low or c.read_reg(41) != end - low
-            or c.csrs.get((0x74B, 14)) != end or c.csrs.get((0x74B, 15)) != 0x258B80 + (span >> 12)
+            or c.csrs.get((0x74B, 14)) != OEM or c.csrs.get((0x74B, 15)) != 0x258B80 + (span >> 12)
             or c.mem.read(RAM, 0x256318, 16) != struct.pack("<4I", low, end, low, end)):
         raise Stop("restart-bounds")
     if first:
@@ -480,6 +487,11 @@ def restart_arena(c):
                 raise Stop("restart-overlap", a)
         c.mem.banks[RAM] = keep + [(low, old)]
         c.mem.map(RAM, 0x259B80, bytes(0x480))
+        # RAM that cms_hook's coarser rounding leaves outside the arena.
+        if low > 0x25A000:
+            c.mem.map(RAM, 0x25A000, bytes(low - 0x25A000))
+        if end < OEM:
+            c.mem.map(RAM, end, bytes(OEM - end))
     else:
         c.mem.locate(RAM, low, end - low)
     # Old lines cease to be executable when the underlying arena is cleared.
@@ -506,8 +518,8 @@ def seed_rom_permissions(c, events):
 def clear_arena(c, path):
     """Fold the middle of the fixed four-store zero loop, as for rotate_middle."""
     from tm5 import WIDE
-    low, end = c.read_reg(40), OEM
-    if low not in (0x25A000, 0x29A000, 0x262000):
+    low, end = c.read_reg(40), arena_bounds(c, 0)[1]
+    if low not in [arena_bounds(c, a)[0] for a in (0x25A000, 0x29A000, 0x262000)]:
         raise Stop("arena-loop-bounds")
     code = c.mem.read(CODE, 0xB4F60, 48)
     if (hashlib.sha256(code).hexdigest() !=
@@ -592,8 +604,11 @@ def clear_guest(c, path, events):
 
 
 def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, config=NATIVE_CONFIG,
-        vga_rom=None):
+        vga_rom=None, cms=None):
     board = Board(flash[:0x180000])
+    if cms is not None:  # A same-size replacement, such as cms_hook.patch makes.
+        check(len(cms) == len(board.cms), "replacement CMS size")
+        board.cms = board.code[0x8E000] = cms
     path = hashlib.sha256()
     events = []
 
