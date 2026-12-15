@@ -3205,9 +3205,7 @@ fn spawn_bt_worker<R: SdhciRegs>(
             if want_headset_audio && next_sco_retry_ms != 0 && now_ms >= next_sco_retry_ms {
                 next_sco_retry_ms = 0;
                 if !bt.has_headset_session() {
-                    if let Some(peer) = bt_peer_opt
-                        && next_auto_retry_ms == 0
-                    {
+                    if bt_peer_opt.is_some() && next_auto_retry_ms == 0 {
                         next_auto_retry_ms = now_ms;
                     }
                 } else {
@@ -3271,7 +3269,9 @@ fn spawn_bt_worker<R: SdhciRegs>(
                         if want_headset_audio {
                             let ok = bt.set_headset_audio(true, now_ms);
                             println!("hoki-bt: auto-opening eSCO on connect -> {ok}");
-                            if !ok {
+                            if ok {
+                                next_sco_retry_ms = 0;
+                            } else {
                                 next_sco_retry_ms = now_ms.saturating_add(500);
                             }
                         }

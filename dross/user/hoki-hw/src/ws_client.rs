@@ -625,6 +625,11 @@ impl<S: WsStream> WsClient<S> {
         &self.stream
     }
 
+    /// Number of unconsumed bytes currently buffered awaiting frame completion.
+    pub fn rx_buffered(&self) -> usize {
+        self.rx_buf.len().saturating_sub(self.rx_at)
+    }
+
     /// Mutably borrow the underlying transport stream.
     pub fn stream_mut(&mut self) -> &mut S {
         &mut self.stream

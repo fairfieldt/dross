@@ -751,7 +751,7 @@ pub enum RealtimeEvent {
     UserTranscript(String),
     ResponseDone,
     Error(String),
-    Other,
+    Other(String),
 }
 
 /// Decode a JSON text frame received from OpenAI Realtime into a `RealtimeEvent`.
@@ -801,7 +801,7 @@ pub fn parse_realtime_event(json_text: &str) -> Result<RealtimeEvent, VoiceError
                 .unwrap_or("unknown realtime error");
             Ok(RealtimeEvent::Error(String::from(msg)))
         }
-        _ => Ok(RealtimeEvent::Other),
+        _ => Ok(RealtimeEvent::Other(String::from(event_type))),
     }
 }
 
@@ -1345,7 +1345,7 @@ mod tests {
 
         assert_eq!(
             parse_realtime_event(r#"{"type":"rate_limits.updated","rate_limits":[]}"#).unwrap(),
-            RealtimeEvent::Other
+            RealtimeEvent::Other(String::from("rate_limits.updated"))
         );
     }
 
