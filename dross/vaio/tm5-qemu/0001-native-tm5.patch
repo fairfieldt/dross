@@ -459,12 +459,12 @@ new file mode 100644
 +            VaioPCI *v = (VaioPCI *)mem;
 +
 +            mem->config_write = vaio_mem_write;
-+            for (unsigned i = 0; i < 2; i++) {
++            for (unsigned i = 0; i < ARRAY_SIZE(vaio_geometry_alias); i++) {
 +                memory_region_init_alias(&v->probe[i], OBJECT(mem), "vaio.geometry",
 +                                         machine->ram, 0, 4096);
 +                memory_region_set_enabled(&v->probe[i], false);
 +                memory_region_add_subregion_overlap(get_system_memory(),
-+                    (32 * MiB) << (2 * i), &v->probe[i], 3);
++                    vaio_geometry_alias[i], &v->probe[i], 3);
 +            }
 +        }
 +    }
@@ -487,10 +487,13 @@ diff --git a/include/hw/vaio.h b/include/hw/vaio.h
 new file mode 100644
 --- /dev/null
 +++ b/include/hw/vaio.h
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,61 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#ifndef HW_VAIO_H
 +#define HW_VAIO_H
++
++/* G E09A5..E0D87 probes the first page at these two offsets. */
++static const uint32_t vaio_geometry_alias[] = { 32U << 20, 128U << 20 };
 +
 +/* PM 40..47. Synchronous byte protocol used by the two Sony machines. */
 +static inline void vaio_pm_store(uint8_t *pm, uint8_t *eeprom, unsigned addr,
@@ -980,7 +983,7 @@ diff --git a/target/tm5/cpu.h b/target/tm5/cpu.h
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/cpu.h
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,99 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#ifndef TM5_CPU_H
 +#define TM5_CPU_H
@@ -1017,11 +1020,14 @@ new file mode 100644
 +    uint32_t remap_reads, remap_writes;
 +    bool config_override;
 +    GHashTable *tags;
++    GHashTable *guest_words;
 +    uint8_t pmu[256], isa[256];
 +    uint8_t pm[256], eeprom[256];
 +    bool pmu_valid[256], isa_valid[256];
 +    uint32_t dispatch;
 +    uint32_t ext[64];
++    uint64_t descriptor;
++    uint32_t descriptor_address;
 +    uint32_t special[64], extra[64];
 +    bool special_valid[64], extra_valid[64];
 +    /* Snapshot for the speculative interval at IRAM+8b8. */
@@ -1081,7 +1087,7 @@ diff --git a/target/tm5/execute.c b/target/tm5/execute.c
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/execute.c
-@@ -0,0 +1,688 @@
+@@ -0,0 +1,698 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Recovered TM5 integer bundles. Evaluate against old state before publication. */
 +#include "qemu/osdep.h"
@@ -1105,6 +1111,7 @@ new file mode 100644
 +    uint32_t r[64], flags, pc, addr, value;
 +    uint64_t writes;
 +    bool store, store64;
++    bool guest_store;
 +    uint32_t high;
 +    uint32_t publish;
 +    uint32_t tag_address, tag_value;
@@ -1119,6 +1126,8 @@ new file mode 100644
 +    bool csr_write, local_write, fetch, divide;
 +    bool wide_out, config_read, config_write;
 +    bool dram_read, dram_write;
++    bool descriptor_read, descriptor_load;
++    uint32_t descriptor_low;
 +    uint64_t dram_value;
 +    uint32_t idle, iram_index, iram_base, iram_length;
 +    uint32_t csr_value, guest, width, fetched, mem_k, mem_atom;
@@ -1165,6 +1174,8 @@ new file mode 100644
 +            printf("%02x", s->data[0x256318 + i]);
 +        }
 +        printf("\"");
++        printf(",\"segment_limits\":[%u,%u,%u,%u,%u,%u]",
++               v->csr[24], v->csr[25], v->csr[26], v->csr[27], v->csr[28], v->csr[29]);
 +        printf(",\"profile_remaining\":%u,\"cache_state\":[%u,%u,%u,%u]",
 +               v->local[0x65], v->s49, v->control, v->cfg[0x92], v->cache_queries);
 +        printf(",\"pit\":[%u,%u,%u],\"attributes\":[%u,%u],\"host\":\"",
@@ -1740,7 +1751,12 @@ new file mode 100644
 +    }
 +    if (commit) {
 +        for (i = 0; i < s->pending; i++) {
-+            stl_le_p(s->data + s->addr[i], s->value[i]);
++            if (s->sony && (s->addr[i] & 0x80000000U)) {
++                g_hash_table_insert(s->sony->guest_words, GUINT_TO_POINTER(s->addr[i]),
++                                    GUINT_TO_POINTER(s->value[i]));
++            } else {
++                stl_le_p(s->data + s->addr[i], s->value[i]);
++            }
 +        }
 +        s->pending = 0;
 +        s->commits++;
@@ -1789,7 +1805,7 @@ diff --git a/target/tm5/sony.c.inc b/target/tm5/sony.c.inc
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/sony.c.inc
-@@ -0,0 +1,2189 @@
+@@ -0,0 +1,2307 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Sony CMS integer, local instruction store and identity-mapped guest ROM. */
 +#include "hw/vaio.h"
@@ -1987,10 +2003,40 @@ new file mode 100644
 +        t->csr_value = (v->csr[0] & ~1) | (reg(s, x) & 1);
 +        return true;
 +    }
++    if (slot1 && (w == 0x5109bfa3 || w == 0x5009a6a3)) {
++        uint32_t selector = reg(s, y);
++        if (selector != 8 || !(v->local[0x23] & 1) ||
++            !v->csr_valid[30] || v->csr[30] < selector + 7) {
++            finish(s, "descriptor-selector", 2);
++        }
++        if (op == 0x510) {
++            put(s, t, d, selector);
++        } else {
++            if (reg(s, x) != selector) {
++                finish(s, "descriptor-index", 2);
++            }
++            put(s, t, d, v->ext[30] + selector);
++        }
++        return true;
++    }
++    if (slot1 && op == 0x538 && (x == 0 || x == 3 || x == 4 || x == 5) &&
++        d == x + 10 && (w & 255) == 0xa3) {
++        if (reg(s, y) != 8 || v->descriptor != 0x008f93000000ffffULL ||
++            v->descriptor_address != v->ext[30] + 8 || !(v->local[0x23] & 1)) {
++            finish(s, "descriptor-type", 2);
++        }
++        t->descriptor_load = true;
++        t->csr_write = true;
++        t->csr = 16 + x;
++        t->csr_value = reg(s, y);
++        put(s, t, d, 0);
++        return true;
++    }
 +    if (w == 0x1c002100 || w == 0x1c002600) {
 +        unsigned width = (v->dynamic & 3) + 1;
 +        unsigned limit = 24 + ((v->dynamic >> 14) & 7);
-+        if ((v->dynamic & ~0x1c003U) != 0x04300000 || width == 3) {
++        uint32_t access = v->dynamic & ~0x1c003U;
++        if ((access != 0x04300000 && access != 0x08300000) || width == 3) {
 +            finish(s, "dynamic-atom", 2);
 +        }
 +        if (limit > 29 || !v->csr_valid[limit] ||
@@ -1999,6 +2045,10 @@ new file mode 100644
 +        }
 +        if ((uint64_t)reg(s, x) + width - 1 > v->csr[limit]) {
 +            finish(s, "guest-limit", 2);
++        }
++        if (t->mem_k && ((access == 0x08300000) !=
++                         (((t->mem_atom >> 20) & 0x1ff) == 0x44))) {
++            finish(s, "dynamic-access", 2);
 +        }
 +        return true;
 +    }
@@ -2172,6 +2222,9 @@ new file mode 100644
 +            finish(s, "unmodeled-csr", 2);
 +        }
 +        a = v->csr[x];
++        if (x == 33 && v->local_valid[0x23]) {
++            a = (a & ~2U) | ((v->local[0x23] & 1) << 1);
++        }
 +        if (x == 8 && v->cfg_valid[0x3b]) {
 +            a |= (v->cfg[0x3b] & 0x02000000U) << 2;
 +        }
@@ -2734,6 +2787,34 @@ new file mode 100644
 +    return true;
 +}
 +
++/* Use the high bit only as a pending-store queue tag. No modeled guest
++ * RAM address is above 512 MiB and native data is bounded to 16 MiB. */
++static uint32_t sony_guest_word(CPUTM5State *s, uint32_t addr)
++{
++    SonyTM5 *v = s->sony;
++    uint32_t page = addr & ~4095U;
++
++    if (addr & 3) {
++        finish(s, "alignment", 2);
++    }
++    if (!v->local_valid[0x23] || (v->local[0x23] & 0x80000000U)) {
++        finish(s, "guest-paging", 2);
++    }
++    if (v->cfg[0x29] == 0x40000000) {
++        for (unsigned i = 0; i < ARRAY_SIZE(vaio_geometry_alias); i++) {
++            if (page == vaio_geometry_alias[i]) {
++                return 0x80000000U | (addr & 4095);
++            }
++        }
++        switch (page) {
++        case 0: case 4 << 20: case 8 << 20: case 16 << 20:
++        case 64 << 20: case 256 << 20: case 512 << 20:
++            return 0x80000000U | addr;
++        }
++    }
++    finish(s, "guest-ram", 2);
++}
++
 +static uint32_t sony_read(CPUTM5State *s, Delta *t, uint32_t addr, uint32_t n)
 +{
 +    uint32_t off;
@@ -2744,6 +2825,21 @@ new file mode 100644
 +        off = addr - 0xfff80000;
 +    } else if (addr >= 0xe0000 && addr < 0x100000) {
 +        off = addr - 0x80000;
++    } else if (n == 4) {
++        uint32_t key = sony_guest_word(s, addr);
++        gpointer ptr;
++        for (i = s->pending; i; i--) {
++            if (s->addr[i - 1] == key) {
++                result = s->value[i - 1];
++                goto done;
++            }
++        }
++        if (!g_hash_table_lookup_extended(s->sony->guest_words, GUINT_TO_POINTER(key),
++                                           NULL, &ptr)) {
++            finish(s, "guest-uninitialized", 2);
++        }
++        result = GPOINTER_TO_UINT(ptr);
++        goto done;
 +    } else {
 +        finish(s, "unmapped", 2);
 +    }
@@ -2753,6 +2849,7 @@ new file mode 100644
 +    for (i = 0; i < n; i++) {
 +        result |= (uint32_t)s->rom[0x180000 + off + i] << (8 * i);
 +    }
++done:
 +    t->fetch = true;
 +    t->guest = addr;
 +    t->width = n;
@@ -3267,6 +3364,26 @@ new file mode 100644
 +        put(s, t, d, v->local[index] & (op == 0x51 ? 255 : op == 0x52 ? 65535 : ~0U));
 +        return true;
 +    }
++    if (w == 0x0780309b) {
++        a = reg(s, y);
++        if (a != v->ext[30] + 8) {
++            finish(s, "descriptor-load", 2);
++        }
++        t->descriptor_low = sony_read(s, t, a, 4);
++        sony_read(s, t, a + 4, 4);
++        t->descriptor_read = true;
++        return true;
++    }
++    if (op == 0x44 && d == 56 && k == 3) {
++        if (s->pending == TM5_STORES) {
++            finish(s, "store-limit", 2);
++        }
++        t->store = t->guest_store = true;
++        t->guest = reg(s, y);
++        t->addr = sony_guest_word(s, t->guest);
++        t->value = reg(s, x);
++        return true;
++    }
 +    if ((op == 0x40 || op == 0x50 || op == 0x58) && (x == 48 || x == 49) && k) {
 +        a = reg(s, y);
 +        n = 1U << (k - 1);
@@ -3424,9 +3541,11 @@ new file mode 100644
 +    uint8_t *dest;
 +
 +    if (s->pc == 0xb4f30 && v->arena_setup) {
-+        unsigned low = v->arena ? 0x29a000 : 0x25a000;
++        unsigned low = (v->bounds[1] + 0xfff) & ~0xfffU;
 +
-+        if (v->bounds[0] != SONY_OEM || v->bounds[1] != low - 0x480 || s->pending ||
++        uint32_t span = v->cfg[1];
++        if ((span != (16U << 20) && span != (1040U << 20) && span != (144U << 20)) ||
++            v->bounds[0] != SONY_OEM || v->bounds[1] != 0x258b80 + (span >> 12) || s->pending ||
 +            reg(s, 40) != low || reg(s, 41) != SONY_OEM - low ||
 +            ldl_le_p(s->data + 0x256318) != low ||
 +            ldl_le_p(s->data + 0x25631c) != SONY_OEM ||
@@ -3438,8 +3557,9 @@ new file mode 100644
 +        v->arena = true;
 +        memset(v->published, 0, sizeof(v->published));
 +        memset(v->code + v->pool_base, 0, v->pool_end - v->pool_base);
-+        v->pool_base = low == 0x25a000 ? SONY_WARM_BASE : 0x4e4000;
++        v->pool_base = low + (span >> 9) + 0x42000;
 +        v->pool_end = SONY_OEM;
++        fprintf(stderr, "arena %08x %08x %08x\n", low, v->pool_base, v->pool_end);
 +    }
 +    if (s->pc == 0xed6a0 && v->seeded) {
 +        v->arena_setup = true;
@@ -3541,6 +3661,19 @@ new file mode 100644
 +        address_space_write_rom(&address_space_memory, t->publish,
 +                                MEMTXATTRS_UNSPECIFIED, s->data + t->publish, 32);
 +        v->published[(t->publish - SONY_WARM_BASE) / 32] = true;
++    }
++    if (t->guest_store) {
++        fprintf(stderr, "guest-store %08x %08x 4 %08x\n", s->pc, t->guest, t->value);
++    }
++    if (t->descriptor_read) {
++        v->descriptor_address = t->guest - 4;
++        v->descriptor = ((uint64_t)t->fetched << 32) | t->descriptor_low;
++        fprintf(stderr, "fetch %08x %08x 4 %08x\n", s->pc, t->guest - 4,
++                t->descriptor_low);
++    }
++    if (t->descriptor_load) {
++        v->csr[t->csr + 8] = UINT32_MAX;
++        v->ext[t->csr] = 0x8093;
 +    }
 +    if (t->fetch) {
 +        /* Guest instruction and data bytes in physical-address order. */
@@ -3856,6 +3989,7 @@ new file mode 100644
 +        finish(s, "isa-table-end", 2);
 +    }
 +    v->tags = g_hash_table_new(g_direct_hash, g_direct_equal);
++    v->guest_words = g_hash_table_new(g_direct_hash, g_direct_equal);
 +    v->clock_origin = s->steps;
 +    s->initialized = (1ULL << 8) | (1ULL << 11) | (1ULL << 13) | (1ULL << 23);
 +    s->r[23] = 0;
