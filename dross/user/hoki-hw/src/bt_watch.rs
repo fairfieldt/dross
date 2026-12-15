@@ -1396,6 +1396,16 @@ impl HeadsetSession {
         Ok(())
     }
 
+    /// Returns `true` when the HFP eSCO voice link is currently open.
+    pub fn audio_active(&self) -> bool {
+        self.ag.audio().is_some()
+    }
+
+    /// Extend active HFP eSCO deadline so long interactive voice sessions do not time out at 60 s.
+    pub fn keep_audio_alive(&mut self, now_ms: u64) -> bool {
+        self.ag.keep_audio_alive(now_ms)
+    }
+
     /// Initiate HFP `+BCS` codec negotiation followed by `Setup_Synchronous_Connection` eSCO.
     pub fn request_audio(&mut self, now_ms: u64) -> Asked {
         let asked = self.ag.request_audio(now_ms);
@@ -1944,13 +1954,25 @@ impl BtWatch {
             return false;
         };
         let ok = if active {
-            matches!(hs.request_audio(now_ms), Asked::Accepted(_))
+            if hs.audio_active() {
+                hs.keep_audio_alive(now_ms);
+                true
+            } else {
+                matches!(hs.request_audio(now_ms), Asked::Accepted(_))
+            }
         } else {
             hs.end_audio(now_ms);
             true
         };
         self.pump_all(now_ms);
         ok
+    }
+
+    /// Refresh active headset eSCO deadline while voice streaming is ongoing.
+    pub fn keep_headset_audio_alive(&mut self, now_ms: u64) -> bool {
+        self.headset
+            .as_mut()
+            .is_some_and(|hs| hs.keep_audio_alive(now_ms))
     }
 
     /// Connect (and optionally pair) a Classic SSP HIDP or BLE HID-over-GATT keyboard.

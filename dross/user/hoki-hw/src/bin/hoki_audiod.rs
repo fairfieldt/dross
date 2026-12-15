@@ -57,9 +57,9 @@ use hoki_hw::{
     pn544_nfc::{self, NfcBus, PN544_I2C_ADDR},
     protocol::{
         AUDIO_REQ_BYTES, AudioRequest, AudioTelemetry, PCM_HEADER_BYTES, PCM_MAGIC,
-        PCM_OP_CFG_LOAD, PCM_OP_CFG_SAVE, PCM_OP_MIC_FRAME, PCM_OP_SCO_STATE, PCM_OP_SET_ROUTE,
-        PCM_OP_SET_STREAMING, PCM_OP_SPK_FRAME, WIFI_REQ_BYTES, WifiLinkStage, WifiRequest,
-        WifiTelemetry,
+        PCM_OP_CFG_LOAD, PCM_OP_CFG_SAVE, PCM_OP_FLUSH_SPK, PCM_OP_MIC_FRAME, PCM_OP_SCO_STATE,
+        PCM_OP_SET_ROUTE, PCM_OP_SET_STREAMING, PCM_OP_SPK_FRAME, WIFI_REQ_BYTES, WifiLinkStage,
+        WifiRequest, WifiTelemetry,
     },
     qup_i2c::{I2cError, QupI2c, QupRegs},
     qup_spi::{QupSpi, QupSpiRegs},
@@ -2253,6 +2253,8 @@ fn spawn_wifi_worker(
         let mut eth_buf = [0u8; ETH_MAX_PACKET];
         let mut req_buf = [0u8; 128];
         let mut hs = [Handle(0); 4];
+        let mut rx_to_netd_q: VecDeque<Vec<u8>> = VecDeque::with_capacity(32);
+        let mut tx_from_netd_q: VecDeque<Vec<u8>> = VecDeque::with_capacity(32);
 
         while !STOP_WORKERS.load(Ordering::SeqCst) {
             let now_ms = sys::clock() / 1_000_000;
@@ -2411,7 +2413,16 @@ fn spawn_wifi_worker(
                         if let Some(ech) = eth_ch
                             && let Ok(wire) = oscar_ethernet::encode(EthPacket::Frame(&frame))
                         {
-                            let _ = sys::channel_write(ech, &wire, &[]);
+                            if rx_to_netd_q.is_empty() {
+                                if let Err(Error::ShouldWait) = sys::channel_write(ech, &wire, &[]) {
+                                    rx_to_netd_q.push_back(wire);
+                                }
+                            } else {
+                                if rx_to_netd_q.len() >= 64 {
+                                    rx_to_netd_q.pop_front();
+                                }
+                                rx_to_netd_q.push_back(wire);
+                            }
                         }
                     }
                     StationEvent::Error(msg) => {
@@ -2447,41 +2458,69 @@ fn spawn_wifi_worker(
                 }
             }
 
-            // 2. Drain outbound Ethernet frames from `unix-netd` -> `Wcn36xxStation::tx_ethernet`.
+            // 1c. Drain queued RX Ethernet frames -> `unix-netd` without dropping bursts on ShouldWait.
+            if let Some(ech) = eth_ch {
+                while let Some(wire) = rx_to_netd_q.front() {
+                    match sys::channel_write(ech, wire, &[]) {
+                        Ok(()) => {
+                            rx_to_netd_q.pop_front();
+                        }
+                        Err(Error::ShouldWait) => break,
+                        Err(_) => {
+                            rx_to_netd_q.clear();
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 2. Drain outbound Ethernet frames from `unix-netd` -> `Wcn36xxStation::tx_ethernet`
+            //    with a small retry queue so transient DXE TxRingFull bursts never drop TCP segments.
             if let Some(ech) = eth_ch
                 && sta.state() == StationState::Connected
             {
-                while let Ok((n, nh)) = sys::channel_read(ech, &mut eth_buf, &mut hs, 0) {
+                while tx_from_netd_q.len() < 64
+                    && let Ok((n, nh)) = sys::channel_read(ech, &mut eth_buf, &mut hs, 0)
+                {
                     for h in &hs[..nh] {
                         let _ = sys::close(*h);
                     }
                     if let Ok(EthPacket::Frame(frame)) = oscar_ethernet::decode(&eth_buf[..n]) {
-                        match sta.tx_ethernet(&mut dxe_io, frame) {
-                            Ok(()) => {
-                                wtel.tx_frames = wtel.tx_frames.wrapping_add(1);
-                                if wtel.tx_frames <= 6 {
-                                    let et = if frame.len() >= 14 {
-                                        u16::from_be_bytes([frame[12], frame[13]])
-                                    } else {
-                                        0
-                                    };
-                                    println!("hoki-wifi: TX eth #{} len={} et={et:#06x}", wtel.tx_frames, frame.len());
-                                }
+                        tx_from_netd_q.push_back(frame.to_vec());
+                    }
+                }
+                while let Some(frame) = tx_from_netd_q.front() {
+                    match sta.tx_ethernet(&mut dxe_io, frame) {
+                        Ok(()) => {
+                            let flen = frame.len();
+                            let et = if flen >= 14 {
+                                u16::from_be_bytes([frame[12], frame[13]])
+                            } else {
+                                0
+                            };
+                            tx_from_netd_q.pop_front();
+                            wtel.tx_frames = wtel.tx_frames.wrapping_add(1);
+                            if wtel.tx_frames <= 6 {
+                                println!("hoki-wifi: TX eth #{} len={flen} et={et:#06x}", wtel.tx_frames);
                             }
-                            Err(e) => {
-                                tx_err_logged = tx_err_logged.saturating_add(1);
-                                if tx_err_logged <= 5 || tx_err_logged % 50 == 0 {
-                                    let diag = sta.dxe_diag(&mut dxe_io);
-                                    println!(
-                                        "hoki-wifi: tx_ethernet err #{tx_err_logged}: {e:?} dxe={{int={:#x} err={:#x} txl_st={:#x} if={} h={} t={} ctrl={:#x}}}",
-                                        diag.int_src, diag.ch_err, diag.tx_l_status,
-                                        diag.tx_l_in_flight, diag.tx_l_head, diag.tx_l_tail, diag.tx_l_tail_ctrl
-                                    );
-                                }
+                        }
+                        Err(hoki_hw::wcn36xx::station::StationError::Dxe(hoki_hw::wcn36xx::dxe::DxeError::TxRingFull)) => break,
+                        Err(e) => {
+                            tx_from_netd_q.pop_front();
+                            tx_err_logged = tx_err_logged.saturating_add(1);
+                            if tx_err_logged <= 5 || tx_err_logged % 50 == 0 {
+                                let diag = sta.dxe_diag(&mut dxe_io);
+                                println!(
+                                    "hoki-wifi: tx_ethernet err #{tx_err_logged}: {e:?} dxe={{int={:#x} err={:#x} txl_st={:#x} if={} h={} t={} ctrl={:#x}}}",
+                                    diag.int_src, diag.ch_err, diag.tx_l_status,
+                                    diag.tx_l_in_flight, diag.tx_l_head, diag.tx_l_tail, diag.tx_l_tail_ctrl
+                                );
                             }
                         }
                     }
                 }
+            } else {
+                tx_from_netd_q.clear();
             }
 
             // 3. Receive live HTTP/HTTPS probe report from `hoki-chatd`.
@@ -2551,7 +2590,8 @@ fn spawn_wifi_worker(
                 }
             }
 
-            thread::sleep(Duration::from_millis(2));
+            let wifi_sleep_ms = if !rx_to_netd_q.is_empty() || !tx_from_netd_q.is_empty() { 1 } else { 2 };
+            thread::sleep(Duration::from_millis(wifi_sleep_ms));
         }
 
         // Clean hardware quiesce before thread exit!
@@ -3369,6 +3409,7 @@ fn spawn_bt_worker<R: SdhciRegs>(
         let mut auto_retry_count: u32 = 0;
         let mut want_headset_audio = false;
         let mut next_sco_retry_ms: u64 = 0;
+        let mut next_sco_keepalive_ms: u64 = 0;
         let now_ms = sys::clock() / 1_000_000;
         if let Err(e) = bt.start(now_ms) {
             println!("hoki-bt: BtWatch::start failed: {e:?}");
@@ -3391,6 +3432,10 @@ fn spawn_bt_worker<R: SdhciRegs>(
                     );
                     let _ = bt.connect_headset(peer, pair, now_ms);
                 }
+            }
+            if want_headset_audio && now_ms >= next_sco_keepalive_ms {
+                next_sco_keepalive_ms = now_ms.saturating_add(15_000);
+                let _ = bt.keep_headset_audio_alive(now_ms);
             }
             if want_headset_audio && next_sco_retry_ms != 0 && now_ms >= next_sco_retry_ms {
                 next_sco_retry_ms = 0;
@@ -4445,6 +4490,11 @@ fn main(handle: Handle) -> i32 {
                                 }
                             } else if let Some(h) = hw.as_mut() {
                                 h.enqueue_spk_pcm_16k(&pbuf[PCM_HEADER_BYTES..n]);
+                            }
+                        }
+                        PCM_OP_FLUSH_SPK => {
+                            if let Some(h) = hw.as_mut() {
+                                h.clear_playback_queues();
                             }
                         }
                         PCM_OP_CFG_LOAD => {

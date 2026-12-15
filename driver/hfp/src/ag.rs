@@ -488,6 +488,17 @@ impl Ag {
         Asked::Accepted(codec)
     }
 
+    /// Extends the active audio session's deadline while the host is intentionally streaming,
+    /// preventing interactive voice conversations from hitting the 60 s per-window cap.
+    pub fn keep_audio_alive(&mut self, now_ms: u64) -> bool {
+        if self.state == State::Audio {
+            self.deadline = Some(now_ms + self.config.audio_max_ms as u64);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Ends the microphone at the host's request.
     pub fn end_audio(&mut self) {
         match self.state {

@@ -450,3 +450,25 @@ fn the_configuration_bounds_are_checked() {
     }
     assert!(Ag::new(Config::new()).is_ok());
 }
+
+#[test]
+fn keep_audio_alive_extends_active_audio_deadline() {
+    let mut p = Peer::new_with(Config { audio_max_ms: 2_000, ..Config::new() });
+    p.bind(HF_WIDEBAND, Some("1,2"));
+    assert!(!p.ag.keep_audio_alive(p.now));
+    assert_eq!(p.ag.request_audio(p.now), Asked::Accepted(Codec::Msbc));
+    let _ = p.ag.take();
+    let _ = p.send("AT+BCS=2");
+    p.now += 100;
+    p.ag.sync_complete(p.now, &complete(HANDLE, Codec::Msbc, 0));
+    let _ = p.ag.take();
+    assert_eq!(p.ag.state(), State::Audio);
+
+    // Renewing every 1 s keeps the link alive past the original 2 s window.
+    p.now += 1_500;
+    assert!(p.ag.keep_audio_alive(p.now));
+    p.now += 1_000;
+    p.ag.tick(p.now);
+    assert_eq!(p.ag.state(), State::Audio);
+    assert!(p.ag.take().is_empty());
+}

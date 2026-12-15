@@ -32,8 +32,8 @@ use hoki_hw::{
     },
     config_store::ChatPersistedConfig,
     protocol::{
-        PCM_HEADER_BYTES, PCM_MAGIC, PCM_OP_CFG_LOAD, PCM_OP_CFG_SAVE, PCM_OP_MIC_FRAME,
-        PCM_OP_SET_ROUTE, PCM_OP_SET_STREAMING, PCM_OP_SPK_FRAME,
+        PCM_HEADER_BYTES, PCM_MAGIC, PCM_OP_CFG_LOAD, PCM_OP_CFG_SAVE, PCM_OP_FLUSH_SPK,
+        PCM_OP_MIC_FRAME, PCM_OP_SET_ROUTE, PCM_OP_SET_STREAMING, PCM_OP_SPK_FRAME,
     },
     ws_client::{WsClient, WsError, WsFrame, WsStream},
 };
@@ -829,6 +829,7 @@ fn main(handle: Handle) -> i32 {
                                         spk_16k_acc.clear();
                                         spk_out_q.clear();
                                         watch_spk_end_ms = 0;
+                                        send_pcm_ctrl(pcm_ch, PCM_OP_FLUSH_SPK, 0);
                                     }
                                     RealtimeEvent::SpeechStopped => {
                                         println!("hoki-chatd: WS speech_stopped");
@@ -943,6 +944,10 @@ fn main(handle: Handle) -> i32 {
                             && pbuf[4] == PCM_OP_MIC_FRAME
                         {
                             let is_watch_dmic = pbuf[5] == 0;
+                            let want_watch = status.audio_route == AudioRoute::Watch;
+                            if is_watch_dmic != want_watch {
+                                continue;
+                            }
                             last_mic_is_watch = is_watch_dmic;
                             let ready_for_audio = session_updated
                                 || (session_update_sent && now_ms().saturating_sub(session_created_ms) >= 3_000);

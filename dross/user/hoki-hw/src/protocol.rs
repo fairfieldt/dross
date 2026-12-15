@@ -683,6 +683,8 @@ pub const PCM_OP_SCO_STATE: u8 = 5;
 /// `hoki-chatd` <-> `hoki-audiod` persistent config IPC (TLV payload after 8-byte `HPC1` header).
 pub const PCM_OP_CFG_LOAD: u8 = 6;
 pub const PCM_OP_CFG_SAVE: u8 = 7;
+/// Immediately discard queued speaker/BT playback frames (e.g. user barge-in).
+pub const PCM_OP_FLUSH_SPK: u8 = 8;
 
 #[cfg(test)]
 mod tests {
