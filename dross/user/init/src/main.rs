@@ -110,6 +110,185 @@ fn config_pci_clients(
     platform
 }
 
+const PRE_PCI_EVIDENCE_MESSAGE: &[u8] = b"transmeta-romctl-evidence-v2";
+const PRE_PCI_EVIDENCE_HEADER_BYTES: usize = 32;
+
+/// A failed rollback guard must not let any other process claim PCI or touch
+/// storage. On a trial the already-armed hardware watchdog ends this hold; on
+/// any other start it preserves the exact failed state for manual recovery.
+fn hold_pre_pci(reason: &str) -> ! {
+    println!("pre-pci-check: {reason}; PCI and storage remain stopped");
+    let notification = sys::notify_create().expect("pre-PCI retained state");
+    loop {
+        let _ = sys::notify_wait(notification, dross_rt::FOREVER);
+    }
+}
+
+fn pre_pci_word(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn report_has_line(report: &str, line: &str) -> bool {
+    report.lines().any(|found| found == line)
+}
+
+/// Validate the rollback program's immutable evidence before ordinary boot is
+/// allowed to proceed. The post-storage saver repeats structural validation
+/// and durable readback before boot-update can confirm a trial.
+fn pre_pci_evidence_exact(bytes: &[u8]) -> bool {
+    let logical = pre_pci_word(bytes, 20).unwrap_or(0) as usize;
+    let report_bytes = pre_pci_word(bytes, 12).unwrap_or(0) as usize;
+    let structurally_exact = bytes.get(..4) == Some(&b"RME1"[..])
+        && pre_pci_word(bytes, 4) == Some(2)
+        && pre_pci_word(bytes, 8) == Some(9) // rollback-guard
+        && pre_pci_word(bytes, 16) == Some(0) // no flash captures in this handoff
+        && logical == PRE_PCI_EVIDENCE_HEADER_BYTES.checked_add(report_bytes).unwrap_or(0)
+        && logical <= bytes.len()
+        && bytes
+            .get(24..PRE_PCI_EVIDENCE_HEADER_BYTES)
+            .is_some_and(|reserved| reserved.iter().all(|byte| *byte == 0));
+    structurally_exact
+        && core::str::from_utf8(&bytes[PRE_PCI_EVIDENCE_HEADER_BYTES..logical]).is_ok_and(|report| {
+            report_has_line(report, "operation=rollback-guard")
+                && report_has_line(report, "running_cms_banner_exact=1")
+                && report_has_line(report, "rollback_protected_ranges_exact=1")
+                && report_has_line(report, "rollback_recovery_exact=1")
+                && report_has_line(report, "candidate_hash_exact=1")
+                && report_has_line(report, "final_safe=1")
+                && report_has_line(report, "confirmed=1")
+                && (report_has_line(report, "rollback_action=none-stock")
+                    || report_has_line(report, "rollback_action=stock-restored"))
+        })
+}
+
+fn validate_pre_pci_evidence(memory: Handle) -> bool {
+    let Ok(size) = sys::mem_size(memory) else {
+        return false;
+    };
+    if !(PRE_PCI_EVIDENCE_HEADER_BYTES as u64..=(4 << 20)).contains(&size) {
+        return false;
+    }
+    let Ok(mapped) = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ) else {
+        return false;
+    };
+    // SAFETY: `mapped` is a read-only mapping of the size returned by the
+    // kernel and remains live through every access below.
+    let bytes = unsafe { core::slice::from_raw_parts(mapped as *const u8, size as usize) };
+    let logical = pre_pci_word(bytes, 20).unwrap_or(0) as u64;
+    let exact = logical
+        .checked_next_multiple_of(4096)
+        .is_some_and(|allocation| allocation == size)
+        && pre_pci_evidence_exact(bytes);
+    let _ = sys::vm_unmap(mapped, size);
+    exact
+}
+
+/// `pre-pci-check transmeta-romctl CHANNEL %operation=rollback-guard` is the
+/// one intentionally narrow early-boot authority. It runs before unixd,
+/// brokers and pcid, with only CF8/CFC, the 512 KiB ROM window and a private
+/// evidence channel. Exit 0 without exact evidence is still a refusal.
+fn run_pre_pci_check<'a>(
+    b: &Bootstrap,
+    all: &'a [alloc::vec::Vec<&'a str>],
+) -> Option<(&'a str, Handle)> {
+    let configured: alloc::vec::Vec<_> = all
+        .iter()
+        .filter(|words| words.first() == Some(&"pre-pci-check"))
+        .collect();
+    if configured.is_empty() {
+        return None;
+    }
+    if configured.len() != 1 {
+        hold_pre_pci("more than one early guard was configured");
+    }
+    let words = configured[0];
+    let [_, "transmeta-romctl", evidence_name, "%operation=rollback-guard"] = words.as_slice()
+    else {
+        hold_pre_pci("the early guard line is not the fixed rollback contract");
+    };
+    if evidence_name.is_empty()
+        || all.iter().any(|line| {
+            line.first() == Some(&"channel") && line.get(1) == Some(&evidence_name)
+        })
+        || b.value("pci-config") != Some("ports")
+    {
+        hold_pre_pci("the early guard platform or evidence route is invalid");
+    }
+
+    let image = b
+        .handle("module/transmeta-romctl")
+        .unwrap_or_else(|| hold_pre_pci("the rollback program is absent"));
+    let ports = b
+        .handle("resource/ioport")
+        .unwrap_or_else(|| hold_pre_pci("the I/O-port root is absent"));
+    let physical = b
+        .handle("resource/physical")
+        .unwrap_or_else(|| hold_pre_pci("the physical-memory root is absent"));
+    let pci = sys::resource_sub(ports, 0xcf8, 8)
+        .unwrap_or_else(|_| hold_pre_pci("CF8/CFC could not be isolated"));
+    let rom = sys::resource_sub(physical, 0xfff8_0000, 0x80000)
+        .unwrap_or_else(|_| hold_pre_pci("the system-ROM window could not be isolated"));
+    let (parent_evidence, child_evidence) =
+        sys::channel_create().unwrap_or_else(|_| hold_pre_pci("the evidence channel could not be made"));
+    let child_boot = Builder::default()
+        .handle("pci-config", pci)
+        .handle("system-rom", rom)
+        .handle("evidence", child_evidence)
+        .value("operation", "rollback-guard")
+        .value("boot-epoch", b.value("boot-epoch").unwrap_or("0"))
+        .send()
+        .unwrap_or_else(|_| hold_pre_pci("the rollback bootstrap could not be sent"));
+    let process = sys::spawn(
+        image,
+        "transmeta-romctl-pre-pci",
+        Some(child_boot),
+        u64::MAX,
+    )
+    .unwrap_or_else(|_| hold_pre_pci("the rollback program did not start"));
+    match sys::process_wait(process, sys::after_ms(180_000)) {
+        Ok(0) => {
+            let _ = sys::close(process);
+        }
+        Ok(_) => {
+            let _ = sys::close(process);
+            hold_pre_pci("the rollback program refused the machine state");
+        }
+        Err(_) => hold_pre_pci("the rollback program did not finish in its bound"),
+    }
+
+    let mut message = [0u8; 64];
+    let mut handles = [Handle(0)];
+    let received = sys::channel_read(
+        parent_evidence,
+        &mut message,
+        &mut handles,
+        sys::after_ms(1_000),
+    );
+    let _ = sys::close(parent_evidence);
+    let Ok((message_bytes, 1)) = received else {
+        hold_pre_pci("the rollback evidence was absent");
+    };
+    let memory = handles[0];
+    if message.get(..message_bytes) != Some(PRE_PCI_EVIDENCE_MESSAGE)
+        || !validate_pre_pci_evidence(memory)
+    {
+        let _ = sys::close(memory);
+        hold_pre_pci("the rollback evidence was not exact");
+    }
+
+    // Requeue the immutable, read-only memory for the ordinary post-storage
+    // saver. It must write, sync and read it back before boot confirmation.
+    let (saver_end, forward) =
+        sys::channel_create().unwrap_or_else(|_| hold_pre_pci("the evidence handoff could not be made"));
+    if sys::channel_write(forward, PRE_PCI_EVIDENCE_MESSAGE, &[memory]).is_err() {
+        let _ = sys::close(memory);
+        hold_pre_pci("the evidence handoff could not be queued");
+    }
+    let _ = sys::close(forward);
+    println!("pre-pci-check: rollback and decode proof accepted");
+    Some((evidence_name, saver_end))
+}
+
 fn main(boot: Handle) -> i32 {
     // Its threads (one supervising each service, the control and power-request servers: 20 on the VAIO) reached at
     // most 3.1 KiB of stack there (the memory census, 2026-12-12, with 32 KiB each): 16 KiB each on 32-bit, the
@@ -139,6 +318,9 @@ fn main(boot: Handle) -> i32 {
     let all: alloc::vec::Vec<alloc::vec::Vec<&str>> =
         conf.lines().map(|l| l.split_whitespace().collect::<alloc::vec::Vec<_>>()).filter(|w| w.first().is_some_and(|f| !f.starts_with('#'))).collect();
     let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check" | "service")).collect();
+    // The fixed rollback guard is the first child process on this graph. In
+    // particular it finishes before unixd, any broker and automatic pcid.
+    let pre_pci_evidence = run_pre_pci_check(&b, &all);
     terminal_observed::initialize(&b, &conf);
     if terminal_observed::refused() {
         sys::log("observed-held: exact graph refused before owner launch; custody retained");
@@ -230,6 +412,9 @@ fn main(boot: Handle) -> i32 {
     }
     // Named channel ends wire independently started services and clients.
     let mut channels: Channels = alloc::vec::Vec::new();
+    if let Some((name, evidence)) = pre_pci_evidence {
+        channels.push((name, alloc::vec![evidence]));
+    }
     if let Some((ours, _)) = unix_power {
         channels.push(("unix-power", alloc::vec![ours]));
     }
@@ -638,7 +823,7 @@ fn main(boot: Handle) -> i32 {
             // `sleep` and `wait`, and what they start has no PCI, as pcid has its connections by then.
             "include" if words.len() == 2 => ok &= include(&mut b, &mut channels, words[1]),
             "unix-instance-only" if words.len() == 1 => {},
-            "channel" | "netservice" | "mount" | "physical" | "ioport" | "gsi" | "root" | "broker" | "files-directory"
+            "pre-pci-check" | "channel" | "netservice" | "mount" | "physical" | "ioport" | "gsi" | "root" | "broker" | "files-directory"
             | "initctl" | "fs-shutdown" => {}
             "start" | "native" | "service" => li += 1,
             "check" | "native-check" => {
