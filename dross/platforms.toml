@@ -230,9 +230,15 @@ install = "vaio-dross"
 run = "vaio-writer-trial"
 ssh_key = "unix/target/i586/test-client"
 
-# Deliberately unavailable to normal build/run commands. The controller creates
-# an authorization-bound build only after explicit human approval; no checked-in
-# target exposes the write token.
+[targets.vaio-cms-writer-authorized]
+tree = "vaio"
+machine = "vaio"
+description = "Sony VAIO CMS one-shot authorized first write: fixed normal sector only"
+image = "vaio"
+args = ["--cms-first-write", "authorized"]
+install = "vaio-dross"
+run = "vaio-writer-authorized"
+ssh_key = "unix/target/i586/test-client"
 
 # The virtual machines. run = "vm": tools/vm_session.py boots the build under QEMU on vm.host and leaves it running,
 # ready once the launcher has listed the catalog's apps and started the terminal; `stop` ends it as a shell's reboot

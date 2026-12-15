@@ -22,7 +22,7 @@ spec.loader.exec_module(platform)
 
 INSTALL = {'none', 'hallow-drossboot', 'disk-tools', 'indite-grub', 'deck-sd', 'vaio-xp', 'vaio-dross'}
 RUN = {'five-desktop', 'hallow-ram', 'indite-installed', 'deck-sd', 'hoki-fastboot', 'vm', 'vaio-xp', 'vaio-dross',
-       'vaio-guardian-qualify', 'vaio-writer-trial'}
+       'vaio-guardian-qualify', 'vaio-writer-trial', 'vaio-writer-authorized'}
 
 
 class Config(unittest.TestCase):
@@ -59,7 +59,7 @@ class Config(unittest.TestCase):
             platform.STATE = Path(state)
             try:
                 for name in ('vaio', 'vaio-cms-guardian-qualify', 'vaio-cms-guardian',
-                             'vaio-cms-writer-withheld'):
+                             'vaio-cms-writer-withheld', 'vaio-cms-writer-authorized'):
                     self.assertEqual(platform.machine_state(name), Path(state)/'vaio')
                 self.assertEqual(platform.STATE/'vaio-cms-guardian/build.json',
                                  Path(state)/'vaio-cms-guardian/build.json')
@@ -71,6 +71,8 @@ class Config(unittest.TestCase):
                          ['--cms-rollback-guard', 'resident'])
         self.assertEqual(platform.TARGETS['vaio-cms-writer-withheld']['args'],
                          ['--cms-first-write', 'withheld'])
+        self.assertEqual(platform.TARGETS['vaio-cms-writer-authorized']['args'],
+                         ['--cms-first-write', 'authorized'])
 
     def test_placeholders_name_declared_inputs(self):
         for name, target in platform.TARGETS.items():
@@ -101,7 +103,8 @@ class Config(unittest.TestCase):
         # A VM's session reports on its host, through tools/vm_session.py, not through files here; nothing reports
         # from the VAIO yet (no link back until its network lane), so its run and stop say what to do there.
         self.assertEqual(set(platform.SESSION_FILES), RUN - {'vm', 'vaio-xp', 'vaio-dross',
-                                                              'vaio-guardian-qualify', 'vaio-writer-trial'})
+                                                              'vaio-guardian-qualify', 'vaio-writer-trial',
+                                                              'vaio-writer-authorized'})
 
     def test_x86_targets_take_every_input_from_the_store(self):
         # The firmware, keys, Quake, the pi runtime and the Deck's boot target are pinned inputs: no builder paths.
@@ -1111,6 +1114,9 @@ class VaioDross(unittest.TestCase):
             'trial_watchdog_300s_exact': '1', 'trial_watchdog_safe': '1',
             'rollback_bank0_repeat_equal': '1',
             'rollback_bank1_repeat_equal': '1', 'rollback_bank2_repeat_equal': '1',
+            'rollback_bank0_sha256': 'e4c31dba69a994446e15495e503b8632f9101c77fa0d4fd23aed2adb317db74a',
+            'rollback_bank2_sha256': 'd5ec9268677132dc677f9fa77d9123adb0becb6b2bb5d150e2278b3acbfb239d',
+            'rollback_bank1_outside_sha256': '51dd6081d45501580ea3644489af323e44557df2cbb72c36eb9f2fed219cbac6',
             'rollback_live_sector_stock': '1', 'rollback_live_sector_candidate': '0',
             'rollback_action': 'none-stock', 'rollback_erase_commands': '0',
             'rollback_program_commands': '0', 'a1_final': '06,06,06,06',
@@ -1171,6 +1177,41 @@ class VaioDross(unittest.TestCase):
                       program_commands='0', a1_final='06,06,06,06', pci_config_data_writes='0',
                       final_safe='1', confirmed='0')
         return '\n'.join(f'{key}={value}' for key, value in values.items())+'\n'
+
+    def test_authorized_and_restored_receipts_match_full_simulation(self):
+        evidence_name = os.environ.get('VAIO_AUTHORIZED_AUDIT_EVIDENCE')
+        if not evidence_name:
+            self.skipTest('set VAIO_AUTHORIZED_AUDIT_EVIDENCE for independent audit fixtures')
+        evidence = Path(evidence_name)
+        writer = (evidence/'writer.txt').read_text()
+        resident = (evidence/'resident.txt').read_text()
+        self.assertEqual(platform.validate_authorized_writer_report(writer, '74'*16)['confirmed'], '1')
+        self.assertEqual(platform.validate_guardian_report(
+            resident, 'resident', '73'*16, 'stock-restored')['rollback_commands'], '260216')
+        with self.assertRaises(ValueError):
+            platform.validate_authorized_writer_report(
+                writer.replace('first_write_flash_command_writes=260216',
+                               'first_write_flash_command_writes=260215'), '74'*16)
+        with self.assertRaises(ValueError):
+            platform.validate_guardian_report(
+                resident.replace('pci_config_data_writes=26', 'pci_config_data_writes=25'),
+                'resident', '73'*16, 'stock-restored')
+
+    def test_power_gate_requires_latest_complete_online_sample(self):
+        line = ('6,717,2419346110,-;powerd: powerd: ACPI sample Snapshot { valid: 1287, flags: 1280, '
+                'started_ns: 2418537628411, finished_ns: 2418544139577, generation: 479, '
+                'capacity_percent: 100, voltage_mv: 12548, current_ma: 6, temperature_mc: 0, '
+                'full_charge_mah: 0, design_charge_mah: 0 }')
+        sample = '2467.25\n--\n'+line+'\n'
+        self.assertEqual(platform.parse_vaio_power(sample)['capacity'], 100)
+        for bad in [sample.replace('flags: 1280', 'flags: 256'),
+                    sample.replace('capacity_percent: 100', 'capacity_percent: 49'),
+                    sample.replace('valid: 1287', 'valid: 1285'),
+                    sample.replace('generation: 479', 'generation: 0'),
+                    sample.replace('finished_ns: 2418544139577', 'finished_ns: 2417544139577'),
+                    sample+'powerd: ACPI sample Snapshot { valid: 1287']:
+            with self.assertRaises(ValueError):
+                platform.parse_vaio_power(bad)
 
     def test_writer_report_requires_exact_withheld_no_write_evidence(self):
         nonce = '1234567890abcdef1234567890abcdef'

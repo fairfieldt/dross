@@ -1,0 +1,28 @@
+channel fsready
+channel ata
+channel disk
+channel bootslots
+channel bootfiles
+channel trialok
+channel trialbooted
+channel trialrestart
+channel sessiondone
+channel powersystem
+channel powerready
+channel bootview
+channel bootimage2
+pre-pci-check transmeta-romctl cms-evidence %operation=first-write %writer-mode=writer-authorized
+channel cms-saved
+service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powerready=ready @trialrestart=power-menu/boot-update
+require powerready 5000 7265616479
+service atad @ata=block %writable=1
+service filedisk @ata=block @disk=disk %file=/dross/data.img %partition=5 %writable=1 @bootslots=disk2 %file2=/dross/boot.img %partition2=5 %writable2=1 @bootview=view4 %file4=/dross/boot.img %partition4=5 %window4=65536
+service boot-image @bootview=image @bootimage2=serve2 %slot=$dross-boot-slot
+service ali-watchdog %slot=$dross-boot-slot @trialok=trial
+service fsd @disk=block @fsready=ready @bootfiles=files %files-channel-root=/ %writable=1
+wait fsready 60000
+native-check transmeta-guard-save 0 @cms-evidence=evidence @+bootfiles=files @cms-saved=done %pci=none
+require cms-saved 10000 7361766564
+native oscar-session
+sleep 120000
+reboot powersystem

@@ -10,6 +10,10 @@ native = ["dross-rt/runtime"]
 # Deliberately absent from every normal bundle. The first-write and rollback
 # guardian are separate compile-time authorities and go in different images.
 vaio-cms-flash-write = []
+# One authorized, fixed candidate. The ordinary writer feature remains the
+# already-qualified WITHHELD binary unless this separate build authority is
+# present too.
+vaio-cms-flash-write-authorized = ["vaio-cms-flash-write"]
 vaio-cms-flash-rollback = []
 # Stock-only qualification: reads banks and derives the candidate, but the
 # binary contains no flash-command adapter or erase/program engine calls.

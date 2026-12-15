@@ -262,3 +262,16 @@ services = [
 replace-after-session = true
 replace-end = true
 end = ["sleep 120000", "reboot powersystem"]
+
+[features.cms-first-write-authorized]
+channels = [
+    "pre-pci-check transmeta-romctl cms-evidence %operation=first-write %writer-mode=writer-authorized",
+    "channel cms-saved",
+]
+services = [
+    "native-check transmeta-guard-save 0 @cms-evidence=evidence @+bootfiles=files @cms-saved=done %pci=none",
+    "require cms-saved 10000 7361766564",
+]
+replace-after-session = true
+replace-end = true
+end = ["sleep 120000", "reboot powersystem"]

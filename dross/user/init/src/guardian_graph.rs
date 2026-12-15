@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 const RESIDENT_ROUTES: &str = include_str!("../../../vaio/guardian.routes");
 const QUALIFY_ROUTES: &str = include_str!("../../../vaio/guardian-qualify.routes");
 const WRITER_WITHHELD_ROUTES: &str = include_str!("../../../vaio/writer-withheld.routes");
+const WRITER_AUTHORIZED_ROUTES: &str = include_str!("../../../vaio/writer-authorized.routes");
 
 fn reserved(word: &str) -> bool {
     let (source, destination) = word.split_once('=').map_or((word, ""), |pair| pair);
@@ -142,6 +143,7 @@ pub fn guarded(all: &[Vec<&str>], has_saver: bool) -> Result<Option<Mode>, ()> {
         (RESIDENT_ROUTES, Mode::Resident),
         (QUALIFY_ROUTES, Mode::Qualify),
         (WRITER_WITHHELD_ROUTES, Mode::WriterWithheld),
+        (WRITER_AUTHORIZED_ROUTES, Mode::WriterAuthorized),
     ] {
         if matches_routes(all, routes) {
             return Ok(Some(mode));
@@ -241,6 +243,7 @@ mod tests {
             (RESIDENT_ROUTES, Mode::Resident),
             (QUALIFY_ROUTES, Mode::Qualify),
             (WRITER_WITHHELD_ROUTES, Mode::WriterWithheld),
+            (WRITER_AUTHORIZED_ROUTES, Mode::WriterAuthorized),
         ] {
             assert_eq!(valid(routes, true), Ok(Some(expected)));
             assert_eq!(valid(routes, false), Err(()));
@@ -250,7 +253,7 @@ mod tests {
             Ok(None)
         );
         assert_eq!(valid("", true), Err(()));
-        for routes in [RESIDENT_ROUTES, QUALIFY_ROUTES, WRITER_WITHHELD_ROUTES] {
+        for routes in [RESIDENT_ROUTES, QUALIFY_ROUTES, WRITER_WITHHELD_ROUTES, WRITER_AUTHORIZED_ROUTES] {
             for line in routes.lines() {
                 assert_eq!(
                     valid(&routes.replace(&format!("{line}\n"), ""), true),
@@ -281,7 +284,7 @@ mod tests {
             "native-check /disk/boot-update 0",
             "channel cms-saved 2",
         ] {
-            for routes in [RESIDENT_ROUTES, QUALIFY_ROUTES, WRITER_WITHHELD_ROUTES] {
+            for routes in [RESIDENT_ROUTES, QUALIFY_ROUTES, WRITER_WITHHELD_ROUTES, WRITER_AUTHORIZED_ROUTES] {
                 assert_eq!(valid(&format!("{routes}{extra}"), true), Err(()), "{extra}");
             }
         }
@@ -296,7 +299,7 @@ mod tests {
 
     #[test]
     fn conflicting_settings_and_destination_aliases_are_not_filtered_out() {
-        for routes in [RESIDENT_ROUTES, QUALIFY_ROUTES, WRITER_WITHHELD_ROUTES] {
+        for routes in [RESIDENT_ROUTES, QUALIFY_ROUTES, WRITER_WITHHELD_ROUTES, WRITER_AUTHORIZED_ROUTES] {
             for (anchor, extra) in [
                 ("%file=/dross/data.img", "%file=/wrong.img "),
                 ("%file2=/dross/boot.img", "%file2=/wrong.img "),

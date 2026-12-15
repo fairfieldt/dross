@@ -28,6 +28,7 @@ fn run(
         || match (mode, b.value("dross-boot-slot")) {
             (guardian_report::Mode::Qualify, Some("trial")) => false,
             (guardian_report::Mode::WriterWithheld, Some("trial")) => false,
+            (guardian_report::Mode::WriterAuthorized, Some("trial")) => false,
             (guardian_report::Mode::Resident, Some("boot" | "previous" | "trial")) => false,
             _ => true,
         }
@@ -67,10 +68,13 @@ fn run(
         .value("guardian-mode", mode.as_str())
         .value("guardian-nonce", &nonce_text)
         .value("guardian-slot", b.value("dross-boot-slot")?);
-    let seed = if mode == guardian_report::Mode::WriterWithheld {
-        seed.value("write-authorization", "WITHHELD")
-    } else {
-        seed
+    let seed = match mode {
+        guardian_report::Mode::WriterWithheld => seed.value("write-authorization", "WITHHELD"),
+        guardian_report::Mode::WriterAuthorized => seed.value(
+            "write-authorization",
+            guardian_report::AUTHORIZED_WRITE_TOKEN,
+        ),
+        _ => seed,
     };
     let process = bootstrap::spawn(image, "transmeta-romctl", seed, u64::MAX).ok()?;
     // Waiting on the process, not a ready word, guarantees the ports and

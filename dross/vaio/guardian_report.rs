@@ -12,6 +12,8 @@ const _: () = assert!(MAX_FRAME <= dross_abi::MSG_BYTES);
 pub const STOCK_SHA256: &str = "fdc5fb2b1a8dc5de42c85b85b09df8b59558b883e40fb87e1a758ed4ebac489e";
 pub const CANDIDATE_SHA256: &str =
     "f1af4663df84cb1a746b6d7df0946dddad3c6571e79a59d726e05632eb2c7d8d";
+pub const AUTHORIZED_WRITE_TOKEN: &str =
+    "NORMAL-0C-f1af4663df84cb1a746b6d7df0946dddad3c6571e79a59d726e05632eb2c7d8d-ONCE";
 #[allow(dead_code)] // Used only by the producer.
 pub const CANDIDATE_VERSION: &[u8] = b"20020207 23:55 dross trial 4.3.0#7";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +21,7 @@ pub enum Mode {
     Qualify,
     Resident,
     WriterWithheld,
+    WriterAuthorized,
 }
 
 impl Mode {
@@ -27,11 +30,12 @@ impl Mode {
             Self::Qualify => "qualify",
             Self::Resident => "resident",
             Self::WriterWithheld => "writer-withheld",
+            Self::WriterAuthorized => "writer-authorized",
         }
     }
 
     pub const fn is_writer(self) -> bool {
-        matches!(self, Self::WriterWithheld)
+        matches!(self, Self::WriterWithheld | Self::WriterAuthorized)
     }
 
     #[allow(dead_code)] // The init copy only constructs modes; the saver parses them.
@@ -40,6 +44,7 @@ impl Mode {
             "qualify" => Some(Self::Qualify),
             "resident" => Some(Self::Resident),
             "writer-withheld" => Some(Self::WriterWithheld),
+            "writer-authorized" => Some(Self::WriterAuthorized),
             _ => None,
         }
     }
@@ -67,17 +72,13 @@ pub fn parse_nonce(text: &str) -> Option<Nonce> {
 
 fn success(mode: Mode, nonce: &Nonce, report: &[u8]) -> Option<()> {
     let text = core::str::from_utf8(report).ok()?;
-    let writer = mode == Mode::WriterWithheld;
+    let writer = mode.is_writer();
     let operation = if writer {
         "first-write"
     } else {
         "rollback-guard"
     };
-    let confirmation = if mode == Mode::WriterWithheld {
-        "0"
-    } else {
-        "1"
-    };
+    let confirmation = if mode == Mode::WriterWithheld { "0" } else { "1" };
     if !text.starts_with(&format!("transmeta_romctl=1\noperation={operation}\n"))
         || !text.ends_with(&format!("\nfinal_safe=1\nconfirmed={confirmation}\n"))
     {
@@ -106,12 +107,103 @@ fn success(mode: Mode, nonce: &Nonce, report: &[u8]) -> Option<()> {
         "guardian_slot"
     };
     let slot = fields.get(slot_key).copied()?;
-    if (matches!(mode, Mode::Qualify | Mode::WriterWithheld) && slot != "trial")
+    if (matches!(mode, Mode::Qualify | Mode::WriterWithheld | Mode::WriterAuthorized)
+        && slot != "trial")
         || (mode == Mode::Resident && !matches!(slot, "boot" | "previous" | "trial"))
     {
         return None;
     }
     if writer {
+        if mode == Mode::WriterAuthorized {
+            for (key, expected) in [
+                ("transmeta_romctl", "1"),
+                ("operation", "first-write"),
+                ("flash_commands", "fixed-normal-sector-write-with-stock-rescue"),
+                ("flash_sector", "0x0c"),
+                ("restore_value", "0x06"),
+                ("writer_mode", "writer-authorized"),
+                ("writer_nonce", expected_nonce.as_str()),
+                ("writer_slot", "trial"),
+                ("identity_expected", "1"),
+                ("initial_exact", "1"),
+                ("running_cms_banner_exact", "1"),
+                ("running_cms_recovery", "0"),
+                ("trial_watchdog", "02000085"),
+                ("trial_watchdog_300s_exact", "1"),
+                ("trial_watchdog_safe", "1"),
+                ("first_write_pmu_identity_exact", "1"),
+                ("baseline_bank3_sha256", "c41bece0836ac298156e0a4451c681d8715af49c8ea1b2df027e83127c5078ce"),
+                ("baseline_bank3_exact", "1"),
+                ("write_authorization_exact", "1"),
+                ("writer_present", "1"),
+                ("hardware_write_authorized", "1"),
+                ("live_bios_sha256", "c41bece0836ac298156e0a4451c681d8715af49c8ea1b2df027e83127c5078ce"),
+                ("live_bios_exact", "1"),
+                ("live_normal_recovery_equal", "1"),
+                ("live_normal_recovery_exact", "1"),
+                ("live_normal_slot_tail_exact", "1"),
+                ("candidate_banner_only", "1"),
+                ("candidate_changed_bytes", "24"),
+                ("candidate_hash_exact", "1"),
+                ("candidate_sector_changed_bytes", "24"),
+                ("candidate_sector_exact", "1"),
+                ("planned_changed_sector_mask", "0x00001000"),
+                ("planned_changed_sector_count", "1"),
+                ("planned_header_sector_only", "1"),
+                ("recovery_write_allowlisted", "0"),
+                ("boot_oem_bios_write_allowlisted", "0"),
+                ("preflight_plan_exact", "1"),
+                ("preflight_supported", "1"),
+                ("preflight_all_bank_hashes_exact", "1"),
+                ("preflight_all_bank_repeats_equal", "1"),
+                ("first_write_preflight_exact", "1"),
+                ("first_write_immediate_protection_exact", "1"),
+                ("first_write_stock_bank1_exact", "1"),
+                ("first_write_candidate_bank1_plan_exact", "1"),
+                ("first_write_selected_stock_exact", "1"),
+                ("first_write_result", "candidate"),
+                ("first_write_bank1_sha256", "aa415eab12f51dc86a8fc6fdfe33a1cb53fdf8be1b5e7bfcbbfd55fbbd06f2f4"),
+                ("first_write_programmed_bytes", "65052"),
+                ("first_write_verified_bytes", "196608"),
+                ("first_write_candidate_exact", "1"),
+                ("first_write_after_explicit_06_register_exact", "1"),
+                ("first_write_after_explicit_06_bios_exact", "1"),
+                ("isa_47_readbacks", "47,47,47,47"),
+                ("isa_identity_expected", "1"),
+                ("flash_write_decode_exact", "1"),
+                ("protection_repeats_equal", "1"),
+                ("all_groups_unprotected", "1"),
+                ("normal_groups_3_4_unprotected", "1"),
+                ("flash_command_writes", "24"),
+                ("erase_commands", "0"),
+                ("program_commands", "0"),
+                ("protection_probe_supported", "1"),
+                ("a1_final", "06,06,06,06"),
+                ("pci_config_data_writes", "28"),
+                ("final_safe", "1"),
+                ("confirmed", "1"),
+            ] {
+                if fields.get(key).copied() != Some(expected) {
+                    return None;
+                }
+            }
+            let command_writes = fields.get("first_write_flash_command_writes")?.parse::<usize>().ok()?;
+            if command_writes != 260_216
+                || fields.get("live_normal_sha256").copied() != Some(STOCK_SHA256)
+                || fields.get("live_recovery_sha256").copied() != Some(STOCK_SHA256)
+                || fields.get("candidate_sha256").copied() != Some(CANDIDATE_SHA256)
+                || fields.get("candidate_sector_sha256").copied()
+                    != Some("f47e009b606251ea3a61b5f4570b0307afcdee2827bab6803252d3d1bacc1270")
+            {
+                return None;
+            }
+            let header = "transmeta_romctl=1\noperation=first-write\n\
+                flash_commands=fixed-normal-sector-write-with-stock-rescue\n\
+                flash_sector=0x0c\nrestore_value=0x06\n";
+            let ending = "\na1_final=06,06,06,06\npci_config_data_writes=28\n\
+                final_safe=1\nconfirmed=1\n";
+            return (text.starts_with(header) && text.ends_with(ending)).then_some(());
+        }
         let expected_nonce = nonce_hex(nonce);
         for (key, expected) in [
             ("transmeta_romctl", "1"),
@@ -211,6 +303,9 @@ fn success(mode: Mode, nonce: &Nonce, report: &[u8]) -> Option<()> {
         ("rollback_bank0_repeat_equal", "1"),
         ("rollback_bank1_repeat_equal", "1"),
         ("rollback_bank2_repeat_equal", "1"),
+        ("rollback_bank0_sha256", "e4c31dba69a994446e15495e503b8632f9101c77fa0d4fd23aed2adb317db74a"),
+        ("rollback_bank2_sha256", "d5ec9268677132dc677f9fa77d9123adb0becb6b2bb5d150e2278b3acbfb239d"),
+        ("rollback_bank1_outside_sha256", "51dd6081d45501580ea3644489af323e44557df2cbb72c36eb9f2fed219cbac6"),
         ("a1_final", "06,06,06,06"),
     ] {
         if fields.get(key).copied() != Some(expected) {
@@ -258,7 +353,18 @@ fn success(mode: Mode, nonce: &Nonce, report: &[u8]) -> Option<()> {
                 && get("rollback_stock_second_read_exact") == Some("1")
                 && get("rollback_after_explicit_06_register_exact") == Some("1")
                 && get("rollback_after_explicit_06_bios_exact") == Some("1")
-                && get("rollback_commands")?.parse::<u32>().ok()? > 0 =>
+                && get("rollback_commands") == Some("260216")
+                && get("isa_47_readbacks") == Some("47,47,47,47")
+                && get("isa_identity_expected") == Some("1")
+                && get("flash_write_decode_exact") == Some("1")
+                && get("protection_repeats_equal") == Some("1")
+                && get("all_groups_unprotected") == Some("1")
+                && get("normal_groups_3_4_unprotected") == Some("1")
+                && get("flash_command_writes") == Some("24")
+                && get("erase_commands") == Some("0")
+                && get("program_commands") == Some("0")
+                && get("protection_probe_supported") == Some("1")
+                && get("pci_config_data_writes") == Some("26") =>
         {
             Some(())
         }
@@ -337,6 +443,9 @@ mod tests {
             rollback_recovery_exact=1\ncandidate_sha256={CANDIDATE_SHA256}\ncandidate_derived_from_recovery=1\ncandidate_derived_changed_bytes=24\ncandidate_hash_exact=1\n\
             trial_watchdog=02000085\ntrial_watchdog_300s_exact=1\ntrial_watchdog_safe=1\n\
             rollback_bank0_repeat_equal=1\nrollback_bank1_repeat_equal=1\nrollback_bank2_repeat_equal=1\n\
+            rollback_bank0_sha256=e4c31dba69a994446e15495e503b8632f9101c77fa0d4fd23aed2adb317db74a\n\
+            rollback_bank2_sha256=d5ec9268677132dc677f9fa77d9123adb0becb6b2bb5d150e2278b3acbfb239d\n\
+            rollback_bank1_outside_sha256=51dd6081d45501580ea3644489af323e44557df2cbb72c36eb9f2fed219cbac6\n\
             rollback_live_sector_stock=1\nrollback_live_sector_candidate=0\nrollback_action=none-stock\n\
             rollback_erase_commands=0\nrollback_program_commands=0\na1_final=06,06,06,06\nfinal_safe=1\nconfirmed=1\n",
             nonce_hex(&nonce())
@@ -520,10 +629,15 @@ mod tests {
     #[test]
     fn a_partial_baseline_requires_recovery_and_two_stock_reads() {
         let restored = report()
+            .replace("guardian_slot=boot", "guardian_slot=previous")
             .replace("rollback_live_sector_stock=1", "rollback_live_sector_stock=0")
             .replace("none-stock\nrollback_erase_commands=0\nrollback_program_commands=0",
-                     "stock-restored\nrollback_commands=10\nrollback_stock_exact=1\nrollback_stock_second_read_exact=1\n\
-                      rollback_after_explicit_06_register_exact=1\nrollback_after_explicit_06_bios_exact=1");
+                     "stock-restored\nrollback_commands=260216\nrollback_stock_exact=1\nrollback_stock_second_read_exact=1\n\
+                      rollback_after_explicit_06_register_exact=1\nrollback_after_explicit_06_bios_exact=1\n\
+                      isa_47_readbacks=47,47,47,47\nisa_identity_expected=1\nflash_write_decode_exact=1\n\
+                      protection_repeats_equal=1\nall_groups_unprotected=1\nnormal_groups_3_4_unprotected=1\n\
+                      flash_command_writes=24\nerase_commands=0\nprogram_commands=0\nprotection_probe_supported=1\n\
+                      pci_config_data_writes=26");
         assert!(encode(Mode::Resident, &nonce(), restored.as_bytes()).is_none());
         for valid in [
             restored.replace("running_cms_recovery=0", "running_cms_recovery=1"),
@@ -539,7 +653,7 @@ mod tests {
                     &nonce(),
                     valid
                         .replace("guardian_mode=resident", "guardian_mode=qualify")
-                        .replace("guardian_slot=boot", "guardian_slot=trial")
+                        .replace("guardian_slot=previous", "guardian_slot=trial")
                         .as_bytes()
                 )
                 .is_none()

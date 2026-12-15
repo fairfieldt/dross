@@ -161,7 +161,8 @@ def guardian_routes(lines, name, required=False, mode=None):
         return int(word, 16 if word.startswith('0x') else 10)
 
     route_files = {'resident': 'vaio/guardian.routes', 'qualify': 'vaio/guardian-qualify.routes',
-                   'writer-withheld': 'vaio/writer-withheld.routes'}
+                   'writer-withheld': 'vaio/writer-withheld.routes',
+                   'writer-authorized': 'vaio/writer-authorized.routes'}
     if mode is not None and mode not in route_files:
         return [f'{name}: invalid rollback guardian mode {mode!r}']
     expected_routes = [(DROSS / path).read_text().splitlines() for key, path in route_files.items()

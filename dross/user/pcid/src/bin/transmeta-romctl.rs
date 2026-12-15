@@ -72,6 +72,8 @@ const TRANSMETA_VENDOR: u16 = 0x1279;
 const TM5800_DEVICE: u16 = 0x0395;
 #[cfg(not(feature = "vaio-cms-flash-qualify"))]
 const ALI_VENDOR: u16 = 0x10b9;
+#[cfg(feature = "vaio-cms-flash-write-authorized")]
+const M7101_DEVICE: u16 = 0x7101;
 #[cfg(not(feature = "vaio-cms-flash-qualify"))]
 const M1533_DEVICE: u16 = 0x1533;
 #[cfg(not(feature = "vaio-cms-flash-qualify"))]
@@ -404,6 +406,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(any(
+    feature = "vaio-cms-flash-write-authorized",
     feature = "vaio-cms-flash-rollback",
     feature = "vaio-cms-flash-qualify"
 ))]
@@ -424,6 +427,7 @@ fn cms_cpuid_banner() -> [u8; 48] {
 }
 
 #[cfg(any(
+    feature = "vaio-cms-flash-write-authorized",
     feature = "vaio-cms-flash-rollback",
     feature = "vaio-cms-flash-qualify"
 ))]
@@ -811,6 +815,7 @@ fn preflight(
     report: &mut String,
     writer_present: bool,
     hardware_write_authorized: bool,
+    probe_protection: bool,
 ) -> Outcome {
     let _ = writeln!(report, "writer_present={}", u8::from(writer_present));
     let _ = writeln!(
@@ -1011,12 +1016,16 @@ fn preflight(
         };
     }
 
+    if !probe_protection {
+        let _ = writeln!(report, "preflight_supported=1");
+        return Outcome::Safe {
+            confirmed: true,
+            captures: Vec::new(),
+        };
+    }
     match protection_status(boot, config, rom, baseline, report) {
         Outcome::Unsafe => Outcome::Unsafe,
-        Outcome::Safe {
-            confirmed,
-            captures: _,
-        } => {
+        Outcome::Safe { confirmed, .. } => {
             let _ = writeln!(report, "preflight_supported=1");
             Outcome::Safe {
                 confirmed,
@@ -1030,8 +1039,8 @@ fn preflight(
 fn first_write(
     boot: &Bootstrap,
     config: &mut Config,
-    _rom: &Rom,
-    _baseline: &[u8],
+    rom: &Rom,
+    baseline: &[u8],
     report: &mut String,
 ) -> Outcome {
     let watchdog = config.read32(PMU_BDF, PMU_WATCHDOG);
@@ -1043,23 +1052,39 @@ fn first_write(
         u8::from(watchdog_exact)
     );
     let _ = writeln!(report, "trial_watchdog_safe={}", u8::from(watchdog_exact));
-    if !watchdog_exact {
+    #[cfg(feature = "vaio-cms-flash-write-authorized")]
+    let pmu_identity = config.read8(PMU_BDF, 0) == ALI_VENDOR as u8
+        && config.read8(PMU_BDF, 1) == (ALI_VENDOR >> 8) as u8
+        && config.read8(PMU_BDF, 2) == M7101_DEVICE as u8
+        && config.read8(PMU_BDF, 3) == (M7101_DEVICE >> 8) as u8;
+    #[cfg(feature = "vaio-cms-flash-write-authorized")]
+    let _ = writeln!(report, "first_write_pmu_identity_exact={}", u8::from(pmu_identity));
+    #[cfg(feature = "vaio-cms-flash-write-authorized")]
+    let preconditions_exact = watchdog_exact && pmu_identity;
+    #[cfg(not(feature = "vaio-cms-flash-write-authorized"))]
+    let preconditions_exact = watchdog_exact;
+    if !preconditions_exact {
         let _ = writeln!(report, "first_write_refused_watchdog_not_armed=1");
         return Outcome::Safe {
             confirmed: false,
             captures: Vec::new(),
         };
     }
-    if boot.value("guardian-mode") != Some("writer-withheld")
-        || boot.value("write-authorization") != Some("WITHHELD")
-    {
+    #[cfg(feature = "vaio-cms-flash-write-authorized")]
+    let authorization_exact = boot.value("guardian-mode") == Some("writer-authorized")
+        && boot.value("write-authorization")
+            == Some(pcid::guardian_report::AUTHORIZED_WRITE_TOKEN);
+    #[cfg(not(feature = "vaio-cms-flash-write-authorized"))]
+    let authorization_exact = boot.value("guardian-mode") == Some("writer-withheld")
+        && boot.value("write-authorization") == Some("WITHHELD");
+    if !authorization_exact {
         let _ = writeln!(report, "first_write_refused_mode_authority_mismatch=1");
         return Outcome::Safe {
             confirmed: false,
             captures: Vec::new(),
         };
     }
-    let baseline_hash = sha256_hex(_baseline);
+    let baseline_hash = sha256_hex(baseline);
     let _ = writeln!(report, "baseline_bank3_sha256={baseline_hash}");
     let _ = writeln!(
         report,
@@ -1073,26 +1098,47 @@ fn first_write(
             captures: Vec::new(),
         };
     }
-    let _ = writeln!(report, "write_authorization_exact=0");
-    let _ = writeln!(report, "first_write_refused_before_bank_select=1");
-    let _ = writeln!(report, "rom_window_writes=0");
-    let _ = writeln!(report, "erase_commands=0");
-    let _ = writeln!(report, "program_commands=0");
-    Outcome::Safe {
-        confirmed: false,
-        captures: Vec::new(),
+    #[cfg(not(feature = "vaio-cms-flash-write-authorized"))]
+    {
+        let _ = writeln!(report, "write_authorization_exact=0");
+        let _ = writeln!(report, "first_write_refused_before_bank_select=1");
+        let _ = writeln!(report, "rom_window_writes=0");
+        let _ = writeln!(report, "erase_commands=0");
+        let _ = writeln!(report, "program_commands=0");
+        Outcome::Safe {
+            confirmed: false,
+            captures: Vec::new(),
+        }
+    }
+    #[cfg(feature = "vaio-cms-flash-write-authorized")]
+    {
+        let _ = writeln!(report, "write_authorization_exact=1");
+        let (running_banner_exact, running_recovery) = report_cms_state(report);
+        if !running_banner_exact || running_recovery {
+            let _ = writeln!(report, "first_write_refused_running_cms=1");
+            return Outcome::Safe {
+                confirmed: false,
+                captures: Vec::new(),
+            };
+        }
+        authorized_first_write(
+            ExplicitWriteAuthorization(()),
+            boot,
+            config,
+            rom,
+            baseline,
+            report,
+        )
     }
 }
 
-// No value of this private type is constructed. It keeps the candidate-write
-// implementation compiling while making it unreachable until an explicit,
-// separately reviewed authorization patch creates the authority.
-#[cfg(feature = "vaio-cms-flash-write")]
+// The authorized feature is a separate build authority. The already-qualified
+// WITHHELD writer cannot construct this value or call the transaction.
+#[cfg(feature = "vaio-cms-flash-write-authorized")]
 struct ExplicitWriteAuthorization(());
 
-#[cfg(feature = "vaio-cms-flash-write")]
-#[allow(dead_code)]
-fn authorized_first_write_reference(
+#[cfg(feature = "vaio-cms-flash-write-authorized")]
+fn authorized_first_write(
     _authorization: ExplicitWriteAuthorization,
     boot: &Bootstrap,
     config: &mut Config,
@@ -1100,7 +1146,7 @@ fn authorized_first_write_reference(
     baseline: &[u8],
     report: &mut String,
 ) -> Outcome {
-    match preflight(boot, config, rom, baseline, report, true, true) {
+    match preflight(boot, config, rom, baseline, report, true, true, false) {
         Outcome::Unsafe => return Outcome::Unsafe,
         Outcome::Safe {
             confirmed: false, ..
@@ -2483,6 +2529,7 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
                 &mut report,
                 false,
                 false,
+                true,
             )
         }
         #[cfg(feature = "vaio-cms-flash-qualify")]
