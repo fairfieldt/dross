@@ -305,6 +305,7 @@ struct AudioHw {
     bt_read_seq: u32,
     bt_write_seq: u32,
     bt_read_in_flight: bool,
+    bt_sco_rate: u32,
     tfa_present: bool,
     tfa_spk_active: bool,
     wcnss_booted: bool,
@@ -939,6 +940,7 @@ impl AudioHw {
             return false;
         };
         let sco_rate = if rate_hz == 16_000 { 16_000 } else { 8_000 };
+        self.bt_sco_rate = sco_rate;
 
         // Helper to test AFE SLIMbus config + start for a (port, dev_id, ch, rate) tuple.
         let try_afe_slim = |this: &mut Self, port: u16, dev_id: u16, ch: u8, rate: u32, label: &str| -> bool {
@@ -1096,7 +1098,7 @@ impl AudioHw {
                     );
                     let t13 = self.next_token();
                     let fmt = self.send_apr_wait(
-                        &adsp_audio::cmd_asm_media_fmt_pcm_port(ASM_BT_RX_PORT, t13, SAMPLE_RATE),
+                        &adsp_audio::cmd_asm_media_fmt_pcm_port(ASM_BT_RX_PORT, t13, sco_rate),
                         APR_BASIC_RSP_RESULT,
                         250,
                     );
@@ -1107,7 +1109,7 @@ impl AudioHw {
                         250,
                     );
                     println!(
-                        "hoki-slim: BT SPK (ASM4 -> port={active_rx_port:#x}) live! copp={} route={:?} fmt={:?} run={:?}",
+                        "hoki-slim: BT SPK (ASM4 -> port={active_rx_port:#x} @ {sco_rate} Hz) live! copp={} route={:?} fmt={:?} run={:?}",
                         self.bt_adm_rx_copp_id,
                         apr_basic_status(&rt),
                         apr_basic_status(&fmt),
@@ -1116,7 +1118,13 @@ impl AudioHw {
                     // Bounded silent 40 ms playback verification (zero audio glitch, proves WRITE_DONE_V2!).
                     let silence = [0u8; PERIOD_BYTES * 2];
                     let wr_ok = self.play_bt_pcm_16k(&silence);
-                    println!("hoki-slim: BT SPK silent probe write_done={wr_ok}");
+                    if let Some(ngd) = self.slim_ngd.as_mut() {
+                        let rx0_st = ngd.read_reg(wcn.ifd_la, slimbus_bt::WCN3990_SLIM_REG_OFFSET + 0x80);
+                        let tx0_st = ngd.read_reg(wcn.ifd_la, slimbus_bt::WCN3990_SLIM_REG_OFFSET + 0x90);
+                        println!("hoki-slim: BT SPK silent probe write_done={wr_ok} rx0={rx0_st:?} tx0={tx0_st:?}");
+                    } else {
+                        println!("hoki-slim: BT SPK silent probe write_done={wr_ok}");
+                    }
                 } else {
                     println!("hoki-slim: ADM OPEN_RX port={active_rx_port:#x} failed");
                 }
@@ -1187,8 +1195,27 @@ impl AudioHw {
         if !self.bt_asm_rx_open || self.bt_adm_rx_copp_id == 0 || pcm_bytes.is_empty() {
             return false;
         }
-        let chunk_len = pcm_bytes.len().min(16_384);
-        nc_write_bytes(self.dma_va, DMA_BT_RX_OFF, &pcm_bytes[..chunk_len]);
+        let mut down_bytes = Vec::new();
+        let out_bytes: &[u8] = if self.bt_sco_rate == 8_000 {
+            let mut in_16k = Vec::with_capacity(pcm_bytes.len() / 2);
+            for pair in pcm_bytes.chunks_exact(2) {
+                in_16k.push(i16::from_le_bytes([pair[0], pair[1]]));
+            }
+            let mut out_8k = Vec::with_capacity(in_16k.len() / 2);
+            hoki_hw::bt_watch::downsample_16k_to_8k(&in_16k, &mut out_8k);
+            down_bytes.reserve(out_8k.len() * 2);
+            for s in out_8k {
+                down_bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            &down_bytes
+        } else {
+            pcm_bytes
+        };
+        if out_bytes.is_empty() {
+            return false;
+        }
+        let chunk_len = out_bytes.len().min(16_384);
+        nc_write_bytes(self.dma_va, DMA_BT_RX_OFF, &out_bytes[..chunk_len]);
         self.bt_write_seq = self.bt_write_seq.wrapping_add(1).max(1);
         let t = self.next_token();
         let phys = self.dma_phys.wrapping_add(DMA_BT_RX_OFF as u32);
@@ -1200,7 +1227,17 @@ impl AudioHw {
             chunk_len as u32,
             self.bt_write_seq,
         );
-        self.send_apr_wait(&pkt, ASM_DATA_EVENT_WRITE_DONE_V2, 500).is_some()
+        let ok = self.send_apr_wait(&pkt, ASM_DATA_EVENT_WRITE_DONE_V2, 500).is_some();
+        if self.bt_write_seq == 2 || self.bt_write_seq % 40 == 0 {
+            println!(
+                "hoki-slim: BT SPK write #{} ({}B -> {}B @ {}Hz) ok={ok}",
+                self.bt_write_seq,
+                pcm_bytes.len(),
+                chunk_len,
+                self.bt_sco_rate
+            );
+        }
+        ok
     }
 
     fn issue_next_bt_read(&mut self) {
@@ -2700,6 +2737,7 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
         bt_read_seq: 0,
         bt_write_seq: 0,
         bt_read_in_flight: false,
+        bt_sco_rate: 8_000,
         tfa_present,
         tfa_spk_active: false,
         wcnss_booted: false,
@@ -3139,6 +3177,8 @@ fn spawn_bt_worker<R: SdhciRegs>(
         let mut bonded = bt_key_opt.is_some();
         let mut next_auto_retry_ms: u64 = 0;
         let mut auto_retry_count: u32 = 0;
+        let mut want_headset_audio = false;
+        let mut next_sco_retry_ms: u64 = 0;
         let now_ms = sys::clock() / 1_000_000;
         if let Err(e) = bt.start(now_ms) {
             println!("hoki-bt: BtWatch::start failed: {e:?}");
@@ -3160,6 +3200,22 @@ fn spawn_bt_worker<R: SdhciRegs>(
                         peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]
                     );
                     let _ = bt.connect_headset(peer, pair, now_ms);
+                }
+            }
+            if want_headset_audio && next_sco_retry_ms != 0 && now_ms >= next_sco_retry_ms {
+                next_sco_retry_ms = 0;
+                let ok = bt.set_headset_audio(true, now_ms);
+                println!("hoki-bt: retry set_headset_audio(true) stage={} -> {ok}", bt.headset_stage());
+                if !ok {
+                    if bt.headset_stage() == "idle" {
+                        if let Some(peer) = bt_peer_opt
+                            && next_auto_retry_ms == 0
+                        {
+                            next_auto_retry_ms = now_ms;
+                        }
+                    } else {
+                        next_sco_retry_ms = now_ms.saturating_add(1_500);
+                    }
                 }
             }
             if let Err(e) = bt.drive_link(&mut link, now_ms) {
@@ -3205,14 +3261,23 @@ fn spawn_bt_worker<R: SdhciRegs>(
                     }
                     BtWatchEvent::HeadsetConnected { addr } => {
                         auto_retry_count = 0;
+                        next_auto_retry_ms = 0;
                         // Keep HFP SLC ready without opening continuous idle 2.4 GHz eSCO;
                         // eSCO is opened on demand when voice/audio streaming starts.
                         println!(
-                            "hoki-bt: HEADSET CONNECTED {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} (HFP SLC ready)",
+                            "hoki-bt: HEADSET CONNECTED {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} (HFP SLC ready, want_audio={want_headset_audio})",
                             addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]
                         );
+                        if want_headset_audio {
+                            let ok = bt.set_headset_audio(true, now_ms);
+                            println!("hoki-bt: auto-opening eSCO on connect -> {ok}");
+                            if !ok {
+                                next_sco_retry_ms = now_ms.saturating_add(500);
+                            }
+                        }
                     }
                     BtWatchEvent::HeadsetAudioUp { codec, rate } => {
+                        next_sco_retry_ms = 0;
                         println!("hoki-bt: headset SCO audio UP ({codec:?} @ {rate} Hz)");
                         if let Some(sch) = bt_sco_peer {
                             let mut ctl = [0u8; PCM_HEADER_BYTES];
@@ -3224,13 +3289,16 @@ fn spawn_bt_worker<R: SdhciRegs>(
                         }
                     }
                     BtWatchEvent::HeadsetAudioDown => {
-                        println!("hoki-bt: headset SCO audio DOWN");
+                        println!("hoki-bt: headset SCO audio DOWN (want_audio={want_headset_audio})");
                         if let Some(sch) = bt_sco_peer {
                             let mut ctl = [0u8; PCM_HEADER_BYTES];
                             ctl[0..4].copy_from_slice(&PCM_MAGIC.to_le_bytes());
                             ctl[4] = PCM_OP_SCO_STATE;
                             ctl[5] = 0;
                             let _ = sys::channel_write(sch, &ctl, &[]);
+                        }
+                        if want_headset_audio && bt.headset_stage() != "idle" {
+                            next_sco_retry_ms = now_ms.saturating_add(1_000);
                         }
                     }
                     BtWatchEvent::HeadsetMicPcm16k(pcm) => {
@@ -3261,10 +3329,14 @@ fn spawn_bt_worker<R: SdhciRegs>(
                         }
                         if bt_peer_opt.is_some() {
                             auto_retry_count = auto_retry_count.saturating_add(1);
-                            let delay = match auto_retry_count {
-                                1 => 5_000,
-                                2 => 15_000,
-                                _ => 120_000,
+                            let delay = if want_headset_audio {
+                                3_000
+                            } else {
+                                match auto_retry_count {
+                                    1 => 5_000,
+                                    2 => 15_000,
+                                    _ => 120_000,
+                                }
                             };
                             next_auto_retry_ms = now_ms.saturating_add(delay);
                         }
@@ -3312,10 +3384,52 @@ fn spawn_bt_worker<R: SdhciRegs>(
                         && u32::from_le_bytes(req_buf[0..4].try_into().unwrap()) == PCM_MAGIC
                     {
                         match req_buf[4] {
+                            PCM_OP_SET_ROUTE => {
+                                let bt_selected = req_buf[5] == 1;
+                                if bt_selected
+                                    && bt.headset_stage() == "idle"
+                                    && let Some(peer) = bt_peer_opt
+                                {
+                                    auto_retry_count = 0;
+                                    next_auto_retry_ms = 0;
+                                    let pair = !bonded;
+                                    println!(
+                                        "hoki-bt: BT route selected; connecting headset {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} pair={pair}",
+                                        peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]
+                                    );
+                                    let _ = bt.connect_headset(peer, pair, now_ms);
+                                }
+                            }
                             PCM_OP_SET_STREAMING => {
                                 let active = req_buf[5] != 0;
-                                let ok = bt.set_headset_audio(active, now_ms);
-                                println!("hoki-bt: set_headset_audio(active={active}) -> {ok}");
+                                want_headset_audio = active;
+                                if active {
+                                    let ok = bt.set_headset_audio(true, now_ms);
+                                    println!(
+                                        "hoki-bt: set_headset_audio(active=true) stage={} -> {ok}",
+                                        bt.headset_stage()
+                                    );
+                                    if !ok {
+                                        if bt.headset_stage() == "idle" {
+                                            if let Some(peer) = bt_peer_opt {
+                                                auto_retry_count = 0;
+                                                next_auto_retry_ms = 0;
+                                                let pair = !bonded;
+                                                println!(
+                                                    "hoki-bt: voice requested while idle; connecting headset {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} pair={pair}",
+                                                    peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]
+                                                );
+                                                let _ = bt.connect_headset(peer, pair, now_ms);
+                                            }
+                                        } else {
+                                            next_sco_retry_ms = now_ms.saturating_add(1_000);
+                                        }
+                                    }
+                                } else {
+                                    next_sco_retry_ms = 0;
+                                    let ok = bt.set_headset_audio(false, now_ms);
+                                    println!("hoki-bt: set_headset_audio(active=false) -> {ok}");
+                                }
                             }
                             PCM_OP_SPK_FRAME if n > PCM_HEADER_BYTES => {
                                 let raw = &req_buf[PCM_HEADER_BYTES..n];
@@ -3986,6 +4100,7 @@ fn main(handle: Handle) -> i32 {
     let pcm_client = boot.handle("audio-pcm");
     let mut pcm_streaming = false;
     let mut audio_route: u8 = 0; // 0 = Watch DMIC0 + TFA9897, 1 = BT Headset SCO
+    let mut bt_streaming_sent = false;
     let mut pcm_buf = [0u8; PERIOD_BYTES];
     let mut bt_pcm_buf = [0u8; PERIOD_BYTES];
     let mut bt_audio_live = false;
@@ -4007,6 +4122,9 @@ fn main(handle: Handle) -> i32 {
         println!("hoki-audiod: run {} (no ADSP grants; QEMU/simulated mic mode)", service.start());
         None
     };
+    if let Some(h) = hw.as_ref() {
+        audio_route = h.watch_cfg.audio_route;
+    }
 
     let Ok(wake) = sys::notify_create() else {
         return 1;
@@ -4081,10 +4199,16 @@ fn main(handle: Handle) -> i32 {
                             {
                                 h.set_tfa_spk_power(false);
                             }
-                            if audio_route == 1
+                            let want_bt_stream = pcm_streaming && audio_route == 1;
+                            if want_bt_stream != bt_streaming_sent
                                 && let Some(bch) = bt_sco_local
                             {
-                                let _ = sys::channel_write(bch, &pbuf[..PCM_HEADER_BYTES], &[]);
+                                bt_streaming_sent = want_bt_stream;
+                                let mut ctl = [0u8; PCM_HEADER_BYTES];
+                                ctl[0..4].copy_from_slice(&PCM_MAGIC.to_le_bytes());
+                                ctl[4] = PCM_OP_SET_STREAMING;
+                                ctl[5] = u8::from(want_bt_stream);
+                                let _ = sys::channel_write(bch, &ctl, &[]);
                             }
                         }
                         PCM_OP_SET_ROUTE => {
@@ -4096,11 +4220,22 @@ fn main(handle: Handle) -> i32 {
                                 h.set_tfa_spk_power(false);
                             }
                             if let Some(bch) = bt_sco_local {
-                                let mut ctl = [0u8; PCM_HEADER_BYTES];
-                                ctl[0..4].copy_from_slice(&PCM_MAGIC.to_le_bytes());
-                                ctl[4] = PCM_OP_SET_STREAMING;
-                                ctl[5] = u8::from(pcm_streaming && audio_route == 1);
-                                let _ = sys::channel_write(bch, &ctl, &[]);
+                                if audio_route == 1 {
+                                    let mut rctl = [0u8; PCM_HEADER_BYTES];
+                                    rctl[0..4].copy_from_slice(&PCM_MAGIC.to_le_bytes());
+                                    rctl[4] = PCM_OP_SET_ROUTE;
+                                    rctl[5] = 1;
+                                    let _ = sys::channel_write(bch, &rctl, &[]);
+                                }
+                                let want_bt_stream = pcm_streaming && audio_route == 1;
+                                if want_bt_stream != bt_streaming_sent {
+                                    bt_streaming_sent = want_bt_stream;
+                                    let mut ctl = [0u8; PCM_HEADER_BYTES];
+                                    ctl[0..4].copy_from_slice(&PCM_MAGIC.to_le_bytes());
+                                    ctl[4] = PCM_OP_SET_STREAMING;
+                                    ctl[5] = u8::from(want_bt_stream);
+                                    let _ = sys::channel_write(bch, &ctl, &[]);
+                                }
                             }
                         }
                         PCM_OP_SPK_FRAME if n > PCM_HEADER_BYTES => {
@@ -4109,8 +4244,6 @@ fn main(handle: Handle) -> i32 {
                                     && bt_audio_live
                                 {
                                     let _ = h.play_bt_pcm_16k(&pbuf[PCM_HEADER_BYTES..n]);
-                                } else if let Some(bch) = bt_sco_local {
-                                    let _ = sys::channel_write(bch, &pbuf[..n], &[]);
                                 }
                             } else if let Some(h) = hw.as_mut() {
                                 h.play_pcm_16k(&pbuf[PCM_HEADER_BYTES..n]);

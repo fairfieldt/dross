@@ -235,14 +235,14 @@ pub fn ramoops_put(b: u8) {
         return;
     }
     let idx = RAMOOPS_LEN.fetch_add(1, Ordering::AcqRel);
-    if idx >= RAMOOPS_CAP {
-        return;
-    }
+    let pos = idx % RAMOOPS_CAP;
+    let next_start = ((pos + 1) % RAMOOPS_CAP) as u32;
+    let size = (idx + 1).min(RAMOOPS_CAP) as u32;
     unsafe {
-        ((base + RAMOOPS_HEADER as u64) as *mut u8).add(idx).write_volatile(b);
+        ((base + RAMOOPS_HEADER as u64) as *mut u8).add(pos).write_volatile(b);
         let hdr = base as *mut u32;
-        hdr.add(1).write_volatile((idx + 1) as u32);
-        hdr.add(2).write_volatile((idx + 1) as u32);
+        hdr.add(1).write_volatile(next_start);
+        hdr.add(2).write_volatile(size);
     }
 }
 

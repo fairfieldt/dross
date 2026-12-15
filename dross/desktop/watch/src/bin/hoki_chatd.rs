@@ -701,14 +701,12 @@ fn main(handle: Handle) -> i32 {
                     {
                         let is_watch_dmic = pbuf[5] == 0;
                         let raw = &pbuf[PCM_HEADER_BYTES..n];
+                        // Apply gentle saturating gain: 4x (+12 dB) on watch DMIC0 (-60 dBFS floor),
+                        // 2x (+6 dB) on BT HFP CVSD mic (-48 dBFS floor) for crisp server VAD.
+                        let gain: i32 = if is_watch_dmic { 4 } else { 2 };
                         for pair in raw.chunks_exact(2) {
                             let s = i16::from_le_bytes([pair[0], pair[1]]);
-                            // Apply gentle 4x (+12 dB) saturating gain on watch DMIC0 (noise floor ~-60 dBFS).
-                            let boosted = if is_watch_dmic {
-                                (s as i32 * 4).clamp(i16::MIN as i32, i16::MAX as i32) as i16
-                            } else {
-                                s
-                            };
+                            let boosted = (s as i32 * gain).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                             mic_16k_batch.push(boosted);
                         }
                         if mic_16k_batch.len() >= 1600 {
@@ -726,7 +724,8 @@ fn main(handle: Handle) -> i32 {
                                     tx_mic_chunks = tx_mic_chunks.saturating_add(1);
                                     if tx_mic_chunks == 1 || tx_mic_chunks % 30 == 0 {
                                         println!(
-                                            "hoki-chatd: TX mic chunk #{tx_mic_chunks} (samples24k={} peak={peak})",
+                                            "hoki-chatd: TX mic chunk #{tx_mic_chunks} (src={} samples24k={} peak={peak})",
+                                            if is_watch_dmic { "watch" } else { "bt" },
                                             mic_24k.len()
                                         );
                                     }
