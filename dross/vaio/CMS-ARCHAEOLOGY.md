@@ -323,7 +323,7 @@ readbacks, and compared the full Phoenix BIOS window. Both runs, all array resto
 safe-state check passed. The trial was never confirmed, and the chipset watchdog returned to the prior resident Dross
 image after preserving the report on disk.
 
-`dross/vaio/cms_flash_plan.py` is a fail-closed offline planner for the first modified image. It:
+`dross/vaio/cms_flash_plan.py` is a fail-closed offline planner for a proposed modified image. It:
 
 1. requires the exact six two-pass lower-bank captures, the exact Phoenix BIOS hash, and the exact live protection
    report above;
@@ -337,7 +337,8 @@ image after preserving the report on disk.
 7. emits per-sector before/after hashes and an explicit `hardware_write_authorized: false` result.
 
 Running it against the retained evidence with the unmodified normal image reports no changed sectors, every
-protected range exact, and zero hardware writes. A live writer has deliberately not been implemented.
+protected range exact, and zero hardware writes. The live writer described below was added later behind a separate
+compile-time feature and an exact runtime authorization that remains withheld in the checked-in graph.
 
 The first deterministic candidate is made by `dross/vaio/cms_make_candidate.py`. It changes only the resident
 container's version field from `20020207 23:55 official release 4.3.0#7` to
@@ -345,7 +346,8 @@ container's version field from `20020207 23:55 official release 4.3.0#7` to
 bytes with SHA-256 `f1af4663df84cb1a746b6d7df0946dddad3c6571e79a59d726e05632eb2c7d8d`. There are 24 changed bytes, all in
 the 112-byte header and all in flash sector `0x0c`.
 
-`dross/vaio/transmeta-flash-preflight.conf` packages that candidate read-only for a live, write-disabled preflight.
+The current `dross/vaio/transmeta-flash-preflight.conf` no longer packages a candidate. It reconstructs the exact
+stock recovery container from the live banks and derives the one admitted 24-byte banner candidate in memory.
 Before its fixed autoselect/reset probe, it requires the exact candidate size, hash, header, and version; exact BIOS
 hash; two exact reads of each bank; stock normal and recovery hashes and equality; erased normal-slot tail; exactly
 24 banner-only changes; and a computed changed-sector mask containing only sector `0x0c`. It reports
@@ -481,14 +483,51 @@ FEATURES=filedisk/native i586/build.sh bundle transmeta-romctl-dump \
 It was deployed as an unconfirmed resident Dross trial with chipset-watchdog rollback. Re-running a hardware trial is
 not required for ordinary image analysis; the retained two-pass captures are the inputs.
 
-The write-disabled preflight is built from `dross/` with:
+The current write-disabled preflight is built from `dross/` with:
 
 ```sh
 FEATURES=filedisk/native i586/build.sh bundle transmeta-flash-preflight \
   vaio/transmeta-flash-preflight.conf atad filedisk fsd \
-  pcid=transmeta-romctl service-check=initctl-fixture \
-  normal-cms=../target/vaio-cms-preflight/sony-normal-dross-banner.cru
+  pcid=transmeta-romctl service-check=initctl-fixture
 ```
+
+### 11. Separated writer and resident rollback guardian
+
+The transaction model is now connected to a live mapping only under one of two mutually exclusive compile-time
+features. `vaio-cms-flash-write` can write the normal header sector; `vaio-cms-flash-rollback` can restore that same
+sector to stock. A build containing both fails at compile time. Neither feature is part of an ordinary VAIO image.
+
+The writer no longer accepts a candidate module, file, length, or hash from its boot graph. It first captures banks
+0 through 2 twice, reconstructs the recovery container, requires its exact stock hash, and derives the fixed banner
+candidate from those bytes. Immediately before the first flash command it repeats the protection proof and captures
+bank 1 again. The sector engine then permits only logical sector `0x0c`, the pinned stock and candidate sector hashes,
+and exactly the 24 changes at offsets `0x3f..0x56`. It programs the envelope magic last, verifies the complete sector,
+and attempts one fixed stock rescue after a determinate post-command failure. A poll timeout is treated as an
+indeterminate busy device and never starts a second command sequence.
+
+The checked-in first-write graph remains inert: its authorization value is `WITHHELD`. Even an authorized successful
+writer never confirms its boot-slot trial. After its report is synced and read back it power-cycles; the hardware
+watchdog is the hang fallback. GRUB therefore loads the previously installed resident image on the next start.
+
+That resident image is being extended with a pre-PCI rollback guardian. It is the first child process and receives
+only CF8/CFC, the 512 KiB system-ROM window, a private evidence channel, and the boot epoch. Before storage, pcid, USB,
+or the session can start, it reads banks 0 through 2 twice; requires the recovery copy, BIOS, and every byte outside
+normal sector `0x0c` to match their pinned stock hashes; accepts only stock, the fixed candidate, or a partial sector
+after the processor independently reports recovery CMS; restores stock when necessary; explicitly restores A1 to
+`0x06`; and verifies the complete Phoenix window. It emits one copied, handle-free, epoch-bound evidence frame and
+exits. A separate storage-only saver must validate that exact frame, create the report exclusively, sync it, read it
+back, and send the exact `saved` acknowledgment. The graph blocks before the session and boot updater unless that
+acknowledgment arrives.
+
+Review found two confirmation hazards in the ordinary service path: a guardian-check failure by itself did not stop
+later graph lines, and a missing boot updater `booted` handle could fall back to elapsed time. The guardian graph now
+uses an adjacent exact `require` as a hard ordering barrier, and its serviced updater requires the real `ok` message;
+missing, malformed, duplicate, or handle-bearing messages leave the trial unconfirmed. The obsolete standalone
+rollback graph, which started its updater before the proof was durably saved, is retired.
+
+No erase or program command has been issued. Before any authorization is exposed, this resident guardian image must
+still pass a complete build and two physical qualification starts while flash is stock: first as an unconfirmed trial
+that exercises watchdog rollback, then as the confirmed resident predecessor for the separately built writer.
 
 ## What this means for a modified CMS
 
@@ -503,21 +542,23 @@ Static code now establishes normal-first, recovery-second selection when envelop
 recovery boot, and fallback after a valid image begins executing and then fails, remain unproved. A binary backup is
 not by itself a recovery mechanism.
 
-The next safe sequence is:
+The remaining safe sequence is:
 
-1. Demonstrate a recovery boot without changing either image, or establish an independent external restoration path.
-2. Keep the already-built banner-only candidate and write-disabled live preflight as the fixed first-write inputs.
-3. Connect the tested transaction engine to a separately audited, fixed bank-1 mapping only after the executable can
-   re-prove every preflight predicate and cannot name any sector except `0x0c`.
-4. For the first explicitly authorized write, forbid the recovery image, boot code, both OEM tables, BIOS bank, and
-   mode-bit EEPROM. Read back and hash the complete programmed sector before reboot.
-5. Once a modified CMS runs, add a bounded export primitive for the hidden 16 MiB range. This can recover the exact
+1. Finish the resident guardian graph, full image build, adversarial routing tests, and independent code review.
+2. Boot it twice on stock hardware: an unconfirmed watchdog-return trial, then a confirmed resident installation.
+3. Rebuild and audit the writer separately, still with authorization withheld, and verify that its only flash target
+   is sector `0x0c` while recovery, boot, OEM, BIOS, and the mode-bit EEPROM are unreachable.
+4. Obtain explicit authorization for the single nonvolatile trial, expose the exact token only in that build, keep
+   stable external power, and retain the untouched recovery copy plus the resident guardian as the previous boot slot.
+5. Read back and hash the complete programmed sector, then power-cycle into the guardian-controlled trial. Do not
+   advance to a payload-changing image until the banner-only candidate boots and the rollback route is observed.
+6. Once a modified CMS runs, add a bounded export primitive for the hidden 16 MiB range. This can recover the exact
    live translator image and runtime state that ordinary x86 and IDE DMA cannot see.
 
-No flash-write experiment should begin merely because the image format is understood. It still needs a reviewed
-write path, verified recovery transition, stable external power, and explicit authorization for the nonvolatile
-operation. The native `0x47c`/12 V route is a fallback for protected groups, not a requirement for normal groups 3
-and 4 on the measured chip.
+No flash-write experiment should begin merely because the image format and command engine are understood. It still
+needs a qualified resident guardian, stable external power, and explicit authorization for the nonvolatile operation.
+The native `0x47c`/12 V route is a fallback for protected groups, not a requirement for normal groups 3 and 4 on the
+measured chip.
 
 ## Evidence and source trail
 
