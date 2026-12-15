@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build only the experimental TM5 system target from a verified release.
+# Build the TM5 and i386 C1MSX machines from a verified release.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 work=$here/../../../target/vaio-tm5-qemu
@@ -30,8 +30,8 @@ fi
 mkdir -p "$source_dir/build"
 cd "$source_dir/build"
 if [ ! -f build.ninja ]; then
-    ../configure --target-list=tm5-softmmu --enable-tcg --disable-hvf \
-        --without-default-devices --disable-docs --disable-tools --disable-fdt \
+    ../configure --target-list=tm5-softmmu,i386-softmmu --enable-tcg --disable-hvf \
+        --disable-docs --disable-tools --disable-fdt \
         --disable-guest-agent --disable-capstone --disable-slirp --disable-curl \
         --disable-gnutls --disable-nettle --disable-sdl --disable-gtk --disable-vnc \
         --disable-libusb --disable-usb-redir --disable-spice --disable-opengl \
@@ -39,5 +39,8 @@ if [ ! -f build.ninja ]; then
         --disable-libnfs --disable-vde --disable-coreaudio --disable-vmnet \
         --disable-lzfse --disable-werror
 fi
-ninja -j "${JOBS:-12}" qemu-system-tm5
+ninja -j "${JOBS:-12}" qemu-system-tm5 qemu-system-i386
 python3 -B "$here/compare.py" "$PWD/qemu-system-tm5"
+if [ -n "${VAIO_CMS_EVIDENCE:-}" ]; then
+    python3 -B "$here/boot_sony.py" "$PWD/qemu-system-i386"
+fi
