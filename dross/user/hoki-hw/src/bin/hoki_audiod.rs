@@ -20,7 +20,7 @@
 
 extern crate alloc;
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 use dross_rt::{
     Error, Handle,
@@ -37,7 +37,7 @@ use hoki_hw::{
         AFE_PORT_SLIMBUS_7_TX, AFE_PORT_TERTIARY_MI2S_TX, AFE_SLIMBUS_DEVICE_1,
         APR_BASIC_RSP_RESULT, APR_RSP_ACCEPTED, ASM_BT_RX_PORT,
         ASM_BT_TX_PORT, ASM_CMDRSP_SHARED_MEM_MAP_REGIONS, ASM_DATA_EVENT_READ_DONE_V2,
-        ASM_DATA_EVENT_WRITE_DONE_V2, ASM_PORT, AVCS_CMDRSP_GET_STATE, AprHeader,
+        ASM_DATA_EVENT_WRITE_DONE_V2, ASM_PORT, ASM_RX_PORT, AVCS_CMDRSP_GET_STATE, AprHeader,
         LPASS_CLK_ID_INTERNAL_DIGITAL_CODEC_CORE, LPASS_CLK_ID_QUAD_MI2S_IBIT,
         LPASS_CLK_ID_TER_MI2S_IBIT, PERIOD_BYTES, SAMPLE_RATE,
     },
@@ -112,6 +112,13 @@ dross_rt::main!(main);
 
 const STOP_BIT: u64 = 1;
 const CLIENT_BIT: u64 = 2;
+const PCM_BIT: u64 = 4;
+const BT_SCO_BIT: u64 = 8;
+
+const SPK_SLOTS: usize = 4;
+const SPK_SLOT_BYTES: usize = 4096;
+const SPK_MAX_IN_FLIGHT: u8 = 3;
+const SPK_QUEUE_MAX: usize = 160;
 
 const PAS_OP_SUPPORTED: u64 = 0;
 const PAS_OP_INIT_IMAGE: u64 = 1;
@@ -306,8 +313,15 @@ struct AudioHw {
     bt_write_seq: u32,
     bt_read_in_flight: bool,
     bt_sco_rate: u32,
+    bt_spk_queue: VecDeque<Vec<u8>>,
+    bt_spk_in_flight: u8,
+    bt_spk_slot: usize,
     tfa_present: bool,
     tfa_spk_active: bool,
+    spk_queue: VecDeque<Vec<u8>>,
+    spk_in_flight: u8,
+    spk_slot: usize,
+    spk_last_done_ms: u64,
     wcnss_booted: bool,
     read_seq: u32,
     write_seq: u32,
@@ -347,6 +361,13 @@ impl AudioHw {
                             self.read_in_flight = false;
                         } else if h.src_port == ASM_BT_TX_PORT || h.dst_port == ASM_BT_TX_PORT {
                             self.bt_read_in_flight = false;
+                        }
+                    } else if h.opcode == ASM_DATA_EVENT_WRITE_DONE_V2 {
+                        if h.src_port == ASM_RX_PORT || h.dst_port == ASM_RX_PORT {
+                            self.spk_in_flight = self.spk_in_flight.saturating_sub(1);
+                            self.spk_last_done_ms = sys::clock() / 1_000_000;
+                        } else if h.src_port == ASM_BT_RX_PORT || h.dst_port == ASM_BT_RX_PORT {
+                            self.bt_spk_in_flight = self.bt_spk_in_flight.saturating_sub(1);
                         }
                     }
                     if h.token != req_hdr.token {
@@ -791,18 +812,158 @@ impl AudioHw {
         }
     }
 
-    fn play_pcm_16k(&mut self, pcm_bytes: &[u8]) {
+    fn enqueue_spk_pcm_16k(&mut self, pcm_bytes: &[u8]) {
         if !self.asm_rx_open || !self.tfa_present || pcm_bytes.is_empty() {
             return;
         }
-        let chunk_len = pcm_bytes.len().min(16_384);
-        nc_write_bytes(self.dma_va, DMA_SPK_OFF, &pcm_bytes[..chunk_len]);
-        self.set_tfa_spk_power(true);
-        self.write_seq = self.write_seq.wrapping_add(1).max(1);
-        let t = self.next_token();
-        let spk_phys = self.dma_phys.wrapping_add(DMA_SPK_OFF as u32);
-        let pkt = adsp_audio::cmd_asm_write(t, spk_phys, self.asm_map_handle, chunk_len as u32, self.write_seq);
-        let _ = self.send_apr_wait(&pkt, ASM_DATA_EVENT_WRITE_DONE_V2, 500);
+        for chunk in pcm_bytes.chunks(SPK_SLOT_BYTES) {
+            if self.spk_queue.len() >= SPK_QUEUE_MAX {
+                self.spk_queue.pop_front();
+            }
+            self.spk_queue.push_back(chunk.to_vec());
+        }
+        self.pump_spk_tx();
+    }
+
+    fn pump_spk_tx(&mut self) {
+        if !self.asm_rx_open || !self.tfa_present {
+            self.spk_queue.clear();
+            return;
+        }
+        while self.spk_in_flight < SPK_MAX_IN_FLIGHT {
+            let Some(chunk) = self.spk_queue.pop_front() else {
+                break;
+            };
+            self.set_tfa_spk_power(true);
+            let slot = self.spk_slot % SPK_SLOTS;
+            self.spk_slot = self.spk_slot.wrapping_add(1);
+            let off = DMA_SPK_OFF + slot * SPK_SLOT_BYTES;
+            nc_write_bytes(self.dma_va, off, &chunk);
+            self.write_seq = self.write_seq.wrapping_add(1).max(1);
+            let t = self.next_token();
+            let spk_phys = self.dma_phys.wrapping_add(off as u32);
+            let pkt = adsp_audio::cmd_asm_write_port_stream(
+                ASM_RX_PORT,
+                t,
+                spk_phys,
+                self.asm_map_handle,
+                chunk.len() as u32,
+                self.write_seq,
+            );
+            if let Some(ch) = self.smd_apr.as_mut()
+                && ch.send_packet(&mut self.smem, &pkt)
+            {
+                self.spk_in_flight = self.spk_in_flight.saturating_add(1);
+            } else {
+                self.spk_queue.push_front(chunk);
+                break;
+            }
+        }
+    }
+
+    fn enqueue_bt_pcm_16k(&mut self, pcm_bytes: &[u8]) {
+        if !self.bt_asm_rx_open || self.bt_adm_rx_copp_id == 0 || pcm_bytes.is_empty() {
+            return;
+        }
+        let mut down_bytes = Vec::new();
+        let out_bytes: &[u8] = if self.bt_sco_rate == 8_000 {
+            let mut in_16k = Vec::with_capacity(pcm_bytes.len() / 2);
+            for pair in pcm_bytes.chunks_exact(2) {
+                in_16k.push(i16::from_le_bytes([pair[0], pair[1]]));
+            }
+            let mut out_8k = Vec::with_capacity(in_16k.len() / 2);
+            hoki_hw::bt_watch::downsample_16k_to_8k(&in_16k, &mut out_8k);
+            down_bytes.reserve(out_8k.len() * 2);
+            for s in out_8k {
+                down_bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            &down_bytes
+        } else {
+            pcm_bytes
+        };
+        for chunk in out_bytes.chunks(SPK_SLOT_BYTES) {
+            if self.bt_spk_queue.len() >= SPK_QUEUE_MAX {
+                self.bt_spk_queue.pop_front();
+            }
+            self.bt_spk_queue.push_back(chunk.to_vec());
+        }
+        self.pump_bt_spk_tx();
+    }
+
+    fn pump_bt_spk_tx(&mut self) {
+        if !self.bt_asm_rx_open || self.bt_adm_rx_copp_id == 0 {
+            self.bt_spk_queue.clear();
+            return;
+        }
+        while self.bt_spk_in_flight < SPK_MAX_IN_FLIGHT {
+            let Some(chunk) = self.bt_spk_queue.pop_front() else {
+                break;
+            };
+            let slot = self.bt_spk_slot % SPK_SLOTS;
+            self.bt_spk_slot = self.bt_spk_slot.wrapping_add(1);
+            let off = DMA_BT_RX_OFF + slot * SPK_SLOT_BYTES;
+            nc_write_bytes(self.dma_va, off, &chunk);
+            self.bt_write_seq = self.bt_write_seq.wrapping_add(1).max(1);
+            let t = self.next_token();
+            let phys = self.dma_phys.wrapping_add(off as u32);
+            let pkt = adsp_audio::cmd_asm_write_port_stream(
+                ASM_BT_RX_PORT,
+                t,
+                phys,
+                self.asm_map_handle,
+                chunk.len() as u32,
+                self.bt_write_seq,
+            );
+            if let Some(ch) = self.smd_apr.as_mut()
+                && ch.send_packet(&mut self.smem, &pkt)
+            {
+                self.bt_spk_in_flight = self.bt_spk_in_flight.saturating_add(1);
+                if self.bt_write_seq == 2 || self.bt_write_seq % 40 == 0 {
+                    println!(
+                        "hoki-slim: BT SPK queued #{} ({}B @ {}Hz, inflight={})",
+                        self.bt_write_seq,
+                        chunk.len(),
+                        self.bt_sco_rate,
+                        self.bt_spk_in_flight
+                    );
+                }
+            } else {
+                self.bt_spk_queue.push_front(chunk);
+                break;
+            }
+        }
+    }
+
+    fn enqueue_bt_ready_chirp(&mut self) {
+        // Gentle 180 ms 2-note ready chirp (660 Hz -> 880 Hz) sent ONLY to BT earbuds when eSCO comes up.
+        let mut chirp = alloc::vec![0u8; 5_760]; // 180 ms @ 16 kHz mono s16le
+        let total = chirp.len() / 2;
+        let half_len = total / 2;
+        for i in 0..total {
+            let freq: u32 = if i < half_len { 660 } else { 880 };
+            let local = if i < half_len { i } else { i - half_len };
+            let period = (SAMPLE_RATE / freq).max(4) as usize;
+            let ph = local % period;
+            let p2 = period / 2;
+            let tri: i32 = if ph < p2 {
+                -1000 + (2000 * ph as i32) / (p2 as i32)
+            } else {
+                1000 - (2000 * (ph - p2) as i32) / (p2 as i32)
+            };
+            let env: i32 = if local < 160 {
+                (local as i32 * 600) / 160
+            } else {
+                ((half_len.saturating_sub(local) as i32) * 600) / (half_len as i32)
+            };
+            let s = ((tri * env) / 100).clamp(-6_000, 6_000) as i16;
+            chirp[i * 2..i * 2 + 2].copy_from_slice(&s.to_le_bytes());
+        }
+        self.enqueue_bt_pcm_16k(&chirp);
+    }
+
+    fn clear_playback_queues(&mut self) {
+        self.spk_queue.clear();
+        self.bt_spk_queue.clear();
     }
 
     /// Power up ADSP's SLIMbus controller via QMI `0x0301` over ADSP SMD `IPCRTR`,
@@ -1169,6 +1330,8 @@ impl AudioHw {
             self.bt_afe_tx_started = false;
         }
         self.bt_read_in_flight = false;
+        self.bt_spk_in_flight = 0;
+        self.bt_spk_queue.clear();
         if let (Some(ngd), Some(wcn)) = (self.slim_ngd.as_mut(), self.wcn_slim) {
             if self.bt_sco_rx_open {
                 ngd.disconnect_sco_rx_port(wcn);
@@ -1290,6 +1453,17 @@ impl AudioHw {
         let mut watch_slot = watch_pcm_out;
         let mut bt_slot = bt_pcm_out;
         while let Some(rx) = ch.recv_packet(&mut self.smem) {
+            if let Some(h) = AprHeader::parse(&rx)
+                && h.opcode == ASM_DATA_EVENT_WRITE_DONE_V2
+            {
+                if h.src_port == ASM_RX_PORT || h.dst_port == ASM_RX_PORT {
+                    self.spk_in_flight = self.spk_in_flight.saturating_sub(1);
+                    self.spk_last_done_ms = sys::clock() / 1_000_000;
+                } else if h.src_port == ASM_BT_RX_PORT || h.dst_port == ASM_BT_RX_PORT {
+                    self.bt_spk_in_flight = self.bt_spk_in_flight.saturating_sub(1);
+                }
+                continue;
+            }
             if let Some(h) = AprHeader::parse(&rx)
                 && h.opcode == ASM_DATA_EVENT_READ_DONE_V2
             {
@@ -2738,8 +2912,15 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
         bt_write_seq: 0,
         bt_read_in_flight: false,
         bt_sco_rate: 8_000,
+        bt_spk_queue: VecDeque::new(),
+        bt_spk_in_flight: 0,
+        bt_spk_slot: 0,
         tfa_present,
         tfa_spk_active: false,
+        spk_queue: VecDeque::new(),
+        spk_in_flight: 0,
+        spk_slot: 0,
+        spk_last_done_ms: 0,
         wcnss_booted: false,
         read_seq: 0,
         write_seq: 0,
@@ -3334,8 +3515,8 @@ fn spawn_bt_worker<R: SdhciRegs>(
                             } else {
                                 match auto_retry_count {
                                     1 => 5_000,
-                                    2 => 15_000,
-                                    _ => 120_000,
+                                    2 => 10_000,
+                                    _ => 20_000,
                                 }
                             };
                             next_auto_retry_ms = now_ms.saturating_add(delay);
@@ -4135,6 +4316,12 @@ fn main(handle: Handle) -> i32 {
     if let Some(ch) = client {
         let _ = sys::channel_bind(ch, wake, CLIENT_BIT);
     }
+    if let Some(pch) = pcm_client {
+        let _ = sys::channel_bind(pch, wake, PCM_BIT);
+    }
+    if let Some(bch) = bt_sco_local {
+        let _ = sys::channel_bind(bch, wake, BT_SCO_BIT);
+    }
 
     let mut prev_voice = false;
     let mut tick: u32 = 0;
@@ -4197,6 +4384,7 @@ fn main(handle: Handle) -> i32 {
                             if !pcm_streaming
                                 && let Some(h) = hw.as_mut()
                             {
+                                h.clear_playback_queues();
                                 h.set_tfa_spk_power(false);
                             }
                             let want_bt_stream = pcm_streaming && audio_route == 1;
@@ -4214,10 +4402,11 @@ fn main(handle: Handle) -> i32 {
                         PCM_OP_SET_ROUTE => {
                             audio_route = pbuf[5];
                             println!("hoki-audiod: audio_route={audio_route} streaming={pcm_streaming}");
-                            if audio_route != 0
-                                && let Some(h) = hw.as_mut()
-                            {
-                                h.set_tfa_spk_power(false);
+                            if let Some(h) = hw.as_mut() {
+                                h.clear_playback_queues();
+                                if audio_route != 0 {
+                                    h.set_tfa_spk_power(false);
+                                }
                             }
                             if let Some(bch) = bt_sco_local {
                                 if audio_route == 1 {
@@ -4243,10 +4432,10 @@ fn main(handle: Handle) -> i32 {
                                 if let Some(h) = hw.as_mut()
                                     && bt_audio_live
                                 {
-                                    let _ = h.play_bt_pcm_16k(&pbuf[PCM_HEADER_BYTES..n]);
+                                    h.enqueue_bt_pcm_16k(&pbuf[PCM_HEADER_BYTES..n]);
                                 }
                             } else if let Some(h) = hw.as_mut() {
-                                h.play_pcm_16k(&pbuf[PCM_HEADER_BYTES..n]);
+                                h.enqueue_spk_pcm_16k(&pbuf[PCM_HEADER_BYTES..n]);
                             }
                         }
                         PCM_OP_CFG_LOAD => {
@@ -4296,6 +4485,9 @@ fn main(handle: Handle) -> i32 {
                                 if up {
                                     bt_audio_live = h.start_bt_audio_pipeline(rate);
                                     println!("hoki-slim: BT headset audio pipeline live={bt_audio_live} (@ {rate} Hz)");
+                                    if bt_audio_live && pcm_streaming && audio_route == 1 {
+                                        h.enqueue_bt_ready_chirp();
+                                    }
                                 } else {
                                     h.stop_bt_audio_pipeline();
                                     bt_audio_live = false;
@@ -4314,15 +4506,27 @@ fn main(handle: Handle) -> i32 {
             }
         }
 
-        // Poll real PCM frames from ADSP Q6ASM (watch DMIC0 + BT headset SLIMBUS_7_TX).
+        // Poll real PCM frames + WRITE_DONE_V2 completions from ADSP Q6ASM, and keep playback rings full.
+        let mut fast_poll = false;
         if let Some(h) = hw.as_mut() {
             let want_watch = tel.mic_live && (tel.capture_on || tel.listen_armed || pcm_streaming);
             let want_bt = bt_audio_live;
-            if want_watch || want_bt {
+            let playing = h.spk_in_flight > 0 || !h.spk_queue.is_empty() || h.bt_spk_in_flight > 0 || !h.bt_spk_queue.is_empty();
+            if want_watch || want_bt || playing {
                 let (watch_m, bt_m) = h.poll_pcm(
                     if pcm_streaming && audio_route == 0 { Some(&mut pcm_buf) } else { None },
                     if want_bt { Some(&mut bt_pcm_buf) } else { None },
                 );
+                h.pump_spk_tx();
+                h.pump_bt_spk_tx();
+                if h.spk_in_flight == 0
+                    && h.spk_queue.is_empty()
+                    && h.tfa_spk_active
+                    && (sys::clock() / 1_000_000).saturating_sub(h.spk_last_done_ms) >= 250
+                {
+                    h.set_tfa_spk_power(false);
+                }
+                fast_poll = h.spk_in_flight > 0 || !h.spk_queue.is_empty() || h.bt_spk_in_flight > 0 || !h.bt_spk_queue.is_empty() || pcm_streaming;
                 if let Some(m) = watch_m {
                     if pcm_streaming && audio_route == 0
                         && let Some(pch) = pcm_client
@@ -4389,7 +4593,8 @@ fn main(handle: Handle) -> i32 {
         }
 
         tick = tick.wrapping_add(1);
-        match sys::notify_wait(wake, sys::clock().saturating_add(20_000_000)) {
+        let wait_ns = if fast_poll { 5_000_000 } else { 20_000_000 };
+        match sys::notify_wait(wake, sys::clock().saturating_add(wait_ns)) {
             Ok(_) | Err(Error::TimedOut) => {}
             Err(_) => {
                 if let Some(h) = hw.as_mut() {

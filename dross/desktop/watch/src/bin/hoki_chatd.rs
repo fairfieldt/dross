@@ -14,11 +14,11 @@
 
 extern crate alloc;
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration as CoreDuration;
 use dross_rt::{
-    Handle,
+    Error, Handle,
     bootstrap::Bootstrap,
     deadline::Duration,
     println,
@@ -219,19 +219,58 @@ fn send_pcm_cfg_save(ch: Option<Handle>, cfg: &ChatPersistedConfig) {
     let _ = sys::channel_write(h, &pkt, &[]);
 }
 
-fn send_pcm_spk(ch: Option<Handle>, samples_16k: &[i16]) {
-    let Some(h) = ch else { return };
-    // Send 100 ms chunks (1600 samples = 3200 bytes) for smooth click-free DMA playback.
-    for chunk in samples_16k.chunks(1600) {
-        let mut pkt = Vec::with_capacity(PCM_HEADER_BYTES + chunk.len() * 2);
-        pkt.extend_from_slice(&PCM_MAGIC.to_le_bytes());
-        pkt.push(PCM_OP_SPK_FRAME);
-        pkt.push(0);
-        pkt.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
-        for &s in chunk {
-            pkt.extend_from_slice(&s.to_le_bytes());
+const SPK_OUT_Q_MAX: usize = 240;
+
+fn push_spk_chunk(q: &mut VecDeque<Vec<u8>>, chunk: &[i16]) {
+    if chunk.is_empty() {
+        return;
+    }
+    if q.len() >= SPK_OUT_Q_MAX {
+        q.pop_front();
+    }
+    let mut pkt = Vec::with_capacity(PCM_HEADER_BYTES + chunk.len() * 2);
+    pkt.extend_from_slice(&PCM_MAGIC.to_le_bytes());
+    pkt.push(PCM_OP_SPK_FRAME);
+    pkt.push(0);
+    pkt.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+    for &s in chunk {
+        pkt.extend_from_slice(&s.to_le_bytes());
+    }
+    q.push_back(pkt);
+}
+
+fn enqueue_pcm_spk(acc: &mut Vec<i16>, q: &mut VecDeque<Vec<u8>>, samples_16k: &[i16]) {
+    acc.extend_from_slice(samples_16k);
+    // Batch exact 100 ms (1600-sample / 3200-byte) frames for gap-free DMA playback.
+    while acc.len() >= 1600 {
+        push_spk_chunk(q, &acc[..1600]);
+        acc.drain(..1600);
+    }
+}
+
+fn flush_pcm_spk(acc: &mut Vec<i16>, q: &mut VecDeque<Vec<u8>>) {
+    if !acc.is_empty() {
+        push_spk_chunk(q, acc);
+        acc.clear();
+    }
+}
+
+fn drain_pcm_spk(ch: Option<Handle>, q: &mut VecDeque<Vec<u8>>) {
+    let Some(h) = ch else {
+        q.clear();
+        return;
+    };
+    while let Some(pkt) = q.front() {
+        match sys::channel_write(h, pkt, &[]) {
+            Ok(()) => {
+                q.pop_front();
+            }
+            Err(Error::ShouldWait) => break,
+            Err(_) => {
+                q.clear();
+                break;
+            }
         }
-        let _ = sys::channel_write(h, &pkt, &[]);
     }
 }
 
@@ -330,11 +369,15 @@ fn main(handle: Handle) -> i32 {
     let mut ws: Option<WsClient<TlsWsStream>> = None;
     let mut session_update_sent = false;
     let mut session_updated = false;
+    let mut pcm_stream_started = false;
     let mut session_created_ms: u64 = 0;
+    let mut watch_spk_end_ms: u64 = 0;
     let mut transcript_buf = String::new();
     let mut mic_16k_batch: Vec<i16> = Vec::with_capacity(2048);
     let mut mic_24k: Vec<i16> = Vec::with_capacity(3072);
     let mut spk_16k: Vec<i16> = Vec::with_capacity(4096);
+    let mut spk_16k_acc: Vec<i16> = Vec::with_capacity(4096);
+    let mut spk_out_q: VecDeque<Vec<u8>> = VecDeque::with_capacity(32);
     let mut tx_mic_chunks: u32 = 0;
     let mut window_max_peak: u16 = 0;
     let mut ws_rx_frames: u32 = 0;
@@ -530,17 +573,24 @@ fn main(handle: Handle) -> i32 {
                                                 ws = Some(client);
                                                 session_update_sent = false;
                                                 session_updated = false;
+                                                pcm_stream_started = false;
                                                 session_created_ms = now_ms();
+                                                watch_spk_end_ms = 0;
                                                 transcript_buf.clear();
                                                 mic_16k_batch.clear();
+                                                spk_16k_acc.clear();
+                                                spk_out_q.clear();
                                                 tx_mic_chunks = 0;
                                                 window_max_peak = 0;
                                                 ws_rx_frames = 0;
                                                 rx_spk_deltas = 0;
-                                                send_pcm_ctrl(pcm_ch, PCM_OP_SET_ROUTE, status.audio_route as u8);
-                                                send_pcm_ctrl(pcm_ch, PCM_OP_SET_STREAMING, 1);
+                                                // Defer starting BT paging until `session.updated` completes (~300 ms)
+                                                // so 2.4 GHz BT ACL/eSCO paging never collides with OpenAI session setup.
+                                                if status.audio_route == AudioRoute::Watch {
+                                                    send_pcm_ctrl(pcm_ch, PCM_OP_SET_ROUTE, status.audio_route as u8);
+                                                }
                                                 status.state = ChatState::Listening;
-                                                status.set_preview("Listening...");
+                                                status.set_preview("Configuring session...");
                                                 println!(
                                                     "hoki-chatd: OpenAI Realtime Voice LIVE! model={REALTIME_MODEL_DEFAULT} route={:?}",
                                                     status.audio_route
@@ -569,13 +619,24 @@ fn main(handle: Handle) -> i32 {
                             if let Some(mut c) = ws.take() {
                                 let _ = c.send_close();
                             }
+                            pcm_stream_started = false;
+                            watch_spk_end_ms = 0;
+                            mic_16k_batch.clear();
+                            spk_16k_acc.clear();
+                            spk_out_q.clear();
                             status.state = ChatState::Idle;
                             status.set_preview("Voice chat ended");
                         }
                         ChatRequest::SetAudioRoute(route) => {
                             status.audio_route = route;
+                            watch_spk_end_ms = 0;
                             mic_16k_batch.clear();
+                            spk_16k_acc.clear();
+                            spk_out_q.clear();
                             send_pcm_ctrl(pcm_ch, PCM_OP_SET_ROUTE, route as u8);
+                            if ws.is_some() && pcm_stream_started {
+                                send_pcm_ctrl(pcm_ch, PCM_OP_SET_STREAMING, 1);
+                            }
                             if cfg_loaded {
                                 send_pcm_cfg_save(
                                     pcm_ch,
@@ -592,6 +653,11 @@ fn main(handle: Handle) -> i32 {
                             if let Some(mut c) = ws.take() {
                                 let _ = c.send_close();
                             }
+                            pcm_stream_started = false;
+                            watch_spk_end_ms = 0;
+                            mic_16k_batch.clear();
+                            spk_16k_acc.clear();
+                            spk_out_q.clear();
                             pending_device = None;
                             api_key = None;
                             refresh_token = None;
@@ -701,8 +767,16 @@ fn main(handle: Handle) -> i32 {
         }
 
         // 4. Pump active Realtime Voice WebSocket <-> 16 kHz PCM stream.
+        drain_pcm_spk(pcm_ch, &mut spk_out_q);
         if let Some(client) = ws.as_mut() {
             let mut drop_ws = false;
+
+            if !pcm_stream_started && now.saturating_sub(session_created_ms) >= 2_500 {
+                pcm_stream_started = true;
+                send_pcm_ctrl(pcm_ch, PCM_OP_SET_ROUTE, status.audio_route as u8);
+                send_pcm_ctrl(pcm_ch, PCM_OP_SET_STREAMING, 1);
+                println!("hoki-chatd: PCM streaming fallback start (route={:?})", status.audio_route);
+            }
 
             // 4a. Drain mic PCM frames from `hoki-audiod` -> batch 100ms (1600 samples @ 16k) ->
             //     resample 16k->24k -> WS `input_audio_buffer.append`.
@@ -721,6 +795,13 @@ fn main(handle: Handle) -> i32 {
                         let ready_for_audio = session_updated
                             || (session_update_sent && now_ms().saturating_sub(session_created_ms) >= 3_000);
                         if !ready_for_audio {
+                            continue;
+                        }
+                        // Half-duplex acoustic echo suppression on Watch route: the TFA9897 speaker is 2 cm
+                        // from DMIC0 with no hardware AEC, so mute watch mic while speaker playback + 650 ms tail
+                        // is active to prevent OpenAI server_vad from self-interrupting its own reply.
+                        if is_watch_dmic && now_ms() < watch_spk_end_ms.saturating_add(650) {
+                            mic_16k_batch.clear();
                             continue;
                         }
                         let raw = &pbuf[PCM_HEADER_BYTES..n];
@@ -748,12 +829,16 @@ fn main(handle: Handle) -> i32 {
                             match client.send_text(&msg) {
                                 Ok(()) => {
                                     tx_mic_chunks = tx_mic_chunks.saturating_add(1);
+                                    if tx_mic_chunks == 1 && !is_watch_dmic && status.state == ChatState::Listening {
+                                        status.set_preview("AirPods live - speak now");
+                                    }
                                     if tx_mic_chunks == 1 || tx_mic_chunks % 30 == 0 {
                                         println!(
-                                            "hoki-chatd: TX mic chunk #{tx_mic_chunks} (src={} peak={peak} max={window_max_peak} rxF={ws_rx_frames} rxB={} rxBuf={})",
+                                            "hoki-chatd: TX mic chunk #{tx_mic_chunks} (src={} peak={peak} max={window_max_peak} rxF={ws_rx_frames} rxB={} rxBuf={} spkQ={})",
                                             if is_watch_dmic { "watch" } else { "bt" },
                                             client.stream().rx_bytes,
-                                            client.rx_buffered()
+                                            client.rx_buffered(),
+                                            spk_out_q.len()
                                         );
                                         window_max_peak = 0;
                                     }
@@ -793,16 +878,30 @@ fn main(handle: Handle) -> i32 {
                                         }
                                     }
                                     status.state = ChatState::Listening;
-                                    status.set_preview("Ready - speak now");
+                                    status.set_preview("Configuring voice...");
                                 }
                                 RealtimeEvent::SessionUpdated => {
                                     session_updated = true;
                                     println!("hoki-chatd: WS session.updated");
+                                    if !pcm_stream_started {
+                                        pcm_stream_started = true;
+                                        send_pcm_ctrl(pcm_ch, PCM_OP_SET_ROUTE, status.audio_route as u8);
+                                        send_pcm_ctrl(pcm_ch, PCM_OP_SET_STREAMING, 1);
+                                    }
+                                    status.state = ChatState::Listening;
+                                    status.set_preview(if status.audio_route == AudioRoute::BtHeadset {
+                                        "Connecting AirPods..."
+                                    } else {
+                                        "Ready - speak now"
+                                    });
                                 }
                                 RealtimeEvent::SpeechStarted => {
                                     println!("hoki-chatd: WS speech_started");
                                     status.state = ChatState::Listening;
                                     transcript_buf.clear();
+                                    spk_16k_acc.clear();
+                                    spk_out_q.clear();
+                                    watch_spk_end_ms = 0;
                                 }
                                 RealtimeEvent::SpeechStopped => {
                                     println!("hoki-chatd: WS speech_stopped");
@@ -811,16 +910,23 @@ fn main(handle: Handle) -> i32 {
                                 }
                                 RealtimeEvent::AudioDelta(pcm24) => {
                                     rx_spk_deltas = rx_spk_deltas.saturating_add(1);
+                                    if status.audio_route == AudioRoute::Watch {
+                                        let dur_ms = (pcm24.len() as u64).saturating_add(23) / 24;
+                                        let cur = now_ms();
+                                        watch_spk_end_ms = watch_spk_end_ms.max(cur).saturating_add(dur_ms);
+                                    }
                                     if rx_spk_deltas == 1 || rx_spk_deltas % 25 == 0 {
                                         println!(
-                                            "hoki-chatd: RX spk audio delta #{rx_spk_deltas} (samples24k={})",
-                                            pcm24.len()
+                                            "hoki-chatd: RX spk audio delta #{rx_spk_deltas} (samples24k={} spkQ={})",
+                                            pcm24.len(),
+                                            spk_out_q.len()
                                         );
                                     }
                                     status.state = ChatState::Speaking;
                                     spk_16k.clear();
                                     chatgpt_voice::resample_24k_to_16k(&pcm24, &mut spk_16k);
-                                    send_pcm_spk(pcm_ch, &spk_16k);
+                                    enqueue_pcm_spk(&mut spk_16k_acc, &mut spk_out_q, &spk_16k);
+                                    drain_pcm_spk(pcm_ch, &mut spk_out_q);
                                 }
                                 RealtimeEvent::TranscriptDelta(delta) => {
                                     transcript_buf.push_str(&delta);
@@ -835,7 +941,9 @@ fn main(handle: Handle) -> i32 {
                                     println!("hoki-chatd: user said: {u:?}");
                                 }
                                 RealtimeEvent::ResponseDone => {
-                                    println!("hoki-chatd: WS response.done (rx_spk_deltas={rx_spk_deltas})");
+                                    flush_pcm_spk(&mut spk_16k_acc, &mut spk_out_q);
+                                    drain_pcm_spk(pcm_ch, &mut spk_out_q);
+                                    println!("hoki-chatd: WS response.done (rx_spk_deltas={rx_spk_deltas} spkQ={})", spk_out_q.len());
                                     status.state = ChatState::Listening;
                                 }
                                 RealtimeEvent::Error(e) => {
@@ -887,10 +995,16 @@ fn main(handle: Handle) -> i32 {
             }
             if drop_ws {
                 send_pcm_ctrl(pcm_ch, PCM_OP_SET_STREAMING, 0);
+                pcm_stream_started = false;
+                watch_spk_end_ms = 0;
+                mic_16k_batch.clear();
+                spk_16k_acc.clear();
+                spk_out_q.clear();
                 ws = None;
             }
         }
 
-        thread::sleep(Duration::from_millis(10));
+        let sleep_ms = if ws.is_some() || !spk_out_q.is_empty() { 4 } else { 10 };
+        thread::sleep(Duration::from_millis(sleep_ms));
     }
 }

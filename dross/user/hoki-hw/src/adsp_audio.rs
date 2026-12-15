@@ -391,13 +391,37 @@ pub fn cmd_asm_write_port(
     len: u32,
     seq: u32,
 ) -> Vec<u8> {
+    cmd_asm_write_port_flags(asm_port, token, phys_addr, map_handle, len, seq, 0x0000_0010)
+}
+
+/// Streaming `ASM_DATA_CMD_WRITE_V2` with `flags = 0` (no `EOF_FLAG`) for continuous gap-free playback.
+pub fn cmd_asm_write_port_stream(
+    asm_port: u16,
+    token: u32,
+    phys_addr: u32,
+    map_handle: u32,
+    len: u32,
+    seq: u32,
+) -> Vec<u8> {
+    cmd_asm_write_port_flags(asm_port, token, phys_addr, map_handle, len, seq, 0)
+}
+
+pub fn cmd_asm_write_port_flags(
+    asm_port: u16,
+    token: u32,
+    phys_addr: u32,
+    map_handle: u32,
+    len: u32,
+    seq: u32,
+    flags: u32,
+) -> Vec<u8> {
     // struct asm_data_cmd_write_v2 (32 bytes): addr_lsw, addr_msw, map_h, len, seq, ts_lsw, ts_msw, flags
     let mut b = [0u8; 32];
     b[0..4].copy_from_slice(&phys_addr.to_le_bytes());
     b[8..12].copy_from_slice(&map_handle.to_le_bytes());
     b[12..16].copy_from_slice(&len.to_le_bytes());
     b[16..20].copy_from_slice(&seq.to_le_bytes());
-    b[28..32].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // EOF_FLAG
+    b[28..32].copy_from_slice(&flags.to_le_bytes());
     build_apr_cmd(APR_SVC_ASM, asm_port, asm_port, token, ASM_DATA_CMD_WRITE_V2, &b)
 }
 
@@ -652,5 +676,21 @@ mod tests {
         assert_eq!(tm.rms_level, 4000);
         assert!(tm.dbfs_neg <= 24);
         assert!(tm.voice_active);
+    }
+
+    #[test]
+    fn asm_write_stream_clears_eof_flag() {
+        let oneshot = cmd_asm_write_port(ASM_RX_PORT, 3, 0xbff5_8000, 1, 3200, 7);
+        let oh = AprHeader::parse(&oneshot).unwrap();
+        let op = oh.payload(&oneshot);
+        assert_eq!(op.len(), 32);
+        assert_eq!(u32::from_le_bytes(op[28..32].try_into().unwrap()), 0x0000_0010);
+
+        let stream = cmd_asm_write_port_stream(ASM_BT_RX_PORT, 4, 0xbff5_c000, 1, 3200, 8);
+        let sh = AprHeader::parse(&stream).unwrap();
+        assert_eq!(sh.dst_port, ASM_BT_RX_PORT);
+        let sp = sh.payload(&stream);
+        assert_eq!(sp.len(), 32);
+        assert_eq!(u32::from_le_bytes(sp[28..32].try_into().unwrap()), 0);
     }
 }
