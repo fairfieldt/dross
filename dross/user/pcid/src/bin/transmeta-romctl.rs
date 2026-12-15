@@ -99,6 +99,12 @@ const EXPECTED_CANDIDATE_SHA256: &str =
     "f1af4663df84cb1a746b6d7df0946dddad3c6571e79a59d726e05632eb2c7d8d";
 const EXPECTED_CANDIDATE_VERSION: &[u8] = b"20020207 23:55 dross trial 4.3.0#7";
 #[cfg(feature = "vaio-cms-flash-write")]
+const EXPECTED_STOCK_SECTOR_SHA256: &str =
+    "a7a207d648747199ee19ab5af8ece88f49f37e0e2642e96ded42ec34a144286e";
+#[cfg(feature = "vaio-cms-flash-write")]
+const EXPECTED_CANDIDATE_SECTOR_SHA256: &str =
+    "f47e009b606251ea3a61b5f4570b0307afcdee2827bab6803252d3d1bacc1270";
+#[cfg(feature = "vaio-cms-flash-write")]
 const EXPECTED_CANDIDATE_BANK1_SHA256: &str =
     "aa415eab12f51dc86a8fc6fdfe33a1cb53fdf8be1b5e7bfcbbfd55fbbd06f2f4";
 #[cfg(feature = "vaio-cms-flash-rollback")]
@@ -468,48 +474,6 @@ fn stop_guardian_watchdog(config: &mut Config, report: &mut String) -> bool {
     exact
 }
 
-struct ModuleView {
-    mapped: u64,
-    mapped_bytes: u64,
-    logical_bytes: usize,
-}
-
-impl ModuleView {
-    fn map(boot: &Bootstrap, handle_name: &str, bytes_value: &str) -> Result<Self, String> {
-        let handle = boot
-            .handle(handle_name)
-            .ok_or_else(|| format!("no `{handle_name}` module"))?;
-        let logical_bytes = usize::try_from(
-            boot.value_u64(bytes_value)
-                .ok_or_else(|| format!("no `{bytes_value}` value"))?,
-        )
-        .map_err(|_| format!("`{bytes_value}` does not fit in memory"))?;
-        let mapped_bytes = sys::mem_size(handle)
-            .map_err(|error| format!("sizing `{handle_name}` module: {error:?}"))?;
-        if logical_bytes == 0 || logical_bytes as u64 > mapped_bytes {
-            return Err(format!("`{handle_name}` logical size is out of bounds"));
-        }
-        let mapped = sys::vm_map(handle, 0, mapped_bytes, 0, vm::READ)
-            .map_err(|error| format!("mapping `{handle_name}` read-only: {error:?}"))?;
-        Ok(Self {
-            mapped,
-            mapped_bytes,
-            logical_bytes,
-        })
-    }
-
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: the module mapping remains read-only and live through `self`.
-        unsafe { core::slice::from_raw_parts(self.mapped as *const u8, self.logical_bytes) }
-    }
-}
-
-impl Drop for ModuleView {
-    fn drop(&mut self) {
-        let _ = sys::vm_unmap(self.mapped, self.mapped_bytes);
-    }
-}
-
 fn hex_line(out: &mut String, name: &str, bytes: &[u8]) {
     let _ = write!(out, "{name}=");
     for byte in bytes {
@@ -761,42 +725,66 @@ fn dump(config: &mut Config, rom: &Rom, baseline: &[u8], report: &mut String) ->
     }
 }
 
-fn preflight_candidate(boot: &Bootstrap, report: &mut String) -> Option<Vec<u8>> {
-    let view = match ModuleView::map(boot, "normal-cms", "candidate-bytes") {
-        Ok(view) => view,
-        Err(error) => {
-            let _ = writeln!(report, "candidate_module_error={error}");
-            return None;
-        }
-    };
-    let candidate = view.bytes();
-    let configured_hash = boot.value("candidate-sha256");
-    let candidate_hash = sha256_hex(candidate);
+/// Construct the one admitted candidate from independently recovered stock
+/// bytes. There is no candidate module or other mutable build input: both the
+/// complete image and its first sector must match the pinned hashes after the
+/// fixed 24-byte banner substitution.
+fn derive_candidate(stock: &[u8], report: &mut String) -> Option<Vec<u8>> {
+    if stock.len() != NORMAL_CONTAINER_BYTES || sha256_hex(stock) != EXPECTED_NORMAL_SHA256 {
+        let _ = writeln!(report, "candidate_stock_exact=0");
+        return None;
+    }
+    let stock_version_end = stock
+        .get(0x30..ENVELOPE_HEADER_BYTES)
+        .and_then(|field| field.iter().position(|byte| *byte == 0))
+        .map(|length| 0x30 + length);
+    let stock_exact = stock.len() >= ENVELOPE_HEADER_BYTES
+        && le32(stock, 0) == ENVELOPE_MAGIC
+        && le32(stock, 0x08) as usize == ENVELOPE_HEADER_BYTES
+        && le32(stock, 0x0c) as usize == stock.len()
+        && le32(stock, 0x28) == NORMAL_PAYLOAD_BYTES
+        && stock_version_end.is_some_and(|end| {
+            stock.get(0x30..end) == Some(b"20020207 23:55 official release 4.3.0#7")
+                && stock[end..ENVELOPE_HEADER_BYTES]
+                    .iter()
+                    .all(|byte| *byte == 0)
+        });
+    let _ = writeln!(report, "candidate_stock_exact={}", u8::from(stock_exact));
+    if !stock_exact {
+        return None;
+    }
+
+    let mut candidate = stock.to_vec();
+    candidate[0x30..ENVELOPE_HEADER_BYTES].fill(0);
+    candidate[0x30..0x30 + EXPECTED_CANDIDATE_VERSION.len()]
+        .copy_from_slice(EXPECTED_CANDIDATE_VERSION);
+    let candidate_hash = sha256_hex(&candidate);
     let version_end = candidate
         .get(0x30..ENVELOPE_HEADER_BYTES)
         .and_then(|field| field.iter().position(|byte| *byte == 0))
         .map(|length| 0x30 + length);
     let structure_exact = candidate.len() == NORMAL_CONTAINER_BYTES
         && candidate.len() >= ENVELOPE_HEADER_BYTES
-        && le32(candidate, 0) == ENVELOPE_MAGIC
-        && le32(candidate, 0x08) as usize == ENVELOPE_HEADER_BYTES
-        && le32(candidate, 0x0c) as usize == candidate.len()
-        && le32(candidate, 0x28) == NORMAL_PAYLOAD_BYTES;
+        && le32(&candidate, 0) == ENVELOPE_MAGIC
+        && le32(&candidate, 0x08) as usize == ENVELOPE_HEADER_BYTES
+        && le32(&candidate, 0x0c) as usize == candidate.len()
+        && le32(&candidate, 0x28) == NORMAL_PAYLOAD_BYTES;
     let version_exact = version_end.is_some_and(|end| {
         candidate.get(0x30..end) == Some(EXPECTED_CANDIDATE_VERSION)
             && candidate[end..ENVELOPE_HEADER_BYTES]
                 .iter()
                 .all(|byte| *byte == 0)
     });
-    let hash_exact = configured_hash == Some(EXPECTED_CANDIDATE_SHA256)
-        && candidate_hash == EXPECTED_CANDIDATE_SHA256;
+    let changed_bytes = stock
+        .iter()
+        .zip(&candidate)
+        .filter(|(stock, candidate)| stock != candidate)
+        .count();
+    let hash_exact = candidate_hash == EXPECTED_CANDIDATE_SHA256;
     let _ = writeln!(report, "candidate_bytes={}", candidate.len());
     let _ = writeln!(report, "candidate_sha256={candidate_hash}");
-    let _ = writeln!(
-        report,
-        "candidate_configured_sha256_exact={}",
-        u8::from(configured_hash == Some(EXPECTED_CANDIDATE_SHA256))
-    );
+    let _ = writeln!(report, "candidate_derived_from_recovery=1");
+    let _ = writeln!(report, "candidate_derived_changed_bytes={changed_bytes}");
     let _ = writeln!(
         report,
         "candidate_structure_exact={}",
@@ -808,10 +796,36 @@ fn preflight_candidate(boot: &Bootstrap, report: &mut String) -> Option<Vec<u8>>
         u8::from(version_exact)
     );
     let _ = writeln!(report, "candidate_hash_exact={}", u8::from(hash_exact));
-    if !(structure_exact && version_exact && hash_exact) {
+    if !(structure_exact && version_exact && hash_exact && changed_bytes == 24) {
         return None;
     }
-    Some(candidate.to_vec())
+    Some(candidate)
+}
+
+#[cfg(feature = "vaio-cms-flash-write")]
+fn derive_candidate_sector(stock: &[u8], report: &mut String) -> Option<Vec<u8>> {
+    let stock_hash = sha256_hex(stock);
+    if stock.len() != FLASH_SECTOR_BYTES || stock_hash != EXPECTED_STOCK_SECTOR_SHA256 {
+        let _ = writeln!(report, "candidate_sector_stock_sha256={stock_hash}");
+        let _ = writeln!(report, "candidate_sector_stock_exact=0");
+        return None;
+    }
+    let mut candidate = stock.to_vec();
+    candidate[0x30..ENVELOPE_HEADER_BYTES].fill(0);
+    candidate[0x30..0x30 + EXPECTED_CANDIDATE_VERSION.len()]
+        .copy_from_slice(EXPECTED_CANDIDATE_VERSION);
+    let candidate_hash = sha256_hex(&candidate);
+    let changed = stock
+        .iter()
+        .zip(&candidate)
+        .filter(|(stock, candidate)| stock != candidate)
+        .count();
+    let exact = candidate_hash == EXPECTED_CANDIDATE_SECTOR_SHA256 && changed == 24;
+    let _ = writeln!(report, "candidate_sector_stock_sha256={stock_hash}");
+    let _ = writeln!(report, "candidate_sector_sha256={candidate_hash}");
+    let _ = writeln!(report, "candidate_sector_changed_bytes={changed}");
+    let _ = writeln!(report, "candidate_sector_exact={}", u8::from(exact));
+    exact.then_some(candidate)
 }
 
 fn preflight(
@@ -833,16 +847,13 @@ fn preflight(
     let bios_exact = bios_hash == EXPECTED_BIOS_SHA256;
     let _ = writeln!(report, "live_bios_sha256={bios_hash}");
     let _ = writeln!(report, "live_bios_exact={}", u8::from(bios_exact));
-    let candidate = match preflight_candidate(boot, report) {
-        Some(candidate) if bios_exact => candidate,
-        _ => {
-            let _ = writeln!(report, "preflight_refused_before_bank_select=1");
-            return Outcome::Safe {
-                confirmed: false,
-                captures: Vec::new(),
-            };
-        }
-    };
+    if !bios_exact {
+        let _ = writeln!(report, "preflight_refused_before_bank_select=1");
+        return Outcome::Safe {
+            confirmed: false,
+            captures: Vec::new(),
+        };
+    }
 
     let mut captures = Vec::with_capacity(6);
     for run in 1..=2 {
@@ -942,6 +953,16 @@ fn preflight(
     let normal_exact = normal_hash == EXPECTED_NORMAL_SHA256
         && recovery_hash == EXPECTED_NORMAL_SHA256
         && normal == recovery;
+    let candidate = match derive_candidate(&recovery, report) {
+        Some(candidate) if normal_exact => candidate,
+        _ => {
+            let _ = writeln!(report, "preflight_refused_candidate_derivation=1");
+            return Outcome::Safe {
+                confirmed: false,
+                captures: Vec::new(),
+            };
+        }
+    };
     let normal_in_bank2 = NORMAL_CONTAINER_BYTES - (SYSTEM_ROM_BYTES - NORMAL_BANK1_OFFSET);
     let normal_aligned = (normal_in_bank2 + 3) & !3;
     let slot_tail_exact = bank2[normal_in_bank2..normal_aligned]
@@ -1070,16 +1091,6 @@ fn first_write(
         }
     }
 
-    let candidate = match preflight_candidate(boot, report) {
-        Some(candidate) => candidate,
-        None => {
-            let _ = writeln!(report, "first_write_candidate_reread_exact=0");
-            return Outcome::Safe {
-                confirmed: false,
-                captures: Vec::new(),
-            };
-        }
-    };
     let stock_bank1 = match capture_bank(config, rom, baseline, 3, 1, report) {
         Ok(capture) => capture.bytes,
         Err(CaptureError::SafeRefusal) => {
@@ -1093,9 +1104,20 @@ fn first_write(
     };
     let stock_bank1_hash = sha256_hex(&stock_bank1);
     let stock_bank1_exact = stock_bank1_hash == EXPECTED_BANK_SHA256[1];
+    let stock_sector = &stock_bank1[NORMAL_BANK1_OFFSET..NORMAL_BANK1_OFFSET + FLASH_SECTOR_BYTES];
+    let candidate_sector = match derive_candidate_sector(stock_sector, report) {
+        Some(candidate) => candidate,
+        None => {
+            let _ = writeln!(report, "first_write_candidate_reread_exact=0");
+            return Outcome::Safe {
+                confirmed: false,
+                captures: Vec::new(),
+            };
+        }
+    };
     let mut expected_candidate_bank1 = stock_bank1.clone();
     expected_candidate_bank1[NORMAL_BANK1_OFFSET..NORMAL_BANK1_OFFSET + FLASH_SECTOR_BYTES]
-        .copy_from_slice(&candidate[..FLASH_SECTOR_BYTES]);
+        .copy_from_slice(&candidate_sector);
     let expected_candidate_bank1_hash = sha256_hex(&expected_candidate_bank1);
     let candidate_bank1_plan_exact =
         expected_candidate_bank1_hash == EXPECTED_CANDIDATE_BANK1_SHA256;
@@ -1179,10 +1201,8 @@ fn first_write(
             };
         }
     };
-    let stock_sector = &stock_bank1[NORMAL_BANK1_OFFSET..NORMAL_BANK1_OFFSET + FLASH_SECTOR_BYTES];
-    let candidate_sector = &candidate[..FLASH_SECTOR_BYTES];
     let transaction = FlashEngine::new(&mut flash, FLASH_POLL_READ_LIMIT)
-        .rewrite_normal_header_with_rescue(stock_sector, candidate_sector);
+        .rewrite_normal_header_with_rescue(stock_sector, &candidate_sector);
     let flash_command_writes = flash.command_writes;
     let _ = writeln!(
         report,
@@ -1445,7 +1465,7 @@ fn rollback_guard(
     recovery.extend_from_slice(&bank1[..RECOVERY_CONTINUATION_BYTES]);
     let recovery_hash = sha256_hex(&recovery);
     let recovery_exact = recovery_hash == EXPECTED_NORMAL_SHA256;
-    let candidate = match preflight_candidate(boot, report) {
+    let candidate = match derive_candidate(&recovery, report) {
         Some(candidate) => candidate,
         None => {
             return Outcome::Safe {
@@ -2089,11 +2109,8 @@ fn save_handoff(boot: &Bootstrap, bytes: &[u8]) -> Result<(), String> {
     }
 
     let mut files = Directory::from_bootstrap(boot, "files").ok_or("no `files` directory")?;
-    write_and_check(
-        &mut files,
-        report_name(operation).ok_or("no report name for ROMCTL evidence")?,
-        report,
-    )?;
+    let report_file_name = operation_report_name(boot, operation)?;
+    write_and_check(&mut files, &report_file_name, report)?;
     for (run, bank, capture) in captures {
         write_and_check(&mut files, &capture_name(operation, run, bank), capture)?;
     }
@@ -2150,7 +2167,13 @@ fn producer_handoff(boot: &Bootstrap) -> bool {
     if matches!(
         boot.value("operation"),
         Some(
-            "calibrate-handoff" | "probe" | "capture-c0" | "dump" | "protect-status" | "preflight"
+            "calibrate-handoff"
+                | "probe"
+                | "capture-c0"
+                | "dump"
+                | "protect-status"
+                | "preflight"
+                | "rollback-guard"
         )
     ) {
         return true;
