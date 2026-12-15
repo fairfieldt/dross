@@ -1,0 +1,14 @@
+{
+ "source": "voyage.tdf.sh:/storage/work/codex-vaio-cms-mode",
+ "retired": "2026-12-14T06:52:07Z",
+ "main": "4bde4440ccbfe06a613c39b5b8c2688eddce1177",
+ "referenced": null,
+ "kept_sha256": {
+  "transmeta-romctl-mode.serial.log": "ad1bba83eab76e48c3cb792b26b04f42dd6f7ba5bdac7091eb28aa56b8b48634"
+ },
+ "dropped_bytes": {
+  "run-qemu.sh": 1587,
+  "transmeta-romctl-mode.bundle": 1232896,
+  "transmeta-romctl-mode.kernel": 5100492
+ }
+}

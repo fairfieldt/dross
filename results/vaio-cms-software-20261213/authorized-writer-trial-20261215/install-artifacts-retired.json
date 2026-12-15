@@ -1,0 +1,15 @@
+{
+  "retired_utc": "2026-12-15T06:20:00Z",
+  "paths": [
+    "/Users/fairfieldt/.local/state/dross/platforms/vaio/installs/20261215T055353Z",
+    "/Users/fairfieldt/.local/state/dross/platforms/vaio/installs/20261215T055459Z"
+  ],
+  "reason": "reproducible one-use writer install copies; exact build, reports, logs, slot state, receipt, hashes, and boot-update result are retained",
+  "artifacts": {
+    "boot.bin": "917ccae4d09e270ea62c353725cf7d8c53806c0feaa8b7fb747c1661061e13ce",
+    "disk-programs.tar": "b9a7c7bbd610fd26fa82ec994ec74471fde1c500f568202bd7f04bc3c42e62b6",
+    "g2ldr": "5d9c85440590f46ac626e3d4b0d77217ca78573b97b265fc0a8c266c9c917183",
+    "g2ldr.mbr": "9fcd713cb09c34c27fbdce6c9bd17fc4b09ad14e99a40c45691c439f22d348d5",
+    "boot-update-result": "1d671bac4078fae4165cd991860444dfa13d816c07329076b1ec2995c52642df"
+  }
+}

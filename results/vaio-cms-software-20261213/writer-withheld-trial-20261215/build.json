@@ -1,0 +1,57 @@
+{
+  "target": "vaio-cms-writer-withheld",
+  "source": "f2c82c872c9618ced8ead9faeaf69cb2787163dc",
+  "directory": "voyage.tdf.sh:/storage/dross-build/builds/vaio-cms-writer-withheld/f2c82c872c96-20261215T044650Z",
+  "image": {
+    "artifacts": {
+      "boot.bin": {
+        "bytes": 36997120,
+        "sha256": "beb5d2f908df42b66813fe7215cbf02051d757eda818f5ac1c94934b8bde3643"
+      },
+      "data.img": {
+        "bytes": 268435456,
+        "sha256": "0323fe0a27caeddfbc10fe0671ec6553f948e2078fb57903d11e65c94fc4abd1"
+      },
+      "desktop.bundle": {
+        "bytes": 25710592,
+        "sha256": "210a208c1ce5701cc09e9e5be5f55077e2c2b2bf1dcdd73e85bcd9ae87f08b23"
+      },
+      "disk-programs.tar": {
+        "bytes": 19804160,
+        "sha256": "b9a7c7bbd610fd26fa82ec994ec74471fde1c500f568202bd7f04bc3c42e62b6"
+      },
+      "g2ldr": {
+        "bytes": 168836,
+        "sha256": "5d9c85440590f46ac626e3d4b0d77217ca78573b97b265fc0a8c266c9c917183"
+      },
+      "g2ldr.mbr": {
+        "bytes": 8192,
+        "sha256": "9fcd713cb09c34c27fbdce6c9bd17fc4b09ad14e99a40c45691c439f22d348d5"
+      },
+      "kernel": {
+        "bytes": 5106552,
+        "sha256": "3d8b896887b9316188d981ef36ea433003d1c5b2d193575a461d67569aacaa42"
+      }
+    },
+    "command": [
+      "image",
+      "vaio",
+      "--source",
+      "f2c82c872c9618ced8ead9faeaf69cb2787163dc",
+      "--out",
+      "/storage/dross-build/builds/vaio-cms-writer-withheld/f2c82c872c96-20261215T044650Z",
+      "--",
+      "--cms-first-write",
+      "withheld"
+    ],
+    "platform": "vaio",
+    "profile": "vaio",
+    "source": "f2c82c872c9618ced8ead9faeaf69cb2787163dc",
+    "steps": [
+      "DROSS_SOURCE_SHA=f2c82c872c9618ced8ead9faeaf69cb2787163dc  python3 i586/build-graph.py --platform vaio --out /storage/dross-build/builds/vaio-cms-writer-withheld/f2c82c872c96-20261215T044650Z/graph --source-sha f2c82c872c9618ced8ead9faeaf69cb2787163dc --cms-first-write withheld",
+      " python3 user/init/tools/init_conf_check.py /storage/dross-build/builds/vaio-cms-writer-withheld/f2c82c872c96-20261215T044650Z",
+      " python3 desktop/tools/app_catalog.py check vaio /storage/dross-build/builds/vaio-cms-writer-withheld/f2c82c872c96-20261215T044650Z"
+    ]
+  },
+  "built_utc": "20261215T044823Z"
+}

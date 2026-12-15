@@ -1,0 +1,52 @@
+792d359a7 Add a pinned QEMU TM5 system target and differential native bundle tests
+15a2047df Run an RV32I reference frontend and differential TM5 bundle backend offline
+78dd8f98d Execute the recovered TM5 integer and boot fragments in a bounded offline model
+e00398a95 Model guarded first CMS sector rewrite
+4a33389097fc6539d7089804a8bc9a041c7114e689567bd385559715f9a0689f  dross/vaio/tm5-qemu/0001-native-tm5.patch
+.......................
+----------------------------------------------------------------------
+Ran 23 tests in 0.059s
+
+OK
+................
+----------------------------------------------------------------------
+Ran 16 tests in 0.327s
+
+OK
+qemu-11.1.0.tar.xz: OK
+[1/6] Generating qemu-version.h with a custom command (wrapped by meson to capture output)
+first  1 bundles  boundary  pc=0x8
+parallel  1 bundles  boundary  pc=0x8
+wide  17 bundles  boundary  pc=0x88
+link-return  3 bundles  boundary  pc=0x18
+memory  2 bundles  boundary  pc=0x10
+unknown  0 bundles  unknown-alu  pc=0x0
+unknown-slot  0 bundles  unknown-alu  pc=0x0
+unaligned  0 bundles  alignment  pc=0x0
+overlap  0 bundles  destination  pc=0x0
+unseeded  0 bundles  uninitialized-register  pc=0x0
+unmapped  0 bundles  unmapped  pc=0x0
+unsupported-csr  0 bundles  unmodeled-csr  pc=0x0
+budget  5 bundles  budget  pc=0x0
+prior-flags  2 bundles  boundary  pc=0x18
+truncated  0 bundles  unmapped  pc=0x0
+rv32-01  2 bundles  boundary  pc=0x10
+rv32-02  1 bundles  boundary  pc=0x8
+rv32-03  2 bundles  boundary  pc=0x10
+rv32-04  2 bundles  boundary  pc=0x10
+rv32-05  1 bundles  boundary  pc=0x8
+rv32-06  2 bundles  boundary  pc=0x10
+rv32-07  2 bundles  boundary  pc=0x10
+rv32-08  1 bundles  boundary  pc=0x8
+rv32-09  2 bundles  boundary  pc=0x10
+rv32-10  2 bundles  boundary  pc=0x10
+rv32-11  2 bundles  boundary  pc=0x10
+rv32-12  1 bundles  boundary  pc=0x8
+rv32-13  1 bundles  boundary  pc=0x8
+rv32-14  1 bundles  boundary  pc=0x8
+sony-73a6c  1573 bundles  boundary  pc=0x506d8
+sony-73a6c-bad  1573 bundles  boundary  pc=0x506c0
+sony-7429c  15133 bundles  boundary  pc=0x506d8
+sony-7429c-bad  15133 bundles  boundary  pc=0x506c0
+sony-cms-entry  0 bundles  unknown-alu  pc=0x11add0
+34 differential cases passed

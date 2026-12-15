@@ -1,0 +1,46 @@
+dross 0.1.0 (32-bit x86)
+cpu: GenuineIntel family 5 model 4 stepping 3, +cx8 +pse +msr +apic -sep -pge -cmov +mmx -fxsr -sse -sse2 -longrun +hypervisor 
+boot: loader "qemu", command line "transmeta-flash-preflight.kernel "
+memory: 4 regions, 106 MiB usable, 4528 KiB handed over by the loader, RAM up to 0x6fe0000, direct map 0 GiB
+memory: frame bitmap 3 KiB at 0x56c000, 106 MiB free
+heap: 1 MiB initial reserve, growing by at least that
+cpu0: gdt, tss, idt loaded; x87 state by fnsave; cr0 0x80010033 cr4 0x10
+paging: identity map gone; direct map 112 MiB; kernel text 660 KiB and read-only data 96 KiB write-protected
+irq: two 8259s at vectors 0x20..0x2f; level-triggered lines 0x0c00
+time: time stamp counter 4299.354 MHz against the 8254 (three 20 ms measurements within 182 kHz)
+time: battery clock read
+acpi: rev 0 oem BOCHS  at 0xf52b0, tables FACP APIC HPET WAET DSDT 
+acpi: sci 9, pm1a control 0x604, s5 Some((0, 0)), s4 Some((2, 2))
+irq: line 9, ACPI's event interrupt, made level-triggered as ACPI has it; level-triggered lines now 0x0e00
+boot ok: 1 cpu, 104 MiB free of 110 MiB, 3.4 ms since the kernel's clock started
+random: module seed, no hardware entropy
+init started
+init: started with module/serviced module/init.conf module/atad module/filedisk module/fsd module/transmeta-romctl module/initctl-fixture module/normal-cms resource/system resource/physical resource/ioport resource/gsi resource/dma-physical resource/cpu-performance acpi/0 acpi/1 acpi/2
+transmeta-romctl: transmeta-romctl: A1 initial = 00 00 00 00
+transmeta-romctl: transmeta-romctl: A1 final = 00 00 00 00
+transmeta-romctl: transmeta-romctl: final verification failed; disk remains stopped for watchdog rollback
+atad: run 1, channel at 0x1f0 and 0x3f6, line 14
+atad: master: no device
+atad: slave: no device
+filedisk: filedisk: not serving /dross/data.img: the disk's driver has no disk to give (status -19). See the disk driver's log; filedisk tries again when it is restarted
+fsd: disk: -5
+init: service fsd: exited with 1
+fsd: disk: the run before this one ended without a handoff; its provider settled 0 answer(s) owed to it and starts this run afresh
+init: service fsd: start 2
+fsd: disk: -5
+init: service fsd: exited with 1
+init: service fsd: start 3
+fsd: disk: the run before this one ended without a handoff; its provider settled 0 answer(s) owed to it and starts this run afresh
+fsd: disk: -5
+init: service fsd: exited with 1
+init: service fsd: start 4
+fsd: disk: the run before this one ended without a handoff; its provider settled 0 answer(s) owed to it and starts this run afresh
+fsd: disk: -5
+init: service fsd: exited with 1
+init: service fsd: start 5
+fsd: disk: the run before this one ended without a handoff; its provider settled 0 answer(s) owed to it and starts this run afresh
+fsd: disk: -5
+init: service fsd: exited with 1 at once again; it is started every 30 s, quietly, until a run lasts
+vitals: up 61 s; free memory 100 MiB; kernel heap 0/1 MiB used/committed; 9 threads; cpus busy 0%; idle: 22.0 wakes/s from halt; interrupts/s: timer 22.7 (stretches 18.4), line 14 0.0; line 14 shut 61.20 s, unanswered by atad (bound at 0.03 s, never answered)
+fsd: disk: the run before this one ended without a handoff; its provider settled 0 answer(s) owed to it and starts this run afresh
+fsd: disk: -5

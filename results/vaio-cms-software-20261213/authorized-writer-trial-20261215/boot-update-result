@@ -1,0 +1,1 @@
+trial failed: stage 1 went back to the previous image, which is current again; the failed image is dross/failed.bin. Status { boot: Some(36966400), previous: None, next: None, rollback: false, trial: false, boot_sha256: Some("4fb15367752aac6fdb0a4302ecf228491aea81507460574dfca97ceee552bcd9"), previous_sha256: None, trial_id: None }

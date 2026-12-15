@@ -1,0 +1,13 @@
+{
+  "slot": "trial",
+  "boot": [
+    36966400,
+    "4fb15367752aac6fdb0a4302ecf228491aea81507460574dfca97ceee552bcd9"
+  ],
+  "previous": [
+    36720640,
+    "aeab95a0ee0f429cc14a16bf9f6a88b531861fc55dc52e55c9315b073e935712"
+  ],
+  "trial": null,
+  "rollback": false
+}

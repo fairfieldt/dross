@@ -1,0 +1,57 @@
+{
+  "target": "vaio-cms-writer-authorized",
+  "source": "13fbb78a3b6def86f7f04f65f3712ca3fb57ac64",
+  "directory": "voyage.tdf.sh:/storage/dross-build/builds/vaio-cms-writer-authorized/13fbb78a3b6d-20261215T055126Z",
+  "image": {
+    "artifacts": {
+      "boot.bin": {
+        "bytes": 37038080,
+        "sha256": "917ccae4d09e270ea62c353725cf7d8c53806c0feaa8b7fb747c1661061e13ce"
+      },
+      "data.img": {
+        "bytes": 268435456,
+        "sha256": "188be3386fbf3efaf1648f34fe45b789bde7b373b2ab135324c9bb9e98faa1a8"
+      },
+      "desktop.bundle": {
+        "bytes": 25759744,
+        "sha256": "f6962cf8d6837b7da035c898c443a0f378e74aeec377ce3bada49b4b18c6642e"
+      },
+      "disk-programs.tar": {
+        "bytes": 19804160,
+        "sha256": "b9a7c7bbd610fd26fa82ec994ec74471fde1c500f568202bd7f04bc3c42e62b6"
+      },
+      "g2ldr": {
+        "bytes": 168836,
+        "sha256": "5d9c85440590f46ac626e3d4b0d77217ca78573b97b265fc0a8c266c9c917183"
+      },
+      "g2ldr.mbr": {
+        "bytes": 8192,
+        "sha256": "9fcd713cb09c34c27fbdce6c9bd17fc4b09ad14e99a40c45691c439f22d348d5"
+      },
+      "kernel": {
+        "bytes": 5106552,
+        "sha256": "3d8b896887b9316188d981ef36ea433003d1c5b2d193575a461d67569aacaa42"
+      }
+    },
+    "command": [
+      "image",
+      "vaio",
+      "--source",
+      "13fbb78a3b6def86f7f04f65f3712ca3fb57ac64",
+      "--out",
+      "/storage/dross-build/builds/vaio-cms-writer-authorized/13fbb78a3b6d-20261215T055126Z",
+      "--",
+      "--cms-first-write",
+      "authorized"
+    ],
+    "platform": "vaio",
+    "profile": "vaio",
+    "source": "13fbb78a3b6def86f7f04f65f3712ca3fb57ac64",
+    "steps": [
+      "DROSS_SOURCE_SHA=13fbb78a3b6def86f7f04f65f3712ca3fb57ac64  python3 i586/build-graph.py --platform vaio --out /storage/dross-build/builds/vaio-cms-writer-authorized/13fbb78a3b6d-20261215T055126Z/graph --source-sha 13fbb78a3b6def86f7f04f65f3712ca3fb57ac64 --cms-first-write authorized",
+      " python3 user/init/tools/init_conf_check.py /storage/dross-build/builds/vaio-cms-writer-authorized/13fbb78a3b6d-20261215T055126Z",
+      " python3 desktop/tools/app_catalog.py check vaio /storage/dross-build/builds/vaio-cms-writer-authorized/13fbb78a3b6d-20261215T055126Z"
+    ]
+  },
+  "built_utc": "20261215T055258Z"
+}

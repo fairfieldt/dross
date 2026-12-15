@@ -1,0 +1,1103 @@
+{
+  "cases": {
+    "boot-table-fifth": {
+      "bundles": 2,
+      "commits": 0,
+      "last": {
+        "fields": [
+          1248,
+          62
+        ],
+        "pc": 302904,
+        "raw": [
+          1308638723,
+          620839963
+        ],
+        "stop": "unmodeled-csr"
+      },
+      "operations": {
+        "addi": 2,
+        "addil": 1,
+        "nop.lsu": 1,
+        "read-link": 1
+      },
+      "pc": "0x49f38",
+      "sha256": "bbc9c55fcaf4f6f95390b343191dbf8e52809fce929340c4a87089aa619f418d",
+      "stops": {
+        "unmodeled-csr": 1
+      },
+      "unique_pcs": 2
+    },
+    "boot-table-first": {
+      "bundles": 6,
+      "commits": 0,
+      "last": {
+        "fields": [
+          "0x2c",
+          "0x2c00003"
+        ],
+        "pc": 287704,
+        "raw": [
+          327575807,
+          583008259
+        ],
+        "stop": "unknown-lsu"
+      },
+      "operations": {
+        "addi": 4,
+        "nop": 4,
+        "read-link": 1,
+        "st.ram": 3
+      },
+      "pc": "0x463d8",
+      "sha256": "2bd5816b07806be1d39e331025fbdce8d06dbb2659f63e2e0f4afa1394510633",
+      "stops": {
+        "unknown-lsu": 1
+      },
+      "unique_pcs": 6
+    },
+    "boot-table-fourth": {
+      "bundles": 15,
+      "commits": 0,
+      "last": {
+        "fields": [
+          "0x2c",
+          "0x2c00003"
+        ],
+        "pc": 289368,
+        "raw": [
+          1174944259,
+          583008259
+        ],
+        "stop": "unknown-lsu"
+      },
+      "operations": {
+        "addi": 10,
+        "bl": 1,
+        "nop": 4,
+        "or": 5,
+        "read-link": 1,
+        "st.ram": 9
+      },
+      "pc": "0x46a58",
+      "sha256": "16a992ab1cd364543ce52f87a9626fe4318a14d193f301250908ab9ef002e6f2",
+      "stops": {
+        "unknown-lsu": 1
+      },
+      "unique_pcs": 15
+    },
+    "boot-table-third": {
+      "bundles": 10,
+      "commits": 0,
+      "last": {
+        "fields": [
+          "0x2c",
+          "0x2c00003"
+        ],
+        "pc": 289368,
+        "raw": [
+          1174944259,
+          583008259
+        ],
+        "stop": "unknown-lsu"
+      },
+      "operations": {
+        "addi": 9,
+        "or": 3,
+        "st.ram": 8
+      },
+      "pc": "0x46a58",
+      "sha256": "3f3207456ccdc77b0d9c8d74753286ce91fe232224e3ed9b84ae0b51efff7cab",
+      "stops": {
+        "unknown-lsu": 1
+      },
+      "unique_pcs": 10
+    },
+    "boot-third": {
+      "bundles": 7,
+      "commits": 7,
+      "last": {
+        "fields": [
+          "0x2c",
+          "0x2c00003"
+        ],
+        "pc": 337528,
+        "raw": [
+          327834367,
+          2730491907
+        ],
+        "stop": "unknown-lsu"
+      },
+      "operations": {
+        "ld.ram": 1,
+        "nop": 10,
+        "oril": 1,
+        "write-link": 1
+      },
+      "pc": "0x52678",
+      "sha256": "a698bcd02466952b51863d3df67dfd7c4ece5db1a036bc926630a471ce3719dc",
+      "stops": {
+        "unknown-lsu": 1
+      },
+      "unique_pcs": 7
+    },
+    "boot-vector": {
+      "bundles": 7,
+      "commits": 7,
+      "last": {
+        "fields": [
+          "0x2c",
+          "0x2c00003"
+        ],
+        "pc": 336888,
+        "raw": [
+          347078656,
+          2730491907
+        ],
+        "stop": "unknown-lsu"
+      },
+      "operations": {
+        "ld.ram": 1,
+        "nop": 10,
+        "oril": 1,
+        "write-link": 1
+      },
+      "pc": "0x523f8",
+      "sha256": "0f76482df8c2d1e16856b34e4b7160c66b08c1b7a179b201bca3bbeb6ae9772f",
+      "stops": {
+        "unknown-lsu": 1
+      },
+      "unique_pcs": 7
+    },
+    "boot-vector-cell": {
+      "bundles": 5,
+      "commits": 5,
+      "last": {
+        "fields": [
+          "0x2c",
+          "0x2c00003"
+        ],
+        "pc": 337120,
+        "raw": [
+          2147528206,
+          2475301375,
+          1182808579,
+          2193620995
+        ],
+        "stop": "unknown-lsu"
+      },
+      "operations": {
+        "ld.ram": 2,
+        "nop": 4,
+        "or": 2,
+        "oril": 1
+      },
+      "pc": "0x524e0",
+      "sha256": "48815e3e2e5b2d38fc6fba8c80ff16ab44fa7a250ec661f3a9bef23de515ee5d",
+      "stops": {
+        "unknown-lsu": 1
+      },
+      "unique_pcs": 5
+    },
+    "cms-cpuid": {
+      "bundles": 5,
+      "commits": 0,
+      "last": {
+        "commit": false,
+        "csr": [],
+        "flags": null,
+        "next": 682152,
+        "ops": [
+          "nop",
+          "nop",
+          "ld.ram",
+          "br"
+        ],
+        "pc": 682304,
+        "raw": [
+          2147568917,
+          2494562304,
+          347078656,
+          83920015
+        ],
+        "reads": [
+          [
+            "ram",
+            1587804,
+            0
+          ]
+        ],
+        "stores": {},
+        "writes": {
+          "2": 0
+        }
+      },
+      "leaf2": [
+        "0x0",
+        "0x4030009",
+        "0xc5",
+        "0x0"
+      ],
+      "operations": {
+        "addi": 4,
+        "br": 1,
+        "ld.ram": 4,
+        "nop": 3
+      },
+      "pc": "0xa68a8",
+      "sha256": "75baae3ad78a760f8977908690b7d5001c8de7e9a0f694680b7846eaca99cdba",
+      "stops": {},
+      "unique_pcs": 5
+    },
+    "cms-entry": {
+      "bundles": 0,
+      "commits": 0,
+      "last": {
+        "fields": [
+          "alu0",
+          "0x118",
+          "0x118fffff"
+        ],
+        "pc": 1158608,
+        "raw": [
+          1320169728,
+          3515875327
+        ],
+        "stop": "unknown-alu"
+      },
+      "operations": {},
+      "pc": "0x11add0",
+      "sha256": "6157f864ac8cd30c265853ff030edf3c8a46b4127ed029a0ec841fd56bcfdd5a",
+      "stops": {
+        "unknown-alu": 1
+      },
+      "unique_pcs": 0
+    },
+    "cms-init": {
+      "bundles": 5,
+      "commits": 5,
+      "last": {
+        "fields": [
+          "alu1",
+          "0x740",
+          "0x74064087"
+        ],
+        "pc": 1139280,
+        "raw": [
+          2407972,
+          406404864,
+          1946566791,
+          2231932047
+        ],
+        "stop": "unknown-alu"
+      },
+      "operations": {
+        "addil": 1,
+        "nop.lsu": 1,
+        "or": 5,
+        "oril": 2
+      },
+      "pc": "0x116250",
+      "sha256": "ea2e332ed0141cd119b1e2f02237db7f2d9ec91d45168e6ca48e100d39df51f1",
+      "stops": {
+        "unknown-alu": 1
+      },
+      "unique_pcs": 5
+    },
+    "cms-setup": {
+      "bundles": 1,
+      "commits": 1,
+      "last": {
+        "fields": [
+          "alu1",
+          "0x148",
+          "0x14800003"
+        ],
+        "pc": 1158624,
+        "raw": [
+          1537840,
+          465338112,
+          343932931,
+          2222423830
+        ],
+        "stop": "unknown-alu"
+      },
+      "operations": {
+        "oril": 1
+      },
+      "pc": "0x11ade0",
+      "sha256": "0effcc09b1be8e9c6e207a0c014f5093cdc8f30d6d2518d2b0672e4ba934521f",
+      "stops": {
+        "unknown-alu": 1
+      },
+      "unique_pcs": 1
+    },
+    "footer": {
+      "bundles": 32,
+      "commits": 32,
+      "footer_equal": true,
+      "last": {
+        "fields": [
+          "ram",
+          131072,
+          4
+        ],
+        "pc": 336680,
+        "raw": [
+          330366721,
+          2768311303
+        ],
+        "stop": "unmapped"
+      },
+      "operations": {
+        "addi": 23,
+        "addil": 10,
+        "andi": 2,
+        "br.cc": 4,
+        "ld.ram": 3,
+        "ld.rom": 8,
+        "nop": 4,
+        "nop.lsu": 4,
+        "or": 9,
+        "ori": 2,
+        "oril": 1,
+        "read-csr": 1,
+        "srli": 1,
+        "st.ram": 11,
+        "subi.c": 4,
+        "write-csr": 1
+      },
+      "pc": "0x52328",
+      "sha256": "3d92ec2b0eac59fddca40e27119ed03b0ce4d8253156e842d671bcdc2c0d24c9",
+      "stops": {
+        "unmapped": 1
+      },
+      "unique_pcs": 20
+    },
+    "handoff-normal": {
+      "bundles": 7,
+      "commits": 7,
+      "last": {
+        "fields": [
+          "0x2c",
+          "0x2c00003"
+        ],
+        "pc": 337712,
+        "raw": [
+          0,
+          2475318783,
+          327850751,
+          2193620995
+        ],
+        "stop": "unknown-lsu"
+      },
+      "operations": {
+        "addil": 1,
+        "andi": 1,
+        "ld.ram": 1,
+        "nop": 6,
+        "nop.lsu": 1,
+        "or": 1,
+        "ori": 1,
+        "slli": 1,
+        "st.ram": 1,
+        "write-link": 1
+      },
+      "pc": "0x52730",
+      "sha256": "4e2377b98989824e46647a9c32b44192eb1230b738f5b5449496f920478ecd0b",
+      "stops": {
+        "unknown-lsu": 1
+      },
+      "unique_pcs": 7,
+      "working_flags": 0
+    },
+    "handoff-recovery": {
+      "bundles": 7,
+      "commits": 7,
+      "last": {
+        "fields": [
+          "0x2c",
+          "0x2c00003"
+        ],
+        "pc": 337712,
+        "raw": [
+          0,
+          2475318783,
+          327850751,
+          2193620995
+        ],
+        "stop": "unknown-lsu"
+      },
+      "operations": {
+        "addil": 1,
+        "andi": 1,
+        "ld.ram": 1,
+        "nop": 6,
+        "nop.lsu": 1,
+        "or": 1,
+        "ori": 1,
+        "slli": 1,
+        "st.ram": 1,
+        "write-link": 1
+      },
+      "pc": "0x52730",
+      "sha256": "854c3517fbe76010e24c58a9eafa405fefced8618c02b02b39d409f117c9f71c",
+      "stops": {
+        "unknown-lsu": 1
+      },
+      "unique_pcs": 7,
+      "working_flags": 4
+    },
+    "loader-boot": {
+      "bundles": 20,
+      "commits": 20,
+      "header": [
+        "0xffff916c",
+        "0xffff919c",
+        "0x46000",
+        "0x7320",
+        "0x46000"
+      ],
+      "last": {
+        "fields": [
+          1504,
+          48
+        ],
+        "pc": 350256,
+        "raw": [
+          1585459455,
+          3568304128
+        ],
+        "stop": "unmodeled-csr"
+      },
+      "operations": {
+        "add": 1,
+        "addi": 13,
+        "addil": 5,
+        "bl": 1,
+        "ld.rom": 4,
+        "nop": 1,
+        "nop.lsu": 1,
+        "or": 3,
+        "oril": 2,
+        "read-csr": 2,
+        "read-link": 1,
+        "srli": 1,
+        "st.ram": 12,
+        "write-csr": 1
+      },
+      "pc": "0x55830",
+      "sha256": "b0b9677a586ed9c22131c74d869c563567e06da5e8c280f50130b368da30c781",
+      "stops": {
+        "unmodeled-csr": 1
+      },
+      "unique_pcs": 20
+    },
+    "loader-normal": {
+      "bundles": 71,
+      "commits": 71,
+      "header": [
+        "0xfffc0000",
+        "0xfffc0070",
+        "0x8e000",
+        "0x11c821",
+        "0x11add0"
+      ],
+      "last": {
+        "fields": [
+          1504,
+          48
+        ],
+        "pc": 350256,
+        "raw": [
+          1585459455,
+          3568304128
+        ],
+        "stop": "unmodeled-csr"
+      },
+      "operations": {
+        "add": 1,
+        "addi": 14,
+        "addil": 5,
+        "andi": 2,
+        "bl": 2,
+        "br.cc": 20,
+        "jump-link": 1,
+        "ld.ram": 2,
+        "ld.rom": 4,
+        "nop": 52,
+        "nop.lsu": 2,
+        "or": 5,
+        "ori": 2,
+        "oril": 2,
+        "read-csr": 3,
+        "read-link": 1,
+        "srli": 2,
+        "st.ram": 12,
+        "subi.c": 20,
+        "write-csr": 2
+      },
+      "pc": "0x55830",
+      "sha256": "7f39ad846039dfc17c1e433e782141f8254de914b62c4b0c700ef6a96fa367cb",
+      "stops": {
+        "unmodeled-csr": 1
+      },
+      "unique_pcs": 35
+    },
+    "loader-recovery": {
+      "bundles": 21,
+      "commits": 21,
+      "header": [
+        "0xfff90000",
+        "0xfff90070",
+        "0x8e000",
+        "0x11c821",
+        "0x11add0"
+      ],
+      "last": {
+        "fields": [
+          1504,
+          48
+        ],
+        "pc": 350256,
+        "raw": [
+          1585459455,
+          3568304128
+        ],
+        "stop": "unmodeled-csr"
+      },
+      "operations": {
+        "add": 1,
+        "addi": 14,
+        "addil": 4,
+        "bl": 1,
+        "ld.ram": 1,
+        "ld.rom": 4,
+        "nop": 4,
+        "or": 3,
+        "oril": 2,
+        "read-csr": 2,
+        "read-link": 1,
+        "srli": 1,
+        "st.ram": 12,
+        "write-csr": 1
+      },
+      "pc": "0x55830",
+      "sha256": "d70a999e071e3b51ea209d2ec1c8911445624e3bfc476824ded018398ce51cbe",
+      "stops": {
+        "unmodeled-csr": 1
+      },
+      "unique_pcs": 21
+    },
+    "magic-boot": {
+      "bundles": 5,
+      "commits": 5,
+      "last": {
+        "commit": true,
+        "csr": [],
+        "flags": null,
+        "next": 350872,
+        "ops": [
+          "nop",
+          "br.cc"
+        ],
+        "pc": 350792,
+        "raw": [
+          2818616147,
+          4105175040
+        ],
+        "reads": [],
+        "stores": {},
+        "writes": {}
+      },
+      "operations": {
+        "andi.c": 1,
+        "br.cc": 2,
+        "ld.rom": 1,
+        "nop": 4,
+        "subil.c": 1
+      },
+      "pc": "0x55a98",
+      "sha256": "d19a7a8755ec7b29043483515b43b42fa0ff97492d1950bff827fb777f365294",
+      "stops": {},
+      "unique_pcs": 5
+    },
+    "magic-boot-bad": {
+      "bundles": 3,
+      "commits": 3,
+      "last": {
+        "commit": true,
+        "csr": [],
+        "flags": null,
+        "next": 350848,
+        "ops": [
+          "nop",
+          "br.cc"
+        ],
+        "pc": 350776,
+        "raw": [
+          2852170576,
+          4105175040
+        ],
+        "reads": [],
+        "stores": {},
+        "writes": {}
+      },
+      "operations": {
+        "br.cc": 1,
+        "ld.rom": 1,
+        "nop": 2,
+        "subil.c": 1
+      },
+      "pc": "0x55a80",
+      "sha256": "df15f718b85e97ab90447732dcf71437829a4059b87845ece3efea7e2ecdcfbb",
+      "stops": {},
+      "unique_pcs": 3
+    },
+    "magic-normal": {
+      "bundles": 5,
+      "commits": 5,
+      "last": {
+        "commit": true,
+        "csr": [],
+        "flags": null,
+        "next": 350872,
+        "ops": [
+          "nop",
+          "br.cc"
+        ],
+        "pc": 350792,
+        "raw": [
+          2818616147,
+          4105175040
+        ],
+        "reads": [],
+        "stores": {},
+        "writes": {}
+      },
+      "operations": {
+        "andi.c": 1,
+        "br.cc": 2,
+        "ld.rom": 1,
+        "nop": 4,
+        "subil.c": 1
+      },
+      "pc": "0x55a98",
+      "sha256": "79d5ca084f63b3dd0795029ce4138b1302f38db867eb89e175adf5b74630f3cb",
+      "stops": {},
+      "unique_pcs": 5
+    },
+    "magic-normal-bad": {
+      "bundles": 3,
+      "commits": 3,
+      "last": {
+        "commit": true,
+        "csr": [],
+        "flags": null,
+        "next": 350848,
+        "ops": [
+          "nop",
+          "br.cc"
+        ],
+        "pc": 350776,
+        "raw": [
+          2852170576,
+          4105175040
+        ],
+        "reads": [],
+        "stores": {},
+        "writes": {}
+      },
+      "operations": {
+        "br.cc": 1,
+        "ld.rom": 1,
+        "nop": 2,
+        "subil.c": 1
+      },
+      "pc": "0x55a80",
+      "sha256": "662c0d1134114d3b704b2e2e3b19abe0379e6bc3a15d181542b2d3a4d36fdc72",
+      "stops": {},
+      "unique_pcs": 3
+    },
+    "magic-recovery": {
+      "bundles": 5,
+      "commits": 5,
+      "last": {
+        "commit": true,
+        "csr": [],
+        "flags": null,
+        "next": 350872,
+        "ops": [
+          "nop",
+          "br.cc"
+        ],
+        "pc": 350792,
+        "raw": [
+          2818616147,
+          4105175040
+        ],
+        "reads": [],
+        "stores": {},
+        "writes": {}
+      },
+      "operations": {
+        "andi.c": 1,
+        "br.cc": 2,
+        "ld.rom": 1,
+        "nop": 4,
+        "subil.c": 1
+      },
+      "pc": "0x55a98",
+      "sha256": "eafd0bec3d3a494f2456c26480993a0dad89ef230ce8e009ee6c497a09046c47",
+      "stops": {},
+      "unique_pcs": 5
+    },
+    "magic-recovery-bad": {
+      "bundles": 3,
+      "commits": 3,
+      "last": {
+        "commit": true,
+        "csr": [],
+        "flags": null,
+        "next": 350848,
+        "ops": [
+          "nop",
+          "br.cc"
+        ],
+        "pc": 350776,
+        "raw": [
+          2852170576,
+          4105175040
+        ],
+        "reads": [],
+        "stores": {},
+        "writes": {}
+      },
+      "operations": {
+        "br.cc": 1,
+        "ld.rom": 1,
+        "nop": 2,
+        "subil.c": 1
+      },
+      "pc": "0x55a80",
+      "sha256": "dff0143472bcbb16cb75df6f240f2fa7301da175d6b6514ed2b3f23fa6efac14",
+      "stops": {},
+      "unique_pcs": 3
+    },
+    "relocate-0": {
+      "bundles": 1577,
+      "commits": 1577,
+      "copy_equal": true,
+      "last": {
+        "fields": [
+          "0x2c",
+          "0x2c00003"
+        ],
+        "pc": 329432,
+        "raw": [
+          347078656,
+          2730491907
+        ],
+        "stop": "unknown-lsu"
+      },
+      "operations": {
+        "add": 523,
+        "addi": 1046,
+        "addil": 3,
+        "bl": 1,
+        "br.cc": 524,
+        "ld.rom": 524,
+        "nop": 528,
+        "ones": 1,
+        "or": 1,
+        "st.ram": 523,
+        "sub.c": 524
+      },
+      "pc": "0x506d8",
+      "sha256": "412f7795c49295ff1a0cdca406a24afa93fbb955d531c482afad06072ac71747",
+      "stops": {
+        "unknown-lsu": 1
+      },
+      "unique_pcs": 11
+    },
+    "relocate-0-bad": {
+      "bundles": 1577,
+      "commits": 1577,
+      "copy_equal": false,
+      "last": {
+        "fields": [
+          "0x45",
+          "0x4536b00"
+        ],
+        "pc": 329408,
+        "raw": [
+          347078656,
+          2756930304
+        ],
+        "stop": "unknown-lsu"
+      },
+      "operations": {
+        "add": 523,
+        "addi": 1046,
+        "addil": 3,
+        "bl": 1,
+        "br.cc": 524,
+        "ld.rom": 524,
+        "nop": 528,
+        "ones": 1,
+        "or": 1,
+        "st.ram": 523,
+        "sub.c": 524
+      },
+      "pc": "0x506c0",
+      "sha256": "6ed2dafec5b95a6148ce1c3fdc30561cc35a3a41fd6a983eeb914aa6cd2b4aa5",
+      "stops": {
+        "unknown-lsu": 1
+      },
+      "unique_pcs": 11
+    },
+    "relocate-1": {
+      "bundles": 15137,
+      "commits": 15137,
+      "copy_equal": true,
+      "last": {
+        "fields": [
+          "0x2c",
+          "0x2c00003"
+        ],
+        "pc": 329432,
+        "raw": [
+          347078656,
+          2730491907
+        ],
+        "stop": "unknown-lsu"
+      },
+      "operations": {
+        "add": 5043,
+        "addi": 10086,
+        "addil": 3,
+        "bl": 1,
+        "br.cc": 5044,
+        "ld.rom": 5044,
+        "nop": 5047,
+        "ones": 1,
+        "or": 1,
+        "st.ram": 5043,
+        "sub": 1,
+        "sub.c": 5044
+      },
+      "pc": "0x506d8",
+      "sha256": "0e56d41d56433270f335eb62d2fec437e721ba4f81d62c786451e60d7a49757b",
+      "stops": {
+        "unknown-lsu": 1
+      },
+      "unique_pcs": 11
+    },
+    "relocate-1-bad": {
+      "bundles": 15137,
+      "commits": 15137,
+      "copy_equal": false,
+      "last": {
+        "fields": [
+          "0x45",
+          "0x4536b00"
+        ],
+        "pc": 329408,
+        "raw": [
+          347078656,
+          2756930304
+        ],
+        "stop": "unknown-lsu"
+      },
+      "operations": {
+        "add": 5043,
+        "addi": 10086,
+        "addil": 3,
+        "bl": 1,
+        "br.cc": 5044,
+        "ld.rom": 5044,
+        "nop": 5047,
+        "ones": 1,
+        "or": 1,
+        "st.ram": 5043,
+        "sub": 1,
+        "sub.c": 5044
+      },
+      "pc": "0x506c0",
+      "sha256": "fd24716bcc8efc107d0c1d71f968df6b28e16b4421b101c5873542cb6605197e",
+      "stops": {
+        "unknown-lsu": 1
+      },
+      "unique_pcs": 11
+    },
+    "reset-start": {
+      "bundles": 0,
+      "commits": 0,
+      "last": {
+        "fields": [
+          "alu1",
+          "0x118",
+          "0x118a28a3"
+        ],
+        "pc": 67043328,
+        "raw": [
+          294267043,
+          611543245
+        ],
+        "stop": "unknown-alu"
+      },
+      "operations": {},
+      "pc": "0x3ff0000",
+      "sha256": "a2612db5873fa913bf0e9790ee9e7730f78ee67e27166c58425f85f06dd218b8",
+      "stops": {
+        "unknown-alu": 1
+      },
+      "unique_pcs": 0
+    },
+    "selector-after-normal": {
+      "bundles": 6,
+      "commits": 6,
+      "last": {
+        "fields": [
+          "alu0",
+          "0xcb",
+          "0xcbabf90"
+        ],
+        "pc": 327864,
+        "raw": [
+          347078656,
+          3434790800
+        ],
+        "stop": "unknown-alu"
+      },
+      "operations": {
+        "addil": 1,
+        "andi": 2,
+        "bl": 1,
+        "br.cc": 1,
+        "ld.ram": 1,
+        "nop.lsu": 1,
+        "or": 2,
+        "ori": 1,
+        "read-csr": 1,
+        "srli": 1,
+        "sub.c": 1
+      },
+      "pc": "0x500b8",
+      "sha256": "0431a85b690a38fdf79dd54027339da8addeea91b37ab707a4f6d66aee395bb0",
+      "stops": {
+        "unknown-alu": 1
+      },
+      "unique_pcs": 6
+    },
+    "selector-after-recovery": {
+      "bundles": 50,
+      "commits": 50,
+      "last": {
+        "fields": [
+          "alu0",
+          "0xcb",
+          "0xcbabf90"
+        ],
+        "pc": 327864,
+        "raw": [
+          347078656,
+          3434790800
+        ],
+        "stop": "unknown-alu"
+      },
+      "operations": {
+        "addil": 1,
+        "andi": 2,
+        "bl": 2,
+        "br.cc": 21,
+        "jump-link": 1,
+        "ld.ram": 1,
+        "nop": 44,
+        "nop.lsu": 3,
+        "or": 2,
+        "ori": 4,
+        "read-csr": 1,
+        "srli": 1,
+        "sub.c": 1,
+        "subi.c": 20,
+        "write-csr": 1
+      },
+      "pc": "0x500b8",
+      "sha256": "f5d021800d506b734780748650a1afeca9dafb11bdd5d74ca98970289221b39b",
+      "stops": {
+        "unknown-alu": 1
+      },
+      "unique_pcs": 14
+    },
+    "selector-unseeded": {
+      "bundles": 2,
+      "commits": 2,
+      "last": {
+        "fields": [
+          1376,
+          54
+        ],
+        "pc": 337200,
+        "raw": [
+          1442903555,
+          2768327791
+        ],
+        "stop": "unmodeled-csr"
+      },
+      "operations": {
+        "addil": 1,
+        "nop": 2
+      },
+      "pc": "0x52530",
+      "sha256": "14a22c450c9c8032c325efee651fdfbfc7e48e603f3c3a943c22e21c26f3b89e",
+      "stops": {
+        "unmodeled-csr": 1
+      },
+      "unique_pcs": 2
+    }
+  },
+  "executed_operations": {
+    "add": 11135,
+    "addi": 22357,
+    "addil": 43,
+    "andi": 10,
+    "andi.c": 3,
+    "bl": 12,
+    "br": 1,
+    "br.cc": 11191,
+    "jump-link": 2,
+    "ld.ram": 18,
+    "ld.rom": 11162,
+    "nop": 11322,
+    "nop.lsu": 15,
+    "ones": 4,
+    "or": 45,
+    "ori": 11,
+    "oril": 13,
+    "read-csr": 10,
+    "read-link": 6,
+    "slli": 2,
+    "srli": 7,
+    "st.ram": 11201,
+    "sub": 2,
+    "sub.c": 11138,
+    "subi.c": 44,
+    "subil.c": 6,
+    "write-csr": 6,
+    "write-link": 4
+  },
+  "unsupported": {
+    "unknown-alu/alu0/0x118": 1,
+    "unknown-alu/alu0/0xcb": 2,
+    "unknown-alu/alu1/0x118": 1,
+    "unknown-alu/alu1/0x148": 1,
+    "unknown-alu/alu1/0x740": 1,
+    "unknown-lsu/0x2c/0x2c00003": 10,
+    "unknown-lsu/0x45/0x4536b00": 2,
+    "unmapped": 1,
+    "unmodeled-csr/1248/62": 1,
+    "unmodeled-csr/1376/54": 1,
+    "unmodeled-csr/1504/48": 3
+  }
+}

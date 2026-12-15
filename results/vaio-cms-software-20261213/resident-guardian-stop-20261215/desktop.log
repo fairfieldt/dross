@@ -1,0 +1,358 @@
+6,0,0,-;dross 0.1.0 (32-bit x86)
+6,1,0,-;cpu: GenuineTMx86 family 5 model 4 stepping 3, +cx8 +pse +msr -apic +sep -pge +cmov +mmx -fxsr -sse -sse2 +longrun -hypervisor 
+6,2,0,-;boot: loader "GRUB 2.12-9+deb13u4", command line "restart=cycle dross-boot-slot=trial"
+6,3,0,-;memory: 7 regions, 83 MiB usable, 27904 KiB handed over by the loader, RAM up to 0x7000000, direct map 0 GiB
+6,4,0,-;memory: frame bitmap 3 KiB at 0x3c2000, 83 MiB free
+6,5,0,-;heap: 1 MiB initial reserve, growing by at least that
+6,6,0,-;memory: 0x7000000 to 0x8000000 is taken as the Code Morphing Software's
+6,7,0,-;cpu0: gdt, tss, idt loaded; x87 state by fnsave; cr0 0x80010033 cr4 0x10
+6,8,0,-;paging: identity map gone; direct map 112 MiB; kernel text 660 KiB and read-only data 96 KiB write-protected
+6,9,0,-;irq: two 8259s at vectors 0x20..0x2f; level-triggered lines 0x0200
+6,10,0,-;longrun: 5 speeds: 867 MHz 1300 mV 100%, 800 MHz 1250 mV 86%, 667 MHz 1200 mV 60%, 533 MHz 1100 mV 33%, 367 MHz 950 mV 0%, nominal 867 MHz
+6,11,0,-;longrun: the time stamp counter counts 860054 kHz at 367 MHz and 860000 kHz at 867 MHz
+6,12,0,-;longrun: the firmware's window was 0-100% performance; now 0-100% performance; 867 MHz 1300 mV (100%)
+6,13,83,-;display: boot splash painted 33559 us after CPU checks (before clock init)
+6,14,1904,-;time: time stamp counter 860.037 MHz against the 8254 (three 20 ms measurements within 33 kHz)
+6,15,4300,-;time: battery clock unset or not a date
+6,16,11573,-;acpi: rev 0 oem PTLTD  at 0xf7bc0, tables FACP SSDT DSDT 
+6,17,12688,-;acpi: sci 9, pm1a control 0x8086, s5 Some((5, 5)), s4 Some((4, 4))
+6,18,12980,-;boot ok: 1 cpu, 82 MiB free of 110 MiB, 12.8 ms since the kernel's clock started
+6,19,14006,-;random: module seed, no hardware entropy
+6,20,24794,-;display: 800x600 (stride 800, bgr) at 0xf0000000
+6,21,30292,-;init started
+6,22,43457,-;init: started with module/acpid module/ali-watchdog module/apps.conf module/atad module/audiod module/boot-image module/boot-update module/btd module/filedisk module/fonts.pack module/fsd module/i8042d module/init.conf module/launcher-programs.pack module/mb86393d module/oscar-launcher module/oscar-resourced module/oscar-seat-inject module/oscar-session module/oscar-settingsd module/oscar-telemetryd module/oscar-toolkit module/oscar-tray module/oscar-windowd module/pcid module/powerd module/radeond module/resources.pack module/rootfs.tar module/serviced module/transmeta-guard-save module/transmeta-romctl module/unix-netd module/unixd module/usbd resource/system resource/physical resource/ioport resource/gsi resource/dma-physical resource/cpu-performance acpi/0 acpi/1 acpi/2 display
+6,23,671529,-;transmeta-romctl: transmeta-romctl: A1 initial = 06 06 06 06
+6,24,736425,-;transmeta-romctl: transmeta-romctl: A1 run1_bank0_selected = 00 00 00 00
+6,25,1290409,-;transmeta-romctl: transmeta-romctl: A1 run1_bank0_after_explicit_06 = 06 06 06 06
+6,26,1815954,-;transmeta-romctl: transmeta-romctl: explicit 06 restore register=1 BIOS=1
+6,27,1816853,-;transmeta-romctl: transmeta-romctl: A1 run1_bank1_selected = 02 02 02 02
+6,28,2365684,-;transmeta-romctl: transmeta-romctl: A1 run1_bank1_after_explicit_06 = 06 06 06 06
+6,29,2889424,-;transmeta-romctl: transmeta-romctl: explicit 06 restore register=1 BIOS=1
+6,30,2889688,-;transmeta-romctl: transmeta-romctl: A1 run1_bank2_selected = 04 04 04 04
+6,31,3439652,-;transmeta-romctl: transmeta-romctl: A1 run1_bank2_after_explicit_06 = 06 06 06 06
+6,32,3963355,-;transmeta-romctl: transmeta-romctl: explicit 06 restore register=1 BIOS=1
+6,33,3963620,-;transmeta-romctl: transmeta-romctl: A1 run2_bank0_selected = 00 00 00 00
+6,34,4512760,-;transmeta-romctl: transmeta-romctl: A1 run2_bank0_after_explicit_06 = 06 06 06 06
+6,35,5036438,-;transmeta-romctl: transmeta-romctl: explicit 06 restore register=1 BIOS=1
+6,36,5046355,-;transmeta-romctl: transmeta-romctl: A1 run2_bank1_selected = 02 02 02 02
+6,37,5595678,-;transmeta-romctl: transmeta-romctl: A1 run2_bank1_after_explicit_06 = 06 06 06 06
+6,38,6119323,-;transmeta-romctl: transmeta-romctl: explicit 06 restore register=1 BIOS=1
+6,39,6127378,-;transmeta-romctl: transmeta-romctl: A1 run2_bank2_selected = 04 04 04 04
+6,40,6676073,-;transmeta-romctl: transmeta-romctl: A1 run2_bank2_after_explicit_06 = 06 06 06 06
+6,41,7199812,-;transmeta-romctl: transmeta-romctl: explicit 06 restore register=1 BIOS=1
+6,42,7361847,-;transmeta-romctl: transmeta-romctl: A1 final = 06 06 06 06
+6,43,7966455,-;unixd: build ccf97e700887bb4fb605a3ba34d38efac87d18e4
+6,44,8037394,-;unixd: linux: rootfs: 40 files
+6,45,8193474,-;pcid: pcid: 00:07.0 is ALi's M1533: its register 0x79 is never written
+6,46,8199161,-;pcid: pcid: 15 functions on pc in 5011 us
+6,47,8212712,-;pcid: pcid: 00:00.0 1279:0395 class 060000 bar0 0xe8000000+0x100000
+6,48,8214118,-;pcid: pcid: 00:00.1 1279:0396 class 050000
+6,49,8215262,-;pcid: pcid: 00:00.2 1279:0397 class 050000
+6,50,8218145,-;pcid: pcid: 00:06.0 10b9:5451 class 040100 bar0 io 0x1800+0x100 bar1 0xe8100000+0x1000
+6,51,8220123,-;pcid: pcid: 00:07.0 10b9:1533 class 060100
+6,52,8230808,-;pcid: pcid: 00:08.0 10b9:5457 class 070300 bar0 0xe8101000+0x1000 bar1 io 0x1c00+0x100
+6,53,8233620,-;pcid: pcid: 00:09.0 104c:8023 class 0c0010 bar0 0xe8102000+0x800 bar1 0xe8104000+0x4000
+6,54,8235087,-;pcid: pcid: 00:0a.0 10cf:2011 class 048000 bar0 io 0x2000+0x100 bar1 0xe8200000+0x100000
+6,55,8235516,-;pcid: pcid: 00:0b.0 10ec:8139 class 020000 bar0 io 0x2400+0x100 bar1 0xe8102800+0x100
+6,56,8237930,-;powerd: powerd: read-only ACPI state; suspend unsupported
+6,57,8239215,-;powerd: powerd: cpu 867 MHz 1300 mV (100%) in 0-100% performance, 5 speeds from 367 to 867 MHz
+6,58,8241361,-;init: require powerready 5000 7265616479: Ok("ready")
+6,59,8246108,-;pcid: pcid: 00:0c.0 1002:4c59 class 030000 bar0 0xf0000000+0x8000000 bar1 io 0x2800+0x100 bar2 0xe8110000+0x10000
+6,60,8249302,-;pcid: pcid: 00:0f.0 10b9:5237 class 0c0310 bar0 0xe8103000+0x1000
+6,61,8249606,-;pcid: pcid: 00:10.0 10b9:5229 class 0101a0 bar0 io 0x1f0+0xfe10 bar1 io 0x3f4+0xfc0c bar2 io 0x170+0xfe90 bar3 io 0x374+0xfc8c bar4 io 0x1400+0x10
+6,62,8251273,-;pcid: pcid: 00:11.0 10b9:7101 class 000000
+6,63,8252668,-;pcid: pcid: 00:12.0 1180:0475 class 060700
+6,64,8270628,-;sched: cpu0 rescheduled 7.4 ms after its timer (powerd, last system call 1073741829)
+6,65,8282023,-;pcid: pcid: 00:14.0 10b9:5237 class 0c0310 bar0 0xe0000+0x1000
+6,66,8284831,-;pcid: pcid: client conf1 is the firmware's: its AML reaches every function's configuration through pcid
+6,67,8310143,-;acpid: acpid: 6 firmware/MMIO mappings, 7 IO ranges
+6,68,8313400,-;acpid: acpid: uACPI[3] starting uACPI, version 7.0.0
+6,69,8313935,-;acpid: acpid: uACPI[3] RSDP 0x00000000000F7BC0 00000014 v00 (PTLTD )
+6,70,8316011,-;acpid: acpid: uACPI[3] RSDT 0x0000000006EF8685 0000002C v01 (SONY   E0      )
+6,71,8320423,-;acpid: acpid: uACPI[3] DSDT 0x0000000006EF86B1 000037D1 v01 (  SONY E0      )
+6,72,8323717,-;acpid: acpid: uACPI[3] FACP 0x0000000006EFBE82 00000084 v02 (SONY   E0      )
+6,73,8326212,-;acpid: acpid: uACPI[3] SSDT 0x0000000006EFBF06 000000FA v01 (PTLTD  ACPIPST1)
+6,74,8326702,-;acpid: acpid: uACPI[3] FACS 0x0000000006EFCFC0 00000040
+6,75,8426227,-;acpid: acpid: uACPI[3] successfully loaded 2 AML blobs, 764 ops in 91ms (avg 8305/s)
+6,76,8432956,-;acpid: acpid: SCI on line 9, level-triggered, shared with whatever else is on it
+6,77,8434003,-;acpid: acpid: S3 sleep types Ok((3, 3))
+6,78,8435466,-;acpid: acpid: S4 sleep types Ok((4, 4))
+6,79,8435905,-;acpid: acpid: S5 sleep types Ok((5, 5))
+6,80,8502902,-;acpid: acpid: PCI root bridge \_SB_.PCI0: 15 _PRT entries, 10 functions with a pin, 6 without a line; the SCI on Some(9)
+6,81,8508865,-;pcid: pcid: firmware writes 00:06.0 0x3c/1 = 0x9 (98 reads so far)
+6,82,8514782,-;pcid: pcid: firmware writes 00:08.0 0x3c/1 = 0x9 (100 reads so far)
+6,83,8520012,-;pcid: pcid: firmware writes 00:0a.0 0x3c/1 = 0x9 (102 reads so far)
+6,84,8524975,-;pcid: pcid: firmware writes 00:0f.0 0x3c/1 = 0x9 (104 reads so far)
+6,85,8530048,-;pcid: pcid: firmware writes 00:12.0 0x3c/1 = 0x9 (106 reads so far)
+6,86,8530946,-;acpid: acpid: 00:06.0 pin A: link \_SB_.PCI0.ISA_.LNK8 is on line 9; its Interrupt Line said 255, now 9
+6,87,8531697,-;acpid: acpid: 00:08.0 pin A: link \_SB_.PCI0.ISA_.LNK7 is on line 9; its Interrupt Line said 255, now 9
+6,88,8531848,-;acpid: acpid: 00:0a.0 pin A: link \_SB_.PCI0.ISA_.LNK3 is on line 9; its Interrupt Line said 255, now 9
+6,89,8531974,-;acpid: acpid: 00:0f.0 pin A: link \_SB_.PCI0.ISA_.LNK5 is on line 9; its Interrupt Line said 255, now 9
+6,90,8533189,-;acpid: acpid: 00:12.0 pin A: link \_SB_.PCI0.ISA_.LNK3 is on line 9; its Interrupt Line said 255, now 9
+6,91,8533279,-;acpid: acpid: PCI interrupts routed: 5 functions given a line (0 links set), 0 left without
+6,92,8533527,-;init: wait acpi-routed 10000: Ok("routed")
+6,93,8535600,-;acpid: acpid: waiting for bios-usb before touching the EC or asking for ACPI mode (vaio/HARDWARE.md quirk 2)
+6,94,8569217,-;usbd-0f: ohci 00:0f.0: 10b9:5237, registers 0x1000 bytes, command was 0x10
+6,95,8570557,-;usbd-0f: ohci 00:0f.0: revision 0x110, control was 0x0 (Nobody), legacy emulation 0x0 -> 0x0
+6,96,8571519,-;pcid: pcid: 00:0f.0 interrupts on line 9
+6,97,8577007,-;usbd-0f: ohci 00:0f.0: wired interrupt, physical DMA
+6,98,8586120,-;usbd-14: ohci 00:14.0: 10b9:5237, registers 0x1000 bytes, command was 0x17
+6,99,8794343,-;usbd-14: ohci 00:14.0: revision 0x110, control was 0x197 (Bios), BIOS let go after 0 ms, legacy emulation 0x119 -> 0x100
+6,100,8794991,-;pcid: pcid: 00:14.0 interrupts on line 9
+6,101,8795918,-;usbd-14: ohci 00:14.0: wired interrupt, physical DMA
+6,102,8815106,-;usbd-0f: ohci 00:0f.0: running, control 0xb7, 2 ports, power ganged, power-good 2 ms, HCCA 0x268f000, descriptors 0x2690000
+6,103,8815500,-;init: wait usb-0f-taken 10000: Ok("taken")
+6,104,8816509,-;usbd-0f: ohci 00:0f.0: hci channel: Bluetooth controllers (class e0/01/01)
+6,105,8817579,-;usbd-0f: ohci 00:0f.0: root ports at the start: 1 0x10101 (connected, powered, connection changed), 2 0x10101 (connected, powered, connection changed)
+6,106,8875899,-;usbd-14: ohci 00:14.0: running, control 0xb7, 2 ports, power ganged, power-good 2 ms, HCCA 0x26a8000, descriptors 0x26b0000
+6,107,8877345,-;init: wait usb-14-taken 10000: Ok("taken")
+6,108,8906619,-;usbd-14: ohci 00:14.0: Ethernet channels: ethernet (ax88179), ethernet2 (cdc-ecm)
+6,109,8907179,-;usbd-14: ohci 00:14.0: root ports at the start: 1 0x10101 (connected, powered, connection changed), 2 0x100 (powered)
+6,110,8930507,-;btd: btd: serving bluetooth/control (run 1); power through acpid's switch
+6,111,8930964,-;btd: btd: status: power changing
+6,112,8955217,-;acpid: acpid: bios-usb said "taken" after 419 ms: USB is the USB drivers', the EC is safe to use
+6,113,8981967,-;init: send bios-usb taken: Ok(())
+6,114,8983466,-;acpid: acpid: ACPI mode entered through the FADT's SMI command
+6,115,9046577,-;ali-watchdog: ali-watchdog: slot trial; the M7101's timer is armed to reset after 300 s (0xcc 0x02000085)
+6,116,9057615,-;acpid: acpid: EC \_SB_.PCI0.ISA_.EC0_ owned: ports 0x62/0x66, GPE 1
+6,117,9063712,-;ali-watchdog: ali-watchdog: a trial start: the timer runs until boot-update confirms it
+6,118,9109743,-;usbd-0f: ohci 00:0f.0 port 1: address 1, 054c:0069, full speed, 0 supported HID interface(s), mass storage (UFI over control/bulk)
+6,119,9146818,-;atad: DMA setup of 00:10.0 next: 0x4a=0x20 0x4b=0xc1 0x53=0x89 to 0x4a=0x20 0x4b=0xc9 0x53=0x89
+6,120,9181291,-;usbd-0f: ohci 00:0f.0: endpoint 1.0 (Control) halted: TD 0x2690900 stall (code 4), info 0x43100000 errors 0, 0 of 0 bytes, buffer at 0x0, head 0x2690923 tail 0x2690920; 0 more TDs of the transfer dropped
+6,121,9197275,-;oscar-seat-inject: seat-inject: serving seat/inject (run 1)
+6,122,9251769,-;usbd-14: ohci 00:14.0 port 1: address 1, 2109:2817, full speed, hub
+6,123,9262265,-;usbd-0f: disk: UFI command 00: sense [70, 00, 06, 00, 00, 00, 00, 0a, 00, 00, 00, 00, 29, 00]
+6,124,9262775,-;usbd-0f: disk: command 00 of 0 bytes failed
+6,125,9270159,-;radeond: radeond: video BIOS for 1002:4c59, 64 KiB
+6,126,9270979,-;radeond: radeond: BIOS PLL: reference 27000 kHz, divider 60, VCO 120000-350000 kHz, input 400-30000 kHz
+6,127,9285492,-;radeond: radeond: BIOS left LVDS_GEN_CNTL 0x083dffa1, CRTC_GEN_CNTL 0x03000600, PLL dividers 8/77/4 (64969 kHz), 800x600 at 64969 kHz, 1688 x 640, syncs 1200-1312 and 604-610, 60.138 Hz
+6,128,9305966,-;radeond: radeond: BIOS left FP_HORZ_STRETCH 0x00000000, FP_VERT_STRETCH 0x00000000: not stretching
+6,129,9309999,-;usbd-0f: disk: no medium; skipping empty reader
+6,130,9315157,-;radeond: radeond: panel table: "1280x600", 1280x600, dividers Some(Dividers { reference: 8, feedback: 77, post: 4 })
+6,131,9317328,-;radeond: radeond: the BIOS shows 800x600 unscaled in the middle of the table's timing
+6,132,9326125,-;radeond: radeond: panel mode from the table: 1280x600 at 65000 kHz, 1688 x 640, syncs 1432-1544 and 604-610, 60.167 Hz
+6,133,9326229,-;radeond: radeond: the BIOS's mode differs from the table's
+6,134,9326802,-;radeond: radeond: the panel shows 18 bits: LVDS_GEN_CNTL's frame modulation 4 grey levels, panel format 0; the panel table's setup word 0x00030200: frame modulation 4 grey levels, panel format 0
+6,135,9344814,-;i8042d: pointing device: reporting
+6,136,9345292,-;i8042d: ready: run 1, keyboard, pointing device
+6,137,9348535,-;usbd-0f: ohci 00:0f.0: 1 devices, 1 endpoints, 0 hubs, 67 descriptors, 5 DMA buffers (172 KiB)
+6,138,9502143,-;atad: DMA on 00:10.0 (10b9:5229 revision 0xc4), bus-master ports 0x1400: ALi M5229 set up as pata_ali does, 0x4a=0x20 0x4b=0xc1 0x53=0x89 set to 0x4a=0x20 0x4b=0xc9 0x53=0x89; an 80-wire cable, Ultra DMA up to 5; 255 sectors to a command through 0x2e80000, PRD table at 0x2ea0000
+6,139,9504692,-;unix-netd: netd: Netstack3 ready
+6,140,9514334,-;pcid: pcid: 00:0a.0 interrupts on line 9
+6,141,9516166,-;mb86393d: mb86393: MB86393 at 00:0a.0 (subsystem 80ec104d, the C1MSX's), ports 0x2000, window 0xe8200000, line 9; command 0x0000 from the BIOS; power management at 0x40, in D0
+6,142,9579509,-;audiod: audiod: ALi M5451 revision 02 at 00:06.0, subsystem 80ec104d, ports 0x1800; link control 0xe20840aa, SCTRL 0x03014000 (primary codec ready)
+6,143,9606021,-;mb86393d: mb86393: camera service ready; the chip and the module stay off until a client starts the camera
+6,144,9609341,-;pcid: pcid: firmware writes 00:12.0 0xe0/4 = 0x24c00000 (118 reads so far)
+6,145,9622533,-;audiod: audiod: codec 594d4803 (Yamaha YMF753), capabilities 0x0040, extended 0x0604, master 31 steps, headphone none, every section ready
+6,146,9623115,-;pcid: pcid: 00:06.0 interrupts on line 9
+6,147,9639772,-;pcid: pcid: firmware writes 00:00.0 0xa8/1 = 0x1 (120 reads so far)
+6,148,9647400,-;pcid: pcid: firmware writes 00:00.0 0xa8/1 = 0x1 (121 reads so far)
+6,149,9651513,-;acpid: acpid: uACPI[3] namespace initialization done in 593ms: 48 devices, 1 thermal zones
+6,150,9651588,-;acpid: acpid: device namespace initialized
+6,151,9669603,-;audiod: service ready
+6,152,9673515,-;acpid: acpid: uACPI[3] PNP0C0C power-button Notify handler installed
+6,153,9727535,-;atad: master: controller timing for Ultra DMA 5: 0x54=0x09 0x56=0x0f set to 0x54=0x08 0x56=0x0f
+6,154,9735333,-;atad: master: Ultra DMA 5 next: 131072 sectors from sector 0 by DMA, checked against programmed I/O
+6,155,9747798,-;acpid: acpid: lid \_SB_.LID_: open
+6,156,9748774,-;usbd-0f: ohci 00:0f.0 port 2: address 2, 044e:3001, full speed, 0 supported HID interface(s), Bluetooth HCI
+6,157,9772729,-;usbd-0f: ohci 00:0f.0 port 2: Bluetooth HCI on hci: 044e:3001 release 1.19, interface 0, events 0x81 (16 bytes every 1 ms), ACL 0x82 in / 0x2 out (64 bytes), DMA 5424 bytes
+6,158,9775108,-;usbd-0f: ohci 00:0f.0: 2 devices, 5 endpoints, 0 hubs, 79 descriptors, 7 DMA buffers (184 KiB)
+6,159,9775185,-;usbd-0f: input ready
+6,160,9777662,-;btd: btd: controller arrived: 044e:3001 release 1.19, USB full speed
+6,161,9784997,-;usbd-0f: ohci 00:0f.0 root port 1: 0x10101 -> 0x103 (connected, enabled, powered)
+6,162,9785148,-;usbd-0f: ohci 00:0f.0 root port 2: 0x10101 -> 0x103 (connected, enabled, powered)
+6,163,9786769,-;btd: btd: controller arrived: 044e:3001 release 1.19, USB full speed
+6,164,9857181,-;radeond: radeond: set 1280x600, 16 bits, pitch 1280, at 0x686000 of 8388608 bytes of video memory
+6,165,9868117,-;radeond: radeond: cursor: 7 shapes at 0x66a000, shown from the window server's first frame
+6,166,9874587,-;radeond: radeond: engine: a heap of 4692 KiB at 0x1d5000, below the cursor; video memory at 0x0 for the engine (MC_FB_LOCATION 0xffff0000)
+6,167,9875497,-;radeond: radeond: 1002:4c59 at 00:0c.0, run 1
+6,168,9896647,-;acpid: acpid: EC read 0xa4: answered in 37.295 ms
+6,169,9942884,-;acpid: acpid: battery \_SB_.PCI0.ISA_.EC0_.BAT1 adapter \_SB_.PCI0.ISA_.EC0_.ACAD: Snapshot { valid: 1287, flags: 1280, started_ns: 9747848578, finished_ns: 9942550638, generation: 4294967297, capacity_percent: 100, voltage_mv: 12545, current_ma: 7, temperature_mc: 0, full_charge_mah: 0, design_charge_mah: 0 }
+6,170,10005054,-;acpid: acpid: thermal zone \_TZ.ATF0: 50.9 C (critical 89.9 C)
+6,171,10036448,-;unixd: dropbear: [144] Dec 15 04:03:07 Not backgrounding
+6,172,10103978,-;acpid: acpid: SPIC \_SB_.PCI0.ISA_.SPIC at 0x1080 on line 11 (edge); Bluetooth off
+6,173,10104273,-;acpid: acpid: firmware ready (run 1): 121 PCI configuration reads and 8 writes so far, all through pcid
+6,174,10107918,-;usbd-0f: ohci 00:0f.0 root port 2: 0x103 -> 0x30100 (powered, connection changed, enable changed)
+6,175,10109434,-;acpid: acpid: SPIC 0x2f kind 0x05: None
+6,176,10115371,-;powerd: powerd: battery 100% 12545 mV 7 mA, adapter online, charging
+6,177,10117944,-;acpid: acpid: SPIC 0x2f kind 0x04: None
+6,178,10118787,-;btd: btd: acpid says the module's power is off
+6,179,10124531,-;powerd: powerd: ACPI sample Snapshot { valid: 1287, flags: 1280, started_ns: 9747848578, finished_ns: 9942550638, generation: 1, capacity_percent: 100, voltage_mv: 12545, current_ma: 7, temperature_mc: 0, full_charge_mah: 0, design_charge_mah: 0 }
+6,180,10137288,-;usbd-0f: bluetooth on hci: 044e:3001 removed; Gone sent; hci waits for the next controller
+6,181,10140548,-;btd: btd: controller left
+6,182,10140848,-;btd: btd: status: power off
+6,183,10157345,-;usbd-0f: ohci 00:0f.0 port 2: address 2 removed
+6,184,10157928,-;usbd-0f: ohci 00:0f.0: 1 devices, 1 endpoints, 0 hubs, 67 descriptors, 5 DMA buffers (172 KiB)
+6,185,10158172,-;usbd-0f: ohci 00:0f.0 root port 2: 0x30100 -> 0x100 (powered)
+6,186,10458607,-;usbd-14: ohci 00:14.0 port 1: hub with 5 ports ready
+6,187,10684565,-;usbd-14: ohci 00:14.0 port 1.2: address 2, 058f:6387, full speed, 0 supported HID interface(s), mass storage
+6,188,10709119,-;usbd-14: disk: command 00 of 0 bytes failed
+6,189,10847796,-;usbd-14: disk: 1968128 blocks of 512 bytes (961 MiB)
+6,190,10853799,-;usbd-14: ohci 00:14.0: 2 devices, 5 endpoints, 1 hubs, 75 descriptors, 6 DMA buffers (176 KiB)
+6,191,11035072,-;usbd-14: ohci 00:14.0 port 1.3: address 3, 0b95:1790, full speed, 0 supported HID interface(s), AX88179 Ethernet
+6,192,12078571,-;usbd-14: ohci 00:14.0 port 1.3: AX88179 Ethernet (unproven driver) on ethernet, MAC f8:e4:3b:ea:49:bb, set up in 1013 ms, bulk packets 64 in / 64 out
+6,193,12081007,-;unix-netd: netd: first NIC [f8, e4, 3b, ea, 49, bb] MTU 1500 link Link { up: false, mbps: 0 }
+6,194,12091658,-;usbd-14: ohci 00:14.0: 3 devices, 9 endpoints, 1 hubs, 98 descriptors, 9 DMA buffers (244 KiB)
+6,195,12193482,-;usbd-14: ohci 00:14.0 port 1.4: address 4, 1d6b:0104, full speed, 0 supported HID interface(s), CDC-ECM Ethernet (configuration 1)
+6,196,12199556,-;usbd-14: ohci 00:14.0 port 1.4: CDC-ECM Ethernet on ethernet2, MAC 02:56:41:49:4f:02, configuration 1, data interface 1 alternate 1, bulk packets 64 in / 64 out, notifications 16 bytes every 32 ms, set up in 5 ms
+6,197,12202694,-;unix-netd: netd: link 2 NIC [02, 56, 41, 49, 4f, 02] MTU 1500 link Link { up: false, mbps: 0 }
+6,198,12207777,-;usbd-14: ohci 00:14.0: 4 devices, 13 endpoints, 1 hubs, 115 descriptors, 12 DMA buffers (272 KiB)
+6,199,12247810,-;usbd-14: cdc-ecm on ethernet2: link up, 12 Mb/s (the adapter's notification)
+6,200,12250660,-;unix-netd: netd: NIC [02, 56, 41, 49, 4f, 02] link Link { up: false, mbps: 0 } -> Link { up: true, mbps: 12 }
+6,201,12269589,-;unix-netd: netd: NIC [02, 56, 41, 49, 4f, 02] first OETH ARP RX observed Arp { operation: 1, sender_mac: [2, 86, 65, 73, 79, 1], sender_ip: [192, 168, 78, 1], target_mac: [0, 0, 0, 0, 0, 0], target_ip: [192, 168, 78, 28] }
+6,202,12287339,-;usbd-14: cdc-ecm on ethernet2: speed 9728000 b/s down, 9728000 b/s up
+6,203,12287437,-;usbd-14: cdc-ecm on ethernet2: link up, 9 Mb/s (the adapter's notification)
+6,204,12289381,-;unix-netd: netd: NIC [02, 56, 41, 49, 4f, 02] link Link { up: true, mbps: 12 } -> Link { up: true, mbps: 9 }
+6,205,12299699,-;usbd-14: ohci 00:14.0 port 1.5: address 5, 2109:8817, full speed, 0 supported HID interface(s)
+6,206,12300372,-;usbd-14: ohci 00:14.0 port 1.5: address 5: class 11/00/00, interfaces 11/00/00: nothing here drives it
+6,207,12300591,-;usbd-14: ohci 00:14.0: 5 devices, 14 endpoints, 1 hubs, 117 descriptors, 13 DMA buffers (276 KiB)
+6,208,12300688,-;usbd-14: ohci 00:14.0: 5 devices, 14 endpoints, 1 hubs, 117 descriptors, 13 DMA buffers (276 KiB)
+6,209,12300753,-;usbd-14: input ready
+6,210,12304451,-;usbd-14: ohci 00:14.0 root port 1: 0x10101 -> 0x103 (connected, enabled, powered)
+6,211,15274277,-;unix-netd: netd: NIC [02, 56, 41, 49, 4f, 02] first OETH ARP TX delivered to driver Arp { operation: 1, sender_mac: [2, 86, 65, 73, 79, 2], sender_ip: [0, 0, 0, 0], target_mac: [0, 0, 0, 0, 0, 0], target_ip: [192, 168, 78, 28] }
+6,212,15303364,-;usbd-14: ax88179 on ethernet: link up, 1000 Mb/s
+6,213,15304183,-;unix-netd: netd: NIC [f8, e4, 3b, ea, 49, bb] link Link { up: false, mbps: 0 } -> Link { up: true, mbps: 1000 }
+6,214,15341004,-;unix-netd: netd: NIC [f8, e4, 3b, ea, 49, bb] announced [192, 168, 77, 2] (1 of 3)
+6,215,15343668,-;unix-netd: netd: NIC [f8, e4, 3b, ea, 49, bb] first OETH ARP TX delivered to driver Arp { operation: 1, sender_mac: [248, 228, 59, 234, 73, 187], sender_ip: [192, 168, 77, 2], target_mac: [0, 0, 0, 0, 0, 0], target_ip: [192, 168, 77, 2] }
+6,216,15511686,-;unix-netd: netd: NIC [f8, e4, 3b, ea, 49, bb] first OETH ARP RX observed Arp { operation: 1, sender_mac: [100, 75, 240, 26, 127, 195], sender_ip: [0, 0, 0, 0], target_mac: [0, 0, 0, 0, 0, 0], target_ip: [192, 168, 77, 1] }
+6,217,16292091,-;unix-netd: netd: DHCP bound 192.168.78.28/24 from 192.168.78.1 for 43200 s on link 2
+6,218,16293210,-;unix-netd: netd: DNS server 192.168.78.1
+6,219,16305547,-;unix-netd: netd: NIC [02, 56, 41, 49, 4f, 02] announced [192, 168, 78, 28] (1 of 3)
+6,220,17158983,-;unix-netd: netd: NIC [f8, e4, 3b, ea, 49, bb] 5077 ms: rx 18 tx 4 dropped 0 blocked 0 foreign tx 0 rx 0
+6,221,17164055,-;usbd-14: ax88179 on ethernet: 5085 ms: rx 19 tx 4 bad 0 dropped 0 zlp 0 largest 1505 in / 94 out
+6,222,17264411,-;usbd-14: cdc-ecm on ethernet2: 5064 ms: rx 27 tx 4 bad 0 dropped 0 zlp 0 largest 342 in / 342 out
+6,223,17340637,-;unix-netd: netd: NIC [f8, e4, 3b, ea, 49, bb] announced [192, 168, 77, 2] (2 of 3)
+6,224,17342475,-;unix-netd: netd: NIC [02, 56, 41, 49, 4f, 02] 5138 ms: rx 25 tx 4 dropped 15 blocked 0 foreign tx 0 rx 0
+6,225,18302222,-;unix-netd: netd: NIC [02, 56, 41, 49, 4f, 02] announced [192, 168, 78, 28] (2 of 3)
+6,226,19340796,-;unix-netd: netd: NIC [f8, e4, 3b, ea, 49, bb] announced [192, 168, 77, 2] (3 of 3)
+6,227,20302411,-;unix-netd: netd: NIC [02, 56, 41, 49, 4f, 02] announced [192, 168, 78, 28] (3 of 3)
+6,228,22134410,-;unixd: unixd: remote login reported to powerd
+6,229,22134666,-;powerd: powerd: a remote login reached this session
+6,230,22233366,-;usbd-14: ax88179 on ethernet: 5069 ms: rx 33 tx 5 bad 0 dropped 0 zlp 0 largest 1505 in / 82 out
+6,231,22269968,-;unixd: dropbear: [149] Dec 15 04:03:19 Child connection from 192.168.77.1:60646
+6,232,22285356,-;unix-netd: netd: NIC [f8, e4, 3b, ea, 49, bb] 5126 ms: rx 34 tx 5 dropped 0 blocked 0 foreign tx 0 rx 0
+6,233,22333895,-;usbd-14: cdc-ecm on ethernet2: 5069 ms: rx 4 tx 2 bad 0 dropped 0 zlp 0 largest 284 in / 60 out
+6,234,22386215,-;unix-netd: netd: NIC [02, 56, 41, 49, 4f, 02] 5044 ms: rx 4 tx 2 dropped 3 blocked 0 foreign tx 0 rx 0
+6,235,23310166,-;unixd: dropbear: [149] Dec 15 04:03:20 Couldn't create new file /etc/dropbear/dropbear_ed25519_host_key.tmp149: Resource temporarily unavailable
+6,236,23372634,-;unixd: dropbear: [149] Dec 15 04:03:20 Exit before auth from <192.168.77.1:60646>: Couldn't read or generate hostkey /etc/dropbear/dropbear_ed25519_host_key
+6,237,23896443,-;atad: master: Ultra DMA 5 proven: 131072 sectors by DMA match programmed I/O byte for byte; DMA 1072604 us (62566 kB/s), programmed I/O 11113780 us (6038 kB/s)
+6,238,23896571,-;atad: master: writes by DMA next: the first 32768 sectors each read back in programmed I/O before the request is answered
+6,239,23896697,-;atad: run 1, channel at 0x1f0 and 0x3f6, line 14
+6,240,23897699,-;atad: master: TOSHIBA MK8026GAX 652S0110T firmware PA001G: 156301488 sectors of 512 bytes, 28-bit addresses, 16 sectors to a data block, write cache on, Ultra DMA 5
+6,241,23897763,-;atad: slave: no device
+6,242,23898099,-;filedisk: filedisk: disk ready: RESET acknowledged after 14744 ms
+6,243,24085589,-;filedisk: filedisk: partition 5: NTFS, holds /dross/data.img
+6,244,24086729,-;filedisk: filedisk: run 1, generation 0x100000001: serving /dross/data.img writable: partition 5 (NTFS 3.1, 4096-byte clusters, MFT record 76): 268435456 bytes in 1 pieces, 1 on the disk; a new window of 1024 KiB
+6,245,24116012,-;filedisk: filedisk: partition 5: NTFS, holds /dross/boot.img
+6,246,24118597,-;filedisk: filedisk: run 1, generation 0x100000001: serving /dross/boot.img writable: partition 5 (NTFS 3.1, 4096-byte clusters, MFT record 78): 268435456 bytes in 2 pieces, 2 on the disk; a new window of 1024 KiB
+6,247,24330630,-;filedisk: filedisk: partition 1: NTFS, holds /WINDOWS/system32/drivers/SONYMCAP.DAT
+6,248,24331188,-;filedisk: filedisk: copying /WINDOWS/system32/drivers/SONYMCAP.DAT on request: partition 1 (NTFS 3.1, 4096-byte clusters, MFT record 13226): 171392 bytes in 1 pieces, 1 on the disk
+6,249,24357863,-;filedisk: filedisk: partition 5: NTFS, holds /dross/boot.img
+6,250,24359488,-;filedisk: filedisk: run 1, generation 0x100000001: serving /dross/boot.img as a read-only view: partition 5 (NTFS 3.1, 4096-byte clusters, MFT record 78): 268435456 bytes in 2 pieces, 2 on the disk; a new window of 64 KiB
+6,251,24432623,-;fsd: no GPT: the filesystem is the whole disk
+6,252,24433852,-;fsd: ext4: state 0x1 errors 0x1 incompat 0x2c2 ro_compat 0x46b compat 0x3c last_orphan 0 mounts 103
+6,253,24651550,-;fsd: ext4 ready
+6,254,24770243,-;init: wait fsready 60000: Ok("ready")
+6,255,24872309,-;init: /bin/busybox mkdir -p /disk/.ssh exited with Ok(0)
+6,256,24950233,-;init: /bin/busybox mkdir -p /disk/oscar/bin/3 /disk/home exited with Ok(0)
+6,257,25070240,-;unixd: busybox: /etc/user-data.sh: cd: line 5: can't cd to /usr/share/dross/user-data: No such file or directory
+6,258,25215622,-;boot-image: boot-image: dross/boot.bin, 36100 KiB at byte 6611456 of the volume in 5 runs: 20 paged files, 6009 KiB
+6,259,25216174,-;boot-image: boot-image: 2 clients; a fault reads 64 KiB
+6,260,25387052,-;init: transmeta-guard-save exited with Ok(0)
+6,261,25387381,-;init: require cms-saved 10000 7361766564: Ok("saved")
+6,262,25450115,-;oscar-resourced: resourced: serving 6 files
+6,263,25455371,-;oscar-resourced: resourced: 20 fonts from boot-image
+6,264,25465788,-;oscar-windowd: windowd: 1280x600 scale 1
+6,265,25511233,-;oscar-telemetryd: telemetryd: serving snapshots
+6,266,25543753,-;oscar-windowd: windowd: display 1280x600 stride 1280 px, offset 0, scanout at 0x40011000, 1536000 bytes, 16 bits, scalar copies, mmx conversion/fill
+6,267,25607930,-;oscar-windowd: windowd: seat writer 0842b2a1 run 1: released 0 held
+6,268,25612143,-;oscar-windowd: windowd: seat writer 04c8782f run 1: released 0 held
+6,269,25613793,-;oscar-windowd: windowd: engine: a heap of 4692 KiB at 16 bits, surfaces at multiples of 1024 bytes, pitches of 64
+6,270,25618561,-;oscar-windowd: windowd: seat writer 56d79e65 run 1: released 0 held
+6,271,25623458,-;oscar-windowd: windowd: seat writer 1ee27afe run 1: released 0 held
+6,272,25629223,-;oscar-windowd: windowd: seat writer fc73b3ea run 1: released 0 held
+6,273,25633858,-;oscar-windowd: windowd: seat writer b151d996 run 1: released 0 held
+6,274,25740750,-;oscar-windowd: windowd: first frame on the display at 25740 ms
+6,275,25759191,-;sched: cpu0 rescheduled 6.5 ms after its timer (unixd, last system call 1073741898)
+6,276,25771899,-;boot-update: boot-update: partition of 524288 blocks of 512 bytes
+6,277,25925452,-;oscar-tray: tray: started
+6,278,25984125,-;oscar-tray: tray: camera
+6,279,26012790,-;oscar-tray: tray: microphone
+6,280,26026672,-;oscar-settingsd: settingsd: store read
+6,281,26045034,-;oscar-tray: tray: power
+6,282,26081815,-;oscar-tray: tray: network
+6,283,26096906,-;oscar-settingsd: settingsd: timezone America/Los_Angeles
+6,284,26097713,-;oscar-settingsd: settingsd: clock 24
+6,285,26099496,-;oscar-tray: tray: battery Some(Battery { percent: 100, power: Charging })
+6,286,26099650,-;oscar-tray: tray: wired Some(Wired { up: true, address: Some([192, 168, 77, 2]) })
+6,287,26103620,-;oscar-settingsd: settingsd: layout us
+6,288,26113155,-;oscar-settingsd: settingsd: key-repeat-delay 500
+6,289,26126398,-;oscar-settingsd: settingsd: key-repeat-rate 30
+6,290,26126839,-;oscar-settingsd: settingsd: pointer-speed 5
+6,291,26130906,-;oscar-settingsd: settingsd: natural-scroll 0
+6,292,26161025,-;oscar-settingsd: settingsd: serving
+6,293,26232486,-;unixd: logd: /disk/log/kernel.log, a new boot after record -1
+6,294,26930736,-;boot-update: boot-update: a trial start; confirming when init reports booted OK
+6,295,27103077,-;powerd: powerd: cpu window 0-100% performance, on Charger; 867 MHz 1300 mV
+6,296,27106488,-;init: service oscar-launcher: the shipped /oscar/bin/3/oscar-launcher (from 6db123e30891cfb0c0e849f5b357f0e22238d9ff, shipped before this image was built) is retired; running the image's
+6,297,27110765,-;oscar-launcher: launcher: 1 programs in programs-pack
+6,298,27218384,-;oscar-launcher: launcher: the image's disk programs: images/ba5798cbb7cf1a43128cd590b2b2606d/programs, 20 programs
+6,299,27236361,-;oscar-launcher: launcher: lists terminal notepad scrawl recorder six oscar-chat lichess webb3 rag python controls gps settings resource-monitor camera photobooth doom
+6,300,27239144,-;oscar-launcher: launcher: 17 programs
+6,301,27243746,-;usbd-14: ax88179 on ethernet: 5009 ms: rx 13 tx 9 bad 0 dropped 0 zlp 0 largest 1514 in / 620 out
+6,302,27290287,-;oscar-launcher: launcher: started oscar-term
+6,303,27336345,-;oscar-resourced: resourced: shares fonts/NotoSans-Bold.ttf from its pack
+6,304,27344271,-;usbd-14: cdc-ecm on ethernet2: 5010 ms: rx 1 tx 0 bad 0 dropped 0 zlp 0 largest 70 in / 0 out
+6,305,27364199,-;oscar-resourced: resourced: shares fonts/NotoSans-Regular.ttf from its pack
+6,306,27394063,-;oscar-resourced: resourced: shares fonts/NotoSansMono-Bold.ttf from its pack
+6,307,27422888,-;oscar-resourced: resourced: shares fonts/NotoSansMono-Regular.ttf from its pack
+6,308,27441023,-;oscar-resourced: resourced: shares fonts/IBMPlexMono-Bold.ttf from boot-image
+6,309,27494950,-;oscar-resourced: resourced: shares fonts/IBMPlexMono-BoldItalic.ttf from boot-image
+6,310,27543949,-;oscar-resourced: resourced: shares fonts/IBMPlexMono-Italic.ttf from boot-image
+6,311,27582795,-;oscar-resourced: resourced: shares fonts/IBMPlexMono-Regular.ttf from boot-image
+6,312,27608618,-;oscar-resourced: resourced: shares fonts/NotoEmoji-Regular.ttf from boot-image
+6,313,27687832,-;oscar-resourced: resourced: shares fonts/NotoSans-BoldItalic.ttf from boot-image
+6,314,27760618,-;oscar-resourced: resourced: shares fonts/NotoSans-Italic.ttf from boot-image
+6,315,27826833,-;oscar-resourced: resourced: shares fonts/NotoSansArabic-Regular.ttf from boot-image
+6,316,27858954,-;oscar-resourced: resourced: shares fonts/NotoSansDevanagari-Regular.ttf from boot-image
+6,317,27908055,-;oscar-resourced: resourced: shares fonts/NotoSansHebrew-Regular.ttf from boot-image
+6,318,27930154,-;oscar-resourced: resourced: shares fonts/NotoSansSymbols2-Regular.ttf from boot-image
+6,319,28013187,-;oscar-resourced: resourced: shares fonts/NotoSansThai-Regular.ttf from boot-image
+6,320,28028432,-;oscar-resourced: resourced: shares fonts/texgyreheros-bold.otf from boot-image
+6,321,28054764,-;oscar-resourced: resourced: shares fonts/texgyreheros-bolditalic.otf from boot-image
+6,322,28087258,-;oscar-resourced: resourced: shares fonts/texgyreheros-italic.otf from boot-image
+6,323,28111493,-;oscar-resourced: resourced: shares fonts/texgyreheros-regular.otf from boot-image
+6,324,28131049,-;oscar-resourced: resourced: shares fonts/texgyretermes-bold.otf from boot-image
+6,325,28156050,-;oscar-resourced: resourced: shares fonts/texgyretermes-bolditalic.otf from boot-image
+6,326,28173696,-;oscar-resourced: resourced: shares fonts/texgyretermes-italic.otf from boot-image
+6,327,28194610,-;oscar-resourced: resourced: shares fonts/texgyretermes-regular.otf from boot-image
+6,328,29116904,-;unix-netd: netd: NIC [f8, e4, 3b, ea, 49, bb] 6831 ms: rx 13 tx 9 dropped 0 blocked 0 foreign tx 0 rx 0
+6,329,29117124,-;unix-netd: netd: NIC [02, 56, 41, 49, 4f, 02] 6730 ms: rx 1 tx 0 dropped 1 blocked 0 foreign tx 0 rx 0
+6,330,29360068,-;sched: cpu0 rescheduled 35.2 ms after its timer (unixd, last system call 1073741880)
+6,331,29503052,-;unixd: dropbear: [240] Dec 15 04:03:26 Child connection from 192.168.77.1:60649
+6,332,31045044,-;unixd: busybox: booted-ok: the launcher is running and SSH is listening
+6,333,31055174,-;init: /bin/busybox sh /etc/booted-ok.sh exited with Ok(0)
+6,334,31072062,-;init: send trialbooted ok: Ok(())
+6,335,31113794,-;unixd: busybox: DROSS_SOURCE_SHA=ccf97e700887bb4fb605a3ba34d38efac87d18e4
+6,336,31115459,-;init: /bin/busybox echo DROSS_SOURCE_SHA=ccf97e700887bb4fb605a3ba34d38efac87d18e4 exited with Ok(0)
+6,337,31162602,-;unixd: busybox: i586
+6,338,31164514,-;init: /bin/busybox uname -m exited with Ok(0)
+6,339,31229810,-;unixd: dropbear: [240] Dec 15 04:03:28 Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:E9tjRlOEk6VnFIDc0pJTMG7KwNrT0HtYDepntvSFeAg from 192.168.77.1:60649
+6,340,31879363,-;unixd: dropbear: [240] Dec 15 04:03:28 Exit (root) from <192.168.77.1:60649>: Disconnect received
+6,341,31974940,-;boot-update: boot-update: trial confirmed
+6,342,31987626,-;ali-watchdog: ali-watchdog: trial confirmed; the timer is stopped (0xcc 0x00000080)
+6,343,32132810,-;boot-update: boot-update: nothing pending
+6,344,32137568,-;oscar-tray: tray: settings
+6,345,32142536,-;oscar-tray: tray: volume Some(Volume { level: 50, muted: false })
+6,346,32289965,-;usbd-14: ax88179 on ethernet: 5047 ms: rx 35 tx 32 bad 0 dropped 0 zlp 0 largest 1514 in / 620 out
+6,347,32623176,-;boot-update: boot-update: ok Status { boot: Some(36966400), previous: Some(36720640), next: None, rollback: false, trial: false, boot_sha256: Some("4fb15367752aac6fdb0a4302ecf228491aea81507460574dfca97ceee552bcd9"), previous_sha256: Some("aeab95a0ee0f429cc14a16bf9f6a88b531861fc55dc52e55c9315b073e935712"), trial_id: None }
+6,348,34361881,-;boot-image: boot-image: 108 faults, 6060 KiB read, 7275 us each on average, the slowest 38978 us (64 KiB a fault)
+6,349,35148836,-;unix-netd: netd: NIC [f8, e4, 3b, ea, 49, bb] 6031 ms: rx 35 tx 32 dropped 0 blocked 0 foreign tx 0 rx 0
+6,350,36887018,-;unixd: dropbear: [279] Dec 15 04:03:33 Child connection from 192.168.77.1:60652
+6,351,37297860,-;usbd-14: ax88179 on ethernet: 5008 ms: rx 17 tx 15 bad 0 dropped 0 zlp 0 largest 1514 in / 620 out
+6,352,37440586,-;unixd: dropbear: [279] Dec 15 04:03:34 Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:E9tjRlOEk6VnFIDc0pJTMG7KwNrT0HtYDepntvSFeAg from 192.168.77.1:60652
+6,353,37811500,-;unixd: dropbear: [279] Dec 15 04:03:34 Exit (root) from <192.168.77.1:60652>: Disconnect received
+6,354,37871801,-;unixd: dropbear: [305] Dec 15 04:03:34 Child connection from 192.168.77.1:60653
+6,355,38410145,-;unixd: dropbear: [305] Dec 15 04:03:35 Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:E9tjRlOEk6VnFIDc0pJTMG7KwNrT0HtYDepntvSFeAg from 192.168.77.1:60653
+6,356,41173606,-;unix-netd: netd: NIC [f8, e4, 3b, ea, 49, bb] 6024 ms: rx 91 tx 97 dropped 0 blocked 0 foreign tx 0 rx 0
+6,357,41174314,-;unix-netd: netd: NIC [02, 56, 41, 49, 4f, 02] 6024 ms: rx 1 tx 0 dropped 1 blocked 0 foreign tx 0 rx 0

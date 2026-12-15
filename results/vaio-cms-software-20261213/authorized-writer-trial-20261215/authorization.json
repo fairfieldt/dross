@@ -1,0 +1,34 @@
+{
+  "authorization": "normal-0c-f1af4663df84cb1a746b6d7df0946dddad3c6571e79a59d726e05632eb2c7d8d-once",
+  "target": "vaio-cms-writer-authorized",
+  "consumed_utc": "20261215T055502Z",
+  "status": "completed-stock-restored",
+  "staged_utc": "20261215T060048Z",
+  "boot_sha256": "917ccae4d09e270ea62c353725cf7d8c53806c0feaa8b7fb747c1661061e13ce",
+  "trial": "917ccae4d09e270ea62c353725cf7d8c53806c0feaa8b7fb747c1661061e13ce-40",
+  "previous_sha256": "4fb15367752aac6fdb0a4302ecf228491aea81507460574dfca97ceee552bcd9",
+  "power": {
+    "valid": 1287,
+    "flags": 1280,
+    "started": 3380600366409,
+    "finished": 3380606448256,
+    "generation": 670,
+    "capacity": 100,
+    "voltage": 12542,
+    "age_ns": 46979633591
+  },
+  "boot_requested_utc": "20261215T060106Z",
+  "power_before_reboot": {
+    "valid": 1287,
+    "flags": 1280,
+    "started": 3739266989448,
+    "finished": 3739275758275,
+    "generation": 741,
+    "capacity": 100,
+    "voltage": 12541,
+    "age_ns": 51423010552
+  },
+  "completed_utc": "20261215T060633Z",
+  "writer_report": "transmeta-flash-first-write-gate-b1151f99a85934d90fb6d372a2e4deb4.txt",
+  "guardian_report": "transmeta-flash-rollback-guard-fe220cf2bc150d8915fadeaa6cdd4fa0.txt"
+}

@@ -1,0 +1,1068 @@
+
+$ DROSS_SOURCE_SHA=13fbb78a3b6def86f7f04f65f3712ca3fb57ac64  python3 i586/build-graph.py --platform vaio --out /storage/dross-build/builds/vaio-cms-writer-authorized/13fbb78a3b6d-20261215T055126Z/graph --source-sha 13fbb78a3b6def86f7f04f65f3712ca3fb57ac64 --cms-first-write authorized
+SOURCE_SHA=13fbb78a3b6def86f7f04f65f3712ca3fb57ac64
+   Compiling init v0.1.0 (/storage/dross-build/trees/vaio/dross/user/init)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1.24s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+   Compiling pcid v0.1.0 (/storage/dross-build/trees/vaio/dross/user/pcid)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1.52s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+warning: method `encode` is never used
+  --> user/usbd/src/storage.rs:79:12
+   |
+77 | impl Identity {
+   | ------------- method in this implementation
+78 |     /// For a restarted driver, which must refuse a different disk just as a replug does (`DiskHandover`).
+79 |     pub fn encode(&self) -> Vec<u8> {
+   |            ^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `usbd` (lib) generated 1 warning
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.05s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.05s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+   Compiling pcid v0.1.0 (/storage/dross-build/trees/vaio/dross/user/pcid)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.10s
+   Compiling pcid v0.1.0 (/storage/dross-build/trees/vaio/dross/user/pcid)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1.37s
+$ cargo build --locked --manifest-path desktop/Cargo.toml --release -Zjson-target-spec -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem --target /storage/dross-build/trees/vaio/dross/i586/i586-unknown-none.json --no-default-features -p oscar-camera-view -p oscar-chat -p oscar-ui-native -p oscar-file-chooser -p oscar-gps -p oscar-launcher -p oscar-lichess -p oscar-notepad -p oscar-photobooth -p oscar-rag -p oscar-recorder -p oscar-resource-monitor -p oscar-resources -p oscar-scrawl -p oscar-desktop-native -p oscar-settings -p oscar-settingsd -p oscar-six -p oscar-trash -p oscar-tray -p oscar-webb3 --features oscar-camera-view/app,oscar-chat/gui,oscar-desktop-native/native,oscar-file-chooser/native,oscar-gps/app,oscar-launcher/native,oscar-lichess/app,oscar-notepad/app,oscar-photobooth/app,oscar-rag/app,oscar-recorder/app,oscar-resource-monitor/app,oscar-resource-monitor/native,oscar-resources/native,oscar-scrawl/app,oscar-settings/app,oscar-settingsd/native,oscar-six/app,oscar-trash/app,oscar-tray/native,oscar-ui-native/native,oscar-webb3/app --bin oscar-camera-view --bin oscar-chat-gui --bin oscar-controls --bin oscar-file-chooser --bin oscar-gps --bin oscar-launcher --bin oscar-lichess --bin oscar-notepad --bin oscar-photobooth --bin oscar-rag --bin oscar-recorder --bin oscar-resource-monitor --bin oscar-resourced --bin oscar-scrawl --bin oscar-seat-inject --bin oscar-session --bin oscar-settings --bin oscar-settingsd --bin oscar-six --bin oscar-telemetryd --bin oscar-terminal --bin oscar-tray --bin oscar-webb3 --bin oscar-windowd
+   Compiling proc-macro2 v1.0.107
+warning: unused import: `GetFeature as _`
+  --> vendor/ring/src/aead/aes.rs:18:17
+   |
+18 |     cpu::{self, GetFeature as _},
+   |                 ^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `HTable`
+  --> vendor/ring/src/aead/gcm.rs:30:25
+   |
+30 |         use self::ffi::{HTable, Xi};
+   |                         ^^^^^^
+
+warning: unused import: `slice::AsChunks`
+  --> vendor/ring/src/aead/gcm/ffi.rs:17:16
+   |
+17 |     polyfill::{slice::AsChunks, ArraySplitMap},
+   |                ^^^^^^^^^^^^^^^
+
+warning: use of deprecated macro `prefixed_export`: `#[export_name]` creates problems and we will stop doing it.
+   --> vendor/ring/src/arithmetic/montgomery.rs:200:9
+    |
+200 |         prefixed_export! {
+    |         ^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: unused macro definition: `impl_get_feature`
+  --> vendor/ring/src/cpu.rs:18:14
+   |
+18 | macro_rules! impl_get_feature {
+   |              ^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_macros)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `HTable` is never constructed
+   --> vendor/ring/src/aead/gcm/ffi.rs:144:29
+    |
+144 | pub(in super::super) struct HTable {
+    |                             ^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `HTABLE_LEN` is never used
+   --> vendor/ring/src/aead/gcm/ffi.rs:155:7
+    |
+155 | const HTABLE_LEN: usize = 16;
+    |       ^^^^^^^^^^
+
+warning: trait `GetFeature` is never used
+  --> vendor/ring/src/cpu.rs:76:18
+   |
+76 | pub(crate) trait GetFeature<T> {
+   |                  ^^^^^^^^^^
+
+warning: constant `CAPS_STATIC` is never used
+   --> vendor/ring/src/cpu.rs:215:7
+    |
+215 | const CAPS_STATIC: u32 = featureflags::STATIC_DETECTED & !featureflags::FORCE_DYNAMIC_DETECTION;
+    |       ^^^^^^^^^^^
+
+warning: fields `values` and `cpu` are never read
+   --> vendor/ring/src/cpu.rs:169:9
+    |
+168 |     pub struct Values {
+    |                ------ fields in this struct
+169 |         values: u32,
+    |         ^^^^^^
+170 |         cpu: Features,
+    |         ^^^
+
+warning: methods `values` and `cpu` are never used
+   --> vendor/ring/src/cpu.rs:175:23
+    |
+173 |     impl Values {
+    |     ----------- methods in this implementation
+174 |         #[inline(always)]
+175 |         pub(super) fn values(&self) -> u32 {
+    |                       ^^^^^^
+...
+180 |         pub(super) fn cpu(&self) -> Features {
+    |                       ^^^
+
+warning: constant `FORCE_DYNAMIC_DETECTION` is never used
+   --> vendor/ring/src/cpu.rs:210:30
+    |
+210 |             pub(super) const FORCE_DYNAMIC_DETECTION: u32 = 0;
+    |                              ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `ring` (lib) generated 12 warnings (run `cargo fix --lib -p ring` to apply 3 suggestions)
+   Compiling quote v1.0.47
+   Compiling syn v3.0.9
+   Compiling synstructure v0.14.0
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling displaydoc v0.2.7
+   Compiling zerovec-derive v0.11.7
+   Compiling bytemuck_derive v1.12.1
+   Compiling calendrical_calculations v0.2.4
+   Compiling zerofrom v0.1.8
+   Compiling fixed_decimal v0.7.3
+   Compiling yoke v0.8.4
+   Compiling zerotrie v0.2.5
+   Compiling zerovec v0.11.9
+   Compiling bytemuck v1.25.2
+   Compiling font-types v0.12.7
+   Compiling read-fonts v0.41.0
+   Compiling tinystr v0.8.5
+   Compiling potential_utf v0.1.6
+   Compiling icu_pattern v0.5.1
+   Compiling icu_collections v2.4.0
+   Compiling icu_locale_core v2.4.0
+   Compiling icu_provider v2.4.0
+   Compiling icu_locale_fallback v2.4.0
+   Compiling icu_properties v2.4.0
+   Compiling icu_normalizer v2.4.0
+   Compiling icu_segmenter v2.4.0
+   Compiling icu_calendar v2.4.0
+   Compiling parley_data v0.12.0
+   Compiling icu_decimal v2.4.0
+   Compiling icu_plurals v2.4.0
+   Compiling icu_collator v2.4.0
+   Compiling icu_casemap v2.4.0
+   Compiling icu_time v2.4.0
+   Compiling icu_datetime v2.4.0
+   Compiling skrifa v0.44.0
+   Compiling harfrust v0.12.0
+   Compiling fontique v0.12.0
+   Compiling parley_engine v0.12.0
+   Compiling parley v0.12.0
+   Compiling oscar-text v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/text)
+   Compiling oscar-intl v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/intl)
+   Compiling oscar-ui v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/ui)
+   Compiling oscar-text-native v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/text-native)
+   Compiling oscar-chat-window v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/chat-window)
+   Compiling oscar-ui-gallery v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/ui-gallery)
+   Compiling oscar-image v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/image)
+   Compiling oscar-ui-native v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/ui-native)
+   Compiling oscar-panels v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/panels)
+   Compiling oscar-markdown v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/markdown)
+   Compiling oscar-term v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/term)
+   Compiling oscar-file-chooser v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/file-chooser)
+   Compiling oscar-camera-view v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/camera)
+   Compiling oscar-resource-monitor v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/resource-monitor)
+   Compiling oscar-launcher v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/launcher)
+   Compiling oscar-tray v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/tray)
+   Compiling oscar-settings v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/settings)
+   Compiling oscar-trash v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/trash)
+   Compiling oscar-six v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/six)
+   Compiling oscar-photobooth v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/photobooth)
+   Compiling oscar-rag v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/rag)
+   Compiling oscar-webb3 v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/webb3)
+   Compiling oscar-chat v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/chat)
+   Compiling oscar-lichess v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/lichess)
+   Compiling oscar-scrawl v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/scrawl)
+   Compiling oscar-gps v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/gps)
+   Compiling oscar-recorder v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/recorder)
+   Compiling oscar-notepad v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/notepad)
+warning: unused import: `owned::OwnedHandle`
+ --> notepad/src/bin/oscar-notepad.rs:9:35
+  |
+9 |     Handle, bootstrap::Bootstrap, owned::OwnedHandle, println, protocol::filesystem::Directory, sys,
+  |                                   ^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `oscar-notepad` (bin "oscar-notepad") generated 1 warning (run `cargo fix --bin "oscar-notepad" -p oscar-notepad` to apply 1 suggestion)
+warning: unused import: `owned::OwnedHandle`
+  --> rag/src/bin/oscar-rag.rs:29:5
+   |
+29 |     owned::OwnedHandle,
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `owned::OwnedHandle`
+  --> recorder/src/bin/oscar-recorder.rs:13:5
+   |
+13 |     owned::OwnedHandle,
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `owned::OwnedHandle`
+  --> six/src/bin/oscar-six.rs:13:5
+   |
+13 |     owned::OwnedHandle,
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `oscar-recorder` (bin "oscar-recorder") generated 1 warning (run `cargo fix --bin "oscar-recorder" -p oscar-recorder` to apply 1 suggestion)
+warning: `oscar-rag` (bin "oscar-rag") generated 1 warning (run `cargo fix --bin "oscar-rag" -p oscar-rag` to apply 1 suggestion)
+warning: unused import: `owned::OwnedHandle`
+  --> webb3/src/bin/oscar-webb3.rs:21:5
+   |
+21 |     owned::OwnedHandle,
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `oscar-six` (bin "oscar-six") generated 1 warning (run `cargo fix --bin "oscar-six" -p oscar-six` to apply 1 suggestion)
+warning: `oscar-webb3` (bin "oscar-webb3") generated 1 warning (run `cargo fix --bin "oscar-webb3" -p oscar-webb3` to apply 1 suggestion)
+    Finished `release` profile [optimized + debuginfo] target(s) in 21.19s
+oscar-toolkit e4784739656f6b4759090b1f072f4a92: 4299 KiB, 82 crates; oscar-camera-view 2344 -> 99 KiB, oscar-chat-gui 2520 -> 221 KiB, oscar-controls 4049 -> 232 KiB, oscar-file-chooser 3696 -> 135 KiB, oscar-gps 2253 -> 94 KiB, oscar-launcher 2540 -> 245 KiB, oscar-lichess 6196 -> 3842 KiB, oscar-notepad 2460 -> 135 KiB, oscar-photobooth 2595 -> 328 KiB, oscar-rag 4336 -> 1760 KiB, oscar-recorder 2269 -> 101 KiB, oscar-resource-monitor 2489 -> 133 KiB, oscar-resourced 56 -> 9 KiB, oscar-scrawl 4623 -> 889 KiB, oscar-seat-inject 43 -> 6 KiB, oscar-session 33 -> 9 KiB, oscar-settings 2793 -> 314 KiB, oscar-settingsd 125 -> 47 KiB, oscar-six 5154 -> 1478 KiB, oscar-telemetryd 41 -> 4 KiB, oscar-terminal 2316 -> 136 KiB, oscar-tray 2617 -> 201 KiB, oscar-webb3 7087 -> 3299 KiB, oscar-windowd 390 -> 34 KiB
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.04s
+target/i586-unknown-linux-musl/release/oscar-doom: 206127 instructions, 0 a Pentium lacks
+target/i586-unknown-linux-musl/release/oscar-scanoutcheck: 130612 instructions, 0 a Pentium lacks
+target/i586-unknown-linux-musl/release/oscar-windowcheck: 130606 instructions, 0 a Pentium lacks
+makeversionhdr.py: Warning: No git repo or tag info available, falling back to mpconfig.h version info.
+   Compiling oscar-python v0.1.0 (/storage/dross-build/trees/vaio/dross/user/python)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.19s
+/storage/dross-build/trees/vaio/dross/target/micropython/cargo/i586-unknown-none/release/oscar-python
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling syn v3.0.9
+   Compiling synstructure v0.14.0
+   Compiling displaydoc v0.2.7
+   Compiling zerovec-derive v0.11.7
+   Compiling bytemuck_derive v1.12.1
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling zerofrom v0.1.8
+   Compiling fixed_decimal v0.7.3
+   Compiling calendrical_calculations v0.2.4
+   Compiling yoke v0.8.4
+   Compiling zerotrie v0.2.5
+   Compiling zerovec v0.11.9
+   Compiling bytemuck v1.25.2
+   Compiling font-types v0.12.7
+   Compiling read-fonts v0.41.0
+   Compiling tinystr v0.8.5
+   Compiling potential_utf v0.1.6
+   Compiling icu_pattern v0.5.1
+   Compiling icu_collections v2.4.0
+   Compiling icu_locale_core v2.4.0
+   Compiling icu_provider v2.4.0
+   Compiling icu_locale_fallback v2.4.0
+   Compiling icu_properties v2.4.0
+   Compiling icu_normalizer v2.4.0
+   Compiling icu_segmenter v2.4.0
+   Compiling icu_calendar v2.4.0
+   Compiling icu_decimal v2.4.0
+   Compiling parley_data v0.12.0
+   Compiling icu_plurals v2.4.0
+   Compiling icu_time v2.4.0
+   Compiling icu_collator v2.4.0
+   Compiling icu_casemap v2.4.0
+   Compiling icu_datetime v2.4.0
+   Compiling skrifa v0.44.0
+   Compiling fontique v0.12.0
+   Compiling harfrust v0.12.0
+   Compiling parley_engine v0.12.0
+   Compiling parley v0.12.0
+   Compiling oscar-intl v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/intl)
+   Compiling oscar-text v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/text)
+   Compiling oscar-ui v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/ui)
+   Compiling oscar-text-native v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/text-native)
+   Compiling oscar-ui-native v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/ui-native)
+   Compiling oscar-term v0.1.0 (/storage/dross-build/trees/vaio/dross/desktop/term)
+    Finished `release` profile [optimized + debuginfo] target(s) in 9.74s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.04s
++ /storage/dross-build/trees/vaio/dross/unix/cc -O2 -static /storage/dross-build/trees/vaio/dross/unix/probe/main.c -o /storage/dross-build/trees/vaio/dross/unix/target/i586/unix-probe
++ /storage/dross-build/trees/vaio/dross/unix/cc -O2 -static /storage/dross-build/trees/vaio/dross/unix/probe/sigwait.c -o /storage/dross-build/trees/vaio/dross/unix/target/i586/sigwait-check
++ /storage/dross-build/trees/vaio/dross/unix/cc -O2 -static /storage/dross-build/trees/vaio/dross/unix/probe/teardown.c -o /storage/dross-build/trees/vaio/dross/unix/target/i586/teardown-check
++ /storage/dross-build/trees/vaio/dross/unix/cc -O2 -static /storage/dross-build/trees/vaio/dross/unix/probe/initctl.c -o /storage/dross-build/trees/vaio/dross/unix/target/i586/initctl
++ /storage/dross-build/trees/vaio/dross/unix/cc -O2 -static /storage/dross-build/trees/vaio/dross/unix/../linux/abi-test.c -o /storage/dross-build/trees/vaio/dross/unix/target/i586/linux-abi
++ zig cc -target x86-linux-musl -mcpu=pentium -O2 -shared -fPIC /storage/dross-build/trees/vaio/dross/linux/dyntest/lib.c -o /storage/dross-build/trees/vaio/dross/unix/target/i586/libdrosstest.so
++ zig build-exe -target x86-linux-musl -mcpu=pentium -dynamic -lc -O ReleaseSmall /storage/dross-build/trees/vaio/dross/linux/dyntest/main.c -femit-bin=/storage/dross-build/trees/vaio/dross/unix/target/i586/dyntest
++ ./configure --target=i586-linux-musl --disable-static
++ make -j8 -f Makefile -f /storage/dross-build/trees/vaio/dross/unix/musl-loader.mk LOADER=/storage/dross-build/trees/vaio/dross/unix/target/i586/ld-musl-i386.so.1 ZIG_TARGET=-target x86-linux-musl -mcpu=pentium /storage/dross-build/trees/vaio/dross/unix/target/i586/ld-musl-i386.so.1
++ make allnoconfig HOSTCC=cc
++ make oldconfig HOSTCC=cc
++ make -j8 HOSTCC=cc CC=/storage/dross-build/trees/vaio/dross/unix/cc ARCH=i586 AR=zig ar SKIP_STRIP=y
++ make busybox.links HOSTCC=cc CC=/storage/dross-build/trees/vaio/dross/unix/cc ARCH=i586
++ ./configure --host=i586-linux-musl --disable-zlib --disable-syslog --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx --enable-static
++ make -j8 PROGRAMS=dropbear dropbearkey dropbearconvert dbclient AR=zig ar RANLIB=zig ar s
++ cargo build --locked -p dross --target /storage/dross-build/trees/vaio/dross/i586/i586-unknown-none-softfloat.json -Zjson-target-spec -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem --release
+warning: unused import: `stats as retirement_stats`
+  --> kernel/src/memory.rs:20:97
+   |
+20 | pub(crate) use retirement::{pending as retirement_pending, safe_point as retirement_safe_point, stats as retirement_stats, finish as...
+   |                                                                                                 ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `placement::MOVES as PLACEMENT_MOVES`
+  --> kernel/src/sched.rs:67:9
+   |
+67 | pub use placement::MOVES as PLACEMENT_MOVES;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: use of deprecated method `core::sync::atomic::Atomic::<u16>::fetch_update`: renamed to `try_update` for consistency
+   --> kernel/src/memory.rs:243:52
+    |
+243 |     sharers(phys, false).is_some_and(|count| count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).is_ok())
+    |                                                    ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+243 -     sharers(phys, false).is_some_and(|count| count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).is_ok())
+243 +     sharers(phys, false).is_some_and(|count| count.try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).is_ok())
+    |
+
+warning: use of deprecated method `core::sync::atomic::Atomic::<u16>::fetch_update`: renamed to `try_update` for consistency
+   --> kernel/src/memory.rs:353:22
+    |
+353 |             if count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1)).is_err() {
+    |                      ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+353 -             if count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1)).is_err() {
+353 +             if count.try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1)).is_err() {
+    |
+
+warning: use of deprecated method `core::sync::atomic::Atomic::<u16>::fetch_update`: renamed to `try_update` for consistency
+   --> kernel/src/memory.rs:412:31
+    |
+412 |             if count.unwrap().fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).is_err() {
+    |                               ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+412 -             if count.unwrap().fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).is_err() {
+412 +             if count.unwrap().try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).is_err() {
+    |
+
+warning: use of deprecated method `core::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+  --> kernel/src/physical_dma.rs:80:10
+   |
+80 |         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+   |          ^^^^^^^^^^^^
+   |
+help: replace the use of the deprecated method
+   |
+80 -         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+80 +         .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+   |
+
+warning: variable does not need to be mutable
+    --> kernel/src/syscall.rs:2126:17
+     |
+2126 |             let mut allowed = dma::READ | dma::WRITE;
+     |                 ----^^^^^^^
+     |                 |
+     |                 help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `allocate` is never used
+  --> kernel/src/dma_noncached.rs:17:8
+   |
+17 | pub fn allocate(bytes: u64) -> Result<u64, Error> {
+   |        ^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `choose` is never used
+ --> kernel/src/dma_noncached_model.rs:9:8
+  |
+9 | pub fn choose(ram: &[(u64, u64)], blocked: &[(u64, u64)]) -> Option<u64> {
+  |        ^^^^^^
+
+warning: method `allocate` is never used
+  --> kernel/src/dma_noncached_model.rs:45:12
+   |
+36 | impl Pool {
+   | --------- method in this implementation
+...
+45 |     pub fn allocate(&mut self, pages: usize) -> Option<usize> {
+   |            ^^^^^^^^
+
+warning: method `present` is never used
+   --> kernel/src/mem/address_space.rs:728:12
+    |
+108 | impl AddressSpace {
+    | ----------------- method in this implementation
+...
+728 |     pub fn present(&self, addr: u64) -> bool {
+    |            ^^^^^^^
+
+warning: method `take_pending_bits` is never used
+  --> kernel/src/ipc.rs:38:19
+   |
+26 | impl Notification {
+   | ----------------- method in this implementation
+...
+38 |     pub(crate) fn take_pending_bits(&self)->u64{
+   |                   ^^^^^^^^^^^^^^^^^
+
+warning: function `disarm` is never used
+  --> kernel/src/platform/pc/pit.rs:97:8
+   |
+97 | pub fn disarm() {
+   |        ^^^^^^
+
+warning: function `cold_progress` is never used
+  --> kernel/src/log_ring.rs:16:15
+   |
+16 | pub(crate) fn cold_progress(user: u64, kernel: u64) -> bool {
+   |               ^^^^^^^^^^^^^
+
+warning: function `flush` is never used
+   --> kernel/src/log_ring.rs:362:8
+    |
+362 | pub fn flush() {
+    |        ^^^^^
+
+warning: variants `ScanoutRam`, `DmaNoncached`, `FirmwareNoncached`, and `Sealed` are never constructed
+  --> kernel/src/memory.rs:49:5
+   |
+38 | enum Kind {
+   |      ---- variants in this enum
+...
+49 |     ScanoutRam(u64),
+   |     ^^^^^^^^^^
+50 |     /// Private pool frames with a single Normal-NC kernel alias, never ordinary allocator frames.
+51 |     DmaNoncached(u64),
+   |     ^^^^^^^^^^^^
+52 |     /// Root-validated reserved no-map firmware; read-only user Normal-NC, no kernel copying or DMA authority.
+53 |     FirmwareNoncached(u64),
+   |     ^^^^^^^^^^^^^^^^^
+...
+58 |     Sealed(Vec<u64>),
+   |     ^^^^^^
+
+warning: multiple associated items are never used
+    --> kernel/src/memory.rs:824:12
+     |
+ 822 | impl Memory {
+     | ----------- associated items in this implementation
+ 823 |     /// Kernel-private contiguous metadata backing. No physical address is exposed by a syscall.
+ 824 |     pub fn dma_noncached(bytes: u64) -> Result<Memory, Error> {
+     |            ^^^^^^^^^^^^^
+...
+ 827 |     pub fn dma_noncached_in(bytes: u64, account: Arc<Account>) -> Result<Memory, Error> {
+     |            ^^^^^^^^^^^^^^^^
+...
+ 841 |     pub fn dma_noncached_physical(&self) -> Option<u64> {
+     |            ^^^^^^^^^^^^^^^^^^^^^^
+...
+ 847 |     pub unsafe fn firmware_noncached(physical: u64, bytes: u64) -> Result<Memory, Error> {
+     |                   ^^^^^^^^^^^^^^^^^^
+...
+ 860 |     pub unsafe fn firmware_noncached_with(physical: u64, bytes: u64, writable: bool) -> Result<Memory, Error> {
+     |                   ^^^^^^^^^^^^^^^^^^^^^^^
+...
+ 969 |     pub fn anonymous_paged(size: u64) -> Result<Memory, Error> {
+     |            ^^^^^^^^^^^^^^^
+...
+1375 |     pub fn paged(
+     |            ^^^^^
+...
+1813 |     pub fn is_private_output(&self, bytes: u64) -> bool {
+     |            ^^^^^^^^^^^^^^^^^
+
+warning: struct `Stats` is never constructed
+   --> kernel/src/memory/retirement.rs:107:19
+    |
+107 | pub(crate) struct Stats {
+    |                   ^^^^^
+
+warning: function `stats` is never used
+   --> kernel/src/memory/retirement.rs:114:15
+    |
+114 | pub(crate) fn stats() -> Stats {
+    |               ^^^^^
+
+warning: function `reclaim_boot_services` is never used
+  --> kernel/src/mem/physical.rs:73:8
+   |
+73 | pub fn reclaim_boot_services(info: &MemoryMap<'_>) {
+   |        ^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `allocator_overlaps_releasable` is never used
+   --> kernel/src/mem/physical.rs:132:15
+    |
+132 | pub(crate) fn allocator_overlaps_releasable(phys:u64,size:u64)->Result<bool,Error> {
+    |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `allocator_reserved` is never used
+   --> kernel/src/mem/physical.rs:141:15
+    |
+141 | pub(crate) fn allocator_reserved(phys: u64, size: u64) -> Result<bool, Error> {
+    |               ^^^^^^^^^^^^^^^^^^
+
+warning: method `get_mut` is never used
+   --> kernel/src/object.rs:183:12
+    |
+110 | impl HandleTable {
+    | ---------------- method in this implementation
+...
+183 |     pub fn get_mut(&mut self,h:u32)->Result<&mut Entry,Error>{
+    |            ^^^^^^^
+
+warning: multiple variants are never constructed
+  --> kernel/src/resource.rs:27:5
+   |
+15 | pub enum Kind {
+   |          ---- variants in this enum
+...
+27 |     SocDma,
+   |     ^^^^^^
+28 |     /// Exact fixed kernel platform-power profile; no root or arbitrary vote interface.
+29 |     PlatformPower,
+   |     ^^^^^^^^^^^^^
+30 |     /// The admitted SDM845 Bluetooth UART's fixed maps and single IRQ.
+31 |     BtUart,
+   |     ^^^^^^
+...
+46 |     AudioCutoff,
+   |     ^^^^^^^^^^^
+47 |     /// Fixed SID2 deny-only operation; no root/sub/MMIO/DMA/IRQ authority.
+48 |     SioAdmacDeny,
+   |     ^^^^^^^^^^^^
+49 |     /// Exact one-use initial-boot all-stream PCIe deny-only factory.
+50 |     PcieColdDeny,
+   |     ^^^^^^^^^^^^
+...
+53 |     GpuZapAuth,
+   |     ^^^^^^^^^^
+54 |     /// The modem's firmware files: MEM_SEAL_FIRMWARE only (the modem itself starts through `SecureFirmware`).
+55 |     MssStart,
+   |     ^^^^^^^^
+...
+60 |     AdspPrepare,
+   |     ^^^^^^^^^^^
+61 |     AdspStart,
+   |     ^^^^^^^^^
+...
+66 |     SecureFirmware,
+   |     ^^^^^^^^^^^^^^
+67 |     /// The SoC-global parts of Qualcomm IPC for one remote (base = its SMEM host, size 1): the doorbell, SMEM items.
+68 |     QcomIpc,
+   |     ^^^^^^^
+   |
+   = note: `Kind` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: methods `sio_admac_deny_scope` and `audio_cutoff_scope` are never used
+   --> kernel/src/resource.rs:153:12
+    |
+ 81 | impl Resource {
+    | ------------- methods in this implementation
+...
+153 |     pub fn sio_admac_deny_scope(&self)->Result<u64,Error>{
+    |            ^^^^^^^^^^^^^^^^^^^^
+...
+158 |     pub fn audio_cutoff_scope(&self)->Result<u64,Error>{
+    |            ^^^^^^^^^^^^^^^^^^
+
+warning: field `flush_pending` is never read
+   --> kernel/src/sched.rs:245:9
+    |
+234 | pub struct Cpu {
+    |            --- field in this struct
+...
+245 |     pub flush_pending: AtomicBool,
+    |         ^^^^^^^^^^^^^
+
+warning: method `one_guarded` is never used
+   --> kernel/src/syscall.rs:120:8
+    |
+ 69 | impl IncomingHandles {
+    | -------------------- method in this implementation
+...
+120 |     fn one_guarded(&mut self, entry: Entry, complete: impl FnOnce() -> Result<(), Error>) -> R {
+    |        ^^^^^^^^^^^
+
+warning: function `authenticate_zap` is never used
+   --> kernel/src/syscall.rs:237:4
+    |
+237 | fn authenticate_zap(p:&Arc<Process>,a:[u64;6],run:impl FnOnce(&crate::resource::Resource,Arc<Memory>)->Result<(),Error>)->R{
+    |    ^^^^^^^^^^^^^^^^
+
+warning: constant `M2_COUNTER_HZ` is never used
+ --> kernel/src/platform/device_timestamp.rs:4:18
+  |
+4 | pub(crate) const M2_COUNTER_HZ: u64 = 24_000_000;
+  |                  ^^^^^^^^^^^^^
+
+warning: function `m2_physical_ns` is never used
+ --> kernel/src/platform/device_timestamp.rs:9:15
+  |
+9 | pub(crate) fn m2_physical_ns(raw: u64, frequency: u64) -> Result<u64, Error> {
+  |               ^^^^^^^^^^^^^^
+
+warning: function `arm` is never used
+   --> kernel/src/platform/mod.rs:161:12
+    |
+161 |     pub fn arm(deadline: u64) {
+    |            ^^^
+
+warning: function `disarm` is never used
+   --> kernel/src/platform/mod.rs:168:12
+    |
+168 |     pub fn disarm() {
+    |            ^^^^^^
+
+warning: function `disable` is never used
+   --> kernel/src/platform/pc/vga.rs:106:8
+    |
+106 | pub fn disable() {
+    |        ^^^^^^^
+
+warning: `dross` (bin "dross") generated 33 warnings (run `cargo fix --bin "dross" -p dross` to apply 7 suggestions)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.07s
++ cargo build --locked -p pcid -p dross-serviced -p dross-unixd --target /storage/dross-build/trees/vaio/dross/i586/i586-unknown-none.json -Zjson-target-spec -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem --release
+   Compiling pcid v0.1.0 (/storage/dross-build/trees/vaio/dross/user/pcid)
+warning: use of deprecated method `core::sync::atomic::Atomic::<usize>::fetch_update`: renamed to `try_update` for consistency
+   --> user/unixd/src/service.rs:107:41
+    |
+107 |             let wait = self.idle[cpu].0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < SPARE).then_some(n + 1));
+    |                                         ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+107 -             let wait = self.idle[cpu].0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < SPARE).then_some(n + 1));
+107 +             let wait = self.idle[cpu].0.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < SPARE).then_some(n + 1));
+    |
+
+warning: `dross-unixd` (lib) generated 1 warning (run `cargo fix --lib -p dross-unixd` to apply 1 suggestion)
+   Compiling dross-unixd v0.1.0 (/storage/dross-build/trees/vaio/dross/user/unixd)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1.58s
++ cargo build --locked --manifest-path /storage/dross-build/trees/vaio/dross/unix/Cargo.toml -p unix-init -p unix-nic --target /storage/dross-build/trees/vaio/dross/i586/i586-unknown-none.json -Zjson-target-spec -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem --release
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
++ python3 /storage/dross-build/trees/vaio/dross/netstack3/build-netd.py --arch i586
+Prepared 29 Cargo crates at 650b15d5ea9cfe67faf22ea68cb40e8bc3293303
+   Compiling netstack3_core v0.0.0 (/storage/dross-build/trees/vaio/dross/netstack3/target/manifests/netstack3_core)
+   Compiling oscar-netstack3-native v0.1.0 (/storage/dross-build/trees/vaio/dross/netstack3/native)
+   Compiling oscar-netstack3-engine v0.1.0 (/storage/dross-build/trees/vaio/dross/netstack3/engine)
+   Compiling oscar-resolver v0.1.0 (/storage/dross-build/trees/vaio/dross/netstack3/resolver)
+   Compiling oscar-netd v0.1.0 (/storage/dross-build/trees/vaio/dross/netstack3/netd)
+warning: field `0` is never read
+  --> netd/src/bin/loopback-test.rs:16:20
+   |
+16 | enum Failure { Sys(Error), Network(NetworkError), Check(&'static str) }
+   |                --- ^^^^^
+   |                |
+   |                field in this variant
+   |
+   = note: `Failure` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+   |
+16 - enum Failure { Sys(Error), Network(NetworkError), Check(&'static str) }
+16 + enum Failure { Sys(()), Network(NetworkError), Check(&'static str) }
+   |
+
+warning: field `0` is never read
+  --> netd/src/bin/loopback-test.rs:16:36
+   |
+16 | enum Failure { Sys(Error), Network(NetworkError), Check(&'static str) }
+   |                            ------- ^^^^^^^^^^^^
+   |                            |
+   |                            field in this variant
+   |
+   = note: `Failure` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+   |
+16 - enum Failure { Sys(Error), Network(NetworkError), Check(&'static str) }
+16 + enum Failure { Sys(Error), Network(()), Check(&'static str) }
+   |
+
+warning: field `0` is never read
+  --> netd/src/bin/loopback-test.rs:16:57
+   |
+16 | enum Failure { Sys(Error), Network(NetworkError), Check(&'static str) }
+   |                                                   ----- ^^^^^^^^^^^^
+   |                                                   |
+   |                                                   field in this variant
+   |
+   = note: `Failure` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+   |
+16 - enum Failure { Sys(Error), Network(NetworkError), Check(&'static str) }
+16 + enum Failure { Sys(Error), Network(NetworkError), Check(()) }
+   |
+
+warning: `oscar-netd` (bin "loopback-net-test") generated 3 warnings
+    Finished `release` profile [optimized] target(s) in 9.56s
++ cargo build --locked --manifest-path /storage/dross-build/trees/vaio/dross/unix/Cargo.toml -p unix-terminal-bridge -p oscar-native-run --target i586-unknown-linux-musl --release
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.00s
++ python3 /storage/dross-build/trees/vaio/dross/unix/stage.py --arch i586
+/storage/dross-build/trees/vaio/dross/unix/target/i586/esp
+warning: unused import: `stats as retirement_stats`
+  --> kernel/src/memory.rs:20:97
+   |
+20 | pub(crate) use retirement::{pending as retirement_pending, safe_point as retirement_safe_point, stats as retirement_stats, finish as...
+   |                                                                                                 ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `placement::MOVES as PLACEMENT_MOVES`
+  --> kernel/src/sched.rs:67:9
+   |
+67 | pub use placement::MOVES as PLACEMENT_MOVES;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: use of deprecated method `core::sync::atomic::Atomic::<u16>::fetch_update`: renamed to `try_update` for consistency
+   --> kernel/src/memory.rs:243:52
+    |
+243 |     sharers(phys, false).is_some_and(|count| count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).is_ok())
+    |                                                    ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+243 -     sharers(phys, false).is_some_and(|count| count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).is_ok())
+243 +     sharers(phys, false).is_some_and(|count| count.try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).is_ok())
+    |
+
+warning: use of deprecated method `core::sync::atomic::Atomic::<u16>::fetch_update`: renamed to `try_update` for consistency
+   --> kernel/src/memory.rs:353:22
+    |
+353 |             if count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1)).is_err() {
+    |                      ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+353 -             if count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1)).is_err() {
+353 +             if count.try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1)).is_err() {
+    |
+
+warning: use of deprecated method `core::sync::atomic::Atomic::<u16>::fetch_update`: renamed to `try_update` for consistency
+   --> kernel/src/memory.rs:412:31
+    |
+412 |             if count.unwrap().fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).is_err() {
+    |                               ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+412 -             if count.unwrap().fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).is_err() {
+412 +             if count.unwrap().try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).is_err() {
+    |
+
+warning: use of deprecated method `core::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+  --> kernel/src/physical_dma.rs:80:10
+   |
+80 |         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+   |          ^^^^^^^^^^^^
+   |
+help: replace the use of the deprecated method
+   |
+80 -         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+80 +         .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+   |
+
+warning: variable does not need to be mutable
+    --> kernel/src/syscall.rs:2126:17
+     |
+2126 |             let mut allowed = dma::READ | dma::WRITE;
+     |                 ----^^^^^^^
+     |                 |
+     |                 help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `allocate` is never used
+  --> kernel/src/dma_noncached.rs:17:8
+   |
+17 | pub fn allocate(bytes: u64) -> Result<u64, Error> {
+   |        ^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `choose` is never used
+ --> kernel/src/dma_noncached_model.rs:9:8
+  |
+9 | pub fn choose(ram: &[(u64, u64)], blocked: &[(u64, u64)]) -> Option<u64> {
+  |        ^^^^^^
+
+warning: method `allocate` is never used
+  --> kernel/src/dma_noncached_model.rs:45:12
+   |
+36 | impl Pool {
+   | --------- method in this implementation
+...
+45 |     pub fn allocate(&mut self, pages: usize) -> Option<usize> {
+   |            ^^^^^^^^
+
+warning: method `present` is never used
+   --> kernel/src/mem/address_space.rs:728:12
+    |
+108 | impl AddressSpace {
+    | ----------------- method in this implementation
+...
+728 |     pub fn present(&self, addr: u64) -> bool {
+    |            ^^^^^^^
+
+warning: method `take_pending_bits` is never used
+  --> kernel/src/ipc.rs:38:19
+   |
+26 | impl Notification {
+   | ----------------- method in this implementation
+...
+38 |     pub(crate) fn take_pending_bits(&self)->u64{
+   |                   ^^^^^^^^^^^^^^^^^
+
+warning: function `disarm` is never used
+  --> kernel/src/platform/pc/pit.rs:97:8
+   |
+97 | pub fn disarm() {
+   |        ^^^^^^
+
+warning: function `cold_progress` is never used
+  --> kernel/src/log_ring.rs:16:15
+   |
+16 | pub(crate) fn cold_progress(user: u64, kernel: u64) -> bool {
+   |               ^^^^^^^^^^^^^
+
+warning: function `flush` is never used
+   --> kernel/src/log_ring.rs:362:8
+    |
+362 | pub fn flush() {
+    |        ^^^^^
+
+warning: variants `ScanoutRam`, `DmaNoncached`, `FirmwareNoncached`, and `Sealed` are never constructed
+  --> kernel/src/memory.rs:49:5
+   |
+38 | enum Kind {
+   |      ---- variants in this enum
+...
+49 |     ScanoutRam(u64),
+   |     ^^^^^^^^^^
+50 |     /// Private pool frames with a single Normal-NC kernel alias, never ordinary allocator frames.
+51 |     DmaNoncached(u64),
+   |     ^^^^^^^^^^^^
+52 |     /// Root-validated reserved no-map firmware; read-only user Normal-NC, no kernel copying or DMA authority.
+53 |     FirmwareNoncached(u64),
+   |     ^^^^^^^^^^^^^^^^^
+...
+58 |     Sealed(Vec<u64>),
+   |     ^^^^^^
+
+warning: multiple associated items are never used
+    --> kernel/src/memory.rs:824:12
+     |
+ 822 | impl Memory {
+     | ----------- associated items in this implementation
+ 823 |     /// Kernel-private contiguous metadata backing. No physical address is exposed by a syscall.
+ 824 |     pub fn dma_noncached(bytes: u64) -> Result<Memory, Error> {
+     |            ^^^^^^^^^^^^^
+...
+ 827 |     pub fn dma_noncached_in(bytes: u64, account: Arc<Account>) -> Result<Memory, Error> {
+     |            ^^^^^^^^^^^^^^^^
+...
+ 841 |     pub fn dma_noncached_physical(&self) -> Option<u64> {
+     |            ^^^^^^^^^^^^^^^^^^^^^^
+...
+ 847 |     pub unsafe fn firmware_noncached(physical: u64, bytes: u64) -> Result<Memory, Error> {
+     |                   ^^^^^^^^^^^^^^^^^^
+...
+ 860 |     pub unsafe fn firmware_noncached_with(physical: u64, bytes: u64, writable: bool) -> Result<Memory, Error> {
+     |                   ^^^^^^^^^^^^^^^^^^^^^^^
+...
+ 969 |     pub fn anonymous_paged(size: u64) -> Result<Memory, Error> {
+     |            ^^^^^^^^^^^^^^^
+...
+1375 |     pub fn paged(
+     |            ^^^^^
+...
+1813 |     pub fn is_private_output(&self, bytes: u64) -> bool {
+     |            ^^^^^^^^^^^^^^^^^
+
+warning: struct `Stats` is never constructed
+   --> kernel/src/memory/retirement.rs:107:19
+    |
+107 | pub(crate) struct Stats {
+    |                   ^^^^^
+
+warning: function `stats` is never used
+   --> kernel/src/memory/retirement.rs:114:15
+    |
+114 | pub(crate) fn stats() -> Stats {
+    |               ^^^^^
+
+warning: function `reclaim_boot_services` is never used
+  --> kernel/src/mem/physical.rs:73:8
+   |
+73 | pub fn reclaim_boot_services(info: &MemoryMap<'_>) {
+   |        ^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `allocator_overlaps_releasable` is never used
+   --> kernel/src/mem/physical.rs:132:15
+    |
+132 | pub(crate) fn allocator_overlaps_releasable(phys:u64,size:u64)->Result<bool,Error> {
+    |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `allocator_reserved` is never used
+   --> kernel/src/mem/physical.rs:141:15
+    |
+141 | pub(crate) fn allocator_reserved(phys: u64, size: u64) -> Result<bool, Error> {
+    |               ^^^^^^^^^^^^^^^^^^
+
+warning: method `get_mut` is never used
+   --> kernel/src/object.rs:183:12
+    |
+110 | impl HandleTable {
+    | ---------------- method in this implementation
+...
+183 |     pub fn get_mut(&mut self,h:u32)->Result<&mut Entry,Error>{
+    |            ^^^^^^^
+
+warning: multiple variants are never constructed
+  --> kernel/src/resource.rs:27:5
+   |
+15 | pub enum Kind {
+   |          ---- variants in this enum
+...
+27 |     SocDma,
+   |     ^^^^^^
+28 |     /// Exact fixed kernel platform-power profile; no root or arbitrary vote interface.
+29 |     PlatformPower,
+   |     ^^^^^^^^^^^^^
+30 |     /// The admitted SDM845 Bluetooth UART's fixed maps and single IRQ.
+31 |     BtUart,
+   |     ^^^^^^
+...
+46 |     AudioCutoff,
+   |     ^^^^^^^^^^^
+47 |     /// Fixed SID2 deny-only operation; no root/sub/MMIO/DMA/IRQ authority.
+48 |     SioAdmacDeny,
+   |     ^^^^^^^^^^^^
+49 |     /// Exact one-use initial-boot all-stream PCIe deny-only factory.
+50 |     PcieColdDeny,
+   |     ^^^^^^^^^^^^
+...
+53 |     GpuZapAuth,
+   |     ^^^^^^^^^^
+54 |     /// The modem's firmware files: MEM_SEAL_FIRMWARE only (the modem itself starts through `SecureFirmware`).
+55 |     MssStart,
+   |     ^^^^^^^^
+...
+60 |     AdspPrepare,
+   |     ^^^^^^^^^^^
+61 |     AdspStart,
+   |     ^^^^^^^^^
+...
+66 |     SecureFirmware,
+   |     ^^^^^^^^^^^^^^
+67 |     /// The SoC-global parts of Qualcomm IPC for one remote (base = its SMEM host, size 1): the doorbell, SMEM items.
+68 |     QcomIpc,
+   |     ^^^^^^^
+   |
+   = note: `Kind` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: methods `sio_admac_deny_scope` and `audio_cutoff_scope` are never used
+   --> kernel/src/resource.rs:153:12
+    |
+ 81 | impl Resource {
+    | ------------- methods in this implementation
+...
+153 |     pub fn sio_admac_deny_scope(&self)->Result<u64,Error>{
+    |            ^^^^^^^^^^^^^^^^^^^^
+...
+158 |     pub fn audio_cutoff_scope(&self)->Result<u64,Error>{
+    |            ^^^^^^^^^^^^^^^^^^
+
+warning: field `flush_pending` is never read
+   --> kernel/src/sched.rs:245:9
+    |
+234 | pub struct Cpu {
+    |            --- field in this struct
+...
+245 |     pub flush_pending: AtomicBool,
+    |         ^^^^^^^^^^^^^
+
+warning: method `one_guarded` is never used
+   --> kernel/src/syscall.rs:120:8
+    |
+ 69 | impl IncomingHandles {
+    | -------------------- method in this implementation
+...
+120 |     fn one_guarded(&mut self, entry: Entry, complete: impl FnOnce() -> Result<(), Error>) -> R {
+    |        ^^^^^^^^^^^
+
+warning: function `authenticate_zap` is never used
+   --> kernel/src/syscall.rs:237:4
+    |
+237 | fn authenticate_zap(p:&Arc<Process>,a:[u64;6],run:impl FnOnce(&crate::resource::Resource,Arc<Memory>)->Result<(),Error>)->R{
+    |    ^^^^^^^^^^^^^^^^
+
+warning: constant `M2_COUNTER_HZ` is never used
+ --> kernel/src/platform/device_timestamp.rs:4:18
+  |
+4 | pub(crate) const M2_COUNTER_HZ: u64 = 24_000_000;
+  |                  ^^^^^^^^^^^^^
+
+warning: function `m2_physical_ns` is never used
+ --> kernel/src/platform/device_timestamp.rs:9:15
+  |
+9 | pub(crate) fn m2_physical_ns(raw: u64, frequency: u64) -> Result<u64, Error> {
+  |               ^^^^^^^^^^^^^^
+
+warning: function `arm` is never used
+   --> kernel/src/platform/mod.rs:161:12
+    |
+161 |     pub fn arm(deadline: u64) {
+    |            ^^^
+
+warning: function `disarm` is never used
+   --> kernel/src/platform/mod.rs:168:12
+    |
+168 |     pub fn disarm() {
+    |            ^^^^^^
+
+warning: function `disable` is never used
+   --> kernel/src/platform/pc/vga.rs:106:8
+    |
+106 | pub fn disable() {
+    |        ^^^^^^^
+
+warning: `dross` (bin "dross") generated 33 warnings (run `cargo fix --bin "dross" -p dross` to apply 7 suggestions)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+desktop.bundle: 24.6 MiB of its 40 MiB share of the 112 MB
+/storage/dross-build/builds/vaio-cms-writer-authorized/13fbb78a3b6d-20261215T055126Z/graph/data.img: 23 files; 49/65536 files (2.0% non-contiguous), 20125/65536 blocks
+/storage/dross-build/builds/vaio-cms-writer-authorized/13fbb78a3b6d-20261215T055126Z/graph/g2ldr: 168836 bytes; /storage/dross-build/builds/vaio-cms-writer-authorized/13fbb78a3b6d-20261215T055126Z/graph/g2ldr.mbr: 8192 bytes
+/storage/dross-build/builds/vaio-cms-writer-authorized/13fbb78a3b6d-20261215T055126Z/graph
+
+$  python3 user/init/tools/init_conf_check.py /storage/dross-build/builds/vaio-cms-writer-authorized/13fbb78a3b6d-20261215T055126Z
+init.conf capacity check: 5 configuration(s) fit
+
+$  python3 desktop/tools/app_catalog.py check vaio /storage/dross-build/builds/vaio-cms-writer-authorized/13fbb78a3b6d-20261215T055126Z
+app catalog: vaio: the image carries the catalog's apps

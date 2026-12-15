@@ -601,7 +601,7 @@ route is a fallback for protected groups, not a requirement for normal groups 3 
 
 ## Evidence and source trail
 
-Primary retained evidence is under `results/vaio-cms-software-20261213/`:
+Primary retained evidence is committed under `results/vaio-cms-software-20261213/`:
 
 - `transmeta-flash-bank{0,1,2}-run{1,2}-20261213.bin`: six raw lower-bank captures;
 - `transmeta-romctl-dump-20261213.txt`: exact register readbacks and safety decisions;

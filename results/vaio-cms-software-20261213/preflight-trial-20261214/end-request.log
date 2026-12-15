@@ -1,0 +1,2 @@
+ssh -i /Users/fairfieldt/.local/state/dross/platforms/vaio/keys/6d9f01d29287d0ff.key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR root@192.168.77.2 reboot
+no end in 30 s (expected if power switches before SSH closes)

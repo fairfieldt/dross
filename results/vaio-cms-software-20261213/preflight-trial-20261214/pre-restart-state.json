@@ -1,0 +1,18 @@
+{
+  "uptime": 2204.86,
+  "slots": {
+    "slot": "previous",
+    "boot": [
+      6840320,
+      "03987fd1c16b34bb1e87f93ba38819bc946a3530e3c87954a72b15bfa6750bc2"
+    ],
+    "previous": [
+      36720640,
+      "aeab95a0ee0f429cc14a16bf9f6a88b531861fc55dc52e55c9315b073e935712"
+    ],
+    "trial": "03987fd1c16b34bb1e87f93ba38819bc946a3530e3c87954a72b15bfa6750bc2-34",
+    "rollback": false
+  },
+  "result": "installed 03987fd1c16b34bb1e87f93ba38819bc946a3530e3c87954a72b15bfa6750bc2 trial: Status { boot: Some(6840320), previous: Some(36720640), next: None, rollback: false, trial: true, boot_sha256: Some(\"03987fd1c16b34bb1e87f93ba38819bc946a3530e3c87954a72b15bfa6750bc2\"), previous_sha256: Some(\"aeab95a0ee0f429cc14a16bf9f6a88b531861fc55dc52e55c9315b073e935712\"), trial_id: Some(\"03987fd1c16b34bb1e87f93ba38819bc946a3530e3c87954a72b15bfa6750bc2-34\") }",
+  "updating": false
+}

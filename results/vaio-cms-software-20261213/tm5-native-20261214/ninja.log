@@ -1,0 +1,9 @@
+ninja: Entering directory `build'
+[1/11] Generating qemu-version.h with a custom command (wrapped by meson to capture output)
+[2/8] Compiling C object libqemu-tm5-softmmu.a.p/target_tm5_cpu.c.o
+[3/8] Compiling C object libqemu-tm5-softmmu.a.p/target-info-stub.c.o
+[4/8] Compiling C object libqemu-tm5-softmmu.a.p/target_tm5_translate.c.o
+[5/8] Compiling C object libqemu-tm5-softmmu.a.p/target_tm5_execute.c.o
+[6/8] Compiling C object libqemu-tm5-softmmu.a.p/hw_tm5_test-machine.c.o
+[7/8] Linking target qemu-system-tm5-unsigned
+[8/8] Generating qemu-system-tm5 with a custom command
