@@ -694,7 +694,7 @@ new file mode 100644
 +    s->start = SONY_CMS;
 +    s->end = SONY_POOL_END;
 +    s->pc = 0x11add0;
-+    s->budget = 2000000;
++    s->budget = 4000000;
 +    s->stop = UINT32_MAX;
 +    s->data_base = 0;
 +    s->data_len = 0x34c208;
@@ -910,7 +910,7 @@ diff --git a/target/tm5/cpu.h b/target/tm5/cpu.h
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/cpu.h
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,79 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#ifndef TM5_CPU_H
 +#define TM5_CPU_H
@@ -934,12 +934,18 @@ new file mode 100644
 +typedef struct SonyTM5 {
 +    uint8_t *code;
 +    bool published[SONY_POOL_PAGES * 4096 / 32];
-+    uint32_t clock_origin;
++    uint32_t clock_origin, cache_queries;
 +    GHashTable *tags;
 +    uint8_t pmu[256], isa[256];
 +    bool pmu_valid[256], isa_valid[256];
 +    uint32_t dispatch;
-+    uint32_t ext[32];
++    uint32_t ext[64];
++    /* Snapshot for the speculative interval at IRAM+8b8. */
++    struct {
++        uint32_t r[64], flags, link, count;
++        uint64_t initialized;
++        bool valid, link_valid;
++    } lookup;
 +    bool dispatch_valid;
 +    uint32_t csr[64], local[256], irlo, irhi, control, installed;
 +    uint32_t dynamic, mode, cfg[256], access[2], s49;
@@ -988,7 +994,7 @@ diff --git a/target/tm5/execute.c b/target/tm5/execute.c
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/execute.c
-@@ -0,0 +1,607 @@
+@@ -0,0 +1,643 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Recovered TM5 integer bundles. Evaluate against old state before publication. */
 +#include "qemu/osdep.h"
@@ -1054,6 +1060,8 @@ new file mode 100644
 +    if (s->sony) {
 +        SonyTM5 *v = s->sony;
 +
++        printf(",\"profile_remaining\":%u,\"cache_state\":[%u,%u,%u,%u]",
++               v->local[0x65], v->s49, v->control, v->cfg[0x92], v->cache_queries);
 +        printf(",\"pit\":[%u,%u,%u],\"attributes\":[%u,%u],\"host\":\"",
 +               v->pit_reload[0], v->pit_reload[1], v->pit_reload[2],
 +               v->cfg[0x31], v->cfg[0x39]);
@@ -1451,12 +1459,12 @@ new file mode 100644
 +        }
 +        return;
 +    } else if (s->sony && s->pc >= SONY_POOL_BASE && s->pc < SONY_POOL_END &&
-+               (w & 0xff800000) == 0xa9000000) {
++               (w & 0xfd800000) == 0xa9000000) {
 +        if (!(s->flags & VALID)) {
 +            finish(s, "uninitialized-flags", 2);
 +        }
 +        t->from = true;
-+        if (s->flags & Z) {
++        if (!!(s->flags & Z) != (cc & 1)) {
 +            t->pc = target;
 +        }
 +        return;
@@ -1528,6 +1536,29 @@ new file mode 100644
 +         !s->sony->published[(t.pc - 1 - SONY_POOL_BASE) / 32])) {
 +        finish(s, "uninstalled-code", 2);
 +    }
++    if (s->sony && s->pc == SONY_IRAM + 0x940 && a == 0xaa80012e &&
++        b == 0x8235dd00 && c == 0x4680248b && d == 0x03b00600 && reg(s, 29) == 1) {
++        /* Roll back to the preceding commit. This exact interval writes
++         * registers, flags, link and local[65] only. Enter the CMS handler. */
++        SonyTM5 *v = s->sony;
++        if (!v->lookup.valid || s->pending || v->mode != 0x1078 ||
++            !v->csr[59] || v->local[0xa4] != v->ext[48]) {
++            finish(s, "profile-context", 2);
++        }
++        memcpy(s->r, v->lookup.r, sizeof(s->r));
++        s->initialized = v->lookup.initialized;
++        s->flags = v->lookup.flags;
++        s->link = v->lookup.link;
++        s->link_valid = v->lookup.link_valid;
++        v->local[0x65] = v->lookup.count;
++        v->ext[59] = 0x040008b8;
++        v->ext[56] = 0x04000940;
++        v->lookup.valid = false;
++        put(s, &t, 48, 23);
++        t.pc = 0x11a8a0;
++        fprintf(stderr, "trap %08x %08x %08x 23\n", s->pc, SONY_IRAM + 0x8b8, t.pc);
++        goto publish;
++    }
 +    if (form != 1) {
 +        alu(s, &t, b & 0x1fffffff, false, &literal, a);
 +    }
@@ -1548,6 +1579,7 @@ new file mode 100644
 +        branch(s, &t, a);
 +    }
 +
++publish:
 +    /* No effect is published before all slots have succeeded. */
 +    if (s->sony) {
 +        sony_publish(s, &t, a, b, c, d, form ? 8 : 16);
@@ -1581,6 +1613,16 @@ new file mode 100644
 +        }
 +        s->pending = 0;
 +        s->commits++;
++        if (s->sony && s->pc == SONY_IRAM + 0x8b8) {
++            SonyTM5 *v = s->sony;
++            memcpy(v->lookup.r, s->r, sizeof(s->r));
++            v->lookup.initialized = s->initialized;
++            v->lookup.flags = s->flags;
++            v->lookup.link = s->link;
++            v->lookup.link_valid = s->link_valid;
++            v->lookup.count = v->local[0x65];
++            v->lookup.valid = true;
++        }
 +    }
 +    if (s->sony && !s->sony->seeded && (s->pc == 0x11ae10 || s->pc == 0x1167e0 ||
 +         s->pc == 0xb3c48 || s->pc == 0xed940 || s->pc == 0xb3d30)) {
@@ -1615,7 +1657,7 @@ diff --git a/target/tm5/sony.c.inc b/target/tm5/sony.c.inc
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/sony.c.inc
-@@ -0,0 +1,1511 @@
+@@ -0,0 +1,1549 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Sony CMS integer, local instruction store and identity-mapped guest ROM. */
 +#include "hw/vaio.h"
@@ -1664,8 +1706,8 @@ new file mode 100644
 +        }
 +        return true;
 +    }
-+    if (generated && op == 0x043 && d == 1 && (w & 255) <= 3) {
-+        if (!v->csr_valid[25] || (uint64_t)reg(s, x) + (w & 255) > v->csr[25]) {
++    if (generated && op == 0x043 && d < 6 && (w & 255) <= 3) {
++        if (!v->csr_valid[24 + d] || (uint64_t)reg(s, x) + (w & 255) > v->csr[24 + d]) {
 +            finish(s, "guest-limit", 2);
 +        }
 +        return true;
@@ -1745,7 +1787,7 @@ new file mode 100644
 +        t->csr_value = (v->csr[0] & ~1) | (reg(s, x) & 1);
 +        return true;
 +    }
-+    if (w == 0x1c002100) {
++    if (w == 0x1c002100 || w == 0x1c002600) {
 +        unsigned width = (v->dynamic & 3) + 1;
 +        unsigned limit = 24 + ((v->dynamic >> 14) & 7);
 +        if ((v->dynamic & ~0x1c003U) != 0x04300000 || width == 3) {
@@ -1821,6 +1863,10 @@ new file mode 100644
 +        put(s, t, d, s->steps - v->clock_origin);
 +        return true;
 +    }
++    if (slot1 && op == 0x4e0 && x == 49 && (w & 255) == 3 && v->seeded) {
++        put(s, t, d, v->s49);
++        return true;
++    }
 +    if (s->pc == 0xeb0f0 && w == 0x578025ff) {
 +        return true; /* Ordering after removing a translation. */
 +    }
@@ -1861,7 +1907,8 @@ new file mode 100644
 +        return true;
 +    }
 +    if (v->seeded && slot1 && op == 0x4e0 && (w & 255) == 3 &&
-+        ((x >= 16 && x <= 21) || x == 30 || x == 31)) {
++        ((x >= 16 && x <= 21) || x == 30 || x == 31 || x == 48 ||
++         ((x == 56 || x == 59) && v->ext[x]))) {
 +        put(s, t, d, v->ext[x]);
 +        return true;
 +    }
@@ -1886,7 +1933,7 @@ new file mode 100644
 +                    finish(s, "iram-address", 2);
 +                }
 +            } else if (x != 60 && x != 61 &&
-+                       !(v->seeded && ((x >= 16 && x <= 21) || x == 30 || x == 31))) {
++                       !(v->seeded && ((x >= 16 && x <= 21) || x == 30 || x == 31 || x == 49))) {
 +                finish(s, "unmodeled-csr", 2);
 +            }
 +        }
@@ -1912,7 +1959,7 @@ new file mode 100644
 +        return true;
 +    }
 +    if (slot1 && (w == 0x72800003 || w == 0x45800000 || w == 0x45000000 ||
-+                  w == 0x44800000 || w == 0x70000003 ||
++                  w == 0x44000000 || w == 0x44800000 || w == 0x70000003 ||
 +                  w == 0x70b00001 || w == 0x57b0220c)) {
 +        if (w == 0x45000000 || w == 0x45800000) {
 +            t->csr_write = true;
@@ -2065,6 +2112,10 @@ new file mode 100644
 +                       | ((a == (dec ? sign : sign - 1)) << 11) | ((a ^ b) & 16)
 +                       | (!__builtin_parity(b & 255) << 2);
 +        put(s, t, d, (reg(s, d) & ~mask) | b);
++    } else if ((op == 0x048 || op == 0x050 || op == 0x058) && k == 2 && d == y) {
++        a = reg(s, y);
++        b = reg(s, x) << ((op - 0x40) / 8);
++        put(s, t, d, (a & ~65535U) | ((b + a) & 65535));
 +    } else if ((op == 0x048 || op == 0x050 || op == 0x058) && k == 3) {
 +        put(s, t, d, (reg(s, x) << ((op - 0x40) / 8)) + reg(s, y));
 +    } else if (op == 0x08b && (w & 255) < 32) {
@@ -2103,7 +2154,7 @@ new file mode 100644
 +        b = reg(s, y);
 +        uint32_t mask = k == 1 ? 255 : 65535;
 +        put(s, t, d, ((op == 0x130 ? a - b : a + b) & mask) |
-+            (generated && d < 8 && k == 2 ? reg(s, d) & ~mask : 0));
++            (generated && (k == 1 ? d != 62 : d < 8) ? reg(s, d) & ~mask : 0));
 +    } else if ((op == 0x088 || op == 0x090) && k == 3) {
 +        a = reg(s, x);
 +        b = reg(s, y) & 31;
@@ -2230,6 +2281,10 @@ new file mode 100644
 +        put(s, t, d, test ? reg(s, x) : (int8_t)w);
 +    } else if (op == 0x092 && (w & 255) == 4) {
 +        put(s, t, d, (reg(s, d) & 0xffff0000) | ((reg(s, x) << 4) & 65535));
++    } else if (op == 0x17b) {
++        a = reg(s, x) | (int8_t)w;
++        compare(s, t, a, 0);
++        put(s, t, d, a);
 +    } else if ((op == 0x160 || op == 0x178) && d == 62 && k == 3) {
 +        a = reg(s, x);
 +        b = reg(s, y);
@@ -2239,8 +2294,11 @@ new file mode 100644
 +        a = (reg(s, x) | reg(s, y)) & mask;
 +        test = d == 46 && x < 4 && k == 1 && s->pc >= 0xf5bb0 && s->pc <= 0xf5e00;
 +        put(s, t, d, a | (d < 8 || d == x || test ? reg(s, d) & ~mask : 0));
-+    } else if (op == 0x172 && d == 62) {
++    } else if (op == 0x172) {
 +        compare(s, t, reg(s, x) << 16, (uint32_t)(int8_t)w << 16);
++        if (d != 62) {
++            put(s, t, d, (reg(s, d) & ~65535U) | ((reg(s, x) - (int8_t)w) & 65535));
++        }
 +    } else if (op == 0x170 && d == 62 && (k == 1 || k == 2)) {
 +        unsigned shift = k == 1 ? 24 : 16;
 +        compare(s, t, reg(s, x) << shift, reg(s, y) << shift);
@@ -2275,8 +2333,7 @@ new file mode 100644
 +                       | ((a ^ rhs ^ b) & 16)
 +                       | (!__builtin_parity(b & 255) << 2);
 +    } else if ((op == 0x0aa && (w & 255) == 8) ||
-+               (op == 0x0ab && ((w & 255) == 8 || (w & 255) == 16 ||
-+                                (w & 255) == 24))) {
++               (op == 0x0ab && (w & 255) > 0 && (w & 255) < 32)) {
 +        a = reg(s, x);
 +        if (op == 0x0aa) {
 +            a = (a & 0xffff0000) | ((a & 255) << 8) | ((a >> 8) & 255);
@@ -2303,10 +2360,11 @@ new file mode 100644
 +        t->csr_value = (v->csr[0] & ~0x8d5) | (!sum << 6) | carry |
 +                       (sum & 128) | (!__builtin_parity(sum) << 2) |
 +                       ((sum ^ a ^ b) & 16) | (overflow << 11);
-+        put(s, t, d, sum);
++        put(s, t, d, sum | (generated && d != 62 ? reg(s, d) & ~255U : 0));
 +    } else if (((op == 0x124 || op == 0x11c || op == 0x13c || op == 0x094) && k)
-+               || (op == 0x09c && k) || op == 0x096 || (op >= 0x13d && op <= 0x13f)) {
-+        bool immediate = op == 0x096 || (op >= 0x13d && op <= 0x13f);
++               || (op == 0x09c && k) || op == 0x096 || (op >= 0x13d && op <= 0x13f)
++               || (op == 0x1bf && !slot1 && *has_literal)) {
++        bool immediate = op == 0x096 || op == 0x1bf || (op >= 0x13d && op <= 0x13f);
 +        unsigned bits = 8U << ((immediate ? (op & 3) : k) - 1);
 +        uint32_t mask = (1ULL << bits) - 1;
 +        uint32_t carry = 0, overflow = 0;
@@ -2315,6 +2373,10 @@ new file mode 100644
 +        }
 +        a = reg(s, x) & mask;
 +        b = immediate ? ((int8_t)w & mask) : reg(s, y) & mask;
++        if (op == 0x1bf) {
++            b = literal;
++            *has_literal = false;
++        }
 +        if (op == 0x094 || op == 0x096 || op == 0x09c) {
 +            if (b == 0 || b > 31) {
 +                finish(s, "shift-count", 2);
@@ -2405,9 +2467,9 @@ new file mode 100644
 +            put(s, t, d, a);
 +            return true;
 +        }
-+        if (op == 0x140 && !x && (k == 1 || k == 2)) {
-+            value = sony_read(s, t, reg(s, y), k);
-+            put(s, t, d, value | (reg(s, d) & ~(k == 1 ? 255U : 65535U)));
++        if (op == 0x140 && !x && k) {
++            value = sony_read(s, t, reg(s, y), 1U << (k - 1));
++            put(s, t, d, k == 3 ? value : value | (reg(s, d) & ~(k == 1 ? 255U : 65535U)));
 +            return true;
 +        }
 +    }
@@ -2504,7 +2566,16 @@ new file mode 100644
 +        put(s, t, d, (reg(s, d) & ~255U) | t->rtc);
 +        return true;
 +    }
-+    if (w == 0x04000607 && s->pc == 0x129b60) {
++    if (w == 0x043f06b2 && s->pc == 0x127ff8) {
++        if (!v->cfg_valid[0x92] || (v->cfg[0x92] & ~0x1ffeU) != 0x4000 ||
++            v->control != 0xdc || v->s49) {
++            finish(s, "cache-query", 2);
++        }
++        put(s, t, d, 0); /* Clean tag in the write-through model. */
++        return true;
++    }
++    if ((w == 0x04000607 && s->pc == 0x129b60) ||
++        (w == 0x040ec6ef && s->pc == 0x128068)) {
 +        if (reg(s, y) != 0x814) {
 +            finish(s, "config-read", 2);
 +        }
@@ -2727,6 +2798,7 @@ new file mode 100644
 +              (a >= 0x2220a0 && a < 0x2220a4) ||
 +              (a >= 0x2229a8 && a < 0x2229ac) ||
 +              (a >= 0x222998 && a < 0x22299c) ||
++              (a >= 0x222a08 && a < 0x222a0c) ||
 +              (a >= 0x24e240 && a < 0x256240) ||
 +              off == 0x25626c || (a >= 0x260000 && a < 0x283000) ||
 +              (a >= 0x284000 && a < 0x2a0000) ||
@@ -2785,6 +2857,9 @@ new file mode 100644
 +    stl_le_p(event + 16, c);
 +    stl_le_p(event + 20, d);
 +    g_checksum_update(v->path, event, 8 + len);
++    if (s->pc == 0x127ff8) {
++        v->cache_queries++;
++    }
 +    if (s->pc >= SONY_POOL_BASE && s->pc < SONY_POOL_END) {
 +        fprintf(stderr, "native %08x %08x\n", s->pc, t->pc);
 +    }
@@ -3071,6 +3146,11 @@ new file mode 100644
 +    v->local[0x23] = 0x60000010;
 +    v->csr_valid[35] = v->csr_valid[36] = v->cfg_valid[2] = true;
 +    v->cfg_valid[0x31] = v->cfg_valid[0x39] = true;
++    v->cfg_valid[8] = true;
++    v->cfg_valid[0x59] = true;
++    v->cfg[0x59] = v->control;
++    v->local_valid[0x7e] = v->local_valid[0x82] = v->local_valid[0xa4] = true;
++    v->local[0xa4] = v->ext[48] = 0x04000000 >> 2;
 +    v->local_valid[0xab] = v->local_valid[0xac] = true;
 +    v->local[0xab] = 0x219bd0;
 +    v->local[0xac] = 0x221bc8;
