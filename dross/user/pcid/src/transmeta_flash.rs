@@ -13,6 +13,7 @@ pub const NORMAL_HEADER_WINDOW_OFFSET: usize = 0x40000;
 pub const FIRST_CHANGED_HEADER_BYTE: usize = 0x3f;
 pub const LAST_CHANGED_HEADER_BYTE: usize = 0x56;
 pub const CHANGED_HEADER_BYTES: usize = 24;
+const ENVELOPE_MAGIC_BYTES: usize = 4;
 
 pub const STOCK_SECTOR_SHA256: [u8; 32] = [
     0xa7, 0xa2, 0x07, 0xd6, 0x48, 0x74, 0x71, 0x99, 0xee, 0x19, 0xab, 0x5a, 0xf8, 0xec, 0xe8, 0x8f,
@@ -33,6 +34,30 @@ const DQ5: u8 = 1 << 5;
 pub trait ByteFlash {
     fn read(&mut self, offset: usize) -> u8;
     fn write(&mut self, offset: usize, value: u8);
+
+    /// Start a device-specific wall-clock bound in addition to the engine's
+    /// fixed read-count bound. Models and other offline implementations do
+    /// not need a clock; a live adapter must override both methods.
+    fn start_poll(&mut self, _operation: PollOperation) {}
+    fn poll_expired(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PollOperation {
+    Erase,
+    Program,
+}
+
+/// The rollback guardian may retire the reset timer only after its flash and
+/// decode proof, durable evidence save, and boot-slot settlement all complete.
+pub fn guardian_may_stop_watchdog(
+    flash_and_decode_exact: bool,
+    report_saved: bool,
+    boot_slot_settled: bool,
+) -> bool {
+    flash_and_decode_exact && report_saved && boot_slot_settled
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,10 +77,10 @@ pub enum RewriteError {
     WrongDeltaCount {
         observed: usize,
     },
-    StockHashMismatch {
+    BaselineHashMismatch {
         observed: [u8; 32],
     },
-    CandidateHashMismatch {
+    TargetHashMismatch {
         observed: [u8; 32],
     },
     BaselineMismatch {
@@ -81,26 +106,31 @@ pub enum RewriteError {
 
 #[derive(Clone, Copy)]
 struct RewritePolicy {
-    stock_sha256: [u8; 32],
-    candidate_sha256: [u8; 32],
+    baseline_sha256: [u8; 32],
+    target_sha256: [u8; 32],
 }
 
 const FIRST_WRITE_POLICY: RewritePolicy = RewritePolicy {
-    stock_sha256: STOCK_SECTOR_SHA256,
-    candidate_sha256: CANDIDATE_SECTOR_SHA256,
+    baseline_sha256: STOCK_SECTOR_SHA256,
+    target_sha256: CANDIDATE_SECTOR_SHA256,
+};
+
+const STOCK_ROLLBACK_POLICY: RewritePolicy = RewritePolicy {
+    baseline_sha256: CANDIDATE_SECTOR_SHA256,
+    target_sha256: STOCK_SECTOR_SHA256,
 };
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn authorize(policy: RewritePolicy, stock: &[u8], candidate: &[u8]) -> Result<(), RewriteError> {
-    if stock.len() != SECTOR_BYTES || candidate.len() != SECTOR_BYTES {
+fn authorize(policy: RewritePolicy, baseline: &[u8], target: &[u8]) -> Result<(), RewriteError> {
+    if baseline.len() != SECTOR_BYTES || target.len() != SECTOR_BYTES {
         return Err(RewriteError::WrongLength);
     }
 
     let mut changes = 0;
-    for (offset, (before, after)) in stock.iter().zip(candidate).enumerate() {
+    for (offset, (before, after)) in baseline.iter().zip(target).enumerate() {
         if before == after {
             continue;
         }
@@ -113,13 +143,13 @@ fn authorize(policy: RewritePolicy, stock: &[u8], candidate: &[u8]) -> Result<()
         return Err(RewriteError::WrongDeltaCount { observed: changes });
     }
 
-    let observed = sha256(stock);
-    if observed != policy.stock_sha256 {
-        return Err(RewriteError::StockHashMismatch { observed });
+    let observed = sha256(baseline);
+    if observed != policy.baseline_sha256 {
+        return Err(RewriteError::BaselineHashMismatch { observed });
     }
-    let observed = sha256(candidate);
-    if observed != policy.candidate_sha256 {
-        return Err(RewriteError::CandidateHashMismatch { observed });
+    let observed = sha256(target);
+    if observed != policy.target_sha256 {
+        return Err(RewriteError::TargetHashMismatch { observed });
     }
     Ok(())
 }
@@ -130,6 +160,39 @@ pub struct RewriteReport {
     pub poll_reads: usize,
     pub programmed_bytes: usize,
     pub verified_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FirstWriteError {
+    /// No flash command was issued. The fixed policy or live stock sector did
+    /// not match, so no rescue was necessary.
+    Refused {
+        error: RewriteError,
+        report: RewriteReport,
+    },
+    /// A bounded poll expired while the device might still be executing its
+    /// embedded algorithm. Program/erase commands are ignored while busy, so
+    /// software must not claim or attempt rescue until hardware reset has
+    /// returned the part to read-array mode.
+    BusyIndeterminate {
+        error: RewriteError,
+        report: RewriteReport,
+    },
+    /// The candidate transaction failed after a command, but the same engine
+    /// immediately restored and verified the pinned stock bytes.
+    Restored {
+        write_error: RewriteError,
+        write_report: RewriteReport,
+        restore_report: RewriteReport,
+    },
+    /// Both the candidate transaction and its one bounded stock rescue failed.
+    /// The caller must treat the flash as indeterminate and stop boot/storage.
+    RestoreFailed {
+        write_error: RewriteError,
+        write_report: RewriteReport,
+        restore_error: RewriteError,
+        restore_report: RewriteReport,
+    },
 }
 
 pub struct Engine<'a, I: ByteFlash> {
@@ -183,6 +246,9 @@ impl<'a, I: ByteFlash> Engine<'a, I> {
                     Err(PollError::Dq5)
                 };
             }
+            if self.io.poll_expired() {
+                return Err(PollError::Timeout);
+            }
         }
         Err(PollError::Timeout)
     }
@@ -194,6 +260,7 @@ impl<'a, I: ByteFlash> Engine<'a, I> {
         self.command(UNLOCK_1, 0xaa);
         self.command(UNLOCK_2, 0x55);
         self.command(NORMAL_HEADER_WINDOW_OFFSET, 0x30);
+        self.io.start_poll(PollOperation::Erase);
         self.poll(NORMAL_HEADER_WINDOW_OFFSET, 0xff)
     }
 
@@ -206,11 +273,15 @@ impl<'a, I: ByteFlash> Engine<'a, I> {
         self.command(UNLOCK_2, 0x55);
         self.command(UNLOCK_1, 0xa0);
         self.command(offset, value);
+        self.io.start_poll(PollOperation::Program);
         self.poll(offset, value)
     }
 
     fn fail(&mut self, error: RewriteError) -> Result<RewriteReport, RewriteError> {
-        // F0 is valid in every flash state. Every error after the first command returns the part to read-array mode.
+        // Request read-array mode. During a genuinely busy embedded operation
+        // the part ignores this command; the higher-level first-write API
+        // therefore classifies a bounded poll timeout as indeterminate and
+        // requires hardware reset rather than attempting another command.
         self.reset();
         Err(error)
     }
@@ -220,12 +291,100 @@ impl<'a, I: ByteFlash> Engine<'a, I> {
     /// every live byte with the stock sector. Authorization or baseline failures issue no command at all. Once erase
     /// begins, any failure issues F0 and stops; no later byte or sector is attempted. Success includes an
     /// erased-sector check and a full candidate readback.
-    pub fn rewrite_normal_header(
+    /// Performs the fixed first write and, if any flash command has already
+    /// been issued when it fails, makes one immediate bounded attempt to put
+    /// the exact stock sector back. The rescue is armed only by successful
+    /// validation of the pinned stock/candidate pair; it accepts a partially
+    /// erased or programmed live sector because that is precisely the state
+    /// it exists to recover.
+    pub fn rewrite_normal_header_with_rescue(
         &mut self,
         stock: &[u8],
         candidate: &[u8],
+    ) -> Result<RewriteReport, FirstWriteError> {
+        self.rewrite_with_rescue_policies(
+            FIRST_WRITE_POLICY,
+            STOCK_ROLLBACK_POLICY,
+            stock,
+            candidate,
+        )
+    }
+
+    fn rewrite_with_rescue_policies(
+        &mut self,
+        forward: RewritePolicy,
+        rollback: RewritePolicy,
+        stock: &[u8],
+        candidate: &[u8],
+    ) -> Result<RewriteReport, FirstWriteError> {
+        match self.rewrite_with_policy(forward, stock, candidate) {
+            Ok(report) => Ok(report),
+            Err(error) if self.report.command_writes == 0 => Err(FirstWriteError::Refused {
+                error,
+                report: self.report,
+            }),
+            Err(error @ RewriteError::Erase(PollError::Timeout))
+            | Err(
+                error @ RewriteError::Program {
+                    error: PollError::Timeout,
+                    ..
+                },
+            ) => Err(FirstWriteError::BusyIndeterminate {
+                error,
+                report: self.report,
+            }),
+            Err(write_error) => {
+                let write_report = self.report;
+                self.report = RewriteReport::default();
+                if let Err(restore_error) = authorize(rollback, candidate, stock) {
+                    return Err(FirstWriteError::RestoreFailed {
+                        write_error,
+                        write_report,
+                        restore_error,
+                        restore_report: self.report,
+                    });
+                }
+                match self.rewrite_authorized_target(stock) {
+                    Ok(restore_report) => Err(FirstWriteError::Restored {
+                        write_error,
+                        write_report,
+                        restore_report,
+                    }),
+                    Err(restore_error) => Err(FirstWriteError::RestoreFailed {
+                        write_error,
+                        write_report,
+                        restore_error,
+                        restore_report: self.report,
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Restores the same sector to the exact stock bytes. This is not a
+    /// general writer: the only accepted live baseline is the pinned first
+    /// candidate, and the only accepted target is the pinned stock sector.
+    pub fn restore_stock_header(
+        &mut self,
+        candidate: &[u8],
+        stock: &[u8],
     ) -> Result<RewriteReport, RewriteError> {
-        self.rewrite_with_policy(FIRST_WRITE_POLICY, stock, candidate)
+        self.rewrite_with_policy(STOCK_ROLLBACK_POLICY, candidate, stock)
+    }
+
+    /// After a hardware reset interrupted the first write, erase whatever is
+    /// left in the fixed sector and restore the exact stock bytes. The caller
+    /// must first prove that every byte outside this sector and the complete
+    /// recovery CMS remain stock. The immutable candidate/stock pair is still
+    /// reauthorized here; only the damaged live-sector baseline is waived.
+    pub fn recover_stock_header_after_reset(
+        &mut self,
+        candidate: &[u8],
+        stock: &[u8],
+    ) -> Result<RewriteReport, RewriteError> {
+        self.report = RewriteReport::default();
+        authorize(STOCK_ROLLBACK_POLICY, candidate, stock)?;
+        self.rewrite_authorized_target(stock)
     }
 
     fn rewrite_with_policy(
@@ -234,6 +393,7 @@ impl<'a, I: ByteFlash> Engine<'a, I> {
         stock: &[u8],
         candidate: &[u8],
     ) -> Result<RewriteReport, RewriteError> {
+        self.report = RewriteReport::default();
         authorize(policy, stock, candidate)?;
         for (relative, expected) in stock.iter().copied().enumerate() {
             let observed = self.read(NORMAL_HEADER_WINDOW_OFFSET + relative);
@@ -247,6 +407,13 @@ impl<'a, I: ByteFlash> Engine<'a, I> {
             self.report.verified_bytes += 1;
         }
 
+        self.rewrite_authorized_target(candidate)
+    }
+
+    fn rewrite_authorized_target(
+        &mut self,
+        candidate: &[u8],
+    ) -> Result<RewriteReport, RewriteError> {
         if let Err(error) = self.erase() {
             return self.fail(RewriteError::Erase(error));
         }
@@ -262,7 +429,16 @@ impl<'a, I: ByteFlash> Engine<'a, I> {
             self.report.verified_bytes += 1;
         }
 
-        for (relative, value) in candidate.iter().copied().enumerate() {
+        // Keep the normal envelope invalid across any interruption: program
+        // the complete body first, then magic bytes 1..3, and byte 0 last.
+        // Until the final byte succeeds the loader cannot mistake a partial
+        // normal sector for a complete Qa[y envelope and should take its
+        // independently preserved recovery path.
+        for relative in (ENVELOPE_MAGIC_BYTES..SECTOR_BYTES)
+            .chain(1..ENVELOPE_MAGIC_BYTES)
+            .chain(core::iter::once(0))
+        {
+            let value = candidate[relative];
             if value == 0xff {
                 continue;
             }
@@ -296,6 +472,20 @@ mod tests {
     use super::*;
     use std::vec;
     use std::vec::Vec;
+
+    #[test]
+    fn guardian_stops_timer_only_after_all_three_proofs() {
+        for flash in [false, true] {
+            for saved in [false, true] {
+                for settled in [false, true] {
+                    assert_eq!(
+                        guardian_may_stop_watchdog(flash, saved, settled),
+                        flash && saved && settled
+                    );
+                }
+            }
+        }
+    }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum State {
@@ -430,8 +620,8 @@ mod tests {
 
     fn policy_for(stock: &[u8], candidate: &[u8]) -> RewritePolicy {
         RewritePolicy {
-            stock_sha256: sha256(stock),
-            candidate_sha256: sha256(candidate),
+            baseline_sha256: sha256(stock),
+            target_sha256: sha256(candidate),
         }
     }
 
@@ -448,12 +638,37 @@ mod tests {
         )
     }
 
+    fn rescue_test(
+        model: &mut Model,
+        poll_limit: usize,
+        stock: &[u8],
+        candidate: &[u8],
+    ) -> Result<RewriteReport, FirstWriteError> {
+        Engine::new(model, poll_limit).rewrite_with_rescue_policies(
+            policy_for(stock, candidate),
+            policy_for(candidate, stock),
+            stock,
+            candidate,
+        )
+    }
+
     #[test]
     fn exact_sector_only_and_full_readback() {
         let stock = vec![0xff; SECTOR_BYTES];
         let candidate = candidate_for(&stock);
         let mut model = Model::with_sector(&stock);
         let report = rewrite_test(&mut model, 32, &stock, &candidate).unwrap();
+        assert_eq!(
+            &model.writes[..6],
+            &[
+                (UNLOCK_1, 0xaa),
+                (UNLOCK_2, 0x55),
+                (UNLOCK_1, 0x80),
+                (UNLOCK_1, 0xaa),
+                (UNLOCK_2, 0x55),
+                (NORMAL_HEADER_WINDOW_OFFSET, 0x30),
+            ]
+        );
         assert_eq!(report.programmed_bytes, CHANGED_HEADER_BYTES);
         assert_eq!(report.verified_bytes, SECTOR_BYTES * 3);
         assert_eq!(report.command_writes, 6 + 1 + CHANGED_HEADER_BYTES * 4 + 1);
@@ -462,6 +677,34 @@ mod tests {
             candidate.as_slice()
         );
         assert_eq!(model.writes.last(), Some(&(0, 0xf0)));
+    }
+
+    #[test]
+    fn envelope_magic_is_programmed_last() {
+        let mut stock = vec![0xff; SECTOR_BYTES];
+        stock[..ENVELOPE_MAGIC_BYTES].copy_from_slice(&[0x51, 0x61, 0x5b, 0x79]);
+        let candidate = candidate_for(&stock);
+        let mut model = Model::with_sector(&stock);
+        rewrite_test(&mut model, 32, &stock, &candidate).unwrap();
+        let programmed: Vec<_> = model
+            .writes
+            .windows(4)
+            .filter_map(|writes| {
+                (writes[0] == (UNLOCK_1, 0xaa)
+                    && writes[1] == (UNLOCK_2, 0x55)
+                    && writes[2] == (UNLOCK_1, 0xa0))
+                    .then_some(writes[3])
+            })
+            .collect();
+        assert_eq!(
+            &programmed[programmed.len() - ENVELOPE_MAGIC_BYTES..],
+            &[
+                (NORMAL_HEADER_WINDOW_OFFSET + 1, 0x61),
+                (NORMAL_HEADER_WINDOW_OFFSET + 2, 0x5b),
+                (NORMAL_HEADER_WINDOW_OFFSET + 3, 0x79),
+                (NORMAL_HEADER_WINDOW_OFFSET, 0x51),
+            ]
+        );
     }
 
     #[test]
@@ -499,8 +742,9 @@ mod tests {
         let candidate = candidate_for(&stock);
         let mut model = Model::with_sector(&stock);
         assert!(matches!(
-            Engine::new(&mut model, 32).rewrite_normal_header(&stock, &candidate),
-            Err(RewriteError::StockHashMismatch { .. })
+            Engine::new(&mut model, 32)
+                .rewrite_with_policy(FIRST_WRITE_POLICY, &stock, &candidate,),
+            Err(RewriteError::BaselineHashMismatch { .. })
         ));
         assert!(model.writes.is_empty());
 
@@ -580,5 +824,134 @@ mod tests {
             })
         );
         assert_eq!(verify.writes.last(), Some(&(0, 0xf0)));
+    }
+
+    #[test]
+    fn post_command_failure_restores_and_verifies_stock() {
+        let stock = vec![0xff; SECTOR_BYTES];
+        let candidate = candidate_for(&stock);
+        let mut model = Model::with_sector(&stock);
+        model.fail_operation = Some((2, PollError::Dq5));
+        let outcome = rescue_test(&mut model, 32, &stock, &candidate).unwrap_err();
+        let FirstWriteError::Restored {
+            write_error,
+            write_report,
+            restore_report,
+        } = outcome
+        else {
+            panic!("expected a verified stock rescue, got {outcome:?}");
+        };
+        assert!(matches!(write_error, RewriteError::Program { .. }));
+        assert!(write_report.command_writes > 0);
+        assert_eq!(restore_report.verified_bytes, SECTOR_BYTES * 2);
+        assert_eq!(
+            &model.bytes[NORMAL_HEADER_WINDOW_OFFSET..NORMAL_HEADER_WINDOW_OFFSET + SECTOR_BYTES],
+            stock.as_slice()
+        );
+        assert_eq!(model.writes.last(), Some(&(0, 0xf0)));
+    }
+
+    #[test]
+    fn precommand_refusal_does_not_attempt_rescue() {
+        let stock = vec![0xff; SECTOR_BYTES];
+        let candidate = candidate_for(&stock);
+        let mut model = Model::with_sector(&stock);
+        model.bytes[NORMAL_HEADER_WINDOW_OFFSET + 7] = 0;
+        assert!(matches!(
+            rescue_test(&mut model, 32, &stock, &candidate),
+            Err(FirstWriteError::Refused {
+                error: RewriteError::BaselineMismatch { offset: 7, .. },
+                report: RewriteReport {
+                    command_writes: 0,
+                    ..
+                }
+            })
+        ));
+        assert!(model.writes.is_empty());
+    }
+
+    #[test]
+    fn poll_timeout_does_not_issue_a_rescue_command() {
+        let stock = vec![0xff; SECTOR_BYTES];
+        let candidate = candidate_for(&stock);
+        let mut model = Model::with_sector(&stock);
+        model.fail_operation = Some((2, PollError::Timeout));
+        let forward = policy_for(&stock, &candidate);
+        let rollback = policy_for(&candidate, &stock);
+        let outcome = Engine::new(&mut model, 3)
+            .rewrite_with_rescue_policies(forward, rollback, &stock, &candidate)
+            .unwrap_err();
+        assert!(matches!(
+            outcome,
+            FirstWriteError::BusyIndeterminate {
+                error: RewriteError::Program {
+                    error: PollError::Timeout,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert_eq!(model.operations, 2);
+    }
+
+    #[test]
+    fn failed_rescue_reports_indeterminate_state_and_stops() {
+        let stock = vec![0xff; SECTOR_BYTES];
+        let candidate = candidate_for(&stock);
+        let forward = policy_for(&stock, &candidate);
+        let rollback = policy_for(&candidate, &stock);
+        // Forward operation 2 receives a confirmed DQ5 failure, which admits
+        // rescue. Rescue erase operation 3 then times out.
+        struct FailRescue(Model);
+        impl ByteFlash for FailRescue {
+            fn read(&mut self, offset: usize) -> u8 {
+                self.0.read(offset)
+            }
+            fn write(&mut self, offset: usize, value: u8) {
+                self.0.write(offset, value);
+                if self.0.operations == 2 {
+                    self.0.fail_operation = Some((3, PollError::Timeout));
+                }
+            }
+        }
+        let mut inner = Model::with_sector(&stock);
+        inner.fail_operation = Some((2, PollError::Dq5));
+        let mut model = FailRescue(inner);
+        let outcome = Engine::new(&mut model, 3)
+            .rewrite_with_rescue_policies(forward, rollback, &stock, &candidate)
+            .unwrap_err();
+        assert!(matches!(
+            outcome,
+            FirstWriteError::RestoreFailed {
+                restore_error: RewriteError::Erase(PollError::Timeout),
+                ..
+            }
+        ));
+        assert_eq!(model.0.writes.last(), Some(&(0, 0xf0)));
+    }
+
+    #[test]
+    fn post_reset_recovery_accepts_partial_sector_but_only_fixed_stock_target() {
+        let stock = vec![0xff; SECTOR_BYTES];
+        let candidate = candidate_for(&stock);
+        let mut model = Model::with_sector(&stock);
+        model.bytes[NORMAL_HEADER_WINDOW_OFFSET + 0x1234] = 0;
+        let report = Engine::new(&mut model, 32)
+            .rewrite_authorized_target(&stock)
+            .unwrap();
+        assert_eq!(report.verified_bytes, SECTOR_BYTES * 2);
+        assert_eq!(
+            &model.bytes[NORMAL_HEADER_WINDOW_OFFSET..NORMAL_HEADER_WINDOW_OFFSET + SECTOR_BYTES],
+            stock.as_slice()
+        );
+
+        let mut model = Model::with_sector(&candidate);
+        let mut wrong_stock = stock.clone();
+        wrong_stock[0] = 0;
+        assert!(matches!(
+            Engine::new(&mut model, 32).recover_stock_header_after_reset(&candidate, &wrong_stock),
+            Err(RewriteError::UnexpectedDelta { offset: 0 })
+        ));
+        assert!(model.writes.is_empty());
     }
 }
