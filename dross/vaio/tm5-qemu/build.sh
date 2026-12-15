@@ -43,4 +43,5 @@ ninja -j "${JOBS:-12}" qemu-system-tm5 qemu-system-i386
 python3 -B "$here/compare.py" "$PWD/qemu-system-tm5"
 if [ -n "${VAIO_CMS_EVIDENCE:-}" ]; then
     python3 -B "$here/boot_sony.py" "$PWD/qemu-system-i386"
+    python3 -B "$here/boot_tm5.py" "$PWD/qemu-system-tm5"
 fi
