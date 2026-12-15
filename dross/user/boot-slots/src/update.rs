@@ -31,6 +31,19 @@ pub trait Staging {
     fn sync(&mut self);
 }
 
+/// A serviced VAIO apply must never fall through to an older kit's timed
+/// confirmation when init failed to duplicate a grant for a restarted run.
+pub fn apply_routes<'a>(vaio_service: bool, names: impl Iterator<Item = &'a str> + Clone) -> bool {
+    !vaio_service || ["block", "files", "booted", "watchdog", "restart", "boot-image"].iter()
+        .all(|required| names.clone().filter(|name| name == required).count() == 1)
+}
+
+/// One exact handle-free word from init. Neither an empty successful read
+/// nor the prefix of a different message confirms a boot trial.
+pub fn booted_ok(buf: &[u8], read: Option<(usize, usize)>) -> bool {
+    read == Some((2, 0)) && buf.get(..2) == Some(b"ok")
+}
+
 /// How the program learns this start booted OK.
 pub trait Start {
     /// The slot stage 1 loaded (`trial`, `boot` or `previous`), if it said.

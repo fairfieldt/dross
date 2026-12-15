@@ -272,3 +272,20 @@ fn a_second_install_in_one_start_is_refused_while_boot_image_serves() {
     apply(&fs, &mut Boot::new(Some("boot"), true), Ok(&mut folder)).unwrap();
     assert_eq!(contents(&fs, BOOT), third);
 }
+
+#[test]
+fn vaio_service_does_not_inherit_legacy_timed_confirmation() {
+    let names = ["block", "files", "booted", "watchdog", "restart", "boot-image"];
+    assert!(update::apply_routes(true, names.into_iter()));
+    assert!(update::apply_routes(false, ["block"].into_iter()));
+    for missing in names {
+        assert!(!update::apply_routes(true, names.into_iter().filter(|name| *name != missing)));
+        assert!(!update::apply_routes(true, names.into_iter().chain([missing])));
+    }
+    assert!(update::booted_ok(b"ok", Some((2, 0))));
+    for bad in [None, Some((0, 0)), Some((1, 0)), Some((2, 1)), Some((3, 0)), Some((usize::MAX, 0))] {
+        assert!(!update::booted_ok(b"ok\0", bad));
+    }
+    assert!(!update::booted_ok(b"no", Some((2, 0))));
+    assert!(!update::booted_ok(b"", Some((2, 0))));
+}

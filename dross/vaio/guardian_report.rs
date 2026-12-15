@@ -11,6 +11,7 @@ const _: () = assert!(MAX_FRAME <= dross_abi::MSG_BYTES);
 pub const STOCK_SHA256: &str = "fdc5fb2b1a8dc5de42c85b85b09df8b59558b883e40fb87e1a758ed4ebac489e";
 pub const CANDIDATE_SHA256: &str =
     "f1af4663df84cb1a746b6d7df0946dddad3c6571e79a59d726e05632eb2c7d8d";
+#[allow(dead_code)] // Used only by the producer.
 pub const CANDIDATE_VERSION: &[u8] = b"20020207 23:55 dross trial 4.3.0#7";
 
 fn success(report: &[u8]) -> Option<()> {

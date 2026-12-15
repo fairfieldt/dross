@@ -1,0 +1,17 @@
+channel fsready
+channel bootslots
+channel bootfiles
+channel trialok
+channel trialbooted
+pre-pci-check transmeta-romctl cms-evidence %operation=rollback-guard
+channel cms-saved
+service filedisk @bootslots=disk2
+service ali-watchdog %slot=$dross-boot-slot @trialok=trial
+service fsd @fsready=ready @bootfiles=files
+wait fsready 60000
+native-check transmeta-guard-save 0 @cms-evidence=evidence @+bootfiles=files @cms-saved=done %pci=none
+require cms-saved 10000 7361766564
+native oscar-session
+service boot-update @+bootslots=block @+bootfiles=files %command=apply %slot=$dross-boot-slot @trialok=watchdog @trialbooted=booted @trialrestart=restart @+bootimage2=boot-image
+check /bin/busybox 0 sh /etc/booted-ok.sh
+send trialbooted ok

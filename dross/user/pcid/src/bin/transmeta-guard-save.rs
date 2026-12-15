@@ -53,7 +53,8 @@ fn save(boot: &Bootstrap) -> Result<(), &'static str> {
     }
     drop(file);
     drop(files);
-    sys::channel_write(done, b"saved", &[]).map_err(|_| "acknowledgment")
+    sys::channel_write(done, b"saved", &[]).map_err(|_| "acknowledgment")?;
+    sys::close(done).map_err(|_| "closing acknowledgment")
 }
 
 fn main(handle: Handle) -> i32 {

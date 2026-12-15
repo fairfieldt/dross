@@ -221,3 +221,15 @@ after-session = [
     "send trialbooted ok",
 ]
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
+
+# Optional stock rollback image only. Init runs the check before any other
+# process. The saver borrows boot-update's end while boot-update cannot start.
+[features.cms-rollback-guard]
+channels = [
+    "pre-pci-check transmeta-romctl cms-evidence %operation=rollback-guard",
+    "channel cms-saved",
+]
+services = [
+    "native-check transmeta-guard-save 0 @cms-evidence=evidence @+bootfiles=files @cms-saved=done %pci=none",
+    "require cms-saved 10000 7361766564",
+]
