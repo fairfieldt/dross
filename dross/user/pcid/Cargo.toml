@@ -10,7 +10,7 @@ native = ["dross-rt/runtime"]
 # Deliberately absent from every normal bundle. The first-write and rollback
 # guardian are separate compile-time authorities and go in different images.
 vaio-cms-flash-write = []
-vaio-cms-flash-rollback = ["dep:ali-watchdog"]
+vaio-cms-flash-rollback = []
 # Private QEMU CPU fixture; never a physical qualification module.
 cold-progress-cpu-fixture = []
 
@@ -49,6 +49,13 @@ test = false
 bench = false
 
 [[bin]]
+name = "transmeta-guard-save"
+path = "src/bin/transmeta-guard-save.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
 name = "apple-pcie-inventory"
 path = "src/bin/apple-inventory.rs"
 required-features = ["native"]
@@ -66,7 +73,6 @@ bench = false
 dross-rt = { path = "../rt", default-features = false }
 dross-abi = { path = "../../abi" }
 sha2 = { version = "0.10.9", default-features = false }
-ali-watchdog = { path = "../ali-watchdog", default-features = false, optional = true }
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
 apple-pmgr = { path = "../apple-pmgr", default-features = false }
