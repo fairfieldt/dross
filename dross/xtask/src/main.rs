@@ -31,6 +31,8 @@ const USAGE: &str = "usage: cargo xtask build|install|run|stop|status TARGET   (
            for vaio/xp.py install
   vaio-vm  The VAIO's graph on QEMU's pc machine (i586/build-graph.py --platform vaio-vm): also disk.img, which a BIOS
            boots (GRUB), for i586/run-vm.py (KVM on an x86_64 Linux host, never the Mac)
+  rv32     32-bit RISC-V (RV32GC + Sv32) selftest image for qemu-system-riscv32 -M virt: selftest.kernel and
+           selftest.bundle from rv32/build.sh selftest (run with rv32/run-qemu.py)
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS; builds its Mesa once per tree
            (MESA names another)
   phone    OnePlus 6 or 6T touch shell, DIR/image/dross-BOARD.img: phone/shell_image.py with ARGS (--stock DTB
@@ -282,6 +284,7 @@ fn run(args: &[String]) -> Result<()> {
         "five-vm" => five(&mut b, "five-vm")?,
         "vaio" => vaio(&mut b, "vaio")?,
         "vaio-vm" => vaio(&mut b, "vaio-vm")?,
+        "rv32" => rv32(&mut b)?,
         "aarch64" => aarch64(&mut b)?,
         "x86-vm" => x86_vm(&mut b)?,
         "hallow" => hallow(&mut b)?,
@@ -424,6 +427,17 @@ fn five(b: &mut Build, platform: &str) -> Result<(Value, Vec<PathBuf>)> {
         fs::copy(graph.join(name), b.o.out.join(name)).map_err(|e| format!("{name}: {e}"))?;
     }
     Ok((json!(if platform == "five-vm" { "five-vm" } else { "five-boot" }), artifacts))
+}
+
+fn rv32(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
+    b.run("sh", &["rv32/build.sh", "selftest"], &[])?;
+    let mut artifacts = Vec::new();
+    for name in ["selftest.kernel", "selftest.bundle"] {
+        let dst = b.o.out.join(name);
+        fs::copy(b.root.join("target/rv32").join(name), &dst).map_err(|e| e.to_string())?;
+        artifacts.push(dst);
+    }
+    Ok((json!("rv32-selftest"), artifacts))
 }
 
 /// The Sony VAIO PCG-C1MSX's desktop graph (`vaio`), or its QEMU pc twin (`vaio-vm`, which also gets the disk a BIOS

@@ -86,8 +86,19 @@ fn main(boot: Handle) -> i32 {
             0
         }
         "port-denied" => {
-            // SAFETY: deliberately uses a port this process may not use.
+            // SAFETY: deliberately uses a port this process may not use (x86 only).
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
             unsafe { core::arch::asm!("out dx, al", in("dx") 0x80u16, in("al") 0u8) };
+            0
+        }
+        "illegal-insn" => {
+            // SAFETY: deliberately executes an illegal instruction to verify user fault isolation.
+            #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
+            unsafe { core::arch::asm!("unimp") };
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            unsafe { core::arch::asm!("ud2") };
+            #[cfg(target_arch = "aarch64")]
+            unsafe { core::arch::asm!("udf #0") };
             0
         }
         "read-only" => {
@@ -116,6 +127,7 @@ fn main(boot: Handle) -> i32 {
 }
 
 /// Writes `text` to COM1 from user mode, past the kernel's console.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 fn com1_write(b: &Bootstrap, text: &[u8]) {
     let r = b.handle("resource/com1").expect("com1");
     sys::ioport_enable(r, 0x3f8, 8).expect("ioport_enable");
@@ -127,6 +139,8 @@ fn com1_write(b: &Bootstrap, text: &[u8]) {
         }
     }
 }
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+fn com1_write(_b: &Bootstrap, _text: &[u8]) {}
 
 /// Maps pages 4 to 7 of a 16-page object (page N holds N + 1) that came READ | MAP | TRANSFER; returns 0 when
 /// VM_MEMORY reaches only those pages with no more rights, else the number of the first failed check.
@@ -377,6 +391,11 @@ fn run_all(b: &Bootstrap) -> i32 {
     for h in [derived, sealed, object, x, y] { sys::close(h).unwrap(); }
 
     if let Some(resource) = b.handle("resource/test-mmio") {
+        let mmio_base = b
+            .value("test-mmio-base")
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|a| a & !4095)
+            .unwrap_or(0xfec00000);
         // Only mapping permissions are tested; no device register is read or written.
         let maps = |memory, flags| match sys::vm_map(memory, 0, 4096, 0, flags) {
             Ok(address) => { sys::vm_unmap(address, 4096).unwrap(); true }
@@ -384,7 +403,7 @@ fn run_all(b: &Bootstrap) -> i32 {
             Err(error) => panic!("MMIO mapping check: {error:?}"),
         };
         let readonly = sys::dup(resource, rights::READ | rights::DUPLICATE | rights::TRANSFER).unwrap();
-        let memory = sys::mem_physical(readonly, 0xfec00000, 4096).unwrap();
+        let memory = sys::mem_physical(readonly, mmio_base, 4096).unwrap();
         let reduced = maps(memory, vm::READ)
             && !maps(memory, vm::READ | vm::WRITE)
             && !maps(memory, vm::READ | vm::EXECUTE);
@@ -398,7 +417,7 @@ fn run_all(b: &Bootstrap) -> i32 {
         for handle in [received[0], send, receive, memory, readonly] { sys::close(handle).unwrap(); }
 
         let restricted = sys::dup(resource, rights::READ).unwrap();
-        let memory = sys::mem_physical(restricted, 0xfec00000, 4096).unwrap();
+        let memory = sys::mem_physical(restricted, mmio_base, 4096).unwrap();
         let duplication = sys::dup(memory, rights::ALL);
         let (send, receive) = sys::channel_create().unwrap();
         let transfer = sys::channel_write(send, b"", &[memory]);
@@ -413,11 +432,11 @@ fn run_all(b: &Bootstrap) -> i32 {
         for handle in [restricted, send, receive] { sys::close(handle).unwrap(); }
 
         let neither = sys::dup(resource, rights::DUPLICATE).unwrap();
-        let result = sys::mem_physical(neither, 0xfec00000, 4096);
+        let result = sys::mem_physical(neither, mmio_base, 4096);
         t.check("physical resource requires read or write authority", result == Err(Error::AccessDenied), "");
         if let Ok(handle) = result { sys::close(handle).unwrap(); }
         sys::close(neither).unwrap();
-        let memory = sys::mem_physical(resource, 0xfec00000, 4096).unwrap();
+        let memory = sys::mem_physical(resource, mmio_base, 4096).unwrap();
         t.check("physical full authority remains writable and non-executable", maps(memory, vm::READ | vm::WRITE)
             && !maps(memory, vm::READ | vm::EXECUTE), "");
         sys::close(memory).unwrap();
@@ -466,12 +485,17 @@ fn run_all(b: &Bootstrap) -> i32 {
         sys::close(one).unwrap();
         sys::close(notification).unwrap();
     }
-    if let (Some(com1), Some(system)) = (b.handle("resource/com1"), b.handle("resource/system")) {
-        let (com1, system) = (sys::dup(com1, rights::READ).unwrap(), sys::dup(system, rights::READ).unwrap());
-        let ports = sys::ioport_enable(com1, 0x3f8, 8) == Err(Error::AccessDenied);
+    if let Some(system) = b.handle("resource/system") {
+        let system = sys::dup(system, rights::READ).unwrap();
         let exit = sys::raw(dross_abi::sys::SYSTEM_EXIT, [system.0 as u64, 0, 0, 0, 0, 0]) == Err(Error::AccessDenied);
-        t.check("IOPORT_ENABLE and SYSTEM_EXIT need WRITE", ports && exit, "");
-        sys::close(com1).unwrap();
+        if let Some(com1) = b.handle("resource/com1") {
+            let com1 = sys::dup(com1, rights::READ).unwrap();
+            let ports = sys::ioport_enable(com1, 0x3f8, 8) == Err(Error::AccessDenied);
+            t.check("IOPORT_ENABLE and SYSTEM_EXIT need WRITE", ports && exit, "");
+            sys::close(com1).unwrap();
+        } else {
+            t.check("SYSTEM_EXIT needs WRITE", exit, "");
+        }
         sys::close(system).unwrap();
     }
 
@@ -784,10 +808,11 @@ fn run_all(b: &Bootstrap) -> i32 {
     let us: alloc::vec::Vec<u64> = waits.iter().map(|w| w.load(Ordering::Relaxed)).collect();
     // On hardware within 5 ms; under QEMU on macOS the host delays timers by tens of ms, so only that they fire.
     #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::__cpuid;
+    let vm = core::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
     #[cfg(target_arch = "x86")]
-    use core::arch::x86::__cpuid;
-    let vm = __cpuid(1).ecx & 1 << 31 != 0;
+    let vm = core::arch::x86::__cpuid(1).ecx & (1 << 31) != 0;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    let vm = true;
     let late = if vm { 1_000_000 } else { 15_000 };
     let fine = got == want && us.iter().all(|&u| (10_000..late).contains(&u));
     t.check("timers", fine, &alloc::format!("(10 ms on each cpu took {:?} us; 0 = never woke)", us));
@@ -887,6 +912,21 @@ fn run_all(b: &Bootstrap) -> i32 {
                     core::arch::asm!("fistp qword ptr [{}]", in(reg) &mut back, options(nostack));
                     out = back;
                 }
+                // RISC-V D-extension: preserve a 64-bit bit pattern in ft0 across yield_now.
+                #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
+                unsafe {
+                    let mut back = 0u64;
+                    core::arch::asm!("fld ft0, 0({})", in(reg) &pattern, options(nostack));
+                    sys::yield_now();
+                    core::arch::asm!("fsd ft0, 0({})", in(reg) &mut back, options(nostack));
+                    out = back;
+                }
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    core::arch::asm!("fmov d0, {}", in(reg) pattern);
+                    sys::yield_now();
+                    core::arch::asm!("fmov {}, d0", out(reg) out);
+                }
                 ok &= out == pattern;
             }
             sys::notify_signal(d, if ok { 1 << k } else { 1 << (k + 8) }).unwrap();
@@ -925,9 +965,23 @@ fn run_all(b: &Bootstrap) -> i32 {
     t.check("preemption", got == 0b11 && c0 > 0 && c1 > 0, &alloc::format!("({c0} and {c1} loops)"));
 
     // Children: exit codes, and faults that end only the child.
-    for (mode, want) in
-        [("exit42", 42), ("page-fault", -1014), ("port-denied", -1013), ("read-only", -1014), ("serial", 0), ("log-wait", 0)]
-    {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    let children: &[(&str, i64)] = &[
+        ("exit42", 42),
+        ("page-fault", -1014),
+        ("port-denied", -1013),
+        ("read-only", -1014),
+        ("serial", 0),
+        ("log-wait", 0),
+    ];
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    let children: &[(&str, i64)] = &[
+        ("exit42", 42),
+        ("page-fault", -1),
+        ("illegal-insn", -1),
+        ("read-only", -1),
+    ];
+    for &(mode, want) in children {
         let mut bb = Builder::default().value("mode", mode);
         if mode == "serial" || mode == "log-wait" {
             bb = bb.handle("resource/com1", sys::dup(b.handle("resource/com1").unwrap(), rights::ALL).unwrap());
@@ -1003,5 +1057,8 @@ mod elf_image {
     pub const P_FILESZ: usize = 68;
     pub const P_MEMSZ: usize = 72;
     pub const OVERSIZED: u64 = 1 << 31;
+    #[cfg(target_arch = "x86")]
     pub const MACHINE: u16 = 3;
+    #[cfg(target_arch = "riscv32")]
+    pub const MACHINE: u16 = 0xf3;
 }

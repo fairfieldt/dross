@@ -264,6 +264,7 @@ fn start_builtin<H: Hooks>(fdt: &Fdt<'_>, hooks: &H) {
     // With no module bundle the seed can only have come from the tree. Without one this stops here, as on x86.
     crate::random::initialize(None);
     let (address, length) = hooks.init_image();
+    assert!(length > 0, "no boot bundle or built-in init supplied");
     let image = Arc::new(Memory::module(address, length));
     let (mine, theirs) = ChannelEnd::pair();
     // Base zero tells the program there's no serial port.
@@ -326,6 +327,8 @@ fn overflow_test(test: &str) -> ! {
         unsafe {
             #[cfg(target_arch = "riscv64")]
             core::arch::asm!("sub sp, sp, {far}", "sd zero, 0(sp)", "ebreak", far = in(reg) FAR, options(noreturn));
+            #[cfg(target_arch = "riscv32")]
+            core::arch::asm!("sub sp, sp, {far}", "sw zero, 0(sp)", "ebreak", far = in(reg) FAR as u32, options(noreturn));
             #[cfg(target_arch = "aarch64")]
             core::arch::asm!("sub sp, sp, {far}", "str xzr, [sp]", "brk #0", far = in(reg) FAR, options(noreturn));
         }
@@ -337,6 +340,8 @@ fn overflow_test(test: &str) -> ! {
         unsafe {
             #[cfg(target_arch = "riscv64")]
             core::arch::asm!("sub sp, sp, {away}", "csrsi sstatus, 2", "1: wfi", "j 1b", away = in(reg) AWAY, options(noreturn));
+            #[cfg(target_arch = "riscv32")]
+            core::arch::asm!("sub sp, sp, {away}", "csrsi sstatus, 2", "1: wfi", "j 1b", away = in(reg) AWAY as u32, options(noreturn));
             #[cfg(target_arch = "aarch64")]
             core::arch::asm!("sub sp, sp, {away}", "msr daifclr, #3", "1: wfi", "b 1b", away = in(reg) AWAY, options(noreturn));
         }

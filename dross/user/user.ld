@@ -14,13 +14,13 @@ SECTIONS {
     .text : ALIGN(4K) { *(.text .text.*) } :text
     .rodata : ALIGN(4K) { *(.rodata .rodata.*) } :rodata
     .note.dross : ALIGN(4) { KEEP(*(.note.dross)) } :rodata :note
-    .data : ALIGN(4K) { *(.data .data.*) *(.got .got.*) } :data
+    .data : ALIGN(4K) { *(.data .data.*) *(.sdata .sdata.*) *(.got .got.*) } :data
     /* .data may be empty, making this the first section in the RW segment. */
     .init_array : ALIGN(4K) {
         __init_array_start = .;
         KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*))) KEEP(*(.init_array))
         __init_array_end = .;
     } :data
-    .bss : ALIGN(4K) { *(.bss .bss.*) *(COMMON) } :data
+    .bss : ALIGN(4K) { *(.bss .bss.*) *(.sbss .sbss.*) *(COMMON) } :data
     /DISCARD/ : { *(.eh_frame*) *(.comment) *(.note*) }
 }

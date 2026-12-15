@@ -11,11 +11,11 @@ def compact(data):
         # Header size, program header offset field, its width and count, the load fields, section fields to clear.
         header, ph_at, counts_at, ph_width, ph_format, sections = 64, ("<Q", 32), 54, 56, "<IIQQQQQQ", ((40, 48), (58, 64))
         fields = lambda entry: (entry[0], entry[2], entry[5], entry[6])
-    elif len(data) >= 52 and data[:6] == b"\x7fELF\x01\x01" and struct.unpack_from("<HH", data, 16) == (2, 3):
+    elif len(data) >= 52 and data[:6] == b"\x7fELF\x01\x01" and struct.unpack_from("<HH", data, 16) in ((2, 3), (2, 243)):
         header, ph_at, counts_at, ph_width, ph_format, sections = 52, ("<I", 28), 42, 32, "<IIIIIIII", ((32, 36), (46, 52))
         fields = lambda entry: (entry[0], entry[1], entry[4], entry[5])
     else:
-        raise ValueError("expected a static RV64, AArch64 or 32-bit x86 executable")
+        raise ValueError("expected a static RV64, RV32, AArch64 or 32-bit x86 executable")
     ph = struct.unpack_from(*ph_at[:1], data, ph_at[1])[0]
     width, count = struct.unpack_from("<HH", data, counts_at)
     if width != ph_width or count == 0 or ph + width * count > len(data):

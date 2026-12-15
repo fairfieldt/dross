@@ -366,7 +366,7 @@ fn u16_at(b: &[u8], o: usize) -> u16 {
 fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
-#[cfg(not(target_arch = "x86"))]
+#[cfg(target_pointer_width = "64")]
 fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
@@ -523,40 +523,40 @@ pub fn spawn_supervised_in(
     start_native(prepared, cpu)
 }
 
-/// Where an executable's header and program headers keep what `prepare` reads: ELF64, or ELF32 for 32-bit x86.
+/// Where an executable's header and program headers keep what `prepare` reads: ELF64, or ELF32 for 32-bit targets.
 mod elf {
     use super::{u16_at, u32_at};
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(target_pointer_width = "64")]
     use super::u64_at;
 
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(target_pointer_width = "64")]
     pub const CLASS: u8 = 2;
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(target_pointer_width = "64")]
     pub const HEADER: usize = 64;
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(target_pointer_width = "64")]
     pub const PROGRAM_HEADER: usize = 56;
     /// The entry point, the program headers' offset, and the size and number of them.
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(target_pointer_width = "64")]
     pub fn header(h: &[u8; HEADER]) -> (u64, u64, u64, u64) {
         (u64_at(h, 24), u64_at(h, 32), u16_at(h, 54) as u64, u16_at(h, 56) as u64)
     }
     /// A program header's flags, file offset, address, size in the file and size in memory.
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(target_pointer_width = "64")]
     pub fn segment(ph: &[u8; PROGRAM_HEADER]) -> (u32, u64, u64, u64, u64) {
         (u32_at(ph, 4), u64_at(ph, 8), u64_at(ph, 16), u64_at(ph, 32), u64_at(ph, 40))
     }
 
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     pub const CLASS: u8 = 1;
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     pub const HEADER: usize = 52;
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     pub const PROGRAM_HEADER: usize = 32;
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     pub fn header(h: &[u8; HEADER]) -> (u64, u64, u64, u64) {
         (u32_at(h, 24) as u64, u32_at(h, 28) as u64, u16_at(h, 42) as u64, u16_at(h, 44) as u64)
     }
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     pub fn segment(ph: &[u8; PROGRAM_HEADER]) -> (u32, u64, u64, u64, u64) {
         (u32_at(ph, 24), u32_at(ph, 4) as u64, u32_at(ph, 8) as u64, u32_at(ph, 16) as u64, u32_at(ph, 20) as u64)
     }
@@ -813,7 +813,7 @@ pub fn audit_prepare() {
     elf[16..18].copy_from_slice(&2u16.to_le_bytes());
     elf[18..20].copy_from_slice(&crate::arch::ELF_MACHINE.to_le_bytes());
     // One readable, executable segment: the file's first 128 bytes in a page at 4 MiB.
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(target_pointer_width = "64")]
     {
         elf[24..32].copy_from_slice(&0x400000u64.to_le_bytes());
         elf[32..40].copy_from_slice(&64u64.to_le_bytes());
@@ -825,7 +825,7 @@ pub fn audit_prepare() {
         elf[96..104].copy_from_slice(&128u64.to_le_bytes());
         elf[104..112].copy_from_slice(&4096u64.to_le_bytes());
     }
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     {
         elf[24..28].copy_from_slice(&0x400000u32.to_le_bytes());
         elf[28..32].copy_from_slice(&52u32.to_le_bytes());
@@ -866,9 +866,9 @@ fn audit_toolkit(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
     use dross_abi::layout::{TOOLKIT_BASE, TOOLKIT_ID_NOTE, TOOLKIT_NOTE};
     // Where the header keeps the entry and the count, where the second program header is, and the first's and the
     // second's fields (as audit_shared_segments and audit_stated_stack).
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(target_pointer_width = "64")]
     let (entry_at, count_at, ph_at, offset_at, filesz_at, vaddr_at, memsz_at, width) = (24, 56, 64 + 56, 8, 32, 80, 104, 8);
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     let (entry_at, count_at, ph_at, offset_at, filesz_at, vaddr_at, memsz_at, width) = (24, 44, 52 + 32, 4, 16, 60, 72, 4);
     let set = |file: &mut [u8], at: usize, value: u64| file[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
     let note = |kind: u32, identity: &[u8; TOOLKIT_ID_BYTES]| {
@@ -946,9 +946,9 @@ fn audit_stated_stack(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
     use dross_abi::layout::{MIN_MAIN_STACK, STACK_NOTE};
     // The one-segment program with a second program header, PT_NOTE, over `notes` at 512 in the file: where the
     // header keeps the count, where the second program header is, and its offset and size fields.
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(target_pointer_width = "64")]
     let (count_at, ph_at, offset_at, filesz_at, width) = (56, 64 + 56, 8, 32, 8);
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     let (count_at, ph_at, offset_at, filesz_at, width) = (44, 52 + 32, 4, 16, 4);
     let program = |notes: &[u8]| {
         let mut file = [0u8; 1024];
@@ -1007,9 +1007,9 @@ fn audit_stated_stack(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
 #[cfg(feature = "audit-test")]
 fn audit_shared_segments(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
     // Where the one program header keeps its flags, offset, address and sizes.
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(target_pointer_width = "64")]
     let (flags_at, offset_at, vaddr_at, filesz_at, memsz_at, width) = (68, 72, 80, 96, 104, 8);
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     let (flags_at, offset_at, vaddr_at, filesz_at, memsz_at, width) = (76, 56, 60, 68, 72, 4);
     let set = |elf: &mut [u8; 128], at: usize, value: u64| elf[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
     // Each module names frames of its own, kept for the test's length.
