@@ -653,7 +653,7 @@ diff --git a/hw/tm5/vaio.c b/hw/tm5/vaio.c
 new file mode 100644
 --- /dev/null
 +++ b/hw/tm5/vaio.c
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,141 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Offline Sony TM5800 experiments. Only the known four-bank capture. */
 +#include "qemu/osdep.h"
@@ -712,6 +712,27 @@ new file mode 100644
 +    ms->supplied = (len + 1) / 9;
 +}
 +
++static void vaio_member(uint8_t *rom, uint8_t *out, unsigned len)
++{
++    z_stream z = { 0 };
++    int ret;
++
++    z.next_in = rom + ldl_le_p(rom + 8);
++    z.avail_in = ldl_le_p(rom + 12) - ldl_le_p(rom + 8);
++    z.next_out = out;
++    z.avail_out = len;
++    if (inflateInit2(&z, 31) != Z_OK) {
++        error_report("cannot initialize image decompressor");
++        exit(EXIT_FAILURE);
++    }
++    ret = inflate(&z, Z_FINISH);
++    inflateEnd(&z);
++    if (ret != Z_STREAM_END || z.total_out != len) {
++        error_report("invalid Sony gzip member");
++        exit(EXIT_FAILURE);
++    }
++}
++
 +static void vaio_init(MachineState *ms)
 +{
 +    g_autofree char *sha = NULL;
@@ -719,9 +740,6 @@ new file mode 100644
 +    gsize length;
 +    CPUTM5State *s;
 +    MemoryRegion *code;
-+    z_stream z = { 0 };
-+    uint8_t *rom;
-+    int ret;
 +
 +    if (!ms->firmware ||
 +        !g_file_get_contents(ms->firmware, (char **)&image, &length, NULL) ||
@@ -744,28 +762,15 @@ new file mode 100644
 +    s->start = SONY_CMS;
 +    s->end = SONY_POOL_END;
 +    s->pc = 0x11add0;
-+    s->budget = 4000000;
++    s->budget = 40000000;
 +    s->stop = UINT32_MAX;
 +    s->data_base = 0;
-+    s->data_len = 0x34c208;
++    s->data_len = 16 << 20;
 +    s->data = g_malloc0(s->data_len);
 +    s->rom_len = length;
 +    s->rom = g_steal_pointer(&image);
-+    rom = s->rom + 0xc0000;
-+    z.next_in = rom + ldl_le_p(rom + 8);
-+    z.avail_in = ldl_le_p(rom + 12) - ldl_le_p(rom + 8);
-+    z.next_out = s->data + SONY_CMS;
-+    z.avail_out = SONY_LENGTH;
-+    if (inflateInit2(&z, 31) != Z_OK) {
-+        error_report("cannot initialize CMS decompressor");
-+        exit(EXIT_FAILURE);
-+    }
-+    ret = inflate(&z, Z_FINISH);
-+    inflateEnd(&z);
-+    if (ret != Z_STREAM_END || z.total_out != SONY_LENGTH) {
-+        error_report("invalid Sony CMS gzip member");
-+        exit(EXIT_FAILURE);
-+    }
++    vaio_member(s->rom + 0x7916c, s->data + 0x46000, 0x7320);
++    vaio_member(s->rom + 0xc0000, s->data + SONY_CMS, SONY_LENGTH);
 +    code = g_new0(MemoryRegion, 1);
 +    memory_region_init_ram(code, NULL, "vaio.native", s->end, &error_fatal);
 +    memory_region_add_subregion(get_system_memory(), 0, code);
@@ -963,7 +968,7 @@ diff --git a/target/tm5/cpu.h b/target/tm5/cpu.h
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/cpu.h
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,89 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#ifndef TM5_CPU_H
 +#define TM5_CPU_H
@@ -979,6 +984,7 @@ new file mode 100644
 +#define TM5_STORES 64
 +#define SONY_IRAM 0x1c0000
 +#define SONY_CMS 0x8e000
++#define SONY_OEM 0xeff000
 +#define SONY_LENGTH 0x11c821
 +#define SONY_POOL_PAGES 64U
 +#define SONY_POOL_END 0x304000U
@@ -990,7 +996,10 @@ new file mode 100644
 +    uint32_t clock_origin, cache_queries, clock_offset;
 +    uint64_t idle;
 +    uint32_t s48, s56;
-+    bool overlay, config_override;
++    uint32_t iram_base, iram_length, iram_cursor;
++    uint8_t *remap;
++    uint32_t remap_reads, remap_writes;
++    bool config_override;
 +    GHashTable *tags;
 +    uint8_t pmu[256], isa[256];
 +    bool pmu_valid[256], isa_valid[256];
@@ -1053,7 +1062,7 @@ diff --git a/target/tm5/execute.c b/target/tm5/execute.c
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/execute.c
-@@ -0,0 +1,664 @@
+@@ -0,0 +1,678 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Recovered TM5 integer bundles. Evaluate against old state before publication. */
 +#include "qemu/osdep.h"
@@ -1090,7 +1099,9 @@ new file mode 100644
 +    unsigned csr, local;
 +    bool csr_write, local_write, fetch, divide;
 +    bool wide_out, config_read, config_write;
-+    uint32_t idle, iram_index;
++    bool dram_read, dram_write;
++    uint64_t dram_value;
++    uint32_t idle, iram_index, iram_base, iram_length;
 +    uint32_t csr_value, guest, width, fetched, mem_k, mem_atom;
 +    uint64_t local_value;
 +    bool wide_write;
@@ -1459,13 +1470,11 @@ new file mode 100644
 +         type == 0xaa || type == 0xb2 || type == 0xb8 || type == 0xba ||
 +         type == 0xbc || type == 0xbe || type == 0xe8 || type == 0xea || type == 0xec ||
 +         type == 0xee || type == 0xf8 || type == 0xfc || type == 0xfe)) {
-+        if (target >= 0x8000 && target < 0x8810) {
-+            if (!s->sony->overlay) {
-+                finish(s, "missing-overlay", 2);
-+            }
-+            target -= 0x8000;
++        if (s->sony->iram_cursor || (target & ~0x1fffU) != s->sony->iram_base) {
++            finish(s, "missing-overlay", 2);
 +        }
-+        if (s->sony->installed <= (target >> 3)) {
++        target &= 0x1fff;
++        if (target >= s->sony->iram_length || s->sony->installed <= (target >> 3)) {
 +            finish(s, "uninstalled-code", 2);
 +        }
 +        if (w >> 29 == 5) {
@@ -1615,6 +1624,17 @@ new file mode 100644
 +         !s->sony->published[(t.pc - 1 - SONY_POOL_BASE) / 32])) {
 +        finish(s, "uninstalled-code", 2);
 +    }
++    if (s->sony && s->pc >= SONY_IRAM && s->pc < SONY_IRAM + 0x2000 &&
++        (s->sony->iram_cursor || t.pc > SONY_IRAM + s->sony->iram_length)) {
++        finish(s, "missing-overlay", 2);
++    }
++    if (s->sony && s->sony->iram_base == 0x2000 && s->pc == SONY_IRAM + 0x68 &&
++        (s->sony->remap || s->pending || reg(s, 25) != 0x8000000 ||
++         reg(s, 26) != 0x1000000 || reg(s, 31) != 0x1100000 ||
++         reg(s, 32) != 0x100008 || reg(s, 33) != 0x8100000 ||
++         reg(s, 34) != 0x100000 || reg(s, 49) != 0x100010)) {
++        finish(s, "dram-profile", 2);
++    }
 +    if (s->sony && s->pc == SONY_IRAM + 0x940 && a == 0xaa80012e &&
 +        b == 0x8235dd00 && c == 0x4680248b && d == 0x03b00600 && reg(s, 29) == 1) {
 +        /* Roll back to the preceding commit. This exact interval writes
@@ -1650,6 +1670,9 @@ new file mode 100644
 +    }
 +    if (form == 0 || form == 1) {
 +        lsu(s, &t, form ? b & 0x1fffffff : d & 0x7fffffff);
++        if ((t.dram_read || t.dram_write) && !commit) {
++            finish(s, "dram-access", 2);
++        }
 +        if (t.publish && !commit) {
 +            finish(s, "sync-pending", 2);
 +        }
@@ -1737,7 +1760,7 @@ diff --git a/target/tm5/sony.c.inc b/target/tm5/sony.c.inc
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/sony.c.inc
-@@ -0,0 +1,1870 @@
+@@ -0,0 +1,1972 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Sony CMS integer, local instruction store and identity-mapped guest ROM. */
 +#include "hw/vaio.h"
@@ -1845,6 +1868,18 @@ new file mode 100644
 +        t->wide_index = d;
 +        t->wide_value = result.low;
 +        t->wide_high = result.high;
++        return true;
++    }
++    if (slot1 && op == 0xad0 && !k && !x &&
++        (v->iram_base == 0x2000 || v->iram_base == 0x4000) &&
++        d >= 8 && d < 16 && y >= 8 && y < 16) {
++        if (!v->wide_valid[y]) {
++            finish(s, "wide-input", 2);
++        }
++        t->wide_write = true;
++        t->wide_index = d;
++        t->wide_value = v->wide[y];
++        t->wide_high = v->wide_high[y];
 +        return true;
 +    }
 +    if (slot1 && op == 0x350 && !k && x == y && d < 32 && x < 32) {
@@ -1996,7 +2031,7 @@ new file mode 100644
 +    if (slot1 && op == 0x4e0 && x == 62 && (w & 255) == 3 && v->seeded) {
 +        uint32_t clock = s->steps - v->clock_origin + v->clock_offset;
 +        if ((s->pc == SONY_IRAM + 0x520 || s->pc == SONY_IRAM + 0x660) &&
-+            w == 0x4e0dbe03 && v->overlay) {
++            w == 0x4e0dbe03 && v->iram_base == 0x8000) {
 +            uint32_t delay = reg(s, 52), elapsed = clock - reg(s, 56);
 +            if (elapsed < delay) {
 +                t->idle = ROUND_UP(delay - elapsed, 4);
@@ -2070,6 +2105,20 @@ new file mode 100644
 +        put(s, t, d, a);
 +        return true;
 +    }
++    if (slot1 && s->pc == 0x11b7a0 && w == 0x4eb03c00) {
++        t->csr_write = true;
++        t->csr = 64 + 60;
++        t->csr_value = 0;
++        return true;
++    }
++    if (slot1 && (s->pc == 0x11b7b0 || s->pc == 0x11b7d0) && w == 0x4e8033c7) {
++        uint32_t base = s->pc == 0x11b7b0 ? 0x16000 : 0x1e000;
++        if ((reg(s, 49) & ~0x1f8U) != base || !v->irlo_valid ||
++            v->irlo || v->control != 0xbc) {
++            finish(s, "tag-address", 2);
++        }
++        return true; /* Write-through model has no stale tags. */
++    }
 +    if (slot1 && !d && k == 3 && (op == 0x468 || op == 0x4e8)) {
 +        a = reg(s, y);
 +        if (op == 0x468 && !v->csr_valid[x]) {
@@ -2077,6 +2126,10 @@ new file mode 100644
 +        }
 +        if (op == 0x4e8) {
 +            if (x == 51) {
++                static const uint32_t sections[] = {
++                    0x1757e0, 0x177730, 0x177a10, 0x177d10, 0x178040, 0x178850
++                };
++                uint32_t addr = reg(s, 48) - 8, end = reg(s, 49);
 +                uint32_t index = 0x11000 + (v->installed / 512) * 0x8000
 +                                + v->installed % 512;
 +                if (a < 0x11000 || (a - 0x11000) / 0x8000 > 1 ||
@@ -2088,6 +2141,19 @@ new file mode 100644
 +                if ((!v->seeded && (v->installed >= 1002 || a != index)) ||
 +                    t->iram_index >= 1002) {
 +                    finish(s, "iram-address", 2);
++                }
++                for (unsigned i = 0; i + 1 < ARRAY_SIZE(sections); i++) {
++                    if (addr == sections[i] + 8 * t->iram_index && end == sections[i + 1]) {
++                        t->iram_base = i * 0x2000;
++                        t->iram_length = end - sections[i];
++                        break;
++                    }
++                }
++                if (s->pc != 0x11b748 || !t->iram_length || addr >= end ||
++                    v->iram_cursor != (t->iram_index ? addr : 0) ||
++                    v->irlo != ldl_le_p(s->data + addr) ||
++                    v->irhi != ldl_le_p(s->data + addr + 4)) {
++                    finish(s, "iram-image", 2);
 +                }
 +            } else if (x != 60 && x != 61 &&
 +                       !(v->seeded && ((x >= 16 && x <= 21) || x == 30 || x == 31 ||
@@ -2447,10 +2513,12 @@ new file mode 100644
 +        a = reg(s, x) | (int8_t)w;
 +        compare(s, t, a, 0);
 +        put(s, t, d, a);
-+    } else if ((op == 0x160 || op == 0x178) && d == 62 && k == 3) {
++    } else if ((op == 0x160 || op == 0x178) && k == 3) {
 +        a = reg(s, x);
 +        b = reg(s, y);
-+        compare(s, t, op == 0x160 ? a & b : a | b, 0);
++        a = op == 0x160 ? a & b : a | b;
++        compare(s, t, a, 0);
++        put(s, t, d, a);
 +    } else if (op == 0x138 && (k == 1 || k == 2)) {
 +        uint32_t mask = k == 1 ? 255 : 65535;
 +        a = (reg(s, x) | reg(s, y)) & mask;
@@ -2790,7 +2858,7 @@ new file mode 100644
 +        put(s, t, d, (reg(s, d) & ~255U) | t->rtc);
 +        return true;
 +    }
-+    if (w == 0x043f06b2 && s->pc == 0x127ff8) {
++    if ((w & 0x1ff03fff) == 0x043006b2) {
 +        if (!v->cfg_valid[0x92] || (v->cfg[0x92] & ~0x1ffeU) != 0x4000 ||
 +            v->control != 0xdc || v->s49) {
 +            finish(s, "cache-query", 2);
@@ -2816,7 +2884,7 @@ new file mode 100644
 +            return true;
 +        }
 +    }
-+    if (v->overlay && s->pc >= SONY_IRAM && s->pc < SONY_IRAM + 0x810 &&
++    if (v->iram_base == 0x8000 && s->pc >= SONY_IRAM && s->pc < SONY_IRAM + 0x810 &&
 +        op == 0x44 && d == 14 && k == 3) {
 +        a = reg(s, y);
 +        if (a != 0x47c && a != 0x4bc) {
@@ -2844,7 +2912,8 @@ new file mode 100644
 +        return true;
 +    }
 +    if ((w == 0x04000607 && s->pc == 0x129b60) ||
-+        (w == 0x040ec6ef && s->pc == 0x128068)) {
++        (w == 0x040ec6ef && s->pc == 0x128068) ||
++        (op == 0x040 && x == 6 && k == 3 && v->iram_base == 0x2000)) {
 +        if (reg(s, y) != 0x814) {
 +            finish(s, "config-read", 2);
 +        }
@@ -2858,6 +2927,27 @@ new file mode 100644
 +              (a >= SONY_CMS && a + 32 <= SONY_CMS + SONY_LENGTH)) ||
 +            a > s->data_len - 32) {
 +            finish(s, "unmapped", 2);
++        }
++        return true;
++    }
++    if ((v->iram_base == 0x2000 || v->iram_base == 0x4000) && k == 3 &&
++        ((op == 0x098 && x == 16) || (op == 0x09c && d == 24))) {
++        a = reg(s, y) - 0x100000;
++        if (!v->remap || a >= (128 << 20) || (a & 7) || s->pending) {
++            finish(s, "dram-access", 2);
++        }
++        if (op == 0x098) {
++            t->dram_read = true;
++            t->local = 1024 + d;
++            t->local_write = true;
++            t->local_value = ldq_le_p(v->remap + a);
++        } else {
++            if (!v->wide_valid[x] || v->wide_high[x]) {
++                finish(s, "wide-input", 2);
++            }
++            t->dram_write = true;
++            t->addr = a;
++            t->dram_value = v->wide[x];
 +        }
 +        return true;
 +    }
@@ -3085,7 +3175,7 @@ new file mode 100644
 +              off == 0x221c78 || (a >= 0x1ca360 && a < 0x20a614) ||
 +              (a >= 0x222104 && a < 0x222144) ||
 +              (a >= 0x243de0 && a < 0x24bebc) ||
-+              (a >= 0x80000 && a < 0x80800) ||
++              (a >= SONY_OEM && a < SONY_OEM + 0x1000) ||
 +              (a >= 0x4000 && a < 0x20000) ||
 +              a == 0x2229f8 || a == 0x222a28 || a == 0x20a65c ||
 +              (a >= 0x222a98 && a < 0x242a98) ||
@@ -3113,6 +3203,8 @@ new file mode 100644
 +              (a >= 0x22220c && a < 0x222210) ||
 +              (a >= 0x222230 && a < 0x222234) ||
 +              (a >= 0x221c74 && a < 0x221c78) ||
++              (a >= 0x1bc684 && a < 0x1bc6a8) ||
++              (a >= 0x2220a8 && a < 0x2220b8) ||
 +              (a >= 0x24e240 && a < 0x256240) ||
 +              off == 0x25626c || (a >= 0x260000 && a < 0x283000) ||
 +              (a >= 0x284000 && a < 0x2a0000) ||
@@ -3171,6 +3263,31 @@ new file mode 100644
 +    stl_le_p(event + 16, c);
 +    stl_le_p(event + 20, d);
 +    g_checksum_update(v->path, event, 8 + len);
++    if (t->dram_read) {
++        v->remap_reads++;
++    }
++    if (t->dram_write) {
++        stq_le_p(v->remap + t->addr, t->dram_value);
++        v->remap_writes++;
++    }
++    if (s->pc == SONY_IRAM + 0x68 && v->iram_base == 0x2000) {
++        g_autofree char *sha = NULL;
++        v->remap = g_malloc0(128 << 20);
++        memcpy(v->remap + (112 << 20), s->data, 16 << 20);
++        sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, v->remap, 128 << 20);
++        fprintf(stderr, "dram-in %s\n", sha);
++    }
++    if (s->pc == SONY_IRAM + 0x120 && t->pc == SONY_IRAM + 0x130 &&
++        v->iram_base == 0x2000) {
++        g_autofree char *sha =
++            g_compute_checksum_for_data(G_CHECKSUM_SHA256, v->remap, 128 << 20);
++        fprintf(stderr, "dram-out %u %u %s\n", v->remap_reads, v->remap_writes, sha);
++        if (v->remap_reads != (1U << 24) || v->remap_writes != (1U << 24) ||
++            memcmp(v->remap, s->data, 16 << 20)) {
++            finish(s, "dram-mismatch", 2);
++        }
++        g_clear_pointer(&v->remap, g_free);
++    }
 +    if (t->wide_write) {
 +        v->wide_valid[t->wide_index] = true;
 +        v->wide[t->wide_index] = t->wide_value;
@@ -3349,6 +3466,9 @@ new file mode 100644
 +        break;
 +    case 64 + 51:
 +        dest = v->code + SONY_IRAM + 8 * t->iram_index;
++        v->iram_base = t->iram_base;
++        v->iram_length = t->iram_length;
++        v->iram_cursor = (t->iram_index + 1) * 8 < t->iram_length ? reg(s, 48) : 0;
 +        if (!v->seeded) {
 +            v->installed++;
 +            stl_le_p(dest, v->irlo);
@@ -3363,7 +3483,6 @@ new file mode 100644
 +                                        MEMTXATTRS_UNSPECIFIED, pair, 8);
 +            }
 +            if (!t->iram_index) {
-+                v->overlay = ldq_le_p(pair) == 0x14b0000014b00000ULL;
 +                fprintf(stderr, "iram %08x %08x%08x\n", s->pc, v->irhi, v->irlo);
 +            }
 +        }
@@ -3450,8 +3569,13 @@ new file mode 100644
 +        s->link = 0x116b60;
 +        s->link_valid = true;
 +        v->local_valid[0xb4] = true;
-+        memcpy(s->data + 0x80000, s->rom + 0x7be00, 0x800);
-+        stl_le_p(s->data + 0x24be24, 0x80000);
++        if (ldl_le_p(s->rom + 0x7e21c) - 0x101000 != SONY_OEM) {
++            finish(s, "oem-placement", 2);
++        }
++        memcpy(s->data + SONY_OEM, s->rom + 0x7e200, 0x7f0);
++        stl_le_p(s->data + SONY_OEM + 0x430, 6);
++        memcpy(s->data + SONY_OEM + 0x434, s->rom + 0x7ffe0, 4);
++        stl_le_p(s->data + 0x24be24, SONY_OEM);
 +        return;
 +    }
 +    v->local_valid[0xb4] = true;
@@ -3543,6 +3667,8 @@ new file mode 100644
 +    v->local_valid[0xab] = v->local_valid[0xac] = true;
 +    v->local[0xab] = 0x219bd0;
 +    v->local[0xac] = 0x221bc8;
++    v->scratch_valid[0x22] = true;
++    v->scratch[0x22] = SONY_OEM;
 +    v->scratch_valid[0x23] = true;
 +    v->scratch[0x23] = 112 << 20;
 +    v->local_valid[0xad] = v->local_valid[0x1d] = v->local_valid[0x1e] = true;
@@ -3575,8 +3701,7 @@ new file mode 100644
 +        v->local[i] = 1;
 +        v->local_valid[i] = true;
 +    }
-+    memcpy(s->data + 0x80000, s->rom + 0x7be00, 0x800);
-+    uint32_t dram = ldl_le_p(s->data + 0x800d4);
++    uint32_t dram = ldl_le_p(s->data + SONY_OEM + 0xd4);
 +    if (dram != (128 << 20)) {
 +        finish(s, "unexpected-oem-memory", 2);
 +    }
@@ -3597,7 +3722,7 @@ new file mode 100644
 +    host[0x59] = 0x0f;
 +    stq_le_p(host + 0x1a0, 0x4680805046ULL);
 +    stq_le_p(host + 0x1f0, 0x4680805046ULL);
-+    stl_le_p(s->data + 0x24be24, 0x80000);
++    stl_le_p(s->data + 0x24be24, SONY_OEM);
 +    stl_le_p(s->data + 0x25633c, 0x8000);
 +    v->local_valid[0x5f] = true;
 +    v->local[0x5f] = 0x27c000;
