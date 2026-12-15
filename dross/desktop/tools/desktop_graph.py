@@ -49,7 +49,10 @@ LINES = ('channels', 'drivers', 'disks', 'services', 'late', 'after-session', 'e
 # `requires` enables other groups with this one; `add.PROGRAM` appends words to the line that starts PROGRAM.
 # `tailscale-state`: where tailscaled keeps the node's keys, if not the data disk (TAILSCALE_STATE).
 # `settings-store`: a system disk's fsd keeps settingsd's private `settings` store, so the data disk's doesn't.
-KEYS = set(WORDS) | set(LINES) | {'requires', 'add', 'tailscale-state', 'settings-store'}
+KEYS = set(WORDS) | set(LINES) | {
+    'requires', 'add', 'tailscale-state', 'settings-store',
+    'replace-after-session', 'replace-end',
+}
 # settingsd's private store on the data disk, beside the user's files and hidden from them, where no system disk keeps it.
 SETTINGS_ROOT = '/settings'
 TAILSCALE_STATE = '/disk/.tailscale'
@@ -359,6 +362,17 @@ def lines(selected, key, values):
     return out
 
 
+def phase_lines(selected, key, values):
+    """A phase's lines, with an explicit feature replacement if present."""
+    out = []
+    replace = f'replace-{key}'
+    for group in selected:
+        if group.get(replace):
+            out = []
+        out += lines([group], key, values)
+    return out
+
+
 def overriding(line):
     """A line whose later `%KEY=` words replace earlier ones with the same key: a platform's own value wins."""
     words, keys = line.split(), {}
@@ -608,6 +622,9 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
             conf += [f'check /bin/busybox 0 mkdir -p {state}', f'check /bin/busybox 0 chmod 700 {state}']
         conf += ['start /bin/busybox sh /etc/tailscale.sh']
     conf += lines(selected, 'late', values)
+    # A feature may replace a base phase only explicitly. The rollback
+    # qualification image omits the updater: after the durable stock report
+    # and session startup it waits for the already-armed trial watchdog.
     conf += [
         # The shared read-only files apps reach as `resources` (oscar_resources): fonts, CA roots, word lists. Restarted
         # by init; its clients connect again through their views.
@@ -645,7 +662,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
                launcher_extra)),
         *([joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray', image_time, '@tray=tray @trayview=services', fonts,
                words(selected, 'tray', values))] if tray else []),
-        *lines(selected, 'after-session', values),
+        *phase_lines(selected, 'after-session', values),
         f'check /bin/busybox 0 echo DROSS_SOURCE_SHA={source_sha}', 'check /bin/busybox 0 uname -m',
-        *lines(selected, 'end', values)]
+        *phase_lines(selected, 'end', values)]
     return '\n'.join(added(senders(conf), selected, values)) + '\n'

@@ -35,3 +35,9 @@ pub mod restart;
 
 #[path = "../../../vaio/guardian_report.rs"]
 pub mod guardian_report;
+
+// init is a freestanding binary with `test = false`; include its pure VAIO
+// route checker here so the ordinary host suite permanently exercises it.
+#[cfg(test)]
+#[path = "../../init/src/guardian_graph.rs"]
+mod guardian_graph;

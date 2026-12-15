@@ -11,6 +11,9 @@ native = ["dross-rt/runtime"]
 # guardian are separate compile-time authorities and go in different images.
 vaio-cms-flash-write = []
 vaio-cms-flash-rollback = []
+# Stock-only qualification: reads banks and derives the candidate, but the
+# binary contains no flash-command adapter or erase/program engine calls.
+vaio-cms-flash-qualify = []
 # Private QEMU CPU fixture; never a physical qualification module.
 cold-progress-cpu-fixture = []
 

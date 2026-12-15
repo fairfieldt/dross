@@ -151,8 +151,16 @@ impl Start for ThisStart<'_> {
         match self.boot.handle("booted") {
             Some(booted) => {
                 let mut word = [0u8; 16];
-                let got = sys::channel_read(booted, &mut word, &mut [], sys::after_ms(BOOTED_WAIT_SECONDS * 1000));
-                update::booted_ok(&word, got.ok())
+                let deadline = sys::after_ms(BOOTED_WAIT_SECONDS * 1000);
+                let got = sys::channel_read(booted, &mut word, &mut [], deadline);
+                // On the VAIO, the same bounded deadline lets init complete
+                // its separate write and close syscalls. A duplicate queued
+                // frame is returned as data and refuses confirmation. Other
+                // platforms retain the exact-word contract they used before.
+                let closed = !vaio_service(self.boot)
+                    || sys::channel_read(booted, &mut [], &mut [], deadline)
+                        == Err(dross_rt::Error::PeerClosed);
+                update::booted_ok(&word, got.ok(), closed)
             }
             None if vaio_service(self.boot) => false,
             None => {

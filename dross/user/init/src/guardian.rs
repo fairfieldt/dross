@@ -16,16 +16,20 @@ fn unique(b: &Bootstrap, name: &str) -> Option<Handle> {
     handles.next().is_none().then_some(*handle)
 }
 
-fn run(b: &Bootstrap) -> Option<Handle> {
+fn run(
+    b: &Bootstrap,
+    mode: guardian_report::Mode,
+) -> Option<(Handle, alloc::string::String, guardian_report::Mode)> {
     if !cfg!(target_arch = "x86")
         || b.value("platform") != Some("pc")
         || b.value("cpu-vendor") != Some("GenuineTMx86")
         || b.value("hypervisor") != Some("0")
         || b.value("pci-config") != Some("ports")
-        || !matches!(
-            b.value("dross-boot-slot"),
-            Some("boot" | "previous" | "trial")
-        )
+        || match (mode, b.value("dross-boot-slot")) {
+            (guardian_report::Mode::Qualify, Some("trial")) => false,
+            (guardian_report::Mode::Resident, Some("boot" | "previous" | "trial")) => false,
+            _ => true,
+        }
         || b.handle("module/normal-cms").is_some()
     {
         return None;
@@ -40,7 +44,9 @@ fn run(b: &Bootstrap) -> Option<Handle> {
     ] {
         unique(b, name)?;
     }
-    let epoch = b.value_u64("boot-epoch").filter(|v| *v > 0)?;
+    let mut nonce = [0; 16];
+    sys::random(&mut nonce).ok()?;
+    let nonce_text = guardian_report::nonce_hex(&nonce);
     let image = unique(b, "module/transmeta-romctl")?;
     let ports = sys::resource_sub(unique(b, "resource/ioport")?, 0xcf8, 8).ok()?;
     let rom = sys::resource_sub(unique(b, "resource/physical")?, 0xfff8_0000, 0x80000).ok()?;
@@ -52,7 +58,9 @@ fn run(b: &Bootstrap) -> Option<Handle> {
         .handle("system-rom", rom)
         .handle("evidence", producer)
         .value("operation", "rollback-guard")
-        .value("boot-epoch", b.value("boot-epoch")?);
+        .value("guardian-mode", mode.as_str())
+        .value("guardian-nonce", &nonce_text)
+        .value("guardian-slot", b.value("dross-boot-slot")?);
     let process = bootstrap::spawn(image, "transmeta-romctl", seed, u64::MAX).ok()?;
     // Waiting on the process, not a ready word, guarantees the ports and
     // ROM are no longer in use. No exit, nonzero exit or bad evidence halts.
@@ -61,7 +69,7 @@ fn run(b: &Bootstrap) -> Option<Handle> {
     if exit != Ok(0) {
         return None;
     }
-    let frame = guardian_report::receive(epoch, |buf| sys::channel_read(receive, buf, &mut [], 0))?;
+    let frame = guardian_report::receive(mode, &nonce, |buf| sys::channel_read(receive, buf, &mut [], 0))?;
     sys::close(receive).ok()?;
 
     // A fresh unidirectional endpoint. The kernel copies the complete frame
@@ -71,16 +79,19 @@ fn run(b: &Bootstrap) -> Option<Handle> {
     sys::close(write).ok()?;
     let evidence = sys::dup(read, rights::READ | rights::TRANSFER).ok()?;
     sys::close(read).ok()?;
-    Some(evidence)
+    Some((evidence, nonce_text, mode))
 }
 
-pub fn pre_pci(b: &Bootstrap, all: &[Vec<&str>]) -> Option<Handle> {
+pub fn pre_pci(
+    b: &Bootstrap,
+    all: &[Vec<&str>],
+) -> Option<(Handle, alloc::string::String, guardian_report::Mode)> {
     let requested = b.handle("module/transmeta-guard-save").is_some()
         || (b.handle("module/transmeta-romctl").is_some() && b.handle("module/pcid").is_some());
     match guardian_graph::guarded(all, requested) {
-        Ok(false) => return None,
-        Ok(true) => {
-            if let Some(evidence) = run(b) {
+        Ok(None) => return None,
+        Ok(Some(mode)) => {
+            if let Some(evidence) = run(b, mode) {
                 return Some(evidence);
             }
         }

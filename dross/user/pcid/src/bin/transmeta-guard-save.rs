@@ -21,25 +21,33 @@ dross_rt::main!(main, stack = 64 << 10);
 
 fn save(boot: &Bootstrap) -> Result<(), &'static str> {
     if boot.handles.len() != 3
-        || boot.values.len() != 2
+        || boot.values.len() != 4
         || boot.value("program") != Some("transmeta-guard-save")
     {
         return Err("unexpected bootstrap");
     }
-    let epoch = boot
-        .value_u64("boot-epoch")
-        .filter(|v| *v > 0)
-        .ok_or("missing epoch")?;
+    let mode = guardian_report::Mode::parse(
+        boot.value("guardian-mode").ok_or("missing mode")?,
+    )
+    .ok_or("invalid mode")?;
+    let nonce = guardian_report::parse_nonce(
+        boot.value("guardian-nonce").ok_or("missing nonce")?,
+    )
+    .ok_or("invalid nonce")?;
     let evidence = boot.handle("evidence").ok_or("missing evidence")?;
     let done = boot.handle("done").ok_or("missing acknowledgment")?;
-    let frame = guardian_report::receive(epoch, |buf| sys::channel_read(evidence, buf, &mut [], 0))
+    let frame = guardian_report::receive(mode, &nonce, |buf| sys::channel_read(evidence, buf, &mut [], 0))
         .ok_or("invalid evidence")?;
-    let report = guardian_report::decode(epoch, &frame).ok_or("invalid report")?;
-    let name = alloc::format!("transmeta-flash-rollback-guard-{epoch}.txt");
+    let report = guardian_report::decode(mode, &nonce, &frame).ok_or("invalid report")?;
+    let name = alloc::format!(
+        "transmeta-flash-rollback-guard-{}.txt",
+        guardian_report::nonce_hex(&nonce)
+    );
     let mut files = Directory::from_bootstrap(boot, "files").ok_or("missing directory")?;
     let by = Deadline::from_now(Duration::from_secs(60));
     // Leave partial evidence intact on failure. A subsequent run cannot
-    // overwrite it, including when the clock repeats a boot epoch.
+    // overwrite it. Unlike the VAIO's dead RTC, the boot nonce is not the
+    // epoch; any unlikely repeated nonce fails this exclusive create closed.
     let mut out = files
         .open(&name, CREATE | WRITE | EXCLUSIVE, by)
         .map_err(|_| "exclusive create")?;

@@ -233,3 +233,14 @@ services = [
     "native-check transmeta-guard-save 0 @cms-evidence=evidence @+bootfiles=files @cms-saved=done %pci=none",
     "require cms-saved 10000 7361766564",
 ]
+
+# The first hardware qualification must prove the controlled cold-cycle return.
+# It saves the stock report, starts the session but not the updater, and never confirms
+# the trial. Its orderly reboot is a cold cycle (`restart=cycle` in the kernel command
+# line); GRUB therefore selects the previous image without exercising the known-bad
+# post-USB warm-reset path. The armed chipset watchdog remains the hang fallback.
+[features.cms-rollback-qualify]
+requires = ["cms-rollback-guard"]
+replace-after-session = true
+replace-end = true
+end = ["sleep 120000", "reboot powersystem"]

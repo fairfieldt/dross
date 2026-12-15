@@ -120,49 +120,84 @@ def _pairs(words, prefix):
             yield word[len(prefix):].split('=', 1)
 
 
-def guardian_routes(lines, name, required=False):
+def guardian_routes(lines, name, required=False, mode=None):
     """Mirror init's complete, single VAIO gate. Includes no general pre-PCI grant syntax."""
     if not required and not any(w[0].startswith('pre-pci') or '%operation=rollback-guard' in w
                                 or 'transmeta-guard-save' in w for _, w in lines):
         return []
     ports = {'ioport': (0xcf8, 0xd00), 'physical': (0xfff80000, 1 << 32)}
-    protected = {'cms-evidence', 'cms-saved', 'trialok', 'trialbooted', 'bootfiles', 'bootslots', 'fsready',
-                 'resource/ioport', 'resource/physical', 'module/transmeta-romctl', 'module/transmeta-guard-save',
+    protected = {'cms-evidence', 'cms-saved', 'powerready', 'ata', 'disk', 'trialok', 'trialbooted',
+                 'trialrestart', 'sessiondone',
+                 'powersystem', 'bootfiles', 'bootslots', 'bootview', 'bootimage2', 'fsready',
+                 'resource/ioport', 'resource/physical', 'resource/system',
+                 'module/transmeta-romctl', 'module/transmeta-guard-save',
                  'module/boot-update', 'module/ali-watchdog'}
-    partial = {'filedisk', 'fsd', 'oscar-session'}
+    partial = {'powerd', 'atad', 'filedisk', 'boot-image', 'fsd', 'oscar-session'}
     owners = partial | {'oscar-windowd', 'transmeta-romctl', 'transmeta-guard-save', 'ali-watchdog', 'boot-update'}
 
     def reserved(word):
-        return word.split('=', 1)[0].lstrip('@!+') in protected
+        source, _, destination = word.partition('=')
+        return source.lstrip('@!+') in protected or destination.lstrip('@!+') in protected
+
+    def guardian_value(program, word):
+        key = word[1:].partition('=')[0] if word.startswith('%') else None
+        keys = {'transmeta-romctl': {'operation'}, 'atad': {'writable'},
+                'filedisk': {'file', 'partition', 'writable', 'file2', 'partition2', 'writable2',
+                             'file4', 'partition4', 'window4'},
+                'boot-image': {'slot'}, 'fsd': {'files-channel-root', 'writable'},
+                'boot-update': {'command', 'slot'}}
+        return key in keys.get(program, set()) or word == '/etc/booted-ok.sh'
+
+    def guardian_destination(program, word):
+        destination = word.lstrip('@!+').partition('=')[2]
+        names = {'powerd': {'system-reset', 'system', 'session', 'ready', 'power-menu/boot-update'},
+                 'atad': {'block'}, 'filedisk': {'block', 'disk', 'disk2', 'view4'},
+                 'boot-image': {'image', 'serve2'}, 'fsd': {'block', 'ready', 'files'},
+                 'transmeta-guard-save': {'evidence', 'files', 'done'}, 'ali-watchdog': {'trial'},
+                 'boot-update': {'block', 'files', 'watchdog', 'booted', 'restart', 'boot-image'}}
+        return destination in names.get(program, set())
 
     def number(word):
         return int(word, 16 if word.startswith('0x') else 10)
 
-    routes = iter((DROSS / 'vaio/guardian.routes').read_text().splitlines())
-    need_ack = False
-    for n, words in lines:
-        if words[0] == 'include':
-            return [f'{name}:{n}: rollback guardian does not permit include']
-        if words[0] in ports:
-            low, high = ports[words[0]]
-            try:
-                base, count = map(number, words[2:])
-                if base < 0 or count <= 0 or base + count >= 1 << 64 or base < high and base + count > low:
-                    raise ValueError
-            except ValueError:
-                return [f'{name}:{n}: invalid or overlapping rollback guardian resource']
-        program = words[1].rsplit('/', 1)[-1] if len(words) > 1 else ''
-        if not (need_ack or program in owners or words[0].startswith('pre-pci')
-                or any(reserved(s) or s in ('%operation=rollback-guard', '/etc/booted-ok.sh') for s in words)):
-            continue
-        actual = words if program not in partial else words[:2] + list(filter(reserved, words[2:]))
-        expected = next(routes, None)
-        if ' '.join(actual) != expected:
-            return [f'{name}:{n}: invalid rollback guardian route or order, expected {expected!r}']
-        need_ack = program == 'transmeta-guard-save'
-    missing = next(routes, None)
-    return [f'{name}: missing rollback guardian route {missing!r}'] if missing else []
+    route_files = {'resident': 'vaio/guardian.routes', 'qualify': 'vaio/guardian-qualify.routes'}
+    if mode is not None and mode not in route_files:
+        return [f'{name}: invalid rollback guardian mode {mode!r}']
+    expected_routes = [(DROSS / path).read_text().splitlines() for key, path in route_files.items()
+                       if mode is None or key == mode]
 
+    def matches(routes):
+        routes = iter(routes)
+        need_ack = False
+        for n, words in lines:
+            if words[0] == 'include':
+                return False
+            if words[0] in ports:
+                low, high = ports[words[0]]
+                try:
+                    base, count = map(number, words[2:])
+                    if base < 0 or count <= 0 or base + count >= 1 << 64 or base < high and base + count > low:
+                        raise ValueError
+                except ValueError:
+                    return False
+            program = words[1].rsplit('/', 1)[-1] if len(words) > 1 else ''
+            if not (need_ack or program in owners or words[0].startswith('pre-pci')
+                    or words[0] in ('sleep', 'reboot', 'poweroff')
+                    or words[:2] == ['require', 'sessiondone']
+                    or any(reserved(s) or guardian_value(program, s) or guardian_destination(program, s)
+                           for s in words)):
+                continue
+            actual = words if program not in partial else words[:2] + [
+                s for s in words[2:] if reserved(s) or guardian_value(program, s)
+                or guardian_destination(program, s)]
+            if ' '.join(actual) != next(routes, None):
+                return False
+            need_ack = program == 'transmeta-guard-save'
+        return next(routes, None) is None
+
+    if any(matches(routes) for routes in expected_routes):
+        return []
+    return [f'{name}: invalid or incomplete rollback guardian route or order']
 
 def check(text, name='init.conf', move_only=None):
     """Every capacity this init.conf exceeds, as messages naming the line; empty when it fits."""

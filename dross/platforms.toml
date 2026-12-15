@@ -195,6 +195,31 @@ install = "vaio-dross"    # boot.bin over SSH into D:'s boot slots as a trial (d
 run = "vaio-dross"        # a shell's reboot into it; ready once boot-update has confirmed it; stop: reboot, the installed build
 ssh_key = "unix/target/i586/test-client"   # unix/build.py's test client: the image's root authorized_keys
 
+# The two guardian images share the physical VAIO's keys, boot slots, installs
+# and session custody. Qualification is stock-only and intentionally returns
+# to the previous image through a controlled cold cycle; the armed trial
+# watchdog remains its hang fallback. Resident can restore
+# the fixed normal-CMS sector after a later authorized writer trial.
+[targets.vaio-cms-guardian-qualify]
+tree = "vaio"
+machine = "vaio"
+description = "Sony VAIO CMS guardian qualification: stock-only pre-PCI proof and controlled cold-cycle rollback"
+image = "vaio"
+args = ["--cms-rollback-guard", "qualify"]
+install = "vaio-dross"
+run = "vaio-guardian-qualify"
+ssh_key = "unix/target/i586/test-client"
+
+[targets.vaio-cms-guardian]
+tree = "vaio"
+machine = "vaio"
+description = "Sony VAIO CMS resident rollback guardian: fixed normal-sector stock restoration before startup"
+image = "vaio"
+args = ["--cms-rollback-guard", "resident"]
+install = "vaio-dross"
+run = "vaio-dross"
+ssh_key = "unix/target/i586/test-client"
+
 # The virtual machines. run = "vm": tools/vm_session.py boots the build under QEMU on vm.host and leaves it running,
 # ready once the launcher has listed the catalog's apps and started the terminal; `stop` ends it as a shell's reboot
 # would (through powerd), and QEMU exits at the reset. There is nothing to install: the image is the build, and each

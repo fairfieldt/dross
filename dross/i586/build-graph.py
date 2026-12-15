@@ -61,8 +61,8 @@ DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar
 TEST_FEATURES = {
     'camera-fake': [('oscar-camera', 'native', 'camera-fake')],
     # Separate cargo invocations. The saver and normal pcid do not need rollback authority.
-    'cms-rollback-guard': [('pcid', 'vaio-cms-flash-rollback', 'transmeta-romctl'),
-                           ('pcid', '', 'transmeta-guard-save')],
+    'cms-rollback-guard': [('pcid', '', 'transmeta-guard-save')],
+    'cms-rollback-qualify': [],
 }
 # The fonts the image carries: every font in the tree, but not the two CJK faces desktop/fonts/fetch.sh downloads
 # (16 MB each), which alone would be more than a quarter of the machine's memory.
@@ -274,23 +274,31 @@ def main():
     parser.add_argument('--source-sha', required=True)
     parser.add_argument('--camera-fake', action='store_true',
                         help="tests only: camera-fake's test pattern as vaio-vm's camera (vaio-vm.toml [features.camera-fake])")
-    parser.add_argument('--cms-rollback-guard', action='store_true',
-                        help="VAIO qualification only: include the stock CMS rollback guard")
+    parser.add_argument('--cms-rollback-guard', choices=('qualify', 'resident'),
+                        help="physical VAIO only: include the stock CMS rollback guard; qualify withholds trial confirmation")
     args = parser.parse_args()
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
         parser.error('--source-sha must be a full lowercase Git SHA')
     if args.camera_fake and args.platform != 'vaio-vm':
         parser.error('--camera-fake is for vaio-vm: the machine has a camera of its own')
     features = {'camera-fake'} if args.camera_fake else set()
+    guardian_program = None
     if args.cms_rollback_guard:
         if args.platform != 'vaio':
             parser.error('--cms-rollback-guard is only for the physical VAIO graph')
         features.add('cms-rollback-guard')
+        guardian_feature = ('vaio-cms-flash-qualify' if args.cms_rollback_guard == 'qualify'
+                            else 'vaio-cms-flash-rollback')
+        guardian_program = ('pcid', guardian_feature, 'transmeta-romctl')
+        if args.cms_rollback_guard == 'qualify':
+            features.add('cms-rollback-qualify')
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     print(f'SOURCE_SHA={args.source_sha}', flush=True)
     shipped = app_catalog.platform(CATALOG)
     tests = [program for feature in sorted(features) for program in TEST_FEATURES[feature]]
+    if guardian_program:
+        tests.append(guardian_program)
     built = {binary: cargo(package, wanted, binary) for package, wanted, binary in SYSTEM + DRIVERS[args.platform] + tests}
     # Every program the platform ships, those it keeps on its data disk included, so that each build proves they all
     # still build for i586 and hold only a Pentium's instructions. The desktop's own programs and the catalog's native
@@ -333,7 +341,11 @@ def main():
                                    tailscale=False, toolkit=True, features=features,
                                    launcher_extra=f'%disk-programs={disk_id}')
     if args.cms_rollback_guard:
-        errors = init_conf_check.check(conf)
+        errors = init_conf_check.check(conf, 'init.conf')
+        errors += init_conf_check.guardian_routes(
+            [(n, line.split()) for n, line in enumerate(conf.splitlines(), 1) if line.split()],
+            'init.conf', required=True, mode=args.cms_rollback_guard,
+        )
         if errors or 'pre-pci-check ' not in conf:
             raise SystemExit('invalid VAIO rollback graph: ' + ' '.join(errors))
     (out / 'init.conf').write_text(conf)

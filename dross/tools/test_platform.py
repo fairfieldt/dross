@@ -21,7 +21,8 @@ platform = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(platform)
 
 INSTALL = {'none', 'hallow-drossboot', 'disk-tools', 'indite-grub', 'deck-sd', 'vaio-xp', 'vaio-dross'}
-RUN = {'five-desktop', 'hallow-ram', 'indite-installed', 'deck-sd', 'hoki-fastboot', 'vm', 'vaio-xp', 'vaio-dross'}
+RUN = {'five-desktop', 'hallow-ram', 'indite-installed', 'deck-sd', 'hoki-fastboot', 'vm', 'vaio-xp', 'vaio-dross',
+       'vaio-guardian-qualify'}
 
 
 class Config(unittest.TestCase):
@@ -52,6 +53,22 @@ class Config(unittest.TestCase):
                 for key in ('host', 'root', 'input_store', 'jobs'):
                     self.assertIn(key, b)
 
+    def test_guardian_targets_share_only_the_physical_vaio_state(self):
+        with tempfile.TemporaryDirectory() as state:
+            old = platform.STATE
+            platform.STATE = Path(state)
+            try:
+                for name in ('vaio', 'vaio-cms-guardian-qualify', 'vaio-cms-guardian'):
+                    self.assertEqual(platform.machine_state(name), Path(state)/'vaio')
+                self.assertEqual(platform.STATE/'vaio-cms-guardian/build.json',
+                                 Path(state)/'vaio-cms-guardian/build.json')
+            finally:
+                platform.STATE = old
+        self.assertEqual(platform.TARGETS['vaio-cms-guardian-qualify']['args'],
+                         ['--cms-rollback-guard', 'qualify'])
+        self.assertEqual(platform.TARGETS['vaio-cms-guardian']['args'],
+                         ['--cms-rollback-guard', 'resident'])
+
     def test_placeholders_name_declared_inputs(self):
         for name, target in platform.TARGETS.items():
             import re
@@ -80,7 +97,7 @@ class Config(unittest.TestCase):
     def test_every_run_method_reports_ready(self):
         # A VM's session reports on its host, through tools/vm_session.py, not through files here; nothing reports
         # from the VAIO yet (no link back until its network lane), so its run and stop say what to do there.
-        self.assertEqual(set(platform.SESSION_FILES), RUN - {'vm', 'vaio-xp', 'vaio-dross'})
+        self.assertEqual(set(platform.SESSION_FILES), RUN - {'vm', 'vaio-xp', 'vaio-dross', 'vaio-guardian-qualify'})
 
     def test_x86_targets_take_every_input_from_the_store(self):
         # The firmware, keys, Quake, the pi runtime and the Deck's boot target are pinned inputs: no builder paths.
@@ -120,6 +137,17 @@ class Commands(unittest.TestCase):
                 with self.assertRaises(SystemExit) as raised:
                     call()
                 self.assertIn('cargo xtask build five', str(raised.exception))
+
+    def test_physical_machine_aliases_share_a_nonblocking_controller_lock(self):
+        with tempfile.TemporaryDirectory() as state, mock.patch.object(platform, 'STATE', Path(state)):
+            held = platform.machine_control('vaio')
+            try:
+                with self.assertRaisesRegex(SystemExit, 'another install, run, or stop'):
+                    platform.machine_control('vaio-cms-guardian-qualify')
+            finally:
+                held.close()
+            acquired = platform.machine_control('vaio-cms-guardian')
+            acquired.close()
 
     def test_disk_tools_install_needs_the_machine_running(self):
         with tempfile.TemporaryDirectory() as state, mock.patch.object(platform, 'STATE', Path(state)):
@@ -649,7 +677,8 @@ def slots(slot='boot', boot=OLD, previous=None, trial=None, rollback=False):
 
 
 def state(uptime, report, result=''):
-    return {'uptime': uptime, 'slots': platform.parse_slots(report) if report else None, 'result': result}
+    return {'uptime': uptime, 'slots': platform.parse_slots(report) if report else None, 'result': result,
+            'updating': False}
 
 
 class VaioDross(unittest.TestCase):
@@ -730,8 +759,9 @@ class VaioDross(unittest.TestCase):
         key = kwargs['key'][0]
         self.assertEqual((key.read_bytes(), key.stat().st_mode & 0o777, key.parent), (b'KEY', 0o600, self.state/'vaio/keys'))
         installed = json.loads((self.state/'vaio/installed.json').read_text())
-        self.assertEqual((installed['source'], installed['method'], installed['boot_sha256'], installed['trial']),
-                         (SHA, 'vaio-dross', BOOT, f'{BOOT}-2'))
+        self.assertEqual((installed['source'], installed['target'], installed['method'], installed['boot_sha256'],
+                          installed['trial'], installed['previous_sha256']),
+                         (SHA, 'vaio', 'vaio-dross', BOOT, f'{BOOT}-2', OLD))
 
     def test_install_waits_for_the_slots_report_that_follows_the_result(self):
         # boot-update's result comes before its report: the first read still shows the slots as they were.
@@ -830,9 +860,10 @@ class VaioDross(unittest.TestCase):
             self.install([state(100, None)])
         self.assertIn('not running from D:', str(raised.exception))
 
-    def installed(self, trial=f'{BOOT}-2'):
-        platform.save(self.state/'vaio/installed.json', {'source': SHA, 'method': 'vaio-dross', 'boot_sha256': BOOT,
-                                                         'trial': trial})
+    def installed(self, trial=f'{BOOT}-2', target='vaio'):
+        platform.save(self.state/'vaio/installed.json', {'source': SHA, 'target': target, 'method': 'vaio-dross',
+                                                         'boot_sha256': BOOT, 'trial': trial,
+                                                         'previous_sha256': OLD})
 
     def run_vaio(self, states, desktop=None):
         # Same ready markers as on the machine, with this test build's SHA.
@@ -986,6 +1017,39 @@ class VaioDross(unittest.TestCase):
         self.assertEqual((result['error'], result['slots']['slot']), (None, 'boot'))
         self.assertIsNone(platform.active_session('vaio'))
 
+    def test_resident_stop_retains_custody_for_pending_or_updating_state(self):
+        for label, after in [
+            ('trial', state(70, slots('trial', BOOT, OLD, f'{BOOT}-2'))),
+            ('rollback', state(70, slots('boot', BOOT, OLD, rollback=True))),
+            ('updating', dict(state(70, slots('boot', BOOT, OLD)), updating=True)),
+        ]:
+            with self.subTest(label):
+                out = self.state/f'vaio/sessions/{label}'
+                out.mkdir(parents=True)
+                session = {'out': str(out), 'source': SHA, 'run': 'vaio-dross',
+                           'started_utc': 'now', 'boot_sha256': BOOT}
+                platform.save(self.state/'vaio/session.json', session)
+                before = state(900, slots('boot', BOOT, OLD))
+                with mock.patch.object(platform, 'vaio_state', return_value=before), \
+                        mock.patch.object(platform, 'vaio_restart', return_value=(after, 70)), \
+                        self.assertRaisesRegex(SystemExit, 'custody is retained'):
+                    platform.stop_vaio_dross('vaio', session)
+                self.assertEqual(platform.active_session('vaio'), session)
+                self.assertFalse(json.loads((out/'result.json').read_text())['safe_to_release'])
+
+    def test_uncertain_resident_stop_retains_session_custody(self):
+        out = self.state/'vaio/sessions/uncertain'
+        out.mkdir(parents=True)
+        session = {'out': str(out), 'source': SHA, 'run': 'vaio-dross',
+                   'started_utc': 'now', 'boot_sha256': BOOT}
+        platform.save(self.state/'vaio/session.json', session)
+        with mock.patch.object(platform, 'vaio_state', return_value=None), \
+                mock.patch.object(platform, 'vaio_unreachable', return_value='unreachable'), \
+                self.assertRaisesRegex(SystemExit, 'custody is retained'):
+            platform.stop_vaio_dross('vaio', session)
+        self.assertEqual(platform.active_session('vaio'), session)
+        self.assertFalse(json.loads((out/'result.json').read_text())['safe_to_release'])
+
 
     def test_a_new_start_is_seen_after_a_young_session_without_ssh_gone(self):
         # QEMU, 2026-12-12: stop 30 s into a trial's session; the reboot's SSH session hung until the machine was back,
@@ -1004,6 +1068,188 @@ class VaioDross(unittest.TestCase):
         self.assertEqual((found['uptime'], found['slots']['slot']), (40, 'boot'))
         self.assertGreater(seconds, 75)
         self.assertIn('no end in 30 s', (out/'end-request.log').read_text())
+
+    def test_guardian_report_validation_is_strict_and_mode_bound(self):
+        nonce = '0123456789abcdef0123456789abcdef'
+        values = {
+            'transmeta_romctl': '1', 'operation': 'rollback-guard', 'guardian_mode': 'qualify',
+            'guardian_nonce': nonce, 'guardian_slot': 'trial',
+            'flash_commands': '0', 'rom_window_writes': '0',
+            'erase_commands': '0', 'program_commands': '0', 'identity_expected': '1',
+            'initial_exact': '1', 'running_cms_banner_exact': '1', 'running_cms_recovery': '0',
+            'rollback_bios_exact': '1', 'rollback_protected_ranges_exact': '1',
+            'rollback_recovery_sha256': 'fdc5fb2b1a8dc5de42c85b85b09df8b59558b883e40fb87e1a758ed4ebac489e',
+            'rollback_recovery_exact': '1',
+            'candidate_sha256': 'f1af4663df84cb1a746b6d7df0946dddad3c6571e79a59d726e05632eb2c7d8d',
+            'candidate_derived_from_recovery': '1', 'candidate_derived_changed_bytes': '24',
+            'candidate_hash_exact': '1', 'trial_watchdog': '02000085',
+            'trial_watchdog_300s_exact': '1', 'trial_watchdog_safe': '1',
+            'rollback_bank0_repeat_equal': '1',
+            'rollback_bank1_repeat_equal': '1', 'rollback_bank2_repeat_equal': '1',
+            'rollback_live_sector_stock': '1', 'rollback_live_sector_candidate': '0',
+            'rollback_action': 'none-stock', 'rollback_erase_commands': '0',
+            'rollback_program_commands': '0', 'a1_final': '06,06,06,06',
+            'final_safe': '1', 'confirmed': '1',
+        }
+        text = '\n'.join(f'{key}={value}' for key, value in values.items()) + '\n'
+        self.assertEqual(platform.validate_guardian_report(text, 'qualify', nonce)['confirmed'], '1')
+        resident = (text.replace('guardian_mode=qualify', 'guardian_mode=resident')
+                    .replace('guardian_slot=trial', 'guardian_slot=boot')
+                    .replace('flash_commands=0\nrom_window_writes=0\nerase_commands=0\nprogram_commands=0\n',
+                             'flash_commands=fixed-normal-sector-stock-restore-if-needed\nflash_sector=0x0c\n'))
+        self.assertEqual(platform.validate_guardian_report(resident, 'resident', nonce)['confirmed'], '1')
+        for bad in [text.replace('rom_window_writes=0', 'rom_window_writes=1'),
+                    text.replace('guardian_mode=qualify', 'guardian_mode=resident'),
+                    text.replace('confirmed=1\n', 'confirmed=1\nconfirmed=1\n'),
+                    text.replace('rollback_action=none-stock', 'rollback_action=stock-restored'),
+                    text.replace('rollback_action=none-stock', 'rollback_action=none-stock\nrollback_commands=1'),
+                    text.replace('\n', '\r\n'), text.replace('\n', '\v', 1), text + 'x' * (32 << 10)]:
+            with self.assertRaises(ValueError):
+                platform.validate_guardian_report(bad, 'qualify', nonce)
+        with self.assertRaises(ValueError):
+            platform.validate_guardian_report(text.replace(nonce, '0' * 32), 'qualify', '0' * 32)
+        with self.assertRaisesRegex(ValueError, 'contradicts'):
+            platform.validate_guardian_report(
+                resident.replace('trial_watchdog_300s_exact=1', 'trial_watchdog_300s_exact=0'),
+                'resident', nonce)
+        with self.assertRaisesRegex(ValueError, 'did not inherit'):
+            platform.validate_guardian_report(
+                resident.replace('guardian_slot=boot', 'guardian_slot=trial')
+                        .replace('trial_watchdog=02000085', 'trial_watchdog=00000080')
+                        .replace('trial_watchdog_300s_exact=1', 'trial_watchdog_300s_exact=0'),
+                'resident', nonce)
+        with self.assertRaisesRegex(ValueError, 'invalid guardian mode'):
+            platform.validate_guardian_report(text, 'other', nonce)
+
+    def test_qualification_observes_report_then_records_cold_cycle_return(self):
+        name = 'vaio-cms-guardian-qualify'
+        platform.save(self.state/'vaio/build.json', {'source': SHA, 'directory': 'voyage:/ordinary',
+                                                    'image': {'artifacts': {'boot.bin': {'sha256': OLD}}}})
+        platform.save(self.state/f'{name}/build.json', {'source': SHA, 'directory': 'voyage:/b',
+                                                       'image': {'artifacts': VAIO_DROSS}})
+        platform.save(self.state/'vaio/installed.json', {'source': SHA, 'target': name, 'method': 'vaio-dross',
+                                                        'boot_sha256': BOOT, 'trial': f'{BOOT}-2',
+                                                        'previous_sha256': OLD, 'fallback_source': SHA,
+                                                        'fallback_sha256': OLD})
+        before = state(500, slots('boot', BOOT, OLD, f'{BOOT}-2'))
+        trial = state(60, None)
+        reverted = state(40, slots('previous', OLD, None),
+                         'trial failed: stage 1 went back to the previous image, which is current again')
+        fields = {'confirmed': '1'}
+        filename = 'transmeta-flash-rollback-guard-'+'1'*32+'.txt'
+        with mock.patch.object(platform, 'say'), mock.patch.object(platform, 'vaio_state', side_effect=[before, trial]), \
+                mock.patch.object(platform, 'guardian_report_names', side_effect=[set(), {filename}]), \
+                mock.patch.object(platform, 'forget_report'), \
+                mock.patch.object(platform, 'dross_ssh', return_value=['ssh', 'reboot']), \
+                mock.patch.object(platform.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='', stderr='')), \
+                mock.patch.object(platform, 'vaio_new_start', return_value=(reverted, 130)), \
+                mock.patch.object(platform, 'read_guardian_report', return_value=(filename, fields, b'same')), \
+                mock.patch.object(platform, 'vaio_logs'), \
+                mock.patch.dict(sys.modules, {'desktop_ready': mock.Mock(readiness=mock.Mock(return_value=(True, [])))}):
+            with mock.patch.object(platform, 'stamp', return_value='test'), mock.patch.object(platform.time, 'sleep'):
+                platform.run_target(name, 60)
+        result = json.loads((self.state/'vaio/sessions/test/result.json').read_text())
+        self.assertEqual((result['status'], result['slots']['slot']), ('pass', 'previous'))
+        self.assertTrue(result['safe_to_release'])
+        self.assertEqual(result['trial_observed_uptime_seconds'], 60)
+        self.assertIsNone(platform.active_session(name))
+
+    def test_qualification_rejects_a_new_invalid_report_immediately(self):
+        name = 'vaio-cms-guardian-qualify'
+        filename = 'transmeta-flash-rollback-guard-'+'2'*32+'.txt'
+        platform.save(self.state/'vaio/build.json', {'source': SHA, 'directory': 'voyage:/ordinary',
+                                                    'image': {'artifacts': {'boot.bin': {'sha256': OLD}}}})
+        platform.save(self.state/f'{name}/build.json', {'source': SHA, 'directory': 'voyage:/b',
+                                                       'image': {'artifacts': VAIO_DROSS}})
+        platform.save(self.state/'vaio/installed.json', {'source': SHA, 'target': name, 'method': 'vaio-dross',
+                                                        'boot_sha256': BOOT, 'trial': f'{BOOT}-2',
+                                                        'previous_sha256': OLD, 'fallback_source': SHA,
+                                                        'fallback_sha256': OLD})
+        before = state(500, slots('boot', BOOT, OLD, f'{BOOT}-2'))
+        trial = state(60, None)
+        with mock.patch.object(platform, 'say'), mock.patch.object(platform, 'vaio_state', side_effect=[before, trial]), \
+                mock.patch.object(platform, 'guardian_report_names', side_effect=[set(), {filename}]), \
+                mock.patch.object(platform, 'forget_report'), \
+                mock.patch.object(platform, 'dross_ssh', return_value=['ssh', 'reboot']), \
+                mock.patch.object(platform.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='', stderr='')), \
+                mock.patch.object(platform, 'read_guardian_report', side_effect=SystemExit('invalid evidence')), \
+                mock.patch.object(platform, 'vaio_logs'), mock.patch.object(platform, 'stamp', return_value='bad'), \
+                mock.patch.object(platform.time, 'sleep'), self.assertRaisesRegex(SystemExit, 'invalid evidence'):
+            platform.run_target(name, 60)
+        session = platform.active_session(name)
+        self.assertIsNotNone(session)
+        result = json.loads((self.state/'vaio/sessions/bad/result.json').read_text())
+        self.assertFalse(result['safe_to_release'])
+
+    def test_qualification_requires_identical_report_reread(self):
+        name = 'vaio-cms-guardian-qualify'
+        filename = 'transmeta-flash-rollback-guard-'+'3'*32+'.txt'
+        platform.save(self.state/'vaio/build.json', {'source': SHA, 'directory': 'voyage:/ordinary',
+                                                    'image': {'artifacts': {'boot.bin': {'sha256': OLD}}}})
+        platform.save(self.state/f'{name}/build.json', {'source': SHA, 'directory': 'voyage:/b',
+                                                       'image': {'artifacts': VAIO_DROSS}})
+        platform.save(self.state/'vaio/installed.json', {'source': SHA, 'target': name, 'method': 'vaio-dross',
+                                                        'boot_sha256': BOOT, 'trial': f'{BOOT}-2',
+                                                        'previous_sha256': OLD, 'fallback_source': SHA,
+                                                        'fallback_sha256': OLD})
+        before = state(500, slots('boot', BOOT, OLD, f'{BOOT}-2'))
+        trial = state(60, None)
+        reverted = state(40, slots('previous', OLD, None),
+                         'trial failed: stage 1 went back to the previous image, which is current again')
+        reads = [(filename, {'confirmed': '1'}, b'first'), (filename, {'confirmed': '1'}, b'second')]
+        with mock.patch.object(platform, 'say'), mock.patch.object(platform, 'vaio_state', side_effect=[before, trial]), \
+                mock.patch.object(platform, 'guardian_report_names', side_effect=[set(), {filename}]), \
+                mock.patch.object(platform, 'forget_report'), \
+                mock.patch.object(platform, 'dross_ssh', return_value=['ssh', 'reboot']), \
+                mock.patch.object(platform.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='', stderr='')), \
+                mock.patch.object(platform, 'vaio_new_start', return_value=(reverted, 130)), \
+                mock.patch.object(platform, 'read_guardian_report', side_effect=reads), \
+                mock.patch.object(platform, 'vaio_logs'), mock.patch.object(platform, 'stamp', return_value='changed'), \
+                mock.patch.object(platform.time, 'sleep'), self.assertRaisesRegex(SystemExit, 'changed between exact reads'):
+            platform.run_target(name, 60)
+        result = json.loads((self.state/'vaio/sessions/changed/result.json').read_text())
+        self.assertTrue(result['safe_to_release'])
+        self.assertIsNone(platform.active_session(name))
+
+    def test_qualification_safe_state_requires_reason_and_no_update(self):
+        previous = OLD
+        good = state(40, slots('previous', previous, None),
+                     'trial failed: stage 1 went back to the previous image, which is current again')
+        self.assertTrue(platform.safe_qualification_state(good, previous))
+        wrong_reason = dict(good, result='installed something else')
+        updating = dict(good, updating=True)
+        self.assertFalse(platform.safe_qualification_state(wrong_reason, previous))
+        self.assertFalse(platform.safe_qualification_state(updating, previous))
+
+    def test_qualification_rejects_a_same_revision_resident_install(self):
+        name = 'vaio-cms-guardian-qualify'
+        platform.save(self.state/f'{name}/build.json', {'source': SHA, 'directory': 'voyage:/b',
+                                                       'image': {'artifacts': VAIO_DROSS}})
+        platform.save(self.state/'vaio/installed.json', {'source': SHA, 'target': 'vaio-cms-guardian',
+                                                        'method': 'vaio-dross', 'boot_sha256': BOOT})
+        with mock.patch.object(platform, 'vaio_state') as read, self.assertRaisesRegex(SystemExit, 'exact build'):
+            platform.run_target(name, 60)
+        read.assert_not_called()
+
+    def test_qualification_rejects_an_unknown_fallback_receipt(self):
+        name = 'vaio-cms-guardian-qualify'
+        platform.save(self.state/'vaio/build.json', {'source': SHA, 'directory': 'voyage:/ordinary',
+                                                    'image': {'artifacts': {'boot.bin': {'sha256': 'b'*64}}}})
+        platform.save(self.state/f'{name}/build.json', {'source': SHA, 'directory': 'voyage:/b',
+                                                       'image': {'artifacts': VAIO_DROSS}})
+        platform.save(self.state/'vaio/installed.json', {'source': SHA, 'target': name, 'method': 'vaio-dross',
+                                                        'boot_sha256': BOOT, 'trial': f'{BOOT}-2',
+                                                        'previous_sha256': OLD, 'fallback_source': SHA,
+                                                        'fallback_sha256': OLD})
+        before = state(500, slots('boot', BOOT, OLD, f'{BOOT}-2'))
+        with mock.patch.object(platform, 'vaio_state', return_value=before), \
+                self.assertRaisesRegex(SystemExit, 'fallback build receipt'):
+            platform.run_target(name, 60)
+
+    def test_empty_guardian_report_directory_is_not_an_error(self):
+        with mock.patch.object(platform, 'dross_command', return_value=(0, '')) as command:
+            self.assertEqual(platform.guardian_report_names('vaio'), set())
+        self.assertIn('if test -f', command.call_args.args[1])
 
 
 

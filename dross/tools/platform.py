@@ -13,6 +13,7 @@ platforms.toml lists the targets and what each needs. Builds and sessions are re
 import argparse
 from datetime import datetime, timezone
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -55,6 +56,36 @@ def target_config(name):
     if name not in TARGETS:
         raise SystemExit(f'unknown target {name}; targets: {", ".join(TARGETS)}')
     return TARGETS[name]
+
+
+def machine_state(name):
+    """State shared by aliases of one physical machine; builds remain per target."""
+    return STATE/target_config(name).get('machine', name)
+
+
+def machine_control(name):
+    """Serialize mutating controller commands for aliases of one machine."""
+    state = machine_state(name)
+    state.mkdir(parents=True, exist_ok=True)
+    lock = (state/'control.lock').open('a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise SystemExit(f'{name}: another install, run, or stop command controls this machine')
+    return lock
+
+
+def serialized_machine_control(function):
+    """Hold one physical machine's controller lock for a mutating command."""
+    @functools.wraps(function)
+    def call(name, *args, **kwargs):
+        lock = machine_control(name)
+        try:
+            return function(name, *args, **kwargs)
+        finally:
+            lock.close()
+    return call
 
 
 # Runs a shell command holding an exclusive lock on a file (argv: LOCK COMMAND), on any builder (macOS has no flock(1)).
@@ -437,6 +468,7 @@ def dry_run(name, command, seconds=43200):
         say(f'{name}: and wait for {out/SESSION_FILES[t["run"]][0]}; stop touches {out}/STOP')
 
 
+@serialized_machine_control
 def install(name):
     t = target_config(name)
     built = last_build(name)
@@ -703,6 +735,7 @@ VAIO_CONFIRM_LIMIT = 210
 # GRUB arms the watchdog for a trial's start (xp.TRIAL_WATCHDOG_SECONDS), then the machine's restart and the previous
 # image's start.
 VAIO_TRIAL_LIMIT = 300 + VAIO_START_LIMIT
+VAIO_GUARDIAN_REPORT = re.compile(r'transmeta-flash-rollback-guard-([0-9a-f]{32})\.txt')
 
 
 def vaio_staging():
@@ -714,12 +747,12 @@ def vaio_staging():
 def vaio_keys(name):
     """The client keys that may reach the VAIO's Dross, newest first: each install keeps its build's (the image
     authorizes its builder tree's key), and the running build may be an older one's."""
-    return sorted((STATE/name/'keys').glob('*.key'), key=lambda path: path.stat().st_mtime, reverse=True)
+    return sorted((machine_state(name)/'keys').glob('*.key'), key=lambda path: path.stat().st_mtime, reverse=True)
 
 
 def keep_vaio_key(name, data):
     import hashlib
-    keys = STATE/name/'keys'
+    keys = machine_state(name)/'keys'
     keys.mkdir(parents=True, exist_ok=True)
     path = keys/(hashlib.sha256(data).hexdigest()[:16]+'.key')
     if not path.exists():
@@ -741,6 +774,16 @@ def dross_command(name, command, timeout=60):
     try:
         result = subprocess.run(dross_ssh(name, command), stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                 timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    return None if result.returncode == 255 else (result.returncode, result.stdout)
+
+
+def dross_command_bytes(name, command, timeout=60):
+    """As dross_command, preserving stdout byte-for-byte for guardian evidence."""
+    try:
+        result = subprocess.run(dross_ssh(name, command), stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return None
     return None if result.returncode == 255 else (result.returncode, result.stdout)
@@ -962,7 +1005,7 @@ def xp_telnet_answers(timeout=3):
 def vaio_unreachable(name, files=None):
     """What to say when the VAIO's Dross doesn't answer on SSH: by what does answer there."""
     if vaio_port(22) == 'open':
-        return (f'{name}: Dross answers on SSH at {VAIO_ADDRESS} but takes none of the keys kept in {STATE/name/"keys"} '
+        return (f'{name}: Dross answers on SSH at {VAIO_ADDRESS} but takes none of the keys kept in {machine_state(name)/"keys"} '
                 '(each install keeps its build\'s), or the command failed there.')
     if xp_telnet_answers():
         where = f' (this build\'s are in {files})' if files else ''
@@ -1005,7 +1048,7 @@ def install_vaio_dross(name, built, dry=False):
                          f'Dross lived on D:. Build again: cargo xtask build {name}. Nothing on the VAIO was changed.')
     if active_session(name):
         raise SystemExit(f'{name} is running a session; cargo xtask stop {name} first')
-    out = STATE/name/'installs'/stamp()
+    out = machine_state(name)/'installs'/stamp()
     out.mkdir(parents=True)
     host, directory = built['directory'].split(':', 1)
     sys.path.insert(0, str(DROSS/'tools'))
@@ -1043,6 +1086,24 @@ def install_vaio_dross(name, built, dry=False):
         raise SystemExit(f'{name}: the running start is a trial boot-update has not confirmed ({state["result"]}); a new '
                          f'image now would be confirmed without its own booted OK. Restart it (cargo xtask stop {name}) '
                          'and install then. Nothing was installed.')
+    ordinary_install = fallback = None
+    if target_config(name).get('run') == 'vaio-guardian-qualify':
+        ordinary_build_path = STATE/'vaio/build.json'
+        ordinary_install = installed_record('vaio')
+        fallback = slots['boot'] and slots['boot'][1]
+        if not ordinary_build_path.exists() or not ordinary_install:
+            raise SystemExit(f'{name}: no ordinary VAIO build and install receipt proves the fallback; nothing was sent')
+        ordinary_built = json.loads(ordinary_build_path.read_text())
+        # Records written before target aliases existed have no target field;
+        # the ordinary vaio state path plus exact source and artifact hashes
+        # still binds that legacy receipt unambiguously.
+        if (ordinary_install.get('target') not in (None, 'vaio')
+                or ordinary_install.get('method') != 'vaio-dross'
+                or ordinary_install.get('source') != ordinary_built.get('source')
+                or ordinary_install.get('boot_sha256') != fallback
+                or ordinary_built.get('image', {}).get('artifacts', {}).get('boot.bin', {}).get('sha256') != fallback):
+            raise SystemExit(f'{name}: the current fallback {str(fallback)[:12]} is not the exact installed ordinary '
+                             'VAIO build receipt; nothing was sent')
     # The image's disk programs first, so that its first start finds them.
     already = slots['boot'] and slots['boot'][1] == sha and not slots['rollback']
     if not already and (slots['trial'] or slots['rollback']):
@@ -1050,12 +1111,16 @@ def install_vaio_dross(name, built, dry=False):
     keep = {slots[key][1] for key in ('boot', 'previous') if slots[key]}
     programs = ship_disk_programs(name, out/'disk-programs.tar', sha, room=0 if already else artifacts['boot.bin']['bytes'],
                                   keep=keep)
-    record = {'source': built['source'], 'out': str(out), 'installed_utc': stamp(), 'method': 'vaio-dross',
+    record = {'source': built['source'], 'target': name, 'out': str(out), 'installed_utc': stamp(),
+              'method': 'vaio-dross',
               'boot_sha256': sha, 'ssh_key': str(key), 'disk_programs': programs}
+    if ordinary_install is not None:
+        record.update(fallback_source=ordinary_install['source'], fallback_sha256=fallback)
     if already:
         say(f'{name}: {built["source"][:12]} is already the VAIO\'s boot image')
         prune_disk_programs(name, {sha, *([slots['previous'][1]] if slots['previous'] else [])})
-        save(STATE/name/'installed.json', dict(record, trial=slots['trial']))
+        save(machine_state(name)/'installed.json', dict(record, trial=slots['trial'],
+                                                        previous_sha256=slots['previous'] and slots['previous'][1]))
         return
     sys.path.insert(0, str(DROSS/'desktop/tools'))
     import ship_boot
@@ -1085,7 +1150,8 @@ def install_vaio_dross(name, built, dry=False):
         raise SystemExit(f'{name}: boot-update did not report this trial: {result!r}, slots {slots}')
     # The trial's programs and the previous image's (its way back) stay; older images' go.
     prune_disk_programs(name, {sha, *([slots['previous'][1]] if slots['previous'] else [])})
-    save(STATE/name/'installed.json', dict(record, trial=slots['trial']))
+    save(machine_state(name)/'installed.json', dict(record, trial=slots['trial'],
+                                                    previous_sha256=slots['previous'] and slots['previous'][1]))
     say(f'{name}: installed {built["source"][:12]} as trial {slots["trial"][:12]}…-{slots["trial"].rsplit("-", 1)[-1]} in '
         f'{time.monotonic() - started:.0f} s; the next start tries it once. Start it with: cargo xtask run {name}')
 
@@ -1147,6 +1213,260 @@ def vaio_logs(name, out):
             (out/local_name).write_text(answer[1])
 
 
+def guardian_report_names(name):
+    """The guardian evidence filenames at the data directory's root."""
+    answer = dross_command(
+        name,
+        "for f in /disk/transmeta-flash-rollback-guard-*.txt; do "
+        "if test -f \"$f\"; then basename \"$f\" || exit; fi; done",
+        timeout=120,
+    )
+    if answer is None or answer[0] != 0:
+        raise SystemExit(f'{name}: could not list rollback guardian evidence: {answer}')
+    names = set(answer[1].splitlines())
+    if any(VAIO_GUARDIAN_REPORT.fullmatch(value) is None for value in names):
+        raise SystemExit(f'{name}: invalid rollback guardian evidence filename')
+    return names
+
+
+def validate_guardian_report(text, expected_mode, expected_nonce):
+    """Validate the durable report independently of the target-side parser."""
+    if expected_mode not in ('qualify', 'resident'):
+        raise ValueError('invalid guardian mode')
+    try:
+        encoded = text.encode('ascii')
+    except UnicodeEncodeError as error:
+        raise ValueError('report is not ASCII') from error
+    if (len(encoded) > (32 << 10) - 56
+            or not re.fullmatch(r'[0-9a-f]{32}', expected_nonce)
+            or expected_nonce == '0' * 32
+            or any(byte < 0x20 and byte != 0x0a or byte == 0x7f for byte in encoded)):
+        raise ValueError('invalid report size, encoding, or nonce')
+    fields = {}
+    if not text.endswith('\n'):
+        raise ValueError('report has no final newline')
+    for line in text.removesuffix('\n').splitlines():
+        if line.count('=') != 1:
+            raise ValueError('malformed report line')
+        key, value = line.split('=', 1)
+        if (not re.fullmatch(r'[A-Za-z0-9_]+', key, flags=re.ASCII) or not value or '=' in value
+                or not re.fullmatch(r'[!-~]+', value, flags=re.ASCII) or key in fields
+                or 'refused' in key or 'error' in key):
+            raise ValueError('invalid or duplicate report field')
+        fields[key] = value
+    exact = {
+        'transmeta_romctl': '1', 'operation': 'rollback-guard',
+        'guardian_mode': expected_mode, 'guardian_nonce': expected_nonce,
+        'identity_expected': '1', 'initial_exact': '1', 'running_cms_banner_exact': '1',
+        'running_cms_recovery': '0', 'rollback_bios_exact': '1',
+        'rollback_protected_ranges_exact': '1',
+        'rollback_recovery_sha256': 'fdc5fb2b1a8dc5de42c85b85b09df8b59558b883e40fb87e1a758ed4ebac489e',
+        'rollback_recovery_exact': '1',
+        'candidate_sha256': 'f1af4663df84cb1a746b6d7df0946dddad3c6571e79a59d726e05632eb2c7d8d',
+        'candidate_derived_from_recovery': '1', 'candidate_derived_changed_bytes': '24',
+        'candidate_hash_exact': '1', 'trial_watchdog_safe': '1',
+        'rollback_bank0_repeat_equal': '1',
+        'rollback_bank1_repeat_equal': '1', 'rollback_bank2_repeat_equal': '1',
+        'rollback_live_sector_stock': '1', 'rollback_live_sector_candidate': '0',
+        'rollback_action': 'none-stock', 'rollback_erase_commands': '0',
+        'rollback_program_commands': '0', 'a1_final': '06,06,06,06',
+        'final_safe': '1', 'confirmed': '1',
+    }
+    if expected_mode == 'qualify':
+        exact.update(guardian_slot='trial', flash_commands='0', rom_window_writes='0', erase_commands='0',
+                     program_commands='0',
+                     trial_watchdog='02000085', trial_watchdog_300s_exact='1')
+    elif expected_mode == 'resident':
+        exact.update(flash_commands='fixed-normal-sector-stock-restore-if-needed', flash_sector='0x0c')
+        if fields.get('guardian_slot') not in ('boot', 'previous', 'trial'):
+            raise ValueError('invalid resident guardian slot')
+        if fields.get('trial_watchdog_300s_exact') not in ('0', '1'):
+            raise ValueError('invalid resident watchdog state')
+        try:
+            watchdog = int(fields.get('trial_watchdog', ''), 16)
+        except ValueError as error:
+            raise ValueError('invalid resident watchdog value') from error
+        if not 0 <= watchdog <= 0xffff_ffff or (watchdog & 0x0200_003f
+                and watchdog != 0x0200_0085):
+            raise ValueError('resident watchdog is neither stopped nor the exact trial timer')
+        if fields['trial_watchdog_300s_exact'] != str(int(watchdog == 0x0200_0085)):
+            raise ValueError('resident watchdog exact flag contradicts its value')
+        if fields['guardian_slot'] == 'trial' and watchdog != 0x0200_0085:
+            raise ValueError('resident trial did not inherit the exact watchdog')
+    if fields.get('rollback_action') == 'none-stock' and 'rollback_commands' in fields:
+        raise ValueError('stock report contains flash commands')
+    wrong = {key: (fields.get(key), value) for key, value in exact.items() if fields.get(key) != value}
+    if wrong:
+        raise ValueError(f'guardian fields do not match: {wrong}')
+    if text.splitlines()[:2] != ['transmeta_romctl=1', 'operation=rollback-guard']:
+        raise ValueError('report header is not exact')
+    if text.splitlines()[-2:] != ['final_safe=1', 'confirmed=1']:
+        raise ValueError('report ending is not exact')
+    return fields
+
+
+def read_guardian_report(name, filename, mode, out, copy='guardian-report.txt'):
+    match = VAIO_GUARDIAN_REPORT.fullmatch(filename)
+    if match is None:
+        raise SystemExit(f'{name}: invalid rollback guardian evidence filename {filename!r}')
+    nonce = match.group(1)
+    answer = dross_command_bytes(name, f'cat /disk/{filename}', timeout=120)
+    if answer is None or answer[0] != 0:
+        raise SystemExit(f'{name}: could not read {filename}')
+    try:
+        text = answer[1].decode('ascii')
+        fields = validate_guardian_report(text, mode, nonce)
+    except (UnicodeDecodeError, ValueError) as error:
+        raise SystemExit(f'{name}: invalid durable guardian report {filename}: {error}')
+    (out/copy).write_bytes(answer[1])
+    return filename, fields, answer[1]
+
+
+def read_new_guardian_report(name, before, mode, out):
+    after = guardian_report_names(name)
+    new = after - before
+    if len(new) != 1:
+        raise SystemExit(f'{name}: expected one new rollback report, found {len(new)}')
+    filename = new.pop()
+    return read_guardian_report(name, filename, mode, out)
+
+
+def installed_vaio_build(name, built):
+    """Return this target's exact installed image, never a same-revision image
+    built with another guardian mode."""
+    expected = built['image']['artifacts']['boot.bin']['sha256']
+    installed = installed_record(name)
+    if (not installed or installed.get('source') != built['source']
+            or installed.get('method') != 'vaio-dross'
+            or installed.get('target') != name
+            or installed.get('boot_sha256') != expected):
+        raise SystemExit(f'{name}: this target\'s exact build ({built["source"][:12]}, boot.bin '
+                         f'{expected[:12]}) is not installed; run: cargo xtask install {name}')
+    return installed
+
+
+def run_vaio_guardian_qualify(name, built, seconds):
+    """Boot the stock-only guardian as a trial, require its durable evidence,
+    then require its unconfirmed cold-cycle path to restore the previous image.
+    The still-armed watchdog is the bounded fallback if startup hangs."""
+    installed = installed_vaio_build(name, built)
+    out = session_dir(name)/stamp()
+    out.mkdir(parents=True)
+    before = vaio_state(name)
+    if before is None:
+        raise SystemExit(vaio_unreachable(name, installed.get('out')))
+    if before.get('updating'):
+        raise SystemExit(f'{name}: boot-update still has a staged image. Refusing to restart.')
+    slots, want = before['slots'], installed['boot_sha256']
+    if (slots is None or slots['slot'] == 'trial' or not slots['trial'] or slots['rollback']
+            or slots['trial'] != installed.get('trial') or next_image(slots) != want or not slots['previous']):
+        raise SystemExit(f'{name}: qualification requires the installed image to be the next armed trial with a previous image')
+    previous = slots['previous'][1]
+    if installed.get('previous_sha256') != previous:
+        raise SystemExit(f'{name}: the previous image is not the one recorded by this qualification install')
+    ordinary_build_path = STATE/'vaio/build.json'
+    ordinary_built = json.loads(ordinary_build_path.read_text()) if ordinary_build_path.exists() else {}
+    if (installed.get('fallback_sha256') != previous
+            or installed.get('fallback_source') != ordinary_built.get('source')
+            or ordinary_built.get('image', {}).get('artifacts', {}).get('boot.bin', {}).get('sha256') != previous):
+        raise SystemExit(f'{name}: the previous image is not the exact ordinary VAIO fallback build receipt')
+    reports = guardian_report_names(name)
+    session = {'out': str(out), 'source': built['source'], 'started_utc': stamp(), 'seconds': seconds,
+               'run': 'vaio-guardian-qualify', 'address': VAIO_ADDRESS,
+               'boot_sha256': want, 'previous_sha256': previous, 'trial': slots['trial']}
+    save(machine_state(name)/'session.json', session)
+    say(f'{name}: starting the stock-only trial; it must prove stock and return by cold cycle ({out})')
+    started = time.monotonic()
+    forget_report(name)
+    command = dross_ssh(name, 'reboot')
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        said = result.stdout + result.stderr + f'exit {result.returncode}'
+    except subprocess.TimeoutExpired:
+        said = 'no end in 30 s (the machine switches off before Dropbear closes the connection)'
+    (out/'end-request.log').write_text(shlex.join(command)+'\n'+said+'\n')
+    deadline, trial_uptime = time.monotonic() + VAIO_START_LIMIT, None
+    filename = fields = first_report = error = None
+    while time.monotonic() < deadline:
+        time.sleep(5)
+        live = vaio_state(name)
+        if live is not None and live['slots'] is None:
+            try:
+                new_reports = guardian_report_names(name) - reports
+            except SystemExit as failure:
+                error = str(failure)
+                break
+            if not new_reports:
+                continue
+            if len(new_reports) != 1:
+                error = f'expected one new rollback report, found {len(new_reports)}'
+                break
+            try:
+                filename = new_reports.pop()
+                filename, fields, first_report = read_guardian_report(name, filename, 'qualify', out)
+            except SystemExit as failure:
+                error = str(failure)
+                break
+            trial_uptime = live['uptime']
+            break
+        if live is not None and live['slots'] is not None:
+            error = f'qualification trial was not observed before slot {live["slots"]["slot"]} returned'
+            break
+    if trial_uptime is None and error is None:
+        error = 'qualification trial did not become observable before its cold-cycle/watchdog bound'
+    # The report is visible only after the saver has synced and read it back.
+    # Its exact watchdog fields prove GRUB armed the fallback for this start.
+    if error is None:
+        session['guardian_report'] = filename
+        session['guardian'] = fields
+        session['trial_seen_utc'] = stamp()
+        save(machine_state(name)/'session.json', session)
+        say(f'{name}: exact stock report {filename} is durable; waiting for its cold-cycle return')
+        prior = {'uptime': trial_uptime, 'slots': None}
+        try:
+            state, seconds_to_previous = vaio_new_start(
+                name, prior, VAIO_TRIAL_LIMIT,
+                f'the qualified trial has not cold-cycled to the previous image (evidence: {out}).',
+                every=5, stale=None)
+        except SystemExit as failure:
+            state, seconds_to_previous, error = None, None, str(failure)
+    else:
+        state, seconds_to_previous = None, None
+    slots = state and state['slots']
+    if error is None and not safe_qualification_state(state, previous):
+        error = f'cold-cycle did not restore exact previous image {previous[:12]}'
+    if error is None:
+        try:
+            _, _, second_report = read_guardian_report(
+                name, filename, 'qualify', out, copy='guardian-report-reread.txt')
+            if second_report != first_report:
+                error = 'durable guardian report changed between exact reads'
+        except SystemExit as failure:
+            error = str(failure)
+    vaio_logs(name, out)
+    if error is None:
+        sys.path.insert(0, str(STABILITY))
+        import desktop_ready
+        log = (out/'kernel.1.log').read_text(errors='replace') if (out/'kernel.1.log').exists() else ''
+        ready, problems = desktop_ready.readiness(log, built['source'])
+        if not ready:
+            error = 'qualification desktop was not ready before watchdog: ' + '; '.join(problems)
+    safe = safe_qualification_state(state, previous)
+    result = {'phase': 'finished', 'status': 'pass' if error is None else 'fail', 'safe_to_release': safe,
+              'error': error,
+              'slots': slots, 'guardian_report': filename, 'guardian': fields,
+              'trial_observed_uptime_seconds': round((trial_uptime or 0)),
+              'cold_cycle_return_seconds': seconds_to_previous and round(seconds_to_previous),
+              'finished_utc': stamp()}
+    save(out/'result.json', result)
+    if safe:
+        (machine_state(name)/'session.json').unlink(missing_ok=True)
+    if error:
+        suffix = '' if safe else ' Session custody is retained; run status/stop to reconcile the machine.'
+        raise SystemExit(f'{name}: qualification failed: {error}. Evidence: {out}.{suffix}')
+    say(f'{name}: qualification passed; stock evidence is durable and the cold cycle restored {previous[:12]} ({out})')
+
+
 def vaio_desktop_ready(name, source, out):
     """Check this boot's ring, not an earlier session's log on the data disk. A slot can be
     confirmed before the launcher actually starts its first application."""
@@ -1173,9 +1493,7 @@ def run_vaio_dross(name, built, seconds):
     """Restarts the VAIO into the installed build and returns once it has booted OK and boot-update has confirmed it
     (a trial) or reports it as the boot image. Refuses unless the next start loads the installed build. SECONDS is
     recorded only."""
-    installed = installed_record(name)
-    if not installed or installed.get('source') != built['source'] or installed.get('method') != 'vaio-dross':
-        raise SystemExit(f'{name}: the last build ({built["source"][:12]}) is not installed; run: cargo xtask install {name}')
+    installed = installed_vaio_build(name, built)
     out = session_dir(name)/stamp()
     out.mkdir(parents=True)
     before = vaio_state(name)
@@ -1189,9 +1507,13 @@ def run_vaio_dross(name, built, seconds):
         found = 'no slots report (a kit, or not from D:)' if slots is None else f'{(next_image(slots) or "nothing")[:12]}'
         raise SystemExit(f'{name}: the next start would load {found}, not the installed {built["source"][:12]} '
                          f'(boot.bin {want[:12]}): something else was installed since. Run: cargo xtask install {name}')
+    if slots['trial'] and slots['trial'] != installed.get('trial'):
+        raise SystemExit(f'{name}: the armed trial is not the trial recorded by this target\'s install. Refusing restart.')
+    guardian_mode = ('resident' if target_config(name).get('args') == ['--cms-rollback-guard', 'resident'] else None)
+    reports = guardian_report_names(name) if guardian_mode else None
     session = {'out': str(out), 'source': built['source'], 'started_utc': stamp(), 'seconds': seconds,
                'run': 'vaio-dross', 'address': VAIO_ADDRESS, 'boot_sha256': want, 'trial': slots['trial']}
-    save(STATE/name/'session.json', session)
+    save(machine_state(name)/'session.json', session)
     say(f'{name}: restarting the VAIO into {built["source"][:12]}'+(' (its trial start)' if slots['trial'] else '')+f' ({out})')
     state, seconds_to_ssh = vaio_restart(name, out, before)
     started, gone = time.monotonic(), False
@@ -1223,13 +1545,24 @@ def run_vaio_dross(name, built, seconds):
         vaio_logs(name, out)
         save(out/'result.json', {'phase': 'finished', 'error': 'trial failed', 'slots': slots, 'result': state['result'],
                                  'finished_utc': stamp()})
-        (STATE/name/'session.json').unlink(missing_ok=True)
+        (machine_state(name)/'session.json').unlink(missing_ok=True)
         raise SystemExit(f'{name}: {built["source"][:12]} did not boot OK: the VAIO is back on its {slots["slot"]} image '
                          f'({(next_image(slots) or "none")[:12]}). boot-update: {state["result"]}. Logs, the failed '
                          f'start\'s kernel log among them (kernel.1.log): {out}')
     vaio_desktop_ready(name, built['source'], out)
+    if guardian_mode:
+        try:
+            filename, fields, _ = read_new_guardian_report(name, reports, guardian_mode, out)
+        except SystemExit as failure:
+            raise SystemExit(f'{name}: the resident guardian booted, but its durable stock report failed validation: '
+                             f'{failure}. Session kept for inspection: {out}')
+        session['guardian_report'] = filename
+        session['guardian'] = fields
+        if fields.get('guardian_slot') != slots['slot']:
+            raise SystemExit(f'{name}: resident guardian report slot {fields.get("guardian_slot")!r} does not match '
+                             f'the settled boot slot {slots["slot"]!r}. Session kept for inspection: {out}')
     session['ready_seconds'] = round(seconds_to_ssh + time.monotonic()-started)
-    save(STATE/name/'session.json', session)
+    save(machine_state(name)/'session.json', session)
     say(f'{name}: ready, running {built["source"][:12]} ({state["result"] or "the boot image"}), '
         f'{session["ready_seconds"]} s after the reboot. ssh: {shlex.join(dross_ssh(name))}. End it with: '
         f'cargo xtask stop {name}')
@@ -1251,9 +1584,9 @@ def stop_vaio_dross(name, session):
     before = vaio_state(name)
     if before is None:
         save(out/'result.json', {'phase': 'finished', 'reboot_sent': False, 'error': 'Dross did not answer on SSH',
+                                 'safe_to_release': False,
                                  'finished_utc': stamp()})
-        (STATE/name/'session.json').unlink(missing_ok=True)
-        raise SystemExit(vaio_unreachable(name)+' The session is recorded as ended.')
+        raise SystemExit(vaio_unreachable(name)+' Session custody is retained until the installed image is proven.')
     if before.get('updating'):
         raise SystemExit(f'{name}: boot-update still has a staged image. Refusing to restart.')
     say(f'{name}: reboot sent over SSH; waiting for Dross from the installed build')
@@ -1263,18 +1596,54 @@ def stop_vaio_dross(name, session):
     except SystemExit as stopped:
         state, away, error = None, None, str(stopped)
     slots = state and state['slots']
-    if slots and (slots['slot'] == 'previous' or not slots['boot'] or slots['boot'][1] != session['boot_sha256']):
-        error = (f'the VAIO came back on its {slots["slot"]} image, {(slots["boot"] or (0, "none"))[1][:12]}, not the '
-                 f'installed {session["boot_sha256"][:12]}')
+    safe = bool(error is None and state is not None and not state.get('updating') and slots
+                and slots['slot'] == 'boot' and not slots['trial'] and not slots['rollback']
+                and next_image(slots) == session['boot_sha256'])
+    if error is None and not safe:
+        found = 'no settled slot' if not slots else f'{slots["slot"]} slot, next {(next_image(slots) or "none")[:12]}'
+        error = f'the VAIO came back in an unsettled or different state ({found}), not the installed boot image'
     save(out/'result.json', {'phase': 'finished', 'reboot_sent': True, 'dross_answered': state is not None,
                              'slots': slots, 'away_seconds': away and round(away), 'error': error,
+                             'safe_to_release': safe,
                              'finished_utc': stamp()})
-    (STATE/name/'session.json').unlink(missing_ok=True)
+    if safe:
+        (machine_state(name)/'session.json').unlink(missing_ok=True)
     if error:
-        raise SystemExit(f'{name}: {error}. The session is recorded as ended.')
+        raise SystemExit(f'{name}: {error}. Session custody is retained until the installed image is proven.')
     say(f'{name}: stopped; Dross is back from the installed build ({slots["slot"]} image) {away:.0f} s after the reboot')
 
 
+def safe_qualification_state(state, previous):
+    """The only machine state that releases qualification custody."""
+    slots = state and state['slots']
+    return bool(state and not state.get('updating') and slots
+                and slots['slot'] == 'previous' and not slots['trial'] and not slots['rollback']
+                and next_image(slots) == previous
+                and state['result'].startswith('trial failed: stage 1 went back to the previous image'))
+
+
+def reconcile_vaio_guardian_qualify(name, session):
+    """Release a failed qualification controller only after the exact previous
+    image is independently visible and no trial remains armed."""
+    out = Path(session['out'])
+    state = vaio_state(name)
+    slots = state and state['slots']
+    previous = session['previous_sha256']
+    safe = safe_qualification_state(state, previous)
+    if not safe:
+        raise SystemExit(f'{name}: qualification custody remains: the exact previous image {previous[:12]} with '
+                         f'no trial is not proven. {vaio_unreachable(name)}')
+    vaio_logs(name, out)
+    result_path = out/'result.json'
+    result = json.loads(result_path.read_text()) if result_path.exists() else {}
+    result.update(phase='finished', status='fail', safe_to_release=True, slots=slots,
+                  reconciled_utc=stamp())
+    save(result_path, result)
+    (machine_state(name)/'session.json').unlink(missing_ok=True)
+    say(f'{name}: qualification failure reconciled; exact previous image {previous[:12]} is running ({out})')
+
+
+@serialized_machine_control
 def vaio_to_xp(name):
     """Restarts the VAIO from its Dross into Windows XP once, for a kit (vaio/xp.py boot) or anything else XP does:
     boot-update marks the slots for it (boot-slots' other_once), GRUB's next start is XP's entry, and every start
@@ -1320,7 +1689,7 @@ def vaio_to_xp(name):
     if session:
         save(Path(session['out'])/'result.json', {'phase': 'finished', 'reboot_sent': True, 'ended_by': 'to XP once',
                                                   'went_to': 'xp', 'boot_update': result, 'finished_utc': stamp()})
-        (STATE/name/'session.json').unlink(missing_ok=True)
+        (machine_state(name)/'session.json').unlink(missing_ok=True)
     while not xp_telnet_answers():
         if time.monotonic()-started > VAIO_BACK_LIMIT:
             raise SystemExit(f'{name}: XP does not answer {VAIO_BACK_LIMIT // 60} minutes after the restart. '
@@ -1374,7 +1743,7 @@ def install_disk_tools(name, built):
 
 
 def installed_record(name):
-    path = STATE/name/'installed.json'
+    path = machine_state(name)/'installed.json'
     return json.loads(path.read_text()) if path.exists() else None
 
 
@@ -1481,7 +1850,7 @@ def controller_input(name, kind, file):
 
 
 def session_dir(name):
-    return STATE/name/'sessions'
+    return machine_state(name)/'sessions'
 
 
 def session_files(session):
@@ -1491,14 +1860,15 @@ def session_files(session):
 
 
 def active_session(name):
-    path = STATE/name/'session.json'
+    path = machine_state(name)/'session.json'
     if not path.exists():
         return None
     session = json.loads(path.read_text())
     if session.get('run') == 'vm':
         return session if vm().alive(session) else None
-    if session.get('run') in ('vaio-xp', 'vaio-dross'):
-        # Nothing reports from the VAIO: the session is what `run` started and `stop` hasn't ended.
+    if session.get('run') in ('vaio-xp', 'vaio-dross', 'vaio-guardian-qualify'):
+        # The session is explicit custody. A failed qualification keeps it
+        # until `stop` independently proves the previous image is safe.
         return session
     out = Path(session['out'])
     _, result = session_files(session)
@@ -1585,6 +1955,7 @@ def run_vm(name, t, built, seconds):
     say(vm().where(name, session))
 
 
+@serialized_machine_control
 def run_target(name, seconds):
     t = target_config(name)
     built = last_build(name)
@@ -1596,6 +1967,8 @@ def run_target(name, seconds):
         return run_vaio(name, built, seconds)
     if t['run'] == 'vaio-dross':
         return run_vaio_dross(name, built, seconds)
+    if t['run'] == 'vaio-guardian-qualify':
+        return run_vaio_guardian_qualify(name, built, seconds)
     if t['run'] not in SESSION_FILES:
         raise SystemExit(f'{name}: run method {t["run"]!r} is not implemented')
     out = session_dir(name)/stamp()
@@ -1672,6 +2045,7 @@ def start_installed(name, t, built, seconds, out):
     return child.pid
 
 
+@serialized_machine_control
 def stop(name):
     target_config(name)
     session = active_session(name)
@@ -1685,6 +2059,8 @@ def stop(name):
     if session.get('run') == 'vaio-dross':
         stop_vaio_dross(name, session)
         return
+    if session.get('run') == 'vaio-guardian-qualify':
+        return reconcile_vaio_guardian_qualify(name, session)
     if session.get('run') == 'vm':
         state = vm().stop(name, session, say)
         say(f'{name}: stopped ({state.get("status")}; clean end through powerd: {state.get("clean_end")}; '
@@ -1731,6 +2107,8 @@ def status(names):
         elif session and session.get('run') == 'vaio-dross':
             running = f'running {session["source"][:12]} since {session["started_utc"]}'
             running += f'\nssh: {shlex.join(dross_ssh(name))}'
+        elif session and session.get('run') == 'vaio-guardian-qualify':
+            running = f'qualifying {session["source"][:12]} since {session["started_utc"]}'
         elif session:
             ready, _ = session_files(session)
             running = ('running ' if ready.exists() else 'starting ')+session['source'][:12]

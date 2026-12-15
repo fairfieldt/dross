@@ -38,10 +38,11 @@ pub fn apply_routes<'a>(vaio_service: bool, names: impl Iterator<Item = &'a str>
         .all(|required| names.clone().filter(|name| name == required).count() == 1)
 }
 
-/// One exact handle-free word from init. Neither an empty successful read
-/// nor the prefix of a different message confirms a boot trial.
-pub fn booted_ok(buf: &[u8], read: Option<(usize, usize)>) -> bool {
-    read == Some((2, 0)) && buf.get(..2) == Some(b"ok")
+/// One exact handle-free word from init, followed by sender closure. Neither
+/// an empty successful read, a prefix, nor a queued duplicate confirms a boot
+/// trial.
+pub fn booted_ok(buf: &[u8], read: Option<(usize, usize)>, peer_closed: bool) -> bool {
+    peer_closed && read == Some((2, 0)) && buf.get(..2) == Some(b"ok")
 }
 
 /// How the program learns this start booted OK.

@@ -143,7 +143,10 @@ fn main(boot: Handle) -> i32 {
     let all: alloc::vec::Vec<alloc::vec::Vec<&str>> =
         conf.lines().map(|l| l.split_whitespace().collect::<alloc::vec::Vec<_>>()).filter(|w| w.first().is_some_and(|f| !f.starts_with('#'))).collect();
     let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check" | "service")).collect();
-    let evidence = guardian::pre_pci(&b, &all);
+    let guarded = guardian::pre_pci(&b, &all);
+    let evidence = guarded.as_ref().map(|(evidence, _, _)| *evidence);
+    let guardian_nonce = guarded.as_ref().map(|(_, nonce, _)| nonce.as_str());
+    let guardian_mode = guarded.as_ref().map(|(_, _, mode)| *mode);
     terminal_observed::initialize(&b, &conf);
     if terminal_observed::refused() {
         sys::log("observed-held: exact graph refused before owner launch; custody retained");
@@ -621,9 +624,14 @@ fn main(boot: Handle) -> i32 {
                 };
                 if ok {
                     let sent = sys::channel_write(end, words[2].as_bytes(), &[]);
+                    // VAIO boot-update requires the only frame followed by
+                    // peer closure, rejecting a queued duplicate. Other send
+                    // routes keep their established lifetime.
+                    let closed = words[1] != "trialbooted" || sys::close(end).is_ok();
                     println!("{}: {sent:?}", words.join(" "));
-                    ok &= sent.is_ok();
+                    ok &= sent.is_ok() && closed;
                 } else {
+                    if words[1] == "trialbooted" { let _ = sys::close(end); }
                     println!("{}: not sent, an earlier line failed", words.join(" "));
                 }
             }
@@ -659,9 +667,13 @@ fn main(boot: Handle) -> i32 {
                 let want = words.get(2).and_then(|c| c.parse::<i64>().ok());
                 let mut words_argv = alloc::vec![words[1]];
                 words_argv.extend_from_slice(&words[3..]);
-                let args = take_ends(&mut b, &mut channels, &words_argv);
+                let mut args = take_ends(&mut b, &mut channels, &words_argv);
                 let saver = evidence.is_some() && words[1] == "transmeta-guard-save";
                 if saver && !ok { checked_exit(system, 1); }
+                if saver {
+                    args.values.push(("guardian-nonce".into(), guardian_nonce.unwrap_or("").into()));
+                    args.values.push(("guardian-mode".into(), guardian_mode.map(|m| m.as_str()).unwrap_or("").into()));
+                }
                 let process = if words[0] == "native-check" {
                     launch_native(&b, &args, end)
                 } else {

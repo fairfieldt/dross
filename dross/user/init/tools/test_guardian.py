@@ -10,9 +10,14 @@ import desktop_graph
 import init_conf_check
 
 
-def graph(name, guarded=False):
+def graph(name, guarded=False, qualify=False):
+    features = set()
+    if guarded:
+        features.add('cms-rollback-guard')
+    if qualify:
+        features.add('cms-rollback-qualify')
     return desktop_graph.init_conf(name, source_sha='a' * 40, catalog='vaio', packs=True, toolkit=True,
-                                   tailscale=False, features={'cms-rollback-guard'} if guarded else set())
+                                   tailscale=False, features=features)
 
 
 class Guardian(unittest.TestCase):
@@ -40,6 +45,26 @@ class Guardian(unittest.TestCase):
             wrong = '\n'.join(line for line in self.conf.splitlines() if not line.startswith(point))
             self.assertTrue(init_conf_check.check(wrong, move_only={}), point)
 
+    def test_qualification_saves_then_withholds_confirmation(self):
+        conf = graph('vaio', qualify=True)
+        lines = [(n, line.split()) for n, line in enumerate(conf.splitlines(), 1) if line.split()]
+        self.assertEqual(init_conf_check.guardian_routes(lines, 'init.conf', required=True, mode='qualify'), [])
+        self.assertTrue(init_conf_check.guardian_routes(lines, 'init.conf', required=True, mode='resident'))
+        self.assertEqual(init_conf_check.check(conf, move_only={}), [])
+        points = ['pre-pci-check transmeta-romctl ', 'native-check transmeta-guard-save ',
+                  'require cms-saved 10000 7361766564', 'native oscar-session ', 'sleep 120000',
+                  'reboot powersystem']
+        positions = [conf.index(point) for point in points]
+        self.assertEqual(positions, sorted(positions))
+        for forbidden in ['service boot-update ', 'send trialbooted ok', 'require sessiondone ']:
+            self.assertNotIn(forbidden, conf)
+        for old, new in [('sleep 120000', 'sleep 0120000'),
+                         ('sleep 120000', 'sleep 120000\nreboot powersystem'),
+                         ('sleep 120000', 'service boot-update @+bootslots=block\nsleep 120000')]:
+            wrong = conf.replace(old, new)
+            lines = [(n, line.split()) for n, line in enumerate(wrong.splitlines(), 1) if line.split()]
+            self.assertTrue(init_conf_check.guardian_routes(lines, 'init.conf', required=True, mode='qualify'))
+
     def test_rejects_borrowed_grants_aliases_and_duplicate_owners(self):
         for line in ['ioport overlap 0xcf7 2', 'physical alias 0xfff7f000 8192', 'channel cms-evidence',
                      'service other @+cms-saved=x', 'service other @!resource/ioport=raw',
@@ -59,6 +84,37 @@ class Guardian(unittest.TestCase):
                          ('@trialok=trial', '@+trialok=trial')]:
             self.assertTrue(init_conf_check.check(self.conf.replace(old, new), move_only={}), (old, new))
 
+    def test_boot_slot_storage_and_return_routes_are_exact(self):
+        for old, new in [
+            ('channel trialrestart\n', ''),
+            ('%file2=/dross/boot.img', '%file2=/dross/not-boot.img'),
+            ('%partition2=5', '%partition2=4'),
+            ('%writable2=1', '%writable2=0'),
+            ('%file4=/dross/boot.img', '%file4=/dross/not-boot.img'),
+            ('%window4=65536', '%window4=32768'),
+            ('@+bootimage2=boot-image', '@bootimage2=other'),
+            ('@trialrestart=restart', '@trialrestart=other'),
+            ('reboot powersystem', 'poweroff powersystem'),
+        ]:
+            self.assertTrue(init_conf_check.check(self.conf.replace(old, new), move_only={}), (old, new))
+
+    def test_conflicting_protected_options_and_aliases_are_rejected(self):
+        for guarded in (self.conf, graph('vaio', qualify=True)):
+            for anchor, extra in [
+                ('%file=/dross/data.img', '%file=/wrong.img '),
+                ('%file2=/dross/boot.img', '%file2=/wrong.img '),
+                ('%writable=1', '%writable=0 '),
+                ('%slot=$dross-boot-slot', '%slot=boot '),
+                ('%files-channel-root=/', '%files-channel-root=/wrong '),
+                ('@bootslots=disk2', '@other=bootslots '),
+                ('@bootslots=disk2', '@+seat=disk2 '),
+                ('@disk=block', '@+seat=block '),
+                ('@bootfiles=files', '@+seat=files '),
+                ('@bootimage2=serve2', '@+seat=serve2 '),
+            ]:
+                self.assertTrue(init_conf_check.check(guarded.replace(anchor, extra + anchor), move_only={}),
+                                (extra, anchor))
+
     def test_bootstrap_is_explicit_and_first(self):
         source = (DROSS / 'user/init/src/main.rs').read_text()
         at = source.index('guardian::pre_pci(')
@@ -71,6 +127,10 @@ class Guardian(unittest.TestCase):
         self.assertEqual(seed.count('.handle('), 3)
         for handle in ['pci-config', 'system-rom', 'evidence']:
             self.assertIn(f'.handle("{handle}"', seed)
+        self.assertIn('(guardian_report::Mode::Qualify, Some("trial"))', producer)
+        qualify = (DROSS / 'user/pcid/src/bin/transmeta-romctl.rs').read_text()
+        self.assertIn('vaio-cms-flash-qualify', qualify)
+        self.assertIn('rollback_guard_refused_nonstock_qualification', qualify)
         saver = (DROSS / 'user/pcid/src/bin/transmeta-guard-save.rs').read_text()
         for authority in ('ali_watchdog', 'transmeta_flash', 'mem_physical', 'pci-config', 'bootslots'):
             self.assertNotIn(authority, saver)

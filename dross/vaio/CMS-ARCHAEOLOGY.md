@@ -509,12 +509,12 @@ The checked-in first-write graph remains inert: its authorization value is `WITH
 writer never confirms its boot-slot trial. After its report is synced and read back it power-cycles; the hardware
 watchdog is the hang fallback. GRUB therefore loads the previously installed resident image on the next start.
 
-That resident image is being extended with a pre-PCI rollback guardian. It is the first child process and receives
-only CF8/CFC, the 512 KiB system-ROM window, a private evidence channel, and the boot epoch. Before storage, pcid, USB,
+The resident image now has a pre-PCI rollback guardian. It is the first child process and receives
+only CF8/CFC, the 512 KiB system-ROM window, a private evidence channel, and a mode-bound 128-bit boot nonce. Before storage, pcid, USB,
 or the session can start, it reads banks 0 through 2 twice; requires the recovery copy, BIOS, and every byte outside
 normal sector `0x0c` to match their pinned stock hashes; accepts only stock, the fixed candidate, or a partial sector
 after the processor independently reports recovery CMS; restores stock when necessary; explicitly restores A1 to
-`0x06`; and verifies the complete Phoenix window. It emits one copied, handle-free, epoch-bound evidence frame and
+`0x06`; and verifies the complete Phoenix window. It emits one copied, handle-free, mode-and-nonce-bound evidence frame and
 exits. A separate storage-only saver must validate that exact frame, create the report exclusively, sync it, read it
 back, and send the exact `saved` acknowledgment. The graph blocks before the session and boot updater unless that
 acknowledgment arrives.
@@ -525,9 +525,11 @@ uses an adjacent exact `require` as a hard ordering barrier, and its serviced up
 missing, malformed, duplicate, or handle-bearing messages leave the trial unconfirmed. The obsolete standalone
 rollback graph, which started its updater before the proof was durably saved, is retired.
 
-No erase or program command has been issued. Before any authorization is exposed, this resident guardian image must
-still pass a complete build and two physical qualification starts while flash is stock: first as an unconfirmed trial
-that exercises watchdog rollback, then as the confirmed resident predecessor for the separately built writer.
+No erase or program command has been issued. The graph, host controller, adversarial routing tests, binary separation,
+Pentium instruction audit and independent source review are complete. Before any authorization is exposed, the two
+physical stock starts remain: first the non-writing qualifier as an unconfirmed trial whose exact armed watchdog is
+proved before a controlled cold-cycle rollback, then the separately built guardian as the confirmed resident
+predecessor for the writer.
 
 ## What this means for a modified CMS
 
@@ -544,8 +546,10 @@ not by itself a recovery mechanism.
 
 The remaining safe sequence is:
 
-1. Finish the resident guardian graph, full image build, adversarial routing tests, and independent code review.
-2. Boot it twice on stock hardware: an unconfirmed watchdog-return trial, then a confirmed resident installation.
+1. Build the exact reviewed qualifier commit and boot it on stock hardware as an unconfirmed, watchdog-backed
+   cold-cycle return.
+2. Build the resident mode separately and install it as the confirmed resident
+   installation.
 3. Rebuild and audit the writer separately, still with authorization withheld, and verify that its only flash target
    is sector `0x0c` while recovery, boot, OEM, BIOS, and the mode-bit EEPROM are unreachable.
 4. Obtain explicit authorization for the single nonvolatile trial, expose the exact token only in that build, keep
