@@ -65,9 +65,36 @@ and has 21,550 Pentium-valid instructions. The resident is SHA-256
 and has 25,864. Symbol inspection found the flash adapter, command engine and
 stock-recovery methods only in the resident binary, not the qualifier.
 
+The separately reviewed writer-withheld image was built from commit
+`f2c82c872c9618ced8ead9faeaf69cb2787163dc`. Its boot image is SHA-256
+`beb5d2f908df42b66813fe7215cbf02051d757eda818f5ac1c94934b8bde3643`.
+The unpacked local writer ELF was SHA-256
+`1f7b6c83932d46b9f3d36a8888f7d59aeafabac6063c2e5dab1a84dc4c96aa87`;
+all 28,719 decoded instructions were Pentium-valid. Independent review found
+no A1 data-port write, ROM-window write, flash engine, erase, program or
+rollback code in that linked ELF; all eight 32-bit port writes addressed CF8.
+The packed writer module had 28,717 Pentium-valid instructions and no
+unsupported instruction. Focused host tests and injected-failure tests passed.
+
+The physical writer-withheld trial passed on 2026-12-15. The writer proved the
+exact armed watchdog and refused before bank selection with zero PCI
+configuration-data writes, ROM-window writes, erase commands and program
+commands. Its saved report and host reread are byte-identical and hash to
+`90fe23f7f73eb4d24422ed082abba108338aa4512becd9b1efcb8a3b71eed513`.
+After the controlled cold cycle, resident image
+`4fb15367752aac6fdb0a4302ecf228491aea81507460574dfca97ceee552bcd9`
+read all three CMS banks twice and independently proved the stock normal
+sector, exact recovery copy, protected ranges and BIOS. It selected
+`rollback_action=none-stock`, issued no erase or program command, restored A1
+to `0x06`, and produced a durable report. The host result is `status=pass`,
+`safe_to_release=true`, with the trial cleared and no rollback pending.
+
 The trust boundary includes the boot bundle, init, service binaries and kernel.
 Raw PCI ports themselves cannot limit which device the guardian addresses.
 The code removes the watchdog write path. Filesystem readback establishes what
 fsd serves after sync, not power-loss resilience. Host tests and i586 builds
 do not establish reset behavior, recovery selection or successful reprogramming
-on hardware. The only retained evidence used for testing was read locally.
+on hardware. Successful flash programming and a boot from the banner candidate
+are still unproved. The checked-in writer remains authorization-withheld; a
+separate reviewed patch and explicit approval are required before the first
+nonvolatile command. Retained hardware evidence was read locally.
