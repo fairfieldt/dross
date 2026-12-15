@@ -50,16 +50,6 @@ pub enum PollOperation {
     Program,
 }
 
-/// The rollback guardian may retire the reset timer only after its flash and
-/// decode proof, durable evidence save, and boot-slot settlement all complete.
-pub fn guardian_may_stop_watchdog(
-    flash_and_decode_exact: bool,
-    report_saved: bool,
-    boot_slot_settled: bool,
-) -> bool {
-    flash_and_decode_exact && report_saved && boot_slot_settled
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PollError {
     /// DQ7 still disagreed after DQ5 asserted and the required confirming read.
@@ -152,6 +142,29 @@ fn authorize(policy: RewritePolicy, baseline: &[u8], target: &[u8]) -> Result<()
         return Err(RewriteError::TargetHashMismatch { observed });
     }
     Ok(())
+}
+
+/// Derive the sole admissible baseline from verified recovery. This cannot
+/// accept a candidate from the boot bundle, disk, or a damaged live header.
+pub fn guardian_candidate(recovery: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    use crate::guardian_report::{CANDIDATE_SHA256, CANDIDATE_VERSION, STOCK_SHA256};
+    if recovery.len() != 460_773 || alloc::format!("{:x}", Sha256::digest(recovery)) != STOCK_SHA256
+    {
+        return None;
+    }
+    let mut candidate = recovery.to_vec();
+    candidate[0x30..0x70].fill(0);
+    candidate[0x30..0x30 + CANDIDATE_VERSION.len()].copy_from_slice(CANDIDATE_VERSION);
+    if alloc::format!("{:x}", Sha256::digest(&candidate)) != CANDIDATE_SHA256 {
+        return None;
+    }
+    authorize(
+        STOCK_ROLLBACK_POLICY,
+        &candidate[..SECTOR_BYTES],
+        &recovery[..SECTOR_BYTES],
+    )
+    .ok()?;
+    Some(candidate)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -474,17 +487,29 @@ mod tests {
     use std::vec::Vec;
 
     #[test]
-    fn guardian_stops_timer_only_after_all_three_proofs() {
-        for flash in [false, true] {
-            for saved in [false, true] {
-                for settled in [false, true] {
-                    assert_eq!(
-                        guardian_may_stop_watchdog(flash, saved, settled),
-                        flash && saved && settled
-                    );
-                }
-            }
+    fn candidate_requires_the_whole_pinned_recovery_container() {
+        for n in [0, SECTOR_BYTES, 460_772, 460_773, 460_774] {
+            assert!(guardian_candidate(&vec![0; n]).is_none());
         }
+    }
+
+    #[test]
+    #[ignore = "requires retained bank captures via VAIO_CMS_EVIDENCE"]
+    fn candidate_from_real_recovery_is_exact() {
+        let directory = std::path::PathBuf::from(std::env::var_os("VAIO_CMS_EVIDENCE").unwrap());
+        let read = |bank| {
+            std::fs::read(directory.join(alloc::format!(
+                "transmeta-flash-bank{bank}-run1-20261213.bin"
+            )))
+            .unwrap()
+        };
+        let mut recovery = read(0)[0x10000..0x70000].to_vec();
+        recovery.extend_from_slice(&read(1)[..460_773 - recovery.len()]);
+        let candidate = guardian_candidate(&recovery).unwrap();
+        assert_eq!(sha256(&candidate[..SECTOR_BYTES]), CANDIDATE_SECTOR_SHA256);
+        let last = recovery.len() - 1;
+        recovery[last] ^= 1;
+        assert!(guardian_candidate(&recovery).is_none());
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -824,7 +824,6 @@ dependencies = [
 name = "pcid"
 version = "0.1.0"
 dependencies = [
- "ali-watchdog",
  "apple-bluetooth",
  "apple-pinctrl",
  "apple-pmgr",

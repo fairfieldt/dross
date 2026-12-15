@@ -32,3 +32,6 @@ pub mod transmeta_flash;
 
 #[cfg(target_os = "none")]
 pub mod restart;
+
+#[path = "../../../vaio/guardian_report.rs"]
+pub mod guardian_report;
