@@ -709,8 +709,8 @@ fn session_update_with_format(voice: &str, instructions: Option<&str>, pcmu: boo
     out.push_str(",\"audio\":{\"input\":{\"format\":");
     out.push_str(fmt);
     out.push_str(
-        ",\"transcription\":{\"model\":\"gpt-4o-mini-transcribe\"},\
-         \"turn_detection\":{\"type\":\"server_vad\",\"threshold\":0.45,\"prefix_padding_ms\":300,\"silence_duration_ms\":500,\"create_response\":true}},\
+        ",\"transcription\":{\"model\":\"gpt-4o-mini-transcribe\",\"language\":\"en\"},\
+         \"turn_detection\":{\"type\":\"server_vad\",\"threshold\":0.45,\"prefix_padding_ms\":200,\"silence_duration_ms\":300,\"create_response\":true}},\
          \"output\":{\"format\":",
     );
     out.push_str(fmt);

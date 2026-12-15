@@ -221,7 +221,7 @@ fn send_pcm_cfg_save(ch: Option<Handle>, cfg: &ChatPersistedConfig) {
 
 const SPK_OUT_Q_MAX: usize = 240;
 
-fn push_spk_chunk(q: &mut VecDeque<Vec<u8>>, chunk: &[i16]) {
+fn push_spk_chunk(q: &mut VecDeque<Vec<u8>>, chunk: &[i16], rate_8k: bool) {
     if chunk.is_empty() {
         return;
     }
@@ -231,7 +231,7 @@ fn push_spk_chunk(q: &mut VecDeque<Vec<u8>>, chunk: &[i16]) {
     let mut pkt = Vec::with_capacity(PCM_HEADER_BYTES + chunk.len() * 2);
     pkt.extend_from_slice(&PCM_MAGIC.to_le_bytes());
     pkt.push(PCM_OP_SPK_FRAME);
-    pkt.push(0);
+    pkt.push(u8::from(rate_8k));
     pkt.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
     for &s in chunk {
         pkt.extend_from_slice(&s.to_le_bytes());
@@ -239,18 +239,18 @@ fn push_spk_chunk(q: &mut VecDeque<Vec<u8>>, chunk: &[i16]) {
     q.push_back(pkt);
 }
 
-fn enqueue_pcm_spk(acc: &mut Vec<i16>, q: &mut VecDeque<Vec<u8>>, samples_16k: &[i16]) {
-    acc.extend_from_slice(samples_16k);
-    // Batch exact 100 ms (1600-sample / 3200-byte) frames for gap-free DMA playback.
-    while acc.len() >= 1600 {
-        push_spk_chunk(q, &acc[..1600]);
-        acc.drain(..1600);
+fn enqueue_pcm_spk(acc: &mut Vec<i16>, q: &mut VecDeque<Vec<u8>>, samples: &[i16], rate_8k: bool) {
+    let frame_samples = if rate_8k { 800 } else { 1600 }; // exact 100 ms frames
+    acc.extend_from_slice(samples);
+    while acc.len() >= frame_samples {
+        push_spk_chunk(q, &acc[..frame_samples], rate_8k);
+        acc.drain(..frame_samples);
     }
 }
 
-fn flush_pcm_spk(acc: &mut Vec<i16>, q: &mut VecDeque<Vec<u8>>) {
+fn flush_pcm_spk(acc: &mut Vec<i16>, q: &mut VecDeque<Vec<u8>>, rate_8k: bool) {
     if !acc.is_empty() {
-        push_spk_chunk(q, acc);
+        push_spk_chunk(q, acc, rate_8k);
         acc.clear();
     }
 }
@@ -372,6 +372,8 @@ fn main(handle: Handle) -> i32 {
     let mut pcm_stream_started = false;
     let mut session_created_ms: u64 = 0;
     let mut watch_spk_end_ms: u64 = 0;
+    let mut speech_stopped_ms: u64 = 0;
+    let mut turn_deltas: u32 = 0;
     let mut transcript_buf = String::new();
     let mut mic_16k_batch: Vec<i16> = Vec::with_capacity(4096);
     let mut spk_16k: Vec<i16> = Vec::with_capacity(4096);
@@ -832,28 +834,42 @@ fn main(handle: Handle) -> i32 {
                                         send_pcm_ctrl(pcm_ch, PCM_OP_FLUSH_SPK, 0);
                                     }
                                     RealtimeEvent::SpeechStopped => {
+                                        speech_stopped_ms = now_ms();
+                                        turn_deltas = 0;
                                         println!("hoki-chatd: WS speech_stopped");
                                         status.state = ChatState::Thinking;
                                         status.set_preview("Thinking...");
                                     }
                                     RealtimeEvent::AudioDelta(pcm8) => {
                                         rx_spk_deltas = rx_spk_deltas.saturating_add(1);
-                                        if status.audio_route == AudioRoute::Watch {
+                                        turn_deltas = turn_deltas.saturating_add(1);
+                                        let is_bt = status.audio_route == AudioRoute::BtHeadset;
+                                        if !is_bt {
                                             let dur_ms = (pcm8.len() as u64).saturating_add(7) / 8;
                                             let cur = now_ms();
                                             watch_spk_end_ms = watch_spk_end_ms.max(cur).saturating_add(dur_ms);
                                         }
-                                        if rx_spk_deltas == 1 || rx_spk_deltas % 15 == 0 {
+                                        if turn_deltas == 1 || rx_spk_deltas % 15 == 0 {
+                                            let ttfa = if speech_stopped_ms != 0 {
+                                                now_ms().saturating_sub(speech_stopped_ms)
+                                            } else {
+                                                0
+                                            };
                                             println!(
-                                                "hoki-chatd: RX spk audio delta #{rx_spk_deltas} (samples8k={} spkQ={})",
+                                                "hoki-chatd: RX spk audio delta #{rx_spk_deltas} (turn#{turn_deltas} ttfa={ttfa}ms samples8k={} spkQ={})",
                                                 pcm8.len(),
                                                 spk_out_q.len()
                                             );
                                         }
                                         status.state = ChatState::Speaking;
-                                        spk_16k.clear();
-                                        chatgpt_voice::upsample_8k_to_16k(&pcm8, &mut spk_16k);
-                                        enqueue_pcm_spk(&mut spk_16k_acc, &mut spk_out_q, &spk_16k);
+                                        if is_bt {
+                                            // Native 8 kHz straight to BT CVSD (zero redundant 8k->16k->8k resampling).
+                                            enqueue_pcm_spk(&mut spk_16k_acc, &mut spk_out_q, &pcm8, true);
+                                        } else {
+                                            spk_16k.clear();
+                                            chatgpt_voice::upsample_8k_to_16k(&pcm8, &mut spk_16k);
+                                            enqueue_pcm_spk(&mut spk_16k_acc, &mut spk_out_q, &spk_16k, false);
+                                        }
                                         drain_pcm_spk(pcm_ch, &mut spk_out_q);
                                     }
                                     RealtimeEvent::TranscriptDelta(delta) => {
@@ -869,7 +885,8 @@ fn main(handle: Handle) -> i32 {
                                         println!("hoki-chatd: user said: {u:?}");
                                     }
                                     RealtimeEvent::ResponseDone => {
-                                        flush_pcm_spk(&mut spk_16k_acc, &mut spk_out_q);
+                                        let is_bt = status.audio_route == AudioRoute::BtHeadset;
+                                        flush_pcm_spk(&mut spk_16k_acc, &mut spk_out_q, is_bt);
                                         drain_pcm_spk(pcm_ch, &mut spk_out_q);
                                         println!(
                                             "hoki-chatd: WS response.done (rx_spk_deltas={rx_spk_deltas} spkQ={})",
@@ -978,9 +995,11 @@ fn main(handle: Handle) -> i32 {
                     }
                 }
 
-                // Send at most ONE 200 ms u-law chunk per main-loop tick (6x lower Wi-Fi traffic than 24 kHz PCM16).
-                if mic_16k_batch.len() >= 3200 {
-                    let peak = mic_16k_batch[..3200]
+                // Send at most ONE 100 ms u-law chunk per main-loop tick (1600 samples @ 16 kHz ->
+                // 800 B u-law -> 1068 B Base64, fitting inside a single Ethernet/Wi-Fi packet while
+                // cutting voice input batching latency in half from 200 ms to 100 ms).
+                if mic_16k_batch.len() >= 1600 {
+                    let peak = mic_16k_batch[..1600]
                         .iter()
                         .map(|&x| x.unsigned_abs())
                         .max()
@@ -988,8 +1007,10 @@ fn main(handle: Handle) -> i32 {
                     if peak > window_max_peak {
                         window_max_peak = peak;
                     }
-                    let msg = chatgpt_voice::input_audio_append_ulaw_from_16k(&mic_16k_batch[..3200]);
-                    mic_16k_batch.drain(..3200);
+                    let enc_t0 = sys::clock();
+                    let msg = chatgpt_voice::input_audio_append_ulaw_from_16k(&mic_16k_batch[..1600]);
+                    let enc_us = sys::clock().saturating_sub(enc_t0) / 1_000;
+                    mic_16k_batch.drain(..1600);
                     let tx_t0 = now_ms();
                     match client.send_text(&msg) {
                         Ok(()) => {
@@ -998,9 +1019,9 @@ fn main(handle: Handle) -> i32 {
                             if tx_mic_chunks == 1 && !last_mic_is_watch && status.state == ChatState::Listening {
                                 status.set_preview("AirPods live - speak now");
                             }
-                            if tx_mic_chunks == 1 || tx_mic_chunks % 15 == 0 || tx_dt >= 400 {
+                            if tx_mic_chunks == 1 || tx_mic_chunks % 30 == 0 || tx_dt >= 400 {
                                 println!(
-                                    "hoki-chatd: TX mic chunk #{tx_mic_chunks} (src={} dt={tx_dt}ms peak={peak} max={window_max_peak} rxF={ws_rx_frames} rxB={} rxBuf={} spkQ={})",
+                                    "hoki-chatd: TX mic chunk #{tx_mic_chunks} (src={} enc={enc_us}us tx={tx_dt}ms peak={peak} max={window_max_peak} rxF={ws_rx_frames} rxB={} rxBuf={} spkQ={})",
                                     if last_mic_is_watch { "watch" } else { "bt" },
                                     client.stream().rx_bytes,
                                     client.rx_buffered(),

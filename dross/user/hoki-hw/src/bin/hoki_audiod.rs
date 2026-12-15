@@ -118,6 +118,11 @@ const BT_SCO_BIT: u64 = 8;
 const SPK_SLOTS: usize = 4;
 const SPK_SLOT_BYTES: usize = 4096;
 const SPK_MAX_IN_FLIGHT: u8 = 3;
+// BT CVSD 8 kHz uses 1600 B per 100 ms -> 8 slots x 2048 B fits inside the 16 KiB DMA_BT_RX_OFF window,
+// keeping up to 600 ms in-flight in Q6ASM to absorb 2.4 GHz Wi-Fi/BT jitter without underruns.
+const BT_SPK_SLOTS: usize = 8;
+const BT_SPK_SLOT_BYTES: usize = 2048;
+const BT_SPK_MAX_IN_FLIGHT: u8 = 6;
 const SPK_QUEUE_MAX: usize = 160;
 
 const PAS_OP_SUPPORTED: u64 = 0;
@@ -317,6 +322,8 @@ struct AudioHw {
     bt_spk_in_flight: u8,
     bt_spk_slot: usize,
     bt_spk_done: u32,
+    bt_spk_prebuf_since_ms: u64,
+    bt_spk_bypass_prebuf: bool,
     tfa_present: bool,
     tfa_spk_active: bool,
     spk_queue: VecDeque<Vec<u8>>,
@@ -865,27 +872,28 @@ impl AudioHw {
         }
     }
 
-    fn enqueue_bt_pcm_16k(&mut self, pcm_bytes: &[u8]) {
+    fn enqueue_bt_pcm_8k(&mut self, pcm_bytes: &[u8], attenuate_cvsd: bool, immediate: bool) {
         if !self.bt_asm_rx_open || self.bt_adm_rx_copp_id == 0 || pcm_bytes.is_empty() {
             return;
         }
-        let mut down_bytes = Vec::new();
-        let out_bytes: &[u8] = if self.bt_sco_rate == 8_000 {
-            let mut in_16k = Vec::with_capacity(pcm_bytes.len() / 2);
+        // Attenuate full-scale 0 dBFS speech by ~-8 dB (* 2 / 5, soft-clamped to +/-14000) before
+        // WCN3990's 8 kHz CVSD 1-bit delta modulator to eliminate CVSD slope-overload clipping.
+        let mut atten = Vec::new();
+        let out_bytes: &[u8] = if attenuate_cvsd {
+            atten.reserve(pcm_bytes.len());
             for pair in pcm_bytes.chunks_exact(2) {
-                in_16k.push(i16::from_le_bytes([pair[0], pair[1]]));
+                let s = i16::from_le_bytes([pair[0], pair[1]]) as i32;
+                let scaled = ((s * 2) / 5).clamp(-14_000, 14_000) as i16;
+                atten.extend_from_slice(&scaled.to_le_bytes());
             }
-            let mut out_8k = Vec::with_capacity(in_16k.len() / 2);
-            hoki_hw::bt_watch::downsample_16k_to_8k(&in_16k, &mut out_8k);
-            down_bytes.reserve(out_8k.len() * 2);
-            for s in out_8k {
-                down_bytes.extend_from_slice(&s.to_le_bytes());
-            }
-            &down_bytes
+            &atten
         } else {
             pcm_bytes
         };
-        for chunk in out_bytes.chunks(SPK_SLOT_BYTES) {
+        if immediate {
+            self.bt_spk_bypass_prebuf = true;
+        }
+        for chunk in out_bytes.chunks(BT_SPK_SLOT_BYTES) {
             if self.bt_spk_queue.len() >= SPK_QUEUE_MAX {
                 self.bt_spk_queue.pop_front();
             }
@@ -894,18 +902,62 @@ impl AudioHw {
         self.pump_bt_spk_tx();
     }
 
+    fn enqueue_bt_pcm_16k(&mut self, pcm_bytes: &[u8], attenuate_cvsd: bool, immediate: bool) {
+        if !self.bt_asm_rx_open || self.bt_adm_rx_copp_id == 0 || pcm_bytes.is_empty() {
+            return;
+        }
+        if self.bt_sco_rate == 8_000 {
+            let mut in_16k = Vec::with_capacity(pcm_bytes.len() / 2);
+            for pair in pcm_bytes.chunks_exact(2) {
+                in_16k.push(i16::from_le_bytes([pair[0], pair[1]]));
+            }
+            let mut out_8k = Vec::with_capacity(in_16k.len() / 2);
+            hoki_hw::bt_watch::downsample_16k_to_8k(&in_16k, &mut out_8k);
+            let mut down_bytes = Vec::with_capacity(out_8k.len() * 2);
+            for s in out_8k {
+                down_bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            self.enqueue_bt_pcm_8k(&down_bytes, attenuate_cvsd, immediate);
+        } else {
+            self.enqueue_bt_pcm_8k(pcm_bytes, attenuate_cvsd, immediate);
+        }
+    }
+
     fn pump_bt_spk_tx(&mut self) {
         if !self.bt_asm_rx_open || self.bt_adm_rx_copp_id == 0 {
             self.bt_spk_queue.clear();
+            self.bt_spk_prebuf_since_ms = 0;
+            self.bt_spk_bypass_prebuf = false;
             return;
         }
-        while self.bt_spk_in_flight < SPK_MAX_IN_FLIGHT {
+        if self.bt_spk_queue.is_empty() {
+            if self.bt_spk_in_flight == 0 {
+                self.bt_spk_prebuf_since_ms = 0;
+                self.bt_spk_bypass_prebuf = false;
+            }
+            return;
+        }
+        // Jitter pre-buffer: when starting from idle, wait for 3 chunks (300 ms) or 220 ms
+        // so 2.4 GHz Wi-Fi/BT jitter never starves Q6ASM right after the first packet.
+        if self.bt_spk_in_flight == 0 && !self.bt_spk_bypass_prebuf && self.bt_spk_queue.len() < 3 {
+            let now = sys::clock() / 1_000_000;
+            if self.bt_spk_prebuf_since_ms == 0 {
+                self.bt_spk_prebuf_since_ms = now;
+                return;
+            }
+            if now.saturating_sub(self.bt_spk_prebuf_since_ms) < 220 {
+                return;
+            }
+        }
+        self.bt_spk_prebuf_since_ms = 0;
+        self.bt_spk_bypass_prebuf = false;
+        while self.bt_spk_in_flight < BT_SPK_MAX_IN_FLIGHT {
             let Some(chunk) = self.bt_spk_queue.pop_front() else {
                 break;
             };
-            let slot = self.bt_spk_slot % SPK_SLOTS;
+            let slot = self.bt_spk_slot % BT_SPK_SLOTS;
             self.bt_spk_slot = self.bt_spk_slot.wrapping_add(1);
-            let off = DMA_BT_RX_OFF + slot * SPK_SLOT_BYTES;
+            let off = DMA_BT_RX_OFF + slot * BT_SPK_SLOT_BYTES;
             nc_write_bytes(self.dma_va, off, &chunk);
             self.bt_write_seq = self.bt_write_seq.wrapping_add(1).max(1);
             let t = self.next_token();
@@ -924,11 +976,12 @@ impl AudioHw {
                 self.bt_spk_in_flight = self.bt_spk_in_flight.saturating_add(1);
                 if matches!(self.bt_write_seq, 2 | 3 | 4 | 10 | 20) || self.bt_write_seq % 40 == 0 {
                     println!(
-                        "hoki-slim: BT SPK queued #{} ({}B @ {}Hz, inflight={} done={})",
+                        "hoki-slim: BT SPK queued #{} ({}B @ {}Hz, inflight={} q={} done={})",
                         self.bt_write_seq,
                         chunk.len(),
                         self.bt_sco_rate,
                         self.bt_spk_in_flight,
+                        self.bt_spk_queue.len(),
                         self.bt_spk_done
                     );
                 }
@@ -963,12 +1016,14 @@ impl AudioHw {
             let s = ((tri * env) / 100).clamp(-6_000, 6_000) as i16;
             chirp[i * 2..i * 2 + 2].copy_from_slice(&s.to_le_bytes());
         }
-        self.enqueue_bt_pcm_16k(&chirp);
+        self.enqueue_bt_pcm_16k(&chirp, false, true);
     }
 
     fn clear_playback_queues(&mut self) {
         self.spk_queue.clear();
         self.bt_spk_queue.clear();
+        self.bt_spk_prebuf_since_ms = 0;
+        self.bt_spk_bypass_prebuf = false;
     }
 
     /// Power up ADSP's SLIMbus controller via QMI `0x0301` over ADSP SMD `IPCRTR`,
@@ -1337,6 +1392,8 @@ impl AudioHw {
         self.bt_read_in_flight = false;
         self.bt_spk_in_flight = 0;
         self.bt_spk_queue.clear();
+        self.bt_spk_prebuf_since_ms = 0;
+        self.bt_spk_bypass_prebuf = false;
         if let (Some(ngd), Some(wcn)) = (self.slim_ngd.as_mut(), self.wcn_slim) {
             if self.bt_sco_rx_open {
                 ngd.disconnect_sco_rx_port(wcn);
@@ -2963,6 +3020,8 @@ fn boot_adsp_hardware(boot: &Bootstrap, tel: &mut AudioTelemetry, bt_sco_peer: O
         bt_spk_in_flight: 0,
         bt_spk_slot: 0,
         bt_spk_done: 0,
+        bt_spk_prebuf_since_ms: 0,
+        bt_spk_bypass_prebuf: false,
         tfa_present,
         tfa_spk_active: false,
         spk_queue: VecDeque::new(),
@@ -4482,11 +4541,16 @@ fn main(handle: Handle) -> i32 {
                             }
                         }
                         PCM_OP_SPK_FRAME if n > PCM_HEADER_BYTES => {
+                            let is_8k_native = pbuf[5] == 1;
                             if audio_route == 1 {
                                 if let Some(h) = hw.as_mut()
                                     && bt_audio_live
                                 {
-                                    h.enqueue_bt_pcm_16k(&pbuf[PCM_HEADER_BYTES..n]);
+                                    if is_8k_native && h.bt_sco_rate == 8_000 {
+                                        h.enqueue_bt_pcm_8k(&pbuf[PCM_HEADER_BYTES..n], true, false);
+                                    } else {
+                                        h.enqueue_bt_pcm_16k(&pbuf[PCM_HEADER_BYTES..n], true, false);
+                                    }
                                 }
                             } else if let Some(h) = hw.as_mut() {
                                 h.enqueue_spk_pcm_16k(&pbuf[PCM_HEADER_BYTES..n]);
