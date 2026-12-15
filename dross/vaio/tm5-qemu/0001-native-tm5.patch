@@ -653,7 +653,7 @@ diff --git a/hw/tm5/vaio.c b/hw/tm5/vaio.c
 new file mode 100644
 --- /dev/null
 +++ b/hw/tm5/vaio.c
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,130 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Offline Sony TM5800 experiments. Only the known four-bank capture. */
 +#include "qemu/osdep.h"
@@ -664,6 +664,48 @@ new file mode 100644
 +#include "hw/core/boards.h"
 +#include "system/address-spaces.h"
 +#include "target/tm5/cpu.h"
++
++typedef struct {
++    MachineState parent_obj;
++    uint32_t config[3];
++    bool supplied;
++} SonyMachineState;
++
++/* Post-setup fixture inferred from LongRun and PCI, not reset defaults. */
++static const uint32_t *native_config(SonyMachineState *ms)
++{
++    static const uint32_t high[] = { 0x00080000, 0x000e0000, 0x04381ad6 };
++    return ms->supplied ? ms->config : high;
++}
++
++static char *get_native_config(Object *obj, Error **errp)
++{
++    const uint32_t *p = native_config((SonyMachineState *)obj);
++    return g_strdup_printf("%08x:%08x:%08x", p[0], p[1], p[2]);
++}
++
++static void set_native_config(Object *obj, const char *value, Error **errp)
++{
++    SonyMachineState *ms = (SonyMachineState *)obj;
++    uint32_t config[3] = { 0 };
++
++    if (strlen(value) != 26 || value[8] != ':' || value[17] != ':') {
++        error_setg(errp, "native-config expects three dwords 045c:047c:049c");
++        return;
++    }
++    for (unsigned i = 0; i < 3; i++) {
++        for (unsigned j = 0; j < 8; j++) {
++            int digit = g_ascii_xdigit_value(value[i * 9 + j]);
++            if (digit < 0) {
++                error_setg(errp, "native-config expects eight hex digits per word");
++                return;
++            }
++            config[i] = (config[i] << 4) | digit;
++        }
++    }
++    memcpy(ms->config, config, sizeof(config));
++    ms->supplied = true;
++}
 +
 +static void vaio_init(MachineState *ms)
 +{
@@ -690,6 +732,8 @@ new file mode 100644
 +    }
 +    s = cpu_env(cpu_create(ms->cpu_type));
 +    s->sony = g_new0(SonyTM5, 1);
++    memcpy(s->sony->config, native_config((SonyMachineState *)ms),
++           sizeof(s->sony->config));
 +    s->sony->path = g_checksum_new(G_CHECKSUM_SHA256);
 +    s->start = SONY_CMS;
 +    s->end = SONY_POOL_END;
@@ -734,9 +778,12 @@ new file mode 100644
 +    mc->no_cdrom = true;
 +    mc->no_parallel = true;
 +    mc->no_serial = true;
++    object_class_property_add_str(OBJECT_CLASS(mc), "native-config",
++                                  get_native_config, set_native_config);
 +}
 +
-+DEFINE_MACHINE("vaio-c1msx", vaio_class_init)
++DEFINE_MACHINE_EXTENDED("vaio-c1msx", MACHINE, SonyMachineState,
++                        vaio_class_init, false, NULL)
 diff --git a/target/tm5/Kconfig b/target/tm5/Kconfig
 new file mode 100644
 --- /dev/null
@@ -910,7 +957,7 @@ diff --git a/target/tm5/cpu.h b/target/tm5/cpu.h
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/cpu.h
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,80 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#ifndef TM5_CPU_H
 +#define TM5_CPU_H
@@ -949,6 +996,7 @@ new file mode 100644
 +    bool dispatch_valid;
 +    uint32_t csr[64], local[256], irlo, irhi, control, installed;
 +    uint32_t dynamic, mode, cfg[256], access[2], s49;
++    uint32_t config[3]; /* Space 6 dwords 045c, 047c and 049c. */
 +    bool cfg_valid[256];
 +    uint32_t scratch[256];
 +    uint64_t wide[64];
@@ -994,7 +1042,7 @@ diff --git a/target/tm5/execute.c b/target/tm5/execute.c
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/execute.c
-@@ -0,0 +1,643 @@
+@@ -0,0 +1,644 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Recovered TM5 integer bundles. Evaluate against old state before publication. */
 +#include "qemu/osdep.h"
@@ -1029,6 +1077,7 @@ new file mode 100644
 +    uint32_t link;
 +    unsigned csr, local;
 +    bool csr_write, local_write, fetch, divide;
++    bool wide_out, config_read, config_write;
 +    uint32_t csr_value, guest, width, fetched, mem_k, mem_atom;
 +    uint64_t local_value;
 +    bool out8, in8;
@@ -1657,7 +1706,7 @@ diff --git a/target/tm5/sony.c.inc b/target/tm5/sony.c.inc
 new file mode 100644
 --- /dev/null
 +++ b/target/tm5/sony.c.inc
-@@ -0,0 +1,1549 @@
+@@ -0,0 +1,1633 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Sony CMS integer, local instruction store and identity-mapped guest ROM. */
 +#include "hw/vaio.h"
@@ -1735,13 +1784,13 @@ new file mode 100644
 +        s->pc == 0x174ad8 || s->pc == 0x174df8 || s->pc == 0x174e68)) {
 +        return true;
 +    }
-+    if (slot1 && (w == 0x8604d457 || w == 0x8604114b)) {
++    if (slot1 && op == 0x860 && k == 3 && d < 32 && x < 32 && y < 32) {
 +        if (!v->wide_valid[x] || !v->wide_valid[y]) {
 +            finish(s, "wide-input", 2);
 +        }
 +        t->local_write = true;
 +        t->local = 1024 + d;
-+        t->local_value = (uint32_t)(v->wide[x] * v->wide[y]);
++        t->local_value = (v->wide[x] & UINT32_MAX) * (v->wide[y] & UINT32_MAX);
 +        return true;
 +    }
 +    if (op == 0x068 && slot1 && t->divide) {
@@ -1912,11 +1961,19 @@ new file mode 100644
 +        put(s, t, d, v->ext[x]);
 +        return true;
 +    }
++    if (v->seeded && slot1 && op == 0x560 && (w & 255) == 3 && (x == 12 || x == 54)) {
++        put(s, t, d, x == 12 ? (0x2a00 & 0xfffff5ffU) : 6);
++        return true;
++    }
 +    if (slot1 && op == 0x460 && (w & 255) == 3) {
 +        if (!v->csr_valid[x]) {
 +            finish(s, "unmodeled-csr", 2);
 +        }
-+        put(s, t, d, v->csr[x]);
++        a = v->csr[x];
++        if (x == 8 && v->cfg_valid[0x3b]) {
++            a |= (v->cfg[0x3b] & 0x02000000U) << 2;
++        }
++        put(s, t, d, a);
 +        return true;
 +    }
 +    if (slot1 && !d && k == 3 && (op == 0x468 || op == 0x4e8)) {
@@ -2281,6 +2338,10 @@ new file mode 100644
 +        put(s, t, d, test ? reg(s, x) : (int8_t)w);
 +    } else if (op == 0x092 && (w & 255) == 4) {
 +        put(s, t, d, (reg(s, d) & 0xffff0000) | ((reg(s, x) << 4) & 65535));
++    } else if (op == 0x150 && k == 3) {
++        a = reg(s, x) & ~reg(s, y);
++        compare(s, t, a, 0);
++        put(s, t, d, a);
 +    } else if (op == 0x17b) {
 +        a = reg(s, x) | (int8_t)w;
 +        compare(s, t, a, 0);
@@ -2488,6 +2549,16 @@ new file mode 100644
 +    if (w == 0x02c00003) {
 +        return true;
 +    }
++    if (op == 0x088 && x == 20 && k == 2) {
++        a = reg(s, y);
++        if (t->local_write || (a & 3) || a < 0x183ab0 || a >= 0x183ac0) {
++            finish(s, "wide-table", 2);
++        }
++        t->local_write = true;
++        t->local = 1024 + d;
++        t->local_value = ldl_le_p(s->data + a);
++        return true;
++    }
 +    if (op == 0x08a && x == 21 && index == 8) {
 +        if (!v->local_valid[8] || t->local_write) {
 +            finish(s, "wide-input", 2);
@@ -2503,11 +2574,20 @@ new file mode 100644
 +        }
 +        t->local_write = true;
 +        t->local = 8;
++        t->wide_out = true;
 +        t->local_value = v->wide[x];
 +        return true;
 +    }
++    if ((op == 0xd0 || op == 0xd8) && x == 18 && d == 0 && (k == 2 || k == 3)) {
++        a = reg(s, y) - ((op & 8) ? 4 : 0);
++        if (a < 0xcfc || a > 0xd00 - (1U << (k - 1))) {
++            finish(s, "unmodeled-port", 2);
++        }
++        return true;
++    }
 +    if ((op == 0xd4 || op == 0xdc) && !x && d == 26 && k == 3) {
-+        if (reg(s, y) != (op == 0xd4 ? 0xcf8 : 0xcfc)) {
++        a = reg(s, y) - ((op & 8) ? 4 : 0);
++        if (a != 0xcf8 && a != 0xcfc) {
 +            finish(s, "unmodeled-port", 2);
 +        }
 +        return true;
@@ -2572,6 +2652,24 @@ new file mode 100644
 +            finish(s, "cache-query", 2);
 +        }
 +        put(s, t, d, 0); /* Clean tag in the write-through model. */
++        return true;
++    }
++    if (op == 0x040 && x == 6 && k == 3) {
++        a = reg(s, y);
++        if (a == 0x45c || a == 0x47c || a == 0x49c) {
++            t->config_read = true;
++            t->guest = a;
++            t->fetched = v->config[(a - 0x45c) / 32];
++            put(s, t, d, t->fetched);
++            return true;
++        }
++    }
++    if (w == 0x0443aaa7 && (s->pc == 0x122dd0 || s->pc == 0x122e48)) {
++        if (reg(s, y) != 0x47c || (reg(s, x) ^ v->config[1]) != 8) {
++            finish(s, "config-change", 2);
++        }
++        t->config_write = true;
++        t->fetched = reg(s, x);
 +        return true;
 +    }
 +    if ((w == 0x04000607 && s->pc == 0x129b60) ||
@@ -2781,11 +2879,11 @@ new file mode 100644
 +              (a >= 0x221d80 && a < 0x221d9c) ||
 +              (a >= 0x222234 && a < 0x222250) ||
 +              (a >= 0x243db0 && a < 0x243dcc) ||
-+              (a >= 0x242a9c && a < 0x242aac) ||
++              (a >= 0x242a98 && a < 0x242aac) ||
 +              (a >= 0x1bd074 && a < 0x1c81fc) ||
 +              off == 0x221c78 || (a >= 0x1ca360 && a < 0x20a614) ||
 +              (a >= 0x222104 && a < 0x222144) ||
-+              (a >= 0x243de0 && a < 0x24be90) ||
++              (a >= 0x243de0 && a < 0x24bebc) ||
 +              (a >= 0x80000 && a < 0x80800) ||
 +              (a >= 0x4000 && a < 0x20000) ||
 +              a == 0x2229f8 || a == 0x222a28 || a == 0x20a65c ||
@@ -2799,6 +2897,12 @@ new file mode 100644
 +              (a >= 0x2229a8 && a < 0x2229ac) ||
 +              (a >= 0x222998 && a < 0x22299c) ||
 +              (a >= 0x222a08 && a < 0x222a0c) ||
++              (a >= 0x222144 && a < 0x222148) ||
++              (a >= 0x222148 && a < 0x2221dc) ||
++              (a >= 0x219bcc && a < 0x219bd0) ||
++              (a >= 0x20000 && a < 0x20004) ||
++              (a >= 0x243dcc && a < 0x243dd0) ||
++              (a >= 0x24e210 && a < 0x24e240) ||
 +              (a >= 0x24e240 && a < 0x256240) ||
 +              off == 0x25626c || (a >= 0x260000 && a < 0x283000) ||
 +              (a >= 0x284000 && a < 0x2a0000) ||
@@ -2857,6 +2961,13 @@ new file mode 100644
 +    stl_le_p(event + 16, c);
 +    stl_le_p(event + 20, d);
 +    g_checksum_update(v->path, event, 8 + len);
++    if (t->config_read) {
++        fprintf(stderr, "config-read %08x %04x %08x\n", s->pc, t->guest, t->fetched);
++    }
++    if (t->config_write) {
++        v->config[1] = t->fetched;
++        fprintf(stderr, "config-write %08x 047c %08x\n", s->pc, t->fetched);
++    }
 +    if (s->pc == 0x127ff8) {
 +        v->cache_queries++;
 +    }
@@ -2951,6 +3062,10 @@ new file mode 100644
 +        } else {
 +            v->local[t->local] = t->local_value;
 +            v->local_valid[t->local] = true;
++            if (t->wide_out) {
++                v->local[9] = t->local_value >> 32;
++                v->local_valid[9] = true;
++            }
 +        }
 +    }
 +    if (!t->csr_write) {
@@ -3171,8 +3286,26 @@ new file mode 100644
 +    v->local[0x1d] = 0x1cc360;
 +    v->local[0x1e] = v->mode = 0x1078;
 +    v->local[0x63] = 0x10000;
-+    v->csr[8] = 0x0a;
++    v->csr[8] = 0x400a;
++    v->cfg_valid[3] = v->cfg_valid[0x2b] = v->cfg_valid[0x3b] = true;
++    v->cfg[3] = ((uint32_t)s->rom[0x7be00 + 0x20a] << 24) | 0x880000;
++    v->cfg[0x2b] = 0x200;
++    v->cfg[0x3b] = 0x092266a6;
++    v->cfg_valid[0x67] = true;
++    v->cfg[0x67] = 0x400;
++    stl_le_p(s->data + 0x242a98, v->config[2]);
++    for (unsigned i = 0; i < 32; i++) {
++        if (s->rom[0x7be00 + 0x57c + i * 2] == ((v->config[1] >> 16) & 31)) {
++            stl_le_p(s->data + 0x1a0c64, i);
++            break;
++        }
++        if (i == 31) {
++            finish(s, "unknown-oem-voltage-selector", 2);
++        }
++    }
++    v->local_valid[0xa2] = v->scratch_valid[0x57] = true;
 +    v->csr_valid[8] = true;
++    stl_le_p(s->data + 0x222144, 4); /* A1AC0..A1B00 DRAM profile. */
 +    for (unsigned i = 0xde; i <= 0xe1; i++) {
 +        v->local[i] = 1;
 +        v->local_valid[i] = true;
