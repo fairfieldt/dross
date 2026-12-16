@@ -143,8 +143,23 @@ static bool DROSS_UpdateWindowFramebuffer (SDL_VideoDevice *_this, SDL_Window *w
 	return true;
 }
 
+/* The one cursor is the server's arrow, which a program shows or hides. */
+static bool DROSS_ShowCursor (SDL_Cursor *cursor)
+{
+	static bool hidden;
+	if (hidden == (cursor != NULL))
+	{
+		hidden = !hidden;
+		oscar_sdl_show_pointer (!hidden);
+	}
+	return true;
+}
+
+static void DROSS_FreeCursor (SDL_Cursor *cursor) { SDL_free (cursor); }
+
 static bool DROSS_VideoInit (SDL_VideoDevice *_this)
 {
+	SDL_Mouse *mouse = SDL_GetMouse ();
 	SDL_DisplayMode mode;
 	SDL_zero (mode);
 	mode.format = SDL_PIXELFORMAT_XRGB8888;
@@ -154,6 +169,9 @@ static bool DROSS_VideoInit (SDL_VideoDevice *_this)
 		return false;
 	SDL_AddKeyboard (SDL_DEFAULT_KEYBOARD_ID, NULL);
 	SDL_AddMouse (SDL_DEFAULT_MOUSE_ID, NULL);
+	mouse->ShowCursor = DROSS_ShowCursor;
+	mouse->FreeCursor = DROSS_FreeCursor;
+	SDL_SetDefaultCursor (SDL_calloc (1, sizeof (SDL_Cursor)));
 	return true;
 }
 

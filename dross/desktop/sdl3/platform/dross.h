@@ -23,6 +23,7 @@ extern bool oscar_sdl_poll (struct oscar_event *event);
 extern void oscar_sdl_size (int *width, int *height);
 extern bool oscar_sdl_present (const uint32_t *pixels, int stride, int width, int height);
 extern void oscar_sdl_title (const char *title);
+extern void oscar_sdl_show_pointer (bool shown);
 
 extern bool oscar_sdl_audio_available (void);
 extern bool oscar_sdl_audio_open (void);

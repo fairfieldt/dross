@@ -29,7 +29,6 @@ saved in `Save`, and settings in `Registry.ini`, in the same folder.
 
 - Videos: the game skips them. They need FFmpeg.
 - Multiplayer: the program has no network. Upstream's sockets calls fail as they do with no network.
-- Holding the right mouse button, and hiding the system pointer over the game's own ([../sdl3](../sdl3/README.md)).
 
 ## How it fits together
 

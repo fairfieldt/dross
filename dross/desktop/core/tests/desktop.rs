@@ -2,7 +2,7 @@ use oscar_desktop::{
     canvas::{Canvas, Painter, Rect},
     popup::{PopupClient, PopupNews},
     protocol::*,
-    server::{Client, Delivery, POPUP_MARGIN, Server, place_popup},
+    server::{CURSOR_SHAPES, Client, Delivery, POPUP_MARGIN, Server, cursor_image, place_popup},
     shell::{self, Environment, Shell},
     terminal::{self, Terminal},
     theme::Theme,
@@ -2550,6 +2550,8 @@ fn window_messages_of_v2_round_trip_and_reject_what_is_wrong() {
         Message::SetCursor(Cursor::Hand),
         Message::SetCursor(Cursor::ResizeHorizontal),
         Message::SetCursor(Cursor::ResizeVertical),
+        Message::SetCursor(Cursor::Hidden),
+        Message::Input(Input::SecondaryRelease { x: -4, y: 9 }),
         Message::SetTitleMask {
             title: "مرحبا".into(),
             width: 3,
@@ -2611,7 +2613,7 @@ fn window_messages_of_v2_round_trip_and_reject_what_is_wrong() {
             .flat_map(|v| v.to_le_bytes())
             .collect::<Vec<u8>>()
     };
-    assert!(Packet::decode(&wire(37, &[5])).is_err(), "no such cursor");
+    assert!(Packet::decode(&wire(37, &[6])).is_err(), "no such cursor");
     assert!(Packet::decode(&wire(39, &[2])).is_err(), "not a boolean");
     assert!(Packet::decode(&wire(35, &numbers(&[0, 0, 0, 0, 0, 1]))).is_err(), "no width");
     assert!(Packet::decode(&wire(36, &numbers(&[0, 0, 1, 5000, 0, 0, 10, 10]))).is_err(), "too tall");
@@ -3120,7 +3122,8 @@ fn random_popups_never_leave_stale_pixels_or_break_the_rules() {
             }
             7 if !windows.is_empty() => {
                 let (client, id) = windows[next(windows.len() as u32) as usize];
-                let cursor = [Cursor::Arrow, Cursor::IBeam, Cursor::Hand, Cursor::ResizeHorizontal, Cursor::ResizeVertical][next(5) as usize];
+                let shapes = [Cursor::Arrow, Cursor::IBeam, Cursor::Hand, Cursor::ResizeHorizontal, Cursor::ResizeVertical, Cursor::Hidden];
+                let cursor = shapes[next(6) as usize];
                 s.request(client, Packet::new(2, id, Message::SetCursor(cursor)));
                 s.request(client, Packet::new(2, id, Message::SetDirection { rtl: next(2) == 1 }));
             }
@@ -3452,6 +3455,8 @@ fn pointer_is(s: &mut Server, x: i32, y: i32, cursor: Cursor) -> bool {
         Cursor::Hand => [(0, 1, white), (0, 9, white)],
         Cursor::ResizeHorizontal => [(0, 0, white), (-6, 0, white)],
         Cursor::ResizeVertical => [(0, 0, white), (0, -6, white)],
+        // The window's own gray, where the arrow would be.
+        Cursor::Hidden => [(0, 0, 0x808080), (1, 5, 0x808080)],
     };
     pixels.iter().all(|(dx, dy, color)| pixel(s, x + dx, y + dy) == *color)
 }
@@ -3467,7 +3472,7 @@ fn a_window_names_the_cursor_shown_over_its_content() {
     let (cx, cy) = (x + 60, y + 60);
     s.input(Input::Pointer { x: cx, y: cy, down: false });
     assert!(pointer_is(&mut s, cx, cy, Cursor::Arrow));
-    for cursor in [Cursor::IBeam, Cursor::Hand, Cursor::ResizeHorizontal, Cursor::ResizeVertical, Cursor::Arrow] {
+    for cursor in [Cursor::IBeam, Cursor::Hand, Cursor::Hidden, Cursor::ResizeHorizontal, Cursor::ResizeVertical, Cursor::Arrow] {
         assert!(s.request(7, Packet::new(2, front, Message::SetCursor(cursor))).is_empty());
         check_matches(&mut s, "a new cursor");
         assert!(pointer_is(&mut s, cx, cy, cursor), "{cursor:?}");
@@ -4391,4 +4396,113 @@ fn an_honest_clients_rectangles_show_exactly_what_whole_frames_show() {
     for seed in [0x2545F4914F6CDD1D, 0x9E3779B97F4A7C15, 0xD1B54A32D192ED03] {
         run_twins(seed, 700);
     }
+}
+
+/// A window of a client that reads `SecondaryRelease` if `reads`, with the pointer 20 right and 40 down in its frame.
+fn window_under_pointer(s: &mut Server, client: u32, reads: bool) -> u32 {
+    if reads {
+        let features = UNDERSTANDS_SECONDARY;
+        assert!(s.request(client, Packet::new(1, 0, Message::Understands { features })).is_empty());
+    }
+    let id = shared_window(s, client, 300, 200);
+    let (x, y, ..) = s.window_rect(id).unwrap();
+    s.input(Input::Pointer { x: x + 20, y: y + 40, down: false });
+    id
+}
+const HOLD: Input = Input::SecondaryPress { x: SECONDARY_HELD, y: 0 };
+const LET_GO: Input = Input::SecondaryRelease { x: 0, y: 0 };
+fn inputs(out: &[Delivery], window: u32) -> Vec<Input> {
+    out.iter()
+        .filter(|d| d.packet.window == window)
+        .filter_map(|d| match d.packet.message {
+            Message::Input(input) => Some(input),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_other_button_is_held_until_it_is_let_go_wherever_that_is() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = window_under_pointer(&mut s, 7, true);
+    let [Input::SecondaryPress { x, y }] = inputs(&s.input(HOLD), id)[..] else { panic!("one press") };
+    // Its window hears the moves and the release, though the pointer has left it, over the taskbar too.
+    for (to, at) in [((1200, 700), None), ((1200, 799), None), ((1200, 700), Some(LET_GO))] {
+        let moved = inputs(&s.input(Input::Pointer { x: to.0, y: to.1, down: false }), id);
+        assert!(matches!(moved[..], [Input::Pointer { down: false, .. }]), "{to:?}: {moved:?}");
+        if let Some(release) = at {
+            let out = inputs(&s.input(release), id);
+            assert!(matches!(out[..], [Input::SecondaryRelease { x: rx, y: ry }] if rx > x && ry > y), "{out:?}");
+        }
+    }
+    // Nothing is held any more.
+    assert!(s.input(Input::Pointer { x: 1190, y: 690, down: false }).is_empty());
+    assert!(s.input(LET_GO).is_empty());
+}
+
+#[test]
+fn the_other_button_is_a_click_where_either_end_knows_no_release() {
+    // A driver that doesn't say when it's let go: the window hears that at once.
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = window_under_pointer(&mut s, 7, true);
+    let out = inputs(&s.input(Input::SecondaryPress { x: 0, y: 0 }), id);
+    assert!(matches!(out[..], [Input::SecondaryPress { .. }, Input::SecondaryRelease { .. }]), "{out:?}");
+    assert!(s.input(LET_GO).is_empty());
+    // A client that doesn't read the release hears the press alone, and its window doesn't keep the pointer.
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = window_under_pointer(&mut s, 7, false);
+    assert!(matches!(inputs(&s.input(HOLD), id)[..], [Input::SecondaryPress { .. }]));
+    assert!(s.input(Input::Pointer { x: 1200, y: 700, down: false }).is_empty());
+    assert!(s.input(LET_GO).is_empty());
+}
+
+#[test]
+fn a_held_other_button_ends_with_its_window_and_outlives_the_lock_screen() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = window_under_pointer(&mut s, 7, true);
+    s.input(HOLD);
+    s.lock();
+    assert!(matches!(inputs(&s.input(LET_GO), id)[..], [Input::SecondaryRelease { .. }]));
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = window_under_pointer(&mut s, 7, true);
+    s.input(HOLD);
+    s.request(7, Packet::new(2, id, Message::Close));
+    assert!(s.input(LET_GO).is_empty());
+    // A second press without a release between, as one lost on the way leaves: the first is let go.
+    let id = window_under_pointer(&mut s, 7, true);
+    s.input(HOLD);
+    let out = inputs(&s.input(HOLD), id);
+    assert!(matches!(out[..], [Input::SecondaryRelease { .. }, Input::SecondaryPress { .. }]), "{out:?}");
+}
+
+#[test]
+fn a_hidden_pointer_is_hidden_over_the_content_alone() {
+    let hidden = CURSOR_SHAPES - 1;
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = window_under_pointer(&mut s, 7, false);
+    let (x, y, w, h) = s.window_rect(id).unwrap();
+    let at = |s: &mut Server, x, y, down| {
+        s.input(Input::Pointer { x, y, down });
+        s.cursor_state().0
+    };
+    assert_eq!(s.cursor_state().0, 0);
+    s.render();
+    assert!(s.request(7, Packet::new(2, id, Message::SetCursor(Cursor::Hidden))).is_empty());
+    assert_eq!(s.cursor_state().0, hidden);
+    // What the arrow covered is drawn again without it.
+    let mut bare = Canvas::new(1280, 800).unwrap();
+    s.paint_reference(&mut bare);
+    assert_eq!(s.render().pixels(), bare.pixels());
+    // The title bar, the edge and the desktop have their own, and so does a drag that has left the content.
+    assert_eq!(at(&mut s, x + 20, y + 8, false), 0);
+    assert_ne!(at(&mut s, x + w as i32 + 60, y + h as i32 + 60, false), hidden);
+    assert_eq!(at(&mut s, x + 20, y + 40, true), hidden);
+    assert_eq!(at(&mut s, x + w as i32 + 60, y + h as i32 + 60, true), 0);
+    assert_eq!(at(&mut s, x + 20, y + 40, false), hidden);
+    s.request(7, Packet::new(3, id, Message::SetCursor(Cursor::Arrow)));
+    assert_eq!(s.cursor_state().0, 0);
+    // A display that draws it gets a clear image.
+    let mut image = vec![1; 64 * 64];
+    cursor_image(hidden, 64, &mut image);
+    assert!(image.iter().all(|pixel| *pixel == 0));
 }

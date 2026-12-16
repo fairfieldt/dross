@@ -350,8 +350,11 @@ impl Shell {
                             };
                         }
                     }
-                    // These are seat/device reports, not browser DOM input.
-                    Input::SeatKey { .. } | Input::KeyboardState { .. } | Input::Gamepad { .. } => {
+                    // These are seat/device reports, not browser DOM input, and the window doesn't ask for the release.
+                    Input::SeatKey { .. }
+                    | Input::KeyboardState { .. }
+                    | Input::Gamepad { .. }
+                    | Input::SecondaryRelease { .. } => {
                         continue;
                     }
                 },

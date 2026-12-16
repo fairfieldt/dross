@@ -161,8 +161,8 @@ impl Server {
     /// Whether this input stops here, for a system window or the lock screen: a press outside the system window, or
     /// anything the lock screen takes.
     pub(super) fn power_guard(&mut self, input: &Input, out: &mut Vec<Delivery>) -> bool {
-        // A touch frame becomes touches, which come back through here.
-        if matches!(input, Input::TouchFrame { .. } | Input::KeyboardState { .. }) || self.power_input(input) {
+        // A touch frame becomes touches, which come back through here. A release is for the window its press went to.
+        if matches!(input, Input::TouchFrame { .. } | Input::KeyboardState { .. } | Input::SecondaryRelease { .. }) || self.power_input(input) {
             return false;
         }
         if let Some(system) = self.system_window() {

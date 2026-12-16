@@ -22,6 +22,7 @@ fn code(input: &Input) -> (u32, u32) {
         Input::Pointer { x, y, down } => (KIND_POINTER << 16 | down as u32, (x as u32) << 16 | (y as u32 & 0xffff)),
         Input::Wheel { .. } => (KIND_WHEEL << 16, 0),
         Input::SecondaryPress { .. } => (KIND_BUTTON << 16 | 2, 0),
+        Input::SecondaryRelease { .. } => (KIND_BUTTON << 16 | 2 | RELEASE, 0),
         _ => (KIND_OTHER << 16, 0),
     }
 }

@@ -347,6 +347,7 @@ impl Server {
         }
         if self.text_seat.mobile
             || self.capture.is_some()
+            || (self.secondary.is_some() && !down)
             || self.drag.is_some()
             || self.resize.is_some()
             || y < self.screen.height() as i32 - TASKBAR_H as i32

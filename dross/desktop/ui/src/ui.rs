@@ -1633,6 +1633,7 @@ impl<B: Backend> Ui<B> {
             Input::Touch { .. }
             | Input::TouchFrame { .. }
             | Input::SeatKey { .. }
+            | Input::SecondaryRelease { .. }
             | Input::KeyboardState { .. }
             | Input::Gamepad { .. } => {}
         }

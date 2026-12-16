@@ -402,9 +402,13 @@ enum Cursor {
     Rising,
     IBeam,
     Hand,
+    /// A clear image, for a hardware cursor that always shows one.
+    Hidden,
 }
 impl Cursor {
-    const ALL: [Self; 7] = [Self::Arrow, Self::EastWest, Self::NorthSouth, Self::Falling, Self::Rising, Self::IBeam, Self::Hand];
+    const ALL: [Self; 8] = [
+        Self::Arrow, Self::EastWest, Self::NorthSouth, Self::Falling, Self::Rising, Self::IBeam, Self::Hand, Self::Hidden,
+    ];
     /// The hot spot, the rows, and whether they're mirrored.
     fn shape(self) -> (i32, i32, &'static [&'static str], bool) {
         match self {
@@ -415,6 +419,7 @@ impl Cursor {
             Self::Rising => (SIZE_DIAGONAL.0, SIZE_DIAGONAL.1, SIZE_DIAGONAL.2, true),
             Self::IBeam => (IBEAM.0, IBEAM.1, IBEAM.2, false),
             Self::Hand => (HAND.0, HAND.1, HAND.2, false),
+            Self::Hidden => (0, 0, &[" "], false),
         }
     }
     fn named(cursor: protocol::Cursor) -> Self {
@@ -424,6 +429,7 @@ impl Cursor {
             protocol::Cursor::Hand => Self::Hand,
             protocol::Cursor::ResizeHorizontal => Self::EastWest,
             protocol::Cursor::ResizeVertical => Self::NorthSouth,
+            protocol::Cursor::Hidden => Self::Hidden,
         }
     }
     fn of(edges: Edges) -> Self {
@@ -539,6 +545,8 @@ pub struct Server {
     cursor: Cursor,
     hardware_cursor: bool,
     capture: Option<u32>,
+    /// The window that hears of the other button's release, while it's held.
+    secondary: Option<u32>,
     /// A launcher listens for its hot key.
     launcher: bool,
     launcher_wanted: bool,
@@ -552,6 +560,8 @@ pub struct Server {
     power: power::Power,
     /// Clients that read `Adjusted` (`Understands`).
     adjustable: Vec<Client>,
+    /// Clients that read `SecondaryRelease` (`Understands`).
+    secondary_readers: Vec<Client>,
     /// Clients whose windows open over this window of the client that connected them.
     over: Vec<(Client, u32)>,
     /// Clients whose windows are children of a window of the client that connected them.
@@ -599,6 +609,7 @@ impl Server {
             cursor: Cursor::Arrow,
             hardware_cursor: false,
             capture: None,
+            secondary: None,
             launcher: false,
             launcher_wanted: false,
             closing_apps: false,
@@ -606,6 +617,7 @@ impl Server {
             system: Vec::new(),
             power: power::Power::default(),
             adjustable: Vec::new(),
+            secondary_readers: Vec::new(),
             over: Vec::new(),
             children: Vec::new(),
             refused_press: false,
@@ -1026,6 +1038,9 @@ impl Server {
             }
             if features & protocol::UNDERSTANDS_ADJUSTED != 0 && !self.adjustable.contains(&client) {
                 self.adjustable.push(client);
+            }
+            if features & protocol::UNDERSTANDS_SECONDARY != 0 && !self.secondary_readers.contains(&client) {
+                self.secondary_readers.push(client);
             }
             return Ok(());
         }
@@ -1625,6 +1640,9 @@ impl Server {
         if self.capture == Some(w.id) {
             self.capture = None;
         }
+        if self.secondary == Some(w.id) {
+            self.secondary = None;
+        }
         if self.drag.is_some_and(|d| d.0 == w.id) {
             self.drag = None;
         }
@@ -1652,7 +1670,10 @@ impl Server {
             return Cursor::Arrow;
         }
         if let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.capture) {
-            return Cursor::named(w.cursor);
+            return match Cursor::named(w.cursor) {
+                Cursor::Hidden if !w.content().contains(x, y) => Cursor::Arrow,
+                cursor => cursor,
+            };
         }
         if !self.text_seat.mobile && y >= self.desktop_bottom() as i32 {
             return Cursor::Arrow;
@@ -1689,6 +1710,7 @@ impl Server {
         self.desktop.tray_clients.retain(|c| *c != client);
         self.over.retain(|(c, _)| *c != client);
         self.adjustable.retain(|c| *c != client);
+        self.secondary_readers.retain(|c| *c != client);
         self.children.retain(|c| c.client != client);
         let mut out = input_out;
         while let Some(i) = self.windows.iter().position(|w| w.owner == client) {
@@ -1815,6 +1837,15 @@ impl Server {
             self.may_popup |= state != KeyState::Release;
         }
     }
+    /// Tells the window the other button was pressed on, if it's still held there.
+    fn release_secondary(&mut self, out: &mut Vec<Delivery>) {
+        let held = self.secondary.take();
+        if let Some(w) = self.windows.iter().find(|w| Some(w.id) == held) {
+            let content = w.content();
+            let (x, y) = (self.pointer.0 - content.x, self.pointer.1 - content.y);
+            out.push(Self::delivery(w, 0, Message::Input(Input::SecondaryRelease { x, y })));
+        }
+    }
     /// Only the trusted seat backend calls this, never an application connection.
     pub fn input(&mut self, input: Input) -> Vec<Delivery> {
         let mut out = Vec::new();
@@ -1894,7 +1925,8 @@ impl Server {
                 }
             }
             // Raises what the pointer is over, as a press does. The title and edges do nothing with it.
-            Input::SecondaryPress { .. } => {
+            Input::SecondaryPress { x: held, .. } => {
+                self.release_secondary(&mut out);
                 let (x, y) = self.pointer;
                 if !self.text_seat.mobile && y >= self.desktop_bottom() as i32 { return out; }
                 // It closes a popup. On the popup or its window, that's all it does.
@@ -1938,9 +1970,17 @@ impl Server {
                                 y: y - content.y,
                             }),
                         ));
+                        if self.secondary_readers.contains(&w.owner) {
+                            self.secondary = Some(id);
+                        }
+                        // A driver that doesn't say when the button is let go: it was a click.
+                        if held != protocol::SECONDARY_HELD {
+                            self.release_secondary(&mut out);
+                        }
                     }
                 }
             }
+            Input::SecondaryRelease { .. } => self.release_secondary(&mut out),
             Input::Pointer { x, y, down } => {
                 let x = x.clamp(0, self.screen.width() as i32 - 1);
                 let y = y.clamp(0, self.screen.height() as i32 - 1);
@@ -2032,7 +2072,7 @@ impl Server {
                     self.apply_resize(resize, x, y, &mut out);
                 }
                 // A press already under way finishes where it started, even if a modal child has opened since.
-                let target = self.capture.or_else(|| {
+                let target = self.capture.or(self.secondary).or_else(|| {
                     self.windows
                         .iter()
                         .rfind(|w| {

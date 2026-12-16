@@ -2,7 +2,7 @@
 use dross_rt::Error;
 use oscar_desktop::{
     canvas::{Canvas, Rect, char_w},
-    protocol::Input,
+    protocol::{Cursor, Input, Message},
 };
 use oscar_desktop_native::window::{Event as WindowEvent, Window};
 use oscar_quake::{
@@ -24,6 +24,8 @@ struct Platform {
     window: Window,
     translator: Translator,
     focused: bool,
+    /// The window server can hide the pointer (launcher value `window-pointer`).
+    hides: bool,
     /// The most surfaces the window server gives a window, if it gives each back itself (launcher value
     /// `window-surfaces`).
     surfaces: Option<u32>,
@@ -35,8 +37,8 @@ static PLATFORM: Mutex<Option<Platform>> = Mutex::new(None);
 /// How often the window server is heard from, whatever the engine is doing.
 const PUMP_EVERY: Duration = Duration::from_millis(4);
 
-pub fn install(window: Window, surfaces: Option<u32>) {
-    *PLATFORM.lock().unwrap() = Some(Platform { window, translator: Translator::default(), focused: true, surfaces });
+pub fn install(window: Window, surfaces: Option<u32>, pointer: bool) {
+    *PLATFORM.lock().unwrap() = Some(Platform { window, translator: Translator::new(pointer), focused: true, hides: pointer, surfaces });
     // The engine only asks for events between frames, and starting up or loading a map takes seconds. The window
     // server disconnects a client that doesn't read, and a gamepad's sticks report all the time.
     std::thread::spawn(|| {
@@ -82,6 +84,7 @@ impl Platform {
             Input::KeyboardState { modifiers, keys } => self.translator.keyboard(modifiers, keys),
             Input::Pointer { x, y, down } => self.translator.pointer(x, y, down),
             Input::SecondaryPress { x, y } => self.translator.secondary_press(x, y),
+            Input::SecondaryRelease { x, y } => self.translator.secondary_release(x, y),
             Input::Wheel { delta, .. } => self.translator.wheel(delta),
             Input::Gamepad { buttons, axes } => self.translator.gamepad_report(buttons, axes),
             Input::Touch { phase: oscar_desktop::protocol::TouchPhase::Cancel, .. } => {
@@ -237,6 +240,16 @@ pub unsafe extern "C" fn oscar_pointer(x: *mut c_int, y: *mut c_int, down: *mut 
         *y = at_y;
         *down = pressed as c_int;
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn oscar_show_pointer(shown: c_int) {
+    with(|p| {
+        if p.hides {
+            let cursor = if shown != 0 { Cursor::Arrow } else { Cursor::Hidden };
+            let _ = p.window.send_message(Message::SetCursor(cursor));
+        }
+    });
 }
 
 #[unsafe(no_mangle)]

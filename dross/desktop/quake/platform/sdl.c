@@ -17,6 +17,7 @@ extern int oscar_poll_event (struct oscar_event *event);
 extern void oscar_window_size (int *w, int *h);
 extern int oscar_focused (void);
 extern void oscar_pointer (int *x, int *y, int *down);
+extern void oscar_show_pointer (int shown);
 extern int oscar_gamepad_present (void);
 extern int oscar_gamepad_button (int button);
 extern int oscar_gamepad_axis (int axis);
@@ -486,7 +487,12 @@ SDL_bool SDL_GetEventFilter (SDL_EventFilter *filter, void **userdata)
 	return event_filter ? SDL_TRUE : SDL_FALSE;
 }
 
-int SDL_SetRelativeMouseMode (SDL_bool enabled) { return 0; }
+/* The engine has the mouse while it's played, and gives it back for menus. Its moves are the pointer's either way. */
+int SDL_SetRelativeMouseMode (SDL_bool enabled)
+{
+	oscar_show_pointer (!enabled);
+	return 0;
+}
 
 Uint32 SDL_GetMouseState (int *x, int *y)
 {

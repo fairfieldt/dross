@@ -6,7 +6,7 @@
 mod files;
 mod memory;
 
-use oscar_desktop::protocol::UNDERSTANDS_ADJUSTED;
+use oscar_desktop::protocol::{UNDERSTANDS_ADJUSTED, UNDERSTANDS_SECONDARY};
 use oscar_desktop_native::window::Window;
 use std::ffi::{CString, c_char, c_int};
 
@@ -51,11 +51,14 @@ fn main() {
     let b = dross_host::take_bootstrap().expect("Diablo II bootstrap");
     let width = b.value_u64("width").map_or(WIDTH, |w| w as u32);
     let height = b.value_u64("height").map_or(HEIGHT, |h| h as u32);
-    let understands = if b.value("window-adjusted").is_some() {
-        UNDERSTANDS_ADJUSTED
-    } else {
-        0
-    };
+    let pointer = b.value("window-pointer").is_some();
+    let mut understands = 0;
+    if b.value("window-adjusted").is_some() {
+        understands |= UNDERSTANDS_ADJUSTED;
+    }
+    if pointer {
+        understands |= UNDERSTANDS_SECONDARY;
+    }
     let window = Window::open_reading(
         b.handle("window").expect("window capability"),
         width,
@@ -68,7 +71,7 @@ fn main() {
     if !missing.is_empty() {
         let missing = missing.join(", ");
         println!("oscar-diablo2: missing {missing}");
-        oscar_sdl3::install(window);
+        oscar_sdl3::install(window, pointer);
         oscar_sdl3::show(&format!(
             "Copy your Diablo II MPQ files to the Diablo2 folder in your files. Missing: {missing}"
         ));
@@ -92,7 +95,7 @@ fn main() {
         unsafe { std::env::set_var("D2_POSIX_SCRIPT", "/script.txt") };
     }
     dross_c_runtime::link();
-    oscar_sdl3::install(window);
+    oscar_sdl3::install(window, pointer);
     if let Some(view) = b.handle("audio-view") {
         oscar_sdl3::install_audio(view);
     }

@@ -1,7 +1,10 @@
 //! dross_rt::seat, the drivers' SEAT encoder, against the window server's packets: the same bytes, and the same
 //! records refused.
 use dross_rt::{protocol::schema, seat};
-use oscar_desktop::protocol::{Input, Key, KeyState, Message, Mods, Packet, TouchPoint, VERSION};
+use oscar_desktop::{
+    protocol::{Input, Key, KeyState, Message, Mods, Packet, SECONDARY_HELD, TouchPoint, VERSION},
+    seat::SeatPointer,
+};
 
 fn state(s: seat::KeyState) -> KeyState {
     match s {
@@ -18,6 +21,7 @@ fn message(record: seat::Record) -> Message {
             let logical = match code {
                 seat::KEY_BACK => Key::Back,
                 seat::KEY_FORWARD => Key::Forward,
+                seat::KEY_MENU => Key::Menu,
                 _ => unreachable!(),
             };
             Message::Input(Input::Key { usage, logical, state: state(s), mods: Mods(mods) })
@@ -54,6 +58,8 @@ fn records() -> Vec<seat::Record> {
         KeyboardState { modifiers: 0, keys: [0xe0, 0, 0, 0, 0, 0] },
         KeyboardState { modifiers: 0, keys: [1, 0, 0, 0, 0, 0] },
         SecondaryPress { x: 0, y: 0 },
+        SecondaryPress { x: seat::SECONDARY_HELD, y: 0 },
+        seat::SECONDARY_RELEASE,
         Gamepad { buttons: 0x00ff_ffff, axes: [-32767, 32767, 0, -1, 0, 32767] },
         Gamepad { buttons: 1 << 24, axes: [0; 6] },
         Gamepad { buttons: 0, axes: [0, 0, 0, 0, 0, -1] },
@@ -126,4 +132,14 @@ fn a_writers_records_carry_its_id_and_run_as_the_window_servers_header() {
             assert_eq!((packet.window, packet.serial), (writer, 4), "{record:?}");
         }
     }
+}
+
+#[test]
+fn the_window_server_takes_a_drivers_held_button_and_its_release() {
+    let mut pointer = SeatPointer::new(640, 480);
+    let mut input = |record: seat::Record| pointer.input(Packet::decode(&record.encode().unwrap()).unwrap().message);
+    assert_eq!(seat::SECONDARY_HELD, SECONDARY_HELD);
+    let press = input(seat::Record::SecondaryPress { x: seat::SECONDARY_HELD, y: 0 });
+    assert_eq!(press, Ok(Some(Input::SecondaryPress { x: SECONDARY_HELD, y: 0 })));
+    assert_eq!(input(seat::SECONDARY_RELEASE), Ok(Some(Input::SecondaryRelease { x: 0, y: 0 })));
 }

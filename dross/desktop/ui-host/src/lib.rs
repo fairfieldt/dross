@@ -673,8 +673,12 @@ impl Backend for HostWindow {
             Cursor::Hand => CursorIcon::Pointer,
             Cursor::ResizeHorizontal => CursorIcon::EwResize,
             Cursor::ResizeVertical => CursorIcon::NsResize,
+            Cursor::Hidden => return self.with(|win| win.window.set_cursor_visible(false)),
         };
-        self.with(|win| win.window.set_cursor(icon))
+        self.with(|win| {
+            win.window.set_cursor(icon);
+            win.window.set_cursor_visible(true);
+        })
     }
 }
 

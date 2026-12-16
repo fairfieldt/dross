@@ -284,6 +284,34 @@ fn presses_and_other_input_keep_their_order_past_held_motion() {
     assert!(clients[0].held.is_empty());
 }
 #[test]
+fn a_client_past_its_limit_still_hears_the_other_button_let_go() {
+    let mut clients = vec![connection(1)];
+    let (press, release) = (Input::SecondaryPress { x: 1, y: 2 }, Input::SecondaryRelease { x: 3, y: 4 });
+    let input = |input| vec![Delivery { client: 1, packet: Packet::new(0, 7, Message::Input(input)) }];
+    let mut full = |_: Handle, _: &[u8], _: &[Handle]| Err(Error::ShouldWait);
+    queue_with(&mut clients, input(press), &mut full);
+    for _ in 0..MAX_PENDING * 2 {
+        queue_with(&mut clients, input(Input::Wheel { x: 0, y: 0, delta: 1 }), &mut full);
+    }
+    queue_with(&mut clients, input(release), &mut full);
+    assert!(clients[0].dropped > 0 && !clients[0].dead);
+    let mut sent = Vec::new();
+    let mut send = |_: Handle, bytes: &[u8], _: &[Handle]| {
+        sent.push(sent_input(bytes));
+        Ok(())
+    };
+    flush_with(&mut clients[0], &mut send);
+    release_held(&mut clients[0], &mut |_| (u32::MAX / 2, 0), &mut send);
+    assert_eq!((sent[0], *sent.last().unwrap()), (press, release));
+    // Pressed again before that went out: the old release would end the new press.
+    for _ in 0..MAX_PENDING * 2 {
+        queue_with(&mut clients, input(Input::Wheel { x: 0, y: 0, delta: 1 }), &mut full);
+    }
+    queue_with(&mut clients, input(release), &mut full);
+    queue_with(&mut clients, input(press), &mut full);
+    assert!(clients[0].held.is_empty());
+}
+#[test]
 fn each_window_of_a_client_keeps_its_own_latest_position() {
     let mut clients = vec![connection(1)];
     let mut sent = Vec::new();

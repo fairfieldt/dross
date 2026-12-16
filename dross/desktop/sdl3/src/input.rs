@@ -54,9 +54,19 @@ pub struct Translator {
     keys: [u8; 6],
     position: Option<(i32, i32)>,
     down: bool,
+    secondary: bool,
+    /// The window server says when the other button is let go. One from before it did says only that it was pressed.
+    hears_release: bool,
 }
 
 impl Translator {
+    pub fn new(hears_release: bool) -> Self {
+        Self {
+            hears_release,
+            ..Self::default()
+        }
+    }
+
     /// Losing focus releases everything, as nothing will say it was let go.
     pub fn focus(&mut self, focused: bool) {
         if !focused {
@@ -67,6 +77,7 @@ impl Translator {
                     down: false,
                 });
             }
+            self.secondary(false);
         }
         self.events.push_back(Event::Focus(focused));
     }
@@ -131,17 +142,27 @@ impl Translator {
         }
     }
 
-    /// The window server says when the other button is pressed and not when it's let go.
+    fn secondary(&mut self, down: bool) {
+        if down != self.secondary {
+            self.secondary = down;
+            self.events.push_back(Event::Button {
+                button: BUTTON_RIGHT,
+                down,
+            });
+        }
+    }
+
     pub fn secondary_press(&mut self, x: i32, y: i32) {
         self.motion(x, y);
-        self.events.push_back(Event::Button {
-            button: BUTTON_RIGHT,
-            down: true,
-        });
-        self.events.push_back(Event::Button {
-            button: BUTTON_RIGHT,
-            down: false,
-        });
+        self.secondary(true);
+        if !self.hears_release {
+            self.secondary(false);
+        }
+    }
+
+    pub fn secondary_release(&mut self, x: i32, y: i32) {
+        self.motion(x, y);
+        self.secondary(false);
     }
 }
 
@@ -227,6 +248,32 @@ mod tests {
                     down: false
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn the_other_button_is_held_until_its_release() {
+        let mut t = Translator::new(true);
+        let right = |down| Event::Button { button: 3, down };
+        t.secondary_press(7, 8);
+        t.pointer(9, 9, false);
+        t.secondary_release(10, 9);
+        assert_eq!(
+            drain(&mut t),
+            [
+                Event::Motion { x: 7, y: 8 },
+                right(true),
+                Event::Motion { x: 10, y: 9 },
+                right(false)
+            ]
+        );
+        // Let go when focus goes, and once.
+        t.secondary_press(10, 9);
+        t.focus(false);
+        t.secondary_release(10, 9);
+        assert_eq!(
+            drain(&mut t),
+            [right(true), right(false), Event::Focus(false)]
         );
     }
 

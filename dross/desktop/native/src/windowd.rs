@@ -209,7 +209,11 @@ fn hold_past_limit(
     send: &mut impl FnMut(Handle, &[u8], &[Handle]) -> Result<(), Error>,
 ) -> bool {
     let key = match packet.message {
-        Message::Input(Input::Pointer { .. } | Input::Touch { .. }) => None,
+        Message::Input(Input::SecondaryPress { .. }) => {
+            connection.held.retain(|m| m.window != packet.window || !matches!(m.message, Message::Input(Input::SecondaryRelease { .. })));
+            return false;
+        }
+        Message::Input(Input::Pointer { .. } | Input::Touch { .. } | Input::SecondaryRelease { .. }) => None,
         Message::Input(Input::Key {
             usage,
             logical,
@@ -351,7 +355,7 @@ fn delivery_kind(message: &Message) -> &'static str {
         Message::Input(Input::Pointer { .. } | Input::Touch { .. }) => "pointer",
         Message::TextEdit(_) => "key",
         Message::Input(Input::Wheel { .. }) => "wheel",
-        Message::Input(Input::SecondaryPress { .. }) => "wheel",
+        Message::Input(Input::SecondaryPress { .. } | Input::SecondaryRelease { .. }) => "pointer",
         Message::FrameDone => "frame-done",
         Message::Focus(_) => "focus",
         _ => "protocol",
@@ -483,6 +487,9 @@ pub const LAUNCHER_SURFACES: &[u8] = b"SURF";
 /// Also heard once at start: this server takes `Understands`, and tells a client that sends it what it adjusted
 /// (`Adjusted`); others' windows are made to fit silently. The launcher passes it on as `window-adjusted`.
 pub const LAUNCHER_ADJUSTS: &[u8] = b"ADJU";
+/// Also heard once at start: this server takes `Cursor::Hidden`, and sends `SecondaryRelease` to a client that
+/// `UNDERSTANDS_SECONDARY`. The launcher passes it on as `window-pointer`.
+pub const LAUNCHER_POINTER: &[u8] = b"PNTR";
 
 /// The wall clock from the boot's epoch, for the touch shell's status bar.
 struct BootStatus {
@@ -691,10 +698,7 @@ fn scale_input(input: Input, scale: u32) -> Input {
             y: y.div_euclid(scale),
             delta,
         },
-        Input::SecondaryPress { x, y } => Input::SecondaryPress {
-            x: x.div_euclid(scale),
-            y: y.div_euclid(scale),
-        },
+        // A seat's SecondaryPress has no place to scale.
         other => other,
     }
 }
@@ -1371,6 +1375,7 @@ fn run_common(
         surfaces.extend_from_slice(&MAX_SURFACES.to_le_bytes());
         let _ = sys::channel_write(channel, &surfaces, &[]);
         let _ = sys::channel_write(channel, LAUNCHER_ADJUSTS, &[]);
+        let _ = sys::channel_write(channel, LAUNCHER_POINTER, &[]);
     }
     // `timezone`, an IANA name, until settingsd says another.
     if !server.set_time_zone(b.value("timezone").unwrap_or(oscar_desktop::timezone::DEFAULT)) {

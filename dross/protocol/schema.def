@@ -224,6 +224,8 @@ ORDINAL FILES SPACE 18
 PROTOCOL SETTINGS 0x54544553 1
 # The read-only resource service (desktop/resources): `RSRC`.
 PROTOCOL RESOURCES 0x43525352 1
+# Resource snapshots for the resource monitor (desktop/resource-monitor, oscar-telemetryd); its own framing. The ID is `OTLM`.
+PROTOCOL TELEMETRY 0x4d4c544f 1
 # The system file picker (desktop/file-chooser): an app's `picker` channel to the launcher, `PICK`. Its own framing.
 PROTOCOL PICKER 0x4b434950 1
 # Playback: audiod's version-2 `factory`, `stream` and `control` endpoints (user/audiod/src/stream.rs).
@@ -264,7 +266,8 @@ ORDINAL SEAT POINTER 10
 ORDINAL SEAT KEY 11
 ORDINAL SEAT KEYBOARD_STATE 16
 ORDINAL SEAT WHEEL 21
-# 8-byte body.
+# 8-byte body: x is 1 if the writer also says when the button is let go (0 from an older one), y 0. The release is a KEY
+# record, the release of the menu key with usage 0, which a window server from before it can read.
 ORDINAL SEAT SECONDARY_PRESS 25
 # 16-byte body.
 ORDINAL SEAT GAMEPAD 25

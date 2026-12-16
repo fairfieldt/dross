@@ -21,6 +21,10 @@ pub const HEADER: usize = 20;
 /// The window server's codes for the back and forward keys (`Key::Back`, `Key::Forward`).
 pub const KEY_BACK: u32 = 0x11_001a;
 pub const KEY_FORWARD: u32 = 0x11_001b;
+/// The menu key's code (`Key::Menu`). Its release with no physical key is the mouse's other button let go.
+pub const KEY_MENU: u32 = 0x11_0011;
+/// `SecondaryPress`'s `x` from a writer that says when the button is let go (`oscar_desktop::protocol::SECONDARY_HELD`).
+pub const SECONDARY_HELD: i32 = 1;
 /// The modifier bits a `Key` record may carry: shift, control, alt, super and caps lock.
 pub const MODS: u8 = 0x1f;
 pub const MAX_CONTACTS: usize = 16;
@@ -62,6 +66,7 @@ pub enum Record {
     Key { usage: u8, code: u32, state: KeyState, mods: u8 },
     /// The keyboard's whole state, as a boot report has it.
     KeyboardState { modifiers: u8, keys: [u8; 6] },
+    /// The mouse's other button: `x` is `SECONDARY_HELD` and `y` zero. `SECONDARY_RELEASE` follows.
     SecondaryPress { x: i32, y: i32 },
     Gamepad { buttons: u32, axes: [i16; 6] },
     /// A key moved, as a USB HID keyboard usage, with a report's modifier byte.
@@ -73,6 +78,10 @@ pub enum Record {
     /// First on each run: what this writer's earlier runs held is let go.
     SeatReset,
 }
+
+/// The mouse's other button let go. A key, as the back and forward buttons are, because a window server from before this
+/// must be able to read it: what it can't read ends it, and a driver may be newer than the session it restarts in.
+pub const SECONDARY_RELEASE: Record = Record::Key { usage: 0, code: KEY_MENU, state: KeyState::Release, mods: 0 };
 
 /// A writer's id on the seat, the same on every run: FNV-1a of a name unique among the seat's writers. Never 0, which
 /// is a writer that doesn't say.
@@ -202,6 +211,8 @@ pub struct Seat {
     reset_pending: bool,
     down: bool,
     secondary: bool,
+    /// The window server has the other button's press and not yet its release.
+    secondary_sent: bool,
     /// The back and forward buttons.
     sides: u8,
     /// The modifier keys, as a report has them.
@@ -218,6 +229,7 @@ pub fn trace_code(record: &Record) -> u32 {
     use dross_abi::trace::*;
     let key = |usage: u8, state: KeyState| KIND_KEY << 16 | usage as u32 | if state == KeyState::Release { RELEASE } else { 0 };
     match *record {
+        SECONDARY_RELEASE => KIND_BUTTON << 16 | 2 | RELEASE,
         Record::SeatKey { usage, state, .. } | Record::Key { usage, state, .. } => key(usage, state),
         Record::SeatMotion { down, .. } => KIND_MOTION << 16 | down as u32,
         Record::Pointer { down, .. } => KIND_POINTER << 16 | down as u32,
@@ -238,6 +250,7 @@ impl Seat {
             reset_pending: true,
             down: false,
             secondary: false,
+            secondary_sent: false,
             sides: 0,
             modifiers: 0,
             pending_keyboard: None,
@@ -367,9 +380,13 @@ impl Seat {
     fn buttons(&mut self, buttons: u8) {
         let secondary = buttons & 2 != 0;
         if secondary && !self.secondary {
-            self.send(Record::SecondaryPress { x: 0, y: 0 });
+            self.release_secondary();
+            self.secondary_sent |= self.write(&Record::SecondaryPress { x: SECONDARY_HELD, y: 0 }).is_ok();
         }
         self.secondary = secondary;
+        if !secondary {
+            self.release_secondary();
+        }
         let sides = buttons & (BACK | FORWARD);
         for (button, code) in [(BACK, KEY_BACK), (FORWARD, KEY_FORWARD)] {
             if (sides ^ self.sides) & button != 0 {
@@ -378,6 +395,13 @@ impl Seat {
             }
         }
         self.sides = sides;
+    }
+
+    /// Says the other button was let go, if its press was said; a full channel hears it later (`flush`).
+    fn release_secondary(&mut self) {
+        if self.secondary_sent && self.write(&SECONDARY_RELEASE).is_ok() {
+            self.secondary_sent = false;
+        }
     }
 
     /// A gamepad's buttons and axes, kept until the channel takes them.
@@ -397,6 +421,7 @@ impl Seat {
         let releases = [
             keyboard.then_some(Record::KeyboardState { modifiers: 0, keys: [0; 6] }),
             mouse.then_some(Record::SeatMotion { dx: 0, dy: 0, down: false }),
+            (mouse && self.secondary_sent).then_some(SECONDARY_RELEASE),
         ];
         for record in releases.into_iter().flatten() {
             loop {
@@ -410,6 +435,8 @@ impl Seat {
         }
         if mouse {
             self.down = false;
+            self.secondary = false;
+            self.secondary_sent = false;
         }
         Ok(())
     }
@@ -432,7 +459,11 @@ impl Seat {
     /// Sends what a full channel held back; when to try again, if anything is still waiting.
     pub fn flush(&mut self) -> Option<u64> {
         self.flush_keyboard();
+        if !self.secondary {
+            self.release_secondary();
+        }
         let waiting = self.reset_pending
+            || (self.secondary_sent && !self.secondary)
             || self.pending_keyboard.is_some()
             || self.pending_gamepad.is_some()
             || !self.pending_touch.is_empty();

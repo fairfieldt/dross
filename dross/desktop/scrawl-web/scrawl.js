@@ -28,7 +28,7 @@ const browser={
     destroy(id){windows.get(id)?.wrapper?.remove();windows.delete(id);targets.delete(id);if(active===id){active=0;queueMicrotask(()=>{activate(0);wasm.focus(0,1);tick()})}},
     paint(id,p,w,h){const c=windows.get(id)?.canvas;if(!c)return;if(c.width!==w)c.width=w;if(c.height!==h)c.height=h;const pixels=new Uint32Array(wasm.memory.buffer,p,w*h),image=new ImageData(w,h),rgba=new Uint32Array(image.data.buffer);for(let i=0;i<pixels.length;i++){const x=pixels[i];rgba[i]=0xff000000|((x&0xff)<<16)|(x&0xff00)|((x>>>16)&0xff)}c.getContext('2d').putImageData(image,0,0)},
     title(id,p,n){const t=read(p,n);if(!id)document.title=t;else if(windows.get(id)?.label)windows.get(id).label.textContent=t},
-    cursor(id,k){const c=windows.get(id)?.canvas;if(c)c.style.cursor=['default','text','pointer','ew-resize','ns-resize'][k]||'default'},
+    cursor(id,k){const c=windows.get(id)?.canvas;if(c)c.style.cursor=['default','text','pointer','ew-resize','ns-resize','none'][k]||'default'},
     choose_file(){file.value='';file.click()},
     choose_name(p,n){const name=prompt('Download Markdown as:',read(p,n));if(name)queueMicrotask(()=>{send(name,'save_as');activate(0)})},
     download(p,n,t,len){try{const name=read(p,n),data=new Uint8Array(wasm.memory.buffer,t,len).slice(),url=URL.createObjectURL(new Blob([data],{type:'text/markdown;charset=utf-8'})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),10000);return 1}catch(error){console.error(error);return 0}},

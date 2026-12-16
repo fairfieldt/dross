@@ -1,7 +1,7 @@
 //! What the window server does with a seat's input before its own policy sees it, the same for every seat: where the
 //! pointer is, how fast it moves and which way content scrolls, and key repeat. No clock: the caller passes `now`, in
 //! nanoseconds.
-use crate::protocol::{Input, Key, KeyState, Message, Mods, Packet, TouchPhase, TouchPoint};
+use crate::protocol::{Input, Key, KeyState, Message, Mods, Packet, SECONDARY_HELD, TouchPhase, TouchPoint};
 use alloc::vec::Vec;
 
 pub const DEFAULT_REPEAT_DELAY_MS: u32 = 500;
@@ -23,6 +23,9 @@ pub struct SeatPointer {
     speed: u8,
     natural: bool,
 }
+/// How a seat says the mouse's other button was let go, beside the back and forward buttons, which are keys too.
+const SECONDARY_RELEASE: Input = Input::Key { usage: 0, logical: Key::Menu, state: KeyState::Release, mods: Mods(0) };
+
 /// What a seat sent that isn't its input.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NotInput;
@@ -90,6 +93,7 @@ impl SeatPointer {
                 y: 0,
                 delta: if self.natural { delta.saturating_neg() } else { delta },
             },
+            Message::Input(SECONDARY_RELEASE) => Input::SecondaryRelease { x: 0, y: 0 },
             Message::Input(input) => input,
             _ => return Err(NotInput),
         }))
@@ -184,6 +188,8 @@ struct Held {
     keyboard: bool,
     /// The pointer's button, as the writer last sent it.
     pointer: bool,
+    /// The other button, if the writer says when it's let go.
+    secondary: bool,
     /// The last `Gamepad` wasn't at rest.
     gamepad: bool,
     /// Touch devices with contacts down, and the time of their last frame.
@@ -194,6 +200,8 @@ struct Held {
 impl Held {
     fn note(&mut self, message: &Message) {
         match *message {
+            Message::Input(Input::SecondaryPress { x, .. }) => self.secondary = x == SECONDARY_HELD,
+            Message::Input(SECONDARY_RELEASE) => self.secondary = false,
             Message::Input(Input::SeatKey { usage, state, .. }) => match state {
                 KeyState::Press if !self.keys.contains(&usage) && self.keys.len() < MAX_HELD => self.keys.push(usage),
                 KeyState::Release => self.keys.retain(|held| *held != usage),
@@ -244,6 +252,9 @@ impl Held {
         }
         if core::mem::take(&mut self.pointer) {
             send(Message::SeatMotion { dx: 0, dy: 0, down: false });
+        }
+        if core::mem::take(&mut self.secondary) {
+            send(Message::Input(SECONDARY_RELEASE));
         }
         for usage in self.keys.drain(..) {
             send(Message::Input(Input::SeatKey { usage, state: KeyState::Release, modifiers: 0 }));
@@ -473,6 +484,7 @@ mod tests {
             seat_key(5, KeyState::Release),
             Message::Input(Input::KeyboardState { modifiers: 2, keys: [4, 0, 0, 0, 0, 0] }),
             Message::SeatMotion { dx: 1, dy: 0, down: true },
+            Message::Input(Input::SecondaryPress { x: SECONDARY_HELD, y: 0 }),
             Message::Input(back),
             Message::Input(Input::Gamepad { buttons: 1, axes: [0; 6] }),
             Message::Input(frame),
@@ -483,11 +495,12 @@ mod tests {
         // Another writer's key, which its own runs alone release.
         take(&mut w, from(mtp, 1, seat_key(6, KeyState::Press)));
         let (reset, out) = take(&mut w, from(usb, 2, Message::SeatReset));
-        assert_eq!(reset, Some(Reset { writer: usb, run: 2, released: 7 }));
+        assert_eq!(reset, Some(Reset { writer: usb, run: 2, released: 8 }));
         // Key 5 was released already.
         assert_eq!(out, vec![
             Message::Input(Input::TouchFrame { device: 3, time: 40, count: 0, contacts: [TouchPoint::default(); 16], cancel: true }),
             Message::SeatMotion { dx: 0, dy: 0, down: false },
+            Message::Input(SECONDARY_RELEASE),
             seat_key(4, KeyState::Release),
             seat_key(0xe1, KeyState::Release),
             Message::Input(Input::Key { usage: 0, logical: Key::Back, state: KeyState::Release, mods: Mods(0) }),
@@ -497,6 +510,22 @@ mod tests {
         // Nothing is let go twice, and the other writer still holds its key.
         assert_eq!(take(&mut w, from(usb, 3, Message::SeatReset)).1, vec![]);
         assert_eq!(take(&mut w, from(mtp, 2, Message::SeatReset)).1, vec![seat_key(6, KeyState::Release)]);
+    }
+
+    #[test]
+    fn the_other_button_is_released_once_and_only_for_a_writer_that_says_so() {
+        let press = |x| Message::Input(Input::SecondaryPress { x, y: 0 });
+        let mut w = SeatWriters::default();
+        // Let go by the writer itself, and a click from a driver that says nothing more: nothing is left held.
+        for message in [press(SECONDARY_HELD), Message::Input(SECONDARY_RELEASE), press(0)] {
+            take(&mut w, from(7, 1, message));
+        }
+        assert_eq!(w.close(|_| panic!("nothing is held")), 0);
+        // The window server hears the key as the button.
+        let mut p = SeatPointer::new(100, 80);
+        assert_eq!(p.input(Message::Input(SECONDARY_RELEASE)), Ok(Some(Input::SecondaryRelease { x: 0, y: 0 })));
+        let menu = Input::SeatKey { usage: 0x65, state: KeyState::Release, modifiers: 0 };
+        assert_eq!(p.input(Message::Input(menu)), Ok(Some(menu)), "the keyboard's own menu key is a key");
     }
 
     #[test]

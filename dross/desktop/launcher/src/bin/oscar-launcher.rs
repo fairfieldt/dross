@@ -46,7 +46,7 @@ use dross_rt::{
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
     LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APP, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
-    LAUNCHER_ADJUSTS, LAUNCHER_CONNECT_SYSTEM, LAUNCHER_POWER_KEY, LAUNCHER_SURFACES,
+    LAUNCHER_ADJUSTS, LAUNCHER_CONNECT_SYSTEM, LAUNCHER_POINTER, LAUNCHER_POWER_KEY, LAUNCHER_SURFACES,
 };
 use oscar_intl::Intl;
 use oscar_launcher::{Decision, HEIGHT, Launcher, MenuAction, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, POWER_HEIGHT, POWER_TOUCH_HEIGHT, POWER_WIDTH, Permission, PowerDialog, Program, Reach, WIDTH, app_line, m, menu_actions};
@@ -418,6 +418,9 @@ struct Desktop<'a> {
     window_surfaces: Option<u32>,
     /// The window server tells a client that asks what it adjusted (LAUNCHER_ADJUSTS); programs get `window-adjusted`.
     window_adjusts: bool,
+    /// The window server can hide the pointer and says when the mouse's other button is let go (LAUNCHER_POINTER);
+    /// programs get `window-pointer`.
+    window_pointer: bool,
     stopping: bool,
     /// Init asked this run to stop with a next run to follow (a restart, a shipped build): the programs go on, handed
     /// to that run (`hand_over`), rather than being ended.
@@ -1305,6 +1308,9 @@ impl Desktop<'_> {
         }
         if self.window_adjusts {
             boot = boot.value("window-adjusted", "1");
+        }
+        if self.window_pointer {
+            boot = boot.value("window-pointer", "1");
         }
         // A view of the audio service alone, through which the program connects for its streams, and again after the
         // service restarts (audiod::playback). The broker holds it, so it outlives this launcher's run too.
@@ -2346,6 +2352,8 @@ impl Desktop<'_> {
             self.window_surfaces = Some(u32::from_le_bytes(count));
         } else if message == LAUNCHER_ADJUSTS {
             self.window_adjusts = true;
+        } else if message == LAUNCHER_POINTER {
+            self.window_pointer = true;
         } else if let Some(command) = message.strip_prefix(LAUNCHER_OPEN)
             && let Ok(command) = core::str::from_utf8(command)
         {
@@ -2615,6 +2623,7 @@ fn main(bootstrap: Handle) -> i32 {
         published: Vec::new(),
         window_surfaces: None,
         window_adjusts: false,
+        window_pointer: false,
         stopping: false,
         b: &b,
         grants,

@@ -141,6 +141,10 @@ fn in_window(input: Input, dx: i32, dy: i32) -> Input {
             let (x, y) = at(x, y);
             Input::SecondaryPress { x, y }
         }
+        Input::SecondaryRelease { x, y } => {
+            let (x, y) = at(x, y);
+            Input::SecondaryRelease { x, y }
+        }
         other => other,
     }
 }

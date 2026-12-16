@@ -13,7 +13,7 @@ mod platform;
 mod wsi;
 
 use dross_rt::bootstrap::Bootstrap;
-use oscar_desktop::protocol::UNDERSTANDS_ADJUSTED;
+use oscar_desktop::protocol::{UNDERSTANDS_ADJUSTED, UNDERSTANDS_SECONDARY};
 use oscar_desktop_native::window::Window;
 use oscar_quake::data;
 use std::ffi::{CString, c_char, c_int};
@@ -65,12 +65,14 @@ fn main() {
     let b = bootstrap();
     let width = b.value_u64("width").map_or(WIDTH, |w| w as u32);
     let height = b.value_u64("height").map_or(HEIGHT, |h| h as u32);
-    let understands = if b.value("window-adjusted").is_some() { UNDERSTANDS_ADJUSTED } else { 0 };
+    let pointer = b.value("window-pointer").is_some();
+    let understands = if b.value("window-adjusted").is_some() { UNDERSTANDS_ADJUSTED } else { 0 }
+        | if pointer { UNDERSTANDS_SECONDARY } else { 0 };
     let window = Window::open_reading(b.handle("window").expect("window capability"), width, height, "Quake", understands)
         .expect("Quake window");
     // The server may have made it fit the screen.
     let (width, height) = window.dimensions();
-    platform::install(window, b.value_u64("window-surfaces").map(|n| n as u32));
+    platform::install(window, b.value_u64("window-surfaces").map(|n| n as u32), pointer);
     if let Some(view) = b.handle("audio-view") {
         audio::install(view);
     }

@@ -39,6 +39,13 @@ pub enum Fault {
 
 /// `Understands` bit: the client reads `Adjusted`.
 pub const UNDERSTANDS_ADJUSTED: u32 = 1;
+/// `Understands` bit: the client reads `Input::SecondaryRelease`, so it can tell a held button from a click. A server
+/// that sends it says so (launcher value `window-pointer`): from another, a press is all there is.
+pub const UNDERSTANDS_SECONDARY: u32 = 2;
+
+/// `Input::SecondaryPress`'s `x` from a seat whose writer also says when the button is let go. Zero, from a driver from
+/// before this, is a click: nothing more comes of it.
+pub const SECONDARY_HELD: i32 = 1;
 
 /// What the server changed in a client's request to fit the screen (`Message::Adjusted`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +69,9 @@ pub enum Cursor {
     ResizeHorizontal,
     /// Over something that drags up and down.
     ResizeVertical,
+    /// None, for a program that draws its own. Only the window's content goes without: its frame has the arrow. Sent
+    /// only to a server that has said it takes it (launcher value `window-pointer`): an older one ends the client.
+    Hidden,
 }
 
 /// What a key means on the user's layout. `Input::Key`'s `usage` says which key it physically is.
@@ -200,8 +210,15 @@ pub enum Input {
         delta: i32,
     },
     /// The mouse's other button was pressed, usually to ask for a context menu. From the seat, `x`
-    /// and `y` are zero; a window hears where the pointer is on it.
+    /// is zero or `SECONDARY_HELD` and `y` is zero; a window hears where the pointer is on it.
     SecondaryPress {
+        x: i32,
+        y: i32,
+    },
+    /// The button was let go: to the window its press went to, wherever the pointer is now, and only if the client
+    /// `UNDERSTANDS_SECONDARY`. Until then that window hears the pointer's moves. A seat says it with the release of a
+    /// `Key::Menu` that has no physical key (`seat::SeatPointer`), which a server from before this can read.
+    SecondaryRelease {
         x: i32,
         y: i32,
     },
@@ -506,6 +523,7 @@ fn cursor_code(cursor: Cursor) -> u8 {
         Cursor::Hand => 2,
         Cursor::ResizeHorizontal => 3,
         Cursor::ResizeVertical => 4,
+        Cursor::Hidden => 5,
     }
 }
 fn title_valid(title: &str) -> bool {
@@ -713,6 +731,11 @@ impl Packet {
                 put(&mut p, *x as u32);
                 put(&mut p, *y as u32);
                 25
+            }
+            Message::Input(Input::SecondaryRelease { x, y }) => {
+                put(&mut p, *x as u32);
+                put(&mut p, *y as u32);
+                53
             }
             Message::ClipboardOffer { len } => {
                 put(&mut p, *len);
@@ -1090,6 +1113,10 @@ impl Packet {
                 x: get(p, 0)? as i32,
                 y: get(p, 4)? as i32,
             }),
+            (53, 8) => Message::Input(Input::SecondaryRelease {
+                x: get(p, 0)? as i32,
+                y: get(p, 4)? as i32,
+            }),
             (22, 4) => Message::ClipboardOffer {
                 len: get(p, 0)?,
             },
@@ -1158,6 +1185,7 @@ impl Packet {
                 2 => Cursor::Hand,
                 3 => Cursor::ResizeHorizontal,
                 4 => Cursor::ResizeVertical,
+                5 => Cursor::Hidden,
                 _ => return Err(Fault::Malformed),
             }),
             (38, n) if n >= 12 => {

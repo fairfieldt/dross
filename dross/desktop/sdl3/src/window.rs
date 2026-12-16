@@ -3,7 +3,7 @@ use crate::input::{Event, Translator};
 use dross_rt::Error;
 use oscar_desktop::{
     canvas::{Canvas, Rect, char_w},
-    protocol::{Input, TouchPhase},
+    protocol::{Cursor, Input, Message, TouchPhase},
 };
 use oscar_desktop_native::window::{Event as WindowEvent, Window};
 use std::{
@@ -26,17 +26,21 @@ const FRAME_WAIT: Duration = Duration::from_millis(100);
 struct Platform {
     window: Window,
     translator: Translator,
+    /// The window server can hide the pointer.
+    hides: bool,
 }
 
 /// Any thread may be here. Nothing in SDL is called while this is held.
 static PLATFORM: Mutex<Option<Platform>> = Mutex::new(None);
 
-/// Gives SDL the program's window. Call once, before SDL.
-pub fn install(mut window: Window) {
+/// Gives SDL the program's window. Call once, before SDL. `pointer` is whether the launcher gave `window-pointer`, and
+/// the window was opened with `UNDERSTANDS_SECONDARY`: the program can hide the pointer, and the right button can be held.
+pub fn install(mut window: Window, pointer: bool) {
     let _ = window.set_resizable(MIN_SIZE.0, MIN_SIZE.1);
     *PLATFORM.lock().unwrap() = Some(Platform {
         window,
-        translator: Translator::default(),
+        translator: Translator::new(pointer),
+        hides: pointer,
     });
     std::thread::spawn(|| {
         loop {
@@ -89,6 +93,7 @@ impl Platform {
             Input::KeyboardState { modifiers, keys } => self.translator.keyboard(modifiers, keys),
             Input::Pointer { x, y, down } => self.translator.pointer(x, y, down),
             Input::SecondaryPress { x, y } => self.translator.secondary_press(x, y),
+            Input::SecondaryRelease { x, y } => self.translator.secondary_release(x, y),
             Input::Wheel { delta, .. } => self.translator.events.push_back(Event::Wheel(delta)),
             Input::Touch {
                 phase: TouchPhase::Cancel,
@@ -247,5 +252,16 @@ unsafe extern "C" fn oscar_sdl_title(title: *const c_char) {
     let title = unsafe { CStr::from_ptr(title) }.to_string_lossy();
     with(|p| {
         let _ = p.window.set_title(&title);
+    });
+}
+
+/// Shows the pointer over the window, or hides it for a program that draws its own.
+#[unsafe(no_mangle)]
+extern "C" fn oscar_sdl_show_pointer(shown: bool) {
+    with(|p| {
+        if p.hides {
+            let cursor = if shown { Cursor::Arrow } else { Cursor::Hidden };
+            let _ = p.window.send_message(Message::SetCursor(cursor));
+        }
     });
 }
