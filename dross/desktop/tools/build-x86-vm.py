@@ -150,7 +150,8 @@ def main():
     (tree / 'home/README.txt').write_text('Files saved here stay on this virtual disk across VM restarts.\n')
     disk = out / 'data.img'
     disk.unlink(missing_ok=True)
-    run([sys.executable, 'linux/mkroot.py', disk, '1024', tree])
+    # Room for a game's own files (Diablo II's are 1.6 GB). The image is sparse.
+    run([sys.executable, 'linux/mkroot.py', disk, '4096', tree])
 
     def artifact(path):
         with path.open('rb') as source:
