@@ -29,6 +29,18 @@ compile_error!(
     "the one-use VAIO CMS banner-write authority was consumed and retired; a new candidate needs a new reviewed patch"
 );
 
+dross_rt::main!(main);
+
+#[cfg(not(target_arch = "x86"))]
+fn main(_: dross_rt::Handle) -> i32 {
+    dross_rt::println!("transmeta-romctl: for the 32-bit PC only");
+    1
+}
+
+#[cfg(target_arch = "x86")]
+use tool::main;
+#[cfg(target_arch = "x86")]
+mod tool {
 use alloc::{format, string::String, vec::Vec};
 use core::{
     fmt::Write,
@@ -52,8 +64,6 @@ use pcid::transmeta_flash::FirstWriteError;
 #[cfg(any(feature = "vaio-cms-flash-write", feature = "vaio-cms-flash-rollback"))]
 use pcid::transmeta_flash::{ByteFlash, Engine as FlashEngine, PollOperation};
 use sha2::{Digest, Sha256};
-
-dross_rt::main!(main);
 
 const CONFIG_ADDRESS: u16 = 0;
 const CONFIG_DATA: u16 = 4;
@@ -2641,7 +2651,7 @@ fn writer_operation(operation: &str) -> bool {
             && operation == "rollback-guard")
 }
 
-fn main(handle: Handle) -> i32 {
+pub fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("transmeta-romctl bootstrap");
     let _ = sys::close(handle);
     match run(&boot) {
@@ -2670,4 +2680,5 @@ fn main(handle: Handle) -> i32 {
             1
         }
     }
+}
 }

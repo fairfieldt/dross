@@ -7,6 +7,18 @@
 #![no_main]
 extern crate alloc;
 
+dross_rt::main!(main);
+
+#[cfg(not(target_arch = "x86"))]
+fn main(_: dross_rt::Handle) -> i32 {
+    dross_rt::println!("transmeta-observe: for the 32-bit PC only");
+    1
+}
+
+#[cfg(target_arch = "x86")]
+use tool::main;
+#[cfg(target_arch = "x86")]
+mod tool {
 use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write;
 use dross_rt::{
@@ -22,8 +34,6 @@ use dross_rt::{
     },
     sys,
 };
-
-dross_rt::main!(main);
 
 const CONFIG_ADDRESS: u16 = 0;
 const CONFIG_DATA: u16 = 4;
@@ -303,7 +313,7 @@ fn run(boot: &Bootstrap) -> Result<(), String> {
     Ok(())
 }
 
-fn main(handle: Handle) -> i32 {
+pub fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("transmeta-observe bootstrap");
     let _ = sys::close(handle);
     match run(&boot) {
@@ -313,4 +323,5 @@ fn main(handle: Handle) -> i32 {
             1
         }
     }
+}
 }
