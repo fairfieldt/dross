@@ -396,3 +396,20 @@ in_addr_t inet_addr (const char *text)
 		return INADDR_NONE;
 	return htonl (a << 24 | b << 16 | c << 8 | d);
 }
+
+/* Experiment: log each array index out of its declared bounds once, and go on. */
+struct oob_location { const char *file; unsigned line, column; };
+struct oob_type { unsigned short kind, info; char name[]; };
+struct oob_data { struct oob_location location; const struct oob_type *array, *index; };
+static void oob_report (struct oob_data *data, unsigned long index)
+{
+	if (data->location.column == 0xffffffffu)
+		return;
+	unsigned column = data->location.column;
+	data->location.column = 0xffffffffu;
+	const char *file = data->location.file, *source = strstr (file, "Source/");
+	fprintf (stderr, "oscar-diablo2: bounds: %s:%u:%u index %ld into %s\n", source ? source : file,
+			 data->location.line, column, (long)index, data->array->name);
+}
+void __ubsan_handle_out_of_bounds (struct oob_data *data, unsigned long index) { oob_report (data, index); }
+void __ubsan_handle_out_of_bounds_abort (struct oob_data *data, unsigned long index) { oob_report (data, index); }

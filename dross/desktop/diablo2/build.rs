@@ -103,6 +103,7 @@ fn main() {
         .define("NDEBUG", None)
         .define("_GNU_SOURCE", None)
         .warnings(false);
+    base.flag("-fsanitize=array-bounds").flag("-fsanitize-recover=array-bounds");
     let mut cxx = base.clone();
     cxx.cpp(true).cpp_link_stdlib(None).std("gnu++17");
     for flag in [
