@@ -13,6 +13,8 @@ SDL 3 is [../sdl3](../sdl3/README.md)'s, under the zlib license.
 
 - `d2_platform.h`: `AtlThrowImpl` traps instead of throwing. Native programs are built without C++ exceptions, and the
   game's Linux build never catches this one.
+- `KernelMemory.cpp`: what is mapped is asked of the kernel (`src/memory.rs`), not read from `/proc/self/maps`. The game
+  halts on a quest function it can't see mapped.
 - `SkillsServer.cpp`, `QUESTS.inline.h`, `PlayerMsg.inline.h`: three `inline` functions that other files call are marked
   `used`. An optimised build otherwise leaves them out of the file that defines them.
 

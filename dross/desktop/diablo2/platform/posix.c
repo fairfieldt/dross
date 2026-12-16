@@ -51,6 +51,7 @@ extern int od_mkdir (const char *path);
 extern int od_rmdir (const char *path);
 extern int od_unlink (const char *path);
 extern int od_modified (int fd, int64_t seconds, uint32_t nanoseconds);
+extern int od_space (uint64_t *total, uint64_t *available);
 extern int od_list (const char *path, void *context, void (*emit) (void *context, const char *name, size_t length, int directory));
 
 static int64_t result (int64_t value)
@@ -167,10 +168,14 @@ int statfs (const char *path, struct statfs *out)
 {
 	if (access (path, F_OK) != 0)
 		return -1;
+	uint64_t total, available;
+	int status = od_space (&total, &available);
+	if (status < 0)
+		return fail (-status);
 	memset (out, 0, sizeof (*out));
 	out->f_bsize = out->f_frsize = 4096;
-	out->f_blocks = 4u << 20;
-	out->f_bfree = out->f_bavail = 2u << 20;
+	out->f_blocks = total / 4096;
+	out->f_bfree = out->f_bavail = available / 4096;
 	out->f_namelen = NAME_MAX;
 	return 0;
 }

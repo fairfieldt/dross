@@ -1,5 +1,6 @@
 //! The game's open files and directories, for `platform/posix.c`: the folder the launcher grants as `files`, through
 //! std::fs. A negative answer is an errno.
+use dross_rt::deadline::Deadline;
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
     fs::{File, FileTimes, OpenOptions},
@@ -339,4 +340,21 @@ unsafe extern "C" fn od_list(
         };
     }
     0
+}
+
+/// The size of the volume the folder is on, and how much of it is free, in bytes.
+///
+/// # Safety
+/// The pointers are writable.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn od_space(total: *mut u64, free: *mut u64) -> c_int {
+    let deadline = Deadline::from_now(dross_rt::deadline::Duration::from_secs(30));
+    match dross_host::files(deadline).and_then(|mut folder| folder.space("", deadline)) {
+        Ok(space) => {
+            // SAFETY: the caller's.
+            unsafe { (*total, *free) = (space.total_bytes, space.free_bytes) };
+            0
+        }
+        Err(_) => -5,
+    }
 }

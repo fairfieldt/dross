@@ -16,6 +16,14 @@ CHANGES = [
     ('Source/D2Headers/d2_platform.h',
      '[[noreturn]] __attribute__((noinline)) inline void __stdcall AtlThrowImpl(HRESULT hr) { throw CAtlException(hr); }',
      '[[noreturn]] __attribute__((noinline)) inline void __stdcall AtlThrowImpl(HRESULT) { __builtin_trap(); }'),
+    # What's mapped comes from the kernel (src/memory.rs): there is no /proc here.
+    ('Source/StormMac/Win32Posix/KernelMemory.cpp',
+     'bool HostRegion(uintptr_t nAddress, uintptr_t* pnStart, uintptr_t* pnEnd, int* pnProt) {\n'
+     '    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);\n',
+     'extern "C" bool od_region(uintptr_t nAddress, uintptr_t* pnStart, uintptr_t* pnEnd, int* pnProt);\n'
+     'bool HostRegion(uintptr_t nAddress, uintptr_t* pnStart, uintptr_t* pnEnd, int* pnProt) {\n'
+     '    return od_region(nAddress, pnStart, pnEnd, pnProt);\n'
+     '    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);\n'),
     # Inline functions other files call: an optimised build leaves them out where they're defined.
     ('Source/D2Game/Skills/SkillsServer.cpp', 'inline int32_t __fastcall CalcPerDelayInterval(',
      '__attribute__((used)) inline int32_t __fastcall CalcPerDelayInterval('),

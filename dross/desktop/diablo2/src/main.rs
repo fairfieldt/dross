@@ -4,6 +4,7 @@
 //! Bootstrap: `window`, and values `width` and `height`; `files`, the user's Diablo2 folder, which holds the player's
 //! own MPQ archives and gets the saves and settings; and `audio-view`, without which the game is silent.
 mod files;
+mod memory;
 
 use oscar_desktop::protocol::UNDERSTANDS_ADJUSTED;
 use oscar_desktop_native::window::Window;
