@@ -155,6 +155,10 @@ static bool DROSS_ShowCursor (SDL_Cursor *cursor)
 	return true;
 }
 
+/* The server keeps a held button's moves and release with the window it was pressed in. SDL has to be told, or it
+   takes the pointer to have left, and throws a release outside the window away. */
+static bool DROSS_CaptureMouse (SDL_Window *window) { return true; }
+
 static void DROSS_FreeCursor (SDL_Cursor *cursor) { SDL_free (cursor); }
 
 static bool DROSS_VideoInit (SDL_VideoDevice *_this)
@@ -170,6 +174,7 @@ static bool DROSS_VideoInit (SDL_VideoDevice *_this)
 	SDL_AddKeyboard (SDL_DEFAULT_KEYBOARD_ID, NULL);
 	SDL_AddMouse (SDL_DEFAULT_MOUSE_ID, NULL);
 	mouse->ShowCursor = DROSS_ShowCursor;
+	mouse->CaptureMouse = DROSS_CaptureMouse;
 	mouse->FreeCursor = DROSS_FreeCursor;
 	SDL_SetDefaultCursor (SDL_calloc (1, sizeof (SDL_Cursor)));
 	return true;
