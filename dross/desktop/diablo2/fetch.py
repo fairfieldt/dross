@@ -24,6 +24,10 @@ CHANGES = [
      'bool HostRegion(uintptr_t nAddress, uintptr_t* pnStart, uintptr_t* pnEnd, int* pnProt) {\n'
      '    return od_region(nAddress, pnStart, pnEnd, pnProt);\n'
      '    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);\n'),
+    # The game's loops wait for their next tick (25 a second) with Sleep(0), which would keep a processor busy.
+    ('Source/StormMac/Win32Posix/KernelThreads.cpp',
+     '    if (dwMilliseconds == 0) {\n        sched_yield();\n        return;\n    }\n',
+     '    if (dwMilliseconds == 0) {\n        dwMilliseconds = 1;\n    }\n'),
     # Inline functions other files call: an optimised build leaves them out where they're defined.
     ('Source/D2Game/Skills/SkillsServer.cpp', 'inline int32_t __fastcall CalcPerDelayInterval(',
      '__attribute__((used)) inline int32_t __fastcall CalcPerDelayInterval('),

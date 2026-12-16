@@ -15,6 +15,7 @@ SDL 3 is [../sdl3](../sdl3/README.md)'s, under the zlib license.
   game's Linux build never catches this one.
 - `KernelMemory.cpp`: what is mapped is asked of the kernel (`src/memory.rs`), not read from `/proc/self/maps`. The game
   halts on a quest function it can't see mapped.
+- `KernelThreads.cpp`: `Sleep(0)` sleeps a millisecond. The game waits for its next tick, 25 a second, in loops of them.
 - `SkillsServer.cpp`, `QUESTS.inline.h`, `PlayerMsg.inline.h`: three `inline` functions that other files call are marked
   `used`. An optimised build otherwise leaves them out of the file that defines them.
 

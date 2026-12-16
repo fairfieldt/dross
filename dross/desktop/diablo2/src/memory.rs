@@ -11,7 +11,12 @@ const ACCESS: [(u32, c_int); 3] = [(rights::READ, 1), (rights::WRITE, 2), (right
 /// # Safety
 /// The pointers are writable.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn od_region(address: usize, start: *mut usize, end: *mut usize, access: *mut c_int) -> bool {
+unsafe extern "C" fn od_region(
+    address: usize,
+    start: *mut usize,
+    end: *mut usize,
+    access: *mut c_int,
+) -> bool {
     let Ok((memory, _, rest)) = sys::vm_memory(address as u64) else {
         return false;
     };
