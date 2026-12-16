@@ -20,14 +20,14 @@ The second command copies `DIRECTORY`, which holds the player's MPQ files, into 
 
 ## Data
 
-The launcher grants the folder `Diablo2` at the root of the user's files, and nothing else of theirs. The game needs
-`d2data.mpq`, `d2char.mpq`, `d2sfx.mpq`, `d2exp.mpq` and `patch_d2.mpq` there, about 840 MB; without one, the window
-says which is missing. `d2music.mpq`, `d2xmusic.mpq`, `d2speech.mpq` and `d2xtalk.mpq` add music and speech. Characters
-and settings are saved in the same folder.
+The launcher grants the folder `Diablo2` at the root of the user's files, and nothing else of theirs. The game won't
+start without `d2data.mpq`, `d2char.mpq`, `d2sfx.mpq`, `d2speech.mpq`, `d2music.mpq`, `d2exp.mpq`, `d2xmusic.mpq`,
+`d2xtalk.mpq`, `d2xvideo.mpq` and `patch_d2.mpq` there, about 1.6 GB; the window says which are missing. Characters are
+saved in `Save`, and settings in `Registry.ini`, in the same folder.
 
 ## Left out
 
-- Videos: the game skips them, so `d2video.mpq` and `d2xvideo.mpq` aren't used. They need FFmpeg.
+- Videos: the game skips them. They need FFmpeg.
 - Multiplayer: the program has no network. Upstream's sockets calls fail as they do with no network.
 - Holding the right mouse button, and hiding the system pointer over the game's own ([../sdl3](../sdl3/README.md)).
 

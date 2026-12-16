@@ -199,7 +199,8 @@ fn main() {
     let mut posix = base.clone();
     posix.std("gnu11").file("platform/posix.c");
 
-    println!("cargo:rustc-link-arg=--start-group");
+    // Whole: a file with nothing but constructors, which set up the game's lists, has no symbol to bring it in.
+    println!("cargo:rustc-link-arg=--whole-archive");
     for (name, mut build) in [
         ("d2entry", main),
         ("d2game", game),
@@ -215,11 +216,11 @@ fn main() {
             out.join(format!("lib{name}.a")).display()
         );
     }
+    println!("cargo:rustc-link-arg=--no-whole-archive");
     println!(
         "cargo:rustc-link-arg={}",
         env::var("OSCAR_NATIVE_CXX").unwrap()
     );
-    println!("cargo:rustc-link-arg=--end-group");
 }
 
 /// C and C++ for the native target go through the SDK's compiler (toolchain/mesa/compiler.py), as Quake's does.

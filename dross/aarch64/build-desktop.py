@@ -192,7 +192,8 @@ def main():
                              '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Packaged source']]:
                 subprocess.run(['git', *command], cwd=source_tree, env=git_env, check=True)
         (tree / 'home/README.txt').write_text('Files saved here stay on this virtual disk across VM restarts.\n')
-        run([sys.executable, 'linux/mkroot.py', str(disk), '4096' if display else '1024', str(tree)]
+        # Room for a game's own files (Diablo II's are 1.6 GB). The image is sparse.
+        run([sys.executable, 'linux/mkroot.py', str(disk), '4096', str(tree)]
             + ([str(tools_archive)] if tools_archive else []))
     manifest = {'source_sha': args.source_sha, 'platform': args.platform, 'profile': args.profile, 'geometry': display,
                 'git': git_manifest, 'tools': tools_manifest,

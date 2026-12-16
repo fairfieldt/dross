@@ -46,7 +46,7 @@ python3 aarch64/run-desktop.py /path/to/desktop
 The builder fetches the pinned Freedoom data itself. Mesa's cross-build
 also needs Ninja, flex, bison, llvm-strip and Python venv support, as its script documents.
 
-The VM uses four CPUs, 4 GiB RAM, hardware virtualization, a 1280×800 software display, and a persistent 1 GiB ext4
+The VM uses four CPUs, 4 GiB RAM, hardware virtualization, a 1280×800 software display, and a persistent 4 GiB ext4
 data disk. Rebuilding preserves an existing `data.img`. Terminal opens first; Super-Space opens the launcher for
 the ten-app software catalog (including Notepad, Scrawl, Six, Every Control,
 Oscar, webb3, Python and Doom). On macOS, Option is the guest's Super key: Option-Space opens the launcher

@@ -11,19 +11,23 @@ use std::ffi::{CString, c_char, c_int};
 
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 600;
-/// What the game can't start without. The rest are music, speech and videos.
-const ARCHIVES: [&str; 5] = [
+/// What the game won't start without: every archive but `d2video.mpq`, the first game's videos.
+const ARCHIVES: [&str; 10] = [
     "d2data.mpq",
     "d2char.mpq",
     "d2sfx.mpq",
+    "d2speech.mpq",
+    "d2music.mpq",
     "d2exp.mpq",
+    "d2xmusic.mpq",
+    "d2xtalk.mpq",
+    "d2xvideo.mpq",
     "patch_d2.mpq",
 ];
 
 unsafe extern "C" {
     /// The game's `main`; see `build.rs`.
     fn diablo2_main(argc: c_int, argv: *mut *mut c_char) -> c_int;
-    fn setenv(name: *const c_char, value: *const c_char, replace: c_int) -> c_int;
 }
 
 /// The archives missing from the folder, whatever case their names are in.
@@ -59,34 +63,37 @@ fn main() {
         understands,
     )
     .expect("Diablo II window");
-    oscar_sdl3::install(window);
-    if let Some(view) = b.handle("audio-view") {
-        oscar_sdl3::install_audio(view);
-    }
-    dross_c_runtime::link();
     let missing = missing();
     if !missing.is_empty() {
-        println!("oscar-diablo2: missing {}", missing.join(", "));
+        let missing = missing.join(", ");
+        println!("oscar-diablo2: missing {missing}");
+        oscar_sdl3::install(window);
         oscar_sdl3::show(&format!(
-            "Copy your Diablo II MPQ files to Diablo2 in your files. Missing: {}",
-            missing.join(", ")
+            "Copy your Diablo II MPQ files to the Diablo2 folder in your files. Missing: {missing}"
         ));
         return;
     }
-    // The folder is the game's installation, its saves and its settings (Win32Posix/KernelPaths.cpp).
+    // The folder is the game's installation, its saves and its settings (Win32Posix/KernelPaths.cpp), whose
+    // constructors read these.
     for (name, value) in [
-        (c"HOME", c"/"),
-        (c"XDG_DATA_HOME", c"/"),
-        (c"D2_INSTALL_DIR", c"/"),
-        (c"D2_MPQ_DIR", c"/"),
+        ("HOME", "/"),
+        ("TMPDIR", "/"),
+        ("D2_INSTALL_DIR", "/"),
+        ("D2_MPQ_DIR", "/"),
+        ("D2_REGISTRY", "/Registry.ini"),
     ] {
-        // SAFETY: C strings, before the game has a thread.
-        unsafe { setenv(name.as_ptr(), value.as_ptr(), 1) };
+        // SAFETY: there is no other thread yet.
+        unsafe { std::env::set_var(name, value) };
     }
     // Input and screenshots from a file, for a run with nobody at the keyboard (Win32Posix/UserScript.cpp).
     if std::fs::metadata("/script.txt").is_ok() {
         // SAFETY: as above.
-        unsafe { setenv(c"D2_POSIX_SCRIPT".as_ptr(), c"/script.txt".as_ptr(), 1) };
+        unsafe { std::env::set_var("D2_POSIX_SCRIPT", "/script.txt") };
+    }
+    dross_c_runtime::link();
+    oscar_sdl3::install(window);
+    if let Some(view) = b.handle("audio-view") {
+        oscar_sdl3::install_audio(view);
     }
     let arguments: Vec<CString> = std::env::args()
         .chain(["-w".into()])
