@@ -35,6 +35,14 @@ CHANGES = [
      '__attribute__((used)) inline D2BitBufferStrc * __fastcall GetQuestBitBuffer('),
     ('Source/D2Game/Player/PlayerMsg.inline.h', 'inline D2WaypointStrc * __fastcall GetWaypointsForCurrentDifficulty(',
      '__attribute__((used)) inline D2WaypointStrc * __fastcall GetWaypointsForCurrentDifficulty('),
+    # How long each of rain's four phases lasts: the table has two of its four numbers, and the game reads past its end.
+    # The other two are set beside it and nothing reads them. A zero there divides by zero as the rain fades.
+    ('Source/D2Client/Game/Env.cpp', 'static int gnWeatherRainParticleTimingMs[2] = {};',
+     'static int gnWeatherRainParticleTimingMs[4] = {};'),
+    ('Source/D2Client/Game/Env.cpp', '    gnWeatherRainTimingMin[0] = 0x1d4c;\n',
+     '    gnWeatherRainParticleTimingMs[2] = gnWeatherSplashSpawnIntervalMs;\n'
+     '    gnWeatherRainParticleTimingMs[3] = (int)gnWeatherSplashMaxCount;\n'
+     '    gnWeatherRainTimingMin[0] = 0x1d4c;\n'),
 ]
 
 

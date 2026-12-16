@@ -18,6 +18,8 @@ SDL 3 is [../sdl3](../sdl3/README.md)'s, under the zlib license.
 - `KernelThreads.cpp`: `Sleep(0)` sleeps a millisecond. The game waits for its next tick, 25 a second, in loops of them.
 - `SkillsServer.cpp`, `QUESTS.inline.h`, `PlayerMsg.inline.h`: three `inline` functions that other files call are marked
   `used`. An optimised build otherwise leaves them out of the file that defines them.
+- `Env.cpp`: the table of how long rain's four phases last gets its last two numbers. The game reads all four, and past
+  the end of the table found a zero, which ended it with a divide error on x86 as the first rain faded.
 
 `build.rs` has the source lists and definitions of upstream's `cmake/linux-modern.cmake`, which are to be compared when
 the pin moves. `platform/prelude.h` and `platform/include/execinfo.h` stand in for what glibc's and libstdc++'s headers
