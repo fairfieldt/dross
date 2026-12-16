@@ -55,7 +55,7 @@ impl Registers {
                 lr: r[30],
             }
         }
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
         {
             Self {
                 pc: r[32],
@@ -79,7 +79,7 @@ impl Registers {
         if self.pc & 3 != 0 {
             return Err(Error::InvalidArgs);
         }
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
         if self.pc & 1 != 0 {
             return Err(Error::InvalidArgs);
         }
@@ -91,7 +91,7 @@ impl Registers {
         {
             original.registers[13] = self.pc;
         }
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32"))]
         {
             original.registers[32] = self.pc;
         }
@@ -116,7 +116,7 @@ pub fn fault_kind(info: FaultInfo) -> Option<u32> {
             _ => None,
         }
     }
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     {
         match info.exception {
             1 | 5 | 7 | 12 | 13 | 15 => Some(MEMORY),

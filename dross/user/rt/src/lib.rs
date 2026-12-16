@@ -35,6 +35,9 @@ pub mod toolkit;
 pub use dross_abi::{Error, FOREVER};
 pub use sys::Handle;
 
+#[cfg(all(target_arch = "riscv32", feature = "runtime"))]
+mod atomic64;
+
 #[cfg(any(feature = "runtime", feature = "hosted"))]
 pub mod heap;
 

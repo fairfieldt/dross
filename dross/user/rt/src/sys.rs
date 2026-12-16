@@ -9,7 +9,7 @@ pub struct Handle(pub u32);
 
 pub type Result<T> = core::result::Result<T, Error>;
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64", all(target_arch = "aarch64", not(target_vendor = "apple")))))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64", target_arch = "riscv32", all(target_arch = "aarch64", not(target_vendor = "apple")))))]
 fn syscall(_: u64, _: [u64; 6]) -> Result<u64> {
     // Host builds of crates that use this (gpud-platform's dross backend) never run on dross.
     Err(Error::BadSyscall)
@@ -903,6 +903,37 @@ fn syscall(nr: u64, a: [u64; 6]) -> Result<u64> {
         inlateout("a0") a[0] => status, inlateout("a1") a[1] => value,
         in("a2") a[2], in("a3") a[3], in("a4") a[4], in("a5") a[5], options(nostack)); }
     if status == 0 { Ok(value) } else { Err(Error::from_status(status).unwrap_or(Error::BadSyscall)) }
+}
+/// RV32 native syscall ABI: six 64-bit arguments in caller-saved pairs (a0:a1, a2:a3, a4:a5, a6:t0, t1:t2, t3:t4),
+/// syscall number in a7, returning status in a0 and 64-bit value in a2:a1.
+#[cfg(target_arch = "riscv32")]
+#[inline(always)]
+fn syscall(nr: u64, a: [u64; 6]) -> Result<u64> {
+    let (status, lo, hi): (i32, u32, u32);
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            in("a7") (nr | dross_abi::NATIVE) as u32,
+            inlateout("a0") a[0] as u32 => status,
+            inlateout("a1") (a[0] >> 32) as u32 => lo,
+            inlateout("a2") a[1] as u32 => hi,
+            in("a3") (a[1] >> 32) as u32,
+            in("a4") a[2] as u32,
+            in("a5") (a[2] >> 32) as u32,
+            in("a6") a[3] as u32,
+            in("t0") (a[3] >> 32) as u32,
+            in("t1") a[4] as u32,
+            in("t2") (a[4] >> 32) as u32,
+            in("t3") a[5] as u32,
+            in("t4") (a[5] >> 32) as u32,
+            options(nostack),
+        );
+    }
+    if status == 0 {
+        Ok(((hi as u64) << 32) | (lo as u64))
+    } else {
+        Err(Error::from_status(status as i64).unwrap_or(Error::BadSyscall))
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]

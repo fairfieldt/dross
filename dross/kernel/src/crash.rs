@@ -57,7 +57,13 @@ pub fn user_fault(f: &Frame, address: u64, what: &str, outcome: &str) {
         let _ = write!(line, " {lr:#x}");
     }
     for _ in 0..FRAMES {
-        let record = if cfg!(target_arch = "riscv64") { fp.wrapping_sub(16) } else { fp };
+        let record = if cfg!(target_arch = "riscv64") {
+            fp.wrapping_sub(16)
+        } else if cfg!(target_arch = "riscv32") {
+            fp.wrapping_sub(8)
+        } else {
+            fp
+        };
         let Some(words) = p.aspace.peek_words(record, 2) else { break };
         let [previous, ret] = words[..] else { break };
         if ret == 0 {
@@ -89,7 +95,7 @@ pub fn fault_name(f: &Frame) -> &'static str {
     let n = f.fault_number();
     #[cfg(target_arch = "aarch64")]
     return describe_esr(n);
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     return describe_cause(n);
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     return match n {
@@ -126,7 +132,7 @@ pub fn describe_esr(esr: u64) -> &'static str {
 }
 
 /// RISC-V scause, as words.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub fn describe_cause(cause: u64) -> &'static str {
     match cause {
         0 => "instruction address misaligned",
@@ -147,34 +153,43 @@ pub fn describe_cause(cause: u64) -> &'static str {
 /// For a kernel panic, after its message: the words on this CPU's kernel stack that point into the kernel's code,
 /// innermost first, and where that code is (the image may run at another address than its ELF links it to).
 /// Reads only this CPU's own stack, through its bounds; never a lock.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32"))]
 pub fn kernel_stack(emit: &mut dyn FnMut(core::fmt::Arguments)) {
     unsafe extern "C" {
+        #[cfg(not(target_arch = "riscv32"))]
         static _start: u8;
+        #[cfg(target_arch = "riscv32")]
+        static __text_start: u8;
         static __text_end: u8;
     }
-    let (start, end) = (&raw const _start as u64, &raw const __text_end as u64);
-    let sp: u64;
+    #[cfg(not(target_arch = "riscv32"))]
+    let start = &raw const _start as usize as u64;
+    #[cfg(target_arch = "riscv32")]
+    let start = &raw const __text_start as usize as u64;
+    let end = &raw const __text_end as usize as u64;
+    let sp: usize;
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!("mov {}, sp", out(reg) sp);
     }
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     unsafe {
         core::arch::asm!("mv {}, sp", out(reg) sp);
     }
+    let sp = sp as u64;
     let stack = crate::cpu::this().stack;
     // On the panic stack (a kernel exception), the whole stack it came from.
     let from = if (stack.limit..stack.top).contains(&sp) { sp } else { stack.limit };
     let mut line = Fixed { bytes: [0; 640], used: 0 };
     let mut found = 0;
-    let mut at = from.next_multiple_of(8);
+    let step = core::mem::size_of::<usize>() as u64;
+    let mut at = from.next_multiple_of(step);
     // A run of one address (a recursion) is shown once with its count, leaving room for its callers.
     let (mut last, mut repeats) = (0u64, 0u32);
-    while at + 8 <= stack.top && found < 32 {
+    while at + step <= stack.top && found < 32 {
         // SAFETY: inside this CPU's mapped kernel stack.
-        let w = unsafe { (at as *const u64).read_volatile() };
-        at += 8;
+        let w = unsafe { (at as usize as *const usize).read_volatile() } as u64;
+        at += step;
         if !(start..end).contains(&w) {
             continue;
         }
@@ -197,12 +212,12 @@ pub fn kernel_stack(emit: &mut dyn FnMut(core::fmt::Arguments)) {
 }
 
 /// Text in a fixed buffer, cut off when full: a panic may come from the allocator.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32"))]
 struct Fixed {
     bytes: [u8; 640],
     used: usize,
 }
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32"))]
 impl Write for Fixed {
     fn write_str(&mut self, text: &str) -> core::fmt::Result {
         let n = text.len().min(self.bytes.len() - self.used);

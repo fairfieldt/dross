@@ -445,13 +445,23 @@ fn main(boot: Handle) -> i32 {
     }
 
     if let Some(img) = b.handle("module/selftest") {
-        let physical = b.handle("resource/physical").expect("selftest physical resource");
-        let com1 = sys::resource_sub(ioport.expect("selftest requires I/O ports"), 0x3f8, 8).unwrap();
-        let mut bb = Builder::default().handle("module/selftest", sys::dup(img, rights::ALL).unwrap()).handle("resource/com1", com1)
-            // The test only maps this x86 MMIO page; it never accesses registers.
-            .handle("resource/test-mmio", sys::resource_sub(physical, 0xfec00000, 4096).unwrap())
+        let mut bb = Builder::default()
+            .handle("module/selftest", sys::dup(img, rights::ALL).unwrap())
             .handle("account/test", sys::account_create(system, 8192).unwrap())
             .handle("resource/system", sys::dup(system, rights::ALL).unwrap());
+        if let Some(io) = ioport {
+            let com1 = sys::resource_sub(io, 0x3f8, 8).unwrap();
+            bb = bb.handle("resource/com1", com1);
+        }
+        if let Some(physical) = b.handle("resource/physical") {
+            // The test only maps this x86 MMIO page; it never accesses registers.
+            bb = bb.handle("resource/test-mmio", sys::resource_sub(physical, 0xfec00000, 4096).unwrap());
+        } else if let (Some(uart), Some(base)) = (b.handle("resource/uart"), b.value("uart-base")) {
+            // On FDT boards, test physical MMIO mapping authority on the console UART's page (never accessed).
+            bb = bb
+                .handle("resource/test-mmio", sys::dup(uart, rights::ALL).unwrap())
+                .value("test-mmio-base", base);
+        }
         // A machine may have neither an IOMMU nor message-signalled interrupts (a PC older than both): the
         // self-test checks what there is.
         for name in ["resource/iommu", "resource/irq"] {

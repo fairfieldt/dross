@@ -377,7 +377,7 @@ impl Unix {
 const MACHINE: u16 = 0xb7;
 #[cfg(target_arch = "x86_64")]
 const MACHINE: u16 = 0x3e;
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 const MACHINE: u16 = 0xf3;
 #[cfg(target_arch = "x86")]
 const MACHINE: u16 = 3;

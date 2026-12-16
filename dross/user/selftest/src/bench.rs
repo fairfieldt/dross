@@ -62,8 +62,19 @@ fn mhz() -> u64 {
     for _ in 0..5 {
         let start = sys::clock();
         // SAFETY: only arithmetic on the two registers named.
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe {
             core::arch::asm!("2:", ".rept 100", "add {x}, 1", ".endr", "dec {n}", "jnz 2b",
+                x = inout(reg) 0usize => _, n = inout(reg) LOOPS as usize => _, options(nomem, nostack));
+        }
+        #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
+        unsafe {
+            core::arch::asm!("2:", ".rept 100", "addi {x}, {x}, 1", ".endr", "addi {n}, {n}, -1", "bnez {n}, 2b",
+                x = inout(reg) 0usize => _, n = inout(reg) LOOPS as usize => _, options(nomem, nostack));
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("2:", ".rept 100", "add {x}, {x}, #1", ".endr", "subs {n}, {n}, #1", "b.ne 2b",
                 x = inout(reg) 0usize => _, n = inout(reg) LOOPS as usize => _, options(nomem, nostack));
         }
         let ns = (sys::clock() - start).max(1);

@@ -264,7 +264,7 @@ pub fn log() {
             kib(stack_bytes),
             deepest.0,
             deepest.1.map_or("none", |p| p.name.as_str()),
-            if cfg!(target_arch = "x86") { alloc::format!("{gone} bytes") } else { alloc::string::String::from("not kept") },
+            if cfg!(target_pointer_width = "32") { alloc::format!("{gone} bytes") } else { alloc::string::String::from("not kept") },
         );
     }
     let shared = more.count() * PAGE;

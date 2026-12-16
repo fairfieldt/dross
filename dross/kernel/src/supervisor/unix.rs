@@ -17,11 +17,10 @@ use dross_abi::{personality as wire, rights};
 pub(super) fn clock(p: &Process, frame: &Frame, number: u64) -> Option<u64> {
     #[cfg(target_arch = "x86_64")]
     const CLOCK_GETTIME: u64 = 228;
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv32")))]
     const CLOCK_GETTIME: u64 = 113;
-    // 32-bit x86 has two: the one with 64-bit seconds, which a C library tries first, and the old one's two
-    // 32-bit words.
-    #[cfg(target_arch = "x86")]
+    // 32-bit Linux targets use clock_gettime64 (403); 32-bit x86 also has the legacy 32-bit-seconds call (265).
+    #[cfg(any(target_arch = "x86", target_arch = "riscv32"))]
     const CLOCK_GETTIME: u64 = 403;
     #[cfg(target_arch = "x86")]
     const CLOCK_GETTIME_OLD: u64 = 265;

@@ -185,7 +185,7 @@ impl Thread {
     /// may retain the thread's identity without retaining its execution storage.
     fn release_execution_resources(&self) {
         // A 32-bit machine's kernel stacks are the most RAM's worth (the memory census): how deep any went.
-        #[cfg(target_arch = "x86")]
+        #[cfg(target_pointer_width = "32")]
         DEEPEST_KSTACK.fetch_max(self.kstack_depth(), Ordering::Relaxed);
         let stack = self.kstack.swap(0, Ordering::Relaxed);
         if stack != 0 {

@@ -36,12 +36,12 @@ impl Execution {
         frame: &Frame,
     ) -> Result<Self, Error> {
         // Where the kernel keeps off the FP registers, they still hold the stopped thread's state.
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32")))]
         {
             let _ = frame;
             Self::capture_in(account)
         }
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
         {
             let charge = account.reserve(8192)?;
             let mut fpu = Box::new(Fpu([0; 4096]));
@@ -61,12 +61,12 @@ impl Execution {
         }
     }
     pub fn restore_frame(&self, frame: &mut Frame) {
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32")))]
         {
             let _ = frame;
             self.restore();
         }
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
         unsafe {
             core::ptr::copy_nonoverlapping(
                 self.fpu.0.as_ptr(),
@@ -98,14 +98,14 @@ pub fn validate(context: &Context) -> Result<(), Error> {
     arch::validate_registers(&context.registers, context.tls)
 }
 pub fn encode(frame: &Frame, bytes: &mut alloc::vec::Vec<u8>) {
-    // 32-bit x86 keeps 32-bit registers in its frame: it widens them itself.
-    #[cfg(target_arch = "x86")]
+    // 32-bit targets keep 32-bit registers in their frames: widen them here.
+    #[cfg(target_pointer_width = "32")]
     let registers = frame.registers();
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     let words = &registers[..];
     // SAFETY: the native frame begins with REGISTER_WORDS initialized integer words.
     // Private trap fields and FP state follow that prefix and are never serialized.
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(target_pointer_width = "64")]
     let words = unsafe {
         core::slice::from_raw_parts(frame as *const Frame as *const u64, REGISTER_WORDS)
     };
@@ -117,9 +117,9 @@ pub fn encode(frame: &Frame, bytes: &mut alloc::vec::Vec<u8>) {
 pub fn apply(frame: &mut Frame, context: &Context) {
     let mut registers = context.registers;
     arch::sanitize_registers(&mut registers, context.tls);
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     frame.set_registers(&registers);
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(target_pointer_width = "64")]
     unsafe {
         core::ptr::copy_nonoverlapping(
             registers.as_ptr(),

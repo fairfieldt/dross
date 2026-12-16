@@ -62,13 +62,13 @@ pub struct Info {
     pub mapped_bytes: u64,
 }
 /// Register words in the target architecture's native interrupt frame.
-#[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "aarch64"))]
 pub const REGISTER_WORDS: usize = 35;
 /// 32-bit x86: the four data segment registers, the seven general registers, the vector and error words, and what
 /// the CPU pushes (kernel/src/arch/i586/interrupts.rs), each in a word of its own.
 #[cfg(target_arch = "x86")]
 pub const REGISTER_WORDS: usize = 18;
-#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86")))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "aarch64", target_arch = "x86")))]
 pub const REGISTER_WORDS: usize = 22;
 pub const CONTEXT_WORDS: usize = REGISTER_WORDS + 1;
 pub const CONTEXT_BYTES: usize = CONTEXT_WORDS * 8;

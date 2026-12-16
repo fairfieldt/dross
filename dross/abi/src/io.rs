@@ -7,7 +7,7 @@
 /// I/O-domain fences; volatile alone supplies no such hardware ordering.
 #[inline(always)]
 pub fn device_fence() {
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     unsafe {
         core::arch::asm!("fence iorw, iorw", options(nostack));
     }
@@ -21,7 +21,7 @@ pub fn device_fence() {
 #[inline(always)]
 pub fn dma_release() {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     unsafe {
         core::arch::asm!("fence rw, w", options(nostack));
     }
@@ -34,7 +34,7 @@ pub fn dma_release() {
 /// Observe coherent descriptor contents after its ownership/cycle load.
 #[inline(always)]
 pub fn dma_acquire() {
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     unsafe {
         core::arch::asm!("fence r, rw", options(nostack));
     }

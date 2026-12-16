@@ -19,6 +19,12 @@ mod apic;
 #[cfg(target_arch = "riscv64")]
 #[path = "platform/rv64/sbi_timer.rs"]
 mod sbi_timer;
+#[cfg(target_arch = "riscv32")]
+#[path = "platform/riscv32/sbi_timer.rs"]
+mod sbi_timer;
+#[cfg(target_arch = "riscv32")]
+#[path = "arch/riscv32/atomic64.rs"]
+mod atomic64;
 #[cfg(target_arch = "aarch64")]
 #[path = "platform/aarch64/generic_timer.rs"]
 mod generic_timer;
@@ -27,6 +33,9 @@ mod generic_timer;
 mod cpu;
 #[cfg(target_arch = "riscv64")]
 #[path = "arch/riscv64/cpu.rs"]
+mod cpu;
+#[cfg(target_arch = "riscv32")]
+#[path = "arch/riscv32/cpu.rs"]
 mod cpu;
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64/cpu.rs"]
@@ -50,6 +59,9 @@ mod interrupts;
 #[cfg(target_arch = "riscv64")]
 #[path = "arch/riscv64/interrupts.rs"]
 mod interrupts;
+#[cfg(target_arch = "riscv32")]
+#[path = "arch/riscv32/interrupts.rs"]
+mod interrupts;
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64/interrupts.rs"]
 mod interrupts;
@@ -59,7 +71,7 @@ mod interrupts;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/iommu.rs"]
 mod iommu;
-#[cfg(any(target_arch = "riscv64", target_arch = "x86"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "x86"))]
 #[path = "platform/fdt/iommu.rs"]
 mod iommu;
 #[cfg(target_arch = "aarch64")]
@@ -74,6 +86,9 @@ mod irq;
 mod ioapic;
 #[cfg(target_arch = "riscv64")]
 #[path = "platform/rv64/irq.rs"]
+mod irq;
+#[cfg(target_arch = "riscv32")]
+#[path = "platform/riscv32/irq.rs"]
 mod irq;
 #[cfg(target_arch = "aarch64")]
 #[path = "platform/aarch64/irq.rs"]
@@ -106,6 +121,9 @@ mod paging;
 #[cfg(target_arch = "riscv64")]
 #[path = "arch/riscv64/paging.rs"]
 mod paging;
+#[cfg(target_arch = "riscv32")]
+#[path = "arch/riscv32/paging.rs"]
+mod paging;
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64/paging.rs"]
 mod paging;
@@ -135,7 +153,7 @@ mod syscall;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/time.rs"]
 mod time;
-#[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "aarch64"))]
 #[path = "platform/fdt/time.rs"]
 mod time;
 #[cfg(target_arch = "x86")]
@@ -147,6 +165,9 @@ mod arch;
 mod platform;
 #[cfg(target_arch = "riscv64")]
 #[path = "platform/rv64/mod.rs"]
+mod board;
+#[cfg(target_arch = "riscv32")]
+#[path = "platform/riscv32/mod.rs"]
 mod board;
 #[cfg(target_arch = "aarch64")]
 #[path = "platform/aarch64/mod.rs"]
@@ -369,7 +390,7 @@ fn panic(p: &core::panic::PanicInfo) -> ! {
     {
         log::emergency(format_args!("panic on cpu {}: {}", cpu::index(), p));
         // Where it was, for tools/symbolize.py with this kernel's ELF.
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32"))]
         crash::kernel_stack(&mut |line| log::emergency(line));
     }
     power::off(false);

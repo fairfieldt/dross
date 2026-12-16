@@ -31,11 +31,11 @@ const ROW_NS: u64 = 100_000_000;
 const ISA: &[u8] = b"x86-64";
 #[cfg(target_arch = "aarch64")]
 const ISA: &[u8] = b"AArch64";
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 const ISA: &[u8] = b"RISC-V";
 #[cfg(target_arch = "x86")]
 const ISA: &[u8] = b"x86";
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86")))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "x86")))]
 const ISA: &[u8] = b"";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -98,7 +98,7 @@ pub fn erase(bytes: &mut [u8]) {
     }
 }
 /// Tells the generator whether every hart has the Zkr `seed` CSR, which only the device tree says.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub fn set_seed_csr(present: bool) {
     hardware::PRESENT.store(hardware::KNOWN | u8::from(present), Ordering::Relaxed);
 }
@@ -187,7 +187,7 @@ mod hardware {
             _ => "RDSEED and RDRAND",
             #[cfg(target_arch = "aarch64")]
             _ => "RNDR",
-            #[cfg(target_arch = "riscv64")]
+            #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
             _ => "Zkr seed",
             #[cfg(target_arch = "x86")]
             _ => "RDRAND",
@@ -280,23 +280,23 @@ mod hardware {
     }
 
     /// Only the device tree knows (`set_seed_csr`); until it is read, assume none.
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     fn detect() -> u8 {
         0
     }
     /// Four 16-bit samples from `seed`, which is read with a write (CSRRW with x0) as Zkr requires.
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     fn word(_: u8) -> Option<u64> {
         let mut value = 0u64;
         let mut have = 0;
         for _ in 0..4096 {
-            let sample: u64;
+            let sample: usize;
             // SAFETY: every hart reported Zkr; firmware grants S-mode access with mseccfg.SSEED.
             unsafe { core::arch::asm!("csrrw {}, 0x015, x0", out(reg) sample, options(nomem, nostack)) };
-            match sample >> 30 & 3 {
+            match (sample >> 30) & 3 {
                 // ES16: 16 bits of entropy source output.
                 0b10 => {
-                    value = value << 16 | (sample & 0xffff);
+                    value = value << 16 | ((sample as u64) & 0xffff);
                     have += 1;
                     if have == 4 {
                         return Some(value);
