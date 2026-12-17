@@ -2951,19 +2951,51 @@ mode (`compare.py`, `boot_sony.py`, `boot_tm5.py`) bit-identical by default
 | **M3 (Windows XP)** | Windows XP Professional SP1 (`XRMPFPP_EN`) installer ISO (`boot_winxp.py`) | Reached `"Welcome to Setup."` (289s), NTFS Quick format & HDD install in progress |
 | **M4 (RV32 Dross)** | RV32GC + Sv32 CMS frontend (`rv32_cms.py`, `rv32_tm5.py`, `test_tm5_rv32.py`) booting Dross `rv32-check.{kernel,bundle}` | **PASS** (`init: all checks passed`; 93/93 Python tests pass) |
 
-### Planned real-hardware path: hybrid x86 → RV32 CMS with flash-once chainloader
+## 11. Zero-flash physical VAIO bring-up and real-silicon TM5800 findings
 
-Bringing up the RV32 frontend on the physical VAIO PCG-C1MSX without
-re-implementing Phoenix POST, PCI initialization, ACPI/SMM, or recovery
-firmware splits naturally into two layers:
+Rather than flashing the laptop's ROM, we brought up native TM5800 VLIW payloads and the
+Stage-2 RV32GC+Sv32 frontend directly on the physical Sony VAIO PCG-C1MSX (`867 MHz TM5800`,
+`256 MiB RAM`, `ATI Mobility Radeon M6 1002:4c59`, `1280×600` LVDS panel) with **zero flash writes**,
+using northbridge PCI `00:00.0` offset `0x4c` reservation shrink (`0x0100 → 0x0080`) plus Bank-0's
+RAM-only warm-reset resume descriptor (`CMS 0x000400`, `flags = 1` auto-erase, trampoline target
+`0x057070`).
 
-1. **Flash-once native TM5 chainloader:** A minimal patch to the stock CMS
-   image flashed once to the laptop's ROM that preserves Phoenix POST and
-   recovery boot, then loads an updated native TM5 CMS payload from disk,
-   serial, or network into CMS RAM before handing off—avoiding repeated flash
-   cycles during bring-up.
-2. **Hybrid x86 → RV32 frontend:** Boot the machine through Phoenix BIOS in
-   standard x86 mode (initializing DRAM, PCI, IDE, VGA, and peripherals), then
-   execute a dedicated x86→RV32 transition instruction that hands control to
-   the RV32GC + Sv32 translator, disables x86 interrupt/exception delivery,
-   and enters the RV32 Dross kernel with the hardware already initialized.
+### Real-silicon TM5800 microarchitecture discoveries
+
+Executing hand-assembled native TM5800 VLIW code on physical silicon exposed seven hardware
+constraints that earlier software models did not enforce:
+
+1. **Heterogeneous ALUs (barrel shifter & `shladd` strictly in ALU1):**
+   ALU0 (`w1`) handles basic integer/logic/compare ops and the 32-bit literal pipe (`addl`, `andl`,
+   `orl`, `testl`, `cmpl`), but has **no barrel shifter and no `shladd` hardware**. All nine shift
+   and `shladd` opcodes (`shli 0x093`, `shri 0x09B`, `srai 0x08B`, `sll 0x090`, `srl 0x098`,
+   `sra 0x088`, `shladd 0x048/0x050/0x058`) exist exclusively in **ALU1 (`w0`)** — verified across
+   all 1.1 MiB of stock Sony CMS 4.3.0#7 (**0** occurrences in ALU0 vs **2,467** in ALU1).
+2. **Pre-encoded variable shift control words (`ALU1 op=0x07B`):**
+   Variable shifts (`0x090`, `0x098`, `0x088`) do not consume a raw integer shift count in `y`;
+   100% of stock Sony CMS variable shifts pre-encode `y` through **ALU1 `op=0x07B`**
+   (`imm=0x0B` for `sll`, `0x0F` for `srl`, `0x07` for `sra`).
+3. **Producer→LSU bypass hazard (`lsu_delay = 2`):**
+   ALU and load results are not immediately forwarded to a dependent LSU address, store-data, or
+   `FLUSHC` operand in the next molecule; at least 2 bundles of separation are required.
+4. **Load→consumer latency (`load_delay = 2`) across control flow:**
+   Loads require at least 2 bundles before dependent ALU/compare/`MTLR` consumers even across
+   taken `br`, `br_cc`, `call`, and `ret` edges.
+5. **`MTLR` → `CALL_LINK`/`RET` synchronization:**
+   Requires `3 NOPs + FENCE`, matching Bank-0 Stage-4 (`0x052658..0x052680`).
+6. **Strict 4-byte `ld32_phys` alignment & committed bundles:**
+   Physical 32-bit loads (`op=0x40, x=16, k=3`) strictly require 4-byte alignment (2-byte-aligned
+   RV32C fetches must route through `ld16_phys`); `commit=True` avoids speculative store-buffer stalls.
+7. **Off-core PCI FIFO pacing (`sr8`) & `LOCAL+6:0x59 == 0xCC` cache-maintenance hazard:**
+   `FLUSHB`/`FENCE` drains only the on-core store buffer, not the off-core PCI write FIFO; pacing
+   `op=0x44, d=25` VGA/VRAM writes with `RDCSR sr8 (0x46000803) → TESTI 8 → BR.E` eliminates
+   dropped/blinking pixels. Native `#p95` RAM stores under Bank-0 `0x59 == 0xCC` stall; hooks must
+   install under `0x8C` or `0xEC` and publish code lines with `FLUSHC` + `INVAL`.
+
+### Verified physical VAIO zero-flash results
+
+* **VLIW Hello + live `fib(20)`:** `CPUID = "20020207 23:55 ZERO-FLASH fib(20) = 6765!"` + emerald-green LCD (`results/vaio-zero-flash-vliw-emerald-20261216.jpg`).
+* **Stage-1 live MSR handoff:** `RDMSR 0x8086C0DE = TM5M` and `WRMSR 0x8086C0DF` launching Stage-2 RV32GC+Sv32 at `CMS 0x00400000`.
+* **RV32 Dross (CLI):** Full Sv32 MMU + userspace `init` + `memory-check exited with Ok(0)` + `init: all checks passed` (`results/vaio-zero-flash-rv32-dross-20261216.jpg`).
+* **RV32 Linux 6.12.20 + BusyBox 1.37.0:** Booted to `/bin/sh` (`=== RV32 LINUX BOOT PASSED ===`) in **6 seconds** (`results/vaio-zero-flash-rv32-linux-raw-20261216.jpg`), and booted a full-bleed **1280×600×32 XRGB8888** ATI Mobility Radeon M6 `simple-framebuffer` GUI desktop (`results/vaio-zero-flash-rv32-linux-gui-v2-20261216.jpg`).
+* **RV32 Dross (GUI):** Wired `simple-framebuffer` FDT support into `dross/kernel/src/platform/riscv32/mod.rs` and added `dross/rv32/riscv32imac-unknown-none-elf.json` soft-float userland target; booted the full **1280×600×32 XRGB8888** Dross desktop (`oscar-session`, `oscar-windowd`, `oscar-uidemo` — wallpaper, taskbar, cursor, `Oscar` chat + `Save File` TrueType UI windows) live on the physical VAIO (`results/vaio-zero-flash-rv32-dross-gui-20261216.jpg`).

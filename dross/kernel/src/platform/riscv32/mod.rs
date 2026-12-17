@@ -59,6 +59,66 @@ pub fn boot_resources(
     let mut devices = devices::bootstrap(fdt);
     text.push_str(core::str::from_utf8(&devices.bytes).expect("device bootstrap"));
     handles.append(&mut devices.handles);
+    if let Some(fb) = simple_framebuffer(fdt) {
+        let page = fb.base & !4095;
+        let offset = fb.base - page;
+        let size = (offset + fb.size).next_multiple_of(4096);
+        let format = match fb.format {
+            bootinfo::PixelFormat::Rgb => "rgb",
+            bootinfo::PixelFormat::Bgr => "bgr",
+            bootinfo::PixelFormat::Bgr10 => "x2r10g10b10",
+        };
+        crate::println!(
+            "rv32: display {}x{} (stride {}, {format}) at {:#x}",
+            fb.width,
+            fb.height,
+            fb.stride,
+            fb.base
+        );
+        handles.push(Entry::new(Object::Memory(Arc::new(
+            crate::memory::Memory::display(page, size),
+        ))));
+        text.push_str(&alloc::format!(
+            "@display\ndisplay-width {}\ndisplay-height {}\ndisplay-stride {}\ndisplay-offset {offset}\ndisplay-format {format}\n",
+            fb.width, fb.height, fb.stride
+        ));
+    }
+}
+
+/// A linear framebuffer left running by firmware (`simple-framebuffer` FDT node).
+/// FDT `stride` is in bytes; `bootinfo::Framebuffer::stride` is in 4-byte pixels.
+fn simple_framebuffer(fdt: &fdt::Fdt<'_>) -> Option<bootinfo::Framebuffer> {
+    let node = fdt.find_compatible(&["simple-framebuffer"])?;
+    if matches!(
+        node.property("status").and_then(|p| p.as_str()),
+        Some(s) if s != "okay" && s != "ok"
+    ) {
+        return None;
+    }
+    let region = node.reg().and_then(|mut regions| regions.next()).or_else(|| {
+        let phandle = node.property("memory-region")?.as_usize()?;
+        fdt.find_phandle(phandle as u32)?.reg()?.next()
+    })?;
+    let number = |name: &str| node.property(name)?.as_usize().map(|value| value as u32);
+    let format = match node.property("format")?.as_str()? {
+        "a8r8g8b8" | "x8r8g8b8" => bootinfo::PixelFormat::Bgr,
+        "a8b8g8r8" | "x8b8g8r8" => bootinfo::PixelFormat::Rgb,
+        "x2r10g10b10" => bootinfo::PixelFormat::Bgr10,
+        _ => return None,
+    };
+    let (width, height, stride) = (number("width")?, number("height")?, number("stride")?);
+    let size = (stride as u64) * (height as u64);
+    if stride % 4 != 0 || stride / 4 < width || size > region.size? as u64 {
+        return None;
+    }
+    Some(bootinfo::Framebuffer {
+        base: region.starting_address as usize as u64,
+        size,
+        width,
+        height,
+        stride: stride / 4,
+        format,
+    })
 }
 
 pub fn sbi(ext: u32, fid: u32, a: [u32; 6]) -> (i32, u32) {
