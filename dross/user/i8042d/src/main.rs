@@ -167,7 +167,7 @@ fn run_mmio(mmio_handle: Handle, seat: Handle, service: &Service, run: u64) -> i
                         Fault::Stuck => "the keyboard controller does not answer",
                     };
                     println!("{msg}");
-                    again = next.map(sys::after_ms);
+                    again = Some(sys::after_ms(next.unwrap_or(2000)));
                 }
             }
         }
