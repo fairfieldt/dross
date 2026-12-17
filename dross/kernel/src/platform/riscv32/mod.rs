@@ -83,6 +83,18 @@ pub fn boot_resources(
             fb.width, fb.height, fb.stride
         ));
     }
+    if let Some(node) = fdt.find_compatible(&["dross,i8042-mmio"]) {
+        if let Some(region) = node.reg().and_then(|mut r| r.next()) {
+            let base = region.starting_address as usize as u64;
+            let size = (region.size.unwrap_or(4096) as u64).next_multiple_of(4096);
+            crate::println!("rv32: i8042 MMIO at {base:#x} ({size} bytes)");
+            I8042_PHYS.store(base & !4095, Ordering::Relaxed);
+            handles.push(Entry::new(Object::Memory(Arc::new(
+                crate::memory::Memory::device(base, size),
+            ))));
+            text.push_str("@i8042\n");
+        }
+    }
 }
 
 /// A linear framebuffer left running by firmware (`simple-framebuffer` FDT node).
@@ -153,6 +165,7 @@ static AP_SATP: AtomicU32 = AtomicU32::new(0);
 
 static UART_VA: AtomicU64 = AtomicU64::new(0);
 static UART_PHYS: AtomicU64 = AtomicU64::new(0);
+static I8042_PHYS: AtomicU64 = AtomicU64::new(0);
 static UART_KIND: AtomicU64 = AtomicU64::new(0);
 static UART_WAIT_TICKS: AtomicU64 = AtomicU64::new(1);
 
@@ -497,6 +510,8 @@ extern "C" fn rv_ap(hart: u32, start: u32) -> ! {
 
 pub fn device_memory_allowed(pa: u64, len: u64) -> bool {
     let uart = UART_PHYS.load(Ordering::Relaxed) & !4095;
+    let i8042 = I8042_PHYS.load(Ordering::Relaxed) & !4095;
     (pa >= uart && pa.checked_add(len).is_some_and(|end| end <= uart + 4096))
+        || (i8042 != 0 && pa >= i8042 && pa.checked_add(len).is_some_and(|end| end <= i8042 + 4096))
         || devices::allowed(pa, len)
 }

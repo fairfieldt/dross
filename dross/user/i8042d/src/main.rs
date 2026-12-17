@@ -3,9 +3,13 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use alloc::format;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use core::fmt::Write;
-use dross_rt::{Error, FOREVER, Handle, bootstrap::Bootstrap, deadline::Duration, port::Ports, println, seat::Seat, service::Service, sys, thread};
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use dross_rt::{Error, FOREVER, port::Ports};
+use dross_rt::{Handle, bootstrap::Bootstrap, deadline::Duration, println, seat::Seat, service::Service, sys, thread};
 use i8042d::controller::{Bus, Controller, Fault, KeyboardFound, PointerFound, Sink};
 use i8042d::pointer::Packet;
 // Its main thread reached at most 3.2 KiB of stack on the VAIO (the memory census, 2026-12-12): 32 KiB on
@@ -29,11 +33,13 @@ const BIND_MS: u64 = 2000;
 /// BIOS (lib.rs, "Before the USB driver").
 const AGAIN_MS: [u64; 5] = [1000, 2000, 4000, 8000, 16000];
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
 struct Ports8042 {
     data: Ports,
     command: Ports,
 }
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 impl Bus for Ports8042 {
     fn status(&mut self) -> u8 {
         self.command.read8(0)
@@ -77,6 +83,7 @@ impl Sink for Input {
     }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn bind(grant: Handle, line: u32, wake: Handle, bit: u64) -> Result<Handle, Error> {
     let end = sys::after_ms(BIND_MS);
     loop {
@@ -87,10 +94,109 @@ fn bind(grant: Handle, line: u32, wake: Handle, bit: u64) -> Result<Handle, Erro
     }
 }
 
+#[derive(Clone, Copy)]
+struct Mmio8042 {
+    base: *mut u8,
+}
+impl Bus for Mmio8042 {
+    fn status(&mut self) -> u8 {
+        unsafe { self.base.add(4).read_volatile() }
+    }
+    fn read(&mut self) -> u8 {
+        unsafe { self.base.read_volatile() }
+    }
+    fn command(&mut self, command: u8) {
+        unsafe { self.base.add(4).write_volatile(command) }
+    }
+    fn write(&mut self, byte: u8) {
+        unsafe { self.base.write_volatile(byte) }
+    }
+    fn now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn pause(&mut self, ns: u64) {
+        thread::sleep(Duration::from_nanos(ns))
+    }
+}
+
+fn run_mmio(mmio_handle: Handle, seat: Handle, service: &Service, run: u64) -> i32 {
+    const VM_READ_WRITE: u64 = (1 << 0) | (1 << 1);
+    let Ok(va) = sys::vm_map(mmio_handle, 0, 4096, 0, VM_READ_WRITE) else {
+        println!("i8042d: failed to map MMIO page");
+        return 1;
+    };
+    let mmio = Mmio8042 { base: va as usize as *mut u8 };
+    let mut input = Input(Seat::new(seat, "i8042d", run));
+    input.released(true, true);
+    let mut controller: Option<Controller<Mmio8042>> = None;
+    let mut starts = 0;
+    let mut again = Some(0);
+    loop {
+        if service.stop_requested() {
+            let quiet = controller.as_mut().is_none_or(|c| c.stop(&mut input));
+            println!("stopped: run {run}{}", if quiet { "" } else { "; the controller may still interrupt" });
+            return 0;
+        }
+        if again.is_some_and(|at| sys::clock() >= at) {
+            if let Some(mut last) = controller.take() {
+                last.stop(&mut input);
+            }
+            let next = AGAIN_MS.get(starts).copied();
+            starts += 1;
+            match Controller::start(mmio, &mut input) {
+                Ok(started) => {
+                    let next = next.filter(|_| !started.whole());
+                    let keyboard = match started.keyboard() {
+                        KeyboardFound::Answers => "keyboard",
+                        KeyboardFound::Silent => "no keyboard answers",
+                        KeyboardFound::Untranslated => "keyboard not served",
+                    };
+                    let pointer = match started.pointer() {
+                        PointerFound::NoPort => "no pointing device port",
+                        PointerFound::NoDevice => "no pointing device answers",
+                        PointerFound::Plain => "pointing device",
+                        PointerFound::Wheel => "pointing device with a wheel",
+                    };
+                    println!("ready (mmio): run {run}, {keyboard}, {pointer}");
+                    again = next.map(sys::after_ms);
+                    controller = Some(started);
+                }
+                Err(fault) => {
+                    let msg = match fault {
+                        Fault::Absent => "no keyboard controller at MMIO i8042",
+                        Fault::Stuck => "the keyboard controller does not answer",
+                    };
+                    println!("{msg}");
+                    again = next.map(sys::after_ms);
+                }
+            }
+        }
+        if let Some(c) = controller.as_mut() {
+            let _ = c.serve(&mut input);
+        }
+        let _ = input.0.flush();
+        thread::sleep(Duration::from_millis(8));
+    }
+}
+
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("i8042d bootstrap");
     let service = Service::from(&b);
     let run = service.start();
+    if let (Some(mmio), Some(seat)) = (b.handle("i8042"), b.handle("seat")) {
+        return run_mmio(mmio, seat, &service, run);
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        println!("i8042d: needs @i8042 and @seat on non-x86");
+        return 1;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    run_ports(b, service, run)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn run_ports(b: Bootstrap, service: Service, run: u64) -> i32 {
     let (Some(data), Some(command), Some(keyboard), Some(pointer), Some(seat)) =
         (b.handle("data"), b.handle("command"), b.handle("keyboard-irq"), b.handle("pointer-irq"), b.handle("seat"))
     else {
