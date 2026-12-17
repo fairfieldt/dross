@@ -17,7 +17,7 @@ tools = dross / 'desktop/tools'
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('arch', nargs='?', default='x86_64', choices=['x86_64', 'riscv64', 'aarch64', 'i586'])
+    parser.add_argument('arch', nargs='?', default='x86_64', choices=['x86_64', 'riscv64', 'riscv32', 'aarch64', 'i586'])
     args = parser.parse_args()
     out.mkdir(parents=True, exist_ok=True)
     archive = out / f'micropython-{VERSION}.tar.xz'
@@ -37,6 +37,7 @@ def main():
     cc, musl_arch, linux_arch = {
         'x86_64': ('cc-native', 'x86_64', 'x86'),
         'riscv64': ('cc-native-rv64', 'riscv64', 'riscv'),
+        'riscv32': ('cc-native-rv32', 'riscv32', 'riscv'),
         'aarch64': ('cc-native-aarch64', 'aarch64', 'aarch64'),
         'i586': ('cc-native-i586', 'x86', 'x86'),
     }[args.arch]

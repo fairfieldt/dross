@@ -1,0 +1,7 @@
+#!/bin/sh
+# cc-native's counterpart for 32-bit RISC-V (riscv32imac-unknown-none-elf) native programs.
+for a in "$@"; do
+    shift
+    case "$a" in --target=*|-march=*|-mabi=*) ;; *) set -- "$@" "$a" ;; esac
+done
+exec zig cc -target riscv32-linux-musl -mcpu=baseline_rv32-f-d -mabi=ilp32 -ffreestanding -fno-stack-protector -fno-pic -fno-sanitize=undefined -DNDEBUG "$@"

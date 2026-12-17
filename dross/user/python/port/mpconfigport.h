@@ -60,6 +60,8 @@
 #define MICROPY_HW_MCU_NAME "aarch64"
 #elif defined(__riscv) && __riscv_xlen == 64
 #define MICROPY_HW_MCU_NAME "riscv64"
+#elif defined(__riscv) && __riscv_xlen == 32
+#define MICROPY_HW_MCU_NAME "riscv32"
 #elif defined(__x86_64__)
 #define MICROPY_HW_MCU_NAME "x86-64"
 #elif defined(__i386__)

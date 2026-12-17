@@ -42,10 +42,11 @@ DEFINING_CRATE = 'oscar_ui'
 TOOLKIT_NOTE, TOOLKIT_ID_NOTE = 2, 3
 ID_BYTES = 16
 OBJCOPY_FORMAT = {'i586': 'elf32-i386', 'x86_64': 'elf64-x86-64', 'aarch64': 'elf64-littleaarch64',
-                  'riscv64': 'elf64-littleriscv'}
+                  'riscv64': 'elf64-littleriscv', 'riscv32': 'elf32-littleriscv'}
 # The ELF header flags a note object needs to link with the compiler's objects: RISC-V's linker refuses to mix float
-# ABIs, and objcopy's object from raw bytes has none (riscv64gc-unknown-none-elf: RVC, double-float lp64d).
-OBJECT_FLAGS = {'riscv64': 0x5}
+# ABIs, and objcopy's object from raw bytes has none (riscv64gc-unknown-none-elf: RVC, double-float lp64d;
+# riscv32imac-unknown-none-elf: RVC, soft-float ilp32).
+OBJECT_FLAGS = {'riscv64': 0x5, 'riscv32': 0x1}
 
 
 def tool(name):
@@ -366,7 +367,7 @@ def cargo_command(arch, programs, features_of=None):
             features |= {f if '/' in f else f'{package}/{f}' for f in args[args.index('--features') + 1].split(',') if f}
         # `--bins` builds the package's every program; the toolkit's build only the one asked for.
         bins.append(program)
-    if arch == 'riscv64':
+    if arch in ('riscv64', 'riscv32'):
         config = ['--config', 'profile.release.debug=0']
     return ['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release', *config,
             *app_catalog.native_target(arch), '--no-default-features', *[w for p in packages for w in ('-p', p)],

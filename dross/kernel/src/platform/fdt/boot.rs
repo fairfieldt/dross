@@ -498,7 +498,7 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
     text.push_str(&alloc::format!("@resource/system\nboot-epoch {epoch}\n"));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource::root(
         Kind::System,
-        1,
+        dross_abi::telemetry::SYSTEM_SLOTS,
     )))));
     let profiles = modules.iter()
         .find(|m| m.0 == boot_bundle::boot_profiles::MODULE)

@@ -23,7 +23,7 @@ import tomllib
 DESKTOP = Path(__file__).resolve().parents[1]
 DROSS = DESKTOP.parent
 CATALOG = DESKTOP / 'oscar/catalog.toml'
-ARCHES = ('x86_64', 'aarch64', 'riscv64', 'i586')
+ARCHES = ('x86_64', 'aarch64', 'riscv64', 'riscv32', 'i586')
 # `folder` is the app's own data folder, written `folder:NAME` with NAME its data folder (a launcher from task #2056).
 REACH = ('files', 'source', 'network', 'gpu', 'linux', 'audio', 'location', 'microphone', 'camera', 'bluetooth', 'wifi',
          'settings', 'resources', 'telemetry', 'picker', 'folder')
@@ -32,7 +32,7 @@ DATA_INPUTS = ('quake-data',)
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'bluetooth', 'linux', 'touch',
                 'phone')
 NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf',
-                 'i586': 'i586-unknown-none'}
+                 'riscv32': 'riscv32imac-unknown-none-elf', 'i586': 'i586-unknown-none'}
 LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl',
                 'i586': 'i586-unknown-linux-musl'}
 # The one `disk` entry that is not an app: the platform's Linux root (desktop_graph.linux_root) goes on its data disk at
@@ -431,7 +431,7 @@ LINUX_CARGO = {
     'oscar-term': ['-p', 'oscar-term', '--features', 'oscar-term/app', '--bin', 'oscar-term'],
     'six-run': ['-p', 'six-run', '--features', 'app', '--bin', 'six-run'],
 }
-CC = {'aarch64': 'cc-native-aarch64', 'riscv64': 'cc-native-rv64', 'i586': 'cc-native-i586'}
+CC = {'aarch64': 'cc-native-aarch64', 'riscv64': 'cc-native-rv64', 'riscv32': 'cc-native-rv32', 'i586': 'cc-native-i586'}
 
 
 def linux_directory(arch):
@@ -455,11 +455,14 @@ def native_target(arch):
     if arch == 'i586':
         return ['-Zjson-target-spec', '-Zbuild-std=core,alloc,compiler_builtins', '-Zbuild-std-features=compiler-builtins-mem',
                 '--target', str(DROSS / 'i586/i586-unknown-none.json')]
+    if arch == 'riscv32':
+        return ['-Zjson-target-spec', '-Zbuild-std=core,alloc,compiler_builtins', '-Zbuild-std-features=compiler-builtins-mem',
+                '--target', str(DROSS / 'rv32/riscv32imac-unknown-none-elf.json')]
     return ['--target', NATIVE_TARGET[arch]]
 
 
 def native_environment(arch):
-    unstable = {'RUSTC_BOOTSTRAP': '1'} if arch == 'i586' else {}
+    unstable = {'RUSTC_BOOTSTRAP': '1'} if arch in ('i586', 'riscv32') else {}
     if arch not in CC:
         return unstable  # x86_64's compiler is in dross/.cargo/config.toml.
     target = NATIVE_TARGET[arch].replace('-', '_')
@@ -481,7 +484,7 @@ LADYBIRD_PROGRAMS = ('oscar-ladybird', *('oscar-ladybird-' + name for name in (
 def recipe(program, arch):
     """How `program` is built for `arch`, and where it lands. None for a program supplied as a build input."""
     cargo = ['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release']
-    debug = ['--config', 'profile.release.debug=0'] if arch == 'riscv64' else []
+    debug = ['--config', 'profile.release.debug=0'] if arch in ('riscv64', 'riscv32') else []
     if program in NATIVE_CARGO:
         return Recipe(cargo + debug + [*native_target(arch), *NATIVE_CARGO[program]], native_environment(arch),
                       DESKTOP / 'target' / NATIVE_TARGET[arch] / 'release' / program)
