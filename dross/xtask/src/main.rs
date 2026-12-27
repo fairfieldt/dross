@@ -322,7 +322,7 @@ fn run(args: &[String]) -> Result<()> {
 fn desktop_image(o: &Options) -> bool {
     let checks = ["--check", "--bench", "--s3-cycles"];
     match o.platform.as_str() {
-        "q800" => !o.test,
+        "q800" => !o.test && o.rest.is_empty(),
         "indite" | "deck" => !o.rest.iter().any(|a| checks.contains(&a.as_str())),
         "five" | "five-vm" | "aarch64" | "hallow" | "phone" | "x86-vm" | "vaio" | "vaio-vm" => true,
         _ => false,
@@ -345,15 +345,20 @@ fn sha256(path: &Path) -> Result<String> {
 
 fn q800(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     use dross_abi::{Error, sys};
-    if !b.o.rest.is_empty() || b.o.init_conf.is_some() || b.o.browser.is_some()
-        || b.o.quake_data.is_some() || b.o.gpu_check || b.o.quake_timedemo
+    let audio_test = b.o.rest.as_slice() == ["--audio-test"];
+    if (!b.o.rest.is_empty() && !audio_test) || b.o.init_conf.is_some() || b.o.browser.is_some()
+        || b.o.quake_data.is_some() || b.o.gpu_check || b.o.quake_timedemo || (b.o.test && audio_test)
     {
-        return Err("q800 accepts only --out, --source and --test".into());
+        return Err("q800 accepts only --out, --source, --test and -- --audio-test".into());
     }
     if !b.o.test {
         let out = b.o.out.display().to_string();
         let source = b.o.source.clone();
-        b.run("./m68k/build-shared.sh", &[&out], &[("DROSS_SOURCE_SHA", &source)])?;
+        let mut env = vec![("DROSS_SOURCE_SHA", source.as_str())];
+        if audio_test {
+            env.push(("DROSS_Q800_AUDIO_TEST", "1"));
+        }
+        b.run("./m68k/build-shared.sh", &[&out], &env)?;
         return Ok((json!("q800-desktop"), ["kernel.elf", "boot.bundle", "apps.conf", "init.conf"]
             .map(|f| b.o.out.join(f)).to_vec()));
     }

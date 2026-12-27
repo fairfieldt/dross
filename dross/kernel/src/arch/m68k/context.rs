@@ -145,7 +145,7 @@ pub unsafe fn prepare_stack(top: u64, regs: UserRegisters) -> u64 {
     for (dst, src) in frame.regs.iter_mut().zip(regs) {
         *dst = src & 0xffff_ffff;
     }
-    frame.regs[reg::SR] &= 0x1f;
+    frame.regs[reg::SR] = (frame.regs[reg::SR] & 0x1f) | USER_SR_MASK;
     frame.regs[reg::TLS] = regs[reg::TLS] & 0xffff_ffff;
     frame.from_user = 1;
     frame.frame_sp = top - 8;
@@ -263,13 +263,18 @@ pub fn validate_registers(regs: &UserRegisters, tls: u64) -> Result<(), dross_ab
     Ok(())
 }
 
-/// Restricts user state to what user mode may hold: 32-bit registers, condition codes only in SR (supervisor,
-/// master, trace and interrupt-mask bits cleared), and the TLS/RESERVED frame words.
+/// User-mode SR: condition codes plus interrupt mask 5. Only levels 6 and 7 can interrupt user code, so the
+/// VIA1 timer's level 6 still preempts, while q800's level-5 ASC interrupt (A/UX glue routing, polled by the
+/// audio driver) and lower device lines cannot reach an unhandled vector.
+pub const USER_SR_MASK: u64 = 0x0500;
+
+/// Restricts user state to what user mode may hold: 32-bit registers, condition codes and the fixed interrupt
+/// mask in SR (supervisor, master and trace bits cleared), and the TLS/RESERVED frame words.
 pub fn sanitize_registers(regs: &mut UserRegisters, tls: u64) {
     for r in regs.iter_mut() {
         *r &= 0xffff_ffff;
     }
-    regs[reg::SR] &= 0x1f;
+    regs[reg::SR] = (regs[reg::SR] & 0x1f) | USER_SR_MASK;
     regs[reg::PC] &= !1;
     regs[reg::A7] &= !1;
     regs[reg::TLS] = tls & 0xffff_ffff;

@@ -54,7 +54,8 @@ for the reason and separate allocator test. No Macintosh ROM or Linux guest
 is needed. To open the same image in foreground QEMU on a Mac:
 
 ```sh
-qemu-system-m68k -M q800 -cpu m68040 -accel tcg -m 128M \
+qemu-system-m68k -M q800,audiodev=snd -audiodev coreaudio,id=snd \
+  -cpu m68040 -accel tcg -m 128M \
   -display cocoa -monitor none -serial stdio -serial null -nic none -no-reboot \
   -kernel "$OUT/kernel.elf" -initrd "$OUT/boot.bundle"
 ```
@@ -76,10 +77,57 @@ It uses `-m 32M -display none`, with `"$GNU/kernel.elf"` and `"$GNU/init.elf"`.
 The fixture asserts user-mode privilege faults, supervisor/MMIO isolation, and
 read-only text, and rejects malformed ELF before attempting to enter user mode.
 
+## Audio
+
+QEMU's `q800` machine includes the Apple Sound Chip (EASC; `-M q800,easc=off`
+selects the original ASC), mapped at `0x50014000` with FIFO A/B, control
+registers and the EASC extended registers. The restartable `q800-audio` service
+owns that 8 KiB device grant, runs the shared Dross `PROTOCOL_AUDIO` version 2
+(`audiod::provider`) through the broker, and registers volume control for
+settingsd. Applications use the same `audio-view` and playback client as other
+platforms. The chip has no input path: playback only, no microphone or capture
+(the Recorder is excluded for that reason).
+
+QEMU's WAV backend is the deterministic capture path on a headless host. The
+machine and backend flags are:
+
+```sh
+qemu-system-m68k -M q800,audiodev=snd -cpu m68040 -accel tcg -m 128M \
+  -audiodev wav,id=snd,path="$RUN/audio.wav" ...
+```
+
+The managed `run` session records `audio.wav` this way. For live desktop sound
+on a Mac with audio output, replace the WAV backend with
+`-audiodev coreaudio,id=snd`. Without an audiodev, QEMU's q800 ASC initialization
+fails with "no default audio driver available".
+
+QEMU's WAV header is written at ASC open, but QMP quit leaves its RIFF/data
+length fields zero; the PCM follows the 44-byte header to EOF. The capture test
+normalizes those two fields before parsing. The ASC's native format is stereo
+unsigned 8-bit at 22,257 Hz; QEMU resamples it to the backend (44.1 kHz stereo
+S16 by default for WAV).
+
+Service stop clears the ASC mode, resets both FIFOs, clears IRQ status and
+zeroes hardware volume before exiting; a restart keeps the same device grant
+and hands the system volume to the next run. A pure 1 kHz calibration tone and
+mid-stream service restart are verified by:
+
+```sh
+cargo xtask image q800 --out /tmp/dross-q800-audio -- --audio-test
+python3 m68k/test-audio.py /tmp/dross-q800-audio
+```
+
+The test starts a hidden 4-second 1 kHz client via the launcher, restarts
+`q800-audio` over the serial B hostlink while streaming, checks the client
+reconnect (one gap, no failures), and checks the captured WAV contains a 1 kHz
+tone both before and after the restart. This proves playback only; there is no
+capture capability.
+
 ## Scope
 
 Single 68040, soft-float only, no physical Quadra or ROM boot validation.
-There is no disk, Unix/Linux userland, networking, Bluetooth, Wi-Fi, or audio,
-so terminal and hardware/network-dependent apps are not included. Notepad and
+There is no disk, Unix/Linux userland, networking, Bluetooth, or Wi-Fi, so
+terminal and hardware/network-dependent apps are not included. Audio is
+playback-only through the built-in ASC/EASC (no microphone). Notepad and
 Scrawl can edit and draw, but do not have a persistent files provider. Settings
 changes are session-only.

@@ -240,7 +240,7 @@ impl<T: Transport> Playback<T> {
 
 /// The request ID a 32-byte reply answers.
 pub fn reply_id(reply: &[u8]) -> Option<u64> {
-    (reply.len() == crate::stream::MESSAGE_BYTES).then(|| u64::from_le_bytes(reply[8..16].try_into().unwrap()))
+    (reply.len() == crate::stream::MESSAGE_BYTES).then(|| crate::stream::read_u64(&reply[8..16]))
 }
 
 #[cfg(any(feature = "client", feature = "native"))]

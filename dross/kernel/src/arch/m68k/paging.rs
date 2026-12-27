@@ -457,13 +457,9 @@ pub fn map_mmio(phys: u64, size: u64) -> u64 {
     phys
 }
 
-/// Only the board's delegated SCC page is available to users (`Memory::device`).
-pub fn device_memory_allowed(pa: u64, len: u64) -> bool {
-    let Some(end) = pa.checked_add(len) else {
-        return false;
-    };
-    len != 0 && pa >= SCC_BASE && end <= SCC_BASE + SCC_BYTES
-}
+/// Only the board's delegated device windows are available to users (`Memory::device`): q800's SCC
+/// page and the Apple Sound Chip's two pages (platform/q800/audio.rs owns that policy).
+pub use crate::board::device_memory_allowed;
 
 /// New entries are flushed because a 68040 may have walked them before the write.
 pub fn after_install(_cpus: u64, _executable: bool) {

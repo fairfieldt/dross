@@ -1,0 +1,23 @@
+[package]
+name = "q800-audio"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "q800-audio"
+path = "src/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "q800-audio-check"
+path = "src/check.rs"
+test = false
+bench = false
+
+[dependencies]
+audiod = { path = "../audiod", features = ["native"] }
+dross-rt = { path = "../rt" }
+dross-abi = { path = "../../abi" }

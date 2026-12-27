@@ -3,15 +3,19 @@ arch = "m68k"
 native-only = true
 
 [base]
-channels = ["channel seat", "channel q800-ctl", "channel q800-images", "channel q800-admin"]
-broker = "@q800-admin=admin/q800"
-rules = "programs:files"
+channels = ["channel seat", "channel q800-ctl", "channel q800-images", "channel q800-admin", "channel audioadmin", "channel audiocontrol"]
+broker = "@q800-admin=admin/q800 @audioadmin=admin/audio"
+rules = "programs:files,audio:audio"
 drivers = [
     "initctl q800-ctl",
     "files-image q800-images /tmp/services /oscar",
     "files-image-provider q800-admin programs /oscar",
     "service q800-console @serial=scc @q800-ctl=control @q800-images=images",
     "service q800-input @q800-input-ring=ring @q800-input-notify=notify @seat=seat",
+    # QEMU's built-in Apple Sound Chip (ASC/EASC) at 0x50014000; audiod's shared PROTOCOL_AUDIO v2 provider.
+    # settingsd holds the volume control; programs receive audio views through the broker.
+    "service q800-audio @audio=audio @audioadmin=services @audiocontrol=control",
 ]
 
+settingsd = "@audiocontrol=volume"
 session = "%offset=$display-offset %boot-epoch=$boot-epoch"
