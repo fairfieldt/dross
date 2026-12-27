@@ -97,7 +97,8 @@ def main():
             guest.expect('Dross/m68k: shared kernel on QEMU Quadra 800 (68040)\n')
             guest.expect(f'DROSS_SOURCE_SHA={manifest["source"]}\n')
             guest.expect('boot ok: 68040 shared scheduler starting init\n')
-            guest.expect('q800-console: native serial shell ready\n' + Q800_PROMPT)
+            # Init's log and the service share a UART; they can interleave.
+            guest.expect(Q800_PROMPT)
             if 'init: all checks passed\n' not in guest.text:
                 guest.expect('init: all checks passed\n')
             guest.type_command('uname')
@@ -113,14 +114,17 @@ def main():
             guest.expect('native 64-bit atomics passed\n' + Q800_PROMPT)
             guest.type_command('restart')
             guest.expect('leaving console service; init will restart it\n')
-            guest.expect('q800-console: native serial shell ready\n' + Q800_PROMPT)
+            # Init's log and the service share a UART; they can interleave.
+            guest.expect(Q800_PROMPT)
             if 'init: service q800-console: start 2\n' not in guest.text:
                 guest.expect('init: service q800-console: start 2\n')
             guest.type_command('echo after-restart')
             guest.expect('after-restart\n' + Q800_PROMPT)
+            guest.type_command('sleep')
+            guest.expect('timer woke a sleeping native task\n' + Q800_PROMPT)
             if problems := serial_problems(guest.text):
                 raise RuntimeError(f'shared kernel/service fault: {problems}')
-        print('q800 shared smoke: PASS (Dross kernel, init, interactive native task, timer wake)')
+        print('q800 shared smoke: PASS (Dross kernel, init, interactive native task, timer wake, atomics, service restart)')
         return
     if manifest['profile'] != 'q800-serial':
         parser.error('expected a q800 image')

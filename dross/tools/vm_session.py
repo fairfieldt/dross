@@ -144,6 +144,7 @@ def readiness(text, source, catalog_apps=None):
 
 
 Q800_PROMPT = 'dross-q800> '
+Q800_INIT = 'init: all checks passed\n'
 Q800_UNAME = 'Dross m68k 68040 QEMU Quadra 800 (shared kernel)\ndross-q800> '
 
 
@@ -156,7 +157,7 @@ def q800_boot_command(image, serial, initrd='boot.bundle'):
 
 def serial_readiness(text, source):
     failed = serial_problems(text)
-    missing = [f'missing: {line}' for line in (f'DROSS_SOURCE_SHA={source}\n', Q800_UNAME) if line not in text]
+    missing = [f'missing: {line}' for line in (f'DROSS_SOURCE_SHA={source}\n', Q800_INIT, Q800_UNAME) if line not in text]
     return not failed and not missing, failed + missing
 
 
@@ -272,7 +273,7 @@ def serve(run):
         text = serial()
         if state['phase'] == 'booting':
             if serial_only:
-                if not probed and Q800_PROMPT in text:
+                if not probed and Q800_PROMPT in text and Q800_INIT in text:
                     try:
                         probe_serial(console_socket)
                         probed = True

@@ -1672,7 +1672,8 @@ class VirtualMachines(unittest.TestCase):
     def test_q800_ready_only_after_serial_interaction_at_the_built_revision(self):
         boot = f'DROSS_SOURCE_SHA={VM_SHA}\nDross/m68k: MMU on\n'
         self.assertFalse(vm_session.serial_readiness(boot + vm_session.Q800_PROMPT, VM_SHA)[0])
-        transcript = boot + vm_session.Q800_UNAME
+        self.assertFalse(vm_session.serial_readiness(boot + vm_session.Q800_UNAME, VM_SHA)[0])
+        transcript = boot + vm_session.Q800_INIT + vm_session.Q800_UNAME
         self.assertEqual(vm_session.serial_readiness(transcript, VM_SHA), (True, []))
         self.assertFalse(vm_session.serial_readiness(transcript, '1'*40)[0])
         self.assertFalse(vm_session.serial_readiness(transcript + '\nDross/m68k: user fault\n', VM_SHA)[0])
