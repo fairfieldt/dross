@@ -148,10 +148,10 @@ Q800_INIT = 'init: all checks passed\n'
 Q800_UNAME = 'Dross m68k 68040 QEMU Quadra 800 (shared kernel)\ndross-q800> '
 
 
-def q800_boot_command(image, serial, initrd='boot.bundle', desktop=False):
+def q800_boot_command(image, serial, initrd='boot.bundle', desktop=False, serial_b='null'):
     """QEMU's ROM-free Quadra 800 entry; serial is the modem port backend."""
     return ['qemu-system-m68k', '-M', 'q800', '-cpu', 'm68040', '-accel', 'tcg', '-m', '128M' if desktop else '32M',
-            '-display', 'none', '-monitor', 'none', '-serial', serial, '-serial', 'null',
+            '-display', 'none', '-monitor', 'none', '-serial', serial, '-serial', serial_b,
             '-nic', 'none', '-no-reboot', '-kernel', image/'kernel.elf', '-initrd', image/initrd]
 
 
@@ -219,8 +219,10 @@ def serve(run):
     if direct:
         os.chmod(run, 0o700)
         console_socket = run/'serial.sock'
-        command = q800_boot_command(image, 'chardev:scc', desktop=True)
+        hostlink_socket = run/'host.sock'
+        command = q800_boot_command(image, 'chardev:scc', desktop=True, serial_b='chardev:hostlink')
         command += ['-chardev', 'socket,id=scc,path=serial.sock,server=on,wait=off,logfile=serial.log',
+                    '-chardev', 'socket,id=hostlink,path=host.sock,server=on,wait=off',
                     '-qmp', 'unix:qmp.sock,server=on,wait=off',
                     '-vnc', f'127.0.0.1:{vnc_port-5900},password=on']
         cwd = run
@@ -255,6 +257,9 @@ def serve(run):
           'ssh_port': ssh_port, 'qmp': str(qmp_socket), 'cwd': str(cwd)}
     if direct:
         vm['console'] = str(console_socket)
+        if hostlink_socket.exists():
+            hostlink_socket.chmod(0o600)
+        vm['hostlink'] = str(hostlink_socket)
     save(run/'vm.json', vm)
     os.chmod(run/'vm.json', 0o600)
 
@@ -546,6 +551,9 @@ def where(name, record):
         if not local:
             attach = shlex.join(['ssh', '-t', host, attach])
         lines.append(f'  serial: {attach}    (press Enter for a fresh prompt)')
+    if vm.get('hostlink'):
+        command = shlex.join(['python3', 'desktop/tools/ship.py', '--host', vm['hostlink']])
+        lines.append(f'  ship: {command}' + ('' if local else f'   (on {host})'))
     if vm.get('ssh_port'):
         key = record.get('ssh_key', f'{remote}/ssh-client')
         jump = '' if local else f' -J {host}'
