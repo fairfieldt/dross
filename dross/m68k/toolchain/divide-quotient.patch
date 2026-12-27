@@ -1,6 +1,6 @@
 --- a/llvm/lib/Target/M68k/M68kInstrArithmetic.td
 +++ b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
-@@ -601,8 +601,9 @@
+@@ -601,7 +601,8 @@
        (operand "$dst", 3),
        !if(SIGNED, 0b1, 0b0),
        /*SIZE*/0b0, 0b0000000,
@@ -11,4 +11,3 @@
 +      (operand "$dst", 3))
    );
  }
- 
