@@ -201,9 +201,9 @@ would, through powerd (over SSH, or typed into five-vm's and vaio-vm's terminal)
 copy of the build, data disk included, so files saved in a VM go with its session. The host keeps each session's
 records (serial log, READY.json and the screen at readiness, result.json) under its builder root's `runs/`.
 
-`q800` (Motorola 68040 under TCG on Pinkerton) runs the native Oscar desktop without a disk.
+`q800` (Motorola 68040 under TCG on Pinkerton) runs the native Oscar desktop with a persistent ext4 SCSI disk and Apple Sound Chip playback.
 `run` waits for Notepad's first window and prints the VNC, recovery serial, and live deployment endpoints.
-`stop` quits via QMP. See [the Quadra runbook](m68k/README.md) for controls, apps and smoke tests.
+`stop` checks filesystem shutdown before quitting QEMU. See [the Quadra runbook](m68k/README.md) for controls, apps and smoke tests.
 
 If one of these commands can't do something a target needs, fix the command (tools/platform.py, platforms.toml).
 Don't work around it with a script.

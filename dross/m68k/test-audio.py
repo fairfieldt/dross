@@ -14,6 +14,7 @@ playing. The captured WAV must contain 1 kHz audio before and after that restart
 the ASC has no capture path.
 """
 import argparse
+from contextlib import ExitStack
 import io
 import json
 import math
@@ -30,7 +31,9 @@ import wave
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
+sys.path.insert(0, str(ROOT / 'tools'))
 from ship import Q800Host  # noqa: E402
+from vm_session import finalize_q800_wave, q800_boot_command, q800_disk, q800_storage_finished, Q800_OFF
 
 
 def qmp(path, command, **arguments):
@@ -171,19 +174,22 @@ def main():
     if b'q800-audio-check' not in (image / 'apps.conf').read_bytes():
         parser.error('image lacks the q800-audio-check test app; build with -- --audio-test')
 
-    with tempfile.TemporaryDirectory(prefix='dross-q800-audio-') as directory:
-        run = Path(directory)
+    with ExitStack() as stack:
+        run = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='q8audio-', dir='/tmp')))
         wav = run / 'audio.wav'
         qmp_sock, host_sock = run / 'qmp.sock', run / 'host.sock'
-        command = [
-            'qemu-system-m68k', '-M', 'q800,audiodev=snd', '-cpu', 'm68040', '-accel', 'tcg', '-m', '128M',
-            '-display', 'none', '-monitor', 'none', '-serial', 'stdio',
-            '-chardev', f'socket,id=hostlink,path={host_sock},server=on,wait=off', '-serial', 'chardev:hostlink',
-            '-nic', 'none', '-no-reboot', '-kernel', str(image / 'kernel.elf'), '-initrd', str(image / 'boot.bundle'),
-            '-audiodev', f'wav,id=snd,path={wav}', '-qmp', f'unix:{qmp_sock},server=on,wait=off',
+        disk = None
+        if 'fs-shutdown q800-fs' in (image/'init.conf').read_text().splitlines():
+            disk, lock = q800_disk(run/'storage')
+            stack.enter_context(lock)
+        command = q800_boot_command(image, 'stdio', desktop=True, serial_b='chardev:hostlink',
+                                    disk=disk, audio=wav)
+        command += [
+            '-chardev', f'socket,id=hostlink,path={host_sock},server=on,wait=off',
+            '-qmp', f'unix:{qmp_sock},server=on,wait=off',
         ]
         start_wall = time.monotonic()
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         transcript = Transcript(process)
         try:
             transcript.wait(['q800-audio: EASC version 0xb0', 'run 1 ready'], args.timeout)
@@ -218,8 +224,17 @@ def main():
             for bad in ('KERNEL PANIC', 'user fault', 'kernel fault', 'q800-audio: failed', 'q800-audio: no `audio`'):
                 if bad in text:
                     raise RuntimeError(f'serial log contains {bad!r}')
+            if disk is not None:
+                for byte in b'shutdown\n':
+                    process.stdin.write(bytes([byte]))
+                    process.stdin.flush()
+                    time.sleep(.02)
+                transcript.wait(Q800_OFF, args.timeout)
+                if not q800_storage_finished(transcript.text()):
+                    raise RuntimeError('q800 did not acknowledge its filesystem shutdown')
             qmp(qmp_sock, 'quit')
             process.wait(timeout=15)
+            finalize_q800_wave(wav)
             result = analyze(wav, restart_wall, start_wall)
             result['client_gaps'] = gaps
             result['service_runs'] = text.count('q800-audio: EASC version 0xb0')

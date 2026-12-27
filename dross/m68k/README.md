@@ -12,17 +12,18 @@ The managed target builds and runs on Pinkerton. From `dross/`:
 
 ```sh
 cargo xtask build q800
-cargo xtask install q800   # no-op: direct boot, no disk
+cargo xtask install q800   # no-op: the VM boots the built image
 cargo xtask run q800
 cargo xtask status q800
 cargo xtask stop q800
 ```
 
-`run` waits for the requested commit, the launcher catalog, and a presented
-Notepad window. Open the printed password-protected VNC endpoint. The separate
-serial socket is a recovery console (`uname`, `echo`, `sleep`, `check`, `restart`).
-`stop` quits via QMP. The session directory retains the transcript and a
-screenshot from readiness.
+`run` waits for the requested commit, the data filesystem, the launcher catalog,
+and a presented Notepad window. Open the printed password-protected VNC endpoint. The separate
+serial socket is a recovery console (`uname`, `echo`, `sleep`, `check`, `restart`, `shutdown`).
+`stop` asks init to drain fsd, stops the SCSI service, and then quits QEMU.
+If init cannot confirm shutdown, the keeper leaves QEMU running and reports why.
+The session directory keeps the transcript, readiness screenshot, and `audio.wav`.
 
 For live updates, use the command printed by `run` on the host that runs QEMU.
 For example:
@@ -34,10 +35,12 @@ python3 desktop/tools/ship.py --host "$HOST_SOCK" oscar-notepad
 ```
 
 The last command uploads a build for the next launch of Notepad. The host socket
-is local to that QEMU session; uploaded builds and settings are lost at shutdown.
+is local to that QEMU session; uploaded builds are lost at shutdown. Files and
+settings persist on the data disk.
 
 To build locally on macOS/arm64, use Rust/Cargo for xtask, Python 3.12+, Xcode,
-CMake, Ninja, GNU `m68k-elf-gcc` and binutils, and QEMU with the `q800` machine.
+CMake, Ninja, GNU `m68k-elf-gcc` and binutils, `mke2fs` (e2fsprogs), and QEMU
+with the `q800` machine.
 The patched compiler uses this exact dated Rust distribution:
 
 ```sh
@@ -51,17 +54,19 @@ python3 m68k/test-q800.py "$OUT" --screens /tmp/dross-q800-screens
 The first build produces the pinned patched LLVM in the checkout's `target/`
 and uses it only for that build. See [compiler qualification](SHARED-KERNEL.md)
 for the reason and separate allocator test. No Macintosh ROM or Linux guest
-is needed. To open the same image in foreground QEMU on a Mac:
+is needed. The smoke uses `-display none` and QMP to test the keyboard and
+read the framebuffer. The QEMU `-initrd` is a Dross module bundle.
 
-```sh
-qemu-system-m68k -M q800,audiodev=snd -audiodev coreaudio,id=snd \
-  -cpu m68040 -accel tcg -m 128M \
-  -display cocoa -monitor none -serial stdio -serial null -nic none -no-reboot \
-  -kernel "$OUT/kernel.elf" -initrd "$OUT/boot.bundle"
-```
+## Persistent data
 
-The smoke uses `-display none` and a QMP socket for keyboard input and screenshots.\nThe `-initrd` file is a Dross module bundle, not a Linux ramdisk. The warning
-that QEMU's NIC has no peer is expected.
+The keeper creates `state/q800/data.img` under the builder root on first
+run (normally `~/.local/state/dross/build/state/q800/data.img` on Pinkerton).
+It is a sparse 256 MiB ext4 image attached as SCSI target 0 on the emulated
+ESP controller. The keeper never reformats an existing file or opens a host
+disk. It holds an exclusive lock for the lifetime of QEMU. Back up the image
+only after stopping the VM. Documents live under `/home`; settings have a
+separate `/settings` directory. Builds and transient run directories do not
+replace the data disk.
 
 ## Hardware-only regression
 
@@ -103,7 +108,7 @@ fails with "no default audio driver available".
 
 QEMU's WAV header is written at ASC open, but QMP quit leaves its RIFF/data
 length fields zero; the PCM follows the 44-byte header to EOF. The capture test
-normalizes those two fields before parsing. The ASC's native format is stereo
+and managed keeper normalize those two fields after QEMU exits. The ASC's native format is stereo
 unsigned 8-bit at 22,257 Hz; QEMU resamples it to the backend (44.1 kHz stereo
 S16 by default for WAV).
 
