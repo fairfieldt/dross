@@ -71,12 +71,75 @@ pub fn covers_path(path: &str) -> bool {
     deploy::allowed_path(&TABLE.lock().prefixes, path)
 }
 
+/// Whether a files provider rooted at `prefix` has a matching store route.
+pub fn serves_prefix(prefix: &str) -> bool {
+    TABLE.lock().prefixes.iter().any(|p| p == prefix)
+}
+
 /// A current uploaded image, duplicated for one launch.
 pub fn image(path: &str) -> Option<Image> {
     let table = TABLE.lock();
     let entry = table.entries.iter().find(|e| e.path == path)?;
     let memory = entry.current.memory.try_duplicate(rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE).ok()?;
     Some(Image::from_memory(memory, entry.current.length))
+}
+
+/// A stored file served to a read-only files provider: image bytes stay in a Memory object,
+/// while a tiny build record is served from memory as bytes.
+pub enum Content {
+    Memory(Memory, u64),
+    Bytes(Vec<u8>),
+}
+
+impl Content {
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Memory(_, length) => *length,
+            Self::Bytes(bytes) => bytes.len() as u64,
+        }
+    }
+
+    /// Copies at most `count` bytes from `offset`; an offset past the end is an empty read.
+    pub fn read(&self, offset: u64, count: usize) -> Option<Vec<u8>> {
+        let length = self.len();
+        if offset >= length || count == 0 {
+            return Some(Vec::new());
+        }
+        let start = usize::try_from(offset).ok()?;
+        let end = usize::try_from(offset.checked_add(count as u64)?.min(length)).ok()?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(end - start).ok()?;
+        match self {
+            Self::Bytes(bytes) => out.extend_from_slice(&bytes[start..end]),
+            Self::Memory(memory, length) => {
+                let backing = length.checked_next_multiple_of(4096)?;
+                let map = memory.map(0, backing, vm::READ).ok()?;
+                // SAFETY: `backing` covers the whole file, and `end <= length`.
+                out.extend_from_slice(unsafe { &core::slice::from_raw_parts(map.as_ptr(), end as usize)[start..end] });
+                map.unmap().ok()?;
+            }
+        }
+        Some(out)
+    }
+}
+
+/// A read-only file below the store's prefixes. `path.source` is the record carried beside `path`.
+pub fn content(path: &str) -> Option<Content> {
+    let table = TABLE.lock();
+    if let Some(base) = path.strip_suffix(".source") {
+        if !deploy::allowed_path(&table.prefixes, base) {
+            return None;
+        }
+        let entry = table.entries.iter().find(|e| e.path == base)?;
+        let record = entry.current.record.clone()?;
+        return Some(Content::Bytes(record));
+    }
+    if !deploy::allowed_path(&table.prefixes, path) {
+        return None;
+    }
+    let entry = table.entries.iter().find(|e| e.path == path)?;
+    let memory = entry.current.memory.try_duplicate(rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE).ok()?;
+    Some(Content::Memory(memory, entry.current.length))
 }
 
 /// The record sent beside the current image, in `NAME.source`'s format.

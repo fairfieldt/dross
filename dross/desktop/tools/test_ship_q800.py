@@ -5,6 +5,7 @@ import hashlib
 import io
 import socket
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -158,6 +159,8 @@ class HostlinkTests(unittest.TestCase):
         ship.Q800 = self.host
 
     def tearDown(self):
+        if ship.Q800 is not None and ship.Q800 is not self.host:
+            ship.Q800.close()
         ship.Q800 = None
         self.host.close()
         self.guest.close()
@@ -217,6 +220,36 @@ class HostlinkTests(unittest.TestCase):
             self.guest.next_shipped = False
             with self.assertRaisesRegex(SystemExit, 'built-in instead of the shipped build'):
                 ship.restart_service(self.guest.path, 'q800-console', Path(f.name))
+
+    def test_main_accepts_socket_host_for_service_restart_and_app_rollback(self):
+        import unittest.mock as mock
+        try:
+            with tempfile.NamedTemporaryFile(suffix='.elf') as f:
+                f.write(m68k_elf(b'version5'))
+                f.flush()
+                out = io.StringIO()
+                with mock.patch.object(sys, 'argv', ['ship.py', '--host', self.guest.path, '--restart', 'q800-console', '--file', f.name]), \
+                     contextlib.redirect_stdout(out):
+                    ship.main()
+                self.assertIn('restarted: run 2', out.getvalue())
+                self.assertEqual(self.guest.restarts, 1)
+            path = f'/oscar/bin/{ship.protocol_version()}/oscar-launcher'
+            self.host.put(path, m68k_elf(b'old-app'), b'abc 1\n')
+            self.host.put(path, m68k_elf(b'new-app'), b'def 2\n')
+            out = io.StringIO()
+            with mock.patch.object(sys, 'argv', ['ship.py', '--host', self.guest.path, 'oscar-launcher', '--rollback']), \
+                 contextlib.redirect_stdout(out):
+                ship.main()
+            self.assertIn('oscar-launcher rolled back', out.getvalue())
+            self.assertEqual(self.guest.files[path][0], m68k_elf(b'old-app'))
+            out = io.StringIO()
+            with mock.patch.object(sys, 'argv', ['ship.py', '--host', self.guest.path, 'oscar-launcher', '--remove']), \
+                 contextlib.redirect_stdout(out):
+                ship.main()
+            self.assertIn('oscar-launcher removed', out.getvalue())
+            self.assertNotIn(path, self.guest.files)
+        finally:
+            ship.use_architecture('x86_64')
 
     def test_bad_elf_refused(self):
         with tempfile.NamedTemporaryFile(suffix='.elf') as f:
