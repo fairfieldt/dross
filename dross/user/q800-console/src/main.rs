@@ -197,10 +197,12 @@ fn b_byte_idle(ctrl: *mut u8, data: *mut u8) -> Option<u8> {
     }
 }
 
-/// Inside a frame: spin/yield so each byte QEMU places in the one-byte ESCC register is taken as
-/// soon as it arrives, with a stall bound so a broken host cannot spin forever.
+/// Inside a frame: spin so each byte QEMU places in the one-byte ESCC register is taken as soon
+/// as it arrives, with a stall bound so a broken host cannot spin forever. The scheduler tick
+/// still preempts this thread, keeping serial A responsive; the clock is consulted sparingly.
 fn b_byte_fast(ctrl: *mut u8, data: *mut u8) -> Option<u8> {
     let started = sys::clock();
+    let mut checks = 0u32;
     loop {
         if STOP.load(Ordering::Acquire) {
             return None;
@@ -208,28 +210,82 @@ fn b_byte_fast(ctrl: *mut u8, data: *mut u8) -> Option<u8> {
         if b_read(ctrl) & 1 != 0 {
             return Some(unsafe { data.read_volatile() });
         }
-        if sys::clock().saturating_sub(started) > 10_000_000_000 {
+        checks = checks.wrapping_add(1);
+        if checks & 0xfff == 0 && sys::clock().saturating_sub(started) > 10_000_000_000 {
             return None;
         }
-        sys::yield_now();
+        core::hint::spin_loop();
     }
 }
 
-fn b_put(ctrl: *mut u8, data: *mut u8, byte: u8) -> bool {
+/// Reads a slice with one stall deadline, for path/record bytes.
+fn read_slice(ctrl: *mut u8, data: *mut u8, out: &mut [u8]) -> bool {
     let started = sys::clock();
-    loop {
-        if STOP.load(Ordering::Acquire) {
-            return false;
+    let mut checks = 0u32;
+    for slot in out.iter_mut() {
+        loop {
+            if STOP.load(Ordering::Acquire) {
+                return false;
+            }
+            if b_read(ctrl) & 1 != 0 {
+                *slot = unsafe { data.read_volatile() };
+                break;
+            }
+            checks = checks.wrapping_add(1);
+            if checks & 0xfff == 0 && sys::clock().saturating_sub(started) > 10_000_000_000 {
+                return false;
+            }
+            core::hint::spin_loop();
         }
-        if b_read(ctrl) & 4 != 0 {
-            unsafe { data.write_volatile(byte) };
-            return true;
-        }
-        if sys::clock().saturating_sub(started) > 10_000_000_000 {
-            return false;
-        }
-        sys::yield_now();
     }
+    true
+}
+
+/// Streams an image straight into its backing Memory mapping, one ESCC RX byte per loop.
+fn read_image(ctrl: *mut u8, data: *mut u8, base: *mut u8, len: usize) -> bool {
+    let started = sys::clock();
+    let mut checks = 0u32;
+    let mut offset = 0usize;
+    while offset < len {
+        loop {
+            if STOP.load(Ordering::Acquire) {
+                return false;
+            }
+            if b_read(ctrl) & 1 != 0 {
+                unsafe { base.add(offset).write(data.read_volatile()) };
+                offset += 1;
+                break;
+            }
+            checks = checks.wrapping_add(1);
+            if checks & 0xfff == 0 && sys::clock().saturating_sub(started) > 10_000_000_000 {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    true
+}
+
+fn write_slice(ctrl: *mut u8, data: *mut u8, bytes: &[u8]) -> bool {
+    let started = sys::clock();
+    let mut checks = 0u32;
+    for &byte in bytes {
+        loop {
+            if STOP.load(Ordering::Acquire) {
+                return false;
+            }
+            if b_read(ctrl) & 4 != 0 {
+                unsafe { data.write_volatile(byte) };
+                break;
+            }
+            checks = checks.wrapping_add(1);
+            if checks & 0xfff == 0 && sys::clock().saturating_sub(started) > 10_000_000_000 {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    true
 }
 
 fn rd16(b: &[u8], at: usize) -> u16 {
@@ -283,19 +339,10 @@ fn hostlink(page: usize, control: Handle, images: Handle) {
             continue;
         }
         matched = 0;
-        let mut got = 4usize;
-        while got < HOST_HEADER {
-            let Some(byte) = b_byte_fast(bctrl, bdata) else {
-                if STOP.load(Ordering::Acquire) {
-                    return;
-                }
-                matched = 0;
-                break;
-            };
-            header[got] = byte;
-            got += 1;
-        }
-        if got != HOST_HEADER {
+        if !read_slice(bctrl, bdata, &mut header[4..HOST_HEADER]) {
+            if STOP.load(Ordering::Acquire) {
+                return;
+            }
             continue;
         }
         handle_frame(bctrl, bdata, &header, control, images);
@@ -316,7 +363,7 @@ fn handle_frame(bctrl: *mut u8, bdata: *mut u8, header: &[u8; HOST_HEADER], cont
     }
     let mut path_buf = [0u8; deploy::MAX_PATH];
     let mut record_buf = [0u8; deploy::MAX_RECORD];
-    if !read_exact(bctrl, bdata, &mut path_buf[..path_len]) || !read_exact(bctrl, bdata, &mut record_buf[..record_len]) {
+    if !read_slice(bctrl, bdata, &mut path_buf[..path_len]) || !read_slice(bctrl, bdata, &mut record_buf[..record_len]) {
         return;
     }
     let Ok(path) = core::str::from_utf8(&path_buf[..path_len]) else {
@@ -361,24 +408,11 @@ fn handle_frame(bctrl: *mut u8, bdata: *mut u8, header: &[u8; HOST_HEADER], cont
                 return;
             };
             let len = image_len as usize;
-            let mut offset = 0usize;
-            let mut ok = true;
-            while offset < len {
-                let Some(byte) = b_byte_fast(bctrl, bdata) else {
-                    if STOP.load(Ordering::Acquire) {
-                        return;
-                    }
+            let received = read_image(bctrl, bdata, base, len);
+            if map.unmap().is_err() || !received {
+                if !STOP.load(Ordering::Acquire) {
                     send_reply(bctrl, bdata, id, deploy::status::FAILED, &[]);
-                    return;
-                };
-                unsafe { base.add(offset).write(byte) };
-                offset += 1;
-            }
-            if map.unmap().is_err() {
-                ok = false;
-            }
-            if !ok {
-                send_reply(bctrl, bdata, id, deploy::status::FAILED, &[]);
+                }
                 return;
             }
             let mut sha256 = [0u8; 32];
@@ -428,14 +462,6 @@ fn handle_frame(bctrl: *mut u8, bdata: *mut u8, header: &[u8; HOST_HEADER], cont
     }
 }
 
-fn read_exact(ctrl: *mut u8, data: *mut u8, out: &mut [u8]) -> bool {
-    for slot in out.iter_mut() {
-        let Some(byte) = b_byte_fast(ctrl, data) else { return false };
-        *slot = byte;
-    }
-    true
-}
-
 fn deploy_reply(images: Handle, id: u32) -> Result<(i32, bool), i32> {
     let mut buf = [0u8; deploy::REPLY_BYTES];
     let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
@@ -458,11 +484,10 @@ fn send_reply(ctrl: *mut u8, data: *mut u8, id: u32, status: i32, payload: &[u8]
     header[8..12].copy_from_slice(&id.to_le_bytes());
     header[12..16].copy_from_slice(&status.to_le_bytes());
     header[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    for &byte in header.iter().chain(payload.iter()) {
-        if !b_put(ctrl, data, byte) {
-            return;
-        }
+    if !write_slice(ctrl, data, &header) {
+        return;
     }
+    let _ = write_slice(ctrl, data, payload);
 }
 
 fn initctl_connect(control: Handle, request: &initctl::Request) -> Option<Handle> {
