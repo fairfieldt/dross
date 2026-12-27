@@ -101,7 +101,7 @@ def desktop(image, source, screens):
         screens.mkdir(parents=True, exist_ok=True)
         with Guest(image, image/'boot.bundle', sock) as guest:
             for required in ('launcher: lists ', 'windowd: first frame on the display',
-                             'launcher: started oscar-notepad', 'first window frame "Notepad"',
+                             'launcher: started oscar-notepad', 'first window frame "Untitled - Notepad"',
                              'init: all checks passed'):
                 if required not in guest.text:
                     guest.offset = 0

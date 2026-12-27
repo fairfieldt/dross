@@ -163,7 +163,7 @@ def serial_readiness(text, source):
 
 def q800_readiness(text, source, catalog_apps=None):
     ready, found = readiness(text, source, catalog_apps, [
-        'windowd: first frame on the display', 'first window frame "Notepad"',
+        'windowd: first frame on the display', 'first window frame "Untitled - Notepad"',
         'launcher: started oscar-notepad', Q800_INIT])
     faults = serial_problems(text)
     return ready and not faults, found + [f'failed: {line}' for line in faults]
