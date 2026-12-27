@@ -498,18 +498,23 @@ impl ScsiDisk {
 
     /// Stop serving: flush what was acknowledged if the controller is healthy, then reset the ESP to
     /// disconnected mode. No request is active here (the block server answers one at a time).
-    pub fn quiesce(&mut self) {
-        if !self.faulted {
+    pub fn quiesce(&mut self) -> Result<(), Error> {
+        let result = if self.faulted {
+            Err(Error::Faulted)
+        } else {
             let deadline = self.esp.deadline(QUIESCE_NS);
-            let _ = self.esp.select(&cdb_sync_cache(), deadline).and_then(|()| {
-                if self.esp.phase() == STAT_ST {
-                    self.esp.finish_status(deadline)
-                } else {
-                    Err(Error::Protocol)
+            self.esp.select(&cdb_sync_cache(), deadline).and_then(|()| {
+                if self.esp.phase() != STAT_ST {
+                    return Err(Error::Protocol);
                 }
-            });
-        }
+                match self.esp.finish_status(deadline)? {
+                    0 => Ok(()),
+                    status => Err(Error::Status(status)),
+                }
+            })
+        };
         self.esp.reset();
+        result
     }
 }
 

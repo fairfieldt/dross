@@ -96,9 +96,13 @@ fn main(boot: Handle) -> i32 {
     drop(server);
     let _ = sys::vm_unmap(window_at, window_len);
     let _ = sys::close(window_memory);
-    service_disk.0.quiesce();
+    let quiesced = service_disk.0.quiesce();
     let _ = sys::vm_unmap(page, PAGE_BYTES as u64);
     let _ = sys::close(esp_handle);
+    if let Err(error) = quiesced {
+        println!("q800-scsi: flush failed, run {run}: {error:?}; ESP reset");
+        return 1;
+    }
     match result {
         Ok(()) => {
             println!("q800-scsi: stopped, run {run}: ESP reset");
