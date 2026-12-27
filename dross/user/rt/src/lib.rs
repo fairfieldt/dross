@@ -128,7 +128,7 @@ pub struct StackNote {
 impl StackNote {
     pub const fn new(bytes: usize) -> Self {
         assert!(bytes > 0 && bytes <= u32::MAX as usize);
-        Self { name_bytes: 6, description_bytes: 4, kind: dross_abi::layout::STACK_NOTE, name: *b"Dross\0\0\0", bytes: bytes as u32 }
+        Self { name_bytes: 6, description_bytes: 4, kind: dross_abi::layout::STACK_NOTE, name: *b"Dross\0\0\0", bytes: (bytes as u32).to_le() }
     }
 }
 

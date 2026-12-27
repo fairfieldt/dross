@@ -9,7 +9,7 @@ pub struct Handle(pub u32);
 
 pub type Result<T> = core::result::Result<T, Error>;
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64", all(target_arch = "aarch64", not(target_vendor = "apple")))))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64", target_arch = "m68k", all(target_arch = "aarch64", not(target_vendor = "apple")))))]
 fn syscall(_: u64, _: [u64; 6]) -> Result<u64> {
     // Host builds of crates that use this (gpud-platform's dross backend) never run on dross.
     Err(Error::BadSyscall)
@@ -54,6 +54,16 @@ fn syscall(nr: u64, a: [u64; 6]) -> Result<u64> {
     } else {
         Err(Error::from_status(status as i64).unwrap_or(Error::BadSyscall))
     }
+}
+
+#[cfg(target_arch = "m68k")]
+fn syscall(nr: u64, a: [u64; 6]) -> Result<u64> {
+    unsafe extern "C" {
+        fn dross_m68k_syscall(number: u32, args: *const u64, result: *mut u64) -> i32;
+    }
+    let mut result = 0;
+    let status = unsafe { dross_m68k_syscall((nr | dross_abi::NATIVE) as u32, a.as_ptr(), &mut result) };
+    if status == 0 { Ok(result) } else { Err(Error::from_status(i64::from(status)).unwrap_or(Error::BadSyscall)) }
 }
 
 pub fn log(s: &str) {
