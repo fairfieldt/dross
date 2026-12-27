@@ -28,6 +28,15 @@ path = ["/opt/homebrew/bin"]
 wrap = "nice -n 10"
 jobs = 12
 
+# The Crusoe TM5800 Quadra 800 runtime source (companion crusoe-tm5 repository, commit below). One pinned
+# source archive, unpacked through tools/pinned.py's source_tree into the builder tree's target cache; no other
+# checkout or git revision is read. `cargo xtask image vaio-q800` calls the unpacked builder with the shared
+# 68040 image's kernel.elf and boot.bundle.
+[inputs.crusoe-runtime]
+revision = "854748e514e816b5e031a29e306d43ba77ea8883"
+prefix = "crusoe-tm5"
+files = { "crusoe-tm5-854748e.tar.gz" = "1017c5ead099c912d5d4859ad7beff3ee8512e380054a1349ce25d1a4912ac93" }
+
 # Files no step can build, by hash. Each lands at the path named here, under its input's directory in cache/.
 [inputs.q800-llvm.files]
 "rust-llvm.tar.gz" = "f15ea9d54de3e892a3e5912ec6fa20f6cec75b28eb5dfff811af91e4f0561f5f"
@@ -288,6 +297,24 @@ image = "q800"
 install = "none"
 run = "vm"
 vm = { host = "pinkerton", kind = "q800" }
+
+# Diagnostic-only S4 probe for the VAIO Quadra runtime (not the working interactive vaio-q800 target): builds the
+# shared 68040 q800 image and the pinned Crusoe TM5800 runtime ELF, stages it through the VAIO netboot agent's ACPI
+# S4 cold cycle into D:/dross/kit.kernel (never firmware, i586 boot slots or D:/dross/quadra-dross.hda), and retains
+# evidence. It stays fail-closed: there is no host-visible guest readiness channel yet, so `run` never reports the
+# desktop ready. `stop` has no early runtime control and only reconciles the VAIO returning to netboot, reporting
+# that the mounted guest filesystem was not gracefully shut down.
+[targets.vaio-q800-probe]
+machine = "vaio"        # shares the physical VAIO's controller lock and session custody with the other vaio targets
+tree = "q800"           # reuses q800's persistent builder tree (same 040 toolchain)
+builder = "pinkerton"   # the q800 patched LLVM toolchain is qualified on macOS arm64
+description = "Sony VAIO PCG-C1MSX: diagnostic S4 probe of the shared 68040 image through the pinned Crusoe runtime (fail-closed, not an interactive desktop target)"
+image = "vaio-q800"
+install = "vaio-q800-probe"
+run = "vaio-q800-probe"
+seconds = 300           # bounded probe watchdog; the standard run default would exceed the ALi 63-minute limit
+args = ["--crusoe-runtime-archive", "{inputs.crusoe-runtime}/crusoe-tm5-854748e.tar.gz",
+        "--q800-disk-file", "dross/quadra-dross.hda", "--q800-disk-bytes", "268435456"]
 
 [targets.hoki]
 description = "Fossil Gen 6 smartwatch (hoki, SDM429W): Dross GICv2 kernel + Oscar watch face, honeycomb app launcher and PM660/Raydium hardware demos"

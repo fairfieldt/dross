@@ -22,9 +22,10 @@ spec = importlib.util.spec_from_file_location('platform_tool', HERE/'platform.py
 platform = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(platform)
 
-INSTALL = {'none', 'hallow-drossboot', 'disk-tools', 'indite-grub', 'deck-sd', 'vaio-xp', 'vaio-dross'}
+INSTALL = {'none', 'hallow-drossboot', 'disk-tools', 'indite-grub', 'deck-sd', 'vaio-xp', 'vaio-dross',
+           'vaio-q800-probe'}
 RUN = {'five-desktop', 'hallow-ram', 'indite-installed', 'deck-sd', 'hoki-fastboot', 'vm', 'vaio-xp', 'vaio-dross',
-       'vaio-guardian-qualify', 'vaio-writer-trial', 'vaio-writer-authorized'}
+       'vaio-guardian-qualify', 'vaio-writer-trial', 'vaio-writer-authorized', 'vaio-q800-probe'}
 
 
 class Config(unittest.TestCase):
@@ -61,7 +62,7 @@ class Config(unittest.TestCase):
             platform.STATE = Path(state)
             try:
                 for name in ('vaio', 'vaio-cms-guardian-qualify', 'vaio-cms-guardian',
-                             'vaio-cms-writer-withheld'):
+                             'vaio-cms-writer-withheld', 'vaio-q800-probe'):
                     self.assertEqual(platform.machine_state(name), Path(state)/'vaio')
                 self.assertEqual(platform.STATE/'vaio-cms-guardian/build.json',
                                  Path(state)/'vaio-cms-guardian/build.json')
@@ -105,7 +106,7 @@ class Config(unittest.TestCase):
         # from the VAIO yet (no link back until its network lane), so its run and stop say what to do there.
         self.assertEqual(set(platform.SESSION_FILES), RUN - {'vm', 'vaio-xp', 'vaio-dross',
                                                               'vaio-guardian-qualify', 'vaio-writer-trial',
-                                                              'vaio-writer-authorized'})
+                                                              'vaio-writer-authorized', 'vaio-q800-probe'})
 
     def test_x86_targets_take_every_input_from_the_store(self):
         # The firmware, keys, Quake, the pi runtime and the Deck's boot target are pinned inputs: no builder paths.
