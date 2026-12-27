@@ -61,14 +61,15 @@ def main():
                                 'q800-console': native/'q800-console', 'q800-input': native/'q800-input',
                                 'q800-audio': native/'q800-audio', 'q800-scsi': native/'q800-scsi',
                                 'fsd': native/'fsd', **apps, **extra}.items():
-        # Preserve special notes and runtime symbol layout, without putting
-        # debug sections in guest RAM. Fail if a recipe returned another ISA.
+        # The kernel loads these static executables from program headers, not
+        # the symbol table. Keep the original for offline symbolization; don't
+        # reserve guest RAM for its debug sections or symbol names.
         with executable.open('rb') as elf:
             header = elf.read(20)
         if header[:6] != b'\x7fELF\x01\x02' or header[18:20] != b'\x00\x04':
             raise SystemExit(f'{program}: expected a native m68k ELF32/MSB')
         dest = guest/program
-        subprocess.run(['m68k-elf-objcopy', '--strip-debug', executable, dest], check=True)
+        subprocess.run(['m68k-elf-objcopy', '--strip-all', executable, dest], check=True)
         modules[program] = dest
     pack(out/'boot.bundle', modules.items())
 

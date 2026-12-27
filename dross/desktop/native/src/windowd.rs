@@ -112,7 +112,7 @@ enum CloseReason {
     PendingLimit(&'static str),
     Encode,
     Send(Error),
-    Surface,
+    Surface(Error),
     Attachments,
     Decode,
     Read(Error),
@@ -328,8 +328,8 @@ fn queue_with(
                             c.surfaces.push(surface);
                             Some(client)
                         }
-                        Err(_) => {
-                            mark_dead(c, CloseReason::Surface);
+                        Err(error) => {
+                            mark_dead(c, CloseReason::Surface(error));
                             continue;
                         }
                     }
