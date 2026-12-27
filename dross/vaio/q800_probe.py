@@ -114,11 +114,13 @@ class Agent:
     """The VAIO Linux netboot agent's narrow HTTP interface (status / stage-cycle)."""
 
     def __init__(self, base_url: str = AGENT_URL, token: str | None = None, timeout: float = 15,
-                 opener=urllib.request.urlopen):
+                 opener=None):
         self.base_url = base_url.rstrip('/')
         self.token = default_token() if token is None else token
         self.timeout = timeout
-        self.opener = opener
+        # Never send a dedicated local machine's payload or token via a proxy.
+        self.opener = opener if opener is not None else urllib.request.build_opener(
+            urllib.request.ProxyHandler({})).open
 
     def _request(self, method: str, path: str, data: bytes | None = None, timeout: float | None = None):
         headers = {}

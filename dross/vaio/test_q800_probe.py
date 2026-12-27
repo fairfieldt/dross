@@ -8,6 +8,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 DROSS = HERE.parent
@@ -396,6 +397,14 @@ class Q800ProbeTests(unittest.TestCase):
         self.assertIn('args=mode%3Dstage1-install', request.full_url)
         self.assertIn('wdt=85', request.full_url)
         self.assertIn('wake=8', request.full_url)
+
+    def test_agent_ignores_controller_proxies(self):
+        with mock.patch.object(qp.urllib.request, 'build_opener') as build:
+            agent = qp.Agent(token='')
+            handler = build.call_args.args[0]
+            self.assertIsInstance(handler, qp.urllib.request.ProxyHandler)
+            self.assertEqual(handler.proxies, {})
+            self.assertEqual(agent.opener, build.return_value.open)
 
     def test_agent_rejects_non_multiboot_payloads_before_upload(self):
         agent = qp.Agent(base_url='http://vaio:8099', token='', opener=lambda *a, **k: None)
