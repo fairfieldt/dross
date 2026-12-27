@@ -68,7 +68,7 @@ class Catalog(unittest.TestCase):
     def test_it_loads_and_validates(self):
         catalog = app_catalog.load()
         self.assertGreaterEqual(len(catalog['apps']), 13)
-        self.assertEqual(set(catalog['platforms']), {'deck', 'indite', 'five', 'aarch64', 'x86-vm', 'hallow', 'phone', 'vaio'})
+        self.assertEqual(set(catalog['platforms']), {'deck', 'indite', 'five', 'aarch64', 'x86-vm', 'hallow', 'phone', 'vaio', 'q800'})
 
     def test_every_xtask_desktop_is_a_catalog_platform(self):
         source = (DROSS / 'xtask/src/main.rs').read_text()
@@ -107,7 +107,8 @@ class Catalog(unittest.TestCase):
         # Architectures differ only in target and toolchain, never in what is built.
         for program in app_catalog.NATIVE_CARGO | app_catalog.LINUX_CARGO:
             built = set()
-            for arch in app_catalog.ARCHES:
+            arches = app_catalog.ARCHES if program in app_catalog.NATIVE_CARGO else app_catalog.LINUX_TARGET
+            for arch in arches:
                 command = app_catalog.recipe(program, arch).command
                 target = command.index('--target')
                 built.add(tuple(word for i, word in enumerate(command[target + 2:])))

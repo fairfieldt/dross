@@ -23,7 +23,7 @@ import tomllib
 DESKTOP = Path(__file__).resolve().parents[1]
 DROSS = DESKTOP.parent
 CATALOG = DESKTOP / 'oscar/catalog.toml'
-ARCHES = ('x86_64', 'aarch64', 'riscv64', 'i586')
+ARCHES = ('x86_64', 'aarch64', 'riscv64', 'i586', 'm68k')
 # `folder` is the app's own data folder, written `folder:NAME` with NAME its data folder (a launcher from task #2056).
 REACH = ('files', 'source', 'network', 'gpu', 'linux', 'audio', 'location', 'microphone', 'camera', 'bluetooth', 'wifi',
          'settings', 'resources', 'telemetry', 'picker', 'folder')
@@ -32,7 +32,7 @@ DATA_INPUTS = ('quake-data', 'diablo2-data')
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'bluetooth', 'linux', 'touch',
                 'phone')
 NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf',
-                 'i586': 'i586-unknown-none'}
+                 'i586': 'i586-unknown-none', 'm68k': 'm68040-dross'}
 LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl',
                 'i586': 'i586-unknown-linux-musl'}
 # The one `disk` entry that is not an app: the platform's Linux root (desktop_graph.linux_root) goes on its data disk at
@@ -448,22 +448,42 @@ def linux_environment(arch):
     return environment
 
 
+# The q800's pinned compiler and patched LLVM: m68k/toolchain/llvm.py builds the dylib and rustc-wrapper.sh loads it.
+M68K_TOOLCHAIN = 'nightly-2026-12-12'
+
+
 def native_target(arch):
     """cargo's arguments that choose `arch`'s native target; what is built lands in target/NATIVE_TARGET[arch].
     Rust has no 32-bit x86 target without an operating system: i586's is i586/i586-unknown-none.json (i586/README.md),
-    and cargo builds core and alloc for it with the programs, which takes native_environment's RUSTC_BOOTSTRAP."""
+    and cargo builds core and alloc for it with the programs, which takes native_environment's RUSTC_BOOTSTRAP.
+    The 68040 target is a json target spec too, built with the pinned nightly and its patched LLVM (m68k/README.md)."""
     if arch == 'i586':
         return ['-Zjson-target-spec', '-Zbuild-std=core,alloc,compiler_builtins', '-Zbuild-std-features=compiler-builtins-mem',
                 '--target', str(DROSS / 'i586/i586-unknown-none.json')]
+    if arch == 'm68k':
+        return ['-Zjson-target-spec', '-Zbuild-std=core,alloc', '-Zbuild-std-features=compiler-builtins-mem',
+                '--target', str(DROSS / 'm68k/toolchain/m68040-dross.json')]
     return ['--target', NATIVE_TARGET[arch]]
 
 
 def native_environment(arch):
+    if arch == 'm68k':
+        # The caller supplies the q800 link objects and target directory (build-shared.sh); these select the pinned
+        # compiler and make rustc load the matching patched LLVM dylib.
+        return {'RUSTUP_TOOLCHAIN': M68K_TOOLCHAIN,
+                'RUSTC_WRAPPER': str(DROSS / 'm68k/toolchain/rustc-wrapper.sh')}
     unstable = {'RUSTC_BOOTSTRAP': '1'} if arch == 'i586' else {}
     if arch not in CC:
         return unstable  # x86_64's compiler is in dross/.cargo/config.toml.
     target = NATIVE_TARGET[arch].replace('-', '_')
     return {**unstable, f'CC_{target}': str(DESKTOP / 'tools' / CC[arch]), f'AR_{target}': str(DESKTOP / 'tools/ar-native')}
+
+
+def native_output(program, arch, environment=None):
+    """Where cargo puts a native desktop program: the caller's CARGO_TARGET_DIR if it sets one (q800 reuses build-shared's
+    tree), else the desktop workspace's target directory."""
+    root = Path((environment or {}).get('CARGO_TARGET_DIR') or os.environ.get('CARGO_TARGET_DIR') or (DESKTOP / 'target'))
+    return root / NATIVE_TARGET[arch] / 'release' / program
 
 
 @dataclass
@@ -478,13 +498,20 @@ LADYBIRD_PROGRAMS = ('oscar-ladybird', *('oscar-ladybird-' + name for name in (
     'media-server', 'audio-server', 'video-decoder', 'web-rtc')))
 
 
-def recipe(program, arch):
+def desktop_recipe(program, arguments, arch, environment=None):
+    """How an image's own native program (`desktop`'s arguments: `-p PACKAGE ... --bin PROGRAM`) is built for `arch`."""
+    cargo = ['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release']
+    debug = ['--config', 'profile.release.debug=0'] if arch == 'riscv64' else []
+    return Recipe(cargo + debug + [*native_target(arch), *arguments], native_environment(arch),
+                  native_output(program, arch, environment))
+
+
+def recipe(program, arch, environment=None):
     """How `program` is built for `arch`, and where it lands. None for a program supplied as a build input."""
     cargo = ['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release']
     debug = ['--config', 'profile.release.debug=0'] if arch == 'riscv64' else []
     if program in NATIVE_CARGO:
-        return Recipe(cargo + debug + [*native_target(arch), *NATIVE_CARGO[program]], native_environment(arch),
-                      DESKTOP / 'target' / NATIVE_TARGET[arch] / 'release' / program)
+        return desktop_recipe(program, NATIVE_CARGO[program], arch, environment)
     if program in LINUX_CARGO:
         return Recipe(cargo + ['--target', LINUX_TARGET[arch], *LINUX_CARGO[program]], linux_environment(arch),
                       linux_directory(arch) / LINUX_TARGET[arch] / 'release' / program)
@@ -525,32 +552,46 @@ def recipe(program, arch):
 
 def build(name, environment=None, inputs=None, run=subprocess.run, toolkit=None, desktop=None):
     """Builds every program platform `name` ships; returns {program: path}. `inputs` maps a program supplied from
-    outside (the browser) to its file; `environment` is added to each step's.
+    outside (the browser) to its file; `environment` is added to each step's (and overrides its defaults).
 
     With `toolkit`, a directory, the platform's native desktop programs (NATIVE_CARGO's, and `desktop`'s, {program: its
     cargo arguments}: the image's own, such as the session and the launcher) are built in one cargo invocation and
     linked against one shared toolkit in that directory (desktop/tools/toolkit.py), where their paths are, and
-    TOOLKIT's, the toolkit itself."""
+    TOOLKIT's, the toolkit itself. Without `toolkit`, statically linked builds (the q800), `desktop`'s programs are built
+    each with its own cargo invocation as the catalog's native programs are."""
+    environment = environment or {}
     inputs = inputs or {}
     shipped = platform(name, {'browser'} if 'oscar-browser-window' in inputs else ())
     done, paths = set(), {}
+
+    def run_step(step):
+        key = (tuple(step.command), tuple(sorted({**step.environment, **environment}.items())))
+        if key not in done:
+            run(step.command, cwd=DROSS, check=True, env={**os.environ, **step.environment, **environment})
+            done.add(key)
+        paths[step.output.name] = step.output
+
     if toolkit is not None:
         import toolkit as shared
         linked = {program: NATIVE_CARGO[program] for program in shipped.programs if program in NATIVE_CARGO}
         linked.update(desktop or {})
         paths.update(shared.build(shipped.arch, linked, toolkit, environment, run))
+    else:
+        for program, arguments in sorted((desktop or {}).items()):
+            step = desktop_recipe(program, arguments, shipped.arch, environment)
+            key = (tuple(step.command), tuple(sorted({**step.environment, **environment}.items())))
+            if key not in done:
+                run(step.command, cwd=DROSS, check=True, env={**os.environ, **step.environment, **environment})
+                done.add(key)
+            paths[program] = step.output
     for program in sorted(shipped.programs - set(paths)):
-        step = recipe(program, shipped.arch)
+        step = recipe(program, shipped.arch, environment)
         if step is None:
             if program not in inputs:
                 raise ValueError(f'{program} is a build input: pass it')
             paths[program] = Path(inputs[program]).resolve()
             continue
-        key = (tuple(step.command), tuple(sorted(step.environment.items())))
-        if key not in done:
-            run(step.command, cwd=DROSS, check=True, env={**os.environ, **(environment or {}), **step.environment})
-            done.add(key)
-        paths[program] = step.output
+        run_step(step)
     return paths
 
 
@@ -641,7 +682,7 @@ def bundle_entries(path):
 
 def image_entries(directory):
     directory = Path(directory)
-    for name in ['desktop.bundle', 'image/desktop.bundle', 'DROSS.EFI', 'image/native.bundle']:
+    for name in ['desktop.bundle', 'image/desktop.bundle', 'boot.bundle', 'image/boot.bundle', 'DROSS.EFI', 'image/native.bundle']:
         if (directory / name).is_file():
             return bundle_entries(directory / name)
     raise ValueError(f'{directory}: no desktop.bundle, DROSS.EFI or native.bundle')
