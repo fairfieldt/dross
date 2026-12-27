@@ -59,6 +59,7 @@ pub fn add(view: Handle, service: &str, prefixes: &[&str]) -> bool {
 pub enum Source<'a> {
     Native(Directory, &'a str, Deadline),
     Unix(&'a str),
+    Images(&'a str),
 }
 
 impl<'a> Source<'a> {
@@ -79,6 +80,9 @@ impl<'a> Source<'a> {
             })
             .max_by_key(|(length, _)| *length);
         let Some((length, route)) = route else {
+            if crate::images::covers_path(path) {
+                return Some(Self::Images(path));
+            }
             return Some(Self::Unix(path));
         };
         // A missing provider is normal during boot and its own restart. Make one
@@ -129,6 +133,7 @@ impl<'a> Source<'a> {
                 })
             }
             Self::Unix(path) => Image::unix(path),
+            Self::Images(path) => crate::images::image(path),
         }
     }
 
@@ -149,6 +154,7 @@ impl<'a> Source<'a> {
                 let record = Image::unix(&alloc::format!("{path}.source"))?;
                 record.with_bytes(record.len().min(256), parse)?
             }
+            Self::Images(path) => crate::images::source_record(path),
         }
     }
 }
@@ -159,6 +165,11 @@ pub struct Image {
 }
 
 impl Image {
+    pub(crate) fn from_memory(memory: Memory, length: u64) -> Self {
+        Self { memory, length }
+    }
+
+
     fn unix(path: &str) -> Option<Self> {
         let (memory, length) =
             dross_rt::unix_admin::image(crate::unix_admin_endpoint()?, path).ok()?;

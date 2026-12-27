@@ -233,8 +233,8 @@ def check(text, name='init.conf', move_only=None):
             take(n, w[1])
         elif w[0] == 'root' and len(w) >= 3:
             take(n, w[2])
-        elif w[0] in ('files-directory', 'initctl'):
-            size_ok = len(w) >= 4 if w[0] == 'files-directory' else len(w) == 2
+        elif w[0] in ('files-directory', 'files-image', 'initctl'):
+            size_ok = len(w) >= 4 if w[0] in ('files-directory', 'files-image') else len(w) == 2
             if size_ok and w[1] in ends:
                 take(n, w[1])
             else:
@@ -359,7 +359,7 @@ def shipped_order(lines, ends, name):
     errors = []
     mounts = {w[1]: w[2].rstrip('/') or '/' for _, w in lines if w[0] == 'mount' and len(w) == 3}
     roots = [n for n, w in lines if w[0] == 'root' and len(w) >= 3]
-    native_prefixes = [prefix + '/' for _, w in lines if w[0] == 'files-directory' and len(w) >= 4 and w[1] in ends
+    native_prefixes = [prefix + '/' for _, w in lines if w[0] in ('files-directory', 'files-image') and len(w) >= 4 and w[1] in ends
                        for prefix in w[3:]]
 
     def ready(source):

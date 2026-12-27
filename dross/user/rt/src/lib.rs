@@ -11,6 +11,7 @@ pub use dross_abi as abi;
 pub mod bootstrap;
 pub mod boot_state;
 pub mod deadline;
+pub mod deploy;
 pub mod events;
 pub mod fault;
 pub mod launch;

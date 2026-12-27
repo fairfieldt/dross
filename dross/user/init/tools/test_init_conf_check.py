@@ -136,6 +136,18 @@ class Capacities(unittest.TestCase):
         self.assertIn('move the service line after it', ' '.join(checker.check(
             conf.replace('service fsd ', 'service fsd %unix=1 '))))
 
+    def test_image_store_is_a_declared_channel_with_prefixes(self):
+        conf = ('channel ctl\nchannel images\ninitctl ctl\nfiles-image images /tmp/services /oscar\n'
+                'service q800-console @ctl=control @images=images %shipped=/oscar/bin/1/q800-console\n')
+        self.assertEqual(checker.check(conf), [])
+        # The store takes one end of the channel, the service the other.
+        self.assertIn('files-image requires a declared channel', ' '.join(checker.check(
+            conf.replace('channel images\n', ''))))
+        self.assertIn('files-image requires a declared channel', ' '.join(checker.check(
+            conf.replace('files-image images /tmp/services /oscar\n', 'files-image images\n'))))
+        self.assertIn('but 3 users take one', ' '.join(checker.check(
+            conf.replace('service q800-console', 'service other @images=other\nservice q800-console'))))
+
     def test_unix_is_a_service_value(self):
         self.assertIn('%unix=1 on a service line only', ' '.join(checker.check('native x %unix=1\n')))
         self.assertIn('%unix=yes', ' '.join(checker.check('service x %unix=yes\n')))

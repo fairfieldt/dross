@@ -5,7 +5,7 @@ The machine's architecture chooses the build: the same program table for x86_64,
 at its USB network's IPv6 link-local address, with the Mac's interface after a percent sign, as --host or OSCAR_HOST:
 fe80::...%en7. Each phone has its own address, derived from its serial number; dross/phone/usb_host.py `phone_address`
 gives it (or an older image's fixed one) for an interface and a USB serial."""
-import argparse, hashlib, io, json, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
+import argparse, hashlib, io, json, os, re, socket, stat, struct, subprocess, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 
 import app_catalog
@@ -14,8 +14,8 @@ desktop = Path(__file__).resolve().parents[1]
 dross = desktop.parent
 # The machines' architectures, by what `uname -m` says there, and the catalog platform whose list of programs
 # `--apps` sends to each unless --platform names another (a phone is `phone`).
-ARCHITECTURES = {'x86_64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64', 'riscv64': 'riscv64', 'i586': 'i586'}
-PLATFORMS = {'x86_64': 'indite', 'aarch64': 'hallow', 'riscv64': 'five', 'i586': 'vaio'}
+ARCHITECTURES = {'x86_64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64', 'riscv64': 'riscv64', 'i586': 'i586', 'm68k': 'm68k'}
+PLATFORMS = {'x86_64': 'indite', 'aarch64': 'hallow', 'riscv64': 'five', 'i586': 'vaio', 'm68k': 'q800'}
 PLATFORM = 'indite'
 # The build inputs a platform's machines have (desktop/oscar/catalog.toml, `unless`): hallow's desktops run the AGX
 # owner, so their Quake is the native one.
@@ -173,6 +173,192 @@ ssh_options = []
 known_hosts = [Path.home() / '.ssh/known_hosts.oscar']
 
 
+# The diskless q800 host transport (m68k/q800-console): a framed protocol on the session-owned serial B Unix
+# socket. The guest side is user/q800-console/src/main.rs; init owns the uploaded files and keeps them across
+# transport restarts. Only the session owner can open the socket; no guest program gets this handle.
+Q800 = None
+Q800_ENV = None
+Q800_MAGIC, Q800_REPLY, Q800_VERSION = b'DQ8H', b'DQ8R', 1
+Q800_HEADER = 52
+Q800_REPLY_HEADER = 20
+Q800_OP = {'hello': 1, 'put': 2, 'rollback': 3, 'remove': 4, 'list': 5, 'restart': 6}
+Q800_MAX_PATH, Q800_MAX_RECORD, Q800_MAX_IMAGE = 255, 256, 8 << 20
+Q800_STATUS = {0: 'ok', -1: 'invalid request or path', -2: 'image too large', -3: 'hash mismatch',
+               -4: 'no such stored file or previous build', -5: 'deployment store full', -6: 'failed'}
+
+
+class Q800Error(Exception):
+    pass
+
+
+def q800_status(code):
+    return f'{Q800_STATUS.get(code, "unknown status")} ({code})'
+
+
+class Q800Host:
+    """The owner-local serial B hostlink to q800-console, speaking the framed protocol in ship.py's
+    `--host /path/to/host.sock` (or `unix:/path`) mode."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self.sock = None
+        self.machine = None
+        self.limits = (Q800_MAX_IMAGE, 48 << 20, 16)
+        self.next_id = 1
+        self.connect()
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            finally:
+                self.sock = None
+
+    def _recv_exact(self, length):
+        data = bytearray()
+        while len(data) < length:
+            part = self.sock.recv(length - len(data))
+            if not part:
+                raise ConnectionError('hostlink closed the connection')
+            data += part
+        return bytes(data)
+
+    def _raw(self, op, path=b'', record=b'', image=b'', sha=None):
+        if len(path) > Q800_MAX_PATH or len(record) > Q800_MAX_RECORD or len(image) > Q800_MAX_IMAGE:
+            raise Q800Error('hostlink request exceeds its path/record/image limit')
+        request_id = self.next_id
+        self.next_id += 1
+        header = struct.pack('<4sBBHIHHI32s', Q800_MAGIC, Q800_VERSION, Q800_OP[op], 0, request_id,
+                             len(path), len(record), len(image), sha or b'\0' * 32)
+        self.sock.settimeout(300)
+        self.sock.sendall(header)
+        for part in (path, record, image):
+            if part:
+                self.sock.sendall(part)
+        reply = self._recv_exact(Q800_REPLY_HEADER)
+        magic, version, _, _, got_id, status, length = struct.unpack('<4sBBHIiI', reply)
+        if magic != Q800_REPLY or version != Q800_VERSION or got_id != request_id or length > 16 << 20:
+            raise ConnectionError('malformed hostlink reply')
+        payload = self._recv_exact(length) if length else b''
+        return status, payload
+
+    def connect(self):
+        self.close()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(30)
+        sock.connect(self.path)
+        self.sock = sock
+        try:
+            status, payload = self._raw('hello')
+            fields = payload.decode().split() if status == 0 else []
+            if len(fields) < 5 or fields[:3] != ['dross-q800-host', '1', 'm68k']:
+                raise Q800Error(f'unexpected hello (status {q800_status(status)}): {payload!r}')
+            self.machine = fields[2]
+            self.limits = tuple(int(value) for value in fields[3:6])
+        except Exception:
+            self.close()
+            raise
+
+    def request(self, op, path=b'', record=b'', image=b'', sha=None):
+        if self.sock is None:
+            self.connect()
+        try:
+            return self._raw(op, path, record, image, sha)
+        except (OSError, ConnectionError):
+            self.close()
+            raise
+
+    def hello(self):
+        return self.request('hello')
+
+    def put(self, path, content, record=None):
+        status, payload = self.request('put', path.encode(), record or b'', content, hashlib.sha256(content).digest())
+        if status != 0:
+            raise Q800Error(f'{path}: {q800_status(status)}')
+        return bool(payload and payload[0])
+
+    def rollback(self, path):
+        status, payload = self.request('rollback', path.encode())
+        if status != 0:
+            raise Q800Error(f'{path}: {q800_status(status)}')
+        return bool(payload and payload[0])
+
+    def remove(self, path):
+        status, payload = self.request('remove', path.encode())
+        if status != 0:
+            raise Q800Error(f'{path}: {q800_status(status)}')
+        return bool(payload and payload[0])
+
+    def restart(self, name):
+        status, _ = self.request('restart', name.encode())
+        if status != 0:
+            raise Q800Error(f'{name}: {q800_status(status)}')
+
+    def list_records(self):
+        status, payload = self.request('list')
+        if status != 0:
+            raise Q800Error(f'initctl list: {q800_status(status)}')
+        if len(payload) % 96:
+            raise Q800Error('initctl list reply is not whole records')
+        records = []
+        for at in range(0, len(payload), 96):
+            record = payload[at:at + 96]
+            if record[:4] != b'ICP1':
+                raise Q800Error('initctl list reply has a bad record')
+            status_value = struct.unpack_from('<i', record, 4)[0]
+            last = record[8] == 2
+            field = record[40:88].split(b'\0', 1)[0]
+            try:
+                name = field.decode('ascii')
+            except UnicodeDecodeError:
+                raise Q800Error('initctl list reply has a bad name')
+            records.append({
+                'status': status_value, 'last': last, 'kind': record[9], 'state': record[10],
+                'shipped': bool(record[11]), 'number': struct.unpack_from('<I', record, 12)[0],
+                'pid': struct.unpack_from('<Q', record, 16)[0], 'starts': struct.unpack_from('<Q', record, 24)[0],
+                'code': struct.unpack_from('<q', record, 32)[0], 'name': name,
+            })
+        return records
+
+
+def q800_path(host):
+    """The serial B socket when --host names one (a path or unix:PATH), else None for SSH hosts."""
+    if not host:
+        return None
+    if host.startswith('unix:'):
+        return host[5:]
+    try:
+        mode = os.stat(host).st_mode
+    except OSError:
+        return None
+    return host if stat.S_ISSOCK(mode) else None
+
+
+def q800_environment():
+    """The q800 cross-compile environment exported by m68k/toolchain/environment.py (parent builder's helper)."""
+    global Q800_ENV
+    if Q800_ENV is None:
+        script = dross / 'm68k/toolchain/environment.py'
+        if not script.is_file():
+            raise Q800Error(f'{script} is missing: the q800 builder has not exported its cross-compile environment yet')
+        result = subprocess.run([sys.executable, str(script)], cwd=dross, stdout=subprocess.PIPE, text=True)
+        if result.returncode != 0:
+            raise Q800Error(f'{script} failed with exit code {result.returncode}')
+        try:
+            Q800_ENV = json.loads(result.stdout)
+        except json.JSONDecodeError as error:
+            raise Q800Error(f'{script} did not print JSON: {error}')
+    return Q800_ENV
+
+
+def strip_m68k(path):
+    """Keep loadable sections and symbols, drop DWARF as m68k/build-shared.sh does."""
+    with tempfile.TemporaryDirectory() as scratch:
+        out = Path(scratch) / 'stripped'
+        subprocess.run(['m68k-elf-objcopy', '--strip-debug', str(path), str(out)], check=True)
+        return out.read_bytes()
+
+
 def protocol_version():
     return app_catalog.protocol_version()
 
@@ -191,24 +377,34 @@ def built(name, build, directory, *, env=None):
     """The program's bytes, stripped, as the launcher reads all of them at each start."""
     if name == 'oscar-browser-window' and BROWSER is not None:
         return stripped(BROWSER.read_bytes(), env=env)
+    base = os.environ if env is None else env
+    extra = q800_environment() if ARCH == 'm68k' else {}
     if isinstance(build, app_catalog.Recipe):
         # A catalog recipe (app_catalog.SCRIPT_BUILT): its script, with its environment, from dross/.
         subprocess.run(build.command, cwd=dross, check=True, stdout=subprocess.DEVNULL,
-                       env={**(os.environ if env is None else env), **build.environment})
+                       env={**base, **extra, **build.environment})
     elif isinstance(build, Path):
-        subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], check=True, stdout=subprocess.DEVNULL, env=env)
+        subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], check=True, stdout=subprocess.DEVNULL,
+                       env={**base, **extra} if extra else env)
     elif build and isinstance(build[0], Path):
         # A build script and its arguments.
-        subprocess.run([sys.executable, *map(str, build)], check=True, stdout=subprocess.DEVNULL, env=env)
+        subprocess.run([sys.executable, *map(str, build)], check=True, stdout=subprocess.DEVNULL,
+                       env={**base, **extra} if extra else env)
     elif build:
         subprocess.run(['cargo', 'build', '--manifest-path', str(desktop / 'Cargo.toml'), '--release', *build], cwd=dross,
-                       env={**(os.environ if env is None else env), **{key: value for key, value in MUSL_ENV.items()
-                                                                        if not key.startswith('CARGO_TARGET_') or build[-1].endswith('musl')}},
+                       env={**base, **extra, **{key: value for key, value in MUSL_ENV.items()
+                                                if not key.startswith('CARGO_TARGET_') or build[-1].endswith('musl')}},
                        check=True, stderr=subprocess.DEVNULL)
     path = directory / name
+    if ARCH == 'm68k' and extra.get('CARGO_TARGET_DIR'):
+        candidate = Path(extra['CARGO_TARGET_DIR']) / app_catalog.NATIVE_TARGET['m68k'] / 'release' / name
+        if candidate.is_file():
+            path = candidate
     if ARCH == 'i586':
         content, _ = i586_payload(path)
         return content
+    if ARCH == 'm68k':
+        return strip_m68k(path)
     return stripped(path.read_bytes(), env=env)
 
 
@@ -278,6 +474,11 @@ def source_record():
 def put(host, path, content, keep=False, mode=None, record=False):
     """Replaces a file whole, once what it names is on the disk and checked. False if it was already the same.
     `record`: write what it was built from beside it (NAME.source), kept and rolled back with it."""
+    if Q800 is not None:
+        try:
+            return Q800.put(path, content, source_record() if record else None)
+        except (Q800Error, OSError) as error:
+            sys.exit(f'{path}: {error}')
     digest = hashlib.sha256(content).hexdigest()
     # A link (hallow's /oscar/apps.conf, into the programs folder on its disk) is written through, not replaced:
     # the launcher reads the file it names.
@@ -420,6 +621,15 @@ def built_service(name, machine):
         subprocess.run(command + (['--features', feature] if feature else []), cwd=dross, check=True,
                        env={**os.environ, **app_catalog.native_environment(machine)})
         return i586_payload(dross / 'target' / app_catalog.NATIVE_TARGET[machine] / 'release' / name)[0]
+    if machine == 'm68k':
+        manifest, extra, package, binary = (*SERVICES.get(name, (dross / 'Cargo.toml', ())), name, name)[:4]
+        environment = {**os.environ, **q800_environment()}
+        subprocess.run(['cargo', 'build', '--locked', '--release', *app_catalog.native_target('m68k'),
+                        '--manifest-path', str(manifest), '-p', package, '--bin', binary, *extra],
+                       cwd=dross, check=True, env=environment)
+        target = app_catalog.NATIVE_TARGET['m68k']
+        path = Path(environment.get('CARGO_TARGET_DIR', manifest.parent / 'target')) / target / 'release' / binary
+        return strip_m68k(path)
     triple = TRIPLES.get(machine)
     if not triple:
         sys.exit(f'no native target for {machine}')
@@ -442,6 +652,13 @@ def built_service(name, machine):
 def service_starts(host, name, machine):
     """The VAIO console's replay isn't a service readiness oracle. Ask the running supervisor for the PID,
     start counter and the *actual* image kind; a successful restart can have fallen back to the built-in."""
+    if Q800 is not None:
+        try:
+            records = Q800.list_records()
+        except (Q800Error, OSError):
+            return None
+        return [(record['starts'], record['shipped']) for record in records
+                if record['kind'] == 1 and record['name'] == name and record['state'] == 1]
     if machine == 'i586':
         try:
             result = remote(host, 'initctl list', capture_output=True, text=True, timeout=15)
@@ -469,6 +686,12 @@ SHIPPED_SERVICES = ('oscar-launcher', 'oscar-tray', 'oscar-settingsd', TELEMETRY
 def restart_shipped(host, name):
     """Asks init to start a desktop service again from what is now in /oscar/bin (initctl restart): init starts a
     shipped build only when it starts a run. A machine without initctl took a new build up by itself."""
+    if Q800 is not None:
+        try:
+            Q800.restart(name)
+        except (Q800Error, OSError) as error:
+            print(f'{name}: the restart request was not answered ({error})')
+        return
     if remote(host, 'test -x /usr/bin/initctl && echo yes || true', capture_output=True, text=True).stdout.strip() != 'yes':
         return
     try:
@@ -480,6 +703,8 @@ def restart_shipped(host, name):
 def reopen(host, program):
     """An app shipped while it is open runs the new build only once opened again: closes it (it can save first, as at
     its close button) and opens it again. Nothing if it wasn't open, or the machine has no `close`."""
+    if Q800 is not None:
+        return False
     if remote(host, 'test -x /usr/bin/close && echo yes || true', capture_output=True, text=True).stdout.strip() != 'yes':
         return False
     closed = subprocess.run(ssh_command(host, f'/usr/bin/close {program}'), capture_output=True, text=True, timeout=90)
@@ -510,8 +735,61 @@ def cable_follower(host):
     return now
 
 
+def restart_service_q800(host, name, file):
+    """Ships a service to the diskless q800 through the serial B hostlink and verifies the new shipped run."""
+    if file:
+        content = file.read_bytes()
+    elif name == TELEMETRYD:
+        content = built(name, *PROGRAMS[name])
+    else:
+        content = built_service(name, 'm68k')
+    if content[:4] != b'\x7fELF':
+        sys.exit(f'{name}: not an ELF')
+    if not valid_m68k_elf(content):
+        sys.exit(f'{name}: not a 68040 m68k ELF (32-bit big-endian e_machine 4)')
+    before = max((run for run, _ in service_starts(host, name, 'm68k') or []), default=1)
+    path = f'{SERVICE_DIR}/{name}'
+    try:
+        changed = Q800.put(path, content, source_record())
+    except (Q800Error, OSError) as error:
+        sys.exit(f'{name}: {error}')
+    if not changed:
+        print(f'{name} on {host} is already this build; nothing to restart.')
+        return
+    print(f'{name} shipped, {len(content)} bytes; asking init to restart it.')
+    try:
+        Q800.restart(name)
+    except Q800Error as error:
+        sys.exit(f'{name}: initctl refused the restart: {error}')
+    except OSError as error:
+        print(f'{name}: the host socket dropped during the restart ({error}); reconnecting and checking')
+    deadline = time.monotonic() + 90
+    time.sleep(0.5)
+    while time.monotonic() < deadline:
+        starts = service_starts(host, name, 'm68k')
+        if starts is not None:
+            shipped = [run for run, new in starts if new and run > before]
+            if shipped:
+                print(f'{name} restarted: run {max(shipped)}.')
+                return
+            fresh = [run for run, _ in starts if run > before]
+            if fresh:
+                sys.exit(f'{name}: init started run {max(fresh)} with the built-in instead of the shipped build')
+        time.sleep(1)
+    sys.exit(f'{name}: no shipped restart seen in 90 s; check the kernel log on {host}')
+
+
+def valid_m68k_elf(content):
+    """A 68040 m68k ELF: 32-bit, big-endian, e_machine 4 (EM_68K)."""
+    return (len(content) >= 52 and content[:4] == b'\x7fELF' and content[4] == 1 and content[5] == 2
+            and int.from_bytes(content[16:18], 'big') == 2 and int.from_bytes(content[18:20], 'big') == 4)
+
+
 def restart_service(host, name, file):
     """Ships a new build of an init service and waits for init to stop the running one and start it."""
+    if Q800 is not None:
+        restart_service_q800(host, name, file)
+        return
     machine = remote(host, 'uname -m', capture_output=True, text=True).stdout.strip()
     # Before the restart, while the phone is still on the bus under the interface named.
     follow = cable_follower(host)
@@ -778,30 +1056,48 @@ def main():
     if not (args.program or args.apps or args.system or args.tools or args.net_tools or args.restart or args.data
             or args.missing or args.test):
         parser.error('name a program, or use --apps, --system, --tools, --net-tools, --restart, --data, --missing or --test')
-    # The same address may be the machine's Linux.
-    running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
-    if 'dross' not in running:
-        sys.exit(f'{args.host} is running {running.strip()}, not dross')
-    machine = remote(args.host, 'uname -m', capture_output=True, text=True).stdout.strip()
-    if machine not in ARCHITECTURES:
-        sys.exit(f'{args.host} is {machine}: no program table for it')
-    use_architecture(ARCHITECTURES[machine])
-    # What the machine says it is (/etc/dross-platform, written by the one desktop graph): its platform and inputs.
-    record = remote(args.host, 'cat /etc/dross-platform 2>/dev/null || true', capture_output=True, text=True).stdout
-    # A machine from the one desktop graph runs the launcher and the tray as services: a shipped build replaces them.
-    replaced = 'It replaces the running one within a few seconds; open apps close.' if record.strip() else 'Reboot to use it.'
-    if record.strip() and not args.platform:
-        known = json.loads(record)
-        # The i586 VM's machine record names its boot target; both target graphs use the VAIO app catalog.
-        PLATFORM = 'vaio' if machine == 'i586' and known['platform'] == 'vaio-vm' else known['platform']
-        WITH.update(known.get('inputs', []) or INPUTS.get(PLATFORM, set()))
+    # A q800 VM is reached over its session-owned serial B Unix socket; everything else uses SSH.
+    global Q800
+    sock_path = q800_path(args.host)
+    if sock_path is not None:
+        try:
+            Q800 = Q800Host(sock_path)
+        except (OSError, Q800Error, ConnectionError) as error:
+            sys.exit(f'{sock_path}: {error}')
+        machine = Q800.machine
+        if machine not in ARCHITECTURES:
+            sys.exit(f'{sock_path} is {machine}: no program table for it')
+        use_architecture(ARCHITECTURES[machine])
+        record = '{"platform": "q800", "inputs": []}'
+        replaced = 'It replaces the running one on the next restart.'
+    else:
+        # The same address may be the machine's Linux.
+        running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
+        if 'dross' not in running:
+            sys.exit(f'{args.host} is running {running.strip()}, not dross')
+        machine = remote(args.host, 'uname -m', capture_output=True, text=True).stdout.strip()
+        if machine not in ARCHITECTURES:
+            sys.exit(f'{args.host} is {machine}: no program table for it')
+        use_architecture(ARCHITECTURES[machine])
+        # What the machine says it is (/etc/dross-platform, written by the one desktop graph): its platform and inputs.
+        record = remote(args.host, 'cat /etc/dross-platform 2>/dev/null || true', capture_output=True, text=True).stdout
+        # A machine from the one desktop graph runs the launcher and the tray as services: a shipped build replaces them.
+        replaced = 'It replaces the running one within a few seconds; open apps close.' if record.strip() else 'Reboot to use it.'
+        if record.strip() and not args.platform:
+            known = json.loads(record)
+            # The i586 VM's machine record names its boot target; both target graphs use the VAIO app catalog.
+            PLATFORM = 'vaio' if machine == 'i586' and known['platform'] == 'vaio-vm' else known['platform']
+            WITH.update(known.get('inputs', []) or INPUTS.get(PLATFORM, set()))
     if args.platform:
         if app_catalog.load()['platforms'][args.platform]['arch'] != ARCHITECTURES[machine]:
             sys.exit(f'{args.host} is {machine}, and {args.platform} is not')
         PLATFORM = args.platform
     WITH.update(args.inputs)
-    if args.file and not args.restart and machine != 'i586':
-        parser.error('shipping a prebuilt app is implemented for i586')
+    if Q800 is not None and (args.system or args.tools or args.net_tools or args.data or args.missing):
+        sys.exit('q800 is diskless: ship a program, --apps, --restart, or --rollback/--remove; '
+                 '--system, --tools, --net-tools, --data and --missing need a Linux root')
+    if args.file and not args.restart and machine not in ('i586', 'm68k'):
+        parser.error('shipping a prebuilt app is implemented for i586 and m68k')
     if args.program and args.program not in PROGRAMS and args.program not in CORE and args.program not in UNBUILT:
         sys.exit(f'{args.program} is not in the program table for {machine}')
     if args.program in UNBUILT and not (args.rollback or args.remove):
@@ -856,15 +1152,34 @@ def main():
              'GPU programs opened from now on use it.' if args.program.startswith('vulkan-') else
              'Close it and open it again to use it.')
     if args.rollback:
-        remote(args.host, f'test -e {previous} && mv {previous} {path} && '
-                          f'{{ ! test -e {path}.source.prev || mv {path}.source.prev {path}.source; }} && sync')
+        if Q800 is not None:
+            try:
+                Q800.rollback(path)
+            except (Q800Error, OSError) as error:
+                sys.exit(f'{args.program}: {error}')
+        else:
+            remote(args.host, f'test -e {previous} && mv {previous} {path} && '
+                              f'{{ ! test -e {path}.source.prev || mv {path}.source.prev {path}.source; }} && sync')
         print(f'{args.program} rolled back. {after}')
     elif args.remove:
-        remote(args.host, f'rm -f {path} {previous} {path}.source {path}.source.prev && sync')
+        if Q800 is not None:
+            try:
+                Q800.remove(path)
+            except (Q800Error, OSError) as error:
+                sys.exit(f'{args.program}: {error}')
+        else:
+            remote(args.host, f'rm -f {path} {previous} {path}.source {path}.source.prev && sync')
         print(f'{args.program} removed. {after}')
     else:
         if args.file:
-            size = put_program_file(args.host, args.program, args.file)
+            if machine == 'm68k':
+                content = args.file.read_bytes()
+                if not valid_m68k_elf(content):
+                    sys.exit(f'{args.file}: not a 68040 m68k ELF')
+                put(args.host, path, content, keep=True, record=True)
+                size = len(content)
+            else:
+                size = put_program_file(args.host, args.program, args.file)
         else:
             content = built(args.program, *{**CORE, **PROGRAMS}[args.program])
             put(args.host, path, content, keep=True, record=True)

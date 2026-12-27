@@ -6,6 +6,7 @@ extern crate alloc;
 mod control;
 mod files;
 mod graphics;
+mod images;
 mod guardian;
 mod guardian_graph;
 #[path = "../../../vaio/guardian_report.rs"]
@@ -356,6 +357,21 @@ fn main(boot: Handle) -> i32 {
             ok = false;
         }
     }
+    // `files-image CHANNEL PREFIX...`: init's in-memory deployment store. A transport gets the
+    // channel's other end and uploads programs/files under these prefixes for `%shipped` services.
+    for w in all.iter().filter(|w| w[0] == "files-image") {
+        let added = match w.as_slice() {
+            [_, channel, prefixes @ ..] if !prefixes.is_empty() => channels.iter_mut()
+                .find(|(n, _)| n == channel)
+                .and_then(|(_, ends)| ends.pop())
+                .is_some_and(|end| images::add(end, prefixes)),
+            _ => false,
+        };
+        if !added {
+            println!("init.conf: invalid files-image: {}", w.join(" "));
+            ok = false;
+        }
+    }
     // An explicit root-equivalent initctl client can operate without unixd.
     for w in all.iter().filter(|w| w[0] == "initctl") {
         match w.as_slice() {
@@ -659,7 +675,7 @@ fn main(boot: Handle) -> i32 {
             "pre-pci-check" => {}, // Already checked and run before any process.
             "unix-instance-only" if words.len() == 1 => {},
             "channel" | "netservice" | "mount" | "physical" | "ioport" | "gsi" | "root" | "broker" | "files-directory"
-            | "initctl" | "fs-shutdown" => {}
+            | "files-image" | "initctl" | "fs-shutdown" => {}
             "start" | "native" | "service" => li += 1,
             "check" | "native-check" => {
                 let end = ends[li].take();

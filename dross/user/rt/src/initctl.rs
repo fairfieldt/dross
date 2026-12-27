@@ -68,6 +68,25 @@ pub struct Request {
 }
 
 impl Request {
+    /// Encodes one request. A name of stop/restart/start/kill must be nonempty ASCII graphic
+    /// and fit NAME_BYTES; list, reset, threads and memory carry none.
+    pub fn encode(&self) -> Option<[u8; REQUEST_BYTES]> {
+        let mut out = [0u8; REQUEST_BYTES];
+        if self.power_off && self.op != Op::Reset {
+            return None;
+        }
+        let name = self.name.as_bytes();
+        let named = matches!(self.op, Op::Stop | Op::Restart | Op::Start | Op::Kill);
+        if name.len() > NAME_BYTES || named != !name.is_empty() || !name.iter().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
+        out[..4].copy_from_slice(REQUEST);
+        out[4..8].copy_from_slice(&(self.op as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(u32::from(self.power_off)).to_le_bytes());
+        out[16..16 + name.len()].copy_from_slice(name);
+        Some(out)
+    }
+
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != REQUEST_BYTES || bytes[..4] != *REQUEST || bytes[12..16] != [0; 4] {
             return None;
