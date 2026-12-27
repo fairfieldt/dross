@@ -1,0 +1,15 @@
+[package]
+name = "q800-input"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "q800-input"
+test = false
+bench = false
+
+[dependencies]
+dross-abi = { path = "../../abi" }
+dross-rt = { path = "../rt" }
