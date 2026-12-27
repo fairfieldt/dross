@@ -12,6 +12,7 @@ use bootinfo::{MemoryMap, Region, RegionKind};
 pub mod log;
 #[path = "../fdt/pm.rs"]
 pub mod pm;
+pub mod display;
 pub mod timer;
 
 const SCC: usize = 0x5000_c020;
@@ -67,6 +68,7 @@ pub mod power {
 #[unsafe(no_mangle)]
 extern "C" fn q800_boot(info: u32) -> ! {
     unsafe { serial_init() };
+    display::configure();
     crate::println!("Dross/m68k: shared kernel on QEMU Quadra 800 (68040)");
     crate::println!("DROSS_SOURCE_SHA={}", env!("DROSS_SOURCE_SHA"));
     let mut boot = Boot { ram_end: 0, initrd: 0, initrd_len: 0 };
@@ -91,6 +93,8 @@ extern "C" fn q800_boot(info: u32) -> ! {
     unsafe { q800_enable_mmu(srp as u32, urp as u32) };
     crate::heap::init();
     mem::record_ram(&info);
+    display::init_console();
+    crate::println!("display: {}x{} bgr, stride {} px, offset {:#x}, VRAM {:#x}", display::WIDTH, display::HEIGHT, display::STRIDE, display::OFFSET, display::VRAM_BASE);
     let base = mem::alloc_stack(STACK_PAGES);
     let stack = StackBounds { limit: base, top: base + (STACK_PAGES as u64) * PAGE };
     let state = (boot, stack);
@@ -124,6 +128,11 @@ extern "C" fn boot_cpu(arg: u64) -> ! {
     }
     add("serial", Object::Memory(Arc::new(Memory::device(SCC_PAGE, PAGE))));
     add("resource/system", Object::Resource(Arc::new(Resource::root(Kind::System, dross_abi::telemetry::SYSTEM_SLOTS))));
+    add("display", Object::Memory(Arc::new(Memory::display(display::VRAM_BASE, display::SIZE))));
+    text.push_str(&format!(
+        "display-width {}\ndisplay-height {}\ndisplay-stride {}\ndisplay-offset {}\ndisplay-format bgr\n",
+        display::WIDTH, display::HEIGHT, display::STRIDE, display::OFFSET
+    ));
     let (tx, rx) = ChannelEnd::pair();
     tx.write(Message::new(text.into_bytes(), handles)).map_err(|(error, _)| error).expect("init bootstrap");
     crate::process::spawn("init", &init, 0, Some(Entry::new(Object::Channel(rx)))).expect("q800 init");

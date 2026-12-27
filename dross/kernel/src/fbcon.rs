@@ -215,7 +215,7 @@ impl Console {
         Self::create(fb, crate::mem::virt(fb.base), rotation)
     }
     /// With the framebuffer already mapped at `address`.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "m68k"))]
     pub fn at(fb: &Framebuffer, address: u64) -> Option<Self> {
         Self::create(fb, address, None)
     }
