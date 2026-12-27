@@ -402,3 +402,67 @@ reason = "Needs a Vulkan driver module, and the phone's Turnip is still linked i
 [platforms.five.exceptions.tray]
 reason = "Not yet built or run for RISC-V: its libraries (dross-rt, oscar-wifi-control, powerd and audiod, no_std) have not been compiled for riscv64."
 
+
+# The Motorola 68040 / QEMU Quadra 800 (m68k/build-shared.sh and m68k/desktop.py): a native, diskless, serial/scanout
+# image. It has no Linux layer, network, files or GPU yet, and the CD boot loads its modules rather than a data disk
+# root, so tools/ship.py has nothing to ship to it.
+[platforms.q800]
+arch = "m68k"
+builder = "m68k/desktop.py"
+provides = []
+ship-exception = true
+
+[platforms.q800.exceptions.terminal]
+reason = "Linux program: the q800 image has no Linux compatibility layer or root."
+
+[platforms.q800.exceptions.recorder]
+reason = "Needs the audio service and microphone, which q800 does not have yet."
+
+[platforms.q800.exceptions.six]
+reason = "Runs Linux programs through its six-run helper; q800 has no Linux compatibility layer."
+
+[platforms.q800.exceptions.oscar-chat]
+reason = "Network app: q800 has no network stack or network service yet."
+
+[platforms.q800.exceptions.lichess]
+reason = "Network app: q800 has no network stack, and ring has no 68040 backend."
+
+[platforms.q800.exceptions.webb3]
+reason = "Network app: q800 has no network stack, and ring has no 68040 backend."
+
+[platforms.q800.exceptions.rag]
+reason = "Network app: q800 has no network stack, and ring has no 68040 backend."
+
+[platforms.q800.exceptions.python]
+reason = "MicroPython has no 68040 port in user/python/build.py yet."
+
+[platforms.q800.exceptions.gps]
+reason = "No location service or GPS receiver on q800."
+
+[platforms.q800.exceptions.camera]
+reason = "No camera service or camera on q800."
+
+[platforms.q800.exceptions.photobooth]
+reason = "No camera service or camera on q800."
+
+[platforms.q800.exceptions.doom]
+reason = "Linux program: the q800 image has no Linux compatibility layer or root."
+
+[platforms.q800.exceptions.quake]
+reason = "Needs a Vulkan driver and game data; q800 has neither."
+
+[platforms.q800.exceptions.diablo2]
+reason = "Not built for 68040: its native build targets AArch64 and x86-64."
+
+[platforms.q800.exceptions.browser]
+reason = "The browser has no 68040 build, and q800 has no picker or files."
+
+[platforms.q800.exceptions.ladybird]
+reason = "Ladybird has no 68040 build and needs a files service q800 does not have."
+
+[platforms.q800.exceptions.tray]
+reason = "No tray yet: q800 has no network, audio or power status services."
+
+[platforms.q800.exceptions.file-chooser]
+reason = "No file chooser: q800 has no user files or file-picker apps yet."
+

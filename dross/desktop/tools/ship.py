@@ -41,7 +41,8 @@ def tables(arch):
     none = app_catalog.NATIVE_TARGET[arch]
     native = desktop / f'target/{none}/release'
     NONE = tuple(app_catalog.native_target(arch))
-    environment = {**app_catalog.linux_environment(arch), **app_catalog.native_environment(arch)}
+    linux = app_catalog.linux_environment(arch) if arch in app_catalog.LINUX_TARGET else {}
+    environment = {**linux, **app_catalog.native_environment(arch)}
     programs, unbuilt = app_catalog.ship_programs(arch)
     DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE)
     # Servo is built by browser/tools/build.py --arch ARCH (with its Mesa provider), which leaves the latest here.
