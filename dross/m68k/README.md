@@ -73,3 +73,6 @@ There is one task, no scheduler, and no task restart; a fault halts the guest.
 Caches and interrupts are disabled; serial polling uses a host CPU while idle.
 There are no storage, ADB, framebuffer, Ethernet or audio drivers, no filesystem
 or packaging/desktop support, and no physical Quadra validation.
+
+See [the shared-kernel port status](SHARED-KERNEL.md) for the compiler and
+architecture gates that remain.
