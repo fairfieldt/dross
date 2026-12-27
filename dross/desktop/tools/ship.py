@@ -737,12 +737,15 @@ def cable_follower(host):
 
 def restart_service_q800(host, name, file):
     """Ships a service to the diskless q800 through the serial B hostlink and verifies the new shipped run."""
-    if file:
-        content = file.read_bytes()
-    elif name == TELEMETRYD:
-        content = built(name, *PROGRAMS[name])
-    else:
-        content = built_service(name, 'm68k')
+    try:
+        if file:
+            content = file.read_bytes()
+        elif name == TELEMETRYD:
+            content = built(name, *PROGRAMS[name])
+        else:
+            content = built_service(name, 'm68k')
+    except Q800Error as error:
+        sys.exit(f'{name}: {error}')
     if content[:4] != b'\x7fELF':
         sys.exit(f'{name}: not an ELF')
     if not valid_m68k_elf(content):
@@ -1060,6 +1063,8 @@ def main():
     global Q800
     sock_path = q800_path(args.host)
     if sock_path is not None:
+        if Q800 is not None:
+            Q800.close()
         try:
             Q800 = Q800Host(sock_path)
         except (OSError, Q800Error, ConnectionError) as error:

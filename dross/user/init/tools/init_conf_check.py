@@ -233,8 +233,8 @@ def check(text, name='init.conf', move_only=None):
             take(n, w[1])
         elif w[0] == 'root' and len(w) >= 3:
             take(n, w[2])
-        elif w[0] in ('files-directory', 'files-image', 'initctl'):
-            size_ok = len(w) >= 4 if w[0] in ('files-directory', 'files-image') else len(w) == 2
+        elif w[0] in ('files-directory', 'files-image', 'files-image-provider', 'initctl'):
+            size_ok = len(w) >= 4 if w[0] in ('files-directory', 'files-image') else len(w) == (4 if w[0] == 'files-image-provider' else 2)
             if size_ok and w[1] in ends:
                 take(n, w[1])
             else:

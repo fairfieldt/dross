@@ -6,6 +6,7 @@ extern crate alloc;
 mod control;
 mod files;
 mod graphics;
+mod imagefiles;
 mod images;
 mod guardian;
 mod guardian_graph;
@@ -372,6 +373,21 @@ fn main(boot: Handle) -> i32 {
             ok = false;
         }
     }
+    // `files-image-provider CHANNEL NAME PREFIX`: init registers a read-only PROTOCOL_FILES provider
+    // over the store on the remaining end of a broker admin channel.
+    for w in all.iter().filter(|w| w[0] == "files-image-provider") {
+        let added = match w.as_slice() {
+            [_, channel, name, prefix] => channels.iter_mut()
+                .find(|(n, _)| n == channel)
+                .and_then(|(_, ends)| ends.pop())
+                .is_some_and(|end| imagefiles::add(end, name, prefix)),
+            _ => false,
+        };
+        if !added {
+            println!("init.conf: invalid files-image-provider: {}", w.join(" "));
+            ok = false;
+        }
+    }
     // An explicit root-equivalent initctl client can operate without unixd.
     for w in all.iter().filter(|w| w[0] == "initctl") {
         match w.as_slice() {
@@ -675,7 +691,7 @@ fn main(boot: Handle) -> i32 {
             "pre-pci-check" => {}, // Already checked and run before any process.
             "unix-instance-only" if words.len() == 1 => {},
             "channel" | "netservice" | "mount" | "physical" | "ioport" | "gsi" | "root" | "broker" | "files-directory"
-            | "files-image" | "initctl" | "fs-shutdown" => {}
+            | "files-image" | "files-image-provider" | "initctl" | "fs-shutdown" => {}
             "start" | "native" | "service" => li += 1,
             "check" | "native-check" => {
                 let end = ends[li].take();

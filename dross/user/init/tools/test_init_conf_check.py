@@ -147,6 +147,14 @@ class Capacities(unittest.TestCase):
             conf.replace('files-image images /tmp/services /oscar\n', 'files-image images\n'))))
         self.assertIn('but 3 users take one', ' '.join(checker.check(
             conf.replace('service q800-console', 'service other @images=other\nservice q800-console'))))
+        # A read-only provider takes the remaining end of the broker admin channel.
+        provider = ('channel admin\nchannel view\nbroker @admin=admin/q800 @view=view/q800 %rules/q800=programs:files\n'
+                    'files-image-provider admin programs /oscar\n')
+        self.assertEqual(checker.check(provider), [])
+        self.assertIn('files-image-provider requires a declared channel', ' '.join(checker.check(
+            provider.replace('channel admin\n', ''))))
+        self.assertIn('files-image-provider requires a declared channel', ' '.join(checker.check(
+            provider.replace('files-image-provider admin programs /oscar\n', 'files-image-provider admin programs\n'))))
 
     def test_unix_is_a_service_value(self):
         self.assertIn('%unix=1 on a service line only', ' '.join(checker.check('native x %unix=1\n')))
