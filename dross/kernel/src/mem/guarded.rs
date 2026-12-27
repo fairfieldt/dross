@@ -6,8 +6,9 @@
 //! last time. Tables left empty below the permanent ones go the same way. Nothing here allocates from the heap.
 pub use crate::physical::*;
 use crate::paging::{
-    ENTRIES, GUARDED_TABLE_SHIFT, HEAP_BASE, HEAP_END, LEVEL_BITS, ROOT_SHIFT, STACK_BASE, STACK_WORDS, after_kernel_map, child,
-    is_table, is_valid, kernel_leaf, kernel_map_root, leaf_slot, table,
+    GUARDED_TABLE_SHIFT, HEAP_BASE, HEAP_END, ROOT_LEVEL, STACK_BASE, STACK_WORDS, after_kernel_map, child,
+    is_table, is_valid, kernel_leaf, kernel_map_root, leaf_slot, level_entries, level_for_shift, level_index,
+    level_shift, table,
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use dross_abi::Error;
@@ -161,16 +162,18 @@ pub fn stack_reclaim_pending() -> bool {
 /// many of them were stacks' and how many the heap's. The windows are aligned beyond any table pruned here, so a
 /// table's first address says whose it is. The caller holds KERNEL_MAP.
 fn prune(head: &mut u64, start: u64, end: u64) -> (u64, u64) {
-    fn empty(phys: u64, shift: u32, base: u64, range: (u64, u64), head: &mut u64, count: &mut (u64, u64)) -> bool {
+    fn empty(phys: u64, level: u32, base: u64, range: (u64, u64), head: &mut u64, count: &mut (u64, u64)) -> bool {
         let mut unused = true;
-        for (index, entry) in table(phys).iter_mut().enumerate() {
+        let span = 1u64 << level_shift(level);
+        for index in 0..level_entries(level) {
+            let entry = &mut table(phys)[index];
             if !is_valid(*entry) {
                 continue;
             }
-            let at = base + index as u64 * (1 << shift);
-            if shift > 12 && is_table(*entry) && at < range.1 && at + (1 << shift) > range.0 {
+            let at = base + index as u64 * span;
+            if level > 1 && is_table(*entry) && at < range.1 && at + span > range.0 {
                 let next = child(*entry);
-                if empty(next, shift - LEVEL_BITS, at, range, head, count) {
+                if empty(next, level - 1, at, range, head, count) {
                     *entry = 0;
                     retire_frame(head, next);
                     if stack_address(at) {
@@ -185,7 +188,9 @@ fn prune(head: &mut u64, start: u64, end: u64) -> (u64, u64) {
         }
         unused
     }
-    let span = 1u64 << (GUARDED_TABLE_SHIFT + LEVEL_BITS);
+    let permanent = level_for_shift(GUARDED_TABLE_SHIFT);
+    assert!(permanent < ROOT_LEVEL);
+    let span = 1u64 << level_shift(permanent + 1);
     let mut count = (0, 0);
     let mut at = start;
     while at < end {
@@ -193,19 +198,17 @@ fn prune(head: &mut u64, start: u64, end: u64) -> (u64, u64) {
         let base = at & !(span - 1);
         let stop = end.min(base + span);
         let mut phys = kernel_map_root();
-        let mut shift = ROOT_SHIFT;
         let mut found = true;
-        while shift > GUARDED_TABLE_SHIFT {
-            let entry = table(phys)[(at >> shift) as usize & (ENTRIES - 1)];
+        for level in (permanent + 1..=ROOT_LEVEL).rev() {
+            let entry = table(phys)[level_index(at, level)];
             if !is_valid(entry) || !is_table(entry) {
                 found = false;
                 break;
             }
             phys = child(entry);
-            shift -= LEVEL_BITS;
         }
         if found {
-            empty(phys, shift, base, (at, stop), head, &mut count);
+            empty(phys, permanent, base, (at, stop), head, &mut count);
         }
         at = stop;
     }

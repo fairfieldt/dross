@@ -1,17 +1,60 @@
 //! Native address spaces on hardware-walked tables. The table format and TLB
 //! maintenance are the architecture's `paging`; mapping policy is shared here.
 use crate::paging::{
-    ENTRIES, Entry, FORK_SHARED, KERNEL_ROOT_ENTRY, LEVEL_BITS, ROOT_LEVEL, ROOT_SHIFT, SYNC_EXECUTABLE, USER_ROOT_ENTRIES, after_install, child,
+    ENTRIES, Entry, FORK_SHARED, KERNEL_ROOT_ENTRY, LEVEL_BITS, ROOT_LEVEL, SYNC_EXECUTABLE, USER_ROOT_ENTRIES, after_install, child,
     device_memory_allowed, fault_access, init_user_root, is_table, is_valid, leaf_slot, remap_barrier,
     serve_shootdown, shootdown, sync_executable, sync_icache, table, user_leaf, with_sum, leaf_writable, leaf_read_only,
     flush_page,
 };
+#[cfg(feature = "audit-test")]
+use crate::paging::ROOT_SHIFT;
 use crate::{mem, memory::Memory};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use dross_abi::{Error, USER_TOP, rights, vm};
 use spin::Mutex;
 const PAGE: u64 = 4096;
+
+/// Calls `f` with a pointer the kernel can use for the validated user range. Architectures with separate
+/// supervisor and user roots (the 68040) shadow this to install a temporary supervisor alias; the default
+/// dereferences the user virtual address directly.
+pub fn with_user_pointer<R>(
+    _root: u64,
+    ptr: u64,
+    _len: u64,
+    f: impl FnOnce(*mut u8) -> R,
+) -> Result<R, Error> {
+    Ok(with_sum(|| f(ptr as *mut u8)))
+}
+/// Address bits translated by the table at `level`: level 1 is the page table, `ROOT_LEVEL` the root.
+/// A backend with nonuniform levels shadows this (and [`level_entries`]).
+pub const fn level_shift(level: u32) -> u32 {
+    12 + (level - 1) * LEVEL_BITS
+}
+/// Number of entries in the table at `level`.
+pub const fn level_entries(_level: u32) -> usize {
+    ENTRIES
+}
+/// Index into the table at `level` for `va`.
+pub const fn level_index(va: u64, level: u32) -> usize {
+    ((va >> crate::paging::level_shift(level)) as usize)
+        & (crate::paging::level_entries(level) - 1)
+}
+/// Address bits covered by a table at `level` as a whole (its entries times their span).
+pub const fn table_span_shift(level: u32) -> u32 {
+    let entries = crate::paging::level_entries(level) as u64;
+    assert!(entries.is_power_of_two());
+    crate::paging::level_shift(level) + (63 - entries.leading_zeros())
+}
+/// The level whose entries cover `1 << shift` bytes each.
+pub const fn level_for_shift(shift: u32) -> u32 {
+    let mut level = 1;
+    while level < ROOT_LEVEL && crate::paging::level_shift(level) < shift {
+        level += 1;
+    }
+    assert!(crate::paging::level_shift(level) == shift);
+    level
+}
 static NEXT_RETIREMENT: AtomicU64 = AtomicU64::new(1);
 /// Audit fault injection: the next page table or leaf entry to fail after this many succeed (-1: none).
 #[cfg(feature = "audit-test")]
@@ -168,9 +211,10 @@ impl AddressSpace {
             batch: u64,
             retired: &mut bool,
         ) -> bool {
-            let span = PAGE << (LEVEL_BITS * (level - 1));
+            let span = 1u64 << crate::paging::level_shift(level);
             let mut unused = true;
-            for (index, entry) in table(phys).iter_mut().enumerate() {
+            for index in 0..crate::paging::level_entries(level) {
+                let entry = &mut table(phys)[index];
                 if !is_valid(*entry) {
                     continue;
                 }
@@ -192,9 +236,11 @@ impl AddressSpace {
             }
             unused
         }
-        for (index, entry) in table(self.root)[..USER_ROOT_ENTRIES].iter_mut().enumerate() {
-            let at = (index as u64) << ROOT_SHIFT;
-            if KERNEL_ROOT_ENTRY == Some(index) || !is_valid(*entry) || at >= end || at + (1 << ROOT_SHIFT) <= start {
+        let root_shift = crate::paging::level_shift(ROOT_LEVEL);
+        for index in 0..USER_ROOT_ENTRIES {
+            let entry = &mut table(self.root)[index];
+            let at = (index as u64) << root_shift;
+            if KERNEL_ROOT_ENTRY == Some(index) || !is_valid(*entry) || at >= end || at + (1 << root_shift) <= start {
                 continue;
             }
             let next = child(*entry);
@@ -568,11 +614,12 @@ impl AddressSpace {
             }
             let address = addr + i * PAGE;
             // One leaf table's worth of addresses.
-            if last == Some(address >> (12 + LEVEL_BITS)) {
+            let leaf_span = crate::paging::table_span_shift(1);
+            if last == Some(address >> leaf_span) {
                 continue;
             }
             leaf_slot(self.root, address, || self.allocate_table())?;
-            last = Some(address >> (12 + LEVEL_BITS));
+            last = Some(address >> leaf_span);
         }
         Ok(())
     }
@@ -858,20 +905,21 @@ impl AddressSpace {
         let mut at = addr;
         'next: while at < end {
             let mut phys = self.root;
-            let mut shift = ROOT_SHIFT;
-            while shift > 12 {
-                let entry = table(phys)[(at >> shift) as usize & (ENTRIES - 1)];
+            for level in (2..=ROOT_LEVEL).rev() {
+                let shift = crate::paging::level_shift(level);
+                let entry = table(phys)[crate::paging::level_index(at, level)];
                 if !is_valid(entry) || !is_table(entry) {
                     // Nothing mapped below this entry.
                     at = ((at >> shift) + 1) << shift;
                     continue 'next;
                 }
                 phys = child(entry);
-                shift -= LEVEL_BITS;
             }
-            let leaf = 12 + LEVEL_BITS;
-            let stop = (((at >> leaf) + 1) << leaf).min(end);
-            table(phys)[(at >> 12) as usize & (ENTRIES - 1)..][..((stop - at) / PAGE) as usize].fill(0);
+            let leaf_span = crate::paging::table_span_shift(1);
+            let stop = (((at >> leaf_span) + 1) << leaf_span).min(end);
+            let first = crate::paging::level_index(at, 1);
+            let count = ((stop - at) / PAGE) as usize;
+            table(phys)[first..][..count].fill(0);
             at = stop;
         }
     }
@@ -1580,7 +1628,7 @@ impl AddressSpace {
                 continue;
             }
             // The callback may wake an indirect Waiter; its stack is not a closed leaf.
-            return Ok(with_sum(|| f(ptr as *mut u8)));
+            return crate::paging::with_user_pointer(self.root, ptr, len, f);
         }
     }
 
