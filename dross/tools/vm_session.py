@@ -38,7 +38,7 @@ HERE = Path(__file__).resolve()
 # `log`: the runner writes the serial log to RUN/serial.log and boots RUN/image's own disk (--log, --hold, --keep-disk);
 # other runners make a run directory of their own (RUN_DIRECTORY in their output).
 KINDS = {
-    'q800': {'direct': True, 'catalog': 'q800', 'end': 'qmp', 'ready_seconds': 120, 'log': True,
+    'q800': {'direct': True, 'catalog': 'q800', 'end': 'qmp', 'ready_seconds': 120, 'log': True, 'audio': True,
              'files': ['kernel.elf', 'boot.bundle', 'apps.conf', 'init.conf', 'image.json'], 'nice': 10},
     'x86-vm': {'runner': 'desktop/tools/run-x86-vm.py', 'catalog': 'x86-vm', 'end': 'ssh', 'ready_seconds': 300,
                'files': ['DROSS.EFI', 'esp.img', 'data.img', 'init.conf', 'manifest.json']},
