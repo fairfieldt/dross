@@ -2782,7 +2782,8 @@ def stop(name):
         return reconcile_vaio_guardian_qualify(name, session)
     if session.get('run') == 'vm':
         state = vm().stop(name, session, say)
-        say(f'{name}: stopped ({state.get("status")}; clean end through powerd: {state.get("clean_end")}; '
+        end = 'clean end' if vm().KINDS[session['kind']].get('serial') else 'clean end through powerd'
+        say(f'{name}: stopped ({state.get("status")}; {end}: {state.get("clean_end")}; '
             f'{state.get("end_request") or state.get("stop_reason")})')
         return
     method = session.get('run', 'five-desktop')

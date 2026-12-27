@@ -329,7 +329,7 @@ def serve(run):
                 reason = 'lifetime'
                 break
     update(phase='stopping', stop_reason=reason or 'QEMU exited')
-    # The normal end: a shell's reboot, as a user would; QEMU exits at the reset (-no-reboot).
+    # Desktops end through powerd and reset (-no-reboot); q800 has no disks.
     end_wait = 10 if serial_only else 600 if config['kind'] == 'five-vm' else 180
     if child.poll() is None and (serial_only or not END_REQUESTED.search(serial())):
         how = request_end(run, kind, vm, config)
@@ -553,7 +553,8 @@ def where(name, record):
             # This end's port 1xxxx: macOS's own Screen Sharing may hold 5900 here.
             lines.append(f'  screen: ssh -N -L {port+10000}:127.0.0.1:{port} {host} &   then open '
                          f'vnc://127.0.0.1:{port+10000}   (password {vm["vnc_password"]})')
-    lines.append(f'  logs: {host}:{remote} (serial.log under image/run-*/ or in it, runner.log, result.json)')
+    log = 'serial.log' if vm.get('console') else 'serial.log under image/run-*/ or in it'
+    lines.append(f'  logs: {host}:{remote} ({log}, runner.log, result.json)')
     return '\n'.join(lines)
 
 
@@ -587,7 +588,8 @@ def ready(record):
 def stop(name, record, say):
     host, remote = record['host'], record['remote']
     on_host(host, f'touch {shlex.quote(remote)}/STOP', check=True)
-    method = 'ending the stateless guest via QMP' if record['kind'] == 'q800' else "ending the session as a shell's reboot would"
+    method = ('ending the stateless guest via QMP' if KINDS[record['kind']].get('serial')
+              else "ending the session as a shell's reboot would")
     say(f'{name}: {method}')
     deadline = time.monotonic()+900
     while True:

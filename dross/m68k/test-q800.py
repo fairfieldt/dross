@@ -111,9 +111,10 @@ def main():
     elf = initrd.read_bytes()
     with tempfile.TemporaryDirectory(prefix='dross-q800-test-') as tmp:
         for name, code, vector in [
-            ('privileged-sr', '46fc2700', 8),    # MOVE.W #$2700,SR
+            ('privileged-sr', '46fc2700', 8),          # MOVE.W #$2700,SR
             ('direct-kernel-read', '103900010000', 2),  # MOVE.B ($10000).L,D0
             ('direct-scc-read', '10395000c022', 2),     # MOVE.B ($5000c022).L,D0
+            ('stack-guard-read', '103910ffbfff', 2),    # MOVE.B ($10ffbfff).L,D0
             ('write-user-text', '423910000000', 2),     # CLR.B ($10000000).L
         ]:
             fixture = Path(tmp) / f'{name}.elf'
