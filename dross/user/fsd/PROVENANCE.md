@@ -98,6 +98,15 @@ that revision. Local changes are recorded in `patches/`:
   (`ext4_port_cache_blocks`) rather than always CONFIG_BLOCK_DEV_CACHE_SIZE, which stays the most: fsd gives a 64th of
   the machine's memory.
 
+- `0028-crc32c-big-endian.patch` assembles the eight-byte word for CRC32C from bytes rather than
+  relying on little-endian memory order, so metadata and journal checksums are correct on the
+  big-endian 68040 (`CONFIG_BIG_ENDIAN` in the m68k C build).
+- `0029-big-endian-checksum-type.patch` compares the superblock's one-byte checksum type with its
+  value rather than a little-endian-swapped 32-bit constant, so a big-endian mount accepts a
+  checksummed filesystem.
+- `0030-big-endian-dir-entry-inode.patch` reads a directory entry's inode number through
+  `ext4_dir_en_get_inode`, which converts the on-disk little-endian field; the directory walk used the
+  raw field and on a big-endian host asked for an inode of 0x0d000000 instead of 13.
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with
 open-inode capabilities, classic orphan-chain cleanup and atomic replacement

@@ -1,20 +1,27 @@
-# QEMU Quadra 800: diskless native session with the same launcher and broker.
+# QEMU Quadra 800: native session with the same launcher, broker and data disk.
+# The disk is QEMU's built-in ESP SCSI controller (q800-scsi) with one scsi-hd on target 0; fsd
+# mounts the ext4 volume as /home for apps and /settings for settingsd. The live hostlink keeps
+# serving uploaded programs from init's image store (no fsd programs root). No Unix layer.
 arch = "m68k"
 native-only = true
 
 [base]
-channels = ["channel seat", "channel q800-ctl", "channel q800-images", "channel q800-admin", "channel audioadmin", "channel audiocontrol"]
-broker = "@q800-admin=admin/q800 @audioadmin=admin/audio"
-rules = "programs:files,audio:audio"
+channels = ["channel seat", "channel disk", "channel fsadmin", "channel fsready", "channel q800-ctl", "channel q800-images", "channel q800-admin", "channel audioadmin", "channel audiocontrol"]
+broker = "@q800-admin=admin/q800 @fsadmin=admin/files @audioadmin=admin/audio"
+rules = "programs:files,files:files,audio:audio"
 drivers = [
     "initctl q800-ctl",
     "files-image q800-images /tmp/services /oscar",
     "files-image-provider q800-admin programs /oscar",
+    "fs-shutdown q800-fs",
+    "service q800-scsi @esp=esp @disk=block %end-stop=1",
+    "service fsd @disk=block @fsadmin=services @fsready=ready @q800-fs=shutdown %writable=1 %files-root=/home %settings-root=/settings %epoch=$boot-epoch %stop-ms=20000",
     "service q800-console @serial=scc @q800-ctl=control @q800-images=images",
     "service q800-input @q800-input-ring=ring @q800-input-notify=notify @seat=seat",
     # QEMU's built-in Apple Sound Chip (ASC/EASC) at 0x50014000; audiod's shared PROTOCOL_AUDIO v2 provider.
     # settingsd holds the volume control; programs receive audio views through the broker.
     "service q800-audio @audio=audio @audioadmin=services @audiocontrol=control",
+    "wait fsready 60000",
 ]
 
 settingsd = "@audiocontrol=volume"

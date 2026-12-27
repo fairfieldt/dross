@@ -40,7 +40,7 @@ def main():
     ini = desktop_graph.init_conf(
         'q800', source_sha=os.environ['DROSS_SOURCE_SHA'], start=start,
         fonts='@module/fonts.pack=fonts-pack', resources='@module/resources.pack=pack',
-        tailscale=False, read_only=True,
+        tailscale=False, read_only=False,
         launcher_extra='@module/q800-audio-check=module/q800-audio-check' if audio_test else '')
     init_conf = out/'init.conf'
     init_conf.write_text(ini)
@@ -59,7 +59,8 @@ def main():
     extra = {'q800-audio-check': native/'q800-audio-check'} if audio_test else {}
     for program, executable in {'init': native/'init', 'serviced': native/'serviced',
                                 'q800-console': native/'q800-console', 'q800-input': native/'q800-input',
-                                'q800-audio': native/'q800-audio', **apps, **extra}.items():
+                                'q800-audio': native/'q800-audio', 'q800-scsi': native/'q800-scsi',
+                                'fsd': native/'fsd', **apps, **extra}.items():
         # Preserve special notes and runtime symbol layout, without putting
         # debug sections in guest RAM. Fail if a recipe returned another ISA.
         with executable.open('rb') as elf:

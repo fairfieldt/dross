@@ -13,7 +13,7 @@ fn child(level: &mut Level) -> Result<Option<(CString, u32)>, i32> {
         .map_err(wire_code)?;
     let result = (|| {
         loop {
-            let entry = unsafe { lwext4::oscar_dir_next() };
+            let entry = unsafe { lwext4::oscar_dir_next() } as *const lwext4::DirEntry;
             if entry.is_null() {
                 return Ok(None);
             }

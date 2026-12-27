@@ -14,6 +14,7 @@ pub mod log;
 pub mod pm;
 pub mod audio;
 pub mod display;
+pub mod esp;
 pub mod input;
 pub mod timer;
 
@@ -50,7 +51,7 @@ pub fn uart_put(b: u8) {
 
 // Specifically delegated SCC page; not a general Physical resource.
 pub fn device_memory_allowed(physical: u64, length: u64) -> bool {
-    (physical == SCC_PAGE && length == PAGE) || audio::range_allowed(physical, length)
+    (physical == SCC_PAGE && length == PAGE) || audio::range_allowed(physical, length) || esp::allows(physical, length)
 }
 pub fn physical_dma_supported() -> bool { false }
 pub fn physical_dma_below_4g() -> bool { false }
@@ -143,6 +144,8 @@ extern "C" fn boot_cpu(arg: u64) -> ! {
         dross_abi::rights::READ | dross_abi::rights::WRITE | dross_abi::rights::MAP
             | dross_abi::rights::DUPLICATE | dross_abi::rights::TRANSFER,
     ));
+    text.push_str("@esp\n");
+    handles.push(Entry::new(Object::Memory(Arc::new(Memory::device(esp::BASE, esp::BYTES)))));
     for (name, entry) in input.entries() {
         text.push_str(&format!("@{name}\n"));
         handles.push(entry);

@@ -81,7 +81,7 @@ static struct ext4_blockdev device={.bdif=&iface};
  * start of the journal session. Two kinds of file data can't simply be written:
  *   - into a block freed since the last commit: a crash before that commit would show it in the file that held the block;
  *   - into a block journaled since the last checkpoint: replay could write the old metadata over it. */
-extern void *fsd_queue_memory(size_t bytes);
+extern size_t fsd_queue_memory(size_t bytes);
 /* The queue is pinned for the mount's life: QUEUE_FULL, or less on a machine with less than 1 GiB (fsd_queue_bytes, a
  * 32nd of the memory: 2 MiB on the 112 MB VAIO). A smaller queue has a smaller free quarter that oscar_maintain keeps
  * for a commit's journal blocks: its transactions also end before they need more than half that (q_transaction_most),
@@ -121,7 +121,7 @@ static int queue_init(uint32_t block){
     uint32_t table=4;while(table<q_slots*2)table*=2;q_mask=table-1;
     size_t bytes=queue_bytes+q_run_bytes+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4+1+1)+table*(size_t)4;
     static unsigned char *memory;
-    if(!memory)memory=fsd_queue_memory(bytes);
+    if(!memory)memory=(unsigned char*)(uintptr_t)fsd_queue_memory(bytes);
     unsigned char *m=memory;if(!m)return ENOMEM;
     q_count=0;q_journal=0;q_uncommitted=0;q_draining=0;q_freed_count=0;q_freed_lost=0;q_journaled_count=0;q_journaled_lost=0;q_flight=0;q_side_count=0;
     memset(m+queue_bytes+q_run_bytes+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4),0,table*(size_t)4+q_slots*(size_t)2);
@@ -616,7 +616,8 @@ int oscar_readlink(const char *path,char *buf,size_t len,size_t *done) {int e=ex
 /* Directory iteration stays opaque to Rust. One server processes one request at a time. */
 static ext4_dir dir;
 int oscar_dir_open(const char *path) {return ext4_dir_open(&dir,path);}
-const ext4_direntry *oscar_dir_next(void) {return ext4_dir_entry_next(&dir);}
+/* Returns a value, not a pointer: GCC takes pointer returns in D0, Rust m68k returns them in A0. */
+size_t oscar_dir_next(void) {return (size_t)(uintptr_t)ext4_dir_entry_next(&dir);}
 uint64_t oscar_dir_tell(void) {return dir.next_off;}
 int oscar_dir_close(void) {int e=ext4_dir_close(&dir);return e?e:io_error;}
 int oscar_setattr(const char *path,uint32_t mode,uint32_t uid,uint32_t gid) {

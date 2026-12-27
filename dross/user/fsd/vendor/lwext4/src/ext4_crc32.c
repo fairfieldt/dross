@@ -207,7 +207,7 @@ static int crc32c_has_instruction(void)
 #endif
 
 #if !defined(__x86_64__)
-/* Eight bytes at a time, without an instruction. The word's bytes must be in memory order, so this is little-endian only. */
+/* Eight bytes at a time, without an instruction. The word's bytes are assembled from memory in little-endian order, so any host endianness works. */
 static uint32_t crc32c_slices[8][256];
 
 static uint32_t crc32c_by_words(uint32_t crc, const void *buf, uint32_t size)
@@ -224,8 +224,10 @@ static uint32_t crc32c_by_words(uint32_t crc, const void *buf, uint32_t size)
 		ready = 1;
 	}
 	for (; size >= 8; size -= 8, p += 8) {
-		uint64_t word;
-		__builtin_memcpy(&word, p, 8);
+		/* Assemble the little-endian word from bytes: the host may be big-endian (m68k). */
+		uint64_t word = (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) |
+				((uint64_t)p[3] << 24) | ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) |
+				((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
 		word ^= crc;
 		crc = crc32c_slices[7][word & 0xFF] ^ crc32c_slices[6][(word >> 8) & 0xFF] ^
 		      crc32c_slices[5][(word >> 16) & 0xFF] ^ crc32c_slices[4][(word >> 24) & 0xFF] ^

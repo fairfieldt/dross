@@ -1,0 +1,19 @@
+[package]
+name = "q800-scsi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "q800-scsi"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+dross-abi = { path = "../../abi" }
+dross-rt = { path = "../rt" }

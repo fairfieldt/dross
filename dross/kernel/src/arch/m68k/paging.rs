@@ -457,8 +457,8 @@ pub fn map_mmio(phys: u64, size: u64) -> u64 {
     phys
 }
 
-/// Only the board's delegated device windows are available to users (`Memory::device`): q800's SCC
-/// page and the Apple Sound Chip's two pages (platform/q800/audio.rs owns that policy).
+/// Only the board's delegated device windows are available to users (`Memory::device`): the SCC/ESP
+/// pages and the Apple Sound Chip's two pages (platform/q800/audio.rs owns that policy).
 pub use crate::board::device_memory_allowed;
 
 /// New entries are flushed because a 68040 may have walked them before the write.

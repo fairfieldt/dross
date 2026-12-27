@@ -126,8 +126,6 @@ capture capability.
 ## Scope
 
 Single 68040, soft-float only, no physical Quadra or ROM boot validation.
-There is no disk, Unix/Linux userland, networking, Bluetooth, or Wi-Fi, so
-terminal and hardware/network-dependent apps are not included. Audio is
-playback-only through the built-in ASC/EASC (no microphone). Notepad and
-Scrawl can edit and draw, but do not have a persistent files provider. Settings
-changes are session-only.
+There is no Unix/Linux userland, networking, Bluetooth, Wi-Fi, or microphone.
+Notepad and Scrawl use the shared files provider on the persistent ext4 disk.
+Settings are stored on the same disk in a separate private directory.
