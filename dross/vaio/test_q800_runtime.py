@@ -140,7 +140,8 @@ class Q800RuntimeTests(unittest.TestCase):
             return subprocess.run(command, **kwargs)
 
         manifest = qr.build_runtime_elf(out=out, kernel=self.kernel, bundle=self.bundle,
-                                        archive=archive, disk_file='dross/quadra-dross.hda',
+                                        archive=archive, wdt_sec=300,
+                                        disk_file='dross/quadra-dross.hda',
                                         disk_bytes=256 << 20, dross_source='e'*40,
                                         cache=self.root/'cache', pin=pin, runner=runner,
                                         env=dict(os.environ, M68K040_JIT='0'))
@@ -152,10 +153,12 @@ class Q800RuntimeTests(unittest.TestCase):
         self.assertEqual(manifest['q800_disk_file'], 'dross/quadra-dross.hda')
         self.assertEqual(manifest['q800_disk_bytes'], 256 << 20)
         self.assertFalse(manifest['q800_disk_content_embedded'])
-        self.assertEqual(manifest['watchdog'], 'netboot-agent')
-        self.assertTrue(manifest['runtime_no_wdt'])
+        self.assertEqual(manifest['watchdog'], 'loader')
+        self.assertFalse(manifest['runtime_no_wdt'])
+        self.assertEqual((manifest['wdt_sec'], manifest['wdt_regcc']), (300, '0x85'))
         record = json.loads(self.log.read_text())
-        self.assertIn('--no-wdt', record['args'])
+        self.assertNotIn('--no-wdt', record['args'])
+        self.assertEqual(record['args'][record['args'].index('--wdt-sec')+1], '300')
         self.assertEqual(record['args'][record['args'].index('--q800-disk-file')+1], 'dross/quadra-dross.hda')
         self.assertEqual(record['disk_size'], 256 << 20)
         self.assertFalse(Path(record['disk_path']).exists())   # temporary size fixture only
@@ -174,18 +177,18 @@ class Q800RuntimeTests(unittest.TestCase):
         archive, pin = self.archive(files={'tm5/vaio_usb_hid.h': None})
         with self.assertRaisesRegex(ValueError, 'missing required files'):
             qr.build_runtime_elf(out=self.root/'o.elf', kernel=self.kernel, bundle=self.bundle,
-                                 archive=archive, disk_file='dross/quadra-dross.hda', disk_bytes=4096,
-                                 cache=self.root/'cache1', pin=pin, runner=runner)
+                                 archive=archive, wdt_sec=300, disk_file='dross/quadra-dross.hda',
+                                 disk_bytes=4096, cache=self.root/'cache1', pin=pin, runner=runner)
         archive2, pin2 = self.archive(loader='if (RV32_NO_WATCHDOG) {\\n    arm_ali_m7101_watchdog((uint8_t)RV32_WDT_REGCC);\\n}\\n')
         with self.assertRaisesRegex(ValueError, 'watchdog guard'):
             qr.build_runtime_elf(out=self.root/'o.elf', kernel=self.kernel, bundle=self.bundle,
-                                 archive=archive2, disk_file='dross/quadra-dross.hda', disk_bytes=4096,
-                                 cache=self.root/'cache2', pin=pin2, runner=runner)
+                                 archive=archive2, wdt_sec=300, disk_file='dross/quadra-dross.hda',
+                                 disk_bytes=4096, cache=self.root/'cache2', pin=pin2, runner=runner)
         archive3, pin3 = self.archive(loader=qr.WATCHDOG_GUARD+'\\n/* watchdog disarm writes regCC */\\n')
         with self.assertRaisesRegex(ValueError, 'disarm'):
             qr.build_runtime_elf(out=self.root/'o.elf', kernel=self.kernel, bundle=self.bundle,
-                                 archive=archive3, disk_file='dross/quadra-dross.hda', disk_bytes=4096,
-                                 cache=self.root/'cache3', pin=pin3, runner=runner)
+                                 archive=archive3, wdt_sec=300, disk_file='dross/quadra-dross.hda',
+                                 disk_bytes=4096, cache=self.root/'cache3', pin=pin3, runner=runner)
         self.assertEqual(called, [])
 
     def test_real_pinned_archive_audit_when_present(self):
@@ -209,6 +212,19 @@ class Q800RuntimeTests(unittest.TestCase):
         loader = (tree/'tm5/vaio_warm_loader.c').read_text()
         self.assertEqual(loader.count('RV32_NO_WATCHDOG'), 1)
         self.assertIn(qr.WATCHDOG_GUARD, loader)
+        # Readback: the wrapper's regCC byte is the pinned runtime builder's own loader value.
+        import importlib.util
+        sys.path.insert(0, str(tree/'tm5'))
+        try:
+            spec = importlib.util.spec_from_file_location('pinned_vaio_quadra_boot',
+                                                          tree/'tm5/vaio_quadra_boot.py')
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.remove(str(tree/'tm5'))
+        for seconds in (1, 30, 63, 64, 300, 3780):
+            with self.subTest(seconds=seconds):
+                self.assertEqual(qr.watchdog_regcc(seconds), module.wdt_regcc_for_seconds(seconds))
 
     def test_rejects_wrong_pin_and_invalid_fixture_before_running_the_builder(self):
         archive, pin = self.archive()
@@ -218,16 +234,21 @@ class Q800RuntimeTests(unittest.TestCase):
         bad = dict(pin, sha256='0'*64)
         with self.assertRaisesRegex(ValueError, 'SHA-256'):
             qr.build_runtime_elf(out=self.root/'o.elf', kernel=self.kernel, bundle=self.bundle,
-                                 archive=archive, disk_file='dross/quadra-dross.hda', disk_bytes=4096,
-                                 cache=self.root/'cache', pin=bad, runner=runner)
+                                 archive=archive, wdt_sec=300, disk_file='dross/quadra-dross.hda',
+                                 disk_bytes=4096, cache=self.root/'cache', pin=bad, runner=runner)
         with self.assertRaisesRegex(ValueError, '4096'):
             qr.build_runtime_elf(out=self.root/'o.elf', kernel=self.kernel, bundle=self.bundle,
-                                 archive=archive, disk_file='dross/quadra-dross.hda', disk_bytes=100,
-                                 cache=self.root/'cache', pin=pin, runner=runner)
+                                 archive=archive, wdt_sec=300, disk_file='dross/quadra-dross.hda',
+                                 disk_bytes=100, cache=self.root/'cache', pin=pin, runner=runner)
         with self.assertRaisesRegex(ValueError, 'quadra-dross'):
             qr.build_runtime_elf(out=self.root/'o.elf', kernel=self.kernel, bundle=self.bundle,
-                                 archive=archive, disk_file='dross/quadra.hda', disk_bytes=4096,
-                                 cache=self.root/'cache', pin=pin, runner=runner)
+                                 archive=archive, wdt_sec=300, disk_file='dross/quadra.hda',
+                                 disk_bytes=4096, cache=self.root/'cache', pin=pin, runner=runner)
+        for bad_wdt in (0, -1, 3781):
+            with self.subTest(wdt=bad_wdt), self.assertRaisesRegex(ValueError, 'watchdog'):
+                qr.build_runtime_elf(out=self.root/'o.elf', kernel=self.kernel, bundle=self.bundle,
+                                     archive=archive, wdt_sec=bad_wdt, disk_file='dross/quadra-dross.hda',
+                                     disk_bytes=4096, cache=self.root/'cache', pin=pin, runner=runner)
         self.assertEqual(called, [])
 
 
