@@ -406,6 +406,18 @@ class Q800ProbeTests(unittest.TestCase):
             self.assertEqual(handler.proxies, {})
             self.assertEqual(agent.opener, build.return_value.open)
 
+    def test_macos_transport_binds_direct_link(self):
+        with mock.patch.object(qp.sys, 'platform', 'darwin'), mock.patch.object(qp.subprocess, 'run') as run:
+            run.return_value = qp.subprocess.CompletedProcess([], 0, b'cpuid_vendor=TransmetaCPU\n\n200', b'')
+            agent = qp.Agent(token='')
+            self.assertEqual(agent.status()['fields']['cpuid_vendor'], 'TransmetaCPU')
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index('--interface')+1], '192.168.77.1')
+            self.assertEqual(cmd[cmd.index('--noproxy')+1], '*')
+            run.return_value = qp.subprocess.CompletedProcess([], 0, b'bad\n403', b'')
+            with self.assertRaises(qp.AgentError):
+                agent.status()
+
     def test_agent_rejects_non_multiboot_payloads_before_upload(self):
         agent = qp.Agent(base_url='http://vaio:8099', token='', opener=lambda *a, **k: None)
         with self.assertRaises(ValueError):

@@ -118,11 +118,38 @@ class Agent:
         self.base_url = base_url.rstrip('/')
         self.token = default_token() if token is None else token
         self.timeout = timeout
+        self.direct_curl = opener is None and sys.platform == 'darwin'
         # Never send a dedicated local machine's payload or token via a proxy.
         self.opener = opener if opener is not None else urllib.request.build_opener(
             urllib.request.ProxyHandler({})).open
 
     def _request(self, method: str, path: str, data: bytes | None = None, timeout: float | None = None):
+        if self.direct_curl:
+            # macOS may deny Python's local-network sockets although the
+            # controller's curl has access. Bind the dedicated VAIO link.
+            seconds = timeout or self.timeout
+            command = ['curl', '--noproxy', '*', '--silent', '--show-error',
+                       '--connect-timeout', '5', '--max-time', str(seconds),
+                       '--request', method, '--write-out', '\n%{http_code}']
+            if self.base_url == AGENT_URL:
+                command += ['--interface', '192.168.77.1']
+            if self.token:
+                command += ['--header', 'X-Vaio-Token: '+self.token]
+            if data is not None:
+                command += ['--data-binary', '@-']
+            command += [self.base_url+path]
+            try:
+                result = subprocess.run(command, input=data, capture_output=True, timeout=seconds+2)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise AgentUnavailable(f'netboot agent transport failed: {error}') from None
+            if result.returncode:
+                raise AgentUnavailable('netboot agent unreachable: '+result.stderr.decode(errors='replace').strip())
+            body, _, code = result.stdout.rpartition(b'\n')
+            if not code.isdigit():
+                raise AgentError('netboot agent transport returned no HTTP status')
+            if not 200 <= int(code) < 300:
+                raise AgentError(f'netboot agent HTTP {code.decode()}: {body.decode(errors="replace").strip()}')
+            return int(code), body.decode('utf-8', 'replace')
         headers = {}
         if self.token:
             headers['X-Vaio-Token'] = self.token
