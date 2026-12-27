@@ -101,7 +101,7 @@ unsafe extern "C" {
         done: *mut usize,
     ) -> c_int;
     pub fn oscar_dir_open(path: *const c_char) -> c_int;
-    pub fn oscar_dir_next() -> *const DirEntry;
+    pub fn oscar_dir_next() -> usize;
     pub fn oscar_dir_tell() -> u64;
     pub fn oscar_dir_close() -> c_int;
 }
@@ -147,25 +147,27 @@ unsafe fn slot() -> *mut c_void {
 }
 // C allocations use the process heap and report exhaustion as null. The stored
 // layout makes all success/error paths compatible with the same deallocator.
+// Return values are `usize`, not pointers: LLVM's m68k "C" ABI returns pointers in A0, while GNU
+// m68k GCC (which builds lwext4 and the adapter) takes them from D0. A usize comes back in D0.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
+pub unsafe extern "C" fn malloc(size: usize) -> usize {
     if (1024..=SLOT).contains(&size) {
         let p = unsafe { slot() };
-        if !p.is_null() { return p; }
+        if !p.is_null() { return p as usize; }
     }
     let Some(total) = size.checked_add(16) else {
-        return core::ptr::null_mut();
+        return 0;
     };
     let Ok(layout) = alloc::alloc::Layout::from_size_align(total, 16) else {
-        return core::ptr::null_mut();
+        return 0;
     };
     let p = unsafe { alloc::alloc::alloc(layout) };
     if p.is_null() {
-        return p.cast();
+        return 0;
     }
     unsafe {
         p.cast::<usize>().write(total);
-        p.add(16).cast()
+        p.add(16) as usize
     }
 }
 #[unsafe(no_mangle)]
@@ -190,32 +192,33 @@ pub unsafe extern "C" fn free(p: *mut c_void) {
     };
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn calloc(n: usize, size: usize) -> *mut c_void {
+pub unsafe extern "C" fn calloc(n: usize, size: usize) -> usize {
     let Some(bytes) = n.checked_mul(size) else {
-        return core::ptr::null_mut();
+        return 0;
     };
-    let p = unsafe { malloc(bytes) };
+    let p = unsafe { malloc(bytes) } as *mut c_void;
     if !p.is_null() {
         unsafe { core::ptr::write_bytes(p.cast::<u8>(), 0, bytes) }
     }
-    p
+    p as usize
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn realloc(p: *mut c_void, size: usize) -> *mut c_void {
+pub unsafe extern "C" fn realloc(p: *mut c_void, size: usize) -> usize {
     if p.is_null() {
         return unsafe { malloc(size) };
     }
     if size == 0 {
         unsafe { free(p) };
-        return core::ptr::null_mut();
+        return 0;
     }
     let next = unsafe { malloc(size) };
-    if next.is_null() {
-        return next;
+    if next == 0 {
+        return 0;
     }
+    let nextp = next as *mut c_void;
     let old = if in_slots(p) { SLOT } else { (unsafe { p.cast::<u8>().sub(16).cast::<usize>().read() }) - 16 };
     unsafe {
-        core::ptr::copy_nonoverlapping(p.cast::<u8>(), next.cast::<u8>(), old.min(size));
+        core::ptr::copy_nonoverlapping(p.cast::<u8>(), nextp.cast::<u8>(), old.min(size));
         free(p)
     };
     next

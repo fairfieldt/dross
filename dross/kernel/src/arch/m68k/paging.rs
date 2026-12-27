@@ -457,12 +457,9 @@ pub fn map_mmio(phys: u64, size: u64) -> u64 {
     phys
 }
 
-/// Only the board's delegated SCC page is available to users (`Memory::device`).
+/// The board's delegated device pages and nothing else (`Memory::device`).
 pub fn device_memory_allowed(pa: u64, len: u64) -> bool {
-    let Some(end) = pa.checked_add(len) else {
-        return false;
-    };
-    len != 0 && pa >= SCC_BASE && end <= SCC_BASE + SCC_BYTES
+    crate::board::device_memory_allowed(pa, len)
 }
 
 /// New entries are flushed because a 68040 may have walked them before the write.

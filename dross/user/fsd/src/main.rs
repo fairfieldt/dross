@@ -841,12 +841,12 @@ extern "C" fn fsd_cache_bytes() -> usize {
 }
 /// The memory the adapter queues writes in: more than this process's heap should hold, and only writable mounts use it.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn fsd_queue_memory(bytes: usize) -> *mut core::ffi::c_void {
+unsafe extern "C" fn fsd_queue_memory(bytes: usize) -> usize {
     let bytes = (bytes as u64 + 4095) & !4095;
-    let Ok(memory) = sys::mem_create(bytes, 0) else { return core::ptr::null_mut() };
+    let Ok(memory) = sys::mem_create(bytes, 0) else { return 0 };
     match sys::vm_map(memory, 0, bytes, 0, vm::READ | vm::WRITE) {
-        Ok(at) => at as *mut core::ffi::c_void,
-        Err(_) => core::ptr::null_mut(),
+        Ok(at) => at as usize,
+        Err(_) => 0,
     }
 }
 /// When the machine booted, in seconds of Unix time, from `%epoch`.
@@ -1045,7 +1045,7 @@ fn list(p: &CString, cookie: u64, unix: bool) -> Result<Vec<u8>, i64> {
         // count of them would.
         let mut last = cookie;
         loop {
-            let next = unsafe { lwext4::oscar_dir_next() };
+            let next = unsafe { lwext4::oscar_dir_next() } as *const lwext4::DirEntry;
             if next.is_null() {
                 break;
             }

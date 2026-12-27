@@ -23,7 +23,7 @@ set_link_objects() {
 }
 build=(cargo build --locked --release
        -Zjson-target-spec -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem --target "$target")
-"${build[@]}" -p init -p q800-console -p q800-input -p dross-serviced
+"${build[@]}" -p init -p q800-console -p q800-input -p q800-scsi -p fsd -p dross-serviced
 bin="$CARGO_TARGET_DIR/m68040-dross/release"
 python3 m68k/desktop.py "$out" "$bin"
 for source in kernel/src/platform/q800/entry.S kernel/src/arch/m68k/{context,trap}.S; do

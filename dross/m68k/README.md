@@ -79,7 +79,8 @@ read-only text, and rejects malformed ELF before attempting to enter user mode.
 ## Scope
 
 Single 68040, soft-float only, no physical Quadra or ROM boot validation.
-There is no disk, Unix/Linux userland, networking, Bluetooth, Wi-Fi, or audio,
-so terminal and hardware/network-dependent apps are not included. Notepad and
-Scrawl can edit and draw, but do not have a persistent files provider. Settings
-changes are session-only.
+The image boots with a data disk on QEMU's built-in ESP SCSI controller (one `scsi-hd` at
+target 0): fsd mounts its ext4 volume as `/home` for the apps and `/settings` for settingsd.
+There is no Unix/Linux userland, networking, Bluetooth, Wi-Fi, or audio, so terminal and
+hardware/network-dependent apps are not included. Notepad and Scrawl save in `/home`, and
+settings persist in `/settings`.

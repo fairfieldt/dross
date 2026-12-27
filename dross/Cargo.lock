@@ -935,6 +935,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "q800-scsi"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "qcom-audio"
 version = "0.1.0"
 dependencies = [
