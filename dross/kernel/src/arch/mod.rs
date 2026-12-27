@@ -11,6 +11,9 @@ mod context;
 #[cfg(target_arch = "x86")]
 #[path = "i586/context.rs"]
 mod context;
+#[cfg(target_arch = "m68k")]
+#[path = "m68k/context.rs"]
+mod context;
 pub use context::*;
 
 /// A kernel stack: its lowest address, below which is its guard page, and its top.
