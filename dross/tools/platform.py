@@ -566,6 +566,19 @@ def install(name):
     if t['install'] == 'vaio-dross':
         install_vaio_dross(name, built)
         return
+    if t['install'] == 'vaio-q800-probe':
+        if active_session(name):
+            raise SystemExit(f'{name}: a VAIO session is already active; cargo xtask stop {name} first')
+        module = q800_probe()
+        try:
+            record = module.install(built, STATE/name, log=lambda line: say(f'{name}: {line}'))
+        except module.ProbeError as error:
+            raise SystemExit(f'{name}: {error}')
+        say(f'{name}: staged {built["source"][:12]} runtime {record["bytes"]} bytes '
+            f'(runtime {record["runtime_revision"][:12]}) at {record["slot"]}; '
+            'only D:/dross/kit.kernel and grubenv were written; firmware, i586 slots and '
+            'D:/dross/quadra-dross.hda untouched; back at netboot')
+        return
     raise SystemExit(f'{name}: install method {t["install"]!r} is not implemented')
 
 
@@ -2192,6 +2205,23 @@ def vaio_restart_by_watchdog(name, out, before):
                           f'on the previous image (logs: {out}).', every=10, stale=before['slots'])
 
 
+def run_vaio_q800_probe(name, built, seconds):
+    """Diagnostic-only S4 probe through the netboot agent. It never reports the guest desktop ready: there is no
+    verified guest readiness channel in the pinned runtime yet, so it retains evidence and fails closed."""
+    module = q800_probe()
+    out = session_dir(name)/stamp()
+    try:
+        result = module.run_probe(built, STATE/name, machine_state(name), out, seconds,
+                                  log=lambda line: say(f'{name}: {line}'))
+    except module.ProbeError as error:
+        raise SystemExit(f'{name}: {error}')
+    if not result.get('ready'):
+        raise SystemExit(f'{name}: diagnostic-only S4 probe did not verify guest app readiness '
+                         f'({result.get("error")}). Evidence: {out}')
+    raise SystemExit(f'{name}: diagnostic-only target reached readiness unsupervised; refusing to claim an '
+                     f'interactive desktop (evidence: {out})')
+
+
 def stop_vaio_dross(name, session):
     """A shell's reboot over SSH, then waits for Dross to come back from the installed build (boot-update's report)."""
     out = Path(session['out'])
@@ -2573,7 +2603,7 @@ def active_session(name):
     if session.get('run') == 'vm':
         return session if vm().alive(session) else None
     if session.get('run') in ('vaio-xp', 'vaio-dross', 'vaio-guardian-qualify', 'vaio-writer-trial',
-                              'vaio-writer-authorized'):
+                              'vaio-writer-authorized', 'vaio-q800-probe'):
         # The session is explicit custody. A failed qualification keeps it
         # until `stop` independently proves the previous image is safe.
         return session
@@ -2599,6 +2629,13 @@ def vm():
     sys.path.insert(0, str(DROSS/'tools'))
     import vm_session
     return vm_session
+
+
+def q800_probe():
+    """vaio/q800_probe.py: the VAIO Quadra S4 diagnostic probe's controller."""
+    sys.path.insert(0, str(VAIO))
+    import q800_probe
+    return q800_probe
 
 
 # The remote exit code reserved for a missing build *directory*. A missing parent, unreadable directory,
@@ -2677,6 +2714,8 @@ def run_target(name, seconds):
         return run_vaio(name, built, seconds)
     if t['run'] == 'vaio-dross':
         return run_vaio_dross(name, built, seconds)
+    if t['run'] == 'vaio-q800-probe':
+        return run_vaio_q800_probe(name, built, seconds)
     if t['run'] == 'vaio-guardian-qualify':
         return run_vaio_guardian_qualify(name, built, seconds)
     if t['run'] == 'vaio-writer-trial':
@@ -2773,6 +2812,16 @@ def stop(name):
     if session.get('run') == 'vaio-dross':
         stop_vaio_dross(name, session)
         return
+    if session.get('run') == 'vaio-q800-probe':
+        module = q800_probe()
+        try:
+            result = module.stop(session, machine_state(name)/'session.json',
+                                 log=lambda line: say(f'{name}: {line}'))
+        except module.ProbeError as error:
+            raise SystemExit(f'{name}: {error}')
+        say(f'{name}: diagnostic probe reconciled: VAIO is back at netboot; '
+            f'NOT a graceful stop ({result["error"]})')
+        return
     if session.get('run') == 'vaio-guardian-qualify':
         return reconcile_vaio_guardian_qualify(name, session)
     if session.get('run') == 'vaio-writer-trial':
@@ -2827,6 +2876,9 @@ def status(names):
         elif session and session.get('run') == 'vaio-dross':
             running = f'running {session["source"][:12]} since {session["started_utc"]}'
             running += f'\nssh: {shlex.join(dross_ssh(name))}'
+        elif session and session.get('run') == 'vaio-q800-probe':
+            running = (f'diagnostic S4 probe {session["source"][:12]} since {session["started_utc"]} '
+                       '(fail-closed; no interactive readiness, stop can only reconcile netboot)')
         elif session and session.get('run') == 'vaio-guardian-qualify':
             running = f'qualifying {session["source"][:12]} since {session["started_utc"]}'
         elif session and session.get('run') == 'vaio-writer-trial':
@@ -2846,7 +2898,7 @@ def main(argv):
     p = commands.add_parser('build'); p.add_argument('target'); p.add_argument('--source', default='HEAD')
     p = commands.add_parser('install'); p.add_argument('target')
     p.add_argument('--dry-run', action='store_true', help='indite, deck, vaio: check all that needs no machine; change nothing')
-    p = commands.add_parser('run'); p.add_argument('target'); p.add_argument('--seconds', type=int, default=43200)
+    p = commands.add_parser('run'); p.add_argument('target'); p.add_argument('--seconds', type=int, default=None)
     p.add_argument('--dry-run', action='store_true', help='indite, deck: check all that needs no machine; start nothing')
     commands.add_parser('stop').add_argument('target')
     commands.add_parser('status').add_argument('target', nargs='?')
@@ -2855,9 +2907,13 @@ def main(argv):
     p = commands.add_parser('_install'); p.add_argument('target'); p.add_argument('out')
     args = parser.parse_args(argv)
     if args.command == 'build': build(args.target, args.source)
-    elif args.command in ('install', 'run') and args.dry_run: dry_run(args.target, args.command, getattr(args, 'seconds', 43200))
+    elif args.command in ('install', 'run') and args.dry_run:
+        seconds = args.seconds if getattr(args, 'seconds', None) is not None else target_config(args.target).get('seconds', 43200)
+        dry_run(args.target, args.command, seconds)
     elif args.command == 'install': install(args.target)
-    elif args.command == 'run': run_target(args.target, args.seconds)
+    elif args.command == 'run':
+        seconds = args.seconds if args.seconds is not None else target_config(args.target).get('seconds', 43200)
+        run_target(args.target, seconds)
     elif args.command == 'stop': stop(args.target)
     elif args.command == 'status': status([args.target] if args.target else list(TARGETS))
     elif args.command == '_checkout': checkout(args.target, args.sha)

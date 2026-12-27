@@ -23,6 +23,8 @@ const USAGE: &str = "usage: cargo xtask build|install|run|stop|status TARGET   (
            checks and Quake's timedemo)
            full named SD: -- --sd-data --boot-return-policy FILE (plus desktop inputs)
   q800     Motorola 68040 Oscar desktop on QEMU Quadra 800: DIR/kernel.elf and DIR/boot.bundle (--test: GNU hardware smoke)
+  vaio-q800  The shared q800 68040 image wrapped by the pinned Crusoe TM5800 VAIO runtime: DIR/vaio-q800.elf + manifest
+           and kernel.elf/boot.bundle (-- --crusoe-runtime-archive FILE --q800-disk-bytes N [--q800-disk-file NAME])
   five     HiFive Unmatched desktop, the one desktop graph: kernel.Image and desktop.bundle from
            rv64/build-graph.py --platform five. --quake-data DIR (pak0.pak); ARGS go to rv64/build-graph.py
   five-vm  Five's desktop graph on QEMU virt (rv64/build-graph.py --platform five-vm): kernel.Image, desktop.bundle and
@@ -280,6 +282,7 @@ fn run(args: &[String]) -> Result<()> {
         "native-gpu" => native_gpu(&mut b)?,
         "deck" => deck(&mut b)?,
         "q800" => q800(&mut b)?,
+        "vaio-q800" => vaio_q800(&mut b)?,
         "five" => five(&mut b, "five")?,
         "five-vm" => five(&mut b, "five-vm")?,
         "vaio" => vaio(&mut b, "vaio")?,
@@ -302,6 +305,7 @@ fn run(args: &[String]) -> Result<()> {
         let platform = match b.o.platform.as_str() {
             "five-vm" => "five".to_string(),
             "vaio-vm" => "vaio".to_string(),
+            "vaio-q800" => "q800".to_string(),
             other => other.to_string(),
         };
         b.run("python3", &["desktop/tools/app_catalog.py", "check", &platform, &out], &[])?;
@@ -323,6 +327,7 @@ fn desktop_image(o: &Options) -> bool {
     let checks = ["--check", "--bench", "--s3-cycles"];
     match o.platform.as_str() {
         "q800" => !o.test && o.rest.is_empty(),
+        "vaio-q800" => !o.test,
         "indite" | "deck" => !o.rest.iter().any(|a| checks.contains(&a.as_str())),
         "five" | "five-vm" | "aarch64" | "hallow" | "phone" | "x86-vm" | "vaio" | "vaio-vm" => true,
         _ => false,
@@ -343,6 +348,74 @@ fn sha256(path: &Path) -> Result<String> {
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The shared 68040 q800 desktop image (kernel.elf, boot.bundle, apps.conf, init.conf), built from this tree.
+fn q800_desktop(b: &mut Build, audio_test: bool) -> Result<Vec<PathBuf>> {
+    let out = b.o.out.display().to_string();
+    let source = b.o.source.clone();
+    let mut env = vec![("DROSS_SOURCE_SHA", source.as_str())];
+    if audio_test {
+        env.push(("DROSS_Q800_AUDIO_TEST", "1"));
+    }
+    b.run("./m68k/build-shared.sh", &[&out], &env)?;
+    Ok(["kernel.elf", "boot.bundle", "apps.conf", "init.conf"].map(|f| b.o.out.join(f)).to_vec())
+}
+
+/// The shared q800 image plus the pinned Crusoe TM5800 runtime ELF that boots it on the VAIO.
+fn vaio_q800(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
+    if b.o.test || b.o.init_conf.is_some() || b.o.browser.is_some() || b.o.quake_data.is_some()
+        || b.o.gpu_check || b.o.quake_timedemo
+    {
+        return Err("vaio-q800 accepts only --out, --source and -- --crusoe-runtime-archive FILE --q800-disk-bytes N [--q800-disk-file NAME]".into());
+    }
+    let mut archive: Option<PathBuf> = None;
+    let mut disk_file = "dross/quadra-dross.hda".to_string();
+    let mut disk_bytes: Option<u64> = None;
+    let mut i = 0;
+    while i < b.o.rest.len() {
+        let value = |i: usize| b.o.rest.get(i + 1).cloned().ok_or_else(|| format!("{} needs a value", b.o.rest[i]));
+        match b.o.rest[i].as_str() {
+            "--crusoe-runtime-archive" => {
+                archive = Some(PathBuf::from(value(i)?));
+                i += 2;
+            }
+            "--q800-disk-file" => {
+                disk_file = value(i)?;
+                i += 2;
+            }
+            "--q800-disk-bytes" => {
+                let s = value(i)?;
+                disk_bytes = Some(s.parse::<u64>().map_err(|_| format!("invalid --q800-disk-bytes {s}"))?);
+                i += 2;
+            }
+            other => return Err(format!("vaio-q800: unknown argument {other}")),
+        }
+    }
+    let archive = archive.ok_or("vaio-q800: --crusoe-runtime-archive is required")?;
+    let archive = archive.canonicalize().map_err(|e| format!("{}: {e}", archive.display()))?;
+    let disk_bytes = disk_bytes.ok_or("vaio-q800: --q800-disk-bytes is required")?;
+    let source = b.o.source.clone();
+    let mut artifacts = q800_desktop(b, false)?;
+    let out = b.o.out.clone();
+    let elf = out.join("vaio-q800.elf");
+    let manifest = out.join("vaio-q800.json");
+    let args = vec![
+        "vaio/q800_runtime.py".to_string(),
+        "--out".into(), elf.display().to_string(),
+        "--kernel".into(), out.join("kernel.elf").display().to_string(),
+        "--bundle".into(), out.join("boot.bundle").display().to_string(),
+        "--runtime-archive".into(), archive.display().to_string(),
+        "--q800-disk-file".into(), disk_file,
+        "--q800-disk-bytes".into(), disk_bytes.to_string(),
+        "--dross-source".into(), source,
+        "--manifest".into(), manifest.display().to_string(),
+    ];
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    b.run("python3", &args, &[])?;
+    artifacts.push(elf);
+    artifacts.push(manifest);
+    Ok((json!("vaio-q800-probe"), artifacts))
+}
+
 fn q800(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     use dross_abi::{Error, sys};
     let audio_test = b.o.rest.as_slice() == ["--audio-test"];
@@ -352,15 +425,7 @@ fn q800(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
         return Err("q800 accepts only --out, --source, --test and -- --audio-test".into());
     }
     if !b.o.test {
-        let out = b.o.out.display().to_string();
-        let source = b.o.source.clone();
-        let mut env = vec![("DROSS_SOURCE_SHA", source.as_str())];
-        if audio_test {
-            env.push(("DROSS_Q800_AUDIO_TEST", "1"));
-        }
-        b.run("./m68k/build-shared.sh", &[&out], &env)?;
-        return Ok((json!("q800-desktop"), ["kernel.elf", "boot.bundle", "apps.conf", "init.conf"]
-            .map(|f| b.o.out.join(f)).to_vec()));
+        return Ok((json!("q800-desktop"), q800_desktop(b, audio_test)?));
     }
     // Bind the GNU m68k kernel and boot task to the shared ABI's numbers.
     let headers = b.o.out.join("include");
