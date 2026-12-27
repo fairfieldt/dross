@@ -239,7 +239,7 @@ def platform_data(name):
     if not path.is_file():
         raise ValueError(f'{name}: no desktop/oscar/platforms/{name}.toml')
     data = tomllib.loads(path.read_text())
-    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey', 'boot-staging', 'disk', 'network-optional', 'display', 'display-rotation'}
+    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey', 'boot-staging', 'disk', 'network-optional', 'display', 'display-rotation', 'native-only'}
     unknown |= {f'gpu.{key}' for key in set(data.get('gpu', {})) - GPU_KEYS}
     for group in [data.get('base', {}), *data.get('features', {}).values()]:
         unknown |= set(group) - KEYS
@@ -529,6 +529,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
     the launcher, given it, those it starts."""
     data = platform_data(name)
     rotation = display_rotation(data)
+    native_only = data.get('native-only', False)
     # A driver that isn't a `service` line is a warning until ARCHITECTURE.md's Phase 7 (init_conf_check.py).
     for warning in unsupervised(data, f'{name}.toml'):
         print('warning: ' + warning, file=sys.stderr)
@@ -551,7 +552,9 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
     # The programs come in the launcher's pack (launcher_packs), unless a builder gives them one by one.
     apps = joined('@module/apps.conf=apps', PACK_WORDS if packs else
                   ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
-    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network,net/resolve:resolver,desktop/settings:settings,desktop/resources:resources,desktop/telemetry:telemetry').replace(' ', ',')
+    files_network_rules = 'programs:files,files:files,source:files,net/connect:network,net/resolve:resolver'
+    rules = joined(words(selected, 'rules', values), '' if native_only else files_network_rules,
+                   'desktop/settings:settings,desktop/resources:resources,desktop/telemetry:telemetry').replace(' ', ',')
     tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network,desktop/settings:settings').replace(' ', ',')
     # settingsd's own view: its private store, the user's files (for the one-time import) and the owners it reaches
     # through the broker.
@@ -564,16 +567,24 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
     state = next((group['tailscale-state'] for group in reversed(selected) if 'tailscale-state' in group), TAILSCALE_STATE)
     tailscale = tailscale and (bool(writable) or state != TAILSCALE_STATE)
     key_kind, key_path = ssh_hostkey(name)
-    conf = ['unix-instance-only', 'channel launch', 'channel fsadmin', 'channel services', 'channel init-programs', 'channel fsready', 'channel netready',
-            'channel netadmin', *(['channel tray', 'channel trayview'] if tray else []), 'channel settings', 'channel settingsadmin',
+    launch_channels = (['channel launch', 'channel services'] if native_only else
+                       ['unix-instance-only', 'channel launch', 'channel fsadmin', 'channel services',
+                        'channel init-programs', 'channel fsready', 'channel netready', 'channel netadmin'])
+    conf = [*launch_channels,
+            *(['channel tray', 'channel trayview'] if tray else []), 'channel settings', 'channel settingsadmin',
             'channel settingsview', 'channel resourcesadmin', 'channel telemetry-register', *lines(selected, 'channels', values),
-            'mount root /disk', 'netservice netservice',
-            joined('broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop', f'%rules/desktop={rules}',
-                   '@init-programs=view/init-programs %rules/init-programs=programs:files',
+            *([] if native_only else ['mount root /disk', 'netservice netservice']),
+            joined('broker', '' if native_only else '@fsadmin=admin/files @netadmin=admin/net',
+                   '@services=view/desktop', f'%rules/desktop={rules}',
+                   '' if native_only else '@init-programs=view/init-programs %rules/init-programs=programs:files',
                    f'@trayview=view/tray %rules/tray={tray_rules}' if tray else '', '@settingsadmin=admin/settings',
                    f'@settingsview=view/settingsd %rules/settingsd={settingsd_rules}', '@resourcesadmin=admin/resources',
                    '@telemetry-register=register/telemetry %rules/telemetry=desktop/telemetry:telemetry',
-                   words(selected, 'broker', values)),
+                   words(selected, 'broker', values))]
+    if native_only:
+        conf += lines(selected, 'drivers', values) + lines(selected, 'services', values)
+    else:
+        conf += [
             f'files-directory init-programs programs {programs} /disk{programs}',
             *lines(selected, 'drivers', values),
             # The disk's blocks: a block device's channel (`disk`), or a service a platform's storage owner registers.
@@ -615,7 +626,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
             # What follows may want the network; without one it goes on, and says so. A machine with no cable most
             # of the time (a phone) doesn't wait for one at all.
             *([] if data.get('network-optional') else ['wait netready 30000'])]
-    if tailscale:
+    if tailscale and not native_only:
         # After the services, a system disk's `wait sysready` among them. tailscale.sh makes a system disk's folder
         # itself, waiting for the disk; the data disk's is made here.
         if state == TAILSCALE_STATE:
@@ -635,7 +646,8 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
         # other end of `settings`; a shipped build replaces it on the running machine.
         joined(f'service oscar-settingsd %shipped=/oscar/bin/{version}/oscar-settingsd', image_time,
                '@settings=window @settingsadmin=admin @settingsview=services', words(selected, 'settingsd', values)),
-        joined('native oscar-session @module/oscar-windowd=module/oscar-windowd @personality=unix-launch @seat=input @launch=launcher',
+        joined('native oscar-session @module/oscar-windowd=module/oscar-windowd',
+               '' if native_only else '@personality=unix-launch', '@seat=input @launch=launcher',
                # The window server, and an app the session starts itself, are linked against the image's toolkit.
                f'@module/{TOOLKIT_MODULE}=toolkit' if toolkit else '',
                '@tray=tray' if tray else '', '@settings=settings %app=none',
@@ -652,17 +664,18 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
         overriding(joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,
                # A shell's `open NAME`, and a Linux program that opens /dev/microphone, ask the session here; init
                # gives unixd the other end.
-               '@launch=windowd @services=services @unix-grants=shell-grants @personality=unix-launch', apps, fonts,
+               '@launch=windowd @services=services',
+               '' if native_only else '@unix-grants=shell-grants @personality=unix-launch', apps, fonts,
                f'@module/{TOOLKIT_MODULE}=toolkit' if toolkit else '',
                shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
                # No proxy: apps name hosts, tailnet ones among them, through netd's resolver, and reach them over tailscale0.
-               f'%start={start}' if start else '', f'%source-path=/disk{files}', f'%image-commit={source_sha[:12]}',
+               f'%start={start}' if start else '', '' if native_only else f'%source-path=/disk{files}', f'%image-commit={source_sha[:12]}',
                # Doom's IWAD is in its folder of the user's files (catalog.toml's `data`), as Quake's paks are.
                f'%epoch=$boot-epoch %iwad=/disk{files}/{DOOM_IWAD}', words(selected, 'launcher', values),
                launcher_extra)),
         *([joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray', image_time, '@tray=tray @trayview=services', fonts,
                words(selected, 'tray', values))] if tray else []),
         *phase_lines(selected, 'after-session', values),
-        f'check /bin/busybox 0 echo DROSS_SOURCE_SHA={source_sha}', 'check /bin/busybox 0 uname -m',
+        *([] if native_only else [f'check /bin/busybox 0 echo DROSS_SOURCE_SHA={source_sha}', 'check /bin/busybox 0 uname -m']),
         *phase_lines(selected, 'end', values)]
     return '\n'.join(added(senders(conf), selected, values)) + '\n'
