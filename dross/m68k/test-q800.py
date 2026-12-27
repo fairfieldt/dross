@@ -140,11 +140,11 @@ def desktop(image, source, screens):
                 key(letter)
             if screen('notepad-typed') == notepad:
                 raise RuntimeError('Notepad did not draw after ADB keyboard input')
-            for query, program, shot in (
-                ('control', 'oscar-controls', 'every-control'),
-                ('scrawl', 'oscar-scrawl', 'scrawl'),
-                ('settings', 'oscar-settings', 'settings'),
-                ('resource', 'oscar-resource-monitor', 'resource-monitor'),
+            for query, program, shot, title in (
+                ('control', 'oscar-controls', 'every-control', 'Every Control'),
+                ('scrawl', 'oscar-scrawl', 'scrawl', 'Untitled - Scrawl'),
+                ('settings', 'oscar-settings', 'settings', 'Settings'),
+                ('resource', 'oscar-resource-monitor', 'resource-monitor', 'Resource Monitor'),
             ):
                 key('meta_l', 'spc')
                 chooser = screen('launcher-' + shot)
@@ -155,7 +155,7 @@ def desktop(image, source, screens):
                 guest.offset = before
                 guest.expect('launcher: started ' + program, 25)
                 guest.offset = before
-                guest.expect('first window frame ', 25)
+                guest.expect(f'first window frame "{title}"', 25)
                 time.sleep(.5)
                 if screen(shot) == chooser:
                     raise RuntimeError(f'{program} did not draw after launch')

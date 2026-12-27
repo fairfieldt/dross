@@ -78,6 +78,6 @@ VIA1 timer IRQs. Handle arrays and native spawn requests remain little-endian
 on the wire; m68k native syscall argument registers and the startup stack
 use the processor's big-endian convention.
 
-The shared smoke checks `uname`, `echo`, timer wake, atomics, console exit and
-init starting its replacement with the same grant. The GNU smoke separately
+The desktop smoke types into Notepad and opens the catalog apps through the
+shared launcher using QEMU ADB input. The GNU smoke separately
 checks privilege/MMU and ELF behavior. See the [Quadra runbook](README.md).

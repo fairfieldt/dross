@@ -201,9 +201,9 @@ would, through powerd (over SSH, or typed into five-vm's and vaio-vm's terminal)
 copy of the build, data disk included, so files saved in a VM go with its session. The host keeps each session's
 records (serial log, READY.json and the screen at readiness, result.json) under its builder root's `runs/`.
 
-`q800` (QEMU Quadra 800, Motorola 68040 under TCG on pinkerton) is a diskless native serial target,
-not a desktop. `run` checks the boot task's reply to \`uname\`, then prints its serial socket; \`stop\` quits via QMP.
-See [the Quadra port](m68k/README.md) for toolchain, boot and smoke-test instructions.
+`q800` (Motorola 68040 under TCG on Pinkerton) runs the native Oscar desktop without a disk.
+`run` waits for Notepad's first window and prints the VNC, recovery serial, and live deployment endpoints.
+`stop` quits via QMP. See [the Quadra runbook](m68k/README.md) for controls, apps and smoke tests.
 
 If one of these commands can't do something a target needs, fix the command (tools/platform.py, platforms.toml).
 Don't work around it with a script.
