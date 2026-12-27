@@ -15,6 +15,14 @@ import pinned
 LLVM = 'bd7951a39a64ff0079af1bdbe48711edb39b059f'
 CCR = 'e7dd336e0f7884c34108a1e722205a16c3f5307b'
 CACHE = DROSS/'target/q800-llvm'
+PATCHES = [Path(__file__).with_name(name) for name in ('frame-index.patch', 'divide-quotient.patch')]
+
+
+def patch_version():
+    digest = hashlib.sha256()
+    for path in PATCHES:
+        digest.update(path.read_bytes())
+    return f'{CCR[:12]}-{digest.hexdigest()[:12]}'
 
 
 def main():
@@ -25,11 +33,10 @@ def main():
                          pins['m68k-ccr.patch'],
                          CACHE/'upstream-ccr.patch')
 
-    local_patch = Path(__file__).with_name('frame-index.patch')
-    version = f'{CCR[:12]}-{hashlib.sha256(local_patch.read_bytes()).hexdigest()[:12]}'
+    version = patch_version()
 
     def prepare(source):
-        for patchfile in (patch, local_patch):
+        for patchfile in (patch, *PATCHES):
             with patchfile.open('rb') as data:
                 sp.run(['patch', '-p1'], cwd=source, stdin=data, check=True)
 
@@ -58,4 +65,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:] == ['--version']:
+        print(patch_version())
+    else:
+        main()

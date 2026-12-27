@@ -15,7 +15,7 @@ failure: the probe printed the wrong value using GNU startup and serial code
 before enabling the MMU.
 
 The port builds the exact `llvm-project` revision used by
-`nightly-2026-12-12`, with two narrowly scoped fixes:
+`nightly-2026-12-12`, with three narrowly scoped fixes:
 
 - [LLVM e7dd336](https://github.com/llvm/llvm-project/commit/e7dd336e0f7884c34108a1e722205a16c3f5307b),
   preserving the condition register across physical-register copies when live.
@@ -25,6 +25,11 @@ The port builds the exact `llvm-project` revision used by
   emit both. On the uncorrected build the boot-bundle parser repeatedly loaded
   the first byte of a 56-byte stack buffer instead of indexing it; this was
   visible in the installed kernel's disassembly and boot transcript.
+- [`divide-quotient.patch`](toolchain/divide-quotient.patch), encoding a
+  quotient-only long division's destination as both Dq and Dr. The previous
+  hard-coded Dr=D0 corrupted the caller's live D0. In Oscar's glyph loop,
+  the remainder clobbered an array index and took windowd into an unmapped
+  page. The shared desktop smoke exercises the corrected code.
 
 `platforms.toml` pins the source archive and upstream patch by SHA-256.
 `toolchain/llvm.py` goes through `tools/pinned.py`, then builds the dylib under
@@ -56,7 +61,7 @@ and the supported uncached uniprocessor; the console's `check` runs optimized
 Rust fetch-add (including a low-word carry), failed/successful CAS, and load.
 The timer uses the same runtime in the kernel.
 
-The board delegates only the SCC page. The rest is shared Dross process,
+The board delegates the SCC page and a display object limited to the visible VRAM range. The rest is shared Dross process,
 IPC, native launch and service supervision: separate SRP/URP roots,
 temporary validated copyin/out mappings, ELF32/MSB, context switches and
 VIA1 timer IRQs. Handle arrays and native spawn requests remain little-endian
