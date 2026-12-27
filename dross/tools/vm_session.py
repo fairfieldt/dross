@@ -9,6 +9,7 @@ catalog's apps and started the terminal, and no program has panicked or gone wit
 `stop` or its lifetime, and the keeper ends it as a shell's `reboot` would (over SSH, or typed into the terminal where
 the machine has no network card): powerd ends the session, init finishes the disks and QEMU exits at the reset.
 Each run boots a fresh copy of the build, its data disk included; the copies go when the session ends, the logs stay.
+The diskless q800 guest uses a serial socket instead of SSH/VNC and shuts down directly via QMP.
 
 Everything the keeper records is in RUN on the host: session.json (what to run), vm.json (ports, pids), the runner's
 output, serial.log, READY.json and ready.ppm (the screen at readiness), and result.json (phase, status, clean end)."""
@@ -34,6 +35,8 @@ HERE = Path(__file__).resolve()
 # `log`: the runner writes the serial log to RUN/serial.log and boots RUN/image's own disk (--log, --hold, --keep-disk);
 # other runners make a run directory of their own (RUN_DIRECTORY in their output).
 KINDS = {
+    'q800': {'serial': True, 'end': 'qmp', 'ready_seconds': 30, 'log': True,
+             'files': ['kernel.elf', 'init.elf'], 'nice': 10},
     'x86-vm': {'runner': 'desktop/tools/run-x86-vm.py', 'catalog': 'x86-vm', 'end': 'ssh', 'ready_seconds': 300,
                'files': ['DROSS.EFI', 'esp.img', 'data.img', 'init.conf', 'manifest.json']},
     'aarch64': {'runner': 'aarch64/run-desktop.py', 'catalog': 'aarch64', 'end': 'ssh', 'ready_seconds': 300,
@@ -140,11 +143,50 @@ def readiness(text, source, catalog_apps=None):
     return not found and not missing, found + ['missing: '+m for m in missing]
 
 
+Q800_PROMPT = 'dross-q800> '
+Q800_UNAME = 'dross-q800> uname\nDross m68k 68040 QEMU Quadra 800\ndross-q800> '
+
+
+def q800_boot_command(image, serial):
+    """QEMU's ROM-free Quadra 800 entry; serial is the modem port backend."""
+    return ['qemu-system-m68k', '-M', 'q800', '-cpu', 'm68040', '-accel', 'tcg', '-m', '32M',
+            '-display', 'none', '-monitor', 'none', '-serial', serial, '-serial', 'null',
+            '-nic', 'none', '-no-reboot', '-kernel', image/'kernel.elf', '-initrd', image/'init.elf']
+
+
+def serial_readiness(text, source):
+    failed = serial_problems(text)
+    missing = [f'missing: {line}' for line in (f'DROSS_SOURCE_SHA={source}\n', Q800_UNAME) if line not in text]
+    return not failed and not missing, failed + missing
+
+
+def serial_problems(text):
+    return re.findall(r'^Dross/m68k: (?:KERNEL PANIC|(?:user|kernel) fault)[^\n]*', text, re.MULTILINE)
+
+
+def probe_serial(path):
+    """Exercise both directions of the SCC before giving a session to its user."""
+    expected = Q800_UNAME.removeprefix(Q800_PROMPT).encode()
+    with socket.socket(socket.AF_UNIX) as console:
+        console.settimeout(2)
+        console.connect(str(path))
+        console.sendall(b'uname\n')
+        received = b''
+        deadline = time.monotonic() + 2
+        while expected not in received.replace(b'\r\n', b'\n'):
+            console.settimeout(max(0.001, deadline - time.monotonic()))
+            data = console.recv(4096)
+            if not data or len(received) + len(data) > 4096:
+                raise OSError('unexpected output from q800 serial console')
+            received += data
+
+
 def serve(run):
     """The keeper: boots RUN/image, waits for readiness, holds the session and ends it normally."""
     run = Path(run).resolve()
     config = load(run/'session.json')
     kind = KINDS[config['kind']]
+    serial_only = kind.get('serial', False)
     state = {'phase': 'booting', 'status': 'running', 'kind': config['kind'], 'source': config['source'],
              'keeper_pid': os.getpid(), 'started_unix': time.time()}
 
@@ -158,32 +200,48 @@ def serve(run):
     import fcntl
     ports = (run.parent.parent/'.ports.lock').open('w')
     fcntl.flock(ports, fcntl.LOCK_EX)
-    vnc_port = free_port(5900)
-    password = ''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(8))  # VNC's limit
     image = run/'image'
-    runner = Path(config['runner'])
-    command = [sys.executable, runner, image, '--vnc', f'127.0.0.1:{vnc_port-5900}', '--qmp', qmp_socket]
-    ssh_port = None
-    if kind.get('log'):
-        command += ['--log', run/'serial.log', '--hold', '--keep-disk']
-        if kind.get('ssh'):
-            ssh_port = free_port()
-            command += ['--ssh', str(ssh_port)]
+    vnc_port = password = ssh_port = None
+    if serial_only:
+        os.chmod(run, 0o700)
+        console_socket = run/'serial.sock'
+        command = q800_boot_command(image, 'chardev:scc')
+        command += ['-chardev', 'socket,id=scc,path=serial.sock,server=on,wait=off,logfile=serial.log',
+                    '-qmp', 'unix:qmp.sock,server=on,wait=off']
+        cwd = run
     else:
-        ssh_port = free_port()
-        command += ['--headless', '--ssh', str(ssh_port)]
+        vnc_port = free_port(5900)
+        password = ''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(8))  # VNC's limit
+        runner = Path(config['runner'])
+        cwd = runner.parent
+        command = [sys.executable, runner, image, '--vnc', f'127.0.0.1:{vnc_port-5900}', '--qmp', qmp_socket]
+        if kind.get('log'):
+            command += ['--log', run/'serial.log', '--hold', '--keep-disk']
+            if kind.get('ssh'):
+                ssh_port = free_port()
+                command += ['--ssh', str(ssh_port)]
+        else:
+            ssh_port = free_port()
+            command += ['--headless', '--ssh', str(ssh_port)]
     if kind.get('nice'):
         command = ['nice', '-n', str(kind['nice']), *command]
-    with (run/'runner.log').open('ab') as log:
-        child = subprocess.Popen([str(c) for c in command], stdin=subprocess.DEVNULL, stdout=log,
-                                 stderr=subprocess.STDOUT, start_new_session=True, cwd=runner.parent)
+    try:
+        with (run/'runner.log').open('ab') as log:
+            child = subprocess.Popen([str(c) for c in command], stdin=subprocess.DEVNULL, stdout=log,
+                                     stderr=subprocess.STDOUT, start_new_session=True, cwd=cwd)
+    except OSError as error:
+        ports.close()
+        update(phase='finished', status='fail', error=str(error), finished_unix=time.time())
+        return
     bound_by = time.monotonic()+60
     while child.poll() is None and not qmp_socket.exists() and time.monotonic() < bound_by:
         time.sleep(0.5)
     time.sleep(1)
     ports.close()
     vm = {'runner_pid': child.pid, 'command': [str(c) for c in command], 'vnc_port': vnc_port, 'vnc_password': password,
-          'ssh_port': ssh_port, 'qmp': str(qmp_socket)}
+          'ssh_port': ssh_port, 'qmp': str(qmp_socket), 'cwd': str(cwd)}
+    if serial_only:
+        vm['console'] = str(console_socket)
     save(run/'vm.json', vm)
     os.chmod(run/'vm.json', 0o600)
 
@@ -196,7 +254,8 @@ def serve(run):
         path = serial_path(run, kind)
         return path.read_text(errors='replace') if path and path.exists() else ''
 
-    password_set = False
+    password_set = serial_only
+    probed = False
     ready_by = time.monotonic()+kind['ready_seconds']
     deadline = time.monotonic()+config['seconds']
     reason = None
@@ -210,8 +269,20 @@ def serve(run):
                 pass
         text = serial()
         if state['phase'] == 'booting':
-            done, found = readiness(text, config['source'], config.get('catalog_apps'))
-            if done:
+            if serial_only:
+                if not probed and Q800_PROMPT in text:
+                    try:
+                        probe_serial(console_socket)
+                        probed = True
+                        text = serial()
+                    except OSError as error:
+                        update(error=f'serial probe: {error}')
+                        reason = 'failed before ready'
+                        break
+                done, found = serial_readiness(text, config['source'])
+            else:
+                done, found = readiness(text, config['source'], config.get('catalog_apps'))
+            if done and not serial_only:
                 # A moment for the terminal's own start-up lines (its fonts) to reach the log.
                 time.sleep(5)
                 text = serial()
@@ -222,15 +293,18 @@ def serve(run):
                 reason = 'failed before ready'
                 break
             if done:
-                try:
-                    qmp(qmp_socket, 'screendump', filename=str(run/'ready.ppm'))
-                except OSError:
-                    pass
-                lines = [line.strip() for line in text.splitlines() if 'launcher: ' in line or 'DROSS_SOURCE_SHA' in line]
+                if not serial_only:
+                    try:
+                        qmp(qmp_socket, 'screendump', filename=str(run/'ready.ppm'))
+                    except OSError:
+                        pass
+                lines = [line.strip() for line in text.splitlines()
+                         if serial_only or 'launcher: ' in line or 'DROSS_SOURCE_SHA' in line]
                 update(phase='ready', ready_unix=time.time())
                 save(run/'READY.json', {'source': config['source'], 'kind': config['kind'], 'ready_unix': time.time(),
                                         'boot_seconds': round(time.time()-state['started_unix'], 1),
-                                        'launcher_lines': lines[:40], 'vnc_port': vnc_port, 'ssh_port': ssh_port})
+                                        'serial_lines' if serial_only else 'launcher_lines': lines[:40],
+                                        'vnc_port': vnc_port, 'ssh_port': ssh_port})
                 continue
             if time.monotonic() > ready_by:
                 update(error=f'not ready after {kind["ready_seconds"]} s: ' + '; '.join(found))
@@ -241,10 +315,10 @@ def serve(run):
                 break
         else:
             # Once the desktop is up it is the user's: what goes wrong is recorded, and the session goes on.
-            found = problems(text)
+            found = serial_problems(text) if serial_only else problems(text)
             if found != state.get('problems', []):
                 update(problems=found)
-            if END_REQUESTED.search(text):
+            if not serial_only and END_REQUESTED.search(text):
                 # A user's Restart or Shut Down, or a shell's reboot in the VM: it ends as asked.
                 reason = 'ended from inside'
                 break
@@ -256,8 +330,8 @@ def serve(run):
                 break
     update(phase='stopping', stop_reason=reason or 'QEMU exited')
     # The normal end: a shell's reboot, as a user would; QEMU exits at the reset (-no-reboot).
-    end_wait = 600 if config['kind'] == 'five-vm' else 180
-    if child.poll() is None and not END_REQUESTED.search(serial()):
+    end_wait = 10 if serial_only else 600 if config['kind'] == 'five-vm' else 180
+    if child.poll() is None and (serial_only or not END_REQUESTED.search(serial())):
         how = request_end(run, kind, vm, config)
         update(end_request=how)
     try:
@@ -271,17 +345,27 @@ def serve(run):
             os.killpg(child.pid, signal.SIGKILL)
             child.wait()
     text = serial()
-    clean = bool(END_REQUESTED.search(text)) and END_DONE in text
+    clean = (state.get('end_request') == 'QMP quit (stateless guest)' and child.returncode == 0
+             if serial_only else bool(END_REQUESTED.search(text)) and END_DONE in text)
     # The copies of the build (and a runner's own, such as x86's ESP) go; logs and records stay.
     for path in sorted(image.rglob('*')) if image.exists() else []:
         if path.is_file() and path.suffix not in KEEP_SUFFIXES:
             path.unlink()
-    status = 'pass' if clean and not state.get('error') and state['phase'] != 'booting' else 'fail'
+    passed = clean and not state.get('error') and 'ready_unix' in state
+    if serial_only:
+        passed = passed and not serial_problems(text)
+    status = 'pass' if passed else 'fail'
     update(phase='finished', status=status, clean_end=clean, runner_exit=child.returncode, finished_unix=time.time())
 
 
 def request_end(run, kind, vm, config):
-    """Sends a shell's `reboot`: over SSH with the build's client key, or typed into the terminal."""
+    """Ends a desktop normally, or quits the diskless serial guest."""
+    if kind['end'] == 'qmp':
+        try:
+            reply = qmp(vm['qmp'], 'quit')
+            return 'QMP quit (stateless guest)' if 'return' in reply else f'QMP quit failed: {reply}'
+        except OSError as error:
+            return f'no end request: {error}'
     if kind['end'] == 'ssh' and vm['ssh_port'] and (run/'ssh-client').exists():
         command = ['ssh', '-i', str(run/'ssh-client'), '-p', str(vm['ssh_port']), '-o', 'BatchMode=yes',
                    '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
@@ -395,15 +479,22 @@ def start(name, target, built, seconds, out, config, dross, say):
                          f'machine')
     on_host(host, f'chmod 600 {shlex.quote(remote)}/ssh-client 2>/dev/null; true')
     # The keeper and, where the host is another machine, the runner, from this checkout.
+    runner = None
     if is_local(host):
-        runner = str(dross/kind['runner'])
+        if 'runner' in kind:
+            runner = str(dross/kind['runner'])
         shutil.copy2(HERE, Path(remote)/'vm_session.py')
     else:
-        runner = f'{remote}/{Path(kind["runner"]).name}'
-        subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', HERE, dross/kind['runner'], f'{host}:{remote}/'],
+        scripts = [HERE]
+        if 'runner' in kind:
+            runner = f'{remote}/{Path(kind["runner"]).name}'
+            scripts.append(dross/kind['runner'])
+        subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', *scripts, f'{host}:{remote}/'],
                        check=True)
-    session = {'kind': kind_name, 'source': built['source'], 'seconds': seconds, 'runner': runner,
-               'catalog_apps': catalog_apps(dross, kind['catalog'], (host, remote+'/image') if 'apps.conf' in files else None)}
+    session = {'kind': kind_name, 'source': built['source'], 'seconds': seconds, 'runner': runner}
+    if 'catalog' in kind:
+        session['catalog_apps'] = catalog_apps(dross, kind['catalog'],
+                                              (host, remote+'/image') if 'apps.conf' in files else None)
     text = json.dumps(session, indent=2)+'\n'
     on_host(host, f'cat > {shlex.quote(remote)}/session.json', input=text, text=True, check=True)
     serve = f'python3 {shlex.quote(remote)}/vm_session.py serve {shlex.quote(remote)}'
@@ -430,7 +521,7 @@ def wait_ready(name, record, out, say):
             return ready
         if result.get('phase') in ('stopping', 'finished'):
             save(out/'result.json', result)
-            raise SystemExit(f'{name}: did not reach the desktop: {result.get("error") or result.get("stop_reason")}; '
+            raise SystemExit(f'{name}: did not reach readiness: {result.get("error") or result.get("stop_reason")}; '
                              f'see {host}:{remote}')
         if time.monotonic()-last > 60:
             say(f'{name}: {result.get("phase", "starting")}')
@@ -439,11 +530,16 @@ def wait_ready(name, record, out, say):
 
 
 def where(name, record):
-    """How to reach a running VM: SSH and VNC, both on the host's 127.0.0.1."""
+    """How to reach a running VM: loopback SSH/VNC or a serial socket."""
     host, remote = record['host'], record['remote']
     vm = host_json(host, f'{remote}/vm.json') or {}
     lines = []
     local = is_local(host)
+    if vm.get('console'):
+        attach = shlex.join(['nc', '-U', vm['console']])
+        if not local:
+            attach = shlex.join(['ssh', '-t', host, attach])
+        lines.append(f'  serial: {attach}    (press Enter for a fresh prompt)')
     if vm.get('ssh_port'):
         key = record.get('ssh_key', f'{remote}/ssh-client')
         jump = '' if local else f' -J {host}'
@@ -491,7 +587,8 @@ def ready(record):
 def stop(name, record, say):
     host, remote = record['host'], record['remote']
     on_host(host, f'touch {shlex.quote(remote)}/STOP', check=True)
-    say(f'{name}: ending the session as a shell\'s reboot would')
+    method = 'ending the stateless guest via QMP' if record['kind'] == 'q800' else "ending the session as a shell's reboot would"
+    say(f'{name}: {method}')
     deadline = time.monotonic()+900
     while True:
         result = host_json(host, f'{remote}/result.json') or {}

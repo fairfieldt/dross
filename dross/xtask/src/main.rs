@@ -22,6 +22,7 @@ const USAGE: &str = "usage: cargo xtask build|install|run|stop|status TARGET   (
   deck     Steam Deck desktop, DIR/DROSS.EFI: deck/build-desktop.py with ARGS (--check --quake-data DIR: the GPU
            checks and Quake's timedemo)
            full named SD: -- --sd-data --boot-return-policy FILE (plus desktop inputs)
+  q800     Motorola 68040 serial bring-up on QEMU Quadra 800: DIR/kernel.elf and DIR/init.elf
   five     HiFive Unmatched desktop, the one desktop graph: kernel.Image and desktop.bundle from
            rv64/build-graph.py --platform five. --quake-data DIR (pak0.pak); ARGS go to rv64/build-graph.py
   five-vm  Five's desktop graph on QEMU virt (rv64/build-graph.py --platform five-vm): kernel.Image, desktop.bundle and
@@ -278,6 +279,7 @@ fn run(args: &[String]) -> Result<()> {
         "indite" => indite(&mut b)?,
         "native-gpu" => native_gpu(&mut b)?,
         "deck" => deck(&mut b)?,
+        "q800" => q800(&mut b)?,
         "five" => five(&mut b, "five")?,
         "five-vm" => five(&mut b, "five-vm")?,
         "vaio" => vaio(&mut b, "vaio")?,
@@ -338,6 +340,31 @@ fn sha256(path: &Path) -> Result<String> {
         hash.update(&buf[..n]);
     }
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn q800(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
+    use dross_abi::{Error, sys};
+    if b.o.test || !b.o.rest.is_empty() || b.o.init_conf.is_some() || b.o.browser.is_some()
+        || b.o.quake_data.is_some() || b.o.gpu_check || b.o.quake_timedemo
+    {
+        return Err("q800 accepts only --out and --source".into());
+    }
+    // Bind the GNU m68k kernel and boot task to the shared ABI's numbers.
+    let headers = b.o.out.join("include");
+    fs::create_dir(&headers).map_err(|e| e.to_string())?;
+    let header = format!(
+        "#define DROSS_LOG {}\n#define DROSS_PROCESS_EXIT {}\n#define DROSS_INVALID_ARGS ({})\n\
+         #define DROSS_ACCESS_DENIED ({})\n#define DROSS_BAD_SYSCALL ({})\n",
+        sys::LOG, sys::PROCESS_EXIT, Error::InvalidArgs as i64,
+        Error::AccessDenied as i64, Error::BadSyscall as i64
+    );
+    fs::write(headers.join("dross-sys.h"), header).map_err(|e| e.to_string())?;
+    let out = b.o.out.display().to_string();
+    let source = b.o.source.clone();
+    b.run("./m68k/build.sh", &[&out, &headers.display().to_string()], &[("DROSS_SOURCE_SHA", &source)])?;
+    fs::remove_file(headers.join("dross-sys.h")).map_err(|e| e.to_string())?;
+    fs::remove_dir(headers).map_err(|e| e.to_string())?;
+    Ok((json!("q800-serial"), ["kernel.elf", "init.elf"].map(|f| b.o.out.join(f)).to_vec()))
 }
 
 fn qemu(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {

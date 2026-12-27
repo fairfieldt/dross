@@ -201,6 +201,10 @@ would, through powerd (over SSH, or typed into five-vm's and vaio-vm's terminal)
 copy of the build, data disk included, so files saved in a VM go with its session. The host keeps each session's
 records (serial log, READY.json and the screen at readiness, result.json) under its builder root's `runs/`.
 
+`q800` (QEMU Quadra 800, Motorola 68040 under TCG on pinkerton) is a diskless native serial bring-up target,
+not a desktop. `run` checks the boot task's reply to \`uname\`, then prints its serial socket; \`stop\` quits via QMP.
+See [the Quadra port](m68k/README.md) for toolchain, boot and smoke-test instructions.
+
 If one of these commands can't do something a target needs, fix the command (tools/platform.py, platforms.toml).
 Don't work around it with a script.
 
@@ -236,6 +240,7 @@ cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
 | Platform | Builds | Options |
 |---|---|---|
 | `qemu` | x86 QEMU: `DIR/esp`, for `PREBUILT=1 ./run-qemu.sh` after copying it to `target/esp` | `--init-conf FILE` |
+| `q800` | Motorola 68040 QEMU Quadra 800: `DIR/kernel.elf` and `DIR/init.elf` ([m68k/README.md](m68k/README.md)) | |
 | `indite` | Mac Pro desktop, `DIR/DROSS.EFI`: the whole runtime with the pinned Mesa ([FULL-IMAGES.md](desktop/tools/FULL-IMAGES.md)); `--check` for the GPU checks on both D700s; `--check --bench --quake-data DIR` for the benchmark ([RUN-MANIFEST.md](stability/RUN-MANIFEST.md), Mac Pro benchmark) | `-- ` the arguments of `desktop/tools/build-mac-desktop.py` |
 | `deck` | Steam Deck desktop, `DIR/DROSS.EFI`, with the same pinned Mesa; `--check --quake-data DIR` for the GPU checks and Quake's timedemo (deck/README.md) | `-- ` the arguments of `deck/build-desktop.py` |
 | `five` | HiFive Unmatched desktop, the one desktop graph (`rv64/build-graph.py --platform five`): `DIR/kernel.Image`, `DIR/desktop.bundle`; builds Mesa r600 once per tree | `--quake-data DIR`; `-- ` the arguments of `rv64/build-graph.py` |

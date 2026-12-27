@@ -1663,8 +1663,19 @@ class VirtualMachines(unittest.TestCase):
             with self.subTest(name):
                 self.assertIn(target['vm']['kind'], vm_session.KINDS)
                 self.assertEqual(target['install'], 'none')
-                runner = HERE.parent/vm_session.KINDS[target['vm']['kind']]['runner']
-                self.assertTrue(runner.exists(), runner)
+                kind = vm_session.KINDS[target['vm']['kind']]
+                self.assertTrue(target['vm']['host'])
+                if not kind.get('serial'):
+                    runner = HERE.parent/kind['runner']
+                    self.assertTrue(runner.exists(), runner)
+
+    def test_q800_ready_only_after_serial_interaction_at_the_built_revision(self):
+        boot = f'DROSS_SOURCE_SHA={VM_SHA}\nDross/m68k: MMU on\n'
+        self.assertFalse(vm_session.serial_readiness(boot + vm_session.Q800_PROMPT, VM_SHA)[0])
+        transcript = boot + vm_session.Q800_UNAME
+        self.assertEqual(vm_session.serial_readiness(transcript, VM_SHA), (True, []))
+        self.assertFalse(vm_session.serial_readiness(transcript, '1'*40)[0])
+        self.assertFalse(vm_session.serial_readiness(transcript + '\nDross/m68k: user fault\n', VM_SHA)[0])
 
     def test_x86_and_riscv_never_run_on_the_mac(self):
         # KVM for x86-vm and vaio-vm, TCG for five-vm: on an x86_64 host, never under TCG on pinkerton.

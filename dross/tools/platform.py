@@ -2653,12 +2653,16 @@ def run_vm(name, t, built, seconds):
     out.mkdir(parents=True)
     session = vm().start(name, t, built, seconds, out, CONFIG, DROSS, say)
     save(STATE/name/'session.json', session)
-    say(f'{name}: booting on {session["host"]}; waiting for the launcher and its apps')
+    serial = vm().KINDS[session['kind']].get('serial', False)
+    milestone = 'the serial shell to answer uname' if serial else 'the launcher and its apps'
+    say(f'{name}: booting on {session["host"]}; waiting for {milestone}')
     ready = vm().wait_ready(name, session, out, say)
-    session['ssh_key'] = vm().fetch_key(session, out)
+    if t.get('ssh_key'):
+        session['ssh_key'] = vm().fetch_key(session, out)
     save(STATE/name/'session.json', session)
-    say(f'{name}: ready in {ready["boot_seconds"]} s, running {built["source"][:12]}; the launcher listed the catalog\'s '
-        f'apps and started the terminal. It stays up for {seconds} s or until: cargo xtask stop {name}')
+    evidence = 'the serial shell answered uname' if serial else "the launcher listed the catalog's apps and started the terminal"
+    say(f'{name}: ready in {ready["boot_seconds"]} s, running {built["source"][:12]}; {evidence}. '
+        f'It stays up for {seconds} s or until: cargo xtask stop {name}')
     say(vm().where(name, session))
 
 
