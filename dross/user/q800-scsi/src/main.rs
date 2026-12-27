@@ -81,7 +81,9 @@ fn main(boot: Handle) -> i32 {
         Ok(window) => window,
         Err(e) => {
             println!("q800-scsi: window: {e:?}");
-            service_disk.0.quiesce();
+            if let Err(error) = service_disk.0.quiesce() {
+                println!("q800-scsi: flush failed during setup: {error:?}; ESP reset");
+            }
             let _ = sys::vm_unmap(page, PAGE_BYTES as u64);
             let _ = sys::close(esp_handle);
             let _ = sys::close(channel);
