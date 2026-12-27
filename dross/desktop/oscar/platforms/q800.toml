@@ -1,0 +1,9 @@
+# QEMU Quadra 800: diskless native session with the same launcher and broker.
+arch = "m68k"
+native-only = true
+
+[base]
+channels = ["channel seat"]
+drivers = ["service q800-console @serial=scc"]
+
+session = "%offset=$display-offset %boot-epoch=$boot-epoch"

@@ -1224,7 +1224,10 @@ fn run_common(
         "rgb" => bootinfo::PixelFormat::Rgb,
         "bgr" => bootinfo::PixelFormat::Bgr,
         "x2r10g10b10" => bootinfo::PixelFormat::Bgr10,
-        _ => return 1,
+        other => {
+            dross_rt::println!("windowd: unsupported display format {other:?}");
+            return 1;
+        },
     };
     // The CPU compositor uses logical surfaces and integer replication for a high-density panel.
     // Explicit logical geometry belongs to the caller (e.g. a GPU compositor's panel rotation).
@@ -1241,6 +1244,7 @@ fn run_common(
         || !(width as u64).is_multiple_of(scale)
         || !(height as u64).is_multiple_of(scale)
     {
+        dross_rt::println!("windowd: invalid display scale {scale} for {width}x{height}");
         return 1;
     }
     let scale = scale as u32;
@@ -1273,6 +1277,7 @@ fn run_common(
         return 1;
     };
     if stride < width as u64 || required > len || !offset.is_multiple_of(4) {
+        dross_rt::println!("windowd: invalid display extent {width}x{height} stride {stride} offset {offset}, need {required} of {len} bytes");
         return 1;
     }
     let at = match &scanout {

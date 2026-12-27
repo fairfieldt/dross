@@ -35,8 +35,8 @@ HERE = Path(__file__).resolve()
 # `log`: the runner writes the serial log to RUN/serial.log and boots RUN/image's own disk (--log, --hold, --keep-disk);
 # other runners make a run directory of their own (RUN_DIRECTORY in their output).
 KINDS = {
-    'q800': {'serial': True, 'end': 'qmp', 'ready_seconds': 30, 'log': True,
-             'files': ['kernel.elf', 'boot.bundle'], 'nice': 10},
+    'q800': {'direct': True, 'catalog': 'q800', 'end': 'qmp', 'ready_seconds': 120, 'log': True,
+             'files': ['kernel.elf', 'boot.bundle', 'apps.conf', 'init.conf', 'image.json'], 'nice': 10},
     'x86-vm': {'runner': 'desktop/tools/run-x86-vm.py', 'catalog': 'x86-vm', 'end': 'ssh', 'ready_seconds': 300,
                'files': ['DROSS.EFI', 'esp.img', 'data.img', 'init.conf', 'manifest.json']},
     'aarch64': {'runner': 'aarch64/run-desktop.py', 'catalog': 'aarch64', 'end': 'ssh', 'ready_seconds': 300,
@@ -126,11 +126,11 @@ def problems(text):
     return found
 
 
-def readiness(text, source, catalog_apps=None):
+def readiness(text, source, catalog_apps=None, ready=READY):
     """(ready, problems) for a serial log: ready once the build's commit, the launcher's list (exactly the catalog's
     apps, when given) and the terminal's start are there and nothing failed."""
     found = problems(text)
-    missing = [m for m in ['launcher: lists ', *READY] if m not in text]
+    missing = [m for m in ['launcher: lists ', *ready] if m not in text]
     # The commit as BusyBox's echo prints it: the line ends there. init's report of an echo that couldn't run names
     # it too, with the reason after it.
     if not re.search(f'DROSS_SOURCE_SHA={re.escape(source)}\\s*$', text, re.MULTILINE):
@@ -148,9 +148,9 @@ Q800_INIT = 'init: all checks passed\n'
 Q800_UNAME = 'Dross m68k 68040 QEMU Quadra 800 (shared kernel)\ndross-q800> '
 
 
-def q800_boot_command(image, serial, initrd='boot.bundle'):
+def q800_boot_command(image, serial, initrd='boot.bundle', desktop=False):
     """QEMU's ROM-free Quadra 800 entry; serial is the modem port backend."""
-    return ['qemu-system-m68k', '-M', 'q800', '-cpu', 'm68040', '-accel', 'tcg', '-m', '32M',
+    return ['qemu-system-m68k', '-M', 'q800', '-cpu', 'm68040', '-accel', 'tcg', '-m', '128M' if desktop else '32M',
             '-display', 'none', '-monitor', 'none', '-serial', serial, '-serial', 'null',
             '-nic', 'none', '-no-reboot', '-kernel', image/'kernel.elf', '-initrd', image/initrd]
 
@@ -159,6 +159,13 @@ def serial_readiness(text, source):
     failed = serial_problems(text)
     missing = [f'missing: {line}' for line in (f'DROSS_SOURCE_SHA={source}\n', Q800_INIT, Q800_UNAME) if line not in text]
     return not failed and not missing, failed + missing
+
+
+def q800_readiness(text, source, catalog_apps=None):
+    ready, found = readiness(text, source, catalog_apps, [
+        'windowd: first frame on the display', 'launcher: started oscar-notepad', Q800_INIT])
+    faults = serial_problems(text)
+    return ready and not faults, found + [f'failed: {line}' for line in faults]
 
 
 def serial_problems(text):
@@ -189,7 +196,8 @@ def serve(run):
     run = Path(run).resolve()
     config = load(run/'session.json')
     kind = KINDS[config['kind']]
-    serial_only = kind.get('serial', False)
+    direct = kind.get('direct', False)
+    stateless = kind['end'] == 'qmp'
     state = {'phase': 'booting', 'status': 'running', 'kind': config['kind'], 'source': config['source'],
              'keeper_pid': os.getpid(), 'started_unix': time.time()}
 
@@ -204,17 +212,18 @@ def serve(run):
     ports = (run.parent.parent/'.ports.lock').open('w')
     fcntl.flock(ports, fcntl.LOCK_EX)
     image = run/'image'
-    vnc_port = password = ssh_port = None
-    if serial_only:
+    vnc_port = free_port(5900)
+    password = ''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(8))
+    ssh_port = None
+    if direct:
         os.chmod(run, 0o700)
         console_socket = run/'serial.sock'
-        command = q800_boot_command(image, 'chardev:scc')
+        command = q800_boot_command(image, 'chardev:scc', desktop=True)
         command += ['-chardev', 'socket,id=scc,path=serial.sock,server=on,wait=off,logfile=serial.log',
-                    '-qmp', 'unix:qmp.sock,server=on,wait=off']
+                    '-qmp', 'unix:qmp.sock,server=on,wait=off',
+                    '-vnc', f'127.0.0.1:{vnc_port-5900},password=on']
         cwd = run
     else:
-        vnc_port = free_port(5900)
-        password = ''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(8))  # VNC's limit
         runner = Path(config['runner'])
         cwd = runner.parent
         command = [sys.executable, runner, image, '--vnc', f'127.0.0.1:{vnc_port-5900}', '--qmp', qmp_socket]
@@ -243,7 +252,7 @@ def serve(run):
     ports.close()
     vm = {'runner_pid': child.pid, 'command': [str(c) for c in command], 'vnc_port': vnc_port, 'vnc_password': password,
           'ssh_port': ssh_port, 'qmp': str(qmp_socket), 'cwd': str(cwd)}
-    if serial_only:
+    if direct:
         vm['console'] = str(console_socket)
     save(run/'vm.json', vm)
     os.chmod(run/'vm.json', 0o600)
@@ -257,8 +266,7 @@ def serve(run):
         path = serial_path(run, kind)
         return path.read_text(errors='replace') if path and path.exists() else ''
 
-    password_set = serial_only
-    probed = False
+    password_set = False
     ready_by = time.monotonic()+kind['ready_seconds']
     deadline = time.monotonic()+config['seconds']
     reason = None
@@ -266,47 +274,35 @@ def serve(run):
         time.sleep(2)
         if not password_set and qmp_socket.exists():
             try:
-                qmp(qmp_socket, 'set_password', protocol='vnc', password=password)
-                password_set = True
+                password_set = 'return' in qmp(qmp_socket, 'set_password', protocol='vnc', password=password)
             except OSError:
                 pass
         text = serial()
         if state['phase'] == 'booting':
-            if serial_only:
-                if not probed and Q800_PROMPT in text and Q800_INIT in text:
-                    try:
-                        probe_serial(console_socket)
-                        probed = True
-                        text = serial()
-                    except OSError as error:
-                        update(error=f'serial probe: {error}')
-                        reason = 'failed before ready'
-                        break
-                done, found = serial_readiness(text, config['source'])
-            else:
-                done, found = readiness(text, config['source'], config.get('catalog_apps'))
-            if done and not serial_only:
-                # A moment for the terminal's own start-up lines (its fonts) to reach the log.
+            check = q800_readiness if direct else readiness
+            done, found = check(text, config['source'], config.get('catalog_apps'))
+            if done:
+                # Give the just-started app time to load fonts and get through its first frame.
                 time.sleep(5)
                 text = serial()
-                done, found = readiness(text, config['source'], config.get('catalog_apps'))
+                done, found = check(text, config['source'], config.get('catalog_apps'))
+            done = done and password_set
             failed = [f for f in found if not f.startswith('missing: ')]
             if failed:
                 update(error='; '.join(failed))
                 reason = 'failed before ready'
                 break
             if done:
-                if not serial_only:
-                    try:
-                        qmp(qmp_socket, 'screendump', filename=str(run/'ready.ppm'))
-                    except OSError:
-                        pass
+                try:
+                    qmp(qmp_socket, 'screendump', filename=str(run/'ready.ppm'))
+                except OSError:
+                    pass
                 lines = [line.strip() for line in text.splitlines()
-                         if serial_only or 'launcher: ' in line or 'DROSS_SOURCE_SHA' in line]
+                         if 'launcher: ' in line or 'DROSS_SOURCE_SHA' in line]
                 update(phase='ready', ready_unix=time.time())
                 save(run/'READY.json', {'source': config['source'], 'kind': config['kind'], 'ready_unix': time.time(),
                                         'boot_seconds': round(time.time()-state['started_unix'], 1),
-                                        'serial_lines' if serial_only else 'launcher_lines': lines[:40],
+                                        'launcher_lines': lines[:40],
                                         'vnc_port': vnc_port, 'ssh_port': ssh_port})
                 continue
             if time.monotonic() > ready_by:
@@ -318,10 +314,10 @@ def serve(run):
                 break
         else:
             # Once the desktop is up it is the user's: what goes wrong is recorded, and the session goes on.
-            found = serial_problems(text) if serial_only else problems(text)
+            found = problems(text) + (serial_problems(text) if direct else [])
             if found != state.get('problems', []):
                 update(problems=found)
-            if not serial_only and END_REQUESTED.search(text):
+            if not stateless and END_REQUESTED.search(text):
                 # A user's Restart or Shut Down, or a shell's reboot in the VM: it ends as asked.
                 reason = 'ended from inside'
                 break
@@ -333,8 +329,8 @@ def serve(run):
                 break
     update(phase='stopping', stop_reason=reason or 'QEMU exited')
     # Desktops end through powerd and reset (-no-reboot); q800 has no disks.
-    end_wait = 10 if serial_only else 600 if config['kind'] == 'five-vm' else 180
-    if child.poll() is None and (serial_only or not END_REQUESTED.search(serial())):
+    end_wait = 10 if stateless else 600 if config['kind'] == 'five-vm' else 180
+    if child.poll() is None and (stateless or not END_REQUESTED.search(serial())):
         how = request_end(run, kind, vm, config)
         update(end_request=how)
     try:
@@ -349,20 +345,20 @@ def serve(run):
             child.wait()
     text = serial()
     clean = (state.get('end_request') == 'QMP quit (stateless guest)' and child.returncode == 0
-             if serial_only else bool(END_REQUESTED.search(text)) and END_DONE in text)
+             if stateless else bool(END_REQUESTED.search(text)) and END_DONE in text)
     # The copies of the build (and a runner's own, such as x86's ESP) go; logs and records stay.
     for path in sorted(image.rglob('*')) if image.exists() else []:
         if path.is_file() and path.suffix not in KEEP_SUFFIXES:
             path.unlink()
     passed = clean and not state.get('error') and 'ready_unix' in state
-    if serial_only:
-        passed = passed and not serial_problems(text)
+    if direct:
+        passed = passed and not problems(text) and not serial_problems(text)
     status = 'pass' if passed else 'fail'
     update(phase='finished', status=status, clean_end=clean, runner_exit=child.returncode, finished_unix=time.time())
 
 
 def request_end(run, kind, vm, config):
-    """Ends a desktop normally, or quits the diskless serial guest."""
+    """Ends a desktop normally, or quits the diskless guest."""
     if kind['end'] == 'qmp':
         try:
             reply = qmp(vm['qmp'], 'quit')
@@ -443,7 +439,13 @@ def catalog_apps(dross, catalog, image=None):
         host, directory = image
         text = on_host(host, f'cat {shlex.quote(directory + "/apps.conf")}', capture_output=True, check=True).stdout
         manifest = host_json(host, directory + '/manifest.json')
-        if not manifest or hashlib.sha256(text).hexdigest() != manifest.get('modules', {}).get('apps.conf', {}).get('sha256'):
+        if manifest is None:
+            # A direct xtask image's catalog itself is a recorded artifact.
+            manifest = host_json(host, directory + '/image.json') or {}
+            info = manifest.get('artifacts', {})
+        else:
+            info = manifest.get('modules', {})
+        if hashlib.sha256(text).hexdigest() != info.get('apps.conf', {}).get('sha256'):
             raise SystemExit('the VM image catalog does not match its build manifest')
     else:
         text = app_catalog.apps_conf(catalog)
@@ -591,7 +593,7 @@ def ready(record):
 def stop(name, record, say):
     host, remote = record['host'], record['remote']
     on_host(host, f'touch {shlex.quote(remote)}/STOP', check=True)
-    method = ('ending the stateless guest via QMP' if KINDS[record['kind']].get('serial')
+    method = ('ending the stateless guest via QMP' if KINDS[record['kind']]['end'] == 'qmp'
               else "ending the session as a shell's reboot would")
     say(f'{name}: {method}')
     deadline = time.monotonic()+900

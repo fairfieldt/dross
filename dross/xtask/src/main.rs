@@ -22,7 +22,7 @@ const USAGE: &str = "usage: cargo xtask build|install|run|stop|status TARGET   (
   deck     Steam Deck desktop, DIR/DROSS.EFI: deck/build-desktop.py with ARGS (--check --quake-data DIR: the GPU
            checks and Quake's timedemo)
            full named SD: -- --sd-data --boot-return-policy FILE (plus desktop inputs)
-  q800     Motorola 68040 Dross on QEMU Quadra 800: DIR/kernel.elf and DIR/boot.bundle (--test: GNU hardware smoke)
+  q800     Motorola 68040 Oscar desktop on QEMU Quadra 800: DIR/kernel.elf and DIR/boot.bundle (--test: GNU hardware smoke)
   five     HiFive Unmatched desktop, the one desktop graph: kernel.Image and desktop.bundle from
            rv64/build-graph.py --platform five. --quake-data DIR (pak0.pak); ARGS go to rv64/build-graph.py
   five-vm  Five's desktop graph on QEMU virt (rv64/build-graph.py --platform five-vm): kernel.Image, desktop.bundle and
@@ -322,6 +322,7 @@ fn run(args: &[String]) -> Result<()> {
 fn desktop_image(o: &Options) -> bool {
     let checks = ["--check", "--bench", "--s3-cycles"];
     match o.platform.as_str() {
+        "q800" => !o.test,
         "indite" | "deck" => !o.rest.iter().any(|a| checks.contains(&a.as_str())),
         "five" | "five-vm" | "aarch64" | "hallow" | "phone" | "x86-vm" | "vaio" | "vaio-vm" => true,
         _ => false,
@@ -353,7 +354,8 @@ fn q800(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
         let out = b.o.out.display().to_string();
         let source = b.o.source.clone();
         b.run("./m68k/build-shared.sh", &[&out], &[("DROSS_SOURCE_SHA", &source)])?;
-        return Ok((json!("q800-shared"), ["kernel.elf", "boot.bundle"].map(|f| b.o.out.join(f)).to_vec()));
+        return Ok((json!("q800-desktop"), ["kernel.elf", "boot.bundle", "apps.conf", "init.conf"]
+            .map(|f| b.o.out.join(f)).to_vec()));
     }
     // Bind the GNU m68k kernel and boot task to the shared ABI's numbers.
     let headers = b.o.out.join("include");

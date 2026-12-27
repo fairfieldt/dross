@@ -7,18 +7,22 @@ from pathlib import Path
 import select
 import shlex
 import struct
+import hashlib
 import subprocess
 import sys
 import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from vm_session import Q800_PROMPT, Q800_UNAME, q800_boot_command, serial_readiness, serial_problems
+from vm_session import (Q800_PROMPT, Q800_UNAME, q800_boot_command, q800_readiness,
+                        qmp, serial_readiness, serial_problems)
 
 
 class Guest:
-    def __init__(self, image, initrd):
-        self.command = q800_boot_command(image, 'stdio', initrd)
+    def __init__(self, image, initrd, qmp_socket=None):
+        self.command = q800_boot_command(image, 'stdio', initrd, desktop=qmp_socket is not None)
+        if qmp_socket is not None:
+            self.command += ['-qmp', f'unix:{qmp_socket},server=on,wait=off']
         self.transcript = b''
         self.offset = 0
 
@@ -44,8 +48,8 @@ class Guest:
     def text(self):
         return self.transcript.decode(errors='replace').replace('\r\n', '\n')
 
-    def expect(self, output):
-        deadline = time.monotonic() + 8
+    def expect(self, output, timeout=8):
+        deadline = time.monotonic() + timeout
         while True:
             text = self.text
             found = text.find(output, self.offset)
@@ -86,12 +90,81 @@ def replace_entry(elf, instruction):
             return elf[:at] + instruction + elf[at + len(instruction):]
     raise ValueError('no file-backed entry point')
 
+def desktop(image, source, screens):
+    """Use QEMU's actual ADB keyboard, not a guest input injector."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'desktop/tools'))
+    import app_catalog
+    apps = [row[0] for row in app_catalog.entries((image/'apps.conf').read_bytes())]
+    with tempfile.TemporaryDirectory(prefix='q8-', dir='/tmp') as temp:
+        sock = Path(temp)/'qmp.sock'
+        screens = screens.resolve() if screens is not None else Path(temp)
+        screens.mkdir(parents=True, exist_ok=True)
+        with Guest(image, image/'boot.bundle', sock) as guest:
+            for required in ('launcher: lists ', 'windowd: first frame on the display',
+                             'launcher: started oscar-notepad', 'init: all checks passed'):
+                if required not in guest.text:
+                    guest.offset = 0
+                    guest.expect(required + ('\n' if required.endswith('passed') else ''), 90)
+            # Wait for the entire listing line, not a substring in a short read.
+            guest.offset = 0
+            guest.expect('launcher: lists ' + ' '.join(apps) + '\n')
+            ready, failures = q800_readiness(guest.text, source, apps)
+            if not ready:
+                raise RuntimeError(f'Oscar did not start: {failures}')
+
+            def key(*names):
+                reply = qmp(sock, 'send-key', keys=[{'type': 'qcode', 'data': name} for name in names],
+                            **{'hold-time': 85})
+                if 'return' not in reply:
+                    raise RuntimeError(reply)
+                time.sleep(.25)
+
+            def screen(name):
+                path = screens/(name + '.ppm')
+                reply = qmp(sock, 'screendump', filename=str(path))
+                if 'return' not in reply:
+                    raise RuntimeError(reply)
+                header = path.read_bytes().split(b'\n', 3)
+                if len(header) != 4 or header[0] != b'P6' or header[2] != b'255':
+                    raise RuntimeError(f'unexpected QEMU pixel format in {path}')
+                w, h = map(int, header[1].split())
+                pixels = header[3]
+                if (w < 320 or h < 200 or len(pixels) != w*h*3 or len(set(pixels)) < 8):
+                    raise RuntimeError(f'blank or incomplete frame in {path}')
+                return hashlib.sha256(pixels).hexdigest()
+
+            time.sleep(1)
+            notepad = screen('notepad')
+            for letter in 'quadra':
+                key(letter)
+            if screen('notepad-typed') == notepad:
+                raise RuntimeError('Notepad did not draw after ADB keyboard input')
+            key('meta_l', 'spc')
+            time.sleep(1)
+            chooser = screen('launcher')
+            for letter in 'control':
+                key(letter)
+            key('ret')
+            guest.offset = 0
+            guest.expect('launcher: started oscar-controls', 30)
+            time.sleep(1)
+            if screen('every-control') == chooser:
+                raise RuntimeError('Every Control did not draw after launch')
+            if failures := serial_problems(guest.text):
+                raise RuntimeError(f'guest fault: {failures}')
+    print('q800 desktop smoke: PASS (Oscar scanout, Notepad, ADB keyboard, launcher, Every Control)')
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path, help='q800 xtask image directory')
-    image = parser.parse_args().image.resolve()
+    parser.add_argument('--screens', type=Path, help='retain QEMU screenshots here')
+    args = parser.parse_args()
+    image = args.image.resolve()
     manifest = json.loads((image / 'image.json').read_text())
+    if manifest['profile'] == 'q800-desktop':
+        desktop(image, manifest['source'], args.screens)
+        return
     if manifest['profile'] == 'q800-shared':
         with Guest(image, image / 'boot.bundle') as guest:
             guest.expect('Dross/m68k: shared kernel on QEMU Quadra 800 (68040)\n')

@@ -1665,7 +1665,7 @@ class VirtualMachines(unittest.TestCase):
                 self.assertEqual(target['install'], 'none')
                 kind = vm_session.KINDS[target['vm']['kind']]
                 self.assertTrue(target['vm']['host'])
-                if not kind.get('serial'):
+                if not kind.get('direct'):
                     runner = HERE.parent/kind['runner']
                     self.assertTrue(runner.exists(), runner)
 
@@ -1677,6 +1677,15 @@ class VirtualMachines(unittest.TestCase):
         self.assertEqual(vm_session.serial_readiness(transcript, VM_SHA), (True, []))
         self.assertFalse(vm_session.serial_readiness(transcript, '1'*40)[0])
         self.assertFalse(vm_session.serial_readiness(transcript + '\nDross/m68k: user fault\n', VM_SHA)[0])
+
+    def test_q800_desktop_requires_notepad_and_catalog_at_built_revision(self):
+        text = (f'DROSS_SOURCE_SHA={VM_SHA}\ninit: all checks passed\n'
+                'windowd: first frame on the display at 500 ms\nlauncher: lists notepad controls\n')
+        self.assertFalse(vm_session.q800_readiness(text, VM_SHA, ['notepad', 'controls'])[0])
+        text += 'launcher: started oscar-notepad\n'
+        self.assertTrue(vm_session.q800_readiness(text, VM_SHA, ['notepad', 'controls'])[0])
+        self.assertFalse(vm_session.q800_readiness(text, VM_SHA, ['notepad'])[0])
+        self.assertFalse(vm_session.q800_readiness(text + 'crash: pid 9\n', VM_SHA)[0])
 
     def test_x86_and_riscv_never_run_on_the_mac(self):
         # KVM for x86-vm and vaio-vm, TCG for five-vm: on an x86_64 host, never under TCG on pinkerton.

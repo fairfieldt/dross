@@ -117,20 +117,25 @@ extern "C" fn boot_cpu(arg: u64) -> ! {
     let module = |m: &boot_bundle::directory::Module| Memory::module(start + m.offset as u64, m.size as u64);
     crate::random::initialize(directory.find("entropy.seed").map(|m| module(&m)));
     let init = Arc::new(module(&directory.find("init").expect("no init in q800 bundle")));
+    // The Dross bundle's packaging time, not a fresh reading from a Quadra RTC.
+    let epoch = directory.find("boot-epoch").and_then(|m| {
+        core::str::from_utf8(&bytes[m.offset..m.offset + m.size]).ok()?.trim().parse::<u64>().ok()
+    }).unwrap_or(0);
+    crate::time::set_boot_epoch(epoch);
     let mut text = String::from("platform q800\ncpus 1\n");
     let mut handles = Vec::new();
     let mut add = |name: &str, object| {
         text.push_str(&format!("@{name}\n"));
         handles.push(Entry::new(object));
     };
-    for m in directory.iter().filter(|m| !matches!(m.name, "init" | "entropy.seed")) {
+    for m in directory.iter().filter(|m| !matches!(m.name, "init" | "entropy.seed" | "boot-epoch")) {
         add(&format!("module/{}", m.name), Object::Memory(Arc::new(module(&m))));
     }
     add("serial", Object::Memory(Arc::new(Memory::device(SCC_PAGE, PAGE))));
     add("resource/system", Object::Resource(Arc::new(Resource::root(Kind::System, dross_abi::telemetry::SYSTEM_SLOTS))));
     add("display", Object::Memory(Arc::new(Memory::display(display::VRAM_BASE, display::SIZE))));
     text.push_str(&format!(
-        "display-width {}\ndisplay-height {}\ndisplay-stride {}\ndisplay-offset {}\ndisplay-format bgr\n",
+        "boot-epoch {epoch}\ndisplay-width {}\ndisplay-height {}\ndisplay-stride {}\ndisplay-offset {}\ndisplay-format bgr\n",
         display::WIDTH, display::HEIGHT, display::STRIDE, display::OFFSET
     ));
     let (tx, rx) = ChannelEnd::pair();

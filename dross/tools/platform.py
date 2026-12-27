@@ -2653,14 +2653,13 @@ def run_vm(name, t, built, seconds):
     out.mkdir(parents=True)
     session = vm().start(name, t, built, seconds, out, CONFIG, DROSS, say)
     save(STATE/name/'session.json', session)
-    serial = vm().KINDS[session['kind']].get('serial', False)
-    milestone = 'the serial shell to answer uname' if serial else 'the launcher and its apps'
-    say(f'{name}: booting on {session["host"]}; waiting for {milestone}')
+    say(f'{name}: booting on {session["host"]}; waiting for the launcher and its apps')
     ready = vm().wait_ready(name, session, out, say)
     if t.get('ssh_key'):
         session['ssh_key'] = vm().fetch_key(session, out)
     save(STATE/name/'session.json', session)
-    evidence = 'the serial shell answered uname' if serial else "the launcher listed the catalog's apps and started the terminal"
+    app = 'Notepad' if session['kind'] == 'q800' else 'the terminal'
+    evidence = f"the launcher listed the catalog's apps and started {app}"
     say(f'{name}: ready in {ready["boot_seconds"]} s, running {built["source"][:12]}; {evidence}. '
         f'It stays up for {seconds} s or until: cargo xtask stop {name}')
     say(vm().where(name, session))
@@ -2782,7 +2781,7 @@ def stop(name):
         return reconcile_vaio_guardian_qualify(name, session)
     if session.get('run') == 'vm':
         state = vm().stop(name, session, say)
-        end = 'clean end' if vm().KINDS[session['kind']].get('serial') else 'clean end through powerd'
+        end = 'clean end' if vm().KINDS[session['kind']]['end'] == 'qmp' else 'clean end through powerd'
         say(f'{name}: stopped ({state.get("status")}; {end}: {state.get("clean_end")}; '
             f'{state.get("end_request") or state.get("stop_reason")})')
         return

@@ -282,7 +282,7 @@ vm = { host = "voyage.tdf.sh", kind = "vaio-vm" }  # KVM; SSH over QEMU's usb-ne
 ssh_key = "unix/target/i586/test-client"   # unix/build.py's test client: the image's root authorized_keys
 
 [targets.q800]
-description = "Motorola 68040 Dross and a native serial service on QEMU Quadra 800 (TCG on pinkerton)"
+description = "Motorola 68040 Dross and the Oscar desktop on QEMU Quadra 800 (TCG on pinkerton)"
 builder = "pinkerton"
 image = "q800"
 install = "none"
