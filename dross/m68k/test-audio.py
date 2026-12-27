@@ -14,6 +14,7 @@ playing. The captured WAV must contain 1 kHz audio before and after that restart
 the ASC has no capture path.
 """
 import argparse
+import io
 import json
 import math
 import os
@@ -93,7 +94,23 @@ def tone_pitch(samples, rate):
 
 
 def analyze(path, restart_wall, start_wall):
-    with wave.open(str(path), 'rb') as w:
+    # QEMU's WAV backend writes the 44-byte header when the ASC opens its voice but leaves the RIFF/data
+    # length fields zero when QEMU exits through QMP. The PCM data follows the header to end of file; fill
+    # in the two lengths before handing it to Python's wave reader.
+    raw = from_path = path.read_bytes()
+    if from_path[:4] != b'RIFF' or from_path[8:12] != b'WAVE':
+        raise RuntimeError('capture has no RIFF/WAVE header')
+    at = 12
+    while at + 8 <= len(raw):
+        tag, size = raw[at:at + 4], struct.unpack_from('<I', raw, at + 4)[0]
+        body = at + 8
+        if tag == b'data':
+            length = min(size, len(raw) - body) if size else len(raw) - body
+            raw = (raw[:4] + struct.pack('<I', len(raw) - 8) + raw[8:at + 4]
+                   + struct.pack('<I', length) + raw[body:body + length])
+            break
+        at = body + size + (size & 1)
+    with wave.open(io.BytesIO(raw), 'rb') as w:
         channels, width, rate, count = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
         raw = w.readframes(count)
     if channels != 2 or width != 2:
@@ -103,15 +120,22 @@ def analyze(path, restart_wall, start_wall):
     if not frames:
         raise RuntimeError('WAV capture is empty')
     window = max(1, rate // 20)  # 50 ms
-    active = []
+    measured = []
     for start in range(0, len(frames), window):
         block = frames[start:start + window]
         if len(block) < window:
             break
         rms = math.sqrt(sum(l * l + r * r for l, r in block) / (2 * len(block)))
-        if rms > 120:
-            pitch = tone_pitch(block, rate)
-            active.append((start, rms, pitch))
+        measured.append((start, rms, block))
+    level = max((rms for _, rms, _ in measured), default=0.0)
+    if level < 120:
+        raise RuntimeError(f'WAV has no tone energy (peak window RMS {level:.1f})')
+    # Edges of the tone (before it starts, across the restart gap, at its end) have lower RMS and
+    # partial-cycle crossing counts; measure pitch on full-level windows only.
+    active = []
+    for start, rms, block in measured:
+        if rms >= level * 0.95:
+            active.append((start, rms, tone_pitch(block, rate)))
     total = sum(window for _ in active) / rate
     if len(active) < 10 or total < 1.0:
         raise RuntimeError(f'WAV has too little audio: {len(active)} active 50 ms windows ({total:.2f} s)')
@@ -177,14 +201,20 @@ def main():
             host.close()
             transcript.wait(['q800-audio: stopped (run 1)', 'run 2 ready'], args.timeout)
             transcript.wait('q800-audio-check: done', args.timeout)
+            transcript.wait(' failed', args.timeout)
             text = transcript.text()
-            done = [line for line in text.splitlines() if 'q800-audio-check: done' in line][-1]
-            print(done)
-            if ', 0 failed' not in done:
-                raise RuntimeError(f'calibration client reported failures: {done}')
-            gaps = int(done.split('gaps,')[0].split()[-1])
+            import re
+            matches = re.findall(r'q800-audio-check: done (\d+) frames, (\d+) dropped, (\d+) full, (\d+) gaps, (\d+) failed', text)
+            if not matches:
+                raise RuntimeError(f'no complete calibration result line in serial log:\\n{text[-2000:]}')
+            queued, dropped, full, gaps, failed = (int(value) for value in matches[-1])
+            print(f'q800-audio-check: done {queued} frames, {dropped} dropped, {full} full, {gaps} gaps, {failed} failed')
+            if failed != 0:
+                raise RuntimeError(f'calibration client reported {failed} failures')
+            if 'q800-audio-check: u64 wire ok' not in text:
+                raise RuntimeError('calibration client did not verify the u64 wire field helper')
             if gaps < 1:
-                raise RuntimeError(f'calibration client did not reconnect after the service restart: {done}')
+                raise RuntimeError(f'calibration client did not reconnect after the service restart ({gaps} gaps)')
             for bad in ('KERNEL PANIC', 'user fault', 'kernel fault', 'q800-audio: failed', 'q800-audio: no `audio`'):
                 if bad in text:
                     raise RuntimeError(f'serial log contains {bad!r}')
@@ -198,6 +228,13 @@ def main():
                 args.keep.mkdir(parents=True, exist_ok=True)
                 (args.keep / 'audio.wav').write_bytes(wav.read_bytes())
                 (args.keep / 'serial.log').write_text(transcript.text())
+        except BaseException:
+            if args.keep:
+                args.keep.mkdir(parents=True, exist_ok=True)
+                (args.keep / 'serial-fail.log').write_text(transcript.text())
+                if wav.exists():
+                    (args.keep / 'audio-fail.wav').write_bytes(wav.read_bytes())
+            raise
         finally:
             if process.poll() is None:
                 try:

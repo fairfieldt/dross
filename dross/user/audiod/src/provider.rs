@@ -80,7 +80,7 @@ impl Provider {
             for handle in &handles[..count] {
                 let _ = sys::close(*handle);
             }
-            let id = if n >= 16 { u64::from_le_bytes(bytes[8..16].try_into().unwrap()) } else { 0 };
+            let id = if n >= 16 { st::read_u64(&bytes[8..16]) } else { 0 };
             let status = match Request::check(&bytes[..n], count, Endpoint::Control, sys::clock()) {
                 Ok(r) if r.op == st::VOLUME_SET => {
                     let volume = Volume { level: r.value as u8, muted: r.flag == 1 };
@@ -115,7 +115,7 @@ impl Provider {
             for handle in &handles[..count] {
                 let _ = sys::close(*handle);
             }
-            let id = if n >= 16 { u64::from_le_bytes(bytes[8..16].try_into().unwrap()) } else { 0 };
+            let id = if n >= 16 { st::read_u64(&bytes[8..16]) } else { 0 };
             let mut handed = Vec::new();
             let status = match Request::check(&bytes[..n], count, Endpoint::Factory, sys::clock()) {
                 Ok(r) if r.op == st::STREAM_OPEN => match self.mixer.open(self.next_key).and_then(|()| sys::channel_create()) {
@@ -152,7 +152,7 @@ impl Provider {
                     return false;
                 }
             };
-            let id = if n >= 16 { u64::from_le_bytes(bytes[8..16].try_into().unwrap()) } else { 0 };
+            let id = if n >= 16 { st::read_u64(&bytes[8..16]) } else { 0 };
             let status = match Request::check(&bytes[..n], count, Endpoint::Stream, sys::clock()) {
                 Err(error) => error as i32,
                 Ok(r) if r.op == st::STREAM_WRITE => {

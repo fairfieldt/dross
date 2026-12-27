@@ -106,6 +106,7 @@ fn run(boot: Handle) -> sys::Result<()> {
     let mut provider = Provider::register(admin, start > 1, notify, PROVIDER_BIT).inspect_err(|error| {
         println!("q800-audio: no `audio` registration: {error:?}");
     })?;
+    println!("q800-audio: broker registration ready");
     provider.mixer.in_hardware = false;
     provider.mixer.volume = volume.unwrap_or(Volume::DEFAULT);
     let kind = loop {

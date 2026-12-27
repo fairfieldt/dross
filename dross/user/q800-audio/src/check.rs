@@ -24,6 +24,14 @@ fn main(boot: Handle) -> i32 {
         return 1;
     };
     println!("q800-audio-check: view {}", b.handle("audio-view").is_some());
+    // Verify the shared stream protocol's 64-bit field helpers in this big-endian runtime.
+    let (known, mut wire) = (0x0102_0304_0506_0708u64, [0u8; 8]);
+    audiod::stream::write_u64(&mut wire, known);
+    if wire != [8, 7, 6, 5, 4, 3, 2, 1] || audiod::stream::read_u64(&wire) != known {
+        println!("q800-audio-check: u64 wire self-test FAILED {wire:?}");
+        return 1;
+    }
+    println!("q800-audio-check: u64 wire ok");
     // 1 kHz at 48 kHz: 48 frames per cycle, ten whole cycles per 10 ms chunk, amplitude ~1/4 scale.
     let mut pcm = [0u8; CHUNK * 4];
     for (i, frame) in pcm.chunks_exact_mut(4).enumerate() {

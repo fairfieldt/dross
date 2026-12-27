@@ -40,6 +40,19 @@ pub const MAX_WRITE_FRAMES: u32 = crate::RATE;
 /// Per-stream queue bound: half a second of audio.
 pub const QUEUE_FRAMES: usize = crate::RATE as usize / 2;
 
+/// Little-endian u64 field helpers. Each half is encoded as a u32 so the m68k (big-endian)
+/// backend never sees a U64 byte-swap across the two register halves; the wire layout is
+/// unchanged (low 32 bits first).
+pub fn read_u64(bytes: &[u8]) -> u64 {
+    let low = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+    let high = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as u64;
+    low | (high << 32)
+}
+pub fn write_u64(out: &mut [u8], value: u64) {
+    out[0..4].copy_from_slice(&(value as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&((value >> 32) as u32).to_le_bytes());
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Endpoint {
     Stream,
@@ -59,8 +72,8 @@ impl Request {
         let mut b = [0; MESSAGE_BYTES];
         b[0..4].copy_from_slice(&VERSION.to_le_bytes());
         b[4..8].copy_from_slice(&self.op.to_le_bytes());
-        b[8..16].copy_from_slice(&self.id.to_le_bytes());
-        b[16..24].copy_from_slice(&self.deadline.to_le_bytes());
+        write_u64(&mut b[8..16], self.id);
+        write_u64(&mut b[16..24], self.deadline);
         b[24..28].copy_from_slice(&self.value.to_le_bytes());
         b[28..32].copy_from_slice(&self.flag.to_le_bytes());
         b
@@ -76,8 +89,8 @@ impl Request {
         }
         let r = Self {
             op: w(4),
-            id: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-            deadline: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            id: read_u64(&bytes[8..16]),
+            deadline: read_u64(&bytes[16..24]),
             value: w(24),
             flag: w(28),
         };
@@ -107,7 +120,7 @@ pub fn reply(id: u64, status: i32, queued: u32, volume: Volume) -> [u8; MESSAGE_
     let mut b = [0; MESSAGE_BYTES];
     b[0..4].copy_from_slice(&VERSION.to_le_bytes());
     b[4..8].copy_from_slice(&status.to_le_bytes());
-    b[8..16].copy_from_slice(&id.to_le_bytes());
+    write_u64(&mut b[8..16], id);
     b[16..20].copy_from_slice(&queued.to_le_bytes());
     b[20..24].copy_from_slice(&(volume.level as u32).to_le_bytes());
     b[24..28].copy_from_slice(&(volume.muted as u32).to_le_bytes());
@@ -254,6 +267,30 @@ mod tests {
         let mut v1 = ok(INFO, 0, 0).encode();
         v1[0] = 1;
         assert!(Request::check(&v1, 0, Endpoint::Stream, now).is_err());
+    }
+    #[test]
+    fn u64_wire_fields_keep_little_endian_halves() {
+        let id = 0x0102_0304_0506_0708u64;
+        let deadline = 0x0807_0605_0403_0201u64;
+        let mut encoded = [0u8; MESSAGE_BYTES];
+        write_u64(&mut encoded[8..16], id);
+        write_u64(&mut encoded[16..24], deadline);
+        assert_eq!(&encoded[8..16], &[8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(&encoded[16..24], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(read_u64(&encoded[8..16]), id);
+        assert_eq!(read_u64(&encoded[16..24]), deadline);
+        let now = 1_000_000_000;
+        let request = Request { op: STREAM_WRITE, id, deadline: now + 1_000_000_000, value: 480, flag: 0 };
+        let bytes = request.encode();
+        assert_eq!(&bytes[8..16], &[8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(Request::check(&bytes, 1, Endpoint::Stream, now), Ok(request));
+        let volume = Volume { level: 42, muted: true };
+        let answered = reply(id, 0, 7, volume);
+        assert_eq!(&answered[8..16], &[8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(read_u64(&answered[8..16]), id);
+        assert_eq!(u32::from_le_bytes(answered[16..20].try_into().unwrap()), 7);
+        assert_eq!(answered[20], 42);
+        assert_eq!(answered[24], 1);
     }
     #[test]
     fn streams_mix_saturate_follow_volume_and_backpressure() {

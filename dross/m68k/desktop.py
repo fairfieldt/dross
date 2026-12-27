@@ -40,7 +40,8 @@ def main():
     ini = desktop_graph.init_conf(
         'q800', source_sha=os.environ['DROSS_SOURCE_SHA'], start=start,
         fonts='@module/fonts.pack=fonts-pack', resources='@module/resources.pack=pack',
-        tailscale=False, read_only=True)
+        tailscale=False, read_only=True,
+        launcher_extra='@module/q800-audio-check=module/q800-audio-check' if audio_test else '')
     init_conf = out/'init.conf'
     init_conf.write_text(ini)
     app_conf = out/'apps.conf'
