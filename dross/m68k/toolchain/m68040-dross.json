@@ -1,0 +1,29 @@
+{
+  "arch": "m68k",
+  "cpu": "M68040",
+  "crt-objects-fallback": "false",
+  "data-layout": "E-m:e-p:32:16:32-i8:8:8-i16:16:16-i32:16:32-n8:16:32-a:0:16-S16",
+  "linker": "m68k-elf-gcc",
+  "linker-flavor": "gnu-cc",
+  "llvm-target": "m68k",
+  "metadata": {
+    "description": "Motorola 680x0",
+    "host_tools": false,
+    "standard_library_support": {
+      "default": [
+        "core"
+      ],
+      "supported": [
+        "core"
+      ]
+    },
+    "std": false,
+    "tier": 3
+  },
+  "panic-strategy": "abort",
+  "relocation-model": "static",
+  "target-endian": "big",
+  "target-pointer-width": 32,
+  "max-atomic-width": 64,
+  "code-model": "large"
+}
