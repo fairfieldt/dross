@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Boot an xtask q800 image on real QEMU, interact, and test isolation."""
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -14,13 +15,15 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from vm_session import (Q800_PROMPT, Q800_UNAME, q800_boot_command, q800_readiness,
+from vm_session import (Q800_OFF, Q800_PROMPT, Q800_UNAME, q800_boot_command,
+                        q800_disk, q800_readiness, q800_storage_finished,
                         qmp, serial_readiness, serial_problems)
 
 
 class Guest:
-    def __init__(self, image, initrd, qmp_socket=None):
-        self.command = q800_boot_command(image, 'stdio', initrd, desktop=qmp_socket is not None)
+    def __init__(self, image, initrd, qmp_socket=None, *, disk=None, audio=None):
+        self.command = q800_boot_command(image, 'stdio', initrd, desktop=qmp_socket is not None,
+                                         disk=disk, audio=audio)
         if qmp_socket is not None:
             self.command += ['-qmp', f'unix:{qmp_socket},server=on,wait=off']
         self.transcript = b''
@@ -95,11 +98,19 @@ def desktop(image, source, screens):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'desktop/tools'))
     import app_catalog
     apps = [row[0] for row in app_catalog.entries((image/'apps.conf').read_bytes())]
-    with tempfile.TemporaryDirectory(prefix='q8-', dir='/tmp') as temp:
-        sock = Path(temp)/'qmp.sock'
-        screens = screens.resolve() if screens is not None else Path(temp)
+    with ExitStack() as context:
+        temp = Path(context.enter_context(tempfile.TemporaryDirectory(prefix='q8-', dir='/tmp')))
+        sock = temp/'qmp.sock'
+        config = (image/'init.conf').read_text()
+        disk = audio = None
+        if 'fs-shutdown q800-fs' in config.splitlines():
+            disk, lock = q800_disk(temp/'storage')
+            context.enter_context(lock)
+        if 'service q800-audio ' in config:
+            audio = temp/'audio.wav'
+        screens = screens.resolve() if screens is not None else temp
         screens.mkdir(parents=True, exist_ok=True)
-        with Guest(image, image/'boot.bundle', sock) as guest:
+        with Guest(image, image/'boot.bundle', sock, disk=disk, audio=audio) as guest:
             for required in ('launcher: lists ', 'windowd: first frame on the display',
                              'launcher: started oscar-notepad', 'first window frame "Untitled - Notepad"',
                              'init: all checks passed'):
@@ -161,6 +172,19 @@ def desktop(image, source, screens):
                     raise RuntimeError(f'{program} did not draw after launch')
             if failures := serial_problems(guest.text):
                 raise RuntimeError(f'guest fault: {failures}')
+            if disk is not None:
+                # This is an isolated disposable image, but check the same
+                # guest drain protocol that protects the user's managed disk.
+                if 'ext4 ready' not in guest.text:
+                    raise RuntimeError('q800 filesystem did not mount')
+                guest.offset = len(guest.text)
+                guest.type_command('shutdown')
+                guest.expect(Q800_OFF, 60)
+                if not q800_storage_finished(guest.text):
+                    raise RuntimeError(f'q800 did not drain fsd:\n{guest.text[-2000:]}')
+                qmp(sock, 'quit')
+                if guest.process.wait(10):
+                    raise RuntimeError('QEMU failed to exit after filesystem drain')
     print('q800 desktop smoke: PASS (Oscar scanout, ADB keyboard, launcher, five native app windows)')
 
 
