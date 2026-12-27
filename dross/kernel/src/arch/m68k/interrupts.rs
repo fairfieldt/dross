@@ -164,7 +164,14 @@ pub fn describe_vector(vector: u64) -> &'static str {
 fn load_syscall_args(f: &mut Frame) -> bool {
     let at = f.regs[reg::A0];
     let limit = 0x1_0000_0000u64;
-    if at >= limit || at.checked_add(48).is_none_or(|end| end > limit) {
+    if at >= limit {
+        return false;
+    }
+    let end = match at.checked_add(48) {
+        Some(end) => end,
+        None => return false,
+    };
+    if end > limit {
         return false;
     }
     let mut bytes = [0u8; 48];
@@ -236,7 +243,9 @@ pub extern "C" fn m68k_trap(f: &mut Frame) {
         f.regs[reg::TLS] = tls;
         crate::sched::observe_user_tls(tls);
     }
-    let vector = u32::try_from(f.vector).unwrap_or(u32::MAX);
+    // parse_cpu_frame masks the format/vector offset to 8 bits; avoid u32::try_from here because the
+    // m68k LLVM backend has miscompiled its select sequence (CMPI leaves X, SUBX consumes it).
+    let vector = (f.vector & 0xffff_ffff) as u32;
     match vector {
         // Spurious interrupt: acknowledge by doing nothing.
         24 => {}
@@ -270,7 +279,16 @@ pub extern "C" fn m68k_trap(f: &mut Frame) {
         crate::trap::return_to_user(f);
         crate::cpu::this().user_tls = f.regs[reg::TLS] as u32;
     } else {
-        crate::sched::preempt_point();
+        unsafe extern "C" {
+            fn m68k_trap_entry();
+        }
+        // An IPL6 interrupt can land at the first instruction of a synchronous
+        // trap, before trap.S masks interrupts and snapshots USP. A context
+        // switch here would lose the outer trap's live USP. Defer scheduling
+        // until the outer trap completes; timer deadlines were still processed.
+        if f.regs[reg::PC] != m68k_trap_entry as *const () as u64 {
+            crate::sched::preempt_point();
+        }
     }
 }
 
