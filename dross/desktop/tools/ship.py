@@ -623,7 +623,7 @@ def built_service(name, machine):
         return i586_payload(dross / 'target' / app_catalog.NATIVE_TARGET[machine] / 'release' / name)[0]
     if machine == 'm68k':
         manifest, extra, package, binary = (*SERVICES.get(name, (dross / 'Cargo.toml', ())), name, name)[:4]
-        environment = {**os.environ, **q800_environment()}
+        environment = {**os.environ, **app_catalog.native_environment('m68k'), **q800_environment()}
         subprocess.run(['cargo', 'build', '--locked', '--release', *app_catalog.native_target('m68k'),
                         '--manifest-path', str(manifest), '-p', package, '--bin', binary, *extra],
                        cwd=dross, check=True, env=environment)
@@ -735,31 +735,49 @@ def cable_follower(host):
     return now
 
 
-def restart_service_q800(host, name, file):
-    """Ships a service to the diskless q800 through the serial B hostlink and verifies the new shipped run."""
-    try:
-        if file:
-            content = file.read_bytes()
-        elif name == TELEMETRYD:
-            content = built(name, *PROGRAMS[name])
-        else:
-            content = built_service(name, 'm68k')
-    except Q800Error as error:
-        sys.exit(f'{name}: {error}')
-    if content[:4] != b'\x7fELF':
-        sys.exit(f'{name}: not an ELF')
-    if not valid_m68k_elf(content):
-        sys.exit(f'{name}: not a 68040 m68k ELF (32-bit big-endian e_machine 4)')
+def restart_service_q800(host, name, file, action='put'):
+    """Ships, rolls back or removes a service on the diskless q800 through the serial B hostlink and
+    verifies the new run (the shipped image, or the built-in after --remove)."""
+    if action == 'put':
+        try:
+            if file:
+                content = file.read_bytes()
+            elif name == TELEMETRYD:
+                content = built(name, *PROGRAMS[name])
+            else:
+                content = built_service(name, 'm68k')
+        except Q800Error as error:
+            sys.exit(f'{name}: {error}')
+        if content[:4] != b'\x7fELF':
+            sys.exit(f'{name}: not an ELF')
+        if not valid_m68k_elf(content):
+            sys.exit(f'{name}: not a 68040 m68k ELF (32-bit big-endian e_machine 4)')
+    elif action not in ('rollback', 'remove'):
+        sys.exit(f'{name}: unknown restart action {action}')
     before = max((run for run, _ in service_starts(host, name, 'm68k') or []), default=1)
     path = f'{SERVICE_DIR}/{name}'
-    try:
-        changed = Q800.put(path, content, source_record())
-    except (Q800Error, OSError) as error:
-        sys.exit(f'{name}: {error}')
-    if not changed:
-        print(f'{name} on {host} is already this build; nothing to restart.')
-        return
-    print(f'{name} shipped, {len(content)} bytes; asking init to restart it.')
+    if action == 'rollback':
+        try:
+            if not Q800.rollback(path):
+                sys.exit(f'{name}: no previous shipped build to roll back to')
+        except (Q800Error, OSError) as error:
+            sys.exit(f'{name}: {error}')
+        print(f'{name}: rolled back to the previous shipped build; asking init to restart it.')
+    elif action == 'remove':
+        try:
+            Q800.remove(path)
+        except (Q800Error, OSError) as error:
+            sys.exit(f'{name}: {error}')
+        print(f'{name}: removed the shipped build; asking init to restart it.')
+    else:
+        try:
+            changed = Q800.put(path, content, source_record())
+        except (Q800Error, OSError) as error:
+            sys.exit(f'{name}: {error}')
+        if not changed:
+            print(f'{name} on {host} is already this build; nothing to restart.')
+            return
+        print(f'{name} shipped, {len(content)} bytes; asking init to restart it.')
     try:
         Q800.restart(name)
     except Q800Error as error:
@@ -772,14 +790,18 @@ def restart_service_q800(host, name, file):
         starts = service_starts(host, name, 'm68k')
         if starts is not None:
             shipped = [run for run, new in starts if new and run > before]
-            if shipped:
+            fresh = [run for run, _ in starts if run > before]
+            if action == 'remove':
+                if fresh:
+                    print(f'{name} restarted: run {max(fresh)} (built-in).')
+                    return
+            elif shipped:
                 print(f'{name} restarted: run {max(shipped)}.')
                 return
-            fresh = [run for run, _ in starts if run > before]
-            if fresh:
+            elif fresh:
                 sys.exit(f'{name}: init started run {max(fresh)} with the built-in instead of the shipped build')
         time.sleep(1)
-    sys.exit(f'{name}: no shipped restart seen in 90 s; check the kernel log on {host}')
+    sys.exit(f'{name}: no restart seen in 90 s; check the kernel log on {host}')
 
 
 def valid_m68k_elf(content):
@@ -1021,8 +1043,9 @@ def main():
     what.add_argument('--net-tools', action='store_true',
                       help="the catalog's command-line tools for the machine's platform (curl, iperf3, ping, nslookup, "
                            "traceroute, sftp-server for scp)")
-    what.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
-                      'and wait for init to restart it with its device grants (DRIVER-RESTART.md)')
+    parser.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
+                      'and wait for init to restart it with its device grants (DRIVER-RESTART.md); with --rollback or '
+                      '--remove on q800, restore/remove its stored build and restart it')
     parser.add_argument('--file', type=Path, help='ship an existing ELF instead of building: a service with --restart, or an i586 app from a normal build (with its sibling oscar-toolkit if linked)')
     parser.add_argument('--browser', type=Path,
                         help='the browser ELF to ship, by name or with --missing (default the one '
@@ -1043,6 +1066,10 @@ def main():
         BROWSER = args.browser.resolve()
     if args.restart and not re.fullmatch(r'[a-zA-Z0-9_-]+', args.restart):
         parser.error('--restart takes a service name')
+    if args.restart and any((args.apps, args.system, args.tools, args.net_tools, args.data, args.missing, args.test)):
+        parser.error('--restart cannot be combined with --apps, --system, --tools, --net-tools, --data, --missing or --test')
+    if args.restart and args.file and (args.rollback or args.remove):
+        parser.error('--restart with --rollback/--remove takes no --file')
     if args.file and not args.restart and (not args.program or any((args.rollback, args.remove, args.apps, args.missing, args.test, args.data, args.tools, args.net_tools, args.system))):
         parser.error('--file needs --restart or a program to ship')
     if args.file and not args.file.is_file():
@@ -1120,7 +1147,13 @@ def main():
         ship_tools(args.host)
         return
     if args.restart:
-        restart_service(args.host, args.restart, args.file)
+        action = 'rollback' if args.rollback else 'remove' if args.remove else 'put'
+        if action != 'put':
+            if Q800 is None:
+                sys.exit('--restart with --rollback/--remove is implemented for the q800 hostlink only')
+            restart_service_q800(args.host, args.restart, None, action)
+        else:
+            restart_service(args.host, args.restart, args.file)
         return
     if args.data:
         ship_data(args.host, *args.data)

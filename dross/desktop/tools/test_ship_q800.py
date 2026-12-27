@@ -138,7 +138,7 @@ class FakeGuest:
                 return -4, b''
             self.restarts += 1
             self.starts += 1
-            self.shipped = self.next_shipped
+            self.shipped = self.next_shipped and '/tmp/services/q800-console' in self.files
             return 0, b''
         return -1, b''
 
@@ -250,6 +250,26 @@ class HostlinkTests(unittest.TestCase):
             self.assertNotIn(path, self.guest.files)
         finally:
             ship.use_architecture('x86_64')
+
+    def test_service_rollback_and_remove_cli(self):
+        import unittest.mock as mock
+        path = '/tmp/services/q800-console'
+        old, new = m68k_elf(b'v1'), m68k_elf(b'v2')
+        self.assertTrue(self.host.put(path, old, b'abc 1\n'))
+        self.assertTrue(self.host.put(path, new, b'def 2\n'))
+        out = io.StringIO()
+        with mock.patch.object(sys, 'argv', ['ship.py', '--host', self.guest.path, '--restart', 'q800-console', '--rollback']), \
+             contextlib.redirect_stdout(out):
+            ship.main()
+        self.assertIn('rolled back', out.getvalue())
+        self.assertIn('restarted: run 2', out.getvalue())
+        self.assertEqual(self.guest.files[path][0], old)
+        out = io.StringIO()
+        with mock.patch.object(sys, 'argv', ['ship.py', '--host', self.guest.path, '--restart', 'q800-console', '--remove']), \
+             contextlib.redirect_stdout(out):
+            ship.main()
+        self.assertIn('(built-in)', out.getvalue())
+        self.assertNotIn(path, self.guest.files)
 
     def test_bad_elf_refused(self):
         with tempfile.NamedTemporaryFile(suffix='.elf') as f:
