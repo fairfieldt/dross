@@ -9,7 +9,7 @@ catalog's apps and started the terminal, and no program has panicked or gone wit
 `stop` or its lifetime, and the keeper ends it as a shell's `reboot` would (over SSH, or typed into the terminal where
 the machine has no network card): powerd ends the session, init finishes the disks and QEMU exits at the reset.
 Each run boots a fresh copy of the build, its data disk included; the copies go when the session ends, the logs stay.
-The diskless q800 guest uses a serial socket instead of SSH/VNC and shuts down directly via QMP.
+The Quadra uses serial instead of SSH, and its persistent disk is outside RUN/image.
 
 Everything the keeper records is in RUN on the host: session.json (what to run), vm.json (ports, pids), the runner's
 output, serial.log, READY.json and ready.ppm (the screen at readiness), and result.json (phase, status, clean end)."""
@@ -23,10 +23,13 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import string
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 
 HERE = Path(__file__).resolve()
 
@@ -146,13 +149,68 @@ def readiness(text, source, catalog_apps=None, ready=READY):
 Q800_PROMPT = 'dross-q800> '
 Q800_INIT = 'init: all checks passed\n'
 Q800_UNAME = 'Dross m68k 68040 QEMU Quadra 800 (shared kernel)\ndross-q800> '
+Q800_OFF = 'system: power off requested by init'
+Q800_DISK_SIZE = 256 << 20
+Q800_DISK_UUID = 'd0550000-0000-4000-8000-713830300001'
 
 
-def q800_boot_command(image, serial, initrd='boot.bundle', desktop=False, serial_b='null'):
+def q800_boot_command(image, serial, initrd='boot.bundle', desktop=False, serial_b='null', disk=None, audio=None):
     """QEMU's ROM-free Quadra 800 entry; serial is the modem port backend."""
-    return ['qemu-system-m68k', '-M', 'q800', '-cpu', 'm68040', '-accel', 'tcg', '-m', '128M' if desktop else '32M',
+    command = ['qemu-system-m68k', '-M', 'q800' if audio is None else 'q800,audiodev=snd',
+            '-cpu', 'm68040', '-accel', 'tcg', '-m', '128M' if desktop else '32M',
             '-display', 'none', '-monitor', 'none', '-serial', serial, '-serial', serial_b,
             '-nic', 'none', '-no-reboot', '-kernel', image/'kernel.elf', '-initrd', image/initrd]
+    if disk is not None:
+        # JSON filename, not QEMU's comma-separated options; host path is data.
+        disk_node = {'driver': 'raw', 'node-name': 'q800disk', 'file': {'driver': 'file', 'filename': str(disk)}}
+        command += ['-blockdev', json.dumps(disk_node), '-device', 'scsi-hd,drive=q800disk,bus=scsi.0,scsi-id=0,lun=0']
+    if audio is not None:
+        command += ['-audiodev', f'wav,id=snd,path={str(audio).replace(",", ",,")}']
+    return command
+
+
+def q800_disk(store):
+    """Return the per-host ext4 image and its keeper lock, creating it once."""
+    import fcntl
+    store.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private = store.lstat()
+    if not stat.S_ISDIR(private.st_mode) or private.st_uid != os.getuid() or private.st_mode & 0o077:
+        raise ValueError(f'not a private q800 state directory: {store}')
+    lock = os.fdopen(os.open(store/'disk.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'r+')
+    disk = store/'data.img'
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.lexists(disk):
+            # Format only a new regular file in our own directory. Publish
+            # it atomically and never pass an existing image to mke2fs.
+            with tempfile.TemporaryDirectory(prefix='new-', dir=store) as temp:
+                temp = Path(temp)
+                root = temp/'root'
+                root.mkdir()
+                for folder in ('home', 'settings'):
+                    (root/folder).mkdir()
+                new_disk = temp/'data.img'
+                new_disk.touch(mode=0o600, exist_ok=False)
+                subprocess.run(['mke2fs', '-q', '-F', '-t', 'ext4', '-b', '4096',
+                                '-U', Q800_DISK_UUID, '-L', 'dross-q800', '-J', 'size=16',
+                                '-O', '^orphan_file,^metadata_csum_seed', '-E', 'lazy_itable_init=0,lazy_journal_init=0',
+                                '-d', root, new_disk, '256M'], check=True)
+                # Link, rather than replace: even if something created the
+                # destination during formatting, don't overwrite it.
+                os.link(new_disk, disk, follow_symlinks=False)
+        with os.fdopen(os.open(disk, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as fp:
+            meta = os.fstat(fp.fileno())
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
+                    or meta.st_nlink != 1 or meta.st_mode & 0o077 or meta.st_size != Q800_DISK_SIZE):
+                raise ValueError(f'not a q800 private disk image: {disk}')
+            fp.seek(1024)
+            sb = fp.read(128)
+            if sb[56:58] != b'\x53\xef' or sb[104:120] != uuid.UUID(Q800_DISK_UUID).bytes:
+                raise ValueError(f'wrong filesystem or UUID (not reformatted): {disk}')
+        return disk, lock
+    except BaseException:
+        lock.close()
+        raise
 
 
 def serial_readiness(text, source):
@@ -171,6 +229,43 @@ def q800_readiness(text, source, catalog_apps=None):
 
 def serial_problems(text):
     return re.findall(r'(?:Dross/m68k: (?:KERNEL PANIC|(?:user|kernel) fault)|panic on cpu \d+:|crash: pid \d+)[^\n]*', text, re.MULTILINE)
+
+
+def q800_storage_finished(text):
+    """Proof that init finished its storage and then called the kernel's power-off."""
+    requested = text.rfind('initctl: power-off requested by pid ')
+    if requested == -1:
+        return False
+    drained = text.find(END_DONE, requested)
+    return (drained != -1
+            and text.find(Q800_OFF, drained) > drained
+            and 'storage drain incomplete' not in text[requested:])
+
+
+def q800_request_poweroff(path):
+    # This is the same recovery console the user can type `shutdown` at.
+    # Clear any partly typed command before sending the exact command.
+    with socket.socket(socket.AF_UNIX) as console:
+        console.settimeout(2)
+        console.connect(str(path))
+        for byte in b'\x7f' * 128 + b'shutdown\n':
+            console.sendall(bytes([byte]))
+            time.sleep(.02)
+
+
+def q800_drain(child, serial, console, wait=60):
+    text = serial()
+    # The user may already have requested a shutdown in the recovery console.
+    if not q800_storage_finished(text) and Q800_OFF not in text:
+        q800_request_poweroff(console)
+    deadline = time.monotonic() + wait
+    while True:
+        text = serial()
+        if q800_storage_finished(text):
+            return
+        if Q800_OFF in text or child.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError('the Quadra did not prove a clean storage shutdown')
+        time.sleep(.25)
 
 
 def probe_serial(path):
@@ -199,6 +294,7 @@ def serve(run):
     kind = KINDS[config['kind']]
     direct = kind.get('direct', False)
     stateless = kind['end'] == 'qmp'
+    checked_storage = kind['end'] == 'q800-drain'
     state = {'phase': 'booting', 'status': 'running', 'kind': config['kind'], 'source': config['source'],
              'keeper_pid': os.getpid(), 'started_unix': time.time()}
 
@@ -216,11 +312,21 @@ def serve(run):
     vnc_port = free_port(5900)
     password = ''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(8))
     ssh_port = None
+    disk = disk_lock = audio = None
     if direct:
         os.chmod(run, 0o700)
         console_socket = run/'serial.sock'
         hostlink_socket = run/'host.sock'
-        command = q800_boot_command(image, 'chardev:scc', desktop=True, serial_b='chardev:hostlink')
+        try:
+            if checked_storage:
+                disk, disk_lock = q800_disk(run.parents[2]/'state'/config['kind'])
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            ports.close()
+            update(phase='finished', status='fail', error=f'cannot open q800 disk: {error}', finished_unix=time.time())
+            return
+        audio = 'audio.wav' if kind.get('audio') else None
+        command = q800_boot_command(image, 'chardev:scc', desktop=True, serial_b='chardev:hostlink',
+                                    disk=disk, audio=audio)
         command += ['-chardev', 'socket,id=scc,path=serial.sock,server=on,wait=off,logfile=serial.log',
                     '-chardev', 'socket,id=hostlink,path=host.sock,server=on,wait=off',
                     '-qmp', 'unix:qmp.sock,server=on,wait=off',
@@ -260,6 +366,10 @@ def serve(run):
         if hostlink_socket.exists():
             hostlink_socket.chmod(0o600)
         vm['hostlink'] = str(hostlink_socket)
+        if disk is not None:
+            vm['disk'] = str(disk)
+        if audio is not None:
+            vm['audio'] = str(run/audio)
     save(run/'vm.json', vm)
     os.chmod(run/'vm.json', 0o600)
 
@@ -287,11 +397,15 @@ def serve(run):
         if state['phase'] == 'booting':
             check = q800_readiness if direct else readiness
             done, found = check(text, config['source'], config.get('catalog_apps'))
+            if checked_storage and 'ext4 ready' not in text:
+                done = False
+                found.append('missing: ext4 ready')
             if done:
                 # Give the just-started app time to load fonts and get through its first frame.
                 time.sleep(5)
                 text = serial()
                 done, found = check(text, config['source'], config.get('catalog_apps'))
+                done = done and (not checked_storage or 'ext4 ready' in text)
             done = done and password_set
             failed = [f for f in found if not f.startswith('missing: ')]
             if failed:
@@ -323,6 +437,9 @@ def serve(run):
             found = problems(text) + (serial_problems(text) if direct else [])
             if found != state.get('problems', []):
                 update(problems=found)
+            if checked_storage and Q800_OFF in text:
+                reason = 'ended from inside'
+                break
             if not stateless and END_REQUESTED.search(text):
                 # A user's Restart or Shut Down, or a shell's reboot in the VM: it ends as asked.
                 reason = 'ended from inside'
@@ -334,9 +451,25 @@ def serve(run):
                 reason = 'lifetime'
                 break
     update(phase='stopping', stop_reason=reason or 'QEMU exited')
-    # Desktops end through powerd and reset (-no-reboot); q800 has no disks.
-    end_wait = 10 if stateless else 600 if config['kind'] == 'five-vm' else 180
-    if child.poll() is None and (stateless or not END_REQUESTED.search(serial())):
+    if checked_storage:
+        # Refuse to force-quit a live QEMU process with a mounted disk. Give
+        # the user the console for investigation and allow an explicit retry.
+        while child.poll() is None:
+            try:
+                q800_drain(child, serial, vm['console'])
+                update(end_error=None, end_request='init storage drain, then QMP quit')
+                break
+            except (OSError, RuntimeError) as error:
+                (run/'STOP').unlink(missing_ok=True)
+                update(phase='retained', end_error=str(error), retained_at=time.time())
+                while child.poll() is None and not (run/'STOP').exists():
+                    time.sleep(1)
+                update(phase='stopping', end_error=None)
+        if child.poll() is None:
+            qmp(qmp_socket, 'quit')
+    # The other desktops end through powerd and reset (-no-reboot).
+    end_wait = 10 if stateless or checked_storage else 600 if config['kind'] == 'five-vm' else 180
+    if not checked_storage and child.poll() is None and (stateless or not END_REQUESTED.search(serial())):
         how = request_end(run, kind, vm, config)
         update(end_request=how)
     try:
@@ -351,7 +484,8 @@ def serve(run):
             child.wait()
     text = serial()
     clean = (state.get('end_request') == 'QMP quit (stateless guest)' and child.returncode == 0
-             if stateless else bool(END_REQUESTED.search(text)) and END_DONE in text)
+            if stateless else q800_storage_finished(text) and child.returncode == 0
+            if checked_storage else bool(END_REQUESTED.search(text)) and END_DONE in text)
     # The copies of the build (and a runner's own, such as x86's ESP) go; logs and records stay.
     for path in sorted(image.rglob('*')) if image.exists() else []:
         if path.is_file() and path.suffix not in KEEP_SUFFIXES:
@@ -360,6 +494,8 @@ def serve(run):
     if direct:
         passed = passed and not problems(text) and not serial_problems(text)
     status = 'pass' if passed else 'fail'
+    if disk_lock is not None:
+        disk_lock.close()
     update(phase='finished', status=status, clean_end=clean, runner_exit=child.returncode, finished_unix=time.time())
 
 
@@ -530,9 +666,9 @@ def wait_ready(name, record, out, say):
         if ready:
             save(out/'READY.json', ready)
             return ready
-        if result.get('phase') in ('stopping', 'finished'):
+        if result.get('phase') in ('stopping', 'finished', 'retained'):
             save(out/'result.json', result)
-            raise SystemExit(f'{name}: did not reach readiness: {result.get("error") or result.get("stop_reason")}; '
+            raise SystemExit(f'{name}: did not reach readiness: {result.get("error") or result.get("end_error") or result.get("stop_reason")}; '
                              f'see {host}:{remote}')
         if time.monotonic()-last > 60:
             say(f'{name}: {result.get("phase", "starting")}')
@@ -554,6 +690,10 @@ def where(name, record):
     if vm.get('hostlink'):
         command = shlex.join(['python3', 'desktop/tools/ship.py', '--host', vm['hostlink']])
         lines.append(f'  ship: {command}' + ('' if local else f'   (on {host})'))
+    if vm.get('disk'):
+        lines.append(f'  disk: {host}:{vm["disk"]} (persistent)')
+    if vm.get('audio'):
+        lines.append(f'  audio: {host}:{vm["audio"]} (WAV capture)')
     if vm.get('ssh_port'):
         key = record.get('ssh_key', f'{remote}/ssh-client')
         jump = '' if local else f' -J {host}'
@@ -601,8 +741,11 @@ def ready(record):
 
 def stop(name, record, say):
     host, remote = record['host'], record['remote']
+    before = host_json(host, f'{remote}/result.json') or {}
     on_host(host, f'touch {shlex.quote(remote)}/STOP', check=True)
-    method = ('ending the stateless guest via QMP' if KINDS[record['kind']]['end'] == 'qmp'
+    end = KINDS[record['kind']]['end']
+    method = ('draining the Quadra filesystem before QMP quit' if end == 'q800-drain'
+              else 'ending the stateless guest via QMP' if end == 'qmp'
               else "ending the session as a shell's reboot would")
     say(f'{name}: {method}')
     deadline = time.monotonic()+900
@@ -611,6 +754,9 @@ def stop(name, record, say):
         if result.get('phase') == 'finished':
             save(Path(record['out'])/'result.json', result)
             return result
+        if result.get('phase') == 'retained' and result != before:
+            save(Path(record['out'])/'result.json', result)
+            raise SystemExit(f'{name}: {result.get("end_error")}; left QEMU running at {host}:{remote}')
         if time.monotonic() > deadline:
             raise SystemExit(f'{name}: the session has not ended after 15 minutes; see {host}:{remote}')
         time.sleep(3)

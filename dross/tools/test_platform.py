@@ -1689,6 +1689,45 @@ class VirtualMachines(unittest.TestCase):
         self.assertFalse(vm_session.q800_readiness(text, VM_SHA, ['notepad'])[0])
         self.assertFalse(vm_session.q800_readiness(text + 'crash: pid 9\n', VM_SHA)[0])
 
+    def test_q800_storage_requires_the_drain_before_power_off(self):
+        request = 'initctl: power-off requested by pid 0\n'
+        drain = 'power: disks finished in 30 ms\n'
+        off = vm_session.Q800_OFF + '\n'
+        self.assertTrue(vm_session.q800_storage_finished(request + drain + off))
+        self.assertFalse(vm_session.q800_storage_finished(request + off))
+        self.assertFalse(vm_session.q800_storage_finished(request + off + drain))
+        self.assertFalse(vm_session.q800_storage_finished(drain + request + off))
+        self.assertFalse(vm_session.q800_storage_finished(request + drain + off + request))
+        self.assertFalse(vm_session.q800_storage_finished(request + drain + 'power: storage drain incomplete\n' + off))
+
+    def test_q800_disk_never_formats_an_existing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            disk = store/'data.img'
+            disk.write_bytes(b'not our disk')
+            disk.chmod(0o600)
+            with mock.patch.object(vm_session.subprocess, 'run') as command:
+                with self.assertRaises(ValueError):
+                    vm_session.q800_disk(store)
+                command.assert_not_called()
+            self.assertEqual(disk.read_bytes(), b'not our disk')
+
+    @unittest.skipUnless(shutil.which('mke2fs'), 'requires e2fsprogs')
+    def test_q800_disk_is_persistent_and_exclusive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            disk, lock = vm_session.q800_disk(store)
+            original = disk.stat()
+            with lock:
+                with self.assertRaises(BlockingIOError):
+                    vm_session.q800_disk(store)
+            with mock.patch.object(vm_session.subprocess, 'run') as command:
+                reopened, lock = vm_session.q800_disk(store)
+                lock.close()
+                command.assert_not_called()
+            self.assertEqual(reopened.stat().st_ino, original.st_ino)
+            self.assertEqual(reopened.stat().st_size, vm_session.Q800_DISK_SIZE)
+
     def test_x86_and_riscv_never_run_on_the_mac(self):
         # KVM for x86-vm and vaio-vm, TCG for five-vm: on an x86_64 host, never under TCG on pinkerton.
         for name in ('x86-vm', 'five-vm', 'vaio-vm'):

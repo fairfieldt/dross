@@ -66,13 +66,13 @@ impl Console {
         }
     }
 
-    fn execute(&self, line: &[u8]) -> bool {
+    fn execute(&self, line: &[u8], control: Option<Handle>) -> bool {
         let text = core::str::from_utf8(line).unwrap_or("").trim();
         let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
         match cmd {
             "" => {},
             "uname" => self.write(b"Dross m68k 68040 QEMU Quadra 800 (shared kernel)\n"),
-            "help" => self.write(b"Commands: help, uname, echo TEXT, sleep, check, restart\n"),
+            "help" => self.write(b"Commands: help, uname, echo TEXT, sleep, check, restart, shutdown\n"),
             "echo" => {
                 self.write(arg.as_bytes());
                 self.write(b"\n");
@@ -95,6 +95,17 @@ impl Console {
                 self.write(b"leaving console service; init will restart it\n");
                 return false;
             },
+            "shutdown" if arg.is_empty() => {
+                // Only the local recovery console exposes this action. The
+                // host deployment protocol deliberately has no reset op.
+                let request = initctl::Request { op: initctl::Op::Reset, power_off: true, name: String::new() };
+                if let Some(channel) = control.and_then(|h| initctl_connect(h, &request)) {
+                    let _ = sys::close(channel);
+                    self.write(b"shutdown requested; waiting for init to finish disks\n");
+                } else {
+                    self.write(b"shutdown request failed\n");
+                }
+            }
             _ => self.write(b"unknown command\n"),
         }
         true
@@ -110,7 +121,8 @@ fn main(boot: Handle) -> i32 {
     let console = Console { ctrl: (page + A_CTRL) as *const u8, data: (page + A_DATA) as *mut u8 };
     // The host transport only runs when init wires both ends into this service; an older boot graph
     // still has the serial A recovery shell.
-    if let (Some(control), Some(images)) = (boot.handle("control"), boot.handle("images")) {
+    let control = boot.handle("control");
+    if let (Some(control), Some(images)) = (control, boot.handle("images")) {
         thread::state_stack(32 << 10);
         let spawned = thread::spawn(u64::MAX, move || hostlink(page, control, images));
         if let Ok(thread) = spawned {
@@ -140,7 +152,7 @@ fn main(boot: Handle) -> i32 {
         match byte {
             b'\n' | b'\r' => {
                 console.write(b"\n");
-                let keep = console.execute(&line[..len]);
+                let keep = console.execute(&line[..len], control);
                 len = 0;
                 if !keep {
                     STOP.store(true, Ordering::Release);

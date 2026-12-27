@@ -2781,7 +2781,8 @@ def stop(name):
         return reconcile_vaio_guardian_qualify(name, session)
     if session.get('run') == 'vm':
         state = vm().stop(name, session, say)
-        end = 'clean end' if vm().KINDS[session['kind']]['end'] == 'qmp' else 'clean end through powerd'
+        method = vm().KINDS[session['kind']]['end']
+        end = {'qmp': 'clean end', 'q800-drain': 'checked disk shutdown'}.get(method, 'clean end through powerd')
         say(f'{name}: stopped ({state.get("status")}; {end}: {state.get("clean_end")}; '
             f'{state.get("end_request") or state.get("stop_reason")})')
         return
