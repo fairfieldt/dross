@@ -30,7 +30,7 @@ For example:
 ```sh
 python3 desktop/tools/ship.py --host "$HOST_SOCK" --restart q800-input
 python3 desktop/tools/ship.py --host "$HOST_SOCK" --restart q800-input --remove
-python3 desktop/tools/ship.py --host "$HOST_SOCK" notepad
+python3 desktop/tools/ship.py --host "$HOST_SOCK" oscar-notepad
 ```
 
 The last command uploads a build for the next launch of Notepad. The host socket

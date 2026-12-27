@@ -243,7 +243,8 @@ fn read_slice(ctrl: *mut u8, data: *mut u8, out: &mut [u8]) -> bool {
 
 /// Streams an image straight into its backing Memory mapping, one ESCC RX byte per loop.
 fn read_image(ctrl: *mut u8, data: *mut u8, base: *mut u8, len: usize) -> bool {
-    let started = sys::clock();
+    let mut last_progress = sys::clock();
+    let mut observed = 0;
     let mut checks = 0u32;
     let mut offset = 0usize;
     while offset < len {
@@ -257,8 +258,14 @@ fn read_image(ctrl: *mut u8, data: *mut u8, base: *mut u8, len: usize) -> bool {
                 break;
             }
             checks = checks.wrapping_add(1);
-            if checks & 0xfff == 0 && sys::clock().saturating_sub(started) > 10_000_000_000 {
-                return false;
+            if checks & 0xfff == 0 {
+                let now = sys::clock();
+                if offset != observed {
+                    observed = offset;
+                    last_progress = now;
+                } else if now.saturating_sub(last_progress) > 10_000_000_000 {
+                    return false;
+                }
             }
             core::hint::spin_loop();
         }
