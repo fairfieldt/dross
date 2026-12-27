@@ -103,6 +103,31 @@ class Catalog(unittest.TestCase):
                 if step.command[0] == 'sh' or step.command[0] == sys.executable:
                     self.assertTrue((DROSS / step.command[1]).is_file(), step.command)
 
+    def test_m68k_build_with_desktop_without_toolkit(self):
+        import tempfile
+        from unittest import mock
+        target = app_catalog.native_target('m68k')
+        self.assertEqual(Path(target[target.index('--target') + 1]), DROSS / 'm68k/toolchain/m68040-dross.json')
+        environment = app_catalog.native_environment('m68k')
+        self.assertEqual(environment['RUSTUP_TOOLCHAIN'], app_catalog.M68K_TOOLCHAIN)
+        self.assertEqual(environment['RUSTC_WRAPPER'], str(DROSS / 'm68k/toolchain/rustc-wrapper.sh'))
+        shipped = app_catalog.platform('q800')
+        own = {'oscar-session': ['-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-session']}
+        calls = []
+        with tempfile.TemporaryDirectory() as folder:
+            env = {'CARGO_TARGET_DIR': folder, 'CARGO_ENCODED_RUSTFLAGS': 'caller-flags'}
+            paths = app_catalog.build('q800', environment=env, desktop=own, run=lambda command, **kwargs: calls.append((command, kwargs)))
+            for program in [*shipped.programs, 'oscar-session']:
+                self.assertEqual(paths[program], Path(folder) / 'm68040-dross/release' / program)
+            self.assertEqual(len(calls), len(shipped.programs) + 1)
+            for command, kwargs in calls:
+                self.assertIn(str(DROSS / 'm68k/toolchain/m68040-dross.json'), command)
+                self.assertEqual(kwargs['env']['CARGO_ENCODED_RUSTFLAGS'], 'caller-flags')
+                self.assertEqual(kwargs['env']['RUSTUP_TOOLCHAIN'], app_catalog.M68K_TOOLCHAIN)
+            with mock.patch.dict(app_catalog.os.environ, {'CARGO_TARGET_DIR': folder}):
+                self.assertEqual(app_catalog.desktop_recipe('oscar-session', own['oscar-session'], 'm68k').output,
+                                 Path(folder) / 'm68040-dross/release/oscar-session')
+
     def test_one_source_and_feature_set_per_program(self):
         # Architectures differ only in target and toolchain, never in what is built.
         for program in app_catalog.NATIVE_CARGO | app_catalog.LINUX_CARGO:
