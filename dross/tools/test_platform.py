@@ -1733,8 +1733,28 @@ class VirtualMachines(unittest.TestCase):
             vm_session.finalize_q800_wave(path)
             self.assertEqual(path.read_bytes(), finalized)
 
-    @unittest.skipUnless(shutil.which('mke2fs'), 'requires e2fsprogs')
+    def test_q800_never_uses_android_formatter_from_path(self):
+        with mock.patch.object(vm_session.sys, 'platform', 'linux'):
+            with mock.patch.object(vm_session.shutil, 'which', side_effect={'mkfs.ext4': None, 'mke2fs': '/android/mke2fs'}.get):
+                with self.assertRaisesRegex(FileNotFoundError, 'mkfs.ext4 from e2fsprogs'):
+                    vm_session.ext4_formatter()
+
+    def test_q800_uses_homebrew_ext4_when_not_on_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp)/'sbin/mkfs.ext4'
+            tool.parent.mkdir()
+            tool.touch(mode=0o700)
+            with mock.patch.object(vm_session.sys, 'platform', 'darwin'):
+                with mock.patch.object(vm_session.shutil, 'which', side_effect={'brew': '/brew'}.get):
+                    with mock.patch.object(vm_session.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, tmp+'\n')) as run:
+                        self.assertEqual(vm_session.ext4_formatter(), str(tool))
+                        run.assert_called_once_with(['/brew', '--prefix', 'e2fsprogs'], text=True, capture_output=True, timeout=10)
+
     def test_q800_disk_is_persistent_and_exclusive(self):
+        try:
+            vm_session.ext4_formatter()
+        except FileNotFoundError:
+            self.skipTest('requires e2fsprogs')
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp)
             disk, lock = vm_session.q800_disk(store)

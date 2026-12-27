@@ -39,7 +39,7 @@ is local to that QEMU session; uploaded builds are lost at shutdown. Files and
 settings persist on the data disk.
 
 To build locally on macOS/arm64, use Rust/Cargo for xtask, Python 3.12+, Xcode,
-CMake, Ninja, GNU `m68k-elf-gcc` and binutils, `mke2fs` (e2fsprogs), and QEMU
+CMake, Ninja, GNU `m68k-elf-gcc` and binutils, `mkfs.ext4` (e2fsprogs), and QEMU
 with the `q800` machine.
 The patched compiler uses this exact dated Rust distribution:
 

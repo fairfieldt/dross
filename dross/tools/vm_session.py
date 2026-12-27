@@ -171,6 +171,20 @@ def q800_boot_command(image, serial, initrd='boot.bundle', desktop=False, serial
     return command
 
 
+def ext4_formatter():
+    # Do not use an arbitrary mke2fs from PATH. Android platform-tools ships
+    # a program with that name which can hang at startup on this Mac.
+    if tool := shutil.which('mkfs.ext4'):
+        return tool
+    if sys.platform == 'darwin' and (brew := shutil.which('brew')):
+        prefix = subprocess.run([brew, '--prefix', 'e2fsprogs'], text=True, capture_output=True, timeout=10)
+        if prefix.returncode == 0 and prefix.stdout.strip():
+            tool = Path(prefix.stdout.strip())/'sbin/mkfs.ext4'
+            if tool.is_file() and os.access(tool, os.X_OK):
+                return str(tool)
+    raise FileNotFoundError('mkfs.ext4 from e2fsprogs is required to create the Quadra disk')
+
+
 def q800_disk(store):
     """Return the per-host ext4 image and its keeper lock, creating it once."""
     import fcntl
@@ -193,10 +207,10 @@ def q800_disk(store):
                     (root/folder).mkdir()
                 new_disk = temp/'data.img'
                 new_disk.touch(mode=0o600, exist_ok=False)
-                subprocess.run(['mke2fs', '-q', '-F', '-t', 'ext4', '-b', '4096',
+                subprocess.run([ext4_formatter(), '-q', '-F', '-t', 'ext4', '-b', '4096',
                                 '-U', Q800_DISK_UUID, '-L', 'dross-q800', '-J', 'size=16',
                                 '-O', '^orphan_file,^metadata_csum_seed', '-E', 'lazy_itable_init=0,lazy_journal_init=0',
-                                '-d', root, new_disk, '256M'], check=True)
+                                '-d', root, new_disk, '256M'], check=True, timeout=60, stdin=subprocess.DEVNULL)
                 # Link, rather than replace: even if something created the
                 # destination during formatting, don't overwrite it.
                 os.link(new_disk, disk, follow_symlinks=False)
@@ -344,7 +358,7 @@ def serve(run):
         try:
             if checked_storage:
                 disk, disk_lock = q800_disk(run.parents[2]/'state'/config['kind'])
-        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             ports.close()
             update(phase='finished', status='fail', error=f'cannot open q800 disk: {error}', finished_unix=time.time())
             return
