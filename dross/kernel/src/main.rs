@@ -25,6 +25,9 @@ mod generic_timer;
 #[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64/cpu.rs"]
 mod cpu;
+#[cfg(target_arch = "m68k")]
+#[path = "arch/m68k/cpu.rs"]
+mod cpu;
 #[cfg(target_arch = "riscv64")]
 #[path = "arch/riscv64/cpu.rs"]
 mod cpu;
@@ -47,6 +50,9 @@ mod heap;
 #[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64/interrupts.rs"]
 mod interrupts;
+#[cfg(target_arch = "m68k")]
+#[path = "arch/m68k/interrupts.rs"]
+mod interrupts;
 #[cfg(target_arch = "riscv64")]
 #[path = "arch/riscv64/interrupts.rs"]
 mod interrupts;
@@ -59,7 +65,7 @@ mod interrupts;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/iommu.rs"]
 mod iommu;
-#[cfg(any(target_arch = "riscv64", target_arch = "x86"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "x86", target_arch = "m68k"))]
 #[path = "platform/fdt/iommu.rs"]
 mod iommu;
 #[cfg(target_arch = "aarch64")]
@@ -68,6 +74,9 @@ mod iommu;
 mod ipc;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/irq.rs"]
+mod irq;
+#[cfg(target_arch = "m68k")]
+#[path = "platform/q800/irq.rs"]
 mod irq;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/ioapic.rs"]
@@ -102,6 +111,9 @@ mod physical_dma;
 mod object;
 #[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64/paging.rs"]
+mod paging;
+#[cfg(target_arch = "m68k")]
+#[path = "arch/m68k/paging.rs"]
 mod paging;
 #[cfg(target_arch = "riscv64")]
 #[path = "arch/riscv64/paging.rs"]
@@ -138,6 +150,9 @@ mod time;
 #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
 #[path = "platform/fdt/time.rs"]
 mod time;
+#[cfg(target_arch = "m68k")]
+#[path = "platform/q800/time.rs"]
+mod time;
 #[cfg(target_arch = "x86")]
 #[path = "platform/pc/time.rs"]
 mod time;
@@ -147,6 +162,9 @@ mod arch;
 mod platform;
 #[cfg(target_arch = "riscv64")]
 #[path = "platform/rv64/mod.rs"]
+mod board;
+#[cfg(target_arch = "m68k")]
+#[path = "platform/q800/mod.rs"]
 mod board;
 #[cfg(target_arch = "aarch64")]
 #[path = "platform/aarch64/mod.rs"]

@@ -13,13 +13,12 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from vm_session import Q800_PROMPT, Q800_UNAME, q800_boot_command, serial_readiness
+from vm_session import Q800_PROMPT, Q800_UNAME, q800_boot_command, serial_readiness, serial_problems
 
 
 class Guest:
     def __init__(self, image, initrd):
-        self.command = q800_boot_command(image, 'stdio')
-        self.command[self.command.index('-initrd') + 1] = initrd
+        self.command = q800_boot_command(image, 'stdio', initrd)
         self.transcript = b''
         self.offset = 0
 
@@ -67,6 +66,14 @@ class Guest:
         self.process.stdin.write(data)
         self.process.stdin.flush()
 
+    def type_command(self, command):
+        # Handshake with the shell's echo; the SCC has one receive byte.
+        for char in command:
+            self.send(char.encode())
+            self.expect(char)
+        self.send(b'\n')
+        self.expect('\n')
+
 
 def replace_entry(elf, instruction):
     """Patch the first instruction in a disposable copy, not the shipped task."""
@@ -85,6 +92,36 @@ def main():
     parser.add_argument('image', type=Path, help='q800 xtask image directory')
     image = parser.parse_args().image.resolve()
     manifest = json.loads((image / 'image.json').read_text())
+    if manifest['profile'] == 'q800-shared':
+        with Guest(image, image / 'boot.bundle') as guest:
+            guest.expect('Dross/m68k: shared kernel on QEMU Quadra 800 (68040)\n')
+            guest.expect(f'DROSS_SOURCE_SHA={manifest["source"]}\n')
+            guest.expect('boot ok: 68040 shared scheduler starting init\n')
+            guest.expect('q800-console: native serial shell ready\n' + Q800_PROMPT)
+            if 'init: all checks passed\n' not in guest.text:
+                guest.expect('init: all checks passed\n')
+            guest.type_command('uname')
+            guest.expect(Q800_UNAME)
+            ready, problems = serial_readiness(guest.text, manifest['source'])
+            if not ready:
+                raise RuntimeError(f'serial readiness failed: {problems}')
+            guest.type_command('echo shared-q800')
+            guest.expect('shared-q800\n' + Q800_PROMPT)
+            guest.type_command('sleep')
+            guest.expect('timer woke a sleeping native task\n' + Q800_PROMPT)
+            guest.type_command('check')
+            guest.expect('native 64-bit atomics passed\n' + Q800_PROMPT)
+            guest.type_command('restart')
+            guest.expect('leaving console service; init will restart it\n')
+            guest.expect('q800-console: native serial shell ready\n' + Q800_PROMPT)
+            if 'init: service q800-console: start 2\n' not in guest.text:
+                guest.expect('init: service q800-console: start 2\n')
+            guest.type_command('echo after-restart')
+            guest.expect('after-restart\n' + Q800_PROMPT)
+            if problems := serial_problems(guest.text):
+                raise RuntimeError(f'shared kernel/service fault: {problems}')
+        print('q800 shared smoke: PASS (Dross kernel, init, interactive native task, timer wake)')
+        return
     if manifest['profile'] != 'q800-serial':
         parser.error('expected a q800 image')
     initrd = image / 'init.elf'
@@ -95,10 +132,7 @@ def main():
         guest.expect('Dross/m68k: MMU on; entering user mode at 0x10000000\n')
         guest.expect('q800-init: serial shell ready (type help)\n' + Q800_PROMPT)
         guest.send(b'uname\n')
-        guest.expect(Q800_UNAME.removeprefix(Q800_PROMPT))
-        ready, problems = serial_readiness(guest.text, manifest['source'])
-        if not ready:
-            raise RuntimeError(f'serial readiness failed: {problems}')
+        guest.expect("uname\nDross m68k 68040 QEMU Quadra 800\n" + Q800_PROMPT)
         guest.send(b'check\r\n')
         guest.expect('copyin rejected kernel, SCC and stack-guard addresses; unknown syscall rejected\n' + Q800_PROMPT)
         # Include a delete and CRLF, then require the result on its own line

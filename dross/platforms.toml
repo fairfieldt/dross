@@ -29,6 +29,10 @@ wrap = "nice -n 10"
 jobs = 12
 
 # Files no step can build, by hash. Each lands at the path named here, under its input's directory in cache/.
+[inputs.q800-llvm.files]
+"rust-llvm.tar.gz" = "f15ea9d54de3e892a3e5912ec6fa20f6cec75b28eb5dfff811af91e4f0561f5f"
+"m68k-ccr.patch" = "fa80c5258349b44b6282768ed1a6b6f5645ef6fed5fce4427b11db762ea5cb9a"
+
 [inputs.quake]
 files = { "id1/pak0.pak" = "35a9c55e5e5a284a159ad2a62e0e8def23d829561fe2f54eb402dbc0a9a946af" }
 
@@ -278,7 +282,7 @@ vm = { host = "voyage.tdf.sh", kind = "vaio-vm" }  # KVM; SSH over QEMU's usb-ne
 ssh_key = "unix/target/i586/test-client"   # unix/build.py's test client: the image's root authorized_keys
 
 [targets.q800]
-description = "Motorola 68040 native serial bring-up on QEMU Quadra 800 (TCG on pinkerton)"
+description = "Motorola 68040 Dross and a native serial service on QEMU Quadra 800 (TCG on pinkerton)"
 builder = "pinkerton"
 image = "q800"
 install = "none"

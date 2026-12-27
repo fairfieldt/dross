@@ -2,6 +2,12 @@ use std::fmt::Write;
 
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "m68k" {
+        println!("cargo:rustc-link-arg-bins=-T{dir}/m68k.ld");
+        println!("cargo:rerun-if-changed=m68k.ld");
+        println!("cargo:rerun-if-env-changed=DROSS_SOURCE_SHA");
+        return;
+    }
     if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "riscv64" {
         println!("cargo:rustc-link-arg-bins=-T{dir}/rv64.ld");
         println!("cargo:rerun-if-changed=rv64.ld");

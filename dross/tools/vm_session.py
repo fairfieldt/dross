@@ -36,7 +36,7 @@ HERE = Path(__file__).resolve()
 # other runners make a run directory of their own (RUN_DIRECTORY in their output).
 KINDS = {
     'q800': {'serial': True, 'end': 'qmp', 'ready_seconds': 30, 'log': True,
-             'files': ['kernel.elf', 'init.elf'], 'nice': 10},
+             'files': ['kernel.elf', 'boot.bundle'], 'nice': 10},
     'x86-vm': {'runner': 'desktop/tools/run-x86-vm.py', 'catalog': 'x86-vm', 'end': 'ssh', 'ready_seconds': 300,
                'files': ['DROSS.EFI', 'esp.img', 'data.img', 'init.conf', 'manifest.json']},
     'aarch64': {'runner': 'aarch64/run-desktop.py', 'catalog': 'aarch64', 'end': 'ssh', 'ready_seconds': 300,
@@ -144,14 +144,14 @@ def readiness(text, source, catalog_apps=None):
 
 
 Q800_PROMPT = 'dross-q800> '
-Q800_UNAME = 'dross-q800> uname\nDross m68k 68040 QEMU Quadra 800\ndross-q800> '
+Q800_UNAME = 'Dross m68k 68040 QEMU Quadra 800 (shared kernel)\ndross-q800> '
 
 
-def q800_boot_command(image, serial):
+def q800_boot_command(image, serial, initrd='boot.bundle'):
     """QEMU's ROM-free Quadra 800 entry; serial is the modem port backend."""
     return ['qemu-system-m68k', '-M', 'q800', '-cpu', 'm68040', '-accel', 'tcg', '-m', '32M',
             '-display', 'none', '-monitor', 'none', '-serial', serial, '-serial', 'null',
-            '-nic', 'none', '-no-reboot', '-kernel', image/'kernel.elf', '-initrd', image/'init.elf']
+            '-nic', 'none', '-no-reboot', '-kernel', image/'kernel.elf', '-initrd', image/initrd]
 
 
 def serial_readiness(text, source):
@@ -161,16 +161,18 @@ def serial_readiness(text, source):
 
 
 def serial_problems(text):
-    return re.findall(r'^Dross/m68k: (?:KERNEL PANIC|(?:user|kernel) fault)[^\n]*', text, re.MULTILINE)
+    return re.findall(r'(?:Dross/m68k: (?:KERNEL PANIC|(?:user|kernel) fault)|panic on cpu \d+:|crash: pid \d+)[^\n]*', text, re.MULTILINE)
 
 
 def probe_serial(path):
     """Exercise both directions of the SCC before giving a session to its user."""
-    expected = Q800_UNAME.removeprefix(Q800_PROMPT).encode()
+    expected = Q800_UNAME.encode()
     with socket.socket(socket.AF_UNIX) as console:
         console.settimeout(2)
         console.connect(str(path))
-        console.sendall(b'uname\n')
+        for byte in b'uname\n':
+            console.sendall(bytes([byte]))
+            time.sleep(.02)  # one-byte SCC receive register
         received = b''
         deadline = time.monotonic() + 2
         while expected not in received.replace(b'\r\n', b'\n'):

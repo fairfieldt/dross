@@ -1,77 +1,68 @@
-# Status of the shared-kernel port
+# Qualifying the local 68040 toolchain
 
-`q800` still runs the GNU hardware bring-up in this directory, **not**
-`dross/kernel` or `user/init`. Do not select the Rust target for the managed image
-on the strength of the GNU boot or a successful `cargo check`.
+The managed image is the shared Dross kernel plus the regular native `init`.
+The GNU image survives separately as a hardware fixture (`cargo xtask image
+q800 --test …`). That image alone does not test the Rust compiler or runtime.
 
-## Compiler gate
+## Compiler
 
-On Pinkerton (QEMU 11.1.0, GNU m68k ELF GCC 16.2.0), this test of the **shared**
-`pmm::Frames` allocator returned `0x1000`, a frame that was never released:
+Vanilla Rust/LLVM at optimization level 3 returned an incorrect physical
+address in Dross's `pmm::Frames` on QEMU 11.1.0. The test released frames
+33–125, reserved 124–125, and expected its first allocation at `0x21000`.
+It got `0x1000`, a frame never released, on the 2026-11-01 and 2026-12-26
+nightlies and on unpatched 2026-12-12. This was not a virtual-memory setup
+failure: the probe printed the wrong value using GNU startup and serial code
+before enabling the MMU.
 
-```rust
-use pmm::{FRAME, Frames};
+The port builds the exact `llvm-project` revision used by
+`nightly-2026-12-12`, with two narrowly scoped fixes:
 
-let mut bits = [0; Frames::words_for(128 * FRAME)];
-let mut frames = Frames::new(&mut bits);
-frames.release(33 * FRAME, 126 * FRAME);
-frames.reserve(124 * FRAME, 126 * FRAME);
-assert_eq!(frames.free_frames(), 91);
-assert_eq!(frames.alloc(1, FRAME, u64::MAX), Some(0x21000));
-```
+- [LLVM e7dd336](https://github.com/llvm/llvm-project/commit/e7dd336e0f7884c34108a1e722205a16c3f5307b),
+  preserving the condition register across physical-register copies when live.
+  Previously a `move.l` overwrote `cmpi.b`'s flags before `bne` in the allocator.
+- [`frame-index.patch`](toolchain/frame-index.patch), preventing the M68k
+  selector from accepting a dynamic index with a frame base when it cannot
+  emit both. On the uncorrected build the boot-bundle parser repeatedly loaded
+  the first byte of a 56-byte stack buffer instead of indexing it; this was
+  visible in the installed kernel's disassembly and boot transcript.
 
-The probe called this allocator from a freestanding Rust function, using the
-GNU reset/SCC routines from this directory so it did not depend on a Rust panic
-formatter, trap setup, or MMU. The CPU was `m68040` with QEMU `-M q800 -accel tcg`.
-It compared and printed the allocator's return value before ever using it as an
-address. With `-C target-cpu=M68040 -C code-model=large -C codegen-units=1`:
+`platforms.toml` pins the source archive and upstream patch by SHA-256.
+`toolchain/llvm.py` goes through `tools/pinned.py`, then builds the dylib under
+`target/q800-llvm`. The versioned Cargo output and stamp incorporate the
+in-tree patch hash. The Rust wrapper loads the rebuilt LLVM for this build
+only, without replacing or patching the installed toolchain. A cold build
+requires Xcode, CMake and Ninja, and takes several minutes on Pinkerton.
+Nothing is published upstream.
 
-| Rust toolchain | Optimization | q800 result |
-|---|---|---|
-| `nightly-2026-11-01` (`f9ceb4a4d`, LLVM 23.1.4) | 3 | `0x1000`, wrong |
-| installed nightly (`cb1dc3302`, LLVM 23.1.7) | 3 | `0x1000`, wrong |
-| `nightly-2026-12-26` (`6f5af70d5`, LLVM 23.1.8) | 3 | `0x1000`, wrong |
-| `nightly-2026-11-01` | 0 | `0x21000`, expected for this case |
-
-The latest compiler was tested with `core` and `compiler_builtins` built
-directly from its matching `rust-src`, after Cargo could not resolve an
-unrelated registry dependency for `-Z build-std`. The `pmm` host suite passed.
-The optimized m68k `Frames::alloc_between` disassembly has a `move.l`
-overwriting the condition flags between `cmpi.b` and `bne`, consistent with
-LLVM's [M68k CCR preservation issue](https://github.com/llvm/llvm-project/issues/213564).
-Size optimization, different register allocation, and selecting M68020 or
-M68060 for code generation did not pass the probe. Optimization level 0
-is not qualified: `-C llvm-args=-verify-machineinstrs` rejects both `core` and
-`compiler_builtins` at that level on the two installed development nightlies.
-This is not a claim about every possible compiler or code layout.
-
-## Atomic and architecture requirements
-
-For the actual shared kernel and native init, reproduce the next missing
-pieces from `dross/` (requires the pinned nightly's `rust-src`):
+From `dross/`, after installing the dated nightly with `rust-src`:
 
 ```sh
-export RUSTFLAGS='-C target-cpu=M68040 -C linker=m68k-elf-gcc'
-for package in dross init; do
-    cargo +nightly-2026-11-01 check --locked --release \
-      -p "$package" --target m68k-unknown-none-elf \
-      -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem
-done
+python3 m68k/toolchain/llvm.py             # also run on first image build
+python3 m68k/toolchain/test-pmm.py         # expects 0x21000 under QEMU q800
 ```
 
-The stock target only offers 8-, 16- and 32-bit atomics; the kernel and
-`dross-rt` both import `AtomicU64`. Setting `max-atomic-width: 64` in a copy of
-the target JSON lets Rust compile a small 64-bit atomic test, but generates
-unresolved `__atomic_fetch_add_8` and `__atomic_compare_exchange_8` calls on
-this freestanding GNU toolchain. Do not claim atomicity from the target JSON
-alone; a real implementation must cover the operations and execution contexts
-that use them.
+This qualifies optimized Dross code on the pinned compiler, not the m68k
+backend for arbitrary Rust. In particular, q800 uses the integral 100 Hz
+conversion instead of the generic 128-bit multiply/divide clock path, which
+gave badly delayed deadlines after a few seconds on this backend.
 
-First qualify a compiler/runtime on the actual CPU model, including optimized
-allocator and atomic tests. Then add an m68k backend to the **shared** kernel
-and runtime: separate SRP/URP and 7:7:6 page-table walks (the common mapping code
-currently assumes equal index widths), context switching and trap/return, a
-scheduler timer and SCC console, a 32-bit VA layout, and ELF32/MSB native
-loading. The handoff milestone is the shared scheduler launching native Dross
-tasks, including init, with an interactive serial command on q800. The GNU
-hardware bring-up remains useful for isolating board failures from those steps.
+## Runtime and architecture
+
+The stock Rust target only reports atomics up to 32 bits. The Dross target
+enables the 64-bit types and links actual 68040 CAS2 implementations of LLVM's
+8-byte atomic libcalls. They work in supervisor and user mode and do not mask
+interrupts or require privileged state. They assume writable atomic storage
+and the supported uncached uniprocessor; the console's `check` runs optimized
+Rust fetch-add (including a low-word carry), failed/successful CAS, and load.
+The timer uses the same runtime in the kernel.
+
+The board delegates only the SCC page. The rest is shared Dross process,
+IPC, native launch and service supervision: separate SRP/URP roots,
+temporary validated copyin/out mappings, ELF32/MSB, context switches and
+VIA1 timer IRQs. Handle arrays and native spawn requests remain little-endian
+on the wire; m68k native syscall argument registers and the startup stack
+use the processor's big-endian convention.
+
+The shared smoke checks `uname`, `echo`, timer wake, atomics, console exit and
+init starting its replacement with the same grant. The GNU smoke separately
+checks privilege/MMU and ELF behavior. See the [Quadra runbook](README.md).

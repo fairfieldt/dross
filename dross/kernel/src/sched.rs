@@ -496,8 +496,8 @@ pub fn spawn_owned(
         process.account.clone(),
     )? });
     // 32-bit x86 passes arguments on the stack: the entry function finds its one where a caller would have put it.
-    #[cfg(target_arch = "x86")]
-    memory.write(size - arch::ENTRY_ARGUMENT, &arg.to_le_bytes())?;
+    #[cfg(target_pointer_width = "32")]
+    memory.write(size - arch::ENTRY_ARGUMENT, &arg.to_ne_bytes())?;
     let base = process.aspace.map(
         memory.clone(),
         0,

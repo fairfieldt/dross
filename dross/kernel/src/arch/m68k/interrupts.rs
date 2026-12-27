@@ -236,7 +236,8 @@ pub extern "C" fn m68k_trap(f: &mut Frame) {
         f.regs[reg::TLS] = tls;
         crate::sched::observe_user_tls(tls);
     }
-    let vector = u32::try_from(f.vector).unwrap_or(u32::MAX);
+    // parse_cpu_frame extracts only the vector bits of a u16 CPU frame word.
+    let vector = f.vector as u32;
     match vector {
         // Spurious interrupt: acknowledge by doing nothing.
         24 => {}
@@ -270,7 +271,16 @@ pub extern "C" fn m68k_trap(f: &mut Frame) {
         crate::trap::return_to_user(f);
         crate::cpu::this().user_tls = f.regs[reg::TLS] as u32;
     } else {
-        crate::sched::preempt_point();
+        unsafe extern "C" {
+            fn m68k_trap_entry();
+        }
+        // An IPL6 interrupt can land at the first instruction of a synchronous
+        // trap, before it masks interrupts and snapshots USP. A context switch
+        // here would lose the outer trap's live USP. Defer scheduling until
+        // the outer trap completes; timer deadlines were still processed above.
+        if f.regs[reg::PC] != m68k_trap_entry as *const () as u64 {
+            crate::sched::preempt_point();
+        }
     }
 }
 

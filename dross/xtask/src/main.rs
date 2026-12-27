@@ -22,7 +22,7 @@ const USAGE: &str = "usage: cargo xtask build|install|run|stop|status TARGET   (
   deck     Steam Deck desktop, DIR/DROSS.EFI: deck/build-desktop.py with ARGS (--check --quake-data DIR: the GPU
            checks and Quake's timedemo)
            full named SD: -- --sd-data --boot-return-policy FILE (plus desktop inputs)
-  q800     Motorola 68040 serial bring-up on QEMU Quadra 800: DIR/kernel.elf and DIR/init.elf
+  q800     Motorola 68040 Dross on QEMU Quadra 800: DIR/kernel.elf and DIR/boot.bundle (--test: GNU hardware smoke)
   five     HiFive Unmatched desktop, the one desktop graph: kernel.Image and desktop.bundle from
            rv64/build-graph.py --platform five. --quake-data DIR (pak0.pak); ARGS go to rv64/build-graph.py
   five-vm  Five's desktop graph on QEMU virt (rv64/build-graph.py --platform five-vm): kernel.Image, desktop.bundle and
@@ -344,10 +344,16 @@ fn sha256(path: &Path) -> Result<String> {
 
 fn q800(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     use dross_abi::{Error, sys};
-    if b.o.test || !b.o.rest.is_empty() || b.o.init_conf.is_some() || b.o.browser.is_some()
+    if !b.o.rest.is_empty() || b.o.init_conf.is_some() || b.o.browser.is_some()
         || b.o.quake_data.is_some() || b.o.gpu_check || b.o.quake_timedemo
     {
-        return Err("q800 accepts only --out and --source".into());
+        return Err("q800 accepts only --out, --source and --test".into());
+    }
+    if !b.o.test {
+        let out = b.o.out.display().to_string();
+        let source = b.o.source.clone();
+        b.run("./m68k/build-shared.sh", &[&out], &[("DROSS_SOURCE_SHA", &source)])?;
+        return Ok((json!("q800-shared"), ["kernel.elf", "boot.bundle"].map(|f| b.o.out.join(f)).to_vec()));
     }
     // Bind the GNU m68k kernel and boot task to the shared ABI's numbers.
     let headers = b.o.out.join("include");

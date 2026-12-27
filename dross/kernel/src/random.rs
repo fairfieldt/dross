@@ -191,8 +191,15 @@ mod hardware {
             _ => "Zkr seed",
             #[cfg(target_arch = "x86")]
             _ => "RDRAND",
+            #[cfg(target_arch = "m68k")]
+            _ => "no hardware entropy",
         }
     }
+
+    #[cfg(target_arch = "m68k")]
+    fn detect() -> u8 { 0 }
+    #[cfg(target_arch = "m68k")]
+    fn word(_: u8) -> Option<u64> { None }
 
     /// The CPUs a 32-bit kernel is for (Pentium to Crusoe) have no entropy instruction; a newer one's RDRAND is
     /// used where a virtual machine shows it.

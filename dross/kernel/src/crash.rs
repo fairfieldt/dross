@@ -91,6 +91,11 @@ pub fn fault_name(f: &Frame) -> &'static str {
     return describe_esr(n);
     #[cfg(target_arch = "riscv64")]
     return describe_cause(n);
+    #[cfg(target_arch = "m68k")]
+    return match n {
+        2 => "access error", 3 => "address error", 4 => "illegal instruction",
+        5 => "divide by zero", 8 => "privilege violation", _ => "exception",
+    };
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     return match n {
         0 => "divide error",

@@ -361,14 +361,14 @@ impl Drop for Process {
 }
 
 fn u16_at(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+    u16::from_ne_bytes(b[o..o + 2].try_into().unwrap())
 }
 fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+    u32::from_ne_bytes(b[o..o + 4].try_into().unwrap())
 }
-#[cfg(not(target_arch = "x86"))]
+#[cfg(not(target_pointer_width = "32"))]
 fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+    u64::from_ne_bytes(b[o..o + 8].try_into().unwrap())
 }
 
 /// Every process there is, if the list can be had without waiting (sched::dump_blocked: never wait on a lock a
@@ -523,40 +523,40 @@ pub fn spawn_supervised_in(
     start_native(prepared, cpu)
 }
 
-/// Where an executable's header and program headers keep what `prepare` reads: ELF64, or ELF32 for 32-bit x86.
+/// Where an executable's header and program headers keep what `prepare` reads: ELF64, or ELF32 for a 32-bit target.
 mod elf {
     use super::{u16_at, u32_at};
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(not(target_pointer_width = "32"))]
     use super::u64_at;
 
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(not(target_pointer_width = "32"))]
     pub const CLASS: u8 = 2;
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(not(target_pointer_width = "32"))]
     pub const HEADER: usize = 64;
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(not(target_pointer_width = "32"))]
     pub const PROGRAM_HEADER: usize = 56;
     /// The entry point, the program headers' offset, and the size and number of them.
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(not(target_pointer_width = "32"))]
     pub fn header(h: &[u8; HEADER]) -> (u64, u64, u64, u64) {
         (u64_at(h, 24), u64_at(h, 32), u16_at(h, 54) as u64, u16_at(h, 56) as u64)
     }
     /// A program header's flags, file offset, address, size in the file and size in memory.
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(not(target_pointer_width = "32"))]
     pub fn segment(ph: &[u8; PROGRAM_HEADER]) -> (u32, u64, u64, u64, u64) {
         (u32_at(ph, 4), u64_at(ph, 8), u64_at(ph, 16), u64_at(ph, 32), u64_at(ph, 40))
     }
 
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     pub const CLASS: u8 = 1;
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     pub const HEADER: usize = 52;
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     pub const PROGRAM_HEADER: usize = 32;
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     pub fn header(h: &[u8; HEADER]) -> (u64, u64, u64, u64) {
         (u32_at(h, 24) as u64, u32_at(h, 28) as u64, u16_at(h, 42) as u64, u16_at(h, 44) as u64)
     }
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     pub fn segment(ph: &[u8; PROGRAM_HEADER]) -> (u32, u64, u64, u64, u64) {
         (u32_at(ph, 24), u32_at(ph, 4) as u64, u32_at(ph, 8) as u64, u32_at(ph, 16) as u64, u32_at(ph, 20) as u64)
     }
@@ -599,7 +599,7 @@ fn notes(image: &Memory, offset: u64, bytes: u64, found: &mut Notes) {
             let described = &note[8..length as usize];
             match (kind, described.len()) {
                 (STACK_NOTE, 4) => {
-                    let stated = u64::from(u32_at(described, 0));
+                    let stated = u64::from(u32::from_le_bytes(described.try_into().unwrap()));
                     if stated != 0 {
                         found.stack = Some(stated.next_multiple_of(4096).max(MIN_MAIN_STACK)).filter(|&stack| stack < STACK_SIZE);
                     }
@@ -660,7 +660,7 @@ fn executable(image: &Memory) -> Result<(u64, u64, u64, u64), Error> {
     image.read(0, &mut hdr).map_err(|_| Error::BadElf)?;
     if &hdr[..4] != b"\x7fELF"
         || hdr[4] != elf::CLASS
-        || hdr[5] != 1
+        || hdr[5] != if cfg!(target_endian = "big") { 2 } else { 1 }
         || u16_at(&hdr, 16) != 2
         || u16_at(&hdr, 18) != crate::arch::ELF_MACHINE
     {
@@ -796,46 +796,55 @@ fn prepare(
         Some(e) => p.handles.lock().insert(e)? as u64,
         None => 0,
     };
-    // 32-bit x86 passes arguments on the stack: the entry function finds its one where a caller would have put it.
-    #[cfg(target_arch = "x86")]
-    stack.write(stack_size - crate::arch::ENTRY_ARGUMENT, &arg.to_le_bytes())?;
-    #[cfg(not(target_arch = "x86"))]
+    // The supported 32-bit C ABIs pass this argument on the stack: the entry function finds its one where a caller would have put it.
+    #[cfg(target_pointer_width = "32")]
+    stack.write(stack_size - crate::arch::ENTRY_ARGUMENT, &arg.to_ne_bytes())?;
+    #[cfg(not(target_pointer_width = "32"))]
     drop(stack);
     prepare_step(3)?;
     Ok((p, entry, arg, stack_size))
 }
 
 #[cfg(feature = "audit-test")]
+fn audit_elf_word(dst: &mut [u8], value: u64) {
+    if dst.len() == 4 {
+        dst.copy_from_slice(&(value as u32).to_ne_bytes());
+    } else {
+        dst.copy_from_slice(&value.to_ne_bytes());
+    }
+}
+
+#[cfg(feature = "audit-test")]
 pub fn audit_prepare() {
     let image = Arc::new(Memory::anonymous(4096, false, false).unwrap());
     let mut elf = [0u8; 128];
-    elf[..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', elf::CLASS, 1]);
-    elf[16..18].copy_from_slice(&2u16.to_le_bytes());
-    elf[18..20].copy_from_slice(&crate::arch::ELF_MACHINE.to_le_bytes());
+    elf[..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', elf::CLASS, if cfg!(target_endian = "big") { 2 } else { 1 }]);
+    elf[16..18].copy_from_slice(&2u16.to_ne_bytes());
+    elf[18..20].copy_from_slice(&crate::arch::ELF_MACHINE.to_ne_bytes());
     // One readable, executable segment: the file's first 128 bytes in a page at 4 MiB.
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(not(target_pointer_width = "32"))]
     {
-        elf[24..32].copy_from_slice(&0x400000u64.to_le_bytes());
-        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
-        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
-        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
-        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
-        elf[68..72].copy_from_slice(&5u32.to_le_bytes());
-        elf[80..88].copy_from_slice(&0x400000u64.to_le_bytes());
-        elf[96..104].copy_from_slice(&128u64.to_le_bytes());
-        elf[104..112].copy_from_slice(&4096u64.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x400000u64.to_ne_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_ne_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_ne_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_ne_bytes());
+        elf[64..68].copy_from_slice(&1u32.to_ne_bytes());
+        elf[68..72].copy_from_slice(&5u32.to_ne_bytes());
+        elf[80..88].copy_from_slice(&0x400000u64.to_ne_bytes());
+        elf[96..104].copy_from_slice(&128u64.to_ne_bytes());
+        elf[104..112].copy_from_slice(&4096u64.to_ne_bytes());
     }
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     {
-        elf[24..28].copy_from_slice(&0x400000u32.to_le_bytes());
-        elf[28..32].copy_from_slice(&52u32.to_le_bytes());
-        elf[42..44].copy_from_slice(&32u16.to_le_bytes());
-        elf[44..46].copy_from_slice(&1u16.to_le_bytes());
-        elf[52..56].copy_from_slice(&1u32.to_le_bytes());
-        elf[60..64].copy_from_slice(&0x400000u32.to_le_bytes());
-        elf[68..72].copy_from_slice(&128u32.to_le_bytes());
-        elf[72..76].copy_from_slice(&4096u32.to_le_bytes());
-        elf[76..80].copy_from_slice(&5u32.to_le_bytes());
+        elf[24..28].copy_from_slice(&0x400000u32.to_ne_bytes());
+        elf[28..32].copy_from_slice(&52u32.to_ne_bytes());
+        elf[42..44].copy_from_slice(&32u16.to_ne_bytes());
+        elf[44..46].copy_from_slice(&1u16.to_ne_bytes());
+        elf[52..56].copy_from_slice(&1u32.to_ne_bytes());
+        elf[60..64].copy_from_slice(&0x400000u32.to_ne_bytes());
+        elf[68..72].copy_from_slice(&128u32.to_ne_bytes());
+        elf[72..76].copy_from_slice(&4096u32.to_ne_bytes());
+        elf[76..80].copy_from_slice(&5u32.to_ne_bytes());
     }
     image.write(0, &elf).unwrap();
     let account = crate::account::Account::new(8 << 20);
@@ -866,16 +875,16 @@ fn audit_toolkit(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
     use dross_abi::layout::{TOOLKIT_BASE, TOOLKIT_ID_NOTE, TOOLKIT_NOTE};
     // Where the header keeps the entry and the count, where the second program header is, and the first's and the
     // second's fields (as audit_shared_segments and audit_stated_stack).
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(not(target_pointer_width = "32"))]
     let (entry_at, count_at, ph_at, offset_at, filesz_at, vaddr_at, memsz_at, width) = (24, 56, 64 + 56, 8, 32, 80, 104, 8);
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     let (entry_at, count_at, ph_at, offset_at, filesz_at, vaddr_at, memsz_at, width) = (24, 44, 52 + 32, 4, 16, 60, 72, 4);
-    let set = |file: &mut [u8], at: usize, value: u64| file[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+    let set = |file: &mut [u8], at: usize, value: u64| audit_elf_word(&mut file[at..at + width], value);
     let note = |kind: u32, identity: &[u8; TOOLKIT_ID_BYTES]| {
         let mut n = [0u8; 12 + 8 + TOOLKIT_ID_BYTES];
-        n[..4].copy_from_slice(&6u32.to_le_bytes());
-        n[4..8].copy_from_slice(&(TOOLKIT_ID_BYTES as u32).to_le_bytes());
-        n[8..12].copy_from_slice(&kind.to_le_bytes());
+        n[..4].copy_from_slice(&6u32.to_ne_bytes());
+        n[4..8].copy_from_slice(&(TOOLKIT_ID_BYTES as u32).to_ne_bytes());
+        n[8..12].copy_from_slice(&kind.to_ne_bytes());
         n[12..18].copy_from_slice(b"Dross\0");
         n[20..].copy_from_slice(identity);
         n
@@ -888,8 +897,8 @@ fn audit_toolkit(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
         set(&mut file, entry_at, address);
         set(&mut file, vaddr_at, address);
         set(&mut file, memsz_at, 128);
-        file[count_at..count_at + 2].copy_from_slice(&2u16.to_le_bytes());
-        file[ph_at..ph_at + 4].copy_from_slice(&4u32.to_le_bytes());
+        file[count_at..count_at + 2].copy_from_slice(&2u16.to_ne_bytes());
+        file[ph_at..ph_at + 4].copy_from_slice(&4u32.to_ne_bytes());
         set(&mut file, ph_at + offset_at, 512);
         set(&mut file, ph_at + filesz_at, notes.len() as u64);
         file[512..512 + notes.len()].copy_from_slice(notes);
@@ -946,17 +955,17 @@ fn audit_stated_stack(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
     use dross_abi::layout::{MIN_MAIN_STACK, STACK_NOTE};
     // The one-segment program with a second program header, PT_NOTE, over `notes` at 512 in the file: where the
     // header keeps the count, where the second program header is, and its offset and size fields.
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(not(target_pointer_width = "32"))]
     let (count_at, ph_at, offset_at, filesz_at, width) = (56, 64 + 56, 8, 32, 8);
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     let (count_at, ph_at, offset_at, filesz_at, width) = (44, 52 + 32, 4, 16, 4);
     let program = |notes: &[u8]| {
         let mut file = [0u8; 1024];
         file[..128].copy_from_slice(elf);
-        file[count_at..count_at + 2].copy_from_slice(&2u16.to_le_bytes());
-        file[ph_at..ph_at + 4].copy_from_slice(&4u32.to_le_bytes());
-        file[ph_at + offset_at..ph_at + offset_at + width].copy_from_slice(&512u64.to_le_bytes()[..width]);
-        file[ph_at + filesz_at..ph_at + filesz_at + width].copy_from_slice(&(notes.len() as u64).to_le_bytes()[..width]);
+        file[count_at..count_at + 2].copy_from_slice(&2u16.to_ne_bytes());
+        file[ph_at..ph_at + 4].copy_from_slice(&4u32.to_ne_bytes());
+        audit_elf_word(&mut file[ph_at + offset_at..ph_at + offset_at + width], 512);
+        audit_elf_word(&mut file[ph_at + filesz_at..ph_at + filesz_at + width], notes.len() as u64);
         file[512..512 + notes.len()].copy_from_slice(notes);
         let image = Memory::anonymous(4096, false, false).unwrap();
         image.write(0, &file).unwrap();
@@ -964,9 +973,9 @@ fn audit_stated_stack(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
     };
     let note = |owner: &[u8; 8], kind: u32, bytes: u32| {
         let mut n = [0u8; 24];
-        n[..4].copy_from_slice(&6u32.to_le_bytes());
-        n[4..8].copy_from_slice(&4u32.to_le_bytes());
-        n[8..12].copy_from_slice(&kind.to_le_bytes());
+        n[..4].copy_from_slice(&6u32.to_ne_bytes());
+        n[4..8].copy_from_slice(&4u32.to_ne_bytes());
+        n[8..12].copy_from_slice(&kind.to_ne_bytes());
         n[12..20].copy_from_slice(owner);
         n[20..24].copy_from_slice(&bytes.to_le_bytes());
         n
@@ -976,7 +985,7 @@ fn audit_stated_stack(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
     other_first[..24].copy_from_slice(&note(b"GNU\0\0\0\0\0", 3, 64 << 10));
     other_first[24..].copy_from_slice(&note(dross, STACK_NOTE, 96 << 10));
     let mut overlong = note(dross, STACK_NOTE, 64 << 10);
-    overlong[..4].copy_from_slice(&4096u32.to_le_bytes());
+    overlong[..4].copy_from_slice(&4096u32.to_ne_bytes());
     let cases: [(&str, &[u8], u64); 8] = [
         ("64 KiB", &note(dross, STACK_NOTE, 64 << 10), 64 << 10),
         ("part of a page", &note(dross, STACK_NOTE, 40000), 40 << 10),
@@ -1007,11 +1016,11 @@ fn audit_stated_stack(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
 #[cfg(feature = "audit-test")]
 fn audit_shared_segments(elf: &[u8; 128], account: &Arc<crate::account::Account>) {
     // Where the one program header keeps its flags, offset, address and sizes.
-    #[cfg(not(target_arch = "x86"))]
+    #[cfg(not(target_pointer_width = "32"))]
     let (flags_at, offset_at, vaddr_at, filesz_at, memsz_at, width) = (68, 72, 80, 96, 104, 8);
-    #[cfg(target_arch = "x86")]
+    #[cfg(target_pointer_width = "32")]
     let (flags_at, offset_at, vaddr_at, filesz_at, memsz_at, width) = (76, 56, 60, 68, 72, 4);
-    let set = |elf: &mut [u8; 128], at: usize, value: u64| elf[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+    let set = |elf: &mut [u8; 128], at: usize, value: u64| audit_elf_word(&mut elf[at..at + width], value);
     // Each module names frames of its own, kept for the test's length.
     let mut frames = Vec::new();
     let mut module = |elf: &[u8; 128]| {

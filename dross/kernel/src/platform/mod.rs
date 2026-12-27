@@ -146,10 +146,14 @@ pub fn ticks() -> u64 {
     return crate::cpu::rdtime();
     #[cfg(target_arch = "aarch64")]
     return crate::cpu::cntvct();
+    #[cfg(target_arch = "m68k")]
+    return crate::board::timer::ticks();
 }
 /// This CPU's timer interrupt, at a deadline in `ticks`: the local APIC on x86-64, the 8254 on a 32-bit PC, SBI on
 /// rv64, the generic timer on aarch64.
 pub mod timer {
+    #[cfg(target_arch = "m68k")]
+    use crate::board::timer::{arm as backend_arm, arm_by as backend_arm_by, disarm as backend_disarm};
     #[cfg(target_arch = "x86")]
     use crate::pit::{arm as backend_arm, arm_by as backend_arm_by, disarm as backend_disarm};
     #[cfg(target_arch = "x86_64")]

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Build the matching Rust LLVM dylib with the upstream m68k CCR fix."""
+"""Build the matching Rust LLVM dylib with the m68k correctness patches."""
 import os
+import hashlib
 from pathlib import Path
 import platform
 import subprocess as sp
 import sys
+import tomllib
 
 DROSS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(DROSS/'tools'))
@@ -18,17 +20,22 @@ CACHE = DROSS/'target/q800-llvm'
 def main():
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         raise SystemExit('the q800 patched compiler is currently qualified only on macOS arm64')
+    pins = tomllib.loads((DROSS/'platforms.toml').read_text())['inputs']['q800-llvm']['files']
     patch = pinned.fetch(f'https://github.com/llvm/llvm-project/commit/{CCR}.patch',
-                         'fa80c5258349b44b6282768ed1a6b6f5645ef6fed5fce4427b11db762ea5cb9a',
+                         pins['m68k-ccr.patch'],
                          CACHE/'upstream-ccr.patch')
 
+    local_patch = Path(__file__).with_name('frame-index.patch')
+    version = f'{CCR[:12]}-{hashlib.sha256(local_patch.read_bytes()).hexdigest()[:12]}'
+
     def prepare(source):
-        with patch.open('rb') as data:
-            sp.run(['patch', '-p1'], cwd=source, stdin=data, check=True)
+        for patchfile in (patch, local_patch):
+            with patchfile.open('rb') as data:
+                sp.run(['patch', '-p1'], cwd=source, stdin=data, check=True)
 
     source = pinned.source_tree(f'https://codeload.github.com/rust-lang/llvm-project/tar.gz/{LLVM}',
-                                'f15ea9d54de3e892a3e5912ec6fa20f6cec75b28eb5dfff811af91e4f0561f5f',
-                                CACHE, f'llvm-project-{LLVM}', prepare, CCR[:12])
+                                pins['rust-llvm.tar.gz'],
+                                CACHE, f'llvm-project-{LLVM}', prepare, version)
     sdk = sp.check_output(['xcrun', '--show-sdk-path'], text=True).strip()
     c = sp.check_output(['xcrun', '--find', 'clang'], text=True).strip()
     cxx = sp.check_output(['xcrun', '--find', 'clang++'], text=True).strip()
@@ -47,6 +54,7 @@ def main():
                 'ENABLE_LIBEDIT', 'ENABLE_ASSERTIONS')]], check=True)
     jobs = os.environ.get('CARGO_BUILD_JOBS', str(min(os.cpu_count() or 1, 16)))
     sp.run(['cmake', '--build', build, '--target', 'LLVM', '-j', jobs], check=True)
+    (build/'patch.version').write_text(version + '\n')
 
 
 if __name__ == '__main__':

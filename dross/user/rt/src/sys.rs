@@ -444,16 +444,16 @@ pub fn spawn_with_toolkit(image: Handle, name: &str, bootstrap: Option<Handle>, 
 fn native_spawn(number: u64, image: Handle, name: &str, bootstrap: Option<Handle>, cpu: u64, account: Option<Handle>,
                 supervisor: Option<Handle>, toolkit: Option<Handle>) -> Result<Handle> {
     let request = dross_abi::task::NativeSpawn {
-        version: dross_abi::task::NativeSpawn::VERSION,
-        bytes: dross_abi::task::NativeSpawn::BYTES,
-        image: image.0 as u64,
-        name: name.as_ptr() as u64,
-        name_length: name.len() as u64,
-        bootstrap: bootstrap.map_or(0, |h| h.0 as u64),
-        cpu,
-        account: account.map_or(0, |h| h.0 as u64),
-        supervisor: supervisor.map_or(0, |h| h.0 as u64),
-        toolkit: toolkit.map_or(0, |h| h.0 as u64),
+        version: (dross_abi::task::NativeSpawn::VERSION).to_le(),
+        bytes: (dross_abi::task::NativeSpawn::BYTES).to_le(),
+        image: (image.0 as u64).to_le(),
+        name: (name.as_ptr() as u64).to_le(),
+        name_length: (name.len() as u64).to_le(),
+        bootstrap: bootstrap.map_or(0, |h| h.0 as u64).to_le(),
+        cpu: cpu.to_le(),
+        account: account.map_or(0, |h| h.0 as u64).to_le(),
+        supervisor: supervisor.map_or(0, |h| h.0 as u64).to_le(),
+        toolkit: toolkit.map_or(0, |h| h.0 as u64).to_le(),
     };
     syscall(number, [&request as *const _ as u64, dross_abi::task::NativeSpawn::BYTES, 0, 0, 0, 0])
         .map(|h| Handle(h as u32))
@@ -470,13 +470,27 @@ pub fn channel_create() -> Result<(Handle, Handle)> {
 
 /// Sends bytes and handles (the handles move to the reader).
 pub fn channel_write(ch: Handle, bytes: &[u8], handles: &[Handle]) -> Result<()> {
+    #[cfg(target_endian = "big")]
+    let storage = {
+        if handles.len() > dross_abi::MSG_HANDLES { return Err(Error::InvalidArgs); }
+        let mut wire = [Handle(0); dross_abi::MSG_HANDLES];
+        for (dst, h) in wire.iter_mut().zip(handles) { *dst = Handle(h.0.to_le()); }
+        wire
+    };
+    #[cfg(target_endian = "big")]
+    let handles = &storage[..handles.len()];
     syscall(n::CHANNEL_WRITE, [ch.0 as u64, bytes.as_ptr() as u64, bytes.len() as u64, handles.as_ptr() as u64, handles.len() as u64, 0]).map(|_| ())
 }
 
 /// Receives into the buffers; returns (bytes, handles) received.
 pub fn channel_read(ch: Handle, bytes: &mut [u8], handles: &mut [Handle], deadline: u64) -> Result<(usize, usize)> {
     syscall(n::CHANNEL_READ, [ch.0 as u64, bytes.as_mut_ptr() as u64, bytes.len() as u64, handles.as_mut_ptr() as u64, handles.len() as u64, deadline])
-        .map(|v| ((v & 0xffff_ffff) as usize, (v >> 32) as usize))
+        .map(|v| {
+            let count = (v >> 32) as usize;
+            #[cfg(target_endian = "big")]
+            for h in handles.iter_mut().take(count) { h.0 = u32::from_le(h.0); }
+            ((v & 0xffff_ffff) as usize, count)
+        })
 }
 
 /// What `channel_read_sized` first offers a message's bytes. Most messages are requests of a few dozen bytes, and room

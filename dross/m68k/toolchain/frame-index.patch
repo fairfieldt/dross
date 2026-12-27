@@ -1,0 +1,15 @@
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -498,6 +498,12 @@
+ /// Helper for MatchAddress. Add the specified node to the
+ /// specified addressing mode without any further recursion.
+ bool M68kDAGToDAGISel::matchAddressBase(SDValue N, M68kISelAddressMode &AM) {
++  // Frame-index operands emitted by this selector have only a displacement
++  // and a base. Do not accept a variable index and then lose it when emitting
++  // the operands. Let matchADD materialize the frame address in a register.
++  if (AM.hasFrameIndex())
++    return false;
++
+   // Is the base register already occupied?
+   if (AM.hasBase()) {
+     // If so, check to see if the scale index register is set.

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Reproduce the optimized shared-PMM failure, using the pinned local LLVM on q800."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -50,7 +51,10 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! { unsafe { halt() } }
 
 
 def main():
-    if not (DROSS/'target/q800-llvm/build-e7dd336e0f78/lib/libLLVM.dylib').is_file():
+    build = DROSS/'target/q800-llvm/build-e7dd336e0f78'
+    version = 'e7dd336e0f78-' + hashlib.sha256((TOOLCHAIN/'frame-index.patch').read_bytes()).hexdigest()[:12]
+    stamp = build/'patch.version'
+    if not (build/'lib/libLLVM.dylib').is_file() or not stamp.exists() or stamp.read_text().strip() != version:
         raise SystemExit('build the local LLVM first: python3 m68k/toolchain/llvm.py')
     with tempfile.TemporaryDirectory(prefix='q800-pmm-', dir=DROSS/'target') as directory:
         work = Path(directory)
