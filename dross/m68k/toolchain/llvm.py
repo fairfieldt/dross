@@ -46,7 +46,7 @@ def main():
     sdk = sp.check_output(['xcrun', '--show-sdk-path'], text=True).strip()
     c = sp.check_output(['xcrun', '--find', 'clang'], text=True).strip()
     cxx = sp.check_output(['xcrun', '--find', 'clang++'], text=True).strip()
-    build = CACHE/f'build-{CCR[:12]}'
+    build = CACHE/f'build-{version}'
     # These are the target initializers that the pinned Rust driver links against.
     targets = 'AArch64;AMDGPU;ARM;AVR;BPF;Hexagon;LoongArch;Mips;MSP430;NVPTX;PowerPC;RISCV;Sparc;SystemZ;WebAssembly;X86'
     sp.run(['cmake', '-S', source/'llvm', '-B', build, '-G', 'Ninja',

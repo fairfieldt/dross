@@ -50,8 +50,8 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! { unsafe { halt() } }
 
 
 def main():
-    build = DROSS/'target/q800-llvm/build-e7dd336e0f78'
     version = subprocess.check_output(['python3', TOOLCHAIN/'llvm.py', '--version'], text=True).strip()
+    build = DROSS/'target/q800-llvm'/f'build-{version}'
     stamp = build/'patch.version'
     if not (build/'lib/libLLVM.dylib').is_file() or not stamp.exists() or stamp.read_text().strip() != version:
         raise SystemExit('build the local LLVM first: python3 m68k/toolchain/llvm.py')
@@ -82,6 +82,7 @@ codegen-units = 1
             flags.extend(['-C', f'link-arg={arg}'])
         env = os.environ | {'CARGO_TARGET_DIR': str(work/'build'),
                             'CARGO_ENCODED_RUSTFLAGS': '\x1f'.join(flags),
+                            'DROSS_M68K_LLVM': str(build/'lib'),
                             'RUSTC_WRAPPER': str(TOOLCHAIN/'rustc-wrapper.sh')}
         subprocess.run(['cargo', '+nightly-2026-12-12', 'build', '--manifest-path', work/'Cargo.toml',
                         '--release', '--target', 'm68k-unknown-none-elf',

@@ -8,7 +8,7 @@ import shlex
 import subprocess
 import sys
 
-from llvm import CACHE, CCR, DROSS, patch_version
+from llvm import CACHE, DROSS, patch_version
 
 NIGHTLY = 'nightly-2026-12-12'
 RUST_COMMIT = 'cb1dc3302d6e598161c726988f4a6257fe5f2a74'
@@ -26,7 +26,7 @@ def environment():
     if not all(line in compiler.splitlines() for line in expected):
         raise RuntimeError('q800 needs the pinned macOS/arm64 Rust compiler')
     version = patch_version()
-    tree = CACHE/f'build-{CCR[:12]}'
+    tree = CACHE/f'build-{version}'
     stamp = tree/'patch.version'
     if not (tree/'lib/libLLVM.dylib').is_file() or not stamp.is_file() or stamp.read_text().strip() != version:
         subprocess.run([sys.executable, Path(__file__).with_name('llvm.py')], check=True, stdout=sys.stderr)
@@ -45,6 +45,7 @@ def environment():
         finally:
             temp.unlink(missing_ok=True)
     return {'RUSTUP_TOOLCHAIN': NIGHTLY,
+            'DROSS_M68K_LLVM': str(tree/'lib'),
             'RUSTC_WRAPPER': str(Path(__file__).with_name('rustc-wrapper.sh')),
             'CARGO_TARGET_DIR': str(target),
             'CARGO_ENCODED_RUSTFLAGS': flags([work/'atomic64.o', work/'rt.o'])}
