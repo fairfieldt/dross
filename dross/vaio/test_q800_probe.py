@@ -112,8 +112,10 @@ class Q800ProbeTests(unittest.TestCase):
             'q800_disk_file': 'dross/quadra-dross.hda',
             'q800_disk_bytes': 256 << 20,
             'q800_disk_content_embedded': False,
-            'watchdog': 'netboot-agent',
-            'runtime_no_wdt': True,
+            'watchdog': 'loader',
+            'runtime_no_wdt': False,
+            'wdt_sec': 300,
+            'wdt_regcc': '0x85',
         }
         apps = b'# generated\nnotepad oscar-notepad native 560x420 files,resources Notepad\n' \
                b'controls oscar-controls native 640x520 resources Every Control\n'
@@ -155,6 +157,10 @@ class Q800ProbeTests(unittest.TestCase):
         self.assertEqual(target['seconds'], 300)
         self.assertIn('--crusoe-runtime-archive', target['args'])
         self.assertIn(f'{{inputs.crusoe-runtime}}/{archive}', target['args'])
+        value = lambda option: target['args'][target['args'].index(option)+1]
+        self.assertEqual(value('--wdt-sec'), str(target['seconds']))
+        self.assertEqual(value('--q800-disk-file'), 'dross/quadra-dross.hda')
+        self.assertEqual(value('--q800-disk-bytes'), '268435456')
         self.assertIn('dross/quadra-dross.hda', target['args'])
         self.assertIn('268435456', target['args'])
         self.assertNotIn('vaio-q800', config['targets'])   # no interactive target yet
@@ -165,7 +171,9 @@ class Q800ProbeTests(unittest.TestCase):
         self.assertEqual(qp.watchdog_regcc(64), 0x82)
         self.assertEqual(qp.watchdog_regcc(300), 0x85)
         self.assertEqual(qp.watchdog_regcc(3780), 0xBF)
-        self.assertEqual(qp.watchdog_value(300), '85')
+        self.assertEqual(qp.watchdog_value(30), '0200005e')
+        self.assertEqual(qp.watchdog_value(300), '02000085')
+        self.assertEqual(qp.watchdog_value(600), '0200008a')
         for bad in (0, -1, 3781):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 qp.watchdog_regcc(bad)
@@ -222,6 +230,10 @@ class Q800ProbeTests(unittest.TestCase):
             ('runtime', lambda m: m['runtime_source'].update(revision='b'*40), 'pinned runtime source'),
             ('disk', lambda m: m.update(q800_disk_bytes=123), 'invalid D:/dross/quadra-dross.hda size'),
             ('boot', lambda m: m.update(kernel_sha256='0'*64), 'shared q800 image'),
+            ('watchdog', lambda m: m.update(watchdog='netboot-agent'), 'loader-armed watchdog'),
+            ('no-wdt', lambda m: m.update(runtime_no_wdt=True), 'loader-armed watchdog'),
+            ('bound', lambda m: m.update(wdt_regcc='0x84'), 'loader watchdog bound'),
+            ('wdt', lambda m: m.update(wdt_sec=3781), 'loader watchdog bound'),
         ):
             with self.subTest(label=label):
                 rewrite(mutate)
@@ -273,13 +285,15 @@ class Q800ProbeTests(unittest.TestCase):
         self.assertEqual(len(agent.stage_calls), 1)
         _, kwargs = agent.stage_calls[0]
         self.assertEqual((kwargs['once'], kwargs['next_boot'], kwargs['args'], kwargs['wdt'], kwargs['wake']),
-                         (2, 'netboot', 'mode=stage1-install', '85', 8))
+                         (2, 'netboot', 'mode=stage1-install', '02000085', 8))
         self.assertTrue(result['diagnostic_only'])
         self.assertFalse(result['ready'])            # watchdog/netboot return is never app readiness
         self.assertFalse(result['clean_end'])
         self.assertFalse(result['guest_fs_graceful'])
         self.assertTrue(result['reconciled_netboot'])
         self.assertTrue(result['watchdog_return'])
+        self.assertEqual((result['wdt'], result['wdt_regcc'], result['watchdog']),
+                         ('02000085', '0x85', 'loader'))
         self.assertIn('no verified guest app readiness', result['error'])
         self.assertTrue((self.out/'result.json').is_file())
         self.assertTrue((self.out/'evidence.json').is_file())
@@ -315,12 +329,24 @@ class Q800ProbeTests(unittest.TestCase):
             qp.wait_reachable(agent, timeout=12, sleep=clock2.sleep, monotonic=clock2.monotonic, poll=5)
         self.assertEqual(clock2.now, 12)
 
+    def test_run_rejects_seconds_differing_from_built_loader_watchdog(self):
+        self.install_first()
+        agent = FakeAgent([status()])
+        clock = Clock()
+        with self.assertRaisesRegex(qp.ProbeError, 'loader watchdog'):
+            qp.run_probe(self.built, self.state, self.machine, self.out, 120,
+                         agent=agent, host_local=True, camera_factory=None,
+                         sleep=clock.sleep, monotonic=clock.monotonic)
+        self.assertEqual(agent.stage_calls, [])
+        self.assertEqual(agent.status_calls, 0)
+        self.assertFalse((self.machine/'session.json').exists())
+
     def test_run_wait_failure_retains_session_and_evidence(self):
         self.install_first()
         agent = FakeAgent([status(), qp.AgentUnavailable('still running')])
         clock = Clock()
         with self.assertRaisesRegex(qp.ProbeError, 'did not return|return to netboot'):
-            qp.run_probe(self.built, self.state, self.machine, self.out, 30,
+            qp.run_probe(self.built, self.state, self.machine, self.out, 300,
                          agent=agent, host_local=True, camera_factory=None,
                          sleep=clock.sleep, monotonic=clock.monotonic, return_timeout=20)
         self.assertTrue((self.machine/'session.json').exists())
@@ -376,7 +402,7 @@ class Q800ProbeTests(unittest.TestCase):
                 return False
 
             def read(self):
-                return b'staged 128 bytes atomically (once=2 next=netboot args=mode=stage1-install wdt=85); cycling S4 wake=8s\n'
+                return b'staged 128 bytes atomically (once=2 next=netboot args=mode=stage1-install wdt=02000085); cycling S4 wake=8s\n'
 
         def opener(request, timeout=None):
             seen['request'] = request
@@ -384,7 +410,7 @@ class Q800ProbeTests(unittest.TestCase):
             return Reply()
 
         agent = qp.Agent(base_url='http://vaio:8099', token='secret-token', opener=opener)
-        reply = agent.stage_cycle(self.elf, once=2, args=qp.STAGE_ARGS, wdt='85', wake=8)
+        reply = agent.stage_cycle(self.elf, once=2, args=qp.STAGE_ARGS, wdt=qp.watchdog_value(300), wake=8)
         self.assertIn('staged 128 bytes', reply['reply'])
         request = seen['request']
         self.assertEqual(request.method, 'POST')
@@ -394,15 +420,15 @@ class Q800ProbeTests(unittest.TestCase):
         self.assertIn('once=2', request.full_url)
         self.assertIn('next=netboot', request.full_url)
         self.assertIn('args=mode%3Dstage1-install', request.full_url)
-        self.assertIn('wdt=85', request.full_url)
+        self.assertIn('wdt=02000085', request.full_url)
         self.assertIn('wake=8', request.full_url)
 
     def test_agent_rejects_non_multiboot_payloads_before_upload(self):
         agent = qp.Agent(base_url='http://vaio:8099', token='', opener=lambda *a, **k: None)
         with self.assertRaises(ValueError):
-            agent.stage_cycle(b'not an elf', once=2, args=qp.STAGE_ARGS, wdt='85')
+            agent.stage_cycle(b'not an elf', once=2, args=qp.STAGE_ARGS, wdt='02000085')
         with self.assertRaises(ValueError):
-            agent.stage_cycle(self.elf, once=7, args=qp.STAGE_ARGS, wdt='85')
+            agent.stage_cycle(self.elf, once=7, args=qp.STAGE_ARGS, wdt='02000085')
 
 
 if __name__ == '__main__':

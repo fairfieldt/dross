@@ -24,7 +24,8 @@ const USAGE: &str = "usage: cargo xtask build|install|run|stop|status TARGET   (
            full named SD: -- --sd-data --boot-return-policy FILE (plus desktop inputs)
   q800     Motorola 68040 Oscar desktop on QEMU Quadra 800: DIR/kernel.elf and DIR/boot.bundle (--test: GNU hardware smoke)
   vaio-q800  The shared q800 68040 image wrapped by the pinned Crusoe TM5800 VAIO runtime: DIR/vaio-q800.elf + manifest
-           and kernel.elf/boot.bundle (-- --crusoe-runtime-archive FILE --q800-disk-bytes N [--q800-disk-file NAME])
+           and kernel.elf/boot.bundle (-- --crusoe-runtime-archive FILE --wdt-sec N --q800-disk-bytes N
+           [--q800-disk-file NAME])
   five     HiFive Unmatched desktop, the one desktop graph: kernel.Image and desktop.bundle from
            rv64/build-graph.py --platform five. --quake-data DIR (pak0.pak); ARGS go to rv64/build-graph.py
   five-vm  Five's desktop graph on QEMU virt (rv64/build-graph.py --platform five-vm): kernel.Image, desktop.bundle and
@@ -365,9 +366,10 @@ fn vaio_q800(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     if b.o.test || b.o.init_conf.is_some() || b.o.browser.is_some() || b.o.quake_data.is_some()
         || b.o.gpu_check || b.o.quake_timedemo
     {
-        return Err("vaio-q800 accepts only --out, --source and -- --crusoe-runtime-archive FILE --q800-disk-bytes N [--q800-disk-file NAME]".into());
+        return Err("vaio-q800 accepts only --out, --source and -- --crusoe-runtime-archive FILE --wdt-sec N --q800-disk-bytes N [--q800-disk-file NAME]".into());
     }
     let mut archive: Option<PathBuf> = None;
+    let mut wdt_sec: Option<u64> = None;
     let mut disk_file = "dross/quadra-dross.hda".to_string();
     let mut disk_bytes: Option<u64> = None;
     let mut i = 0;
@@ -376,6 +378,11 @@ fn vaio_q800(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
         match b.o.rest[i].as_str() {
             "--crusoe-runtime-archive" => {
                 archive = Some(PathBuf::from(value(i)?));
+                i += 2;
+            }
+            "--wdt-sec" => {
+                let s = value(i)?;
+                wdt_sec = Some(s.parse::<u64>().map_err(|_| format!("invalid --wdt-sec {s}"))?);
                 i += 2;
             }
             "--q800-disk-file" => {
@@ -392,6 +399,7 @@ fn vaio_q800(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     }
     let archive = archive.ok_or("vaio-q800: --crusoe-runtime-archive is required")?;
     let archive = archive.canonicalize().map_err(|e| format!("{}: {e}", archive.display()))?;
+    let wdt_sec = wdt_sec.ok_or("vaio-q800: --wdt-sec is required")?;
     let disk_bytes = disk_bytes.ok_or("vaio-q800: --q800-disk-bytes is required")?;
     let source = b.o.source.clone();
     let mut artifacts = q800_desktop(b, false)?;
@@ -404,6 +412,7 @@ fn vaio_q800(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
         "--kernel".into(), out.join("kernel.elf").display().to_string(),
         "--bundle".into(), out.join("boot.bundle").display().to_string(),
         "--runtime-archive".into(), archive.display().to_string(),
+        "--wdt-sec".into(), wdt_sec.to_string(),
         "--q800-disk-file".into(), disk_file,
         "--q800-disk-bytes".into(), disk_bytes.to_string(),
         "--dross-source".into(), source,

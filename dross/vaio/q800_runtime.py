@@ -8,8 +8,8 @@ machine path is read.
 
 The build passes the runtime builder only the *size* of the existing D:/dross/quadra-dross.hda fixture: a sparse
 local size copy is made under a temporary directory, never the guest data file, and its content is never embedded.
-The ELF carries the runtime's own watchdog disabled (`--no-wdt`) because the VAIO netboot agent arms the ALi M7101
-watchdog from the run's requested bounded lifetime through GRUB (`wdt`).
+The ELF arms the ALi M7101 watchdog explicitly in its loader (`--wdt-sec`): GRUB's `setpci` `wdt` path is not the
+bound of record (a missing bit 25 write does not enable the reset).
 """
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ import pinned
 RUNTIME_INPUT = 'crusoe-runtime'
 MAX_UPLOAD = 24 * 1024 * 1024
 DISK_FILE = 'dross/quadra-dross.hda'
+MAX_WATCHDOG_SECONDS = 63 * 60
 # Files the pinned runtime source must carry for the hardware q800 build.  In particular the audit/harness helpers
 # are imported by the builder (for example vaio_warm_boot imports test_rv32_stage2_cms and _audit_stage2_blob
 # imports test_vaio_real_silicon_audit, whose no-stage2 ensure_vaio_mbr_snapshot lives in test_m68k_stage2_cms);
@@ -46,6 +47,19 @@ WATCHDOG_GUARD = 'if (!RV32_NO_WATCHDOG) {\n                arm_ali_m7101_watchd
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def watchdog_regcc(seconds: int) -> int:
+    """The ALi M7101 reg 0xCC low byte for SECONDS (same rules as the runtime's wdt_regcc_for_seconds)."""
+    if not isinstance(seconds, int) or seconds <= 0:
+        raise ValueError(f'watchdog seconds must be a positive integer, not {seconds!r}')
+    if seconds <= 63:
+        return 0x40 | seconds
+    minutes = (seconds + 59)//60
+    if minutes > 63:
+        raise ValueError(f'watchdog {seconds} s exceeds the ALi M7101 63-minute maximum '
+                         f'({MAX_WATCHDOG_SECONDS} s)')
+    return 0x80 | minutes
 
 
 def runtime_pin(root: Path = DROSS) -> dict:
@@ -146,6 +160,7 @@ def build_runtime_elf(
     kernel: Path,
     bundle: Path,
     archive: Path,
+    wdt_sec: int,
     disk_file: str | None = DISK_FILE,
     disk_bytes: int | None = None,
     dross_source: str = '',
@@ -164,6 +179,7 @@ def build_runtime_elf(
     if (disk_file is None) != (disk_bytes is None):
         raise ValueError('q800 disk needs both the D: file name and its byte size')
     canonical_disk = disk_file_relative(disk_file) if disk_file is not None else None
+    regcc = watchdog_regcc(int(wdt_sec))
     pin = pin or runtime_pin(root)
     cache = Path(cache) if cache is not None else Path(root)/'target/crusoe-runtime'
     tree = _source_tree(pin, archive, cache)
@@ -177,7 +193,7 @@ def build_runtime_elf(
             '--out', str(temp_path/'vaio-q800.elf'),
             '--q800-kernel', str(kernel.resolve()),
             '--q800-bundle', str(bundle.resolve()),
-            '--no-wdt',
+            '--wdt-sec', str(int(wdt_sec)),
         ]
         if canonical_disk is not None:
             size_path = write_size_fixture(temp_path/'size-only.hda', int(disk_bytes))
@@ -222,8 +238,10 @@ def build_runtime_elf(
         'q800_disk_file': canonical_disk,
         'q800_disk_bytes': int(disk_bytes) if canonical_disk is not None else None,
         'q800_disk_content_embedded': False,
-        'watchdog': 'netboot-agent',
-        'runtime_no_wdt': True,
+        'watchdog': 'loader',
+        'runtime_no_wdt': False,
+        'wdt_sec': int(wdt_sec),
+        'wdt_regcc': f'0x{regcc:02x}',
     }
     return manifest
 
@@ -235,6 +253,7 @@ def main(argv=None) -> int:
     parser.add_argument('--kernel', type=Path, required=True)
     parser.add_argument('--bundle', type=Path, required=True)
     parser.add_argument('--runtime-archive', type=Path, required=True)
+    parser.add_argument('--wdt-sec', type=int, required=True)
     parser.add_argument('--q800-disk-file', default=DISK_FILE)
     parser.add_argument('--q800-disk-bytes', type=int, default=None)
     parser.add_argument('--dross-source', default='')
@@ -244,8 +263,9 @@ def main(argv=None) -> int:
     if (disk_file is None) != (args.q800_disk_bytes is None):
         parser.error('--q800-disk-file and --q800-disk-bytes must be given together')
     manifest = build_runtime_elf(out=args.out, kernel=args.kernel, bundle=args.bundle,
-                                 archive=args.runtime_archive, disk_file=disk_file,
-                                 disk_bytes=args.q800_disk_bytes, dross_source=args.dross_source)
+                                 archive=args.runtime_archive, wdt_sec=args.wdt_sec,
+                                 disk_file=disk_file, disk_bytes=args.q800_disk_bytes,
+                                 dross_source=args.dross_source)
     manifest_path = args.manifest or args.out.with_suffix('.json')
     partial = manifest_path.with_name(manifest_path.name+'.partial')
     partial.write_text(json.dumps(manifest, indent=2)+'\n')

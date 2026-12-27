@@ -95,8 +95,10 @@ def watchdog_regcc(seconds: int) -> int:
 
 
 def watchdog_value(seconds: int) -> str:
-    """The hex byte GRUB's `setpci -d 10b9:7101 cc.l=<value>:020000ff` (the netboot agent's `wdt`) takes."""
-    return f'{watchdog_regcc(seconds):02x}'
+    """The full ALi M7101 reg 0xCC value for GRUB's `setpci ... cc.l=<value>:020000ff` (the agent's `wdt`):
+    count/unit bits in the low byte plus WDT_RESET_EN (bit 25).  Passing only `85` clears the reset bit in
+    GRUB's masked write and never arms the watchdog."""
+    return f'{1 << 25 | watchdog_regcc(seconds):08x}'
 
 
 def default_token() -> str | None:
@@ -291,9 +293,13 @@ def fetch_build(built: dict, dest: Path, *, host_local: bool | None = None,
             or not isinstance(manifest.get('q800_disk_bytes'), int)
             or manifest['q800_disk_bytes'] <= 0 or manifest['q800_disk_bytes'] % 4096):
         raise ProbeError('build runtime manifest has an invalid D:/dross/quadra-dross.hda size')
-    if (manifest.get('q800_disk_content_embedded') is not False or manifest.get('runtime_no_wdt') is not True
-            or manifest.get('watchdog') != 'netboot-agent'):
-        raise ProbeError('build runtime manifest does not record size-only disk and netboot-armed watchdog')
+    if (manifest.get('q800_disk_content_embedded') is not False or manifest.get('runtime_no_wdt') is not False
+            or manifest.get('watchdog') != 'loader'):
+        raise ProbeError('build runtime manifest does not record size-only disk and loader-armed watchdog')
+    wdt_sec = manifest.get('wdt_sec')
+    if (not isinstance(wdt_sec, int) or wdt_sec <= 0 or wdt_sec > MAX_WATCHDOG_SECONDS
+            or manifest.get('wdt_regcc') != f'0x{watchdog_regcc(wdt_sec):02x}'):
+        raise ProbeError('build runtime manifest does not record a valid loader watchdog bound')
     for field, name in (('kernel_sha256', 'kernel.elf'), ('bundle_sha256', 'boot.bundle')):
         recorded = built['image']['artifacts'].get(name)
         if recorded and manifest.get(field) != recorded['sha256']:
@@ -470,11 +476,15 @@ def run_probe(built: dict, state: Path, machine_dir: Path, out: Path, seconds: i
     state, machine_dir, out = Path(state), Path(machine_dir), Path(out)
     verify_build(built)
     verify_installed(built, state)
-    wdt = watchdog_value(seconds)
     out.mkdir(parents=True, exist_ok=True)
     fetched = fetch_build(built, out/'image', host_local=host_local)
     if fetched['manifest']['sha256'] != verify_installed(built, state)['sha256']:
         raise ProbeError('installed runtime ELF and this build differ')
+    image_wdt = fetched['manifest']['wdt_sec']
+    if seconds != image_wdt:
+        raise ProbeError(f'this build arms a {image_wdt} s loader watchdog; run with --seconds {image_wdt} '
+                         f'(or rebuild the target with a different --wdt-sec), not {seconds}')
+    wdt = watchdog_value(seconds)
     agent = agent or Agent()
     before = agent.status()
     session_path = machine_dir/'session.json'
@@ -530,6 +540,7 @@ def run_probe(built: dict, state: Path, machine_dir: Path, out: Path, seconds: i
         'clean_end': False, 'guest_fs_graceful': False, 'reconciled_netboot': True,
         'watchdog_return': True, 'source': built['source'],
         'artifact_sha256': fetched['manifest']['sha256'], 'seconds': seconds, 'wdt': wdt,
+        'wdt_regcc': fetched['manifest']['wdt_regcc'], 'watchdog': 'loader',
         'status_after': cycle['status']['fields'], 'webcam': camera_summary,
         'problems': problems, 'evidence': str(out/'evidence.json'),
         'error': 'diagnostic-only S4 probe: no verified guest app readiness evidence; '
