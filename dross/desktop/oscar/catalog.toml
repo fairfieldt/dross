@@ -404,19 +404,19 @@ reason = "Not yet built or run for RISC-V: its libraries (dross-rt, oscar-wifi-c
 
 
 # The Motorola 68040 / QEMU Quadra 800 (m68k/build-shared.sh and m68k/desktop.py): a native, diskless, serial/scanout
-# image. It has no Linux layer, network, files or GPU yet, and the CD boot loads its modules rather than a data disk
-# root, so tools/ship.py has nothing to ship to it.
+# image with the built-in Apple Sound Chip (ASC/EASC) playback service. It has no Linux layer, network, files or GPU
+# yet, and the CD boot loads its modules rather than a data disk root, so tools/ship.py has nothing to ship to it.
 [platforms.q800]
 arch = "m68k"
 builder = "m68k/desktop.py"
-provides = []
+provides = ["audio"]
 ship-exception = true
 
 [platforms.q800.exceptions.terminal]
 reason = "Linux program: the q800 image has no Linux compatibility layer or root."
 
 [platforms.q800.exceptions.recorder]
-reason = "Needs the audio service and microphone, which q800 does not have yet."
+reason = "Needs a microphone: q800's Apple Sound Chip is output only."
 
 [platforms.q800.exceptions.six]
 reason = "Runs Linux programs through its six-run helper; q800 has no Linux compatibility layer."
@@ -461,7 +461,7 @@ reason = "The browser has no 68040 build, and q800 has no picker or files."
 reason = "Ladybird has no 68040 build and needs a files service q800 does not have."
 
 [platforms.q800.exceptions.tray]
-reason = "No tray yet: q800 has no network, audio or power status services."
+reason = "No tray yet: q800 has no network or power status services."
 
 [platforms.q800.exceptions.file-chooser]
 reason = "No file chooser: q800 has no user files or file-picker apps yet."

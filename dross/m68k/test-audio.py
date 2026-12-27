@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Verify the QEMU Quadra 800 Apple Sound Chip audio path from a real WAV capture.
+
+Build a test image first (the calibration client is test-only):
+
+    cargo xtask image q800 --out /tmp/dross-q800-audio -- --audio-test
+    python3 m68k/test-audio.py /tmp/dross-q800-audio
+
+The image boots QEMU with its built-in ASC/EASC (machine `audiodev=snd`) and a WAV audio backend. The
+launcher starts `q800-audio-check`, a native app with `audio` reach that writes a 1 kHz stereo calibration
+tone through the shared `audiod` playback client and the broker's `audio-view`. Mid-stream the script uses
+the owner-only serial B hostlink to restart `q800-audio` through init; the client must reconnect and keep
+playing. The captured WAV must contain 1 kHz audio before and after that restart. This is playback only:
+the ASC has no capture path.
+"""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import select
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'desktop/tools'))
+from ship import Q800Host  # noqa: E402
+
+
+def qmp(path, command, **arguments):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(10)
+        s.connect(str(path))
+        reader = s.makefile('rb')
+        reader.readline()
+        for message in [{'execute': 'qmp_capabilities'}, {'execute': command, 'arguments': arguments}]:
+            s.sendall(json.dumps(message).encode() + b'\n')
+            while True:
+                reply = json.loads(reader.readline())
+                if 'return' in reply or 'error' in reply:
+                    break
+        return reply
+
+
+class Transcript:
+    def __init__(self, process):
+        self.process = process
+        self.data = bytearray()
+        self.at = 0
+
+    def text(self):
+        return self.data.decode(errors='replace').replace('\r\n', '\n')
+
+    def wait(self, needles, timeout):
+        if isinstance(needles, str):
+            needles = [needles]
+        deadline = time.monotonic() + timeout
+        while True:
+            text = self.text()
+            missing = [needle for needle in needles if needle not in text[self.at:]]
+            if not missing:
+                self.at = max(text.index(needle, self.at) + len(needle) for needle in needles)
+                return text
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise RuntimeError(f'timed out waiting for {missing!r}; serial tail:\n{text[-4000:]}')
+            if not select.select([self.process.stdout], [], [], min(left, 1.0))[0]:
+                if self.process.poll() is not None:
+                    raise RuntimeError(f'QEMU exited ({self.process.returncode}) waiting for {missing!r}; tail:\n{text[-4000:]}')
+                continue
+            part = os.read(self.process.stdout.fileno(), 65536)
+            if not part:
+                raise RuntimeError(f'QEMU closed serial waiting for {missing!r}; tail:\n{text[-4000:]}')
+            self.data += part
+
+
+def tone_pitch(samples, rate):
+    """Crossing-based frequency estimate of one non-silent window (Hz)."""
+    first = samples[0][0]
+    last = samples[-1][0]
+    crossings = 0
+    previous = first
+    for left, _ in samples[1:]:
+        if (previous < 0) != (left < 0):
+            crossings += 1
+        previous = left
+    return crossings * rate / (2.0 * len(samples))
+
+
+def analyze(path, restart_wall, start_wall):
+    with wave.open(str(path), 'rb') as w:
+        channels, width, rate, count = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+        raw = w.readframes(count)
+    if channels != 2 or width != 2:
+        raise RuntimeError(f'WAV is {channels}ch {width * 8}-bit, expected stereo 16-bit')
+    values = struct.unpack(f'<{count * 2}h', raw)
+    frames = [(values[i], values[i + 1]) for i in range(0, len(values), 2)]
+    if not frames:
+        raise RuntimeError('WAV capture is empty')
+    window = max(1, rate // 20)  # 50 ms
+    active = []
+    for start in range(0, len(frames), window):
+        block = frames[start:start + window]
+        if len(block) < window:
+            break
+        rms = math.sqrt(sum(l * l + r * r for l, r in block) / (2 * len(block)))
+        if rms > 120:
+            pitch = tone_pitch(block, rate)
+            active.append((start, rms, pitch))
+    total = sum(window for _ in active) / rate
+    if len(active) < 10 or total < 1.0:
+        raise RuntimeError(f'WAV has too little audio: {len(active)} active 50 ms windows ({total:.2f} s)')
+    bad = [p for _, _, p in active if abs(p - 1000) > 60]
+    if bad:
+        raise RuntimeError(f'WAV tone is not 1 kHz: pitches {bad[:5]}')
+    restart_at = int(max(0.0, restart_wall - start_wall) * rate)
+    margin = int(0.35 * rate)
+    before = [x for x in active if x[0] + window <= restart_at - margin]
+    after = [x for x in active if x[0] >= restart_at + margin]
+    if not before or not after:
+        raise RuntimeError(
+            f'WAV has no tone on both sides of the restart: before={len(before)} after={len(after)} '
+            f'(restart sample {restart_at}, active samples {len(active) * window}, total {len(frames)})')
+    return {
+        'rate': rate, 'seconds': round(len(frames) / rate, 3), 'active_seconds': round(total, 3),
+        'windows': len(active), 'restart_sample': restart_at,
+        'pitch_hz': round(sum(p for _, _, p in active) / len(active), 1),
+        'before': len(before), 'after': len(after),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('image', type=Path, help='q800 image built with -- --audio-test')
+    parser.add_argument('--keep', type=Path, help='copy the captured WAV and serial log here')
+    parser.add_argument('--timeout', type=float, default=120)
+    args = parser.parse_args()
+    image = args.image.resolve()
+    for name in ('kernel.elf', 'boot.bundle'):
+        if not (image / name).is_file():
+            parser.error(f'{image} has no {name}; build the image first')
+    if b'q800-audio-check' not in (image / 'apps.conf').read_bytes():
+        parser.error('image lacks the q800-audio-check test app; build with -- --audio-test')
+
+    with tempfile.TemporaryDirectory(prefix='dross-q800-audio-') as directory:
+        run = Path(directory)
+        wav = run / 'audio.wav'
+        qmp_sock, host_sock = run / 'qmp.sock', run / 'host.sock'
+        command = [
+            'qemu-system-m68k', '-M', 'q800,audiodev=snd', '-cpu', 'm68040', '-accel', 'tcg', '-m', '128M',
+            '-display', 'none', '-monitor', 'none', '-serial', 'stdio',
+            '-chardev', f'socket,id=hostlink,path={host_sock},server=on,wait=off', '-serial', 'chardev:hostlink',
+            '-nic', 'none', '-no-reboot', '-kernel', str(image / 'kernel.elf'), '-initrd', str(image / 'boot.bundle'),
+            '-audiodev', f'wav,id=snd,path={wav}', '-qmp', f'unix:{qmp_sock},server=on,wait=off',
+        ]
+        start_wall = time.monotonic()
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        transcript = Transcript(process)
+        try:
+            transcript.wait(['q800-audio: EASC version 0xb0', 'run 1 ready'], args.timeout)
+            transcript.wait('q800-audio-check: streaming', args.timeout)
+            host = None
+            for _ in range(100):
+                try:
+                    host = Q800Host(host_sock); break
+                except (OSError, Exception):
+                    time.sleep(0.1)
+            if host is None:
+                raise RuntimeError('serial B hostlink did not answer')
+            restart_wall = time.monotonic()
+            host.restart('q800-audio')
+            host.close()
+            transcript.wait(['q800-audio: stopped (run 1)', 'run 2 ready'], args.timeout)
+            transcript.wait('q800-audio-check: done', args.timeout)
+            text = transcript.text()
+            done = [line for line in text.splitlines() if 'q800-audio-check: done' in line][-1]
+            print(done)
+            if ', 0 failed' not in done:
+                raise RuntimeError(f'calibration client reported failures: {done}')
+            gaps = int(done.split('gaps,')[0].split()[-1])
+            if gaps < 1:
+                raise RuntimeError(f'calibration client did not reconnect after the service restart: {done}')
+            for bad in ('KERNEL PANIC', 'user fault', 'kernel fault', 'q800-audio: failed', 'q800-audio: no `audio`'):
+                if bad in text:
+                    raise RuntimeError(f'serial log contains {bad!r}')
+            qmp(qmp_sock, 'quit')
+            process.wait(timeout=15)
+            result = analyze(wav, restart_wall, start_wall)
+            result['client_gaps'] = gaps
+            result['service_runs'] = text.count('q800-audio: EASC version 0xb0')
+            print('q800 audio capture: PASS ' + json.dumps(result, sort_keys=True))
+            if args.keep:
+                args.keep.mkdir(parents=True, exist_ok=True)
+                (args.keep / 'audio.wav').write_bytes(wav.read_bytes())
+                (args.keep / 'serial.log').write_text(transcript.text())
+        finally:
+            if process.poll() is None:
+                try:
+                    qmp(qmp_sock, 'quit')
+                except Exception:
+                    process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

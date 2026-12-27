@@ -34,14 +34,20 @@ def main():
     core = ('NotoSans-Regular.ttf', 'NotoSans-Bold.ttf', 'NotoSansMono-Regular.ttf')
     fonts = desktop_graph.pack({name: (DROSS/'desktop/fonts'/name).read_bytes() for name in core})
     apps = app_catalog.build('q800', environment=dict(os.environ), desktop=OWN)
+    # A calibration-tone client for m68k/test-audio.py: test images only, started by the launcher.
+    audio_test = bool(os.environ.get('DROSS_Q800_AUDIO_TEST'))
+    start = os.environ.get('DROSS_Q800_START', 'q800-audio-check' if audio_test else 'notepad')
     ini = desktop_graph.init_conf(
-        'q800', source_sha=os.environ['DROSS_SOURCE_SHA'], start='notepad',
+        'q800', source_sha=os.environ['DROSS_SOURCE_SHA'], start=start,
         fonts='@module/fonts.pack=fonts-pack', resources='@module/resources.pack=pack',
         tailscale=False, read_only=True)
     init_conf = out/'init.conf'
     init_conf.write_text(ini)
     app_conf = out/'apps.conf'
-    app_conf.write_bytes(app_catalog.apps_conf('q800'))
+    app_list = app_catalog.apps_conf('q800')
+    if audio_test:
+        app_list += b'q800-audio-check q800-audio-check native 320x132 audio,test Audio calibration\n'
+    app_conf.write_bytes(app_list)
     guest = native.parent.parent/'stripped'
     guest.mkdir(exist_ok=True)
     (guest/'fonts.pack').write_bytes(fonts)
@@ -49,8 +55,10 @@ def main():
     modules = {'apps.conf': app_conf, 'init.conf': init_conf, 'fonts.pack': guest/'fonts.pack',
                'resources.pack': guest/'resources.pack',
                **{grant.module: grant.file for grant in app_catalog.platform('q800').grants}}
+    extra = {'q800-audio-check': native/'q800-audio-check'} if audio_test else {}
     for program, executable in {'init': native/'init', 'serviced': native/'serviced',
-                                'q800-console': native/'q800-console', 'q800-input': native/'q800-input', **apps}.items():
+                                'q800-console': native/'q800-console', 'q800-input': native/'q800-input',
+                                'q800-audio': native/'q800-audio', **apps, **extra}.items():
         # Preserve special notes and runtime symbol layout, without putting
         # debug sections in guest RAM. Fail if a recipe returned another ISA.
         with executable.open('rb') as elf:
