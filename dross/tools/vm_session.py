@@ -150,6 +150,7 @@ Q800_PROMPT = 'dross-q800> '
 Q800_INIT = 'init: all checks passed\n'
 Q800_UNAME = 'Dross m68k 68040 QEMU Quadra 800 (shared kernel)\ndross-q800> '
 Q800_OFF = 'system: power off requested by init'
+Q800_FS_DRAINED = 'power: filesystem q800-fs drained'
 Q800_DISK_SIZE = 256 << 20
 Q800_DISK_UUID = 'd0550000-0000-4000-8000-713830300001'
 
@@ -231,13 +232,15 @@ def serial_problems(text):
     return re.findall(r'(?:Dross/m68k: (?:KERNEL PANIC|(?:user|kernel) fault)|panic on cpu \d+:|crash: pid \d+)[^\n]*', text, re.MULTILINE)
 
 
-def q800_storage_finished(text):
+def q800_storage_finished(text, *, require_fs=True):
     """Proof that init finished its storage and then called the kernel's power-off."""
     requested = text.rfind('initctl: power-off requested by pid ')
     if requested == -1:
         return False
     drained = text.find(END_DONE, requested)
+    filesystem = text.find(Q800_FS_DRAINED, requested)
     return (drained != -1
+            and (not require_fs or requested < filesystem < drained)
             and text.find(Q800_OFF, drained) > drained
             and 'storage drain incomplete' not in text[requested:])
 

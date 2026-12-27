@@ -1691,14 +1691,18 @@ class VirtualMachines(unittest.TestCase):
 
     def test_q800_storage_requires_the_drain_before_power_off(self):
         request = 'initctl: power-off requested by pid 0\n'
+        fs = vm_session.Q800_FS_DRAINED + '\n'
         drain = 'power: disks finished in 30 ms\n'
         off = vm_session.Q800_OFF + '\n'
-        self.assertTrue(vm_session.q800_storage_finished(request + drain + off))
+        self.assertTrue(vm_session.q800_storage_finished(request + fs + drain + off))
+        self.assertFalse(vm_session.q800_storage_finished(request + drain + off))
+        self.assertFalse(vm_session.q800_storage_finished(fs + request + drain + off))
+        self.assertFalse(vm_session.q800_storage_finished(request + drain + fs + off))
         self.assertFalse(vm_session.q800_storage_finished(request + off))
         self.assertFalse(vm_session.q800_storage_finished(request + off + drain))
         self.assertFalse(vm_session.q800_storage_finished(drain + request + off))
-        self.assertFalse(vm_session.q800_storage_finished(request + drain + off + request))
-        self.assertFalse(vm_session.q800_storage_finished(request + drain + 'power: storage drain incomplete\n' + off))
+        self.assertFalse(vm_session.q800_storage_finished(request + fs + drain + off + request))
+        self.assertFalse(vm_session.q800_storage_finished(request + fs + drain + 'power: storage drain incomplete\n' + off))
 
     def test_q800_disk_never_formats_an_existing_file(self):
         with tempfile.TemporaryDirectory() as tmp:
