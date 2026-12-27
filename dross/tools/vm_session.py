@@ -25,6 +25,7 @@ import signal
 import socket
 import stat
 import string
+import struct
 import subprocess
 import sys
 import tempfile
@@ -218,6 +219,26 @@ def serial_readiness(text, source):
     failed = serial_problems(text)
     missing = [f'missing: {line}' for line in (f'DROSS_SOURCE_SHA={source}\n', Q800_INIT, Q800_UNAME) if line not in text]
     return not failed and not missing, failed + missing
+
+
+def finalize_q800_wave(path):
+    """QEMU may quit before writing the length fields in its PCM header."""
+    if not path.exists():
+        return
+    with path.open('r+b') as wave:
+        header = wave.read(44)
+        if (len(header) != 44 or header[:4] != b'RIFF' or header[8:16] != b'WAVEfmt '
+                or header[16:22] != b'\x10\x00\x00\x00\x01\x00' or header[36:40] != b'data'
+                or header[40:44] != b'\0' * 4):
+            return
+        size = wave.seek(0, os.SEEK_END)
+        frame = int.from_bytes(header[32:34], 'little')
+        if not 44 <= size <= 0xffffffff or frame == 0 or (size - 44) % frame:
+            raise ValueError('unexpected length in QEMU WAV capture')
+        wave.seek(4)
+        wave.write(struct.pack('<I', size - 8))
+        wave.seek(40)
+        wave.write(struct.pack('<I', size - 44))
 
 
 def q800_readiness(text, source, catalog_apps=None):
@@ -499,6 +520,11 @@ def serve(run):
     status = 'pass' if passed else 'fail'
     if disk_lock is not None:
         disk_lock.close()
+    if audio is not None:
+        try:
+            finalize_q800_wave(run/audio)
+        except (OSError, ValueError) as error:
+            state['audio_error'] = str(error)
     update(phase='finished', status=status, clean_end=clean, runner_exit=child.returncode, finished_unix=time.time())
 
 

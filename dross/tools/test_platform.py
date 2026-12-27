@@ -6,10 +6,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import wave
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -1715,6 +1717,21 @@ class VirtualMachines(unittest.TestCase):
                     vm_session.q800_disk(store)
                 command.assert_not_called()
             self.assertEqual(disk.read_bytes(), b'not our disk')
+
+    def test_q800_finalizes_qemu_wav_without_touching_pcm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'audio.wav'
+            pcm = b'\x01\x02\x03\x04' * 23
+            path.write_bytes(b'RIFF\0\0\0\0WAVEfmt ' +
+                             struct.pack('<IHHIIHH', 16, 1, 2, 44100, 176400, 4, 16) +
+                             b'data\0\0\0\0' + pcm)
+            vm_session.finalize_q800_wave(path)
+            with wave.open(str(path), 'rb') as audio:
+                self.assertEqual(audio.getnframes(), 23)
+                self.assertEqual(audio.readframes(23), pcm)
+            finalized = path.read_bytes()
+            vm_session.finalize_q800_wave(path)
+            self.assertEqual(path.read_bytes(), finalized)
 
     @unittest.skipUnless(shutil.which('mke2fs'), 'requires e2fsprogs')
     def test_q800_disk_is_persistent_and_exclusive(self):
