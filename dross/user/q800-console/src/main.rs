@@ -183,7 +183,9 @@ fn init_b(ctrl: *mut u8, _data: *mut u8) {
     let _ = b_read(ctrl);
 }
 
-fn b_byte(ctrl: *mut u8, data: *mut u8) -> Option<u8> {
+/// Waits for the first byte of a frame with the CPU mostly idle. The q800 scheduler ticks at
+/// 100 Hz, so sleeping between bytes inside a frame would cap the one-byte SCC register at ~100 B/s.
+fn b_byte_idle(ctrl: *mut u8, data: *mut u8) -> Option<u8> {
     loop {
         if STOP.load(Ordering::Acquire) {
             return None;
@@ -191,11 +193,30 @@ fn b_byte(ctrl: *mut u8, data: *mut u8) -> Option<u8> {
         if b_read(ctrl) & 1 != 0 {
             return Some(unsafe { data.read_volatile() });
         }
-        thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Inside a frame: spin/yield so each byte QEMU places in the one-byte ESCC register is taken as
+/// soon as it arrives, with a stall bound so a broken host cannot spin forever.
+fn b_byte_fast(ctrl: *mut u8, data: *mut u8) -> Option<u8> {
+    let started = sys::clock();
+    loop {
+        if STOP.load(Ordering::Acquire) {
+            return None;
+        }
+        if b_read(ctrl) & 1 != 0 {
+            return Some(unsafe { data.read_volatile() });
+        }
+        if sys::clock().saturating_sub(started) > 10_000_000_000 {
+            return None;
+        }
+        sys::yield_now();
     }
 }
 
 fn b_put(ctrl: *mut u8, data: *mut u8, byte: u8) -> bool {
+    let started = sys::clock();
     loop {
         if STOP.load(Ordering::Acquire) {
             return false;
@@ -204,7 +225,10 @@ fn b_put(ctrl: *mut u8, data: *mut u8, byte: u8) -> bool {
             unsafe { data.write_volatile(byte) };
             return true;
         }
-        thread::sleep(Duration::from_millis(1));
+        if sys::clock().saturating_sub(started) > 10_000_000_000 {
+            return false;
+        }
+        sys::yield_now();
     }
 }
 
@@ -226,8 +250,25 @@ fn hostlink(page: usize, control: Handle, images: Handle) {
         if STOP.load(Ordering::Acquire) {
             return;
         }
-        // Find the frame magic, resynchronizing from arbitrary noise or a truncated frame.
-        let Some(byte) = b_byte(bctrl, bdata) else { return };
+        // Find the frame magic, resynchronizing from arbitrary noise or a truncated frame. Once
+        // the first magic byte is seen, read the rest fast so one-byte ESCC RX keeps up.
+        let byte = if matched == 0 {
+            match b_byte_idle(bctrl, bdata) {
+                Some(byte) => byte,
+                None => return,
+            }
+        } else {
+            match b_byte_fast(bctrl, bdata) {
+                Some(byte) => byte,
+                None => {
+                    if STOP.load(Ordering::Acquire) {
+                        return;
+                    }
+                    matched = 0;
+                    continue;
+                }
+            }
+        };
         if byte == HOST_MAGIC[matched] {
             header[matched] = byte;
             matched += 1;
@@ -244,9 +285,18 @@ fn hostlink(page: usize, control: Handle, images: Handle) {
         matched = 0;
         let mut got = 4usize;
         while got < HOST_HEADER {
-            let Some(byte) = b_byte(bctrl, bdata) else { return };
+            let Some(byte) = b_byte_fast(bctrl, bdata) else {
+                if STOP.load(Ordering::Acquire) {
+                    return;
+                }
+                matched = 0;
+                break;
+            };
             header[got] = byte;
             got += 1;
+        }
+        if got != HOST_HEADER {
+            continue;
         }
         handle_frame(bctrl, bdata, &header, control, images);
     }
@@ -314,8 +364,11 @@ fn handle_frame(bctrl: *mut u8, bdata: *mut u8, header: &[u8; HOST_HEADER], cont
             let mut offset = 0usize;
             let mut ok = true;
             while offset < len {
-                let Some(byte) = b_byte(bctrl, bdata) else {
-                    STOP.store(true, Ordering::Release);
+                let Some(byte) = b_byte_fast(bctrl, bdata) else {
+                    if STOP.load(Ordering::Acquire) {
+                        return;
+                    }
+                    send_reply(bctrl, bdata, id, deploy::status::FAILED, &[]);
                     return;
                 };
                 unsafe { base.add(offset).write(byte) };
@@ -377,7 +430,7 @@ fn handle_frame(bctrl: *mut u8, bdata: *mut u8, header: &[u8; HOST_HEADER], cont
 
 fn read_exact(ctrl: *mut u8, data: *mut u8, out: &mut [u8]) -> bool {
     for slot in out.iter_mut() {
-        let Some(byte) = b_byte(ctrl, data) else { return false };
+        let Some(byte) = b_byte_fast(ctrl, data) else { return false };
         *slot = byte;
     }
     true
