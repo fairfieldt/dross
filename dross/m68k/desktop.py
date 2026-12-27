@@ -29,10 +29,10 @@ def main():
     args = parser.parse_args()
     out, native = args.out.resolve(), args.native.resolve()
 
-    # Keep the smaller machines' boot bundle compact. These are existing
-    # shared fonts and assets; we omit optional CJK faces, not app features.
-    fonts = desktop_graph.pack({p.name: p.read_bytes() for p in sorted(
-        (DROSS/'desktop/fonts').iterdir()) if p.suffix in ('.ttf', '.otf')})
+    # The same core faces as the native phone bring-up. Avoid optional
+    # full-script and symbol faces in this small offline image.
+    core = ('NotoSans-Regular.ttf', 'NotoSans-Bold.ttf', 'NotoSansMono-Regular.ttf')
+    fonts = desktop_graph.pack({name: (DROSS/'desktop/fonts'/name).read_bytes() for name in core})
     apps = app_catalog.build('q800', environment=dict(os.environ), desktop=OWN)
     ini = desktop_graph.init_conf(
         'q800', source_sha=os.environ['DROSS_SOURCE_SHA'], start='notepad',
@@ -50,7 +50,7 @@ def main():
                'resources.pack': guest/'resources.pack',
                **{grant.module: grant.file for grant in app_catalog.platform('q800').grants}}
     for program, executable in {'init': native/'init', 'serviced': native/'serviced',
-                                'q800-console': native/'q800-console', **apps}.items():
+                                'q800-console': native/'q800-console', 'q800-input': native/'q800-input', **apps}.items():
         # Preserve special notes and runtime symbol layout, without putting
         # debug sections in guest RAM. Fail if a recipe returned another ISA.
         with executable.open('rb') as elf:

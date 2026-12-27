@@ -4,6 +4,9 @@ native-only = true
 
 [base]
 channels = ["channel seat"]
-drivers = ["service q800-console @serial=scc"]
+drivers = [
+    "service q800-console @serial=scc",
+    "service q800-input @q800-input-ring=ring @q800-input-notify=notify @seat=seat",
+]
 
 session = "%offset=$display-offset %boot-epoch=$boot-epoch"

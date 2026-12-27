@@ -1,0 +1,8 @@
+--- a/llvm/lib/Target/M68k/M68kInstrData.td
++++ b/llvm/lib/Target/M68k/M68kInstrData.td
+@@ -621,2 +621,4 @@
+     def MOV#EXT#Xd32d8  : MxPseudoMove_RR<MxType32d,  MxType8d>;
+-    def MOV#EXT#Xd32d16 : MxPseudoMove_RR<MxType32r, MxType16r>;
++    // EXT and AND-immediate only accept data registers. In particular, an
++    // address destination would encode an AND to the corresponding Dn.
++    def MOV#EXT#Xd32d16 : MxPseudoMove_RR<MxType32d, MxType16d>;

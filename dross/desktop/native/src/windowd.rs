@@ -126,6 +126,7 @@ struct Connection {
     /// How many messages the client must have read to have seen the last of those sent.
     sent_mark: u32,
     pointer_down: bool,
+    first_presented: bool,
     /// Input dropped because this client stopped reading.
     dropped: u64,
     surfaces: Vec<Surface>,
@@ -595,6 +596,7 @@ fn connect(
         held: Vec::new(),
         sent_mark: 0,
         pointer_down: false,
+        first_presented: false,
         dropped: 0,
         surfaces: Vec::new(),
         dead: false,
@@ -1359,6 +1361,7 @@ fn run_common(
                 held: Vec::new(),
                 sent_mark: 0,
                 pointer_down: false,
+                first_presented: false,
                 dropped: 0,
                 surfaces: Vec::new(),
                 dead: false,
@@ -1697,7 +1700,14 @@ fn run_common(
                                             )
                                         });
                                     match result {
-                                        Ok(d) => vec![d],
+                                        Ok(d) => {
+                                            if !connections[i].first_presented {
+                                                connections[i].first_presented = true;
+                                                let title = server.window_title(p.window).unwrap_or("");
+                                                dross_rt::println!("windowd: client {id} first window frame {title:?}");
+                                            }
+                                            vec![d]
+                                        },
                                         Err(e) => failed(p.serial, p.window, e),
                                     }
                                 }

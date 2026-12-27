@@ -15,7 +15,7 @@ import pinned
 LLVM = 'bd7951a39a64ff0079af1bdbe48711edb39b059f'
 CCR = 'e7dd336e0f7884c34108a1e722205a16c3f5307b'
 CACHE = DROSS/'target/q800-llvm'
-PATCHES = [Path(__file__).with_name(name) for name in ('frame-index.patch', 'divide-quotient.patch')]
+PATCHES = [Path(__file__).with_name(name) for name in ('frame-index.patch', 'divide-quotient.patch', 'select-carry.patch', 'extend-data-reg.patch', 'move-width.patch')]
 
 
 def patch_version():

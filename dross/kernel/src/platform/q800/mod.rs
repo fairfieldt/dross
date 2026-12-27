@@ -13,6 +13,7 @@ pub mod log;
 #[path = "../fdt/pm.rs"]
 pub mod pm;
 pub mod display;
+pub mod input;
 pub mod timer;
 
 const SCC: usize = 0x5000_c020;
@@ -110,6 +111,7 @@ extern "C" fn boot_cpu(arg: u64) -> ! {
     sched::init_cpu();
     crate::smp::set_online(1);
     timer::init();
+    let input = input::init();
     let start = u64::from(boot.initrd);
     let bytes = unsafe { core::slice::from_raw_parts(mem::virt(start) as *const u8, boot.initrd_len as usize) };
     let directory = boot_bundle::directory::Directory::parse(bytes).expect("q800 boot bundle");
@@ -134,6 +136,10 @@ extern "C" fn boot_cpu(arg: u64) -> ! {
     add("serial", Object::Memory(Arc::new(Memory::device(SCC_PAGE, PAGE))));
     add("resource/system", Object::Resource(Arc::new(Resource::root(Kind::System, dross_abi::telemetry::SYSTEM_SLOTS))));
     add("display", Object::Memory(Arc::new(Memory::display(display::VRAM_BASE, display::SIZE))));
+    for (name, entry) in input.entries() {
+        text.push_str(&format!("@{name}\n"));
+        handles.push(entry);
+    }
     text.push_str(&format!(
         "boot-epoch {epoch}\ndisplay-width {}\ndisplay-height {}\ndisplay-stride {}\ndisplay-offset {}\ndisplay-format bgr\n",
         display::WIDTH, display::HEIGHT, display::STRIDE, display::OFFSET

@@ -1683,6 +1683,8 @@ class VirtualMachines(unittest.TestCase):
                 'windowd: first frame on the display at 500 ms\nlauncher: lists notepad controls\n')
         self.assertFalse(vm_session.q800_readiness(text, VM_SHA, ['notepad', 'controls'])[0])
         text += 'launcher: started oscar-notepad\n'
+        self.assertFalse(vm_session.q800_readiness(text, VM_SHA, ['notepad', 'controls'])[0])
+        text += 'windowd: client 1 first window frame "Notepad"\n'
         self.assertTrue(vm_session.q800_readiness(text, VM_SHA, ['notepad', 'controls'])[0])
         self.assertFalse(vm_session.q800_readiness(text, VM_SHA, ['notepad'])[0])
         self.assertFalse(vm_session.q800_readiness(text + 'crash: pid 9\n', VM_SHA)[0])

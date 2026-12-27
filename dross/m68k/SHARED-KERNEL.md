@@ -15,7 +15,7 @@ failure: the probe printed the wrong value using GNU startup and serial code
 before enabling the MMU.
 
 The port builds the exact `llvm-project` revision used by
-`nightly-2026-12-12`, with three narrowly scoped fixes:
+`nightly-2026-12-12`, with local code-generation fixes:
 
 - [LLVM e7dd336](https://github.com/llvm/llvm-project/commit/e7dd336e0f7884c34108a1e722205a16c3f5307b),
   preserving the condition register across physical-register copies when live.
@@ -30,6 +30,16 @@ The port builds the exact `llvm-project` revision used by
   hard-coded Dr=D0 corrupted the caller's live D0. In Oscar's glyph loop,
   the remainder clobbered an array index and took windowd into an unmapped
   page. The shared desktop smoke exercises the corrected code.
+- [`select-carry.patch`](toolchain/select-carry.patch) avoids replacing
+  compare/select masks with `SUBX`: `CMP` updates C, not X. This made the
+  default ICU locale compare equal to a longer tag and loop during startup.
+- [`extend-data-reg.patch`](toolchain/extend-data-reg.patch) restricts register
+  widening to data registers: `AND`/`EXT` cannot write an address register.
+  Before this fix a zero extension selected for A4 instead truncated D4,
+  corrupting the font shaping library's array base.
+- [`move-width.patch`](toolchain/move-width.patch) rejects load/store fusion
+  when a load extends or a store truncates. The bad fold made a font outline's
+  16-bit counts read four bytes each, giving a spurious 351 MB allocation.
 
 `platforms.toml` pins the source archive and upstream patch by SHA-256.
 `toolchain/llvm.py` goes through `tools/pinned.py`, then builds the dylib under

@@ -37,5 +37,6 @@ pub fn fire() {
     }
     write(IFR, T1);
     TICKS.fetch_add(1, Ordering::Relaxed);
+    super::input::poll();
     crate::sched::timer_interrupt();
 }

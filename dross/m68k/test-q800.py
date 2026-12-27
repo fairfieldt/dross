@@ -101,7 +101,8 @@ def desktop(image, source, screens):
         screens.mkdir(parents=True, exist_ok=True)
         with Guest(image, image/'boot.bundle', sock) as guest:
             for required in ('launcher: lists ', 'windowd: first frame on the display',
-                             'launcher: started oscar-notepad', 'init: all checks passed'):
+                             'launcher: started oscar-notepad', 'first window frame "Notepad"',
+                             'init: all checks passed'):
                 if required not in guest.text:
                     guest.offset = 0
                     guest.expect(required + ('\n' if required.endswith('passed') else ''), 90)
@@ -139,20 +140,28 @@ def desktop(image, source, screens):
                 key(letter)
             if screen('notepad-typed') == notepad:
                 raise RuntimeError('Notepad did not draw after ADB keyboard input')
-            key('meta_l', 'spc')
-            time.sleep(1)
-            chooser = screen('launcher')
-            for letter in 'control':
-                key(letter)
-            key('ret')
-            guest.offset = 0
-            guest.expect('launcher: started oscar-controls', 30)
-            time.sleep(1)
-            if screen('every-control') == chooser:
-                raise RuntimeError('Every Control did not draw after launch')
+            for query, program, shot in (
+                ('control', 'oscar-controls', 'every-control'),
+                ('scrawl', 'oscar-scrawl', 'scrawl'),
+                ('settings', 'oscar-settings', 'settings'),
+                ('resource', 'oscar-resource-monitor', 'resource-monitor'),
+            ):
+                key('meta_l', 'spc')
+                chooser = screen('launcher-' + shot)
+                for letter in query:
+                    key(letter)
+                before = len(guest.text)
+                key('ret')
+                guest.offset = before
+                guest.expect('launcher: started ' + program, 25)
+                guest.offset = before
+                guest.expect('first window frame ', 25)
+                time.sleep(.5)
+                if screen(shot) == chooser:
+                    raise RuntimeError(f'{program} did not draw after launch')
             if failures := serial_problems(guest.text):
                 raise RuntimeError(f'guest fault: {failures}')
-    print('q800 desktop smoke: PASS (Oscar scanout, Notepad, ADB keyboard, launcher, Every Control)')
+    print('q800 desktop smoke: PASS (Oscar scanout, ADB keyboard, launcher, five native app windows)')
 
 
 def main():
