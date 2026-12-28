@@ -5,22 +5,26 @@
 //! answered by `CLOS` + found. Those replies name no request, so at most one activation is in
 //! flight at a time.
 //!
-//! On startup the launcher sends a sync request: `CLOS` with the invalid-UTF-8 `SYNC_BODY`. A
-//! window server from this build answers it with its capability messages (`SURF` twice, `ADJU`,
-//! `PNTR`) and then `SYNC` + the echoed body. Its first set of capability messages is sent after
-//! its first rendered frame, so the `SYNC` reply is both a readiness signal and a unique FIFO
-//! barrier: every reply to an earlier launcher run precedes it and is discarded. The repeated
-//! `SURF` is idempotent to an older launcher, and the capability resend answers a launcher that
-//! restarted against an already running server and missed the first set.
+//! On startup this launcher sends a sync request: `CLOS` with the invalid-UTF-8 marker and a
+//! nonce unique to this launcher run (`SYNC_TAG` + `Nonce`). A window server from this build
+//! answers it with its capability messages (including [`LAUNCHER_SYNC_CAP`], the explicit
+//! SYNC-capability marker) and then `SYNC` + the echoed marker and nonce. Its first capability
+//! set is sent only after its first successful present, so the matching `SYNC` reply is both a
+//! readiness signal and a unique FIFO barrier: every reply to an earlier launcher run precedes
+//! it and is discarded, and an older run's `SYNC` reply cannot match this run's nonce. The
+//! capability resend answers a launcher that restarted against an already running server and
+//! missed the first set.
 //!
 //! An older window server decodes the sync body to the empty app name, closes nothing, and replies
-//! `CLOS`; the launcher recognizes it by its single `SURF` (or by that `CLOS` when no capability
-//! block arrives on a restart), and takes `CLOS` as the fallback barrier. `Server::name_app`
-//! refuses the empty name so it can never match an app.
+//! `CLOS`; the launcher recognizes it by the absence of the sync-capability marker in its
+//! capability block (or by that `CLOS` when no capability block arrives on a restart), and takes
+//! `CLOS` as the fallback barrier. `Server::name_app` refuses the empty name so it can never
+//! match an app.
 //!
-//! Physical VAIO trials (`results/q800-storage-audio-vaio-20261227/launcher-pc-0e45/`) showed the
-//! old 2 s ACTIVATE wait expiring before windowd's first frame, so `%start=notepad` reported
-//! `didn't start: TimedOut` and never retried; a later trial with slower capture started it.
+//! Physical VAIO trials (`results/q800-storage-audio-vaio-20261227/launcher-pc-0e45/`) recorded
+//! `launcher: notepad didn't start` with the error text clipped by the camera; source analysis
+//! points to the old 2 s ACTIVATE read expiring before windowd's first frame (a later capture
+//! change started it). The timeout is removed regardless of the exact error string.
 
 use alloc::{collections::VecDeque, vec::Vec};
 
@@ -30,22 +34,41 @@ pub const ACTIVATION_REPLY: &[u8; 4] = b"ACTV";
 pub const CLOSE_REPLY: &[u8; 4] = b"CLOS";
 /// Window server reply to the launcher's sync request: `SYNC` and the echoed request body.
 pub const SYNC_REPLY: &[u8; 4] = b"SYNC";
-/// The invalid-UTF-8 body of a sync request. A window server from this build recognizes it by
-/// being invalid UTF-8 and echoes it; an older one decodes it to the empty app name.
-pub const SYNC_BODY: &[u8] = &[0xff, 0xfe, b'd', b'r', b'o', b's', 0x0e, 0x45];
+/// A leading invalid-UTF-8 tag identifying a sync request body. An older server decodes the whole
+/// body to the empty app name; a current one echoes it.
+pub const SYNC_TAG: &[u8] = &[0xff, 0xfe, b's', b'y', b'n', b'c'];
+/// Per-launcher-run nonce: the monotonic clock at startup and the service start count.
+pub type Nonce = [u8; 16];
 
-/// The sync request: a `CLOS` prefix (which an older server answers harmlessly) with `SYNC_BODY`.
-pub fn sync_request() -> Vec<u8> {
+/// The explicit capability marker sent by a window server that answers the sync request. It is
+/// an `OPEN` message with an impossible command: an older launcher's `heard` accepts it as an
+/// `OPEN` and queues it, and its dispatch finds no such program and does nothing. An unknown
+/// message type would instead make an older launcher's start-reply read return `InvalidArgs`.
+pub const LAUNCHER_SYNC_CAP: &[u8] = b"OPEN\0dross-sync-capability";
+
+/// The sync request: a `CLOS` prefix (which an older server answers harmlessly) with `SYNC_TAG`
+/// and `nonce`.
+pub fn sync_request(nonce: &Nonce) -> Vec<u8> {
     let mut request = Vec::from(*CLOSE_REPLY);
-    request.extend_from_slice(SYNC_BODY);
+    request.extend_from_slice(SYNC_TAG);
+    request.extend_from_slice(nonce);
     request
 }
 
-/// Whether `message` is the reply to `sync_request`.
-pub fn sync_reply(message: &[u8]) -> bool {
-    message.len() == SYNC_REPLY.len() + SYNC_BODY.len()
+/// The reply to `sync_request(nonce)`.
+pub fn sync_ack(nonce: &Nonce) -> Vec<u8> {
+    let mut reply = Vec::from(*SYNC_REPLY);
+    reply.extend_from_slice(SYNC_TAG);
+    reply.extend_from_slice(nonce);
+    reply
+}
+
+/// Whether `message` is the reply to `sync_request(nonce)`.
+pub fn sync_reply(message: &[u8], nonce: &Nonce) -> bool {
+    message.len() == SYNC_REPLY.len() + SYNC_TAG.len() + nonce.len()
         && &message[..4] == &SYNC_REPLY[..]
-        && &message[4..] == SYNC_BODY
+        && &message[4..4 + SYNC_TAG.len()] == SYNC_TAG
+        && &message[4 + SYNC_TAG.len()..] == nonce
 }
 
 /// The found flag of an `ACTV` reply, or None for any other message.
@@ -72,16 +95,22 @@ pub struct Activations<T> {
     active: Option<T>,
     phase: Phase,
     older: bool,
+    nonce: Nonce,
 }
 
 impl<T> Activations<T> {
-    pub fn new() -> Self {
-        Self { waiting: VecDeque::new(), active: None, phase: Phase::SendSync, older: false }
+    pub fn new(nonce: Nonce) -> Self {
+        Self { waiting: VecDeque::new(), active: None, phase: Phase::SendSync, older: false, nonce }
     }
 
     /// The sync request still has to be written to the channel.
     pub fn barrier_needed(&self) -> bool {
         self.phase == Phase::SendSync
+    }
+
+    /// The sync request for this run, carrying its unique nonce.
+    pub fn barrier_request(&self) -> Vec<u8> {
+        sync_request(&self.nonce)
     }
 
     /// The barrier request is now on the channel.
@@ -91,8 +120,8 @@ impl<T> Activations<T> {
         }
     }
 
-    /// The capability block showed an older server (one `SURF`): its reply to the sync request is
-    /// the `CLOS` fallback barrier instead of `SYNC`.
+    /// The capability block showed an older server (no `LAUNCHER_SYNC_CAP`): its reply to the sync
+    /// request is the `CLOS` fallback barrier instead of `SYNC`.
     pub fn older_server(&mut self) {
         self.older = true;
         if self.phase == Phase::WaitSync {
@@ -104,9 +133,10 @@ impl<T> Activations<T> {
         self.phase == Phase::WaitSync
     }
 
-    /// The sync reply arrived: every earlier reply has preceded it.
-    pub fn sync_reply(&mut self) -> bool {
-        if self.phase == Phase::WaitSync {
+    /// A message from the window server; `true` only for the `SYNC` reply matching this run's
+    /// nonce. A `SYNC` echoed for an earlier run's nonce is ignored.
+    pub fn sync_reply(&mut self, message: &[u8]) -> bool {
+        if self.phase == Phase::WaitSync && sync_reply(message, &self.nonce) {
             self.phase = Phase::Ready;
             true
         } else {
@@ -182,7 +212,7 @@ impl<T> Activations<T> {
 
 impl<T> Default for Activations<T> {
     fn default() -> Self {
-        Self::new()
+        Self::new([0; 16])
     }
 }
 
@@ -192,37 +222,58 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    fn nonce(seed: u8) -> Nonce {
+        [seed; 16]
+    }
+
     #[test]
     fn sync_messages_are_distinct_and_an_invalid_name_decodes_to_empty() {
-        let body = core::hint::black_box(SYNC_BODY);
-        assert!(core::str::from_utf8(body).is_err());
-        let sync = sync_request();
-        assert_eq!(&sync[..4], &CLOSE_REPLY[..]);
-        assert_eq!(&sync[4..], SYNC_BODY);
+        let tag = core::hint::black_box(SYNC_TAG);
+        assert!(core::str::from_utf8(tag).is_err());
+        let request = sync_request(&nonce(1));
+        assert_eq!(&request[..4], &CLOSE_REPLY[..]);
+        assert_eq!(&request[4..], [SYNC_TAG, &nonce(1)].concat());
         let mut ack = Vec::from(*SYNC_REPLY);
-        ack.extend_from_slice(SYNC_BODY);
-        assert!(sync_reply(&ack));
-        assert!(!sync_reply(&[b'C', b'L', b'O', b'S', 0]));
+        ack.extend_from_slice(&request[4..]);
+        assert!(sync_reply(&ack, &nonce(1)));
+        assert!(!sync_reply(&ack, &nonce(2)));
+        assert!(!sync_reply(&[b'C', b'L', b'O', b'S', 0], &nonce(1)));
         // Short messages (the capability markers are four bytes) must not be indexed past their end.
-        assert!(!sync_reply(b"SURF"));
+        assert!(!sync_reply(b"SURF", &nonce(1)));
         assert_eq!(close_reply(b"SURF"), None);
         assert_eq!(activation_reply(b"SURF"), None);
         assert_eq!(close_reply(&[b'C', b'L', b'O', b'S', 0]), Some(false));
         assert_eq!(activation_reply(&[b'A', b'C', b'T', b'V', 1]), Some(true));
         assert_eq!(activation_reply(&[b'C', b'L', b'O', b'S', 0]), None);
+        assert!(LAUNCHER_SYNC_CAP.starts_with(b"OPEN"));
+        let command = core::str::from_utf8(&LAUNCHER_SYNC_CAP[4..]).expect("older heard parses OPEN command");
+        assert!(command.starts_with('\0'));
+    }
+
+    #[test]
+    fn a_stale_sync_reply_from_an_earlier_run_is_ignored() {
+        let mut q: Activations<&str> = Activations::new(nonce(1));
+        q.barrier_sent();
+        assert!(!q.sync_reply(&sync_ack(&nonce(2))));
+        assert!(q.sync_waiting());
+        assert!(!q.ready());
+        assert!(q.sync_reply(&sync_ack(&nonce(1))));
+        assert!(q.ready());
+        assert!(!q.sync_reply(&sync_ack(&nonce(1))));
     }
 
     #[test]
     fn starts_send_the_sync_barrier_and_keep_one_activation_in_flight() {
-        let mut q = Activations::new();
+        let mut q = Activations::new(nonce(1));
         q.push("a");
         q.push("b");
         assert!(q.barrier_needed());
+        assert_eq!(q.barrier_request(), sync_request(&nonce(1)));
         q.barrier_sent();
         assert!(!q.ready());
-        assert!(q.sync_reply()); // the reply to the request just sent
+        assert!(q.sync_reply(&sync_ack(&nonce(1))));
         assert!(q.ready());
-        assert!(!q.sync_reply()); // an extra sync reply is ignored
+        assert!(!q.sync_reply(&sync_ack(&nonce(1)))); // an extra sync reply is ignored
         let first = q.pop_waiting().unwrap();
         q.set_active(first);
         // Second request is not sent until the first is resolved.
@@ -235,13 +286,13 @@ mod tests {
 
     #[test]
     fn an_older_server_takes_the_clos_barrier() {
-        let mut q: Activations<&str> = Activations::new();
+        let mut q: Activations<&str> = Activations::new(nonce(1));
         q.barrier_sent();
         q.older_server();
         // The sync request already sent is the older server's `CLOS` fence, so nothing more is written.
         assert!(!q.barrier_needed());
         assert!(q.awaiting_fence());
-        assert!(!q.sync_reply());
+        assert!(!q.sync_reply(&sync_ack(&nonce(1))));
         q.fence_reply();
         assert!(q.ready());
     }
@@ -256,14 +307,14 @@ mod tests {
         let same = |request: &Request, program, argument| {
             request.program == program && request.argument == argument
         };
-        let mut q = Activations::new();
+        let mut q = Activations::new(nonce(1));
         q.push(Request { program: "notepad", argument: None, replies: vec!["start"] });
         q.push(Request { program: "browser", argument: Some("a"), replies: vec!["open a"] });
         assert!(q.find_mut(|r| same(r, "notepad", None)).map(|r| { r.replies.push("tap"); true }).unwrap_or(false));
         assert!(q.find_mut(|r| same(r, "browser", Some("a"))).map(|r| { r.replies.push("open a again"); true }).unwrap_or(false));
         assert!(q.find_mut(|r| same(r, "browser", Some("b"))).is_none());
         q.barrier_sent();
-        q.sync_reply();
+        q.sync_reply(&sync_ack(&nonce(1)));
         let first = q.pop_waiting().unwrap();
         assert_eq!(first.replies, ["start", "tap"]);
         q.set_active(first);
@@ -274,10 +325,10 @@ mod tests {
 
     #[test]
     fn stale_activation_replies_are_ignored_and_cancel_drains_everything() {
-        let mut q = Activations::new();
+        let mut q = Activations::new(nonce(1));
         q.barrier_sent();
         assert_eq!(q.reply(false), None); // a stale ACTV before the sync barrier reply
-        q.sync_reply();
+        q.sync_reply(&sync_ack(&nonce(1)));
         q.push("a");
         q.push("b");
         let active = q.pop_waiting().unwrap();

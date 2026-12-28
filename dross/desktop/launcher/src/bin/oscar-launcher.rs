@@ -48,6 +48,7 @@ use oscar_desktop_native::windowd::{
     LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APP, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
     LAUNCHER_ADJUSTS, LAUNCHER_CONNECT_SYSTEM, LAUNCHER_POINTER, LAUNCHER_POWER_KEY, LAUNCHER_SURFACES,
 };
+use oscar_desktop_native::windowd::LAUNCHER_SYNC_CAP;
 use oscar_intl::Intl;
 use oscar_launcher::{Decision, HEIGHT, Launcher, MenuAction, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, POWER_HEIGHT, POWER_TOUCH_HEIGHT, POWER_WIDTH, Permission, PowerDialog, Program, Reach, WIDTH, app_line, handshake, m, menu_actions};
 use oscar_launcher::routing::{CheckedExits, Connections, Driver, Graphics, Provider, reap_children};
@@ -434,8 +435,8 @@ struct Desktop<'a> {
     /// How many surfaces the window server gives a shared window, as it said (LAUNCHER_SURFACES); programs get it as
     /// `window-surfaces`. None from a server that doesn't say.
     window_surfaces: Option<u32>,
-    /// How many `SURF` capability messages the window server sent. Two says it supports `SYNC`.
-    surface_offers: u32,
+    /// The window server sent the explicit `SYNC` capability marker (`LAUNCHER_SYNC_CAP`).
+    sync_capable: bool,
     /// The window server tells a client that asks what it adjusted (LAUNCHER_ADJUSTS); programs get `window-adjusted`.
     window_adjusts: bool,
     /// The window server can hide the pointer and says when the mouse's other button is let go (LAUNCHER_POINTER);
@@ -1232,7 +1233,8 @@ impl Desktop<'_> {
     /// answered and no earlier activation is in flight. Never waits for a reply here.
     fn advance_starts(&mut self) {
         if self.activations.barrier_needed() {
-            match sys::channel_write(self.windowd, &handshake::sync_request(), &[]) {
+            let request = self.activations.barrier_request();
+            match sys::channel_write(self.windowd, &request, &[]) {
                 Ok(()) => self.activations.barrier_sent(),
                 Err(Error::ShouldWait) => return,
                 Err(error) => {
@@ -2511,10 +2513,10 @@ impl Desktop<'_> {
         self.advance_starts();
     }
 
-    /// One message from the window server. `ACTV` answers the one activation in flight (and
-    /// is ignored when none is: a stale reply from an earlier launcher run); `SYNC` answers the
-    /// generation-proof barrier; the older server's fence `CLOS` opens the gate; another `CLOS`
-    /// answers a shell close request.
+    /// One message from the window server. `ACTV` is accepted only when an activation is in
+    /// flight (stale replies from an earlier run are ignored); `SYNC` is accepted only when it
+    /// echoes this run's nonce; `LAUNCHER_SYNC_CAP` marks a server that answers sync; the older
+    /// server's fence `CLOS` opens the gate; another `CLOS` answers a shell close request.
     fn windowd_message(&mut self, message: &[u8]) {
         if let Some(found) = handshake::activation_reply(message) {
             if let Some((pending, found)) = self.activations.reply(found) {
@@ -2522,8 +2524,12 @@ impl Desktop<'_> {
             }
             return;
         }
-        if handshake::sync_reply(message) {
-            if self.activations.sync_reply() {
+        if message == LAUNCHER_SYNC_CAP {
+            self.sync_capable = true;
+            return;
+        }
+        if message.starts_with(handshake::SYNC_REPLY) {
+            if self.activations.sync_reply(message) {
                 self.advance_starts();
             }
             return;
@@ -2544,8 +2550,7 @@ impl Desktop<'_> {
             return;
         }
         self.heard(message);
-        // One `SURF` is an older server; two is this protocol's sync-capable server.
-        if self.window_pointer && self.surface_offers < 2 {
+        if self.window_pointer && !self.sync_capable {
             self.activations.older_server();
             self.advance_starts();
         }
@@ -2561,7 +2566,6 @@ impl Desktop<'_> {
             && let Ok(count) = <[u8; 4]>::try_from(count)
         {
             self.window_surfaces = Some(u32::from_le_bytes(count));
-            self.surface_offers = self.surface_offers.saturating_add(1);
         } else if message == LAUNCHER_ADJUSTS {
             self.window_adjusts = true;
         } else if message == LAUNCHER_POINTER {
@@ -2823,13 +2827,19 @@ fn main(bootstrap: Handle) -> i32 {
         .filter(|(name, _)| name.starts_with("grant/"))
         .map(|(name, handle)| (name.clone(), *handle))
         .collect();
+    let service = dross_rt::service::Service::from(&b);
+    let start = service.start();
+    let supervised = service.supervised();
+    let mut nonce = [0u8; 16];
+    nonce[..8].copy_from_slice(&sys::clock().to_le_bytes());
+    nonce[8..].copy_from_slice(&start.to_le_bytes());
     let mut desktop = Desktop {
         pending_hot_key: false,
         pending_power: false,
         pending_open: Vec::new(),
         published: Vec::new(),
         window_surfaces: None,
-        surface_offers: 0,
+        sync_capable: false,
         window_adjusts: false,
         window_pointer: false,
         stopping: false,
@@ -2839,7 +2849,7 @@ fn main(bootstrap: Handle) -> i32 {
         // whose request IDs must go on rising past the earlier run's (Client::resumed).
         services: b.handle("services").map(|h| {
             let endpoint = unsafe { OwnedHandle::from_raw(h) };
-            if dross_rt::service::Service::from(&b).supervised() { Client::resumed(endpoint) } else { Client::new(endpoint) }
+            if supervised { Client::resumed(endpoint) } else { Client::new(endpoint) }
         }),
         resources: None,
         windowd,
@@ -2850,7 +2860,7 @@ fn main(bootstrap: Handle) -> i32 {
         named: Vec::new(),
         jobs: Vec::new(),
         open_argument: None,
-        activations: handshake::Activations::new(),
+        activations: handshake::Activations::new(nonce),
         close_reply: None,
         browser_gpu_restart: None,
         pack,
@@ -2858,7 +2868,7 @@ fn main(bootstrap: Handle) -> i32 {
         graphics_owned: Vec::new(),
         checked_exits: CheckedExits::default(),
         listed: String::new(),
-        service: dross_rt::service::Service::from(&b),
+        service,
         restarting: false,
         retired: Vec::new(),
         shipped_source: None,

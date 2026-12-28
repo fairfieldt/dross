@@ -491,22 +491,25 @@ pub const LAUNCHER_ADJUSTS: &[u8] = b"ADJU";
 /// Also heard once at start: this server takes `Cursor::Hidden`, and sends `SecondaryRelease` to a client that
 /// `UNDERSTANDS_SECONDARY`. The launcher passes it on as `window-pointer`.
 pub const LAUNCHER_POINTER: &[u8] = b"PNTR";
-/// The reply to a launcher's sync request (`CLOS` with an invalid-UTF-8 body): `SYNC` and the
-/// echoed body. A launcher waiting for it knows every reply to an earlier launcher run has passed.
+/// The reply to a launcher's sync request (`CLOS` with an invalid-UTF-8 tag and the run's
+/// nonce): `SYNC` and the echoed request body. A launcher waiting for its matching nonce knows
+/// every reply to an earlier launcher run has passed.
 pub const LAUNCHER_SYNC: &[u8] = b"SYNC";
+/// The explicit SYNC-capability marker in the launcher handshake. It is an `OPEN` message with an
+/// impossible command: an older launcher's `heard` accepts it (and queues nothing that matches a
+/// program), whereas an unknown message type would make its start-reply read return `InvalidArgs`.
+/// Keep equal to `desktop/launcher/src/handshake.rs`'s `LAUNCHER_SYNC_CAP`.
+pub const LAUNCHER_SYNC_CAP: &[u8] = b"OPEN\0dross-sync-capability";
 
-/// Sends the launcher handshake: the capability messages, with `SURF` twice so a launcher from
-/// this build knows this server answers its invalid-UTF-8 `CLOS` sync. An older launcher reads
-/// the repeated `SURF` idempotently. Sent after the first rendered frame, and again in answer to
-/// a launcher run's sync request (a launcher restarted against this running server missed the
-/// first set).
+/// Sends the launcher handshake: the capability messages, including [`LAUNCHER_SYNC_CAP`].
+/// Sent after the first successfully presented frame, and again in answer to a launcher run's
+/// sync request (a launcher restarted against this running server missed the first set).
 fn send_launcher_capabilities(channel: Handle) {
     let mut surfaces = LAUNCHER_SURFACES.to_vec();
     surfaces.extend_from_slice(&MAX_SURFACES.to_le_bytes());
     let _ = sys::channel_write(channel, &surfaces, &[]);
-    // The repeat is the sync-capability marker; `heard` in older launchers sets the same count again.
-    let _ = sys::channel_write(channel, &surfaces, &[]);
     let _ = sys::channel_write(channel, LAUNCHER_ADJUSTS, &[]);
+    let _ = sys::channel_write(channel, LAUNCHER_SYNC_CAP, &[]);
     let _ = sys::channel_write(channel, LAUNCHER_POINTER, &[]);
 }
 
@@ -1393,7 +1396,7 @@ fn run_common(
         server.set_power_key(oscar_desktop::server::PowerKey::Lock);
     }
     // A launcher, if the session has one: it hears the hot key and hands over new connections.
-    // Its capability messages are sent after the first rendered frame (below), so a launcher
+    // Its capability messages are sent after the first successful present (below), so a launcher
     // that gates its first start on them does not race the initial render. A launcher that
     // predates the gate still reads them in its ACTIVATE reply loop (heard()).
     let launcher = b.handle("launcher");
@@ -1418,9 +1421,9 @@ fn run_common(
     let mut setting_refused = false;
     let mut next_connection = connections.len() as u32 + 1;
     let mut presented = false;
-    // The launcher capability messages are sent once, after the first render, before the
-    // launcher channel is read: a new launcher's sync barrier waits for them as readiness,
-    // and an older launcher sees them before the answer to its first ACTIVATE.
+    // The launcher capability messages are sent once, after the first successful present and
+    // before the launcher channel is read: a new launcher's sync barrier waits for them as
+    // readiness, and an older launcher sees them before the answer to its first ACTIVATE.
     let mut launcher_ready = launcher.is_none();
     let mut bytes = vec![0; MAX_PACKET];
     let mut seat = SeatInput::default();
@@ -1525,8 +1528,9 @@ fn run_common(
                                 let _ = sys::channel_write(channel, &[b'C', b'L', b'O', b'S', u8::from(found)], &[]);
                             }
                             Err(_) => {
-                                // Not an app name: the launcher's sync request. A launcher run that started
-                                // against this running server missed its startup capabilities.
+                                // Not an app name: the launcher's sync request, echoing its tag and nonce.
+                                // A launcher run that started against this running server missed the
+                                // startup capabilities, so resend them before the echoed reply.
                                 send_launcher_capabilities(channel);
                                 let mut reply = LAUNCHER_SYNC.to_vec();
                                 reply.extend_from_slice(&bytes[4..n]);
@@ -1986,12 +1990,12 @@ fn run_common(
         if first {
             presented = true;
             dross_rt::println!("windowd: first frame on the display at {} ms", sys::clock() / 1_000_000);
-        }
-        if !launcher_ready && let Some(channel) = launcher {
-            // The launcher handshake is a readiness signal: written once after the first rendered
-            // frame and before this loop reads the launcher channel.
-            send_launcher_capabilities(channel);
-            launcher_ready = true;
+            if !launcher_ready && let Some(channel) = launcher {
+                // The launcher handshake is a readiness signal: written only after the first successful
+                // present and before this loop reads the launcher channel.
+                send_launcher_capabilities(channel);
+                launcher_ready = true;
+            }
         }
         let done = core::mem::take(&mut display.frames.done);
         queue(&mut connections, done);
