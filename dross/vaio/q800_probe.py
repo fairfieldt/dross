@@ -65,6 +65,9 @@ FRAME_MAX_AGE = 6.0
 STATE_MAX_AGE = 20.0
 CONTROLLER_ADDRESS = '192.168.77.1'
 AGENT_HOST = '192.168.77.2'
+LINK_NETMASK = '255.255.255.0'
+# Stable physical identity of the controller's VAIO direct-cable adapter; a learned identity file takes precedence.
+KNOWN_LINK_IDENTITY = {'hardware_port': 'Thunderbolt Ethernet Slot 0'}
 _DEFAULT_CAMERA = object()
 
 
@@ -391,6 +394,8 @@ def install(built: dict, state: Path, *, agent: Agent | None = None, host_local:
     with tempfile.TemporaryDirectory(prefix='q800-install-') as temp:
         fetched = fetch_build(built, Path(temp), host_local=host_local)
         agent = agent or Agent()
+        if isinstance(agent, Agent):
+            ensure_link(state/'link-identity.json', log=log)
         _log(log, f'VAIO: checking the netboot agent at {agent.base_url}')
         before = agent.status()
         reply = agent.stage_cycle(fetched['elf'], once=0, args=STAGE_ARGS, wdt='', wake=WAKE_SECONDS,
@@ -655,9 +660,11 @@ def network_diagnostics(*, run=subprocess.run, now=time.time, timeout=DIAGNOSTIC
             header = block.splitlines()[0]
             flags = re.search(r'flags=\d+<([^>]*)>', header)
             flag_text = flags.group(1) if flags else ''
+            status = re.search(r'^\s*status:\s*(\S+)', block, re.M)
+            up = ('UP' in flag_text and
+                  (status.group(1).lower() == 'active' if status else 'RUNNING' in flag_text))
             interface = {'name': header.split(':', 1)[0].strip(), 'address': CONTROLLER_ADDRESS,
-                         'up': 'UP' in flag_text and ('RUNNING' in flag_text or 'status: active' in block.lower()),
-                         'flags': flag_text}
+                         'up': bool(up), 'flags': flag_text}
             break
     route, route_error = None, None
     for command in (['route', '-n', 'get', AGENT_HOST], ['ip', 'route', 'get', AGENT_HOST]):
@@ -686,6 +693,93 @@ def network_diagnostics(*, run=subprocess.run, now=time.time, timeout=DIAGNOSTIC
             'summary': summary, 'errors': errors}
 
 
+def parse_hardware_ports(text: str) -> dict:
+    entries = {}
+    port = device = None
+    for line in (text or '').splitlines():
+        if line.startswith('Hardware Port:'):
+            port = line.split(':', 1)[1].strip()
+        elif line.startswith('Device:'):
+            device = line.split(':', 1)[1].strip()
+        elif line.startswith('Ethernet Address:') and device:
+            mac = line.split(':', 1)[1].strip().lower()
+            if re.fullmatch(r'[0-9a-f]{2}(?::[0-9a-f]{2}){5}', mac):
+                entries[device] = {'device': device, 'hardware_port': port, 'mac': mac}
+    return entries
+
+
+def _learn_identity(device: str, *, run=subprocess.run, timeout=DIAGNOSTIC_TIMEOUT):
+    text, error = _run_text(run, ['networksetup', '-listallhardwareports'], timeout)
+    if error:
+        return None
+    return parse_hardware_ports(text).get(device)
+
+
+def _find_identity_device(ports: dict, identity: dict):
+    matches = list(ports.values())
+    for field in ('mac', 'hardware_port'):
+        if identity.get(field):
+            want = str(identity[field]).lower()
+            matches = [entry for entry in matches if str(entry.get(field) or '').lower() == want]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1 and identity.get('device'):
+        exact = [entry for entry in matches if entry.get('device') == identity['device']]
+        if len(exact) == 1:
+            return exact[0]
+    return None
+
+
+def ensure_link(identity_path: Path, *, run=subprocess.run, sleep=time.sleep, now=time.time,
+                timeout=DIAGNOSTIC_TIMEOUT, attempts: int = 3, known_identity=KNOWN_LINK_IDENTITY,
+                log=None) -> dict:
+    """Preflight and bounded-retry configure the dedicated VAIO link without touching Wi-Fi or LAN adapters."""
+    identity_path = Path(identity_path)
+    learned = load_json(identity_path)
+    learned = learned if isinstance(learned, dict) else None
+    diag = network_diagnostics(run=run, now=now, timeout=timeout)
+    if diag['link_ok'] and diag['interface']:
+        device = diag['interface']['name']
+        identity = _learn_identity(device, run=run, timeout=timeout) or learned
+        if identity:
+            save_json(identity_path, identity)
+        _log(log, f'VAIO link: ready on {device} ({diag["summary"]})')
+        return {'ok': True, 'recovered': False, 'device': device, 'identity': identity,
+                'attempts': 0, 'network': diag}
+    identity = learned or known_identity
+    if not isinstance(identity, dict) or not identity:
+        raise ProbeError(f'cannot identify the dedicated VAIO link: no learned identity in {identity_path} and no '
+                         f'known device identity; refusing to change Wi-Fi/LAN')
+    ports_text, error = _run_text(run, ['networksetup', '-listallhardwareports'], timeout)
+    if error:
+        raise ProbeError(f'cannot list hardware ports to identify the dedicated VAIO link: {error}; refusing to '
+                         f'change Wi-Fi/LAN')
+    ports = parse_hardware_ports(ports_text)
+    entry = _find_identity_device(ports, identity)
+    if entry is None:
+        raise ProbeError(f'cannot identify the dedicated VAIO link device for identity {identity!r} among '
+                         f'{sorted(ports)}; refusing to change Wi-Fi/LAN')
+    device, last_error = entry['device'], ''
+    for attempt in range(1, attempts+1):
+        _log(log, f'VAIO link: configuring {device} with {CONTROLLER_ADDRESS} ({diag["summary"]})')
+        _out, error = _run_text(run, ['sudo', '-n', 'ifconfig', device, 'inet', CONTROLLER_ADDRESS,
+                                      'netmask', LINK_NETMASK, 'up'], timeout)
+        if error:
+            last_error = f'sudo -n ifconfig {device} failed: {error}'
+        else:
+            diag = network_diagnostics(run=run, now=now, timeout=timeout)
+            if diag['link_ok'] and diag['interface'] and diag['interface']['name'] == device:
+                save_json(identity_path, entry)
+                _log(log, f'VAIO link: restored {device} ({diag["summary"]})')
+                return {'ok': True, 'recovered': True, 'device': device, 'identity': entry,
+                        'attempts': attempt, 'network': diag}
+            last_error = f'link not ready after configuring {device}: {diag["summary"]}'
+        if attempt < attempts:
+            sleep(1)
+    raise ProbeError(f'cannot restore the dedicated VAIO link on {device}: {last_error}; refusing to change '
+                     f'Wi-Fi/LAN (passwordless sudo -n ifconfig is required)')
+
+
 def recovery_policy(state: str) -> dict:
     if state not in KNOWN_SCREEN_STATES + (STATE_UNKNOWN,):
         state = STATE_UNKNOWN
@@ -709,10 +803,11 @@ class ProbeMonitor:
     """Bounded current-frame OCR + link/route observations for a VAIO session; never readiness or clean shutdown."""
 
     def __init__(self, out: Path, *, webcam=None, run=subprocess.run, now=time.time,
-                 monotonic=time.monotonic, log=None):
+                 monotonic=time.monotonic, log=None, identity_path=None):
         self.out = Path(out)
         self.out.mkdir(parents=True, exist_ok=True)
         self.webcam = Path(webcam) if webcam else None
+        self.identity_path = Path(identity_path) if identity_path else None
         self.run, self.now, self.monotonic, self.log = run, now, monotonic, log
         self.started_at, self.started_mono = now(), monotonic()
         self.current, self.events = None, []
@@ -733,6 +828,14 @@ class ProbeMonitor:
                       'selected_item': ocr.get('selected_item'),
                       'error': ocr.get('error'), 'fallback_error': ocr.get('fallback_error')}
         network = network_diagnostics(run=self.run, now=lambda: now_value)
+        if (self.identity_path and network.get('link_ok') and network.get('interface')
+                and not self.identity_path.is_file()):
+            identity = _learn_identity(network['interface']['name'], run=self.run, timeout=DIAGNOSTIC_TIMEOUT)
+            if identity:
+                try:
+                    save_json(self.identity_path, identity)
+                except OSError:
+                    pass
         state, reason = webcam['state'], webcam['reason']
         if state != STATE_UNKNOWN and agent_reachable is True and state != STATE_NETBOOT:
             state, reason = STATE_UNKNOWN, f'conflicting evidence: webcam {webcam["state"]} but netboot agent reachable'
@@ -865,6 +968,8 @@ def run_probe(built: dict, state: Path, machine_dir: Path, out: Path, seconds: i
                          f'(or rebuild the target with a different --wdt-sec), not {seconds}')
     wdt = watchdog_value(seconds)
     agent = agent or Agent()
+    if isinstance(agent, Agent):
+        ensure_link(machine_dir/'link-identity.json', log=log)
     before = agent.status()
     session_path = machine_dir/'session.json'
     if session_path.exists():
@@ -882,7 +987,8 @@ def run_probe(built: dict, state: Path, machine_dir: Path, out: Path, seconds: i
     if monitor_factory is not None:
         monitor = monitor_factory(out, webcam=webcam_path, log=log)
     elif camera_factory is _DEFAULT_CAMERA:
-        monitor = ProbeMonitor(out, webcam=webcam_path, log=log)
+        monitor = ProbeMonitor(out, webcam=webcam_path, log=log,
+                               identity_path=machine_dir/'link-identity.json')
     if monitor is not None:
         session['monitor'] = str(out/'monitor.json')
         save_json(session_path, session)
@@ -965,6 +1071,8 @@ def stop(session: dict, session_path: Path, *, agent: Agent | None = None,
     out = Path(session['out'])
     out.mkdir(parents=True, exist_ok=True)
     agent = agent or Agent()
+    if isinstance(agent, Agent):
+        ensure_link(Path(session_path).parent/'link-identity.json', log=log)
     timeout = timeout if timeout is not None else int(session.get('seconds') or 300) + 360
     monitor = None
     if monitor_factory is not None:

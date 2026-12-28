@@ -168,6 +168,87 @@ NTLDR_MENU = ('Please select the operating system to start:\n'
               'Use the UP and DOWN arrow keys to move the highlight to your choice.\n'
               'Press ENTER to choose.\n')
 
+PORTS_TEXT = '''Hardware Port: Ethernet
+Device: en0
+Ethernet Address: 1c:1d:d3:e1:c5:3b
+
+Hardware Port: Thunderbolt Ethernet Slot 0
+Device: en14
+Ethernet Address: 64:4b:f0:1a:7f:c3
+
+Hardware Port: Wi-Fi
+Device: en1
+Ethernet Address: 1c:1d:d3:de:da:b5
+'''
+
+LINK_DOWN = '''en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tether 1c:1d:d3:e1:c5:3b
+\tinet 192.168.0.10 netmask 0xffffff00 broadcast 192.168.0.255
+\tstatus: active
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tether 1c:1d:d3:de:da:b5
+\tstatus: active
+en14: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tether 02:00:00:00:00:00
+\tstatus: inactive
+'''
+
+LINK_UP = '''en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tether 1c:1d:d3:e1:c5:3b
+\tinet 192.168.0.10 netmask 0xffffff00 broadcast 192.168.0.255
+\tstatus: active
+en14: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tether 02:00:00:00:00:00
+\tinet 192.168.77.1 netmask 0xffffff00 broadcast 192.168.77.255
+\tstatus: active
+'''
+
+ROUTE_DEFAULT = '''   route to: 192.168.77.2
+destination: default
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+'''
+ROUTE_LINK = '''   route to: 192.168.77.2
+destination: 192.168.77.2
+  interface: en14
+      flags: <UP,HOST,DONE,LLINFO,WASCLONED,IFSCOPE>
+'''
+
+
+class LinkRunner:
+    """Stateful subprocess.run stand-in for link preflight and sudo -n ifconfig recovery."""
+    def __init__(self, *, ifconfig_before=LINK_DOWN, route_before=ROUTE_DEFAULT,
+                 ifconfig_after=LINK_UP, route_after=ROUTE_LINK, ports=PORTS_TEXT, effects=None):
+        self.ifconfig = ifconfig_before
+        self.route = route_before
+        self.ifconfig_after = ifconfig_after
+        self.route_after = route_after
+        self.ports = ports
+        self.effects = list(effects if effects is not None else ['ok'])
+        self.calls = []
+        self.sudo_calls = []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(list(cmd))
+        name = Path(str(cmd[0])).name
+        if name == 'ifconfig':
+            return subprocess.CompletedProcess(cmd, 0, self.ifconfig, '')
+        if name == 'route':
+            return subprocess.CompletedProcess(cmd, 0, self.route, '')
+        if name == 'ip':
+            return subprocess.CompletedProcess(cmd, 1, '', 'ip failed')
+        if name == 'networksetup':
+            return subprocess.CompletedProcess(cmd, 0, self.ports, '')
+        if name == 'sudo':
+            self.sudo_calls.append(list(cmd))
+            effect = self.effects.pop(0) if self.effects else 'ok'
+            if effect == 'fail':
+                return subprocess.CompletedProcess(cmd, 1, '', 'sudo: a password is required')
+            if effect == 'ok':
+                self.ifconfig, self.route = self.ifconfig_after, self.route_after
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        return subprocess.CompletedProcess(cmd, 1, '', 'unknown command')
+
 
 class Q800ProbeTests(unittest.TestCase):
     SOURCE = 'e'*40
@@ -653,6 +734,10 @@ class Q800ProbeTests(unittest.TestCase):
         result = qp.network_diagnostics(run=runner)
         self.assertFalse(result['link_ok'])
         self.assertIn('is down', result['summary'])
+        runner.ifconfig = IFCONFIG_UP.replace('status: active', 'status: inactive')   # RUNNING flag lingers, status down
+        result = qp.network_diagnostics(run=runner)
+        self.assertFalse(result['interface']['up'])
+        self.assertFalse(result['link_ok'])
         runner.ifconfig = IFCONFIG_UP
         runner.route_fail = True
         runner.ip_route = '192.168.77.2 dev en9 src 192.168.77.1 uid 0\n'
@@ -663,6 +748,103 @@ class Q800ProbeTests(unittest.TestCase):
         result = qp.network_diagnostics(run=runner)
         self.assertFalse(result['link_ok'])
         self.assertTrue(result['errors'])
+
+    def test_ensure_link_preflight_learns_stable_identity_without_sudo(self):
+        runner = LinkRunner(ifconfig_before=LINK_UP, route_before=ROUTE_LINK)
+        identity_path = self.root/'link-identity.json'
+        result = qp.ensure_link(identity_path, run=runner, sleep=lambda s: None, now=lambda: 1.0)
+        self.assertTrue(result['ok'])
+        self.assertFalse(result['recovered'])
+        self.assertEqual(result['attempts'], 0)
+        self.assertEqual(runner.sudo_calls, [])
+        identity = json.loads(identity_path.read_text())
+        self.assertEqual(identity, {'device': 'en14', 'hardware_port': 'Thunderbolt Ethernet Slot 0',
+                                    'mac': '64:4b:f0:1a:7f:c3'})
+
+    def test_ensure_link_recovers_missing_ip_by_learned_mac_on_renamed_interface(self):
+        identity_path = self.root/'link-identity.json'
+        qp.save_json(identity_path, {'device': 'en14', 'hardware_port': 'Thunderbolt Ethernet Slot 0',
+                                     'mac': '64:4b:f0:1a:7f:c3'})
+        ports = PORTS_TEXT.replace('Device: en14', 'Device: en20')
+        down = LINK_DOWN.replace('en14:', 'en20:')
+        up = LINK_UP.replace('en14:', 'en20:')
+        runner = LinkRunner(ifconfig_before=down, route_before=ROUTE_DEFAULT,
+                            ifconfig_after=up, route_after=ROUTE_LINK.replace('en14', 'en20'),
+                            ports=ports)
+        result = qp.ensure_link(identity_path, run=runner, sleep=lambda s: None, now=lambda: 1.0)
+        self.assertTrue(result['recovered'])
+        self.assertEqual(result['device'], 'en20')
+        self.assertEqual(result['attempts'], 1)
+        expected = ['sudo', '-n', 'ifconfig', 'en20', 'inet', '192.168.77.1', 'netmask', '255.255.255.0', 'up']
+        self.assertEqual(runner.sudo_calls, [expected])
+        self.assertFalse(any('en0' in cmd or 'en1' in cmd for cmd in runner.sudo_calls))
+        self.assertEqual(json.loads(identity_path.read_text())['device'], 'en20')
+
+    def test_ensure_link_retries_and_reports_bounded_sudo_failure_clearly(self):
+        runner = LinkRunner(ifconfig_before=LINK_DOWN, route_before=ROUTE_DEFAULT, effects=['not_ready', 'ok'])
+        sleeps = []
+        identity_path = self.root/'known-link.json'
+        result = qp.ensure_link(identity_path, run=runner, sleep=sleeps.append, now=lambda: 1.0, attempts=2,
+                                known_identity={'hardware_port': 'Thunderbolt Ethernet Slot 0'})
+        self.assertTrue(result['recovered'])
+        self.assertEqual(result['device'], 'en14')
+        self.assertEqual(result['attempts'], 2)
+        self.assertEqual(sleeps, [1])
+        self.assertEqual(len(runner.sudo_calls), 2)
+        failed = LinkRunner(ifconfig_before=LINK_DOWN, route_before=ROUTE_DEFAULT, effects=['fail', 'fail'])
+        with self.assertRaisesRegex(qp.ProbeError, 'passwordless sudo -n ifconfig') as raised:
+            qp.ensure_link(self.root/'failed-link.json', run=failed, sleep=lambda s: None, now=lambda: 1.0,
+                           attempts=2, known_identity={'hardware_port': 'Thunderbolt Ethernet Slot 0'})
+        self.assertEqual(len(failed.sudo_calls), 2)
+        self.assertIn('refusing to change Wi-Fi/LAN', str(raised.exception))
+
+    def test_ensure_link_refuses_without_identity_or_on_ambiguous_identity(self):
+        runner = LinkRunner(ifconfig_before=LINK_DOWN, route_before=ROUTE_DEFAULT)
+        with self.assertRaisesRegex(qp.ProbeError, 'cannot identify the dedicated VAIO link'):
+            qp.ensure_link(self.root/'missing-link.json', run=runner, sleep=lambda s: None, now=lambda: 1.0,
+                           known_identity=None)
+        self.assertEqual(runner.sudo_calls, [])
+        duplicate = PORTS_TEXT + '\nHardware Port: Thunderbolt Ethernet Slot 0\nDevice: en9\n' \
+                                  'Ethernet Address: 64:4b:f0:1a:7f:c3\n'
+        runner = LinkRunner(ifconfig_before=LINK_DOWN, route_before=ROUTE_DEFAULT, ports=duplicate)
+        with self.assertRaisesRegex(qp.ProbeError, 'cannot identify the dedicated VAIO link device'):
+            qp.ensure_link(self.root/'ambiguous-link.json', run=runner, sleep=lambda s: None, now=lambda: 1.0,
+                           known_identity={'hardware_port': 'Thunderbolt Ethernet Slot 0'})
+        self.assertEqual(runner.sudo_calls, [])
+
+    def test_managed_install_preflights_link_before_agent_io(self):
+        class LiveAgent(FakeAgent, qp.Agent):
+            pass
+        agent = LiveAgent([status()])
+        with mock.patch.object(qp, 'ensure_link', side_effect=qp.ProbeError('link identity unavailable')) as link:
+            with self.assertRaisesRegex(qp.ProbeError, 'link identity unavailable'):
+                qp.install(self.built, self.state, agent=agent, host_local=True)
+        self.assertEqual(link.call_args.args[0], self.state/'link-identity.json')
+        self.assertEqual(agent.status_calls, 0)
+        self.assertEqual(agent.stage_calls, [])
+
+    def test_managed_run_and_stop_preflight_link_before_agent_io(self):
+        class LiveAgent(FakeAgent, qp.Agent):
+            pass
+        self.install_first()
+        with mock.patch.object(qp, 'ensure_link', side_effect=qp.ProbeError('link down')) as link:
+            with self.assertRaisesRegex(qp.ProbeError, 'link down'):
+                qp.run_probe(self.built, self.state, self.machine, self.out, 300,
+                             agent=LiveAgent([status()]), host_local=True, camera_factory=None,
+                             sleep=Clock().sleep, monotonic=Clock().monotonic)
+        self.assertEqual(link.call_args.args[0], self.machine/'link-identity.json')
+        out = self.root/'sessions/stop-preflight'
+        out.mkdir(parents=True)
+        session_path = self.machine/'session.json'
+        qp.save_json(session_path, {'out': str(out), 'source': self.SOURCE, 'seconds': 30,
+                                    'run': 'vaio-q800-probe'})
+        agent = LiveAgent([status()])
+        with mock.patch.object(qp, 'ensure_link', side_effect=qp.ProbeError('link down')) as link:
+            with self.assertRaisesRegex(qp.ProbeError, 'link down'):
+                qp.stop({'out': str(out), 'source': self.SOURCE, 'seconds': 30, 'run': 'vaio-q800-probe'},
+                        session_path, agent=agent, sleep=Clock().sleep, monotonic=Clock().monotonic)
+        self.assertEqual(link.call_args.args[0], self.machine/'link-identity.json')
+        self.assertEqual(agent.status_calls, 0)
 
     def test_probe_monitor_emits_only_timestamped_state_changes_and_expires_to_unknown(self):
         timeline = Timeline(start=1600000000.0)
