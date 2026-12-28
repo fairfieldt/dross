@@ -491,6 +491,24 @@ pub const LAUNCHER_ADJUSTS: &[u8] = b"ADJU";
 /// Also heard once at start: this server takes `Cursor::Hidden`, and sends `SecondaryRelease` to a client that
 /// `UNDERSTANDS_SECONDARY`. The launcher passes it on as `window-pointer`.
 pub const LAUNCHER_POINTER: &[u8] = b"PNTR";
+/// The reply to a launcher's sync request (`CLOS` with an invalid-UTF-8 body): `SYNC` and the
+/// echoed body. A launcher waiting for it knows every reply to an earlier launcher run has passed.
+pub const LAUNCHER_SYNC: &[u8] = b"SYNC";
+
+/// Sends the launcher handshake: the capability messages, with `SURF` twice so a launcher from
+/// this build knows this server answers its invalid-UTF-8 `CLOS` sync. An older launcher reads
+/// the repeated `SURF` idempotently. Sent after the first rendered frame, and again in answer to
+/// a launcher run's sync request (a launcher restarted against this running server missed the
+/// first set).
+fn send_launcher_capabilities(channel: Handle) {
+    let mut surfaces = LAUNCHER_SURFACES.to_vec();
+    surfaces.extend_from_slice(&MAX_SURFACES.to_le_bytes());
+    let _ = sys::channel_write(channel, &surfaces, &[]);
+    // The repeat is the sync-capability marker; `heard` in older launchers sets the same count again.
+    let _ = sys::channel_write(channel, &surfaces, &[]);
+    let _ = sys::channel_write(channel, LAUNCHER_ADJUSTS, &[]);
+    let _ = sys::channel_write(channel, LAUNCHER_POINTER, &[]);
+}
 
 /// The wall clock from the boot's epoch, for the touch shell's status bar.
 struct BootStatus {
@@ -1375,15 +1393,13 @@ fn run_common(
         server.set_power_key(oscar_desktop::server::PowerKey::Lock);
     }
     // A launcher, if the session has one: it hears the hot key and hands over new connections.
+    // Its capability messages are sent after the first rendered frame (below), so a launcher
+    // that gates its first start on them does not race the initial render. A launcher that
+    // predates the gate still reads them in its ACTIVATE reply loop (heard()).
     let launcher = b.handle("launcher");
     if let Some(channel) = launcher {
         sys::channel_bind(channel, notify, 1 << LAUNCHER_BIT).expect("bind launcher");
         server.set_launcher();
-        let mut surfaces = LAUNCHER_SURFACES.to_vec();
-        surfaces.extend_from_slice(&MAX_SURFACES.to_le_bytes());
-        let _ = sys::channel_write(channel, &surfaces, &[]);
-        let _ = sys::channel_write(channel, LAUNCHER_ADJUSTS, &[]);
-        let _ = sys::channel_write(channel, LAUNCHER_POINTER, &[]);
     }
     // `timezone`, an IANA name, until settingsd says another.
     if !server.set_time_zone(b.value("timezone").unwrap_or(oscar_desktop::timezone::DEFAULT)) {
@@ -1402,6 +1418,10 @@ fn run_common(
     let mut setting_refused = false;
     let mut next_connection = connections.len() as u32 + 1;
     let mut presented = false;
+    // The launcher capability messages are sent once, after the first render, before the
+    // launcher channel is read: a new launcher's sync barrier waits for them as readiness,
+    // and an older launcher sees them before the answer to its first ACTIVATE.
+    let mut launcher_ready = launcher.is_none();
     let mut bytes = vec![0; MAX_PACKET];
     let mut seat = SeatInput::default();
     // The seat's writers apart, so that one starting again lets go of what it held (without a seat thread).
@@ -1487,20 +1507,32 @@ fn run_common(
                 request.extend_from_slice(command.as_bytes());
                 let _ = sys::channel_write(channel, &request, &[]);
             }
-            for _ in 0..8 {
+            // Not before the first frame: the launcher's sync barrier waits for the capabilities below.
+            for _ in 0..(if launcher_ready { 8 } else { 0 }) {
                 let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
                 match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
                     Ok((4, 0)) if bytes[..4] == *LAUNCHER_CLOSE_APPS => {
                         queue(&mut connections, server.request_close_apps());
                     }
                     Ok((n, 0)) if n > 4 && bytes[..4] == *LAUNCHER_CLOSE_APP => {
-                        let name = core::str::from_utf8(&bytes[4..n]).unwrap_or("");
-                        let result = server.close_app(name);
-                        let found = result.is_some();
-                        if let Some(out) = result {
-                            queue(&mut connections, out);
+                        match core::str::from_utf8(&bytes[4..n]) {
+                            Ok(name) => {
+                                let result = server.close_app(name);
+                                let found = result.is_some();
+                                if let Some(out) = result {
+                                    queue(&mut connections, out);
+                                }
+                                let _ = sys::channel_write(channel, &[b'C', b'L', b'O', b'S', u8::from(found)], &[]);
+                            }
+                            Err(_) => {
+                                // Not an app name: the launcher's sync request. A launcher run that started
+                                // against this running server missed its startup capabilities.
+                                send_launcher_capabilities(channel);
+                                let mut reply = LAUNCHER_SYNC.to_vec();
+                                reply.extend_from_slice(&bytes[4..n]);
+                                let _ = sys::channel_write(channel, &reply, &[]);
+                            }
                         }
-                        let _ = sys::channel_write(channel, &[b'C', b'L', b'O', b'S', u8::from(found)], &[]);
                     }
                     Ok((n, 0)) if n >= 4 && bytes[..4] == *LAUNCHER_APPS => {
                         server.set_home_apps(home_apps(core::str::from_utf8(&bytes[4..n]).unwrap_or("")));
@@ -1954,6 +1986,12 @@ fn run_common(
         if first {
             presented = true;
             dross_rt::println!("windowd: first frame on the display at {} ms", sys::clock() / 1_000_000);
+        }
+        if !launcher_ready && let Some(channel) = launcher {
+            // The launcher handshake is a readiness signal: written once after the first rendered
+            // frame and before this loop reads the launcher channel.
+            send_launcher_capabilities(channel);
+            launcher_ready = true;
         }
         let done = core::mem::take(&mut display.frames.done);
         queue(&mut connections, done);

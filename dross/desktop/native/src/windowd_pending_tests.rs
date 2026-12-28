@@ -12,6 +12,7 @@ fn connection(id: Client) -> Connection {
         pointer_down: false,
         dropped: 0,
         surfaces: Vec::new(),
+        first_presented: false,
         dead: false,
         fault: None,
     }

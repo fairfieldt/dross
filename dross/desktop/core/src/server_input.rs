@@ -283,7 +283,10 @@ impl Server {
     }
     pub fn name_app(&mut self, client: Client, name: &str) {
         self.text_seat.apps.retain(|(c, _)| *c != client);
-        if self.text_seat.apps.len() < MAX_WINDOWS {
+        // An empty name is what an invalid-UTF-8 launcher name decodes to (the sync request
+        // an older server takes as its `CLOS` barrier). No app has it: a close or activate by
+        // that name must find nothing.
+        if !name.is_empty() && self.text_seat.apps.len() < MAX_WINDOWS {
             self.text_seat.apps.push((client, String::from(name)));
         }
     }
