@@ -33,9 +33,9 @@ jobs = 12
 # checkout or git revision is read. `cargo xtask image vaio-q800` calls the unpacked builder with the shared
 # 68040 image's kernel.elf and boot.bundle.
 [inputs.crusoe-runtime]
-revision = "4675a2b01f24906a53e8f66c0c150d3ab782301b"
+revision = "dc921bdd6eda178fbe74207497369119069911cd"
 prefix = "crusoe-tm5"
-files = { "crusoe-tm5-4675a2b.tar.gz" = "2dfb423dddbeb0fb14a4fac50e162566181ae8212faa61d7ed20190a2ebfa3f7" }
+files = { "crusoe-tm5-dc921bd.tar.gz" = "e2d6fe4a8e2e63fe339cdc41e6b286af4a983644f25f9a75c6111fb3a3616008" }
 
 # Files no step can build, by hash. Each lands at the path named here, under its input's directory in cache/.
 [inputs.q800-llvm.files]
@@ -315,7 +315,7 @@ image = "vaio-q800"
 install = "vaio-q800-probe"
 run = "vaio-q800-probe"
 seconds = 300           # bounded probe watchdog; the standard run default would exceed the ALi 63-minute limit
-args = ["--crusoe-runtime-archive", "{inputs.crusoe-runtime}/crusoe-tm5-4675a2b.tar.gz",
+args = ["--crusoe-runtime-archive", "{inputs.crusoe-runtime}/crusoe-tm5-dc921bd.tar.gz",
         "--wdt-sec", "300", "--q800-disk-file", "dross/quadra-dross.hda", "--q800-disk-bytes", "268435456"]
 
 [targets.hoki]
