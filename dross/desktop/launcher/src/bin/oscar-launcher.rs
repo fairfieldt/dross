@@ -49,7 +49,7 @@ use oscar_desktop_native::windowd::{
     LAUNCHER_ADJUSTS, LAUNCHER_CONNECT_SYSTEM, LAUNCHER_POINTER, LAUNCHER_POWER_KEY, LAUNCHER_SURFACES,
 };
 use oscar_intl::Intl;
-use oscar_launcher::{Decision, HEIGHT, Launcher, MenuAction, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, POWER_HEIGHT, POWER_TOUCH_HEIGHT, POWER_WIDTH, Permission, PowerDialog, Program, Reach, WIDTH, app_line, m, menu_actions};
+use oscar_launcher::{Decision, HEIGHT, Launcher, MenuAction, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, POWER_HEIGHT, POWER_TOUCH_HEIGHT, POWER_WIDTH, Permission, PowerDialog, Program, Reach, WIDTH, app_line, handshake, m, menu_actions};
 use oscar_launcher::routing::{CheckedExits, Connections, Driver, Graphics, Provider, reap_children};
 use oscar_text::TextSystem;
 use oscar_text_native::{map_font, packed_fonts};
@@ -404,6 +404,24 @@ impl App {
 /// Python has no window of its own: it's the console of a terminal started with it.
 const TERMINAL: &str = "module/oscar-terminal";
 
+/// Where a queued start reports its result.
+enum StartReply {
+    /// `launcher: COMMAND didn't start: ERROR` on failure; silence on success (`%start`, a menu
+    /// choice, a Home tap, a shell `open` before this mirror).
+    Log,
+    /// The browser's automatic restart, which has its own failure line.
+    BrowserRestart,
+    /// A shell's `open NAME`: reply on this channel with the status.
+    Shell { channel: Handle, id: u64 },
+}
+
+/// A start waiting for, or holding, the one ACTIVATE request in flight.
+struct PendingStart {
+    entry: App,
+    argument: Option<String>,
+    replies: Vec<StartReply>,
+}
+
 struct Desktop<'a> {
     pending_hot_key: bool,
     /// The power button (powerd's `pwrb`) or the power key (the window server's LAUNCHER_POWER_KEY) asked for the power
@@ -416,6 +434,8 @@ struct Desktop<'a> {
     /// How many surfaces the window server gives a shared window, as it said (LAUNCHER_SURFACES); programs get it as
     /// `window-surfaces`. None from a server that doesn't say.
     window_surfaces: Option<u32>,
+    /// How many `SURF` capability messages the window server sent. Two says it supports `SYNC`.
+    surface_offers: u32,
     /// The window server tells a client that asks what it adjusted (LAUNCHER_ADJUSTS); programs get `window-adjusted`.
     window_adjusts: bool,
     /// The window server can hide the pointer and says when the mouse's other button is let go (LAUNCHER_POINTER);
@@ -443,7 +463,12 @@ struct Desktop<'a> {
     /// (sys::process_account). Ending the job ends the app with all it started, so nothing is left running untracked.
     jobs: Vec<Job>,
     /// What the shell's `open NAME ARGUMENT` gives the app it starts: the browser's start page.
+    /// Held only while one queued start's post-reply work runs.
     open_argument: Option<String>,
+    /// One ACTIVATE in flight at most, gated by the startup fence; queued starts wait here.
+    activations: handshake::Activations<PendingStart>,
+    /// The last reply to a shell close request, while `close_from_shell` waits for it.
+    close_reply: Option<bool>,
     /// When (sys::clock) the browser was last started again after it lost its GPU, if it was.
     browser_gpu_restart: Option<u64>,
     /// The image's programs, as one pack: each copied into a memory of its own when it starts.
@@ -1167,10 +1192,155 @@ impl Desktop<'_> {
             .collect();
     }
 
+    /// Rejects a program the launcher never starts on the generic route before queueing it.
+    fn validate_start(entry: &App) -> Result<(), Error> {
+        // The browser is a supervised local-page application. Its fixed route
+        // deliberately bypasses generic file/grant/argument inheritance.
+        if entry.program == "oscar-browser-window" &&
+            (entry.environment != Environment::Native || !entry.gpu ||
+             !entry.services.is_empty() || entry.helper.is_some()) {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
+    }
+
+    /// Queues an app start for the launcher's event loop. The ACTIVATE reply is an event, not
+    /// a blocking read, so a slow window server (its first render on the physical VAIO) cannot
+    /// time a start out or stop the launcher serving input and shell requests. On success the
+    /// result is reported through `reply`; only an immediately invalid entry returns Err here.
+    fn queue_start(&mut self, entry: App, argument: Option<String>, reply: StartReply) -> Result<(), Error> {
+        Self::validate_start(&entry)?;
+        // A second tap or shell open for the same app before the first has its window would ask windowd to
+        // activate it before it has a window, find nothing, and start a duplicate. Merge the requests into
+        // the pending one and answer each when it finishes.
+        if let Some(existing) = self.activations.find_mut(|pending| pending.entry.program == entry.program && pending.argument == argument) {
+            existing.replies.push(reply);
+            return Ok(());
+        }
+        self.activations.push(PendingStart { entry, argument, replies: Vec::from([reply]) });
+        self.advance_starts();
+        Ok(())
+    }
+
     /// Starts an app, and notes which program its processes are.
     fn start(&mut self, entry: &App) -> Result<(), Error> {
+        let argument = self.open_argument.take();
+        self.queue_start(entry.clone(), argument, StartReply::Log)
+    }
+
+    /// Sends the startup barrier if needed, then the next queued ACTIVATE once the barrier has
+    /// answered and no earlier activation is in flight. Never waits for a reply here.
+    fn advance_starts(&mut self) {
+        if self.activations.barrier_needed() {
+            match sys::channel_write(self.windowd, &handshake::sync_request(), &[]) {
+                Ok(()) => self.activations.barrier_sent(),
+                Err(Error::ShouldWait) => return,
+                Err(error) => {
+                    self.fail_starts(error);
+                    return;
+                }
+            }
+        }
+        if !self.activations.ready() || self.activations.active().is_some() {
+            return;
+        }
+        let Some(pending) = self.activations.pop_waiting() else { return };
+        let mut request = LAUNCHER_ACTIVATE.to_vec();
+        request.extend_from_slice(pending.entry.program.as_bytes());
+        match sys::channel_write(self.windowd, &request, &[]) {
+            Ok(()) => self.activations.set_active(pending),
+            Err(Error::ShouldWait) => self.activations.restore_front(pending),
+            Err(error) => {
+                self.report_start(&pending.entry, pending.replies, Err(error));
+                self.fail_starts(error);
+            }
+        }
+    }
+
+    /// Fails every queued and in-flight start with `error`.
+    fn fail_starts(&mut self, error: Error) {
+        let mut pending = Vec::new();
+        self.activations.cancel(|item| pending.push(item));
+        for PendingStart { entry, replies, .. } in pending {
+            self.report_start(&entry, replies, Err(error));
+        }
+    }
+
+    /// Cancels queued starts at service shutdown. An in-flight ACTIVATE reply may still arrive
+    /// after this run exits; the next run's startup fence discards it before its own requests.
+    fn cancel_starts(&mut self) {
+        let mut pending = Vec::new();
+        self.activations.cancel(|item| pending.push(item));
+        for PendingStart { replies, .. } in pending {
+            for reply in replies {
+                if let StartReply::Shell { channel, id } = reply {
+                    let _ = sys::channel_write(channel, &shell_grant::open_reply(id, Error::AccessDenied as i32), &[]);
+                }
+            }
+        }
+    }
+
+    /// Reports a start's final result to every request merged into it.
+    fn report_start(&self, entry: &App, replies: Vec<StartReply>, result: Result<(), Error>) {
+        let mut announced = false;
+        for reply in replies {
+            match reply {
+                StartReply::Log => {
+                    if let Err(error) = result {
+                        if !announced {
+                            println!("launcher: {} didn't start: {error:?}", entry.command);
+                            announced = true;
+                        }
+                    }
+                }
+                StartReply::BrowserRestart => {
+                    if let Err(error) = result {
+                        if !announced {
+                            println!("launcher: the browser didn't start again: {error:?}");
+                            announced = true;
+                        }
+                    }
+                }
+                StartReply::Shell { channel, id } => {
+                    let status = match result {
+                        Ok(()) => 0,
+                        Err(error) => {
+                            if !announced {
+                                println!("launcher: {} didn't start: {error:?}", entry.command);
+                                announced = true;
+                            }
+                            error as i32
+                        }
+                    };
+                    let _ = sys::channel_write(channel, &shell_grant::open_reply(id, status), &[]);
+                }
+            }
+        }
+    }
+
+    /// Handles the ACTIVATE reply for the one request in flight; found means the app was
+    /// already running and its window came forward, otherwise the queued start runs.
+    fn resolve_activation(&mut self, pending: PendingStart, found: bool) {
+        let PendingStart { entry, argument, replies } = pending;
         let before = self.running.len();
-        let result = self.start_app(entry);
+        let has_argument = argument.is_some();
+        self.open_argument = argument;
+        let result = if found {
+            println!("launcher: activated {}", entry.program);
+            // Its window came forward, but a page to open in it can't be given to a browser that is running.
+            if has_argument { Err(Error::Busy) } else { Ok(()) }
+        } else {
+            self.start_after_activation(&entry)
+        };
+        self.open_argument = None;
+        let program = entry.program.clone();
+        let result = self.finish_start(before, &program, result);
+        self.report_start(&entry, replies, result);
+        self.advance_starts();
+    }
+
+    /// Notes which processes a completed start launched (and the picker it opened, if any).
+    fn finish_start(&mut self, before: usize, program: &str, result: Result<(), Error>) -> Result<(), Error> {
         // What it started holds its own image: the next program asked for at start can use the memory.
         self.pack.forget();
         if let Some(channel) = self.new_picker.take() {
@@ -1178,7 +1348,7 @@ impl Desktop<'_> {
             match leader {
                 Some(leader) => {
                     let _ = sys::channel_bind(channel, self.notify, 1 << PICKER_BIT);
-                    self.pickers.push(PickerClient { channel, leader, program: entry.program.clone() });
+                    self.pickers.push(PickerClient { channel, leader, program: String::from(program) });
                 }
                 None => {
                     let _ = sys::close(channel);
@@ -1187,12 +1357,12 @@ impl Desktop<'_> {
         }
         for process in self.running[before.min(self.running.len())..].to_vec() {
             if let Ok(copy) = sys::dup(process, rights::ALL) {
-                self.named.push((copy, entry.program.clone()));
+                self.named.push((copy, String::from(program)));
             }
             match (sys::dup(process, rights::ALL), sys::process_account(process)) {
-                (Ok(leader), Ok(account)) => self.jobs.push(Job { leader, account, program: entry.program.clone() }),
+                (Ok(leader), Ok(account)) => self.jobs.push(Job { leader, account, program: String::from(program) }),
                 (leader, account) => {
-                    println!("launcher: {} has no job to end it by: {:?}", entry.program, account.as_ref().err());
+                    println!("launcher: {} has no job to end it by: {:?}", program, account.as_ref().err());
                     for handle in [leader.ok(), account.ok()].into_iter().flatten() {
                         let _ = sys::close(handle);
                     }
@@ -1233,37 +1403,8 @@ impl Desktop<'_> {
         }
         ended
     }
-    fn start_app(&mut self, entry: &App) -> Result<(), Error> {
-        // The browser is a supervised local-page application. Its fixed route
-        // deliberately bypasses generic file/grant/argument inheritance.
-        if entry.program == "oscar-browser-window" &&
-            (entry.environment != Environment::Native || !entry.gpu ||
-             !entry.services.is_empty() || entry.helper.is_some()) {
-            return Err(Error::AccessDenied);
-        }
-        let mut request = LAUNCHER_ACTIVATE.to_vec();
-        request.extend_from_slice(entry.program.as_bytes());
-        sys::channel_write(self.windowd, &request, &[])?;
-        let until = sys::after_ms(2000);
-        let mut reply = [0; 256];
-        loop {
-            let (n, nh) = sys::channel_read(self.windowd, &mut reply, &mut [], until)?;
-            if nh != 0 {
-                return Err(Error::InvalidArgs);
-            }
-            if self.heard(&reply[..n]) {
-                continue;
-            }
-            if n != 5 || reply[..4] != *LAUNCHER_ACTIVATE {
-                return Err(Error::InvalidArgs);
-            }
-            if reply[4] != 0 {
-                println!("launcher: activated {}", entry.program);
-                // Its window came forward, but a page to open in it can't be given to a browser that is running.
-                return if self.open_argument.is_some() { Err(Error::Busy) } else { Ok(()) };
-            }
-            break;
-        }
+    /// Starts an entry after its ACTIVATE reply said no window of it is open.
+    fn start_after_activation(&mut self, entry: &App) -> Result<(), Error> {
         if entry.program == "oscar-ladybird" && self.named.iter().any(|(process, name)|
             name == &entry.program && sys::process_wait(*process, 0).is_err()) {
             // The first instance may still be opening its window. Keep its
@@ -1854,7 +1995,7 @@ impl Desktop<'_> {
         };
         self.open_argument = None;
         println!("launcher: the browser lost its GPU or failed; starting it again");
-        if let Err(error) = self.start(&entry) {
+        if let Err(error) = self.queue_start(entry, None, StartReply::BrowserRestart) {
             println!("launcher: the browser didn't start again: {error:?}");
         }
     }
@@ -1903,15 +2044,16 @@ impl Desktop<'_> {
         let mut asked = LAUNCHER_CLOSE_APP.to_vec();
         asked.extend_from_slice(program.as_bytes());
         let mut windows = false;
+        self.close_reply = None;
         if sys::channel_write(self.windowd, &asked, &[]).is_ok() {
             let until = sys::after_ms(2000);
-            let mut reply = [0; 256];
-            while let Ok((n, 0)) = sys::channel_read(self.windowd, &mut reply, &mut [], until) {
-                if self.heard(&reply[..n]) {
-                    continue;
+            while sys::clock() < until {
+                self.pump_windowd();
+                if let Some(found) = self.close_reply.take() {
+                    windows = found;
+                    break;
                 }
-                windows = n == 5 && reply[..4] == *LAUNCHER_CLOSE_APP && reply[4] != 0;
-                break;
+                dross_rt::thread::sleep(Duration::from_millis(10));
             }
         }
         if !windows && processes.is_empty() {
@@ -2165,8 +2307,14 @@ impl Desktop<'_> {
             }
             let Some(request) = shell_grant::Request::decode(&bytes[..length]) else { continue };
             if request.kind == shell_grant::Kind::Open || request.kind == shell_grant::Kind::Close {
-                let status = if request.kind == shell_grant::Kind::Open { self.open_from_shell(&request) } else { self.close_from_shell(&request) };
-                if sys::channel_write(channel, &shell_grant::open_reply(request.id, status), &[]).is_err() {
+                let status = if request.kind == shell_grant::Kind::Open {
+                    self.open_from_shell(&request, channel)
+                } else {
+                    Some(self.close_from_shell(&request))
+                };
+                if let Some(status) = status
+                    && sys::channel_write(channel, &shell_grant::open_reply(request.id, status), &[]).is_err()
+                {
                     return;
                 }
                 continue;
@@ -2189,28 +2337,28 @@ impl Desktop<'_> {
     }
     /// The shell's `open NAME`: starts the app by its catalog name (or program) in the user's session, with the same
     /// grants as when it is chosen here. 0, or the Error it failed with as i32.
-    fn open_from_shell(&mut self, request: &shell_grant::Request) -> i32 {
+    fn open_from_shell(&mut self, request: &shell_grant::Request, channel: Handle) -> Option<i32> {
         self.refresh();
         let Some(entry) = self.available.iter().find(|e| e.command == request.reach || e.program == request.reach).cloned() else {
             println!("launcher: open {} from a shell (pid {}): no such app", request.reach, request.pid);
-            return Error::NotFound as i32;
+            return Some(Error::NotFound as i32);
         };
         println!("launcher: open {} from a shell (pid {})", entry.command, request.pid);
         // Only the browser takes an argument, a page to start at; anything else given one doesn't start.
-        if !request.argument.is_empty() {
-            if !oscar_launcher::browser_launch::accepts_argument(&entry.program, &request.argument) {
-                println!("launcher: {} takes no such argument", entry.command);
-                return Error::InvalidArgs as i32;
-            }
-            self.open_argument = Some(request.argument.clone());
-        }
-        let started = self.start(&entry);
-        self.open_argument = None;
-        match started {
-            Ok(()) => 0,
+        let argument = if request.argument.is_empty() {
+            None
+        } else if !oscar_launcher::browser_launch::accepts_argument(&entry.program, &request.argument) {
+            println!("launcher: {} takes no such argument", entry.command);
+            return Some(Error::InvalidArgs as i32);
+        } else {
+            Some(request.argument.clone())
+        };
+        let command = entry.command.clone();
+        match self.queue_start(entry, argument, StartReply::Shell { channel, id: request.id }) {
+            Ok(()) => None,
             Err(error) => {
-                println!("launcher: {} didn't start: {error:?}", entry.command);
-                error as i32
+                println!("launcher: {command} didn't start: {error:?}");
+                Some(error as i32)
             }
         }
     }
@@ -2340,6 +2488,69 @@ impl Desktop<'_> {
         }
     }
 
+    /// Reads everything waiting on the window server channel without blocking: activation and
+    /// close replies first, then what `heard` takes, then the next queued start.
+    fn pump_windowd(&mut self) {
+        let mut bytes = [0u8; 256];
+        loop {
+            let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+            match sys::channel_read(self.windowd, &mut bytes, &mut handles, 0) {
+                Ok((n, count)) => {
+                    for handle in &handles[..count] {
+                        let _ = sys::close(*handle);
+                    }
+                    self.windowd_message(&bytes[..n]);
+                }
+                Err(Error::ShouldWait | Error::TimedOut) => break,
+                Err(error) => {
+                    self.fail_starts(error);
+                    break;
+                }
+            }
+        }
+        self.advance_starts();
+    }
+
+    /// One message from the window server. `ACTV` answers the one activation in flight (and
+    /// is ignored when none is: a stale reply from an earlier launcher run); `SYNC` answers the
+    /// generation-proof barrier; the older server's fence `CLOS` opens the gate; another `CLOS`
+    /// answers a shell close request.
+    fn windowd_message(&mut self, message: &[u8]) {
+        if let Some(found) = handshake::activation_reply(message) {
+            if let Some((pending, found)) = self.activations.reply(found) {
+                self.resolve_activation(pending, found);
+            }
+            return;
+        }
+        if handshake::sync_reply(message) {
+            if self.activations.sync_reply() {
+                self.advance_starts();
+            }
+            return;
+        }
+        if let Some(found) = handshake::close_reply(message) {
+            if self.activations.awaiting_fence() {
+                self.activations.fence_reply();
+                self.advance_starts();
+            } else if self.activations.sync_waiting() && !self.window_pointer {
+                // An older window server already running from before this launcher run sends no
+                // capability block: its `CLOS` reply to our sync request is the fallback fence.
+                self.activations.older_server();
+                self.activations.fence_reply();
+                self.advance_starts();
+            } else {
+                self.close_reply = Some(found);
+            }
+            return;
+        }
+        self.heard(message);
+        // One `SURF` is an older server; two is this protocol's sync-capable server.
+        if self.window_pointer && self.surface_offers < 2 {
+            self.activations.older_server();
+            self.advance_starts();
+        }
+    }
+
     /// Takes in what the window server says unasked: the hot key, or a program tapped on Home.
     fn heard(&mut self, message: &[u8]) -> bool {
         if message == LAUNCHER_HOT_KEY {
@@ -2350,6 +2561,7 @@ impl Desktop<'_> {
             && let Ok(count) = <[u8; 4]>::try_from(count)
         {
             self.window_surfaces = Some(u32::from_le_bytes(count));
+            self.surface_offers = self.surface_offers.saturating_add(1);
         } else if message == LAUNCHER_ADJUSTS {
             self.window_adjusts = true;
         } else if message == LAUNCHER_POINTER {
@@ -2376,9 +2588,7 @@ impl Desktop<'_> {
                 self.pending_power |= &bytes[..n] == POWER_ASK;
             }
         }
-        while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
-            self.heard(&bytes[..n]);
-        }
+        self.pump_windowd();
         self.pending_power
     }
 
@@ -2445,10 +2655,7 @@ impl Desktop<'_> {
     }
 
     fn hot_key_pressed(&mut self) -> bool {
-        let mut bytes = [0u8; 256];
-        while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
-            self.heard(&bytes[..n]);
-        }
+        self.pump_windowd();
         core::mem::take(&mut self.pending_hot_key)
     }
 
@@ -2622,6 +2829,7 @@ fn main(bootstrap: Handle) -> i32 {
         pending_open: Vec::new(),
         published: Vec::new(),
         window_surfaces: None,
+        surface_offers: 0,
         window_adjusts: false,
         window_pointer: false,
         stopping: false,
@@ -2642,6 +2850,8 @@ fn main(bootstrap: Handle) -> i32 {
         named: Vec::new(),
         jobs: Vec::new(),
         open_argument: None,
+        activations: handshake::Activations::new(),
+        close_reply: None,
         browser_gpu_restart: None,
         pack,
         managed: Vec::new(),
@@ -2675,6 +2885,7 @@ fn main(bootstrap: Handle) -> i32 {
         }
     }
     let mut next_look = sys::after_ms(LOOK_MS);
+    desktop.advance_starts();
     let exit = loop {
         if desktop.stop_requested() {
             break 0;
@@ -2701,6 +2912,7 @@ fn main(bootstrap: Handle) -> i32 {
             continue;
         }
         if !pressed {
+            desktop.advance_starts();
             continue;
         }
         match desktop.run_window(notify) {
@@ -2719,6 +2931,7 @@ fn main(bootstrap: Handle) -> i32 {
             }
         }
     };
+    desktop.cancel_starts();
     if desktop.restarting && desktop.hand_over() {
         return exit;
     }

@@ -4506,3 +4506,16 @@ fn a_hidden_pointer_is_hidden_over_the_content_alone() {
     cursor_image(hidden, 64, &mut image);
     assert!(image.iter().all(|pixel| *pixel == 0));
 }
+
+#[test]
+fn an_empty_app_name_is_never_registered_and_closes_or_activates_nothing() {
+    let mut s = Server::new(320, 240).unwrap();
+    create(&mut s, 1, 120, 80);
+    s.name_app(1, "notepad");
+    assert!(s.activate_app("notepad").is_some());
+    // An invalid-UTF-8 launcher sync request decodes to the empty name in an older server.
+    s.name_app(2, "");
+    assert!(s.close_app("").is_none());
+    assert!(s.activate_app("").is_none());
+    assert!(s.close_app("notepad").is_some());
+}
