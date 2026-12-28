@@ -51,6 +51,20 @@ STOP_SLOT = 'D:/dross/kit.kernel'
 RECOVERY_REQUIREMENT = ('A loader watchdog expiry is a warm reset and the VAIO BIOS may stop at 0211/F1; an on-site '
                         'F1 press on the built-in keyboard may be required to return to netboot. The runtime S4 '
                         'cold-stop path has not passed hardware qualification; do not claim an automated return.')
+S4_NOTE = 'The runtime S4 cold-stop path has not passed hardware qualification; do not claim an automated return.'
+STATE_BIOS_F1 = 'bios_0211_f1'
+STATE_NTLDR_DROSS = 'ntldr_menu_dross_selected'
+STATE_GRUB = 'grub'
+STATE_DESKTOP = 'desktop'
+STATE_NETBOOT = 'netboot'
+STATE_UNKNOWN = 'unknown'
+KNOWN_SCREEN_STATES = (STATE_BIOS_F1, STATE_NTLDR_DROSS, STATE_GRUB, STATE_DESKTOP, STATE_NETBOOT)
+OCR_TIMEOUT = 10
+DIAGNOSTIC_TIMEOUT = 5
+FRAME_MAX_AGE = 6.0
+STATE_MAX_AGE = 20.0
+CONTROLLER_ADDRESS = '192.168.77.1'
+AGENT_HOST = '192.168.77.2'
 _DEFAULT_CAMERA = object()
 
 
@@ -218,7 +232,7 @@ def _sleep_toward(sleep, monotonic, start: float, timeout: float, poll: float) -
 
 
 def wait_cycle(agent: Agent, *, timeout: float, sleep=time.sleep, monotonic=time.monotonic,
-               poll: float = 5, log=None) -> dict:
+               poll: float = 5, log=None, monitor=None) -> dict:
     """Wait through the S4 power-off (agent unreachable) and back to the Linux netboot agent."""
     start = monotonic()
     saw_away = False
@@ -226,13 +240,15 @@ def wait_cycle(agent: Agent, *, timeout: float, sleep=time.sleep, monotonic=time
     while monotonic() - start < timeout:
         try:
             status = agent.status()
-        except AgentUnavailable:
+        except AgentUnavailable as error:
+            _monitor_observe(monitor, log=log, agent_reachable=False, agent_error=str(error))
             if not saw_away:
                 saw_away = True
                 away_at = monotonic()
                 _log(log, 'VAIO netboot agent went away for the S4 cycle/runtime')
             _sleep_toward(sleep, monotonic, start, timeout, poll)
             continue
+        _monitor_observe(monitor, log=log, agent_reachable=True, agent_status=status)
         if saw_away:
             return {'saw_away': True, 'status': status, 'elapsed_seconds': round(monotonic()-start, 1),
                     'away_seconds': round(monotonic()-away_at, 1)}
@@ -244,12 +260,15 @@ def wait_cycle(agent: Agent, *, timeout: float, sleep=time.sleep, monotonic=time
 
 
 def wait_reachable(agent: Agent, *, timeout: float, sleep=time.sleep, monotonic=time.monotonic,
-                   poll: float = 5, log=None) -> dict:
+                   poll: float = 5, log=None, monitor=None) -> dict:
     start = monotonic()
     while monotonic() - start < timeout:
         try:
-            return {'status': agent.status(), 'wait_seconds': round(monotonic()-start, 1)}
-        except AgentUnavailable:
+            status = agent.status()
+            _monitor_observe(monitor, log=log, agent_reachable=True, agent_status=status)
+            return {'status': status, 'wait_seconds': round(monotonic()-start, 1)}
+        except AgentUnavailable as error:
+            _monitor_observe(monitor, log=log, agent_reachable=False, agent_error=str(error))
             _log(log, 'waiting for the VAIO netboot agent to return')
         _sleep_toward(sleep, monotonic, start, timeout, poll)
     raise AgentError(f'the VAIO netboot agent did not answer within {timeout:.0f} s')
@@ -470,6 +489,623 @@ def start_webcam(out: Path, seconds: int):
     return camera
 
 
+def utc_iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _norm_ocr(text: str) -> str:
+    text = (text or '').replace('\u2019', "'").replace('\u2018', "'").replace('\u201c', '"').replace('\u201d', '"')
+    return re.sub(r'\s+', ' ', text.lower()).strip()
+
+
+def _has_bios_f1(norm: str) -> bool:
+    if re.search(r'\b0211\b', norm) and re.search(r'keyboard|f\s*[1l]\b|resume|continue', norm):
+        return True
+    if re.search(r'keyboard\s+error', norm) and re.search(r'f\s*[1l]\b|resume|continue|press', norm):
+        return True
+    return bool(re.search(r'press\s*<?\s*f\s*[1l]\s*>?\s*to\s*(?:resume|continue)', norm))
+
+
+def _is_ntldr_menu(norm: str) -> bool:
+    return bool(
+        re.search(r'select\s+the\s+operating\s+system', norm) or
+        re.search(r'operating\s+system\s+to\s+start', norm) or
+        re.search(r'press\s+enter\s+to\s+choose', norm) or
+        re.search(r'seconds?\s+until\s+(?:the\s+)?highlighted', norm) or
+        re.search(r'use\s+the\s+.*arrow\s+keys.*highlight', norm) or
+        (re.search(r'windows\s+xp', norm) and re.search(r'\bdross\b', norm) and
+         re.search(r'highlight|select|choose|arrow', norm)))
+
+
+def _is_grub(norm: str) -> bool:
+    return bool(
+        re.search(r'gnu\s+grub', norm) or
+        re.search(r'grub\s+(?:version|menu|loading)', norm) or
+        re.search(r'press\s+enter\s+to\s+boot\s+the\s+selected', norm) or
+        (re.search(r'\bgrub\b', norm) and re.search(r'arrow\s+keys|menuentry|selected|boot', norm)))
+
+
+def _is_desktop(norm: str) -> bool:
+    markers = (r'unt[i1l]*t?[il]?ed\s*[-]?\s*notepad', r'resource\s+monitor', r'\bscrawl\b',
+               r'\bvit(?:a|i)ls\b.*\bfree\s+memory', r'free\s+memory\b', r'every\s+control',
+               r'oscar[-\s]+(?:launcher|windowd|notepad)', r'dross\s+desktop')
+    if any(re.search(pattern, norm) for pattern in markers):
+        return True
+    return bool(re.search(r'\bnotepad\b', norm) and re.search(r'untitled|file|edit|view|window', norm))
+
+
+def _is_netboot(norm: str) -> bool:
+    return bool(
+        re.search(r'(?:vaio\s+)?(?:net|meth)[a-z0-9]*\s+agent\s+ready', norm) or
+        re.search(r'net\s+interface\s+selected', norm) or
+        (re.search(r'192\.168\.77\.2', norm) and re.search(r'agent\s+ready', norm)) or
+        re.search(r'job\s+control\s+turned\s+off', norm))
+
+
+def selected_from_ocr_text(text: str):
+    for raw in (text or '').splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        low = line.lower()
+        match = re.match(r'^\s*(?:>+|=>|->|\*)\s*(.+)$', line)
+        if match:
+            return match.group(1).strip()
+        match = re.match(r'^\s*(?:selected\s*[:=-])\s*(.+)$', low, re.I)
+        if match:
+            return line.split(':', 1)[-1].split('=', 1)[-1].strip()
+        if re.search(r'(?:\[selected\]|\(selected\)|<\s*selected|<-+)\s*$', line, re.I):
+            return re.sub(r'(?:\[selected\]|\(selected\)|<\s*selected|<-+)\s*$', '', line, flags=re.I).strip()
+    match = re.search(r'selected\s*(?:item|entry)?\s*[:=]\s*([^\r\n]+)', text or '', re.I)
+    return match.group(1).strip() if match else None
+
+
+def classify_ocr_text(text: str, *, selected=None) -> dict:
+    raw = text or ''
+    norm = _norm_ocr(raw)
+    if not norm:
+        return {'state': STATE_UNKNOWN, 'reason': 'empty OCR text', 'selected_item': selected}
+    if _has_bios_f1(norm):
+        return {'state': STATE_BIOS_F1, 'reason': 'BIOS 0211/F1 keyboard error text', 'selected_item': selected}
+    if _is_grub(norm):
+        return {'state': STATE_GRUB, 'reason': 'GRUB boot menu text', 'selected_item': selected}
+    if _is_ntldr_menu(norm):
+        chosen = selected if selected is not None else selected_from_ocr_text(raw)
+        if chosen is None:
+            return {'state': STATE_UNKNOWN, 'reason': 'NTLDR menu visible but highlighted selection unknown',
+                    'selected_item': None}
+        if 'dross' in chosen.lower():
+            return {'state': STATE_NTLDR_DROSS, 'reason': 'NTLDR menu with Dross highlighted',
+                    'selected_item': chosen.strip()}
+        return {'state': STATE_UNKNOWN, 'reason': f'NTLDR menu selection is {chosen.strip()!r}, not Dross',
+                'selected_item': chosen.strip()}
+    if _is_desktop(norm):
+        return {'state': STATE_DESKTOP, 'reason': 'Dross desktop window text', 'selected_item': selected}
+    if _is_netboot(norm):
+        return {'state': STATE_NETBOOT, 'reason': 'Linux netboot console text', 'selected_item': selected}
+    return {'state': STATE_UNKNOWN, 'reason': 'no known screen markers', 'selected_item': selected}
+
+
+def classify_screen_text(text: str, *, selected=None) -> str:
+    return classify_ocr_text(text, selected=selected)['state']
+
+
+def parse_ocr_tsv(tsv_text: str) -> dict:
+    width = height = 0
+    grouped = {}
+    for raw in (tsv_text or '').splitlines()[1:]:
+        parts = raw.split('\t')
+        if len(parts) < 12:
+            continue
+        try:
+            level = int(parts[0])
+            left, top, word_w, word_h = int(parts[6]), int(parts[7]), int(parts[8]), int(parts[9])
+            conf = float(parts[10])
+        except ValueError:
+            continue
+        if level == 1 and word_w and word_h:
+            width, height = word_w, word_h
+        elif level == 5:
+            word = parts[11].strip()
+            if not word:
+                continue
+            key = (parts[2], parts[3], parts[4])
+            grouped.setdefault(key, []).append({'text': word, 'left': left, 'top': top,
+                                                'width': word_w, 'height': word_h, 'conf': conf})
+    lines = []
+    for words in grouped.values():
+        left = min(w['left'] for w in words)
+        top = min(w['top'] for w in words)
+        right = max(w['left'] + w['width'] for w in words)
+        bottom = max(w['top'] + w['height'] for w in words)
+        lines.append({'text': ' '.join(w['text'] for w in words), 'left': left, 'top': top,
+                      'width': max(1, right - left), 'height': max(1, bottom - top),
+                      'conf': sum(w['conf'] for w in words) / len(words)})
+    lines.sort(key=lambda line: (line['top'], line['left']))
+    return {'width': width, 'height': height, 'lines': lines,
+            'text': '\n'.join(line['text'] for line in lines)}
+
+
+def _find_tool(name: str, fallbacks=()):
+    found = shutil.which(name)
+    if found:
+        return found
+    for path in fallbacks:
+        if Path(path).exists():
+            return path
+    return None
+
+
+def tesseract_command():
+    return _find_tool('tesseract', ('/opt/homebrew/bin/tesseract', '/usr/local/bin/tesseract'))
+
+
+def _ffmpeg_command():
+    return _find_tool('ffmpeg', ('/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg'))
+
+
+def _read_gray(frame: Path, width: int, height: int, *, run=subprocess.run, timeout=DIAGNOSTIC_TIMEOUT):
+    ffmpeg = _ffmpeg_command()
+    if not ffmpeg:
+        return None, 'ffmpeg not found'
+    try:
+        result = run([ffmpeg, '-v', 'error', '-i', str(frame), '-frames:v', '1', '-f', 'rawvideo',
+                      '-pix_fmt', 'gray', '-'], capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, f'grayscale read timed out after {timeout}s'
+    except OSError as error:
+        return None, str(error)
+    if result.returncode:
+        error = result.stderr or result.stdout or b''
+        if isinstance(error, bytes):
+            error = error.decode('utf-8', 'replace')
+        return None, f'ffmpeg exit {result.returncode}: {str(error).strip()[:160]}'
+    data = result.stdout or b''
+    if isinstance(data, str):
+        data = data.encode('latin1')
+    if len(data) != width * height:
+        return None, f'grayscale frame is {len(data)} bytes, expected {width * height}'
+    return data, None
+
+
+def _median_luma(data: bytes, width: int, height: int, line: dict):
+    left, top = max(0, line['left']), max(0, line['top'])
+    right = min(width, line['left'] + line['width'])
+    bottom = min(height, line['top'] + line['height'])
+    if right <= left or bottom <= top:
+        return None
+    hpad = max(1, (right - left) // 10)
+    vpad = max(1, (bottom - top) // 4)
+    left, right = max(0, left - hpad), min(width, right + hpad)
+    top, bottom = max(0, top - vpad), min(height, bottom + vpad)
+    step_x = max(1, (right - left) // 160)
+    step_y = max(1, (bottom - top) // 16)
+    histogram = [0] * 256
+    count = 0
+    for y in range(top, bottom, step_y):
+        row = data[y * width + left: y * width + right: step_x]
+        for value in row:
+            histogram[value] += 1
+            count += 1
+    if not count:
+        return None
+    half = (count + 1) // 2
+    total = 0
+    for value, amount in enumerate(histogram):
+        total += amount
+        if total >= half:
+            return value
+    return None
+
+
+def detect_selected_item(frame: Path, ocr: dict, *, run=subprocess.run, timeout=DIAGNOSTIC_TIMEOUT):
+    chosen = selected_from_ocr_text(ocr.get('text', ''))
+    if chosen is not None:
+        return chosen
+    width, height = ocr.get('width', 0), ocr.get('height', 0)
+    lines = ocr.get('lines') or []
+    if not width or not height or not lines:
+        return None
+    pattern = re.compile(r'\bdross\b|windows\s*xp|microsoft\s+windows', re.I)
+    if not any(pattern.search(line['text']) for line in lines):
+        return None
+    gray, _error = _read_gray(frame, width, height, run=run, timeout=timeout)
+    if gray is None:
+        return None
+    scored = []
+    for line in lines:
+        luma = _median_luma(gray, width, height, line)
+        if luma is not None:
+            scored.append((line, luma, bool(pattern.search(line['text']))))
+    candidates = sorted(((line, luma) for line, luma, is_item in scored if is_item),
+                        key=lambda item: item[1], reverse=True)
+    others = [luma for _line, luma, is_item in scored if not is_item]
+    if not candidates:
+        return None
+    best_line, best = candidates[0]
+    second = candidates[1][1] if len(candidates) > 1 else None
+    if best < 95 or (second is not None and best - second < 25):
+        return None
+    if others:
+        other_median = sorted(others)[len(others) // 2]
+        if best - other_median < 25:
+            return None
+    return best_line['text']
+
+
+def ocr_frame(frame: Path, *, run=subprocess.run, timeout=OCR_TIMEOUT) -> dict:
+    frame = Path(frame)
+    info = {'ok': False, 'frame': str(frame), 'state': STATE_UNKNOWN, 'reason': 'OCR not run',
+            'text': '', 'selected_item': None, 'error': None}
+    tesseract = tesseract_command()
+    if not tesseract:
+        info['error'] = info['reason'] = 'tesseract not found'
+        return info
+    try:
+        result = run([tesseract, str(frame), 'stdout', '--psm', '6', 'tsv'],
+                     capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        info['error'] = info['reason'] = f'OCR timed out after {timeout}s'
+        return info
+    except OSError as error:
+        info['error'] = info['reason'] = str(error)
+        return info
+    stdout = result.stdout or ''
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode('utf-8', 'replace')
+    if result.returncode:
+        error = result.stderr or stdout
+        if isinstance(error, bytes):
+            error = error.decode('utf-8', 'replace')
+        info['error'] = info['reason'] = f'OCR exit {result.returncode}: {str(error).strip()[:160]}'
+        return info
+    ocr = parse_ocr_tsv(stdout)
+    info.update({'ok': True, 'text': ocr['text'], 'width': ocr['width'], 'height': ocr['height'],
+                 'lines': len(ocr['lines'])})
+    if not ocr['lines']:
+        info['reason'] = 'OCR found no text'
+        return info
+    chosen = None
+    if _is_ntldr_menu(_norm_ocr(ocr['text'])):
+        chosen = detect_selected_item(frame, ocr, run=run, timeout=min(timeout, DIAGNOSTIC_TIMEOUT))
+    classification = classify_ocr_text(ocr['text'], selected=chosen)
+    info.update({'state': classification['state'], 'reason': classification['reason'],
+                 'selected_item': chosen})
+    return info
+
+
+def fresh_webcam_frame(webcam: Path | None, *, now=time.time, max_age: float = FRAME_MAX_AGE):
+    if not webcam:
+        return None, 'no webcam recording path'
+    directory = Path(webcam)
+    if not directory.is_dir():
+        return None, f'webcam directory missing: {directory}'
+    frames = []
+    for path in directory.glob('*.jpg'):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if stat.st_size > 0:
+            frames.append((stat.st_mtime, path))
+    if not frames:
+        return None, 'no webcam frames recorded'
+    mtime, latest = max(frames, key=lambda item: (item[0], item[1].name))
+    age = now() - mtime
+    if age > max_age:
+        return None, f'latest webcam frame {latest.name} is {age:.1f}s old (limit {max_age:.1f}s)'
+    return latest, ''
+
+
+def snap_current(out: Path, *, run=subprocess.run, now=time.time, timeout=12,
+                 camera: str = 'C922 Pro Stream Webcam') -> dict:
+    out = Path(out)
+    dest = out/'monitor'/f'snap-{stamp()}.jpg'
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        result = run([sys.executable, str(HERE/'screen.py'), 'snap', str(dest), '--camera', camera],
+                     capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'path': None, 'error': f'screen.py snap timed out after {timeout}s'}
+    except OSError as error:
+        return {'ok': False, 'path': None, 'error': str(error)}
+    if result.returncode or not dest.is_file():
+        return {'ok': False, 'path': None, 'error': f'screen.py snap exited {result.returncode}'}
+    return {'ok': True, 'path': dest, 'error': None}
+
+
+def _run_text(run, command, timeout):
+    try:
+        result = run(command, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, f'timeout after {timeout}s'
+    except OSError as error:
+        return None, str(error)
+    stdout = result.stdout or ''
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode('utf-8', 'replace')
+    if result.returncode:
+        error = result.stderr or stdout or ''
+        if isinstance(error, bytes):
+            error = error.decode('utf-8', 'replace')
+        return None, f'exit {result.returncode}: {str(error).strip()[:160]}'
+    return stdout, None
+
+
+def find_interface_by_address(text: str, address: str = CONTROLLER_ADDRESS):
+    current = None
+    blocks = {}
+    for line in (text or '').splitlines():
+        if line and not line[0].isspace() and ':' in line:
+            current = line.split(':', 1)[0].strip()
+            blocks[current] = [line]
+        elif current is not None:
+            blocks[current].append(line)
+    for name, lines in blocks.items():
+        body = '\n'.join(lines)
+        if not re.search(rf'\binet\s+{re.escape(address)}\b', body):
+            continue
+        flags = re.search(r'flags=\d+<([^>]*)>', lines[0])
+        flag_text = flags.group(1) if flags else ''
+        up = 'UP' in flag_text and ('RUNNING' in flag_text or 'status: active' in body.lower())
+        mac = re.search(r'\bether\s+([0-9a-f:]+)', body, re.I)
+        netmask = re.search(rf'\binet\s+{re.escape(address)}\s+netmask\s+(\S+)', body)
+        return {'name': name, 'address': address, 'up': bool(up), 'flags': flag_text,
+                'mac': mac.group(1) if mac else None, 'netmask': netmask.group(1) if netmask else None}
+    return None
+
+
+def parse_route_output(text: str):
+    body = text or ''
+    interface = re.search(r'^\s*interface:\s*(\S+)', body, re.M) or re.search(r'\bdev\s+(\S+)', body)
+    if not interface:
+        return None
+    gateway = re.search(r'^\s*gateway:\s*(\S+)', body, re.M) or re.search(r'\bvia\s+(\S+)', body)
+    flags = re.search(r'flags:\s*<?([^>\n]*)>?', body)
+    flag_text = flags.group(1) if flags else ''
+    return {'interface': interface.group(1), 'gateway': gateway.group(1) if gateway else None,
+            'flags': flag_text, 'up': (not flag_text) or ('UP' in flag_text)}
+
+
+def network_diagnostics(*, run=subprocess.run, now=time.time, timeout=DIAGNOSTIC_TIMEOUT) -> dict:
+    errors = []
+    ifconfig_text, error = _run_text(run, ['ifconfig'], timeout)
+    if error:
+        errors.append('ifconfig: '+error)
+    interface = find_interface_by_address(ifconfig_text) if ifconfig_text else None
+    route_text = None
+    route_error = None
+    for command in (['route', '-n', 'get', AGENT_HOST], ['ip', 'route', 'get', AGENT_HOST]):
+        text, error = _run_text(run, command, timeout)
+        if text is not None:
+            route_text = text
+            break
+        route_error = error
+    route = parse_route_output(route_text) if route_text else None
+    if route is None:
+        errors.append('route: '+(route_error or 'no route to '+AGENT_HOST))
+    link_ok = bool(interface and interface['up'] and route and route['up']
+                   and route['interface'] == interface['name'])
+    if interface is None:
+        summary = 'no interface with '+CONTROLLER_ADDRESS
+    elif not interface['up']:
+        summary = f"{interface['name']} {CONTROLLER_ADDRESS} is down"
+    elif route is None:
+        summary = f"{interface['name']} {CONTROLLER_ADDRESS} up; no route to {AGENT_HOST}"
+    elif route['interface'] != interface['name']:
+        summary = f"route to {AGENT_HOST} uses {route['interface']}, not {interface['name']}"
+    else:
+        summary = f"{interface['name']} {CONTROLLER_ADDRESS} up; route to {AGENT_HOST} via {route['interface']}"
+    return {'utc': utc_iso(now()), 'address': CONTROLLER_ADDRESS, 'agent_host': AGENT_HOST,
+            'interface': interface, 'route': route, 'link_ok': link_ok,
+            'summary': summary, 'errors': errors}
+
+
+def recovery_policy(state: str, *, hid_available: bool = False) -> dict:
+    if state not in KNOWN_SCREEN_STATES + (STATE_UNKNOWN,):
+        state = STATE_UNKNOWN
+    policy = {'state': state, 'auto_send': False, 'hid_available': bool(hid_available),
+              'known_recoverable_menu': False, 'signal': None,
+              'automated_control_available': False, 'needs': 'unknown',
+              'controller_repair_required': False, 'fail_closed': False,
+              'assumes_user_inaction': False, 'summary': ''}
+    hid_reason = 'Pi HID keyboard is inaccessible before USB enumeration'
+    if state == STATE_NTLDR_DROSS:
+        policy['known_recoverable_menu'] = True
+        if hid_available:
+            policy.update(automated_control_available=True, needs='none',
+                          signal={'key': 'enter', 'menu': STATE_NTLDR_DROSS, 'auto_send': False},
+                          summary='NTLDR OS-selection menu with Dross selected: known recoverable menu; '
+                                  'policy may signal Enter through the controller (no blind keys).')
+        else:
+            policy.update(needs='controller_repair', controller_repair_required=True,
+                          summary='NTLDR OS-selection menu with Dross selected: known recoverable menu, but '
+                                  + hid_reason + '; controller repair required, not user inaction.')
+    elif state == STATE_BIOS_F1:
+        policy.update(needs='controller_repair' if not hid_available else 'none',
+                      controller_repair_required=not hid_available,
+                      summary='BIOS 0211/F1 keyboard error: automated controller input unavailable ('
+                              + hid_reason + '); do not assume the user has not already acted.')
+    elif state == STATE_GRUB:
+        policy.update(needs='none',
+                      summary='GRUB boot menu visible; selected entry is not verified, so no key signal.')
+    elif state == STATE_DESKTOP:
+        policy.update(needs='none',
+                      summary='Dross desktop window text visible (camera state only; never readiness evidence).')
+    elif state == STATE_NETBOOT:
+        policy.update(needs='none', summary='Linux netboot console/agent visible.')
+    else:
+        policy.update(needs='unknown', fail_closed=True,
+                      summary='Current state unknown (bounded webcam OCR/network diagnostics unavailable, stale '
+                              'or conflicting); fail closed: no key signal, do not assume BIOS F1 or a menu.')
+    return policy
+
+
+class ProbeMonitor:
+    """Bounded current-camera OCR + link/route observations for a VAIO session.
+
+    It never claims guest readiness or a clean end.  Only state changes are logged, each with a UTC timestamp; an
+    observation older than STATE_MAX_AGE is reported as unknown, not as the previous state."""
+
+    def __init__(self, out: Path, *, webcam=None, capture=None, run=subprocess.run,
+                 now=time.time, monotonic=time.monotonic, hid_available: bool = False,
+                 ocr_timeout: float = OCR_TIMEOUT, diag_timeout: float = DIAGNOSTIC_TIMEOUT,
+                 frame_max_age: float = FRAME_MAX_AGE, state_max_age: float = STATE_MAX_AGE, log=None):
+        self.out = Path(out)
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.webcam = Path(webcam) if webcam else None
+        self.capture = capture if capture is not None else (snap_current if webcam is None else None)
+        self.run = run
+        self.now = now
+        self.monotonic = monotonic
+        self.hid_available = bool(hid_available)
+        self.ocr_timeout = ocr_timeout
+        self.diag_timeout = diag_timeout
+        self.frame_max_age = frame_max_age
+        self.state_max_age = state_max_age
+        self.log = log
+        self.started_at = now()
+        self.started_mono = monotonic()
+        self.current = None
+        self.events = []
+        self.json_path = self.out/'monitor.json'
+        self.log_path = self.out/'monitor.log'
+
+    def _classify_webcam(self, now_value: float) -> dict:
+        frame, error = fresh_webcam_frame(self.webcam, now=lambda: now_value, max_age=self.frame_max_age)
+        snap_error = None
+        if frame is None and self.capture is not None:
+            try:
+                result = self.capture(self.out, run=self.run, now=self.now)
+            except Exception as capture_error:
+                result = {'ok': False, 'error': str(capture_error)}
+            if isinstance(result, dict) and result.get('ok') and result.get('path'):
+                candidate = Path(result['path'])
+                if candidate.is_file() and candidate.stat().st_size:
+                    age = max(0.0, now_value - candidate.stat().st_mtime)
+                    if age <= self.frame_max_age:
+                        frame = candidate
+                        error = ''
+                    else:
+                        snap_error = f'snapshot frame is {age:.1f}s old'
+                else:
+                    snap_error = 'snapshot produced no frame'
+            else:
+                snap_error = (result.get('error') if isinstance(result, dict) else None) or 'snapshot failed'
+        if frame is None:
+            return {'state': STATE_UNKNOWN, 'reason': error or snap_error or 'no fresh webcam frame',
+                    'frame': None, 'frame_age_seconds': None, 'error': snap_error or error}
+        age = max(0.0, now_value - frame.stat().st_mtime)
+        ocr = ocr_frame(frame, run=self.run, timeout=self.ocr_timeout)
+        result = {'state': ocr['state'], 'reason': ocr['reason'], 'frame': str(frame),
+                  'frame_age_seconds': round(age, 1), 'ocr_ok': ocr.get('ok'),
+                  'selected_item': ocr.get('selected_item'), 'ocr_text': ocr.get('text', ''),
+                  'error': ocr.get('error')}
+        return result
+
+    def observe(self, *, agent_reachable=None, agent_status=None, agent_error=None) -> dict:
+        now_value = self.now()
+        webcam = self._classify_webcam(now_value)
+        network = network_diagnostics(run=self.run, now=lambda: now_value, timeout=self.diag_timeout)
+        state = webcam['state']
+        reason = webcam['reason']
+        if state != STATE_UNKNOWN:
+            if agent_reachable is True and state != STATE_NETBOOT:
+                state = STATE_UNKNOWN
+                reason = f'conflicting evidence: webcam {webcam["state"]} but netboot agent reachable'
+        elif agent_reachable is True:
+            state = STATE_NETBOOT
+            reason = 'netboot agent reachable (webcam state unknown)'
+        elif agent_reachable is False:
+            reason = (reason + '; netboot agent unreachable').strip('; ')
+        policy = recovery_policy(state, hid_available=self.hid_available)
+        fields = None
+        if isinstance(agent_status, dict):
+            fields = agent_status.get('fields')
+        observation = {
+            'utc': utc_iso(now_value), 'observed_at': now_value,
+            'elapsed_seconds': round(self.monotonic() - self.started_mono, 1),
+            'state': state, 'reason': reason, 'webcam': webcam, 'network': network,
+            'agent': {'reachable': agent_reachable, 'error': agent_error, 'fields': fields},
+            'policy': policy, 'fresh': True, 'age_seconds': 0.0,
+        }
+        previous = self.current
+        self.current = observation
+        changed = (previous is None or previous['state'] != state
+                   or previous['policy'].get('needs') != policy.get('needs'))
+        if changed:
+            event = json.loads(json.dumps(observation))
+            event['change'] = len(self.events) + 1
+            self.events.append(event)
+            self._append_log(event)
+        self._write_json(observation)
+        return self.snapshot()
+
+    def _append_log(self, event: dict) -> None:
+        line = (f"{event['utc']} +{event['elapsed_seconds']}s state={event['state']} "
+                f"reason={event['reason']} webcam={event['webcam']['state']} "
+                f"agent={event['agent']['reachable']} network={event['network']['summary']} "
+                f"needs={event['policy']['needs']} signal={event['policy']['signal']}")
+        try:
+            with self.log_path.open('a') as handle:
+                handle.write(line+'\n')
+        except OSError:
+            pass
+        _log(self.log, 'VAIO monitor: '+line)
+
+    def _write_json(self, observation: dict) -> None:
+        payload = {'started_utc': utc_iso(self.started_at), 'updated_utc': observation['utc'],
+                   'hid_available': self.hid_available, 'current': self.snapshot(),
+                   'events': self.events}
+        try:
+            save_json(self.json_path, payload)
+        except OSError:
+            pass
+
+    def snapshot(self) -> dict:
+        if self.current is None:
+            return {'state': STATE_UNKNOWN, 'reason': 'no observation yet', 'fresh': False,
+                    'age_seconds': None, 'webcam': None, 'network': None, 'agent': None,
+                    'policy': recovery_policy(STATE_UNKNOWN, hid_available=self.hid_available)}
+        observation = json.loads(json.dumps(self.current))
+        age = max(0.0, self.now() - observation['observed_at'])
+        observation['age_seconds'] = round(age, 1)
+        observation['fresh'] = age <= self.state_max_age
+        if not observation['fresh']:
+            observation['observed_state'] = observation['state']
+            observation['state'] = STATE_UNKNOWN
+            observation['reason'] = 'stale monitor observation'
+            observation['policy'] = recovery_policy(STATE_UNKNOWN, hid_available=self.hid_available)
+        return observation
+
+    def summary(self) -> dict:
+        current = self.snapshot()
+        return {'state': current['state'], 'fresh': current['fresh'], 'current': current,
+                'events': json.loads(json.dumps(self.events)), 'state_changes': len(self.events),
+                'hid_available': self.hid_available, 'path': str(self.json_path),
+                'log': str(self.log_path)}
+
+
+def _monitor_observe(monitor, log=None, **kwargs):
+    if monitor is None:
+        return None
+    try:
+        return monitor.observe(**kwargs)
+    except Exception as error:
+        _log(log, f'VAIO monitor observation failed: {error}')
+        return None
+
+
+def monitor_recovery_text(monitor) -> str:
+    if monitor is None:
+        return RECOVERY_REQUIREMENT
+    snapshot = monitor.snapshot()
+    if snapshot.get('state') == STATE_UNKNOWN and not getattr(monitor, 'events', []):
+        return RECOVERY_REQUIREMENT
+    summary = snapshot.get('policy', {}).get('summary') or recovery_policy(STATE_UNKNOWN)['summary']
+    return f'{summary} {S4_NOTE}'
+
+
 def parse_app_readiness(text: str, source: str, catalog_apps=None) -> tuple[bool, list[str]]:
     """(ready, problems) for a structured guest serial/HUD transcript: the exact build, the launcher's catalog
     list, windowd's frame, Notepad's window and init passing, with no fault or launcher error.  A camera frame alone
@@ -508,7 +1144,8 @@ def parse_app_readiness(text: str, source: str, catalog_apps=None) -> tuple[bool
 def run_probe(built: dict, state: Path, machine_dir: Path, out: Path, seconds: int, *,
               agent: Agent | None = None, host_local: bool | None = None,
               sleep=time.sleep, monotonic=time.monotonic, poll: float = 5,
-              camera_factory=_DEFAULT_CAMERA, log=None, return_timeout: float | None = None) -> dict:
+              camera_factory=_DEFAULT_CAMERA, log=None, return_timeout: float | None = None,
+              monitor_factory=None) -> dict:
     """Stage the installed ELF through the netboot agent's S4 cold cycle for a bounded probe, wait for netboot
     to return and retain diagnostic evidence.  Never reports ready: there is no verified guest readiness channel."""
     state, machine_dir, out = Path(state), Path(machine_dir), Path(out)
@@ -534,6 +1171,17 @@ def run_probe(built: dict, state: Path, machine_dir: Path, out: Path, seconds: i
     save_json(session_path, session)
     factory = start_webcam if camera_factory is _DEFAULT_CAMERA else camera_factory
     camera = factory(out, seconds) if factory is not None else None
+    webcam_path = (camera.get('path') if isinstance(camera, dict) else getattr(camera, 'path', None))
+    session['webcam'] = webcam_path
+    save_json(session_path, session)
+    monitor = None
+    if monitor_factory is not None:
+        monitor = monitor_factory(out, webcam=webcam_path, log=log)
+    elif camera_factory is _DEFAULT_CAMERA:
+        monitor = ProbeMonitor(out, webcam=webcam_path, log=log)
+    if monitor is not None:
+        session['monitor'] = str(out/'monitor.json')
+        save_json(session_path, session)
     try:
         reply = agent.stage_cycle(fetched['elf'], once=2, args=STAGE_ARGS, wdt=wdt, wake=WAKE_SECONDS,
                                   next_boot='netboot')
@@ -549,23 +1197,29 @@ def run_probe(built: dict, state: Path, machine_dir: Path, out: Path, seconds: i
     _log(log, f'VAIO: {reply["reply"]} (diagnostic probe, {seconds} s watchdog)')
     timeout = return_timeout if return_timeout is not None else seconds + 360
     try:
-        cycle = wait_cycle(agent, timeout=timeout, sleep=sleep, monotonic=monotonic, poll=poll, log=log)
+        cycle = wait_cycle(agent, timeout=timeout, sleep=sleep, monotonic=monotonic, poll=poll, log=log,
+                           monitor=monitor)
     except AgentError as error:
         camera_summary = _camera_stop(camera)
-        detail = f'{error}. {RECOVERY_REQUIREMENT}'
+        recovery = monitor_recovery_text(monitor)
+        detail = f'{error}. {recovery}'
         result = {
             'phase': 'finished', 'status': 'fail', 'diagnostic_only': True, 'ready': False,
             'clean_end': False, 'guest_fs_graceful': False, 'reconciled_netboot': False,
-            'watchdog_return': False, 'recovery_required': RECOVERY_REQUIREMENT,
+            'watchdog_return': False, 'recovery_required': recovery,
             'source': built['source'], 'artifact_sha256': fetched['manifest']['sha256'],
             'seconds': seconds, 'wdt': wdt, 'webcam': camera_summary, 'error': detail,
             'finished_utc': stamp(),
         }
+        if monitor is not None:
+            result['monitor'] = monitor.summary()
+            result['observed_state'] = result['monitor']['state']
         save_json(out/'result.json', result)
         session['error'] = detail
         save_json(session_path, session)
         raise ProbeError(f'S4 probe did not return to netboot: {detail}; evidence kept in {out}') from error
     camera_summary = _camera_stop(camera)
+    recovery = monitor_recovery_text(monitor)
     evidence = {'source': built['source'], 'artifact_sha256': fetched['manifest']['sha256'],
                 'status_after': cycle['status']['fields'], 'stage_reply': reply['reply'],
                 'elapsed_seconds': cycle['elapsed_seconds'], 'away_seconds': cycle['away_seconds'],
@@ -573,6 +1227,8 @@ def run_probe(built: dict, state: Path, machine_dir: Path, out: Path, seconds: i
                 # No guest serial/network/HUD text capture exists in the pinned runtime yet.  A webcam frame is
                 # not app readiness; an empty transcript therefore stays fail-closed below.
                 'guest_transcript': '', 'transcript_source': None}
+    if monitor is not None:
+        evidence['monitor'] = monitor.summary()
     save_json(out/'evidence.json', evidence)
     ready, problems = parse_app_readiness('', built['source'], fetched['apps'])
     result = {
@@ -581,13 +1237,16 @@ def run_probe(built: dict, state: Path, machine_dir: Path, out: Path, seconds: i
         'watchdog_return': True, 'source': built['source'],
         'artifact_sha256': fetched['manifest']['sha256'], 'seconds': seconds, 'wdt': wdt,
         'wdt_regcc': fetched['manifest']['wdt_regcc'], 'watchdog': 'loader',
-        'recovery_required': RECOVERY_REQUIREMENT,
+        'recovery_required': recovery,
         'status_after': cycle['status']['fields'], 'webcam': camera_summary,
         'problems': problems, 'evidence': str(out/'evidence.json'),
         'error': 'diagnostic-only S4 probe: no verified guest app readiness evidence; '
                  'watchdog/netboot return and webcam frames are not ready',
         'finished_utc': stamp(),
     }
+    if monitor is not None:
+        result['monitor'] = monitor.summary()
+        result['observed_state'] = result['monitor']['state']
     save_json(out/'result.json', result)
     save_json(out/'session.json', session)
     session_path.unlink(missing_ok=True)
@@ -596,35 +1255,49 @@ def run_probe(built: dict, state: Path, machine_dir: Path, out: Path, seconds: i
 
 def stop(session: dict, session_path: Path, *, agent: Agent | None = None,
          sleep=time.sleep, monotonic=time.monotonic, poll: float = 5,
-         timeout: float | None = None, log=None) -> dict:
+         timeout: float | None = None, log=None, monitor_factory=None) -> dict:
     """There is no early control channel in the pinned runtime: wait for the VAIO to return to netboot and record
     that this was not a graceful guest filesystem stop."""
     out = Path(session['out'])
     out.mkdir(parents=True, exist_ok=True)
     agent = agent or Agent()
     timeout = timeout if timeout is not None else int(session.get('seconds') or 300) + 360
+    monitor = None
+    if monitor_factory is not None:
+        monitor = monitor_factory(out, webcam=session.get('webcam'), log=log)
+    elif session.get('webcam'):
+        monitor = ProbeMonitor(out, webcam=session['webcam'], log=log)
     try:
-        back = wait_reachable(agent, timeout=timeout, sleep=sleep, monotonic=monotonic, poll=poll, log=log)
+        back = wait_reachable(agent, timeout=timeout, sleep=sleep, monotonic=monotonic, poll=poll, log=log,
+                              monitor=monitor)
     except AgentError as error:
+        recovery = monitor_recovery_text(monitor)
+        detail = (f'cannot gracefully stop the mounted guest filesystem and the VAIO did not return to '
+                  f'netboot: {error}. {recovery}')
         result = {
             'phase': 'finished', 'status': 'fail', 'diagnostic_only': True, 'ready': False,
             'clean_end': False, 'guest_fs_graceful': False, 'reconciled_netboot': False,
-            'recovery_required': RECOVERY_REQUIREMENT,
-            'error': f'cannot gracefully stop the mounted guest filesystem and the VAIO did not return to '
-                     f'netboot: {error}. {RECOVERY_REQUIREMENT}', 'finished_utc': stamp(),
+            'recovery_required': recovery, 'error': detail, 'finished_utc': stamp(),
         }
+        if monitor is not None:
+            result['monitor'] = monitor.summary()
+            result['observed_state'] = result['monitor']['state']
         save_json(out/'result.json', result)
         raise ProbeError(f'{result["error"]}. Session custody retained; logs: {out}') from error
+    recovery = monitor_recovery_text(monitor)
     result = {
         'phase': 'finished', 'status': 'fail', 'diagnostic_only': True, 'ready': False,
         'clean_end': False, 'guest_fs_graceful': False, 'reconciled_netboot': True,
         'status_after': back['status']['fields'], 'wait_seconds': back['wait_seconds'],
-        'recovery_required': RECOVERY_REQUIREMENT,
+        'recovery_required': recovery,
         'error': 'cannot gracefully stop the mounted guest filesystem: the pinned Crusoe runtime has no early '
                  'stop/control channel; the VAIO returned to netboot by its ALi watchdog/guest reset, not a '
                  'checked filesystem shutdown',
         'finished_utc': stamp(),
     }
+    if monitor is not None:
+        result['monitor'] = monitor.summary()
+        result['observed_state'] = result['monitor']['state']
     save_json(out/'result.json', result)
     Path(session_path).unlink(missing_ok=True)
     return result
