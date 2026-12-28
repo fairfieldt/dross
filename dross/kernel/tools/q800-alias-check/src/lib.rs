@@ -23,7 +23,10 @@ mod tests {
         fail_after: Option<usize>,
         alloc_calls: usize,
         free_calls: usize,
-        flushes: usize,
+        global_flushes: usize,
+        page_flushes: Vec<u64>,
+        /// A tiny model of supervisor/user ATC entries: (supervisor, page-aligned VA).
+        atc: Vec<(bool, u64)>,
         events: Rc<RefCell<Vec<String>>>,
     }
 
@@ -38,7 +41,9 @@ mod tests {
                 fail_after: None,
                 alloc_calls: 0,
                 free_calls: 0,
-                flushes: 0,
+                global_flushes: 0,
+                page_flushes: Vec::new(),
+                atc: Vec::new(),
                 events: Rc::new(RefCell::new(Vec::new())),
             }
         }
@@ -173,9 +178,19 @@ mod tests {
             self.events.borrow_mut().push(format!("free:{phys:#x}"));
         }
 
-        fn flush(&mut self) {
-            self.flushes += 1;
-            self.events.borrow_mut().push("flush".into());
+        fn flush_supervisor_page(&mut self, va: u64) {
+            assert_eq!(va & (PAGE - 1), 0, "page flush must be page aligned");
+            assert!((USER_ALIAS_BASE..alias::USER_ALIAS_END).contains(&va), "flush outside alias window: {va:#x}");
+            self.page_flushes.push(va);
+            // 68040 PFLUSH (An) with DFC=5 removes only supervisor entries at this page.
+            self.atc.retain(|&(supervisor, entry)| !(supervisor && entry == va));
+            self.events.borrow_mut().push(format!("pflush:{va:#x}"));
+        }
+
+        fn flush_all(&mut self) {
+            self.global_flushes += 1;
+            self.atc.clear();
+            self.events.borrow_mut().push("pflusha".into());
         }
     }
 
@@ -204,7 +219,8 @@ mod tests {
         assert_eq!(mock.alias_leaf(USER_ALIAS_BASE + PAGE), 0);
         assert_eq!(mock.user_leaf(USER_ROOT, first), leaf(0x0011_0000));
         assert_eq!(mock.user_leaf(USER_ROOT, first + PAGE), leaf(0x0012_0000));
-        assert_eq!((mock.alloc_calls, mock.free_calls, mock.flushes), (2, 0, 2));
+        assert_eq!((mock.alloc_calls, mock.free_calls, mock.global_flushes), (2, 0, 0));
+        assert_eq!(mock.page_flushes, [USER_ALIAS_BASE, USER_ALIAS_BASE + PAGE, USER_ALIAS_BASE, USER_ALIAS_BASE + PAGE]);
 
         // The mapping itself covers exactly the validated pages and keeps the byte offset.
         alias::map(&mut mock, KERNEL_ROOT, USER_ROOT, first, first + 2 * PAGE, USER_ALIAS_BASE).unwrap();
@@ -213,7 +229,8 @@ mod tests {
         alias::clear(&mut mock, KERNEL_ROOT, USER_ALIAS_BASE, 2 * PAGE);
         assert_eq!(mock.alias_leaf_at_offset(0), 0);
         assert_eq!(mock.alias_leaf_at_offset(PAGE), 0);
-        assert_eq!((mock.alloc_calls, mock.free_calls), (2, 0));
+        assert_eq!((mock.alloc_calls, mock.free_calls, mock.global_flushes), (2, 0, 0));
+        assert_eq!(mock.page_flushes.len(), 8, "with_alias and the manual map/clear each flush both alias pages");
     }
 
     #[test]
@@ -227,7 +244,8 @@ mod tests {
         assert_eq!(mock.alloc_calls, 2);
         let _ = alias::with_alias(&mut mock, KERNEL_ROOT, USER_ROOT, 0x0400_0000, 0x0400_0000, 64, |p| p as usize).unwrap();
         assert_eq!(mock.alloc_calls, 2, "alias tables are reused across user addresses");
-        assert_eq!(mock.flushes, 4);
+        assert_eq!(mock.page_flushes, [USER_ALIAS_BASE, USER_ALIAS_BASE, USER_ALIAS_BASE, USER_ALIAS_BASE]);
+        assert_eq!(mock.global_flushes, 0);
         assert_eq!(mock.alias_leaf_at_offset(0), 0);
     }
 
@@ -240,7 +258,7 @@ mod tests {
         mock.install_user_leaf(USER_ROOT, first, leaf(0x0011_0000));
         let error = alias::with_alias(&mut mock, KERNEL_ROOT, USER_ROOT, first, va, 4, |_| ()).unwrap_err();
         assert_eq!(error, Error::InvalidArgs);
-        assert_eq!((mock.alloc_calls, mock.flushes), (0, 0));
+        assert_eq!((mock.alloc_calls, mock.page_flushes.len(), mock.global_flushes), (0, 0, 0));
         assert!(mock.alias_tables().is_none());
         assert_eq!(mock.user_leaf(USER_ROOT, first), leaf(0x0011_0000));
 
@@ -296,9 +314,12 @@ mod tests {
         assert_eq!(mock.user_leaf(USER_ROOT, va), leaf(0x0011_0000));
         assert_eq!(mock.user_leaf(OTHER_ROOT, va), leaf(0x0014_0000));
 
+        assert_eq!(mock.page_flushes, [USER_ALIAS_BASE; 4]);
+        assert_eq!(mock.global_flushes, 0);
         let user_tables = mock.user_table_ids();
         alias::reset(&mut mock, KERNEL_ROOT);
         assert!(mock.alias_tables().is_none());
+        assert_eq!(mock.global_flushes, 1, "rollback uses the global flush before freeing tables");
         assert_eq!(mock.free_calls, 2, "both alias-owned tables are freed");
         for id in user_tables {
             assert!(mock.tables.contains_key(&id), "user table {id:#x} was preserved");
@@ -319,11 +340,15 @@ mod tests {
             assert_eq!(error, Error::NoMemory);
             assert!(mock.alias_tables().is_none());
             assert_eq!(mock.free_calls, mock.alloc_calls);
+            assert_eq!(mock.global_flushes, usize::from(fail_after == 1),
+                       "rollback flushes globally only if a partial alias table existed");
+            assert!(mock.page_flushes.is_empty(), "a failed mapping does not page-flush");
             assert_eq!(mock.tables.len(), 1 + 3, "only user root/l2/l1 remain");
             mock.fail_after = None;
             alias::map(&mut mock, KERNEL_ROOT, USER_ROOT, 0x0040_0000, 0x0040_1000, USER_ALIAS_BASE).unwrap();
             assert_eq!(mock.alias_leaf_at_offset(0), leaf(0x0011_0000));
             alias::clear(&mut mock, KERNEL_ROOT, USER_ALIAS_BASE, PAGE);
+            assert_eq!(mock.page_flushes, [USER_ALIAS_BASE, USER_ALIAS_BASE]);
         }
 
         let mut mock = Mock::new();
@@ -347,6 +372,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(error, Error::NoMemory);
         assert!(mock.alias_tables().is_none(), "failed mapping removes warm tables too");
+        assert_eq!(mock.global_flushes, 1);
+        assert_eq!(mock.page_flushes, [USER_ALIAS_BASE, USER_ALIAS_BASE],
+                   "only the earlier successful call page-flushed; rollback is global");
         assert_eq!(mock.free_calls, 2);
         assert_eq!(mock.tables.len(), before - 2, "only user and kernel root tables remain");
     }
@@ -376,15 +404,15 @@ mod tests {
         .unwrap();
         assert_eq!(result, USER_ALIAS_BASE as usize);
         assert_eq!(second_error.unwrap().unwrap_err(), Error::Busy);
-        assert_eq!((second.alloc_calls, second.flushes), (0, 0));
+        assert_eq!((second.alloc_calls, second.page_flushes.len(), second.global_flushes), (0, 0, 0));
         let events = first.events.borrow();
-        assert_eq!(&events[events.len() - 3..], ["flush", "callback:0x80000000", "flush"]);
+        assert_eq!(&events[events.len() - 3..], ["pflush:0x80000000", "callback:0x80000000", "pflush:0x80000000"]);
         drop(events);
         assert_eq!(first.alias_leaf_at_offset(0), 0);
         assert_eq!(first.alloc_calls, 2);
 
         alias::with_alias(&mut second, KERNEL_ROOT, USER_ROOT, 0x0040_0000, 0x0040_0000, 8, |_| ()).unwrap();
-        assert_eq!(second.flushes, 2);
+        assert_eq!(second.page_flushes, [USER_ALIAS_BASE, USER_ALIAS_BASE]);
     }
 
     #[test]
@@ -406,8 +434,54 @@ mod tests {
         }
         assert_eq!(mock.alloc_calls, 2, "only the first alias l2/l1 allocation");
         assert_eq!(mock.free_calls, 0);
-        assert_eq!(mock.flushes, 512, "one flush after mapping and one after clearing per call");
+        assert_eq!(mock.global_flushes, 0);
+        assert_eq!(mock.page_flushes.len(), 768, "one-page calls flush twice; two-page calls flush both pages twice");
+        assert!(mock.page_flushes.iter().all(|&va| va == USER_ALIAS_BASE || va == USER_ALIAS_BASE + PAGE));
         assert_eq!(mock.alias_leaf_at_offset(0), 0);
+    }
+
+    #[test]
+    fn supervisor_page_flush_preserves_user_translations_and_other_pages() {
+        let _serial = serial();
+        let mut mock = Mock::new();
+        let va = 0x0040_0000;
+        mock.install_user_leaf(USER_ROOT, va, leaf(0x0011_0000));
+        // A stale supervisor translation of the alias page and unrelated user/supervisor entries.
+        mock.atc = vec![
+            (true, USER_ALIAS_BASE), (true, USER_ALIAS_BASE + PAGE),
+            (false, USER_ALIAS_BASE), (false, USER_ALIAS_BASE + PAGE), (false, va),
+            (true, 0x0001_0000), (false, 0x0040_0000),
+        ];
+        alias::map(&mut mock, KERNEL_ROOT, USER_ROOT, va, va + PAGE, USER_ALIAS_BASE).unwrap();
+        assert!(!mock.atc.contains(&(true, USER_ALIAS_BASE)), "stale supervisor alias translation is gone");
+        assert!(mock.atc.contains(&(false, USER_ALIAS_BASE)), "a user entry at the same VA survives hardware PFLUSH");
+        assert!(mock.atc.contains(&(true, 0x0001_0000)), "other supervisor entries survive");
+        assert!(mock.atc.contains(&(false, 0x0040_0000)));
+        assert_eq!(mock.global_flushes, 0);
+
+        // The callback would have installed a supervisor translation; clearing the leaf invalidates it
+        // while still preserving user and unrelated entries.
+        mock.atc.push((true, USER_ALIAS_BASE));
+        alias::clear(&mut mock, KERNEL_ROOT, USER_ALIAS_BASE, PAGE);
+        assert!(!mock.atc.contains(&(true, USER_ALIAS_BASE)));
+        assert!(mock.atc.contains(&(false, USER_ALIAS_BASE)));
+        assert!(mock.atc.contains(&(true, 0x0001_0000)));
+        assert!(mock.atc.contains(&(false, USER_ALIAS_BASE + PAGE)), "the second alias page was not flushed for a one-page clear");
+        assert_eq!(mock.page_flushes, [USER_ALIAS_BASE, USER_ALIAS_BASE]);
+        assert_eq!(mock.global_flushes, 0);
+    }
+
+    #[test]
+    fn rollback_global_flush_drops_every_mode_before_free() {
+        let _serial = serial();
+        let mut mock = Mock::new();
+        mock.install_user_leaf(USER_ROOT, 0x0040_0000, leaf(0x0011_0000));
+        alias::map(&mut mock, KERNEL_ROOT, USER_ROOT, 0x0040_0000, 0x0040_1000, USER_ALIAS_BASE).unwrap();
+        mock.atc = vec![(true, USER_ALIAS_BASE), (false, USER_ALIAS_BASE), (false, 0x0040_0000)];
+        alias::reset(&mut mock, KERNEL_ROOT);
+        assert!(mock.atc.is_empty(), "global flush clears all modes before alias tables are freed");
+        assert_eq!(mock.global_flushes, 1);
+        assert_eq!(mock.page_flushes, [USER_ALIAS_BASE]);
     }
 
     #[test]
@@ -417,6 +491,6 @@ mod tests {
         let result = alias::with_alias(&mut mock, KERNEL_ROOT, USER_ROOT, 0x0040_0000, 0x0040_1234, 0, |p| p as usize)
             .unwrap();
         assert_eq!(result, 0x0040_1234);
-        assert_eq!((mock.alloc_calls, mock.free_calls, mock.flushes), (0, 0, 0));
+        assert_eq!((mock.alloc_calls, mock.free_calls, mock.page_flushes.len(), mock.global_flushes), (0, 0, 0, 0));
     }
 }

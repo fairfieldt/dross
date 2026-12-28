@@ -105,7 +105,8 @@ pub fn page_root() -> u64 {
     v as u64
 }
 
-/// Loads a process's user root pointer and flushes the ATCs. The supervisor root is fixed at boot.
+/// Loads a process's user root pointer and flushes the ATCs. The supervisor root is fixed at boot;
+/// a URP change still needs the global `PFLUSHA`, since every user translation of the old root is stale.
 pub unsafe fn load_page_root(root: u64) {
     // SAFETY: `root` is a 512-byte aligned root table, as the paging code guarantees.
     unsafe { m68k_load_urp(root as u32) };

@@ -13,7 +13,9 @@
 //! page table, so it shares no ownership with a process root and exposes no page outside the buffer.
 //! The reserved window is serialized by a try-lock; nesting or an interrupt-context caller receives
 //! `Busy` rather than disturbing the active mapping. The mapping survives until the callback returns
-//! and is removed (and the ATC flushed) before this module returns.
+//! and is removed before this module returns. The supervisor translations of the buffer's alias pages
+//! are invalidated with page-selective `PFLUSH` (supervisor function code) after mapping and clearing;
+//! the user root's own translations are not changed, and the alias never applies to an unbuffered page.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use dross_abi::Error;
@@ -34,8 +36,12 @@ pub trait Memory {
     /// A fresh zeroed page-table frame.
     fn alloc_zeroed(&mut self) -> Result<u64, Error>;
     fn free(&mut self, phys: u64);
-    /// Drop all translations for both roots (68040 `pflusha`).
-    fn flush(&mut self);
+    /// Invalidate this CPU's supervisor translation for the page at `va` (68040 `PFLUSH (An)` with
+    /// DFC set to the supervisor function code). User translations are not changed by the hardware
+    /// instruction; a model that over-invalidates that same page for both modes is also safe.
+    fn flush_supervisor_page(&mut self, va: u64);
+    /// Drop all translations for both roots (68040 `PFLUSHA`). Used only for failure rollback.
+    fn flush_all(&mut self);
 }
 
 fn root_index(va: u64) -> usize {
@@ -60,6 +66,17 @@ fn is_table(entry: u32) -> bool {
 
 fn child(entry: u32) -> u64 {
     u64::from(entry & ADDRESS)
+}
+
+/// Invalidate exactly the supervisor alias pages in `[alias_base, alias_base + span)`.
+fn flush_alias_pages<M: Memory>(mem: &mut M, alias_base: u64, span: u64) {
+    let end = alias_base + span;
+    let mut va = alias_base;
+    while va < end {
+        debug_assert_eq!(va % PAGE, 0);
+        mem.flush_supervisor_page(va);
+        va += PAGE;
+    }
 }
 
 /// The user leaf for `va`, validating every upper table entry exactly as the old alias walk did.
@@ -144,7 +161,7 @@ pub(crate) fn reset<M: Memory>(mem: &mut M, kernel_root: u64) {
         head = l2 as u32;
     }
     if any {
-        mem.flush();
+        mem.flush_all();
         while head != 0 {
             let phys = u64::from(head);
             let next = mem.table(phys)[0];
@@ -175,7 +192,7 @@ pub(crate) fn clear<M: Memory>(mem: &mut M, kernel_root: u64, alias_base: u64, s
         va += PAGE;
     }
     if any {
-        mem.flush();
+        flush_alias_pages(mem, alias_base, span);
     }
 }
 
@@ -207,7 +224,7 @@ pub(crate) fn map<M: Memory>(
     }
     match map_inner(mem, kernel_root, user_root, first, stop, alias_base) {
         Ok(()) => {
-            mem.flush();
+            flush_alias_pages(mem, alias_base, span);
             Ok(())
         }
         Err(error) => {

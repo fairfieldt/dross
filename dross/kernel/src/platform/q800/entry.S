@@ -30,6 +30,8 @@ q800_enable_mmu:
     movec %d0,%srp
     move.l 8(%sp),%d0
     movec %d0,%urp
+    moveq #5,%d0                       /* DFC = supervisor data for supervisor-only PFLUSH (An) */
+    movec %d0,%dfc
     pflusha
     move.l #0x8000,%d0
     movec %d0,%tc
@@ -45,4 +47,13 @@ abort:
 .globl q800_flush_atc
 q800_flush_atc:
     pflusha
+    rts
+
+/* Invalidate the ATC entries for one supervisor page. DFC is supervisor data (5), set once at
+   MMU enable, so PFLUSH (An) does not discard user translations. */
+.globl q800_flush_supervisor_page
+.type q800_flush_supervisor_page,@function
+q800_flush_supervisor_page:
+    move.l 4(%sp),%a0
+    pflush (%a0)
     rts
