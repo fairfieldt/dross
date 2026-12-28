@@ -497,8 +497,10 @@ def classify_ocr_text(text: str) -> dict:
     raw, norm = text or '', re.sub(r'\s+', ' ', (text or '').lower()).strip()
     if not norm:
         return {'state': STATE_UNKNOWN, 'reason': 'empty OCR text', 'selected_item': None}
-    if ((re.search(r'\b0211\b', norm) and re.search(r'keyboard|f\s*[1l]\b|resume|continue', norm)) or
-            (re.search(r'keyboard\s+error', norm) and re.search(r'f\s*[1l]\b|resume|continue|press', norm)) or
+    if ((re.search(r'(?:^|\D)0?211\b', norm) and re.search(r'keyboard|f\s*[1l]\b|resume|continue', norm)) or
+            (re.search(r'keyboard\s+error', norm) and
+             (re.search(r'f\s*[1l]\b|resume|continue|press|setup', norm) or
+              (re.search(r'phoenix\s*bios', norm) and re.search(r'setup|resume', norm)))) or
             re.search(r'press\s*<?\s*f\s*[1l]\s*>?\s*to\s*(?:resume|continue)', norm)):
         return {'state': STATE_BIOS_F1, 'reason': 'BIOS 0211/F1 keyboard error text', 'selected_item': None}
     if (re.search(r'gnu\s+grub|grub\s+(?:version|menu|loading)|press\s+enter\s+to\s+boot\s+the\s+selected', norm) or
@@ -549,9 +551,30 @@ def _ocr_pass(tesseract, frame: Path, psm: str, run, timeout):
     return stdout.strip(), None
 
 
-def ocr_frame(frame: Path, *, run=subprocess.run, timeout=OCR_TIMEOUT) -> dict:
+def _center_crop(frame: Path, crop_dir: Path, *, run, timeout):
+    ffmpeg = shutil.which('ffmpeg') or next((p for p in ('/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg')
+                                             if Path(p).exists()), None)
+    if not ffmpeg:
+        return None, 'ffmpeg not found'
+    dest = Path(crop_dir)/f'{Path(frame).stem}-center.jpg'
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        result = run([ffmpeg, '-v', 'error', '-y', '-i', str(frame), '-vf',
+                      'crop=iw*0.65:ih*0.6:iw*0.2:ih*0.1', '-frames:v', '1', '-q:v', '2', str(dest)],
+                     capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, f'center crop timed out after {timeout}s'
+    except OSError as error:
+        return None, str(error)
+    if result.returncode or not dest.is_file() or not dest.stat().st_size:
+        return None, f'center crop failed: exit {result.returncode}'
+    return dest, None
+
+
+def ocr_frame(frame: Path, *, run=subprocess.run, timeout=OCR_TIMEOUT, crop_dir=None) -> dict:
     info = {'ok': False, 'frame': str(frame), 'state': STATE_UNKNOWN, 'reason': 'OCR not run',
-            'text': '', 'ocr_text': '', 'ocr_mode': None, 'selected_item': None, 'error': None}
+            'text': '', 'ocr_text': '', 'ocr_mode': None, 'selected_item': None, 'error': None,
+            'crop_path': None}
     tesseract = tesseract_command()
     if not tesseract:
         info['error'] = info['reason'] = 'tesseract not found'
@@ -567,14 +590,28 @@ def ocr_frame(frame: Path, *, run=subprocess.run, timeout=OCR_TIMEOUT) -> dict:
     info.update(classify_ocr_text(text))
     if info['state'] != STATE_UNKNOWN:
         return info
-    # psm 6 fails on skewed full-frame BIOS screens: bounded psm 11 fallback only when still unknown.
+    # Full-frame moire/skew: bounded psm 11 fallback, then bounded center-crop psm 6, only while unknown.
     second, fallback_error = _ocr_pass(tesseract, frame, '11', run, timeout)
     if fallback_error:
         info['fallback_error'] = fallback_error
-        return info
-    if second:
+    elif second:
         info.update({'text': second, 'ocr_text': second, 'ocr_mode': '11'})
         info.update(classify_ocr_text(second))
+    if info['state'] != STATE_UNKNOWN:
+        return info
+    crop, crop_error = _center_crop(Path(frame), Path(crop_dir) if crop_dir else Path(frame).parent/'.ocr-crops',
+                                    run=run, timeout=DIAGNOSTIC_TIMEOUT)
+    info['crop_path'] = str(crop) if crop else None
+    info['crop_error'] = crop_error
+    if crop is None:
+        return info
+    cropped_text, crop_ocr_error = _ocr_pass(tesseract, crop, '6', run, timeout)
+    if crop_ocr_error:
+        info['crop_error'] = crop_ocr_error
+        return info
+    if cropped_text:
+        info.update({'text': cropped_text, 'ocr_text': cropped_text, 'ocr_mode': 'crop6'})
+        info.update(classify_ocr_text(cropped_text))
     return info
 
 
@@ -687,11 +724,12 @@ class ProbeMonitor:
         webcam = {'state': STATE_UNKNOWN, 'reason': error, 'frame': None, 'frame_age_seconds': None,
                   'selected_item': None, 'error': error}
         if frame is not None:
-            ocr = ocr_frame(frame, run=self.run)
+            ocr = ocr_frame(frame, run=self.run, crop_dir=self.out/'monitor'/'crops')
             webcam = {'state': ocr['state'], 'reason': ocr['reason'], 'frame': str(frame),
                       'frame_age_seconds': round(max(0.0, now_value-frame.stat().st_mtime), 1),
                       'ocr_ok': ocr['ok'], 'ocr_mode': ocr.get('ocr_mode'),
                       'ocr_text': (ocr.get('ocr_text') or ocr.get('text') or '')[:4000],
+                      'crop_path': ocr.get('crop_path'), 'crop_error': ocr.get('crop_error'),
                       'selected_item': ocr.get('selected_item'),
                       'error': ocr.get('error'), 'fallback_error': ocr.get('fallback_error')}
         network = network_diagnostics(run=self.run, now=lambda: now_value)

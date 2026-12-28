@@ -136,6 +136,11 @@ class ToolRunner:
                 raise subprocess.TimeoutExpired(cmd, kwargs.get('timeout', 1))
             output = self.text_queue.pop(0) if self.text_queue else self.text
             return subprocess.CompletedProcess(cmd, self.ocr_rc, output if not self.ocr_rc else '', 'ocr failed')
+        if name == 'ffmpeg':
+            dest = Path(cmd[-1])
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b'crop')
+            return subprocess.CompletedProcess(cmd, 0, b'', b'')
         if name == 'ifconfig':
             return subprocess.CompletedProcess(cmd, 0, self.ifconfig, '')
         if name == 'route':
@@ -532,6 +537,9 @@ class Q800ProbeTests(unittest.TestCase):
     def test_ocr_state_classification_and_fail_closed(self):
         self.assertEqual(qp.classify_screen_text('0211: Keyboard error - Press <F1> to resume'), qp.STATE_BIOS_F1)
         self.assertEqual(qp.classify_screen_text('Keyboard error\nPress <F1> to continue'), qp.STATE_BIOS_F1)
+        self.assertEqual(qp.classify_screen_text(
+            'PhoenixBIOS 4.0 Release 6.0.5\n@211: Keyboard error\nPres @D to resume. GD to Setup'), qp.STATE_BIOS_F1)
+        self.assertEqual(qp.classify_screen_text('PhoenixBIOS\n@211: Keyboard error\nGD to Setup'), qp.STATE_BIOS_F1)
         ntldr = qp.classify_ocr_text(NTLDR_MENU)
         self.assertEqual(ntldr['state'], qp.STATE_NTLDR_MENU)
         self.assertIsNone(ntldr['selected_item'])
@@ -597,6 +605,35 @@ class Q800ProbeTests(unittest.TestCase):
             self.assertEqual(result['state'], qp.STATE_UNKNOWN)
             self.assertEqual(result['ocr_text'], 'still no known screen markers')
             self.assertEqual(result['ocr_mode'], '11')
+
+    def test_ocr_center_crop_fallback_recovers_bios_from_recorded_photo_outputs(self):
+        frame = self.root/'screen.jpg'
+        frame.write_bytes(b'jpg')
+        psm6_noise = 'T 667 |\nofficial ro lenes 42a\nc > official release 4.3.087\n'
+        crop_text = ('PhoenixBIOS 4.0 Release 6.0.5\n@211: Keyboard error\n'
+                     'Pres @D to resume. GD to Setup\n')
+        runner = ToolRunner()
+        runner.text_queue = [psm6_noise, 'psm11 still noise', crop_text]
+        with mock.patch.object(qp, 'tesseract_command', return_value='/fake/tesseract'):
+            result = qp.ocr_frame(frame, run=runner, timeout=1, crop_dir=self.root/'crops')
+        self.assertEqual(result['state'], qp.STATE_BIOS_F1)
+        self.assertEqual(result['ocr_mode'], 'crop6')
+        self.assertIn('@211: Keyboard error', result['ocr_text'])
+        self.assertTrue(Path(result['crop_path']).is_file())
+        tesseract_calls = [call for call in runner.calls if Path(str(call[0])).name == 'tesseract']
+        self.assertEqual([call[-1] for call in tesseract_calls], ['6', '11', '6'])
+        crop_command = next(call for call in runner.calls if Path(str(call[0])).name == 'ffmpeg')
+        self.assertIn('crop=iw*0.65:ih*0.6:iw*0.2:ih*0.1', crop_command)
+
+    def test_actual_recorded_current_0454_photo_classifies_bios_f1(self):
+        fixture = Path.home()/'dev/dross/results/q800-storage-audio-vaio-20261227/current-0454.jpg'
+        if not fixture.is_file() or not qp.tesseract_command() or not qp.shutil.which('ffmpeg'):
+            self.skipTest('recorded VAIO photo fixture or OCR/crop tools unavailable')
+        result = qp.ocr_frame(fixture, crop_dir=self.root/'real-crop', timeout=10)
+        self.assertEqual(result['state'], qp.STATE_BIOS_F1)
+        self.assertEqual(result['ocr_mode'], 'crop6')
+        self.assertTrue(Path(result['crop_path']).is_file())
+        self.assertRegex(result['ocr_text'].lower(), r'keyboard error|phoenixbios')
 
     def test_network_diagnostics_uses_actual_ip_and_route(self):
         runner = ToolRunner(ifconfig=IFCONFIG_UP, route=ROUTE_OK)
