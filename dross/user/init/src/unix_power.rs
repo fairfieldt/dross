@@ -52,7 +52,7 @@ fn serve(listener: OwnedHandle, system: Handle) {
         let _ = send(0);
         println!("power: Unix instance requested {action:?}");
         match action {
-            Action::PowerOff => sys::system_power_off_now(system),
+            Action::PowerOff => sys::system_power_off_now(system, finished),
             Action::Bootloader if finished => {
                 let result = sys::system_reset(system, dross_abi::restart::BOOTLOADER);
                 println!("power: bootloader restart returned {result:?}; restarting normally");

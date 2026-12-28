@@ -151,7 +151,9 @@ Q800_PROMPT = 'dross-q800> '
 Q800_INIT = 'init: all checks passed\n'
 Q800_UNAME = 'Dross m68k 68040 QEMU Quadra 800 (shared kernel)\ndross-q800> '
 Q800_OFF = 'system: power off requested by init'
+Q800_OFF_FAILED = 'system: power off not signalled by '
 Q800_FS_DRAINED = 'power: filesystem q800-fs drained'
+Q800_SCSI_STOPPED = "power: q800-scsi stopped for the session's end ("
 Q800_DISK_SIZE = 256 << 20
 Q800_DISK_UUID = 'd0550000-0000-4000-8000-713830300001'
 
@@ -268,16 +270,36 @@ def serial_problems(text):
 
 
 def q800_storage_finished(text, *, require_fs=True):
-    """Proof that init finished its storage and then called the kernel's power-off."""
+    """Proof that init finished its storage, the SCSI controller stopped with exit 0, and the kernel called the
+    clean power-off. A failed/unclean power-off marker or controller status never counts."""
     requested = text.rfind('initctl: power-off requested by pid ')
     if requested == -1:
         return False
+    tail = text[requested:]
+    if Q800_OFF_FAILED in tail or 'storage drain incomplete' in tail:
+        return False
+    if any(marker in tail for marker in (
+            'controller stop incomplete', 'controller unavailable for shutdown',
+            "did not stop for the session's end")):
+        return False
     drained = text.find(END_DONE, requested)
     filesystem = text.find(Q800_FS_DRAINED, requested)
-    return (drained != -1
-            and (not require_fs or requested < filesystem < drained)
-            and text.find(Q800_OFF, drained) > drained
-            and 'storage drain incomplete' not in text[requested:])
+    if drained == -1 or text.find(Q800_OFF, drained) <= drained:
+        return False
+    if require_fs:
+        scsi = text.find(Q800_SCSI_STOPPED, requested)
+        if filesystem == -1 or not requested < filesystem < drained or scsi == -1 or scsi > drained:
+            return False
+        if 'exit 0)' not in text[scsi:drained]:
+            return False
+    return True
+
+
+def q800_clean_end(text, returncode):
+    """A Quadra ended cleanly only with QEMU's zero exit after the exact guest drain/clean-power-off proof.
+    A spontaneous QEMU exit (the VIA2 handshake) or zero exit never substitutes for that proof, and failed
+    controller/SCSI status is never hidden."""
+    return returncode == 0 and Q800_OFF_FAILED not in text and q800_storage_finished(text)
 
 
 def q800_request_poweroff(path):
@@ -294,14 +316,14 @@ def q800_request_poweroff(path):
 def q800_drain(child, serial, console, wait=60):
     text = serial()
     # The user may already have requested a shutdown in the recovery console.
-    if not q800_storage_finished(text) and Q800_OFF not in text:
+    if not q800_storage_finished(text) and Q800_OFF not in text and Q800_OFF_FAILED not in text:
         q800_request_poweroff(console)
     deadline = time.monotonic() + wait
     while True:
         text = serial()
         if q800_storage_finished(text):
             return
-        if Q800_OFF in text or child.poll() is not None or time.monotonic() >= deadline:
+        if Q800_OFF in text or Q800_OFF_FAILED in text or child.poll() is not None or time.monotonic() >= deadline:
             raise RuntimeError('the Quadra did not prove a clean storage shutdown')
         time.sleep(.25)
 
@@ -475,7 +497,7 @@ def serve(run):
             found = problems(text) + (serial_problems(text) if direct else [])
             if found != state.get('problems', []):
                 update(problems=found)
-            if checked_storage and Q800_OFF in text:
+            if checked_storage and (Q800_OFF in text or Q800_OFF_FAILED in text):
                 reason = 'ended from inside'
                 break
             if not stateless and END_REQUESTED.search(text):
@@ -496,6 +518,12 @@ def serve(run):
             try:
                 q800_drain(child, serial, vm['console'])
                 update(end_error=None, end_request='init storage drain, then QMP quit')
+                # The kernel's clean VIA2 handshake should end QEMU by itself; let it before forcing QMP quit.
+                try:
+                    child.wait(2)
+                    update(end_request='guest clean power-off (VIA2)')
+                except subprocess.TimeoutExpired:
+                    pass
                 break
             except (OSError, RuntimeError) as error:
                 (run/'STOP').unlink(missing_ok=True)
@@ -522,8 +550,10 @@ def serve(run):
             child.wait()
     text = serial()
     clean = (state.get('end_request') == 'QMP quit (stateless guest)' and child.returncode == 0
-            if stateless else q800_storage_finished(text) and child.returncode == 0
+            if stateless else q800_clean_end(text, child.returncode)
             if checked_storage else bool(END_REQUESTED.search(text)) and END_DONE in text)
+    if checked_storage and clean and state.get('end_request') is None:
+        state['end_request'] = 'guest clean power-off (VIA2)'
     # The copies of the build (and a runner's own, such as x86's ESP) go; logs and records stay.
     for path in sorted(image.rglob('*')) if image.exists() else []:
         if path.is_file() and path.suffix not in KEEP_SUFFIXES:

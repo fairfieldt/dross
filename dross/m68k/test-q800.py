@@ -16,7 +16,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from vm_session import (Q800_OFF, Q800_PROMPT, Q800_UNAME, q800_boot_command,
-                        q800_disk, q800_readiness, q800_storage_finished,
+                        q800_clean_end, q800_disk, q800_readiness, q800_storage_finished,
                         qmp, serial_readiness, serial_problems)
 
 
@@ -180,11 +180,12 @@ def desktop(image, source, screens):
                 guest.offset = len(guest.text)
                 guest.type_command('shutdown')
                 guest.expect(Q800_OFF, 60)
-                if not q800_storage_finished(guest.text):
-                    raise RuntimeError(f'q800 did not drain fsd:\n{guest.text[-2000:]}')
-                qmp(sock, 'quit')
-                if guest.process.wait(10):
-                    raise RuntimeError('QEMU failed to exit after filesystem drain')
+                try:
+                    code = guest.process.wait(15)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError('QEMU did not exit after the guest VIA2 clean-power-off signal')
+                if not q800_clean_end(guest.text, code):
+                    raise RuntimeError(f'q800 clean shutdown failed (QEMU exit {code}):\n{guest.text[-2000:]}')
     print('q800 desktop smoke: PASS (Oscar scanout, ADB keyboard, launcher, five native app windows)')
 
 

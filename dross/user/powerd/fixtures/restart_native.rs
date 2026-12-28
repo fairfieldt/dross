@@ -92,6 +92,7 @@ fn request() -> Request {
     Request {
         epoch: 7,
         deadline: sys::after_ms(1000),
+        drained: false,
     }
 }
 fn receive_request(c: Handle, route: Route, r: Request) {
@@ -388,6 +389,7 @@ fn main(boot: Handle) -> i32 {
     let r = Request {
         epoch: 8,
         deadline: sys::after_ms(100),
+        drained: false,
     };
     send(c.control, &r.encode(Route::Control));
     receive_request(c.inventory, Route::Inventory, r);

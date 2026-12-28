@@ -322,7 +322,7 @@ fn reset(system: Handle, power_off: bool) -> ! {
     } else {
         let action = if power_off { powerd::system::Action::PowerOff } else { powerd::system::Action::Restart };
         let route = action.forced_route();
-        let request = Request { epoch: sys::clock().max(1), deadline: sys::after_ms(1900) };
+        let request = Request { epoch: sys::clock().max(1), deadline: sys::after_ms(1900), drained: finished };
         let status = sys::channel_write(channel, &request.encode(route), &[]).and_then(|()| {
             let mut bytes = [0u8; REPLY_BYTES];
             let (n, h) = sys::channel_read(channel, &mut bytes, &mut [], request.deadline)?;
@@ -341,6 +341,6 @@ fn reset(system: Handle, power_off: bool) -> ! {
         println!("initctl: the kernel did not reset; its exit follows");
         sys::system_exit_now(system, u64::from(!finished))
     }
-    sys::system_power_off_now(system)
+    sys::system_power_off_now(system, finished)
 }
 

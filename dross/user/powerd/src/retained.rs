@@ -62,6 +62,7 @@ pub fn decode(b: &[u8], handles: usize, route: Route) -> Option<Request> {
     let r = Request {
         epoch: u64::from_le_bytes(b[8..16].try_into().ok()?),
         deadline: u64::from_le_bytes(b[16..24].try_into().ok()?),
+        drained: false,
     };
     (r.epoch != 0 && r.deadline != u64::MAX && r.deadline != 0).then_some(r)
 }
@@ -419,6 +420,7 @@ mod tests {
         Request {
             epoch: 7,
             deadline: 100,
+            drained: false,
         }
     }
     #[test]

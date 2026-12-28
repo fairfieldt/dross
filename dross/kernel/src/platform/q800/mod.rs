@@ -16,6 +16,7 @@ pub mod audio;
 pub mod display;
 pub mod esp;
 pub mod input;
+pub mod power;
 pub mod timer;
 
 const SCC: usize = 0x5000_c020;
@@ -55,18 +56,6 @@ pub fn device_memory_allowed(physical: u64, length: u64) -> bool {
 }
 pub fn physical_dma_supported() -> bool { false }
 pub fn physical_dma_below_4g() -> bool { false }
-
-pub mod power {
-    pub fn set_restart_reason(_: u64) -> Result<(), dross_abi::Error> {
-        Err(dross_abi::Error::NotSupported)
-    }
-    pub fn reset() -> ! { off(false) }
-    pub fn soft_off() -> ! { off(true) }
-    pub fn off(_: bool) -> ! {
-        crate::log_ring::finish();
-        crate::cpu::halt_forever()
-    }
-}
 
 #[unsafe(no_mangle)]
 extern "C" fn q800_boot(info: u32) -> ! {

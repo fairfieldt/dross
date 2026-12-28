@@ -126,11 +126,13 @@ impl Backend for Kernel {
     fn now(&mut self) -> u64 {
         sys::clock()
     }
-    fn call(&mut self, action: Action, _request: Request) -> Result<Reply, Error> {
+    fn call(&mut self, action: Action, request: Request) -> Result<Reply, Error> {
         receipt(format_args!("powerd: {action:?} through the kernel"));
         match action {
             Action::Restart => sys::system_reset(self.system, dross_rt::abi::restart::NORMAL).and(Err(Error::NoResources)),
-            Action::PowerOff => sys::system_power_off_now(self.system),
+            // The request carries init's drained result; powerd itself never assumes a drain it did not see
+            // (the session-deadline path sends drained=false).
+            Action::PowerOff => sys::system_power_off_now(self.system, request.drained),
         }
     }
 }
@@ -215,7 +217,7 @@ impl Service {
         // Then the session end's bound: init never asked.
         let now = sys::clock();
         if let Some(action) = self.chosen.filter(|_| self.overdue.is_some_and(|at| now >= at)) {
-            let request = Request { epoch: now.max(1), deadline: now.saturating_add(1_900_000_000) };
+            let request = Request { epoch: now.max(1), deadline: now.saturating_add(1_900_000_000), drained: false };
             receipt(format_args!("powerd: session deadline expired; forcing {action:?} with incomplete drain"));
             let status = self.engine.run(&mut self.backend, action, request);
             receipt(format_args!("powerd: {action:?} status={status:?}"));
@@ -281,7 +283,7 @@ mod tests {
             self.reply
         }
     }
-    const R: Request = Request { epoch: 9, deadline: 1_000 };
+    const R: Request = Request { epoch: 9, deadline: 1_000, drained: true };
     fn model(reply: Result<Reply, Error>) -> Model {
         Model { now: 10, calls: Vec::new(), reply }
     }
