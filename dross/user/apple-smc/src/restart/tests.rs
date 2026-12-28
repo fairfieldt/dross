@@ -45,6 +45,7 @@ fn request() -> Request {
     Request {
         epoch: 77,
         deadline: 1000,
+        drained: false,
     }
 }
 #[test]

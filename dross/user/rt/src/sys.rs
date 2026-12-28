@@ -791,9 +791,12 @@ pub fn system_power_off(system: Handle) -> ! {
     system_exit(system, 0)
 }
 
-pub fn system_power_off_now(system: Handle) -> ! {
-    let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 2, 1, 0, 0]);
-    system_exit_now(system, 0)
+/// Powers the machine off after the caller's own drain attempt. `drained` is that drain's result: an incomplete
+/// drain is reported to the kernel as a failed run (code 1), so no platform can certify a clean power-off.
+pub fn system_power_off_now(system: Handle, drained: bool) -> ! {
+    let code = u64::from(!drained);
+    let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, code, 2, 1, 0, 0]);
+    system_exit_now(system, code)
 }
 /// Deadline `ms` milliseconds from now.
 pub fn after_ms(ms: u64) -> u64 {

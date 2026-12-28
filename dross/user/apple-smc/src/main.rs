@@ -491,7 +491,7 @@ fn main(boot: Handle) -> i32 {
         // Takes over the running SMC (the handoff above) and restarts at once, without the session's
         // unmount: the way back for a machine whose session end is stuck (aarch64/apple/remote-restart.py).
         println!("SMC: remote restart build; restarting the machine now");
-        let request = powerd::restart::Request { epoch: 1, deadline: sys::after_ms(1500) };
+        let request = powerd::restart::Request { epoch: 1, deadline: sys::after_ms(1500), drained: false };
         let status = restart::Engine::new().run_kind(&mut smc, request, restart::Kind::Restart);
         println!("SMC: remote restart {status:?}");
         loop {

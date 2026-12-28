@@ -1,5 +1,6 @@
 //! Execution mechanisms supplied by the selected board/firmware backend.
 pub(crate) mod device_timestamp;
+pub mod power_exit;
 pub(crate) mod owner;
 
 /// Cache maintenance is privileged on AArch64. The caller first validates an

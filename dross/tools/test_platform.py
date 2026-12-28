@@ -1695,17 +1695,52 @@ class VirtualMachines(unittest.TestCase):
     def test_q800_storage_requires_the_drain_before_power_off(self):
         request = 'initctl: power-off requested by pid 0\n'
         fs = vm_session.Q800_FS_DRAINED + '\n'
+        scsi = "power: q800-scsi stopped for the session's end (30 ms, exit 0)\n"
         drain = 'power: disks finished in 30 ms\n'
         off = vm_session.Q800_OFF + '\n'
-        self.assertTrue(vm_session.q800_storage_finished(request + fs + drain + off))
-        self.assertFalse(vm_session.q800_storage_finished(request + drain + off))
-        self.assertFalse(vm_session.q800_storage_finished(fs + request + drain + off))
+        failed = vm_session.Q800_OFF_FAILED + 'init: failed run or incomplete storage drain; halting\n'
+        clean = request + fs + scsi + drain + off
+        self.assertTrue(vm_session.q800_storage_finished(clean))
+        self.assertTrue(vm_session.q800_clean_end(clean, 0))
+        self.assertFalse(vm_session.q800_clean_end(clean, 1))
+        self.assertFalse(vm_session.q800_storage_finished(request + scsi + drain + off))
+        self.assertFalse(vm_session.q800_storage_finished(request + fs + drain + off))
+        self.assertFalse(vm_session.q800_storage_finished(request + drain + fs + scsi + off))
+        self.assertFalse(vm_session.q800_storage_finished(fs + request + scsi + drain + off))
         self.assertFalse(vm_session.q800_storage_finished(request + drain + fs + off))
-        self.assertFalse(vm_session.q800_storage_finished(request + off))
-        self.assertFalse(vm_session.q800_storage_finished(request + off + drain))
-        self.assertFalse(vm_session.q800_storage_finished(drain + request + off))
-        self.assertFalse(vm_session.q800_storage_finished(request + fs + drain + off + request))
-        self.assertFalse(vm_session.q800_storage_finished(request + fs + drain + 'power: storage drain incomplete\n' + off))
+        self.assertFalse(vm_session.q800_storage_finished(request + fs + scsi + off))
+        self.assertFalse(vm_session.q800_storage_finished(request + fs + scsi + off + drain))
+        self.assertFalse(vm_session.q800_storage_finished(drain + request + fs + scsi + off))
+        self.assertFalse(vm_session.q800_storage_finished(request + fs + scsi + drain + off + request))
+        self.assertFalse(vm_session.q800_storage_finished(request + fs + scsi + 'power: storage drain incomplete\n' + off))
+        self.assertFalse(vm_session.q800_storage_finished(request + fs + scsi + drain + failed))
+        self.assertFalse(vm_session.q800_clean_end(request + fs + scsi + drain + failed, 0))
+        kernel_failed = (request + fs + scsi
+                         + 'system: init storage drain incomplete (Transport(TimedOut)); forcing exit\n'
+                         + vm_session.Q800_OFF_FAILED + 'init: failed run or incomplete storage drain; halting\n')
+        self.assertFalse(vm_session.q800_storage_finished(kernel_failed))
+        self.assertFalse(vm_session.q800_clean_end(kernel_failed, 0))
+        self.assertFalse(vm_session.q800_storage_finished(
+            request + fs + "power: q800-scsi stopped for the session's end (30 ms, exit 1)\n" + drain + off))
+        self.assertFalse(vm_session.q800_storage_finished(
+            request + fs + scsi + 'power: disks finished in 30 ms\npower: q800-scsi controller stop incomplete (exit Some(1))\n' + off))
+        self.assertFalse(vm_session.q800_clean_end(request + fs + scsi + drain + failed, 0))
+        self.assertFalse(vm_session.q800_clean_end(request + off, 0))
+        self.assertFalse(vm_session.q800_clean_end(
+            request + fs + "power: q800-scsi stopped for the session's end (30 ms, exit 1)\n" + drain + off, 0))
+
+    def test_q800_drain_stops_on_explicit_failed_poweroff(self):
+        failed = ('initctl: power-off requested by pid 0\n'
+                  + vm_session.Q800_FS_DRAINED + '\n'
+                  + 'power: storage drain incomplete\n'
+                  + vm_session.Q800_OFF_FAILED + 'init: failed run or incomplete storage drain; halting\n')
+        class Child:
+            def poll(self):
+                return None
+        with mock.patch.object(vm_session, 'q800_request_poweroff') as request:
+            with self.assertRaisesRegex(RuntimeError, 'clean storage shutdown'):
+                vm_session.q800_drain(Child(), lambda: failed, Path('/nonexistent'))
+        request.assert_not_called()
 
     def test_q800_disk_never_formats_an_existing_file(self):
         with tempfile.TemporaryDirectory() as tmp:

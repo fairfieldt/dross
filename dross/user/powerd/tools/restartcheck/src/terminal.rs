@@ -42,6 +42,7 @@ fn main(boot: Handle) -> i32 {
         Request {
             epoch: 1,
             deadline: sys::after_ms(2000),
+            drained: false,
         },
     );
     powerd::restart::receipt(format_args!(

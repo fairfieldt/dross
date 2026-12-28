@@ -61,6 +61,7 @@ fn request() -> Request {
     Request {
         epoch: 7,
         deadline: 1000,
+        drained: false,
     }
 }
 #[test]
@@ -211,6 +212,22 @@ fn expiry_after_frame_admission_retains_before_inventory_without_publication() {
     drop(c);
     assert_eq!(drops.get(), 0);
 }
+#[test]
+fn drained_flag_is_encoded_and_rejects_non_canonical_reserved_bytes() {
+    for drained in [false, true] {
+        let mut r = request();
+        r.drained = drained;
+        let b = r.encode(Route::Control);
+        assert_eq!(b[4], u8::from(drained));
+        assert_eq!(Request::decode(&b, 0, Route::Control, 10), Some(r));
+        for bad in [2, 0xff] {
+            let mut b = b;
+            b[4] = bad;
+            assert!(Request::decode(&b, 0, Route::Control, 10).is_none());
+        }
+    }
+}
+
 #[test]
 fn routes_deadlines_attachments_and_reserved_bytes_are_not_authority() {
     let r = request();

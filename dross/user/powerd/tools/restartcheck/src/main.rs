@@ -33,6 +33,7 @@ fn main(boot: Handle) -> i32 {
     let request = Request {
         epoch: 1,
         deadline: sys::after_ms(2000),
+        drained: false,
     };
     let result = (|| {
         sys::channel_write(channel, &request.encode(Route::Control), &[])?;

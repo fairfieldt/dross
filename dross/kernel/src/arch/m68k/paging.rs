@@ -15,6 +15,7 @@ use dross_abi::{Error, vm};
 use spin::Mutex;
 
 use crate::mem;
+use crate::board::power::{VIA2_BASE, VIA2_BYTES};
 
 const PAGE: u64 = 4096;
 /// Physical RAM the supervisor identity map reaches, from `dross_abi::layout::DIRECT_MAP`.
@@ -152,8 +153,8 @@ pub fn init(kernel_root: u64, user_root: u64) {
 /// Builds the q800 supervisor and idle-user roots, records them, and returns `(supervisor_root, idle_user_root)`.
 ///
 /// The supervisor root identity-maps `[PAGE, min(ram_end, 128 MiB))`, with the kernel image's text and read-only
-/// data protected, and identity-maps the board's SCC and VIA1 pages. Page 0 stays unmapped. The idle user root is
-/// empty: user mappings live only in process roots and never share the supervisor's identity map.
+/// data protected, and identity-maps the board's SCC, VIA1 and VIA2 windows. Page 0 stays unmapped. The idle user
+/// root is empty: user mappings live only in process roots and never share the supervisor's identity map.
 ///
 /// Call after `mem::init` (it allocates page-table frames) and before enabling the 68040 MMU.
 pub fn init_kernel_space(ram_end: u64, image: u64, _text_end: u64, rodata_end: u64) -> (u64, u64) {
@@ -164,6 +165,7 @@ pub fn init_kernel_space(ram_end: u64, image: u64, _text_end: u64, rodata_end: u
     map_identity(root, limit, image, rodata_end);
     map_kernel_pages(root, SCC_BASE, SCC_BYTES);
     map_kernel_pages(root, VIA_BASE, VIA_BYTES);
+    map_kernel_pages(root, VIA2_BASE, VIA2_BYTES);
     init(root, user_root);
     DIRECT_END.store(limit, Ordering::Release);
     (root, user_root)

@@ -2221,13 +2221,20 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 if let Err(error) = drain {
                     println!("system: {} storage drain incomplete ({error:?}); forcing exit", p.name);
                 }
+                // A terminal caller that skipped the adapter (a[3] == 1) reports its own failed drain as a
+                // nonzero exit code; a kernel-run drain must have succeeded. Neither may be certified clean.
+                let clean = crate::platform::power_exit::clean(a[1], drain.is_ok());
                 crate::log_ring::finish();
                 if a[2] == 2 {
-                    println!("system: power off requested by {}", p.name);
-                    crate::power::soft_off();
+                    if clean {
+                        println!("system: power off requested by {}", p.name);
+                        crate::power::soft_off();
+                    }
+                    println!("system: power off not signalled by {}: failed run or incomplete storage drain; halting", p.name);
+                    crate::power::off(false)
                 }
                 println!("system: exit requested by {} with code {}", p.name, a[1]);
-                crate::power::off(a[1] == 0 && drain.is_ok())
+                crate::power::off(clean)
             }
         }
         _ => Err(Error::BadSyscall),

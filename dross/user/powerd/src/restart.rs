@@ -73,11 +73,15 @@ impl Route {
 pub struct Request {
     pub epoch: u64,
     pub deadline: u64,
+    /// The caller proved the storage drain complete before asking for this power action. A kernel backend must
+    /// not certify a clean power-off when it is false (a failed drain or the session-deadline forcing path).
+    pub drained: bool,
 }
 impl Request {
     pub fn encode(self, route: Route) -> [u8; REQUEST_BYTES] {
         let mut b = [0; REQUEST_BYTES];
         b[..4].copy_from_slice(&route.request());
+        b[4] = u8::from(self.drained);
         b[8..16].copy_from_slice(&self.epoch.to_le_bytes());
         b[16..24].copy_from_slice(&self.deadline.to_le_bytes());
         b
@@ -86,14 +90,20 @@ impl Request {
         if attachments != 0
             || b.len() != REQUEST_BYTES
             || b[..4] != route.request()
-            || b[4..8] != [0; 4]
+            || b[5..8] != [0; 3]
             || b[24..] != [0; 8]
         {
             return None;
         }
+        let drained = match b[4] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
         let value = Self {
             epoch: u64::from_le_bytes(b[8..16].try_into().ok()?),
             deadline: u64::from_le_bytes(b[16..24].try_into().ok()?),
+            drained,
         };
         (value.epoch != 0 && valid_deadline(now, value.deadline)).then_some(value)
     }

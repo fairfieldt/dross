@@ -963,7 +963,7 @@ fn checked_exit(system: Handle, status: u64) -> ! {
     }
     if KERNEL_POWER_OFF.load(core::sync::atomic::Ordering::Relaxed) {
         println!("power: the kernel powers the machine off");
-        sys::system_power_off_now(system);
+        sys::system_power_off_now(system, finished && status == 0);
     }
     sys::system_exit_now(system, status.max(u64::from(!finished)))
 }
@@ -986,7 +986,7 @@ fn platform_power(action: powerd::system::Action, channel: Handle, finished: boo
     if !finished {
         println!("power: forcing platform {action:?} with incomplete storage drain");
     }
-    let request = Request { epoch: sys::clock().max(1), deadline: sys::after_ms(1900) };
+    let request = Request { epoch: sys::clock().max(1), deadline: sys::after_ms(1900), drained: finished };
     let route = action.route();
     let status = sys::channel_write(channel, &request.encode(route), &[]).and_then(|()| {
         let mut bytes = [0u8; REPLY_BYTES];
