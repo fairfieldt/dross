@@ -42,6 +42,68 @@ const OP_RESTART: u8 = 6;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+/// Exercises a syscall copy across a page boundary and remapping different memory at the
+/// same user VA: the kernel must alias both pages, clear the old leaf, and copy only new data.
+fn alias_copy_check() -> bool {
+    use dross_abi::vm;
+    const PAGE: u64 = 4096;
+    let Ok((tx, rx)) = sys::channel_create() else { return false };
+    let Ok(mem) = sys::mem_create(2 * PAGE, 0) else {
+        let _ = sys::close(tx);
+        let _ = sys::close(rx);
+        return false;
+    };
+    let mut ok = true;
+    let Ok(at) = sys::vm_map(mem, 0, 2 * PAGE, 0, vm::READ | vm::WRITE) else {
+        let _ = sys::close(mem);
+        let _ = sys::close(tx);
+        let _ = sys::close(rx);
+        return false;
+    };
+    let boundary = at + PAGE - 4;
+    // SAFETY: `at..at+2*PAGE` is mapped writable by this process.
+    unsafe {
+        for i in 0..8u64 {
+            *((boundary + i) as *mut u8) = b'A' + i as u8;
+        }
+    }
+    // SAFETY: the slice is inside the mapped range and crosses one page boundary.
+    let first = unsafe { core::slice::from_raw_parts(boundary as *const u8, 8) };
+    let sent = sys::channel_write(tx, first, &[]);
+    let mut got = [0u8; 8];
+    let read = sys::channel_read(rx, &mut got, &mut [], sys::after_ms(100));
+    ok &= sent.is_ok() && matches!(read, Ok((8, 0))) && got == *b"ABCDEFGH";
+
+    let _ = sys::vm_unmap(at, 2 * PAGE);
+    let Ok(mem2) = sys::mem_create(PAGE, 0) else { ok = false; return finish_check(ok, mem, tx, rx, Handle(0), 0) };
+    let Ok(at2) = sys::vm_map(mem2, 0, PAGE, at, vm::READ | vm::WRITE) else {
+        let _ = sys::close(mem2);
+        return finish_check(ok, mem, tx, rx, Handle(0), 0);
+    };
+    ok &= at2 == at;
+    // SAFETY: `at2` is mapped writable for one page.
+    unsafe { core::ptr::write_bytes(at2 as *mut u8, b'Z', PAGE as usize) };
+    // SAFETY: the slice is inside the mapped page.
+    let second = unsafe { core::slice::from_raw_parts(at2 as *const u8, 5) };
+    let sent = sys::channel_write(tx, second, &[]);
+    let mut got2 = [0u8; 5];
+    let read = sys::channel_read(rx, &mut got2, &mut [], sys::after_ms(100));
+    ok &= sent.is_ok() && matches!(read, Ok((5, 0))) && got2 == *b"ZZZZZ";
+    ok = finish_check(ok, mem, tx, rx, mem2, at2);
+    ok
+}
+
+fn finish_check(ok: bool, mem: Handle, tx: Handle, rx: Handle, mem2: Handle, at2: u64) -> bool {
+    if mem2.0 != 0 {
+        let _ = sys::vm_unmap(at2, 4096);
+        let _ = sys::close(mem2);
+    }
+    let _ = sys::close(mem);
+    let _ = sys::close(tx);
+    let _ = sys::close(rx);
+    ok
+}
+
 struct Console {
     ctrl: *const u8,
     data: *mut u8,
@@ -89,7 +151,8 @@ impl Console {
                     && word.compare_exchange(before, 0, Ordering::SeqCst, Ordering::SeqCst) == Err(before + 1)
                     && word.compare_exchange(before + 1, 0, Ordering::SeqCst, Ordering::SeqCst) == Ok(before + 1)
                     && word.load(Ordering::SeqCst) == 0;
-                self.write(if ok { b"native 64-bit atomics passed\n" } else { b"atomics FAILED\n" });
+                let copy = alias_copy_check();
+                self.write(if ok && copy { b"native 64-bit atomics passed\n" } else { b"native check FAILED\n" });
             },
             "restart" => {
                 self.write(b"leaving console service; init will restart it\n");

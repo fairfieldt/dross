@@ -73,10 +73,18 @@ The timer uses the same runtime in the kernel.
 
 The board delegates the SCC page and a display object limited to the visible VRAM range. The rest is shared Dross process,
 IPC, native launch and service supervision: separate SRP/URP roots,
-temporary validated copyin/out mappings, ELF32/MSB, context switches and
-VIA1 timer IRQs. Handle arrays and native spawn requests remain little-endian
-on the wire; m68k native syscall argument registers and the startup stack
-use the processor's big-endian convention.
+validated copyin/out mappings, ELF32/MSB, context switches and
+VIA1 timer IRQs. Copyin/out uses a reserved SRP alias window with reusable
+alias page tables (`kernel/src/arch/m68k/alias.rs`): only the validated
+buffer's user leaves are installed, alias-relative to `USER_ALIAS_BASE`, then
+cleared and flushed when the copy returns. Steady-state syscalls allocate no
+alias tables. `cargo test --manifest-path kernel/tools/q800-alias-check/Cargo.toml`
+checks reuse, root isolation, nested-call rejection, allocation-failure
+rollback and unmap/remap invalidation; the console's `check` also exercises a
+cross-page copy and remapping at the same user VA on QEMU. Handle arrays and
+native spawn requests remain little-endian on the wire; m68k native syscall
+argument registers and the startup stack use the processor's big-endian
+convention.
 
 The desktop smoke types into Notepad and opens the catalog apps through the
 shared launcher using QEMU ADB input. The GNU smoke separately
