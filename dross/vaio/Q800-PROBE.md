@@ -34,8 +34,10 @@ bound does not depend on GRUB.
 The netboot agent's S4 entry is a correct cold cycle, but a loader watchdog expiry is a **warm reset**. A corrected
 physical probe reset after the 5-minute guest bound, then stopped at BIOS `0211/F1`; the Pi UDC was not attached, so
 an F1 press through the Pi failed. An on-site F1 press on the built-in keyboard may be required to return the
-machine to Linux netboot. Do not claim fully automated boot/return or app readiness until the runtime has an S4
-cold-stop path. `run`/`stop` results carry `recovery_required` with this limitation.
+machine to Linux netboot. The pinned runtime now requests guest shutdown and implements a checked S4 path,
+but its first physical qualification still ended at F1 after a successful guest storage drain. The cause is under
+investigation (`results/q800-storage-audio-vaio-20261227/s4-hardware-failure/`). Do not claim an automated return
+until this path passes hardware qualification. `run`/`stop` results retain this recovery warning.
 
 ## Tests
 

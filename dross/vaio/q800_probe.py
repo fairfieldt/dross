@@ -11,7 +11,7 @@ build's source SHA, the launcher's catalog list and Notepad window markers from 
 Diagnostic recovery requirement: the VAIO netboot agent's S4 entry is a cold cycle, but the runtime's ALi M7101
 watchdog expiry is a warm reset.  On the physical PCG-C1MSX that warm reset stops at BIOS 0211/F1; the Pi UDC was
 not attached, so an on-site built-in keyboard F1 press may be needed before Linux netboot answers again.  Do not
-claim a fully automated boot/return loop until the runtime has an S4 cold-stop path; `run`/`stop` retain the
+claim a fully automated boot/return loop until the runtime's S4 cold-stop path is verified on hardware; `run`/`stop` retain the
 recovery note and never treat a watchdog reset alone as a clean return or app readiness.
 """
 from __future__ import annotations
@@ -49,8 +49,8 @@ WAKE_SECONDS = 8
 MAX_WATCHDOG_SECONDS = 63 * 60
 STOP_SLOT = 'D:/dross/kit.kernel'
 RECOVERY_REQUIREMENT = ('A loader watchdog expiry is a warm reset and the VAIO BIOS may stop at 0211/F1; an on-site '
-                        'F1 press on the built-in keyboard may be required to return to netboot. The runtime has no '
-                        'S4 cold-stop path yet, so do not claim a fully automated return.')
+                        'F1 press on the built-in keyboard may be required to return to netboot. The runtime S4 '
+                        'cold-stop path has not passed hardware qualification; do not claim an automated return.')
 _DEFAULT_CAMERA = object()
 
 

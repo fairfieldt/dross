@@ -305,7 +305,7 @@ vm = { host = "pinkerton", kind = "q800" }
 # desktop ready. `stop` has no early runtime control and only reconciles the VAIO returning to netboot, reporting
 # that the mounted guest filesystem was not gracefully shut down. The loader arms the bounded ALi M7101 watchdog
 # explicitly; its expiry is a warm reset that on the physical VAIO stops at BIOS 0211/F1, so an on-site F1 press may
-# be required to return to netboot until the runtime has an S4 cold-stop path (vaio/Q800-PROBE.md).
+# be required until the runtime's S4 cold-stop passes hardware qualification (vaio/Q800-PROBE.md).
 [targets.vaio-q800-probe]
 machine = "vaio"        # shares the physical VAIO's controller lock and session custody with the other vaio targets
 tree = "q800"           # reuses q800's persistent builder tree (same 040 toolchain)
