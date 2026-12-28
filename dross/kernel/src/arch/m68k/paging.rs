@@ -17,14 +17,17 @@ use spin::Mutex;
 use crate::mem;
 use crate::board::power::{VIA2_BASE, VIA2_BYTES};
 
+#[path = "alias.rs"]
+mod alias;
+
 const PAGE: u64 = 4096;
 /// Physical RAM the supervisor identity map reaches, from `dross_abi::layout::DIRECT_MAP`.
 pub const DIRECT_BYTES: u64 = 128 << 20;
-/// The supervisor root's temporary user-alias window: the validated buffer's root entries are copied to root
-/// slots starting here, range-relative to the buffer's 32 MiB-aligned user window. User VAs may be anywhere below
-/// `USER_TOP`; only the root entries the buffer spans are aliased.
-pub const USER_ALIAS_BASE: u64 = 0x8000_0000;
-pub const USER_ALIAS_END: u64 = 0xc000_0000;
+/// The supervisor root's reserved user-alias window. A validated buffer's pages are aliased at
+/// `USER_ALIAS_BASE + (va - first_page)`, so every call reuses the same small alias leaf tables.
+/// User VAs may be anywhere below `USER_TOP`; only validated buffer pages are installed as leaves.
+pub const USER_ALIAS_BASE: u64 = alias::USER_ALIAS_BASE;
+pub const USER_ALIAS_END: u64 = alias::USER_ALIAS_END;
 
 /// 68040 short-format descriptor bits (M68040 User's Manual, table and page descriptors).
 const RESIDENT: Entry = 1;
@@ -102,7 +105,6 @@ static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 static IDLE_ROOT: AtomicU64 = AtomicU64::new(0);
 static DIRECT_END: AtomicU64 = AtomicU64::new(0);
 static MMIO_LOCK: Mutex<()> = Mutex::new(());
-static ALIAS_LOCK: Mutex<()> = Mutex::new(());
 
 // Board entry.S: invalidate every 68040 ATC entry for both roots.
 unsafe extern "C" {
@@ -313,66 +315,32 @@ pub fn with_sum<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Reads a resident leaf from a user root without allocating.
-fn aliased_leaf(user_root: u64, va: u64) -> Option<Entry> {
-    let mut phys = user_root;
-    for level in (2..=ROOT_LEVEL).rev() {
-        let entry = table(phys)[level_index(va, level)];
-        if !is_valid(entry) || !is_table(entry) {
-            return None;
-        }
-        phys = child(entry);
-    }
-    let leaf = table(phys)[level_index(va, 1)];
-    is_valid(leaf).then_some(leaf)
-}
+struct KernelTables;
 
-/// Frees every alias table under the given supervisor-root slots, after clearing the slots and flushing the ATC.
-/// The alias window is reserved and calls are serialized, so no other mappings live there.
-fn clear_alias_roots(first_root: usize, root_count: usize) {
-    let root = kernel_root();
-    if root == 0 || root_count == 0 {
-        return;
+impl alias::Memory for KernelTables {
+    fn table(&mut self, phys: u64) -> &mut [u32; alias::ENTRIES] {
+        // SAFETY: page-table frames are page-aligned physical RAM in the kernel direct map. Calls are
+        // serialized by the alias window's non-blocking lock and interrupts are masked in trap context.
+        unsafe { &mut *(mem::virt(phys) as *mut [u32; alias::ENTRIES]) }
     }
-    let mut head = 0u64;
-    let mut any = false;
-    for index in first_root..first_root + root_count {
-        let entry = table(root)[index];
-        if entry & TABLE == 0 {
-            continue;
-        }
-        table(root)[index] = 0;
-        any = true;
-        let l2 = child(entry);
-        for slot in 0..level_entries(2) {
-            let leaf_table = table(l2)[slot];
-            if leaf_table & TABLE == 0 {
-                continue;
-            }
-            let l1 = child(leaf_table);
-            // SAFETY: the alias root entry is gone; this dead table page will be chained until after the flush.
-            unsafe { (mem::virt(l1) as *mut u32).write(head as u32) };
-            head = l1;
-        }
-        // SAFETY: as above, the page table has been read; its first word chains it for release after the flush.
-        unsafe { (mem::virt(l2) as *mut u32).write(head as u32) };
-        head = l2;
+
+    fn alloc_zeroed(&mut self) -> Result<u64, Error> {
+        mem::try_alloc_phys_zeroed(1)
     }
-    if !any {
-        return;
+
+    fn free(&mut self, phys: u64) {
+        mem::free_phys(phys, 1);
     }
-    flush_all();
-    while head != 0 {
-        let frame = head;
-        // SAFETY: every frame on the chain is a page table allocated by `with_user_pointer`.
-        head = unsafe { (mem::virt(frame) as *const u32).read() } as u64;
-        mem::free_phys(frame, 1);
+
+    fn flush(&mut self) {
+        flush_all();
     }
 }
 
-/// Separate-root implementation of `AddressSpace::with_user`: map the validated buffer's user pages into the
-/// supervisor root's reserved alias root slots, run the callback through the alias, then unmap and free the
-/// temporary alias tables. The caller holds the address-space mapping lock.
+/// Separate-root implementation of `AddressSpace::with_user`: map only the validated buffer's user pages into
+/// the supervisor root's reserved alias window, run a short callback through the alias, then clear the alias
+/// leaves and flush before returning. The alias window's page tables are reused between calls; no alias table is
+/// allocated, zeroed or freed in the steady state. The caller holds the address-space mapping lock.
 pub fn with_user_pointer<R>(
     user_root: u64,
     ptr: u64,
@@ -382,46 +350,15 @@ pub fn with_user_pointer<R>(
     if len == 0 {
         return Ok(with_sum(|| f(ptr as *mut u8)));
     }
-    let end = ptr
-        .checked_add(len)
+    ptr.checked_add(len)
         .filter(|&end| end <= dross_abi::USER_TOP)
         .ok_or(Error::InvalidArgs)?;
-    let _guard = ALIAS_LOCK.try_lock().ok_or(Error::Busy)?;
-    let window = ptr & !((1u64 << ROOT_SHIFT) - 1);
     let first = ptr & !(PAGE - 1);
-    let stop = end.next_multiple_of(PAGE);
-    let root_count = ((stop - 1 - window) >> ROOT_SHIFT) as usize + 1;
-    let first_alias_root = (USER_ALIAS_BASE >> ROOT_SHIFT) as usize;
-    if first_alias_root + root_count > (USER_ALIAS_END >> ROOT_SHIFT) as usize {
-        return Err(Error::NoMemory);
-    }
-    // Refuse to clobber anything already in the alias slots (nesting is also excluded by ALIAS_LOCK).
-    for index in first_alias_root..first_alias_root + root_count {
-        if table(kernel_map_root())[index] != 0 {
-            return Err(Error::Busy);
-        }
-    }
-    let result = (|| -> Result<R, Error> {
-        let mut va = first;
-        while va < stop {
-            let leaf = aliased_leaf(user_root, va).ok_or(Error::InvalidArgs)?;
-            let alias = USER_ALIAS_BASE + (va - window);
-            let slot = leaf_slot(kernel_map_root(), alias, || mem::try_alloc_phys_zeroed(1))?;
-            // SAFETY: a fresh leaf in the reserved alias window, mapping the user's resident page.
-            unsafe {
-                if *slot != 0 {
-                    return Err(Error::Busy);
-                }
-                *slot = leaf;
-            }
-            va += PAGE;
-        }
-        flush_all();
-        let alias_ptr = USER_ALIAS_BASE + (ptr - window);
-        Ok(with_sum(|| f(alias_ptr as *mut u8)))
-    })();
-    clear_alias_roots(first_alias_root, root_count);
-    result
+    let mut tables = KernelTables;
+    let result = alias::with_alias(&mut tables, kernel_map_root(), user_root, first, ptr, len, |alias| {
+        with_sum(|| f(alias))
+    })?;
+    Ok(result)
 }
 
 /// 68040 leaves are cache-inhibited, so no data cache cleaning is needed before execution.
