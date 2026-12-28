@@ -17,6 +17,27 @@ fn connection(id: Client) -> Connection {
         fault: None,
     }
 }
+#[test]
+fn sync_capability_marker_is_a_valid_open_that_an_older_launcher_ignores() {
+    assert!(LAUNCHER_SYNC_CAP.starts_with(LAUNCHER_OPEN));
+    let command = core::str::from_utf8(&LAUNCHER_SYNC_CAP[LAUNCHER_OPEN.len()..]).unwrap();
+    assert!(command.starts_with('\0'));
+    assert!(!LAUNCHER_SYNC_CAP.starts_with(LAUNCHER_ACTIVATE));
+}
+
+#[test]
+fn launcher_capability_block_is_what_an_older_launcher_heard_accepts() {
+    let mut surfaces = LAUNCHER_SURFACES.to_vec();
+    surfaces.extend_from_slice(&MAX_SURFACES.to_le_bytes());
+    assert_eq!(surfaces.len(), 8);
+    assert!(surfaces.starts_with(LAUNCHER_SURFACES));
+    assert_eq!(LAUNCHER_ADJUSTS, b"ADJU");
+    assert_eq!(LAUNCHER_POINTER, b"PNTR");
+    // The marker is the last payload-bearing message before POINTER; an older launcher's heard
+    // accepts SURF/ADJU/OPEN/PNTR and its open dispatch finds no program with this command.
+    assert!(LAUNCHER_SYNC_CAP.starts_with(LAUNCHER_OPEN));
+    assert!(core::str::from_utf8(&LAUNCHER_SYNC_CAP[LAUNCHER_OPEN.len()..]).is_ok());
+}
 fn input(client: Client, sequence: u32) -> Delivery {
     Delivery {
         client,
