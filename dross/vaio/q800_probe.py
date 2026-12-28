@@ -7,6 +7,12 @@ records what happened.  There is no host-visible guest serial/network channel in
 never reports the guest desktop ready: a webcam frame, an S4 watchdog return or the netboot agent coming back are
 not app readiness.  The readiness parser below exists for a future structured serial/HUD transcript and requires the
 build's source SHA, the launcher's catalog list and Notepad window markers from the guest itself.
+
+Diagnostic recovery requirement: the VAIO netboot agent's S4 entry is a cold cycle, but the runtime's ALi M7101
+watchdog expiry is a warm reset.  On the physical PCG-C1MSX that warm reset stops at BIOS 0211/F1; the Pi UDC was
+not attached, so an on-site built-in keyboard F1 press may be needed before Linux netboot answers again.  Do not
+claim a fully automated boot/return loop until the runtime has an S4 cold-stop path; `run`/`stop` retain the
+recovery note and never treat a watchdog reset alone as a clean return or app readiness.
 """
 from __future__ import annotations
 
@@ -42,6 +48,9 @@ STAGE_ARGS = 'mode=stage1-install'
 WAKE_SECONDS = 8
 MAX_WATCHDOG_SECONDS = 63 * 60
 STOP_SLOT = 'D:/dross/kit.kernel'
+RECOVERY_REQUIREMENT = ('A loader watchdog expiry is a warm reset and the VAIO BIOS may stop at 0211/F1; an on-site '
+                        'F1 press on the built-in keyboard may be required to return to netboot. The runtime has no '
+                        'S4 cold-stop path yet, so do not claim a fully automated return.')
 _DEFAULT_CAMERA = object()
 
 
@@ -514,17 +523,19 @@ def run_probe(built: dict, state: Path, machine_dir: Path, out: Path, seconds: i
         cycle = wait_cycle(agent, timeout=timeout, sleep=sleep, monotonic=monotonic, poll=poll, log=log)
     except AgentError as error:
         camera_summary = _camera_stop(camera)
+        detail = f'{error}. {RECOVERY_REQUIREMENT}'
         result = {
             'phase': 'finished', 'status': 'fail', 'diagnostic_only': True, 'ready': False,
             'clean_end': False, 'guest_fs_graceful': False, 'reconciled_netboot': False,
-            'watchdog_return': False, 'source': built['source'],
-            'artifact_sha256': fetched['manifest']['sha256'], 'seconds': seconds, 'wdt': wdt,
-            'webcam': camera_summary, 'error': str(error), 'finished_utc': stamp(),
+            'watchdog_return': False, 'recovery_required': RECOVERY_REQUIREMENT,
+            'source': built['source'], 'artifact_sha256': fetched['manifest']['sha256'],
+            'seconds': seconds, 'wdt': wdt, 'webcam': camera_summary, 'error': detail,
+            'finished_utc': stamp(),
         }
         save_json(out/'result.json', result)
-        session['error'] = str(error)
+        session['error'] = detail
         save_json(session_path, session)
-        raise ProbeError(f'S4 probe did not return to netboot: {error}; evidence kept in {out}') from error
+        raise ProbeError(f'S4 probe did not return to netboot: {detail}; evidence kept in {out}') from error
     camera_summary = _camera_stop(camera)
     evidence = {'source': built['source'], 'artifact_sha256': fetched['manifest']['sha256'],
                 'status_after': cycle['status']['fields'], 'stage_reply': reply['reply'],
@@ -541,6 +552,7 @@ def run_probe(built: dict, state: Path, machine_dir: Path, out: Path, seconds: i
         'watchdog_return': True, 'source': built['source'],
         'artifact_sha256': fetched['manifest']['sha256'], 'seconds': seconds, 'wdt': wdt,
         'wdt_regcc': fetched['manifest']['wdt_regcc'], 'watchdog': 'loader',
+        'recovery_required': RECOVERY_REQUIREMENT,
         'status_after': cycle['status']['fields'], 'webcam': camera_summary,
         'problems': problems, 'evidence': str(out/'evidence.json'),
         'error': 'diagnostic-only S4 probe: no verified guest app readiness evidence; '
@@ -568,8 +580,9 @@ def stop(session: dict, session_path: Path, *, agent: Agent | None = None,
         result = {
             'phase': 'finished', 'status': 'fail', 'diagnostic_only': True, 'ready': False,
             'clean_end': False, 'guest_fs_graceful': False, 'reconciled_netboot': False,
+            'recovery_required': RECOVERY_REQUIREMENT,
             'error': f'cannot gracefully stop the mounted guest filesystem and the VAIO did not return to '
-                     f'netboot: {error}', 'finished_utc': stamp(),
+                     f'netboot: {error}. {RECOVERY_REQUIREMENT}', 'finished_utc': stamp(),
         }
         save_json(out/'result.json', result)
         raise ProbeError(f'{result["error"]}. Session custody retained; logs: {out}') from error
@@ -577,6 +590,7 @@ def stop(session: dict, session_path: Path, *, agent: Agent | None = None,
         'phase': 'finished', 'status': 'fail', 'diagnostic_only': True, 'ready': False,
         'clean_end': False, 'guest_fs_graceful': False, 'reconciled_netboot': True,
         'status_after': back['status']['fields'], 'wait_seconds': back['wait_seconds'],
+        'recovery_required': RECOVERY_REQUIREMENT,
         'error': 'cannot gracefully stop the mounted guest filesystem: the pinned Crusoe runtime has no early '
                  'stop/control channel; the VAIO returned to netboot by its ALi watchdog/guest reset, not a '
                  'checked filesystem shutdown',

@@ -295,6 +295,8 @@ class Q800ProbeTests(unittest.TestCase):
         self.assertEqual((result['wdt'], result['wdt_regcc'], result['watchdog']),
                          ('02000085', '0x85', 'loader'))
         self.assertIn('no verified guest app readiness', result['error'])
+        self.assertIn('0211/F1', result['recovery_required'])
+        self.assertIn('S4 cold-stop', result['recovery_required'])
         self.assertTrue((self.out/'result.json').is_file())
         self.assertTrue((self.out/'evidence.json').is_file())
         self.assertFalse((self.out/'READY.json').exists())
@@ -354,6 +356,7 @@ class Q800ProbeTests(unittest.TestCase):
         self.assertFalse(result['ready'])
         self.assertFalse(result['reconciled_netboot'])
         self.assertFalse(result['clean_end'])
+        self.assertIn('0211/F1', result['recovery_required'])
 
     def test_stop_waits_for_netboot_and_reports_not_a_graceful_stop(self):
         self.install_first()
@@ -371,6 +374,7 @@ class Q800ProbeTests(unittest.TestCase):
         self.assertFalse(result['clean_end'])
         self.assertFalse(result['guest_fs_graceful'])
         self.assertIn('cannot gracefully stop', result['error'])
+        self.assertIn('0211/F1', result['recovery_required'])
         self.assertFalse(session_path.exists())
         self.assertEqual(json.loads((out/'result.json').read_text())['clean_end'], False)
 
