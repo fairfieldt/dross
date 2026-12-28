@@ -203,6 +203,10 @@ en14: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 \tstatus: active
 '''
 
+LINK_CARRIER_DOWN = LINK_UP.replace(
+    '\tinet 192.168.77.1 netmask 0xffffff00 broadcast 192.168.77.255\n\tstatus: active',
+    '\tinet 192.168.77.1 netmask 0xffffff00 broadcast 192.168.77.255\n\tstatus: inactive')
+
 ROUTE_DEFAULT = '''   route to: 192.168.77.2
 destination: default
   interface: en0
@@ -785,7 +789,7 @@ class Q800ProbeTests(unittest.TestCase):
         sleeps = []
         identity_path = self.root/'known-link.json'
         result = qp.ensure_link(identity_path, run=runner, sleep=sleeps.append, now=lambda: 1.0, attempts=2,
-                                known_identity={'hardware_port': 'Thunderbolt Ethernet Slot 0'})
+                                known_identity={'mac': '64:4b:f0:1a:7f:c3'})
         self.assertTrue(result['recovered'])
         self.assertEqual(result['device'], 'en14')
         self.assertEqual(result['attempts'], 2)
@@ -794,7 +798,7 @@ class Q800ProbeTests(unittest.TestCase):
         failed = LinkRunner(ifconfig_before=LINK_DOWN, route_before=ROUTE_DEFAULT, effects=['fail', 'fail'])
         with self.assertRaisesRegex(qp.ProbeError, 'passwordless sudo -n ifconfig') as raised:
             qp.ensure_link(self.root/'failed-link.json', run=failed, sleep=lambda s: None, now=lambda: 1.0,
-                           attempts=2, known_identity={'hardware_port': 'Thunderbolt Ethernet Slot 0'})
+                           attempts=2, known_identity={'mac': '64:4b:f0:1a:7f:c3'})
         self.assertEqual(len(failed.sudo_calls), 2)
         self.assertIn('refusing to change Wi-Fi/LAN', str(raised.exception))
 
@@ -809,8 +813,119 @@ class Q800ProbeTests(unittest.TestCase):
         runner = LinkRunner(ifconfig_before=LINK_DOWN, route_before=ROUTE_DEFAULT, ports=duplicate)
         with self.assertRaisesRegex(qp.ProbeError, 'cannot identify the dedicated VAIO link device'):
             qp.ensure_link(self.root/'ambiguous-link.json', run=runner, sleep=lambda s: None, now=lambda: 1.0,
-                           known_identity={'hardware_port': 'Thunderbolt Ethernet Slot 0'})
+                           known_identity={'mac': '64:4b:f0:1a:7f:c3'})
         self.assertEqual(runner.sudo_calls, [])
+
+    def test_ensure_link_accepts_configured_address_while_carrier_down(self):
+        identity_path = self.root/'link-identity.json'
+        qp.save_json(identity_path, {'device': 'en14', 'hardware_port': 'Thunderbolt Ethernet Slot 0',
+                                     'mac': '64:4b:f0:1a:7f:c3'})
+        runner = LinkRunner(ifconfig_before=LINK_CARRIER_DOWN, route_before=ROUTE_LINK)
+        result = qp.ensure_link(identity_path, run=runner, sleep=lambda s: None, now=lambda: 1.0)
+        self.assertTrue(result['ok'])
+        self.assertFalse(result['recovered'])
+        self.assertFalse(result['carrier_up'])
+        self.assertEqual(runner.sudo_calls, [])
+        runner = LinkRunner(ifconfig_before=LINK_DOWN, route_before=ROUTE_DEFAULT,
+                            ifconfig_after=LINK_CARRIER_DOWN, route_after=ROUTE_LINK)
+        result = qp.ensure_link(identity_path, run=runner, sleep=lambda s: None, now=lambda: 1.0)
+        self.assertTrue(result['recovered'])
+        self.assertFalse(result['carrier_up'])
+        self.assertEqual(len(runner.sudo_calls), 1)
+        self.assertEqual(runner.sudo_calls[0][2:5], ['ifconfig', 'en14', 'inet'])
+
+    def test_active_guestdown_lostip_netboot_recovery(self):
+        identity_path = self.root/'link-identity.json'
+        runner = LinkRunner(ifconfig_before=LINK_UP, route_before=ROUTE_LINK)
+        active = qp.ensure_link(identity_path, run=runner, sleep=lambda s: None, now=lambda: 1.0)
+        self.assertFalse(active['recovered'])
+        self.assertEqual(runner.sudo_calls, [])
+        self.assertTrue(identity_path.is_file())
+        runner.ifconfig, runner.route = LINK_CARRIER_DOWN, ROUTE_LINK
+        guestdown = qp.ensure_link(identity_path, run=runner, sleep=lambda s: None, now=lambda: 1.0)
+        self.assertFalse(guestdown['recovered'])
+        self.assertEqual(runner.sudo_calls, [])
+        runner.ifconfig, runner.route = LINK_DOWN, ROUTE_DEFAULT
+        runner.ifconfig_after, runner.route_after = LINK_UP, ROUTE_LINK
+        runner.effects = ['ok']
+        agent = FakeAgent([qp.AgentUnavailable('guest reboot lost IP'), status()])
+        clock = Clock()
+        result = qp.wait_reachable(agent, timeout=5, sleep=clock.sleep, monotonic=clock.monotonic, poll=1,
+                                   link_identity=identity_path, link_run=runner)
+        self.assertEqual(result['status']['fields']['wdt_disarm_ok'], '1')
+        self.assertEqual(agent.status_calls, 2)
+        self.assertEqual(len(runner.sudo_calls), 1)
+        self.assertEqual(runner.sudo_calls[0],
+                         ['sudo', '-n', 'ifconfig', 'en14', 'inet', '192.168.77.1',
+                          'netmask', '255.255.255.0', 'up'])
+
+    def test_wait_link_repair_is_bounded_once_per_loss(self):
+        identity_path = self.root/'link-identity.json'
+        qp.save_json(identity_path, {'device': 'en14', 'hardware_port': 'Thunderbolt Ethernet Slot 0',
+                                     'mac': '64:4b:f0:1a:7f:c3'})
+        runner = LinkRunner(ifconfig_before=LINK_DOWN, route_before=ROUTE_DEFAULT, effects=['fail', 'fail'])
+        agent = FakeAgent([qp.AgentUnavailable('lost IP')])
+        clock = Clock()
+        lines = []
+        with self.assertRaises(qp.AgentError):
+            qp.wait_reachable(agent, timeout=3, sleep=clock.sleep, monotonic=clock.monotonic, poll=1,
+                              log=lines.append, link_identity=identity_path, link_run=runner)
+        self.assertEqual(len(runner.sudo_calls), 2)   # one bounded repair episode, not every poll
+        self.assertTrue(any('without retrying each poll' in line for line in lines))
+
+    def test_saved_identity_validation_and_wifi_guard(self):
+        identity_path = self.root/'link-identity.json'
+        for saved in ({}, {'device': 'en1'}, {'hardware_port': 'Thunderbolt Ethernet Slot 0'},
+                      {'mac': 'not-a-mac'}, {'device': 'en1', 'mac': '1c:1d:d3:de:da:b5'}):
+            with self.subTest(saved=saved):
+                qp.save_json(identity_path, saved)
+                runner = LinkRunner(ifconfig_before=LINK_DOWN, route_before=ROUTE_DEFAULT)
+                with self.assertRaisesRegex(qp.ProbeError, 'cannot identify'):
+                    qp.ensure_link(identity_path, run=runner, sleep=lambda s: None, now=lambda: 1.0,
+                                   known_identity=None)
+                self.assertEqual(runner.sudo_calls, [])
+        # A stale JSON naming Wi-Fi is ignored when the explicit platform MAC identity exists; only the link is touched.
+        qp.save_json(identity_path, {'device': 'en1', 'mac': '1c:1d:d3:de:da:b5'})
+        runner = LinkRunner(ifconfig_before=LINK_DOWN, route_before=ROUTE_DEFAULT, effects=['ok'])
+        result = qp.ensure_link(identity_path, run=runner, sleep=lambda s: None, now=lambda: 1.0)
+        self.assertEqual(result['device'], 'en14')
+        self.assertTrue(all('en1' not in cmd and 'en0' not in cmd for cmd in runner.sudo_calls))
+        self.assertEqual(len(runner.sudo_calls), 1)
+
+    def test_stop_reports_bios_f1_with_carrier_down_without_sudo(self):
+        class LiveAgent(FakeAgent, qp.Agent):
+            pass
+        fixed_wall = time.time()
+        out = self.root/'sessions/bios-carrier-down'
+        webcam = out/'webcam'
+        webcam.mkdir(parents=True)
+        frame = webcam/'00001.jpg'
+        frame.write_bytes(b'jpg')
+        os.utime(frame, (fixed_wall, fixed_wall))
+        session_path = self.machine/'session.json'
+        qp.save_json(session_path, {'out': str(out), 'source': self.SOURCE, 'seconds': 30,
+                                    'run': 'vaio-q800-probe', 'webcam': str(webcam)})
+        link_runner = LinkRunner(ifconfig_before=LINK_CARRIER_DOWN, route_before=ROUTE_LINK)
+        monitor_runner = ToolRunner(text='0211: Keyboard error - Press <F1> to resume',
+                                    ifconfig=LINK_CARRIER_DOWN, route=ROUTE_LINK)
+        clock = Clock()
+
+        def monitor_factory(out, webcam=None, log=None):
+            return qp.ProbeMonitor(out, webcam=webcam, run=monitor_runner, now=lambda: fixed_wall,
+                                   monotonic=clock.monotonic, log=log)
+
+        agent = LiveAgent([qp.AgentUnavailable('guest off')])
+        with mock.patch.object(qp, 'tesseract_command', return_value='/fake/tesseract'):
+            with self.assertRaisesRegex(qp.ProbeError, 'BIOS 0211/F1'):
+                qp.stop({'out': str(out), 'source': self.SOURCE, 'seconds': 30,
+                         'run': 'vaio-q800-probe', 'webcam': str(webcam)},
+                        session_path, agent=agent, monitor_factory=monitor_factory,
+                        sleep=clock.sleep, monotonic=clock.monotonic, poll=0.5, timeout=1,
+                        link_run=link_runner)
+        result = json.loads((out/'result.json').read_text())
+        self.assertEqual(result['observed_state'], qp.STATE_BIOS_F1)
+        self.assertIn('BIOS 0211/F1', result['recovery_required'])
+        self.assertEqual(link_runner.sudo_calls, [])
 
     def test_managed_install_preflights_link_before_agent_io(self):
         class LiveAgent(FakeAgent, qp.Agent):
