@@ -109,6 +109,7 @@ static MMIO_LOCK: Mutex<()> = Mutex::new(());
 // Board entry.S: invalidate every 68040 ATC entry for both roots.
 unsafe extern "C" {
     fn q800_flush_atc();
+    fn q800_flush_supervisor_page(va: u32);
 }
 
 /// The supervisor root, loaded into SRP for the lifetime of the kernel.
@@ -294,7 +295,17 @@ fn flush_all() {
     unsafe { q800_flush_atc() };
 }
 
-/// Drops every translation; the 68040 has no per-page invalidation that also covers both roots.
+/// Invalidate this CPU's supervisor translation for one page. The 68040 `PFLUSH (An)` uses the
+/// destination function code register; entry.S sets DFC to supervisor data (5) at MMU enable and
+/// nothing else in the kernel writes DFC. User ATC entries are left alone.
+pub fn flush_supervisor_page(va: u64) {
+    debug_assert_eq!(va & (PAGE - 1), 0);
+    // SAFETY: the address is page aligned and the instruction runs in supervisor state.
+    unsafe { q800_flush_supervisor_page(va as u32) };
+}
+
+/// Drops every translation. The generic mapping paths may need both roots; the alias window uses
+/// `flush_supervisor_page` because it changes only supervisor alias leaves.
 pub fn flush_page(_va: u64) {
     flush_all();
 }
@@ -332,7 +343,11 @@ impl alias::Memory for KernelTables {
         mem::free_phys(phys, 1);
     }
 
-    fn flush(&mut self) {
+    fn flush_supervisor_page(&mut self, va: u64) {
+        flush_supervisor_page(va);
+    }
+
+    fn flush_all(&mut self) {
         flush_all();
     }
 }

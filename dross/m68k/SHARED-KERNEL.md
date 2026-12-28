@@ -77,11 +77,18 @@ validated copyin/out mappings, ELF32/MSB, context switches and
 VIA1 timer IRQs. Copyin/out uses a reserved SRP alias window with reusable
 alias page tables (`kernel/src/arch/m68k/alias.rs`): only the validated
 buffer's user leaves are installed, alias-relative to `USER_ALIAS_BASE`, then
-cleared and flushed when the copy returns. Steady-state syscalls allocate no
-alias tables. `cargo test --manifest-path kernel/tools/q800-alias-check/Cargo.toml`
-checks reuse, root isolation, nested-call rejection, allocation-failure
-rollback and unmap/remap invalidation; the console's `check` also exercises a
-cross-page copy and remapping at the same user VA on QEMU. Handle arrays and
+cleared when the copy returns. Steady-state syscalls allocate no alias tables.
+Mapping and clearing invalidate only the one or two supervisor alias pages with
+68040 `PFLUSH (An)` after DFC is set to supervisor data (5) at MMU enable; user
+ATC entries and all other supervisor translations stay valid. A model that
+over-invalidates both modes for that page (QEMU, and the pinned TM5 runtime's
+current `pflush` page path) is also safe and leaves no stale user translation.
+Failure rollback still uses a global `PFLUSHA` before freeing tables, and a
+process root switch (URP change) still uses `PFLUSHA` to discard every user
+translation of the old root. `cargo test --manifest-path kernel/tools/q800-alias-check/Cargo.toml`
+checks reuse, root isolation, exact page-flush scope, nested-call rejection,
+allocation-failure rollback and unmap/remap invalidation; the console's `check`
+also exercises a cross-page copy and remapping at the same user VA on QEMU. Handle arrays and
 native spawn requests remain little-endian on the wire; m68k native syscall
 argument registers and the startup stack use the processor's big-endian
 convention.
