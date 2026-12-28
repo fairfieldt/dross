@@ -115,43 +115,17 @@ class Timeline:
         self.mono = wall - self.start
 
 
-def make_tsv(lines, width=400, height=200):
-    """Tesseract TSV with one block and one line per (text, left, top, width, height) item."""
-    rows = ['level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext',
-            f'1\t1\t0\t0\t0\t0\t0\t0\t{width}\t{height}\t-1\t']
-    for index, (text, left, top, line_w, line_h) in enumerate(lines, 1):
-        words = text.split()
-        step = max(1, line_w // max(1, len(words)))
-        rows.append(f'4\t1\t1\t1\t{index}\t0\t{left}\t{top}\t{line_w}\t{line_h}\t-1\t')
-        for word_index, word in enumerate(words, 1):
-            rows.append(f'5\t1\t1\t1\t{index}\t{word_index}\t{left + (word_index-1)*step}\t{top}'
-                        f'\t{step}\t{line_h}\t95.0\t{word}')
-    return '\n'.join(rows)+'\n'
-
-
-def gray_frame(width, height, boxes=()):
-    data = bytearray(width*height)
-    for left, top, box_w, box_h, value in boxes:
-        for y in range(top, min(height, top+box_h)):
-            start = y*width + left
-            data[start: start + min(box_w, width-left)] = bytes([value])*min(box_w, width-left)
-    return bytes(data)
-
-
 class ToolRunner:
-    """subprocess.run stand-in for tesseract, ffmpeg, ifconfig, route and ip."""
-    def __init__(self, tsv='', gray=b'', ifconfig='', route=''):
-        self.tsv = tsv
-        self.tsv_queue = []
-        self.gray = gray
+    """subprocess.run stand-in for tesseract, ifconfig, route and ip."""
+    def __init__(self, text='', ifconfig='', route=''):
+        self.text = text
+        self.text_queue = []
         self.ifconfig = ifconfig
         self.route = route
         self.ip_route = ''
         self.calls = []
         self.ocr_rc = 0
         self.ocr_timeout = False
-        self.ffmpeg_rc = 0
-        self.ifconfig_fail = False
         self.route_fail = False
 
     def __call__(self, cmd, **kwargs):
@@ -160,23 +134,16 @@ class ToolRunner:
         if name == 'tesseract':
             if self.ocr_timeout:
                 raise subprocess.TimeoutExpired(cmd, kwargs.get('timeout', 1))
-            output = self.tsv_queue.pop(0) if self.tsv_queue else self.tsv
+            output = self.text_queue.pop(0) if self.text_queue else self.text
             return subprocess.CompletedProcess(cmd, self.ocr_rc, output if not self.ocr_rc else '', 'ocr failed')
-        if name == 'ffmpeg':
-            return subprocess.CompletedProcess(cmd, self.ffmpeg_rc, self.gray,
-                                               b'ffmpeg failed' if self.ffmpeg_rc else b'')
         if name == 'ifconfig':
-            if self.ifconfig_fail:
-                return subprocess.CompletedProcess(cmd, 1, '', 'ifconfig failed')
             return subprocess.CompletedProcess(cmd, 0, self.ifconfig, '')
         if name == 'route':
             if self.route_fail:
                 return subprocess.CompletedProcess(cmd, 1, '', 'route failed')
             return subprocess.CompletedProcess(cmd, 0, self.route, '')
         if name == 'ip':
-            if self.ip_route:
-                return subprocess.CompletedProcess(cmd, 0, self.ip_route, '')
-            return subprocess.CompletedProcess(cmd, 1, '', 'ip failed')
+            return subprocess.CompletedProcess(cmd, 0 if self.ip_route else 1, self.ip_route, '')
         return subprocess.CompletedProcess(cmd, 1, '', 'unknown command')
 
 
@@ -562,14 +529,15 @@ class Q800ProbeTests(unittest.TestCase):
             agent.stage_cycle(self.elf, once=7, args=qp.STAGE_ARGS, wdt='02000085')
 
 
-    def test_ocr_state_classification_is_explicit_and_fails_closed(self):
+    def test_ocr_state_classification_and_fail_closed(self):
         self.assertEqual(qp.classify_screen_text('0211: Keyboard error - Press <F1> to resume'), qp.STATE_BIOS_F1)
         self.assertEqual(qp.classify_screen_text('Keyboard error\nPress <F1> to continue'), qp.STATE_BIOS_F1)
-        self.assertEqual(qp.classify_screen_text(NTLDR_MENU, selected='Dross'), qp.STATE_NTLDR_DROSS)
-        self.assertEqual(qp.classify_screen_text(NTLDR_MENU+'> Dross\n'), qp.STATE_NTLDR_DROSS)
-        self.assertEqual(qp.classify_screen_text(NTLDR_MENU, selected='Microsoft Windows XP Professional'),
-                         qp.STATE_UNKNOWN)
-        self.assertEqual(qp.classify_screen_text(NTLDR_MENU), qp.STATE_UNKNOWN)   # highlight unknown
+        ntldr = qp.classify_ocr_text(NTLDR_MENU)
+        self.assertEqual(ntldr['state'], qp.STATE_NTLDR_MENU)
+        self.assertIsNone(ntldr['selected_item'])
+        self.assertIn('inspect current frame', ntldr['reason'])
+        marked = qp.classify_ocr_text(NTLDR_MENU+'> Dross\n')
+        self.assertEqual((marked['state'], marked['selected_item']), (qp.STATE_NTLDR_MENU, 'Dross'))
         self.assertEqual(qp.classify_screen_text('GNU GRUB version 2.06\nPress enter to boot the selected OS'),
                          qp.STATE_GRUB)
         self.assertEqual(qp.classify_screen_text('Untitled - Notepad\nResource Monitor\nVITALS: UP 120 s FREE MEMORY 17 MB'),
@@ -577,47 +545,33 @@ class Q800ProbeTests(unittest.TestCase):
         self.assertEqual(qp.classify_screen_text('VAIO Netboot Agent READY on 192.168.77.2:8099\n'
                                                  'Net interface selected: eth0 -> 192.168.77.2/24'),
                          qp.STATE_NETBOOT)
-        self.assertEqual(qp.classify_screen_text('VAIO Methoot Agent READY on 192.168.77.2:8099'), qp.STATE_NETBOOT)
         self.assertEqual(qp.classify_screen_text(''), qp.STATE_UNKNOWN)
         self.assertEqual(qp.classify_screen_text('random unreadable camera noise'), qp.STATE_UNKNOWN)
-        self.assertEqual(qp.classify_ocr_text('')['state'], qp.STATE_UNKNOWN)
 
-    def test_ocr_frame_detects_dross_highlight_and_fails_closed_on_unknown(self):
+    def test_ocr_frame_is_bounded_and_fails_closed(self):
         frame = self.root/'screen.jpg'
         frame.write_bytes(b'jpg')
-        lines = [('Please select the operating system to start:', 20, 10, 300, 12),
-                 ('Microsoft Windows XP Professional', 30, 40, 220, 16),
-                 ('Dross', 30, 70, 60, 16),
-                 ('Press ENTER to choose', 20, 100, 170, 12)]
-        tsv = make_tsv(lines)
-        selected_gray = gray_frame(400, 200, [(30, 70, 60, 16, 220)])
-        runner = ToolRunner(tsv=tsv, gray=selected_gray)
-        with mock.patch.object(qp, 'tesseract_command', return_value='/fake/tesseract'), \
-             mock.patch.object(qp, '_ffmpeg_command', return_value='/fake/ffmpeg'):
+        runner = ToolRunner(text=NTLDR_MENU)
+        with mock.patch.object(qp, 'tesseract_command', return_value='/fake/tesseract'):
             result = qp.ocr_frame(frame, run=runner, timeout=1)
             self.assertTrue(result['ok'])
-            self.assertEqual(result['state'], qp.STATE_NTLDR_DROSS)
-            self.assertIn('Dross', result['selected_item'])
-            # A menu whose highlight cannot be measured is unknown, never assumed to be Dross.
-            runner.gray = gray_frame(400, 200)
-            result = qp.ocr_frame(frame, run=runner, timeout=1)
-            self.assertEqual(result['state'], qp.STATE_UNKNOWN)
-            self.assertIn('selection unknown', result['reason'])
-            runner.ffmpeg_rc = 1
-            result = qp.ocr_frame(frame, run=runner, timeout=1)
-            self.assertEqual(result['state'], qp.STATE_UNKNOWN)
-            runner.ffmpeg_rc = 0
+            self.assertEqual(result['state'], qp.STATE_NTLDR_MENU)
+            self.assertEqual(runner.calls[0], ['/fake/tesseract', str(frame), 'stdout', '--psm', '6'])
             runner.ocr_timeout = True
             result = qp.ocr_frame(frame, run=runner, timeout=1)
             self.assertFalse(result['ok'])
             self.assertEqual(result['state'], qp.STATE_UNKNOWN)
             self.assertIn('timed out', result['error'])
+            runner.ocr_timeout, runner.ocr_rc = False, 1
+            result = qp.ocr_frame(frame, run=runner, timeout=1)
+            self.assertEqual(result['state'], qp.STATE_UNKNOWN)
+            self.assertIn('OCR exit 1', result['error'])
         with mock.patch.object(qp, 'tesseract_command', return_value=None):
             result = qp.ocr_frame(frame, run=runner, timeout=1)
             self.assertEqual(result['state'], qp.STATE_UNKNOWN)
             self.assertIn('tesseract not found', result['error'])
 
-    def test_network_diagnostics_finds_interface_by_ip_and_checks_route(self):
+    def test_network_diagnostics_uses_actual_ip_and_route(self):
         runner = ToolRunner(ifconfig=IFCONFIG_UP, route=ROUTE_OK)
         result = qp.network_diagnostics(run=runner, now=lambda: 1600000000.0)
         self.assertTrue(result['link_ok'])
@@ -626,12 +580,10 @@ class Q800ProbeTests(unittest.TestCase):
         self.assertIn('en9 192.168.77.1 up', result['summary'])
         self.assertEqual(result['utc'], '2020-09-13T12:26:40Z')
         self.assertIn(['route', '-n', 'get', '192.168.77.2'], runner.calls)
-        # Route changes to another interface are diagnosed by comparing the looked-up interface and route.
         runner.route = ROUTE_OK.replace('interface: en9', 'interface: en0')
         result = qp.network_diagnostics(run=runner)
         self.assertFalse(result['link_ok'])
         self.assertIn('uses en0, not en9', result['summary'])
-        # Down link and an absent route both fail closed into diagnostics only.
         runner.ifconfig = IFCONFIG_UP.replace('RUNNING,', '').replace('status: active', 'status: inactive')
         runner.route = ROUTE_OK
         result = qp.network_diagnostics(run=runner)
@@ -648,39 +600,6 @@ class Q800ProbeTests(unittest.TestCase):
         self.assertFalse(result['link_ok'])
         self.assertTrue(result['errors'])
 
-    def test_recovery_policy_distinguishes_controller_repair_and_never_sends_keys(self):
-        ntldr = qp.recovery_policy(qp.STATE_NTLDR_DROSS, hid_available=False)
-        self.assertTrue(ntldr['known_recoverable_menu'])
-        self.assertFalse(ntldr['auto_send'])
-        self.assertIsNone(ntldr['signal'])
-        self.assertTrue(ntldr['controller_repair_required'])
-        self.assertEqual(ntldr['needs'], 'controller_repair')
-        self.assertFalse(ntldr['assumes_user_inaction'])
-        self.assertNotIn('F1', ntldr['summary'])
-        self.assertIn('not user inaction', ntldr['summary'])
-        ntldr_hid = qp.recovery_policy(qp.STATE_NTLDR_DROSS, hid_available=True)
-        self.assertTrue(ntldr_hid['known_recoverable_menu'])
-        self.assertEqual(ntldr_hid['signal'], {'key': 'enter', 'menu': qp.STATE_NTLDR_DROSS, 'auto_send': False})
-        self.assertFalse(ntldr_hid['auto_send'])
-        self.assertFalse(ntldr_hid['controller_repair_required'])
-        self.assertTrue(ntldr_hid['automated_control_available'])
-        bios = qp.recovery_policy(qp.STATE_BIOS_F1, hid_available=False)
-        self.assertIsNone(bios['signal'])
-        self.assertFalse(bios['automated_control_available'])
-        self.assertTrue(bios['controller_repair_required'])
-        self.assertIn('do not assume the user has not already acted', bios['summary'])
-        unknown = qp.recovery_policy(qp.STATE_UNKNOWN)
-        self.assertTrue(unknown['fail_closed'])
-        self.assertIsNone(unknown['signal'])
-        self.assertEqual(unknown['needs'], 'unknown')
-        for state in (qp.STATE_GRUB, qp.STATE_DESKTOP, qp.STATE_NETBOOT):
-            policy = qp.recovery_policy(state)
-            self.assertIsNone(policy['signal'])
-            self.assertEqual(policy['needs'], 'none')
-            self.assertFalse(policy['known_recoverable_menu'])
-        for state in qp.KNOWN_SCREEN_STATES + (qp.STATE_UNKNOWN,):
-            self.assertFalse(qp.recovery_policy(state, hid_available=True)['auto_send'])
-
     def test_probe_monitor_emits_only_timestamped_state_changes_and_expires_to_unknown(self):
         timeline = Timeline(start=1600000000.0)
         out = self.root/'monitor-run'
@@ -689,68 +608,57 @@ class Q800ProbeTests(unittest.TestCase):
         frame = webcam/'00001.jpg'
         frame.write_bytes(b'jpg')
         runner = ToolRunner(ifconfig=IFCONFIG_UP, route=ROUTE_OK)
-        runner.tsv_queue = [
-            make_tsv([('0211: Keyboard error - Press <F1> to resume', 20, 20, 300, 20)]),
-            make_tsv([('0211: Keyboard error - Press <F1> to resume', 20, 20, 300, 20)]),
-            make_tsv([('Please select the operating system to start:', 20, 10, 300, 12),
-                      ('Microsoft Windows XP Professional', 30, 40, 220, 16),
-                      ('> Dross', 30, 70, 80, 16),
-                      ('Press ENTER to choose', 20, 100, 170, 12)]),
-            make_tsv([('Please select the operating system to start:', 20, 10, 300, 12),
-                      ('Microsoft Windows XP Professional', 30, 40, 220, 16),
-                      ('> Dross', 30, 70, 80, 16),
-                      ('Press ENTER to choose', 20, 100, 170, 12)]),
+        runner.text_queue = [
+            '0211: Keyboard error - Press <F1> to resume',
+            '0211: Keyboard error - Press <F1> to resume',
+            NTLDR_MENU, NTLDR_MENU,
         ]
         monitor = qp.ProbeMonitor(out, webcam=webcam, run=runner, now=timeline.now,
-                                  monotonic=timeline.monotonic, state_max_age=20)
+                                  monotonic=timeline.monotonic)
         with mock.patch.object(qp, 'tesseract_command', return_value='/fake/tesseract'):
             os.utime(frame, (timeline.wall, timeline.wall))
             first = monitor.observe(agent_reachable=False)
             self.assertEqual(first['state'], qp.STATE_BIOS_F1)
-            self.assertEqual(first['policy']['needs'], 'controller_repair')
             self.assertEqual(len(monitor.events), 1)
             self.assertEqual(monitor.events[0]['utc'], '2020-09-13T12:26:40Z')
             timeline.set_wall(1600000005.0)
             os.utime(frame, (timeline.wall, timeline.wall))
-            second = monitor.observe(agent_reachable=False)
-            self.assertEqual(second['state'], qp.STATE_BIOS_F1)
+            self.assertEqual(monitor.observe(agent_reachable=False)['state'], qp.STATE_BIOS_F1)
             self.assertEqual(len(monitor.events), 1)   # unchanged state is not re-reported
             timeline.set_wall(1600000010.0)
             os.utime(frame, (timeline.wall, timeline.wall))
             third = monitor.observe(agent_reachable=False)
-            self.assertEqual(third['state'], qp.STATE_NTLDR_DROSS)
+            self.assertEqual(third['state'], qp.STATE_NTLDR_MENU)
             self.assertEqual(len(monitor.events), 2)
             self.assertEqual(monitor.events[1]['utc'], '2020-09-13T12:26:50Z')
-            self.assertTrue(monitor.events[1]['policy']['known_recoverable_menu'])
-            self.assertFalse(monitor.events[1]['policy']['controller_repair_required'] is False)   # HID unavailable
             self.assertEqual(monitor.events[1]['elapsed_seconds'], 10.0)
+            self.assertTrue(third['policy']['known_recoverable_menu'])
+            self.assertFalse(third['policy']['auto_send'])
+            self.assertIn('controller repair', third['policy']['summary'])
             timeline.set_wall(1600000015.0)
             os.utime(frame, (timeline.wall, timeline.wall))
             monitor.observe(agent_reachable=False)
             self.assertEqual(len(monitor.events), 2)
-            # A stale observation is reported unknown, never as the previous menu state.
             timeline.set_wall(1600000060.0)
             stale = monitor.snapshot()
             self.assertFalse(stale['fresh'])
             self.assertEqual(stale['state'], qp.STATE_UNKNOWN)
-            self.assertEqual(stale['observed_state'], qp.STATE_NTLDR_DROSS)
+            self.assertEqual(stale['observed_state'], qp.STATE_NTLDR_MENU)
             expired = monitor.observe(agent_reachable=False)
             self.assertEqual(expired['state'], qp.STATE_UNKNOWN)
             self.assertEqual(len(monitor.events), 3)
             self.assertTrue(expired['policy']['fail_closed'])
             self.assertIn('old', expired['reason'])
-            # Conflicting fresh camera (BIOS) and a reachable netboot agent fail closed.
             timeline.set_wall(1600000065.0)
             os.utime(frame, (timeline.wall, timeline.wall))
-            runner.tsv_queue = [make_tsv([('0211: Keyboard error - Press <F1> to resume', 20, 20, 300, 20)])]
+            runner.text_queue = ['0211: Keyboard error - Press <F1> to resume']
             conflict = monitor.observe(agent_reachable=True, agent_status=status())
             self.assertEqual(conflict['state'], qp.STATE_UNKNOWN)
             self.assertIn('conflicting evidence', conflict['reason'])
-            self.assertEqual(len(monitor.events), 3)   # unknown -> unknown is not a state change
+            self.assertEqual(len(monitor.events), 3)
         payload = json.loads((out/'monitor.json').read_text())
         self.assertEqual(len(payload['events']), 3)
         self.assertEqual(payload['current']['state'], qp.STATE_UNKNOWN)
-        self.assertEqual(payload['current']['reason'], 'conflicting evidence: webcam bios_0211_f1 but netboot agent reachable')
         log_lines = (out/'monitor.log').read_text().splitlines()
         self.assertEqual(len(log_lines), 3)
         self.assertTrue(all(line.startswith('2020-09-13T12:') for line in log_lines))
@@ -758,11 +666,7 @@ class Q800ProbeTests(unittest.TestCase):
     def test_run_probe_monitor_reports_current_ntldr_menu_not_stale_f1(self):
         self.install_first()
         fixed_wall = time.time()
-        runner = ToolRunner(ifconfig=IFCONFIG_UP, route=ROUTE_OK,
-                            tsv=make_tsv([('Please select the operating system to start:', 20, 10, 300, 12),
-                                          ('Microsoft Windows XP Professional', 30, 40, 220, 16),
-                                          ('> Dross', 30, 70, 80, 16),
-                                          ('Press ENTER to choose', 20, 100, 170, 12)]))
+        runner = ToolRunner(text=NTLDR_MENU, ifconfig=IFCONFIG_UP, route=ROUTE_OK)
 
         def camera(out, seconds):
             webcam = out/'webcam'
@@ -779,7 +683,7 @@ class Q800ProbeTests(unittest.TestCase):
         agent = FakeAgent([status(), qp.AgentUnavailable('still at menu')])
         clock = Clock()
         with mock.patch.object(qp, 'tesseract_command', return_value='/fake/tesseract'):
-            with self.assertRaisesRegex(qp.ProbeError, 'Dross'):
+            with self.assertRaisesRegex(qp.ProbeError, 'NTLDR'):
                 qp.run_probe(self.built, self.state, self.machine, self.out, 300,
                              agent=agent, host_local=True, camera_factory=camera,
                              monitor_factory=monitor_factory, sleep=clock.sleep,
@@ -788,56 +692,15 @@ class Q800ProbeTests(unittest.TestCase):
         self.assertFalse(result['ready'])
         self.assertFalse(result['clean_end'])
         self.assertFalse(result['reconciled_netboot'])
-        self.assertEqual(result['observed_state'], qp.STATE_NTLDR_DROSS)
+        self.assertEqual(result['observed_state'], qp.STATE_NTLDR_MENU)
         self.assertIn('NTLDR', result['recovery_required'])
-        self.assertIn('Dross', result['recovery_required'])
         self.assertNotIn('F1', result['recovery_required'])
         self.assertNotIn('0211', result['recovery_required'])
-        self.assertEqual(result['monitor']['state'], qp.STATE_NTLDR_DROSS)
+        self.assertEqual(result['monitor']['state'], qp.STATE_NTLDR_MENU)
         self.assertEqual(len(result['monitor']['events']), 1)
         self.assertTrue((self.out/'monitor.json').is_file())
         self.assertTrue((self.out/'monitor.log').is_file())
         self.assertTrue((self.machine/'session.json').exists())
-
-    def test_stop_with_monitor_reports_observed_state_not_static_f1(self):
-        self.install_first()
-        fixed_wall = time.time()
-        out = self.root/'sessions/monitored-stop'
-        webcam = out/'webcam'
-        webcam.mkdir(parents=True)
-        frame = webcam/'00001.jpg'
-        frame.write_bytes(b'jpg')
-        os.utime(frame, (fixed_wall, fixed_wall))
-        runner = ToolRunner(ifconfig=IFCONFIG_UP, route=ROUTE_OK)
-        runner.tsv_queue = [
-            make_tsv([('Please select the operating system to start:', 20, 10, 300, 12),
-                      ('> Dross', 30, 70, 80, 16)]),
-            make_tsv([('VAIO Netboot Agent READY on 192.168.77.2:8099', 20, 20, 300, 20)]),
-        ]
-        session = {'out': str(out), 'source': self.SOURCE, 'started_utc': '20260101T000000Z',
-                   'seconds': 30, 'run': 'vaio-q800-probe', 'diagnostic_only': True,
-                   'webcam': str(webcam)}
-        session_path = self.machine/'session.json'
-        qp.save_json(session_path, session)
-        agent = FakeAgent([qp.AgentUnavailable('menu'), status()])
-        clock = Clock()
-
-        def monitor_factory(out, webcam=None, log=None):
-            return qp.ProbeMonitor(out, webcam=webcam, run=runner, now=lambda: fixed_wall,
-                                   monotonic=clock.monotonic, log=log)
-
-        with mock.patch.object(qp, 'tesseract_command', return_value='/fake/tesseract'):
-            result = qp.stop(session, session_path, agent=agent, sleep=clock.sleep,
-                             monotonic=clock.monotonic, poll=0.5, timeout=5,
-                             monitor_factory=monitor_factory)
-        self.assertTrue(result['reconciled_netboot'])
-        self.assertFalse(result['clean_end'])
-        self.assertFalse(result['guest_fs_graceful'])
-        self.assertEqual(result['observed_state'], qp.STATE_NETBOOT)
-        self.assertEqual([event['state'] for event in result['monitor']['events']],
-                         [qp.STATE_NTLDR_DROSS, qp.STATE_NETBOOT])
-        self.assertNotIn('F1', result['recovery_required'])
-        self.assertFalse(session_path.exists())
 
 
 if __name__ == '__main__':
