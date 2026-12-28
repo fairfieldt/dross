@@ -571,6 +571,33 @@ class Q800ProbeTests(unittest.TestCase):
             self.assertEqual(result['state'], qp.STATE_UNKNOWN)
             self.assertIn('tesseract not found', result['error'])
 
+    def test_ocr_falls_back_to_psm11_only_when_unknown_and_retains_text(self):
+        frame = self.root/'screen.jpg'
+        frame.write_bytes(b'jpg')
+        # Recorded psm6 misread of the skewed full frame (results/q800-storage-audio-vaio-20261227/current-0454.jpg).
+        psm6_noise = 'T 667 |\nofficial ro lenes 42a\nc > official release 4.3.087\n'
+        runner = ToolRunner()
+        runner.text_queue = [psm6_noise, '0211: Keyboard error - Press <F1> to resume']
+        with mock.patch.object(qp, 'tesseract_command', return_value='/fake/tesseract'):
+            result = qp.ocr_frame(frame, run=runner, timeout=1)
+            self.assertEqual(result['state'], qp.STATE_BIOS_F1)
+            self.assertEqual(result['ocr_mode'], '11')
+            self.assertIn('0211: Keyboard error', result['ocr_text'])
+            self.assertEqual([call[-1] for call in runner.calls], ['6', '11'])
+            # A known psm6 screen never spends the fallback pass.
+            runner = ToolRunner(text='0211: Keyboard error - Press <F1> to resume')
+            result = qp.ocr_frame(frame, run=runner, timeout=1)
+            self.assertEqual(result['state'], qp.STATE_BIOS_F1)
+            self.assertEqual(result['ocr_mode'], '6')
+            self.assertEqual(len(runner.calls), 1)
+            # Both passes unknown still retains the last OCR text for evidence.
+            runner = ToolRunner()
+            runner.text_queue = [psm6_noise, 'still no known screen markers']
+            result = qp.ocr_frame(frame, run=runner, timeout=1)
+            self.assertEqual(result['state'], qp.STATE_UNKNOWN)
+            self.assertEqual(result['ocr_text'], 'still no known screen markers')
+            self.assertEqual(result['ocr_mode'], '11')
+
     def test_network_diagnostics_uses_actual_ip_and_route(self):
         runner = ToolRunner(ifconfig=IFCONFIG_UP, route=ROUTE_OK)
         result = qp.network_diagnostics(run=runner, now=lambda: 1600000000.0)
@@ -619,6 +646,8 @@ class Q800ProbeTests(unittest.TestCase):
             os.utime(frame, (timeline.wall, timeline.wall))
             first = monitor.observe(agent_reachable=False)
             self.assertEqual(first['state'], qp.STATE_BIOS_F1)
+            self.assertIn('0211', first['webcam']['ocr_text'])
+            self.assertEqual(first['webcam']['ocr_mode'], '6')
             self.assertEqual(len(monitor.events), 1)
             self.assertEqual(monitor.events[0]['utc'], '2020-09-13T12:26:40Z')
             timeline.set_wall(1600000005.0)

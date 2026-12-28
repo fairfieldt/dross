@@ -533,35 +533,48 @@ def tesseract_command():
                                              if Path(p).exists()), None)
 
 
-def ocr_frame(frame: Path, *, run=subprocess.run, timeout=OCR_TIMEOUT) -> dict:
-    info = {'ok': False, 'frame': str(frame), 'state': STATE_UNKNOWN, 'reason': 'OCR not run',
-            'text': '', 'selected_item': None, 'error': None}
-    tesseract = tesseract_command()
-    if not tesseract:
-        info['error'] = info['reason'] = 'tesseract not found'
-        return info
+def _ocr_pass(tesseract, frame: Path, psm: str, run, timeout):
     try:
-        result = run([tesseract, str(frame), 'stdout', '--psm', '6'],
+        result = run([tesseract, str(frame), 'stdout', '--psm', psm],
                      capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        info['error'] = info['reason'] = f'OCR timed out after {timeout}s'
-        return info
+        return '', f'OCR timed out after {timeout}s'
     except OSError as error:
-        info['error'] = info['reason'] = str(error)
-        return info
+        return '', str(error)
     stdout = result.stdout or ''
     if isinstance(stdout, bytes):
         stdout = stdout.decode('utf-8', 'replace')
     if result.returncode:
-        error = result.stderr or stdout
-        info['error'] = info['reason'] = f'OCR exit {result.returncode}: {str(error).strip()[:160]}'
+        return '', f'OCR exit {result.returncode}: {str(result.stderr or stdout or "").strip()[:160]}'
+    return stdout.strip(), None
+
+
+def ocr_frame(frame: Path, *, run=subprocess.run, timeout=OCR_TIMEOUT) -> dict:
+    info = {'ok': False, 'frame': str(frame), 'state': STATE_UNKNOWN, 'reason': 'OCR not run',
+            'text': '', 'ocr_text': '', 'ocr_mode': None, 'selected_item': None, 'error': None}
+    tesseract = tesseract_command()
+    if not tesseract:
+        info['error'] = info['reason'] = 'tesseract not found'
         return info
-    text = stdout.strip()
-    info['ok'], info['text'] = True, text
-    if text:
-        info.update(classify_ocr_text(text))
-    else:
+    text, error = _ocr_pass(tesseract, frame, '6', run, timeout)
+    if error:
+        info['error'] = info['reason'] = error
+        return info
+    info.update({'ok': True, 'text': text, 'ocr_text': text, 'ocr_mode': '6'})
+    if not text:
         info['reason'] = 'OCR found no text'
+        return info
+    info.update(classify_ocr_text(text))
+    if info['state'] != STATE_UNKNOWN:
+        return info
+    # psm 6 fails on skewed full-frame BIOS screens: bounded psm 11 fallback only when still unknown.
+    second, fallback_error = _ocr_pass(tesseract, frame, '11', run, timeout)
+    if fallback_error:
+        info['fallback_error'] = fallback_error
+        return info
+    if second:
+        info.update({'text': second, 'ocr_text': second, 'ocr_mode': '11'})
+        info.update(classify_ocr_text(second))
     return info
 
 
@@ -677,7 +690,10 @@ class ProbeMonitor:
             ocr = ocr_frame(frame, run=self.run)
             webcam = {'state': ocr['state'], 'reason': ocr['reason'], 'frame': str(frame),
                       'frame_age_seconds': round(max(0.0, now_value-frame.stat().st_mtime), 1),
-                      'ocr_ok': ocr['ok'], 'selected_item': ocr.get('selected_item'), 'error': ocr.get('error')}
+                      'ocr_ok': ocr['ok'], 'ocr_mode': ocr.get('ocr_mode'),
+                      'ocr_text': (ocr.get('ocr_text') or ocr.get('text') or '')[:4000],
+                      'selected_item': ocr.get('selected_item'),
+                      'error': ocr.get('error'), 'fallback_error': ocr.get('fallback_error')}
         network = network_diagnostics(run=self.run, now=lambda: now_value)
         state, reason = webcam['state'], webcam['reason']
         if state != STATE_UNKNOWN and agent_reachable is True and state != STATE_NETBOOT:
