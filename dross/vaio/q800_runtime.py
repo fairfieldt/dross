@@ -128,9 +128,9 @@ def audit_runtime_source(tree: Path) -> None:
         raise ValueError(f'pinned runtime source is missing required files: {", ".join(missing)}')
     loader = (tree/'tm5/vaio_warm_loader.c').read_text()
     # With RV32_NO_WATCHDOG=1 (GRUB/netboot agent armed the ALi M7101 from the bounded run lifetime), the loader
-    # must only skip its own arm and must not write/disarm/reset regCC.  The pinned source has exactly one
-    # RV32_NO_WATCHDOG conditional: the guarded arm below.
-    if loader.count('RV32_NO_WATCHDOG') != 1 or WATCHDOG_GUARD not in loader:
+    # must skip both its initial arm and its pre-Stage-2 reload. Each uses the same guard.
+    # The reload keeps slow framebuffer/NTFS setup out of the guest's shutdown budget.
+    if loader.count('RV32_NO_WATCHDOG') != 2 or loader.count(WATCHDOG_GUARD) != 2:
         raise ValueError('pinned runtime watchdog guard changed: --no-wdt must leave an already-armed '
                          'ALi M7101 watchdog untouched')
     if 'regCC' in loader and ('disarm' in loader.lower() or 'wdt_disarm' in loader.lower()):

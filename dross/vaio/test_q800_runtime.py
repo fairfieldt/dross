@@ -74,7 +74,7 @@ class Q800RuntimeTests(unittest.TestCase):
         contents = {}
         for name in qr.REQUIRED_RUNTIME_FILES:
             contents[name] = '# pinned source file\n'
-        contents['tm5/vaio_warm_loader.c'] = '/* loader */\n' + qr.WATCHDOG_GUARD + '\n'
+        contents['tm5/vaio_warm_loader.c'] = '/* loader */\n' + (qr.WATCHDOG_GUARD + '\n') * 2
         contents['tm5/vaio_quadra_boot.py'] = body
         if loader is not None:
             contents['tm5/vaio_warm_loader.c'] = loader
@@ -185,7 +185,7 @@ class Q800RuntimeTests(unittest.TestCase):
             qr.build_runtime_elf(out=self.root/'o.elf', kernel=self.kernel, bundle=self.bundle,
                                  archive=archive2, wdt_sec=300, disk_file='dross/quadra-dross.hda',
                                  disk_bytes=4096, cache=self.root/'cache2', pin=pin2, runner=runner)
-        archive3, pin3 = self.archive(loader=qr.WATCHDOG_GUARD+'\\n/* watchdog disarm writes regCC */\\n')
+        archive3, pin3 = self.archive(loader=qr.WATCHDOG_GUARD*2+'\\n/* watchdog disarm writes regCC */\\n')
         with self.assertRaisesRegex(ValueError, 'disarm'):
             qr.build_runtime_elf(out=self.root/'o.elf', kernel=self.kernel, bundle=self.bundle,
                                  archive=archive3, wdt_sec=300, disk_file='dross/quadra-dross.hda',
@@ -211,7 +211,7 @@ class Q800RuntimeTests(unittest.TestCase):
         self.assertIn('def ensure_vaio_mbr_snapshot', (tree/'tm5/test_m68k_stage2_cms.py').read_text())
         self.assertTrue((tree/'tm5/test_vaio_real_silicon_audit.py').is_file())
         loader = (tree/'tm5/vaio_warm_loader.c').read_text()
-        self.assertEqual(loader.count('RV32_NO_WATCHDOG'), 1)
+        self.assertEqual(loader.count('RV32_NO_WATCHDOG'), 2)
         self.assertIn(qr.WATCHDOG_GUARD, loader)
         # Readback: the wrapper's regCC byte is the pinned runtime builder's own loader value.
         import importlib.util
