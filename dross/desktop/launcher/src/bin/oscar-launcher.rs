@@ -2535,14 +2535,10 @@ impl Desktop<'_> {
             return;
         }
         if let Some(found) = handshake::close_reply(message) {
-            if self.activations.awaiting_fence() {
-                self.activations.fence_reply();
-                self.advance_starts();
-            } else if self.activations.sync_waiting() && !self.window_pointer {
-                // An older window server already running from before this launcher run sends no
-                // capability block: its `CLOS` reply to our sync request is the fallback fence.
-                self.activations.older_server();
-                self.activations.fence_reply();
+            // Only a CLOS after a complete old capability block (no sync marker) is the fallback
+            // fence. A stale CLOS before any capability block must not open the gate; if the
+            // running server is an old one that sends no capability block, starts fail closed.
+            if self.activations.fence_reply() {
                 self.advance_starts();
             } else {
                 self.close_reply = Some(found);
@@ -2550,7 +2546,10 @@ impl Desktop<'_> {
             return;
         }
         self.heard(message);
-        if self.window_pointer && !self.sync_capable {
+        // A legacy capability block (no sync marker): accept its CLOS fallback only on this
+        // launcher's first service run, when the channel has no replies from an earlier run.
+        // A restarted launcher facing a legacy server fails closed rather than risk a stale CLOS.
+        if self.window_pointer && !self.sync_capable && self.service.start() == 1 {
             self.activations.older_server();
             self.advance_starts();
         }

@@ -16,10 +16,13 @@
 //! missed the first set.
 //!
 //! An older window server decodes the sync body to the empty app name, closes nothing, and replies
-//! `CLOS`; the launcher recognizes it by the absence of the sync-capability marker in its
-//! capability block (or by that `CLOS` when no capability block arrives on a restart), and takes
-//! `CLOS` as the fallback barrier. `Server::name_app` refuses the empty name so it can never
-//! match an app.
+//! `CLOS`; the launcher recognizes it only by the absence of the sync-capability marker in its
+//! complete capability block, and takes that `CLOS` as the fallback barrier. A `CLOS` arriving
+//! before a capability block is never inferred to be from an older server: it may be a stale
+//! reply from an earlier launcher run. The legacy fallback is accepted only on a launcher's first
+//! service run (a fresh channel); a restarted launcher facing a server without sync capability
+//! fails closed rather than open the gate on ambiguous legacy replies. `Server::name_app` refuses
+//! the empty name so it can never match an app.
 //!
 //! Physical VAIO trials (`results/q800-storage-audio-vaio-20261227/launcher-pc-0e45/`) recorded
 //! `launcher: notepad didn't start` with the error text clipped by the camera; source analysis
@@ -144,10 +147,14 @@ impl<T> Activations<T> {
         }
     }
 
-    /// The older server's `CLOS` fallback reply arrived.
-    pub fn fence_reply(&mut self) {
+    /// The older server's `CLOS` fallback reply arrived, after its capability block showed no
+    /// sync marker. Returns false (no gate opened) for a stale `CLOS` before that capability block.
+    pub fn fence_reply(&mut self) -> bool {
         if self.phase == Phase::WaitFence {
             self.phase = Phase::Ready;
+            true
+        } else {
+            false
         }
     }
 
@@ -288,13 +295,39 @@ mod tests {
     fn an_older_server_takes_the_clos_barrier() {
         let mut q: Activations<&str> = Activations::new(nonce(1));
         q.barrier_sent();
-        q.older_server();
+        // A `CLOS` before the old capability block is not accepted as its fence.
+        assert!(!q.fence_reply());
+        assert!(q.sync_waiting());
+        q.older_server(); // the complete capability block had no sync marker
         // The sync request already sent is the older server's `CLOS` fence, so nothing more is written.
         assert!(!q.barrier_needed());
         assert!(q.awaiting_fence());
         assert!(!q.sync_reply(&sync_ack(&nonce(1))));
-        q.fence_reply();
+        assert!(q.fence_reply());
         assert!(q.ready());
+    }
+
+    #[test]
+    fn mixed_stale_replies_before_capabilities_never_open_the_gate() {
+        let mut q: Activations<&str> = Activations::new(nonce(1));
+        q.push("notepad");
+        q.barrier_sent();
+        // A previous run's queued replies arrive before the capability block: CLOS, ACTV, old SYNC.
+        assert!(!q.fence_reply());
+        assert_eq!(q.reply(false), None);
+        assert!(!q.sync_reply(&sync_ack(&nonce(2))));
+        assert!(q.sync_waiting());
+        assert!(!q.ready());
+        assert_eq!(q.pop_waiting(), Some("notepad"));
+        q.restore_front("notepad");
+        // The new server's capability block has the marker (so older_server is not called), then
+        // its SYNC echoes this run's nonce.
+        assert!(q.sync_reply(&sync_ack(&nonce(1))));
+        assert!(q.ready());
+        let pending = q.pop_waiting().unwrap();
+        q.set_active(pending);
+        // The stale ACTV was already discarded and cannot resolve this new activation.
+        assert_eq!(q.active(), Some(&"notepad"));
     }
 
     #[test]
