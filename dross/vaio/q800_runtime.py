@@ -194,6 +194,9 @@ def build_runtime_elf(
             '--q800-kernel', str(kernel.resolve()),
             '--q800-bundle', str(bundle.resolve()),
             '--wdt-sec', str(int(wdt_sec)),
+            # This diagnostic target leaves the top 60-pixel border free for
+            # the serial HUD. An 800x600 guest overwrites that evidence.
+            '--screen', '640x480',
         ]
         if canonical_disk is not None:
             size_path = write_size_fixture(temp_path/'size-only.hda', int(disk_bytes))

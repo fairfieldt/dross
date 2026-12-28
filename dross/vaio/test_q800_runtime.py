@@ -159,6 +159,7 @@ class Q800RuntimeTests(unittest.TestCase):
         record = json.loads(self.log.read_text())
         self.assertNotIn('--no-wdt', record['args'])
         self.assertEqual(record['args'][record['args'].index('--wdt-sec')+1], '300')
+        self.assertEqual(record['args'][record['args'].index('--screen')+1], '640x480')
         self.assertEqual(record['args'][record['args'].index('--q800-disk-file')+1], 'dross/quadra-dross.hda')
         self.assertEqual(record['disk_size'], 256 << 20)
         self.assertFalse(Path(record['disk_path']).exists())   # temporary size fixture only
